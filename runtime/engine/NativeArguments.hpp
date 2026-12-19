@@ -30,6 +30,7 @@ public:
 // pins the lines both sides agree on.
 struct NativeArguments final {
   std::filesystem::path modelRoot;
+  bool residentTarget = false;
   // The model the directory holds, served for MAX_CONTEXT (model::servedFor):
   // with YaRN for a context past its native window.
   model::ModelDescriptor model;

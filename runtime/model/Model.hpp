@@ -217,7 +217,13 @@ struct ImageSpan final {
   // such an image past it before the request starts (Engine::awaitsPixels).
   bool pixelsOmitted = false;
 
-  [[nodiscard]] uint32_t end() const noexcept { return offset + tokens; }
+  // Pixtral interleaves a break or end token after each merged row.
+  // These positions count toward prefix restoration, but carry no pixels.
+  bool rowSeparators = false;
+
+  [[nodiscard]] uint64_t end() const noexcept {
+    return uint64_t{offset} + tokens + (rowSeparators ? gridHeight / 2 : 0);
+  }
   [[nodiscard]] ops::ImageGrid grid() const noexcept {
     return {gridHeight, gridWidth, contentHeight, contentWidth};
   }
@@ -230,8 +236,9 @@ struct ImageSpan final {
   }
   // The same image in the same place, its pixels carried or not.
   [[nodiscard]] bool sameImage(const ImageSpan &other) const noexcept {
-    return offset == other.offset && tokens == other.tokens && gridHeight == other.gridHeight &&
-           gridWidth == other.gridWidth && digestLo == other.digestLo && digestHi == other.digestHi &&
+    return rowSeparators == other.rowSeparators && offset == other.offset && tokens == other.tokens &&
+           gridHeight == other.gridHeight && gridWidth == other.gridWidth &&
+           digestLo == other.digestLo && digestHi == other.digestHi &&
            contentHeight == other.contentHeight && contentWidth == other.contentWidth;
   }
   bool operator==(const ImageSpan &) const = default;
@@ -256,7 +263,7 @@ imageSpansValidationError(std::span<const ImageSpan> spans, size_t promptTokens,
     if (uint64_t{span.contentHeight} > uint64_t{span.gridHeight} * patchPixels ||
         uint64_t{span.contentWidth} > uint64_t{span.gridWidth} * patchPixels)
       return "image content must lie inside its grid";
-    const uint64_t end = uint64_t{span.offset} + span.tokens;
+    const uint64_t end = span.end();
     if (span.offset < previousEnd || end > promptTokens) {
       return "image spans must be sorted, non-overlapping runs inside the "
              "prompt";

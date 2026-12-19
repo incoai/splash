@@ -2297,8 +2297,9 @@ class ServedFamilyTests(unittest.TestCase):
     def main(self, family):
         runtime = mock.Mock()
         runtime.capabilities = fixtures.engine_ready(131072)
-        tokenizer = object()
+        tokenizer = mock.Mock()
         with (
+            mock.patch("server.tekken.Tekken", return_value=tokenizer),
             mock.patch.object(api, "parse_args", return_value=fixtures.main_args()),
             fixtures.unprepared_hold(family),
             mock.patch.object(api, "load_thinking_key", return_value=None),

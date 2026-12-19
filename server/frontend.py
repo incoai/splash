@@ -16,7 +16,7 @@ from . import images as image_input
 from . import protocol as wire
 from . import request_fields
 from .backend import Job, ReasoningRequest
-from .chat_format import REASONING_EFFORTS, named_effort
+from .chat_format import REASONING_EFFORTS, TEKKEN, named_effort
 from .chat_messages import image_urls, normalize_messages, template_messages
 from .chat_templates import (
     LATER_SYSTEM_UNSUPPORTED,
@@ -423,10 +423,16 @@ class Frontend:
         except image_input.ImageError as error:
             raise APIError(400, str(error)) from error
 
-    @staticmethod
-    def _image_token_count(prompt_tokens, prepared):
+    def _image_token_count(self, prompt_tokens, prepared):
         """The prompt's length once each image's placeholder is widened."""
-        return len(prompt_tokens) + sum(image.tokens - 1 for image in prepared)
+        markers = (
+            sum(image.grid_height // 2 for image in prepared)
+            if self.chat_format == TEKKEN
+            else 0
+        )
+        return (
+            len(prompt_tokens) + markers + sum(image.tokens - 1 for image in prepared)
+        )
 
     def _expand_image_pads(self, prompt_tokens, prepared, positions):
         """Widens the template's single placeholder per image to the image's
@@ -451,7 +457,14 @@ class Frontend:
                     patch=image.patch,
                 )
             )
-            expanded.extend([pad_id] * image.tokens)
+            if self.chat_format == TEKKEN:
+                row = [pad_id] * (image.grid_width // 2) + [
+                    self.tokenizer.convert_tokens_to_ids("[IMG_BREAK]")
+                ]
+                expanded.extend(row * (image.grid_height // 2))
+                expanded[-1] = self.tokenizer.convert_tokens_to_ids("[IMG_END]")
+            else:
+                expanded.extend([pad_id] * image.tokens)
             cursor = position + 1
         expanded.extend(prompt_tokens[cursor:])
         return expanded, tuple(spans)
@@ -807,6 +820,16 @@ class Frontend:
     ):
         """The prompt rendered and tokenized, with its images described
         (_prepare_images)."""
+        if self.chat_format == TEKKEN:
+            return self.chat_templates.render(
+                prompt,
+                deadline,
+                self.turn_openings,
+                add_generation_prompt,
+                self._prepare_images(
+                    prompt.messages, deadline, check_context=check_context
+                ),
+            )
         chat_template = self.chat_templates.select(prompt.tools)
         messages, tools, source = prompt.messages, prompt.tools, chat_template.source
         # A later declaration is no system message the template must accept.
@@ -1078,14 +1101,20 @@ class Frontend:
         there."""
         chat_format = self.chat_format
         reasoning = [chat_format.think_end_id] if thinking else []
+        syntax = chat_format.call_syntax
+
+        def opening(name):
+            if syntax.name_close_id is not None:
+                ids = self._tokenize(name, add_special_tokens=False)["input_ids"]
+                return [chat_format.call_open_id, *ids, syntax.name_close_id]
+            return self._tokenize(
+                syntax.call_tag + syntax.function_opening(name),
+                add_special_tokens=False,
+            )["input_ids"]
+
         return [
             (
-                reasoning
-                + self._tokenize(
-                    chat_format.call_syntax.call_tag
-                    + chat_format.call_syntax.function_opening(name),
-                    add_special_tokens=False,
-                )["input_ids"],
+                reasoning + opening(name),
                 f"tool {name} has too many parameters to constrain",
             )
             for name in policy.schemas

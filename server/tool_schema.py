@@ -1209,7 +1209,7 @@ def _free_arguments(syntax):
     """The arguments of a tool that is not strict: parameters in the chat
     template's tags, each with any name and raw text, or for a call of the
     "json" kind any object."""
-    if syntax.arguments == "json":
+    if syntax.arguments != "tags":
         return _json_arguments({"type": "object"})
     key_open, key_close = _key_tags(syntax)
     rules = [
@@ -1588,7 +1588,7 @@ def tool_grammar(policy, thinking, response_schema=None, *, chat_format):
     auto choice, a response schema admits its JSON answer instead of the
     calls."""
     syntax = chat_format.call_syntax
-    if syntax.arguments == "json":
+    if syntax.arguments != "tags":
         strict_arguments = {
             name: _json_arguments(
                 _object_root(_strict_tool_schema(policy.schemas[name]))
@@ -1626,12 +1626,15 @@ def tool_grammar(policy, thinking, response_schema=None, *, chat_format):
             side_grammars.append(
                 {"name": arguments, "lark_grammar": strict_arguments[name]}
             )
+        tag = syntax.call_tag
         opening = _function_opening(syntax, name)
+        if syntax.arguments == "object":
+            tag = f"<[{chat_format.call_open_id}]>"
+            opening = f"{json.dumps(name)} <[{syntax.name_close_id}]>"
         if syntax.arguments == "json":
             opening += " " + json.dumps(syntax.json_prefix(name))
         calls.append(
-            f"call_{index}: {syntax.call_tag} {opening} "
-            f"@{arguments}{closing} {syntax.call_close}"
+            f"call_{index}: {tag} {opening} @{arguments}{closing} {syntax.call_close}"
         )
     call = "(" + " | ".join(f"call_{index}" for index in range(len(calls))) + ")"
     text, text_rule = _answer_text(chat_format)

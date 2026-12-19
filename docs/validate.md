@@ -177,6 +177,22 @@ Compare performance on the same idle Mac with the same model and workload.
 Keep generated reports, profiles, local paths and experiment notes out of the
 source tree and commits.
 
+## Validate NemoChonk Nano Preview
+
+Start the [native server](models.md#nemochonk-nano-preview) on port 8000
+with the full context window. Run the short check first to exercise sparse
+selection across a prefill boundary. The second check can take over an hour.
+
+```sh
+.venv/bin/python dev/tools/nano_context.py --port 8000 --tokens 8343
+.venv/bin/python dev/tools/nano_context.py --port 8000
+```
+
+The checker places a random code only at the beginning of the prompt. It
+uses the chat token count endpoint to reach exactly 1,048,560 input tokens
+and reserves 16 for the answer. A pass requires the exact code, full prefill
+progress, matching prompt usage, a stop event and the final `[DONE]` marker.
+
 ## Release check
 
 A release is checked once per source identity, and then on each Apple GPU

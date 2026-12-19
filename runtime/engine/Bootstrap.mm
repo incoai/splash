@@ -235,11 +235,9 @@ std::string ServingRuntime::statusJson() {
     sample.kvSpill = StatusSample::KvSpill{.cache = std::move(*spill),
                                            .blockCache = resources_->kvBlockCacheStats(),
                                            .historyStream = resources_->kvHistoryStreamStats()};
-  return runtimeStatusJson({.plan = resources_->memoryPlan(),
-                            .cacheIdentity = resources_->cacheIdentity(),
-                            .warmup = report_.warmup,
-                            .memoryAudit = report_.memoryAudit},
-                           sample);
+  const StatusStart start{.plan = resources_->memoryPlan(), .cacheIdentity = resources_->cacheIdentity(),
+                          .warmup = report_.warmup, .memoryAudit = report_.memoryAudit};
+  return runtimeStatusJson(sample, &start);
 }
 
 void ServingRuntime::sampleThermalState() {

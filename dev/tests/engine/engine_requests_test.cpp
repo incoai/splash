@@ -1964,6 +1964,46 @@ void testSharedJunctionEndsBeforeTheGenerationPrompt() {
           "the shared junction was not the waiter's reusable state");
 }
 
+void testPixtralRestoreBoundary() {
+  // Slide a four-row image across the 64-token checkpoint, including
+  // the case where only the final row marker remains.
+  for (uint32_t tail = 0; tail <= 4; ++tail) {
+    test::EngineHarness h({.pages = 32});
+    ImageSpan image{44 + tail, 16, 8, 8, 0x1111, 0x2222};
+    image.rowSeparators = true;
+    auto other = image;
+    ++other.digestLo;
+    const auto identity = [](const ImageSpan &span) {
+      return blockImageIdentity(64, 32, std::span(&span, 1));
+    };
+    require((identity(image) != identity(other)) == (tail != 0),
+            "KV identity must include exactly the blocks overlapping the image");
+
+    const std::vector<uint32_t> prompt(69, 248056);
+    const std::vector<uint8_t> pixels(image.pixelBytes(ops::kImagePatchPixels), 1);
+    auto first = h.request(1, prompt);
+    first.images = {image};
+    first.imagePixels = pixels;
+    h.engine.submit(std::move(first));
+    h.runUntilIdle();
+    auto second = h.request(2, prompt);
+    image.pixelsOmitted = true;
+    second.images = {image};
+    h.engine.submit(std::move(second));
+    static_cast<void>(h.tick());
+    if (tail) {
+      require(h.events.pixelRequests == std::vector<std::pair<uint64_t, std::vector<uint32_t>>>{{2, {0}}},
+              "partial Pixtral restore must request pixels");
+      h.engine.providePixels(2, 0, pixels);
+    } else {
+      require(h.events.pixelRequests.empty(), "fully restored image requested pixels");
+    }
+    h.runUntilIdle();
+    require(h.events.completedCount == 2 && h.model.lastRestoredTokens == 64 && h.events.failures.empty(),
+            "Pixtral request did not resume at the checkpoint");
+  }
+}
+
 void testImageSpansKeyPrefixIdentity() {
   test::EngineHarness h({.pages = 32});
   Events &events = h.events;
@@ -3824,6 +3864,7 @@ std::span<const test::TestCase> requestsTests() {
       {"testPrefillCheckpointIsWrittenAtTheWall", testPrefillCheckpointIsWrittenAtTheWall},
       {"testRetryPublishesNoStateInsideTheGenerationPrompt", testRetryPublishesNoStateInsideTheGenerationPrompt},
       {"testSharedJunctionEndsBeforeTheGenerationPrompt", testSharedJunctionEndsBeforeTheGenerationPrompt},
+      {"testPixtralRestoreBoundary", testPixtralRestoreBoundary},
       {"testImageSpansKeyPrefixIdentity", testImageSpansKeyPrefixIdentity},
       {"testTheEngineAsksForTheImagePixelsItsStartNeeds", testTheEngineAsksForTheImagePixelsItsStartNeeds},
       {"testPixelStagingBoundsPendingStarts", testPixelStagingBoundsPendingStarts},

@@ -16,13 +16,22 @@
 
 namespace splash::model {
 
-WeightFile WeightImages::load(ImagePlan image) {
-  // A restore's writer holds its image in place (restore()).
+metal::MetalBuffer WeightImages::allocate(const std::string &name, uint64_t bytes, const ImageWriter &write) {
   if (released_ && restored_) throw std::logic_error("weights load while a restore is under way");
-  metal::MetalBuffer buffer =
-      released_ ? backend_->reserveBuffer(image.bytes, metal::BufferStorage::Shared, image.component)
-                : backend_->allocateBuffer(image.bytes, metal::BufferStorage::Shared, image.component);
-  if (!released_) image.write(contentsOf(buffer), buffer);
+  if (released_) return backend_->reserveBuffer(bytes, metal::BufferStorage::Shared, name);
+  auto buffer = backend_->allocateBuffer(bytes, metal::BufferStorage::Shared, name);
+  write(contentsOf(buffer), buffer);
+  return buffer;
+}
+
+metal::MetalBuffer WeightImages::loadBuffer(std::string name, uint64_t bytes, ImageWriter write) {
+  auto buffer = allocate(name, bytes, write);
+  images_.push_back({std::move(name), buffer, std::move(write)});
+  return buffer;
+}
+
+WeightFile WeightImages::load(ImagePlan image) {
+  auto buffer = allocate(image.component, image.bytes, image.write);
   WeightFile file(*backend_, buffer, image.component, image.magic, image.layer, image.type,
                   image.declaredBytes ? image.declaredBytes : buffer.sizeBytes(), contentIdentity_,
                   std::move(image.planned), std::move(image.formats));
@@ -76,8 +85,7 @@ bool WeightImages::restore(const metal::AllocationAdmission &admit) {
                                             metal::allocationFailureName(admitted.failure),
                                         admitted.failure);
     ++restored_;
-    // The image stays in place: load(), the only call that adds one, refuses
-    // a restore under way.
+    // The image stays in place: allocate() refuses a restore under way.
     auto writing = std::make_unique<Writing>();
     writing->thread = std::thread([&image, &state = *writing, written = written_] {
       try {

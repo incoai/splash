@@ -367,6 +367,43 @@ def native_command_lines():
 
 
 class ServeOptionsTests(unittest.TestCase):
+    def test_resident_options_match_the_layout(self):
+        args = api.parse_args(
+            [
+                *SERVER_ARGS,
+                "--max-context",
+                "1048576",
+                "--max-concurrent-requests",
+                "2",
+                "--gpu-share",
+                "65",
+                "--weights",
+                "auto",
+                "--expert-memory",
+                "28G",
+            ]
+        )
+        api._resident_options(args)
+        command = api._native_command(args, args.model_root)
+        self.assertEqual(command[3:6], ["1048576", "auto", "0"])
+        for flag, value in (
+            ("--max-concurrent-requests", "2"),
+            ("--kv-format", "bf16"),
+            ("--expert-memory", str(28 << 30)),
+            ("--gpu-share", "65"),
+            ("--weights", "auto"),
+        ):
+            self.assertEqual(command[command.index(flag) + 1], value)
+        for flag, value in (
+            ("--max-cache-disk", "1G"),
+            ("--kv-format", "nvfp4"),
+            ("--state-format", "bf16"),
+        ):
+            with self.subTest(flag=flag):
+                args = api.parse_args([*SERVER_ARGS, flag, value])
+                with self.assertRaisesRegex(api.OptionError, flag):
+                    api._resident_options(args)
+
     def setUp(self):
         # The parsers' defaults ignore the caller's Splash settings.
         self.enterContext(mock.patch.dict(os.environ))

@@ -1,4 +1,5 @@
 #include "engine/NativeArguments.hpp"
+#include "model/NemoChonk.hpp"
 
 #include <charconv>
 #include <cmath>
@@ -18,28 +19,11 @@ bool parsePositive(std::string_view value, T &result) {
   return parsed.ec == std::errc{} && parsed.ptr == end && result != 0;
 }
 
-uint64_t parseMaxMemory(std::string_view value) {
-  if (value == "auto")
-    return 0;
-  uint64_t result = 0;
-  if (!parsePositive(value, result))
-    throw UsageError("MAX_MEMORY_BYTES must be auto or a positive integer");
-  return result;
-}
-
-// Whether `value` is a context of 1 to `most` tokens, which `result` then
-// holds.
-bool parseContext(std::string_view value, uint32_t most, uint32_t &result) {
-  return parsePositive(value, result) && result <= most;
-}
-
-// MAX_CONTEXT, zero for auto; the model bounds it (model::servedFor).
-uint32_t parseMaxContext(std::string_view value) {
-  if (value == "auto")
-    return 0;
-  uint32_t result = 0;
-  if (!parsePositive(value, result))
-    throw UsageError("MAX_CONTEXT must be auto or a positive integer");
+template <typename T>
+T parseLimit(std::string_view value, std::string_view name) {
+  T result = 0;
+  if (value != "auto" && !parsePositive(value, result))
+    throw UsageError(std::string(name) + " must be auto or a positive integer");
   return result;
 }
 
@@ -87,18 +71,16 @@ StreamedSetting parseStreamedSetting(std::string_view option, std::string_view v
   return result;
 }
 
-std::filesystem::path requireModelRoot(std::string_view argument) {
+void requireModelRoot(std::string_view argument, NativeArguments &result) {
   std::error_code error;
-  const std::filesystem::path root =
-      std::filesystem::canonical(std::filesystem::path(argument), error);
+  auto &root = result.modelRoot;
+  root = std::filesystem::canonical(argument, error);
   if (error || !std::filesystem::is_directory(root, error))
     throw ModelRootError("MODEL_DIRECTORY must name an existing directory");
-  for (const char *role : {"target", "draft"}) {
-    if (!std::filesystem::is_directory(root / role, error))
-      throw ModelRootError(
-          "MODEL_DIRECTORY must hold the model's target/ and draft/ directories");
-  }
-  return root;
+  result.residentTarget = model::NemoChonk::isResidentRoot(root);
+  if (!std::filesystem::is_directory(root / "target", error) ||
+      (!result.residentTarget && !std::filesystem::is_directory(root / "draft", error)))
+    throw ModelRootError("MODEL_DIRECTORY must hold the model's target/ and draft/ directories");
 }
 
 // The model `root` holds (model::inspectModelRoot), with its loop adapter
@@ -236,23 +218,30 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv) {
     throw UsageError("--cache-history-spacing requires an SSD cache, which MAX_CACHE_DISK_BYTES 0 turns off");
   if (!result.cacheRoot.empty() && !result.persistentCache)
     throw UsageError("--cache-dir requires --persistent-cache on");
-  result.modelRoot = requireModelRoot(argv[2]);
-  model::ModelDescriptor inspected = inspectModel(result.modelRoot, loopAdapter);
-  result.maxContext = parseMaxContext(argv[3]);
-  try {
-    result.model = model::servedFor(std::move(inspected), result.maxContext);
-  } catch (const std::invalid_argument &error) {
-    throw UsageError(std::string("MAX_CONTEXT: ") + error.what());
+  requireModelRoot(argv[2], result);
+  result.maxContext = parseLimit<uint32_t>(argv[3], "MAX_CONTEXT");
+  if (result.residentTarget) {
+    if (loopAdapter || result.persistentCache)
+      throw UsageError("this target runs without a loop adapter or persistent cache");
+    if (result.maxContext > model::NemoChonk::maximumContext)
+      throw UsageError("MAX_CONTEXT exceeds the target's native context");
+    if (!result.maxContext) result.maxContext = model::NemoChonk::maximumContext;
+  } else {
+    try {
+      result.model = model::servedFor(inspectModel(result.modelRoot, loopAdapter), result.maxContext);
+    } catch (const std::invalid_argument &error) {
+      throw UsageError(std::string("MAX_CONTEXT: ") + error.what());
+    }
   }
   // A relaunch's context is one its first engine served: MAX_CONTEXT at
   // most, which a relaunch passes as that engine's, else one the model holds.
   if (relaunchContext) {
     const uint32_t most =
         result.maxContext ? result.maxContext : result.model.capabilities.maximumContextTokens;
-    if (!parseContext(*relaunchContext, most, result.relaunchContext))
+    if (!parsePositive(*relaunchContext, result.relaunchContext) || result.relaunchContext > most)
       throw UsageError("--relaunch-context requires an integer in [1, " + std::to_string(most) + "]");
   }
-  result.maxMemoryBytes = parseMaxMemory(argv[4]);
+  result.maxMemoryBytes = parseLimit<uint64_t>(argv[4], "MAX_MEMORY_BYTES");
   return result;
 }
 

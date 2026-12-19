@@ -123,3 +123,16 @@ DENSE_LINEAR_SCALED_KERNEL(dense_linear_##tile##_scaled_residual, tile_m,     \
 DENSE_LINEAR_TILE(m64n64s8, 64, 64, 8)
 DENSE_LINEAR_TILE(m64n64s4, 64, 64, 4)
 DENSE_LINEAR_TILE(m64n128s4, 64, 128, 4)
+
+// Traverse 16 row tiles per output tile before moving to the next output.
+// Keeping the stripe on the fast grid axis bounds the input working set.
+kernel void dense_linear_m64n128s4_striped(
+    device bfloat *input [[buffer(0)]], device bfloat *weights [[buffer(1)]],
+    device bfloat *bias [[buffer(2)]], device bfloat *output [[buffer(3)]],
+    constant DenseLinearParams &params [[buffer(4)]],
+    uint2 group [[threadgroup_position_in_grid]])
+{
+    const uint2 tile(group.y * 16 + group.x % 16, group.x / 16);
+    if (tile.x * 64 >= params.rows) return;
+    dense_linear_tile<64, 128, 4, DenseNone, bfloat>(input, weights, bias, output, params, tile);
+}

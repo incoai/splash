@@ -13,6 +13,7 @@ reports that the adapter changed and derives its metadata again.
 
 from __future__ import annotations
 
+import base64
 import contextlib
 import struct
 from collections.abc import Callable
@@ -30,6 +31,12 @@ DERIVED_FILES = (
     "tokenizer/tokenizer.json",
     "tokenizer/tokenizer_config.json",
     "tokenizer/chat_template.jinja",
+)
+# Tekken v15 GGUFs (NemoChonk) derive a Tekken tokenizer instead of a
+# Hugging Face transformers one, matching native Mistral checkpoints.
+TEKKEN_DERIVED_FILES = (
+    "config.json",
+    "tokenizer/tekken.json",
 )
 
 
@@ -242,7 +249,139 @@ def derived_files(target, vision=None):
     return {"config.json": models.json_bytes(config), **tokenizer_files(metadata)}
 
 
+# The tekken-num3 profile: Mistral's Tekken v15 regex (digit runs of 1-3
+# grouped from the right, matching tekken.json's pattern).
+TEKKEN_NUM3_PATTERN = (
+    r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+"
+    r"|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*"
+    r"|\p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))|\p{N}{1,2}"
+    r"| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+"
+)
+TEKKEN_SPECIAL_TOKENS = 1000
+TEKKEN_REQUIRED_CONTROLS = {
+    0: "<unk>",
+    1: "<s>",
+    2: "</s>",
+    3: "[INST]",
+    4: "[/INST]",
+    5: "[AVAILABLE_TOOLS]",
+    9: "[TOOL_CALLS]",
+    10: "[IMG]",
+    12: "[IMG_BREAK]",
+    13: "[IMG_END]",
+    32: "[ARGS]",
+    34: "[THINK]",
+    35: "[/THINK]",
+}
+
+
+def _gpt2_unicode_to_byte():
+    printable = (
+        list(range(ord("!"), ord("~") + 1))
+        + list(range(ord("¡"), ord("¬") + 1))
+        + list(range(ord("®"), ord("ÿ") + 1))
+    )
+    codes = printable[:]
+    extra = 0
+    for byte in range(256):
+        if byte not in printable:
+            printable.append(byte)
+            codes.append(256 + extra)
+            extra += 1
+    return {chr(code): byte for byte, code in zip(printable, codes, strict=True)}
+
+
+_GPT2_UNICODE_TO_BYTE = _gpt2_unicode_to_byte()
+
+
+def tekken_files(metadata):
+    """Reconstruct Tekken v15's tekken.json from a tekken-num3 GGUF's token
+    table so mistral-common encodes prompts and grammars identically to native
+    Mistral checkpoints."""
+    tokens = metadata.require("tokenizer.ggml.tokens", list)
+    types = metadata.require("tokenizer.ggml.token_type", list)
+    if (
+        len(tokens) <= TEKKEN_SPECIAL_TOKENS
+        or len(types) != len(tokens)
+        or not all(isinstance(t, str) and t for t in tokens)
+        or len(set(tokens)) != len(tokens)
+        or any(t != CONTROL_TOKEN for t in types[:TEKKEN_SPECIAL_TOKENS])
+        or any(t != NORMAL_TOKEN for t in types[TEKKEN_SPECIAL_TOKENS:])
+    ):
+        raise ModelError("invalid or unsupported Tekken GGUF vocabulary")
+    if (
+        metadata.require("tokenizer.ggml.bos_token_id", int) != 1
+        or metadata.require("tokenizer.ggml.eos_token_id", int) != 2
+        or metadata.values.get("tokenizer.ggml.unknown_token_id", 0) != 0
+        or metadata.values.get("tokenizer.ggml.add_eos_token", False) is not False
+    ):
+        raise ModelError("unsupported Tekken GGUF special token settings")
+    for index, expected in TEKKEN_REQUIRED_CONTROLS.items():
+        if tokens[index] != expected:
+            raise ModelError(f"unexpected Tekken GGUF control token at {index}")
+    special = [
+        {
+            "rank": index,
+            "token_str": tokens[index],
+            "is_control": tokens[index] not in ("[THINK]", "[/THINK]"),
+        }
+        for index in range(TEKKEN_SPECIAL_TOKENS)
+    ]
+    vocab = []
+    decode_byte = _GPT2_UNICODE_TO_BYTE
+    try:
+        for rank, token in enumerate(tokens[TEKKEN_SPECIAL_TOKENS:]):
+            raw = bytes(decode_byte[ch] for ch in token)
+            try:
+                text = raw.decode("utf-8")
+            except UnicodeDecodeError:
+                text = None
+            vocab.append(
+                {
+                    "rank": rank,
+                    "token_bytes": base64.b64encode(raw).decode("ascii"),
+                    "token_str": text,
+                }
+            )
+    except KeyError as error:
+        raise ModelError("GGUF Tekken token is not valid GPT-2 byte-level BPE") from error
+    tekken = {
+        "config": {
+            "pattern": TEKKEN_NUM3_PATTERN,
+            "num_vocab_tokens": len(tokens),
+            "default_vocab_size": len(tokens),
+            "default_num_special_tokens": TEKKEN_SPECIAL_TOKENS,
+            "version": "v15",
+        },
+        "vocab": vocab,
+        "special_tokens": special,
+        "image": {
+            "image_patch_size": 14,
+            "max_image_size": 1540,
+            "spatial_merge_size": 2,
+        },
+        "model_settings_builder": {
+            "reasoning_effort": {
+                "type": "enum",
+                "accepts_none": True,
+                "default": "high",
+                "values": ["low", "high", "max"],
+            },
+            "json_schema": {
+                "type": "json_schema",
+                "accepts_none": False,
+                "default": None,
+            },
+        },
+    }
+    return {"tokenizer/tekken.json": models.json_bytes(tekken)}
+
+
 def tokenizer_files(metadata):
+    model_kind = metadata.require("tokenizer.ggml.model", str)
+    pre = metadata.require("tokenizer.ggml.pre", str)
+    if model_kind == "gpt2" and pre == "tekken-num3":
+        return tekken_files(metadata)
     from tokenizers import (
         AddedToken,
         Regex,
@@ -254,18 +393,10 @@ def tokenizer_files(metadata):
     )
     from tokenizers import models as token_models
 
-    if (
-        metadata.require("tokenizer.ggml.model", str) != "gpt2"
-        or (
-            profile := TOKENIZER_PROFILES.get(
-                metadata.require("tokenizer.ggml.pre", str)
-            )
-        )
-        is None
-    ):
+    if model_kind != "gpt2" or (profile := TOKENIZER_PROFILES.get(pre)) is None:
         raise ModelError(
             "unsupported GGUF tokenizer profile; expected gpt2/"
-            + " or gpt2/".join(TOKENIZER_PROFILES)
+            + " or gpt2/".join((*TOKENIZER_PROFILES, "tekken-num3"))
         )
     patterns, nfc, ignore_merges = profile
     tokens = metadata.require("tokenizer.ggml.tokens", list)
@@ -391,9 +522,10 @@ def model_config(metadata, vision=None):
         "hidden_size": "embedding_length",
         "max_position_embeddings": "context_length",
         "num_attention_heads": "attention.head_count",
-        "num_key_value_heads": "attention.head_count_kv",
         "head_dim": "attention.key_length",
     }
+    if not architecture.per_layer_kv:
+        fields["num_key_value_heads"] = "attention.head_count_kv"
     if architecture.moe:
         # The routed experts, which a pruned release keeps fewer of than its
         # family; the engine plans, sizes and loads them by this count.
@@ -718,10 +850,101 @@ def inkling_vision_config(vision):
     return result
 
 
+def _per_layer_nonnegative(metadata, arch, name):
+    """A nonnegative int per loaded layer, plus the indices where it is
+    positive and the shared positive size across them."""
+    key = f"{arch}.{name}"
+    values = metadata.values.get(key)
+    count = loaded_layers(metadata, arch)
+    if (
+        type(values) is not list
+        or len(values) != count
+        or any(type(v) is not int or v < 0 for v in values)
+    ):
+        raise ModelError("missing or invalid GGUF metadata: " + key)
+    active = [i for i, v in enumerate(values) if v > 0]
+    sizes = {values[i] for i in active}
+    if not active or len(sizes) != 1:
+        raise ModelError("invalid GGUF metadata: " + key)
+    return active, sizes.pop()
+
+
+def nemochonk_text_config(metadata, arch):
+    """NemoChonk Nano's hybrid GDP + Sparse Attention + Latent MoE geometry
+    from its GGUF header."""
+
+    def key(name):
+        return f"{arch}.{name}"
+
+    gating = metadata.require(key("expert_gating_func"), int)
+    if gating not in EXPERT_GATING_FUNCTIONS:
+        raise ModelError(f"unsupported GGUF expert gating function: {gating}")
+    attention_layers, kv_heads = _per_layer_nonnegative(
+        metadata, arch, "attention.head_count_kv"
+    )
+    dense_layer_ids, dense_ff = _per_layer_nonnegative(
+        metadata, arch, "feed_forward_length"
+    )
+    moe_layer_ids, moe_ff = _per_layer_nonnegative(
+        metadata, arch, "expert_feed_forward_length"
+    )
+    return {
+        "num_key_value_heads": kv_heads,
+        "value_head_dim": metadata.positive(key("attention.value_length")),
+        "attention_layers": attention_layers,
+        "dense_layers": dense_layer_ids,
+        "moe_layers": moe_layer_ids,
+        "intermediate_size": dense_ff,
+        "moe_intermediate_size": moe_ff,
+        "moe_latent_size": metadata.positive(key("moe_latent_size")),
+        "num_experts_per_tok": metadata.positive(key("expert_used_count")),
+        "num_shared_experts": metadata.positive(key("expert_shared_count")),
+        "routed_scale": real(metadata, key("expert_weights_scale")),
+        "norm_topk_prob": metadata.require(key("expert_weights_norm"), bool),
+        "router_score_function": EXPERT_GATING_FUNCTIONS[gating],
+        "hyper_connections": metadata.positive(key("hyper_connection.count")),
+        "rms_norm_eps": real(metadata, key("attention.layer_norm_rms_epsilon")),
+        "ssm_conv_kernel": metadata.positive(key("ssm.conv_kernel")),
+        "ssm_group_count": metadata.positive(key("ssm.group_count")),
+        "ssm_state_size": metadata.positive(key("ssm.state_size")),
+        "ssm_time_step_rank": metadata.positive(key("ssm.time_step_rank")),
+        "ssm_inner_size": metadata.positive(key("ssm.inner_size")),
+        "indexer_head_count": metadata.positive(key("attention.indexer.head_count")),
+        "indexer_key_length": metadata.positive(key("attention.indexer.key_length")),
+        "indexer_top_k": metadata.positive(key("attention.indexer.top_k")),
+        "eos_token_id": metadata.require("tokenizer.ggml.eos_token_id", int),
+    }
+
+
+def pixtral_vision_config(vision):
+    """Pixtral's vision_config from a clip/pixtral mmproj GGUF header."""
+    if vision.require("clip.use_silu", bool) is not True:
+        raise ModelError("unsupported Pixtral GGUF activation")
+    patch = vision.positive("clip.vision.patch_size")
+    image_size = vision.positive("clip.vision.image_size")
+    if image_size % patch:
+        raise ModelError("invalid GGUF vision position grid")
+    return {
+        "model_type": "pixtral",
+        "num_hidden_layers": vision.positive("clip.vision.block_count"),
+        "hidden_size": vision.positive("clip.vision.embedding_length"),
+        "num_attention_heads": vision.positive("clip.vision.attention.head_count"),
+        "intermediate_size": vision.positive("clip.vision.feed_forward_length"),
+        "projection_dim": vision.positive("clip.vision.projection_dim"),
+        "patch_size": patch,
+        "spatial_merge_size": vision.positive("clip.vision.spatial_merge_size"),
+        "image_size": image_size,
+        "rope_theta": real(vision, "clip.rope.freq_base"),
+        "rms_norm_eps": real(vision, "clip.vision.attention.layer_norm_epsilon"),
+    }
+
+
 def vision_config(vision):
     kind = projector_type(vision)
     if kind == "inkling2v":
         return inkling_vision_config(vision)
+    if kind == "pixtral":
+        return pixtral_vision_config(vision)
     if kind != "qwen3vl_merger" or vision.require("clip.use_gelu", bool) is not True:
         raise ModelError("unsupported GGUF vision architecture")
     fields = {
@@ -760,6 +983,8 @@ def processor_config(vision):
     if config.get("model_type") == "inkling2_vision":
         patch, temporal = config["native_patch_size"], {}
         merge = config["adapter_merge_size"]
+    elif config.get("model_type") == "pixtral":
+        patch, merge, temporal = config["patch_size"], config["spatial_merge_size"], {}
     else:
         patch, merge = config["patch_size"], config["spatial_merge_size"]
         temporal = {"temporal_patch_size": config["temporal_patch_size"]}
@@ -822,6 +1047,9 @@ class Architecture:
     # Whether its configuration is flat, the text model's at its top, as
     # Flint's is; otherwise under text_config, as Qwen's and Inkling 2's are.
     flat: bool = False
+    # Whether attention.head_count_kv is a per-layer array with zeros on
+    # non-attention layers, decoded by text_config instead of layer_size.
+    per_layer_kv: bool = False
 
 
 # The GGUF text architectures Splash serves, by general.architecture.
@@ -841,5 +1069,11 @@ ARCHITECTURES = {
     ),
     "inkling2": Architecture(
         "inkling2_loop_text", moe=True, text_config=inkling2_text_config
+    ),
+    "nemochonk": Architecture(
+        "nemochonk",
+        moe=True,
+        text_config=nemochonk_text_config,
+        per_layer_kv=True,
     ),
 }

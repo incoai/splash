@@ -798,7 +798,8 @@ void Scheduler::complete(const BatchPlan &plan, std::span<const StepResult> resu
         promptCompleted(request);
     } else {
       request.decodeStage = result.nextDecodeStage;
-      request.phase = result.finished ? Phase::Completed : Phase::Decode;
+      request.phase = result.finished ? Phase::Completed
+                      : waitsForMask(result.nextDecodeStage) ? Phase::WaitingMask : Phase::Decode;
     }
   }
   const RequestPriority priority = get(plan.items.front().requestId).spec.priority;

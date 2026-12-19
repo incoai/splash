@@ -19,6 +19,7 @@ import contextlib
 import copy
 import io
 import json
+import math
 import os
 import re
 import tempfile
@@ -643,6 +644,8 @@ def inspect_target(repo, variant, language_only, scratch):
             n.endswith(".safetensors") for n in repo.files
         ):
             return _gguf_target(repo, variant, text_only, into)
+        if is_mistral(repo):
+            return mistral_target(repo, into, text_only)
         return mlx_target(repo, text_only, into)
 
     try:
@@ -707,7 +710,7 @@ def prepared_tower(target, paths, scratch, text):
     where it refuses, for a family that serves text instead
     (ModelFamily.text_fallback), text(), its text target, the refusal its
     vision_note; another family's refusal stands."""
-    if target.vision_format == "none":
+    if target.vision_format == "none" or target.format == "mistral":
         return target
     try:
         check_vision(target, paths, scratch)
@@ -750,6 +753,51 @@ def _gguf_target(repo, variant, language_only, scratch):
     )
 
 
+def select_mtp(repo, target_header, target_folder=""):
+    """Companion MTP predictor GGUF for NemoChonk Nano when the main target
+    omits blk.40: searches the target folder, repo root, and mtp/ for mtp-*.gguf
+    files carrying blk.40.nextn.eh_proj.weight, preferring the precision
+    matching the target's trunk (BF16 for BF16, Q8_0 for Q8_0)."""
+    if "blk.40.nextn.eh_proj.weight" in target_header.tensors:
+        return None
+    prefixes = tuple(
+        dict.fromkeys(p for p in (target_folder, "", "mtp/") if p is not None)
+    )
+    candidates = []
+    for name in sorted(repo.files):
+        if not name.endswith(".gguf"):
+            continue
+        folder, sep, filename = name.rpartition("/")
+        parent = folder + sep
+        if parent not in prefixes or not filename.lower().startswith("mtp-"):
+            continue
+        candidates.append((prefixes.index(parent), name))
+    if not candidates:
+        return None
+    candidates.sort()
+    trunk_type = target_header.tensors.get("blk.0.ffn_up.weight")
+    preferred = ("Q8_0", "BF16") if trunk_type == 8 else ("BF16", "Q8_0")
+    usable = {precision: [] for precision in preferred}
+    for _, name in candidates:
+        try:
+            with repo.open(name) as stream:
+                header = gguf.Metadata(stream, tensors=True)
+        except models.ModelError:
+            continue
+        if (
+            header.values.get("general.architecture") != "nemochonk"
+            or "blk.40.nextn.eh_proj.weight" not in header.tensors
+        ):
+            continue
+        kind = gguf.TENSOR_TYPES.get(header.tensors["blk.40.nextn.eh_proj.weight"])
+        if kind in usable:
+            usable[kind].append((name, header))
+    for precision in preferred:
+        if usable[precision]:
+            return usable[precision][0]
+    return None
+
+
 def gguf_target(repo, names, scratch, *, projector=None):
     """The GGUF target whose files in repo are names, one or a split GGUF's
     parts in split order, its configuration and headers written into
@@ -777,6 +825,16 @@ def gguf_target(repo, names, scratch, *, projector=None):
     config = scratch / "config.json"
     config.write_bytes(models.json_bytes(gguf.model_config(first)))
     family = check_headers("gguf", config, target)
+    if family.name == "NemoChonk-Nano-95B-A7B":
+        folder, sep, _ = names[0].rpartition("/")
+        if mtp := select_mtp(repo, first, folder + sep):
+            mtp_name, mtp_header = mtp
+            predictor = scratch / "predictor"
+            predictor.mkdir()
+            (predictor / "mtp.gguf").write_bytes(mtp_header.raw)
+            check_model("gguf", "none", config, headers=target)
+            files[assembly.GGUF_PREDICTOR] = mtp_name
+            print(f"Selected predictor {mtp_name} from {repo.name}.", flush=True)
     vision_format = "none"
     if projector is not None and family.vision:
         name, vision_header = projector(repo, family)
@@ -795,6 +853,32 @@ def gguf_target(repo, names, scratch, *, projector=None):
         files[assembly.GGUF_VISION] = name
         vision_format = "gguf"
     return Target("gguf", vision_format, config, target, family, files)
+
+
+def is_mistral(repo):
+    return {"params.json", "tekken.json"} <= repo.files
+
+
+def mistral_target(repo, scratch, text_only):
+    """Check Mistral's consolidated shard headers, including the embedded predictor."""
+    shards = sorted(
+        n for n in repo.files if "/" not in n and n.endswith(".safetensors")
+    )
+    if not shards:
+        raise models.ModelError("a Mistral checkpoint needs safetensors shards")
+    headers = safetensors_headers(repo, shards, scratch)
+    config = headers / "params.json"
+    config.write_bytes(repo.file("params.json").read_bytes())
+    vision = "none" if text_only else "safetensors"
+    family = check_model("mistral", vision, config, headers=headers)
+    files = {
+        "target/params.json": "params.json",
+        "tokenizer/tekken.json": "tekken.json",
+    }
+    files.update({f"target/{name}": name for name in shards})
+    if not text_only:
+        files["vision/params.json"] = "params.json"
+    return Target("mistral", vision, config, headers, family, files)
 
 
 def mlx_target(repo, language_only, scratch):
@@ -1104,6 +1188,32 @@ def _validate_processor(config, family):
             "do_convert_rgb": True,
         }
         if any(config.get(key, value) != value for key, value in expected.items()):
+            raise models.ModelError("unsupported vision preprocessing configuration")
+        return
+    if family.image_format.name == "pixtral":
+        mean = config.get("image_mean")
+        std = config.get("image_std")
+        clip_mean = (0.48145466, 0.4578275, 0.40821073)
+        clip_std = (0.26862954, 0.26130258, 0.27577711)
+        if (
+            config.get("patch_size") != family.image_format.patch
+            or config.get("merge_size") != 2
+            or "temporal_patch_size" in config
+            or not isinstance(mean, list)
+            or not isinstance(std, list)
+            or len(mean) != 3
+            or len(std) != 3
+            or any(
+                not isinstance(v, (int, float))
+                or not math.isclose(v, ref, rel_tol=0.0, abs_tol=1e-6)
+                for v, ref in zip(mean, clip_mean, strict=True)
+            )
+            or any(
+                not isinstance(v, (int, float))
+                or not math.isclose(v, ref, rel_tol=0.0, abs_tol=1e-6)
+                for v, ref in zip(std, clip_std, strict=True)
+            )
+        ):
             raise models.ModelError("unsupported vision preprocessing configuration")
         return
     expected = {
@@ -1529,14 +1639,16 @@ def _install(
         # holding the tower and text tensors, downloads once.
         names = set(target.files.values())
         following = sum(size for size, _ in repo.missing(names))
-        draft, files = _draft(target, installed, draft, following)
+        files = {}
+        if draft is not None:
+            draft, files = _draft(target, installed, draft, following)
         files |= borrowed
         vision = "disabled" if target.vision_format == "none" else "enabled"
         if target.vision_note:
             vision += f" ({target.vision_note})"
         print(
             f"Installing {selection.model} as {target.family.name} ({target.format}); "
-            f"draft {draft.name}; vision {vision}.",
+            f"draft {draft.name if draft else 'built in'}; vision {vision}.",
             flush=True,
         )
         downloaded = repo.download(names)
@@ -1565,7 +1677,7 @@ def _install(
         files,
         keep_tower=keep_tower,
     )
-    return draft
+    return draft or repo
 
 
 def _tokenizer(release, repo, installed, selection):
@@ -1627,8 +1739,10 @@ def assembly_record(model, target, repo, draft, installed=None, tokenizer=None):
         "family": target.family.name,
         "target_format": target.format,
         "vision_format": target.vision_format,
-        "sources": {"target": repo.identity(), "draft": draft.identity()},
+        "sources": {"target": repo.identity()},
     }
+    if draft is not None:
+        record["sources"]["draft"] = draft.identity()
     if tokenizer is not None:
         record["sources"]["tokenizer"] = tokenizer.identity()
     if target.vision_note and repo.listed:
@@ -1678,6 +1792,10 @@ def _reasoning(family, files):
     os.environ.setdefault("TRANSFORMERS_VERBOSITY", "error")
     from server import chat_templates
 
+    if "tokenizer/tekken.json" in files:
+        from server.tekken import Tekken
+
+        return Tekken.reasoning
     with tempfile.TemporaryDirectory(prefix="splash-tokenizer-") as scratch:
         try:
             for name, path in files.items():
@@ -1854,11 +1972,14 @@ def _changes(installed, family, draft):
     if family is None:
         return [f"no supported family is named {installed['family']}"]
     changes = []
-    recorded = installed["sources"]["draft"]
-    if draft.identity() != recorded:
+    recorded = installed["sources"].get("draft")
+    if draft and draft.identity() != recorded:
         changes.append(
             f"{draft.name} moved from {recorded['revision'][:12]} to {draft.revision[:12]}"
-            if draft.name == recorded["repo"]
+            if recorded
+            and draft.name == recorded["repo"]
+            and recorded["revision"]
+            and draft.revision
             else f"its draft is now {_at(draft)}"
         )
     borrowed = installed["sources"].get("tokenizer")
@@ -1887,7 +2008,15 @@ def _resolve_draft(family, selection, installed, target):
     a draft the family named before where the cache lacks its own
     (family_draft), and a --draft-revision commit may be one of such a
     draft's (_draft_names)."""
-    recorded = installed and installed["sources"]["draft"]
+    if family.draft_repo is None and not (
+        selection.draft_model or selection.draft_revision
+    ):
+        return None
+    if family.draft_repo is None and not selection.draft_model:
+        raise models.ModelError(
+            "--draft-revision requires --draft-model for a model with its own predictor"
+        )
+    recorded = installed and installed["sources"].get("draft")
     asked = target.listed
     if recorded and not asked:
         return hub.Repository(recorded["repo"], recorded["revision"], frozenset())
@@ -2015,7 +2144,7 @@ def _draft(target, installed, draft, following=0):
     (downloaded and checked for the target). following is the bytes of the
     downloads after it (Repository.download's reserve)."""
     family = target.family
-    recorded = installed and installed["sources"]["draft"]
+    recorded = installed and installed["sources"].get("draft")
     if draft.identity() != recorded:
         try:
             with hub.as_model_errors(f"cannot fetch the {family.name} draft"):

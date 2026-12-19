@@ -106,14 +106,65 @@ class UpstreamTest(unittest.TestCase):
             upstream.prepare(chosen)
         return output.getvalue(), warnings.getvalue()
 
-    def test_every_family_names_its_own_draft_repository(self):
-        repos = [family.draft_repo for family in families.FAMILIES]
+    def test_each_external_draft_has_its_own_repository(self):
+        repos = [
+            family.draft_repo
+            for family in families.FAMILIES
+            if family.draft_repo is not None
+        ]
+        self.assertEqual(
+            [f.name for f in families.FAMILIES if f.draft_repo is None],
+            ["NemoChonk-Nano-95B-A7B"],
+        )
         # The drafts a family named before are no family's now.
         repos += [repo for family in families.FAMILIES for repo in family.former_drafts]
         for repo in repos:
             with self.subTest(repo=repo):
                 self.assertEqual(models.validate_repo_id(repo), repo)
         self.assertEqual(len(set(repos)), len(repos))
+
+    def test_bundled_predictor_installs_and_restarts_without_a_draft_repository(self):
+        def checkpoint(path):
+            path.mkdir(parents=True)
+            (path / "params.json").write_text('{"vocab_size": 262144}')
+            (path / "tekken.json").write_text("{}")
+            (path / "consolidated.safetensors").write_bytes(
+                (2).to_bytes(8, "little") + b"{}"
+            )
+
+        def ext_draft(path):
+            path.mkdir(parents=True)
+            (path / "config.json").write_text('{"architectures": ["DFlash2DraftModel"]}')
+            (path / "model.safetensors").write_bytes((2).to_bytes(8, "little") + b"{}")
+
+        fake = FakeHub(self, self.cache)
+        repo = "someone/preview"
+        draft_repo = "someone/nano-dflash2"
+        fake.publish(repo, "a" * 40, checkpoint)
+        fake.publish(draft_repo, "b" * 40, ext_draft)
+        chosen = selection(self.root, repo)
+        family = families.named("NemoChonk-Nano-95B-A7B")
+        with mock.patch.object(upstream, "check_model", return_value=family):
+            self.prepare(chosen)
+            again, _ = self.prepare(chosen)
+            self.assertIn("already installed", again)
+            with self.assertRaisesRegex(models.ModelError, "--draft-revision requires"):
+                self.prepare(dataclasses.replace(chosen, draft_revision="b" * 40))
+        self.assertEqual({name for name, _ in fake.requests}, {repo})
+        record = assembly.verify(chosen.link)
+        self.assertEqual(record["target_format"], "mistral")
+        self.assertEqual(set(record["sources"]), {"target"})
+        self.assertEqual(assembly.vocabulary(chosen.link), 262144)
+        self.assertEqual((chosen.link / "tokenizer/tekken.json").read_text(), "{}")
+        self.assertTrue((chosen.link / "target/consolidated.safetensors").is_file())
+
+        # Optional explicit --draft-model installs and verifies an external DFlash2 draft.
+        with_draft = selection(self.root, repo, draft_model=draft_repo)
+        with mock.patch.object(upstream, "check_model", return_value=family):
+            self.prepare(with_draft)
+        draft_record = assembly.verify(with_draft.link)
+        self.assertEqual(set(draft_record["sources"]), {"target", "draft"})
+        self.assertTrue((with_draft.link / "draft/model.safetensors").is_file())
 
     def test_a_former_draft_stands_in_until_a_start_reaches_the_hub(self):
         """Without the Hub, a Qwen4-35B-A3B model installs from a Hub cache
@@ -247,6 +298,16 @@ class UpstreamTest(unittest.TestCase):
         # The engine's check (its model-check command), with and without the
         # draft, of each family's MLX checkpoint (Inkling 2's release's).
         for family in families.FAMILIES:
+            if family.draft_repo is None:
+                target = self.root / family.name
+                target.mkdir()
+                config = target / "params.json"
+                config.write_text('{"dim": 3072}')
+                with self.assertRaisesRegex(
+                    models.ModelError, "missing Nano configuration"
+                ):
+                    upstream.check_model("mistral", "none", config, headers=target)
+                continue
             config = mlx_target(self.root / family.name, family) / "config.json"
             draft = draft_dir(self.root / family.name / "draft", family)
             vision = "safetensors" if family.vision else "none"
