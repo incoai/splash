@@ -1,5 +1,6 @@
 #include "ops/ExecutionPlans.hpp"
 
+#include "metal/abi/DraftAttention.h"
 #include "metal/abi/GDN.h"
 #include "metal/abi/Gguf.h"
 #include "ops/DraftSelector.hpp"
@@ -232,7 +233,12 @@ constexpr uint32_t kDraftAttentionSplits = 4;
 
 DraftAttentionPlan ExecutionPlans::draftAttention(DraftAttentionShape shape,
                                                  uint32_t lanes) const {
-  return DraftAttention::plan(shape, lanes, kDraftAttentionSplits);
+  const uint32_t groups = draft_query_groups(shape.queryHeads);
+  const uint32_t cores = calibration().cores;
+  const uint32_t target = std::max<uint32_t>((cores * 9u) / 5u, kDraftAttentionSplits * groups);
+  const uint32_t splits =
+      std::clamp<uint32_t>(target / std::max<uint32_t>(lanes * groups, 1u), 2u, 9u);
+  return DraftAttention::plan(shape, lanes, splits);
 }
 
 uint32_t ExecutionPlans::draftSelectorShards(uint32_t lanes) const {

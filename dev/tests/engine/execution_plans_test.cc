@@ -496,13 +496,21 @@ void workspaceBounds() {
   require(plans.decodeLinear().gateUpWorkspace(gateUp(matrices[0]), kMaximumDecodeTileRows) == 2228224 &&
               plans.decodeLinear().gateUpWorkspace(gateUp(matrices[1]), kMaximumDecodeTileRows) == 786432,
           "gate/up workspace omitted the gate pass of the decode tiles' 64 rows");
+  const auto draftPlan = plans.draftAttention(draftShapes[0], 1);
   const auto draft = plans.draftAttentionWorkspacePerLane(draftShapes[0]);
-  // Grouped queries per lane plus eight heads x four splits of 32 x 130 fp32
-  // attention partials behind them.
+  // Grouped queries per lane plus eight query groups x adaptive splits of 32 x
+  // 130 fp32 attention partials behind them.
   require(draft.convolutionBytes == 81920 && draft.qkvBytes == 98304 &&
-              draft.groupedQueriesBytes == 65536 + 8 * 4 * 16640 &&
+              draft.groupedQueriesBytes == 65536 + 8 * uint64_t{draftPlan.splits()} * 16640 &&
               draft.queryKeysBytes == 16384 && draft.queryValuesBytes == 16384,
           "draft workspace ABI changed");
+  DeviceCapabilities max40 = device(10);
+  max40.gpuCoreCount = 40;
+  const ExecutionPlans plans40(max40, Int8Activations::On);
+  require(plans40.draftAttention(draftShapes[0], 1).splits() == 9 &&
+              plans40.draftAttention(draftShapes[0], 2).splits() == 4 &&
+              plans40.draftAttention(draftShapes[0], 4).splits() == 2,
+          "adaptive draft attention splits did not scale with GPU cores and lanes");
 }
 
 void invalidLookupsAndContextEdges() {
