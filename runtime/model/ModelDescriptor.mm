@@ -1239,7 +1239,7 @@ DFlashDraftLayout readDraftLayout(NSDictionary *draft, const QwenTargetDimension
   // logits' multiplier before any softcap (output_multiplier) and its token
   // rows' scale (input_embedding_scale). A draft of a family whose head's
   // finish scales its logits (QwenTargetDimensions::logitScale) states its
-  // target's multiplier, held below.
+  // target's multiplier or leaves it out, held below.
   for (const char *scale : {"output_multiplier", "input_embedding_scale"})
     if (stated(flash, @(scale)) && (std::string_view(scale) != "output_multiplier" || target.logitScale == 1.0F))
       requireNumbers(flash, "checkpoint", "draft config dflash_config", {{scale, 1.0}});

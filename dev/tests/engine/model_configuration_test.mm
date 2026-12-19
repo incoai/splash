@@ -2018,6 +2018,30 @@ void testMuseGlimmer(const std::filesystem::path &fixtures) {
           "a Qwen3.8-27B draft whose logits take a scale was accepted");
 }
 
+// Muse Glimmer 1.5's config, the one the installer derives from its GGUF's
+// header at the runtime's native window, makes the 1.5 family's layout
+// value; Meta's assistant, stating no finish of its own, reads as its
+// target's, and one stating another's is still refused.
+void testMuseGlimmer15(const std::filesystem::path &fixtures) {
+  const SourceModel glimmer =
+      mlxModel(fixtures, "muse glimmer 1.5").with(&SourceModel::record, R"("mlx-affine")", R"("gguf")");
+  const model::ModelDescriptor descriptor = inspect(glimmer);
+  const auto *layout = std::get_if<model::MuseGlimmerLayout>(&descriptor.target);
+  require(layout && *layout == model::kMuseGlimmer15Layout && layout->nativeContextTokens == 1'048'576 &&
+              descriptor.targetSource == model::TargetSource::Gguf &&
+              descriptor.family() == "Muse Glimmer 1.5" && descriptor.draft == test::museGlimmer15Draft() &&
+              descriptor.valid(),
+          "a GGUF Muse Glimmer 1.5 made another descriptor");
+  refuses(glimmer.with(&SourceModel::draft, R"("block_size": 16,)",
+                       R"("block_size": 16, "output_multiplier": 0.25,)"),
+          "draft config dflash_config output_multiplier mismatch: checkpoint 0.25",
+          "a Muse Glimmer 1.5 draft stating another scale was accepted");
+  refuses(glimmer.with(&SourceModel::draft, R"("mask_token_id": 201818,)",
+                       R"("mask_token_id": 201818, "final_logit_softcapping": 30.0,)"),
+          "draft config dflash_config final_logit_softcapping mismatch: checkpoint 30",
+          "a Muse Glimmer 1.5 draft stating another softcap was accepted");
+}
+
 // Looped-Qwen4-35B-A3B's adapter manifest (mlx/default_t3), as released.
 constexpr std::string_view kLoopManifest =
     R"({"format": "mlx_serve_looped_qwen4_exp_v1", "num_passes": 3, "core_start": 12, "core_end": 28,)"
@@ -2221,9 +2245,10 @@ int main(int argc, char **argv) {
     testLoopAdapter(argv[1]);
     testDraftHeads(argv[1]);
     testMuseGlimmer(argv[1]);
+    testMuseGlimmer15(argv[1]);
     std::cout << "model configuration: every family, LoRA adapters, sources, one rule per value, quantization, vision, "
                  "pruned experts, the installer's check, YaRN, Flint, Inkling-2-Mini, the next layer's mix, loop "
-                 "adapters, draft heads, Muse Glimmer PASS\n";
+                 "adapters, draft heads, Muse Glimmer, Muse Glimmer 1.5 PASS\n";
   } catch (const std::exception &error) {
     std::cerr << error.what() << '\n';
     return 1;
