@@ -123,22 +123,22 @@ void DenseLinear::add(metal::CommandGraph &graph, const DenseWeights &weights, u
     return;
   }
   // The planes' tile: the output's bias, and its scale where the epilogue
-  // reads one (the bias, unread, otherwise). It stores whole simdgroups' 32
-  // rows where the output holds them, else those up to the last whole 32 and
-  // the rest on the bounded instance (gguf_linear.metal), whose one row tile
-  // reads all the weights again: 31 rows past 2016 of a [1024 x 4096]
-  // projection took 120 us more (20-core M5 Pro).
+  // reads one (the bias, unread, otherwise). It stores its row groups' whole
+  // rows where the output holds them (prefillStorageRows), else those up to the
+  // last whole 32 and the rest on the bounded instance (gguf_linear.metal),
+  // whose one row group reads all the weights again: 31 rows past 2016 of a
+  // [1024 x 4096] projection took 120 us more on the tile of 128 rows before it
+  // (20-core M5 Pro).
   const QuantizedSegment &q = weights.quantized;
   const std::string name = kernel(rows, outputSize, inputSize, epilogue, q.formatId);
-  const uint32_t storedRows = (rows + GGUF_PREFILL_SIMDGROUP_ROWS - 1) / GGUF_PREFILL_SIMDGROUP_ROWS * GGUF_PREFILL_SIMDGROUP_ROWS;
-  const uint32_t whole = output.sizeBytes() >= uint64_t{storedRows} * outputSize * outputBytes
+  const uint32_t whole = output.sizeBytes() >= uint64_t{prefillStorageRows(rows)} * outputSize * outputBytes
                              ? rows
-                             : rows / GGUF_PREFILL_SIMDGROUP_ROWS * GGUF_PREFILL_SIMDGROUP_ROWS;
+                             : rows / GGUF_PREFILL_SHORT_ROWS * GGUF_PREFILL_SHORT_ROWS;
   const auto dispatch = [&](const std::string &instance, uint32_t first, uint32_t end) {
+    const uint32_t groups = gguf_prefill_groups(end - first, gguf_prefill_most_whole_groups(end - first));
     graph.add(instance, {input, q.plane0, q.plane1Slot(), q.meta, output, weights.bias, scaled ? weights.scale : weights.bias},
               DenseQuantizedParams{inputSize, end, first, outputSize},
-              {(end - first + GGUF_PREFILL_ROWS - 1) / GGUF_PREFILL_ROWS, outputSize / GGUF_TILE_COLUMNS, 1},
-              {GGUF_PREFILL_THREADS, 1, 1});
+              {outputSize / GGUF_TILE_COLUMNS * groups, 1, 1}, {GGUF_STAGED_THREADS, 1, 1});
   };
   if (whole) dispatch(name, 0, whole);
   if (whole < rows) dispatch(name + "_bounded", whole, rows);

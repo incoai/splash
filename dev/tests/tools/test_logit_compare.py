@@ -61,6 +61,42 @@ class LogitCompareTest(unittest.TestCase):
             summary = logit_compare.compare(reference, candidate)
             self.assertEqual(summary["kl_mean"], np.inf)
             self.assertEqual(summary["kl_p99"], np.inf)
+            output = root / "summary.json"
+            with contextlib.redirect_stdout(io.StringIO()):
+                status = logit_compare.main(
+                    [
+                        str(reference),
+                        str(candidate),
+                        "--max-mean-kl",
+                        "1",
+                        "--json",
+                        str(output),
+                    ]
+                )
+            self.assertEqual(status, 1)
+            report = json.loads(output.read_text())
+            self.assertIsNone(report["kl_mean"])
+            self.assertIsNone(report["kl_p99"])
+            self.assertEqual(report["records"], 2)
+            self.assertEqual(report["failures"], ["mean KL inf > 1"])
+
+    def test_repeated_prefixes_count_each_scored_row(self):
+        first, other, repeated = self.ROWS
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            records = [(0, 1), (1, 2), (0, 1)]
+            reference = dump(root / "ref", records, [first, other, repeated])
+            candidate = dump(
+                root / "candidate",
+                [records[1], records[0], records[2]],
+                [other, repeated, repeated],
+            )
+            summary = logit_compare.compare(reference, candidate)
+            self.assertEqual(summary["records"], 3)
+            self.assertAlmostEqual(summary["top1_agreement"], 2 / 3)
+            short = dump(root / "short", records[:2], [first, other])
+            with self.assertRaisesRegex(ValueError, "lacks 1"):
+                logit_compare.compare(reference, short)
 
     def test_records_match_by_prefix_in_any_order(self):
         # The candidate holds the same prefixes reversed, the second with its

@@ -4,6 +4,7 @@ import hashlib
 import json
 import secrets
 import threading
+from array import array
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from functools import partial
@@ -42,6 +43,7 @@ from .serve_options import STRICT_THINKING_MODES
 from .tokenization import PromptTokenizer, tokenizable, unquoted
 from .tool_schema import (
     ToolPolicy,
+    declared_tools,
     json_grammar,
     normalize_response_format,
     normalize_tools,
@@ -81,13 +83,15 @@ def _generation_prompt(probed, rendered, tokens, chat_format):
 @dataclass
 class Prompt:
     messages: list
-    # Every tool the request offers: the top-level ones, which those of the
-    # leading system messages join, then those each later system message
-    # declares, which its declaration holds (_declarations).
+    # The tools the request offers, as one block declares them
+    # (declared_tools): the top-level ones, which those of the leading
+    # system messages join, then those each later system message declares,
+    # which its declaration holds as sent (_declarations).
     tools: list | None
     tool_policy: ToolPolicy | None
-    # How many of them are declared at the top level.
-    head_tool_count: int
+    # Those declared before any message, the top-level ones and the leading
+    # system messages', as one block declares them.
+    head_tools: list | None
     reasoning_effort: str | None
     response_schema: dict | bool | None = None
     response_validator: object = None
@@ -107,25 +111,23 @@ class Prompt:
 
 def _declarations(messages):
     """Normalized messages without the declarations among their leading
-    system messages, the tools the system messages declare, and the later
-    declarations. A leading system message's tools are declared with the
-    top-level tools, as its text leads as one system message: the top-level
-    tools come first (normalize_tools), then those, then each later
-    declaration's in order. A later declaration keeps its place among the
+    system messages, the tools each of those declares, in order, and the
+    later declarations. A leading system message's tools are declared with
+    the top-level tools, as its text leads as one system message: the
+    top-level tools come first (normalize_tools), then those, then each
+    later declaration's. A later declaration keeps its place among the
     messages (_render_prompt)."""
     start = next(
         index for index, message in enumerate(messages) if message["role"] != "system"
     )
-    leading = [
-        tool for message in messages[:start] for tool in message.get("tools", ())
-    ]
+    leading = [message["tools"] for message in messages[:start] if "tools" in message]
     later = [message for message in messages[start:] if "tools" in message]
     messages = [
         message
         for index, message in enumerate(messages)
         if index >= start or "tools" not in message
     ]
-    return messages, [*leading, *(t for m in later for t in m["tools"])], later
+    return messages, leading, later
 
 
 def _head_tokens(messages, tools, tokens, openings):
@@ -144,9 +146,8 @@ def _head_tokens(messages, tools, tokens, openings):
     end = len(tokens)
     for ids in openings:
         index = -1
-        # Its first token found by list.index, the rest checked there: on an
-        # M5 Max a 15,000-token head takes 0.09 ms, where comparing at every
-        # token took 3.1 ms.
+        # Its first token found by index, which scans in C, and the rest
+        # compared only there, not at every token.
         while True:
             try:
                 index = tokens.index(ids[0], index + 1, end)
@@ -161,7 +162,7 @@ def _head_tokens(messages, tools, tokens, openings):
 @dataclass
 class RenderedPrompt:
     text: str
-    tokens: list[int]
+    tokens: array
     # Described without their pixels (Frontend._prepare_images), and their
     # data URLs.
     images: list
@@ -230,7 +231,10 @@ class Frontend:
         self.chat_format = chat_format
         # Sized by the first engine's context, which every relaunch asks for.
         self.prompt_tokenizer = PromptTokenizer(
-            tokenizer, chat_format.message_boundary, served.max_context_tokens
+            tokenizer,
+            chat_format.message_boundary,
+            served.max_context_tokens,
+            served.max_concurrent_requests,
         )
         # The tokens of each of its turn openings, where a prompt's head ends.
         self.turn_openings = tuple(
@@ -434,7 +438,7 @@ class Frontend:
         token_count = self._image_token_count(prompt_tokens, prepared)
         if token_count >= self.max_context:
             raise ContextLengthError(token_count, self.max_context - 1)
-        expanded, spans, cursor = [], [], 0
+        expanded, spans, cursor = array("I"), [], 0
         pad_id = self.tokenizer.convert_tokens_to_ids(self.chat_format.image_pad)
         for position, image in zip(positions, prepared):
             expanded.extend(prompt_tokens[cursor:position])
@@ -541,7 +545,7 @@ class Frontend:
             raise APIError(400, "prompt must be one string or one array of token ids")
         if not tokens:
             raise APIError(400, "prompt must not be empty")
-        return list(tokens)
+        return array("I", tokens)
 
     def count_tokens(self, body, *, deadline):
         with self.preparation(deadline) as without_slot:
@@ -660,7 +664,7 @@ class Frontend:
             self.preparation_active -= 1
         self.preparation_slots.release()
 
-    def _prepare_prompt(self, body, tool_namespaces, *, deadline, without_slot):
+    def _prepare_prompt(self, body, responses_tools, *, deadline, without_slot):
         self.check_model(body)
         # Every API's effort enters here; everything after reads it as the
         # effort it names (named_effort), as the default and the server's
@@ -711,7 +715,7 @@ class Frontend:
             reasoning_effort, enable_thinking = self.reasoning_effort, None
             template_kwargs.pop("reasoning_effort", None)
         template_effort = template_kwargs.get("reasoning_effort")
-        messages, system_tools, later = _declarations(
+        messages, leading, later = _declarations(
             normalize_messages(
                 body.get("messages"),
                 vision=self.vision,
@@ -719,20 +723,21 @@ class Frontend:
             )
         )
         # Every declaration's tools share one name space, tool_choice and
-        # grammar with the top-level ones.
-        tools, tool_policy = normalize_tools(
+        # grammar with the top-level ones; a later declaration's tool
+        # replaces the one of its name (redeclared).
+        lists, tool_policy = normalize_tools(
             body.get("tools"),
             body.get("tool_choice"),
             body.get("parallel_tool_calls", True),
-            tool_namespaces,
-            system_tools=system_tools,
+            responses_tools,
+            declarations=[*leading, *(message["tools"] for message in later)],
         )
-        head_count = len(tools or ()) - sum(len(message["tools"]) for message in later)
-        offset = head_count
-        for message in later:
-            end = offset + len(message["tools"])
-            message["tools"] = tools[offset:end]
-            offset = end
+        # The head's lists, the top-level one and the leading declarations',
+        # then each later declaration's, which it holds normalized.
+        head = lists[: 1 + len(leading)]
+        for message, listed in zip(later, lists[len(head) :], strict=True):
+            message["tools"] = listed
+        tools = declared_tools(lists)
         response_schema, response_validator = normalize_response_format(
             body.get("response_format")
         )
@@ -745,7 +750,7 @@ class Frontend:
             messages,
             tools,
             tool_policy,
-            head_count,
+            declared_tools(head),
             reasoning_effort,
             response_schema,
             response_validator,
@@ -822,7 +827,7 @@ class Frontend:
             if chat_template.declaring_source is None:
                 messages = without_declarations
             else:
-                tools = tools[: prompt.head_tool_count]
+                tools = prompt.head_tools
                 source = chat_template.declaring_source
         options = {
             **template_options(
@@ -927,13 +932,13 @@ class Frontend:
         flags=wire.RequestFlag(0),
         output_field=None,
         stop_field="stop",
-        tool_namespaces=None,
+        responses_tools=None,
     ):
         """The generation job of a Chat body, prepared while the caller holds
         a preparation slot (preparation(), which yields `without_slot`), with
-        the request's own flags (request_fields.generation). tool_namespaces
-        names each tool the model sees under another name, as the request
-        names it."""
+        the request's own flags (request_fields.generation). responses_tools
+        names each tool the model sees as a Responses request names it
+        (ToolPolicy.responses_tools)."""
         # Fields checked without the prompt fail before it is prepared, which
         # can render documents and build validators.
         options = self._generation_options(body, stop_field)
@@ -950,7 +955,7 @@ class Frontend:
                 400, "n, logprobs and top_logprobs are not currently supported"
             )
         prompt = self._prepare_prompt(
-            body, tool_namespaces, deadline=deadline, without_slot=without_slot
+            body, responses_tools, deadline=deadline, without_slot=without_slot
         )
         tools, tool_policy = prompt.tools, prompt.tool_policy
         response_schema, response_validator = (

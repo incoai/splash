@@ -328,7 +328,9 @@ class FlintGgufTests(unittest.TestCase):
         # tokens after <|assistant|> and serves its template unchanged.
         constraints.validate_tokenizer(tokenizer, FLINT)
         self.assertTrue(
-            PromptTokenizer(tokenizer, FLINT.message_boundary, NATIVE_CONTEXT).enabled
+            PromptTokenizer(
+                tokenizer, FLINT.message_boundary, NATIVE_CONTEXT, 4
+            ).enabled
         )
         self.assertEqual(files["tokenizer/chat_template.jinja"].decode(), TEMPLATE)
         template = ChatTemplates(tokenizer).select(None)

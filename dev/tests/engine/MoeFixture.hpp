@@ -8,6 +8,7 @@
 #include "GgufFormatReference.hpp"
 #include "metal/MetalBackend.hpp"
 #include "model/ExpertStore.hpp"
+#include "model/Model.hpp"
 #include "ops/MoE.hpp"
 
 #include <algorithm>
@@ -23,9 +24,12 @@
 
 namespace moe_fixture {
 
-// The most rows a test's MoE step runs: a prefill chunk whose tiles end
-// ragged.
-inline constexpr uint32_t kMaximumRows = 263;
+// A prefill chunk whose tiles end ragged.
+inline constexpr uint32_t kRaggedChunkRows = 263;
+// The most rows a test's MoE step runs, which its buffers hold: the ragged
+// chunk's, or a decode step's of the most lanes where it holds more.
+inline constexpr uint32_t kMaximumRows =
+    std::max(kRaggedChunkRows, splash::model::ExecutionLimits::stepRows(SPLASH_MAXIMUM_BATCH_WIDTH));
 
 // The tests' weights and rows, the same in every run.
 inline std::mt19937 rng(0x35);
@@ -200,6 +204,14 @@ inline std::array<gguf_reference::Fmt, 6> modelFormats(const splash::ops::MoeSha
 inline Model makeModel(splash::metal::MetalBackend &backend, const splash::ops::MoeShape &shape, int f,
                        bool upInGateFormats, bool oneFormat = false) {
   return makeModel(backend, shape, modelFormats(shape, f, upInGateFormats, oneFormat));
+}
+
+// Whether the matrix tile (ops::MoeConfig::matrixTile) reads experts of `m` by
+// entry (kernels/common/quant_entries.h: the grid lookup formats), whose sums
+// add a group's products in another order than the staged tile's.
+inline bool readByEntry(const Model &m) {
+  return std::any_of(m.formats.begin(), m.formats.begin() + (m.shape.sharedSlices ? 6 : 3),
+                     [](gguf_reference::Fmt f) { return splash::ops::gridLookup(f); });
 }
 
 // The weights of `m` with its routed experts copied into a floor chunk of

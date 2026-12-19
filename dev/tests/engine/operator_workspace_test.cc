@@ -1,5 +1,6 @@
 #include "TestChecks.hpp"
 #include "TestFamilies.hpp"
+#include "TestLanes.hpp"
 #include "metal/abi/MoE.h"
 #include "model/WeightLayout.hpp"
 #include "ops/DraftSelector.hpp"
@@ -22,9 +23,9 @@ using splash::test::require;
 
 // A workspace holds tile splits of a geometry's tiles (ops::PagedAttention::
 // workspace): a prompt chunk's arena kAttentionSequenceSplits, which hold the
-// plan of any one sequence of up to the budget's rows after any history, a
-// decode lane's kAttentionMaximumSplits, a lane's one tile at the most
-// splits, so that every lane of a step attends in one dispatch.
+// plan of any one sequence of up to the budget's rows after any history, and a
+// decode step's its stepSlots, in which every lane of the step attends in one
+// dispatch.
 void attention() {
   using namespace splash;
   for (const uint32_t queryHeads : {16U, 24U}) {
@@ -41,22 +42,30 @@ void attention() {
       for (const uint32_t history : {0U, 65536U, 1'000'000U}) {
         const std::array sequence{ops::PagedAttention::chunkParams(history, rows, (rows + 31) / 32 * 32,
                                                                    (history + rows + 31) / 32)};
-        const auto plan = ops::PagedAttention::plan(sequence, queryHeads, layout, ops::kApple10Attention,
-                                                    ops::Int8Activations::Off, chunk);
-        require(plan.dispatches().size() == 1 && plan.workspace().partialsBytes <= chunk.partialsBytes &&
-                    plan.workspace().statisticsBytes <= chunk.statisticsBytes,
-                "a prompt chunk's workspace omitted the plan of a sequence of its rows");
+        for (const uint32_t cores : {10U, 40U, 80U}) {
+          const auto plan = ops::PagedAttention::plan(sequence, queryHeads, layout,
+                                                      splash::test::onCores(ops::kApple10Attention, cores),
+                                                      ops::Int8Activations::Off, chunk, ops::StepKind::Prefill);
+          require(plan.dispatches().size() == 1 && plan.workspace().partialsBytes <= chunk.partialsBytes &&
+                      plan.workspace().statisticsBytes <= chunk.statisticsBytes,
+                  "a prompt chunk's workspace omitted the plan of a sequence of its rows");
+        }
       }
-    std::array<kv::ChunkedPrefillParams, 4> lanes{};
-    for (uint32_t lane = 0; lane < 4; ++lane)
+    // A decode step's lanes over the longest histories, where they take the
+    // most splits, attend in one dispatch of stepSlots, on GPUs of few cores
+    // and many.
+    std::array<kv::ChunkedPrefillParams, SPLASH_MAXIMUM_BATCH_WIDTH> lanes{};
+    for (uint32_t lane = 0; lane < lanes.size(); ++lane)
       lanes[lane] = ops::PagedAttention::chunkParams(1'000'000 - lane, 8, 32, (1'000'008 + 31) / 32);
-    for (uint32_t count = 1; count <= 4; ++count) {
-      const auto plan = ops::PagedAttention::plan(std::span(lanes).first(count), queryHeads, layout,
-                                                  ops::kApple10Attention, ops::Int8Activations::Off,
-                                                  slots(count * kv::kAttentionMaximumSplits));
-      require(plan.dispatches().size() == 1 && plan.dispatches()[0].slots == count * kv::kAttentionMaximumSplits,
-              "a decode step's lanes at the most splits do not attend in one dispatch of their workspace");
-    }
+    for (const uint32_t cores : {10U, 32U, 60U, 64U, 80U})
+      for (const uint32_t count : splash::test::checkedLanes(lanes.size())) {
+        const uint32_t most = ops::PagedAttention::stepSlots(queryHeads, layout, count, cores);
+        const auto plan = ops::PagedAttention::plan(std::span(lanes).first(count), queryHeads, layout,
+                                                    splash::test::onCores(ops::kApple10Attention, cores),
+                                                    ops::Int8Activations::Off, slots(most), ops::StepKind::Decode);
+        require(plan.dispatches().size() == 1 && plan.dispatches()[0].slots <= most,
+                "a decode step's lanes do not attend in one dispatch of the step's splits");
+      }
     rejects([&] { (void)slots(0); }, "invalid attention workspace slots", "a workspace of no tile splits was sized");
     rejects([&] { (void)ops::PagedAttention::workspace(1, 0, layout); }, "no paged-attention kernel for layout",
             "a workspace of no query heads was sized");
@@ -76,7 +85,8 @@ void attentionReads() {
                              ops::PagedAttention::chunkParams(4096, 8, 32, 129)};
   const auto plan = [&](kv::Layout layout) {
     return ops::PagedAttention::plan(sequences, 24, layout, ops::kApple10Attention, off,
-                                     ops::PagedAttention::workspace(ops::kAttentionSequenceSplits, 24, selected));
+                                     ops::PagedAttention::workspace(ops::kAttentionSequenceSplits, 24, selected),
+                                     ops::StepKind::Prefill);
   };
   require(plan(selected).sparse, "a reader of selected blocks did not plan the sparse kernels");
   kv::Layout everyPage = selected;
@@ -108,11 +118,9 @@ void blockIndexReader() {
 // shared slice, which fills one tile per tileRows rows. A route takes a
 // grouped row, and the grouped input and intermediate hold the tileRows - 1
 // rows past them that a tile's matmul may read. The grouped input first holds
-// the router's fp32 scores, one row of 256 per token, and a narrow step's (at
-// most `narrowRows` rows, MoeConfig::narrowRows) them alone: its gate/up pass
-// reads its rows in place.
-void checkMoe(splash::ops::MoeWorkspace workspace, splash::ops::MoeShape shape, uint32_t rows, uint32_t tileRows,
-              uint32_t narrowRows = MOE_NARROW_ROWS) {
+// the router's fp32 scores, one row of 256 per token, and a narrow step's
+// (MoePlan::narrow) them alone: its gate/up pass reads its rows in place.
+void checkMoe(splash::ops::MoeWorkspace workspace, splash::ops::MoeShape shape, uint32_t rows, uint32_t tileRows) {
   using splash::model::kBFloat16Bytes;
   constexpr uint64_t kRouterScores = 256;
   const uint64_t routes = uint64_t{rows} * (shape.expertsPerToken + shape.sharedSlices);
@@ -129,7 +137,7 @@ void checkMoe(splash::ops::MoeWorkspace workspace, splash::ops::MoeShape shape, 
               workspace.routeRowsBytes == routes * sizeof(uint32_t) &&
               workspace.expertSlotsBytes == uint64_t{shape.experts} * sizeof(uint32_t) &&
               workspace.groupedInputBytes ==
-                  std::max(rows <= narrowRows ? 0 : read * shape.hiddenSize * kBFloat16Bytes,
+                  std::max(rows <= MOE_NARROW_ROWS ? 0 : read * shape.hiddenSize * kBFloat16Bytes,
                            uint64_t{rows} * kRouterScores * sizeof(float)) &&
               workspace.expertIntermediateBytes == read * shape.expertIntermediateSize * kBFloat16Bytes &&
               workspace.expertOutputBytes == routes * shape.hiddenSize * kBFloat16Bytes,
@@ -160,21 +168,22 @@ void moe() {
                       lanes * single.tileDescriptorsBytes,
               "batched decode workspace exceeds per-lane allocation bound");
     }
-    // A GPU whose narrow steps hold an 8-row tile's rows (Apple9) gathers a
-    // step of 9 to 16 rows: the plan reads its own rows, and its grouped input
-    // holds the grouped rows; one of fewer reads them in place.
-    for (uint32_t rows = 1; rows <= MOE_NARROW_ROWS; ++rows) {
-      const MoePlan plan = MoE::plan(shape, rows, {.expertTile = MoeExpertTile::M8, .narrowRows = 8});
-      require(plan.narrow() == (rows <= 8) && plan.inputRows() == (rows <= 8 ? 8 : rows),
-              "a step past its device's narrow rows read its rows in place");
-      checkMoe(plan.workspace(), shape, rows, 8, 8);
+    // A staged step of more rows than an 8-row tile's gathers: the plan reads
+    // its own rows, and its grouped input holds the grouped rows; one of fewer
+    // reads them in place.
+    for (uint32_t rows = 1; rows <= 2 * MOE_NARROW_ROWS; ++rows) {
+      const MoePlan plan = MoE::plan(shape, rows, {MoeExpertTile::M8});
+      const bool narrow = rows <= MOE_NARROW_ROWS;
+      require(plan.narrow() == narrow && plan.inputRows() == (narrow ? MOE_NARROW_ROWS : rows),
+              "a staged step past the narrow rows read its rows in place");
+      checkMoe(plan.workspace(), shape, rows, 8);
     }
     rejects([&] { (void)MoE::plan(shape, 8, {.expertTile = MoeExpertTile::M8, .narrowRows = MOE_NARROW_ROWS + 1}); },
             "invalid MoE narrow rows", "a narrow step past the in-place matmul's rows was planned");
     // Chained passes' counters follow the tile count: a word for each tile's
     // gate/up arrivals and one for each of its down column tiles; their
-    // kernels run the decode tiles alone, both passes in one K partition count.
-    for (const MoeExpertTile tile : {MoeExpertTile::M8, MoeExpertTile::M16, MoeExpertTile::M32}) {
+    // kernels run tiles of 8 and 32 rows alone.
+    for (const MoeExpertTile tile : {MoeExpertTile::M8, MoeExpertTile::M32}) {
       const MoePlan plan = MoE::plan(shape, 64, {.expertTile = tile, .chainedPasses = true});
       require(plan.workspace().tileCountBytes ==
                   sizeof(MoeTileCount) + uint64_t{plan.maximumTiles()} * (1 + shape.hiddenSize / 64) * sizeof(uint32_t),
@@ -183,11 +192,36 @@ void moe() {
     rejects([&] {
       (void)MoE::plan(shape, 64, {.expertTile = MoeExpertTile::M32, .int8Passes = true, .chainedPasses = true});
     }, "invalid MoE chained passes", "chained int8 passes were planned");
+    // (A routing of other than one shared slice has no 16-row passes at all.)
+    rejects([&] { (void)MoE::plan(shape, 16, {.expertTile = MoeExpertTile::M16, .chainedPasses = true}); },
+            shape.sharedSlices == 1 ? "invalid MoE chained passes" : "invalid MoE expert tiles",
+            "chained passes on 16-row tiles were planned");
+    // A plan on the matrix tile reads its rows in place at any count: its
+    // grouped input holds the router's scores alone, and it reads no row more.
+    for (const uint32_t rows : {17U, 64U, 2048U}) {
+      const MoePlan plan = MoE::plan(shape, rows, {.expertTile = MoeExpertTile::M32, .chainedPasses = rows <= 64,
+                                                   .matrixTile = true});
+      require(plan.readsInPlace() && !plan.narrow() && plan.inputRows() == rows &&
+                  plan.workspace().groupedInputBytes == uint64_t{rows} * shape.routerWidth() * sizeof(float),
+              "a step on the matrix tile holds grouped rows");
+    }
+    // An int8 plan reads its rows in place too, as codes, and writes its intermediates as codes: no bf16 rows of either.
+    const auto int8 = MoE::plan(shape, 2048, {.expertTile = MoeExpertTile::M32, .int8Passes = true}).workspace();
+    require(int8.groupedInputBytes == uint64_t{2048} * shape.routerWidth() * sizeof(float) &&
+                int8.inputCodesBytes >= uint64_t{2048} * shape.hiddenSize && !int8.expertIntermediateBytes &&
+                int8.intermediateCodesBytes >= uint64_t{2048} * shape.routesPerToken() * shape.expertIntermediateSize,
+            "an int8 MoE plan holds bf16 rows or gathered codes");
+    rejects([&] { (void)MoE::plan(shape, 64, {.expertTile = MoeExpertTile::M8, .matrixTile = true}); },
+            "invalid MoE matrix tile", "8-row tiles on the matrix tile were planned");
     rejects([&] {
-      (void)MoE::plan(shape, 8,
-                      {.expertTile = MoeExpertTile::M8, .gateUpPartitions = 2, .downPartitions = 1,
-                       .chainedPasses = true});
-    }, "invalid MoE chained passes", "chained passes of two K partition counts were planned");
+      (void)MoE::plan(shape, 64, {.expertTile = MoeExpertTile::M32, .chainedPasses = true, .matrixTile = true,
+                                  .downColumnTiles = 4});
+    }, "invalid MoE down threadgroups", "chained down threadgroups of several column tiles were planned");
+    rejects([&] { (void)MoE::plan(shape, 64, {.expertTile = MoeExpertTile::M32, .downColumnTiles = 4}); },
+            "invalid MoE down threadgroups", "staged down threadgroups of several column tiles were planned");
+    rejects([&] {
+      (void)MoE::plan(shape, 64, {.expertTile = MoeExpertTile::M32, .matrixTile = true, .downColumnTiles = 3});
+    }, "invalid MoE down threadgroups", "down threadgroups past the hidden size were planned");
     for (const uint32_t rows : {0U, 2049U})
       rejects([&] { (void)MoE::plan(shape, rows, {MoeExpertTile::M32}); }, "invalid MoE rows",
               "a MoE step of no rows or past the budget was planned");

@@ -1,6 +1,6 @@
 #include "metal/abi/KernelABI.h"
 #include "metal/kernels/common/activation.h"
-#include "metal/kernels/common/lane_bindings.h"
+#include "metal/kernels/common/lane_table.h"
 #include "metal/kernels/common/moe_expert_slab.h"
 #include "metal/kernels/common/short_convolution_row.h"
 
@@ -227,18 +227,15 @@ kernel void moe_route_select_f32_sigmoid_biased_s0(device const float *scores [[
 }
 
 // Whether a verified grouping leaves routed route `route` out: its row lies
-// in no lane's rows, which no lane verifies (MoeGroupParams).
+// past the last lane's rows, so in no lane's, which no lane verifies
+// (MoeGroupParams).
 template <uint Shared, bool Verified>
 inline bool moe_unverified_route(device const SplashLaneRows *lane_rows, constant MoeGroupParams &params,
                                  uint route) {
   if (!Verified)
     return false;
-  const uint row = route / (params.top_k + Shared);
-  for (uint lane = 0; lane < params.lanes; ++lane)
-    // Wraps past the rows for a row before the lane's.
-    if (row - lane_rows[lane].first < lane_rows[lane].rows)
-      return false;
-  return true;
+  const SplashLaneRows last = lane_rows[params.lanes - 1];
+  return route / (params.top_k + Shared) >= last.first + last.rows;
 }
 
 // Sorts one command's routes by expert into tiles of at most tile_rows routes
@@ -520,25 +517,21 @@ kernel void moe_combine_vec(
 // at the group's channel x. Each combines its row's channel as moe_combine
 // does into the threadgroup's rows and the tape; then each convolves it along
 // its row's path from those rows (and before the lane's anchor its state,
-// state_in lane) onto the residual. No combined row reaches memory but the
-// tape. A lane whose rows run past the step's writes nothing.
+// its entry of `lanes`) onto the residual. No combined row reaches memory but
+// the tape. A lane whose rows run past the step's writes nothing.
 kernel void moe_combine_convolution(
     device const bfloat *expert_output [[buffer(0)]], device const uint *route_rows [[buffer(1)]],
     device const float *routing_weights [[buffer(2)]], device const bfloat *combine_residual [[buffer(3)]],
-    device const bfloat *state_in0 [[buffer(4)]], device const bfloat *state_in1 [[buffer(5)]],
-    device const bfloat *state_in2 [[buffer(6)]], device const bfloat *state_in3 [[buffer(7)]],
-    device const bfloat *state_in4 [[buffer(8)]], device const bfloat *state_in5 [[buffer(9)]],
-    device const bfloat *state_in6 [[buffer(10)]], device const bfloat *state_in7 [[buffer(11)]],
-    device const float *taps [[buffer(12)]], device const float *residual [[buffer(13)]],
-    device bfloat *output [[buffer(14)]], device const SplashLaneRows *layout [[buffer(15)]],
-    device const SplashTreeRow *tree [[buffer(16)]], device bfloat *tape [[buffer(17)]],
-    constant MoeCombineConvolutionParams &params [[buffer(18)]], uint2 group [[threadgroup_position_in_grid]],
-    uint2 position [[thread_position_in_threadgroup]]) {
+    device const float *taps [[buffer(4)]], device const float *residual [[buffer(5)]],
+    device bfloat *output [[buffer(6)]], device const SplashLaneRows *layout [[buffer(7)]],
+    device const SplashTreeRow *tree [[buffer(8)]], device bfloat *tape [[buffer(9)]],
+    constant MoeCombineConvolutionParams &params [[buffer(10)]], constant ulong *lanes [[buffer(11)]],
+    uint2 group [[threadgroup_position_in_grid]], uint2 position [[thread_position_in_threadgroup]]) {
   constexpr int kStateRows = int(SHORT_CONVOLUTION_STATE_ROWS);
   threadgroup bfloat combined[MOE_COMBINE_CONVOLUTION_ROWS][MOE_COMBINE_CONVOLUTION_CHANNELS];
   constant ShortConvolutionParams &p = params.convolution;
   const uint lane = group.y, row = position.y, c = group.x * MOE_COMBINE_CONVOLUTION_CHANNELS + position.x;
-  if (lane >= min(p.sequences, SPLASH_MAXIMUM_BATCH_WIDTH)) return;
+  if (lane >= p.sequences) return;
   const SplashLaneRows rows = layout[lane];
   if (ulong(rows.first) + rows.rows > p.rows) return;
   const bool live = row < rows.rows && c < p.channels;
@@ -552,8 +545,7 @@ kernel void moe_combine_convolution(
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
   if (!live) return;
-  device const bfloat *state_in = SPLASH_LANE_BINDING(lane, state_in0, state_in1, state_in2, state_in3, state_in4,
-                                                      state_in5, state_in6, state_in7);
+  device const bfloat *state_in = splash_lane_buffer<const bfloat>(lanes, lane);
   const auto at = [&](int t) -> bfloat {
     return t >= 0 ? combined[t][position.x] : state_in[ulong(kStateRows + t) * p.state_stride + column];
   };

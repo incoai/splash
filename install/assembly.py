@@ -46,6 +46,7 @@ import hashlib
 import os
 import shutil
 import tempfile
+from contextlib import suppress
 from pathlib import Path
 
 from . import families, gguf, hub, models
@@ -73,12 +74,24 @@ RECORD_KEYS = {
 # /v1/models reports it; null where its tokenizer does not load), by which
 # the app offers Thinking's choices; an assembly made before 1.7.4 does not.
 OPTIONAL_RECORD_KEYS = {"vision_unavailable", "quantizable_weights", "reasoning"}
-FILE_RECORD_KEYS = {"path", "bytes", "mtime_ns", "ctime_ns", "digest"}
+FILE_RECORD_KEYS = {"path", "bytes", "mtime_ns", "digest"}
+# An earlier release also recorded each file's change time, which its
+# records are read without (current_file_record).
+FORMER_FILE_KEYS = {"ctime_ns"}
 
 
-def build(models_root: Path, record, files) -> Path:
+def build(models_root: Path, record, files, current=None) -> Path:
     """The assembly of record, whose files map each assembly path to its
-    source file: an existing one if it verifies, else built again."""
+    source file: current, the assembly a selection link names, where it
+    verifies and records the same, as one an earlier release built of the
+    same files does (_read), so that the same files keep their directory and
+    model.json, which the persistent cache's namespace digests; else an
+    existing one if it verifies, else built again."""
+    if current is not None:
+        kept = current.resolve()
+        with suppress(models.ModelError, OSError):
+            if verify(kept) == record:
+                return kept
     encoded = models.json_bytes(record)
 
     def write(stage):
@@ -126,18 +139,20 @@ def _write_durably(path, data):
 
 
 def file_record(path: Path, recorded=None):
-    """What model.json records of a linked file: its path, size and times,
-    which verify compares on every start, and its content digest, which
-    verify(full=True) recomputes (_digest_of). recorded, the record an
+    """What model.json records of a linked file: its path, size and
+    modification time, which verify compares on every start, as the engine
+    does of a weight file it holds (WeightSource::checkUnchanged), and its
+    content digest, which verify(full=True) recomputes (_digest_of); not its
+    change time, which also moves when only its attributes change (an
+    extended attribute, a permission, another link). recorded, the record an
     earlier assembly keeps of the file, gives the digest without reading the
-    file while it keeps the path, size and times recorded, as verify trusts
-    them to."""
+    file while it keeps the path, size and modification time recorded, as
+    verify trusts them to."""
     stat = path.stat()
     record = {
         "path": str(path.absolute()),
         "bytes": stat.st_size,
         "mtime_ns": stat.st_mtime_ns,
-        "ctime_ns": stat.st_ctime_ns,
     }
     if recorded and all(recorded[key] == value for key, value in record.items()):
         return record | {"digest": recorded["digest"]}
@@ -168,10 +183,10 @@ def verify(assembly: Path, *, full=False):
     """The record of the assembly at assembly (an entry of .resolved, or a
     selection link to one) if it verifies: model.json has the shape build
     records, and each assembly path still links the file it records, with
-    the recorded size and times (with full, the recorded content). Needs no
-    Hub access."""
-    record = models.read_json(assembly / "model.json")
-    if not _well_formed(record):
+    the recorded size and modification time (with full, the recorded
+    content). Needs no Hub access."""
+    record = _read(assembly)
+    if record is None:
         raise models.ModelError("invalid resolved model record")
     verify_files(assembly, record["files"], full=full)
     return record
@@ -185,7 +200,7 @@ def verify_files(assembly, files, *, full=False, previous=None):
     for name, entry in files.items():
         path = assembly / name
         stat = path.stat()
-        current = entry | {"mtime_ns": stat.st_mtime_ns, "ctime_ns": stat.st_ctime_ns}
+        current = entry | {"mtime_ns": stat.st_mtime_ns}
         if (
             not path.is_symlink()
             or str(path.readlink()) != entry["path"]
@@ -198,6 +213,25 @@ def verify_files(assembly, files, *, full=False, previous=None):
                 raise models.ModelError("source content hash mismatch: " + name)
         verified[name] = current
     return verified
+
+
+def _read(assembly):
+    """The record in the assembly at assembly, each file's as this release
+    records it (current_file_record); None unless it has the shape build
+    writes."""
+    record = models.read_json(assembly / "model.json")
+    if not _well_formed(record):
+        return None
+    record["files"] = {
+        name: current_file_record(entry) for name, entry in record["files"].items()
+    }
+    return record
+
+
+def current_file_record(entry):
+    """A file's record as this release writes it: one an earlier release
+    wrote without what this one no longer records (FORMER_FILE_KEYS)."""
+    return {key: value for key, value in entry.items() if key not in FORMER_FILE_KEYS}
 
 
 def _well_formed(record):
@@ -236,11 +270,9 @@ def _well_formed(record):
         and all(
             models.is_safe_path(name)
             and isinstance(entry, dict)
-            and set(entry) == FILE_RECORD_KEYS
+            and set(entry) - FORMER_FILE_KEYS == FILE_RECORD_KEYS
             and isinstance(entry["path"], str)
-            and all(
-                type(entry[key]) is int for key in ("bytes", "mtime_ns", "ctime_ns")
-            )
+            and all(type(entry[key]) is int for key in ("bytes", "mtime_ns"))
             and (
                 models.is_hex_digest(entry["digest"], 40)
                 or models.is_hex_digest(entry["digest"], 64)
@@ -310,10 +342,9 @@ def recorded(link: Path):
     assembly still verifies; None without a record of the shape build
     writes."""
     try:
-        record = models.read_json(link / "model.json")
+        return _read(link)
     except models.ModelError:
         return None
-    return record if _well_formed(record) else None
 
 
 def matches_hub_model(record, model):
@@ -481,7 +512,9 @@ def collect_garbage(models_root: Path, *, removed=()) -> int:
     interrupted installation left. Each is a directory (_directories):
     anything else there, such as the .DS_Store Finder leaves, is not an
     installation's. A remaining assembly whose record cannot be read links
-    files no one can tell, so then no Hub cache file goes. Call it under the
+    files no one can tell, so then no Hub cache file goes; nor does one an
+    installation of another models root links, pinned or not, nor any while
+    one of those cannot be read (_linked_elsewhere). Call it under the
     installation lock, where all of these are written. The assemblies in
     removed, which a removal unlinked, go as a deletion asks; any other
     goes as the update that replaced it leaves it, whichever collection
@@ -532,8 +565,15 @@ def collect_garbage(models_root: Path, *, removed=()) -> int:
     for stage in _directories(models_root.glob(f"*/{models.LINK_STAGING}*")):
         with models.freeing():
             shutil.rmtree(stage)
-    if not known:
+    if not known or not (deleted or replaced):
         return 0
+    # Another models root may link the same files without a pin, as one an
+    # earlier release installed or one of local files the Hub cache holds:
+    # what the others link stays, and where one cannot be read, all of it.
+    elsewhere = _linked_elsewhere(models_root)
+    if elsewhere is None:
+        return 0
+    kept |= elsewhere
     owners = {owner for path in (*links, *remaining) for owner in hub.pin_owners(path)}
     # A failure to tell the files kept apart frees none of them. What a
     # removal asks for goes first, so that the files the others link are
@@ -542,6 +582,48 @@ def collect_garbage(models_root: Path, *, removed=()) -> int:
         freed = hub.release(deleted, kept, owners)
         return freed + hub.release(replaced, kept, owners, keep_shared=True)
     return 0
+
+
+def _linked_elsewhere(models_root: Path):
+    """The files the installations of the other models roots this account
+    knows link (hub.known_models_roots), by their records' paths: every
+    assembly's, whether a selection links it, a server holds it or its
+    root's next collection removes it; None where a root or a record of one
+    cannot be read, or the roots cannot be told, as they may link any
+    file. An assembly that goes while it is read links nothing."""
+    roots = hub.known_models_roots()
+    if roots is None:
+        return None
+    linked = set()
+    for root in roots:
+        with suppress(OSError):
+            if os.path.samefile(root, models_root):
+                continue
+        try:
+            entries = _directories(
+                path
+                for path in (root / ".resolved").iterdir()
+                if not path.name.startswith(models.ENTRY_STAGING)
+            )
+        except (FileNotFoundError, NotADirectoryError):
+            continue  # nothing installed there
+        except OSError:
+            return None
+        for entry in entries:
+            try:
+                files = models.read_json(entry / "model.json").get("files")
+            except models.ModelError:
+                if entry.exists():
+                    return None
+                continue
+            if not isinstance(files, dict):
+                return None
+            for file in files.values():
+                path = file.get("path") if isinstance(file, dict) else None
+                if not isinstance(path, str):
+                    return None
+                linked.add(Path(path))
+    return linked
 
 
 def _hub_entries(record):

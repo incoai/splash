@@ -7,7 +7,8 @@
 namespace splash::model {
 
 // The bf16 bits of value when it is exactly a bf16: preparation rounds no F32
-// or F16 weight.
+// or F16 weight, and of the F16 values a checkpoint stores only an MLX affine
+// tensor's scales and biases (roundBfloat16).
 [[nodiscard]] inline std::optional<uint16_t> exactBfloat16(float value) {
   const auto bits = std::bit_cast<uint32_t>(value);
   if (bits & 0xFFFFu) return std::nullopt;
@@ -15,8 +16,9 @@ namespace splash::model {
 }
 
 // The bf16 nearest value (ties to even), for a finite value. Preparation
-// rounds with it the scale and bias of a group of 64 it quantizes to 4 bits
-// (model/GgufPreparation.cpp).
+// rounds with it the scale and bias of a group of 64 it quantizes to 4 bits,
+// an MLX affine tensor's F16 scales and biases, and an FP8 value times its
+// tensor scale (model/GgufPreparation.cpp).
 [[nodiscard]] inline uint16_t roundBfloat16(float value) {
   const auto bits = std::bit_cast<uint32_t>(value);
   return static_cast<uint16_t>((bits + 0x7FFFu + (bits >> 16 & 1u)) >> 16);

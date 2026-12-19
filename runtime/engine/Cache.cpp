@@ -223,6 +223,8 @@ CacheAdoption Cache::adopt(std::vector<PersistedKv> blocks, std::vector<Persiste
     ++result.dropped;
   }
   recency_.continueAfter(lastUsed);
+  // Nothing says how long ago they were used: idle, until a request uses them.
+  idleSince_ = recency_.value();
   kv_.continueIdsAfter(highestId);
   // A lower limit than the earlier process had takes the oldest copies.
   result.dropped += fitDiskLimit();
@@ -895,8 +897,7 @@ Cache::Walk Cache::walkFor(const VictimQuery &query) const {
   // the Index runway (Walk::keeps), where landed pages move without an
   // allocation (moveLandedPages), a lane's release among them.
   walk.scope.upTo = rights.inUse ? ReclaimClass::InUse : ReclaimClass::Ordinary;
-  walk.dropCold = rights.dropCold && !persistent_ && !spill_ && takesCacheWrites();
-  walk.keepResumePoint = rights.certainReuse == Reuse::None || walk.dropCold;
+  walk.keepResumePoint = rights.certainReuse == Reuse::None;
   walk.restored = rights.certainReuse == Reuse::All ? nullptr : &wanted_;
   walk.reused = query.kept;
   walk.timing = rights.waitsForWrites ? ReclaimTiming::CanWait : ReclaimTiming::Immediate;
@@ -1078,14 +1079,13 @@ std::optional<Cache::WalkUnit> Cache::nextUnit(const Walk &walk, WalkCursor &cur
       // The leaves of the class a state restores through, those with the
       // state in RAM in a page scan alone (the others take the state first):
       // at no loss those with a copy, and those a demotion writes where the
-      // tier takes writes and the walk can wait for one (reclaimKvLeaf).
-      // The loss pass may drop uncopied leaves if the tier cannot write
-      // or an immediate exchange may discard cold history.
+      // tier takes writes and the walk can wait for one (reclaimKvLeaf); lost
+      // the others where the tier takes none.
       const bool demotes = takesCacheWrites() && walk.timing == ReclaimTiming::CanWait && !cursor.demotionsHeld;
       const KvCache::LeafWalk leaves{
           .inUse = inUse, .withStateInRam = scope.pagesOnly, .copiedOnly = pass == Pass::NoLoss && !demotes};
       const auto leafFrom = [&](uint64_t after) -> std::optional<CacheEvictionCandidate> {
-        if (pass == Pass::Recovery || (pass == Pass::Lost && !walk.dropCold && takesCacheWrites()))
+        if (pass == Pass::Recovery || (pass == Pass::Lost && takesCacheWrites()))
           return std::nullopt;
         std::optional<CacheEvictionCandidate> each = kv_.leafCandidate(leaves, after);
         while (each && pass == Pass::Lost && kv_.copyHoldsPages(each->id))
@@ -1223,8 +1223,7 @@ bool Cache::kept(const WalkUnit &unit, const Walk &walk) const {
     return resumePoint || walk.keepsState(block);
   case Unit::Leaf:
   case Unit::UsedLeaf:
-    return walk.keepsBlock(block) ||
-           (walk.dropCold && ((kv_.keeps(block) & keptChains(walk, walk.scope.upTo)) || states_.writing(block)));
+    return walk.keepsBlock(block);
   default:
     return false;
   }
@@ -2178,13 +2177,13 @@ Cache::ReclaimReach Cache::reach(const Walk &walk, ReclaimClass upTo) const {
   // What holds a page and its chain above it in place, which frees later: a
   // block in use or in transfer, a page a request holds; a state that needs
   // a write, which stays in RAM until its write starts and needs its chain
-  // on the SSD after; an uncopied block a state needs unless the walk
-  // may discard it; and the chains the walk keeps, which the KV
+  // on the SSD after; with a writable tier, a block without a copy that a
+  // state needs; and the chains the walk keeps, which the KV
   // cache counts as they change (keptChains), but for the chain a start
   // reuses, which it walks (KvCache::pageReach). Once the staged state's
   // write has started, its chain holds only its blocks without a copy.
   KvCache::Keeps mask = KvCache::keepBit(Keep::Busy) | KvCache::keepBit(Keep::Moving) | keptChains(walk, upTo);
-  const bool canDiscard = walk.dropCold || !takesCacheWrites();
+  const bool canDiscard = !takesCacheWrites();
   if (!canDiscard)
     mask |= KvCache::keepBit(Keep::Uncopied);
   if (states.writes)
@@ -2202,20 +2201,17 @@ Cache::ReclaimReach Cache::reach(const Walk &walk, ReclaimClass upTo) const {
   // page a transfer reads or fills, which compaction does not move, empty
   // only then too.
   std::vector<uint64_t> unwaited;
-  // A cold exchange keeps the writer and takes no advance credit for a
-  // staged state's chain. Making room for its write may evict a copy.
   const uint64_t writing = states_.writingBlock();
-  const uint64_t staged = walk.dropCold ? 0 : states.staged;
+  const uint64_t staged = states.staged;
   if (canDiscard && writing && kv_.contains(writing)) {
     // Copied pages may leave above a disk-only writer. The first
     // uncopied ancestor would need dropDiskSubtree, which refuses it.
-    const bool keepWriter = walk.dropCold && kv_.page(writing) != KvCache::noPage;
     uint64_t block = writing;
-    while (block && !keepWriter && (kv_.page(block) == KvCache::noPage || kv_.copyHoldsPages(block))) {
+    while (block && (kv_.page(block) == KvCache::noPage || kv_.copyHoldsPages(block))) {
       block = kv_.key(block).parent;
       ++searchVisits_;
     }
-    if (block && (keepWriter || block != writing))
+    if (block && block != writing)
       unwaited.push_back(block);
   }
   for (const Write &write : writes_)
@@ -2729,6 +2725,35 @@ void Cache::demoteChainsAbove(const Walk &walk, size_t firstWrite, const std::fu
   }
 }
 
+void Cache::writeAhead(const VictimQuery &query) {
+  if (!tier_ || !takesCacheWrites())
+    return;
+  Walk walk = walkFor(query);
+  walk.timing = ReclaimTiming::CanWait;
+  const auto landing = [&] {
+    const std::array<uint32_t, kv::kPageForms> pages = demotedPages();
+    uint64_t bytes = 0;
+    for (const kv::PageForm form : kv::kAllPageForms)
+      bytes += uint64_t{pages[static_cast<size_t>(form)]} * pool_.bytesPerPage(form);
+    return bytes;
+  };
+  const auto enough = [&] { return landing() >= query.lackingBytes; };
+  // The leaves a state not in RAM restores through, by recency.
+  const KvCache::LeafWalk leaves{};
+  for (std::optional<CacheEvictionCandidate> leaf = kv_.leafCandidate(leaves, 0); leaf && !enough();) {
+    const uint64_t block = leaf->id;
+    if (!kv_.copyHoldsPages(block) && kvNeededByState(block) && !kept({Unit::Leaf, *leaf}, walk)) {
+      const size_t first = writes_.size();
+      // Its write waits for the tier, or the tier cannot take it and it went
+      // with no copy, as for any claim: the start counts again.
+      if (reclaimKvLeaf(walk, block, ReclaimTiming::CanWait) != LeafReclaim::Started || !kv_.contains(block))
+        break;
+      demoteChainsAbove(walk, first, enough);
+    }
+    leaf = kv_.leafCandidate(leaves, block);
+  }
+}
+
 std::optional<Cache::IdleReply> Cache::idleAlternative(uint64_t prompt, uint64_t reply) const {
   // Reclaim already spares the resume point. Keep one alternative for a continuation or an edit.
   const auto resume = states_.resumePoint();
@@ -3012,9 +3037,7 @@ Cache::LeafReclaim Cache::reclaimKvLeaf(const Walk &walk, uint64_t block, Reclai
   // cannot start (demoteKv), with no slot and nothing in flight, or a spent
   // write budget, lets the leaf go as without a tier, with the disk subtree
   // that needs it: a take never stops at a leaf it can neither write nor drop.
-  // Only a cold leaf selected by the immediate exchange may take the
-  // no-write path on a writable tier. Its disk subtree must go with it.
-  if (!walk.dropCold && kvNeededByState(block)) {
+  if (kvNeededByState(block)) {
     if (timing == ReclaimTiming::Immediate && takesCacheWrites())
       return LeafReclaim::Impossible;
     const LeafReclaim demotion = demoteKv(walk, block);
@@ -4226,9 +4249,9 @@ bool Cache::freeDiskSpace(bool inUse, bool active, bool ahead, Worth worth) {
   // until one finds room again: the conversations in memory keep older
   // points a restart takes back, or none.
   if (!next && ahead && !std::exchange(quotaFullAhead_, true))
-    logLine("Persistent cache: the SSD cache is full; new restore points of the conversations in memory are not "
-            "written until it has room, and a crash loses what lies past each one's last point on the SSD (a larger "
-            "--max-cache-disk gives room).");
+    logLine("Persistent cache: the SSD cache is full, and no conversation it alone holds has been unused for six "
+            "hours; new restore points of the conversations in memory are not written until it has room, and a crash "
+            "loses what lies past each one's last point on the SSD (a larger --max-cache-disk gives room).");
   if (!next)
     return false;
   const uint64_t id = next->at.id;
@@ -4314,6 +4337,11 @@ Cache::DiskChoice Cache::nextDiskReplacement(bool inUse, bool active, bool ahead
     consider(DiskVictim::StateCopy, states_.diskCandidate(true));
     consider(DiskVictim::KvCopy, kv_.diskCandidate(true));
   }
+  // A copy ahead takes one thing of rank 2: the point idle since idleSince_,
+  // whose conversation has most likely ended, for a point used later.
+  const bool idle = point && point->lastUsed <= idleSince_ && point->lastUsed < worth.lastUse;
+  if (ahead && !next && idle)
+    return {pick(DiskVictim::StateOnly, point)};
   if (next || ahead)
     return {next};
   if (forHistory)
@@ -4394,10 +4422,10 @@ bool Cache::pollTransfers() {
     writeWindowsAhead();
   if (tier_ && progressed)
     dropPoisoned();
-  // A write that found the volume full has the volume measured at once,
-  // once the writes that landed or failed are collected: what the tier holds
-  // then counts no failed write.
-  if (diskMeasure_ && diskBudget_->fullReported())
+  // A write that found the volume full has a reading asked for and its limits
+  // set at the polls DiskSpace::fullReportWaits names, after the writes that
+  // landed or failed are collected: what the tier holds counts no failed one.
+  if (diskMeasure_ && diskFullReportWaits_())
     keepDiskLimit();
   return progressed;
 }
@@ -4669,13 +4697,21 @@ PersistStatus Cache::persist(uint64_t block) {
         continue;
       }
       const auto [parts, into] = copyParts(id, want);
+      // The point is as old as its state, as for the state's own write. A
+      // lookup that was given up leaves the block a step younger, and by the
+      // block's age the point would take its own state's room.
       std::shared_ptr<KvDiskSlot> slot =
-          persistent_ ? acquireDiskSlot(parts, model::DiskBudget::Draw::Cache, false, true, into)
+          persistent_ ? acquireDiskSlot(parts, model::DiskBudget::Draw::Cache, false, true, into,
+                                        {.lastUse = states_.lastUsed(block)})
                       : tier_->acquireSlot(parts, model::DiskBudget::Draw::Cache, into);
       if (!slot)
         return settled(PersistStatus::Refused);
       if (!startKvWrite(id, std::move(slot), parts, into != nullptr, WriteClass::Persist))
         return settled(inFlight ? PersistStatus::Started : PersistStatus::Busy);
+      // Its conversation uses it now, however long ago its block was
+      // published: a demotion would else take the first copies of a point
+      // whose chain began long ago, and break it as it is written.
+      kv_.refreshCopies({&id, 1});
       inFlight = true;
     }
     if (inFlight || !from)

@@ -604,7 +604,7 @@ void swiGlu(MetalBackend &backend, const Linear &linear, StepKind step, SwiGluUp
                             updates == SwiGluUpdates::UpOnly ? "up only" : "gate, up and down";
   std::vector<uint32_t> counts;
   if (updates == SwiGluUpdates::All)
-    counts = decode ? std::vector<uint32_t>{1, 2, 80, 128} : std::vector<uint32_t>{16, 200};
+    counts = decode ? std::vector<uint32_t>{1, 2, 80, 128, 200} : std::vector<uint32_t>{16, 200};
   else
     counts = decode ? std::vector<uint32_t>{1, 2, 17} : std::vector<uint32_t>{129};
   for (const uint32_t rows : counts) {
@@ -664,12 +664,10 @@ void swiGlu(MetalBackend &backend, const Linear &linear, StepKind step, SwiGluUp
       checkUpdate(y0, y, corrections(down, downUpdate, intermediateValues, rows), residual, rows, hidden, label + " down");
     else if (!std::equal(y0.begin(), y0.begin() + uint64_t{rows} * hidden, y.begin()))
       fail(label + ": the unadapted residual projection changed");
-    // A prefill tile computes its last simdgroup's padding rows (the chunk's rows past them, to whole simdgroups
-    // of GGUF_PREFILL_SIMDGROUP_ROWS) into the storage rows, and no reader reads them (the storage contract in
-    // ops/Linear.hpp; storing only the chunk's rows is a measured pessimization, see the dense instances in
-    // gguf_linear.metal), so the unwritten check starts past the padding.
-    const uint32_t padded = (rows + GGUF_PREFILL_SIMDGROUP_ROWS - 1) / GGUF_PREFILL_SIMDGROUP_ROWS *
-                            GGUF_PREFILL_SIMDGROUP_ROWS;
+    // The prefill tiles compute their last row group's padding rows into the storage rows, and no reader reads them
+    // (the storage contract in ops/Linear.hpp; storing only the chunk's rows is a measured pessimization, see the dense
+    // instances in gguf_linear.metal), so the unwritten check starts past the padding.
+    const uint32_t padded = prefillStorageRows(rows);
     for (uint64_t i = uint64_t{padded} * intermediate; h.size() > i; ++i)
       if (h[i] != kUnwritten && step == StepKind::Prefill && rows > kMaximumDecodeTileRows) {
         fail(label + ": writes intermediate rows past the chunk's padding");

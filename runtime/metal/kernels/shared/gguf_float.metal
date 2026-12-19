@@ -175,8 +175,8 @@ inline void project(device const bfloat *input, FloatProjection<T> projection, c
 
 static_assert(gguf_float::kSplits >= gguf_float::kFragments, "simdgroup f reduces fragment f");
 
-// Grid (the projections' output_size / 8 summed, ceil(rows / 32)), 32 kSplits threads; named by the weights' and the
-// output's types.
+// Grid (the projections' output_size / 8 summed, ceil(rows / 32)), or with p.rows_first its transpose
+// (ops::floatRowsFirst), 32 kSplits threads; named by the weights' and the output's types.
 #define GGUF_FLOAT_KERNEL(Name, W, T)                                                                          \
   kernel void Name(device const bfloat *input [[buffer(0)]], device const uchar *weights0 [[buffer(1)]],      \
                    device T *output0 [[buffer(2)]], device const uchar *weights1 [[buffer(3)]],               \
@@ -184,8 +184,9 @@ static_assert(gguf_float::kSplits >= gguf_float::kFragments, "simdgroup f reduce
                    uint2 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],     \
                    uint lane [[thread_index_in_simdgroup]]) {                                                 \
     threadgroup float2 parts[gguf_float::kSplits * gguf_float::kFragments * 32];                              \
-    gguf_float::project<W, T>(input, float_projection(p, tg.x, 8, weights0, output0, weights1, output1), p,   \
-                              tg.y, sg, lane, parts);                                                         \
+    const uint2 at = p.rows_first ? tg.yx : tg;                                                               \
+    gguf_float::project<W, T>(input, float_projection(p, at.x, 8, weights0, output0, weights1, output1), p,   \
+                              at.y, sg, lane, parts);                                                         \
   }
 GGUF_FLOAT_KERNEL(gguf_float_f32_bf16, float, bfloat)
 GGUF_FLOAT_KERNEL(gguf_float_f32_f32, float, float)
@@ -334,8 +335,9 @@ inline void project(device bfloat *input, FloatProjection<T> projection, constan
 
 static_assert(gguf_float_na::kStep % gguf_float_na::kPerThread == 0, "a thread stages whole runs of one column");
 
-// Grid (the projections' ceil(output_size / 32) summed, ceil(rows / 64)), 128 threads; rows >= 16, input_size a
-// multiple of 32; named by the weights' and the output's types.
+// Grid (the projections' ceil(output_size / 32) summed, ceil(rows / 64)), or with p.rows_first its transpose
+// (ops::floatRowsFirst), 128 threads; rows >= 16, input_size a multiple of 32; named by the weights' and the output's
+// types.
 #define GGUF_FLOAT_NA_KERNEL(Name, W, T)                                                                       \
   kernel void Name(device bfloat *input [[buffer(0)]], device const uchar *weights0 [[buffer(1)]],            \
                    device T *output0 [[buffer(2)]], device const uchar *weights1 [[buffer(3)]],               \
@@ -343,10 +345,11 @@ static_assert(gguf_float_na::kStep % gguf_float_na::kPerThread == 0, "a thread s
                    uint2 tg [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]],   \
                    ushort lane [[thread_index_in_simdgroup]]) {                                               \
     threadgroup bfloat stage[2 * gguf_float_na::kBuffer<W>];                                                   \
+    const uint2 at = p.rows_first ? tg.yx : tg;                                                               \
     gguf_float_na::project<W, T>(input,                                                                       \
-                                 float_projection(p, tg.x, gguf_float_na::kColumns, weights0, output0,        \
+                                 float_projection(p, at.x, gguf_float_na::kColumns, weights0, output0,        \
                                                   weights1, output1),                                         \
-                                 p, tg.y, sg, lane, stage);                                                   \
+                                 p, at.y, sg, lane, stage);                                                   \
   }
 GGUF_FLOAT_NA_KERNEL(gguf_float_na_f32_bf16, float, bfloat)
 GGUF_FLOAT_NA_KERNEL(gguf_float_na_f32_f32, float, float)

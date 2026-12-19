@@ -10,6 +10,7 @@ import signal
 import threading
 import time
 import unittest
+from array import array
 from types import SimpleNamespace
 from unittest import mock
 
@@ -940,7 +941,7 @@ class ServerRecoveryTests(HarnessTestCase):
         """What a request for `prompt` gets once the engine serves."""
         self.wait_until(lambda: runtime.ready and backend.recovery is None, 2)
         job = make_job()
-        job.prompt_tokens = list(prompt)
+        job.prompt_tokens = array("I", prompt)
         backend.submit(job)
         kind, value = job.events.get(timeout=2)
         while kind not in ("done", "error"):
@@ -982,7 +983,7 @@ class ServerRecoveryTests(HarnessTestCase):
         client's next run fails the engine again, and its re-run is refused,
         as every run of it after is, without reaching the engine; another
         request is served."""
-        poison = (1, 2, 3)
+        poison = array("I", (1, 2, 3))
         crash = self.crash(b"engine_execution_failed")
         factory, runtime, backend = self.quarantine_server(
             lambda process, frame: (
@@ -1014,7 +1015,7 @@ class ServerRecoveryTests(HarnessTestCase):
         """A request whose every run fails the engine, however often its client
         retries it, is refused at its second failure, long before the failures
         in a row would stop the relaunches."""
-        poison = (1, 2, 3)
+        poison = array("I", (1, 2, 3))
         crash = self.crash(b"engine_execution_failed")
         factory, runtime, backend = self.quarantine_server(
             lambda process, frame: (
@@ -1042,7 +1043,7 @@ class ServerRecoveryTests(HarnessTestCase):
         and Retry lines name it: the app ends the run's row there, where an
         Error line naming no request left it to run again beside a row of
         the error's own."""
-        poison = (1, 2, 3)
+        poison = array("I", (1, 2, 3))
         crash = self.crash(b"engine_execution_failed")
         records = []
         factory, runtime, backend = self.quarantine_server(
@@ -1072,7 +1073,7 @@ class ServerRecoveryTests(HarnessTestCase):
         self.assertEqual(records[-1]["error_code"], "request_quarantined")
 
     def test_a_request_started_at_one_failure_is_served_after_the_relaunch(self):
-        poison = (1, 2, 3)
+        poison = array("I", (1, 2, 3))
         crashes = [self.crash(b"engine_execution_failed")]
         factory, runtime, backend = self.quarantine_server(
             lambda process, frame: (
@@ -1091,7 +1092,7 @@ class ServerRecoveryTests(HarnessTestCase):
         finalizer, a thread of its own, has ended a failed run (CI, 12-11, the
         test above): that request is re-run on the relaunched engine all the
         same."""
-        poison = (1, 2, 3)
+        poison = array("I", (1, 2, 3))
         crashes = [self.crash(b"engine_execution_failed")]
         factory, runtime, backend = self.quarantine_server(
             lambda process, frame: (
@@ -1124,7 +1125,7 @@ class ServerRecoveryTests(HarnessTestCase):
     def test_requests_started_at_two_kills_are_not_quarantined(self):
         """A kill (jetsam's, the user's, the server's own fence) says nothing
         about the requests in flight."""
-        poison = (1, 2, 3)
+        poison = array("I", (1, 2, 3))
 
         def start_then_die(process, frame):
             process.send(wire.StartEvent(frame.request_id, 0, 0))
@@ -1144,7 +1145,7 @@ class ServerRecoveryTests(HarnessTestCase):
         """An engine that dies by a fault signal ends its output before its
         exit status is there to read: its failure counts once it has
         exited."""
-        poison = (1, 2, 3)
+        poison = array("I", (1, 2, 3))
 
         def segfault(process, frame):
             process.send(wire.StartEvent(frame.request_id, 0, 0))
@@ -1171,7 +1172,7 @@ class ServerRecoveryTests(HarnessTestCase):
         engine started from the quarantine's suspects: a request whose run
         and re-run died, the re-run's death not counted, is refused once its
         client's next run dies too, its re-run refused."""
-        poison = (1, 2, 3)
+        poison = array("I", (1, 2, 3))
         # Each dying engine's generation and when a write has found it gone.
         write_failed = {}
 
@@ -1212,7 +1213,7 @@ class ServerRecoveryTests(HarnessTestCase):
     def test_requests_started_at_two_kills_mid_frame_are_not_quarantined(self):
         """A kill that cuts a frame short breaks the protocol, and still says
         nothing about the requests in flight: the signal decides."""
-        poison = (1, 2, 3)
+        poison = array("I", (1, 2, 3))
 
         def killed_mid_frame(process, frame):
             process.send(wire.StartEvent(frame.request_id, 0, 0))
@@ -1246,7 +1247,7 @@ class ServerRecoveryTests(HarnessTestCase):
 
     def test_a_queued_request_is_never_quarantined(self):
         """A request the engine had not started was in no command."""
-        poison, queued = (1, 2, 3), (7, 8)
+        poison, queued = array("I", (1, 2, 3)), array("I", (7, 8))
         crash = self.crash(b"engine_execution_failed")
         factory, runtime, backend = self.quarantine_server(
             lambda process, frame: (
@@ -1257,7 +1258,7 @@ class ServerRecoveryTests(HarnessTestCase):
         # both of the poison's failures.
         self.wait_until(lambda: runtime.ready and backend.recovery is None, 2)
         waiting = make_job(201)
-        waiting.prompt_tokens = list(queued)
+        waiting.prompt_tokens = array("I", queued)
         backend.submit(waiting)
         factory.processes[-1].stdin.wait_for(wire.RequestFrame)
         self.assertEqual(self.outcome_of(backend, runtime, poison)[0], "error")
@@ -1278,7 +1279,7 @@ class ServerRecoveryTests(HarnessTestCase):
         quarantine: the first is served when its client sends it again, and
         the other is refused once a run its client sends again fails the
         engine."""
-        poison, innocent = (1, 2, 3), (7, 8, 9)
+        poison, innocent = array("I", (1, 2, 3)), array("I", (7, 8, 9))
         crash = self.crash(b"engine_execution_failed")
         # The innocent request's long prefill: started, without a token yet.
         prefilling = [True]
@@ -1294,7 +1295,7 @@ class ServerRecoveryTests(HarnessTestCase):
         factory, runtime, backend = self.quarantine_server(outcome)
         self.wait_until(lambda: runtime.ready and backend.recovery is None, 2)
         job = make_job(201)
-        job.prompt_tokens = list(innocent)
+        job.prompt_tokens = array("I", innocent)
         backend.submit(job)
         factory.processes[-1].stdin.wait_for(wire.RequestFrame)
         kind, error = self.outcome_of(backend, runtime, poison)
@@ -1318,7 +1319,7 @@ class ServerRecoveryTests(HarnessTestCase):
     def test_metal_out_of_memory_failures_do_not_count(self):
         """A command short of GPU memory says nothing about the requests it
         ran."""
-        poison = (1, 2, 3)
+        poison = array("I", (1, 2, 3))
         crash = self.crash(b"metal_out_of_memory")
         factory, runtime, backend = self.quarantine_server(
             lambda process, frame: (
@@ -1711,7 +1712,7 @@ class ServerRecoveryTests(HarnessTestCase):
             self.wait_until(lambda: len(factory.processes) == 2, 2)
             relaunched = factory.processes[1]
             (frame,) = relaunched.stdin.wait_for(wire.RequestFrame, timeout=2)
-            self.assertEqual(frame.prompt_tokens, (11, 12, 13, 14))
+            self.assertSequenceEqual(frame.prompt_tokens, (11, 12, 13, 14))
             relaunched.send(wire.StartEvent(frame.request_id, 0, 0))
             relaunched.send(wire.TokensEvent(frame.request_id, 0, (4,)))
             relaunched.send(

@@ -44,6 +44,7 @@ NATIVE_RUNTIME_SOURCES := $(BACKEND_CONTROL_SOURCES) \
 TEST_SLOT_FILE_ASAN := $(ENGINE_SANITIZER_BUILD)/slot-file-asan-ubsan
 TEST_SLOT_FILE_TSAN := $(ENGINE_SANITIZER_BUILD)/slot-file-tsan
 TEST_KV_SLOT_FORMAT_ASAN := $(ENGINE_SANITIZER_BUILD)/kv-slot-format-asan-ubsan
+TEST_MOE_FORMATS_ASAN := $(ENGINE_SANITIZER_BUILD)/moe-formats-asan-ubsan
 TEST_KV_PAGE_TIER_HOST_ASAN := $(ENGINE_SANITIZER_BUILD)/kv-page-tier-host-asan-ubsan
 TEST_KV_PAGE_TIER_HOST_TSAN := $(ENGINE_SANITIZER_BUILD)/kv-page-tier-host-tsan
 TEST_DISK_SPACE_ASAN := $(ENGINE_SANITIZER_BUILD)/disk-space-asan-ubsan
@@ -184,6 +185,7 @@ TEST_DFLASH_BATCH_CONTROL_TEST := $(ENGINE_TEST_BUILD)/dflash-batch-control
 TEST_DRAFT_ATTENTION_TEST := $(ENGINE_TEST_BUILD)/draft-attention
 TEST_GDN_DECODE_TEST := $(ENGINE_TEST_BUILD)/gdn-decode
 TEST_DRAFT_SELECTOR_TEST := $(ENGINE_TEST_BUILD)/draft-selector
+TEST_DRAFT_HEAD_TEST := $(ENGINE_TEST_BUILD)/draft-head
 TEST_TARGET_SAMPLING_TEST := $(ENGINE_TEST_BUILD)/target-sampling
 TEST_TARGET_SAMPLING_WIDE_TEST := $(ENGINE_TEST_BUILD)/target-sampling-16
 TEST_VISION_METAL_TEST := $(ENGINE_TEST_BUILD)/vision-metal
@@ -211,12 +213,12 @@ TEST_Q8_AIR := $(ENGINE_TEST_BUILD)/q8-paged-kv.air
 # production store routine (the q/k projection's): in the Q8 tests' library
 # and the production-and-test one.
 TEST_ATTENTION_STORE_AIR := $(ENGINE_TEST_BUILD)/attention-store-test.air
-# The codes the decode fold stores of a state (state_code_quad), which the
+# The codes the decode fold stores of a state (state_code_pair), which the
 # state codec's test checks beside the codec's own: in the production-and-test
 # library.
 TEST_STATE_CODEC_AIR := $(ENGINE_TEST_BUILD)/state-codec-test.air
 # The message gate's reference path (message_gate_test.metal), which
-# convolution-mix-kernels checks the fused gates against: in the
+# convolution-mix-kernels checks the gates' kernels against: in the
 # production-and-test library.
 TEST_MESSAGE_GATE_AIR := $(ENGINE_TEST_BUILD)/message-gate-test.air
 TEST_RMS_NORM_EPILOGUE_AIR := $(ENGINE_TEST_BUILD)/rms-norm-epilogue-test.air
@@ -226,10 +228,12 @@ TEST_RMS_NORM_EPILOGUE_AIR := $(ENGINE_TEST_BUILD)/rms-norm-epilogue-test.air
 TEST_KV_NVFP4_AIR := $(ENGINE_TEST_BUILD)/kv-nvfp4-test.air
 TEST_MIX_CONV_PRECISION_AIR := $(ENGINE_TEST_BUILD)/mix-conv-precision-test.air
 TEST_Q8_LIB := $(ENGINE_TEST_BUILD)/q8-paged-kv.metallib
-# Both Q8 tests share the attention kernels, the sparse ones included, and the
-# path commit, beside the tests' store.
+# Both Q8 tests share the attention kernels, a prompt chunk's and the sparse
+# ones included, and the path commit, beside the tests' store.
 TEST_Q8_KERNEL_SOURCES := \
 	runtime/metal/kernels/shared/paged_attention.metal \
+	runtime/metal/kernels/prefill/chunk_attention.metal \
+	runtime/metal/kernels/shared/attention_splits.metal \
 	runtime/metal/kernels/shared/kv_path_commit.metal \
 	runtime/metal/kernels/shared/sparse_attention.metal
 TEST_Q8_KERNEL_AIRS := $(patsubst runtime/metal/kernels/%.metal,$(ENGINE_TEST_BUILD)/kernels/%.air,$(TEST_Q8_KERNEL_SOURCES))
@@ -249,6 +253,7 @@ TEST_PRODUCTION_LIB := $(ENGINE_TEST_BUILD)/production-and-test.metallib
 
 TEST_SLOT_FILE := $(ENGINE_TEST_BUILD)/slot-file
 TEST_KV_SLOT_FORMAT := $(ENGINE_TEST_BUILD)/kv-slot-format
+TEST_MOE_FORMATS := $(ENGINE_TEST_BUILD)/moe-formats
 TEST_KV_PAGE_TIER_HOST := $(ENGINE_TEST_BUILD)/kv-page-tier-host
 TEST_SPARSE_ROW_STORE := $(ENGINE_TEST_BUILD)/sparse-row-store
 TEST_SSD_READERS := $(ENGINE_TEST_BUILD)/ssd-readers
@@ -264,7 +269,7 @@ TEST_CPU_TARGETS := $(TEST_SLOT_FILE) $(TEST_SPARSE_ROW_STORE) $(TEST_SSD_READER
 	$(TEST_EXPERT_CHUNK_LAYOUT) $(TEST_EXPERT_ROUTING) $(TEST_VERIFY_BUDGET) $(TEST_LOOKUP_PROPOSALS) \
 	$(TEST_CACHE_DIRECTORY) $(TEST_DISK_SPACE) $(TEST_LEGACY_WEIGHT_CACHE) $(TEST_VISION_PREPARATION) $(TEST_SAFETENSORS_CHECKPOINT) $(TEST_WEIGHT_SOURCE) $(TEST_OPERATOR_WORKSPACE) \
 	$(TEST_MODEL_CONFIGURATION) $(TEST_FAMILY_VALUES) \
-	$(TEST_KV_SLOT_FORMAT) $(TEST_KV_PAGE_TIER_HOST) \
+	$(TEST_KV_SLOT_FORMAT) $(TEST_KV_PAGE_TIER_HOST) $(TEST_MOE_FORMATS) \
 	$(TEST_GGUF_FILE) \
 	$(TEST_GGUF_REFERENCE) $(TEST_GGUF_PLANNER) \
 	$(TEST_LINEAR_PLAN) \
@@ -342,6 +347,7 @@ TEST_METAL_TARGETS := $(TEST_DRAFT_PREPARATION) \
 	$(TEST_DRAFT_ATTENTION_TEST) \
 	$(TEST_GDN_DECODE_TEST) \
 	$(TEST_DRAFT_SELECTOR_TEST) \
+	$(TEST_DRAFT_HEAD_TEST) \
 	$(TEST_TARGET_SAMPLING_TEST) \
 	$(TEST_TARGET_SAMPLING_WIDE_TEST) \
 	$(TEST_VISION_METAL_TEST) \
@@ -375,7 +381,7 @@ TEST_CONFIG_TARGETS := $(filter-out $(LIB) $(HOST_STEP_LIB) $(TEST_KERNEL_CONFIG
 # Benchmarks and tools that build with the production flags.
 PRODUCTION_FLAG_TOOLS := $(TEST_BACKEND_BENCHMARK) $(WEIGHT_DIGESTS)
 SANITIZER_CONFIG_TARGETS := $(TEST_SLOT_FILE_ASAN) $(TEST_SLOT_FILE_TSAN) \
-	$(TEST_KV_SLOT_FORMAT_ASAN) \
+	$(TEST_KV_SLOT_FORMAT_ASAN) $(TEST_MOE_FORMATS_ASAN) \
 	$(TEST_KV_PAGE_TIER_HOST_ASAN) $(TEST_KV_PAGE_TIER_HOST_TSAN) \
 	$(TEST_DISK_SPACE_ASAN) $(TEST_DISK_SPACE_TSAN) \
 	$(TEST_CACHE_DIRECTORY_ASAN) $(TEST_CACHE_DIRECTORY_TSAN) \
@@ -451,6 +457,7 @@ $(TEST_WEIGHT_SOURCE) $(TEST_GGUF_FILE) $(TEST_MEMORY_TEST) $(TEST_KV_PAGE_CACHE
 		$(TEST_Q8_CPU_TEST) $(TEST_SLOT_FILE) $(TEST_SPARSE_ROW_STORE) $(TEST_SSD_READERS) $(TEST_SLOT_RECYCLER) \
 		$(TEST_EXPERT_CHUNK_LAYOUT) $(TEST_EXPERT_ROUTING) $(TEST_VERIFY_BUDGET) $(TEST_LOOKUP_PROPOSALS) \
 		$(TEST_CACHE_DIRECTORY) $(TEST_DISK_SPACE) $(TEST_KV_SLOT_FORMAT) $(TEST_KV_PAGE_TIER_HOST) \
+		$(TEST_MOE_FORMATS) \
 		$(TEST_LEGACY_WEIGHT_CACHE) $(TEST_PERSISTENT_CACHE) $(TEST_ENGINE_CACHE_TEST) $(TEST_CACHE_PROPERTY) \
 		$(TEST_PROTOCOL_TEST) \
 		$(TEST_FAKE_MEMORY) $(TEST_TIMING_PROFILE) \
@@ -575,6 +582,8 @@ $(TEST_GDN_DECODE_TEST): dev/tests/engine/gdn_decode_metal_test.mm \
 		$(ENGINE_LIBRARY) $(LIB)
 $(TEST_DRAFT_SELECTOR_TEST): dev/tests/engine/draft_selector_metal_test.mm \
 		$(ENGINE_LIBRARY) $(LIB)
+$(TEST_DRAFT_HEAD_TEST): dev/tests/engine/draft_head_metal_test.mm \
+		$(ENGINE_LIBRARY) $(LIB)
 $(TEST_TARGET_SAMPLING_TEST): dev/tests/engine/target_sampling_metal_test.mm \
 		$(ENGINE_LIBRARY) $(LIB)
 # The same test over lanes of a verify block's 16 rows.
@@ -642,7 +651,7 @@ $(TEST_MODEL_CONFIGURATION) $(TEST_DRAFT_PREPARATION) $(TEST_GGUF_PROJECTION) $(
 		$(TEST_CONVOLUTION_MIX_KERNELS) \
 		$(TEST_GDN_METAL_TEST) $(TEST_STATE_CODEC_TEST) $(TEST_ATTENTION_PLAN) $(TEST_LINEAR_PLAN) \
 		$(TEST_DFLASH_BATCH_CONTROL_TEST) $(TEST_DRAFT_ATTENTION_TEST) \
-		$(TEST_GDN_DECODE_TEST) $(TEST_DRAFT_SELECTOR_TEST) \
+		$(TEST_GDN_DECODE_TEST) $(TEST_DRAFT_SELECTOR_TEST) $(TEST_DRAFT_HEAD_TEST) \
 		$(TEST_TARGET_SAMPLING_TEST) $(TEST_TARGET_SAMPLING_WIDE_TEST) $(TEST_DENSE_ATTENTION_TEST) $(TEST_INKLING_VISION_METAL_TEST) \
 		$(TEST_DENSE_LINEAR_TEST) $(TEST_Q8_METAL_TEST) $(TEST_Q8_STORAGE_TEST) $(TEST_ATTENTION_VARIANTS) \
 		$(TEST_RELATIVE_ATTENTION) $(TEST_ROPE_TABLES) \
@@ -751,6 +760,7 @@ test-engine-cpu: $(TEST_CPU_TARGETS) $(TEST_ATTENTION_SWEEP) $(TEST_BACKEND_BENC
 	@: > $(ENGINE_CPU_FAILED)
 	$(ENGINE_CPU_STEP) $(TEST_SLOT_FILE)
 	$(ENGINE_CPU_STEP) $(TEST_KV_SLOT_FORMAT)
+	$(ENGINE_CPU_STEP) $(TEST_MOE_FORMATS)
 	$(ENGINE_CPU_STEP) $(TEST_KV_PAGE_TIER_HOST)
 	$(ENGINE_CPU_STEP) $(TEST_SPARSE_ROW_STORE)
 	$(ENGINE_CPU_STEP) $(TEST_SSD_READERS)
@@ -847,6 +857,7 @@ test-engine-metal: $(TEST_METAL_TARGETS)
 	$(METAL_TEST_ENV) $(TEST_ATTENTION_PLAN) $(TEST_PRODUCTION_LIB)
 	$(METAL_TEST_ENV) $(TEST_ATTENTION_VARIANTS) $(TEST_PRODUCTION_LIB)
 	$(METAL_TEST_ENV) $(TEST_RELATIVE_ATTENTION) $(LIB)
+	$(TEST_RELATIVE_ATTENTION) $(LIB)
 	$(METAL_TEST_ENV) $(TEST_KERNEL_SELECTION) --library $(LIB) dev/tests/engine/kernel_selection_golden.txt
 	$(METAL_TEST_ENV) $(TEST_ROPE_TABLES) $(LIB)
 	$(METAL_TEST_ENV) $(TEST_LINEAR_PLAN) $(LIB)
@@ -864,6 +875,7 @@ test-engine-metal: $(TEST_METAL_TARGETS)
 	$(METAL_TEST_ENV) $(TEST_DRAFT_ATTENTION_TEST) $(LIB)
 	$(METAL_TEST_ENV) $(TEST_GDN_DECODE_TEST) $(LIB)
 	$(METAL_TEST_ENV) $(TEST_DRAFT_SELECTOR_TEST) $(LIB)
+	$(METAL_TEST_ENV) $(TEST_DRAFT_HEAD_TEST) $(LIB)
 	$(METAL_TEST_ENV) $(TEST_TARGET_SAMPLING_TEST) $(LIB)
 	$(METAL_TEST_ENV) $(TEST_TARGET_SAMPLING_WIDE_TEST) $(LIB)
 	$(METAL_TEST_ENV) $(TEST_VISION_METAL_TEST) $(LIB)
@@ -905,6 +917,11 @@ test-engine-metal: $(TEST_METAL_TARGETS)
 # gives it on the M6. Qwen4-35B-A3B's runs take --ple-memory 198M, about the
 # row cache splash serve gives its 10986 MiB table (199 MiB, docs/validate.md).
 ORACLE_ARGS ?=
+# The lanes of the oracle's batched and sibling runs: by default eight, the
+# most a step holds on the decode tiles; up to the runtime's 64 where the
+# Mac's memory holds them, the checks of branched and sibling paths running
+# the widths up to 32, where a step holds a verify block a lane.
+ORACLE_LANES ?= 8
 VISION_FIXTURE_FAMILY := import json, pathlib, sys; \
 	model = json.loads((pathlib.Path(sys.argv[1]) / "model.json").read_text()); \
 	print("" if model["vision_format"] == "none" else model["family"].lower())
@@ -921,8 +938,9 @@ test-real: preflight $(TARGET) $(TEST_MODEL_RUNTIME_ORACLE) \
 	$(TEST_MODEL_RUNTIME_ORACLE) $(LIB) "$(MODEL_ROOT)" --ane-ffn-share 0 --state-format bf16 \
 		--spill-buffers 2 $(ORACLE_ARGS)
 	$(TEST_MODEL_RUNTIME_ORACLE) $(LIB) "$(MODEL_ROOT)" --spill-tokens 32768 --spill-window 64 $(ORACLE_ARGS)
-	$(TEST_MODEL_RUNTIME_ORACLE) $(LIB) "$(MODEL_ROOT)" --ane-ffn-share 0 --lanes 8 $(ORACLE_ARGS)
-	$(TEST_MODEL_RUNTIME_ORACLE) $(LIB) "$(MODEL_ROOT)" --ane-ffn-share 0 --lanes 8 --siblings-only $(ORACLE_ARGS)
+	$(TEST_MODEL_RUNTIME_ORACLE) $(LIB) "$(MODEL_ROOT)" --ane-ffn-share 0 --lanes $(ORACLE_LANES) $(ORACLE_ARGS)
+	$(TEST_MODEL_RUNTIME_ORACLE) $(LIB) "$(MODEL_ROOT)" --ane-ffn-share 0 --lanes $(ORACLE_LANES) --siblings-only \
+		$(ORACLE_ARGS)
 
 .PHONY: benchmark-backend \
 	benchmark-decode-profile benchmark-attention-sweep benchmark-graph-encode \
@@ -960,7 +978,7 @@ benchmark-graph-encode: $(TEST_GRAPH_ENCODE_BENCHMARK) $(TEST_METAL_BACKEND_LIB)
 
 # One GGUF projection on both decode tiles at every lane count and K split
 # (the split tiers of runtime/ops/LinearGguf.cpp), or with prefill=R[,R...]
-# on the 128-row prefill tile at each chunk of R rows; the float formats
+# on the bf16 prefill tile at each chunk of R rows; the float formats
 # float-bf16 and float-f32 time the float projection on both float tiles.
 # GGUF_PROJECTION_ARGS passes <fmt[+fmt+fmt]> <N[+N+N]> <K>
 # [none|residual|gateup] [rounds] [prefill=R[,R...]|rows=R[,R...]].
@@ -986,12 +1004,14 @@ $(TEST_SLOT_FILE) $(TEST_SLOT_FILE_ASAN) $(TEST_SLOT_FILE_TSAN): \
 		runtime/model/SlotFile.cpp runtime/model/SsdReaders.cpp dev/tests/engine/slot_file_test.cpp
 $(TEST_KV_SLOT_FORMAT) $(TEST_KV_SLOT_FORMAT_ASAN): \
 		runtime/ops/KvSlotFormat.cpp dev/tests/engine/kv_slot_format_test.cpp
+$(TEST_MOE_FORMATS) $(TEST_MOE_FORMATS_ASAN): \
+		runtime/ops/KernelSelection.cpp dev/tests/engine/moe_formats_test.cpp
 $(TEST_KV_PAGE_TIER_HOST) $(TEST_KV_PAGE_TIER_HOST_ASAN) $(TEST_KV_PAGE_TIER_HOST_TSAN): \
 		runtime/ops/KvSlotFormat.cpp runtime/model/SlotFile.cpp runtime/model/SsdReaders.cpp \
 		runtime/model/KvCopyRead.cpp dev/tests/engine/kv_page_tier_host_test.cpp
 $(TEST_DISK_SPACE) $(TEST_DISK_SPACE_ASAN) $(TEST_DISK_SPACE_TSAN): \
 		runtime/engine/DiskSpace.cpp runtime/engine/CacheDirectory.cpp \
-		runtime/model/SlotFile.cpp dev/tests/engine/disk_space_test.cpp
+		runtime/model/SlotFile.cpp runtime/model/SsdReaders.cpp dev/tests/engine/disk_space_test.cpp
 $(TEST_CACHE_DIRECTORY) $(TEST_CACHE_DIRECTORY_ASAN) $(TEST_CACHE_DIRECTORY_TSAN): \
 		runtime/engine/CacheDirectory.cpp dev/tests/engine/cache_directory_test.cpp
 $(TEST_SPARSE_ROW_STORE) $(TEST_SPARSE_ROW_STORE_ASAN) $(TEST_SPARSE_ROW_STORE_TSAN): \
@@ -1117,6 +1137,7 @@ test-sanitizers-asan: $(filter %-asan-ubsan,$(SANITIZER_CONFIG_TARGETS)) \
 	$(CACHE_PROPERTY_ASAN_TESTS)
 	$(ASAN_TEST_ENV) $(TEST_SLOT_FILE_ASAN)
 	$(ASAN_TEST_ENV) $(TEST_KV_SLOT_FORMAT_ASAN)
+	$(ASAN_TEST_ENV) $(TEST_MOE_FORMATS_ASAN)
 	$(ASAN_TEST_ENV) $(TEST_KV_PAGE_TIER_HOST_ASAN)
 	$(ASAN_TEST_ENV) $(TEST_DISK_SPACE_ASAN)
 	$(ASAN_TEST_ENV) $(TEST_CACHE_DIRECTORY_ASAN)

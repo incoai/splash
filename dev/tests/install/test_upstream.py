@@ -88,6 +88,13 @@ def gguf_variants(root):
         write_target(root / name, fixture(native=True), tensor_table())
 
 
+def change_attributes(path):
+    """Change path's attributes alone, as an extended attribute, a permission
+    or another link does: its change time moves, and its content, size and
+    modification time stay."""
+    os.chmod(path, path.stat().st_mode)
+
+
 class UpstreamTest(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
@@ -879,11 +886,12 @@ class UpstreamTest(unittest.TestCase):
         self.assertEqual(record["sources"]["target"]["revision"], "b" * 40)
         self.assertEqual(linked_table(chosen.link), ISTA_TABLES["Q8_0"])
         self.assertNotIn(f"{ISTA}/{ISTA_TABLES['BF16']}", fake.downloads)
-        # So does one that no longer verifies, its files' times changed, as
-        # a copy to another Mac or disk changes them: its record names it.
+        # So does one that no longer verifies, as a copy to another Mac or
+        # disk can change a file's modification time: its record names it.
         record = assembly.verify(chosen.link)
         first = Path(record["files"]["target/" + ISTA_FIRST]["path"]).resolve()
-        os.chmod(first, first.stat().st_mode)
+        times = first.stat()
+        os.utime(first, ns=(times.st_atime_ns, times.st_mtime_ns + 1))
         fake.downloads.clear()
         output, _ = self.prepare(chosen)
         self.assertIn(f"Reinstalling {ISTA}:IQ3_XXS: resolved model file", output)
@@ -963,9 +971,16 @@ class UpstreamTest(unittest.TestCase):
         incomplete = files - {parts[1]}
         with self.assertRaisesRegex(
             models.ModelError,
-            f"the split GGUF Model-Q1_0 is incomplete: {parts[0]}, {parts[2]}",
+            f"the split GGUF Model-Q1_0 is incomplete: of its 3 parts it lacks 2; "
+            f"found {parts[0]}, {parts[2]}",
         ):
             upstream.select_gguf(incomplete, None)
+        with self.assertRaisesRegex(
+            models.ModelError,
+            f"the split GGUF Model-Q1_0 is incomplete: of its 3 parts it lacks 1, 2; "
+            f"found {parts[2]}$",
+        ):
+            upstream.select_gguf({parts[2]}, None)
         self.assertEqual(
             upstream.select_gguf(incomplete | {whole}, "Q4_K_M"), ([whole], False)
         )
@@ -2368,8 +2383,10 @@ class UpstreamTest(unittest.TestCase):
         pinned = selection(self.root, revision="a" * 40)
         build = assembly.build
 
-        def renamed(models_root, record, files):
-            return build(models_root, record | {"family": "Qwen3.7-27B"}, files)
+        def renamed(models_root, record, files, **options):
+            return build(
+                models_root, record | {"family": "Qwen3.7-27B"}, files, **options
+            )
 
         with mock.patch.object(assembly, "build", renamed):
             self.prepare(pinned)
@@ -3107,11 +3124,13 @@ class UpstreamTest(unittest.TestCase):
         self.assertEqual(freed, [0])
         assembly.verify(checkout.link, full=True)
 
-    def test_a_models_root_that_cannot_be_looked_at_keeps_only_what_it_pins(self):
+    def test_a_models_root_that_cannot_be_looked_at_keeps_every_file(self):
         # The app cannot look into the checkout's folder, as where macOS
         # keeps it out: the checkout's pin of the target keeps that snapshot,
-        # and the app's removal frees the draft's, which the checkout does
-        # not pin, blobs and all, without a warning.
+        # and the draft's, which the checkout links without a pin, stays too,
+        # as nothing shows the checkout does not link it. The app's removal
+        # frees nothing, without a warning; once the checkout can be looked
+        # at, its own removal frees the files of both.
         fake = fake_hub(self, self.cache)
         checkout = selection(self.root / "checkout")
         app = selection(self.root / "app")
@@ -3119,14 +3138,54 @@ class UpstreamTest(unittest.TestCase):
         self.prepare(app)
         draft = fake.snapshot(DENSE.draft_repo, DRAFT_COMMIT)
         hub.pinned(draft, checkout.link).unlink()
-        size = blob_bytes(self.cache, DENSE.draft_repo)
+        size = blob_bytes(self.cache)
         (self.root / "checkout").chmod(0)
         self.addCleanup((self.root / "checkout").chmod, 0o755)
         with contextlib.redirect_stderr(io.StringIO()) as warnings:
-            self.assertEqual(self.remove(app), size)
+            self.assertEqual(self.remove(app), 0)
         self.assertEqual(warnings.getvalue(), "")
-        self.assertFalse(draft.parent.parent.exists())
-        self.assertTrue(any(fake.snapshot(MODEL, "a" * 40).iterdir()))
+        (self.root / "checkout").chmod(0o755)
+        assembly.verify(checkout.link, full=True)
+        self.assertEqual(self.remove(checkout), size)
+        self.assertEqual(list(self.cache.iterdir()), [])
+
+    def test_a_removal_keeps_what_another_models_root_links_without_a_pin(self):
+        # The app installed the model with a release whose pins are lost, or
+        # links its files as local files, which nothing pins: only the record
+        # of its links (hub.record_owner) names its models root. A checkout
+        # installs the same model and removes it, then installs it again and
+        # updates it to another commit: neither frees a file the app links.
+        fake = fake_hub(self, self.cache)
+        app = selection(self.root / "app")
+        checkout = selection(self.root / "checkout")
+        self.prepare(app)
+        for ref in self.cache.glob("*/refs/splash/*/*"):
+            hub.unpin(ref)
+        self.prepare(checkout)
+        self.assertEqual(self.remove(checkout), 0)
+        assembly.verify(app.link, full=True)
+        self.prepare(checkout)
+        fake.publish(MODEL, "b" * 40, lambda p: mlx_target(p, DENSE))
+        self.prepare(checkout)
+        assembly.verify(app.link, full=True)
+
+    def test_a_removal_keeps_what_the_app_links_without_a_pin_or_a_record(self):
+        # The app's models root, beside the records of whose each pin is,
+        # holds an installation an earlier release made that left neither a
+        # pin nor a record: a checkout's removal of the same model keeps its
+        # files all the same.
+        fake_hub(self, self.cache)
+        app = selection(self.root)
+        checkout = selection(self.root / "checkout")
+        self.prepare(app)
+        apps = pin_owners(self.cache).parent / "models"
+        self.assertTrue(os.path.samefile(app.models_root, apps))
+        for ref in self.cache.glob("*/refs/splash/*/*"):
+            hub.unpin(ref)
+        shutil.rmtree(pin_owners(self.cache))
+        self.prepare(checkout)
+        self.assertEqual(self.remove(checkout), 0)
+        assembly.verify(app.link, full=True)
 
     def test_another_spelling_of_a_selection_pins_as_its_link_does(self):
         """A case-insensitive volume (APFS) finds a selection link by its
@@ -3621,13 +3680,66 @@ class UpstreamTest(unittest.TestCase):
         source.write_bytes(b"abce")
         with self.assertRaises(models.ModelError):
             assembly.verify(built)
-        stat = source.stat()
-        record["files"]["weight"].update(
-            mtime_ns=stat.st_mtime_ns, ctime_ns=stat.st_ctime_ns
-        )
+        record["files"]["weight"].update(mtime_ns=source.stat().st_mtime_ns)
         (built / "model.json").write_text(json.dumps(record))
         with self.assertRaisesRegex(models.ModelError, "hash mismatch"):
             assembly.verify(built, full=True)
+
+    def test_a_change_of_attributes_alone_leaves_an_installation_as_it_is(self):
+        # Its files' change times move, and their content, size and
+        # modification time stay: the installation verifies and starts as it
+        # is, without a reinstall.
+        fake_hub(self, self.cache)
+        chosen = selection(self.root)
+        self.prepare(chosen)
+        built = chosen.link.resolve()
+        record = assembly.verify(chosen.link)
+        for entry in record["files"].values():
+            change_attributes(Path(entry["path"]))
+        self.assertEqual(assembly.verify(chosen.link), record)
+        output, _ = self.prepare(chosen)
+        self.assertIn("is already installed", output)
+        self.assertEqual(chosen.link.resolve(), built)
+
+    def test_a_first_install_takes_metadata_whose_attributes_change_meanwhile(self):
+        # A GGUF's derived metadata is recorded before the engine and the
+        # tokenizer are asked about the assembly, which is verified once it
+        # is built: a change of its attributes alone in between keeps the
+        # install.
+        fake = FakeHub(self, self.cache)
+        repo = "someone/Qwen4-35B-A3B-GGUF"
+        fake.publish(repo, "a" * 40, qwen4_gguf)
+        fake.publish(QWEN4.draft_repo, DRAFT_COMMIT, lambda p: draft_dir(p, QWEN4))
+        chosen = selection(self.root, repo + ":Q2_0")
+        reasoning = upstream._reasoning
+
+        def asked(family, files):
+            for path in (chosen.models_root / ".metadata").rglob("*"):
+                change_attributes(path)
+            return reasoning(family, files)
+
+        with mock.patch.object(upstream, "_reasoning", asked):
+            self.prepare(chosen)
+        assembly.verify(chosen.link, full=True)
+
+    def test_a_record_with_change_times_reads_as_one_without(self):
+        # An assembly an earlier release built records its files' change
+        # times too, which no longer say whether a file changed: it verifies,
+        # and starts as it is, keeping what its record holds.
+        fake_hub(self, self.cache)
+        chosen = selection(self.root)
+        self.prepare(chosen)
+        built = chosen.link.resolve()
+        record = assembly.verify(chosen.link)
+        former = json.loads(json.dumps(record))
+        for entry in former["files"].values():
+            entry["ctime_ns"] = 1
+        (built / "model.json").write_text(json.dumps(former))
+        self.assertEqual(assembly.verify(chosen.link), record)
+        self.assertEqual(assembly.recorded(chosen.link), record)
+        output, _ = self.prepare(chosen)
+        self.assertIn("is already installed", output)
+        self.assertEqual(chosen.link.resolve(), built)
 
     def test_verify_rejects_a_record_of_another_shape(self):
         fake_hub(self, self.cache)

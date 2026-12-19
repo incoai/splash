@@ -283,6 +283,11 @@ OPTIONS = {
         {"0": 0.0, "0.25": 0.25, "2": 2.0},
         ("-0.5", "inf", "nan", "half"),
     ),
+    "--decode-gap": values(
+        "--decode-gap",
+        {"1": 1, "250": 250, "30000": 30000},
+        ("0", "-250", "250ms", "37.5", "30001", "1e300", "1e-300", "5e-324", ""),
+    ),
     "--gpu-share": values(
         "--gpu-share",
         {"50": 50, "75": 75, "100": 100, "60": 60},
@@ -321,11 +326,17 @@ OPTIONS = {
         {"off": 0.0, "0": 0.0, "2.5": 2.5, "10s": 10.0, "15": 15.0},
         ("-1", "16", "1m", "inf", "nan", "soon"),
     ),
+    # Fewer than the lanes parse, and the start raises them to the lanes
+    # (serve_options.queue_size).
     "--queue-size": values(
-        "--queue-size", {"64": 64, "1": 1}, ("0", "-1", "1.5", "many")
+        "--queue-size",
+        {"auto": None, "AUTO": None, "64": 64, "4": 4, "3": 3},
+        ("0", "-1", "1.5", "many"),
     ),
     "--max-concurrent-requests": values(
-        "--max-concurrent-requests", {"8": 8, "1": 1}, ("0", "9", "1.5", "all")
+        "--max-concurrent-requests",
+        {"64": 64, "8": 8, "1": 1},
+        ("0", "65", "1.5", "all"),
     ),
     "--api-key": values(
         "--api-key",
@@ -410,6 +421,42 @@ class ServeOptionsTests(unittest.TestCase):
                 serve_options.MIN_CACHE_HISTORY_SPACING,
             ),
         )
+
+    def test_concurrent_requests_are_the_engines(self):
+        # The server leaves --max-concurrent-requests out at its default, so
+        # that default must be the engine's lanes, and its most the engine's
+        # ceiling (runtime/metal/abi/ExecutionGeometry.h).
+        source = (ROOT / "runtime/metal/abi/ExecutionGeometry.h").read_text()
+        engine = {
+            name: int(value)
+            for name, value in re.findall(
+                r"#define (SPLASH_(?:DEFAULT_LANES|MAXIMUM_BATCH_WIDTH)) (\d+)u", source
+            )
+        }
+        self.assertEqual(
+            (engine["SPLASH_DEFAULT_LANES"], engine["SPLASH_MAXIMUM_BATCH_WIDTH"]),
+            (
+                serve_options.DEFAULT_CONCURRENT_REQUESTS,
+                serve_options.MAX_CONCURRENT_REQUESTS,
+            ),
+        )
+
+    def test_queue_size_follows_the_lanes(self):
+        # Auto admits twice the lanes, at least 32; a size set stays, and one
+        # below the lanes is raised to them, by both parsers.
+        for parse, required in PARSERS:
+            for arguments, size in (
+                ([], 32),
+                (["--max-concurrent-requests=16"], 32),
+                (["--max-concurrent-requests=64"], 128),
+                (["--max-concurrent-requests=64", "--queue-size=auto"], 128),
+                (["--max-concurrent-requests=64", "--queue-size=64"], 64),
+                (["--max-concurrent-requests=64", "--queue-size=32"], 64),
+                (["--queue-size=8"], 8),
+            ):
+                with self.subTest(parser=parse.__module__, arguments=arguments):
+                    args = parse([*required, *arguments])
+                    self.assertEqual(serve_options.queue_size(args), size)
 
     def test_both_parsers_accept_and_reject_the_same_values(self):
         self.assertEqual(

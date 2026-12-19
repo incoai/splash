@@ -9,6 +9,7 @@ import threading
 import unicodedata
 from dataclasses import dataclass, field
 from functools import cached_property
+from typing import NamedTuple
 from urllib.parse import unquote
 
 from jsonschema import validators
@@ -66,6 +67,18 @@ MAX_SCHEMA_DEPTH = 64
 MAX_FRAMED_SCHEMA_BYTES = 16 * 1024 * 1024
 
 
+class ResponsesTool(NamedTuple):
+    """How a Responses request names a tool the model sees, which sees a
+    namespaced one by an alias of its namespace and name."""
+
+    # Its namespace, None at the top level, and its name there.
+    namespace: str | None
+    name: str
+    # Whether it is custom: the model writes its input as the one string
+    # argument of the function it sees.
+    custom: bool
+
+
 @dataclass(frozen=True, kw_only=True)
 class ToolPolicy:
     """How a request's tool calls are generated and read."""
@@ -81,7 +94,9 @@ class ToolPolicy:
     # choice, with parallel_tool_calls false, beside a strict tool, and under
     # tool_choice none, whose grammar lets no call start.
     constrained: bool
-    namespaces: dict = field(default_factory=dict)
+    # A Responses request's tools by the name the model sees each by: how
+    # the request names it (ResponsesTool). Empty for another API's.
+    responses_tools: dict[str, ResponsesTool] = field(default_factory=dict)
     # The name of every tool the request declares, whatever its choice lets
     # a call name, under which the output's calls of one are returned
     # (declared_name). None for those of schemas.
@@ -1463,79 +1478,110 @@ def _check_tool_schema(name, schema):
         ) from error
 
 
-def normalize_tools(tools, tool_choice, parallel, namespaces=None, system_tools=()):
-    """The tools of a request and its ToolPolicy: its top-level `tools`, then
-    those its system messages declare, `system_tools`."""
+def redeclared(declarations):
+    """What `declarations`, each a mapping of the names one list declares to
+    their definitions, declare together, in order: each name once, in the
+    place of its first declaration, as its last defines it. A later list's
+    tool replaces the one of its name before it, as a client whose tool
+    changed during a conversation declares it again, so that a call follows
+    a name's last definition."""
+    merged = {}
+    for declared in declarations:
+        merged |= declared
+    return merged
+
+
+def declared_tools(lists):
+    """The tools that `lists`, lists of tools normalize_tools normalized,
+    declare together (redeclared), as one list declares them; None for
+    none."""
+    tools = redeclared(
+        {tool["function"]["name"]: tool for tool in listed} for listed in lists
+    )
+    return list(tools.values()) or None
+
+
+def normalize_tools(
+    tools, tool_choice, parallel, responses_tools=None, declarations=()
+):
+    """The tools of a request, its top-level `tools` then those of each list
+    its system messages declare, `declarations`, each list normalized, in
+    order, and its ToolPolicy, None where it offers none. A list names a
+    tool once, and the lists declare their tools together (redeclared)."""
     if parallel is None:
         parallel = True
     if not isinstance(parallel, bool):
         raise APIError(400, "parallel_tool_calls must be a boolean")
     if tools is not None and not isinstance(tools, list):
         raise APIError(400, "tools must be an array")
-    if system_tools:
-        tools = [*(tools or ()), *system_tools]
-    if tools is None:
+    if tools is None and not declarations:
         if tool_choice not in (None, "none", "auto"):
             raise APIError(400, "tool_choice requires tools")
-        return None, None
-    schemas = {}
-    marked = set()
-    offered = []
-    for tool in tools:
-        # A tool that names no type is a function, the only kind there is,
-        # and the template declares it as one.
-        if not isinstance(tool, dict) or tool.get("type") not in (None, "function"):
-            raise APIError(400, "only function tools are supported")
-        if tool.get("type") is None:
-            tool = {"type": "function"} | {
-                key: value for key, value in tool.items() if key != "type"
-            }
-        offered.append(tool)
-        function = tool.get("function")
-        if not isinstance(function, dict):
-            raise APIError(400, "a function tool needs a function object")
-        name = function.get("name")
-        if not is_tag_name(name):
-            raise APIError(400, f"tool name must be {TAG_NAME_RULE}")
-        if name in schemas:
-            raise APIError(400, f"duplicate tool name: {name}")
-        schema = function.get("parameters")
-        if schema is None:
-            schema = {}
-        if not isinstance(schema, (dict, bool)):
-            raise APIError(400, f"invalid tool schema for {name}")
-        strict = function.get("strict")
-        if strict is not None and not isinstance(strict, bool):
-            raise APIError(400, f"strict must be a boolean for tool {name}")
-        if strict:
-            _check_tool_schema(name, schema)
-        else:
-            # Only a strict tool's grammar is built from its schema. Any
-            # other's gives the types its values convert by wherever it can
-            # be read, valid or not; one nested too deep to read only
-            # describes the tool, and its values convert as those of a
-            # parameter it does not declare.
-            try:
-                _check_depth(schema, f"invalid tool schema for {name}")
-            except APIError:
-                schema = None
-        schemas[name] = schema
-        if strict:
-            marked.add(name)
+        return [[]], None
+    lists, definitions = [], []
+    for listed in (tools or [], *declarations):
+        normalized, defined = [], {}
+        for tool in listed:
+            # A tool that names no type is a function, the only kind there
+            # is, and the template declares it as one.
+            if not isinstance(tool, dict) or tool.get("type") not in (
+                None,
+                "function",
+            ):
+                raise APIError(400, "only function tools are supported")
+            if tool.get("type") is None:
+                tool = {"type": "function"} | {
+                    key: value for key, value in tool.items() if key != "type"
+                }
+            normalized.append(tool)
+            function = tool.get("function")
+            if not isinstance(function, dict):
+                raise APIError(400, "a function tool needs a function object")
+            name = function.get("name")
+            if not is_tag_name(name):
+                raise APIError(400, f"tool name must be {TAG_NAME_RULE}")
+            if name in defined:
+                raise APIError(400, f"duplicate tool name: {name}")
+            schema = function.get("parameters")
+            if schema is None:
+                schema = {}
+            if not isinstance(schema, (dict, bool)):
+                raise APIError(400, f"invalid tool schema for {name}")
+            strict = function.get("strict")
+            if strict is not None and not isinstance(strict, bool):
+                raise APIError(400, f"strict must be a boolean for tool {name}")
+            if strict:
+                _check_tool_schema(name, schema)
+            else:
+                # Only a strict tool's grammar is built from its schema. Any
+                # other's gives the types its values convert by wherever it
+                # can be read, valid or not; one nested too deep to read
+                # only describes the tool, and its values convert as those
+                # of a parameter it does not declare.
+                try:
+                    _check_depth(schema, f"invalid tool schema for {name}")
+                except APIError:
+                    schema = None
+            defined[name] = (schema, bool(strict))
+        lists.append(normalized)
+        definitions.append(defined)
+    latest = redeclared(definitions)
+    schemas = {name: schema for name, (schema, _) in latest.items()}
+    marked = {name for name, (_, strict) in latest.items() if strict}
     choice = "auto" if tool_choice is None else tool_choice
-    if not tools:
+    if not schemas:
         if choice not in ("auto", "none"):
             raise APIError(400, "tool_choice requires at least one tool")
-        return None, None
+        return lists, None
     if choice == "none":
         # The prompt keeps every tool; the grammar lets no call start.
-        return offered, ToolPolicy(
+        return lists, ToolPolicy(
             schemas={},
             required=False,
             parallel=parallel,
             strict=frozenset(),
             constrained=True,
-            namespaces=namespaces or {},
+            responses_tools=responses_tools or {},
             declared=frozenset(schemas),
         )
     declared = frozenset(schemas)
@@ -1570,10 +1616,10 @@ def normalize_tools(tools, tool_choice, parallel, namespaces=None, system_tools=
         parallel=parallel,
         strict=strict,
         constrained=choice != "auto" or not parallel or bool(strict),
-        namespaces=namespaces or {},
+        responses_tools=responses_tools or {},
         declared=declared,
     )
-    return offered, policy
+    return lists, policy
 
 
 def tool_grammar(policy, thinking, response_schema=None, *, chat_format):

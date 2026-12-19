@@ -188,7 +188,7 @@ bool Engine::pooledStartFits(const Request *start, const ClaimSpec &spec, ClaimI
   if (!start || governor().admits(spec.cls) || model_.startStateBytes() ||
       model_.idleBufferBytes(0, false, false) == model_.idleBufferBytes(0, true, false))
     return true;
-  return governor().fitsInCache(spec, startExchange(*start), 0, claim);
+  return governor().exchangeFits(spec, startExchange(*start), 0, claim);
 }
 
 Engine::LaneDemand Engine::laneDemand(bool withScratch) const {
@@ -1428,7 +1428,7 @@ void Engine::suspendForGrowth(Request &active, uint64_t workEnd,
   ++counters_.resourceSuspensions;
 }
 
-void Engine::collectLandings(double) {
+void Engine::collectLandings(double now) {
   if (pending_)
     throw std::logic_error("memory landings collected while a command is in flight");
   if (cache_.pollTransfers()) {
@@ -1437,6 +1437,9 @@ void Engine::collectLandings(double) {
       static_cast<void>(cache_.writeThrough());
   }
   spillLanded(true);
+  if (idle() && now - idleSinceMilliseconds_ >= WriteBehind::kDelayMilliseconds)
+    while (model_.releaseIdleBuffer(true)) {
+    }
   governor().ledger().setLanes(laneDemandBytes(), highestLanePriority());
   governor().setReleased(weights_ && idle() && !weights_->held() && !weights_->restoring());
   // A host pass may spare the last paid reply until a request arrives.

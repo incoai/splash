@@ -38,6 +38,7 @@ import json
 import math
 import string
 import weakref
+from array import array
 from dataclasses import dataclass
 
 from .. import request_fields
@@ -238,7 +239,7 @@ def encode_prompt(
         rendered += chat_format.text_frames[0]
     head, tail = prompt_tokenizer.split(tokenizable(rendered))
     tail_ids = prompt_tokenizer.tokens(tail)
-    ids = head + tail_ids
+    ids = array("I", head + tail_ids)
     if not ids:
         raise ScoringUnsupported("the tokenizer produced an empty prompt")
     slots = []

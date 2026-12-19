@@ -94,6 +94,8 @@ StatusInputs representativeStatus() {
   engine.maximumContextTokens = 102400;
   require(memoryPlan.maximumContextTokens() > engine.maximumContextTokens,
           "context regression needs a model capacity larger than the limit");
+  // As a start notes them (RuntimeResources): its lanes all run at once.
+  memoryPlan.noteConcurrentRequests(engine.maximumContextTokens);
   engine.submitted = 4;
   engine.completed = 2;
   engine.timedOut = 1;
@@ -175,10 +177,14 @@ StatusInputs representativeStatus() {
   engine.resources.window =
       engine::KvWindowSnapshot{.windowPages = 16, .pinnedBlocks = 4, .windowUnits = 6, .upgrades = 1, .refusedStates = 2};
   engine.spill = {.spill = 1, .resident = 2, .converted = 1, .bounded = 1};
-  // Prefill ran six units, three of them beside decoders; a command ran in
-  // passes and a superseding plan abandoned it between them; one plan was
-  // prepared again.
+  // Prefill ran six units, three of them beside decoders, which it cut to
+  // eight times its commands' fixed part of 132 ms; a command ran in passes
+  // and a superseding plan abandoned it between them; one plan was prepared
+  // again. A decode cycle beside such prefill takes up to G.
   engine.scheduler.decodeGapTargetMilliseconds = 500.0;
+  engine.scheduler.unitTargetMilliseconds = 1056.0;
+  engine.scheduler.longPromptShare = 0.35;
+  engine.scheduler.decodeCycleBoundMilliseconds = 500.0;
   // Four decode gaps past the bound: three a prefill unit caused, priced at
   // 1.2 s and taking 1.5 s, and one a claim's wait caused.
   engine.decodeGapCauses.gaps[static_cast<size_t>(engine::GapCause::PrefillUnit)] = 3;
@@ -194,6 +200,20 @@ StatusInputs representativeStatus() {
   engine.scheduler.abandonedPassCommands = 1;
   engine.scheduler.boundCuts = 1;
   engine.scheduler.indexPageConflicts = 2;
+  // Two of the units uncontended, two cut, a rest an overdue request led and
+  // a group's pass.
+  const auto units = [&](engine::UnitCause cause, uint64_t count, double milliseconds, uint64_t rows, uint64_t lanes,
+                         uint64_t overdue) {
+    engine.scheduler.units[static_cast<size_t>(cause)] = {
+        .milliseconds = {.count = count, .totalMilliseconds = count * milliseconds,
+                         .maximumMilliseconds = milliseconds, .p50Milliseconds = milliseconds,
+                         .p95Milliseconds = milliseconds, .p99Milliseconds = milliseconds},
+        .rows = rows, .lanes = lanes, .overdueLeaders = overdue, .longPromptMilliseconds = overdue * milliseconds};
+  };
+  units(engine::UnitCause::Uncontended, 2, 3400.0, 4096, 2, 0);
+  units(engine::UnitCause::Cut, 2, 480.0, 592, 2, 0);
+  units(engine::UnitCause::Rest, 1, 240.0, 408, 1, 1);
+  units(engine::UnitCause::GroupPass, 1, 450.0, 8192, 1, 0);
   engine.replans = 1;
   // Twelve ticks submitted a command, the longest after 1.75 ms of planning.
   engine.tickHostMilliseconds = {.count = 12, .totalMilliseconds = 4.5, .maximumMilliseconds = 1.75,
@@ -357,6 +377,8 @@ StatusInputs representativeStatus() {
   executorTelemetry.imageRowsBytes = 8;
   executorTelemetry.aneFfnReruns = 1;
   executorTelemetry.verifyBudget = true;
+  executorTelemetry.stepResidualMilliseconds[0] = 0.75;
+  executorTelemetry.stepResidualMilliseconds[3] = -1.25;
   const AneFfnSnapshot aneFfn{AneFfnSnapshot::State::Stopped,
                               "an evaluation did not complete within 2 s",
                               0.235,
@@ -459,11 +481,11 @@ void testCleanRuntimeStatus(const char *goldenPath) {
 // spilling target: the plan's kv_spill, readers not yet built, a Spill
 // request, the Neural Engine split serving, SSD writes closed and two warmup
 // steps memory-limited. A resident target with windows: no kv_spill or
-// kv.window, no host telemetry, the idle release off, the
-// split off, the streamed stores absent, SSD writes open, Metal failed with a
-// reason that needs escaping after it created two pipelines while serving,
-// YaRN, BF16 token-major KV, no requests, no ledger accounts and one warmup
-// step memory-limited.
+// kv.window, no host telemetry, the idle release and the decode cycle bound
+// off, the split off, the streamed stores absent, SSD writes open, Metal
+// failed with a reason that needs escaping after it created two pipelines
+// while serving, YaRN, BF16 token-major KV, no requests, no ledger accounts
+// and one warmup step memory-limited.
 std::vector<std::pair<const char *, StatusInputs>> statusVariants() {
   const StatusInputs representative = representativeStatus();
 
@@ -509,6 +531,7 @@ std::vector<std::pair<const char *, StatusInputs>> statusVariants() {
   resident.sample.memoryGovernor.hostTelemetry.reset();
   resident.sample.memoryGovernor.accounts.clear();
   resident.sample.weights.idleReleaseSeconds = std::numeric_limits<double>::infinity();
+  resident.sample.engine.scheduler.decodeCycleBoundMilliseconds = std::numeric_limits<double>::infinity();
   resident.sample.aneFfn = {.reason = "as given"};
   resident.sample.streamedTable.reset();
   resident.sample.streamedExperts.reset();
@@ -650,6 +673,14 @@ void testWarmupStepsReportMeasurementTruth() {
                   std::string::npos &&
               limited.find("\"decode_b1\":true") != std::string::npos,
           "single-lane status omitted or mislabeled memory-limited steps");
+  // A decode width the start does not measure is prepared without a step.
+  warmup.decodeBatches[1] = WarmupStepStatus::Prepared;
+  const std::string prepared = status();
+  require(prepared.find("\"decode_b2\":false") != std::string::npos &&
+              prepared.find("\"prepared_steps\":[\"decode_b2\"]") != std::string::npos &&
+              prepared.find("\"memory_limited_steps\":[\"decode_b3\",\"decode_b4\",\"composite_state_restore\"]") !=
+                  std::string::npos,
+          "a prepared decode width was reported as run, memory-limited or not listed");
 }
 
 void testMemoryPressureTelemetry() {

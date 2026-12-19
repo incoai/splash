@@ -151,14 +151,17 @@ void testARefusedRestoreGivesTheFailure() {
 }
 
 // A store of streamed experts as weight memory: a release gives back its
-// floor, which a restore takes back in one admission (model::ExpertStore).
+// floor, which a restore takes back in one admission (model::ExpertStore). One
+// of another floor stands in for the runtime's step scratch, which comes back
+// the same way.
 struct Store final : model::WeightMemory {
   static constexpr uint64_t kFloorBytes = 1ULL << 28;
+  uint64_t floorBytes = kFloorBytes;
   bool held = true;
   [[nodiscard]] bool released() const noexcept override { return !held; }
   void release() override { held = false; }
   bool restore(const metal::AllocationAdmission &admit) override {
-    if (const metal::AllocationResult admitted = admit(kFloorBytes, [] {}); !admitted)
+    if (const metal::AllocationResult admitted = admit(floorBytes, [] {}); !admitted)
       throw metal::MetalAllocationError("the floor was refused", admitted.failure);
     held = true;
     return true;
@@ -215,6 +218,32 @@ void testAnImageWrittenOnItsThreadEndsBeforeTheNextPart() {
           "the restore did not follow each image's write before the next part");
 }
 
+// The runtime's step scratch (model::StepScratch), which joins once the
+// weights loaded, goes with them and comes back in one admission of its own
+// right after the images, before the store; a runtime without one adds none.
+void testTheStepScratchComesBackBetweenTheImagesAndTheStore() {
+  Weights weights;
+  Store store, scratch;
+  scratch.floorBytes = Store::kFloorBytes / 2;
+  ReleasableMemory memory({&weights, &store}, std::nullopt);
+  memory.add(nullptr);
+  memory.add(&scratch);
+  Admission admission;
+  WeightResidency residency({.weights = &memory, .admit = admission.admit()});
+  require(residency.release(0.0, true, false) && weights.released() && store.released() && scratch.released(),
+          "the release kept the images, the store or the step scratch");
+  std::vector<Kind> steps;
+  while (!residency.held())
+    steps.push_back(residency.restore(1.0).kind);
+  require(steps == std::vector<Kind>{Kind::Progress, Kind::Progress, Kind::Progress, Kind::Progress,
+                                     Kind::Restored} &&
+              admission.granted == std::vector<uint64_t>{Weights::kImageBytes, Weights::kImageBytes,
+                                                         Weights::kImageBytes, scratch.floorBytes,
+                                                         Store::kFloorBytes} &&
+              store.held && scratch.held,
+          "the step scratch did not come back in one admission between the images and the store");
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -226,6 +255,8 @@ int main(int argc, char **argv) {
       {"testTheStorePartComesBackInOneAdmissionAfterTheImages",
        testTheStorePartComesBackInOneAdmissionAfterTheImages},
       {"testAnImageWrittenOnItsThreadEndsBeforeTheNextPart", testAnImageWrittenOnItsThreadEndsBeforeTheNextPart},
+      {"testTheStepScratchComesBackBetweenTheImagesAndTheStore",
+       testTheStepScratchComesBackBetweenTheImagesAndTheStore},
   };
   const test::TestGroup groups[] = {{"residency", kTests}};
   return test::runTests("weight-residency", groups, argc, argv);

@@ -59,6 +59,9 @@ struct NativeArguments final {
   // --cached-states exact: cached states keep stateFormat, not codes.
   bool exactCachedStates = false;
   double decodeShare = EngineConfig{}.decodeShare;
+  // --decode-gap MS: G (EngineConfig::decodeGapMilliseconds), whole
+  // milliseconds up to the loop-stall budget (supervision::kLoopStall).
+  double decodeGapMilliseconds = EngineConfig{}.decodeGapMilliseconds;
   // --gpu-share PERCENT: the share of the time the engine keeps the GPU at
   // work from Ready on (NativeLoopConfig::gpuSharePercent).
   uint32_t gpuSharePercent = 100;

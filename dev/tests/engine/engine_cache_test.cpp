@@ -9967,7 +9967,9 @@ void testAnInPlaceTakeCreditsNoLandingPastItsFirstStep() {
 }
 
 // One unrelated page may go. A claim for two must leave it alone when
-// the other pages lead to a point somebody reads, writes or will write.
+// the other pages lead to a point somebody reads, writes or will write, and
+// when they have no copy: an idle chain with no copy pays once it is
+// written, its leaf's copy starting for the exchange that lacked it.
 void testAnImmediateExchangeKeepsTheAncestorsOfABusyPoint() {
   enum class Point { Cold, Read, Writing, Closed, Copied, Staged };
   for (const Point point : {Point::Cold, Point::Read, Point::Writing, Point::Closed, Point::Copied, Point::Staged}) {
@@ -10027,14 +10029,34 @@ void testAnImmediateExchangeKeepsTheAncestorsOfABusyPoint() {
     const FreeResult taken = ledger.free(id, need, 0, MemoryPressure::Warning, FreeMode::ImmediateExchange);
     ledger.close(id);
     cache.checkInvariants();
-    if (point == Point::Cold || point == Point::Copied) {
+    if (point == Point::Copied) {
       require(offer == need.bytes && taken.nowBytes == need.bytes && taken.outcome == FreeOutcome::Met,
               "the exchange missed an idle chain");
     } else {
       require(offer == 100 && !taken.nowBytes && taken.outcome == FreeOutcome::Short &&
                   cache.snapshot().pool.pagesPrefix == before.pool.pagesPrefix && cache.probe(prompt, {}).cachedTokens() == 128,
-              "a busy chain paid for an exchange or cost an unrelated page");
+              point == Point::Cold ? "an exchange gave up an idle chain with no copy"
+                                   : "a busy chain paid for an exchange or cost an unrelated page");
     }
+    if (point != Point::Cold)
+      continue;
+    // The idle chain's leaf is written for the exchange, which takes nothing
+    // meanwhile; as the copy lands its page pays, and the next turn still
+    // finds the whole prefix.
+    const uint32_t demotions = tier.demotions;
+    ledger.writeAhead(spec, need, need.bytes - offer, MemoryPressure::Warning);
+    require(tier.demotions == demotions + 1 && cache.snapshot().pool.pagesPrefix == before.pool.pagesPrefix,
+            "the chain an exchange lacked was not written, or went before its copy landed");
+    ledger.writeAhead(spec, need, need.bytes - offer, MemoryPressure::Warning);
+    require(tier.demotions == demotions + 1, "a second exchange wrote more than the first lacked");
+    tier.complete();
+    require(cache.pollTransfers(), "the chain's copy did not land");
+    const ClaimId again = ledger.open(spec);
+    const FreeResult met = ledger.free(again, need, 0, MemoryPressure::Warning, FreeMode::ImmediateExchange);
+    ledger.close(again);
+    cache.checkInvariants();
+    require(met.outcome == FreeOutcome::Met && met.nowBytes == need.bytes && cache.probe(prompt, {}).cachedTokens() == 128,
+            "the exchange was not paid once the chain was written, or the chain was lost");
   }
 }
 
