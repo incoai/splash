@@ -100,7 +100,7 @@ main display (excluding Splash's own windows), sends the task and screenshot to
 the model with computer-use tools, executes one action per turn (click, drag,
 scroll, type, keys and shortcuts, wait), returns a fresh screenshot, and
 repeats until the model calls `done`, Stop is clicked, Escape is pressed twice,
-or 15 steps pass - then ⌘↩ continues the same session. A busy server or a
+or 30 steps pass - then ⌘↩ continues the same session. A busy server or a
 dropped connection is retried; shortcuts that would quit the controlled app,
 open Force Quit, or lock the Mac are refused. Screenshots stay in memory for the
 session and go only to the local model server. The overlay shows the model's

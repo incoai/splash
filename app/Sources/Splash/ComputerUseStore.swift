@@ -59,7 +59,7 @@ final class ComputerUseStore {
          executor: any ComputerActionExecuting = SystemActionExecutor(),
          client: any ComputerUseModelClient = OpenAIComputerUseClient(),
          permissions: ComputerUsePermissions = .system,
-         maxSteps: Int = 15,
+         maxSteps: Int = 30,
          settleDelay: Duration = .milliseconds(350)) {
         self.capture = capture
         self.executor = executor
