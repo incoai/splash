@@ -826,6 +826,73 @@ kernel void text_project_argmax(device const bfloat *x [[buffer(0)]], device con
   }
 }
 
+template<uint Rows>
+inline void text_project_q8_argmax_rows(device const uint4 *x_base, device const uchar *codes,
+                                        device const bfloat *scales, uint inputs, uint outputs, uint blocks,
+                                        uint row_quads, uint group, uint lane, uint sg, uint any_allow,
+                                        constant TextArgmaxParams &p, threadgroup float (&sg_val)[8][8],
+                                        threadgroup uint (&sg_idx)[8][8]) {
+  auto update_row = [&](uint r, float val, uint column) {
+    if (!lane) {
+      const uint mask = p.allow_mask ? p.allow_mask : p.row_masks[r];
+      if (!text_token_allowed(column, mask)) return;
+      const float cur = sg_val[r][sg];
+      if (!isfinite(val)) {
+        sg_val[r][sg] = INFINITY;
+        sg_idx[r][sg] = UINT_MAX;
+      } else if (cur != INFINITY && (val > cur || (val == cur && column < sg_idx[r][sg]))) {
+        sg_val[r][sg] = val;
+        sg_idx[r][sg] = column;
+      }
+    }
+  };
+  for (uint k = 0; k < 8u; ++k) {
+    const uint column = group * 64u + k * 8u + sg;
+    if (column >= outputs) break;
+    if (!text_token_allowed(column, any_allow)) continue;
+    device const uint4 *w = reinterpret_cast<device const uint4 *>(codes + ulong(column) * inputs);
+    device const bfloat *s = scales + ulong(column) * blocks;
+    float a0 = 0, a1 = 0, a2 = 0, a3 = 0;
+    for (uint j = lane; j < blocks; j += 32u) {
+      const uint4 w_lo = w[j * 2u + 0u], w_hi = w[j * 2u + 1u];
+      const float sc = float(s[j]);
+      float d0 = 0, d1 = 0, d2 = 0, d3 = 0;
+      const uint q0 = j * 4u;
+      auto quad = [&](uint q, uint wx, uint wy) {
+        const float4 wa = float4(as_type<char4>(wx)), wb = float4(as_type<char4>(wy));
+        {
+          const uint4 xv = x_base[q0 + q];
+          d0 += dot(float4(as_type<bfloat4>(xv.xy)), wa) + dot(float4(as_type<bfloat4>(xv.zw)), wb);
+        }
+        if constexpr (Rows > 1u) {
+          const uint4 xv = x_base[row_quads + q0 + q];
+          d1 += dot(float4(as_type<bfloat4>(xv.xy)), wa) + dot(float4(as_type<bfloat4>(xv.zw)), wb);
+        }
+        if constexpr (Rows > 2u) {
+          const uint4 xv = x_base[2u * row_quads + q0 + q];
+          d2 += dot(float4(as_type<bfloat4>(xv.xy)), wa) + dot(float4(as_type<bfloat4>(xv.zw)), wb);
+        }
+        if constexpr (Rows > 3u) {
+          const uint4 xv = x_base[3u * row_quads + q0 + q];
+          d3 += dot(float4(as_type<bfloat4>(xv.xy)), wa) + dot(float4(as_type<bfloat4>(xv.zw)), wb);
+        }
+      };
+      quad(0u, w_lo.x, w_lo.y);
+      quad(1u, w_lo.z, w_lo.w);
+      quad(2u, w_hi.x, w_hi.y);
+      quad(3u, w_hi.z, w_hi.w);
+      a0 += d0 * sc;
+      if constexpr (Rows > 1u) a1 += d1 * sc;
+      if constexpr (Rows > 2u) a2 += d2 * sc;
+      if constexpr (Rows > 3u) a3 += d3 * sc;
+    }
+    update_row(0, simd_sum(a0), column);
+    if constexpr (Rows > 1u) update_row(1, simd_sum(a1), column);
+    if constexpr (Rows > 2u) update_row(2, simd_sum(a2), column);
+    if constexpr (Rows > 3u) update_row(3, simd_sum(a3), column);
+  }
+}
+
 kernel void text_project_q8_argmax(device const bfloat *x [[buffer(0)]], device const uchar *codes [[buffer(1)]],
                                    device const bfloat *scales [[buffer(2)]], device float *best_values [[buffer(3)]],
                                    device uint *best_indices [[buffer(4)]], constant TextArgmaxParams &p [[buffer(5)]],
@@ -848,42 +915,39 @@ kernel void text_project_q8_argmax(device const bfloat *x [[buffer(0)]], device 
   if (!any_allow) {
     for (uint r = 0; r < live; ++r) any_allow |= p.row_masks[r];
   }
-  auto update_row = [&](uint r, float val, uint column) {
-    if (!lane) {
-      const uint mask = p.allow_mask ? p.allow_mask : p.row_masks[r];
-      if (!text_token_allowed(column, mask)) return;
-      const float cur = sg_val[r][sg];
-      if (!isfinite(val)) {
-        sg_val[r][sg] = INFINITY;
-        sg_idx[r][sg] = UINT_MAX;
-      } else if (cur != INFINITY && (val > cur || (val == cur && column < sg_idx[r][sg]))) {
-        sg_val[r][sg] = val;
-        sg_idx[r][sg] = column;
+  if (live == 1u) {
+    text_project_q8_argmax_rows<1>(x_base, codes, scales, p.inputs, p.outputs, blocks, row_quads, group, lane, sg,
+                                   any_allow, p, sg_val, sg_idx);
+  } else if (live == 2u) {
+    text_project_q8_argmax_rows<2>(x_base, codes, scales, p.inputs, p.outputs, blocks, row_quads, group, lane, sg,
+                                   any_allow, p, sg_val, sg_idx);
+  } else if (live == 3u) {
+    text_project_q8_argmax_rows<3>(x_base, codes, scales, p.inputs, p.outputs, blocks, row_quads, group, lane, sg,
+                                   any_allow, p, sg_val, sg_idx);
+  } else if (live == 4u) {
+    text_project_q8_argmax_rows<4>(x_base, codes, scales, p.inputs, p.outputs, blocks, row_quads, group, lane, sg,
+                                   any_allow, p, sg_val, sg_idx);
+  } else {
+    auto update_row = [&](uint r, float val, uint column) {
+      if (!lane) {
+        const uint mask = p.allow_mask ? p.allow_mask : p.row_masks[r];
+        if (!text_token_allowed(column, mask)) return;
+        const float cur = sg_val[r][sg];
+        if (!isfinite(val)) {
+          sg_val[r][sg] = INFINITY;
+          sg_idx[r][sg] = UINT_MAX;
+        } else if (cur != INFINITY && (val > cur || (val == cur && column < sg_idx[r][sg]))) {
+          sg_val[r][sg] = val;
+          sg_idx[r][sg] = column;
+        }
       }
-    }
-  };
-  for (uint k = 0; k < 8; ++k) {
-    const uint column = group * 64u + k * 8u + sg;
-    if (column >= p.outputs) break;
-    if (!text_token_allowed(column, any_allow)) continue;
-    device const uint4 *w = reinterpret_cast<device const uint4 *>(codes + ulong(column) * p.inputs);
-    device const bfloat *s = scales + ulong(column) * blocks;
-    if (live <= 4u) {
-      float a0 = 0, a1 = 0, a2 = 0, a3 = 0;
-      for (uint j = lane; j < blocks; j += 32u) {
-        const uint4 w_lo = w[j * 2u + 0u], w_hi = w[j * 2u + 1u];
-        const float sc = float(s[j]);
-        const uint q0 = j * 4u;
-        a0 += q8_dot_block(x_base + q0, w_lo, w_hi) * sc;
-        if (live > 1u) a1 += q8_dot_block(x_base + row_quads + q0, w_lo, w_hi) * sc;
-        if (live > 2u) a2 += q8_dot_block(x_base + 2u * row_quads + q0, w_lo, w_hi) * sc;
-        if (live > 3u) a3 += q8_dot_block(x_base + 3u * row_quads + q0, w_lo, w_hi) * sc;
-      }
-      update_row(0, simd_sum(a0), column);
-      if (live > 1u) update_row(1, simd_sum(a1), column);
-      if (live > 2u) update_row(2, simd_sum(a2), column);
-      if (live > 3u) update_row(3, simd_sum(a3), column);
-    } else {
+    };
+    for (uint k = 0; k < 8; ++k) {
+      const uint column = group * 64u + k * 8u + sg;
+      if (column >= p.outputs) break;
+      if (!text_token_allowed(column, any_allow)) continue;
+      device const uint4 *w = reinterpret_cast<device const uint4 *>(codes + ulong(column) * p.inputs);
+      device const bfloat *s = scales + ulong(column) * blocks;
       float a0 = 0, a1 = 0, a2 = 0, a3 = 0, a4 = 0, a5 = 0, a6 = 0, a7 = 0;
       for (uint j = lane; j < blocks; j += 32u) {
         const uint4 w_lo = w[j * 2u + 0u], w_hi = w[j * 2u + 1u];
@@ -930,7 +994,7 @@ kernel void text_project_q8_argmax(device const bfloat *x [[buffer(0)]], device 
 
 // Draft-only symmetric Q4_0 shadow LM head (32-element blocks, signed offset +8,
 // bfloat16 block scale): 3.7x smaller than BF16 for MTP draft proposals while
-// target verification remains exact BF16. Supports both greedy argmax and
+// target verification remains exact Q8/BF16. Supports both greedy argmax and
 // GPU Gumbel-max sampling with optional float32 draft logits output.
 kernel void text_project_q4_argmax(device const bfloat *x [[buffer(0)]], device const uchar *codes [[buffer(1)]],
                                    device const bfloat *scales [[buffer(2)]], device float *best_values [[buffer(3)]],
@@ -945,31 +1009,7 @@ kernel void text_project_q4_argmax(device const bfloat *x [[buffer(0)]], device 
   const ulong seed = ulong(p.seed_lo) | (ulong(p.seed_hi) << 32);
   float best = -INFINITY;
   uint best_col = UINT_MAX;
-  for (uint k = 0; k < 8; ++k) {
-    const uint column = group * 64 + k * 8 + sg;
-    if (column >= p.outputs) break;
-    const bool allowed = text_token_allowed(column, p.allow_mask);
-    if (!allowed && !p.write_logits) continue;
-    device const uint4 *w_blocks = reinterpret_cast<device const uint4 *>(codes + ulong(column) * (p.inputs / 2));
-    device const bfloat *s_blocks = scales + ulong(column) * blocks;
-    float acc = 0.0f;
-    for (uint j = lane; j < blocks; j += 32) {
-      const uint4 wq = w_blocks[j];
-      const float sc = float(s_blocks[j]);
-      float block_dot = 0.0f;
-#pragma unroll
-      for (uint q = 0; q < 4; ++q) {
-        const uint bits = wq[q];
-        const uint4 xv = x_quads[j * 4 + q];
-        const float4 wa = float4(int(bits & 15u) - 8, int((bits >> 4) & 15u) - 8,
-                                 int((bits >> 8) & 15u) - 8, int((bits >> 12) & 15u) - 8);
-        const float4 wb = float4(int((bits >> 16) & 15u) - 8, int((bits >> 20) & 15u) - 8,
-                                 int((bits >> 24) & 15u) - 8, int((bits >> 28) & 15u) - 8);
-        block_dot += dot(float4(as_type<bfloat4>(xv.xy)), wa) + dot(float4(as_type<bfloat4>(xv.zw)), wb);
-      }
-      acc += block_dot * sc;
-    }
-    const float val = simd_sum(acc);
+  auto update_col = [&](uint column, float val, bool allowed) {
     if (!lane) {
       if (p.write_logits) logits_out[column] = val;
       if (allowed) {
@@ -979,6 +1019,72 @@ kernel void text_project_q4_argmax(device const bfloat *x [[buffer(0)]], device 
           best_col = column;
         }
       }
+    }
+  };
+  for (uint k = 0; k < 8u; k += 2u) {
+    const uint c0 = group * 64u + k * 8u + sg;
+    const uint c1 = c0 + 8u;
+    const bool valid0 = c0 < p.outputs;
+    const bool valid1 = c1 < p.outputs;
+    if (!valid0) break;
+    const bool allow0 = text_token_allowed(c0, p.allow_mask);
+    const bool allow1 = valid1 && text_token_allowed(c1, p.allow_mask);
+    const bool run0 = allow0 || p.write_logits;
+    const bool run1 = valid1 && (allow1 || p.write_logits);
+    if (!run0 && !run1) continue;
+    device const uint4 *w0 = reinterpret_cast<device const uint4 *>(codes + ulong(c0) * (p.inputs / 2u));
+    device const bfloat *s0 = scales + ulong(c0) * blocks;
+    if (run0 && run1) {
+      device const uint4 *w1 = reinterpret_cast<device const uint4 *>(codes + ulong(c1) * (p.inputs / 2u));
+      device const bfloat *s1 = scales + ulong(c1) * blocks;
+      float acc0 = 0.0f, acc1 = 0.0f;
+      for (uint j = lane; j < blocks; j += 32u) {
+        const uint4 wq0 = w0[j], wq1 = w1[j];
+        const float sc0 = float(s0[j]), sc1 = float(s1[j]);
+        float bd0 = 0.0f, bd1 = 0.0f;
+        float xsum = 0.0f;
+#pragma unroll
+        for (uint q = 0; q < 4u; ++q) {
+          const uint4 xv = x_quads[j * 4u + q];
+          const float4 xa = float4(as_type<bfloat4>(xv.xy));
+          const float4 xb = float4(as_type<bfloat4>(xv.zw));
+          xsum += (xa.x + xa.y + xa.z + xa.w) + (xb.x + xb.y + xb.z + xb.w);
+          const uint b0 = wq0[q];
+          bd0 += dot(xa, float4(b0 & 15u, (b0 >> 4) & 15u, (b0 >> 8) & 15u, (b0 >> 12) & 15u)) +
+                 dot(xb, float4((b0 >> 16) & 15u, (b0 >> 20) & 15u, (b0 >> 24) & 15u, (b0 >> 28) & 15u));
+          const uint b1 = wq1[q];
+          bd1 += dot(xa, float4(b1 & 15u, (b1 >> 4) & 15u, (b1 >> 8) & 15u, (b1 >> 12) & 15u)) +
+                 dot(xb, float4((b1 >> 16) & 15u, (b1 >> 20) & 15u, (b1 >> 24) & 15u, (b1 >> 28) & 15u));
+        }
+        const float bias = 8.0f * xsum;
+        acc0 += (bd0 - bias) * sc0;
+        acc1 += (bd1 - bias) * sc1;
+      }
+      update_col(c0, simd_sum(acc0), allow0);
+      update_col(c1, simd_sum(acc1), allow1);
+    } else {
+      const uint col = run0 ? c0 : c1;
+      const bool allow = run0 ? allow0 : allow1;
+      device const uint4 *w_blocks = reinterpret_cast<device const uint4 *>(codes + ulong(col) * (p.inputs / 2u));
+      device const bfloat *s_blocks = scales + ulong(col) * blocks;
+      float acc = 0.0f;
+      for (uint j = lane; j < blocks; j += 32u) {
+        const uint4 wq = w_blocks[j];
+        const float sc = float(s_blocks[j]);
+        float bd = 0.0f, xsum = 0.0f;
+#pragma unroll
+        for (uint q = 0; q < 4u; ++q) {
+          const uint4 xv = x_quads[j * 4u + q];
+          const float4 xa = float4(as_type<bfloat4>(xv.xy));
+          const float4 xb = float4(as_type<bfloat4>(xv.zw));
+          xsum += (xa.x + xa.y + xa.z + xa.w) + (xb.x + xb.y + xb.z + xb.w);
+          const uint bits = wq[q];
+          bd += dot(xa, float4(bits & 15u, (bits >> 4) & 15u, (bits >> 8) & 15u, (bits >> 12) & 15u)) +
+                dot(xb, float4((bits >> 16) & 15u, (bits >> 20) & 15u, (bits >> 24) & 15u, (bits >> 28) & 15u));
+        }
+        acc += (bd - 8.0f * xsum) * sc;
+      }
+      update_col(col, simd_sum(acc), allow);
     }
   }
   if (!lane) {
@@ -1378,6 +1484,47 @@ kernel void wide_embed(device const uint *tokens [[buffer(0)]], device const bfl
                        device float *streams [[buffer(2)]], uint2 tid [[thread_position_in_grid]]) {
   const float value = float(table[tokens[tid.y] * WIDE_WIDTH + tid.x]);
   for (uint j = 0; j < 3; ++j) streams[(tid.y * 3 + j) * WIDE_WIDTH + tid.x] = value;
+}
+
+template<typename ScaleT>
+inline void wide_embed_q8_impl(device const uint *tokens, device const char *codes, device const ScaleT *scales,
+                               device float *streams, uint2 tid) {
+  const ulong row = ulong(tokens[tid.y]);
+  const float value = float(bfloat(float(codes[row * WIDE_WIDTH + tid.x]) *
+                                   float(scales[row * (WIDE_WIDTH / 32u) + (tid.x >> 5)])));
+  for (uint j = 0; j < 3; ++j) streams[(tid.y * 3 + j) * WIDE_WIDTH + tid.x] = value;
+}
+
+kernel void wide_embed_q8(device const uint *tokens [[buffer(0)]], device const char *codes [[buffer(1)]],
+                          device const bfloat *scales [[buffer(2)]], device float *streams [[buffer(3)]],
+                          uint2 tid [[thread_position_in_grid]]) {
+  wide_embed_q8_impl(tokens, codes, scales, streams, tid);
+}
+
+kernel void wide_embed_q8_f16(device const uint *tokens [[buffer(0)]], device const char *codes [[buffer(1)]],
+                              device const half *scales [[buffer(2)]], device float *streams [[buffer(3)]],
+                              uint2 tid [[thread_position_in_grid]]) {
+  wide_embed_q8_impl(tokens, codes, scales, streams, tid);
+}
+
+template<typename ScaleT>
+inline void embed_rows_q8_impl(device const uint *tokens, device const char *codes, device const ScaleT *scales,
+                               device bfloat *out, uint2 tid) {
+  const ulong row = ulong(tokens[tid.y]);
+  out[ulong(tid.y) * WIDE_WIDTH + tid.x] =
+      bfloat(float(codes[row * WIDE_WIDTH + tid.x]) * float(scales[row * (WIDE_WIDTH / 32u) + (tid.x >> 5)]));
+}
+
+kernel void embed_rows_q8(device const uint *tokens [[buffer(0)]], device const char *codes [[buffer(1)]],
+                          device const bfloat *scales [[buffer(2)]], device bfloat *out [[buffer(3)]],
+                          uint2 tid [[thread_position_in_grid]]) {
+  embed_rows_q8_impl(tokens, codes, scales, out, tid);
+}
+
+kernel void embed_rows_q8_f16(device const uint *tokens [[buffer(0)]], device const char *codes [[buffer(1)]],
+                              device const half *scales [[buffer(2)]], device bfloat *out [[buffer(3)]],
+                              uint2 tid [[thread_position_in_grid]]) {
+  embed_rows_q8_impl(tokens, codes, scales, out, tid);
 }
 
 inline float text_reduce(float sum, threadgroup float *partial, uint lane, uint sg) {
@@ -1785,35 +1932,45 @@ inline void latent_dedup_impl(device const bfloat *x, device const uchar *expert
       const float sc1 = as_type<float>(uint(s1[j >> 2]) << 23);
       const float4 w0a = float4(e2m1_signed[bits0 & 15u], e2m1_signed[(bits0 >> 4) & 15u],
                                 e2m1_signed[(bits0 >> 8) & 15u], e2m1_signed[(bits0 >> 12) & 15u]);
-      const float4 w0b = float4(e2m1_signed[(bits0 >> 16) & 15u], e2m1_signed[(bits0 >> 20) & 15u],
-                                e2m1_signed[(bits0 >> 24) & 15u], e2m1_signed[(bits0 >> 28) & 15u]);
       const float4 w1a = float4(e2m1_signed[bits1 & 15u], e2m1_signed[(bits1 >> 4) & 15u],
                                 e2m1_signed[(bits1 >> 8) & 15u], e2m1_signed[(bits1 >> 12) & 15u]);
-      const float4 w1b = float4(e2m1_signed[(bits1 >> 16) & 15u], e2m1_signed[(bits1 >> 20) & 15u],
-                                e2m1_signed[(bits1 >> 24) & 15u], e2m1_signed[(bits1 >> 28) & 15u]);
-      {
-        const uint4 xv = x0[j];
-        const float4 xa = float4(as_type<bfloat4>(xv.xy)), xb = float4(as_type<bfloat4>(xv.zw));
-        a0 += sc0 * (dot(xa, w0a) + dot(xb, w0b));
-        b0 += sc1 * (dot(xa, w1a) + dot(xb, w1b));
-      }
+      const uint4 xv0 = x0[j];
+      float d0a = dot(float4(as_type<bfloat4>(xv0.xy)), w0a);
+      float d0b = dot(float4(as_type<bfloat4>(xv0.xy)), w1a);
+      uint4 xv1 = xv0, xv2 = xv0, xv3 = xv0;
+      float d1a = 0.0f, d1b = 0.0f, d2a = 0.0f, d2b = 0.0f, d3a = 0.0f, d3b = 0.0f;
       if constexpr (Live > 1u) {
-        const uint4 xv = x1[j];
-        const float4 xa = float4(as_type<bfloat4>(xv.xy)), xb = float4(as_type<bfloat4>(xv.zw));
-        a1 += sc0 * (dot(xa, w0a) + dot(xb, w0b));
-        b1 += sc1 * (dot(xa, w1a) + dot(xb, w1b));
+        xv1 = x1[j];
+        d1a = dot(float4(as_type<bfloat4>(xv1.xy)), w0a);
+        d1b = dot(float4(as_type<bfloat4>(xv1.xy)), w1a);
       }
       if constexpr (Live > 2u) {
-        const uint4 xv = x2[j];
-        const float4 xa = float4(as_type<bfloat4>(xv.xy)), xb = float4(as_type<bfloat4>(xv.zw));
-        a2 += sc0 * (dot(xa, w0a) + dot(xb, w0b));
-        b2 += sc1 * (dot(xa, w1a) + dot(xb, w1b));
+        xv2 = x2[j];
+        d2a = dot(float4(as_type<bfloat4>(xv2.xy)), w0a);
+        d2b = dot(float4(as_type<bfloat4>(xv2.xy)), w1a);
       }
       if constexpr (Live > 3u) {
-        const uint4 xv = x3[j];
-        const float4 xa = float4(as_type<bfloat4>(xv.xy)), xb = float4(as_type<bfloat4>(xv.zw));
-        a3 += sc0 * (dot(xa, w0a) + dot(xb, w0b));
-        b3 += sc1 * (dot(xa, w1a) + dot(xb, w1b));
+        xv3 = x3[j];
+        d3a = dot(float4(as_type<bfloat4>(xv3.xy)), w0a);
+        d3b = dot(float4(as_type<bfloat4>(xv3.xy)), w1a);
+      }
+      const float4 w0b = float4(e2m1_signed[(bits0 >> 16) & 15u], e2m1_signed[(bits0 >> 20) & 15u],
+                                e2m1_signed[(bits0 >> 24) & 15u], e2m1_signed[(bits0 >> 28) & 15u]);
+      const float4 w1b = float4(e2m1_signed[(bits1 >> 16) & 15u], e2m1_signed[(bits1 >> 20) & 15u],
+                                e2m1_signed[(bits1 >> 24) & 15u], e2m1_signed[(bits1 >> 28) & 15u]);
+      a0 += sc0 * (d0a + dot(float4(as_type<bfloat4>(xv0.zw)), w0b));
+      b0 += sc1 * (d0b + dot(float4(as_type<bfloat4>(xv0.zw)), w1b));
+      if constexpr (Live > 1u) {
+        a1 += sc0 * (d1a + dot(float4(as_type<bfloat4>(xv1.zw)), w0b));
+        b1 += sc1 * (d1b + dot(float4(as_type<bfloat4>(xv1.zw)), w1b));
+      }
+      if constexpr (Live > 2u) {
+        a2 += sc0 * (d2a + dot(float4(as_type<bfloat4>(xv2.zw)), w0b));
+        b2 += sc1 * (d2b + dot(float4(as_type<bfloat4>(xv2.zw)), w1b));
+      }
+      if constexpr (Live > 3u) {
+        a3 += sc0 * (d3a + dot(float4(as_type<bfloat4>(xv3.zw)), w0b));
+        b3 += sc1 * (d3b + dot(float4(as_type<bfloat4>(xv3.zw)), w1b));
       }
     }
   } else {
@@ -1831,38 +1988,47 @@ inline void latent_dedup_impl(device const bfloat *x, device const uchar *expert
 #pragma unroll
       for (uint q = 0; q < 4u; ++q) {
         const uint bits0 = wq0[q], bits1 = wq1[q];
+        const uint xidx = j * 4u + q;
         const float4 w0a = float4(e2m1_signed[bits0 & 15u], e2m1_signed[(bits0 >> 4) & 15u],
                                   e2m1_signed[(bits0 >> 8) & 15u], e2m1_signed[(bits0 >> 12) & 15u]);
-        const float4 w0b = float4(e2m1_signed[(bits0 >> 16) & 15u], e2m1_signed[(bits0 >> 20) & 15u],
-                                  e2m1_signed[(bits0 >> 24) & 15u], e2m1_signed[(bits0 >> 28) & 15u]);
         const float4 w1a = float4(e2m1_signed[bits1 & 15u], e2m1_signed[(bits1 >> 4) & 15u],
                                   e2m1_signed[(bits1 >> 8) & 15u], e2m1_signed[(bits1 >> 12) & 15u]);
-        const float4 w1b = float4(e2m1_signed[(bits1 >> 16) & 15u], e2m1_signed[(bits1 >> 20) & 15u],
-                                  e2m1_signed[(bits1 >> 24) & 15u], e2m1_signed[(bits1 >> 28) & 15u]);
-        const uint xidx = j * 4u + q;
-        {
-          const uint4 xv = x0[xidx];
-          const float4 xa = float4(as_type<bfloat4>(xv.xy)), xb = float4(as_type<bfloat4>(xv.zw));
-          da0 += dot(xa, w0a) + dot(xb, w0b);
-          db0 += dot(xa, w1a) + dot(xb, w1b);
-        }
+        const uint4 xv0 = x0[xidx];
+        da0 += dot(float4(as_type<bfloat4>(xv0.xy)), w0a);
+        db0 += dot(float4(as_type<bfloat4>(xv0.xy)), w1a);
+        uint4 xv1 = xv0, xv2 = xv0, xv3 = xv0;
         if constexpr (Live > 1u) {
-          const uint4 xv = x1[xidx];
-          const float4 xa = float4(as_type<bfloat4>(xv.xy)), xb = float4(as_type<bfloat4>(xv.zw));
-          da1 += dot(xa, w0a) + dot(xb, w0b);
-          db1 += dot(xa, w1a) + dot(xb, w1b);
+          xv1 = x1[xidx];
+          da1 += dot(float4(as_type<bfloat4>(xv1.xy)), w0a);
+          db1 += dot(float4(as_type<bfloat4>(xv1.xy)), w1a);
         }
         if constexpr (Live > 2u) {
-          const uint4 xv = x2[xidx];
-          const float4 xa = float4(as_type<bfloat4>(xv.xy)), xb = float4(as_type<bfloat4>(xv.zw));
-          da2 += dot(xa, w0a) + dot(xb, w0b);
-          db2 += dot(xa, w1a) + dot(xb, w1b);
+          xv2 = x2[xidx];
+          da2 += dot(float4(as_type<bfloat4>(xv2.xy)), w0a);
+          db2 += dot(float4(as_type<bfloat4>(xv2.xy)), w1a);
         }
         if constexpr (Live > 3u) {
-          const uint4 xv = x3[xidx];
-          const float4 xa = float4(as_type<bfloat4>(xv.xy)), xb = float4(as_type<bfloat4>(xv.zw));
-          da3 += dot(xa, w0a) + dot(xb, w0b);
-          db3 += dot(xa, w1a) + dot(xb, w1b);
+          xv3 = x3[xidx];
+          da3 += dot(float4(as_type<bfloat4>(xv3.xy)), w0a);
+          db3 += dot(float4(as_type<bfloat4>(xv3.xy)), w1a);
+        }
+        const float4 w0b = float4(e2m1_signed[(bits0 >> 16) & 15u], e2m1_signed[(bits0 >> 20) & 15u],
+                                  e2m1_signed[(bits0 >> 24) & 15u], e2m1_signed[(bits0 >> 28) & 15u]);
+        const float4 w1b = float4(e2m1_signed[(bits1 >> 16) & 15u], e2m1_signed[(bits1 >> 20) & 15u],
+                                  e2m1_signed[(bits1 >> 24) & 15u], e2m1_signed[(bits1 >> 28) & 15u]);
+        da0 += dot(float4(as_type<bfloat4>(xv0.zw)), w0b);
+        db0 += dot(float4(as_type<bfloat4>(xv0.zw)), w1b);
+        if constexpr (Live > 1u) {
+          da1 += dot(float4(as_type<bfloat4>(xv1.zw)), w0b);
+          db1 += dot(float4(as_type<bfloat4>(xv1.zw)), w1b);
+        }
+        if constexpr (Live > 2u) {
+          da2 += dot(float4(as_type<bfloat4>(xv2.zw)), w0b);
+          db2 += dot(float4(as_type<bfloat4>(xv2.zw)), w1b);
+        }
+        if constexpr (Live > 3u) {
+          da3 += dot(float4(as_type<bfloat4>(xv3.zw)), w0b);
+          db3 += dot(float4(as_type<bfloat4>(xv3.zw)), w1b);
         }
       }
       a0 += da0 * sc0; b0 += db0 * sc1;
@@ -2143,6 +2309,59 @@ kernel void prediction_pair(device const uint *tokens [[buffer(0)]], device cons
   const float scale = rsqrt(text_reduce(square, partial, lane, sg) / WIDE_WIDTH + 1e-5f);
   for (uint c = tid; c < WIDE_WIDTH; c += 256)
     pair[(2 * group.y + group.x) * WIDE_WIDTH + c] = bfloat(float(x[c]) * scale * float(norm[c]));
+}
+
+template<typename ScaleT>
+inline void prediction_pair_q8_impl(device const uint *tokens, device const char *codes, device const ScaleT *scales,
+                                    device const bfloat *hidden, device const bfloat *norm_e,
+                                    device const bfloat *norm_h, device bfloat *pair, threadgroup float *partial,
+                                    uint2 group, uint tid, uint lane, uint sg) {
+  device const bfloat *norm = group.x ? norm_h : norm_e;
+  float vals[WIDE_WIDTH / 256];
+  float square = 0;
+  if (group.x) {
+    device const bfloat *x = hidden + ulong(group.y) * WIDE_WIDTH;
+    for (uint i = 0; i < WIDE_WIDTH / 256; ++i) {
+      const float v = float(x[i * 256u + tid]);
+      vals[i] = v;
+      square += v * v;
+    }
+  } else {
+    const ulong row = ulong(tokens[group.y]);
+    device const char *c_row = codes + row * WIDE_WIDTH;
+    device const ScaleT *s_row = scales + row * (WIDE_WIDTH / 32u);
+    for (uint i = 0; i < WIDE_WIDTH / 256; ++i) {
+      const uint c = i * 256u + tid;
+      const float v = float(bfloat(float(c_row[c]) * float(s_row[c >> 5])));
+      vals[i] = v;
+      square += v * v;
+    }
+  }
+  const float scale = rsqrt(text_reduce(square, partial, lane, sg) / WIDE_WIDTH + 1e-5f);
+  for (uint i = 0; i < WIDE_WIDTH / 256; ++i) {
+    const uint c = i * 256u + tid;
+    pair[(2 * group.y + group.x) * WIDE_WIDTH + c] = bfloat(vals[i] * scale * float(norm[c]));
+  }
+}
+
+kernel void prediction_pair_q8(device const uint *tokens [[buffer(0)]], device const char *codes [[buffer(1)]],
+                               device const bfloat *scales [[buffer(2)]], device const bfloat *hidden [[buffer(3)]],
+                               device const bfloat *norm_e [[buffer(4)]], device const bfloat *norm_h [[buffer(5)]],
+                               device bfloat *pair [[buffer(6)]], uint2 group [[threadgroup_position_in_grid]],
+                               uint tid [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
+                               uint sg [[simdgroup_index_in_threadgroup]]) {
+  threadgroup float partial[8];
+  prediction_pair_q8_impl(tokens, codes, scales, hidden, norm_e, norm_h, pair, partial, group, tid, lane, sg);
+}
+
+kernel void prediction_pair_q8_f16(device const uint *tokens [[buffer(0)]], device const char *codes [[buffer(1)]],
+                                   device const half *scales [[buffer(2)]], device const bfloat *hidden [[buffer(3)]],
+                                   device const bfloat *norm_e [[buffer(4)]], device const bfloat *norm_h [[buffer(5)]],
+                                   device bfloat *pair [[buffer(6)]], uint2 group [[threadgroup_position_in_grid]],
+                                   uint tid [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
+                                   uint sg [[simdgroup_index_in_threadgroup]]) {
+  threadgroup float partial[8];
+  prediction_pair_q8_impl(tokens, codes, scales, hidden, norm_e, norm_h, pair, partial, group, tid, lane, sg);
 }
 
 kernel void prediction_norm(device const bfloat *row [[buffer(0)]], device const bfloat *norm [[buffer(1)]],

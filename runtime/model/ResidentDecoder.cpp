@@ -14,7 +14,8 @@ namespace splash::model {
 namespace {
 
 constexpr uint32_t kRows = 4096;
-constexpr uint32_t kStreamedRows = 8192;
+constexpr uint32_t kStreamedRows = 4096;
+constexpr uint32_t kDirectDraftRows = 3u * NemoChonk::vocabulary / 8u;
 constexpr uint32_t kEnd = 2, kTools = 5, kCall = 9, kArgs = 32, kThink = 34, kEndThink = 35;
 constexpr uint32_t kText = NemoChonk::firstTextToken;
 
@@ -95,6 +96,7 @@ struct ResidentDecoder::Sequence final {
   uint32_t prefill = 0, limit = 0, generated = 0;
   double mtpAcceptEma = 0.70;
   uint32_t draftCooldown = 0;
+  uint32_t mtpCooldown = 0;
   uint32_t fullDraftRemaining = 0;
   LookupIndex lookup;
   std::vector<uint32_t> mask, scoreTokens;
@@ -132,7 +134,7 @@ struct ResidentDecoder::Sequence final {
   // Past the sparse key limit, each target step also pays for selection.
   bool longContext() const { return prefill + generated > SPARSE_KEYS; }
 
-  uint32_t targetProposals(uint32_t activeLanes, bool externalDraft = false) {
+  uint32_t targetProposals(uint32_t activeLanes, bool externalDraft = false, bool streamedExperts = false) {
     if (limit <= generated) return 0;
     const uint32_t remaining = limit - generated;
     if (externalDraft) {
@@ -181,14 +183,18 @@ struct ResidentDecoder::Sequence final {
       cap = 1;
     } else if (activeLanes == 2) {
       cap = mtpAcceptEma >= 0.70 ? 3u : 2u;
-    } else if (!longContext() && mtpAcceptEma < 0.18) {
-      // Short requests favor fewer expert reads. For long contexts keep
-      // one draft so the acceptance estimate can recover after a miss.
+    } else if (!longContext() && mtpCooldown > 0) {
       return 0;
+    } else if (streamedExperts && !longContext() && !thinking && !sampling.temperature) {
+      // An extra rejected row routes more experts and issues another
+      // draft projection. Keep deep batches for predictable stretches.
+      cap = mtpAcceptEma >= 0.70 ? 3u : (mtpAcceptEma >= 0.49 ? 2u : 1u);
     } else if (sampling.temperature > 0.0) {
-      cap = mtpAcceptEma >= 0.65 ? 3u : (mtpAcceptEma >= 0.30 ? 2u : 1u);
+      const double t3 = streamedExperts ? 0.62 : 0.55;
+      cap = mtpAcceptEma >= t3 ? 3u : (mtpAcceptEma >= 0.25 ? 2u : 1u);
     } else {
-      cap = mtpAcceptEma >= 0.45 ? 3u : (mtpAcceptEma >= 0.25 ? 2u : 1u);
+      const double t3 = streamedExperts ? 0.60 : 0.40;
+      cap = mtpAcceptEma >= t3 ? 3u : (mtpAcceptEma >= 0.22 ? 2u : 1u);
     }
     return std::min(cap, remaining);
   }
@@ -197,8 +203,16 @@ struct ResidentDecoder::Sequence final {
     if (!drafted) return;
     const uint32_t denom = std::min(drafted, accepted + 1);
     const double observed = double(accepted) / double(denom);
-    const double alpha = externalDraft ? 0.18 : 0.25;
+    const double alpha = externalDraft ? 0.18 : 0.15;
     mtpAcceptEma = (1.0 - alpha) * mtpAcceptEma + alpha * observed;
+    if (!externalDraft && !longContext() && mtpAcceptEma < 0.10) {
+      mtpCooldown = 4;
+      mtpAcceptEma = 0.22;
+    }
+  }
+
+  void noteMtpSkipped() {
+    if (mtpCooldown > 0) --mtpCooldown;
   }
 
   bool usesGpuVerifyArgmax(uint32_t lookahead = NemoChonk::predictionDepth + 1) const {
@@ -213,7 +227,8 @@ struct ResidentDecoder::Sequence final {
     if (token == kEndThink || stopsThinking(token)) thinking = false;
     if (hasPenalties()) ++counts[token];
     // Frequent upper-range tokens keep full-vocabulary drafting active.
-    if (token >= NemoChonk::compactDraftRows) fullDraftRemaining = 32;
+    const uint32_t compactLimit = (!longContext() && !thinking) ? kDirectDraftRows : NemoChonk::compactDraftRows;
+    if (token >= compactLimit) fullDraftRemaining = 32;
     else if (fullDraftRemaining) --fullDraftRemaining;
     result.outputTokens.push_back(token);
     lookup.append(std::span<const uint32_t>(&token, 1));
@@ -430,7 +445,8 @@ struct ResidentDecoder::Sequence final {
     if (!std::isfinite(qBest) || !(qTotal > 0.0)) return {false, drawFrom(pDist)};
     const double qCutoff = qBest - 18.5 * temp;
     auto qProb = [&](uint32_t id) -> double {
-      if (!draftAllowed(id)) return 0.0;
+      // Target tokens outside a compact proposal have zero draft mass.
+      if (id >= draftLogits.size() || !draftAllowed(id)) return 0.0;
       const double v = draftLogits[id];
       if (!std::isfinite(v) || v < qCutoff) return 0.0;
       return std::exp((v - qBest) / temp) / qTotal;
@@ -534,8 +550,8 @@ struct ResidentDecoder::Sequence final {
 };
 
 uint64_t ResidentDecoder::requiredBytes(uint32_t context, uint32_t lanes, bool quantizeTrunk,
-                                        uint64_t expertMemoryBytes, bool externalDraft) {
-  return NemoChonk::requiredBytes(context, lanes, quantizeTrunk, expertMemoryBytes, externalDraft);
+                                        uint64_t expertMemoryBytes, bool externalDraft, bool vision) {
+  return NemoChonk::requiredBytes(context, lanes, quantizeTrunk, expertMemoryBytes, externalDraft, vision);
 }
 
 ResidentDecoder::ResidentDecoder(metal::MetalBackend &backend, const std::filesystem::path &directory, uint32_t context,
@@ -861,7 +877,9 @@ std::unique_ptr<ModelBatchTicket> ResidentDecoder::submit(const BatchPlan &plan,
         static_cast<uint32_t>(item.pageTable.size()) * kv::kPageTokens, model_.context());
     const uint32_t room = pageCap > usedNow + 1 ? (pageCap - usedNow - 1) : 0u;
     uint32_t count =
-        (externalDraft || model_.hasPredictor()) ? std::min(s.targetProposals(activeLanes, externalDraft), room) : 0u;
+        (externalDraft || model_.hasPredictor())
+            ? std::min(s.targetProposals(activeLanes, externalDraft, model_.streamsExperts()), room)
+            : 0u;
     uint32_t extCount = 0;
     std::array<uint32_t, NemoChonk::maxExternalProposals> lookupToks{};
     std::span<const uint32_t> submitTokens = result.outputTokens;
@@ -913,6 +931,13 @@ std::unique_ptr<ModelBatchTicket> ResidentDecoder::submit(const BatchPlan &plan,
       draftOptions.invTemperature = static_cast<float>(1.0 / s.sampling.temperature);
       draftOptions.seed = s.random();
     }
+    // A single streamed request reads up to three 432 MiB draft heads
+    // per cycle. Keep more candidates during reasoning, where a rejected
+    // proposal costs more cycles. The target still scores every token.
+    if (count && !externalDraft && activeLanes == 1 && model_.streamsExperts() && !s.longContext() &&
+        (gpuArgmax || gpuFilter) && !s.fullDraftRemaining) {
+      draftOptions.draftRows = s.thinking ? NemoChonk::compactDraftRows : kDirectDraftRows;
+    }
     batch.push_back({c.lane, submitTokens, true, item.pageTable, count, draftOptions, extCount});
     active.push_back({c.itemIndex, c.requestId, c.lane, totalProps, gpuArgmax, gpuFilter, sampledMtp,
                       draftOptions.allowMask, extCount > 0, externalDraft && count > 0, lookupToks});
@@ -924,6 +949,7 @@ std::unique_ptr<ModelBatchTicket> ResidentDecoder::submit(const BatchPlan &plan,
         auto &s = *sequences_.at(e.requestId);
         auto &r = results[e.resultIndex];
         if (!e.count) {
+          s.noteMtpSkipped();
           if (e.gpuArgmax) {
             model_.finishStep(e.lane, false);
             const uint32_t next = model_.verifiedArgmax(0, e.lane);

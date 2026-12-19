@@ -23,11 +23,11 @@ public:
   static uint64_t minimumExpertMemoryBytes() noexcept { return NemoChonk::minimumExpertMemoryBytes(); }
   static uint64_t totalExpertMemoryBytes() noexcept { return NemoChonk::totalExpertMemoryBytes(); }
   static uint64_t nonExpertBytes(uint32_t context, uint32_t lanes = 1, bool quantizeTrunk = false,
-                                 bool externalDraft = false) {
-    return NemoChonk::nonExpertBytes(context, lanes, quantizeTrunk, externalDraft);
+                                 bool externalDraft = false, bool vision = false) {
+    return NemoChonk::nonExpertBytes(context, lanes, quantizeTrunk, externalDraft, vision);
   }
   static uint64_t requiredBytes(uint32_t context, uint32_t lanes = 1, bool quantizeTrunk = false,
-                                uint64_t expertMemoryBytes = 0, bool externalDraft = false);
+                                uint64_t expertMemoryBytes = 0, bool externalDraft = false, bool vision = false);
   ResidentDecoder(metal::MetalBackend &backend, const std::filesystem::path &directory, uint32_t context,
                   uint32_t imagePatches, uint32_t lanes = 1, bool quantizeTrunk = false,
                   NemoExpertStreaming expertStreaming = {},
