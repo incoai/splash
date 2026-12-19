@@ -2,6 +2,7 @@
 
 import base64
 import json
+import re
 import tempfile
 import unittest
 from pathlib import Path
@@ -171,14 +172,45 @@ class TekkenTest(unittest.TestCase):
         policy = tool_policy({"weather": dict(type="object")})
         for streaming in (False, True):
             projector = StreamingToolCallProjector(
-                policy, "test", syntax=TEKKEN.call_syntax, streaming=streaming
+                policy, "0123456789abcdef", syntax=TEKKEN.call_syntax, streaming=streaming
             )
             events = put(projector, text, 1)
             _, calls, owed = projector.finish(False)
             self.assertEqual(
                 [call["function"]["arguments"] for call in calls], [first, "{}"]
             )
+            ids = [call["id"] for call in calls]
+            short_ids = [re.sub(r"[^a-zA-Z0-9]", "", i)[:9] for i in ids]
+            self.assertEqual(len(set(short_ids)), 2)
             self.assertEqual(streamed_arguments(events + owed), first + "{}")
+
+        # End-to-end follow-up check: truncating Tekken parallel call IDs to the
+        # first 9 alphanumeric characters (as Mistral clients such as OpenCode do)
+        # must still pass Tekken's duplicate-ID validator, including indices >= 10
+        # against a request ID starting with "0".
+        tool = dict(
+            type="function",
+            function=dict(name="weather", parameters=dict(type="object")),
+        )
+        many_text = "[TOOL_CALLS]weather[ARGS]{}" * 11
+        projector = StreamingToolCallProjector(
+            policy, "0abcde1234567890", syntax=TEKKEN.call_syntax, streaming=False
+        )
+        put(projector, many_text, 7)
+        _, calls, _ = projector.finish(False)
+        short_calls = [
+            {**c, "id": re.sub(r"[^a-zA-Z0-9]", "", c["id"])[:9]} for c in calls
+        ]
+        self.assertEqual(len({c["id"] for c in short_calls}), 11)
+        follow_up = [
+            dict(role="user", content="Weather?"),
+            dict(role="assistant", content="", tool_calls=short_calls),
+            *(
+                dict(role="tool", tool_call_id=c["id"], content="ok")
+                for c in short_calls
+            ),
+        ]
+        self.assertGreater(len(self.prepare(follow_up, tools=[tool]).prompt_tokens), 0)
 
     def test_structured_array_keeps_quoted_calls_as_text(self):
         text = '[{"literal":"[TOOL_CALLS]weather[ARGS]{}"}]'

@@ -10,7 +10,7 @@ from jsonschema.exceptions import ValidationError
 from referencing.exceptions import Unresolvable
 
 from . import json_codec
-from .chat_format import THINK_END, THINK_START
+from .chat_format import TEKKEN, THINK_END, THINK_START
 from .errors import APIError
 from .schema_validation import SchemaEvaluationError
 from .tool_schema import (
@@ -599,7 +599,13 @@ class StreamingToolCallProjector:
         self.written_name = written or ""
         name = self.policy.declared_name(self.written_name) or self.written_name
         self.function_name = name
-        self.call_id = f"call_{self.request_id}_{self.call_index}"
+        # Some Mistral clients keep only the first 9 alphanumeric characters.
+        # Separate the index from the request with a letter they retain.
+        self.call_id = (
+            f"{self.call_index}x{self.request_id}"
+            if self.syntax == TEKKEN.call_syntax
+            else f"call_{self.request_id}_{self.call_index}"
+        )
         self.parameter_types, self.other_types = self.tool_types.of(name)
         self.arguments_read = False
         if self.streaming and self.syntax.arguments == "tags":
