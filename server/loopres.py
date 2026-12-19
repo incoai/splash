@@ -137,14 +137,20 @@ def validate(folder):
             "which this release cannot serve: 0..2"
         )
     policy = manifest.get("state_policy", "A_FULL")
-    if not isinstance(policy, str) or policy.upper() != "A_FULL":
+    if policy != "A_FULL":
         raise ModelError(
             f"the LoopRes adapter's {MANIFEST} names state_policy {policy!r}, "
             "which this release cannot serve: A_FULL"
         )
-    maximum = manifest.get("max_loops", PASSES)
+    # An absent max_loops is 2 * num_loops - 1, as the engine reads it.
+    maximum = manifest.get("max_loops", 2 * PASSES - 1)
     if type(maximum) is not int or maximum < manifest["num_loops"]:
         raise ModelError("the LoopRes adapter's max_loops is under its num_loops")
+    if window >= maximum:
+        raise ModelError(
+            f"the LoopRes adapter's {MANIFEST} names loopres_window {window!r}, "
+            f"which must be under its max_loops {maximum}"
+        )
     return _validate_weights(folder / WEIGHTS, manifest["num_loops"])
 
 

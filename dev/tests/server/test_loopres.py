@@ -103,6 +103,7 @@ class LoopResAdapterTest(unittest.TestCase):
             ("coda_lora_rank", 4),
             ("per_pass_lora", True),
             ("state_policy", "a_split"),
+            ("state_policy", "a_full"),
             ("max_loops", 1),
         ):
             with self.subTest(key=key):
@@ -112,6 +113,18 @@ class LoopResAdapterTest(unittest.TestCase):
                 with self.assertRaises(ModelError) as caught:
                     loopres.validate(folder)
                 self.assertIn(key, str(caught.exception))
+
+    def test_a_window_not_under_max_loops_is_refused(self):
+        """The engine reads an absent max_loops as 2 * num_loops - 1 and
+        refuses a window that is not under it; the precheck agrees."""
+        manifest = json.loads((SABI / loopres.MANIFEST).read_text())
+        manifest["max_loops"] = 2
+        manifest["loopres_window"] = 2
+        with self.assertRaises(ModelError) as caught:
+            loopres.validate(self.adapter(manifest=manifest))
+        self.assertIn("max_loops", str(caught.exception))
+        manifest.pop("max_loops")
+        self.assertEqual(loopres.validate(self.adapter(manifest=manifest)), 2)
 
     def test_weights_the_router_would_not_read_whole_are_refused(self):
         """The router reads each of its 23 named tensors, BF16 of an exact
