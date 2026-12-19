@@ -931,13 +931,22 @@ void Linear::addGgufMatrix(metal::CommandGraph &graph, const LinearBuffers &b, c
     metal::BufferList bindings{b.input, s.plane0, s.plane1Slot(), s.meta, output};
     if (epilogue != 'a' && epilogue != 'l') bindings.push_back(aux);
     bindings.insert(bindings.end(), {partials, counters});
-    graph.add((epilogue == 'a' ? kernelInstance("gguf_matrix_a", plan.destination())
-                               : std::string("gguf_matrix_") + epilogue) +
-                  rows,
-              std::move(bindings),
+    const bool wide64 = groups.groups == 1 && groups.rows == 16 && (epilogue == 'a' || epilogue == 'g') &&
+                        (s.outputSize % QUANT_TILE_ROWS) == 0 && (s.columnOffset % QUANT_TILE_ROWS) == 0 &&
+                        s.outputSize >= 8192;
+    const bool narrow4 = w.epilogue == LinearEpilogue::None && epilogue == 'a' && s.outputSize < 8192;
+    const uint32_t tileColumns = wide64 ? QUANT_TILE_ROWS : GGUF_COLUMN_COLUMNS;
+    const std::string base = wide64
+                                 ? (epilogue == 'a' ? kernelInstance("gguf_matrix_64_a", plan.destination())
+                                                    : std::string("gguf_matrix_64_g"))
+                                 : narrow4 ? kernelInstance("gguf_matrix_4_a", plan.destination())
+                                           : (epilogue == 'a' ? kernelInstance("gguf_matrix_a", plan.destination())
+                                                              : std::string("gguf_matrix_") + epilogue);
+    const uint32_t threads = narrow4 ? 128u : GGUF_COLUMN_THREADS;
+    graph.add(base + rows, std::move(bindings),
               GgufMatrixParams{
                   {w.rows, w.matrix.inputSize, w.matrix.outputSize, s.columnOffset, s.formatId, splits}, walk},
-              {uint64_t{s.outputSize} / GGUF_COLUMN_COLUMNS * groups.groups, splits, 1}, {GGUF_COLUMN_THREADS, 1, 1});
+              {uint64_t{s.outputSize} / tileColumns * groups.groups, splits, 1}, {threads, 1, 1});
     specializeFormats(graph, std::array{&s});
   };
   if (w.epilogue == LinearEpilogue::HyperMix) {
@@ -963,9 +972,18 @@ void Linear::addGgufMatrix(metal::CommandGraph &graph, const LinearBuffers &b, c
         GgufColumnFusedParams{w.rows, w.matrix.inputSize, w.matrix.outputSize, {0, 0, 0}, {0, 0, 0}, {0, 0, 0}, splits},
         plan, order, bindings);
     bindings.insert(bindings.end(), {b.output, partials, counters});
-    graph.add("gguf_matrix_fused" + rows, std::move(bindings), GgufMatrixFusedParams{params, walk},
-              {uint64_t{segmentColumns(p)} / GGUF_COLUMN_COLUMNS * groups.groups, splits, 1},
-              {GGUF_COLUMN_THREADS, 1, 1});
+    const uint32_t totalCols = segmentColumns(p);
+    const bool wide64 = groups.groups == 1 && groups.rows == 16 && totalCols >= 8192 &&
+                        std::all_of(order.begin(), order.end(), [](const QuantizedSegment *s) {
+                          return (s->outputSize % QUANT_TILE_ROWS) == 0 && (s->columnOffset % QUANT_TILE_ROWS) == 0;
+                        });
+    const bool narrow4 = totalCols < 8192;
+    const uint32_t tileColumns = wide64 ? QUANT_TILE_ROWS : GGUF_COLUMN_COLUMNS;
+    const uint32_t threads = narrow4 ? 128u : GGUF_COLUMN_THREADS;
+    const char *fusedBase =
+        wide64 ? "gguf_matrix_64_fused" : (narrow4 ? "gguf_matrix_4_fused" : "gguf_matrix_fused");
+    graph.add(std::string(fusedBase) + rows, std::move(bindings), GgufMatrixFusedParams{params, walk},
+              {uint64_t{totalCols} / tileColumns * groups.groups, splits, 1}, {threads, 1, 1});
     specializeFormats(graph, order);
     return;
   }

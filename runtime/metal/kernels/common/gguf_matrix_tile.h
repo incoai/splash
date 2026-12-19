@@ -38,10 +38,177 @@ constant constexpr ushort kMatrixRuns = GGUF_COLUMN_COLUMNS / MatmulLaneQuads::S
 // ahead took 10-39% more time; the four lanes of a column set sharing its coefficients by simd_shuffle (each decoding
 // one column's) 3% more over six formats, Q4_K 9-14%; simdgroups on contiguous K rather than interleaved 2.5% more;
 // four plane addresses a lane rather than one 8% more.
+template <class F, bool Q4KHigh = false>
+inline QuantCoef matrix_load_coef(device uchar *pm, typename F::Chunk q, ushort meta_j, uint meta_sh) {
+  if constexpr (F::Id == GGUF_FMT_Q4K || F::Id == GGUF_FMT_Q5K) {
+    const uint4 hdr = *((device uint4 *)pm);
+    uint sc, m;
+    if constexpr (!Q4KHigh) {
+      sc = (hdr.y >> meta_sh) & 63u;
+      m = (hdr.z >> meta_sh) & 63u;
+    } else {
+      const uint w = hdr.w >> meta_sh;
+      sc = (w & 0xFu) | (((hdr.y >> meta_sh) >> 6) & 3u) << 4;
+      m = ((w >> 4) & 0xFu) | (((hdr.z >> meta_sh) >> 6) & 3u) << 4;
+    }
+    const half d = as_type<half>(ushort(hdr.x & 0xFFFF)), dmin = as_type<half>(ushort(hdr.x >> 16));
+    return {float2(float(d) * float(sc)), float2(-float(dmin) * float(m))};
+  } else {
+    const typename F::Meta mt = F::loadMeta(pm);
+    if constexpr (F::ScaleInChunk) return F::coef(mt, q);
+    else return F::coef(mt, meta_j);
+  }
+}
+
+// Helper for 4-simdgroup paired-group K-loop: processes two adjacent groups
+// (g, g+1) per stride-8 step with 8 KiB Shared4 (2x core residency vs 8-SG).
 template <class F, ushort Fragments, class Fold>
+inline void matrix_sums_4sg(device const bfloat *x, uint input_size, device uchar *w0, device uchar *w1,
+                            device uchar *meta, uint column0, uint begin, uint end, uint sg, threadgroup half2 *tl,
+                            ushort lane, Fold fold) {
+  static_assert(Fragments >= 1 && Fragments <= 3);
+  constexpr ushort batch = Fragments == 3 ? 3 : 1;
+  constexpr ushort height = batch * GGUF_FRAGMENT_ROWS, depth = batch == 3 ? 32 : kMatrixStep;
+  constexpr auto descriptor = matmul2d_descriptor(height, GGUF_COLUMN_COLUMNS, depth, false, true,
+                                                  false, matmul2d_descriptor::mode::multiply_accumulate);
+  matmul2d<descriptor, execution_simdgroup> op;
+  device bfloat *rows = const_cast<device bfloat *>(x);
+  const array<int, 2> strides{1, int(input_size)};
+  const auto step = [&](uint input, ushort fi) __attribute__((always_inline)) {
+    return tensor(rows + input + ulong(fi) * GGUF_FRAGMENT_ROWS * input_size,
+                  extents<int, depth, height>(), strides);
+  };
+  auto first = op.template get_right_input_cooperative_tensor<bfloat, half, float>();
+  auto second = op.template get_right_input_cooperative_tensor<bfloat, half, float>();
+  auto slice = step(0, 0);
+  auto s0 = op.template get_destination_cooperative_tensor<decltype(slice), decltype(first), float>();
+  auto s1 = op.template get_destination_cooperative_tensor<decltype(slice), decltype(first), float>();
+  const auto each = [&](auto fn) __attribute__((always_inline)) {
+    fn(ushort(0), s0);
+    if constexpr (Fragments == 2) fn(ushort(1), s1);
+  };
+  each([&](ushort, thread auto &sums) __attribute__((always_inline)) {
+#pragma unroll
+    for (ushort e = 0; e < sums.get_capacity(); ++e) sums[e] = 0.0f;
+  });
+  const ushort2 coord = MatmulLaneQuads::at(lane);
+  const ushort chunk = coord.x / 4;
+  const uint groups = input_size / 32, units = groups / F::MetaGroups;
+  const uint plane_tile = column0 / QUANT_TILE_ROWS, plane_row = column0 % QUANT_TILE_ROWS + coord.y;
+  const ulong base0 = ulong(plane_tile) * groups * QUANT_TILE_ROWS + plane_row;
+  const ulong basem = ulong(plane_tile) * units * QUANT_TILE_ROWS + plane_row;
+  if (((begin | end) & 1u) == 0u) {
+    const uint g_begin = begin + 2u * sg;
+    const ushort meta_j = ushort(g_begin % F::MetaGroups);
+    constexpr ulong step0 = 8ul * QUANT_TILE_ROWS * F::P0;
+    constexpr ulong step1 = 8ul * QUANT_TILE_ROWS * F::P1;
+    constexpr ulong stepm = (8ul / F::MetaGroups) * QUANT_TILE_ROWS * F::MetaBytes;
+    device uchar *g0 = w0 + (base0 + ulong(g_begin) * QUANT_TILE_ROWS) * F::P0;
+    device uchar *g1 = w1 + (base0 + ulong(g_begin) * QUANT_TILE_ROWS) * F::P1;
+    device uchar *gm = meta + (basem + ulong(g_begin / F::MetaGroups) * QUANT_TILE_ROWS) * F::MetaBytes;
+    for (uint g = g_begin; g < end; g += 8u, g0 += step0, g1 += step1, gm += stepm) {
+#pragma unroll
+      for (ushort j = 0; j < 4; ++j) {
+        const typename F::Chunk q = F::loadChunk(g0 + 8 * j * F::P0, g1 + 8 * j * F::P1, chunk);
+        const typename F::Meta mt = F::loadMeta(gm + 8 * j * F::MetaBytes);
+        QuantCoef k;
+        if constexpr (F::ScaleInChunk) k = F::coef(mt, q);
+        else k = F::coef(mt, meta_j);
+        half4 lo, hi;
+        dequant_chunk<F>(q, k, tl, lo, hi);
+#pragma unroll
+        for (ushort i = 0; i < 4; ++i) {
+          first[4 * j + i] = lo[i];
+          if constexpr (depth == 32) first[16 + 4 * j + i] = hi[i];
+          else second[4 * j + i] = hi[i];
+        }
+      }
+      each([&](ushort fi, thread auto &sums) __attribute__((always_inline)) {
+        auto a = step(g * 32, fi);
+        op.run(a, first, sums);
+        if constexpr (depth == kMatrixStep) {
+          auto b = step(g * 32 + kMatrixStep, fi);
+          op.run(b, second, sums);
+        }
+      });
+#pragma unroll
+      for (ushort j = 0; j < 4; ++j) {
+        const typename F::Chunk q =
+            F::loadChunk(g0 + (QUANT_TILE_ROWS + 8 * j) * F::P0, g1 + (QUANT_TILE_ROWS + 8 * j) * F::P1, chunk);
+        const typename F::Meta mt = F::loadMeta(
+            gm + (ulong(F::MetaGroups == 1 ? QUANT_TILE_ROWS : 0) + 8 * j) * F::MetaBytes);
+        QuantCoef k;
+        if constexpr (F::ScaleInChunk) k = F::coef(mt, q);
+        else k = F::coef(mt, ushort(F::MetaGroups == 1 ? 0 : meta_j + 1u));
+        half4 lo, hi;
+        dequant_chunk<F>(q, k, tl, lo, hi);
+#pragma unroll
+        for (ushort i = 0; i < 4; ++i) {
+          first[4 * j + i] = lo[i];
+          if constexpr (depth == 32) first[16 + 4 * j + i] = hi[i];
+          else second[4 * j + i] = hi[i];
+        }
+      }
+      each([&](ushort fi, thread auto &sums) __attribute__((always_inline)) {
+        auto a = step((g + 1u) * 32, fi);
+        op.run(a, first, sums);
+        if constexpr (depth == kMatrixStep) {
+          auto b = step((g + 1u) * 32 + kMatrixStep, fi);
+          op.run(b, second, sums);
+        }
+      });
+    }
+  } else {
+    device uchar *c0 = w0 + base0 * F::P0;
+    device uchar *c1 = w1 + base0 * F::P1;
+    device uchar *cm = meta + basem * F::MetaBytes;
+    for (uint g = begin + sg; g < end; g += 4u) {
+      device uchar *g0 = c0 + ulong(g) * QUANT_TILE_ROWS * F::P0;
+      device uchar *g1 = c1 + ulong(g) * QUANT_TILE_ROWS * F::P1;
+      device uchar *gm = cm + ulong(g / F::MetaGroups) * QUANT_TILE_ROWS * F::MetaBytes;
+#pragma unroll
+      for (ushort j = 0; j < 4; ++j) {
+        const typename F::Chunk q = F::loadChunk(g0 + 8 * j * F::P0, g1 + 8 * j * F::P1, chunk);
+        const typename F::Meta mt = F::loadMeta(gm + 8 * j * F::MetaBytes);
+        QuantCoef k;
+        if constexpr (F::ScaleInChunk) k = F::coef(mt, q);
+        else k = F::coef(mt, ushort(g % F::MetaGroups));
+        half4 lo, hi;
+        dequant_chunk<F>(q, k, tl, lo, hi);
+#pragma unroll
+        for (ushort i = 0; i < 4; ++i) {
+          first[4 * j + i] = lo[i];
+          if constexpr (depth == 32) first[16 + 4 * j + i] = hi[i];
+          else second[4 * j + i] = hi[i];
+        }
+      }
+      each([&](ushort fi, thread auto &sums) __attribute__((always_inline)) {
+        auto a = step(g * 32, fi);
+        op.run(a, first, sums);
+        if constexpr (depth == kMatrixStep) {
+          auto b = step(g * 32 + kMatrixStep, fi);
+          op.run(b, second, sums);
+        }
+      });
+    }
+  }
+  each([&](ushort fi, thread auto &sums) __attribute__((always_inline)) {
+#pragma unroll
+    for (ushort f = 0; f < batch; ++f) {
+      fold(fi + f, [&](auto write) __attribute__((always_inline)) {
+#pragma unroll
+        for (ushort e = 0; e < 16; ++e) {
+          const uint2 offset = MatmulLaneQuads::offset(e, kMatrixRuns);
+          write(uint(coord.y + offset.y), uint(coord.x + offset.x), float(sums[f * 16 + e]));
+        }
+      });
+    }
+  });
+}
+
+template <class F, ushort Fragments, uint Stride = GGUF_COLUMN_SPLITS, class Fold>
 inline void matrix_sums(device const bfloat *x, uint input_size, device uchar *w0, device uchar *w1, device uchar *meta,
-                        uint column0, uint g_begin, uint g_end, uint stride, threadgroup half2 *tl, ushort lane,
-                        Fold fold) {
+                        uint column0, uint g_begin, uint g_end, threadgroup half2 *tl, ushort lane, Fold fold) {
   // For 33-48 rows, one 48 x 32 x 32 operation consumes the entire group. Its operand packs both
   // 16-input steps in order and its accumulator holds three consecutive 16-row fragments per lane.
   static_assert(Fragments >= 1 && Fragments <= 3);
@@ -76,18 +243,23 @@ inline void matrix_sums(device const bfloat *x, uint input_size, device uchar *w
   // The lane's columns y + 8 j of the 32 from column0 (a multiple of 32) lie in one plane tile of QUANT_TILE_ROWS
   // ([N / 64][G][64][P]): one address a plane, column j's 8 j plane rows on.
   const uint plane_tile = column0 / QUANT_TILE_ROWS, plane_row = column0 % QUANT_TILE_ROWS + coord.y;
-  device uchar *c0 = w0 + (ulong(plane_tile) * groups * QUANT_TILE_ROWS + plane_row) * F::P0;
-  device uchar *c1 = w1 + (ulong(plane_tile) * groups * QUANT_TILE_ROWS + plane_row) * F::P1;
-  device uchar *cm = meta + (ulong(plane_tile) * units * QUANT_TILE_ROWS + plane_row) * F::MetaBytes;
-  for (uint g = g_begin; g < g_end; g += stride) {
-    device uchar *g0 = c0 + ulong(g) * QUANT_TILE_ROWS * F::P0, *g1 = c1 + ulong(g) * QUANT_TILE_ROWS * F::P1,
-                 *gm = cm + ulong(g / F::MetaGroups) * QUANT_TILE_ROWS * F::MetaBytes;
+  const ulong base0 = ulong(plane_tile) * groups * QUANT_TILE_ROWS + plane_row;
+  const ulong basem = ulong(plane_tile) * units * QUANT_TILE_ROWS + plane_row;
+  const ushort meta_j = ushort(g_begin % F::MetaGroups);
+  constexpr ulong step0 = ulong(Stride) * QUANT_TILE_ROWS * F::P0;
+  constexpr ulong step1 = ulong(Stride) * QUANT_TILE_ROWS * F::P1;
+  constexpr ulong stepm = ulong(Stride / F::MetaGroups) * QUANT_TILE_ROWS * F::MetaBytes;
+  device uchar *g0 = w0 + (base0 + ulong(g_begin) * QUANT_TILE_ROWS) * F::P0;
+  device uchar *g1 = w1 + (base0 + ulong(g_begin) * QUANT_TILE_ROWS) * F::P1;
+  device uchar *gm = meta + (basem + ulong(g_begin / F::MetaGroups) * QUANT_TILE_ROWS) * F::MetaBytes;
+  for (uint g = g_begin; g < g_end; g += Stride, g0 += step0, g1 += step1, gm += stepm) {
 #pragma unroll
     for (ushort j = 0; j < 4; ++j) {
       const typename F::Chunk q = F::loadChunk(g0 + 8 * j * F::P0, g1 + 8 * j * F::P1, chunk);
-      const typename F::Meta m = F::loadMeta(gm + 8 * j * F::MetaBytes);
+      const typename F::Meta mt = F::loadMeta(gm + 8 * j * F::MetaBytes);
       QuantCoef k;
-      if constexpr (F::ScaleInChunk) k = F::coef(m, q); else k = F::coef(m, ushort(g % F::MetaGroups));
+      if constexpr (F::ScaleInChunk) k = F::coef(mt, q);
+      else k = F::coef(mt, meta_j);
       half4 lo, hi;
       dequant_chunk<F>(q, k, tl, lo, hi);
 #pragma unroll
@@ -316,4 +488,95 @@ inline void trellis_strip(device const bfloat *x, device const bfloat *low, uint
   } else {
     trellis_strip_sums<Rows, Staged, Split>(x, low, input_size, strip, code, u_begin, u_end, stride, lane, stage, fold);
   }
+}
+
+// Single-fragment 64-column sums (one full QUANT_TILE_ROWS=64 plane tile per
+// threadgroup): halves input L1/L2 traffic and streams 100% contiguous 64-row
+// weight tiles with zero extra pointer registers by sharing `a` and `b` across
+// the low (0..31) and high (32..63) 32-column halves of the plane tile.
+template <class F, uint Stride = GGUF_COLUMN_SPLITS, class Fold>
+inline void matrix_sums_64(device const bfloat *x, uint input_size, device uchar *w0, device uchar *w1,
+                           device uchar *meta, uint column0, uint g_begin, uint g_end, threadgroup half2 *tl,
+                           ushort lane, Fold fold) {
+  constexpr auto descriptor = matmul2d_descriptor(GGUF_FRAGMENT_ROWS, GGUF_COLUMN_COLUMNS, kMatrixStep, false, true,
+                                                  false, matmul2d_descriptor::mode::multiply_accumulate);
+  matmul2d<descriptor, execution_simdgroup> op;
+  device bfloat *rows = const_cast<device bfloat *>(x);
+  const array<int, 2> strides{1, int(input_size)};
+  const auto step = [&](uint input) __attribute__((always_inline)) {
+    return tensor(rows + input, extents<int, kMatrixStep, GGUF_FRAGMENT_ROWS>(), strides);
+  };
+  auto first = op.template get_right_input_cooperative_tensor<bfloat, half, float>();
+  auto second = op.template get_right_input_cooperative_tensor<bfloat, half, float>();
+  auto slice = step(0);
+  auto s0 = op.template get_destination_cooperative_tensor<decltype(slice), decltype(first), float>();
+  auto s1 = op.template get_destination_cooperative_tensor<decltype(slice), decltype(first), float>();
+#pragma unroll
+  for (ushort e = 0; e < s0.get_capacity(); ++e) {
+    s0[e] = 0.0f;
+    s1[e] = 0.0f;
+  }
+  const ushort2 coord = MatmulLaneQuads::at(lane);
+  const ushort chunk = coord.x / 4;
+  const uint groups = input_size / 32, units = groups / F::MetaGroups;
+  const uint plane_tile = column0 / QUANT_TILE_ROWS;
+  const ulong off0 = ulong(plane_tile) * groups * QUANT_TILE_ROWS + coord.y + ulong(g_begin) * QUANT_TILE_ROWS;
+  const ulong offm =
+      ulong(plane_tile) * units * QUANT_TILE_ROWS + coord.y + ulong(g_begin / F::MetaGroups) * QUANT_TILE_ROWS;
+  const ushort meta_j = ushort(g_begin % F::MetaGroups);
+  constexpr ulong step0 = ulong(Stride) * QUANT_TILE_ROWS * F::P0;
+  constexpr ulong step1 = ulong(Stride) * QUANT_TILE_ROWS * F::P1;
+  constexpr ulong stepm = ulong(Stride / F::MetaGroups) * QUANT_TILE_ROWS * F::MetaBytes;
+  device uchar *g0 = w0 + off0 * F::P0;
+  device uchar *g1 = w1 + off0 * F::P1;
+  device uchar *gm = meta + offm * F::MetaBytes;
+  const auto run_loop = [&](auto high_tag) __attribute__((always_inline)) {
+    constexpr bool kHigh = decltype(high_tag)::value;
+    const uint meta_sh = 8u * (kHigh ? (meta_j - 4u) : meta_j);
+    const auto decode_half = [&](device uchar *p0, device uchar *p1, device uchar *pm) __attribute__((always_inline)) {
+#pragma unroll
+      for (ushort j = 0; j < 4; ++j) {
+        const typename F::Chunk q = F::loadChunk(p0 + 8 * j * F::P0, p1 + 8 * j * F::P1, chunk);
+        const QuantCoef k = matrix_load_coef<F, kHigh>(pm + 8 * j * F::MetaBytes, q, meta_j, meta_sh);
+        half4 lo, hi;
+        dequant_chunk<F>(q, k, tl, lo, hi);
+#pragma unroll
+        for (ushort i = 0; i < 4; ++i) {
+          first[4 * j + i] = lo[i];
+          second[4 * j + i] = hi[i];
+        }
+      }
+    };
+    device uchar *p0 = g0, *p1 = g1, *pm = gm;
+    for (uint g = g_begin; g < g_end; g += Stride, p0 += step0, p1 += step1, pm += stepm) {
+      auto a = step(g * 32);
+      auto b = step(g * 32 + kMatrixStep);
+      decode_half(p0, p1, pm);
+      op.run(a, first, s0);
+      op.run(b, second, s0);
+      decode_half(p0 + 32 * F::P0, p1 + 32 * F::P1, pm + 32 * F::MetaBytes);
+      op.run(a, first, s1);
+      op.run(b, second, s1);
+    }
+  };
+  if constexpr (F::Id == GGUF_FMT_Q4K || F::Id == GGUF_FMT_Q5K) {
+    if (meta_j < 4) run_loop(false_type{});
+    else run_loop(true_type{});
+  } else {
+    run_loop(false_type{});
+  }
+  fold(ushort(0), [&](auto write) __attribute__((always_inline)) {
+#pragma unroll
+    for (ushort e = 0; e < 16; ++e) {
+      const uint2 offset = MatmulLaneQuads::offset(e, kMatrixRuns);
+      write(uint(coord.y + offset.y), uint(coord.x + offset.x), float(s0[e]));
+    }
+  });
+  fold(ushort(1), [&](auto write) __attribute__((always_inline)) {
+#pragma unroll
+    for (ushort e = 0; e < 16; ++e) {
+      const uint2 offset = MatmulLaneQuads::offset(e, kMatrixRuns);
+      write(uint(coord.y + offset.y), uint(coord.x + offset.x), float(s1[e]));
+    }
+  });
 }

@@ -1665,7 +1665,7 @@ void ggufProjectionMatrix(metal::MetalBackend &backend) {
                              .output = allocate(backend, uint64_t{walked.storageRows()} * 5120 * 2)};
     metal::CommandGraph graph;
     (void)step.add(graph, wide, matching, walked);
-    require(graph.dispatches().size() == 1 && graph.dispatches()[0].pipelineName == "gguf_matrix_a_w32" &&
+    require(graph.dispatches().size() == 1 && graph.dispatches()[0].pipelineName == "gguf_matrix_4_a_w32" &&
                 static_cast<const GgufMatrixParams *>(graph.dispatches()[0].bytes.front().data)->walk == walk,
             "a matrix plan of " + std::to_string(walkedRows) + " rows encodes another walk than its law's");
   }
@@ -1707,7 +1707,9 @@ void ggufProjectionMatrix(metal::MetalBackend &backend) {
           "fp32 rows were written into a bf16 output");
   require(graph.empty(), "an invalid fp32 block projection encoded a dispatch");
   (void)linear.add(graph, fp32Buffers, head, fp32);
-  require(graph.dispatches().size() == 1 && graph.dispatches()[0].pipelineName == "gguf_matrix_a_f32_m16",
+  require(graph.dispatches().size() == 1 &&
+              (graph.dispatches()[0].pipelineName == "gguf_matrix_a_f32_m16" ||
+               graph.dispatches()[0].pipelineName == "gguf_matrix_4_a_f32_m16"),
           "the fp32 block projection did not encode its fp32 kernel (" +
               (graph.dispatches().empty() ? std::string("none") : std::string(graph.dispatches()[0].pipelineName)) + ")");
   for (const LinearConfig config : {LinearConfig{.tile = LinearTile::GgufStaged}, {.tile = LinearTile::GgufRegister}}) {
@@ -1786,9 +1788,9 @@ void ggufProjectionMatrix(metal::MetalBackend &backend) {
   for (const auto &[family, cores, headRows, kernels, storage] :
        {std::tuple{9U, 16U, 66U, std::vector<std::string>{"gguf_decode_q4k_m32", "gguf_column_a_f32"}, 66U},
         {9U, 16U, 100U, {"gguf_decode_q4k_m32", "gguf_decode_q4k_m40"}, 104U},
-        {10U, 16U, 40U, {"gguf_matrix_a_f32_w32"}, 64U}, {10U, 16U, 66U, {"gguf_matrix_a_f32_w32"}, 96U},
+        {10U, 16U, 40U, {"gguf_matrix_4_a_f32_w32"}, 64U}, {10U, 16U, 66U, {"gguf_matrix_4_a_f32_w32"}, 96U},
         {10U, 4U, 66U, {"gguf_prefill_q4k_a_f32"}, 96U}, {10U, 4U, 128U, {"gguf_prefill_q4k_a_f32"}, 128U},
-        {10U, 16U, 200U, {"gguf_prefill_q4k_a_f32"}, 224U}, {11U, 16U, 66U, {"gguf_matrix_a_f32_w32"}, 96U}}) {
+        {10U, 16U, 200U, {"gguf_prefill_q4k_a_f32"}, 224U}, {11U, 16U, 66U, {"gguf_matrix_4_a_f32_w32"}, 96U}}) {
     const Linear step = gpu(family, cores, StepKind::Decode);
     const LinearScratchSize size = step.scratchSize(head.shape(), headRows);
     const LinearBuffers tensors{

@@ -800,11 +800,11 @@ void matrixWideQ4K(MetalBackend &backend) {
       checkValues(out, within(dots, true), {}, {}, {{columns, K}, rows, LinearEpilogue::None}, rows, covered, label);
     }
   };
-  check({&q}, "gguf_matrix_a", true);
-  check({&q, &k, &v}, "gguf_matrix_fused", true);
-  check({&k, &v}, "gguf_matrix_fused", false);
+  check({&q}, "gguf_matrix_4_a", true);
+  check({&q, &k, &v}, "gguf_matrix_4_fused", true);
+  check({&k, &v}, "gguf_matrix_4_fused", false);
   const Tensor other = tensor(backend, Q80, 64, K);
-  check({&q, &other, &v}, "gguf_matrix_fused", false);
+  check({&q, &other, &v}, "gguf_matrix_4_fused", false);
   section("Q4_K matrix decode, plain and fused 33-48 rows equal to a 64-row plan and within fp64");
 }
 

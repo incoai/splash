@@ -132,7 +132,15 @@ uint32_t matrixSplits(const MatrixLaw &law, LinearWorkload w, uint32_t bits16, u
   const auto [n, k] = w.matrix;
   const uint32_t tiles = n / GGUF_COLUMN_COLUMNS, groups = matrixRowGroups(w.rows).groups;
   if (groups > 1) return splitsFrom(law, uint64_t{2} * tiles * groups, uint64_t{3} * cores, k);
-  return latencySplits(law, tiles * matrixBytesInFlight(bits16 ? bits16 : kMostWeightBits16), k, bytesPerSecond);
+  uint32_t splits =
+      latencySplits(law, tiles * matrixBytesInFlight(bits16 ? bits16 : kMostWeightBits16), k, bytesPerSecond);
+  // Plain deep-K projections with fewer than 8 column tiles per core (e.g.
+  // 208 tiles on a 40-core GPU = 5.2 tiles/core) split K in two to eliminate
+  // the last-wave tail while keeping partials tiny relative to K.
+  if (w.epilogue == LinearEpilogue::None && splits == 1 && cores && tiles < 8u * cores && k >= 8192 &&
+      (k / 32) % 2 == 0 && k / 2 >= law.partitionInputs)
+    splits = 2;
+  return splits;
 }
 
 // The waves of a dispatch of `groups` threadgroups of a staged tile on
