@@ -1,4 +1,5 @@
 #include "model/Qwen3_8.hpp"
+#include "model/Qwen3_8Loop.hpp"
 #include "model/QwenTargetLoader.hpp"
 
 #include <cstring>
@@ -54,7 +55,7 @@ std::optional<ops::SwiGluProjections> denseFfn(const Qwen3_8LayerWeights &layer)
 }
 
 Qwen3_8Weights loadQwen3_8Weights(metal::MetalBackend &backend, Qwen3_8Layout layout,
-                                  const QwenTargetFiles &files) {
+                                  const QwenTargetFiles &files, Qwen3_8LoopFiles *loop) {
   const auto readFfn = [&](WeightFile &file, Qwen3_8LayerWeights &layer, const BlockTargetFormat &format, uint32_t) {
     layer.gateProjection =
         format.projection(file, layout.intermediateSize, layout.hiddenSize, "mlp-gate");
@@ -82,9 +83,10 @@ Qwen3_8Weights loadQwen3_8Weights(metal::MetalBackend &backend, Qwen3_8Layout la
           result.files.push_back(file.record());
         }
         if (layout.loopRes.enabled()) {
+          // The routing weights: a GGUF's own tables, or a LoopRes adapter's folder.
           const auto *gguf = std::get_if<std::reference_wrapper<GgufTargetLoader>>(&files);
-          if (!gguf) throw WeightStoreError("LoopRes needs a GGUF checkpoint");
-          WeightFile file = gguf->get().table();
+          if (!gguf && !loop) throw WeightStoreError("LoopRes needs a GGUF checkpoint or a LoopRes adapter folder");
+          WeightFile file = gguf ? gguf->get().table() : loop->open();
           LoopResWeights routing;
           routing.config = layout.loopRes;
           const uint64_t hidden = layout.hiddenSize;

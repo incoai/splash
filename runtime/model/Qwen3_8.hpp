@@ -75,10 +75,12 @@ struct Qwen3_8LayerWeights final {
 [[nodiscard]] const ops::BlockMoeWeights *qwenMoeBlock(const Qwen3_8LayerWeights &layer) noexcept;
 [[nodiscard]] std::optional<ops::SwiGluProjections> denseFfn(const Qwen3_8LayerWeights &layer) noexcept;
 
+class Qwen3_8LoopFiles;
+
 using Qwen3_8Weights = QwenTargetWeights<Qwen3_8Layout, Qwen3_8LayerWeights>;
 
 [[nodiscard]] Qwen3_8Weights
 loadQwen3_8Weights(metal::MetalBackend &backend, Qwen3_8Layout layout,
-                   const QwenTargetFiles &files);
+                   const QwenTargetFiles &files, Qwen3_8LoopFiles *loop = nullptr);
 
 } // namespace splash::model
