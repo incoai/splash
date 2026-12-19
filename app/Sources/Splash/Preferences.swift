@@ -297,12 +297,15 @@ struct LaunchOption: Identifiable, Sendable {
     /// What `splash serve` takes for `value`: the option, its value, or nothing.
     func arguments(_ value: String?) -> [String] {
         guard let value else { return [] }
+        let items: [String]
         switch kind {
         case .toggle: return value == "true" ? [flag] : []
-        case .text(_, list: true): return Self.items(value).flatMap { [flag, $0] }
-        case .choice, .text, .folder: return [flag, value]
+        case .text(_, list: true): items = Self.items(value)
+        case .choice, .text, .folder: items = [value]
         case .secret: return []
         }
+        // argparse reads a separate value starting with a dash as another option.
+        return items.flatMap { $0.hasPrefix("-") ? ["\(flag)=\($0)"] : [flag, $0] }
     }
 
     /// The choices its menu offers for a model of `family`: those its models take, but the one
