@@ -2358,6 +2358,20 @@ class ServedFamilyTests(unittest.TestCase):
                     started.app_type.call_args.kwargs["chat_format"], family.chat_format
                 )
 
+    def test_a_formats_pre_call_header_is_one_of_its_answer_headers(self):
+        # A grammar writes the message before a call with a format's
+        # pre-call header, and the server drops a header as framing only
+        # where the format lists it among the answer's (output.py reads
+        # them), so a format that frames text before its calls otherwise
+        # than the answer's must list that header.
+        for family in families.FAMILIES:
+            with self.subTest(family=family.name):
+                fmt = family.chat_format
+                self.assertTrue(
+                    not fmt.pre_call_open or fmt.pre_call_open in fmt.answer_opens,
+                    family.name + " frames pre-call text as a header it does not drop",
+                )
+
     def test_a_model_of_no_family_this_release_serves_is_refused(self):
         started = self.main("Unknown-1B")
         started.runtime_type.assert_not_called()

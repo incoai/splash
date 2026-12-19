@@ -36,13 +36,14 @@ INKLING = families.named("Inkling-2-Mini")
 # (Inkling 2's); an MLX config.json of one is mlx-config.json.
 GGUF_CONFIGS = (FLASH_NEXT, QWEN4, FLINT, INKLING)
 MODEL = "mlx-community/Qwen3.8-27B-4bit"
-# An MLX config.json (of a GGUF_CONFIGS family, the one the installer derives
-# from its GGUF, beside its MLX mlx-config.json), a DFlash2 draft config and,
-# of Qwen3.6-35B-A3B and the GGUF_CONFIGS families, a GGUF header's
-# architecture metadata built like the
-# family's (gguf-metadata.json) and a real GGUF's tensor table
-# (gguf-tensors.json), in the family's lower-case name. The native
-# configuration test reads the configs too.
+# An MLX config.json (of a GGUF_CONFIGS family, and of Muse Glimmer and its
+# 1.5, the ones the installer derives from their GGUFs, beside their MLX
+# mlx-config.json — 1.5's MLX pair is 1.0's at its window), a DFlash2 draft
+# config and, of Qwen3.6-35B-A3B, Muse Glimmer and the GGUF_CONFIGS families,
+# a GGUF header's architecture metadata built like the family's
+# (gguf-metadata.json) and a real GGUF's tensor table (gguf-tensors.json), in
+# the family's lower-case name. The native configuration test reads the
+# configs too.
 CONFIGS = Path(__file__).resolve().parent / "fixtures" / "model-configs"
 # The commit the main branch of every family's draft repository names.
 DRAFT_COMMIT = "d" * 40
@@ -75,9 +76,12 @@ def safetensors_tensors(family):
     (38740b847e4c), Qwen3.5-122B-A10B's ornith-ai/Ornith-1.5-122B-MLX-4bit
     (06a57aba4fba), Qwen3.8-Flash-Next's mlx-community/Qwen3.8-Flash-Next-4bit
     (07b5dc6c5460), Qwen4-35B-A3B's mlx-community/Qwen4-35B-A3B-4bit
-    (8f55c0174eea), Flint's mlx-community/flint-mixed-3-4bit (b1c305855ae7) and
+    (8f55c0174eea), Flint's mlx-community/flint-mixed-3-4bit (b1c305855ae7),
+    Muse Glimmer's mlx-community/Muse-Glimmer-30B-4bit (3e7677d7a40d) and
     Inkling-2-Mini's release, thinkingmachines/Inkling-2-Mini (fcd43a4241eb),
-    whose config.json the family's fixture is."""
+    whose config.json the family's fixture is. Muse Glimmer 1.5's is 1.0's:
+    1.5 changes no weight of 1.0's, and no MLX conversion of 1.5 has been
+    read; re-cut it from a release's when one is."""
     tensors = {}
     for name, dtype, shape, *runs in family_config(family, "mlx-tensors.json"):
         layers = [n for run in runs[0] for n in range(*run)] if runs else [None]
@@ -399,6 +403,61 @@ def prepared_towers(test):
     tensors' headers, would fail: accepted until the test ends. A test of
     the check patches upstream.check_vision again, or calls it."""
     test.enterContext(mock.patch.object(upstream, "check_vision"))
+
+
+def glimmer_vision_fixture():
+    """The metadata of a muse-glimmer projector of Muse Glimmer's tower, as
+    its converter writes it (no spatial merge: a loader takes 2)."""
+    return {
+        "general.architecture": "clip",
+        "clip.projector_type": "muse-glimmer",
+        "clip.has_vision_encoder": True,
+        "clip.vision.block_count": 50,
+        "clip.vision.embedding_length": 1536,
+        "clip.vision.attention.head_count": 16,
+        "clip.vision.feed_forward_length": 8960,
+        "clip.vision.projection_dim": 6656,
+        "clip.vision.patch_size": 14,
+        "clip.vision.attention.layer_norm_epsilon": 1e-5,
+        "clip.vision.image_mean": [0.5] * 3,
+        "clip.vision.image_std": [0.5] * 3,
+    }
+
+
+def glimmer_15_vision_fixture():
+    """The metadata of the release's BF16 projector of Muse Glimmer 1.5's tower
+    (Muse-Glimmer-1.5-30B-GGUF's mmproj-Muse-Glimmer-1.5-30B-BF16.gguf): the
+    same tower, its projector type versioned with the model and under
+    clip.vision's key, and the merge and image side it states (896 over the
+    14-pixel patches merged 2x2, the position grid the table states)."""
+    return {
+        "general.architecture": "clip",
+        "clip.vision.projector_type": "muse-glimmer-1.5",
+        "clip.has_vision_encoder": True,
+        "clip.vision.block_count": 50,
+        "clip.vision.embedding_length": 1536,
+        "clip.vision.attention.head_count": 16,
+        "clip.vision.feed_forward_length": 8960,
+        "clip.vision.projection_dim": 6656,
+        "clip.vision.patch_size": 14,
+        "clip.vision.attention.layer_norm_epsilon": 1e-5,
+        "clip.vision.image_size": 896,
+        "clip.vision.spatial_merge_size": 2,
+        "clip.vision.image_mean": [0.5] * 3,
+        "clip.vision.image_std": [0.5] * 3,
+    }
+
+
+def glimmer_projector_tensors():
+    """The tensors of a muse-glimmer projector its configuration reads,
+    (name, extents innermost first, GGML type): its two-frame patch
+    embedding summed into one (F32), its 32 x 32 position table and its
+    adapter's first matrix (BF16)."""
+    return [
+        ("v.patch_embd.weight", [14, 14, 3, 1536], GGML["F32"]),
+        ("v.position_embd.weight", [1536, 1024], GGML["BF16"]),
+        ("mm.0.weight", [6144, 4096], GGML["BF16"]),
+    ]
 
 
 def selection(root, model=MODEL, **options):

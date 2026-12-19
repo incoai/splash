@@ -111,7 +111,8 @@ void requireCompiledShape(DraftAttentionShape shape) {
                                      shape.queryHeads,
                                      shape.kvHeads,
                                      SPLASH_DRAFT_HEAD_DIMENSION,
-                                     shape.causal};
+                                     shape.causal,
+                                     shape.normEpsilon};
   if (!shape.hiddenSize || shape.hiddenSize % SPLASH_DRAFT_CONVOLUTION_GROUP ||
       !compiledHeads(shape) || shape != compiled)
     throw std::invalid_argument("unsupported compiled draft attention shape");
@@ -201,7 +202,7 @@ void DraftAttention::addPrepare(metal::CommandGraph &graph,
              std::move(buffers.queryNorm), std::move(buffers.keyNorm),
              std::move(buffers.ropeCos), std::move(buffers.ropeSin),
              std::move(buffers.queryKeys), std::move(buffers.queryValues)},
-            {groups, lanes, 1});
+            shape.normEpsilon, {groups, lanes, 1});
 }
 
 void DraftAttention::addDecode(metal::CommandGraph &graph, DraftDecodeAttentionBuffers buffers,
@@ -286,7 +287,7 @@ void DraftAttention::addContextPrefill(
   requireContextInputs(contextKv, keyNorm, ropeCos, ropeSin, tokens, tokens, shape);
   requireBytes(keys, ringBytes(shape), "draft key ring");
   requireBytes(values, ringBytes(shape), "draft value ring");
-  const DraftContextParams params{tokens, startPosition};
+  const DraftContextParams params{tokens, startPosition, shape.normEpsilon};
   graph.add(kernelName("prefill_draft_context_kv", shape, true),
             {std::move(contextKv), std::move(keyNorm), std::move(ropeCos),
              std::move(ropeSin), std::move(keys), std::move(values)},
@@ -322,6 +323,7 @@ void DraftAttention::addContextCommit(
   DraftContextBatchParams params{};
   std::copy(startPositions.begin(), startPositions.end(),
             std::begin(params.start_position));
+  params.epsilon = shape.normEpsilon;
   metal::BufferList bindings{
       std::move(contextKv), std::move(keyNorm), std::move(ropeCos),
       std::move(ropeSin)};

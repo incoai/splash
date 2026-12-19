@@ -203,6 +203,22 @@ class Inkling2GgufTests(unittest.TestCase):
                 gguf.processor_config(quantized), families.named("Qwen3.8-27B")
             )
 
+    def test_a_k_quant_projector_serves_only_a_family_that_lists_k_quant(self):
+        # read_projector reads K-quant matrices as any clip projector's; a
+        # family whose projectors do not list K-quant has no projector then.
+        self.projector("mmproj-Inkling-2-Mini-Q4_K.gguf", matrices="Q4_K")
+        repo = hub.Repository.local_directory(self.root)
+        _, precision, _ = upstream.read_projector(
+            repo, "mmproj-Inkling-2-Mini-Q4_K.gguf"
+        )
+        self.assertEqual(precision, "K-quant")
+        family = families.named("Inkling-2-Mini")
+        self.assertNotIn("K-quant", family.projectors)
+        with self.assertRaisesRegex(
+            models.VisionError, "no BF16, F32, F16 or Q8_0 vision projector"
+        ):
+            upstream.select_vision(repo, family)
+
     def test_inkling_s_processor_configuration_is_its_class_s(self):
         family = families.named("Inkling-2-Mini")
         # thinkingmachines/Inkling-2-Mini's processor_config.json image_processor.

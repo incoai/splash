@@ -65,6 +65,7 @@ SERVER_FILES = (
     "runtime.py",
     "protocol.py",
     "images.py",
+    "glimmer_images.py",
     "documents.py",
     "document_worker.py",
     "http_security.py",

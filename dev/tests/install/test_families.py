@@ -69,15 +69,47 @@ UNUSABLE = {
         "--strict-thinking",
         "--loop-adapter",
     },
+    # Inkling 2's, and dense: no experts to keep in memory. Its effort
+    # reaches its template as a reasoning strength.
+    "Muse Glimmer": {
+        "--state-format",
+        "--cached-states",
+        "--expert-memory",
+        "--ple-memory",
+        "--ple-file-cache",
+        "--sparse-kv-memory",
+        "--disable-ane",
+        "--recalibrate-ane",
+        "--strict-thinking",
+        "--loop-adapter",
+    },
+    # Muse Glimmer 1.5's: the same layout at the runtime's native window,
+    # and its effort reaches its template as reasoning_effort.
+    "Muse Glimmer 1.5": {
+        "--state-format",
+        "--cached-states",
+        "--expert-memory",
+        "--ple-memory",
+        "--ple-file-cache",
+        "--sparse-kv-memory",
+        "--disable-ane",
+        "--recalibrate-ane",
+        "--strict-thinking",
+        "--loop-adapter",
+    },
 }
 # The context each family's models serve: their native window, and the most
 # past it, with YaRN, which stretches only the Qwen families'. Inkling 2's own
 # window, 1048576 tokens, is served up to the 1010000 it was validated at;
-# Qwen4-35B-A3B's native window is the runtime's KV ceiling, without YaRN.
+# Qwen4-35B-A3B's and Muse Glimmer 1.5's native window is the runtime's KV
+# ceiling, without YaRN.
+# Flint and Muse Glimmer serve their native windows alone.
 CONTEXT = {
     "Flint": (262144, 262144),
     "Inkling-2-Mini": (1010000, 1010000),
     "Qwen4-35B-A3B": (1048576, 1048576),
+    "Muse Glimmer": (131072, 131072),
+    "Muse Glimmer 1.5": (1048576, 1048576),
 }
 
 
@@ -141,6 +173,10 @@ class OptionReportTests(unittest.TestCase):
         self.assertEqual(
             report["Qwen3.5-122B-A10B"]["sampling"],
             {"temperature": 0.6, "top_p": 0.95, "top_k": 20},
+        )
+        self.assertEqual(
+            report["Muse Glimmer 1.5"]["sampling"],
+            {"temperature": 1.0, "top_p": 0.95, "top_k": 64},
         )
         # --max-context takes at most the most context any family serves.
         self.assertEqual(

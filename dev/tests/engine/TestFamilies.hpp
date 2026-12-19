@@ -1,6 +1,7 @@
 #pragma once
 
 #include "model/ModelDescriptor.hpp"
+#include "model/SafetensorsImage.hpp"
 #include "metal/abi/KvExtent.h"
 #include "ops/GDN.hpp"
 #include "ops/KernelCalibration.hpp"
@@ -86,9 +87,9 @@ template <class Family> [[nodiscard]] AttentionGeometry attentionGeometry(const 
 }
 // Each family's full attention of 256-wide heads, the paged and sparse
 // attention tests' (q8_flash_attention_metal_test, paged_attention_plan_test).
-// Flint's heads of 128, with its sinks, windows and NoPE, run in
-// attention_variants_metal_test (its kGeometry) against an fp64 reference of
-// their own.
+// Flint's and Muse Glimmer's heads of 128, with their sinks or gates, windows
+// and NoPE, run in attention_variants_metal_test (its kFlint and kGlimmer)
+// against an fp64 reference of their own.
 [[nodiscard]] inline std::vector<AttentionGeometry> familyAttentionGeometries() {
   std::vector<AttentionGeometry> geometries;
   model::forEachFamily([&](const auto &family) {
@@ -119,7 +120,7 @@ template <class Family> [[nodiscard]] AttentionGeometry attentionGeometry(const 
 // keep its bf16 norms (a family whose kernels do not read F32 norms alone,
 // float32NormsOnly), then F32, as every family's GGUFs store them.
 // The kernels of a shape that only families of F32 norms run
-// (Qwen3.8-Flash-Next's, and Flint's) are compiled for F32 norms alone.
+// (Qwen3.8-Flash-Next's, Flint's and Muse Glimmer's) are compiled for F32 norms alone.
 template <class Runs> [[nodiscard]] std::vector<bool> normsOfFamilies(Runs runs) {
   bool bfloat16 = false;
   model::forEachFamily([&](const auto &family) {

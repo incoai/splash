@@ -197,7 +197,8 @@ def encode_prompt(
     that opens its reasoning itself (chat_format.think_start_ids), which
     effort none may leave reasoning, gets an empty reasoning block at the
     prompt's end, and one whose format frames its answer's text the frame's
-    opening (chat_format.text_frames), after which it answers. The
+    opening (chat_format.text_frames), or its answer's header
+    (chat_format.answer_opens, Muse Glimmer's), after which it answers. The
     prompt is the rendered text as every prompt is tokenized, each surrogate
     code point as U+FFFD: the one text its tokens, the slot checks and its
     digest read.
@@ -230,12 +231,20 @@ def encode_prompt(
                 tools=None,
                 add_generation_prompt=True,
             ),
+            # The strength a request with effort none renders, as the
+            # frontend's prompt does: a template that reads the effort as a
+            # strength (Muse Glimmer's) would otherwise render its own
+            # default, the effort none's opposite end.
+            **chat_format.strength_options("none"),
         },
     )
     if chat_format.think_start_ids:
         rendered += chat_format.think_open + chat_format.think_close
     if chat_format.text_frames:
         rendered += chat_format.text_frames[0]
+    elif chat_format.answer_opens:
+        # Muse Glimmer's header of its message to the user.
+        rendered += chat_format.answer_opens[0]
     head, tail = prompt_tokenizer.split(tokenizable(rendered))
     tail_ids = prompt_tokenizer.tokens(tail)
     ids = head + tail_ids

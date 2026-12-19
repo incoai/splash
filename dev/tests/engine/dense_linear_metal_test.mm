@@ -69,6 +69,10 @@ std::mt19937 rng(17);
 
 constexpr DenseEpilogue kEpilogues[] = {DenseEpilogue::None, DenseEpilogue::GeluTanh, DenseEpilogue::GeluErf,
                                         DenseEpilogue::Residual, DenseEpilogue::ScaledResidual};
+// The bf16 tiles' epilogues: the quantized ones' and fp32 rows (Float32).
+constexpr DenseEpilogue kBf16Epilogues[] = {DenseEpilogue::None,     DenseEpilogue::GeluTanh,
+                                            DenseEpilogue::GeluErf,  DenseEpilogue::Residual,
+                                            DenseEpilogue::ScaledResidual, DenseEpilogue::Float32};
 
 std::vector<float> randomBf16(size_t count, float scale) {
   std::uniform_real_distribution<float> uniform(-scale, scale);
@@ -109,6 +113,8 @@ const char *kernelSuffix(DenseEpilogue epilogue) {
     return "_residual";
   case DenseEpilogue::ScaledResidual:
     return "_scaled_residual";
+  case DenseEpilogue::Float32:
+    return "_f32";
   }
   return "";
 }
@@ -124,6 +130,8 @@ const char *epilogueName(DenseEpilogue epilogue) {
     return "residual";
   case DenseEpilogue::ScaledResidual:
     return "scaled residual";
+  case DenseEpilogue::Float32:
+    return "f32";
   }
   return "";
 }
@@ -183,16 +191,20 @@ Projected testProjection(MetalBackend &backend, const DenseLinear &dense, uint32
   const std::vector<float> r = randomBf16(size_t(rows) * outputs, 1.0F);
   const bool scaled = epilogue == DenseEpilogue::ScaledResidual;
   const bool residual = scaled || epilogue == DenseEpilogue::Residual;
+  // fp32 rows: the residuals', and the Float32 epilogue's.
+  const bool wide = residual || epilogue == DenseEpilogue::Float32;
   const std::vector<float> scale = randomBf16(outputs, 0.3F);
   const size_t tail = size_t(64) * outputs;
+  const std::vector<float> zeros(size_t(rows) * outputs, 0.0F);
   const MetalBuffer output = residual ? f32Buffer(backend, r, tail)
-                                      : bf16Buffer(backend, std::vector<float>(size_t(rows) * outputs, 0.0F), tail);
+                             : wide   ? f32Buffer(backend, zeros, tail)
+                                      : bf16Buffer(backend, zeros, tail);
   const DenseWeights weights{q8 ? MetalBuffer{} : bf16Buffer(backend, w), bf16Buffer(backend, b),
                              bf16Buffer(backend, scale), quantized.segment};
   DenseLinear::requireWeights(weights, outputs, inputs, label);
   CommandGraph graph;
   dense.add(graph, weights, outputs, inputs, bf16Buffer(backend, x),
-            backend.view(output, 0, size_t(rows) * outputs * (residual ? 4 : 2)), rows, epilogue);
+            backend.view(output, 0, size_t(rows) * outputs * (wide ? 4 : 2)), rows, epilogue);
   // A Q8_0 projection's rows past its whole 32 run the bounded instance.
   const std::string kernel = graph.dispatches().front().pipelineName;
   const std::string selected = dense.kernel(rows, outputs, inputs, epilogue, q8 ? GGUF_FMT_Q80 : QuantizedSegment::kFloat32);
@@ -216,9 +228,9 @@ Projected testProjection(MetalBackend &backend, const DenseLinear &dense, uint32
       if (scaled) expected *= scale[n], magnitude *= std::fabs(scale[n]), rounding *= std::fabs(scale[n]);
       if (residual) expected += r[size_t(m) * outputs + n];
       const size_t index = size_t(m) * outputs + n;
-      const double got = residual ? static_cast<const float *>(output.contents())[index]
-                                  : bf16ToFloat(static_cast<const uint16_t *>(output.contents())[index]);
-      const double bound = (residual ? 0x1p-22 : 0x1p-8) * std::fabs(expected) +
+      const double got = wide ? static_cast<const float *>(output.contents())[index]
+                              : bf16ToFloat(static_cast<const uint16_t *>(output.contents())[index]);
+      const double bound = (wide ? 0x1p-22 : 0x1p-8) * std::fabs(expected) +
                            (scaled ? 0x1p-22 * std::fabs(r[size_t(m) * outputs + n]) : 0.0) +
                            inputs * 0x1p-24 * magnitude + rounding + 1e-6;
       if (!(std::fabs(got - expected) <= bound))
@@ -226,9 +238,9 @@ Projected testProjection(MetalBackend &backend, const DenseLinear &dense, uint32
                                  std::to_string(got) + " vs " + std::to_string(expected));
     }
   const auto *bytes = static_cast<const uint8_t *>(output.contents());
-  const size_t element = residual ? 4 : 2, end = size_t(rows) * outputs * element;
+  const size_t element = wide ? 4 : 2, end = size_t(rows) * outputs * element;
   for (size_t i = 0; i < tail; ++i) {
-    const bool intact = residual ? std::isnan(reinterpret_cast<const float *>(bytes + end)[i])
+    const bool intact = wide ? std::isnan(reinterpret_cast<const float *>(bytes + end)[i])
                                  : reinterpret_cast<const uint16_t *>(bytes + end)[i] == kNan;
     require(intact, label + ": a write reached past the projection's rows");
   }
@@ -249,7 +261,7 @@ DeviceCapabilities deviceOf(uint32_t appleGpuFamily, uint32_t cores) {
 void testTiles(MetalBackend &backend) {
   constexpr uint32_t rows = 130, outputs = 256;
   const uint32_t inputs = KernelCalibration::of(deviceOf(11, 1)).denseTile.wideInputs;
-  for (const DenseEpilogue epilogue : kEpilogues) {
+  for (const DenseEpilogue epilogue : kBf16Epilogues) {
     std::set<std::string> ran;
     std::vector<uint8_t> first;
     for (const uint32_t family : {9U, 10U, 11U})
@@ -275,8 +287,11 @@ void testOffsets(MetalBackend &backend, const DenseLinear &dense) {
   const std::vector<float> x = randomBf16(size_t(DenseLinear::paddedRows(rows)) * inputs, 1.0F);
   std::vector<float> shifted = randomBf16(size_t(DenseLinear::paddedRows(rows + shift)) * inputs, 1.0F);
   std::copy_n(x.begin(), size_t(rows) * inputs, shifted.begin() + size_t(shift) * inputs);
-  for (const DenseEpilogue epilogue : kEpilogues) {
-    const size_t element = epilogue == DenseEpilogue::Residual || epilogue == DenseEpilogue::ScaledResidual ? 4 : 2;
+  for (const DenseEpilogue epilogue : kBf16Epilogues) {
+    const size_t element = epilogue == DenseEpilogue::Residual || epilogue == DenseEpilogue::ScaledResidual ||
+                                   epilogue == DenseEpilogue::Float32
+                               ? 4
+                               : 2;
     const MetalBuffer alone = sharedBuffer(backend, size_t(rows) * outputs * element);
     const MetalBuffer packed = sharedBuffer(backend, size_t(rows + shift) * outputs * element);
     std::memset(alone.contents(), 0, alone.sizeBytes());
@@ -413,7 +428,7 @@ int main(int argc, char **argv) {
       require(argc == 2, "usage: dense-linear METALLIB");
       MetalBackend backend(argv[1]);
       const DenseLinear dense(backend.capabilities());
-      for (const DenseEpilogue epilogue : kEpilogues)
+      for (const DenseEpilogue epilogue : kBf16Epilogues)
         for (const uint32_t rows : {1U, 5U, 63U, 64U, 65U, 130U}) {
           (void)testProjection(backend, dense, rows, 128, 128, epilogue);
           (void)testProjection(backend, dense, rows, 384, 512, epilogue);

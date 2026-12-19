@@ -264,12 +264,20 @@ def _digest(grid_height, grid_width, pixels, content=None):
 
 
 def prepare(payload: bytes, max_pixels: int = MAX_PIXELS) -> PreparedImage:
-    """Decode, convert to RGB, resize into the grid, and digest the pixels."""
+    """Decode, convert to RGB, resize into Qwen's grid (smart_resize), and
+    digest the pixels."""
+    return prepare_resized(payload, max_pixels, smart_resize, "BICUBIC", PATCH)
+
+
+def prepare_resized(payload, max_pixels, resize, resample, patch):
+    """Decode, convert to RGB, resize to resize's size within max_pixels with
+    the PIL filter resample, and digest the pixels in a grid of patch-pixel
+    patches, which the size fills."""
     from PIL import Image
 
     try:
         decoded, (height, width) = _open(
-            payload, lambda height, width: smart_resize(height, width, max_pixels)
+            payload, lambda height, width: resize(height, width, max_pixels)
         )
         with decoded:
             if _upright(decoded):
@@ -283,15 +291,15 @@ def prepare(payload: bytes, max_pixels: int = MAX_PIXELS) -> PreparedImage:
             else:
                 image = decoded.convert("RGB")
             if (image.height, image.width) != (height, width):
-                image = image.resize((width, height), Image.Resampling.BICUBIC)
+                image = image.resize((width, height), Image.Resampling[resample])
             pixels = image.tobytes()
     except ImageError:
         raise
     except Exception as error:
         raise ImageError(UNPROCESSABLE) from error
-    grid_height, grid_width = height // PATCH, width // PATCH
+    grid_height, grid_width = height // patch, width // patch
     digest_lo, digest_hi = _digest(grid_height, grid_width, pixels)
-    return PreparedImage(grid_height, grid_width, pixels, digest_lo, digest_hi)
+    return PreparedImage(grid_height, grid_width, pixels, digest_lo, digest_hi, patch)
 
 
 def inkling_size(height: int, width: int, max_pixels: int) -> tuple[int, int]:
@@ -419,15 +427,20 @@ class ImageFormat:
     of a payload within a pixel cap, and whether a checkpoint may leave its
     processor's configuration out (defaulted): Inkling2ImageProcessor's is its
     class's defaults alone, which an MLX conversion does not save, while a
-    Qwen processor's sizes are its checkpoint's."""
+    Qwen processor's sizes are its checkpoint's. A processor configuration
+    states the frames a patch spans (temporal_patch_size, None where it
+    states none) and, where its tower caps them, the merged tokens of an
+    image (max_image_tokens, which it may leave out)."""
 
     name: str
     patch: int
     prepare: Callable[[bytes, int], PreparedImage]
     defaulted: bool = False
+    temporal_patch_size: int | None = None
+    max_image_tokens: int | None = None
 
 
-QWEN_IMAGES = ImageFormat("qwen", PATCH, prepare)
+QWEN_IMAGES = ImageFormat("qwen", PATCH, prepare, temporal_patch_size=2)
 INKLING_IMAGES = ImageFormat("inkling", INKLING_PATCH, prepare_inkling, defaulted=True)
 
 

@@ -48,6 +48,10 @@ model::DFlashDraftLayout draftOf(std::string_view family) {
     return test::flintDraft();
   if (family == model::Inkling2LoopLayout{}.family)
     return test::inkling2Draft();
+  if (family == model::MuseGlimmerLayout{}.family)
+    return test::museGlimmerDraft();
+  if (family == model::kMuseGlimmer15Layout.family)
+    return test::museGlimmer15Draft();
   throw std::logic_error(std::string(family) + " has no draft to take its values with");
 }
 

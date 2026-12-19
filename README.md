@@ -75,6 +75,8 @@ Splash automatically selects a matching DFlash2 draft for each model below.
 | Qwen3.8-Flash-Next | [`ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF:Q2_0`](https://huggingface.co/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF/tree/main) | [`mlx-community/Qwen3.8-Flash-Next-4bit`](https://huggingface.co/mlx-community/Qwen3.8-Flash-Next-4bit/tree/main) |
 | Flint | [`unsloth/flint-GGUF:UD-Q4_K_XL`](https://huggingface.co/unsloth/flint-GGUF/tree/main) | [`mlx-community/flint-mixed-3-4bit`](https://huggingface.co/mlx-community/flint-mixed-3-4bit/tree/main) |
 | Inkling-2-Mini | [`unsloth/Inkling-2-Mini-GGUF:UD-Q4_K_M`](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/tree/main) | [`mlx-community/Inkling-2-Mini-4bit`](https://huggingface.co/mlx-community/Inkling-2-Mini-4bit/tree/main) |
+| Muse Glimmer | [`unsloth/Muse-Glimmer-30B-GGUF:UD-Q4_K_XL`](https://huggingface.co/unsloth/Muse-Glimmer-30B-GGUF/tree/main) | [`Jundot/Muse-Glimmer-30B-oQ4e`](https://huggingface.co/Jundot/Muse-Glimmer-30B-oQ4e/tree/main) |
+| Muse Glimmer 1.5 | [`unsloth/Muse-Glimmer-1.5-30B-GGUF:UD-Q4_K_XL`](https://huggingface.co/unsloth/Muse-Glimmer-1.5-30B-GGUF/tree/main) | — |
 
 Use `--model OWNER/REPO:VARIANT` to select a GGUF variant.
 
@@ -103,8 +105,9 @@ See [local model files](docs/models.md#local-model-files) for details.
 
 ## Settings
 
-Splash sizes memory and context automatically. Qwen4 supports up to 1,048,576
-tokens when memory permits. To override a setting, pass it to `splash serve`.
+Splash sizes memory and context automatically. Qwen4 and Muse Glimmer 1.5
+support up to 1,048,576 tokens when memory permits. To override a setting,
+pass it to `splash serve`.
 
 | Option | Purpose |
 | --- | --- |
