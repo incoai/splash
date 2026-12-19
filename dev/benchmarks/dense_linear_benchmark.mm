@@ -61,6 +61,7 @@ const char *suffix(DenseEpilogue epilogue) {
   case DenseEpilogue::GeluErf: return "_gelu_erf";
   case DenseEpilogue::Residual: return "_residual";
   case DenseEpilogue::ScaledResidual: return "_scaled_residual";
+  case DenseEpilogue::Fp32: return "_f32";
   }
   return "";
 }
