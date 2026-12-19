@@ -2,7 +2,6 @@
 
 #include "ops/AttentionPlanning.hpp"
 #include "ops/BufferExtent.hpp"
-#include "ops/LaneBindings.hpp"
 
 #include <algorithm>
 #include <array>
@@ -15,11 +14,16 @@ namespace splash::ops {
 
 namespace {
 
-constexpr uint32_t kMaximumSequences = SPLASH_MAXIMUM_BATCH_WIDTH;
-
 // The tiles of a verify lane, at most 16 rows (PagedAttention::plan).
 constexpr uint32_t kLaneTiles = SPLASH_TARGET_VERIFY_ROWS / kv::kAttentionTileRows;
 static_assert(SPLASH_TARGET_VERIFY_ROWS % kv::kAttentionTileRows == 0, "a verify lane is whole tiles");
+
+// The threadgroups a core a dense decode step's splits may fill
+// (PagedAttention::stepSlots). Of attention-sweep's steps on a 32-core M5 Max
+// the device's picks (addStepSplits) took 0.2% longer under a bound of eight a
+// core than under none; under one of four, 17 lanes of two full tiles after
+// 16,384 tokens (the 35B) took 18% longer than at each lane's own splits.
+constexpr uint32_t kStepThreadgroupsPerCore = 8;
 
 // Whether a layout's attention reads the blocks its index selects, through
 // the sparse kernels and block lists.
@@ -30,6 +34,10 @@ bool selectsBlocks(kv::Layout layout) { return layout.reads == kv::Reads::Select
 uint32_t tileParts(uint32_t queryHeads, kv::Layout layout) {
   return selectsBlocks(layout) ? 1 : SPLASH_ATTENTION_TILE_PARTS(queryHeads / layout.kvHeads);
 }
+
+// The tile splits a dense plan's dispatch takes of a workspace's: as many as it
+// lists (SplashAttentionSplits).
+uint32_t listedSlots(uint32_t workspaceSlots) { return std::min(workspaceSlots, SPLASH_ATTENTION_DISPATCH_SPLITS); }
 
 // The compiled attention geometries (kernels/shared/attention_qkv.metal,
 // paged_attention.metal, sparse_attention.metal and
@@ -147,7 +155,8 @@ kv::AttentionParams everyRow(std::span<const kv::ChunkedPrefillParams> sequences
                              .trees = rows.tree ? 1U : 0U,
                              .last_rows = 0,
                              .kv = layer,
-                             .sequence = {}};
+                             .sequence = {},
+                             .tile_sequence = {}};
   for (size_t s = 0; s < sequences.size(); ++s) {
     params.sequence[s] = sequenceRows(sequences[s], command, s, 0);
     params.tiles += kv::attentionTiles(sequences[s].chunk_tokens);
@@ -179,14 +188,12 @@ uint64_t gateBytes(uint64_t rows, const CompiledAttention &compiled) {
 }
 
 // The q/k projection's bindings: the packed rows and norms, a rotated
-// variant's RoPE tables of `rows` rows, then the staging of the queries and
-// the sequences' page tables, which take the keys and values.
+// variant's RoPE tables of `rows` rows, then the staging of the queries.
 metal::BufferList projectionBindings(const CompiledAttention &compiled, AttentionVariant variant,
                                      uint64_t rows, metal::MetalBuffer packed,
                                      const NormWeights &queryNorm, const NormWeights &keyNorm,
                                      metal::MetalBuffer ropeCos, metal::MetalBuffer ropeSin,
-                                     metal::MetalBuffer queries,
-                                     std::span<const metal::MetalBuffer> pageTables) {
+                                     metal::MetalBuffer queries) {
   metal::BufferList bindings{std::move(packed), queryNorm.buffer, keyNorm.buffer};
   if (variant.rotated) {
     const uint64_t bytes = rows * compiled.rotaryPairs * sizeof(float);
@@ -195,8 +202,6 @@ metal::BufferList projectionBindings(const CompiledAttention &compiled, Attentio
     bindings.insert(bindings.end(), {std::move(ropeCos), std::move(ropeSin)});
   }
   bindings.push_back(std::move(queries));
-  const auto tables = laneBindings(pageTables);
-  bindings.insert(bindings.end(), tables.begin(), tables.end());
   return bindings;
 }
 
@@ -209,17 +214,17 @@ void requireSinks(const metal::MetalBuffer &sinks, bool takes, uint32_t queryHea
     throw std::invalid_argument("the attention kernels take no sinks");
 }
 
-// A sequence's tiles read lists `blocks.list` to `blocks.list` + `tiles`, and
-// only a sparse plan takes lists.
-void requireBlocks(const AttentionBlocks &blocks, bool sparse, uint64_t tiles) {
+// A sequence's parts read `lists` lists from `blocks.list` on, and only a
+// sparse plan takes lists.
+void requireBlocks(const AttentionBlocks &blocks, bool sparse, uint64_t lists) {
   if (!blocks.stride) return;
   if (!sparse) throw std::invalid_argument("the attention kernels take no block lists");
-  const uint64_t lists = uint64_t{blocks.list} + tiles;
-  requireBytes(blocks.lists, lists * blocks.stride * sizeof(uint32_t), "attention block lists");
-  requireBytes(blocks.counts, lists * sizeof(uint32_t), "attention block list counts");
+  const uint64_t end = uint64_t{blocks.list} + lists;
+  requireBytes(blocks.lists, end * blocks.stride * sizeof(uint32_t), "attention block lists");
+  requireBytes(blocks.counts, end * sizeof(uint32_t), "attention block list counts");
   if (!blocks.locations) return;
   if (!blocks.locationPages) throw std::invalid_argument("attention block locations need their pages");
-  requireBytes(blocks.locations, lists * blocks.stride * sizeof(uint32_t), "attention block locations");
+  requireBytes(blocks.locations, end * blocks.stride * sizeof(uint32_t), "attention block locations");
 }
 
 // Whether two sequences' blocks bind as one dispatch's: the same lists,
@@ -243,10 +248,12 @@ AttentionWorkspace AttentionPlan::workspace() const noexcept {
 
 // A sparse sequence's list fills only the first of its splits: the sparse
 // split grid is one-dimensional, x the KV head, then the tile's part and then
-// the split (sparse_attention.metal).
+// the split (sparse_attention.metal). A dense one's is the KV heads of every
+// place of its list, of every part of its tiles' splits (SplashAttentionSplits),
+// and of a step the device lists the most its list may hold.
 metal::DispatchSize AttentionPlan::splitGroups(const Dispatch &dispatch) const noexcept {
-  if (sparse) return {uint64_t{layout.kvHeads} * sparseParts_ * dispatch.splits, dispatch.tiles, 1};
-  return {uint64_t{layout.kvHeads} * tileParts(queryHeads, layout), dispatch.tiles, dispatch.splits};
+  if (sparse) return {uint64_t{layout.kvHeads} * SPLASH_SPARSE_PARTS * dispatch.splits, dispatch.tiles, 1};
+  return {layout.kvHeads, uint64_t{dispatch.slots} * tileParts(queryHeads, layout), 1};
 }
 
 metal::DispatchSize AttentionPlan::reduceGroups(const Dispatch &dispatch) const noexcept {
@@ -255,25 +262,35 @@ metal::DispatchSize AttentionPlan::reduceGroups(const Dispatch &dispatch) const 
 
 AttentionPlan PagedAttention::plan(std::span<const kv::ChunkedPrefillParams> sequences, uint32_t queryHeads,
                                    kv::Layout layout, const AttentionCalibration &calibration,
-                                   Int8Activations int8Activations, AttentionWorkspace capacity,
+                                   Int8Activations int8Activations, AttentionWorkspace capacity, StepKind step,
                                    AttentionVariant variant) {
   const CompiledAttention &kernel = compiledAttention(queryHeads, layout, variant);
   static_cast<void>(commandRows(sequences, layout));
+  if (step == StepKind::Decode)
+    for (const kv::ChunkedPrefillParams &chunk : sequences)
+      if (chunk.chunk_tokens != sequences.front().chunk_tokens || chunk.chunk_tokens > SPLASH_TARGET_VERIFY_ROWS)
+        throw std::invalid_argument("a decode step's lanes share a lane cap of at most a verify block's rows");
   const AttentionWorkspace slot = attentionWorkspace(slotRows(queryHeads), layout.headDimension);
   const uint64_t slots = std::min(capacity.partialsBytes / slot.partialsBytes,
                                   capacity.statisticsBytes / slot.statisticsBytes);
   const bool sparse = selectsBlocks(layout);
   AttentionPlan plan(layout, queryHeads, sparse, kernel.sinks,
                      static_cast<uint32_t>(std::min<uint64_t>(slots, std::numeric_limits<uint32_t>::max())));
+  // The pages of each split of the longest tile at the splits its sequence
+  // takes alone, whatever its step's lanes take on the device: no step's lanes
+  // move their queries to INT8 (int8Queries below).
   uint64_t splitReads = 0;
+  std::array<uint64_t, SPLASH_MAXIMUM_BATCH_WIDTH> sequencePages{};
   for (const kv::ChunkedPrefillParams &chunk : sequences) {
     const uint32_t tiles = kv::attentionTiles(chunk.chunk_tokens);
-    // A sparse tile reads its list's blocks, a few thousand tokens whatever
-    // its history: a sequence of more than one tile keeps the shared splits
-    // (by its history it ran up to 47% slower: Qwen3.8-Flash-Next's 64-row
-    // chunk after 64K tokens), and a decode lane's one tile splits by its
-    // selected-block budget when known (otherwise its history, which caps how
-    // far a long list spreads).
+    // A sparse tile's parts read their lists' blocks, a few thousand tokens
+    // whatever its history: a sequence of more than one tile keeps the shared
+    // splits (by its history it ran up to 47% slower: Qwen3.8-Flash-Next's
+    // 64-row chunk after 64K tokens), and a decode lane's one tile splits by
+    // its selected-block budget when known: the most entries a part's list
+    // holds, no more than its rows' selected blocks and tails nor a list's
+    // stride (kv::attentionListStride); otherwise by its history, which caps
+    // how far a long list spreads.
     const uint64_t visible = uint64_t{chunk.committed_tokens} + chunk.chunk_tokens;
     const uint64_t pages = sparse && tiles > 1 ? 0 : readPages(visible, variant.windowTokens);
     uint32_t splits = attentionSplits(tiles, pages, variant.windowTokens, calibration.pagesPerSplit);
@@ -281,7 +298,8 @@ AttentionPlan PagedAttention::plan(std::span<const kv::ChunkedPrefillParams> seq
       const uint64_t historyBlocks =
           (visible + SPLASH_ATTENTION_BLOCK_TOKENS - 1) / SPLASH_ATTENTION_BLOCK_TOKENS;
       const uint64_t blocks =
-          std::min<uint64_t>(historyBlocks, uint64_t{chunk.chunk_tokens} * (uint64_t{variant.selectedBlocks} + 1));
+          std::min({historyBlocks, uint64_t{chunk.chunk_tokens} * (uint64_t{variant.selectedBlocks} + 1),
+                    uint64_t{kv::attentionListStride(variant.selectedBlocks)}});
       const uint64_t units = (blocks + SPLASH_SPARSE_PARTITION_BLOCKS - 1) / SPLASH_SPARSE_PARTITION_BLOCKS;
       const uint64_t want = std::max<uint64_t>(
           (blocks + SPLASH_SPARSE_SPLIT_BLOCKS - 1) / SPLASH_SPARSE_SPLIT_BLOCKS,
@@ -289,10 +307,11 @@ AttentionPlan PagedAttention::plan(std::span<const kv::ChunkedPrefillParams> seq
       splits = std::min(splits, static_cast<uint32_t>(std::clamp<uint64_t>(want, 1, kv::kAttentionMaximumSplits)));
     }
     splitReads = std::max(splitReads, (pages + splits - 1) / splits);
+    sequencePages[plan.sequenceCount_] = pages;
     plan.sequences_[plan.sequenceCount_++] = {chunk.chunk_tokens, chunk.committed_tokens, 0, splits};
   }
   // A sparse plan of verify lanes, each at most kLaneTiles tiles, runs its
-  // tiles in parts, its splits filling the device's threadgroups a GPU core
+  // tiles' parts' splits filling the device's threadgroups a GPU core
   // (AttentionCalibration::sparseVerifyThreadgroupsPerCore) where the device
   // is known, no more.
   uint64_t tiles = 0;
@@ -302,9 +321,8 @@ AttentionPlan PagedAttention::plan(std::span<const kv::ChunkedPrefillParams> seq
     verify = verify && sequence.tiles() <= kLaneTiles;
   }
   if (verify) {
-    plan.sparseParts_ = SPLASH_SPARSE_VERIFY_PARTS;
     const uint64_t threadgroups = uint64_t{calibration.sparseVerifyThreadgroupsPerCore} * calibration.cores;
-    const uint64_t fill = calibration.cores ? threadgroups / (uint64_t{layout.kvHeads} * plan.sparseParts_ * tiles)
+    const uint64_t fill = calibration.cores ? threadgroups / (uint64_t{layout.kvHeads} * SPLASH_SPARSE_PARTS * tiles)
                                             : kv::kAttentionMaximumSplits;
     for (AttentionPlan::Sequence &sequence : std::span(plan.sequences_).first(plan.sequenceCount_))
       sequence.splits = static_cast<uint32_t>(std::clamp<uint64_t>(fill, 1, sequence.splits));
@@ -312,18 +330,57 @@ AttentionPlan PagedAttention::plan(std::span<const kv::ChunkedPrefillParams> seq
   const std::string suffix = splitSuffix(kernel, variant);
   const bool int8Queries = !sparse && int8Activations == Int8Activations::On && layout.format == kv::Format::Int8 &&
                            splitReads >= calibration.int8QueriesFromPages;
-  const std::string halves = verify ? "_halves" : "";
   plan.splitPipeline_ =
-      kernelName((int8Queries ? "q8q" : kernelFormat(layout)) + (sparse ? "_sparse" + halves : "_split"), suffix);
+      kernelName((int8Queries ? "q8q" : kernelFormat(layout)) + (sparse ? "_sparse" : "_split"), suffix);
   if (sparse)
-    plan.locatedSplitPipeline_ = kernelName(kernelFormat(layout) + "_sparse_located" + halves, kernel.suffix);
+    plan.locatedSplitPipeline_ = kernelName(kernelFormat(layout) + "_sparse_located", kernel.suffix);
   plan.reducePipeline_ =
       kernelName(sparse ? "sparse_reduce" : "reduce", suffix + (kernel.sinks ? "_sinks" : ""));
+  if (step == StepKind::Decode && !sparse && plan.sequenceCount_ > 1) {
+    const DecodeTileCosts &tile = calibration.denseDecodeTile;
+    if (!calibration.cores || !tile.residentPerFourCores)
+      throw std::invalid_argument("a decode step's splits take its tile's costs and a device's cores");
+    // One dispatch, of the lanes' tiles at their most splits or at as many as a
+    // step of so many lanes takes, whose splits the device lists within it.
+    AttentionPlan::Dispatch dispatch{.sequences = plan.sequenceCount_};
+    SplashAttentionStepParams params{
+        .tile = {.cores = calibration.cores,
+                 .resident = std::max(tile.residentPerFourCores * calibration.cores / 4, 1U),
+                 .split_ns = tile.splitNs,
+                 .page_ns = tile.pageNs,
+                 .core_page_ns = tile.corePageNs,
+                 .queue_pages = tile.queuePages},
+        .lanes = plan.sequenceCount_,
+        .lane_cap = sequences.front().chunk_tokens,
+        .rows = 0,
+        .slots = 0,
+        .kv_heads = layout.kvHeads,
+        .parts = tileParts(queryHeads, layout),
+        .pages = {},
+        .most_splits = {}};
+    for (uint32_t lane = 0; lane < plan.sequenceCount_; ++lane) {
+      const AttentionPlan::Sequence &sequence = plan.sequences_[lane];
+      params.pages[lane] = static_cast<uint32_t>(sequencePages[lane]);
+      params.most_splits[lane] = static_cast<uint8_t>(sequence.splits);
+      dispatch.tiles += sequence.tiles();
+      dispatch.splits = std::max(dispatch.splits, sequence.splits);
+      dispatch.slots += sequence.tiles() * sequence.splits;
+    }
+    params.slots = dispatch.slots =
+        std::min({dispatch.slots, stepSlots(queryHeads, layout, plan.sequenceCount_, calibration.cores),
+                  listedSlots(plan.workspaceSlots)});
+    if (dispatch.tiles > dispatch.slots)
+      throw std::invalid_argument("the attention workspace holds no split of every lane's tiles");
+    plan.dispatches_[plan.dispatchCount_++] = dispatch;
+    plan.stepSplits_ = params;
+    return plan;
+  }
   group(plan);
   return plan;
 }
 
 AttentionPlan PagedAttention::lastTiles(const AttentionPlan &plan) {
+  if (plan.stepSplits()) throw std::invalid_argument("a decode step reads every row of its lanes");
   AttentionPlan tails = plan;
   for (AttentionPlan::Sequence &sequence : std::span(tails.sequences_).first(tails.sequenceCount_))
     sequence.firstTile = kv::attentionTiles(sequence.rows) - 1;
@@ -332,8 +389,18 @@ AttentionPlan PagedAttention::lastTiles(const AttentionPlan &plan) {
 }
 
 void PagedAttention::group(AttentionPlan &plan) {
-  plan.dispatchCount_ = groupDispatches(std::span(plan.sequences_).first(plan.sequenceCount_), plan.workspaceSlots,
-                                        plan.dispatches_);
+  const uint32_t slots = plan.sparse ? plan.workspaceSlots : listedSlots(plan.workspaceSlots);
+  plan.dispatchCount_ =
+      groupDispatches(std::span(plan.sequences_).first(plan.sequenceCount_), slots, plan.dispatches_);
+}
+
+uint32_t PagedAttention::stepSlots(uint32_t queryHeads, kv::Layout layout, uint32_t lanes, uint32_t cores) {
+  if (!lanes || lanes > SPLASH_MAXIMUM_BATCH_WIDTH) throw std::invalid_argument("invalid attention sequences");
+  if (selectsBlocks(layout)) return std::min(lanes, kAttentionLanes) * kv::kAttentionMaximumSplits;
+  const uint32_t splitGroups = layout.kvHeads * tileParts(queryHeads, layout);
+  const uint32_t fill = (kStepThreadgroupsPerCore * cores + splitGroups - 1) / splitGroups;
+  return std::min({lanes * kv::kAttentionMaximumSplits, std::max(kv::kAttentionMaximumSplits, fill) + lanes - 1,
+                   SPLASH_ATTENTION_DISPATCH_SPLITS});
 }
 
 AttentionWorkspace PagedAttention::workspace(uint32_t slots, uint32_t queryHeads, kv::Layout layout) {
@@ -362,35 +429,46 @@ kv::ChunkedPrefillParams PagedAttention::chunkParams(uint64_t logicalPosition, u
 void PagedAttention::addProjection(metal::CommandGraph &graph, metal::MetalBuffer packed,
                                    const NormWeights &queryNorm, const NormWeights &keyNorm,
                                    metal::MetalBuffer ropeCos, metal::MetalBuffer ropeSin,
-                                   metal::MetalBuffer queries, SplashKvLayer layer,
-                                   std::span<const metal::MetalBuffer> pageTables,
+                                   metal::MetalBuffer queries, SplashKvLayer layer, const LaneTable &pageTables,
                                    std::span<const kv::ChunkedPrefillParams> sequences, const AttentionRows &rows,
                                    uint32_t queryHeads, kv::Layout layout, AttentionVariant variant) {
   const CompiledAttention &kernel = compiledAttention(queryHeads, layout, variant);
   const CommandRows command = commandRows(sequences, layout);
-  if (pageTables.size() != sequences.size())
-    throw std::invalid_argument("a q/k projection takes a page table per sequence");
+  requirePageTables(pageTables, sequences);
   requireRows(rows, command, sequences.size());
   requireBytes(packed, uint64_t{rows.rows} * packedWidth(kernel) * 2, "attention q/k/v");
   requireQueries(queries, command, queryHeads / layout.kvHeads, layout, command.last.chunk_tokens);
-  for (size_t s = 0; s < sequences.size(); ++s) requirePageTable(pageTables[s], sequences[s]);
   metal::BufferList bindings = projectionBindings(
       kernel, variant, rows.rows, std::move(packed), queryNorm, keyNorm, std::move(ropeCos), std::move(ropeSin),
-      std::move(queries), pageTables);
+      std::move(queries));
   bindings.push_back(rows.layout);
   graph.add(qkNormKernel(kernelName(kernelFormat(layout) + "_qkv",
                                     std::string(kernel.suffix) + (variant.rotated ? "" : "_nope")),
                          queryNorm, keyNorm, layout.headDimension),
             std::move(bindings), everyRow(sequences, command, rows, layer),
             rowGroups(queryHeads + layout.kvHeads, command, sequences.size()), {layout.headDimension, 1, 1});
+  graph.addresses(pageTables);
+}
+
+void PagedAttention::addStepSplits(metal::CommandGraph &graph, const AttentionPlan &plan, const AttentionRows &rows) {
+  if (!plan.stepSplits()) throw std::invalid_argument("the host lists the splits of the attention plan");
+  SplashAttentionStepParams params = *plan.stepSplits();
+  params.rows = rows.rows;
+  if (!rows.rows || rows.rows > uint64_t{params.lanes} * params.lane_cap)
+    throw std::invalid_argument("attention rows exceed their sequences' bounds");
+  requireBytes(rows.layout, params.lanes * sizeof(SplashLaneRows), "attention layout");
+  requireBytes(rows.splits, sizeof(SplashAttentionSplits), "attention splits");
+  graph.add("attention_step_splits", {rows.layout, rows.splits}, params, {1, 1, 1},
+            {SPLASH_ATTENTION_MAXIMUM_SPLITS, 1, 1});
 }
 
 PreparedInput PagedAttention::addAttention(metal::CommandGraph &graph, const AttentionPlan &plan,
                                            metal::MetalBuffer queries, const metal::MetalBuffer &partials,
                                            const metal::MetalBuffer &statistics,
                                            std::span<const kv::ChunkedPrefillParams> sequences,
-                                           std::span<const AttentionHistory> histories, const AttentionRows &rows,
-                                           const AttentionOutputRows &output, metal::MetalBuffer sinks) {
+                                           const LaneTable &pageTables, std::span<const AttentionHistory> histories,
+                                           const AttentionRows &rows, const AttentionOutputRows &output,
+                                           metal::MetalBuffer sinks) {
   const CommandRows command = commandRows(sequences, plan.layout);
   const std::span<const AttentionPlan::Sequence> planned = plan.sequences();
   if (planned.size() != sequences.size() || histories.size() != sequences.size())
@@ -398,8 +476,7 @@ PreparedInput PagedAttention::addAttention(metal::CommandGraph &graph, const Att
   for (size_t s = 0; s < sequences.size(); ++s) {
     if (sequences[s].chunk_tokens != planned[s].rows || sequences[s].committed_tokens != planned[s].historyTokens)
       throw std::invalid_argument("attention sequences do not match the plan");
-    requirePageTable(histories[s].pageTable, sequences[s]);
-    requireBlocks(histories[s].blocks, plan.sparse, kv::attentionTiles(planned[s].rows));
+    requireBlocks(histories[s].blocks, plan.sparse, kv::attentionLists(planned[s].rows));
     // A tree's rows are a block's from its anchor, a bit of a row's
     // ancestors each, and through lists their row masks too.
     if (rows.tree && (planned[s].firstTile || planned[s].rows > 32))
@@ -407,7 +484,9 @@ PreparedInput PagedAttention::addAttention(metal::CommandGraph &graph, const Att
     if (rows.tree && histories[s].blocks.stride)
       requireBytes(histories[s].blocks.rowMasks, uint64_t{rows.rows} * sizeof(uint32_t), "attention row masks");
   }
+  requirePageTables(pageTables, sequences);
   requireRows(rows, command, sequences.size());
+  if (plan.stepSplits()) requireBytes(rows.splits, sizeof(SplashAttentionSplits), "attention splits");
   // The tiles read the queries in whole tiles of rows, which each sequence's
   // stride holds.
   const uint32_t group = plan.queryHeads / plan.layout.kvHeads;
@@ -441,23 +520,22 @@ PreparedInput PagedAttention::addAttention(metal::CommandGraph &graph, const Att
   // places in their pages' extents: where a planned dispatch's sequences read
   // two placements (a spilled history staged apart from the pool), each run of
   // them that reads one is a dispatch of its own, on the planned dispatch's
-  // partial slots.
-  // A dispatch's sequences are the plan's from its first on (group).
+  // partial slots. Every split reaches the command's page tables.
   const auto encode = [&](const AttentionPlan::Dispatch &dispatch, SplashKvLayer layer, uint32_t firstSlot) {
     kv::AttentionParams params{.sequences = dispatch.sequences,
-                               .first_sequence = dispatch.sequence[0],
+                               .first_sequence = dispatch.first,
                                .rows = rows.rows,
                                .tiles = dispatch.tiles,
                                .trees = rows.tree ? 1U : 0U,
                                .last_rows = last ? 1U : 0U,
                                .kv = layer,
-                               .sequence = {}};
-    std::array<metal::MetalBuffer, kMaximumSequences> tables;
+                               .sequence = {},
+                               .tile_sequence = {}};
     // The lists the dispatch binds: its listed sequences', which must be one
     // binding; a located dispatch's sequences all read lists.
     AttentionBlocks blocks{};
-    for (uint32_t d = 0; d < dispatch.sequences; ++d) {
-      const AttentionBlocks &listed = histories[dispatch.sequence[d]].blocks;
+    for (uint32_t s = dispatch.first; s < dispatch.first + dispatch.sequences; ++s) {
+      const AttentionBlocks &listed = histories[s].blocks;
       if (!listed.stride) continue;
       if (blocks.stride && !sameBindings(listed, blocks))
         throw std::invalid_argument("an attention dispatch's sequences bind different block lists");
@@ -465,8 +543,7 @@ PreparedInput PagedAttention::addAttention(metal::CommandGraph &graph, const Att
     }
     uint32_t tile = 0, slot = firstSlot;
     for (uint32_t d = 0; d < dispatch.sequences; ++d) {
-      const uint32_t s = dispatch.sequence[d];
-      if (s != dispatch.sequence[0] + d) throw std::logic_error("an attention dispatch's sequences are not in order");
+      const uint32_t s = dispatch.first + d;
       const AttentionPlan::Sequence &sequence = planned[s];
       const AttentionHistory &history = histories[s];
       if (blocks.locations && !history.blocks.stride)
@@ -474,21 +551,17 @@ PreparedInput PagedAttention::addAttention(metal::CommandGraph &graph, const Att
       SplashAttentionSequence &entry = params.sequence[d];
       entry = sequenceRows(sequences[s], command, s, sequence.firstTile * kv::kAttentionTileRows);
       entry.split_count = sequence.splits;
-      entry.first_tile = tile;
       entry.first_slot = slot;
       entry.block_stride = history.blocks.stride;
-      entry.block_list = history.blocks.stride ? history.blocks.list + sequence.firstTile : 0;
+      entry.block_list = history.blocks.stride ? history.blocks.list + sequence.firstTile * SPLASH_SPARSE_PARTS : 0;
       const uint32_t tiles = kv::attentionTiles(sequence.rows) - sequence.firstTile;
+      placeTiles(params, d, tile, tiles);
       tile += tiles;
       slot += tiles * plan.layout.kvHeads * sequence.splits;
-      tables[d] = history.pageTable;
     }
-    const auto bound = laneBindings(std::span(tables).first(dispatch.sequences));
-    metal::BufferList split{queries, partials, statistics};
-    split.insert(split.end(), bound.begin(), bound.end());
     // Without tree rows a split binds another buffer of the dispatch for
     // them, of which it reads nothing.
-    split.insert(split.end(), {rows.tree ? rows.tree : partials, rows.layout});
+    metal::BufferList split{queries, partials, statistics, rows.tree ? rows.tree : partials, rows.layout};
     metal::BufferList reduce{partials, statistics, gates, output.hidden, tableInput, tableSums, rows.layout};
     if (plan.sparse) {
       // Without lists, or without tree rows for the row masks, a sparse
@@ -502,20 +575,45 @@ PreparedInput PagedAttention::addAttention(metal::CommandGraph &graph, const Att
       reduce.push_back(counts);
     }
     if (plan.sinks) reduce.push_back(sinks);
-    graph.add(std::string(plan.splitPipeline(static_cast<bool>(blocks.locations))), std::move(split), params,
-              plan.splitGroups(dispatch));
+    const std::string splitPipeline = plan.splitPipeline(static_cast<bool>(blocks.locations));
+    const metal::DispatchSize threads{metal::CommandGraph::kDefaultThreads, 1, 1};
+    if (plan.stepSplits()) {
+      // The device's list, and its grid.
+      graph.add(splitPipeline, std::move(split), params, plan.splitGroups(dispatch),
+                metal::IndirectGrid{rows.splits, offsetof(SplashAttentionSplits, threadgroups)}, threads);
+      graph.alsoBind(rows.splits);
+      graph.addresses(pageTables);
+      graph.add(reducePipeline, std::move(reduce), params, plan.reduceGroups(dispatch), reduceThreads(plan.layout));
+      graph.alsoBind(rows.splits);
+      return slot;
+    }
+    const SplashAttentionSplits listed = plan.sparse ? SplashAttentionSplits{}
+                                                     : listSplits(params, plan.layout.kvHeads,
+                                                                  tileParts(plan.queryHeads, plan.layout));
+    graph.add(splitPipeline, std::move(split), params, plan.splitGroups(dispatch), threads);
+    if (!plan.sparse) graph.alsoBind(listed);
+    graph.addresses(pageTables);
     graph.add(reducePipeline, std::move(reduce), params, plan.reduceGroups(dispatch), reduceThreads(plan.layout));
+    if (!plan.sparse) graph.alsoBind(listed);
     return slot;
   };
+  if (plan.stepSplits()) {
+    const SplashKvLayer layer = histories.front().kv;
+    for (const AttentionHistory &history : histories)
+      if (!sameLayer(history.kv, layer)) throw std::invalid_argument("a decode step's lanes read one layer");
+    static_cast<void>(encode(plan.dispatches().front(), layer, 0));
+    return table ? PreparedInput{output.hidden, output.input} : PreparedInput{};
+  }
   for (const AttentionPlan::Dispatch &dispatch : plan.dispatches()) {
+    const uint32_t end = dispatch.first + dispatch.sequences;
     uint32_t slot = 0;
-    for (uint32_t first = 0, end = 0; first < dispatch.sequences; first = end) {
-      const SplashKvLayer layer = histories[dispatch.sequence[first]].kv;
-      AttentionPlan::Dispatch run{};
-      for (end = first; end < dispatch.sequences && sameLayer(histories[dispatch.sequence[end]].kv, layer); ++end) {
-        const AttentionPlan::Sequence &sequence = planned[dispatch.sequence[end]];
+    for (uint32_t first = dispatch.first, next = first; first < end; first = next) {
+      const SplashKvLayer layer = histories[first].kv;
+      AttentionPlan::Dispatch run{.first = first};
+      for (; next < end && sameLayer(histories[next].kv, layer); ++next) {
+        const AttentionPlan::Sequence &sequence = planned[next];
         const uint32_t tiles = kv::attentionTiles(sequence.rows) - sequence.firstTile;
-        run.sequence[run.sequences++] = dispatch.sequence[end];
+        ++run.sequences;
         run.tiles += tiles;
         run.splits = std::max(run.splits, sequence.splits);
         run.slots += tiles * sequence.splits;
@@ -529,18 +627,17 @@ PreparedInput PagedAttention::addAttention(metal::CommandGraph &graph, const Att
 void PagedAttention::addBlockLists(metal::CommandGraph &graph, const metal::MetalBuffer &mask, uint32_t maskWords,
                                    std::span<const BlockListRows> sequences, const AttentionRows &rows,
                                    const AttentionBlocks &blocks) {
-  // The sparse kernels read a list's rows as an attention tile's, each a bit
-  // of an entry.
-  constexpr uint32_t tileRows = kv::kAttentionTileRows;
-  static_assert(tileRows <= SPLASH_ATTENTION_BLOCK_ROW_BITS, "a block list entry holds a bit per tile row");
+  // The sparse kernels read a list's rows as an attention tile's part's, each
+  // a bit of an entry.
+  static_assert(kv::kAttentionListRows <= SPLASH_ATTENTION_BLOCK_ROW_BITS, "a block list entry holds a bit per row");
   if (sequences.empty() || sequences.size() > SPLASH_MAXIMUM_BATCH_WIDTH || !maskWords || !blocks.stride ||
       !rows.rows)
     throw std::invalid_argument("invalid attention block lists");
   SplashAttentionBlockListParams params{
-      .tile_rows = tileRows, .mask_words = maskWords, .stride = blocks.stride,
+      .mask_words = maskWords, .stride = blocks.stride,
       .sequences = static_cast<uint32_t>(sequences.size()), .rows = rows.rows, .sequence = {}};
   uint64_t lists = 0;
-  uint32_t tiles = 0, entries = 0;
+  uint32_t widest = 0, entries = 0;
   for (size_t index = 0; index < sequences.size(); ++index) {
     const BlockListRows &sequence = sequences[index];
     if (!sequence.rows) throw std::invalid_argument("invalid attention block lists");
@@ -549,9 +646,9 @@ void PagedAttention::addBlockLists(metal::CommandGraph &graph, const metal::Meta
         SPLASH_ATTENTION_BLOCK_TOKENS;
     if (uint64_t{maskWords} * 32 < historyBlocks)
       throw std::invalid_argument("attention block masks narrower than their rows' history");
-    const uint32_t sequenceTiles = kv::attentionTiles(sequence.rows);
-    lists = std::max(lists, uint64_t{blocks.list} + sequence.list + sequenceTiles);
-    tiles = std::max(tiles, sequenceTiles);
+    const uint32_t sequenceLists = kv::attentionLists(sequence.rows);
+    lists = std::max(lists, uint64_t{blocks.list} + sequence.list + sequenceLists);
+    widest = std::max(widest, sequenceLists);
     entries = std::max(entries, sequence.sequence + 1);
     params.sequence[index] = {.sequence = sequence.sequence, .row_bound = sequence.rows,
                               .first_position = sequence.firstPosition, .list = blocks.list + sequence.list};
@@ -561,13 +658,12 @@ void PagedAttention::addBlockLists(metal::CommandGraph &graph, const metal::Meta
   requireBytes(blocks.lists, lists * blocks.stride * sizeof(uint32_t), "attention block lists");
   requireBytes(blocks.counts, lists * sizeof(uint32_t), "attention block list counts");
   graph.add("attention_block_lists", {mask, blocks.lists, blocks.counts, rows.layout}, params,
-            {tiles, sequences.size(), 1}, {SPLASH_ATTENTION_BLOCK_LIST_THREADS, 1, 1});
+            {widest, sequences.size(), 1}, {SPLASH_ATTENTION_BLOCK_LIST_THREADS, 1, 1});
 }
 
 void PagedAttention::addPathCommit(metal::CommandGraph &graph, kv::Layout layout, uint32_t regions, uint32_t extentPages,
-                                   std::span<const metal::MetalBuffer> pageTables,
-                                   std::span<const uint32_t> committed, uint32_t laneRows,
-                                   const metal::MetalBuffer &paths) {
+                                   const LaneTable &pageTables, std::span<const uint32_t> committed,
+                                   uint32_t laneRows, const metal::MetalBuffer &paths) {
   addKvPathCommit(graph, commitKernel, layout, regions, extentPages, pageTables, committed, laneRows, paths);
 }
 

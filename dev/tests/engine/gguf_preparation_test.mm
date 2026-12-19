@@ -1197,7 +1197,8 @@ void checkOqhStreaming(MetalBackend &backend, ops::MoeShape shape, ops::BlockMoe
     m.residual = moe_fixture::zeros(backend, rows * h * 2, "residual");
     m.output = moe_fixture::zeros(backend, rows * h * 2, "output");
     if (decode) {
-      const SplashLaneRows lanes[]{{0, partial ? 2u : rows / 2}, {rows / 2, partial ? 1u : rows / 2}};
+      const uint32_t first = partial ? 2 : rows / 2;
+      const SplashLaneRows lanes[]{{0, first}, {first, partial ? 1u : rows / 2}};
       m.lanes = 2;
       m.laneRows = moe_fixture::upload(backend, lanes, sizeof(lanes), "lanes");
     }
@@ -1254,9 +1255,9 @@ void checkOqhStreaming(MetalBackend &backend, ops::MoeShape shape, ops::BlockMoe
     require(after.routed - before.routed == count && after.read - before.read == (cold ? count : 0),
             "wrong oQh expert cache hits");
   };
-  // Rows 0, 1 and 4 route experts 7, 0, 1, 3 and 4. The full batch
-  // must reuse those slots and fetch the remaining three.
-  require(run(first, true, true) == run(a, true, true) && store.stats().uses[1].read == 5, "partial oQh decode");
+  // Rows 0 to 2, lanes of two rows and one, route experts 7, 0, 1 and 2.
+  // The full batch must reuse those slots and fetch the remaining four.
+  require(run(first, true, true) == run(a, true, true) && store.stats().uses[1].read == 4, "partial oQh decode");
   require(run(first, true) == expected && store.stats().uses[1].read == count, "mixed hits and misses");
   step(false, true, false);
   step(true, false, true);

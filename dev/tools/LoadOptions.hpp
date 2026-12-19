@@ -153,7 +153,8 @@ inline void planStreamedParts(metal::MetalBackend &backend, const std::filesyste
   const model::QwenTargetGeometry target = model::plannedTargetGeometry(
       backend, root, descriptor, streamable.tableBytes ? streamable.tableMinimumBytes : 0, options.readers,
       options.weights);
-  const bool sharded = model::ModelMemoryPlan::plannedWithShardedSelection(0);
+  const bool sharded =
+      model::ModelMemoryPlan::plannedWithShardedSelection(descriptor.capabilities.maximumContextTokens);
   std::array<std::array<uint64_t, 2>, 2> arenaBytes{};
   for (const bool table : {false, true})
     for (const bool experts : {false, true}) {

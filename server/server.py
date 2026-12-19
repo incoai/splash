@@ -4,6 +4,7 @@ module in dialects/."""
 
 import argparse
 import errno
+import ipaddress
 import json
 import math
 import os
@@ -1504,7 +1505,7 @@ def main():
             (args.host, args.port),
             None,
             bind_and_activate=False,
-            request_capacity=args.queue_size,
+            request_capacity=serve_options.queue_size(args),
             allowed_hosts=args.allowed_host,
             api_key=args.api_key,
             webui=not args.no_webui,
@@ -1519,6 +1520,18 @@ def main():
             print_status(
                 "Warning · --allowed-origin '*' without --api-key lets every web "
                 "page open in a browser that reaches this server use it",
+                error=True,
+            )
+        # The address --host resolves to, as the bind resolved it, decides: a
+        # name such as localhost that resolves to loopback listens there alone.
+        if (
+            args.api_key is None
+            and unix_socket.path(args.host) is None
+            and not ipaddress.ip_address(socket.gethostbyname(args.host)).is_loopback
+        ):
+            print_status(
+                f"Warning · --host {args.host} without --api-key lets any device "
+                "that can reach this server use it",
                 error=True,
             )
         thinking_codec = ThinkingCodec(load_thinking_key())
@@ -1584,7 +1597,7 @@ def main():
             relaunch_command=lambda first: _native_command(
                 args, model_root, first.max_context_tokens, runtime.gpu_share
             ),
-            pending_limit=args.queue_size,
+            pending_limit=serve_options.queue_size(args),
         )
         runtime.on_warming = warming
         runtime.start()

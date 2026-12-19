@@ -32,11 +32,11 @@ namespace splash::model {
 // queries' staged rows); the mixes' and the messages' rows normalized for the
 // fused gates (bf16, of their layouts, for up to ops::MessageGate::kFusedRows
 // rows), a message gate's rank values (loopGateRank, three gates' in a row, up
-// to ops::MessageGate::kFusedRows rows), forget and gain rows (fp32; a decode
-// step's forget rows three fused gates' gated rows and its gain rows their
-// partial sums; a prompt chunk's forget, gain and concatenation rows, the last
-// a prompt chunk's alone (2 hiddenSize bf16) sharing bytes with normalizedMixed
-// and gateLow, its three tiled gates' gated rows, fp32 of hiddenSize each),
+// to ops::MessageGate::kFusedRows rows), forget and gain rows (fp32; the
+// fused gates' forget rows their three gated rows and their gain rows their
+// partial sums; a step of more rows' forget, gain and concatenation rows, the
+// last its alone (2 hiddenSize bf16) sharing bytes with normalizedMixed and
+// gateLow, its three tiled gates' gated rows, fp32 of hiddenSize each),
 // and the fused gates' counters (ops::MessageGate::kCountersBytes, zero
 // between calls); zero rows, which the MoE adds its weighted sum to
 // (ops::MoeBuffers::residual); and a decode step's convolution inputs of every
@@ -84,6 +84,11 @@ public:
   [[nodiscard]] static QwenTargetScratchBytes scratchBytes(const QwenTargetGeometry &geometry,
                                                            const Inkling2LoopShape &shape, uint32_t prefillChunks);
   [[nodiscard]] QwenTargetScratchBytes allocatedBytes() const noexcept;
+  // Its whole buffers, and what a step finds in them before any writes
+  // there: at construction, and again once their memory came back
+  // (QwenTarget::scratchBuffers, writeScratchConstants).
+  [[nodiscard]] std::vector<metal::MetalBuffer> buffers() const;
+  void writeConstants() const;
 
   // Chunk `index`'s scratch of a prefill command.
   [[nodiscard]] Inkling2LoopScratch prefillScratch(uint32_t index) const;

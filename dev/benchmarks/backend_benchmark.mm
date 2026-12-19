@@ -1273,14 +1273,19 @@ int main(int argc, char **argv) {
                          prefillWarmup.wallSeconds * 1000.0,
                          prefillWarmupGpuMilliseconds, 0.0);
     }
-    std::vector<double> decodeWarmupWall(lanes);
-    std::vector<double> decodeWarmupGpu(lanes);
+    // As a start's: the widths whose step costs it measures warm, and the
+    // others' cycles' pipelines are created with no step run (Bootstrap).
+    const std::vector<uint32_t> warmedWidths = model::ExecutionLimits::measuredLanes(lanes);
+    std::vector<double> decodeWarmupWall;
+    std::vector<double> decodeWarmupGpu;
     std::vector<std::string> performanceFailures;
-    for (uint32_t width = 1; width <= decodeWarmupWall.size(); ++width) {
-      decodeWarmupWall[width - 1] =
-          executor->warmupDecodeBatch(width).wallSeconds * 1000.0;
-      decodeWarmupGpu[width - 1] =
-          executor->telemetry().lastDecodeGpuSeconds * 1000.0;
+    for (uint32_t width = 1; width <= lanes; ++width) {
+      if (!std::ranges::binary_search(warmedWidths, width)) {
+        static_cast<void>(executor->prepareDecodeBatch(width));
+        continue;
+      }
+      decodeWarmupWall.push_back(executor->warmupDecodeBatch(width).wallSeconds * 1000.0);
+      decodeWarmupGpu.push_back(executor->telemetry().lastDecodeGpuSeconds * 1000.0);
     }
     runway.reset();
     warmupScope.reset();
@@ -1806,7 +1811,10 @@ int main(int argc, char **argv) {
               << prefillWarmup.wallSeconds * 1000.0
               << ",\"prefill_2048_gpu_ms\":"
               << prefillWarmupGpuMilliseconds
-              << ",\"decode_wall_ms\":[";
+              << ",\"decode_widths\":[";
+    for (size_t index = 0; index < warmedWidths.size(); ++index)
+      std::cout << (index ? "," : "") << warmedWidths[index];
+    std::cout << "],\"decode_wall_ms\":[";
     for (size_t index = 0; index < decodeWarmupWall.size(); ++index) {
       if (index)
         std::cout << ',';

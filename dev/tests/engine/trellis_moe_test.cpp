@@ -230,9 +230,9 @@ MoeBuffers buffersFor(metal::MetalBackend &backend, const MoePlan &plan, uint32_
   if (lanes) {
     b.lanes = lanes;
     b.laneRows = buffer(lanes * sizeof(SplashLaneRows));
-    // Each 16-row verify lane drops its first and last row.
+    // Lanes of 14 rows, packed from row 0 as the selector lays them out, and after them two rows of no lane a lane.
     for (uint32_t lane = 0; lane < lanes; ++lane)
-      static_cast<SplashLaneRows *>(b.laneRows.contents())[lane] = {lane * 16 + 1, 14};
+      static_cast<SplashLaneRows *>(b.laneRows.contents())[lane] = {lane * 14, 14};
   }
   for (const MoeScratchField &field : kMoeScratchFields)
     if (const auto bytes = plan.workspace().*field.bytes) b.scratch.*field.buffer = buffer(bytes);
@@ -256,7 +256,7 @@ MoeBuffers buffersFor(metal::MetalBackend &backend, const MoePlan &plan, uint32_
 //   step and a step of each product that the kernel's exponential, taken to 14 bits, may round the other way;
 // - the down: as the gate and up, of the stored down rotation.
 // Then each row of the step is its residual plus its routes' stored down rows times their weights, within half a
-// bf16 step and the rounding of that fp32 sum. A verify lane's first and last rows route their shared expert alone.
+// bf16 step and the rounding of that fp32 sum. A row of no lane, past the lanes' rows, routes its shared expert alone.
 void checkStages(const Block &block, const MoeBuffers &b, const MoePlan &plan, const std::vector<uint16_t> &gathered,
                  const std::string &label) {
   const MoeShape shape = plan.shape();
@@ -341,9 +341,9 @@ void checkStages(const Block &block, const MoeBuffers &b, const MoePlan &plan, c
     }
     for (uint32_t i = 0; i < routes; ++i) {
       const uint32_t at = r * routes + i, g = routeRows[at];
-      const bool left = b.lanes && (r % 16 == 0 || r % 16 == 15) && i < shape.expertsPerToken;
+      const bool left = b.lanes && r >= b.lanes * 14 && i < shape.expertsPerToken;
       require(left ? g == ~0u : g < grouped && groupedRoutes[g] == at,
-              label + ": a verify lane's first and last rows alone leave their routed experts out");
+              label + ": the rows of no lane alone leave their routed experts out");
       if (left) continue;
       ++routed;
       for (uint32_t j = 0; j < hidden; ++j) {

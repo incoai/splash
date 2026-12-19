@@ -17,6 +17,7 @@ import subprocess
 import threading
 import time
 import unittest
+from array import array
 from types import SimpleNamespace
 from unittest import mock
 
@@ -538,12 +539,24 @@ class FakeRuntime:
     def submit(self, request, *, on_event=None, on_complete=None):
         if self.pending_count >= self.pending_limit:
             raise engine_runtime.PendingLimitExceeded("fake runtime is full")
+        request_id = len(self.calls) + 1
+        # Serialized as MultiplexedRuntime.submit serializes it, so a frame
+        # it refuses is refused here too.
+        absolute, remaining = engine_runtime._wire_deadline(request.deadline)
+        wire.serialize_message(
+            dataclasses.replace(
+                request.frame,
+                request_id=request_id,
+                absolute_deadline_unix_micros=absolute,
+                remaining_deadline_micros=remaining,
+            )
+        )
         plan = None
         if not self.manual:
             plan = self.plans.pop(0) if self.plans else Plan([[4]])
         call = FakeCall(
             self,
-            len(self.calls) + 1,
+            request_id,
             request,
             on_event,
             on_complete,
@@ -882,7 +895,7 @@ def request(
         absolute_deadline_unix_micros=0,
         remaining_deadline_micros=0,
         logical_max_output_tokens=logical_max_output_tokens,
-        prompt_tokens=prompt_tokens or (token, token + 1),
+        prompt_tokens=array("I", prompt_tokens or (token, token + 1)),
         sampling=sampling or wire.SamplingParameters(),
         seed=seed,
         constraint=constraint,
@@ -1011,6 +1024,10 @@ def main_args(**overrides):
             "persistent_cache": False,
             "cache_dir": None,
             "decode_share": None,
+            "decode_gap": 500,
+            "decode_cycle_bound": None,
+            "prefill_fixed_share": 0.125,
+            "long_prompt_share": 0.35,
             "gpu_share": 100,
             "max_concurrent_requests": serve_options.DEFAULT_CONCURRENT_REQUESTS,
             "disable_ane": False,
@@ -1120,7 +1137,7 @@ def no_signed_thinking(signature):
 def make_job(request_id=101, *, constraint=None, temperature=0.0):
     return backend_api.Job(
         request_id=request_id,
-        prompt_tokens=[11, 12, 13, 14],
+        prompt_tokens=array("I", [11, 12, 13, 14]),
         max_new_tokens=37,
         seed=0x123456789ABCDEF0,
         sampling=wire.SamplingParameters(

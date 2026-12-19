@@ -39,6 +39,8 @@ public:
                      metal::MetalBackend &backend, const ops::ExecutionPlans &operators, uint32_t prefillChunks);
 
   [[nodiscard]] QwenTargetScratchBytes allocatedScratchBytes() const noexcept override;
+  [[nodiscard]] std::vector<metal::MetalBuffer> scratchBuffers() const override;
+  void writeScratchConstants() const override;
   [[nodiscard]] std::vector<metal::MetalBuffer> addPrefill(metal::CommandGraph &graph,
                                                            std::span<const QwenTargetPrefillChunk> chunks,
                                                            const kv::PageStorage &kv, SpilledKvReads &spilled,
@@ -64,8 +66,8 @@ public:
                     const ops::StepRows &step) const override;
   // The relative attention's commit of the K/V it stores.
   void addKvPathCommit(metal::CommandGraph &graph, kv::Layout layout, uint32_t regions, uint32_t extentPages,
-                       std::span<const metal::MetalBuffer> pageTables, std::span<const uint32_t> committed,
-                       uint32_t laneRows, const metal::MetalBuffer &paths) const override;
+                       const ops::LaneTable &pageTables, std::span<const uint32_t> committed, uint32_t laneRows,
+                       const metal::MetalBuffer &paths) const override;
 
 private:
   // The shared prefill's layer loop runs the family's

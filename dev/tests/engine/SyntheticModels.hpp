@@ -68,13 +68,14 @@ inline PlannedModel plannedModel(model::DraftAttentionHeads draftHeads = {}) {
 }
 
 // A model under root whose weights load, which nothing but the host
-// refuses: `name` names its descriptor and build, and its draft's attention
-// heads are `draftHeads`.
+// refuses: `name` names its descriptor and build, its draft's attention heads
+// are `draftHeads` and its weights `fill`.
 inline engine::RuntimeResourcesConfig loadableConfig(const char *metallibPath, const std::filesystem::path &root,
                                                      const std::string &name,
-                                                     model::DraftAttentionHeads draftHeads = {}) {
+                                                     model::DraftAttentionHeads draftHeads = {},
+                                                     SyntheticFill fill = SyntheticFill::Zeros) {
   const PlannedModel planned = plannedModel(draftHeads);
-  static_cast<void>(test::writeSyntheticModel(root, planned.target, planned.draft, planned.vision));
+  static_cast<void>(test::writeSyntheticModel(root, planned.target, planned.draft, planned.vision, fill));
   engine::RuntimeResourcesConfig config;
   config.metallibPath = metallibPath;
   config.modelRoot = root;
@@ -116,8 +117,9 @@ inline constexpr uint32_t kMoeLayers = 8;
 // vision tower beside kMoeLayers layers of Qwen3.6-35B-A3B's geometry, each
 // with kMoeExperts routed experts, eight a token. Its experts above their
 // smallest store, a layer's, take more than the arenas of its prefill groups
-// and the first 64K tokens of its KV.
-inline engine::RuntimeResourcesConfig moeConfig(const char *metallibPath, const std::filesystem::path &root) {
+// and the first 64K tokens of its KV. Its weights are `fill`.
+inline engine::RuntimeResourcesConfig moeConfig(const char *metallibPath, const std::filesystem::path &root,
+                                                SyntheticFill fill = SyntheticFill::Zeros) {
   const PlannedModel planned = plannedModel();
   model::Qwen3_6MoeLayout target;
   target.layers = kMoeLayers;
@@ -126,7 +128,7 @@ inline engine::RuntimeResourcesConfig moeConfig(const char *metallibPath, const 
   target.draftVocabulary = planned.target.draftVocabulary;
   target.narrowDraftVocabulary = planned.target.narrowDraftVocabulary;
   target.experts = kMoeExperts;
-  static_cast<void>(test::writeSyntheticModel(root, target, planned.draft, planned.vision));
+  static_cast<void>(test::writeSyntheticModel(root, target, planned.draft, planned.vision, fill));
   engine::RuntimeResourcesConfig config;
   config.metallibPath = metallibPath;
   config.modelRoot = root;

@@ -432,7 +432,7 @@ void requireSameBytes(const MetalBuffer &got, const MetalBuffer &want,
 // second, reproduces the single-pass outputs byte for byte. Decode continues
 // a prefill state on that basis; a reassociated or deferred-decay scan would
 // break it, so the invariant is checked rather than assumed. The split points
-// are not multiples of the sixteen-token scan block.
+// are odd, so they fall inside a scan block.
 void runSplitCase(MetalBackend &backend, const GdnShape &shape,
                   uint32_t tokens, uint32_t split) {
   const std::string label = "vh" + std::to_string(shape.valueHeads) +
@@ -539,8 +539,8 @@ struct RaggedRun final {
 // dispatches once per run between them, chaining the state through its own
 // output, and the gate once, each cached state's codes following the run
 // that ends at it: ragged lanes in one command, each from the shared
-// starting state, caching one to three states at rows off the sixteen-token
-// scan block, with segments of one and two rows, one also at its rows' end.
+// starting state, caching one to three states at rows off the scan block,
+// with segments of one and two rows, one also at its rows' end.
 // Each cached state is the state a prefill split there stores, convolution
 // carry byte for byte and its recurrent state's codes as the CPU makes them
 // of the split's state, and the whole command equals the split; with an fp32
@@ -826,13 +826,13 @@ void run(const std::string &metallib) {
       bufferExtents(backend, shape, float32, GdnStateFormat::Float32);
     bufferExtents(backend, shape, true, GdnStateFormat::BFloat16);
     for (bool float32 : norms)
-      for (uint32_t tokens : {1u, 37u, 1000u, 2048u})
+      for (uint32_t tokens : {1u, 37u, 1001u, 2048u})
         runCase(backend, shape, tokens, float32);
-    runSplitCase(backend, shape, 2048, 1000);
+    runSplitCase(backend, shape, 2048, 1001);
     runSplitCase(backend, shape, 37, 17);
-    for (uint32_t tokens : {1u, 37u, 1000u})
+    for (uint32_t tokens : {1u, 37u, 1001u})
       runTiledCase(backend, shape, tokens);
-    for (uint32_t tokens : {1u, 37u, 1000u})
+    for (uint32_t tokens : {1u, 37u, 1001u})
       runBfloatStateCase(backend, shape, tokens);
     for (GdnStateFormat format : {GdnStateFormat::Float32, GdnStateFormat::BFloat16})
       runCapturedStatesCase(backend, shape, format);

@@ -72,6 +72,9 @@ Engine::Engine(EngineConfig config, Cache &cache, model::Model &model,
     : config_(config), cache_(cache), writeBehind_(cache), model_(model), events_(events),
       scheduler_({.decodeShare = config_.decodeShare,
                   .decodeGapMilliseconds = config_.decodeGapMilliseconds,
+                  .prefillFixedShare = config_.prefillFixedShare,
+                  .longPromptShare = config_.longPromptShare,
+                  .decodeCycleBoundMilliseconds = config_.decodeCycleBoundMilliseconds,
                   .limits = model.commandLimits()},
                  model) {
   if (!config_.maxContext || !config_.vocabularySize) {
@@ -460,6 +463,7 @@ bool Engine::tick(double now) {
     const PlanInputs in{.excluded = excluded,
                         .shapes = shapes,
                         .passes = passCommand_.progress(),
+                        .waiting = waitingStarts_,
                         .landing = landing,
                         .now = now};
     const std::optional<BatchPlan> plan = scheduler_.next(in);
@@ -775,10 +779,9 @@ bool Engine::admitQueued(double now) {
   // a 27B's command times on a 32-core M5 Max. A request waiting for a prefix
   // takes none: it would leave the freed lane to the suspended one, which
   // would resume into it and replay for nothing.
-  const bool lanesFull =
-      std::count_if(requests_.begin(), requests_.end(), [](const auto &entry) {
-        return entry.second.lane.has_value();
-      }) >= model_.commandLimits().lanes;
+  const auto resident = static_cast<size_t>(std::count_if(
+      requests_.begin(), requests_.end(), [](const auto &entry) { return entry.second.lane.has_value(); }));
+  const bool lanesFull = resident >= model_.commandLimits().lanes;
   const auto waitForLane = [&](uint64_t id, Request &active) {
     scheduler_.waitForResources(id);
     deferResourceRetry(active, now, {}, StateFailure::ConcurrencyLimit);
@@ -846,7 +849,9 @@ bool Engine::admitQueued(double now) {
   // The starts the scheduler wants in this pass
   // (Scheduler::prefillAdmissionOrder), in its lead order, each candidate
   // shaped by its placement in the memory as it is now (laneShapes). The
-  // others wait for scheduling, and hold back nothing.
+  // others wait for scheduling, and hold back nothing; those a lane is left
+  // free for once the wanted starts take theirs, or that would take a lower
+  // priority's, are the tick's waiting starts.
   std::vector<uint64_t> wanted;
   if (!candidates.empty()) {
     const std::vector<LaneShape> shapes = laneShapes(candidates);
@@ -858,10 +863,13 @@ bool Engine::admitQueued(double now) {
         candidates, {.shapes = shapes, .passes = passCommand_.progress(), .restoring = restoring});
   }
   bool startWaits = false;
+  waitingStarts_.clear();
   for (const PrefillAdmission &candidate : candidates)
     if (std::ranges::find(wanted, candidate.requestId) == wanted.end()) {
       queue(candidate.requestId);
       startWaits = true;
+      if (resident + wanted.size() < model_.commandLimits().lanes || takesLane(request(candidate.requestId)))
+        waitingStarts_.push_back(candidate);
     }
   // The wanted starts are tried in lead order, each once its backoff is over.
   // One that stands refused or is refused holds back the wanted starts after
@@ -1272,10 +1280,14 @@ void Engine::completeAdmission(Request &active, CacheLookup &lookup,
     scheduler_.resumeFromResources(active.request.id, resumeBoundary, active.replayTokens);
   active.latestCheckpoint = {};
   active.unprovenState.reset();
-  // A start shows whether its conversation renders replies back; a
-  // suspended lane's resume, through its own reply, shows nothing.
-  if (!resuming)
+  // A start shows whether its conversation renders replies back and whether
+  // it keeps its replay point; a suspended lane's resume, through its own
+  // reply, shows nothing.
+  if (!resuming) {
+    const uint32_t head = headBoundary(active), replay = promptReplayBoundary(active);
     active.rendersReplies = lookup.rendersReply;
+    active.keepsReplayPoint = resumeBoundary > head || replay <= head || replay >= head + WriteBehind::kMinimumTokens;
+  }
   if (lookup.state) {
     active.unprovenState = lookup.state->kvBlock();
     active.latestCheckpoint = cache_.checkpointState(lookup.state->kvBlock());
@@ -1290,7 +1302,7 @@ void Engine::completeAdmission(Request &active, CacheLookup &lookup,
           ++counters_.deduplicatedStatePublications;
         active.latestCheckpoint = {};
       }
-      active.replayPoint = cache_.useState(lookup.state->kvBlock());
+      active.replayPoint = cache_.useState(lookup.state->kvBlock(), active.keepsReplayPoint);
     }
   }
   model_.setDraftContextPlan(active.request.id, std::move(draft));
@@ -1616,7 +1628,7 @@ bool Engine::publishStateBoundary(Request &active, Request::StateBoundary object
   // The state is in use before any of the ways below keeps it, so each of
   // them makes room as work in use.
   if (replay)
-    active.replayPoint = cache_.useState(block);
+    active.replayPoint = cache_.useState(block, active.keepsReplayPoint);
   if (cache_.reuseCompositeState(block, checkpoint)) {
     // The captured state goes back to the model's pool.
     ++counters_.deduplicatedStatePublications;
@@ -2568,8 +2580,11 @@ void Engine::sweepTerminal(double now) {
       if (active.waitedForMemory)
         noteMemoryWait(active);
   }
-  if (weights_ && swept && requests_.empty())
-    weights_->idleFrom(now);
+  if (swept && requests_.empty()) {
+    idleSinceMilliseconds_ = now;
+    if (weights_)
+      weights_->idleFrom(now);
+  }
 }
 
 bool Engine::releaseIdleWeights(double now) {
