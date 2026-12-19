@@ -1,6 +1,7 @@
 #include "ModelDescriptor.hpp"
 #include "GgufImage.hpp"
 #include "GgufTarget.hpp"
+#include "Qwen3_8Loop.hpp"
 #include "SafetensorsImage.hpp"
 #include "SafetensorsTarget.hpp"
 #include "VisionLoader.hpp"
@@ -1454,6 +1455,10 @@ bool ModelDescriptor::valid() const noexcept {
   // A loop adapter's folder exactly with a looped target (withLoopAdapter).
   const auto *qwen4 = std::get_if<Qwen4ExpLayout>(&target);
   if (loopAdapter.has_value() != (qwen4 && qwen4->looped())) return false;
+  // A LoopRes adapter's folder only with a looped dense target (a GGUF's own
+  // loop has none).
+  const auto *dense = std::get_if<Qwen3_8Layout>(&target);
+  if (loopResAdapter && !(dense && dense->loopRes.enabled())) return false;
   if (name.empty() || targetSource == TargetSource{} || visionSource == VisionSource{} ||
       !capabilities.vocabularySize ||
       !capabilities.maximumContextTokens ||
@@ -1556,6 +1561,81 @@ ModelDescriptor withLoopAdapter(ModelDescriptor model, const std::filesystem::pa
     if (!model.valid()) throw std::invalid_argument("the looped model is invalid");
     return model;
   }
+}
+
+ModelDescriptor withLoopResAdapter(ModelDescriptor model, const std::filesystem::path &adapter) {
+  @autoreleasepool {
+    const auto *target = std::get_if<Qwen3_8Layout>(&model.target);
+    if (!target || target->loopRes.enabled())
+      throw std::invalid_argument("a LoopRes adapter runs on a Qwen3.8-27B target without a loop of its own");
+    std::string manifestDigest;
+    NSDictionary *manifest = readObject(adapter / kLoopResManifest, "loopres adapter manifest", &manifestDigest);
+    const std::string weightsDigest = fileDigest(adapter / kLoopResWeights, "loopres adapter weights");
+    // The loop the router serves, as the manifest names it: its span and
+    // passes in superblocks of the family's attention period, and the
+    // router's shape. The prelude's output in the bank, the exit route before
+    // the coda and no LoRA are the values this release runs; the exit routes
+    // at the last pass alone only when the loop runs twice, so this release
+    // serves two passes.
+    const std::string_view where = "loopres adapter";
+    requireEqual(requireString(manifest, @"mixer_type", "loopres adapter mixer_type"), "loopres", "adapter",
+                 "loopres adapter mixer_type");
+    LoopResConfig config;
+    config.loopStart = requireWhole(manifest[@"loop_start"], "loopres adapter loop_start");
+    config.loopEnd = requireWhole(manifest[@"loop_end"], "loopres adapter loop_end");
+    config.numLoops = requireWhole(manifest[@"num_loops"], "loopres adapter num_loops");
+    if (config.numLoops != 2)
+      throw std::invalid_argument("the loopres adapter's num_loops must be 2: the exit router runs at the last pass alone");
+    config.maxLoops = requireWhole(stated(manifest, @"max_loops") ?: @(2 * config.numLoops - 1),
+                                   "loopres adapter max_loops");
+    if (config.maxLoops < config.numLoops)
+      throw std::invalid_argument("the loopres adapter's max_loops is under its num_loops");
+    const uint32_t period = target->fullAttentionPeriod;
+    if (!config.loopStart || config.loopEnd <= config.loopStart || config.loopEnd > Qwen3_8Layout::kPhysicalLayers ||
+        !period || config.loopStart % period || (config.loopEnd - config.loopStart) % period)
+      throw std::invalid_argument("the loopres adapter's loop does not fit " + std::string(target->family) +
+                                  ": whole periods of its attention layers after a prelude");
+    requireNumbers(manifest, "adapter", where,
+                   {{"lora_rank", 0}, {"gate_lora_rank", 0}, {"coda_lora_rank", 0}});
+    config.queryRank = requireWhole(manifest[@"loopres_query_rank"], "loopres adapter loopres_query_rank");
+    if (!config.queryRank || config.queryRank > 128)
+      throw std::invalid_argument("the loopres adapter's loopres_query_rank must be 1 to 128, not " +
+                                  std::to_string(config.queryRank));
+    config.numHeads = requireWhole(manifest[@"loopres_num_heads"], "loopres adapter loopres_num_heads");
+    if (!config.numHeads || target->hiddenSize % config.numHeads)
+      throw std::invalid_argument("the loopres adapter's loopres_num_heads does not divide the hidden size " +
+                                  std::to_string(target->hiddenSize));
+    requireEqual(requireString(manifest, @"loopres_granularity", "loopres adapter granularity"), "superblock",
+                 "adapter", "loopres adapter granularity");
+    requireBooleans(manifest, where,
+                    {{"loopres_include_prelude", true}, {"loopres_exit_attn", true}, {"per_pass_lora", false}});
+    config.window = requireWhole(stated(manifest, @"loopres_window") ?: @2, "loopres adapter loopres_window");
+    if (config.window >= config.maxLoops)
+      throw std::invalid_argument("the loopres adapter's loopres_window must be under its max_loops " +
+                                  std::to_string(config.maxLoops) + ", not " + std::to_string(config.window));
+    if (const id policy = stated(manifest, @"state_policy");
+        policy && requireString(manifest, @"state_policy", "loopres adapter state_policy") != "A_FULL")
+      throw std::invalid_argument("the loopres adapter's state_policy must be A_FULL");
+    if (const id kvPolicy = stated(manifest, @"kv_policy");
+        kvPolicy && requireString(manifest, @"kv_policy", "loopres adapter kv_policy") != "a_full")
+      throw std::invalid_argument("the loopres adapter's kv_policy must be a_full");
+    const Qwen3_8Layout looped(config);
+    // The draft reads each layer's last application.
+    for (uint32_t index = 0; index < model.draft.targetLayerCount; ++index)
+      model.draft.targetLayers[index] = looped.applicationOfWeightLayer(model.draft.targetLayers[index]);
+    model.target = looped;
+    model.targetKvLayout = looped.kvLayout();
+    model.stateLayout.target = looped.gdnStateLayout();
+    model.sourceIdentity = weightDigest(model.sourceIdentity + "\n" + manifestDigest + "\n" + weightsDigest);
+    model.loopResAdapter = adapter;
+    if (!model.valid()) throw std::invalid_argument("the looped model is invalid");
+    return model;
+  }
+}
+
+ModelDescriptor withLoopAdapterFolder(ModelDescriptor model, const std::filesystem::path &adapter) {
+  return std::filesystem::exists(adapter / kLoopAdapterManifest) ? withLoopAdapter(std::move(model), adapter)
+                                                                 : withLoopResAdapter(std::move(model), adapter);
 }
 
 std::vector<FamilyFacts> familyFacts() {

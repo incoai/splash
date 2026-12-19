@@ -5,6 +5,7 @@
 #include "model/GgufPreparation.hpp"
 #include "model/GgufTarget.hpp"
 #include "model/LoraAdapter.hpp"
+#include "model/Qwen3_8Loop.hpp"
 #include "model/ModelFactory.hpp"
 #include "model/SafetensorsTarget.hpp"
 #include "model/SparseRowStore.hpp"
@@ -107,6 +108,8 @@ StreamableWeights streamableWeights(const std::filesystem::path &root, const Mod
   result.loadedBytes += draftImageBytes(root / "draft", descriptor.draft);
   if (descriptor.loopAdapter)
     result.loadedBytes += qwen4LoopImageBytes(*descriptor.loopAdapter, std::get<Qwen4ExpLayout>(descriptor.target));
+  if (descriptor.loopResAdapter)
+    result.loadedBytes += qwen3_8LoopImageBytes(*descriptor.loopResAdapter, std::get<Qwen3_8Layout>(descriptor.target));
   if (descriptor.lora)
     result.loadedBytes += loraAdapterBytes(
         root / "lora", *descriptor.lora,

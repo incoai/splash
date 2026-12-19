@@ -12,6 +12,7 @@
 #include "model/GgufPreparation.hpp"
 #include "model/ModelFactory.hpp"
 #include "model/ModelSizing.hpp"
+#include "model/Qwen3_8Loop.hpp"
 #include "model/SafetensorsImage.hpp"
 #include "model/SafetensorsTarget.hpp"
 #include "model/WeightImages.hpp"
@@ -2027,6 +2028,119 @@ void testSyntheticLoopAdapter(MetalBackend &backend, const std::filesystem::path
             "a loop adapter of rank 12 loaded");
 }
 
+// A looped Qwen3.8 target's routing weights from a LoopRes adapter's folder
+// (Qwen3_8LoopFiles), where a GGUF's tables hold them otherwise: a prelude of
+// four layers and a loop of four run twice (12 applications of 8 weight
+// layers, two sites over one superblock, 8-rank queries over 8 heads, keys for
+// two passes). The folder's tensors load in the order and the F32 layout the
+// GGUF's tables hold -- the Gemma norms as 1 + w, every site's A_q then every
+// site's B_q -- and every application after the first pass binds the target's
+// own layer. A tensor the router would not read whole, or a tensor it does not
+// run, is refused naming it.
+void testLoopResAdapterFolder(MetalBackend &backend, const std::filesystem::path &root) {
+    Qwen3_8Layout base = syntheticTarget();
+    base.layers = 8;
+    Qwen3_8Layout looped = base;
+    looped.loopRes = splash::model::LoopResConfig{.numLoops = 2, .maxLoops = 2, .loopStart = 4, .loopEnd = 8,
+                                                  .window = 1, .queryRank = 8, .numHeads = 8};
+    looped.layers = base.layers + looped.loopRes.extraLayers();
+    const uint32_t hidden = base.hiddenSize;
+    const auto bf16 = [](const std::vector<float> &values) {
+        std::vector<uint8_t> bytes;
+        for (const float value : values) {
+            const uint32_t bits = std::bit_cast<uint32_t>(value);
+            bytes.push_back(static_cast<uint8_t>(bits >> 16));
+            bytes.push_back(static_cast<uint8_t>(bits >> 24));
+        }
+        return bytes;
+    };
+    // Values bf16 holds exactly, each tensor's own pattern.
+    const auto pattern = [](uint64_t count, uint32_t seed) {
+        std::vector<float> values(count);
+        for (uint64_t index = 0; index < count; ++index) values[index] = float((index * 7 + seed) % 17) * 0.125f;
+        return values;
+    };
+    struct Tensor final {
+        std::string name;
+        std::vector<uint64_t> shape;
+        std::vector<float> values;
+    };
+    std::vector<Tensor> tensors{{"loopres.norm_key.weight", {hidden}, pattern(hidden, 1)},
+                                {"loopres.norm_query.weight", {hidden}, pattern(hidden, 2)},
+                                {"loopres.A_q.0", {8, hidden}, pattern(8 * hidden, 3)},
+                                {"loopres.A_q.1", {8, hidden}, pattern(8 * hidden, 4)},
+                                {"loopres.B_q.0", {hidden, 8}, pattern(8 * hidden, 5)},
+                                {"loopres.B_q.1", {hidden, 8}, pattern(8 * hidden, 6)},
+                                {"loopres.k_loop", {3, hidden}, pattern(3 * hidden, 7)},
+                                {"loopres.rel_bias", {2, 8, 3}, pattern(2 * 8 * 3, 8)},
+                                {"loopres.w_pseudo", {1, 2, hidden}, pattern(2 * hidden, 9)}};
+    const std::filesystem::path target = root / "target", folder = root / "adapter";
+    const auto writeAdapter = [&](const std::vector<Tensor> &held) {
+        std::vector<SyntheticTensor> written;
+        for (const Tensor &tensor : held) written.push_back({tensor.name, "BF16", tensor.shape, bf16(tensor.values)});
+        splash::test::writeSyntheticShard(folder / "adapter.safetensors", written);
+    };
+    splash::test::writeSyntheticShard(
+        target / "model.safetensors",
+        splash::test::mlxTargetTensors(base, [](const std::string &) { return std::pair{4u, 64u}; }));
+    const auto load = [&] {
+        splash::model::WeightImages images(backend, "sources");
+        splash::model::SafetensorsTargetLoader loader(backend, images, target,
+                                                      splash::model::safetensorsTargetPlan(looped));
+        splash::model::Qwen3_8LoopFiles adapter(backend, images, folder, looped);
+        return splash::model::loadQwen3_8Weights(backend, looped, std::ref(loader), &adapter);
+    };
+    writeAdapter(tensors);
+    const Qwen3_8Weights weights = load();
+    require(weights.layers.size() == looped.layers && weights.loopRes && weights.loopRes->config == looped.loopRes,
+            "a looped target did not load its applications and routing weights");
+    // Every application runs the weights of its physical layer.
+    bool bound = true;
+    for (uint32_t application = 0; application < looped.layers; ++application)
+        bound = bound && weights.layers[application].inputNorm.buffer.contents() ==
+                             weights.layers[looped.weightLayer(application)].inputNorm.buffer.contents();
+    require(bound && looped.weightLayer(8) == 4 && looped.weightLayer(11) == 7,
+            "a looped target's applications did not bind its physical layers");
+    const auto floats = [](const splash::metal::MetalBuffer &buffer, uint64_t count) {
+        const float *data = static_cast<const float *>(buffer.contents());
+        return std::vector<float>(data, data + count);
+    };
+    const auto expectNorm = [&](const std::string &name) {
+        std::vector<float> expected = tensors[name == "loopres.norm_key.weight" ? 0 : 1].values;
+        for (float &value : expected) value += 1.0f;
+        return expected;
+    };
+    const splash::model::LoopResWeights &routing = *weights.loopRes;
+    require(routing.normKey.float32 && routing.normQuery.float32 &&
+                floats(routing.normKey.buffer, hidden) == expectNorm("loopres.norm_key.weight") &&
+                floats(routing.normQuery.buffer, hidden) == expectNorm("loopres.norm_query.weight"),
+            "a LoopRes adapter's Gemma norms did not load as 1 + w");
+    std::vector<float> aQ = tensors[2].values, bQ = tensors[4].values;
+    aQ.insert(aQ.end(), tensors[3].values.begin(), tensors[3].values.end());
+    bQ.insert(bQ.end(), tensors[5].values.begin(), tensors[5].values.end());
+    require(floats(routing.aQ, aQ.size()) == aQ && floats(routing.bQ, bQ.size()) == bQ &&
+                floats(routing.kLoop, tensors[6].values.size()) == tensors[6].values &&
+                floats(routing.relBias, tensors[7].values.size()) == tensors[7].values &&
+                floats(routing.wPseudo, tensors[8].values.size()) == tensors[8].values,
+            "a LoopRes adapter's router tensors did not load whole, in the layout the kernel reads");
+    // The loaded bytes the memory plan counts before anything loads.
+    require(splash::model::qwen3_8LoopImageBytes(folder, looped) > 0,
+            "a LoopRes adapter's image bytes were not planned");
+    // A tensor missing, of another shape, or one the router does not run.
+    std::vector<Tensor> missing = tensors;
+    missing.erase(missing.begin() + 3);
+    writeAdapter(missing);
+    rejects([&] { (void)load(); }, "loopres.A_q.1", "a LoopRes adapter without a site's A_q loaded");
+    std::vector<Tensor> narrow = tensors;
+    narrow[6] = {"loopres.k_loop", {2, hidden}, pattern(2 * hidden, 7)};
+    writeAdapter(narrow);
+    rejects([&] { (void)load(); }, "does not match: loopres.k_loop", "a LoopRes adapter with too few k_loop rows loaded");
+    std::vector<Tensor> extra = tensors;
+    extra.push_back({"loopres.unused", {hidden}, pattern(hidden, 10)});
+    writeAdapter(extra);
+    rejects([&] { (void)load(); }, "does not run: loopres.unused", "a LoopRes adapter with an unread tensor loaded");
+}
+
 // The same tensors as mlx-community's and unsloth's Qwen4-35B-A3B MLX
 // conversions lay them out: mlx-lm's names (model.*, lm_head); each
 // injecting mix's injection rows after its down projection's in
@@ -2217,6 +2331,7 @@ int main(int argc, const char *argv[]) {
         testSyntheticFlashNextSixteenBit(production, temporary.path() / "flash-next-16-bit");
         testSyntheticQwen4MlxCommunity(production, temporary.path() / "qwen4-mlx-community");
         testSyntheticLoopAdapter(production, temporary.path() / "loop-adapter");
+        testLoopResAdapterFolder(production, temporary.path() / "loopres-adapter-folder");
         for (const auto checkpoint : {splash::test::FloatCheckpoint::ModelOptimizer,
                                       splash::test::FloatCheckpoint::CompressedTensors}) {
             const std::string at = checkpoint == splash::test::FloatCheckpoint::ModelOptimizer ? "model-optimizer"
