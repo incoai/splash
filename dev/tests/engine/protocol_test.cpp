@@ -840,6 +840,27 @@ void testPromptAndImageSpanRejections() {
   expectRequestIssue(test, wholeHead, IssueCode::InvalidCount);
 
   const RequestFrame image = exampleImageRequest();
+
+  // A 32-token restore covers four placeholders at offset 28 only
+  // for a contiguous grid. Pixtral still needs pixels for its last row.
+  RequestFrame rows = image;
+  rows.promptTokens.resize(34, 7);
+  rows.imageSpans = {ImageSpan{28, 4, 4, 4, 1, 2}};
+  ProtocolLimits pixtral = kLimits;
+  pixtral.imageRowSeparators = true;
+  const auto wire = peer::serialize(rows);
+  const auto plain = decodeClient(wire, kLimits);
+  const auto marked = decodeClient(wire, pixtral);
+  CHECK(test, plain && std::get<RequestFrame>(*plain.value).imageSpans[0].end() == 32);
+  CHECK(test, marked && std::get<RequestFrame>(*marked.value).imageSpans[0].end() == 34);
+  rows.promptTokens.pop_back();
+  expectRequestIssue(test, rows, IssueCode::InvalidCount, pixtral);
+  rows.promptTokens.resize(36, 7);
+  rows.imageSpans.push_back(exampleSpan(33, 3, 4));
+  expectRequestIssue(test, rows, IssueCode::InvalidCount, pixtral);
+  rows.imageSpans.back().offset = 34;
+  CHECK(test, decodeClient(peer::serialize(rows), pixtral));
+
   auto withSpan = [&](auto change) {
     RequestFrame result = image;
     change(result.imageSpans[0]);

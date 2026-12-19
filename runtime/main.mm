@@ -393,6 +393,7 @@ int serveResident(engine::RuntimeBootstrapConfig config, engine::FdTransport &tr
   connectToGovernor(core, governor);
   protocol::ProtocolLimits limits;
   limits.imagePatchPixels = core.imagePatchPixels;
+  limits.imageRowSeparators = ResidentModel::imageRowSeparators;
   limits.maxPromptTokens = limits.maxLogicalOutputTokens = context;
   NativeRuntime loop(config.nativeLoop, cache, *target, transport.outputSink(), limits);
   MemoryControl control(governor, backend, loop);

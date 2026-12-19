@@ -2220,15 +2220,16 @@ void NemoChonk::prepareImages(const ModelRequest &request, uint32_t laneIndex) {
   for (const auto &image : request.images) {
     const auto bytes = image.pixelBytes(imagePatchPixels);
     const auto width = image.gridWidth / 2, height = image.gridHeight / 2;
-    if (image.offset + image.tokens + height <= request.restoredTokens) {
+    if (image.rowSeparators != imageRowSeparators || image.end() > request.prompt.size())
+      throw std::invalid_argument("invalid Pixtral image span");
+    if (image.end() <= request.restoredTokens) {
       if (!image.pixelsOmitted) {
         if (pixels.size() < bytes) throw std::invalid_argument("invalid Pixtral image span");
         pixels = pixels.subspan(bytes);
       }
       continue;
     }
-    if (!model.encoder || image.pixelsOmitted || pixels.size() < bytes ||
-        uint64_t{image.offset} + image.tokens + height > request.prompt.size())
+    if (!model.encoder || image.pixelsOmitted || pixels.size() < bytes)
       throw std::invalid_argument("invalid Pixtral image span");
     const auto input = shared(backend, bytes, "Pixtral image");
     std::memcpy(input.contents(), pixels.data(), bytes);

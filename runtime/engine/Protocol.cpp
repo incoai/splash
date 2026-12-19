@@ -928,6 +928,7 @@ ProtocolResult<ClientMessage> decodeRequest(std::vector<uint8_t> &&payload,
     }
     // Its pixels come as the engine asks for them (ImagePixelsFrame).
     span.pixelsOmitted = true;
+    span.rowSeparators = limits.imageRowSeparators;
   }
   const uint64_t wordBytes =
       (uint64_t{scoreCount} + thinkingEndCount + thinkingStartCount) *

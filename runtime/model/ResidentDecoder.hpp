@@ -16,6 +16,7 @@ public:
   static constexpr std::string_view family = NemoChonk::family;
   static constexpr uint32_t maximumContext = NemoChonk::maximumContext;
   static constexpr uint32_t vocabulary = NemoChonk::vocabulary;
+  static constexpr bool imageRowSeparators = NemoChonk::imageRowSeparators;
   static constexpr uint32_t imagePatchPixels = NemoChonk::imagePatchPixels;
   using ExpertStreaming = NemoExpertStreaming;
   static bool trunkIsQ8(const std::filesystem::path &directory) { return NemoChonk::trunkIsQ8(directory); }

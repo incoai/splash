@@ -67,6 +67,7 @@ public:
   static constexpr uint32_t firstTextToken = 1000;
   static constexpr uint32_t compactDraftRows = vocabulary / 2;
   static constexpr uint32_t maxExternalProposals = 7;
+  static constexpr bool imageRowSeparators = true;
   static constexpr uint32_t imagePatchPixels = 14;
   static constexpr uint32_t expertLayers = 29;
   static bool isResidentRoot(const std::filesystem::path &root);
