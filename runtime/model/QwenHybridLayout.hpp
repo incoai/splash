@@ -124,8 +124,23 @@ struct QwenTargetDimensions {
   // logits leave the padding out, and the softcap applies to each
   // candidate's score after its selector's edge, where DFlash2 trains a
   // draft of a softcapped head to take it (dflash_config
-  // selector_softcap_mode after_correction).
+  // selector_softcap_mode after_correction), or before it
+  // (draftSoftcapBeforeEdges).
   float logitSoftcap = 0.0F;
+  // The factor its head's logits take before the softcap (Muse Glimmer's
+  // output_multiplier, llama.cpp's f_logit_scale), 1 for none.
+  float logitMultiplier = 1.0F;
+  // Where its DFlash2 drafts take the softcap: after each candidate's
+  // selector edge (false: selector_softcap_mode after_correction), or on the
+  // unary scores before the edges are added (true: llama.cpp's DFlash2 when
+  // its GGUF states no selector_softcap_after_correction, as Muse Glimmer's
+  // drafter states no selector_softcap_mode). The multiplier always applies
+  // to the unary scores first, as llama.cpp's build_logits does.
+  bool draftSoftcapBeforeEdges = false;
+  // The epsilon of its RMS norms (the GGUF's
+  // attention.layer_norm_rms_epsilon), which its backend's kernels take
+  // (MetalBackend::useRmsEpsilon): SPLASH_RMS_EPSILON but for Muse Glimmer's 1e-5.
+  double rmsEpsilon = SPLASH_RMS_EPSILON;
   uint32_t vocabularyTokens = 0;
   // How its DFlash2 drafts read it, as their producer captured it. At each
   // target layer id they read (DFlashDraftLayout::targetLayers), the rows
@@ -200,6 +215,10 @@ struct QwenTargetDimensions {
   // BF16, every family's, and a format its attention was trained with
   // (Qwen4-35B-A3B's NVFP4). Any other start stops (kvFormatRefusal).
   kv::Formats kvFormats = kv::kElementFormats;
+  // Whether the token table's rows take an unweighted RMS norm (the
+  // kernels' epsilon, rmsEpsilon) as the first layer reads them: Muse
+  // Glimmer's (llama.cpp's input embedding norm).
+  bool embeddingNorm = false;
 
   [[nodiscard]] constexpr bool
   isFullAttentionLayer(uint32_t layer) const noexcept {
@@ -215,10 +234,10 @@ struct QwenTargetDimensions {
   [[nodiscard]] constexpr uint32_t tokens() const noexcept {
     return vocabularyTokens ? vocabularyTokens : vocabularySize;
   }
-  [[nodiscard]] constexpr ops::LogitFinishValues logitFinish() const noexcept { return {logitSoftcap, tokens()}; }
+  [[nodiscard]] constexpr ops::LogitFinishValues logitFinish() const noexcept { return {logitSoftcap, tokens(), logitMultiplier}; }
   // Whether its head's finish changes its logits (a softcap, or padding).
   [[nodiscard]] constexpr bool finishesLogits() const noexcept {
-    return logitSoftcap != 0.0F || tokens() != vocabularySize;
+    return logitSoftcap != 0.0F || logitMultiplier != 1.0F || tokens() != vocabularySize;
   }
   // The target layer ids its drafts may read: its layers, and its head's
   // with draftReadsLayerInputs; with draftReadsNextMix all but its last,

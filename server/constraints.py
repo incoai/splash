@@ -176,7 +176,9 @@ def validate_tokenizer(tokenizer, chat_format):
     vocabulary = tokenizer.get_vocab()
     expected = {
         chat_format.think_close: (chat_format.think_end_id,),
-        chat_format.call_syntax.call_tag: (chat_format.call_open_id,),
+        (chat_format.call_header or chat_format.call_syntax.call_tag): (
+            chat_format.call_open_id,
+        ),
     }
     if chat_format.think_start_ids:
         expected[chat_format.think_open] = chat_format.think_start_ids

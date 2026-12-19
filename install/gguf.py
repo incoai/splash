@@ -220,6 +220,10 @@ TOKENIZER_PROFILES = {
     "qwen4": ((QWEN35_PATTERN,), False, True),
     "flint": (FLINT_PATTERNS, False, False),
     "inkling2": ((INKLING2_PATTERN,), False, True),
+    # Muse Glimmer's (tokenizer.ggml.pre llama4): its tokenizer.json states
+    # Inkling 2's pattern byte for byte, no normalizer and ignore_merges
+    # (meta-models/Muse-Glimmer-1.5-30B).
+    "llama4": ((INKLING2_PATTERN,), False, True),
 }
 # The GGUF token types (llama_token_type) a byte-level BPE vocabulary uses:
 # control tokens are special added tokens, user-defined ones added tokens
@@ -292,6 +296,17 @@ def tokenizer_files(metadata):
         pairs.append(tuple(parts))
     for key in ("tokenizer.ggml.add_bos_token", "tokenizer.ggml.add_eos_token"):
         if metadata.values.get(key, False) is not False:
+            # Muse Glimmer's GGUF asks for a BOS (its tokenizer.json's
+            # post-processor adds <|begin_of_text|>) while its chat template
+            # renders {{- bos_token -}} itself: the chat path already holds
+            # the one BOS, which an automatic one would double.
+            template = metadata.values.get("tokenizer.chat_template")
+            if (
+                key.endswith("add_bos_token")
+                and isinstance(template, str)
+                and "bos_token" in template
+            ):
+                continue
             raise ModelError("GGUF automatic BOS/EOS insertion is unsupported: " + key)
     try:
         backend = Tokenizer(
@@ -444,6 +459,13 @@ def layer_pattern(metadata, arch, name):
     """A boolean per loaded layer, the header's array `name`."""
     key = f"{arch}.{name}"
     values = metadata.values.get(key)
+    # A sliding_window_pattern some converters (Unsloth's UD GGUFs) state as
+    # llama.cpp's period n: layer i slides when i % n < n - 1.
+    if name.endswith("sliding_window_pattern") and type(values) is int and values > 0:
+        values = [
+            layer % values < values - 1
+            for layer in range(loaded_layers(metadata, arch))
+        ]
     if (
         type(values) is not list
         or len(values) != loaded_layers(metadata, arch)
@@ -567,6 +589,40 @@ def flint_text_config(metadata, arch):
         "no_rope_layer_indices": [
             layer for layer, rotates in enumerate(rotated) if not rotates
         ],
+        "eos_token_id": stops,
+    }
+
+
+def glimmer_text_config(metadata, arch):
+    """What Muse Glimmer's text_config states beyond the sizes every
+    architecture's does, by its release's keys, from its header: its dense
+    FFN width, window and layer types (every fourth layer from 3 attends
+    every key, without RoPE: llama.cpp rotates the sliding layers alone), its
+    logits' multiplier (output_multiplier: logit_scale) and softcap, its RMS
+    epsilon and the tokens that end a turn (EOS, then <|eot|>). Its norms'
+    `weight + 1` and its qk_scale_factor are in the GGUF's weights (the
+    converter folds both), so the config states neither; the engine's
+    model check holds each value to the family's."""
+    sliding = layer_pattern(metadata, arch, "attention.sliding_window_pattern")
+    if all(sliding):
+        raise ModelError("GGUF metadata names no full-attention layer")
+    stops = [metadata.require("tokenizer.ggml.eos_token_id", int)]
+    eot = metadata.values.get("tokenizer.ggml.eot_token_id")
+    if type(eot) is int and eot not in stops:
+        stops.append(eot)
+    return {
+        "intermediate_size": metadata.positive(arch + ".feed_forward_length"),
+        "sliding_window": metadata.positive(arch + ".attention.sliding_window"),
+        "layer_types": [
+            "sliding_attention" if slides else "full_attention" for slides in sliding
+        ],
+        "no_rope_layer_indices": [
+            layer for layer, slides in enumerate(sliding) if not slides
+        ],
+        "output_multiplier": real(metadata, arch + ".logit_scale"),
+        "final_logit_softcapping": real(metadata, arch + ".final_logit_softcapping"),
+        "rms_norm_eps": real(metadata, arch + ".attention.layer_norm_rms_epsilon"),
+        "tie_word_embeddings": False,
         "eos_token_id": stops,
     }
 
@@ -841,5 +897,9 @@ ARCHITECTURES = {
     ),
     "inkling2": Architecture(
         "inkling2_loop_text", moe=True, text_config=inkling2_text_config
+    ),
+    # Muse-Glimmer-1.5-30B (meta-models; GGUF architecture muse-glimmer): dense.
+    "muse-glimmer": Architecture(
+        "muse_glimmer_text", moe=False, text_config=glimmer_text_config
     ),
 }

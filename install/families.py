@@ -26,7 +26,7 @@ if __name__ == "__main__" and not __package__:
     __package__ = "install"
 
 from server import serve_options
-from server.chat_format import FLINT, INKLING2, QWEN, ChatFormat
+from server.chat_format import FLINT, GLIMMER, INKLING2, QWEN, ChatFormat
 from server.images import INKLING_IMAGES, QWEN_IMAGES, ImageFormat
 
 from . import models
@@ -109,6 +109,8 @@ QWEN4_TOKENIZER = TokenizerRelease(
         ),
     ),
 )
+# Muse Glimmer 1.5's generation_config (meta-models/Muse-Glimmer-1.5-30B).
+GLIMMER_SAMPLING = SamplingDefaults(temperature=1.0, top_p=0.95, top_k=64)
 
 
 @dataclass(frozen=True)
@@ -204,6 +206,16 @@ FAMILIES = (
         image_format=INKLING_IMAGES,
         projectors=("BF16", "F32", "F16", "Q8_0"),
         text_fallback=True,
+    ),
+    # Muse-Glimmer-1.5-30B (runtime/model/Glimmer.hpp), from its GGUF, text
+    # only (its vision_config and mmproj are ignored); its draft is Meta's
+    # released DFlash2 assistant (meta-models/Muse-Glimmer-1.5-30B-assistant).
+    ModelFamily(
+        "Muse-Glimmer-30B",
+        "meta-models/Muse-Glimmer-1.5-30B-assistant",
+        GLIMMER,
+        GLIMMER_SAMPLING,
+        vision=False,
     ),
 )
 

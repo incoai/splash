@@ -4,6 +4,7 @@
 #include "metal/abi/QuantFormat.h"
 #include "model/GgufImageLayout.hpp"
 #include "model/SafetensorsCheckpoint.hpp"
+#include "model/Glimmer.hpp"
 #include "model/StateLayout.hpp"
 #include "model/WeightLayout.hpp"
 
@@ -255,6 +256,31 @@ public:
       part.window = window;
       repack.sources.push_back(std::move(part));
     }
+    image_.repack(std::move(repack));
+  }
+
+  // Two quantized tensors [heads * headRows, K] of one type as one image of
+  // 2 * heads * headRows rows: head h's rows of the first, then head h's rows
+  // of the second, the first's in `firstOrder`. Qwen's gated query projection
+  // holds [q_h | gate_h] per head, which Muse Glimmer's GGUF stores as two
+  // tensors (attn_q, its rows in interleaved RoPE order, and attn_gate).
+  void zippedHeads(const std::string &first, const std::string &second, uint32_t heads, uint32_t headRows,
+                   uint64_t columns, RowOrder firstOrder = {}) {
+    const GgufTensor *a = find(first, quantizedType), *b = find(second, quantizedType);
+    if (!a || !b) return;
+    const uint64_t rows = uint64_t{heads} * headRows;
+    for (const GgufTensor *t : {a, b})
+      if (t->rows() != rows || t->columns() != columns) throw GgufError("unexpected shape for " + t->name);
+    if (a->type != b->type) throw GgufError(first + " and " + second + " must share a type to be zipped");
+    const TensorRows firstRows = planeRows(*a, rows, columns, firstOrder), secondRows = planeRows(*b, rows, columns);
+    Repack repack = image_.planes(gguf_format_of(firstRows.type), 2 * rows, columns, first);
+    for (uint32_t head = 0; head < heads; ++head)
+      for (const TensorRows *whole : {&firstRows, &secondRows}) {
+        TensorRows part = *whole;
+        part.first = whole->first + uint64_t{head} * headRows;
+        part.rows = headRows;
+        repack.sources.push_back(std::move(part));
+      }
     image_.repack(std::move(repack));
   }
 
@@ -869,6 +895,60 @@ struct FlintGguf final {
                      std::vector<Image> &) {}
 };
 
+// Muse Glimmer's GGUFs (muse-glimmer, model/Glimmer.hpp): every layer attends,
+// those sliding_window_pattern names over its window and rotated (llama.cpp
+// rotates the sliding layers alone), the others every key without RoPE; its
+// query projection and output gate as two tensors (attn_q, attn_gate), zipped
+// per head into the gated query projection Qwen's attention reads, and its q
+// and k rows in llama.cpp's interleaved RoPE order (RowOrder::ropeHeadRows);
+// Gemma's sandwich norms (post_attention_norm, post_ffw_norm) around the
+// attention and a dense SwiGLU; and an untied head whose logits logit_scale
+// multiplies before final_logit_softcapping.
+struct GlimmerGguf final {
+  static constexpr std::string_view architecture = GlimmerLayout::ggufArchitecture;
+
+  template <class Expect, class ExpectFloat, class ExpectArray>
+  static void metadata(const Expect &expect, const ExpectFloat &expectFloat, const ExpectArray &expectArray,
+                       const QwenTargetDimensions &g) {
+    expect("context_length", g.nativeContextTokens);
+    expect("attention.head_count", g.attentionQueryHeads);
+    expect("attention.head_count_kv", g.attentionKvHeads);
+    expect("attention.key_length", g.attentionHeadDimension);
+    expect("attention.value_length", g.attentionHeadDimension);
+    expectFloat("rope.freq_base", g.rotaryTheta);
+    expect("attention.sliding_window", g.slidingWindow);
+    expect("feed_forward_length", g.intermediateSize);
+    expectFloat("final_logit_softcapping", g.logitSoftcap);
+    expectFloat("logit_scale", GlimmerLayout::kLogitMultiplier);
+    expectArray("attention.sliding_window_pattern", [&g](std::span<const double> values) {
+      bool matches = values.size() == g.layers;
+      for (uint32_t layer = 0; matches && layer < g.layers; ++layer)
+        matches = values[layer] == double(layer < 64 && (g.slidingLayers >> layer & 1));
+      return matches;
+    });
+  }
+
+  static void layer(Builder &b, const QwenTargetDimensions &g, uint32_t index) {
+    const std::string p = prefix(index);
+    const uint64_t hidden = g.hiddenSize;
+    const uint32_t head = g.attentionHeadDimension;
+    const RowOrder rope{.ropeHeadRows = head};
+    b.floatNorm(p + "attn_norm.weight", hidden);
+    b.zippedHeads(p + "attn_q.weight", p + "attn_gate.weight", g.attentionQueryHeads, head, hidden, rope);
+    b.quantized(p + "attn_k.weight", uint64_t{g.attentionKvHeads} * head, hidden, rope);
+    b.quantized(p + "attn_v.weight", uint64_t{g.attentionKvHeads} * head, hidden);
+    b.floatNorm(p + "attn_q_norm.weight", head);
+    b.floatNorm(p + "attn_k_norm.weight", head);
+    b.quantized(p + "attn_output.weight", hidden, g.attentionWidth);
+    b.floatNorm(p + "post_attention_norm.weight", hidden);
+    b.floatNorm(p + "ffn_norm.weight", hidden);
+    ffnImage(b, g, p, index);
+    b.floatNorm(p + "post_ffw_norm.weight", hidden);
+  }
+  static void head(Builder &b, const QwenTargetDimensions &g) { b.floatNorm("output_norm.weight", g.hiddenSize); }
+  static void tables(const GgufFile &, const QwenTargetDimensions &, PlanOptions, Problems &,
+                     std::vector<Image> &) {}
+};
 // Calls `use` with what the GGUFs of `architecture` hold: the Qwen4
 // architecture's (Qwen4ExpGguf), Flint's (FlintGguf) or the Qwen3.5 hybrid's
 // (HybridGguf). Another architecture is refused, so a layout without a family
@@ -876,6 +956,7 @@ struct FlintGguf final {
 template <class Use> decltype(auto) withFamily(std::string_view architecture, Use &&use) {
   if (architecture == Qwen4ExpGguf::architecture) return use(Qwen4ExpGguf{});
   if (architecture == FlintGguf::architecture) return use(FlintGguf{});
+  if (architecture == GlimmerGguf::architecture) return use(GlimmerGguf{});
   if (std::ranges::find(HybridGguf::architectures, architecture) == HybridGguf::architectures.end())
     throw GgufError("no GGUF family plans architecture " + std::string(architecture));
   return use(HybridGguf{});
@@ -1276,7 +1357,7 @@ void requireMetadata(const GgufFile &file, std::string_view architecture, const 
       metadata.unsignedValue(arch + ".rope.dimension_count"))
     expect("rope.dimension_count", 2ull * geometry.rotaryPairs);
   expectFloat("rope.freq_base", geometry.rotaryTheta);
-  expectFloat("attention.layer_norm_rms_epsilon", SPLASH_RMS_EPSILON);
+  expectFloat("attention.layer_norm_rms_epsilon", geometry.rmsEpsilon);
   if (const auto scaling = metadata.stringValue(arch + ".rope.scaling.type"); scaling && *scaling != "none")
     check.mismatch("rope.scaling.type " + *scaling + " (expected none)");
   if (geometry.gdnLayerCount()) {
@@ -1333,7 +1414,24 @@ void MetadataCheck::expectFloat(std::string_view key, double value) {
 // An array, named alone, that `matches` takes.
 void MetadataCheck::expectArray(std::string_view key, const std::function<bool(std::span<const double>)> &matches) {
   const std::optional<std::span<const double>> values = file_.numericArray(prefix_ + std::string(key));
-  if (!values || !matches(*values)) mismatch(std::string(key));
+  if (values) {
+    if (!matches(*values)) mismatch(std::string(key));
+    return;
+  }
+  // A sliding_window_pattern some converters (Unsloth's UD GGUFs) state as
+  // llama.cpp's period n, not an array per layer: layer i slides when
+  // i % n < n - 1, every nth layer from n - 1 attends every key.
+  if (key.ends_with("sliding_window_pattern")) {
+    const std::optional<uint64_t> period = file_.metadata().unsignedValue(prefix_ + std::string(key));
+    const std::optional<uint64_t> layers = file_.metadata().unsignedValue(prefix_ + "block_count");
+    if (period && *period > 0 && layers && *layers <= 4096) {
+      std::vector<double> pattern(*layers);
+      for (uint64_t layer = 0; layer < *layers; ++layer) pattern[layer] = layer % *period < *period - 1 ? 1.0 : 0.0;
+      if (!matches(pattern)) mismatch(std::string(key));
+      return;
+    }
+  }
+  mismatch(std::string(key));
 }
 
 void MetadataCheck::finish() const {

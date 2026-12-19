@@ -841,7 +841,7 @@ struct Runtime::Impl {
         draftModel(value.model.draft, value.backend, operators,
                    targetModel->vocabularyProjection().lora ? draftHead : targetModel->vocabularyProjection(),
                    geometry.target.draftVocabulary, geometry.target.logitFinish(), geometry.target.stopTokens,
-                   geometry.target.narrowDraftVocabulary),
+                   geometry.target.narrowDraftVocabulary, geometry.target.draftSoftcapBeforeEdges),
         aneFfn(value.aneFfn), blockCache(value.blockCache), historyStream(value.historyStream),
         limits(splash::model::commandLimits(geometry, aneFfn ? aneFfn->minimumRows() : 0)) {
     if (states.layout() != model.stateLayout(states.layout().target.format, states.layout().target.cachedCodes) ||

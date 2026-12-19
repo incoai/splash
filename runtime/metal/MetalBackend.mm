@@ -1,5 +1,6 @@
 #import "MetalBackend.hpp"
 #include "AwakeClock.hpp"
+#include "metal/abi/ExecutionGeometry.h"
 #include "CommandWatchdog.hpp"
 #include "Residency.hpp"
 #include "StderrLine.hpp"
@@ -336,22 +337,27 @@ id<MTLLibrary> loadLibrary(id<MTLDevice> device, const std::string &metallibPath
 // The pipeline of function `name` of `source` at these function constants,
 // and with `stagedExpertTiles` (an instrumented backend's,
 // BackendInstrumentation::stageExpertTiles) kMoeStagedOnly true where the
-// function declares it. It touches no backend state, and Metal's device and
-// library are thread-safe, so any thread may create one.
+// function declares it. A function that reads the norms' epsilon
+// (kRmsEpsilonOverride, common/rms_inverse.h) is specialized, with
+// `rmsEpsilon` where it is not 0 (MetalBackend::useRmsEpsilon) and without
+// it, at SPLASH_RMS_EPSILON, otherwise. It touches no backend state, and
+// Metal's device and library are thread-safe, so any thread may create one.
 id<MTLComputePipelineState> createPipeline(id<MTLDevice> device, id<MTLLibrary> source,
                                            std::string_view name, std::span<const uint32_t> constants,
-                                           [[maybe_unused]] bool stagedExpertTiles) {
+                                           [[maybe_unused]] bool stagedExpertTiles, float rmsEpsilon = 0.0F) {
     NSString *key = checkedNSString(name, "pipeline name");
     NSError *error = nil;
-    id<MTLFunction> function = nil;
-    if (constants.empty()) {
-        function = [source newFunctionWithName:key];
-    } else {
+    id<MTLFunction> function = [source newFunctionWithName:key];
+    const bool readsEpsilon = function.functionConstantsDictionary[@"kRmsEpsilonOverride"] != nil;
+    if (!constants.empty() || readsEpsilon) {
         MTLFunctionConstantValues *values = [MTLFunctionConstantValues new];
-        [values setConstantValues:constants.data() type:MTLDataTypeUInt
-                        withRange:NSMakeRange(0, constants.size())];
+        if (!constants.empty())
+            [values setConstantValues:constants.data() type:MTLDataTypeUInt
+                            withRange:NSMakeRange(0, constants.size())];
+        if (readsEpsilon && rmsEpsilon != 0.0F)
+            [values setConstantValue:&rmsEpsilon type:MTLDataTypeFloat withName:@"kRmsEpsilonOverride"];
 #ifdef SPLASH_BACKEND_INSTRUMENTATION
-        if (stagedExpertTiles && [source newFunctionWithName:key].functionConstantsDictionary[@"kMoeStagedOnly"]) {
+        if (stagedExpertTiles && function.functionConstantsDictionary[@"kMoeStagedOnly"]) {
             const bool staged = true;
             [values setConstantValue:&staged type:MTLDataTypeBool withName:@"kMoeStagedOnly"];
         }
@@ -1473,6 +1479,9 @@ struct MetalBackend::Impl {
         pipelines;
     // From Ready on (MetalBackend::beginServing), the pipelines created since.
     std::atomic<bool> serving{false};
+    // MetalBackend::useRmsEpsilon: the model's norm epsilon, 0 for
+    // SPLASH_RMS_EPSILON.
+    float rmsEpsilon = 0.0F;
     std::atomic<uint64_t> pipelinesWhileServing{0};
 
     DeviceCapabilities capabilities;
@@ -1574,6 +1583,7 @@ struct MetalBackend::Impl {
 #else
         constexpr bool staged = false;
 #endif
+        const float epsilon = rmsEpsilon;
         std::atomic<size_t> claimed{0};
         std::atomic<size_t> *next = &claimed;
         // Each worker creates the next pipeline no other has taken.
@@ -1583,7 +1593,7 @@ struct MetalBackend::Impl {
                     const auto started = AwakeClock::now();
                     try {
                         created[index].pipeline = createPipeline(device, library, requested[index].name,
-                                                                 requested[index].constants, staged);
+                                                                 requested[index].constants, staged, epsilon);
                     } catch (...) {
                         created[index].failure = std::current_exception();
                     }
@@ -1631,7 +1641,7 @@ struct MetalBackend::Impl {
     // outside the cache.
     id<MTLComputePipelineState> newPipeline(id<MTLLibrary> source, std::string_view name) {
         const auto started = AwakeClock::now();
-        id<MTLComputePipelineState> result = createPipeline(device, source, name, {}, false);
+        id<MTLComputePipelineState> result = createPipeline(device, source, name, {}, false, rmsEpsilon);
         noteCreated(name, {}, millisecondsSince(started));
         return result;
     }
@@ -2718,6 +2728,16 @@ DeviceCapabilities probeDeviceCapabilities() {
 void MetalBackend::checkOperation() const {
     impl_->ensureHealthy();
     if (impl_->operationGuard) impl_->operationGuard();
+}
+
+void MetalBackend::useRmsEpsilon(double epsilon) {
+    const float value = epsilon == SPLASH_RMS_EPSILON ? 0.0F : static_cast<float>(epsilon);
+    if (!(epsilon > 0.0) || !(epsilon < 1e-2))
+        throw MetalBackendError("an RMS norm epsilon is in (0, 0.01)");
+    if (value == impl_->rmsEpsilon) return;
+    if (!impl_->pipelines.empty())
+        throw MetalBackendError("a model's RMS norm epsilon is set before the backend creates its first pipeline");
+    impl_->rmsEpsilon = value;
 }
 
 void MetalBackend::setOperationGuard(std::function<void()> guard) {

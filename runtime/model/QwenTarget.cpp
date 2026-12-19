@@ -85,6 +85,12 @@ QwenTarget::QwenTarget(const QwenTargetWeightsBase &weights, const QwenTargetGeo
                        metal::MetalBackend &backend, const ops::ExecutionPlans &operators)
     : weightsBase_(weights), geometry_(geometry), backend_(backend), operators_(operators) {
   if (!geometry_.valid()) throw std::invalid_argument("Qwen target weights do not match execution geometry");
+  if (geometry_.embeddingNorm) {
+    const uint64_t bytes = uint64_t{geometry_.hiddenSize} * sizeof(float);
+    embeddingNormOnes_ = {backend_.allocateBuffer(bytes, metal::BufferStorage::Shared, "target/embedding-norm-ones"),
+                          true};
+    std::fill_n(static_cast<float *>(embeddingNormOnes_.buffer.contents()), geometry_.hiddenSize, 1.0F);
+  }
 }
 
 void QwenTarget::requireSharedAttention() const {
@@ -120,8 +126,12 @@ void QwenTarget::addEmbedding(metal::CommandGraph &graph,
                               metal::MetalBuffer tokens,
                               metal::MetalBuffer hidden,
                               uint32_t rows) const {
-  ops::Embedding::add(graph, std::move(tokens), weightsBase_.tokenEmbedding, std::move(hidden),
+  ops::Embedding::add(graph, std::move(tokens), weightsBase_.tokenEmbedding, hidden,
                       rows);
+  // Muse Glimmer's unweighted norm of the gathered rows, in place (norm_rms reads a row's values before it
+  // writes them, each thread its own columns).
+  if (embeddingNormOnes_.buffer)
+    ops::Normalization::addRms(graph, hidden, embeddingNormOnes_, hidden, geometry_.hiddenSize, rows);
 }
 
 void QwenTarget::addDraftEmbedding(metal::CommandGraph &graph, metal::MetalBuffer tokens, metal::MetalBuffer hidden,

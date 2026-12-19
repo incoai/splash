@@ -14,15 +14,18 @@
 
 namespace splash::ops {
 
-// A head's finish by its values: softcap c (0: none) and the `tokens`
-// tokens the head projects, of the vocabulary rows it computes.
+// A head's finish by its values: softcap c (0: none), the `tokens`
+// tokens the head projects, of the vocabulary rows it computes, and the
+// multiplier m its logits take before the softcap (1: none).
 struct LogitFinishValues final {
   float softcap = 0.0f;
   uint32_t tokens = 0;
+  float multiplier = 1.0f;
 };
 
 struct LogitFinish final {
-  // logits[r][t] = c tanh(logits[r][t] / c) for t < tokens, -infinity past
+  // logits[r][t] = c tanh((m logits[r][t]) / c) for t < tokens (m l with no
+  // softcap), -infinity past
   // them, of `rows` rows of `vocabulary` fp32 logits, in place.
   static void add(metal::CommandGraph &graph, metal::MetalBuffer logits, uint32_t vocabulary, uint32_t rows,
                   LogitFinishValues values);

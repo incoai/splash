@@ -337,6 +337,158 @@ class ReasoningSplitter:
         return [(kind, text)]
 
 
+class ChannelSplitter:
+    """Muse Glimmer's output, read by its channel headers (a format with
+    recipient_channels): blocks <|start|>assistant to=RECIPIENT<|message|>
+    TEXT, each closed by <|eom|> or by the next block's <|start|>, the
+    first written without its <|start|>assistant, which the generation
+    prompt ends with. to=self is reasoning, to=user the answer's text, and
+    any other recipient a call, whose text (its call_tag through its
+    call_close) is the answer's as it is written, for the projector to read.
+    The headers and closes are dropped. A header the model does not write
+    as one (no to=, or no <|message|> within MAX_HEADER characters) is
+    text of the answer. `reasoning` says whether the output ends in its
+    reasoning, as ReasoningSplitter's does."""
+
+    START = "<|start|>"
+    ROLE = "assistant"
+    MESSAGE = "<|message|>"
+    CLOSE = "<|eom|>"
+    TO = " to="
+    MAX_HEADER = 256
+
+    def __init__(self, thinking=False, tool_calls=False, chat_format=None):
+        # `thinking` is not read: the generation prompt never opens a block
+        # (it ends at <|start|>assistant), and the channel headers themselves
+        # say which text is reasoning.
+        self.reasoning = False
+        self.kind = None  # None while a header is read, else the block's field
+        self.pending = ""
+
+    def _marker(self, text, at):
+        """The first block marker's index in text from at, or None."""
+        stops = [
+            index
+            for marker in (self.CLOSE, self.START)
+            if (index := text.find(marker, at)) >= 0
+        ]
+        return min(stops) if stops else None
+
+    def _impossible_recipient(self, candidate):
+        """How many characters of candidate, the header's text after ` to=`
+        with no <|message|> yet, are certainly no recipient's: white space
+        followed by text that cannot begin a block marker. None while it can
+        still become a recipient."""
+        stripped = candidate.strip()
+        lead = len(candidate) - len(candidate.lstrip())
+        tags = (self.MESSAGE, self.START, self.CLOSE)
+        for index, char in enumerate(stripped):
+            if char.isspace():
+                tail_at = index
+                while tail_at < len(stripped) and stripped[tail_at].isspace():
+                    tail_at += 1
+                if tail_at == len(stripped):
+                    return None
+                tail = stripped[tail_at:]
+                if any(tag.startswith(tail) for tag in tags):
+                    return None
+                return lead + tail_at + 1
+        return None
+
+    def _header(self):
+        """The block's field from the header at pending's start, the header's
+        length, or (None, 0) while more text may complete it, or ("", n) for
+        n characters that are no header."""
+        text = self.pending
+        at = 0
+        if text.startswith(self.START):
+            at = len(self.START)
+            if not text.startswith(self.ROLE, at):
+                if len(text) - at < len(self.ROLE) and self.ROLE.startswith(text[at:]):
+                    return None, 0
+                return "", at
+            at += len(self.ROLE)
+        elif len(text) < len(self.START) and self.START.startswith(text):
+            return None, 0
+        if not text.startswith(self.TO, at):
+            if len(text) - at < len(self.TO) and self.TO.startswith(text[at:]):
+                return None, 0
+            return "", at
+        end = text.find(self.MESSAGE, at)
+        marker = self._marker(text, at)
+        if marker is not None and (end < 0 or marker < end):
+            # A block marker ends text that can no longer be a header; a
+            # recipient holds no marker.
+            return "", marker
+        if end < 0 or end + len(self.MESSAGE) > self.MAX_HEADER:
+            # Not a header: the text is the answer's, up to the next block
+            # marker, as it is however the output is split.
+            if len(text) > self.MAX_HEADER:
+                ready, _ = hold_partial(
+                    text[: self.MAX_HEADER + 1], self.CLOSE, self.START
+                )
+                return "", len(ready)
+            if end < 0:
+                cut = self._impossible_recipient(text[at + len(self.TO) :])
+                if cut is not None:
+                    return "", at + len(self.TO) + cut
+            return None, 0
+        recipient = text[at + len(self.TO) : end].strip()
+        if not recipient or any(c.isspace() for c in recipient):
+            return "", end + len(self.MESSAGE)
+        field = "reasoning_content" if recipient == "self" else "content"
+        return field, end + len(self.MESSAGE)
+
+    def put(self, text):
+        self.pending += text
+        output = []
+        while self.pending:
+            if self.kind is None:
+                field, length = self._header()
+                if field is None:
+                    return output
+                header, self.pending = self.pending[:length], self.pending[length:]
+                if field == "":
+                    # Not a header: the answer's text, as written.
+                    if header:
+                        output.append(("content", header))
+                    self.kind = "content"
+                    self.reasoning = False
+                    continue
+                self.kind = field
+                self.reasoning = field == "reasoning_content"
+                continue
+            ends = [
+                (index, marker)
+                for marker in (self.CLOSE, self.START)
+                if (index := self.pending.find(marker)) >= 0
+            ]
+            if not ends:
+                ready, self.pending = hold_partial(self.pending, self.CLOSE, self.START)
+                if ready:
+                    output.append((self.kind, ready))
+                return output
+            index, marker = min(ends)
+            if index:
+                output.append((self.kind, self.pending[:index]))
+            self.pending = self.pending[
+                index + (len(marker) if marker == self.CLOSE else 0) :
+            ]
+            # The block is closed: the reasoning, if it was one, has ended.
+            self.kind = None
+            self.reasoning = False
+        return output
+
+    def finish(self):
+        if not self.pending:
+            return []
+        text, self.pending = self.pending, ""
+        if self.kind is None:
+            # A proper header the output stopped in: no text of either kind.
+            return []
+        return [(self.kind, text)]
+
+
 _NOT_JSON = object()
 # A template that writes a value through Jinja's string filter, as Nex's and
 # some of Qwen's do, spells a boolean or null as Python does.

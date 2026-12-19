@@ -56,13 +56,17 @@ uint32_t DraftSelector::shards(uint32_t lanes, uint32_t cores, uint32_t threadgr
 
 void DraftSelector::add(metal::CommandGraph &graph, const DraftSelectorBuffers &buffers,
                         const DraftCodebooks &codebooks, DraftVocabulary vocabulary, uint32_t stride,
-                        std::span<const DraftTreeLane> lanes, uint32_t shards, float softcap) const {
+                        std::span<const DraftTreeLane> lanes, uint32_t shards, float softcap,
+                        float unaryMultiplier, float unarySoftcap) const {
   if (lanes.empty() || lanes.size() > SPLASH_MAXIMUM_BATCH_WIDTH)
     throw std::invalid_argument("invalid draft selector batch");
   if (shards < 2 || shards > kMostShards || (shards & (shards - 1)))
     throw std::invalid_argument("a draft selector's rows take a power of two of shards, 2 to its most");
-  if (!(softcap >= 0.0F && std::isfinite(softcap)))
+  if (!(softcap >= 0.0F && std::isfinite(softcap)) || !(unarySoftcap >= 0.0F && std::isfinite(unarySoftcap)) ||
+      (softcap != 0.0F && unarySoftcap != 0.0F))
     throw std::invalid_argument("invalid draft selector softcap");
+  if (!(unaryMultiplier > 0.0F && std::isfinite(unaryMultiplier)))
+    throw std::invalid_argument("invalid draft selector multiplier");
   if (vocabulary.leading > vocabulary.trailing || vocabulary.trailing > vocabulary_ || !vocabulary.columns(vocabulary_))
     throw std::invalid_argument("a draft's tokens lie in its vocabulary");
   const uint32_t count = static_cast<uint32_t>(lanes.size());
@@ -77,6 +81,8 @@ void DraftSelector::add(metal::CommandGraph &graph, const DraftSelectorBuffers &
   params.leading = vocabulary.leading;
   params.trailing = vocabulary.trailing;
   params.shards = shards;
+  params.unary_multiplier = unaryMultiplier;
+  params.unary_softcap = unarySoftcap;
   DraftTreeParams tree{};
   tree.lanes = count;
   tree.softcap = softcap;

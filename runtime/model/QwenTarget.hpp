@@ -869,6 +869,9 @@ protected:
   QwenTargetGeometry geometry_;
   metal::MetalBackend &backend_;
   const ops::ExecutionPlans &operators_;
+  // The unweighted embedding norm's weights (geometry embeddingNorm), F32
+  // ones of the hidden size: x * inverse * 1 is x * inverse exactly.
+  ops::NormWeights embeddingNormOnes_{};
 
 private:
   void requirePrefill(std::span<const QwenTargetPrefillChunk> chunks, const kv::PageStorage &kv,

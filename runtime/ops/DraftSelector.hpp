@@ -151,10 +151,12 @@ public:
   // holds `stride` floats apart (the head's outputs; a padded head's columns
   // past the tokens are never read), each row's top-16 over `shards` shards
   // of them (shards), each candidate's score after its edge softcapped at
-  // `softcap` (DraftTreeParams; 0: none).
+  // `softcap` (DraftTreeParams; 0: none), each unary score first its logit
+  // times `unaryMultiplier`, softcapped at `unarySoftcap` (SelectorBatchParams;
+  // 0: none) where a draft takes its head's softcap before the edges.
   void add(metal::CommandGraph &graph, const DraftSelectorBuffers &buffers, const DraftCodebooks &codebooks,
            DraftVocabulary vocabulary, uint32_t stride, std::span<const DraftTreeLane> lanes, uint32_t shards,
-           float softcap = 0.0F) const;
+           float softcap = 0.0F, float unaryMultiplier = 1.0F, float unarySoftcap = 0.0F) const;
   // After add: the rows of a decode step of `step.lanes` lanes
   // (VerifyRowsParams), the trees' best rows that the step's rows and its
   // lane cap hold, none past an anchor estimated below `floor`, each lane's

@@ -280,14 +280,17 @@ struct DFlashDraftStep final {
 // finish, `finish` (QwenTargetDimensions::logitFinish): no candidate of the
 // rows past its tokens, which a head padded past them drafts over its whole
 // vocabulary to leave out, and its softcap on each candidate's score after
-// the selector's edge, as DFlash2 trains a draft of a softcapped head. Its
+// the selector's edge, as DFlash2 trains a draft of a softcapped head (or,
+// `softcapBeforeEdges`, on each unary score before the edges, llama.cpp's
+// DFlash2 default; QwenTargetDimensions::draftSoftcapBeforeEdges), each
+// unary score first its logit times the finish's multiplier. Its
 // trees end at its target's stop tokens, `stopTokens` (ops::DraftSelector).
 class DFlashDraft final {
 public:
   DFlashDraft(const DFlashDraftWeights &weights, metal::MetalBackend &backend,
                const ops::ExecutionPlans &operators, const ops::Projection &head,
                ops::DraftVocabulary subset, ops::LogitFinishValues finish, ops::StopTokens stopTokens,
-               ops::DraftVocabulary narrowSubset = {});
+               ops::DraftVocabulary narrowSubset = {}, bool softcapBeforeEdges = false);
 
   // A lane's tokens that choose the vocabulary of its steps: the last of the
   // tokens it read and its anchor (vocabulary).
@@ -375,6 +378,8 @@ private:
   // The head's rows of the subset's tokens, and of the narrower subset's,
   // planned as the subset's (ops::Projection::plannedAs), whose arenas then
   // hold it on every device.
+  bool softcapBeforeEdges_ = false;
+  // The head's rows of the subset's tokens.
   ops::Projection subsetHead_;
   ops::Projection narrowSubsetHead_;
   // Each layer's key and value rows of its QKV projection, views of its

@@ -198,6 +198,9 @@ static_assert(sizeof(ExcludedTokenParams) == 4 + 4 * SPLASH_MAXIMUM_BATCH_WIDTH,
 // Each proposal row's top-16 takes `shards` shards of its columns, a power of
 // two from 2 to SPLASH_DRAFT_SAMPLING_MOST_SHARDS; their partials fill the
 // first of the partial values, and the edge tables follow the most shards'.
+// Each candidate's unary score is its logit times `unary_multiplier`, then
+// softcapped at `unary_softcap` where that is not 0 (the head's finish taken
+// before the edges, ops::DraftSelector::add); a logit of -inf stays -inf.
 struct SelectorBatchParams {
   uint32_t anchor[SPLASH_MAXIMUM_BATCH_WIDTH];
   uint32_t lanes;
@@ -207,9 +210,11 @@ struct SelectorBatchParams {
   uint32_t leading;
   uint32_t trailing;
   uint32_t shards;
+  float unary_multiplier;
+  float unary_softcap;
 };
 
-static_assert(sizeof(SelectorBatchParams) == 28 + 4 * SPLASH_MAXIMUM_BATCH_WIDTH,
+static_assert(sizeof(SelectorBatchParams) == 36 + 4 * SPLASH_MAXIMUM_BATCH_WIDTH,
               "Draft selector parameters are the same size on both sides");
 
 // The most tokens a host chain proposes: a verify block's rows after its

@@ -43,6 +43,12 @@ struct RowOrder {
   uint32_t keyHeads = 0;
   uint32_t valueHeadsPerKey = 0;
   bool reversed = false;
+  // Or, a nonzero ropeHeadRows, heads of that many rows whose rows llama.cpp
+  // stores in its interleaved RoPE order (Muse Glimmer's attn_q and attn_k:
+  // its converter undoes HF's rotate_half permutation), each read back in the
+  // NeoX order the RoPE kernels rotate: a head's row i < half from its row
+  // 2i, row half + i from its row 2i + 1.
+  uint32_t ropeHeadRows = 0;
 };
 
 // How a checkpoint stores the tensors of a weight [rows, columns] in a

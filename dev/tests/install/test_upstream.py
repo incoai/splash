@@ -71,6 +71,7 @@ from dev.tests.installer_fixtures import (
     write_target,
 )
 from install import assembly, families, hub, models, paths, upstream
+from server.chat_format import GLIMMER
 
 CHECK_VISION = upstream.check_vision  # the engine's, which tests stand in for
 # The engine's refusal of a model of no family Splash serves, naming what
@@ -247,6 +248,10 @@ class UpstreamTest(unittest.TestCase):
         # The engine's check (its model-check command), with and without the
         # draft, of each family's MLX checkpoint (Inkling 2's release's).
         for family in families.FAMILIES:
+            # Muse Glimmer serves its GGUF alone; the engine refuses a
+            # safetensors checkpoint of it (GlimmerTarget).
+            if family.chat_format in (GLIMMER,):
+                continue
             config = mlx_target(self.root / family.name, family) / "config.json"
             draft = draft_dir(self.root / family.name / "draft", family)
             vision = "safetensors" if family.vision else "none"

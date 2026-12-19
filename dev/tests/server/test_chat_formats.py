@@ -41,6 +41,7 @@ from server import protocol as wire
 from server import server as api
 from server.chat_format import (
     FLINT,
+    GLIMMER,
     GLM_ARGS,
     INKLING2,
     INKLING2_JSON,
@@ -768,6 +769,37 @@ class QwenGrammarTests(unittest.TestCase):
                 replace(INKLING2, **changes)
         with self.assertRaises(ValueError):
             replace(QWEN, text_close="<|im_end|>")
+
+    def test_a_format_s_frame_texts_are_written_as_text_beside_its_tags(self):
+        # Muse Glimmer's answer frame names its recipient in text between
+        # <|start|>assistant and <|message|>; a grammar writes the tags as
+        # tokens and the recipient as text. Without frame_texts it is refused.
+        chat_format = replace(
+            GLIMMER,
+            text_frames=(
+                " to=user<|message|>",
+                "<|start|>assistant to=user<|message|>",
+            ),
+            text_close="<|eom|>",
+            frame_texts=(" to=user", "assistant to=user"),
+        )
+        self.assertEqual(
+            chat_format.frame_tags(chat_format.text_frames[1]),
+            ("<|start|>", "assistant to=user", "<|message|>"),
+        )
+        self.assertEqual(
+            tool_schema._answer_text(chat_format),
+            ("texts", 'texts: (" to=user" <|message|> TEXT <|eom|>)*'),
+        )
+        for changes in (
+            {"frame_texts": ()},
+            # a frame of text alone, with no visible tag,
+            {"text_frames": (" to=user",)},
+            # and text the format does not name.
+            {"text_frames": (" to=self<|message|>",)},
+        ):
+            with self.subTest(changes=changes), self.assertRaises(ValueError):
+                replace(chat_format, **changes)
 
 
 class FlintTokenizerContractTests(unittest.TestCase):

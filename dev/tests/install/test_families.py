@@ -69,6 +69,25 @@ UNUSABLE = {
         "--strict-thinking",
         "--loop-adapter",
     },
+    # Dense and text only, from its GGUF; no recurrent state. Its chat
+    # format reads its channels (recipient_channels) and has no reasoning
+    # switch (`reasoning_switch=False`).
+    "Muse-Glimmer-30B": {
+        "--language-only",
+        "--state-format",
+        "--cached-states",
+        "--expert-memory",
+        "--ple-memory",
+        "--ple-file-cache",
+        "--sparse-kv-memory",
+        "--max-image-pixels",
+        "--reasoning-effort",
+        "--default-reasoning-effort",
+        "--strict-thinking",
+        "--thinking-token-budget",
+        "--thinking-end-text",
+        "--loop-adapter",
+    },
 }
 # The context each family's models serve: their native window, and the most
 # past it, with YaRN, which stretches only the Qwen families'. Inkling 2's own
@@ -77,6 +96,7 @@ UNUSABLE = {
 CONTEXT = {
     "Flint": (262144, 262144),
     "Inkling-2-Mini": (1010000, 1010000),
+    "Muse-Glimmer-30B": (1048576, 1048576),
     "Qwen4-35B-A3B": (1048576, 1048576),
 }
 

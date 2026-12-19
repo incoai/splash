@@ -66,6 +66,11 @@ TargetWeights readTarget(metal::MetalBackend &backend, const Inkling2LoopLayout 
   return loadInkling2LoopWeights(backend, layout, files);
 }
 
+// Muse Glimmer reads its GGUF alone (loadGlimmerWeights).
+TargetWeights readTarget(metal::MetalBackend &backend, const GlimmerLayout &layout, const QwenTargetFiles &files) {
+  return loadGlimmerWeights(backend, layout, files);
+}
+
 // A family's target, and a looped Qwen4's with its adapter.
 template <class Layout>
 TargetWeights readTarget(metal::MetalBackend &backend, WeightImages &, const ModelDescriptor &, const Layout &layout,
@@ -109,6 +114,8 @@ TargetWeights loadTarget(metal::MetalBackend &backend, WeightImages &images, con
         // A streamed table's store: its memory and readers here, the rows a
         // step stages and prefetches from the family.
         SparseRowStoreOptions table = streamedTableRows(layout);
+        // Its norms' epsilon, before any of its kernels' pipelines.
+        backend.useRmsEpsilon(layout.rmsEpsilon);
         table.cacheBytes = options.streamedTableBytes;
         table.readers = options.readers;
         table.fileCache = options.tableFileCache;
