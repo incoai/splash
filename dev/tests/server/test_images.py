@@ -8,6 +8,7 @@ import struct
 import threading
 import unittest
 import zlib
+from array import array
 from contextlib import nullcontext
 from dataclasses import replace
 from functools import partial
@@ -680,7 +681,7 @@ class ImageRequestTest(HarnessTestCase):
         self.assertEqual(status, 200)
         request = runtime.requests[0].frame
         # 64x64 upscales to the 256x256 minimum: a 16x16 patch grid, 64 tokens.
-        self.assertEqual(request.prompt_tokens, (101, *([50] * 64), 102))
+        self.assertEqual(request.prompt_tokens, array("I", (101, *([50] * 64), 102)))
         (span,) = request.image_spans
         self.assertEqual(
             (span.offset, span.tokens, span.grid_height, span.grid_width),
@@ -727,7 +728,7 @@ class ImageRequestTest(HarnessTestCase):
             (1, 6, 4, 4),
         )
         self.assertTrue(span.newline)
-        self.assertEqual(request.prompt_tokens, (101, *([50] * 6), 102))
+        self.assertEqual(request.prompt_tokens, array("I", (101, *([50] * 6), 102)))
 
     def screenshot_turns(self, runtime, **options):
         """A harness and a screenshot session's two turns: the second sends
@@ -1673,7 +1674,7 @@ class ImageRequestTest(HarnessTestCase):
             [part["type"] for part in rendered[-1]["content"]], ["text", "image_url"]
         )
         request = runtime.requests[0].frame
-        self.assertEqual(request.prompt_tokens, (101, *([50] * 64), 102))
+        self.assertEqual(request.prompt_tokens, array("I", (101, *([50] * 64), 102)))
         (span,) = request.image_spans
         self.assertEqual((span.offset, span.tokens), (1, 64))
 

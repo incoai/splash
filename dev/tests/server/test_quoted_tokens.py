@@ -40,7 +40,7 @@ from dev.tests.server.test_partial_tool_output import (
 )
 from install import assembly, paths
 from install.models import ModelError
-from server import chat_templates, images
+from server import chat_templates, images, serve_options
 from server.chat_format import FLINT, HY4, INKLING2, QWEN, ChatFormat
 from server.chat_templates import template_options
 from server.dialects import scoring
@@ -1209,7 +1209,12 @@ class QuoteTests(unittest.TestCase):
         self.tokenizer = bpe_tokenizer(
             ("<|im_end|>",), ("<a>", "<<a>", "a><b>"), QWEN_SPLITS, None, nfc=True
         )
-        self.quoted = PromptTokenizer(self.tokenizer, "<|im_end|>", 4096)
+        self.quoted = PromptTokenizer(
+            self.tokenizer,
+            "<|im_end|>",
+            4096,
+            serve_options.DEFAULT_CONCURRENT_REQUESTS,
+        )
 
     def test_every_added_token_a_value_spells_is_quoted_keys_included(self):
         value = {

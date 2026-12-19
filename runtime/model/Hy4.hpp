@@ -74,7 +74,10 @@ struct Hy4Layout final : QwenHybridLayout {
                                   .engramNgram = 3,
                                   .engramHeads = 8,
                                   .engramHeadDimension = 96,
-                                  .engramPadToken = 120002}},
+                                  .engramPadToken = 120002},
+                          // Its latent attention holds none of the Qwen
+                          // layers' projections a LoRA adapter updates.
+                          .loraAdapters = false},
                          "Hy4-flash"} {}
   bool operator==(const Hy4Layout &) const = default;
 };

@@ -53,6 +53,8 @@ model::DFlashDraftLayout draftOf(std::string_view family) {
     return test::inkling2Draft();
   if (family == model::Hy4Layout{}.family)
     return {};
+  if (family == model::MuseGlimmerLayout{}.family)
+    return test::museGlimmerDraft();
   throw std::logic_error(std::string(family) + " has no draft to take its values with");
 }
 
@@ -138,8 +140,8 @@ std::string familyValues(const std::filesystem::path &fixtures) {
             << (format == ops::GdnStateFormat::Float32 ? "fp32" : "bf16") << ' '
             << engine::persistentCacheNamespace(identity, states) << '\n';
         // bf16 activations (--activations bf16) compute other pages and
-        // states than auto's: a namespace of their own, while auto's, the
-        // golden's, stays the one 1.7.3 wrote.
+        // states than auto's: a namespace of their own, while auto's is the
+        // golden's.
         engine::RuntimeCacheIdentity bf16 = identity;
         bf16.activations = ops::Int8Activations::Off;
         require(engine::persistentCacheNamespace(bf16, states) != engine::persistentCacheNamespace(identity, states),

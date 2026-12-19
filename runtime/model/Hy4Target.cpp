@@ -423,7 +423,7 @@ void Hy4Target::addAttentionTile(metal::CommandGraph &graph, uint32_t index, std
     const auto &w = *layer.indexer;
     const auto fp = [&](const ops::QuantizedSegment &weight, const metal::MetalBuffer &out) {
       return ops::FloatProjection{&weight, out, weight.outputSize, 0,
-                                  linear.ggufFloatTile(rows, weight.outputSize, weight.formatId)};
+                                  linear.floatPlan(rows, weight)};
     };
     const std::array keyAndWeights{fp(w.key, s.indexKey), fp(w.headWeights, s.indexWeights)};
     ops::addGgufFloat(graph, s.normalized, std::span(keyAndWeights).first(sparse ? 2 : 1), rows,
@@ -638,7 +638,7 @@ void Hy4Target::addDenseFfnHalf(metal::CommandGraph &graph, uint32_t index, uint
     auto x = rowsOf<float>(input, first, count, width), y = rowsOf<float>(output, first, count, width);
     addMixNorm(graph, x, layer.ffnMix, s.mix, layer.ffnNorm, s.normalized, layout, count);
     const ops::SwiGluProjections ffn{&weights.gate, &weights.up, &weights.down};
-    linear.addSwiGluProduct(graph, ffn, {s.normalized, s.ffnGate, s.ffnProduct, linearScratch}, count, count);
+    linear.addGateUp(graph, ffn, {s.normalized, s.ffnGate, s.ffnProduct, linearScratch}, count, count);
     project(linear, graph, s.ffnProduct, weights.down, s.branch, count, linearScratch);
     ops::Hy4HyperConnection::addNormWrite(graph, x, s.branch, layer.postFfnNorm, layout.hy4.normEpsilon, s.mix, y,
                                           layout.hiddenSize, count);
@@ -679,8 +679,8 @@ void Hy4Target::addMoeFfnHalf(metal::CommandGraph &graph, uint32_t index, uint32
                          return linear.plan(*p.first, tail, p.second).configuration() ==
                                 linear.plan(*p.first, rows, p.second).configuration();
                        }) &&
-           operators_.moe(shape, geometry_.moeRouterFormat, tail, kMoeStep).configuration().ggufRouterTile ==
-               operators_.moe(shape, geometry_.moeRouterFormat, kTile, kMoeStep).configuration().ggufRouterTile;
+           operators_.moe(shape, geometry_.moeRouterFormat, tail, kMoeStep).configuration().router ==
+               operators_.moe(shape, geometry_.moeRouterFormat, kTile, kMoeStep).configuration().router;
   };
   const uint32_t tile = capacity >= rows && wholeTiles && tail && joins()
                             ? rows
@@ -716,7 +716,7 @@ void Hy4Target::addMoeFfnHalf(metal::CommandGraph &graph, uint32_t index, uint32
     }
     ops::MoE::addRouted(graph, buffers, weights.block, plan);
     // The shared expert, then the routed up projection over its output.
-    linear.addSwiGluProduct(graph, shared, {s.normalized, s.ffnGate, s.ffnProduct, linearScratch}, count, count);
+    linear.addGateUp(graph, shared, {s.normalized, s.ffnGate, s.ffnProduct, linearScratch}, count, count);
     linear.addProjection(graph, s.ffnProduct, weights.shared.down, s.sharedOutput, count, linearScratch);
     linear.addResidualProjection(graph, s.routedOutput, weights.routedUp, s.sharedOutput, s.branch,
                                   count, linearScratch);
@@ -924,8 +924,8 @@ void Hy4Target::addDfly(metal::CommandGraph &graph, std::span<const DflyLane> la
     ops::Normalization::addRmsWithEpsilon(graph, x, layer.ffnNorm, s.normalized, width, rows, epsilon,
                                           ops::FloatOutput::BFloat16);
     const auto &ffn = std::get<Hy4DenseWeights>(layer.ffn);
-    linear.addSwiGluProduct(graph, {&ffn.gate, &ffn.up, &ffn.down}, {s.normalized, s.ffnGate, s.ffnProduct, linearScratch},
-                            rows, rows);
+    linear.addGateUp(graph, {&ffn.gate, &ffn.up, &ffn.down}, {s.normalized, s.ffnGate, s.ffnProduct, linearScratch},
+                     rows, rows);
     project(linear, graph, s.ffnProduct, ffn.down, s.branch, rows, linearScratch);
     ops::Hy4DflyOps::addAdd(graph, x, s.branch, p);
   }
@@ -947,8 +947,8 @@ void Hy4Target::addDflyCorrection(metal::CommandGraph &graph, uint32_t lanes, ui
   ops::Hy4MtpOps::addInput(graph, rowsOf<uint16_t>(dflyHidden_, slot * lanes, lanes, width), dfly.correctionHiddenNorm,
                            s.mtpEmbedding, dfly.correctionEmbeddingNorm, s.mtpInput, width, lanes,
                            layout.hy4.normEpsilon);
-  linear.addSwiGluProduct(graph, {&dfly.correctionGate, &dfly.correctionUp, &dfly.correctionDown},
-                          {s.mtpInput, s.ffnGate, s.ffnProduct, linearScratch}, lanes, lanes);
+  linear.addGateUp(graph, {&dfly.correctionGate, &dfly.correctionUp, &dfly.correctionDown},
+                   {s.mtpInput, s.ffnGate, s.ffnProduct, linearScratch}, lanes, lanes);
   project(linear, graph, s.ffnProduct, dfly.correctionDown, s.branch, lanes, linearScratch);
   Hy4DflyParams p{};
   p.lanes = lanes;

@@ -1,6 +1,6 @@
 #include "model/WeightImages.hpp"
 
-#include "model/Bfloat16.hpp"
+#include "Bfloat16.hpp"
 
 #include <dispatch/dispatch.h>
 

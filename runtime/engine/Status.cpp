@@ -111,6 +111,9 @@ static_assert(std::size(kStreamedUses) == model::kSparseRowUses);
 constexpr std::string_view kGapCauseNames[] = {"prefill_unit", "claim_wait",   "ssd_read",
                                                "pool_release", "replan", "other"};
 static_assert(std::size(kGapCauseNames) == kGapCauses);
+// What sized a prefill unit, by UnitCause.
+constexpr std::string_view kUnitCauseNames[] = {"uncontended", "cut", "floor", "rest", "group_pass"};
+static_assert(std::size(kUnitCauseNames) == kUnitCauses);
 
 // A latency histogram (model::LatencyStats) in milliseconds, as ttft_ms is:
 // its quantiles, maximum and total, and its samples.
@@ -674,6 +677,17 @@ void writeScheduler(json::Writer &w, const engine::EngineSnapshot &core, uint32_
         .field("bound_cuts", scheduler.boundCuts)
         .field("index_page_conflicts", scheduler.indexPageConflicts)
         .field("replans", core.replans);
+    w.object("prefill_unit_causes", [&] {
+      for (size_t cause = 0; cause < kUnitCauses; ++cause) {
+        const SchedulerSnapshot::Units &units = scheduler.units[cause];
+        w.object(kUnitCauseNames[cause], [&] {
+          w.key("ms");
+          writeLatency(w, units.milliseconds);
+          w.field("rows", units.rows).field("lanes", units.lanes).field("overdue_leaders", units.overdueLeaders)
+              .field("long_prompt_ms", units.longPromptMilliseconds);
+        });
+      }
+    });
   });
 }
 
@@ -744,7 +758,7 @@ void writeMetrics(json::Writer &w, const RuntimeMetricsSnapshot &metrics, const 
   });
 }
 
-// Each warmup step, whether it ran, and the steps memory kept from running.
+// Each warmup step, whether it ran, and those memory limited or prepared.
 void writeWarmup(json::Writer &w, const WarmupReport &warmup, uint32_t lanes) {
   std::vector<std::pair<std::string, WarmupStepStatus>> steps{
       {"prefill_" + std::to_string(model::ExecutionLimits::prefillTokenBudget), warmup.maximumPrefill},
@@ -755,11 +769,13 @@ void writeWarmup(json::Writer &w, const WarmupReport &warmup, uint32_t lanes) {
   w.object([&] {
     for (const auto &[name, status] : steps)
       w.key(name).value(status == WarmupStepStatus::Complete);
-    w.array("memory_limited_steps", [&] {
-      for (const auto &[name, status] : steps)
-        if (status == WarmupStepStatus::MemoryLimited)
-          w.value(name);
-    });
+    for (const auto &[key, listed] : {std::pair{json::Key("memory_limited_steps"), WarmupStepStatus::MemoryLimited},
+                                      std::pair{json::Key("prepared_steps"), WarmupStepStatus::Prepared}})
+      w.array(key, [&] {
+        for (const auto &[name, status] : steps)
+          if (status == listed)
+            w.value(name);
+      });
     w.field("detail", warmup.maximumPrefillDetail);
   });
 }
@@ -860,6 +876,16 @@ std::string runtimeStatusJson(const StatusStart &start, const StatusSample &samp
     // budget chooses them, all where they are every row of a draft's block a
     // lane up to each lane's retention limit.
     w.field("verify_rows", executorTelemetry.verifyBudget ? "auto" : "all");
+    // Each measured lane count's residual, null before its first cycle.
+    w.object("step_residual_ms", [&] {
+      for (const uint32_t lanes : model::ExecutionLimits::measuredLanes(plan.breakdown().maximumBatchWidth)) {
+        w.key("b" + std::to_string(lanes));
+        if (const std::optional<double> residual = executorTelemetry.stepResidualMilliseconds[lanes - 1])
+          w.value(*residual);
+        else
+          w.null();
+      }
+    });
     w.key("model_timing");
     writeModelTiming(w, executorTelemetry);
     w.object("constraint_masks", [&] {

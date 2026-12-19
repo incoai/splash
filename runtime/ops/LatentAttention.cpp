@@ -144,7 +144,7 @@ void LatentAttention::add(metal::CommandGraph &graph, metal::MetalBuffer q, meta
 }
 
 bool LatentAttention::matmulUnits(uint32_t keyStride, const KernelCalibration &calibration) noexcept {
-  return calibration.floatTile.neuralAccelerator && keyStride >= 32;
+  return (calibration.matmulLanes == MatmulLanes::Quads) && keyStride >= 32;
 }
 
 bool LatentAttention::matrixValues(uint32_t rows, uint32_t keyStride, const KernelCalibration &calibration) noexcept {

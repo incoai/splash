@@ -1,9 +1,9 @@
 // Writes the tiny vision source run_vision_preparation.py writes (depth 2,
-// width 8, 2x2 patches; Inkling's of width 32) and prints its image's
-// SHA-256; hy4, the tiny hy_v4_flash mmproj of Hy4-flash's tower (one frame,
-// a 2x2 position grid).
+// width 8, 2x2 patches; Inkling's of width 32, Muse Glimmer's of width 64)
+// and prints its image's SHA-256; hy4, the tiny hy_v4_flash mmproj of
+// Hy4-flash's tower (one frame, a 2x2 position grid).
 //
-//   vision-preparation [inkling-]safetensors|[inkling-]gguf|hy4 DIRECTORY EXPECTED
+//   vision-preparation [inkling-]safetensors|[inkling-|muse-]gguf|hy4 DIRECTORY EXPECTED
 //   vision-preparation padding DIRECTORY
 //
 // EXPECTED is an independently serialized file the image must equal; the
@@ -68,10 +68,12 @@ int main(int argc, char **argv) {
     }
     if (argc != 4)
       throw std::runtime_error(
-          "usage: vision-preparation [inkling-]safetensors|[inkling-]gguf|hy4 DIRECTORY EXPECTED | padding DIRECTORY");
+          "usage: vision-preparation [inkling-]safetensors|[inkling-|muse-]gguf|hy4 DIRECTORY EXPECTED | padding "
+          "DIRECTORY");
     std::string_view format = argv[1];
-    const bool inkling = format.starts_with("inkling-");
+    const bool inkling = format.starts_with("inkling-"), muse = format == "muse-gguf";
     if (inkling) format.remove_prefix(std::string_view("inkling-").size());
+    if (muse) format = "gguf";
     if (format != "safetensors" && format != "gguf" && format != "hy4")
       throw std::runtime_error("invalid vision-preparation arguments");
     const auto source = format == "safetensors" ? model::VisionSource::Safetensors
@@ -111,6 +113,25 @@ int main(int argc, char **argv) {
       layout.tower = ops::VisionTower::Hy4;
       layout.patchDimension = layout.paddedPatchDimension = 12;
     }
+    // Muse Glimmer's tower of width 64, so its q, k and MLP rows are whole
+    // 64-row plane tiles: two frames of 2x2 patches (24 values, stored 32
+    // wide), and a projector of 64 between its three matrices.
+    if (muse)
+      layout = {.tower = ops::VisionTower::MuseGlimmer,
+                .depth = 2,
+                .hiddenSize = 64,
+                .patchDimension = 24,
+                .paddedPatchDimension = 32,
+                .intermediateSize = 128,
+                .paddedIntermediateSize = 128,
+                .mergedHiddenSize = 256,
+                .outputHiddenSize = 64,
+                .heads = 2,
+                .headDimension = 32,
+                .positionGridSide = 2,
+                .patchSize = 2,
+                .spatialMerge = 2,
+                .projectorHiddenSize = 64};
     // The installer's check of the tower's headers, before any download,
     // binds it as a start does: it refuses the same names, types and shapes,
     // in the same words, and plans the same image of what only its values

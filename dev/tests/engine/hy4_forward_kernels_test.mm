@@ -65,14 +65,14 @@ public:
   // matmul units' passes too (ops::LatentAttention::matmulUnits), each
   // against the CPU.
   [[nodiscard]] std::vector<bool> unitModes() const {
-    if (!device().floatTile.neuralAccelerator) return {false};
+    if (device().matmulLanes != ops::MatmulLanes::Quads) return {false};
     return {false, true};
   }
   // The device's calibration, and that calibration in one of those modes.
   [[nodiscard]] ops::KernelCalibration device() const { return ops::KernelCalibration::of(backend_.capabilities()); }
   [[nodiscard]] ops::KernelCalibration calibration(bool units) const {
     ops::KernelCalibration result = device();
-    result.floatTile.neuralAccelerator = units;
+    result.matmulLanes = units ? ops::MatmulLanes::Quads : ops::MatmulLanes::Pairs;
     return result;
   }
 private:
