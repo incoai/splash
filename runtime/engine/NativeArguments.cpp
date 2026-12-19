@@ -164,6 +164,9 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv) {
       result.decodeGapMilliseconds = parseDecodeGap(value);
     } else if (option == "--max-image-patches") {
       result.maxImagePatches = parseMaxImagePatches(value);
+    } else if (option == "--max-video-bytes") {
+      if (!parsePositive(value, result.maxVideoBytes))
+        throw UsageError("--max-video-bytes requires a positive integer byte count");
     } else if (option == "--persistent-cache") {
       if (value != "on" && value != "off")
         throw UsageError("--persistent-cache requires on or off");

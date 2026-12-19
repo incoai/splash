@@ -6,14 +6,17 @@
 namespace splash::model {
 
 ops::Projection BlockTargetFormat::fused(WeightFile &file, uint32_t outputSize, uint32_t inputSize,
-                                         std::initializer_list<std::string_view> tensors) const {
+                                         std::initializer_list<FusedTensor> tensors) const {
   ops::BlockWeights weights;
   uint32_t offset = 0;
-  for (std::string_view tensor : tensors) {
-    ops::QuantizedSegment s = readQuantizedSegment(file, tensor);
-    s.columnOffset = offset;
-    offset += s.outputSize;
-    weights.segments.push_back(std::move(s));
+  for (const FusedTensor &tensor : tensors) {
+    const uint32_t end = offset + tensor.columns;
+    do {
+      ops::QuantizedSegment s = readQuantizedSegment(file, tensor.label);
+      s.columnOffset = offset;
+      offset += s.outputSize;
+      weights.segments.push_back(std::move(s));
+    } while (offset < end);
   }
   return {outputSize, inputSize, std::move(weights)};
 }
@@ -21,8 +24,9 @@ ops::Projection BlockTargetFormat::fused(WeightFile &file, uint32_t outputSize, 
 QwenAttentionWeights readQwenAttention(WeightFile &file, const BlockTargetFormat &format,
                                        const QwenTargetDimensions &target) {
   QwenAttentionWeights attention;
-  attention.inputProjection =
-      format.fused(file, target.packedFullWidth, target.hiddenSize, {"attn-q", "attn-k", "attn-v"});
+  const uint32_t queryColumns = target.attentionGatesAfterQueries ? 2 * target.attentionWidth : 0;
+  attention.inputProjection = format.fused(file, target.packedFullWidth, target.hiddenSize,
+                                           {{"attn-q", queryColumns}, "attn-k", "attn-v"});
   attention.queryNorm = format.norm(file, target.attentionHeadDimension, "query-norm");
   attention.keyNorm = format.norm(file, target.attentionHeadDimension, "key-norm");
   attention.outputProjection = format.projection(file, target.hiddenSize, target.attentionWidth, "attention-output");

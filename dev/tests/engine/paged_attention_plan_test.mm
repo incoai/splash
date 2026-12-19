@@ -2181,7 +2181,7 @@ void checkProjection(metal::MetalBackend &backend, uint32_t queryHeads, kv::Layo
       addProjection(rejected, {keyNorm.buffer, false});
       throw std::runtime_error("mixed q/k norm types were accepted");
     } catch (const std::invalid_argument &error) {
-      require(std::string_view(error.what()) == "query and key norms differ in type",
+      require(std::string_view(error.what()) == "query and key norms differ in type or epsilon",
               "mixed q/k norm types rejected for the wrong reason");
     }
   }
@@ -3481,6 +3481,7 @@ void checkKernels(metal::MetalBackend &backend) {
          {kv::Layout{.attentionLayers = 1, .kvHeads = 4, .headDimension = 256},
           kv::Layout{.attentionLayers = 1, .kvHeads = 2, .headDimension = 256},
           kv::Layout{.attentionLayers = 1, .kvHeads = 4, .headDimension = 128},
+          kv::Layout{.attentionLayers = 1, .kvHeads = 2, .headDimension = 128},
           kv::Layout{.attentionLayers = 1, .kvHeads = 2, .headDimension = 256, .valuesTokenMajor = true,
                      .reads = kv::Reads::SelectedBlocks}}) {
       kv::Layout formatted = layout;

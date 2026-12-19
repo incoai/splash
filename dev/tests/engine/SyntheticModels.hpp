@@ -4,6 +4,7 @@
 // would a real installation's, and the volumes their SSD caches find.
 
 #include "GgufFixtures.hpp"
+#include "MuseGlimmerFixtures.hpp"
 #include "TestCheckpoint.hpp"
 #include "TestFiles.hpp"
 #include "TestGguf.hpp"
@@ -52,7 +53,8 @@ inline PlannedModel plannedModel(model::DraftAttentionHeads draftHeads = {}) {
   target.intermediateSize = 1024;
   constexpr std::array<uint32_t, 2> draftReads{1, 3};
   result.draft =
-      model::draftLayout(target.hiddenSize, target.vocabularySize, 2, 1024, 10'000'000.0F, draftReads, draftHeads);
+      model::draftLayout(target.hiddenSize, target.vocabularySize, 2, 1024, 10'000'000.0F, draftReads, draftHeads,
+                         target.rmsEpsilon);
   ops::VisionLayout &vision = result.vision;
   vision.depth = 2;
   vision.hiddenSize = 128;
@@ -189,7 +191,8 @@ inline engine::RuntimeResourcesConfig flashNextConfig(const char *metallibPath, 
                   test::gguf::file(keys, gguf_fixtures::targetTensors(target, types, pleRows)));
   constexpr std::array<uint32_t, 4> draftReads{1, 3, 5, 7};
   const model::DFlashDraftLayout draft =
-      model::draftLayout(target.hiddenSize, target.vocabularySize, 1, 512, 1'000'000.0F, draftReads);
+      model::draftLayout(target.hiddenSize, target.vocabularySize, 1, 512, 1'000'000.0F, draftReads, {},
+                         target.rmsEpsilon);
   test::writeSyntheticShard(root / "draft" / "model.safetensors", test::draftTensors(draft));
   engine::RuntimeResourcesConfig config;
   config.metallibPath = metallibPath;
@@ -199,6 +202,44 @@ inline engine::RuntimeResourcesConfig flashNextConfig(const char *metallibPath, 
                                             model::VisionSource::None);
   config.model.sourceIdentity = "synthetic";
   config.buildId = "flash-next-test";
+  config.hostMemory = [] {
+    return std::optional<engine::HostMemory>(engine::HostMemory{64 * engine::kGiB, 64 * engine::kGiB});
+  };
+  return config;
+}
+
+// A Muse Glimmer model under root whose weights load: a GGUF of its family's
+// tensors (gguf_fixtures::museGlimmerTensors) with its attention's heads and
+// window, which its kernels are compiled for, but the planned model's hidden
+// state of 2048 values, which a compiled draft attention takes, a vocabulary
+// of 1024 tokens and four layers, the last of them its full attention
+// without RoPE, and a draft of two layers that reads two of them; no vision
+// tower. Its weights are `fill`: zeros, or for Hashed the GGUF's random
+// values of bounded scales (gguf_fixtures::museGlimmerRandomTensors) and the
+// draft's hashed ones.
+inline engine::RuntimeResourcesConfig museGlimmerConfig(const char *metallibPath, const std::filesystem::path &root,
+                                                        SyntheticFill fill = SyntheticFill::Zeros) {
+  const model::MuseGlimmerLayout target = gguf_fixtures::museGlimmerLayout(2048, 1024, 1024);
+  std::filesystem::create_directories(root / "target");
+  const gguf_fixtures::TensorTypes types = gguf_fixtures::museGlimmerTypes();
+  gguf_fixtures::writeMuseGlimmerGguf(root / "target" / "model.gguf",
+                                      fill == SyntheticFill::Hashed
+                                          ? gguf_fixtures::museGlimmerRandomTensors(target, types, 2400)
+                                          : gguf_fixtures::museGlimmerTensors(target, types),
+                                      target);
+  constexpr std::array<uint32_t, 2> draftReads{1, 3};
+  const model::DFlashDraftLayout draft =
+      model::draftLayout(target.hiddenSize, target.vocabularySize, 2, 1024, target.rotaryTheta, draftReads, {},
+                         target.rmsEpsilon);
+  test::writeSyntheticShard(root / "draft" / "model.safetensors", test::draftTensors(draft), fill);
+  engine::RuntimeResourcesConfig config;
+  config.metallibPath = metallibPath;
+  config.modelRoot = root;
+  config.model = model::makeModelDescriptor("muse-glimmer-test", target, draft,
+                                            ops::visionLayout(target.visionTower, target.hiddenSize),
+                                            model::TargetSource::Gguf, model::VisionSource::None);
+  config.model.sourceIdentity = "synthetic";
+  config.buildId = "muse-glimmer-test";
   config.hostMemory = [] {
     return std::optional<engine::HostMemory>(engine::HostMemory{64 * engine::kGiB, 64 * engine::kGiB});
   };

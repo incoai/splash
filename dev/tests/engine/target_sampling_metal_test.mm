@@ -1744,7 +1744,8 @@ void excludedStopTokens(MetalBackend &backend, uint32_t vocabulary) {
 // token leads every row far ahead, so a greedy lane that keeps it selects it
 // and an excluding one the row's next best. Only a selection with an
 // excluding lane dispatches the exclusion, which rewrites the logits, so
-// each selection's rows are filled again.
+// each selection's rows are filled again. A row whose mask admits that token
+// alone selects the sentinel.
 void excludedTokens(MetalBackend &backend, uint32_t vocabulary) {
   const auto stops = shardEdgeStopTokens(vocabulary);
   Sampling sampling(vocabulary);
@@ -1820,6 +1821,226 @@ void excludedTokens(MetalBackend &backend, uint32_t vocabulary) {
         }
       }
     }
+  }
+
+  // A constrained lane whose every mask row admits the excluded token alone
+  // keeps no selectable logit, whether it excludes the token in every row or
+  // after a token that every row's context ends with (its tokens through the
+  // anchor, read bit 1, and its draft tokens are all that token): greedy or
+  // sampled, its first token and every verify row select the sentinel, as
+  // rows of -inf logits do.
+  const std::array<uint32_t, 1> before{vocabulary - 19};
+  std::fill(batch.inputTokens(), batch.inputTokens() + kRows, before[0]);
+  for (uint32_t row = 0; row < kMaskRows; ++row)
+    batch.masks()[row * batch.maskWords() + excluded / 32] = 1U << (excluded % 32);
+  for (const float temperature : {0.0F, 0.8F}) {
+    for (const bool after : {false, true}) {
+      SamplingPolicy policy{32, temperature, 1.0F, true};
+      policy.excludedToken = excluded;
+      if (after) {
+        policy.excludedAfter = before;
+        policy.excludedAfterRead = 2;
+      }
+      fill();
+      batch.poison();
+      CommandGraph initial;
+      sampling.addInitial(initial, {&policy, 1}, batch.buffers, initialRows(1, kRows - 1), stops, {});
+      static_cast<void>(backend.submitCommandAsync(initial.dispatches()).wait());
+      require(tokens[kRows - 1] == SPLASH_NO_TOKEN,
+              "a first token whose mask admits only its excluded token is " + std::to_string(tokens[kRows - 1]));
+      fill();
+      batch.poison();
+      CommandGraph verify;
+      sampling.addVerify(verify, {&policy, 1}, batch.buffers, layOut(batch.buffers, blocks(1)), stops, {});
+      static_cast<void>(backend.submitCommandAsync(verify.dispatches()).wait());
+      for (uint32_t row = 0; row < kRows; ++row)
+        require(tokens[row] == SPLASH_NO_TOKEN,
+                "verify row " + std::to_string(row) + " whose mask admits only its excluded token selected " +
+                    std::to_string(tokens[row]));
+    }
+  }
+}
+
+// A lane whose excluded token waits for the tokens before it
+// (SamplingPolicy::excludedAfter: a spent header budget's recipient after the
+// header's start) excludes it in exactly the rows whose context, the lane's
+// tokens (excludedAfterRead) and then the draft tokens on the row's path past
+// its anchor, ends with those tokens, as the CPU reads the whole context: for
+// every length of them from 1 to SPLASH_EXCLUSION_CONTEXT_TOKENS and every
+// start of them the lane's tokens end with, on a tree whose sibling paths
+// complete them or do not, greedy and sampled, as the first token after a
+// prompt and in verify rows, beside lanes that exclude theirs in every row
+// (excludedToken alone) and lanes that exclude none, at every lane count. The
+// excluded token leads every row, so a greedy row selects it unless it
+// excludes it. A selection with such a lane dispatches only the exclusion that
+// reads paths, and one without only the one of every row.
+void excludedAfterHeaders(MetalBackend &backend, uint32_t vocabulary) {
+  const auto stops = shardEdgeStopTokens(vocabulary);
+  Sampling sampling(vocabulary);
+  const Batch batch = makeBatch(backend, vocabulary, kLanes);
+  const uint32_t excluded = vocabulary - 7, other = vocabulary - 20;
+  // The tokens before the excluded one; no row's best is one of them.
+  std::array<uint32_t, SPLASH_EXCLUSION_CONTEXT_TOKENS> before{};
+  for (uint32_t at = 0; at < before.size(); ++at)
+    before[at] = vocabulary - 19 + at;
+  const auto best = [&](uint32_t row) { return 5 + row * 7919 % (vocabulary - 32); };
+  // A lane's kind: it excludes after the tokens before (greedy or sampled),
+  // in every row, or nowhere; and how many tokens before it waits for and
+  // how many of their first its tokens end with.
+  enum class Kind { After, SampledAfter, Every, None };
+  struct LaneCase final {
+    Kind kind;
+    uint32_t length;
+    uint32_t read;
+  };
+  std::vector<std::pair<uint32_t, uint32_t>> starts;
+  for (uint32_t length = 1; length <= SPLASH_EXCLUSION_CONTEXT_TOKENS; ++length)
+    for (uint32_t read = 0; read <= length; ++read)
+      starts.emplace_back(length, read);
+  // The lane's tokens through its anchor: another, then the first `read`.
+  const auto laneTokens = [&](const LaneCase &lane) {
+    std::vector<uint32_t> tokens{other};
+    tokens.insert(tokens.end(), before.begin(), before.begin() + lane.read);
+    return tokens;
+  };
+  // A comb: rows 1, 3, 5, ... a chain from the anchor, each even row a leaf
+  // beside the chain's next row. Chain rows go on cyclically with the tokens
+  // before, after the lane's own; every other leaf holds the chain's token at
+  // its depth, the rest another token.
+  std::array<uint32_t, kRows> parents{}, depths{}, ancestors{1};
+  for (uint32_t row = 1; row < kRows; ++row) {
+    parents[row] = row == 1 ? 0 : (row % 2 ? row - 2 : row - 1);
+    depths[row] = depths[parents[row]] + 1;
+    ancestors[row] = ancestors[parents[row]] | (1U << row);
+  }
+  const auto rowToken = [&](const LaneCase &lane, uint32_t row) {
+    return row % 2 || row % 4 == 2 ? before[(lane.read + depths[row] - 1) % lane.length] : other;
+  };
+  const auto layOutTree = [&](std::span<const LaneCase> lanes) {
+    auto *tree = static_cast<TreeRow *>(batch.buffers.treeRows.contents());
+    for (uint32_t lane = 0; lane < lanes.size(); ++lane) {
+      const LaneCase &laneCase = lanes[lane];
+      uint32_t *inputs = batch.inputTokens() + lane * kRows;
+      inputs[0] = laneTokens(laneCase).back();
+      for (uint32_t row = 0; row < kRows; ++row) {
+        tree[lane * kRows + row] = {ancestors[row], static_cast<uint16_t>(row ? parents[row] : SPLASH_TREE_ROOT),
+                                    static_cast<uint16_t>(depths[row])};
+        if (row)
+          inputs[row] = rowToken(laneCase, row);
+      }
+    }
+  };
+  const auto policiesOf = [&](std::span<const LaneCase> lanes, std::vector<uint32_t> &reads) {
+    std::vector<SamplingPolicy> policies;
+    reads.assign(lanes.size(), 0);
+    for (uint32_t lane = 0; lane < lanes.size(); ++lane) {
+      const LaneCase &laneCase = lanes[lane];
+      SamplingPolicy &policy = policies.emplace_back();
+      policy.topK = 32;
+      policy.temperature = laneCase.kind == Kind::SampledAfter ? 0.8F : 0.0F;
+      if (laneCase.kind == Kind::None)
+        continue;
+      policy.excludedToken = excluded;
+      if (laneCase.kind == Kind::Every)
+        continue;
+      const std::vector<uint32_t> tokens = laneTokens(laneCase);
+      for (uint32_t length = 0; length <= laneCase.length; ++length)
+        if (length <= tokens.size() && std::equal(before.begin(), before.begin() + length, tokens.end() - length))
+          reads[lane] |= 1U << length;
+      policy.excludedAfter = std::span(before).first(laneCase.length);
+      policy.excludedAfterRead = reads[lane];
+    }
+    return policies;
+  };
+  // Whether row `row` of lane `lane` excludes, from the whole context; a
+  // first token's row has no path.
+  const auto expected = [&](const LaneCase &laneCase, uint32_t row, bool first) {
+    if (laneCase.kind == Kind::Every || laneCase.kind == Kind::None)
+      return laneCase.kind == Kind::Every;
+    std::vector<uint32_t> context = laneTokens(laneCase);
+    if (!first)
+      for (uint32_t walk = ancestors[row] & ~1U; walk; walk &= walk - 1)
+        context.push_back(rowToken(laneCase, static_cast<uint32_t>(std::countr_zero(walk))));
+    return context.size() >= laneCase.length &&
+           std::equal(before.begin(), before.begin() + laneCase.length, context.end() - laneCase.length);
+  };
+  const auto fill = [&](size_t lanes) {
+    for (uint32_t row = 0; row < lanes * kRows; ++row) {
+      float *values = batch.row(row);
+      for (uint32_t token = 0; token < vocabulary; ++token)
+        values[token] = -4.0F + float(token % 7) * 0.01F;
+      values[best(row)] = 8.0F;
+      values[excluded] = 12.0F;
+    }
+  };
+  const auto dispatches = [](const CommandGraph &graph, const char *name) {
+    return std::ranges::count(graph.dispatches(), std::string(name), &splash::metal::ComputeDispatch::pipelineName);
+  };
+  const auto check = [&](std::span<const LaneCase> lanes, uint32_t row, uint32_t lane, bool first,
+                         const std::string &where) {
+    const uint32_t token = batch.outputTokens()[row];
+    const bool excludes = expected(lanes[lane], row % kRows, first);
+    if (lanes[lane].kind == Kind::SampledAfter)
+      require(!excludes || (token < vocabulary && token != excluded), where + ": an excluding row drew its token");
+    else
+      require(token == (excludes ? best(row) : excluded),
+              where + ": row " + std::to_string(row % kRows) + " of lane " + std::to_string(lane) +
+                  (excludes ? " selected its excluded token" : " skipped a token it does not exclude"));
+  };
+  std::fill(batch.uniforms(), batch.uniforms() + kLanes * kUniforms, 0.5F);
+  const auto run = [&](std::span<const LaneCase> lanes, const std::string &where) {
+    std::vector<uint32_t> reads;
+    const std::vector<SamplingPolicy> policies = policiesOf(lanes, reads);
+    const bool after = std::ranges::any_of(lanes, [](const LaneCase &lane) {
+      return lane.kind == Kind::After || lane.kind == Kind::SampledAfter;
+    });
+    const bool every = std::ranges::any_of(lanes, [](const LaneCase &lane) { return lane.kind == Kind::Every; });
+    // The first token after a prompt, at each lane's last row.
+    layOutTree(lanes);
+    fill(lanes.size());
+    batch.poison();
+    CommandGraph initial;
+    sampling.addInitial(initial, policies, batch.buffers, initialRows(lanes.size(), kRows - 1), stops, {});
+    require(dispatches(initial, "decode_sample_exclude_after") == (after ? 1 : 0) &&
+                dispatches(initial, "decode_sample_exclude") == (!after && every ? 1 : 0),
+            where + ": the first token's exclusion dispatch is wrong");
+    static_cast<void>(backend.submitCommandAsync(initial.dispatches()).wait());
+    for (uint32_t lane = 0; lane < lanes.size(); ++lane)
+      check(lanes, lane * kRows + kRows - 1, lane, true, where + ", first token");
+    // Verify rows.
+    layOutTree(lanes);
+    fill(lanes.size());
+    batch.poison();
+    CommandGraph verify;
+    sampling.addVerify(verify, policies, batch.buffers, layOut(batch.buffers, blocks(lanes.size())), stops, {});
+    require(dispatches(verify, "decode_sample_exclude_after") == (after ? 1 : 0) &&
+                dispatches(verify, "decode_sample_exclude") == (!after && every ? 1 : 0),
+            where + ": a verify's exclusion dispatch is wrong");
+    static_cast<void>(backend.submitCommandAsync(verify.dispatches()).wait());
+    for (uint32_t row = 0; row < lanes.size() * kRows; ++row)
+      check(lanes, row, row / kRows, false, where + ", verify");
+  };
+
+  // Every length and read start, each beside a sampled lane, a lane that
+  // excludes in every row and one that excludes none.
+  for (const auto &[length, read] : starts) {
+    const std::array<LaneCase, 4> lanes{LaneCase{Kind::After, length, read}, LaneCase{Kind::SampledAfter, length, read},
+                                        LaneCase{Kind::Every, 1, 0}, LaneCase{Kind::None, 1, 0}};
+    run(lanes, "length " + std::to_string(length) + " read " + std::to_string(read));
+  }
+  // Every lane count, its lanes of every kind and start; and lanes that wait
+  // for nothing dispatch only the exclusion of every row.
+  for (const uint32_t count : checkedLanes(kLanes)) {
+    std::vector<LaneCase> lanes;
+    for (uint32_t lane = 0; lane < count; ++lane) {
+      const auto [length, read] = starts[(lane * 7) % starts.size()];
+      lanes.push_back({static_cast<Kind>(lane % 4), length, read});
+    }
+    run(lanes, std::to_string(count) + " lanes");
+    for (LaneCase &lane : lanes)
+      if (lane.kind == Kind::After || lane.kind == Kind::SampledAfter)
+        lane.kind = Kind::Every;
+    run(lanes, std::to_string(count) + " lanes that wait for nothing");
   }
 }
 
@@ -3245,6 +3466,39 @@ void keptCandidatesAlone(MetalBackend &backend) {
     }
 }
 
+// A sampled verify row whose draft drew its lane's excluded token
+// (SamplingPolicy::excludedToken) as a child, with nine tenths of the draft's
+// mass, rejects it: the exclusion leaves the child no probability. On a row
+// of excludedTokens' logits, where the target without the exclusion holds
+// about 0.993 on that token and so accepts it at the test's uniform of 0.5,
+// the row then draws its best token.
+void excludedChild(MetalBackend &backend, uint32_t vocabulary) {
+  Sampling sampling(vocabulary);
+  const Batch batch = makeBatch(backend, vocabulary, 1);
+  const uint32_t excluded = vocabulary - 7, best = 5;
+  float *logits = batch.row(0);
+  for (uint32_t token = 0; token < vocabulary; ++token)
+    logits[token] = -4.0F + float(token % 7) * 0.01F;
+  logits[best] = 8.0F;
+  logits[excluded] = 12.0F;
+  Children children;
+  for (uint32_t i = 0; i < kCandidates; ++i) {
+    children.ids[i] = i == 0 ? excluded : 100 + 3 * i;
+    children.q[i] = i == 0 ? 0.9 : 0.1 / (kCandidates - 1);
+  }
+  children.draws = {0};
+  setChildren(batch, 0, 0, 0, children);
+  std::fill(batch.uniforms(), batch.uniforms() + kUniforms, 0.5F);
+  SamplingPolicy policy{32, 0.8F};
+  policy.excludedToken = excluded;
+  batch.poison();
+  CommandGraph graph;
+  sampling.addVerify(graph, {&policy, 1}, batch.buffers, layOut(batch.buffers, blocks(1)), kStopTokens, {});
+  static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
+  require(batch.outputTokens()[0] == best,
+          "a row whose draft drew its excluded token selected " + std::to_string(batch.outputTokens()[0]));
+}
+
 // The targets and drafts of the trees the Monte Carlo checks draw: an
 // anchor's logits and its distribution under a policy, and those of each of
 // its candidates as a child; the rows below a child, alike. The anchor's
@@ -3917,6 +4171,10 @@ int main(int argc, char **argv) {
       excludedStopTokens(backend, vocabulary);
       stage = "excluded tokens, vocabulary " + std::to_string(vocabulary);
       excludedTokens(backend, vocabulary);
+      stage = "an excluded child, vocabulary " + std::to_string(vocabulary);
+      excludedChild(backend, vocabulary);
+      stage = "excluded tokens after headers, vocabulary " + std::to_string(vocabulary);
+      excludedAfterHeaders(backend, vocabulary);
       stage = "thinking cutoffs, vocabulary " + std::to_string(vocabulary);
       thinkingCutoffs(backend, vocabulary);
     }

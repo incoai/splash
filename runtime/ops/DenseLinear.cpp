@@ -88,8 +88,10 @@ void DenseLinear::requireWeights(const DenseWeights &weights, uint32_t outputSiz
                                 " x " + std::to_string(kInputMultiple));
   if (weights.isQuantized()) {
     const QuantizedSegment &q = weights.quantized;
-    if (q.formatId != GGUF_FMT_Q80 || q.outputSize != outputSize || q.inputSize != inputSize)
-      throw std::invalid_argument(name + " is not Q8_0 planes of " + std::to_string(outputSize) + " x " +
+    // The formats the dense instances are compiled for (gguf_linear.metal).
+    if ((q.formatId != GGUF_FMT_Q80 && q.formatId != GGUF_FMT_Q41) || q.outputSize != outputSize ||
+        q.inputSize != inputSize)
+      throw std::invalid_argument(name + " is not Q8_0 or Q4_1 planes of " + std::to_string(outputSize) + " x " +
                                   std::to_string(inputSize));
     requireSegmentPlanes(q, name);
   } else {

@@ -216,6 +216,8 @@ struct ProjectionCalibration final {
   uint32_t int8WholeStackWeights = kNever;
   uint32_t int8PairStackWeights = kNever;
   uint32_t int8PairQ80Inputs = kNever;
+  // Minimum column tiles per core for one 48-row group on unsplit plain Q4_K decode.
+  uint32_t q4kWideFromTiles = kNever;
 };
 
 struct FloatTileCalibration final {
@@ -686,6 +688,9 @@ inline constexpr ProjectionCalibration kApple10Projection{
     .int8StackWaves = kApple10Int8StackWaves,
     .int8WholeStackWeights = kApple10Int8WholeStackWeights,
     .int8PairStackWeights = kApple10Int8PairStackWeights,
+    // On the 20-core M5 Pro, sharing the weights across three fragments wins on wide grids
+    // (4096-8704 columns), but costs a quarter more at 512 columns.
+    .q4kWideFromTiles = 6,
 };
 
 // The 32-core M5 Max's row, which the 40-core one, unmeasured, takes too.
@@ -698,6 +703,7 @@ inline constexpr ProjectionCalibration kApple10LargeProjection = [] {
   // most). Of 256 to 3072 inputs they took 6% less on the mean of 40, 31% less to
   // 8% more, the less the fewer their inputs.
   row.matrixSplits.rowsPerByte = 80;
+  row.q4kWideFromTiles = kNever;
   return row;
 }();
 
@@ -742,6 +748,7 @@ inline constexpr ProjectionCalibration kApple11Projection = [] {
   row.int8LongWalkInputs = kApple11Int8LongWalkInputs;
   row.int8PairQ80Inputs = kApple11Int8PairQ80Inputs;
   row.matrixSplits.pairedTailFromInputs = kApple11PairedTailInputs;
+  row.q4kWideFromTiles = kNever;
   return row;
 }();
 

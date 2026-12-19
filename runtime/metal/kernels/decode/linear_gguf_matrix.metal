@@ -292,7 +292,7 @@ inline void project_trellis(device const bfloat *input, device const uint *tiles
 
 // Grid (the tensor's columns / GGUF_COLUMN_COLUMNS x row groups (gguf_matrix::walk), K partitions), a mix's (_u) its
 // output's hidden columns and one partition; GGUF_COLUMN_THREADS threads; a plan of up to 16 rows runs one group of one
-// fragment (_m16), of up to 32 one of two (_m32), a plan of more walked groups of two (_w32), and the input buffer
+// fragment (_m16), up to 32 one of two (_m32), and more walked pairs (_w32) or one triple (_m48). The input buffer
 // holds the fragments the rows fill (ops::matrixStorageRows). Bindings: input, the tensor's planes (w0, w1, meta),
 // output; then the residual (_r), the gate scratch (_g) or the normalized streams (_u), none for _a and _l; then the
 // split partials and counters (any buffer when unsplit) and GgufMatrixParams.
@@ -359,6 +359,9 @@ inline void project_trellis(device const bfloat *input, device const uint *tiles
 GGUF_MATRIX_ROWS(1, false, m16)
 GGUF_MATRIX_ROWS(2, false, m32)
 GGUF_MATRIX_ROWS(2, true, w32)
+// Unsplit plain Q4_K projections of 33-48 rows can share one group instead of walking two.
+GGUF_MATRIX_PLAIN(gguf_matrix_a_m48, EpNone, bfloat, 3, false)
+GGUF_MATRIX_FUSED(gguf_matrix_fused_m48, 3, false)
 #undef GGUF_MATRIX_ROWS
 // An oQh projection (gguf_matrix::project_trellis): grid (its segments' output blocks, K partitions),
 // trellis_tile_threads(Staged) threads; of up to R rows (_m<R>, ops::trellisKernelRows), the instances `s` staging their

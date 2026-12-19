@@ -398,6 +398,7 @@ struct Inkling2LoopLayout final : QwenHybridLayout {
     // An application slides as its weight layer does; none rotates.
     slidingLayers = schedule().slidingApplications();
     unrotatedLayers = (uint64_t{1} << layers) - 1;
+    loraAdapters = false;
   }
 
   // Its loop's shape and schedule (the order of its applications and what

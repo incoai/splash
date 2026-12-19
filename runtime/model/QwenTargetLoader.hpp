@@ -15,6 +15,7 @@
 #include <cstdint>
 #include <functional>
 #include <initializer_list>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <variant>
@@ -34,22 +35,37 @@ inline constexpr uint64_t kFloat32Bytes = 4;
 // (model/SafetensorsImage.hpp) keep its grouped value heads, and its norms
 // bf16 as stored or F32 as safetensors::float32Norms says: the 1 + w of norms
 // stored 1 below their multipliers, or widened for a geometry whose kernels
-// read F32 norms alone.
+// read F32 norms alone. The norms of either are of the layout's epsilon
+// (QwenTargetDimensions::rmsEpsilon), which whoever makes a format states: it
+// has no default, and a norm of no epsilon names no kernel (ops::normKernel).
 struct BlockTargetFormat final {
   bool float32Norms = true;
   ops::GdnHeadOrder gdnOutputOrder = ops::GdnHeadOrder::Tiled;
+  double rmsEpsilon;
 
-  [[nodiscard]] ops::NormWeights norm(WeightFile &file, uint32_t width, std::string_view label) const {
-    return readNorm(file, width, float32Norms, label);
+  // A norm of the layout's epsilon, or of `epsilon` where the layout states
+  // another for it (a post norm's).
+  [[nodiscard]] ops::NormWeights norm(WeightFile &file, uint32_t width, std::string_view label,
+                                      std::optional<double> epsilon = std::nullopt) const {
+    return readNorm(file, width, float32Norms, label, epsilon.value_or(rmsEpsilon));
   }
   [[nodiscard]] ops::Projection projection(WeightFile &file, uint32_t outputSize,
                                            uint32_t inputSize, std::string_view label) const {
     return readBlockProjection(file, outputSize, inputSize, label);
   }
+  // A tensor of a fused projection, by its label: the image's next segment,
+  // or with `columns` its next segments up to that many output columns, as an
+  // image holds rows it gathered from sources of several formats, a segment
+  // a format (gguf::Section::gathered).
+  struct FusedTensor final {
+    constexpr FusedTensor(const char *label, uint32_t columns = 0) : label(label), columns(columns) {}
+    std::string_view label;
+    uint32_t columns;
+  };
   // The tensors, which may leave padding columns past the last one
   // (LinearGguf.cpp requireSegments).
   [[nodiscard]] ops::Projection fused(WeightFile &file, uint32_t outputSize, uint32_t inputSize,
-                                      std::initializer_list<std::string_view> tensors) const;
+                                      std::initializer_list<FusedTensor> tensors) const;
   [[nodiscard]] ops::EmbeddingWeights embedding(WeightFile &file, uint32_t outputSize,
                                                 uint32_t inputSize) const {
     return readBlockEmbedding(file, outputSize, inputSize, "embedding");
@@ -62,7 +78,11 @@ struct BlockTargetFormat final {
                                              const QwenTargetDimensions &target,
                                              bool fullAttention);
 // An attention layer's: its fused q, k and v projection, the q and k norms
-// and its output projection.
+// and its output projection. A gated attention's q tensor holds each head's
+// gates after its queries; where they follow every head's queries instead
+// (attentionGatesAfterQueries), they are rows of their own, a segment of
+// their own in an image whose source gave them another format than the
+// queries'.
 [[nodiscard]] QwenAttentionWeights readQwenAttention(WeightFile &file, const BlockTargetFormat &format,
                                                      const QwenTargetDimensions &target);
 
@@ -89,10 +109,14 @@ struct MoeExperts final {
 
 // Reads, into `result`, the head of a target whose last layer's rows read a
 // final norm, then its token embedding: the images after its layers'.
-template <class Weights, class Layout, class Files>
-void readQwenTargetHead(Weights &result, const Layout &layout, Files &&files, const BlockTargetFormat &format) {
+// `before` reads the sections a family's head image holds before the final
+// norm (Muse Glimmer's token rows' norm).
+template <class Weights, class Layout, class Files, class Before = void (*)(WeightFile &)>
+void readQwenTargetHead(Weights &result, const Layout &layout, Files &&files, const BlockTargetFormat &format,
+                        Before before = [](WeightFile &) {}) {
   {
     WeightFile file = files.head();
+    before(file);
     result.finalNorm = format.norm(file, layout.hiddenSize, "final-norm");
     result.logitsProjection =
         format.projection(file, layout.vocabularySize, layout.hiddenSize, "logits");
@@ -195,10 +219,10 @@ template <class Layout> void requireQwenLayout(const Layout &layout) {
 
 // Checks the layout and loads a target from its files: a MoE target's routed
 // experts open first (openMoeExperts), then `read` reads the weights, called
-// with the files' loader, their format and the experts (readQwenTargetWeights,
-// or a family's own order). The target's allocations are all that loading it
-// allocates, its expert store's among them, and its fingerprint is its
-// files'.
+// with the files' loader, their format, of the layout's epsilon, and the
+// experts (readQwenTargetWeights, or a family's own order). The target's
+// allocations are all that loading it allocates, its expert store's among
+// them, and its fingerprint is its files'.
 template <class Weights, class Layout, class Read>
 [[nodiscard]] Weights
 loadQwenTarget(metal::MetalBackend &backend, const Layout &layout, const QwenTargetFiles &files, Read read) {
@@ -208,9 +232,10 @@ loadQwenTarget(metal::MetalBackend &backend, const Layout &layout, const QwenTar
       layout.ffnKind == QwenFfnKind::SparseMoe ? openMoeExperts(backend, files, layout) : MoeExperts{};
   Weights weights = [&] {
     if (const auto *gguf = std::get_if<std::reference_wrapper<GgufTargetLoader>>(&files))
-      return read(gguf->get(), BlockTargetFormat{}, experts);
+      return read(gguf->get(), BlockTargetFormat{.rmsEpsilon = layout.rmsEpsilon}, experts);
     SafetensorsTargetLoader &safetensors = std::get<std::reference_wrapper<SafetensorsTargetLoader>>(files).get();
-    return read(safetensors, BlockTargetFormat{safetensors.float32Norms(), ops::GdnHeadOrder::Grouped}, experts);
+    return read(safetensors,
+                BlockTargetFormat{safetensors.float32Norms(), ops::GdnHeadOrder::Grouped, layout.rmsEpsilon}, experts);
   }();
   weights.experts = experts.store;
   weights.manifestFingerprintSha256 = weightManifestFingerprint(weights.files);

@@ -471,7 +471,7 @@ kernel void gguf_prefill_u(device bfloat *input [[buffer(0)]], device uchar *w0 
   });
 }
 
-// The dense instances (ops::DenseLinear), of a vision image's quantized format, Q8_0: each sum through the dense
+// The dense instances (ops::DenseLinear), of a vision image's quantized formats, Q8_0 and Q4_1: each sum through the dense
 // epilogue (kernels/common/dense_epilogue.h) with the output's bias, and LayerScale for the scaled residual (buffer
 // 6, bias for the rest, which read none), into bf16 rows or the fp32 residual rows of p.output_size columns, for
 // rows p.first_row <= r < p.rows. The plain instances store every row of their groups; the _bounded ones store the rows
@@ -505,6 +505,7 @@ kernel void gguf_prefill_u(device bfloat *input [[buffer(0)]], device uchar *w0 
   GGUF_PREFILL_DENSE_EPILOGUE(F, f, _residual, DenseResidual, float)                                               \
   GGUF_PREFILL_DENSE_EPILOGUE(F, f, _scaled_residual, DenseScaledResidual, float)
 GGUF_PREFILL_DENSE_FORMAT(FmtQ80, q80)
+GGUF_PREFILL_DENSE_FORMAT(FmtQ41, q41)
 #undef GGUF_PREFILL_DENSE_FORMAT
 #undef GGUF_PREFILL_DENSE_EPILOGUE
 #undef GGUF_PREFILL_DENSE

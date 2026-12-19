@@ -17,6 +17,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <initializer_list>
 #include <iostream>
 #include <stdexcept>
@@ -57,6 +58,8 @@ model::DFlashDraftLayout draftOf() {
     return test::flintDraft();
   else if constexpr (std::is_same_v<Weights, model::Inkling2LoopWeights>)
     return test::inkling2Draft();
+  else if constexpr (std::is_same_v<Weights, model::MuseGlimmerWeights>)
+    return test::museGlimmerDraft();
   else
     return test::qwen3_8Draft();
 }
@@ -75,7 +78,17 @@ model::LoadedModel loadedModel(const decltype(Weights::layout) &family = {},
   };
   const auto &layout = target.layout;
   target.logitsProjection = projection(layout.vocabularySize, layout.hiddenSize);
-  if constexpr (std::is_same_v<Weights, model::Inkling2LoopWeights>) {
+  if constexpr (std::is_same_v<Weights, model::MuseGlimmerWeights>) {
+    // Every layer its attention and its dense FFN.
+    target.layers.resize(layout.layers);
+    for (auto &layer : target.layers) {
+      layer.mixer.inputProjection = projection(layout.packedFullWidth, layout.hiddenSize);
+      layer.mixer.outputProjection = projection(layout.hiddenSize, layout.attentionWidth);
+      layer.gateProjection = projection(layout.intermediateSize, layout.hiddenSize);
+      layer.upProjection = layer.gateProjection;
+      layer.downProjection = projection(layout.hiddenSize, layout.intermediateSize);
+    }
+  } else if constexpr (std::is_same_v<Weights, model::Inkling2LoopWeights>) {
     const auto floatProjection = [](uint32_t n, uint32_t k) {
       return ops::Projection(n, k, ops::BlockWeights{{ops::QuantizedSegment::floats(n, k, {})}});
     };
@@ -390,16 +403,17 @@ void checkPrefillInt8Scratch() {
 }
 
 // Where a start gives no --activations its model's family gives the default (ModelDescriptor::activations):
-// bf16 for Inkling-2 and Qwen4-35B-A3B, auto's int8 paths for every other family. So on a GPU with int8-activation paths (Apple10,
-// Apple11) Inkling-2's plans by default run an af4g64 projection's 2048-row chunk on the bf16 prefill tile and score
-// no INT8 queries after 32K tokens, --activations auto gives it both as it gives every family, and a Qwen
-// target's default takes both as it did.
+// bf16 for Inkling-2, Qwen4-35B-A3B and Muse Glimmer, auto's int8 paths for every other family. So on a GPU with
+// int8-activation paths (Apple10, Apple11) Inkling-2's plans by default run an af4g64 projection's 2048-row chunk
+// on the bf16 prefill tile and score no INT8 queries after 32K tokens, --activations auto gives it both as it
+// gives every family, and a Qwen target's default takes both as it did.
 void checkFamilyActivations() {
   uint32_t families = 0;
   model::forEachFamily([&](const auto &layout) {
     model::ModelDescriptor descriptor;
     descriptor.target = layout;
     const bool bf16 = std::is_same_v<std::decay_t<decltype(layout)>, model::Inkling2LoopLayout> ||
+                      std::is_same_v<std::decay_t<decltype(layout)>, model::MuseGlimmerLayout> ||
                       std::string_view(layout.family) == std::string_view(model::kQwen4_35BLayout.family);
     require(descriptor.activations() == (bf16 ? ops::Int8Activations::Off : ops::Int8Activations::On),
             std::string(layout.family) + " has another default of --activations than its family's");
@@ -500,7 +514,8 @@ void checkLaneScratch(const model::LoadedModel &loaded) {
 // A draft step's logits, a block of the head's rows of its lanes' narrowest
 // vocabulary and one of those each wider one adds (DFlashDraft::addHead), lie
 // in the decode arena's slice of its lanes whatever vocabularies they take:
-// most where every lane proposes from the whole one.
+// most where every lane proposes from the whole one. A family without subsets
+// (Muse Glimmer) has that one block alone.
 void checkDraftLogits(const model::LoadedModel &loaded) {
   const auto geometry = model::RuntimeGeometry::from(loaded, kv::Format::Int8, ops::GdnStateFormat::Float32,
                                                      model::StreamedParts::loaded(loaded),
@@ -520,7 +535,7 @@ void checkDraftLogits(const model::LoadedModel &loaded) {
         uint64_t bytes = 0;
         for (const uint32_t columns : {narrow, subset - narrow, target.vocabularySize - subset})
           for (ops::ProjectionShape shape : target.decodeProjections)
-            if (shape.outputSize == subset && shape.inputSize == target.hiddenSize && !shape.planOutputs) {
+            if (columns && shape.outputSize == subset && shape.inputSize == target.hiddenSize && !shape.planOutputs) {
               shape.outputSize = columns;
               shape.planOutputs = subset;
               bytes += uint64_t{plans.decodeLinear().headStorageRows(lanes * model::kDraftProposalTokens, shape)} *
@@ -767,6 +782,10 @@ void checkDecodeArenaPages(const model::LoadedModel &loaded) {
 // context tables lie over its target's transient layer workspace
 // (prefillContextTensor), which takes 48 MiB off Qwen3.8-27B's, 24 MiB off
 // Qwen3.6-35B-A3B's, 28 MiB off Flash-Next's and 26 MiB off Inkling-2-Mini's.
+// Muse Glimmer's first hidden rows are its fp32 residual stream
+// (QwenTargetDimensions::residualElement), twice a bf16 stream's bytes: 0.85
+// MB more in its decode arena (four lanes' 64 rows of 6,656 values) and 27.3
+// MB more in its prefill arena (of 2,048 rows).
 void checkArenasHoldTheirLanes(const char *name, const model::LoadedModel &loaded, std::array<uint64_t, 2> decode,
                                std::array<uint64_t, 3> prefill) {
   const model::StreamedParts parts = model::StreamedParts::loaded(loaded);
@@ -1123,6 +1142,53 @@ void checkGdnWidths() {
           "an inconsistent dense layout was accepted");
 }
 
+// Muse Glimmer's layers as its own target runs them: 52 that attend through
+// the shared attention, none of GDN state, three of every four over the 2047
+// keys before a row with RoPE and the fourth over every key without; no MoE
+// block, and a dense FFN each, which ends in a post norm: the Neural Engine's
+// split is offered every one (aneFfnLayers), and their gate and up
+// projections are the geometry's.
+// Its norms' epsilons are the constants their kernels are compiled for; its
+// drafts take its head's tokens and no softcap, and the head its softcap.
+void checkMuseGlimmer() {
+  const model::LoadedModel loaded = loadedModel<model::MuseGlimmerWeights>();
+  const auto &weights = std::get<model::MuseGlimmerWeights>(loaded.target);
+  const model::QwenTargetGeometry geometry =
+      model::qwenTargetGeometry(weights, loaded.draft.layout.targetLayerIds());
+  require(geometry.valid() && geometry.kvLayout.attentionLayers == 52 && !geometry.stateLayout.layers &&
+              geometry.kvLayout.windowTokens == 2047 && std::popcount(geometry.kvLayout.windowedLayers) == 39,
+          "Muse Glimmer's geometry is not its 52 attention layers', 39 of them windowed");
+  for (uint32_t layer = 0; layer < geometry.layers; ++layer) {
+    const bool full = layer % 4 == 3;
+    require(geometry.attentionVariant(layer) ==
+                ops::AttentionVariant{.rotated = !full, .windowTokens = full ? 0u : 2047u},
+            "Muse Glimmer's layer " + std::to_string(layer) + " attends as another variant");
+    require(!model::qwenMoeBlock(weights.layers[layer]) && model::denseFfn(weights.layers[layer]),
+            "Muse Glimmer's layer " + std::to_string(layer) + " offers a MoE block, or no dense FFN");
+  }
+  require(model::aneFfnLayers(loaded).size() == 52 && !geometry.gateUpProjections.empty() &&
+              !weights.layout.ffnEndsOnResidual,
+          "the Neural Engine's split was not offered Muse Glimmer's FFNs, which end in a post norm, or its geometry "
+          "lacks their gate and up");
+  require(weights.layout.rmsEpsilon == SPLASH_RMS_EPSILON_E5 &&
+              weights.layout.postNormEpsilon == SPLASH_RMS_EPSILON_E8 &&
+              loaded.draft.layout.rmsEpsilon == SPLASH_RMS_EPSILON_E5 &&
+              loaded.draft.layout.attentionShape().epsilon == SPLASH_RMS_EPSILON_E5 &&
+              test::qwen3_8Draft().attentionShape().epsilon == SPLASH_RMS_EPSILON &&
+              model::Qwen3_8Layout{}.rmsEpsilon == SPLASH_RMS_EPSILON,
+          "a family's norms are of another epsilon than their kernels'");
+  // Its drafts' finish beside its head's; every other family's drafts take
+  // their head's, Inkling-2-Mini's its softcap.
+  const auto finishes = [](const model::QwenTargetDimensions &target, float softcap, float draftSoftcap) {
+    const ops::LogitFinishValues head = target.logitFinish(), draft = target.draftLogitFinish();
+    return head.softcap == softcap && draft.softcap == draftSoftcap && head.tokens == target.tokens() &&
+           draft.tokens == target.tokens();
+  };
+  require(finishes(geometry, 20.0F, 0.0F) && finishes(model::Qwen3_8Layout{}, 0.0F, 0.0F) &&
+              finishes(model::Inkling2LoopLayout{}, 30.0F, 30.0F),
+          "a family's drafts take another finish than theirs");
+}
+
 // A family's drafts' subsets of its vocabulary (draftVocabulary and
 // narrowDraftVocabulary) lie in it, whole tiles of its head's rows, or the
 // layout is refused before loading, rather than its logits width wrapping:
@@ -1306,6 +1372,7 @@ int main() {
     checkUnsizedProjection();
     checkCaptureLayers();
     checkGdnWidths();
+    checkMuseGlimmer();
     checkDraftVocabulary();
     checkNarrowDraftArenas<model::Qwen3_8Weights>("Qwen3.8-27B", {}, test::qwen3_8Draft());
     checkNarrowDraftArenas<model::Qwen3_6MoeWeights>("Qwen3.6-35B-A3B", {}, test::qwen3_6MoeDraft());
@@ -1319,6 +1386,7 @@ int main() {
     checkDraftGateScratch(loadedModel<model::Qwen3_6MoeWeights>());
     checkDraftGateScratch(loadedModel<model::Qwen3_6MoeWeights>(model::kQwen3_5_122BLayout, test::qwen3_5_122BDraft()));
     checkDraftGateScratch(loadedModel<model::Qwen4ExpWeights>());
+    checkDraftGateScratch(loadedModel<model::MuseGlimmerWeights>());
     checkYarnGeometry();
     checkIndexTables();
     checkSpilledKvGeometry();
@@ -1328,9 +1396,11 @@ int main() {
     checkFamilyActivations();
     checkDraftLogits(loadedModel<model::Qwen3_8Weights>());
     checkDraftLogits(loadedModel<model::Qwen3_6MoeWeights>());
+    checkDraftLogits(loadedModel<model::MuseGlimmerWeights>());
     checkLaneScratch(loadedModel<model::Qwen3_8Weights>());
     checkLaneScratch(loadedModel<model::Qwen3_6MoeWeights>());
     checkLaneScratch(loadedModel<model::Qwen3_6MoeWeights>(model::kQwen3_5_122BLayout, test::qwen3_5_122BDraft()));
+    checkLaneScratch(loadedModel<model::MuseGlimmerWeights>());
     // Decode arenas: a layer's transient tensors share one region by phase (TargetArena), and the draft
     // selector's partial ids and values are sized for its most shards (32), two buffers of four lanes' 28 positions.
     checkArenasHoldTheirLanes("Qwen3.8-27B", loadedModel<model::Qwen3_8Weights>(), {137'478'144, 120'586'240},
@@ -1343,6 +1413,8 @@ int main() {
                               {136'413'184, 127'827'968}, {787'136'512, 669'974'528, 669'974'528});
     checkArenasHoldTheirLanes("Inkling-2-Mini", loadedModel<model::Inkling2LoopWeights>(),
                               {148'275'200, 143'900'672}, {470'155'264, 382'812'160, 382'812'160});
+    checkArenasHoldTheirLanes("Muse-Glimmer-1.5-30B", loadedModel<model::MuseGlimmerWeights>(),
+                              {124'043'264, 104'136'704}, {481'427'456, 461'520'896, 461'520'896});
     checkShardedSelectionScratch();
     checkTargetArenaTransientAliasing("Qwen3.8-27B", loadedModel<model::Qwen3_8Weights>());
     checkTargetArenaTransientAliasing("Qwen3.6-35B-A3B", loadedModel<model::Qwen3_6MoeWeights>());
@@ -1355,10 +1427,13 @@ int main() {
                                                                          test::qwen4_35bDraft()));
     checkTargetArenaTransientAliasing("Flint", loadedModel<model::FlintWeights>());
     checkTargetArenaTransientAliasing("Inkling-2-Mini", loadedModel<model::Inkling2LoopWeights>());
+    checkTargetArenaTransientAliasing("Muse-Glimmer-1.5-30B", loadedModel<model::MuseGlimmerWeights>());
     checkDecodeArenaPages(loadedModel<model::Qwen3_8Weights>());
     checkDecodeArenaPages(loadedModel<model::Qwen3_6MoeWeights>());
+    checkDecodeArenaPages(loadedModel<model::MuseGlimmerWeights>());
     checkDecodeStepRows(loadedModel<model::Qwen3_8Weights>());
     checkDecodeStepRows(loadedModel<model::Qwen3_6MoeWeights>());
+    checkDecodeStepRows(loadedModel<model::MuseGlimmerWeights>());
     checkDecodeStepMoe(loadedModel<model::Qwen3_6MoeWeights>());
     checkMoeInt8Passes(loadedModel<model::Qwen3_6MoeWeights>());
     checkDecodeStepMoe(loadedModel<model::Qwen3_6MoeWeights>(model::kQwen3_5_122BLayout, test::qwen3_5_122BDraft()));

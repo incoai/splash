@@ -152,8 +152,10 @@ __attribute__((always_inline)) inline void splash_chunk_store_partials(device fl
 // out-projection's input, of the `active` fused rows of sequence s of one KV
 // head from `first` on: each times its weight in `scales` over its denominator
 // in `rescale`, and gated by its query head's gate in its packed row where the
-// layer is Gated.
-template <ushort M, uint KVHeads, uint QueryHeadsPerKVHead, uint HeadDim, bool Gated, class Scratch, class Running>
+// layer is Gated, after the head's queries or with GatesAfterQueries after
+// every head's (splash_attention_output_row).
+template <ushort M, uint KVHeads, uint QueryHeadsPerKVHead, uint HeadDim, bool Gated, bool GatesAfterQueries = false,
+          class Scratch, class Running>
 __attribute__((always_inline)) inline void splash_chunk_write_rows(
     device bfloat *hidden, device const bfloat *packed_qkv, constant SplashAttentionParams &params, uint s,
     SplashAttentionRows rows, uint kv_head, uint first, uint active, threadgroup const Scratch &scratch,
@@ -180,7 +182,8 @@ __attribute__((always_inline)) inline void splash_chunk_write_rows(
     if constexpr (Gated) {
       constexpr uint PackedStride = (QHeads * 2 + 2 * KVHeads) * HeadDim;
       const vec<bfloat, Run> gates = *reinterpret_cast<device const vec<bfloat, Run> *>(
-          packed_qkv + output.packed * PackedStride + (head * 2 + 1) * HeadDim + column);
+          packed_qkv + output.packed * PackedStride +
+          (GatesAfterQueries ? (QHeads + head) * HeadDim : (head * 2 + 1) * HeadDim) + column);
 #pragma unroll
       for (ushort i = 0; i < Run; ++i)
         value[i] = bfloat(float(value[i]) * splash_sigmoid(float(gates[i])));
@@ -260,7 +263,8 @@ inline SplashChunkPart splash_chunk_part(constant SplashAttentionChunkParams &ch
 // Split `split` of a part (`part`), of dispatch sequence s and KV head kv_head,
 // over its pages. A part that writes rows puts them in the
 // out-projection's input as a reduce does: gated by its query head's gate in
-// its packed row where the layer is Gated, with the layer's sinks, one a query
+// its packed row where the layer is Gated (GatesAfterQueries: where the
+// gates follow every head's queries), with the layer's sinks, one a query
 // head, where the layer has them; another's partials and statistics
 // ({reference, sum}, in the scores' natural units) go to its slot for the
 // reduce, and where the part pauses, the reference in its own units, for the
@@ -268,7 +272,7 @@ inline SplashChunkPart splash_chunk_part(constant SplashAttentionChunkParams &ch
 // int32; the codes lie in the part's own slot, which nothing else reads
 // before its output.
 template <uint KVHeads, uint QueryHeadsPerKVHead, uint HeadDim, uint Window, bool Gated, typename CacheElement,
-          bool Int8Queries, class... Sinks>
+          bool Int8Queries, bool GatesAfterQueries = false, class... Sinks>
 inline void splash_attention_chunk_split(
     device bfloat *queries, device float *partials, device float *statistics, device const bfloat *packed_qkv,
     device bfloat *hidden, constant SplashAttentionChunkParams &chunk, constant ulong *page_tables, uint s,
@@ -560,7 +564,7 @@ inline void splash_attention_chunk_split(
   if (!part.writes_rows || part.pauses)
     splash_chunk_store_partials<M, D>(state, running, simd_group);
   else
-    splash_chunk_write_rows<M, KVHeads, QueryHeadsPerKVHead, HeadDim, Gated>(
+    splash_chunk_write_rows<M, KVHeads, QueryHeadsPerKVHead, HeadDim, Gated, GatesAfterQueries>(
         hidden, packed_qkv, params, s, rows, kv_head, part.first, part.active, scratch, running, simd_group);
 }
 
@@ -588,7 +592,7 @@ __attribute__((always_inline)) inline SplashChunkPlace splash_chunk_place(consta
 
 // The split of a chunk's dispatch.
 template <uint KVHeads, uint QueryHeadsPerKVHead, uint HeadDim, uint Window, bool Gated, typename CacheElement,
-          bool Int8Queries, class... Sinks>
+          bool Int8Queries, bool GatesAfterQueries = false, class... Sinks>
 inline void splash_attention_chunk_phase(
     device bfloat *queries, device float *partials, device float *statistics, device const bfloat *packed_qkv,
     device bfloat *hidden, device const SplashLaneRows *layout, constant SplashAttentionChunkParams &chunk,
@@ -605,7 +609,8 @@ inline void splash_attention_chunk_phase(
       splash_chunk_part<KVHeads, QueryHeadsPerKVHead, Window>(chunk, s, rows, kv_head, place.part);
   if (!part.active || split >= part.written)
     return;
-  splash_attention_chunk_split<KVHeads, QueryHeadsPerKVHead, HeadDim, Window, Gated, CacheElement, Int8Queries>(
+  splash_attention_chunk_split<KVHeads, QueryHeadsPerKVHead, HeadDim, Window, Gated, CacheElement, Int8Queries,
+                               GatesAfterQueries>(
       queries, partials, statistics, packed_qkv, hidden, chunk, page_tables, s, rows, kv_head, part, split, scratch,
       lane, simd_group, sinks...);
 }
@@ -615,7 +620,8 @@ inline void splash_attention_chunk_phase(
 // sequence's, or with last_rows of its last row's alone, which combines the
 // splits of the row's part and writes the row as the out-projection's input,
 // as splash_attention_reduce_phase.
-template <uint KVHeads, uint QueryHeadsPerKVHead, uint HeadDim, uint Window, bool Gated, class... Sinks>
+template <uint KVHeads, uint QueryHeadsPerKVHead, uint HeadDim, uint Window, bool Gated, bool GatesAfterQueries = false,
+          class... Sinks>
 inline void splash_attention_chunk_reduce_phase(
     device const float *partials, device const float *statistics, device const bfloat *packed_qkv,
     device bfloat *hidden, device const SplashLaneRows *layout, constant SplashAttentionChunkParams &chunk,
@@ -637,7 +643,7 @@ inline void splash_attention_chunk_reduce_phase(
   const bfloat value = splash_attention_combine_splits<1, SplashChunkRows, HeadDim>(
       partials, statistics, output.writes ? SplashChunkRows : 0, part.written,
       part.slot / SPLASH_ATTENTION_CHUNK_CODE_SLOTS, row, thread_index, weights, group_values, (sinks + head)...);
-  splash_attention_output_row<KVHeads * QueryHeadsPerKVHead, KVHeads, HeadDim, Gated, false>(
+  splash_attention_output_row<KVHeads * QueryHeadsPerKVHead, KVHeads, HeadDim, Gated, false, GatesAfterQueries>(
       value, packed_qkv, hidden, nullptr, nullptr, output.packed, output.output, head, thread_index, output.writes,
       nullptr);
 }

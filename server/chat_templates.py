@@ -71,6 +71,7 @@ from jinja2.lexer import Token
 
 from .chat_format import REASONING_EFFORTS, THINK_END
 from .lru import LRUCache, memoized
+from .tokenization import load_tokenizer
 
 # Template arguments request preparation sets itself, and apply_chat_template's
 # own controls: a request's template kwargs cannot set them.
@@ -114,6 +115,9 @@ TOP_LEVEL = "top_level"
 LATER_SYSTEM_UNSUPPORTED = (
     "this model's chat template does not accept system messages after the first message"
 )
+TOOL_CALL_ID_NEEDED = (
+    "this model's chat template names a tool's result by the call it answers"
+)
 
 
 class ChatTemplateError(ValueError):
@@ -143,7 +147,8 @@ def read_template_file(path):
 
 
 # What a template that rejects one of the REASONING_EFFORTS renders instead;
-# one that rejects none renders by enable_thinking alone (render_chat_template).
+# one that rejects none renders by enable_thinking alone, or where it reads
+# no enable_thinking, the least effort it takes (render_chat_template).
 # Qwen3.8's takes low, medium and xhigh; Qwen4's low, high and xhigh.
 REASONING_EFFORT_ALIASES = {
     "medium": "high",
@@ -154,6 +159,9 @@ REASONING_EFFORT_ALIASES = {
 # The efforts each template source has rejected, by enable_thinking
 # (render_chat_template).
 _REJECTED_EFFORTS = set()
+# The least effort each template source takes where it reads no
+# enable_thinking; None where it reads it, or takes none (_least_effort).
+_LEAST_EFFORTS = {}
 
 
 def template_options(
@@ -186,12 +194,42 @@ def template_options(
     return options
 
 
+def _least_effort(tokenizer, source):
+    """The least of the REASONING_EFFORTS past none that the template
+    `source` takes, where it reads no enable_thinking: what one that
+    rejects "none" renders for a request that asks for no thinking, as
+    nothing then turns its model's reasoning off. None for a template that
+    reads enable_thinking, which turns thinking off by that alone, for one
+    that takes no effort, and without a source. Found once a source, with a
+    question's prompt."""
+    if source is not None and source not in _LEAST_EFFORTS:
+        least = None
+        if not _template_reads(source, "enable_thinking"):
+            for effort in REASONING_EFFORTS[1:]:
+                try:
+                    tokenizer.apply_chat_template(
+                        [_ASK],
+                        chat_template=source,
+                        tokenize=False,
+                        add_generation_prompt=True,
+                        reasoning_effort=effort,
+                    )
+                except Exception:  # templates reject what they like
+                    continue
+                least = effort
+                break
+        _LEAST_EFFORTS[source] = least
+    return _LEAST_EFFORTS.get(source)
+
+
 def render_chat_template(tokenizer, messages, options):
     """Render as requests and the startup probe do: a template that rejects
     the reasoning effort renders its alias instead, and one that rejects
-    "none" while thinking is off renders by enable_thinking alone. Returns
-    the prompt and the alias it rendered in place of the effort; None where
-    it rendered the effort itself, or "none" as thinking off.
+    "none" while thinking is off renders by enable_thinking alone, or, where
+    it reads no enable_thinking and so has no way to turn the reasoning off,
+    the least effort it takes (_least_effort). Returns the prompt and the
+    alias it rendered in place of the effort; None where it rendered the
+    effort itself, or "none" as thinking off.
 
     A template source that has rejected an effort renders its alias first
     after that: Jinja keeps a template's error in reference cycles with the
@@ -200,34 +238,44 @@ def render_chat_template(tokenizer, messages, options):
     it, so only an effort set in chat_template_kwargs meets a rejection,
     once."""
     effort = options.get("reasoning_effort")
-    retry = dict(options)
     # chat_template_kwargs may set the effort to any JSON value.
-    if isinstance(effort, str) and effort in REASONING_EFFORT_ALIASES:
-        retry["reasoning_effort"] = REASONING_EFFORT_ALIASES[effort]
-    elif effort == "none" and options.get("enable_thinking") is False:
-        del retry["reasoning_effort"]
-    else:
+    aliased = isinstance(effort, str) and effort in REASONING_EFFORT_ALIASES
+    off = effort == "none" and options.get("enable_thinking") is False
+    if not (aliased or off):
         return tokenizer.apply_chat_template(messages, **options), None
-    alias = retry.get("reasoning_effort")
     source = options.get("chat_template")
+
+    def instead():
+        """The prompt of what the template renders in place of the effort it
+        rejected, and that alias; None for thinking off by enable_thinking
+        alone."""
+        if aliased:
+            alias = REASONING_EFFORT_ALIASES[effort]
+        else:
+            alias = _least_effort(tokenizer, source)
+        retry = {**options, "reasoning_effort": alias}
+        if alias is None:
+            del retry["reasoning_effort"]
+        return tokenizer.apply_chat_template(messages, **retry), alias
+
     rejected = (source, effort, options.get("enable_thinking"))
     if source is not None and rejected in _REJECTED_EFFORTS:
         try:
-            return tokenizer.apply_chat_template(messages, **retry), alias
+            return instead()
         except TemplateError:
             pass  # Rendered again below, to fail as its own effort does.
     try:
         return tokenizer.apply_chat_template(messages, **options), None
     except TemplateError as error:
         try:
-            rendered = tokenizer.apply_chat_template(messages, **retry)
+            rendered = instead()
         except TemplateError:
             # The alias is Splash's own fallback: the request reads what its
             # own effort met.
             raise error from None
     if source is not None:
         _REJECTED_EFFORTS.add(rejected)
-    return rendered, alias
+    return rendered
 
 
 @dataclass(frozen=True, slots=True)
@@ -262,6 +310,16 @@ class ChatTemplate:
     # Whether it frames each text part of a message on its own
     # (_frames_text_parts).
     frames_text_parts: bool
+    # Whether it reads response_format, the request's response format as a
+    # Chat request states it: such a template is given it, to tell the model
+    # of the answer the grammar holds it to, as Muse Glimmer's writes a JSON
+    # schema into its system message. Any other is given none, and the
+    # prompt says nothing of the format.
+    reads_response_format: bool
+    # Whether it renders a tool's result only with the id of a call
+    # (_needs_tool_call_id): a tool message without a tool_call_id is then
+    # refused by name before the template would raise on it.
+    needs_tool_call_id: bool
 
     @property
     def later_tools(self):
@@ -299,7 +357,6 @@ def tokenizer_reasoning(directory, chat_format):
     if not chat_format.reasoning_switch:
         return dict(NO_REASONING)
     from tokenizers import Tokenizer, models
-    from transformers import AutoTokenizer
 
     directory = Path(directory)
     with tempfile.TemporaryDirectory(prefix="splash-template-") as scratch:
@@ -311,9 +368,7 @@ def tokenizer_reasoning(directory, chat_format):
                 Tokenizer(models.BPE()).to_str()
             )
             directory = Path(scratch)
-        tokenizer = AutoTokenizer.from_pretrained(
-            directory, local_files_only=True, trust_remote_code=False
-        )
+        tokenizer = load_tokenizer(directory)
     templates = ChatTemplates(
         tokenizer, opens_own_message=chat_format.opens_own_message
     )
@@ -498,9 +553,11 @@ def _prepare(render, encode, source, opens_own_message):
         probe,
         *_reasoning(render, source),
         _thinking_end(render, source),
-        _reads_effort(source),
+        _template_reads(source, "reasoning_effort"),
         _declaring(render, source),
         _frames_text_parts(render, source),
+        _template_reads(source, "response_format"),
+        _needs_tool_call_id(render, source),
     )
 
 
@@ -514,13 +571,11 @@ def _declaring(render, source):
     return None
 
 
-def _reads_effort(source):
-    """Whether the template reads reasoning_effort; not one that Jinja cannot
+def _template_reads(source, variable):
+    """Whether the template reads the variable; not one that Jinja cannot
     compile, which renders no request."""
     try:
-        return "reasoning_effort" in meta.find_undeclared_variables(
-            _ENVIRONMENT.parse(source)
-        )
+        return variable in meta.find_undeclared_variables(_ENVIRONMENT.parse(source))
     except TemplateError:
         return False
 
@@ -546,6 +601,26 @@ def _thinking_end(render, source):
     if end < 0:
         return None
     return rendered[start + len(reasoning) : end + len(THINK_END)]
+
+
+def _needs_tool_call_id(render, source):
+    """Whether the template renders a tool's result only with the id of a
+    call: it renders the canary's result with its tool_call_id and raises
+    on it without one, as Muse Glimmer's does, which names the tool in the
+    result's header and finds the name by the id. Qwen's, Flint's and
+    Inkling 2's render a result that states none."""
+    options = template_options(
+        reasoning_effort=None,
+        preserve_thinking=None,
+        tools=_TOOLS,
+        add_generation_prompt=True,
+    )
+
+    def rendered(result):
+        return _outcome(render, source, [_SYSTEM, _ASK, _CALL, result], options)
+
+    unnamed = {key: value for key, value in _RESULT.items() if key != "tool_call_id"}
+    return isinstance(rendered(_RESULT), str) and not isinstance(rendered(unnamed), str)
 
 
 def _frames_text_parts(render, source):

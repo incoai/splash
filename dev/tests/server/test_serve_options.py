@@ -13,6 +13,7 @@ from server import images, serve_options
 from server import server as api
 from server.chat_format import REASONING_EFFORTS
 from server.origins import ANY_ORIGIN
+from server.videos import MUSE_VIDEO
 
 ROOT = Path(__file__).resolve().parents[3]
 # Each parser, with the arguments it requires.
@@ -741,6 +742,7 @@ class ServeOptionsTests(unittest.TestCase):
                         api.parse_args([*required, *options]),
                         args.model_root,
                         61433 if name.startswith("relaunch") else None,
+                        video_format=MUSE_VIDEO if name.startswith("video") else None,
                     ),
                     [args.binary, "serve-native", args.model_root, *arguments],
                 )

@@ -343,6 +343,18 @@ class FlintGgufTests(unittest.TestCase):
             set(template.generation_prompts.values()), {("<|assistant|>", (150004,))}
         )
 
+    def test_a_header_that_inserts_its_bos_is_refused_for_its_template(self):
+        # Flint's GGUFs insert no BOS, and its template writes none: it holds
+        # the BOS's text only to strip it from a message. A header that
+        # inserted the BOS would chat without one, so it is refused for its
+        # template, which does not name bos_token.
+        self.assertIn('replace("<|begin_of_text|>", ', TEMPLATE)
+        values = header_values() | {"tokenizer.ggml.add_bos_token": True}
+        with self.assertRaisesRegex(
+            models.ModelError, "its chat template does not name bos_token"
+        ):
+            gguf.tokenizer_files(self.metadata(values))
+
     @staticmethod
     def flint_gguf(path, values=None):
         """A GGUF target of Flint's header (values) and tensor table at path,

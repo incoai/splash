@@ -73,6 +73,19 @@ def thinking_end_tokens(tokenizer, text, chat_format):
     return tokens
 
 
+def _begun(tokens, opening):
+    """How many of `opening`'s first tokens, fewer than all of them,
+    `tokens` end with, the most that do."""
+    return max(
+        (
+            length
+            for length in range(len(opening))
+            if tuple(tokens[len(tokens) - length :]) == tuple(opening[:length])
+        ),
+        default=0,
+    )
+
+
 # A start's state source as usage names it: null for none.
 _STATE_SOURCES = {
     wire.StateSource.NONE: None,
@@ -178,6 +191,14 @@ class Job:
     priority: wire.RequestPriority = wire.RequestPriority.NORMAL
     stop_sequences: tuple[str, ...] = ()
     thinking: bool = False
+    # Whether the generation prompt opened the model's answer
+    # (ChatFormat.answer_opening), as it does for some requests that turn
+    # their reasoning off (Frontend._reasoning_off).
+    answering: bool = False
+    # Whether the response holds none of the reasoning the model writes, as
+    # for a request that turned it off (Frontend._reasoning_off): no stop
+    # string is searched for in it either (CallbackStreamer).
+    reasoning_withheld: bool = False
     # A chat request's reasoning options, which its Started line shows; None
     # for a request without a chat template.
     reasoning: ReasoningRequest | None = None
@@ -250,6 +271,24 @@ class Job:
         return offers_calls(self.tool_policy)
 
     @property
+    def begun_header(self):
+        """What the generation prompt wrote of the header of the model's
+        first message, past its header tag (ChatFormat.prompt_opens,
+        header_tag), which the output goes on from; None where the prompt
+        opened the reasoning or the answer, or the format's messages hold no
+        header text."""
+        chat_format = self.chat_format
+        if (
+            chat_format is None
+            or chat_format.header_tag is None
+            or not chat_format.prompt_opens
+            or self.thinking
+            or self.answering
+        ):
+            return None
+        return chat_format.prompt_opens.removeprefix(chat_format.header_tag)
+
+    @property
     def output_clamped_to_context(self):
         """Whether the request asked for more output than the context leaves:
         max_new_tokens is then what it leaves."""
@@ -267,12 +306,33 @@ class CallbackStreamer:
         stop_sequences=(),
         on_stop=None,
         tags=(),
+        header_tag=None,
+        begun_header=None,
+        withheld_header=None,
     ):
         self.tokenizer = tokenizer
         self.callback = callback
         self.stops = StopSearch(stop_sequences) if stop_sequences else None
         self.on_stop = on_stop
         self.backend = tokenizer.backend_tokenizer
+        # The token of the tag after which a message's header is text, up to
+        # the next tag (ChatFormat.header_tag), whether the run being decoded
+        # is such a header, as the output's first is where the generation
+        # prompt began it (begun_header, what it wrote of it), and the
+        # header's text so far. A header is a message's kind or the function
+        # its call names, which no client receives as text: the stop
+        # sequences are searched for in the text clients receive, not in it,
+        # so that a stop such as "user" does not end the output at the header
+        # of the answer. Nor are they in the text of a message whose header
+        # is withheld_header, which the response withholds (the reasoning's,
+        # Job.reasoning_withheld), the run after that header's close.
+        self.header_id = (
+            None if header_tag is None else self.backend.token_to_id(header_tag)
+        )
+        self.header = begun_header is not None and self.header_id is not None
+        self.header_text = begun_header or ""
+        self.withheld_header = withheld_header
+        self.withheld = False
         # The tags the text holds as tags, by ID: each of the chat format's
         # tags (ChatFormat.tags) that the tokenizer holds as one token, its
         # visible tags among them, special tokens decoding would leave out;
@@ -385,6 +445,17 @@ class CallbackStreamer:
         else:
             self.pending.append((text, tag))
         self.pending_length += len(text)
+        if (self.header or self.withheld) and not tag:
+            # A header's text, or a withheld message's, is not searched, and
+            # no stop goes on through it: what was held for one that began
+            # before it is sent.
+            # Read only to tell the withheld header, as far as its length.
+            if self.header and self.withheld_header is not None:
+                if len(self.header_text) <= len(self.withheld_header):
+                    self.header_text += text
+            self.stops.reset()
+            self._send_pending(self.pending_length)
+            return
         found = self.stops.search(text)
         if found is not None:
             self.stop_sequence, back = found
@@ -411,6 +482,11 @@ class CallbackStreamer:
             self.text_starts.append(self.text_length)
             if tag_text is not None:
                 self._emit(tag_text, tag=True)
+                # The run after the tag that opens a message is its header,
+                # and the run after a header's close that message's text.
+                self.withheld = self.header and self.header_text == self.withheld_header
+                self.header = token_id == self.header_id
+                self.header_text = ""
                 if self.stop_sequence is not None:
                     break
                 continue
@@ -480,7 +556,9 @@ class CallbackStreamer:
             token_ids, skip_special_tokens=True, clean_up_tokenization_spaces=False
         )
 
-    def count_reasoning_tokens(self, chat_format, thinking, tool_calls=False):
+    def count_reasoning_tokens(
+        self, chat_format, thinking, tool_calls=False, answering=False
+    ):
         """The reasoning's tokens, as ReasoningSplitter and the projector read
         the text: from the start of the output where the generation prompt
         opened the reasoning (thinking), or after the model's own opening of
@@ -488,35 +566,47 @@ class CallbackStreamer:
         call there that names no function, but for the calls the model opens
         in it (chat_format.calls_in_reasoning) and the whitespace around them;
         where the format's reasoning returns after text, those inside each
-        of its reasoning blocks, whose opening the model may split with the
-        name of its message (Inkling 2's: its message token, a name, then
-        the thinking kind); none for a request without a chat format."""
-        return self._reasoning(chat_format, thinking, tool_calls)[0]
+        of its reasoning blocks, each the message whose header is the
+        reasoning's (_opens_reasoning), from the first that follows the answer
+        where the generation prompt opened that (answering); none for a
+        request without a chat format."""
+        return self._reasoning(chat_format, thinking, tool_calls, answering)[0]
 
-    def reasoning_open(self, chat_format, thinking, tool_calls=False):
+    def reasoning_open(self, chat_format, thinking, tool_calls=False, answering=False):
         """Whether the output ends inside its reasoning, as
         count_reasoning_tokens reads it."""
-        return self._reasoning(chat_format, thinking, tool_calls)[1]
+        return self._reasoning(chat_format, thinking, tool_calls, answering)[1]
 
-    def _reasoning(self, chat_format, thinking, tool_calls):
+    def _reasoning(self, chat_format, thinking, tool_calls, answering=False):
         """The reasoning's tokens (count_reasoning_tokens), and whether the
         output ends inside it."""
         if chat_format is None:
             return 0, False
         opening = chat_format.think_start_ids
         if chat_format.reasoning_returns:
+            call_tag = chat_format.call_syntax.call_tag
+            # What the generation prompt wrote of the first message's header,
+            # unless it opened the reasoning or the answer; None once that
+            # message is read.
+            written = (
+                None
+                if thinking or answering
+                else chat_format.prompt_opens[len(call_tag) :]
+            )
             count, index, inside = 0, 0, thinking
             while index < len(self.token_ids):
                 if inside:
                     inside = self.token_ids[index] != chat_format.think_end_id
                     count += inside
                     index += 1
-                elif opening and self.token_ids[index] == opening[0]:
-                    index = self._name_end(index + 1)
-                    kind = opening[1:]
-                    if tuple(self.token_ids[index : index + len(kind)]) == kind:
-                        inside = True
-                        index += len(kind)
+                elif written or self.token_ids[index] == chat_format.call_open_id:
+                    # A header the prompt began goes on at this token, and
+                    # one the model opens after its opening tag's.
+                    start = index if written else index + 1
+                    inside, index = self._opens_reasoning(
+                        chat_format, start, written or ""
+                    )
+                    written = None
                 else:
                     index += 1
             return count, inside
@@ -558,6 +648,22 @@ class CallbackStreamer:
                 index += 1
         last = run()
         return count + last, last > 0 or not interrupted
+
+    def _opens_reasoning(self, chat_format, index, written):
+        """Whether the message whose header goes on at the token at `index`,
+        after `written` of it, is reasoning, and where reading goes on. Its
+        header is the text after the tag that opens a message, through the
+        first token that holds a "<" (_name_end), and the message is
+        reasoning where that is the reasoning's kind, think_open after its
+        opening tag, or a name and then that kind, as ReasoningSplitter
+        reads a message. Reading goes on past the header then, and otherwise
+        at the token that ended it, which may open a message itself."""
+        end = self._name_end(index)
+        header = written + self._text(index, end + 1)
+        kind = chat_format.think_open.removeprefix(chat_format.call_syntax.call_tag)
+        if kind in (header, header[header.find("<") :] if "<" in header else ""):
+            return True, end + 1
+        return False, end
 
     def _name_end(self, index):
         """Where the name of a message that may begin at `index` ends, as
@@ -1302,9 +1408,11 @@ class NativeBackend:
         budget = self._thinking_budget(job)
         flags = job.flags
         # The budget counts every block a model whose reasoning returns after
-        # text opens.
+        # text opens, each at its whole header where its opening is one.
         if budget is not None and job.chat_format.reasoning_returns:
             flags |= wire.RequestFlag.THINKING_RETURNS
+        if budget is not None and job.chat_format.think_header_ids:
+            flags |= wire.RequestFlag.THINKING_HEADER
         frame = wire.RequestFrame(
             request_id=0,
             priority=job.priority,
@@ -1350,14 +1458,17 @@ class NativeBackend:
             # room.
             budget = budget * max_new // min(requested, budget + max_new)
         # A model that opens the reasoning itself spends the opening's tokens
-        # before the budget counts, unless the generation prompt opened it. A
-        # budget the output limit reaches first closes nothing; strict
-        # thinking still needs the end its thinking stops at, under a budget
-        # of the whole output.
+        # before the budget counts, unless the generation prompt opened it,
+        # but for those the prompt wrote of a header it begins
+        # (prompt_opens). A budget the output limit reaches first closes
+        # nothing; strict thinking still needs the end its thinking stops at,
+        # under a budget of the whole output.
         chat_format = job.chat_format
         opening = 0
         if budget is not None and not job.thinking:
-            opening = len(chat_format.think_start_ids)
+            opening = len(chat_format.budget_start_ids)
+            if chat_format.prompt_opens:
+                opening -= _begun(job.prompt_tokens, chat_format.budget_start_ids)
         if budget is None or budget + opening >= max_new:
             if not job.flags & wire.RequestFlag.STRICT_THINKING:
                 return None
@@ -1368,7 +1479,7 @@ class NativeBackend:
             chat_format.call_open_id
             if job.may_call_tools and chat_format.calls_in_reasoning
             else chat_format.think_end_id,
-            chat_format.think_start_ids,
+            chat_format.budget_start_ids,
         )
 
     def release_weights(self, timeout=5.0):
@@ -1435,12 +1546,16 @@ class NativeBackend:
         def emit(text):
             job.events.put(("text", text))
 
+        chat_format = job.chat_format
         streamer = CallbackStreamer(
             self.tokenizer,
             emit,
             job.stop_sequences,
             stop_matched,
-            () if job.chat_format is None else job.chat_format.tags,
+            () if chat_format is None else chat_format.tags,
+            None if chat_format is None else chat_format.header_tag,
+            job.begun_header,
+            chat_format.reasoning_header if job.reasoning_withheld else None,
         )
         state = _JobState(job, streamer)
         request = self._generation_request(job)
@@ -1718,14 +1833,14 @@ class NativeBackend:
                 job.constraint.finish()
             state.streamer.end()
             job.reasoning_tokens = state.streamer.count_reasoning_tokens(
-                job.chat_format, job.thinking, job.may_call_tools
+                job.chat_format, job.thinking, job.may_call_tools, job.answering
             )
             stop_sequence = state.streamer.stop_sequence
             job.thinking_open_at_length = (
                 stop_sequence is None
                 and done.reason == wire.FinishReason.LENGTH
                 and state.streamer.reasoning_open(
-                    job.chat_format, job.thinking, job.may_call_tools
+                    job.chat_format, job.thinking, job.may_call_tools, job.answering
                 )
             )
             result = NativeResult(

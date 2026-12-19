@@ -20,12 +20,15 @@
 namespace splash::model {
 namespace {
 
-// The modules, in the order the attention's packed input holds q, k and v.
-enum class Module : uint32_t { Query, Key, Value, AttentionOutput, Gate, Up, Down, GdnQkv, GdnZ, GdnOut,
-                               SharedGate, SharedUp, SharedDown, GdnBeta, GdnAlpha, LmHead };
-constexpr std::string_view kModuleNames[] = {"self_attn.q_proj",       "self_attn.k_proj",        "self_attn.v_proj",
-                                             "self_attn.o_proj",       "mlp.gate_proj",           "mlp.up_proj",
-                                             "mlp.down_proj",          "linear_attn.in_proj_qkv", "linear_attn.in_proj_z",
+// The modules, in the order the attention's packed input holds q, its gates
+// where they are a module of their own, k and v. That module is the
+// attention's gate_proj and Gate the FFN's: their paths tell them apart.
+enum class Module : uint32_t { Query, AttentionGate, Key, Value, AttentionOutput, Gate, Up, Down, GdnQkv, GdnZ,
+                               GdnOut, SharedGate, SharedUp, SharedDown, GdnBeta, GdnAlpha, LmHead };
+constexpr std::string_view kModuleNames[] = {"self_attn.q_proj",       "self_attn.gate_proj",     "self_attn.k_proj",
+                                             "self_attn.v_proj",       "self_attn.o_proj",        "mlp.gate_proj",
+                                             "mlp.up_proj",            "mlp.down_proj",
+                                             "linear_attn.in_proj_qkv", "linear_attn.in_proj_z",
                                              "linear_attn.out_proj",   "mlp.shared_expert.gate_proj",
                                              "mlp.shared_expert.up_proj", "mlp.shared_expert.down_proj",
                                              "linear_attn.in_proj_b",  "linear_attn.in_proj_a"};
@@ -230,17 +233,22 @@ bool sharedModule(uint32_t module) {
 // The projections of a layer a module updates, each one ops::ProjectionLora.
 enum class Target : uint32_t { AttentionInput, AttentionOutput, Gate, Up, Down, GdnInput, GdnOutput, SharedGate,
                                SharedUp, SharedDown, Head };
-// A module's projection, its segment there, and the segment of `shapes` it
-// updates (a GDN's b and a, b's rows and then a's of the third segment).
+// A module's projection, the slot of its update there, the slots in the order
+// of the projection's rows they update, and the segment of `shapes` it
+// updates. Modules of one slot share it, one's rows after another's in the
+// modules' order and their ranks together: a GDN's b and then its a, and an
+// attention's queries and then its gates where those are a module of their
+// own.
 struct Place final {
   Target target;
-  size_t segment = 0;
+  size_t slot = 0;
   LoraSegment LoraTargetShapes::Layer::*shape = nullptr;
 };
 Place place(Module module) {
   using L = LoraTargetShapes::Layer;
   switch (module) {
   case Module::Query: return {Target::AttentionInput, 0, &L::query};
+  case Module::AttentionGate: return {Target::AttentionInput, 0, &L::attentionGate};
   case Module::Key: return {Target::AttentionInput, 1, &L::key};
   case Module::Value: return {Target::AttentionInput, 2, &L::value};
   case Module::AttentionOutput: return {Target::AttentionOutput, 0, &L::attentionOutput};
@@ -261,18 +269,18 @@ Place place(Module module) {
 }
 
 // A module's part of a projection's update: its A's rows from `rankOffset`
-// of the update's t, its B's rows from `rowOffset` of its segment.
+// of the update's t, its B's rows from `rowOffset` of its slot.
 struct Part final {
   uint32_t layer = 0;
   Module module = Module::LmHead;
   ModuleTensors tensors;
   uint32_t rowOffset = 0, rankOffset = 0;
 };
-// A segment's update: one slot of the projection's, of its parts' ranks
-// together.
+// A slot of a projection's update: of the projection's rows from `firstRow`,
+// `rows` of them, and of its parts' ranks together.
 struct SlotPlan final {
-  size_t segment = 0;
-  uint32_t rows = 0;
+  size_t slot = 0;
+  uint32_t firstRow = 0, rows = 0;
   std::vector<Part> parts;
   [[nodiscard]] uint32_t rank() const noexcept {
     uint32_t sum = 0;
@@ -299,7 +307,7 @@ std::string label(uint32_t layer, Module module) {
 }
 
 // The adapter's updates over a target of `shapes`, each module mapped whole
-// to the segment it updates; any module that does not refuses the adapter.
+// to the rows it updates; any module that does not refuses the adapter.
 // The projections in the order of their first module, which lays the buffer
 // out and so the fingerprint the same way at every start.
 std::vector<UpdatePlan> planUpdates(const Modules &modules, const LoraTargetShapes &shapes) {
@@ -310,31 +318,43 @@ std::vector<UpdatePlan> planUpdates(const Modules &modules, const LoraTargetShap
     const std::string where = label(layer, module);
     const Place at = place(module);
     LoraSegment segment = shapes.head;
+    // Where the module's rows lie in its projection: its slot's first row,
+    // after the rows of the slots before it; its own first row there, after
+    // the slot's modules before it; and the rows of the slot's modules
+    // together.
+    uint32_t firstRow = 0, rowOffset = 0, sharedRows = segment.rows;
     if (module != Module::LmHead) {
       if (sharedModule(moduleId) && (layer >= shapes.layers.size() || !(shapes.layers[layer].*at.shape).rows))
         throw WeightStoreError("LoRA adapter module updates a shared expert the model takes no update of: " + where);
       segment = layer < shapes.layers.size() ? shapes.layers[layer].*at.shape : LoraSegment{};
+      sharedRows = 0;
+      for (uint32_t id = 0; segment.rows && id < kModuleCount; ++id) {
+        const Place other = place(static_cast<Module>(id));
+        if (other.target != at.target || other.slot > at.slot) continue;
+        const uint32_t rows = (shapes.layers[layer].*other.shape).rows;
+        (other.slot < at.slot ? firstRow : sharedRows) += rows;
+        if (other.slot == at.slot && id < moduleId) rowOffset += rows;
+      }
     }
     if (!segment.rows)
       throw WeightStoreError("LoRA adapter module updates a projection the target does not have: " + where);
-    // A GDN's b and a share the third segment, b's rows first, in a B of the
-    // rows the loaders may pad it to.
+    // A GDN's b and a share the third segment, whole column tiles together,
+    // in a B of the rows the loaders may pad it to; any other module's rows
+    // are whole tiles, a segment's of their own or with their slot's others.
     const bool half = module == Module::GdnBeta || module == Module::GdnAlpha;
-    const uint32_t segmentRows = half ? 2 * segment.rows : segment.rows;
-    const uint32_t slotRows = half ? static_cast<uint32_t>(gguf::tiledRows(segmentRows)) : segment.rows;
+    const uint32_t slotRows = half ? static_cast<uint32_t>(gguf::tiledRows(sharedRows)) : sharedRows;
     if (tensors.a->shape[1] != segment.inputs || tensors.b->shape[0] != segment.rows ||
-        segmentRows % GGUF_STAGED_COLUMNS || segment.inputs % 32)
+        (half ? sharedRows : segment.rows) % GGUF_STAGED_COLUMNS || segment.inputs % 32)
       throw WeightStoreError("LoRA adapter module does not match its projection of " + std::to_string(segment.rows) +
                              " x " + std::to_string(segment.inputs) + ": " + where);
     const uint32_t planLayer = module == Module::LmHead ? 0 : layer;
     auto of = std::find_if(plans.begin(), plans.end(),
                            [&](const UpdatePlan &p) { return p.layer == planLayer && p.target == at.target; });
     if (of == plans.end()) of = plans.insert(plans.end(), {planLayer, at.target, segment.inputs, {}});
-    auto slot = std::find_if(of->slots.begin(), of->slots.end(),
-                             [&](const SlotPlan &s) { return s.segment == at.segment; });
-    if (slot == of->slots.end()) slot = of->slots.insert(of->slots.end(), {at.segment, slotRows, {}});
+    auto slot = std::find_if(of->slots.begin(), of->slots.end(), [&](const SlotPlan &s) { return s.slot == at.slot; });
+    if (slot == of->slots.end()) slot = of->slots.insert(of->slots.end(), {at.slot, firstRow, slotRows, {}});
     const uint32_t rankOffset = slot->rank();
-    slot->parts.push_back({layer, module, tensors, module == Module::GdnAlpha ? segment.rows : 0u, rankOffset});
+    slot->parts.push_back({layer, module, tensors, rowOffset, rankOffset});
   }
   return plans;
 }
@@ -408,7 +428,12 @@ LoraTargetShapes loraTargetShapes(const QwenTargetDimensions &g, bool sharedExpe
     LoraTargetShapes::Layer &layer = shapes.layers[index];
     if (g.isFullAttentionLayer(index)) {
       const uint32_t kvRows = g.attentionKvHeads * g.attentionHeadDimension;
-      layer.query = {(g.attentionGate ? 2u : 1u) * g.attentionWidth, hidden};
+      // Its queries' module holds each head's gates after its queries, or
+      // its gates are a module of their own, a row a query row, whose rows
+      // follow every head's queries (Muse Glimmer's self_attn.gate_proj).
+      const bool gateModule = g.attentionGate && g.attentionGatesAfterQueries;
+      layer.query = {(g.attentionGate && !gateModule ? 2u : 1u) * g.attentionWidth, hidden};
+      if (gateModule) layer.attentionGate = {g.attentionWidth, hidden};
       layer.key = layer.value = {kvRows, hidden};
       layer.attentionOutput = {hidden, g.attentionWidth};
     } else {
@@ -435,12 +460,41 @@ LoraTargetShapes loraTargetShapes(std::span<const LoraLayerTargets> layers, cons
     if (!projection || segment >= projection->blocks().segments.size()) return LoraSegment{};
     return LoraSegment{projection->blocks().segments[segment].outputSize, projection->inputSize};
   };
+  // The rows [first, first + rows) of a projection where one of its segments
+  // holds them all, and its segment that begins at a row; none otherwise.
+  const auto within = [](const ops::Projection &projection, uint32_t first, uint32_t rows) {
+    for (const ops::QuantizedSegment &s : projection.blocks().segments)
+      if (first >= s.columnOffset && rows <= s.outputSize && first - s.columnOffset <= s.outputSize - rows)
+        return LoraSegment{rows, projection.inputSize};
+    return LoraSegment{};
+  };
+  const auto beginning = [](const ops::Projection &projection, uint32_t row) {
+    const auto &segments = projection.blocks().segments;
+    return static_cast<size_t>(std::ranges::find(segments, row, &ops::QuantizedSegment::columnOffset) -
+                               segments.begin());
+  };
   LoraTargetShapes shapes;
   for (const LoraLayerTargets &targets : layers) {
     LoraTargetShapes::Layer &layer = shapes.layers.emplace_back();
-    layer.query = of(targets.attentionInput, 0);
-    layer.key = of(targets.attentionInput, 1);
-    layer.value = of(targets.attentionInput, 2);
+    if (const uint32_t gates = targets.attentionInput ? targets.attentionGateRows : 0) {
+      // Its gates are a module of their own, a row a query row: the packed
+      // input holds the queries' rows and then the gates', in one segment or
+      // in two as their image holds them, before its keys' segment and its
+      // values'.
+      const ops::Projection &input = *targets.attentionInput;
+      const size_t keys = beginning(input, 2 * gates);
+      const LoraSegment queries = within(input, 0, gates), gate = within(input, gates, gates);
+      if (queries.rows && gate.rows && of(&input, keys).rows) {
+        layer.query = queries;
+        layer.attentionGate = gate;
+        layer.key = of(&input, keys);
+        layer.value = of(&input, keys + 1);
+      }
+    } else {
+      layer.query = of(targets.attentionInput, 0);
+      layer.key = of(targets.attentionInput, 1);
+      layer.value = of(targets.attentionInput, 2);
+    }
     layer.attentionOutput = of(targets.attentionOutput, 0);
     layer.gate = of(targets.gate, 0);
     layer.up = of(targets.up, 0);
@@ -541,7 +595,8 @@ void attachLoraAdapter(metal::MetalBackend &backend, std::span<const LoraLayerTa
     for (uint32_t index = 0; index < slots; ++index) {
       const SlotPlan &slot = plan.slots[index];
       bool active = false;
-      const metal::MetalBuffer bView = take(uint64_t{slot.rows} * rank * sizeof(uint16_t));
+      const uint64_t rowBytes = uint64_t{rank} * sizeof(uint16_t);
+      const metal::MetalBuffer bView = take(slot.rows * rowBytes);
       auto *bRows = static_cast<uint16_t *>(bView.contents());
       auto *aRows = reinterpret_cast<uint16_t *>(base + aOffset + index * aBytes);
       for (const Part &part : slot.parts) {
@@ -581,7 +636,16 @@ void attachLoraAdapter(metal::MetalBackend &backend, std::span<const LoraLayerTa
           projection = &projectionOf(plan);
           update.segments.resize(projection->blocks().segments.size());
         }
-        update.segments[slot.segment] = {bView, index};
+        // The projection's segments that begin in the slot's rows, one, or
+        // the two an image holds an attention's queries and gates in, read
+        // its B from their own first row on.
+        const auto &segments = projection->blocks().segments;
+        for (size_t s = 0; s < segments.size(); ++s) {
+          const uint32_t row = segments[s].columnOffset;
+          if (row < slot.firstRow || row - slot.firstRow >= slot.rows) continue;
+          const uint64_t skip = (row - slot.firstRow) * rowBytes;
+          update.segments[s] = {skip ? backend.view(bView, skip, bView.sizeBytes() - skip) : bView, index};
+        }
       }
     }
     if (!projection) continue;

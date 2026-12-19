@@ -4,6 +4,7 @@
 #include "StateLayout.hpp"
 #include "WeightStore.hpp"
 #include "metal/abi/DraftAttention.h"
+#include "metal/abi/ExecutionGeometry.h"
 #include "ops/DraftAttention.hpp"
 #include "ops/DraftSelector.hpp"
 #include "ops/ExecutionPlans.hpp"
@@ -91,6 +92,12 @@ struct DFlashDraftLayout final {
   // (is_causal), as Qwen4-35B-A3B's drafts were trained, or all of them, as
   // the other families' drafts were.
   bool causalAttention = false;
+  // The epsilon of its RMS norms, its target's
+  // (QwenTargetDimensions::rmsEpsilon): its layers' and its final norms',
+  // which its weights carry to their kernels (ops::NormWeights::epsilon), and
+  // its attention's q and k norms', which its attention's shape carries
+  // (attentionShape).
+  double rmsEpsilon = SPLASH_RMS_EPSILON;
   // The target layer ids whose rows the draft reads, ascending, as its
   // target's family names them (QwenTargetDimensions::draftReadsLayerInputs,
   // draftReadsNextMix):
@@ -110,7 +117,7 @@ struct DFlashDraftLayout final {
   [[nodiscard]] constexpr ops::DraftAttentionShape attentionShape() const noexcept {
     return {hiddenSize, dynamicSize, qkvSize, attentionSize,
             attentionSize / attentionHeadDimension, kvHeads,
-            attentionHeadDimension, causalAttention};
+            attentionHeadDimension, causalAttention, rmsEpsilon};
   }
   // The key and value columns of the fused QKV projection, all the context
   // writers read.
@@ -135,11 +142,12 @@ struct DraftAttentionHeads final {
 // (a positive multiple of 64), rotary base `rotaryTheta` (positive), reading
 // the target's layers `targetLayers` (ascending, 1 to
 // ExecutionLimits::maximumDraftTargetLayers), with attention `heads` (a pair
-// the kernels are built for); its selector is the kernels'.
+// the kernels are built for) and norms of `rmsEpsilon`, its target's; its
+// selector is the kernels'.
 [[nodiscard]] DFlashDraftLayout draftLayout(uint32_t hiddenSize, uint32_t vocabularySize, uint32_t layers,
                                             uint32_t intermediateSize, float rotaryTheta,
                                             std::span<const uint32_t> targetLayers,
-                                            DraftAttentionHeads heads = {});
+                                            DraftAttentionHeads heads, double rmsEpsilon);
 
 struct DFlashDecodeBuffers final {
   ops::LinearScratch linearScratch{};
@@ -287,11 +295,12 @@ struct DFlashDraftStep final {
 // whatever the lanes beside it hold. The rounding of its logits still follows
 // the step, whose rows pick the tiles the layers, the head and the selector's
 // projection run on.
-// The head's finish, `finish` (QwenTargetDimensions::logitFinish), leaves no
-// candidate of the rows past its tokens, which a head padded past them drafts
-// over its whole vocabulary to leave out, and its softcap applies to each
-// candidate's score after the selector's edge, as DFlash2 trains a draft of a
-// softcapped head. Its trees end at its target's stop tokens, `stopTokens`
+// The finish of its logits, `finish` (QwenTargetDimensions::draftLogitFinish),
+// leaves no candidate of the rows past its head's tokens, which a head padded
+// past them drafts over its whole vocabulary to leave out, and its softcap,
+// its head's where its target's drafts take one, applies to each candidate's
+// score after the selector's edge, as DFlash2 trains a draft of a softcapped
+// head. Its trees end at its target's stop tokens, `stopTokens`
 // (ops::DraftSelector).
 class DFlashDraft final {
 public:

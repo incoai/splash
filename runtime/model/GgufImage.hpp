@@ -36,13 +36,26 @@ namespace splash::model::gguf {
 // llama.cpp stores tiled (value head of its key head * keyHeads + key head)
 // and splash groups by key head (key head * valueHeadsPerKey + value head).
 // Or, `reversed`, the rows last first (Inkling 2's static convolution taps,
-// which its release stores in the order llama.cpp's converter flips).
+// which its release stores in the order llama.cpp's converter flips). Or,
+// with `pairedHeadRows`, the rows are heads of that many, which the source
+// stores with each head's RoPE pairs adjacent (its row 2 j the first of pair
+// j, row 2 j + 1 its second) and the image holds half-split, a head's first
+// rows the pairs' firsts and the rest their seconds, as the attention kernels
+// rotate them (the queries and keys of Muse Glimmer's GGUFs, whose conversion
+// reorders them, and the weights of their norms, a row each, which scale the
+// elements of a head as the GGUF stores them).
 struct RowOrder {
   uint64_t from = UINT64_MAX; // UINT64_MAX: rows as stored
   uint32_t headRows = 0;
   uint32_t keyHeads = 0;
   uint32_t valueHeadsPerKey = 0;
   bool reversed = false;
+  uint32_t pairedHeadRows = 0;
+
+  // Whether every row is read from where it is stored.
+  [[nodiscard]] constexpr bool asStored() const noexcept {
+    return from == UINT64_MAX && !reversed && !pairedHeadRows;
+  }
 };
 
 // How a checkpoint stores the tensors of a weight [rows, columns] in a
@@ -87,13 +100,17 @@ struct IntegerScheme {
 // tensor's tensor scale of them and E4M3 values; per group of a zero-point
 // format its meta unit and codes, from an integer tensor's codes, scales,
 // zero points and column groups, as its layout stores them in groups of
-// `group` columns. Or a BF16 weight, which the writer quantizes into native
-// af4g64 rows as MLX's affine quantization rounds it (a DFlash2 draft's
-// projections).
+// `group` columns; or per 256 elements a fractional_q4 tensor's block_q4_K,
+// from its codes, F16 scales and F16 `offsets` (each group's fractional zero
+// point o: value = (code + o) s), as its GGUF's converter writes them
+// (readFractionalRows). Or a BF16 weight, which the writer quantizes into
+// native af4g64 rows as MLX's affine quantization rounds it (a DFlash2
+// draft's projections).
 struct SafetensorsSource {
   const SourceTensor *codes = nullptr, *scales = nullptr, *biases = nullptr;
   const SourceTensor *bfloat16 = nullptr;
   const SourceTensor *zeros = nullptr, *groups = nullptr;
+  const SourceTensor *offsets = nullptr;
   IntegerLayout layout = IntegerLayout::Rows;
   uint64_t group = 0;
   // An MLX affine tensor whose scales and biases are F16, not BF16: its
@@ -142,7 +159,8 @@ struct TensorScale {
 // Rows [first, first + rows) of one source tensor in image order, read from
 // `file`: rows of rowBytes bytes at `offset` of its tensor data, or its
 // format's native rows, which the writer builds from a quantized safetensors
-// tensor's tensors (safetensors.codes or safetensors.bfloat16 set), from
+// tensor's tensors (safetensors.codes or safetensors.bfloat16 set; a
+// fractional_q4 tensor's into Q4_K's block_q4_K), from
 // llama.cpp's NVFP4 rows (ggufNvfp4RowBytes set: rows of block_nvfp4 that long
 // from `offset` on), by building a tensor of BF16 or F16 values, a GGUF's
 // or a safetensors checkpoint's, into Q8_0 or, exactly, MXFP8 (float16Planes;
@@ -194,7 +212,10 @@ struct Fill {
 // shared-expert scalar gate and its quantized tensors of a float projection),
 // as the F32 1 + w of a BF16, F16 or F32 RMSNorm weight w, which a checkpoint
 // stores 1 below the weight the norm multiplies by (exact but where
-// |w| < 2^-16 or |w| >= 2^24, which it may round once), or as the F32 values of BF16 or F32
+// |w| < 2^-16 or |w| >= 2^24, which it may round once), as the F32 w * factor
+// of a BF16, F16 or F32 RMSNorm weight w, the product rounded once (the norm
+// a linear head reads, where its logits take a multiplier: Muse Glimmer's),
+// or as the F32 values of BF16 or F32
 // rows transposed, the source's rows the columns written (a checkpoint's
 // matrix stored transposed of the one its image holds, as Inkling 2's
 // relative bias is), every row in one step.
@@ -205,13 +226,16 @@ enum class Conversion : uint8_t {
   Decay,
   DequantizeToFloat32,
   CenteredNorm,
+  ScaledNorm,
   TransposeToFloat32
 };
-// Rows written back to back, each value converted as `conversion` says.
+// Rows written back to back, each value converted as `conversion` says, a
+// ScaledNorm's by `factor`.
 struct Copy {
   uint64_t destination = 0;
   TensorRows source;
   Conversion conversion = Conversion::None;
+  double factor = 1.0;
 };
 // Quantized rows repacked into the planes of their format; the rows of the
 // sources in order, then zero rows up to `rows`.
@@ -404,8 +428,8 @@ template <class Images> [[nodiscard]] WeightModes weightModes(const Images &imag
 
 // The destination bytes of `sourceBytes` bytes of rows copied with
 // `conversion`: halved when narrowed, doubled when widened (and for the decay
-// of BF16 values and a centered norm), four per element of whole rows when
-// decoded to F32 (decodedColumns).
+// of BF16 values and a centered or scaled norm), four per element of whole
+// rows when decoded to F32 (decodedColumns).
 [[nodiscard]] uint64_t convertedBytes(const TensorRows &source, Conversion conversion, uint64_t sourceBytes);
 // The values of each row of a copy decoded to F32: the columns whose rows as
 // stored (quant_stored_row_bytes) take rows.rowBytes, whole native blocks but
@@ -429,13 +453,17 @@ public:
 
   // A section of `bytes` bytes after the last one, and its offset.
   [[nodiscard]] uint64_t section(uint64_t bytes);
-  // Rows copied into a section of their own, converted as `conversion` says.
-  void copy(TensorRows source, Conversion conversion = Conversion::None);
+  // Rows copied into a section of their own, converted as `conversion` says,
+  // a ScaledNorm's by `factor`.
+  void copy(TensorRows source, Conversion conversion = Conversion::None, double factor = 1.0);
   // Rows of several sources copied one after another into a section of their
-  // own, converted as `conversion` says.
-  void gather(const std::vector<TensorRows> &sources, Conversion conversion = Conversion::None);
+  // own, converted as `conversion` says, a ScaledNorm's by `factor`.
+  void gather(const std::vector<TensorRows> &sources, Conversion conversion = Conversion::None, double factor = 1.0);
   // Rows copied to `destination`, inside a section already laid out.
-  void copyAt(uint64_t destination, TensorRows source, Conversion conversion);
+  void copyAt(uint64_t destination, TensorRows source, Conversion conversion, double factor = 1.0);
+  // A section of the F32 values a plan gives, which no tensor holds (the
+  // weights of 1 of a norm without weights).
+  void values(std::span<const float> given);
   // The descriptor of a tensor of `type`, quantized in `format` (a float or
   // native-rows tensor has neither per-group nor meta bytes).
   void descriptor(uint32_t type, uint64_t rows, uint64_t columns, const QuantFormat &format,
@@ -444,6 +472,12 @@ public:
   // sources the caller adds before repack() takes it.
   [[nodiscard]] Repack planes(uint32_t format, uint64_t rows, uint64_t columns, const std::string &name);
   void repack(Repack repack);
+  // The planes of a tensor of `columns` inputs whose rows are `parts`' rows,
+  // one part after another: the parts of one type one tensor of the image,
+  // and each part of another type than the one before it beginning another
+  // after them, as a projection's segments each hold one format
+  // (ops::Projection). Both planners' gathered rows (Section::gathered).
+  void gatheredPlanes(std::vector<TensorRows> parts, uint64_t columns);
   // The same rows of each expert, in 16 x 16 FITQ tiles, without a GGUF repack.
   void trellis(const std::string &name, const OqhProjection &source, uint32_t first, uint32_t rows,
                bool routed = false);
@@ -520,16 +554,26 @@ private:
 // with zero rows to a whole tile; Router, a MoE router [rows, columns] as
 // stored; RoutedExperts, the routed experts of the layer whose tensors' names
 // begin with `name`, `rows` experts `columns` wide over the geometry's
-// hiddenSize, and their scales (ImageBuilder::expertScales). A Values section
-// may instead gather its values from rows of other tensors (`gathered`, each
-// rows [first, first + count) of an F32 tensor, one after another), as a GGUF
-// may keep a layer's vectors in rows of tensors that every layer's share.
+// hiddenSize, and their scales (ImageBuilder::expertScales); Ones, `rows` F32
+// values of 1 that no tensor holds, the weights a norm kernel takes for a
+// norm without weights. A Values section may instead gather its values from
+// rows of other tensors (`gathered`, each rows [first, first + count) of an
+// F32 tensor, one after another), as a GGUF may keep a layer's vectors in
+// rows of tensors that every layer's share; and a Quantized section its rows
+// from rows of other quantized tensors, each part in its `order`, as a source
+// may keep in two tensors what a kernel reads as one, their planes laid out
+// as ImageBuilder::gatheredPlanes lays them out. A Quantized section's own
+// tensor is read in `order`, and so are a Norm's multipliers, each a row, as
+// the rows they scale are (the weights of a norm over a head whose rows a
+// source stores in another order); a Norm's multipliers are written times
+// `factor` (Conversion::ScaledNorm).
 struct Section final {
-  enum class Kind : uint8_t { Norm, Values, Quantized, FloatTensor, SmallProjection, Router, RoutedExperts };
+  enum class Kind : uint8_t { Norm, Values, Quantized, FloatTensor, SmallProjection, Router, RoutedExperts, Ones };
   struct Rows final {
     std::string tensor;
     uint64_t first = 0;
     uint64_t count = 0;
+    RowOrder order{};
   };
   Kind kind;
   std::string name;
@@ -539,6 +583,8 @@ struct Section final {
   // A FloatTensor whose BF16 rows widen to F32: a message gate whose call
   // mixes BF16 and other formats, which the gates' kernels take in one.
   bool widened = false;
+  RowOrder order{};
+  double factor = 1.0;
 };
 
 // The images of a target whose family lists its images' tensors: its

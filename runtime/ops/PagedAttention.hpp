@@ -410,10 +410,10 @@ public:
                                           const AttentionCalibration &calibration);
   // Whether the compiled geometry of `queryHeads` over a layout's KV heads
   // (kCompiledAttention) computes attention as a target's layout states it:
-  // gated or not, rotating `rotaryPairs` pairs. Throws for a geometry with
-  // no kernels.
+  // gated or not, its gates after every query head's queries or not, rotating
+  // `rotaryPairs` pairs. Throws for a geometry with no kernels.
   [[nodiscard]] static bool compiles(uint32_t queryHeads, kv::Layout layout, bool gated,
-                                     uint32_t rotaryPairs);
+                                     uint32_t rotaryPairs, bool gatesAfterQueries = false);
 
   // A sequence's chunk: `chunkTokens` rows after `logicalPosition`, staged
   // `chunkStride` rows per KV head, its page table `pageTableEntries` long.
@@ -430,7 +430,8 @@ public:
   // table of a page table a sequence), in one dispatch before the attention,
   // which reads them there. A row rotates by its packed row's rows of the
   // RoPE tables (ops::RoPE). An unrotated variant reads no RoPE tables;
-  // ropeCos and ropeSin may be empty.
+  // ropeCos and ropeSin may be empty. Throws for q/k norms of two types or
+  // epsilons, or of an epsilon the geometry's kernels do not compute.
   static void addProjection(metal::CommandGraph &graph, metal::MetalBuffer packed, const NormWeights &queryNorm,
                             const NormWeights &keyNorm, metal::MetalBuffer ropeCos, metal::MetalBuffer ropeSin,
                             metal::MetalBuffer queries, SplashKvLayer layer, const LaneTable &pageTables,

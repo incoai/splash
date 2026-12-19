@@ -1,5 +1,6 @@
 #pragma once
 
+#include "metal/abi/ExecutionGeometry.h"
 #include "model/RopeScaling.hpp"
 #include "model/StateLayout.hpp"
 #include "ops/DraftSelector.hpp"
@@ -68,6 +69,11 @@ struct QwenTargetDimensions {
   // after its queries, by whose sigmoid the attention's output rows multiply
   // (Qwen3.5's attn_output_gate); else it holds the queries alone.
   bool attentionGate = true;
+  // Whether that gate follows every query head's queries, the gates in the
+  // heads' order ([q | gate], Muse Glimmer's), rather than each head's queries
+  // ([q_h | gate_h]): the attention's kernels are compiled for one of the two
+  // for a geometry (ops::PagedAttention::compiles).
+  bool attentionGatesAfterQueries = false;
   // Whether each attention layer holds a learned sink per query head, which
   // its reduce adds (Flint's).
   bool attentionSinks = false;
@@ -96,6 +102,14 @@ struct QwenTargetDimensions {
   uint64_t slidingLayers = 0;
   uint64_t unrotatedLayers = 0;
   uint32_t fullAttentionPeriod = 0;
+  // The epsilon of its RMS norms, x * rsqrt(mean(x^2) + epsilon) * w (a
+  // config's rms_norm_eps, a GGUF's attention.layer_norm_rms_epsilon), which
+  // its DFlash2 drafts' norms share (DFlashDraftLayout::rmsEpsilon): a
+  // constant its norms' kernels are compiled for (ops::NormWeights::epsilon).
+  // Its sources are held to it (validateTextConfig, the GGUF plans' metadata
+  // checks), and its images' norms carry it to their kernels
+  // (BlockTargetFormat::rmsEpsilon), never a value a source states.
+  double rmsEpsilon = SPLASH_RMS_EPSILON;
   // The token whose row a DFlash2 draft's mask rows read
   // (dflash_config.mask_token_id). A family whose vocabulary keeps none for
   // it (Flint's) names instead the tokens its drafts choose theirs among,
@@ -127,6 +141,10 @@ struct QwenTargetDimensions {
   // selector_softcap_mode after_correction).
   float logitSoftcap = 0.0F;
   uint32_t vocabularyTokens = 0;
+  // Whether its DFlash2 drafts' scores take its head's softcap, as above;
+  // else they take none, as the drafts of a softcapped head trained without
+  // one do (Muse Glimmer's).
+  bool draftSoftcap = true;
   // How its DFlash2 drafts read it, as their producer captured it. At each
   // target layer id they read (DFlashDraftLayout::targetLayers), the rows
   // that layer writes; with draftReadsLayerInputs, the rows passed into that
@@ -146,6 +164,13 @@ struct QwenTargetDimensions {
   bool draftEmbeddingNorm = false;
   bool draftReadsNextMix = false;
   QwenFfnKind ffnKind = QwenFfnKind::Dense;
+  // Whether a dense FFN's output adds to its residual as it is, or through a
+  // post norm (Muse Glimmer's), which the Neural Engine's split of an FFN
+  // then runs after its join (ops::AneFfn::End). False also holds the
+  // residual stream in fp32 (residualElement), to which every sublayer must
+  // then add through its post norm (ops::Normalization::addRmsResidual): no
+  // projection's or combine's epilogue writes fp32 rows.
+  bool ffnEndsOnResidual = true;
   // The dense FFN's width.
   uint32_t intermediateSize = 0;
   // The sparse MoE's routed experts, those each token takes, and the width of
@@ -193,13 +218,19 @@ struct QwenTargetDimensions {
   uint32_t pleHeadDimension = 0;
   uint32_t pleConvolutionTaps = 0;
   // The activations its plans take where a start gives no --activations (ModelDescriptor::activations): auto's,
-  // rounded to int8 where an int8-activation path takes them (ops::Int8Activations), unless the family's default is
-  // bf16 because those paths gain it little.
+  // rounded to int8 where an int8-activation path takes them (ops::Int8Activations), or bf16 where the family's
+  // layout sets it so, which states its reason there.
   ops::Int8Activations activations = ops::Int8Activations::On;
   // The KV formats its starts take (--kv-format, kv::FormatFacts): INT8 and
   // BF16, every family's, and a format its attention was trained with
   // (Qwen4-35B-A3B's NVFP4). Any other start stops (kvFormatRefusal).
   kv::Formats kvFormats = kv::kElementFormats;
+  // Whether Splash applies a LoRA adapter's updates to its projections
+  // (model/LoraAdapter.hpp): the adapter's modules are the projections of
+  // the Qwen layers' mixers and FFNs, which Muse Glimmer's own layers hold
+  // too, so a family whose layers hold others (Inkling-2-Mini's) takes none,
+  // and a root that holds an adapter for it is refused (inspectModelRoot).
+  bool loraAdapters = true;
 
   [[nodiscard]] constexpr bool
   isFullAttentionLayer(uint32_t layer) const noexcept {
@@ -219,6 +250,11 @@ struct QwenTargetDimensions {
   // Whether its head's finish changes its logits (a softcap, or padding).
   [[nodiscard]] constexpr bool finishesLogits() const noexcept {
     return logitSoftcap != 0.0F || tokens() != vocabularySize;
+  }
+  // The finish its DFlash2 drafts' logits take: its head's tokens, and its
+  // softcap where they take it (draftSoftcap).
+  [[nodiscard]] constexpr ops::LogitFinishValues draftLogitFinish() const noexcept {
+    return {draftSoftcap ? logitSoftcap : 0.0F, tokens()};
   }
   // The target layer ids its drafts may read: its layers, and its head's
   // with draftReadsLayerInputs; with draftReadsNextMix all but its last,
@@ -260,6 +296,16 @@ struct QwenTargetDimensions {
   // for a family YaRN does not stretch (yarnContextTokens 0).
   [[nodiscard]] constexpr uint32_t maximumContextTokens() const noexcept {
     return nativeContextTokens > yarnContextTokens ? nativeContextTokens : yarnContextTokens;
+  }
+  // The element of the residual stream's rows, the rows between its
+  // sublayers (QwenTargetPrefillBuffers::hidden), as the runtime's buffers
+  // and copies of them hold it: fp32 for a family whose sublayers end in a
+  // post norm (ffnEndsOnResidual false), which adds them to it in fp32
+  // (ops::Normalization::addRmsResidual), rounding only the normed rows its
+  // projections read (Muse Glimmer); bf16 for the others, which add theirs
+  // in their projections' and combines' bf16 epilogues.
+  [[nodiscard]] constexpr ops::FloatOutput residualElement() const noexcept {
+    return ffnEndsOnResidual ? ops::FloatOutput::BFloat16 : ops::FloatOutput::Float32;
   }
   // Whether the residual is hyperConnections streams, which a mix joins
   // before each mixer, each FFN and the logits in place of a norm.
@@ -315,6 +361,11 @@ struct QwenHybridLayout : QwenTargetDimensions {
   // The vision tower of the family's models, which an installation loads
   // unless it serves text only.
   static constexpr ops::VisionTower visionTower = ops::VisionTower::Qwen;
+  // Whether its image rows take the positions of their tokens, as its text
+  // rows do, instead of M-RoPE's (t, h, w) over the image's merged grid, after
+  // which its text rows' positions advance by the grid's longer side
+  // (Runtime's ropePosition).
+  static constexpr bool sequentialImagePositions = false;
 
   // The family's name, as the installer pairs its draft (install/families.py).
   std::string_view family;

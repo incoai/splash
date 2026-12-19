@@ -51,6 +51,17 @@ inline constexpr double kIdleTrimMilliseconds = WriteBehind::kDelayMilliseconds;
 // (EngineSpillConfig).
 inline constexpr uint32_t kProjectedOutputTokens = 4096;
 
+// The host RGB the engine stages across pending starts of each priority
+// class (EngineConfig::pixelStagingBytes): 256 MiB, and where the model's
+// tower takes video (ModelCapabilities::videoPool), 256 MiB and one video at
+// the server's video format's most (--max-video-bytes), since a start stages
+// all of a video's groups at once. It is one limit a class, which a start of
+// images alone may take as much of.
+inline constexpr uint64_t kImageStagingBytes = 256ULL << 20;
+[[nodiscard]] constexpr uint64_t pixelStagingFor(uint32_t videoPool, uint64_t maximumVideoBytes) noexcept {
+  return kImageStagingBytes + (videoPool ? maximumVideoBytes : 0);
+}
+
 // The engine's constructor refuses a config without its context window, its
 // vocabulary or its governor, which the bootstrap sets from the model, its
 // memory plan and the governor (connectToGovernor).
@@ -64,8 +75,9 @@ struct EngineConfig final {
   // pixels (ModelCapabilities::imagePatchPixels).
   uint32_t imagePatchPixels = ops::kImagePatchPixels;
   // Host RGB reserved across pending starts, separately for Foreground and
-  // for all other requests. The model's image buffers have their own claim.
-  uint64_t pixelStagingBytes = 256ULL << 20;
+  // for all other requests (pixelStagingFor). The model's image buffers have
+  // their own claim.
+  uint64_t pixelStagingBytes = kImageStagingBytes;
   // How the scheduler shares the time between prefill and decode.
   SchedulerConfig scheduling;
   // The prefill checkpoint interval and the resource wait limit.

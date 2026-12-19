@@ -110,7 +110,7 @@ void requireMetadata(const GgufFile &file, const Inkling2LoopLayout &layout, con
                           "attention.value_length_swa"})
     check.expect(key, layout.attentionHeadDimension);
   check.expect("rope.dimension_count", 0);
-  check.expectFloat("attention.layer_norm_rms_epsilon", SPLASH_RMS_EPSILON);
+  check.expectFloat("attention.layer_norm_rms_epsilon", layout.rmsEpsilon);
   check.expect("attention.sliding_window", layout.slidingWindow);
   check.expectArray("attention.sliding_window_pattern", perLayer(slides));
   check.expect("attention.relative_length", layout.relativeRank);

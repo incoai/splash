@@ -3,6 +3,7 @@
 #include "metal/abi/DraftAttention.h"
 #include "metal/abi/RoPE.h"
 #include "ops/BufferExtent.hpp"
+#include "ops/Normalization.hpp"
 
 #include <algorithm>
 #include <array>
@@ -107,6 +108,15 @@ const CompiledDraftHeads *compiledHeads(DraftAttentionShape shape) {
   return nullptr;
 }
 
+// Whether the kernels that compute a shape's q/k norms are compiled for
+// their epsilon: every pair's for SPLASH_RMS_EPSILON, and the first pair's
+// for 1e-5 as well (metal/abi/DraftAttention.h).
+bool normsCompiled(DraftAttentionShape shape) {
+  return shape.epsilon == SPLASH_RMS_EPSILON ||
+         (shape.epsilon == SPLASH_RMS_EPSILON_E5 && shape.queryHeads == SPLASH_DRAFT_QUERY_HEADS &&
+          shape.kvHeads == SPLASH_DRAFT_KV_HEADS);
+}
+
 void requireCompiledShape(DraftAttentionShape shape) {
   const DraftAttentionShape compiled{shape.hiddenSize,
                                      draft_dynamic_width(shape.hiddenSize),
@@ -115,9 +125,10 @@ void requireCompiledShape(DraftAttentionShape shape) {
                                      shape.queryHeads,
                                      shape.kvHeads,
                                      SPLASH_DRAFT_HEAD_DIMENSION,
-                                     shape.causal};
+                                     shape.causal,
+                                     shape.epsilon};
   if (!shape.hiddenSize || shape.hiddenSize % SPLASH_DRAFT_CONVOLUTION_GROUP ||
-      !compiledHeads(shape) || shape != compiled)
+      !compiledHeads(shape) || shape != compiled || !normsCompiled(shape))
     throw std::invalid_argument("unsupported compiled draft attention shape");
 }
 
@@ -127,6 +138,14 @@ void requireCompiledShape(DraftAttentionShape shape) {
 std::string kernelName(std::string_view name, DraftAttentionShape shape, bool kvOnly = false) {
   const CompiledDraftHeads &compiled = *compiledHeads(shape);
   return std::string(name) + std::string(kvOnly ? compiled.kvSuffix : compiled.suffix);
+}
+
+// The name of a draft kernel that computes the shape's q/k norms, of the bf16
+// weights `norm`: its kernelName, then its norm's epsilon's suffix
+// (normKernel).
+std::string normKernelName(std::string_view name, DraftAttentionShape shape, const metal::MetalBuffer &norm,
+                           bool kvOnly = false) {
+  return normKernel(kernelName(name, shape, kvOnly), {norm, false, shape.epsilon}, shape.headDimension);
 }
 
 } // namespace
@@ -200,7 +219,8 @@ void DraftAttention::addPrepare(metal::CommandGraph &graph,
   const uint64_t ropeBytes = (uint64_t{lanes - 1} * kRopeRows + kRows) * SPLASH_DRAFT_ROPE_PAIRS * 4;
   requireBytes(buffers.ropeCos, ropeBytes, "draft RoPE cosine");
   requireBytes(buffers.ropeSin, ropeBytes, "draft RoPE sine");
-  graph.add(kernelName("draft_attention_qkv", shape),
+  const std::string kernel = normKernelName("draft_attention_qkv", shape, buffers.queryNorm);
+  graph.add(kernel,
             {std::move(buffers.qkv), std::move(buffers.groupedQueries),
              std::move(buffers.queryNorm), std::move(buffers.keyNorm),
              std::move(buffers.ropeCos), std::move(buffers.ropeSin),
@@ -282,7 +302,8 @@ void DraftAttention::addContextPrefill(
   requireBytes(keys, ringBytes(shape), "draft key ring");
   requireBytes(values, ringBytes(shape), "draft value ring");
   const DraftContextParams params{tokens, startPosition};
-  graph.add(kernelName("prefill_draft_context_kv", shape, true),
+  const std::string kernel = normKernelName("prefill_draft_context_kv", shape, keyNorm, true);
+  graph.add(kernel,
             {std::move(contextKv), std::move(keyNorm), std::move(ropeCos),
              std::move(ropeSin), std::move(keys), std::move(values)},
             params, {uint64_t{tokens} * shape.kvHeads, 1, 1});
@@ -311,7 +332,8 @@ void DraftAttention::addContextCommit(
   DraftContextBatchParams params{};
   std::copy(startPositions.begin(), startPositions.end(),
             std::begin(params.start_position));
-  graph.add(kernelName("draft_context_kv_commit", shape, true),
+  const std::string kernel = normKernelName("draft_context_kv_commit", shape, keyNorm, true);
+  graph.add(kernel,
             {std::move(contextKv), std::move(keyNorm), std::move(ropeCos), std::move(ropeSin),
              std::move(retainedRows), std::move(laneRows)},
             params, {uint64_t{step.laneCap} * shape.kvHeads, lanes, 1});

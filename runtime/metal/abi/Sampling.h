@@ -194,6 +194,28 @@ struct ExcludedTokenParams {
 static_assert(sizeof(ExcludedTokenParams) == 4 + 4 * SPLASH_MAXIMUM_BATCH_WIDTH,
               "Excluded token parameters are the same size on both sides");
 
+// One selection's excluded tokens where a lane's rows exclude theirs only
+// after `after` (ops::SamplingPolicy::excludedAfter): a row of lane l whose
+// context, the lane's tokens and then its path's draft tokens, ends with the
+// first length[l] tokens of after[l], at most SPLASH_EXCLUSION_CONTEXT_TOKENS
+// (metal/abi/ExecutionGeometry.h), takes token[l]'s logit as -inf before
+// the selection reads it. Bit j of read[l] is set where the lane's tokens
+// through its anchor end with after[l]'s first j, so a row whose path past
+// its anchor holds d tokens needs bit length[l] - min(d, length[l]) and its
+// path's last min(d, length[l]) tokens to be after[l]'s last; with a length
+// of 0 every row excludes, as ExcludedTokenParams' do.
+struct ExcludedAfterParams {
+  uint32_t vocabulary;
+  uint32_t token[SPLASH_MAXIMUM_BATCH_WIDTH];
+  uint32_t length[SPLASH_MAXIMUM_BATCH_WIDTH];
+  uint32_t read[SPLASH_MAXIMUM_BATCH_WIDTH];
+  uint32_t after[SPLASH_MAXIMUM_BATCH_WIDTH][SPLASH_EXCLUSION_CONTEXT_TOKENS];
+};
+
+static_assert(sizeof(ExcludedAfterParams) ==
+                  4 + (12 + 4 * SPLASH_EXCLUSION_CONTEXT_TOKENS) * SPLASH_MAXIMUM_BATCH_WIDTH,
+              "Excluded-after parameters are the same size on both sides");
+
 // The most runs of a draft step's logits (DraftTokenRun): two of each of the
 // three vocabularies a lane may propose from (model::DFlashDraft).
 #define SPLASH_DRAFT_TOKEN_RUNS 6u

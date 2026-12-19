@@ -117,7 +117,7 @@ enum class LinearEpilogue : uint8_t { None, Residual, GateUp, UpWithGate, HyperL
 // 8-bit g64 and Q8_0) in int8 activations, quantized per row
 // and 64-input group into the scratch table, against the weights' exact codes
 // (kernels/prefill/gguf_prefill_int8.metal); not exact, unsplit, the prefill
-// tile's storage rows.
+// tile's storage rows, no gate/up pair: it has no gate pass.
 // GgufColumn: a plan of at most GGUF_COLUMN_ROWS rows as a GEMV in registers,
 // each lane one column, reading those rows alone
 // (kernels/decode/linear_gguf_column.metal), split across threadgroups where
@@ -621,7 +621,9 @@ public:
   [[nodiscard]] std::optional<LinearPlan> hyperMixPlan(const Projection &up, uint32_t rows) const;
   // Returns what the scratch table describes after the dispatch. For an
   // updated projection, lora_tile adds B(Ax) to the base plan's FP32 sums
-  // before applying the epilogue and rounding once.
+  // before applying the epilogue and rounding once. A gate/up plan takes
+  // `gate`, no other plan one: the gate and the projection single tensors, a
+  // segment each (addPlan).
   PreparedInput add(metal::CommandGraph &graph, LinearBuffers buffers,
                     const Projection &projection, const LinearPlan &plan,
                     const Projection *gate = nullptr) const;

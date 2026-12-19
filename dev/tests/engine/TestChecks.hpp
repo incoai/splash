@@ -1,11 +1,17 @@
 #pragma once
 
-// Checks that throw a message naming what failed.
+// Checks that throw a message naming what failed, and the measures they
+// bound.
 
+#include <algorithm>
+#include <cmath>
+#include <cstddef>
 #include <cstdlib>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace splash::test {
 
@@ -20,6 +26,23 @@ namespace splash::test {
 
 inline void require(bool value, std::string_view message) {
   if (!value) throw std::runtime_error(std::string(message));
+}
+
+// KL(reference || engine) of two rows of logits, in nats: the divergence of
+// the softmax of `engine` from that of `reference`, each taken in double.
+[[nodiscard]] inline double klDivergence(std::span<const float> reference, std::span<const float> engine) {
+  const auto logSoftmax = [](std::span<const float> logits) {
+    const double top = *std::max_element(logits.begin(), logits.end());
+    double sum = 0.0;
+    for (const float logit : logits) sum += std::exp(logit - top);
+    std::vector<double> result(logits.size());
+    for (size_t i = 0; i < logits.size(); ++i) result[i] = logits[i] - top - std::log(sum);
+    return result;
+  };
+  const std::vector<double> p = logSoftmax(reference), q = logSoftmax(engine);
+  double kl = 0.0;
+  for (size_t i = 0; i < p.size(); ++i) kl += std::exp(p[i]) * (p[i] - q[i]);
+  return kl;
 }
 
 // How many times slower this build runs than the tests' own (-O2, no
