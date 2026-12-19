@@ -285,41 +285,47 @@ inline QuantCoef quant_iq2_coef(ushort d, uint scales) {
   const float s = float(as_type<half>(d));
   return {float2(s * float(1 + 2 * (scales & 0xF)) * 0.125f, s * float(1 + 2 * ((scales >> 4) & 0xF)) * 0.125f)};
 }
-// IQ3_XXS: plane0 the group's 8-bit grid indices (byte t: elements 4t..4t+3), plane1 its word of four 7-bit sign
-// indices (index l at bit 7l: elements 8l..8l+7) and the 4-bit scale (bits 28..31); meta half d. value = d * (1 + 2 *
-// scale) / 4 * signed grid value. A chunk is IQ3_S's word without ninth index bits.
+// IQ3_XXS: single 12-byte plane0 holds chunk c's two 8-bit grid indices (qs[c], qs[4+c]) as an aligned ushort at
+// 2*c and its pre-expanded 8 sign bits at byte 8+c; meta holds half d (mt.x) and eight 4-bit group scales in mt.y.
+// value = d * (1 + 2 * scale) / 4 * signed grid value.
 struct FmtIQ3XXS {
-  QUANT_FORMAT(GGUF_FMT_IQ3XXS, QuantGrid, 0, 32, true);
-  struct Payload { uint2 a; uint b; }; typedef uint Chunk; typedef ushort Meta;
-  static Payload load(device uchar *p0, device uchar *p1) { return {*((device uint2 *)p0), *((device uint *)p1)}; }
-  static Meta loadMeta(device uchar *m) { return *((device ushort *)m); }
-  static Chunk chunk(Payload w, ushort c) {
-    return ((w.a.x >> (8 * c)) & 0xFF) | ((w.a.y >> (8 * c)) & 0xFF) << 8 | quant_chunk_signs7(w.b, c) << 16 | (w.b >> 28) << 26;
+  QUANT_FORMAT(GGUF_FMT_IQ3XXS, QuantGrid, 0, 32, false);
+  struct Payload { uint a0; uint a1; uint b; }; typedef uint Chunk; typedef uint2 Meta;
+  static Payload load(device uchar *p0, device uchar *) {
+    device const uint *w = (device const uint *)p0;
+    return {w[0], w[1], w[2]};
   }
-  static Chunk loadChunk(device uchar *p0, device uchar *p1, ushort c) { return chunk(load(p0, p1), c); }
-  static uint2 grid(Chunk q) { return uint2(kIQ3XXSGrid[q & 0xFF], kIQ3XXSGrid[(q >> 8) & 0xFF]); }
-  static uint signs(Chunk q) { return (q >> 16) & 0xFF; }
-  static QuantCoef coef(Meta mt, Chunk q) { return {float2(float(as_type<half>(mt)) * float(1 + 2 * ((q >> 26) & 0xF)) * 0.25f)}; }
+  static Meta loadMeta(device uchar *m) { return *((device uint2 *)m); }
+  static Chunk chunk(Payload w, ushort c) {
+    const uint aw = (c & 2u) ? w.a1 : w.a0;
+    return ((aw >> (16u * (c & 1u))) & 0xFFFFu) | (((w.b >> (8u * c)) & 0xFFu) << 16);
+  }
+  static Chunk loadChunk(device uchar *p0, device uchar *, ushort c) {
+    return uint(*((device ushort *)(p0 + 2 * c))) | (uint(p0[8 + c]) << 16);
+  }
+  static uint2 grid(Chunk q) { return uint2(kIQ3XXSGrid[q & 0xFFu], kIQ3XXSGrid[(q >> 8) & 0xFFu]); }
+  static uint signs(Chunk q) { return (q >> 16) & 0xFFu; }
+  static QuantCoef coef(Meta mt, ushort j) {
+    return {float2(float(as_type<half>(ushort(mt.x & 0xFFFFu))) * float(1u + 2u * ((mt.y >> (4u * j)) & 0xFu)) * 0.25f)};
+  }
 };
-// IQ2_XXS: plane0 the group's native 8 bytes, word 0 the 8-bit grid indices of its four eight-element entries (byte
-// l: elements 8l..8l+7) and word 1 their 7-bit sign indices (bits 7l) and the 4-bit scale (bits 28..31); meta half
-// d. value = d * (1 + 2 * scale) / 8 * signed grid value. A chunk holds half c & 1 of entries c >> 1 (pairs 0, 1) and
-// 2 + (c >> 1) (pairs 2, 3): their indices at bits 0..7 and 8..15, the chunk's sign bits at 16..23, the half at 24
-// and the scale at 28..31.
+// IQ2_XXS: single 8-byte plane0 holds paired grid indices (qs[0],qs[2],qs[1],qs[3]) at bytes 0..3 and pre-expanded
+// chunk sign bytes at 4..7; meta holds half d (mt.x) and eight 4-bit group scales in mt.y.
+// value = d * (1 + 2 * scale) / 8 * signed grid value.
 struct FmtIQ2XXS {
-  QUANT_FORMAT(GGUF_FMT_IQ2XXS, QuantGrid, 0, 32, true);
-  struct Payload { uint2 a; }; typedef uint Chunk; typedef ushort Meta;
+  QUANT_FORMAT(GGUF_FMT_IQ2XXS, QuantGrid, 0, 32, false);
+  struct Payload { uint2 a; }; typedef uint Chunk; typedef uint2 Meta;
   static Payload load(device uchar *p0, device uchar *) { return {*((device uint2 *)p0)}; }
-  static Meta loadMeta(device uchar *m) { return *((device ushort *)m); }
+  static Meta loadMeta(device uchar *m) { return *((device uint2 *)m); }
   static Chunk chunk(Payload w, ushort c) {
-    const uint l = 8u * (c >> 1);
-    return ((w.a.x >> l) & 0xFF) | ((w.a.x >> (l + 16)) & 0xFF) << 8 | quant_chunk_signs7(w.a.y, c) << 16 | uint(c & 1) << 24 |
-           (w.a.y & 0xF0000000u);
+    return ((w.a.x >> (16u * (c >> 1))) & 0xFFFFu) | (((w.a.y >> (8u * c)) & 0xFFu) << 16) | (uint(c & 1u) << 24);
   }
-  static Chunk loadChunk(device uchar *p0, device uchar *p1, ushort c) { return chunk(load(p0, p1), c); }
-  static uint2 grid(Chunk q) { return quant_grid8(kIQ2XXSGrid[q & 0xFF], kIQ2XXSGrid[(q >> 8) & 0xFF], (q >> 24) & 1); }
-  static uint signs(Chunk q) { return (q >> 16) & 0xFF; }
-  static QuantCoef coef(Meta mt, Chunk q) { return quant_iq2_coef(mt, (q >> 28) * 0x11u); }
+  static Chunk loadChunk(device uchar *p0, device uchar *, ushort c) {
+    return uint(*((device ushort *)(p0 + 2 * (c >> 1)))) | (uint(p0[4 + c]) << 16) | (uint(c & 1u) << 24);
+  }
+  static uint2 grid(Chunk q) { return quant_grid8(kIQ2XXSGrid[q & 0xFFu], kIQ2XXSGrid[(q >> 8) & 0xFFu], (q >> 24) & 1u); }
+  static uint signs(Chunk q) { return (q >> 16) & 0xFFu; }
+  static QuantCoef coef(Meta mt, ushort j) { return quant_iq2_coef(ushort(mt.x & 0xFFFFu), ((mt.y >> (4u * j)) & 0xFu) * 0x11u); }
 };
 // IQ2_XS: plane0 the group's four 16-bit entries, entry l (elements 8l..8l+7) a 9-bit grid index and a 7-bit sign
 // index; plane1 its scales byte, the scale of the first 16 elements in bits 0..3 and of the others in 4..7; meta half

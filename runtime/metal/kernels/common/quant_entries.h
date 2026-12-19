@@ -31,18 +31,19 @@ inline void quant_iq1_entry(uint grid, bool negative, float s, thread half4 &lo,
 }
 template <> struct QuantEntries<FmtIQ3XXS> {
   static constexpr constant bool value = true;
-  static void decode(device uchar *p0, device uchar *p1, float d, ushort l, thread half4 &lo, thread half4 &hi) {
-    const uint i = *((device ushort *)(p0 + 2 * l)), w = *((device uint *)p1);
-    quant_signed_entry(uint2(kIQ3XXSGrid[i & 0xFF], kIQ3XXSGrid[i >> 8]), quant_signs7((w >> (7 * l)) & 127),
-                       d * float(1 + 2 * (w >> 28)) * 0.25f, lo, hi);
+  static void decode(device uchar *p0, device uchar *, float d, ushort l, thread half4 &lo, thread half4 &hi) {
+    const uint base = 4u * (l & 1u) + (l >> 1u);
+    const uint sw = uint(*((device ushort *)(p0 + 8u + 2u * (l & 1u)))) >> (4u * (l >> 1u));
+    quant_signed_entry(uint2(kIQ3XXSGrid[p0[base]], kIQ3XXSGrid[p0[base + 2u]]),
+                       (sw & 0xFu) | ((sw >> 4u) & 0xF0u), d, lo, hi);
   }
 };
 template <> struct QuantEntries<FmtIQ2XXS> {
   static constexpr constant bool value = true;
   static void decode(device uchar *p0, device uchar *, float d, ushort l, thread half4 &lo, thread half4 &hi) {
-    const uint w = *((device uint *)(p0 + 4));
-    quant_signed_entry(as_type<uint2>(kIQ2XXSGrid[p0[l]]), quant_signs7((w >> (7 * l)) & 127),
-                       d * float(1 + 2 * (w >> 28)) * 0.125f, lo, hi);
+    const uint sw = uint(*((device ushort *)(p0 + 4u + 2u * (l & 1u)))) >> (4u * (l >> 1u));
+    quant_signed_entry(as_type<uint2>(kIQ2XXSGrid[p0[2u * (l & 1u) + (l >> 1u)]]),
+                       (sw & 0xFu) | ((sw >> 4u) & 0xF0u), d, lo, hi);
   }
 };
 template <> struct QuantEntries<FmtIQ2XS> {

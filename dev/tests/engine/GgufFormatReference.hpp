@@ -654,26 +654,44 @@ inline void groupPack(Fmt f, const uint8_t *row, uint32_t g, float vals[32], uin
       uint16_t d16; memcpy(&d16, blk, 2);
       uint32_t aux; memcpy(&aux, blk + 66 + 4 * j, 4);
       const float db = h2f(d16) * (0.5f + (aux >> 28)) * 0.5f;
+      uint8_t sbytes[4];
       for (int l = 0; l < 4; ++l) {
         const uint8_t signs = signs7((aux >> 7 * l) & 127);
+        sbytes[l] = signs;
         const uint8_t *g1 = (const uint8_t *)(kIQ3XXSGrid + qs[2 * l]), *g2 = (const uint8_t *)(kIQ3XXSGrid + qs[2 * l + 1]);
         for (int k = 0; k < 4; ++k) {
           vals[8 * l + k] = db * g1[k] * (signs & (1 << k) ? -1.f : 1.f);
           vals[8 * l + 4 + k] = db * g2[k] * (signs & (1 << (4 + k)) ? -1.f : 1.f);
         }
       }
-      memcpy(p0, qs, 8); memcpy(p1, &aux, 4); return;
+      for (int c = 0; c < 4; ++c) {
+        p0[2 * c] = qs[c];
+        p0[2 * c + 1] = qs[4 + c];
+      }
+      p0[8] = uint8_t((sbytes[0] & 0xFu) | ((sbytes[2] & 0xFu) << 4));
+      p0[9] = uint8_t((sbytes[0] >> 4) | ((sbytes[2] >> 4) << 4));
+      p0[10] = uint8_t((sbytes[1] & 0xFu) | ((sbytes[3] & 0xFu) << 4));
+      p0[11] = uint8_t((sbytes[1] >> 4) | ((sbytes[3] >> 4) << 4));
+      return;
     }
     case IQ2XXS: {
       uint16_t d16; memcpy(&d16, blk, 2);
       uint32_t aux[2]; memcpy(aux, blk + 2 + 8 * j, 8);
       const float db = h2f(d16) * (0.5f + (aux[1] >> 28)) * 0.25f;
+      uint8_t sbytes[4];
       for (int l = 0; l < 4; ++l) {
         const uint8_t *grid = (const uint8_t *)(kIQ2XXSGrid + ((aux[0] >> 8 * l) & 0xFF));
         const uint8_t signs = signs7((aux[1] >> 7 * l) & 127);
+        sbytes[l] = signs;
         for (int k = 0; k < 8; ++k) vals[8 * l + k] = db * grid[k] * (signs & (1 << k) ? -1.f : 1.f);
       }
-      memcpy(p0, aux, 8); return;
+      const uint8_t *qs = blk + 2 + 8 * j;
+      p0[0] = qs[0]; p0[1] = qs[2]; p0[2] = qs[1]; p0[3] = qs[3];
+      p0[4] = uint8_t((sbytes[0] & 0xFu) | ((sbytes[2] & 0xFu) << 4));
+      p0[5] = uint8_t((sbytes[0] >> 4) | ((sbytes[2] >> 4) << 4));
+      p0[6] = uint8_t((sbytes[1] & 0xFu) | ((sbytes[3] & 0xFu) << 4));
+      p0[7] = uint8_t((sbytes[1] >> 4) | ((sbytes[3] >> 4) << 4));
+      return;
     }
     case IQ2XS: case IQ2S: {
       uint16_t d16; memcpy(&d16, blk, 2);
@@ -725,7 +743,26 @@ inline void metaPack(Fmt f, const uint8_t *row, uint32_t unit, uint8_t *dst) {
   if (affine(f) || zeroPoint(f)) { memcpy(dst, blk, fi.meta_bytes); return; }   // s, z or the meta word
   switch (f) {
     // The block's leading fields.
-    case Q4K: case Q5K: case IQ4XS: case IQ4NL: case Q80: case IQ3S: case IQ3XXS: case IQ2XXS: case IQ2XS: case IQ2S:
+    case IQ3XXS: {
+      memcpy(dst, blk, 2);
+      dst[2] = dst[3] = 0;
+      uint32_t sc = 0;
+      for (uint32_t g = 0; g < 8; ++g) {
+        uint32_t aux; memcpy(&aux, blk + 66 + 4 * g, 4);
+        sc |= (aux >> 28) << (4 * g);
+      }
+      memcpy(dst + 4, &sc, 4);
+      return;
+    }
+    case IQ2XXS: {
+      memcpy(dst, blk, 2);
+      dst[2] = dst[3] = 0;
+      uint32_t sc = 0;
+      for (uint32_t g = 0; g < 8; ++g) sc |= uint32_t(blk[2 + 8 * g + 7] >> 4) << (4 * g);
+      memcpy(dst + 4, &sc, 4);
+      return;
+    }
+    case Q4K: case Q5K: case IQ4XS: case IQ4NL: case Q80: case IQ3S: case IQ2XS: case IQ2S:
     case IQ1S: case Q40: case Q41: case Q50: case Q51: case MXFP4: case PQ20: case Q20:
       memcpy(dst, blk, fi.meta_bytes); return;
     case Q6K: memcpy(dst, blk + kQ6KScales, 16); memcpy(dst + 16, blk + kQ6KD, 2); dst[18] = dst[19] = 0; return;

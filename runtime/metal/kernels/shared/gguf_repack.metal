@@ -204,7 +204,46 @@ static inline void gguf_repack_group(device const uchar *row, uint fmt, uint G, 
       if (j == 0) *((device float *)meta) = 1.0f;
       break;
     }
-    case GGUF_FMT_IQ3XXS: case GGUF_FMT_IQ2XXS: case GGUF_FMT_IQ2XS:   // {d, qs[64 | 32], signs and scales[32] | scales[8]}
+    case GGUF_FMT_IQ3XXS: {   // {d, qs[64], signs and scales[32]}: pre-expand 7-bit parity signs and align chunk grid pairs
+      device const uchar *qs = blk + 2 + 8 * j;
+      for (uint c = 0; c < 4; ++c) ((device ushort *)out0)[c] = ushort(qs[c]) | (ushort(qs[4 + c]) << 8);
+      device const uchar *ap = blk + 66 + 4 * j;
+      const uint aux = uint(ap[0]) | (uint(ap[1]) << 8) | (uint(ap[2]) << 16) | (uint(ap[3]) << 24);
+      const uint b0 = aux & 127u, b1 = (aux >> 7) & 127u, b2 = (aux >> 14) & 127u, b3 = (aux >> 21) & 127u;
+      const uint s0 = b0 | ((popcount(b0) & 1u) << 7), s1 = b1 | ((popcount(b1) & 1u) << 7);
+      const uint s2 = b2 | ((popcount(b2) & 1u) << 7), s3 = b3 | ((popcount(b3) & 1u) << 7);
+      out0[8] = uchar((s0 & 0xFu) | ((s2 & 0xFu) << 4));
+      out0[9] = uchar((s0 >> 4) | ((s2 >> 4) << 4));
+      out0[10] = uchar((s1 & 0xFu) | ((s3 & 0xFu) << 4));
+      out0[11] = uchar((s1 >> 4) | ((s3 >> 4) << 4));
+      if (j == 0) {
+        meta[0] = blk[0]; meta[1] = blk[1]; meta[2] = 0; meta[3] = 0;
+        uint sc = 0;
+        for (uint g = 0; g < 8; ++g) sc |= uint(blk[66 + 4 * g + 3] >> 4) << (4 * g);
+        *(device uint *)(meta + 4) = sc;
+      }
+      break;
+    }
+    case GGUF_FMT_IQ2XXS: {   // {d, {qs[4], signs+scale}[8]}: pre-expand 7-bit parity signs and pair grid indices
+      device const uchar *gp = blk + 2 + 8 * j;
+      out0[0] = gp[0]; out0[1] = gp[2]; out0[2] = gp[1]; out0[3] = gp[3];
+      const uint aux = uint(gp[4]) | (uint(gp[5]) << 8) | (uint(gp[6]) << 16) | (uint(gp[7]) << 24);
+      const uint b0 = aux & 127u, b1 = (aux >> 7) & 127u, b2 = (aux >> 14) & 127u, b3 = (aux >> 21) & 127u;
+      const uint s0 = b0 | ((popcount(b0) & 1u) << 7), s1 = b1 | ((popcount(b1) & 1u) << 7);
+      const uint s2 = b2 | ((popcount(b2) & 1u) << 7), s3 = b3 | ((popcount(b3) & 1u) << 7);
+      out0[4] = uchar((s0 & 0xFu) | ((s2 & 0xFu) << 4));
+      out0[5] = uchar((s0 >> 4) | ((s2 >> 4) << 4));
+      out0[6] = uchar((s1 & 0xFu) | ((s3 & 0xFu) << 4));
+      out0[7] = uchar((s1 >> 4) | ((s3 >> 4) << 4));
+      if (j == 0) {
+        meta[0] = blk[0]; meta[1] = blk[1]; meta[2] = 0; meta[3] = 0;
+        uint sc = 0;
+        for (uint g = 0; g < 8; ++g) sc |= uint(blk[2 + 8 * g + 7] >> 4) << (4 * g);
+        *(device uint *)(meta + 4) = sc;
+      }
+      break;
+    }
+    case GGUF_FMT_IQ2XS:   // {d, qs[32], scales[8]}
       gguf_copy_native(blk, j, f, 2, 66, 0, out0, out1, meta);
       break;
     case GGUF_FMT_IQ1S:   // {d, qs[32], qh[8] (16-bit)}
