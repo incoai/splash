@@ -40,15 +40,19 @@ public:
   // F32 into one section, one after another: the stack the kernel indexes by
   // site.
   void stack(const std::string &prefix, uint32_t count, const std::vector<uint64_t> &shape) {
+    // One conversion covers the whole section, so a stack holds one dtype.
     std::vector<gguf::TensorRows> sources;
-    bool bf16 = true;
+    std::string dtype;
     for (uint32_t index = 0; index < count; ++index) {
       const std::string name = prefix + std::to_string(index);
       const SourceTensor &tensor = require(name, shape);
-      if (tensor.dtype != "BF16") bf16 = false;
+      if (dtype.empty()) dtype = tensor.dtype;
+      if (tensor.dtype != dtype)
+        throw WeightStoreError("the loop adapter's " + name + " is " + tensor.dtype + " where " + prefix + "0 is " +
+                               dtype + ": a stack of tensors holds one dtype");
       sources.push_back(rows(name, tensor, shape.front(), shape.back()));
     }
-    image_.gather(sources, bf16 ? gguf::Conversion::WidenToFloat32 : gguf::Conversion::None);
+    image_.gather(sources, dtype == "BF16" ? gguf::Conversion::WidenToFloat32 : gguf::Conversion::None);
   }
 
   // Throws on a tensor of the release it did not read.

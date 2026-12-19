@@ -2139,6 +2139,24 @@ void testLoopResAdapterFolder(MetalBackend &backend, const std::filesystem::path
     extra.push_back({"loopres.unused", {hidden}, pattern(hidden, 10)});
     writeAdapter(extra);
     rejects([&] { (void)load(); }, "does not run: loopres.unused", "a LoopRes adapter with an unread tensor loaded");
+    // A stack widens whole or not at all: one site's B_q stored as F32 beside
+    // the others' BF16 is refused naming it, not copied unconverted.
+    {
+        std::vector<SyntheticTensor> written;
+        for (const Tensor &tensor : tensors) {
+            const bool f32 = tensor.name == "loopres.B_q.1";
+            std::vector<uint8_t> bytes;
+            if (f32)
+                for (const float value : tensor.values) {
+                    const uint32_t bits = std::bit_cast<uint32_t>(value);
+                    for (int shift = 0; shift < 32; shift += 8) bytes.push_back(static_cast<uint8_t>(bits >> shift));
+                }
+            written.push_back({tensor.name, f32 ? "F32" : "BF16", tensor.shape, f32 ? bytes : bf16(tensor.values)});
+        }
+        splash::test::writeSyntheticShard(folder / "adapter.safetensors", written);
+        rejects([&] { (void)load(); }, "loopres.B_q.1 is F32 where loopres.B_q.0 is BF16",
+                "a LoopRes adapter with a mixed-dtype stack loaded");
+    }
 }
 
 // The same tensors as mlx-community's and unsloth's Qwen4-35B-A3B MLX
