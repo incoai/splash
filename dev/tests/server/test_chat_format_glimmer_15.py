@@ -14,7 +14,7 @@ from transformers import PreTrainedTokenizerFast
 
 from dev.tests import server_fixtures as fixtures
 from dev.tests.tool_output import project, tool_policy
-from server import constraints
+from server import constraints, tool_schema
 from server import output as model_output
 from server.chat_format import ATEM, GLIMMER, GLIMMER15
 from server.chat_templates import ChatTemplates
@@ -90,6 +90,16 @@ def glimmer15_format(tokenizer):
         GLIMMER15,
         think_end_id=tokenizer.convert_tokens_to_ids("<|eom|>"),
         think_start_ids=opening,
+    )
+
+
+def glimmer15_ready(tokenizer):
+    """The Ready a 1.5 engine announces over `tokenizer`'s vocabulary."""
+    from server import protocol as wire
+
+    ids = tokenizer.convert_tokens_to_ids
+    return wire.ReadyEvent(
+        4, 4096, False, len(tokenizer), 9, tuple(map(ids, GLIMMER15.stop_tokens))
     )
 
 
@@ -422,6 +432,43 @@ class Glimmer15PromptTests(unittest.TestCase):
             prompt,
         )
 
+    def test_content_with_calls_re_renders_as_a_commentary(self):
+        # The template renders an assistant message with content and calls
+        # as a commentary before them — the message a grammar writes before
+        # 1.5's calls (the format's pre_call_open), so the next turn's
+        # history repeats the tokens the output wrote.
+        body = {
+            "messages": [
+                {"role": "user", "content": "Weather in Paris?"},
+                {
+                    "role": "assistant",
+                    "content": "Looking.",
+                    "tool_calls": [
+                        {
+                            "id": "call_1",
+                            "type": "function",
+                            "function": {
+                                "name": "weather",
+                                "arguments": '{"city": "Paris", "days": 2}',
+                            },
+                        }
+                    ],
+                },
+            ],
+            "tools": [
+                {
+                    "type": "function",
+                    "function": {"name": "weather", "parameters": SCHEMAS["weather"]},
+                }
+            ],
+        }
+        prompt = self.frontend().apply_template(body, deadline=fixtures.FOREVER)
+        self.assertIn(
+            "<|start|>assistant to=commentary<|message|>Looking.<|eom|>"
+            + glimmer15_call("weather", {"city": "Paris", "days": 2}),
+            prompt,
+        )
+
     def test_a_tool_without_description_or_parameters_is_declared(self):
         # Its template writes both as JSON; a request may leave either out.
         body = fixtures.chat_body(
@@ -450,6 +497,96 @@ class Glimmer15PromptTests(unittest.TestCase):
                 tokenizer(text, add_special_tokens=False)["input_ids"],
             )
         self.assertEqual(cache.stats()["hits"], 1)
+
+
+class Glimmer15GrammarTests(unittest.TestCase):
+    """Muse Glimmer 1.5's constrained output: its calls and answer as
+    messages, compiled over a tokenizer that adds its tags as Muse Glimmer's
+    does. Text before the calls is a commentary's message, as its template
+    reads and re-renders an assistant message with calls; the whole answer
+    stays the user's message."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tokenizer = glimmer15_tokenizer()
+        cls.chat_format = glimmer15_format(cls.tokenizer)
+        cls.ready = glimmer15_ready(cls.tokenizer)
+        cls.factory = constraints.ConstraintFactory(
+            constraints.ConstraintFactory.table(
+                cls.tokenizer, cls.chat_format, cls.ready.vocabulary_size
+            ),
+            cls.ready,
+        )
+
+    def policy(self, choice="auto", parallel=True, strict=False):
+        tools = [
+            {
+                "type": "function",
+                "function": {"name": name, "parameters": schema, "strict": strict},
+            }
+            for name, schema in SCHEMAS.items()
+        ]
+        return tool_schema.normalize_tools(tools, choice, parallel)[1]
+
+    def accepts(self, grammar, text):
+        matcher = self.factory.create(grammar).matcher
+        tokens = self.tokenizer.encode(text, add_special_tokens=False)
+        return matcher.consume_tokens(tokens) and matcher.is_accepting()
+
+    def test_text_before_the_calls_is_a_commentary_s_message(self):
+        weather = glimmer15_call("weather", {"city": "Paris", "days": 3})
+        time = glimmer15_call("time", {})
+        think = REASONING + "Paris, then.<|eom|>"
+        commentary = " to=commentary<|message|>Sure.<|eom|>"
+        grammar = tool_schema.tool_grammar(
+            self.policy("auto"), False, chat_format=self.chat_format
+        )
+        for text, accepted in (
+            (first(weather), True),
+            (commentary + weather, True),
+            (think + COMMENTARY + "Sure.<|eom|>" + weather, True),
+            (commentary + weather + "<|eom|>" + time, True),
+            (" to=user<|message|>Sure.<|eom|>" + weather, False),
+            (" to=commentary<|message|>Sure.", False),
+            (" to=user<|message|>Sure.", True),
+            ("Sure.", False),
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(self.accepts(grammar, text), accepted)
+
+    def test_a_required_choice_starts_with_a_call(self):
+        weather = glimmer15_call("weather", {"city": "Paris", "days": 3})
+        grammar = tool_schema.tool_grammar(
+            self.policy("required"), False, chat_format=self.chat_format
+        )
+        for text, accepted in (
+            (first(weather), True),
+            (" to=commentary<|message|>Sure.<|eom|>" + first(weather), False),
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(self.accepts(grammar, text), accepted)
+
+    def test_the_answer_and_a_schema_s_json_stay_the_user_s_message(self):
+        schema = {"type": "object", "properties": {"a": {"type": "integer"}}}
+        beside = tool_schema.tool_grammar(
+            self.policy(), False, schema, chat_format=self.chat_format
+        )
+        alone = tool_schema.tool_grammar(
+            self.policy("none"), False, chat_format=self.chat_format
+        )
+        for grammar, text, accepted in (
+            (beside, ' to=user<|message|>{"a": 1}', True),
+            (beside, REASONING + "One.<|eom|>" + ANSWER + '{"a": 1}', True),
+            (beside, ' to=commentary<|message|>{"a": 1}', False),
+            (beside, '{"a": 1}', False),
+            (beside, ' to=user<|message|>{"a": "1"}', False),
+            (alone, " to=user<|message|>Hi.", True),
+            (alone, REASONING + "x<|eom|>" + ANSWER + "Hi.", True),
+            (alone, " to=commentary<|message|>Hi.", False),
+            (alone, first(glimmer15_call("time", {})), False),
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(self.accepts(grammar, text), accepted)
 
 
 class Glimmer15TokenizerContractTests(unittest.TestCase):

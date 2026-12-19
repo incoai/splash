@@ -1440,6 +1440,14 @@ def _answer_open(chat_format):
     return _tags(chat_format.call_syntax, header) + " "
 
 
+def _pre_call_open(chat_format):
+    """The header of the message text before a call opens with, where the
+    format's template renders it otherwise than the answer does (Muse Glimmer
+    1.5's commentary): the answer's shape from the format's pre-call header."""
+    header = chat_format.pre_call_open.removeprefix(chat_format.output_prefix)
+    return _tags(chat_format.call_syntax, header) + " "
+
+
 def json_grammar(schema, thinking, *, chat_format):
     """The output grammar of a request with a response schema and no tools:
     the reasoning chat_format lets come first (_reasoning), then the JSON,
@@ -1635,16 +1643,20 @@ def _messages(policy, call, response_schema, chat_format):
     """The body of a grammar whose output is messages (_next_message), each
     after the first opened by `next`: the calls `call` names, each a
     message, one or, where the policy is parallel, more; under an auto
-    choice, a message to the user may come first, or be the whole answer.
-    A required choice starts with a call; beside a response schema, the
-    JSON answer (answer) may stand in for the calls. A message to the user
-    after the calls would end the turn without the calls' results."""
+    choice, a message of text may come first, or be the whole answer. Where
+    the format frames text before its calls otherwise than the answer does
+    (Muse Glimmer 1.5's commentary), that message is the commentary's and
+    the whole answer stays the answer's. A required choice starts with a
+    call; beside a response schema, the JSON answer (answer) may stand in
+    for the calls. A message to the user after the calls would end the turn
+    without the calls' results."""
     if call == "()":
         return "message" if response_schema is None else "answer"
     calls = f"{call} (next {call})*" if policy.parallel else call
     if policy.required or response_schema is not None:
         return calls if policy.required else f"(({calls}) | answer)"
-    return f"((message next)? {calls} | message)"
+    pre = "commentary" if chat_format.pre_call_open else "message"
+    return f"(({pre} next)? {calls} | message)"
 
 
 def tool_grammar(policy, thinking, response_schema=None, *, chat_format):
@@ -1658,8 +1670,10 @@ def tool_grammar(policy, thinking, response_schema=None, *, chat_format):
     text and further calls, and a single call by whitespace only. Beside an
     auto choice, a response schema admits its JSON answer instead of the
     calls. Where the output is messages (Muse Glimmer's), the text is a
-    message to the user before the calls, each call a message of its own
-    after it, and the answer the user's message (_messages)."""
+    message before the calls — to the user, or to the format's own pre-call
+    recipient where its template frames it so (Muse Glimmer 1.5's
+    commentary) — each call a message of its own after it, and the answer
+    the user's message (_messages)."""
     syntax = chat_format.call_syntax
     following = _next_message(chat_format)
     if syntax.arguments == "json":
@@ -1728,6 +1742,8 @@ def tool_grammar(policy, thinking, response_schema=None, *, chat_format):
     main = ["%llguidance {}", f"start: {think}{body}"]
     if following is not None:
         main.append(f"message: {_answer_open(chat_format)}TEXT")
+        if chat_format.pre_call_open:
+            main.append(f"commentary: {_pre_call_open(chat_format)}TEXT")
         main.append(f"next: <[{chat_format.think_end_id}]> {following}")
     if response_schema is not None and not policy.required:
         answer = _answer(response_schema, chat_format)

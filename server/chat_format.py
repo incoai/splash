@@ -288,6 +288,11 @@ class ChatFormat:
     # The headers that open the answer, which the server drops (Muse
     # Glimmer's message to the user); none for the others.
     answer_opens: tuple[str, ...] = ()
+    # The header of the message text before a call opens with, where the
+    # format's template renders it otherwise than the answer does (Muse
+    # Glimmer 1.5's commentary, which its template reads before or between
+    # its calls); the answer's own header where empty.
+    pre_call_open: str = ""
     # The end of the generation prompt that the model's first message
     # continues and each later one repeats (Muse Glimmer's
     # <|start|>assistant): the server reads the output as following it, so
@@ -300,12 +305,12 @@ class ChatFormat:
     # declared with; none where the template checks.
     function_defaults: tuple[tuple[str, object], ...] = ()
     # How hard a model that opens its reasoning itself reasons, where its
-    # template reads that as reasoning_strength (Muse Glimmer's: low,
-    # medium, high or xhigh, written into its system message): the strength
-    # each request effort renders, and the template's own where a request
-    # names none. None turns no reasoning off there, so it renders the
-    # least; the model still decides each turn whether to reason. Empty
-    # where efforts reach the template as enable_thinking and
+    # template reads that as a strength, written as its reasoning_kwarg
+    # (Muse Glimmer's: low, medium, high or xhigh, written into its system
+    # message): the strength each request effort renders, and the template's
+    # own where a request names none. None turns no reasoning off there, so
+    # it renders the least; the model still decides each turn whether to
+    # reason. Empty where efforts reach the template as enable_thinking and
     # reasoning_effort alone.
     reasoning_strengths: tuple[tuple[str, str], ...] = ()
     default_strength: str | None = None
@@ -568,6 +573,8 @@ GLIMMER = ChatFormat(
 # default xhigh, where 1.0's is high), and its output may address a
 # commentary between its calls: user-visible like its answer, and no turn's
 # end, so its header joins the answer's among the framing the server drops.
+# Text before its calls is a commentary's message too, as its template reads
+# and re-renders it, so a grammar writes that message so.
 GLIMMER15 = replace(
     GLIMMER,
     reasoning_kwarg="reasoning_effort",
@@ -576,4 +583,5 @@ GLIMMER15 = replace(
         "<|start|>assistant to=user<|message|>",
         "<|start|>assistant to=commentary<|message|>",
     ),
+    pre_call_open="<|start|>assistant to=commentary<|message|>",
 )
