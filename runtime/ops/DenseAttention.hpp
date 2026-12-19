@@ -7,7 +7,7 @@
 
 namespace splash::ops {
 
-// A bf16 tensor of every head's rows: element (head, row, dimension) lies
+// A bf16 (or fp32, DenseAttention::add's fp32) tensor of every head's rows: element (head, row, dimension) lies
 // head * headStride + row * rowStride + dimension elements from the start of
 // `buffer`. Per-head planes and a projection's rows of every head are both
 // such tensors.
@@ -34,9 +34,11 @@ public:
   // softmax(q k^T scale) v of `rows` rows of `heads` heads of `dimensions`,
   // every row over all `rows` keys, written for the rows alone. The kernel
   // takes heads of 72 or 64, Qwen3.5's and Inkling 2's vision towers'.
-  // Throws unless every tensor holds what the kernel reaches.
+  // With fp32 (heads of 72 alone), queries, keys and values are fp32 and
+  // the probabilities stay fp32; the output is bf16 either way. Throws
+  // unless every tensor holds what the kernel reaches.
   static void add(metal::CommandGraph &graph, const DenseAttentionTensors &tensors, uint32_t heads,
-                  uint32_t dimensions, uint32_t rows, float scale);
+                  uint32_t dimensions, uint32_t rows, float scale, bool fp32 = false);
 };
 
 } // namespace splash::ops

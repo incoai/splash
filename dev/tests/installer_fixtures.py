@@ -75,7 +75,9 @@ def safetensors_tensors(family):
     (38740b847e4c), Qwen3.5-122B-A10B's ornith-ai/Ornith-1.5-122B-MLX-4bit
     (06a57aba4fba), Qwen3.8-Flash-Next's mlx-community/Qwen3.8-Flash-Next-4bit
     (07b5dc6c5460), Qwen4-35B-A3B's mlx-community/Qwen4-35B-A3B-4bit
-    (8f55c0174eea), Flint's mlx-community/flint-mixed-3-4bit (b1c305855ae7) and
+    (8f55c0174eea), Qwen3.5-9B's mlx-community/Qwen3.5-9B-4bit
+    (8b2b98c00a6b), Qwen3.5-4B's mlx-community/Qwen3.5-4B-4bit (0e7ffd5c629e),
+    Flint's mlx-community/flint-mixed-3-4bit (b1c305855ae7) and
     Inkling-2-Mini's release, thinkingmachines/Inkling-2-Mini (fcd43a4241eb),
     whose config.json the family's fixture is."""
     tensors = {}

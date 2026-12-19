@@ -205,6 +205,12 @@ FAMILIES = (
         projectors=("BF16", "F32", "F16", "Q8_0"),
         text_fallback=True,
     ),
+    # Their DFlash2 drafts are SpaceB-Lab's fine-tunes of z-lab's
+    # z-lab/Qwen3.5-9B-DFlash and z-lab/Qwen3.5-4B-DFlash. The 9B's vision
+    # tower is the 27B's; the 4B's is its own, 24 blocks of 1024
+    # (ops::kQwen3_5SmallVisionLayout).
+    ModelFamily("Qwen3.5-9B", "SpaceB-Lab/Qwen3.5-9B-DFlash2", QWEN, QWEN_SAMPLING),
+    ModelFamily("Qwen3.5-4B", "SpaceB-Lab/Qwen3.5-4B-DFlash2", QWEN, QWEN_SAMPLING),
 )
 
 
