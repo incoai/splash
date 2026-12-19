@@ -106,18 +106,19 @@ inline uint quant_spread2(uint bits) { return (bits & 0x3333u) | ((bits & 0xCCCC
 // constant, and indexing a thread-local byte array or vector by it costs ~8% of the eight-row staged kernel on
 // Apple10.
 inline QuantCoef quant_k4_coef(uint4 hdr, ushort j) {
+  const uint sh = 8u * (j & 3u);
+  const uint y = hdr.y >> sh, z = hdr.z >> sh;
   uint sc, m;
   if (j < 4) {
-    const uint sh = 8u * j;
-    sc = (hdr.y >> sh) & 63u;
-    m = (hdr.z >> sh) & 63u;
+    sc = y & 63u;
+    m = z & 63u;
   } else {
-    const uint sh = 8u * (j - 4), w = hdr.w >> sh;
-    sc = (w & 0xFu) | (((hdr.y >> sh) >> 6) & 3u) << 4;
-    m = ((w >> 4) & 0xFu) | (((hdr.z >> sh) >> 6) & 3u) << 4;
+    const uint w = hdr.w >> sh;
+    sc = (w & 0xFu) | ((y >> 2u) & 0x30u);
+    m = ((w >> 4) & 0xFu) | ((z >> 2u) & 0x30u);
   }
-  const half d = as_type<half>(ushort(hdr.x & 0xFFFF)), dmin = as_type<half>(ushort(hdr.x >> 16));
-  return {float2(float(d) * float(sc)), float2(-float(dmin) * float(m))};
+  const float2 dm = float2(as_type<half2>(hdr.x));
+  return {float2(dm.x * float(sc)), float2(-dm.y * float(m))};
 }
 
 // Scale bytes 2j, 2j + 1 of 16 bytes: bytes 2(j & 1), 2(j & 1) + 1 of word j >> 1, in bits 0..15 (shifts, as for
