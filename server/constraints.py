@@ -176,7 +176,9 @@ def validate_tokenizer(tokenizer, chat_format):
     vocabulary = tokenizer.get_vocab()
     expected = {
         chat_format.think_close: (chat_format.think_end_id,),
-        chat_format.call_syntax.call_tag: (chat_format.call_open_id,),
+        (chat_format.call_header or chat_format.call_syntax.call_tag): (
+            chat_format.call_open_id,
+        ),
     }
     if chat_format.think_start_ids:
         expected[chat_format.think_open] = chat_format.think_start_ids
@@ -246,6 +248,11 @@ def check_capabilities(tokenizer, chat_format, ready):
             raise TokenizerContractError(
                 f"tokenizer must encode the image placeholder {pad!r} as one token"
             )
+        for token in chat_format.image_wrap or ():
+            if len(tokenizer.encode(token, add_special_tokens=False)) != 1:
+                raise TokenizerContractError(
+                    f"tokenizer must encode the image wrap token {token!r} as one token"
+                )
 
 
 def _grammar_error(error):

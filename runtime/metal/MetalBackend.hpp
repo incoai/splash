@@ -402,6 +402,11 @@ public:
                         double residencyKeepAliveSeconds = kResidencyKeepAliveSeconds,
                         double commandTimeoutSeconds = kCommandTimeoutSeconds);
   ~MetalBackend();
+  // The epsilon of the model's RMS norms, where it is not SPLASH_RMS_EPSILON
+  // (Muse Glimmer's 1e-5): every pipeline whose kernels read it
+  // (common/rms_inverse.h kRmsEpsilon) is specialized with it. Set before
+  // the backend creates its first pipeline; throws after, or outside (0, 0.01).
+  void useRmsEpsilon(double epsilon);
   // Invoked before allocations and submissions; may throw to stop bootstrap.
   void setOperationGuard(std::function<void()> guard);
   // Asked between the slices of a ticket's wait() and of settleTail; true

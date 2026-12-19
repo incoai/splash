@@ -26,8 +26,8 @@ if __name__ == "__main__" and not __package__:
     __package__ = "install"
 
 from server import serve_options
-from server.chat_format import FLINT, INKLING2, QWEN, ChatFormat
-from server.images import INKLING_IMAGES, QWEN_IMAGES, ImageFormat
+from server.chat_format import FLINT, GLIMMER, INKLING2, QWEN, ChatFormat
+from server.images import GLIMMER_IMAGES, INKLING_IMAGES, QWEN_IMAGES, ImageFormat
 
 from . import models
 
@@ -109,6 +109,8 @@ QWEN4_TOKENIZER = TokenizerRelease(
         ),
     ),
 )
+# Muse Glimmer 1.5's generation_config (meta-models/Muse-Glimmer-1.5-30B).
+GLIMMER_SAMPLING = SamplingDefaults(temperature=1.0, top_p=0.95, top_k=64)
 
 
 @dataclass(frozen=True)
@@ -203,6 +205,21 @@ FAMILIES = (
         INKLING2_SAMPLING,
         image_format=INKLING_IMAGES,
         projectors=("BF16", "F32", "F16", "Q8_0"),
+        text_fallback=True,
+    ),
+    # Muse-Glimmer-1.5-30B (runtime/model/Glimmer.hpp), from its GGUF, with
+    # the vision tower of Meta's muse-glimmer-1.5 mmproj beside it (Q4_1 and
+    # Q8_0 matrices, dequantized to BF16 at preparation; model/GlimmerVision.hpp);
+    # its draft is Meta's released DFlash2 assistant
+    # (meta-models/Muse-Glimmer-1.5-30B-assistant). A source without a
+    # projector it takes serves text, as 1.8.2's did.
+    ModelFamily(
+        "Muse-Glimmer-30B",
+        "meta-models/Muse-Glimmer-1.5-30B-assistant",
+        GLIMMER,
+        GLIMMER_SAMPLING,
+        image_format=GLIMMER_IMAGES,
+        projectors=("BF16", "F32", "F16", "Q8_0", "Q4_1"),
         text_fallback=True,
     ),
 )

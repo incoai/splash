@@ -209,10 +209,15 @@ class ChatFormat:
     # answer is the text outside other blocks. The first opens an answer.
     text_frames: tuple[str, ...] = ()
     text_close: str | None = None
-    # The token of call_syntax.call_tag.
+    # The token of call_syntax.call_tag, or of call_header where it is set.
     call_open_id: int
     # The layout of a call.
     call_syntax: ToolCallSyntax
+    # The one-token text that opens a call's header before its call_tag,
+    # where the call_tag is text no token spells: Muse Glimmer's <|start|>
+    # of "<|start|>assistant to=NAME<|message|><atem:function_calls>\n".
+    # None where call_open_id is the call_tag's own token.
+    call_header: str | None = None
     # Whether a request's reasoning effort or enable_thinking reaches the
     # model: the generation prompt opens the reasoning or leaves it out
     # (Qwen's), or the template tells the model the effort (Inkling 2's). A
@@ -233,6 +238,11 @@ class ChatFormat:
     # special tokens, which decoding would leave out: the text holds each,
     # as it holds a tag that is not special. Never a stop token.
     visible_tags: tuple[str, ...] = ()
+    # Fixed texts a text frame or close may hold beside its visible tags,
+    # which a grammar writes as that text, not as a token: Muse Glimmer's
+    # recipient (" to=user") between <|start|>assistant and <|message|>.
+    # None for a format whose frames are its visible tags alone.
+    frame_texts: tuple[str, ...] = ()
     # The template's special token after which prompt tokenization reuses a
     # cached prompt's tokens (tokenization.PromptTokenizer).
     message_boundary: str
@@ -247,6 +257,15 @@ class ChatFormat:
     # The template's placeholder for one image, one token, which the server
     # widens to the image's tokens; None for a template without one.
     image_pad: str | None
+    # Whether the output is read by its channel headers (output.ChannelSplitter):
+    # Muse Glimmer's <|start|>assistant to=RECIPIENT<|message|> blocks, to=self
+    # its reasoning, to=user its answer, any other recipient a call.
+    recipient_channels: bool = False
+    # The tokens around an image's widened placeholders, which its processor
+    # writes and its template does not: Muse Glimmer 1.5's <|image_start|> and
+    # <|image_end|> (transformers' MuseGlimmerProcessor.replace_image_token);
+    # None where the template writes its own.
+    image_wrap: tuple[str, str] | None = None
 
     def __post_init__(self):
         """A format frames its answer's text with a close or not at all, and
@@ -260,21 +279,22 @@ class ChatFormat:
             self.frame_tags(text)
 
     def frame_tags(self, text):
-        """The visible tags a text frame or close is, back to back, in order:
-        each a token a grammar writes (tool_schema). Raises ValueError for a
-        text that is anything else."""
+        """The pieces a text frame or close is, back to back, in order: each
+        a visible tag, a token a grammar writes (tool_schema), or one of the
+        format's frame_texts, which a grammar writes as text. Raises
+        ValueError for a text that is anything else or holds no visible
+        tag."""
         tags, at = [], 0
+        pieces = self.visible_tags + self.frame_texts
         while at < len(text):
-            tag = next(
-                (tag for tag in self.visible_tags if text.startswith(tag, at)), None
-            )
+            tag = next((tag for tag in pieces if text.startswith(tag, at)), None)
             if tag is None:
                 raise ValueError(
                     f"a text frame is the format's visible tags alone: {text!r}"
                 )
             tags.append(tag)
             at += len(tag)
-        if not tags:
+        if not any(tag in self.visible_tags for tag in tags):
             raise ValueError(
                 "a text frame is the format's visible tags alone, one at least"
             )
@@ -399,4 +419,47 @@ INKLING2 = ChatFormat(
     # placeholder one of the image's tokens, which preparation widens to all
     # of them (server/images.py prepare_inkling).
     image_pad="<|unused_200054|>",
+)
+
+# Muse Glimmer's (Glimmer.hpp), as its GGUF's template lays a call out: the
+# channel header <|start|>assistant to=NAME<|message|> announces it, then
+# <atem:function_calls>\n<atem:invoke name="NAME">\n, each argument
+# <atem:parameter name="K">V</atem:parameter>\n, </atem:invoke>\n and
+# </atem:function_calls>, all of it text.
+GLIMMER_ATEM = ToolCallSyntax(
+    name_open='<atem:invoke name="',
+    name_close='">\n',
+    key_open='<atem:parameter name="',
+    key_close='">',
+    value_open="",
+    value_close="</atem:parameter>\n",
+    arguments_close="</atem:invoke>\n",
+    tags_are_tokens=False,
+    call_tag="<atem:function_calls>\n",
+    call_close="</atem:function_calls>",
+)
+# Muse Glimmer's output is read by its channel headers (output.ChannelSplitter,
+# recipient_channels): <|start|>assistant to=self<|message|> opens its
+# reasoning, to=user its answer, to=NAME a call, each block closed by
+# <|eom|> 200007, which does not end the turn; <|eot|> 200008 and
+# <|end_of_text|> 200001 do.
+GLIMMER = ChatFormat(
+    stop_tokens=("<|eot|>", "<|end_of_text|>"),
+    think_open=" to=self<|message|>",
+    think_close="<|eom|>",
+    think_end_id=200007,
+    think_start_ids=(),
+    call_open_id=200022,
+    call_syntax=GLIMMER_ATEM,
+    call_header="<|start|>",
+    reasoning_switch=False,
+    calls_end_reasoning=False,
+    visible_tags=("<|start|>", "<|message|>", "<|eom|>"),
+    message_boundary="<|eot|>",
+    turn_openings=("<|start|>user", "<|start|>assistant", "<|start|>tool"),
+    # Its template writes an image as one <|patch|>, which preparation widens
+    # to the image's tokens between <|image_start|> and <|image_end|>.
+    image_pad="<|patch|>",
+    recipient_channels=True,
+    image_wrap=("<|image_start|>", "<|image_end|>"),
 )

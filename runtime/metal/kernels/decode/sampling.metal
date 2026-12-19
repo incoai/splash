@@ -1310,6 +1310,11 @@ kernel void draft_select_edges(
     uint token;
     top16_merge_shards(partial_ids, partial_values, row, params.shards, lane, value, token);
     if (lane < Candidates) {
+      // The head's finish before the edges (SelectorBatchParams): a positive
+      // multiplier and a softcap keep the top-16's order.
+      if (params.unary_multiplier != 1.0f) value *= params.unary_multiplier;
+      if (params.unary_softcap > 0.0f && value > -INFINITY)
+        value = params.unary_softcap * precise::tanh(value / params.unary_softcap);
       candidates[row * Candidates + lane] = token;
       unary[row * Candidates + lane] = value;
       successors[lane] = token;

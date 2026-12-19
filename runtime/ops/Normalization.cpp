@@ -25,7 +25,9 @@ void Normalization::addLayer(metal::CommandGraph &graph, const metal::MetalBuffe
   // The weights are requireLayer's, which their owner checks once.
   requireBytes(input, uint64_t{rows} * width * 4, "norm input");
   requireBytes(output, uint64_t{rows} * width * elementBytes(outputElement), "norm output");
-  graph.add(outputElement == FloatOutput::Float32 ? "norm_layer_f32" : "norm_layer",
+  graph.add(outputElement == FloatOutput::Float32   ? "norm_layer_f32"
+            : outputElement == FloatOutput::Float16 ? "norm_layer_f16"
+                                                    : "norm_layer",
             {input, weights.weight, weights.bias, output}, LayerNormParams{width, epsilon}, {rows, 1, 1});
 }
 

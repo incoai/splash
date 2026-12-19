@@ -265,6 +265,8 @@ ENGINE_CPP_SOURCES := \
 	runtime/ops/Embedding.cpp \
 	runtime/ops/ExecutionPlans.cpp \
 	runtime/ops/GDN.cpp \
+	runtime/ops/GlimmerSandwich.cpp \
+	runtime/ops/GlimmerVision.cpp \
 	runtime/ops/InklingVision.cpp \
 	runtime/ops/Linear.cpp \
 	runtime/ops/LinearGguf.cpp \
@@ -341,11 +343,14 @@ ENGINE_CPP_SOURCES := \
 	runtime/model/Qwen4Steps.cpp \
 	runtime/model/Qwen4ExpTarget.cpp \
 	runtime/model/Flint.cpp \
+	runtime/model/Glimmer.cpp \
+	runtime/model/GlimmerTarget.cpp \
 	runtime/model/Inkling2Loop.cpp \
 	runtime/model/Inkling2LoopGguf.cpp \
 	runtime/model/Inkling2LoopSafetensors.cpp \
 	runtime/model/Inkling2LoopSteps.cpp \
 	runtime/model/Inkling2LoopTarget.cpp \
+	runtime/model/GlimmerVision.cpp \
 	runtime/model/InklingVision.cpp \
 	runtime/model/QwenVision.cpp \
 	runtime/model/VisionPreparation.cpp \

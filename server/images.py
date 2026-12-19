@@ -10,6 +10,7 @@ resent in chat history, and gives the pixels the engine asks for.
 import base64
 import hashlib
 import io
+import itertools
 import math
 import re
 import struct
@@ -25,6 +26,11 @@ FACTOR = PATCH * MERGE
 # Inkling 2's tower: 20-pixel patches, merged 2x2 into one token of 40x40.
 INKLING_PATCH = 20
 INKLING_FACTOR = INKLING_PATCH * MERGE
+# Muse Glimmer 1.5's tower: 14-pixel patches, merged 2x2 into one token of
+# 28x28, at most 4,096 tokens an image (its processor's max_image_tokens).
+GLIMMER_PATCH = 14
+GLIMMER_FACTOR = GLIMMER_PATCH * MERGE
+GLIMMER_MAX_TOKENS = 4096
 # The 8-pixel checkerboard of light and darker grey Inkling's preprocessing
 # composites a transparent image onto (transformers' Inkling2ImageProcessor).
 CHECKERBOARD = 8
@@ -412,6 +418,80 @@ def prepare_inkling(payload: bytes, max_pixels: int = MAX_PIXELS) -> PreparedIma
     )
 
 
+def glimmer_size(height: int, width: int, max_pixels: int) -> tuple[int, int]:
+    """The size Muse Glimmer 1.5's preprocessing gives an image
+    (transformers' MuseGlimmerImageProcessor smart_resize): the grid of
+    28-pixel tokens nearest its aspect ratio among the floor and ceiling of
+    its own token sides, scaled down first to fit the token budget, which is
+    the processor's 4,096 or fewer within max_pixels."""
+    if height <= 0 or width <= 0:
+        raise ImageError("image dimensions must be positive")
+    if not MIN_PIXELS <= max_pixels <= MAX_PIXELS:
+        raise ImageError("invalid image pixel budget")
+    if max(height, width) / min(height, width) > MAX_ASPECT:
+        raise ImageError(f"absolute aspect ratio must be at most {MAX_ASPECT}")
+    max_tokens = min(
+        GLIMMER_MAX_TOKENS, max_pixels // (GLIMMER_FACTOR * GLIMMER_FACTOR)
+    )
+    ideal_height, ideal_width = height / GLIMMER_FACTOR, width / GLIMMER_FACTOR
+    ratio = ideal_width / ideal_height
+    if ideal_height * ideal_width > max_tokens:
+        ideal_height = (max_tokens / ratio) ** 0.5
+        ideal_width = ideal_height * ratio
+    # As the reference builds them: min() over a set's list, so equal
+    # distances tie in that set's order (fixed for tuples of ints).
+    candidates = [
+        (rows, columns)
+        for rows, columns in set(
+            itertools.product(
+                [math.floor(ideal_height), math.ceil(ideal_height)],
+                [math.floor(ideal_width), math.ceil(ideal_width)],
+            )
+        )
+        if rows >= 1 and columns >= 1 and rows * columns <= max_tokens
+    ]
+    if not candidates:
+        candidates = [(max(1, round(ideal_height)), max(1, round(ideal_width)))]
+    rows, columns = min(
+        candidates, key=lambda grid: abs(grid[0] / grid[1] - height / width)
+    )
+    return rows * GLIMMER_FACTOR, columns * GLIMMER_FACTOR
+
+
+def prepare_glimmer(payload: bytes, max_pixels: int = MAX_PIXELS) -> PreparedImage:
+    """Decode an image as Muse Glimmer 1.5's processor prepares it: upright,
+    RGB (transparency over white, as transformers' convert_rgb), resized
+    with Lanczos (its processor's resample) to glimmer_size, in 14-pixel
+    patches."""
+    from PIL import Image
+
+    try:
+        decoded, (height, width) = _open(
+            payload, lambda height, width: glimmer_size(height, width, max_pixels)
+        )
+        with decoded:
+            if _upright(decoded):
+                height, width = width, height
+            if decoded.has_transparency_data:
+                rgba = decoded.convert("RGBA")
+                image = Image.new("RGB", rgba.size, (255, 255, 255))
+                image.paste(rgba, mask=rgba)
+            else:
+                image = decoded.convert("RGB")
+            if (image.height, image.width) != (height, width):
+                image = image.resize((width, height), Image.Resampling.LANCZOS)
+            pixels = image.tobytes()
+    except ImageError:
+        raise
+    except Exception as error:
+        raise ImageError(UNPROCESSABLE) from error
+    grid_height, grid_width = height // GLIMMER_PATCH, width // GLIMMER_PATCH
+    digest_lo, digest_hi = _digest(grid_height, grid_width, pixels)
+    return PreparedImage(
+        grid_height, grid_width, pixels, digest_lo, digest_hi, GLIMMER_PATCH
+    )
+
+
 @dataclass(frozen=True)
 class ImageFormat:
     """How a family's vision tower takes an image: the side of its grid's
@@ -429,6 +509,7 @@ class ImageFormat:
 
 QWEN_IMAGES = ImageFormat("qwen", PATCH, prepare)
 INKLING_IMAGES = ImageFormat("inkling", INKLING_PATCH, prepare_inkling, defaulted=True)
+GLIMMER_IMAGES = ImageFormat("glimmer", GLIMMER_PATCH, prepare_glimmer)
 
 
 class ImageCache:

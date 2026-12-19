@@ -1357,8 +1357,11 @@ def _reasoning(thinking, chat_format):
 def _written_tags(chat_format, text):
     """`text`, a text frame or close of the chat format, as a grammar writes
     it: its visible tags (special tokens, ChatFormat.frame_tags), each as its
-    token."""
-    return " ".join(chat_format.frame_tags(text))
+    token, and its frame_texts, each as that text."""
+    return " ".join(
+        json.dumps(piece) if piece in chat_format.frame_texts else piece
+        for piece in chat_format.frame_tags(text)
+    )
 
 
 def _answer(schema, chat_format):

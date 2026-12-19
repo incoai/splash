@@ -90,6 +90,12 @@ ATTENTION_QKV_FORMATS(_kv2_g16_f32, 32, 2, 256, 32, true, float, false)
 ATTENTION_QKV_FORMATS(_kv4_g8_d128_f32, 32, 4, 128, 64, false, float, false)
 ATTENTION_QKV_NOPE(attention_q8_qkv_kv4_g8_d128_nope_f32, 32, 4, 128, false, float, int8_t, false)
 ATTENTION_QKV_NOPE(attention_bf16_qkv_kv4_g8_d128_nope_f32, 32, 4, 128, false, float, bfloat, false)
+// Muse Glimmer: two KV heads of 128 dimensions (a group of 16) with an
+// output gate, F32 norms (its GGUF's), the whole head rotated (64 pairs) on
+// its sliding layers, unrotated on its full layers (NoPE).
+ATTENTION_QKV_FORMATS(_kv2_g16_d128_f32, 32, 2, 128, 64, true, float, false)
+ATTENTION_QKV_NOPE(attention_q8_qkv_kv2_g16_d128_nope_f32, 32, 2, 128, true, float, int8_t, false)
+ATTENTION_QKV_NOPE(attention_bf16_qkv_kv2_g16_d128_nope_f32, 32, 2, 128, true, float, bfloat, false)
 #undef ATTENTION_QKV_FORMATS
 #undef ATTENTION_QKV_NOPE
 #undef ATTENTION_QKV

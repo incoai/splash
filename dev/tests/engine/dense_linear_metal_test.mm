@@ -83,6 +83,24 @@ MetalBuffer bf16Buffer(MetalBackend &backend, const std::vector<float> &values, 
   std::fill_n(bits + values.size(), tail, kNan);
   return buffer;
 }
+// IEEE half bits and back (a deep tower's activations, FloatOutput::Float16).
+uint16_t floatToHalf(float value) {
+  const _Float16 half = static_cast<_Float16>(value);
+  uint16_t bits;
+  std::memcpy(&bits, &half, 2);
+  return bits;
+}
+float halfToFloat(uint16_t bits) {
+  _Float16 half;
+  std::memcpy(&half, &bits, 2);
+  return static_cast<float>(half);
+}
+MetalBuffer halfBuffer(MetalBackend &backend, const std::vector<float> &values) {
+  MetalBuffer buffer = sharedBuffer(backend, values.size() * 2);
+  auto *bits = static_cast<uint16_t *>(buffer.contents());
+  for (size_t i = 0; i < values.size(); ++i) bits[i] = floatToHalf(values[i]);
+  return buffer;
+}
 MetalBuffer f32Buffer(MetalBackend &backend, const std::vector<float> &values, size_t tail = 0) {
   MetalBuffer buffer = sharedBuffer(backend, (values.size() + tail) * 4);
   std::memcpy(buffer.contents(), values.data(), values.size() * 4);
@@ -170,12 +188,15 @@ struct Projected final {
 // the output's rows, which must survive.
 Projected testProjection(MetalBackend &backend, const DenseLinear &dense, uint32_t rows, uint32_t outputs,
                          uint32_t inputs, DenseEpilogue epilogue, bool exact = true, uint32_t seed = 17,
-                         bool q8 = false) {
-  const std::string label = std::string(q8 ? "q8_0 " : "") + epilogueName(epilogue) + " rows " +
+                         bool q8 = false, bool half = false) {
+  const std::string label = std::string(q8 ? "q8_0 " : half ? "half " : "") + epilogueName(epilogue) + " rows " +
                             std::to_string(rows) + " " + std::to_string(outputs) + "x" + std::to_string(inputs);
   rng.seed(seed);
   const uint32_t padded = DenseLinear::paddedRows(rows);
   std::vector<float> x = randomBf16(size_t(padded) * inputs, 1.0F);
+  // Half inputs: the same values but the few below half's normal range.
+  if (half)
+    for (float &value : x) value = halfToFloat(floatToHalf(value));
   std::fill(x.begin() + size_t(rows) * inputs, x.end(), 64.0F);
   const Q8Weights quantized = q8 ? q8Weights(backend, outputs, inputs) : Q8Weights{};
   const std::vector<float> w = q8 ? quantized.values : randomBf16(size_t(outputs) * inputs, 0.1F),
@@ -191,11 +212,15 @@ Projected testProjection(MetalBackend &backend, const DenseLinear &dense, uint32
                              bf16Buffer(backend, scale), quantized.segment};
   DenseLinear::requireWeights(weights, outputs, inputs, label);
   CommandGraph graph;
-  dense.add(graph, weights, outputs, inputs, bf16Buffer(backend, x),
-            backend.view(output, 0, size_t(rows) * outputs * (residual ? 4 : 2)), rows, epilogue);
+  dense.add(graph, weights, outputs, inputs, half ? halfBuffer(backend, x) : bf16Buffer(backend, x),
+            backend.view(output, 0, size_t(rows) * outputs * (residual ? 4 : 2)), rows, epilogue,
+            half ? FloatOutput::Float16 : FloatOutput::BFloat16);
   // A Q8_0 projection's rows past its whole 32 run the bounded instance.
   const std::string kernel = graph.dispatches().front().pipelineName;
-  const std::string selected = dense.kernel(rows, outputs, inputs, epilogue, q8 ? GGUF_FMT_Q80 : QuantizedSegment::kFloat32);
+  // Half activations run the selection's tile's _f16 instance.
+  const std::string selected =
+      half ? dense.kernel(rows, outputs, inputs, DenseEpilogue::None) + "_f16" + kernelSuffix(epilogue)
+           : dense.kernel(rows, outputs, inputs, epilogue, q8 ? GGUF_FMT_Q80 : QuantizedSegment::kFloat32);
   require(kernel == selected || (q8 && rows < 32 && kernel == selected + "_bounded"),
           label + ": ran " + kernel + ", not its selection");
   run(backend, graph);
@@ -217,8 +242,9 @@ Projected testProjection(MetalBackend &backend, const DenseLinear &dense, uint32
       if (residual) expected += r[size_t(m) * outputs + n];
       const size_t index = size_t(m) * outputs + n;
       const double got = residual ? static_cast<const float *>(output.contents())[index]
+                         : half   ? halfToFloat(static_cast<const uint16_t *>(output.contents())[index])
                                   : bf16ToFloat(static_cast<const uint16_t *>(output.contents())[index]);
-      const double bound = (residual ? 0x1p-22 : 0x1p-8) * std::fabs(expected) +
+      const double bound = (residual ? 0x1p-22 : half ? 0x1p-11 : 0x1p-8) * std::fabs(expected) +
                            (scaled ? 0x1p-22 * std::fabs(r[size_t(m) * outputs + n]) : 0.0) +
                            inputs * 0x1p-24 * magnitude + rounding + 1e-6;
       if (!(std::fabs(got - expected) <= bound))
@@ -264,6 +290,67 @@ void testTiles(MetalBackend &backend) {
       require(ran.count(tile + std::string(kernelSuffix(epilogue))) == 1,
               std::string(tile) + " " + epilogueName(epilogue) + ": no device ran it");
   }
+}
+
+// Half activations (Muse Glimmer 1.5's tower's): each epilogue they take
+// against fp64 within half's rounding, on each tile, to the same bits; a sum
+// past half's range stored as its largest finite value, not an infinity; and
+// the epilogues and weights they do not take refused.
+void testHalf(MetalBackend &backend, const DenseLinear &dense) {
+  constexpr uint32_t outputs = 256;
+  const uint32_t inputs = KernelCalibration::of(deviceOf(11, 1)).denseTile.wideInputs;
+  for (const DenseEpilogue epilogue : {DenseEpilogue::None, DenseEpilogue::GeluErf, DenseEpilogue::Residual}) {
+    for (const uint32_t rows : {1U, 63U, 65U})
+      (void)testProjection(backend, dense, rows, 384, 512, epilogue, true, 17, false, true);
+    std::set<std::string> ran;
+    std::vector<uint8_t> first;
+    for (const uint32_t family : {9U, 10U, 11U})
+      for (const uint32_t cores : {1U, 4U, 16U, 64U}) {
+        const Projected projected = testProjection(backend, DenseLinear(deviceOf(family, cores)), 130, outputs, inputs,
+                                                   epilogue, first.empty(), 17, false, true);
+        if (first.empty()) first = projected.bits;
+        require(projected.bits == first, projected.kernel + ": other bits than the first tile's");
+        ran.insert(projected.kernel);
+      }
+    require(ran.size() > 1, std::string("half ") + epilogueName(epilogue) + ": one tile alone ran");
+  }
+  // Sums of +-2.4e6 and their GELU.
+  constexpr uint32_t rows = 3, width = 128;
+  std::vector<float> x(size_t(DenseLinear::paddedRows(rows)) * width, 150.0F), w(size_t(width) * width, 125.0F);
+  std::fill(w.begin() + w.size() / 2, w.end(), -125.0F);
+  const DenseWeights weights{bf16Buffer(backend, w), bf16Buffer(backend, std::vector<float>(width, 0.0F))};
+  for (const DenseEpilogue epilogue : {DenseEpilogue::None, DenseEpilogue::GeluErf}) {
+    const MetalBuffer output = sharedBuffer(backend, size_t(rows) * width * 2);
+    CommandGraph graph;
+    dense.add(graph, weights, width, width, halfBuffer(backend, x), output, rows, epilogue, FloatOutput::Float16);
+    run(backend, graph);
+    for (uint32_t i = 0; i < rows * width; ++i) {
+      const float got = halfToFloat(static_cast<const uint16_t *>(output.contents())[i]);
+      const float expected = i % width < width / 2 ? 65504.0F : epilogue == DenseEpilogue::None ? -65504.0F : 0.0F;
+      require(got == expected, std::string("half ") + epilogueName(epilogue) + " past its range: " +
+                                   std::to_string(got) + " at " + std::to_string(i));
+    }
+  }
+  const MetalBuffer input = halfBuffer(backend, x), output = sharedBuffer(backend, size_t(rows) * width * 4);
+  const auto refused = [&](const DenseWeights &given, DenseEpilogue epilogue, FloatOutput element) {
+    CommandGraph graph;
+    try {
+      dense.add(graph, given, width, width, input, output, rows, epilogue, element);
+    } catch (const std::invalid_argument &) {
+      return true;
+    }
+    return false;
+  };
+  DenseWeights scaled = weights;
+  scaled.scale = weights.bias;
+  require(refused(weights, DenseEpilogue::GeluTanh, FloatOutput::Float16) &&
+              refused(scaled, DenseEpilogue::ScaledResidual, FloatOutput::Float16) &&
+              refused(weights, DenseEpilogue::None, FloatOutput::Float32),
+          "half activations took an epilogue without an _f16 instance, or fp32 activations ran");
+  const Q8Weights quantized = q8Weights(backend, width, width);
+  require(refused({MetalBuffer{}, weights.bias, MetalBuffer{}, quantized.segment}, DenseEpilogue::None,
+                  FloatOutput::Float16),
+          "half activations took Q8_0 weights");
 }
 
 // Rows 0..rows-1 of one input, projected from offset 0 and from offset 7 of
@@ -333,14 +420,14 @@ void testProjectionExtents(MetalBackend &backend, const DenseLinear &dense) {
                           "dense weights of " + std::to_string(o) + " x " + std::to_string(i) + " were accepted");
 }
 
-// LayerNorm with bias of fp32 rows into bf16 rows, and into fp32 rows in
+// LayerNorm with bias of fp32 rows into bf16 or half rows, and into fp32 rows in
 // place (Inkling 2's tower's first, epsilon 1e-5) and into others, at a
 // width that is not a multiple of the 256 threads and at epsilons of 1e-5 and
 // Qwen's tower's 1e-6, against fp64 within bf16 rounding, or fp32's; the row
 // after the rows, NaN, stays.
 void testLayerNorm(MetalBackend &backend) {
   for (const float epsilon : {1e-5F, 1e-6F})
-    for (const FloatOutput element : {FloatOutput::BFloat16, FloatOutput::Float32})
+    for (const FloatOutput element : {FloatOutput::BFloat16, FloatOutput::Float32, FloatOutput::Float16})
       for (const bool inPlace : {false, true}) {
         if (inPlace && element != FloatOutput::Float32) continue;
         constexpr uint32_t rows = 5, width = 300;
@@ -359,7 +446,9 @@ void testLayerNorm(MetalBackend &backend) {
                                 backend.view(output, 0, size_t(rows) * width * elementBytes(element)), width, rows,
                                 epsilon, element);
         run(backend, graph);
-        const std::string label = std::string(wide ? inPlace ? "fp32 in place" : "fp32" : "bf16") + " layer norm";
+        const bool half = element == FloatOutput::Float16;
+        const std::string label =
+            std::string(wide ? inPlace ? "fp32 in place" : "fp32" : half ? "half" : "bf16") + " layer norm";
         for (uint32_t r = 0; r < rows; ++r) {
           double mean = 0.0, variance = 0.0;
           for (uint32_t c = 0; c < width; ++c) mean += x[r * width + c];
@@ -368,9 +457,10 @@ void testLayerNorm(MetalBackend &backend) {
           variance /= width;
           for (uint32_t c = 0; c < width; ++c) {
             const double expected = (x[r * width + c] - mean) / std::sqrt(variance + epsilon) * weight[c] + bias[c];
-            const double got = wide ? static_cast<const float *>(output.contents())[r * width + c]
-                                    : bf16ToFloat(static_cast<const uint16_t *>(output.contents())[r * width + c]);
-            require(std::fabs(got - expected) <= (wide ? 0x1p-20 : 0x1p-8) * std::fabs(expected) + 1e-4,
+            const double got = wide   ? static_cast<const float *>(output.contents())[r * width + c]
+                               : half ? halfToFloat(static_cast<const uint16_t *>(output.contents())[r * width + c])
+                                      : bf16ToFloat(static_cast<const uint16_t *>(output.contents())[r * width + c]);
+            require(std::fabs(got - expected) <= (wide ? 0x1p-20 : half ? 0x1p-11 : 0x1p-8) * std::fabs(expected) + 1e-4,
                     label + " row " + std::to_string(r) + " column " + std::to_string(c) + ": " +
                         std::to_string(got) + " vs " + std::to_string(expected));
           }
@@ -424,6 +514,7 @@ int main(int argc, char **argv) {
           (void)testProjection(backend, dense, rows, 384, 1024, epilogue, true, 17, true);
         }
       testTiles(backend);
+      testHalf(backend, dense);
       testOffsets(backend, dense);
       testProjectionExtents(backend, dense);
       testLayerNorm(backend);

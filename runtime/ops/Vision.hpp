@@ -15,8 +15,11 @@ namespace splash::ops {
 // (ImageEncoder): Qwen3.5's (ops::Vision), a ViT over 16-pixel patches of two
 // frames whose merger has a LayerNorm of its own; and Inkling 2's
 // (ops::InklingVision), a ViT with a class token and LayerScale over
-// 20-pixel patches of one frame, merged into a projector without biases.
-enum class VisionTower : uint8_t { Qwen, Inkling };
+// 20-pixel patches of one frame, merged into a projector without biases;
+// and Muse Glimmer 1.5's (ops::GlimmerVision), a ViT over 14-pixel patches
+// that attends within windows of 32x32 patches on most of its blocks, merged
+// into a three-matrix projector without biases and a weightless RMSNorm.
+enum class VisionTower : uint8_t { Qwen, Inkling, Glimmer };
 
 // A vision tower's geometry. The defaults are Qwen3.5's 27 blocks;
 // outputHiddenSize, the width of the text model its merger projects into, is
@@ -39,6 +42,9 @@ struct VisionLayout final {
   uint32_t positionGridSide = 48;
   uint32_t patchSize = 16;
   uint32_t spatialMerge = 2;
+  // The projector's hidden width between its first and last matrices
+  // (Glimmer's three-matrix projector); zero for the two-matrix mergers.
+  uint32_t projectorHiddenSize = 0;
 
   bool operator==(const VisionLayout &) const = default;
 };
@@ -61,10 +67,32 @@ inline constexpr VisionLayout kInklingVisionLayout{.tower = VisionTower::Inkling
                                                    .patchSize = 20,
                                                    .spatialMerge = 2};
 
+// Muse Glimmer 1.5's tower (clip.vision.projector_type muse-glimmer-1.5): 50
+// blocks of width 1536, 16 heads of 96, an MLP of 8960, 14-pixel RGB patches
+// (588 values, the mmproj's two frame kernels summed for a still image,
+// stored padded to 640), a learned 32x32 position grid, and a 2x2 merge into
+// a projector of 6144 -> 4096 -> 4096 -> the text width.
+inline constexpr VisionLayout kGlimmerVisionLayout{.tower = VisionTower::Glimmer,
+                                                   .depth = 50,
+                                                   .hiddenSize = 1536,
+                                                   .patchDimension = 588,
+                                                   .paddedPatchDimension = 640,
+                                                   .intermediateSize = 8960,
+                                                   .paddedIntermediateSize = 8960,
+                                                   .mergedHiddenSize = 6144,
+                                                   .heads = 16,
+                                                   .headDimension = 96,
+                                                   .positionGridSide = 32,
+                                                   .patchSize = 14,
+                                                   .spatialMerge = 2,
+                                                   .projectorHiddenSize = 4096};
+
 // The layout of `tower` whose merger projects into a text model of
 // `outputHiddenSize`.
 [[nodiscard]] constexpr VisionLayout visionLayout(VisionTower tower, uint32_t outputHiddenSize) noexcept {
-  VisionLayout layout = tower == VisionTower::Inkling ? kInklingVisionLayout : VisionLayout{};
+  VisionLayout layout = tower == VisionTower::Inkling   ? kInklingVisionLayout
+                        : tower == VisionTower::Glimmer ? kGlimmerVisionLayout
+                                                        : VisionLayout{};
   layout.outputHiddenSize = outputHiddenSize;
   return layout;
 }
@@ -98,6 +126,14 @@ struct VisionWeights final {
   DenseWeights mergerDownProjection;
   metal::MetalBuffer classToken{};
   LayerNormWeights inputNorm{};
+  // Glimmer's projector: mergerUpProjection 6144 -> 4096 (its input columns
+  // permuted at load from the reference's dimension-major 2x2 interleave to
+  // four whole patch rows), mergerDownProjection 4096 -> 4096, and this last
+  // 4096 -> the text width, then a weightless RMSNorm of the text model's
+  // epsilon (outputNormEpsilon). mergerNorm is its ln_post, inputNorm its
+  // ln_pre.
+  DenseWeights mergerOutputProjection{};
+  float outputNormEpsilon = 0.0F;
 };
 
 // Input geometry shared by the frontend and runtime: RGB pixels in square

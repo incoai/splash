@@ -115,7 +115,8 @@ struct InputRotation final {
 
 // The element type a projection writes: bf16, or fp32 for the vocabulary
 // head's logits and a float segment's router scores.
-enum class FloatOutput : uint8_t { BFloat16, Float32 };
+// Float16 (IEEE half) is a deep tower's activations' alone (ops/GlimmerVision.hpp).
+enum class FloatOutput : uint8_t { BFloat16, Float32, Float16 };
 [[nodiscard]] constexpr uint64_t elementBytes(FloatOutput type) noexcept {
   return type == FloatOutput::Float32 ? sizeof(float) : sizeof(uint16_t);
 }

@@ -2,6 +2,7 @@
 
 #include "metal/CommandGraph.hpp"
 #include "metal/MetalBackend.hpp"
+#include "ops/Weights.hpp"
 
 #include <cstdint>
 
@@ -33,10 +34,11 @@ public:
   [[nodiscard]] static uint32_t paddedKeys(uint32_t rows) noexcept;
   // softmax(q k^T scale) v of `rows` rows of `heads` heads of `dimensions`,
   // every row over all `rows` keys, written for the rows alone. The kernel
-  // takes heads of 72 or 64, Qwen3.5's and Inkling 2's vision towers'.
+  // takes bf16 heads of 72 or 64, Qwen3.5's and Inkling 2's vision towers',
+  // or, with `element` Float16, half heads of 96, Glimmer 1.5's.
   // Throws unless every tensor holds what the kernel reaches.
   static void add(metal::CommandGraph &graph, const DenseAttentionTensors &tensors, uint32_t heads,
-                  uint32_t dimensions, uint32_t rows, float scale);
+                  uint32_t dimensions, uint32_t rows, float scale, FloatOutput element = FloatOutput::BFloat16);
 };
 
 } // namespace splash::ops

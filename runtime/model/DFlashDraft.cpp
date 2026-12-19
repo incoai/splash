@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -146,15 +147,16 @@ DFlashDraft::DFlashDraft(const DFlashDraftWeights &weights,
                          const ops::ExecutionPlans &operators,
                          const ops::Projection &head, ops::DraftVocabulary subset,
                          ops::LogitFinishValues finish, ops::StopTokens stopTokens,
-                         ops::DraftVocabulary narrowSubset)
+                         ops::DraftVocabulary narrowSubset, bool softcapBeforeEdges)
     : weights_(weights), backend_(backend), operators_(operators),
       selector_(finish.tokens, stopTokens), head_(head), subset_(subset), narrowSubset_(narrowSubset),
-      finish_(finish), subsetHead_(subsetRows(backend, head, subset)),
+      finish_(finish), softcapBeforeEdges_(softcapBeforeEdges), subsetHead_(subsetRows(backend, head, subset)),
       narrowSubsetHead_(subsetRows(backend, head, narrowSubset).plannedAs(subsetHead_.outputSize)),
       contextKvProjections_(contextKvRows(backend, weights)) {
   if (head.outputSize != weights.layout.vocabularySize)
     throw std::invalid_argument("a draft's head is its vocabulary's");
   if (!finish.tokens || finish.tokens > head.outputSize || !(finish.softcap >= 0.0F) ||
+      !(finish.multiplier > 0.0F && std::isfinite(finish.multiplier)) ||
       (finish.tokens != head.outputSize &&
        (subset != ops::DraftVocabulary{} || narrowSubset != ops::DraftVocabulary{})))
     throw std::invalid_argument("a draft's head finish holds its tokens, a padded head's over its whole vocabulary");
@@ -201,7 +203,9 @@ void DFlashDraft::addSelection(metal::CommandGraph &graph, const ops::DraftSelec
                                const DFlashDraftStep &step) const {
   selector_.add(graph, buffers, {weights_.predecessorCodebook, weights_.successorCodebook}, step.vocabulary,
                 head(step.vocabulary).outputSize, step.lanes,
-                operators_.draftSelectorShards(static_cast<uint32_t>(step.lanes.size())), finish_.softcap);
+                operators_.draftSelectorShards(static_cast<uint32_t>(step.lanes.size())),
+                softcapBeforeEdges_ ? 0.0F : finish_.softcap, finish_.multiplier,
+                softcapBeforeEdges_ ? finish_.softcap : 0.0F);
 }
 
 void DFlashDraft::addContextPrefill(

@@ -76,6 +76,11 @@ constexpr std::array kCompiledAttention{
     CompiledAttention{16, 2, 256, kv::Reads::SelectedBlocks, true, false, 32, false, 0, "_kv2_g8_vt", "_kv2_vt",
                       kv::kElementFormats | kv::formatBit(kv::Format::Nvfp4)},
     CompiledAttention{32, 4, 128, kv::Reads::EveryPage, false, true, 64, true, 512, "_kv4_g8_d128", "_kv4_d128"},
+    // Muse Glimmer: 32 query heads over 2 KV heads of 128, an output gate,
+    // no sinks, the whole head rotated (64 pairs) on its sliding layers over
+    // the window of the 2,047 keys before each row, unrotated (NoPE) on its
+    // full layers over the whole history.
+    CompiledAttention{32, 2, 128, kv::Reads::EveryPage, true, false, 64, true, 2047, "_kv2_g16_d128", "_kv2_d128"},
 };
 
 // Whether a compiled geometry's pages are a layout's: its KV heads, head

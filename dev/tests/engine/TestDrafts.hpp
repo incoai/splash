@@ -2,6 +2,7 @@
 
 #include "model/DFlashDraft.hpp"
 #include "model/Flint.hpp"
+#include "model/Glimmer.hpp"
 #include "model/Inkling2Loop.hpp"
 #include "model/Qwen3_6Moe.hpp"
 #include "model/Qwen3_8.hpp"
@@ -62,6 +63,15 @@ namespace splash::test {
   constexpr model::Inkling2LoopLayout target;
   constexpr std::array<uint32_t, 4> targetLayers{5, 23, 41, 48};
   return model::draftLayout(target.hiddenSize, target.vocabularySize, 5, 6912, 10'000.0F, targetLayers);
+}
+
+// Muse Glimmer 1.5's DFlash2 draft (meta-models/Muse-Glimmer-1.5-30B-assistant config.json): 5 layers of
+// 19968, RoPE base 5e5, reading target layers 1, 13, 25, 37 and 49, 32 query heads over 8 KV heads.
+[[nodiscard]] inline model::DFlashDraftLayout glimmerDraft() {
+  constexpr model::GlimmerLayout target;
+  constexpr std::array<uint32_t, 5> targetLayers{1, 13, 25, 37, 49};
+  return model::draftLayout(target.hiddenSize, target.vocabularySize, 5, 19968, 500'000.0F, targetLayers,
+                            {.query = 32, .kv = 8});
 }
 
 // The vision tower of Qwen3.8-27B, projecting into its hidden width.

@@ -34,6 +34,12 @@ static_assert(kGgufRepackStagingBytes <= std::numeric_limits<uint32_t>::max());
 uint64_t sourceRow(const gguf::TensorRows &rows, uint64_t row) {
   const gguf::RowOrder &order = rows.order;
   if (order.reversed) return rows.first + rows.rows - 1 - row;
+  if (order.ropeHeadRows) {
+    const uint64_t headRows = order.ropeHeadRows, half = headRows / 2;
+    if (headRows % 2 || rows.rows % headRows) throw GgufError("invalid RoPE row permutation");
+    const uint64_t within = row % headRows;
+    return rows.first + row - within + (within < half ? 2 * within : 2 * (within - half) + 1);
+  }
   if (row < order.from) return rows.first + row;
   if (!order.headRows || !order.keyHeads || !order.valueHeadsPerKey)
     throw GgufError("invalid weight row permutation");

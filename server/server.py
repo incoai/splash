@@ -72,6 +72,7 @@ from .latency import RequestLatency
 from .metrics import prometheus_metrics
 from .origins import ANY_ORIGIN
 from .output import (
+    ChannelSplitter,
     ReasoningSplitter,
     StreamingToolCallProjector,
     rejected_calls_line,
@@ -870,7 +871,11 @@ class FrontendHandler(BaseHTTPRequestHandler):
         start, each piece of output, the idle waits and prompt progress:
         streams send them, and complete Messages and Responses gather the
         output into blocks."""
-        splitter = ReasoningSplitter(job.thinking, job.may_call_tools, job.chat_format)
+        splitter = (
+            ChannelSplitter
+            if job.chat_format is not None and job.chat_format.recipient_channels
+            else ReasoningSplitter
+        )(job.thinking, job.may_call_tools, job.chat_format)
         # A chat answer is parsed as it arrives whether it streams or not:
         # its calls where tools may be called, and in any answer, a close of
         # the reasoning the model writes after its reasoning ended is

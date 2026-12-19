@@ -101,7 +101,14 @@ void DenseLinear::requireWeights(const DenseWeights &weights, uint32_t outputSiz
 
 void DenseLinear::add(metal::CommandGraph &graph, const DenseWeights &weights, uint32_t outputSize,
                       uint32_t inputSize, const metal::MetalBuffer &input, const metal::MetalBuffer &output,
-                      uint32_t rows, DenseEpilogue epilogue) const {
+                      uint32_t rows, DenseEpilogue epilogue, FloatOutput activations) const {
+  const bool half = activations == FloatOutput::Float16;
+  if (activations == FloatOutput::Float32 ||
+      (half && (weights.isQuantized() || (epilogue != DenseEpilogue::None && epilogue != DenseEpilogue::GeluErf &&
+                                          epilogue != DenseEpilogue::Residual))))
+    throw std::invalid_argument("dense projections of half activations take bf16 weights and no, the erf GELU or "
+                                "the residual epilogue");
+  const char *element = half ? "_f16" : "";
   // The weights and their sizes are requireWeights', which their owner checks once.
   requireBytes(input, uint64_t{paddedRows(rows)} * inputSize * 2, "dense input");
   const bool scaled = epilogue == DenseEpilogue::ScaledResidual;
@@ -111,7 +118,7 @@ void DenseLinear::add(metal::CommandGraph &graph, const DenseWeights &weights, u
     const DenseTile &tile = tileOf(calibration_, rows, outputSize, inputSize);
     std::vector<metal::MetalBuffer> buffers{input, weights.weight, weights.bias, output};
     if (scaled) buffers.push_back(weights.scale);
-    graph.add(std::string(tile.name) + epilogueSuffix(epilogue), std::move(buffers),
+    graph.add(std::string(tile.name) + element + epilogueSuffix(epilogue), std::move(buffers),
               DenseLinearParams{rows, outputSize, inputSize, 0},
               {(rows + tile.rows - 1) / tile.rows, outputSize / tile.columns, 1}, {tile.simdgroups * 32, 1, 1});
     // The tiles other rows take: either 64 x 64 one, and the 64 x 128 one
@@ -119,7 +126,7 @@ void DenseLinear::add(metal::CommandGraph &graph, const DenseWeights &weights, u
     if (graph.preparesAlternates())
       for (const DenseTile *other : {&kEight, &kSquare, &kWide})
         if (other != &tile && (other != &kWide || inputSize >= calibration_.denseTile.wideInputs))
-          graph.alternate(std::string(other->name) + epilogueSuffix(epilogue));
+          graph.alternate(std::string(other->name) + element + epilogueSuffix(epilogue));
     return;
   }
   // The planes' tile: the output's bias, and its scale where the epilogue

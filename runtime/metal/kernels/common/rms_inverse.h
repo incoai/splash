@@ -2,18 +2,23 @@
 
 #include "metal/abi/KernelABI.h"
 
-// The epsilon of every RMS norm.
-constant constexpr float kRmsEpsilon = SPLASH_RMS_EPSILON;
+// The epsilon of every RMS norm: SPLASH_RMS_EPSILON, or the model's own
+// where its backend specializes the pipeline with one
+// (SPLASH_RMS_EPSILON_CONSTANT, MetalBackend::useRmsEpsilon).
+constant float kRmsEpsilonOverride [[function_constant(SPLASH_RMS_EPSILON_CONSTANT)]];
+constant float kRmsEpsilon =
+    is_function_constant_defined(kRmsEpsilonOverride) ? kRmsEpsilonOverride : float(SPLASH_RMS_EPSILON);
 
 // The inverse RMS of `width` values from each thread's sum of squares,
 // reduced per simdgroup and then over the first Simdgroups simdgroups, in
 // order, by thread 0, and returned to every thread. `reductions` holds a
 // partial per simdgroup. This and row_squares keep the source order of their
 // float additions (reassociate(off), scoped to their bodies), whichever file
-// includes them.
+// includes them. `epsilon` is kRmsEpsilon but where a norm states its own
+// (Muse Glimmer's post-norms, 1e-8: kernels/shared/glimmer_sandwich.metal).
 template <ushort Simdgroups = 8>
 inline float rms_inverse_of_sums(float sum, uint width, threadgroup float *reductions,
-                                 uint thread_index, uint lane, uint simd_group) {
+                                 uint thread_index, uint lane, uint simd_group, float epsilon = kRmsEpsilon) {
 #pragma clang fp reassociate(off)
   sum = simd_sum(sum);
   if (lane == 0)
@@ -23,7 +28,7 @@ inline float rms_inverse_of_sums(float sum, uint width, threadgroup float *reduc
     float total = 0.0f;
     for (uint i = 0; i < Simdgroups; ++i)
       total += reductions[i];
-    reductions[0] = rsqrt(total / width + kRmsEpsilon);
+    reductions[0] = rsqrt(total / width + epsilon);
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
   return reductions[0];

@@ -69,10 +69,13 @@ public:
   // output. A quantized projection's tile stages each weight in fp16, which
   // holds a Q8_0 block's scale times its code to 2^-11 of it, and it writes
   // the rows up to the next whole 32 where the output holds them (padding
-  // that no reader reads), its own rows alone otherwise.
+  // that no reader reads), its own rows alone otherwise. With `activations`
+  // Float16 the inputs, and the outputs that are not a residual stream's, are
+  // IEEE half (bf16 weights; epilogues None, GeluErf and Residual): a half
+  // output past the type's range is stored as its largest finite value.
   void add(metal::CommandGraph &graph, const DenseWeights &weights, uint32_t outputSize, uint32_t inputSize,
            const metal::MetalBuffer &input, const metal::MetalBuffer &output, uint32_t rows,
-           DenseEpilogue epilogue = DenseEpilogue::None) const;
+           DenseEpilogue epilogue = DenseEpilogue::None, FloatOutput activations = FloatOutput::BFloat16) const;
 
 private:
   KernelCalibration calibration_;

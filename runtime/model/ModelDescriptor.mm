@@ -489,6 +489,41 @@ void validateTextConfig(NSDictionary *text, const FlintLayout &target, TargetSou
     if (text[@(key)]) requireBooleans(text, "text config", {{key, false}});
 }
 
+// Muse Glimmer's text configuration, as the installer derives it from the
+// GGUF (install/gguf.py glimmer_text_config): the sizes every family's holds
+// (sizeDifference: 32 query heads over 2 KV heads of 128), its dense FFN
+// width, window and sliding layers (layer_types), its full layers without
+// RoPE (no_rope_layer_indices), its logits' multiplier and softcap (F32 in
+// the header: compared as the layout's F32), its RMS epsilon (rmsEpsilon,
+// which its backend's kernels take), its untied head and stop tokens. Its
+// safetensors checkpoints have no plan: it serves its GGUF alone.
+void validateTextConfig(NSDictionary *text, const GlimmerLayout &target, TargetSource source) {
+  const std::string_view name = sourceName(source);
+  if (const auto difference = sizeDifference(text, target, source)) throw unsupportedModel(difference->difference);
+  if (source != TargetSource::Gguf)
+    throw std::invalid_argument(std::string(target.family) + " serves its GGUF alone, not a " +
+                                std::string(name) + " checkpoint");
+  requireNumbers(text, name, "text config",
+                 {{"intermediate_size", target.intermediateSize},
+                  {"sliding_window", target.slidingWindow},
+                  {"rms_norm_eps", target.rmsEpsilon}});
+  for (const auto &[key, expected] : {std::pair{"output_multiplier", target.logitMultiplier},
+                                      std::pair{"final_logit_softcapping", target.logitSoftcap}}) {
+    const std::string label = std::string("text config ") + key;
+    NSNumber *number = requireNumber(text[@(key)], label);
+    if (number.floatValue != expected)
+      throw std::invalid_argument(label + " mismatch: " + std::string(name) + " " + number.description.UTF8String +
+                                  ", runtime " + @(expected).description.UTF8String);
+  }
+  requireBooleans(text, "text config", {{"tie_word_embeddings", false}});
+  requireLayerTypes(requireArray(text, @"layer_types", "text config layer_types"), target, name,
+                    "text config layer_types");
+  requireWholes(requireArray(text, @"no_rope_layer_indices", "text config no_rope_layer_indices"),
+                layersOf(target.unrotatedLayers, target.layers), name, "text config no_rope_layer_indices");
+  requireWholes(requireArray(text, @"eos_token_id", "text config eos_token_id"), target.stopTokens.tokens(), name,
+                "text config eos_token_id");
+}
+
 // Inkling-2-Mini's text configuration, in its config.json's text_config (its
 // release's or an MLX conversion's, or the one the installer derives from its
 // GGUF, whose metadata its plan checks, ggufTargetPlan): the sizes
@@ -1073,7 +1108,12 @@ DFlashDraftLayout readDraftLayout(NSDictionary *draft, const QwenTargetDimension
                   {"vocab_size", target.vocabularySize},
                   {"head_dim", SPLASH_DRAFT_HEAD_DIMENSION},
                   {"sliding_window", ExecutionLimits::draftContextTokens},
-                  {"rms_norm_eps", SPLASH_RMS_EPSILON}});
+                  // Its norms' epsilon, its target's (rmsEpsilon): the
+                  // backend specializes every pipeline, the draft kernels'
+                  // too, with that one (MetalBackend::useRmsEpsilon), so a
+                  // draft trained at another would run at the wrong one.
+                  // Muse Glimmer and its DFlash2 drafter state 1e-5.
+                  {"rms_norm_eps", target.rmsEpsilon}});
   // Its attention heads, a pair the kernels are built for (draftLayout
   // refuses another), and whether its block rows attend causally
   // (is_causal): Qwen4-35B-A3B's drafts' do, the other families' drafts'
@@ -1142,11 +1182,29 @@ DFlashDraftLayout readDraftLayout(NSDictionary *draft, const QwenTargetDimension
                   {"selector_rank", SPLASH_DRAFT_SELECTOR_RANK},
                   {"selector_top_k", SPLASH_DRAFT_CANDIDATES},
                   {"mask_token_id", target.maskToken}});
-  // Scales the draft kernels do not take, 1 where a config states them: its
-  // logits' multiplier before any softcap (output_multiplier) and its token
-  // rows' scale (input_embedding_scale).
-  for (const char *scale : {"output_multiplier", "input_embedding_scale"})
-    if (stated(flash, @(scale))) requireNumbers(flash, "checkpoint", "draft config dflash_config", {{scale, 1.0}});
+  // Its logits' multiplier before any softcap (output_multiplier), its
+  // target head's (QwenTargetDimensions::logitMultiplier, which its selector's
+  // unary scores take: Muse Glimmer's 1.0 drafter states 0.19611613), and
+  // its token rows' scale (input_embedding_scale), which the draft kernels do
+  // not take: 1 where a config states it.
+  // Held as the layout's F32, so compared as the nearest F32 of the
+  // config's (Muse Glimmer 1.0's drafter states 0.19611613513818404, its
+  // target head 0.19611613F), as validateTextConfig compares its target's.
+  // A family whose drafts take the softcap before their selector's edges
+  // (Muse Glimmer) may leave the key out: its drafts share their target's
+  // head, so they take its multiplier (the runtime passes the target's
+  // logitFinish() to the draft) -- meta-models/Muse-Glimmer-1.5-30B-assistant
+  // leaves it out -- and what a config states is held to the target's.
+  if (stated(flash, @"output_multiplier") || (target.logitMultiplier != 1.0F && !target.draftSoftcapBeforeEdges)) {
+    NSNumber *multiplier =
+        requireNumber(flash[@"output_multiplier"], "draft config dflash_config output_multiplier");
+    if (multiplier.floatValue != target.logitMultiplier)
+      throw std::invalid_argument(std::string("draft config dflash_config output_multiplier mismatch: checkpoint ") +
+                                  multiplier.description.UTF8String + ", runtime " +
+                                  @(target.logitMultiplier).description.UTF8String);
+  }
+  if (stated(flash, @"input_embedding_scale"))
+    requireNumbers(flash, "checkpoint", "draft config dflash_config", {{"input_embedding_scale", 1.0}});
   // The block it was trained to fill: the kernels' rows or more, of which a
   // cycle drafts the first (Ornith-1.5-122B's fills 16). Its weights have no
   // part of the block's length.
@@ -1174,15 +1232,27 @@ DFlashDraftLayout readDraftLayout(NSDictionary *draft, const QwenTargetDimension
                  target.draftEmbeddingNorm ? "folded_rmsnorm" : "none", "checkpoint",
                  "draft config dflash_config embedding_normalization");
   // Its head's finish, its target's (QwenTargetDimensions::logitSoftcap and
-  // vocabularyTokens): the softcap, which its selector's scores take after
-  // their edges (selector_softcap_mode after_correction, the one placement
-  // the selector runs), stated where its target has one; and its tokens
-  // (valid_vocab_size).
+  // vocabularyTokens): the softcap, stated where its target has one, which
+  // its selector's scores take after their edges (selector_softcap_mode
+  // after_correction, stated), or its unary scores before them where its
+  // family's drafts take it so (QwenTargetDimensions::draftSoftcapBeforeEdges:
+  // llama.cpp's DFlash2 placement where a draft states no mode, as Muse
+  // Glimmer's does); and its tokens (valid_vocab_size). A family whose drafts
+  // take the softcap before their selector's edges may leave the key out and
+  // take its target's (Muse Glimmer 1.5's assistant does; the 1.0 drafter
+  // states 20); what it states is held to the target's.
   if (target.logitSoftcap != 0.0F || stated(flash, @"final_logit_softcapping")) {
-    requireNumbers(flash, "checkpoint", "draft config dflash_config",
-                   {{"final_logit_softcapping", target.logitSoftcap}});
-    requireEqual(requireString(flash, @"selector_softcap_mode", "draft config selector_softcap_mode"),
-                 "after_correction", "checkpoint", "draft config dflash_config selector_softcap_mode");
+    if (stated(flash, @"final_logit_softcapping") || !target.draftSoftcapBeforeEdges)
+      requireNumbers(flash, "checkpoint", "draft config dflash_config",
+                     {{"final_logit_softcapping", target.logitSoftcap}});
+    if (target.draftSoftcapBeforeEdges) {
+      if (stated(flash, @"selector_softcap_mode"))
+        throw std::invalid_argument("draft config dflash_config selector_softcap_mode is unsupported for this "
+                                    "family: its drafts take the softcap before the selector's edges");
+    } else {
+      requireEqual(requireString(flash, @"selector_softcap_mode", "draft config selector_softcap_mode"),
+                   "after_correction", "checkpoint", "draft config dflash_config selector_softcap_mode");
+    }
   }
   if (stated(flash, @"valid_vocab_size"))
     requireNumbers(flash, "checkpoint", "draft config dflash_config", {{"valid_vocab_size", target.tokens()}});
@@ -1275,6 +1345,32 @@ void validateVisionConfig(NSDictionary *vision, const ops::VisionLayout &layout,
         requireNumbers(rope, sourceName(source), "vision config rope_parameters",
                        {{"rope_theta", SPLASH_INKLING_VISION_ROPE_THETA}});
     }
+    return;
+  }
+  if (layout.tower == ops::VisionTower::Glimmer) {
+    // Muse Glimmer 1.5's (muse_glimmer_vision), as its config.json states it
+    // and the installer derives it from its mmproj (install/gguf.py
+    // glimmer_vision_config): its sizes, exact-GELU MLP, LayerNorm epsilon
+    // and projector width. Its window and full-attention blocks are the
+    // family's (ops/GlimmerVision.hpp).
+    if (vision[@"model_type"])
+      requireEqual(requireString(vision, @"model_type", "vision config model_type"), "muse_glimmer_vision",
+                   sourceName(source), "vision config model_type");
+    requireNumbers(vision, sourceName(source), "vision config",
+                   {{"num_hidden_layers", layout.depth},
+                    {"hidden_size", layout.hiddenSize},
+                    {"num_attention_heads", layout.heads},
+                    {"intermediate_size", layout.intermediateSize},
+                    {"patch_size", layout.patchSize},
+                    {"merge_size", layout.spatialMerge},
+                    {"layer_norm_eps", SPLASH_GLIMMER_VISION_NORM_EPSILON}});
+    if (vision[@"out_hidden_size"])
+      requireNumbers(vision, sourceName(source), "vision config", {{"out_hidden_size", layout.outputHiddenSize}});
+    if (vision[@"projector_hidden_size"])
+      requireNumbers(vision, sourceName(source), "vision config",
+                     {{"projector_hidden_size", layout.projectorHiddenSize}});
+    requireEqual(requireString(vision, @"hidden_act", "vision config hidden_act"), "gelu", sourceName(source),
+                 "vision config hidden_act");
     return;
   }
   requireNumbers(vision, sourceName(source), "vision config",

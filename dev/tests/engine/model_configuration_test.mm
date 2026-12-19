@@ -352,6 +352,10 @@ void testOneRulePerValue(const std::filesystem::path &fixtures) {
             "draft config dflash_config target_hidden_reduction mismatch: checkpoint stream_mean, runtime none"},
            {&SourceModel::draft, R"("is_causal": false)", R"("is_causal": 0)",
             "draft config is_causal must be true or false"},
+           // A draft trained at another norm epsilon than its target's,
+           // whose kernels run at the target's alone.
+           {&SourceModel::draft, R"("rms_norm_eps": 1e-06)", R"("rms_norm_eps": 1e-05)",
+            "draft config rms_norm_eps mismatch: checkpoint 1e-05, runtime 1e-06"},
            {&SourceModel::draft, R"("num_target_layers": 64)", R"("num_target_layers": 65)",
             "draft config num_target_layers mismatch: checkpoint 65, runtime 64"},
            {&SourceModel::draft, R"("selector_top_k": 16)", R"("selector_top_k": 16, "output_multiplier": 2.0)",
@@ -1952,6 +1956,48 @@ void testLoraAdapter(const std::filesystem::path &fixtures) {
           "an Inkling-2-Mini adapter was accepted");
 }
 
+// Muse Glimmer 1.5 (meta-models/Muse-Glimmer-1.5-30B) serves its GGUF alone:
+// its text config as the installer derives it from the GGUF
+// (install/gguf.py glimmer_text_config: the release's keys, plus
+// no_rope_layer_indices and the two stop tokens), with its DFlash2 draft,
+// Meta's released assistant (meta-models/Muse-Glimmer-1.5-30B-assistant).
+// The 1.5 assistant config leaves output_multiplier and
+// final_logit_softcapping out (the 1.0 drafter, incoai/Muse-Glimmer-30B-DFlash2,
+// states both): the draft shares its target's head and takes its finish, so
+// the keys are optional and what a config states is held to the target's.
+void testMuseGlimmer(const std::filesystem::path &fixtures) {
+  const SourceModel release{
+      R"({"version":1,"model":"community/fine-tune","target_format":"gguf","vision_format":"none"})",
+      text(fixtures / "muse-glimmer-30b" / "config.json"),
+      text(fixtures / "muse-glimmer-30b" / "draft" / "config.json")};
+  const SourceModel derived =
+      release
+          .with(&SourceModel::config, R"("model_type": "muse_glimmer_text",)",
+                R"("model_type": "muse_glimmer_text", "no_rope_layer_indices": [3, 7, 11, 15, 19, 23, 27, 31, 35, 39, 43, 47, 51],)")
+          .with(&SourceModel::config, R"("eos_token_id": 200001,)", R"("eos_token_id": [200001, 200008],)");
+  const model::ModelDescriptor descriptor = inspect(derived);
+  require(std::holds_alternative<model::GlimmerLayout>(descriptor.target) &&
+              descriptor.family() == "Muse-Glimmer-30B" &&
+              descriptor.targetSource == model::TargetSource::Gguf &&
+              descriptor.draft == test::glimmerDraft() && descriptor.valid(),
+          "the Muse Glimmer 1.5 assistant config made another descriptor");
+  const SourceModel stated =
+      derived.with(&SourceModel::draft, R"("selector_top_k": 16)",
+                   R"("selector_top_k": 16, "output_multiplier": 0.19611613513818404, "final_logit_softcapping": 20.0)");
+  require(inspect(stated).draft == descriptor.draft,
+          "a Glimmer draft stating its target's head finish made another draft");
+  struct Refused final {
+    std::string_view from, to, error;
+  };
+  for (const Refused &refused : std::initializer_list<Refused>{
+           {R"("output_multiplier": 0.19611613513818404)", R"("output_multiplier": 2.0)",
+            "draft config dflash_config output_multiplier mismatch: checkpoint 2, runtime 0.1961161"},
+           {R"("final_logit_softcapping": 20.0)", R"("final_logit_softcapping": 50.0)",
+            "draft config dflash_config final_logit_softcapping mismatch: checkpoint 50, runtime 20"}})
+    refuses(stated.with(&SourceModel::draft, refused.from, refused.to), refused.error,
+            "a Glimmer draft was accepted with " + std::string(refused.to));
+}
+
 int main(int argc, char **argv) {
   try {
     if (argc != 2) throw std::invalid_argument("usage: model-configuration FIXTURES");
@@ -1967,6 +2013,7 @@ int main(int argc, char **argv) {
     testYarn(argv[1]);
     testFlint(argv[1]);
     testInkling2(argv[1]);
+    testMuseGlimmer(argv[1]);
     testNextLayerMix(argv[1]);
     testLoopAdapter(argv[1]);
     testDraftHeads(argv[1]);

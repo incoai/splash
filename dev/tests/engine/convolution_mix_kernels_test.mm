@@ -1639,6 +1639,24 @@ void logitFinishTest(MetalBackend &backend) {
                        : got[i] == -std::numeric_limits<float>::infinity();
     }
   check(ok, "logit finish: 30 tanh(l / 30) for the tokens, -inf for the padding rows");
+
+  // Muse Glimmer's head: logits x 0.19611613, then softcap 20, in llama.cpp's
+  // order (the product's fp32 rounding before the division).
+  const float multiplier = 0.19611613513818404f, glimmerCap = 20.0f;
+  const MetalBuffer scaled = upload(backend, logits);
+  CommandGraph scaledGraph;
+  ops::LogitFinish::add(scaledGraph, scaled, vocabulary, rows, {glimmerCap, tokens, multiplier});
+  run(backend, scaledGraph);
+  const auto gotScaled = download<float>(scaled, size_t{rows} * vocabulary);
+  ok = true;
+  for (uint32_t r = 0; r < rows; ++r)
+    for (uint32_t t = 0; t < vocabulary; ++t) {
+      const size_t i = size_t{r} * vocabulary + t;
+      const float product = logits[i] * multiplier;
+      ok &= t < tokens ? closeF32(gotScaled[i], glimmerCap * std::tanh(double(product) / glimmerCap))
+                       : gotScaled[i] == -std::numeric_limits<float>::infinity();
+    }
+  check(ok, "logit finish: 20 tanh(0.196 l / 20) for the tokens, -inf for the padding rows");
 }
 
 } // namespace
