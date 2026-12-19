@@ -2772,19 +2772,19 @@ void testAHeldLaneEndsItsCommandAtItsCapacity() {
     static_cast<void>(spill.engine.tick(spill.now += 50));
   require(spill.events.outputs.contains(2) && !spill.cache.holdsIndexPages(2),
           "the Spill lane did not decode before its pages spilled");
-  // A prompt starts Resident: its first command runs 498 rows, inside the
-  // page that ends at its replay point, 512.
+  // A prompt starts Resident: its first command runs its 498 rows down to an
+  // attention tile's end, 496, inside the page that ends at its replay point, 512.
   spill.tier.writableFile = false;
   spill.engine.submit(prompt(4, 4, 524));
   for (uint32_t step = 0; step < 100 && processed(4) == 0; ++step)
     static_cast<void>(spill.engine.tick(spill.now += 50));
   spill.tier.writableFile = true;
-  require(processed(4) == 498 && spill.cache.pageTable(4).pages.size() == 16,
+  require(processed(4) == 496 && spill.cache.pageTable(4).pages.size() == 16,
           "the long prompt's first command did not end inside its replay point's page");
   // The Spill lane's pages spill; from its next decode command it waits for
   // its floor while a cached leaf's write, which does not land, is in flight.
   spill.tier.complete();
-  for (uint32_t step = 0; step < 100 && processed(4) == 498; ++step) {
+  for (uint32_t step = 0; step < 100 && processed(4) == 496; ++step) {
     static_cast<void>(spill.engine.tick(spill.now += 50));
     for (const auto &transfer : spill.tier.transfers)
       if (transfer->submitted && transfer->write != WriteClass::Reclaim)
@@ -4782,8 +4782,12 @@ void testPlacementCountsTheChainItRestoresInMemory() {
     auto states = std::make_shared<OffloadControl>();
     states->ready = true;
     spill.model.offloadTier = states;
-    spill.engine.submit(Spilling::prompt(1, 1, 32, 1));
-    spill.runUntilIdle();
+    // Asked twice, each time Resident, the chain's prompt keeps its replay point, which a copy
+    // ahead writes (Engine::Request::keepsReplayPoint).
+    for (const uint64_t ask : {1, 3}) {
+      spill.engine.submit(Spilling::prompt(ask, 1, 32, 1));
+      spill.runUntilIdle();
+    }
     const EngineRequest turn = Spilling::prompt(2, 1, 56, 1);
     const CacheProbe probe = spill.cache.probe(turn.prompt, {});
     require(probe.restoredChain().size() == 32, "the follow-up turn did not find its first 32 pages cached");
@@ -4800,7 +4804,7 @@ void testPlacementCountsTheChainItRestoresInMemory() {
     spill.runUntil([&] { return std::ranges::find(spill.events.startIds, 2) != spill.events.startIds.end(); },
                    "the turn did not start");
     const SpillRequestsSnapshot counts = spill.engine.snapshot().spill;
-    require(counts.resident == 1 && counts.spill == 1 && counts.converted == 0,
+    require(counts.resident == 2 && counts.spill == 1 && counts.converted == 0,
             "a follow-up turn started Resident on the room its own chain's copies would free");
     spill.engine.cancel(2, 0.0);
     spill.runUntilIdle();

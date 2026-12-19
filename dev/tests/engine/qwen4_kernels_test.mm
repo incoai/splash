@@ -21,7 +21,9 @@
 //   the tail block after the row's complete ones), with YaRN too, to the end
 //   of its window; the scratch a target's window takes;
 // - the capture of a layer's output for the DFlash2 draft (the mean of its
-//   streams); the GPU PLE hash against the CPU's;
+//   streams); the GPU PLE hash against the CPU's; a prefill's stage of the
+//   rows of a PLE table that streams, a host step of its command, and its
+//   read-ahead after it;
 // - each buffer the hyper-connection and PLE kernels reach, at its extent and
 //   one element short, and their refusal of norms not F32.
 #include "ChainRows.hpp"
@@ -30,7 +32,9 @@
 #include "../../../runtime/metal/MetalBackend.hpp"
 #include "../../../runtime/model/Qwen4Exp.hpp"
 #include "../../../runtime/model/Qwen4Steps.hpp"
+#include "../../../runtime/model/SparseRowStore.hpp"
 #include "../../../runtime/ops/BlockIndexer.hpp"
+#include "../../../runtime/ops/Embedding.hpp"
 #include "../../../runtime/ops/HyperConnection.hpp"
 #include "../../../runtime/ops/NgramEmbedding.hpp"
 #include "../../../runtime/ops/PagedAttention.hpp"
@@ -50,6 +54,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <bit>
 #include <cmath>
 #include <cstdlib>
@@ -57,8 +62,10 @@
 #include <cstring>
 #include <iostream>
 #include <limits>
+#include <memory>
 #include <numeric>
 #include <random>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -2223,7 +2230,7 @@ void pleHashPackedLanes(MetalBackend &backend) {
 // (PagedAttention::addBlockLists), each lane's after the lanes' before it
 // as Qwen4ExpTarget lays them out, whose bitmaps must reach the rows' last
 // block and whose lists and counts the scratch must hold, a 16-row lane's
-// two tiles' each; the native window's scratch refuses rows at the end of
+// four tile parts' each; the native window's scratch refuses rows at the end of
 // YaRN's, to both. Qwen4-35B-A3B's native window, the runtime's 1,048,576
 // tokens, which no YaRN stretches, takes the same rows.
 void qsaScratchCoversWindow(MetalBackend &backend) {
@@ -2271,7 +2278,7 @@ void qsaScratchCoversWindow(MetalBackend &backend) {
       for (uint32_t lane = 0, list = 0; lane < firsts.size(); ++lane) {
         blocks.push_back({lane * rows, rows});
         sequences.push_back({lane, rows, firsts[lane], list});
-        list += splash::kv::attentionTiles(rows);
+        list += splash::kv::attentionLists(rows);
       }
       CommandGraph graph;
       try {
@@ -2685,6 +2692,100 @@ void pleHashTreeRows(MetalBackend &backend) {
   check(ok && branchesDiffer, "PLE hash of a tree: each row's n-grams along its path");
 }
 
+// The PLE rows of prefill commands of a prompt from a table that streams
+// (#1255): preparing a command of two chunks on the engine's thread reads no
+// row and starts no read-ahead; a host step of the command stages each
+// chunk's rows before their gather, which gives the table's rows though the
+// chunks share their staging, and the last chunk's then starts the
+// read-ahead, whose rows the next command's stages find cached.
+void prefillStagesInItsCommand(MetalBackend &backend) {
+  constexpr uint32_t kRows = 64, kChunks = 2, kHeadRows = 256, kAhead = 4096;
+  // Rows read from memory, as from the table's file, counted.
+  class MemoryRows final : public model::RowReader {
+  public:
+    explicit MemoryRows(std::vector<uint16_t> values) : values_(std::move(values)) {}
+    model::WeightReads read(uint64_t offset, std::span<uint8_t> out) override {
+      reads.fetch_add(1);
+      std::memcpy(out.data(), reinterpret_cast<const uint8_t *>(values_.data()) + offset, out.size());
+      return model::WeightReads::Uncached;
+    }
+    void checkUnchanged() override {}
+    [[nodiscard]] uint64_t size() const override { return values_.size() * sizeof(uint16_t); }
+    std::atomic<uint64_t> reads{0};
+
+  private:
+    const std::vector<uint16_t> values_;
+  };
+  model::Qwen4ExpWeights weights;
+  const model::Qwen4ExpLayout &layout = weights.layout;
+  const uint32_t heads = layout.pleHeads(), width = layout.pleHeadDimension, tableRows = heads * kHeadRows;
+  weights.pleHash.multipliers = {1, 31, 961};
+  for (uint32_t head = 0; head < heads; ++head) {
+    weights.pleHash.headOffsets.push_back(head * kHeadRows);
+    weights.pleHash.headVocabularies.push_back(kHeadRows);
+  }
+  std::mt19937 rng(1255);
+  const std::vector<uint16_t> values = bf16s(randoms(rng, uint64_t{tableRows} * width, 1.0f));
+  auto reader = std::make_unique<MemoryRows>(values);
+  const MemoryRows &rows = *reader;
+  const uint32_t rowBytes = width * sizeof(uint16_t);
+  weights.streamedTable = std::make_shared<model::SparseRowStore>(
+      model::SparseRowTable{"ple", tableRows, rowBytes, 0}, std::move(reader),
+      model::SparseRowStoreOptions{model::SparseRowStore::cacheBytesFor(tableRows, rowBytes) +
+                                       model::SparseRowStore::workingBytes(rowBytes, kAhead, 0),
+                                   std::make_shared<model::SsdReaders>(2), kAhead});
+  const model::SparseRowStore &store = *weights.streamedTable;
+  const std::array<uint32_t, 1> captured{47};
+  model::Qwen4Steps steps(weights, model::QwenTargetGeometry(layout, captured), backend, kChunks);
+  const ops::EmbeddingWeights table(tableRows, width, ops::StoredRows(upload(backend, values), GGUF_FMT_BF16));
+  // Three commands' rows.
+  std::vector<uint32_t> prompt(3 * kChunks * kRows);
+  for (uint32_t &token : prompt) token = rng() % 1000;
+  const model::QwenTargetRequest request{prompt, [](uint64_t) { return std::array<uint32_t, 3>{}; }};
+  const uint32_t count = kRows * heads;
+  const uint64_t bytes = uint64_t{count} * width * 2;
+  const MetalBuffer expected = scratch(backend, kChunks * bytes), got = scratch(backend, kChunks * bytes);
+  // The command of the prompt's rows from `position`, the first's
+  // preparation checked; whether each chunk's gather gave the table's rows.
+  bool prepared = false;
+  const auto command = [&](uint32_t position) {
+    std::array<model::QwenTargetPrefillSequence, kChunks> sequences;
+    std::array<model::QwenTargetPrefillChunk, kChunks> chunks;
+    for (uint32_t index = 0; index < kChunks; ++index) {
+      const uint32_t first = position + index * kRows;
+      sequences[index] = {.rows = kRows,
+                          .tokens = std::span(prompt).subspan(first, kRows),
+                          .request = request,
+                          .chunk = {.committed_tokens = first}};
+      chunks[index] = {.sequences = {&sequences[index], 1}, .rows = kRows};
+      static_cast<void>(steps.preparePrefill(index, chunks[index]));
+    }
+    std::vector<uint32_t> ahead = steps.readAhead(chunks);
+    if (!position) prepared = !rows.reads.load() && !store.stats().prefetchRequestedRows;
+    CommandGraph graph;
+    for (uint32_t index = 0; index < kChunks; ++index) {
+      const model::Qwen4Scratch s = steps.prefillScratch(index);
+      ops::Embedding::add(graph, s.pleIndices, table, backend.view(expected, index * bytes, bytes), count);
+      steps.addPrefillStage(graph, s, count, index + 1 == kChunks ? std::move(ahead) : std::vector<uint32_t>{});
+      ops::Embedding::add(graph, s.pleSlots,
+                          ops::EmbeddingWeights(count, width, ops::StoredRows(s.pleStaging, GGUF_FMT_BF16)),
+                          backend.view(got, index * bytes, bytes), count);
+    }
+    static_cast<void>(backend.submitCommandAsync(graph.command()).wait());
+    return !std::memcmp(expected.contents(), got.contents(), kChunks * bytes);
+  };
+  check(command(0) && prepared,
+        "a prefill's streamed PLE rows: none read as its command is prepared, each chunk's staged in the command");
+  // However late the first command's read-ahead starts: host steps run in
+  // order on one thread, and a stage finishes the reads in flight.
+  const model::SparseRowStats::Use before = store.stats().uses[0];
+  const bool gathered = command(kChunks * kRows);
+  const model::SparseRowStats after = store.stats();
+  check(gathered && after.uses[0].stages == before.stages + kChunks &&
+            after.uses[0].readRows == before.readRows && after.prefetchReadRows,
+        "the next prefill's stages: the rows the command before it read ahead, cached");
+}
+
 using Extents = std::initializer_list<splash::test::BufferExtent>;
 using Buffers = std::vector<MetalBuffer>;
 
@@ -2972,6 +3073,7 @@ int main(int argc, const char *argv[]) {
         pleHashTest(backend);
         pleHashPackedLanes(backend);
         pleHashTreeRows(backend);
+        prefillStagesInItsCommand(backend);
         hyperExtentsTest(backend);
         pleExtentsTest(backend);
       }

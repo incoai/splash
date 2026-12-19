@@ -1083,6 +1083,15 @@ void testStartChecksTheReserveWithWhatItServes(const char *metallibPath) {
   // still see.
   require(checked < device.currentAllocatedSize + 2 * lane,
           "the start's last check of the host counted the lanes' state its warmups left idle");
+  // The start gave that state back by destruction after the audit's sample
+  // of Metal's count, the last before Ready, and the device count status
+  // reports left it at once: a sample now differs from it by less than a
+  // lane.
+  const metal::MetalBackend &backend = bootstrap->resources().backend();
+  const uint64_t reported = backend.memoryStats().deviceCurrentAllocatedBytes;
+  const uint64_t sampled = backend.refreshMemoryStats().deviceCurrentAllocatedBytes;
+  require(std::max(reported, sampled) - std::min(reported, sampled) < lane,
+          "the device count status reports kept the state the start gave back until the next sample");
   // The runtime answers its loop's status requests itself.
   require(bootstrap->nativeLoop().receive(protocol::peer::serialize(protocol::StatusRequestFrame{1})),
           "the loop refused a status request");
@@ -1844,6 +1853,23 @@ void testRelaunchKeepsTheSpilledContext(const char *metallibPath) {
   const StreamedStart explicitRelaunch = startStreamed(config, first.context);
   require(explicitRelaunch.tier && explicitRelaunch.context >= first.context,
           "a relaunch for --max-context served less than its first engine's context for want of SSD room");
+}
+
+// A start asked for less context than its plan holds (--max-context) serves
+// that, and a block-sparse target's startup line states it, bound by the
+// ask, beside the bounds of what the plan holds: #1201 read the line of a
+// plan's whole window as the flag ignored.
+void testTheStartLineStatesTheAskedContext(const char *metallibPath) {
+  const test::TemporaryDirectory root("splash-asked-context");
+  RuntimeResourcesConfig config = flashNextConfig(metallibPath, root.path());
+  config.cacheDisk = {.automatic = true};
+  config.diskVolume = reading(localVolume(500 * kGiB));
+  const StreamedStart automatic = startStreamed(config), asked = startStreamed(config, 131'072);
+  require(automatic.context > 131'072 && asked.context == 131'072 &&
+              asked.log.find("Long requests keep their KV on the SSD cache: 131072 tokens of context (bound: asked; "
+                             "window ") != std::string::npos,
+          "a start asked for 131072 of the " + std::to_string(automatic.context) +
+              " tokens its plan holds did not serve and state them: " + asked.log);
 }
 
 // An automatic expert store keeps every slot as its floor only where the run
@@ -2766,6 +2792,7 @@ int main(int argc, char **argv) {
       testAutomaticContextIgnoresTheVolume(argv[1]);
       testTheCacheMeasuresItsFilesFolder(argv[1]);
       testRelaunchKeepsTheSpilledContext(argv[1]);
+      testTheStartLineStatesTheAskedContext(argv[1]);
       testAStoreKeepsTheFloorOfTheRunsSpill(argv[1]);
       testAnExplicitRelaunchServesItsFirstContext(argv[1]);
       testTableShareHoldsAPromptsIds(argv[1]);

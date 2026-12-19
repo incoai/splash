@@ -631,9 +631,11 @@ private:
         promotions += cache_.snapshot().stateCache.promotions - before;
       }
     }
+    // Half the uses keep the state, as a start that went on from its head
+    // does; the others leave it an opportunistic checkpoint once they end.
     if (usedStates_ && lookup.state) {
       request.state = lookup.state->kvBlock();
-      request.use = cache_.useState(request.state);
+      request.use = cache_.useState(request.state, chance(50));
     }
     requests_.emplace(id, std::move(request));
   }

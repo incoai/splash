@@ -655,7 +655,10 @@ void checkDecodeArenaPages(const model::LoadedModel &loaded) {
 // arena, whose context reaches sharded block selection (past 128K tokens),
 // holds its selection scratch: 131,104 B a row, 8.4 MB at four lanes' 64 rows;
 // its decode and prefill arenas each hold its mix norms' dot parts and
-// counters (ops::HyperNormScratch), a page each.
+// counters (ops::HyperNormScratch), a page each. A prefill arena's draft
+// context tables lie over its target's transient layer workspace
+// (prefillContextTensor), which takes 48 MiB off Qwen3.8-27B's, 24 MiB off
+// Qwen3.6-35B-A3B's, 28 MiB off Flash-Next's and 26 MiB off Inkling-2-Mini's.
 void checkArenasHoldTheirLanes(const char *name, const model::LoadedModel &loaded, std::array<uint64_t, 2> decode,
                                std::array<uint64_t, 3> prefill) {
   const model::StreamedParts parts = model::StreamedParts::loaded(loaded);
@@ -831,8 +834,9 @@ void checkIndexTables() {
 // A runtime whose K/V spills (one given the readers of spilled K/V,
 // model::RuntimeContext) runs its prefill commands as groups, which read an
 // attention layer's spilled history once each, and its decode arena holds
-// where its verify's listed blocks are: a lane's list, a verify block's 16
-// rows of 512 blocks and the block of each row's tail. The K/V of a target
+// where its verify's listed blocks are: a verify block's 16 rows make 4 lists
+// of parts, each of its 4 rows' 512 blocks and the 5 blocks its rows' tails
+// can span. The K/V of a target
 // without a block index cannot spill.
 void checkSpilledKvGeometry() {
   const auto flash = loadedModel<model::Qwen4ExpWeights>();
@@ -843,7 +847,7 @@ void checkSpilledKvGeometry() {
               spilled.prefillChunks == model::kPrefillGroupChunks && spilled.spilledKv == test::sparseKvShape(),
           "a runtime's prefill groups do not follow whether its K/V spills");
   require(!decodeBytes(resident, model::DecodeTensor::Locations) &&
-              decodeBytes(spilled, model::DecodeTensor::Locations) == uint64_t{16} * (512 + 1) * sizeof(uint32_t),
+              decodeBytes(spilled, model::DecodeTensor::Locations) == uint64_t{4} * (4 * 512 + 5) * sizeof(uint32_t),
           "a runtime's decode arena does not hold its spilled blocks' locations exactly when its K/V spills");
   for (const model::LoadedModel &loaded :
        {loadedModel<model::Qwen3_8Weights>(), loadedModel<model::Qwen3_6MoeWeights>()})
@@ -1072,7 +1076,13 @@ void checkNarrowDraftArenas(const char *name, const decltype(Weights::layout) &l
 // carried tensor stays disjoint from every other tensor, every pair within one
 // phase stays disjoint, every tensor is page-aligned and fits within the
 // arena's bytes, and any model with two non-empty transient phases uses less
-// memory than placing all tensors end to end.
+// memory than placing all tensors end to end. A prefill arena places the
+// draft's context tables (prefillContextTensor) from the end of the carried
+// tensors and its other tensors past the target's, all page-aligned and
+// disjoint, and saves what of the tables the transient workspace holds: on
+// each target's prompt commands and, for a MoE target whose experts stream,
+// on its prefill group; the targets include Qwen4-35B-A3B's layout with its
+// draft.
 void checkTargetArenaTransientAliasing(const char *name, const model::LoadedModel &loaded) {
   DeviceCapabilities device;
   device.appleGpuFamily = 10;
@@ -1112,6 +1122,29 @@ void checkTargetArenaTransientAliasing(const char *name, const model::LoadedMode
   };
   const model::StreamedParts loadedParts = model::StreamedParts::loaded(loaded);
   const auto four = model::RuntimeGeometry::from(loaded, kv::Format::Int8, ops::GdnStateFormat::Float32, loadedParts);
+  const auto checkContext = [&](const model::RuntimeGeometry &geometry) {
+    const model::PrefillArenaLayout layout = model::prefillArenaLayout(geometry, plans);
+    const model::TargetArenaLayout &target = layout.target;
+    uint64_t contextBytes = 0, unshared = target.bytes;
+    for (uint32_t i = 0; i < model::prefillTensorCount; ++i) {
+      const uint64_t size = alignUp(layout.sizes[i]);
+      if (!size) continue;
+      const bool context = model::prefillContextTensor(static_cast<model::PrefillTensor>(i));
+      const uint64_t start = layout.offsets[i], end = start + size;
+      unshared += size;
+      if (context) contextBytes += size;
+      require(start % kHostPageBytes == 0 && end <= layout.bytes &&
+                  start >= (context ? target.carriedBytes : target.bytes),
+              std::string(name) + ": prefill tensor outside its phase");
+      for (uint32_t j = 0; j < i; ++j)
+        if (layout.sizes[j])
+          require(end <= layout.offsets[j] || layout.offsets[j] + alignUp(layout.sizes[j]) <= start,
+                  std::string(name) + ": prefill tensors overlap");
+    }
+    require(layout.bytes + std::min(contextBytes, target.bytes - target.carriedBytes) == unshared,
+            std::string(name) + ": the draft's context tables did not share the target's transient workspace");
+  };
+  checkContext(four);
   checkShape(four, model::prefillTargetRows(four, plans), "prefill");
   checkShape(four, model::decodeTargetRows(four, plans), "decode-4L");
   const auto eight =
@@ -1122,6 +1155,7 @@ void checkTargetArenaTransientAliasing(const char *name, const model::LoadedMode
     streamed.experts = true;
     const auto grouped =
         model::RuntimeGeometry::from(loaded, kv::Format::Int8, ops::GdnStateFormat::Float32, streamed);
+    checkContext(grouped);
     checkShape(grouped, model::prefillTargetRows(grouped, plans), "prefill-group");
   }
 }
@@ -1182,13 +1216,13 @@ int main() {
     // Decode arenas: a layer's transient tensors share one region by phase (TargetArena), and the draft
     // selector's partial ids and values are sized for its most shards (32), two buffers of four lanes' 28 positions.
     checkArenasHoldTheirLanes("Qwen3.8-27B", loadedModel<model::Qwen3_8Weights>(), {443'416'576, 424'689'664},
-                              {517'390'336, 498'663'424, 498'663'424});
+                              {467'058'688, 448'331'776, 448'331'776});
     checkArenasHoldTheirLanes("Qwen3.6-35B-A3B", loadedModel<model::Qwen3_6MoeWeights>(), {270'221'312, 263'602'176},
-                              {320'421'888, 307'544'064, 307'380'224});
+                              {295'256'064, 282'378'240, 282'214'400});
     checkArenasHoldTheirLanes("Qwen3.8-Flash-Next", loadedModel<model::Qwen4ExpWeights>(),
-                              {405'078'016, 397'148'160}, {815'497'216, 799'113'216, 799'113'216});
+                              {405'078'016, 397'148'160}, {786'153'472, 769'769'472, 769'769'472});
     checkArenasHoldTheirLanes("Inkling-2-Mini", loadedModel<model::Inkling2LoopWeights>(),
-                              {183'189'504, 179'863'552}, {598'278'144, 590'446'592, 590'233'600});
+                              {183'189'504, 179'863'552}, {571'015'168, 563'183'616, 562'970'624});
     checkShardedSelectionScratch();
     checkTargetArenaTransientAliasing("Qwen3.8-27B", loadedModel<model::Qwen3_8Weights>());
     checkTargetArenaTransientAliasing("Qwen3.6-35B-A3B", loadedModel<model::Qwen3_6MoeWeights>());
@@ -1196,6 +1230,9 @@ int main() {
                                       loadedModel<model::Qwen3_6MoeWeights>(model::kQwen3_5_122BLayout,
                                                                             test::qwen3_5_122BDraft()));
     checkTargetArenaTransientAliasing("Qwen3.8-Flash-Next", loadedModel<model::Qwen4ExpWeights>());
+    checkTargetArenaTransientAliasing("Qwen4-35B-A3B",
+                                      loadedModel<model::Qwen4ExpWeights>(model::kQwen4_35BLayout,
+                                                                         test::qwen4_35bDraft()));
     checkTargetArenaTransientAliasing("Flint", loadedModel<model::FlintWeights>());
     checkTargetArenaTransientAliasing("Inkling-2-Mini", loadedModel<model::Inkling2LoopWeights>());
     checkDecodeArenaPages(loadedModel<model::Qwen3_8Weights>());

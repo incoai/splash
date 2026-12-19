@@ -4,7 +4,7 @@ A comparison runs four rounds on one idle machine: R1 baseline, R2 candidate,
 R3 candidate, R4 baseline. Each round contributes the median of its samples of
 a metric where lower is better, such as GPU milliseconds. With b = (R1+R4)/2
 and c = (R2+R3)/2, the run's own spread is noise = max(|R1-R4|/b, |R2-R3|/c)
-and the candidate's regression is c/b - 1 (positive: slower).
+and the candidate's regression is (c - b)/b (positive: slower).
 
 A regression passes up to max(2%, 2 x noise): the M3's measured ABBA spread was
 at most 1.4%, so the floor passes real noise and still catches a 3% regression,
@@ -45,7 +45,7 @@ def compare(r1: float, r2: float, r3: float, r4: float) -> dict:
     baseline = (r1 + r4) / 2
     candidate = (r2 + r3) / 2
     noise = max(abs(r1 - r4) / baseline, abs(r2 - r3) / candidate)
-    regression = candidate / baseline - 1
+    regression = (candidate - baseline) / baseline
     bound = max(REGRESSION_FLOOR, 2 * noise)
     if noise > NOISE_LIMIT:
         verdict = INCONCLUSIVE

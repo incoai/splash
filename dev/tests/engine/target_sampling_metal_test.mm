@@ -97,6 +97,7 @@ using splash::test::referencePenalty;
 using splash::test::rejects;
 using splash::test::rowsEnd;
 using splash::test::require;
+using splash::test::unselectableLogit;
 
 // As many stop tokens as the kernels compare, two in the first shard of the
 // vocabulary and two in the last, so a lane that excludes them skips them in
@@ -291,20 +292,22 @@ void fillRow(float *row, uint32_t vocabulary, Random &random) {
 struct Admission final {
   const uint32_t *mask = nullptr;
   bool excludesStop = false;
+  StopTokens stops = kStopTokens;
 
   [[nodiscard]] bool operator()(uint32_t token) const {
     if (mask && !(mask[token / 32] & (1U << (token % 32))))
       return false;
-    return !excludesStop || !kStopTokens.contains(token);
+    return !excludesStop || !stops.contains(token);
   }
 };
 
-// The row's best count admitted tokens: value descending, id ascending.
+// The row's best count admitted tokens with a selectable logit: value
+// descending, id ascending.
 std::vector<uint32_t> referenceBest(const float *row, uint32_t vocabulary,
                                     uint32_t count, Admission admits = {}) {
   std::vector<uint32_t> order;
   for (uint32_t token = 0; token < vocabulary; ++token)
-    if (admits(token))
+    if (admits(token) && !unselectableLogit(row[token]))
       order.push_back(token);
   const auto beats = [&](uint32_t a, uint32_t b) {
     return row[a] > row[b] || (row[a] == row[b] && a < b);
@@ -315,9 +318,12 @@ std::vector<uint32_t> referenceBest(const float *row, uint32_t vocabulary,
   return order;
 }
 
+// The row's best admitted token, or SPLASH_NO_TOKEN when no admitted logit is
+// selectable.
 uint32_t referenceArgmax(const float *row, uint32_t vocabulary,
                          Admission admits = {}) {
-  return referenceBest(row, vocabulary, 1, admits).front();
+  const std::vector<uint32_t> best = referenceBest(row, vocabulary, 1, admits);
+  return best.empty() ? SPLASH_NO_TOKEN : best.front();
 }
 
 // How close a top_p cut may lie to a token's preceding mass, relative to the
@@ -2572,6 +2578,75 @@ void nonFiniteRowsSelectTheSentinel(MetalBackend &backend) {
   }
 }
 
+// Greedy rows over the layouts of argmax_shard's slices: vocabularies of 1 to
+// 17 tokens, of 63 to 68 around sixteen slices of 4 tokens, and of 1003, with
+// rows starting at every 16-byte offset. A row's maximum, from -FLT_MAX to
+// +inf, sits on a random token and on the last token of one slice and the
+// first of the next; the rest of the row holds NaN, -inf and logits below
+// it, and -0 ties a maximum of +0. A maximum of -inf leaves a row nothing to
+// select, as random masks and stop tokens on slice edges may.
+void argmaxSlices(MetalBackend &backend) {
+  // NaN, and then logits in ascending order.
+  constexpr std::array<float, 8> kAscending{
+      std::numeric_limits<float>::quiet_NaN(), -INFINITY, -kFloatMax, -1.5F,
+      -0.0F, 0.0F, 1.0F, INFINITY};
+  constexpr uint32_t kShards = SPLASH_TARGET_SAMPLING_SHARDS;
+  const std::array<SamplingPolicy, 4> policies{
+      SamplingPolicy{1, 0.0F, 1.0F, false, false}, SamplingPolicy{1, 0.0F, 1.0F, true, false},
+      SamplingPolicy{1, 0.0F, 1.0F, false, true}, SamplingPolicy{1, 0.0F, 1.0F, true, true}};
+  std::vector<uint32_t> vocabularies(17);
+  std::iota(vocabularies.begin(), vocabularies.end(), 1U);
+  vocabularies.insert(vocabularies.end(), {63U, 64U, 65U, 66U, 67U, 68U, 1003U});
+  for (const uint32_t vocabulary : vocabularies) {
+    Random random(0x736c696365 + vocabulary);
+    Sampling sampling(vocabulary);
+    const Batch batch = makeBatch(backend, vocabulary, policies.size());
+    const uint32_t slice = ((vocabulary + kShards - 1) / kShards + 3) & ~3U;
+    const StopTokens stops{random.next() % vocabulary, (slice - 1) % vocabulary,
+                           slice % vocabulary, vocabulary - 1};
+    for (uint32_t row = 0; row < batch.rows; ++row) {
+      const uint32_t top = 1 + row % (kAscending.size() - 1);
+      const uint32_t edge = (1 + row % (kShards - 1)) * slice;
+      float *logits = batch.row(row);
+      for (uint32_t token = 0; token < vocabulary; ++token)
+        logits[token] = kAscending[random.next() % top];
+      for (const uint32_t token :
+           {random.next() % vocabulary, (edge - 1) % vocabulary, edge % vocabulary})
+        logits[token] = kAscending[top];
+    }
+    for (uint32_t word = 0; word < policies.size() * kMaskRows * batch.maskWords(); ++word)
+      batch.masks()[word] = random.next();
+    const auto check = [&](uint32_t row, uint32_t lane, uint32_t maskRow, const std::string &label) {
+      const Admission admits{
+          policies[lane].constrained
+              ? batch.masks() + (uint64_t{lane} * kMaskRows + maskRow) * batch.maskWords()
+              : nullptr,
+          policies[lane].excludesStopTokens, stops};
+      require(batch.outputTokens()[row] == referenceArgmax(batch.row(row), vocabulary, admits),
+              label + " row " + std::to_string(row) + " of vocabulary " +
+                  std::to_string(vocabulary) + " lost its argmax");
+    };
+
+    batch.poison();
+    CommandGraph verify;
+    sampling.addVerify(verify, policies, batch.buffers, layOut(batch.buffers, blocks(policies.size())),
+                       stops, {});
+    static_cast<void>(backend.submitCommandAsync(verify.dispatches()).wait());
+    for (uint32_t row = 0; row < batch.rows; ++row)
+      check(row, row / kRows, row % kRows + 1, "verify");
+    // The first token after a prompt from each row, with mask row 0.
+    for (uint32_t offset = 0; offset < kRows; ++offset) {
+      const std::vector<uint32_t> rows = initialRows(policies.size(), offset);
+      batch.poison();
+      CommandGraph initial;
+      sampling.addInitial(initial, policies, batch.buffers, rows, stops, {});
+      static_cast<void>(backend.submitCommandAsync(initial.dispatches()).wait());
+      for (uint32_t lane = 0; lane < policies.size(); ++lane)
+        check(rows[lane], lane, 0, "initial");
+    }
+  }
+}
+
 // A verify block as a tree: each row's penalties count the draft tokens of its
 // path, its ancestors' but its anchor's, and not those of the rows before it on
 // other branches; a thinking cutoff gives each row of its depth on its end
@@ -3762,6 +3837,8 @@ int main(int argc, char **argv) {
     }
     stage = "non-finite rows";
     nonFiniteRowsSelectTheSentinel(backend);
+    stage = "argmax slices";
+    argmaxSlices(backend);
     stage = "ties";
     ties(backend);
     stage = "min_p cuts";

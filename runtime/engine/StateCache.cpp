@@ -119,16 +119,17 @@ bool StateCache::reuseStoredState(uint64_t kvBlock, bool checkpoint) {
   return true;
 }
 
-StateUse StateCache::useState(uint64_t kvBlock) {
+StateUse StateCache::useState(uint64_t kvBlock, bool keep) {
   if (!kv_.contains(kvBlock)) {
     throw std::invalid_argument("composite state KV block is unknown");
   }
-  uint32_t &uses = uses_[kvBlock];
-  if (uses == std::numeric_limits<uint32_t>::max())
+  Uses &uses = uses_[kvBlock];
+  if (uses.count == std::numeric_limits<uint32_t>::max())
     throw std::overflow_error("composite state use count overflowed");
+  uses.keep = uses.keep || keep;
   // Recency is set when the last use ends (unuse): until then the class
   // alone keeps the state.
-  if (!uses++) {
+  if (!uses.count++) {
     if (auto found = entries_.find(kvBlock); found != entries_.end()) {
       kv_.countStateInUse(kvBlock, true);
       makeOrdinary(kvBlock, found->second);
@@ -142,14 +143,25 @@ void StateCache::unuse(uint64_t kvBlock) noexcept {
   const auto found = uses_.find(kvBlock);
   if (found == uses_.end())
     std::terminate();
-  if (--found->second)
+  if (--found->second.count)
     return;
+  const bool keep = found->second.keep;
   uses_.erase(found);
   // The block may have left after its state; a state never outlives it.
   if (auto entry = entries_.find(kvBlock); entry != entries_.end()) {
     kv_.countStateInUse(kvBlock, false);
-    // The conversation resumes here next: the point becomes the newest of
-    // its class, newer than the finished KV tail endRequest released.
+    // A state in use is ordinary (useState, publicationEntry). One no use
+    // kept rests an opportunistic checkpoint, its disk copy labelled ordinary
+    // until relabel(): labelling can throw, and a crash meanwhile leaves the
+    // next process a state it keeps rather than one it retires.
+    if (!keep) {
+      ++checkpointEntries_;
+      checkpointBytes_ += entry->second.ram ? entry->second.ram->bytes() : 0;
+      entry->second.checkpoint = true;
+      entry->second.reply = Reply::Opportunistic;
+    }
+    // The point becomes the newest of its class, newer than the finished KV
+    // tail endRequest released: the conversation resumes here next.
     if (!entry->second.pins)
       entry->second.lastUsed = recency_.next();
     reindex(kvBlock, entry->second);

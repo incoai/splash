@@ -1960,26 +1960,44 @@ kernel void draft_verify_rows(device const uint *tree_tokens [[buffer(0)]],
 
 // One shard of a greedy row: its admitted token with the largest selectable
 // logit, the lowest id among ties, per thread in token order and then over
-// the group. A row with no selectable logit keeps the sentinel id.
+// the group. A row with no selectable logit keeps the sentinel id. Each shard
+// scans its own slice, a whole number of float4s long, with float4 loads from
+// the slice's first 16-byte boundary; the tokens before that boundary and
+// after the last whole float4 are taken one per thread.
 inline void argmax_shard(TargetRow row, uint shard, device float &partial_value,
                          device uint &partial_index,
                          threadgroup float *group_values,
                          threadgroup uint *group_indices, uint thread_index) {
   constexpr uint Shards = SPLASH_TARGET_SAMPLING_SHARDS;
+  const uint slice = ((row.vocabulary + Shards - 1) / Shards + 3) & ~3u;
+  const uint begin = min(shard * slice, row.vocabulary);
+  const uint end = min(begin + slice, row.vocabulary);
+  const ulong address = reinterpret_cast<ulong>(row.logits + begin);
+  const uint head = min(uint(-address & 15) / 4, end - begin);
+  const uint first = begin + head;
+  const uint quads = (end - first) / 4;
+  const uint tail = first + quads * 4;
   float best = -INFINITY;
   uint best_index = 0xffffffffu;
-  for (uint token = shard * 256 + thread_index; token < row.vocabulary;
-       token += Shards * 256) {
-    if (!row.admits(token))
-      continue;
-    float value = row.logits[token];
-    if (unselectable_logit(value))
-      continue;
+  const auto consider = [&](uint token, float value) {
+    if (unselectable_logit(value) || !row.admits(token))
+      return;
     if (value > best || (value == best && token < best_index)) {
       best = value;
       best_index = token;
     }
+  };
+  if (thread_index < head)
+    consider(begin + thread_index, row.logits[begin + thread_index]);
+  device const float4 *body =
+      reinterpret_cast<device const float4 *>(row.logits + first);
+  for (uint q = thread_index; q < quads; q += 256) {
+    const float4 values = body[q];
+    for (uint k = 0; k < 4; ++k)
+      consider(first + 4 * q + k, values[k]);
   }
+  if (thread_index < end - tail)
+    consider(tail + thread_index, row.logits[tail + thread_index]);
   uint lane = thread_index & 31;
   uint simd_group = thread_index >> 5;
   float simd_best = simd_max(best);

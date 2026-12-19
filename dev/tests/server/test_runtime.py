@@ -395,9 +395,9 @@ class RuntimeTests(unittest.TestCase):
                 runtime.submit(request(500))
             serialize.assert_not_called()
 
-        expected = {item.frame.prompt_tokens: item for item in requests}
+        expected = {tuple(item.frame.prompt_tokens): item for item in requests}
         for frame, raw in process.stdin.records_of(wire.RequestFrame):
-            source = expected[frame.prompt_tokens]
+            source = expected[tuple(frame.prompt_tokens)]
             self.assertEqual(frame.priority, source.frame.priority)
             self.assertEqual(
                 raw[wire.FRAME_HEADER_BYTES + 8], int(source.frame.priority)
@@ -3132,7 +3132,7 @@ class RuntimeTests(unittest.TestCase):
             self.assertTrue(long.result(0.5))
         call = runtime.submit(request(2))
         frames = process.stdin.messages(wire.RequestFrame)
-        self.assertEqual([frame.prompt_tokens for frame in frames], [(2, 3)])
+        self.assertEqual([tuple(frame.prompt_tokens) for frame in frames], [(2, 3)])
         send_success(process, call)
         call.result(0.5)
         self.assertEqual(runtime.pending_count, 0)
@@ -3285,7 +3285,7 @@ class RuntimeTests(unittest.TestCase):
         self.assertGreater(attempts, 3)
         (frame,) = stdin.messages(wire.RequestFrame)
         self.assertEqual(frame.request_id, call.request_id)
-        self.assertEqual(frame.prompt_tokens, (1, 2))
+        self.assertEqual(frame.prompt_tokens, array("I", (1, 2)))
 
     def test_partial_os_pipe_write_fails_generation_and_releases_all_calls(self):
         process = FakeProcess(1000)

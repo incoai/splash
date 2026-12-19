@@ -37,31 +37,33 @@ static_assert(SPLASH_ATTENTION_TILE_ROWS == 8, "a tile's parts divide its eight 
 // ops::AttentionBlocks): a query row attends only to the blocks of
 // SPLASH_ATTENTION_BLOCK_TOKENS tokens its block mask names, within its causal
 // history; the mask is per row a bitmap over the history's blocks, block b at
-// bit b % 32 of word b / 32. A tile's rows' masks become its block list: in
-// ascending order each block of the tile's history that some row attends, as
-// block << SPLASH_ATTENTION_BLOCK_ROW_BITS | a bit per row of the tile that
+// bit b % 32 of word b / 32. A sparse split runs each tile in
+// SPLASH_SPARSE_PARTS parts, a threadgroup each over its own
+// SPLASH_ATTENTION_LIST_ROWS rows' block list: in ascending order each block
+// of the part's history that some row of it attends, as
+// block << SPLASH_ATTENTION_BLOCK_ROW_BITS | a bit per row of the part that
 // attends it, in lists of block_stride entries with their counts apart. A
-// sequence's sparse tile t reads list block_list + t; without a stride a tile
-// attends to every block of its history.
+// sequence's tile t's part p reads list block_list + t * SPLASH_SPARSE_PARTS
+// + p; without a stride a tile attends to every block of its history. A list
+// of a whole tile's rows held, on prompt text, 2.4-2.9x the blocks of one
+// row's, most of what its tile computed masked away (Qwen3.8-Flash-Next's
+// sparse prefill split ran 41-44% faster on lists of half a tile's rows, an
+// 80-core M3 Ultra at 32K-128K tokens); each part's rows' sums are those of
+// their tile, and the smaller threadgroup memory and accumulator keep more
+// parts resident.
 #define SPLASH_ATTENTION_BLOCK_TOKENS 4u
+#define SPLASH_SPARSE_PARTS 2u
+#define SPLASH_ATTENTION_LIST_ROWS (SPLASH_ATTENTION_TILE_ROWS / SPLASH_SPARSE_PARTS)
+static_assert(SPLASH_ATTENTION_TILE_ROWS % SPLASH_SPARSE_PARTS == 0, "a sparse tile's parts are whole rows");
 #define SPLASH_ATTENTION_BLOCK_ROW_BITS SPLASH_ATTENTION_TILE_ROWS
 // A sparse split takes at least SPLASH_SPARSE_SPLIT_BLOCKS entries of its
-// tile's list, and a list spreads over at least SPLASH_SPARSE_MINIMUM_SPLITS
+// part's list, and a list spreads over at least SPLASH_SPARSE_MINIMUM_SPLITS
 // splits while it gives each a partition unit, so that a lane's split count
 // follows its own list, not its history, up to the splits its dispatch
 // takes (ops::PagedAttention::plan).
 #define SPLASH_SPARSE_PARTITION_BLOCKS 8u
 #define SPLASH_SPARSE_SPLIT_BLOCKS 48u
 #define SPLASH_SPARSE_MINIMUM_SPLITS 32u
-// A verify step's sparse split (the _halves kernels) runs its tile in
-// SPLASH_SPARSE_VERIFY_PARTS parts, a threadgroup each of its rows' share
-// over the split's same entries, which writes its rows of the split's
-// partial slot: each row's sums are those of the whole tile, and the smaller
-// threadgroup memory and accumulator keep more of them resident (verify
-// steps ran 6-17% faster on 12-, 16- and 32-core GPUs at their splits, a
-// prompt chunk's tiles 6-15% slower on a 16-core M5 Pro, which keep one).
-#define SPLASH_SPARSE_VERIFY_PARTS 2u
-static_assert(SPLASH_ATTENTION_TILE_ROWS % SPLASH_SPARSE_VERIFY_PARTS == 0, "a sparse tile's parts are whole rows");
 
 static_assert(SPLASH_MAXIMUM_PHYSICAL_KV_TOKENS / SPLASH_ATTENTION_BLOCK_TOKENS <
                   1u << (32 - SPLASH_ATTENTION_BLOCK_ROW_BITS),
@@ -90,13 +92,15 @@ static_assert(SPLASH_TARGET_KV_BLOCK_TOKENS / SPLASH_ATTENTION_BLOCK_TOKENS ==
 // that its sequence runs nothing, as the host checks a layout it writes.
 
 // The block lists of up to SPLASH_MAXIMUM_BATCH_WIDTH sequences of a
-// command's `rows` rows, in tiles of `tile_rows` rows: sequence s's rows,
-// entry `sequence` of the command's layout, at most row_bound of them, whose
-// block masks are the masks' rows of its packed rows, `mask_words` words
-// each, the first at position `first_position`, its last tile holding the
-// rest; its tile t's entries go to list `list` + t, `stride` entries each,
-// and a tile of its bound past its rows lists nothing. A threadgroup of
-// SPLASH_ATTENTION_BLOCK_LIST_THREADS threads lists one tile.
+// command's `rows` rows, a list per SPLASH_ATTENTION_LIST_ROWS rows (a
+// tile's part): sequence s's rows, entry `sequence` of the command's layout,
+// at most row_bound of them, whose block masks are the masks' rows of its
+// packed rows, `mask_words` words each, the first at position
+// `first_position`, its last list holding the rest; the entries of its list
+// i, its rows from i * SPLASH_ATTENTION_LIST_ROWS, go to list `list` + i,
+// `stride` entries each, and every list of its bound's tiles past its rows
+// lists nothing. A threadgroup of SPLASH_ATTENTION_BLOCK_LIST_THREADS
+// threads makes one list.
 #define SPLASH_ATTENTION_BLOCK_LIST_THREADS 256u
 struct SplashAttentionBlockListSequence {
   uint32_t sequence;
@@ -106,7 +110,6 @@ struct SplashAttentionBlockListSequence {
 };
 
 struct SplashAttentionBlockListParams {
-  uint32_t tile_rows;
   uint32_t mask_words;
   uint32_t stride;
   uint32_t sequences;
@@ -114,7 +117,7 @@ struct SplashAttentionBlockListParams {
   SplashAttentionBlockListSequence sequence[SPLASH_MAXIMUM_BATCH_WIDTH];
 };
 
-static_assert(sizeof(SplashAttentionBlockListParams) == 20 + 16 * SPLASH_MAXIMUM_BATCH_WIDTH,
+static_assert(sizeof(SplashAttentionBlockListParams) == 16 + 16 * SPLASH_MAXIMUM_BATCH_WIDTH,
               "Block list parameters are the same size on both sides");
 
 // One sequence of an attention layer's dispatches (ops::PagedAttention): at
@@ -130,10 +133,11 @@ static_assert(sizeof(SplashAttentionBlockListParams) == 20 + 16 * SPLASH_MAXIMUM
 // a tile past its rows writes nothing; each splits its pages into
 // split_count balanced runs, whose partials take the slots from first_slot
 // (in a tile's parts) on, and a sparse one, tile t of the sequence, attends
-// through list block_list + t of block_stride entries. Split and reduce use
-// the same count and partition rule. The bound sizes everything the host
-// lays out for a sequence (its staging, page table, tiles, partial slots and
-// lists), so that rows the device chooses within it need nothing else.
+// through the lists from block_list + t * SPLASH_SPARSE_PARTS on, a part's
+// each, of block_stride entries. Split and reduce use the same count and
+// partition rule. The bound sizes everything the host lays out for a
+// sequence (its staging, page table, tiles, partial slots and lists), so
+// that rows the device chooses within it need nothing else.
 struct SplashAttentionSequence {
   uint32_t committed_tokens;
   uint32_t row_bound;

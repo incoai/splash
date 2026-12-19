@@ -164,20 +164,19 @@ inline void splash_sparse_gather(
 
 // One softmax lane of a step: eight consecutive tokens (two blocks) of one
 // fused row, whose key-scaled scores become value-scaled bf16 probabilities
-// as in splash_attention_page_softmax. A token counts when the row's
-// bit of its block's entry (its row of the tile, first_row past the part's
-// first) is set and it is not past the row's causal end,
-// nor, for a tree's row (SplashAttentionTree), a row of its block off its
-// path or, through a list, one its row mask (`attended`, the indexer's of
-// the tile's rows) leaves out; rows past the tile's active ones mirror the
-// last active row.
+// as in splash_attention_page_softmax. A token counts when the row's bit of
+// its block's entry (its row of the part) is set and it is not past the row's
+// causal end, nor, for a tree's row (SplashAttentionTree), a row of its block
+// off its path or, through a list, one its row mask (`attended`, the
+// indexer's of the part's rows) leaves out; rows past the part's active ones
+// mirror the last active row.
 template <uint QueryHeadsPerKVHead, uint Tokens, uint HeadDim, bool Quantized>
 inline void splash_sparse_softmax_lane(
     threadgroup const float *scores, threadgroup bfloat *probabilities,
     threadgroup float *row_max, threadgroup float *row_sum,
     threadgroup float *previous_scale, threadgroup atomic_uint *rescale,
     threadgroup const float *key_scales, threadgroup const float *value_scales,
-    threadgroup const uint *entries, uint first_position, uint first_row, uint active_rows,
+    threadgroup const uint *entries, uint first_position, uint active_rows,
     SplashAttentionTree tree, device const uint *attended, uint lane_index) {
   constexpr uint TokensPerLane = 8;
   constexpr uint LanesPerRow = Tokens / TokensPerLane;
@@ -196,7 +195,7 @@ inline void splash_sparse_softmax_lane(
 #pragma unroll
   for (uint slot = 0; slot < 2; ++slot) {
     const uint entry = entries[column / SplashSparseBlockTokens + slot];
-    if (entry == SplashSparseNoEntry || !((entry >> (first_row + row)) & 1u))
+    if (entry == SplashSparseNoEntry || !((entry >> row) & 1u))
       continue;
     const uint first = (entry >> SPLASH_ATTENTION_BLOCK_ROW_BITS) * SplashSparseBlockTokens;
 #pragma unroll
@@ -251,15 +250,14 @@ inline void splash_sparse_softmax_lane(
   }
 }
 
-// One part of a tile over its split's run of the tile's block list (`list`,
+// One part of a tile over its split's run of the part's block list (`list`,
 // `count` entries), or with a null list over its history's blocks, writing
 // its rows of the split's partials and statistics as the page loop does: the
 // part's RowsPerTile rows, first_row of the tile's SPLASH_ATTENTION_TILE_ROWS
-// on, whose bits of the entries they read, at first_position on, a tree's
-// (`tree`) each masked to its path's rows of its block and,
-// through a list, to those of them its row mask holds (`attended`, a word
-// per row of the tile, null without a list); queries are its fused rows
-// [row][query head][dimension] of one KV head.
+// on, its list's rows, at first_position on, a tree's (`tree`) each masked to
+// its path's rows of its block and, through a list, to those of them its row
+// mask holds (`attended`, a word per row of the part, null without a list);
+// queries are its fused rows [row][query head][dimension] of one KV head.
 // A Located tile reads an entry's block where the list's `locations`
 // (metal/abi/PagedAttention.h) name, a place in a page of location_pages,
 // unless the location is SPLASH_ATTENTION_PAGED, and keeps each step block's
@@ -287,10 +285,11 @@ inline void splash_sparse_attention_tile(
   constexpr ushort D = HeadDim;
   constexpr bool Quantized = SplashKvFormat<CacheElement>::TokenScales;
   using Staged = typename SplashKvFormat<CacheElement>::Staged;
-  // A slot holds the whole tile's fused rows, an entry a bit per tile row.
+  // A slot holds the whole tile's fused rows, an entry a bit per row of the
+  // part.
   constexpr uint SlotM = SPLASH_ATTENTION_TILE_ROWS * QueryHeadsPerKVHead;
-  constexpr uint AllRows = (1u << SPLASH_ATTENTION_TILE_ROWS) - 1u;
-  static_assert(SPLASH_ATTENTION_TILE_ROWS <= SPLASH_ATTENTION_BLOCK_ROW_BITS, "an entry has a bit per row");
+  constexpr uint AllRows = (1u << RowsPerTile) - 1u;
+  static_assert(RowsPerTile <= SPLASH_ATTENTION_BLOCK_ROW_BITS, "an entry has a bit per row");
   const uint per_split = splash_sparse_split_entries(count, splits);
   const uint begin = split * per_split;
   if (begin >= count)
@@ -398,7 +397,7 @@ inline void splash_sparse_attention_tile(
       splash_sparse_softmax_lane<QueryHeadsPerKVHead, N, HeadDim, Quantized>(
           scratch.scores, scratch.probabilities, scratch.row_max, scratch.row_sum,
           scratch.previous_scale, &scratch.rescale, scratch.key_scales,
-          scratch.value_scales, scratch.entries, first_position, first_row, active_rows, tree, attended, lane);
+          scratch.value_scales, scratch.entries, first_position, active_rows, tree, attended, lane);
     threadgroup_barrier(mem_flags::mem_threadgroup);
     const bool has_next = step + Blocks < end;
     if (has_next)

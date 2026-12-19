@@ -29,8 +29,10 @@
 // by their shares above their floors, which take more than one chunk each; a
 // load whose host steps do not run after a shrink repacks nothing; a size of
 // one block is its floor chunk alone, refused when the largest buffer does not
-// hold it; and a size that would take more chunks than the expert kernels'
-// address table holds is refused.
+// hold it; a size that would take more chunks than the expert kernels'
+// address table holds is refused; and a round that needs the places of
+// experts it does not route that a read-ahead still reads ends those reads
+// and takes them.
 #include "MoeStep.hpp"
 #include "MoeFixture.hpp"
 #include "TestAdmission.hpp"
@@ -55,6 +57,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -67,20 +70,32 @@
 #include <memory>
 #include <set>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
 #include <dlfcn.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 // The bytes read with pread while gCountReads is set, the test's own reads
 // and the store's: the engine's library, linked in, reads its sources with
-// pread, which this definition takes before the system's.
+// pread, which this definition takes before the system's. While gHoldFile
+// is a file's inode, its reads from offsets between gHoldAfter and
+// gHoldBefore sleep 50 ms first, counted in gHeldReads.
 static std::atomic<bool> gCountReads{false};
 static std::atomic<uint64_t> gReadBytes{0};
+static std::atomic<uint64_t> gHoldFile{0}, gHoldAfter{0}, gHoldBefore{0};
+static std::atomic<uint32_t> gHeldReads{0};
 extern "C" ssize_t pread(int descriptor, void *buffer, size_t bytes, off_t offset) {
   using Pread = ssize_t (*)(int, void *, size_t, off_t);
   static const Pread system = reinterpret_cast<Pread>(dlsym(RTLD_NEXT, "pread"));
+  struct stat file {};
+  if (const uint64_t held = gHoldFile; held && uint64_t(offset) > gHoldAfter && uint64_t(offset) < gHoldBefore &&
+                                       !fstat(descriptor, &file) && file.st_ino == held) {
+    ++gHeldReads;
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  }
   const ssize_t read = system(descriptor, buffer, bytes, offset);
   if (read > 0 && gCountReads.load(std::memory_order_relaxed)) gReadBytes += uint64_t(read);
   return read;
@@ -267,8 +282,11 @@ struct ExpertFile {
       repack.sources.push_back({"experts-" + std::to_string(p), kQuantFormats[f].ggml_type, offsets[p], t.rows,
                                 rowBytes(f, t.columns), {}, source.get()});
       if (planes[p][0].empty()) continue;
+      // The types MLX stores the planes in: U32 codes, and an affine
+      // format's bf16 scales and biases or an MXFP format's U8 exponents.
+      const std::array<std::string, 3> dtypes{"U32", quant_affine_format(f) ? "BF16" : "U8", "BF16"};
       for (size_t plane = 0; plane < 3; ++plane)
-        tensors[p][plane] = {source.get(), "", {}, planeOffsets[p][plane], planes[p][plane].size()};
+        tensors[p][plane] = {source.get(), dtypes[plane], {}, planeOffsets[p][plane], planes[p][plane].size()};
       repack.sources.back().safetensors = {&tensors[p][0], &tensors[p][1],
                                            planes[p][2].empty() ? nullptr : &tensors[p][2]};
     }
@@ -2112,6 +2130,89 @@ int integerExpertsReadOnce(MetalBackend &backend, const std::filesystem::path &d
   return ok ? 0 : 1;
 }
 
+// A round that needs the places of experts it does not route, which a
+// read-ahead still reads, ends those reads and takes their places, keeping
+// those of the experts it routes that the read-ahead read. A block of 512
+// experts, top 8, stages 256: a decode step of four lanes of 8 rows predicts
+// the next block's experts 0 to 7, whose reads of 1 to 7 the pread above
+// holds, and the next block's step routes expert 0 and 255 more.
+int streamedLateReadAhead(MetalBackend &backend, const std::filesystem::path &directory) {
+  const MoeShape shape{256, 512, 8, 256};
+  const uint32_t hidden = shape.hiddenSize;
+  Model m = makeModel(backend, shape, Q40, false, true);
+  // Input column g < 64 routes experts 8g to 8g + 7, and column 64 expert 0
+  // and 8 to 14.
+  std::vector<float> router(uint64_t{shape.experts} * hidden, 0.0f);
+  for (uint32_t e = 0; e < shape.experts; ++e) router[uint64_t{e} * hidden + e / 8] = 10.0f;
+  for (const uint32_t e : {0u, 8u, 9u, 10u, 11u, 12u, 13u, 14u}) router[uint64_t{e} * hidden + 64] = 10.0f;
+  m.router.values = router;
+  m.router.segment = floatSegment(backend, router, shape.experts, hidden);
+  m.weights.router = m.router.segment;
+  const ExpertFile file(m, directory / "late-read-ahead.bin");
+  ExpertStore store(backend, file.blocks, shape, storeOptions(arenaBytes(m, 2 * shape.experts), file.blocks, shape));
+  growToCap(store);
+  std::array<BlockMoeWeights, 2> streamed{m.weights, m.weights};
+  for (uint32_t block = 0; block < 2; ++block) store.bind(block, streamed[block]);
+  const StepPlan step = decodeStep(shape, 4, 8);
+  // A chunk that reads nothing ahead: its 33 rows are more than a cycle's
+  // and fewer than a long chunk's.
+  const StepPlan warm = prefillStep(shape, 33);
+  // Fresh rows whose input in the router's columns is column(row)'s alone,
+  // over the chunk's rows, which hold the step's.
+  const auto rowsRouting = [&](Buffers &b, const auto &column) {
+    freshRows(backend, b, shape);
+    for (uint32_t row = 0; row < warm.plan.rows(); ++row) {
+      float *input = b.input.data() + uint64_t{row} * hidden;
+      std::fill_n(input, 65, 0.0f);
+      input[column(row)] = 1.0f;
+    }
+    b.moe.input = bfloatBuffer(backend, b.input, "moe-input");
+  };
+  Buffers first, second;
+  rowsRouting(first, [](uint32_t) { return 0u; });
+  rowsRouting(second, [](uint32_t row) { return row ? row + 1 : 64u; });
+  const std::vector<uint16_t> want = runWeights(backend, m.weights, second, step);
+  std::memset(second.moe.output.contents(), 0, second.moe.output.sizeBytes());
+  // The first block's experts resident, by the chunk, so that no read ahead
+  // runs before the command below, whose first step reads only the second
+  // block's ahead.
+  static_cast<void>(runWeights(backend, streamed[0], first, warm));
+  allocate(backend, first, step.plan);
+  verifyLanes(backend, first, step);
+  const splash::model::gguf::TensorRows &gate = file.blocks.blocks[0].projections[0].sources[0];
+  const auto gateOf = [&](uint32_t expert) {
+    return gate.file->dataOffset() + gate.offset + uint64_t{expert} * shape.expertIntermediateSize * gate.rowBytes;
+  };
+  struct stat written {};
+  require(!stat(file.path.c_str(), &written), "the test's expert file is gone");
+  gHoldAfter = gateOf(0);
+  gHoldBefore = gateOf(8);
+  gHeldReads = 0;
+  gHoldFile = written.st_ino;
+  CommandGraph graph;
+  splash::test::addMoeStep(graph, first.moe, streamed[0], step.plan);
+  // The second block's load runs once a read ahead is held, or a second on.
+  graph.host([] {
+    for (int wait = 0; !gHeldReads && wait < 1000; ++wait) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    gHoldFile = 0;
+  });
+  splash::test::addMoeStep(graph, second.moe, streamed[1], step.plan);
+  std::string error;
+  try {
+    static_cast<void>(backend.submitCommandAsync(graph.command()).wait());
+  } catch (const std::exception &caught) {
+    error = caught.what();
+  }
+  gHoldFile = 0;
+  const auto *output = static_cast<const uint16_t *>(second.moe.output.contents());
+  const bool ok = error.empty() && gHeldReads && std::equal(want.begin(), want.end(), output) &&
+                  slotsHoldTheirExperts(m, streamed[1], second, step.plan) && store.stats().failure.empty();
+  printf("streamed experts: a round that needs the places of experts it does not route that a read-ahead still "
+         "reads ends those reads and takes them (%u reads held; \"%s\"; \"%s\") %s\n",
+         gHeldReads.load(), error.c_str(), store.stats().failure.c_str(), ok ? "ok" : "FAIL");
+  return ok ? 0 : 1;
+}
+
 } // namespace
 
 int main(int argc, const char *argv[]) {
@@ -2150,6 +2251,7 @@ int main(int argc, const char *argv[]) {
              kFlashNextExperts.hiddenSize, kFlashNextExperts.expertIntermediateSize);
       failures += streamedExperts(backend, kFlashNextExperts, directory.path(), {{Q20, false}});
       failures += integerExpertsReadOnce(backend, directory.path());
+      failures += streamedLateReadAhead(backend, directory.path());
       if (failures) {
         std::cerr << "expert_store_test: " << failures << " failures\n";
         return 1;

@@ -523,6 +523,7 @@ std::unique_ptr<ServingRuntime> ServingRuntime::start(
       ledger.addPool(*pool);
     ledger.setDecisionLog([](std::string_view line) { logLine(line); });
     config.nativeLoop.engine.spill = resources->spillConfig();
+    resources->releasableMemory().add(modelRuntime->stepScratch());
     config.nativeLoop.engine.weights = WeightResidencyConfig{
         .weights = &resources->releasableMemory(),
         .admit = resources->memoryGovernor().allocationAdmission(),

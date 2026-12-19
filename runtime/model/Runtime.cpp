@@ -16,6 +16,7 @@
 #include "model/RuntimeArenas.hpp"
 #include "model/SpilledKvReads.hpp"
 #include "model/StepCosts.hpp"
+#include "model/StepScratch.hpp"
 #include "model/VerifyBudget.hpp"
 #include "model/WorkFormulas.hpp"
 
@@ -449,9 +450,9 @@ struct Runtime::Impl {
     // Its tokens and its pending one as a lookup index: its prompt's chunks
     // add theirs while the GPU runs them (followPrompt), its selections
     // theirs as they commit (commitSelected), so that no decode cycle indexes
-    // (a traced 128K-token prompt takes 9 ms to index on an M5 Max, which
-    // its first cycle's encode spent while every lane waited). A suspension
-    // drops it with the lane, and a resume's replay builds it again.
+    // (LookupIndex gives the milliseconds a long prompt takes to index, which
+    // its first cycle's encode would spend while every lane waits). A
+    // suspension drops it with the lane, and a resume's replay builds it again.
     LookupIndex lookup;
     // The lookup chain its current cycle verifies beside its draft's tree:
     // the match's length and the chain's tokens, none without.
@@ -553,6 +554,9 @@ struct Runtime::Impl {
   QwenStateStorage &states;
   std::unique_ptr<PrefillArena> prefillArena;
   std::unique_ptr<DecodeArena> decodeArena;
+  // The arenas' buffers and the target's own scratch, which the engine gives
+  // back with the weights while it holds no request (StepScratch).
+  std::optional<StepScratch> scratch;
   // Each lane's page tables (LaneTables::pages), views of its PageTable.
   std::vector<std::vector<MetalBuffer>> laneTableViews;
   // Every state lane's penalty words, bound whole: a batch lane reads the row
@@ -851,6 +855,14 @@ struct Runtime::Impl {
     }
     prefillArena = std::make_unique<PrefillArena>(backend, geometry, operators);
     decodeArena = std::make_unique<DecodeArena>(backend, geometry, operators);
+    std::vector<MetalBuffer> scratchBuffers = targetModel->scratchBuffers();
+    std::ranges::copy(decodeArena->buffers(), std::back_inserter(scratchBuffers));
+    scratchBuffers.push_back(prefillArena->buffer());
+    scratch.emplace(backend, std::move(scratchBuffers), [this] {
+      prefillArena->writeConstants(geometry);
+      decodeArena->writeConstants();
+      targetModel->writeScratchConstants();
+    });
     constexpr uint64_t tableBytes = uint64_t{kMaximumPageTableEntries} * sizeof(SplashKvPage);
     for (uint32_t lane = 0; lane < geometry.target.lanes; ++lane) {
       const MetalBuffer tables = decodeArena->get(lane, DecodeTensor::PageTable);
@@ -1782,7 +1794,8 @@ struct Runtime::Impl {
   // prompt, the anchor a replayed request kept (Request::lookup). A chunk
   // run again, or another pass of it, adds nothing. A request no decode
   // cycle reads it of, one that scores or whose prompt selects its one
-  // token, indexes no prompt: 84-89 bytes a token, 23 MB at 262K tokens.
+  // token, indexes no prompt: up to kLookupIndexTokenBytes a token, 23 MB at
+  // 262K tokens.
   static void followPrompt(Request &entry, uint64_t end) {
     if (!entry.scoreTokens.empty() || entry.maxNewTokens < 2)
       return;
@@ -2132,15 +2145,17 @@ struct Runtime::Impl {
   std::vector<PrefillChunk> preparePrefill(std::span<const ModelBatchItem> items,
                                            std::array<Request *, kLaneCount> &entries) {
     std::vector<PrefillChunk> chunks(1);
-    // A chunk holds kPrefillRows rows, but a command the Neural Engine's
-    // split takes ends its first at its first step's rows, which its
-    // pipelined steps run (ops::AneFfn::firstStepRows).
+    // A chunk holds kPrefillRows rows, and ends after the whole attention
+    // tiles of a lane's rows that run past it (model::chunkPartRows, as
+    // commandViolation counts them). A command the Neural Engine's split
+    // takes ends its first at its first step's rows, which its pipelined
+    // steps run (ops::AneFfn::firstStepRows), wherever they cut a lane: the
+    // split's share of the FFN follows the command's rows too.
     uint32_t rows = 0;
     for (const ModelBatchItem &item : items) rows += item.tokenCount;
     const uint32_t firstRows = aneFfn ? aneFfn->firstStepRows(rows) : kPrefillRows;
-    const auto full = [&](const PrefillChunk &chunk) {
-      return chunk.rows == (chunks.size() == 1 ? firstRows : kPrefillRows);
-    };
+    // The rows the last chunk has left.
+    uint32_t room = firstRows;
     for (uint32_t lane = 0; lane < items.size(); ++lane) {
       const ModelBatchItem &item = items[lane];
       Request &entry = prefillLane(item);
@@ -2150,14 +2165,20 @@ struct Runtime::Impl {
       QwenLogicalLengths lengths = states.metadata(entry.stateLane).lengths;
       size_t nextCapture = 0;
       for (uint32_t offset = 0; offset < item.tokenCount;) {
-        if (full(chunks.back())) chunks.emplace_back();
+        if (!room) {
+          chunks.emplace_back();
+          room = kPrefillRows;
+        }
+        const uint32_t left = item.tokenCount - offset;
+        const uint32_t partRows = aneFfn ? std::min(room, left) : chunkPartRows(room, left);
+        room = partRows < left ? 0 : room - partRows;
+        if (!partRows) continue;
         PrefillChunk &chunk = chunks.back();
         PrefillSequence &sequence = chunk.sequences.emplace_back();
         ModelBatchItem &part = sequence.part;
         part = item;
         part.logicalPosition = item.logicalPosition + offset;
-        part.tokenCount = std::min((chunks.size() == 1 ? firstRows : kPrefillRows) - chunk.rows,
-                                   item.tokenCount - offset);
+        part.tokenCount = partRows;
         part.inputTokens = item.inputTokens.subspan(offset, part.tokenCount);
         part.stateCaptures.clear();
         const uint64_t partEnd = part.logicalPosition + part.tokenCount;
@@ -3967,9 +3988,8 @@ void Runtime::suspend(uint64_t requestId) {
   impl_->releaseImages(entry);
   entry.draftContextPlan.reset();
   entry.draftRebuild.reset();
-  // Its lookup index goes with its lane, 84 bytes a token of a traced
-  // 128K-token prompt, which a resume's replay indexes again
-  // (Request::lookup).
+  // Its lookup index goes with its lane, up to kLookupIndexTokenBytes a
+  // token, which a resume's replay indexes again (Request::lookup).
   entry.lookup = LookupIndex();
   entry.replayingGeneration |= entry.promptComplete;
   entry.promptComplete = false;
@@ -4715,6 +4735,8 @@ CommandWork Runtime::prefillWork(std::span<const PrefillLane> lanes, uint32_t fi
 }
 
 std::span<ElasticPool *const> Runtime::pools() noexcept { return impl_->pools; }
+
+WeightMemory *Runtime::stepScratch() noexcept { return &*impl_->scratch; }
 
 std::optional<uint32_t> Runtime::statesToActivate() const noexcept {
   return impl_->states.statesToActivate();

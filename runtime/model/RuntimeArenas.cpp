@@ -1,6 +1,7 @@
 #include "model/RuntimeArenas.hpp"
 
 #include "metal/abi/DraftAttention.h"
+#include "ops/PagedAttention.hpp"
 #include "ops/DraftSelector.hpp"
 #include "ops/Sampling.hpp"
 
@@ -183,18 +184,28 @@ std::array<uint64_t, prefillTensorCount> prefillTensorBytes(const RuntimeGeometr
   return result;
 }
 
-uint64_t prefillArenaBytes(const RuntimeGeometry &geometry,
-                          const ops::ExecutionPlans &operators) {
-  uint64_t bytes = TargetArena::bytes(geometry.target, prefillTargetRows(geometry, operators));
-  for (uint64_t value : prefillTensorBytes(geometry, operators)) {
-    bytes = checkedAdd(bytes, alignUp(value), "prefill arena");
-  }
-  return bytes;
+PrefillArenaLayout prefillArenaLayout(const RuntimeGeometry &geometry, const ops::ExecutionPlans &operators) {
+  PrefillArenaLayout layout;
+  layout.target = targetArenaLayout(geometry.target, prefillTargetRows(geometry, operators));
+  layout.sizes = prefillTensorBytes(geometry, operators);
+  uint64_t cursor = layout.target.carriedBytes;
+  const auto place = [&](bool context) {
+    for (uint32_t index = 0; index < prefillTensorCount; ++index) {
+      if (prefillContextTensor(static_cast<PrefillTensor>(index)) != context) continue;
+      layout.offsets[index] = cursor;
+      cursor = checkedAdd(cursor, alignUp(layout.sizes[index]), "prefill arena");
+    }
+  };
+  place(true);
+  cursor = std::max(cursor, layout.target.bytes);
+  place(false);
+  layout.bytes = cursor;
+  return layout;
 }
 
 uint64_t plannedPrefillBytes(const RuntimeGeometry &geometry,
                             const ops::ExecutionPlans &operators) {
-  return checkedAdd(prefillArenaBytes(geometry, operators),
+  return checkedAdd(prefillArenaLayout(geometry, operators).bytes,
                     geometry.targetScratch.prefill,
                     "prefill scratch");
 }
@@ -305,13 +316,12 @@ decodeTensorBytes(const RuntimeGeometry &geometry,
       bytesFor<SplashKvPage>(uint64_t{kMaximumPageTableEntries} * geometry.target.kvLayout.blockPages()));
   if (geometry.target.kvLayout.indexDimension)
     put(DecodeTensor::IndexTable, bytesFor<SplashKvPage>(kMaximumPageTableEntries));
-  // A verify lane's list of a tile of its rows holds each row's selected
-  // blocks before the anchor's block and, from it on, the blocks of the K/V
-  // slots of the path rows it attends, no more of those than the tile has
-  // rows: at most selectedBlocks + 1 entries a row of the tile
-  // (Qwen4Steps.cpp, listStride), though a tree row alone may hold more.
+  // A location for every entry of a verify lane's lists: a list a part of
+  // each tile of its rows (kv::attentionLists), each of
+  // kv::attentionListStride entries.
   if (const auto &shape = geometry.spilledKv)
-    put(DecodeTensor::Locations, bytesFor<uint32_t>(uint64_t{shape->verifyRows} * (shape->selectedBlocks + 1)));
+    put(DecodeTensor::Locations, bytesFor<uint32_t>(uint64_t{kv::attentionLists(shape->verifyRows)} *
+                                                    kv::attentionListStride(shape->selectedBlocks)));
   put(DecodeTensor::PenaltyState,
       bytesFor<uint32_t>(geometry.target.vocabularySize));
   put(DecodeTensor::GdnTape, 2 * gdnTapeSlotBytes(geometry));

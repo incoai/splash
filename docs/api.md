@@ -25,7 +25,7 @@ Messages requires it.
 | `GET /v1/models`, `/v1/models/{id}` | The served model and its aliases, with the context limit, the input it takes (`input_modalities`), what a request may carry (`limits`: `request_bytes`, `images`, `image_bytes`, `image_source_pixels`, `image_jpeg_source_pixels`, `image_aspect`, `pdf_bytes`, `pdf_pages`, as [images and PDFs](#images-and-pdfs) has them) and what reasoning efforts do ([default reasoning effort](server.md#default-reasoning-effort)) |
 | `POST /tokenize`, `/apply-template` | A text's tokens, or a conversation's rendered prompt, without inference |
 | `POST /v1/judgments`, `/v1/systemone` | Scores over fixed answers ([judgment contracts](#judgment-contracts)) |
-| `POST /v1/memory/release` | Gives the weights back now, as the idle release does, when no request is in service, and the prefix cache's memory as it writes the cache to the SSD cache (dropped where that cache takes no writes); the next request restores the weights and reads back, or prefills again, what it reuses ([explicit release](internals.md#explicit-weights-release)). It takes no body (or `{}`); `200` with `{"released": true, "weights": …}`, `409 engine_busy` while the engine serves a request or restores its weights, `503 engine_busy` when the engine does not answer within 5 s, `503 engine_recovering` or `server_shutdown` while the engine restarts or the server stops, and `500 engine_failed` once the engine has stopped for good, before the server exits |
+| `POST /v1/memory/release` | Gives the weights and the steps' scratch back now, as the idle release does, when no request is in service, and the prefix cache's memory as it writes the cache to the SSD cache (dropped where that cache takes no writes); the next request restores the weights and the scratch and reads back, or prefills again, what it reuses ([explicit release](internals.md#explicit-weights-release)). It takes no body (or `{}`); `200` with `{"released": true, "weights": …}`, `409 engine_busy` while the engine serves a request or restores its weights, `503 engine_busy` when the engine does not answer within 5 s, `503 engine_recovering` or `server_shutdown` while the engine restarts or the server stops, and `500 engine_failed` once the engine has stopped for good, before the server exits |
 | `POST /v1/gpu-share` | Sets the share of the time the engine keeps the GPU at work, as `--gpu-share` does at the start, from the engine's next command on, and for every engine a restart starts after it ([GPU share](internals.md#gpu-share)). The body is `{"percent": P}`, a whole percent from 50 to 100; `200` with `{"gpu_share": …}`, the status's section; `202` with `{"gpu_share": {"percent": P}}` when the engine, in a long command, has the share but has not answered within 5 s: it takes it once that command ends, and a restart starts with it; `400` for another body, a percent below 50 too, `401` without the API key the server takes, `415` for a body not sent as JSON, `503 engine_busy` when the share could not reach the engine within 5 s, `503 engine_recovering` or `server_shutdown` while the engine restarts or the server stops, `503 runtime_unavailable` when the engine fails as it is asked, before a restart begins, `503 frontend_overloaded` while as many requests are in flight as the server takes |
 | `GET /status`, `/metrics` | JSON status and Prometheus metrics ([status](#status-readiness-and-metrics)) |
 | `GET /health` | 200 while the server answers, or 503 if a failed engine is overdue to exit; public |
@@ -146,8 +146,9 @@ below, `seed`, `stop`, `priority`, `timeout` and `stream` with
 `stream_options.include_usage` work as in Chat. Batched prompts, `suffix`,
 `echo`, `logprobs`, `best_of` and `n` other than 1 are rejected.
 
-Responses takes `input` and `instructions`, function `tools` and `namespace`
-groups of them, custom (freeform) `tools`, `tool_choice`,
+Responses takes `input` and `instructions`, function and custom (freeform)
+`tools` and `namespace` groups of them, `additional_tools` input items,
+`tool_choice`,
 `parallel_tool_calls`, `reasoning.effort` (Chat's `reasoning_effort` values),
 `thinking_token_budget`,
 `text.format` for structured output, `max_output_tokens`, the sampling fields,
@@ -159,6 +160,12 @@ comes back as `reasoning` output items. `conversation`, `background: true` and
 (`web_search`, `file_search`, `code_interpreter`, `image_generation` or a remote
 `mcp` server) returns 400 saying so: Splash runs no tool itself, so offer it as
 a function tool your client runs, or leave it out.
+
+An `additional_tools` input item, as Codex sends in place of top-level
+`tools`, offers its `tools`, which are what the top-level `tools` takes, from
+where it occurs, as a Chat system message's `tools` do: a later item that
+declares a tool again, as Codex does a tool that changed, replaces its earlier
+definition.
 
 A custom tool, such as Codex's `apply_patch`, reaches the model as a function
 of one string parameter, `input`, whose description carries the tool's
@@ -356,10 +363,11 @@ it. Inkling-2 and Qwen4-35B-A3B default to `--activations bf16`. Other models
 default to `--activations auto`. On M5 and later Macs with `auto`, attention
 over INT8 KV scores INT8 queries where its splits read 8 pages or more, which
 follows the chunk's rows and history and, in verify, the batch's longest lane;
-a target's MLX 4-, 5- or 8-bit or Q8_0 projection rounds its prefill rows to int8
-when their chunk, with the rows prefilled beside them, has more than 64 rows;
-and a rotated PQ2_0 projection decodes in int8 activations on plans of 16 rows
-or more, though not on a lone lane's split plans of 8 rows, which keep bf16.
+a target's Q8_0 projection or MLX one of 4, 5 or 8 bits in groups of 64 rounds
+its prefill rows to int8 when their chunk, with the rows prefilled beside them,
+has more than 64 rows; and a rotated PQ2_0 projection decodes in int8
+activations on plans of 16 rows or more, though not on a lone lane's split plans
+of 8 rows, which keep bf16.
 Concurrent requests change the batch and the chunking, and chunk boundaries also
 come from the cached boundary a request resumes from, from a boundary another
 request waits to resume from, and from one whose state, or the KV past it,
@@ -438,6 +446,22 @@ completions empty-text chunks, Responses `response.in_progress`, and Messages
 `ping`. Queueing and prompt preparation do not advance this counter.
 Non-streaming requests cannot enable it.
 
+To watch prefill before the first output token, stream with
+`return_progress`; `-N` makes curl print each event as it arrives:
+
+```sh
+curl -N http://127.0.0.1:8000/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "messages": [{"role": "user", "content": "Explain speculative decoding."}],
+    "stream": true,
+    "return_progress": true
+  }'
+```
+
+Until the first output token, each event carries `prompt_progress.processed`
+and `prompt_progress.total` at its top level, with an empty `choices[0].delta`.
+
 While waiting for engine events, an idle stream sends a keepalive about every
 two seconds. Some are SSE comments that clients skip. A keepalive shows the
 connection is open. To see whether prefill is advancing, enable
@@ -507,7 +531,12 @@ memory that runs short writes it to the SSD cache as any, so the next turn
 resumes after the reply under memory pressure too, and so is the state of each
 later such turn. A reply that ends within that shared page, a short tool call,
 keeps the opportunistic state: its next turn computes under 32 tokens again
-where memory ran short.
+where memory ran short. The state before the generation prompt is opportunistic
+too where it lies under 2,048 tokens past the system prompt and tools and its
+request resumed from no state past them, as a conversation's first turn does: a
+one-off request costs the cache nothing beyond its system prompt and tools, and
+where memory ran short the conversation's second turn resumes after them,
+prefilling under 2,048 tokens more.
 
 Chat and text completions include a llama-server-style `timings` object, both in
 non-streaming responses and in the final finish-reason chunk of a stream,
@@ -555,10 +584,13 @@ thinking](server.md#strict-thinking)).
 
 The grammar holds each call to the template's layout and an offered tool's
 name, and a strict tool's arguments to its schema; other tools' arguments stay
-free. A strict tool's parameters come in schema order, as OpenAI's strict mode
-writes them, which requires every field; an optional field written after a
-later one cannot be placed. A Responses tool that omits `strict` is not
-strict.
+free. A strict tool's call follows the order of `properties` in its schema.
+Once the call emits a later parameter, it cannot go back to a skipped one.
+In Messages, a parameter listed only in `input_schema.properties` can be
+omitted even if the prompt asks for it. To require a limit such as
+`max_results` on every call, include its name in `input_schema.required`.
+OpenAI's strict mode requires every field. A Responses tool that omits
+`strict` is not strict.
 
 The model writes each argument as text, which converts by the JSON types the
 tool declares for that parameter. A type name reads whatever its case and the
@@ -704,24 +736,32 @@ holds 1 to 256 characters in Unicode NFC, which a tokenizer such as Qwen's
 keeps text in, other than `<`, `>`, line breaks and lone surrogates, and does
 not start or end with whitespace; a `tool_reference` names a tool the same way.
 A Chat tool or named `tool_choice` that gives no `type` is a function. A
-Responses `namespace` function goes by `namespace__name`.
+Responses `namespace` function or custom tool goes by `namespace__name`, a
+named `tool_choice` names it by its `namespace` and `name`, and its calls come
+back with the `namespace`; another tool the request offers that goes by the
+same name returns 400.
 
 A Chat system or developer message may carry `tools`, function tools as the
 top-level `tools` takes them, to offer them from where it occurs, as a client
 that finds a tool during a conversation does:
 `{"role": "system", "tools": [{"type": "function", "function": {"name": "weather", "parameters": {"type": "object"}}}]}`,
 with or without `content`; `null` and `[]` offer none. The tools of the
-top level and of every message share one name space, so a name offered twice
-returns 400, one `tool_choice` and one grammar. Before the first user,
-assistant or tool message, a message's tools are declared after the top-level
-ones, as its text joins the leading system message. After it, they are
-declared where the message occurs, ahead of its text, in the block the
-template declares tools with, wherever the template can declare them there
+top level and of every message share one name space, one `tool_choice` and
+one grammar. A list that offers a name twice returns 400; a message that
+offers a name again, as a client whose tool changed during a conversation
+does, replaces its earlier definition, and calls follow the last one. Before
+the first user, assistant or tool message, a message's tools are declared
+after the top-level ones, as its text joins the leading system message, a tool
+declared again there in the place of its first. After it, they are declared
+where the message occurs, ahead of its text, in the block the template
+declares tools with, wherever the template can declare them there
 ([tokenizer and chat templates](models.md#tokenizer-and-chat-templates);
 `/status` `chat_template.later_tools` is then `in_place`): the turns before
-the message keep their tokens, so the cache reads only what follows them.
+the message keep their tokens, an earlier definition of a tool it declares
+again among them, so the cache reads only what follows them.
 Elsewhere (`top_level`) they are declared after the top-level tools, as
-though the request had sent them there: the request is served, and its
+though the request had sent them there, a tool declared again in the place
+of its first with its last definition: the request is served, and its
 prompt changes from the top-level tools on, which the cache reads again. A
 later request sends the top-level `tools` and the messages, the declaration
 among them, as before, for the model to see the tools in the same place.
@@ -829,6 +869,17 @@ it can remove that image and retry. Messages uses Anthropic block paths
 such as `messages[2].content[1].image_url` and
 `input[2].output[1].input_image`. For Responses, only the current input can
 supply a path. Stored history and rendered PDF pages have no image path.
+
+At 150 DPI an A0 page rendered to PNG exceeds the source pixel limit. If
+your pipeline can change the render resolution, Poppler can scale the longest
+side to 5,792 pixels while preserving the aspect ratio. Even a square page
+then fits under 33,554,432 pixels. Rerendering can change the pixels the
+model sees even when its patch grid has the same dimensions. The 32 MiB
+file limit still applies.
+
+```sh
+pdftoppm -png -scale-to 5792 drawing.pdf page
+```
 
 A request reaches the engine with its images' sizes and content digests and
 none of their pixels. The engine asks for the pixels of the images it encodes,
@@ -1001,7 +1052,8 @@ fields; additional fields may be added:
 | `identity.cache.rope_scaling` | With a `--max-context` past 256K, the target's RoPE scaling, which every cached key went through: `type` `yarn`, its `factor` and `original_context_tokens`; `null` otherwise |
 | `identity.cache.cached_states`, `activations` | The precision options every cached page and state was computed at besides the KV format (`identity.kv.format`): how cached states keep their recurrent layers (`--cached-states`: `int8` codes, `exact`, or `none` for a target without recurrent layers) and `--activations` (`auto` or `bf16`), as the start's `Runtime precision` line names them ([KV cache precision](server.md#kv-cache-precision)). `--weights` (`original` or `auto`), which the line names first, is in the weights' manifest that `identity.cache.loaded_model_layout_sha256` and `identity.kv.target_model_sha256` digest, which name the format each tensor loads in: the two modes of a model with 16-bit projections differ there ([16-bit weights](models.md#16-bit-weights)) |
 | `streamed_table` | While the PLE table streams, the [streamed PLE table](server.md#ple-table-streaming)'s cache, stages, reads and prefetches; `null` otherwise |
-| `streamed_experts` | While routed experts stream, the [streamed experts](server.md#streamed-experts)' store: its bytes at its cap and floor, its live chunks and those at the cap, the chunks it gave back and took back, its live chunks' bytes and slots and its resident experts, each streamed expert size's bytes a slot (`slot_bytes`: the store holds one share of each size's experts, its chunks' regions whole), per use its loads, reads, read-ahead and host-step round trips, and its failure; `null` otherwise |
+| `streamed_experts` | While routed experts stream, the [streamed experts](server.md#streamed-experts)' store: its bytes at its cap and floor, its live chunks and those at the cap, the chunks it gave back and took back, its live chunks' bytes and slots, each streamed expert size's bytes a slot (`slot_bytes`: the store holds one share of each size's experts, its chunks' regions whole), per use its loads, reads, read-ahead and host-step round trips, and its failure; `null` when expert streaming is off, including for an MoE model with resident weights |
+| `streamed_experts.experts`, `slots`, `resident` | `experts` counts the routed experts of every block in the store: 10,240 for 40 MoE blocks of 256 experts each. `slots` counts the slots of its live chunks, and `resident` those that hold an expert |
 | `kv_spill` | While a block-sparse target's KV can go to the SSD, its [KV on the SSD](server.md#kv-on-the-ssd): the requests that started in each mode, converted to `spill`, had their output bounded (once per request, at its start or a resume) or ended at that bound (and of those, the converted ones: `converted_bounded`, `converted_length_ends`), and were refused for the quota, the write budget or a closed tier, and the starts waiting for the quota (`requests`); the pages that hold only their index and those whose KV is on the SSD; the write-through of spilling requests' pages; page moves (`spill_moves`), and of those the releases that gave a spilling request's pages' memory back for a claim and their pages (`releases`, `released_pages`); rewrites and restores; the quota of KV in service; the hot block cache's memory, hits, reads and host steps (`block_cache`; `read` over `resolves` is the blocks a layer's step missed on average) and the history streams' reads, how long each layer's took (`read_ms`, whose total gives with `bytes` the streams' bandwidth) and staging (`history_stream`); absent for a target whose KV stays in memory, whose plan's `memory_plan.budget.kv_spill` is `null` |
 | `disk.read_bytes`, `spilled_kv_read_bytes`, `weights_read_bytes` | Bytes read from the SSD since engine start: by the [SSD cache](server.md#ssd-cache) (`read_bytes`: restored KV pages and states, and spilled K/V), of which spilled K/V a decode's block reads and a prefill's history stream took (`spilled_kv_read_bytes`); and from the model's own files by the weights that stay there, streamed experts and a streamed table (`weights_read_bytes`), which `read_bytes` does not count. A long prompt of a streamed model reads tens of GB of weights: 29 GB for 50,842 tokens of Qwen3.6-35B-A3B on a 16 GB Mac |
 | `disk.written_last_hour_bytes`, `written_last_day_bytes` | The [SSD cache](server.md#ssd-cache)'s write rate: the bytes its writes took over the last hour and the last day the Mac was awake, in the host pages each write stores, as `--max-cache-disk-writes` counts them, with a write budget or without. Each window ends now and is exact to a minute; an engine that started less than an hour or a day ago has written all of its count |
@@ -1016,7 +1068,7 @@ fields; additional fields may be added:
 | `memory_plan.budget.concurrent_requests` | The requests the planned memory runs at once beside one request of the served context: the lanes, up to `maximum_batch_width` (`--max-concurrent-requests`), whose states fit beside its KV and what a spilling target holds from its start, in `dynamic_budget_bytes`; on a target whose KV spills, where the served context is past the resident one (`context_bounds.resident`), beside what that request holds in memory with its KV on the [SSD cache](server.md#kv-on-the-ssd), as the engine runs it: its floor, its lookup index and its readers. Where it is less, further requests wait for a lane's memory although lanes are free, and the start logs it; `more_requests_context_tokens` is then the most context that leaves room for one more lane's state (`--max-context`), and `more_requests_bytes` what the state and KV budget lacks for one more beside the served context (a larger `--max-memory`, or a smaller `--expert-memory` where the routed experts stream); both 0 where every lane fits |
 | `memory_plan.budget.kv_smallest_extent_pages` | The KV layout's smallest extent, in pages, to which the startup runway (`minimum_dynamic_bytes`) rounds its warmup blocks' pages up |
 | `memory_plan.model.memory.page_table_bytes`, `window_table_bytes` | The decode arena's page tables of one page a lane, in whole host pages, as a target without a window holds them, and what a windowed target's tables of its window unit's pages add to them; `shared_decode_bytes` counts both |
-| `memory_plan.budget.context_bounds` | What bounds `maximum_context_tokens` ([memory and context](server.md#memory-and-context)): the model's `window`, one request's KV in memory (`resident`), the longest context a block-sparse target's floors hold (`spilled`) and its SSD cache's room holds (`disk`), and the `bound` that sets the limit: `model`, `memory` or `disk` |
+| `memory_plan.budget.context_bounds` | What bounds `maximum_context_tokens` ([memory and context](server.md#memory-and-context)): the model's `window`, one request's KV in memory (`resident`), the longest context a block-sparse target's floors hold (`spilled`) and its SSD cache's room holds (`disk`), the `--max-context` asked for (`asked`, 0 for the automatic context), and the `bound` that sets the limit: `asked`, `model`, `memory` or `disk` |
 | `memory_plan.budget.host_held_back_bytes` | The expert store's chunks above its floor, which it started without and the memory ledger grows into as the host allows ([memory and context](server.md#memory-and-context)): no memory at the start, but among the fixed bytes, so that the context and the KV the plan holds are the limit's |
 | `memory_plan.budget.cached_states_bytes` | Of the dynamic budget, the room kept for cached states beside one request's K/V where the routed experts stream: as many states as the K/V capacity holds the tails of (a windowed layout's), taken from the experts, so that the K/V reaches its capacity with them held; 0 where the experts load whole or the layout has no window |
 | `ane_ffn.state`, `share`, `minimum_rows`, `reason` | The prefill FFN's [Neural Engine split](internals.md#neural-engine-prefill): `split` while it serves, over commands of `minimum_rows` rows or more, at most `share` of the FFN's channels (where commands of two steps take a larger share than those of one, `reason` gives both); `off` when the start left the GPU alone (`share` and `minimum_rows` 0); `stopped` once it stopped while serving, until the engine restarts. `reason` is the start's outcome, or why the split stopped |

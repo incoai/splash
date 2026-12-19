@@ -369,13 +369,18 @@ builds compare cycle by cycle.
 
 To compare the model's numerics with another engine on the same weights,
 `make teacher-logits MODEL=... TEACHER_LOGITS_ARGS='TOKENS OUTPUT --window END:ROWS ...'`
-writes the installed model's teacher-forced next-token logits over windows of
-a file of uint32 token ids (`dev/benchmarks/teacher_logits.mm`): for each
-window, the fp32 logits of the prefill's final position and of ROWS decode
-positions after it, each computed by a verify row forced to the true next
-token, in `OUTPUT-END.f32`, and prints how well they predict the true ids. To
-compare windows with the same END, run them separately with different OUTPUT
-prefixes. The tool also takes `--kv-format`, `--state-format`, `--activations`, `--weights`,
+writes the installed model's teacher-forced next-token logits for the
+little-endian uint32 token IDs in TOKENS (`dev/benchmarks/teacher_logits.mm`).
+END is the zero-based index of the last token to predict, and ROWS a positive
+multiple of 8 below END: the window holds the fp32 logits of the prefill's
+final position and of ROWS decode positions after it, each computed by a verify
+row forced to the true next token, in `OUTPUT-END.f32`. `--window 32:8` needs
+at least 33 IDs: it prefills the first 24 and writes nine full-vocabulary rows,
+predicting the tokens at indices 24 through 32. It prints how well the rows
+predict the true tokens. To compare windows with the same END, run them
+separately with different OUTPUT prefixes.
+
+The tool also takes `--kv-format`, `--state-format`, `--activations`, `--weights`,
 `--expert-memory` and `--ple-memory`, and, with `--captures yes`, writes the
 rows of the target layers the model's draft reads (its `target_layer_ids`: each
 layer's output rows, or, for Inkling 2, the rows passed into each application
@@ -499,6 +504,8 @@ schema, and the client times what a user sees.
 | `warm` | per cached depth of `--sizes`, a fresh cold prefix, then 2 discarded and 8 measured ~300-token suffixes after it: the server's prompt time of each (`--trial` picks the texts, the same for every tree); `/status` as `serve1` |
 | `agent` | `--conversations` (4) coding-agent tool loops of `--turns` (12) turns that only grow: every turn all of them send, at the same instant, their conversation with the model's own last reply as an OpenAI client sends it back (its reasoning, its text and its tool call) and the tool's result after it, about `--turn-tokens` (1,000) tokens of source; they share their system prompt, with a guide of as many tokens, and their tool. The next turn starts `--gap` (0.5) seconds after the last reply, a tool that returns at once; `/status` at each turn's start and after the last turn's writes |
 | `edit` | `--conversations` (2) chats, one request at a time, each a turn, the chats taking turns, `--gap` (8) seconds after each reply, a user's pace: built over `--turns` (8) turns of a user message of about `--turn-tokens` tokens and the model's reply (`build`); then, at the turns a quarter, half and three quarters in, the conversation up to that turn's message sent again (`regenerate`), sent with another message in its place (`edit`), the edited branch taken a turn further (`follow`) and the original conversation, whole, a turn further (`return`); `/status` as `agent` |
+| `drift` | one chat of `--turns` (300) turns, one request at a time, each a user message of about `--turn-tokens` (128) tokens of source and a greedy reply of at most 32 tokens, `--gap` (0.5) seconds after the last reply: each turn restores the state the turn before cached and caches the next; from the second turn, every 10th is sent again under a `cache_salt` of its own (`fresh`), a prefill of the whole history the cache does not serve, and the two replies compared chunk by chunk; 300 turns hold about 55K tokens and 30 comparisons; `/status` as `agent` |
+| `load` | for each N of `--n`, on a fresh server: N clients for `--minutes`, of every five two running agent sessions (`agent`'s conversations, one at a time, of `--turns` (32) turns, each adding the model's reply and a tool result of about `--turn-tokens` tokens), two short chats (four user messages of about 256 tokens of source, replies of at most 128) and one long cold prompts (a document of about 16K tokens no request sent before, answers of at most 256); their first requests spread evenly over 10 s, each next one after an exponential wait of `--gap` (0.5) seconds on average, or a refusal's Retry-After where that is longer; 5 % of the requests given up after 0 to 63 output chunks; `/status` every 5 s. `--mix decode` makes every client ask, after the agents' guide, which the cache holds after the first request, for an explanation of the guide line by line, longer than its reply's `max_tokens`, so that decode takes the GPU's time: a reply that runs to its `max_tokens` is as long on every build, and one that ends on its own ends where the build's greedy choices take it; the `max_tokens` go from 1,024 to 2,047 in steps of 389, wrapping, by the session's number in its level, so that every level asks for the same lengths in the same order, spread over the range from its first dozen; `--no-max-tokens` sends no request's `max_tokens`, as most clients do, so that each start reserves the KV of the engine's projected output, 4,096 tokens, and a decode reply ends only where the model ends it or the context does |
 
 Every request timestamps each content chunk of its stream; its gaps are the
 intervals between consecutive chunks after the first. Each request may take
@@ -510,6 +517,127 @@ fails or closes before the stream's `data: [DONE]`. It ends `serve1`, `warm`,
 `agent` and `edit`, ends `ttft` as one of its warm-ups and fails its round
 otherwise; in `churn` its client records it, with its chunk times and why, and
 stops.
+
+`load` measures what users of a server see under concurrent mixed traffic.
+A session goes on from a whole answer; a request its client gave up on, or
+that the server refused past its capacity (a 503 `frontend_overloaded`,
+which asks the client to come back), is sent again; one the server failed or
+left unanswered ends its session, and its client starts the next; a cold
+prompt is never sent twice. Each N numbers its sessions apart from the
+others', so that no level sends an earlier one's conversations or cold
+prompts again, which a `--persistent-cache` the levels' servers share would
+still hold. Requests past the server's lanes wait in its queue, and past its
+`--queue-size` it refuses them: give the server a `--queue-size` of at least
+the largest N, such as `--server-args '--queue-size 64'` (the default is 32),
+so that a run measures queueing and not refusals, as a refused request's time
+to first token counts from its last send. Measure text without the model's
+vision tower, whose weights a text load never reads (on a 24 GB Mac serving
+Qwen3.6-35B-A3B, 860 MiB, a third of the 2,588 MiB its memory plan leaves
+for states and KV): `run.py` installs the model `--language-only` unless
+given `--no-language-only`, and a `--model-root` must be an installation
+prepared with it, whose link `install/models.py --model MODEL
+--language-only link` prints. Each request records when it was
+sent, how long the server queued it (`queue_to_start_ms`), its first output
+of any kind and every output chunk's arrival, and ends as `done`, `cut`
+(given up), `refused`, `http_error` or `unanswered`. Once the load window is
+over the clients finish the requests they have in flight and the run waits
+for the server to go idle. The summary, which `run.py` notes in `LABEL.out`
+for each concurrency and `check.py run` reads out, gives over the load
+window the requests by outcome and those not answered by kind and code;
+time to first token, queueing, time per output token after the first (TPOT)
+of each whole answer, from its first chunk to its last over its tokens less
+one, by its usage, as a tool call's arguments come in fewer chunks than
+tokens, else a chunk a token, inter-token latency and decode gaps at p50,
+p95 and p99 by nearest rank and their largest, of all requests and of each
+role's, where chunks less than half the shortest decode command apart are
+one token event's and each token of an event waited the gap before it over
+the event's tokens, as `/status` `metrics.itl_ms` divides a gap, leaving out
+the last event of a request not answered whole, which its end may have cut
+short; the tokens after a request's first that no interval timed and the
+requests of more than one token none did (`untimed`); the tokens prefilled,
+the answers' prompt tokens less those cached as their usage counts them, and
+each role's share of them; output tokens a second; the least, mean and
+largest of memory pressure, Metal memory, what the memory governor charges,
+the engine's footprint, active KV, KV allocated, cached KV pages, cached
+states, their count, their share of the bytes cached states and cached KV
+pages hold and the cached KV tokens a cached state (66 % and 549 on
+average on 1.8.2's 48 GB M5 Pro at eight clients), the state buffers allocated
+and the state pool's idle buffers of each kind, the SSD cache's use, the lanes
+in use, prefilling and decoding, the queue, whether a request waited in the
+queue while a lane was free (its mean the share of the samples that saw one),
+the requests held behind a refusal and those waiting for memory, and the Metal
+memory no account of the memory governor charges and the footprint outside
+Metal memory, the host's own; the load window in twelve equal windows,
+each with those at their least, mean and largest, the rise of
+cancellations, prompt and reused tokens, prefill and decode wall time, SSD
+writes and reads and spilled KV, and its requests' outcomes, latencies and
+output tokens a second; and the recovery: how long the server took to go
+idle; and, read 12 s later, past the state pool's trim (an engine that has
+held no request for 10 s gives back the pool's buffers beyond the next
+lane's), the rise of its request counters, the `/status` values of the idle
+before the load and after it, and what the idle after held beyond the idle
+before: Metal memory and footprint less what the KV pool's allocation, which
+keeps the extents it emptied until a reclaim, and the state buffers, cached
+or idle in the state pool, took on (`retained`), the memory the load left
+that nothing holds; the state pool's idle buffers, which it keeps for the
+lanes to come until that trim or a reclaim, their bytes (the state buffers
+less the cached states) and their count by kind (`idle_pool`); and the Metal
+memory no account of the memory governor charges, which grows only by what the
+Metal backend allocates untracked, as the governor charges every buffer the
+backend tracks, and only until that passes the reserve the governor charges
+for untracked memory, and the footprint outside Metal memory, which a leak
+of the host's grows (`leaks`). Then, once the SSD cache has written nothing
+for 15 s, as the load's last restore points come due for their copies 10 s
+after their publication, about when the pool is trimmed, the level's clients,
+at most the server's lanes, each send a cold prompt of about 256 tokens,
+answered with one token, at once, the first burst after the trim, whose starts
+allocate their lanes' state buffers again, and then again at once while the
+pool holds the buffers the first allocated (`bursts`: `trimmed`, `warm`): each
+burst's start waits (`queue_to_start_ms`) and first tokens at p50 and their
+largest, and from the idle before it to the idle after it the rise of the
+state pool's idle buffers (`pool`), what its lanes allocated anew, and of the
+SSD cache's writes (`written`). What the first's starts wait beyond the
+second's is what the trim costs the next burst: a start waits for its lanes'
+claims, the reclaims they make included. Without `--persistent-cache` the
+cache copies restore points ahead beside its lanes' commands for a minute
+after a claim reached it, as at the memory wall: where the load's claims did
+in its last minute, the load's last restore points are copied beside the first
+burst, past the quiet, and where a burst's claims reach the cache its reclaims
+write and the copies go on beside the next; a burst's own restore points are
+too shallow to be copied ahead. Those writes slow first tokens, so the bursts'
+first tokens are compared only where neither wrote. With `--release`, the run
+then asks the idle server to release its memory (`POST /v1/memory/release`),
+waits until its cached states are gone, written to the SSD cache or dropped,
+and reports the `/status` values then and how long that took (`released`,
+`release_s`): what memory a release gives back. That writes the cached
+states and KV to the SSD cache, which lengthens each level. A soak is a long
+load run at one concurrency with `--soak`, under server options that admit
+every client and keep it short of memory, such as `--n 64 --minutes 240
+--soak --server-args '--queue-size 64 --max-memory SIZE'`. Its check reads
+out each of its twelve windows on a line and judges its drift (Soak): what
+its last third of the load window measured against its second, the first
+taken by the ramp and the caches filling. Its gaps are noted against the
+same target as any load's: decoding lanes held up by memory pressure or a
+claim waiting for memory count against it as those a prefill unit holds up
+do. A decode command reading from the SSD lengthens the decode cycle of the
+span between the two samples it ran between, so that once more than one
+span in a hundred holds one, its read widens the target and does not count
+against it. Each gap past G is noted by the cause its server counted.
+
+`drift` measures whether rounding a conversation's cached state, which a
+default server keeps as int8 codes and each turn restores and caches again,
+builds up over hundreds of turns. Each comparison records the leading
+content chunks, a token each, that the turn's reply and the fresh prefill's
+share, and the prompt tokens each found cached; `check.py run` lists them by
+turn and gives their share of the longer reply on average over the first
+third of the comparisons and over the last, and a comparison whose fresh
+prefill the cache served is invalid. A greedy reply also changes with how
+its prompt was chunked, so even an exact restore does not agree with a
+fresh prefill on every token: run it once more with `--server-args
+'--cached-states exact'`, whose restores are the states cached bit for bit,
+and compare the two runs' last thirds. Run both with `--verify-rows all`
+among the server's arguments, under which a greedy request repeats its
+output alone on the server ([Sampling](api.md#sampling)).
 
 `agent` and `edit` measure what the SSD cache writes for the prefixes requests
 reuse; run them with the cache options to measure, such as
@@ -563,14 +691,19 @@ SHA-256, build id, model, spawn-to-ready seconds and whether the binary had
 started on that Mac before, host memory and pressure, process snapshots at
 the start, middle and end of the scenario while the server serves, the pids
 the run started, each server's stop, the signals it took and its exit code,
-and for a run that did not complete why and whose failure
-that was: the server's, which exited, was not ready in time, failed a
-request or, once ready, did not let the scenario end, a client's, which
-raised an exception of its own, or `run.py`'s refusal to measure) and on the
-M5 Pro
-`LABEL.idle.jsonl`, its idle time and sleep assertions every 10 s. It refuses any output directory that resolves,
-through whatever symlinks, into `~/.cache/huggingface` or an `install/models`
-directory.
+and for a run that did not complete why and whose failure that was: the
+server's, which exited, was not ready in time, failed a request or, once
+ready, did not let the scenario end, a client's, which raised an exception
+of its own, or `run.py`'s refusal to measure) and on the M5 Pro
+`LABEL.idle.jsonl`, its idle time and sleep assertions every 10 s. It
+refuses any output directory that resolves, through whatever symlinks, into
+`~/.cache/huggingface` or an `install/models` directory, and
+`--persistent-cache` among the server's arguments without a `--cache-dir`,
+each whole or by a prefix, which the server's parser takes for it: in the
+user's default root a run's cache shares the root's size limit with every
+other Splash cache of the user's, the app's among them, and evicts their
+idle namespaces, so a run, on a shared Mac above all, keeps its persistent
+cache in a directory of its own.
 
 `check.py` judges runs:
 
@@ -585,6 +718,24 @@ directory.
   and decode per size, warm's prompt time per depth, agent's and edit's TTFT
   per kind of turn) must pass the release check's speed rule
   (`dev/benchmarks/abba.py`).
+- `scorecard BASELINE RUN [RUN ...]`, each a `load` run as `RESULTS/LABEL`,
+  puts each level the baseline shares with a run in a markdown table, a row a
+  measure and a column a run: output tokens a second, then of all requests
+  and of each role's the whole answers, the time to first token, TPOT,
+  inter-token latency and decode gaps at p50, p95 and p99, and the decode
+  gaps' largest, each run's value with its change against the baseline's.
+  Nothing in it passes or fails: a server trades latency against
+  throughput, and the trade is weighed whole. Each level is summarized again
+  from its requests' records, so a baseline recorded by an earlier harness
+  is measured as the runs are. A run whose clients sent other work than the
+  baseline's at a level they share (machine, model, load window, roles, agent
+  turns and tool results, gap, `max_tokens`, the client's Python, whose
+  standard library is the prompts' text, or the decode mix's ask and its
+  `max_tokens`, which a start before the current ones does not record, so that
+  decode levels recorded before them are refused) refuses the whole card: it
+  prints an INVALID line naming what differs, no table, and exits 1. A machine
+  that was not quiet is noted. Each run's own check judges its correctness
+  and stability.
 
 Use four distinct run labels or directories with the same machine, model
 revision, draft, server arguments and client settings. Each run may use
@@ -615,22 +766,27 @@ these do not excuse, notes them.
 
 | Gate | Rule |
 | --- | --- |
-| G4 | the client gaps between token events (chunks less than half the shortest decode command apart are one event's; an unanswered request counts its open gap, up to when the client stopped waiting): the largest at most 10 s, the p99 at most 5 s; every gap past 2.5 s is listed |
-| G8 | no engine restart, failed request (an HTTP error but `context_length_exceeded`, an error event in a stream the server had begun, a request of a failed TTFT round, or one `/status` counts in `requests.failed`), unanswered request, Metal failure or loop tick of 5 s or more, no exit, late start or failed request that ended the run, and every server stopped by SIGINT alone with exit 0, the engine it started gone within SIGINT's grace too |
-| G9 | the memory accounts sum to `charged_bytes` in every sample, no request waits 30 s for memory while nothing ahead of it makes progress (`admission.stalled_wait_ms`: how far into the engine's resource wait limit, which restarts while a lane ahead of the request works, the request furthest into it is), nothing is owed at the end; the longest wait for memory, whatever refused it and behind progress or not (`memory_governor.claims.oldest_ms`), is reported, and fails only a server that does not report `stalled_wait_ms`: a request that has waited is served in arrival order behind the work sent before it ([memory claims](internals.md#memory-claims)), as long as that work runs |
-| Conversation | Every answer must report the prompt length and the cached token count, or the run is invalid. Each growing turn after the first (`agent` or the build phase of `edit`) must reuse at least 90% of the previous prompt. Its first tokens must arrive within 10 s or three times the prefill time for its new tokens at the run's median pace, whichever is longer. |
+| G4 | the stall guard on the client gaps between token events (chunks less than half the shortest decode command apart are one event's; a request its client gave up on counts those before, an unanswered one its open gap, up to when the client stopped waiting): the largest at most 10 s, and a `churn` run's p99 at most 5 s; every gap past 2.5 s is listed. A `load` run's gaps are a latency its server trades against throughput and first tokens, which `scorecard` weighs beside a baseline's, not a gate: at each concurrency the check notes their p99 against a target, 1.15 G, G the decode gap the server sizes contended prefill work by (`scheduler.decode_gap_target_ms`), and the decode cycle at the width its lanes decoded at, the p99 of the mean cycle (`metrics.decode_cycle_ms` over `scheduler.decode_batches`) between each two `/status` samples a decode command ran between, as a lane waits at most for a contended prefill unit and the decode command after it; and the contended units' p99 (`scheduler.contended_prefill_ms`) against 1.15 G: a unit takes the rows the server's cost line puts within G, a rest within a tenth past G runs whole, and the line erred by 5 % at p99 on the 48 GB M5 Pro; where the Neural Engine split is on (`ane_ffn.minimum_rows`), a contended unit holds at least its least rows and a rest below them runs with it, so the p99 of the units the server sized by that floor and of its rests (`scheduler.prefill_unit_causes` `floor` and `rest`) takes the place of 1.15 G in both targets where it is longer (on the 48 GB M5 Pro, whose split takes 517 rows where G holds about 300, such units took 0.77 to 1.9 s on 1.8.2) |
+| G8 | no engine restart, failed request (an HTTP error but `context_length_exceeded` or a `load` request's refusal past the server's capacity, an error event in a stream the server had begun, a request of a failed TTFT round, or one `/status` counts in `requests.failed`), unanswered request, Metal failure or loop tick of 5 s or more, no exit, late start or failed request that ended the run, and every server stopped by SIGINT alone with exit 0, the engine it started gone within SIGINT's grace too |
+| G9 | the memory accounts sum to `charged_bytes` in every sample, no request waits 30 s for memory while nothing ahead of it makes progress (`admission.stalled_wait_ms`: how far into the engine's resource wait limit, which restarts while a lane ahead of the request works, the request furthest into it is), nothing is owed in each server's last sample (a `load` level's idle after its bursts, or after its release with `--release`), and at each `load` level the Metal memory held by nothing (`retained`: Metal memory less what the KV pool's allocation and the state buffers took on, as the engine allocates the rest at its start) did not rise from the idle before its load to the idle after it, as on 1.8.2 at every level on the three Macs; the longest wait for memory, whatever refused it and behind progress or not (`memory_governor.claims.oldest_ms`), is reported, and fails only a server that does not report `stalled_wait_ms`: a request that has waited is served in arrival order behind the work sent before it ([memory claims](internals.md#memory-claims)), as long as that work runs |
+| Conversation | Every answer must report the prompt length and the cached token count, or the run is invalid. Each growing turn after the first (`agent`, `drift` or the build phase of `edit`) must reuse at least 90% of the previous prompt. Its first tokens must arrive within 10 s or three times the prefill time for its new tokens at the run's median pace, whichever is longer. |
 | Store | a regrown expert unit taken back within 60 s of its regrow is counted; a second such take back within 60 s of the one before is an oscillation and fails |
 | Churn | the run lasted its load window (`--minutes`) and every client completed a request |
-| First token | no answered request (G8 judges unanswered ones) waited for its first token more than twice the prefill time, at the run's own rate (the tokens its answered requests prefilled over the time from the first send to the last answer), of the work the scheduler may put ahead of it: the requests in flight at its send, 24,576 rows of later arrivals (three prefill commands of at most 8,192 rows, the most that may pass over it in a row) and its own prompt, each less its cached tokens; a starvation guard, not a speed check |
+| Soak | a `load --soak` level's load window in thirds, its requests and samples summarized again: of its last, the first tokens at p50 and p99, the decode gaps at p99 and the footprint outside Metal memory on average, which a leak grows, at most 10 % more than of its second, and its output tokens a second at most 10 % fewer; each of its twelve windows is read out with its first tokens at p50 and p99, decode gaps at p99, output tokens a second and requests by outcome; on average its Metal memory, that outside the KV pool's allocation and the state buffers, which a leak of Metal memory grows, and that outside the governor's accounts, its footprint outside Metal memory and its cached states, their share of the cache's bytes and the KV tokens each; and its memory pressure at its highest |
+| First token | no answered request (G8 judges unanswered ones) waited for its first token more than twice the prefill time, at the run's own rate (the tokens its answered requests prefilled over the time from the first send to the last answer), of the work the scheduler may put ahead of it: the requests in flight at its send, later arrivals for the server's lanes less one prefill commands of at most 8,192 rows (`memory_plan.budget.maximum_batch_width`; the most that may pass over it in a row, 24,576 rows at four lanes) and its own prompt, each less its cached tokens; a starvation guard, not a speed check |
 
-G8 applies to every scenario, the conversation gate to `agent` and `edit`
-runs, the others to churn runs, and the check of an `agent` or `edit` run
-notes what it measured. The check also counts
-the client gaps past the decode gap target of 500 ms by cause, each taking the
-first of these that the `/status` samples from 2 s before it to 2 s after it
-show: a claim waiting for memory, the experts' size changing, a compaction, a
-replan, a history-stream wait, a committed prefill command; else it is
-unattributed.
+G8 applies to every scenario, G4 and G9 to `churn` and `load` runs, the
+conversation gate to `agent`, `edit` and `drift` runs, Soak to `load` runs
+with `--soak`, the others to churn runs, and the check of an `agent`,
+`edit`, `drift` or `load` run notes what it measured. The check of a `churn`
+run also counts the client gaps past the decode gap target of 500 ms by cause,
+each taking the first of these that the `/status` samples from 2 s before it
+to 2 s after it show: a claim waiting for memory, the experts' size changing,
+a compaction, a replan, a history-stream wait, a committed prefill command;
+else it is unattributed. That of a `load` run notes at each concurrency,
+beside its gap target, the decode gaps past G its server counted from the
+idle before the load to its last sample, by the cause the server gave each
+(`metrics.decode_gap_causes`).
 
 Copy a tree to another Mac by content (`rsync --checksum`): `git archive`
 leaves `dev/tests` and `dev/benchmarks` out (`.gitattributes`), and a copy

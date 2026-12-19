@@ -124,6 +124,13 @@ inline std::vector<SyntheticTensor> draftTensors(const model::DFlashDraftLayout 
   return result;
 }
 
+// The bits and group size of a module of an MLX target as mlx-community's
+// 4-bit releases keep them: 4 bits in groups of 64, a MoE's router and
+// shared-expert gate 8 bits.
+inline std::pair<uint32_t, uint32_t> releaseBits(const std::string &module) {
+  return module.ends_with(".gate") || module.ends_with("shared_expert_gate") ? std::pair{8u, 64u} : std::pair{4u, 64u};
+}
+
 // The tensors of an MLX target of layout as mlx-lm saves it, which
 // model/SafetensorsImage.cpp reads: bf16 norms, convolution, A_log and
 // dt_bias, and each quantized module's codes, scales and biases in the bits
@@ -345,16 +352,11 @@ struct SyntheticAccounting final {
 
 // Writes the target/ and draft/ checkpoints of an installed MLX model of these
 // layouts under root, which weight planning reads before any image loads
-// (model::streamableWeights): the target 4-bit in groups of 64 with a MoE's router and
-// shared-expert gate 8-bit, as mlx-community's 4-bit releases keep them, and
-// the DFlash2 draft.
+// (model::streamableWeights): the target in the bits of mlx-community's 4-bit
+// releases (releaseBits), and the DFlash2 draft.
 template <class Layout>
 void writeSyntheticCheckpoints(const std::filesystem::path &root, const Layout &target,
                                const model::DFlashDraftLayout &draft) {
-  const auto releaseBits = [](const std::string &module) {
-    return module.ends_with(".gate") || module.ends_with("shared_expert_gate") ? std::pair{8u, 64u}
-                                                                                : std::pair{4u, 64u};
-  };
   writeSyntheticShard(root / "target" / "model.safetensors", mlxTargetTensors(target, releaseBits));
   writeSyntheticShard(root / "draft" / "model.safetensors", draftTensors(draft));
 }

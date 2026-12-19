@@ -26,6 +26,7 @@ public:
   [[nodiscard]] CommandWork prefillWork(std::span<const PrefillLane> lanes, uint32_t first,
                                         uint32_t passesLeft) const override;
   [[nodiscard]] std::span<ElasticPool *const> pools() noexcept override;
+  [[nodiscard]] WeightMemory *stepScratch() noexcept override;
 
   Runtime(const Runtime &) = delete;
   Runtime &operator=(const Runtime &) = delete;

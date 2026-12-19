@@ -1830,6 +1830,31 @@ void wrappedMemory(const std::string &metallibPath) {
     std::cout << "PASS wrapped memory\n";
 }
 
+// A buffer freed by destruction, which samples nothing, leaves the device
+// count status reads at once, as it leaves Metal's; a sample still reports
+// Metal's count, and the device peak keeps the buffer.
+void destroyedBufferLeavesTheDeviceCount(const std::string &metallibPath) {
+    constexpr uint64_t kBytes = 64ull << 20;
+    MetalBackend backend(metallibPath);
+    const uint64_t before = backend.refreshMemoryStats().allocatedBytes;
+    MetalBuffer buffer = sharedBuffer(backend, kBytes);
+    const auto held = backend.memoryStats();
+    require(held.allocatedBytes >= before + kBytes &&
+                held.deviceCurrentAllocatedBytes >= held.allocatedBytes,
+            "an allocated buffer is missing from the backend's or the device's count");
+    buffer = {};
+    const auto freed = backend.memoryStats();
+    require(freed.allocatedBytes == before &&
+                std::max(freed.allocatedBytes, freed.deviceCurrentAllocatedBytes) + kBytes / 2 <
+                    held.deviceCurrentAllocatedBytes,
+            "a buffer freed by destruction stayed in the device count until the next sample");
+    const auto sampled = backend.refreshMemoryStats();
+    require(sampled.deviceCurrentAllocatedBytes >= sampled.allocatedBytes &&
+                sampled.devicePeakAllocatedBytes >= held.deviceCurrentAllocatedBytes,
+            "a sample lost Metal's count, or the device peak lost the freed buffer");
+    std::cout << "PASS a destroyed buffer leaves the device count\n";
+}
+
 // notify() calls back once, when the event reaches its value, and promptly
 // for a value already reached, never on the thread that asked; a signal below
 // the event's value leaves it as it is.
@@ -4027,6 +4052,7 @@ std::span<const splash::test::TestCase> behaviourTests() {
         {"releasedMemory", [] { releasedMemory(metallib); }},
         {"reservedMemory", [] { reservedMemory(metallib); }},
         {"wrappedMemory", [] { wrappedMemory(metallib); }},
+        {"destroyedBufferLeavesTheDeviceCount", [] { destroyedBufferLeavesTheDeviceCount(metallib); }},
         {"sharedEventNotifies", [] { sharedEventNotifies(metallib); }},
         {"eventSteps", [] { eventSteps(metallib); }},
         {"eventPairsRunInOrder", [] { eventPairsRunInOrder(metallib); }},

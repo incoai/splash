@@ -146,13 +146,18 @@ struct SchedulerSnapshot final {
 // but where a layer's attention pairs bound them (cutRows). A promoted lane
 // leads or joins with at most a chunk while a request of a higher own priority
 // waits to prefill (bounded). A lane joins with the rows that spare it a
-// command of its own where the command's rows, lanes past a chunk, Index-page
-// lanes and attention pairs allow. If the leader finishes its prompt, a joiner
-// needs to finish too to take more than a chunk. The command between its
-// passes runs before any other prefill but one of a higher priority than it
-// was planned at (yieldsTo). Decode takes the ready lanes of one priority and
-// stage, constrained or not, without waiting for more, so it runs only the
-// real shapes of its lanes, M8 to M64, between a command's passes too.
+// command of its own where the command's rows, those its chunks end with
+// empty included, lanes past a chunk, Index-page lanes and attention pairs
+// allow. If the leader finishes its prompt, a joiner needs to finish too to
+// take more than a chunk. A command cuts a prompt only after whole attention
+// tiles of its rows or at the prompt's end, as a group's chunk ends after the
+// whole tiles of a lane's rows in it (model::chunkPartRows): a row's tile
+// holds the rows it holds alone, whatever shares its command. The command
+// between its passes runs before any other prefill but one of a higher
+// priority than it was planned at (yieldsTo). Decode takes the ready lanes of
+// one priority and stage, constrained or not, without waiting for more, so it
+// runs only the real shapes of its lanes, M8 to M64, between a command's
+// passes too.
 class Scheduler final {
 public:
   Scheduler(SchedulerConfig config, const model::PrefillWorkSource &work);
@@ -358,8 +363,9 @@ private:
   // past: those the last command ran in G (measured_), fewer where the
   // leader's layers reach more attention pairs, from the floor,
   // max(kFloorRows, CommandLimits::minimumUnitRows), to a chunk; the floor
-  // before any command ran; to the leader's prompt's end where the rest
-  // would fall below the floor. The pair bound may leave the leader fewer.
+  // before any command ran; up to whole attention tiles; to the leader's
+  // prompt's end where the rest would fall below the floor. The pair bound
+  // may leave the leader fewer.
   [[nodiscard]] uint32_t cutRows(const Lane &leader) const;
   // The resident prefill lanes a plan may serve: those it is not made
   // without, that did not end and that no command between its passes holds,

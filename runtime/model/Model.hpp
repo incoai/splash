@@ -7,6 +7,7 @@
 #include "model/CommandCost.hpp"
 #include "model/ElasticPool.hpp"
 #include "model/StateTransfer.hpp"
+#include "model/WeightMemory.hpp"
 
 #include <algorithm>
 #include <array>
@@ -780,17 +781,45 @@ static_assert(ExecutionLimits::draftQueryRows ==
               ExecutionLimits::draftProposalTokens + 1);
 static_assert(ExecutionLimits::draftQueryRows <= ExecutionLimits::targetVerifyRows);
 
+// The rows of a lane's `rows` left that a prefill chunk with `room` rows
+// left holds: all of them where they fit, else the whole attention tiles of
+// them that do, after which the chunk ends, the rest of its rows, fewer than
+// a tile's, empty. Attention tiles each lane's part of a chunk from its first
+// row, and a sparse tile walks its rows' blocks together, so a lane's rows
+// keep the tiles they have alone, whatever shares its chunks.
+[[nodiscard]] constexpr uint32_t chunkPartRows(uint32_t room, uint32_t rows) noexcept {
+  return rows <= room ? rows : room / SPLASH_ATTENTION_TILE_ROWS * SPLASH_ATTENTION_TILE_ROWS;
+}
+
+// How a prefill command's lanes fill its chunks of prefillTokenBudget rows,
+// one after another (chunkPartRows): the chunks' rows they take, those a
+// chunk ends with empty included, and the lanes whose rows run past a chunk.
+struct ChunkFill final {
+  uint64_t rows = 0;
+  uint32_t lanesPastChunk = 0;
+  void add(uint32_t laneRows) noexcept {
+    constexpr uint64_t chunk = ExecutionLimits::prefillTokenBudget;
+    if (!laneRows)
+      return;
+    const auto room = static_cast<uint32_t>(chunk - rows % chunk);
+    if (laneRows > room)
+      rows += room - chunkPartRows(room, laneRows);
+    lanesPastChunk += rows / chunk != (rows + laneRows - 1) / chunk;
+    rows += laneRows;
+  }
+};
+
 // The first rule a command breaks, or none: at most the runtime's
 // lanes; and for a prefill, pass `pass` of at most maximumPasses passes,
 // from layer 0 for the first and past it for a later one, with no more
 // passes left than layers left of the target's `layers`, at most
-// commandRows rows, at most lanesPastChunk lanes whose rows run past a chunk
-// as the lanes fill the chunks in order, and at most indexPageLanes lanes
-// whose history holds Index pages. Any lane of a decode may hold Index
-// pages: each reads its spilled K/V through the hot block cache.
-// CommandLimits::attentionPairs and minimumUnitRows bound planning and are
-// not checked here. Neither the runtime nor the engine tests' model runs a
-// command that breaks one.
+// commandRows rows of its chunks and at most lanesPastChunk lanes whose rows
+// run past a chunk as the lanes fill them (ChunkFill), and at most
+// indexPageLanes lanes whose history holds Index pages. Any lane of a decode
+// may hold Index pages: each reads its spilled K/V through the hot block
+// cache. CommandLimits::attentionPairs and minimumUnitRows bound planning and
+// are not checked here. Neither the runtime nor the engine tests' model runs
+// a command that breaks one.
 [[nodiscard]] inline std::optional<std::string_view>
 commandViolation(const CommandLimits &limits, const BatchPlan &plan,
                  std::span<const ModelBatchItem> items) noexcept {
@@ -801,17 +830,15 @@ commandViolation(const CommandLimits &limits, const BatchPlan &plan,
   if (plan.pass >= plan.passes || plan.passes > limits.maximumPasses || !plan.pass != !plan.layer ||
       plan.layer + (plan.passes - plan.pass) > limits.layers)
     return "a prefill command's passes are not ones the runtime runs";
-  constexpr uint64_t chunk = ExecutionLimits::prefillTokenBudget;
-  uint64_t rows = 0;
-  uint32_t pastChunk = 0, indexed = 0;
+  ChunkFill fill;
+  uint32_t indexed = 0;
   for (const ModelBatchItem &item : items) {
-    pastChunk += item.tokenCount && rows / chunk != (rows + item.tokenCount - 1) / chunk;
+    fill.add(item.tokenCount);
     indexed += item.pageSources && item.pageSources->indexPages();
-    rows += item.tokenCount;
   }
-  if (rows > limits.commandRows)
+  if (fill.rows > limits.commandRows)
     return "a prefill command's rows exceed its chunks";
-  if (pastChunk > limits.lanesPastChunk)
+  if (fill.lanesPastChunk > limits.lanesPastChunk)
     return "several lanes' rows run past a prefill chunk";
   if (indexed > limits.indexPageLanes)
     return "a prefill command streams the history of more lanes than the runtime reads";
@@ -875,8 +902,12 @@ struct ModelMemoryPlan final {
 inline constexpr uint64_t kPipelineReserveBytes = 256ULL << 20;
 inline constexpr uint64_t kRuntimeOverheadReserveBytes = 512ULL << 20;
 // What a resident request's lookup index (LookupIndex) holds on the host a
-// token: 84 bytes on a traced 128K-token prompt, 89 on a 100K one. The plan
-// counts it with the tokens of the KV pages it prices.
+// token, at most, beside its table's first 2 KB: the token itself, 4 bytes,
+// and one 24-byte node or one 8-byte slot of a table at least 37.5% full;
+// 56 bytes with every vector up to twice what it holds, and 80 while the
+// nodes reallocate. Of the inputs measured, tokens drawn at random from four
+// held the most: 36 bytes, 48 at peak. The plan counts 89, above that bound,
+// with the tokens of the KV pages it prices.
 inline constexpr uint64_t kLookupIndexTokenBytes = 89;
 
 struct ModelMemoryActual final {
@@ -1111,6 +1142,11 @@ public:
   [[nodiscard]] virtual uint64_t releaseIdleBuffer(bool keepLane) noexcept = 0;
   // The model's elastic memories, stable for its lifetime; none by default.
   [[nodiscard]] virtual std::span<ElasticPool *const> pools() noexcept { return {}; }
+  // The scratch its steps compute in, which holds nothing between requests:
+  // the engine gives it back with the weights while it holds no request and
+  // takes it again before the next one runs (WeightMemory); null for a model
+  // that keeps its own.
+  [[nodiscard]] virtual WeightMemory *stepScratch() noexcept { return nullptr; }
   // Why this request's mask is unusable, or nothing when the model took it:
   // its rows' words, and pairs of a mask row and a token its grammar forces
   // after the row's path, the rows ascending and each row's tokens in order.

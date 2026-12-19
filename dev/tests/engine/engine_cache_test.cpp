@@ -1745,6 +1745,42 @@ void testOpportunisticReplyGoesWithoutAWrite() {
   }
 }
 
+// A replay point whose uses all ended with none keeping it rests an opportunistic checkpoint: the first claim takes
+// its RAM copy with no write, before an older ordinary state whose RAM frees for nothing too, which is the resume point
+// now. One use that keeps it, though it ends before one that does not, leaves it ordinary, the resume point, which the
+// claim keeps.
+void testAReplayPointNoUseKeepsGoesFirstWithoutAWrite() {
+  for (const bool kept : {false, true}) {
+    CacheFixture fixture;
+    auto control = std::make_shared<TransferControl>();
+    control->ready = true;
+    fixture.cache.publishCompositeState(fixture.blocks[1], std::make_shared<TieredState>(control), false);
+    require(test::stateStep(fixture.cache).gave() && fixture.cache.pollTransfers(), "the state was not written");
+    fixture.cache.publishCompositeState(fixture.blocks[1], std::make_shared<TieredState>(control), false);
+    {
+      const StateUse use = fixture.cache.useState(fixture.blocks[3], false);
+      std::optional<StateUse> keeping;
+      if (kept)
+        keeping.emplace(fixture.cache.useState(fixture.blocks[3], true));
+      fixture.cache.publishCompositeState(fixture.blocks[3], std::make_shared<TieredState>(control), false);
+    }
+    require(static_cast<bool>(fixture.cache.checkpointState(fixture.blocks[3])) != kept,
+            kept ? "a replay point a use kept rested a checkpoint" : "a replay point no use kept rested ordinary");
+    const uint64_t offloads = fixture.cache.snapshot().stateCache.offloads;
+    // A pool's growth by one state's buffers, which keeps the resume point.
+    engine::MemoryLedger ledger;
+    ledger.addSource(fixture.cache);
+    ledger.setBufferBytes([&control](uint32_t states, bool, bool) { return control->poolBytes(states); });
+    const engine::ClaimId claim = ledger.open({.cls = ClaimClass::Growth, .timing = NeedTiming::Immediate});
+    const FreeResult freed = ledger.free(claim, {.bytes = 100}, 0, MemoryPressure::Normal);
+    ledger.close(claim);
+    require(freed.outcome == FreeOutcome::Met && fixture.cache.stateResident(fixture.blocks[3]) == kept &&
+                fixture.cache.stateResident(fixture.blocks[1]) != kept,
+            kept ? "the claim took the resume point a use kept" : "a replay point no use kept did not go first");
+    require(fixture.cache.snapshot().stateCache.offloads == offloads, "a claim that frees for nothing wrote a state");
+  }
+}
+
 // A republication over a disk-only copy gives the state a RAM copy and keeps
 // the disk copy: its next eviction from RAM costs no write.
 void testRepublicationKeepsTheDiskCopy() {
@@ -2779,7 +2815,7 @@ void testSpentWriteBudgetWritesNoState() {
     CacheFixture fixture(&tier, false, writes.budget);
     std::optional<StateUse> use;
     if (used)
-      use.emplace(fixture.cache.useState(fixture.blocks[3]));
+      use.emplace(fixture.cache.useState(fixture.blocks[3], true));
     fixture.cache.publishCompositeState(fixture.blocks[3], std::make_shared<TieredState>(control),
                                         false);
     require(reclaimStateBytes(fixture.cache) == 100 && !fixture.cache.pollTransfers() &&
@@ -3676,8 +3712,8 @@ void testCompactionFollowsOnlyTheMovedBlocks() {
   {
     // Unfinished requests use the other prompts' states, which go only after
     // the first prompt's leaves.
-    const StateUse second = cache.useState(fixture.lastBlocks[1]);
-    const StateUse third = cache.useState(fixture.lastBlocks[2]);
+    const StateUse second = cache.useState(fixture.lastBlocks[1], true);
+    const StateUse third = cache.useState(fixture.lastBlocks[2], true);
     // Extent 0 keeps the first prompt's first block and the second prompt's
     // first block; extent 2 keeps the third prompt's last block alone.
     demoteLeaves(cache, tier, 2);
@@ -3910,7 +3946,7 @@ cacheChain(engine::Cache &cache, uint64_t id, uint32_t pages, bool running = fal
 void testStateInUseGoesLast() {
   CacheFixture fixture;
   fixture.publish(0);
-  StateUse use = fixture.cache.useState(fixture.blocks[0]);
+  StateUse use = fixture.cache.useState(fixture.blocks[0], true);
   fixture.publish(1);
   // The lookup makes the chain's leaf and the other state newer.
   require(fixture.lookup(129).resumeBoundary() == 64 &&
@@ -3943,7 +3979,7 @@ void testKvAStateInUseNeedsGoesLast() {
   auto control = std::make_shared<TransferControl>();
   control->ready = true;
   const std::vector<uint64_t> used = cacheChain(cache, 1, 2).second;
-  StateUse use = cache.useState(used[1]);
+  StateUse use = cache.useState(used[1], true);
   cache.publishCompositeState(used[1], std::make_shared<TieredState>(control), false);
   require(test::stateStep(cache, ReclaimClass::InUse).gave() && cache.pollTransfers() &&
               !cache.stateResident(used[1]),
@@ -3965,9 +4001,9 @@ void testStateUsesAreCountedPerBlock() {
     const ClaimSpec claim{.cls = ClaimClass::InService, .reach = reach};
     return test::takeFirst(fixture.cache, claim, {.stateBuffers = 1}).outcome == FreeOutcome::Met;
   };
-  StateUse early = fixture.cache.useState(fixture.blocks[0]);
+  StateUse early = fixture.cache.useState(fixture.blocks[0], true);
   fixture.publish(0);
-  StateUse shared = fixture.cache.useState(fixture.blocks[0]);
+  StateUse shared = fixture.cache.useState(fixture.blocks[0], true);
   early.reset();
   require(inUse() == 1 && !takes(ReclaimClass::Ordinary) && fixture.cache.stateResident(fixture.blocks[0]),
           "a mark taken before the publication, or a shared one, was lost");
@@ -3987,7 +4023,7 @@ void testKvInUseFollowsItsState() {
   engine::Cache cache(pool, nullptr, nullptr);
   const std::vector<uint64_t> used = cacheChain(cache, 1, 2).second;
   cache.publishCompositeState(used[1], std::make_shared<TestState>(100), false);
-  StateUse use = cache.useState(used[1]);
+  StateUse use = cache.useState(used[1], true);
   require(test::stateStep(cache, ReclaimClass::InUse).gave() &&
               cache.snapshot().stateCache.entries == 0 &&
               cache.snapshot().stateCache.inUseEvictions == 1,
@@ -4009,7 +4045,7 @@ void testEndRequestStampsOnlyTheReplayPoint() {
   fixture.publish(0);
   const uint64_t other = cacheChain(fixture.cache, 2, 1).second[0];
   fixture.cache.publishCompositeState(other, std::make_shared<TestState>(100), false);
-  StateUse use = fixture.cache.useState(fixture.blocks[2]);
+  StateUse use = fixture.cache.useState(fixture.blocks[2], true);
   fixture.publish(2);
   fixture.cache.endRequest(1);
   use.reset();
@@ -4040,7 +4076,7 @@ void testKeepResumePointKeepsTheNewestOrdinaryPublication() {
   };
   CacheFixture fixture;
   fixture.publish(0);
-  StateUse running = fixture.cache.useState(fixture.blocks[1]);
+  StateUse running = fixture.cache.useState(fixture.blocks[1], true);
   fixture.publish(1);
   fixture.publish(2);
   const auto held = [&](const CacheFixture &each, uint32_t block) {
@@ -4052,7 +4088,7 @@ void testKeepResumePointKeepsTheNewestOrdinaryPublication() {
   // A state in use newer than every ordinary one is not the resume point.
   CacheFixture newer;
   newer.publish(0);
-  StateUse newest = newer.cache.useState(newer.blocks[2]);
+  StateUse newest = newer.cache.useState(newer.blocks[2], true);
   newer.publish(2);
   shrink(newer.cache);
   require(held(newer, 0) && held(newer, 2), "the resume point was the state in use, not the newest ordinary one");
@@ -4064,12 +4100,12 @@ void testStatesInUseAreOrdinary() {
   CacheFixture fixture;
   fixture.cache.publishCompositeState(fixture.blocks[1], std::make_shared<TestState>(100), true);
   const StateCheckpoint checkpoint = fixture.cache.checkpointState(fixture.blocks[1]);
-  StateUse use = fixture.cache.useState(fixture.blocks[1]);
+  StateUse use = fixture.cache.useState(fixture.blocks[1], true);
   require(fixture.cache.retireCheckpointState(checkpoint) &&
               fixture.cache.snapshot().stateCache.entries == 1 &&
               fixture.cache.snapshot().stateCache.checkpointEntries == 0,
           "rolling retirement erased a state in use");
-  StateUse later = fixture.cache.useState(fixture.blocks[2]);
+  StateUse later = fixture.cache.useState(fixture.blocks[2], true);
   fixture.cache.publishCompositeState(fixture.blocks[2], std::make_shared<TestState>(100), true);
   require(!fixture.cache.checkpointState(fixture.blocks[2]) &&
               fixture.cache.snapshot().stateCache.checkpointEntries == 0,
@@ -4085,7 +4121,7 @@ void testInUseGoesWhenWhatLandsReturnsNoPage() {
   require(test::stateStep(fixture.cache).gave(),
           "the first state was not written");
   // Only the transfer holds this state back: nothing needs to write it.
-  StateUse use = fixture.cache.useState(fixture.blocks[1]);
+  StateUse use = fixture.cache.useState(fixture.blocks[1], true);
   fixture.publish(1);
   while (test::evictStep(fixture.cache, ReclaimClass::Ordinary).gave()) {
   }
@@ -4115,7 +4151,7 @@ void testDiskReplacementTakesStatesInUseLast() {
   const auto inUseEvictions = [&] {
     return fixture.cache.snapshot().stateCache.inUseEvictions;
   };
-  StateUse oldest = fixture.cache.useState(fixture.blocks[0]);
+  StateUse oldest = fixture.cache.useState(fixture.blocks[0], true);
   fixture.cache.publishCompositeState(fixture.blocks[0], std::make_shared<TieredState>(control), false);
   require(test::stateStep(fixture.cache, ReclaimClass::InUse).gave() && fixture.cache.pollTransfers(),
           "the oldest state in use was not written");
@@ -4124,7 +4160,7 @@ void testDiskReplacementTakesStatesInUseLast() {
               control->slots == 2,
           "the ordinary state was not written");
   // The quota is full: a write in use gives up the ordinary copy.
-  StateUse older = fixture.cache.useState(fixture.blocks[2]);
+  StateUse older = fixture.cache.useState(fixture.blocks[2], true);
   fixture.cache.publishCompositeState(fixture.blocks[2], std::make_shared<TieredState>(control), false);
   require(test::stateStep(fixture.cache, ReclaimClass::InUse).gave() && fixture.cache.pollTransfers() &&
               cached(65) == 32 && cached(97) == 96 && inUseEvictions() == 0,
@@ -4133,7 +4169,7 @@ void testDiskReplacementTakesStatesInUseLast() {
   require(test::stateStep(fixture.cache).gave() && cached(129) == 96 &&
               inUseEvictions() == 0,
           "an ordinary write replaced the only copy of a state in use");
-  StateUse newer = fixture.cache.useState(fixture.blocks[3]);
+  StateUse newer = fixture.cache.useState(fixture.blocks[3], true);
   fixture.cache.publishCompositeState(fixture.blocks[3], std::make_shared<TieredState>(control), false);
   require(
       test::stateStep(fixture.cache, ReclaimClass::InUse).gave() &&
@@ -4151,7 +4187,7 @@ void testPageShortageTakesLeavesInUseLast() {
   engine::Cache cache(pool, nullptr, nullptr);
   const auto [usedPrompt, used] = cacheChain(cache, 1, 2);
   // The older chain's leaf holds the state in use.
-  StateUse use = cache.useState(used[1]);
+  StateUse use = cache.useState(used[1], true);
   cache.publishCompositeState(used[1], std::make_shared<TestState>(100), false);
   static_cast<void>(cacheChain(cache, 2, 2));
   cache.beginRequest(3);
@@ -4168,7 +4204,7 @@ void testKvAStateInUseNeedsNeverPinsMemory() {
   CacheFixture fixture(&tier);
   auto control = std::make_shared<TransferControl>();
   control->ready = true;
-  StateUse use = fixture.cache.useState(fixture.blocks[3]);
+  StateUse use = fixture.cache.useState(fixture.blocks[3], true);
   fixture.cache.publishCompositeState(fixture.blocks[3], std::make_shared<TieredState>(control), false);
   require(test::evictStep(fixture.cache).gave() &&
               fixture.cache.pollTransfers(),
@@ -4203,7 +4239,7 @@ void testOrdinaryDemotionKeepsCopiesInUse() {
   };
   // The older chain goes to disk whole: its state in use, then its KV.
   const auto [usedPrompt, used] = cacheChain(cache, 1, 2);
-  StateUse use = cache.useState(used[1]);
+  StateUse use = cache.useState(used[1], true);
   cache.publishCompositeState(used[1], std::make_shared<TieredState>(control), false);
   for (uint32_t step = 0; step < 3; ++step)
     settle("the chain in use did not go to disk");
@@ -4240,7 +4276,7 @@ void testPromotionSkipsForAStateInUse() {
   publishReusable(fixture, fixture.blocks[3], std::make_shared<TieredState>(control));
   require(test::stateStep(fixture.cache).gave() && fixture.cache.pollTransfers(),
           "state was not demoted");
-  StateUse use = fixture.cache.useState(fixture.blocks[1]);
+  StateUse use = fixture.cache.useState(fixture.blocks[1], true);
   fixture.publish(1);
   auto lookup = fixture.lookup(129);
   PromotionTicket ticket;
@@ -4316,7 +4352,7 @@ void testPendingDemotionLeavesOtherKvOpen() {
 // A failed copy of a state in use is not counted as an eviction of a state in use.
 void testInUseEvictionsCountChoices() {
   CacheFixture fixture;
-  StateUse use = fixture.cache.useState(fixture.blocks[1]);
+  StateUse use = fixture.cache.useState(fixture.blocks[1], true);
   fixture.publish(1);
   const auto state = fixture.lookup(65).state->state();
   fixture.cache.discardState(fixture.blocks[1], state.get());
@@ -4771,7 +4807,7 @@ void testReusablePagesCountTheirForm() {
   }
   const uint64_t tip = spill.block(1, 11);
   spill.cache.publishCompositeState(tip, std::make_shared<TestState>(100), false);
-  StateUse use = spill.cache.useState(tip);
+  StateUse use = spill.cache.useState(tip, true);
   spill.cache.endRequest(1);
   const uint32_t full = spill.pool.reusablePages(kv::PageForm::Full);
   const uint32_t index = spill.pool.reusablePages(kv::PageForm::Index);
@@ -4824,7 +4860,7 @@ void testWritesThatFreeNothingHoldNothingBack() {
           "writes that free nothing counted as transfers a reclaim waits for");
   spill.start(2, Spilling::prompt(5000, 1), 1, KvMode::Resident);
   const uint64_t block = spill.block(2, 0);
-  StateUse use = spill.cache.useState(block);
+  StateUse use = spill.cache.useState(block, true);
   spill.cache.publishCompositeState(block, std::make_shared<TestState>(100), false);
   spill.cache.endRequest(2);
   while (spill.cache.stateResident(block) &&
@@ -4843,7 +4879,7 @@ void testWritesShortOfARefusalHoldNothingBack() {
   spill.start(1, Spilling::prompt(1000, 6), 6);
   spill.start(2, Spilling::prompt(5000, 2), 2, KvMode::Resident);
   const uint64_t block = spill.block(2, 1);
-  StateUse use = spill.cache.useState(block);
+  StateUse use = spill.cache.useState(block, true);
   spill.cache.publishCompositeState(block, std::make_shared<TestState>(100), false);
   spill.cache.endRequest(2);
   require(spill.cache.writeThrough() == 6 && spill.cache.pendingPages(kv::PageForm::Full) == 4,
@@ -5795,7 +5831,7 @@ void testAnEvictedStopNoLongerEndsTheHistorySearch() {
   cache.beginRequest(2);
   auto lookup = cache.lookup(std::span(prompt).first(4 * KvCache::pageTokens + 1), {});
   require(lookup.state && admitRestore(cache, 2, lookup).granted(), "the second point did not restore");
-  auto use = cache.useState(lookup.state->kvBlock());
+  auto use = cache.useState(lookup.state->kvBlock(), true);
   lookup = {};
   // Refresh the first point and queue a request that needs it.
   const auto first = std::span(prompt).first(2 * KvCache::pageTokens + 1);
@@ -6952,7 +6988,7 @@ void testARunningTurnsReplayPointLeavesItsJunctionAPoint() {
             "fixture: a turn's pages were refused");
     cache.publishCommittedBlocks(turn, tokens, (turn + 4) * KvCache::pageTokens, {});
     const uint64_t left = junction ? publish(turn, junction) : 0;
-    use.emplace(cache.useState(cache.blockAt(turn, (turn + 4) * KvCache::pageTokens)));
+    use.emplace(cache.useState(cache.blockAt(turn, (turn + 4) * KvCache::pageTokens), true));
     static_cast<void>(publish(turn, turn + 4));
     return left;
   };
@@ -7023,7 +7059,7 @@ void testAForkedJunctionStaysAPointWhileItsTurnRuns() {
             "fixture: a request's pages were refused");
     cache.publishCommittedBlocks(request, tokens, pages * KvCache::pageTokens, {});
     const uint64_t left = junction ? publish(request, junction) : 0;
-    use.emplace(cache.useState(cache.blockAt(request, pages * KvCache::pageTokens)));
+    use.emplace(cache.useState(cache.blockAt(request, pages * KvCache::pageTokens), true));
     static_cast<void>(publish(request, pages));
     return left;
   };
@@ -8382,7 +8418,7 @@ void testAPageNeedTakesTheLeafUnderHistoryThatHoldsNoPage() {
   require(lookup.state && lookup.resumeBoundary() == prompt.size() && admitRestore(cache, 2, lookup).granted(),
           "fixture: the second turn did not resume at the prompt's end");
   publish(2, next);
-  const StateUse replayPoint = cache.useState(cache.blockAt(2, next.size()));
+  const StateUse replayPoint = cache.useState(cache.blockAt(2, next.size()), true);
   require(cache.snapshot().stateCache.entries == 3 && storage.allocatedBytes() == 5 * 100,
           "fixture: the pool is not full of 5 pages under 3 states");
   const Admitted grown = admitTokens(cache, 2, next.size() + 1);
@@ -8898,7 +8934,7 @@ void testInUseUnitsComeOnlyWithReachInUse() {
   CacheFixture fixture;
   fixture.publish(1);
   fixture.publish(3);
-  StateUse use = fixture.cache.useState(fixture.blocks[3]);
+  StateUse use = fixture.cache.useState(fixture.blocks[3], true);
   const auto units = [&](ReclaimClass reach) {
     const ClaimSpec claim{.reach = reach};
     const VictimQuery query = test::query(claim, {.stateBuffers = 1});
@@ -9036,7 +9072,7 @@ void growPastAStateWrite(bool checkpoints, bool inUse, bool inFlight) {
       cache.publishCompositeState(inner, std::make_shared<TieredState>(control), true);
     cache.publishCompositeState(leaf, std::make_shared<TieredState>(control), !checkpoints && id == 1);
     if (inUse)
-      uses.push_back(cache.useState(leaf));
+      uses.push_back(cache.useState(leaf, true));
   }
   static_cast<void>(cache.releaseEmptyExtents(false));
   const uint64_t extent = storage.extentPages() * 100, need = 4 * extent;
@@ -9406,7 +9442,7 @@ void testReclaimCountsDoNotGrowWithTheCache() {
     std::vector<uint64_t> last;
     for (uint64_t id = 1; id <= conversations; ++id)
       last.push_back(cacheConversation(cache, id, 4, std::make_shared<TieredState>(control)));
-    const StateUse use = cache.useState(last[1]);
+    const StateUse use = cache.useState(last[1], true);
     std::vector<uint32_t> prompt(4 * KvCache::pageTokens + 1);
     std::iota(prompt.begin(), prompt.end(), 1000 * conversations);
     const CacheProbe waiting = cache.probe(prompt, {});
@@ -9463,7 +9499,7 @@ void testTakesDoNotGrowWithTheCache() {
     std::vector<uint64_t> last;
     for (uint64_t id = 1; id <= conversations; ++id)
       last.push_back(cacheConversation(cache, id, 4, std::make_shared<TieredState>(control)));
-    const StateUse use = cache.useState(last[1]);
+    const StateUse use = cache.useState(last[1], true);
     std::vector<uint32_t> prompt(4 * KvCache::pageTokens + 1);
     std::iota(prompt.begin(), prompt.end(), 1000 * conversations);
     const CacheProbe waiting = cache.probe(prompt, {});
@@ -9532,7 +9568,7 @@ void testLeafFollowsTheUseOfAStateBelowIt() {
           "the state's block did not leave RAM with its state on the SSD");
   cache.checkInvariants();
   {
-    const StateUse use = cache.useState(last);
+    const StateUse use = cache.useState(last, true);
     cache.checkInvariants();
   }
   cache.checkInvariants();
@@ -10402,6 +10438,7 @@ int main() {
     testPromotionIdentityAndDenial();
     testPromotionNeverDropsAUniqueState();
     testOpportunisticReplyGoesWithoutAWrite();
+    testAReplayPointNoUseKeepsGoesFirstWithoutAWrite();
     testRepublicationKeepsTheDiskCopy();
     testLostStatesAreCounted();
     testDiskReplacementSpansStatesAndKv();

@@ -1698,8 +1698,8 @@ constexpr uint32_t kGroupFixtureRows = 2 * model::ExecutionLimits::prefillTokenB
 // prefilled in three commands, then on the same pages and lane in one, as
 // text and, on a target that serves vision, with an image across the first
 // chunk's end, which the group encodes in its first chunk and injects in
-// both; then two lanes, one of whose rows end in the group's first chunk,
-// each against commands of the group's chunks.
+// both; then two lanes, the first of whose rows end in the group's first
+// chunk off an attention tile, each against commands of the group's chunks.
 void requirePrefillGroupMatchesItsChunks(model::Runtime &executor, const kv::PageStorage &pages,
                                          const model::QwenStateStorage &states, std::span<const uint32_t> chat,
                                          bool vision) {
@@ -1804,11 +1804,14 @@ void requirePrefillGroupMatchesItsChunks(model::Runtime &executor, const kv::Pag
 
   // Two lanes in one group, the first lane's rows all in its first chunk:
   // each lane leaves what it leaves in commands of the group's chunks, the
-  // first lane's command the first chunk's.
-  constexpr uint32_t firstRows = chunk / 2, secondRows = chunk + chunk / 2;
-  const std::array<std::vector<uint32_t>, 2> lanePages{pageRange(0, firstRows / kv::kPageTokens),
-                                                       pageRange(firstRows / kv::kPageTokens,
-                                                                 secondRows / kv::kPageTokens)};
+  // first lane's command the first chunk's. The first lane's rows end off an
+  // attention tile, so the chunk ends after the second lane's whole tiles in
+  // it, 1024 rows, its last 4 rows empty (model::chunkPartRows).
+  constexpr uint32_t firstRows = chunk / 2 - 4, secondRows = chunk + chunk / 2;
+  constexpr uint32_t secondCut = (chunk - firstRows) / SPLASH_ATTENTION_TILE_ROWS * SPLASH_ATTENTION_TILE_ROWS;
+  constexpr uint32_t firstPages = (firstRows + kv::kPageTokens - 1) / kv::kPageTokens;
+  const std::array<std::vector<uint32_t>, 2> lanePages{pageRange(0, firstPages),
+                                                       pageRange(firstPages, secondRows / kv::kPageTokens)};
   struct Part final {
     uint32_t lane;
     uint32_t begin;
@@ -1864,8 +1867,8 @@ void requirePrefillGroupMatchesItsChunks(model::Runtime &executor, const kv::Pag
     }
   };
   startLanes({511, 512});
-  const std::array<Part, 2> firstChunk{{{0, 0, firstRows}, {1, 0, chunk - firstRows}}};
-  const std::array<Part, 1> secondChunk{{{1, chunk - firstRows, secondRows}}};
+  const std::array<Part, 2> firstChunk{{{0, 0, firstRows}, {1, 0, secondCut}}};
+  const std::array<Part, 1> secondChunk{{{1, secondCut, secondRows}}};
   const std::vector<ModelStepResult> firstCommand = command({511, 512}, firstChunk);
   const std::vector<ModelStepResult> secondCommand = command({511, 512}, secondChunk);
   const std::array<LaneState, 2> chunkedLanes{laneState(0, firstCommand[0].scoreLogits),
@@ -5339,7 +5342,7 @@ constexpr uint32_t kSiblingSparseBoundary = 65 * kv::kPageTokens;
 // whose tree mask the page prompts hold, its lists every block. Past the
 // index's budget (kSiblingSparseBoundary) two lanes select their blocks
 // along their paths (ops::BlockIndexer::addTreeSelect) and attend through
-// lists of them, a tile's list the union of its rows' blocks: a sibling's
+// lists of them, a part's list the union of its rows' blocks: a sibling's
 // selection moves a path row's blocks to other steps and splits of the list,
 // whose fp32 sums then run in another order (q8_flash_attention_metal_test's
 // treeAgainstChains reads the same at 4094 tokens). There the two steps agree
@@ -7438,6 +7441,44 @@ void warmupEos(model::RuntimeContext context, model::LoadedModel &model) {
             << " decode_stop=" << decodeStop << '\n';
 }
 
+// The runtime's step scratch given back and taken again while it holds no
+// request, as an idle engine's goes with its weights (model::StepScratch),
+// holds what a constructed one's does: a prompt's prefill and first decode
+// cycle select from the same logits, bit for bit, and commit the same tokens.
+void requireStepScratchComesBackWhole(model::Runtime &executor, const metal::MetalBackend &backend,
+                                      std::span<const uint32_t> prompt, const std::vector<uint32_t> &pages) {
+  struct Run final {
+    std::vector<std::vector<float>> prefill, decode;
+    std::vector<uint32_t> tokens;
+    bool operator==(const Run &) const = default;
+  };
+  const auto run = [&] {
+    Run result;
+    beginCold(executor, makeRequest(1, std::vector<uint32_t>(prompt.begin(), prompt.end()), 16), 0);
+    model::RuntimeInstrumentation::captureTargetLogits(executor, true);
+    static_cast<void>(model::RuntimeInstrumentation::takeTargetLogits(executor));
+    ModelStepResult prefilled = prefillChunk(executor, 1, 0, prompt, pages);
+    result.prefill = model::RuntimeInstrumentation::takeTargetLogits(executor);
+    result.tokens = firstStep(executor, std::move(prefilled), 1, prompt.size(), pages).outputTokens;
+    result.decode = model::RuntimeInstrumentation::takeTargetLogits(executor);
+    model::RuntimeInstrumentation::captureTargetLogits(executor, false);
+    executor.end(1);
+    return result;
+  };
+  const Run constructed = run();
+  model::WeightMemory &scratch = *executor.stepScratch();
+  const uint64_t held = backend.memoryStats().allocatedBytes;
+  scratch.release();
+  const uint64_t left = backend.memoryStats().allocatedBytes;
+  require(scratch.released() && left < held, "the step scratch's release freed no memory");
+  require(scratch.restore(metal::admittedWithin) && !scratch.released() &&
+              backend.memoryStats().allocatedBytes == held,
+          "the step scratch did not come back whole in one part");
+  require(!constructed.prefill.empty() && run() == constructed,
+          "a prompt after the step scratch went and came back computed other logits or tokens");
+  std::cout << "step_scratch=PASS released_mib=" << ((held - left) >> 20) << '\n';
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -7972,6 +8013,7 @@ int main(int argc, char **argv) {
     EngineRequest reusedId = makeRequest(1, {1}, 1);
     beginCold(executor, reusedId, 0);
     executor.end(1);
+    requireStepScratchComesBackWhole(executor, backend, prompt128, pageTable);
 
     // Direct score-only prefill: raw final-position logits, no sampling or
     // decode. The greedy first generated token must be the max among options.
