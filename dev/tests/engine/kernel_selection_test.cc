@@ -695,7 +695,7 @@ void int8ExpertRoutings() {
       block.up = {segment(format, slots * n, h), segment(format, n, h)};
       block.down = {segment(format, slots * h, n), segment(format, h, n)};
       const BlockMoeWeights *blocks[] = {&block};
-      const bool takes = format == GGUF_FMT_AF4G64 && name != "Inkling-2-Mini";
+      const bool takes = format == GGUF_FMT_AF4G64 && name != "Inkling-2-Mini" && !shape.ungatedRelu2;
       test::require(moeInt8Experts(shape, blocks) == takes, name + "'s " + formatName(format) + " experts " +
                                                                (takes ? "miss" : "take") + " the int8 passes");
     }
@@ -715,6 +715,13 @@ void narrowMoeSteps() {
     model::forEachFamily([&](const auto &f) {
       if (f.ffnKind != model::QwenFfnKind::SparseMoe) return;
       const MoeShape shape = f.moeBlockShape();
+      if (shape.ungatedRelu2) {
+        for (uint32_t rows = 1; rows <= SPLASH_TARGET_VERIFY_ROWS; ++rows)
+          for (const StepKind step : {StepKind::Decode, StepKind::Prefill})
+            test::require(!plans.moe(shape, QuantizedSegment::kFloat32, rows, step).narrow(),
+                          std::string(f.family) + " ungated ReLU^2 runs gathered rows");
+        return;
+      }
       for (uint32_t rows = 1; rows <= SPLASH_TARGET_VERIFY_ROWS; ++rows)
         for (const StepKind step : {StepKind::Decode, StepKind::Prefill}) {
           const MoePlan plan = plans.moe(shape, QuantizedSegment::kFloat32, rows, step);
@@ -741,6 +748,12 @@ void chainedMoeSteps() {
     model::forEachFamily([&](const auto &f) {
       if (f.ffnKind != model::QwenFfnKind::SparseMoe) return;
       const MoeShape shape = f.moeBlockShape();
+      if (shape.ungatedRelu2) {
+        for (uint32_t rows = 1; rows <= 2 * kMaximumDecodeTileRows; ++rows)
+          test::require(!plans.moe(shape, QuantizedSegment::kFloat32, rows, StepKind::Decode).configuration().chainedPasses,
+                        std::string(f.family) + " ungated ReLU^2 runs its passes apart");
+        return;
+      }
       for (uint32_t rows = 1; rows <= 2 * kMaximumDecodeTileRows; ++rows) {
         const MoeConfig c = plans.moe(shape, QuantizedSegment::kFloat32, rows, StepKind::Decode).configuration();
         const bool chains = rows <= kMaximumDecodeTileRows && (c.expertTile != MoeExpertTile::M8 || rows <= 32);

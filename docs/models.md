@@ -49,7 +49,7 @@ Ornith-1.5-122B, is its family; so are Qwen3.8-Flash-Next and Qwen4-35B-A3B, of
 one architecture (GGUF `qwen4exp`; `qwen4_exp_text` and `qwen4_moe_text`
 checkpoints). A layout type
 (`Qwen3_8.hpp`, `Qwen3_6Moe.hpp`, `Qwen4Exp.hpp`, `Flint.hpp`,
-`Inkling2Loop.hpp` in `runtime/model/`) is an architecture, whose code its
+`Inkling2Loop.hpp`, `NemotronH.hpp` in `runtime/model/`) is an architecture, whose code its
 families share, and each family is a value of it in one list,
 `model::kFamilies` (`ModelDescriptor.hpp`):
 another size of an architecture is one more value there, built by the
@@ -93,6 +93,15 @@ the relative bias, clips, softcaps, routing and the rest where it states
 them), its clip and log-scaling alpha as F32 values. Its vocabulary keeps
 no mask token: its draft reads its last unused special token,
 `<|unused_200056|>` ([Drafts](#drafts)).
+Nemotron-Cascade-3-30B-A3B (`nemotron_h`, GGUF `nemotron_h_moe`, `NemotronH.hpp`)
+uses a flat configuration held key by key to its 52 single-block layers
+(`hybrid_override_pattern`: 23 Mamba-2 SSM layers, 23 ungated ReLU² MoE layers
+of 128 routed experts taking 6 per token plus 1 dense ReLU² shared expert, and 6
+NoPE attention layers of 32 query and 2 KV heads of 128). Its Mamba-2 state is
+kept in exact FP32 (so `--cached-states` never quantizes its SSM state), it
+serves up to 1,010,000 tokens of its 1,048,576-token window, and it decodes
+draftlessly until a compatible draft is supplied ([Nemotron-Cascade-3
+checkpoints](#nemotron-cascade-3-checkpoints)).
 An MLX target must declare `quantization` in `config.json` in formats it loads
 ([MLX targets](#mlx-targets)). Every start checks the configuration again.
 Remote Python code is not loaded.
@@ -452,6 +461,27 @@ gate's down projection BF16 and its forget and gain F32, of the release's
 BF16 values, so all of them load as BF16. A checkpoint's MTP head is not loaded;
 its vision tower is ([Vision](#vision)). Where a checkpoint and a GGUF hold
 the same values, the images are the same bytes (`gguf-preparation`).
+
+## Nemotron-Cascade-3 checkpoints
+
+Nemotron-Cascade-3-30B-A3B loads from three formats into the same runtime images
+(`NemotronHSafetensors.cpp`, `NemotronHGguf.cpp`):
+
+- Hugging Face BF16 safetensors (`nvidia/Nemotron-Labs-Cascade-3-30B-A3B`,
+  `backbone.*`): per-expert `mixer.experts.{e}.{up,down}_proj.weight`, dense
+  `shared_experts`, BF16 Mamba-2 `A_log` (converted on load to `-exp(A_log)`),
+  `D`, `dt_bias`, `norm.weight` and `[6144, 1, 4]` `conv1d.weight`, and F32
+  router bias `mixer.gate.e_score_correction_bias`. Unquantized projections load
+  as BF16 by default and as Q8_0 under `--weights auto` ([16-bit
+  weights](#16-bit-weights)).
+- MLX safetensors conversions (such as 8-bit affine checkpoints): stacked
+  `mixer.switch_mlp.fc1` / `fc2` experts and `[6144, 4, 1]` `conv1d.weight`
+  (same flat memory layout as `[6144, 1, 4]`).
+- GGUF (`nemotron_h_moe`): `gguf.nemotron_text_config` reconstructs the flat
+  `nemotron_h` configuration and `hybrid_override_pattern` from the header's
+  per-layer `attention.head_count_kv` and `feed_forward_length` arrays, and
+  `gguf.tokenizer_files` derives its Tekken tokenizer (`gpt2/tekken` and
+  `gpt2/pixtral` profiles, `ignore_merges: true`, optional `add_bos_token`).
 
 ## GGUF targets
 
@@ -914,7 +944,9 @@ implement, and Q2_0 keeps a Q2_0 token table the rotation cannot gather.
 
 ## Drafts
 
-Every model decodes with a DFlash2 draft. Each family names the repository
+Most families decode with a DFlash2 draft; a family whose `draft_repo` is empty
+(`Nemotron-Cascade-3-30B-A3B`) decodes directly from the target, one token per
+step, unless `--draft-model` names a compatible draft. Each drafted family names the repository
 of the DFlash2 checkpoint trained for it (`families.FAMILIES`), which holds
 it as the release publishes it: `config.json` and BF16 `model.safetensors`
 (or the shards its index names), and `mask_embedding.safetensors` when the
@@ -1651,6 +1683,12 @@ format of the family its installation found, which the assembly records:
   `<tool_call>NAME<arg_key>K</arg_key><arg_value>V</arg_value></tool_call>`,
   each tag a token; `<|end_of_text|>`, `<|user|>`, `<|observation|>` and
   `<|developer|>` stop.
+- Nemotron's (`NEMOTRON`, `Nemotron-Cascade-3-30B-A3B`): the generation prompt
+  opens `<think>` when thinking is enabled and closes it (`<think></think>`)
+  when disabled; `</think>` (token 13) closes reasoning, calls are Qwen3-Coder's
+  XML (`QWEN_XML`, `<tool_call>` token 14, which also closes reasoning if
+  emitted without `</think>`), and `</s>` (token 2) and `<|im_end|>` (token 11)
+  stop.
 - Inkling 2's (`INKLING2`): the template appends no generation prompt, and the
   model opens each of its messages itself, `<|message_model|>`, a content kind
   and its text, closed by `<|end_message|>`; it may name a message before its

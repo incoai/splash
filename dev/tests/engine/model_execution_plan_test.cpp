@@ -38,6 +38,7 @@ using splash::test::require;
 // Qwen hybrid's.
 template <class Layout> void requireLayout(const Layout &layout) { model::requireQwenLayout(layout); }
 void requireLayout(const model::Inkling2LoopLayout &layout) { model::requireInkling2Layout(layout); }
+void requireLayout(const model::NemotronHLayout &layout) { model::requireNemotronHLayout(layout); }
 
 template <class Weights>
 model::DFlashDraftLayout draftOf() {

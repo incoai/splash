@@ -86,6 +86,37 @@ template [[host_name("moe_expert_gguf_m8k2_down_s0")]] kernel MoeExpertGgufKerne
 template [[host_name("moe_expert_gguf_m64_down")]] kernel MoeExpertGgufKernel moe_expert_gguf_down<64, 1, 1>;
 template [[host_name("moe_expert_gguf_m64_down_s0")]] kernel MoeExpertGgufKernel moe_expert_gguf_down<64, 0, 1>;
 
+// The ungated ReLU^2 up pass (projection 1, no gate tensor): computes
+// bf16(max(bf16(v), 0)^2) for models with ungated ReLU^2 MoE experts.
+template <ushort Rows, uint Shared, ushort Partitions>
+kernel void moe_expert_gguf_up_relu2(device bfloat *input [[buffer(0)]],
+                                     device const MoeTileDescriptor *tiles [[buffer(1)]],
+                                     device const uint *tile_count [[buffer(2)]], device uchar *sw0 [[buffer(3)]],
+                                     device uchar *sw1 [[buffer(4)]], device uchar *smeta [[buffer(5)]],
+                                     device bfloat *output [[buffer(6)]], device const uint *slots [[buffer(7)]],
+                                     device const float *expert_scales [[buffer(8)]],
+                                     constant MoeGgufExpertParams &p [[buffer(9)]],
+                                     constant ulong *chunks [[buffer(10)]],
+                                     uint2 group [[threadgroup_position_in_grid]],
+                                     uint simd_lane [[thread_index_in_simdgroup]],
+                                     uint simd_group [[simdgroup_index_in_threadgroup]]) {
+  alignas(16) threadgroup half stage[Partitions * kStagedStages];
+  threadgroup half2 tl[kQuantPairTableEntries];
+  moe_gguf_expert_tile<Rows, Shared, 1, Partitions>(
+      input, tiles, tile_count, sw0, sw1, smeta, slots, expert_scales, p, chunks, group, simd_lane, simd_group, stage,
+      tl,
+      [&](ulong o, float v) {
+        const float r = max(float(bfloat(v)), 0.0f);
+        output[o] = bfloat(r * r);
+      },
+      moe_formats<2>(), kMoeColumnTiles);
+}
+template [[host_name("moe_expert_gguf_m8_up_relu2_s0")]] kernel MoeExpertGgufKernel moe_expert_gguf_up_relu2<8, 0, 1>;
+template [[host_name("moe_expert_gguf_m8k2_up_relu2_s0")]] kernel MoeExpertGgufKernel moe_expert_gguf_up_relu2<8, 0, 2>;
+template [[host_name("moe_expert_gguf_m16_up_relu2_s0")]] kernel MoeExpertGgufKernel moe_expert_gguf_up_relu2<16, 0, 1>;
+template [[host_name("moe_expert_gguf_m32_up_relu2_s0")]] kernel MoeExpertGgufKernel moe_expert_gguf_up_relu2<32, 0, 1>;
+template [[host_name("moe_expert_gguf_m64_up_relu2_s0")]] kernel MoeExpertGgufKernel moe_expert_gguf_up_relu2<64, 0, 1>;
+
 // The gate and up passes in one (ops/MoE.cpp): threadgroup (x, y) runs a gate simdgroup and an up simdgroup on the same
 // 32 columns of tile y, grid (N / 32, tiles), each through its own stage in its own pass's formats, as in
 // moe_gguf_expert_tile. Every pass ends in a tail that leaves cores idle; one pass of gate and up has one tail, which

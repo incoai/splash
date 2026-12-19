@@ -44,22 +44,30 @@ PreparedInput Normalization::addRms(metal::CommandGraph &graph,
                                     const NormWeights &weight,
                                     metal::MetalBuffer output, uint32_t width,
                                     uint32_t rows, LinearScratch scratch,
-                                    LinearInput layout) {
+                                    LinearInput layout, float epsilon) {
+  std::string_view epsSuffix;
+  if (epsilon == float(SPLASH_RMS_EPSILON))
+    epsSuffix = "";
+  else if (epsilon == float(SPLASH_RMS_EPSILON_E5))
+    epsSuffix = "_e5";
+  else
+    throw std::invalid_argument("unsupported RMS norm epsilon");
   const uint64_t bytes = uint64_t{rows} * width * 2;
   requireBytes(input, bytes, "norm input");
   requireBytes(output, bytes, "norm output");
   if (layout != LinearInput::Plain) {
     requireTableScratch(scratch, layout, width, rows);
-    graph.add(normKernel(std::string("norm_rms") + tableSuffix(layout) + "_decode", weight, width),
+    graph.add(normKernel(std::string("norm_rms") + tableSuffix(layout) + "_decode" + std::string(epsSuffix), weight,
+                         width),
               {input, weight.buffer, output, scratch.input, scratch.sums}, width, {rows, 1, 1});
     return {std::move(output), layout};
   }
   if (rows <= SPLASH_STAGED_NORM_ROWS && width <= SPLASH_STAGED_NORM_WIDTH && width % 4 == 0)
-    graph.add(normKernel("norm_rms_staged", weight, width), {std::move(input), weight.buffer, output},
-              width, {rows, 1, 1}, {SPLASH_STAGED_NORM_THREADS, 1, 1});
+    graph.add(normKernel(std::string("norm_rms_staged") + std::string(epsSuffix), weight, width),
+              {std::move(input), weight.buffer, output}, width, {rows, 1, 1}, {SPLASH_STAGED_NORM_THREADS, 1, 1});
   else
-    graph.add(normKernel("norm_rms", weight, width), {std::move(input), weight.buffer, output},
-              width, {rows, 1, 1});
+    graph.add(normKernel(std::string("norm_rms") + std::string(epsSuffix), weight, width),
+              {std::move(input), weight.buffer, output}, width, {rows, 1, 1});
   return {};
 }
 

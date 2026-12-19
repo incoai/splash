@@ -210,6 +210,14 @@ INKLING2_PATTERN = (
     r"(?i:'s|'t|'re|'ve|'m|'ll|'d)?"
     r"|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+"
 )
+# Tekken (Nemotron-H's): no normalizer, single digits, and BPE that takes a
+# piece already in the vocabulary whole (ignore_merges), as Cascade-3's
+# tokenizer.json states. GGUF converters name it tekken or pixtral.
+TEKKEN_PATTERN = (
+    r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+"
+    r"|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*"
+    r"|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+"
+)
 # Each GGUF tokenizer profile (tokenizer.ggml.pre) Splash derives a tokenizer
 # for: the patterns that split text, each isolating its matches, in order;
 # whether text is NFC-normalized before them; and whether its BPE takes a
@@ -220,6 +228,8 @@ TOKENIZER_PROFILES = {
     "qwen4": ((QWEN35_PATTERN,), False, True),
     "flint": (FLINT_PATTERNS, False, False),
     "inkling2": ((INKLING2_PATTERN,), False, True),
+    "tekken": ((TEKKEN_PATTERN,), False, True),
+    "pixtral": ((TEKKEN_PATTERN,), False, True),
 }
 # The GGUF token types (llama_token_type) a byte-level BPE vocabulary uses:
 # control tokens are special added tokens, user-defined ones added tokens
@@ -254,14 +264,10 @@ def tokenizer_files(metadata):
     )
     from tokenizers import models as token_models
 
+    pre = metadata.require("tokenizer.ggml.pre", str)
     if (
         metadata.require("tokenizer.ggml.model", str) != "gpt2"
-        or (
-            profile := TOKENIZER_PROFILES.get(
-                metadata.require("tokenizer.ggml.pre", str)
-            )
-        )
-        is None
+        or (profile := TOKENIZER_PROFILES.get(pre)) is None
     ):
         raise ModelError(
             "unsupported GGUF tokenizer profile; expected gpt2/"
@@ -290,9 +296,20 @@ def tokenizer_files(metadata):
         if not isinstance(merge, str) or len(parts := merge.split(" ")) != 2:
             raise ModelError("invalid GGUF BPE merge")
         pairs.append(tuple(parts))
-    for key in ("tokenizer.ggml.add_bos_token", "tokenizer.ggml.add_eos_token"):
-        if metadata.values.get(key, False) is not False:
-            raise ModelError("GGUF automatic BOS/EOS insertion is unsupported: " + key)
+    # Tekken GGUFs (llama.cpp convert_hf_to_gguf) set add_bos_token=True from
+    # tokenizer.json's TemplateProcessing; chat prompts tokenize with
+    # add_special_tokens=False so BOS is only inserted on raw completions.
+    add_bos = metadata.values.get("tokenizer.ggml.add_bos_token", False)
+    if add_bos not in (False, True) or (
+        add_bos is True and pre not in ("tekken", "pixtral")
+    ):
+        raise ModelError(
+            "GGUF automatic BOS/EOS insertion is unsupported: tokenizer.ggml.add_bos_token"
+        )
+    if metadata.values.get("tokenizer.ggml.add_eos_token", False) is not False:
+        raise ModelError(
+            "GGUF automatic BOS/EOS insertion is unsupported: tokenizer.ggml.add_eos_token"
+        )
     try:
         backend = Tokenizer(
             token_models.BPE(
@@ -342,6 +359,14 @@ def tokenizer_files(metadata):
             raise ModelError("invalid GGUF special token: " + key)
         return tokens[index]
 
+    bos_token = special_token("bos", optional=not add_bos)
+    if add_bos:
+        bos_id = metadata.require("tokenizer.ggml.bos_token_id", int)
+        backend.post_processor = processors.TemplateProcessing(
+            single=f"{bos_token} $A",
+            pair=f"{bos_token} $A {bos_token} $B",
+            special_tokens=[(bos_token, bos_id)],
+        )
     template = metadata.require("tokenizer.chat_template", str)
     if not template.strip():
         raise ModelError("GGUF chat template is empty")
@@ -351,7 +376,7 @@ def tokenizer_files(metadata):
             text_architecture(metadata) + ".context_length"
         ),
         "clean_up_tokenization_spaces": False,
-        "bos_token": special_token("bos", optional=True),
+        "bos_token": bos_token,
         "eos_token": special_token("eos"),
         "pad_token": special_token("padding", optional=True),
         "added_tokens_decoder": {
@@ -394,6 +419,10 @@ def model_config(metadata, vision=None):
         "num_key_value_heads": "attention.head_count_kv",
         "head_dim": "attention.key_length",
     }
+    if architecture.single_blocks:
+        # Per-layer arrays hold 0 on non-attention layers; text_config derives
+        # the attention layers' KV heads and hybrid_override_pattern.
+        del fields["num_key_value_heads"]
     if architecture.moe:
         # The routed experts, which a pruned release keeps fewer of than its
         # family; the engine plans, sizes and loads them by this count.
@@ -672,6 +701,74 @@ def inkling2_text_config(metadata, arch):
     }
 
 
+def nemotron_h_text_config(metadata, arch):
+    """What Nemotron-H's flat config.json states beyond the shared sizes, from
+    a nemotron_h_moe GGUF header: each layer's block type reconstructed into
+    hybrid_override_pattern ('*' where attention.head_count_kv > 0, 'E' where
+    feed_forward_length > 0, else 'M'), the attention layers' KV heads, Mamba-2
+    dimensions, MoE routing and shared expert sizes, RMS norm epsilon, and EOS."""
+
+    def key(name):
+        return f"{arch}.{name}"
+
+    layers = loaded_layers(metadata, arch)
+    kv_heads_per_layer = metadata.require(key("attention.head_count_kv"), list)
+    ffn_per_layer = metadata.require(key("feed_forward_length"), list)
+    if (
+        len(kv_heads_per_layer) != layers
+        or len(ffn_per_layer) != layers
+        or any(type(v) is not int or v < 0 for v in kv_heads_per_layer)
+        or any(type(v) is not int or v < 0 for v in ffn_per_layer)
+    ):
+        raise ModelError("invalid GGUF metadata: per-layer Nemotron-H block arrays")
+    attn_layers = [i for i, v in enumerate(kv_heads_per_layer) if v > 0]
+    if not attn_layers:
+        raise ModelError("invalid GGUF metadata: " + key("attention.head_count_kv"))
+    kv_heads = layer_size(metadata, arch, "attention.head_count_kv", attn_layers)
+    pattern = []
+    for i in range(layers):
+        is_attn = kv_heads_per_layer[i] > 0
+        is_ffn = ffn_per_layer[i] > 0
+        if is_attn and is_ffn:
+            raise ModelError(
+                f"invalid GGUF Nemotron-H layer {i}: both attention and FFN"
+            )
+        pattern.append("*" if is_attn else ("E" if is_ffn else "M"))
+    inner = metadata.positive(key("ssm.inner_size"))
+    mamba_heads = metadata.positive(key("ssm.time_step_rank"))
+    if inner % mamba_heads != 0:
+        raise ModelError("invalid GGUF metadata: " + key("ssm.inner_size"))
+    result = {
+        "hybrid_override_pattern": "".join(pattern),
+        "num_key_value_heads": kv_heads,
+        "layer_norm_epsilon": real(metadata, key("attention.layer_norm_rms_epsilon")),
+        "mamba_num_heads": mamba_heads,
+        "mamba_head_dim": inner // mamba_heads,
+        "ssm_state_size": metadata.positive(key("ssm.state_size")),
+        "n_groups": metadata.positive(key("ssm.group_count")),
+        "conv_kernel": metadata.positive(key("ssm.conv_kernel")),
+        "n_routed_experts": metadata.positive(key("expert_count")),
+        "num_experts_per_tok": metadata.positive(key("expert_used_count")),
+        "moe_intermediate_size": metadata.positive(key("expert_feed_forward_length")),
+        "n_shared_experts": metadata.positive(key("expert_shared_count")),
+        "moe_shared_expert_intermediate_size": metadata.positive(
+            key("expert_shared_feed_forward_length")
+        ),
+        "norm_topk_prob": metadata.require(key("expert_weights_norm"), bool),
+        "routed_scaling_factor": real(metadata, key("expert_weights_scale")),
+        "n_group": metadata.positive(key("expert_group_count")),
+        "topk_group": metadata.positive(key("expert_group_used_count")),
+        "mlp_hidden_act": "relu2",
+        "mamba_hidden_act": "silu",
+        "use_conv_bias": True,
+        "attention_bias": False,
+        "mlp_bias": False,
+        "use_bias": False,
+        "eos_token_id": metadata.require("tokenizer.ggml.eos_token_id", int),
+    }
+    return result
+
+
 def projector_type(vision):
     """The clip projector type of a vision GGUF: Qwen's state it as
     clip.projector_type, Inkling's as clip.vision.projector_type."""
@@ -822,6 +919,9 @@ class Architecture:
     # Whether its configuration is flat, the text model's at its top, as
     # Flint's is; otherwise under text_config, as Qwen's and Inkling 2's are.
     flat: bool = False
+    # Whether each layer holds a single block type (Nemotron-H: Mamba-2, MoE or
+    # attention), so attention.head_count_kv has zeros on non-attention layers.
+    single_blocks: bool = False
 
 
 # The GGUF text architectures Splash serves, by general.architecture.
@@ -841,5 +941,12 @@ ARCHITECTURES = {
     ),
     "inkling2": Architecture(
         "inkling2_loop_text", moe=True, text_config=inkling2_text_config
+    ),
+    "nemotron_h_moe": Architecture(
+        "nemotron_h",
+        moe=True,
+        text_config=nemotron_h_text_config,
+        flat=True,
+        single_blocks=True,
     ),
 }

@@ -26,7 +26,7 @@ if __name__ == "__main__" and not __package__:
     __package__ = "install"
 
 from server import serve_options
-from server.chat_format import FLINT, INKLING2, QWEN, ChatFormat
+from server.chat_format import FLINT, INKLING2, NEMOTRON, QWEN, ChatFormat
 from server.images import INKLING_IMAGES, QWEN_IMAGES, ImageFormat
 
 from . import models
@@ -56,6 +56,9 @@ FLINT_SAMPLING = SamplingDefaults(temperature=1.0, top_p=0.95, top_k=20)
 # What Inkling 2's GGUF release states (general.sampling.temp, top_p, top_k):
 # temperature 1.0 over every token.
 INKLING2_SAMPLING = SamplingDefaults(temperature=1.0, top_p=1.0, top_k=0)
+# What Nemotron-Labs Cascade-3 recommends (README.md): temperature 1.0,
+# top_p 0.95, top_k disabled (0).
+NEMOTRON_SAMPLING = SamplingDefaults(temperature=1.0, top_p=0.95, top_k=0)
 
 
 @dataclass(frozen=True)
@@ -114,12 +117,13 @@ QWEN4_TOKENIZER = TokenizerRelease(
 @dataclass(frozen=True)
 class ModelFamily:
     # The family's name, as the engine names it (each target layout's family,
-    # runtime/model/Qwen3_8.hpp, Qwen3_6Moe.hpp, Qwen4Exp.hpp, Flint.hpp and
-    # Inkling2Loop.hpp).
+    # runtime/model/Qwen3_8.hpp, Qwen3_6Moe.hpp, Qwen4Exp.hpp, Flint.hpp,
+    # Inkling2Loop.hpp and NemotronH.hpp).
     name: str
     # The repository of the DFlash2 draft released for the family, as its
-    # release publishes it (config.json and BF16 safetensors). Installations
-    # follow its default branch as they follow the target's.
+    # release publishes it (config.json and BF16 safetensors), or "" for a
+    # family served without a default draft. Installations follow its default
+    # branch as they follow the target's.
     draft_repo: str
     # How the family's model reasons and calls tools, and the tokens it
     # shares with the engine (server/chat_format.py).
@@ -204,6 +208,16 @@ FAMILIES = (
         image_format=INKLING_IMAGES,
         projectors=("BF16", "F32", "F16", "Q8_0"),
         text_fallback=True,
+    ),
+    # Nemotron-Labs Cascade-3 30B-A3B (nvidia/Nemotron-Labs-Cascade-3-30B-A3B):
+    # text-only Nemotron-H hybrid (Mamba-2, ReLU^2 MoE, NoPE attention) served
+    # without a default draft.
+    ModelFamily(
+        "Nemotron-Cascade-3-30B-A3B",
+        "",
+        NEMOTRON,
+        NEMOTRON_SAMPLING,
+        vision=False,
     ),
 )
 

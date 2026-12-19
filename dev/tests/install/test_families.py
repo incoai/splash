@@ -69,6 +69,16 @@ UNUSABLE = {
         "--strict-thinking",
         "--loop-adapter",
     },
+    "Nemotron-Cascade-3-30B-A3B": {
+        "--language-only",
+        "--ple-memory",
+        "--ple-file-cache",
+        "--sparse-kv-memory",
+        "--disable-ane",
+        "--recalibrate-ane",
+        "--max-image-pixels",
+        "--loop-adapter",
+    },
 }
 # The context each family's models serve: their native window, and the most
 # past it, with YaRN, which stretches only the Qwen families'. Inkling 2's own
@@ -78,6 +88,7 @@ CONTEXT = {
     "Flint": (262144, 262144),
     "Inkling-2-Mini": (1010000, 1010000),
     "Qwen4-35B-A3B": (1048576, 1048576),
+    "Nemotron-Cascade-3-30B-A3B": (1048576, 1048576),
 }
 
 
@@ -141,6 +152,10 @@ class OptionReportTests(unittest.TestCase):
         self.assertEqual(
             report["Qwen3.5-122B-A10B"]["sampling"],
             {"temperature": 0.6, "top_p": 0.95, "top_k": 20},
+        )
+        self.assertEqual(
+            report["Nemotron-Cascade-3-30B-A3B"]["sampling"],
+            {"temperature": 1.0, "top_p": 0.95, "top_k": 0},
         )
         # --max-context takes at most the most context any family serves.
         self.assertEqual(

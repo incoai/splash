@@ -67,6 +67,7 @@ struct CompiledAttention final {
   std::string_view suffix;
   std::string_view commitSuffix;
   kv::Formats formats = kv::kElementFormats;
+  bool qkNorm = true;
 };
 constexpr std::array kCompiledAttention{
     CompiledAttention{24, 4, 256, kv::Reads::EveryPage, true, false, 32, false, 0, "", ""},
@@ -76,6 +77,8 @@ constexpr std::array kCompiledAttention{
     CompiledAttention{16, 2, 256, kv::Reads::SelectedBlocks, true, false, 32, false, 0, "_kv2_g8_vt", "_kv2_vt",
                       kv::kElementFormats | kv::formatBit(kv::Format::Nvfp4)},
     CompiledAttention{32, 4, 128, kv::Reads::EveryPage, false, true, 64, true, 512, "_kv4_g8_d128", "_kv4_d128"},
+    CompiledAttention{32, 2, 128, kv::Reads::EveryPage, false, false, 0, true, 0, "_kv2_g16_d128", "_kv2_d128",
+                      kv::kElementFormats, false},
 };
 
 // Whether a compiled geometry's pages are a layout's: its KV heads, head
@@ -187,7 +190,8 @@ metal::BufferList projectionBindings(const CompiledAttention &compiled, Attentio
                                      metal::MetalBuffer ropeCos, metal::MetalBuffer ropeSin,
                                      metal::MetalBuffer queries,
                                      std::span<const metal::MetalBuffer> pageTables) {
-  metal::BufferList bindings{std::move(packed), queryNorm.buffer, keyNorm.buffer};
+  metal::BufferList bindings{std::move(packed)};
+  if (compiled.qkNorm) bindings.insert(bindings.end(), {queryNorm.buffer, keyNorm.buffer});
   if (variant.rotated) {
     const uint64_t bytes = rows * compiled.rotaryPairs * sizeof(float);
     requireBytes(ropeCos, bytes, "attention RoPE cosine");
@@ -367,6 +371,8 @@ void PagedAttention::addProjection(metal::CommandGraph &graph, metal::MetalBuffe
                                    std::span<const kv::ChunkedPrefillParams> sequences, const AttentionRows &rows,
                                    uint32_t queryHeads, kv::Layout layout, AttentionVariant variant) {
   const CompiledAttention &kernel = compiledAttention(queryHeads, layout, variant);
+  if (variant.rotated && !kernel.rotaryPairs)
+    throw std::invalid_argument("the attention geometry has no rotary kernel");
   const CommandRows command = commandRows(sequences, layout);
   if (pageTables.size() != sequences.size())
     throw std::invalid_argument("a q/k projection takes a page table per sequence");
@@ -378,10 +384,10 @@ void PagedAttention::addProjection(metal::CommandGraph &graph, metal::MetalBuffe
       kernel, variant, rows.rows, std::move(packed), queryNorm, keyNorm, std::move(ropeCos), std::move(ropeSin),
       std::move(queries), pageTables);
   bindings.push_back(rows.layout);
-  graph.add(qkNormKernel(kernelName(kernelFormat(layout) + "_qkv",
-                                    std::string(kernel.suffix) + (variant.rotated ? "" : "_nope")),
-                         queryNorm, keyNorm, layout.headDimension),
-            std::move(bindings), everyRow(sequences, command, rows, layer),
+  const std::string base =
+      kernelName(kernelFormat(layout) + "_qkv", std::string(kernel.suffix) + (variant.rotated ? "" : "_nope"));
+  const std::string pipeline = kernel.qkNorm ? qkNormKernel(base, queryNorm, keyNorm, layout.headDimension) : base;
+  graph.add(pipeline, std::move(bindings), everyRow(sequences, command, rows, layer),
             rowGroups(queryHeads + layout.kvHeads, command, sequences.size()), {layout.headDimension, 1, 1});
 }
 

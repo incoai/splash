@@ -119,6 +119,11 @@ ExpertLayout expertLayout(const gguf::StreamedExperts &experts, ops::MoeShape sh
   }
   for (size_t z = 0; z < layout.size(); ++z) {
     const gguf::Repack &repack = experts.projections[z];
+    if (shape.ungatedRelu2 && z == 0) {
+      if (repack.rows) throw std::invalid_argument("ungated ReLU^2 streamed experts must not carry gate weights");
+      layout[z] = {};
+      continue;
+    }
     if (repack.format >= GGUF_FMT_COUNT || repack.rows != shape.experts * rows[z] || repack.columns != columns[z])
       throw std::invalid_argument("streamed experts do not match the MoE shape");
     const QuantFormat &format = kQuantFormats[repack.format];
@@ -398,8 +403,11 @@ struct ExpertStore::Impl {
       }
       return;
     }
-    for (uint32_t z = 0; z < 3; ++z)
-      for (uint32_t p = 0; p < geometry.sourcePlanes; ++p) at[z * geometry.sourcePlanes + p] = expertAt(group, k, z, p);
+    for (uint32_t z = 0; z < 3; ++z) {
+      const bool present = sizes[block.size].layout[z].rows != 0;
+      for (uint32_t p = 0; p < geometry.sourcePlanes; ++p)
+        at[z * geometry.sourcePlanes + p] = present ? expertAt(group, k, z, p) : 0;
+    }
   }
   void readPiece(const Group &group, const Piece &piece) const;
   void stage(uint32_t block, uint32_t capacity, ExpertStoreStats::Use &use);
@@ -600,6 +608,7 @@ const ExpertStore::Impl::Group &ExpertStore::Impl::addGroup(Reads &reads, uint32
   Group &group = reads.groups.emplace_back(Group{index, expert, count, place, {}});
   for (uint32_t z = 0; z < 3; ++z) {
     const ProjectionLayout &projection = sizes[block.size].layout[z];
+    if (!projection.rows) continue;
     const gguf::Repack &repack = block.experts.projections[z];
     const uint64_t first = uint64_t{expert} * projection.rows;
     // Where the file stores each staged plane of the experts' rows: the
@@ -1226,7 +1235,8 @@ ExpertStore::ExpertStore(metal::MetalBackend &backend, StreamedBlocks streamed, 
                                 " MiB lies outside the smallest store and the store's " +
                                 std::to_string(options.memoryBytes >> 20) + " MiB");
   for (const Impl::Block &block : impl.blocks)
-    for (const gguf::Repack &projection : block.experts.projections) validateStoredPlanes(projection);
+    for (const gguf::Repack &projection : block.experts.projections)
+      if (projection.rows) validateStoredPlanes(projection);
   const uint64_t fixed = fixedBytesOf(geometry, blocks, shape);
   const uint64_t largest = options.bufferBytes && options.bufferBytes < backend.capabilities().maxBufferLengthBytes
                                ? options.bufferBytes
@@ -1271,6 +1281,12 @@ ExpertStore::ExpertStore(metal::MetalBackend &backend, StreamedBlocks streamed, 
     const uint32_t floorSlots = options.floorBytes ? static_cast<uint32_t>(slotsAt(index, floorShare)) : 0;
     for (size_t z = 0; z < 3; ++z) {
       const ProjectionLayout &projection = size.layout[z];
+      if (!projection.rows) {
+        size.load.projections[z] = {};
+        size.load.source_planes = geometry.sourcePlanes;
+        size.routed[z] = {};
+        continue;
+      }
       size.load.projections[z] = {projection.format,
                                   static_cast<uint32_t>(projection.rows),
                                   static_cast<uint32_t>(projection.columns),
@@ -1318,6 +1334,13 @@ ExpertStore::ExpertStore(metal::MetalBackend &backend, StreamedBlocks streamed, 
                                      : backend.reserveBuffer(bytes, metal::BufferStorage::Shared, label));
       for (size_t z = 0; z < 3; ++z) {
         const std::array<uint64_t, 3> &regionBytes = size.layout[z].planes;
+        if (!regionBytes[0]) {
+          const metal::MetalBuffer dummy = backend.view(buffer, 0, std::min<uint64_t>(buffer.sizeBytes(), 64));
+          planes.push_back(dummy);
+          planes.push_back(dummy);
+          planes.push_back(dummy);
+          continue;
+        }
         const metal::MetalBuffer meta = backend.view(buffer, regions[z][2], held * regionBytes[2]);
         planes.push_back(backend.view(buffer, regions[z][0], held * regionBytes[0]));
         planes.push_back(regionBytes[1] ? backend.view(buffer, regions[z][1], held * regionBytes[1]) : meta);

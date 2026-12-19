@@ -77,12 +77,14 @@ public:
                        uint32_t rows, float epsilon, FloatOutput outputElement = FloatOutput::BFloat16);
   // Also writes the consumer's `layout` table into `scratch` when it is not
   // Plain, and throws when `scratch` cannot hold it; returns what the
-  // scratch then describes.
+  // scratch then describes. `epsilon` selects SPLASH_RMS_EPSILON (1e-6) or
+  // SPLASH_RMS_EPSILON_E5 (1e-5).
   static PreparedInput addRms(metal::CommandGraph &graph, metal::MetalBuffer input,
                               const NormWeights &weight, metal::MetalBuffer output,
                               uint32_t width, uint32_t rows,
                               LinearScratch scratch = {},
-                              LinearInput layout = LinearInput::Plain);
+                              LinearInput layout = LinearInput::Plain,
+                              float epsilon = SPLASH_RMS_EPSILON);
 };
 
 } // namespace splash::ops

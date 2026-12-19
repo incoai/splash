@@ -139,12 +139,22 @@ struct QwenBufferPool final {
     if (cell->buffers().stateBase)
       into.push_back(std::move(cell));
   }
+  // Takes back a draft ring or window unless it is the empty draftless sentinel.
+  static void giveRing(std::vector<std::shared_ptr<DFlashDraftRing>> &into, std::shared_ptr<DFlashDraftRing> ring) {
+    if (!ring->layers().empty())
+      into.push_back(std::move(ring));
+  }
+  static void giveWindow(std::vector<std::shared_ptr<DFlashContextWindow>> &into,
+                         std::shared_ptr<DFlashContextWindow> window) {
+    if (window->buffer())
+      into.push_back(std::move(window));
+  }
   // Takes back the buffers of a cached state.
   void give(QwenCachedBuffers buffers) {
     if (!open)
       return;
     giveCell(cachedCells, std::move(buffers.gdn));
-    windows.push_back(std::move(buffers.window));
+    giveWindow(windows, std::move(buffers.window));
   }
 };
 
@@ -508,6 +518,9 @@ private:
   std::shared_ptr<StateStaging> staging_;
   // Every lane's and state's cell when cells have no bytes; null otherwise.
   std::shared_ptr<QwenGdnCell> emptyCell_;
+  // Shared empty ring and context window for draftless models; null otherwise.
+  std::shared_ptr<DFlashDraftRing> emptyRing_;
+  std::shared_ptr<DFlashContextWindow> emptyWindow_;
 };
 
 } // namespace splash::model
