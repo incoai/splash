@@ -23,7 +23,7 @@ namespace splash::engine {
 
 struct RuntimeCacheIdentity;
 
-enum class WarmupStepStatus { Pending, Complete, MemoryLimited };
+enum class WarmupStepStatus { Pending, Complete, MemoryLimited, Prepared };
 
 struct WarmupReport {
   WarmupStepStatus maximumPrefill = WarmupStepStatus::Pending;

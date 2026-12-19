@@ -2,6 +2,7 @@
 
 #include "AwakeClock.hpp"
 #include "engine/DiskLabels.hpp"
+#include "engine/MemoryPlan.hpp"
 #include "StderrLine.hpp"
 
 #include <algorithm>
@@ -222,6 +223,8 @@ CacheAdoption Cache::adopt(std::vector<PersistedKv> blocks, std::vector<Persiste
     ++result.dropped;
   }
   recency_.continueAfter(lastUsed);
+  // Nothing says how long ago they were used: idle, until a request uses them.
+  idleSince_ = recency_.value();
   kv_.continueIdsAfter(highestId);
   // A lower limit than the earlier process had takes the oldest copies.
   result.dropped += fitDiskLimit();
@@ -419,8 +422,7 @@ PageTableState Cache::pageTable(uint64_t requestId) const {
   return {active.pages, active.windows, active.revision, active.firstChanged};
 }
 
-PageTableView Cache::cutPageTable(uint64_t requestId) {
-  Request &active = request(requestId);
+void Cache::leavePassedUnits(Request &active) {
   // The units of the blocks the window passed leave the lane's tables, the
   // entry absent before the pages go: the pages are free once no other
   // lane, and no state's tail, holds them.
@@ -431,6 +433,11 @@ PageTableView Cache::cutPageTable(uint64_t requestId) {
           pool_.releasePage(page, false);
       pagesChanged(active, active.windowFrom);
     }
+}
+
+PageTableView Cache::cutPageTable(uint64_t requestId) {
+  Request &active = request(requestId);
+  leavePassedUnits(active);
   if (active.dirtyFrom) {
     ++active.revision;
     active.firstChanged = *active.dirtyFrom;
@@ -501,12 +508,15 @@ uint32_t Cache::publishCommittedBlocks(uint64_t requestId,
   if (fullBlocks < active.cachedBlocks.size())
     throw std::logic_error("committed KV history moved backwards");
   uint32_t swappedTokens = 0;
+  // One window buffer for the whole publish: insert() copies it, and the
+  // replacePage branch below reads it, both before the next refill.
+  std::vector<uint32_t> writerWindow;
   while (active.cachedBlocks.size() < fullBlocks) {
     const uint32_t logical = static_cast<uint32_t>(active.cachedBlocks.size());
     const uint64_t parent = logical ? active.cachedBlocks.back() : 0;
     const uint32_t begin = logical * KvCache::pageTokens;
     identity.images = spansFrom(identity.images, begin);
-    const std::vector<uint32_t> writerWindow = windowAt(active, logical);
+    windowAtInto(active, logical, writerWindow);
     auto inserted =
         kv_.insert(parent, exactTokens.subspan(begin, KvCache::pageTokens), active.pages[logical],
                    blockIdentity(begin, KvCache::pageTokens, identity.images, identity.salt), writerWindow);
@@ -595,6 +605,21 @@ bool Cache::stateTailPresent(uint64_t kvBlock, std::optional<uint64_t> lane) {
   return false;
 }
 
+Cache::TailHold::TailHold(Cache &cache, uint64_t kvBlock, std::optional<uint64_t> lane) : cache_(cache) {
+  const std::optional<KvCache::TailUnits> units = cache.tailUnits(kvBlock, lane);
+  if (!units) {
+    ++cache.refusedStates_;
+    return;
+  }
+  cache.kv_.holdTail(kvBlock, true, *units);
+  block_ = kvBlock;
+}
+
+Cache::TailHold::~TailHold() {
+  if (block_)
+    cache_.kv_.holdTail(block_, false);
+}
+
 void Cache::publishCompositeState(uint64_t kvBlock,
                                   std::shared_ptr<const CompositeState> state,
                                   bool checkpoint, std::optional<uint64_t> lane) {
@@ -641,6 +666,9 @@ TokenAdmission Cache::ensureTokens(uint64_t requestId, uint64_t tokenCount,
   const auto previousSize = static_cast<uint32_t>(active.pages.size());
   if (needed <= previousSize)
     return {};
+  // Before the cut its command reads: a prefill's next chunk holds no unit
+  // of the last beside its own.
+  leavePassedUnits(active);
   // Each new block's pages, base page first, all or none.
   std::vector<uint32_t> acquired;
   const uint32_t count = needed - previousSize, kept = held[static_cast<size_t>(kv::PageForm::Full)];
@@ -663,9 +691,14 @@ TokenAdmission Cache::ensureTokens(uint64_t requestId, uint64_t tokenCount,
 
 std::vector<uint32_t> Cache::windowAt(const Request &active, uint32_t index) {
   std::vector<uint32_t> window;
+  windowAtInto(active, index, window);
+  return window;
+}
+
+void Cache::windowAtInto(const Request &active, uint32_t index, std::vector<uint32_t> &window) {
+  window.clear();
   for (const std::vector<uint32_t> &table : active.windows)
     window.push_back(table[index]);
-  return window;
 }
 
 uint32_t Cache::windowStart(const Request &active) const noexcept {
@@ -786,9 +819,9 @@ uint32_t Cache::residentChainPages(std::span<const uint64_t> chain) const {
   return pages;
 }
 
-Need Cache::growthNeed(uint32_t blocks) const {
+Need Cache::growthNeed(uint32_t blocks, uint32_t windowBlocks) const {
   constexpr kv::PageForm full = kv::PageForm::Full;
-  const uint32_t pages = blocks * kv_.blockPages();
+  const uint32_t pages = static_cast<uint32_t>(kvBlockPages(kv_.unitPages(), blocks, windowBlocks));
   const uint64_t extent = pool_.extentPages();
   const uint32_t free = pool_.freePageCount(full);
   const uint64_t beyond = pages - std::min(pages, free);
@@ -837,7 +870,7 @@ std::array<uint32_t, kv::kPageForms> Cache::demotedPages() const {
 std::array<uint32_t, kv::kPageForms> Cache::demotionPages() const noexcept {
   std::array<uint32_t, kv::kPageForms> pages{};
   for (const Write &write : writes_)
-    if (write.write == WriteClass::Reclaim)
+    if (write.write == WriteClass::Reclaim && !pool_.pageActive(kv_.page(write.block)))
       pages[static_cast<size_t>(pool_.form(kv_.page(write.block)))] += write.unit ? kv_.unitPages()
                                                                                   : kv_.pagesHeld(write.block);
   return pages;
@@ -877,6 +910,8 @@ Cache::Walk Cache::walkFor(const VictimQuery &query) const {
     // Memory the engine's limit refused, whatever pages it was for: an
     // extent released covers it.
     walk.device = true;
+    if (rights.inUse && !query.contended && (need.pages || need.stateBuffers))
+      walk.requestId = query.requestId;
     walk.inPlace = need.pages != 0;
     walk.bytes = need.bytes;
     walk.inPlacePages = need.pages;
@@ -1045,8 +1080,8 @@ std::optional<Cache::WalkUnit> Cache::nextUnit(const Walk &walk, WalkCursor &cur
       // state in RAM in a page scan alone (the others take the state first):
       // at no loss those with a copy, and those a demotion writes where the
       // tier takes writes and the walk can wait for one (reclaimKvLeaf); lost
-      // the others where the tier takes none. A dead leaf goes, or stays,
-      // with the dead leaves.
+      // the others where the tier takes none. writeAhead tests leaves by this
+      // class and nextStepUnit's kept, for what a walk takes once written.
       const bool demotes = takesCacheWrites() && walk.timing == ReclaimTiming::CanWait && !cursor.demotionsHeld;
       const KvCache::LeafWalk leaves{
           .inUse = inUse, .withStateInRam = scope.pagesOnly, .copiedOnly = pass == Pass::NoLoss && !demotes};
@@ -1078,6 +1113,11 @@ std::optional<Cache::WalkUnit> Cache::nextUnit(const Walk &walk, WalkCursor &cur
       }
       if (cursor.statesHeld)
         cursor.state.reset();
+      // Compare only the two heads, after the units leaving at no loss.
+      // A passed-over state does not hold the checkpoint back.
+      if (pass == Pass::Recovery && walk.requestId && cursor.state && last != Unit::State)
+        if (auto idle = cheaperIdlePoint(walk.requestId, cursor.state->id))
+          return give(Unit::State, *idle);
       if (cursor.state && (!cursor.leaf || cursor.state->lastUsed <= cursor.leaf->lastUsed))
         return give(stateUnit, *cursor.state);
       if (cursor.leaf)
@@ -1131,6 +1171,13 @@ Cache::WalkCursor Cache::cursorAfter(Unit unit, uint64_t block) const {
 }
 
 void Cache::holdAfter(const Walk &walk, WalkCursor &cursor, uint64_t staged) const {
+  // No state can wait (StateReclaim::When::Later) with nothing staged and
+  // no state write in flight: Later needs busy (a staged other block, or
+  // StateCache::writing()), writing(block), or a pending reclaimOutcome --
+  // and the last two both need StateCache's one pending write, which
+  // writing() above reports absent. So the scans below would find nothing.
+  if (!staged && !states_.writing())
+    return;
   using Phase = WalkCursor::Phase;
   const auto waits = [&](uint64_t block) {
     return stateReclaim(walk, block, staged).when == StateReclaim::When::Later;
@@ -1224,6 +1271,31 @@ bool Cache::ordinaryTakes(const Walk &walk, uint64_t block, bool history, const 
 
 bool Cache::freeHistory(uint64_t block, const std::unordered_set<uint64_t> &gone) const {
   return superseded(block, gone) && !releaseMode(block, gone).writes;
+}
+
+std::optional<CacheEvictionCandidate> Cache::cheaperIdlePoint(uint64_t requestId, uint64_t point) const {
+  const auto first = states_.checkpointCandidate();
+  const auto idle = states_.ordinaryCandidate();
+  const size_t depth = first && first->id == point ? depthOnChain(requestId, point) : 0;
+  if (!depth || !idle || pool_.pageActive(kv_.page(idle->id)) || kv_.stateBelow(idle->id) ||
+      kv_.head(idle->id) || !lostOnLeaving(idle->id) ||
+      idle->id == states_.resumePoint() || wanted_.holds(idle->id))
+    return std::nullopt;
+  const size_t cost = kv_.chainLength(idle->id);
+  // Losing the idle point costs at most its full prefix. Give it up if
+  // the lane would lose more, even allowing for an earlier point.
+  if (depth <= cost || stateTokens(std::span(request(requestId).cachedBlocks).subspan(depth - cost - 1, cost)))
+    return std::nullopt;
+  return idle;
+}
+
+size_t Cache::depthOnChain(uint64_t requestId, uint64_t block) const {
+  const auto lane = requests_.find(requestId);
+  const size_t depth = kv_.chainLength(block);
+  return lane != requests_.end() && depth && depth <= lane->second.cachedBlocks.size() &&
+                 lane->second.cachedBlocks[depth - 1] == block
+             ? depth
+             : 0;
 }
 
 bool Cache::recoveryPoint(uint64_t block) const {
@@ -1328,7 +1400,7 @@ Cache::ReleaseMode Cache::releaseMode(uint64_t block, const std::unordered_set<u
   const KvCache::PinRelease release = pinRelease(block, false);
   // Its state's write (the staging buffer's, where the state tier takes it)
   // and its tail's window parts' (the KV tier's).
-  const bool writes = release.written || !kv_.freedBy(block, pins, release).written.empty();
+  const bool writes = release.written || kv_.freedCounts(block, pins, release).written != 0;
   if (!keptLeaving(block, gone, writes, below))
     return {.evict = true, .worth = writeWorth(block, gone)};
   return {.evict = false, .writes = writes, .worth = writeWorth(block, gone)};
@@ -1429,7 +1501,9 @@ uint64_t Cache::copiedBelow(uint64_t block, const std::unordered_set<uint64_t> &
 
 StateEviction Cache::releaseState(uint64_t block, bool evict, bool counted) {
   KvCache::Gone gone;
-  const KvCache::Freed freed = kv_.freedBy(block, gone, pinRelease(block, evict));
+  // freedBy's lists are read only by the checkReleases_ check below; in
+  // production the walk (which only mutates the local `gone`) is skipped.
+  const size_t freedNow = checkReleases_ ? kv_.freedBy(block, gone, pinRelease(block, evict)).now.size() : 0;
   // A point sparse history keeps queues the window parts it leaves held for
   // a write ahead of any walk (keptLeaving).
   const bool ahead = !evict && writeWorth(block).rank == 1 && window_ && kv_.unitPages() && !tailLanded(block);
@@ -1447,9 +1521,9 @@ StateEviction Cache::releaseState(uint64_t block, bool evict, bool counted) {
   const uint64_t took = kv_.unitsFreed() - before;
   if (!writes && counted && !quotaGaveUpState_)
     unitsReleased_ += took;
-  if (checkReleases_ && !writes && eviction.evicted && took != freed.now.size())
+  if (checkReleases_ && !writes && eviction.evicted && took != freedNow)
     throw std::logic_error("a state's release freed " + std::to_string(took) +
-                           " window units where its count names " + std::to_string(freed.now.size()));
+                           " window units where its count names " + std::to_string(freedNow));
   if (ahead && eviction.evicted)
     windowsAhead_.insert(block);
   return eviction;
@@ -1947,43 +2021,7 @@ bool Cache::dropUnitPoints(const Walk &walk, uint64_t block) {
 }
 
 Cache::LeafReclaim Cache::writeUnit(const Walk &walk, uint64_t block) {
-  if (!takesCacheWrites() || walk.timing == ReclaimTiming::Immediate || !walk.writes)
-    return LeafReclaim::Impossible;
-  const auto room = [&] { return transfersInFlight(walk) ? LeafReclaim::Pending : LeafReclaim::Impossible; };
-  if (!tier_->canDemote(WriteClass::Reclaim)) {
-    ++kvTier_.demotionsRefused;
-    return room();
-  }
-  // Its window part, with its base part where its copy lacks one: a
-  // persistent tier pairs a window part with its base part.
-  const auto [parts, into] = copyParts(block);
-  const KvCache::PassOver ownCopy{kv_, block};
-  // A unit only history needs is written at the worth of history
-  // (writeWorth).
-  const std::vector<uint64_t> points = unitPoints(block);
-  const bool history = std::ranges::all_of(points, [&](uint64_t id) { return writeWorth(id).rank == 1; });
-  std::shared_ptr<KvDiskSlot> slot =
-      acquireDiskSlot(parts, model::DiskBudget::Draw::Cache, kvNeededByStateInUse(block), false, into,
-                      {.rank = static_cast<uint8_t>(history ? 1 : 2), .lastUse = kv_.lastUsed(block)});
-  // Making room may have taken the points the unit was kept for, and the
-  // unit with them. (A slot acquired into the block's copy is its window
-  // part already.)
-  if (!kv_.holdsUnit(block) || !kv_.copyPins(block) || kv_.windowPins(block)) {
-    giveSlotBack(slot, parts, into != nullptr);
-    return kv_.holdsUnit(block) ? LeafReclaim::Impossible : LeafReclaim::Started;
-  }
-  // A quota that refused the write leaves the unit to go without a copy.
-  if (!slot && quotaRefused_) {
-    ++kvTier_.demotionsRefused;
-    return LeafReclaim::Impossible;
-  }
-  if (!slot)
-    return room();
-  if (!startKvWrite(block, std::move(slot), parts, into != nullptr, WriteClass::Reclaim, true)) {
-    ++kvTier_.demotionsRefused;
-    return room();
-  }
-  return LeafReclaim::Started;
+  return demoteKv(walk, block, true);
 }
 
 Cache::UnitTaken Cache::takeUnit(const Walk &walk, const WalkUnit &unit, ReclaimTiming timing) {
@@ -2141,12 +2179,13 @@ Cache::ReclaimReach Cache::reach(const Walk &walk, ReclaimClass upTo) const {
   // block in use or in transfer, a page a request holds; a state that needs
   // a write, which stays in RAM until its write starts and needs its chain
   // on the SSD after; with a writable tier, a block without a copy that a
-  // state that stays needs; and the chains the walk keeps, which the KV
+  // state needs; and the chains the walk keeps, which the KV
   // cache counts as they change (keptChains), but for the chain a start
   // reuses, which it walks (KvCache::pageReach). Once the staged state's
   // write has started, its chain holds only its blocks without a copy.
   KvCache::Keeps mask = KvCache::keepBit(Keep::Busy) | KvCache::keepBit(Keep::Moving) | keptChains(walk, upTo);
-  if (takesCacheWrites())
+  const bool canDiscard = !takesCacheWrites();
+  if (!canDiscard)
     mask |= KvCache::keepBit(Keep::Uncopied);
   if (states.writes)
     mask |= KvCache::keepBit(Keep::Writer);
@@ -2163,34 +2202,44 @@ Cache::ReclaimReach Cache::reach(const Walk &walk, ReclaimClass upTo) const {
   // page a transfer reads or fills, which compaction does not move, empty
   // only then too.
   std::vector<uint64_t> unwaited;
-  std::array<uint32_t, kv::kPageForms> pinned{};
-  {
-    std::unordered_set<uint32_t> extentsPinned;
-    const auto pin = [&](uint64_t block) {
-      if (kv_.page(block) == KvCache::noPage)
-        return;
-      for (const uint32_t page : kv_.pages(block))
-        if (extentsPinned.insert(page / pool_.extentPages()).second)
-          ++pinned[static_cast<size_t>(pool_.form(page))];
-    };
-    for (const Write &write : writes_) {
-      pin(write.block);
-      if (write.write != WriteClass::Reclaim && !copyAheadReturns(write, walk, upTo) &&
-          !(spill_ && spillsOnLanding(write)))
-        unwaited.push_back(write.block);
+  const uint64_t writing = states_.writingBlock();
+  if (canDiscard && writing && kv_.contains(writing)) {
+    // Copied pages may leave above a disk-only writer. The first
+    // uncopied ancestor would need dropDiskSubtree, which refuses it.
+    uint64_t block = writing;
+    while (block && (kv_.page(block) == KvCache::noPage || kv_.copyHoldsPages(block))) {
+      block = kv_.key(block).parent;
+      ++searchVisits_;
     }
-    for (const auto &[block, _] : restores_)
-      pin(block);
+    if (block && block != writing)
+      unwaited.push_back(block);
   }
+  for (const Write &write : writes_)
+    if (write.write != WriteClass::Reclaim && !copyAheadReturns(write, walk, upTo) &&
+        !(spill_ && spillsOnLanding(write)))
+      unwaited.push_back(write.block);
+  const auto fixed = pagesInTransfer();
+  std::array<uint32_t, kv::kPageForms> movable{};
+  for (const kv::PageForm form : kv::kAllPageForms)
+    movable[static_cast<size_t>(form)] = pool_.emptyExtents(form) + pool_.unfixedExtents(fixed, form);
   // The units the walk's releases of states free with no write, and those
   // its demotions free once they write.
   const std::vector<uint64_t> unitsKeptHere = unitsKept(phaseWalk(walk, inUse ? ReclaimPhase::UsedLater : ReclaimPhase::Later));
   // What the releases counted free, priced: the pages and extents of each
   // phase, with the states the walk takes.
-  const auto price = [&](const ReleasedUnits &released) {
+  // The landing pages' base and the demotions already freeing do not depend
+  // on the simulated releases, so they are priced once here, not per
+  // covers() check below (which asks O(log R) times per reach).
+  const std::array<uint32_t, kv::kPageForms> landingBase = demotedPages();
+  const std::unordered_set<uint64_t> freeingBase = freeingDemotions();
+  const Walk firstPhase = phaseWalk(walk, inUse ? ReclaimPhase::UsedNow : ReclaimPhase::Now);
+  // nowOnly pricing serves covers(): it reads only .now, so the staged
+  // state's landing and the written/later extent maths are skipped.
+  const auto price = [&](const ReleasedUnits &released, bool nowOnly) {
     ReclaimReach counted = taken;
-    const KvCache::PageReach pages = kv_.pageReach(mask, reused, unwaited, states.staged, released.now, released.written,
-                                                   takesCacheWrites(), released.staged, unitsKeptHere);
+    const KvCache::PageReach pages =
+        kv_.pageReach(mask, reused, unwaited, states.staged, released.now, released.written, takesCacheWrites(),
+                      released.staged, unitsKeptHere);
     // A page scan takes a state only where it sits on the leaf that goes next
     // (Cache::nextUnit): of those that free now, the RAM copies at a block that
     // frees now.
@@ -2204,14 +2253,14 @@ Cache::ReclaimReach Cache::reach(const Walk &walk, ReclaimClass upTo) const {
     // demotion judged on those started before it, as freeingDemotions judges
     // them. Those of the first phase, then once the staged state's write has
     // started.
-    const std::array<uint32_t, kv::kPageForms> landing = demotedPages();
+    const std::array<uint32_t, kv::kPageForms> landing = landingBase;
     const auto landingOnce = [&](bool stagedGone) {
       std::array<uint32_t, kv::kPageForms> pages = landing;
       if (walk.timing != ReclaimTiming::CanWait)
         return pages;
-      const std::unordered_set<uint64_t> already = freeingDemotions();
+      const std::unordered_set<uint64_t> &already = freeingBase;
       std::unordered_set<uint64_t> freeing;
-      const Walk first = phaseWalk(walk, inUse ? ReclaimPhase::UsedNow : ReclaimPhase::Now);
+      const Walk &first = firstPhase;
       const auto stateGoes = [&](uint64_t block) {
         return !states_.stateResident(block) || (stagedGone && block == states.staged) ||
                (states_.reclaimable(block) && (inUse || !states_.inUse(block)) &&
@@ -2257,7 +2306,8 @@ Cache::ReclaimReach Cache::reach(const Walk &walk, ReclaimClass upTo) const {
       return pages;
     };
     const std::array<uint32_t, kv::kPageForms> landingNow = landingOnce(false);
-    const std::array<uint32_t, kv::kPageForms> landingWritten = states.staged ? landingOnce(true) : landingNow;
+    const std::array<uint32_t, kv::kPageForms> landingWritten =
+        !nowOnly && states.staged ? landingOnce(true) : landingNow;
     // Of each form, the pages a reclaim of the class reaches (the free ones
     // and those reachable), that free now (the free ones and those nothing
     // holds), once the staged state's write has started (the written ones
@@ -2284,8 +2334,7 @@ Cache::ReclaimReach Cache::reach(const Walk &walk, ReclaimClass upTo) const {
       };
       // Until its transfer lands, an extent that holds a pinned page stays.
       const auto atOnce = [&](uint32_t pages) {
-        const uint32_t movable = pool_.allocatedExtents(form) - std::min(pool_.allocatedExtents(form), pinned[index]);
-        return std::min(extents(pages), movable - std::min(movable, walk.keeps(form) ? 1u : 0u));
+        return std::min(extents(pages), movable[index] - std::min(movable[index], walk.keeps(form) ? 1u : 0u));
       };
       // The extents the landing pages complete beside the free ones count
       // already (returning, landingExtents). Through a phase, with those: the
@@ -2304,10 +2353,12 @@ Cache::ReclaimReach Cache::reach(const Walk &walk, ReclaimClass upTo) const {
                                            atOnce(pages) + (lands + extent - 1) / extent));
       };
       const uint32_t throughNow = through(now[index], landingNow[index]);
-      const uint32_t throughWritten = std::max(throughNow, through(written[index], landingWritten[index]));
       counted.now.bytes += (throughNow - std::min(throughNow, landed)) * extentBytes;
-      counted.written.bytes += (throughWritten - throughNow) * extentBytes;
-      counted.later.bytes += (extents(all[index]) - std::min(extents(all[index]), throughWritten)) * extentBytes;
+      if (!nowOnly) {
+        const uint32_t throughWritten = std::max(throughNow, through(written[index], landingWritten[index]));
+        counted.written.bytes += (throughWritten - throughNow) * extentBytes;
+        counted.later.bytes += (extents(all[index]) - std::min(extents(all[index]), throughWritten)) * extentBytes;
+      }
     }
     const auto need = static_cast<size_t>(walk.form);
     const uint32_t pagesNow = now[need], pagesWritten = written[need], pagesAll = all[need];
@@ -2332,7 +2383,7 @@ Cache::ReclaimReach Cache::reach(const Walk &walk, ReclaimClass upTo) const {
   const auto covers = [&](const ReleasedUnits &units) {
     if (!walk.device && !walk.pages)
       return false;
-    const ReclaimReach::Amount now = price(units).now;
+    const ReclaimReach::Amount now = price(units, true).now;
     // A device need in place is met by pages of its form, whose extents
     // stay (MemoryLedger: a need met in place lacks no bytes).
     if (walk.device && walk.inPlace)
@@ -2342,7 +2393,7 @@ Cache::ReclaimReach Cache::reach(const Walk &walk, ReclaimClass upTo) const {
     return now.pages >= walk.pages + stepPages;
   };
   using Enough = std::function<bool(const ReleasedUnits &)>;
-  return price(releasedUnits(walk, upTo, states.staged, countsBounded_ ? Enough{covers} : Enough{}));
+  return price(releasedUnits(walk, upTo, states.staged, countsBounded_ ? Enough{covers} : Enough{}), false);
 }
 
 std::optional<engine::Victim> Cache::reclaimUnit(const Walk &walk, ReclaimPhase phase, const ReclaimReach &ordinary,
@@ -2482,8 +2533,8 @@ uint64_t Cache::unitMost(const WalkUnit &unit) const {
   if (unitPages)
     for (const bool evict : {false, true}) {
       KvCache::Gone gone;
-      const KvCache::Freed freed = kv_.freedBy(block, gone, pinRelease(block, evict));
-      units = std::max<uint64_t>(units, freed.now.size() + freed.written.size() + freed.landing.size());
+      const KvCache::FreedCounts freed = kv_.freedCounts(block, gone, pinRelease(block, evict));
+      units = std::max<uint64_t>(units, freed.now + freed.written + freed.landing);
     }
   return units * unitPages + (kv_.residentLeaf(block) ? own : 0);
 }
@@ -2673,6 +2724,69 @@ void Cache::demoteChainsAbove(const Walk &walk, size_t firstWrite, const std::fu
       freeing.insert(above);
     }
   }
+}
+
+void Cache::writeAhead(const VictimQuery &query) {
+  if (!tier_ || !takesCacheWrites())
+    return;
+  Walk walk = walkFor(query);
+  // The claim waits for no write, so its walk is immediate, and an immediate
+  // walk demotes no chain above a leaf (demoteChainsAbove): this one starts
+  // the writes the claim lacks, and keeps what the claim's walk keeps.
+  walk.timing = ReclaimTiming::CanWait;
+  const auto landing = [&] {
+    const std::array<uint32_t, kv::kPageForms> pages = demotedPages();
+    uint64_t bytes = 0;
+    for (const kv::PageForm form : kv::kAllPageForms)
+      bytes += uint64_t{pages[static_cast<size_t>(form)]} * pool_.bytesPerPage(form);
+    return bytes;
+  };
+  const auto enough = [&] { return landing() >= query.lackingBytes; };
+  // The leaves a state not in RAM restores through, by recency, uncopied and
+  // not kept: what the claim's walk takes once they are written, as long as
+  // this test stays its leaf pass's (nextUnit's class, nextStepUnit's kept).
+  const KvCache::LeafWalk leaves{};
+  for (std::optional<CacheEvictionCandidate> leaf = kv_.leafCandidate(leaves, 0); leaf && !enough();) {
+    const uint64_t block = leaf->id;
+    if (!kv_.copyHoldsPages(block) && kvNeededByState(block) && !kept({Unit::Leaf, *leaf}, walk)) {
+      const size_t first = writes_.size();
+      // Its write waits for the tier, or the tier cannot take it and it went
+      // with no copy, as for any claim: the start counts again.
+      if (reclaimKvLeaf(walk, block, ReclaimTiming::CanWait) != LeafReclaim::Started || !kv_.contains(block))
+        break;
+      demoteChainsAbove(walk, first, enough);
+    }
+    leaf = kv_.leafCandidate(leaves, block);
+  }
+}
+
+std::optional<Cache::IdleReply> Cache::idleAlternative(uint64_t prompt, uint64_t reply) const {
+  // Reclaim already spares the resume point. Keep one alternative for a continuation or an edit.
+  const auto resume = states_.resumePoint();
+  if (!prompt || (resume != prompt && resume != reply) || !states_.ordinary(resume))
+    return {};
+  const auto block = resume == prompt ? reply : prompt;
+  const auto publication = states_.idlePublication(block);
+  if (!publication)
+    return {};
+  // Only the reply adds base pages. Either point adds at most the unshared part of its window.
+  const uint32_t gap = (stateDepth(reply) - stateDepth(prompt)) / KvCache::pageTokens;
+  const uint64_t window = window_ ? uint64_t{std::min(gap, window_->windowPages)} * window_->unitPages : 0;
+  const uint64_t pages = (block == reply ? gap : 0) + window;
+  const uint64_t rounded = (pages + extentPages() - 1) / extentPages() * extentPages();
+  return IdleReply{block, publication, states_.bytes(block) + rounded * bytesPerPage(kv::PageForm::Full)};
+}
+
+bool Cache::wantIdleReply(IdleReply point) {
+  const auto block = point.block;
+  if (!point.publication || states_.idlePublication(block) != point.publication || !poisoned_.empty())
+    return false;
+  // A block's ancestors never change. Its pages may move, but wanted_
+  // contains only block IDs, so repeat idle passes need no chain walk.
+  const auto ends = wanted_.states();
+  if (ends.size() != 1 || ends.front() != block)
+    setWantedChains({chainBlocks(block)});
+  return true;
 }
 
 void Cache::setWantedChains(std::vector<std::span<const uint64_t>> chains) {
@@ -3028,12 +3142,18 @@ bool Cache::compactExtent(std::optional<kv::PageForm> form) {
 std::vector<uint32_t> Cache::pagesInTransfer() const {
   std::vector<uint32_t> pages;
   pages.reserve((writes_.size() + restores_.size()) * kv_.blockPages());
-  for (const Write &write : writes_)
-    for (const uint32_t page : kv_.pages(write.block))
+  // The block's pages without a per-block vector: its base page (as
+  // KvCache::pages() listed it, sentinel included) and its window span.
+  for (const Write &write : writes_) {
+    pages.push_back(kv_.page(write.block));
+    for (const uint32_t page : kv_.window(write.block))
       pages.push_back(page);
-  for (const auto &[block, _] : restores_)
-    for (const uint32_t page : kv_.pages(block))
+  }
+  for (const auto &[block, _] : restores_) {
+    pages.push_back(kv_.page(block));
+    for (const uint32_t page : kv_.window(block))
       pages.push_back(page);
+  }
   for (const UnitRead &read : unitReads_)
     pages.insert(pages.end(), read.pages.begin(), read.pages.end());
   return pages;
@@ -3118,8 +3238,8 @@ uint64_t Cache::copyingAheadBytes() const noexcept {
 }
 
 uint32_t Cache::writes(WriteClass write) const noexcept {
-  return static_cast<uint32_t>(
-      std::ranges::count(writes_, write, [](const Write &each) { return each.write; }));
+  // Maintained at writes_' two push sites and its one erase (pollTransfers).
+  return writeCounts_[static_cast<size_t>(write)];
 }
 
 bool Cache::copyAheadReturns(const Write &write, const Walk &walk, ReclaimClass upTo) const noexcept {
@@ -3323,6 +3443,7 @@ bool Cache::writeThrough(Request &active, uint32_t &started) {
     kv_.setSlot(block, std::move(slot));
     kv_.setTransfer(block, KvCache::Transfer::Draining);
     writes_.push_back({block, WriteClass::Spill, std::move(transfer), parts_});
+    ++writeCounts_[static_cast<size_t>(WriteClass::Spill)];
     active.owedCopies.pop_front();
     ++started;
   }
@@ -3998,8 +4119,8 @@ void Cache::promoteState(const CacheLookup &lookup,
   states_.promote(block, source, std::move(state), *units);
 }
 
-Cache::LeafReclaim Cache::demoteKv(const Walk &walk, uint64_t block) {
-  if (!takesCacheWrites())
+Cache::LeafReclaim Cache::demoteKv(const Walk &walk, uint64_t block, bool unit) {
+  if (!takesCacheWrites() || (unit && (walk.timing == ReclaimTiming::Immediate || !walk.writes)))
     return LeafReclaim::Impossible;
   // A demotion that cannot start waits while a transfer in flight returns
   // something to the walk (transfersInFlight(walk)): a reclaim write, which
@@ -4018,23 +4139,29 @@ Cache::LeafReclaim Cache::demoteKv(const Walk &walk, uint64_t block) {
   }
   const auto [parts, into] = copyParts(block);
   const KvCache::PassOver ownCopy{kv_, block};
+  // A persistent tier pairs a window part with its base part (copyParts).
+  // A unit only history needs is written at the worth of history.
+  Worth worth{.lastUse = kv_.lastUsed(block)};
+  if (unit && std::ranges::all_of(unitPoints(block), [&](uint64_t id) { return writeWorth(id).rank == 1; }))
+    worth.rank = 1;
   std::shared_ptr<KvDiskSlot> slot =
-      acquireDiskSlot(parts, model::DiskBudget::Draw::Cache, kvNeededByStateInUse(block), false, into,
-                      {.lastUse = kv_.lastUsed(block)});
-  // Making room may have taken the states the leaf was kept for, slot or
-  // not; it then goes like any leaf nothing needs.
-  if (!kvNeededByState(block)) {
+      acquireDiskSlot(parts, model::DiskBudget::Draw::Cache, kvNeededByStateInUse(block), false, into, worth);
+  // Making room may have taken the states the write was for, slot or
+  // not. A unit may itself be gone, which already freed its pages.
+  const bool needed = unit ? kv_.holdsUnit(block) && kv_.copyPins(block) && !kv_.windowPins(block)
+                           : kvNeededByState(block);
+  if (!needed) {
     giveSlotBack(slot, parts, into != nullptr);
-    return LeafReclaim::Impossible;
+    return unit && !kv_.holdsUnit(block) ? LeafReclaim::Started : LeafReclaim::Impossible;
   }
-  // A quota that refused the write leaves the leaf to go without a copy.
+  // A quota that refused the write leaves the leaf or unit to go without a copy.
   if (!slot && quotaRefused_) {
     ++kvTier_.demotionsRefused;
     return LeafReclaim::Impossible;
   }
   if (!slot)
     return room();
-  if (!startKvWrite(block, std::move(slot), parts, into != nullptr, WriteClass::Reclaim)) {
+  if (!startKvWrite(block, std::move(slot), parts, into != nullptr, WriteClass::Reclaim, unit)) {
     ++kvTier_.demotionsRefused;
     return room();
   }
@@ -4059,6 +4186,7 @@ bool Cache::startKvWrite(uint64_t block, std::shared_ptr<KvDiskSlot> slot, kv::C
   kv_.setSlot(block, std::move(slot));
   kv_.setTransfer(block, KvCache::Transfer::Draining);
   writes_.push_back({block, write, std::move(transfer), parts, AwakeClock::now(), unit});
+  ++writeCounts_[static_cast<size_t>(write)];
   return true;
 }
 
@@ -4127,9 +4255,10 @@ bool Cache::freeDiskSpace(bool inUse, bool active, bool ahead, Worth worth) {
   // until one finds room again: the conversations in memory keep older
   // points a restart takes back, or none.
   if (!next && ahead && !std::exchange(quotaFullAhead_, true))
-    logLine("Persistent cache: the SSD cache is full; new restore points of the conversations in memory are not "
-            "written until it has room, and a crash loses what lies past each one's last point on the SSD (a larger "
-            "--max-cache-disk gives room).");
+    logLine("Persistent cache: the SSD cache is full, and no conversation it alone holds has been unused for ",
+            RecencyTimeline::kIdleMilliseconds / 3'600'000.0,
+            " hours; new restore points of the conversations in memory are not written until it has room, and a crash "
+            "loses what lies past each one's last point on the SSD (a larger --max-cache-disk gives room).");
   if (!next)
     return false;
   const uint64_t id = next->at.id;
@@ -4215,6 +4344,11 @@ Cache::DiskChoice Cache::nextDiskReplacement(bool inUse, bool active, bool ahead
     consider(DiskVictim::StateCopy, states_.diskCandidate(true));
     consider(DiskVictim::KvCopy, kv_.diskCandidate(true));
   }
+  // A copy ahead takes one thing of rank 2: the point idle since idleSince_,
+  // whose conversation has most likely ended, for a point used later.
+  const bool idle = point && point->lastUsed <= idleSince_ && point->lastUsed < worth.lastUse;
+  if (ahead && !next && idle)
+    return {pick(DiskVictim::StateOnly, point)};
   if (next || ahead)
     return {next};
   if (forHistory)
@@ -4295,10 +4429,10 @@ bool Cache::pollTransfers() {
     writeWindowsAhead();
   if (tier_ && progressed)
     dropPoisoned();
-  // A write that found the volume full has the volume measured at once,
-  // once the writes that landed or failed are collected: what the tier holds
-  // then counts no failed write.
-  if (diskMeasure_ && diskBudget_->fullReported())
+  // A write that found the volume full has a reading asked for and its limits
+  // set at the polls DiskSpace::fullReportWaits names, after the writes that
+  // landed or failed are collected: what the tier holds counts no failed one.
+  if (diskMeasure_ && diskFullReportWaits_())
     keepDiskLimit();
   return progressed;
 }
@@ -4354,20 +4488,24 @@ bool Cache::pollTierTransfers() {
     progressed = true;
   }
   // The window parts read into lanes' units: started in turn while the tier
-  // has room, each holding its pages until it lands.
+  // has room, each holding its pages until it lands. One that has not
+  // started when a read of its block failed fails with it, as a restore's
+  // waiters do: the poisoned block's copy is gone (KvCache::poison).
   for (auto read = unitReads_.begin(); read != unitReads_.end();) {
-    if (!read->transfer && !refused) {
+    const bool lost = !read->transfer && !kv_.matchable(read->block);
+    if (!read->transfer && !refused && !lost) {
       if (tier_->canRestore())
         read->transfer = tier_->restore(kv_.slot(read->block), kv::componentBit(kv::Component::Window), read->pages,
                                         completionNotifier_);
       refused = !read->transfer;
     }
-    if (!read->transfer || !read->transfer->ready()) {
+    if (!lost && (!read->transfer || !read->transfer->ready())) {
       ++read;
       continue;
     }
-    const bool restored = read->transfer->finish();
-    ++(restored ? kvTier_.restores : kvTier_.restoreFailures);
+    const bool restored = !lost && read->transfer->finish();
+    if (!lost)
+      ++(restored ? kvTier_.restores : kvTier_.restoreFailures);
     for (const uint32_t page : std::span(read->pages).subspan(1))
       pool_.releasePage(page, false);
     for (uint64_t requestId : read->waiters) {
@@ -4379,7 +4517,7 @@ bool Cache::pollTierTransfers() {
         waiter->second.restoreFailed = true;
     }
     // A copy that cannot be read leaves with its block, as a restore's.
-    if (!restored && kv_.contains(read->block)) {
+    if (!restored && kv_.matchable(read->block)) {
       states_.invalidate(read->block);
       kv_.poison(read->block);
       poisoned_.push_back(read->block);
@@ -4393,7 +4531,15 @@ bool Cache::pollTierTransfers() {
   // frees its page too. The tier finishes writes in the order they started,
   // but a child's may finish after this loop passed it and before it
   // reaches the parent's.
-  const std::unordered_set<uint64_t> freeing = freeingDemotions();
+  // freeingDemotions() only ever contains Reclaim, non-unit writes, and a
+  // block has at most one write in flight: with no such write ready, no
+  // entry below can be in the set, so it is not built on the waiting polls.
+  const std::unordered_set<uint64_t> freeing =
+      std::ranges::any_of(writes_, [](const Write &each) {
+        return each.write == WriteClass::Reclaim && !each.unit && each.transfer->ready();
+      })
+          ? freeingDemotions()
+          : std::unordered_set<uint64_t>{};
   for (auto entry = writes_.begin(); entry != writes_.end();) {
     if (!entry->transfer->ready() || (freeing.contains(entry->block) && !kv_.residentLeaf(entry->block))) {
       ++entry;
@@ -4404,6 +4550,7 @@ bool Cache::pollTierTransfers() {
     const bool unit = entry->unit;
     const kv::Components parts = entry->parts;
     const bool written = entry->transfer->finish();
+    --writeCounts_[static_cast<size_t>(write)];
     entry = writes_.erase(entry);
     // A failed write's parts go before the transfer ends, so that a block
     // whose unit waited for its window part keeps the unit; the parts of its
@@ -4498,11 +4645,10 @@ PersistStatus Cache::persist(uint64_t block) {
     }
     return status;
   };
-  if (persistent_ ? !kv_.contains(block) || !states_.ordinary(block) : !newestPoint(block))
+  if (persistent_ ? !ordinaryPoint(block) : !newestPoint(block))
     return settled(PersistStatus::Unneeded);
   if (!kvTierWritable())
     return settled(PersistStatus::Refused);
-  // A spent write budget holds the whole point back until it refills.
   if (!takesCacheWrites())
     return settled(PersistStatus::Busy);
   if (persisting_.block != block) {
@@ -4558,39 +4704,44 @@ PersistStatus Cache::persist(uint64_t block) {
         continue;
       }
       const auto [parts, into] = copyParts(id, want);
+      // The point is as old as its state, as for the state's own write. A
+      // lookup that was given up leaves the block a step younger, and by the
+      // block's age the point would take its own state's room.
       std::shared_ptr<KvDiskSlot> slot =
-          persistent_ ? acquireDiskSlot(parts, model::DiskBudget::Draw::Cache, false, true, into)
+          persistent_ ? acquireDiskSlot(parts, model::DiskBudget::Draw::Cache, false, true, into,
+                                        {.lastUse = states_.lastUsed(block)})
                       : tier_->acquireSlot(parts, model::DiskBudget::Draw::Cache, into);
       if (!slot)
         return settled(PersistStatus::Refused);
       if (!startKvWrite(id, std::move(slot), parts, into != nullptr, WriteClass::Persist))
         return settled(inFlight ? PersistStatus::Started : PersistStatus::Busy);
+      // Its conversation uses it now, however long ago its block was
+      // published: a demotion would else take the first copies of a point
+      // whose chain began long ago, and break it as it is written.
+      kv_.refreshCopies({&id, 1});
       inFlight = true;
     }
     if (inFlight || !from)
       break;
   }
+  // Submitting the last KV page can spend the budget shared with the state.
+  if (inFlight && !takesCacheWrites())
+    return settled(PersistStatus::Started);
   const PersistStatus state = states_.persist(block, persistent_);
-  if (state != PersistStatus::Durable && state != PersistStatus::Started)
-    return settled(state);
-  return settled(inFlight || state == PersistStatus::Started ? PersistStatus::Started : PersistStatus::Durable);
+  return settled(inFlight && state == PersistStatus::Durable ? PersistStatus::Started : state);
 }
 
-uint64_t Cache::deepestTakenBack(uint64_t block, bool landed) const {
-  if (!kv_.contains(block))
-    return 0;
-  const std::vector<uint64_t> blocks = kv_.chain(block).blocks;
+uint64_t Cache::deepestTakenBack(std::span<const uint64_t> blocks) const {
   uint64_t deepest = 0;
   bool whole = true;
-  searchVisits_ += blocks.size();
   for (size_t index = 0; index + 1 < blocks.size(); ++index) {
     const uint64_t id = blocks[index];
-    whole = whole && (landed ? copyLanded(id, false) : kv_.slot(id) != nullptr);
-    // With every base part above it landed (`whole`), a point has landed
-    // once its state's copy and its tail's window parts have
-    // (pointLanded), which asks no walk of the chain again at each block.
-    if (landed ? whole && copyLanded(id, true) && tailLanded(id)
-               : (whole && states_.onDisk(id)) || id == persisting_.block)
+    ++searchVisits_;
+    whole = whole && kv_.slot(id) != nullptr;
+    // Beyond the first missing copy only the point persist() is writing can count.
+    if (!whole && !persisting_.block)
+      break;
+    if ((whole && states_.onDisk(id)) || id == persisting_.block)
       deepest = id;
   }
   return deepest;
@@ -4644,7 +4795,7 @@ bool Cache::tailLanded(uint64_t block) const {
 }
 
 bool Cache::newestPoint(uint64_t block) const {
-  return kv_.contains(block) && states_.ordinary(block) && !superseded(block);
+  return ordinaryPoint(block) && !superseded(block);
 }
 
 void Cache::followGone(SupersededMemo &memo, const std::unordered_set<uint64_t> &gone) const {
@@ -4677,8 +4828,8 @@ void Cache::followGone(SupersededMemo &memo, const std::unordered_set<uint64_t> 
           takeBack(state);
           walk.passed.push_back(state);
         }
+        // A stop skipped by this saved path may itself be gone now.
         above = before->second.stop;
-        ++stops;
         continue;
       }
       takeBack(above);
@@ -4930,16 +5081,15 @@ bool Cache::supersededNow(uint64_t block, const std::unordered_set<uint64_t> &go
   if (unrendered(block))
     return leftBehind(block);
   // A request went on from the state at the block: an ordinary state lies
-  // below it, not gone, that is no reply's end no prompt rendered through;
-  // or a running request's chain reaches it, the request's own point. A
-  // finished request's last point, with nothing but its unrendered reply's
-  // end below it, supersedes nothing: it may be a side question, a retry or
-  // an edit, whatever the length of its reply. A head keeps its own rule.
+  // below it, not gone, that is no reply's end no prompt rendered through; or
+  // a running request's chain reaches it, but for the replay point it uses. A
+  // request's last point alone supersedes nothing: a side question, a retry,
+  // an edit or a prompt the next turn leaves. A head has its own rule.
   const auto wentOn = [&](uint64_t id) {
     if (kv_.head(id))
       return true;
     const uint32_t depth = kv_.chainLength(id);
-    if (std::ranges::any_of(requests_, [&](const auto &entry) {
+    if (!states_.inUse(id) && std::ranges::any_of(requests_, [&](const auto &entry) {
           const std::vector<uint64_t> &chain = entry.second.cachedBlocks;
           return chain.size() >= depth && chain[depth - 1] == id;
         }))
@@ -4980,10 +5130,10 @@ bool Cache::supersededNow(uint64_t block, const std::unordered_set<uint64_t> &go
   // through supersedes nothing, and while it may still go on keeps the
   // block: a turn repeated or edited resumes at its prompt's replay point.
   // A running request that has reached none of them, its chain ending
-  // before one or its pages on a path that holds none, still resumes from
-  // the block. A prompt's head (noteHead) is superseded only by a deeper
-  // head, a system message that grew: the next conversation on it resumes
-  // there, whoever went on from it.
+  // before one, its pages on a path that holds none or its replay point the
+  // one on its path, still resumes from the block. A prompt's head
+  // (noteHead) is superseded only by a deeper head, a system message that
+  // grew: the next conversation on it resumes there, whoever went on from it.
   //
   // The blocks below it down to the states that end the search, in one walk:
   // each in order after its parent, marked with whether a state stays below
@@ -5038,13 +5188,14 @@ bool Cache::supersededNow(uint64_t block, const std::unordered_set<uint64_t> &go
           return false;
         continue;
       }
-      // A prompt's replay point no later request went on from supersedes
-      // nothing yet: its request may be a side question, a retry or an
-      // edit, and the conversation's next request resumes above it. Its
-      // path stops there. A head serves every conversation on it, each of
-      // which counts from its first request.
-      if (!kv_.head(block) && !wentOn(node.id))
+      // A point no later request went on from supersedes nothing: its path
+      // stops there, and one a running request uses keeps the block. Below a
+      // head each conversation counts from its first request.
+      if (!kv_.head(block) && !wentOn(node.id)) {
+        if (states_.inUse(node.id))
+          return false;
         continue;
+      }
       if (++nearest > 1)
         return false;
       head = kv_.head(node.id);

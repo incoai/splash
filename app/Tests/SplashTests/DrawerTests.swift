@@ -300,12 +300,14 @@ struct DrawerTests {
             export HF_HUB_CACHE=/Volumes/Models/hub HUGGINGFACE_HUB_VERBOSITY=info OTHER=1
             export HUGGING_FACE_HUB_TOKEN=hf_fake XDG_CACHE_HOME=/Volumes/Cache SECRET=fake-secret
             export NOTES=$'a line\\nHF_LEAK=fake-leak' SPLASH_DATA_DIR=/Volumes/Splash SPLASH_PORT=8001
+            export https_proxy=http://127.0.0.1:7890 NO_PROXY=.corp PROXY_TOKEN=fake-secret
 
             """.write(to: folder.appending(path: ".zshrc"), atomically: true, encoding: .utf8)
         let settings = await Runtime.readShellSettings(zsh, environment: environment)
         #expect(settings == ["HF_HUB_CACHE": "/Volumes/Models/hub", "HUGGINGFACE_HUB_VERBOSITY": "info",
                              "HUGGING_FACE_HUB_TOKEN": "hf_fake", "XDG_CACHE_HOME": "/Volumes/Cache",
-                             "SPLASH_DATA_DIR": "/Volumes/Splash"])
+                             "SPLASH_DATA_DIR": "/Volumes/Splash", "https_proxy": "http://127.0.0.1:7890",
+                             "NO_PROXY": ".corp"])
         let runtime = Runtime(root: folder)
         runtime.shellSettings.set(settings)
         #expect(runtime.environment["HF_HUB_CACHE"] == "/Volumes/Models/hub" && runtime.environment["OTHER"] == nil)

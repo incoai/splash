@@ -373,8 +373,8 @@ Readers settling(double first) {
 // gain; read beside them, 328.2 and 180.2 ms against 470, whose fit puts the units it chooses under half the GPU
 // alone's layer.
 void testSharesAreTimedBesideTheirGpuAlone() {
-  const Timings settled = splash::ops::ane_ffn::time(34, 2048, settling(352.9)),
-                steady = splash::ops::ane_ffn::time(34, 2048, settling(470.0));
+  const Timings settled = splash::ops::ane_ffn::time(34, 2048, settling(352.9), 32),
+                steady = splash::ops::ane_ffn::time(34, 2048, settling(470.0), 32);
   const auto same = [](const Timing &a, const Timing &b) {
     return near(a.share, b.share) && near(a.gpu, b.gpu) && near(a.split, b.split) && near(a.alone, b.alone);
   };
@@ -390,6 +390,31 @@ void testSharesAreTimedBesideTheirGpuAlone() {
   require(near(alone.split, 180.2) && near(alone.alone, 470.0), "a split of given units was timed apart from its GPU alone");
 }
 
+// The units calibration times the split at, of `units` within `limited`: those it loads, low then high.
+std::vector<uint32_t> timedUnits(uint32_t units, uint32_t limited) {
+  auto loaded = std::make_shared<std::vector<uint32_t>>();
+  const Readers readers{[loaded](uint32_t aneUnits, bool) { loaded->push_back(aneUnits); }, [] { return 1.0; },
+                        [](uint32_t) { return 1.0; }, [](uint32_t, double) { return 1.0; }};
+  static_cast<void>(splash::ops::ane_ffn::time(units, 2048, readers, limited));
+  return *loaded;
+}
+
+// The shares are timed at the units nearest 0.4 and 0.8 of a model's, Qwen3.8-27B's 14 and 27 of 34, where those of
+// 0.8 are within the 32 units of 512 channels every Mac's Neural Engine compiles: of every model of up to 40 units.
+// Past them the high share takes 32 and the low one 16, half as many: 0.4 of 79 units would be 32 too, and its fit
+// would throw (testFit).
+void testTimedSharesWithinTheLimit() {
+  require(timedUnits(34, 32) == std::vector<uint32_t>{14, 27}, "Qwen3.8-27B's shares were not timed at 14 and 27");
+  for (uint32_t units = 2; units <= 40; ++units)
+    require(timedUnits(units, std::min(units - 1, 32u)) ==
+                std::vector<uint32_t>{nearestUnits(0.4, units), nearestUnits(0.8, units)},
+            "the shares of " + std::to_string(units) + " units were not timed at their nearest units");
+  for (uint32_t units = 41; units <= 200; ++units)
+    require(timedUnits(units, 32) == std::vector<uint32_t>{16, 32},
+            "the shares of " + std::to_string(units) + " units were not timed at 16 and 32");
+  require(timedUnits(50, 24) == std::vector<uint32_t>{12, 24}, "a lower limit did not move both shares");
+}
+
 int main() {
   try {
     testFit();
@@ -400,6 +425,7 @@ int main() {
     testMostUnits();
     testTwoSteps();
     testSharesAreTimedBesideTheirGpuAlone();
+    testTimedSharesWithinTheLimit();
     testNoGain();
     testUsable();
     testNearestUnits();

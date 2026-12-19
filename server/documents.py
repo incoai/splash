@@ -13,12 +13,12 @@ from dataclasses import asdict, dataclass
 from .errors import APIError
 from .images import base64_limit, decode_base64
 from .lru import LRUCache
-from .protocol import MAX_IMAGE_SPANS
 
 MAX_REQUEST_DOCUMENT_BYTES = 64 * 1024 * 1024
 MAX_PDF_BYTES = MAX_REQUEST_DOCUMENT_BYTES
-# Every rendered page becomes one image in the native request.
-MAX_PAGES = MAX_IMAGE_SPANS
+# The pages a request's PDFs render together. Every rendered page becomes one
+# image in the native request, among the request's images (MAX_IMAGE_SPANS).
+MAX_PAGES = 64
 MAX_PAGE_PIXELS = 1024 * 1024
 MAX_TEXT_CHARACTERS = 1_000_000
 MAX_RENDERED_BYTES = 32 * 1024 * 1024

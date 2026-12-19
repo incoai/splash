@@ -86,6 +86,7 @@ auto Engine::allocate(Attempt &&attempt, const ClaimSpec &spec, Refusal refusal)
   // is lone. A refusal its caller settles goes on without the memory.
   ClaimSpec claimed = spec;
   claimed.lone = spec.cls == ClaimClass::InService && refusal == Refusal::Waits && !anotherResident(spec.requestId);
+  claimed.contended = spec.requestId && !uncontended(spec.requestId);
   ClaimHandle transient;
   ClaimHandle &claim = spec.requestId ? request(spec.requestId).claim : transient;
   if (claim.id) {
@@ -100,13 +101,25 @@ auto Engine::allocate(Attempt &&attempt, const ClaimSpec &spec, Refusal refusal)
   // attempt starts from a need the scope's refusal records afresh, and what
   // a waiting claim holds stays held.
   const MemoryGovernor::Scope scope(governor, claim.id);
+  const Request *start = nullptr;
+  if constexpr (std::is_same_v<Admission, StateAdmission>)
+    if (spec.cls == ClaimClass::Start && request(spec.requestId).kvMode == KvMode::Resident)
+      start = &request(spec.requestId);
+  Allocation<Admission> result{};
+  Denial &denial = result.denial;
   const auto tryOnce = [&] {
     ledger.refused(claim.id, {});
+    // Even a retry can start wholly from the pool after the previous attempt freed a state.
+    if constexpr (std::is_same_v<Admission, StateAdmission>) {
+      if (!pooledStartFitsElseWritesAhead(start, spec, claim.id)) {
+        denial.projection = true;
+        return StateAdmission{.failure = StateFailure::MemoryPressure};
+      }
+    }
     return attempt();
   };
-  Allocation<Admission> result{tryOnce(), {}};
   Admission &admission = result.admission;
-  Denial &denial = result.denial;
+  admission = tryOnce();
   // Each refusal asks the ledger to free what the claim lacks, and the
   // attempt runs again once that is met or memory left now. The loop stops
   // at a refusal the ledger cannot help: one that lacks nothing it counts,
@@ -116,7 +129,7 @@ auto Engine::allocate(Attempt &&attempt, const ClaimSpec &spec, Refusal refusal)
   // The needs it freed for in this allocation, each with whether free() met
   // it.
   std::vector<std::pair<Need, bool>> freedFor;
-  while (refusal != Refusal::SettledOnce && memoryDenied(admission)) {
+  while (!denial.projection && refusal != Refusal::SettledOnce && memoryDenied(admission)) {
     std::optional<Need> part;
     if constexpr (std::is_same_v<Admission, StateAdmission>) {
       const std::optional<uint32_t> states = model_.statesToActivate();
@@ -141,7 +154,10 @@ auto Engine::allocate(Attempt &&attempt, const ClaimSpec &spec, Refusal refusal)
       break;
     }
     const bool exempt = ledger.claim(claim.id).hostExempt;
-    const FreeResult freed = governor.free(claim.id, need);
+    std::optional<StartExchange> exchange;
+    if (start && need.hostRefused && need.bytes && need.unheldStateBuffer)
+      exchange = startExchange(*start);
+    const FreeResult freed = governor.free(claim.id, need, exchange ? &*exchange : nullptr);
     denial.pending = freed.outcome == FreeOutcome::Pending;
     // Past its hold's limit a request's claim waits holding nothing
     // (syncClaims), whatever this retry found.
@@ -154,7 +170,10 @@ auto Engine::allocate(Attempt &&attempt, const ClaimSpec &spec, Refusal refusal)
     // The host's exemption takes nothing for it.
     result.freed = result.freed || exempt || !ledger.claim(claim.id).hostExempt;
     freedFor.emplace_back(need, freed.outcome == FreeOutcome::Met);
-    signalResourceProgress();
+    // A host exemption alone helps only this allocation. Wake other
+    // waiters when the attempt actually released resources.
+    if (freed.nowBytes || freed.pages || freed.stateBuffers)
+      signalResourceProgress();
     admission = tryOnce();
   }
   // The host's exemption covers this allocation's retries alone.
@@ -170,7 +189,7 @@ auto Engine::allocate(Attempt &&attempt, const ClaimSpec &spec, Refusal refusal)
     }
     // Memory on its way back ends the shortage without the residents, and a
     // refusal its caller settles leaves no work waiting.
-    if (memoryDenied(admission) && !denial.pending && refusal == Refusal::Waits)
+    if (memoryDenied(admission) && !denial.pending && !denial.projection && refusal == Refusal::Waits)
       allocationFailed_ = true;
   }
   // A grant leaves a request's wait as it was: it ends once the request is

@@ -9,7 +9,10 @@ release's and
 transformers' checkpoints and the two that rename the release's model.visual.
 vision_tower., whose patch embedding orders a patch's values [row, column,
 channel], each with its q, k and v stacked, its class token's two rows and
-its zero biases."""
+its zero biases. Last a tiny Muse Glimmer 1.5 tower: a muse-glimmer-1.5
+mmproj of Q4_1 and Q8_0 matrices, each kept as a GGUF image's planes of its
+format, its q and k stacked into one Q4_1 matrix, its patch embedding's two
+frames interleaved per channel."""
 
 import json
 import math
@@ -30,12 +33,14 @@ from dev.tests.fixture_files import (  # noqa: E402
 
 DTYPES = ("BF16", "F16", "F32")
 # The name prefix of each safetensors source's tower: MLX's, transformers'
-# (as Model Optimizer keeps it), and mlx-community's Qwen4-35B-A3B
-# conversions', whose patch embedding is transformers' flattened.
+# (as Model Optimizer keeps it), mlx-community's Qwen4-35B-A3B conversions',
+# whose patch embedding is transformers' flattened, and MLX-LM's, an MLX
+# tower under transformers' older names (ukisai/Swift-1.5-4bit-MLX).
 TOWER = {
     "mlx": "vision_tower.",
     "transformers": "model.visual.",
     "mlx-community": "model.vision_tower.",
+    "mlx-lm": "visual.",
 }
 GGML_TYPES = {"F32": 0, "F16": 1, "Q4_0": 2, "Q8_0": 8, "BF16": 30}
 VISION_SHARD = "model-00001-of-00002.safetensors"
@@ -57,8 +62,8 @@ def encode(values, dtype):
 
 def fixture(root, source, shift=0, case=None):
     """Writes a tiny tower (depth 2, width 8, 2x2 patches) of source "mlx",
-    "transformers", "mlx-community" or "gguf" whose tensors cycle through
-    BF16, F16 and F32,
+    "transformers", "mlx-community", "mlx-lm" or "gguf" whose tensors cycle
+    through BF16, F16 and F32,
     and the vision/model.bin it must prepare."""
     tensors = {}
     sections = []
@@ -89,7 +94,7 @@ def fixture(root, source, shift=0, case=None):
                 for frame in range(2)
                 for pixel in range(4)
             ]
-            if source == "mlx":
+            if source in ("mlx", "mlx-lm"):
                 tensors[TOWER[source] + mlx] = (
                     [rows, 2, 2, 2, 3],
                     dtype,
@@ -170,12 +175,20 @@ def fixture(root, source, shift=0, case=None):
     (root / "expected.bin").write_bytes(weight_file("MDFV0001", 2, 0, sections))
     if source in TOWER:
         # A quantized module's scales: MLX's beside its packed weight, Model
-        # Optimizer's weight_scale beside its codes.
+        # Optimizer's weight_scale beside its codes, a fine-grained FP8
+        # checkpoint's block scales' inverses beside its E4M3 values.
         if case == "quantized":
             tensors[quantized_scales(source)] = ([24, 1], "BF16", bytes(48))
+        if case == "quantized-fp8":
+            tensors[TOWER[source] + "blocks.0.attn.qkv.weight_scale_inv"] = (
+                [1, 1],
+                "F32",
+                bytes(4),
+            )
         write_safetensors(root / VISION_SHARD, tensors)
         norm = {
             "mlx": "language_model.model.norm.weight",
+            "mlx-lm": "language_model.model.norm.weight",
             "mlx-community": "model.norm.weight",
         }.get(source, "model.language_model.norm.weight")
         write_safetensors(root / TEXT_SHARD, {norm: ([8], "BF16", bytes(16))})
@@ -595,8 +608,254 @@ def check_inkling(binary, root):
         )
 
 
+def q4_1(rows, columns, seed):
+    """A Q4_1 tensor of rows x columns: its bytes (an F16 scale d, an F16
+    offset m and 16 bytes of 4-bit codes q a block, values 0-15 in the low
+    nibbles) and its values, d q + m."""
+    raw, values = bytearray(), []
+    for row in range(rows):
+        for block in range(columns // 32):
+            d, m = (
+                struct.unpack("<e", struct.pack("<e", x))[0]
+                for x in (
+                    0.0117 * (1 + (row + block + seed) % 5),
+                    -0.07 * ((row + seed) % 3),
+                )
+            )
+            codes = [(row * 13 + block * 5 + i * 3 + seed) % 16 for i in range(32)]
+            raw += struct.pack("<ee", d, m)
+            raw += bytes(codes[i] | codes[16 + i] << 4 for i in range(16))
+            values.extend(d * q + m for q in codes)
+    return bytes(raw), values
+
+
+def q4_1_planes(raw, rows, columns):
+    """A Q4_1 tensor's sections in a GGUF image: its descriptor (ggml type 3,
+    rows, columns, 16 plane0 and 0 plane1 bytes a block, 4 meta bytes a block
+    of one group, then the planes' totals), plane0 [rows / 64][G][64] of four
+    words a block, word c holding slots 8c..8c+7, slot 8c + i at bit 16 (i %
+    2) + 4 (i / 2), the codes at their slots (quant_slot), and meta
+    [rows / 64][G][64] of each block's d and m, the source's bytes."""
+    groups = columns // 32
+    plane0, meta = bytearray(rows * groups * 16), bytearray(rows * groups * 4)
+    for row in range(rows):
+        for group in range(groups):
+            block = raw[(row * groups + group) * 20 :][:20]
+            record = ((row // 64) * groups + group) * 64 + row % 64
+            slots = [0] * 32
+            for i in range(16):
+                slots[quant_slot(i)] = block[4 + i] & 15
+                slots[quant_slot(16 + i)] = block[4 + i] >> 4
+            for c in range(4):
+                word = sum(
+                    slots[8 * c + i] << ((i & 1) * 16 + 4 * (i >> 1)) for i in range(8)
+                )
+                plane0[record * 16 + 4 * c : record * 16 + 4 * c + 4] = struct.pack(
+                    "<I", word
+                )
+            meta[record * 4 : record * 4 + 4] = block[:4]
+    descriptor = struct.pack("<7I", 3, rows, columns, 16, 0, 4, 1)
+    descriptor += bytes(4) + struct.pack("<3Q", len(plane0), 0, len(meta))
+    return [descriptor, bytes(plane0), bytes(meta)]
+
+
+# A tiny Muse Glimmer 1.5 tower: depth 2, width 64 (two heads of 32), 2x2
+# patches of two frames (24 values, stored 32 wide), an MLP of 128, a 2x2
+# position grid, a merged width of 256, a projector of 64 and a text width
+# of 64 (muse_layout in vision_preparation_test.cpp). Its blocks' matrices
+# are the published mmproj's types: q, k, attention output and MLP up Q4_1,
+# v and MLP down Q8_0; its projector BF16, the rest F32.
+MUSE_HIDDEN, MUSE_FFN, MUSE_MERGED, MUSE_PROJECTOR = 64, 128, 256, 64
+MUSE_TYPES = {
+    "attn_q": "Q4_1",
+    "attn_k": "Q4_1",
+    "attn_v": "Q8_0",
+    "attn_out": "Q4_1",
+    "ffn_up": "Q4_1",
+    "ffn_down": "Q8_0",
+}
+
+
+def muse_fixture(root, case=None):
+    """Writes the tiny tower's mmproj.gguf and the vision/model.bin it must
+    prepare: its patch embedding's two frames interleaved per channel
+    [channel, frame, row, column], q and k stacked into one Q4_1 matrix's
+    planes, each other Q4_1 and Q8_0 matrix its own planes, and zero biases
+    for the patch embedding and the projector."""
+    tensors, sections = {}, []
+
+    def add(name, shape, dtype, raw, values=None):
+        tensors[name] = (shape, dtype, raw)
+        return values
+
+    def floats(name, rows, columns=1, dtype="F32"):
+        index = len(tensors)
+        values = [
+            ((i * 7 + index * 11) % 255 - 127) / 64 for i in range(rows * columns)
+        ]
+        shape = [rows * columns] if columns == 1 else [columns, rows]
+        return add(name, shape, dtype, encode(values, dtype), values)
+
+    def section(values, rows, columns, stored_columns=None):
+        out = []
+        for row in range(rows):
+            out.extend(values[row * columns : (row + 1) * columns])
+            out.extend([0.0] * ((stored_columns or columns) - columns))
+        sections.append(bf16_nearest(out))
+
+    def quantized(name, rows, columns, dtype):
+        raw, _ = (q4_1 if dtype == "Q4_1" else q8_0)(rows, columns, len(tensors))
+        add(name, [columns, rows], dtype, raw)
+        return raw
+
+    def planes(raw, rows, columns, dtype):
+        sections.extend(
+            (q4_1_planes if dtype == "Q4_1" else q8_planes)(raw, rows, columns)
+        )
+
+    def norm(name):
+        section(floats(name + ".weight", MUSE_HIDDEN), MUSE_HIDDEN, 1)
+        section(floats(name + ".bias", MUSE_HIDDEN), MUSE_HIDDEN, 1)
+
+    # The two frames [output][channel][row][column], interleaved per channel.
+    frames = [
+        floats(f"v.patch_embd.weight{suffix}", MUSE_HIDDEN, 12) for suffix in ("", ".1")
+    ]
+    for suffix in ("", ".1"):
+        name = "v.patch_embd.weight" + suffix
+        tensors[name] = ([2, 2, 3, MUSE_HIDDEN],) + tensors[name][1:]
+    patch = [
+        frames[frame][row * 12 + channel * 4 + pixel]
+        for row in range(MUSE_HIDDEN)
+        for channel in range(3)
+        for frame in range(2)
+        for pixel in range(4)
+    ]
+    section(patch, MUSE_HIDDEN, 24, 32)
+    section([0.0] * MUSE_HIDDEN, MUSE_HIDDEN, 1)
+    section(floats("v.position_embd.weight", 4, MUSE_HIDDEN), 4, MUSE_HIDDEN)
+    norm("v.pre_ln")
+    for layer in range(2):
+        g = f"v.blk.{layer}."
+        norm(g + "ln1")
+        types = dict(MUSE_TYPES)
+        if case == "mixed" and layer == 0:
+            types["attn_k"] = "Q8_0"
+        raws = [
+            quantized(g + p + ".weight", MUSE_HIDDEN, MUSE_HIDDEN, types[p])
+            for p in ("attn_q", "attn_k")
+        ]
+        if types["attn_k"] == "Q4_1":
+            planes(b"".join(raws), 2 * MUSE_HIDDEN, MUSE_HIDDEN, "Q4_1")
+        biases = floats(g + "attn_q.bias", MUSE_HIDDEN) + floats(
+            g + "attn_k.bias", MUSE_HIDDEN
+        )
+        section(biases, 2 * MUSE_HIDDEN, 1)
+        for part, rows, columns in (
+            ("attn_v", MUSE_HIDDEN, MUSE_HIDDEN),
+            ("attn_out", MUSE_HIDDEN, MUSE_HIDDEN),
+            ("ffn_up", MUSE_FFN, MUSE_HIDDEN),
+            ("ffn_down", MUSE_HIDDEN, MUSE_FFN),
+        ):
+            if part == "ffn_up":
+                norm(g + "ln2")
+            planes(
+                quantized(g + part + ".weight", rows, columns, types[part]),
+                rows,
+                columns,
+                types[part],
+            )
+            if case == "bias" and layer == 0 and part == "attn_out":
+                raw, _ = q4_1(1, rows, len(tensors))
+                add(g + part + ".bias", [rows], "Q4_1", raw)
+            else:
+                section(floats(g + part + ".bias", rows), rows, 1)
+    norm("v.post_ln")
+    for index, (rows, columns) in enumerate(
+        (
+            (MUSE_PROJECTOR, MUSE_MERGED),
+            (MUSE_PROJECTOR, MUSE_PROJECTOR),
+            (MUSE_HIDDEN, MUSE_PROJECTOR),
+        )
+    ):
+        section(floats(f"mm.{index}.weight", rows, columns, "BF16"), rows, columns)
+        section([0.0] * rows, rows, 1)
+    (root / "expected.bin").write_bytes(weight_file("MDFV0001", 2, 0, sections))
+    metadata = {
+        "general.architecture": "clip",
+        "clip.vision.projector_type": "muse-glimmer-1.5",
+        "clip.vision.projection_dim": MUSE_HIDDEN,
+        "clip.vision.image_size": 8,
+        "clip.vision.patch_size": 2,
+        "clip.vision.embedding_length": MUSE_HIDDEN,
+        "clip.vision.feed_forward_length": MUSE_FFN,
+        "clip.vision.block_count": 2,
+        "clip.vision.attention.head_count": 2,
+        "clip.vision.spatial_merge_size": 2,
+        "clip.vision.attention.layer_norm_epsilon": 1e-5,
+        "clip.vision.image_mean": [0.5] * 3,
+        "clip.vision.image_std": [0.5] * 3,
+        "clip.use_gelu": True,
+    }
+    if case == "projector":
+        metadata["clip.vision.projector_type"] = "muse-glimmer"
+    if case == "gelu":
+        metadata["clip.use_gelu"] = False
+    if case == "no-gelu":
+        del metadata["clip.use_gelu"]
+    if case == "unused":
+        add("v.blk.0.attn_qkv.weight", [MUSE_HIDDEN], "F32", bytes(4 * MUSE_HIDDEN))
+    gguf_tensors = [
+        (name, shape, {**GGML_TYPES, "Q4_1": 3}[dtype], raw)
+        for name, (shape, dtype, raw) in tensors.items()
+    ]
+    write_gguf(root / "mmproj.gguf", metadata, gguf_tensors)
+
+
+def check_muse(binary, root):
+    """The tiny Muse Glimmer tower prepares as its oracle from its mmproj, and
+    each invalid one is refused naming what is wrong."""
+    directory = root / "muse"
+    directory.mkdir()
+    muse_fixture(directory)
+    command = [binary, "muse-gguf", str(directory), str(directory / "expected.bin")]
+    result = subprocess.run(command, text=True, capture_output=True)
+    assert result.returncode == 0, ("muse", result.stderr)
+    # A converter that leaves clip.use_gelu out: the projector type fixes it.
+    directory = root / "muse-no-gelu"
+    directory.mkdir()
+    muse_fixture(directory, "no-gelu")
+    command = [binary, "muse-gguf", str(directory), str(directory / "expected.bin")]
+    result = subprocess.run(command, text=True, capture_output=True)
+    assert result.returncode == 0, ("muse", "no-gelu", result.stderr)
+    rejected = {
+        "projector": ("unsupported vision GGUF architecture",),
+        "gelu": ("clip.use_gelu",),
+        "unused": ("v.blk.0.attn_qkv.weight", "{}", "does not use"),
+        "bias": ("v.blk.0.attn_out.bias", "{}", "blocks of 32"),
+        "mixed": ("v.blk.0.attn_q.weight", "{}", "is Q4_1", "planes"),
+    }
+    for case, parts in rejected.items():
+        directory = root / f"muse-{case}"
+        directory.mkdir()
+        muse_fixture(directory, case)
+        command = [binary, "muse-gguf", str(directory), str(directory / "expected.bin")]
+        result = subprocess.run(command, text=True, capture_output=True)
+        errors = result.stderr.strip().splitlines()
+        assert result.returncode == 1 and errors, ("muse", case, result.stderr)
+        named = [part.format(directory / "mmproj.gguf") for part in parts]
+        assert all(part in errors[-1] for part in named), (
+            "muse",
+            case,
+            named,
+            result.stderr,
+        )
+
+
 def quantized_scales(source):
-    scales = "scales" if source in ("mlx", "mlx-community") else "weight_scale"
+    scales = (
+        "scales" if source in ("mlx", "mlx-community", "mlx-lm") else "weight_scale"
+    )
     return TOWER[source] + "blocks.0.attn.qkv." + scales
 
 
@@ -614,7 +873,7 @@ def main():
     golden = json.loads(Path(sys.argv[2]).read_text())["vision_image"]
     with tempfile.TemporaryDirectory(prefix="splash-vision-preparation-") as temp:
         root = Path(temp)
-        for source in ("mlx", "transformers", "mlx-community", "gguf"):
+        for source in ("mlx", "transformers", "mlx-community", "mlx-lm", "gguf"):
             safetensors = source in TOWER
             file = VISION_SHARD if safetensors else "mmproj.gguf"
             # Every tensor as BF16, F16 and F32; BF16 is copied and exact F32
@@ -654,6 +913,11 @@ def main():
                     quantized_scales(source),
                     "{}",
                 )
+                rejected[("quantized-fp8", 0)] = (
+                    "quantized",
+                    TOWER[source] + "blocks.0.attn.qkv.weight_scale_inv",
+                    "{}",
+                )
             else:
                 rejected |= {
                     ("epsilon", 0): ("epsilon",),
@@ -683,12 +947,14 @@ def main():
         )
         assert result.returncode == 0, result.stderr
         check_inkling(binary, root)
+        check_muse(binary, root)
         print(
-            "Vision layouts from MLX, transformers, mlx-community's Qwen4 and GGUF, "
-            "exact BF16 conversion, "
-            "rejected sources and zero padding, and Inkling's tower from an mmproj "
+            "Vision layouts from MLX, transformers, mlx-community's Qwen4, MLX-LM and "
+            "GGUF, exact BF16 conversion, "
+            "rejected sources and zero padding, Inkling's tower from an mmproj "
             "with Q8_0 matrices and from its release's and transformers' "
-            "checkpoints and oMLX's and an nvfp4 conversion's under vision_tower. PASS"
+            "checkpoints and oMLX's and an nvfp4 conversion's under vision_tower, "
+            "and Muse Glimmer's from an mmproj with Q4_1 and Q8_0 matrices. PASS"
         )
 
 

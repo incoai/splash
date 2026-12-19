@@ -13,7 +13,7 @@ using namespace metal;
 // its code offset Zero (0 but for the linear formats with a zero point), the
 // Group of elements one coefficient covers (32, 16 when the halves of a group
 // have their own, or every group of a meta unit when they share one: MLX
-// affine's 64 and 128, PQ2_0's 128, Q2_0's 64, FP8's and BF16's 256) and
+// affine's 64 and 128, PQ2_0's and FP8_128's 128, Q2_0's 64, FP8's and BF16's 256) and
 //   load(plane0, plane1) -> Payload, loadMeta(meta) -> Meta
 //   chunk(Payload, c) -> Chunk
 //   loadChunk(plane0, plane1, c) -> Chunk, the same chunk read on its own
@@ -504,10 +504,10 @@ struct FmtNVFP464 {
     return {float2(quant_e4m3_pair(quant_byte_pairs(pair).x)) * (128.0f * mt.g)};
   }
 };
-// FP8: plane0 E4M3 values (bytes 8c..8c+7 = chunk c, as Q8_0's); meta the tensor's FP32 scale g. value = g * e4m3,
-// whose scale is 256 g.
-struct FmtFP8 {
-  QUANT_FORMAT(GGUF_FMT_FP8, QuantFloat8, 0, 32 * MetaGroups, false);
+// FP8 and its form of 128-element blocks (format F): plane0 E4M3 values (bytes 8c..8c+7 = chunk c, as Q8_0's); meta
+// the FP32 scale g of the unit's 256 elements (FP8_128's 128). value = g * e4m3, whose scale is 256 g.
+template <uint F> struct FmtFloat8 {
+  QUANT_FORMAT(F, QuantFloat8, 0, 32 * MetaGroups, false);
   struct Payload { uint4 a; uint4 b; }; typedef uint2 Chunk; typedef float Meta;
   static Payload load(device uchar *p0, device uchar *) { return {*((device uint4 *)p0), *((device uint4 *)(p0 + 16))}; }
   static Meta loadMeta(device uchar *m) { return *((device float *)m); }
@@ -516,6 +516,8 @@ struct FmtFP8 {
   static uint2 values(Chunk q) { return q; }
   static QuantCoef coef(Meta g, ushort) { return {float2(256.0f * g)}; }
 };
+typedef FmtFloat8<GGUF_FMT_FP8> FmtFP8;
+typedef FmtFloat8<GGUF_FMT_FP8128> FmtFP8128;
 // MXFP8: FP8's planes; meta the E8M0 exponent e of the group, as MXFP4's. value = 2^(e - 127) e4m3, whose scale is
 // quant_mxfp8_scale(e).
 struct FmtMXFP8 {
@@ -591,15 +593,39 @@ template <uint Bits, uint Groups> struct FmtAffine {
     return {float2(float(as_type<bfloat>(ushort(mt & 0xFFFF)))), float2(float(as_type<bfloat>(ushort(mt >> 16))))};
   }
 };
+// Zero-point integers (GPTQ, AWQ, AutoRound, compressed-tensors' pack-quantized), Bits-bit codes in groups of
+// 32 * Groups elements: the affine format's planes; meta the group's scale s, an FP32 whose low bits hold the zero
+// point z (QUANT_ZERO_POINT_BITS). value = s * code - s * z, each product and the sum exact in fp32: s has at most 11
+// significant bits and code and z at most 9.
+template <uint Bits, uint Groups> struct FmtZeroPoint {
+  typedef FmtAffine<Bits, Groups> Codes;
+  QUANT_FORMAT(quant_zero_point_format_of(Bits, 32 * Groups), QuantLinear, 0, 32 * MetaGroups, false);
+  typedef typename Codes::Payload Payload; typedef typename Codes::Chunk Chunk; typedef uint Meta;
+  static Payload load(device uchar *p0, device uchar *p1) { return Codes::load(p0, p1); }
+  static Meta loadMeta(device uchar *m) { return *((device uint *)m); }
+  static Chunk chunk(Payload w, ushort c) { return Codes::chunk(w, c); }
+  static Chunk loadChunk(device uchar *p0, device uchar *p1, ushort c) { return Codes::loadChunk(p0, p1, c); }
+  static uint4 codes(Chunk q) { return Codes::codes(q); }
+  static QuantCoef coef(Meta mt, ushort) {
+    const float s = as_type<float>(mt & ~QUANT_ZERO_POINT_BITS);
+    return {float2(s), float2(-s * float(mt & QUANT_ZERO_POINT_BITS))};
+  }
+};
 // Whether a linear format's codes reach 128, past the 7-bit codes a bf16 operand 128 + code holds exactly
 // (kernels/decode/linear_gguf_sgmatrix.metal).
 template <class F> struct QuantWideCodes { static constexpr constant bool value = false; };
 template <uint Groups> struct QuantWideCodes<FmtAffine<8, Groups>> { static constexpr constant bool value = true; };
+template <uint Groups> struct QuantWideCodes<FmtZeroPoint<8, Groups>> { static constexpr constant bool value = true; };
 #define QUANT_AFFINE_GROUPS(B)                                                                                     \
   typedef FmtAffine<B, 1> FmtAF##B##G32; typedef FmtAffine<B, 2> FmtAF##B##G64; typedef FmtAffine<B, 4> FmtAF##B##G128;
 QUANT_AFFINE_GROUPS(2) QUANT_AFFINE_GROUPS(3) QUANT_AFFINE_GROUPS(4) QUANT_AFFINE_GROUPS(5) QUANT_AFFINE_GROUPS(6)
 QUANT_AFFINE_GROUPS(8)
 #undef QUANT_AFFINE_GROUPS
+#define QUANT_ZERO_POINT_GROUPS(B)                                                                                 \
+  typedef FmtZeroPoint<B, 1> FmtZP##B##G32; typedef FmtZeroPoint<B, 2> FmtZP##B##G64;                              \
+  typedef FmtZeroPoint<B, 4> FmtZP##B##G128;
+QUANT_ZERO_POINT_GROUPS(4) QUANT_ZERO_POINT_GROUPS(8)
+#undef QUANT_ZERO_POINT_GROUPS
 
 #undef QUANT_FORMAT
 
@@ -614,8 +640,14 @@ QUANT_AFFINE_GROUPS(8)
   X(FmtAF5G64, af5g64) X(FmtAF5G128, af5g128) X(FmtAF6G32, af6g32) X(FmtAF6G64, af6g64) X(FmtAF6G128, af6g128)    \
   X(FmtAF8G32, af8g32) X(FmtAF8G64, af8g64) X(FmtAF8G128, af8g128) X(FmtNVFP4, nvfp4) X(FmtFP8, fp8)            \
   X(FmtQ50, q50) X(FmtQ51, q51) X(FmtBF16, bf16) X(FmtQ20, q20) X(FmtNVFP464, nvfp464) X(FmtMXFP8, mxfp8)      \
-  X(FmtBF1664, bf1664)
+  X(FmtBF1664, bf1664) X(FmtFP8128, fp8128) X(FmtZP4G32, zp4g32) X(FmtZP4G64, zp4g64) X(FmtZP4G128, zp4g128)   \
+  X(FmtZP8G32, zp8g32) X(FmtZP8G64, zp8g64) X(FmtZP8G128, zp8g128)
 #define QUANT_FORMATS(X) QUANT_REGISTER_FORMATS(X) X(FmtF16, f16) X(FmtF1664, f1664)
+// Those of 8 bits a weight and more (quant_wide_format).
+#define QUANT_WIDE_FORMATS(X)                                                                                       \
+  X(FmtQ80, q80) X(FmtAF8G32, af8g32) X(FmtAF8G64, af8g64) X(FmtAF8G128, af8g128) X(FmtFP8, fp8) X(FmtMXFP8, mxfp8) \
+  X(FmtFP8128, fp8128) X(FmtZP8G32, zp8g32) X(FmtZP8G64, zp8g64) X(FmtZP8G128, zp8g128) X(FmtBF16, bf16)         \
+  X(FmtBF1664, bf1664) X(FmtF16, f16) X(FmtF1664, f1664)
 
 // Runs body(F()) with the format type of run-time format id `format` (GGUF_FMT_*), for kernels whose tiles pick
 // their tensor, and so its format, at run time: any format (quant_format_switch), or one of the register tile's
@@ -638,15 +670,33 @@ inline void quant_register_format_switch(uint format, Body body) {
   }
 }
 #undef QUANT_FORMAT_CASE
+// The two switches as types, for the tiles that pick a format: staged_accumulate_any calls one as an object (its
+// Formats), fused_constants as a type (run).
+struct any_quant_format {
+  template <class Body> void operator()(uint format, Body body) const { quant_format_switch(format, body); }
+  template <class Body> __attribute__((always_inline)) static void run(uint format, Body body) {
+    quant_format_switch(format, body);
+  }
+};
+struct register_quant_format {
+  template <class Body> __attribute__((always_inline)) static void run(uint format, Body body) {
+    quant_register_format_switch(format, body);
+  }
+};
 
 // QUANT_FORMATS lists every format, by its kQuantFormats name, and so does the switch above; QUANT_REGISTER_FORMATS
-// lists exactly those of quant_register_format.
+// lists exactly those of quant_register_format, and QUANT_WIDE_FORMATS those of quant_wide_format.
 #define QUANT_FORMAT_ONE(F, f) +1
 #define QUANT_REGISTER_ONE(F, f) +quant_register_format(F::Id)
+#define QUANT_WIDE_ONE(F, f) +quant_wide_format(F::Id)
 static_assert(0 QUANT_FORMATS(QUANT_FORMAT_ONE) == GGUF_FMT_COUNT, "QUANT_FORMATS lists every format");
 static_assert(0 QUANT_REGISTER_FORMATS(QUANT_REGISTER_ONE) == 0 QUANT_REGISTER_FORMATS(QUANT_FORMAT_ONE) &&
                   0 QUANT_FORMATS(QUANT_REGISTER_ONE) == 0 QUANT_REGISTER_FORMATS(QUANT_FORMAT_ONE),
               "QUANT_REGISTER_FORMATS lists the register tile's formats");
+static_assert(0 QUANT_WIDE_FORMATS(QUANT_WIDE_ONE) == 0 QUANT_WIDE_FORMATS(QUANT_FORMAT_ONE) &&
+                  0 QUANT_FORMATS(QUANT_WIDE_ONE) == 0 QUANT_WIDE_FORMATS(QUANT_FORMAT_ONE),
+              "QUANT_WIDE_FORMATS lists the formats of 8 bits a weight and more");
+#undef QUANT_WIDE_ONE
 #undef QUANT_REGISTER_ONE
 #undef QUANT_FORMAT_ONE
 template <uint N> constexpr bool quant_format_named(uint id, const constant char (&token)[N]) {

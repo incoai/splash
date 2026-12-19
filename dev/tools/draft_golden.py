@@ -85,6 +85,8 @@ def grade(lattice: dict, ref: dict, block: int, cap: float, vocabulary: int) -> 
     equal_sets = []
     for p in range(POSITIONS):
         ours, theirs = set(ids[p].tolist()), set(ref_ids[p].tolist())
+        if len(ours) != CANDIDATES:
+            failures.append(f"position {p}: repeated candidate in the top-{CANDIDATES}")
         sixteenth = ref_unary[p][-1]
         for token in ours ^ theirs:
             where = np.where(top24_ids[p] == token)[0]
@@ -193,6 +195,7 @@ def main() -> int:
     manifest = json.loads((args.golden / "manifest.json").read_text())
     args.work.mkdir(parents=True, exist_ok=True)
     prefix = args.set + "." if args.set else ""
+    blocks = 0
     failed = 0
     for name, entry in manifest["prompts"].items():
         golden = read_safetensors(args.golden / entry["file"])
@@ -203,8 +206,13 @@ def main() -> int:
             for key, value in golden.items()
             if key.startswith(prefix)
         }
+        anchors = golden["block_anchor_position"].tolist()
+        if anchors and prefix and not ref:
+            print(f"FAIL {name}: no reference tensors for set {args.set!r}")
+            return 1
         ref = {**golden, **ref} if prefix else golden
-        for block, anchor in enumerate(golden["block_anchor_position"].tolist()):
+        for block, anchor in enumerate(anchors):
+            blocks += 1
             rows_file = args.work / f"{name}-{anchor}.rows.f32"
             golden["captures"][:anchor].astype("<f4").tofile(rows_file)
             out = args.work / name
@@ -246,6 +254,9 @@ def main() -> int:
                 flush=True,
             )
             failed += bool(result["failures"])
+    if not blocks:
+        print("draft golden: no blocks to grade")
+        return 1
     print("draft golden: " + (f"{failed} blocks failed" if failed else "passed"))
     return 1 if failed else 0
 

@@ -32,6 +32,13 @@ concurrency:
 permissions:
   contents: read
 
+# Both the hardware jobs and the final comparison take these models.
+env:
+  MLX_27B: mlx-community/Qwen3.8-27B-4bit
+  GGUF_27B: unsloth/Qwen3.8-27B-GGUF:UD-Q4_K_M
+  MLX_35B: mlx-community/Qwen3.6-35B-A3B-4bit
+  GGUF_35B: unsloth/Qwen3.6-35B-A3B-GGUF:UD-Q4_K_M
+
 jobs:
   # Every build runs in parallel, a compiler a core (make -j); each test recipe
   # still runs its tests one after another. The jobs run beside one another,
@@ -148,45 +155,79 @@ jobs:
     # before the change under test. Then the 35B GGUF streamed under an 18G
     # cap with concurrent requests (test-pressure-real). Every model runs even
     # when an earlier step failed.
+    outputs:
+      runners: ${{ steps.metal.outputs.runners }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Run the shader-validated Metal suite
-        run: make check-native-metal
-      - name: mlx-community/Qwen3.8-27B-4bit
+        id: metal
+        run: |
+          echo "runners=${{ strategy.job-total }}" >> "$GITHUB_OUTPUT"
+          make check-native-metal
+      - name: ${{ env.MLX_27B }}
         if: ${{ !cancelled() }}
         run: >-
           make install release-check BASELINE="$RUNNER_BASELINE"
-          MODEL=mlx-community/Qwen3.8-27B-4bit
+          MODEL="$MLX_27B"
           REVISION=3e6447f082e89cc7f0bc6e5441afd38dfce760ff
-      - name: unsloth/Qwen3.8-27B-GGUF:UD-Q4_K_M, text only
+      - name: ${{ env.GGUF_27B }}, text only
         if: ${{ !cancelled() }}
         run: >-
           make install release-check BASELINE="$RUNNER_BASELINE"
-          MODEL=unsloth/Qwen3.8-27B-GGUF:UD-Q4_K_M LANGUAGE_ONLY=1
+          MODEL="$GGUF_27B" LANGUAGE_ONLY=1
           REVISION=4ca720788d1e01f1bff70c033e0d0028fd02e502
-      - name: mlx-community/Qwen3.6-35B-A3B-4bit
+      - name: ${{ env.MLX_35B }}
         if: ${{ !cancelled() }}
         run: >-
           make install release-check BASELINE="$RUNNER_BASELINE"
-          MODEL=mlx-community/Qwen3.6-35B-A3B-4bit
+          MODEL="$MLX_35B"
           REVISION=38740b847e4cb78f352aba30aa41c76e08e6eb46
-      - name: unsloth/Qwen3.6-35B-A3B-GGUF:UD-Q4_K_M
+      - name: ${{ env.GGUF_35B }}
         if: ${{ !cancelled() }}
         run: >-
           make install release-check BASELINE="$RUNNER_BASELINE"
-          MODEL=unsloth/Qwen3.6-35B-A3B-GGUF:UD-Q4_K_M
+          MODEL="$GGUF_35B"
           REVISION=a483e9e6cbd595906af30beda3187c2663a1118c
-      - name: unsloth/Qwen3.6-35B-A3B-GGUF:UD-Q4_K_M streamed under 18G with concurrent requests
+      - name: ${{ env.GGUF_35B }} streamed under 18G with concurrent requests
         if: ${{ !cancelled() }}
         run: >-
           make install test-pressure-real
-          MODEL=unsloth/Qwen3.6-35B-A3B-GGUF:UD-Q4_K_M
+          MODEL="$GGUF_35B"
           REVISION=a483e9e6cbd595906af30beda3187c2663a1118c
           PRESSURE_ARGS="--max-memory 18G"
-      - name: Preserve release reports
+      # Everything the gate wrote: the next dispatch's checkout cleans build/,
+      # and a failure is explained by the pressure run's events, status, notes
+      # and server log and each benchmark round's log.
+      - name: Preserve release results
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: runtime-release-${{ runner.name }}-${{ strategy.job-index }}-${{ github.sha }}
-          path: build/release/**/*.json
+          path: build/release/
           if-no-files-found: ignore
+
+  # The weight images do not depend on the GPU, so each model's weights.json
+  # must be identical on every Mac (docs/validate.md, Release check). A runner
+  # compares its images with its baseline's alone, and under
+  # expect_image_change only reports a difference: this compares the runners'
+  # records with one another, and like each model's step it runs after a
+  # failure too. After a successful gate every Mac must have recorded every
+  # model. The artifact name carries the runner name, job index and commit.
+  release-weights:
+    name: Release gate (weight images on every Mac)
+    needs: release-hardware
+    if: ${{ !cancelled() && needs.release-hardware.result != 'skipped' }}
+    runs-on: blacksmith-6vcpu-macos-27
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: runtime-release-*
+          path: release
+      - name: Compare each model's weights.json across the runners
+        env:
+          RUNNERS: ${{ needs.release-hardware.result != 'success' && '0' || needs.release-hardware.outputs.runners }}
+        run: >-
+          python3 dev/tools/release_weights.py release --runners "$RUNNERS"
+          "$MLX_27B" "$GGUF_27B" "$MLX_35B" "$GGUF_35B"
