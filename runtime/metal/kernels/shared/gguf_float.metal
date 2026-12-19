@@ -50,11 +50,8 @@ inline FloatProjection<T> float_projection(constant GgufFloatParams &p, uint til
 
 namespace gguf_float {
 
-constant constexpr uint kFragments = 4;          // 8-row fragments per threadgroup: 32 rows
-constant constexpr uint kStep = 64;              // inputs per step: eight runs of 8
-// K parts, one per simdgroup: a router's decode dispatch has few threadgroups (32 to 64), and 8 parts are the
-// fastest there, where 16 take up to 29% longer.
-constant constexpr uint kSplits = 8;
+constant constexpr uint kFragments = GGUF_FLOAT_ROWS / 8;   // 8-row fragments per threadgroup
+constant constexpr uint kStep = 64;                         // inputs per step: eight runs of 8
 
 // The eight consecutive values of a row from input k (a multiple of 8): 16 bytes of bf16 or 32 of fp32 as stored,
 // each widened exactly to fp32 where read, or a quantized format's from the one block that holds them; zeros past
@@ -118,13 +115,14 @@ template <typename F> struct Eight<Native<F>> {
 // weights load a step ahead. Even and odd MMAs accumulate apart, which halves each chain of fp32 sums at no cost in
 // time: at the router's K = 2048 the mean error stays 5.5e-9 of sum |x w| (7.4e-9 with one chain per part). Rows of
 // K (a multiple of 8) start 16-byte aligned in page-aligned buffers.
-// Fragments and Splits are the threadgroup's 8-row fragments and K parts: kFragments and kSplits, or one fragment in
-// more parts for a decode step's few rows (gguf_float_few_*).
-template <typename W, typename T, uint Fragments = kFragments, uint Splits = kSplits>
+// Fragments and Splits are the threadgroup's 8-row fragments and K parts: kFragments and GGUF_FLOAT_SPLITS, or those
+// of a decode step's few rows (gguf_float_few_*).
+template <typename W, typename T, uint Fragments = kFragments, uint Splits = GGUF_FLOAT_SPLITS>
 inline void project(device const bfloat *input, FloatProjection<T> projection, constant GgufFloatParams &p, uint y,
                     uint sg, uint lane, threadgroup float2 *parts) {
   const sgmatrix::Lane l = sgmatrix::lane_map(lane);
-  const uint K = p.input_size, runs = K / 8, column = projection.tile * 8 + l.fn, row0 = y * (8 * Fragments);
+  const uint K = p.input_size, runs = K / 8, column = projection.tile * GGUF_FLOAT_COLUMNS + l.fn,
+             row0 = y * (8 * Fragments);
   const uint live = min(8 * Fragments, p.rows - row0);
   const uint steps = (K + kStep - 1) / kStep, first = sg * steps / Splits, last = (sg + 1) * steps / Splits;
   device const uchar *w0 = float_row<W>(projection.weights, column, K),
@@ -173,27 +171,31 @@ inline void project(device const bfloat *input, FloatProjection<T> projection, c
 
 } // namespace gguf_float
 
-static_assert(gguf_float::kSplits >= gguf_float::kFragments, "simdgroup f reduces fragment f");
+static_assert(GGUF_FLOAT_SPLITS >= gguf_float::kFragments, "simdgroup f reduces fragment f");
 
-// Grid (the projections' output_size / 8 summed, ceil(rows / 32)), 32 kSplits threads; named by the weights' and the
-// output's types.
+// Grid (the projections' output_size / GGUF_FLOAT_COLUMNS summed, ceil(rows / GGUF_FLOAT_ROWS)), or with p.rows_first
+// its transpose (ops::selectFloatPlan), GGUF_FLOAT_THREADS threads; named by the weights' and the output's types.
 #define GGUF_FLOAT_KERNEL(Name, W, T)                                                                          \
   kernel void Name(device const bfloat *input [[buffer(0)]], device const uchar *weights0 [[buffer(1)]],      \
                    device T *output0 [[buffer(2)]], device const uchar *weights1 [[buffer(3)]],               \
                    device T *output1 [[buffer(4)]], constant GgufFloatParams &p [[buffer(5)]],                \
                    uint2 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],     \
                    uint lane [[thread_index_in_simdgroup]]) {                                                 \
-    threadgroup float2 parts[gguf_float::kSplits * gguf_float::kFragments * 32];                              \
-    gguf_float::project<W, T>(input, float_projection(p, tg.x, 8, weights0, output0, weights1, output1), p,   \
-                              tg.y, sg, lane, parts);                                                         \
+    threadgroup float2 parts[GGUF_FLOAT_SPLITS * gguf_float::kFragments * 32];                                \
+    const uint2 at = p.rows_first ? tg.yx : tg;                                                               \
+    gguf_float::project<W, T>(input,                                                                          \
+                              float_projection(p, at.x, GGUF_FLOAT_COLUMNS, weights0, output0, weights1,      \
+                                               output1),                                                      \
+                              p, at.y, sg, lane, parts);                                                      \
   }
 GGUF_FLOAT_KERNEL(gguf_float_f32_bf16, float, bfloat)
 GGUF_FLOAT_KERNEL(gguf_float_f32_f32, float, float)
 GGUF_FLOAT_KERNEL(gguf_float_bf16_bf16, bfloat, bfloat)
 GGUF_FLOAT_KERNEL(gguf_float_bf16_f32, bfloat, float)
-// The projections of a decode step's few rows (a LoRA update's t = A x, ops/Lora.hpp): one 8-row fragment a threadgroup and
-// GGUF_FLOAT_FEW_SPLITS K parts, a simdgroup each, so that the few steps of a part are the dispatch's latency. Grid
-// (the projections' output_size / 8 summed, ceil(rows / 8)), 32 GGUF_FLOAT_FEW_SPLITS threads.
+// The projections of a decode step's few rows (a LoRA update's t = A x, ops/Lora.hpp): GGUF_FLOAT_FEW_ROWS rows, one
+// 8-row fragment, a threadgroup and GGUF_FLOAT_FEW_SPLITS K parts, a simdgroup each, so that the few steps of a part
+// are the dispatch's latency. Grid (the projections' output_size / GGUF_FLOAT_COLUMNS summed,
+// ceil(rows / GGUF_FLOAT_FEW_ROWS)), 32 GGUF_FLOAT_FEW_SPLITS threads.
 #define GGUF_FLOAT_FEW_KERNEL(Name, W, T)                                                                      \
   [[max_total_threads_per_threadgroup(32 * GGUF_FLOAT_FEW_SPLITS)]] kernel void Name(                          \
       device const bfloat *input [[buffer(0)]], device const uchar *weights0 [[buffer(1)]],                    \
@@ -202,8 +204,9 @@ GGUF_FLOAT_KERNEL(gguf_float_bf16_f32, bfloat, float)
       uint2 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],                   \
       uint lane [[thread_index_in_simdgroup]]) {                                                               \
     threadgroup float2 parts[GGUF_FLOAT_FEW_SPLITS * 32];                                                      \
-    gguf_float::project<W, T, 1, GGUF_FLOAT_FEW_SPLITS>(                                                       \
-        input, float_projection(p, tg.x, 8, weights0, output0, weights1, output1), p, tg.y, sg, lane, parts); \
+    gguf_float::project<W, T, GGUF_FLOAT_FEW_ROWS / 8, GGUF_FLOAT_FEW_SPLITS>(                                 \
+        input, float_projection(p, tg.x, GGUF_FLOAT_COLUMNS, weights0, output0, weights1, output1), p, tg.y,   \
+        sg, lane, parts);                                                                                      \
   }
 GGUF_FLOAT_FEW_KERNEL(gguf_float_few_bf16_bf16, bfloat, bfloat)
 #undef GGUF_FLOAT_FEW_KERNEL
@@ -223,11 +226,11 @@ GGUF_QUANTIZED_EMBEDDING_FORMATS(GGUF_FLOAT_NATIVE)
 // near this file's fp32 kernel's 5.5e-9) for 3-6% of the kernel's time.
 namespace gguf_float_na {
 
-constant constexpr ushort kRowsPerSimdgroup = 16;   // the accelerator's row unit
-constant constexpr ushort kSimdgroups = 4;
-constant constexpr ushort kRows = kRowsPerSimdgroup * kSimdgroups;
-constant constexpr ushort kColumns = 32;
-constant constexpr ushort kStep = 32;   // inputs per stage
+constant constexpr ushort kRowsPerSimdgroup = GGUF_FRAGMENT_ROWS;   // the accelerator's row unit
+constant constexpr ushort kSimdgroups = GGUF_FLOAT_NA_SIMDGROUPS;
+constant constexpr ushort kRows = GGUF_FLOAT_NA_ROWS;
+constant constexpr ushort kColumns = GGUF_FLOAT_NA_COLUMNS;
+constant constexpr ushort kStep = GGUF_FLOAT_NA_STEP;   // inputs per stage
 constant constexpr ushort kPerThread = kColumns * kStep / (kSimdgroups * 32);
 constant constexpr uint kPlane = kColumns * kStep;
 // The bf16 parts of a weight of type W, one for BF16 values and three for fp32 ones (F32 values, a quantized format's
@@ -334,8 +337,10 @@ inline void project(device bfloat *input, FloatProjection<T> projection, constan
 
 static_assert(gguf_float_na::kStep % gguf_float_na::kPerThread == 0, "a thread stages whole runs of one column");
 
-// Grid (the projections' ceil(output_size / 32) summed, ceil(rows / 64)), 128 threads; rows >= 16, input_size a
-// multiple of 32; named by the weights' and the output's types.
+// Grid (the projections' ceil(output_size / GGUF_FLOAT_NA_COLUMNS) summed, ceil(rows / GGUF_FLOAT_NA_ROWS)), or with
+// p.rows_first its transpose (ops::selectFloatPlan), GGUF_FLOAT_NA_THREADS threads; rows >= GGUF_FRAGMENT_ROWS,
+// input_size a multiple of GGUF_FLOAT_NA_STEP (ops::floatAcceleratorRuns); named by the weights' and the output's
+// types.
 #define GGUF_FLOAT_NA_KERNEL(Name, W, T)                                                                       \
   kernel void Name(device bfloat *input [[buffer(0)]], device const uchar *weights0 [[buffer(1)]],            \
                    device T *output0 [[buffer(2)]], device const uchar *weights1 [[buffer(3)]],               \
@@ -343,10 +348,11 @@ static_assert(gguf_float_na::kStep % gguf_float_na::kPerThread == 0, "a thread s
                    uint2 tg [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]],   \
                    ushort lane [[thread_index_in_simdgroup]]) {                                               \
     threadgroup bfloat stage[2 * gguf_float_na::kBuffer<W>];                                                   \
+    const uint2 at = p.rows_first ? tg.yx : tg;                                                               \
     gguf_float_na::project<W, T>(input,                                                                       \
-                                 float_projection(p, tg.x, gguf_float_na::kColumns, weights0, output0,        \
+                                 float_projection(p, at.x, gguf_float_na::kColumns, weights0, output0,        \
                                                   weights1, output1),                                         \
-                                 p, tg.y, sg, lane, stage);                                                   \
+                                 p, at.y, sg, lane, stage);                                                   \
   }
 GGUF_FLOAT_NA_KERNEL(gguf_float_na_f32_bf16, float, bfloat)
 GGUF_FLOAT_NA_KERNEL(gguf_float_na_f32_f32, float, float)

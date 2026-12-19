@@ -600,11 +600,13 @@ public:
   }
   // A command holds groupRows rows in up to `passes` passes over as many
   // layers, the rows of one lane at most past a chunk, and streams the
-  // history of one lane at most; it runs `lanes` lanes.
+  // history of one lane at most; it runs `lanes` lanes, and a Neural Engine
+  // split, if any, from splitRows rows.
   model::CommandLimits commandLimits() const noexcept override {
     return {.commandRows = groupRows,
             .layers = passes,
             .maximumPasses = passes,
+            .minimumUnitRows = splitRows ? splitRows : 1u,
             .lanesPastChunk = 1,
             .lanes = lanes,
             .indexPageLanes = 1,
@@ -1050,6 +1052,9 @@ public:
   uint32_t passes = 1;
   // Whether its experts stream (CommandLimits::streamsWeights).
   bool streamedExperts = false;
+  // The least rows of a command its Neural Engine FFN split takes, none
+  // without one (CommandLimits::minimumUnitRows).
+  uint32_t splitRows = 0;
   // The tokens a decode step emits.
   uint32_t decodeTokens = 1;
   // The masks the model took.
@@ -1290,13 +1295,13 @@ inline const TimingProfile &heavyHistoryTarget() {
   return profile;
 }
 
-// A dense target whose prefill takes 4 ms a row and nothing else, and whose
+// A dense target whose prefill takes 3 ms a row and nothing else, and whose
 // decode commands take 10 ms: beside a decoding lane a command is cut to the
-// floor of 512 rows, as G holds only 125 of them.
-inline const TimingProfile &fourMillisecondRows() {
+// floor of 512 rows, as G holds only 160 of them.
+inline const TimingProfile &threeMillisecondRows() {
   static const TimingProfile profile{
-      .name = "four-millisecond-rows",
-      .rowMilliseconds = 4.0,
+      .name = "three-millisecond-rows",
+      .rowMilliseconds = 3.0,
       .decodeMilliseconds = {10.0, 10.0, 10.0, 10.0},
   };
   return profile;

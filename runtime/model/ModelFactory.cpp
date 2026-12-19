@@ -72,6 +72,11 @@ TargetWeights readTarget(metal::MetalBackend &backend, const Hy4Layout &layout, 
   return loadHy4Weights(backend, layout, files);
 }
 
+TargetWeights readTarget(metal::MetalBackend &backend, const MuseGlimmerLayout &layout,
+                         const QwenTargetFiles &files) {
+  return loadMuseGlimmerWeights(backend, layout, files);
+}
+
 // A family's target, and a looped Qwen4's with its adapter.
 template <class Layout>
 TargetWeights readTarget(metal::MetalBackend &backend, WeightImages &, const ModelDescriptor &, const Layout &layout,

@@ -210,12 +210,18 @@ def folder(repo_id: str) -> Path:
     return Path(constants.HF_HUB_CACHE) / folder_name(repo_id)
 
 
+def _repository_id(name: str) -> str:
+    """The ID of the model repository a Hub cache keeps in the folder named
+    name (folder_name)."""
+    return name.removeprefix("models--").replace("--", "/")
+
+
 def cached_repositories() -> list[str]:
     """The IDs of the model repositories the Hub cache holds."""
     from huggingface_hub import constants
 
     return sorted(
-        path.name.removeprefix("models--").replace("--", "/")
+        _repository_id(path.name)
         for path in Path(constants.HF_HUB_CACHE).glob("models--*")
     )
 
@@ -255,6 +261,22 @@ def snapshot_of(path) -> Path | None:
         if parent.parent.name == "snapshots":
             return parent
     return None
+
+
+def _in_snapshot(path: Path) -> bool:
+    """Whether path is a snapshot folder of a Hub cache or lies in one, told
+    from its own parts, wherever that cache is and whether or not it is
+    there: a model repository's folder (folder_name), `snapshots` and a
+    commit, in that order, as snapshot builds one (snapshot_commit). A path
+    through folders that are only named like some of these lies in none."""
+    for candidate in (path, *path.parents):
+        repo_id = _repository_id(candidate.parent.parent.name)
+        try:
+            snapshot_commit(candidate, models.validate_repo_id(repo_id))
+        except models.ModelError:
+            continue
+        return True
+    return False
 
 
 def pin_owner(installation: Path) -> str:
@@ -409,6 +431,53 @@ def _pin_scope(snapshot: Path, ref: Path) -> Path | None:
     return snapshot
 
 
+def known_models_roots() -> list[Path] | None:
+    """The models roots of this account whose installations may link files
+    of the Hub cache, as far as it can tell: the app's, beside PIN_OWNERS,
+    whose installations an earlier release made may have left no record,
+    and the models root of each link recorded there (record_owner), two
+    folders above it. A standalone component's record names no models root
+    and is left out, wherever its volume is: its link is its own folder in a
+    Hub snapshot (components.fetch, _in_snapshot), whose files its pin
+    keeps. A root gone from the volume its record names is left out; None
+    where one cannot be told apart from a root still there, as one whose
+    volume is not mounted at its place or that cannot be looked at, whose
+    installations may link any file."""
+    # Derived from PIN_OWNERS so a test that moves those reads no real models root.
+    roots, gone = {PIN_OWNERS.parent / "models"}, set()
+    try:
+        records = list(PIN_OWNERS.iterdir())
+    except FileNotFoundError:
+        records = []
+    except OSError:
+        return None
+    for path in records:
+        try:
+            record = models.read_json(path)
+            link, volume = Path(record["link"]), record["volume"]
+        except (models.ModelError, KeyError, TypeError, ValueError):
+            continue  # a record being written, or none: it names no root
+        root = link.parent.parent
+        if (
+            not isinstance(volume, str)
+            or _in_snapshot(link)
+            or root in roots
+            or (root, volume) in gone
+        ):
+            continue
+        try:
+            root.lstat()
+        except (FileNotFoundError, NotADirectoryError):
+            if _volume(root) != volume:
+                return None
+            gone.add((root, volume))
+            continue
+        except OSError:
+            return None
+        roots.add(root)
+    return sorted(roots)
+
+
 def _volume(path: Path) -> str | None:
     """The UUID of the volume that holds the nearest of path and its folders
     that is there: it names that volume wherever and whenever it is mounted,
@@ -446,10 +515,12 @@ def release(entries, kept, owners, *, keep_shared=False) -> int:
     the repository's own unless something else lies in it. A snapshot an
     installation of another models root pins (a pin whose owner is not in
     owners and did not go: _pinned_elsewhere) keeps every entry. A pin of a
-    component subfolder keeps its entries. With keep_shared, as an update asks, so
-    does one another tool has downloaded into (_holds_others), which may use
-    the rest, and nobody asked for them to go as a deletion does. Nothing
-    else is touched: no
+    component subfolder keeps its entries. The files the installations of
+    the other models roots this account knows link are among kept, pinned
+    or not (assembly.collect_garbage). With keep_shared, as an update asks,
+    so does one another tool has downloaded into (_holds_others), which may
+    use the rest, and nobody asked for them to go as a deletion does.
+    Nothing else is touched: no
     entry or blob the assembly did not link, such as another tool's download
     of the same commit or a download under way, and no partial .incomplete
     file. It only frees space: a failure is a warning (models.freeing), and

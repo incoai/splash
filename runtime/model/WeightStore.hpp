@@ -90,9 +90,11 @@ private:
 };
 
 // A norm of `width` multipliers: F32 when `float32` (a GGUF image keeps its
-// norms as the GGUF stores them), bf16 otherwise.
+// norms as the GGUF stores them), bf16 otherwise; of `epsilon`, which every
+// loader states (ops::NormWeights::epsilon).
 [[nodiscard]] ops::NormWeights readNorm(WeightFile &file, uint32_t width,
-                                        bool float32, std::string_view label);
+                                        bool float32, std::string_view label,
+                                        double epsilon);
 
 // GGUF image sections: a descriptor, then plane0, optional plane1
 // and metadata, each 16 KiB aligned (GgufTensorDescriptor and the layout in

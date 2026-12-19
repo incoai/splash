@@ -9,8 +9,9 @@ using namespace metal;
 using namespace mpp::tensor_ops;
 
 // The staged tiles of kernels/shared/gguf_linear.metal and kernels/shared/moe_gguf.metal: dequantize the weights into
-// a half stage and run matmul2d on it, in the decode tile each simdgroup its own columns alone, in the prefill tile
-// every thread for the columns all simdgroups share. Includers set `#pragma clang fp reassociate(off)` first.
+// a half stage and run matmul2d on it, in the decode, prefill and expert tiles each simdgroup its own columns alone
+// (an expert tile's simdgroup its 32 in its own stage), in the shared-stage prefill tile (gguf_prefill_shared_*) every
+// thread for the columns all simdgroups share. Includers set `#pragma clang fp reassociate(off)` first.
 
 // The two stages of a simdgroup, and of the threadgroup's GGUF_TILE_COLUMNS / GGUF_STAGED_COLUMNS simdgroups.
 constant constexpr uint kStagedSimdgroupStage = 2 * GGUF_STAGED_COLUMNS * GGUF_STAGED_STEP;
@@ -189,7 +190,7 @@ inline void gguf_staged_steps(Input input, device uchar *w0, device uchar *w1, d
   gguf_staged_tile_walk(step_begin, step_end, step_first, run_step);
 }
 
-// gguf_staged_steps for a hyper-connection mix's prefill tile (gguf_prefill_hyper_mix): the Cols columns are Cols /
+// gguf_staged_steps for a hyper-connection mix's prefill tile (gguf_prefill_mix_rows): the Cols columns are Cols /
 // GroupCols groups of GroupCols from output_origin, group_stride apart, each group inside one plane tile (group_stride
 // a multiple of QUANT_TILE_ROWS), the mix's columns of every stream. A loop of its own rather than a parameter of
 // gguf_staged_steps: with the groups in that loop, the 10-core M4's (Apple9) compile under shader validation of the
@@ -302,8 +303,8 @@ template <class F> struct StagedColumn {
 // A gate/up pair's decode tile in one simdgroup: the gate's and the up's same GGUF_STAGED_COLUMNS columns over steps
 // [step_begin, step_end) of K from step_first, wrapping (gguf_staged_walk). Each step dequantizes both tensors
 // into their stages (one each), meets at a barrier, loads both tensors' next payloads, runs both matmuls on the step's
-// input and meets again before the stages are rewritten. Each tensor sums its steps in the order of its own decode
-// tile, so gate and up hold the bits of the gate and up passes over the same steps.
+// input and meets again, at a threadgroup barrier, before the stages are rewritten. Each tensor sums its steps in the
+// order of its own decode tile, so gate and up hold the bits of the gate and up passes over the same steps.
 template <class F, ushort Rows, class Acc>
 inline void gguf_staged_pair_steps(device bfloat *input, device uchar *gw0, device uchar *gw1, device uchar *gmeta,
                                    device uchar *uw0, device uchar *uw1, device uchar *umeta, uint input_size,
@@ -328,27 +329,25 @@ inline void gguf_staged_pair_steps(device bfloat *input, device uchar *gw0, devi
     auto a_slice = a.template slice<KS, Rows>(step * KS, 0);
     operation.run(a_slice, bg, gate);
     operation.run(a_slice, bu, up);
-    simdgroup_barrier(mem_flags::mem_threadgroup);
+    // Past the products, of the stages, a threadgroup barrier before the lanes go on, as the prompt attention's steps
+    // (splash_attention_chunk_split) and the int8 pair's (gguf_decode_int8_gate_up): the threadgroup is this
+    // simdgroup alone.
+    threadgroup_barrier(mem_flags::mem_threadgroup);
   };
   gguf_staged_walk(step_begin, step_end, step_first, run_step);
 }
 
-// Any format's switch (quant_format_switch), the one staged_accumulate_any takes unless given another.
-struct any_quant_format {
-  template <class Body> void operator()(uint format, Body body) const { quant_format_switch(format, body); }
-};
-
 // runtime dequantizer selection (uniform per threadgroup): the format's pair table, which every thread of the
 // threadgroup fills, then its tile loop, for each format `formats` switches to
-template <ushort Rows, ushort Cols, ushort KS, ushort Partitions = 1, class Acc,
-          class Formats = any_quant_format, size_t InputRows = Rows, class Input>
+template <ushort Rows, ushort Cols, ushort KS, class Acc, class Formats = any_quant_format, size_t InputRows = Rows,
+          class Input>
 inline void staged_accumulate_any(uint fmt, Input input, device uchar *w0, device uchar *w1, device uchar *meta, uint input_size, uint origin,
                            threadgroup half *stage, threadgroup half2 *tl, uint thread_index, uint simd_lane, uint sb, uint se,
                            uint sf, thread Acc &acc, Formats formats = Formats(),
                            extents<int, InputRows> input_rows = {}) {
   formats(fmt, [&](auto format) {
     typedef decltype(format) F;
-    quant_pair_table<F>(tl, thread_index, Partitions * GGUF_STAGED_THREADS);
+    quant_pair_table<F>(tl, thread_index, GGUF_STAGED_THREADS);
     staged_accumulate<F, Rows, Cols, KS>(input, w0, w1, meta, input_size, origin, stage, tl, simd_lane, sb, se, sf,
                                           acc, input_rows);
   });

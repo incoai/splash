@@ -53,6 +53,8 @@ model::DFlashDraftLayout draftOf(std::string_view family) {
     return test::inkling2Draft();
   if (family == model::Hy4Layout{}.family)
     return {};
+  if (family == model::MuseGlimmerLayout{}.family)
+    return test::museGlimmerDraft();
   throw std::logic_error(std::string(family) + " has no draft to take its values with");
 }
 
@@ -107,13 +109,25 @@ std::string familyValues(const std::filesystem::path &fixtures) {
         formats.push_back(facts.format);
         continue;
       }
-      // A rotated format a family refuses is one of two widths, which
-      // Hy4-flash's latent rows, a token's key and value at once, cannot hold.
-      const std::string why = facts.rotated ? " stores keys and values at two widths, and " + std::string(family.family) +
-                                                  " keeps one row a token as both its key and its value"
-                                            : std::string(" is the KV format Qwen4-35B-A3B was trained with");
-      require(refusal == "--kv-format " + std::string(facts.name) + why + "; " + std::string(family.family) + " takes " +
-                             kv::formatChoices(own.kvFormats),
+      // A rotated format a family refuses: one of two widths, which
+      // Hy4-flash's latent rows, a token's key and value at once, cannot
+      // hold, or any where its attention kernels do not read them (Muse
+      // Glimmer's).
+      if (kv::rotated(facts.format)) {
+        const std::string why =
+            kv.sharedKeyValue
+                ? " stores keys and values at two widths, and " + std::string(family.family) +
+                      " keeps one row a token as both its key and its value"
+                : std::string(" takes KV heads a power of two of at least 32 dimensions wide and attention kernels "
+                              "that read them rotated");
+        require(refusal == "--kv-format " + std::string(facts.name) + why + "; " + std::string(family.family) +
+                               " takes " + kv::formatChoices(own.kvFormats),
+                std::string(family.family) + "'s refusal of " + std::string(facts.name) + " is " +
+                    refusal.value_or("none"));
+        continue;
+      }
+      require(refusal == "--kv-format " + std::string(facts.name) + " is the KV format Qwen4-35B-A3B was trained with; " +
+                             std::string(family.family) + " takes " + kv::formatChoices(own.kvFormats),
               std::string(family.family) + "'s refusal of " + std::string(facts.name) + " is " + refusal.value_or("none"));
     }
     for (const kv::Format format : formats) {
@@ -143,8 +157,8 @@ std::string familyValues(const std::filesystem::path &fixtures) {
             << (format == ops::GdnStateFormat::Float32 ? "fp32" : "bf16") << ' '
             << engine::persistentCacheNamespace(identity, states) << '\n';
         // bf16 activations (--activations bf16) compute other pages and
-        // states than auto's: a namespace of their own, while auto's, the
-        // golden's, stays the one 1.7.3 wrote.
+        // states than auto's: a namespace of their own, while auto's is the
+        // golden's.
         engine::RuntimeCacheIdentity bf16 = identity;
         bf16.activations = ops::Int8Activations::Off;
         require(engine::persistentCacheNamespace(bf16, states) != engine::persistentCacheNamespace(identity, states),
