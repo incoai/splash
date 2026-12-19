@@ -97,6 +97,11 @@ final class ComputerUseStore {
         permissionProvider.openSettings(permission)
     }
 
+    /// Shows a message in the overlay's log without running a task, as when no model can run one.
+    func note(_ message: String) {
+        log.append(LogEntry(kind: .error, text: message))
+    }
+
     /// Stops the session under way, ignoring any response or screenshot still in flight.
     func stop() {
         runID = UUID()

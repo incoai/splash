@@ -422,7 +422,14 @@ final class AppState {
     /// Starts a computer-use task with the model running now. The overlay calls this from Start;
     /// tests exercise `ComputerUseStore` directly with fakes.
     func startComputerUse(_ task: String) {
-        guard let target else { return }
+        guard let target else {
+            computerUse.note("Start a model first, then try again.")
+            return
+        }
+        guard target.acceptsImages else {
+            computerUse.note("The model running can’t see screenshots. Start a vision model for Computer Use.")
+            return
+        }
         dictation.stop()
         Task { await computerUse.run(task: task, target: target) }
     }

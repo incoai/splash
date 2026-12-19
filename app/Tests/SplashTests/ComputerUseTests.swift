@@ -422,6 +422,14 @@ struct ComputerUseTests {
         #expect(store.log.contains { $0.kind == .result } == false)
     }
 
+    @Test func startingWithoutAModelSaysSoInTheLog() async throws {
+        let (state, folder) = AppState.forTests()
+        defer { try? FileManager.default.removeItem(at: folder) }
+        state.startComputerUse("Open Safari")
+        #expect(state.computerUse.log.last?.kind == .error)
+        #expect(state.computerUse.log.last?.text.contains("Start a model first") == true)
+    }
+
     @Test func overlayViewRendersPermissionsAndCommand() async throws {
         let (state, folder) = AppState.forTests()
         defer { try? FileManager.default.removeItem(at: folder) }

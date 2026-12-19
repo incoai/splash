@@ -216,6 +216,8 @@ struct SystemActionExecutor: ComputerActionExecuting {
             return "No frontmost app to read."
         }
         let axApp = AXUIElementCreateApplication(app.processIdentifier)
+        // An unresponsive app must not hang the listing: each call gives up after a second.
+        AXUIElementSetMessagingTimeout(axApp, 1)
         var lines: [String] = []
         var seen = Set<String>()
         func walk(_ element: AXUIElement, depth: Int) {

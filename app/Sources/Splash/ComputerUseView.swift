@@ -262,9 +262,11 @@ struct ComputerUseView: View {
         state.startComputerUse(store.command)
     }
 
-    /// Runs the dictated task once its text is in the area.
+    /// Runs the dictated task once its text is in the area; starting says why when it can't.
     private func runDictated() {
-        guard canRun, !store.isRunning else { return }
+        guard !store.isRunning,
+              !store.command.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        else { return }
         state.startComputerUse(store.command)
     }
 
