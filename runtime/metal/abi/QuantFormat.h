@@ -217,8 +217,8 @@ QUANT_CONSTANT QuantFormat kQuantFormats[GGUF_FMT_COUNT] = {
     {8, 32, 34, 32, 0, 2, 1, "q80"},      // meta: d
     {21, 256, 110, 16, 0, 2, 8, "iq3s"},  // plane0 also holds signs, qh and the scale; meta: d
     {10, 256, 84, 8, 0, 20, 8, "q2k"},    // meta: d, dmin, the 16 scale bytes
-    {18, 256, 98, 8, 4, 2, 8, "iq3xxs"},  // plane0: qs; plane1: the sign and scale word; meta: d
-    {16, 256, 66, 8, 0, 2, 8, "iq2xxs"},  // plane0: the grid index and the sign and scale words; meta: d
+    {18, 256, 98, 12, 0, 8, 8, "iq3xxs"},  // plane0: chunk ushort qs pairs (0..7) + expanded sign bytes (8..11); meta: d, 0, packed 4-bit scales
+    {16, 256, 66, 8, 0, 8, 8, "iq2xxs"},  // plane0: paired grid indices (0..3) + expanded sign bytes (4..7); meta: d, 0, packed 4-bit scales
     {17, 256, 74, 8, 1, 2, 8, "iq2xs"},   // plane0: the four qs; plane1: the scales byte; meta: d
     {22, 256, 82, 8, 2, 2, 8, "iq2s"},    // plane0: qs, then signs; plane1: qh, then the scales byte; meta: d
     {19, 256, 50, 4, 2, 2, 8, "iq1s"},    // plane0: qs; plane1: qh; meta: d
