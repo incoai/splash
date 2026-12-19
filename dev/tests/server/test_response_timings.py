@@ -65,13 +65,16 @@ class ResponseTimingsTests(HarnessTestCase):
                                 response["usage"]["completion_tokens"],
                             )
                             self.assertEqual(
-                                timings["prompt_n"], response["usage"]["prompt_tokens"]
+                                timings["prompt_n"] + timings["cache_n"],
+                                response["usage"]["prompt_tokens"],
+                                "prompt_n counts processed tokens; with cache_n "
+                                "they sum to the whole prompt",
                             )
                         count = sum(map(len, batches))
                         self.assertEqual(
                             timings,
                             {
-                                "prompt_n": 2,
+                                "prompt_n": 2 - cached,
                                 "prompt_ms": 1.0,
                                 "prompt_per_second": (2 - cached) * 1000.0,
                                 "predicted_n": count,

@@ -513,14 +513,15 @@ Chat and text completions include a llama-server-style `timings` object, both in
 non-streaming responses and in the final finish-reason chunk of a stream,
 even without `include_usage`. Messages and Responses include the same object
 in a complete response, and in a stream in `message_delta` and in the response
-of `response.completed` or `response.incomplete`. `prompt_n` and `predicted_n` are the full prompt
-and output counts; `cache_n` is the cached prompt count. `prompt_ms` measures
+of `response.completed` or `response.incomplete`. `prompt_n` counts the prompt
+tokens processed and `cache_n` the ones reused from the cache, the two summing
+to the whole prompt; `predicted_n` is the output count. `prompt_ms` measures
 native start to first emission, and `predicted_ms` measures first emission to
 completion. These elapsed intervals exclude the initial admission queue and
-are not isolated GPU timings. `prompt_per_second` uses only uncached prompt
-tokens; `predicted_per_second` excludes the entire first emission (which can
-contain multiple speculative tokens). Thus rates use tokens processed in the
-measured interval, not the full counts. An unavailable rate is zero, including
+are not isolated GPU timings. `prompt_per_second` uses only the tokens
+`prompt_n` counts; `predicted_per_second` excludes the entire first emission
+(which can contain multiple speculative tokens). Thus rates use tokens
+processed in the measured interval, not the full counts. An unavailable rate is zero, including
 responses completed in one emission. A request that drafted adds
 llama-server's `draft_n` and `draft_n_accepted`: the tokens its draft proposed
 that its cycles verified ([Drafts](models.md#drafts)) and those verification accepted,
