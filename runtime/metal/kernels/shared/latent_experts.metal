@@ -457,8 +457,8 @@ kernel void text_unpack_q8(device const char4 *codes [[buffer(0)]], device const
   weights[i] = bfloat4(float4(codes[i]) * float(scales[i / 8]));
 }
 
-// Q8_0 decode/prefill MPP tile (M in {8, 16, 64}, N in {32, 64}, K=64):
-// 4 KiB (N=32, 2 SGs) or 8 KiB (N=64, 4 SGs) single-buffered BF16 weight stage + software-pipelined prefetch.
+// Q8_0 prefill MPP tile (M in {16, 64}, N=64, K=64, 4 SGs):
+// 8 KiB single-buffered BF16 weight stage + software-pipelined prefetch.
 template<ushort M, ushort N, ushort SGs, uint Ep = 0u>
 inline void text_project_q8_tile_impl(device bfloat *x, device const uchar *codes, device const bfloat *scales,
                                       device bfloat *y, constant TextProjectionParams &p,
@@ -517,32 +517,6 @@ inline void text_project_q8_tile_impl(device bfloat *x, device const uchar *code
     const uint row = r0 + uint(idx[1]);
     if (row < p.rows) text_store_ep<bfloat, Ep>(y + ulong(row) * p.outputs + c0 + uint(idx[0]), acc[i]);
   }
-}
-
-kernel void text_project_q8_m8(device bfloat *x [[buffer(0)]], device const uchar *codes [[buffer(1)]],
-                               device const bfloat *scales [[buffer(2)]], device bfloat *y [[buffer(3)]],
-                               constant TextProjectionParams &p [[buffer(4)]], uint2 g [[threadgroup_position_in_grid]],
-                               uint tid [[thread_index_in_threadgroup]]) {
-  alignas(16) threadgroup bfloat w_stage[32 * 64]; // 4 KiB (2 SGs -> 2x more TGs across cores)
-  text_project_q8_tile_impl<8, 32, 2, 0>(x, codes, scales, y, p, w_stage, g, tid);
-}
-
-kernel void text_project_q8_m8_relu2(device bfloat *x [[buffer(0)]], device const uchar *codes [[buffer(1)]],
-                                     device const bfloat *scales [[buffer(2)]], device bfloat *y [[buffer(3)]],
-                                     constant TextProjectionParams &p [[buffer(4)]],
-                                     uint2 g [[threadgroup_position_in_grid]],
-                                     uint tid [[thread_index_in_threadgroup]]) {
-  alignas(16) threadgroup bfloat w_stage[32 * 64]; // 4 KiB
-  text_project_q8_tile_impl<8, 32, 2, 1>(x, codes, scales, y, p, w_stage, g, tid);
-}
-
-kernel void text_project_q8_m8_add(device bfloat *x [[buffer(0)]], device const uchar *codes [[buffer(1)]],
-                                   device const bfloat *scales [[buffer(2)]], device bfloat *y [[buffer(3)]],
-                                   constant TextProjectionParams &p [[buffer(4)]],
-                                   uint2 g [[threadgroup_position_in_grid]],
-                                   uint tid [[thread_index_in_threadgroup]]) {
-  alignas(16) threadgroup bfloat w_stage[32 * 64]; // 4 KiB
-  text_project_q8_tile_impl<8, 32, 2, 2>(x, codes, scales, y, p, w_stage, g, tid);
 }
 
 kernel void text_project_q8_m16(device bfloat *x [[buffer(0)]], device const uchar *codes [[buffer(1)]],

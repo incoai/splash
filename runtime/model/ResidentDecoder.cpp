@@ -85,13 +85,13 @@ struct ResidentDecoder::Sequence final {
         ignoreEos(request.flags & RequestIgnoreEndOfSequence),
         tools(std::ranges::find(request.prompt, kTools) != request.prompt.end()),
         thinking(!request.prompt.empty() && request.prompt.back() == kThink),
-        images(!request.images.empty()), scoreTokens(request.scoreTokens.begin(), request.scoreTokens.end()) {
+        scoreTokens(request.scoreTokens.begin(), request.scoreTokens.end()) {
     if (request.thinkingBudget) budget = *request.thinkingBudget;
   }
 
   SamplingParameters sampling;
   std::mt19937_64 random;
-  bool constrained, ignoreEos, tools, thinking, images;
+  bool constrained, ignoreEos, tools, thinking;
   std::optional<ThinkingBudget> budget;
   uint32_t prefill = 0, limit = 0, generated = 0;
   double mtpAcceptEma = 0.70;
@@ -125,7 +125,7 @@ struct ResidentDecoder::Sequence final {
   }
 
   bool predicts(uint32_t lookahead = NemoChonk::predictionDepth + 1) const {
-    if (constrained || images || limit <= 1) return false;
+    if (constrained || limit <= 1) return false;
     if (budgetNear(lookahead)) return false;
     if (!sampling.temperature) return true;
     return !hasPenalties();

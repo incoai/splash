@@ -921,7 +921,7 @@ void multiRequestKernels(MetalBackend &backend) {
         }
       }
     }
-    // Test Q8 m8 tile path (outputs >= 3072, rows in [5..8]) for none, Relu2, and Add epilogues
+    // Test Q8 rows 5..8 path (outputs >= 3072) for none, Relu2, and Add epilogues plus bit-exact row-0 parity
     {
       constexpr uint32_t m8Out = 3072u;
       const auto m8Codes = sharedBuffer(backend, m8Out * in);
@@ -987,6 +987,54 @@ void multiRequestKernels(MetalBackend &backend) {
             const float tolR = 0.02F * std::max(1.0F, std::abs(rel));
             require(std::abs(widenBfloat16(py[row * m8Out + o]) - rel) <= tolR, "Q8 m8 Relu2 diverged");
           }
+        }
+      }
+      // Verify bit-for-bit row-0 parity across rows = 1..8 (single-row decode,
+      // 4-row MTP, and 5..8-row prompt lookup / DFlash2) for both Q8 and BF16.
+      std::vector<uint16_t> q8RefNone(m8Out), q8RefAdd(m8Out), q8RefRelu2(m8Out), q8AddSeed(8u * m8Out);
+      for (uint32_t i = 0; i < 8u * m8Out; ++i) q8AddSeed[i] = roundBfloat16(0.25F * float(int(i % 7u) - 3));
+      for (uint32_t r : {1u, 4u, 5u, 6u, 7u, 8u}) {
+        std::memcpy(bits(aM8), q8AddSeed.data(), r * m8Out * 2u);
+        CommandGraph g1;
+        ht.project(g1, q8M8, x, yM8, r);
+        ht.project(g1, q8M8, x, aM8, r, false, splash::ops::TextEpilogue::Add);
+        static_cast<void>(backend.submitCommandAsync(g1.dispatches()).wait());
+        if (r == 1u) {
+          std::memcpy(q8RefNone.data(), bits(yM8), m8Out * 2u);
+          std::memcpy(q8RefAdd.data(), bits(aM8), m8Out * 2u);
+        } else {
+          require(std::memcmp(q8RefNone.data(), bits(yM8), m8Out * 2u) == 0, "Q8 row-0 parity broke across rows 1..8");
+          require(std::memcmp(q8RefAdd.data(), bits(aM8), m8Out * 2u) == 0,
+                  "Q8 Add row-0 parity broke across rows 1..8");
+        }
+        CommandGraph g2;
+        ht.project(g2, q8M8, x, yM8, r, false, splash::ops::TextEpilogue::Relu2);
+        static_cast<void>(backend.submitCommandAsync(g2.dispatches()).wait());
+        if (r == 1u) {
+          std::memcpy(q8RefRelu2.data(), bits(yM8), m8Out * 2u);
+        } else {
+          require(std::memcmp(q8RefRelu2.data(), bits(yM8), m8Out * 2u) == 0,
+                  "Q8 Relu2 row-0 parity broke across rows 1..8");
+        }
+      }
+      constexpr uint32_t bfIn = 256u, bfOut = 8192u;
+      const auto bfX = sharedBuffer(backend, 8u * bfIn * 2u);
+      const auto bfW = sharedBuffer(backend, bfOut * bfIn * 2u);
+      const auto bfY = sharedBuffer(backend, 8u * bfOut * 2u);
+      for (uint32_t i = 0; i < 8u * bfIn; ++i) bits(bfX)[i] = roundBfloat16(float(int((i * 19u) % 29u) - 14) / 11.0F);
+      for (uint32_t i = 0; i < bfOut * bfIn; ++i)
+        bits(bfW)[i] = roundBfloat16(float(int((i * 31u + (i / bfIn) * 7u) % 23u) - 11) / 37.0F);
+      const splash::ops::TextMatrix bfMat{bfW, bfOut, bfIn};
+      std::vector<uint16_t> bfRef(bfOut);
+      for (uint32_t r : {1u, 4u, 7u, 8u}) {
+        CommandGraph gb;
+        ht.project(gb, bfMat, bfX, bfY, r);
+        static_cast<void>(backend.submitCommandAsync(gb.dispatches()).wait());
+        if (r == 1u) {
+          std::memcpy(bfRef.data(), bits(bfY), bfOut * 2u);
+        } else {
+          require(std::memcmp(bfRef.data(), bits(bfY), bfOut * 2u) == 0,
+                  "BF16 row-0 parity broke across rows 1..8");
         }
       }
     }

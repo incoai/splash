@@ -161,14 +161,9 @@ void HybridText::project(CommandGraph &graph, const TextMatrix &m, const MetalBu
                       : (epilogue == TextEpilogue::Relu2 ? kQ8Relu2 : (epilogue == TextEpilogue::Add ? kQ8Add : kQ8Bf16));
       graph.add(table[rows - 1], {x, m.values, m.scales, out}, TextProjectionParams{m.inputs, m.outputs, rows},
                 {(m.outputs + 7u) / 8u, 1, 1}, {128, 1, 1});
-    } else if (!floatOutput && rows >= 5 && rows <= 8 && m.outputs >= 3072 && m.outputs % 32 == 0 &&
-               m.inputs % 64 == 0 && x.sizeBytes() >= uint64_t{8} * m.inputs * 2) {
-      const char *name = epilogue == TextEpilogue::Relu2
-                             ? "text_project_q8_m8_relu2"
-                             : (epilogue == TextEpilogue::Add ? "text_project_q8_m8_add" : "text_project_q8_m8");
-      graph.add(name, {x, m.values, m.scales, out}, TextProjectionParams{m.inputs, m.outputs, rows},
-                {m.outputs / 32u, 1, 1}, {64, 1, 1});
     } else if (rows <= 8) {
+      // Keep rows 5..8 (prompt lookup / DFlash2 verify) on the exact FP32
+      // scalar Q8 path so greedy decode stays bit-identical to rows 1..4.
       static constexpr const char *kQ8Bf16[4] = {"text_project_q8_r5", "text_project_q8_r6", "text_project_q8_r7",
                                                  "text_project_q8_r8"};
       static constexpr const char *kQ8F32[4] = {"text_project_q8_f32_r5", "text_project_q8_f32_r6",
@@ -209,12 +204,9 @@ void HybridText::project(CommandGraph &graph, const TextMatrix &m, const MetalBu
                                                                       : (epilogue == TextEpilogue::Add ? kDualAdd : kDualBf16));
     graph.add(table[rows - 1], {x, m.values, out}, TextProjectionParams{m.inputs, m.outputs, rows},
               {(m.outputs + 7) / 8, 1, 1}, {128, 1, 1});
-  } else if (rows == 8 && !floatOutput && epilogue == TextEpilogue::None && m.outputs >= 8192 &&
-             m.outputs % 64 == 0 && m.inputs % 128 == 0 &&
-             x.sizeBytes() >= uint64_t{8} * m.inputs * 2) {
-    graph.add("text_project_bf16_mpp8", {x, m.values, out}, TextProjectionParams{m.inputs, m.outputs, rows},
-              {m.outputs / 64, 1, 1}, {256, 1, 1});
   } else if (rows <= 8 && m.inputs % 8 == 0) {
+    // Keep rows 5..8 on the exact scalar BF16 path so 8-row verify stays
+    // bit-identical to single-row and 4-row decode.
     static constexpr const char *kSingleBf16[4] = {"text_project_bf16_r5", "text_project_bf16_r6",
                                                    "text_project_bf16_r7", "text_project_bf16_r8"};
     static constexpr const char *kSingleRelu2[4] = {"text_project_bf16_relu2_r5", "text_project_bf16_relu2_r6",
