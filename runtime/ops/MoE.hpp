@@ -80,6 +80,10 @@ struct MoeShape final {
   uint32_t hiddenSize = 0;
   uint32_t experts = 0;
   uint32_t expertsPerToken = 0;
+  // Eq. 4's preserved route mass (0 = off): a layout whose routed experts
+  // outnumber the mass its residual was trained with sets this, and the router
+  // scales its weights so their sum matches that many experts' weights.
+  uint32_t routerPreserve = 0;
   uint32_t expertIntermediateSize = 0;
   MoeRouter router = MoeRouter::Softmax;
   uint32_t sharedSlices = 1;

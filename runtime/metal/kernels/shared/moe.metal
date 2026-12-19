@@ -136,6 +136,25 @@ moe_route_selection(device const float *scores, device const float *bias, device
                                            (denominator + 1e-20f) * moe_route_scale(params);
     }
   }
+  // Eq. 4 (EMNLP 2026), run in reverse: a block that routes more experts than the 8 its
+  // residual was calibrated for keeps the routed sum at the top-8 mass, so every weight is
+  // scaled by 1 / sum(top-8 weights). At top_k <= 8 the sum is 1 and this changes nothing.
+  if constexpr (Router == MoeRouter::Softmax) {
+    const uint top_k = moe_route_top_k(params);
+    const uint preserve = params.preserve;
+    if (preserve > 0 && top_k > preserve) {
+      float top8 = 0.0f;
+      for (uint rank = simd_lane; rank < preserve; rank += 32)
+        top8 += routing_weights[row_routes + rank];
+      top8 = simd_sum(top8);
+      if (simd_lane == 0)
+        scalar_partials[0] = top8 > 0.0f ? 1.0f / top8 : 1.0f;
+      simdgroup_barrier(mem_flags::mem_threadgroup);
+      const float scale = scalar_partials[0];
+      for (uint rank = simd_lane; rank < top_k; rank += 32)
+        routing_weights[row_routes + rank] *= scale;
+    }
+  }
 }
 template <uint Slots, MoeRouter Router, uint Shared, bool SharedGate>
 inline void moe_route_select(device const float *scores, device bfloat *input,
