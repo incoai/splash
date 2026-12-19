@@ -59,7 +59,7 @@ struct ComputerUseView: View {
                     .frame(width: 0, height: 0)
                     .opacity(0)
                     .disabled((!canRun && !store.canResume) || store.isRunning || state.dictation.isActive)
-                    .accessibilityHidden(true)
+                    .accessibilityLabel("Run Task")
             }
             if showsLog, !store.log.isEmpty {
                 logList
@@ -98,7 +98,14 @@ struct ComputerUseView: View {
             }
         }
         .onChange(of: store.isRunning) {
-            if store.isRunning { showsLog = false }
+            if store.isRunning {
+                showsLog = false
+                // While an agent runs, its posted keystrokes must reach the other app, so
+                // Splash gives up the focus; it takes it back when the run ends.
+                NSApp.deactivate()
+            } else {
+                NSApp.activate()
+            }
         }
     }
 
@@ -351,9 +358,10 @@ private struct WindowSizingView: NSViewRepresentable {
     }
 }
 
-/// Owns the floating Computer Use panel. Opening it hides the app's regular windows and
-/// deactivates Splash so the agent acts on the user's other apps; closing it restores them.
-/// The toolbar button, the menu-bar panel and ⌘⇧U all toggle it.
+/// Owns the floating Computer Use panel. Opening it hides the app's regular windows; while a
+/// task runs Splash gives up the focus so the agent's keystrokes reach the other apps, and it
+/// takes it back after. Closing the panel restores the windows. The toolbar button, the
+/// menu-bar panel and ⌘⇧U all toggle it.
 @MainActor
 final class ComputerUsePanelController {
     static let shared = ComputerUsePanelController()
@@ -509,7 +517,6 @@ final class ComputerUsePanelController {
                 placed = true
             }
             panel.orderFrontRegardless()
-            NSApp.deactivate()
         }
         state.showsComputerUsePanel = true
         state.computerUse.refreshPermissions()
