@@ -73,6 +73,24 @@ inline uint64_t splash_kv_scale_element(uint32_t head, uint32_t token) {
   return uint64_t(head) * SPLASH_TARGET_KV_BLOCK_TOKENS + token;
 }
 
+// A view (kv::Layout::baseKvHeads): heads
+// of head_dimension stored inside a layer's pages laid out as page_heads heads
+// of page_dimension. Where head `head`'s slab of keys or values begins in
+// page `page`'s slabs of a tensor, in elements (the pages' stride, the view's
+// head), and its slab of scales; inside a slab the view's elements sit as
+// splash_kv_key_element, splash_kv_value_element and splash_kv_scale_element
+// place them at head 0 and the view's head dimension. A layout without a view
+// is its own: page_heads and page_dimension its own give its slabs.
+inline uint64_t splash_kv_view_slab(uint32_t page, uint32_t page_heads, uint32_t page_dimension, uint32_t head,
+                                    uint32_t head_dimension) {
+  return uint64_t(page) * page_heads * SPLASH_TARGET_KV_BLOCK_TOKENS * page_dimension +
+         uint64_t(head) * SPLASH_TARGET_KV_BLOCK_TOKENS * head_dimension;
+}
+
+inline uint64_t splash_kv_view_scale_slab(uint32_t page, uint32_t page_heads, uint32_t head) {
+  return (uint64_t(page) * page_heads + head) * SPLASH_TARGET_KV_BLOCK_TOKENS;
+}
+
 // Where one tensor of one page of one layer sits in its extent, in bytes.
 // Every extent of a pool holds extent_pages pages. Per attention layer a
 // region holds the keys of every page, then their key scales, values and

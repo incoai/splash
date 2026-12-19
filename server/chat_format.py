@@ -47,7 +47,16 @@ class ToolCallSyntax:
     as the call's whole text before call_close, after the header that names
     the function (name_close ends it). Grammars write calls that way
     (tool_schema.py), and the projector reads them that way (output.py); a
-    syntax that lays a call out otherwise is refused where it is defined."""
+    syntax that lays a call out otherwise is refused where it is defined.
+
+    Arguments of the "gemma" kind are Gemma 4's own notation, which its
+    template writes after the header (name_open, the name, name_close, "{"):
+    `key:value` pairs joined by commas, then the object's "}", a string
+    value between two string_quote tokens, a number, true, false or null as
+    JSON spells it, an object as `{key:value,...}` with bare keys, a list as
+    `[value,...]`. The projector reads them whole at the call's close
+    (output.gemma_arguments) and the grammars write them in that notation
+    (tool_schema)."""
 
     name_open: str
     name_close: str
@@ -69,13 +78,18 @@ class ToolCallSyntax:
     # (json_prefix); a "tags" call has none.
     json_name_key: str | None = None
     json_arguments_key: str | None = None
+    # A "gemma" call's string delimiter, one token of the family's
+    # tokenizer; other kinds have none.
+    string_quote: str | None = None
 
     def __post_init__(self):
         """A call's name ends at a tag after it (name_end). A "json" call
         names its function in a header before its object, which name_close
         ends, and states its object's keys; a "tags" call states none."""
-        if self.arguments not in ("tags", "json"):
-            raise ValueError(f"a call's arguments are tags or json: {self.arguments!r}")
+        if self.arguments not in ("tags", "json", "gemma"):
+            raise ValueError(
+                f"a call's arguments are tags, json or gemma: {self.arguments!r}"
+            )
         if not (self.name_close or self.key_open):
             raise ValueError("a call's name ends at a tag (name_close or key_open)")
         keys = (self.json_name_key, self.json_arguments_key)
@@ -84,8 +98,12 @@ class ToolCallSyntax:
                 "a json call's header ends at name_close, and the call states "
                 "its object's keys (json_name_key, json_arguments_key)"
             )
-        if self.arguments == "tags" and any(key is not None for key in keys):
-            raise ValueError("a tags call has no object keys")
+        if self.arguments != "json" and any(key is not None for key in keys):
+            raise ValueError(f"a {self.arguments} call has no object keys")
+        if (self.arguments == "gemma") != (self.string_quote is not None):
+            raise ValueError("a gemma call, and only one, has a string delimiter")
+        if self.arguments == "gemma" and not self.name_close:
+            raise ValueError("a gemma call's header ends at name_close")
 
     @property
     def call_open(self):
@@ -178,6 +196,24 @@ INKLING2_JSON = ToolCallSyntax(
     json_name_key="name",
     json_arguments_key="args",
 )
+# Gemma 4's, as its template lays a call out: <|tool_call>call:NAME{ then
+# its arguments in Gemma's notation (key:value, strings between <|"|>
+# tokens), then }<tool_call|>. The tags around the call and the string
+# delimiter are special tokens; "call:" and the braces are text.
+GEMMA4_CALL = ToolCallSyntax(
+    name_open="call:",
+    name_close="{",
+    key_open="",
+    key_close="",
+    value_open="",
+    value_close="",
+    arguments_close="",
+    tags_are_tokens=False,
+    call_tag="<|tool_call>",
+    call_close="<tool_call|>",
+    arguments="gemma",
+    string_quote='<|"|>',
+)
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -247,6 +283,19 @@ class ChatFormat:
     # The template's placeholder for one image, one token, which the server
     # widens to the image's tokens; None for a template without one.
     image_pad: str | None
+    # The close the chat template writes after a reply's reasoning, by which
+    # the startup probe finds the thinking end a budget writes
+    # (chat_templates._thinking_end): Qwen's </think> unless a format states
+    # its own.
+    template_think_close: str = THINK_END
+    # Whether the generation prompt depends on how the conversation ends, so
+    # that no one prompt serves every request: Gemma 4's template opens a new
+    # model turn after a user's message but, after a tool result, lets the
+    # model go on in the turn that called the tool, with the reasoning's
+    # opening or nothing. Each request's is then what its own conversation
+    # gains from add_generation_prompt, which may be empty
+    # (frontend._conversation_generation_prompt).
+    generation_prompt_varies: bool = False
 
     def __post_init__(self):
         """A format frames its answer's text with a close or not at all, and
@@ -399,4 +448,40 @@ INKLING2 = ChatFormat(
     # placeholder one of the image's tokens, which preparation widens to all
     # of them (server/images.py prepare_inkling).
     image_pad="<|unused_200054|>",
+)
+# Gemma 4's (google/gemma-4-26B-A4B-it), as its template and
+# generation_config lay a turn out: <|turn>ROLE\n ... <turn|>, the
+# assistant's role "model". Stops are its generation_config's EOS ids, <eos>
+# (1), the turn's close <turn|> (106) and <|tool_response> (50), which the
+# model writes after its calls for the tool's result to follow. Reasoning is
+# a channel the model opens itself, <|channel>thought\n ... <channel|>, as
+# the template's <|think|> in the system turn tells it to (enable_thinking);
+# without it the generation prompt writes an empty one, which closes it. The
+# canonical template (the GGUF's) opens the channel itself after a tool
+# result when thinking is on. A call is GEMMA4_CALL. Every tag is a special
+# token, which decoding keeps as text (visible_tags). Images are not served
+# yet (text-only port).
+GEMMA4 = ChatFormat(
+    stop_tokens=("<eos>", "<turn|>", "<|tool_response>"),
+    think_open="<|channel>thought\n",
+    think_close="<channel|>",
+    think_end_id=101,
+    think_start_ids=(100, 45518, 107),
+    call_open_id=48,
+    call_syntax=GEMMA4_CALL,
+    reasoning_switch=True,
+    calls_end_reasoning=False,
+    visible_tags=(
+        "<|channel>",
+        "<channel|>",
+        "<|tool_call>",
+        "<tool_call|>",
+        '<|"|>',
+    ),
+    message_boundary="<turn|>",
+    # A tool result is the calling model turn's own.
+    turn_openings=("<|turn>user", "<|turn>model"),
+    image_pad=None,
+    template_think_close="<channel|>",
+    generation_prompt_varies=True,
 )

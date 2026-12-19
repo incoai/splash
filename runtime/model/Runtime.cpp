@@ -303,6 +303,8 @@ QwenTargetPrefillBuffers targetBuffers(const TargetArena &target, uint32_t chunk
   buffers.attentionOutput = t(TargetTensor::AttentionOutput);
   buffers.ropeCos = t(TargetTensor::RopeCos);
   buffers.ropeSin = t(TargetTensor::RopeSin);
+  buffers.fullRopeCos = t(TargetTensor::FullRopeCos);
+  buffers.fullRopeSin = t(TargetTensor::FullRopeSin);
   buffers.moe = target.moeScratch(chunk);
   return buffers;
 }
@@ -791,13 +793,18 @@ struct Runtime::Impl {
   // itself, or continues the last cycle's tail, which ran them and wrote
   // what they read (continuesDraftAhead).
   enum class DraftLayers : uint8_t { Run, RanAhead };
+  // A plain step's rows a lane, while decode cycles are plain steps: always,
+  // one row a lane, for a family loaded without a draft (DFlashDraftLayout::
+  // absent, ModelDescriptor::draftOptional), else under
+  // RuntimeInstrumentation::skipDraft.
+  std::optional<uint32_t> plainRows;
+  // Whether the model was loaded without a draft: its decode cycles are plain
+  // steps of one row a lane and take no constrained lane.
+  bool noDraft = false;
 #ifdef SPLASH_RUNTIME_INSTRUMENTATION
   // Whether a streamed-expert target's cycles plan a draft's block a lane
   // (RuntimeInstrumentation::planBlocks).
   bool blockPlans = false;
-  // A plain step's rows a lane, while decode cycles are plain steps
-  // (RuntimeInstrumentation::skipDraft).
-  std::optional<uint32_t> plainRows;
   // The captured rows of positions 0 .. replacedCaptureRows - 1 that every
   // prefill command's draft reads in place of those its target captured
   // (RuntimeInstrumentation::replaceCapturedRows).
@@ -860,6 +867,13 @@ struct Runtime::Impl {
     }
     penaltyTable =
         decodeArena->all(DecodeTensor::PenaltyState);
+    // A family loaded without a draft (ModelDescriptor::draftOptional) runs
+    // every decode cycle as a plain step of one row a lane.
+    if (model.descriptor.draft.absent()) {
+      noDraft = true;
+      plainRows = 1;
+      forcedStep = ForcedStep{.rows = kLaneCount, .laneCap = 1U};
+    }
     // A decode step's classes, up to the rows a step runs in one pass: a
     // streamed expert store's round (a 48-row step on a 32-row store takes a
     // second round, +30% a step), else a verify block a lane. Under
@@ -1497,18 +1511,44 @@ struct Runtime::Impl {
     return blocks;
   }
 
+  // A second geometry's table (Gemma 4's full layers: fullCos and
+  // fullSin, QwenTargetPrefillBuffers::fullRopeCos) of the same target rows,
+  // where its rows rotate pairs of their own.
   void addRopeTables(CommandGraph &graph, MetalBuffer targetPositions,
                      uint32_t targetRows, MetalBuffer draftPositions,
                      uint32_t draftRows, MetalBuffer targetCos,
                      MetalBuffer targetSin, MetalBuffer draftCos,
-                     MetalBuffer draftSin) const {
+                     MetalBuffer draftSin, MetalBuffer fullCos = {}, MetalBuffer fullSin = {}) const {
+    // A family loaded without a draft (ModelDescriptor::draftOptional) has
+    // no draft rows to rotate, whatever rows its plan captured.
+    if (geometry.draft.absent())
+      draftRows = 0;
     // A target without RoPE builds no target tables, its draft's alone.
     const uint32_t rotatedRows = geometry.target.rotaryPairs ? targetRows : 0;
     if (!rotatedRows && !draftRows) return;
+    if (const uint32_t fullPairs = geometry.target.fullAttentionRotatedPairs; fullPairs && targetRows) {
+      // Target rows alone: its own buffers stand in for the draft's, which
+      // the kernel does not read without draft rows.
+      const MetalBuffer frequencies = prefillArena->get(PrefillTensor::FullTargetInverseFrequencies);
+      ops::RoPE::addTables(graph, targetPositions, targetPositions, frequencies, frequencies, fullCos, fullSin,
+                           fullCos, fullSin,
+                           {.target_rows = targetRows,
+                            .draft_rows = 0,
+                            .target_scale = geometry.target.ropeScaling.attentionFactor()},
+                           kPrefillRows, fullPairs);
+    }
+    // Without a draft its arena holds no draft tables: the target's buffers
+    // stand in for them, which the kernel does not read without draft rows.
+    const bool draftless = geometry.draft.absent();
+    const MetalBuffer targetFrequencies = prefillArena->get(PrefillTensor::TargetInverseFrequencies);
+    if (draftless) {
+      draftPositions = targetPositions;
+      draftCos = targetCos;
+      draftSin = targetSin;
+    }
     ops::RoPE::addTables(
-        graph, std::move(targetPositions), std::move(draftPositions),
-        prefillArena->get(PrefillTensor::TargetInverseFrequencies),
-        prefillArena->get(PrefillTensor::DraftInverseFrequencies),
+        graph, std::move(targetPositions), std::move(draftPositions), targetFrequencies,
+        draftless ? targetFrequencies : prefillArena->get(PrefillTensor::DraftInverseFrequencies),
         std::move(targetCos), std::move(targetSin), std::move(draftCos),
         std::move(draftSin),
         {.target_rows = rotatedRows,
@@ -2208,6 +2248,9 @@ struct Runtime::Impl {
   // Computes a restored lane's draft rings from its context window.
   void addDraftRebuild(CommandGraph &graph, uint32_t lane,
                        const Request::DraftRebuild &rebuild) const {
+    // A family loaded without a draft has no rings to compute.
+    if (geometry.draft.absent())
+      return;
     auto p = [&](PrefillTensor tensor) { return prefillArena->get(tensor, 0); };
     ops::RoPE::addDraftRangeTables(graph, p(PrefillTensor::DraftInverseFrequencies),
                                    p(PrefillTensor::DraftRopeCos), p(PrefillTensor::DraftRopeSin),
@@ -2219,6 +2262,8 @@ struct Runtime::Impl {
   // Creates the pipelines of a draft rebuild of `rows` on `lane` without
   // running it (Runtime::warmupPrefill).
   void prepareDraftRebuild(uint32_t lane, uint32_t rows) const {
+    if (geometry.draft.absent())
+      return;
     CommandGraph graph;
     addDraftRebuild(graph, lane, {0, rows});
     backend.preparePipelines(graph.dispatches());
@@ -2334,7 +2379,7 @@ struct Runtime::Impl {
       proposals[lane] = proposeChain(entry, lane, samplingPolicy(entry), depths[lane]);
       positions[lane] = items[lane].logicalPosition;
     }
-    {
+    if (!noDraft) {
       CommandGraph tail;
       tail.prepareAlternates();
       encodeDraftAhead(tail, entries, std::span(positions).first(width));
@@ -2345,9 +2390,13 @@ struct Runtime::Impl {
       CommandGraph draft, target;
       draft.prepareAlternates();
       target.prepareAlternates();
+      // A family loaded without a draft runs plain steps only, whose rows
+      // the host lays out: there is no draft part to prepare.
+      if (!noDraft) {
       encodeDraftBatchGraph(draft, entries, std::span(positions).first(width), std::span(depths).first(width),
                             std::span(proposals).first(width), step, 0.0F, DraftLayers::Run);
       backend.preparePipelines(draft.dispatches());
+      }
       for (uint32_t lane = 0; lane < width; ++lane)
         retained[lane] = std::min({entries[lane]->maxNewTokens - entries[lane]->generatedTokens, step.laneCap,
                                    step.rows - (width - 1)});
@@ -2381,7 +2430,9 @@ struct Runtime::Impl {
   // to the state's window, which only a cycle whose retained rows reach the
   // page a reply's state is kept at runs.
   void prepareCapturePipelines(uint32_t lane, uint32_t stateLane) const {
-    if (!capturesInDecode())
+    // A family loaded without a draft runs only plain steps, which leave the
+    // captures alone (encodeVerifyCommit), and has no draft window to commit.
+    if (!capturesInDecode() || noDraft)
       return;
     CommandGraph graph;
     encodeCapture(graph, lane, stateLane, states.current(stateLane), states.window(stateLane), 1, 0,
@@ -2398,7 +2449,8 @@ struct Runtime::Impl {
   // takes the lane's window.
   void addDraftContext(CommandGraph &graph, std::span<const PrefillChunk> chunks, uint32_t index) {
     const PrefillChunk &chunk = chunks[index];
-    if (!chunk.capturedRows) return;
+    // A model without a draft keeps its capture metadata but has no rings.
+    if (!chunk.capturedRows || noDraft) return;
 #ifdef SPLASH_RUNTIME_INSTRUMENTATION
     if (replacedCaptures) {
       const uint32_t width = geometry.target.capturedHiddenSize();
@@ -2546,7 +2598,7 @@ struct Runtime::Impl {
     // and the draft RoPE tables before the command's rows do. Once the window
     // is full, the rows' window store and ring writes reuse the slots of the
     // oldest restored positions, so the rebuild comes before them too.
-    for (uint32_t lane = 0; begins && lane < lanes; ++lane)
+    for (uint32_t lane = 0; begins && !noDraft && lane < lanes; ++lane)
       if (const auto &rebuild = entries[lane]->draftRebuild)
         addDraftRebuild(graph, entries[lane]->stateLane, *rebuild);
 
@@ -2570,7 +2622,8 @@ struct Runtime::Impl {
       if (begins) {
         addRopeTables(graph, p(PrefillTensor::TargetPositions), chunk.rows, p(PrefillTensor::DraftPositions),
                       chunk.capturedRows, model.buffers.ropeCos, model.buffers.ropeSin,
-                      p(PrefillTensor::DraftRopeCos), p(PrefillTensor::DraftRopeSin));
+                      p(PrefillTensor::DraftRopeCos), p(PrefillTensor::DraftRopeSin), model.buffers.fullRopeCos,
+                      model.buffers.fullRopeSin);
         targetModel->addEmbedding(graph, p(PrefillTensor::InputTokens), model.buffers.hidden[0], chunk.rows);
       }
       for (uint32_t s = 0; s < chunk.sequences.size(); ++s) {
@@ -2778,8 +2831,8 @@ struct Runtime::Impl {
   // its host chain (`proposals`), no deeper than depths[lane], and the rows
   // of the trees it verifies, the best by the acceptance model's estimates
   // that the step holds, none past an anchor estimated below `floor`.
-#ifdef SPLASH_RUNTIME_INSTRUMENTATION
-  // A plain step's rows (RuntimeInstrumentation::skipDraft): each lane's
+  // A plain step's rows (a model loaded without a draft, or
+  // RuntimeInstrumentation::skipDraft): each lane's
   // `rows` rows from row lane x rows, a chain that all hold its anchor, laid
   // out as draft_verify_rows lays out a chain of the lane's tree (row d at
   // depth d, its parent row d - 1, the rows before it its path); and the
@@ -2805,7 +2858,6 @@ struct Runtime::Impl {
                   rows * SPLASH_TREE_CHILDREN, uint8_t{0xff});
     }
   }
-#endif
 
   // The draft step's buffers of `lanes` lanes: the decode arena's batch slices
   // of a draft step of that many (draftStorageLanes), and the lanes' rings.
@@ -2993,10 +3045,8 @@ struct Runtime::Impl {
   // the last's to continue.
   bool continuesDraftAhead(std::span<const ModelBatchItem> items) {
     const std::optional<DraftAhead> ahead = std::exchange(draftAhead, std::nullopt);
-#ifdef SPLASH_RUNTIME_INSTRUMENTATION
     if (plainRows)
       return false;
-#endif
     if (!ahead || !ahead->derived || ahead->width != items.size() || backend.tailFollows() != ahead->follows)
       return false;
     for (uint32_t lane = 0; lane < items.size(); ++lane) {
@@ -3331,7 +3381,9 @@ struct Runtime::Impl {
       std::array<MetalBuffer, kLaneCount> tables;
       for (uint32_t lane = 0; lane < lanes; ++lane)
         tables[lane] = laneTables(entries[lane]->stateLane).pages[page];
-      targetModel->addKvPathCommit(graph, kvPages.layout(), kvPages.layout().usedSlots(page), kvPages.extentPages(),
+      // The page's layout: a base view's for the base page.
+      targetModel->addKvPathCommit(graph, kvPages.layout().pageLayout(page), kvPages.layout().usedSlots(page),
+                                   kvPages.extentPages(),
                                    std::span(tables).first(lanes), std::span(committed).first(lanes), step.laneCap,
                                    decodeArena->batchSlice(DecodeTensor::RetainedRows, lanes));
     }
@@ -3427,11 +3479,9 @@ struct Runtime::Impl {
     encodeBatchAcceptance(graph, entries, maximumRetained, step);
     encodeKvPathCommit(graph, entries, items, step);
     encodeTargetStateCommit(graph, entries, step);
-#ifdef SPLASH_RUNTIME_INSTRUMENTATION
     // A plain step leaves the draft's context and the captures alone.
     if (plainRows)
       return;
-#endif
     encodeDraftStateCommitBatch(graph, entries, items, step);
     encodeDecodeCaptures(graph, entries, items, maximumRetained, step);
   }
@@ -3461,6 +3511,13 @@ struct Runtime::Impl {
                                decodeArena->lanesRows(TargetTensor::RopeCos, step.lanes),
                                decodeArena->lanesRows(TargetTensor::RopeSin, step.lanes), step,
                                geometry.target.ropeScaling.attentionFactor(), geometry.target.rotaryPairs);
+    // A second geometry's rows (Gemma 4's full layers).
+    if (const uint32_t fullPairs = geometry.target.fullAttentionRotatedPairs)
+      ops::RoPE::addTreeTables(graph, layout, tree, anchors.first(step.lanes),
+                               prefillArena->get(PrefillTensor::FullTargetInverseFrequencies),
+                               decodeArena->lanesRows(TargetTensor::FullRopeCos, step.lanes),
+                               decodeArena->lanesRows(TargetTensor::FullRopeSin, step.lanes), step,
+                               geometry.target.ropeScaling.attentionFactor(), fullPairs);
   }
 
   // A stop token or the last budgeted token needs no target work of its own:
@@ -4536,24 +4593,22 @@ Runtime::decodeAsync(const BatchPlan &plan,
     std::copy_n(contents<uint32_t>(impl_->decodeArena->get(lane, DecodeTensor::ChainTokens), "chain tokens"), chain,
                 path.begin() + 1);
     impl_->prepareDecodeLane(entry, item, lane, std::span(path).first(1 + chain), layers);
-#ifdef SPLASH_RUNTIME_INSTRUMENTATION
     if (!impl_->plainRows)
-#endif
       impl_->prepareDecodeCapture(entry, item, laneResult);
     maximumRetained[lane] = laneResult.maximumRetained;
   }
 
   const std::span<Impl::Request *const> entries(requests.data(), width);
   CommandGraph draft = impl_->newGraph(Impl::GraphSite::DecodeDraft);
-#ifdef SPLASH_RUNTIME_INSTRUMENTATION
   // A plain step runs no draft: the host lays its rows out.
   if (impl_->plainRows) {
+    if (constrained && impl_->noDraft)
+      throw std::invalid_argument("this model runs without a draft, and its decode takes no constrained "
+                                  "(grammar or forced tool call) request");
     if (constrained)
       throw std::logic_error("a plain decode step takes no constrained lane");
     impl_->layOutAnchors(entries, step.laneCap);
-  } else
-#endif
-  {
+  } else {
     impl_->encodeDraftBatchGraph(draft, entries, {logicalPositions.data(), width}, {depths.data(), width},
                                  std::span(proposals).first(width), step, choice.floor, layers);
     impl_->recordGraph(Impl::GraphSite::DecodeDraft, draft);
@@ -4603,13 +4658,11 @@ Runtime::decodeAsync(const BatchPlan &plan,
                  constrained](CommandTiming timing) mutable {
     return impl->finalizeDecode(lanes, items, timing, *reads, step, planned, constrained);
   };
-#ifdef SPLASH_RUNTIME_INSTRUMENTATION
   // A plain step has no draft part: its command is the target's alone.
   if (impl_->plainRows) {
     CommandTicket command = impl_->backend.submitCommandAsync(targetPart(), std::move(completion));
     return std::make_unique<DeferredMetalTicket>(std::move(command), std::move(finish), std::move(count));
   }
-#endif
   // Its tail: the next cycle's draft layers, which the GPU runs while the
   // host takes this cycle's results and plans the next (encodeDraftAhead).
   // A cycle of the same lanes continues it: on the 48 GB M5 Pro the GPU
@@ -4650,7 +4703,9 @@ std::shared_ptr<StateReservation> Runtime::reserveState(uint64_t requestId, uint
   return impl_->states.reserve(refusal);
 }
 
-bool Runtime::capturesInDecode() const noexcept { return impl_->capturesInDecode(); }
+// A model loaded without a draft runs only plain steps, which capture no
+// state (prepareCapturePipelines): the engine reserves none for its replies.
+bool Runtime::capturesInDecode() const noexcept { return !impl_->noDraft && impl_->capturesInDecode(); }
 
 std::shared_ptr<StateReservation> Runtime::borrowReply(uint64_t requestId) {
   const auto layout = impl_->states.layout();
@@ -4787,6 +4842,12 @@ Runtime::provideMask(uint64_t requestId, std::span<const uint32_t> words, std::s
       !entry.maskWords.empty()) {
     throw std::logic_error("request is not waiting for a token mask");
   }
+  // A model loaded without a draft decodes in plain steps, which take no
+  // constrained lane (step()): its initial mask ends that request alone
+  // instead of failing the step, and with it the engine.
+  if (impl_->noDraft)
+    return "this model runs without a draft, and its decode takes no constrained "
+           "(grammar or forced tool call) request";
   const uint32_t maskWords = impl_->geometry.maskWords();
   // A verify mask's rows are those its request asked for; an initial mask
   // has one.
@@ -4996,6 +5057,10 @@ WarmupStepResult Runtime::warmupPrefill(uint32_t rows) {
 // pass's first touch of a buffer or an expert's pages, and a cycle slowed by
 // other work on the GPU (an app's rendering), move no point.
 void Runtime::measureDecodeSteps(uint32_t width) {
+  // A model loaded without a draft has one step shape, a row a lane: no
+  // costs to measure.
+  if (impl_->noDraft)
+    return;
   constexpr uint64_t firstId = std::numeric_limits<uint64_t>::max() - 120;
   const std::vector<ops::StepRows> steps = impl_->stepCosts->steps(width);
   const auto answer = static_cast<uint32_t>(steps.size()) * ExecutionLimits::targetVerifyRows;
@@ -5123,7 +5188,9 @@ WarmupStepResult Runtime::warmupDecodeBatch(uint32_t width) {
       ~Forcing() { step = before; }
     } forcing{impl_->forcedStep,
               std::exchange(impl_->forcedStep,
-                            Impl::ForcedStep{std::min(width * kDraftRows, impl_->mostStepRows), std::nullopt})};
+                            impl_->noDraft ? impl_->forcedStep
+                                           : Impl::ForcedStep{std::min(width * kDraftRows, impl_->mostStepRows),
+                                                              std::nullopt})};
     const auto phaseStart = AwakeClock::now();
     auto decoded = decode(plan, items);
     wallSeconds = std::chrono::duration<double>(AwakeClock::now() - phaseStart).count();
@@ -5217,7 +5284,9 @@ WarmupStepResult Runtime::warmupDecodeBatch(uint32_t width) {
     if (impl_->rememberStepCosts)
       impl_->rememberStepCosts(lanes, impl_->stepCosts->text(lanes));
   };
-  if (impl_->stepCosts && !impl_->stepCosts->measured(width)) {
+  // A model loaded without a draft measures no step (measureDecodeSteps):
+  // it has no costs to log or keep.
+  if (impl_->stepCosts && !impl_->noDraft && !impl_->stepCosts->measured(width)) {
     if (!std::exchange(impl_->measuredSteps, true)) {
       impl_->stepCosts->forget();
       for (uint32_t lanes = 1; lanes <= ExecutionLimits::maximumBatchWidth && impl_->forgetStepCosts; ++lanes)
@@ -5531,15 +5600,23 @@ uint32_t RuntimeInstrumentation::lastRetainedRows(const Runtime &runtime, uint32
 }
 
 void RuntimeInstrumentation::forceStepRows(Runtime &runtime, std::optional<uint32_t> rows, float floor) {
-  runtime.impl_->forcedStep.reset();
+  Runtime::Impl &impl = *runtime.impl_;
+  impl.forcedStep.reset();
+  // A model loaded without a draft runs plain steps of one row a lane: a
+  // forced step keeps that lane cap, and none gives back that step.
   if (rows)
-    runtime.impl_->forcedStep = Runtime::Impl::ForcedStep{.rows = *rows, .laneCap = std::nullopt, .floor = floor};
+    impl.forcedStep = Runtime::Impl::ForcedStep{
+        .rows = *rows, .laneCap = impl.noDraft ? std::optional(1U) : std::nullopt, .floor = floor};
+  else if (impl.noDraft)
+    impl.forcedStep = Runtime::Impl::ForcedStep{.rows = kLaneCount, .laneCap = 1U};
 }
 
 void RuntimeInstrumentation::skipDraft(Runtime &runtime, std::optional<uint32_t> laneRows) {
   if (laneRows && (!*laneRows || *laneRows > ExecutionLimits::targetVerifyRows))
     throw std::invalid_argument("a plain step takes 1 to a verify block's rows a lane");
   Runtime::Impl &impl = *runtime.impl_;
+  if (impl.noDraft)
+    throw std::logic_error("a model loaded without a draft always runs plain steps of one row a lane");
   impl.plainRows = laneRows;
   impl.forcedStep.reset();
   if (laneRows) impl.forcedStep = Runtime::Impl::ForcedStep{.rows = *laneRows * kLaneCount, .laneCap = *laneRows};

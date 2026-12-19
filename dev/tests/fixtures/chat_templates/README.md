@@ -32,3 +32,16 @@ not templates distributed with the runtime.
   `Mainline_Support/Inkling-2-Mini-UD-Q4_K_M.gguf_file` in
   `unsloth/Inkling-2-Mini-GGUF` (revision
   `ae9327c5fbc7333116ba32eee78bb5d2bbefae4f`) holds byte for byte.
+- `gemma4.jinja`: embedded `tokenizer.chat_template` of
+  `gemma-4-26B_q4_0-it.gguf` in `google/gemma-4-26B-A4B-it-qat-q4_0-gguf`
+  ("Google Gemma 4 Canonical Chat Template", published 2026-07-09), which
+  the `chat_template` of `tokenizer_config.json` in
+  [lmstudio-community/gemma-4-26B-A4B-it-MLX-4bit](https://huggingface.co/lmstudio-community/gemma-4-26B-A4B-it-MLX-4bit/blob/79290e197d238113e50abe4cbd4731b65288f88e/tokenizer_config.json)
+  holds byte for byte; text SHA-256
+  `ae53464bf3be25802b3a5b37def7fd89667067d7577049b3b2d74c4d8de4c6d4`.
+  The Gemma 4 format tests (`dev/tests/server/test_gemma4_format.py`)
+  render it.
+- `gemma4_mlx.jinja`: the older `chat_template.jinja` beside it in that
+  repository, revision `79290e197d238113e50abe4cbd4731b65288f88e`, which
+  `AutoTokenizer` prefers over the `tokenizer_config.json` template; text
+  SHA-256 `85a08664d16d8f3be4416c92427b3ac10df1024ac566cc0b4bc3bab409393f98`.

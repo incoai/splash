@@ -131,8 +131,9 @@ inline void draft_context_kv_commit_body(
   draft_context_kv_phase<KVHeads>(
       context_kv + (ulong(lane_rows[batch].first) + ctz(path)) * RowWidth,
       k_norm, rope_cos + rope, rope_sin + rope, keys, values,
-      params.start_position[batch] + row, group.x % KVHeads, thread_index,
-      lane, simd_group, reductions, normalized);
+      params.start_position[batch] + row, group.x % KVHeads, params.window,
+      params.kv_stride, thread_index, lane, simd_group, reductions,
+      normalized);
 }
 
 #define SPLASH_DRAFT_CONTEXT_KV_COMMIT(NAME, KV_HEADS)                         \
@@ -222,24 +223,38 @@ inline void draft_attention_split_phase(
     device bfloat *queries, device bfloat *keys, device bfloat *values,
     device bfloat *query_keys, device bfloat *query_values,
     device float *partial, uint value_stride, uint cache_length, uint split, uint splits,
+    uint layer_window,
     threadgroup float *score_storage, threadgroup float *row_max,
     threadgroup float *row_sum, threadgroup float *previous_scale,
     uint thread_index, uint lane, uint simd_group) {
   constexpr ushort M = SPLASH_DRAFT_ATTENTION_ROWS, N = 128,
                    D = SPLASH_DRAFT_HEAD_DIMENSION, TileK = 64;
   constexpr uint Rows = SPLASH_DRAFT_QUERY_ROWS, Window = SPLASH_DRAFT_SLIDING_WINDOW;
-  uint common_start =
-      cache_length >= Window - 1 ? cache_length - (Window - 1) : 0;
-  uint old_count = cache_length - common_start;
-  uint physical_start = common_start % Window;
-  // Live tiles: [0, wrapped) when the window wraps, then [resume, tail_end);
-  // a tile the wrap and the tail both touch is visited once.
-  uint physical_end = physical_start + old_count;
-  uint wrapped =
-      physical_end > Window ? (physical_end - Window + N - 1) / N : 0;
-  uint tail_end = (min(physical_end, Window) + N - 1) / N;
-  uint resume = max(physical_start / N, wrapped);
-  uint live_tiles = wrapped + tail_end - resume;
+  const bool full = layer_window == 0;
+  uint common_start, old_count, physical_start, wrapped, tail_end, resume, live_tiles;
+  if (full) {
+    // Full-attention layer: whole context [0, cache_length) in linear KV, no ring wrap.
+    common_start = 0;
+    old_count = cache_length;
+    physical_start = 0;
+    wrapped = 0;
+    tail_end = (old_count + N - 1) / N;
+    resume = 0;
+    live_tiles = tail_end;
+  } else {
+    common_start =
+        cache_length >= Window - 1 ? cache_length - (Window - 1) : 0;
+    old_count = cache_length - common_start;
+    physical_start = common_start % Window;
+    // Live tiles: [0, wrapped) when the window wraps, then [resume, tail_end);
+    // a tile the wrap and the tail both touch is visited once.
+    uint physical_end = physical_start + old_count;
+    wrapped =
+        physical_end > Window ? (physical_end - Window + N - 1) / N : 0;
+    tail_end = (min(physical_end, Window) + N - 1) / N;
+    resume = max(physical_start / N, wrapped);
+    live_tiles = wrapped + tail_end - resume;
+  }
   // A split with no tile that is not the last one has nothing to add: it
   // leaves only row maxima of -inf, which the reduce skips, instead of
   // loading Q and storing a zero accumulator at short contexts.
@@ -274,7 +289,7 @@ inline void draft_attention_split_phase(
   for (uint tile = split; tile < live_tiles; tile += splits) {
     uint slot = (tile < wrapped ? tile : resume + tile - wrapped) * N;
     auto kt =
-        tensor(keys + slot * D, dextents<int, 2>{D, N}, array<int, 2>{1, D});
+        tensor(keys + ulong(slot) * D, dextents<int, 2>{D, N}, array<int, 2>{1, D});
     auto k0 = kt.slice<TileK, N>(0, 0);
     auto scores =
         qk.template get_destination_cooperative_tensor<decltype(q0),
@@ -298,18 +313,26 @@ inline void draft_attention_split_phase(
       ushort matrix_row = batch + simd_group;
       uint proposal_row = matrix_row % Rows;
       uint query_position = cache_length + proposal_row;
-      uint row_start =
-          query_position >= Window - 1 ? query_position - (Window - 1) : 0;
-      uint hidden_prefix = row_start - common_start;
+      uint hidden_prefix = 0;
+      if (!full) {
+        uint row_start =
+            query_position >= Window - 1 ? query_position - (Window - 1) : 0;
+        hidden_prefix = row_start - common_start;
+      }
       float local_scores[4];
       float tile_max = -INFINITY;
       for (ushort i = 0; i < 4; ++i) {
         uint column = lane + i * 32;
         uint key = slot + column;
-        uint logical_key = key >= physical_start
-                               ? key - physical_start
-                               : key + Window - physical_start;
-        bool valid = logical_key < old_count && logical_key >= hidden_prefix;
+        bool valid;
+        if (full) {
+          valid = key < old_count;
+        } else {
+          uint logical_key = key >= physical_start
+                                 ? key - physical_start
+                                 : key + Window - physical_start;
+          valid = logical_key < old_count && logical_key >= hidden_prefix;
+        }
         float score = score_storage[matrix_row * N + column] * 0.08838834765f;
         local_scores[i] = valid ? score : -INFINITY;
         tile_max = max(tile_max, local_scores[i]);
@@ -586,7 +609,8 @@ template <uint QHeads, uint KVHeads, bool Causal>
 inline void draft_attention_split_body(
     device bfloat *queries, device bfloat *keys, device bfloat *values,
     device bfloat *query_keys, device bfloat *query_values,
-    constant DraftAttentionBatchParams &params, uint3 group,
+    constant DraftAttentionBatchParams &params,
+    constant DraftLayerWindowParams &layer, uint3 group,
     uint thread_index, uint lane, uint simd_group,
     threadgroup float *workspace) {
   constexpr uint AttentionM = SPLASH_DRAFT_ATTENTION_ROWS, AttentionN = 128;
@@ -600,6 +624,9 @@ inline void draft_attention_split_body(
   constexpr uint GroupsPerKvHead = Groups / KVHeads;
   uint batch = group.y;
   uint kv_head = group.x / GroupsPerKvHead;
+  const bool full = layer.window == 0;
+  const ulong kv_stride = full ? ulong(layer.kv_stride) : Window;
+  const uint eff_value_stride = full ? layer.kv_stride : params.value_stride;
   device float *partials =
       reinterpret_cast<device float *>(queries +
                                        params.lanes * Rows * Attention) +
@@ -607,12 +634,12 @@ inline void draft_attention_split_body(
           PartialFloats;
   draft_attention_split_phase<Causal>(
       queries + batch * Rows * Attention + group.x * AttentionM * HeadDim,
-      keys + kv_head * Window * HeadDim, values + kv_head * Window * HeadDim,
+      keys + kv_head * kv_stride * HeadDim, values + kv_head * kv_stride * HeadDim,
       query_keys + batch * KVHeads * Rows * HeadDim + kv_head * Rows * HeadDim,
       query_values + batch * KVHeads * HeadDim * Rows +
           kv_head * Rows * HeadDim,
-      partials, params.value_stride, params.cache_length[batch], group.z, params.splits,
-      workspace, workspace + AttentionM * AttentionN,
+      partials, eff_value_stride, params.cache_length[batch], group.z, params.splits,
+      layer.window, workspace, workspace + AttentionM * AttentionN,
       workspace + AttentionM * AttentionN + AttentionM,
       workspace + AttentionM * AttentionN + 2 * AttentionM, thread_index,
       lane, simd_group);
@@ -636,6 +663,7 @@ inline void draft_attention_split_body(
       device bfloat *query_keys [[buffer(17)]],                                \
       device bfloat *query_values [[buffer(18)]],                              \
       constant DraftAttentionBatchParams &params [[buffer(19)]],               \
+      constant DraftLayerWindowParams &layer [[buffer(20)]],                   \
       uint3 group [[threadgroup_position_in_grid]],                            \
       uint thread_index [[thread_index_in_threadgroup]],                       \
       uint lane [[thread_index_in_simdgroup]],                                 \
@@ -650,7 +678,7 @@ inline void draft_attention_split_body(
                                                 values5, values6, values7);    \
     threadgroup float workspace[AttentionM * AttentionN + 3 * AttentionM];     \
     draft_attention_split_body<Q_HEADS, KV_HEADS, CAUSAL>(                     \
-        queries, keys, values, query_keys, query_values, params, group,        \
+        queries, keys, values, query_keys, query_values, params, layer, group, \
         thread_index, lane, simd_group, workspace);                            \
   }
 

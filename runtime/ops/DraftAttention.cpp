@@ -42,10 +42,25 @@ uint64_t queryRowsBytes(const DraftAttentionPlan &plan) {
   return uint64_t{plan.lanes()} * kRows * plan.shape().attentionSize * 2;
 }
 
-// One lane's keys, or values, of one layer: the kernels place a position in
-// slot position % kWindow of each KV head's ring.
-uint64_t ringBytes(DraftAttentionShape shape) {
-  return uint64_t{shape.kvHeads} * kWindow * shape.headDimension * 2;
+// Validates per-layer window geometry: sliding layers keep the compiled ring
+// size (kWindow); full layers (window == 0) take tile-aligned kv_stride >= kWindow.
+void requireLayerWindow(DraftLayerWindowParams layerWindow) {
+  if (layerWindow.window == 0) {
+    if (layerWindow.kv_stride < kWindow ||
+        layerWindow.kv_stride % SPLASH_DRAFT_ATTENTION_TILE != 0)
+      throw std::invalid_argument(
+          "full-attention draft KV stride must be tile-aligned and >= sliding window");
+  } else if (layerWindow.window != kWindow || layerWindow.kv_stride != kWindow) {
+    throw std::invalid_argument(
+        "sliding draft layer window and KV stride must match compiled ring size");
+  }
+}
+
+// One lane's keys, or values, of one layer: kWindow ring slots for sliding
+// layers, or kv_stride linear slots for full-attention layers (window == 0).
+uint64_t layerKvBytes(DraftAttentionShape shape, DraftLayerWindowParams layerWindow) {
+  const uint32_t slots = layerWindow.window == 0 ? layerWindow.kv_stride : kWindow;
+  return uint64_t{shape.kvHeads} * slots * shape.headDimension * 2;
 }
 
 // What the context writers read: the key and value rows up to `rows`, the
@@ -205,19 +220,22 @@ void DraftAttention::addPrepare(metal::CommandGraph &graph,
 }
 
 void DraftAttention::addDecode(metal::CommandGraph &graph, DraftDecodeAttentionBuffers buffers,
-                               const metal::MetalBuffer &lengths, const DraftAttentionPlan &plan) {
+                               const metal::MetalBuffer &lengths, const DraftAttentionPlan &plan,
+                               DraftLayerWindowParams layerWindow) {
   const auto shape = plan.shape();
   const auto workspace = plan.workspace();
   const uint32_t lanes = plan.lanes();
+  requireLayerWindow(layerWindow);
   if (buffers.persistentKeys.size() != kMaximumLanes || buffers.persistentValues.size() != kMaximumLanes)
     throw std::invalid_argument("invalid draft attention geometry");
   requireBytes(buffers.groupedQueries, workspace.groupedQueriesBytes, "draft grouped queries");
   requireBytes(buffers.queryKeys, workspace.queryKeysBytes, "draft query keys");
   requireBytes(buffers.queryValues, workspace.queryValuesBytes, "draft query values");
   requireBytes(lengths, sizeof(DraftAttentionBatchParams), "draft attention lengths");
+  const uint64_t kvBytes = layerKvBytes(shape, layerWindow);
   for (uint32_t lane = 0; lane < lanes; ++lane) {
-    requireBytes(buffers.persistentKeys[lane], ringBytes(shape), "draft key ring");
-    requireBytes(buffers.persistentValues[lane], ringBytes(shape), "draft value ring");
+    requireBytes(buffers.persistentKeys[lane], kvBytes, "draft key ring");
+    requireBytes(buffers.persistentValues[lane], kvBytes, "draft value ring");
   }
   metal::BufferList bindings{buffers.groupedQueries};
   appendLaneBindings(bindings, buffers.persistentKeys, buffers.persistentValues);
@@ -227,7 +245,7 @@ void DraftAttention::addDecode(metal::CommandGraph &graph, DraftDecodeAttentionB
   // A grid of the query groups, each four query heads of one KV head.
   const uint32_t groups = draft_query_groups(shape.queryHeads);
   graph.add(kernelName("draft_attention_bf16_split", shape) + (shape.causal ? "_causal" : ""), std::move(bindings),
-            {groups, lanes, plan.splits()});
+            layerWindow, {groups, lanes, plan.splits()});
   graph.add(kernelName("draft_attention_bf16_reduce", shape), {buffers.groupedQueries, lengths}, {groups, lanes, 1});
 }
 
@@ -279,14 +297,19 @@ void DraftAttention::addContextPrefill(
     metal::MetalBuffer keyNorm, metal::MetalBuffer ropeCos,
     metal::MetalBuffer ropeSin, metal::MetalBuffer keys,
     metal::MetalBuffer values, uint32_t tokens, uint32_t startPosition,
-    DraftAttentionShape shape) {
+    DraftAttentionShape shape, DraftLayerWindowParams layerWindow) {
   requireCompiledShape(shape);
+  requireLayerWindow(layerWindow);
   if (!tokens)
     throw std::invalid_argument("invalid draft context prefill geometry");
+  if (layerWindow.window == 0 &&
+      uint64_t{startPosition} + tokens > layerWindow.kv_stride)
+    throw std::invalid_argument("full-attention draft context prefill exceeds KV stride");
   requireContextInputs(contextKv, keyNorm, ropeCos, ropeSin, tokens, tokens, shape);
-  requireBytes(keys, ringBytes(shape), "draft key ring");
-  requireBytes(values, ringBytes(shape), "draft value ring");
-  const DraftContextParams params{tokens, startPosition};
+  const uint64_t kvBytes = layerKvBytes(shape, layerWindow);
+  requireBytes(keys, kvBytes, "draft key ring");
+  requireBytes(values, kvBytes, "draft value ring");
+  const DraftContextParams params{tokens, startPosition, layerWindow.window, layerWindow.kv_stride};
   graph.add(kernelName("prefill_draft_context_kv", shape, true),
             {std::move(contextKv), std::move(keyNorm), std::move(ropeCos),
              std::move(ropeSin), std::move(keys), std::move(values)},
@@ -301,10 +324,11 @@ void DraftAttention::addContextCommit(
     std::span<const metal::MetalBuffer> persistentValues,
     metal::MetalBuffer retainedRows, metal::MetalBuffer laneRows,
     std::span<const uint32_t> startPositions, const StepRows &step,
-    DraftAttentionShape shape) {
+    DraftAttentionShape shape, DraftLayerWindowParams layerWindow) {
   const auto lanes = static_cast<uint32_t>(startPositions.size());
   requireLanes(lanes);
   requireCompiledShape(shape);
+  requireLayerWindow(layerWindow);
   requireStepRows(step);
   if (persistentKeys.size() != kMaximumLanes ||
       persistentValues.size() != kMaximumLanes || step.lanes != lanes)
@@ -315,13 +339,18 @@ void DraftAttention::addContextCommit(
   requireContextInputs(contextKv, keyNorm, ropeCos, ropeSin, step.rows, ropeRows, shape);
   requireBytes(retainedRows, uint64_t{lanes} * sizeof(uint32_t), "draft retained rows");
   requireBytes(laneRows, uint64_t{lanes} * sizeof(LaneRows), "draft lane rows");
+  const uint64_t kvBytes = layerKvBytes(shape, layerWindow);
   for (uint32_t lane = 0; lane < lanes; ++lane) {
-    requireBytes(persistentKeys[lane], ringBytes(shape), "draft key ring");
-    requireBytes(persistentValues[lane], ringBytes(shape), "draft value ring");
+    if (layerWindow.window == 0 && startPositions[lane] >= layerWindow.kv_stride)
+      throw std::invalid_argument("full-attention draft context commit exceeds KV stride");
+    requireBytes(persistentKeys[lane], kvBytes, "draft key ring");
+    requireBytes(persistentValues[lane], kvBytes, "draft value ring");
   }
   DraftContextBatchParams params{};
   std::copy(startPositions.begin(), startPositions.end(),
             std::begin(params.start_position));
+  params.window = layerWindow.window;
+  params.kv_stride = layerWindow.kv_stride;
   metal::BufferList bindings{
       std::move(contextKv), std::move(keyNorm), std::move(ropeCos),
       std::move(ropeSin)};

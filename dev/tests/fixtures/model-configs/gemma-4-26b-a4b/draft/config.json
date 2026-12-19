@@ -1,0 +1,50 @@
+{
+  "architectures": [
+    "DFlash2DraftModel"
+  ],
+  "attention_bias": false,
+  "attention_dropout": 0.0,
+  "dflash_config": {
+    "block_size": 16,
+    "mask_token_id": 4,
+    "target_layer_ids": [
+      0,
+      1,
+      5,
+      6,
+      11,
+      17,
+      23,
+      29
+    ],
+    "conv_group_size": 16,
+    "conv_kernel_size": 2,
+    "selector_rank": 256,
+    "selector_top_k": 16,
+    "final_logit_softcapping": 30.0,
+    "selector_softcap_mode": "after_correction"
+  },
+  "dtype": "bfloat16",
+  "head_dim": 128,
+  "hidden_act": "silu",
+  "hidden_size": 2816,
+  "intermediate_size": 512,
+  "is_causal": false,
+  "layer_types": [
+    "sliding_attention"
+  ],
+  "model_type": "qwen3",
+  "num_attention_heads": 32,
+  "num_hidden_layers": 1,
+  "num_key_value_heads": 8,
+  "num_target_layers": 30,
+  "rms_norm_eps": 1e-06,
+  "rope_parameters": {
+    "rope_theta": 10000.0,
+    "rope_type": "default"
+  },
+  "sliding_window": 2048,
+  "tie_word_embeddings": false,
+  "use_sliding_window": true,
+  "vocab_size": 262144
+}

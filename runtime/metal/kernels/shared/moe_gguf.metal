@@ -435,9 +435,27 @@ using MoeExpertGgufChainedKernel = void(device bfloat *, device const MoeTileDes
   template [[host_name(Name "_chained_s0_softcap4_25")]] kernel MoeExpertGgufChainedKernel                          \
       moe_expert_gguf_chained<Rows, 1, 0, SoftcappedSwiglu<4, 25>, Partitions>;                                      \
   template [[host_name(Name "_chained_mixed_s0_softcap4_25")]] kernel MoeExpertGgufChainedKernel                    \
-      moe_expert_gguf_chained<Rows, 2, 0, SoftcappedSwiglu<4, 25>, Partitions>;
+      moe_expert_gguf_chained<Rows, 2, 0, SoftcappedSwiglu<4, 25>, Partitions>;                                      \
+  template [[host_name(Name "_chained_s0_gelu_tanh")]] kernel MoeExpertGgufChainedKernel                            \
+      moe_expert_gguf_chained<Rows, 1, 0, GeluTanhGate, Partitions>;                                                 \
+  template [[host_name(Name "_chained_mixed_s0_gelu_tanh")]] kernel MoeExpertGgufChainedKernel                      \
+      moe_expert_gguf_chained<Rows, 2, 0, GeluTanhGate, Partitions>;
 MOE_CHAINED_INSTANCES("moe_expert_gguf_m8", 8, 1)
 MOE_CHAINED_INSTANCES("moe_expert_gguf_m8k2", 8, 2)
 MOE_CHAINED_INSTANCES("moe_expert_gguf_m16", 16, 1)
 MOE_CHAINED_INSTANCES("moe_expert_gguf_m32", 32, 1)
 #undef MOE_CHAINED_INSTANCES
+// Gemma 4's routing (ops::kCompiledMoeRoutings): no shared expert and GELU-tanh gated experts
+// (kernels/common/activation.h GeluTanhGate: bf16(up) * gelu_pytorch_tanh(bf16 gate)), on every tile and K partition
+// the softcapped routing compiles.
+#define MOE_GELU_TANH_GATE_UP(rows, partitions, name)                                                                \
+  template [[host_name("moe_expert_gguf_" name "_gate_up_s0_gelu_tanh")]] kernel MoeExpertGgufGateUpKernel            \
+      moe_expert_gguf_gate_up<rows, 1, 0, GeluTanhGate, partitions>;                                              \
+  template [[host_name("moe_expert_gguf_" name "_gate_up_mixed_s0_gelu_tanh")]] kernel MoeExpertGgufGateUpKernel      \
+      moe_expert_gguf_gate_up<rows, 2, 0, GeluTanhGate, partitions>;
+MOE_GELU_TANH_GATE_UP(8, 1, "m8")
+MOE_GELU_TANH_GATE_UP(16, 1, "m16")
+MOE_GELU_TANH_GATE_UP(32, 1, "m32")
+MOE_GELU_TANH_GATE_UP(64, 1, "m64")
+MOE_GELU_TANH_GATE_UP(8, 2, "m8k2")
+#undef MOE_GELU_TANH_GATE_UP

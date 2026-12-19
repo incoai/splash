@@ -1,6 +1,7 @@
 #pragma once
 
 #include "metal/CommandGraph.hpp"
+#include "metal/abi/DraftAttention.h"
 #include "metal/abi/ExecutionGeometry.h"
 #include "ops/LaneRows.hpp"
 
@@ -105,10 +106,11 @@ public:
   // The attention over each lane's history up to its cache length in
   // `lengths`, a DraftAttentionBatchParams of this plan's, which the host
   // (writeLengths) or the GPU (addAhead) writes before the step runs.
-  static void addDecode(metal::CommandGraph &graph,
-                        DraftDecodeAttentionBuffers buffers,
-                        const metal::MetalBuffer &lengths,
-                        const DraftAttentionPlan &plan);
+  static void addDecode(
+      metal::CommandGraph &graph, DraftDecodeAttentionBuffers buffers,
+      const metal::MetalBuffer &lengths, const DraftAttentionPlan &plan,
+      DraftLayerWindowParams layerWindow = {SPLASH_DRAFT_SLIDING_WINDOW,
+                                            SPLASH_DRAFT_SLIDING_WINDOW});
   // Writes the attention's parameters of `plan` to `lengths` from the host,
   // each lane's cache length of `cacheLengths` and the lanes past the plan's
   // at zero, as addAhead writes them; no command that reads them may be in
@@ -136,7 +138,9 @@ public:
       metal::MetalBuffer keyNorm, metal::MetalBuffer ropeCos,
       metal::MetalBuffer ropeSin, metal::MetalBuffer keys,
       metal::MetalBuffer values, uint32_t tokens, uint32_t startPosition,
-      DraftAttentionShape shape);
+      DraftAttentionShape shape,
+      DraftLayerWindowParams layerWindow = {SPLASH_DRAFT_SLIDING_WINDOW,
+                                            SPLASH_DRAFT_SLIDING_WINDOW});
   // Each lane's retained rows of a decode step (a GPU mask of its rows, which
   // acceptance writes) among its rows of the step (laneRows, SplashLaneRows,
   // which the step's proposer writes): the path's context rows among the
@@ -151,7 +155,9 @@ public:
       std::span<const metal::MetalBuffer> persistentValues,
       metal::MetalBuffer retainedRows, metal::MetalBuffer laneRows,
       std::span<const uint32_t> startPositions, const StepRows &step,
-      DraftAttentionShape shape);
+      DraftAttentionShape shape,
+      DraftLayerWindowParams layerWindow = {SPLASH_DRAFT_SLIDING_WINDOW,
+                                            SPLASH_DRAFT_SLIDING_WINDOW});
 
   // A context window: for each slot of a ring, the bf16 context row of
   // `width` values the slot's keys and values are computed from, in 4-bit

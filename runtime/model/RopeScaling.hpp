@@ -36,6 +36,20 @@ struct RopeScaling final {
   bool operator==(const RopeScaling &) const = default;
 };
 
+// A proportional RoPE's (Gemma 4's full layers, llama.cpp's
+// rope_freqs): of `pairs` NeoX pairs of base `theta` over 2 x `pairs`
+// dimensions, the first `rotated` rotate at theta^(-i / pairs), as ggml's
+// freq_base^(-2i / n_dims) with factor 1, and the rest have factor 1e30,
+// frequency 0 in fp32, so their table is the identity and takes no row. YaRN
+// does not stretch it.
+inline void proportionalInverseFrequencies(float theta, uint32_t pairs, uint32_t rotated,
+                                           const RopeScaling &scaling, std::span<float> frequencies) {
+  if (!pairs || !rotated || rotated > pairs || frequencies.size() < rotated || scaling.yarn())
+    throw std::invalid_argument("invalid proportional rotary inverse frequency table");
+  for (uint32_t pair = 0; pair < rotated; ++pair)
+    frequencies[pair] = std::pow(theta, -static_cast<float>(pair) / pairs);
+}
+
 // The inverse frequencies of `pairs` rotated pairs of base `theta`, each
 // theta^(-i / pairs), as YaRN scales them where `scaling` asks for it.
 inline void rotaryInverseFrequencies(float theta, uint32_t pairs, const RopeScaling &scaling,

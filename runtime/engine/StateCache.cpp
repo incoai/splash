@@ -159,7 +159,7 @@ void StateCache::unuse(uint64_t kvBlock) noexcept {
 void StateCache::publishCompositeState(uint64_t kvBlock,
                                        std::shared_ptr<const CompositeState> state,
                                        bool checkpoint, const KvCache::TailUnits &units) {
-  if (!state || !state->bytes()) {
+  if (!state) {  // a draftless pure-attention lane's state holds only its lengths
     throw std::invalid_argument("composite state payload is empty");
   }
   if (state->residentBytes() != state->bytes())

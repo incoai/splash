@@ -112,20 +112,39 @@ struct DraftStateLayout final {
   uint32_t kvHeads = 0;
   uint32_t headDimension = 0;
   uint32_t contextWidth = 0;
+  // full_attention draft layers (bit l): a linear K/V of fullKvSlots slots in
+  // place of the sliding ring (DFlashDraftLayout::fullLayerMask).
+  uint64_t fullLayerMask = 0;
+  uint32_t fullKvSlots = SPLASH_DRAFT_SLIDING_WINDOW;
 
   [[nodiscard]] constexpr bool valid() const noexcept {
     return layers && kvHeads && headDimension && contextWidth &&
-           contextWidth % SPLASH_DRAFT_CONTEXT_GROUP == 0;
+           contextWidth % SPLASH_DRAFT_CONTEXT_GROUP == 0 &&
+           (!fullLayerMask || (fullKvSlots >= SPLASH_DRAFT_SLIDING_WINDOW &&
+                               fullKvSlots % SPLASH_DRAFT_ATTENTION_TILE == 0));
   }
+  [[nodiscard]] constexpr bool isFullLayer(uint32_t layer) const noexcept {
+    return layer < 64 && ((fullLayerMask >> layer) & 1ULL) != 0;
+  }
+  // A sliding layer's K (or V): its window's slots.
   [[nodiscard]] constexpr uint64_t tensorBytes() const noexcept {
     return uint64_t{kvHeads} * SPLASH_DRAFT_SLIDING_WINDOW * headDimension *
            bfloat16Bytes;
   }
+  [[nodiscard]] constexpr uint64_t layerTensorBytes(uint32_t layer) const noexcept {
+    return isFullLayer(layer)
+               ? uint64_t{kvHeads} * fullKvSlots * headDimension * bfloat16Bytes
+               : tensorBytes();
+  }
   [[nodiscard]] constexpr uint64_t ringBytes() const noexcept {
-    return uint64_t{layers} * 2 * tensorBytes();
+    uint64_t total = 0;
+    for (uint32_t layer = 0; layer < layers; ++layer)
+      total += 2 * layerTensorBytes(layer);
+    return total;
   }
   [[nodiscard]] constexpr uint64_t windowBytes() const noexcept {
-    return draft_context_window_bytes(contextWidth);
+    // A family loaded without a draft keeps no context window (no layers).
+    return layers ? draft_context_window_bytes(contextWidth) : 0;
   }
 
   bool operator==(const DraftStateLayout &) const = default;
@@ -142,7 +161,9 @@ struct CompositeStateLayout final {
   DraftStateLayout draft;
 
   [[nodiscard]] constexpr bool valid() const noexcept {
-    return target.valid() && draft.valid();
+    // A family loaded without a draft (ModelDescriptor::draftOptional) holds
+    // no draft state: its draft layout has no layers.
+    return target.valid() && (!draft.layers || draft.valid());
   }
   [[nodiscard]] constexpr uint64_t laneBytes() const noexcept {
     return kLaneGdnCells * target.cellBytes() + draft.ringBytes() +
