@@ -18,7 +18,8 @@ template <GgufEpilogue Ep, class Out = bfloat> inline Out gguf_epilogue(float v,
   return Out(v);
 }
 // Stores sum v at element `at` of a decode dispatch's destination with the epilogue its pipeline's constant names
-// (GGUF_DECODE_EPILOGUE): bf16 rows, or fp32 ones behind the same pointer (the logits, ops::Projection::destination).
+// (GGUF_CONSTANT_DECODE_EPILOGUE): bf16 rows, or fp32 ones behind the same pointer (the logits,
+// ops::Projection::destination).
 inline void gguf_decode_store(device bfloat *output, float v, device const bfloat *aux, ulong at, uint epilogue) {
   if (epilogue == GGUF_DECODE_FLOAT32) reinterpret_cast<device float *>(output)[at] = v;
   else if (epilogue == GGUF_DECODE_RESIDUAL) output[at] = gguf_epilogue<EpResidual>(v, aux, at);

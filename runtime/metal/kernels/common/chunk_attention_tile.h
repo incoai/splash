@@ -2,6 +2,7 @@
 
 #include "metal/abi/PagedAttention.h"
 #include "metal/kernels/common/attention_gate.h"
+#include "metal/kernels/common/chunk_softmax.h"
 #include "metal/kernels/common/matmul_lanes.h"
 #include "metal/kernels/common/paged_attention_tile.h"
 
@@ -18,8 +19,8 @@
 // scores its own page and takes its softmax in registers, the lanes' elements
 // of the product as they lie, and leaves the weights in threadgroup memory,
 // from which every simdgroup then adds all the step's pages to its dimensions
-// of the running output: two barriers a step of eight pages, where the decode
-// tile's loop takes three a page.
+// of the running output: two barriers a step, a page a simdgroup, where the
+// decode tile's loop takes three a page.
 //
 // A row's weights are 2^(score - reference), FP16. Its reference sets the
 // largest weight of the split's first step, its value scale's power of two
@@ -33,15 +34,6 @@
 // keeps fewer bits, and one 2^29 below it none.
 
 constant constexpr uint SplashChunkRows = SPLASH_ATTENTION_CHUNK_PART_ROWS;
-constant constexpr float SplashLog2E = 1.44269504088896f;
-constant constexpr float SplashChunkHead = 4.0f;
-// The weight a row's reference is raised at: what the sum of the weights of a
-// lane's eight tokens of a page, each at the largest value scale among those
-// the row sees, may reach.
-constant constexpr float SplashChunkMostWeight = 0x1p15f;
-// A value scale counts in its token's logarithm as at least this, so that a
-// token of zero values weighs its row's sum and not its reference.
-constant constexpr float SplashChunkLeastValueScale = 0x1p-40f;
 
 // A part's threadgroup memory: the step's weights [page][row][token], each
 // row's reference, running sum of weights, rescale and score scale, a value a
@@ -58,6 +50,7 @@ template <uint HeadDim> struct SplashChunkScratch {
   float scales[SplashChunkRows];
   float reduced[Simdgroups * SplashChunkRows];
   atomic_uint raised[1];
+  static_assert(SplashChunkRows <= 32, "a word holds the raised bit of each of a part's rows");
 };
 
 // What the chunk's tiles share from here to splash_chunk_write_rows is inlined
@@ -65,9 +58,10 @@ template <uint HeadDim> struct SplashChunkScratch {
 // address.
 
 // The word of `raised` and the place in it of the bit of one of a part's M
-// rows; and every word set to `value`, by a thread each.
-template <ushort M> constexpr ushort splash_chunk_raised_word(ushort row) { return M > 32 ? row / 32 : 0; }
-template <ushort M> constexpr ushort splash_chunk_raised_place(ushort row) { return M > 32 ? row % 32 : row; }
+// rows, in the row's own type, which leaves a caller's arithmetic as it was;
+// and every word set to `value`, by a thread each.
+template <ushort M, class Row> constexpr Row splash_chunk_raised_word(Row row) { return M > 32 ? row / 32 : 0; }
+template <ushort M, class Row> constexpr Row splash_chunk_raised_place(Row row) { return M > 32 ? row % 32 : row; }
 template <ushort M, class Scratch>
 __attribute__((always_inline)) inline void splash_chunk_set_raised(threadgroup Scratch &scratch, uint value,
                                                                    ushort thread_index) {
@@ -393,8 +387,8 @@ inline void splash_attention_chunk_split(
   // its pages: a step one of whose weights passed the limit adds none, and runs
   // again with `raise`. A plain step takes whole pages, each held and seen by
   // every row, and raises nothing. With every step the general one a chunk took
-  // 1.4% longer on average on a 16-core M5 Pro and 0.9% on a 10-core M4 (1 to
-  // 2,048 rows of the 35B's shape), at most 4%.
+  // 1.4% longer on average on a 16-core M5 Pro (1 to 2,048 rows of the 35B's
+  // shape), at most 4%.
   const auto step = [&](uint first, bool raise, auto general) __attribute__((always_inline)) {
     constexpr bool General = decltype(general)::value;
     const uint page = first + simd_group;
@@ -505,7 +499,8 @@ inline void splash_attention_chunk_split(
 #pragma unroll
         for (ushort r = 0; r < OwnRows; ++r)
           if (added[r] * largest_scale[General ? r : 0] >= SplashChunkMostWeight)
-            atomic_fetch_or_explicit(&scratch.raised[0], 1u << (y + 8 * r), memory_order_relaxed);
+            atomic_fetch_or_explicit(&scratch.raised[splash_chunk_raised_word<M>(y + 8 * r)],
+                                     1u << splash_chunk_raised_place<M>(y + 8 * r), memory_order_relaxed);
     }
     splash_chunk_reduce_weights<M>(scratch, added, at, simd_group);
     threadgroup_barrier(mem_flags::mem_threadgroup);

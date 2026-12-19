@@ -64,6 +64,19 @@ HANDOFF(atomics_unfenced, PLAIN) {
   if (atomic_fetch_add_explicit(counter, 1u, memory_order_relaxed) == 63)
     output[tid] = atomic_load_explicit(values + 32 + tid, memory_order_relaxed);
 }
+// Atomics a fence orders on each side: the writer's before its count, the
+// last arrival's after it.
+HANDOFF(atomics_fenced, PLAIN) {
+  device atomic_float *values = reinterpret_cast<device atomic_float *>(partials);
+  atomic_store_explicit(values + group * 32 + tid, float(tid), memory_order_relaxed);
+  atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst,
+                      thread_scope_device);
+  if (atomic_fetch_add_explicit(counter, 1u, memory_order_relaxed) == 63) {
+    atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst,
+                        thread_scope_device);
+    output[tid] = atomic_load_explicit(values + 32 + tid, memory_order_relaxed);
+  }
+}
 
 // The pointer reaches the read through a lambda, in a function of its own.
 template <class At>
@@ -77,17 +90,17 @@ HANDOFF(captured, PLAIN) {
 
 // A matrix product of tensors over device memory, which reads the partials or
 // writes them.
-#define PRODUCT(Name, Left)                                                     \
-  kernel void Name(device float *partials [[buffer(0)]],                        \
-                   device bfloat *weights [[buffer(1)]],                        \
-                   device atomic_uint *counter [[buffer(2)]],                   \
-                   device float *output [[buffer(3)]],                          \
-                   uint group [[threadgroup_position_in_grid]],                 \
-                   uint tid [[thread_index_in_threadgroup]]) {                  \
-    constexpr auto shape = matmul2d_descriptor(                                 \
-        16, 8, 32, false, true, false, matmul2d_descriptor::mode::multiply);    \
-    matmul2d<shape, execution_simdgroup> product;                               \
-    auto left = tensor(Left, extents<int, 32, 16>(), array<int, 2>{1, 32});     \
+#define PRODUCT(Name, Left)                                                     \\
+  kernel void Name(device float *partials [[buffer(0)]],                        \\
+                   device bfloat *weights [[buffer(1)]],                        \\
+                   device atomic_uint *counter [[buffer(2)]],                   \\
+                   device float *output [[buffer(3)]],                          \\
+                   uint group [[threadgroup_position_in_grid]],                 \\
+                   uint tid [[thread_index_in_threadgroup]]) {                  \\
+    constexpr auto shape = matmul2d_descriptor(                                 \\
+        16, 8, 32, false, true, false, matmul2d_descriptor::mode::multiply);    \\
+    matmul2d<shape, execution_simdgroup> product;                               \\
+    auto left = tensor(Left, extents<int, 32, 16>(), array<int, 2>{1, 32});     \\
     auto right = tensor(weights, extents<int, 32, 8>(), array<int, 2>{1, 32});
 PRODUCT(multiplied, reinterpret_cast<device bfloat *>(partials))
   PUBLISH
@@ -183,7 +196,7 @@ class CheckKernelMemoryTests(unittest.TestCase):
 
     def test_kernels_that_hand_over_without_coherence_are_found(self):
         count, found = check_kernel_memory.check(self.air)
-        self.assertEqual(count, 16)
+        self.assertEqual(count, 17)
         self.assertEqual(
             sorted(found),
             [
@@ -248,7 +261,7 @@ class CheckKernelMemoryTests(unittest.TestCase):
             ("untold", "nothing, unknown", "a test"),
         )
         status, lines = self.run_main(own)
-        self.assertEqual((status, lines), (0, ["kernel memory: 16 kernels of 1 files"]))
+        self.assertEqual((status, lines), (0, ["kernel memory: 17 kernels of 1 files"]))
         # Each pattern with each memory, not an entry as a whole, has to be needed.
         status, lines = self.run_main((*own, ("gone_* own_*", "values", "a test")))
         self.assertEqual(status, 1)

@@ -42,12 +42,11 @@ void addIndexerProjections(metal::CommandGraph &graph, const ops::Linear &linear
     if (segments.size() != 1 || !segments.front().isFloat())
       throw std::invalid_argument("the QSA indexer projections are single float segments");
     return ops::FloatProjection{&segments.front(), std::move(output), weights.outputSize, 0,
-                                linear.ggufFloatTile(rows, weights.outputSize, segments.front().formatId)};
+                                linear.floatPlan(rows, segments.front())};
   };
   const std::array<ops::FloatProjection, 2> projections{projection(indexer.query, std::move(query)),
                                                         projection(indexer.key, std::move(key))};
-  ops::addGgufFloat(graph, std::move(input), projections, rows, ops::FloatOutput::Float32,
-                    linear.ggufFloatRowsFirst(rows, indexer.key.inputSize));
+  ops::addGgufFloat(graph, std::move(input), projections, rows, ops::FloatOutput::Float32);
 }
 
 // The QSA indexer's key projection alone when no row attends sparsely: skips
@@ -64,25 +63,15 @@ bool addIndexerKeyProjection(metal::CommandGraph &graph, const ops::Linear &line
   if (segments.size() != 1 || !segments.front().isFloat())
     throw std::invalid_argument("the QSA indexer projections are single float segments");
   const ops::QuantizedSegment &segment = segments.front();
-  const ops::FloatTile tile = linear.ggufFloatTile(rows, indexer.key.outputSize, segment.formatId);
-  const bool rowsFirst = linear.ggufFloatRowsFirst(rows, indexer.key.inputSize);
+  const ops::FloatPlan plan = linear.floatPlan(rows, segment);
   if (!segment.quantizedRows()) {
     ops::addGgufFloat(graph, std::move(input), segment, std::move(bf16Keys), rows, indexer.key.outputSize, 0,
-                      ops::FloatOutput::BFloat16, tile, rowsFirst);
+                      ops::FloatOutput::BFloat16, plan);
     return true;
   }
   ops::addGgufFloat(graph, std::move(input), segment, std::move(fp32Key), rows, indexer.key.outputSize, 0,
-                    ops::FloatOutput::Float32, tile, rowsFirst);
+                    ops::FloatOutput::Float32, plan);
   return false;
-}
-
-// A prompt chunk's rows as its layout holds them
-// (QwenTargetPrefillBuffers::laneRows): its sequences' `rows` rows, each at
-// most the longest's.
-ops::LayoutRows promptRows(std::span<const QwenTargetPrefillSequence> sequences, uint32_t rows) {
-  uint32_t longest = 0;
-  for (const QwenTargetPrefillSequence &sequence : sequences) longest = std::max(longest, sequence.rows);
-  return {static_cast<uint32_t>(sequences.size()), rows, longest};
 }
 
 // Where each attention layer's QSA index sits in the extents of `kv` that
@@ -132,7 +121,7 @@ QwenTargetScratchBytes Qwen4ExpTarget::allocatedScratchBytes() const noexcept { 
 
 std::vector<metal::MetalBuffer> Qwen4ExpTarget::scratchBuffers() const { return steps_.buffers(); }
 
-void Qwen4ExpTarget::writeScratchConstants() const { steps_.writeConstants(); }
+void Qwen4ExpTarget::writeScratchConstants() { steps_.writeConstants(); }
 
 std::vector<uint32_t> Qwen4ExpTarget::verifyTableRows(const ops::LaneRows &rows) const {
   return steps_.verifyPleRows(rows);
@@ -157,7 +146,7 @@ std::vector<metal::MetalBuffer> Qwen4ExpTarget::addPrefill(metal::CommandGraph &
       // A decode step's inputs are its lanes' (prepareVerifyLane,
       // addVerifyInput): the QSA blocks a lane's rows may complete from its
       // position.
-      step.scratch = steps_.verifyScratch(stepStorageRows(geometry_.stepRows()));
+      step.scratch = steps_.verifyScratch(geometry_.stepStorageRows());
       std::array<uint32_t, ExecutionLimits::maximumBatchWidth> positions{};
       std::vector<metal::MetalBuffer> indexTables;
       for (uint32_t lane = 0; lane < d->step.lanes; ++lane) {
@@ -272,17 +261,11 @@ void Qwen4ExpTarget::addPrefillLayer(PrefillStep &step, uint32_t index) const {
     // command the history after its row), a decode lane's each along its
     // path of the lane's tree, whose commit writes the history after the path
     // it accepts.
-    ops::LayoutRows layoutRows;
-    metal::MetalBuffer tree;
-    if (const QwenTargetDecodeBuffers *d = step.decode) {
-      layoutRows = {d->step.lanes, d->step.rows, d->step.laneCap};
-      tree = d->tree;
-    } else {
-      layoutRows = promptRows(step.sequences, rows);
-    }
+    const metal::MetalBuffer tree = step.decode ? step.decode->tree : metal::MetalBuffer{};
     ops::NgramEmbedding::addConvolution(step.graph, u16Rows(h.pleConvolution, 0, rows, ps.width()), step.auxiliary,
                                         ple.convolution, f32Rows(h.pleGated, 0, rows, ps.width()),
-                                        f32Rows(h.streams, 0, rows, ps.width()), ps, b.laneRows, layoutRows, tree);
+                                        f32Rows(h.streams, 0, rows, ps.width()), ps, b.laneRows, step.layoutRows(),
+                                        tree);
     for (const QwenTargetPrefillSequence &sequence : step.sequences)
       for (const QwenTargetStateCapture &capture : sequence.stateCaptures)
         addCaptureHistory(step.graph, h, sequence.rowBegin, sequence.auxiliaryIn, capture);
@@ -360,11 +343,9 @@ void Qwen4ExpTarget::addLoopProjection(PrefillStep &step, metal::MetalBuffer inp
     return projection.blocks().segments.front();
   };
   ops::addGgufFloat(step.graph, std::move(input), segment(down), step.scratch.low, step.rows, down.outputSize, 0,
-                    ops::FloatOutput::BFloat16, linear.ggufFloatTile(step.rows, down.outputSize, segment(down).formatId),
-                    linear.ggufFloatRowsFirst(step.rows, down.inputSize));
+                    ops::FloatOutput::BFloat16, linear.floatPlan(step.rows, segment(down)));
   ops::addGgufFloat(step.graph, step.scratch.low, segment(up), step.scratch.loopDelta, step.rows, up.outputSize, 0,
-                    ops::FloatOutput::Float32, linear.ggufFloatTile(step.rows, up.outputSize, segment(up).formatId),
-                    linear.ggufFloatRowsFirst(step.rows, up.inputSize));
+                    ops::FloatOutput::Float32, linear.floatPlan(step.rows, segment(up)));
 }
 
 const ops::BlockMoeWeights *Qwen4ExpTarget::moe(uint32_t index) const { return &applications_[index]->ffn; }
@@ -454,11 +435,11 @@ std::vector<ops::AttentionBlocks> Qwen4ExpTarget::addPrefillQsa(PrefillStep &ste
                                   rowsOf<float>(b.ropeCos, 0, step.rows, geometry_.rotaryPairs),
                                   rowsOf<float>(b.ropeSin, 0, step.rows, geometry_.rotaryPairs),
                                   rowsOf<uint16_t>(h.qsaQueries, 0, step.rows, queryWidth), allKeys, b.laneRows,
-                                  promptRows(step.sequences, step.rows));
+                                  step.layoutRows());
   } else if (!addIndexerKeyProjection(step.graph, linear, b.normalized, indexer, h.indexerKey, allKeys, step.rows,
                                       b.linearScratch)) {
     ops::BlockIndexer::addProjectKeys(step.graph, rowsOf<float>(h.indexerKey, 0, step.rows, keyWidth), allKeys,
-                                      b.laneRows, promptRows(step.sequences, step.rows));
+                                      b.laneRows, step.layoutRows());
   }
   std::vector<ops::AttentionBlocks> blocks(step.sequences.size());
   std::vector<ops::BlockListRows> sparseRows;

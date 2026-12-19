@@ -3187,6 +3187,36 @@ class UpstreamTest(unittest.TestCase):
         self.assertEqual(self.remove(checkout), 0)
         assembly.verify(app.link, full=True)
 
+    def test_a_models_root_under_folders_named_like_a_hub_cache_keeps_its_files(self):
+        # A standalone component's record of whose its pin is names a folder
+        # in a Hub snapshot and no models root (hub.known_models_roots): a
+        # path through a repository's folder, `snapshots` and a commit, in
+        # that order. A models root under folders only named like some of
+        # those is a models root as any other: a removal elsewhere keeps the
+        # files it links without a pin.
+        commit = "c" * 40
+        for case, folders in enumerate(
+            (
+                ("snapshots", commit),
+                ("models--owner--repo", commit),
+                ("models--owner--repo", "snapshots", "main"),
+                ("owner--repo", "snapshots", commit),
+                ("models--owner", "snapshots", commit),
+            )
+        ):
+            with self.subTest(folders=folders):
+                root = self.root / str(case)
+                cache = root / "hub"
+                fake_hub(self, cache)
+                named = selection(root.joinpath(*folders))
+                checkout = selection(root / "checkout")
+                self.prepare(named)
+                for ref in cache.glob("*/refs/splash/*/*"):
+                    hub.unpin(ref)
+                self.prepare(checkout)
+                self.assertEqual(self.remove(checkout), 0)
+                assembly.verify(named.link, full=True)
+
     def test_another_spelling_of_a_selection_pins_as_its_link_does(self):
         """A case-insensitive volume (APFS) finds a selection link by its
         model's ID in any case, and the models root by any case of its path:

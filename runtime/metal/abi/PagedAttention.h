@@ -24,14 +24,30 @@
 // per KV head runs in (kernels/common/paged_attention_tile.h
 // splash_attention_tile_part): the fewest that divide its eight rows and leave
 // each at most 64 fused rows, the 256-thread tile's. A group of up to eight
-// is one part, sixteen two, thirty-two four. Two 64-row parts of a group of
-// sixteen run long prefill and verify 20-40% faster than one 128-row tile of
-// 512 threads: both parts read the same pages, the second mostly from cache,
-// and the smaller threadgroups keep more of the GPU busy. More parts are
-// slower again at long histories.
+// is one part, and one of up to sixteen, the largest a dense tile is compiled
+// for (kernels/shared/paged_attention.metal), two: SPLASH_ATTENTION_DENSE_PARTS.
+// Two 64-row parts of a group of sixteen run long prefill and verify 20-40%
+// faster than one 128-row tile of 512 threads: both parts read the same pages,
+// the second mostly from cache, and the smaller threadgroups keep more of the
+// GPU busy. More parts are slower again at long histories.
 static_assert(SPLASH_ATTENTION_TILE_ROWS == 8, "a tile's parts divide its eight rows");
-#define SPLASH_ATTENTION_TILE_PARTS(group) \
-  ((group) <= 8u ? 1u : (group) <= 16u ? 2u : (group) <= 32u ? 4u : 8u)
+#define SPLASH_ATTENTION_TILE_PARTS(group) ((group) <= 8u ? 1u : 2u)
+
+// The geometries the dense split and reduce kernels are compiled for, a
+// decode step's and a prompt chunk's (kernels/shared/paged_attention.metal,
+// kernels/prefill/chunk_attention.metal), as X(suffix, KV heads, group, head
+// dimension, window, output): the suffix ends the names of its kernels; a
+// row reads only the `window` keys before it where that is nonzero
+// (ops::PagedAttention's compiled geometries hold the last two as one, of a
+// window); and its reduce multiplies each query head's rows by the head's
+// output gate, GATED, or adds the layer's learned sink of each query head,
+// SINKS, a reduce whose name then ends in _sinks.
+#define SPLASH_ATTENTION_DENSE_GEOMETRIES(X) \
+  X(, 4, 6, 256, 0, GATED)                   \
+  X(_kv2_g8, 2, 8, 256, 0, GATED)            \
+  X(_kv2_g16, 2, 16, 256, 0, GATED)          \
+  X(_kv4_g8_d128, 4, 8, 128, 0, SINKS)       \
+  X(_kv4_g8_d128_w512, 4, 8, 128, 512, SINKS)
 
 // A prompt chunk's attention over every page of its history
 // (kernels/common/chunk_attention_tile.h): a sequence's fused rows, a row of
@@ -291,12 +307,13 @@ static_assert(sizeof(SplashAttentionParams) ==
                   32 + 44 * SPLASH_MAXIMUM_BATCH_WIDTH + SPLASH_ATTENTION_DISPATCH_TILES,
               "Attention parameters are the same size on both sides");
 
-// A prompt chunk's dispatches (SPLASH_ATTENTION_CHUNK_PARTS): `attention` with
-// no tiles of its own. The split's grid is one-dimensional. A sequence has a
-// threadgroup of every KV head for each of its places, its parts times its
-// splits, from place first_tile on, where the sequence before it ends: the
-// first splits of its parts of a KV head, then of the next head's, then every
-// head's second splits, and so on (splash_attention_chunk_phase). So the grid
+// A prompt chunk's dispatches (SPLASH_ATTENTION_CHUNK_PARTS): `attention`,
+// whose `tiles` counts the dispatch's places, below, which no kernel reads.
+// The split's grid is one-dimensional. A sequence has a threadgroup of every
+// KV head for each of its places, its parts times its splits, from place
+// first_tile on, where the sequence before it ends: the first splits of its
+// parts of a KV head, then of the next head's, then every head's second
+// splits, and so on (splash_attention_chunk_phase). So the grid
 // holds no threadgroup that reads nothing: the GPU gives a dispatch's
 // threadgroups to its cores partly by their place, and empty ones among them
 // left cores idle (with a sequence's places rounded up to eight, 16 sequences

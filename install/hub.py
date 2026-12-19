@@ -210,12 +210,18 @@ def folder(repo_id: str) -> Path:
     return Path(constants.HF_HUB_CACHE) / folder_name(repo_id)
 
 
+def _repository_id(name: str) -> str:
+    """The ID of the model repository a Hub cache keeps in the folder named
+    name (folder_name)."""
+    return name.removeprefix("models--").replace("--", "/")
+
+
 def cached_repositories() -> list[str]:
     """The IDs of the model repositories the Hub cache holds."""
     from huggingface_hub import constants
 
     return sorted(
-        path.name.removeprefix("models--").replace("--", "/")
+        _repository_id(path.name)
         for path in Path(constants.HF_HUB_CACHE).glob("models--*")
     )
 
@@ -255,6 +261,22 @@ def snapshot_of(path) -> Path | None:
         if parent.parent.name == "snapshots":
             return parent
     return None
+
+
+def _in_snapshot(path: Path) -> bool:
+    """Whether path is a snapshot folder of a Hub cache or lies in one, told
+    from its own parts, wherever that cache is and whether or not it is
+    there: a model repository's folder (folder_name), `snapshots` and a
+    commit, in that order, as snapshot builds one (snapshot_commit). A path
+    through folders that are only named like some of these lies in none."""
+    for candidate in (path, *path.parents):
+        repo_id = _repository_id(candidate.parent.parent.name)
+        try:
+            snapshot_commit(candidate, models.validate_repo_id(repo_id))
+        except models.ModelError:
+            continue
+        return True
+    return False
 
 
 def pin_owner(installation: Path) -> str:
@@ -414,10 +436,14 @@ def known_models_roots() -> list[Path] | None:
     of the Hub cache, as far as it can tell: the app's, beside PIN_OWNERS,
     whose installations an earlier release made may have left no record,
     and the models root of each link recorded there (record_owner), two
-    folders above it. A root gone from the volume its record names is left
-    out; None where one cannot be told apart from a root still there, as
-    one whose volume is not mounted at its place or that cannot be looked
-    at, whose installations may link any file."""
+    folders above it. A standalone component's record names no models root
+    and is left out, wherever its volume is: its link is its own folder in a
+    Hub snapshot (components.fetch, _in_snapshot), whose files its pin
+    keeps. A root gone from the volume its record names is left out; None
+    where one cannot be told apart from a root still there, as one whose
+    volume is not mounted at its place or that cannot be looked at, whose
+    installations may link any file."""
+    # Derived from PIN_OWNERS so a test that moves those reads no real models root.
     roots, gone = {PIN_OWNERS.parent / "models"}, set()
     try:
         records = list(PIN_OWNERS.iterdir())
@@ -428,10 +454,16 @@ def known_models_roots() -> list[Path] | None:
     for path in records:
         try:
             record = models.read_json(path)
-            root, volume = Path(record["link"]).parent.parent, record["volume"]
+            link, volume = Path(record["link"]), record["volume"]
         except (models.ModelError, KeyError, TypeError, ValueError):
             continue  # a record being written, or none: it names no root
-        if not isinstance(volume, str) or root in roots or (root, volume) in gone:
+        root = link.parent.parent
+        if (
+            not isinstance(volume, str)
+            or _in_snapshot(link)
+            or root in roots
+            or (root, volume) in gone
+        ):
             continue
         try:
             root.lstat()

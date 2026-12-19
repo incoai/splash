@@ -750,7 +750,7 @@ extension LaunchOption {
                                                                      parse: { Double($0).flatMap { $0 >= 0 ? String($0) : nil } }))),
         LaunchOption(
             flag: "--decode-gap", title: "Prompt step time",
-            help: "How long each step of a new prompt takes while other answers generate, and the longest each generation step between them may take. Their output pauses for about one of each, longer where a prompt step’s fixed overhead would take more than an eighth of it. Lower keeps output smoother, slows long prompts and generates fewer tokens a step beside them.",
+            help: "How long each step of a new prompt takes while other answers generate, and the longest each generation step between them may take. Their output pauses for about one of each, longer on a slow model or deep in a long conversation, where the smallest prompt step takes more: 512 tokens, or the Neural Engine’s smallest step where that is larger. Lower keeps output smoother, slows long prompts and generates fewer tokens a step beside them.",
             section: .requests,
             kind: .choice(standard: "\(DecodeGap.standard) ms", choices: [], custom: Value(prompt: "250", message: "Milliseconds, 1 to \(DecodeGap.most.formatted()).",
                                                                         parse: whole(upTo: DecodeGap.most), title: { "\($0) ms" }))),

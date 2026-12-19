@@ -370,13 +370,13 @@ std::vector<uint32_t> check(metal::MetalBackend &backend, const Block &block, ui
   const StepKind step = verified || rows <= kMaximumDecodeTileRows ? StepKind::Decode : StepKind::Prefill;
   MoeConfig config =
       selectMoe(calibration, Int8Activations::On, step, block.shape, block.weights.router.formatId, rows);
-  require(config.trellisStaged == !calibration.projection.matrixSplits,
+  require(config.trellisStaged == (calibration.matmulLanes == MatmulLanes::Pairs),
           "a trellis block stages its weights where the device has no matrix tile");
   if (staged) config.trellisStaged = true;
   if (staged) config.trellisWide = false;
   if (expertTile) config.expertTile = *expertTile, config.trellisWide = wide;
   const MoePlan plan = MoE::plan(block.shape, rows, config);
-  require(plan.tileRows() >= 16 && !config.narrowRows && !config.int8Passes && !config.chainedPasses,
+  require(plan.tileRows() >= 16 && !plan.narrow() && !config.int8Passes && !config.chainedPasses,
           "a trellis block's plan gathers onto 16-row tiles at least");
   MoeBuffers b = buffersFor(backend, plan, verified ? rows / 16 : 0);
   const std::string label =
@@ -587,11 +587,6 @@ void checkRefusals(metal::MetalBackend &backend) {
   BlockMoeWeights small = block.weights;
   small.down.shared.rotIn = 256;
   refuses(small, "one rotation block a pass", "routed and shared downs of other rotation blocks");
-  MoeConfig staged = plan.configuration();
-  staged.trellisStaged = true;
-  staged.expertTile = MoeExpertTile::M64;
-  test::rejects([&] { static_cast<void>(MoE::plan(block.shape, 2048, staged)); }, "64-row ones in registers alone",
-                "planned staged trellis tiles of 64 rows");
 }
 } // namespace
 
@@ -603,12 +598,12 @@ int main(int argc, char **argv) {
     checkRefusals(backend);
     const uint64_t loaded = checkLoad(backend);
     // Top 2 of 8 (the 35B's ratio, top 8 of 256, at a test's weights) on the plans the device selects, and where those
-    // decode the weights in registers prompt chunks on 32- and 64-row tiles whatever its calibration picks: tiles of one
-    // to four 16-row fragments.
+    // decode the weights in registers prompt chunks on 32-row tiles whatever its calibration picks: tiles of one and
+    // two 16-row fragments.
     const Block small = makeBlock(backend, 1024, 8, 2, TrellisT3, TrellisT4, 7);
     const Block wide = makeBlock(backend, 2048, 16, 4, TrellisT3p5, TrellisT3, 11);
     const Block coarse = makeBlock(backend, 1024, 8, 2, TrellisT2, TrellisT2p5, 3);
-    uint32_t fragments[5] = {};
+    uint32_t fragments[3] = {};
     for (const auto &[block, rows, verified] :
          {std::tuple{&small, 1u, false}, std::tuple{&small, 2u, false}, std::tuple{&small, 3u, false},
           std::tuple{&small, 9u, false}, std::tuple{&small, 16u, true}, std::tuple{&small, 33u, false},
@@ -616,11 +611,11 @@ int main(int argc, char **argv) {
           std::tuple{&small, 256u, false}, std::tuple{&small, 420u, false}, std::tuple{&wide, 1u, false}, std::tuple{&wide, 7u, false},
           std::tuple{&wide, 48u, true}, std::tuple{&wide, 200u, false}})
       for (const uint32_t rows : check(backend, *block, rows, verified)) ++fragments[(rows + 15) / 16];
-    if (KernelCalibration::of(backend.capabilities()).projection.matrixSplits) {
-      for (const auto &[rows, tile] : {std::pair{129u, MoeExpertTile::M32}, std::pair{420u, MoeExpertTile::M64}})
-        for (const uint32_t live : check(backend, small, rows, false, false, tile)) ++fragments[(live + 15) / 16];
-      require(fragments[1] && fragments[2] && fragments[3] && fragments[4],
-              "the steps ran tiles of one to four fragments");
+    if (KernelCalibration::of(backend.capabilities()).matmulLanes == MatmulLanes::Quads) {
+      for (const uint32_t rows : {129u, 420u})
+        for (const uint32_t live : check(backend, small, rows, false, false, MoeExpertTile::M32))
+          ++fragments[(live + 15) / 16];
+      require(fragments[1] && fragments[2], "the steps ran tiles of one and two fragments");
       // 32-row tiles on strips of 32 columns in every code, whatever the calibration picks.
       for (const auto &[block, rows] : {std::pair{&small, 33u}, std::pair{&small, 129u}, std::pair{&small, 420u},
                                         std::pair{&wide, 48u}, std::pair{&wide, 200u}, std::pair{&coarse, 100u}})
@@ -638,8 +633,8 @@ int main(int argc, char **argv) {
         ++staged[live <= GGUF_COLUMN_ROWS ? 0 : (live + 7) / 8];
     require(std::ranges::all_of(staged, [](uint32_t tiles) { return tiles != 0; }),
             "the staged steps ran tiles on column sums and of each 8 rows up to 32");
-    std::cout << "trellis-moe: " << loaded << " loaded words, " << fragments[1] << "/" << fragments[2] << "/"
-              << fragments[3] << "/" << fragments[4] << " tiles of 1-4 fragments on the device's plans, " << staged[0]
+    std::cout << "trellis-moe: " << loaded << " loaded words, " << fragments[1] << "/" << fragments[2]
+              << " tiles of 1-2 fragments on the device's plans, " << staged[0]
               << "/" << staged[1] << "/" << staged[2] << "/" << staged[3] << "/" << staged[4]
               << " staged ones on column sums and of 8, 16, 24 and 32 rows PASS, the largest error "
               << std::setprecision(2) << std::max({small.worst, wide.worst, coarse.worst, fine.worst})

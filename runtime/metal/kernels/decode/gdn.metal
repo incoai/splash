@@ -78,16 +78,19 @@ inline void gdn_fold_phase(device const uchar *state, device uchar *fold,
   }
 }
 
-// Each entry of eight simdgroups (gdn_sg16.metal: of sixteen).
+// Each entry of kDecodeSimdgroups simdgroups (gdn_sg16.metal: of sixteen).
 #define GDN_DECODE_ENTRY(Name, KeyHeads, ValueHeads, HeadDim, ConvDim, PackedWidth, W) \
-  GDN_DECODE_STATES(GDN_DECODE_KERNEL, Name, KeyHeads, ValueHeads, HeadDim, ConvDim, PackedWidth, 8, W)
+  GDN_DECODE_STATES(GDN_DECODE_KERNEL, Name, KeyHeads, ValueHeads, HeadDim, ConvDim, PackedWidth, kDecodeSimdgroups, W)
 #define GDN_DECODE_TABLE_ENTRY(Name, KeyHeads, ValueHeads, HeadDim, ConvDim, PackedWidth, Layout, W) \
-  GDN_DECODE_STATES(GDN_DECODE_TABLE_KERNEL, Name, KeyHeads, ValueHeads, HeadDim, ConvDim, PackedWidth, 8, Layout, W)
+  GDN_DECODE_STATES(GDN_DECODE_TABLE_KERNEL, Name, KeyHeads, ValueHeads, HeadDim, ConvDim, PackedWidth, \
+                    kDecodeSimdgroups, Layout, W)
 GDN_DECODE_SHAPES(GDN_DECODE_ENTRY, GDN_DECODE_TABLE_ENTRY)
 
 // The fold of a step's rows alone (GDN::addFold), over an fp32 state and, as
-// Name_bf16_state, a bf16 one. It reads no packed rows, so shapes of one head
-// layout share it.
+// Name_bf16_state, a bf16 one, for each head layout (SPLASH_GDN_HEAD_LAYOUTS):
+// it reads no packed rows, so shapes of one layout share it. The
+// verify_gdn_fold_exact... kernels fold into a cached state in the running
+// format (--cached-states exact).
 #define GDN_FOLD_KERNEL(Name, KeyHeads, ValueHeads, HeadDim, ConvDim, State, Exact) \
   kernel void Name(device const uchar *state [[buffer(0)]], device uchar *fold [[buffer(1)]], \
       device uchar *tape [[buffer(2)]], device const uint *retained_rows [[buffer(3)]], \
@@ -96,17 +99,18 @@ GDN_DECODE_SHAPES(GDN_DECODE_ENTRY, GDN_DECODE_TABLE_ENTRY)
     gdn_fold_phase<KeyHeads, ValueHeads, HeadDim, ConvDim, State, Exact>( \
         state, fold, tape, retained_rows, params, group, lane, simd_group, pending); \
   }
-#define GDN_FOLD_ENTRY(Name, KeyHeads, ValueHeads, HeadDim, ConvDim, Exact) \
-  GDN_FOLD_KERNEL(Name, KeyHeads, ValueHeads, HeadDim, ConvDim, float, Exact) \
-  GDN_FOLD_KERNEL(Name##_bf16_state, KeyHeads, ValueHeads, HeadDim, ConvDim, bfloat, Exact)
+#define GDN_FOLD_ENTRY(Name, KeyHeads, ValueHeads, Exact) \
+  GDN_FOLD_KERNEL(Name, KeyHeads, ValueHeads, 128, (2 * KeyHeads + ValueHeads) * 128, float, Exact) \
+  GDN_FOLD_KERNEL(Name##_bf16_state, KeyHeads, ValueHeads, 128, (2 * KeyHeads + ValueHeads) * 128, bfloat, Exact)
+#define GDN_FOLD_LAYOUT(Suffix, KeyHeads, ValueHeads) \
+  GDN_FOLD_ENTRY(verify_gdn_fold##Suffix, KeyHeads, ValueHeads, false)
+#define GDN_FOLD_EXACT_LAYOUT(Suffix, KeyHeads, ValueHeads) \
+  GDN_FOLD_ENTRY(verify_gdn_fold_exact##Suffix, KeyHeads, ValueHeads, true)
 
-GDN_FOLD_ENTRY(verify_gdn_fold, 16, 48, 128, 10240, false)
-GDN_FOLD_ENTRY(verify_gdn_fold_vh32, 16, 32, 128, 8192, false)
-GDN_FOLD_ENTRY(verify_gdn_fold_vh64, 16, 64, 128, 12288, false)
-// A cached state in the running format (--cached-states exact).
-GDN_FOLD_ENTRY(verify_gdn_fold_exact, 16, 48, 128, 10240, true)
-GDN_FOLD_ENTRY(verify_gdn_fold_exact_vh32, 16, 32, 128, 8192, true)
-GDN_FOLD_ENTRY(verify_gdn_fold_exact_vh64, 16, 64, 128, 12288, true)
+SPLASH_GDN_HEAD_LAYOUTS(GDN_FOLD_LAYOUT)
+SPLASH_GDN_HEAD_LAYOUTS(GDN_FOLD_EXACT_LAYOUT)
+#undef GDN_FOLD_EXACT_LAYOUT
+#undef GDN_FOLD_LAYOUT
 #undef GDN_FOLD_ENTRY
 #undef GDN_FOLD_KERNEL
 #undef GDN_DECODE_ENTRY

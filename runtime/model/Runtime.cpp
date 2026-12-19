@@ -287,7 +287,7 @@ QwenTargetPrefillBuffers targetBuffers(const TargetArena &target, uint32_t chunk
   buffers.hidden = {t(TargetTensor::Hidden0), t(TargetTensor::Hidden1)};
   buffers.normalized = t(TargetTensor::Normalized);
   buffers.gdnPacked = t(TargetTensor::GdnPacked);
-  buffers.gdnKeys = t(TargetTensor::GdnKeys);
+  buffers.gdnKeyRows = t(TargetTensor::GdnKeyRows);
   buffers.gdnValues = t(TargetTensor::GdnValues);
   buffers.gdnDecay = t(TargetTensor::GdnDecay);
   buffers.gdnBeta = t(TargetTensor::GdnBeta);
@@ -549,8 +549,6 @@ struct Runtime::Impl {
   const LoadedModel &model;
   const RuntimeGeometry geometry;
   const ops::ExecutionPlans &operators;
-  // The target layout's relative attention variants (none: paged attention).
-  std::vector<ops::RelativeAttentionVariant> relativeAttention;
   kv::PageStorage &kvPages;
   QwenStateStorage &states;
   std::unique_ptr<PrefillArena> prefillArena;
@@ -635,8 +633,8 @@ struct Runtime::Impl {
   bool warmedUp = false, measuredSteps = false;
   // The fewest rows of each class of a decode step's kernels, up to the most
   // rows a step runs in one pass (ops::ExecutionPlans::decodeRowClasses),
-  // each of the runtime's lane counts', stepClasses[lanes - 1].
-  std::vector<std::vector<uint32_t>> stepClasses;
+  // which no lane count changes.
+  std::vector<uint32_t> stepClasses;
   // The widths the start warms and whose decode steps it measures
   // (ExecutionLimits::measuredLanes); it prepares the others
   // (Runtime::prepareDecodeBatch).
@@ -904,34 +902,30 @@ struct Runtime::Impl {
                                    .hyperNorms = layout.hyperConnected(),
                                    .decodeInt8 = decodeInt8};
     }, geometry.layout);
-    stepClasses.assign(geometry.target.lanes, operators.decodeRowClasses(mostStepRows, moe, rowKernels));
+    stepClasses = operators.decodeRowClasses(mostStepRows, moe, rowKernels);
     // A target of oQh projections prices its steps by theirs, whose rows grow
     // by more than its others', while the start creates every class's kernels.
     const bool trellis = std::ranges::any_of(geometry.target.decodeProjections, &ops::ProjectionShape::trellis);
     ops::DecodeRowKernels pricedKernels = rowKernels;
     pricedKernels.trellis = trellis;
-    const std::vector<std::vector<uint32_t>> pricedClasses(
-        geometry.target.lanes, operators.decodeRowClasses(mostStepRows, moe, pricedKernels));
+    const std::vector<uint32_t> pricedClasses = operators.decodeRowClasses(mostStepRows, moe, pricedKernels);
     measuredLanes = ExecutionLimits::measuredLanes(geometry.target.lanes);
-    relativeAttention = std::visit(
-        [](const auto &layout) {
-          const auto variants = layout.relativeAttention();
-          return std::vector<ops::RelativeAttentionVariant>(variants.begin(), variants.end());
-        },
-        geometry.layout);
     prefillClasses = operators.prefillRowClasses(moe, geometry.target.hyperConnected());
     if (value.verifyRows == VerifyRows::Auto) {
       verifyBudget.emplace();
       if (model.expertStore()) {
-        costLine.emplace(pricedClasses);
+        costLine.emplace(geometry.target.lanes, pricedClasses);
       } else {
-        stepCosts.emplace(pricedClasses, mostStepRows, geometry.target.ffnKind == QwenFfnKind::SparseMoe,
-                          operators.betweenRowClasses(trellis));
-        // Each measured width's measurement fits the startup runway from its
-        // page 5 (Runtime::measureDecodeSteps, ExecutionLimits::runwayPages).
-        stepCosts->requireRunway(5, ExecutionLimits::runwayPages(value.kvPages.extentPages(), geometry.target.lanes,
-                                                                 value.kvPages.layout().blockPages()) /
-                                        value.kvPages.layout().blockPages());
+        stepCosts.emplace(geometry.target.lanes, pricedClasses, mostStepRows,
+                          geometry.target.ffnKind == QwenFfnKind::SparseMoe, operators.betweenRowClasses(trellis));
+        // Each measured width's measurement and level check fit the startup
+        // runway's blocks from the decode warmup block
+        // (Runtime::measureDecodeSteps, warmupDecodeBatch,
+        // ExecutionLimits::runwayPages).
+        stepCosts->requireRunway(ExecutionLimits::decodeWarmupBlock,
+                                 ExecutionLimits::runwayPages(value.kvPages.extentPages(), geometry.target.lanes,
+                                                              value.kvPages.layout().blockPages()) /
+                                     value.kvPages.layout().blockPages());
         for (const uint32_t lanes : measuredLanes) {
           const std::optional<std::string> line = value.recallStepCosts ? value.recallStepCosts(lanes) : std::nullopt;
           if (!line)
@@ -2340,7 +2334,7 @@ struct Runtime::Impl {
     const uint32_t most = std::min(mostStepRows, lanes * kDecodeRows);
     std::vector<ops::StepRows> steps;
     for (uint32_t rows = lanes; rows <= most; ++rows)
-      if (rows == most || rows == lanes * kDraftRows || std::ranges::binary_search(stepClasses[lanes - 1], rows + 1))
+      if (rows == most || rows == lanes * kDraftRows || std::ranges::binary_search(stepClasses, rows + 1))
         for (const uint32_t cap : {kDraftRows, kDecodeRows})
           if (rows <= lanes * cap)
             steps.push_back({lanes, rows, cap});
@@ -2351,9 +2345,8 @@ struct Runtime::Impl {
   // draft's part and the target's, at each of preparedSteps(lanes) after
   // `items`' history, ready to decode, without running one: the steps a
   // warmup's one cycle does not run, whose kernels a step's rows and lane cap
-  // pick (a 16-row cap's relative attention after a short history was created
-  // while serving after a start of --verify-rows all, 189 ms on a 24 GB M6).
-  // The lanes' inputs are written for them; the next decode writes its own.
+  // pick, which would else be created while serving. The lanes' inputs are
+  // written for them; the next decode writes its own.
   void prepareDecodeSteps(std::span<Request *const> entries, std::span<const ModelBatchItem> items) {
     // It writes the lanes' inputs, which a tail may read.
     dropDraftAhead();
@@ -2836,12 +2829,12 @@ struct Runtime::Impl {
 
   // The draft step's buffers of `lanes` lanes: the decode arena's batch slices
   // of that many, of the draft's row tensors those of its storage
-  // (draftStepLanes), and the lanes' rings.
+  // (draftStepLanes, decodeTensorArenaLanes), and the lanes' rings.
   DFlashDecodeBuffers draftDecodeBuffers(std::span<Request *const> entries) const {
     const auto lanes = static_cast<uint32_t>(entries.size());
     const uint32_t storage = draftStepLanes(geometry, operators, lanes);
     auto d = [&](DecodeTensor tensor) {
-      return decodeArena->batchSlice(tensor, draftRowTensor(tensor) ? storage : lanes);
+      return decodeArena->batchSlice(tensor, decodeTensorArenaLanes(tensor, lanes, storage));
     };
     DFlashDecodeBuffers buffers;
     buffers.linearScratch = decodeArena->linearScratch();
@@ -4861,6 +4854,22 @@ void Runtime::end(uint64_t requestId) {
 
 namespace {
 
+// The warmups whose lanes take request ids, each a range of its own: the
+// most lanes' ids, a lane's each, from the top of the id space down, past
+// those the server gives (it numbers its requests from 1). No range overlaps
+// another, so that no warmup's lane takes another warmup's id, whichever
+// lanes outlive the warmup that began them.
+enum class WarmupRequests : uint64_t { Prefill = 1, DecodeBatch, DecodeSteps, DecodePreparation, StateRestore };
+constexpr uint64_t kWarmupRange = ExecutionLimits::maximumBatchWidth;
+
+// The request id of a warmup's lane `lane`.
+constexpr uint64_t warmupId(WarmupRequests requests, uint32_t lane = 0) noexcept {
+  return std::numeric_limits<uint64_t>::max() - static_cast<uint64_t>(requests) * kWarmupRange + lane;
+}
+static_assert(warmupId(WarmupRequests::Prefill, kWarmupRange - 1) < std::numeric_limits<uint64_t>::max() &&
+                  warmupId(WarmupRequests::DecodeBatch, kWarmupRange - 1) < warmupId(WarmupRequests::Prefill),
+              "each warmup's range lies below the one before it");
+
 // A warmup step whose lane failed (a row or logit that is not finite) fails
 // the warmup there, with the lane's reason.
 void requireLanesSucceeded(std::span<const ModelStepResult> results) {
@@ -4882,6 +4891,16 @@ struct WarmupPages final {
       windows[table].push_back(block * blockPages + 1 + table);
   }
 };
+
+// The pages of a decode warmup's or a step measurement's lane `lane`, its
+// `laneBlocks` blocks after the lanes' before it from the decode warmup block
+// (ExecutionLimits::decodeWarmupBlock).
+WarmupPages decodeLanePages(uint32_t lane, uint32_t laneBlocks, uint32_t blockPages) {
+  WarmupPages pages;
+  for (uint32_t block = 0; block < laneBlocks; ++block)
+    pages.add(ExecutionLimits::decodeWarmupBlock + lane * laneBlocks + block, blockPages);
+  return pages;
+}
 
 // Warmup runs on the startup runway the engine's KV pool allocated for a
 // runtime of `lanes` lanes (ExecutionLimits::runwayPages), whose pages its
@@ -4931,10 +4950,12 @@ void Runtime::prepareWarmupDecode(uint64_t requestId, uint32_t anchor) {
   entry.lookup.append({&anchor, 1});
 }
 
-void Runtime::beginWarmupLanes(ModelRequest request, std::span<ModelBatchItem> prompts) {
-  const auto width = static_cast<uint32_t>(prompts.size());
+void Runtime::beginWarmupLanes(ModelRequest request, std::span<const ModelBatchItem> items) {
+  const auto width = static_cast<uint32_t>(items.size());
+  // The prompts, and the items that read them, live as long as each other.
   std::vector<uint32_t> tokens(width);
   std::iota(tokens.begin(), tokens.end(), 0U);
+  std::vector<ModelBatchItem> prompts(items.begin(), items.end());
   BatchPlan plan{.kind = WorkKind::Prefill, .decodeStage = DecodeStage::Regular};
   for (uint32_t lane = 0; lane < width; ++lane) {
     request.id = prompts[lane].requestId;
@@ -4949,19 +4970,27 @@ void Runtime::beginWarmupLanes(ModelRequest request, std::span<ModelBatchItem> p
 
 std::vector<uint32_t> Runtime::prefillRowClasses() const { return impl_->prefillClasses; }
 std::string Runtime::activationsDescription(uint32_t contextTokens) const {
-  // Each attention layer's variant, where they attend through paged attention.
+  // The target layout's relative attention variants, where it has them, else
+  // each attention layer's variant of paged attention.
+  const std::vector<ops::RelativeAttentionVariant> relative = std::visit(
+      [](const auto &layout) {
+        const auto variants = layout.relativeAttention();
+        return std::vector<ops::RelativeAttentionVariant>(variants.begin(), variants.end());
+      },
+      impl_->geometry.layout);
   std::vector<ops::AttentionVariant> paged;
   const QwenTargetGeometry &target = impl_->geometry.target;
-  for (uint32_t layer = 0; impl_->relativeAttention.empty() && layer < target.kvLayout.attentionLayers; ++layer)
+  for (uint32_t layer = 0; relative.empty() && layer < target.kvLayout.attentionLayers; ++layer)
     if (std::find(paged.begin(), paged.end(), target.attentionVariant(layer)) == paged.end())
       paged.push_back(target.attentionVariant(layer));
-  return impl_->operators.activationsDescription(target.kvLayout, target.attentionQueryHeads, contextTokens, paged, impl_->relativeAttention);
+  return impl_->operators.activationsDescription(target.kvLayout, target.attentionQueryHeads, contextTokens, paged,
+                                                 relative);
 }
 
 WarmupStepResult Runtime::warmupPrefill(uint32_t rows) {
   if (!rows || rows > kPrefillRows)
     throw std::invalid_argument("invalid prefill warmup row count");
-  constexpr uint64_t id = std::numeric_limits<uint64_t>::max() - 100;
+  constexpr uint64_t id = warmupId(WarmupRequests::Prefill);
   double wallSeconds = 0.0;
   std::vector<WarmupLaneResult> lanes;
   std::vector<uint32_t> warmupPrompt(rows, 0);
@@ -5041,14 +5070,14 @@ WarmupStepResult Runtime::warmupPrefill(uint32_t rows) {
 // pages, and a cycle slowed by other work on the GPU (an app's rendering),
 // move no point.
 void Runtime::measureDecodeSteps(uint32_t width) {
-  constexpr uint64_t firstId = std::numeric_limits<uint64_t>::max() - 120;
+  constexpr uint64_t firstId = warmupId(WarmupRequests::DecodeSteps);
   const std::vector<ops::StepRows> steps = impl_->stepCosts->steps(width);
   const auto answer = static_cast<uint32_t>(steps.size()) * ExecutionLimits::targetVerifyRows;
-  const uint32_t lanePages = StepCosts::lanePages(steps);
+  const uint32_t laneBlocks = StepCosts::laneBlocks(steps);
   const std::optional<Impl::ForcedStep> forced = impl_->forcedStep;
   std::vector<WarmupPages> pages(width);
   for (uint32_t lane = 0; lane < width; ++lane) {
-    for (uint32_t page = 0; page < lanePages; ++page) pages[lane].add(5 + lane * lanePages + page, impl_->kvPages.layout().blockPages());
+    pages[lane] = decodeLanePages(lane, laneBlocks, impl_->kvPages.layout().blockPages());
     requireRunwayPages(impl_->kvPages, pages[lane], impl_->geometry.target.lanes);
   }
   std::vector<std::vector<double>> replays(StepCosts::kReplays, std::vector<double>(steps.size()));
@@ -5093,7 +5122,7 @@ void Runtime::measureDecodeSteps(uint32_t width) {
 WarmupStepResult Runtime::warmupDecodeBatch(uint32_t width) {
   if (!std::ranges::binary_search(impl_->measuredLanes, width))
     throw std::invalid_argument("invalid decode warmup width");
-  constexpr uint64_t firstId = std::numeric_limits<uint64_t>::max() - 110;
+  constexpr uint64_t firstId = warmupId(WarmupRequests::DecodeBatch);
   // Plan order is deliberately unrelated to state-lane order: DecodeArena
   // lanes follow the BatchPlan, while recurrent and KV state stay addressed
   // by each request's state lane, so plan lane k runs on state lane
@@ -5106,13 +5135,14 @@ WarmupStepResult Runtime::warmupDecodeBatch(uint32_t width) {
   // tables stale, measures every width it warms and replaces the kept set,
   // remembered tables included (below). Its first decode warmup checks the
   // level of the tables it recalled: kReplays steps of its lane count's
-  // largest after the warmup's own cycle, in its lanes (StepCosts::kStale),
-  // which ignore the stop tokens as the measurement's lanes do, so that no
-  // replay follows a lane's end.
+  // largest after the warmup's own cycle (StepCosts::levelSteps), in its
+  // lanes (StepCosts::kStale), which ignore the stop tokens as the
+  // measurement's lanes do, so that no replay follows a lane's end.
   const bool first = !std::exchange(impl_->warmedUp, true);
   const bool checking = first && impl_->stepCosts && impl_->stepCosts->measured(width);
-  const uint32_t lanePages =
-      checking ? StepCosts::lanePages(std::vector(StepCosts::kReplays, impl_->stepCosts->steps(width).back())) : 1;
+  const std::vector<ops::StepRows> checkSteps =
+      checking ? impl_->stepCosts->levelSteps(width) : std::vector<ops::StepRows>{};
+  const uint32_t laneBlocks = checking ? StepCosts::laneBlocks(checkSteps) : 1;
   double wallSeconds = 0.0;
   std::vector<WarmupLaneResult> lanes;
   std::vector<WarmupPages> pages(width);
@@ -5120,7 +5150,7 @@ WarmupStepResult Runtime::warmupDecodeBatch(uint32_t width) {
   try {
     std::vector<ModelBatchItem> prompts;
     for (uint32_t lane = 0; lane < width; ++lane) {
-      for (uint32_t page = 0; page < lanePages; ++page) pages[lane].add(5 + lane * lanePages + page, impl_->kvPages.layout().blockPages());
+      pages[lane] = decodeLanePages(lane, laneBlocks, impl_->kvPages.layout().blockPages());
       requireRunwayPages(impl_->kvPages, pages[lane], impl_->geometry.target.lanes);
       prompts.push_back(warmupItem(firstId + lane, 0, 1, pages[lane]));
     }
@@ -5196,10 +5226,10 @@ WarmupStepResult Runtime::warmupDecodeBatch(uint32_t width) {
       impl_->prepareDecodeSteps(entries, after);
     }
     if (checking) {
-      const ops::StepRows step = impl_->stepCosts->steps(width).back();
+      const ops::StepRows step = checkSteps.front();
       impl_->forcedStep = Impl::ForcedStep{step.rows, step.laneCap};
       std::vector<double> replays;
-      for (uint32_t replay = 0; replay < StepCosts::kReplays; ++replay) {
+      for (size_t replay = 0; replay < checkSteps.size(); ++replay) {
         for (uint32_t lane = 0; lane < width; ++lane) items[lane] = warmupItem(firstId + lane, positions[lane], 0, pages[lane]);
         const auto started = AwakeClock::now();
         const std::vector<ModelStepResult> checked = decode(plan, items);
@@ -5257,14 +5287,14 @@ WarmupStepResult Runtime::warmupDecodeBatch(uint32_t width) {
           wallSeconds, std::move(lanes)};
 }
 
-// One cold request of a token on the last state lane, at the runway's page 5
-// as a decode warmup's first lane, whose buffers every lane of `width` binds
-// (Impl::prepareDecodeWidth): a lane's memory, whatever the width, and no
-// step run.
+// One cold request of a token on the last state lane, on the pages of a
+// decode warmup's first lane (decodeLanePages), whose buffers every lane of
+// `width` binds (Impl::prepareDecodeWidth): a lane's memory, whatever the
+// width, and no step run.
 WarmupStepResult Runtime::prepareDecodeBatch(uint32_t width) {
   if (!width || width > impl_->geometry.target.lanes)
     throw std::invalid_argument("invalid decode preparation width");
-  constexpr uint64_t id = std::numeric_limits<uint64_t>::max() - 131;
+  constexpr uint64_t id = warmupId(WarmupRequests::DecodePreparation);
   const auto started = AwakeClock::now();
   const std::vector<uint32_t> prompt{0};
   ModelRequest request;
@@ -5273,8 +5303,7 @@ WarmupStepResult Runtime::prepareDecodeBatch(uint32_t width) {
   request.maxNewTokens = 16;
   beginColdRequest(request, impl_->geometry.target.lanes - 1);
   try {
-    WarmupPages pages;
-    pages.add(5, impl_->kvPages.layout().blockPages());
+    const WarmupPages pages = decodeLanePages(0, 1, impl_->kvPages.layout().blockPages());
     requireRunwayPages(impl_->kvPages, pages, impl_->geometry.target.lanes);
     BatchPlan prefillPlan{.kind = WorkKind::Prefill, .items = {{id, 1}}, .decodeStage = DecodeStage::Regular};
     ModelBatchItem item = warmupItem(id, 0, 1, pages);
@@ -5295,7 +5324,7 @@ WarmupStepResult Runtime::prepareDecodeBatch(uint32_t width) {
 }
 
 WarmupStepResult Runtime::warmupCompositeStateRestore() {
-  constexpr uint64_t id = std::numeric_limits<uint64_t>::max() - 121;
+  constexpr uint64_t id = warmupId(WarmupRequests::StateRestore);
   constexpr uint32_t prefixTokens = 2 * kv::kPageTokens;
   constexpr uint32_t suffixTokens = kDecodeRows;
   constexpr uint32_t promptTokens = prefixTokens + suffixTokens;

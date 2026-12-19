@@ -32,12 +32,12 @@ static_assert(SPLASH_TARGET_VERIFY_ROWS == 16 && SPLASH_GDN_NARROW_ROWS < SPLASH
               "the _r16 kernels hold every row of a block");
 
 // The compiled GDN shapes (kernels/prefill/gdn.metal, kernels/decode/gdn.metal),
-// of either gate, and their kernels' name suffix. The scan reads no packed
-// rows, so shapes of one head layout share its kernel (scanSuffix). The
-// kernels that read the norm take the norm types the shape's families store
-// (normKernel): F32 and bf16, or F32 alone for Qwen3.8-Flash-Next's, whose
-// norms load as F32 from its GGUFs and its MLX images
-// (model/SafetensorsImage.hpp float32Norms).
+// of either gate, and their kernels' name suffix. The scans and the fold read
+// no packed rows, so shapes of one head layout share their kernels
+// (scanSuffix, the layout's). The kernels that read the norm take the norm
+// types the shape's families store (normKernel): F32 and bf16, or F32 alone
+// for Qwen3.8-Flash-Next's, whose norms load as F32 from its GGUFs and its MLX
+// images (model/SafetensorsImage.hpp float32Norms).
 struct CompiledGdn final {
   GdnShape shape;
   std::string_view suffix;
@@ -50,6 +50,18 @@ constexpr std::array kCompiledGdn{
     CompiledGdn{{16, 48, 128, 10240, 16512}, "_p16512", ""},
     CompiledGdn{{16, 64, 128, 12288, 20736}, "_vh64", "_vh64"},
 };
+
+// Whether a shape's head layout is one the kernels are compiled for
+// (SPLASH_GDN_HEAD_LAYOUTS), under its scanSuffix.
+constexpr bool layoutCompiled(const CompiledGdn &compiled) {
+#define GDN_LAYOUT(Suffix, KeyHeads, ValueHeads)                                      \
+  if (compiled.shape.keyHeads == KeyHeads && compiled.shape.valueHeads == ValueHeads) \
+    return compiled.scanSuffix == #Suffix;
+  SPLASH_GDN_HEAD_LAYOUTS(GDN_LAYOUT)
+#undef GDN_LAYOUT
+  return false;
+}
+static_assert(std::ranges::all_of(kCompiledGdn, layoutCompiled), "every compiled shape's head layout is compiled");
 
 [[nodiscard]] const CompiledGdn &compiledGdn(const GdnShape &shape) {
   if (!shape.valid())
@@ -114,11 +126,15 @@ uint64_t stateBytes(const GdnShape &shape, GdnStateStrides strides, uint32_t lay
                       recurrentBytes(shape, strides.format));
 }
 
-// The state rows of a threadgroup of the scan in blocks: two simdgroups of 16
-// on the accelerators, four of 8 on the ALUs. There one of 16 takes 2-4% longer
-// over 2048 rows on a 12-core M6, a 16-core M5 Pro and a 32-core M5 Max, and
-// four as long as two within 1.2%.
+// The state rows of a threadgroup of the scan in blocks: two simdgroups of
+// SPLASH_GDN_BLOCK_SCAN_STATE_ROWS (16) on the accelerators, four of
+// SPLASH_GDN_BLOCK_SCAN_ALU_STATE_ROWS (8) on the ALUs. There one of 16 takes
+// 2-4% longer over 2048 rows on a 12-core M6, a 16-core M5 Pro and a 32-core
+// M5 Max, and four as long as two within 1.2%.
 constexpr uint32_t kBlockStateRows = 32;
+static_assert(kBlockStateRows % SPLASH_GDN_BLOCK_SCAN_STATE_ROWS == 0 &&
+                  kBlockStateRows % SPLASH_GDN_BLOCK_SCAN_ALU_STATE_ROWS == 0,
+              "a threadgroup of the scan in blocks is whole simdgroups");
 
 // The blocks of a run of `rows` rows scanned in blocks, and where they go: the
 // solutions at the start of the run's hidden rows, then the keys and queries
@@ -210,16 +226,21 @@ void GDN::addPrefill(metal::CommandGraph &graph, const metal::MetalBackend &back
     const bool inBlocks = plan.inBlocks(shape, count), keyBlocks = inBlocks && plan.accelerators;
     const metal::MetalBuffer keyRows = rows(buffers.keyRows, 2 * keyWidth, 2 * keyWidth, 2);
     const metal::MetalBuffer scratch = rows(buffers.hidden, valueWidth(shape), valueWidth(shape), 2);
-    // The run's queries and its keys; for the accelerators its last block of
-    // both and the blocks before it, which fill the run's key rows where they
-    // are whole. A partial last one, whose padding the rows do not hold, lies
-    // after the solutions.
+    // The run's queries and its keys, their rows in turn; for the accelerators,
+    // which read whole blocks of both, the run's last block in the queries'
+    // place and the blocks before it, which fill the start of the key rows, in
+    // the keys'. A partial last block, whose padding the rows do not hold, lies
+    // after the solutions. A run of a single block has none before it
+    // (ExecutionPlans::gdnPrefill scans two at least): its keys bind the last
+    // block, which no kernel reaches through them.
     const metal::MetalBuffer queries =
         !keyBlocks      ? backend.view(keyRows, uint64_t{count} * keyWidth * 2, uint64_t{count} * keyWidth * 2)
         : blocks.padded ? backend.view(scratch, blocks.solutionBytes, blocks.keyBytes)
                         : backend.view(keyRows, uint64_t{blocks.count - 1} * blocks.keyBytes, blocks.keyBytes);
     const metal::MetalBuffer keys =
-        keyBlocks ? keyRows : backend.view(keyRows, 0, uint64_t{count} * keyWidth * 2);
+        !keyBlocks         ? backend.view(keyRows, 0, uint64_t{count} * keyWidth * 2)
+        : blocks.count > 1 ? backend.view(keyRows, 0, uint64_t{blocks.count - 1} * blocks.keyBytes)
+                           : queries;
     const metal::MetalBuffer values = rows(buffers.values, valueWidth(shape), valueWidth(shape), 2);
     const metal::MetalBuffer decay = rows(buffers.decay, shape.valueHeads, shape.valueHeads, sizeof(float));
     const metal::MetalBuffer beta = rows(buffers.beta, shape.valueHeads, shape.valueHeads, 2);
@@ -237,9 +258,11 @@ void GDN::addPrefill(metal::CommandGraph &graph, const metal::MetalBackend &back
       const metal::MetalBuffer solutions = backend.view(scratch, 0, blocks.solutionBytes);
       graph.add(solve, {queries, keys, decay, beta, solutions}, params, {shape.keyHeads, blocks.count, 1},
                 {32 * (shape.valueHeads / shape.keyHeads), 1, 1});
+      const uint32_t simdgroupRows =
+          plan.accelerators ? SPLASH_GDN_BLOCK_SCAN_STATE_ROWS : SPLASH_GDN_BLOCK_SCAN_ALU_STATE_ROWS;
       graph.add(scanBlocks, {queries, keys, values, solutions, recurrent, recurrentOut, recurrentRows}, params,
                 {uint64_t{shape.valueHeads} * shape.headDimension / kBlockStateRows, 1, 1},
-                {32 * kBlockStateRows / (plan.accelerators ? 16 : 8), 1, 1});
+                {32 * kBlockStateRows / simdgroupRows, 1, 1});
     } else {
       graph.add(scan, {queries, keys, values, decay, beta, recurrent, recurrentOut, recurrentRows}, params,
                 {uint64_t{shape.valueHeads} * shape.headDimension / SPLASH_GDN_SCAN_STATE_ROWS, 1, 1},
@@ -267,7 +290,8 @@ PreparedInput GDN::addDecode(metal::CommandGraph &graph, GdnDecodeBuffers buffer
   const uint32_t lanes = static_cast<uint32_t>(buffers.pendingPaths.size());
   // Each lane holds 1 to laneCap of the step's rows.
   if (!lanes || lanes > SPLASH_MAXIMUM_BATCH_WIDTH || !state.valid() || !buffers.laneCap ||
-      buffers.laneCap > SPLASH_TARGET_VERIFY_ROWS || buffers.rows < lanes || (simdgroups != 8 && simdgroups != 16))
+      buffers.laneCap > SPLASH_TARGET_VERIFY_ROWS || buffers.rows < lanes ||
+      (simdgroups != SPLASH_GDN_DECODE_SIMDGROUPS && simdgroups != 16))
     throw std::invalid_argument("invalid GDN decode geometry");
   const CompiledGdn &kernel = compiledGdn(shape);
   GDNDecodeBatchParams params{headFlags(shape, order),
@@ -320,7 +344,7 @@ PreparedInput GDN::addDecode(metal::CommandGraph &graph, GdnDecodeBuffers buffer
 
 uint32_t GDN::decodeSimdgroups(const GdnShape &shape, uint32_t lanes, uint32_t cores,
                                uint32_t ownCoreSimdgroups) noexcept {
-  return uint64_t{shape.valueHeads} * lanes <= cores ? ownCoreSimdgroups : 8;
+  return uint64_t{shape.valueHeads} * lanes <= cores ? ownCoreSimdgroups : SPLASH_GDN_DECODE_SIMDGROUPS;
 }
 
 void GDN::addFold(metal::CommandGraph &graph, GdnFoldBuffers buffers, GdnShape shape,
@@ -347,7 +371,7 @@ void GDN::addFold(metal::CommandGraph &graph, GdnFoldBuffers buffers, GdnShape s
                         state.format),
             {std::move(buffers.state), std::move(buffers.fold), std::move(buffers.tape),
              std::move(buffers.retainedRows)},
-            params, {shape.valueHeads, layers, 1});
+            params, {shape.valueHeads, layers, 1}, {32 * SPLASH_GDN_DECODE_SIMDGROUPS, 1, 1});
 }
 
 uint64_t gdnTapeLayerBytes(const GdnShape &shape) noexcept {

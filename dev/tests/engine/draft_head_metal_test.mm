@@ -28,6 +28,7 @@
 #include <exception>
 #include <iostream>
 #include <limits>
+#include <random>
 #include <span>
 #include <string>
 #include <vector>
@@ -54,29 +55,30 @@ constexpr float kTileRounding = 2.5e-4F;
 float largestRounding = 0.0F;
 
 // A draft of no layers' weights but its final norm's, its selector's and its
-// codebooks', and its target's head, all of random values.
+// codebooks', and its target's head, all of random values of its own seed.
 struct Draft final {
   model::DFlashDraftWeights weights;
   ops::Projection head;
 
   explicit Draft(MetalBackend &backend) {
+    std::mt19937 rng(0xd4af7);
     weights.layout.layers = 2;
     weights.layout.hiddenSize = kWidth;
     weights.layout.vocabularySize = kVocabulary;
     weights.layout.selectorRank = kRank;
-    weights.finalNorm = {bfloatBuffer(backend, moe_fixture::activations(kWidth), "final norm")};
-    weights.selectorProjection = projection(backend, kRank);
+    weights.finalNorm = {bfloatBuffer(backend, moe_fixture::activations(kWidth, rng), "final norm")};
+    weights.selectorProjection = projection(backend, kRank, rng);
     weights.predecessorCodebook =
-        bfloatBuffer(backend, moe_fixture::activations(uint64_t{kVocabulary} * kRank), "predecessor codebook");
+        bfloatBuffer(backend, moe_fixture::activations(uint64_t{kVocabulary} * kRank, rng), "predecessor codebook");
     weights.successorCodebook =
-        bfloatBuffer(backend, moe_fixture::activations(uint64_t{kVocabulary} * kRank), "successor codebook");
-    head = projection(backend, kVocabulary);
+        bfloatBuffer(backend, moe_fixture::activations(uint64_t{kVocabulary} * kRank, rng), "successor codebook");
+    head = projection(backend, kVocabulary, rng);
     head.destination = ops::FloatOutput::Float32;
   }
 
 private:
-  static ops::Projection projection(MetalBackend &backend, uint32_t outputs) {
-    const auto tensor = moe_fixture::quantized(backend, gguf_reference::Fmt(GGUF_FMT_AF4G64), outputs, kWidth);
+  static ops::Projection projection(MetalBackend &backend, uint32_t outputs, std::mt19937 &rng) {
+    const auto tensor = moe_fixture::quantized(backend, gguf_reference::Fmt(GGUF_FMT_AF4G64), outputs, kWidth, rng);
     return ops::Projection(outputs, kWidth, ops::BlockWeights{{tensor.segment}});
   }
 };
@@ -153,11 +155,14 @@ Proposals run(MetalBackend &backend, const ops::ExecutionPlans &plans, const Dra
   return result;
 }
 
-// Lane `index` of a step: hidden rows of its own, its anchor's at NaN, after
-// text of token `text` + index: in the narrower subset by default.
+// Lane `index` of a step: hidden rows of its own, which its index and text
+// seed, its anchor's at NaN, after text of token `text` + index: in the
+// narrower subset by default.
 constexpr uint32_t kSubsetText = kNarrow.leading + 5, kWholeText = kSubset.leading + 5;
 Lane laneOf(uint32_t index, uint32_t text = 5) {
-  Lane lane{moe_fixture::activations(uint64_t{kQueryRows} * kWidth), std::vector<uint32_t>(80, text + index)};
+  std::seed_seq seeds{index, text};
+  std::mt19937 rng(seeds);
+  Lane lane{moe_fixture::activations(uint64_t{kQueryRows} * kWidth, rng), std::vector<uint32_t>(80, text + index)};
   std::fill_n(lane.hidden.begin(), kWidth, std::numeric_limits<float>::quiet_NaN());
   return lane;
 }

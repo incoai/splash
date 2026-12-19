@@ -459,7 +459,8 @@ std::vector<kv::ChunkedPrefillParams> sequencesOf(const Case &data, const Stagin
 // The pages a lane's staged rows read of its history, a window's at most.
 uint64_t pagesOf(const Case &data, const Staging &staging, uint32_t lane) {
   const uint64_t pages = (uint64_t{data.histories[lane]} + staging.first + staging.rows + kPageTokens - 1) / kPageTokens;
-  return data.variant.windowTokens ? std::min<uint64_t>(pages, (data.variant.windowTokens + 7 + 31) / 32 + 1) : pages;
+  return data.variant.windowTokens ? std::min<uint64_t>(pages, kv::windowAttentionPages(data.variant.windowTokens))
+                                   : pages;
 }
 
 // The plan of a case's staged rows: a prompt chunk's sequences on the case's

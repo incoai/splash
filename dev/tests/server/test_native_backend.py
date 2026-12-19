@@ -29,6 +29,7 @@ from dev.tests.server_fixtures import (
     make_frontend,
     make_job,
     streamed,
+    wait_until,
 )
 from server import backend as backend_api
 from server import constraints as generation_constraints
@@ -734,12 +735,6 @@ class NativeBackendContractTests(unittest.TestCase):
         self.assertEqual(self.terminal(job)[0], "error")
         self.assertFalse(transport.active)
 
-    def wait_until(self, done, what):
-        deadline = time.monotonic() + 1.0
-        while not done() and time.monotonic() < deadline:
-            time.sleep(0.001)
-        self.assertTrue(done(), what)
-
     def test_a_drain_lets_started_requests_finish_and_ends_the_rest(self):
         # The first stop signal's drain: a request the engine runs finishes
         # with its finish reason and usage; one still waiting, and one that
@@ -753,9 +748,7 @@ class NativeBackendContractTests(unittest.TestCase):
         left = []
         drainer = threading.Thread(target=lambda: left.append(transport.drain(2.0)))
         drainer.start()
-        self.wait_until(
-            lambda: wait_call.end_requested, "the waiting request was not ended"
-        )
+        wait_until(lambda: wait_call.end_requested, "the waiting request was not ended")
         self.assertFalse(run_call.end_requested)
         wait_call.complete(
             result=success_result(wait_call, reason=wire.FinishReason.CANCELLED)
@@ -1411,14 +1404,6 @@ class NativeBackendRetryTests(unittest.TestCase):
         self.addCleanup(self.transport.close)
 
     @staticmethod
-    def wait_until(predicate, timeout=2.0):
-        deadline = time.monotonic() + timeout
-        while not predicate():
-            if time.monotonic() >= deadline:
-                raise AssertionError("test condition did not become true")
-            time.sleep(0.001)
-
-    @staticmethod
     def events_to_terminal(job):
         events = []
         while not events or events[-1][0] not in ("done", "error"):
@@ -1437,7 +1422,7 @@ class NativeBackendRetryTests(unittest.TestCase):
     def wait_for_retry(self, call):
         """Wait for the Retry line that ends `call`, a run to be run again."""
         line = {"outcome": "retry", "request_id": call.request_id}
-        self.wait_until(lambda: line in self.records)
+        wait_until(lambda: line in self.records)
 
     def failed_before_its_first_token(self, job):
         """Submit `job` and fail its engine before its first token; return
@@ -1450,7 +1435,7 @@ class NativeBackendRetryTests(unittest.TestCase):
 
     def relaunch(self):
         self.native.outcomes.put(None)
-        self.wait_until(lambda: self.transport.recovery is None)
+        wait_until(lambda: self.transport.recovery is None)
 
     def assert_error(self, job, status, code):
         kind, error = self.events_to_terminal(job)[-1]
@@ -1605,7 +1590,7 @@ class NativeBackendRetryTests(unittest.TestCase):
         self.native.fail()
         call.complete(error=runtime.EngineUnhealthy("native protocol reached EOF"))
         # The run's end is logged: its error, or its Retry line.
-        self.wait_until(
+        wait_until(
             lambda: any(record["outcome"] != "started" for record in self.records)
         )
         delivered.set()
@@ -1726,7 +1711,7 @@ class NativeBackendRetryTests(unittest.TestCase):
         # The dead replacement planned less context than the request needs.
         self.native.capabilities = dataclasses.replace(READY, max_context_tokens=4)
         self.native.outcomes.put("dead")
-        self.wait_until(lambda: self.transport.recovery is None)
+        wait_until(lambda: self.transport.recovery is None)
         self.assertEqual(len(self.native.calls), 1)
         self.assertIn(job.request_id, self.transport.parked)
         self.assertTrue(
@@ -1789,7 +1774,7 @@ class NativeBackendRetryTests(unittest.TestCase):
             self.assertTrue(acquiring.wait(2))
             # The engine exits while the relaunch waits for the lock.
             self.native.ready = False
-        self.wait_until(lambda: self.transport.recovery is None)
+        wait_until(lambda: self.transport.recovery is None)
         self.assertEqual(len(self.native.calls), 1)
         self.assertIn(job.request_id, self.transport.parked)
 
@@ -2096,7 +2081,7 @@ class NativeBackendRetryTests(unittest.TestCase):
         call.emit(wire.StartEvent(call.request_id, 0, 0))
         with concurrent.futures.ThreadPoolExecutor(1) as pool:
             draining = pool.submit(self.transport.drain, 2.0)
-            self.wait_until(lambda: self.transport.refusal() is not None)
+            wait_until(lambda: self.transport.refusal() is not None)
             self.native.fail()
             call.complete(error=runtime.EngineUnhealthy("native protocol reached EOF"))
             self.assertEqual(draining.result(timeout=3), 0)
@@ -2126,7 +2111,7 @@ class NativeBackendRetryTests(unittest.TestCase):
         call = self.native.calls[1]
         with concurrent.futures.ThreadPoolExecutor(1) as pool:
             draining = pool.submit(self.transport.drain, 2.0)
-            self.wait_until(lambda: call.end_requested)
+            wait_until(lambda: call.end_requested)
             call.complete(
                 result=success_result(call, reason=wire.FinishReason.CANCELLED)
             )

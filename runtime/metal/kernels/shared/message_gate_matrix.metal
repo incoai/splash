@@ -17,7 +17,7 @@ using namespace mpp::tensor_ops;
 // accelerators (Apple10, Apple11): every operand of their products is bf16 as
 // the source rounds it, and the accelerator adds the exact products in fp32.
 // A simdgroup's products are matmul2d(16, 32, 64), 16 rows, a tile's, whose
-// operands lie in its lanes as matrix_coord has them (gguf_matrix_tile.h): a
+// operands lie in its lanes as MatmulLaneQuads has them (matmul_lanes.h): a
 // left operand's quad 2 t + r is row y + 8 r, inputs 16 t + x to 16 t + x + 3,
 // a destination's quad 2 h + r row y + 8 r, columns 16 h + x to 16 h + x + 3
 // (convolution-mix-kernels checks both). Wider and deeper products took
@@ -60,7 +60,7 @@ kernel void message_gate_down_matrix_m16(
   const uint g = work % p.gates, tile = work / p.gates % tiles, split = work / p.gates / tiles;
   if (split >= p.splits) return;
   const uint first = tile * kRows, live = min(kRows, p.rows - first);
-  const ushort2 at = matrix_coord(ushort(lane));
+  const ushort2 at = MatmulLaneQuads::at(ushort(lane));
   const uint2 row = gate_rows_of(first, live, at.y);
   const MessageGateScales scales[2] = {message_gate_scales(rows, row.x, p, g), message_gate_scales(rows, row.y, p, g)};
   device bfloat *down = message_gate_pick(g, down0, down1, down2);
@@ -137,7 +137,7 @@ kernel void message_gate_apply_matrix_m16(
   const uint g = group.x, first = group.y * kRows;
   if (g >= p.gates || first >= p.rows) return;
   const uint live = min(kRows, p.rows - first);
-  const ushort2 at = matrix_coord(ushort(lane));
+  const ushort2 at = MatmulLaneQuads::at(ushort(lane));
   const uint2 row = gate_rows_of(first, live, at.y);
   message_gate_stage_ranks(sums, p, g, first, live, 32 * sg + lane, 32 * sgs, shared);
   threadgroup_barrier(mem_flags::mem_threadgroup);

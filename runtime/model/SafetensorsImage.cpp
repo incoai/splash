@@ -1,6 +1,6 @@
 #include "model/SafetensorsImage.hpp"
 
-#include "model/Bfloat16.hpp"
+#include "Bfloat16.hpp"
 
 #include "metal/abi/QuantFormat.h"
 #include "model/StateLayout.hpp"
@@ -855,6 +855,7 @@ private:
     requireWholeBlocks(module, format, columns);
     TensorRows result{module, kQuantFormats[format].ggml_type, 0, experts * rows,
                       ggufRowBytes(kQuantFormats[format], columns), {}, codes.file, {&codes, scales, biases}};
+    result.safetensors.scalesFloat16 = affine && scales->dtype == "F16";
     // A projection's nvfp4 global scale, which converters that keep NVIDIA's
     // codes write: MLX's global_scale (over 6 * 448) or ModelOpt's
     // weight_scale_2, its native rows' g (experts take theirs as their expert
@@ -1294,7 +1295,7 @@ NormStorage normStorage(const SafetensorsCheckpoint &checkpoint, const QwenTarge
       std::vector<uint16_t> values(geometry.attentionHeadDimension);
       tensor->read(0, {reinterpret_cast<uint8_t *>(values.data()), values.size() * sizeof(uint16_t)});
       for (const uint16_t value : values)
-        sum += tensor->dtype == "F16" ? static_cast<float>(std::bit_cast<__fp16>(value)) : widenBfloat16(value);
+        sum += widenFloat16(value, tensor->dtype == "F16");
       count += values.size();
     }
   }

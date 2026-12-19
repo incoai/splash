@@ -37,15 +37,10 @@ using splash::test::require;
 using splash::test::requireExtent;
 
 // Whether one unsplit staged lane of a projection of `shape` runs the 16-row
-// tile on Apple10 or Apple11 (`family` 10 or later) where its bits per weight
-// decide it: below four and a half it does, and float segments alone or
-// Apple11 from four and a half do not. Elsewhere Apple10's wave law decides
-// (nullopt).
-std::optional<bool> sixteenRowsByBits(const ProjectionShape &shape, uint32_t family) {
-  if (!shape.weightBits16) return false;
-  if (shape.weightBits16 < 72) return true;
-  if (family >= 11) return false;
-  return std::nullopt;
+// tile on Apple10 or Apple11: below four and a half bits per weight it does,
+// and float segments alone or from four and a half it does not.
+bool sixteenRowsByBits(const ProjectionShape &shape) {
+  return shape.weightBits16 && shape.weightBits16 < 72;
 }
 
 // Each streams 13.5 GB/s a core (the 12-core M6's measured plain read, 161.9
@@ -135,18 +130,18 @@ void floatOutputPlans() {
   }
 }
 
-// The matrix tile is a family's whose calibration plans it (ProjectionCalibration::matrixSplits, Apple10's and
-// Apple11's): Apple9's kernels of it write values outside their bounds (gguf-projection on a 10-core M4). No plan of
-// a family without the law holds it, at any core count, rows, shape, epilogue or step, and the families with the law
-// do plan it; ggufProjectionMatrix checks that a Linear without the law refuses one handed to it.
+// The matrix tile is a family's whose matmul lanes are quads (MatmulLanes, Apple10's and Apple11's): Apple9's
+// kernels of it write values outside their bounds (gguf-projection on a 10-core M4). No plan of a family of other
+// lanes holds it, at any core count, rows, shape, epilogue or step, and the families of quads do plan it;
+// ggufProjectionMatrix checks that a Linear of other lanes refuses one handed to it.
 void matrixTileFamilies() {
   uint32_t planned = 0, plans = 0;
   for (const uint32_t family : {9U, 10U, 11U})
     for (const uint32_t cores : {0U, 8U, 10U, 12U, 16U, 20U, 32U, 40U, 60U, 64U, 80U, 128U})
       for (const StepKind step : {StepKind::Prefill, StepKind::Decode}) {
         const Linear linear = gpu(family, cores, step);
-        const bool law = linear.calibration().projection.matrixSplits.has_value();
-        if (family == 9 && law) broke("Apple9's calibration plans the matrix tile", family, cores, {});
+        const bool quads = linear.calibration().matmulLanes == MatmulLanes::Quads;
+        if (family == 9 && quads) broke("Apple9's calibration plans the matrix tile", family, cores, {});
         for (const auto &[n, k] : {std::pair{256U, 2048U}, {512U, 2048U}, {5120U, 2048U}, {5120U, 17408U}, {16640U, 5120U}}) {
           const Projection p = blockProjection(n, k, 1);
           for (uint32_t rows = 1; rows <= 2 * kMaximumStagedRows; ++rows)
@@ -162,7 +157,7 @@ void matrixTileFamilies() {
               }
               ++plans;
               if (tile != LinearTile::GgufMatrix) continue;
-              if (!law) broke("a family whose calibration plans no matrix tile planned one", family, cores, w);
+              if (!quads) broke("a family whose calibration plans no matrix tile planned one", family, cores, w);
               ++planned;
             }
         }
@@ -252,7 +247,7 @@ void decodeStepsRunRowGroups() {
                 "a matrix plan stores the 16-row fragments its rows fill");
   for (uint32_t rows = 1; rows <= kMaximumStagedRows; ++rows) {
     const MatrixRowGroups groups = matrixRowGroups(rows);
-    require(groups.rows == (rows <= kMatrixFragmentRows ? kMatrixFragmentRows : 2 * kMatrixFragmentRows) &&
+    require(groups.rows == (rows <= GGUF_FRAGMENT_ROWS ? GGUF_FRAGMENT_ROWS : 2 * GGUF_FRAGMENT_ROWS) &&
                 groups.groups == (rows + groups.rows - 1) / groups.rows,
             "a matrix plan of " + std::to_string(rows) + " rows runs other than one 16-row group or groups of 32");
   }
@@ -323,8 +318,8 @@ void matrixAndPrefillLaw() {
     }
   // All of a matrix plan's row groups walk side by side up to half the cores' count, in blocks of four past them, and on
   // Apple11 in blocks of two where the last of them runs one fragment of 8192 inputs or more.
-  const MatrixLaw apple10 = *gpu(10, 32).calibration().projection.matrixSplits,
-                  apple11 = *gpu(11, 12).calibration().projection.matrixSplits;
+  const MatrixLaw apple10 = gpu(10, 32).calibration().projection.matrixSplits,
+                  apple11 = gpu(11, 12).calibration().projection.matrixSplits;
   for (const auto &[law, rows, k, cores, walk] :
        {std::tuple{&apple10, 512U, 5120U, 32U, 0U}, {&apple10, 513U, 5120U, 32U, 4U}, {&apple10, 80U, 17408U, 32U, 0U},
         {&apple11, 192U, 5120U, 12U, 0U}, {&apple11, 193U, 17408U, 12U, 4U}, {&apple11, 80U, 8192U, 12U, 2U},
@@ -612,6 +607,11 @@ uint64_t gateBytes(const LinearPlan &plan) {
 // GGUF projections plan with their segments: the matrix split policy for
 // every projection kind (Apple10), Apple9's register and staged tiles, exact
 // split scratch over the tile's rows, and the prefill tile's whole 32 rows.
+// The tile Linear::floatPlan picks for `rows` rows of 4096 inputs into `columns` columns of rows in `format`.
+FloatTile floatTile(const Linear &linear, uint32_t rows, uint32_t columns, uint32_t format) {
+  return linear.floatPlan(rows, QuantizedSegment::rows(format, columns, 4096, {})).tile;
+}
+
 void ggufPlans() {
   const Linear linear = gpu(10, 16);
   // A block projection without segments would reach the dispatch paths with
@@ -731,15 +731,15 @@ void ggufPlans() {
   constexpr uint32_t kF32 = QuantizedSegment::kFloat32;
   for (const auto [format, first] : {std::pair{uint32_t{GGUF_FMT_BF16}, 129U}, std::pair{kF32, 193U},
                                      std::pair{uint32_t{GGUF_FMT_AF8G64}, 321U}, std::pair{uint32_t{GGUF_FMT_Q4K}, 321U}})
-    require(linear.ggufFloatTile(32, 256, format) == FloatTile::Simdgroup &&
-                linear.ggufFloatTile(first - 1, 256, format) == FloatTile::Simdgroup &&
-                linear.ggufFloatTile(first, 256, format) == FloatTile::NeuralAccelerator &&
-                linear.ggufFloatTile(2048, 256, format) == FloatTile::NeuralAccelerator &&
-                oneCore.ggufFloatTile(15, 256, format) == FloatTile::Simdgroup &&
-                oneCore.ggufFloatTile(16, 256, format) == FloatTile::NeuralAccelerator,
+    require(floatTile(linear, 32, 256, format) == FloatTile::Simdgroup &&
+                floatTile(linear, first - 1, 256, format) == FloatTile::Simdgroup &&
+                floatTile(linear, first, 256, format) == FloatTile::NeuralAccelerator &&
+                floatTile(linear, 2048, 256, format) == FloatTile::NeuralAccelerator &&
+                floatTile(oneCore, 15, 256, format) == FloatTile::Simdgroup &&
+                floatTile(oneCore, 16, 256, format) == FloatTile::NeuralAccelerator,
             std::string("GGUF float tile rule of ") + (format == kF32 ? "f32" : kQuantFormats[format].name) + " rows");
-  require(linear.ggufFloatTile(960, 64, kF32) == FloatTile::Simdgroup &&
-              linear.ggufFloatTile(961, 64, kF32) == FloatTile::NeuralAccelerator,
+  require(floatTile(linear, 960, 64, kF32) == FloatTile::Simdgroup &&
+              floatTile(linear, 961, 64, kF32) == FloatTile::NeuralAccelerator,
           "GGUF float tile rule of F32 alpha/beta");
 
   // Apple9 decodes every GGUF width with the exact register tile, all lanes
@@ -769,7 +769,7 @@ void ggufPlans() {
                                             blockProjection(17408, 5120, 1));
   require(registerGateUp.gateScratchBytes() == gateBytes(registerGateUp),
           "Apple9 GGUF gate/up runs a gate pass into the gate scratch");
-  require(m3.ggufFloatTile(2048, 256, QuantizedSegment::kFloat32) == FloatTile::Simdgroup,
+  require(floatTile(m3, 2048, 256, QuantizedSegment::kFloat32) == FloatTile::Simdgroup,
           "Apple9 float projections take the simdgroup tile");
   // The bound covers the register tile's 32 rows and the staged tile's 64.
   const LinearScratchSize bound = m3.scratchSize(downShape, kMaximumDecodeTileRows);
@@ -1218,12 +1218,12 @@ void ggufCoreLaws() {
                 // One lane may run the 16-row tile unsplit where it stages on
                 // Apple10 or Apple11: a pair where its tensors' own plans do, a
                 // projection where its bits decide it (IQ4_XS always, Q4_K
-                // never on Apple11), else as Apple10's wave law says.
+                // never).
                 const LinearWorkload own{{n, k}, 8, LinearEpilogue::None};
                 const std::optional<bool> sixteen =
                     family < 10 || registers(1, columns) ? std::optional(false)
                     : gateUp ? std::optional(linear.plan(own, gate).configuration().sixteenRows)
-                             : sixteenRowsByBits(p.shape(), family);
+                             : std::optional(sixteenRowsByBits(p.shape()));
                 // Apple10 and Apple11 run the matrix tile at every batch width, over
                 // its fragments' rows, at one configuration: its law reads the
                 // grid and the rate, not the rows. Its partitions keep 512 inputs in
@@ -1339,23 +1339,23 @@ void ggufCoreLaws() {
           const Linear linear = gpu(family, cores), more = gpu(family, cores + 1);
           bool accelerator = false;
           for (uint32_t rows = 1; rows <= 2048; ++rows) {
-            const bool now = linear.ggufFloatTile(rows, n, format) == FloatTile::NeuralAccelerator;
+            const bool now = floatTile(linear, rows, n, format) == FloatTile::NeuralAccelerator;
             require((!accelerator || now) && (!now || rows >= 16) &&
-                        (more.ggufFloatTile(rows, n, format) == FloatTile::Simdgroup || now) &&
-                        (!now || !w || linear.ggufFloatTile(rows, n, kByWork[w - 1]) == FloatTile::NeuralAccelerator),
+                        (floatTile(more, rows, n, format) == FloatTile::Simdgroup || now) &&
+                        (!now || !w || floatTile(linear, rows, n, kByWork[w - 1]) == FloatTile::NeuralAccelerator),
                     "GGUF float tile is not monotone in rows, cores and work");
             accelerator = now;
           }
         }
-        require(gpu(9, cores).ggufFloatTile(2048, n, format) == FloatTile::Simdgroup, "Apple9 GGUF float tile");
+        require(floatTile(gpu(9, cores), 2048, n, format) == FloatTile::Simdgroup, "Apple9 GGUF float tile");
       }
 }
 
 // What a staged decode dispatch's pipeline stores of its sums
-// (GGUF_DECODE_EPILOGUE); plain for a dispatch without that constant.
+// (GGUF_CONSTANT_DECODE_EPILOGUE); plain for a dispatch without that constant.
 uint32_t decodeEpilogue(const metal::ComputeDispatch &dispatch) {
-  return dispatch.constants.size() > GGUF_DECODE_EPILOGUE ? dispatch.constants[GGUF_DECODE_EPILOGUE]
-                                                          : GGUF_DECODE_PLAIN;
+  return dispatch.constants.size() > GGUF_CONSTANT_DECODE_EPILOGUE ? dispatch.constants[GGUF_CONSTANT_DECODE_EPILOGUE]
+                                                                   : GGUF_DECODE_PLAIN;
 }
 
 metal::MetalBuffer allocate(metal::MetalBackend &backend, uint64_t bytes) {
@@ -1662,7 +1662,8 @@ void ggufProjectionMatrix(metal::MetalBackend &backend) {
   // encoded (matrixTileFamilies: its own selection never makes one).
   {
     const Linear apple9 = gpu(9, 10);
-    require(plan.configuration().tile == LinearTile::GgufMatrix && !apple9.calibration().projection.matrixSplits,
+    require(plan.configuration().tile == LinearTile::GgufMatrix &&
+                apple9.calibration().matmulLanes != MatmulLanes::Quads,
             "the refusal's plan is not a matrix plan handed to a family without the law");
     metal::CommandGraph graph;
     rejects([&] { (void)apple9.add(graph, buffers, matching, plan); },
@@ -2014,7 +2015,7 @@ void blockExtents(metal::MetalBackend &backend) {
   const auto project = [&](metal::CommandGraph &graph, const metal::MetalBuffer &rowsIn,
                            const QuantizedSegment &segment, const metal::MetalBuffer &rowsOut) {
     addGgufFloat(graph, rowsIn, segment, rowsOut, floatRows, outStride, outOffset, FloatOutput::Float32,
-                 FloatTile::Simdgroup);
+                 FloatPlan{});
   };
   requireExtent(backend, weights.plane0, uint64_t{floatColumns} * k * 4, 4, "float projection weight",
                 [&](metal::CommandGraph &graph, const metal::MetalBuffer &view) {
@@ -2304,7 +2305,7 @@ void registerSplitUnits(metal::MetalBackend &backend) {
 } // namespace
 
 // A projection's float segment lies its grid as the device's rule says
-// (Linear::ggufFloatRowsFirst): the 27B's alpha/beta, 96 columns of 5120
+// (Linear::floatPlan): the 27B's alpha/beta, 96 columns of 5120
 // inputs in a projection of whole tiles, with the row tiles on x from 256 rows
 // (2.5 MiB) on a 10-core Apple9 GPU, with the column tiles there below them and
 // on every other GPU.
@@ -2320,7 +2321,7 @@ void floatSegmentGrids(metal::MetalBackend &backend) {
       metal::CommandGraph graph;
       (void)linear.add(graph, buffers, floats, linear.plan(floats, rows));
       const bool accelerator =
-          linear.ggufFloatTile(rows, gates, QuantizedSegment::kFloat32) == FloatTile::NeuralAccelerator;
+          floatTile(linear, rows, gates, QuantizedSegment::kFloat32) == FloatTile::NeuralAccelerator;
       const uint32_t columnTiles = gates / (accelerator ? 32 : 8),
                      rowTiles = accelerator ? (rows + 63) / 64 : (rows + 31) / 32;
       const bool rowsFirst = family == 9 && cores == 10 && rows >= 256;

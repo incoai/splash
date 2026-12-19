@@ -22,7 +22,7 @@ static_assert(kMixerQueries <= ops::MessageGate::kMaximumGates, "a layer's mixer
 template <class T> constexpr uint64_t bytesFor(uint64_t elements) noexcept { return elements * sizeof(T); }
 
 uint32_t stepRows(const QwenTargetGeometry &g, bool decode) {
-  return decode ? stepStorageRows(g.stepRows()) : kChunkRows;
+  return decode ? g.stepStorageRows() : kChunkRows;
 }
 
 // Places a prefill chunk's or a decode step's scratch tensors. Persistent
@@ -115,12 +115,28 @@ Inkling2LoopSteps::Inkling2LoopSteps(const QwenTargetGeometry &geometry, const I
   decodeTensors_ = place(geometry_, shape_, true, 1, decodeBytes);
   prefill_ = backend_.allocateBuffer(prefillBytes, metal::BufferStorage::Shared, "inkling2-prefill-scratch");
   decode_ = backend_.allocateBuffer(decodeBytes, metal::BufferStorage::Shared, "inkling2-decode-scratch");
-  writeConstants();
+  const metal::MetalBuffer tables = verifyScratch().biasTables;
+  for (uint32_t layer = 0; layer < shape_.weightLayers; ++layer)
+    biases_.push_back({backend_.view(tables, layer * ops::RelativeAttention::kBiasTableBytes,
+                                     ops::RelativeAttention::kBiasTableBytes)});
+  writeZeros();
 }
 
 std::vector<metal::MetalBuffer> Inkling2LoopSteps::buffers() const { return {prefill_, decode_}; }
 
-void Inkling2LoopSteps::writeConstants() const {
+void Inkling2LoopSteps::writeConstants(const Inkling2LoopWeights &weights) {
+  if (weights.layers.size() != biases_.size())
+    throw std::invalid_argument("Inkling-2-Mini weights do not match its loop and attention");
+  writeZeros();
+  for (size_t layer = 0; layer < biases_.size(); ++layer) {
+    const metal::MetalBuffer &values = weights.layers[layer].mixer.relativeBias, &table = biases_[layer].table;
+    biases_[layer].low = ops::RelativeAttention::writeBiasTable(
+        {static_cast<const float *>(values.contents()), values.sizeBytes() / sizeof(float)},
+        {static_cast<uint16_t *>(table.contents()), table.sizeBytes() / sizeof(uint16_t)});
+  }
+}
+
+void Inkling2LoopSteps::writeZeros() const {
   // The rows the MoE adds its weighted sum to, which nothing writes, and the
   // message gates' and the attention's counters, which each call of gates and
   // each layer's attention leaves zero.
@@ -153,7 +169,7 @@ Inkling2LoopScratch Inkling2LoopSteps::prefillScratch(uint32_t index) const {
 }
 
 Inkling2LoopScratch Inkling2LoopSteps::verifyScratch() const {
-  const uint32_t rows = stepStorageRows(geometry_.stepRows());
+  const uint32_t rows = geometry_.stepStorageRows();
   Inkling2LoopScratch scratch{.planeRows = rows};
   for (const Placed &tensor : decodeTensors_)
     scratch.*tensor.field = backend_.view(decode_, tensor.offset, tensor.rowBytes * rows + tensor.fixedBytes);

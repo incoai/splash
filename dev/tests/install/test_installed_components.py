@@ -2,6 +2,7 @@
 
 import contextlib
 import io
+import json
 import os
 import tempfile
 import unittest
@@ -118,6 +119,30 @@ class InstalledComponentsTests(unittest.TestCase):
             self.assertEqual(components.fetch("lora", source, base.models_root), folder)
         self.install()
         assembly.verify(self.serve(base, lora=folder), full=True)
+        self.assertEqual(upstream.remove(base), installed)
+
+    def test_a_component_on_a_volume_not_mounted_stops_no_removal(self):
+        # A standalone adapter's record of whose its pin is names its own
+        # folder in a Hub snapshot, the snapshot's or one in it
+        # (components.fetch), and no models root. Where the volume that held
+        # that cache is not mounted now, as an external disk's, the folder
+        # cannot be told gone, and a models root in that state keeps every
+        # Hub cache file (hub.known_models_roots). An adapter's record does
+        # not: a removal frees the files it removes.
+        repo, commit = "owner/adapters", "c" * 40
+        self.fake.publish(repo, commit, lambda p: (adapter(p), adapter(p / "de/peft")))
+        base = self.install()
+        installed = blob_bytes(self.cache)
+        records = []
+        with contextlib.redirect_stdout(io.StringIO()):
+            for source in (repo, repo + ":de/peft"):
+                folder = components.fetch("lora", source, base.models_root)
+                records.append(hub.PIN_OWNERS / hub.pin_owner(folder))
+        hub.folder(repo).rename(self.root / "not mounted")
+        another = "00000000-0000-0000-0000-000000000000"
+        for record in records:
+            written = json.loads(record.read_text())
+            record.write_text(json.dumps(written | {"volume": another}))
         self.assertEqual(upstream.remove(base), installed)
 
     def test_replacing_a_component_before_server_hold_keeps_both_starts(self):

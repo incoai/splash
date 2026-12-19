@@ -174,7 +174,7 @@ struct Store final : model::WeightMemory {
 void testTheStorePartComesBackInOneAdmissionAfterTheImages() {
   Weights weights;
   Store store;
-  ReleasableMemory memory({&weights, &store}, std::nullopt);
+  ReleasableMemory memory(&weights, &store, std::nullopt);
   Admission admission;
   WeightResidency residency({.weights = &memory, .admit = admission.admit()});
   require(residency.release(0.0, true, false) && weights.released() && store.released(),
@@ -197,7 +197,7 @@ void testAnImageWrittenOnItsThreadEndsBeforeTheNextPart() {
   Weights weights;
   weights.writes = true;
   Store store;
-  ReleasableMemory memory({&weights, &store}, std::nullopt);
+  ReleasableMemory memory(&weights, &store, std::nullopt);
   WeightResidency residency({.weights = &memory, .admit = test::admitAll});
   require(residency.release(0.0, true, false), "the weights were not released");
   uint32_t ends = 0;
@@ -218,16 +218,25 @@ void testAnImageWrittenOnItsThreadEndsBeforeTheNextPart() {
           "the restore did not follow each image's write before the next part");
 }
 
-// The runtime's step scratch (model::StepScratch), which joins once the
-// weights loaded, goes with them and comes back in one admission of its own
-// right after the images, before the store; a runtime without one adds none.
+// The runtime's step scratch (model::StepScratch), which the runtime gives
+// once the weights loaded, goes with them and comes back in one admission of
+// its own right after the images, from whose weights it writes its
+// constants, and before the store. The runtime gives it once, and a runtime
+// without one gives none, which leaves the images and the store.
 void testTheStepScratchComesBackBetweenTheImagesAndTheStore() {
   Weights weights;
   Store store, scratch;
   scratch.floorBytes = Store::kFloorBytes / 2;
-  ReleasableMemory memory({&weights, &store}, std::nullopt);
-  memory.add(nullptr);
-  memory.add(&scratch);
+  ReleasableMemory none(&weights, &store, std::nullopt);
+  none.addStepScratch(nullptr);
+  none.release();
+  for (uint32_t image = 0; image < Weights::kImages; ++image)
+    require(!none.restore(test::admitAll), "the store came back before the last image");
+  require(none.restore(test::admitAll) && !weights.released() && store.held,
+          "without a step scratch, the store did not come back right after the images");
+  ReleasableMemory memory(&weights, &store, std::nullopt);
+  memory.addStepScratch(&scratch);
+  rejects([&] { memory.addStepScratch(&scratch); }, "given twice", "the step scratch was given twice");
   Admission admission;
   WeightResidency residency({.weights = &memory, .admit = admission.admit()});
   require(residency.release(0.0, true, false) && weights.released() && store.released() && scratch.released(),

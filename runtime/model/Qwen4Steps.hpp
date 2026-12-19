@@ -169,11 +169,9 @@ public:
   [[nodiscard]] Qwen4LaneBlocks verifyBlocks(std::span<const uint32_t> positions) const;
   // The positions prepareVerifyLane prepared the first `lanes` lanes for.
   [[nodiscard]] std::array<uint32_t, ExecutionLimits::maximumBatchWidth> verifyPositions(uint32_t lanes) const;
-  // The QSA pending keys of `layers` attention layers from `layer` on in a
-  // state cell's auxiliary state, and the bytes before attention layer
-  // `layer`'s there.
-  [[nodiscard]] metal::MetalBuffer qsaPending(const metal::MetalBuffer &auxiliary, uint32_t layer,
-                                              uint32_t layers = 1) const;
+  // The QSA pending keys of attention layer `layer` in a state cell's
+  // auxiliary state, and the bytes before them there.
+  [[nodiscard]] metal::MetalBuffer qsaPending(const metal::MetalBuffer &auxiliary, uint32_t layer) const;
   [[nodiscard]] uint32_t qsaPendingOffset(uint32_t layer) const;
   // The GPU's PLE rows of a verify step's rows, each from its token and the
   // tokens before it on its path, and, when the table streams, the host step

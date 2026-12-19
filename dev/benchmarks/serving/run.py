@@ -59,10 +59,12 @@ from dev.benchmarks.serving import clients
 # The test Macs, and any other (a release gate runner).
 MACHINES = ("studio", "m5", "m6", "mini", "other")
 SCENARIOS = ("churn", "ttft", "serve1", "warm", "agent", "edit", "drift", "load")
-# The scenarios that run for --minutes, and those that run a fresh server
-# for each concurrency of --n.
+# The scenarios that run for --minutes, those that run a fresh server for
+# each concurrency of --n, and those of conversations in turns, whose runs
+# end in clients.write_summary's summary.
 TIMED_SCENARIOS = ("churn", "load")
 LEVEL_SCENARIOS = ("ttft", "load")
+CONVERSATION_SCENARIOS = ("agent", "edit", "drift")
 READY_TIMEOUT_SECONDS = 900
 # A server that ignores SIGINT this long gets SIGTERM, then SIGKILL (a server
 # under memory pressure once ignored SIGINT), and a process it started, its
@@ -712,7 +714,7 @@ def main(argv=None) -> int:
         "repeat": args.repeat,
         "env": args.environment,
         "conversation_options": args.conversation_options
-        if args.scenario in ("agent", "edit", "drift", "load")
+        if args.scenario in (*CONVERSATION_SCENARIOS, "load")
         else None,
         "load_options": args.load_options if args.scenario == "load" else None,
         "client_python": sys.version.split()[0],
@@ -831,7 +833,7 @@ def main(argv=None) -> int:
                         sizes=args.size_list,
                         timeout=args.request_seconds,
                     )
-                elif args.scenario in ("agent", "edit", "drift"):
+                elif args.scenario in CONVERSATION_SCENARIOS:
                     scenario = {
                         "agent": clients.run_agent,
                         "edit": clients.run_edit,

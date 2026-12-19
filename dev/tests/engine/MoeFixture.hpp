@@ -3,7 +3,9 @@
 // A GGUF sparse MoE block for the MoE tests (gguf_moe_test.mm, the kernels;
 // expert_store_test.mm, streamed experts): weights in GGUF formats with
 // their reference values (GgufFormatReference.hpp), bf16 rows, and the buffers
-// a plan runs in.
+// a plan runs in. Each draws its random values from the generator its test
+// passes, which the test seeds itself: what one test draws never moves the
+// inputs of another, whichever ran before it.
 
 #include "GgufFormatReference.hpp"
 #include "metal/MetalBackend.hpp"
@@ -30,9 +32,6 @@ inline constexpr uint32_t kRaggedChunkRows = 263;
 // chunk's, or a decode step's of the most lanes where it holds more.
 inline constexpr uint32_t kMaximumRows =
     std::max(kRaggedChunkRows, splash::model::ExecutionLimits::stepRows(SPLASH_MAXIMUM_BATCH_WIDTH));
-
-// The tests' weights and rows, the same in every run.
-inline std::mt19937 rng(0x35);
 
 inline float bf16(double value) { return float(__bf16(float(value))); }
 
@@ -74,7 +73,8 @@ struct Tensor {
   [[nodiscard]] const float *row(uint64_t n) const { return values.data() + n * columns; }
 };
 
-inline Tensor quantized(splash::metal::MetalBackend &backend, gguf_reference::Fmt f, uint32_t rows, uint32_t K) {
+inline Tensor quantized(splash::metal::MetalBackend &backend, gguf_reference::Fmt f, uint32_t rows, uint32_t K,
+                        std::mt19937 &rng) {
   Tensor t;
   t.native = gguf_reference::makeNative(f, rows, K, rng);
   t.rows = rows;
@@ -83,7 +83,8 @@ inline Tensor quantized(splash::metal::MetalBackend &backend, gguf_reference::Fm
   return t;
 }
 
-inline Tensor floating(splash::metal::MetalBackend &backend, uint32_t rows, uint32_t K, float scale) {
+inline Tensor floating(splash::metal::MetalBackend &backend, uint32_t rows, uint32_t K, float scale,
+                       std::mt19937 &rng) {
   std::normal_distribution<float> normal(0.0f, scale);
   Tensor t;
   t.rows = rows;
@@ -95,7 +96,7 @@ inline Tensor floating(splash::metal::MetalBackend &backend, uint32_t rows, uint
 }
 
 // bf16 rows in [-1, 1].
-inline std::vector<float> activations(uint64_t elements) {
+inline std::vector<float> activations(uint64_t elements, std::mt19937 &rng) {
   std::uniform_real_distribution<float> unit(-1.0f, 1.0f);
   std::vector<float> values(elements);
   for (float &v : values) v = bf16(unit(rng));
@@ -145,24 +146,20 @@ inline gguf_reference::Fmt fitting(size_t i, uint32_t K) {
   throw std::logic_error("no format fits the row");
 }
 
-// The model of `shape` and format f: gate, up and down in f and the next two
-// formats, cyclically, and the shared expert's in the three after them, each
-// the next that fits its rows; with upInGateFormats, up in the gate's
-// formats; with oneFormat, all six in f.
 // The model of `shape` in `formats` (gate, up, down, shared gate, up, down).
 inline Model makeModel(splash::metal::MetalBackend &backend, const splash::ops::MoeShape &shape,
-                       const std::array<gguf_reference::Fmt, 6> &formats) {
+                       const std::array<gguf_reference::Fmt, 6> &formats, std::mt19937 &rng) {
   const uint32_t hidden = shape.hiddenSize, intermediate = shape.expertIntermediateSize;
   const uint32_t n[3] = {intermediate, intermediate, hidden}, k[3] = {hidden, hidden, intermediate};
   Model m;
   m.shape = shape;
   m.formats = formats;
-  m.router = floating(backend, shape.experts, hidden, 0.05f);
-  if (shape.sharedGate) m.sharedGate = floating(backend, 1, hidden, 0.05f);
+  m.router = floating(backend, shape.experts, hidden, 0.05f, rng);
+  if (shape.sharedGate) m.sharedGate = floating(backend, 1, hidden, 0.05f, rng);
   for (int p = 0; p < 3; ++p) {
-    m.routed[p] = quantized(backend, m.formats[p], shape.experts * n[p], k[p]);
+    m.routed[p] = quantized(backend, m.formats[p], shape.experts * n[p], k[p], rng);
     // A block without a shared expert has no shared segments.
-    if (shape.sharedSlices) m.shared[p] = quantized(backend, m.formats[3 + p], shape.sharedSlices * n[p], k[p]);
+    if (shape.sharedSlices) m.shared[p] = quantized(backend, m.formats[3 + p], shape.sharedSlices * n[p], k[p], rng);
   }
   splash::ops::BlockMoeWeights gguf;
   gguf.router = m.router.segment;
@@ -188,7 +185,10 @@ inline Model makeModel(splash::metal::MetalBackend &backend, const splash::ops::
   m.weights = gguf;
   return m;
 }
-// The six formats of format f's model (makeModel).
+// The six formats of format f's model: gate, up and down in f and the next
+// two formats, cyclically, and the shared expert's in the three after them,
+// each the next that fits its rows; with upInGateFormats, up in the gate's
+// formats; with oneFormat, all six in f.
 inline std::array<gguf_reference::Fmt, 6> modelFormats(const splash::ops::MoeShape &shape, int f,
                                                        bool upInGateFormats, bool oneFormat = false) {
   const uint32_t k[3] = {shape.hiddenSize, shape.hiddenSize, shape.expertIntermediateSize};
@@ -201,9 +201,10 @@ inline std::array<gguf_reference::Fmt, 6> modelFormats(const splash::ops::MoeSha
   }
   return formats;
 }
+// The model of `shape` and format f (modelFormats).
 inline Model makeModel(splash::metal::MetalBackend &backend, const splash::ops::MoeShape &shape, int f,
-                       bool upInGateFormats, bool oneFormat = false) {
-  return makeModel(backend, shape, modelFormats(shape, f, upInGateFormats, oneFormat));
+                       bool upInGateFormats, std::mt19937 &rng) {
+  return makeModel(backend, shape, modelFormats(shape, f, upInGateFormats), rng);
 }
 
 // Whether the matrix tile (ops::MoeConfig::matrixTile) reads experts of `m` by

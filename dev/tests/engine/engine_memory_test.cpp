@@ -2368,7 +2368,8 @@ void testAgingBoundsHowFarShorterArrivalsPassARefusedStart() {
   executor.commandTimes = [](const BatchPlan &, std::span<const ModelBatchItem>) {
     return test::CommandTimes{.wallMilliseconds = kCommandMilliseconds};
   };
-  engine::Engine engine(test::engineConfig({.decodeGapMilliseconds = kGapMilliseconds}), resources, executor, events);
+  engine::Engine engine(test::engineConfig({.scheduling = {.decodeGapMilliseconds = kGapMilliseconds}}), resources,
+                        executor, events);
   guardReleases(storage, engine);
   bool refused = true;
   executor.beginAllocationFailure = metal::AllocationFailure::HostPressure;
@@ -2390,7 +2391,8 @@ void testAgingBoundsHowFarShorterArrivalsPassARefusedStart() {
   }
   const auto overtaken = static_cast<uint32_t>(std::ranges::count_if(events.startIds, [](uint64_t id) { return id >= 100; }));
   // The first turn has no decode cycle before it.
-  const double wait = (model::ExecutionLimits::defaultLanes - 1) * kGapMilliseconds * 1.5 / kCommandMilliseconds;
+  const double wait = (model::ExecutionLimits::defaultLanes - 1) * kGapMilliseconds *
+                      (1.0 + SchedulerConfig{}.decodeShare) / kCommandMilliseconds;
   const auto bound = static_cast<uint32_t>(1 + std::ceil((wait - 1) / 2));
   require(overtaken == bound && !executor.requests.contains(latest) &&
               engine.resourceWaitSnapshot(now).heldBehindRefusal == 1,

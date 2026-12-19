@@ -60,7 +60,8 @@ public:
 private:
   // An edge leads to a branch or directly to a token position. A leaf
   // needs no node: the position gives its depth, up to kLongestMatch. Its
-  // bit 31 marks it, as a request holds far fewer than 2^31 tokens.
+  // bit 31 marks it, as a request holds far fewer than 2^31 tokens (append
+  // refuses more).
   static constexpr uint32_t kLeaf = uint32_t{1} << 31;
   struct Branch final {
     uint32_t token, child;

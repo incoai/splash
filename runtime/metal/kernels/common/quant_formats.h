@@ -670,6 +670,19 @@ inline void quant_register_format_switch(uint format, Body body) {
   }
 }
 #undef QUANT_FORMAT_CASE
+// The two switches as types, for the tiles that pick a format: staged_accumulate_any calls one as an object (its
+// Formats), fused_constants as a type (run).
+struct any_quant_format {
+  template <class Body> void operator()(uint format, Body body) const { quant_format_switch(format, body); }
+  template <class Body> __attribute__((always_inline)) static void run(uint format, Body body) {
+    quant_format_switch(format, body);
+  }
+};
+struct register_quant_format {
+  template <class Body> __attribute__((always_inline)) static void run(uint format, Body body) {
+    quant_register_format_switch(format, body);
+  }
+};
 
 // QUANT_FORMATS lists every format, by its kQuantFormats name, and so does the switch above; QUANT_REGISTER_FORMATS
 // lists exactly those of quant_register_format, and QUANT_WIDE_FORMATS those of quant_wide_format.

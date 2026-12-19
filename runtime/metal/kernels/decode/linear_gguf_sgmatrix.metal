@@ -343,8 +343,8 @@ kernel void decode_linear_gguf_prepare(device const bfloat *input [[buffer(0)]],
                      span, row, lane, input[row * width + k], input[row * width + k + 1]);
 }
 
-// One tensor's tile, whose pipeline takes its epilogue as a constant (GGUF_DECODE_EPILOGUE).
-constant uint kDecodeEpilogue [[function_constant(GGUF_DECODE_EPILOGUE)]];
+// One tensor's tile, whose pipeline takes its epilogue as a constant (GGUF_CONSTANT_DECODE_EPILOGUE).
+constant uint kDecodeEpilogue [[function_constant(GGUF_CONSTANT_DECODE_EPILOGUE)]];
 #define GGUF_SG_KERNEL(F, f, L)                                                                                \
   kernel void gguf_decode_sg_##f##_l##L(                                                                       \
       device const bfloat *table [[buffer(0)]], device const float *sums [[buffer(1)]],                        \

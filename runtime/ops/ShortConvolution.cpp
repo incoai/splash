@@ -17,8 +17,11 @@ namespace {
 constexpr uint32_t kTaps = SHORT_CONVOLUTION_TAPS;
 constexpr uint32_t kStateRows = SHORT_CONVOLUTION_STATE_ROWS;
 // The channels a thread takes, and the most threads a threadgroup, which of a
-// grid of few rows takes fewer, so that they spread over the cores.
-constexpr uint32_t kRun = 4, kMostThreads = 1024, kFewRows = 16, kFewRowsThreads = 64;
+// grid of few tiles takes fewer, so that they spread over the cores: a grid's
+// tiles are its threadgroups of one run of channels, x by z, each a
+// sequence's tile of rows (a verify step's of one row) or the commit's state
+// row of a lane.
+constexpr uint32_t kRun = 4, kMostThreads = 1024, kFewTiles = 16, kFewTilesThreads = 64;
 // The rows a threadgroup takes of a prompt chunk, which it passes down its
 // tile, and of a verify step, whose rows follow their paths.
 constexpr uint32_t kPromptTileRows = 16, kVerifyTileRows = 1;
@@ -29,7 +32,8 @@ struct RunGrid final {
   metal::DispatchSize groups, threads;
 };
 RunGrid runGrid(uint32_t runs, uint32_t x, uint32_t sets, uint32_t z) {
-  const uint32_t threads = std::min((runs + 31) / 32 * 32, uint64_t{x} * z <= kFewRows ? kFewRowsThreads : kMostThreads);
+  const uint32_t threads =
+      std::min((runs + 31) / 32 * 32, uint64_t{x} * z <= kFewTiles ? kFewTilesThreads : kMostThreads);
   return {{x, sets * ((runs + threads - 1) / threads), z}, {threads, 1, 1}};
 }
 // Of a convolution of `shape` over a layout's rows, or of `convolutions` of it.

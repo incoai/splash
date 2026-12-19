@@ -2,11 +2,21 @@
 
 // Checks that throw a message naming what failed.
 
+#include <cstdlib>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 
 namespace splash::test {
+
+// Whether Metal's shader validation is on: MTL_SHADER_VALIDATION set, to
+// anything but nothing or 0. It compiles every kernel to other code, whose
+// values can differ from the plain kernel's by a last bit (or more, where a
+// test says so), and instruments their threadgroup memory.
+[[nodiscard]] inline bool shaderValidation() {
+  const char *value = std::getenv("MTL_SHADER_VALIDATION");
+  return value && *value && std::string_view(value) != "0";
+}
 
 inline void require(bool value, std::string_view message) {
   if (!value) throw std::runtime_error(std::string(message));

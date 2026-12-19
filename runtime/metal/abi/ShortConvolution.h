@@ -12,7 +12,7 @@
 // k rows back (the projection's output, index head * taps + k). The sum
 // plus the row's input, over `divisor`, is rounded to bf16 (the source
 // returns its input's type) before an output adds it to a residual
-// (SHORT_CONVOLUTION_OUTPUT_*).
+// (ops::ShortConvOutput).
 //
 // A sequence's state is the SHORT_CONVOLUTION_TAPS - 1 input rows before its
 // first, oldest first, in bf16 as the projection writes them: rows of a
@@ -41,13 +41,6 @@
 
 // The columns of the state matrices a thread of the commit copies.
 #define SHORT_CONVOLUTION_COMMIT_COLUMNS 8u
-
-// The outputs (ops::ShortConvOutput): bf16(y) as bf16 rows; bf16 of an fp32
-// residual plus bf16(y), a layer's output (short_convolution); fp32 rows of a
-// bf16 residual, or none, plus bf16(y) (short_convolution_sum).
-#define SHORT_CONVOLUTION_OUTPUT_PLAIN 0u
-#define SHORT_CONVOLUTION_OUTPUT_SUM 1u
-#define SHORT_CONVOLUTION_OUTPUT_ROUNDED_SUM 2u
 
 // The convolution of a command's `sequences` sequences of its `rows` rows
 // (sequence s's rows its entry of the command's layout, SplashLaneRows,

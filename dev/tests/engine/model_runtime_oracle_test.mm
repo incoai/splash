@@ -21,6 +21,7 @@
 #include "model/KvCopyRead.hpp"
 #include "model/KvHistoryStream.hpp"
 #include "model/Runtime.hpp"
+#include "model/RuntimeArenas.hpp"
 #include "model/Qwen4Exp.hpp"
 #include "model/Qwen4Steps.hpp"
 #include "model/RuntimeInstrumentation.hpp"
@@ -1449,7 +1450,7 @@ uint64_t requireCapturedWindow(const std::vector<uint8_t> &captured, const std::
 // 1,632, since a command's rows pick some of its kernels and its attention's
 // splits. One that ended at 1024 would hold 544, for which a GPU of 16 cores
 // projects the keys of Qwen3.8-Flash-Next's block index on the ALUs, and from 705
-// on the accelerators (ops::selectFloatTile). The two add their products up in
+// on the accelerators (ops::selectFloatPlan). The two add their products up in
 // another order: with either scan, a few bytes of the pooled keys, which the
 // rows past 2,048 tokens pick their blocks by, then differed, and nothing else.
 //
@@ -1461,7 +1462,9 @@ uint64_t requireCapturedWindow(const std::vector<uint8_t> &captured, const std::
 // (--ane-ffn-fault) can stop it inside the command that captures the states.
 // The command that ends at a captured boundary compares only where no split ran
 // in either: a split cuts a command at half its rows, here at row 1,280 and at
-// 1,296, and the rows between then attend in other splits.
+// 1,296, and the rows between then attend in other splits. A target whose
+// expert tiles follow their routes runs it with every expert tile staged
+// (--siblings-only).
 void requireStatesCapturedInsideCommands(model::Runtime &executor, const kv::PageStorage &pages,
                                          model::QwenStateStorage &states, const ops::AneFfn *aneFfn,
                                          std::span<const uint32_t> chat) {
@@ -7400,8 +7403,10 @@ int main(int argc, char **argv) {
     // second of two chunks), --spill-window PAGES (1), --spill-buffers 1|2
     // (1); --spill-only stops after it. --siblings-only: a branched lane's
     // path against the same step with its tree's other rows replaced
-    // (requirePathsIgnoreTheirSiblings), every expert tile on the staged tile
-    // (BackendInstrumentation::stageExpertTiles), then stop: production's
+    // (requirePathsIgnoreTheirSiblings), and on a target whose expert tiles
+    // follow their routes the states captured inside commands
+    // (requireStatesCapturedInsideCommands), every expert tile on the staged
+    // tile (BackendInstrumentation::stageExpertTiles), then stop: production's
     // expert tiles stay every other check's.
     model::ModelLoadOptions loadOptions;
     if (argc < 3)
@@ -7772,11 +7777,22 @@ int main(int argc, char **argv) {
             "warmup runway fixture failed to recover its KV extent");
     while (states.releaseOneIdle(false)) {
     }
+    // Where experts run the bf16 passes, an expert's only tile of at most GGUF_COLUMN_ROWS rows runs the column tile,
+    // which sums in another order than the matrix and staged tiles (metal/abi/MoE.h, moe_column_tile): a row's expert
+    // output follows how many rows of its command route there. Commands whose later rows differ, as a captured
+    // state's command's do, so leave the rows before them alike only with every expert tile staged.
+    const model::QwenTargetGeometry targetGeometry = model::RuntimeGeometry::from(model, format, stateFormat).target;
+    const bool expertTilesFollowRoutes =
+        targetGeometry.ffnKind == model::QwenFfnKind::SparseMoe && !targetGeometry.moeInt8Experts;
     if (siblingsOnly) {
+      if (expertTilesFollowRoutes)
+        requireStatesCapturedInsideCommands(executor, pages, states, aneFfn.get(), targetTokens->samplingSeed);
       requirePathsIgnoreTheirSiblings(executor, backend, pages, model.descriptor, targetTokens->samplingSeed, states);
       std::cout << "PASS model-runtime-oracle scope=siblings-only model=" << model.name()
-                << " (a branched lane's path computes what it computes whatever its tree's other rows hold, every "
-                   "expert tile on the staged tile)\n";
+                << " (a branched lane's path computes what it computes whatever its tree's other rows hold"
+                << (expertTilesFollowRoutes ? ", and states captured inside commands leave the rows before them alike"
+                                            : "")
+                << ", every expert tile on the staged tile)\n";
       return 0;
     }
     // The engine refuses image requests to a model without vision before they
@@ -7936,7 +7952,10 @@ int main(int argc, char **argv) {
     requireCyclesVerifyTheirOutputLeft(executor);
     requireConstrainedFirstTokensKeepTheirLanes(executor);
     requireThinkingEndVerifiesItsTokens(executor, model);
-    requireStatesCapturedInsideCommands(executor, pages, states, aneFfn.get(), samplingSeedTokens);
+    if (expertTilesFollowRoutes)
+      std::cout << "states_captured_inside_commands=SKIP (the --siblings-only run checks them)\n";
+    else
+      requireStatesCapturedInsideCommands(executor, pages, states, aneFfn.get(), samplingSeedTokens);
     requireCapturesOutliveTheirItems(executor, states, samplingSeedTokens);
     requireDecodeCaptureMatchesTheLane(executor, states, samplingSeedTokens);
     requireCaptureInsideItsPathMatchesExactRows(executor, states, samplingSeedTokens);

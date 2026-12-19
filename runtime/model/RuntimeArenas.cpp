@@ -23,8 +23,7 @@ std::array<uint64_t, targetTensorCount> targetTensorBytes(const QwenTargetGeomet
   // The GDN layers' scratch, which a target without them has none of.
   const uint64_t gdnRows = target.stateLayout.layers ? rows : 0;
   put(TargetTensor::GdnPacked, bytesFor<uint16_t>(gdnRows * target.packedGdnWidth));
-  // Each row's keys and its queries (ops::GdnPrefillBuffers::keyRows).
-  put(TargetTensor::GdnKeys, bytesFor<uint16_t>(gdnRows * 2 * target.gdnKeyWidth()));
+  put(TargetTensor::GdnKeyRows, bytesFor<uint16_t>(gdnRows * target.gdnKeyRowsWidth()));
   put(TargetTensor::GdnValues, bytesFor<uint16_t>(gdnRows * target.attentionWidth));
   put(TargetTensor::GdnDecay, bytesFor<float>(gdnRows * target.gdnValueHeads));
   put(TargetTensor::GdnBeta, bytesFor<uint16_t>(gdnRows * target.gdnValueHeads));
@@ -96,13 +95,13 @@ TargetRows decodeTargetRows(const RuntimeGeometry &geometry, const ops::Executio
   const QwenTargetGeometry &target = geometry.target;
   // The attention of a step of its lanes, and the MoE plan of every step of
   // up to its most rows.
-  TargetRows shape{.rows = stepStorageRows(target.stepRows()),
+  TargetRows shape{.rows = target.stepStorageRows(),
                    .chunks = 1,
-                   .chunkRows = stepStorageRows(target.stepRows()),
+                   .chunkRows = target.stepStorageRows(),
                    .lanes = target.lanes,
                    .attention = attentionWorkspace(geometry, operators, ops::StepKind::Decode),
                    .moe = {},
-                   .stepSplits = target.lanes > 1 && target.kvLayout.reads == kv::Reads::EveryPage &&
+                   .stepSplits = ops::decodeStepSplits(target.lanes, target.kvLayout.reads) &&
                                  std::visit([](const auto &layout) { return layout.relativeAttention().empty(); },
                                             geometry.layout)};
   if (target.ffnKind == QwenFfnKind::SparseMoe)
@@ -382,7 +381,8 @@ uint64_t decodeArenaBaseBytes(const RuntimeGeometry &geometry,
   const uint32_t draftLanes = draftArenaLanes(geometry, operators);
   for (uint32_t index = 0; index < sizes.size(); ++index) {
     const auto tensor = static_cast<DecodeTensor>(index);
-    const uint32_t shares = decodeTensorLanes(tensor, draftRowTensor(tensor) ? draftLanes : geometry.target.lanes);
+    const uint32_t shares =
+        decodeTensorShares(tensor, decodeTensorArenaLanes(tensor, geometry.target.lanes, draftLanes));
     bytes = checkedAdd(bytes, alignUp(checkedMultiply(sizes[index], shares, "decode tensor")), "decode arena");
   }
   return bytes;

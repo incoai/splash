@@ -64,10 +64,10 @@ struct SplitChoice final {
                                     uint32_t cores, Passes passes = Passes::Two) noexcept;
 
 // Whether the oQh tiles stage their decoded weights in threadgroup memory
-// (trellis_strip_sums Staged): on a family without the matrix tile, whose
+// (trellis_strip_sums Staged): on a family whose lanes are pairs, whose
 // matmul2d operand holds no runs of four inputs (Apple9's, inputs 8 apart).
 [[nodiscard]] inline bool trellisStaged(const KernelCalibration &calibration) noexcept {
-  return !calibration.projection.matrixSplits;
+  return calibration.matmulLanes == MatmulLanes::Pairs;
 }
 
 // The most rows `step`'s plans of units the matrix tile does not take run on
@@ -76,9 +76,9 @@ struct SplitChoice final {
 // plan may run the int8 prefill tile, whatever its unit.
 [[nodiscard]] uint32_t decodeTileRows(const ProjectionCalibration &p, StepKind step) noexcept;
 // Whether a bf16 plan of `rows` rows of `matrix` runs the prefill tile rather
-// than the matrix tile, on a device whose row has that one
-// (ProjectionCalibration::matrixSplits), a decode step's or a prompt chunk's
-// alike (MatrixLaw): never in one row group of the matrix tile.
+// than the matrix tile, on a device that runs that one (MatmulLanes::Quads), a
+// decode step's or a prompt chunk's alike (MatrixLaw): never in one row group
+// of the matrix tile.
 [[nodiscard]] bool prefillTakes(const KernelCalibration &calibration, uint32_t rows, LinearMatrix matrix,
                                 const UnitFormats &unit) noexcept;
 // Whether the int8 decode tiles take `splits` K partitions of K = k: whole
@@ -133,18 +133,19 @@ struct SplitChoice final {
 // simdgroups. Every stack writes the same bits.
 [[nodiscard]] uint32_t int8PrefillStack(const KernelCalibration &calibration, uint32_t rows, uint32_t columns,
                                         uint32_t k, uint32_t formatId) noexcept;
-// The tile of a float projection of `rows` rows into `outputSize` columns of
-// rows in `formatId` (QuantizedSegment::rows).
-[[nodiscard]] FloatTile selectFloatTile(const KernelCalibration &calibration, uint32_t rows, uint32_t outputSize,
-                                        uint32_t formatId) noexcept;
-// What of a float projection's tile its rows decide (selectFloatTile): the
+// How a float projection of `rows` rows of `inputSize` inputs into
+// `outputSize` columns of rows in `formatId` (QuantizedSegment::rows) runs:
+// on the accelerator tile where its grid fills the cores (in
+// FloatTileCalibration's half tiles per core) and that tile runs its rows and
+// inputs (floatAcceleratorRuns), else on the simdgroup tile; its grid with
+// its row tiles on x from FloatTileCalibration::rowsFirstFromBytes of input
+// rows.
+[[nodiscard]] FloatPlan selectFloatPlan(const KernelCalibration &calibration, uint32_t rows, uint32_t outputSize,
+                                        uint32_t formatId, uint32_t inputSize) noexcept;
+// What of a float projection's tile its rows decide (selectFloatPlan): the
 // accelerator tile's 64-row tiles they fill, none where the device has no
-// accelerator or they are fewer than its fewest rows.
-[[nodiscard]] uint32_t floatTileRows(const FloatTileCalibration &calibration, uint32_t rows) noexcept;
-// Whether the grid of a float projection of `rows` rows of `inputSize` inputs,
-// on either tile, lies with its row tiles on x
-// (FloatTileCalibration::rowsFirstFromBytes): the same bits either way.
-[[nodiscard]] bool floatRowsFirst(const FloatTileCalibration &calibration, uint32_t rows, uint32_t inputSize) noexcept;
+// accelerators (MatmulLanes::Pairs) or they are fewer than its fewest rows.
+[[nodiscard]] uint32_t floatTileRows(const KernelCalibration &calibration, uint32_t rows) noexcept;
 
 // The router format a MoE target's plans follow: one plan per step serves
 // every block (QwenTarget.cpp), at the format of most routers' rows, F32 for
@@ -153,8 +154,8 @@ struct SplitChoice final {
 // Whether the int8 expert passes take the blocks of `shape`: a routing they
 // compile (one or two shared slices, SiLU's activation), and each
 // projection's routed and shared experts, in every block, in one format they
-// take (quant_moe_int8_format): what the weights' files say, before and after
-// they load. Whether the experts stream is the start's choice
+// take (quant_moe_int8_format), the gate's and the up's the same one: what the
+// weights' files say, before and after they load. Whether the experts stream is the start's choice
 // (RuntimeGeometry::from takes it); MoeShape::int8Experts is both.
 [[nodiscard]] bool moeInt8Experts(const MoeShape &shape, std::span<const BlockMoeWeights *const> blocks) noexcept;
 // Whether most of the blocks' routed gate, up and down tensors are in grid

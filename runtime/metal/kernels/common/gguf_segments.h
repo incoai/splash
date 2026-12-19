@@ -1,4 +1,5 @@
 #pragma once
+#include "metal/abi/Gguf.h"
 #include "metal/kernels/common/quant_formats.h"
 
 // Fused projections (qkv|z|ab, q|k|v; ops::Linear): up to three column segments of any formats in one dispatch, so
@@ -25,35 +26,28 @@
   GGUF_SEGMENT_PLANE(w1, w1);                                                                                      \
   GGUF_SEGMENT_PLANE(meta, m)
 
-// The formats a pipeline decodes, its function constants 0-2 (ops::Linear: each of its dispatch's formats once, in
-// ascending order, the last repeated past them): fused_formats runs body(F()) with the format type of `format`, one
-// body per distinct format; an id the pipeline does not decode decodes as its first, so every id runs one body. The
-// GPU compiler builds the code, and allocates the registers, of these formats alone.
-constant uint kFusedFormat0 [[function_constant(0)]];
-constant uint kFusedFormat1 [[function_constant(1)]];
-constant uint kFusedFormat2 [[function_constant(2)]];
-struct fused_formats {
-  template <class Body> void operator()(uint format, Body body) const {
-    if (kFusedFormat2 != kFusedFormat1 && format == kFusedFormat2) quant_format_switch(kFusedFormat2, body);
-    else if (kFusedFormat1 != kFusedFormat0 && format == kFusedFormat1) quant_format_switch(kFusedFormat1, body);
-    else quant_format_switch(kFusedFormat0, body);
+// The formats a pipeline decodes, its function constants GGUF_CONSTANT_FORMAT0-2 (metal/abi/Gguf.h; ops::Linear: each
+// of its dispatch's formats once, in ascending order, the last repeated past them): fused_constants<Switch> runs
+// Switch()(c, body) with the constant c that `id` equals, its first where it equals none, so every id runs one body,
+// one per distinct constant. The GPU compiler builds the code, and allocates the registers, of these formats alone.
+constant uint kFusedFormat0 [[function_constant(GGUF_CONSTANT_FORMAT0)]];
+constant uint kFusedFormat1 [[function_constant(GGUF_CONSTANT_FORMAT1)]];
+constant uint kFusedFormat2 [[function_constant(GGUF_CONSTANT_FORMAT2)]];
+template <class Switch> struct fused_constants {
+  template <class Body> void operator()(uint id, Body body) const {
+    if (kFusedFormat2 != kFusedFormat1 && id == kFusedFormat2) Switch::run(kFusedFormat2, body);
+    else if (kFusedFormat1 != kFusedFormat0 && id == kFusedFormat1) Switch::run(kFusedFormat1, body);
+    else Switch::run(kFusedFormat0, body);
   }
 };
-// As fused_formats, among the formats Apple9's register tile takes (quant_register_format).
-struct fused_register_formats {
-  template <class Body> void operator()(uint format, Body body) const {
-    if (kFusedFormat2 != kFusedFormat1 && format == kFusedFormat2) quant_register_format_switch(kFusedFormat2, body);
-    else if (kFusedFormat1 != kFusedFormat0 && format == kFusedFormat1)
-      quant_register_format_switch(kFusedFormat1, body);
-    else quant_register_format_switch(kFusedFormat0, body);
+// body(c) with the oQh code (metal/abi/Trellis.h) c as it is.
+struct trellis_code_value {
+  template <class Body> __attribute__((always_inline)) static void run(uint code, thread const Body &body) {
+    body(code);
   }
 };
-// The oQh codes (metal/abi/Trellis.h) a pipeline decodes, in the same constants: body(code) with the constant
-// `code` equals, a code the pipeline does not decode as its first.
-struct trellis_codes {
-  template <class Body> void operator()(uint code, Body body) const {
-    if (kFusedFormat2 != kFusedFormat1 && code == kFusedFormat2) body(kFusedFormat2);
-    else if (kFusedFormat1 != kFusedFormat0 && code == kFusedFormat1) body(kFusedFormat1);
-    else body(kFusedFormat0);
-  }
-};
+// body(F()) with the format type of a segment's format, of any format or among those Apple9's register tile takes
+// (quant_register_format); body(code) with an oQh pipeline's code.
+using fused_formats = fused_constants<any_quant_format>;
+using fused_register_formats = fused_constants<register_quant_format>;
+using trellis_codes = fused_constants<trellis_code_value>;

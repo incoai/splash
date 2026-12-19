@@ -56,7 +56,8 @@
 // What a row's mixes leave for its gates: each message's coefficients of the
 // pass before's states (its softmax weight of a state times the state's
 // inverse RMS) and its inverse RMS, and the inverse RMS of each of the row's
-// mixed inputs, a mixer's up to three and then its FFN's one.
+// mixed inputs in the slot of its query of the mix that writes them: a
+// mixer's up to three, its FFN's one in slot 0. No mix writes the last slot.
 struct MessageGateRow {
   float coefficients[MESSAGE_GATE_MESSAGES][MESSAGE_GATE_MESSAGE_STATES];
   float message_inverse[MESSAGE_GATE_MESSAGES];

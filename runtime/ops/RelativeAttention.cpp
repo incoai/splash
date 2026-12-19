@@ -1,10 +1,11 @@
 #include "ops/RelativeAttention.hpp"
 
+#include "Bfloat16.hpp"
 #include "ops/AttentionPlanning.hpp"
 #include "ops/BufferExtent.hpp"
 
 #include <algorithm>
-#include <bit>
+#include <cmath>
 #include <limits>
 #include <stdexcept>
 #include <string>
@@ -16,15 +17,10 @@ namespace splash::ops {
 namespace {
 
 constexpr uint32_t kStates = SPLASH_RELATIVE_ATTENTION_STATES;
-static_assert(RelativeAttention::kQueryHeads ==
-                  SPLASH_RELATIVE_ATTENTION_GROUP * RelativeAttention::kKvHeads,
-              "a KV head's fused rows are its group's query heads'");
 static_assert(SPLASH_RELATIVE_ATTENTION_PARTS(kNarrowLaneRows) == 1, "a lane of the narrow cap's rows is one part");
 // The grid's threads: a simdgroup per 32 of a head's dimensions.
 constexpr metal::DispatchSize kPartThreads{RelativeAttention::kHeadDimension, 1, 1};
-// The least pages a part's step takes (relative_attention.metal's forms): one
-// page takes it as long.
-constexpr uint32_t kStepPages = 2;
+constexpr uint32_t kStepPages = SPLASH_RELATIVE_ATTENTION_STEP_PAGES;
 
 void requireLayout(kv::Layout layout) {
   if (!RelativeAttention::stores(layout)) throw std::invalid_argument("no relative attention kernel for layout");
@@ -32,13 +28,6 @@ void requireLayout(kv::Layout layout) {
 
 // A layout's KV path commit kernel.
 std::string commitKernel(kv::Layout layout) { return "relative_attention_" + kernelFormat(layout) + "_commit"; }
-
-// The nearest bf16 value, ties to even.
-uint16_t nearestBfloat16(float value) {
-  const uint32_t bits = std::bit_cast<uint32_t>(value);
-  return static_cast<uint16_t>((bits + 0x7fffU + ((bits >> 16) & 1U)) >> 16);
-}
-float ofBfloat16(uint16_t value) { return std::bit_cast<float>(uint32_t{value} << 16); }
 
 } // namespace
 
@@ -63,11 +52,12 @@ bool RelativeAttention::writeBiasTable(std::span<const float> bias, std::span<ui
   for (uint32_t distance = 0; distance < kExtent; ++distance)
     for (uint32_t state = 0; state < kStates; ++state) {
       const float value = bias[distance * kStates + state];
-      const uint16_t high = nearestBfloat16(value), rest = nearestBfloat16(value - ofBfloat16(high));
+      if (!std::isfinite(value)) throw std::invalid_argument("a relative bias is not finite");
+      const uint16_t high = roundBfloat16(value), rest = roundBfloat16(value - widenBfloat16(high));
       const uint64_t entry = uint64_t{SPLASH_RELATIVE_ATTENTION_TABLE_TOP - distance} * kStates + state;
       table[entry] = high;
       table[uint64_t{SPLASH_RELATIVE_ATTENTION_TABLE_ROWS} * kStates + entry] = rest;
-      low |= ofBfloat16(rest) != 0.0f;
+      low |= widenBfloat16(rest) != 0.0f;
     }
   return low;
 }
@@ -92,10 +82,9 @@ RelativeAttentionPlan RelativeAttention::plan(std::span<const kv::ChunkedPrefill
                                               StepKind step, std::optional<uint32_t> splits) {
   requireLayout(layout);
   static_cast<void>(commandRows(sequences, layout));
-  if (variant != RelativeAttentionVariant{.positionScaled = true} &&
-      variant != RelativeAttentionVariant{.windowTokens = kWindowTokens})
-    throw std::invalid_argument("no relative attention kernel for the variant: a full layer's whole history is "
-                                "position-scaled, a sliding layer's window unscaled");
+  if (variant.windowTokens && variant.windowTokens != kWindowTokens)
+    throw std::invalid_argument("no relative attention kernel for the variant: a full layer attends its whole "
+                                "history, a sliding layer its window");
   if (splits && (!*splits || *splits > SPLASH_RELATIVE_ATTENTION_SPLITS))
     throw std::invalid_argument("relative attention takes 1 to 32 splits");
   const bool decode = step == StepKind::Decode;
@@ -104,7 +93,7 @@ RelativeAttentionPlan RelativeAttention::plan(std::span<const kv::ChunkedPrefill
     for (const kv::ChunkedPrefillParams &chunk : sequences)
       if (chunk.chunk_tokens != sequences.front().chunk_tokens || chunk.chunk_tokens > SPLASH_TARGET_VERIFY_ROWS)
         throw std::invalid_argument("a decode step's lanes share a lane cap of at most a verify block's rows");
-  RelativeAttentionPlan plan(layout, step, variant);
+  RelativeAttentionPlan plan(layout, step);
   const AttentionWorkspace slot = attentionWorkspace(SPLASH_RELATIVE_ATTENTION_PART_ROWS, kHeadDimension);
   const uint64_t slots = std::min({capacity.partialsBytes / slot.partialsBytes,
                                    capacity.statisticsBytes / slot.statisticsBytes, uint64_t{kDispatchSlots}});
@@ -116,6 +105,9 @@ RelativeAttentionPlan RelativeAttention::plan(std::span<const kv::ChunkedPrefill
   const uint32_t int8FromPages = int8Activations == Int8Activations::On && layout.format == kv::Format::Int8
                                      ? calibration.int8QueriesFromPages
                                      : kNever;
+  // relative_attention.metal compiles INT8 queries in the quads layout alone.
+  if (int8FromPages != kNever && calibration.matmulLanes != MatmulLanes::Quads)
+    throw std::invalid_argument("no relative attention kernel scores INT8 queries in this family's matmul lanes");
   if (!decode && !splits)
     plan.passPages_ = calibration.chunkPassBytes / (2 * kv::kPageTokens * layout.dataBytesPerTokenHead());
   // The pages every part of the sequences reads, of which each takes its share
@@ -133,10 +125,15 @@ RelativeAttentionPlan RelativeAttention::plan(std::span<const kv::ChunkedPrefill
           std::min<uint64_t>(slots / groups, (pages[s] + kStepPages - 1) / kStepPages), 1,
           SPLASH_RELATIVE_ATTENTION_SPLITS));
       const ChunkRuns runs = chunkRuns(part, calibration.cores, kHeadDimension, groups, pages[s], plan.passPages_);
+      // Each part's last split combines it, where a dense chunk's sequences take
+      // a reduce each: chunkSplits counts one for a sequence's parts, or for as
+      // many of all the sequences' as the GPU has cores.
+      const uint64_t combined = std::max<uint64_t>(
+          groups, std::min<uint64_t>((work + pages[s] - 1) / pages[s], calibration.cores));
       // A sequence that reads its history in passes takes one split of it.
       sequence.passes = runs.passes;
       sequence.splits = runs.passes > 1 ? 1
-                                        : chunkSplits(part, calibration.cores, kHeadDimension, groups, pages[s], work,
+                                        : chunkSplits(part, calibration.cores, kHeadDimension, combined, pages[s], work,
                                                       runs.fewestSplits, most);
     }
     sequence.splits = static_cast<uint32_t>(std::min<uint64_t>(sequence.splits, pages[s]));
@@ -144,7 +141,7 @@ RelativeAttentionPlan RelativeAttention::plan(std::span<const kv::ChunkedPrefill
   }
   const auto kernel = [&](bool int8Queries) {
     return "relative_attention_" + (int8Queries ? std::string("q8q") : kernelFormat(layout)) +
-           (calibration.relativePairs ? "_pairs" : "") + (decode ? "_lanes" : "") +
+           (calibration.matmulLanes == MatmulLanes::Pairs ? "_pairs" : "") + (decode ? "_lanes" : "") +
            (variant.windowTokens ? "_w" + std::to_string(variant.windowTokens) : "");
   };
   plan.pipeline_ = kernel(reads >= int8FromPages);

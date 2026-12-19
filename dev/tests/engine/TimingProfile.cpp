@@ -209,12 +209,11 @@ const TimingProfile k48G27B = [] {
 // the split's least rows, 62 ms and 1.40 ms a row within 20 ms of them (one
 // deviation), and 1,053 from them, 250 ms and 1.03 ms a row and 1.15 ms per 1e6
 // pairs within 62 ms. Beside k48G27B's shapes of the same commands it prices
-// the fixed part the split's commands pay, which sizes contended units
-// (Scheduler::unitMilliseconds). Decode the cycles' mean wall by width over
-// the same levels' /status samples, one to eight lanes, and 12 ms a lane more.
-// In 15 minutes of the scenario's clients at 1, 2, 4, 8 and 16, 1.8.2's
-// scheduler on these costs gave 34, 40, 42, 44 and 44 tok/s where the Mac gave
-// 34, 40, 40, 42 and 41.
+// the fixed part the split's commands pay. Decode the cycles' mean wall by
+// width over the same levels' /status samples, one to eight lanes, and 12 ms a
+// lane more. In 15 minutes of the scenario's clients at 1, 2, 4, 8 and 16,
+// 1.8.2's scheduler on these costs gave 34, 40, 42, 44 and 44 tok/s where the
+// Mac gave 34, 40, 40, 42 and 41.
 const TimingProfile k48G27BLoad = [] {
   TimingProfile profile = k48G27B;
   profile.name = "48g-27b-load";

@@ -35,7 +35,7 @@ from dev.tests.tool_output import (
 )
 from install import families
 from server import backend as backend_api
-from server import constraints, tool_schema
+from server import constraints, serve_options, tool_schema
 from server import output as model_output
 from server import protocol as wire
 from server import server as api
@@ -1055,7 +1055,10 @@ class FlintPromptTests(unittest.TestCase):
         )
         backend.post_processor = processors.ByteLevel(trim_offsets=False)
         cache = PromptTokenizer(
-            tokenizer, FLINT.message_boundary, fixtures.NATIVE_CONTEXT, 4
+            tokenizer,
+            FLINT.message_boundary,
+            fixtures.NATIVE_CONTEXT,
+            serve_options.DEFAULT_CONCURRENT_REQUESTS,
         )
         self.assertTrue(cache.enabled)
         first = "<|user|>" + "Paris 12345 " * 400 + "<|assistant|>"
@@ -1983,7 +1986,10 @@ class InklingPromptTests(unittest.TestCase):
     def test_prompt_tokens_are_reused_after_the_last_message(self):
         tokenizer = inkling2_tokenizer()
         cache = PromptTokenizer(
-            tokenizer, INKLING2.message_boundary, fixtures.NATIVE_CONTEXT, 4
+            tokenizer,
+            INKLING2.message_boundary,
+            fixtures.NATIVE_CONTEXT,
+            serve_options.DEFAULT_CONCURRENT_REQUESTS,
         )
         self.assertTrue(cache.enabled)
         first = "<|message_user|>" + TEXT + "Paris 12345 " * 400 + END

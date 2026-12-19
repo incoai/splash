@@ -25,12 +25,12 @@ struct ShortConvolutionCaptured {
 // command's first row, rows p.input_stride values apart), before the
 // sequence's first row from its state (its channels from `state_column`, the
 // tape's too). The sum of the taps' products and the row's input, over the
-// divisor, is rounded to bf16 and written as the output asks: Out bf16
-// (SHORT_CONVOLUTION_OUTPUT_PLAIN, or ROUNDED_SUM of an fp32 residual) or fp32
-// (SUM of a bf16 residual or none); Residual is the other type. A prompt's
-// rows are a chain, whose inputs a thread reads once and passes down its
-// tile; the tile that holds a sequence's last row writes its state after its
-// rows (write_state), and one that holds the last of a capture's rows the
+// divisor, is rounded to bf16 and written as the output asks
+// (ops::ShortConvOutput): Out bf16 (Plain, or RoundedSum of an fp32 residual)
+// or fp32 (Sum of a bf16 residual or none); Residual is the other type. A
+// prompt's rows are a chain, whose inputs a thread reads once and passes down
+// its tile; the tile that holds a sequence's last row writes its state after
+// its rows (write_state), and one that holds the last of a capture's rows the
 // capture's. A verify block's rows (p.tree, a row's place in `tree`) count
 // back along their paths and copy their input into the tape, which the commit
 // reads; a prompt's bind another buffer for the tree and the tape, which they
@@ -59,7 +59,7 @@ inline void short_convolution_tile(device const bfloat *input, uint state_column
                                                             : state + ulong(kStateRows + t) * p.state_stride);
   };
   if (!p.captures_only) {
-    const ShortConvolutionTaps weights(taps, c);
+    const ShortConvolutionTaps<float4> weights(taps, c);
     // Every channel of a dynamic head shares the row's taps of the head.
     device const bfloat *dynamic = dynamic_taps + (p.heads ? c / (p.channels / p.heads) : 0u) * SHORT_CONVOLUTION_TAPS;
     bfloat4 back1 = 0.0bf, back2 = 0.0bf, back3 = 0.0bf;
@@ -74,17 +74,14 @@ inline void short_convolution_tile(device const bfloat *input, uint state_column
       if (p.tree) {
         const uint path = tree[packed].ancestors;
         const int depth = int(tree[packed].depth);
-        const auto along = [&](int k) __attribute__((always_inline)) {
-          return at(depth >= k ? int(splash_path_row(path, uint(depth - k))) : depth - k);
-        };
-        back1 = along(1);
-        back2 = along(2);
-        back3 = along(3);
+        back1 = at(short_convolution_back(path, depth, 1));
+        back2 = at(short_convolution_back(path, depth, 2));
+        back3 = at(short_convolution_back(path, depth, 3));
       }
       const float4 row_taps =
           p.heads ? float4(*reinterpret_cast<device const bfloat4 *>(dynamic + ulong(packed) * p.dynamic_stride))
                   : float4(0.0f);
-      const float4 y = short_convolution_quad(weights, row_taps, own, back1, back2, back3, p.divisor);
+      const float4 y = short_convolution_y(weights, row_taps, own, back1, back2, back3, p.divisor);
       const ulong i = ulong(packed) * p.channels + c;
       const float4 before =
           p.residual ? float4(*reinterpret_cast<device const vec<Residual, 4> *>(residual + i)) : float4(0.0f);

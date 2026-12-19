@@ -1,6 +1,7 @@
 #pragma once
 
 #include "metal/CommandGraph.hpp"
+#include "metal/abi/GDN.h"
 #include "ops/LaneRows.hpp"
 #include "ops/LaneTable.hpp"
 #include "ops/Linear.hpp"
@@ -204,15 +205,16 @@ public:
   // buffers.linearScratch when it is not Plain, the table rows of the step's
   // rows, and throws when the scratch cannot hold it.
   // Each threadgroup, a value head of a lane, runs `simdgroups` simdgroups:
-  // 8, or 16 (decodeSimdgroups), the same bits.
+  // SPLASH_GDN_DECODE_SIMDGROUPS, or 16 (decodeSimdgroups), the same bits.
   static PreparedInput addDecode(metal::CommandGraph &graph, GdnDecodeBuffers buffers,
                                  GdnShape shape, uint32_t layer,
                                  GdnStateStrides state,
                                  GdnHeadOrder order,
-                                 LinearInput input, uint32_t simdgroups = 8);
+                                 LinearInput input, uint32_t simdgroups = SPLASH_GDN_DECODE_SIMDGROUPS);
   // The simdgroups of a decode step's threadgroups over `lanes` lanes on
   // `cores` GPU cores: `ownCoreSimdgroups` (KernelCalibration::gdn) where the
-  // step's threadgroups are no more than the cores, else 8.
+  // step's threadgroups are no more than the cores, else
+  // SPLASH_GDN_DECODE_SIMDGROUPS.
   [[nodiscard]] static uint32_t decodeSimdgroups(const GdnShape &shape, uint32_t lanes, uint32_t cores,
                                                  uint32_t ownCoreSimdgroups) noexcept;
   // The state after the first `rows` rows of the path a lane retained of a

@@ -11,6 +11,7 @@
 
 #include "model/Inkling2Loop.hpp"
 #include "model/QwenTarget.hpp"
+#include "ops/RelativeAttention.hpp"
 
 #include <cstdint>
 #include <vector>
@@ -35,9 +36,10 @@ namespace splash::model {
 // (ops::RelativeAttention::kCountersBytes, zero between layers); and a decode
 // step's convolution inputs of every application, rows of stateColumns()
 // values, which its commit reads, and, for prompts too, each weight layer's
-// bias table (ops::RelativeAttention::writeBiasTable), which the target
-// writes. Non-overlapping mix/gate and attention tensors share one
-// page-aligned transient region past the persistent tensors.
+// bias table (ops::RelativeAttention::writeBiasTable), which the steps write
+// from the weights (Inkling2LoopSteps::writeConstants). Non-overlapping
+// mix/gate and attention tensors share one page-aligned transient region
+// past the persistent tensors.
 struct Inkling2LoopScratch final {
   metal::MetalBuffer stack;
   metal::MetalBuffer previous;
@@ -68,17 +70,25 @@ struct Inkling2LoopScratch final {
 class Inkling2LoopSteps final {
 public:
   // Scratch for prefill commands of up to `prefillChunks` chunks of a
-  // target of `geometry` whose loop is `shape`.
+  // target of `geometry` whose loop is `shape`, its zeros written.
   Inkling2LoopSteps(const QwenTargetGeometry &geometry, const Inkling2LoopShape &shape, metal::MetalBackend &backend,
                     uint32_t prefillChunks);
   [[nodiscard]] static QwenTargetScratchBytes scratchBytes(const QwenTargetGeometry &geometry,
                                                            const Inkling2LoopShape &shape, uint32_t prefillChunks);
   [[nodiscard]] QwenTargetScratchBytes allocatedBytes() const noexcept;
   // Its whole buffers, and what a step finds in them before any writes
-  // there: at construction, and again once their memory came back
-  // (QwenTarget::scratchBuffers, writeScratchConstants).
+  // there, which its target writes at construction and again once their
+  // memory came back (QwenTarget::scratchBuffers, writeScratchConstants):
+  // the zeros, and each weight layer's bias table from `weights`, which come
+  // back before the scratch does (engine::ReleasableMemory), with whether
+  // its second rows hold anything (bias).
   [[nodiscard]] std::vector<metal::MetalBuffer> buffers() const;
-  void writeConstants() const;
+  void writeConstants(const Inkling2LoopWeights &weights);
+  // Weight layer `layer`'s bias as the attention's kernels read it: its
+  // table, in the decode scratch, which a prompt chunk's attention reads too,
+  // and whether its second rows hold anything (ops::RelativeAttentionBias),
+  // as writeConstants wrote them.
+  [[nodiscard]] const ops::RelativeAttentionBias &bias(uint32_t layer) const noexcept { return biases_[layer]; }
 
   // Chunk `index`'s scratch of a prefill command.
   [[nodiscard]] Inkling2LoopScratch prefillScratch(uint32_t index) const;
@@ -95,6 +105,9 @@ public:
   };
 
 private:
+  // The zeros and counters every step finds zero.
+  void writeZeros() const;
+
   QwenTargetGeometry geometry_;
   Inkling2LoopShape shape_;
   metal::MetalBackend &backend_;
@@ -103,6 +116,9 @@ private:
   metal::MetalBuffer decode_;
   std::vector<Placed> prefillTensors_;
   std::vector<Placed> decodeTensors_;
+  // Each weight layer's bias: its table, a view of the decode scratch's, and
+  // its flag (writeConstants).
+  std::vector<ops::RelativeAttentionBias> biases_;
 };
 
 } // namespace splash::model

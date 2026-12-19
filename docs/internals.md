@@ -148,7 +148,18 @@ or a held assembly has in its own name, one of a volume not mounted and one
 whose link cannot be looked at, as in a folder the user has not let the app
 read (Documents, Desktop, Downloads), keep their snapshots. To tell, a removal
 or an update looks at those links, and in the app macOS may first ask the user
-to let it read such a folder. It reports
+to let it read such a folder. The files an installation of another models
+root of the account links stay as well, with or without a pin: a removal or
+an update reads the records of the assemblies in the app's models root,
+`~/Library/Application Support/Splash/models`, where an earlier release's
+installations may have left no record, and in the models root of each link
+`pin-owners` records, but for a root gone from its recorded volume and for a
+standalone LoRA's or draft's record, which names its own folder in a Hub
+snapshot and no models root. While one of those roots or records cannot be
+read, as on a volume not mounted at its place, in a folder the app may not
+read or where a record is damaged, no Hub cache file goes, as while a record
+of this root cannot be read, and a removal reports 0 bytes, which the app
+words as "Its files stayed: other models or tools use them." `remove` reports
 `{"event": "removed", "bytes": FREED}` on stdout; it fails as `prepare` does
 until a link is gone, and a failure to free files after that is a warning.
 `prepare --json-progress` reports what it did last as
@@ -545,7 +556,7 @@ layer, and its target (`Inkling2LoopTarget.hpp`) runs its own operators; a
 decode step's MoE combine also runs the FFN's convolution along the lanes'
 trees, in the combine's dispatch, a lane's rows a threadgroup's, which pass
 their combined values through threadgroup memory
-(`ops::MoeCombineConvolution`): the bits the combine and the convolution
+(`ops::MoE::addCombineConvolution`): the bits the combine and the convolution
 write apart. Its FFN mix likewise runs the mixer's output convolution, each
 row's threadgroup its row's before it mixes it, a thread the four columns it
 then mixes (`ops::BlockResidualStates::convolution`, the `_convolved`
@@ -723,8 +734,8 @@ measures each class of 32 rows past 64, whose halves of the prefill tile those
 compute), plus, for
 each of the step's passes over a thousand tokens of a lane's history, the
 cost k its cycles fit (`model::StepCosts::observeContext`), and, while a
-prefill of the cycle's priority or a higher one waits, among the T whose cost
-is within the cycle bound (`EngineConfig::decodeCycleBoundMilliseconds`,
+prefill of the cycle's priority waits, among the T whose cost
+is within G, the decode gap target (`SchedulerConfig::decodeGapMilliseconds`,
 `BatchPlan::cycleBoundMilliseconds`), or a row a lane where no more rows are;
 a lane holds at most eight of them unless the lanes' chances give one lane
 more, and sixteen then, which the selector packs in lane order. Beside other
@@ -823,6 +834,30 @@ layer (`ops::PagedAttention::addPathCommit`, reading acceptance's
 block indexer reads the same layout and keeps each row to its path
 ([Sparse attention](#sparse-attention)).
 
+### Shader validation
+
+The Metal tests run under shader validation (`MTL_SHADER_VALIDATION=1`), which
+checks every access against its buffer in kernels it compiles instrumented. On
+macOS 27 it also loses values a lane holds in registers or its own arrays: sums
+stored as zero, a load through a parameter's address that a closure held read as
+zero, a whole row group computed wrong, on the 12-core M6 even alone on the GPU,
+and never in a run without it ([kernel tests](#code-and-api-boundaries) compare
+bits without it). Kernels take shapes that keep them right under it, each noted
+where it is with its symptom, machine and cost: sums moved into threadgroup
+memory before their device stores (`gguf_prefill_rows`), fewer values held in a
+lane (the GDN decode fold of a cached state), helpers kept out of line (the MoE
+passes' column tiles, `moe_column_sums`, and staged gate/up tiles), parameters
+captured by value (`gguf_decode_int8`), group offsets taken past the first row
+group (`gguf_decode`), staged K partitions that start on an even step
+(`stagedTakesSplits`), a dispatch a format on Apple9's prefill tile, Q8_0's d
+loaded at the int8 tile's fold (2-11% of the 35B's projections' time),
+IQ1_M's scales parsed by each lane and the matmul lanes' element offsets in 32
+bits (`MatmulLaneQuads::offset`). A validated failure is first run alone and
+without validation: one that shows only under validation changes no arithmetic,
+and plain runs judge the numbers. A shape goes once a macOS release passes the
+validated suite without it on Apple9, Apple10 and Apple11, where its cost is
+measured again.
+
 ### Kernel selection
 
 Three pieces choose every kernel configuration, and nothing else in the
@@ -847,7 +882,7 @@ engine or the models branches on the GPU:
   measured or unmeasured with the reason.
 - `KernelSelection` (`runtime/ops/KernelSelection.{hpp,cpp}`) holds one rule
   per operator family over that row: `selectProjection` for dense GGUF
-  projections, `selectFloatTile` for float projections and `selectMoe` for MoE
+  projections, `selectFloatPlan` for float projections and `selectMoe` for MoE
   blocks. `Linear` and `ExecutionPlans` hold the device's calibration and plan
   through them.
 
@@ -1002,10 +1037,8 @@ The rules:
    56) that hold the plan's, split by `stagedSplits` (the Apple10 wave law also picks one or two passes for a
    rotated PQ2_0 pair from `onePassFromCores`), its walks spread from
    `spreadFromCores`, and a plan of one table tile unsplit on the 16-row tile
-   below `sixteenRowBelowBits16` sixteenths of a bit per weight, and from
-   there under the wave law where its grid runs in as many waves of that tile
-   as of the 8-row tile, `sixteenRowWaves` at most; a pair's only where both
-   its tensors' own plans take it. A unit stages only where every quantized
+   below `sixteenRowBelowBits16` sixteenths of a bit per weight; a pair's only
+   where both its tensors' own plans take it. A unit stages only where every quantized
    segment's class does: dense measurements were taken per projection. With
    int8 activations on, a unit whose quantized segments are all rotated in a
    format the int8 decode tiles take (`UnitFormats::decodeInt8Takes`: PQ2_0)
@@ -1035,16 +1068,16 @@ The rules:
    tile: 8-row tiles (oQh experts 16-row ones) while a step's routes average at
    most one row per expert (up to 32 rows on Qwen3.6-35B-A3B, 8 of 256 experts a
    row, and 16 on Inkling-2-Mini, 8 of 128) and 32-row tiles beyond.
-   There a step of at most 8 rows reads them in place (`ops::MoePlan::narrow`),
-   and Apple9's decode steps chain their passes too, on 8-row tiles up to 32
-   rows and on 32-row ones up to 64. On the M5 Pro from 20 cores (Apple10, up to
-   31) a prefill chunk of a target of oQh experts whose routes average
-   `ops::MoeCalibration::wideTileRoutes` (64) or more an expert runs 64-row
-   tiles, which dequantize an expert's weights once for up to 64 of its rows:
-   at 2048 rows at Qwen3.6-35B-A3B's and Qwen3.5-122B-A10B's shapes. The
-   16-core keeps 32-row ones, where 64-row tiles took the 35B's prefill
-   1.5-2.5% longer. A routing of one shared slice, which every target of oQh
-   experts has, is the only one with 64-row passes (`ops::MoePlan` refuses
+   There a GGUF block's step of at most 8 rows reads them in place
+   (`ops::MoePlan::narrow`), and Apple9's decode steps chain their passes too,
+   on 8-row tiles up to 32 rows and on 32-row ones up to 64; a target of oQh
+   experts gathers every step's rows and runs its passes apart. A prefill chunk
+   keeps 32-row tiles however many routes an expert it has: 64-row ones, which
+   dequantize an expert's weights once for up to 64 of its rows, took 1-11%
+   longer at 2,048 rows of the 35B's shape on a 20-core M5 Pro, the one GPU
+   that ran them, in oQh codes and in GGUF formats alike. A routing of one
+   shared slice, which every target of oQh experts has, is the only one with
+   16-row passes (`ops::MoePlan` refuses
    others). A row's
    result is the same bits on every tile but in the grid lookup formats
    (IQ3_XXS, IQ2 and IQ1): a lane of the matrix tile reads one of a group's
@@ -1055,7 +1088,7 @@ The rules:
    blocks' routers (`ops::moeRouterFormat`). From 2.5 MiB of rows a float
    projection's grid (the router's, GDN alpha/beta's, the QSA indexer's) lies
    with its row tiles on x on an Apple9 GPU of up to ten cores
-   (`ops::floatRowsFirst`): a 10-core M4 takes a grid four threadgroups across
+   (`ops::selectFloatPlan`): a 10-core M4 takes a grid four threadgroups across
    x and then down all of y, so with the column tiles there it read the whole
    step again for each four of them (the 35B's BF16 router at 2,048 rows
    1.91 ms, 0.70 so). Every tile's grouped rows are
@@ -1198,17 +1231,16 @@ every projection
   and 33 on 32, where a decode tile's class starts too); a MoE target's
   expert passes
   (`ops::selectMoe`) where no class before them and no chunk of the most rows
-  runs their pipelines: on Apple9 the 32-row passes from the rows
-  whose routes outnumber its experts (33 on Qwen3.6-35B-A3B and
-  Qwen3.5-122B-A10B, 43 on Flint, 52 on Qwen3.8-Flash-Next), on Apple10 and
-  Apple11 the matrix tile's, chained from 1 row and apart from 257 (grid
-  lookups' from 17 on Apple10 and 9 on Apple11, where a decode tile's class
-  starts too), and, where the
+  runs their pipelines: on Apple9 none, as its 8-row passes start with the
+  first class and its 32-row passes are the chunk of the most rows', on
+  Apple10 and Apple11 the matrix tile's, chained from 1 row and apart from 257
+  (grid lookups' from 17 on Apple10 and 9 on Apple11, where a decode tile's
+  class starts too), and, where the
   chunk of the most rows runs the int8 passes, a bf16 down pass of several
   column tiles a threadgroup (`MoeConfig::downColumnTiles`) that shorter chunks
-  run (Qwen3.8-Flash-Next's in MLX's 4 or 5 bits from 187 rows on 10 cores, 224
-  on 12 and 300 on 16, up to the int8 passes' 308); the int8 passes and the
-  M5 Pro's 64-row passes of oQh experts are the chunk of the most rows'.
+  run (Qwen3.8-Flash-Next's in MLX's 4 or 5 bits from 257 rows on 10 and 12
+  cores, where its passes stop chaining, and 300 on 16, up to the int8 passes'
+  308); the int8 passes are the chunk of the most rows'.
   These need no memory the first did not, and are required as it is. Every other kernel choice a
   chunk's rows make has one threshold (the float tiles, the MoE router's
   tile, the staged norm, the GDN scan in blocks, each of the two kernels of a
@@ -1258,7 +1290,7 @@ The start counts its warm-up in steps, a command each: the prefill of the most
 rows, each row class's, each decode width a batch may take, the state restore
 and the Neural Engine split's set-up where there is one. A step that runs no
 command, as that of a width the start does not measure or memory keeps from
-running, ends once its kernels are created.
+running, ends at once, and its kernels are created after it.
 Warming says how many of all have ended, as the warm-up begins and as each
 step ends ([Native protocol](#native-protocol)); the server prints each
 (`Warming up · 3 of 11 steps`) and writes it to its serve record, from which
@@ -1413,7 +1445,7 @@ slice s - 1's (`moe_gguf_segment`). The select kernel names the routing's select
 (`moe_route_select_f32_sigmoid_s2`), the grouping and expert passes its slices suffix
 (`moe_group_routes_s2`, `moe_expert_gguf_m8_down_s2`); the softmax router's one gated slice is the
 unsuffixed instances. The grouping packs the tiles' rows, a grouped row per route, each tile's after
-the tile before it's (`MoeTileDescriptor::first_row`): a tile's 8-, 16-, 32- or 64-row matmul reads past
+the tile before it's (`MoeTileDescriptor::first_row`): a tile's 8-, 16- or 32-row matmul reads past
 its live rows into the next tile's, or past the last tile into the `tileRows - 1` rows the scratch
 holds past the routes', and stores its live rows alone. The gather copies each grouped row's input
 there for the gate/up pass, but not for a step on the matrix tile (below), whose lanes load their
@@ -1498,7 +1530,7 @@ of 1024 to 2048 rows on the M5 Max's accelerator tile, where the decode lies on 
 critical path, take -10% to +7% of the F32 values' time.
 A float projection takes the neural accelerator tile on Apple10 from 16 rows and a grid of its
 64 x 32 tiles of 1.5 per core for BF16 values, 2 for F32 values and 3 for a quantized format's rows,
-by the bf16 parts the tile stages a weight as (one, three, three decoded; `selectFloatTile`).
+by the bf16 parts the tile stages a weight as (one, three, three decoded; `selectFloatPlan`).
 Where the two tiles take the same time on a 32-core M5 Max and a 12-core M6
 (`gguf-projection-benchmark float-<format>`, rows in steps of 64): F32 at 2.0-2.67 tiles per core
 for 256 columns of 2048 or 3072 inputs, and 1.75-2.0 (M6) or 2.0 and above (M5 Max) for the 64 and
@@ -1521,8 +1553,9 @@ In int8 activations (`LinearConfig::decodeInt8`, rule 2) the rotation
 writes int8 rows instead (`gguf_rotate_int8`), one fp32 scale per row and
 rotation block, whose values the rotation spreads evenly, and the staged plan
 runs the int8 tiles, the staged tiles' dispatches on int8 stages
-(`gguf_decode_int8_pq20_m<rows>_<e>`, `_gate_up` and
-`gguf_decode_int8_pq20_fused_m<rows>`), at 16 or 32 rows, a decode step's plan
+(`gguf_decode_int8_pq20_m<rows>`, whose pipelines take their epilogue as the
+staged ones do, `_gate_up` and `gguf_decode_int8_pq20_fused_m<rows>`), at 16
+or 32 rows, a decode step's plan
 of more in row groups of them (`ops::int8RowGroups`): PQ2_0's two-bit
 codes q stand for q - 1, exact in int8, staged at a byte per weight, and the
 neural accelerator multiplies int8 at twice its bf16 rate. The 27B Bonsai's projections take 9-31% less time there than on
@@ -1548,7 +1581,7 @@ tile's `gguf_matrix_<e>_<m16|m32|w32>` and the prefill tile's `gguf_prefill_<for
 shared stage `gguf_prefill_shared_<format>_<e>`. The staged decode ones are
 `gguf_decode_<format>_m<rows>` and the register ones `gguf_decode_sg_<format>_l<lanes>`, whose
 pipelines take their epilogue, or the logits' fp32 rows, as a function constant
-(`GGUF_DECODE_EPILOGUE`), so that the library holds each tile once. Gate and up run in one pass as
+(`GGUF_CONSTANT_DECODE_EPILOGUE`), so that the library holds each tile once. Gate and up run in one pass as
 `gguf_column_gate_up` and, PQ2_0's, `gguf_decode_pq20_m<rows>_gate_up`, the experts' as
 `moe_expert_gguf_m<rows>_gate_up`, with their down pass `moe_expert_gguf_m<rows>_down`, and on the
 matrix tile as `moe_expert_gguf_matrix_*`. The fused projections run `gguf_column_fused`,
@@ -1616,11 +1649,11 @@ finite, and a plan of one or two rows on the column tile in every format and in 
 triples within the bound, a fused triple's segments bitwise each one's projection alone, the
 rows past its own unread and unwritten; and
 `gguf-moe`: the float projections on both float tiles and the MoE layer on every GGUF
-plan, the staged 8-, 16- (oQh targets'), 32- and 64-row tiles and, on Apple10 and Apple11, the matrix
+plan, the staged 8-, 16- (oQh targets') and 32-row tiles and, on Apple10 and Apple11, the matrix
 tile, in every
 format as each routed and shared expert tensor, against fp64, bitwise against the full grids and two
-gate/up passes, every row of the 64-row tiles and of the matrix tile bitwise its row of the staged
-32-row tiles (also over four whole 64-row tiles an expert, and over matrix tiles of every count of
+gate/up passes, every row of the matrix tile bitwise its row of the staged
+32-row tiles (also over matrix tiles of every count of
 live rows), the passes chained in one dispatch bitwise the passes apart, the staged ones up to 64
 rows, whether their down threadgroups wait or hand their tiles over (in the grid lookup formats,
 which the matrix tile sums in another order, its runs against each other, and the values it decodes
@@ -1662,11 +1695,11 @@ int8-activation tile takes that tile (`prefill int8`) and its GEMM alone on code
 `float-f32`, and `float-<format>` for a quantized format's native rows (such as `float-af8g64`),
 time the float projection (`ops::addGgufFloat`, widths of any multiple of 8) on both float tiles
 instead, their grids with the column tiles on x and with the row tiles, marking the device's pick
-(`selectFloatTile`, `floatRowsFirst`); `make benchmark-gguf-moe` times one MoE layer at the 35B
+(`selectFloatPlan`); `make benchmark-gguf-moe` times one MoE layer at the 35B
 shape, or at Qwen3.8-Flash-Next's or Flint's (`GGUF_MOE_ARGS='flash-next'` or `'flint'`), or at
 any other (`'HxIxExK'`), on the device's plans, each decode step also as the GB/s its layer and its
 expert passes alone stream its distinct experts at (`'tiles …'`: steps on the staged 8- and 32-row
-tiles, then prefill chunks on the staged 32- and 64-row ones and on the matrix tile; `'chained …'`:
+tiles, then prefill chunks on the staged 32-row ones and on the matrix tile; `'chained …'`:
 decode steps with the two expert passes apart and in one dispatch; `'int8 …'`: prefill chunks on the
 bf16 and the int8 expert passes); `GGUF_MOE_ARGS='repack'` times the repack of
 streamed experts into their slots (`moe_expert_load`, 1 to 32 jobs) and of tensors into an image
@@ -1680,9 +1713,9 @@ dispatch lists (`ops::AttentionPlan`), each sequence's split count as kernel sel
 gives it, or, of a decode step's several dense lanes, the one the device lists for it. A decode
 step's workspace holds the most splits its lanes take together (`ops::PagedAttention::stepSlots`): a
 dense step's as many as one lane's, or as fill eight threadgroups a core where that is more, and one
-for every other lane, 26 MB at four lanes of Qwen3.8-27B; a sparse layout's eight lanes' most
-(`ops::kAttentionLanes`), which a step of any lanes fits in one dispatch, as its lanes fill at most
-four threadgroups a core together.
+for every other lane, 26 MB at four lanes of Qwen3.8-27B; a sparse step's as many as fill four
+threadgroups a core, which its lanes share, or one for each tile of its lanes' two where those are
+more, 4.2 MB at four lanes of Qwen4-35B-A3B on 32 cores and 16.9 MB at 64.
 Every kernel
 reads a sequence's rows from the command's layout (`ops::AttentionRows`, a `SplashLaneRows` a
 sequence): a prompt chunk's as its host writes them (`PrefillTensor::LaneLayout`), a decode step's
@@ -2914,7 +2947,7 @@ can fund the retry, within the engine's limit.
 The exchange takes only cache that leaves at no loss: a copied page or
 state, a dead leaf, a reply's opportunistic state. It is all or nothing:
 short of the whole payment it takes none of it. Cache that would pay once
-written is written first (`MemoryGovernor::exchangeFits`,
+written is written first (`MemoryGovernor::exchangeFitsElseWritesAhead`,
 `Cache::writeAhead`): the uncopied leaves a state restores through, the
 oldest first, each with the chain above it that leaves with it, as far as
 the exchange lacks. The start is short meanwhile, as any refused start:
@@ -2941,9 +2974,10 @@ writes can then hold units beyond the window. Restores can require
 rebuilding a shared tail. They and the other lanes keep the full charge.
 
 A Resident start that takes all its buffers from the pool still needs KV
-(`Engine::pooledStartFits`). Under pressure it waits if the host cannot
-be measured or reports critical pressure. Otherwise the engine checks the
-pages and buffers available now, even if a cancellation just returned them.
+(`Engine::pooledStartFitsElseWritesAhead`). Under pressure it waits if the
+host cannot be measured or reports critical pressure. Otherwise the engine
+checks the pages and buffers available now, even if a cancellation just
+returned them.
 
 - The lane can start even with a host deficit if its projected tokens fit
   in pages already held or free, it needs no new replay state, and it adds
@@ -3415,10 +3449,7 @@ waiting for memory or a prefix, or in prefill, a promoted leader gets at
 most one chunk, including any joiners, and a promoted joiner cannot bring
 multiple chunks into another command (`Scheduler::bounded`): that request
 would wait for the whole command. Otherwise a promoted command has the size
-an unpromoted one would, a group where it runs in passes, but that a long
-prompt's unit beside decoders takes the longer time its fixed part asks for
-with no other prompt waiting too
-([prefill and decode scheduling](#prefill-and-decode-scheduling)). A group
+an unpromoted one would, a group where it runs in passes, and a group
 interrupted between passes runs again at that size: its passes are as many
 at fewer rows (`Scheduler::passesFor`), so a cut would cost their fixed part
 for a fraction of the rows. A command already in flight keeps its shape. If
@@ -3426,14 +3457,14 @@ a prefill only rebuilds old rows and hands the lane back to decode, it keeps
 its turn for one decode step. It has to compete again for another prefill.
 
 Each promotion buys one command of the work above, the time it takes: a lane
-more in its decode, a prefill unit cut to its time or the Neural Engine
-split's least rows, or a command in passes whole, a chunk of it while a
-request of a higher own priority waits. Beside a Foreground lane that
-decodes without end and a Foreground prompt every 8 s, a starved Normal
-and Background request cost the Foreground lane 0.4% of its decode on
-Flint, 1.1% on the Studio's 35B at 18G, 6% on the Studio's Flash-Next,
-11% on the M6's 27B with its Neural Engine split off and 17% on the
-M6's Flash-Next, whose commands in passes take seconds (engine-sim).
+more in its decode, a prefill unit cut to G or its floor's rows, or a
+command in passes whole, a chunk of it while a request of a higher own
+priority waits. Beside a Foreground lane that decodes without end and a
+Foreground prompt every 8 s, a starved Normal and Background request cost
+the Foreground lane 0.4% of its decode on Flint, 1.1% on the Studio's 35B at
+18G, 6% on the Studio's Flash-Next, 10% on the M6's 27B with its Neural
+Engine split off and 17% on the M6's Flash-Next, whose commands in passes
+take seconds (engine-sim).
 Under sustained load a request can still wait for a free lane, and a
 foreground request can wait through several passes of a slower command.
 Where memory does not hold the requests together, a promoted lane, or a
@@ -3950,10 +3981,10 @@ units as it would counted in commands. The threshold decides when a request
 passed over by later arrivals with fewer rows left leads, as an agent's turn
 passed over by chats does: that request's first token against the shortest-first
 order, which answers the later arrivals sooner. It follows the prompt's own
-length: units on that Mac's 27B took 1.7 s at the median and 2.6 at most under
-the fixed share below, at 16 clients, so seven of G alone made an agent's turn
-overdue after some two commands, and a long prompt as soon, though its first
-token waits for its last command and a command run early brings it no sooner.
+length: units on that Mac's 27B took 1.7 s at the median and 2.6 at most at 16
+clients when it was set, so seven of G alone made an agent's turn overdue
+after some two commands, and a long prompt as soon, though its first token
+waits for its last command and a command run early brings it no sooner.
 The serving benchmark's load scenario replayed on engine-sim's fakes, at that
 Mac's recorded costs and 1.8.2's scheduler beside, gave its chats their median
 first token with a threshold of G alone after 1.9 times 1.8.2's time at eight
@@ -3970,7 +4001,7 @@ scenario and 54% of the M6's. A long prompt, one a command of its own leaves
 short of its end, is overdue only while the units overdue long prompts lead
 ahead of lanes that would lead them otherwise stay within the long-prompt share
 of prefill time, 35%
-(`EngineConfig::longPromptShare`): every prefill command adds that share of the
+(`SchedulerConfig::longPromptShare`): every prefill command adds that share of the
 time it took to a credit, whether or not that time prices later commands, as a
 command whose completion ran the Neural Engine's FFN again does not, and one
 such unit takes all of it back; the decode in a turn adds nothing and takes
@@ -3989,7 +4020,7 @@ passes over the model's layers: on a target whose weights stream
 (`CommandLimits::streamsWeights`), or for a lane whose history has Index
 pages or may gain them, which a group reads once. A group runs in passes contended or not, each of no more layers than fit
 in G, the decode gap target, 500 ms unless `--decode-gap` sets it
-(`EngineConfig::decodeGapMilliseconds`), at the time a layer of the
+(`SchedulerConfig::decodeGapMilliseconds`), at the time a layer of the
 last command's heaviest pass took, scaled up where the group has
 more rows or its heaviest layer more attention pairs, never down: a
 command's fixed part, its experts' reads, does not shrink with its rows.
@@ -3999,11 +4030,13 @@ same way at the time a layer of the group's own heaviest pass so far took
 (`Scheduler::nextPass`), so a group whose first passes were sized for more
 work than it has runs in about its time over G passes; before such a pass,
 the time of its passes holds none of its attention, and the planned passes
-stay. Passes keep this pricing for now, not the groups' own cost line, fitted as
-the ones below, which prices only how long a waiting group's prompt takes. Any
+stay. A pass holds whole layers, so passes are sized by the time a layer
+took, not by the groups' own cost line, fitted as the ones below, which prices
+a whole command, its layers together, and so only how long a waiting group's
+prompt takes. Any
 other command runs whole in one pass: a chunk, or, while a lane of its priority
 or a higher one decodes, the most whole tiles of the leader's rows that the
-commands' cost line puts within a unit's time at the leader's depth
+commands' cost line puts within G at the leader's depth
 (`Scheduler::cutRows`). The line prices a command at a fixed part, a part a row
 and a part a query-key pair over its attention layers, fitted as the decode cost
 line is (`model::CostLine`): least squares over the latest timed commands that
@@ -4014,64 +4047,45 @@ through their mean at about no fixed part, a command counted at most twice the
 larger of its price and the mean. Commands below the least rows of the Neural
 Engine split, whose FFN runs on the GPU alone, and those from them have
 lines of their own, each priced by the other's until it has a command;
-before any command was timed a row costs G over 512 rows, 1.8.2's floor.
-A unit's time is G, or where the line's fixed part would take more than the
-fixed share of G, an eighth
-(`EngineConfig::prefillFixedShare`), the time that part takes that share of
-(`Scheduler::unitMilliseconds`), so that the fixed part a prompt pays with each
-of its units takes about that share of its prefill. A long prompt takes the
-longer units only while another request waits to prefill, whatever its priority.
-With none waiting they would spare that prompt alone part of its prefill, and
-the next one to come, as every decoding lane, would wait them out: in the replay
-above, at four clients on the 48 GB Mac's 27B, whose split's commands have 250
-ms of it, a long prompt's units of G, there the split's least rows, give the
-chats their first token at a median of 1.9 s instead of 2.6 and the streams a
-99th percentile gap of 1.7 s instead of 2.2, and the 16K prompts theirs 32%
-later, still 27% sooner than 1.8.2; from eight clients on some prompt always
-waits, and nothing changes. A promoted long prompt takes them with none waiting
-too, as its promotion buys that one command: in units of G a Normal 16K prompt
-beside one Foreground answer without an end, on the costs of the M6's dense 27B
-below, would answer after 1,463 s instead of 686. As a prompt deepens the fit
-puts that part lower, which cuts deep units shorter, so that the part takes more
-of them than that share: on the M6's dense 27B below, the fit puts it at 0.86 of
-its 132 ms at 40K, where at the default the 132 ms take about 14.6% of each
-unit. Cut within G, a runtime whose fixed part dominates pays it as often as G
-makes units: in engine-sim the M6's dense 27B with its split off, 132 ms a
-command, prefilled a 64K prompt beside two decoders in units of 72-120 rows 35%
-slower than alone, as one that none waits behind does still, and beside a
-Foreground decoder with a Foreground prompt every 8 s a 1K prompt waited 8.5 s
-for its first token, where 1.8.2's 512-row floor took 5.8 s; the prompts filled
-the four lanes and preempted a starved Background request each time, which
-progressed once in 96 s. In units of eight times that part, about 1.05 s, the
-64K prompt prefills 13% slower than alone (4.8% at that floor, whose units took
-up to 2.6 s) and its decoders' longest gap is 1.17 s, against 0.72 s cut within
-G; the 1K prompt waits 6.7 s, and the Background request progresses every 24 s.
-Against that floor this costs the Foreground decoder 6-7% of its tokens, a lone
-prompt's first token 14% and the 64K prompt's prefill 8%, for a longest decode
-gap of 1.17 s where the floor's units of up to 2.6 s would hold gaps of up to
-about 2.7 s. A cut never goes below 64 rows, so a unit passes its time only
-where 64 rows at the leader's depth take more. A rest the line puts within a
-tenth past the unit's time runs whole, one past that which two units hold in two
-even halves of whole tiles. 1.8.2 sized a cut from the last command alone,
-scaled by its heaviest attention layer's pairs as if attention were all its
-cost, from a floor of 512 rows or the split's least: on a 48 GB M5 Pro's
-Qwen3.8-27B units of the split's 517 rows took 766-1109 ms where G holds about
-300 rows, agent turns of 518-1033 rows ran whole in 1.4-1.9 s, and on an M6's
-Qwen3.6-35B-A3B a 16K prompt's units held 512 rows, 230-405 ms. A runtime
-whose Neural Engine split is on keeps that floor at the split's least rows
-(`CommandLimits::minimumUnitRows`): no half holds fewer, and a rest a unit
-would leave below them runs with it, so that, as with its chunks, no command
-a prompt leads holds fewer of its rows than the split takes but its last and
-one that ends at the state a waiting request starts from or at a state
-boundary whose capture was refused. Its units so pass G, and by more where its
-commands' fixed part is large: about 0.3 s on that 48 GB Mac, whose split took
-chunks from 514-543 rows over its starts, which the fixed share makes units
-of some 2.5 s. Under the load scenario's 16 clients the cut units there took
-1.76 s at the median and 2.7 s at most and held about 1,350 rows. At a share
-of 1 they kept to the floor, 510 rows and 0.83 s, for 10%
-fewer tokens a second, a median first token 24% later and a p99 of the gaps
-between a stream's events of 1.2-1.4 s in place of 2.0-2.5. On an M6's
-Qwen3.8-27B UD-IQ3_XXS, whose split takes chunks from 512 rows by default,
+before any command was timed a row costs G over the floor's rows.
+A unit never holds fewer rows than a floor of 512 (`Scheduler::kFloorRows`),
+1.8.2's, so it passes G only where 512 rows at the leader's depth take more, by
+what they take there. The floor is there because a unit pays its command's
+fixed part whatever its rows. In engine-sim the M6's dense 27B with its split
+off, 132 ms a command and 2.97 ms a row, holds some 120 rows in G. Cut to
+those, a 64K prompt beside two decoders prefilled 35% slower than alone, and
+beside a Foreground decoder with a Foreground prompt every 8 s a 1K prompt
+waited 8.5 s for its first token; the prompts filled the four lanes and
+preempted a starved Background request each time, which progressed once in 96
+s. At the floor the 64K prompt prefills 4.8% slower than alone, the 1K prompt
+waits 5.8 s, 6.8 s beside the starved requests, and the Background one
+progresses every 24 s. What the floor costs is a unit past G on a slow model or
+a deep history: on that dense 27B 1.66 s at a prompt's start and 2.6 s at 64K,
+where a decoder's longest gap beside the prompt is 2.75 s, and on the 48 GB M5
+Pro's 27B with its split off 0.86 s at a prompt's start. A rest the line puts
+within a tenth past the unit's time, G or what the floor's rows take, runs
+whole, and one past that which two units within G hold in two even halves of
+whole tiles, neither below the floor. 1.8.2 sized a cut from the last command
+alone, scaled by its heaviest attention layer's pairs as if attention were all
+its cost, from the same floor, and ran a rest of up to 1,023 rows whole: on a
+48 GB M5 Pro's Qwen3.8-27B units of the split's 517 rows took 766-1109 ms where
+G holds about 300 rows, agent turns of 518-1033 rows ran whole in 1.4-1.9 s,
+and on an M6's Qwen3.6-35B-A3B a 16K prompt's units held 512 rows, 230-405 ms.
+A runtime whose Neural Engine split is on has its floor at the split's least
+rows where those are more (`CommandLimits::minimumUnitRows`): no half holds
+fewer, and a rest a unit would leave below them runs with it, so that, as with
+its chunks, no command a prompt leads holds fewer of its rows than the split
+takes but its last and one that ends at the state a waiting request starts from
+or at a state boundary whose capture was refused. Its units so pass G: on that
+48 GB Mac, whose split took chunks from 514-543 rows over its starts, they held
+510 rows and took 0.83 s under the load scenario's 16 clients, with a p99 of
+the gaps between a stream's events of 1.2-1.4 s. Units grown instead to eight
+times their commands' fixed part, about 0.3 s there, which was tried for
+1.9.0, held about 1,350 rows and took 1.76 s at the median and 2.7 s at most:
+against them the floor gives 10% fewer tokens a second and a median first token
+24% later, for those gaps in place of 2.0-2.5 s; on the dense 27B they left the
+64K prompt 13% slower than alone and a decoder's longest gap at 1.17 s. On an
+M6's Qwen3.8-27B UD-IQ3_XXS, whose split takes chunks from 512 rows by default,
 units hold 512 rows. The split's share of the FFN still follows a command's
 rows: from 1,024 rows a command runs in two steps at a share of its own, on
 that 48 GB Mac 0.50-0.53 of the channels against 0.35 in one step, so a prompt
@@ -4081,14 +4095,18 @@ differ slightly. A split that stops while serving ([Neural
 Engine prefill](#neural-engine-prefill)) leaves the floor in place: the
 engine reads the model's limits once, as the start sets the split up, so
 its units keep the split's least rows on the GPU alone. `--disable-ane`
-leaves the FFN to the GPU alone and the cuts within the unit's time.
+leaves the FFN to the GPU alone and the floor at 512 rows.
 A request that decodes beside a prompt of its priority or a lower one so
 waits between two of its token events at most about G and one decode cycle,
 a unit and the decode command after it, whose predicted time
-the cycle bound holds within G too ([kernels](#kernels)), unless a unit passes G as
+G bounds too ([kernels](#kernels)), unless a unit passes G as
 above or the gap has another of the causes `metrics.decode_gap_causes` counts.
 A smaller G keeps those gaps shorter and prefills the prompt slower: its units
-pay their commands' fixed part, or its passes their turnaround, more often.
+pay their commands' fixed part, or its passes their turnaround, more often. It
+shortens units down to the floor's rows and passes down to one layer; where
+those take longer than it already, as at 250 ms the 27B's on the 48 GB M5 Pro
+with the split and a dense 27B's without, it changes only the decode cycle's
+bound.
 `scheduler.bound_cuts` counts the plans whose leader such a cut, or a
 promotion's bound to one chunk, gave fewer rows than it would run alone,
 and `scheduler.prefill_unit_causes` each unit by what sized it. A command's
@@ -4100,8 +4118,8 @@ never its passes (`CommandLimits::attentionPairs`). A lane whose commands
 run in passes joins only a command that does. Another ready prompt of
 the priority joins the command with the fewest rows that spare it a
 command of its own, all of a short prompt's, where the command's rows (a
-group's or a chunk), a cut's time (the unit's, or its leader's where that
-is more), its lanes past a chunk and its attention pairs allow, and a
+group's or a chunk), a cut's time (G, or its leader's where that is
+more), its lanes past a chunk and its attention pairs allow, and a
 command holds at most `CommandLimits::indexPageLanes` lanes whose history
 may hold Index pages (`scheduler.index_page_conflicts` counts the plans that
 left one out for it). When the leader will finish its prompt in this
@@ -4695,7 +4713,7 @@ not and in use too, so that a start after a crash takes them back, makes room
 for it only from what is worth less than a copy of what memory holds: window
 parts no point needs, copies no state needs, history and then the point only
 the SSD holds that no request has used for six hours
-(`WriteBehind::kIdleMilliseconds`), never a copy of what memory holds nor a
+(`RecencyTimeline::kIdleMilliseconds`), never a copy of what memory holds nor a
 point used since (`nextDiskReplacement`'s `ahead`). A point that finds no such
 room is refused and asks again at its next stride; had it taken a resident
 conversation's point, that conversation's next stride would have copied its
@@ -4706,7 +4724,8 @@ takes to return. The six hours tell a conversation that ended from one that
 comes back: on a quota full of ended ones a point would else be refused for as
 long as the process runs, and a restart would take back those and not the ones
 in use. Write-behind notes the recency order's value each minute, by the awake
-clock, and names the one of six hours ago (`Cache::idleSince`), so an age is
+clock, and names the one of six hours ago (`RecencyTimeline`,
+`Cache::idleSince`), so an age is
 never overstated; what a restart takes back was last used at a time nothing
 records and is idle until a request uses it, so a quota that was full turns
 over from the start. A demotion keeps an idle point until the copies of what
