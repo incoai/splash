@@ -561,11 +561,7 @@ def read_projector(repo, name):
         precision = next(p for p in ("Q8_0", "F16", "BF16", "F32") if p in types)
     elif (
         architecture == "clip"
-        and (
-            header.values.get("clip.projector_type")
-            or header.values.get("clip.vision.projector_type")
-        )
-        in gguf.GLIMMER_PROJECTOR_TYPES
+        and gguf.projector_type(header) in gguf.GLIMMER_PROJECTOR_TYPES
         and types & GLIMMER_PROJECTOR_KQUANTS
         and types <= GLIMMER_PROJECTOR_KQUANTS | {"BF16", "F32", "F16", "Q8_0"}
     ):

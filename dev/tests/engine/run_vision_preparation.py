@@ -841,6 +841,20 @@ def glimmer_fixture(root, source, shift=0, case=None):
         metadata["clip.vision.attention.layer_norm_epsilon"] = 1e-6
     if case == "projector":
         metadata["clip.projector_type"] = "qwen3vl_merger"
+    if case == "projector-1.5":
+        # 1.5's mmproj states the type versioned with the model, under
+        # clip.vision's key (the installer's GLIMMER_PROJECTOR_TYPES reads
+        # either key's).
+        del metadata["clip.projector_type"]
+        metadata["clip.vision.projector_type"] = "muse-glimmer-1.5"
+    if case == "projector-vision":
+        del metadata["clip.projector_type"]
+        metadata["clip.vision.projector_type"] = "qwen3vl_merger"
+    if case == "projector-both":
+        # Both keys state a type: the plain one wins, as the installer's
+        # read takes it first, and its wrong type is refused.
+        metadata["clip.projector_type"] = "qwen3vl_merger"
+        metadata["clip.vision.projector_type"] = "muse-glimmer-1.5"
     if case == "unused":
         tensors["v.patch_embd.bias"] = ([8], "F32", bytes(32))
     gguf_tensors = [
@@ -852,13 +866,18 @@ def glimmer_fixture(root, source, shift=0, case=None):
 
 def check_glimmer(binary, root):
     """Muse Glimmer's tower from MLX's names, the original checkpoint's and a
-    GGUF, in each dtype, and from a Q8_0 GGUF adapter; then what each
-    refusal names, a quantized MLX adapter's among them."""
+    GGUF, in each dtype, and from a Q8_0 GGUF adapter and a 1.5 mmproj's
+    versioned projector type; then what each refusal names, a quantized MLX
+    adapter's among them."""
     for source in ("mlx", "original", "gguf"):
         loader = "glimmer-gguf" if source == "gguf" else "glimmer-safetensors"
         file = "mmproj.gguf" if source == "gguf" else VISION_SHARD
         cases = [(None, shift) for shift in range(3)]
-        cases += [("inexact", 0), ("q8", 0)] if source == "gguf" else []
+        cases += (
+            [("inexact", 0), ("q8", 0), ("projector-1.5", 0)]
+            if source == "gguf"
+            else []
+        )
         for case, shift in cases:
             directory = root / f"glimmer-{source}-{case}-{shift}"
             directory.mkdir()
@@ -881,6 +900,8 @@ def check_glimmer(binary, root):
             rejected |= {
                 "epsilon": ("epsilon",),
                 "projector": ("unsupported vision GGUF architecture",),
+                "projector-vision": ("unsupported vision GGUF architecture",),
+                "projector-both": ("unsupported vision GGUF architecture",),
                 "unused": ("v.patch_embd.bias", "{}", "does not use"),
             }
         for case, parts in rejected.items():

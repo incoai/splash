@@ -136,10 +136,15 @@ void bindMuseGlimmerCheckpoint(const SafetensorsCheckpoint &checkpoint, const op
 
 namespace {
 
-// The metadata of a clip muse-glimmer mmproj of this layout.
+// The metadata of a clip muse-glimmer mmproj of this layout. The projector
+// type is versioned with the model: 1.0's mmprojs state it as
+// clip.projector_type, 1.5's under clip.vision's key as muse-glimmer-1.5,
+// as the installer's GLIMMER_PROJECTOR_TYPES reads either.
 void requireMuseGlimmerMmproj(const GgufFile &gguf, const ops::VisionLayout &layout) {
   const GgufMetadata &metadata = gguf.metadata();
-  if (metadata.architecture() != "clip" || metadata.stringValue("clip.projector_type") != "muse-glimmer")
+  std::optional<std::string> projector = metadata.stringValue("clip.projector_type");
+  if (!projector) projector = metadata.stringValue("clip.vision.projector_type");
+  if (metadata.architecture() != "clip" || (projector != "muse-glimmer" && projector != "muse-glimmer-1.5"))
     throw WeightStoreError("unsupported vision GGUF architecture");
   for (const auto &[key, expected] : std::initializer_list<std::pair<const char *, uint64_t>>{
            {"clip.vision.projection_dim", layout.outputHiddenSize},
