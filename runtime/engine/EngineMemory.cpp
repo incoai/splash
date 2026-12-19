@@ -184,11 +184,11 @@ StartExchange Engine::startExchange(const Request &start) {
   return {.projected = projected, .prepayBytes = prepay, .pooled = pooled};
 }
 
-bool Engine::pooledStartFits(const Request *start, const ClaimSpec &spec, ClaimId claim) {
+bool Engine::pooledStartFitsElseWritesAhead(const Request *start, const ClaimSpec &spec, ClaimId claim) {
   if (!start || governor().admits(spec.cls) || model_.startStateBytes() ||
       model_.idleBufferBytes(0, false, false) == model_.idleBufferBytes(0, true, false))
     return true;
-  return governor().fitsInCache(spec, startExchange(*start), 0, claim);
+  return governor().exchangeFitsElseWritesAhead(spec, startExchange(*start), 0, claim);
 }
 
 Engine::LaneDemand Engine::laneDemand(bool withScratch) const {
@@ -1277,12 +1277,6 @@ FreeResult Engine::EngineVictims::take(const VictimQuery &query, const Victim &v
     throw std::logic_error("the engine's victims taken while a command is in flight");
   // The buffers one lane starts from stay unless the claim takes them first,
   // or takes them as the unit of their own.
-  const auto releaseIdle = [&](bool keepLane) {
-    uint64_t bytes = 0;
-    while (const uint64_t buffer = engine.model_.releaseIdleBuffer(keepLane))
-      bytes += buffer;
-    return bytes;
-  };
   const bool keepLaneStart = query.rights.laneStart != TakeRights::LaneStart::First;
   switch (victim.kind) {
   case VictimKind::Memory:
@@ -1371,10 +1365,10 @@ FreeResult Engine::EngineVictims::take(const VictimQuery &query, const Victim &v
     // (settleEndedBetweenPasses).
     static_cast<void>(engine.passCommand_.yield(true));
     return {.outcome = FreeOutcome::Met,
-            .nowBytes = releaseIdle(keepLaneStart),
+            .nowBytes = engine.model_.releaseIdleBuffers(keepLaneStart),
             .stateBuffers = victim.stateBuffers};
   case VictimKind::LaneStart:
-    if (const uint64_t bytes = releaseIdle(false))
+    if (const uint64_t bytes = engine.model_.releaseIdleBuffers(false))
       return {FreeOutcome::Met, bytes};
     return {};
   }
@@ -1428,7 +1422,7 @@ void Engine::suspendForGrowth(Request &active, uint64_t workEnd,
   ++counters_.resourceSuspensions;
 }
 
-void Engine::collectLandings(double) {
+void Engine::collectLandings(double now) {
   if (pending_)
     throw std::logic_error("memory landings collected while a command is in flight");
   if (cache_.pollTransfers()) {
@@ -1437,6 +1431,8 @@ void Engine::collectLandings(double) {
       static_cast<void>(cache_.writeThrough());
   }
   spillLanded(true);
+  if (idle() && now - idleSinceMilliseconds_ >= kIdleTrimMilliseconds)
+    static_cast<void>(model_.releaseIdleBuffers(true));
   governor().ledger().setLanes(laneDemandBytes(), highestLanePriority());
   governor().setReleased(weights_ && idle() && !weights_->held() && !weights_->restoring());
   // A host pass may spare the last paid reply until a request arrives.

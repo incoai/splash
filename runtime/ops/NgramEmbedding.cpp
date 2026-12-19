@@ -3,16 +3,12 @@
 #include "metal/abi/ExecutionGeometry.h"
 #include "metal/abi/NgramEmbedding.h"
 #include "ops/BufferExtent.hpp"
-#include "ops/LaneBindings.hpp"
 
 #include <limits>
 #include <stdexcept>
 #include <utility>
 
 namespace splash::ops {
-
-// The kernels bind each lane's buffers, eight (metal/kernels/common/lane_bindings.h).
-static_assert(SPLASH_MAXIMUM_BATCH_WIDTH == 8, "the lane bindings name eight lanes");
 namespace {
 
 constexpr uint32_t kThreads = HYPER_CONNECTION_ROW_THREADS;
@@ -59,13 +55,10 @@ void addPathHistory(metal::CommandGraph &graph, metal::MetalBuffer convolutionIn
     requireBytes(history, historyBytes(shape), "n-gram embedding next history");
   requireBytes(paths, uint64_t{sequences} * sizeof(uint32_t), "n-gram embedding accepted path");
   requireBytes(layout, uint64_t{sequences} * sizeof(SplashLaneRows), "n-gram embedding layout");
-  const auto in = laneBindings(historyIn), out = laneBindings(historyOut);
-  graph.add("ngram_embedding_commit",
-            {std::move(convolutionInput), in[0], in[1], in[2], in[3], in[4], in[5], in[6], in[7],
-             out[0], out[1], out[2], out[3], out[4], out[5], out[6], out[7], std::move(paths),
-             std::move(layout)},
+  graph.add("ngram_embedding_commit", {std::move(convolutionInput), std::move(paths), std::move(layout)},
             ngramParams(shape, stepRows, true, false, sequences, foldRows),
             {shape.history(), groups(shape.width()), sequences}, {kThreads, 1, 1});
+  graph.addresses(laneTable({historyIn, historyOut}), true);
 }
 
 } // namespace
@@ -77,6 +70,8 @@ void NgramEmbedding::addGate(metal::CommandGraph &graph, metal::MetalBuffer key,
   requireShape(shape);
   if (!keyNorm.float32 || !queryNorm.float32 || !convolutionNorm.float32)
     throw std::invalid_argument("the n-gram embedding norms are not F32");
+  for (const NormWeights *norm : {&keyNorm, &queryNorm, &convolutionNorm})
+    requireDefaultEpsilon(*norm, "n-gram embedding norm");
   requireBytes(key, bfloat16Rows(shape, rows), "n-gram embedding key");
   requireBytes(value, uint64_t{rows} * shape.hidden * sizeof(uint16_t), "n-gram embedding value");
   requireBytes(streams, floatRows(shape, rows), "n-gram embedding streams");
@@ -92,39 +87,37 @@ void NgramEmbedding::addGate(metal::CommandGraph &graph, metal::MetalBuffer key,
 }
 
 void NgramEmbedding::addConvolution(metal::CommandGraph &graph, metal::MetalBuffer convolutionInput,
-                                    std::span<const metal::MetalBuffer> historyIn,
-                                    std::span<const metal::MetalBuffer> historyOut, metal::MetalBuffer taps,
-                                    metal::MetalBuffer gated, metal::MetalBuffer streams, NgramShape shape,
-                                    metal::MetalBuffer layout, const LayoutRows &rows, metal::MetalBuffer tree) {
+                                    const LaneTable &histories, metal::MetalBuffer taps, metal::MetalBuffer gated,
+                                    metal::MetalBuffer streams, NgramShape shape, metal::MetalBuffer layout,
+                                    const LayoutRows &rows, metal::MetalBuffer tree) {
   requireShape(shape);
-  const bool writeHistory = !historyOut.empty(), inTree = static_cast<bool>(tree);
   // A verify block's paths are row masks of 32 rows, and its history follows
-  // the path it accepts (addCommit).
+  // the path it accepts (addCommit); a prompt writes its history after its
+  // rows.
+  const bool inTree = static_cast<bool>(tree), writeHistory = !inTree;
   requireLayoutRows(rows, inTree ? 32 : std::numeric_limits<uint32_t>::max());
-  if (historyIn.size() != rows.sequences || (writeHistory && historyOut.size() != rows.sequences) ||
-      (inTree && writeHistory))
-    throw std::invalid_argument("invalid n-gram embedding convolution");
   if (inTree) requireBytes(tree, uint64_t{rows.rows} * sizeof(SplashTreeRow), "n-gram embedding tree rows");
   requireBytes(layout, uint64_t{rows.sequences} * sizeof(SplashLaneRows), "n-gram embedding layout");
   requireBytes(convolutionInput, bfloat16Rows(shape, rows.rows), "n-gram embedding convolution input");
-  for (const metal::MetalBuffer &history : historyIn)
-    requireBytes(history, historyBytes(shape), "n-gram embedding history");
-  for (const metal::MetalBuffer &history : historyOut)
-    requireBytes(history, historyBytes(shape), "n-gram embedding next history");
+  if (writeHistory)
+    requireLaneTable(histories, rows.sequences,
+                     {{historyBytes(shape), "n-gram embedding history"},
+                      {historyBytes(shape), "n-gram embedding next history"}});
+  else
+    requireLaneTable(histories, rows.sequences, {{historyBytes(shape), "n-gram embedding history"}});
   requireBytes(taps, uint64_t{shape.width()} * shape.taps * sizeof(float), "n-gram embedding convolution taps");
   requireBytes(gated, floatRows(shape, rows.rows), "n-gram embedding gated");
   requireBytes(streams, floatRows(shape, rows.rows), "n-gram embedding streams");
-  const auto in = laneBindings(historyIn), out = laneBindings(writeHistory ? historyOut : historyIn);
   // Without a tree the kernel binds another buffer for it, of which it reads
   // nothing.
   metal::MetalBuffer treeRows = inTree ? std::move(tree) : taps;
   graph.add("ngram_embedding_conv",
-            {std::move(convolutionInput), in[0], in[1], in[2], in[3], in[4], in[5], in[6], in[7],
-             out[0], out[1], out[2], out[3], out[4], out[5], out[6], out[7], std::move(taps),
-             std::move(gated), std::move(streams), std::move(layout), std::move(treeRows)},
+            {std::move(convolutionInput), std::move(taps), std::move(gated), std::move(streams), std::move(layout),
+             std::move(treeRows)},
             ngramParams(shape, rows.rows, writeHistory, inTree, rows.sequences),
             {rows.bound + (writeHistory ? shape.history() : 0), groups(shape.width()), rows.sequences},
             {kThreads, 1, 1});
+  graph.addresses(histories, writeHistory);
 }
 
 void NgramEmbedding::addHistory(metal::CommandGraph &graph, metal::MetalBuffer convolutionInput,

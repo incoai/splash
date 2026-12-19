@@ -5,7 +5,10 @@
 #include "ops/KernelCalibration.hpp"
 
 #include <algorithm>
+#include <bitset>
 #include <cmath>
+#include <limits>
+#include <numeric>
 #include <stdexcept>
 
 namespace splash::ops {
@@ -19,6 +22,26 @@ constexpr uint32_t kPositions = SPLASH_DRAFT_PROPOSAL_TOKENS;
 constexpr uint32_t kEdgeThreads = 256;
 
 } // namespace
+
+void DraftLogits::add(std::span<const Projection::RowRange> tokens, uint32_t stride, uint32_t lanes, uint64_t first) {
+  for (const Projection::RowRange range : tokens) {
+    if (!range.count) continue;
+    if (count == runs.size()) throw std::invalid_argument("a draft's logits hold at most SPLASH_DRAFT_TOKEN_RUNS runs");
+    if (first > std::numeric_limits<uint32_t>::max())
+      throw std::overflow_error("a draft's logits exceed the kernel ABI");
+    runs[count++] = {range.first, range.count, static_cast<uint32_t>(first), stride, lanes};
+    first += range.count;
+  }
+}
+
+DraftLogits DraftLogits::of(DraftVocabulary subset, uint32_t vocabulary, uint32_t stride, uint32_t lanes) {
+  if (subset.leading > subset.trailing || subset.trailing > vocabulary)
+    throw std::invalid_argument("a draft's tokens lie in its vocabulary");
+  DraftLogits result;
+  result.add(subset.rows(vocabulary), stride, lanes, 0);
+  std::iota(result.places.begin(), result.places.end(), uint8_t{0});
+  return result;
+}
 
 DraftSelector::DraftSelector(uint32_t vocabulary, StopTokens stopTokens)
     : vocabulary_(vocabulary), stopTokens_(stopTokens) {
@@ -55,7 +78,7 @@ uint32_t DraftSelector::shards(uint32_t lanes, uint32_t cores, uint32_t threadgr
 }
 
 void DraftSelector::add(metal::CommandGraph &graph, const DraftSelectorBuffers &buffers,
-                        const DraftCodebooks &codebooks, DraftVocabulary vocabulary, uint32_t stride,
+                        const DraftCodebooks &codebooks, const DraftLogits &logits,
                         std::span<const DraftTreeLane> lanes, uint32_t shards, float softcap) const {
   if (lanes.empty() || lanes.size() > SPLASH_MAXIMUM_BATCH_WIDTH)
     throw std::invalid_argument("invalid draft selector batch");
@@ -63,20 +86,29 @@ void DraftSelector::add(metal::CommandGraph &graph, const DraftSelectorBuffers &
     throw std::invalid_argument("a draft selector's rows take a power of two of shards, 2 to its most");
   if (!(softcap >= 0.0F && std::isfinite(softcap)))
     throw std::invalid_argument("invalid draft selector softcap");
-  if (vocabulary.leading > vocabulary.trailing || vocabulary.trailing > vocabulary_ || !vocabulary.columns(vocabulary_))
-    throw std::invalid_argument("a draft's tokens lie in its vocabulary");
   const uint32_t count = static_cast<uint32_t>(lanes.size());
-  const uint32_t columns = vocabulary.columns(vocabulary_);
-  if (stride < columns)
-    throw std::invalid_argument("a draft's logits rows hold its tokens' columns");
+  const uint64_t proposalRows = uint64_t{count} * kPositions;
+  const std::span<const DraftTokenRun> runs = std::span(logits.runs).first(logits.count);
+  if (runs.empty() || runs.front().lanes != count)
+    throw std::invalid_argument("a draft's first logits hold every lane");
+  uint64_t logitFloats = 0;
+  for (size_t run = 0; run < runs.size(); ++run) {
+    const DraftTokenRun &r = runs[run];
+    if (uint64_t{r.token} + r.tokens > vocabulary_)
+      throw std::invalid_argument("a draft's tokens lie in its vocabulary");
+    if (r.stride < r.tokens)
+      throw std::invalid_argument("a draft's logits rows hold its tokens' columns");
+    if (!r.lanes || (run && r.lanes > runs[run - 1].lanes))
+      throw std::invalid_argument("a draft's later logits hold no more lanes");
+    logitFloats = std::max(logitFloats, r.logits + (uint64_t{r.lanes} * kPositions - 1) * r.stride + r.tokens);
+  }
   SelectorBatchParams params{};
   params.lanes = count;
   params.vocabulary = vocabulary_;
-  params.columns = columns;
-  params.stride = stride;
-  params.leading = vocabulary.leading;
-  params.trailing = vocabulary.trailing;
   params.shards = shards;
+  params.runs = logits.count;
+  std::ranges::copy(runs, params.run);
+  std::bitset<SPLASH_MAXIMUM_BATCH_WIDTH> taken;
   DraftTreeParams tree{};
   tree.lanes = count;
   tree.softcap = softcap;
@@ -93,6 +125,11 @@ void DraftSelector::add(metal::CommandGraph &graph, const DraftSelectorBuffers &
       throw std::invalid_argument("invalid draft tree calibration");
     if (!(l.temperature >= 0.0F && std::isfinite(l.temperature)))
       throw std::invalid_argument("invalid draft tree temperature");
+    const uint8_t place = logits.places[lane];
+    if (place >= count || taken[place])
+      throw std::invalid_argument("a draft's lanes each have a place of their own");
+    taken.set(place);
+    params.place[lane] = place;
     params.anchor[lane] = tree.anchor[lane] = l.anchor;
     tree.depth[lane] = l.depth;
     tree.chain[lane] = l.chain;
@@ -103,18 +140,17 @@ void DraftSelector::add(metal::CommandGraph &graph, const DraftSelectorBuffers &
     tree.noise[lane][0] = static_cast<uint32_t>(l.noise);
     tree.noise[lane][1] = static_cast<uint32_t>(l.noise >> 32);
   }
-  // A lane's proposal positions take rows 1-7 of its eight query rows of the
-  // logits and the selector hidden rows; its tree takes a verify block's rows.
+  // A lane's proposal positions each take a row of the logits and the selector
+  // hidden rows; its tree takes a verify block's rows.
   const DraftSelectorWorkspace workspace = DraftSelector::workspace(count * kPositions);
-  const uint64_t queryRows = uint64_t{count} * SPLASH_DRAFT_QUERY_ROWS;
   const uint64_t codebook = uint64_t{vocabulary_} * SPLASH_DRAFT_SELECTOR_RANK * 2;
   const uint64_t treeRows = uint64_t{count} * SPLASH_TARGET_VERIFY_ROWS;
-  requireBytes(buffers.logits, queryRows * stride * sizeof(float), "draft logits");
+  requireBytes(buffers.logits, logitFloats * sizeof(float), "draft logits");
   requireBytes(buffers.partialIds, workspace.partialIdsBytes, "draft selector partial id");
   requireBytes(buffers.partialValues, workspace.partialValuesBytes, "draft selector partial value");
   requireBytes(buffers.candidates, workspace.candidatesBytes, "draft candidate");
   requireBytes(buffers.unary, workspace.unaryBytes, "draft candidate score");
-  requireBytes(buffers.selectorHidden, queryRows * SPLASH_DRAFT_SELECTOR_RANK * 2, "draft selector hidden");
+  requireBytes(buffers.selectorHidden, proposalRows * SPLASH_DRAFT_SELECTOR_RANK * 2, "draft selector hidden");
   requireBytes(codebooks.predecessor, codebook, "draft predecessor codebook");
   requireBytes(codebooks.successor, codebook, "draft successor codebook");
   requireBytes(buffers.chainTokens, uint64_t{count} * SPLASH_TREE_CHAIN_TOKENS * sizeof(uint32_t),
@@ -153,7 +189,8 @@ void DraftSelector::addVerifyRows(metal::CommandGraph &graph, const DraftSelecto
   if (!(floor >= 0.0F && std::isfinite(floor)))
     throw std::invalid_argument("invalid verify rows floor");
   const VerifyRowsParams params{.lanes = step.lanes, .rows = step.rows, .lane_cap = step.laneCap, .floor = floor};
-  // It reads each lane's tree and writes the step's rows.
+  // It reads each lane's tree and writes the step's rows, in a thread a row
+  // of the lanes' trees.
   const uint64_t treeRows = uint64_t{step.lanes} * SPLASH_TARGET_VERIFY_ROWS;
   requireBytes(buffers.treeTokens, treeRows * sizeof(uint32_t), "draft tree token");
   requireBytes(buffers.trees, treeRows * sizeof(TreeRow), "draft tree row");
@@ -166,7 +203,7 @@ void DraftSelector::addVerifyRows(metal::CommandGraph &graph, const DraftSelecto
   graph.add("draft_verify_rows",
             {buffers.treeTokens, buffers.trees, buffers.treeScores, buffers.treeSizes, buffers.inputTokens,
              buffers.treeRows, buffers.laneRows, buffers.verifySources},
-            params, {1, 1, 1}, {SPLASH_VERIFY_ROWS_THREADS, 1, 1});
+            params, {1, 1, 1}, {treeRows, 1, 1});
 }
 
 } // namespace splash::ops

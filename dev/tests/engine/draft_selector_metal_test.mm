@@ -40,6 +40,7 @@
 #include "LinearNumerics.hpp"
 #include "TestBuffers.hpp"
 #include "TestChecks.hpp"
+#include "TestLanes.hpp"
 #include "metal/MetalBackend.hpp"
 #include "metal/abi/Sampling.h"
 #include "ops/DraftSelector.hpp"
@@ -77,7 +78,6 @@ using splash::test::bf16ToFloat;
 using splash::test::chainRow;
 using splash::test::floatToBf16;
 
-constexpr uint32_t kRows = SPLASH_DRAFT_QUERY_ROWS;
 constexpr uint32_t kPositions = SPLASH_DRAFT_PROPOSAL_TOKENS;
 constexpr uint32_t kCandidates = SPLASH_DRAFT_CANDIDATES;
 constexpr uint32_t kRank = SPLASH_DRAFT_SELECTOR_RANK;
@@ -92,9 +92,16 @@ constexpr uint32_t kMostShards = SPLASH_DRAFT_SAMPLING_MOST_SHARDS;
 constexpr std::array<uint32_t, 5> kShardCounts{2, 4, 8, 16, kMostShards};
 constexpr uint32_t kShards = 8;
 
+using splash::test::checkedLanes;
 using splash::test::rejects;
 using splash::test::require;
 using splash::test::requireExtent;
+
+// The lanes of a random check's trial `trial`: the checked counts in turn.
+uint32_t lanesOf(uint32_t trial) {
+  static const std::vector<uint32_t> counts = checkedLanes(kLanes);
+  return counts[trial % counts.size()];
+}
 
 class Random final {
 public:
@@ -189,13 +196,15 @@ struct Fixture final {
   uint32_t stride = 0;
   // The shards of each row's top-16.
   uint32_t shards = kShards;
+  // Where the logits lie, none for the subset's in one block of every lane.
+  std::optional<DraftLogits> layout{};
   MetalBuffer logits;
   DraftSelectorBuffers buffers;
   DraftCodebooks codebooks;
 
   [[nodiscard]] const float *logitRow(uint32_t lane, uint32_t position) const {
     return static_cast<const float *>(logits.contents()) +
-           (uint64_t{lane} * kRows + position + 1) * stride;
+           (uint64_t{lane} * kPositions + position) * stride;
   }
   [[nodiscard]] const uint32_t *candidates(uint32_t lane) const {
     return static_cast<const uint32_t *>(buffers.candidates.contents()) +
@@ -240,14 +249,14 @@ Fixture makeFixture(MetalBackend &backend, uint32_t vocabulary, uint32_t lanes, 
   f.vocabulary = vocabulary;
   f.lanes = lanes;
   f.subset = subset;
-  const uint32_t rows = lanes * kRows, columns = subset.columns(vocabulary);
+  const uint32_t rows = lanes * kPositions, columns = subset.columns(vocabulary);
   f.stride = columns + pad;
   const auto workspace = DraftSelector::workspace(lanes * kPositions);
   f.logits = allocate(backend, uint64_t{rows} * f.stride * sizeof(float));
   auto *logitRows = static_cast<float *>(f.logits.contents());
   for (uint32_t row = 0; row < rows; ++row) {
     fillRow(logitRows + uint64_t{row} * f.stride, columns,
-            patterns[(row / kRows + row % kRows) % patterns.size()], random);
+            patterns[(row / kPositions + row % kPositions + 1) % patterns.size()], random);
     std::fill_n(logitRows + uint64_t{row} * f.stride + columns, pad, INFINITY);
   }
   f.buffers = {f.logits,
@@ -278,7 +287,8 @@ Fixture makeFixture(MetalBackend &backend, uint32_t vocabulary, uint32_t lanes, 
 void run(MetalBackend &backend, const DraftSelector &selector, const Fixture &f, std::span<const DraftTreeLane> lanes,
          float softcap = 0.0F) {
   CommandGraph graph;
-  selector.add(graph, f.buffers, f.codebooks, f.subset, f.stride, lanes, f.shards, softcap);
+  selector.add(graph, f.buffers, f.codebooks, f.layout ? *f.layout : DraftLogits::of(f.subset, f.vocabulary, f.stride, f.lanes),
+               lanes, f.shards, softcap);
   require(graph.dispatches().size() == 3, "draft selector dispatch count changed");
   static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
 }
@@ -601,6 +611,11 @@ void requireTree(const Fixture &f, uint32_t lane, uint32_t anchor, const std::ve
   requireChildrenWithinParents(f, lane, label);
 }
 
+// The token of column `column` of the logits rows of `tokens`.
+uint32_t tokenOf(DraftVocabulary tokens, uint32_t column) {
+  return column < tokens.leading || tokens == DraftVocabulary{} ? column : column - tokens.leading + tokens.trailing;
+}
+
 // The selector's top-16 candidates and their edge table over production-like
 // and adversarial rows, and a tree of one child a row and no chain: the walk
 // the chain selector took, its proposal at each position the candidate of
@@ -636,7 +651,7 @@ void chainCase(MetalBackend &backend, uint32_t vocabulary, uint32_t lanes, uint3
         const uint32_t id = f.candidates(lane)[position * kCandidates + rank];
         const float value = f.unary(lane)[position * kCandidates + rank];
         if (rank < expected.size())
-          require(id == tokens.token(expected[rank]) && value == row[expected[rank]],
+          require(id == tokenOf(tokens, expected[rank]) && value == row[expected[rank]],
                   "draft top-16 candidates differ from the exact sorted order of their tokens");
         else
           require(id == 0xFFFFFFFFU && value == -INFINITY, "draft top-16 padding lost the empty sentinel");
@@ -648,7 +663,7 @@ void chainCase(MetalBackend &backend, uint32_t vocabulary, uint32_t lanes, uint3
         double edge = 0.0;
         for (uint32_t dim = 0; dim < kRank; ++dim)
           edge += double(bf16ToFloat(predecessors[uint64_t{predecessorToken} * kRank + dim])) *
-                  bf16ToFloat(hidden[(uint64_t{lane} * kRows + position + 1) * kRank + dim]) *
+                  bf16ToFloat(hidden[(uint64_t{lane} * kPositions + position) * kRank + dim]) *
                   bf16ToFloat(successors[uint64_t{candidate} * kRank + dim]);
         require(std::fabs(f.edges(lane, position, predecessor)[rank] - edge) < 1e-5,
                 "a draft edge differs from its codebook product");
@@ -681,22 +696,23 @@ void chainCase(MetalBackend &backend, uint32_t vocabulary, uint32_t lanes, uint3
 }
 
 // Trees of 2 to 4 children a row, with and without host chains, against the
-// brute-force reference at every lane count: the chains copy the draft's
-// likeliest path for a while (whose rows they share), turn to other
+// brute-force reference at every checked lane count: the chains copy the
+// draft's likeliest path for a while (whose rows they share), turn to other
 // candidates and to tokens the draft does not hold, and run past its
 // positions; their rates and each lane's calibration, the identity or another
 // beside lanes of the other, rank them against the draft's rows. Lanes cut
-// their trees at a depth, and at its rows plus one, or take all of their
-// rows. A softcapped head's draft (`softcap`) scores each candidate after its
-// edge through the softcap, a sum of 10 at 30 by 3.5% less.
+// their trees at a depth, and at its rows plus one, or take all of their rows.
+// A softcapped head's draft (`softcap`) scores each candidate after its edge
+// through the softcap, a sum of 10 at 30 by 3.5% less.
 void treesMatchTheReference(MetalBackend &backend, float softcap) {
   constexpr uint32_t vocabulary = 1003;
   const std::array patterns{Pattern::Peaked};
+  const size_t counts = checkedLanes(kLanes).size();
   uint32_t checked = 0, drawn = 0;
-  for (uint32_t trial = 0; checked < 48; ++trial) {
+  for (uint32_t trial = 0; checked < 48 || trial < counts; ++trial) {
     require(trial < 400, "the reference found too few unambiguous trees");
     Random random(0x74726565 + trial);
-    const uint32_t lanes = 1 + trial % kLanes;
+    const uint32_t lanes = lanesOf(trial);
     const Fixture f = makeFixture(backend, vocabulary, lanes, random, patterns, 0.4F);
     const DraftSelector selector(vocabulary);
     DraftCalibration calibrated;
@@ -770,7 +786,7 @@ void stopTokensEndTrees(MetalBackend &backend) {
   for (uint32_t trial = 0; checked < 24; ++trial) {
     require(trial < 200, "the reference found too few unambiguous trees with stop tokens");
     Random random(0x73746f70 + trial);
-    const uint32_t lanes = 1 + trial % kLanes;
+    const uint32_t lanes = lanesOf(trial);
     const Fixture f = makeFixture(backend, vocabulary, lanes, random, patterns, 0.4F);
     std::vector<DraftTreeLane> trees;
     std::vector<Chain> chains(lanes);
@@ -830,9 +846,9 @@ void nonFiniteRowDrawsNothing(MetalBackend &backend) {
   Random random(0x6e616e72);
   const std::array patterns{Pattern::Peaked};
   const Fixture f = makeFixture(backend, vocabulary, 1, random, patterns, 0.4F);
-  std::fill_n(static_cast<float *>(f.logits.contents()) + uint64_t{kNonFinite + 1} * vocabulary, vocabulary,
+  std::fill_n(static_cast<float *>(f.logits.contents()) + uint64_t{kNonFinite} * vocabulary, vocabulary,
               std::numeric_limits<float>::quiet_NaN());
-  std::fill_n(static_cast<uint16_t *>(f.buffers.selectorHidden.contents()) + uint64_t{kNonFinite + 1} * kRank, kRank,
+  std::fill_n(static_cast<uint16_t *>(f.buffers.selectorHidden.contents()) + uint64_t{kNonFinite} * kRank, kRank,
               uint16_t{0x7fc0});
   const DraftSelector selector(vocabulary);
   run(backend, selector, f, std::array{DraftTreeLane{7, kBlock - 1, 0, kChildren, DraftCalibration{}, 0.7F, 0x5eed}});
@@ -933,8 +949,8 @@ void lowTemperatureDraws(MetalBackend &backend) {
   const Fixture f = makeFixture(backend, vocabulary, kLanes, random, patterns, 0.0F);
   auto *logits = static_cast<float *>(f.logits.contents());
   for (uint32_t lane = 0; lane < kLanes; ++lane)
-    for (uint32_t row = 0; row < kRows; ++row) {
-      float *values = logits + (uint64_t{lane} * kRows + row) * vocabulary;
+    for (uint32_t row = 0; row < kPositions; ++row) {
+      float *values = logits + (uint64_t{lane} * kPositions + row) * vocabulary;
       std::fill(values, values + vocabulary, -8.0F);
       for (uint32_t i = 0; i < kCandidates; ++i)
         values[(37 * (lane + 1) + 61 * i) % vocabulary] = i == 0 && lane % 2 ? 7.0F : 5.0F;
@@ -1164,37 +1180,31 @@ DrawnTree drawTree(Random &random, uint32_t rows, uint32_t anchor) {
   return t;
 }
 
-// The best assignment of rows to lanes by brute force: each lane a prefix of
-// its tree's rows, its anchor to at most `cap` of them, none past its anchor
-// estimated below `floor`, the lanes' together at most `rows`, of the most
-// expected tokens. Expected tokens count a lane's anchor 1 and each other row
-// its estimate, in double.
+// The best assignment of rows to lanes: each lane a prefix of its tree's
+// rows, its anchor to at most `cap` of them, none past its anchor estimated
+// below `floor`, the lanes' together at most `rows`, of the most expected
+// tokens. Expected tokens count a lane's anchor 1 and each other row its
+// estimate, in double. A knapsack over the lanes finds it apart from the
+// rule's order by estimate: best[n] holds the most expected tokens the lanes
+// so far take in n rows, each prefix of the next lane tried after each n, in
+// lanes x rows x cap steps.
 double bestAssignment(const std::vector<DrawnTree> &trees, uint32_t rows, uint32_t cap, float floor) {
-  const uint32_t lanes = static_cast<uint32_t>(trees.size());
-  std::vector<uint32_t> kept(lanes, 1);
-  double best = 0.0;
-  for (bool more = true; more;) {
+  // best[n] where no assignment of the lanes so far takes n rows.
+  constexpr double kNone = -std::numeric_limits<double>::infinity();
+  std::vector<double> best(rows + 1, kNone);
+  best[0] = 0.0;
+  for (const DrawnTree &t : trees) {
+    const uint32_t longest = std::min<uint32_t>(cap, static_cast<uint32_t>(t.tokens.size()));
+    std::vector<double> next(rows + 1, kNone);
     double expected = 0.0;
-    uint32_t total = 0;
-    for (uint32_t lane = 0; lane < lanes; ++lane) {
-      for (uint32_t row = 0; row < kept[lane]; ++row)
-        expected += row ? trees[lane].estimates[row] : 1.0;
-      total += kept[lane];
+    for (uint32_t kept = 1; kept <= longest && (kept == 1 || t.estimates[kept - 1] >= floor); ++kept) {
+      expected += kept == 1 ? 1.0 : t.estimates[kept - 1];
+      for (uint32_t taken = 0; taken + kept <= rows; ++taken)
+        next[taken + kept] = std::max(next[taken + kept], best[taken] + expected);
     }
-    if (total <= rows)
-      best = std::max(best, expected);
-    more = false;
-    for (uint32_t lane = 0; lane < lanes && !more; ++lane) {
-      if (kept[lane] < std::min<uint32_t>(cap, static_cast<uint32_t>(trees[lane].tokens.size())) &&
-          trees[lane].estimates[kept[lane]] >= floor) {
-        ++kept[lane];
-        more = true;
-      } else {
-        kept[lane] = 1;
-      }
-    }
+    best = std::move(next);
   }
-  return best;
+  return *std::max_element(best.begin(), best.end());
 }
 
 // The rows draft_verify_rows takes of each lane: every lane's rows past its
@@ -1221,24 +1231,23 @@ std::vector<uint32_t> ruleAssignment(const std::vector<DrawnTree> &trees, uint32
   return taken;
 }
 
-// draft_verify_rows against its rule and every assignment of rows: for
-// random trees (estimates with exact 0 and repeats, of 1 to kBlock rows),
-// steps of 1 to 4 lanes, every count of rows and cap they allow and floors
+// draft_verify_rows against its rule and every assignment of rows: for random
+// trees (estimates with exact 0 and repeats, of 1 to kBlock rows), steps of
+// the checked lane counts, every count of rows and cap they allow and floors
 // of none, at a row's estimate, just over one, anywhere and over them all,
 // each lane holds exactly the rows the rule takes, the first rows its tree
-// took, no lane more than the cap and the lanes no more than the step's
-// rows, and their expected tokens are the best of every assignment that
-// takes no row below the floor. An anchor's estimate, 0 here, is not read.
-// The lanes' rows are the step's first, in lane order, and its rows past
-// them, where the trees hold fewer or the floor left rows out, are of no
-// lane: each holds lane 0's anchor and no source. A lane's rows are numbered
-// in preorder, the earlier-taken child first, with their tokens, depths,
-// ancestors and sources.
+// took, no lane more than the cap and the lanes no more than the step's rows,
+// and their expected tokens are the best of every assignment that takes no row
+// below the floor. An anchor's estimate, 0 here, is not read. The lanes' rows
+// are the step's first, in lane order, and its rows past them, where the trees
+// hold fewer or the floor left rows out, are of no lane: each holds lane 0's
+// anchor and no source. A lane's rows are numbered in preorder, the
+// earlier-taken child first, with their tokens, depths, ancestors and sources.
 void verifyRowsLayout(MetalBackend &backend) {
   Random random(0xb0d9e7);
   uint32_t short_ = 0, floored = 0;
   for (uint32_t trial = 0; trial < 600; ++trial) {
-    const uint32_t lanes = 1 + trial % kLanes;
+    const uint32_t lanes = lanesOf(trial);
     const uint32_t cap = 1 + random.next() % kBlock;
     const uint32_t rows = lanes + random.next() % (lanes * cap - lanes + 1);
     std::vector<DrawnTree> trees;
@@ -1462,9 +1471,102 @@ void verifyRowsAcrossLanes(MetalBackend &backend) {
           "the step's rows did not go to the likeliest rows across lanes, packed in lane order");
 }
 
+// A step whose lanes propose from vocabularies of their own, a narrower
+// subset, the subset or the whole, as DFlashDraft lays them out: a block of
+// each vocabulary's added tokens for the lanes that hold it, the lanes of the
+// wider ones first. Each lane's candidates, its edges and its tree are bit for
+// bit those of a step of that lane alone over its own vocabulary's logits,
+// whatever the vocabularies of the lanes beside it, at any shard count; ties
+// between tokens of different blocks go to the lower token.
+void lanesOfTheirOwnVocabularies(MetalBackend &backend) {
+  constexpr uint32_t vocabulary = 248320;
+  constexpr std::array<DraftVocabulary, 3> vocabularies{{{95744, 248000}, {148288, 248000}, {}}};
+  const std::array patterns{Pattern::Peaked, Pattern::Ties, Pattern::Uniform, Pattern::Sparse};
+  for (const uint32_t lanes : {3U, 8U, uint32_t{SPLASH_MAXIMUM_BATCH_WIDTH}})
+    for (const uint32_t shards : {2U, kShards, kMostShards}) {
+      // A batch's lanes, 0.9 GB of logits, at one shard count.
+      if (lanes == SPLASH_MAXIMUM_BATCH_WIDTH && shards != kShards) continue;
+      Random random(0x766f63 + lanes * 64 + shards);
+      Fixture f = makeFixture(backend, vocabulary, lanes, random, patterns, 0.1F);
+      f.shards = shards;
+      // Every lane's rows over the whole vocabulary, in lane order, and the
+      // step's: lane l proposes from vocabulary (l + 1) % 3.
+      const MetalBuffer rows = f.logits, hidden = f.buffers.selectorHidden;
+      const auto *full = static_cast<const float *>(rows.contents());
+      std::vector<uint32_t> order;
+      std::array<uint32_t, 3> holding{};
+      for (uint32_t v = 3; v-- > 0;) {
+        for (uint32_t lane = 0; lane < lanes; ++lane)
+          if ((lane + 1) % 3 == v) order.push_back(lane);
+        holding[v] = uint32_t(order.size());
+      }
+      DraftLogits layout;
+      f.logits = f.buffers.logits = allocate(backend, uint64_t{lanes} * kPositions * vocabulary * sizeof(float));
+      f.buffers.selectorHidden = allocate(backend, hidden.sizeBytes());
+      auto *blocks = static_cast<float *>(f.logits.contents());
+      std::fill_n(blocks, uint64_t{lanes} * kPositions * vocabulary, INFINITY);
+      uint64_t first = 0;
+      for (uint32_t v = 0; v < 3; ++v) {
+        const auto added = v ? vocabularies[v].rowsPast(vocabularies[v - 1]) : vocabularies[0].rows(vocabulary);
+        const uint32_t stride = added[0].count + added[1].count;
+        layout.add(added, stride, holding[v], first);
+        for (uint32_t place = 0; place < holding[v]; ++place)
+          for (uint32_t position = 0; position < kPositions; ++position) {
+            const float *row = full + (uint64_t{order[place]} * kPositions + position) * vocabulary;
+            float *to = blocks + first + (uint64_t{place} * kPositions + position) * stride;
+            for (const Projection::RowRange range : added) to = std::copy_n(row + range.first, range.count, to);
+          }
+        first += uint64_t{holding[v]} * kPositions * stride;
+      }
+      for (uint32_t place = 0; place < lanes; ++place) {
+        layout.places[order[place]] = uint8_t(place);
+        std::copy_n(static_cast<const uint16_t *>(hidden.contents()) + uint64_t{order[place]} * kPositions * kRank,
+                    uint64_t{kPositions} * kRank,
+                    static_cast<uint16_t *>(f.buffers.selectorHidden.contents()) + uint64_t{place} * kPositions * kRank);
+      }
+      f.layout = layout;
+      const DraftSelector selector(vocabulary);
+      std::vector<DraftTreeLane> trees;
+      for (uint32_t lane = 0; lane < lanes; ++lane)
+        trees.push_back({17 * lane + 3, kBlock - 1, 0, kChildren, DraftCalibration{}, lane % 2 ? 0.8F : 0.0F,
+                         treeHash(lane + 1)});
+      run(backend, selector, f, trees);
+      for (uint32_t lane = 0; lane < lanes; ++lane) {
+        const DraftVocabulary own = vocabularies[(lane + 1) % 3];
+        Fixture alone = makeFixture(backend, vocabulary, 1, random, patterns, 0.1F, own);
+        alone.shards = shards;
+        alone.codebooks = f.codebooks;
+        for (uint32_t position = 0; position < kPositions; ++position) {
+          const float *row = full + (uint64_t{lane} * kPositions + position) * vocabulary;
+          float *to = static_cast<float *>(alone.logits.contents()) + uint64_t{position} * alone.stride;
+          for (const Projection::RowRange range : own.rows(vocabulary)) to = std::copy_n(row + range.first, range.count, to);
+        }
+        std::copy_n(static_cast<const uint16_t *>(hidden.contents()) + uint64_t{lane} * kPositions * kRank,
+                    uint64_t{kPositions} * kRank, static_cast<uint16_t *>(alone.buffers.selectorHidden.contents()));
+        run(backend, selector, alone, std::span(trees).subspan(lane, 1));
+        const std::string label = "lane " + std::to_string(lane) + " of " + std::to_string(lanes) + " at " +
+                                  std::to_string(shards) + " shards: ";
+        constexpr uint32_t ranked = kPositions * kCandidates;
+        for (uint32_t i = 0; i < ranked; ++i)
+          require(own.holds(f.candidates(lane)[i]) || f.candidates(lane)[i] == SPLASH_NO_TOKEN,
+                  label + "a candidate outside its vocabulary");
+        require(std::equal(f.candidates(lane), f.candidates(lane) + ranked, alone.candidates(0)) &&
+                    !std::memcmp(f.unary(lane), alone.unary(0), ranked * sizeof(float)),
+                label + "its candidates are not those it takes alone");
+        require(!std::memcmp(f.edges(lane, 1, 0), alone.edges(0, 1, 0),
+                             uint64_t{kPositions - 1} * kCandidates * kCandidates * sizeof(float)),
+                label + "its edges are not those it takes alone");
+        const uint32_t at = lane * kBlock, size = f.rowCount(lane);
+        require(size == alone.rowCount(0) && std::equal(f.tokens() + at, f.tokens() + at + size, alone.tokens()) &&
+                    !std::memcmp(f.scores() + 2 * at, alone.scores(), 2 * size * sizeof(float)),
+                label + "its tree is not the one it grows alone");
+      }
+    }
+}
+
 // Each buffer the selector and the verify rows reach, at its extent and one
-// element short, for three lanes: every lane's eight query rows of logits and
-// selector hidden rows, the workspaces of its seven positions, each
+// element short, for three lanes: every lane's seven proposal rows of logits
+// and selector hidden rows, the workspaces of its seven positions, each
 // codebook's row of every token, every lane's host chain and tree; and the
 // step's rows and lane rows.
 void bufferExtents(MetalBackend &backend) {
@@ -1475,17 +1577,18 @@ void bufferExtents(MetalBackend &backend) {
   const DraftSelector selector(vocabulary);
   const std::array trees{DraftTreeLane{1, 3, 0, 2}, DraftTreeLane{2, kBlock - 1, 2, 1},
                          DraftTreeLane{3, kBlock - 1, 0, 4}};
+  const DraftLogits whole = DraftLogits::of({}, vocabulary, vocabulary, lanes);
   const uint64_t candidates = uint64_t{lanes} * kPositions * kCandidates;
   const uint64_t rows = uint64_t{lanes} * kBlock;
   for (const auto &[member, bytes, element, what] :
        std::initializer_list<std::tuple<MetalBuffer DraftSelectorBuffers::*, uint64_t, uint64_t, const char *>>{
-           {&DraftSelectorBuffers::logits, uint64_t{lanes} * kRows * vocabulary * 4, 4, "draft logits"},
+           {&DraftSelectorBuffers::logits, uint64_t{lanes} * kPositions * vocabulary * 4, 4, "draft logits"},
            {&DraftSelectorBuffers::partialIds, candidates * kMostShards * 4, 4, "draft selector partial id"},
            {&DraftSelectorBuffers::partialValues, candidates * (kMostShards + kCandidates) * 4, 4,
             "draft selector partial value"},
            {&DraftSelectorBuffers::candidates, candidates * 4, 4, "draft candidate"},
            {&DraftSelectorBuffers::unary, candidates * 4, 4, "draft candidate score"},
-           {&DraftSelectorBuffers::selectorHidden, uint64_t{lanes} * kRows * kRank * 2, 2, "draft selector hidden"},
+           {&DraftSelectorBuffers::selectorHidden, uint64_t{lanes} * kPositions * kRank * 2, 2, "draft selector hidden"},
            {&DraftSelectorBuffers::chainTokens, uint64_t{lanes} * kChain * 4, 4, "draft tree chain token"},
            {&DraftSelectorBuffers::chainRates, uint64_t{lanes} * kChain * kAgreements * 4, 4, "draft tree chain rate"},
            {&DraftSelectorBuffers::treeTokens, rows * 4, 4, "draft tree token"},
@@ -1498,15 +1601,16 @@ void bufferExtents(MetalBackend &backend) {
     requireExtent(backend, f.buffers.*member, bytes, element, what, [&](CommandGraph &graph, const MetalBuffer &buffer) {
       DraftSelectorBuffers changed = f.buffers;
       changed.*member = buffer;
-      selector.add(graph, changed, f.codebooks, {}, vocabulary, trees, kShards);
+      selector.add(graph, changed, f.codebooks, whole, trees, kShards);
     });
   // Over a subset, a logits row holds its columns.
   constexpr DraftVocabulary subset{512, 960};
-  requireExtent(backend, f.buffers.logits, uint64_t{lanes} * kRows * subset.columns(vocabulary) * 4, 4, "draft logits",
+  requireExtent(backend, f.buffers.logits, uint64_t{lanes} * kPositions * subset.columns(vocabulary) * 4, 4, "draft logits",
                 [&](CommandGraph &graph, const MetalBuffer &buffer) {
                   DraftSelectorBuffers changed = f.buffers;
                   changed.logits = buffer;
-                  selector.add(graph, changed, f.codebooks, subset, subset.columns(vocabulary), trees, kShards);
+                  selector.add(graph, changed, f.codebooks,
+                               DraftLogits::of(subset, vocabulary, subset.columns(vocabulary), lanes), trees, kShards);
                 });
   for (const auto &[member, what] :
        {std::pair{&DraftCodebooks::predecessor, "draft predecessor codebook"},
@@ -1515,7 +1619,7 @@ void bufferExtents(MetalBackend &backend) {
                   [&](CommandGraph &graph, const MetalBuffer &buffer) {
                     DraftCodebooks changed = f.codebooks;
                     changed.*member = buffer;
-                    selector.add(graph, f.buffers, changed, {}, vocabulary, trees, kShards);
+                    selector.add(graph, f.buffers, changed, whole, trees, kShards);
                   });
   // draft_verify_rows reads every lane's tree and writes the step's rows.
   const StepRows step{lanes, 2 * lanes + 1, 3};
@@ -1571,21 +1675,49 @@ void invalidRequests(MetalBackend &backend) {
   const DraftSelector selector(vocabulary);
   CommandGraph graph;
   const auto add = [&](std::span<const DraftTreeLane> lanes) {
-    selector.add(graph, f.buffers, f.codebooks, {}, vocabulary, lanes, kShards);
+    selector.add(graph, f.buffers, f.codebooks, DraftLogits::of({}, vocabulary, vocabulary, uint32_t(lanes.size())), lanes,
+                 kShards);
   };
   rejects([&] { add({}); }, "invalid draft selector batch", "a selection of no lane was accepted");
   const std::array<DraftTreeLane, kLanes + 1> tooMany{};
   rejects([&] { add(tooMany); }, "invalid draft selector batch", "a selection of more lanes than a batch was accepted");
-  // Tokens past the vocabulary, a trailing part before the leading one's end, and no tokens.
-  for (const DraftVocabulary tokens : {DraftVocabulary{0, 1025}, DraftVocabulary{600, 500}, DraftVocabulary{0, 1024}})
-    rejects([&] { selector.add(graph, f.buffers, f.codebooks, tokens, vocabulary, std::array{DraftTreeLane{1, 3, 0, 1}}, kShards); },
-            "a draft's tokens lie in its vocabulary", "a draft vocabulary outside the selector's was accepted");
-  // Logits rows narrower than the tokens' columns.
-  rejects([&] { selector.add(graph, f.buffers, f.codebooks, {}, vocabulary - 1, std::array{DraftTreeLane{1, 3, 0, 1}}, kShards); },
+  // Tokens past the vocabulary, and a trailing part before the leading one's end.
+  for (const DraftVocabulary tokens : {DraftVocabulary{0, 1025}, DraftVocabulary{600, 500}})
+    rejects([&] { static_cast<void>(DraftLogits::of(tokens, vocabulary, vocabulary, 1)); },
+            "a draft's tokens lie in its vocabulary", "a draft vocabulary that is no part of one was accepted");
+  const std::array pair{DraftTreeLane{1, 3, 0, 1}, DraftTreeLane{2, 3, 0, 1}};
+  const auto laid = [&](const DraftLogits &logits) { selector.add(graph, f.buffers, f.codebooks, logits, pair, kShards); };
+  rejects([&] { laid(DraftLogits::of({}, vocabulary + 64, vocabulary + 64, 2)); },
+          "a draft's tokens lie in its vocabulary", "logits of tokens past the selector's vocabulary were accepted");
+  // No logits, or not of every lane.
+  rejects([&] { laid(DraftLogits::of({0, 1024}, vocabulary, vocabulary, 2)); }, "a draft's first logits hold every lane",
+          "a selection of no tokens was accepted");
+  rejects([&] { laid(DraftLogits::of({}, vocabulary, vocabulary, 1)); }, "a draft's first logits hold every lane",
+          "a selection whose first logits leave a lane out was accepted");
+  // Logits rows narrower than the tokens' columns, a later block of more lanes
+  // than the one before it or of none, and lanes that share a place.
+  rejects([&] { laid(DraftLogits::of({}, vocabulary, vocabulary - 1, 2)); },
           "a draft's logits rows hold its tokens' columns", "logits rows narrower than the tokens were accepted");
+  for (const uint32_t later : {0U, 2U}) {
+    DraftLogits blocks = DraftLogits::of({64, 512}, vocabulary, 576, 2);
+    blocks.runs[1].lanes = 1;
+    blocks.add(std::array{Projection::RowRange{64, 448}}, 448, later, 0);
+    rejects([&] { laid(blocks); }, "a draft's later logits hold no more lanes",
+            "a block of more lanes than the one before it, or of none, was accepted");
+  }
+  DraftLogits shared = DraftLogits::of({}, vocabulary, vocabulary, 2);
+  shared.places[1] = 0;
+  rejects([&] { laid(shared); }, "a draft's lanes each have a place of their own", "two lanes at one place were accepted");
+  rejects([&] {
+    DraftLogits blocks;
+    for (uint32_t block = 0; block <= SPLASH_DRAFT_TOKEN_RUNS; ++block)
+      blocks.add(std::array{Projection::RowRange{64 * block, 64}}, 64, 2, 0);
+  }, "a draft's logits hold at most SPLASH_DRAFT_TOKEN_RUNS runs", "more runs than the kernels take were accepted");
   // Shards that are no power of two from 2 to the most.
   for (const uint32_t bad : {0U, 1U, 3U, 12U, 2 * kMostShards})
-    rejects([&] { selector.add(graph, f.buffers, f.codebooks, {}, vocabulary, std::array{DraftTreeLane{1, 3, 0, 1}}, bad); },
+    rejects([&] {
+      selector.add(graph, f.buffers, f.codebooks, DraftLogits::of({}, vocabulary, vocabulary, 2), pair, bad);
+    },
             "a draft selector's rows take a power of two of shards, 2 to its most",
             "an impossible shard count was accepted");
   // A tree deeper than a block's rows, a chain past a block's rows after its
@@ -1626,7 +1758,7 @@ int main(int argc, char **argv) {
     invalidRequests(backend);
     bufferExtents(backend);
     shardLaw();
-    for (uint32_t lanes = 1; lanes <= kLanes; ++lanes)
+    for (const uint32_t lanes : checkedLanes(kLanes))
       chainCase(backend, 248320, lanes, kShards);
     // Every shard count, over rows of many chunks a shard, of fewer columns
     // than a shard's threads and of an odd count.
@@ -1649,6 +1781,7 @@ int main(int argc, char **argv) {
       for (const auto &[vocabulary, pad] : {std::pair{200058U, 6U}, std::pair{1003U, 21U}})
         for (const uint32_t lanes : {1U, kLanes})
           chainCase(backend, vocabulary, lanes, shards, {}, pad);
+    lanesOfTheirOwnVocabularies(backend);
     treesMatchTheReference(backend, 0.0F);
     treesMatchTheReference(backend, 30.0F);
     stopTokensEndTrees(backend);

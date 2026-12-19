@@ -117,7 +117,7 @@ private struct ServerSections: View {
                     }
                     if state.installer.running { DownloadRow() }
                 } header: {
-                    if first { welcome }
+                    if first && state.findingCachedModels { findingModels }
                 }
             }
             if !first {
@@ -140,8 +140,8 @@ private struct ServerSections: View {
             } header: {
                 if !available.isEmpty { SectionTitle(text: "Available to Download") }
             } footer: {
-                if suggestions.isEmpty, let minimum = state.catalog.minimumMemory {
-                    Text("The suggested models need a Mac with at least \(minimum) GB of memory; this one has \(Catalog.memory) GB.")
+                if !state.catalog.suggestsForThisMac, let minimum = state.catalog.minimumMemory {
+                    Text("The models Splash suggests need at least \(minimum) GB of memory, and this Mac has \(Catalog.memory) GB. A smaller model may still run here: download one by its Hugging Face ID, or add model files from this Mac.")
                 }
                 if first { otherModels }
             }
@@ -174,7 +174,10 @@ private struct ServerSections: View {
     /// Ways to models the list doesn't offer: one from Hugging Face by its ID, or files on this Mac.
     private var otherModels: some View {
         HStack(spacing: 4) {
-            Button("Download Another Model…") { download = .model }
+            // "Another" only beside the suggested models.
+            Button(state.catalog.suggestsForThisMac ? "Download Another Model…" : "Download a Model…") {
+                download = .model
+            }
                 .disabled(state.installer.running || !state.ready)
             Button("Add Local Model…", action: addLocal)
                 .disabled(!state.ready)
@@ -196,26 +199,15 @@ private struct ServerSections: View {
         state.addLocal(url)
     }
 
-    /// The screen's heading before a model is on this Mac, while the ones other tools left are
-    /// looked for and after.
-    private var welcome: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            Text("Welcome to Splash")
-                .font(.title2.weight(.semibold))
-                .foregroundStyle(.primary)
-            if state.findingCachedModels {
-                HStack(spacing: 6) {
-                    ProgressView().controlSize(.small)
-                    Text("Looking for models already on this Mac…")
-                }
-                .font(.body)
-                .foregroundStyle(.secondary)
-            } else {
-                Text("Splash runs AI models privately on this Mac. Download one to get started.")
-                    .font(.body)
-                    .foregroundStyle(.secondary)
-            }
+    /// While the first run looks for the models other tools left on this Mac, before it lists what
+    /// to download.
+    private var findingModels: some View {
+        HStack(spacing: 6) {
+            ProgressView().controlSize(.small)
+            Text("Looking for models already on this Mac…")
         }
+        .font(.body)
+        .foregroundStyle(.secondary)
         .textCase(nil)
         .padding(.top, 12)
         .padding(.bottom, 16)
@@ -944,7 +936,9 @@ private struct DownloadSheet: View {
                     .onSubmit(download)
             } header: {
                 switch target {
-                case .model: Text("Download Another Model").font(.headline)
+                case .model:
+                    Text(state.catalog.suggestsForThisMac ? "Download Another Model" : "Download a Model")
+                        .font(.headline)
                 case .component(let kind, _): Text("Download \(kind.title)").font(.headline)
                 }
             } footer: {

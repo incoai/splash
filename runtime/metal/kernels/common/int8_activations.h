@@ -1,10 +1,11 @@
 #pragma once
+#include "metal/abi/Gguf.h"
 #include <metal_stdlib>
 using namespace metal;
 
-// The int8-activation quantizers' rule, shared by gguf_rotate_int8 (a row's rotation block),
-// gguf_prefill_int8_quantize (a row's 64-input group) and the attention tiles' INT8 queries (a fused row), each of
-// which reduces its block's largest magnitude m itself:
+// The int8-activation quantizers' rule, shared by gguf_rotate_int8 (a row's rotation block), Int8Rows (a row's
+// 64-input group) and the attention tiles' INT8 queries (a fused row), each of which reduces its block's largest
+// magnitude m itself:
 // - an input x codes as q = clamp(rint(x * (127 / m)), -127, 127), ties to even, and stands for q * s, s = m / 127;
 //   both quotients are correctly rounded (precise::divide, where fast math's divide is within 2.5 ulp), so a host
 //   reference computes the same codes and scales bit for bit;
@@ -33,3 +34,36 @@ inline bool int8_activation_not_finite(bfloat value) { return (as_type<ushort>(v
 inline bool int8_activation_not_finite(bfloat4 value) {
   return any((as_type<ushort4>(value) & ushort(0x7f80)) == ushort(0x7f80));
 }
+
+// The int8 activations (ops::LinearInput::Int8, laid out as metal/abi/Gguf.h states) by this rule: one simdgroup writes
+// two groups of 64 inputs, lanes 0 to 15 the one and lanes 16 to 31 the other, each where its lanes are `live`. A lane
+// takes the four inputs of its group, input(i) for i from 0 to 63, whose codes fill word lane % 16 of the group's
+// `codes` (gguf_int8_rows_position: i, 16 + i, i + 1 and 17 + i of a 32-group), and stores them at once; the group's
+// first lane its `scales`.
+struct Int8Rows {
+  template <class Input>
+  static void write(Input input, bool live, device uint *codes, device uint2 *scales, ushort lane) {
+    const uint second = lane / 16, word = lane % 16;
+    bfloat4 x = bfloat4(0.0bf);
+    if (live) {
+      const uint i = word / 8 * 32 + word % 8 * 2;
+      x = bfloat4(input(i), input(i + 16), input(i + 1), input(i + 17));
+    }
+    // A reduction takes both groups' at once, a lane's value beside a zero for the group that is not its own.
+    const auto own = [&](auto value) {
+      typedef vec<decltype(value), 2> Pair;
+      return second ? Pair(0, value) : Pair(value, 0);
+    };
+    const float4 v = float4(x), magnitude = fabs(v);
+    const float2 largest = simd_max(own(max(max(magnitude.x, magnitude.y), max(magnitude.z, magnitude.w))));
+    const uint2 faults = simd_or(own(uint(int8_activation_not_finite(x))));
+    const Int8Block block = int8_activation_block(largest[second]);
+    const int4 q = int8_activation_code(v, block.inverse);
+    const int2 sum = simd_sum(own(q.x + q.y + q.z + q.w));
+    if (!live) return;
+    codes[word] = as_type<uint>(char4(q));
+    if (word == 0)
+      *scales = uint2(int8_activation_bits(block.scale, !faults[second]),
+                      int8_activation_bits(block.scale * float(sum[second]), !faults[second]));
+  }
+};

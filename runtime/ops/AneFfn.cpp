@@ -1,11 +1,13 @@
 #include "ops/AneFfn.hpp"
 
+#include "Bfloat16.hpp"
 #include "Checked.hpp"
 #include "StderrLine.hpp"
 #include "Supervision.hpp"
 #include "metal/abi/AneFfn.h"
 #include "metal/abi/QuantFormat.h"
 #include "ops/BufferExtent.hpp"
+#include "ops/Normalization.hpp"
 
 #include <algorithm>
 #include <bit>
@@ -55,9 +57,12 @@ constexpr uint32_t kOutputBlock = 1024;
 // them.
 constexpr bool gateUpInBlocks(uint32_t appleGpuFamily) noexcept { return appleGpuFamily >= 11; }
 
-// The hidden channels ane_ffn_rotate's simdgroups rotate a block each of.
-constexpr uint32_t kRotateGroup = ANE_FFN_INPUT_BLOCK * (ANE_FFN_ROTATE_THREADS / 32);
-static_assert(kRotateGroup % ANE_FFN_TILE == 0 && kRotateGroup % ANE_FFN_WEIGHT_ROWS == 0,
+// The most hidden channels the split takes: ane_ffn_rotate's fewest
+// simdgroups (ANE_FFN_ROTATE_THREADS / 32) at their most blocks each.
+constexpr uint32_t kMostHidden = ANE_FFN_INPUT_BLOCK * (ANE_FFN_ROTATE_THREADS / 32) * ANE_FFN_ROTATE_BLOCKS;
+// The most simdgroups of its threadgroup, whose peaks it holds.
+constexpr uint32_t kMostRotateSimdgroups = 32;
+static_assert(ANE_FFN_INPUT_BLOCK % ANE_FFN_TILE == 0 && ANE_FFN_INPUT_BLOCK % ANE_FFN_WEIGHT_ROWS == 0,
               "a hidden size the rotation takes packs its last segment in whole tiles and stages down's rows whole");
 // The channels a split moves in: whole blocks of the intermediate rotation
 // for the ANE, whole plane tiles of the weight planes (QUANT_TILE_ROWS) for
@@ -67,7 +72,7 @@ static_assert(kChannelUnit % ANE_FFN_WEIGHT_ROWS == 0,
               "the weight kernels' threadgroups take whole rows of gate's and up's ANE channels");
 // A function's dimensions but the ANE's channels: the hidden size and the
 // output's row of scales, a segment, and a step's rows.
-static_assert(kRotateGroup * ANE_FFN_ROTATE_BLOCKS + 1 <= AneFfn::kMostAneChannels &&
+static_assert(kMostHidden + 1 <= AneFfn::kMostAneChannels &&
                   kSegment <= AneFfn::kMostAneChannels && AneFfn::kMaximumRows <= AneFfn::kMostAneChannels,
               "a function's other dimensions stay within the most channels every Mac compiles");
 // How long an ANE evaluation may run once the GPU has raised its `ready`
@@ -115,8 +120,7 @@ const char *AneFfn::unsupported(std::span<const SwiGluProjections> layers) {
   if (!fits(static_cast<uint32_t>(layers.size()), Steps::One))
     return "ANE FFN split has more layers than the Neural Engine holds evaluations of in flight";
   const uint32_t hidden = layers.front().gate->inputSize, intermediate = layers.front().gate->outputSize;
-  if (hidden % kRotateGroup || hidden / kRotateGroup > ANE_FFN_ROTATE_BLOCKS)
-    return "ANE FFN split needs a hidden size ane_ffn_rotate takes";
+  if (!rotateThreads(hidden)) return "ANE FFN split needs a hidden size ane_ffn_rotate takes";
   if (intermediate % kChannelUnit || intermediate < 2 * kChannelUnit)
     return "ANE FFN split needs two or more whole rotation blocks of intermediate channels";
   for (const SwiGluProjections &layer : layers) {
@@ -131,6 +135,14 @@ const char *AneFfn::unsupported(std::span<const SwiGluProjections> layers) {
       return "ANE FFN split layers differ in shape";
   }
   return nullptr;
+}
+
+uint32_t AneFfn::rotateThreads(uint32_t hidden) noexcept {
+  if (!hidden || hidden % ANE_FFN_INPUT_BLOCK || hidden > kMostHidden) return 0;
+  const uint32_t blocks = hidden / ANE_FFN_INPUT_BLOCK;
+  for (uint32_t simdgroups = ANE_FFN_ROTATE_THREADS / 32; simdgroups <= kMostRotateSimdgroups; ++simdgroups)
+    if (blocks % simdgroups == 0 && blocks / simdgroups <= ANE_FFN_ROTATE_BLOCKS) return 32 * simdgroups;
+  return 0;
 }
 
 uint32_t AneFfn::units(std::span<const SwiGluProjections> layers) {
@@ -238,7 +250,7 @@ std::vector<float> bf16Values(const metal::MetalBuffer &buffer, uint64_t count) 
   if (!bits || buffer.sizeBytes() < count * sizeof(uint16_t))
     throw std::invalid_argument("ANE FFN check reads rows the CPU cannot");
   std::vector<float> values(count);
-  for (uint64_t i = 0; i < count; ++i) values[i] = std::bit_cast<float>(uint32_t{bits[i]} << 16);
+  for (uint64_t i = 0; i < count; ++i) values[i] = widenBfloat16(bits[i]);
   return values;
 }
 
@@ -270,11 +282,13 @@ uint64_t AneFfn::rowScaleBytes(const Shape &shape) {
 }
 
 template <class MakeBuffer, class MakeSurface>
-AneFfn::Memory AneFfn::allocate(const Shape &shape, MakeBuffer &&buffer, MakeSurface &&surface) {
+AneFfn::Memory AneFfn::allocate(const Shape &shape, End end, MakeBuffer &&buffer, MakeSurface &&surface) {
   Memory memory;
   memory.signs = buffer(ANE_FFN_INTERMEDIATE_BLOCK * sizeof(float), "ane ffn signs");
   memory.rotated = buffer(uint64_t{kMaximumRows} * shape.hidden * sizeof(_Float16), "ane ffn rotated input");
   memory.status = buffer(sizeof(uint32_t), "ane ffn status");
+  if (end == End::PostNorm)
+    memory.zeros = buffer(uint64_t{kMaximumRows} * shape.hidden * sizeof(uint16_t), "ane ffn zeros");
   for (const uint32_t width : shape.inputSegments) memory.inputs.push_back(surface(width, kMaximumRows, Element::Int8));
   memory.tokenScale = surface(1, kMaximumRows, Element::Float16);
   memory.partial = surface(shape.hidden + 1, kMaximumRows, Element::Float16);
@@ -291,12 +305,12 @@ AneFfn::Memory AneFfn::allocate(const Shape &shape, MakeBuffer &&buffer, MakeSur
   return memory;
 }
 
-uint64_t AneFfn::plannedBytes(std::span<const SwiGluProjections> layers, Shares shares) {
+uint64_t AneFfn::plannedBytes(std::span<const SwiGluProjections> layers, Shares shares, End end) {
   uint64_t bytes = 0;
   for (const uint32_t units : {shares.oneStep, shares.twoSteps})
     if (units) bytes += alignUp(rowScaleBytes(shapeOf(layers, units)));
   static_cast<void>(allocate(
-      shapeOf(layers, shares.most()),
+      shapeOf(layers, shares.most()), end,
       [&](uint64_t size, const char *) {
         bytes += alignUp(size);
         return metal::MetalBuffer{};
@@ -512,8 +526,8 @@ std::string AneFfn::function(const Shape &shape, std::span<const Input> inputs, 
 }
 
 AneFfn::AneFfn(metal::MetalBackend &backend, const Linear &linear, std::span<const SwiGluProjections> layers,
-               Shares shares, Rows rows, std::function<bool()> interrupted, std::optional<bool> blocks)
-    : AneFfn(backend, linear, layers, shares, std::move(interrupted), programRows(shares), blocks) {
+               Shares shares, Rows rows, std::function<bool()> interrupted, std::optional<bool> blocks, End end)
+    : AneFfn(backend, linear, layers, shares, std::move(interrupted), programRows(shares), blocks, end) {
   setRows(rows);
 }
 
@@ -542,8 +556,8 @@ void AneFfn::setRows(Rows rows) {
 
 AneFfn::AneFfn(metal::MetalBackend &backend, const Linear &linear, std::span<const SwiGluProjections> layers,
                Shares shares, std::function<bool()> interrupted,
-               const std::array<std::vector<uint32_t>, 2> &functionRows, std::optional<bool> blocks)
-    : backend_(backend), linear_(linear), shape_(shapeOf(layers, shares.most())),
+               const std::array<std::vector<uint32_t>, 2> &functionRows, std::optional<bool> blocks, End end)
+    : backend_(backend), linear_(linear), end_(end), shape_(shapeOf(layers, shares.most())),
       rows_{shares.oneStep ? kMinimumRows : 0, shares.twoSteps ? 2 * kMinimumRows : 0},
       steps_(shares.oneStep ? Steps::One : Steps::Two), handoff_(backend, kHandoffBound) {
   if (shares.twoSteps && !fits(static_cast<uint32_t>(layers.size()), Steps::Two))
@@ -555,7 +569,7 @@ AneFfn::AneFfn(metal::MetalBackend &backend, const Linear &linear, std::span<con
     allocatedBytes_ += made.allocatedBytes();
     return made;
   };
-  memory_ = allocate(shape_, buffer, [&](uint32_t rows, uint32_t width, Element element) {
+  memory_ = allocate(shape_, end_, buffer, [&](uint32_t rows, uint32_t width, Element element) {
     ane::Surface surface = ane::Surface::create(backend_, rows, width, element);
     allocatedBytes_ += surface.buffer.allocatedBytes();
     return surface;
@@ -563,6 +577,7 @@ AneFfn::AneFfn(metal::MetalBackend &backend, const Linear &linear, std::span<con
   const std::array<float, ANE_FFN_INTERMEDIATE_BLOCK> signs = rotationSigns();
   std::memcpy(memory_.signs.contents(), signs.data(), sizeof signs);
   *static_cast<uint32_t *>(memory_.status.contents()) = 0;
+  if (memory_.zeros) std::memset(memory_.zeros.contents(), 0, memory_.zeros.sizeBytes());
 
   for (const SwiGluProjections &source : layers) planes_.push_back({Planes(*source.gate), Planes(*source.up),
                                                                     Planes(*source.down)});
@@ -719,8 +734,19 @@ bool AneFfn::begin(Steps steps) {
 }
 
 void AneFfn::add(metal::CommandGraph &graph, uint32_t layer, const PrefillFfnBuffers &ffn,
-                 metal::MetalBuffer residual, metal::MetalBuffer output, uint32_t rows) {
-  encode(graph, layer, ffn, residual, output, rows, Parts::Both);
+                 metal::MetalBuffer residual, metal::MetalBuffer output, uint32_t rows, const PostNorm *postNorm) {
+  if ((postNorm != nullptr) != (end_ == End::PostNorm))
+    throw std::logic_error(postNorm ? "ANE FFN split of FFNs that end on their residual given a post norm"
+                                    : "ANE FFN split of FFNs that end in a post norm given none");
+  if (!postNorm) {
+    encode(graph, layer, ffn, residual, output, rows, Parts::Both);
+    return;
+  }
+  // The post norm adds to its fp32 stream in place.
+  if (!residual.sameView(output)) throw std::invalid_argument("ANE FFN post norm of a residual into other rows");
+  encode(graph, layer, ffn, memory_.zeros, postNorm->rows, rows, Parts::Both);
+  pending_->residual = std::move(residual);
+  pending_->postNorm = postNorm->weights;
 }
 
 // A step's layer: its rows rotated and packed for the ANE, the event raised
@@ -751,7 +777,7 @@ void AneFfn::encode(metal::CommandGraph &graph, uint32_t layer, const PrefillFfn
   // Each command stages layer 0's weights, then each layer the next one's.
   if (!layersAdded_) addWeights(graph, 0, 0);
   graph.add("ane_ffn_rotate", {ffn.normalized, memory_.signs, memory_.rotated, memory_.tokenScale.buffer},
-            AneFfnRotateParams{shape_.hidden}, {rows, 1, 1}, {ANE_FFN_ROTATE_THREADS, 1, 1});
+            AneFfnRotateParams{shape_.hidden}, {rows, 1, 1}, {rotateThreads(shape_.hidden), 1, 1});
   uint32_t channel = 0;
   for (size_t k = 0; k < shape_.inputSegments.size(); ++k) {
     const uint32_t width = shape_.inputSegments[k];
@@ -779,6 +805,8 @@ void AneFfn::join(metal::CommandGraph &graph) {
   graph.add("ane_ffn_join", {step->output, memory_.partial.buffer, memory_.tokenScale.buffer, memory_.status},
             AneFfnJoinParams{shape_.hidden, memory_.partial.strideBytes / uint32_t{sizeof(_Float16)}, step->rows},
             {tiles, shape_.hidden / ANE_FFN_TILE, 1}, {ANE_FFN_TILE, ANE_FFN_TILE_ROWS, 1});
+  if (step->postNorm)
+    Normalization::addRmsResidual(graph, step->output, *step->postNorm, step->residual, shape_.hidden, step->rows);
 }
 
 metal::CommandTicket AneFfn::commit(const metal::CommandGraph &graph, metal::CommandCompletion completion) {

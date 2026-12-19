@@ -29,28 +29,27 @@ inline char state_code(float value, float scale) {
   return scale > 0.0f ? char(clamp(precise::rint(precise::divide(value, scale)), -127.0f, 127.0f)) : char(0);
 }
 
-// The codes of the four values a lane holds of a value row, whose block
-// eight neighbouring lanes hold, four each, as the decode scan's lanes hold
-// a row's key columns: each value as a `State` cell stores it, the block's
-// scale from the eight lanes' largest magnitude, which the block's first
-// lane stores. Every lane of the simdgroup takes part.
+// Two values' codes at once: coded one by one and stored as one char2, the
+// first of each lane's values came out zero in a decode fold on an M6 (macOS
+// 27), and right on an M4, an M5 Pro and an M5 Max.
+inline char2 state_code(float2 value, float scale) {
+  return scale > 0.0f ? char2(clamp(precise::rint(precise::divide(value, float2(scale))), -127.0f, 127.0f)) : char2(0);
+}
+
+// The codes of a block that sixteen lanes hold, two values each, as the decode
+// fold's lanes hold a state row: `value` is the block's values from the lane's
+// own on, coded as a `State` cell stores them, the block's scale from the
+// lanes' largest magnitude, which the lane of its `first` value stores. `codes`
+// is the lane's first value's. Every lane of the simdgroup takes part.
 template <class State>
-inline void state_code_quad(thread const float (&values)[4], device char *codes, device bfloat *scale,
-                            uint lane) {
-  static_assert(SPLASH_STATE_CODEC_BLOCK == 8 * 4, "eight lanes of four values make a block");
-  float stored[4];
-  uint amax = 0;
-  for (uint i = 0; i < 4; ++i) {
-    stored[i] = float(State(values[i]));
-    amax = max(amax, state_codec_magnitude(stored[i]));
-  }
-  for (ushort distance = 1; distance < 8; distance *= 2)
+inline void state_code_pair(float2 value, device char *codes, device bfloat *scale, bool first) {
+  static_assert(SPLASH_STATE_CODEC_BLOCK == 16 * 2, "sixteen lanes of two values make a block");
+  const float2 stored = float2(vec<State, 2>(value));
+  uint amax = max(state_codec_magnitude(stored.x), state_codec_magnitude(stored.y));
+  for (ushort distance = 1; distance < 16; distance *= 2)
     amax = max(amax, simd_shuffle_xor(amax, distance));
   const bfloat block = state_codec_scale(amax);
-  const float wide = float(block);
-  *reinterpret_cast<device char4 *>(codes) =
-      char4(state_code(stored[0], wide), state_code(stored[1], wide), state_code(stored[2], wide),
-            state_code(stored[3], wide));
-  if (lane % 8 == 0)
+  *reinterpret_cast<device char2 *>(codes) = state_code(stored, float(block));
+  if (first)
     *scale = block;
 }

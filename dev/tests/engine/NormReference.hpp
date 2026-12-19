@@ -17,11 +17,11 @@
 namespace splash::test {
 
 // `size` weights holding value(0), value(1), ... in that order, stored as
-// F32 when `float32` and rounded to bf16 otherwise.
+// F32 when `float32` and rounded to bf16 otherwise, of a norm of `epsilon`.
 template <class Value>
 ops::NormWeights makeNormWeights(metal::MetalBackend &backend, uint32_t size, bool float32,
-                                 Value value) {
-  ops::NormWeights norm{{}, float32};
+                                 Value value, double epsilon = SPLASH_RMS_EPSILON) {
+  ops::NormWeights norm{{}, float32, epsilon};
   norm.buffer = sharedBuffer(backend, norm.bytes(size));
   for (uint32_t index = 0; index < size; ++index) {
     const float weight = value(index);
@@ -40,19 +40,21 @@ inline double normWeight(const ops::NormWeights &norm, uint32_t index) {
       : bf16ToFloat(static_cast<const uint16_t *>(norm.buffer.contents())[index]);
 }
 
-// The fp64 RMS norm of a bf16 row with the kernels' epsilon, scaled by the
-// weights.
-inline std::vector<double> rmsNorm(const uint16_t *row, const ops::NormWeights &norm,
-                                   uint32_t size) {
+// The fp64 RMS norm of a row with the norm's epsilon, scaled by the weights:
+// a bf16 row, or an fp32 row of a residual stream held in fp32.
+inline double rowValue(uint16_t value) { return bf16ToFloat(value); }
+inline double rowValue(float value) { return value; }
+template <class T>
+inline std::vector<double> rmsNorm(const T *row, const ops::NormWeights &norm, uint32_t size) {
   double squares = 0;
   for (uint32_t index = 0; index < size; ++index) {
-    const double value = bf16ToFloat(row[index]);
+    const double value = rowValue(row[index]);
     squares += value * value;
   }
-  const double inverse = 1 / std::sqrt(squares / size + SPLASH_RMS_EPSILON);
+  const double inverse = 1 / std::sqrt(squares / size + norm.epsilon);
   std::vector<double> normalized(size);
   for (uint32_t index = 0; index < size; ++index)
-    normalized[index] = bf16ToFloat(row[index]) * inverse * normWeight(norm, index);
+    normalized[index] = rowValue(row[index]) * inverse * normWeight(norm, index);
   return normalized;
 }
 

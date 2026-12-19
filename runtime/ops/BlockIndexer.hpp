@@ -8,6 +8,7 @@
 #include "metal/CommandGraph.hpp"
 #include "metal/abi/BlockIndexer.h"
 #include "ops/LaneRows.hpp"
+#include "ops/LaneTable.hpp"
 #include "ops/Normalization.hpp"
 
 #include <cstdint>
@@ -16,13 +17,13 @@
 namespace splash::ops {
 
 // Where a layer's block index sits for a dispatch's lanes: lane l's pooled
-// keys through index table tables[l], an entry per logical page
-// (SplashKvPage), `offset` bytes into the index plane each entry names
-// (metal/abi/BlockIndexer.h). Every KV page keeps its index in its extent's
-// index plane, whatever its form, so an index table has entries of its own
-// (kv::PageStorage::writeIndexEntries and indexOffset).
+// keys through its index table, entry l of `tables` (laneTable), an entry per
+// logical page (SplashKvPage), `offset` bytes into the index plane each entry
+// names (metal/abi/BlockIndexer.h). Every KV page keeps its index in its
+// extent's index plane, whatever its form, so an index table has entries of
+// its own (kv::PageStorage::writeIndexEntries and indexOffset).
 struct BlockIndex final {
-  std::span<const metal::MetalBuffer> tables;
+  LaneTable tables;
   uint32_t offset = 0;
 };
 
@@ -58,13 +59,16 @@ struct IndexerSequenceBlocks final {
 // pools: lane l's counts[l] BlockIndexerBlock records from record
 // l * laneRecords of `records`, of the blocks from its anchor's on that a
 // path of its most rows may complete, from the rows' raw keys (`keys`) and
-// the tokens before lane l's anchor from pending[l], its pending keys.
+// the tokens before lane l's anchor from its pending keys, pendingOffset
+// bytes into its state, entry l of `states` (laneTable): one table serves
+// every layer of a step.
 struct IndexerBlocks final {
   metal::MetalBuffer records;
   std::span<const uint32_t> counts;
   uint32_t laneRecords = 0;
   metal::MetalBuffer keys;
-  std::span<const metal::MetalBuffer> pending;
+  LaneTable states;
+  uint32_t pendingOffset = 0;
 };
 
 // The indexer's rows of a verify step, whose lanes are blocks of rows from
@@ -92,11 +96,11 @@ struct IndexerTreeRows final {
 // (`blockKeys`, BlockIndexer::addTreePool's) are layerRows rows apart from
 // the step's row 0; each lane's accepted path (`paths`, a row mask of its
 // rows a lane, metal/abi/VerifyTree.h), its rows on the device
-// (`laneRows`), its anchor and its pending keys of every layer before and
-// after the step; and each lane's index table, the index of attention layer
-// a a * indexLayerBytes into every entry's plane
-// (kv::PageStorage::indexLayerBytes). A fold (BlockIndexer::addFold) names
-// one lane and no index table.
+// (`laneRows`), its anchor and its states before and after the step, whose
+// pending keys of every layer lie pendingOffset bytes in; and each lane's
+// index table, the index of attention layer a a * indexLayerBytes into every
+// entry's plane (kv::PageStorage::indexLayerBytes). A fold
+// (BlockIndexer::addFold) names one lane and no index table.
 struct IndexerCommit final {
   metal::MetalBuffer keys;
   metal::MetalBuffer blockKeys;
@@ -105,8 +109,9 @@ struct IndexerCommit final {
   metal::MetalBuffer paths;
   metal::MetalBuffer laneRows;
   std::span<const uint32_t> anchors;
-  std::span<const metal::MetalBuffer> pendingIn;
-  std::span<const metal::MetalBuffer> pendingOut;
+  std::span<const metal::MetalBuffer> statesIn;
+  std::span<const metal::MetalBuffer> statesOut;
+  uint32_t pendingOffset = 0;
   std::span<const metal::MetalBuffer> indexTables;
   uint32_t indexLayerBytes = 0;
 };
@@ -201,8 +206,9 @@ struct BlockIndexer final {
   static void addCommit(metal::CommandGraph &graph, const IndexerCommit &commit);
   // A decode capture's fold of `fold`'s one lane: its pending keys of each
   // layer after its path's first `pathRows` rows, from its pending keys
-  // before the step into fold.pendingOut, bit for bit those addCommit
-  // writes where the lane retained exactly those rows, by the same kernel.
+  // before the step into its state in fold.statesOut, pendingOffset bytes in,
+  // bit for bit those addCommit writes where the lane retained exactly those
+  // rows, by the same kernel.
   // The index is the lane's commit's to write. A path of fewer rows leaves
   // the fold as it was.
   static void addFold(metal::CommandGraph &graph, const IndexerCommit &fold, uint32_t pathRows);

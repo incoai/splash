@@ -48,6 +48,8 @@ model::DFlashDraftLayout draftOf(std::string_view family) {
     return test::flintDraft();
   if (family == model::Inkling2LoopLayout{}.family)
     return test::inkling2Draft();
+  if (family == model::MuseGlimmerLayout{}.family)
+    return test::museGlimmerDraft();
   throw std::logic_error(std::string(family) + " has no draft to take its values with");
 }
 
@@ -94,6 +96,17 @@ std::string familyValues() {
         formats.push_back(facts.format);
         continue;
       }
+      // A rotated format a family's attention kernels do not read (Muse
+      // Glimmer's): refused as such.
+      if (kv::rotated(facts.format)) {
+        require(refusal == "--kv-format " + std::string(facts.name) +
+                               " takes KV heads a power of two of at least 32 dimensions wide and attention kernels "
+                               "that read them rotated; " +
+                               std::string(family.family) + " takes " + kv::formatChoices(own.kvFormats),
+                std::string(family.family) + "'s refusal of " + std::string(facts.name) + " is " +
+                    refusal.value_or("none"));
+        continue;
+      }
       require(refusal == "--kv-format " + std::string(facts.name) + " is the KV format Qwen4-35B-A3B was trained with; " +
                              std::string(family.family) + " takes " + kv::formatChoices(own.kvFormats),
               std::string(family.family) + "'s refusal of " + std::string(facts.name) + " is " + refusal.value_or("none"));
@@ -125,8 +138,8 @@ std::string familyValues() {
             << (format == ops::GdnStateFormat::Float32 ? "fp32" : "bf16") << ' '
             << engine::persistentCacheNamespace(identity, states) << '\n';
         // bf16 activations (--activations bf16) compute other pages and
-        // states than auto's: a namespace of their own, while auto's, the
-        // golden's, stays the one 1.7.3 wrote.
+        // states than auto's: a namespace of their own, while auto's is the
+        // golden's.
         engine::RuntimeCacheIdentity bf16 = identity;
         bf16.activations = ops::Int8Activations::Off;
         require(engine::persistentCacheNamespace(bf16, states) != engine::persistentCacheNamespace(identity, states),
