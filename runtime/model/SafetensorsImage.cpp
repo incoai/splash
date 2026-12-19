@@ -1228,12 +1228,12 @@ template <class Walk> void layer(Walk &b, const QwenTargetDimensions &g, const s
 template <class Make, class Done>
 void walkImages(const QwenTargetDimensions &g, ModuleNames names, const std::vector<std::string> &pleTable,
                 bool streamTable, Make make, Done done) {
-  for (uint32_t index = 0; index < g.layers; ++index) {
+  for (uint32_t index = 0; index < g.weightLayerCount(); ++index) {
     auto b = make("layer-" + std::to_string(index) + ".bin", index, g.isFullAttentionLayer(index) ? 1u : 0u);
     layer(b, g, modelPrefix(names) + "layers." + std::to_string(index) + ".", index);
     done(b);
   }
-  auto head = make("head.bin", g.layers, 2u);
+  auto head = make("head.bin", g.weightLayerCount(), 2u);
   if (g.hyperConnected()) hyper(head, g, modelPrefix(names) + "hyper_connection_mixer.", false);
   else head.norm(modelPrefix(names) + "norm", g.hiddenSize);
   head.projection(headName(names), g.vocabularySize, g.hiddenSize);
@@ -1279,7 +1279,7 @@ NormStorage normStorage(const SafetensorsCheckpoint &checkpoint, const QwenTarge
   const ModuleNames names = moduleNames(checkpoint);
   double sum = 0.0;
   uint64_t count = 0;
-  for (uint32_t layer = 0; layer < geometry.layers; ++layer) {
+  for (uint32_t layer = 0; layer < geometry.weightLayerCount(); ++layer) {
     if (!geometry.isFullAttentionLayer(layer)) continue;
     for (const char *norm : {"self_attn.q_norm.weight", "self_attn.k_norm.weight"}) {
       const std::string name = layerPrefix(names, layer) + norm;

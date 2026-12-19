@@ -36,7 +36,7 @@ struct SafetensorsTargetPlan final {
 // its norms as its checkpoint stores them (safetensors::normStorage); a
 // family that plans its own declares its overload beside its layout.
 template <class Layout> [[nodiscard]] SafetensorsTargetPlan safetensorsTargetPlan(const Layout &layout) {
-  return {layout.layers, layout.leadingDenseLayers,
+  return {layout.weightLayerCount(), layout.leadingDenseLayers,
           [layout](const SafetensorsCheckpoint &checkpoint, gguf::PlanOptions options) {
             const safetensors::NormStorage norms = safetensors::normStorage(checkpoint, layout);
             return SafetensorsTargetPlan::Images{safetensors::planImages(checkpoint, layout, norms, options),
