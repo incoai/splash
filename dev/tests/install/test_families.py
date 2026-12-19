@@ -69,15 +69,30 @@ UNUSABLE = {
         "--strict-thinking",
         "--loop-adapter",
     },
+    # Its effort reaches its template, which tells the model, but the model
+    # opens its reasoning itself, in a message to itself, which a thinking
+    # budget caps from its header; it has no recurrent state.
+    "Muse-Glimmer-1.5-30B": {
+        "--expert-memory",
+        "--state-format",
+        "--cached-states",
+        "--ple-memory",
+        "--ple-file-cache",
+        "--sparse-kv-memory",
+        "--strict-thinking",
+        "--loop-adapter",
+    },
 }
 # The context each family's models serve: their native window, and the most
 # past it, with YaRN, which stretches only the Qwen families'. Inkling 2's own
 # window, 1048576 tokens, is served up to the 1010000 it was validated at;
-# Qwen4-35B-A3B's native window is the runtime's KV ceiling, without YaRN.
+# Qwen4-35B-A3B's and Muse Glimmer's native windows are the runtime's KV
+# ceiling, without YaRN.
 CONTEXT = {
     "Flint": (262144, 262144),
     "Inkling-2-Mini": (1010000, 1010000),
     "Qwen4-35B-A3B": (1048576, 1048576),
+    "Muse-Glimmer-1.5-30B": (1048576, 1048576),
 }
 
 
@@ -113,7 +128,9 @@ class OptionReportTests(unittest.TestCase):
         self.assertEqual(
             {name: family["activations"] for name, family in report.items()},
             {
-                name: "bf16" if name in {"Inkling-2-Mini", "Qwen4-35B-A3B"} else "auto"
+                name: "bf16"
+                if name in {"Inkling-2-Mini", "Qwen4-35B-A3B", "Muse-Glimmer-1.5-30B"}
+                else "auto"
                 for name in UNUSABLE
             },
         )

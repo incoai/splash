@@ -30,12 +30,12 @@ kv int8 page 1064960 index-page 0 alignment 128 extents 128..128
 kv int8 extent-pages 1:0 31:0 32:0 63:0 64:0 127:0 128:128 129:128 255:128 256:128 257:128 511:128 512:128 1000:128 4095:128 4096:128 10000:128 65535:128 65536:128 100000:128 262144:128 1000000:128
 kv bf16 page 2097152 index-page 0 alignment 1 extents 32..96
 kv bf16 extent-pages 1:0 31:0 32:32 63:63 64:32 127:63 128:32 129:43 255:51 256:32 257:32 511:73 512:32 1000:50 4095:63 4096:32 10000:50 65535:51 65536:32 100000:50 262144:32 1000000:50
-state fp32 cell 154140672 lane 356122624 cached 49152000
-namespace int8 fp32 88a6a28cadb13dc02b99998aa48baa72
-namespace bf16 fp32 388751d686c33e434f9cd43e8b0a1db4
-state bf16 cell 78643200 lane 205127680 cached 49152000
-namespace int8 bf16 88a6a28cadb13dc02b99998aa48baa72
-namespace bf16 bf16 388751d686c33e434f9cd43e8b0a1db4
+state fp32 cell 154140672 lane 413204480 cached 49152000
+namespace int8 fp32 0b4ff9eaa3b883eed2a98ac9a4fc5b93
+namespace bf16 fp32 cfa99952435dcfa6f194ca0eba40b2b9
+state bf16 cell 78643200 lane 262209536 cached 49152000
+namespace int8 bf16 0b4ff9eaa3b883eed2a98ac9a4fc5b93
+namespace bf16 bf16 cfa99952435dcfa6f194ca0eba40b2b9
 family Qwen3.6-35B-A3B
 facts experts 1 recurrent-state 1 ple-table 0 sparse-kv 0 dense-ffn 0 context 262144..1010000 activations auto
 kv layers 10 heads 2 dimension 256 index 0
@@ -43,12 +43,12 @@ kv int8 page 332800 index-page 0 alignment 256 extents 256..512
 kv int8 extent-pages 1:0 31:0 32:0 63:0 64:0 127:0 128:0 129:0 255:0 256:256 257:256 511:256 512:256 1000:256 4095:256 4096:256 10000:256 65535:256 65536:256 100000:256 262144:256 1000000:256
 kv bf16 page 655360 index-page 0 alignment 2 extents 104..306
 kv bf16 extent-pages 1:0 31:0 32:0 63:0 64:0 127:126 128:128 129:128 255:254 256:128 257:128 511:170 512:128 1000:200 4095:178 4096:128 10000:200 65535:302 65536:128 100000:200 262144:128 1000000:200
-state fp32 cell 64389120 lane 181469184 cached 20545536
-namespace int8 fp32 172b16eb34bc547c3cdc2ed4141436b5
-namespace bf16 fp32 45c2b31282273f34938991d2731baca4
-state bf16 cell 32931840 lane 118554624 cached 20545536
-namespace int8 bf16 172b16eb34bc547c3cdc2ed4141436b5
-namespace bf16 bf16 45c2b31282273f34938991d2731baca4
+state fp32 cell 64389120 lane 209190912 cached 20545536
+namespace int8 fp32 fbe4f34bb91b819b2f9463cccd734e0e
+namespace bf16 fp32 fdaf74fdfd5ad9f660a88779c169b5fa
+state bf16 cell 32931840 lane 146276352 cached 20545536
+namespace int8 bf16 fbe4f34bb91b819b2f9463cccd734e0e
+namespace bf16 bf16 fdaf74fdfd5ad9f660a88779c169b5fa
 family Qwen3.5-122B-A10B
 facts experts 1 recurrent-state 1 ple-table 0 sparse-kv 0 dense-ffn 0 context 262144..1010000 activations auto
 kv layers 12 heads 2 dimension 256 index 0
@@ -56,12 +56,12 @@ kv int8 page 399360 index-page 0 alignment 256 extents 256..256
 kv int8 extent-pages 1:0 31:0 32:0 63:0 64:0 127:0 128:0 129:0 255:0 256:256 257:256 511:256 512:256 1000:256 4095:256 4096:256 10000:256 65535:256 65536:256 100000:256 262144:256 1000000:256
 kv bf16 page 786432 index-page 0 alignment 2 extents 86..256
 kv bf16 extent-pages 1:0 31:0 32:0 63:0 64:0 127:126 128:128 129:128 255:254 256:128 257:128 511:170 512:128 1000:100 4095:178 4096:128 10000:100 65535:254 65536:128 100000:160 262144:128 1000000:160
-state fp32 cell 153944064 lane 361758720 cached 46596096
-namespace int8 fp32 e0bf8906e58735563c7b5d2c6e9d18e3
-namespace bf16 fp32 094abc11c2b910b0ff50a15b2953dea0
-state bf16 cell 78446592 lane 210763776 cached 46596096
-namespace int8 bf16 e0bf8906e58735563c7b5d2c6e9d18e3
-namespace bf16 bf16 094abc11c2b910b0ff50a15b2953dea0
+state fp32 cell 153944064 lane 414121984 cached 46596096
+namespace int8 fp32 3df459ebce46830382c49045f512b495
+namespace bf16 fp32 6a860f242ae7326cb9848f6a4d765bd4
+state bf16 cell 78446592 lane 263127040 cached 46596096
+namespace int8 bf16 3df459ebce46830382c49045f512b495
+namespace bf16 bf16 6a860f242ae7326cb9848f6a4d765bd4
 family Qwen3.8-Flash-Next
 facts experts 1 recurrent-state 1 ple-table 1 sparse-kv 1 dense-ffn 0 context 262144..1010000 activations auto
 kv layers 12 heads 2 dimension 256 index 128 values-token-major
@@ -69,12 +69,12 @@ kv int8 page 423936 index-page 24576 alignment 256 extents 256..256
 kv int8 extent-pages 1:0 31:0 32:0 63:0 64:0 127:0 128:0 129:0 255:0 256:256 257:256 511:256 512:256 1000:256 4095:256 4096:256 10000:256 65535:256 65536:256 100000:256 262144:256 1000000:256
 kv bf16 page 811008 index-page 24576 alignment 32 extents 96..224
 kv bf16 extent-pages 1:0 31:0 32:0 63:0 64:0 127:96 128:128 129:128 255:224 256:128 257:128 511:160 512:128 1000:160 4095:224 4096:128 10000:128 65535:96 65536:128 100000:160 262144:128 1000000:160
-state fp32 cell 115802112 lane 259719168 cached 35586048
-namespace int8 fp32 c1558e67db3c3430234d2d25815bf17f
-namespace bf16 fp32 8325839c2ceddbcfc4bed783e2c8078b
-state bf16 cell 59179008 lane 146472960 cached 35586048
-namespace int8 bf16 c1558e67db3c3430234d2d25815bf17f
-namespace bf16 bf16 8325839c2ceddbcfc4bed783e2c8078b
+state fp32 cell 115802112 lane 302546944 cached 35586048
+namespace int8 fp32 373bf0cb500f84c88f49ca482e8f2a18
+namespace bf16 fp32 003ac20e480702e5621c8e07db40bf48
+state bf16 cell 59179008 lane 189300736 cached 35586048
+namespace int8 bf16 373bf0cb500f84c88f49ca482e8f2a18
+namespace bf16 bf16 003ac20e480702e5621c8e07db40bf48
 family Qwen4-35B-A3B
 facts experts 1 recurrent-state 1 ple-table 1 sparse-kv 1 dense-ffn 0 context 1048576..1048576 activations bf16
 kv layers 10 heads 2 dimension 256 index 128 values-token-major
@@ -84,14 +84,14 @@ kv bf16 page 675840 index-page 20480 alignment 32 extents 128..288
 kv bf16 extent-pages 1:0 31:0 32:0 63:0 64:0 127:0 128:128 129:128 255:224 256:128 257:128 511:160 512:128 1000:192 4095:192 4096:128 10000:192 65535:192 65536:128 100000:160 262144:128 1000000:160
 kv nvfp4 page 204800 index-page 20480 alignment 64 extents 384..960
 kv nvfp4 extent-pages 1:0 31:0 32:0 63:0 64:0 127:0 128:0 129:0 255:0 256:0 257:0 511:448 512:512 1000:960 4095:576 4096:512 10000:832 65535:704 65536:512 100000:704 262144:512 1000000:576
-state fp32 cell 64552960 lane 141950976 cached 20709376
-namespace int8 fp32 783101de422cc3a4a2185597eff3cbac
-namespace bf16 fp32 ff3941f0909d9e81c7936c9c69beefae
-namespace nvfp4 fp32 d220d7f421479cf453b9e6588b6cdf19
-state bf16 cell 33095680 lane 79036416 cached 20709376
-namespace int8 bf16 783101de422cc3a4a2185597eff3cbac
-namespace bf16 bf16 ff3941f0909d9e81c7936c9c69beefae
-namespace nvfp4 bf16 d220d7f421479cf453b9e6588b6cdf19
+state fp32 cell 64552960 lane 169672704 cached 20709376
+namespace int8 fp32 041a58992574656f59afb289c10f3903
+namespace bf16 fp32 0e0e7c2d1d3c05245ca89d847dc2ccdd
+namespace nvfp4 fp32 12cb5d48c04e39711b9db51f4bf219bb
+state bf16 cell 33095680 lane 106758144 cached 20709376
+namespace int8 bf16 041a58992574656f59afb289c10f3903
+namespace bf16 bf16 0e0e7c2d1d3c05245ca89d847dc2ccdd
+namespace nvfp4 bf16 12cb5d48c04e39711b9db51f4bf219bb
 family Flint
 facts experts 1 recurrent-state 0 ple-table 0 sparse-kv 0 dense-ffn 0 context 262144..262144 activations auto
 kv layers 49 heads 4 dimension 128 index 0 window 512 layers 0xdddddddddddc
@@ -100,11 +100,11 @@ kv int8 extent-pages 1:0 31:0 32:0 63:0 64:0 127:0 128:0 129:0 255:0 256:256 257
 kv bf16 page 917504 index-page 0 alignment 2 extents 74..218
 kv bf16 extent-pages 1:0 31:0 32:0 63:0 64:0 127:126 128:128 129:128 255:126 256:128 257:128 511:170 512:128 1000:100 4095:178 4096:128 10000:100 65535:86 65536:128 100000:100 262144:128 1000000:100
 state fp32 cell 0 lane 10747904 cached 2359296
-namespace int8 fp32 4d5bf532a40477b69bd3ce79b23ea775
-namespace bf16 fp32 41bc1552960ffaa67620f063ef574e20
+namespace int8 fp32 ed56e8306a2df574a90e131c82cdc917
+namespace bf16 fp32 a6dd604a034afdde42b6ff9be63e1c34
 state bf16 cell 0 lane 10747904 cached 2359296
-namespace int8 bf16 4d5bf532a40477b69bd3ce79b23ea775
-namespace bf16 bf16 41bc1552960ffaa67620f063ef574e20
+namespace int8 bf16 ed56e8306a2df574a90e131c82cdc917
+namespace bf16 bf16 a6dd604a034afdde42b6ff9be63e1c34
 family Inkling-2-Mini
 facts experts 1 recurrent-state 0 ple-table 0 sparse-kv 0 dense-ffn 0 context 1010000..1010000 activations bf16
 kv layers 48 heads 8 dimension 128 index 0 window 1023 layers 0x7df7df7df7df
@@ -113,8 +113,21 @@ kv int8 extent-pages 1:0 31:0 32:0 63:0 64:0 127:0 128:128 129:128 255:192 256:1
 kv bf16 page 1048576 index-page 0 alignment 1 extents 64..192
 kv bf16 extent-pages 1:0 31:0 32:0 63:0 64:64 127:127 128:64 129:129 255:85 256:64 257:64 511:73 512:64 1000:125 4095:117 4096:64 10000:125 65535:85 65536:64 100000:125 262144:64 1000000:125
 state fp32 cell 1916928 lane 48431104 cached 4571136
-namespace int8 fp32 a5d94492d551c357d6aa62d113c9b0e3
-namespace bf16 fp32 68b4bf5616adec3de9c42107866c2609
+namespace int8 fp32 1d52602717fffaac4a775ed69e68d97b
+namespace bf16 fp32 643e849469737d16af6614f203dac2a2
 state bf16 cell 1916928 lane 48431104 cached 4571136
-namespace int8 bf16 a5d94492d551c357d6aa62d113c9b0e3
-namespace bf16 bf16 68b4bf5616adec3de9c42107866c2609
+namespace int8 bf16 1d52602717fffaac4a775ed69e68d97b
+namespace bf16 bf16 643e849469737d16af6614f203dac2a2
+family Muse-Glimmer-1.5-30B
+facts experts 0 recurrent-state 0 ple-table 0 sparse-kv 0 dense-ffn 1 context 1048576..1048576 activations bf16
+kv layers 52 heads 2 dimension 128 index 0 window 2047 layers 0x7777777777777
+kv int8 page 219648 index-page 0 alignment 256 extents 512..768
+kv int8 extent-pages 1:0 31:0 32:0 63:0 64:0 127:0 128:0 129:0 255:0 256:0 257:0 511:0 512:512 1000:768 4095:768 4096:512 10000:768 65535:768 65536:512 100000:512 262144:512 1000000:512
+kv bf16 page 425984 index-page 0 alignment 4 extents 160..472
+kv bf16 extent-pages 1:0 31:0 32:0 63:0 64:0 127:0 128:0 129:0 255:252 256:256 257:256 511:252 512:256 1000:200 4095:372 4096:256 10000:200 65535:172 65536:256 100000:200 262144:256 1000000:200
+state fp32 cell 0 lane 49610752 cached 7667712
+namespace int8 fp32 268a05b16f766ed224e99cca46604adc
+namespace bf16 fp32 5b9246989efdd88d9659b386d8d447a7
+state bf16 cell 0 lane 49610752 cached 7667712
+namespace int8 bf16 268a05b16f766ed224e99cca46604adc
+namespace bf16 bf16 5b9246989efdd88d9659b386d8d447a7

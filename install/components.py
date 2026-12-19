@@ -23,6 +23,17 @@ def _manifest(snapshot, kind, prefix):
     return snapshot.parent.parent / ".splash-components" / f"{snapshot.name}-{key}"
 
 
+def _read_manifest(manifest):
+    """The records a component's manifest holds of its files, each as this
+    release writes it (assembly.current_file_record), one an earlier release
+    wrote too; an entry of another shape stays as it is, for _cached to
+    check the file against."""
+    return {
+        name: assembly.current_file_record(entry) if isinstance(entry, dict) else entry
+        for name, entry in models.read_json(manifest).items()
+    }
+
+
 def pinned_adapter(snapshot, folder):
     """Only a standalone LoRA download owns a subfolder of its snapshot."""
     prefix = folder.relative_to(snapshot).as_posix() + "/"
@@ -34,7 +45,7 @@ def pinned_adapter(snapshot, folder):
 def _record(path, old=None):
     # Use the same timestamp fast path as installed models, without
     # recording an absolute path in a possibly shared Hub cache.
-    keys = {"digest", "bytes", "mtime_ns", "ctime_ns"}
+    keys = assembly.FILE_RECORD_KEYS - {"path"}
     previous = None
     if isinstance(old, dict) and old.keys() == keys:
         previous = dict(old, path=str(path.absolute()))
@@ -198,7 +209,7 @@ def _resolve(name, kind, prefix):
         try:
             if manifest.is_file():
                 revision = commit
-                record = models.read_json(manifest)
+                record = _read_manifest(manifest)
             repo = hub.Repository.cached(name, commit)
             if config in repo.files:
                 revision = commit

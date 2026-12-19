@@ -163,14 +163,6 @@ std::map<std::string, std::string> pinnedDigests(const std::string &fixture, uin
   return pinned;
 }
 
-// Whether Metal's shader validation is on, which compiles the tower's shaders
-// to other bits: under it the embeddings of a 32-core M5 Max and of a 16-core
-// M5 Pro differ from the pins in every digest, and without it they match.
-bool shaderValidation() {
-  const char *value = std::getenv("MTL_SHADER_VALIDATION");
-  return value && *value && std::strcmp(value, "0") != 0;
-}
-
 // Whether every grid's digest equals its pin, where the fixture pins them;
 // under shader validation none is compared.
 bool digestsMatch(const std::map<std::string, std::string> &digests,
@@ -264,10 +256,20 @@ int main(int argc, char **argv) {
       // 27 blocks, by the tower and how the shaders are compiled; that is the
       // correctness bar. The worst row error is 0.049-0.091 for the 35B and
       // at most 0.018 for the 27B, against 0.15; a corrupted row is off by
-      // about its whole norm.
-      bool pass = parity.relativeError < 0.03 && parity.worstRowError < 0.15;
+      // about its whole norm. A tower that amplifies bf16 rounding past
+      // those (Muse Glimmer's) has its fixture state the errors of its
+      // reference's own bf16 run (bf16_floor.txt), and the bars are 1.25
+      // times those where they are higher.
+      double floorRelative = 0.0, floorWorst = 0.0;
+      if (layout.tower == splash::ops::VisionTower::MuseGlimmer)
+        std::ifstream(fixture + "/bf16_floor.txt") >> floorRelative >> floorWorst;
+      bool pass = parity.relativeError < std::max(0.03, 1.25 * floorRelative) &&
+                  parity.worstRowError < std::max(0.15, 1.25 * floorWorst);
       const std::map<std::string, std::string> pinned = pinnedDigests(fixture, backend.capabilities().appleGpuFamily);
-      const bool validation = shaderValidation();
+      // Shader validation compiles the tower's shaders to other bits: under it
+      // the embeddings of a 32-core M5 Max and of a 16-core M5 Pro differ from
+      // the pins in every digest, and without it they match.
+      const bool validation = splash::test::shaderValidation();
       if (validation && !pinned.empty())
         std::printf("embedding digests: not compared with the pins under MTL_SHADER_VALIDATION\n");
       for (const auto &[name, digest] : digests) {

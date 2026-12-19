@@ -2,6 +2,7 @@ import io
 import json
 import socket
 import unittest
+from array import array
 from types import SimpleNamespace
 from unittest import mock
 
@@ -157,7 +158,7 @@ class StreamKeepaliveTests(HarnessTestCase):
         handler.server = SimpleNamespace(app=app)
         job = backend_api.Job(
             request_id=1,
-            prompt_tokens=[101, 102],
+            prompt_tokens=array("I", [101, 102]),
             max_new_tokens=16,
             seed=0,
             sampling=native_wire.SamplingParameters(),
@@ -264,6 +265,8 @@ class StreamKeepaliveTests(HarnessTestCase):
         job = SimpleNamespace(
             public_id="request",
             thinking=False,
+            answering=False,
+            reasoning_withheld=False,
             tool_policy=policy,
             may_call_tools=True,
             chat_format=QWEN,

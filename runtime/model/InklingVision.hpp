@@ -20,7 +20,7 @@
 // Every tensor of an F32, F16 or BF16 mmproj is exact in BF16; a Q8_0
 // mmproj's projections (q, k and v, the attention output, up, down and the
 // projector's two) are its Q8_0 blocks as a GGUF image's planes, and a Q8_0
-// tensor that is none of them is refused (vision::placeQ8Matrices).
+// tensor that is none of them is refused (vision::placeQuantizedMatrices).
 
 #include "model/GgufFile.hpp"
 #include "model/SafetensorsCheckpoint.hpp"
@@ -35,7 +35,7 @@ namespace splash::model {
 
 // Binds every section of plan to its tensors in gguf, an inkling2v mmproj of
 // the layout's tower, whose every tensor the tower uses; a projection of
-// Q8_0 tensors is stored as their planes (vision::placeQ8Matrices).
+// Q8_0 tensors is stored as their planes (vision::placeQuantizedMatrices).
 void bindInklingMmproj(const GgufFile &gguf, const ops::VisionLayout &layout, vision::Plan &plan);
 
 // Binds every section of plan to its unquantized tensors in a safetensors

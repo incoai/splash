@@ -46,22 +46,24 @@ def _text_content(content, apart=False):
     raise APIError(400, "message content must be text")
 
 
-def image_urls(messages):
-    """The data URLs of the images in template render order: content parts
-    in message order, images in document order."""
+def image_urls(messages, kind="image_url"):
+    """The data URLs of the images, or with `kind` video_url the videos, in
+    template render order: content parts in message order, images in
+    document order."""
     return [
-        part["image_url"]["url"]
+        part[kind]["url"]
         for message in messages
         if isinstance(message.get("content"), list)
         for part in message["content"]
-        if part.get("type") == "image_url"
+        if part.get("type") == kind
     ]
 
 
-def image_part(url):
+def image_part(url, kind="image_url"):
+    """An image's canonical part, or with `kind` video_url a video's."""
     if not isinstance(url, str):
-        raise APIError(400, "invalid image content part")
-    return {"type": "image_url", "image_url": {"url": url}}
+        raise APIError(400, f"invalid {kind.removesuffix('_url')} content part")
+    return {"type": kind, kind: {"url": url}}
 
 
 def media_content(parts, *, apart):
@@ -76,20 +78,21 @@ def media_content(parts, *, apart):
 
 
 def _require_vision(modality, vision):
-    """Reject image or PDF input before it is decoded or rendered."""
+    """Reject image, PDF or video input before it is decoded or rendered."""
     if not vision:
         raise APIError(400, f"{modality} input is not supported: {VISION_UNAVAILABLE}")
 
 
-def _user_content(content, vision, apart):
+def _user_content(content, vision, apart, video):
     """Text for plain user content; a canonical parts list when it carries
-    images or PDFs, so the chat template places each where the author put it,
-    or is several text parts kept `apart` (media_content).
+    images, PDFs or videos, so the chat template places each where the author
+    put it, or is several text parts kept `apart` (media_content).
 
     The one place media is accepted or rejected: every API shape converts its
     image and PDF parts to image_url and file parts that reach this point
     before anything is decoded or rendered (documents.render_files renders
-    the file parts once the whole request is checked)."""
+    the file parts once the whole request is checked). Videos come in Chat's
+    parts alone, and only where the served family takes `video`."""
     if not isinstance(content, list):
         return _text_content(content)
     parts = []
@@ -108,6 +111,13 @@ def _user_content(content, vision, apart):
             _require_vision("PDF", vision)
             data = checked_file(part.get("file"))
             parts.append({"type": "file", "file": {"file_data": data}})
+        elif kind in ("video_url", "input_video", "video") and video:
+            # Chat's part, and the template's other names for it, the URL in
+            # the part's video_url or video field.
+            _require_vision("video", vision)
+            value = part.get("video" if kind == "video" else "video_url")
+            url = value.get("url") if isinstance(value, dict) else value
+            parts.append(image_part(url, "video_url"))
         elif kind in ("video", "video_url", "input_audio"):
             raise APIError(400, f"{kind} content is not supported")
         else:
@@ -155,9 +165,10 @@ def _merged(contents, apart):
     )
 
 
-def normalize_messages(messages, *, vision, frames_text_parts=False):
+def normalize_messages(messages, *, vision, frames_text_parts=False, video=False):
     """`messages` checked and in canonical form, each PDF a file part of its
-    checked data, not yet rendered. The tools a system or developer message
+    checked data, not yet rendered, and each video a video_url part where the
+    served family takes `video`. The tools a system or developer message
     carries are a declaration of their own, {"role": "system", "tools":
     [...]}, ahead of its text, which is left out where it is empty. A
     message's text parts stay apart where `frames_text_parts`, for a
@@ -201,7 +212,7 @@ def normalize_messages(messages, *, vision, frames_text_parts=False):
         content = message.get("content")
         item = {
             "role": role,
-            "content": _user_content(content, vision, frames_text_parts)
+            "content": _user_content(content, vision, frames_text_parts, video)
             if role in ("user", "tool")
             else _text_content(content, frames_text_parts),
         }

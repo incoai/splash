@@ -276,14 +276,13 @@ struct Runtime: Sendable {
         struct File: Decodable {
             let path: String
             let bytes: Int64
-            let mtime_ns, ctime_ns: Int?
+            let mtime_ns: Int?
 
             /// Match the identity install/assembly.py checks before reusing a digest.
             var current: Bool {
                 var info = stat()
                 return stat(path, &info) == 0 && info.st_size == bytes
                     && mtime_ns == info.st_mtimespec.tv_sec * 1_000_000_000 + info.st_mtimespec.tv_nsec
-                    && ctime_ns == info.st_ctimespec.tv_sec * 1_000_000_000 + info.st_ctimespec.tv_nsec
             }
         }
         struct Sources: Decodable {

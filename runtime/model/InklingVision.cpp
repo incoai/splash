@@ -6,7 +6,6 @@
 #include "model/WeightLayout.hpp"
 
 #include <algorithm>
-#include <cmath>
 #include <set>
 #include <string>
 #include <string_view>
@@ -44,7 +43,7 @@ std::vector<Planned> sections(const ops::VisionLayout &l) {
                       std::move(tensors)});
   };
   // A block's or the merger's projection, which may be stored as Q8_0
-  // planes (vision::placeQ8Matrices).
+  // planes (vision::placeQuantizedMatrices).
   const auto projection = [&](std::vector<std::string> tensors, std::string label, uint32_t rows, uint32_t columns) {
     add(std::move(tensors), std::move(label), rows, columns, 0, true);
   };
@@ -81,34 +80,13 @@ std::vector<Planned> sections(const ops::VisionLayout &l) {
   return result;
 }
 
-// The metadata of a clip inkling2v mmproj of this layout: its sizes,
-// LayerNorm epsilon and normalization (mean and deviation 0.5, x / 127.5 -
-// 1 on the 0-255 scale), and the image size its position grid covers.
+// The metadata of a clip inkling2v mmproj of this layout, whose image size
+// is what its position grid covers (its nominal size).
 void requireMetadata(const GgufFile &gguf, const ops::VisionLayout &layout) {
-  const GgufMetadata &metadata = gguf.metadata();
-  if (metadata.architecture() != "clip" || metadata.stringValue("clip.vision.projector_type") != "inkling2v")
-    throw WeightStoreError("unsupported vision GGUF architecture");
-  for (const auto &[key, expected] : std::initializer_list<std::pair<const char *, uint64_t>>{
-           {"clip.vision.projection_dim", layout.outputHiddenSize},
-           {"clip.vision.patch_size", layout.patchSize},
-           {"clip.vision.embedding_length", layout.hiddenSize},
-           {"clip.vision.feed_forward_length", layout.intermediateSize},
-           {"clip.vision.block_count", layout.depth},
-           {"clip.vision.attention.head_count", layout.heads},
-           {"clip.vision.spatial_merge_size", layout.spatialMerge},
-           {"clip.vision.image_size", uint64_t{layout.positionGridSide} * layout.patchSize}})
-    if (metadata.unsignedValue(key) != expected) throw WeightStoreError(std::string("vision metadata mismatch: ") + key);
-  // GGUF states the epsilon as an F32.
-  const auto epsilon = metadata.floatValue("clip.vision.attention.layer_norm_epsilon");
-  if (!epsilon || !std::isfinite(*epsilon) ||
-      static_cast<float>(*epsilon) != static_cast<float>(SPLASH_INKLING_VISION_NORM_EPSILON))
-    throw WeightStoreError("vision LayerNorm epsilon mismatch");
-  for (const char *key : {"clip.vision.image_mean", "clip.vision.image_std"}) {
-    const auto values = gguf.numericArray(key);
-    if (!values || values->size() != 3 ||
-        !std::all_of(values->begin(), values->end(), [](double x) { return x == 0.5; }))
-      throw WeightStoreError("vision image normalization mismatch");
-  }
+  vision::requireClipMetadata(gguf, "clip.vision.projector_type", "inkling2v", layout,
+                              SPLASH_INKLING_VISION_NORM_EPSILON);
+  if (gguf.metadata().unsignedValue("clip.vision.image_size") != uint64_t{layout.positionGridSide} * layout.patchSize)
+    throw WeightStoreError("vision metadata mismatch: clip.vision.image_size");
 }
 
 // The shape a tensor of the section has in GGUF order (row length first):
@@ -242,7 +220,7 @@ void bindInklingMmproj(const GgufFile &gguf, const ops::VisionLayout &layout, Pl
   if (!unused.empty())
     throw WeightStoreError("mmproj tensors the vision tower does not use: " + unused + " (" +
                            gguf.source().path().string() + ")");
-  vision::placeQ8Matrices(plan);
+  vision::placeQuantizedMatrices(plan);
 }
 
 void bindInklingCheckpoint(const SafetensorsCheckpoint &checkpoint, const ops::VisionLayout &layout, Plan &plan) {
@@ -284,7 +262,7 @@ ops::VisionWeights readInklingVision(WeightFile &file, const ops::VisionLayout &
   // The plan's projections stored as Q8_0 planes, by their section's name.
   std::set<std::string, std::less<>> q8;
   for (const Section &s : plan.sections)
-    if (s.q8Planes) q8.insert(s.gguf);
+    if (s.quantizedPlanes) q8.insert(s.gguf);
   const auto affine = [&](uint32_t output, uint32_t input, std::string_view label,
                           std::string_view section = {}) -> ops::DenseWeights {
     ops::DenseWeights weights;

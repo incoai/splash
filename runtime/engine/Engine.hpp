@@ -40,11 +40,27 @@ inline constexpr double kResourceWaitTimeoutMilliseconds = 30000.0;
 // host's does, it finds by retrying this often: at most a tenth of a second
 // later, without spinning the loop on attempts.
 inline constexpr double kResourceRetryBackoffMilliseconds = 100.0;
+// How long an idle engine keeps its lanes' pooled state buffers before it
+// trims the pool as the start does (Engine::collectLandings): as long as a
+// published point waits to be copied (WriteBehind::kDelayMilliseconds), past
+// which the cache takes its conversation as paused.
+inline constexpr double kIdleTrimMilliseconds = WriteBehind::kDelayMilliseconds;
 // The output a request's KV is projected to hold at admission, at most: the
 // tokens it may still generate, clipped to this many. A request that
 // outgrows it converts to Spill when memory refuses its growth
 // (EngineSpillConfig).
 inline constexpr uint32_t kProjectedOutputTokens = 4096;
+
+// The host RGB the engine stages across pending starts of each priority
+// class (EngineConfig::pixelStagingBytes): 256 MiB, and where the model's
+// tower takes video (ModelCapabilities::videoPool), 256 MiB and one video at
+// the server's video format's most (--max-video-bytes), since a start stages
+// all of a video's groups at once. It is one limit a class, which a start of
+// images alone may take as much of.
+inline constexpr uint64_t kImageStagingBytes = 256ULL << 20;
+[[nodiscard]] constexpr uint64_t pixelStagingFor(uint32_t videoPool, uint64_t maximumVideoBytes) noexcept {
+  return kImageStagingBytes + (videoPool ? maximumVideoBytes : 0);
+}
 
 // The engine's constructor refuses a config without its context window, its
 // vocabulary or its governor, which the bootstrap sets from the model, its
@@ -59,18 +75,11 @@ struct EngineConfig final {
   // pixels (ModelCapabilities::imagePatchPixels).
   uint32_t imagePatchPixels = ops::kImagePatchPixels;
   // Host RGB reserved across pending starts, separately for Foreground and
-  // for all other requests. The model's image buffers have their own claim.
-  uint64_t pixelStagingBytes = 256ULL << 20;
-  // Decode time owed for each unit of time a prefill runs while requests of
-  // equal or higher priority decode. At 0.5 a stream keeps about a third of
-  // its solo rate through a long prefill, which meanwhile takes 1.5x as long;
-  // zero alternates one command of each kind.
-  double decodeShare = 0.5;
-  // G: the longest a prefill unit (a command, or one pass of it) may take
-  // while requests of equal or higher priority decode; a unit takes longer
-  // only where one layer of a group, or a cut at its floor rows, does
-  // (Scheduler). Finite and positive.
-  double decodeGapMilliseconds = 500.0;
+  // for all other requests (pixelStagingFor). The model's image buffers have
+  // their own claim.
+  uint64_t pixelStagingBytes = kImageStagingBytes;
+  // How the scheduler shares the time between prefill and decode.
+  SchedulerConfig scheduling;
   // The prefill checkpoint interval and the resource wait limit.
   uint32_t prefillCheckpointTokens = kPrefillCheckpointTokens;
   double resourceWaitTimeoutMilliseconds = kResourceWaitTimeoutMilliseconds;
@@ -342,7 +351,8 @@ public:
   // the lanes' projected growth and highest priority, and the cache the
   // chains of the requests without a lane, which their start restores
   // (Cache::setWantedChains): those admission probed, their probes brought
-  // up to date, and the others from a probe of this pass alone.
+  // up to date, and the others from a probe of this pass alone. Idle for
+  // kIdleTrimMilliseconds, it trims the state pool as the start does.
   void collectLandings(double nowMilliseconds);
   // Releases the weights (EngineConfig::weights) while the engine is idle
   // and they are held: once the idle release has passed without a request
@@ -661,7 +671,11 @@ private:
   double nextHealthCheckMilliseconds_ = 0.0;
 
   [[nodiscard]] Request &request(uint64_t requestId);
-  [[nodiscard]] bool admitQueued(double nowMilliseconds);
+  // The tick's admission pass, true when it made progress. `waiting` takes
+  // the starts it left waiting with a lane free for them or a lower
+  // priority's to take, which the tick's planning reads: an overdue long
+  // prompt leads them only within the long-prompt share (PlanInputs::waiting).
+  [[nodiscard]] bool admitQueued(double nowMilliseconds, std::vector<PrefillAdmission> &waiting);
   [[nodiscard]] bool admit(Request &request, double nowMilliseconds);
   // Whether the request competes for the SSD cache's quota of active KV
   // (Cache::spillRoom): a lane while it holds some of it by its own count,
@@ -733,7 +747,10 @@ private:
   // The start's extra KV and replay costs beside the lanes in service.
   [[nodiscard]] StartExchange startExchange(const Request &start);
   void refreshWantedChains();
-  [[nodiscard]] bool pooledStartFits(const Request *start, const ClaimSpec &spec, ClaimId claim);
+  // Whether a start that takes all its buffers from the pool may go on under
+  // pressure: the cache that frees at once pays for its projection, or else
+  // the writes of what would pay start (exchangeFitsElseWritesAhead).
+  [[nodiscard]] bool pooledStartFitsElseWritesAhead(const Request *start, const ClaimSpec &spec, ClaimId claim);
   // laneDemand in bytes, the Full pages at a Full page's bytes.
   [[nodiscard]] uint64_t laneDemandBytes() const;
   // The highest priority among the lanes in service, none without one.
@@ -1055,7 +1072,7 @@ private:
   // The governor whose ledger holds the requests' claims.
   [[nodiscard]] MemoryGovernor &governor() const;
   // The pages a request's KV admission leaves free for the waiting claims
-  // ranked above its claim (MemoryLedger::heldPages); none before its claim
+  // ahead of its claim (MemoryLedger::heldPages); none before its claim
   // opens.
   [[nodiscard]] std::array<uint32_t, kv::kPageForms> heldPages(const Request &request) const;
   // Settles every lane that ended (Request::pendingEnd) that no command in
@@ -1453,6 +1470,8 @@ private:
   std::function<void()> completionNotifier_;
   std::optional<Pending> pending_;
   std::optional<Cache::IdleReply> idleReply_;
+  // When the latest request left the engine (sweepTerminal).
+  double idleSinceMilliseconds_ = 0.0;
   PassCommand passCommand_{scheduler_, [this](uint64_t id) { return requests_.at(id).pendingEnd.has_value(); }};
   // When the latest command retired, or the pause after it ended, until a
   // tick finds nothing to do.
