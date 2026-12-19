@@ -28,6 +28,7 @@
 //   one element short, and their refusal of norms not F32.
 #include "ChainRows.hpp"
 #include "GgufFormatReference.hpp"
+#include "TestChecks.hpp"
 #include "../../../runtime/metal/CommandGraph.hpp"
 #include "../../../runtime/metal/MetalBackend.hpp"
 #include "../../../runtime/model/Qwen4Exp.hpp"
@@ -527,7 +528,7 @@ void hyperCombineNormTest(MetalBackend &backend, bool exact, uint32_t hidden) {
 void hyperLowTest(MetalBackend &backend, bool exact) {
   std::mt19937 rng(19);
   const ops::Linear linear(backend.capabilities(), ops::Int8Activations::Off, ops::StepKind::Decode);
-  const bool matrixRuns = linear.calibration().projection.matrixSplits.has_value();
+  const bool matrixRuns = linear.calibration().matmulLanes == ops::MatmulLanes::Quads;
   constexpr uint32_t kMostRows = ops::kMaximumStagedRows;
   const auto zeroed = [&](uint64_t bytes) {
     MetalBuffer buffer = scratch(backend, std::max<uint64_t>(bytes, 16));
@@ -674,7 +675,7 @@ void hyperMixUpTest(MetalBackend &backend, bool exact) {
   std::mt19937 rng(23);
   const ops::Linear linear(backend.capabilities(), ops::Int8Activations::Off, ops::StepKind::Decode);
   const ops::Linear prefill(backend.capabilities(), ops::Int8Activations::Off, ops::StepKind::Prefill);
-  const bool matrixRuns = linear.calibration().projection.matrixSplits.has_value();
+  const bool matrixRuns = linear.calibration().matmulLanes == ops::MatmulLanes::Quads;
   constexpr uint32_t kMostRows = ops::kMaximumStagedRows;
   constexpr std::array<uint32_t, 5> kPrefillRows{65, 128, 129, 200, 333};
   constexpr std::array<uint32_t, 7> kStepRows{129, 144, 160, 192, 200, 333, SPLASH_MAXIMUM_STEP_ROWS};
@@ -2600,6 +2601,16 @@ void qsaShardedRankTest(MetalBackend &backend) {
                      for (uint32_t i = 0; i < candidates; ++i)
                        v[(uint64_t{i} * (v.size() - 200)) / candidates + 100] = 1.0f + float(i % 700) * 0x1p-20f;
                    });
+  // A first-pass bin of 8,300 scores, past the gather's most, whose finer
+  // bin in the single pass holds the threshold inside a run of 1,000 equal
+  // scores: the single pass's gathered candidates on 256 threads, after the
+  // sharded passes, and on 1,024.
+  qsaShardedRank(backend, "ties past the gather's most", one, top, [&](uint32_t, std::vector<float> &v) {
+    for (float &x : v) x = low(rng);
+    for (uint32_t i = 0; i < 100; ++i) v[i] = 4.0f + float(i) / 64;
+    for (uint32_t i = 0; i < 8300; ++i)
+      v[(uint64_t{i} * (v.size() - 200)) / 8300 + 100] = i % 83 < 10 ? 1.1f : 1.0f + float(i % 700) * 0x1p-20f;
+  });
   // Lanes of 1 to 16 rows on either side of the threshold, one causal.
   const std::array<QsaRankLane, 4> mixed{{{1000, 1}, {4 * 50'000 + 3, 16}, {4 * 35'000 + 1, 4}, {131'075, 7}}};
   qsaShardedRank(backend, "mixed lanes", mixed, top, [&](uint32_t row, std::vector<float> &v) {
@@ -3086,9 +3097,10 @@ int main(int argc, const char *argv[]) {
       const bool bitwise = argc == 3 && std::string(argv[2]) == "bitwise";
       if (argc != 2 && !bitwise) throw std::runtime_error("usage: qwen4-kernels METALLIB [bitwise]");
       MetalBackend backend(argv[1]);
+      const bool exact = !splash::test::shaderValidation();
       if (bitwise) {
         // Uninstrumented: the norm's kernels alone, exact.
-        if (std::getenv("MTL_SHADER_VALIDATION")) throw std::runtime_error("bitwise runs without shader validation");
+        if (!exact) throw std::runtime_error("bitwise runs without shader validation");
         for (const uint32_t hidden : kNormWidths) {
           hyperNormKernelsTest(backend, true, hidden);
           hyperCombineNormTest(backend, true, hidden);
@@ -3101,13 +3113,13 @@ int main(int argc, const char *argv[]) {
         hyperTest(backend, model::kQwen4_35BLayout.hiddenSize, model::kQwen4_35BLayout.hyperRank);
         hyperTableTest(backend);
         for (const uint32_t hidden : kNormWidths) {
-          hyperNormKernelsTest(backend, !std::getenv("MTL_SHADER_VALIDATION"), hidden);
-          hyperCombineNormTest(backend, !std::getenv("MTL_SHADER_VALIDATION"), hidden);
+          hyperNormKernelsTest(backend, exact, hidden);
+          hyperCombineNormTest(backend, exact, hidden);
           loopAdapterTest(backend, hidden);
         }
-        hyperLowTest(backend, !std::getenv("MTL_SHADER_VALIDATION"));
-        hyperMixUpTest(backend, !std::getenv("MTL_SHADER_VALIDATION"));
-        moeCombineVecTest(backend, !std::getenv("MTL_SHADER_VALIDATION"));
+        hyperLowTest(backend, exact);
+        hyperMixUpTest(backend, exact);
+        moeCombineVecTest(backend, exact);
         pleTest(backend);
         // A chain of four, a branch off row 1 and one off the anchor,
         // committing the paths of row 6 (rows 0, 1, 5 and 6) and row 4 (a
@@ -3126,8 +3138,10 @@ int main(int argc, const char *argv[]) {
         plePackedCommit(backend);
         qsaTest(backend, {150, 20, 16, 0, 1, 7});
         // A threshold inside a run of equal scores: fewer other blocks than
-        // the budget.
+        // the budget; and inside a run of 1,800, near the most scores the
+        // select gathers (1,920).
         qsaTest(backend, {4100, 20, 600, 700, 1, 2048});
+        qsaTest(backend, {8200, 8, 1500, 1800, 1, 2048});
         // Sequences of 8 rows on a full batch of lanes and on three, sparse
         // and causal rows among them.
         qsaTest(backend, {2050, 8, 512, 0, SPLASH_MAXIMUM_BATCH_WIDTH, 1021});

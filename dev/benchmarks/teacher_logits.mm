@@ -45,10 +45,10 @@
 // --captures yes writes them, each value a bf16, such as a reference's
 // captured rows, so that Splash's draft and the reference's read the same.
 
+#include "Bfloat16.hpp"
 #include "engine/MemoryGovernor.hpp"
 #include "engine/Types.hpp"
 #include "metal/MetalBackend.hpp"
-#include "model/Bfloat16.hpp"
 #include "model/ModelFactory.hpp"
 #include "model/QwenState.hpp"
 #include "model/Runtime.hpp"
@@ -225,7 +225,7 @@ void runWindow(model::Runtime &executor, std::span<const uint32_t> tokens, Windo
     const std::span<const uint16_t> captured = model::RuntimeInstrumentation::lastCapturedRows(executor, 0);
     require(captured.size() >= uint64_t{start} * captureWidth, "the prefill captured fewer rows than its prompt");
     std::vector<float> rows(uint64_t{start} * captureWidth);
-    std::ranges::transform(captured.first(rows.size()), rows.begin(), model::widenBfloat16);
+    std::ranges::transform(captured.first(rows.size()), rows.begin(), widenBfloat16);
     const std::string path = output + "-" + std::to_string(window.end) + ".captures.f32";
     std::ofstream file(path, std::ios::binary);
     file.write(reinterpret_cast<const char *>(rows.data()), static_cast<std::streamsize>(rows.size() * sizeof(float)));
@@ -401,7 +401,7 @@ int main(int argc, char **argv) {
         require(static_cast<bool>(captureFile), "cannot read " + *capturedRows);
         replacedRows.resize(values.size());
         for (size_t index = 0; index < values.size(); ++index) {
-          const std::optional<uint16_t> bits = model::exactBfloat16(values[index]);
+          const std::optional<uint16_t> bits = exactBfloat16(values[index]);
           require(bits.has_value(), "--captured-rows holds a value that is not a bf16");
           replacedRows[index] = *bits;
         }

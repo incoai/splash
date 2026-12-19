@@ -1,6 +1,7 @@
 #pragma once
 #include "metal/abi/Gguf.h"
 #include "metal/kernels/common/gguf_staged.h"
+#include "metal/kernels/common/matmul_lanes.h"
 #include "metal/kernels/common/trellis.h"
 
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
@@ -15,19 +16,17 @@ using namespace mpp::tensor_ops;
 // K loop. A plan costs the 16 rows of each fragment its rows fill, so 3 rows cost what 16 do.
 // Includers set `#pragma clang fp reassociate(off)` first.
 
-constant constexpr ushort kMatrixFragmentRows = 16, kMatrixStep = 16;
+constant constexpr ushort kMatrixStep = 16;
+// The runs of four columns a row of a fragment's sums holds in a lane (MatmulLaneQuads).
+constant constexpr ushort kMatrixRuns = GGUF_COLUMN_COLUMNS / MatmulLaneQuads::Stride;
 
-// This lane's place in matmul2d(16, 32, 16)'s simdgroup layouts on Apple10 and Apple11 (Metal 4 MPP for macOS 26.4;
-// half and int8 alike; gguf-projection checks it): x = 8 bit 3 + 4 bit 0 of the lane, y = 4 bit 4 + bits 1-2. Right
-// operand element 4j + i is column y + 8j, input x + i of the 16-input step; destination element 8h + 4r + i is row
-// y + 8r, column x + 16h + i. So in a 32-input group, chunk x / 4 of each of the lane's four columns holds its elements
-// of both steps: pairs 0, 1 the first step's, pairs 2, 3 the second's. On an M4 a lane's elements come in runs of two
-// (lane_map, kernels/common/sgmatrix.h) and these sums are wrong; no Apple9 GPU runs them: ops::Linear::addGgufMatrix
-// refuses a plan of the tile on a family without a MatrixLaw, and ops::selectMoe plans its passes by
-// MoeCalibration::matrixTile.
-inline ushort2 matrix_coord(ushort lane) {
-  return ushort2(((lane >> 3) & 1) * 8 + (lane & 1) * 4, ((lane >> 4) & 1) * 4 + ((lane >> 1) & 3));
-}
+// The tile's lanes hold their operands and sums where matmul2d(16, 32, 16) lays them out on Apple10 and Apple11
+// (MatmulLaneQuads; Metal 4 MPP for macOS 26.4, gguf-projection checks it): lane (x, y) = MatmulLaneQuads::at(lane)
+// holds right operand element 4j + i, column y + 8j, input x + i of the 16-input step. So in a 32-input group, chunk
+// x / 4 of each of the lane's four columns holds its elements of both steps: pairs 0, 1 the first step's, pairs 2, 3
+// the second's. Apple9's lanes hold no runs of four inputs (MatmulLanePairs), where these sums are wrong; no Apple9 GPU
+// runs them: ops::Linear::addGgufMatrix refuses a plan of the tile on a family whose matmul lanes are not quads, and
+// ops::selectMoe plans its passes by them (ops::MatmulLanes).
 
 // A simdgroup's sums over the groups g_begin, g_begin + stride, ... below g_end of K of the 32 columns from `column0`
 // for Fragments (one or two) fragments of 16 rows of `x` (rows [0, 16 Fragments) of a matrix of K inputs a row, which MPP reads from
@@ -43,15 +42,15 @@ template <class F, ushort Fragments, class Fold>
 inline void matrix_sums(device const bfloat *x, uint input_size, device uchar *w0, device uchar *w1, device uchar *meta,
                         uint column0, uint g_begin, uint g_end, uint stride, threadgroup half2 *tl, ushort lane,
                         Fold fold) {
-  constexpr auto descriptor = matmul2d_descriptor(kMatrixFragmentRows, GGUF_COLUMN_COLUMNS, kMatrixStep, false, true,
+  constexpr auto descriptor = matmul2d_descriptor(GGUF_FRAGMENT_ROWS, GGUF_COLUMN_COLUMNS, kMatrixStep, false, true,
                                                   false, matmul2d_descriptor::mode::multiply_accumulate);
   matmul2d<descriptor, execution_simdgroup> op;
   // A step's 16 inputs of a fragment's 16 rows, a tensor of static extents at its offset (no bounds to check).
   device bfloat *rows = const_cast<device bfloat *>(x);
   const array<int, 2> strides{1, int(input_size)};
   const auto step = [&](uint input, ushort fi) __attribute__((always_inline)) {
-    return tensor(rows + input + ulong(fi) * kMatrixFragmentRows * input_size,
-                  extents<int, kMatrixStep, kMatrixFragmentRows>(), strides);
+    return tensor(rows + input + ulong(fi) * GGUF_FRAGMENT_ROWS * input_size,
+                  extents<int, kMatrixStep, GGUF_FRAGMENT_ROWS>(), strides);
   };
   auto first = op.template get_right_input_cooperative_tensor<bfloat, half, float>();
   auto second = op.template get_right_input_cooperative_tensor<bfloat, half, float>();
@@ -68,7 +67,7 @@ inline void matrix_sums(device const bfloat *x, uint input_size, device uchar *w
 #pragma unroll
     for (ushort e = 0; e < sums.get_capacity(); ++e) sums[e] = 0.0f;
   });
-  const ushort2 coord = matrix_coord(lane);
+  const ushort2 coord = MatmulLaneQuads::at(lane);
   const ushort chunk = coord.x / 4;
   const uint groups = input_size / 32, units = groups / F::MetaGroups;
   // The lane's columns y + 8 j of the 32 from column0 (a multiple of 32) lie in one plane tile of QUANT_TILE_ROWS
@@ -104,8 +103,10 @@ inline void matrix_sums(device const bfloat *x, uint input_size, device uchar *w
   each([&](ushort fi, thread auto &sums) __attribute__((always_inline)) {
     fold(fi, [&](auto write) __attribute__((always_inline)) {
 #pragma unroll
-      for (ushort e = 0; e < 16; ++e)
-        write(uint(coord.y + 8 * ((e >> 2) & 1)), uint(coord.x + 16 * (e >> 3) + (e & 3)), float(sums[e]));
+      for (ushort e = 0; e < 16; ++e) {
+        const uint2 offset = MatmulLaneQuads::offset(e, kMatrixRuns);
+        write(uint(coord.y + offset.y), uint(coord.x + offset.x), float(sums[e]));
+      }
     });
   });
 }
@@ -117,19 +118,19 @@ inline void matrix_sums(device const bfloat *x, uint input_size, device uchar *w
 // every fragment (q - centre in half, or q - 126 for the codes up to T3, trellis_staged_centre) into the right operand
 // of matmul2d(16, 16, 64), or of the last one's matmul2d(8, 16, 64): a lane's two (column, quad) pairs decode
 // their quad of the unit's four tiles at once (trellis_bytes over uint4 words). In registers (!Staged, Apple10 and
-// Apple11), lane (x, y) = matrix_coord decodes columns y + 8 j (j < 2) at quad x / 4, which are its operand elements
-// 4 (2 t + j) + i, column y + 8 j and input 16 t + x + i; elsewhere a family's operand holds no runs of four inputs
-// (Apple9's, inputs 8 apart) and the lanes decode into the simdgroup's `stage` ([column][input], 16 x 64 half), which
-// the matmul reads (Staged), lane l columns l % 16 at quads 2 (l / 16) and the next. fold(fi, elements) as
+// Apple11), lane (x, y) = MatmulLaneQuads::at decodes columns y + 8 j (j < 2) at quad x / 4, which are its operand
+// elements 4 (2 t + j) + i, column y + 8 j and input 16 t + x + i; elsewhere a family's operand holds no runs of four
+// inputs (Apple9's, inputs 8 apart) and the lanes decode into the simdgroup's `stage` ([column][input], 16 x 64 half),
+// which the matmul reads (Staged), lane l columns l % 16 at quads 2 (l / 16) and the next. fold(fi, elements) as
 // matrix_sums, columns within the strip. Split, x's rows have low parts at `low` (trellis_rotate_block), each unit's
 // matmuls run on both.
 template <ushort Rows, bool Staged, bool Split, class Fold>
 inline void trellis_strip_sums(device const bfloat *x, device const bfloat *low, uint input_size,
                                device const uint *strip, uint code, uint u_begin, uint u_end, uint stride, ushort lane,
                                threadgroup half *stage, Fold fold) {
-  constexpr ushort kUnit = 64, kColumns = 16, Fragments = Rows / kMatrixFragmentRows, Last = Rows % kMatrixFragmentRows;
+  constexpr ushort kUnit = 64, kColumns = 16, Fragments = Rows / GGUF_FRAGMENT_ROWS, Last = Rows % GGUF_FRAGMENT_ROWS;
   static_assert(Fragments <= 4 && (!Last || (Staged && Last == TRELLIS_LAST_ROWS)), "fragments of 16 rows, then one of 8");
-  constexpr auto descriptor = matmul2d_descriptor(kMatrixFragmentRows, kColumns, kUnit, false, true, false,
+  constexpr auto descriptor = matmul2d_descriptor(GGUF_FRAGMENT_ROWS, kColumns, kUnit, false, true, false,
                                                   matmul2d_descriptor::mode::multiply_accumulate),
                  last_descriptor = matmul2d_descriptor(TRELLIS_LAST_ROWS, kColumns, kUnit, false, true, false,
                                                        matmul2d_descriptor::mode::multiply_accumulate);
@@ -138,15 +139,15 @@ inline void trellis_strip_sums(device const bfloat *x, device const bfloat *low,
   device bfloat *rows = const_cast<device bfloat *>(x), *lows = const_cast<device bfloat *>(low);
   const array<int, 2> strides{1, int(input_size)};
   const auto unit_rows = [&](uint input, ushort fi) __attribute__((always_inline)) {
-    return tensor(rows + input + ulong(fi) * kMatrixFragmentRows * input_size,
-                  extents<int, kUnit, kMatrixFragmentRows>(), strides);
+    return tensor(rows + input + ulong(fi) * GGUF_FRAGMENT_ROWS * input_size,
+                  extents<int, kUnit, GGUF_FRAGMENT_ROWS>(), strides);
   };
   const auto unit_lows = [&](uint input, ushort fi) __attribute__((always_inline)) {
-    return tensor(lows + input + ulong(fi) * kMatrixFragmentRows * input_size,
-                  extents<int, kUnit, kMatrixFragmentRows>(), strides);
+    return tensor(lows + input + ulong(fi) * GGUF_FRAGMENT_ROWS * input_size,
+                  extents<int, kUnit, GGUF_FRAGMENT_ROWS>(), strides);
   };
   const auto last_rows = [&](device bfloat *from, uint input) __attribute__((always_inline)) {
-    return tensor(from + input + ulong(Fragments) * kMatrixFragmentRows * input_size,
+    return tensor(from + input + ulong(Fragments) * GGUF_FRAGMENT_ROWS * input_size,
                   extents<int, kUnit, TRELLIS_LAST_ROWS>(), strides);
   };
   auto right = op.template get_right_input_cooperative_tensor<bfloat, half, float>();
@@ -211,7 +212,7 @@ inline void trellis_strip_sums(device const bfloat *x, device const bfloat *low,
       // The next unit's decode overwrites the stage the matmuls read.
       simdgroup_barrier(mem_flags::mem_threadgroup);
     } else {
-      const ushort2 coord = matrix_coord(lane);
+      const ushort2 coord = MatmulLaneQuads::at(lane);
       const ushort quad = coord.x / 4;
 #pragma unroll
       for (ushort j = 0; j < 2; ++j) {

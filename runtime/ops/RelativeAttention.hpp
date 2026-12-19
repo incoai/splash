@@ -1,7 +1,6 @@
 #pragma once
 
 #include "metal/CommandGraph.hpp"
-#include "metal/abi/Gguf.h"
 #include "metal/abi/RelativeAttention.h"
 #include "ops/AttentionPlanning.hpp"
 #include "ops/KernelCalibration.hpp"
@@ -37,13 +36,12 @@ namespace splash::ops {
 // attention of a prompt chunk, whose K/V a dispatch before it stores
 // (addStore), and of a decode step, whose lanes' K/V it stores too.
 
-// How one layer attends: over its whole history, its queries and relative
-// states positionScaled by their rows' log scale (a full layer), or over a
-// window of the windowTokens keys before each row, unscaled (kWindowTokens, a
-// sliding layer).
+// How one layer attends: over its whole history (windowTokens 0, a full
+// layer), its queries and relative states scaled by their rows' log scale, or
+// over a window of the windowTokens keys before each row (kWindowTokens, a
+// sliding layer), unscaled.
 struct RelativeAttentionVariant final {
   uint32_t windowTokens = 0;
-  bool positionScaled = false;
   bool operator==(const RelativeAttentionVariant &) const = default;
 };
 
@@ -108,7 +106,6 @@ public:
 
   const kv::Layout layout;
   const StepKind step;
-  const RelativeAttentionVariant variant;
 
   [[nodiscard]] std::span<const Sequence> sequences() const noexcept { return {sequences_.data(), sequenceCount_}; }
   [[nodiscard]] std::span<const Dispatch> dispatches() const noexcept { return {dispatches_.data(), dispatchCount_}; }
@@ -134,8 +131,7 @@ public:
 
 private:
   friend class RelativeAttention;
-  RelativeAttentionPlan(kv::Layout layout, StepKind step, RelativeAttentionVariant variant)
-      : layout(layout), step(step), variant(variant) {}
+  RelativeAttentionPlan(kv::Layout layout, StepKind step) : layout(layout), step(step) {}
   std::array<Sequence, SPLASH_MAXIMUM_BATCH_WIDTH> sequences_{};
   uint32_t sequenceCount_ = 0;
   std::array<Dispatch, SPLASH_MAXIMUM_BATCH_WIDTH> dispatches_{};
@@ -146,20 +142,16 @@ private:
 
 class RelativeAttention final {
 public:
-  static constexpr uint32_t kQueryHeads = 24;
-  static constexpr uint32_t kKvHeads = 8;
-  static constexpr uint32_t kHeadDimension = 128;
+  static constexpr uint32_t kQueryHeads = SPLASH_RELATIVE_ATTENTION_QUERY_HEADS;
+  static constexpr uint32_t kKvHeads = SPLASH_RELATIVE_ATTENTION_KV_HEADS;
+  static constexpr uint32_t kHeadDimension = SPLASH_RELATIVE_ATTENTION_HEAD_DIM;
   // A sliding layer's 1024 keys: the 1023 before a row and its own
   // (kv::Layout::windowTokens).
   static constexpr uint32_t kWindowTokens = 1023;
-  static constexpr uint64_t kProjectionWidth =
-      uint64_t{kQueryHeads} * (2 * kHeadDimension + SPLASH_RELATIVE_ATTENTION_STATES + 1);
-  // The projection's rows are whole tiles of GGUF_TILE_COLUMNS outputs
-  // (ops::Linear): its columns past kProjectionWidth are padding, which no
-  // kernel reads (kernels/common/relative_attention_part.h
-  // RelativeAttentionRow::Stride).
-  static constexpr uint64_t kProjectionStride =
-      (kProjectionWidth + GGUF_TILE_COLUMNS - 1) / GGUF_TILE_COLUMNS * GGUF_TILE_COLUMNS;
+  // A projection row's columns, and the stride of its rows, whole tiles of the
+  // projection's (metal/abi/RelativeAttention.h).
+  static constexpr uint64_t kProjectionWidth = SPLASH_RELATIVE_ATTENTION_PROJECTION_WIDTH;
+  static constexpr uint64_t kProjectionStride = SPLASH_RELATIVE_ATTENTION_PROJECTION_STRIDE;
   // The most threadgroups of a dispatch, whose parameters name the sequence of
   // every kKvHeads of them, and its counters (RelativeAttentionWorkspace), one
   // each.
@@ -172,7 +164,8 @@ public:
 
   // The kernels' bias table (RelativeAttentionBias) of a layer's, F32
   // [distance][state] as its file holds it: its bytes, and its writing, which
-  // returns whether a value needs the second rows.
+  // returns whether a value needs the second rows and refuses one that is not
+  // finite.
   static constexpr uint64_t kBiasTableValues =
       uint64_t{2} * SPLASH_RELATIVE_ATTENTION_TABLE_ROWS * SPLASH_RELATIVE_ATTENTION_STATES;
   static constexpr uint64_t kBiasTableBytes = kBiasTableValues * sizeof(uint16_t);
@@ -189,13 +182,15 @@ public:
   // prompt chunk's, or a decode step's lanes of one lane cap, at most a verify
   // block's rows. Each takes the splits whose modeled time is least on the
   // device that they all share (AttentionPlanning.hpp chunkSplits, of the
-  // calibration's relativePart). INT8 pages are scored with INT8 queries where
-  // a split of the longest reads at least the device's int8QueriesFromPages
-  // pages. A chunk whose parts fill the device four times reads a history of
-  // two passes' pages or more in passes, one split a part (chunkRuns; the
-  // calibration's chunkPassBytes of a KV head's keys and values each): every
-  // part reads a pass's pages before any the next's, so that the caches hold
-  // them for all. `splits` forces every sequence's, in one pass.
+  // calibration's relativePart), in the kernels of the row's matmul lanes. INT8
+  // pages are scored with INT8 queries where a split of the longest reads at
+  // least the device's int8QueriesFromPages pages, in the quads layout alone:
+  // a row of other lanes that asks for them is refused. A chunk whose parts
+  // fill the device four times reads a history of two passes' pages or more in
+  // passes, one split a part (chunkRuns; the calibration's chunkPassBytes of a
+  // KV head's keys and values each): every part reads a pass's pages before any
+  // the next's, so that the caches hold them for all. `splits` forces every
+  // sequence's, in one pass.
   [[nodiscard]] static RelativeAttentionPlan plan(std::span<const kv::ChunkedPrefillParams> sequences,
                                                   kv::Layout layout, const AttentionCalibration &calibration,
                                                   Int8Activations int8Activations, AttentionWorkspace capacity,

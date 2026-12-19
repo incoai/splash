@@ -1,6 +1,7 @@
 #pragma once
 
 #include "metal/kernels/common/gdn_solve.h"
+#include "metal/kernels/common/matmul_lanes.h"
 
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
 #include <metal_stdlib>
@@ -16,15 +17,12 @@ using namespace mpp::tensor_ops;
 // to 128 terms, an M5 Pro and an M6 alike).
 // Includers set `#pragma clang fp reassociate(off)`, which the parts need.
 
-// The place of a lane in the layouts of matmul2d(16, 32, 16) on these
-// families: x = 8 bit 3 + 4 bit 0 and y = 4 bit 4 + bits 1-2 of the lane. Its
-// left operand's element 4r + i is row y + 8r, input x + i; its destination's
-// element 8h + 4r + i row y + 8r, column x + 16h + i. So a lane's sums of one
-// product are its elements of the next one's left operand, and neither the
-// state nor its updates ever move between lanes.
-inline ushort2 gdn_block_place(ushort lane) {
-  return ushort2(((lane >> 3) & 1) * 8 + (lane & 1) * 4, ((lane >> 4) & 1) * 4 + ((lane >> 1) & 3));
-}
+// A lane's place (x, y) in the layouts of matmul2d(16, 32, 16) on these
+// families is MatmulLaneQuads::at's: its left operand's element 4r + i is row
+// y + 8r, input x + i; its destination's element 8h + 4r + i row y + 8r,
+// column x + 16h + i. So a lane's sums of one product are its elements of the
+// next one's left operand, and neither the state nor its updates ever move
+// between lanes.
 
 // The two parts of a value that a scale has brought into half's range.
 struct GdnHalfParts {
@@ -90,23 +88,25 @@ inline void gdn_solve_block(threadgroup const float4 (&products)[2][kGdnBlockRow
   }
 }
 
-// One simdgroup carries 16 rows of a value head's 128 x 128 state through the
-// chunk, a block at a time, alone: it meets no other at a barrier. The state
-// lives in the destinations of the update's products, which add to it in
-// place, scaled by a power of two a row that keeps it in half's range: the
-// scale follows a bound on the state's growth, |k| being at most one, so no
-// pass looks for its largest value. Small parts' products run first, so that
-// the sums round at full size once a pair. `keys` and `solutions` are the
-// head's first block's, `key_stride` and `solution_stride` a block apart; the
-// last block's keys are at `last_keys`, which a partial one's padding needs.
+// One simdgroup carries SPLASH_GDN_BLOCK_SCAN_STATE_ROWS rows of a value
+// head's 128 x 128 state through the chunk, a block at a time, alone: it
+// meets no other at a barrier. The state lives in the destinations of the
+// update's products, which add to it in place, scaled by a power of two a
+// row that keeps it in half's range: the scale follows a bound on the state's
+// growth, |k| being at most one, so no pass looks for its largest value. Small
+// parts' products run first, so that the sums round at full size once a pair.
+// `blocks` and `solutions` are the head's first block's, `block_stride` and
+// `solution_stride` a block apart; the last block is at `last_block`, which a
+// partial one's padding needs.
 template <uint ValueHeads, class State>
-inline void gdn_scan_blocks(device bfloat *keys, uint key_stride, device bfloat *last_keys,
+inline void gdn_scan_blocks(device bfloat *blocks, uint block_stride, device bfloat *last_block,
                             device GDNBlockSolution *solutions, uint solution_stride, device const bfloat *values,
                             device const State *state_in, device State *state_out, device bfloat *output, uint tokens,
                             uint value_head, uint first_row, ushort lane) {
   constexpr uint HeadDim = 128, ValueWidth = ValueHeads * HeadDim, Block = kGdnBlockRows;
+  static_assert(SPLASH_GDN_BLOCK_SCAN_STATE_ROWS == 16, "a simdgroup's state rows are matmul2d(16, 32, 16)'s rows");
   static_assert(Block == 16, "a block's rows are the inputs of matmul2d(16, 32, 16)");
-  const ushort2 at = gdn_block_place(lane);
+  const ushort2 at = MatmulLaneQuads::at(lane);
   matmul2d<kGdnOuter, execution_simdgroup> outer;
   matmul2d<kGdnOuterFirst, execution_simdgroup> outer_first;
   matmul2d<kGdnUpdate, execution_simdgroup> update;
@@ -126,7 +126,7 @@ inline void gdn_scan_blocks(device bfloat *keys, uint key_stride, device bfloat 
   auto residual_low = outer.template get_left_input_cooperative_tensor<half, half, float>();
   auto update_high = update.template get_left_input_cooperative_tensor<half, bfloat, float>();
   auto update_low = update.template get_left_input_cooperative_tensor<half, bfloat, float>();
-  using Columns = decltype(columns(keys, 0));
+  using Columns = decltype(columns(blocks, 0));
   // A cooperative tensor is no array element: the state's columns 32g on are tensor g of four.
 #define GDN_STATE update.template get_destination_cooperative_tensor<decltype(update_high), Columns, float>()
   auto s0 = GDN_STATE, s1 = GDN_STATE, s2 = GDN_STATE, s3 = GDN_STATE;
@@ -162,8 +162,8 @@ inline void gdn_scan_blocks(device bfloat *keys, uint key_stride, device bfloat 
   }
   const uint last = tokens - 1;
   float carry = 0.0f;
-  for (uint first = 0; first < tokens; first += Block, keys += key_stride, solutions += solution_stride) {
-    device bfloat *block = first + Block >= tokens ? last_keys : keys;
+  for (uint first = 0; first < tokens; first += Block, blocks += block_stride, solutions += solution_stride) {
+    device bfloat *block = first + Block >= tokens ? last_block : blocks;
     // [M | O] = S [K Q]'
     auto sums = outer.template get_destination_cooperative_tensor<decltype(high), decltype(steps(block, 0)), float>();
     each([&](ushort g, thread auto &s) __attribute__((always_inline)) {
@@ -239,8 +239,9 @@ inline void gdn_scan_blocks(device bfloat *keys, uint key_stride, device bfloat 
       }
     }
     // S = A S + U K
-    const float end = solutions->decay[Block - 1], rest = solutions->decay_rest + carry * end, decayed = end + rest;
-    carry = decayed > 0.0f ? (rest - (decayed - end)) / decayed : 0.0f;
+    const GdnBlockDecay block_decay = gdn_block_decay(*solutions, carry);
+    const float decayed = block_decay.decay;
+    carry = block_decay.carry;
     const float2 grown = gdn_row_sum(float2(dot(abs(updates[0]), 1.0f), dot(abs(updates[1]), 1.0f)));
     // Half holds twice what the scale lets the bound reach, which covers the
     // hundredth a key's norm may pass one by and every rounding.

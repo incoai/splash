@@ -42,3 +42,16 @@ inline void gdn_solve_columns(threadgroup const float4 (&products)[2][kGdnBlockR
   }
   if (lane == 0) solution.decay_rest = rest;
 }
+
+// A of a scan in blocks over `solution`'s block, S = A S + U K (decay): the
+// decay to the block's end with what it rounds off (GDNBlockSolution) and
+// with `carry`, what the decays of the blocks before rounded off as a part of
+// theirs; and what A rounds off as a part of it, the next block's (carry).
+// Both scans take it, so that they carry their decays alike.
+struct GdnBlockDecay {
+  float decay, carry;
+};
+template <class Solution> inline GdnBlockDecay gdn_block_decay(device const Solution &solution, float carry) {
+  const float end = solution.decay[kGdnBlockRows - 1], rest = solution.decay_rest + carry * end, decayed = end + rest;
+  return {decayed, decayed > 0.0f ? (rest - (decayed - end)) / decayed : 0.0f};
+}

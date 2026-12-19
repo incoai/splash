@@ -375,7 +375,8 @@ public:
 
   [[nodiscard]] model::RuntimeContext modelContext();
   // What the engine gives back while idle (NativeLoopConfig::weights): the
-  // weight images, and the Neural Engine split's program if it runs one.
+  // weight images, the runtime's step scratch once the bootstrap adds it, any
+  // expert store, and the Neural Engine split's program if it runs one.
   [[nodiscard]] ReleasableMemory &releasableMemory() noexcept { return releasableMemory_; }
   [[nodiscard]] ActualMemoryReport
   actualMemoryReport(const model::ModelMemoryActual &modelMemory) const;
@@ -431,7 +432,8 @@ private:
   // A spill-capable target's readers of its spilled KV; none for another.
   std::unique_ptr<model::KvBlockCache> blockCache_;
   std::unique_ptr<model::KvHistoryStream> historyStream_;
-  // Over model_'s images, its expert store if it has one, and aneFfn_.
+  // Over model_'s images, the runtime's step scratch, model_'s expert store if
+  // it has one, and aneFfn_.
   ReleasableMemory releasableMemory_;
   AneFfnOutcome aneFfnOutcome_;
   // The start's split left to set up (aneFfnPending), and what its model

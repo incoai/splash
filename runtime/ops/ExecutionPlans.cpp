@@ -64,17 +64,17 @@ std::string ExecutionPlans::activationsDescription(kv::Layout layout, uint32_t q
 }
 
 // A chunk's rows pick its projections' tile, and a tile's height names its
-// kernels (gguf_decode_<format>_m<rows>_*, the register tile's _l<tiles>), so
+// kernels (gguf_decode_<format>_m<rows>, the register tile's _l<tiles>), so
 // each tile and height a chunk takes is a class, and the prefill tile one
 // more; and a MoE target's expert passes (selectMoe) where neither a class
-// before nor warmup's chunk of the most rows runs their pipelines: the 8-, 32-
-// or 64-row bf16 passes, staged or on the matrix tile, chained or apart, whose
+// before nor warmup's chunk of the most rows runs their pipelines: the 8-, 16-
+// or 32-row bf16 passes, staged or on the matrix tile, chained or apart, whose
 // down pass compiles the column tiles a threadgroup runs, an oQh target's on
 // strips of 16 or 32 columns, or the int8 passes. A hyper-connected target's
 // mix norms run a threadgroup per stream of one row, then of two, and past 64
 // rows a threadgroup a row (HyperConnection::normGroupRows): the first rows of
 // each start a class. Every other kernel a chunk's rows pick today is one of
-// two, of which one row takes one and the most rows the other (selectFloatTile,
+// two, of which one row takes one and the most rows the other (selectFloatPlan,
 // a MoE router's among them, the GDN scan, which runs in blocks from
 // gdnPrefill's rows on, a narrow MoE step's in-place gate/up reads, to
 // MOE_NARROW_ROWS on Apple9, the staged norm, each of the two kernels of a call
@@ -139,7 +139,7 @@ std::vector<uint32_t> ExecutionPlans::prefillRowClasses(std::optional<std::pair<
 // step is narrow (MoePlan::narrow), its passes chained up to the decode tiles'
 // rows and apart past them, on the matrix tile its down threadgroups of several
 // column tiles from the rows that keep the cores busy so (downColumnTiles), and
-// its router's float tile and the way that one's grid lies (floatRowsFirst).
+// its router's float tile and the way that one's grid lies (selectFloatPlan).
 // The kernels of a call of its message gates change once along the rows, both
 // passes' at one (MessageGate::plan), and its hyper-connection mix norms run a
 // threadgroup per stream of one row, of two once the rows outnumber the GPU's
@@ -197,7 +197,7 @@ std::vector<uint32_t> ExecutionPlans::decodeRowClasses(uint32_t mostRows,
       config = selectMoe(calibration(), linear_.int8Activations(), StepKind::Decode, moe->first, moe->second, rows);
     const std::tuple key{tile, tileRows,
                          int8.decodeInt8 ? Linear::plan(rotated, int8, FloatOutput::BFloat16).storageRows() : 0,
-                         floatTileRows(calibration().floatTile, rows), config,
+                         floatTileRows(calibration(), rows), config,
                          moe && MoE::plan(moe->first, rows, config).narrow(),
                          kernels.messageGates ? gateKernels(rows) : GateKernels{},
                          kernels.hyperNorms ? hyperNormGroupRows(rows) : 0u};
@@ -244,9 +244,8 @@ uint32_t ExecutionPlans::gdnDecodeSimdgroups(const GdnShape &shape, uint32_t lan
 }
 
 GdnPrefillPlan ExecutionPlans::gdnPrefill() const {
-  const GdnKernelCalibration &gdn = calibration().gdn;
-  return {std::max(2 * SPLASH_GDN_BLOCK_ROWS, gdn.prefillBlockRowsPerCore * calibration().cores),
-          gdn.prefillAccelerators};
+  return {std::max(2 * SPLASH_GDN_BLOCK_ROWS, calibration().gdn.prefillBlockRowsPerCore * calibration().cores),
+          calibration().matmulLanes == MatmulLanes::Quads};
 }
 
 uint32_t ExecutionPlans::hyperNormGroupRows(uint32_t rows) const {
@@ -270,7 +269,7 @@ AttentionWorkspace ExecutionPlans::sequenceAttentionWorkspace(uint32_t queryHead
 AttentionWorkspace ExecutionPlans::stepAttentionWorkspace(uint32_t queryHeads, kv::Layout layout,
                                                           uint32_t lanes) const {
   return PagedAttention::workspace(
-      PagedAttention::stepSlots(queryHeads, layout, lanes, calibration().attention.cores), queryHeads, layout);
+      PagedAttention::stepSlots(queryHeads, layout, lanes, calibration().attention), queryHeads, layout);
 }
 
 // The draft workspace is linear in the lanes at a lane's splits, which never

@@ -1,5 +1,6 @@
 #include "ops/AneFfn.hpp"
 
+#include "Bfloat16.hpp"
 #include "Checked.hpp"
 #include "StderrLine.hpp"
 #include "Supervision.hpp"
@@ -238,7 +239,7 @@ std::vector<float> bf16Values(const metal::MetalBuffer &buffer, uint64_t count) 
   if (!bits || buffer.sizeBytes() < count * sizeof(uint16_t))
     throw std::invalid_argument("ANE FFN check reads rows the CPU cannot");
   std::vector<float> values(count);
-  for (uint64_t i = 0; i < count; ++i) values[i] = std::bit_cast<float>(uint32_t{bits[i]} << 16);
+  for (uint64_t i = 0; i < count; ++i) values[i] = widenBfloat16(bits[i]);
   return values;
 }
 

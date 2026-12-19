@@ -48,9 +48,9 @@ constexpr const char *kPipeline = "graph_encode_benchmark_noop_dispatch";
 constexpr metal::DispatchSize kGroups{1, 1, 1};
 constexpr uint32_t kWarmupGraphs = 3;
 // The binding counts timed: the common projection and norm shapes, a sparse
-// attention split's 18, and the 20 of the widest production dispatch, the
-// message gates' tiles in slices (message_gate_apply_*_m8_split), the most a
-// dispatch keeps inline.
+// attention split's 18, and 20, the most a dispatch keeps inline: one more
+// than the widest production dispatch binds, the 19 of the message gates'
+// tiles in slices (message_gate_apply_*_m8_split).
 constexpr std::array<uint32_t, 6> kBindingCounts{3, 6, 9, 12, 18, 20};
 constexpr uint32_t kMostBindings = metal::kInlineBufferBindings;
 static_assert(*std::max_element(kBindingCounts.begin(), kBindingCounts.end()) == kMostBindings);

@@ -18,7 +18,7 @@
 #include <variant>
 #include <vector>
 
-#include "model/Bfloat16.hpp"
+#include "Bfloat16.hpp"
 #include "model/GgufFile.hpp"
 #include "model/GgufImageLayout.hpp"
 #include "model/OqhImage.hpp"
@@ -96,6 +96,10 @@ struct SafetensorsSource {
   const SourceTensor *zeros = nullptr, *groups = nullptr;
   IntegerLayout layout = IntegerLayout::Rows;
   uint64_t group = 0;
+  // An MLX affine tensor whose scales and biases are F16, not BF16: its
+  // reader rounds them to bf16 (readSafetensorsRows), and its rows take no
+  // stored planes, which hold them as stored (storedPlanes).
+  bool scalesFloat16 = false;
 };
 // Whether a quantized safetensors tensor may be in a format: MLX affine,
 // mxfp4, mxfp8, nvfp4, fp8 (of either block size) or a zero-point format.
@@ -316,7 +320,7 @@ enum class WeightForm : uint8_t { Stored, Mxfp8, Q8_0, Bfloat16 };
 //   says;
 // - F32 values a float kernel reads, every one a BF16 value (`exactBfloat16`,
 //   PlanOptions::exactlyBfloat16): BF16, lossless at half the bytes, the same
-//   outputs where the tile is unchanged (selectFloatTile takes the neural
+//   outputs where the tile is unchanged (selectFloatPlan takes the neural
 //   accelerator's tile from 3 half tiles a core for BF16 rows against 4 for
 //   F32, so some prefill chunks change tile);
 // - anything else as stored.

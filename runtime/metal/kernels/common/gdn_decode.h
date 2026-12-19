@@ -44,7 +44,7 @@
 // step reads and writes the state once. A fold alone (gdn_fold_phase) folds
 // the first rows of a step's accepted path as that next step would, for the
 // state of a page the path reaches.
-constant uint kDecodeSimdgroups = 8;
+constant uint kDecodeSimdgroups = SPLASH_GDN_DECODE_SIMDGROUPS;
 
 // The passes in which a threadgroup's Simdgroups simdgroups take the rows of
 // a block, a row a simdgroup in turn.

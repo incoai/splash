@@ -14,7 +14,8 @@ using namespace metal;
 
 // The message gates (metal/abi/MessageGate.h) on simdgroup float 8x8 MMA, of
 // F32 or BF16 weights (the _f32 and _bf16 instances): every weight on Apple9,
-// and F32 ones everywhere (the accelerators' form takes BF16,
+// F32 ones everywhere, and BF16 ones on Apple10 and Apple11 below the rows the
+// accelerators' form takes them from (MessageGateCalibration::matrixFromRows,
 // message_gate_matrix.metal). Operands are exact, bf16 values widened. A
 // step's MMA j multiplies inputs 8 i + j over its index i, so that a lane's
 // operands are whole runs of 8: lane (fm, fn) (sgmatrix::lane_map) reads a

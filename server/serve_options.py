@@ -1165,7 +1165,11 @@ SERVE_OPTIONS = (
             "their wait between tokens stays within about it and one decode "
             "cycle, which it bounds too while that prompt waits; lower keeps "
             "their output smoother, slows that prompt and verifies fewer "
-            f"draft rows a cycle beside it (default: {DEFAULT_DECODE_GAP_MS})",
+            "draft rows a cycle beside it, and shortens its prefill down to "
+            "512 rows at once (the Neural Engine split's least rows where "
+            "the split is on) or one layer of a pass, so where those already "
+            "take longer it changes only the decode cycle's bound "
+            f"(default: {DEFAULT_DECODE_GAP_MS})",
         ),
         engine=EngineArgument("--decode-gap"),
     ),

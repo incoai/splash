@@ -204,6 +204,31 @@ static_assert(sizeof(MoeGatherParams) == 8,
 #define MOE_EXPERT_CHUNK_ADDRESSES 9u
 #define MOE_EXPERT_MAX_CHUNKS 48u
 
+// The function constants of the GGUF expert passes
+// (kernels/shared/moe_gguf.metal), by index, which ops/MoE.cpp sets by these
+// names (metal::CommandGraph::specialize):
+// - MOE_CONSTANT_FORMAT0-3: the formats a pass decodes, the gate/up pass's
+//   four of its gate and up tensors, the down pass's two in 0-1, each once,
+//   ascending, the last repeated past them;
+// - MOE_CONSTANT_DOWN_FORMAT0-1: the chained passes' down formats, beside
+//   their gate/up ones in 0-3;
+// - MOE_CONSTANT_DOWN_COLUMN_TILES: the column tiles a threadgroup of the
+//   matrix tile's down pass runs (ops::MoeConfig::downColumnTiles);
+// - MOE_CONSTANT_STAGED_ONLY, a bool, which production never sets and the
+//   instrumented backend sets by its name (metal/BackendInstrumentation.hpp
+//   stageExpertTiles): past the uint ones, since the host sets every index
+//   below the highest it names as a uint.
+// The oQh passes (kernels/shared/trellis_moe.metal) take their codes as the
+// projections' (metal/abi/Gguf.h GGUF_CONSTANT_FORMAT0-2).
+#define MOE_CONSTANT_FORMAT0 0
+#define MOE_CONSTANT_FORMAT1 1
+#define MOE_CONSTANT_FORMAT2 2
+#define MOE_CONSTANT_FORMAT3 3
+#define MOE_CONSTANT_DOWN_FORMAT0 4
+#define MOE_CONSTANT_DOWN_FORMAT1 5
+#define MOE_CONSTANT_DOWN_COLUMN_TILES 6
+#define MOE_CONSTANT_STAGED_ONLY 7
+
 // A GGUF expert pass of one projection (the down pass,
 // moe_expert_gguf_m<rows>_down; kernels/common/moe_gguf_expert_tile.h):
 // routed expert e's planes start at row local * output_size of the
@@ -230,17 +255,10 @@ static_assert(sizeof(MoeGgufExpertParams) == 32,
 // ops/MoE.cpp): the grouped rows' int8 intermediates and their scales (the
 // dense prefill's rule, per row and 64 inputs, kernels/common/int8_activations.h),
 // which the int8 gate/up pass (MoeGgufGateUpParams) wrote, a row per route,
-// the scales' row stride, through the af4g64 or af5g64 planes of the tile's
-// expert as MoeGgufExpertParams reaches them.
+// `routes` the scales' row stride, through the af4g64 or af5g64 planes of the
+// tile's expert as `down` reaches them.
 struct MoeInt8ExpertParams {
-  uint32_t input_size;
-  uint32_t output_size; // per expert
-  uint32_t experts;
-  uint32_t routed_format;
-  uint32_t shared_format;
-  uint32_t floor_slots;
-  uint32_t chunk_slots;
-  uint32_t tiles; // MOE_TILES_*
+  struct MoeGgufExpertParams down;
   uint32_t routes;
 };
 
@@ -341,14 +359,14 @@ static_assert(sizeof(MoeCombineParams) == 12,
               "MoE combine parameters are 12 bytes on both sides");
 
 // A verify step's combine with the short convolution of its rows
-// (moe_combine_convolution, ops::MoeCombineConvolution): the combine's, and
-// the convolution's of static taps (heads 0) along the lanes' trees (tree 1)
-// onto an fp32 residual (residual 1, SHORT_CONVOLUTION_OUTPUT_ROUNDED_SUM),
-// its sequences the step's lanes. A threadgroup runs a lane's rows, at most
-// MOE_COMBINE_CONVOLUTION_ROWS (a verify block's), of
-// MOE_COMBINE_CONVOLUTION_CHANNELS channels, a thread a row's channel: the
-// rows its convolution taps are the lane's own, which it combined, or its
-// state's.
+// (moe_combine_convolution, ops::MoE::addCombineConvolution): the combine's,
+// and the convolution's of static taps (heads 0) along the lanes' trees
+// (tree 1) onto an fp32 residual (residual 1,
+// ops::ShortConvOutput::RoundedSum), its sequences the step's lanes. A
+// threadgroup runs a lane's rows, at most MOE_COMBINE_CONVOLUTION_ROWS (a
+// verify block's), of MOE_COMBINE_CONVOLUTION_CHANNELS channels, a thread a
+// row's channel: the rows its convolution taps are the lane's own, which it
+// combined, or its state's.
 #define MOE_COMBINE_CONVOLUTION_ROWS 32u
 #define MOE_COMBINE_CONVOLUTION_CHANNELS 32u
 struct MoeCombineConvolutionParams {

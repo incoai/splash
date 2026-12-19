@@ -25,8 +25,6 @@ MetalBuffer::MetalBuffer(MetalBuffer &&) noexcept = default;
 MetalBuffer &MetalBuffer::operator=(MetalBuffer &&) noexcept = default;
 MetalBuffer::operator bool() const noexcept { return static_cast<bool>(impl_); }
 } // namespace splash::metal
-// As ops/LinearGguf.cpp has it.
-const QuantFormat &splash::ops::QuantizedSegment::format() const noexcept { return kQuantFormats[formatId]; }
 
 using namespace splash;
 using splash::test::require;
@@ -92,6 +90,15 @@ void otherRules() {
   require(takes({block(GGUF_FMT_AF4G64, GGUF_FMT_AF5G64)}) &&
               !takes({block(GGUF_FMT_AF4G64, GGUF_FMT_AF4G64), block(oqh, oqh)}) && !takes({block(unset, unset)}),
           "the int8 passes take experts of no format of theirs");
+  // Their gate/up pass decodes the gate and the up in one format: a block whose up is in another, as an MLX
+  // target's bits a module may make it, keeps the bf16 passes, its routed and shared experts alike.
+  for (const bool sharedToo : {false, true}) {
+    ops::BlockMoeWeights mixed = block(GGUF_FMT_AF4G64, GGUF_FMT_AF4G64);
+    mixed.up.routed = experts(GGUF_FMT_AF5G64);
+    if (sharedToo) mixed.up.shared = experts(GGUF_FMT_AF5G64);
+    require(!takes({mixed}) && !takes({block(GGUF_FMT_AF4G64, GGUF_FMT_AF4G64), mixed}),
+            "the int8 passes take a block whose gate and up are in other formats");
+  }
   const std::vector<ops::BlockMoeWeights> routed{block(oqh, oqh, GGUF_FMT_BF16), block(oqh, oqh, GGUF_FMT_BF16),
                                                  block(unset, unset)};
   require(ops::moeRouterFormat(pointers(routed)) == GGUF_FMT_BF16 &&

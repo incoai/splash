@@ -29,10 +29,24 @@ constexpr uint32_t kStepThreadgroupsPerCore = 8;
 // the sparse kernels and block lists.
 bool selectsBlocks(kv::Layout layout) { return layout.reads == kv::Reads::SelectedBlocks; }
 
+// The most splits each tile of a sparse plan of verify lanes takes, its lanes
+// of `tiles` tiles in all: those that fill the device's threadgroups a GPU
+// core (AttentionCalibration::sparseVerifyThreadgroupsPerCore), a threadgroup
+// each part of a tile's split of a KV head, and one at least; any on a device
+// of unknown cores. The plan gives a tile no more, and a decode step's
+// workspace holds what its tiles take at as many (PagedAttention::stepSlots).
+uint32_t sparseVerifySplits(const AttentionCalibration &calibration, kv::Layout layout, uint32_t tiles) {
+  if (!calibration.cores) return kv::kAttentionMaximumSplits;
+  const uint64_t threadgroups = uint64_t{calibration.sparseVerifyThreadgroupsPerCore} * calibration.cores;
+  return static_cast<uint32_t>(std::clamp<uint64_t>(
+      threadgroups / (uint64_t{layout.kvHeads} * SPLASH_SPARSE_PARTS * tiles), 1, kv::kAttentionMaximumSplits));
+}
+
 // The parts a dense tile of a layout's GQA group runs in, each a threadgroup
-// of the split (SPLASH_ATTENTION_TILE_PARTS); a sparse tile is one.
-uint32_t tileParts(uint32_t queryHeads, kv::Layout layout) {
-  return selectsBlocks(layout) ? 1 : SPLASH_ATTENTION_TILE_PARTS(queryHeads / layout.kvHeads);
+// of the split (SPLASH_ATTENTION_TILE_PARTS). A sparse plan's tiles run in
+// SPLASH_SPARSE_PARTS, planned apart.
+uint32_t denseTileParts(uint32_t queryHeads, kv::Layout layout) {
+  return SPLASH_ATTENTION_TILE_PARTS(queryHeads / layout.kvHeads);
 }
 
 // The tile splits a dense plan's dispatch takes of a workspace's: as many as it
@@ -40,13 +54,13 @@ uint32_t tileParts(uint32_t queryHeads, kv::Layout layout) {
 uint32_t listedSlots(uint32_t workspaceSlots) { return std::min(workspaceSlots, SPLASH_ATTENTION_DISPATCH_SPLITS); }
 
 // The compiled attention geometries (kernels/shared/attention_qkv.metal,
-// paged_attention.metal, sparse_attention.metal and
-// kv_path_commit.metal): query heads over KV heads of a head dimension and
-// how they read the pages, and their kernels' name suffix, the path commits'
-// by KV heads, head dimension and the value order of the reader. The sparse
-// kernels read selected blocks of token-major values (the Qwen4 families');
-// the dense page loop reads every page of dimension-major ones. Each
-// geometry's kernels are compiled for:
+// sparse_attention.metal, kv_path_commit.metal, and the dense splits and
+// reduces of SPLASH_ATTENTION_DENSE_GEOMETRIES): query heads over KV heads of
+// a head dimension and how they read the pages, and their kernels' name
+// suffix, the path commits' by KV heads, head dimension and the value order
+// of the reader. The sparse kernels read selected blocks of token-major
+// values (the Qwen4 families'); the dense page loop reads every page of
+// dimension-major ones. Each geometry's kernels are compiled for:
 // - gated: projection rows that hold each query head's output gate after its
 //   queries, by whose sigmoid the reduce multiplies the attention rows it
 //   writes (Qwen3.5's); without, it writes them as they are;
@@ -308,7 +322,7 @@ metal::DispatchSize AttentionPlan::chunkReduceGroups(const Sequence &sequence) c
 metal::DispatchSize AttentionPlan::splitGroups(const Dispatch &dispatch) const noexcept {
   if (chunk) return {uint64_t{layout.kvHeads} * chunkPlaces(dispatch).places, 1, 1};
   if (sparse) return {uint64_t{layout.kvHeads} * SPLASH_SPARSE_PARTS * dispatch.splits, dispatch.tiles, 1};
-  return {layout.kvHeads, uint64_t{dispatch.slots} * tileParts(queryHeads, layout), 1};
+  return {layout.kvHeads, uint64_t{dispatch.slots} * denseTileParts(queryHeads, layout), 1};
 }
 
 metal::DispatchSize AttentionPlan::reduceGroups(const Dispatch &dispatch) const noexcept {
@@ -326,9 +340,12 @@ AttentionPlan PagedAttention::plan(std::span<const kv::ChunkedPrefillParams> seq
       if (chunk.chunk_tokens != sequences.front().chunk_tokens || chunk.chunk_tokens > SPLASH_TARGET_VERIFY_ROWS)
         throw std::invalid_argument("a decode step's lanes share a lane cap of at most a verify block's rows");
   const bool sparse = selectsBlocks(layout);
-  // A part's costs of a prompt chunk, where the device runs it in parts.
+  // A part's costs of a prompt chunk, where the device runs it in parts. The parts are compiled for the quads
+  // layout alone (chunk_attention_tile.h): a row that gives a family of other lanes their costs is refused.
   const std::optional<ChunkPartCosts> &costs = sparse ? calibration.chunkListPart : calibration.chunkPart;
   const bool inParts = step == StepKind::Prefill && costs;
+  if (inParts && calibration.matmulLanes != MatmulLanes::Quads)
+    throw std::invalid_argument("a prompt chunk's parts are not this GPU family's: they need the quads matmul lanes");
   const uint32_t headGroup = queryHeads / layout.kvHeads;
   const AttentionWorkspace slot = inParts ? chunkWorkspace(1, sparse, headGroup, layout.headDimension)
                                           : attentionWorkspace(slotRows(queryHeads), layout.headDimension);
@@ -408,23 +425,19 @@ AttentionPlan PagedAttention::plan(std::span<const kv::ChunkedPrefillParams> seq
       chunk[s].lastSplits = partSplits(1, lastWork, 1);
     }
   }
-  // A sparse plan of verify lanes, each at most kLaneTiles tiles, runs its
-  // tiles' parts' splits filling the device's threadgroups a GPU core
-  // (AttentionCalibration::sparseVerifyThreadgroupsPerCore) where the device
-  // is known, no more.
-  uint64_t tiles = 0;
+  // A sparse plan of verify lanes, each at most kLaneTiles tiles, as every
+  // sparse decode step's are, runs its tiles' parts' splits filling the
+  // device's threadgroups a GPU core where the device is known, no more
+  // (sparseVerifySplits).
+  uint32_t tiles = 0;
   bool verify = sparse && !inParts && !sequences.empty();
   for (const AttentionPlan::Sequence &sequence : plan.sequences()) {
     tiles += sequence.tiles();
     verify = verify && sequence.tiles() <= kLaneTiles;
   }
-  if (verify) {
-    const uint64_t threadgroups = uint64_t{calibration.sparseVerifyThreadgroupsPerCore} * calibration.cores;
-    const uint64_t fill = calibration.cores ? threadgroups / (uint64_t{layout.kvHeads} * SPLASH_SPARSE_PARTS * tiles)
-                                            : kv::kAttentionMaximumSplits;
+  if (verify)
     for (AttentionPlan::Sequence &sequence : std::span(plan.sequences_).first(plan.sequenceCount_))
-      sequence.splits = static_cast<uint32_t>(std::clamp<uint64_t>(fill, 1, sequence.splits));
-  }
+      sequence.splits = std::min(sequence.splits, sparseVerifySplits(calibration, layout, tiles));
   const std::string suffix = splitSuffix(kernel, variant);
   const bool int8Queries = !sparse && int8Activations == Int8Activations::On && layout.format == kv::Format::Int8 &&
                            splitReads >= calibration.int8QueriesFromPages;
@@ -435,7 +448,7 @@ AttentionPlan PagedAttention::plan(std::span<const kv::ChunkedPrefillParams> seq
     plan.locatedSplitPipeline_ = kernelName(kernelFormat(layout) + "_sparse_located", kernel.suffix);
   plan.reducePipeline_ = kernelName(std::string(sparse ? "sparse_" : "") + (inParts ? "chunk_reduce" : "reduce"),
                                     suffix + (kernel.sinks ? "_sinks" : ""));
-  if (step == StepKind::Decode && !sparse && plan.sequenceCount_ > 1) {
+  if (step == StepKind::Decode && decodeStepSplits(plan.sequenceCount_, layout.reads)) {
     const DecodeTileCosts &tile = calibration.denseDecodeTile;
     if (!calibration.cores || !tile.residentPerFourCores)
       throw std::invalid_argument("a decode step's splits take its tile's costs and a device's cores");
@@ -454,7 +467,7 @@ AttentionPlan PagedAttention::plan(std::span<const kv::ChunkedPrefillParams> seq
         .rows = 0,
         .slots = 0,
         .kv_heads = layout.kvHeads,
-        .parts = tileParts(queryHeads, layout),
+        .parts = denseTileParts(queryHeads, layout),
         .pages = {},
         .most_splits = {}};
     for (uint32_t lane = 0; lane < plan.sequenceCount_; ++lane) {
@@ -466,7 +479,7 @@ AttentionPlan PagedAttention::plan(std::span<const kv::ChunkedPrefillParams> seq
       dispatch.slots += sequence.tiles() * sequence.splits;
     }
     params.slots = dispatch.slots =
-        std::min({dispatch.slots, stepSlots(queryHeads, layout, plan.sequenceCount_, calibration.cores),
+        std::min({dispatch.slots, stepSlots(queryHeads, layout, plan.sequenceCount_, calibration),
                   listedSlots(plan.workspaceSlots)});
     if (dispatch.tiles > dispatch.slots)
       throw std::invalid_argument("the attention workspace holds no split of every lane's tiles");
@@ -508,11 +521,22 @@ void PagedAttention::group(AttentionPlan &plan) {
   }
 }
 
-uint32_t PagedAttention::stepSlots(uint32_t queryHeads, kv::Layout layout, uint32_t lanes, uint32_t cores) {
+uint32_t PagedAttention::stepSlots(uint32_t queryHeads, kv::Layout layout, uint32_t lanes,
+                                   const AttentionCalibration &calibration) {
   if (!lanes || lanes > SPLASH_MAXIMUM_BATCH_WIDTH) throw std::invalid_argument("invalid attention sequences");
-  if (selectsBlocks(layout)) return std::min(lanes, kAttentionLanes) * kv::kAttentionMaximumSplits;
-  const uint32_t splitGroups = layout.kvHeads * tileParts(queryHeads, layout);
-  const uint32_t fill = (kStepThreadgroupsPerCore * cores + splitGroups - 1) / splitGroups;
+  if (selectsBlocks(layout)) {
+    // A device of unknown cores bounds no lane's splits.
+    if (!calibration.cores) return std::min(lanes, kAttentionLanes) * kv::kAttentionMaximumSplits;
+    // The most of the steps of 1 to `lanes` lanes of 1 to kLaneTiles tiles
+    // each, every tile at the most splits the plan gives it; and no lane takes
+    // more than kAttentionMaximumSplits (attentionSplits).
+    uint32_t most = 0;
+    for (uint32_t tiles = 1; tiles <= kLaneTiles * lanes; ++tiles)
+      most = std::max(most, tiles * sparseVerifySplits(calibration, layout, tiles));
+    return std::min(most, lanes * kv::kAttentionMaximumSplits);
+  }
+  const uint32_t splitGroups = layout.kvHeads * denseTileParts(queryHeads, layout);
+  const uint32_t fill = (kStepThreadgroupsPerCore * calibration.cores + splitGroups - 1) / splitGroups;
   return std::min({lanes * kv::kAttentionMaximumSplits, std::max(kv::kAttentionMaximumSplits, fill) + lanes - 1,
                    SPLASH_ATTENTION_DISPATCH_SPLITS});
 }
@@ -718,7 +742,7 @@ PreparedInput PagedAttention::addAttention(metal::CommandGraph &graph, const Att
     }
     const SplashAttentionSplits listed = plan.sparse ? SplashAttentionSplits{}
                                                      : listSplits(params, plan.layout.kvHeads,
-                                                                  tileParts(plan.queryHeads, plan.layout));
+                                                                  denseTileParts(plan.queryHeads, plan.layout));
     graph.add(splitPipeline, std::move(split), params, plan.splitGroups(dispatch), threads);
     if (!plan.sparse) graph.alsoBind(listed);
     graph.addresses(pageTables);

@@ -297,7 +297,7 @@ void checkGateUpLayers() {
                     scratch.partials >= required.partials && scratch.counters >= required.counters &&
                     scratch.loraRows >= required.loraRows && scratch.loraDown >= required.loraDown &&
                     model::DecodeArena::gateScratchBytes(geometry, plans) >= plan.gateScratchBytes() &&
-                    model::stepStorageRows(geometry.target.stepRows()) >= plan.storageRows(),
+                    geometry.target.stepStorageRows() >= plan.storageRows(),
                 "the decode arena cannot hold the mixed gate/up plan");
       }
       if (updated) updated->lora = {};
@@ -526,7 +526,7 @@ void checkDraftLogits(const model::LoadedModel &loaded) {
               bytes += uint64_t{plans.decodeLinear().headStorageRows(lanes * model::kDraftProposalTokens, shape)} *
                        columns * sizeof(float);
             }
-        require(bytes && bytes <= share * model::decodeTensorLanes(model::DecodeTensor::Logits, lanes),
+        require(bytes && bytes <= share * model::decodeTensorShares(model::DecodeTensor::Logits, lanes),
                 "the decode arena does not hold a draft step's logits of " + std::to_string(lanes) + " lanes");
       }
     }
@@ -590,7 +590,7 @@ void checkDecodeStepRows(const model::LoadedModel &loaded) {
       const uint32_t rows = model::ExecutionLimits::stepRows(lanes);
       const uint32_t held = model::decodeTargetRows(geometry, plans).rows;
       // Up to four lanes its own, but three lanes' 48, which the prefill tile stores in whole 32.
-      require(held == model::decodeTensorLanes(model::DecodeTensor::CapturedTargetHidden, lanes) * model::kDecodeRows &&
+      require(held == model::decodeTensorShares(model::DecodeTensor::CapturedTargetHidden, lanes) * model::kDecodeRows &&
                   (lanes > 4 || held == (lanes == 3 ? 64 : rows)),
               "a decode step of " + std::to_string(lanes) +
                   " lanes holds other rows than its step's (ExecutionLimits::stepRows)");
@@ -639,7 +639,7 @@ void checkMixedTrellisExperts() {
     geometry.finish(blocks, head);
     const auto plan = plans.moe(geometry.moeShape(), geometry.moeRouterFormat, 8, ops::StepKind::Decode);
     require(plan.shape().trellisExperts == matrix &&
-                (!matrix || (plan.tileRows() >= 16 && !plan.configuration().narrowRows)),
+                (!matrix || (plan.tileRows() >= 16 && !plan.narrow())),
             "wrong shared plan for Qwen4 experts");
     return plan;
   };
@@ -1002,7 +1002,7 @@ void checkArenasWithoutGdnLayers() {
   using model::DecodeTensor;
   using model::PrefillTensor;
   using model::TargetTensor;
-  constexpr std::array gdnTarget{TargetTensor::GdnPacked, TargetTensor::GdnKeys,
+  constexpr std::array gdnTarget{TargetTensor::GdnPacked, TargetTensor::GdnKeyRows,
                                  TargetTensor::GdnValues, TargetTensor::GdnDecay,   TargetTensor::GdnBeta,
                                  TargetTensor::Recurrent, TargetTensor::GdnHidden,  TargetTensor::GdnOutput};
   constexpr std::array gdnPrefill{PrefillTensor::GroupCell};
@@ -1338,9 +1338,9 @@ int main() {
     checkArenasHoldTheirLanes("Qwen3.6-35B-A3B", loadedModel<model::Qwen3_6MoeWeights>(), {109'101'056, 101'957'632},
                               {299'270'144, 230'572'032, 230'572'032});
     checkArenasHoldTheirLanes("Qwen3.6-35B-A3B of oQh experts", trellisExperts(), {109'068'288, 101'924'864},
-                              {320'536'576, 303'169'536, 302'956'544});
+                              {320'536'576, 302'956'544, 302'956'544});
     checkArenasHoldTheirLanes("Qwen3.8-Flash-Next", loadedModel<model::Qwen4ExpWeights>(),
-                              {233'897'984, 225'312'768}, {787'136'512, 669'974'528, 669'974'528});
+                              {136'413'184, 127'827'968}, {787'136'512, 669'974'528, 669'974'528});
     checkArenasHoldTheirLanes("Inkling-2-Mini", loadedModel<model::Inkling2LoopWeights>(),
                               {148'275'200, 143'900'672}, {470'155'264, 382'812'160, 382'812'160});
     checkShardedSelectionScratch();

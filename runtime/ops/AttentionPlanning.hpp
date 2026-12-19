@@ -88,19 +88,21 @@ inline uint64_t residentParts(const ChunkPartCosts &part, uint32_t cores, uint32
   return std::max<uint64_t>(uint64_t{part.residentPerFourCores} * 256 / headDimension * cores / 4, 1);
 }
 
-// The history splits of one of a dense prompt chunk's sequences, whose `groups`
-// parts (metal/abi/PagedAttention.h), of every KV head, read `pages` pages
-// each: the count, from `fewest` to at most `most`, whose modeled time is least
-// on `cores` cores, the fewest of equals. `work` is the pages all the chunk's
+// The history splits of one of a dense prompt chunk's sequences, whose parts
+// (metal/abi/PagedAttention.h), of every KV head, read `pages` pages each: the
+// count, from `fewest` to at most `most`, whose modeled time is least on
+// `cores` cores, the fewest of equals. `work` is the pages all the chunk's
 // parts read, every sequence's, by which a sequence that has the GPU alone
 // splits to fill it and one of many takes its share: the time is that of as
 // many sequences like it as read `work` pages. Their splits run in waves of the
 // threadgroups the GPU keeps resident, the last wave of the rest: a wave takes
 // a split's fixed time and each of its pages a page's, more for every other
 // threadgroup on its busiest core, by the simdgroups of its head's dimensions;
-// and each sequence of several splits takes a reduce of its own, which combines
-// them.
-inline uint32_t chunkSplits(const ChunkPartCosts &part, uint32_t cores, uint32_t headDimension, uint64_t groups,
+// and of several splits, each `combined` parts take a combine of their own: a
+// dense sequence's parts of every KV head, which its reduce combines, or as
+// many of relative attention's parts as combine at once, each in its last split
+// (RelativeAttention::plan).
+inline uint32_t chunkSplits(const ChunkPartCosts &part, uint32_t cores, uint32_t headDimension, uint64_t combined,
                             uint64_t pages, uint64_t work, uint32_t fewest, uint32_t most) {
   if (!cores) return 1;
   const uint64_t resident = residentParts(part, cores, headDimension), parts = (work + pages - 1) / pages;
@@ -116,7 +118,7 @@ inline uint32_t chunkSplits(const ChunkPartCosts &part, uint32_t cores, uint32_t
     if ((pages + per - 1) / per != splits) continue;
     const uint64_t rest = threadgroups % resident;
     const uint64_t ns = threadgroups / resident * wave(resident, per) + (rest ? wave(rest, per) : 0) +
-                        (splits > 1 ? (part.reduceNs + splits * part.combineNs) * parts / groups : 0);
+                        (splits > 1 ? (part.reduceNs + splits * part.combineNs) * parts / combined : 0);
     if (ns < least) {
       best = splits;
       least = ns;

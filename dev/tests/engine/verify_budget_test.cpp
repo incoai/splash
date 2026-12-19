@@ -444,27 +444,42 @@ void betweenPoints() {
            {8, false, {16, 24, 32, 40, 56, 64, 64, 128}},
            {8, true, {9, 16, 17, 24, 25, 32, 33, 40, 49, 56, 57, 64, 64, 65, 121, 128}},
            {16, false, {24, 32, 40, 56, 64, 128, 128, 192, 256}}}) {
-    const std::vector<std::vector<uint32_t>> classes(e.lanes, {std::begin(kFineClasses), std::end(kFineClasses)});
-    StepCosts costs(classes, ExecutionLimits::stepRows(e.lanes), e.rising, kBetween);
+    StepCosts costs(e.lanes, kFineClasses, ExecutionLimits::stepRows(e.lanes), e.rising, kBetween);
     std::vector<uint32_t> rows;
     for (const splash::ops::StepRows &step : costs.steps(e.lanes)) rows.push_back(step.rows);
     const std::string label = std::to_string(e.lanes) + (e.rising ? " lanes, rising: " : " lanes: ");
     require(rows == e.rows, label + "a start measures other steps");
-    // A cost of a line in the rows, apart for the wide cap and a class's first rows: every derived point lies on it.
+    // A cost that bends in the rows, apart for the wide cap and a class's first rows, so that the line between two
+    // points of a kind meets it at those two alone: a derived point costs the line between the measured points of
+    // its kind with the most rows below its own and the fewest above, which no other two give.
     const auto cost = [](const StepCosts::Point &p) {
-      return 7.0 + 1.5 * p.last + (p.cap == StepCosts::kWideCap ? 2.0 : 0.0) + (p.opens ? 5.0 : 0.0);
+      return 7.0 + 1.5 * p.last + 0.01 * p.last * p.last + (p.cap == StepCosts::kWideCap ? 2.0 : 0.0) +
+             (p.opens ? 5.0 : 0.0);
     };
     std::vector<double> replay;
     for (const StepCosts::Point &point : costs.points(e.lanes))
       if (!point.derived) replay.push_back(cost(point));
     costs.measure(e.lanes, std::vector<std::vector<double>>(StepCosts::kReplays, replay));
     require(costs.measured(e.lanes) && replay.size() == rows.size(), label + "a derived point has no cost");
-    for (const StepCosts::Point &point : costs.points(e.lanes))
-      require(std::abs(costs.points(e.lanes).back().milliseconds - cost(costs.points(e.lanes).back())) < 1e-9 &&
-                  std::abs(point.milliseconds - cost(point)) < 1e-9,
+    const std::span<const StepCosts::Point> points = costs.points(e.lanes);
+    for (const StepCosts::Point &point : points) {
+      double expected = cost(point);
+      if (point.derived) {
+        const StepCosts::Point *below = nullptr, *above = nullptr;
+        for (const StepCosts::Point &other : points)
+          if (!other.derived && other.alike(point)) {
+            if (other.last < point.last && (!below || other.last > below->last)) below = &other;
+            if (other.last > point.last && (!above || other.last < above->last)) above = &other;
+          }
+        require(below && above, label + std::to_string(point.last) + " rows derived without points about them");
+        expected = cost(*below) + (cost(*above) - cost(*below)) * (double(point.last) - below->last) /
+                                      (above->last - below->last);
+      }
+      require(std::abs(point.milliseconds - expected) < 1e-9,
               label + std::to_string(point.last) + " rows cost other than the line between the points about them");
+    }
     // A start that recalls the table takes every point's cost back, the derived ones' too.
-    StepCosts recalled(classes, ExecutionLimits::stepRows(e.lanes), e.rising, kBetween);
+    StepCosts recalled(e.lanes, kFineClasses, ExecutionLimits::stepRows(e.lanes), e.rising, kBetween);
     recalled.recall(e.lanes, costs.text(e.lanes));
     require(recalled.measured(e.lanes) && recalled.text(e.lanes) == costs.text(e.lanes),
             label + "a recalled table lost its derived points");
@@ -473,8 +488,7 @@ void betweenPoints() {
     for (const bool rising : {false, true}) {
       const uint32_t most = ExecutionLimits::stepRows(lanes);
       const StepCosts coarse(lanes, kCoarseClasses, most, rising);
-      const std::vector<std::vector<uint32_t>> classes(lanes, {std::begin(kFineClasses), std::end(kFineClasses)});
-      const StepCosts fine(classes, most, rising, kBetween);
+      const StepCosts fine(lanes, kFineClasses, most, rising, kBetween);
       // The rows its steps' projections compute, where the two tiles' heights differ (stagedTileRows).
       const auto rows = [&](const StepCosts &costs, bool whole8) {
         uint64_t sum = 0;
@@ -1004,7 +1018,7 @@ constexpr uint32_t kStreamedClasses[] = {1, 2, 3, 4, 9, 16, 17, 25};
 // 1.6.2's cost line, as a streamed-expert target's cycles fit it: a lane
 // count's decayed sums of the rows its cycles' lanes verified and of their
 // times, the least-squares line through them with its slope shrunk toward
-// the seed's (kPriorCycles cycles spread a row a lane), recomputed here from
+// the seed's (kPriorSamples cycles spread a row a lane), recomputed here from
 // the samples alone; the seed's shape (1.6.2's table). Its floor is the
 // line's slope times the tokens per ms of the same cycles, their decayed
 // tokens over their decayed times, which follows the latest cycles (the
@@ -1264,10 +1278,11 @@ void invalidSteps() {
   rejects([&] { StepCosts costs(kLanes, kClasses, kLanes, false); }, "hold nothing past its lanes' anchors",
           "a table of the anchors alone was made");
   // The startup runway of a runtime's lanes holds each lane count's
-  // measurement from page 5 (ExecutionLimits::runwayPages): four lanes' 64
-  // pages hold four lanes of 14 points, a MoE target's most today, eight
-  // lanes' 128 eight lanes of 14 at 128 rows a step; a table of a class every
-  // row makes runs past eight lanes' and is refused.
+  // measurement from block 5 (ExecutionLimits::runwayPages, of single-page
+  // blocks here): four lanes' 64 blocks hold four lanes of 14 points, a MoE
+  // target's most today, eight lanes' 128 eight lanes of 14 at 128 rows a
+  // step; a table of a class every row makes runs past eight lanes' and is
+  // refused.
   static_assert(ExecutionLimits::runwayPages(32, 1, 1) == 64 && ExecutionLimits::runwayPages(32, 4, 1) == 64 &&
                 ExecutionLimits::runwayPages(32, 8, 1) == 128 && ExecutionLimits::runwayPages(128, 5, 1) == 128);
   std::vector<uint32_t> everyRow;

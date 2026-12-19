@@ -3,6 +3,7 @@
 #include "metal/abi/RelativeAttention.h"
 #include "metal/kernels/common/activation.h"
 #include "metal/kernels/common/attention_sequence.h"
+#include "metal/kernels/common/chunk_softmax.h"
 #include "metal/kernels/common/gguf_sgmatrix.h"
 #include "metal/kernels/common/int8_activations.h"
 #include "metal/kernels/common/matmul_lanes.h"
@@ -19,8 +20,9 @@
 // them, adds the distance biases, takes the softmax in registers, the lanes'
 // elements of the product as they lie, and leaves the weights in threadgroup
 // memory, from which every simdgroup then adds all the step's pages to its
-// dimensions of the running output: two barriers a step, where a loop that
-// cooperates on every page takes three a page.
+// dimensions of the running output: three barriers a step (four where it
+// raises a reference), where a loop that cooperates on every page takes three
+// a page.
 //
 // A page's biases are a product too: the rows' relative states by the bias
 // table's rows of the distances from the page's tokens to the rows, which
@@ -32,43 +34,48 @@
 //
 // A row's weights are 2^(score - reference), FP16. Its reference sets the
 // largest weight of the part's first step, its value scale counted in, at
-// 2^SplashRelativeHead; a later weight may pass that until
-// SplashRelativeMostWeight, within FP16's range, where the row alone takes a
+// 2^SplashChunkHead (chunk_softmax.h); a later weight may pass that until
+// SplashChunkMostWeight, within FP16's range, where the row alone takes a
 // reference from the step's largest and rescales what it holds. So a row's
 // bits follow its own scores, whatever rows share its part.
+//
+// A row's biases reach its scores through FP16 (kept), each off by at most
+// half an FP16 unit: a weight is off by a factor of at most e^(1/256) where
+// its bias lies between 8 and 16, and e^(1/128) between 16 and 32.
+// Inkling-2-Mini's biases stay within 16, its bias table's rows of norms at
+// most 2.0 and its states clipped to 8; a full layer's position scale grows
+// its states past 8K tokens, by 1.35 at 256K and 1.49 at the KV ceiling's 1M,
+// and its biases past 16 with them, to 24 at most.
 
-constant constexpr ushort SplashRelativeGroup = 3, SplashRelativeKvHeads = 8, SplashRelativeHeadDim = 128;
-constant constexpr ushort SplashRelativeQueryHeads = SplashRelativeGroup * SplashRelativeKvHeads;
+constant constexpr ushort SplashRelativeGroup = SPLASH_RELATIVE_ATTENTION_GROUP;
+constant constexpr ushort SplashRelativeKvHeads = SPLASH_RELATIVE_ATTENTION_KV_HEADS;
+constant constexpr ushort SplashRelativeHeadDim = SPLASH_RELATIVE_ATTENTION_HEAD_DIM;
+constant constexpr ushort SplashRelativeQueryHeads = SPLASH_RELATIVE_ATTENTION_QUERY_HEADS;
 // A part's simdgroups, 32 of a head's dimensions each.
 constant constexpr ushort SplashRelativeSimdgroups = SplashRelativeHeadDim / 32;
 // The distances a page's product takes, and those of the last of its tokens
 // short of the part's least position: a part's positions lie within 16 and a
 // page's tokens within 32.
 constant constexpr ushort SplashRelativeSpan = 48, SplashRelativeSlack = 15;
-constant constexpr float SplashLog2E = 1.44269504088896f;
-constant constexpr float SplashRelativeHead = 4.0f;
-// What the sum of a lane's eight weights of a page, each at the largest value
-// scale among those the row sees, may reach before the row's reference rises.
-constant constexpr float SplashRelativeMostWeight = 0x1p15f;
-// A value scale counts in its token's logarithm as at least this, so that a
-// token of zero values weighs its row's sum and not its reference.
-constant constexpr float SplashRelativeLeastValueScale = 0x1p-40f;
+static_assert(SPLASH_TARGET_VERIFY_ROWS - 1 <= SplashRelativeSlack, "a tree's depths lie within the slack");
+static_assert(SPLASH_RELATIVE_ATTENTION_PART_ROWS / SPLASH_RELATIVE_ATTENTION_GROUP + 1 <= SplashRelativeSlack,
+              "a chain part's positions lie within the slack");
+static_assert(SplashRelativeSpan == SplashKvPageTokens + SplashRelativeSlack + 1,
+              "a page's product takes its tokens' distances and the slack's");
+static_assert(SPLASH_RELATIVE_ATTENTION_TABLE_PAD >= SplashRelativeSpan,
+              "a page's product that starts past the table's top reads its zeros alone");
 
 #define RELATIVE_INLINE __attribute__((always_inline))
 
 // A projection row of relative attention, a row each of the command's packed
-// rows (ops::RelativeAttentionRows): every query head's queries, then their
-// output gates, their relative states and their sinks, each a block. The
-// projection writing them has whole tiles of GGUF_TILE_COLUMNS outputs
-// (ops::Linear), so its rows are Stride apart, the blocks' Width rounded up
-// to a tile; the columns past Width are padding, which nothing reads.
+// rows (ops::RelativeAttentionRows), its blocks where
+// metal/abi/RelativeAttention.h lays them out, its rows Stride apart.
 struct RelativeAttentionRow {
   static constexpr constant uint States = SPLASH_RELATIVE_ATTENTION_STATES;
-  static constexpr constant uint GateOffset = SplashRelativeQueryHeads * SplashRelativeHeadDim;
-  static constexpr constant uint StateOffset = 2 * GateOffset;
-  static constexpr constant uint SinkOffset = StateOffset + SplashRelativeQueryHeads * States;
-  static constexpr constant uint Width = SinkOffset + SplashRelativeQueryHeads;
-  static constexpr constant uint Stride = (Width + GGUF_TILE_COLUMNS - 1) / GGUF_TILE_COLUMNS * GGUF_TILE_COLUMNS;
+  static constexpr constant uint GateOffset = SPLASH_RELATIVE_ATTENTION_GATE_OFFSET;
+  static constexpr constant uint StateOffset = SPLASH_RELATIVE_ATTENTION_STATE_OFFSET;
+  static constexpr constant uint SinkOffset = SPLASH_RELATIVE_ATTENTION_SINK_OFFSET;
+  static constexpr constant uint Stride = SPLASH_RELATIVE_ATTENTION_PROJECTION_STRIDE;
 };
 
 // A form a part runs in: products of Rows fused rows, its own and what rows
@@ -116,7 +123,7 @@ struct RelativeAttentionPart {
 };
 // What a lane keeps of each of the rows it scores: the first key its window
 // sees, its position, and in a tree its path.
-struct RelativeAttentionPlace {
+struct RelativeAttentionRowPlace {
   uint first;
   uint position;
   uint ancestors;
@@ -166,6 +173,7 @@ RELATIVE_INLINE inline void relative_attention_pages(
   // of them those it scores, from its simdgroup's band's on.
   constexpr ushort HeldRows = M / 8, OwnRows = Scored / 8;
   static_assert(Scored * Bands == M && OwnRows * 8 == Scored, "the simdgroups share a step's rows out evenly");
+  static_assert(Bands * Pages == SplashRelativeSimdgroups, "the simdgroups share a step's pages out evenly");
   constexpr bool Quantized = SplashKvFormat<CacheElement>::TokenScales;
   static_assert(splash_kv_element_per_dimension<CacheElement>(), "a part reads one element a dimension");
   static_assert(Quantized || is_same_v<QueryElement, bfloat>, "INT8 queries take INT8 keys");
@@ -176,7 +184,7 @@ RELATIVE_INLINE inline void relative_attention_pages(
   const ushort x = at.x, y = at.y, band = sg % Bands, slot = sg / Bands;
   const auto scored_row = [&](ushort r) RELATIVE_INLINE { return ushort(y + 8 * (band * OwnRows + r)); };
   const uint least = part.least();
-  RelativeAttentionPlace place[OwnRows];
+  RelativeAttentionRowPlace place[OwnRows];
 #pragma unroll
   for (ushort r = 0; r < OwnRows; ++r) {
     const uint row = part.row(scored_row(r));
@@ -285,8 +293,14 @@ RELATIVE_INLINE inline void relative_attention_pages(
       auto keys = key_tokens(tensors.keys);
       qk.run(query_rows, keys, scores);
     }
-    // The step before's weights are read: this one's biases and weights may
-    // take their place. Nothing is before the first.
+    // The language needs no barrier here: the barrier after the step before's
+    // value product orders its reads of the weights before these writes. It
+    // stays for macOS 26.5's driver, which miscomputed a step whose products
+    // read threadgroup memory (the queries and states above) and whose lanes
+    // then wrote other threadgroup memory (`own`) with no barrier between:
+    // do not remove it without that driver's stress. The first
+    // step of a General part, after the staging's barrier, runs without it,
+    // as that stress found safe.
     if (!General || !opening) threadgroup_barrier(mem_flags::mem_threadgroup);
     // Run j of the lane's scores of its row r, biased, in powers of two.
     Few score[OwnRows * Runs];
@@ -322,6 +336,10 @@ RELATIVE_INLINE inline void relative_attention_pages(
                   const uint before = (1u << min(token - part.origin, 31u)) - 1u;
                   distance = int(place[r].position - part.origin) - int(popcount(place[r].ancestors & before));
                 }
+              // A plain step's page lies wholly before the part's least
+              // position (splash_attention_whole_pages) and its rows within
+              // the slack past it (the asserts by SplashRelativeSpan): its
+              // columns lie in [0, Span) unclamped.
               const int column = General ? clamp(top - distance, 0, int(Span) - 1) : top - distance;
               added[i] = float(own[(y + 8 * r) * Span + column]);
             }
@@ -359,13 +377,13 @@ RELATIVE_INLINE inline void relative_attention_pages(
           if (held)
 #pragma unroll
             for (ushort j = 0; j < Runs; ++j) {
-              const Few own_scale = log2(max(value_scales(j), Few(SplashRelativeLeastValueScale)));
+              const Few own_scale = log2(max(value_scales(j), Few(SplashChunkLeastValueScale)));
               const Few of = select(Few(-INFINITY), score[r * Runs + j] + own_scale, seen(r, j));
 #pragma unroll
               for (ushort i = 0; i < Run; ++i) largest = max(largest, of[i]);
             }
           largest = matmul_row_max(largest);
-          if (x == 0) scratch.reduced[slot * M + scored_row(r)] = largest - SplashRelativeHead;
+          if (x == 0) scratch.reduced[slot * M + scored_row(r)] = largest - SplashChunkHead;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 #pragma unroll
@@ -424,7 +442,7 @@ RELATIVE_INLINE inline void relative_attention_pages(
       if (!raise)
 #pragma unroll
         for (ushort r = 0; r < OwnRows; ++r)
-          if (added[r] * largest_scale[r] >= SplashRelativeMostWeight)
+          if (added[r] * largest_scale[r] >= SplashChunkMostWeight)
             atomic_fetch_or_explicit(&scratch.raised, 1u << scored_row(r), memory_order_relaxed);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -467,10 +485,11 @@ RELATIVE_INLINE inline void relative_attention_pages(
   finish(running, sums, reference);
 }
 
-// A sequence's rows of the projection, whose gates and sinks its output takes,
-// and of the out-projection's input, from its first packed row `packed`; and
-// with writes_table that input's Table16 and its sums.
-struct RelativeAttentionRows {
+// Where a part's finish writes: a sequence's rows of the out-projection's
+// input, from its first packed row `packed`, and with writes_table that
+// input's Table16 and its sums; and its rows of the projection, whose gates
+// and sinks its output takes.
+struct RelativeAttentionOutput {
   device const bfloat *projection;
   device bfloat *hidden;
   device bfloat *table;
@@ -490,7 +509,7 @@ template <ushort M, ushort Pages, class Lanes, class Running, class Scratch>
 RELATIVE_INLINE inline void relative_attention_finish(thread Running &running, thread const float *sums,
                                                       thread const float *references, RelativeAttentionPart part,
                                                       uint kv_head, RelativeAttentionSplits splits,
-                                                      RelativeAttentionRows rows, threadgroup Scratch &scratch,
+                                                      RelativeAttentionOutput output, threadgroup Scratch &scratch,
                                                       ushort lane, ushort sg) {
   using Row = RelativeAttentionRow;
   constexpr ushort D = SplashRelativeHeadDim, HeldRows = M / 8;
@@ -545,14 +564,15 @@ RELATIVE_INLINE inline void relative_attention_finish(thread Running &running, t
   // Each row's splits' references and sums, one after another, which all the
   // threads load at once, where a thread a row waited on each of its splits in
   // turn; then each split's weight in its reference's place, and the rows'
-  // denominators.
+  // denominators in their score scales'.
   threadgroup float *weights = reinterpret_cast<threadgroup float *>(scratch.weights),
-                    *split_sums = reinterpret_cast<threadgroup float *>(scratch.queries);
+                    *split_sums = reinterpret_cast<threadgroup float *>(scratch.queries),
+                    *denominators = scratch.scales;
   static_assert(sizeof(scratch.weights) >= M * SPLASH_RELATIVE_ATTENTION_SPLITS * sizeof(float) &&
                     sizeof(scratch.queries) >= M * SPLASH_RELATIVE_ATTENTION_SPLITS * sizeof(float),
                 "the rows' splits lie in memory the steps are done with");
   if (split) {
-    for (uint i = thread_index; i < part.active * splits.count; i += D) {
+    for (uint i = thread_index; i < part.active * splits.count; i += SplashRelativeSimdgroups * 32) {
       const float2 of = *reinterpret_cast<device const coherent(device) float2 *>(
           statistic(i % splits.count, i / splits.count));
       weights[i] = of.x;
@@ -566,7 +586,8 @@ RELATIVE_INLINE inline void relative_attention_finish(thread Running &running, t
   if (thread_index < part.active) {
     const uint fused = part.first + thread_index, row = fused / SplashRelativeGroup;
     const uint head = kv_head * SplashRelativeGroup + fused % SplashRelativeGroup;
-    const float sink = float(rows.projection[(rows.packed + row) * Row::Stride + Row::SinkOffset + head]) * SplashLog2E;
+    const float sink =
+        float(output.projection[(output.packed + row) * Row::Stride + Row::SinkOffset + head]) * SplashLog2E;
     threadgroup float *own = weights + thread_index * splits.count;
     float reference = sink;
     for (uint of = 0; of < splits.count; ++of) reference = max(reference, own[of]);
@@ -575,7 +596,7 @@ RELATIVE_INLINE inline void relative_attention_finish(thread Running &running, t
       own[of] = fast::exp2(own[of] - reference);
       denominator += own[of] * split_sums[thread_index * splits.count + of];
     }
-    scratch.scales[thread_index] = denominator + fast::exp2(sink - reference);
+    denominators[thread_index] = denominator + fast::exp2(sink - reference);
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
   Few numerators[HeldRows * Runs];
@@ -597,36 +618,36 @@ RELATIVE_INLINE inline void relative_attention_finish(thread Running &running, t
     const uint row = y + 8u * r;
     if (row >= part.active) continue;
     const uint fused = part.first + row;
-    const ulong packed = rows.packed + fused / SplashRelativeGroup;
+    const ulong packed = output.packed + fused / SplashRelativeGroup;
     const uint head = kv_head * SplashRelativeGroup + fused % SplashRelativeGroup;
-    const float denominator = scratch.scales[row];
+    const float denominator = denominators[row];
 #pragma unroll
     for (ushort j = 0; j < Runs; ++j) {
       const uint column = head * D + sg * 32 + x + Stride * j;
       const vec<bfloat, Run> gates = *reinterpret_cast<device const vec<bfloat, Run> *>(
-          rows.projection + packed * Row::Stride + Row::GateOffset + column);
+          output.projection + packed * Row::Stride + Row::GateOffset + column);
       const Few quotient = denominator > 0.0f ? numerators[r * Runs + j] / denominator : Few(0.0f);
       vec<bfloat, Run> value;
 #pragma unroll
       for (ushort i = 0; i < Run; ++i)
         value[i] = bfloat(float(bfloat(quotient[i])) * splash_sigmoid(float(gates[i])));
-      *reinterpret_cast<device vec<bfloat, Run> *>(rows.hidden + packed * Width + column) = value;
+      *reinterpret_cast<device vec<bfloat, Run> *>(output.hidden + packed * Width + column) = value;
     }
   }
-  if (rows.writes_table) {
+  if (output.writes_table) {
     // The rows this threadgroup wrote, read back past a device barrier, into
     // the out-projection's table, a simdgroup a row, a span of 64 of its
     // dimensions at a time, two a lane.
     threadgroup_barrier(mem_flags::mem_device);
     for (uint row = sg; row < part.active; row += SplashRelativeSimdgroups) {
       const uint fused = part.first + row;
-      const ulong packed = rows.packed + fused / SplashRelativeGroup;
+      const ulong packed = output.packed + fused / SplashRelativeGroup;
       const uint first = (kv_head * SplashRelativeGroup + fused % SplashRelativeGroup) * D;
-      device const bfloat *written = rows.hidden + packed * Width + first;
+      device const bfloat *written = output.hidden + packed * Width + first;
 #pragma unroll
       for (uint span = 0; span < D / 64; ++span)
-        gguf_sg::Table16::write(rows.table + packed / 8 * Width * 8,
-                                rows.sums + packed / 8 * gguf_sg::Table16::sums_per_tile(Width), Width,
+        gguf_sg::Table16::write(output.table + packed / 8 * Width * 8,
+                                output.sums + packed / 8 * gguf_sg::Table16::sums_per_tile(Width), Width,
                                 first / 64 + span, packed % 8, lane, written[64 * span + 2 * lane],
                                 written[64 * span + 2 * lane + 1]);
     }

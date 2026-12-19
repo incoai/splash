@@ -704,7 +704,7 @@ RuntimeResources::RuntimeResources(
       blockCache_(std::move(blockCache)), historyStream_(std::move(historyStream)),
       // The split serves from the start or once set up (finishAneFfn), until
       // the engine ends.
-      releasableMemory_({model_.images.get(), model_.expertStore()},
+      releasableMemory_(model_.images.get(), model_.expertStore(),
                         ReleasableMemory::Split{[this] { return aneFfn_ && aneFfn_->release(); },
                                                 [this] {
                                                   if (aneFfn_) aneFfn_->restore();

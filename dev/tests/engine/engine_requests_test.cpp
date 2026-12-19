@@ -3631,7 +3631,7 @@ void testInvalidConfigIsRefused() {
   refused([](EngineConfig &config) { config.spill.capable = true; },
           "a target that can spill needs its page and slot sizes");
   for (const double share : {-0.5, std::numeric_limits<double>::infinity(), std::numeric_limits<double>::quiet_NaN()})
-    refused([share](EngineConfig &config) { config.decodeShare = share; },
+    refused([share](EngineConfig &config) { config.scheduling.decodeShare = share; },
             "decode share must be nonnegative and finite");
 }
 

@@ -1080,7 +1080,8 @@ std::optional<Cache::WalkUnit> Cache::nextUnit(const Walk &walk, WalkCursor &cur
       // state in RAM in a page scan alone (the others take the state first):
       // at no loss those with a copy, and those a demotion writes where the
       // tier takes writes and the walk can wait for one (reclaimKvLeaf); lost
-      // the others where the tier takes none.
+      // the others where the tier takes none. writeAhead tests leaves by this
+      // class and nextStepUnit's kept, for what a walk takes once written.
       const bool demotes = takesCacheWrites() && walk.timing == ReclaimTiming::CanWait && !cursor.demotionsHeld;
       const KvCache::LeafWalk leaves{
           .inUse = inUse, .withStateInRam = scope.pagesOnly, .copiedOnly = pass == Pass::NoLoss && !demotes};
@@ -2202,7 +2203,6 @@ Cache::ReclaimReach Cache::reach(const Walk &walk, ReclaimClass upTo) const {
   // only then too.
   std::vector<uint64_t> unwaited;
   const uint64_t writing = states_.writingBlock();
-  const uint64_t staged = states.staged;
   if (canDiscard && writing && kv_.contains(writing)) {
     // Copied pages may leave above a disk-only writer. The first
     // uncopied ancestor would need dropDiskSubtree, which refuses it.
@@ -2237,8 +2237,9 @@ Cache::ReclaimReach Cache::reach(const Walk &walk, ReclaimClass upTo) const {
   // state's landing and the written/later extent maths are skipped.
   const auto price = [&](const ReleasedUnits &released, bool nowOnly) {
     ReclaimReach counted = taken;
-    const KvCache::PageReach pages = kv_.pageReach(mask, reused, unwaited, staged, released.now, released.written,
-                                                   takesCacheWrites(), released.staged, unitsKeptHere);
+    const KvCache::PageReach pages =
+        kv_.pageReach(mask, reused, unwaited, states.staged, released.now, released.written, takesCacheWrites(),
+                      released.staged, unitsKeptHere);
     // A page scan takes a state only where it sits on the leaf that goes next
     // (Cache::nextUnit): of those that free now, the RAM copies at a block that
     // frees now.
@@ -2392,7 +2393,7 @@ Cache::ReclaimReach Cache::reach(const Walk &walk, ReclaimClass upTo) const {
     return now.pages >= walk.pages + stepPages;
   };
   using Enough = std::function<bool(const ReleasedUnits &)>;
-  return price(releasedUnits(walk, upTo, staged, countsBounded_ ? Enough{covers} : Enough{}), false);
+  return price(releasedUnits(walk, upTo, states.staged, countsBounded_ ? Enough{covers} : Enough{}), false);
 }
 
 std::optional<engine::Victim> Cache::reclaimUnit(const Walk &walk, ReclaimPhase phase, const ReclaimReach &ordinary,
@@ -2729,6 +2730,9 @@ void Cache::writeAhead(const VictimQuery &query) {
   if (!tier_ || !takesCacheWrites())
     return;
   Walk walk = walkFor(query);
+  // The claim waits for no write, so its walk is immediate, and an immediate
+  // walk demotes no chain above a leaf (demoteChainsAbove): this one starts
+  // the writes the claim lacks, and keeps what the claim's walk keeps.
   walk.timing = ReclaimTiming::CanWait;
   const auto landing = [&] {
     const std::array<uint32_t, kv::kPageForms> pages = demotedPages();
@@ -2738,7 +2742,9 @@ void Cache::writeAhead(const VictimQuery &query) {
     return bytes;
   };
   const auto enough = [&] { return landing() >= query.lackingBytes; };
-  // The leaves a state not in RAM restores through, by recency.
+  // The leaves a state not in RAM restores through, by recency, uncopied and
+  // not kept: what the claim's walk takes once they are written, as long as
+  // this test stays its leaf pass's (nextUnit's class, nextStepUnit's kept).
   const KvCache::LeafWalk leaves{};
   for (std::optional<CacheEvictionCandidate> leaf = kv_.leafCandidate(leaves, 0); leaf && !enough();) {
     const uint64_t block = leaf->id;
@@ -4249,8 +4255,9 @@ bool Cache::freeDiskSpace(bool inUse, bool active, bool ahead, Worth worth) {
   // until one finds room again: the conversations in memory keep older
   // points a restart takes back, or none.
   if (!next && ahead && !std::exchange(quotaFullAhead_, true))
-    logLine("Persistent cache: the SSD cache is full, and no conversation it alone holds has been unused for six "
-            "hours; new restore points of the conversations in memory are not written until it has room, and a crash "
+    logLine("Persistent cache: the SSD cache is full, and no conversation it alone holds has been unused for ",
+            RecencyTimeline::kIdleMilliseconds / 3'600'000.0,
+            " hours; new restore points of the conversations in memory are not written until it has room, and a crash "
             "loses what lies past each one's last point on the SSD (a larger --max-cache-disk gives room).");
   if (!next)
     return false;

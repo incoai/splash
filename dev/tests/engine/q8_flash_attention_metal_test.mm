@@ -17,6 +17,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <iostream>
 #include <limits>
 #include <memory>
@@ -157,16 +158,6 @@ makePipeline(id<MTLDevice> device, id<MTLLibrary> library,
   if (!result)
     throw std::runtime_error(error.localizedDescription.UTF8String);
   return result;
-}
-
-// Shader validation (MTL_SHADER_VALIDATION=1, how make test-engine runs this
-// test) instruments every pipeline's threadgroup memory (2x-12 bytes for
-// these tiles), so the printed lengths are the kernels' own only when it is
-// off. The checks below compare pipelines with each other, which holds
-// either way; an absolute bound would only ever be checked uninstrumented.
-bool shaderValidationEnabled() {
-  const char *value = std::getenv("MTL_SHADER_VALIDATION");
-  return value && std::strcmp(value, "0") != 0;
 }
 
 void finish(id<MTLCommandBuffer> command) {
@@ -559,8 +550,12 @@ Pipelines makePipelines(id<MTLDevice> device, id<MTLLibrary> library,
   result.splitName = shape.split();
   result.split = makePipeline(device, library, result.splitName);
   result.reduce = makePipeline(device, library, shape.reduce());
+  // Shader validation (how make test-engine runs this test) instruments every
+  // pipeline's threadgroup memory (2x-12 bytes for these tiles), so the
+  // printed lengths are the kernels' own only when it is off. The checks
+  // compare pipelines with each other, which holds either way.
   std::cout << "pipeline=" << result.splitName << " threadgroup_bytes=" << result.split.staticThreadgroupMemoryLength
-            << (shaderValidationEnabled() ? " (instrumented by shader validation)" : "")
+            << (splash::test::shaderValidation() ? " (instrumented by shader validation)" : "")
             << '\n';
   return result;
 }
@@ -568,7 +563,8 @@ Pipelines makePipelines(id<MTLDevice> device, id<MTLLibrary> library,
 // The split, reduce and every scratch buffer of one production-sized
 // dispatch: partials and statistics are the workspace production allocates
 // for its lanes, which holds [lane's tile][KV head][part][split] at every
-// split count.
+// split count. A byte of them or of the output that no kernel wrote holds
+// 0xa5, as each held before the dispatch.
 struct Dispatch {
   std::vector<uint8_t> output;
   std::vector<uint8_t> partials;
@@ -594,11 +590,14 @@ struct DispatchLane {
 // no lane's row holds 0xFF, whose ancestors read as a chain's. The reduce
 // writes the lanes' rows as the out-projection's input rows, gated by gates
 // of +inf (identityGates). Through QSA masks each lane is the case's rows, of
-// one tile, with a copy of its list and row masks.
+// one tile, with a copy of its list and row masks. `invalidate` changes the
+// parameters and the list of splits (a dense dispatch's) that the kernels
+// take into ones no plan gives.
+using Invalidate = std::function<void(SplashAttentionParams &, SplashAttentionSplits &)>;
 Dispatch dispatch(id<MTLDevice> device, id<MTLCommandQueue> queue,
                   id<MTLComputePipelineState> split,
                   id<MTLComputePipelineState> reduce, const Case &data,
-                  std::span<const DispatchLane> lanes) {
+                  std::span<const DispatchLane> lanes, const Invalidate &invalidate = {}) {
   const Shape shape = data.shape;
   const auto width = uint32_t(lanes.size());
   const uint32_t splits = data.params.split_count, bound = data.params.row_bound;
@@ -622,6 +621,8 @@ Dispatch dispatch(id<MTLDevice> device, id<MTLCommandQueue> queue,
       width * laneTiles * kAttentionMaximumSplits, shape.queryHeads(), shape.layout());
   id<MTLBuffer> partials = makeBuffer(device, workspace.partialsBytes);
   id<MTLBuffer> statistics = makeBuffer(device, workspace.statisticsBytes);
+  for (id<MTLBuffer> buffer : {output, partials, statistics})
+    std::memset(buffer.contents, 0xa5, buffer.length);
   for (uint32_t lane = 0; lane < width; ++lane) {
     std::memcpy(static_cast<uint8_t *>(queries.contents) + lane * laneBytes,
                 data.queries.contents, laneBytes);
@@ -664,8 +665,9 @@ Dispatch dispatch(id<MTLDevice> device, id<MTLCommandQueue> queue,
     sequence.block_list = blocks.stride ? kQsaJunkLists + lane * SPLASH_SPARSE_PARTS : 0;
   }
   // A dense dispatch's splits bind after its parameters.
-  const SplashAttentionSplits listed =
+  SplashAttentionSplits listed =
       shape.sparse() ? SplashAttentionSplits{} : splash::ops::listSplits(params, shape.kvHeads, shape.parts());
+  if (invalidate) invalidate(params, listed);
   id<MTLCommandBuffer> command = [queue commandBuffer];
   id<MTLComputeCommandEncoder> encoder = [command computeCommandEncoder];
   [encoder setComputePipelineState:split];
@@ -723,9 +725,35 @@ Dispatch dispatch(id<MTLDevice> device, id<MTLCommandQueue> queue,
 
 // A dispatch of `width` lanes, each the case's rows and tree.
 Dispatch dispatch(id<MTLDevice> device, id<MTLCommandQueue> queue, id<MTLComputePipelineState> split,
-                  id<MTLComputePipelineState> reduce, const Case &data, uint32_t width) {
+                  id<MTLComputePipelineState> reduce, const Case &data, uint32_t width,
+                  const Invalidate &invalidate = {}) {
   const std::vector<DispatchLane> lanes(width, DispatchLane{data.params.row_bound, data.tree});
-  return dispatch(device, queue, split, reduce, data, lanes);
+  return dispatch(device, queue, split, reduce, data, lanes, invalidate);
+}
+
+// A tile's split and reduce write nothing, neither scratch nor output, for a
+// lane of no splits or of more than kAttentionMaximumSplits, the count a
+// dense tile reads from its dispatch's list (attention_step_splits writes it
+// on the device) and a sparse one from its sequence, nor for a layer of no
+// pages: the guards of every decode step's tiles, and of Apple9's prompt
+// chunks.
+void invalidParams(id<MTLDevice> device, id<MTLCommandQueue> queue, const Pipelines &pipelines, Shape shape) {
+  Case data = makeCase(device, shape, 33, kRows, 32);
+  fill(data);
+  const auto check = [&](const std::string &what, const Invalidate &invalidate) {
+    const Dispatch run = dispatch(device, queue, pipelines.split, pipelines.reduce, data, 2, invalidate);
+    for (const std::vector<uint8_t> *bytes : {&run.output, &run.partials, &run.statistics})
+      require(std::ranges::all_of(*bytes, [](uint8_t byte) { return byte == 0xa5; }),
+              pipelines.splitName + ": " + what + " wrote scratch or output");
+  };
+  for (const uint32_t splits : {0U, kAttentionMaximumSplits + 1})
+    check("a lane of " + std::to_string(splits) + " splits",
+          [&](SplashAttentionParams &params, SplashAttentionSplits &listed) {
+            for (uint32_t lane = 0; lane < params.sequences; ++lane)
+              (shape.sparse() ? params.sequence[lane].split_count : listed.split_count[lane]) = splits;
+          });
+  check("a layer of no pages",
+        [](SplashAttentionParams &params, SplashAttentionSplits &) { params.kv.extent_pages = 0; });
 }
 
 // The BF16 quality gate measures Q8 quantization fidelity on the synthetic
@@ -1221,6 +1249,7 @@ void run(const char *libraryPath) {
         checkReduce(device, queue, library, shape, splits, 1);
       }
     const Pipelines pipelines = makePipelines(device, library, shape);
+    invalidParams(device, queue, pipelines, shape);
     for (uint32_t width = 1; width <= 4; ++width)
       runCase(device, queue, pipelines, shape, 127, 8, width);
     runCase(device, queue, pipelines, shape, 0, 8, 4);

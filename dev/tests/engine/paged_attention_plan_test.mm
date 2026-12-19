@@ -89,10 +89,10 @@ static_assert(kLaneRows == kv::kAttentionTileRows);
 // sparse kernels).
 bool selectsBlocks(kv::Layout layout) { return layout.reads == kv::Reads::SelectedBlocks; }
 
-// The parts of a layout's tiles, each with places of its own in a dense
+// The parts of a dense layout's tiles, each with places of its own in a dense
 // dispatch's list of splits.
-uint32_t tileParts(uint32_t queryHeads, kv::Layout layout) {
-  return selectsBlocks(layout) ? 1 : SPLASH_ATTENTION_TILE_PARTS(queryHeads / layout.kvHeads);
+uint32_t denseTileParts(uint32_t queryHeads, kv::Layout layout) {
+  return SPLASH_ATTENTION_TILE_PARTS(queryHeads / layout.kvHeads);
 }
 
 // A sequence of `rows` rows after `history` tokens, staged in whole KV
@@ -349,7 +349,7 @@ void checkSplitRule(uint32_t queryHeads, kv::Layout layout) {
                   (sparse ? groups.x == layout.kvHeads * SPLASH_SPARSE_PARTS * splits && groups.y == tiles &&
                                 groups.z == 1
                           : groups.x == layout.kvHeads &&
-                                groups.y == tiles * tileParts(queryHeads, layout) * splits && groups.z == 1) &&
+                                groups.y == tiles * denseTileParts(queryHeads, layout) * splits && groups.z == 1) &&
                   reduceGroups.x == layout.kvHeads && reduceGroups.y == 8 * queryHeads / layout.kvHeads &&
                   reduceGroups.z == tiles,
               "a plan's split/reduce geometry disagrees");
@@ -483,7 +483,7 @@ void checkGrouping(uint32_t queryHeads, kv::Layout layout) {
   // sparse one's take their own, here on a device of unknown cores the most.
   const uint32_t stepSlots =
       sparse ? SPLASH_MAXIMUM_BATCH_WIDTH * kv::kAttentionMaximumSplits
-             : ops::PagedAttention::stepSlots(queryHeads, layout, SPLASH_MAXIMUM_BATCH_WIDTH, kCores);
+             : ops::PagedAttention::stepSlots(queryHeads, layout, SPLASH_MAXIMUM_BATCH_WIDTH, kApple10On32Cores);
   const ops::AttentionCalibration row = sparse ? kApple10Row : kApple10On32Cores;
   std::array<kv::ChunkedPrefillParams, SPLASH_MAXIMUM_BATCH_WIDTH> lanes{};
   for (uint32_t lane = 0; lane < lanes.size(); ++lane) lanes[lane] = sequenceOf(1'000'000 - lane, kLaneRows);
@@ -532,20 +532,18 @@ void checkGrouping(uint32_t queryHeads, kv::Layout layout) {
 // (checkListedSplits): the plan gives it each lane's pages and the splits it
 // takes alone, the most it takes, in one dispatch of at most stepSlots tile
 // splits, the tile's costs and the device's cores. One lane alone keeps its
-// own, as a sparse step's lanes do. The step scores the queries its lanes' own
-// splits would, INT8 or not.
+// own, as a sparse step's lanes do on a device of unknown cores, by whose row
+// these plan them. The step scores the queries its lanes' own splits would,
+// INT8 or not.
 void checkStepSplits(uint32_t queryHeads, kv::Layout layout) {
   const bool sparse = selectsBlocks(layout);
+  const auto rowOn = [&](uint32_t cores) { return test::onCores(kTileRow, sparse ? 0 : cores); };
   const auto plan = [&](std::span<const kv::ChunkedPrefillParams> lanes, ops::StepKind step, uint32_t cores = kCores,
                         uint32_t slots = SPLASH_MAXIMUM_BATCH_WIDTH * kv::kAttentionMaximumSplits) {
-    ops::AttentionCalibration row = attentionRow(8);
-    row.chunkPart.reset();
-    row.chunkListPart.reset();
-    if (!sparse) row.cores = cores;
-    return planOf(lanes, step, queryHeads, layout, kInt8, slots, row);
+    return planOf(lanes, step, queryHeads, layout, kInt8, slots, rowOn(cores));
   };
   const auto most = [&](uint32_t lanes, uint32_t cores) {
-    return ops::PagedAttention::stepSlots(queryHeads, layout, lanes, cores);
+    return ops::PagedAttention::stepSlots(queryHeads, layout, lanes, rowOn(cores));
   };
   for (const uint32_t rows : {1U, kLaneRows, kLaneRows + 1, uint32_t{SPLASH_TARGET_VERIFY_ROWS}})
     for (const uint32_t history : {0U, 2048U, 7161U, 65'536U, 1'000'000U}) {
@@ -564,7 +562,7 @@ void checkStepSplits(uint32_t queryHeads, kv::Layout layout) {
                   "a decode step's lanes plan other splits than alone");
           // A step's workspace (stepSlots) holds its lanes in one dispatch,
           // one lane of a long history beside lanes of none too; a sparse
-          // step's as far as kAttentionLanes.
+          // step's on a device of unknown cores as far as kAttentionLanes.
           std::vector<kv::ChunkedPrefillParams> steep(lanes, sequenceOf(0, rows));
           steep.back() = one[0];
           if (!sparse || lanes <= ops::kAttentionLanes)
@@ -580,10 +578,10 @@ void checkStepSplits(uint32_t queryHeads, kv::Layout layout) {
           require(step.dispatches().size() == 1 && dispatch.sequences == lanes && dispatch.tiles == lanes * tiles &&
                       dispatch.slots == std::min(lanes * tiles * alone, most(lanes, cores)) &&
                       listed.slots == dispatch.slots && groups.x == layout.kvHeads &&
-                      groups.y == dispatch.slots * tileParts(queryHeads, layout) && groups.z == 1,
+                      groups.y == dispatch.slots * denseTileParts(queryHeads, layout) && groups.z == 1,
                   "a decode step's lanes do not share one dispatch of a step's splits");
           require(listed.lanes == lanes && listed.lane_cap == rows && listed.kv_heads == layout.kvHeads &&
-                      listed.parts == tileParts(queryHeads, layout) && listed.tile.cores == cores &&
+                      listed.parts == denseTileParts(queryHeads, layout) && listed.tile.cores == cores &&
                       listed.tile.resident == 3 * cores,
                   "the device picks a step's splits for another tile, or another device's cores");
           for (uint32_t lane = 0; lane < lanes; ++lane)
@@ -592,12 +590,27 @@ void checkStepSplits(uint32_t queryHeads, kv::Layout layout) {
         }
     }
   for (const uint32_t lanes : {0U, SPLASH_MAXIMUM_BATCH_WIDTH + 1})
-    rejects([&] { (void)ops::PagedAttention::stepSlots(queryHeads, layout, lanes, kCores); },
+    rejects([&] { (void)ops::PagedAttention::stepSlots(queryHeads, layout, lanes, kApple10On32Cores); },
             "invalid attention sequences", "a workspace of no lanes or more than a batch was sized");
-  if (sparse) return;
+  if (sparse) {
+    // A sparse step's most splits on a device of known cores: those that fill
+    // four threadgroups a core, two of them a split of a tile's parts for each
+    // of the two KV heads, or one a tile of every lane's two where those are
+    // more, and no lane's more than a tile takes; on one of unknown cores,
+    // eight lanes' most.
+    const auto on = [&](uint32_t lanes, uint32_t cores) {
+      return ops::PagedAttention::stepSlots(queryHeads, layout, lanes, test::onCores(kTileRow, cores));
+    };
+    require(layout.kvHeads == 2 && on(1, 1) == 2 && on(1, 10) == 10 && on(5, 10) == 10 && on(6, 10) == 12 &&
+                on(64, 10) == 128 && on(4, kCores) == 32 && on(16, kCores) == 32 && on(17, kCores) == 34 &&
+                on(64, kCores) == 128 && on(4, 40) == 40 && on(1, 80) == 80 && on(64, 80) == 128 &&
+                on(1, 256) == 128 && on(2, 256) == 256 && on(1, 0) == 128 && on(8, 0) == 1024 && on(64, 0) == 1024,
+            "a sparse decode step's most splits are another count");
+    return;
+  }
   // A step's most splits: one lane's, and one for every other, or eight
   // threadgroups a core where those are more, within a dispatch's.
-  const uint32_t groups = layout.kvHeads * tileParts(queryHeads, layout);
+  const uint32_t groups = layout.kvHeads * denseTileParts(queryHeads, layout);
   require(most(1, 10) == 128 && most(1, 80) == 128 && most(2, 10) == 129 && most(64, 10) == 191 &&
               most(64, kCores) == 191 && most(4, 40) == (groups == 2 ? 163 : 131) &&
               most(64, 80) == (groups == 2 ? 256 : 223) && most(2, 80) == (groups == 2 ? 256 : 161),
@@ -1366,7 +1379,7 @@ std::vector<uint16_t> run(metal::MetalBackend &backend, Case &data, const Run &h
         SplashAttentionSplits splits;
         require(dispatch.bytes[1].sizeBytes == sizeof(splits), "a dense dispatch binds no list of splits");
         std::memcpy(&splits, dispatch.bytes[1].data, sizeof(splits));
-        const uint32_t parts = tileParts(data.queryHeads, data.layout);
+        const uint32_t parts = denseTileParts(data.queryHeads, data.layout);
         uint32_t places = 0;
         for (uint32_t split = 0; split < run.splits; ++split)
           for (uint32_t part = 0; part < run.tiles * parts; ++part) {
@@ -2970,6 +2983,107 @@ void checkPathCommit(metal::MetalBackend &backend, kv::Layout layout) {
   std::cout << what << ": PASS\n";
 }
 
+// A decode step's lanes after `histories`, at a cap of `cap` rows, holding
+// `rows` rows each, packed in turn as its selector lays them out, with the
+// parameters of their splits that the plan of `geometry` on `gpu` gives.
+struct DecodeStep final {
+  SplashAttentionStepParams params;
+  std::vector<SplashLaneRows> layout;
+};
+DecodeStep decodeStep(const Geometry &geometry, const ops::AttentionCalibration &gpu, uint32_t cap,
+                      std::span<const uint32_t> histories, std::span<const uint32_t> rows) {
+  std::vector<kv::ChunkedPrefillParams> lanes;
+  for (const uint32_t history : histories) lanes.push_back(sequenceOf(history, cap));
+  const auto plan = planOf(lanes, ops::StepKind::Decode, geometry.queryHeads, geometry.layout(kv::Format::Int8), kInt8,
+                           SPLASH_MAXIMUM_BATCH_WIDTH * kv::kAttentionMaximumSplits, gpu);
+  DecodeStep step{*plan.stepSplits(), {}};
+  step.params.rows = std::accumulate(rows.begin(), rows.end(), 0U);
+  for (uint32_t first = 0; const uint32_t held : rows) {
+    step.layout.push_back({first, held});
+    first += held;
+  }
+  return step;
+}
+
+// Two lanes of a tile each after 8 pages, over 4 cores keeping 4 threadgroups,
+// whose pick checkStepLaw works out by hand.
+const DecodeStep kStepByHand{.params = {.tile = {.cores = 4, .resident = 4, .split_ns = 10, .page_ns = 100,
+                                                 .core_page_ns = 7, .queue_pages = 0},
+                                        .lanes = 2, .lane_cap = 8, .rows = 16, .slots = 16, .kv_heads = 1,
+                                        .parts = 1, .pages = {8, 8}, .most_splits = {8, 8}},
+                             .layout = {{0, 8}, {8, 8}}};
+
+// The law of a decode step's splits (AttentionSplitsReference.hpp, whose lists
+// the device's match, checkListedSplits) against times and a pick worked out
+// by hand, and the bounds of its picks over the plans of 10 to 80 cores, on
+// Apple10's tile, whose waves past the resident threadgroups queue, and on
+// Apple9's, whose do not, of two to 64 lanes of a tile after no history to
+// 200,000 tokens: a lane takes no more splits than its own most nor the step
+// more slots than it holds, a lane of one page one split, more lanes never
+// take less time and twice the cores never more. A lane's splits need not
+// fall as lanes are added: 16 lanes of 16 heads over 32 cores of Apple10 after
+// 16,384 tokens take 3, one wave of the 96 threadgroups resident, and 17 take
+// 8, where 3 would leave 6 threadgroups a wave of their own.
+void checkStepLaw() {
+  // 6 threadgroups of 2 pages over 4 cores keeping 4: a wave of 4 and one of
+  // 2, each a split's time and its pages'.
+  SplashAttentionTileCosts tile = kStepByHand.params.tile;
+  require(test::stepNanoseconds(tile, 6, 2) == 2 * (10 + 2 * 100) && test::stepNanoseconds(tile, 4, 2) == 10 + 2 * 100,
+          "the law's waves take another time");
+  // Over 2 cores, a wave's busiest core holds 2 threadgroups: each page 7 more.
+  SplashAttentionTileCosts halved = tile;
+  halved.cores = 2;
+  require(test::stepNanoseconds(halved, 4, 2) == 10 + 2 * (100 + 7), "the law's busiest core takes another time");
+  // A queue from 2 pages: past the resident threadgroups 2 / (2 + 2) of the
+  // time is a queue's, a split's time, the 6 threadgroups' pages over the 4
+  // resident at a full wave's 200 and three quarters of the last one's.
+  tile.queue_pages = 2;
+  require(test::stepNanoseconds(tile, 6, 2) == (420 * 2 + (10 + 6 * 200 / 4 + 200 * 3 / 4) * 2) / 4 &&
+              test::stepNanoseconds(tile, 4, 2) == 10 + 2 * 100,
+          "the law's queue takes another time");
+  // Two lanes of 8 pages: 2 splits a lane of 4 pages, one full wave, take
+  // 410 ns, where 1 takes 810, 3 of 3 pages 620 in two waves, 4 of 2 pages
+  // 420 in two full waves, and 8 of 1 page 440 in four.
+  const test::ListedSplits byHand = test::listedSplits(kStepByHand.params, kStepByHand.layout);
+  require(byHand.nanoseconds == 410 && byHand.splits == std::vector<uint32_t>{2, 2},
+          "two lanes of 8 pages take " + std::to_string(byHand.splits[0]) + " splits in " +
+              std::to_string(byHand.nanoseconds) + " ns, not 2 in 410");
+  constexpr std::array kCoresChecked{10U, 16U, 20U, 32U, 40U, 64U, 80U};
+  for (const Geometry geometry : kGeometries) {
+    if (selectsBlocks(geometry.layout(kv::Format::Int8))) continue;
+    for (const ops::AttentionCalibration &row : {kApple10Row, ops::kApple9Attention})
+      for (const uint32_t history : {0U, 2048U, 16'384U, 200'000U}) {
+        // Each core count's picks' times by lanes, from two on.
+        std::map<uint32_t, std::vector<uint64_t>> times;
+        for (const uint32_t cores : kCoresChecked)
+          for (uint32_t lanes = 2; lanes <= SPLASH_MAXIMUM_BATCH_WIDTH; ++lanes) {
+            const std::vector<uint32_t> histories(lanes, history), rows(lanes, kLaneRows);
+            const DecodeStep step = decodeStep(geometry, test::onCores(row, cores), kLaneRows, histories, rows);
+            const test::ListedSplits picked = test::listedSplits(step.params, step.layout);
+            const std::string what = std::to_string(geometry.queryHeads) + " heads, " + std::to_string(cores) +
+                                     " cores, " + std::to_string(lanes) + " lanes after " + std::to_string(history);
+            for (uint32_t lane = 0; lane < lanes; ++lane)
+              require(picked.splits[lane] <= step.params.most_splits[lane] && (history || picked.splits[lane] == 1),
+                      what + ": lane " + std::to_string(lane) + " takes " + std::to_string(picked.splits[lane]) +
+                          " splits, past its own most or past one of a page");
+            require(picked.slots <= std::min<uint32_t>(step.params.slots, SPLASH_ATTENTION_DISPATCH_SPLITS),
+                    what + ": the step takes more slots than it holds");
+            times[cores].push_back(picked.nanoseconds);
+          }
+        const std::string what = std::to_string(geometry.queryHeads) + " heads after " + std::to_string(history);
+        for (const uint32_t cores : kCoresChecked) {
+          require(std::ranges::is_sorted(times[cores]),
+                  what + ", " + std::to_string(cores) + " cores: more lanes took less time");
+          if (times.contains(2 * cores))
+            for (size_t at = 0; at < times[cores].size(); ++at)
+              require(times[2 * cores][at] <= times[cores][at],
+                      what + ", " + std::to_string(at + 2) + " lanes: " + std::to_string(2 * cores) +
+                          " cores took longer than " + std::to_string(cores));
+        }
+      }
+  }
+}
+
 // The splits the device lists of a decode step's dense lanes (kernels/shared/
 // attention_splits.metal) against the host's (listedSplits,
 // AttentionSplitsReference.hpp): of the plans of every geometry, over every
@@ -2984,27 +3098,16 @@ void checkListedSplits(metal::MetalBackend &backend) {
     std::vector<SplashLaneRows> layout;
     std::string what;
   };
-  std::vector<Step> steps;
-  const auto packed = [](std::span<const uint32_t> rows) {
-    std::vector<SplashLaneRows> layout;
-    for (uint32_t first = 0; const uint32_t held : rows) {
-      layout.push_back({first, held});
-      first += held;
-    }
-    return layout;
-  };
+  // The step worked out by hand, which the device lists as the host does.
+  std::vector<Step> steps{{kStepByHand.params, kStepByHand.layout, "two lanes of 8 pages worked out by hand"}};
   const auto planned = [&](const Geometry &geometry, const ops::AttentionCalibration &gpu, uint32_t cap,
                            std::span<const uint32_t> histories, std::span<const uint32_t> rows) {
-    std::vector<kv::ChunkedPrefillParams> lanes;
-    for (const uint32_t history : histories) lanes.push_back(sequenceOf(history, cap));
-    const auto plan = planOf(lanes, ops::StepKind::Decode, geometry.queryHeads, geometry.layout(kv::Format::Int8), kInt8,
-                             SPLASH_MAXIMUM_BATCH_WIDTH * kv::kAttentionMaximumSplits, gpu);
-    SplashAttentionStepParams params = *plan.stepSplits();
-    params.rows = std::accumulate(rows.begin(), rows.end(), 0U);
-    return Step{params, packed(rows), std::to_string(geometry.queryHeads) + " heads over " +
-                                          std::to_string(geometry.kvHeads) + ", " + std::to_string(gpu.cores) +
-                                          " cores, " + std::to_string(rows.size()) + " lanes of " +
-                                          std::to_string(cap) + " rows at most after " + std::to_string(histories[0])};
+    const DecodeStep step = decodeStep(geometry, gpu, cap, histories, rows);
+    return Step{step.params, step.layout, std::to_string(geometry.queryHeads) + " heads over " +
+                                              std::to_string(geometry.kvHeads) + ", " + std::to_string(gpu.cores) +
+                                              " cores, " + std::to_string(rows.size()) + " lanes of " +
+                                              std::to_string(cap) + " rows at most after " +
+                                              std::to_string(histories[0])};
   };
   std::mt19937 random(11);
   for (const Geometry geometry : kGeometries) {
@@ -3494,6 +3597,7 @@ int main(int argc, char **argv) {
         checkInt8Queries(geometry.queryHeads, geometry.layout(format));
         checkStepSplits(geometry.queryHeads, geometry.layout(format));
       }
+    checkStepLaw();
     if (argc == 1) {
       std::cout << "paged attention plans: CPU PASS\n";
       return 0;

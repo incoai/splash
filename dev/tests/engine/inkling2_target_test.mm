@@ -50,12 +50,13 @@
 // inkling2_target_fixture.py); --write-fixture writes the GGUF and the
 // prompt's ids (prompt.u32) the reference reads, to DIR.
 
+#include "Bfloat16.hpp"
 #include "Inkling2Fixtures.hpp"
 #include "TestCheckpoint.hpp"
+#include "TestChecks.hpp"
 #include "engine/MemoryGovernor.hpp"
 #include "engine/Types.hpp"
 #include "metal/MetalBackend.hpp"
-#include "model/Bfloat16.hpp"
 #include "model/Inkling2LoopSteps.hpp"
 #include "model/ModelFactory.hpp"
 #include "model/ModelSizing.hpp"
@@ -538,7 +539,7 @@ public:
     Run result;
     const std::span<const uint16_t> captured = model::RuntimeInstrumentation::lastCapturedRows(executor, 0);
     result.captured.resize(captured.size());
-    std::ranges::transform(captured, result.captured.begin(), model::widenBfloat16);
+    std::ranges::transform(captured, result.captured.begin(), widenBfloat16);
     const std::span<const float> logits = model::RuntimeInstrumentation::lastLogits(executor, 0);
     result.logits.assign(logits.begin(), logits.end());
     executor.end(request.id);
@@ -881,7 +882,7 @@ int runCycleRows(Loaded &loaded) {
   const model::Inkling2LoopLayout &layout = loaded.fixture.layout;
   constexpr uint32_t kCycles = 6;
   const std::filesystem::path root = loaded.root.string() + "-cycle-rows";
-  writePassThroughRoot(loaded.fixture, root, std::vector<uint16_t>(layout.hiddenSize, *model::exactBfloat16(1.0F)));
+  writePassThroughRoot(loaded.fixture, root, std::vector<uint16_t>(layout.hiddenSize, *exactBfloat16(1.0F)));
   model::LoadedModel model = model::loadModel(loaded.backend, root, loaded.fixture.descriptor(captureIds(1)));
   Harness harness(loaded.backend, model);
   const std::span<const uint32_t> ids = std::span(loaded.ids).first(100);
@@ -1285,7 +1286,7 @@ int main(int argc, char **argv) {
       }
       // Shader validation compiles the kernels apart, which can move a value
       // by its last bit (qwen4_kernels_test.mm).
-      if (bitwise && std::getenv("MTL_SHADER_VALIDATION"))
+      if (bitwise && splash::test::shaderValidation())
         throw std::runtime_error("bitwise runs without shader validation");
       Loaded loaded(argv[1], argv[2]);
       const int failures = bitwise ? runBitwise(loaded) : runComparisons(loaded);

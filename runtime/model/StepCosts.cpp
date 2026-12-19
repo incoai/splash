@@ -61,34 +61,22 @@ Pool poolOf(std::span<const std::span<const float>> chances, uint32_t cap, std::
 
 namespace {
 
-// The same classes for each of `lanes` lane counts.
-std::vector<std::vector<uint32_t>> everyLane(uint32_t lanes, std::span<const uint32_t> classes) {
-  return std::vector<std::vector<uint32_t>>(lanes, {classes.begin(), classes.end()});
-}
-
-// Throws unless there are lanes and each lane count's classes start a step
-// of one row and rise.
-void requireClasses(std::span<const std::vector<uint32_t>> classes) {
-  if (classes.empty())
+// Throws unless there are lanes and the classes start a step of one row and
+// rise.
+void requireClasses(uint32_t lanes, std::span<const uint32_t> classes) {
+  if (!lanes || classes.empty() || classes.front() != 1 || !std::ranges::is_sorted(classes))
     throw std::invalid_argument("invalid step classes");
-  for (const std::vector<uint32_t> &each : classes)
-    if (each.empty() || each.front() != 1 || !std::ranges::is_sorted(each))
-      throw std::invalid_argument("invalid step classes");
 }
 
 } // namespace
 
-StepCosts::StepCosts(uint32_t lanes, std::span<const uint32_t> classes, uint32_t mostRows, bool rising)
-    : StepCosts(everyLane(lanes, classes), mostRows, rising) {}
-
-StepCosts::StepCosts(std::span<const std::vector<uint32_t>> classesOf, uint32_t mostRows, bool rising,
+StepCosts::StepCosts(uint32_t runtimeLanes, std::span<const uint32_t> classes, uint32_t mostRows, bool rising,
                      std::span<const uint32_t> between)
     : mostRows_(mostRows) {
-  requireClasses(classesOf);
+  requireClasses(runtimeLanes, classes);
   if (!mostRows || !std::ranges::is_sorted(between))
     throw std::invalid_argument("invalid step classes");
-  for (const uint32_t lanes : ExecutionLimits::measuredLanes(static_cast<uint32_t>(classesOf.size()))) {
-    const std::vector<uint32_t> &classes = classesOf[lanes - 1];
+  for (const uint32_t lanes : ExecutionLimits::measuredLanes(runtimeLanes)) {
     std::vector<Point> &points = tables_.emplace_back(Table{.lanes = lanes}).points;
     // The narrow cap's last step: a draft's block a lane, or the most rows
     // where they hold less, where the wide cap's point is measured too.
@@ -154,16 +142,22 @@ std::vector<ops::StepRows> StepCosts::steps(uint32_t lanes) const {
   return steps;
 }
 
-uint32_t StepCosts::lanePages(std::span<const ops::StepRows> steps) {
+std::vector<ops::StepRows> StepCosts::levelSteps(uint32_t lanes) const {
+  return std::vector(kReplays, steps(lanes).back());
+}
+
+uint32_t StepCosts::laneBlocks(std::span<const ops::StepRows> steps) {
   uint32_t rows = 1 + kWideCap;
   for (const ops::StepRows &step : steps) rows += step.laneCap;
   return (rows + SPLASH_TARGET_KV_BLOCK_TOKENS - 1) / SPLASH_TARGET_KV_BLOCK_TOKENS;
 }
 
-void StepCosts::requireRunway(uint32_t first, uint32_t runway) const {
-  for (const Table &each : tables_)
-    if (first + each.lanes * lanePages(steps(each.lanes)) > runway)
-      throw std::logic_error("a lane count's step costs take more pages than the startup runway");
+void StepCosts::requireRunway(uint32_t firstBlock, uint32_t runwayBlocks) const {
+  for (const Table &each : tables_) {
+    const uint32_t blocks = std::max(laneBlocks(steps(each.lanes)), laneBlocks(levelSteps(each.lanes)));
+    if (firstBlock + each.lanes * blocks > runwayBlocks)
+      throw std::logic_error("a lane count's step costs take more blocks than the startup runway");
+  }
 }
 
 namespace {
@@ -368,11 +362,12 @@ void StepCosts::observeContext(const ops::StepRows &step, std::span<const uint32
   double passes = 0.0;
   for (size_t lane = 0; lane < step.lanes; ++lane)
     passes += passesOf(std::max(laneRows[lane], 1U)) * double(contexts[lane]) / 1000.0;
-  // A stall counts at twice the cycle's predicted cost, as 1.6.2's line
-  // counted one: dropped, every cycle at a history whose passes the table
-  // lacks would read as a stall from a k of none, which would never learn.
+  // A stall counts at kMostOverPrice times the cycle's predicted cost, as
+  // 1.6.2's line counted one: dropped, every cycle at a history whose passes
+  // the table lacks would read as a stall from a k of none, which would never
+  // learn.
   const double table = price(*basis, step.rows, step.laneCap), predicted = table + perPass_ * passes;
-  const double wall = std::min(milliseconds, 2.0 * predicted);
+  const double wall = std::min(milliseconds, kMostOverPrice * predicted);
   if (const auto own = std::ranges::find(tables_, step.lanes, &Table::lanes); own != tables_.end()) {
     own->residual = kContextDecay * own->residual + (wall - predicted);
     own->cycles = kContextDecay * own->cycles + 1.0;
@@ -443,13 +438,10 @@ constexpr std::array<std::array<double, 4>, 4> kSeed{{
 
 } // namespace
 
-CostLine::CostLine(uint32_t lanes, std::span<const uint32_t> classes) : CostLine(everyLane(lanes, classes)) {}
-
-CostLine::CostLine(std::span<const std::vector<uint32_t>> classes)
-    : classes_(classes.begin(), classes.end()),
-      tables_{std::vector<Cost>(classes.size()), std::vector<Cost>(classes.size())},
-      cycles_{std::vector<uint64_t>(classes.size()), std::vector<uint64_t>(classes.size())} {
-  requireClasses(classes);
+CostLine::CostLine(uint32_t lanes, std::span<const uint32_t> classes)
+    : classes_(classes.begin(), classes.end()), tables_{std::vector<Cost>(lanes), std::vector<Cost>(lanes)},
+      cycles_{std::vector<uint64_t>(lanes), std::vector<uint64_t>(lanes)} {
+  requireClasses(lanes, classes);
 }
 
 double CostLine::seed(uint32_t lanes, uint32_t rows) {
@@ -471,32 +463,32 @@ double CostLine::seedSlope(uint32_t lanes) {
 }
 
 const CostLine::Cost &CostLine::table(uint32_t lanes, bool constrained) const {
-  if (!lanes || lanes > classes_.size())
+  if (!lanes || lanes > tables_[0].size())
     throw std::invalid_argument("invalid cost line lane count");
   return tables_[constrained ? 1 : 0][lanes - 1];
 }
 
 std::optional<std::pair<double, double>> CostLine::line(uint32_t lanes, bool constrained) const {
-  const Cost &cost = table(lanes, constrained);
-  if (cost.weight <= 0.0)
+  const auto &[weight, rows, rowsSquared, time, rowsTime, tokens] = table(lanes, constrained).sums();
+  if (weight <= 0.0)
     return std::nullopt;
-  const double meanRows = cost.rows / cost.weight, meanTime = cost.time / cost.weight;
-  const double spread = std::max(cost.rowsSquared / cost.weight - meanRows * meanRows, 0.0);
-  const double covariance = cost.rowsTime / cost.weight - meanRows * meanTime;
-  // The seed's slope at the cycles' level, worth kPriorCycles cycles whose
+  const double meanRows = rows / weight, meanTime = time / weight;
+  const double spread = std::max(rowsSquared / weight - meanRows * meanRows, 0.0);
+  const double covariance = rowsTime / weight - meanRows * meanTime;
+  // The seed's slope at the cycles' level, worth kPriorSamples cycles whose
   // rows spread by a row a lane.
   const double priorSlope =
       seedSlope(lanes) * meanTime / seed(lanes, static_cast<uint32_t>(std::lround(meanRows)));
   const double priorSpread = double(lanes) * lanes;
   const double slope = std::max(
-      (cost.weight * covariance + kPriorCycles * priorSpread * priorSlope) /
-          (cost.weight * spread + kPriorCycles * priorSpread),
+      (weight * covariance + Cost::kPriorSamples * priorSpread * priorSlope) /
+          (weight * spread + Cost::kPriorSamples * priorSpread),
       0.0);
   return std::pair{meanTime - slope * meanRows, slope};
 }
 
 double CostLine::floor(uint32_t lanes, bool constrained) const {
-  const Cost &cost = table(lanes, constrained);
+  const auto &[weight, rows, rowsSquared, time, rowsTime, tokens] = table(lanes, constrained).sums();
   if (cycles_[constrained ? 1 : 0][lanes - 1] % kExploreCycles == kExploreCycles - 1)
     return 0.0;
   // Before a sample, the seed's slope at the rate of the one cycle whose
@@ -510,7 +502,7 @@ double CostLine::floor(uint32_t lanes, bool constrained) const {
   // many rows) would put the floor over the cycles' tokens a row, and over 1
   // where they retained every row, which leaves out a forced chain's rows,
   // estimated 1, that the target is certain to accept.
-  return std::min(fit->second, cost.time / cost.rows) * cost.tokens / cost.time;
+  return std::min(fit->second, time / rows) * tokens / time;
 }
 
 StepCosts::Choice CostLine::choose(std::span<const std::span<const float>> chances, std::span<const uint32_t> holds,
@@ -532,7 +524,7 @@ StepCosts::Choice CostLine::choose(std::span<const std::span<const float>> chanc
     passed += std::min({1 + static_cast<uint32_t>(above), holds[lane], kBlockRows});
   }
   passed = std::max(passed, kBlockRows);
-  if (const auto next = std::ranges::upper_bound(classes_[lanes - 1], passed); next != classes_[lanes - 1].end())
+  if (const auto next = std::ranges::upper_bound(classes_, passed); next != classes_.end())
     choice.step.rows = std::min(choice.step.rows, *next - 1);
   return choice;
 }
@@ -545,20 +537,13 @@ void CostLine::observe(uint32_t lanes, bool constrained, uint32_t rows, uint32_t
   const size_t policy = constrained ? 1 : 0;
   ++cycles_[policy][lanes - 1];
   Cost &cost = tables_[policy][lanes - 1];
-  // A cycle counts at most twice the larger of its line's price and the
-  // mean: the mean keeps the bound up where a stall tilted the line to next
-  // to nothing, since a bound at the line alone would hold it there, and a
-  // cycle the bound cuts still counts, so that costs that step up and stay
-  // up move the line.
   double counted = milliseconds;
-  if (const auto fit = line(lanes, constrained))
-    counted = std::min(counted, 2.0 * std::max(fit->first + fit->second * rows, cost.time / cost.weight));
-  cost.weight = kDecay * cost.weight + 1.0;
-  cost.rows = kDecay * cost.rows + rows;
-  cost.rowsSquared = kDecay * cost.rowsSquared + double(rows) * rows;
-  cost.time = kDecay * cost.time + counted;
-  cost.rowsTime = kDecay * cost.rowsTime + rows * counted;
-  cost.tokens = kDecay * cost.tokens + tokens;
+  if (const auto fit = line(lanes, constrained)) {
+    const auto &[weight, rowSum, rowsSquared, time, rowsTime, tokenSum] = cost.sums();
+    counted = Cost::counted(counted, fit->first + fit->second * rows, time / weight);
+  }
+  const double r = rows;
+  cost.add({1.0, r, r * r, counted, r * counted, double(tokens)});
 }
 
 } // namespace splash::model

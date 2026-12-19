@@ -131,8 +131,10 @@ struct QwenTargetGeometry final : QwenTargetDimensions {
   // (ModelMemoryPlan::holdShardedSelection), and a runtime that cannot reach
   // it reserves none and selects in one pass.
   bool shardedSelection = true;
-  // The most rows of its decode steps (ExecutionLimits::stepRows).
+  // The most rows of its decode steps (ExecutionLimits::stepRows), and the
+  // rows every tensor their plans store rows in holds (model::stepStorageRows).
   [[nodiscard]] constexpr uint32_t stepRows() const noexcept { return ExecutionLimits::stepRows(lanes); }
+  [[nodiscard]] constexpr uint32_t stepStorageRows() const noexcept { return model::stepStorageRows(stepRows()); }
   // The format of the sparse MoE blocks' routers, which their plans follow
   // (ops::moeRouterFormat).
   uint32_t moeRouterFormat = ops::QuantizedSegment::kFloat32;
@@ -182,6 +184,8 @@ struct QwenTargetGeometry final : QwenTargetDimensions {
   [[nodiscard]] constexpr uint32_t gdnKeyWidth() const noexcept {
     return gdnKeyHeads * gdnHeadDimension;
   }
+  // A GDN row's keys and its queries (ops::GdnPrefillBuffers::keyRows).
+  [[nodiscard]] constexpr uint32_t gdnKeyRowsWidth() const noexcept { return 2 * gdnKeyWidth(); }
   [[nodiscard]] constexpr uint32_t capturedHiddenSize() const noexcept {
     return hiddenSize * captureLayerCount;
   }
@@ -322,7 +326,7 @@ struct QwenTargetPrefillBuffers final {
   metal::MetalBuffer normalized;
   metal::MetalBuffer captured;
   metal::MetalBuffer gdnPacked;
-  metal::MetalBuffer gdnKeys;
+  metal::MetalBuffer gdnKeyRows;
   metal::MetalBuffer gdnValues;
   metal::MetalBuffer gdnDecay;
   metal::MetalBuffer gdnBeta;
@@ -531,7 +535,7 @@ public:
   // and again once the runtime's step scratch took their memory back
   // (StepScratch).
   [[nodiscard]] virtual std::vector<metal::MetalBuffer> scratchBuffers() const;
-  virtual void writeScratchConstants() const;
+  virtual void writeScratchConstants();
 
   [[nodiscard]] const ops::Projection &
   vocabularyProjection() const noexcept;
@@ -679,6 +683,15 @@ protected:
     [[nodiscard]] ops::AttentionRows attentionRows(bool windowed) const {
       return {buffers.laneRows, rows, decode ? decode->tree : metal::MetalBuffer{},
               windowed ? buffers.windowedAttentionSplits : buffers.attentionSplits};
+    }
+    // The step's rows as its layout holds them (QwenTargetPrefillBuffers::
+    // laneRows): a prompt chunk's sequences', each at most the longest's, or
+    // a decode step's lanes', each at most its lane cap.
+    [[nodiscard]] ops::LayoutRows layoutRows() const {
+      if (decode) return {decode->step.lanes, decode->step.rows, decode->step.laneCap};
+      uint32_t longest = 0;
+      for (const QwenTargetPrefillSequence &sequence : sequences) longest = std::max(longest, sequence.rows);
+      return {static_cast<uint32_t>(sequences.size()), rows, longest};
     }
     std::optional<ops::MoePlan> moe{};
     // The layer's MoE buffers, which its routing (addPrefillLayer), the
@@ -850,10 +863,9 @@ protected:
   // step's linear(step), a batch of first tokens' operators_.linear()), and
   // the layout its producer writes (ops::Linear::headInput; `prepared`
   // describes it), then the head's finish where it has one
-  // (QwenTargetDimensions::logitFinish): one plan, or off the matrix tile at
-  // 65 to 128 rows passes (ops::Linear::addHead), whose views a step's row
-  // tensors hold (stepStorageRows): the first 64 rows and the tile of the
-  // rest, at most 96 rows at five and six lanes and 128 at seven and eight.
+  // (QwenTargetDimensions::logitFinish): one plan, or passes where
+  // ops::headPassRows splits the rows (ops::Linear::addHead), whose views a
+  // step's row tensors hold (ops::Linear::headStorageRows, stepStorageRows).
   void addHead(metal::CommandGraph &graph, const ops::Linear &linear, metal::MetalBuffer input,
                metal::MetalBuffer logits, uint32_t rows, ops::LinearScratch scratch,
                ops::PreparedInput prepared) const;

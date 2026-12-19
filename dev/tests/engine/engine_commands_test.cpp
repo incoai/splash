@@ -64,7 +64,7 @@ public:
       return {};
     }
   } work;
-  Scheduler scheduler{{.limits = {.commandRows = 2048, .layers = 3, .maximumPasses = 3}}, work};
+  Scheduler scheduler{{}, {.commandRows = 2048, .layers = 3, .maximumPasses = 3}, work};
   std::set<uint64_t> ended;
   PassCommand command{scheduler, [this](uint64_t id) { return ended.contains(id); }};
 };
@@ -204,7 +204,7 @@ void testPrefillPassesInterleaveDecodeAndEndAtACancel() {
                                            : test::CommandTimes{500.0, 300.0};
     };
     Events events;
-    engine::Engine engine(test::engineConfig({.decodeShare = 0.5}), cache, model, events);
+    engine::Engine engine(test::engineConfig({.scheduling = {.decodeShare = 0.5}}), cache, model, events);
     guardReleases(storage, engine);
     model.time(test::passingTarget());
     EngineRequest decoding = request(1, std::vector<uint32_t>(100, 3));
@@ -269,8 +269,9 @@ struct PassingEngine {
     std::vector<size_t> captures;
   };
   explicit PassingEngine(bool governed = false)
-      : engine(governed ? host.connect({.decodeShare = 0.5}) : test::engineConfig({.decodeShare = 0.5}), cache,
-               model, events) {
+      : engine(governed ? host.connect({.scheduling = {.decodeShare = 0.5}})
+                        : test::engineConfig({.scheduling = {.decodeShare = 0.5}}),
+               cache, model, events) {
     model.decodeFinishes = false;
     model.commandTimes = [this](const BatchPlan &plan, std::span<const ModelBatchItem> items) {
       Command command{plan.kind, {}, plan.pass, plan.passes, {}};
@@ -1114,14 +1115,15 @@ void testALaneJoinsWithTheRowsThatSpareItACommand() {
 }
 
 // The engine holds overdue long prompts to its long-prompt share of prefill
-// time, as /status gives it (long_prompt_share) and counts it
-// (long_prompt_ms): two prompts of three chunks beside two clients'
-// 1,500-token prompts, each sent as the client's last one answers, on the
-// M6's dense 27B at a share of a fifth, lead together at most a fifth of the
-// prefill time to their first tokens and a command, the older first.
+// time, as it counts it (long_prompt_ms): two prompts of three chunks beside
+// two clients' 1,500-token prompts, each sent as the client's last one
+// answers, on the M6's dense 27B at a share of a fifth, lead together at most
+// a fifth of the prefill time to their first tokens and a command, the older
+// first.
 void testOverdueLongPromptsLeadTheEnginesShare() {
   constexpr double kShare = 0.2;
-  test::EngineHarness harness({.pages = 2048, .engine = {.longPromptShare = kShare}, .timing = &test::kDense27B});
+  test::EngineHarness harness(
+      {.pages = 2048, .engine = {.scheduling = {.longPromptShare = kShare}}, .timing = &test::kDense27B});
   harness.model.firstTokens = true;
   const auto submit = [&](uint64_t id, uint32_t tokens) {
     EngineRequest value = harness.request(id, std::vector<uint32_t>(tokens, static_cast<uint32_t>(id)));
@@ -1151,8 +1153,6 @@ void testOverdueLongPromptsLeadTheEnginesShare() {
   const SchedulerSnapshot scheduler = harness.engine.snapshot().scheduler;
   for (const SchedulerSnapshot::Units &units : scheduler.units)
     led += units.longPromptMilliseconds;
-  require(scheduler.longPromptShare == kShare,
-          "/status gave the long-prompt share as " + std::to_string(scheduler.longPromptShare));
   require(led > 0.0 && led <= kShare * prefill + longest &&
               harness.events.tokenTimes.at(1).front() < harness.events.tokenTimes.at(2).front(),
           "the long prompts led " + std::to_string(led) + " ms of " + std::to_string(prefill) +
@@ -1238,6 +1238,10 @@ void testOneLaneStartsPromptsInArrivalOrder() {
   harness.runUntil([&] { return harness.events.tokenTimes.contains(5); }, "the waiting prompts did not answer");
   require(harness.events.startIds == std::vector<uint64_t>{1, 2, 3, 4, 5},
           "at one lane the prompts did not start in arrival order");
+  double led = 0.0;
+  for (const SchedulerSnapshot::Units &units : harness.engine.snapshot().scheduler.units)
+    led += units.longPromptMilliseconds;
+  require(led == 0.0, "at one lane the long prompts took " + std::to_string(led) + " ms from the long-prompt share");
 }
 
 // A prefill command of each lane's rows as the model ran it.

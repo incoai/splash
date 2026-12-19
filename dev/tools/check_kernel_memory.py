@@ -85,7 +85,7 @@ OWN: tuple[tuple[str, str, str], ...] = (
     ),
     (
         "prefill_gdn_solve*",
-        "keys, last_keys",
+        "blocks, last_block",
         "a thread reads its own cells of its key head's block, or zeroes those past"
         " the run's last row",
     ),

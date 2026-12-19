@@ -18,9 +18,20 @@
 // kernels are constants of their compiled variant and the grids give the
 // tasks; the state cells' strides come from the host.
 
+// The head layouts the GDN kernels are compiled for, as X(suffix, key heads,
+// value heads), every head of 128 dimensions. The kernels that read no packed
+// rows (the scans, the solves and the fold) are compiled for each layout under
+// its suffix, those that read them for each shape, which adds the rows' width
+// (ops/GDN.cpp kCompiledGdn).
+#define SPLASH_GDN_HEAD_LAYOUTS(X) \
+  X(, 16, 48)                      \
+  X(_vh32, 16, 32)                 \
+  X(_vh64, 16, 64)
+
 // The prefill prepare, solve and scan kernels. key_blocks: the prepare writes
-// the chunk's keys and queries in blocks (SPLASH_GDN_KEY_BLOCK_BYTES), its
-// key binding every block of it but the last, its query binding the last.
+// the chunk's keys and queries in blocks (SPLASH_GDN_KEY_BLOCK_BYTES): its key
+// binding holds every block of the chunk but the last, and its query binding
+// the last.
 struct GDNPrefillParams {
   uint32_t tokens;
   uint32_t key_blocks;
@@ -37,6 +48,12 @@ static_assert(sizeof(GDNPrefillParams) == 8,
 // A key head's block of a chunk's keys, then its queries, each a block's rows
 // of 128 bf16 values: the right operand of the products with the state.
 #define SPLASH_GDN_KEY_BLOCK_BYTES (2u * SPLASH_GDN_BLOCK_ROWS * 128u * 2u)
+// The rows of a value head's state that a simdgroup of a scan in blocks
+// carries: those of matmul2d(16, 32, 16)'s destination on the neural
+// accelerators, of an 8 x 8 simdgroup matrix on the ALUs. A scan's grid is
+// the value heads' groups of that many rows, a simdgroup each.
+#define SPLASH_GDN_BLOCK_SCAN_STATE_ROWS 16u
+#define SPLASH_GDN_BLOCK_SCAN_ALU_STATE_ROWS 8u
 
 // One value head's solution of a block. Over the block's tokens t, with S the
 // state before them, A_t the product of their decays to t and r_t = v_t -
@@ -120,6 +137,10 @@ inline constexpr uint64_t gdn_tape_layer_bytes(uint32_t conv_dim,
           uint64_t(SPLASH_TARGET_VERIFY_ROWS) * value_heads * 2 + 15) /
          16 * 16;
 }
+
+// The simdgroups of a GDN decode threadgroup, a value head of a lane, but in
+// the _sg16 kernels (GDN::decodeSimdgroups); and of a fold's (GDN::addFold).
+#define SPLASH_GDN_DECODE_SIMDGROUPS 8u
 
 struct GDNDecodeBatchParams {
   uint32_t flags; // As in GDNGatePrefillParams.

@@ -544,20 +544,16 @@ def collect_garbage(models_root: Path, *, removed=()) -> int:
         remaining.append(assembly)
         # A damaged record protects no metadata: its assembly is rebuilt.
         try:
-            files = models.read_json(assembly / "model.json").get("files")
+            paths, whole = _linked_paths(assembly)
         except models.ModelError:
-            files = None
-        if not isinstance(files, dict):
-            known = False
-            continue
-        for entry in files.values():
-            path = entry.get("path") if isinstance(entry, dict) else None
-            if not isinstance(path, str):
-                known = False
-                continue
-            kept.add(Path(path))
-            if Path(path).is_relative_to(derived):
-                used.add(Path(path).relative_to(derived).parts[0])
+            paths, whole = set(), False
+        known = known and whole
+        kept |= paths
+        used |= {
+            path.relative_to(derived).parts[0]
+            for path in paths
+            if path.is_relative_to(derived)
+        }
     for entry in _directories(derived.glob("*")):
         if entry.name not in used:
             with models.freeing():
@@ -611,19 +607,35 @@ def _linked_elsewhere(models_root: Path):
             return None
         for entry in entries:
             try:
-                files = models.read_json(entry / "model.json").get("files")
+                paths, whole = _linked_paths(entry)
             except models.ModelError:
                 if entry.exists():
                     return None
                 continue
-            if not isinstance(files, dict):
+            if not whole:
                 return None
-            for file in files.values():
-                path = file.get("path") if isinstance(file, dict) else None
-                if not isinstance(path, str):
-                    return None
-                linked.add(Path(path))
+            linked |= paths
     return linked
+
+
+def _linked_paths(assembly: Path):
+    """The files the record of the assembly at assembly says it links, by
+    their paths as recorded, and whether those are all of them: not where it
+    holds no files, or an entry that names no path, whose other entries'
+    paths are returned all the same. The record is read as it stands,
+    whatever else it holds, so that one this release would build again still
+    says what it links; a ModelError where it cannot be read."""
+    files = models.read_json(assembly / "model.json").get("files")
+    if not isinstance(files, dict):
+        return set(), False
+    paths = [
+        entry.get("path") if isinstance(entry, dict) else None
+        for entry in files.values()
+    ]
+    return (
+        {Path(path) for path in paths if isinstance(path, str)},
+        all(isinstance(path, str) for path in paths),
+    )
 
 
 def _hub_entries(record):

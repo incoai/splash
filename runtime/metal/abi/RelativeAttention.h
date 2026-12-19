@@ -4,7 +4,17 @@
 // relative_attention.metal), shared by host dispatch code and Metal kernels:
 // Inkling-2-Mini's attention, whose kernels take SplashAttentionParams
 // (metal/abi/PagedAttention.h) as the paged attention's do.
+#include "metal/abi/Gguf.h"
 #include "metal/abi/PagedAttention.h"
+
+// The kernels' one geometry, Inkling-2-Mini's: each of
+// SPLASH_RELATIVE_ATTENTION_KV_HEADS KV heads of
+// SPLASH_RELATIVE_ATTENTION_HEAD_DIM dimensions serves
+// SPLASH_RELATIVE_ATTENTION_GROUP query heads.
+#define SPLASH_RELATIVE_ATTENTION_KV_HEADS 8u
+#define SPLASH_RELATIVE_ATTENTION_HEAD_DIM 128u
+#define SPLASH_RELATIVE_ATTENTION_GROUP 3u
+#define SPLASH_RELATIVE_ATTENTION_QUERY_HEADS (SPLASH_RELATIVE_ATTENTION_GROUP * SPLASH_RELATIVE_ATTENTION_KV_HEADS)
 
 // Each query head of a row carries SPLASH_RELATIVE_ATTENTION_STATES relative
 // states s. A key at backward distance d (the row's position less the key's)
@@ -13,6 +23,24 @@
 // table holds a row of as many states for each distance: [distance][state].
 #define SPLASH_RELATIVE_ATTENTION_STATES 16u
 #define SPLASH_RELATIVE_ATTENTION_EXTENT 1024u
+
+// A projection row of relative attention, a row each of a command's packed
+// rows: every query head's queries, then from the _GATE_OFFSET, _STATE_OFFSET
+// and _SINK_OFFSET columns on their output gates, their relative states and
+// their sinks, one a head, SPLASH_RELATIVE_ATTENTION_PROJECTION_WIDTH columns
+// in all. The projection writing them has whole tiles of GGUF_TILE_COLUMNS
+// outputs (ops::Linear), so its rows are _PROJECTION_STRIDE apart, the width
+// rounded up to a tile; the columns past the width are padding, which nothing
+// reads.
+#define SPLASH_RELATIVE_ATTENTION_GATE_OFFSET \
+  (SPLASH_RELATIVE_ATTENTION_QUERY_HEADS * SPLASH_RELATIVE_ATTENTION_HEAD_DIM)
+#define SPLASH_RELATIVE_ATTENTION_STATE_OFFSET (2u * SPLASH_RELATIVE_ATTENTION_GATE_OFFSET)
+#define SPLASH_RELATIVE_ATTENTION_SINK_OFFSET \
+  (SPLASH_RELATIVE_ATTENTION_STATE_OFFSET + SPLASH_RELATIVE_ATTENTION_QUERY_HEADS * SPLASH_RELATIVE_ATTENTION_STATES)
+#define SPLASH_RELATIVE_ATTENTION_PROJECTION_WIDTH \
+  (SPLASH_RELATIVE_ATTENTION_SINK_OFFSET + SPLASH_RELATIVE_ATTENTION_QUERY_HEADS)
+#define SPLASH_RELATIVE_ATTENTION_PROJECTION_STRIDE \
+  ((SPLASH_RELATIVE_ATTENTION_PROJECTION_WIDTH + GGUF_TILE_COLUMNS - 1u) / GGUF_TILE_COLUMNS * GGUF_TILE_COLUMNS)
 
 // The prepare clips each head of the queries and keys to an L2 norm of at
 // most SPLASH_RELATIVE_ATTENTION_QK_CLIP (sqrt(512), qk_l2_clip_threshold),
@@ -34,8 +62,8 @@
 // product reaches past either end, entry e the distance
 // SPLASH_RELATIVE_ATTENTION_TABLE_TOP - e; then as many rows of what bf16 left
 // of each value, which a table of BF16's values, as Inkling-2-Mini's is, has
-// none of (ops::RelativeAttention::biasTable, SplashRelativeAttentionParams::
-// low_table).
+// none of (ops::RelativeAttention::writeBiasTable,
+// SplashRelativeAttentionParams::low_table).
 #define SPLASH_RELATIVE_ATTENTION_TABLE_PAD 64u
 #define SPLASH_RELATIVE_ATTENTION_TABLE_TOP \
   (SPLASH_RELATIVE_ATTENTION_EXTENT - 1u + SPLASH_RELATIVE_ATTENTION_TABLE_PAD)
@@ -49,13 +77,15 @@
 // bounds fall: a decode lane's of up to ten rows in one, which stores the
 // lane's K/V as it reads their pages, and a longer verify block's in two,
 // after a dispatch that stores them as a prompt chunk's.
-#define SPLASH_RELATIVE_ATTENTION_GROUP 3u
 #define SPLASH_RELATIVE_ATTENTION_PART_ROWS 32u
 #define SPLASH_RELATIVE_ATTENTION_PARTS(rows)                                        \
   (((rows) * SPLASH_RELATIVE_ATTENTION_GROUP + SPLASH_RELATIVE_ATTENTION_PART_ROWS - 1u) / \
    SPLASH_RELATIVE_ATTENTION_PART_ROWS)
 // The most splits of a part, whose last to finish combines them.
 #define SPLASH_RELATIVE_ATTENTION_SPLITS 32u
+// The fewest pages a step of a part takes, of every form the kernels run in
+// (relative_attention.metal): a split of one page takes as long.
+#define SPLASH_RELATIVE_ATTENTION_STEP_PAGES 2u
 
 // A dispatch of relative attention: `attention` with each sequence's slots
 // from first_slot on, as many as its KV heads' parts have splits: a slot is a

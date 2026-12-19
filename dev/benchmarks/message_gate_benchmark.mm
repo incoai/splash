@@ -82,7 +82,8 @@ MessageGatePlan planNamed(const std::string &name, const KernelCalibration &cali
   if (name == "law") return MessageGate::plan(calibration, format, gates, rows);
   MessageGatePlan plan;
   char kernels = 0;
-  if (std::sscanf(name.c_str(), "%c%u.%u", &kernels, &plan.splits, &plan.slices) != 3)
+  if (std::sscanf(name.c_str(), "%c%u.%u", &kernels, &plan.splits, &plan.slices) != 3 ||
+      (kernels != 'm' && kernels != 's'))
     throw std::invalid_argument("a plan is law or {m|s}SPLITS.SLICES");
   plan.matrix = kernels == 'm';
   return plan;

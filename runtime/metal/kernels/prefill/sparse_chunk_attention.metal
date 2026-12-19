@@ -16,7 +16,7 @@
                    constant SplashAttentionChunkParams &params [[buffer(8)]],                                        \
                    constant ulong *page_tables [[buffer(9)]], uint group [[threadgroup_position_in_grid]],           \
                    ushort lane [[thread_index_in_simdgroup]], ushort simd_group [[simdgroup_index_in_threadgroup]]) { \
-    threadgroup SplashSparseChunkScratch<CacheElement, SPLASH_ATTENTION_LIST_ROWS * Group> scratch;                  \
+    threadgroup SplashSparseChunkScratch<CacheElement, SPLASH_ATTENTION_LIST_ROWS * Group, HeadDim> scratch;         \
     splash_sparse_chunk_phase<Heads, Group, HeadDim, CacheElement>(                                                  \
         queries, partials, statistics, packed_qkv, hidden, layout, lists, counts, params, page_tables, scratch,      \
         group, lane, simd_group);                                                                                    \

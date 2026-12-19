@@ -1534,8 +1534,8 @@ void testAStartExchangeHasTheCacheItLacksWrittenAndTakesNothing() {
     const MemoryGovernor::Scope scope(*f.governor, start);
     require(admit(64).failure == metal::AllocationFailure::HostPressure, "the host did not refuse the lane");
     const Need need = f.governor->need(start, Need{.unheldStateBuffer = true});
-    const FreeResult waiting = f.governor->free(start, need, &exchange);
-    require(waiting.outcome == FreeOutcome::Short && cache.taken.empty() &&
+    const FreeResult fellShort = f.governor->free(start, need, &exchange);
+    require(fellShort.outcome == FreeOutcome::Short && cache.taken.empty() &&
                 cache.wroteAhead == std::vector<uint64_t>{64} && !admit(64),
             "an exchange short of its cache did not have what it lacked written, or spent the cache");
     // The write has landed: the unit frees at once, and the exchange takes

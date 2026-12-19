@@ -323,20 +323,20 @@ void testPooledStartUsesTheCurrentHostSample() {
   const StartExchange fits{.projected = {.bytes = 256}, .pooled = StartExchange::Reuse::FullProjection};
   const StartExchange restore{.projected = {.bytes = 256}, .pooled = StartExchange::Reuse::RestoredPrompt};
   governor.setPressure(MemoryPressure::Warning);
-  require(governor.exchangeFits(spec, fits) && governor.exchangeFits(spec, restore),
+  require(governor.exchangeFitsElseWritesAhead(spec, fits) && governor.exchangeFitsElseWritesAhead(spec, restore),
           "a warning with no host deficit blocked reuse");
   host = hostMemory(2 * kGiB - 1);
-  require(governor.exchangeFits(spec, fits) && !governor.exchangeFits(spec, restore) &&
-              !governor.exchangeFits(spec, fits, 1),
+  require(governor.exchangeFitsElseWritesAhead(spec, fits) && !governor.exchangeFitsElseWritesAhead(spec, restore) &&
+              !governor.exchangeFitsElseWritesAhead(spec, fits, 1),
           "an existing host deficit left room for additional growth");
   governor.setPressure(MemoryPressure::Critical);
-  require(!governor.exchangeFits(spec, fits) && !governor.exchangeFits(spec, restore),
+  require(!governor.exchangeFitsElseWritesAhead(spec, fits) && !governor.exchangeFitsElseWritesAhead(spec, restore),
           "critical pressure let a pooled start through");
   governor.setPressure(MemoryPressure::Normal);
   host.reset();
-  require(!governor.exchangeFits(spec, fits), "a pooled start assumed the host still had room");
+  require(!governor.exchangeFitsElseWritesAhead(spec, fits), "a pooled start assumed the host still had room");
   host = hostMemory(2 * kGiB);
-  require(governor.exchangeFits(spec, fits), "a missed host sample kept the lane blocked");
+  require(governor.exchangeFitsElseWritesAhead(spec, fits), "a missed host sample kept the lane blocked");
 }
 
 // Paying for a copy out of the ending lane is bounded by both the cell's

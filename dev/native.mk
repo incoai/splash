@@ -747,6 +747,18 @@ verify-build-identity: $(TARGET) $(BUILD_ID_HEADER) $(BUILD_ID_STAMP)
 # past host-sized scratch fails here instead of corrupting memory under the
 # real model. (The API debug layer is not enabled: it misestimates the 32-row
 # prefill kernels' threadgroup memory, which Metal itself reports as 32768.)
+# The kernels that validation compiles to other values than they give without
+# it run again without it: gguf-projection's af8g32 prefill, which only
+# Apple9's compiles otherwise but every GPU runs again, as make tells no
+# family apart, and the bitwise sections of the tests that have them.
+# relative-attention runs again whole: its splits hand their partials and sums
+# to the last of them through coherent memory and fences, which validation's
+# instrumented code may order otherwise; without it they run as production
+# runs them. runtime-resources and pressure-serving run without it alone: a
+# start's memory audit holds Metal's own count of the process's memory to the
+# backend's buffers and what it measured outside them, and validation adds
+# memory of its own there (226 MB on a 10-core M4, 10% of the peak), which the
+# audit has no account of.
 METAL_TEST_ENV := MTL_SHADER_VALIDATION=1
 test-engine: test-engine-cpu test-engine-metal
 
@@ -829,6 +841,7 @@ test-engine-metal: $(TEST_METAL_TARGETS)
 	$(METAL_TEST_ENV) $(TEST_GGUF_DEQUANT) $(TEST_GGUF_DEQUANT_LIB)
 	$(METAL_TEST_ENV) $(TEST_GGUF_ROTATION) $(LIB)
 	$(METAL_TEST_ENV) $(TEST_GGUF_PROJECTION) $(TEST_PRODUCTION_LIB)
+	GGUF_PROJECTION_ONLY=prefill SPLASH_TEST_FORMATS=af8g32 $(TEST_GGUF_PROJECTION) $(TEST_PRODUCTION_LIB)
 	$(METAL_TEST_ENV) $(TEST_TRELLIS) $(LIB)
 	$(METAL_TEST_ENV) $(TEST_TRELLIS_LINEAR) $(LIB)
 	$(METAL_TEST_ENV) $(TEST_TRELLIS_MOE) $(LIB)
@@ -861,7 +874,7 @@ test-engine-metal: $(TEST_METAL_TARGETS)
 	$(METAL_TEST_ENV) $(TEST_KERNEL_SELECTION) --library $(LIB) dev/tests/engine/kernel_selection_golden.txt
 	$(METAL_TEST_ENV) $(TEST_ROPE_TABLES) $(LIB)
 	$(METAL_TEST_ENV) $(TEST_LINEAR_PLAN) $(LIB)
-	$(METAL_TEST_ENV) $(TEST_RESOURCES_TEST) $(LIB)
+	$(TEST_RESOURCES_TEST) $(LIB)
 	$(METAL_TEST_ENV) $(TEST_KV_PAGE_TIER_TEST) $(TEST_METAL_BACKEND_LIB)
 	$(METAL_TEST_ENV) $(TEST_MODEL_LOADING_TEST) $(TEST_METAL_BACKEND_LIB) $(LIB)
 	$(METAL_TEST_ENV) $(TEST_QWEN_STATE_TEST) $(LIB)
@@ -884,7 +897,7 @@ test-engine-metal: $(TEST_METAL_TARGETS)
 	$(METAL_TEST_ENV) $(TEST_INKLING_VISION_METAL_TEST) $(LIB)
 	$(METAL_TEST_ENV) $(TEST_METAL_BACKEND_TEST) $(TEST_METAL_BACKEND_LIB)
 	$(METAL_TEST_ENV) $(TEST_HANDOFF_TEST) $(TEST_METAL_BACKEND_LIB)
-	$(METAL_TEST_ENV) $(TEST_PRESSURE_SERVING) $(LIB)
+	$(TEST_PRESSURE_SERVING) $(LIB)
 
 .PHONY: test-real
 # The vision fixture is named after the installed model's family, which its
@@ -900,9 +913,10 @@ test-engine-metal: $(TEST_METAL_TARGETS)
 # each but the last: by default, with two staging buffers, and at 32K tokens
 # with the cache's default window, so a --spill-tokens here replaces the
 # size of each. The last checks a branched lane's path against the
-# same step with its tree's other rows replaced, on a backend that runs every
-# expert tile on the staged tile (--siblings-only). Each stops before its
-# prompts, naming what fits, where the memory
+# same step with its tree's other rows replaced, and on a target whose expert
+# tiles follow their routes the states captured inside commands, on a backend
+# that runs every expert tile on the staged tile (--siblings-only). Each stops
+# before its prompts, naming what fits, where the memory
 # plan's limit leaves less than it holds beside the weights: up to 4.3 GB
 # for Qwen3.8-Flash-Next's default checks, and 5.9 GB for its 32K check (on
 # the 24 GB M6, 11-02: the spill runtime's arenas 2.27 GB, four FP32 lane

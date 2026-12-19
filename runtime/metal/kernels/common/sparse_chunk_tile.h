@@ -20,14 +20,16 @@
 // product takes the dimensions of a simdgroup from all of them
 // (matmul2d(M, 32, 64), or 32 tokens staged BF16). The decode step's tile
 // stages both for 32 tokens or 16, which all its simdgroups multiply together.
-template <typename CacheElement, ushort M> struct SplashSparseChunkScratch {
+// A simdgroup takes 32 dimensions of the output, and a thread stages 64
+// bytes of a token's values.
+template <typename CacheElement, ushort M, uint HeadDim> struct SplashSparseChunkScratch {
   using Staged = typename SplashKvFormat<CacheElement>::Staged;
-  static constexpr constant uint Simdgroups = 8;
+  static constexpr constant uint Simdgroups = HeadDim / 32;
   static constexpr constant ushort Entries = SPLASH_ATTENTION_CHUNK_LIST_STEP,
                                    Tokens = Entries * SPLASH_ATTENTION_BLOCK_TOKENS;
-  static constexpr constant ushort StageTokens = 16384 / (256 * sizeof(Staged));
+  static constexpr constant ushort StageTokens = Simdgroups * 32 * 64 / (HeadDim * sizeof(Staged));
   alignas(16) half weights[M * Tokens];
-  alignas(16) Staged stage[StageTokens * 256];
+  alignas(16) Staged stage[StageTokens * HeadDim];
   float reference[M];
   float sums[M];
   float rescale[M];
@@ -58,7 +60,7 @@ template <uint KVHeads, uint QueryHeadsPerKVHead>
 inline SplashSparseChunkPart splash_sparse_chunk_part(constant SplashAttentionChunkParams &chunk, uint s,
                                                       SplashAttentionRows rows, device const uint *counts, uint kv_head,
                                                       uint part) {
-  constexpr uint ListRows = SPLASH_ATTENTION_LIST_ROWS, Step = SplashSparseChunkScratch<int8_t, 32>::Entries;
+  constexpr uint ListRows = SPLASH_ATTENTION_LIST_ROWS, Step = SPLASH_ATTENTION_CHUNK_LIST_STEP;
   constant SplashAttentionSequence &sequence = chunk.attention.sequence[s];
   SplashSparseChunkPart result{};
   const uint list = chunk.attention.last_rows ? (max(rows.rows, 1u) - 1) / ListRows : part;
@@ -109,18 +111,17 @@ inline void splash_sparse_chunk_split(
     device bfloat *queries, device float *partials, device float *statistics, device const bfloat *packed_qkv,
     device bfloat *hidden, device const uint *lists, constant SplashAttentionChunkParams &chunk,
     constant ulong *page_tables, uint s, SplashAttentionRows rows, uint kv_head, SplashSparseChunkPart part, uint split,
-    threadgroup SplashSparseChunkScratch<CacheElement, SPLASH_ATTENTION_LIST_ROWS * QueryHeadsPerKVHead> &scratch,
+    threadgroup SplashSparseChunkScratch<CacheElement, SPLASH_ATTENTION_LIST_ROWS * QueryHeadsPerKVHead, HeadDim> &scratch,
     ushort lane, ushort simd_group) {
   using Lanes = MatmulLaneQuads;
   constexpr ushort ListRows = SPLASH_ATTENTION_LIST_ROWS, M = ListRows * QueryHeadsPerKVHead, D = HeadDim, Slice = 32;
-  using Scratch = SplashSparseChunkScratch<CacheElement, M>;
+  using Scratch = SplashSparseChunkScratch<CacheElement, M, D>;
   using Staged = typename Scratch::Staged;
   constexpr ushort Tokens = Scratch::Tokens, StageTokens = Scratch::StageTokens, OwnRows = M / 8;
   constexpr ushort BlockTokens = SPLASH_ATTENTION_BLOCK_TOKENS, OwnEntries = Scratch::Entries / Scratch::Simdgroups;
   constexpr uint PageBlocks = SplashKvPageTokens / BlockTokens;
   constexpr float ScoreScale = splash_attention_scale<HeadDim>() * SplashLog2E;
   constexpr bool Quantized = SplashKvFormat<CacheElement>::TokenScales;
-  static_assert(D == Scratch::Simdgroups * 32, "a simdgroup takes 32 dimensions of the output");
   static_assert(OwnEntries * BlockTokens == 16 && ListRows <= SPLASH_ATTENTION_BLOCK_ROW_BITS,
                 "a simdgroup scores four blocks, whose entries have a bit a row");
   constant SplashAttentionParams &params = chunk.attention;
@@ -353,7 +354,7 @@ inline void splash_sparse_chunk_phase(
     device bfloat *queries, device float *partials, device float *statistics, device const bfloat *packed_qkv,
     device bfloat *hidden, device const SplashLaneRows *layout, device const uint *lists, device const uint *counts,
     constant SplashAttentionChunkParams &chunk, constant ulong *page_tables,
-    threadgroup SplashSparseChunkScratch<CacheElement, SPLASH_ATTENTION_LIST_ROWS * QueryHeadsPerKVHead> &scratch,
+    threadgroup SplashSparseChunkScratch<CacheElement, SPLASH_ATTENTION_LIST_ROWS * QueryHeadsPerKVHead, HeadDim> &scratch,
     uint group, ushort lane, ushort simd_group) {
   constant SplashAttentionParams &params = chunk.attention;
   const uint s = chunk.place_sequence[(group / KVHeads) >> chunk.entry_shift];

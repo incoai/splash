@@ -315,12 +315,14 @@ MIX_INLINE float4 mix_convolved_quad(device const bfloat *input, device const fl
   device const bfloat *state = splash_lane_buffer<const bfloat>(lanes, s) + column;
   const int depth = int(tree[row].depth);
   const auto back = [&](int k) __attribute__((always_inline)) {
+    const int t = short_convolution_back(tree[row].ancestors, depth, k);
     return *reinterpret_cast<device const bfloat4 *>(
-        depth >= k ? sequence + ulong(splash_path_row(tree[row].ancestors, uint(depth - k))) * c.input_stride
-                   : state + ulong(int(SHORT_CONVOLUTION_STATE_ROWS) + depth - k) * c.state_stride);
+        t >= 0 ? sequence + ulong(t) * c.input_stride
+               : state + ulong(int(SHORT_CONVOLUTION_STATE_ROWS) + t) * c.state_stride);
   };
   const bfloat4 own = *reinterpret_cast<device const bfloat4 *>(sequence + ulong(row - first) * c.input_stride);
-  const float4 y = short_convolution_quad(ShortConvolutionTaps(taps, 4 * quad), 0.0f, own, back(1), back(2), back(3), c.divisor);
+  const float4 y = short_convolution_y(ShortConvolutionTaps<float4>(taps, 4 * quad), 0.0f, own, back(1), back(2),
+                                       back(3), c.divisor);
   const ulong at = ulong(row) * params.mix.hidden + 4 * quad;
   const float4 value =
       (c.residual ? float4(*reinterpret_cast<device const bfloat4 *>(residual + at)) : float4(0.0f)) + y;

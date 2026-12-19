@@ -390,7 +390,9 @@ private:
   ops::DraftSelector selector_;
   ops::LogitFinishValues finish_;
   // Their heads are planned as the subset's (ops::Projection::plannedAs),
-  // whose arenas then hold them on every device.
+  // whose arenas then hold them on every device: a draft whose vocabulary
+  // adds more rows past its subset than the subset holds is refused at
+  // construction.
   std::vector<Vocabulary> vocabularies_;
   // Each layer's key and value rows of its QKV projection, views of its
   // planes, which the context writers project with.

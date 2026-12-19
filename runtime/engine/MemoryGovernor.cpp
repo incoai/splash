@@ -429,8 +429,8 @@ std::array<uint32_t, kv::kPageForms> MemoryGovernor::heldPages(ClaimId claim) co
   return ledger_.heldPages(claim, std::min(roomBytes(), hostRoom));
 }
 
-bool MemoryGovernor::exchangeFits(const ClaimSpec &spec, const StartExchange &exchange, uint64_t bytes,
-                                  ClaimId claim) {
+bool MemoryGovernor::exchangeFitsElseWritesAhead(const ClaimSpec &spec, const StartExchange &exchange, uint64_t bytes,
+                                                 ClaimId claim) {
   const auto host = sampleHost();
   sampleHostRule(host);
   if (!host || hostRule_.level() == MemoryPressure::Critical)
@@ -461,10 +461,10 @@ FreeResult MemoryGovernor::free(ClaimId claim, const Need &need, const StartExch
   // Only the immediate cache pays for a state: no landing, no free room
   // under the budget, no part of a payment the host is still owed. The
   // waiting request's own refusal is the allocation, not a second debt.
-  // Cache that would pay once written is written first (exchangeFits): the
-  // exchange takes nothing of it, and the start, short meanwhile as any
-  // refused start, retries as the writes land.
-  if (exchange && (scope_ != claim || !exchangeFits(state.spec, *exchange, need.bytes, claim)))
+  // Cache that would pay once written is written first
+  // (exchangeFitsElseWritesAhead): the exchange takes nothing of it, and the
+  // start, short meanwhile as any refused start, retries as the writes land.
+  if (exchange && (scope_ != claim || !exchangeFitsElseWritesAhead(state.spec, *exchange, need.bytes, claim)))
     exchange = nullptr;
   const uint64_t before = exchange ? chargedBytes(true) : 0;
   if (exchange) {

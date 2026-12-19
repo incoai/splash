@@ -248,9 +248,8 @@ bootstrapConfig(const engine::NativeArguments &arguments) {
   config.resources.int8Activations = arguments.int8Activations;
   config.resources.weights = arguments.weights;
   config.nativeLoop.engine.maxContext = arguments.maxContext;
-  config.nativeLoop.engine.decodeShare = arguments.decodeShare;
-  config.nativeLoop.engine.decodeGapMilliseconds = arguments.decodeGapMilliseconds;
-  config.nativeLoop.engine.decodeCycleBoundMilliseconds = arguments.decodeGapMilliseconds;
+  config.nativeLoop.engine.scheduling.decodeShare = arguments.decodeShare;
+  config.nativeLoop.engine.scheduling.decodeGapMilliseconds = arguments.decodeGapMilliseconds;
   config.nativeLoop.gpuSharePercent = arguments.gpuSharePercent;
   return config;
 }

@@ -104,6 +104,8 @@ void LookupIndex::extend(uint32_t pos) {
 }
 
 void LookupIndex::append(std::span<const uint32_t> tokens) {
+  if (tokens.size() > kLeaf - tokens_.size())
+    throw std::length_error("a lookup index holds at most 2^31 tokens");
   const auto begin = static_cast<uint32_t>(tokens_.size());
   tokens_.insert(tokens_.end(), tokens.begin(), tokens.end());
   for (uint32_t pos = std::max(begin, kMinimumMatch - 1); pos < tokens_.size(); ++pos)

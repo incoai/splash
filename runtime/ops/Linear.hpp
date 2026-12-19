@@ -28,29 +28,43 @@ namespace splash::ops {
 // The tile of a float projection (kernels/shared/gguf_float.metal): fp32
 // simdgroup MMA on the weights as stored, or the neural accelerator's bf16
 // matmul on each weight's three bf16 parts, which sum to it exactly. Both
-// round only in fp32 accumulation; selectFloatTile picks one
-// (KernelSelection.cpp).
+// round only in fp32 accumulation.
 enum class FloatTile : uint8_t { Simdgroup, NeuralAccelerator };
+// Whether the accelerator tile runs `rows` rows of `inputSize` inputs: a
+// fragment's rows at least, in K steps of GGUF_FLOAT_NA_STEP inputs
+// (metal/abi/Gguf.h).
+[[nodiscard]] constexpr bool floatAcceleratorRuns(uint32_t rows, uint32_t inputSize) noexcept {
+  return rows >= GGUF_FRAGMENT_ROWS && inputSize % GGUF_FLOAT_NA_STEP == 0;
+}
+// How a float projection runs: its tile, and whether its grid lies with its
+// row tiles on x, which writes the same bits either way. A device's is
+// Linear::floatPlan's (selectFloatPlan, KernelSelection.cpp).
+struct FloatPlan final {
+  FloatTile tile = FloatTile::Simdgroup;
+  bool rowsFirst = false;
+  bool operator==(const FloatPlan &) const = default;
+};
 // out[r][outOffset + n] = sum_k input[r][k] W[n][k] for rows r < `rows` of a
-// float segment, into a destination of `outStride` columns (LinearGguf.cpp).
-// `rowsFirst` lays the grid with its row tiles on x (floatRowsFirst).
+// float segment, into a destination of `outStride` columns, as `plan` runs it
+// (LinearGguf.cpp).
 void addGgufFloat(metal::CommandGraph &graph, metal::MetalBuffer input, const QuantizedSegment &weights,
                   metal::MetalBuffer output, uint32_t rows, uint32_t outStride, uint32_t outOffset,
-                  FloatOutput type, FloatTile tile, bool rowsFirst = false);
+                  FloatOutput type, FloatPlan plan);
 // One of several float projections of an input, each into its own
-// destination on its own tile, as the QSA indexer projects its query and key.
+// destination as its own plan runs it, as the QSA indexer projects its query
+// and key.
 struct FloatProjection final {
   const QuantizedSegment *weights = nullptr;
   metal::MetalBuffer output;
   uint32_t outStride = 0;
   uint32_t outOffset = 0;
-  FloatTile tile = FloatTile::Simdgroup;
+  FloatPlan plan{};
 };
 // The projections of `rows` rows of one input, each dispatch running up to
 // GGUF_FLOAT_PROJECTIONS (metal/abi/Gguf.h) consecutive ones of one value
-// type and tile, so that each one's outputs are those of its own dispatch.
+// type and plan, so that each one's outputs are those of its own dispatch.
 void addGgufFloat(metal::CommandGraph &graph, metal::MetalBuffer input, std::span<const FloatProjection> projections,
-                  uint32_t rows, FloatOutput type, bool rowsFirst = false);
+                  uint32_t rows, FloatOutput type);
 // The int8 prefill tile's input (gguf_prefill_int8_quantize): `rows` bf16
 // rows of `inputSize` as int8 activations (LinearInput::Int8), their scales
 // at row stride `scaleStride` (gguf_prefill_int8_scale_bytes).
@@ -83,9 +97,10 @@ void requireSegmentPlanes(const QuantizedSegment &segment, std::string_view what
 // and writes the mean across streams (width outputSize / streams) to `output`
 // where its plan takes it (Linear::takesHyperMix).
 enum class LinearEpilogue : uint8_t { None, Residual, GateUp, UpWithGate, HyperLow, HyperMix };
-// The tiles run 64 columns per threadgroup; a one-pass gate/up
-// (LinearConfig::oneGateUpPass) runs 32 columns of both tensors per
-// threadgroup of one simdgroup. The staged tiles, GgufStaged and GgufPrefill,
+// The staged, register and prefill tiles run 64 columns per threadgroup
+// (GGUF_TILE_COLUMNS) and the column and matrix tiles 32 (GGUF_COLUMN_COLUMNS);
+// a one-pass gate/up (LinearConfig::oneGateUpPass) runs 32 columns of both
+// tensors per threadgroup of one simdgroup. The staged tiles, GgufStaged and GgufPrefill,
 // dequantize the weights into threadgroup memory for matmul2d.
 // GgufStaged: the two-simdgroup staged tile of 8, 16, 32, 48 or 64 rows, on
 // Apple9 of whole 8 up to 56, each simdgroup staging its own columns, with
@@ -157,19 +172,18 @@ inline constexpr uint32_t kMaximumRegisterRows = kRegisterTableTiles * GGUF_TABL
 // shapes alone, 6-7% at 33-48 rows on the down projection (5120 x 17408) and
 // the vocabulary head, which kept up to 3% to 144 rows; there the others took
 // 2-7% more, and Q4_K's gate 15%.
-inline constexpr uint32_t kMatrixFragmentRows = 16;
-inline constexpr uint32_t kMatrixGroupRows = 2 * kMatrixFragmentRows;
+inline constexpr uint32_t kMatrixGroupRows = 2 * GGUF_FRAGMENT_ROWS;
 struct MatrixRowGroups final {
   uint32_t groups;
   uint32_t rows;   // a group's: its fragments' rows
 };
 [[nodiscard]] constexpr MatrixRowGroups matrixRowGroups(uint32_t rows) noexcept {
-  if (rows <= kMatrixFragmentRows) return {1, kMatrixFragmentRows};
+  if (rows <= GGUF_FRAGMENT_ROWS) return {1, GGUF_FRAGMENT_ROWS};
   return {(rows + kMatrixGroupRows - 1) / kMatrixGroupRows, kMatrixGroupRows};
 }
 // The rows a matrix plan of `rows` rows stores: the fragments they fill.
 [[nodiscard]] constexpr uint32_t matrixStorageRows(uint32_t rows) noexcept {
-  return (rows + kMatrixFragmentRows - 1) / kMatrixFragmentRows * kMatrixFragmentRows;
+  return (rows + GGUF_FRAGMENT_ROWS - 1) / GGUF_FRAGMENT_ROWS * GGUF_FRAGMENT_ROWS;
 }
 // The row groups a block of a matrix plan's walk over K inputs holds, 0 all of
 // them: all side by side while they are at most half the GPU's cores, whose
@@ -190,7 +204,7 @@ struct MatrixRowGroups final {
 // weights and those hold the rest (TRELLIS_LAST_ROWS), the prefill tile's
 // halves of TRELLIS_PREFILL_ROWS (gguf_prefill_trellis_*).
 [[nodiscard]] constexpr uint32_t trellisStorageRows(uint32_t rows, bool prefill) noexcept {
-  const uint32_t step = prefill ? TRELLIS_PREFILL_ROWS / 2 : kMatrixFragmentRows;
+  const uint32_t step = prefill ? TRELLIS_PREFILL_ROWS / 2 : GGUF_FRAGMENT_ROWS;
   return (rows + step - 1) / step * step;
 }
 // The rows that name an oQh plan's kernel: its one row group's fragments on
@@ -331,8 +345,8 @@ struct LinearWorkload final {
 
 struct LinearConfig final {
   LinearTile tile = LinearTile::GgufStaged;
-  // Cross-threadgroup K partitions for GgufStaged, GgufRegister and
-  // GgufColumn, a power of two up to kMaximumSplits; GgufPrefill uses one.
+  // Cross-threadgroup K partitions for GgufStaged, GgufRegister, GgufColumn
+  // and GgufMatrix, a power of two up to kMaximumSplits; GgufPrefill uses one.
   uint32_t splits = 1;
   static constexpr uint32_t kMaximumSplits = 16;
   // GgufStaged: each column tile starts its walk over its K partition at its
@@ -355,7 +369,7 @@ struct LinearConfig final {
   // GgufStaged plan on a decode tile of rotated PQ2_0 segments in int8
   // activations: the rotated input as int8 rows, one scale per row and
   // rotation block (gguf_rotate_int8), into the int8 tiles
-  // (gguf_decode_int8_pq20_m<rows>_*) at the plan's storage rows, splits,
+  // (gguf_decode_int8_pq20_m<rows>*) at the plan's storage rows, splits,
   // spread and passes.
   bool decodeInt8 = false;
   [[nodiscard]] constexpr bool validSplits() const noexcept {
@@ -577,13 +591,9 @@ public:
   // the int8 prefill tile on the shape's formats, its codes and scales of
   // `rows` rows.
   [[nodiscard]] LinearScratchSize scratchSize(ProjectionShape shape, uint32_t rows) const;
-  // The tile of a float projection of `rows` rows into `outputSize` columns
-  // of rows in `formatId` (QuantizedSegment::rows) on this device
-  // (selectFloatTile).
-  [[nodiscard]] FloatTile ggufFloatTile(uint32_t rows, uint32_t outputSize, uint32_t formatId) const noexcept;
-  // Whether the grid of one of `rows` rows of `inputSize` inputs lies with its
-  // row tiles on x on this device (floatRowsFirst).
-  [[nodiscard]] bool ggufFloatRowsFirst(uint32_t rows, uint32_t inputSize) const noexcept;
+  // How a float projection of `rows` rows of `segment` (QuantizedSegment::isFloat) runs on this device
+  // (selectFloatPlan), asked at the rows it projects by every caller of addGgufFloat.
+  [[nodiscard]] FloatPlan floatPlan(uint32_t rows, const QuantizedSegment &segment) const noexcept;
   // The plan of `config` for `workload`, whether or not the device's policy
   // picks it.
   [[nodiscard]] static LinearPlan plan(LinearWorkload workload, LinearConfig config,
