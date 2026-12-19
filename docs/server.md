@@ -1206,7 +1206,13 @@ memory has run short or not, and while their requests still run too, so that a
 start after a crash takes them back. A point falls due when it is 2,048 tokens
 deeper than the conversation's last point a restart would take back or being
 written, at once however quick the turns, and its copy goes on though the
-conversation does. A crash loses what lies past the last point whose copy
+conversation does. The 2,048-token interval applies only to write-behind
+copies of ordinary restore points. A disposable prefill checkpoint can go
+straight to disk if it cannot get a slot in memory. After cancellation, a
+later request that shares the prefix can resume from a checkpoint still in
+the cache.
+
+A crash loses what lies past the last point whose copy
 landed: at most 2,048 tokens and a turn while nothing waits, up to twice that
 while a copy is written, and more while copies wait for the write budget or
 for reads and writes memory needs first. A conversation whose request runs at
