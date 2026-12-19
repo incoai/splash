@@ -598,7 +598,7 @@ void Linear::addGgufPrefill(metal::CommandGraph &graph, const LinearBuffers &b,
   }
   const auto [n, k] = w.matrix;
   const auto grid = [&](uint32_t columns, uint32_t wholeGroups) {
-    return metal::DispatchSize{columns / GGUF_TILE_COLUMNS * gguf_prefill_groups(w.rows, wholeGroups), 1, 1};
+    return metal::DispatchSize{uint64_t{columns} / GGUF_TILE_COLUMNS * gguf_prefill_groups(w.rows, wholeGroups), 1, 1};
   };
   const auto walk = [&](uint32_t format, uint32_t wholeGroups) {
     return prefillWalk(calibration_, format, gguf_prefill_groups(w.rows, wholeGroups));
@@ -907,7 +907,7 @@ void Linear::addGgufMatrix(metal::CommandGraph &graph, const LinearBuffers &b, c
               std::move(bindings),
               GgufMatrixParams{
                   {w.rows, w.matrix.inputSize, w.matrix.outputSize, s.columnOffset, s.formatId, splits}, walk},
-              {s.outputSize / GGUF_COLUMN_COLUMNS * groups.groups, splits, 1}, {GGUF_COLUMN_THREADS, 1, 1});
+              {uint64_t{s.outputSize} / GGUF_COLUMN_COLUMNS * groups.groups, splits, 1}, {GGUF_COLUMN_THREADS, 1, 1});
     specializeFormats(graph, std::array{&s});
   };
   if (w.epilogue == LinearEpilogue::HyperMix) {
@@ -918,7 +918,7 @@ void Linear::addGgufMatrix(metal::CommandGraph &graph, const LinearBuffers &b, c
               {b.input, s.plane0, s.plane1Slot(), s.meta, b.output, b.residual, partials, counters},
               GgufMatrixParams{
                   {w.rows, w.matrix.inputSize, w.matrix.outputSize, s.columnOffset, s.formatId, splits}, walk},
-              {hidden / GGUF_COLUMN_COLUMNS * groups.groups, 1, 1}, {GGUF_COLUMN_THREADS, 1, 1});
+              {uint64_t{hidden} / GGUF_COLUMN_COLUMNS * groups.groups, 1, 1}, {GGUF_COLUMN_THREADS, 1, 1});
     specializeFormats(graph, std::array{&s});
     return;
   }
@@ -934,7 +934,8 @@ void Linear::addGgufMatrix(metal::CommandGraph &graph, const LinearBuffers &b, c
         plan, order, bindings);
     bindings.insert(bindings.end(), {b.output, partials, counters});
     graph.add("gguf_matrix_fused" + rows, std::move(bindings), GgufMatrixFusedParams{params, walk},
-              {segmentColumns(p) / GGUF_COLUMN_COLUMNS * groups.groups, splits, 1}, {GGUF_COLUMN_THREADS, 1, 1});
+              {uint64_t{segmentColumns(p)} / GGUF_COLUMN_COLUMNS * groups.groups, splits, 1},
+              {GGUF_COLUMN_THREADS, 1, 1});
     specializeFormats(graph, order);
     return;
   }

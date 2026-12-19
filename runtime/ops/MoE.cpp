@@ -223,7 +223,7 @@ void addExperts(metal::CommandGraph &graph, const MoeBuffers &buffers, const Blo
                scratch.expertIntermediate, slots, weights.expertScales, scratch.groupedRoutes,
                down.shared.plane0, down.shared.plane1Slot(), down.shared.meta, scratch.expertOutput},
               MoeGgufChainedParams{gateUpParams, downParams, MOE_CHAINED_POLLS},
-              {(group.gate_up_columns + group.down_columns) * tiles, 1, 1},
+              {(uint64_t{group.gate_up_columns} + group.down_columns) * tiles, 1, 1},
               metal::IndirectGrid{scratch.tileCount, offsetof(MoeTileCount, chained_grid)},
               {GGUF_STAGED_THREADS, 1, 1});
     graph.specialize({{MOE_CONSTANT_FORMAT0, gateUpFormats[0]}, {MOE_CONSTANT_FORMAT1, gateUpFormats[1]},
@@ -370,7 +370,7 @@ void addTrellisExperts(metal::CommandGraph &graph, const MoeBuffers &buffers, co
               MoeTrellisPassParams{p.routed.inputSize, n, shape.experts, p.routed.trellisCode, p.shared.trellisCode,
                                    floorSlots, chunkSlots, MOE_TILES_ALL, p.routed.rotIn,
                                    sumsOffset(p.routed.inputSize), projection},
-              {tensors * n / TRELLIS_OUTPUT_BLOCK, tiles, 1}, metal::IndirectGrid{scratch.tileCount, grid},
+              {uint64_t{tensors} * n / TRELLIS_OUTPUT_BLOCK, tiles, 1}, metal::IndirectGrid{scratch.tileCount, grid},
               {wide ? MOE_TRELLIS_WIDE_THREADS : moe_trellis_threads(tileRows, staged), 1, 1});
     const std::array<uint32_t, 3> codes =
         passFormats<3>({p.routed.trellisCode, p.shared.trellisCode, p.shared.trellisCode});

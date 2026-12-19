@@ -34,7 +34,7 @@ struct RunGrid final {
 RunGrid runGrid(uint32_t runs, uint32_t x, uint32_t sets, uint32_t z) {
   const uint32_t threads =
       std::min((runs + 31) / 32 * 32, uint64_t{x} * z <= kFewTiles ? kFewTilesThreads : kMostThreads);
-  return {{x, sets * ((runs + threads - 1) / threads), z}, {threads, 1, 1}};
+  return {{x, uint64_t{sets} * ((runs + threads - 1) / threads), z}, {threads, 1, 1}};
 }
 // Of a convolution of `shape` over a layout's rows, or of `convolutions` of it.
 RunGrid tileGrid(ShortConvShape shape, const LayoutRows &rows, uint32_t tileRows, uint32_t convolutions = 1) {

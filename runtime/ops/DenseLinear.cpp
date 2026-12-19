@@ -138,7 +138,7 @@ void DenseLinear::add(metal::CommandGraph &graph, const DenseWeights &weights, u
     const uint32_t groups = gguf_prefill_groups(end - first, gguf_prefill_most_whole_groups(end - first));
     graph.add(instance, {input, q.plane0, q.plane1Slot(), q.meta, output, weights.bias, scaled ? weights.scale : weights.bias},
               DenseQuantizedParams{inputSize, end, first, outputSize},
-              {outputSize / GGUF_TILE_COLUMNS * groups, 1, 1}, {GGUF_STAGED_THREADS, 1, 1});
+              {uint64_t{outputSize} / GGUF_TILE_COLUMNS * groups, 1, 1}, {GGUF_STAGED_THREADS, 1, 1});
   };
   if (whole) dispatch(name, 0, whole);
   if (whole < rows) dispatch(name + "_bounded", whole, rows);
