@@ -338,3 +338,32 @@ class TekkenTest(unittest.TestCase):
             with self.assertRaises(APIError) as ctx:
                 self.prepare(bad_messages, tools=[tool])
             self.assertEqual(ctx.exception.status, 400)
+
+    def test_an_assistant_turn_keeps_its_reasoning_before_its_call(self):
+        tool = dict(
+            type="function",
+            function=dict(name="weather", parameters=dict(type="object")),
+        )
+        call = dict(
+            id="call1",
+            type="function",
+            function=dict(name="weather", arguments={"city": "Paris"}),
+        )
+        for field in ("reasoning_content", "reasoning"):
+            job = self.prepare(
+                [
+                    dict(role="user", content="Weather?"),
+                    dict(
+                        role="assistant",
+                        content="",
+                        tool_calls=[call],
+                        **{field: "Look it up"},
+                    ),
+                    dict(role="tool", tool_call_id="call1", content="sunny"),
+                ],
+                tools=[tool],
+            )
+            self.assertIn(
+                "[/INST][THINK]Look it up[/THINK][TOOL_CALLS]weather",
+                self.tokenizer.decode(list(job.prompt_tokens)),
+            )
