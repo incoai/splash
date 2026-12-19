@@ -99,10 +99,10 @@ inline void splash_attention_reduce_phase(
     threadgroup float row_max[M];                                                                             \
     threadgroup float row_sum[M];                                                                             \
     threadgroup float previous_scale[M];                                                                      \
-    threadgroup atomic_uint rescale;                                                                          \
+    threadgroup atomic_uint rescale[2];                                                                       \
     splash_attention_split_phase<Heads, Group, HeadDim, Window, CacheElement, Int8Queries>(                   \
         queries, partials, statistics, tree, layout, params, splits, page_tables, scores, probabilities,      \
-        row_max, row_sum, previous_scale, &rescale, group, thread_index);                                     \
+        row_max, row_sum, previous_scale, rescale, group, thread_index);                                      \
   }
 
 // A geometry's splits (SPLASH_ATTENTION_DENSE_GEOMETRIES): INT8 pages; INT8
