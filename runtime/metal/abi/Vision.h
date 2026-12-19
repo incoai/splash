@@ -14,6 +14,13 @@
 // The base of Inkling 2's axial RoPE, transformers' default, which a
 // config states only as rope_parameters.rope_theta.
 #define SPLASH_INKLING_VISION_ROPE_THETA 10000.0
+// Muse Glimmer 1.5's tower: LayerNorm epsilon (vision_config.layer_norm_eps)
+// and the base of its axial RoPE (MuseGlimmerVisionRotaryEmbedding's theta).
+#define SPLASH_GLIMMER_VISION_NORM_EPSILON 1e-5
+#define SPLASH_GLIMMER_VISION_ROPE_THETA 10000.0
+// The epsilon of its projector's weightless output RMSNorm, its text model's
+// (text_config.rms_norm_eps).
+#define SPLASH_GLIMMER_VISION_OUTPUT_EPSILON 1e-5
 
 struct VisionGridParams {
   uint32_t grid_height;
@@ -43,3 +50,15 @@ struct VisionQkvParams {
 
 static_assert(sizeof(VisionQkvParams) == 8,
               "Vision QKV parameters are 8 bytes on both sides");
+
+// Glimmer 1.5's projector output: its grid in patches, whose window-major
+// merged rows go back to raster order, and the text model's RMS epsilon of
+// the weightless norm before them.
+struct GlimmerVisionOutputParams {
+  uint32_t grid_height;
+  uint32_t grid_width;
+  float epsilon;
+  uint32_t reserved;
+};
+static_assert(sizeof(GlimmerVisionOutputParams) == 16,
+              "Glimmer vision output parameters are 16 bytes on both sides");

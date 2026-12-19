@@ -264,7 +264,10 @@ int main(int argc, char **argv) {
       // 27 blocks, by the tower and how the shaders are compiled; that is the
       // correctness bar. The worst row error is 0.049-0.091 for the 35B and
       // at most 0.018 for the 27B, against 0.15; a corrupted row is off by
-      // about its whole norm.
+      // about its whole norm. Muse Glimmer 1.5's tower runs 50 blocks,
+      // which rounding its activations to bf16 carried past the bar (3.5%,
+      // worst row 0.21, on its fixture), so its activations are IEEE half
+      // (ops/GlimmerVision.hpp) and it is held to the same bar.
       bool pass = parity.relativeError < 0.03 && parity.worstRowError < 0.15;
       const std::map<std::string, std::string> pinned = pinnedDigests(fixture, backend.capabilities().appleGpuFamily);
       const bool validation = shaderValidation();

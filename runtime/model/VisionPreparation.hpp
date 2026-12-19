@@ -69,6 +69,14 @@ struct Section {
   // Q8_0, of whole 64-row plane tiles and unpadded columns of whole blocks.
   bool projection = false;
   bool q8Planes = false;
+  // Glimmer 1.5's mmproj, whose matrices are Q4_1 and Q8_0 and whose norms,
+  // table and patch kernels are F32: each value dequantized or rounded to
+  // the nearest BF16 (addRoundedTasks); a patch section's two frames summed
+  // (a still image is both frames), in the image's [channel, patch-row,
+  // patch-col] order already; and a matrix's columns taken in columnOrder
+  // when it is not empty (output column c is input column columnOrder[c]).
+  bool rounded = false;
+  std::vector<uint32_t> columnOrder{};
 };
 
 // The header (magic, block count, file kind 0) in a 16 KiB block, then

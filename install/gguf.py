@@ -774,10 +774,46 @@ def inkling_vision_config(vision):
     return result
 
 
+def glimmer_vision_config(vision):
+    """Muse Glimmer 1.5's vision_config (muse_glimmer_vision) as its
+    config.json states it, from a muse-glimmer-1.5 projector's header: its
+    sizes, its patches' side and merge, the text width it projects into
+    (projection_dim), its projector's hidden width (mm.0's rows) and its
+    LayerNorms' epsilon as the shortest decimal of the header's float32. Its
+    window and full-attention blocks are the family's (ops/GlimmerVision.hpp),
+    which no header states."""
+    if vision.require("clip.use_gelu", bool) is not True:
+        raise ModelError("unsupported GGUF vision architecture")
+    fields = {
+        "num_hidden_layers": "block_count",
+        "hidden_size": "embedding_length",
+        "num_attention_heads": "attention.head_count",
+        "intermediate_size": "feed_forward_length",
+        "out_hidden_size": "projection_dim",
+        "patch_size": "patch_size",
+        "merge_size": "spatial_merge_size",
+    }
+    result = {
+        name: vision.positive("clip.vision." + key) for name, key in fields.items()
+    }
+    projection = vision.extents.get("mm.0.weight")
+    if projection is None or len(projection) != 2:
+        raise ModelError("the muse-glimmer-1.5 projector has no mm.0.weight")
+    result.update(
+        model_type="muse_glimmer_vision",
+        hidden_act="gelu",
+        projector_hidden_size=projection[1],
+        layer_norm_eps=real(vision, "clip.vision.attention.layer_norm_epsilon"),
+    )
+    return result
+
+
 def vision_config(vision):
     kind = projector_type(vision)
     if kind == "inkling2v":
         return inkling_vision_config(vision)
+    if kind == "muse-glimmer-1.5":
+        return glimmer_vision_config(vision)
     if kind != "qwen3vl_merger" or vision.require("clip.use_gelu", bool) is not True:
         raise ModelError("unsupported GGUF vision architecture")
     fields = {
@@ -816,6 +852,11 @@ def processor_config(vision):
     if config.get("model_type") == "inkling2_vision":
         patch, temporal = config["native_patch_size"], {}
         merge = config["adapter_merge_size"]
+    elif config.get("model_type") == "muse_glimmer_vision":
+        # Two temporal slices, as its processor states; a still image is
+        # both, whose kernels preparation sums (model/GlimmerVision.hpp).
+        patch, merge = config["patch_size"], config["merge_size"]
+        temporal = {"temporal_patch_size": 2}
     else:
         patch, merge = config["patch_size"], config["spatial_merge_size"]
         temporal = {"temporal_patch_size": config["temporal_patch_size"]}

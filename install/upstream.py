@@ -534,7 +534,9 @@ def either(names):
 def read_projector(repo, name):
     """The header of the GGUF name in repo; the precision of a vision
     projector Splash loads (a clip model of BF16, F32 or F16 weights, or of
-    Q8_0 matrices beside them), else None; and how a refusal describes it,
+    Q8_0 matrices beside them, or of Q4_1 ones beside those, Muse Glimmer
+    1.5's, which its preparation dequantizes to BF16), else None; and how a
+    refusal describes it,
     ARCHITECTURE: TYPES. The tower runs in BF16 and preparation rounds no
     float weight: it converts F32 and F16 only where every value is exact,
     as in an F16 projector made from a BF16 tower, where F16 rounds the
@@ -548,8 +550,14 @@ def read_projector(repo, name):
         gguf.TENSOR_TYPES.get(kind, f"type {kind}") for kind in header.tensors.values()
     }
     precision = None
-    if architecture == "clip" and types and types <= {"BF16", "F32", "F16", "Q8_0"}:
-        precision = next(p for p in ("Q8_0", "F16", "BF16", "F32") if p in types)
+    if (
+        architecture == "clip"
+        and types
+        and types <= {"BF16", "F32", "F16", "Q8_0", "Q4_1"}
+    ):
+        precision = next(
+            p for p in ("Q4_1", "Q8_0", "F16", "BF16", "F32") if p in types
+        )
     return header, precision, f"{architecture}: {', '.join(sorted(types))}"
 
 
@@ -1112,7 +1120,7 @@ def _validate_processor(config, family):
         "image_mean": [0.5, 0.5, 0.5],
         "image_std": [0.5, 0.5, 0.5],
     }
-    if family.image_format.name == "qwen":
+    if family.image_format.name in ("qwen", "glimmer"):
         expected["temporal_patch_size"] = 2
     elif "temporal_patch_size" in config:
         raise models.ModelError("unsupported vision preprocessing configuration")

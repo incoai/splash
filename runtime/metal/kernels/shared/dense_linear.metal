@@ -9,6 +9,11 @@
 // tile and at any offset (dense_linear_metal_test). A tile reads whole row
 // tiles of its input and stores its rows alone. Grid {row tile, output
 // tile}.
+//
+// The _f16 instances read IEEE half inputs and store half rows (fp32 into a
+// residual stream): the same bytes as bf16 with three more bits of mantissa,
+// for a tower as deep as Muse Glimmer 1.5's 50 blocks, whose activations
+// rounded to bf16 carry its embeddings 3.5% from fp32 (ops/GlimmerVision.hpp).
 
 #include "metal/abi/DenseLinear.h"
 #include "metal/kernels/common/dense_epilogue.h"
@@ -20,9 +25,9 @@ using namespace mpp::tensor_ops;
 
 // A tile stores each sum through its epilogue (dense_epilogue_store).
 template <ushort TileM, ushort TileN, ushort Simdgroups,
-          DenseEpilogue Epilogue, typename Output>
+          DenseEpilogue Epilogue, typename Output, typename Input = bfloat>
 inline void dense_linear_tile(
-    device bfloat *input,
+    device Input *input,
     device bfloat *weights,
     device bfloat *bias,
     device Output *output,
@@ -33,7 +38,7 @@ inline void dense_linear_tile(
     const uint row_origin = group.x * TileM;
     const uint output_origin = group.y * TileN;
     const uint input_size = params.input_size;
-    device bfloat *rows = input + ulong(row_origin) * input_size;
+    device Input *rows = input + ulong(row_origin) * input_size;
     device bfloat *tile_weights = weights + ulong(output_origin) * input_size;
     auto a = tensor(rows,
                     dextents<int, 2>{int(input_size), TileM},
@@ -74,17 +79,18 @@ inline void dense_linear_tile(
 }
 
 #define DENSE_LINEAR_KERNEL(name, tile_m, tile_n, simdgroups, epilogue,       \
-                            output_type)                                      \
+                            output_type, input_type)                          \
 kernel void name(                                                             \
-    device bfloat *input [[buffer(0)]],                                       \
+    device input_type *input [[buffer(0)]],                                   \
     device bfloat *weights [[buffer(1)]],                                     \
     device bfloat *bias [[buffer(2)]],                                        \
     device output_type *output [[buffer(3)]],                                 \
     constant DenseLinearParams &params [[buffer(4)]],                         \
     uint2 group [[threadgroup_position_in_grid]])                             \
 {                                                                             \
-    dense_linear_tile<tile_m, tile_n, simdgroups, epilogue, output_type>(     \
-        input, weights, bias, output, params, group);                         \
+    dense_linear_tile<tile_m, tile_n, simdgroups, epilogue, output_type,      \
+                      input_type>(input, weights, bias, output, params,       \
+                                  group);                                     \
 }
 
 // The scaled residual binds its scale, bf16 of every output, before the
@@ -110,13 +116,19 @@ kernel void name(                                                             \
 // they carried most of its drift from the fp32 reference.
 #define DENSE_LINEAR_TILE(tile, tile_m, tile_n, simdgroups)                   \
 DENSE_LINEAR_KERNEL(dense_linear_##tile, tile_m, tile_n, simdgroups,          \
-                    DenseNone, bfloat)                                        \
+                    DenseNone, bfloat, bfloat)                                \
 DENSE_LINEAR_KERNEL(dense_linear_##tile##_gelu_tanh, tile_m, tile_n,          \
-                    simdgroups, DenseGeluTanh, bfloat)                        \
+                    simdgroups, DenseGeluTanh, bfloat, bfloat)                \
 DENSE_LINEAR_KERNEL(dense_linear_##tile##_gelu_erf, tile_m, tile_n,           \
-                    simdgroups, DenseGeluErf, bfloat)                         \
+                    simdgroups, DenseGeluErf, bfloat, bfloat)                 \
 DENSE_LINEAR_KERNEL(dense_linear_##tile##_residual, tile_m, tile_n,           \
-                    simdgroups, DenseResidual, float)                         \
+                    simdgroups, DenseResidual, float, bfloat)                 \
+DENSE_LINEAR_KERNEL(dense_linear_##tile##_f16, tile_m, tile_n, simdgroups,    \
+                    DenseNone, half, half)                                    \
+DENSE_LINEAR_KERNEL(dense_linear_##tile##_f16_gelu_erf, tile_m, tile_n,       \
+                    simdgroups, DenseGeluErf, half, half)                     \
+DENSE_LINEAR_KERNEL(dense_linear_##tile##_f16_residual, tile_m, tile_n,       \
+                    simdgroups, DenseResidual, float, half)                   \
 DENSE_LINEAR_SCALED_KERNEL(dense_linear_##tile##_scaled_residual, tile_m,     \
                            tile_n, simdgroups)
 

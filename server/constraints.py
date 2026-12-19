@@ -248,6 +248,11 @@ def check_capabilities(tokenizer, chat_format, ready):
             raise TokenizerContractError(
                 f"tokenizer must encode the image placeholder {pad!r} as one token"
             )
+        for token in chat_format.image_wrap or ():
+            if len(tokenizer.encode(token, add_special_tokens=False)) != 1:
+                raise TokenizerContractError(
+                    f"tokenizer must encode the image wrap token {token!r} as one token"
+                )
 
 
 def _grammar_error(error):

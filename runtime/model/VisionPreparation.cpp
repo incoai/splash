@@ -47,14 +47,106 @@ bool convert(const SourceTensor &tensor, const uint8_t *source, uint16_t *destin
   return true;
 }
 
-// A Q8_0 matrix's planes (metal/abi/QuantFormat.h): its codes and scales.
-GgufPlaneBytes q8Planes(const Section &s) { return ggufPlaneBytes(kQuantFormats[GGUF_FMT_Q80], s.rows, s.columns); }
-
 // Source bytes and patch values of one task.
 struct Staging {
   std::vector<uint8_t> source;
   std::vector<uint16_t> values;
 };
+// Q4_1 blocks: an F16 scale and minimum, then 16 bytes of 32 nibbles, the
+// low ones the block's first 16 values.
+constexpr uint64_t kQ41BlockBytes = 20;
+// The source bytes of `columns` values of a tensor a rounded section reads.
+uint64_t roundedSourceBytes(const SourceTensor &tensor, uint64_t columns) {
+  if (tensor.dtype == "Q8_0") return columns / kQ8Values * kQ8BlockBytes;
+  if (tensor.dtype == "Q4_1") return columns / kQ8Values * kQ41BlockBytes;
+  return sourceBytes(tensor, columns);
+}
+// Widens count values of an F32, F16, BF16, Q8_0 or Q4_1 tensor to floats,
+// as ggml dequantizes them.
+void widen(const SourceTensor &tensor, const uint8_t *source, float *destination, uint64_t count) {
+  const auto half = [](const uint8_t *at) {
+    _Float16 value;
+    std::memcpy(&value, at, 2);
+    return static_cast<float>(value);
+  };
+  if (tensor.dtype == "F32") {
+    std::memcpy(destination, source, count * 4);
+  } else if (tensor.dtype == "F16") {
+    for (uint64_t i = 0; i < count; ++i) destination[i] = half(source + i * 2);
+  } else if (tensor.dtype == "BF16") {
+    for (uint64_t i = 0; i < count; ++i) {
+      uint16_t bits;
+      std::memcpy(&bits, source + i * 2, 2);
+      destination[i] = widenBfloat16(bits);
+    }
+  } else if (tensor.dtype == "Q8_0") {
+    for (uint64_t b = 0; b < count / kQ8Values; ++b) {
+      const uint8_t *block = source + b * kQ8BlockBytes;
+      const float scale = half(block);
+      for (uint64_t e = 0; e < kQ8Values; ++e)
+        destination[b * kQ8Values + e] = scale * static_cast<float>(static_cast<int8_t>(block[2 + e]));
+    }
+  } else if (tensor.dtype == "Q4_1") {
+    for (uint64_t b = 0; b < count / kQ8Values; ++b) {
+      const uint8_t *block = source + b * kQ41BlockBytes;
+      const float scale = half(block), minimum = half(block + 2);
+      for (uint64_t e = 0; e < kQ8Values / 2; ++e) {
+        destination[b * kQ8Values + e] = scale * static_cast<float>(block[4 + e] & 0x0F) + minimum;
+        destination[b * kQ8Values + e + kQ8Values / 2] = scale * static_cast<float>(block[4 + e] >> 4) + minimum;
+      }
+    }
+  } else {
+    throw WeightStoreError("vision tensor of " + tensor.dtype + " in " + tensor.file->path().string() +
+                           "; a rounded section reads F32, F16, BF16, Q8_0 or Q4_1");
+  }
+}
+// The tasks that write a rounded section (Section::rounded) in batches of
+// whole rows: each input's rows widened to floats, a patch section's frames
+// summed, columns reordered by columnOrder, then rounded to BF16. Padded
+// columns are zero; padded rows are not written.
+void addRoundedTasks(uint8_t *image, const Section &s, std::vector<std::function<void(Staging &)>> &tasks) {
+  if (s.inputs.empty()) return;
+  const auto parts = static_cast<uint32_t>(s.stacked ? s.inputs.size() : 1);
+  const auto frames = static_cast<uint32_t>(s.stacked ? 1 : s.inputs.size());
+  if (frames > 1 && !s.patch) throw WeightStoreError("vision section " + s.gguf + " sums frames but is no patch");
+  if (!s.columnOrder.empty() && s.columnOrder.size() != s.columns)
+    throw WeightStoreError("vision section " + s.gguf + " column order differs from its columns");
+  const uint32_t partRows = s.rows / parts;
+  uint64_t widest = 0;
+  for (const auto &in : s.inputs) widest = std::max(widest, roundedSourceBytes(in.tensor, s.columns));
+  const auto batchRows = static_cast<uint32_t>(
+      std::clamp<uint64_t>(kLoadStepBytes / (widest + uint64_t(s.columns) * 8), 1, partRows));
+  for (uint32_t part = 0; part < parts; ++part) {
+    for (uint32_t row = 0; row < partRows; row += batchRows) {
+      const uint32_t count = std::min(batchRows, partRows - row);
+      auto *output =
+          reinterpret_cast<uint16_t *>(image + s.offset) + (uint64_t(part) * partRows + row) * s.storedColumns;
+      tasks.push_back([&s, frames, part, row, count, output](Staging &staging) {
+        std::vector<float> sums(uint64_t(count) * s.columns, 0.0F), widened(s.columns);
+        for (uint32_t frame = 0; frame < frames; ++frame) {
+          const Input &in = s.inputs[s.stacked ? part : frame];
+          const uint64_t bytes = roundedSourceBytes(in.tensor, s.columns);
+          if (staging.source.size() < count * bytes) staging.source.resize(count * bytes);
+          in.tensor.read(row * bytes, std::span(staging.source).first(count * bytes));
+          for (uint32_t r = 0; r < count; ++r) {
+            widen(in.tensor, staging.source.data() + r * bytes, widened.data(), s.columns);
+            for (uint32_t c = 0; c < s.columns; ++c) sums[uint64_t(r) * s.columns + c] += widened[c];
+          }
+        }
+        for (uint32_t r = 0; r < count; ++r) {
+          const float *from = sums.data() + uint64_t(r) * s.columns;
+          uint16_t *to = output + uint64_t(r) * s.storedColumns;
+          for (uint32_t c = 0; c < s.columns; ++c)
+            to[c] = roundBfloat16(from[s.columnOrder.empty() ? c : s.columnOrder[c]]);
+          std::fill_n(to + s.columns, s.storedColumns - s.columns, uint16_t{0});
+        }
+      });
+    }
+  }
+}
+// A Q8_0 matrix's planes (metal/abi/QuantFormat.h): its codes and scales.
+GgufPlaneBytes q8Planes(const Section &s) { return ggufPlaneBytes(kQuantFormats[GGUF_FMT_Q80], s.rows, s.columns); }
+
 
 // The tasks that write a Q8_0 matrix's planes from its rows' blocks, in
 // batches of whole rows: block g of section row n is plane record
@@ -186,8 +278,8 @@ bool q8Shape(const Section &s, size_t parts) {
 void placeQ8Matrices(Plan &plan) {
   for (Section &s : plan.sections) {
     const auto q8 = [](const Input &in) { return in.tensor.dtype == "Q8_0"; };
-    s.q8Planes = q8Shape(s, s.inputs.size()) && std::all_of(s.inputs.begin(), s.inputs.end(), q8);
-    if (s.q8Planes) continue;
+    s.q8Planes = !s.rounded && q8Shape(s, s.inputs.size()) && std::all_of(s.inputs.begin(), s.inputs.end(), q8);
+    if (s.q8Planes || s.rounded) continue;
     for (const Input &in : s.inputs)
       if (q8(in))
         throw WeightStoreError("vision tensor " + in.name + " in " + in.tensor.file->path().string() +
@@ -227,6 +319,7 @@ void writeVision(std::span<uint8_t> destination, const Plan &plan) {
   std::vector<std::function<void(Staging &)>> tasks;
   for (const auto &s : plan.sections) {
     if (s.q8Planes) addQ8Tasks(destination.data(), s, tasks);
+    else if (s.rounded) addRoundedTasks(destination.data(), s, tasks);
     else addSectionTasks(destination.data(), s, plan.patchSize * plan.patchSize, tasks);
   }
   std::vector<Staging> staging(loadThreads());

@@ -1347,6 +1347,32 @@ void validateVisionConfig(NSDictionary *vision, const ops::VisionLayout &layout,
     }
     return;
   }
+  if (layout.tower == ops::VisionTower::Glimmer) {
+    // Muse Glimmer 1.5's (muse_glimmer_vision), as its config.json states it
+    // and the installer derives it from its mmproj (install/gguf.py
+    // glimmer_vision_config): its sizes, exact-GELU MLP, LayerNorm epsilon
+    // and projector width. Its window and full-attention blocks are the
+    // family's (ops/GlimmerVision.hpp).
+    if (vision[@"model_type"])
+      requireEqual(requireString(vision, @"model_type", "vision config model_type"), "muse_glimmer_vision",
+                   sourceName(source), "vision config model_type");
+    requireNumbers(vision, sourceName(source), "vision config",
+                   {{"num_hidden_layers", layout.depth},
+                    {"hidden_size", layout.hiddenSize},
+                    {"num_attention_heads", layout.heads},
+                    {"intermediate_size", layout.intermediateSize},
+                    {"patch_size", layout.patchSize},
+                    {"merge_size", layout.spatialMerge},
+                    {"layer_norm_eps", SPLASH_GLIMMER_VISION_NORM_EPSILON}});
+    if (vision[@"out_hidden_size"])
+      requireNumbers(vision, sourceName(source), "vision config", {{"out_hidden_size", layout.outputHiddenSize}});
+    if (vision[@"projector_hidden_size"])
+      requireNumbers(vision, sourceName(source), "vision config",
+                     {{"projector_hidden_size", layout.projectorHiddenSize}});
+    requireEqual(requireString(vision, @"hidden_act", "vision config hidden_act"), "gelu", sourceName(source),
+                 "vision config hidden_act");
+    return;
+  }
   requireNumbers(vision, sourceName(source), "vision config",
                  {{"depth", layout.depth},
                   {"hidden_size", layout.hiddenSize},

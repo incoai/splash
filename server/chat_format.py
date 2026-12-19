@@ -261,6 +261,11 @@ class ChatFormat:
     # Muse Glimmer's <|start|>assistant to=RECIPIENT<|message|> blocks, to=self
     # its reasoning, to=user its answer, any other recipient a call.
     recipient_channels: bool = False
+    # The tokens around an image's widened placeholders, which its processor
+    # writes and its template does not: Muse Glimmer 1.5's <|image_start|> and
+    # <|image_end|> (transformers' MuseGlimmerProcessor.replace_image_token);
+    # None where the template writes its own.
+    image_wrap: tuple[str, str] | None = None
 
     def __post_init__(self):
         """A format frames its answer's text with a close or not at all, and
@@ -452,6 +457,9 @@ GLIMMER = ChatFormat(
     visible_tags=("<|start|>", "<|message|>", "<|eom|>"),
     message_boundary="<|eot|>",
     turn_openings=("<|start|>user", "<|start|>assistant", "<|start|>tool"),
-    image_pad=None,
+    # Its template writes an image as one <|patch|>, which preparation widens
+    # to the image's tokens between <|image_start|> and <|image_end|>.
+    image_pad="<|patch|>",
     recipient_channels=True,
+    image_wrap=("<|image_start|>", "<|image_end|>"),
 )

@@ -176,6 +176,8 @@ inline void norm_layer_row(
   }
 NORM_LAYER(norm_layer, bfloat)
 NORM_LAYER(norm_layer_f32, float)
+// Half rows, for a tower whose activations are half (Muse Glimmer 1.5's).
+NORM_LAYER(norm_layer_f16, half)
 #undef NORM_LAYER
 // Plain norms of few rows of at most 2048 columns (ops/Normalization.cpp)
 // load each row once into threadgroup memory, a vector per thread of a

@@ -73,14 +73,12 @@ UNUSABLE = {
     # format reads its channels (recipient_channels) and has no reasoning
     # switch (`reasoning_switch=False`).
     "Muse-Glimmer-30B": {
-        "--language-only",
         "--state-format",
         "--cached-states",
         "--expert-memory",
         "--ple-memory",
         "--ple-file-cache",
         "--sparse-kv-memory",
-        "--max-image-pixels",
         "--reasoning-effort",
         "--default-reasoning-effort",
         "--strict-thinking",

@@ -27,7 +27,7 @@ if __name__ == "__main__" and not __package__:
 
 from server import serve_options
 from server.chat_format import FLINT, GLIMMER, INKLING2, QWEN, ChatFormat
-from server.images import INKLING_IMAGES, QWEN_IMAGES, ImageFormat
+from server.images import GLIMMER_IMAGES, INKLING_IMAGES, QWEN_IMAGES, ImageFormat
 
 from . import models
 
@@ -207,15 +207,20 @@ FAMILIES = (
         projectors=("BF16", "F32", "F16", "Q8_0"),
         text_fallback=True,
     ),
-    # Muse-Glimmer-1.5-30B (runtime/model/Glimmer.hpp), from its GGUF, text
-    # only (its vision_config and mmproj are ignored); its draft is Meta's
-    # released DFlash2 assistant (meta-models/Muse-Glimmer-1.5-30B-assistant).
+    # Muse-Glimmer-1.5-30B (runtime/model/Glimmer.hpp), from its GGUF, with
+    # the vision tower of Meta's muse-glimmer-1.5 mmproj beside it (Q4_1 and
+    # Q8_0 matrices, dequantized to BF16 at preparation; model/GlimmerVision.hpp);
+    # its draft is Meta's released DFlash2 assistant
+    # (meta-models/Muse-Glimmer-1.5-30B-assistant). A source without a
+    # projector it takes serves text, as 1.8.2's did.
     ModelFamily(
         "Muse-Glimmer-30B",
         "meta-models/Muse-Glimmer-1.5-30B-assistant",
         GLIMMER,
         GLIMMER_SAMPLING,
-        vision=False,
+        image_format=GLIMMER_IMAGES,
+        projectors=("BF16", "F32", "F16", "Q8_0", "Q4_1"),
+        text_fallback=True,
     ),
 )
 

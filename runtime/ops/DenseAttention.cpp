@@ -25,7 +25,7 @@ uint32_t DenseAttention::paddedQueries(uint32_t rows) noexcept { return roundUp(
 uint32_t DenseAttention::paddedKeys(uint32_t rows) noexcept { return roundUp(rows, SPLASH_DENSE_ATTENTION_KEYS); }
 
 void DenseAttention::add(metal::CommandGraph &graph, const DenseAttentionTensors &tensors, uint32_t heads,
-                         uint32_t dimensions, uint32_t rows, float scale) {
+                         uint32_t dimensions, uint32_t rows, float scale, FloatOutput element) {
   const uint32_t padded = splash_dense_attention_padded(dimensions);
   requireTensor(tensors.queries, heads, paddedQueries(rows), padded, "dense attention query");
   requireTensor(tensors.keys, heads, paddedKeys(rows), padded, "dense attention key");
@@ -41,7 +41,9 @@ void DenseAttention::add(metal::CommandGraph &graph, const DenseAttentionTensors
                                     tensors.keys.rowStride,
                                     tensors.values.rowStride,
                                     tensors.output.rowStride};
-  graph.add("dense_attention_" + std::to_string(dimensions),
+  if (element == FloatOutput::Float32 || (element == FloatOutput::Float16) != (dimensions == 96))
+    throw std::invalid_argument("dense attention takes bf16 heads of 72 or 64, or half heads of 96");
+  graph.add("dense_attention_" + std::to_string(dimensions) + (element == FloatOutput::Float16 ? "_f16" : ""),
             {tensors.queries.buffer, tensors.keys.buffer, tensors.values.buffer, tensors.output.buffer}, params,
             {paddedQueries(rows) / SPLASH_DENSE_ATTENTION_ROWS, heads, 1}, {SPLASH_DENSE_ATTENTION_THREADS, 1, 1});
 }

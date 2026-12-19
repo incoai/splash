@@ -64,6 +64,9 @@ struct GlimmerLayout final : QwenHybridLayout {
   // Its text config's model type and its GGUFs' architecture.
   static constexpr std::string_view modelType = "muse_glimmer_text";
   static constexpr std::string_view ggufArchitecture = "muse-glimmer";
+  // Its vision tower (ops::kGlimmerVisionLayout), from Meta's
+  // muse-glimmer-1.5 mmproj (model/GlimmerVision.hpp).
+  static constexpr ops::VisionTower visionTower = ops::VisionTower::Glimmer;
   // What no other family's blocks do, which its target applies: the token
   // rows' unweighted RMS norm, the post-norms' epsilon and the logits'
   // multiplier before the softcap (QwenTargetDimensions::logitSoftcap).
