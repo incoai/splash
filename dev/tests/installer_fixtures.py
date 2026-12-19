@@ -36,13 +36,14 @@ INKLING = families.named("Inkling-2-Mini")
 # (Inkling 2's); an MLX config.json of one is mlx-config.json.
 GGUF_CONFIGS = (FLASH_NEXT, QWEN4, FLINT, INKLING)
 MODEL = "mlx-community/Qwen3.8-27B-4bit"
-# An MLX config.json (of a GGUF_CONFIGS family, and of Muse Glimmer, the one
-# the installer derives from its GGUF, beside its MLX mlx-config.json), a
-# DFlash2 draft config and, of Qwen3.6-35B-A3B, Muse Glimmer and the
-# GGUF_CONFIGS families, a GGUF header's architecture metadata built like the
-# family's (gguf-metadata.json) and a real GGUF's tensor table
-# (gguf-tensors.json), in the family's lower-case name. The native
-# configuration test reads the configs too.
+# An MLX config.json (of a GGUF_CONFIGS family, and of Muse Glimmer and its
+# 1.5, the ones the installer derives from their GGUFs, beside their MLX
+# mlx-config.json — 1.5's MLX pair is 1.0's at its window), a DFlash2 draft
+# config and, of Qwen3.6-35B-A3B, Muse Glimmer and the GGUF_CONFIGS families,
+# a GGUF header's architecture metadata built like the family's
+# (gguf-metadata.json) and a real GGUF's tensor table (gguf-tensors.json), in
+# the family's lower-case name. The native configuration test reads the
+# configs too.
 CONFIGS = Path(__file__).resolve().parent / "fixtures" / "model-configs"
 # The commit the main branch of every family's draft repository names.
 DRAFT_COMMIT = "d" * 40
@@ -78,7 +79,9 @@ def safetensors_tensors(family):
     (8f55c0174eea), Flint's mlx-community/flint-mixed-3-4bit (b1c305855ae7),
     Muse Glimmer's mlx-community/Muse-Glimmer-30B-4bit (3e7677d7a40d) and
     Inkling-2-Mini's release, thinkingmachines/Inkling-2-Mini (fcd43a4241eb),
-    whose config.json the family's fixture is."""
+    whose config.json the family's fixture is. Muse Glimmer 1.5's is 1.0's:
+    1.5 changes no weight of 1.0's, and no MLX conversion of 1.5 has been
+    read; re-cut it from a release's when one is."""
     tensors = {}
     for name, dtype, shape, *runs in family_config(family, "mlx-tensors.json"):
         layers = [n for run in runs[0] for n in range(*run)] if runs else [None]
