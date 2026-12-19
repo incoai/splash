@@ -669,11 +669,7 @@ void writeScheduler(json::Writer &w, const engine::EngineSnapshot &core, uint32_
       for (uint32_t width = 1; width <= lanes; ++width)
         w.key("b" + std::to_string(width)).value(scheduler.decodeBatchesByWidth[width - 1]);
     });
-    w.field("decode_gap_target_ms", scheduler.decodeGapTargetMilliseconds)
-        .field("prefill_unit_target_ms", scheduler.unitTargetMilliseconds)
-        .field("long_prompt_share", scheduler.longPromptShare)
-        .field("decode_cycle_bound_ms", scheduler.decodeCycleBoundMilliseconds)
-        .key("contended_prefill_ms");
+    w.field("decode_gap_target_ms", scheduler.decodeGapTargetMilliseconds).key("contended_prefill_ms");
     writeLatency(w, scheduler.contendedPrefill);
     w.field("prefill_units", scheduler.prefillUnits)
         .field("pass_commands", scheduler.passCommands)

@@ -277,8 +277,8 @@ public:
   // retries as they land. Never where the exchange is not the cache's to
   // pay: critical pressure, no measure of the host, or a deficit, which the
   // host's pass meets first.
-  [[nodiscard]] bool exchangeFits(const ClaimSpec &spec, const StartExchange &exchange, uint64_t bytes = 0,
-                                  ClaimId claim = {});
+  [[nodiscard]] bool exchangeFitsElseWritesAhead(const ClaimSpec &spec, const StartExchange &exchange,
+                                                 uint64_t bytes = 0, ClaimId claim = {});
   // What free() would find for such a claim, up to `enough`, taking nothing
   // and leaving the chains `kept` (VictimQuery::kept).
   [[nodiscard]] uint64_t available(const ClaimSpec &spec, const Need &need, const RestoredChains *kept = nullptr) const;

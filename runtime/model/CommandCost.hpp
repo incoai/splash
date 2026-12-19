@@ -34,7 +34,7 @@ struct CommandLimits final {
                                  // split the least rows of a chunk it takes (ops::AneFfn::minimumRows), as fewer
                                  // run the FFN on the GPU alone at another cost a row; else 1. Planning prices
                                  // commands below it and from it by lines of their own (Scheduler::lineOf), and
-                                 // floors contended units at it (Scheduler::cutRows)
+                                 // cuts a contended prompt by it (Scheduler::cutRows)
   uint32_t lanesPastChunk = 1;   // lanes whose rows may run past a chunk as the lanes fill the chunks in order: 1
                                  // with GDN state, whose prefill group has one scratch cell for the state between a
                                  // lane's parts (ExecutionLimits::prefillTokenBudget), else every lane

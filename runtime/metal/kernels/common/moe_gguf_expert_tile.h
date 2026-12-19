@@ -3,18 +3,21 @@
 #include "metal/kernels/common/gguf_staged_tile.h"
 #include "metal/kernels/common/moe_expert_slab.h"
 
-// The column tile of an expert pass (moe_column_tile below): each lane's sums of one column over the live rows, in
-// the run-time format `format` among those `formats` switches to. Out of line, as the gate/up pass's moe_gate_up_column
-// is: inlined beside the staged tile, a 10-core M4 (Apple9) under shader validation summed one element of the down
-// pass's staged accumulator wrongly once the pass decoded its formats alone (moe_gguf.metal's moe_formats).
-template <class Formats, class Input>
-__attribute__((noinline)) void moe_expert_column(uint format, Input x, uint rows, uint input_size,
-                                                 device uchar *w0, device uchar *w1, device uchar *meta, uint column,
-                                                 uint g_begin, uint g_end, threadgroup half2 *tl, uint thread_index,
-                                                 uint threads, thread float (&sums)[GGUF_COLUMN_ROWS],
-                                                 Formats formats) {
-  column_dot_any<GGUF_COLUMN_ROWS>(format, x, rows, input_size, w0, w1, meta, column, g_begin, g_end, tl,
-                                   thread_index, threads, sums, formats);
+// The column tile of an expert pass (moe_column_tile): a lane's sums of one column (column_dot_rows) over the tile's
+// `rows` live rows, live row r at row_at(r), in the run-time format of `s` among those `formats` switches to, after the
+// pass filled its pair table in `table`. Out of line: inlined beside the staged tile, a 10-core M4 (Apple9) under
+// shader validation summed one element of the staged accumulator wrongly once the passes decoded their formats alone
+// (moe_gguf.metal's moe_formats), the same kernels right without validation. row_at holds copies of the row pointers
+// and of K: by reference they lie in the pass's thread memory, and under shader validation the matrix tile's down
+// threadgroups then read zeros for their second column tile on, of every tile of up to 16 rows (Apple10 and Apple11,
+// macOS 27).
+template <class Formats, class RowAt>
+__attribute__((noinline)) void moe_column_sums(Formats formats, RowAt row_at, uint rows, uint K, MoeGgufSegment s,
+                                               uint column, threadgroup half2 *table,
+                                               thread float (&sums)[GGUF_COLUMN_ROWS]) {
+  formats(s.format, [&](auto f) {
+    column_dot_rows<decltype(f), GGUF_COLUMN_ROWS>(row_at, rows, K, s.w0, s.w1, s.meta, column, 0, K / 32, table, sums);
+  });
 }
 
 // A chained down tile can read only its own live rows: the next expert
@@ -32,8 +35,7 @@ inline auto moe_tile_input_rows(uint live) {
 // ops::kCompiledMoeRoutings), in the format the tile picks at run time (within -11..+8% of a dispatch per format). Two
 // simdgroups each stream their own 32 columns through the decode tile, grid (N / 64, tiles), on 8-row tiles (decode
 // steps, short prefill chunks), 16-row tiles (those steps of a target with oQh experts, for its layers of other
-// formats), 32-row tiles (longer chunks) or 64-row tiles (an M5 Pro's chunks whose routes average 64 an expert and
-// which the matrix tile does not take, ops::selectMoe), where a tile runs the 8-, 16-, 32- or 64-row matmul that holds
+// formats) or 32-row tiles (longer chunks, ops::selectMoe), where a tile runs the 8-, 16- or 32-row matmul that holds
 // its live rows (moe_live_rows): an expert's last tile is mostly partial. Each matmul sums a row's products over each
 // 32-input step as the others do and the steps in one order, so a row's output is the same bits on every tile. An
 // expert's only tile of at most GGUF_COLUMN_ROWS live rows runs the column tile instead
@@ -66,9 +68,13 @@ inline void moe_gguf_expert_tile(Input input, device const MoeTileDescriptor *ti
   const uint steps = p.input_size / GGUF_STAGED_STEP;
   threadgroup half *my = stage + simd_group * kStagedSimdgroupStage;
   if (column_tiles && moe_column_tile(tiles, t)) {
+    formats(s.format, [&](auto f) {
+      quant_pair_table<decltype(f)>(tl, simd_group * 32 + simd_lane, GGUF_STAGED_THREADS);
+    });
+    const uint K = p.input_size;
     float sums[GGUF_COLUMN_ROWS];
-    moe_expert_column(s.format, x, tile.rows, p.input_size, s.w0, s.w1, s.meta, origin + simd_lane, 0, steps, tl,
-                      simd_group * 32 + simd_lane, GGUF_STAGED_THREADS, sums, formats);
+    moe_column_sums(formats, [x, K](uint row) { return x + ulong(row) * K; }, tile.rows, K, s, origin + simd_lane, tl,
+                    sums);
     for (uint row = 0; row < tile.rows; ++row)
       store(out + ulong(row) * p.output_size + origin + simd_lane, sums[row] * scale);
     return;
@@ -77,7 +83,7 @@ inline void moe_gguf_expert_tile(Input input, device const MoeTileDescriptor *ti
     constexpr ushort R = decltype(rows)::value;
     auto acc = staged_accumulator<R, GGUF_STAGED_COLUMNS, GGUF_STAGED_STEP>(x, p.input_size, my);
     gguf_zero(acc);
-    staged_accumulate_any<R, GGUF_STAGED_COLUMNS, GGUF_STAGED_STEP, 1>(
+    staged_accumulate_any<R, GGUF_STAGED_COLUMNS, GGUF_STAGED_STEP>(
         s.format, x, s.w0, s.w1, s.meta, p.input_size, origin, my, tl, simd_group * 32 + simd_lane, simd_lane,
         0, steps, 0, acc, formats, moe_tile_input_rows<R, Chained>(tile.rows));
     // A tile of R live rows stores its sums as they are. A partial tile parks
@@ -94,6 +100,10 @@ inline void moe_gguf_expert_tile(Input input, device const MoeTileDescriptor *ti
     static_assert(R * GGUF_STAGED_COLUMNS * sizeof(bfloat) <= kStagedSimdgroupStage * sizeof(half),
                   "the sums fit a stage");
     threadgroup bfloat *park = reinterpret_cast<threadgroup bfloat *>(my);
+    // Past the products, of the stage the park takes, a threadgroup barrier before the lanes go on, as the prompt
+    // attention's steps (splash_attention_chunk_split): a partial tile's simdgroups all park, as tile.rows is the
+    // threadgroup's.
+    threadgroup_barrier(mem_flags::mem_threadgroup);
     gguf_elements(acc, [&](uint row, uint column, float v) {
       park[row * GGUF_STAGED_COLUMNS + column] = bfloat(v * scale);
     });

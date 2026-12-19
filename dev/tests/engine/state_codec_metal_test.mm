@@ -12,9 +12,9 @@
 // as the reference codes them, whether the codec coded it or the decode fold
 // that stores a reply state's codes (state_code_pair, through
 // state_codec_test.metal's kernel).
+#include "Bfloat16.hpp"
 #include "metal/CommandGraph.hpp"
 #include "metal/MetalBackend.hpp"
-#include "model/Bfloat16.hpp"
 #include "ops/StateCodec.hpp"
 
 #include "StateCodecReference.hpp"

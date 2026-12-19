@@ -233,7 +233,8 @@ uint32_t Linear::storageRows(uint32_t rows, ProjectionShape shape) const {
   UnitFormats unit = unitFormats(shape);
   // Past the matrix tile's first row group a plan of other formats than the
   // shape names may run the prefill tile (prefillTakes).
-  uint32_t storage = calibration_.projection.matrixSplits && rows > kMatrixGroupRows ? prefillStorageRows(rows) : 0;
+  uint32_t storage =
+      calibration_.matmulLanes == MatmulLanes::Quads && rows > kMatrixGroupRows ? prefillStorageRows(rows) : 0;
   for (const auto epilogue : {LinearEpilogue::None, LinearEpilogue::GateUp, LinearEpilogue::UpWithGate}) {
     if ((epilogue == LinearEpilogue::GateUp && rows > kMaximumDecodeTileRows) ||
         (epilogue == LinearEpilogue::UpWithGate && !shape.loraValues))
@@ -373,7 +374,7 @@ LinearScratchSize Linear::scratchSize(ProjectionShape shape, uint32_t rows) cons
   };
   const uint32_t decodeRows = std::max(kMaximumStagedRows, decodeTileRows(calibration_.projection, step_));
   for (uint32_t count = 1; count <= std::min(rows, decodeRows); ++count) decodePlans(count);
-  if (calibration_.projection.matrixSplits)
+  if (calibration_.matmulLanes == MatmulLanes::Quads)
     for (uint32_t count = kMaximumStagedRows + kMatrixGroupRows; count < rows; count += kMatrixGroupRows)
       decodePlans(count);
   if (rows > decodeRows) decodePlans(rows);
@@ -497,7 +498,7 @@ LinearInput Linear::swiGluInput(const SwiGluProjections &ffn, uint32_t rows, uin
 uint64_t Linear::gateUpWorkspace(ProjectionShape shape, uint32_t maximumRows) const {
   uint32_t storage = 0;
   // The fewest rows past which a plan may run the prefill tile.
-  const uint32_t decodeTiles = calibration_.projection.matrixSplits ? kMatrixGroupRows : kMaximumStagedRows;
+  const uint32_t decodeTiles = calibration_.matmulLanes == MatmulLanes::Quads ? kMatrixGroupRows : kMaximumStagedRows;
   for (uint32_t rows = 1; rows <= maximumRows; ++rows) {
     const LinearEpilogue epilogue = rows <= kMaximumDecodeTileRows ? LinearEpilogue::GateUp : LinearEpilogue::UpWithGate;
     storage = std::max({storage, rows > decodeTiles ? prefillStorageRows(rows) : stagedStorageRows(rows, true),

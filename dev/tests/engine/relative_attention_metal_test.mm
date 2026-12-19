@@ -67,8 +67,8 @@ constexpr uint32_t kLaneRows = ops::kNarrowLaneRows;
 // The layer under test is the second of a pool's two.
 constexpr uint32_t kLayer = 1;
 // A sliding layer's variant and a full layer's.
-constexpr ops::RelativeAttentionVariant kSliding{.windowTokens = kWindow, .positionScaled = false};
-constexpr ops::RelativeAttentionVariant kFull{.windowTokens = 0, .positionScaled = true};
+constexpr ops::RelativeAttentionVariant kSliding{.windowTokens = kWindow};
+constexpr ops::RelativeAttentionVariant kFull{.windowTokens = 0};
 // Sinks below, inside and above the scores, and above every score: a row's
 // head h takes kSinks[(h + row) % 4] and a quarter for each four heads before
 // it, so that each row's and head's sink is its own.
@@ -367,9 +367,12 @@ Step makeStep(metal::MetalBackend &backend, const Case &data, uint32_t first, ui
 }
 
 // A step's plan on this device, or at `splits` a part, in the workspaces the
-// runtime holds for it, two lanes' at least, its INT8 pages scored with INT8
-// queries or never, as the case says; with passPages, that of a device whose
-// caches hold so many pages and which few parts fill.
+// runtime holds for it: a decode step's its lanes' own
+// (Inkling2LoopTarget's), in which the plan caps a lane's splits, or two
+// lanes' where `splits` forces more than one lane's holds; a prompt chunk's
+// sequences' each, two at least. Its INT8 pages are scored with INT8 queries
+// or never, as the case says; with passPages, the plan is that of a device
+// whose caches hold so many pages and which few parts fill.
 ops::RelativeAttentionPlan planOf(const metal::MetalBackend &backend, const Case &data, const Step &step,
                                   ops::StepKind kind, std::optional<uint32_t> splits = std::nullopt,
                                   uint32_t passPages = 0) {
@@ -383,7 +386,7 @@ ops::RelativeAttentionPlan planOf(const metal::MetalBackend &backend, const Case
   const uint32_t lanes = std::max(data.lanes, 2u);
   const ops::AttentionWorkspace sequence = RelativeAttention::sequenceWorkspace(data.layout);
   const ops::AttentionWorkspace workspace =
-      decode ? RelativeAttention::stepWorkspace(data.layout, lanes)
+      decode ? RelativeAttention::stepWorkspace(data.layout, splits ? lanes : data.lanes)
              : ops::AttentionWorkspace{sequence.partialsBytes * lanes, sequence.statisticsBytes * lanes};
   return RelativeAttention::plan(sequencesOf(data, step), data.layout, calibration, ops::Int8Activations::On, workspace,
                                  data.variant, kind, splits);
@@ -549,15 +552,16 @@ StoredKv stored(const Case &data, uint32_t lane, uint32_t first, uint32_t end) {
 Reference reference(const Case &data, const Step &step, const StoredKv &kv, uint32_t lane, uint32_t row,
                     uint32_t head) {
   const uint32_t absolute = step.first + row;
-  const double scale =
-      data.variant.positionScaled ? logScale(data.histories[lane] + step.depth(lane, row)) : 1.0;
+  // A full layer's are position-scaled, a sliding layer's not.
+  const bool positionScaled = !data.variant.windowTokens;
+  const double scale = positionScaled ? logScale(data.histories[lane] + step.depth(lane, row)) : 1.0;
   const auto prepared = [&](uint32_t count, double clip, auto value) {
     std::vector<double> values(count);
     for (uint32_t i = 0; i < count; ++i) values[i] = value(i);
     const double factor = clipFactor(values, clip);
     for (double &v : values) {
       v = bf16(float(v * factor));
-      if (data.variant.positionScaled) v = bf16(float(v * scale));
+      if (positionScaled) v = bf16(float(v * scale));
     }
     return values;
   };
@@ -622,8 +626,11 @@ std::vector<uint32_t> checkedRows(uint32_t position, uint32_t rows) {
 
 // Each checked output against the reference, gated by its head's gate: within
 // the bf16 rounding of the probabilities (2^-9 of the mass, twice over) and of
-// the attention row, both times the gate, and of the gated row. Returns the
-// largest error in units of that bound.
+// the attention row, both times the gate, and of the gated row. The kernel's
+// FP16 biases (relative_attention_part.h: a weight off by a factor of at most
+// e^(1/256) for biases of 8 to 16, e^(1/128) past 16, where a full layer's
+// position scale takes a model's past 8K tokens, by 1.35 at 256K) have no term
+// of their own. Returns the largest error in units of that bound.
 double checkOutput(const Case &data, const Step &step, const std::string &what) {
   double largest = 0;
   for (uint32_t lane = 0; lane < data.lanes; ++lane) {
@@ -778,6 +785,39 @@ void checkDecode(metal::MetalBackend &backend, kv::Format format, bool int8Queri
             << ": largest error " << largest << " of its bound PASS\n";
 }
 
+// A sliding layer whose window holds a step's whole history attends as a full
+// layer does, bit for bit, at one split count, as both read the same pages in
+// the same splits: chains of lanes of the narrow cap's rows and trees of a
+// verify block's rows after histories of none to 1015 tokens, and prompt
+// chunks of 600 rows from position 0 and of 24 after 900, all within the
+// window and short of the positions a full layer scales.
+void checkWindowWithinHistory(metal::MetalBackend &backend, kv::Format format, bool int8Queries) {
+  constexpr uint32_t kSplits = 2;
+  const auto outputs = [&](ops::RelativeAttentionVariant variant, ops::StepKind kind, std::vector<uint32_t> histories,
+                           uint32_t rows, bool trees) {
+    const auto lanes = uint32_t(histories.size());
+    const Case data = makeCase(backend, format, int8Queries, variant, lanes, rows, std::move(histories));
+    const Step step =
+        makeStep(backend, data, 0, rows, (rows + kPageTokens - 1) / kPageTokens * kPageTokens,
+                 trees ? treesOf(lanes, rows) : std::vector<Tree>{});
+    run(backend, data, step, planOf(backend, data, step, kind, kSplits));
+    const auto *begin = contents<uint16_t>(step.output);
+    return std::vector<uint16_t>(begin, begin + step.output.sizeBytes() / 2);
+  };
+  const auto same = [&](ops::StepKind kind, std::vector<uint32_t> histories, uint32_t rows, bool trees) {
+    return outputs(kSliding, kind, histories, rows, trees) == outputs(kFull, kind, histories, rows, trees);
+  };
+  const std::vector<uint32_t> within{0, 31, 500, 1015, 1, 300, 700, 1008};
+  require(same(ops::StepKind::Decode, within, kLaneRows, false),
+          "a sliding layer's decode within its window differs from a full layer's");
+  require(same(ops::StepKind::Decode, {0, 31, 500, 1008}, SPLASH_TARGET_VERIFY_ROWS, true),
+          "a sliding layer's tree decode within its window differs from a full layer's");
+  require(same(ops::StepKind::Prefill, {0}, 600, false) && same(ops::StepKind::Prefill, {900}, 24, false),
+          "a sliding layer's prefill within its window differs from a full layer's");
+  std::cout << "windows within the history " << label(format, int8Queries)
+            << ": bit for bit a full layer's PASS\n";
+}
+
 // A row's bits are its own: each lane's output in a step of lanes of unequal
 // rows, whatever rows its neighbours take, at one split count.
 void checkNeighbours(metal::MetalBackend &backend, kv::Format format, bool int8Queries,
@@ -841,7 +881,8 @@ void checkPlans(const metal::MetalBackend &backend) {
                                             (history + rows + kPageTokens - 1) / kPageTokens);
   };
   const std::array prompt{chunk(5000, 300)}, few{chunk(5000, 3)};
-  const std::string pairs = device.relativePairs ? "_pairs" : "";
+  const bool quads = device.matmulLanes == ops::MatmulLanes::Quads;
+  const std::string pairs = quads ? "" : "_pairs";
   for (const kv::Format format : {kv::Format::Int8, kv::Format::BFloat16}) {
     const kv::Layout layout = layoutOf(format);
     const std::string name(kv::formatFacts(format)->kernelPrefix);
@@ -864,9 +905,16 @@ void checkPlans(const metal::MetalBackend &backend) {
                   chunks.parts(chunks.sequences()[0]) == 29 && chunks.dispatches().size() == 1 &&
                   chunks.dispatches()[0].slots == 29 * kKvHeads * chunks.sequences()[0].splits,
               "a prompt chunk's plan is not its parts'");
-      require(of(prompt, 1, ops::StepKind::Prefill).pipeline() ==
-                  "relative_attention_" + std::string(format == kv::Format::Int8 ? "q8q" : "bf16") + pairs + window,
-              "INT8 queries score INT8 pages alone");
+      // INT8 queries score INT8 pages alone, in the quads layout alone: a row
+      // of pairs that asks for them is refused.
+      if (quads || format != kv::Format::Int8)
+        require(of(prompt, 1, ops::StepKind::Prefill).pipeline() ==
+                    "relative_attention_" + std::string(format == kv::Format::Int8 ? "q8q" : "bf16") + pairs + window,
+                "INT8 queries score INT8 pages alone");
+      else
+        rejects([&] { static_cast<void>(of(prompt, 1, ops::StepKind::Prefill)); },
+                "no relative attention kernel scores INT8 queries",
+                "a row of pairs planned INT8 queries, which no kernel of its lanes scores");
       require(of(few, ops::kNever, ops::StepKind::Prefill).sequences()[0].splits >= chunks.sequences()[0].splits,
               "fewer rows take fewer splits of one history");
       for (const uint32_t cap : {kLaneRows, uint32_t{SPLASH_TARGET_VERIFY_ROWS}}) {
@@ -895,11 +943,8 @@ void checkPlans(const metal::MetalBackend &backend) {
                         ops::StepKind step, ops::AttentionWorkspace held) {
     return RelativeAttention::plan(sequences, layout, device, ops::Int8Activations::On, held, variant, step);
   };
-  for (const ops::RelativeAttentionVariant variant :
-       {ops::RelativeAttentionVariant{}, ops::RelativeAttentionVariant{.windowTokens = kWindow, .positionScaled = true},
-        ops::RelativeAttentionVariant{.windowTokens = 512}})
-    rejects([&] { static_cast<void>(plan(prompt, variant, ops::StepKind::Prefill, capacity)); },
-            "no relative attention kernel", "a variant no layer attends was planned");
+  rejects([&] { static_cast<void>(plan(prompt, {.windowTokens = 512}, ops::StepKind::Prefill, capacity)); },
+          "no relative attention kernel", "a window no layer attends was planned");
   for (const uint32_t cap : {kLaneRows + 1, uint32_t{SPLASH_TARGET_VERIFY_ROWS} + 1})
     rejects(
         [&] {
@@ -933,10 +978,10 @@ int main(int argc, char **argv) {
     require(argc == 2, "usage: relative-attention METALLIB");
     metal::MetalBackend backend(argv[1]);
     checkPlans(backend);
-    const bool int8 = backend.capabilities().gpuClass() != GpuClass::Apple9;
+    const bool int8 = ops::KernelCalibration::of(backend.capabilities()).matmulLanes == ops::MatmulLanes::Quads;
     for (const auto &[format, int8Queries] : {std::pair{kv::Format::Int8, false}, std::pair{kv::Format::Int8, true},
                                               std::pair{kv::Format::BFloat16, false}}) {
-      // No Apple9 GPU scores INT8 queries.
+      // INT8 queries run in the quads layout alone (no Apple9 GPU scores them).
       if (int8Queries && !int8) continue;
       // Sliding layers: prompt chunks from position 0 and after cached
       // prefixes on either side of the window (its start's page entries of
@@ -958,10 +1003,12 @@ int main(int argc, char **argv) {
       // Decode steps, before, at and past the window and the extent, and past
       // 8192: chains of one to four lanes of the narrow cap's rows, and of a
       // row a lane (a cycle without a draft); trees of the narrow cap and of a
-      // verify block's rows, whole and of fewer rows on the device; a full
-      // batch of lanes at the same histories in turn; and every split count,
-      // of rows on two pages, which at some are two splits', each of which
-      // stores its own page's.
+      // verify block's rows, whole and of fewer rows on the device; a lone
+      // lane of a verify block's rows after a long history, a server's of
+      // one lane (--max-concurrent-requests 1), whose workspace of one lane
+      // caps its splits; a full batch of lanes at the same histories in
+      // turn; and every split count, of rows on two pages, which at some are
+      // two splits', each of which stores its own page's.
       for (const auto variant : {kSliding, kFull}) {
         constexpr std::array<uint32_t, 4> kHistories{0, 1020, 1031, 9000};
         constexpr std::array<uint32_t, 4> kTrees{3, 1015, 2000, 8190};
@@ -978,6 +1025,8 @@ int main(int argc, char **argv) {
         checkDecode(backend, format, int8Queries, variant, kTrees, kWide, std::array<uint32_t, 4>{9, 1, 16, 12}, true);
         checkDecode(backend, format, int8Queries, variant, kTrees, kWide, std::array<uint32_t, 4>{16, 2, 3, 2}, true,
                     {}, true);
+        checkDecode(backend, format, int8Queries, variant, std::array<uint32_t, 1>{20000}, kWide,
+                    std::array<uint32_t, 1>{kWide}, true);
         checkDecode(backend, format, int8Queries, variant, test::tiled(kEvery, SPLASH_MAXIMUM_BATCH_WIDTH), kLaneRows,
                     test::tiled(kEight, SPLASH_MAXIMUM_BATCH_WIDTH), true);
         std::vector<uint32_t> splits(SPLASH_RELATIVE_ATTENTION_SPLITS);
@@ -987,6 +1036,7 @@ int main(int argc, char **argv) {
                       std::array<uint32_t, 1>{cap}, true, splits);
         checkNeighbours(backend, format, int8Queries, variant);
       }
+      checkWindowWithinHistory(backend, format, int8Queries);
     }
     for (const kv::Format format : {kv::Format::Int8, kv::Format::BFloat16})
       for (const uint32_t cap : {kLaneRows, uint32_t{SPLASH_TARGET_VERIFY_ROWS}})

@@ -9966,13 +9966,14 @@ void testAnInPlaceTakeCreditsNoLandingPastItsFirstStep() {
   spill.cache.checkInvariants();
 }
 
-// One unrelated page may go. A claim for two must leave it alone when
-// the other pages lead to a point somebody reads, writes or will write, and
-// when they have no copy: an idle chain with no copy pays once it is
-// written, its leaf's copy starting for the exchange that lacked it.
-void testAnImmediateExchangeKeepsTheAncestorsOfABusyPoint() {
+// An immediate exchange for two pages beside one unrelated page that may go
+// and a chain at each point; with `writesAhead`, beside the idle chain with
+// no copy alone (Point::Cold), and on to what the cache then writes for it.
+void exchangesBesideAPoint(bool writesAhead) {
   enum class Point { Cold, Read, Writing, Closed, Copied, Staged };
   for (const Point point : {Point::Cold, Point::Read, Point::Writing, Point::Closed, Point::Copied, Point::Staged}) {
+    if (writesAhead && point != Point::Cold)
+      continue;
     test::TestKvTier tier;
     test::TestKvStorage storage{6, 100, 1};
     KvPool pool(storage, 5);
@@ -10038,7 +10039,7 @@ void testAnImmediateExchangeKeepsTheAncestorsOfABusyPoint() {
               point == Point::Cold ? "an exchange gave up an idle chain with no copy"
                                    : "a busy chain paid for an exchange or cost an unrelated page");
     }
-    if (point != Point::Cold)
+    if (!writesAhead)
       continue;
     // The idle chain's leaf is written for the exchange, which takes nothing
     // meanwhile; as the copy lands its page pays, and the next turn still
@@ -10059,6 +10060,15 @@ void testAnImmediateExchangeKeepsTheAncestorsOfABusyPoint() {
             "the exchange was not paid once the chain was written, or the chain was lost");
   }
 }
+
+// One unrelated page may go. A claim for two must leave it alone when
+// the other pages lead to a point somebody reads, writes or will write, and
+// when they have no copy.
+void testAnImmediateExchangeKeepsTheAncestorsOfABusyPoint() { exchangesBesideAPoint(false); }
+
+// An idle chain with no copy pays once it is written, its leaf's copy
+// starting for the exchange that lacked it (Cache::writeAhead).
+void testAnExchangeHasTheIdleChainItLacksWritten() { exchangesBesideAPoint(true); }
 
 // A leaf a disk subtree depends on, which a tier that takes no writes lets go with that subtree, goes
 // while a state's write is in flight elsewhere, as the count reaches its page; it stays while the state
@@ -10577,6 +10587,7 @@ int main() {
     testAReleaseNetsTheLandingAnEarlierTakeCredited();
     testAnInPlaceTakeCreditsNoLandingPastItsFirstStep();
     testAnImmediateExchangeKeepsTheAncestorsOfABusyPoint();
+    testAnExchangeHasTheIdleChainItLacksWritten();
     testADiskSubtreeGoesBesideAStateWriteElsewhere();
     testADemotionStartedBeforeItsChildsCountsNoLanding();
     testAPointTheQuotaLeftHistoryCountsWithTheQuota();

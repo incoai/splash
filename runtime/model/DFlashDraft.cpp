@@ -156,6 +156,11 @@ DFlashDraft::DFlashDraft(const DFlashDraftWeights &weights,
     vocabularies_.push_back({whole, whole.rows(finish.tokens), head});
     return;
   }
+  // Each vocabulary's head is planned as the subset's, which refuses one of
+  // more rows (Projection::plannedAs): the narrower subset's and the rows the
+  // subset adds are a part of it (above), and the rows the whole vocabulary
+  // adds are fewer where the subset holds more than half of the vocabulary,
+  // as a Qwen draft's does (99,712 rows past its 148,608).
   for (const ops::DraftVocabulary tokens : {narrowSubset, subset, whole}) {
     if (tokens == whole && vocabularies_.empty()) continue;
     const std::array<ops::Projection::RowRange, 2> added =

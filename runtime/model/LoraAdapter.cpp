@@ -1,7 +1,7 @@
 #include "model/LoraAdapter.hpp"
 
+#include "Bfloat16.hpp"
 #include "metal/abi/Gguf.h"
-#include "model/Bfloat16.hpp"
 #include "model/GgufImage.hpp"
 #include "model/SafetensorsCheckpoint.hpp"
 #include "model/WeightStore.hpp"
@@ -363,7 +363,7 @@ std::vector<float> values(const SourceTensor &tensor) {
     for (uint64_t i = 0; i < count; ++i) {
       uint16_t bits = 0;
       std::memcpy(&bits, bytes.data() + 2 * i, 2);
-      result[i] = half ? static_cast<float>(std::bit_cast<_Float16>(bits)) : std::bit_cast<float>(uint32_t{bits} << 16);
+      result[i] = widenFloat16(bits, half);
     }
   }
   for (const float value : result)

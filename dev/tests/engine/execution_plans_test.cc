@@ -300,12 +300,12 @@ void ggufMoePlans() {
     for (uint32_t lanes = 1; lanes <= 4; ++lanes) {
       const MoePlan plan = plans.moe(shape, kRouterFormat, lanes * 8, StepKind::Decode);
       require(plan.tileRows() == tile(lanes * 8) && plan.readsInPlace() == (family != 9 || lanes == 1) &&
-                  plan.configuration().ggufRouterTile == FloatTile::Simdgroup,
+                  plan.configuration().router.tile == FloatTile::Simdgroup,
               "GGUF MoE decode plan left its tiles");
       covers(plans.moeWorkspace(shape, kRouterFormat, kStepRows, StepKind::Decode), plan.workspace(), 1, kMoeWorkspaceFields);
     }
     // Prefill chunks take the same tiles. The router's float tile follows
-    // selectFloatTile and the router's format (32 assumed cores: the neural
+    // selectFloatPlan and the router's format (32 assumed cores: the neural
     // accelerator from 321 rows of BF16 values, 449 of F32 values and 705 of
     // a quantized format's rows, never on Apple9).
     for (const auto [routerFormat, first] :
@@ -315,7 +315,7 @@ void ggufMoePlans() {
       for (uint32_t rows : {1U, 8U, 17U, 32U, 33U, 100U, 256U, 257U, 320U, 321U, 448U, 449U, 704U, 705U, 2048U}) {
         const MoePlan plan = plans.moe(shape, routerFormat, rows, StepKind::Prefill);
         const FloatTile router = family != 9 && rows >= first ? FloatTile::NeuralAccelerator : FloatTile::Simdgroup;
-        require(plan.tileRows() == tile(rows) && plan.configuration().ggufRouterTile == router,
+        require(plan.tileRows() == tile(rows) && plan.configuration().router.tile == router,
                 "GGUF MoE prefill plan left its tiles");
         covers(bound, plan.workspace(), 1, kMoeWorkspaceFields);
       }
@@ -329,56 +329,42 @@ void ggufMoePlans() {
     require(plans.moeWorkspace(shape, kRouterFormat, 2048, StepKind::Prefill) == devicePlans,
             "GGUF MoE prefill bound is not the bound of the device's plans");
   }
-  // The M5 Pro from 20 cores (Apple10, up to 31) runs a prefill chunk whose
-  // routes average MoeCalibration::wideTileRoutes (64) or more an expert on
-  // 64-row tiles, 2048 rows of 8 of 256 experts, where its experts keep the
-  // staged passes (oQh ones, MoeShape::trellisExperts); others' run the matrix
-  // tile on 32-row ones. Its decode steps and shorter chunks run as every GPU's
-  // do; the 16-core, the 10-core M5, the M5 Max, the M6 and Apple9 keep 32-row
-  // tiles. The prefill bound holds the 64-row plans.
+  // Every GPU runs a prefill chunk's expert passes on 32-row tiles, those of a
+  // target of oQh experts (MoeShape::trellisExperts), which keep the staged
+  // passes, too, and the prefill bound holds the plans of each.
   MoeShape oqh = shape, codes = shape;
   oqh.trellisExperts = true;
   codes.experts = 128;
-  // Flint's routing (a sigmoid router's top 6 of 256 experts and two ungated
-  // shared slices) takes 64-row tiles on no device, and a plan of it on them
-  // throws, as one of any routing but one shared slice's: its passes have no
-  // 64-row kernels.
-  MoeShape flint = shape;
-  flint.expertsPerToken = 6;
-  flint.router = MoeRouter::SigmoidNormalized;
-  flint.sharedSlices = 2;
-  flint.sharedGate = false;
   for (const auto [family, cores] : {std::pair{10U, 16U}, {10U, 19U}, {10U, 20U}, {10U, 31U}, {10U, 10U}, {10U, 32U},
                                      {10U, 40U}, {10U, 64U}, {10U, 80U}, {11U, 20U}, {9U, 20U}, {9U, 80U}}) {
     DeviceCapabilities capabilities = device(family);
     capabilities.gpuCoreCount = cores;
     const ExecutionPlans plans(capabilities, Int8Activations::On);
-    const bool sixtyFour = family == 10 && cores >= 20 && cores < 32;
-    for (const uint32_t rows : {33U, 1024U, 2047U, 2048U})
-      for (const auto &[block, wide] : {std::pair{oqh, sixtyFour && rows == 2048}, {codes, false}})
-        require(plans.moe(block, kRouterFormat, rows, StepKind::Prefill).tileRows() == (wide ? 64U : 32U),
+    for (const MoeShape &block : {oqh, codes}) {
+      for (const uint32_t rows : {33U, 1024U, 2047U, 2048U})
+        require(plans.moe(block, kRouterFormat, rows, StepKind::Prefill).tileRows() == 32U,
                 "GGUF MoE prefill plan of " + std::to_string(block.experts) + " experts on Apple" +
                     std::to_string(family) + ", " + std::to_string(cores) + " cores, at " + std::to_string(rows) +
                     " rows left its tiles");
-    for (uint32_t rows = 1; rows <= SPLASH_PREFILL_TOKEN_BUDGET; ++rows)
-      require(plans.moe(flint, kRouterFormat, rows, StepKind::Prefill).tileRows() <= 32,
-              "Flint's MoE prefill plan on Apple" + std::to_string(family) + ", " + std::to_string(cores) +
-                  " cores, at " + std::to_string(rows) + " rows runs 64-row tiles");
-    for (const MoeShape &block : {oqh, codes}) {
-      for (uint32_t lanes = 1; lanes <= 4; ++lanes)
-        require(plans.moe(block, kRouterFormat, lanes * 16, StepKind::Decode).tileRows() <= 32,
-                "a GGUF MoE decode plan runs 64-row tiles");
       const MoePlan widest = plans.moe(block, kRouterFormat, 2048, StepKind::Prefill);
       covers(plans.moeWorkspace(block, kRouterFormat, 2048, StepKind::Prefill), widest.workspace(), 1,
              kMoeWorkspaceFields);
     }
   }
+  // Flint's routing (a sigmoid router's top 6 of 256 experts and two ungated
+  // shared slices) has no 16-row passes, and a plan of it on them throws, as
+  // one of any routing but one shared slice's.
+  MoeShape flint = shape;
+  flint.expertsPerToken = 6;
+  flint.router = MoeRouter::SigmoidNormalized;
+  flint.sharedSlices = 2;
+  flint.sharedGate = false;
   MoeShape unshared = flint;
   unshared.sharedSlices = 0;
   for (const MoeShape &block : {flint, unshared})
-    rejects([&] { (void)MoE::plan(block, 2048, MoeConfig{MoeExpertTile::M64}); },
-            "16- and 64-row passes run one shared slice alone",
-            "a MoE plan of " + std::to_string(block.sharedSlices) + " shared slices on 64-row tiles was accepted");
+    rejects([&] { (void)MoE::plan(block, 16, MoeConfig{MoeExpertTile::M16}); },
+            "16-row passes run one shared slice alone",
+            "a MoE plan of " + std::to_string(block.sharedSlices) + " shared slices on 16-row tiles was accepted");
 }
 
 // A dense decode lane of two tiles takes a history split per the device's
@@ -733,7 +719,7 @@ void relativeStepsStoreOnPagesOfTheirOwn() {
         }
         const RelativeAttentionPlan plan = RelativeAttention::plan(
             sequences, layout, calibration, Int8Activations::On, RelativeAttention::stepWorkspace(layout, lanes),
-            {.windowTokens = window, .positionScaled = !window}, StepKind::Decode,
+            {.windowTokens = window}, StepKind::Decode,
             forced ? std::optional(forced) : std::nullopt);
         require(!plan.storesApart(), "a decode step of one part a KV head stores its K/V in a dispatch of its own");
         const std::string end = std::string(family == 9 ? "_pairs" : "") + "_lanes" + (window ? "_w1023" : "");
@@ -773,6 +759,48 @@ void relativeStepsStoreOnPagesOfTheirOwn() {
   require(apart > 100, "no decode step's rows lie on two splits' pages");
 }
 
+// A prompt chunk's parts and relative attention's INT8 queries are compiled for
+// the quads layout alone (MatmulLanes): a row of Apple9's pairs given the parts'
+// costs, or asking for INT8 queries, is refused rather than planned, which would
+// permute their products' rows and columns; the same rows of quads plan them.
+void quadsKernelsRefuseOtherLanes() {
+  const AttentionCalibration apple9 = KernelCalibration::of(device(9)).attention;
+  require(apple9.matmulLanes == MatmulLanes::Pairs &&
+              KernelCalibration::of(device(10)).attention.matmulLanes == MatmulLanes::Quads &&
+              KernelCalibration::of(device(11)).matmulLanes == MatmulLanes::Quads,
+          "the families' matmul lanes are not Apple9's pairs and Apple10's and Apple11's quads");
+  const AttentionShape &shape = attentionShapes[0];
+  const std::array chunk{sequenceOf(5000, 300)};
+  const AttentionWorkspace workspace{uint64_t{1} << 30, uint64_t{1} << 30};
+  AttentionCalibration parts = apple9;
+  parts.chunkPart = kApple10Attention.chunkPart;
+  AttentionCalibration quads = parts;
+  quads.matmulLanes = MatmulLanes::Quads;
+  require(PagedAttention::plan(chunk, shape.queryHeads, shape.layout, quads, Int8Activations::Off, workspace,
+                               StepKind::Prefill)
+              .chunk,
+          "a row of quads given the parts' costs plans no prompt chunk in parts");
+  rejects([&] { (void)PagedAttention::plan(chunk, shape.queryHeads, shape.layout, parts, Int8Activations::Off,
+                                           workspace, StepKind::Prefill); },
+          "a prompt chunk's parts are not this GPU family's",
+          "a row of pairs given the parts' costs planned a prompt chunk in parts");
+  const kv::Layout relative{.attentionLayers = 1, .kvHeads = RelativeAttention::kKvHeads,
+                            .headDimension = RelativeAttention::kHeadDimension, .format = kv::Format::Int8};
+  const RelativeAttentionVariant sliding{.windowTokens = RelativeAttention::kWindowTokens};
+  AttentionCalibration int8 = apple9;
+  int8.int8QueriesFromPages = 1;
+  rejects([&] { (void)RelativeAttention::plan(chunk, relative, int8, Int8Activations::On, workspace, sliding); },
+          "no relative attention kernel scores INT8 queries",
+          "a row of pairs planned relative attention's INT8 queries");
+  require(RelativeAttention::plan(chunk, relative, int8, Int8Activations::Off, workspace, sliding).pipeline() ==
+              "relative_attention_q8_pairs_w1023",
+          "a row of pairs does not plan bf16 queries in its kernels");
+  int8.matmulLanes = MatmulLanes::Quads;
+  require(RelativeAttention::plan(chunk, relative, int8, Int8Activations::On, workspace, sliding).pipeline() ==
+              "relative_attention_q8q_w1023",
+          "a row of quads does not plan INT8 queries");
+}
+
 } // namespace
 
 int main() {
@@ -790,6 +818,7 @@ int main() {
     draftGateUpScratch();
     invalidLookupsAndContextEdges();
     relativeStepsStoreOnPagesOfTheirOwn();
+    quadsKernelsRefuseOtherLanes();
     std::cout << "PASS execution plans: device policies, int8 activations on and off, the draft's bf16 prefill, "
                  "device MoE tiles, memory rates, B1-B4 and prefill workspace bounds (CPU only)\n";
     return 0;

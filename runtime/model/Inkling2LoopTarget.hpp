@@ -10,11 +10,11 @@
 // convolves its keys, values and output (ops/ShortConvolution.hpp); mixes the
 // stack and its residual into its MoE's input; and convolves the MoE's output
 // onto its residual into its output rows, a decode step's in its MoE
-// combine's dispatch (ops::MoeCombineConvolution). The head reads the output norm of
-// the final mix, and the shared head finishes its logits (QwenTarget::addHead,
-// ops/LogitFinish.hpp). Its DFlash2 draft reads the rows passed into its
-// captured applications and the final norm's, as its producer captured them,
-// and its token rows through the table's norm.
+// combine's dispatch (ops::MoE::addCombineConvolution). The head reads the
+// output norm of the final mix, and the shared head finishes its logits
+// (QwenTarget::addHead, ops/LogitFinish.hpp). Its DFlash2 draft reads the
+// rows passed into its captured applications and the final norm's, as its
+// producer captured them, and its token rows through the table's norm.
 // Its step scratch is Inkling2LoopSteps'; its convolutions' state is the
 // auxiliary state of a lane's cell, which a decode step's commit writes and
 // a decode capture's fold writes at a boundary inside the retained rows.
@@ -40,7 +40,7 @@ public:
 
   [[nodiscard]] QwenTargetScratchBytes allocatedScratchBytes() const noexcept override;
   [[nodiscard]] std::vector<metal::MetalBuffer> scratchBuffers() const override;
-  void writeScratchConstants() const override;
+  void writeScratchConstants() override;
   [[nodiscard]] std::vector<metal::MetalBuffer> addPrefill(metal::CommandGraph &graph,
                                                            std::span<const QwenTargetPrefillChunk> chunks,
                                                            const kv::PageStorage &kv, SpilledKvReads &spilled,
@@ -74,15 +74,12 @@ private:
   // (QwenTarget::addPrefillLayers), a "layer" of it an application.
   friend class QwenTarget;
 
-  // A step's family state: the shared one, its scratch, its relative
-  // attention's plans (the full layers' and the sliding layers'), and its rows
-  // as the convolutions take them: a prompt chunk's sequences', or a decode
-  // step's lanes' along their trees.
+  // A step's family state: the shared one, its scratch, and its relative
+  // attention's plans (the full layers' and the sliding layers').
   struct PrefillStep : QwenTarget::PrefillStep {
     Inkling2LoopScratch scratch{};
     std::optional<ops::RelativeAttentionPlan> fullAttention{};
     std::optional<ops::RelativeAttentionPlan> slidingAttention{};
-    ops::LayoutRows layoutRows{};
   };
 
   // With the first application, the embedding's rows through the token
@@ -111,9 +108,6 @@ private:
   void addRestart(const PrefillStep &step) const;
   // The relative attention's plans of a step's sequences.
   void planRelativeAttention(PrefillStep &step) const;
-  // Writes a weight layer's bias table from its weights, and returns whether
-  // its second rows hold anything.
-  bool writeBiasTable(size_t layer) const;
   // The application's q, k and v inputs, normalized: q into
   // buffers.normalized, k and v into the scratch's, or the q input's own
   // rows where the three are one row.
@@ -139,12 +133,14 @@ private:
   // application in each lane's state matrix.
   [[nodiscard]] static std::vector<ops::ShortConvCapture> convolutionCaptures(const PrefillStep &step);
   [[nodiscard]] ops::ShortConvState convolutionState(uint32_t application, Inkling2LoopConvolution convolution) const;
-  // One of the application's convolutions over the step's rows: its state
-  // columns in each lane's matrix, the sequences' states in and out, the
-  // states captured inside them, and a decode step's tree and tape.
-  void addConvolution(const PrefillStep &step, uint32_t application, Inkling2LoopConvolution convolution,
-                      const ops::ShortConvBuffers &buffers, ops::ShortConvShape shape,
-                      ops::ShortConvOutput output) const;
+  // One of the application's convolutions over a prompt chunk's rows: its
+  // state columns in each lane's matrix, the sequences' states in and out,
+  // and the states captured inside them. A decode step's convolutions run
+  // inside its mix (ops::ShortConvVerify) and its experts' combine
+  // (ops::MoE::addCombineConvolution).
+  void addPromptConvolution(const PrefillStep &step, uint32_t application, Inkling2LoopConvolution convolution,
+                            const ops::ShortConvBuffers &buffers, ops::ShortConvShape shape,
+                            ops::ShortConvOutput output) const;
 
   const Inkling2LoopWeights &weights_;
   Inkling2LoopSchedule schedule_;
@@ -152,11 +148,6 @@ private:
   // Each weight layer's key and value projections side by side
   // (keyValueProjection), which a decode step runs where one row feeds both.
   std::vector<std::optional<ops::Projection>> keyValues_;
-  // Each weight layer's relative bias as the attention's kernels read it, in
-  // the scratch, whose constants they are (writeScratchConstants): written
-  // again from the weights, which come back before the scratch does
-  // (engine::ReleasableMemory).
-  std::vector<ops::RelativeAttentionBias> biases_;
 };
 
 } // namespace splash::model

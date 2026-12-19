@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <cstring>
 #include <functional>
+#include <initializer_list>
 #include <memory>
 #include <optional>
 #include <span>
@@ -127,11 +128,22 @@ public:
     dispatch.addresses = {nextIndex(dispatch), std::move(buffers), writes};
   }
 
-  // Specializes the last dispatch's pipeline with the values of its uint
-  // function constants at indices 0 up (ComputeDispatch::constants).
-  void specialize(std::span<const uint32_t> constants) {
+  // Specializes the last dispatch's pipeline with these uint function
+  // constants, each at the index its kernels' ABI header names
+  // (metal/abi/Gguf.h GGUF_CONSTANT_*, metal/abi/MoE.h MOE_CONSTANT_*), and 0
+  // at every other index below the highest (ComputeDispatch::constants).
+  struct FunctionConstant {
+    uint32_t index;
+    uint32_t value;
+  };
+  void specialize(std::initializer_list<FunctionConstant> constants) {
     if (dispatches_.empty()) throw std::logic_error("function constants need a dispatch");
-    dispatches_.back().constants.assign(constants.begin(), constants.end());
+    std::vector<uint32_t> &values = dispatches_.back().constants;
+    values.clear();
+    for (const FunctionConstant &constant : constants) {
+      if (values.size() <= constant.index) values.resize(constant.index + 1, 0);
+      values[constant.index] = constant.value;
+    }
   }
 
   // Marks a graph that is encoded only for its pipelines

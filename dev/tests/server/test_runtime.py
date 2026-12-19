@@ -28,6 +28,7 @@ from dev.tests.server_fixtures import (
     send_success,
     starts_read_late,
     thread_start_refused,
+    wait_until,
 )
 from server import crash_trace, supervision
 from server import protocol as wire
@@ -304,12 +305,6 @@ class RuntimeTests(unittest.TestCase):
         factory = FakeFactory()
         runtime = engine_runtime.MultiplexedRuntime(process_factory=factory)
         self.addCleanup(runtime.close)
-
-        def wait_until(predicate):
-            deadline = time.monotonic() + 2
-            while not predicate():
-                self.assertLess(time.monotonic(), deadline)
-                time.sleep(0.005)
 
         runtime.start()
         wait_until(lambda: runtime.ready)
@@ -2079,12 +2074,6 @@ class RuntimeTests(unittest.TestCase):
         factory = FakeFactory(initial_output=b"")
         runtime = engine_runtime.MultiplexedRuntime(process_factory=factory)
         self.addCleanup(runtime.close)
-
-        def wait_until(predicate):
-            deadline = time.monotonic() + 2
-            while not predicate():
-                self.assertLess(time.monotonic(), deadline)
-                time.sleep(0.005)
 
         with ThreadPoolExecutor(max_workers=1) as executor:
             started = time.monotonic()

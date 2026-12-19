@@ -32,6 +32,7 @@ from pathlib import Path
 from dev.benchmarks import abba
 from dev.benchmarks.serving import clients
 from dev.benchmarks.serving.run import (
+    CONVERSATION_SCENARIOS,
     IDLE_SAMPLE_SECONDS,
     SERVER_FAILURES,
     TIMED_SCENARIOS,
@@ -59,14 +60,16 @@ GAP_TARGET_S = 0.5
 # rests 562 to 564). A lane's gap holds at most such a unit and the decode
 # command after it.
 UNIT_G = 1.15
-# Where the Neural Engine split is on (ane_ffn.minimum_rows, 0 without it) a
-# contended unit holds at least the split's least rows, and a rest it would
-# leave below them runs with it, which G does not bound: on the 48 GB M5 Pro,
-# whose split takes 517 rows where G holds about 300, such units took 0.77 to
-# 1.9 s on 1.8.2. Their own p99, of the units the server sized by the floor
-# and of its rests (scheduler.prefill_unit_causes), is the target where it is
-# past UNIT_G times G.
-SPLIT_UNIT_CAUSES = ("floor", "rest")
+# A contended unit never holds fewer rows than the scheduler's floor (the
+# engine's Scheduler::kFloorRows, or where more the Neural Engine split's
+# least rows: ane_ffn.minimum_rows, 0 without the split), a rest within a
+# tenth past what the floor's rows take runs whole, and with the split a rest
+# a unit would leave below its least rows runs with it. G bounds none of
+# these: on the 48 GB M5 Pro, whose split takes 517 rows where G holds about
+# 300, such units took 0.77 to 1.9 s on 1.8.2. Their own p99, of the units the
+# server sized by the floor and of its rests (scheduler.prefill_unit_causes),
+# is the target where it is past UNIT_G times G.
+FLOOR_UNIT_CAUSES = ("floor", "rest")
 # The causes a server counts the decode gaps past its G by
 # (metrics.decode_gap_causes), which a load run's check reads.
 SERVER_GAP_CAUSES = (
@@ -111,11 +114,19 @@ STORE_HORIZON_S = 60
 # long ones in flight prefill, the shorter prompts sent as it waits may take
 # the rest, at most 1 / share - 1 times that work, as far as they have work.
 # Where none are sent, as between a churn run's cold rounds, the long work
-# has the whole rate.
+# has the whole rate. A server from 1.9.0 on holds long prompts to
+# LONG_PROMPT_SHARE (the engine's SchedulerConfig::longPromptShare), which
+# /status does not report. CHUNK_TOKENS is the engine's prefill chunk
+# (SPLASH_PREFILL_TOKEN_BUDGET) and DEFAULT_LANES the lanes it runs unless
+# told otherwise (SPLASH_DEFAULT_LANES), which a run without a /status
+# sample, or one whose server reports no lanes, is judged at; the serving
+# benchmark's tests hold each of these to the engine's source.
 CHUNK_TOKENS = 2048
+DEFAULT_LANES = 4
 OVERTAKE_LANES = 8
 MOST_OVERTAKEN_S = 120
 DECODE_SHARE = 0.5
+LONG_PROMPT_SHARE = 0.35
 # A first token later than this many times that work's prefill time at the
 # run's own rate starved. Judged so, as on a 1.9.0 server of four lanes, of
 # 37 churn runs of 11-09 to 12-08 on the Studio and the M6 (1.6.1 to 1.7.9;
@@ -130,17 +141,15 @@ DECODE_SHARE = 0.5
 # where the work ahead takes under 151 s.
 FIRST_TOKEN_MARGIN = 1.5
 THERMAL_HOT = ("serious", "critical")
-# The scenarios whose runs end in clients.write_summary's summary.
-CONVERSATION_SCENARIOS = ("agent", "edit", "drift")
-# The turns of those whose conversations grow: each request sends its
-# conversation's previous one and more (clients.run_agent, run_edit,
-# run_drift).
-GROWING_TURNS = ("first", "loop", "build")
-# Conversation: a growing turn's request finds at least this share of its
-# conversation's previous prompt cached, of the whole KV pages it fills, which
-# are what the cache holds: a drift run's first prompt of 143 tokens leaves the
-# next turn 128. Of 583 such requests in five runs on two Macs the least found
-# 0.994 of the prompt; a request that lost it finds 0.
+# Conversation: a growing turn's request (clients.GROWING_TURNS) finds at
+# least this share cached of the tokens its prompt shares with its
+# conversation's previous one (shared_tokens), of the whole KV pages
+# they fill, which are what the cache holds: a drift run's first prompt of 143
+# tokens leaves the next turn 128. Of 583 such requests in five runs on two
+# Macs the least found 0.994 of the prompt; a request that lost it finds 0. A
+# template that renders an earlier turn otherwise once a later one follows it
+# (one that drops the reasoning of replies before a user message) changes the
+# prompt from that turn on, and the cache holds no more of it.
 CACHED_SHARE = 0.9
 # Conversation: a growing turn's first tokens come within this many times
 # its new tokens' prefill at the run's median time per new token of such a
@@ -158,8 +167,9 @@ GROWING_TTFT_FLOOR_S = 10
 # check notes it.
 FOREIGN_CPU_PERCENT = 24
 # Soak: a soak's load window in thirds, the first the ramp's and the caches'
-# filling; each of SOAK_MEASURES of its last at most this share worse than
-# of its second.
+# filling; each of SOAK_MEASURES of its last worse than of its second by at
+# most this share of the second's size: its absolute value, as a measure that
+# is a difference, the footprint outside Metal memory, may be below zero.
 SOAK_DRIFT = 0.1
 # A load scorecard's rows (scorecard): a level's output tokens a second, then
 # of all its requests and of each role's, its whole answers and each of
@@ -299,18 +309,14 @@ class Run:
         its servers, as (seconds, seconds into the run at its end): those of
         each request answered, whole or until its client gave up on it, and
         of each unanswered one up to when the client stopped waiting for
-        it."""
+        it (clients.event_gaps)."""
         found = []
         for record in self.events if server is None else self.servers[server]["events"]:
             if record.get("kind") not in ("done", "cut", "unanswered"):
                 continue
-            chunks = record.get("chunks_ms") or []
-            if record["kind"] == "unanswered":
-                chunks = [*chunks, (record["t"] - record["start"]) * 1000]
             found += [
                 ((later - earlier) / 1000, record["start"] + later / 1000)
-                for earlier, later in zip(chunks, chunks[1:])
-                if later - earlier >= clients.TOKEN_EVENT_MS
+                for earlier, later in clients.event_gaps(record)
             ]
         return found
 
@@ -330,8 +336,8 @@ def invalid(run: Run, build: str | None, streamed: bool) -> list[str]:
     DONE for a reason that is not the server's (G8 judges those), it served
     another build, the experts did not stream from the start when they
     were to, or a decode measurement lacks its output token count. check_run
-    adds an agent or edit run without consistent prompt usage, which its
-    conversation gate reads."""
+    adds a conversation run whose turns it cannot judge (unjudged) and a soak
+    with a measure it cannot judge (soak)."""
     reasons = []
     if not run.complete and run.meta.get("failure") not in SERVER_FAILURES:
         reasons.append(
@@ -563,15 +569,17 @@ def server_gap_causes(first: dict, last: dict) -> dict[str, list]:
 def unit_bound(status: dict, target: float) -> tuple[float, str]:
     """The target of a server's contended prefill units at p99, from its
     last /status document and its G (`target`), in milliseconds, and what
-    sets it: UNIT_G times G, or where the Neural Engine split is on, if
-    longer, the p99 of its units of SPLIT_UNIT_CAUSES."""
+    sets it: UNIT_G times G, or if longer the p99 of its units of
+    FLOOR_UNIT_CAUSES, which the Neural Engine split's least rows size where
+    the split is on."""
     least = value(status, "ane_ffn.minimum_rows", 0)
-    split = [
+    floor = max(
         value(status, f"scheduler.prefill_unit_causes.{cause}.ms.p99", 0)
-        for cause in SPLIT_UNIT_CAUSES
-    ]
-    if least and max(split) > UNIT_G * target:
-        return max(split), f"the split's {least}-row floor's units at p99"
+        for cause in FLOOR_UNIT_CAUSES
+    )
+    if floor > UNIT_G * target:
+        which = f"the split's {least}-row floor's" if least else "the floor's"
+        return floor, f"{which} units at p99"
     return UNIT_G * target, f"{UNIT_G:g} G"
 
 
@@ -691,13 +699,17 @@ def store_churn(run: Run) -> dict:
 
 
 def long_prompt_share(status: dict) -> float:
-    """The share of prefill time overdue long prompts lead, as a server
-    reports it in a /status document. A run whose server reports none is
-    judged at a share of 1, as if long prompts were not held to one, and as
-    if later arrivals took from a waiting request what they may now
+    """The share of prefill time overdue long prompts lead on the server of a
+    /status document: LONG_PROMPT_SHARE on a server from 1.9.0 on, which
+    reports its prefill units by what sized them
+    (scheduler.prefill_unit_causes). A run on an older server is judged at a
+    share of 1, as if long prompts were not held to one, and as if later
+    arrivals took from a waiting request what they may now
     (first_token_waits): one whose server let them take more can read as
     starved."""
-    return value(status, "scheduler.long_prompt_share", 1)
+    if value(status, "scheduler.prefill_unit_causes") is None:
+        return 1
+    return LONG_PROMPT_SHARE
 
 
 def first_token_waits(run: Run) -> list[tuple[dict, float]]:
@@ -707,16 +719,17 @@ def first_token_waits(run: Run) -> list[tuple[dict, float]]:
     while it waited, which may take the prefill time its long-prompt share
     leaves while it and the long ones in flight prefill, as far as they had
     work; and what later arrivals' turns may take from it: its server's lanes
-    less one, seven at most, times its own prompt's time at that rate, up to
-    MOST_OVERTAKEN_S, or as many units of its G and the decode those owe where
-    that is longer. The rate is the tokens its answered requests prefilled
-    (prompt less cached) over the time from the first one's send to the last
-    one's end."""
+    (DEFAULT_LANES where the run's first /status sample names none, or the
+    run has no sample) less one, seven at most, times its own prompt's time
+    at that rate, up to MOST_OVERTAKEN_S, or as many units of its G and the
+    decode those owe where that is longer. The rate is the tokens its
+    answered requests prefilled (prompt less cached) over the time from the
+    first one's send to the last one's end."""
     served = [r for r in run.done if r.get("prompt") and r.get("ttft") is not None]
     if not served:
         return []
-    status = run.samples[0]["status"]
-    lanes = value(status, "memory_plan.budget.maximum_batch_width")
+    status = run.samples[0]["status"] if run.samples else {}
+    lanes = value(status, "memory_plan.budget.maximum_batch_width", DEFAULT_LANES)
 
     def prefilled(record):
         return record["prompt"] - (record.get("cached") or 0)
@@ -756,46 +769,140 @@ def first_token_waits(run: Run) -> list[tuple[dict, float]]:
     return waits
 
 
+def growing_requests(run: Run):
+    """Each growing turn's request (clients.GROWING_TURNS), in the run's
+    order, with its conversation's previous one, None for its first."""
+    previous: dict[int, dict] = {}
+    for record in run.events:
+        if (
+            record.get("kind") == "request"
+            and record["turn_kind"] in clients.GROWING_TURNS
+        ):
+            yield record, previous.get(record["conv"])
+            previous[record["conv"]] = record
+
+
+def shared_tokens(record: dict, before: dict) -> int | None:
+    """The tokens a growing request's prompt shares with that of `before`,
+    its conversation's previous one, as the server counts them. The client
+    counts the tokens /tokenize reads in both prompts (clients.Turns'
+    `shared`): the server's, as long as the server counted each prompt as
+    the client did. The counts part once a reply's text spells a tag of the
+    tokenizer, as that of a model that opens a second think block does: sent
+    back, the tag is text a client sent, which the server encodes as its
+    characters and /tokenize reads as the one token (docs/api.md), in that
+    prompt and every later one of its conversation. Of two prompts whose
+    counts so part, the later shares the whole earlier one, as the server
+    counted it, where it holds every token the client read of it and is no
+    shorter to the server: the most the two can share, so that a turn judged
+    by it never passes on less. Where it does not, how many of the tags the
+    two share is unknown: None."""
+    if all(each["tokenized"] == each["prompt"] for each in (record, before)):
+        return record["shared"]
+    if record["shared"] == before["tokenized"] and before["prompt"] <= record["prompt"]:
+        return before["prompt"]
+    return None
+
+
 def growing_turns(run: Run) -> dict[int, dict]:
     """Each growing turn after a conversation's first, by its index: its
-    requests, each with its conversation's previous prompt (`previous`), the
-    tokens the turn's requests added to their conversations (`new`) and its
-    last first token's milliseconds (`ttft_ms`). The run check requires
-    complete usage before evaluating these turns."""
-    previous: dict[int, int] = {}
+    requests, each with its conversation's previous prompt (`previous`) and
+    the tokens it shares with that one as the server counts them (`shared`:
+    shared_tokens), the tokens the turn's requests hold past those (`new`),
+    which they prefill, and its last first token's milliseconds (`ttft_ms`).
+    The run check requires complete usage, and the shared tokens, before
+    evaluating these turns (unjudged)."""
     turns: dict[int, dict] = {}
-    for record in run.events:
-        if record.get("kind") != "request" or record["turn_kind"] not in GROWING_TURNS:
-            continue
-        before = previous.get(record["conv"])
-        previous[record["conv"]] = record["prompt"]
+    for record, before in growing_requests(run):
         if before is None:
             continue
+        shared = shared_tokens(record, before)
         turn = turns.setdefault(
             record["turn"], {"requests": [], "new": 0, "ttft_ms": 0}
         )
-        turn["requests"].append({**record, "previous": before})
-        turn["new"] += record["prompt"] - before
+        turn["requests"].append(
+            {**record, "shared": shared, "previous": before["prompt"]}
+        )
+        turn["new"] += record["prompt"] - shared
         turn["ttft_ms"] = max(turn["ttft_ms"], record["ttft_ms"])
     return turns
 
 
+def unjudged(run: Run) -> list[str]:
+    """Why a conversation run's turns cannot be judged: it made no request,
+    or one's answer lacks its prompt length or a cached token count of at
+    most that length; a growing turn's request lacks its prompt's tokens or,
+    after its conversation's first, how many of them it shares with the
+    previous one's (clients.Turns), as a run recorded before those does; or
+    the client tokenized a prompt to another count than the server's
+    (clients.prompt_tokens) where no tag that a reply spelled accounts for
+    it, or where it leaves the tokens two prompts share unknown
+    (shared_tokens): to more tokens than the server's, which counts such a
+    tag as more; in a conversation's first prompt, which holds no reply; or
+    in one of two consecutive prompts of which the later does not hold all
+    of the earlier. Of each conversation the first such prompt is named:
+    what its later ones share follows from it."""
+    requests = [e for e in run.events if e.get("kind") == "request"]
+    if not requests or any(
+        type(e.get("prompt")) is not int
+        or type(e.get("cached")) is not int
+        or not 0 <= e["cached"] <= e["prompt"]
+        or not e["prompt"]
+        for e in requests
+    ):
+        return ["conversation: missing or inconsistent prompt usage"]
+    reasons, named = [], set()
+    for e, before in growing_requests(run):
+        shared = e.get("shared")
+        if before is None:
+            known = shared is None
+        else:
+            known = type(shared) is int and 0 <= shared <= e["prompt"]
+        if type(e.get("tokenized")) is not int or not known:
+            return [
+                "conversation: growing requests without the tokens their prompts "
+                "share with their previous ones"
+            ]
+        if e["conv"] in named:
+            continue
+        prompt = f"conversation: turn {e['turn']}, conversation {e['conv']}'s prompt"
+        apart = before is not None and shared_tokens(e, before) is None
+        if e["tokenized"] > e["prompt"] or (
+            e["tokenized"] < e["prompt"] and (before is None or apart)
+        ):
+            reasons.append(
+                f"{prompt} tokenized to {e['tokenized']} tokens, not the server's "
+                f"{e['prompt']}"
+            )
+        elif apart:
+            reasons.append(
+                f"{prompt} does not hold all of its previous one, which tokenized "
+                f"to {before['tokenized']} tokens, not the server's "
+                f"{before['prompt']}: the tokens they share are unknown"
+            )
+        else:
+            continue
+        named.add(e["conv"])
+    return reasons
+
+
 def conversation_failures(run: Run) -> list[str]:
     """The conversation gate of an agent, edit or drift run: each growing
-    turn's requests found their conversations' previous prompts cached
-    (CACHED_SHARE), and its first tokens came in time for its new tokens
-    (GROWING_TTFT_MARGIN)."""
+    turn's requests found what their prompts share with their conversations'
+    previous ones cached (CACHED_SHARE), and its first tokens came in time
+    for its new tokens (GROWING_TTFT_MARGIN)."""
     failures = []
     turns = growing_turns(run)
     page = value(run.samples[0]["status"] if run.samples else {}, "kv.block_tokens", 1)
     for index, turn in sorted(turns.items()):
         for record in turn["requests"]:
-            whole = record["previous"] // page * page
+            whole = record["shared"] // page * page
             if record["cached"] < CACHED_SHARE * whole:
                 failures.append(
                     f"conversation: turn {index}, conversation {record['conv']} "
-                    f"found {record['cached']} of its previous {record['previous']} "
-                    f"prompt tokens cached, under {CACHED_SHARE:.0%}"
+                    f"found {record['cached']} of the {record['shared']} tokens "
+                    f"its prompt shares with its previous one of "
+                    f"{record['previous']} cached, under {CACHED_SHARE:.0%}"
                 )
     paces = sorted(t["ttft_ms"] / t["new"] for t in turns.values() if t["new"] > 0)
     if not paces:
@@ -1053,23 +1160,28 @@ def summarized(events: list[dict], seconds: float, windows: int, samples=()) -> 
     recorded them."""
     totals = clients.LoadSummary(seconds, windows)
     for record in events:
-        if record.get("kind") in clients.SERVED + clients.FAILED + ("refused",):
+        if record.get("kind") in clients.LOAD_OUTCOMES:
             totals.add(record)
     return totals.summary(list(samples))
 
 
-def soak(run: Run) -> tuple[list[str], list[str]]:
+def soak(run: Run) -> tuple[list[str], list[str], list[str]]:
     """Soak, on each level of a load run with --soak: its windows read out
     (its summary's, soak_window), and its load window in thirds, its
     requests and samples summarized again (clients.LoadSummary), each of
-    SOAK_MEASURES of the last at most SOAK_DRIFT worse than of the second.
-    Returns the failures and the notes."""
+    SOAK_MEASURES of the last worse than of the second by at most SOAK_DRIFT
+    of the second's size. A measure that either third has no sample of is
+    not judged, and its level measured nothing: first tokens or decode gaps
+    where no request sent in the third had one, a gauge where no /status
+    sample fell in it. The /status polls that failed (the level's
+    status_error events), which leave a third fewer samples or none, are
+    noted. Returns the invalid reasons, the failures and the notes."""
 
     def measure(third, path):
         found = clients.dig(third, path)
         return found[1] / (1 << 20) if isinstance(found, list) else found
 
-    failures, notes = [], []
+    reasons, failures, notes = [], [], []
     for name, server in run.servers.items():
         events = server["events"]
         start = next((e for e in events if e.get("kind") == "start"), {})
@@ -1077,15 +1189,30 @@ def soak(run: Run) -> tuple[list[str], list[str]]:
         if not start.get("soak") or summary is None:
             continue
         notes += [soak_window(name, row) for row in summary["windows"]]
+        unpolled = [e for e in events if e.get("kind") == "status_error"]
+        if unpolled:
+            notes.append(
+                f"{name} soak: {len(unpolled)} /status polls failed, the first at "
+                f"{unpolled[0]['t']:g} s: {unpolled[0]['error']}"
+            )
         samples = [(s["t"], clients.load_values(s["status"])) for s in server["status"]]
         _, second, last = summarized(events, summary["seconds"], 3, samples)["windows"]
         compared = []
         for label, path, unit, worse in SOAK_MEASURES:
             before, after = measure(second, path), measure(last, path)
-            if before is None or after is None:
+            unsampled = [
+                f"{third} third"
+                for third, found in (("second", before), ("last", after))
+                if found is None
+            ]
+            if unsampled:
+                reasons.append(
+                    f"soak: {name}'s {label} has no sample in its load window's "
+                    + " and ".join(unsampled)
+                )
                 continue
             compared.append(f"{label} {before:,.1f} then {after:,.1f} {unit}")
-            if worse * (after - before) > SOAK_DRIFT * before:
+            if worse * (after - before) > SOAK_DRIFT * abs(before):
                 failures.append(
                     f"Soak: {name}'s {label} went from {before:,.1f} to "
                     f"{after:,.1f} {unit} from its load window's second third to "
@@ -1095,7 +1222,7 @@ def soak(run: Run) -> tuple[list[str], list[str]]:
             f"{name} soak, its load window's second third then its last: "
             + "; ".join(compared)
         )
-    return failures, notes
+    return reasons, failures, notes
 
 
 def check_run(
@@ -1110,11 +1237,10 @@ def check_run(
     window, every client served, the store line and its first tokens' waits
     (FIRST_TOKEN_MARGIN). An agent, edit or drift run also on its
     conversations (conversation_failures), and notes what it measured
-    (write_notes), a drift run its comparisons too (drift); one with no
-    request, or with an answer that lacks its prompt length or a cached
-    token count of at most that length, is invalid instead. A load
+    (write_notes), a drift run its comparisons too (drift); one whose turns
+    cannot be judged (unjudged) is invalid instead. A load
     run's check notes its summaries (load_notes), and judges a soak's drift
-    (soak)."""
+    (soak); a soak with a measure it cannot judge is invalid too."""
     result = {
         "invalid": invalid(run, build, streamed),
         "failures": g8_failures(run),
@@ -1122,17 +1248,9 @@ def check_run(
     }
     scenario = run.meta.get("scenario", "churn")
     if scenario in CONVERSATION_SCENARIOS:
-        requests = [e for e in run.events if e.get("kind") == "request"]
-        if not requests or any(
-            type(e.get("prompt")) is not int
-            or type(e.get("cached")) is not int
-            or not 0 <= e["cached"] <= e["prompt"]
-            or not e["prompt"]
-            for e in requests
-        ):
-            result["invalid"].append(
-                "conversation: missing or inconsistent prompt usage"
-            )
+        reasons = unjudged(run)
+        if reasons:
+            result["invalid"] += reasons
             return result
         result["failures"] += conversation_failures(run)
         result["notes"] += write_notes(run)
@@ -1142,7 +1260,8 @@ def check_run(
         result["notes"] += drift_notes
     if scenario == "load":
         result["notes"] += load_notes(run)
-        soak_failures, soak_notes = soak(run)
+        soak_invalid, soak_failures, soak_notes = soak(run)
+        result["invalid"] += soak_invalid
         result["failures"] += soak_failures
         result["notes"] += soak_notes
     if scenario in TIMED_SCENARIOS:

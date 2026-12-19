@@ -45,7 +45,7 @@ static_assert(sizeof(BlockResidualMixParams) == 28, "block residual mix paramete
 // A decode step's mix of one query whose current rows are its mixer's output
 // convolution (the _convolved kernels, ops::BlockResidualStates::convolution):
 // the mix's, and the convolution's of static taps (heads 0) along the lanes'
-// trees (tree 1), SHORT_CONVOLUTION_OUTPUT_SUM onto a bf16 residual or none,
+// trees (tree 1), ops::ShortConvOutput::Sum onto a bf16 residual or none,
 // into the fp32 current rows, its sequences the step's lanes. Each row's
 // threads convolve the quads they then mix: the convolution's dispatch
 // fewer, the same bits.

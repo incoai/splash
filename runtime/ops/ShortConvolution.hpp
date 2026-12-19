@@ -38,12 +38,10 @@ struct ShortConvShape final {
 // What a convolution writes of bf16(y): bf16 rows of it (Plain); fp32 rows
 // of a bf16 residual plus it, or of it alone without a residual (Sum: the
 // residual inside a layer); bf16 rows of an fp32 residual plus it, rounded
-// (RoundedSum: a layer's output, as the source rounds it).
-enum class ShortConvOutput : uint8_t {
-  Plain = SHORT_CONVOLUTION_OUTPUT_PLAIN,
-  Sum = SHORT_CONVOLUTION_OUTPUT_SUM,
-  RoundedSum = SHORT_CONVOLUTION_OUTPUT_ROUNDED_SUM,
-};
+// (RoundedSum: a layer's output, as the source rounds it). The kernels tell
+// them apart by their names (Sum is short_convolution_sum's) and by
+// ShortConvolutionParams::residual.
+enum class ShortConvOutput : uint8_t { Plain, Sum, RoundedSum };
 
 // A convolution's rows: its input, bf16 rows of inputStride values (0: the
 // channels) as a projection writes them, the convolution's channels from
@@ -92,7 +90,9 @@ struct ShortConvCapture final {
 // `matrices`, laneTable), each row's input into the tape at the state's
 // columns, which another operator's kernel runs in its own dispatch
 // (ShortConvolution::verifyParams): a block residual mix's of its current
-// rows, Sum (BlockResidualStates::convolution).
+// rows, Sum (BlockResidualStates::convolution), or a MoE combine's of the
+// rows it combines, RoundedSum onto buffers.residual into buffers.output
+// (MoE::addCombineConvolution).
 struct ShortConvVerify final {
   ShortConvBuffers buffers;
   ShortConvShape shape;
@@ -122,7 +122,10 @@ struct ShortConvolution final {
   // verify blocks of at most 32 rows, whose taps follow each row's path, and
   // `tape`, rows of the state's stride for the command's rows, into which
   // each row's input goes at the state's columns; the commit then writes the
-  // lanes' states (addCommit).
+  // lanes' states (addCommit). No step runs this tree form, a verify step's
+  // convolutions running fused (verifyParams) or paired (addConvolutionPair):
+  // it stays as convolution-mix-kernels' bit-for-bit oracle of those, the same
+  // arithmetic in a dispatch of its own.
   static void addConvolution(metal::CommandGraph &graph, const ShortConvBuffers &buffers, ShortConvShape shape,
                              ShortConvOutput output, const LaneTable &matrices, ShortConvState state,
                              metal::MetalBuffer layout, const LayoutRows &rows,

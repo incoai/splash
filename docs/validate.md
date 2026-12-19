@@ -13,9 +13,15 @@ at a time, as a test that pumps the main thread holds every other main-actor
 test and the app's own tasks until it returns. `make
 check-native-cpu` builds production and runs native CPU tests without a GPU;
 `make check-native-metal` requires a supported Metal device and runs the kernel
-tests under shader validation, and the Linear pipeline resource check without
-it, then `test-sanitizers-metal`. They include loading small synthetic MLX,
-GGUF and vision sources and the GGUF kernels on synthetic tensors.
+tests under shader validation, then `test-sanitizers-metal`. Without validation
+it runs the Neural Engine split's checks (`ane-ffn` `split`, `faults` and
+`program`, and `ane-program-faults`), the starts whose memory audit holds
+Metal's own count to the backend's (`runtime-resources`, `pressure-serving`:
+validation adds memory of its own there), `relative-attention` a second time,
+and again what validation compiles to other values: the tests' bitwise sections
+and, for M3 and M4, the prefill of one 8-bit format (`gguf-projection`,
+af8g32). They include loading small synthetic MLX, GGUF and vision sources and
+the GGUF kernels on synthetic tensors.
 
 Run shader validation tests one at a time with full validation enabled.
 Concurrent Metal work can corrupt the int8 prefill sums during validation.
@@ -78,7 +84,7 @@ its `--revision`, `--draft-model`, `--draft-revision` and `--language-only`:
 | Target | Runs |
 | --- | --- |
 | `verify-models` | the installer's restarts without the Hub, `verify --full`, and the record of the weight images (`dev/tools/installer_restarts.py`, `weight-digests` with `WEIGHT_DIGESTS_ARGS` added, such as `WEIGHT_DIGESTS_ARGS="--expert-memory 7G --ple-memory 2G"` to stream the routed experts and the PLE table, [Release check](#release-check)) |
-| `test-real` | vision parity with the family's fixture in `dev/tests/fixtures/vision-parity/` when the installation serves vision, twice: under shader validation, which compares no embedding digests, and without it, which compares the fixture's pinned digests too; and the native model runtime oracle, its three runs, a fourth on a runtime of `ORACLE_LANES` lanes (`--lanes`, eight by default; up to 64, such as `ORACLE_LANES=32`) and its sibling check on as many lanes, its widths up to 32, where a step holds a verify block a lane (`--siblings-only`: a branched lane's path against the same step with its tree's other rows replaced, every expert tile on the staged tile), each with `ORACLE_ARGS` added (`ORACLE_ARGS="--kv-format bf16"`, `"--expert-memory 16G"` or `"--max-context 1010000"`); for a block-sparse target the spill checks of all but the sibling check take the default prompts, two staging buffers, and 32K tokens with the default window, sizes that a `--spill-tokens` in `ORACLE_ARGS` replaces in each (on a 24 GB Mac, `ORACLE_ARGS="--expert-memory 6656M --ple-memory 237M"`; below) |
+| `test-real` | vision parity with the family's fixture in `dev/tests/fixtures/vision-parity/` when the installation serves vision, twice: under shader validation, which compares no embedding digests, and without it, which compares the fixture's pinned digests too; and the native model runtime oracle, its three runs, a fourth on a runtime of `ORACLE_LANES` lanes (`--lanes`, eight by default; up to 64, such as `ORACLE_LANES=32`) and its sibling check on as many lanes, its widths up to 32, where a step holds a verify block a lane (`--siblings-only`: a branched lane's path against the same step with its tree's other rows replaced, and on a target whose expert tiles follow their routes the states captured inside commands, every expert tile on the staged tile), each with `ORACLE_ARGS` added (`ORACLE_ARGS="--kv-format bf16"`, `"--expert-memory 16G"` or `"--max-context 1010000"`); for a block-sparse target the spill checks of all but the sibling check take the default prompts, two staging buffers, and 32K tokens with the default window, sizes that a `--spill-tokens` in `ORACLE_ARGS` replaces in each (on a 24 GB Mac, `ORACLE_ARGS="--expert-memory 6656M --ple-memory 237M"`; below) |
 | `test-http-real` | the HTTP frontend on an isolated server (`dev/tests/smoke_real.py`), whose greedy comparisons (a penalized greedy request repeats once its prompt is cached, `min_p` 1 answers as greedy) run where `/status` reports `verify_rows` `all`, which takes `HTTP_SMOKE_ARGS="--verify-rows all"`; where `/status` reports `reasoning_switch` `false` (Flint, Inkling 2), it gives each request whose answer it checks room for the model's reasoning and leaves out the thinking budget's check; with `HTTP_SMOKE_ARGS="--persistent-cache --max-cache-disk 8G"`, instead of that smoke, the [persistent cache](server.md#persistent-cache) across a restart in a fresh cache directory: a clean stop, a restart that takes the restore point back, and a next turn that restores the prompt from disk; `release-check` runs both |
 | `test-agent-real` | the five official clients through `splash serve` (`dev/tests/agent_real.py`), in `AGENT_SCENARIO` `complete` (the default) or `smoke` |
 | `test-release-real` | the HTTP smoke and all five clients on one `splash serve` |
@@ -527,9 +533,9 @@ measured on any Mac). A request the client gets no whole answer to is
 unanswered, the server's failure: one the server keeps streaming past that
 time, though its keepalives hold the connection open, or one whose connection
 fails or closes before the stream's `data: [DONE]`. It ends `serve1`, `warm`,
-`agent` and `edit`, ends `ttft` as one of its warm-ups and fails its round
-otherwise; in `churn` its client records it, with its chunk times and why, and
-stops.
+`agent`, `edit` and `drift`, ends `ttft` as one of its warm-ups and fails its
+round otherwise; in `churn` its client records it, with its chunk times and
+why, and stops.
 
 `load` measures what users of a server see under concurrent mixed traffic.
 A session goes on from a whole answer; a request its client gave up on, or
@@ -569,7 +575,9 @@ role's, where chunks less than half the shortest decode command apart are
 one token event's and each token of an event waited the gap before it over
 the event's tokens, as `/status` `metrics.itl_ms` divides a gap, leaving out
 the last event of a request not answered whole, which its end may have cut
-short; the tokens after a request's first that no interval timed and the
+short, and the decode gaps are those G4 judges, an unanswered request's open
+gap, up to when its client stopped waiting, among them; the tokens after a
+request's first that no interval timed and the
 requests of more than one token none did (`untimed`); the tokens prefilled,
 the answers' prompt tokens less those cached as their usage counts them, and
 each role's share of them; output tokens a second; the least, mean and
@@ -681,8 +689,9 @@ per 1,000 prompt tokens, by cause as far as the counters tell: KV pages
 demoted by reclaims, copied ahead for restore points and written through by
 `spill` requests, each at the plan's page size, and the rest, the states,
 which no counter splits between the reclaims that wrote them and the restore
-points' copies; the share of the prompts' tokens the cache held; and each
-kind of turn's median and longest time to first token (`first` and `loop` in
+points' copies; the share of the prompts' tokens the cache held, a `drift`
+run's fresh prefills, which the cache cannot serve, left out; and each kind
+of turn's median and longest time to first token (`first` and `loop` in
 `agent`). The tool results and user messages are slices of the client
 interpreter's standard library sources, the same for every tree, whose digest
 the summary records; the model's replies, which the conversations send back,
@@ -769,9 +778,11 @@ or one allow the comparison to omit that request's decode time.
 A run measured nothing and is to be repeated when it did not end with `DONE`
 for a reason other than the server's; served a build other than `--build`;
 with `--streamed`, did not start with its routed experts streamed; as a
-`churn` or `serve1` run, lacks an output token count as above; or, as an
-`agent` or `edit` run, made no request or has an answer that lacks its prompt
-length or a cached token count of at most that length. Only a
+`churn` or `serve1` run, lacks an output token count as above; as an
+`agent`, `edit` or `drift` run, made no request or has an answer that lacks
+its prompt length or a cached token count of at most that length; or, as a
+`drift` run, made no comparison or one whose fresh prefill found tokens
+cached. Only a
 timed comparison needs a quiet machine: `compare` also fails a run that saw a
 `serious` or `critical` thermal sample, found the GPU still busy after its wait
 for idle (`--gpu-idle-percent`), on the M5 Pro was touched within a 10 s
@@ -782,14 +793,14 @@ these do not excuse, notes them.
 
 | Gate | Rule |
 | --- | --- |
-| G4 | the stall guard on the client gaps between token events (chunks less than half the shortest decode command apart are one event's; a request its client gave up on counts those before, an unanswered one its open gap, up to when the client stopped waiting): the largest at most 10 s, and a `churn` run's p99 at most 5 s; every gap past 2.5 s is listed. A `load` run's gaps are a latency its server trades against throughput and first tokens, which `scorecard` weighs beside a baseline's, not a gate: at each concurrency the check notes their p99 against a target, 1.15 G, G the decode gap the server sizes contended prefill work by (`scheduler.decode_gap_target_ms`, 500 ms where the server reports none), and the decode cycle at the width its lanes decoded at, the p99 of the mean cycle (`metrics.decode_cycle_ms` over `scheduler.decode_batches`) between each two `/status` samples a decode command ran between, as a lane waits at most for a contended prefill unit and the decode command after it; and the contended units' p99 (`scheduler.contended_prefill_ms`) against 1.15 G: a unit takes the rows the server's cost line puts within G, a rest within a tenth past G runs whole, and the line erred by 5 % at p99 on the 48 GB M5 Pro; where the Neural Engine split is on (`ane_ffn.minimum_rows`), a contended unit holds at least its least rows and a rest below them runs with it, so the p99 of the units the server sized by that floor and of its rests (`scheduler.prefill_unit_causes` `floor` and `rest`) takes the place of 1.15 G in both targets where it is longer (on the 48 GB M5 Pro, whose split takes 517 rows where G holds about 300, such units took 0.77 to 1.9 s on 1.8.2) |
+| G4 | the stall guard on the client gaps between token events (chunks less than half the shortest decode command apart are one event's; a request its client gave up on counts those before, an unanswered one its open gap, up to when the client stopped waiting): the largest at most 10 s, and a `churn` run's p99 at most 5 s; every gap past 2.5 s is listed. A `load` run's gaps are a latency its server trades against throughput and first tokens, which `scorecard` weighs beside a baseline's, not a gate: at each concurrency the check notes their p99 against a target, 1.15 G, G the decode gap the server sizes contended prefill work by (`scheduler.decode_gap_target_ms`, 500 ms where the server reports none), and the decode cycle at the width its lanes decoded at, the p99 of the mean cycle (`metrics.decode_cycle_ms` over `scheduler.decode_batches`) between each two `/status` samples a decode command ran between, as a lane waits at most for a contended prefill unit and the decode command after it; and the contended units' p99 (`scheduler.contended_prefill_ms`) against 1.15 G: a unit takes the rows the server's cost line puts within G, a rest within a tenth past G runs whole, and the line erred by 5 % at p99 on the 48 GB M5 Pro; a contended unit holds at least 512 rows, or where the Neural Engine split is on (`ane_ffn.minimum_rows`) its least rows where more, a rest within a tenth past what those take runs whole, and with the split a rest below its least rows runs with the unit, so the p99 of the units the server sized by that floor and of its rests (`scheduler.prefill_unit_causes` `floor` and `rest`) takes the place of 1.15 G in both targets where it is longer (on the 48 GB M5 Pro, whose split takes 517 rows where G holds about 300, such units took 0.77 to 1.9 s on 1.8.2) |
 | G8 | no engine restart, failed request (an HTTP error but `context_length_exceeded` or a `load` request's refusal past the server's capacity, an error event in a stream the server had begun, a request of a failed TTFT round, or one `/status` counts in `requests.failed`), unanswered request, Metal failure or loop tick of 5 s or more, no exit, late start or failed request that ended the run, and every server stopped by SIGINT alone with exit 0, the engine it started gone within SIGINT's grace too |
 | G9 | the memory accounts sum to `charged_bytes` in every sample, no request waits 30 s for memory while nothing ahead of it makes progress (`admission.stalled_wait_ms`: how far into the engine's resource wait limit, which restarts while a lane ahead of the request works, the request furthest into it is), nothing is owed in each server's last sample (a `load` level's idle after its bursts, or after its release with `--release`), and at each `load` level the Metal memory held by nothing (`retained`: Metal memory less what the KV pool's allocation and the state buffers took on, as the engine allocates the rest at its start) did not rise from the idle before its load to the idle after it, as on 1.8.2 at every level on the three Macs; the longest wait for memory, whatever refused it and behind progress or not (`memory_governor.claims.oldest_ms`), is reported, and fails only a server that does not report `stalled_wait_ms`: a request that has waited is served in arrival order behind the work sent before it ([memory claims](internals.md#memory-claims)), as long as that work runs |
-| Conversation | Every answer must report the prompt length and the cached token count, or the run is invalid. Each growing turn after the first (`agent`, `drift` or the build phase of `edit`) must reuse at least 90% of the previous prompt's whole KV pages (`kv.block_tokens`). Its first tokens must arrive within 10 s or three times the prefill time for its new tokens at the run's median pace, whichever is longer. |
+| Conversation | Every answer must report the prompt length and the cached token count, or the run is invalid. Each growing turn after the first (`agent`, `drift` or the build phase of `edit`) must reuse at least 90% of the whole KV pages (`kv.block_tokens`) of the prompt it shares with the previous turn: the leading tokens both prompts render to, which the client reads from `/apply-template` and `/tokenize` before the turn, since a chat template may drop an earlier reply's reasoning once a new user message follows. A reply whose text spells one of the tokenizer's tags, as that of a model that opens a second think block does, is text once the client sends it back: the server counts every prompt that holds it as more tokens than `/tokenize` reads. Where the counts of a prompt or of the previous one so differ, the prompt is judged if it holds every token the client read of the previous one: it then shares all of that one, as the server counted it. A run is invalid where the counts differ otherwise: the client's above the server's, in a conversation's first prompt, which holds no reply, or in one of two consecutive prompts of which the later does not hold all of the earlier. Its first tokens must arrive within 10 s or three times the prefill time for the tokens past the shared ones at the run's median pace, whichever is longer. |
 | Store | a regrown expert unit taken back within 60 s of its regrow is counted; a second such take back within 60 s of the one before is an oscillation and fails |
 | Churn | the run lasted its load window (`--minutes`) and every client completed a request |
-| Soak | a `load --soak` level's load window in thirds, its requests and samples summarized again: of its last, the first tokens at p50 and p99, the decode gaps at p99 and the footprint outside Metal memory on average, which a leak grows, at most 10 % more than of its second, and its output tokens a second at most 10 % fewer; each of its twelve windows is read out with its first tokens at p50 and p99, decode gaps at p99, output tokens a second and requests by outcome; on average its Metal memory, that outside the KV pool's allocation and the state buffers, which a leak of Metal memory grows, and that outside the governor's accounts, its footprint outside Metal memory and its cached states, their share of the cache's bytes and the KV tokens each; and its memory pressure at its highest |
-| First token | no answered request (G8 judges unanswered ones) waited for its first token more than twice the prefill time, at the run's own rate (the tokens its answered requests prefilled over the time from the first send to the last answer), of the work the scheduler may put ahead of it: the requests in flight at its send and its own prompt, each less its cached tokens, a long request's own and the long ones in flight (more than 2,048 tokens uncached) at the run's long-prompt share of that rate (35%, check.py's `LONG_PROMPT_SHARE`, on a server from 1.9.0 on, which reports `scheduler.prefill_unit_target_ms`: the share of prefill time overdue long prompts share as they lead shorter ones, the oldest first; 1, the full rate, on an older one), and what later arrivals' turns may take from it before it leads: for each of a full batch's other lanes, the server's lanes (`memory_plan.budget.maximum_batch_width`) less one, seven at most, its own prompt's time at that rate, up to two minutes, or where longer a unit of G and the decode that owes (2.25 s at four lanes and 5.25 s from eight lanes on at the default 500 ms and decode share); a starvation guard, not a speed check |
+| Soak | a `load --soak` level's load window in thirds, its requests and samples summarized again: of its last, the first tokens at p50 and p99, the decode gaps at p99 and the footprint outside Metal memory on average, which a leak grows, at most 10 % more than of its second, and its output tokens a second at most 10 % fewer, each by the second's size; a measure that either third has no sample of, as the footprint where its `/status` polls failed, which the check notes, makes the level invalid; each of its twelve windows is read out with its first tokens at p50 and p99, decode gaps at p99, output tokens a second and requests by outcome; on average its Metal memory, that outside the KV pool's allocation and the state buffers, which a leak of Metal memory grows, and that outside the governor's accounts, its footprint outside Metal memory and its cached states, their share of the cache's bytes and the KV tokens each; and its memory pressure at its highest |
+| First token | no answered request (G8 judges unanswered ones) waited for its first token more than 1.5 times the prefill time, at the run's own rate, of the work the scheduler may put ahead of it: check.py's `FIRST_TOKEN_MARGIN` and `first_token_waits` say what that work is and why; a starvation guard, not a speed check |
 
 G8 applies to every scenario, G4 and G9 to `churn` and `load` runs, the
 conversation gate to `agent`, `edit` and `drift` runs, Soak to `load` runs

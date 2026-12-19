@@ -121,7 +121,8 @@ check-native-cpu: platform-check $(TARGET) test-engine-cpu
 check-native-metal: platform-check $(TARGET) test-engine-metal test-sanitizers-metal
 
 # Build every native test, benchmark and tool, the outputs TEST_CONFIG_TARGETS,
-# TEST_KERNEL_CONFIG_TARGETS and PRODUCTION_FLAG_TOOLS name, and run none:
+# TEST_KERNEL_CONFIG_TARGETS and PRODUCTION_FLAG_TOOLS name, and run none but
+# kernel-memory-check, which reads the compiled kernels and needs no GPU:
 # hosted CI has no GPU the Metal tests support and no model for the real-model
 # tests and profiles, and builds them so that none breaks unnoticed.
 check-native-build: platform-check $(TARGET) $(TEST_CONFIG_TARGETS) \

@@ -47,8 +47,8 @@ struct MoeTrellisPassParams {
 static_assert(sizeof(MoeTrellisPassParams) == 44, "MoE trellis pass parameters are 44 bytes on both sides");
 
 // The simdgroups along K of each 16-column strip of a pass's threadgroup, by its tile's rows. A step of 16-row tiles
-// launches few threadgroups, so each splits K as the dense tile's does (trellis_tile_parts). A grid of 32- and 64-row
-// tiles keeps the cores busy, and one simdgroup that walks all of K spares the second one's start and the parts' sum:
+// launches few threadgroups, so each splits K as the dense tile's does (trellis_tile_parts). A grid of 32-row tiles
+// keeps the cores busy, and one simdgroup that walks all of K spares the second one's start and the parts' sum:
 // a layer of the 35B's shape on a prompt's routes, in codes of 2.5 to 6 bits, took 2-4% less time with one than with
 // two at 96 to 192 rows and 3-6% less at 256 to 2,048 on a 32-core M5 Max, and within 2% of it and up to 4% less on a
 // 12-core M6. At 1 to 16 rows, on 16-row tiles, one mostly took up to 7% more.

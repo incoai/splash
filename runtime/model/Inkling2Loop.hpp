@@ -276,10 +276,10 @@ struct Inkling2LoopLayout final : QwenHybridLayout {
   // (Inkling2LoopTarget::planRelativeAttention), and the start warms the
   // kernels of both (QwenHybridLayout::relativeAttention).
   [[nodiscard]] constexpr ops::RelativeAttentionVariant fullAttention() const noexcept {
-    return {.windowTokens = 0, .positionScaled = true};
+    return {.windowTokens = 0};
   }
   [[nodiscard]] constexpr ops::RelativeAttentionVariant slidingAttention() const noexcept {
-    return {.windowTokens = kvLayout().windowTokens, .positionScaled = false};
+    return {.windowTokens = kvLayout().windowTokens};
   }
   [[nodiscard]] constexpr std::array<ops::RelativeAttentionVariant, 2> relativeAttention() const noexcept {
     return {fullAttention(), slidingAttention()};

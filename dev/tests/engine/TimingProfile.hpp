@@ -16,6 +16,8 @@
 #include <cstdint>
 #include <functional>
 #include <span>
+#include <stdexcept>
+#include <string>
 #include <string_view>
 #include <utility>
 
@@ -183,9 +185,13 @@ struct TimedCommand final {
 }
 
 // A decode command of `width` lanes verifying `rows` rows at the experts'
-// residency, `spillLanes` of its lanes reading spilled K/V.
+// residency, `spillLanes` of its lanes reading spilled K/V. A width past
+// those the profile measured (decodeMilliseconds holds zeros there) throws:
+// its command would take no time, and every bound on it would hold.
 [[nodiscard]] inline CommandTimes decodeTimes(const TimingProfile &profile, uint32_t width, uint32_t rows,
-                                              double residentShare, uint32_t spillLanes) noexcept {
+                                              double residentShare, uint32_t spillLanes) {
+  if (!(profile.decodeMilliseconds.at(width - 1) > 0.0))
+    throw std::logic_error("a decode command of " + std::to_string(width) + " lanes, past its profile's widths");
   const double reads =
       profile.decodeWeightBytesPerMillisecond
           ? (decodeBytesPerToken(profile, residentShare) - decodeBytesPerToken(profile, profile.measuredResidentShare)) *

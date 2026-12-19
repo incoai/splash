@@ -58,7 +58,7 @@ inline constexpr uint32_t draft_dynamic_width(uint32_t hidden) {
 }
 
 // The batched draft kernels' grids cover exactly the dispatch's lanes:
-// per-lane arrays hold those lanes, and entries past them are zero and unread.
+// per-lane arrays hold those lanes, and entries past them are unread.
 
 // A convolution stage (finish: the second, with the residual) of a draft
 // `hidden` wide, a whole number of convolution groups.

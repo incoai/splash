@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <array>
+#include <limits>
 #include <mutex>
 #include <numeric>
 #include <optional>
@@ -64,6 +65,7 @@ struct KvBlockCache::Impl {
     uint32_t slot = 0;
     uint64_t lanes = 0;
   };
+  static_assert(kLanes <= std::numeric_limits<decltype(Read::lanes)>::digits, "a read has a bit for each lane");
   // One read of a page's blocks a resolve misses in its layer, the reads
   // [first, end) of its blocks, in place order: from the first block's
   // record to the last's, the records between too.

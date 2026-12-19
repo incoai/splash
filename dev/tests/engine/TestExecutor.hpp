@@ -1297,7 +1297,7 @@ inline const TimingProfile &heavyHistoryTarget() {
 
 // A dense target whose prefill takes 3 ms a row and nothing else, and whose
 // decode commands take 10 ms: beside a decoding lane a command is cut to the
-// 160 rows G holds, whole tiles.
+// floor of 512 rows, as G holds only 160 of them.
 inline const TimingProfile &threeMillisecondRows() {
   static const TimingProfile profile{
       .name = "three-millisecond-rows",

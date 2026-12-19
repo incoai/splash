@@ -95,11 +95,11 @@ private:
   void finishRestore(uint64_t requestId, uint32_t boundary, bool restoreDraft);
   void prepareWarmupDecode(uint64_t requestId, uint32_t anchor);
   // A decode warmup's or a step measurement's lanes, cold, each one of
-  // `prompts`' prefill items (its request id and pages): lane k on state lane
+  // `items`, a prefill item of its request id and pages: lane k on state lane
   // lanes - 1 - k, its prompt the token k, its answer and flags `request`'s;
   // their prompts in one prefill command, then each anchor forced
   // (prepareWarmupDecode).
-  void beginWarmupLanes(ModelRequest request, std::span<ModelBatchItem> prompts);
+  void beginWarmupLanes(ModelRequest request, std::span<const ModelBatchItem> items);
   // The step costs of `width` lanes on this machine (StepCosts::measure),
   // from passes of a cycle of each of their points.
   void measureDecodeSteps(uint32_t width);

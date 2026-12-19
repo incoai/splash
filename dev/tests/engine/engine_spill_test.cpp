@@ -2395,7 +2395,7 @@ void testARefusedDecodeTakesThePrefillLanesMemory() {
       return id != 3 || prompt == spill.model.requests.end() || !prompt->second.resident;
     };
     // Prefill takes 3 ms a row: beside a decoding lane, a command is cut to
-    // the 160 rows G holds.
+    // the floor of 512 rows.
     spill.model.time(test::threeMillisecondRows());
     // With writes in flight, the tier lands every transfer but the writes of
     // the pages the prompt's lane holds, which stay in flight. No restore
@@ -2416,7 +2416,7 @@ void testARefusedDecodeTakesThePrefillLanesMemory() {
     };
     spill.engine.submit(Spilling::prompt(1, 1, 5, 200));
     run([&] { return spill.events.outputs.contains(1); }, "the decoding lane did not start");
-    // The prompt runs in commands of 160 rows; the next request arrives
+    // The prompt runs in commands of 512 rows; the next request arrives
     // after its first, while the prompt's lane holds its pages.
     spill.engine.submit(Spilling::prompt(2, 2, 40, 1));
     run([&] { return spill.model.prefillChunks[2] >= 1; }, "the prompt did not run");
@@ -2921,7 +2921,11 @@ void testAWaitThatNeverLandsHoldsLanesUpToItsLimit() {
   spill.runUntilIdle();
   spill.engine.submit(prompt(4, 4, 24, 100'000));
   spill.runUntil([&] { return spill.events.outputs.contains(4); }, "the decoding lane did not start");
-  spill.engine.submit(prompt(3, 3, 120, 4096));
+  // The prompt joins the Spill lane's commands with the rows that spare it
+  // one of its own, 1,288 beside the 128 a unit at the floor leaves that
+  // lane's prompt, and is long enough to have pages to take still once that
+  // lane is refused.
+  spill.engine.submit(prompt(3, 3, 184, 4096));
   spill.runUntil([&] { return spill.model.prefillChunks[3] != 0; }, "the prompt did not run");
   spill.tier.writableFile = true;
   // From the Spill lane's second decode command on, its floor, six extents'

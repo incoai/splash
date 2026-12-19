@@ -42,6 +42,20 @@ const char *refusal(std::span<const MessageGateWeights> gates, uint32_t hidden) 
 
 constexpr uint32_t tiles(uint32_t rows, uint32_t tileRows) noexcept { return (rows + tileRows - 1) / tileRows; }
 
+// The threadgroups that share the columns of a sliced tile's rest
+// (MessageGatePlan::slices): six, or four where four a tile find a core each
+// and six would not.
+constexpr uint32_t kSlices = 6, kFewerSlices = 4;
+
+// The workers a threadgroup of the accelerators' down projection takes, of a
+// call's `workers`: a worker is a simdgroup that meets no other, and more of
+// them a threadgroup launch faster where there are many: two from
+// kPairedWorkers, four from kQuadWorkers.
+constexpr uint32_t kPairedWorkers = 64, kQuadWorkers = 256;
+constexpr uint32_t matrixGroupWorkers(uint32_t workers) noexcept {
+  return workers < kPairedWorkers ? 1 : workers < kQuadWorkers ? 2 : 4;
+}
+
 } // namespace
 
 void MessageGate::requireWeights(std::span<const MessageGateWeights> gates, uint32_t hidden) {
@@ -53,14 +67,14 @@ MessageGatePlan MessageGate::plan(const KernelCalibration &calibration, uint32_t
                                   uint32_t rows) noexcept {
   const MessageGateCalibration &law = calibration.messageGate;
   const uint64_t cores = std::max(calibration.cores, 1u), gated = uint64_t{gates} * rows;
-  MessageGatePlan plan{.matrix = formatId == GGUF_FMT_BF16 && gated >= law.matrixFromRows * cores};
+  MessageGatePlan plan{.matrix = formatId == GGUF_FMT_BF16 && calibration.matmulLanes == MatmulLanes::Quads &&
+                                 gated >= law.matrixFromRows * cores};
   const uint64_t workers = law.workersPerCore * cores, downTiles = uint64_t{gates} * tiles(rows, kTileRows);
   plan.splits = static_cast<uint32_t>(std::clamp<uint64_t>((workers + downTiles - 1) / downTiles, 1,
                                                            rows > kSlicedRows ? kWideSplits : law.mostSplits));
   if (plan.matrix || rows > kSlicedRows || gated >= law.wholeFromRows * cores) return plan;
-  // Six slices a tile, or four where only so many find a core each.
   const uint64_t slicedTiles = uint64_t{gates} * tiles(rows, kSlicedTileRows);
-  plan.slices = 4 * slicedTiles <= cores && 6 * slicedTiles > cores ? 4 : 6;
+  plan.slices = kFewerSlices * slicedTiles <= cores && kSlices * slicedTiles > cores ? kFewerSlices : kSlices;
   return plan;
 }
 
@@ -105,7 +119,9 @@ PreparedInput MessageGate::add(metal::CommandGraph &graph, const MessageGateBuff
   const uint64_t weightBytes = format == GGUF_FMT_BF16 ? sizeof(uint16_t) : sizeof(float);
   for (uint32_t index = 0; index < count; ++index) {
     const MessageGateInput &gate = gates[index];
-    if (gate.input >= buffers.inputs || gate.message >= MESSAGE_GATE_MESSAGES)
+    // Its input is one of x's mixed inputs, and a slot of the rows' input_inverse.
+    if (gate.input >= buffers.inputs || gate.input >= std::size(MessageGateRow{}.input_inverse) ||
+        gate.message >= MESSAGE_GATE_MESSAGES)
       throw std::invalid_argument("invalid message gate");
     if (!gate.norm.float32) throw std::invalid_argument("a message gate norm is not F32");
     for (const QuantizedSegment &weight : {gate.weights.down, gate.weights.forget, gate.weights.gain})
@@ -143,10 +159,9 @@ PreparedInput MessageGate::add(metal::CommandGraph &graph, const MessageGateBuff
                                 buffers.sums};
   const uint32_t downTiles = tiles(rows, kTileRows);
   if (plan.matrix) {
-    // A worker is a simdgroup that meets no other: more of them a
-    // threadgroup launch faster where there are many.
-    const uint32_t work = count * downTiles * splits, each = work < 64 ? 1 : work < 256 ? 2 : 4;
-    graph.add("message_gate_down" + form(kTileRows), downs, p, {(work + each - 1) / each, 1, 1}, {32 * each, 1, 1});
+    const uint32_t workers = count * downTiles * splits, each = matrixGroupWorkers(workers);
+    graph.add("message_gate_down" + form(kTileRows), downs, p, {(workers + each - 1) / each, 1, 1},
+              {32 * each, 1, 1});
   } else {
     graph.add("message_gate_down" + form(kTileRows), downs, p, {count, downTiles, splits},
               {32 * (MESSAGE_GATE_RANK / 8), 1, 1});

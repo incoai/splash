@@ -661,6 +661,16 @@ class FakeRuntime:
         self.ready = False
 
 
+def wait_until(predicate, what="the test's condition did not hold", timeout=5.0):
+    """Returns once predicate() is true, read every 5 ms; fails the test,
+    saying `what`, where it is not true within `timeout` seconds."""
+    deadline = time.monotonic() + timeout
+    while not predicate():
+        if time.monotonic() >= deadline:
+            raise AssertionError(f"{what} within {timeout:g} s")
+        time.sleep(0.005)
+
+
 def console_written():
     """Wait for the console lines printed so far to be written
     (diagnostics.flush_console); a failure once 5 s pass first."""
@@ -1183,6 +1193,7 @@ class Harness:
         queue_size=4,
         timeout=2,
         max_context=128,
+        lanes=2,
         model="test-model",
         request_logger=lambda _record: None,
         constraint_factory=None,
@@ -1213,7 +1224,7 @@ class Harness:
             model,
             max_context,
             timeout,
-            2,
+            lanes,
             constraint_factory=constraint_factory,
             thinking_codec=thinking_codec,
             vision=vision,

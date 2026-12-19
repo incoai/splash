@@ -1,6 +1,7 @@
 #pragma once
 
 #include "engine/Cache.hpp"
+#include "engine/CacheRecency.hpp"
 
 #include <cstdint>
 #include <deque>
@@ -51,11 +52,11 @@ struct WriteBehindSnapshot final {
 //
 // On a full quota a persistent tier's copies ahead take the room of a
 // conversation memory has let go once no request has used it for
-// kIdleMilliseconds (Cache::freeDiskSpace): run() follows the cache's recency
-// order by the engine's clock and tells the cache how far back that lies. One
-// memory still holds keeps its copies: conversations that fit in memory and
-// not in the quota would else take each other's room at each return and write
-// their chains again.
+// RecencyTimeline::kIdleMilliseconds (Cache::freeDiskSpace): run() follows
+// the cache's recency order by the engine's clock and tells the cache how far
+// back that lies. One memory still holds keeps its copies: conversations that
+// fit in memory and not in the quota would else take each other's room at
+// each return and write their chains again.
 //
 // Points are copied one at a time, in publication order, skipping those
 // that wait, and none while a claim waits for memory on its way back: what
@@ -65,14 +66,8 @@ struct WriteBehindSnapshot final {
 // (Cache::takesCacheWrites).
 class WriteBehind final {
 public:
-  // Also how long an idle engine keeps its lanes' pooled state buffers
-  // (Engine::collectLandings).
   static constexpr double kDelayMilliseconds = 10'000.0;
   static constexpr uint32_t kMinimumTokens = 2048;
-  // Most conversations that come back do so sooner. At an hour a quota smaller
-  // than memory, which holds little older, gave up so many of them that they
-  // cost far more tokens than the points in their room save in a crash.
-  static constexpr double kIdleMilliseconds = 6 * 3'600'000.0;
 
   explicit WriteBehind(Cache &cache);
   WriteBehind(const WriteBehind &) = delete;
@@ -126,9 +121,6 @@ private:
   [[nodiscard]] bool fallsDue(Point &point) const;
   // Counts a step that settled its point; false while it is in progress.
   bool settle(uint64_t block, PersistStatus status);
-  // Notes the order's value now, and tells the cache the last one noted
-  // kIdleMilliseconds ago or before (Cache::idleSince).
-  void followUse(double now);
   static constexpr double kNever = std::numeric_limits<double>::infinity();
   // What the cache's units that go at once, waiting for no write to land
   // (the state the idle staging buffer writes among them), free at most
@@ -141,13 +133,8 @@ private:
   Cache &cache_;
   std::deque<Point> waiting_;
   std::unordered_set<uint64_t> queued_;
-  // The order's values by the time they were noted, a minute apart, from the
-  // last one noted kIdleMilliseconds ago on: none reads older than it is.
-  struct Use final {
-    double at = 0.0;
-    uint64_t recency = 0;
-  };
-  std::deque<Use> uses_;
+  // The cache's recency order by the engine's clock, which run() follows.
+  RecencyTimeline uses_;
   // Why the last step stopped before the points due: a claim waits, the
   // demand was covered, or the first point due and not in use waits for
   // writes or restores to land, its own or the tier's, or for the write

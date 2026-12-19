@@ -1952,7 +1952,7 @@ void startsBesideUnwrittenWindows(WindowStart scenario) {
     const auto second = std::ranges::find(h.events.startIds, 3);
     require(first < second && second != h.events.startIds.end() &&
                 h.events.starts.at(static_cast<size_t>(second - h.events.startIds.begin())) == 512,
-            "a cold exchange spent a queued start's recovery point between host passes");
+            "an exchange spent a queued start's recovery point between host passes");
     memory.setHost(memory.otherBytes(), MemoryPressure::Normal);
     h.governor->setPressure(MemoryPressure::Normal);
     static_cast<void>(h.governor->evaluate());
@@ -2807,7 +2807,7 @@ std::span<const test::TestCase> rulesTests() {
       {"testAnExchangeWritesTheKvOfConversationsBetweenTurns", testAnExchangeWritesTheKvOfConversationsBetweenTurns},
       {"testAnExchangeWritesTheKvOfConversationsBetweenTurnsOfAPersistentCache",
        testAnExchangeWritesTheKvOfConversationsBetweenTurnsOfAPersistentCache},
-      {"testAColdExchangeProtectsQueuedStartsBetweenHostPasses",
+      {"testAnExchangeLeavesAQueuedStartsChainBetweenHostPasses",
        [] { startsBesideUnwrittenWindows(WindowStart::BetweenPasses); }},
       {"testALowerPriorityClaimTakesNothingAHigherPriorityLaneNeeds",
        testALowerPriorityClaimTakesNothingAHigherPriorityLaneNeeds},

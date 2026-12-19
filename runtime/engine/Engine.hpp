@@ -40,6 +40,11 @@ inline constexpr double kResourceWaitTimeoutMilliseconds = 30000.0;
 // host's does, it finds by retrying this often: at most a tenth of a second
 // later, without spinning the loop on attempts.
 inline constexpr double kResourceRetryBackoffMilliseconds = 100.0;
+// How long an idle engine keeps its lanes' pooled state buffers before it
+// trims the pool as the start does (Engine::collectLandings): as long as a
+// published point waits to be copied (WriteBehind::kDelayMilliseconds), past
+// which the cache takes its conversation as paused.
+inline constexpr double kIdleTrimMilliseconds = WriteBehind::kDelayMilliseconds;
 // The output a request's KV is projected to hold at admission, at most: the
 // tokens it may still generate, clipped to this many. A request that
 // outgrows it converts to Spill when memory refuses its growth
@@ -61,34 +66,8 @@ struct EngineConfig final {
   // Host RGB reserved across pending starts, separately for Foreground and
   // for all other requests. The model's image buffers have their own claim.
   uint64_t pixelStagingBytes = 256ULL << 20;
-  // Decode time owed for each unit of time a prefill runs while requests of
-  // equal or higher priority decode. At 0.5 a stream keeps about a third of
-  // its solo rate through a long prefill, which meanwhile takes 1.5x as long;
-  // zero alternates one command of each kind.
-  double decodeShare = 0.5;
-  // G: the longest a prefill unit (a command, or one pass of it) may take
-  // while requests of equal or higher priority decode, as its commands'
-  // measured cost puts it; a unit takes longer only where one layer of a
-  // group does, its fixed part would take more than prefillFixedShare of G
-  // (Scheduler::unitMilliseconds), a cut at its floor does, with the Neural
-  // Engine FFN split at least its least rows, or a rest runs whole: within a
-  // tenth past the unit's time, or with the split below its least rows
-  // (Scheduler::cutRows). Finite and positive.
-  double decodeGapMilliseconds = 500.0;
-  // The most of a contended prefill unit's time, above none and at most all,
-  // its commands' fixed part may take: where it would take more of G, the
-  // unit takes the time it takes this share of, a long prompt's only while
-  // another request waits to prefill.
-  double prefillFixedShare = 0.125;
-  // The most of prefill time, above none and at most all of it, that overdue
-  // long prompts may take leading lanes that would lead them otherwise,
-  // however many wait (Scheduler).
-  double longPromptShare = 0.35;
-  // The most a decode cycle may take by its step's predicted cost while a
-  // prefill of its priority or a higher one waits (StepCosts::choose), its
-  // anchors whatever they cost; infinity bounds none. serve-native takes G
-  // for it.
-  double decodeCycleBoundMilliseconds = 500.0;
+  // How the scheduler shares the time between prefill and decode.
+  SchedulerConfig scheduling;
   // The prefill checkpoint interval and the resource wait limit.
   uint32_t prefillCheckpointTokens = kPrefillCheckpointTokens;
   double resourceWaitTimeoutMilliseconds = kResourceWaitTimeoutMilliseconds;
@@ -361,8 +340,7 @@ public:
   // chains of the requests without a lane, which their start restores
   // (Cache::setWantedChains): those admission probed, their probes brought
   // up to date, and the others from a probe of this pass alone. Idle for
-  // WriteBehind::kDelayMilliseconds, past which the cache takes a
-  // conversation as paused, it trims the state pool as the start does.
+  // kIdleTrimMilliseconds, it trims the state pool as the start does.
   void collectLandings(double nowMilliseconds);
   // Releases the weights (EngineConfig::weights) while the engine is idle
   // and they are held: once the idle release has passed without a request
@@ -681,7 +659,11 @@ private:
   double nextHealthCheckMilliseconds_ = 0.0;
 
   [[nodiscard]] Request &request(uint64_t requestId);
-  [[nodiscard]] bool admitQueued(double nowMilliseconds);
+  // The tick's admission pass, true when it made progress. `waiting` takes
+  // the starts it left waiting with a lane free for them or a lower
+  // priority's to take, which the tick's planning reads: an overdue long
+  // prompt leads them only within the long-prompt share (PlanInputs::waiting).
+  [[nodiscard]] bool admitQueued(double nowMilliseconds, std::vector<PrefillAdmission> &waiting);
   [[nodiscard]] bool admit(Request &request, double nowMilliseconds);
   // Whether the request competes for the SSD cache's quota of active KV
   // (Cache::spillRoom): a lane while it holds some of it by its own count,
@@ -753,7 +735,10 @@ private:
   // The start's extra KV and replay costs beside the lanes in service.
   [[nodiscard]] StartExchange startExchange(const Request &start);
   void refreshWantedChains();
-  [[nodiscard]] bool pooledStartFits(const Request *start, const ClaimSpec &spec, ClaimId claim);
+  // Whether a start that takes all its buffers from the pool may go on under
+  // pressure: the cache that frees at once pays for its projection, or else
+  // the writes of what would pay start (exchangeFitsElseWritesAhead).
+  [[nodiscard]] bool pooledStartFitsElseWritesAhead(const Request *start, const ClaimSpec &spec, ClaimId claim);
   // laneDemand in bytes, the Full pages at a Full page's bytes.
   [[nodiscard]] uint64_t laneDemandBytes() const;
   // The highest priority among the lanes in service, none without one.
@@ -1500,10 +1485,6 @@ private:
     double since = 0.0, until = 0.0;
   };
   std::optional<UnitWait> unitWait_;
-  // The starts the tick's admission left waiting with a lane free for them or
-  // a lower priority's to take (admitQueued): an overdue long prompt leads
-  // them only within the long-prompt share (PlanInputs::waiting).
-  std::vector<PrefillAdmission> waitingStarts_;
   // The lanes admit() has obtained so far, including those it gave back when
   // the attempt's pages were refused (Request::admission).
   uint64_t admissions_ = 0;

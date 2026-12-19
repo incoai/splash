@@ -510,15 +510,16 @@ kernel void moe_combine_vec(
 }
 
 // A verify step's combine and the short convolution of its rows
-// (MoeCombineConvolutionParams, ops::MoeCombineConvolution), what moe_combine
-// and then short_convolution's ROUNDED_SUM of its rows write, in one
-// dispatch: threadgroup (channel group, lane) runs the lane's rows of
-// MOE_COMBINE_CONVOLUTION_CHANNELS channels, thread (x, y) the lane's row y
-// at the group's channel x. Each combines its row's channel as moe_combine
-// does into the threadgroup's rows and the tape; then each convolves it along
-// its row's path from those rows (and before the lane's anchor its state,
-// its entry of `lanes`) onto the residual. No combined row reaches memory but
-// the tape. A lane whose rows run past the step's writes nothing.
+// (MoeCombineConvolutionParams, ops::MoE::addCombineConvolution), what
+// moe_combine and then short_convolution's RoundedSum (ops::ShortConvOutput)
+// of its rows write, in one dispatch: threadgroup (channel group, lane) runs
+// the lane's rows of MOE_COMBINE_CONVOLUTION_CHANNELS channels, thread (x, y)
+// the lane's row y at the group's channel x. Each combines its row's channel
+// as moe_combine does into the threadgroup's rows and the tape; then each
+// convolves it along its row's path from those rows (and before the lane's
+// anchor its state, its entry of `lanes`) onto the residual. No combined row
+// reaches memory but the tape. A lane whose rows run past the step's writes
+// nothing.
 kernel void moe_combine_convolution(
     device const bfloat *expert_output [[buffer(0)]], device const uint *route_rows [[buffer(1)]],
     device const float *routing_weights [[buffer(2)]], device const bfloat *combine_residual [[buffer(3)]],
@@ -549,7 +550,13 @@ kernel void moe_combine_convolution(
   const auto at = [&](int t) -> bfloat {
     return t >= 0 ? combined[t][position.x] : state_in[ulong(kStateRows + t) * p.state_stride + column];
   };
-  // The convolution's taps are static (p.heads 0): it reads no dynamic tap.
-  short_convolution_output(at, taps, state_in, residual, output, p, c, packed, tree[packed].ancestors,
-                           int(tree[packed].depth), combined[row][position.x]);
+  const uint path = tree[packed].ancestors;
+  const int depth = int(tree[packed].depth);
+  const auto back = [&](int k) { return at(short_convolution_back(path, depth, k)); };
+  const bfloat own = combined[row][position.x];
+  // The convolution's taps are static (p.heads 0): no dynamic tap.
+  const float y = short_convolution_y(ShortConvolutionTaps<float>(taps, c), float4(0.0f), own, back(1), back(2),
+                                      back(3), p.divisor);
+  const ulong i = ulong(packed) * p.channels + c;
+  output[i] = bfloat((p.residual ? residual[i] : 0.0f) + y);
 }

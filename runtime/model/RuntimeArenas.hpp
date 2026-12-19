@@ -250,7 +250,7 @@ enum class TargetTensor : uint32_t {
   Hidden1,
   Normalized,
   GdnPacked,
-  GdnKeys,
+  GdnKeyRows,
   GdnValues,
   GdnDecay,
   GdnBeta,
@@ -351,7 +351,7 @@ enum class TargetPhase : uint8_t { Carried, Gdn, Attention, DenseFfn, MoeFfn, Co
   if (targetGroupTensor(tensor)) return TargetPhase::Carried;
   switch (tensor) {
   case TargetTensor::GdnPacked:
-  case TargetTensor::GdnKeys:
+  case TargetTensor::GdnKeyRows:
   case TargetTensor::GdnValues:
   case TargetTensor::GdnDecay:
   case TargetTensor::GdnBeta:
@@ -854,10 +854,18 @@ constexpr uint32_t decodeTensorCount =
     return false;
   }
 }
-// The lanes' shares a decode tensor's slice of `lanes` lanes holds: a row
-// tensor's the storage rows of a step of that many lanes (stepStorageRows)
-// in shares of kDecodeRows, and each lane's of the others.
-[[nodiscard]] constexpr uint32_t decodeTensorLanes(DecodeTensor tensor, uint32_t lanes) noexcept {
+// The lanes decode tensor `tensor` holds in an arena of `lanes` lanes whose
+// draft row tensors hold `draftLanes` (draftArenaLanes): a draft row
+// tensor's those, any other's the arena's.
+[[nodiscard]] constexpr uint32_t decodeTensorArenaLanes(DecodeTensor tensor, uint32_t lanes,
+                                                        uint32_t draftLanes) noexcept {
+  return draftRowTensor(tensor) ? draftLanes : lanes;
+}
+// The shares a decode tensor's slice of `lanes` lanes holds: a row tensor's
+// the storage rows of a step of that many lanes (stepStorageRows), in shares
+// of kDecodeRows rows that no lane owns, and any other's a share a lane, the
+// lane's own.
+[[nodiscard]] constexpr uint32_t decodeTensorShares(DecodeTensor tensor, uint32_t lanes) noexcept {
   return decodeRowTensor(tensor) ? stepStorageRows(ExecutionLimits::stepRows(lanes)) / kDecodeRows : lanes;
 }
 // The lanes of the draft's row tensors a draft step of `lanes` lanes binds:
@@ -915,17 +923,20 @@ public:
     for (uint32_t index = 0; index < sizes.size(); ++index) {
       const auto tensor = static_cast<DecodeTensor>(index);
       const uint64_t stride = sizes[index];
-      const uint32_t shares = decodeTensorLanes(tensor, lanes(tensor));
+      const uint32_t shares = decodeTensorShares(tensor, lanes(tensor));
       offsets_[index] = cursor;
       sizes_[index] = stride;
       // An unused tensor's views are empty.
       const auto view = [&](uint64_t offset, uint64_t bytes) {
         return stride ? backend_.view(base_, offset, bytes) : metal::MetalBuffer{};
       };
-      for (uint32_t share = 0; share < shares; ++share)
-        tensors_[index].push_back(view(cursor + uint64_t{share} * stride, stride));
+      // A lane's own share of a tensor that is not a row tensor (get); a row
+      // tensor's rows are a step's (rows).
+      if (!decodeRowTensor(tensor))
+        for (uint32_t lane = 0; lane < shares; ++lane)
+          laneViews_[index].push_back(view(cursor + uint64_t{lane} * stride, stride));
       for (uint32_t width = 1; width <= lanes(tensor); ++width)
-        slices_[index].push_back(view(cursor, uint64_t{decodeTensorLanes(tensor, width)} * stride));
+        slices_[index].push_back(view(cursor, uint64_t{decodeTensorShares(tensor, width)} * stride));
       cursor += alignUp(checkedMultiply(stride, shares, "decode tensor"));
     }
     if (cursor != decodeArenaBaseBytes(geometry_, operators))
@@ -973,18 +984,20 @@ public:
 
   // The lanes the arena holds (QwenTargetGeometry::lanes).
   [[nodiscard]] uint32_t lanes() const noexcept { return geometry_.target.lanes; }
-  // The lanes `tensor` holds, its slices' most: a draft row tensor's the
-  // draft's storage (draftArenaLanes), any other's the arena's.
+  // The lanes `tensor` holds, its slices' most (decodeTensorArenaLanes).
   [[nodiscard]] uint32_t lanes(DecodeTensor tensor) const noexcept {
-    return draftRowTensor(tensor) ? draftLanes_ : lanes();
+    return decodeTensorArenaLanes(tensor, lanes(), draftLanes_);
   }
 
-  // Share `lane` of `tensor`.
+  // Lane `lane`'s own share of `tensor`, which is no row tensor
+  // (decodeRowTensor: a step's rows, which rows() gives).
   [[nodiscard]] metal::MetalBuffer get(uint32_t lane, DecodeTensor tensor) const {
-    const std::vector<metal::MetalBuffer> &shares = tensors_[static_cast<uint32_t>(tensor)];
-    if (lane >= shares.size())
+    if (decodeRowTensor(tensor))
+      throw std::invalid_argument("a decode row tensor holds no lane's own share");
+    const std::vector<metal::MetalBuffer> &views = laneViews_[static_cast<uint32_t>(tensor)];
+    if (lane >= views.size())
       throw std::out_of_range("invalid decode lane");
-    return shares[lane];
+    return views[lane];
   }
 
   // The first `lanes` lanes of `tensor`, a view built with the arena: a
@@ -1065,9 +1078,9 @@ private:
   TargetArena target_;
   // The lanes the draft's row tensors hold (draftArenaLanes).
   uint32_t draftLanes_ = 0;
-  // tensors_[tensor][share]: get's views; slices_[tensor][lanes - 1]:
-  // batchSlice's views.
-  std::array<std::vector<metal::MetalBuffer>, decodeTensorCount> tensors_{};
+  // laneViews_[tensor][lane]: get's views, none of a row tensor;
+  // slices_[tensor][lanes - 1]: batchSlice's views.
+  std::array<std::vector<metal::MetalBuffer>, decodeTensorCount> laneViews_{};
   std::array<std::vector<metal::MetalBuffer>, decodeTensorCount> slices_{};
   std::array<uint64_t, decodeTensorCount> offsets_{};
   std::array<uint64_t, decodeTensorCount> sizes_{};

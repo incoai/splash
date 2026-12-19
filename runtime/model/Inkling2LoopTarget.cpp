@@ -19,15 +19,6 @@
 namespace splash::model {
 namespace {
 
-// A prompt chunk's rows as its layout holds them
-// (QwenTargetPrefillBuffers::laneRows): its sequences' `rows` rows, each at
-// most the longest's.
-ops::LayoutRows promptRows(std::span<const QwenTargetPrefillSequence> sequences, uint32_t rows) {
-  uint32_t longest = 0;
-  for (const QwenTargetPrefillSequence &sequence : sequences) longest = std::max(longest, sequence.rows);
-  return {static_cast<uint32_t>(sequences.size()), rows, longest};
-}
-
 // A message gate's projections, each one float segment (Inkling2Loop.cpp).
 ops::MessageGateWeights gateWeights(const Inkling2LoopGateWeights &gate) {
   const auto segment = [](const ops::Projection &projection) -> const ops::QuantizedSegment & {
@@ -57,6 +48,13 @@ Inkling2LoopTarget::Inkling2LoopTarget(const Inkling2LoopWeights &weights, const
   // Its draft's captures and rows are those its producer trained it on: the
   // rows passed into its applications and its normed token rows.
   requireDraftRows(true, true);
+  // The messages that gate an application's inputs mix the pass before's
+  // block states and then its output, the last of the previous planes: the
+  // two states the gates' kernels take (MESSAGE_GATE_MESSAGE_STATES).
+  static_assert(MESSAGE_GATE_MESSAGE_STATES == 2);
+  for (uint32_t application = 0; application < schedule_.applications(); ++application)
+    if (schedule_.gated(application) && schedule_.previousPlanes() != MESSAGE_GATE_MESSAGE_STATES)
+      throw std::invalid_argument("Inkling-2-Mini's messages are of two states of the pass before");
   // A loop layer's calls of message gates (kInkling2LoopGateCalls), its q, k
   // and v gates and its FFN gate, take the gates' kernels (ops::MessageGate),
   // checked here rather than by a step's first call.
@@ -75,29 +73,14 @@ Inkling2LoopTarget::Inkling2LoopTarget(const Inkling2LoopWeights &weights, const
     }
   }
   for (const Inkling2LoopLayerWeights &layer : weights_.layers) keyValues_.push_back(keyValueProjection(layer));
-  const metal::MetalBuffer tables = steps_.verifyScratch().biasTables;
-  for (size_t index = 0; index < weights_.layers.size(); ++index)
-    biases_.push_back({backend.view(tables, index * ops::RelativeAttention::kBiasTableBytes,
-                                    ops::RelativeAttention::kBiasTableBytes),
-                       false});
-  for (size_t index = 0; index < biases_.size(); ++index) biases_[index].low = writeBiasTable(index);
-}
-
-bool Inkling2LoopTarget::writeBiasTable(size_t layer) const {
-  const metal::MetalBuffer &bias = weights_.layers[layer].mixer.relativeBias, &table = biases_[layer].table;
-  return ops::RelativeAttention::writeBiasTable(
-      {static_cast<const float *>(bias.contents()), bias.sizeBytes() / sizeof(float)},
-      {static_cast<uint16_t *>(table.contents()), table.sizeBytes() / sizeof(uint16_t)});
+  steps_.writeConstants(weights_);
 }
 
 QwenTargetScratchBytes Inkling2LoopTarget::allocatedScratchBytes() const noexcept { return steps_.allocatedBytes(); }
 
 std::vector<metal::MetalBuffer> Inkling2LoopTarget::scratchBuffers() const { return steps_.buffers(); }
 
-void Inkling2LoopTarget::writeScratchConstants() const {
-  steps_.writeConstants();
-  for (size_t layer = 0; layer < biases_.size(); ++layer) static_cast<void>(writeBiasTable(layer));
-}
+void Inkling2LoopTarget::writeScratchConstants() { steps_.writeConstants(weights_); }
 
 std::vector<metal::MetalBuffer> Inkling2LoopTarget::addPrefill(metal::CommandGraph &graph,
                                                                std::span<const QwenTargetPrefillChunk> chunks,
@@ -109,11 +92,8 @@ std::vector<metal::MetalBuffer> Inkling2LoopTarget::addPrefill(metal::CommandGra
     step.scratch = step.decode ? steps_.verifyScratch() : steps_.prefillScratch(index);
     planRelativeAttention(step);
     if (const QwenTargetDecodeBuffers *d = step.decode) {
-      step.layoutRows = {d->step.lanes, d->step.rows, d->step.laneCap};
       step.ffn.lanes = d->step.lanes;
       step.ffn.laneRows = step.buffers.laneRows;
-    } else {
-      step.layoutRows = promptRows(step.sequences, step.rows);
     }
   }
   return addPrefillLayers(std::span(steps), *this, layers);
@@ -209,12 +189,12 @@ void Inkling2LoopTarget::addPrefillLayer(PrefillStep &step, uint32_t application
         .matrices = step.auxiliary,
         .state = convolutionState(application, Inkling2LoopConvolution::Mixer),
         .layout = b.laneRows,
-        .rows = step.layoutRows,
+        .rows = step.layoutRows(),
         .tree = d->tree,
         .tape = s.tape});
   } else {
-    addConvolution(step, application, Inkling2LoopConvolution::Mixer, convolution, convolutionShape,
-                   ops::ShortConvOutput::Sum);
+    addPromptConvolution(step, application, Inkling2LoopConvolution::Mixer, convolution, convolutionShape,
+                         ops::ShortConvOutput::Sum);
   }
   const ops::BlockResidualStates states{.stack = s.stack,
                                         .planeRows = s.planeRows,
@@ -269,10 +249,7 @@ std::array<metal::MetalBuffer, 3> Inkling2LoopTarget::addMixerInputs(PrefillStep
                                       .queries = queries};
   if (schedule_.gated(application)) {
     // The messages mix the pass before's block states and then its output, the
-    // last of the previous planes.
-    static_assert(MESSAGE_GATE_MESSAGE_STATES == 2);
-    if (schedule_.previousPlanes() != MESSAGE_GATE_MESSAGE_STATES)
-      throw std::logic_error("Inkling-2-Mini's messages are of two states of the pass before");
+    // last of the previous planes (checked at construction).
     const ops::BlockResidualMessages messages{
         .states = s.previous, .planeRows = s.planeRows, .queries = layer.messages->queries};
     ops::BlockResidualMix::addMix(step.graph, states, layer.mixerQueries, s.mixed, s.gateRows, shape, step.rows,
@@ -370,14 +347,14 @@ void Inkling2LoopTarget::addAttention(PrefillStep &step, uint32_t application,
       step.graph, std::array<ops::ShortConvBuffers, 2>{keys, values}, kv,
       std::array<ops::ShortConvState, 2>{convolutionState(application, Inkling2LoopConvolution::Key),
                                          convolutionState(application, Inkling2LoopConvolution::Value)},
-      step.auxiliary, b.laneRows, step.layoutRows, convolutionCaptures(step),
+      step.auxiliary, b.laneRows, step.layoutRows(), convolutionCaptures(step),
       step.decode ? step.decode->tree : metal::MetalBuffer{}, step.decode ? s.tape : metal::MetalBuffer{});
 
   const std::span<const kv::ChunkedPrefillParams> sequences = step.attentionSequences();
   const ops::LaneTable &pageTables = step.pageTables[geometry_.kvLayout.blockPage(kvLayer)];
   const ops::AttentionRows attentionRows{b.laneRows, rows, step.decode ? step.decode->tree : metal::MetalBuffer{}};
   const ops::RelativeAttentionRows layerRows{b.fullPacked, s.convolvedKeys, s.convolvedValues};
-  const ops::RelativeAttentionWeights weights{mixer.queryScale, mixer.relativeScale, biases_[weightLayer]};
+  const ops::RelativeAttentionWeights weights{mixer.queryScale, mixer.relativeScale, steps_.bias(weightLayer)};
   const ops::LinearPlan outputPlan = linear.plan(mixer.outputProjection, rows);
   const ops::AttentionOutputRows output{b.fullPacked, b.attentionHidden, ops::AttentionOutput::Every,
                                         b.linearScratch, outputPlan.input()};
@@ -414,24 +391,24 @@ ops::ShortConvState Inkling2LoopTarget::convolutionState(uint32_t application,
 }
 
 // A prompt sequence's state after its rows goes to its auxiliaryOut and a
-// state captured inside them to the capture's cell; a decode lane's rows'
-// inputs go to the step's tape, which the commit reads.
-void Inkling2LoopTarget::addConvolution(const PrefillStep &step, uint32_t application,
-                                        Inkling2LoopConvolution convolution, const ops::ShortConvBuffers &buffers,
-                                        ops::ShortConvShape shape, ops::ShortConvOutput output) const {
+// state captured inside them to the capture's cell.
+void Inkling2LoopTarget::addPromptConvolution(const PrefillStep &step, uint32_t application,
+                                              Inkling2LoopConvolution convolution,
+                                              const ops::ShortConvBuffers &buffers, ops::ShortConvShape shape,
+                                              ops::ShortConvOutput output) const {
+  if (step.decode)
+    throw std::logic_error("a decode step's convolutions run inside its mix and its experts' combine");
   ops::ShortConvolution::addConvolution(step.graph, buffers, shape, output, step.auxiliary,
                                         convolutionState(application, convolution), step.buffers.laneRows,
-                                        step.layoutRows, convolutionCaptures(step),
-                                        step.decode ? step.decode->tree : metal::MetalBuffer{},
-                                        step.decode ? step.scratch.tape : metal::MetalBuffer{});
+                                        step.layoutRows(), convolutionCaptures(step));
 }
 
 // A prompt chunk's MoE sum goes to the rows its convolution then reads; a
 // decode step's combine runs the convolution of its lanes' rows along their
-// trees itself, a lane's rows a threadgroup's (ops::MoeCombineConvolution),
-// the same bits in one dispatch fewer an application. The convolution of a
-// prompt's rows, which may outnumber a threadgroup's and write the states
-// after them, stays a dispatch of its own.
+// trees itself, a lane's rows a threadgroup's
+// (ops::MoE::addCombineConvolution), the same bits in one dispatch fewer an
+// application. The convolution of a prompt's rows, which may outnumber a
+// threadgroup's and write the states after them, stays a dispatch of its own.
 void Inkling2LoopTarget::addPrefillExperts(PrefillStep &step, uint32_t application) const {
   const Inkling2LoopLayerWeights &layer = weights_.layers[schedule_.weightLayer(application)];
   const ops::ShortConvBuffers convolution{.input = step.buffers.attentionOutput,
@@ -440,22 +417,21 @@ void Inkling2LoopTarget::addPrefillExperts(PrefillStep &step, uint32_t applicati
                                           .output = rows(step, schedule_.output(application))};
   const ops::ShortConvShape shape{.channels = geometry_.hiddenSize};
   if (const QwenTargetDecodeBuffers *d = step.decode) {
-    const ops::MoeCombineConvolution combined{
+    const ops::ShortConvVerify combined{
         .buffers = convolution,
         .shape = shape,
         .matrices = step.auxiliary,
-        .state = {.column = schedule_.convolutionColumn(application, Inkling2LoopConvolution::Ffn),
-                  .stride = schedule_.stateColumns()},
+        .state = convolutionState(application, Inkling2LoopConvolution::Ffn),
         .layout = step.buffers.laneRows,
-        .rows = step.layoutRows,
+        .rows = step.layoutRows(),
         .tree = d->tree,
         .tape = step.scratch.tape};
     ops::MoE::addRouted(step.graph, step.ffn, layer.ffn, *step.moe, &combined);
     return;
   }
   ops::MoE::addRouted(step.graph, step.ffn, layer.ffn, *step.moe);
-  addConvolution(step, application, Inkling2LoopConvolution::Ffn, convolution, shape,
-                 ops::ShortConvOutput::RoundedSum);
+  addPromptConvolution(step, application, Inkling2LoopConvolution::Ffn, convolution, shape,
+                       ops::ShortConvOutput::RoundedSum);
 }
 
 // A decode step's every row, and a prompt chunk's rows of its sequences'

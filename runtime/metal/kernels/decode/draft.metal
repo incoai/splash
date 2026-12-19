@@ -567,9 +567,7 @@ SPLASH_DRAFT_HEAD_PAIRS(SPLASH_DRAFT_ATTENTION_QKV_PAIR)
 // Grid {query groups, lanes, splits}: every split streams its share of the
 // live ring tiles of its group's KV head and the last one adds the eight
 // current rows. Partials follow the grouped queries in the same allocation,
-// one 32 x 130 fp32 block per (lane, query group, split). `lanes` holds
-// each lane's key ring, then its value ring, of the layer
-// (ops::DraftAttention::addDecode).
+// one 32 x 130 fp32 block per (lane, query group, split).
 template <uint QHeads, uint KVHeads, bool Causal>
 inline void draft_attention_split_body(
     device bfloat *queries, device bfloat *keys, device bfloat *values,
@@ -606,6 +604,8 @@ inline void draft_attention_split_body(
       lane, simd_group);
 }
 
+// `lanes` holds each lane's key ring, then its value ring, of the layer
+// (ops::DraftAttention::addDecode).
 #define SPLASH_DRAFT_ATTENTION_SPLIT(NAME, Q_HEADS, KV_HEADS, CAUSAL)          \
   kernel void NAME(                                                            \
       device bfloat *queries [[buffer(0)]],                                    \

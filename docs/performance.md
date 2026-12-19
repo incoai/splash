@@ -135,7 +135,7 @@ for the workloads, memory pressure, SSD settings and limitations, and
 
 Measured on a 16 GB M4 Mac mini (10-core GPU), each model started as the
 desktop app starts it, with four requests, its vision projector and its
-DFlash2 draft, and with the desktop app and ChatGPT/Codex closed. Its Metal
+DFlash2 draft, and with the desktop app and other apps closed. Its Metal
 budget is 10.84 GiB, so the routed experts a model does not hold stream from
 the SSD:
 
@@ -154,7 +154,8 @@ requests at once, Qwen3.6-35B-A3B's second waited 11 s for memory macOS had to
 spare and ran after the first, while Inkling-2-Mini's ran together at about 15
 tokens a second each. Inkling-2-Mini's UD-IQ3_XXS holds 37% of its experts
 there and decoded at 16 tokens a second, so the desktop app suggests
-UD-Q2_K_XL on 16 GB Macs and UD-IQ3_XXS from 24 GB.
+UD-Q2_K_XL on 16 GB Macs and UD-IQ3_XXS from 24 GB, below the 36 GB from which
+it suggests UD-Q4_K_M.
 
 Qwen4-35B-A3B also streams its per-layer embedding table, of which 10.7 GiB
 stays on the SSD, and serves its whole window, a request's KV past 253,937

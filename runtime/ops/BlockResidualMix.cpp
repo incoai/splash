@@ -92,6 +92,8 @@ void BlockResidualMix::addMix(metal::CommandGraph &graph, const BlockResidualSta
     addRows(graph, "block_residual_mix", std::move(bindings), states, shape, rows);
     return;
   }
+  // The messages' kernel convolves nothing: a convolution there would be dropped.
+  if (states.convolution) throw std::invalid_argument("a mix for message gates runs no convolution");
   if (messages->planeRows < rows) throw std::invalid_argument("invalid block residual messages");
   requireBytes(messages->states,
                (uint64_t{MESSAGE_GATE_MESSAGE_STATES - 1} * messages->planeRows + rows) * shape.hidden * 2,

@@ -53,7 +53,7 @@ struct CommittedState final {
   std::vector<uint8_t> cell;
   std::vector<uint8_t> retained;
   std::vector<std::vector<uint16_t>> rings;
-  bool gdn = false;
+  bool gdn = false, draft = false;
 };
 
 // The rows lane `lane`'s latest decode step accepted, which wait on its
@@ -84,8 +84,13 @@ inline std::vector<uint8_t> pendingGdnRows(const model::QwenStateStorage &states
 inline CommittedState committedState(const model::QwenStateStorage &states, uint32_t lane) {
   const auto &metadata = states.metadata(lane);
   // A cell of no bytes (a target without GDN layers') holds nothing.
-  CommittedState state{metadata.lengths, metadata.pendingPath, bytesOf(states.current(lane).stateBase),
-                       pendingGdnRows(states, lane), {}, states.layout().target.layers != 0};
+  CommittedState state{metadata.lengths,
+                       metadata.pendingPath,
+                       bytesOf(states.current(lane).stateBase),
+                       pendingGdnRows(states, lane),
+                       {},
+                       states.layout().target.layers != 0,
+                       states.layout().draft.layers != 0};
   // A ring's keys are [head][slot][dimension] and its values [head][dimension]
   // [slot]; position p is slot p % window.
   const auto layout = states.layout().draft;
@@ -121,8 +126,10 @@ inline void requireSameCommittedState(const CommittedState &left, const Committe
   require(left.cell == right.cell, label + ": the GDN cell differs");
   require(left.retained.empty() != left.gdn && left.retained == right.retained,
           label + ": the retained GDN rows differ");
+  require(left.rings.size() == right.rings.size() && left.rings.empty() != left.draft,
+          label + ": the two sides hold other numbers of draft rings, or a draft target holds none");
   for (size_t ring = 0; ring < left.rings.size(); ++ring)
-    require(ring < right.rings.size() && left.rings[ring] == right.rings[ring],
+    require(left.rings[ring] == right.rings[ring],
             label + ": the draft " + (ring % 2 ? "values" : "keys") + " of layer " + std::to_string(ring / 2) +
                 " differ");
 }

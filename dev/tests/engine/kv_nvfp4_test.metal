@@ -18,7 +18,7 @@ kernel void test_nvfp4_scale(device const ushort *values [[buffer(0)]], device u
 // codes[y * 65536 + x].
 kernel void test_nvfp4_code(device uchar *codes [[buffer(0)]], uint2 index [[thread_position_in_grid]]) {
   codes[ulong(index.y) * 65536 + index.x] =
-      uchar(splash_nvfp4_code(as_type<bfloat>(ushort(index.x)), splash_nvfp4_scaled_of(index.y + 1) * 0x1p-14f));
+      uchar(splash_nvfp4_code(as_type<bfloat>(ushort(index.x)), splash_nvfp4_scaled_of(index.y + 1) / SplashNvfp4CodeScale));
 }
 
 // The 16 values of the codes 0 to 15, at scale byte i, as BF16 bits in

@@ -19,7 +19,10 @@ constexpr uint64_t kPendingBytes = BLOCK_INDEXER_PENDING * kKeyBytes;
 // BLOCK_INDEXER_SCORE_BLOCKS blocks, at most kScoreSteps, as few as leave the
 // dispatch kScoreGroups threadgroups: the threadgroups of each of `rowTiles`
 // row tiles over `blockTiles` steps (the score kernels' grid x), none for no
-// step.
+// step. Both are the same on every GPU (#1088): kScoreGroups keeps an
+// 80-core Ultra fed at 32K tokens, whose history is 256 steps, a step a
+// threadgroup, and a longer history loops up to kScoreSteps steps a
+// threadgroup before the dispatch grows.
 constexpr uint64_t kScoreSteps = 8, kScoreGroups = 256;
 uint32_t scoreGroups(uint32_t rowTiles, uint32_t blockTiles) {
   const uint64_t steps =

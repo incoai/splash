@@ -182,7 +182,7 @@ Layout layout(const QwenTargetGeometry &g, uint64_t pleRowBytes, uint32_t chunks
     result.prefillBlocks += alignUp(bytesOf(tensor, kChunkRows)) * (tensor.carried ? chunks : 1);
   result.prefillBytes = result.prefillBlocks + alignUp(chunkBlockBytes(g)) * chunks;
   for (const Tensor &tensor : tensors(g, pleRowBytes, true, looped))
-    result.decodeBlocks += alignUp(bytesOf(tensor, stepStorageRows(g.stepRows())));
+    result.decodeBlocks += alignUp(bytesOf(tensor, g.stepStorageRows()));
   result.decodePrior = result.decodeBlocks + alignUp(g.lanes * kLaneBlockBytes);
   result.decodeBytes = result.decodePrior + alignUp(bytesFor<uint32_t>(g.lanes * priorCount(g)));
   return result;
@@ -233,7 +233,7 @@ Qwen4Steps::Qwen4Steps(const Qwen4ExpWeights &weights, const QwenTargetGeometry 
   cursor = 0;
   for (const Tensor &tensor : tensors(geometry_, pleRowBytes_, true, looped_)) {
     decodeTensors_.push_back({tensor.field, tensor.rowBytes, tensor.fixedBytes, tensor.carried, cursor});
-    cursor += alignUp(bytesOf(tensor, stepStorageRows(geometry_.stepRows())));
+    cursor += alignUp(bytesOf(tensor, geometry_.stepStorageRows()));
   }
   writeConstants();
 }
@@ -242,7 +242,7 @@ std::vector<metal::MetalBuffer> Qwen4Steps::buffers() const { return {prefill_, 
 
 void Qwen4Steps::writeConstants() const {
   // The rows the MoE adds a block's output to, and the mix norms' counters.
-  for (const Qwen4Scratch &scratch : {prefillScratch(0), verifyScratch(stepStorageRows(geometry_.stepRows()))})
+  for (const Qwen4Scratch &scratch : {prefillScratch(0), verifyScratch(geometry_.stepStorageRows())})
     for (const metal::MetalBuffer &zeros : {scratch.zeros, scratch.normCounters})
       std::memset(zeros.contents(), 0, zeros.sizeBytes());
 }
@@ -348,7 +348,7 @@ std::vector<uint32_t> Qwen4Steps::readAhead(std::span<const QwenTargetPrefillChu
 }
 
 Qwen4Scratch Qwen4Steps::verifyScratch(uint32_t rows) const {
-  if (!rows || rows > stepStorageRows(geometry_.stepRows())) throw std::out_of_range("Qwen4 verify rows");
+  if (!rows || rows > geometry_.stepStorageRows()) throw std::out_of_range("Qwen4 verify rows");
   Qwen4Scratch scratch{.scoreRows = geometry_.stepRows(),
                        .scoreStride = scoreStride(geometry_),
                        .maskWords = maskWords(geometry_),
@@ -414,10 +414,10 @@ std::array<uint32_t, ExecutionLimits::maximumBatchWidth> Qwen4Steps::verifyPosit
   return positions;
 }
 
-metal::MetalBuffer Qwen4Steps::qsaPending(const metal::MetalBuffer &auxiliary, uint32_t layer, uint32_t layers) const {
-  if (!layers || layer + layers > geometry_.attentionLayerCount())
+metal::MetalBuffer Qwen4Steps::qsaPending(const metal::MetalBuffer &auxiliary, uint32_t layer) const {
+  if (layer >= geometry_.attentionLayerCount())
     throw std::out_of_range("Qwen4 QSA pending layers");
-  return backend_.view(auxiliary, qsaPendingOffset(layer), qsaPendingOffset(layer + layers) - qsaPendingOffset(layer));
+  return backend_.view(auxiliary, qsaPendingOffset(layer), qsaPendingOffset(layer + 1) - qsaPendingOffset(layer));
 }
 
 uint32_t Qwen4Steps::qsaPendingOffset(uint32_t layer) const {

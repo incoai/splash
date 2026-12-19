@@ -16,7 +16,7 @@
 // - Float segments of a fused GGUF projection (Linear), the 35B's and the
 //   27B's F32 alpha/beta widths, on either float tile: the quantized
 //   segments' outputs unchanged, the padding past the segments unwritten.
-// - MoE: every GGUF plan (the staged 8-, 32- and 64-row tiles; decode steps
+// - MoE: every GGUF plan (the staged 8-, 16- and 32-row tiles; decode steps
 //   and prefill chunks) for every format, gate, up and down in three formats
 //   and the shared expert in three more, also with up in the gate's formats
 //   (gate and up run in one pass); routes and weights against the fp64 router,
@@ -35,25 +35,23 @@
 //   and the grouping: tiles as each expert's routes fill them, their rows
 //   packed in tile order, every route's grouped row naming it back in a tile
 //   of its expert, and the rows past the tiles' unwritten, though a last
-//   tile's matmul reads them. A prefill chunk's every row on 64-row tiles
-//   bitwise its row on 32-row tiles, and on the matrix tile
+//   tile's matmul reads them. A prefill chunk's every row on the matrix tile
 //   (MoeConfig::matrixTile, on Apple10 and Apple11), whose steps run no
 //   gather, bitwise its row on the staged one, with tiles of every count of
 //   live rows, but for the grid lookup formats: the matrix tile reads those by
 //   entry (kernels/common/quant_entries.h) and so sums a group's products in
 //   another order, whose outputs are held to fp64 and to each other, and their
 //   decoded values bitwise to the chunks'. Concentrated and skewed router loads on
-//   the staged 32- and 64-row tiles of one format, at ragged row counts. A
-//   decode step that routes its lanes' rows alone, no row of no lane, whether
-//   its rows of no lane follow the lanes' or lie around them, every lane's row
-//   bitwise the all-rows step's, on the matrix tile too where a step of its rows
-//   runs it.
+//   the staged 32-row tiles of one format, at ragged row counts. A decode step
+//   that routes its lanes' rows alone, no row of no lane, the rows of no lane
+//   after the lanes', every lane's row bitwise the all-rows step's, on the
+//   matrix tile too where a step of its rows runs it.
 // - The router and the shared expert's slices are the build's
 //   (ops::kCompiledMoeRoutings): softmax weights and one gated shared slice by
 //   default; gguf-moe-sigmoid builds Flint's, sigmoid weights over the sum of
 //   the top 6 and two ungated 512-wide slices of a 1024-wide shared expert,
 //   each slice's passes against the fp64 products of its rows and column
-//   window of the whole expert, on 8- and 32-row tiles alone: no 64-row
+//   window of the whole expert, on 8- and 32-row tiles alone: no 16-row
 //   passes are compiled for two slices (ops::MoePlan refuses them).
 // Streamed experts (model::ExpertStore) run in expert_store_test.mm.
 // `gguf-moe METALLIB chained-stress N` runs the chained passes against their
@@ -187,8 +185,8 @@ constexpr MoeShape kShape{.hiddenSize = kHidden,
                           .gateSoftcap = GGUF_MOE_GATE_SOFTCAP,
                           .upSoftcap = GGUF_MOE_UP_SOFTCAP};
 static_assert(kShape.valid(), "the test's routing is compiled");
-// The 16- and 64-row passes are compiled for a routing of one shared slice, a
-// target of oQh experts' (ops::MoePlan refuses another's): gguf-moe-sigmoid and
+// The 16-row passes are compiled for a routing of one shared slice, a target
+// of oQh experts' (ops::MoePlan refuses another's): gguf-moe-sigmoid and
 // gguf-moe-biased run 8- and 32-row tiles alone.
 constexpr bool kOqhTiles = kSharedSlices == 1;
 // The floor chunk's slots and each elastic chunk's but the last in the tests
@@ -242,10 +240,11 @@ bool inside(float got, double exact, double bound) {
 // inputs, zeros past a row's end: K = 96 and 2080 end in part of a step, and
 // K = 96 leaves six of its eight K parts without one.
 int floatProjection(MetalBackend &backend) {
+  std::mt19937 rng(101);
   int failures = 0;
   for (const uint32_t K : {96u, 512u, 2048u, 2080u})
     for (const uint32_t N : {16u, 64u, 256u}) {
-      const Tensor w = floating(backend, N, K, 0.05f);
+      const Tensor w = floating(backend, N, K, 0.05f, rng);
       for (const FloatTile tile : {FloatTile::Simdgroup, FloatTile::NeuralAccelerator}) {
         const bool accelerator = tile == FloatTile::NeuralAccelerator;
         double worst = 0, sum = 0;
@@ -254,7 +253,7 @@ int floatProjection(MetalBackend &backend) {
         for (const uint32_t rows : {1u, 7u, 8u, 16u, 24u, 32u, 33u, 80u, 263u, 2048u}) {
           if (rows == 2048 && (K != 2048 || N != 256)) continue;   // the router's prefill width
           if (accelerator && rows < 16) continue;
-          const std::vector<float> x = activations(uint64_t{rows} * K);
+          const std::vector<float> x = activations(uint64_t{rows} * K, rng);
           const MetalBuffer input = bfloatBuffer(backend, x, "float-input");
           for (const FloatOutput type : {FloatOutput::BFloat16, FloatOutput::Float32}) {
             // A destination row of N + 96 columns at offset 32, one row more than
@@ -265,14 +264,14 @@ int floatProjection(MetalBackend &backend) {
                                                         "float-output");
             std::memset(output.contents(), 0x7F, output.sizeBytes());
             CommandGraph graph;
-            splash::ops::addGgufFloat(graph, input, w.segment, output, rows, stride, offset, type, tile);
+            splash::ops::addGgufFloat(graph, input, w.segment, output, rows, stride, offset, type, {tile});
             static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
             size_t outside = 0, touched = 0;
-            // The grid with its row tiles on x (floatRowsFirst) writes the same bytes.
+            // The grid with its row tiles on x (FloatPlan::rowsFirst) writes the same bytes.
             MetalBuffer transposed = backend.allocateBuffer(output.sizeBytes(), BufferStorage::Shared, "float-rows-first");
             std::memset(transposed.contents(), 0x7F, transposed.sizeBytes());
             CommandGraph rowsFirst;
-            splash::ops::addGgufFloat(rowsFirst, input, w.segment, transposed, rows, stride, offset, type, tile, true);
+            splash::ops::addGgufFloat(rowsFirst, input, w.segment, transposed, rows, stride, offset, type, {tile, true});
             static_cast<void>(backend.submitCommandAsync(rowsFirst.dispatches()).wait());
             if (std::memcmp(output.contents(), transposed.contents(), output.sizeBytes())) {
               printf("  float %s K=%u N=%u rows=%u: the grid with the rows on x writes other bytes FAIL\n",
@@ -326,6 +325,7 @@ int floatProjection(MetalBackend &backend) {
 // row count and destination floatProjection takes, the outputs of the F32
 // tensor of their values bit for bit, the bytes outside the tile untouched.
 int bfloat16Weights(MetalBackend &backend) {
+  std::mt19937 rng(103);
   int failures = 0;
   for (const uint32_t K : {512u, 2048u})
     for (const uint32_t N : {16u, 256u}) {
@@ -342,7 +342,7 @@ int bfloat16Weights(MetalBackend &backend) {
         for (const uint32_t rows : {1u, 7u, 16u, 33u, 263u, 2048u}) {
           if (rows == 2048 && (K != 2048 || N != 256)) continue;
           if (accelerator && rows < 16) continue;
-          const MetalBuffer input = bfloatBuffer(backend, activations(uint64_t{rows} * K), "float-input");
+          const MetalBuffer input = bfloatBuffer(backend, activations(uint64_t{rows} * K, rng), "float-input");
           for (const FloatOutput type : {FloatOutput::BFloat16, FloatOutput::Float32}) {
             const uint32_t stride = N + 96, offset = 32;
             const uint64_t bytes = uint64_t{rows + 1} * stride * (type == FloatOutput::Float32 ? 4 : 2);
@@ -350,7 +350,7 @@ int bfloat16Weights(MetalBackend &backend) {
               MetalBuffer output = backend.allocateBuffer(bytes, BufferStorage::Shared, "float-output");
               std::memset(output.contents(), 0x7F, bytes);
               CommandGraph graph;
-              splash::ops::addGgufFloat(graph, input, weights, output, rows, stride, offset, type, tile);
+              splash::ops::addGgufFloat(graph, input, weights, output, rows, stride, offset, type, {tile});
               static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
               return output;
             };
@@ -390,8 +390,10 @@ QuantizedSegment gatheredValues(MetalBackend &backend, Fmt f, uint32_t N, uint32
 // bfloat16Weights takes and at K of whole blocks of 96 and 160 (the
 // simdgroup tile's last step half full) to 2048, the outputs of the F32
 // values the token gather decodes from the rows bit for bit, the bytes
-// outside the tile untouched; a bf16 destination is refused.
-int nativeRowWeights(MetalBackend &backend) {
+// outside the tile untouched; a bf16 destination is refused. Each `draw` has
+// weights and rows of its own: the test's is 0, float-stress's count from it.
+int nativeRowWeights(MetalBackend &backend, uint32_t draw) {
+  std::mt19937 rng(107 + draw);
   int failures = 0;
   for (uint32_t f = 0; f < GGUF_FMT_COUNT; ++f) {
     if (float16(Fmt(f)) || !testedFormat(f)) continue;
@@ -410,7 +412,7 @@ int nativeRowWeights(MetalBackend &backend) {
           for (const uint32_t count : {1u, 7u, 16u, 33u, 263u, 2048u}) {
             if (count == 2048 && (K != 2048 || N != 256)) continue;
             if (accelerator && count < 16) continue;
-            const MetalBuffer input = bfloatBuffer(backend, activations(uint64_t{count} * K), "float-input");
+            const MetalBuffer input = bfloatBuffer(backend, activations(uint64_t{count} * K, rng), "float-input");
             const uint32_t stride = N + 96, offset = 32;
             const uint64_t bytes = uint64_t{count + 1} * stride * 4;
             const auto run = [&](const QuantizedSegment &weights) {
@@ -418,7 +420,7 @@ int nativeRowWeights(MetalBackend &backend) {
               std::memset(output.contents(), 0x7F, bytes);
               CommandGraph graph;
               splash::ops::addGgufFloat(graph, input, weights, output, count, stride, offset, FloatOutput::Float32,
-                                        tile);
+                                        {tile});
               static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
               return output;
             };
@@ -432,8 +434,8 @@ int nativeRowWeights(MetalBackend &backend) {
           bool refused = false;
           try {
             CommandGraph graph;
-            splash::ops::addGgufFloat(graph, bfloatBuffer(backend, activations(uint64_t{16} * K), "float-input"),
-                                      quantized, f32.plane0, 16, N, 0, FloatOutput::BFloat16, tile);
+            splash::ops::addGgufFloat(graph, bfloatBuffer(backend, activations(uint64_t{16} * K, rng), "float-input"),
+                                      quantized, f32.plane0, 16, N, 0, FloatOutput::BFloat16, {tile});
           } catch (const std::invalid_argument &) {
             refused = true;
           }
@@ -458,6 +460,7 @@ int nativeRowWeights(MetalBackend &backend) {
 // dispatch bit for bit, at decode and prefill row counts on either tile, at
 // K = 160 (a half-full last simdgroup step) and 2048.
 int nativePairs(MetalBackend &backend) {
+  std::mt19937 rng(109);
   constexpr uint32_t kQueryStride = 96, kKeyStride = 40;
   constexpr std::array<FloatTile, 2> kTiles{FloatTile::Simdgroup, FloatTile::NeuralAccelerator};
   int failures = 0;
@@ -470,7 +473,7 @@ int nativePairs(MetalBackend &backend) {
         QuantizedSegment::rows(f, 24, K, upload(backend, keyRows.data(), keyRows.size(), "pair-key"));
     const QuantizedSegment floatKey = gatheredValues(backend, f, 24, K, key.plane0);
     for (const uint32_t rows : {1u, 16u, 33u, 263u}) {
-      const MetalBuffer input = bfloatBuffer(backend, activations(uint64_t{rows} * K), "pair-input");
+      const MetalBuffer input = bfloatBuffer(backend, activations(uint64_t{rows} * K, rng), "pair-input");
       for (const FloatTile tile : kTiles) {
         if (rows < 16 && tile != FloatTile::Simdgroup) continue;
         for (const QuantizedSegment *second : {&key, &floatKey}) {
@@ -482,14 +485,14 @@ int nativePairs(MetalBackend &backend) {
           };
           const std::array<MetalBuffer, 4> outputs{destination(kQueryStride), destination(kKeyStride),
                                                    destination(kQueryStride), destination(kKeyStride)};
-          const std::array<FloatProjection, 2> pair{FloatProjection{&query, outputs[0], kQueryStride, 32, tile},
-                                                    FloatProjection{second, outputs[1], kKeyStride, 8, tile}};
+          const std::array<FloatProjection, 2> pair{FloatProjection{&query, outputs[0], kQueryStride, 32, {tile}},
+                                                    FloatProjection{second, outputs[1], kKeyStride, 8, {tile}}};
           CommandGraph together, apart;
           splash::ops::addGgufFloat(together, input, pair, rows, FloatOutput::Float32);
           splash::ops::addGgufFloat(apart, input, query, outputs[2], rows, kQueryStride, 32, FloatOutput::Float32,
-                                    tile);
+                                    {tile});
           splash::ops::addGgufFloat(apart, input, *second, outputs[3], rows, kKeyStride, 8, FloatOutput::Float32,
-                                    tile);
+                                    {tile});
           const size_t dispatches = together.dispatches().size();
           for (const CommandGraph *graph : {&together, &apart})
             static_cast<void>(backend.submitCommandAsync(graph->dispatches()).wait());
@@ -518,16 +521,17 @@ int nativePairs(MetalBackend &backend) {
 // otherwise, each projection's outputs and the bytes around them those of its
 // own dispatch bit for bit.
 int floatPairs(MetalBackend &backend) {
+  std::mt19937 rng(113);
   constexpr uint32_t K = 512, kQueryStride = 96, kKeyStride = 40;
   constexpr std::array<FloatTile, 2> kTiles{FloatTile::Simdgroup, FloatTile::NeuralAccelerator};
   const auto name = [](FloatTile tile) { return tile == FloatTile::NeuralAccelerator ? "accelerator" : "simdgroup"; };
-  const Tensor query = floating(backend, 64, K, 0.05f), key = floating(backend, 24, K, 0.05f);
+  const Tensor query = floating(backend, 64, K, 0.05f, rng), key = floating(backend, 24, K, 0.05f, rng);
   const std::vector<__bf16> bits(key.values.begin(), key.values.end());
   const QuantizedSegment bfloatKey = QuantizedSegment::rows(
       GGUF_FMT_BF16, 24, K, upload(backend, bits.data(), bits.size() * 2, "gguf-bf16"));
   int failures = 0;
   for (const uint32_t rows : {1u, 16u, 33u, 263u}) {
-    const MetalBuffer input = bfloatBuffer(backend, activations(uint64_t{rows} * K), "pair-input");
+    const MetalBuffer input = bfloatBuffer(backend, activations(uint64_t{rows} * K, rng), "pair-input");
     for (const FloatTile queryTile : kTiles)
       for (const FloatTile keyTile : kTiles) {
         if (rows < 16 && (queryTile != FloatTile::Simdgroup || keyTile != FloatTile::Simdgroup)) continue;
@@ -544,13 +548,13 @@ int floatPairs(MetalBackend &backend) {
             const std::array<MetalBuffer, 4> outputs{destination(kQueryStride), destination(kKeyStride),
                                                      destination(kQueryStride), destination(kKeyStride)};
             const std::array<FloatProjection, 2> pair{
-                FloatProjection{&query.segment, outputs[0], kQueryStride, 32, queryTile},
-                FloatProjection{second, outputs[1], kKeyStride, 8, keyTile}};
+                FloatProjection{&query.segment, outputs[0], kQueryStride, 32, {queryTile}},
+                FloatProjection{second, outputs[1], kKeyStride, 8, {keyTile}}};
             CommandGraph together, apart;
             splash::ops::addGgufFloat(together, input, pair, rows, type);
             splash::ops::addGgufFloat(apart, input, query.segment, outputs[2], rows, kQueryStride, 32, type,
-                                      queryTile);
-            splash::ops::addGgufFloat(apart, input, *second, outputs[3], rows, kKeyStride, 8, type, keyTile);
+                                      {queryTile});
+            splash::ops::addGgufFloat(apart, input, *second, outputs[3], rows, kKeyStride, 8, type, {keyTile});
             const size_t dispatches = together.dispatches().size();
             for (const CommandGraph *graph : {&together, &apart})
               static_cast<void>(backend.submitCommandAsync(graph->dispatches()).wait());
@@ -580,10 +584,11 @@ int floatPairs(MetalBackend &backend) {
 // prefill, where a one-core device takes the neural accelerator float tile
 // from 16 rows.
 int floatSegments(MetalBackend &backend, uint32_t floatColumns) {
+  std::mt19937 rng(127 + floatColumns);
   constexpr uint32_t K = 1024, N = 768, kFloatColumn = 512;
   const uint32_t covered = kFloatColumn + floatColumns;
-  const Tensor q80 = quantized(backend, Q80, 256, K), q4k = quantized(backend, Q4K, 256, K);
-  const Tensor gates = floating(backend, floatColumns, K, 0.05f);
+  const Tensor q80 = quantized(backend, Q80, 256, K, rng), q4k = quantized(backend, Q4K, 256, K, rng);
+  const Tensor gates = floating(backend, floatColumns, K, 0.05f, rng);
   const auto at = [](QuantizedSegment s, uint32_t offset) { s.columnOffset = offset; return s; };
   Projection full(N, K, splash::ops::BlockWeights{{at(q80.segment, 0),
       at(q4k.segment, 256), at(gates.segment, kFloatColumn)}});
@@ -596,7 +601,7 @@ int floatSegments(MetalBackend &backend, uint32_t floatColumns) {
     const Linear linear(device, splash::ops::Int8Activations::On, splash::ops::StepKind::Prefill);
     const auto check = [&](uint32_t rows, uint32_t storage, const std::string &label,
                            const std::function<void(CommandGraph &, MetalBuffer, const Projection &, MetalBuffer)> &add) {
-      const std::vector<float> x = activations(uint64_t{storage} * K);
+      const std::vector<float> x = activations(uint64_t{storage} * K, rng);
       const MetalBuffer input = bfloatBuffer(backend, x, "segments-input");
       MetalBuffer y = zeros(backend, uint64_t{storage} * N * 2, "segments-output"),
                   reference = zeros(backend, uint64_t{storage} * N * 2, "segments-reference");
@@ -617,7 +622,7 @@ int floatSegments(MetalBackend &backend, uint32_t floatColumns) {
             const Dot d = dot(x.data() + uint64_t{r} * K, gates.row(c - kFloatColumn), K);
             __bf16 value;
             std::memcpy(&value, got + i, 2);
-            const FloatTile tile = linear.ggufFloatTile(rows, floatColumns, QuantizedSegment::kFloat32);
+            const FloatTile tile = linear.floatPlan(rows, QuantizedSegment::floats(floatColumns, K, {})).tile;
             outside += !inside(float(value), d.value, floatBound(d, K, tile));
           }
         }
@@ -666,8 +671,9 @@ int floatSegments(MetalBackend &backend, uint32_t floatColumns) {
 // on the same input (as the draft chains its head and selector) prepares its
 // own table and writes what it writes alone, bit for bit.
 int floatOnlyChain(MetalBackend &backend) {
+  std::mt19937 rng(131);
   constexpr uint32_t K = 1024, N = 256;
-  const Tensor gates = floating(backend, N, K, 0.05f), q4k = quantized(backend, Q4K, N, K);
+  const Tensor gates = floating(backend, N, K, 0.05f, rng), q4k = quantized(backend, Q4K, N, K, rng);
   const Projection floats(N, K, splash::ops::BlockWeights{{gates.segment}});
   const Projection blocks(N, K, splash::ops::BlockWeights{{q4k.segment}});
   DeviceCapabilities device = backend.capabilities();
@@ -685,7 +691,7 @@ int floatOnlyChain(MetalBackend &backend) {
     // the step.
     const LinearPlan floatPlan = linear.plan(floats, lanes * SPLASH_DRAFT_QUERY_ROWS);
     const uint64_t storage = std::max(plan.storageRows(), floatPlan.storageRows()), storageBytes = storage * N * 2;
-    const MetalBuffer input = bfloatBuffer(backend, activations(storage * K), "chain-input");
+    const MetalBuffer input = bfloatBuffer(backend, activations(storage * K, rng), "chain-input");
     const MetalBuffer scores = zeros(backend, storageBytes, "chain-scores"),
                       chained = zeros(backend, storageBytes, "chain-output"),
                       alone = zeros(backend, storageBytes, "chain-reference");
@@ -1053,7 +1059,7 @@ MoeRun runPlan(MetalBackend &backend, const Model &m, Buffers &b, const MoePlan 
     for (uint32_t e = 0; e < kExperts; ++e) {
       const Dot d = dot(x, m.router.row(e), kHidden);
       score[e] = d.value;
-      bound[e] = floatBound(d, kHidden, plan.configuration().ggufRouterTile);
+      bound[e] = floatBound(d, kHidden, plan.configuration().router.tile);
       key[e] = kShape.selectionBias ? sigmoid(score[e]) + m.bias[e] : score[e];
       keyBound[e] = kShape.selectionBias ? bound[e] / 4 + std::ldexp(1.0, -22) : bound[e];
     }
@@ -1216,8 +1222,7 @@ MoeRun runPlan(MetalBackend &backend, const Model &m, Buffers &b, const MoePlan 
   return result;
 }
 
-// Each buffer a decode plan and a 32- and a 64-row prefill plan reach (the
-// latter where the routing has 64-row passes), at its extent and one element
+// Each buffer a decode plan and a 32-row prefill plan reach, at its extent and one element
 // short, and each weight: the planes of every shared expert tensor and each
 // region of every chunk of the routed experts
 // (a floor chunk and elastic chunks of other slots, the last holding fewer),
@@ -1231,15 +1236,15 @@ MoeRun runPlan(MetalBackend &backend, const Model &m, Buffers &b, const MoePlan 
 // without chunks, or with chunks made for another block, is refused by its
 // MoE.
 void bufferExtents(MetalBackend &backend) {
+  std::mt19937 rng(137);
   const MoeShape shape = kShape;
-  const Model m = makeModel(backend, shape, 0, false);
+  const Model m = makeModel(backend, shape, 0, false, rng);
   Buffers b;
   b.moe.input = zeros(backend, uint64_t{kMaximumRows} * kHidden * 2, "moe-input");
   b.moe.residual = zeros(backend, uint64_t{kMaximumRows} * kHidden * 2, "moe-residual");
   b.moe.output = zeros(backend, uint64_t{kMaximumRows} * kHidden * 2, "moe-output");
-  std::vector<MoePlan> plans{MoE::plan(shape, SPLASH_DRAFT_QUERY_ROWS, MoeConfig{MoeExpertTile::M8}),
-                             MoE::plan(shape, 33, MoeConfig{MoeExpertTile::M32})};
-  if (kOqhTiles) plans.push_back(MoE::plan(shape, 65, MoeConfig{MoeExpertTile::M64}));
+  const std::vector<MoePlan> plans{MoE::plan(shape, SPLASH_DRAFT_QUERY_ROWS, MoeConfig{MoeExpertTile::M8}),
+                                   MoE::plan(shape, 33, MoeConfig{MoeExpertTile::M32})};
   for (const MoePlan &plan : plans) {
     allocate(backend, b, plan);
     splash::test::requireMoeExtents(backend, b.moe, m.weights, plan);
@@ -1250,7 +1255,7 @@ void bufferExtents(MetalBackend &backend) {
   const uint32_t floorSlots = kMultiChunkFloorSlots, chunkSlots = kMultiChunkSlots;
   const BlockMoeWeights chunked = chunkedWeights(backend, m, floorSlots, chunkSlots);
   const BlockMoeWeights chunkedPlane1 =
-      chunkedWeights(backend, makeModel(backend, shape, Q5K, false), floorSlots, chunkSlots);
+      chunkedWeights(backend, makeModel(backend, shape, Q5K, false, rng), floorSlots, chunkSlots);
   // The chunks `planes`, a floor of `floor` slots and elastic chunks of
   // `elastic` slots each, for the routed experts of `weights`
   // (ExpertChunks::of).
@@ -1359,6 +1364,7 @@ void bufferExtents(MetalBackend &backend) {
 // tile's int8 fragments do not compute these products); elsewhere every plan keeps the staged passes. The wide
 // fixtures of gguf-moe-e512 and gguf-moe-sigmoid (experts of 640 and 512 on a hidden size of 256) run them too.
 int int8Experts(MetalBackend &backend) {
+  std::mt19937 rng(139);
   int failures = 0;
   // The int8 passes are compiled for the SiLU routings' shared slices alone (moeInt8Experts).
   if (!kShape.compiledRouting()->activationSuffix.empty()) {
@@ -1371,14 +1377,14 @@ int int8Experts(MetalBackend &backend) {
     printf("int8 passes: not run here (the device's family does not run the int8 prefill tile); every plan keeps the "
            "staged passes\n");
   Buffers b;
-  b.input = activations(uint64_t{kMaximumRows} * kHidden);
-  b.residual = activations(uint64_t{kMaximumRows} * kHidden);
+  b.input = activations(uint64_t{kMaximumRows} * kHidden, rng);
+  b.residual = activations(uint64_t{kMaximumRows} * kHidden, rng);
   for (float &v : b.residual) v = bf16(0.1f * v);
   b.moe.input = bfloatBuffer(backend, b.input, "moe-input");
   b.moe.residual = bfloatBuffer(backend, b.residual, "moe-residual");
   b.moe.output = zeros(backend, uint64_t{kMaximumRows} * kHidden * 2, "moe-output");
   for (const Fmt f : {fmtNamed("af4g64"), fmtNamed("af5g64"), fmtNamed("q80"), fmtNamed("af3g64")}) {
-    const Model m = makeModel(backend, kShape, f, false, true);
+    const Model m = makeModel(backend, kShape, modelFormats(kShape, f, false, true), rng);
     std::map<std::pair<uint32_t, uint32_t>, GateUp> products;
     const bool takes = quant_moe_int8_format(f);
     const splash::ops::BlockMoeWeights *block = &m.weights;
@@ -1499,7 +1505,7 @@ void sharedOutputScatter(MetalBackend &backend) {
 
 // Whether the device's plans run the matrix tile (MoeConfig::matrixTile).
 bool matrixTile(const MetalBackend &backend) {
-  return splash::ops::KernelCalibration::of(backend.capabilities()).moe.matrixTile;
+  return splash::ops::KernelCalibration::of(backend.capabilities()).matmulLanes == splash::ops::MatmulLanes::Quads;
 }
 // The passes of 32-row tiles the device's plans run: the staged ones, and on
 // the matrix tile where the family has it, in down threadgroups of one column
@@ -1513,12 +1519,13 @@ std::vector<MoeConfig> wideTilePasses(const MetalBackend &backend) {
 }
 
 int moe(MetalBackend &backend) {
+  std::mt19937 rng(149);
   int failures = 0;
   if (!kOqhTiles)
-    printf("16- and 64-row tiles: not compiled for the routing's %u shared slices\n", kSharedSlices);
+    printf("16-row tiles: not compiled for the routing's %u shared slices\n", kSharedSlices);
   Buffers b;
-  b.input = activations(uint64_t{kMaximumRows} * kHidden);
-  b.residual = activations(uint64_t{kMaximumRows} * kHidden);
+  b.input = activations(uint64_t{kMaximumRows} * kHidden, rng);
+  b.residual = activations(uint64_t{kMaximumRows} * kHidden, rng);
   for (float &v : b.residual) v = bf16(0.1f * v);
   b.moe.input = bfloatBuffer(backend, b.input, "moe-input");
   b.moe.residual = bfloatBuffer(backend, b.residual, "moe-residual");
@@ -1527,12 +1534,7 @@ int moe(MetalBackend &backend) {
   // A model's prefill on the staged 32-row tiles, whose live-row matmuls
   // (moe_live_rows) differ by chunk, with the router on each float tile: a
   // row's result is the same in every chunk on one tile (either tile's scores
-  // of a row depend on that row alone). With the simdgroup router each chunk
-  // runs on 64-row tiles too (kOqhTiles), every row bitwise its result on
-  // 32-row tiles: its routes run the same tile kinds on both (an expert's only
-  // tile of at most GGUF_COLUMN_ROWS rows is its only tile on either), and the
-  // 64-row matmul sums a row's products in the order of the 8-, 16- and 32-row
-  // ones. A chunk of at most the decode tiles' 64 rows also runs its passes
+  // of a row depend on that row alone). A chunk of at most the decode tiles' 64 rows also runs its passes
   // chained (MoeConfig::chainedPasses), bitwise its passes apart, with down
   // threadgroups that poll and with ones that hand their tile off at once.
   // Where the family selects the matrix tile (matrixTile), every chunk runs on
@@ -1546,10 +1548,10 @@ int moe(MetalBackend &backend) {
       const int before = failures;
       Stats stats;
       MoeRun widest, previous;
-      uint32_t compared = 0, acrossKinds = 0, sixtyFour = 0;
+      uint32_t compared = 0, acrossKinds = 0;
       for (const uint32_t rows : {kRaggedChunkRows, 33u, 16u}) {
         MoeConfig config{MoeExpertTile::M32};
-        config.ggufRouterTile = router;
+        config.router.tile = router;
         const MoePlan plan = MoE::plan(shape, rows, config);
         const std::string label = formats + " prefill rows=" + std::to_string(rows) +
                                   (router == FloatTile::NeuralAccelerator ? " (accelerator router)" : "");
@@ -1578,18 +1580,6 @@ int moe(MetalBackend &backend) {
             if (tiles == 1) compareChained(matrix, run, name);
           }
         }
-        if (router == FloatTile::Simdgroup && kOqhTiles) {
-          config.expertTile = MoeExpertTile::M64;
-          const MoeRun wide = runPlan(backend, m, b, MoE::plan(shape, rows, config), products, stats,
-                                      label + " (64-row tiles)");
-          const RowComparison c = compareRows(wide, result, rows);
-          sixtyFour += c.compared;
-          if (c.compared != rows || c.differ) {
-            printf("  %s: on 64-row tiles %u of %u rows compared bitwise, %u differ FAIL\n", label.c_str(),
-                   c.compared, rows, c.differ);
-            ++failures;
-          }
-        }
         if (widest.output.empty()) {
           Stats repeat;
           failures += compareRepeat(result, runPlan(backend, m, b, plan, products, repeat, label + " repeat"),
@@ -1605,10 +1595,10 @@ int moe(MetalBackend &backend) {
       }
       printf("%-20s staged   prefill 263/33/16 (32-row tiles, %s router): gate/up %.2f%% and down %.2f%% of outputs "
              "differ from bf16(fp64), errors at most %.1e/%.1e of sum|x w|, %u rows compared bitwise, %u across tile "
-             "kinds, %u on 64-row tiles bitwise %s\n",
+             "kinds %s\n",
              formats.c_str(), router == FloatTile::NeuralAccelerator ? "accelerator" : "simdgroup",
              100.0 * stats.gateUpFlips / (stats.outputs / 2), 100.0 * stats.downFlips / stats.outputs, stats.gateUpWorst,
-             stats.downWorst, compared, acrossKinds, sixtyFour, failures > before ? "FAIL" : "ok");
+             stats.downWorst, compared, acrossKinds, failures > before ? "FAIL" : "ok");
     }
   };
   // The models of every format (makeModel); a biased routing's, the formats
@@ -1628,7 +1618,7 @@ int moe(MetalBackend &backend) {
         for (const bool upInGateFormats : {false, true}) models.push_back(modelFormats(shape, f, upInGateFormats));
   }
   for (const std::array<Fmt, 6> &formatSet : models) {
-    const Model m = makeModel(backend, shape, formatSet);
+    const Model m = makeModel(backend, shape, formatSet, rng);
     std::map<std::pair<uint32_t, uint32_t>, GateUp> products;
     const std::string formats = formatNames(m);
     const int before = failures;
@@ -1719,14 +1709,12 @@ int moe(MetalBackend &backend) {
 // expert row % kExperts and the next. On the staged 32-row tiles of the
 // Q4_K gate/up model, 1, 12 and 48 rows leave ragged tiles of 8- and 16-row
 // matmuls; at 256 rows the concentrated load fills whole tiles and the skewed
-// one leaves 16-row tails. A row's result is the same at every row count, and
-// on 64-row tiles (kOqhTiles), whose 256 concentrated rows fill four whole
-// tiles of each of experts 0 and 1 and whose skewed tails run 8- to 64-row
-// matmuls, bitwise its result on 32-row tiles.
+// one leaves 16-row tails. A row's result is the same at every row count.
 int routingLoads(MetalBackend &backend) {
+  std::mt19937 rng(151);
   enum class Load { Concentrated, Skewed };
   const MoeShape shape = kShape;
-  Model m = makeModel(backend, shape, Q4K, true);
+  Model m = makeModel(backend, shape, Q4K, true, rng);
   m.router.values.assign(uint64_t{kExperts} * kHidden, 0.0f);
   static_assert(kExperts <= 2 * kHidden, "the routing fixture holds two experts per input column");
   const auto column = [](uint32_t expert) { return expert % kHidden; };
@@ -1740,8 +1728,8 @@ int routingLoads(MetalBackend &backend) {
   for (const Load load : {Load::Concentrated, Load::Skewed}) {
     const std::string name = load == Load::Concentrated ? "concentrated" : "skewed";
     Buffers b;
-    b.input = activations(uint64_t{kMaximumRows} * kHidden);
-    b.residual = activations(uint64_t{kMaximumRows} * kHidden);
+    b.input = activations(uint64_t{kMaximumRows} * kHidden, rng);
+    b.residual = activations(uint64_t{kMaximumRows} * kHidden, rng);
     for (float &v : b.residual) v = bf16(0.1f * v);
     for (uint32_t r = 0; r < kMaximumRows; ++r) {
       const uint32_t first = load == Load::Concentrated || r % 8 < 6 ? 0 : r % kExperts;
@@ -1757,7 +1745,7 @@ int routingLoads(MetalBackend &backend) {
     std::map<std::pair<uint32_t, uint32_t>, GateUp> products;
     Stats stats;
     MoeRun widest, previous;
-    uint32_t compared = 0, acrossKinds = 0, sixtyFour = 0;
+    uint32_t compared = 0, acrossKinds = 0;
     const int before = failures;
     for (const uint32_t rows : {256u, 48u, 12u, 1u}) {
       const MoePlan plan = MoE::plan(shape, rows, MoeConfig{MoeExpertTile::M32});
@@ -1768,17 +1756,6 @@ int routingLoads(MetalBackend &backend) {
         const uint32_t first = load == Load::Concentrated || r % 8 < 6 ? 0 : r % kExperts;
         require(selected[r * kRoutes] == first && selected[r * kRoutes + 1] == (first + 1) % kExperts,
                 label + ": fixture routes to its intended first two experts");
-      }
-      if (kOqhTiles) {
-        const MoeRun wide = runPlan(backend, m, b, MoE::plan(shape, rows, MoeConfig{MoeExpertTile::M64}), products,
-                                    stats, label + " (64-row tiles)");
-        const RowComparison w = compareRows(wide, result, rows);
-        sixtyFour += w.compared;
-        if (w.compared != rows || w.differ) {
-          printf("  %s: on 64-row tiles %u of %u rows compared bitwise, %u differ FAIL\n", label.c_str(), w.compared,
-                 rows, w.differ);
-          ++failures;
-        }
       }
       if (widest.output.empty()) {
         Stats repeat;
@@ -1795,20 +1772,21 @@ int routingLoads(MetalBackend &backend) {
     }
     printf("%-20s staged   prefill 256/48/12/1 (32-row tiles, %s routing): gate/up %.2f%% and down %.2f%% of "
            "outputs differ from bf16(fp64), errors at most %.1e/%.1e of sum|x w|, %u rows compared bitwise, %u across "
-           "tile kinds, %u on 64-row tiles bitwise %s\n",
+           "tile kinds %s\n",
            formats.c_str(), name.c_str(), 100.0 * stats.gateUpFlips / (stats.outputs / 2),
            100.0 * stats.downFlips / stats.outputs, stats.gateUpWorst, stats.downWorst, compared, acrossKinds,
-           sixtyFour, failures > before ? "FAIL" : "ok");
+           failures > before ? "FAIL" : "ok");
     if (!matrixTile(backend)) continue;
     // Chunks of 1 to 65 rows, whose concentrated rows leave experts 0 and 1 a tile of each count of live rows: the
     // matrix tile's outputs are the staged tile's, bit for bit, its passes chained at odd rows and apart, in
-    // down threadgroups of several column tiles, at even ones, and it gathers no row.
+    // down threadgroups of several column tiles, at even ones, and it gathers no row, as a narrow staged step
+    // (MoePlan::narrow) does not.
     uint32_t chunks = 0, differ = 0;
     for (uint32_t rows = 1; rows <= 65; ++rows) {
       std::array<std::vector<uint16_t>, 2> outputs;
       for (const bool matrix : {false, true}) {
         const MoePlan plan = MoE::plan(
-            shape, rows, {.expertTile = MoeExpertTile::M32, .narrowRows = 0,
+            shape, rows, {.expertTile = MoeExpertTile::M32,
                           .chainedPasses = matrix && rows % 2,
                           .matrixTile = matrix,
                           .downColumnTiles = matrix && rows % 2 == 0 ? splash::ops::kMoeDownColumnTiles : uint8_t{1}});
@@ -1818,7 +1796,8 @@ int routingLoads(MetalBackend &backend) {
         splash::test::addMoeStep(graph, b.moe, m.weights, plan);
         require(std::ranges::any_of(graph.dispatches(), [](const ComputeDispatch &d) {
                   return d.pipelineName == "moe_gather_rows";
-                }) != matrix, name + ": a chunk gathers its rows on the staged tile alone");
+                }) == (!matrix && !plan.narrow()),
+                name + ": a chunk gathers its rows on the staged tile alone, unless narrow");
         static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
         const auto *output = static_cast<const uint16_t *>(b.moe.output.contents());
         outputs[matrix].assign(output, output + uint64_t{rows} * kHidden);
@@ -1839,11 +1818,12 @@ int routingLoads(MetalBackend &backend) {
 // decode at one lane to a full batch and in prefill with the router on each float
 // tile.
 int nativeRouter(MetalBackend &backend) {
+  std::mt19937 rng(157);
   const MoeShape shape = kShape;
-  Model m = makeModel(backend, shape, Q4K, true);
+  Model m = makeModel(backend, shape, Q4K, true, rng);
   Buffers b;
-  b.input = activations(uint64_t{kMaximumRows} * kHidden);
-  b.residual = activations(uint64_t{kMaximumRows} * kHidden);
+  b.input = activations(uint64_t{kMaximumRows} * kHidden, rng);
+  b.residual = activations(uint64_t{kMaximumRows} * kHidden, rng);
   for (float &v : b.residual) v = bf16(0.1f * v);
   b.moe.input = bfloatBuffer(backend, b.input, "moe-input");
   b.moe.residual = bfloatBuffer(backend, b.residual, "moe-residual");
@@ -1875,7 +1855,7 @@ int nativeRouter(MetalBackend &backend) {
     for (const FloatTile tile : {FloatTile::Simdgroup, FloatTile::NeuralAccelerator})
       for (const uint32_t count : {kRaggedChunkRows, 33u, 16u}) {
         MoeConfig config{MoeExpertTile::M32};
-        config.ggufRouterTile = tile;
+        config.router.tile = tile;
         plans.emplace_back("prefill rows=" + std::to_string(count) +
                                (tile == FloatTile::NeuralAccelerator ? " (accelerator router)" : ""),
                            MoE::plan(shape, count, config));
@@ -1922,9 +1902,9 @@ template <class Sigma> MetalBuffer permutedScales(MetalBackend &backend, const M
 // Draws a row of `input` again while two of its top k + 1 experts' keys (runPlan's) lie closer than fp32 scores may
 // tell apart, 2^-18 of what their products sum to in magnitude. Scores that round alike tie, a selection then takes the
 // lower id, and the same experts under other ids route the row otherwise, rightly: a comparison of the two would fail
-// for that. It did on an M6 where a row's last routed expert and the next scored 2e-7 apart, once another test drew
-// fewer random numbers before this one.
-void rankApart(std::vector<float> &input, const Model &m) {
+// for that. It did on an M6 where a row's last routed expert and the next scored 2e-7 apart. Its redraws come from
+// the caller's generator.
+void rankApart(std::vector<float> &input, const Model &m, std::mt19937 &rng) {
   for (uint32_t r = 0; r < kMaximumRows; ++r)
     for (bool apart = false; !apart;) {
       float *x = input.data() + uint64_t{r} * kHidden;
@@ -1939,14 +1919,15 @@ void rankApart(std::vector<float> &input, const Model &m) {
       apart = true;
       for (uint32_t rank = 0; rank < kTopK; ++rank)
         apart &= keys[rank].first - keys[rank + 1].first > keys[rank].second + keys[rank + 1].second;
-      if (!apart) std::ranges::copy(activations(kHidden), x);
+      if (!apart) std::ranges::copy(activations(kHidden, rng), x);
     }
 }
 
 int permutedSlots(MetalBackend &backend) {
+  std::mt19937 rng(163);
   const MoeShape shape = kShape;
   const auto sigma = [](uint32_t expert) { return (expert * 7 + 3) % kExperts; };
-  const Model m = makeModel(backend, shape, 0, false);
+  const Model m = makeModel(backend, shape, 0, false, rng);
   Model permuted = m;
   MetalBuffer table = backend.allocateBuffer(uint64_t{kExperts} * sizeof(uint32_t), BufferStorage::Shared,
                                              "permuted-slots");
@@ -1960,9 +1941,9 @@ int permutedSlots(MetalBackend &backend) {
   permuted.weights.selectionBias = permutedBias(backend, m, sigma);
   permuted.weights.expertScales = permutedScales(backend, m, sigma);
   Buffers b;
-  b.input = activations(uint64_t{kMaximumRows} * kHidden);
-  rankApart(b.input, m);
-  b.residual = activations(uint64_t{kMaximumRows} * kHidden);
+  b.input = activations(uint64_t{kMaximumRows} * kHidden, rng);
+  rankApart(b.input, m, rng);
+  b.residual = activations(uint64_t{kMaximumRows} * kHidden, rng);
   b.moe.input = bfloatBuffer(backend, b.input, "moe-input");
   b.moe.residual = bfloatBuffer(backend, b.residual, "moe-residual");
   b.moe.output = zeros(backend, uint64_t{kMaximumRows} * kHidden * 2, "moe-output");
@@ -2001,11 +1982,12 @@ int permutedSlots(MetalBackend &backend) {
 // Q5_K's, whose formats have a second plane, so every chunk's plane1 regions
 // are read.
 int chunkedSlots(MetalBackend &backend) {
+  std::mt19937 rng(167);
   const MoeShape shape = kShape;
   const auto sigma = [](uint32_t expert) { return (expert * 7 + 3) % kExperts; };
   Buffers b;
-  b.input = activations(uint64_t{kMaximumRows} * kHidden);
-  b.residual = activations(uint64_t{kMaximumRows} * kHidden);
+  b.input = activations(uint64_t{kMaximumRows} * kHidden, rng);
+  b.residual = activations(uint64_t{kMaximumRows} * kHidden, rng);
   b.moe.residual = bfloatBuffer(backend, b.residual, "moe-residual");
   b.moe.output = zeros(backend, uint64_t{kMaximumRows} * kHidden * 2, "moe-output");
   const auto run = [&](const BlockMoeWeights &weights, const MoePlan &plan) {
@@ -2020,8 +2002,8 @@ int chunkedSlots(MetalBackend &backend) {
   int failures = 0;
   for (const bool upInGateFormats : {false, true}) {
     for (const int format : {0, int(Q5K)}) {
-      const Model m = makeModel(backend, shape, format, upInGateFormats);
-      rankApart(b.input, m);
+      const Model m = makeModel(backend, shape, format, upInGateFormats, rng);
+      rankApart(b.input, m, rng);
       b.moe.input = bfloatBuffer(backend, b.input, "moe-input");
       BlockMoeWeights chunked = chunkedWeights(backend, m, kMultiChunkFloorSlots, kMultiChunkSlots);
       MetalBuffer table = backend.allocateBuffer(uint64_t{kExperts} * sizeof(uint32_t), BufferStorage::Shared,
@@ -2083,7 +2065,8 @@ int laneRowsRoute(MetalBackend &backend, const std::string &name, uint32_t rows,
   static_assert(kTopK + kMostLanes <= std::min(kExperts, kHidden) && kExperts <= 2 * kHidden,
                 "each lane's first row has an expert of its own, each expert a router column");
   int failures = 0;
-  Model m = makeModel(backend, shape, 0, false);
+  std::mt19937 rng(0x5e1);
+  Model m = makeModel(backend, shape, 0, false, rng);
   // Expert e scores 4 x[e % kHidden], negated past kHidden (routingLoads).
   m.router.values.assign(uint64_t{kExperts} * kHidden, 0.0f);
   for (uint32_t e = 0; e < kExperts; ++e)
@@ -2111,13 +2094,12 @@ int laneRowsRoute(MetalBackend &backend, const std::string &name, uint32_t rows,
   if (every.size() > SPLASH_MAXIMUM_BATCH_WIDTH) throw std::logic_error("a step of more rows than the most lanes of 8");
   // Inputs within 0.25 of zero, which score an expert at most 1, and a row's
   // route k at 1 - k / (2 kTopK), which scores its expert above 2.
-  std::mt19937 generator(0x5e1);
   std::uniform_real_distribution<float> near(-0.25f, 0.25f);
   Buffers b;
   b.input.resize(uint64_t{rows} * kHidden);
   b.residual.resize(uint64_t{rows} * kHidden);
   for (std::vector<float> *values : {&b.input, &b.residual})
-    for (float &v : *values) v = bf16(near(generator));
+    for (float &v : *values) v = bf16(near(rng));
   const auto routeInput = [](uint32_t k) { return bf16(1.0 - k / (2.0 * kTopK)); };
   for (uint32_t row = 0; row < rows; ++row) {
     float *x = b.input.data() + uint64_t{row} * kHidden;
@@ -2229,13 +2211,13 @@ int stagedTiles(MetalBackend &backend, const char *metallib) {
   const MoeShape shape = kShape;
   MetalBackend staged(metallib);
   splash::metal::BackendInstrumentation::stageExpertTiles(staged);
-  const std::mt19937 weights = rng;
-  const Model m = makeModel(backend, shape, Q4K, true);
-  rng = weights;
-  const Model ms = makeModel(staged, shape, Q4K, true);
+  // The same weights on both backends, each drawn from a copy of one generator.
+  std::mt19937 rng(173), again = rng;
+  const Model m = makeModel(backend, shape, Q4K, true, rng);
+  const Model ms = makeModel(staged, shape, Q4K, true, again);
   Buffers b, bs;
-  b.input = activations(uint64_t{rows} * kHidden);
-  b.residual = activations(uint64_t{rows} * kHidden);
+  b.input = activations(uint64_t{rows} * kHidden, rng);
+  b.residual = activations(uint64_t{rows} * kHidden, rng);
   for (float &v : b.residual) v = bf16(0.1f * v);
   for (std::vector<float> *values : {&b.input, &b.residual})
     for (uint32_t copy = 1; copy < copies; ++copy)
@@ -2288,12 +2270,13 @@ int stagedTiles(MetalBackend &backend, const char *metallib) {
 
 // The formats the matrix tile reads by entry give every group the values they give by chunk, bit for bit.
 int entryValues(MetalBackend &backend) {
+  std::mt19937 rng(179);
   constexpr uint32_t rows = 2 * QUANT_TILE_ROWS, K = 1024, groups = K / 32;
   int failures = 0;
   std::string formats;
   for (int f = 0; f < FMT_COUNT; ++f) {
     if (!testedFormat(f) || !splash::ops::gridLookup(f)) continue;
-    const QuantizedSegment tensor = quantized(backend, Fmt(f), rows, K).segment;
+    const QuantizedSegment tensor = quantized(backend, Fmt(f), rows, K, rng).segment;
     const MetalBuffer chunks = zeros(backend, uint64_t{rows} * K * 2, "chunk-values"),
                       entries = zeros(backend, uint64_t{rows} * K * 2, "entry-values");
     std::memset(entries.contents(), 0xff, entries.sizeBytes());
@@ -2389,6 +2372,7 @@ std::string chainedExpertDifference(const MoeScratch &apart, const MoeScratch &c
 // A race may show in few runs, so count every run that differs and return
 // the iterations that had one.
 int chainedStress(MetalBackend &backend, int iterations) {
+  std::mt19937 rng(181);
   const MoeShape shape = kShape;
   const uint32_t H = kHidden, I = kIntermediate;
   const std::array<std::array<Fmt, 6>, 4> formatSets{
@@ -2402,7 +2386,7 @@ int chainedStress(MetalBackend &backend, int iterations) {
       std::array<Fmt, 6>{fitting(fmtNamed("iq2xs"), H), fitting(fmtNamed("iq2xs"), H), fitting(fmtNamed("iq3xxs"), I),
                          fitting(fmtNamed("q80"), H), fitting(fmtNamed("q80"), H), fitting(fmtNamed("q80"), I)}};
   std::vector<Model> models;
-  for (const std::array<Fmt, 6> &formats : formatSets) models.push_back(makeModel(backend, shape, formats));
+  for (const std::array<Fmt, 6> &formats : formatSets) models.push_back(makeModel(backend, shape, formats, rng));
   const MoeConfig eight{MoeExpertTile::M8}, thirtyTwo{MoeExpertTile::M32};
   constexpr uint32_t kRows = splash::ops::kMatrixMoeChainedRows;
   // 64 rows on 8-row tiles add load past production, which chains 8-row tiles up to 32 rows (ops::selectMoe).
@@ -2456,8 +2440,8 @@ int chainedStress(MetalBackend &backend, int iterations) {
   int failed = 0;
   uint32_t runs = 0, differed = 0;
   for (int iteration = 0; iteration < iterations; ++iteration) {
-    b.input = activations(uint64_t{kRows} * H);
-    b.residual = activations(uint64_t{kRows} * H);
+    b.input = activations(uint64_t{kRows} * H, rng);
+    b.residual = activations(uint64_t{kRows} * H, rng);
     b.moe.input = bfloatBuffer(backend, b.input, "moe-input");
     b.moe.residual = bfloatBuffer(backend, b.residual, "moe-residual");
     bool same = true;
@@ -2508,7 +2492,8 @@ int main(int argc, const char *argv[]) {
       if (stress) {
         const int iterations = std::atoi(argv[3]);
         int failed = 0;
-        for (int iteration = 0; iteration < iterations; ++iteration) failed += nativeRowWeights(backend) != 0;
+        for (int iteration = 0; iteration < iterations; ++iteration)
+          failed += nativeRowWeights(backend, iteration) != 0;
         printf("float-stress: %d of %d iterations failed\n", failed, iterations);
         return failed ? 1 : 0;
       }
@@ -2517,9 +2502,10 @@ int main(int argc, const char *argv[]) {
       // The float projections and the router's formats are the same
       // whatever the routing: a biased routing's build runs its MoE alone.
       const bool floats = !kShape.selectionBias;
-      const int failures = (floats ? floatProjection(backend) + bfloat16Weights(backend) + nativeRowWeights(backend) +
-                                         nativePairs(backend) + floatPairs(backend) + floatSegments(backend, 64) +
-                                         floatSegments(backend, 96) + floatOnlyChain(backend)
+      const int failures = (floats ? floatProjection(backend) + bfloat16Weights(backend) +
+                                         nativeRowWeights(backend, 0) + nativePairs(backend) + floatPairs(backend) +
+                                         floatSegments(backend, 64) + floatSegments(backend, 96) +
+                                         floatOnlyChain(backend)
                                    : 0) +
                            moe(backend) + routingLoads(backend) + (floats ? nativeRouter(backend) : 0) +
                            permutedSlots(backend) +

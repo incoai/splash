@@ -29,6 +29,9 @@ using namespace metal;
 constant float SplashNvfp4Midpoints[7] = {0.25f, 0.75f, 1.25f, 1.75f, 2.5f, 3.5f, 5.0f};
 // The E4M3 byte of a NaN, a non-finite block's scale.
 constant uint SplashNvfp4NanScale = 0x7Fu;
+// The 2^14 a code's E2M1 magnitude lacks in half's exponent and mantissa,
+// which splash_nvfp4_scaled_of folds into a block's scale.
+constant float SplashNvfp4CodeScale = 0x1p14f;
 
 // The E4M3 scale of a block's largest magnitude `amax`, rounded to nearest
 // even: a multiple of its binade's quantum, 2^(e - 3) for an exponent e of
@@ -80,13 +83,13 @@ inline ushort splash_nvfp4_nan_bits(uint scale_byte) {
   return scale_byte == SplashNvfp4NanScale ? ushort(0x7FC0u) : ushort(0);
 }
 
-// The scale of an E4M3 byte (splash_nvfp4_scale_byte's inverse) times 2^14,
-// which a code's E2M1 magnitude lacks in half's exponent and mantissa: folded
-// in once per block (every finite product has at most 5 mantissa bits, exact
-// in fp32 and BF16). 0x7F's scale is 480, which the read's bits turn into NaN
-// (splash_nvfp4_nan_bits).
+// The scale of an E4M3 byte (splash_nvfp4_scale_byte's inverse) times
+// SplashNvfp4CodeScale, folded in once per block (every finite product has at
+// most 5 mantissa bits, exact in fp32 and BF16): the byte as half's bits reads
+// 2^-8 of its scale, for half's exponent bias against E4M3's. 0x7F's scale is
+// 480, which the read's bits turn into NaN (splash_nvfp4_nan_bits).
 inline float splash_nvfp4_scaled_of(uint byte) {
-  return float(as_type<half>(ushort((byte & 0x7Fu) << 7))) * 4194304.0f;
+  return float(as_type<half>(ushort((byte & 0x7Fu) << 7))) * (0x1p8f * SplashNvfp4CodeScale);
 }
 
 // Two packed codes in `byte` (low nibble first) at `scaled`

@@ -25,7 +25,7 @@ constant uint SplashSparseNoEntry = 0xffffffffu;
 // one partition.
 constant uint SplashSparsePartitionBlocks = SPLASH_SPARSE_PARTITION_BLOCKS;
 // A split takes at least this many entries of a long list: it writes
-// partials of every fused row of the tile, which the reduce reads back, and
+// partials of every row of its part, which the reduce reads back, and
 // fewer blocks per split would move more partials than KV. A short list
 // (one below the QSA budget, or a lane's without one) spreads over at least
 // SplashSparseMinimumSplits splits of a partition unit each instead, as the
@@ -315,8 +315,9 @@ inline void splash_sparse_softmax_lane(
 // keys, and values, probabilities and row statistics before PV. With another
 // step to run, its metadata loads alongside PV, after the rescale of the
 // running output: the tile's registers peak in the rescale, and loads issued
-// before it held theirs through it, which made the 96-row tiles spill more
-// to the stack and run slower. A fourth barrier publishes that metadata and
+// before it held theirs through it, which made the tiles of 96 rows (before
+// they ran in parts) spill more to the stack and run slower. A fourth barrier
+// publishes that metadata and
 // protects PV's stage until the next gather.
 template <uint KVHeads, uint QueryHeadsPerKVHead, uint RowsPerTile, uint HeadDim,
           typename CacheElement, bool Located = false>

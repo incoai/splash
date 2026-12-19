@@ -39,9 +39,9 @@
 // their warmups (Bootstrap), costs its rows' price at the widest and what its
 // lanes add at the slope of the widest two, its steps of no more rows than
 // the widest's last, while those hold more than its anchors; past that it is
-// not priced. Where a kernel picks by a step's lanes as well as its rows
-// (relative attention's tile), a width between is priced off by what that
-// choice adds, which costs throughput, never an output.
+// not priced. Where a kernel picks by a step's lanes as well as its rows, a
+// width between is priced off by what that choice adds, which costs
+// throughput, never an output.
 //
 // A step's lane cap follows its rows: the wide cap where the lanes' chances
 // give a lane more than a draft's block of them, priced at what the wide cap
@@ -54,6 +54,7 @@
 // cycle's draws, and from the table: no row is admitted by its own draws, so
 // a sampled lane stays exact.
 
+#include "DecayedSums.hpp"
 #include "metal/abi/ExecutionGeometry.h"
 #include "ops/LaneRows.hpp"
 
@@ -132,19 +133,17 @@ public:
   // a stall away, and neither differs from the 64th by a millisecond a cycle.
   static constexpr double kContextDecay = 1.0 - 1.0 / 64.0;
 
-  // The steps of a runtime of classes.size() lanes, a table at each width it
-  // measures (ExecutionLimits::measuredLanes) over that width's classes,
-  // classes[lanes - 1], the fewest rows of each class of a decode step's
-  // kernels of that many lanes (ops::ExecutionPlans::decodeRowClasses), of up
-  // to `mostRows` rows, the rows a step runs in one pass, a step's most
-  // (ExecutionLimits::stepRows; a streamed-expert store's cycles take no
-  // table: CostLine); `rising` where a class's cost rises with its rows (a MoE
-  // target's); `between` the fewest rows of the classes whose points are
-  // derived. The second form gives each of `lanes` lane counts the same
-  // classes.
-  StepCosts(std::span<const std::vector<uint32_t>> classes, uint32_t mostRows, bool rising,
+  // The steps of a runtime of `lanes` lanes: a table at each width it
+  // measures (ExecutionLimits::measuredLanes), over `classes` up to the
+  // width's most rows. `classes` are the fewest rows of each class of a
+  // decode step's kernels (ops::ExecutionPlans::decodeRowClasses), the same
+  // at every width; `mostRows` the rows a step runs in one pass, a step's
+  // most (ExecutionLimits::stepRows; a streamed-expert store's cycles take no
+  // table: CostLine); `rising` where a class's cost rises with its rows (a
+  // MoE target's); `between` the fewest rows of the classes whose points are
+  // derived.
+  StepCosts(uint32_t lanes, std::span<const uint32_t> classes, uint32_t mostRows, bool rising,
             std::span<const uint32_t> between = {});
-  StepCosts(uint32_t lanes, std::span<const uint32_t> classes, uint32_t mostRows, bool rising);
 
   // A class of a lane count's steps, or of a rising class the rows past its
   // first: its rows from `first` to `last`, at the lane cap `cap` its last
@@ -171,14 +170,20 @@ public:
   // The steps that measure a measured width's points, but the derived ones, in
   // the points' order.
   [[nodiscard]] std::vector<ops::StepRows> steps(uint32_t lanes) const;
-  // The KV pages of a lane of a measurement of `steps`
-  // (Runtime::measureDecodeSteps), or of a level check's kReplays steps:
-  // its prompt's token, the rows each step writes and keeps of it at the
-  // most, its lane cap's, and a verify block more.
-  static uint32_t lanePages(std::span<const ops::StepRows> steps);
-  // Throws where the measurement of a measured width, its lanes laid from
-  // page `first`, runs past the `runway` pages it is measured on.
-  void requireRunway(uint32_t first, uint32_t runway) const;
+  // The steps of a measured width's level check (Runtime::warmupDecodeBatch):
+  // its largest step, kReplays times.
+  [[nodiscard]] std::vector<ops::StepRows> levelSteps(uint32_t lanes) const;
+  // The KV blocks, of SPLASH_TARGET_KV_BLOCK_TOKENS tokens, of a lane of a
+  // measurement of `steps` (Runtime::measureDecodeSteps) or of a level
+  // check's (levelSteps): its prompt's token, the rows each step writes and
+  // keeps of it at the most, its lane cap's, and a verify block more.
+  static uint32_t laneBlocks(std::span<const ops::StepRows> steps);
+  // Throws where the measurement or the level check of a measured width, its
+  // lanes laid from block `firstBlock`, runs past the `runwayBlocks` blocks
+  // it runs on. A level check's lane takes at most three blocks, its prompt's
+  // token and four verify blocks' rows, and a runway gives each lane 16
+  // (ExecutionLimits::runwayPages), so only a measurement can run past it.
+  void requireRunway(uint32_t firstBlock, uint32_t runwayBlocks) const;
   // A lane count's points' costs from its steps' replays: `replays[r][s]`
   // the wall milliseconds of replay r of step s (steps).
   void measure(uint32_t lanes, std::span<const std::vector<double>> replays);
@@ -374,23 +379,15 @@ public:
   // Every kExploreCycles-th cycle of a lane count verifies every row, which
   // keeps the rows of the cost fit spread.
   static constexpr uint32_t kExploreCycles = 32;
-  // Each cycle weighs kDecay times the next (about the last 33 cycles), as
-  // what a row costs follows the requests served.
-  static constexpr double kDecay = 0.97;
-  // The slope shrinks toward the seed's as much as kPriorCycles spread
-  // cycles would pull it.
-  static constexpr double kPriorCycles = 5.0;
 
-  // The lines of a runtime of classes.size() lanes, each lane count's over
-  // its classes, classes[lanes - 1], the fewest rows of each class of a
-  // decode step's kernels (ops::ExecutionPlans::decodeRowClasses), up to the
-  // store's fewest whole rounds (ExpertStore::cycleRows) that hold an anchor
-  // a lane and a draft's block, which bound every step the line chooses
-  // (Runtime::Impl::chooseStep): at eight lanes of Qwen3.6-35B-A3B on a
-  // 10-core M4, a step past a round, which loads its experts in two, took
-  // 11.05 ms a token where steps within one took 8.15.
-  explicit CostLine(std::span<const std::vector<uint32_t>> classes);
-  // Each of `lanes` lane counts over the same classes.
+  // The lines of a runtime of `lanes` lanes, each lane count's over
+  // `classes`, the fewest rows of each class of a decode step's kernels
+  // (ops::ExecutionPlans::decodeRowClasses), the same at every lane count,
+  // up to the store's fewest whole rounds (ExpertStore::cycleRows) that hold
+  // an anchor a lane and a draft's block, which bound every step the line
+  // chooses (Runtime::Impl::chooseStep): at eight lanes of Qwen3.6-35B-A3B
+  // on a 10-core M4, a step past a round, which loads its experts in two,
+  // took 11.05 ms a token where steps within one took 8.15.
   CostLine(uint32_t lanes, std::span<const uint32_t> classes);
 
   // The shape of a cycle's cost by its rows (a cycle of every row costs 1),
@@ -424,24 +421,19 @@ public:
   void observe(uint32_t lanes, bool constrained, uint32_t rows, uint32_t tokens, double milliseconds);
 
 private:
-  // The weighted sums of the latest cycles' rows R, times t and tokens.
-  struct Cost final {
-    double weight = 0.0;
-    double rows = 0.0;
-    double rowsSquared = 0.0;
-    double time = 0.0;
-    double rowsTime = 0.0;
-    double tokens = 0.0;
-  };
+  // The decayed sums of the latest cycles' 1, rows R, RR, times t, Rt and
+  // tokens, whose line slopes toward the seed's as much as
+  // kPriorSamples cycles spread by a row a lane would pull it.
+  using Cost = DecayedSums<6>;
 
   // The seed's slope: what a row adds to a cycle's cost, from a row a lane
   // to a draft's block a lane.
   [[nodiscard]] static double seedSlope(uint32_t lanes);
   [[nodiscard]] const Cost &table(uint32_t lanes, bool constrained) const;
 
-  // Each lane count's classes, and its lines and cycles, unconstrained and
+  // The classes, and each lane count's lines and cycles, unconstrained and
   // constrained.
-  std::vector<std::vector<uint32_t>> classes_;
+  std::vector<uint32_t> classes_;
   std::array<std::vector<Cost>, 2> tables_;
   std::array<std::vector<uint64_t>, 2> cycles_;
 };

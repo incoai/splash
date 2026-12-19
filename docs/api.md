@@ -106,7 +106,7 @@ carry `tools` of their own, `tools`, `tool_choice` and `parallel_tool_calls`
 ([tool calls](#tool-calls)), `response_format`
 ([structured output](#structured-output)), `reasoning_effort` (`none`,
 `minimal`, `low`, `medium`, `high`, `xhigh` or `max`; `off` is the same as
-`none`, as Qwen4's template and SGLang name it) and `chat_template_kwargs`
+`none`, as Qwen4's template names it) and `chat_template_kwargs`
 ([default reasoning effort](server.md#default-reasoning-effort)),
 `enable_thinking`, which is `chat_template_kwargs`' `enable_thinking` sent at
 the top level (the two may not differ),
@@ -298,9 +298,8 @@ Chat, text completions, Responses and Messages sample with `temperature`
 -1), `min_p` (0, in [0, 1]), `presence_penalty` and `frequency_penalty` (0, in
 [-2, 2]) and `repetition_penalty` (1, positive). The defaults of `temperature`,
 `top_p` and `top_k` are the ones the served model's family publishes in its
-`generation_config.json`, with thinking or without, as vLLM gives a Chat, text
-completions or Responses request that leaves them out and SGLang a Chat,
-Responses or Messages one: 1.0, 0.95 and 20 for the Qwen families and Flint
+`generation_config.json`, with thinking or without: 1.0, 0.95 and 20 for the
+Qwen families and Flint
 (Qwen's, and the same numbers in Flint's GGUF release), but 0.6, 0.95 and 20
 for Qwen3.5-122B-A10B (its and Ornith-1.5-122B's), and for Inkling-2-Mini
 `temperature` 1.0, the only value its file sets, with `top_p` 1.0 and `top_k`
@@ -438,7 +437,7 @@ invalid value returns 400 naming the field the request sent. Messages refuses
 a final assistant message (prefill) with 400; `count_tokens` still counts it.
 
 Chat, text completions, Responses and Messages accept `"ignore_eos":true`
-(default false), as llama.cpp does: the model never selects its own
+(default false): the model never selects its own
 stop tokens, and a draft proposal of one is rejected, so generation runs to its
 output budget and finishes with `length` (Messages' `max_tokens`) unless a stop
 string ends it first. Benchmarks use it
@@ -468,8 +467,9 @@ curl -N http://127.0.0.1:8000/v1/chat/completions \
   }'
 ```
 
-Until the first output token, each event carries `prompt_progress.processed`
-and `prompt_progress.total` at its top level, with an empty `choices[0].delta`.
+Until the first output token, each progress event carries `prompt_progress`
+at its top level, with an empty `choices[0].delta`; the first event, which
+carries the assistant's role, and the keepalives carry none.
 
 While waiting for engine events, an idle stream sends a keepalive about every
 two seconds. Some are SSE comments that clients skip. A keepalive shows the
@@ -1095,10 +1095,10 @@ fields; additional fields may be added:
 | `metrics.decode_gap_ms` | Every interval a request saw between two of its token events after its first, since engine start, undivided by the tokens an event carries (`itl_ms` divides it): what a streaming client waits between chunks, whatever the engine ran meanwhile. `p50`, `p95` and `p99` within a factor of two, `max` exact, `total` and `samples` |
 | `metrics.decode_gap_causes` | The decode gaps since engine start longer than the bound the scheduler sizes contended prefill work by (`scheduler.decode_gap_target_ms`), each counted once under the first cause that held in it: `prefill_unit` (a prefill command or pass ran), `claim_wait` (the lane's memory claim waited for memory on its way back, or to retry what the host refused), `ssd_read` (the decode command that ended it read from the SSD: experts the store missed, or spilled K/V), `pool_release` (a pool gave a unit back), `replan` (a plan was made again) or `other`, a GPU share's pause among them, each with its `gaps` and their `ms`; and of the gaps a prefill unit caused, the time those units took (`prefill_ms`) |
 | `metrics.ttft_parts_ms` | Each request's time to its first token since engine start, split by what held it, each interval counted once by precedence, the parts of a request summing to its native TTFT: `own_prefill` (a prefill command in flight carried its prompt's rows), `claim_wait` (its memory claim waited for memory on its way back, or to retry what the host refused), `decode` (a decode command ran), `other_prefill` (another request's prefill command ran), `unit_wait` (the next prefill unit waited, with nothing running, for a decoder whose memory was on its way back, at most as long as the last unit took) and `rest` (the host, admission, idle, a GPU share's pause), each in the shape of `metrics.decode_gap_ms`. The native log has one line per request at its first token with the same six parts |
-| `scheduler.decode_gap_target_ms`, `prefill_unit_target_ms`, `long_prompt_share`, `decode_cycle_bound_ms`, `contended_prefill_ms` | The decode gap the scheduler sizes contended prefill work by (`--decode-gap`), the time it cuts contended prefill units to now (that gap, or longer where its commands' measured fixed part would take more than an eighth of it; a long prompt's keep to that gap while no other prompt waits, unless it is promoted), the share of prefill time overdue long prompts may lead (0.35), the most a decode cycle may take by its predicted cost while a prefill of its priority or a higher one waits (the decode gap), and the wall time of each prefill unit (a command, or one pass of it) that ran while a request of its priority or a higher one decoded, in the shape of `metrics.decode_gap_ms`, its `p50`, `p95` and `p99` within a millisecond and never above `max` |
+| `scheduler.decode_gap_target_ms`, `contended_prefill_ms` | The decode gap the scheduler sizes contended prefill work by (`--decode-gap`), which bounds a decode cycle's predicted time too while a prefill of its priority waits, except under `--verify-rows all`, at a lane count no step table prices and on a model whose experts stream, and the wall time of each prefill unit (a command, or one pass of it) that ran while a request of its priority or a higher one decoded, in the shape of `metrics.decode_gap_ms`, its `p50`, `p95` and `p99` within a millisecond and never above `max` |
 | `scheduler.prefill_units`, `pass_commands`, `abandoned_pass_commands` | Prefill units run since engine start, commands split into passes over the model's layers, and commands abandoned between passes for any reason |
 | `scheduler.bound_cuts`, `index_page_conflicts`, `replans` | Times the scheduler cut the leader's rows to fit a prefill unit, excluded a request because the command reached its limit for lanes with index pages, or retried a plan because of memory limits, a state capture boundary or a switch to `spill` |
-| `scheduler.prefill_unit_causes` | The prefill units since engine start by what sized them: `uncontended` (no request of the unit's priority or a higher one decoded), `cut` (the leader's rows its measured cost puts within the decode gap target, or within the time a command's fixed part takes an eighth of where longer), `floor` (the fewest rows a contended unit takes, where fewer fit), `rest` (the rest of the leader's prompt, whole or in two halves) and `group_pass` (a pass of a command in passes), each with the wall time of its units in the shape of `contended_prefill_ms` (`ms`), their `rows` and `lanes`, and the units an overdue request led (`overdue_leaders`), and the time overdue long prompts took of them from the long-prompt share of prefill time, leading requests that would lead them otherwise (`long_prompt_ms`, as the share counts it: the time its commands' rows took, image encoding left out) |
+| `scheduler.prefill_unit_causes` | The prefill units since engine start by what sized them: `uncontended` (no request of the unit's priority or a higher one decoded), `cut` (the leader's rows its measured cost puts within the decode gap target), `floor` (the fewest rows a contended unit takes, 512 or the Neural Engine split's least where more, where fewer fit), `rest` (the rest of the leader's prompt, whole or in two halves) and `group_pass` (a pass of a command in passes), each with the wall time of its units in the shape of `contended_prefill_ms` (`ms`), their `rows` and `lanes`, and the units an overdue request led (`overdue_leaders`), and the time overdue long prompts took of them from the long-prompt share of prefill time, leading requests that would lead them otherwise (`long_prompt_ms`, as the share counts it: the time its commands' rows took, image encoding left out) |
 | `memory_governor.host_telemetry` | The host's memory as macOS counts it, beside the governor's estimate, which no rule acts on: the engine process's `phys_footprint_bytes` and the part of them macOS holds `compressed_bytes`, the host's `file_backed_bytes` (its file cache, active and inactive alike) and `inactive_bytes` (its inactive and speculative pages, file-backed and anonymous alike: macOS splits neither queue), and the file cache macOS keeps however short memory is (`filecache_min_bytes`, `vm.vm_page_filecache_min`); `null` where macOS does not report it |
 | `memory_governor.accounts` | Each account of the engine's memory ledger, by the `name` its owner gives it (`kv`, `states`, `fixed`, or a model pool such as `experts`): its `floor_bytes`, `current_bytes` and `cap_bytes` (the bound its growth approaches), its `unit_bytes`, and the units it took (`grows`) and gave back (`shrinks`) since engine start |
 | `memory_governor.owed`, `claims` | The `bytes` the `transfers` in flight or owed free when they land, the part of them owed to requests waiting for memory (`to_claims_bytes`) and the oldest transfer's age (`oldest_ms`); and the requests `waiting` for memory, the `bytes` they lack and how long the oldest has waited (`oldest_ms`) |
@@ -1190,10 +1190,11 @@ restarts with `--persistent-cache` ([persistent cache](server.md#persistent-cach
 Chat requests also reuse tokenized history at literal message-end boundaries,
 with images and with tags a message quotes as without, where the family's
 boundary is one added token of the tokenizer and no other holds it. This
-process-local cache retains the newest prefix of up to sixteen conversations,
-in storage sized for four prompts of the served context however Python stores
-their text (24 bytes a token), and a request reuses only the history of
-requests of its own `cache_salt`.
+process-local cache retains the newest prefix of up to four conversations a
+lane (`--max-concurrent-requests`), sixteen at the default four, in storage
+sized for four prompts of the served context however Python stores their text
+(24 bytes a token) and however many lanes there are, and a request reuses only
+the history of requests of its own `cache_salt`.
 `/status.tokenizer_cache` reports its usage: `hits` and `misses` count the
 prompts long enough to look up (4,096 characters through their last message
 end) that found a cached prefix and that did not, and `evictions` the prefixes

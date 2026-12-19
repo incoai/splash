@@ -106,7 +106,7 @@ QwenTargetScratchBytes QwenTarget::allocatedScratchBytes() const noexcept { retu
 
 std::vector<metal::MetalBuffer> QwenTarget::scratchBuffers() const { return {}; }
 
-void QwenTarget::writeScratchConstants() const {}
+void QwenTarget::writeScratchConstants() {}
 
 const ops::Projection &QwenTarget::vocabularyProjection() const noexcept {
   return weightsBase_.logitsProjection;
@@ -330,7 +330,7 @@ void QwenTarget::addPrefillMixer(PrefillStep &step, const QwenGdnWeights &mixer,
       ops::GDN::addPrefill(
           step.graph, backend_,
           {u16(b.gdnPacked, geometry_.packedGdnWidth), mixer.convolutionWeights, sequence.convolutionIn[layer],
-           sequence.convolutionOut[layer], u16(b.gdnKeys, 2 * geometry_.gdnKeyWidth()),
+           sequence.convolutionOut[layer], u16(b.gdnKeyRows, geometry_.gdnKeyRowsWidth()),
            u16(b.gdnValues, geometry_.attentionWidth), mixer.decay, mixer.timeBias,
            f32(b.gdnDecay, geometry_.gdnValueHeads), u16(b.gdnBeta, geometry_.gdnValueHeads),
            sequence.recurrentIn[layer], sequence.recurrentOut[layer], u16(b.recurrent, geometry_.attentionWidth),

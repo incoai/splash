@@ -11,6 +11,7 @@ import tempfile
 import threading
 import time
 import unittest
+import zlib
 from pathlib import Path
 from unittest import mock
 
@@ -37,7 +38,7 @@ def status(t, rows=0, tokens=0, **fields):
         "scheduler": {
             "prefill_rows": rows,
             "prefill_batches": 0,
-            "long_prompt_share": 0.35,
+            "prefill_unit_causes": {},
         },
         "metrics": {"decode_output_tokens": tokens, "metal_failures": 0},
         "metal": {"healthy": True},
@@ -182,6 +183,31 @@ def finished(target, seconds=30):
     return tuple(outcome)
 
 
+class FakeTemplate:
+    """A fake server's chat template and tokenizer (/apply-template,
+    /tokenize): a line a message, each line `tokens` tokens of its hash but
+    the first `free` lines, which count none. As a template may (Qwen's
+    does), it renders no reasoning of the replies before a user message."""
+
+    def __init__(self, tokens=1, free=0):
+        self.tokens, self.free = tokens, free
+
+    def render(self, text):
+        messages = json.loads(text)["messages"]
+        lines = []
+        for index, message in enumerate(messages):
+            if message["role"] == "assistant" and any(
+                later["role"] == "user" for later in messages[index + 1 :]
+            ):
+                message = {k: v for k, v in message.items() if k != "reasoning_content"}
+            lines.append(json.dumps(message, sort_keys=True))
+        return "\n".join(lines)
+
+    def tokenize(self, text):
+        lines = text.split("\n")[self.free :]
+        return [zlib.crc32(line.encode()) for line in lines for _ in range(self.tokens)]
+
+
 class StreamingServer:
     """A server on 127.0.0.1 streaming each chat completion, status 200, as
     server.py does: the role chunk, then the events answer(body) returns
@@ -191,7 +217,9 @@ class StreamingServer:
     one for whose body refused(body) gives an error code a 503 of that code
     with Retry-After 1, as server.py answers a request past its capacity
     (frontend_overloaded) or one its engine could not take; /status what
-    status() returns, idle; POST /v1/memory/release what release() returns."""
+    status() returns, idle; POST /v1/memory/release what release() returns;
+    POST /apply-template and /tokenize what `template` renders and
+    tokenizes (FakeTemplate)."""
 
     def __init__(
         self,
@@ -200,7 +228,10 @@ class StreamingServer:
         dropped=lambda body: False,
         refused=lambda body: None,
         release=dict,
+        template=None,
     ):
+        template = template or FakeTemplate()
+
         class Handler(http.server.BaseHTTPRequestHandler):
             def log_message(self, *args):
                 pass
@@ -224,6 +255,13 @@ class StreamingServer:
                 body = self.rfile.read(int(self.headers["Content-Length"])).decode()
                 if self.path == "/v1/memory/release":
                     self.send_json(release())
+                    return
+                if self.path == "/apply-template":
+                    self.send_json({"prompt": template.render(body)})
+                    return
+                if self.path == "/tokenize":
+                    content = json.loads(body)["content"]
+                    self.send_json({"tokens": template.tokenize(content)})
                     return
                 if dropped(body):
                     self.close()
@@ -856,6 +894,39 @@ class CheckTests(unittest.TestCase):
         self.assertFalse([f for f in result["failures"] if f.startswith("G9")])
         self.assertIn("G9: the longest wait for memory 45000 ms", result["notes"])
 
+    def test_the_estimates_scheduler_is_the_engines(self):
+        # first_token_waits models the engine's scheduler: a long prompt is
+        # one of more uncached tokens than a prefill chunk, a server that
+        # names no lanes runs the default's
+        # (runtime/metal/abi/ExecutionGeometry.h), and the overdue rule's lanes
+        # and most time and the default shares are Scheduler.hpp's.
+        root = Path(__file__).resolve().parents[3]
+        geometry = (root / "runtime/metal/abi/ExecutionGeometry.h").read_text()
+        scheduler = (root / "runtime/engine/Scheduler.hpp").read_text()
+
+        def value(pattern, source):
+            (found,) = re.findall(pattern, source)
+            return float(found.replace("'", ""))
+
+        self.assertEqual(
+            (
+                value(r"#define SPLASH_PREFILL_TOKEN_BUDGET (\d+)u", geometry),
+                value(r"#define SPLASH_DEFAULT_LANES (\d+)u", geometry),
+                value(r"kOvertakeLanes = (\d+);", scheduler),
+                value(r"kMostOvertakenMilliseconds = ([\d']+\.\d+);", scheduler) / 1000,
+                value(r"double decodeShare = ([\d.]+);", scheduler),
+                value(r"double longPromptShare = ([\d.]+);", scheduler),
+            ),
+            (
+                check.CHUNK_TOKENS,
+                check.DEFAULT_LANES,
+                check.OVERTAKE_LANES,
+                check.MOST_OVERTAKEN_S,
+                check.DECODE_SHARE,
+                check.LONG_PROMPT_SHARE,
+            ),
+        )
+
     def test_a_clients_own_last_request_is_not_in_flight(self):
         # A send is kept to 0.1 s and an answer to 0.01 s, so w0's second
         # request reads as sent at 90.0 s, before its first was answered at
@@ -866,7 +937,9 @@ class CheckTests(unittest.TestCase):
         # and past the two minutes at eight and at 64, as 9,000 are at four;
         # its own 20 take less than a unit of G and the half of it that owes
         # decode, 2.25 s at four lanes, 5.25 s at eight and at 64, and 1.2 s,
-        # three times their own 0.4, at a G of 250 ms.
+        # three times their own 0.4, at a G of 250 ms. A run whose server
+        # names no lanes, or that has no /status sample, is judged at the
+        # engine's default four, where it ended in a traceback.
         def samples(lanes, **fields):
             return [
                 status(t, memory_plan__budget__maximum_batch_width=lanes, **fields)
@@ -877,6 +950,8 @@ class CheckTests(unittest.TestCase):
         for name, observed, tokens, overtake in (
             ("long", samples(4), 9000, 120),
             ("turn", samples(4), 1000, 54),
+            ("turn unnamed", [status(t) for t in range(0, 181, 60)], 1000, 54),
+            ("turn unsampled", [], 1000, 54),
             ("turn eight", samples(8), 1000, 120),
             ("cached", samples(4), 20, 2.25),
             ("cached eight", samples(8), 20, 5.25),
@@ -913,6 +988,14 @@ class CheckTests(unittest.TestCase):
                 )
                 rate = (9000 + tokens) / 180.0
                 self.assertAlmostEqual(waits["w0-r2"], tokens / rate + overtake)
+                # The run's whole check reads that wait out.
+                self.assertTrue(
+                    [
+                        note
+                        for note in check.check_run(run)["notes"]
+                        if note.startswith("first token: the longest wait")
+                    ]
+                )
 
     def test_a_starved_first_token_fails(self):
         # w0 and w1 each send ten cold 9,000-token prompts, one every 90 s,
@@ -997,7 +1080,8 @@ class CheckTests(unittest.TestCase):
         # may take the prefill time the long-prompt share of 0.35 leaves
         # while its 9,000 prefill, at most 1 / 0.35 - 1 times them, 16,714:
         # four count whole and twenty as that many; the one sent after its
-        # first token counts not at all, nor does any where the server holds
+        # first token counts not at all, nor does any on a server older than
+        # 1.9.0, which reports no prefill units by what sized them and holds
         # long prompts to no share. Its own 9,000 give later arrivals the two
         # minutes at four lanes.
         def requests(shorter):
@@ -1027,13 +1111,13 @@ class CheckTests(unittest.TestCase):
                 for t in range(0, 181, 60)
             ]
 
-        unshared = samples()
-        for sample in unshared:
-            del sample["status"]["scheduler"]["long_prompt_share"]
+        older = samples()
+        for sample in older:
+            del sample["status"]["scheduler"]["prefill_unit_causes"]
         for name, shorter, observed, counted in (
             ("four", 4, samples(), 4000),
             ("twenty", 20, samples(), 9000 / 0.35 - 9000),
-            ("no share", 20, unshared, 0),
+            ("older server", 20, older, 0),
         ):
             with self.subTest(name):
                 run = churn_run(self.directory, name, requests(shorter), observed)
@@ -1897,19 +1981,21 @@ def usage_event(prompt, cached, deduplicated=0):
 
 class FakeCachingServer:
     """What a conversation scenario's fake server answers and reports. Each
-    request is answered with a reasoning, a sentence and, unless `calls` is
-    false, one read_file call, and counts a prompt of 1,000 tokens per
-    message it holds past its first, all but the last 1,000 cached. /status
+    request is answered with a reasoning, a sentence and, where calls(its
+    number, from 1) holds, one read_file call, and counts a prompt of 1,000
+    tokens per message it holds past its first, as its template tokenizes
+    it, all but the last 1,000 cached. /status
     counts, per request answered, 10 MiB written, of them two KV pages of
     1 MiB copied ahead and the rest one state, and after `requests`
     requests 1 MiB more at each of its next reads past the first, up to
     `late`."""
 
-    def __init__(self, requests=0, late=0, calls=True):
+    def __init__(self, requests=0, late=0, calls=lambda number: True):
         self.lock = threading.Lock()
         self.bodies: list[dict] = []
         self.requests, self.late, self.calls = requests, late, calls
         self.reads_after = 0
+        self.template = FakeTemplate(tokens=1000, free=1)
 
     def answer(self, text):
         body = json.loads(text)
@@ -1921,7 +2007,7 @@ class FakeCachingServer:
         return [
             reasoning_event(f"Thought {number}."),
             content_event(f"Reply {number}."),
-            *(call if self.calls else []),
+            *(call if self.calls(number) else []),
             usage_event(prompt, prompt - 1000, deduplicated=32),
         ]
 
@@ -1983,7 +2069,9 @@ class ConversationScenarioTests(unittest.TestCase):
         ]
 
     def run_scenario(self, scenario, fake, label, **options):
-        with StreamingServer(fake.answer, fake.status) as server:
+        with StreamingServer(
+            fake.answer, fake.status, template=fake.template
+        ) as server:
             return scenario(
                 server.port,
                 self.directory,
@@ -2084,9 +2172,32 @@ class ConversationScenarioTests(unittest.TestCase):
         )
         self.assertTrue(all(r["calls"] == 1 and r["reasoning"] == 5 for r in requests))
         self.assertTrue(all(r["deduplicated"] == 32 for r in requests))
+        # Each prompt, as the server tokenizes it, extends the previous one.
+        self.assertEqual(
+            [(r["prompt"], r["tokenized"], r["shared"]) for r in requests],
+            [(1000, 1000, None)] * 2
+            + [(3000, 3000, 1000)] * 2
+            + [(5000, 5000, 3000)] * 2,
+        )
+
+    def test_a_turn_records_what_its_prompt_shares_with_the_previous(self):
+        # Replies 1 and 3 call the tool and reply 2 does not: its part goes
+        # back as the user's message, before which the template renders no
+        # reply's reasoning (FakeTemplate). Turn 2's prompt so changes from
+        # reply 1 on: of turn 1's 3,000 tokens it shares the task's 1,000.
+        fake = FakeCachingServer(calls=lambda number: number != 2)
+        self.run_scenario(clients.run_agent, fake, "a", conversations=1, turns=4)
+        self.assertEqual(
+            [
+                (r["prompt"], r["tokenized"], r["shared"])
+                for r in self.events("a", "request")
+            ],
+            [(1000, 1000, None), (3000, 3000, 1000), (5000, 5000, 1000)]
+            + [(7000, 7000, 5000)],
+        )
 
     def test_a_reply_without_a_call_gets_its_part_as_the_users_message(self):
-        fake = FakeCachingServer(calls=False)
+        fake = FakeCachingServer(calls=lambda number: False)
         self.run_scenario(clients.run_agent, fake, "a", conversations=1, turns=2)
         before, after = fake.of(0)
         reply, part = after[len(before) :]
@@ -2262,6 +2373,8 @@ class ConversationScenarioTests(unittest.TestCase):
                 "turn_kind": "first" if turn == 0 else "loop",
                 "conv": conv,
                 "prompt": prompt,
+                "tokenized": prompt,
+                "shared": None if turn == 0 else prompt - 2000,
                 "cached": cached,
                 "ttft_ms": ttft_ms,
             }
@@ -2310,8 +2423,9 @@ class ConversationScenarioTests(unittest.TestCase):
                 self.assertEqual(
                     failures,
                     [
-                        "conversation: turn 2, conversation 1 found 0 of its "
-                        "previous 6000 prompt tokens cached, under 90%",
+                        "conversation: turn 2, conversation 1 found 0 of the 6000 "
+                        "tokens its prompt shares with its previous one of 6000 "
+                        "cached, under 90%",
                         "conversation: turn 2's first tokens took 60.0 s, past "
                         "3 x 6.0 s, its 4000 new tokens at the run's median pace",
                     ],
@@ -2327,8 +2441,8 @@ class ConversationScenarioTests(unittest.TestCase):
             (
                 96,
                 [
-                    "conversation: turn 1, conversation 0 found 96 of its previous "
-                    "143 prompt tokens cached, under 90%"
+                    "conversation: turn 1, conversation 0 found 96 of the 143 tokens "
+                    "its prompt shares with its previous one of 143 cached, under 90%"
                 ],
             ),
         ):
@@ -2339,11 +2453,13 @@ class ConversationScenarioTests(unittest.TestCase):
                     "turn_kind": kind,
                     "conv": 0,
                     "prompt": prompt,
+                    "tokenized": prompt,
+                    "shared": shared,
                     "cached": found,
                     "ttft_ms": 100,
                 }
-                for turn, (kind, prompt, found) in enumerate(
-                    (("first", 143, 0), ("loop", 317, cached))
+                for turn, (kind, prompt, shared, found) in enumerate(
+                    (("first", 143, None, 0), ("loop", 317, 143, cached))
                 )
             ]
             label = f"short{cached}"
@@ -2358,6 +2474,198 @@ class ConversationScenarioTests(unittest.TestCase):
             with self.subTest(cached=cached):
                 self.assertEqual(
                     check.conversation_failures(check.Run(directory, label)), failures
+                )
+
+    def test_a_turn_is_judged_by_what_its_prompt_shares_with_the_previous(self):
+        """Conversation 10 of an agent run on the M6: its turn 2 prompt
+        shares 1,298 tokens with turn 1's 2,408, as its template renders
+        reply 0 otherwise once a user message follows reply 1, and it found
+        the 1,280 of them that fill whole KV pages cached, all the cache could
+        hold: it passes, though under 90% of the previous prompt. Its turn 3
+        extends turn 2's prompt and found 10,720 of its 11,961 tokens, under
+        90% of their whole pages: a loss, which fails. A request whose prompt
+        the client tokenized to another count than the server's, or a run
+        whose requests record no shared tokens, cannot be judged."""
+        directory = Path(self.directory)
+        turns = (
+            (1300, None, 0),
+            (2408, 1300, 1280),
+            (11961, 1298, 1280),
+            (13200, 11961, 10720),
+        )
+
+        def requests(changes=None):
+            for turn, (prompt, shared, cached) in enumerate(turns):
+                yield {
+                    "kind": "request",
+                    "turn": turn,
+                    "turn_kind": "first" if turn == 0 else "loop",
+                    "conv": 10,
+                    "prompt": prompt,
+                    "tokenized": prompt,
+                    "shared": shared,
+                    "cached": cached,
+                    "ttft_ms": 1000,
+                    **(changes or {}).get(turn, {}),
+                }
+            yield {"kind": "end", "t": 100}
+
+        def checked(label, records):
+            write_jsonl(directory / f"{label}.events.jsonl", list(records))
+            write_jsonl(
+                directory / f"{label}.status.jsonl",
+                [{"t": 0, "status": {"kv": {"block_tokens": 32}}}],
+            )
+            (directory / f"{label}.out").write_text("DONE\n")
+            (directory / f"{label}.meta.json").write_text(
+                json.dumps({"scenario": "agent", "build_id": "b1"})
+            )
+            result = check.check_run(check.Run(directory, label))
+            return result["invalid"], result["failures"]
+
+        self.assertEqual(
+            checked("shared", requests()),
+            (
+                [],
+                [
+                    "conversation: turn 3, conversation 10 found 10720 of the 11961 "
+                    "tokens its prompt shares with its previous one of 11961 "
+                    "cached, under 90%"
+                ],
+            ),
+        )
+        self.assertEqual(
+            checked("tokenized", requests({2: {"tokenized": 11958}})),
+            (
+                [
+                    "conversation: turn 2, conversation 10's prompt tokenized to "
+                    "11958 tokens, not the server's 11961"
+                ],
+                [],
+            ),
+        )
+        unshared = (
+            {key: value for key, value in record.items() if key != "shared"}
+            for record in requests()
+        )
+        self.assertEqual(
+            checked("unshared", unshared),
+            (
+                [
+                    "conversation: growing requests without the tokens their "
+                    "prompts share with their previous ones"
+                ],
+                [],
+            ),
+        )
+
+    def test_a_tag_a_reply_spelled_counts_as_the_server_counted_it(self):
+        """Conversation 0 of a 64-conversation agent run of Qwen4 on a Mac
+        Studio. Its first reply spelled a tag, which the server, reading it
+        as the text a client sent, counted as 2 tokens more than the client
+        in every later prompt. Each of those prompts holds every token the
+        client read of the one before and shares all of that one, as the
+        server counted it: turn 2 the 5,808 tokens of turn 1's prompt, of
+        which the client read 5,806. The run is judged, and a turn that lost
+        those tokens fails. What no such tag accounts for is not judged: a
+        prompt the client tokenized to more tokens than the server's, a
+        conversation's first prompt whose counts differ, and a prompt that
+        does not hold all of its previous one where either's counts
+        differ."""
+        directory = Path(self.directory)
+        turns = (
+            (3025, 3025, None, 2976),
+            (5808, 5806, 3025, 3008),
+            (8985, 8983, 5806, 5792),
+            (11935, 11933, 8983, 8960),
+        )
+
+        def run(label, changes=None):
+            records = [
+                {
+                    "kind": "request",
+                    "turn": turn,
+                    "turn_kind": "first" if turn == 0 else "loop",
+                    "conv": 0,
+                    "prompt": prompt,
+                    "tokenized": tokenized,
+                    "shared": shared,
+                    "cached": cached,
+                    "ttft_ms": 1000,
+                    **(changes or {}).get(turn, {}),
+                }
+                for turn, (prompt, tokenized, shared, cached) in enumerate(turns)
+            ]
+            write_jsonl(directory / f"{label}.events.jsonl", records)
+            write_jsonl(
+                directory / f"{label}.status.jsonl",
+                [{"t": 0, "status": {"kv": {"block_tokens": 32}}}],
+            )
+            (directory / f"{label}.out").write_text("DONE\n")
+            (directory / f"{label}.meta.json").write_text(
+                json.dumps({"scenario": "agent", "build_id": "b1"})
+            )
+            return check.Run(directory, label)
+
+        judged = check.growing_turns(run("judged"))
+        self.assertEqual(
+            [
+                (turn["requests"][0]["shared"], turn["new"])
+                for _, turn in sorted(judged.items())
+            ],
+            [(3025, 2783), (5808, 3177), (8985, 2950)],
+        )
+        prompt = "conversation: turn {}, conversation 0's prompt"
+        unknown = [
+            f"{prompt.format(3)} does not hold all of its previous one, which "
+            "tokenized to 8983 tokens, not the server's 8985: the tokens they "
+            "share are unknown"
+        ]
+        for label, changes, invalid, failures in (
+            ("spelled", None, [], []),
+            (
+                "lost",
+                {2: {"cached": 2976}},
+                [],
+                [
+                    "conversation: turn 2, conversation 0 found 2976 of the 5808 "
+                    "tokens its prompt shares with its previous one of 5808 "
+                    "cached, under 90%"
+                ],
+            ),
+            (
+                "more",
+                {3: {"tokenized": 11936}},
+                [
+                    f"{prompt.format(3)} tokenized to 11936 tokens, not the "
+                    "server's 11935"
+                ],
+                [],
+            ),
+            (
+                "first",
+                {0: {"tokenized": 3023}},
+                [f"{prompt.format(0)} tokenized to 3023 tokens, not the server's 3025"],
+                [],
+            ),
+            (
+                "apart",
+                {1: {"shared": 1298}},
+                [f"{prompt.format(1)} tokenized to 5806 tokens, not the server's 5808"],
+                [],
+            ),
+            ("dropped", {3: {"tokenized": 11935, "shared": 1298}}, unknown, []),
+            (
+                "shorter",
+                {3: {"prompt": 8984, "tokenized": 8984, "cached": 8960}},
+                unknown,
+                [],
+            ),
+        ):
+            with self.subTest(label):
+                result = check.check_run(run(label, changes))
+                self.assertEqual(
+                    (result["invalid"], result["failures"]), (invalid, failures)
                 )
 
     def test_the_check_notes_what_a_run_measured(self):
@@ -2422,12 +2730,26 @@ class ConversationScenarioTests(unittest.TestCase):
             ]
 
         with mock.patch.object(clients, "DRIFT_EVERY", 3):
-            self.run_scenario(
-                clients.run_drift, mock.Mock(answer=answer, status=status), "d", turns=7
-            )
+            fake = mock.Mock(answer=answer, status=status, template=FakeTemplate(100))
+            self.run_scenario(clients.run_drift, fake, "d", turns=7)
         self.assertEqual(
             [r["turn_kind"] for r in self.events("d", "request")],
             ["first", "loop", "fresh", "loop", "loop", "loop", "fresh", "loop", "loop"],
+        )
+        # The fresh prefills, which their salts keep from the cache, count in
+        # none of the run's reuse: the chat's seven turns sent 4,900 prompt
+        # tokens, of which the cache held 3,600. With the fresh prefills'
+        # 1,200 the share read 59 %.
+        (summary,) = self.events("d", "summary")
+        self.assertEqual(
+            (
+                summary["requests"],
+                summary["prompt_tokens"],
+                summary["cached_tokens"],
+                summary["reuse_rate"],
+                summary["ttft_ms"]["fresh"]["n"],
+            ),
+            (9, 4900, 3600, 0.7347, 2),
         )
         # The fresh prefill sends the turn's request under its salt; the next
         # turn sends the chat with the turn's reply.
@@ -2686,11 +3008,7 @@ class LoadScenarioTests(unittest.TestCase):
             .read_text()
             .splitlines()
         ]
-        requests = [
-            e
-            for e in events
-            if e["kind"] in clients.SERVED + clients.FAILED + ("refused",)
-        ]
+        requests = [e for e in events if e["kind"] in clients.LOAD_OUTCOMES]
         requests.sort(key=lambda e: e["client"])
         (summary,) = [e for e in events if e["kind"] == "summary"]
         self.assertEqual(outcome[1]["outcomes"], summary["outcomes"])
@@ -2960,9 +3278,11 @@ class LoadScenarioTests(unittest.TestCase):
                 "code": 503,
                 "error": "frontend_overloaded",
             },
-            # Its second chunk's event may have lost tokens to its end.
+            # Its second chunk's event may have lost tokens to its end; its
+            # client stopped waiting for it 5 s after its send.
             {
                 "kind": "unanswered",
+                "t": 12.0,
                 "role": "cold",
                 "start": 7.0,
                 "chunks_ms": [2000.0, 2100.0],
@@ -3009,26 +3329,35 @@ class LoadScenarioTests(unittest.TestCase):
             (1, 99),
         )
         # The three tokens after a 50 ms gap waited 16.7 ms each; the
-        # unanswered request's last event timed none, its gap still counts.
+        # unanswered request's last event timed none, and its gaps still
+        # count: the one between its chunks and its open one, the 2.9 s from
+        # its last chunk until its client stopped waiting, which no token
+        # ended. The check's stall guard reads the same two (event_gaps).
         self.assertEqual(
             summary["itl_ms"],
             {"n": 6, "p50": 16.7, "p95": 98.0, "p99": 98.0, "max": 98.0},
         )
         self.assertEqual(
             summary["gap_ms"],
-            {"n": 5, "p50": 50.0, "p95": 100.0, "p99": 100.0, "max": 100.0},
+            {"n": 6, "p50": 50.0, "p95": 2900.0, "p99": 2900.0, "max": 2900.0},
+        )
+        self.assertEqual(
+            clients.event_gaps(records[3]), [(2000.0, 2100.0), (2100.0, 5000.0)]
         )
         self.assertEqual(summary["untimed"], {"requests": 1, "tokens": 1})
+
+        def intervals(kind, chunks_ms):
+            return clients.decode_intervals({"kind": kind, "chunks_ms": chunks_ms})
+
         self.assertEqual(
-            clients.decode_intervals([100.0, 150.0, 151.0, 152.0, 250.0])[1],
+            intervals("done", [100.0, 150.0, 151.0, 152.0, 250.0])[1],
             [50 / 3] * 3 + [98.0],
         )
         self.assertEqual(
-            clients.decode_intervals([0.0, 20.0, 40.0, 41.0], whole=False),
-            ([20.0, 20.0], [20.0]),
+            intervals("cut", [0.0, 20.0, 40.0, 41.0]), ([20.0, 20.0], [20.0])
         )
         # Chunks of one event time nothing.
-        self.assertEqual(clients.decode_intervals([0.0, 5.0, 8.0]), ([], []))
+        self.assertEqual(intervals("done", [0.0, 5.0, 8.0]), ([], []))
         # Fourteen tokens in a minute; each whole answer's time per output
         # token after its first, from its first chunk to its last over its
         # tokens by its usage (150 ms over eight) or, without, a chunk a
@@ -3385,6 +3714,34 @@ class LoadScenarioTests(unittest.TestCase):
         self.assertIn("G4: a client gap of 12.00 s, past 10 s", failures)
         self.assertIn("G9: 4096 bytes owed at the end of l-n16", failures)
 
+    def test_an_unanswered_requests_open_gap_reads_alike_everywhere(self):
+        # A request streamed two chunks, then nothing for 11.85 s, until its
+        # client stopped waiting 12 s after its send. The stall guard fails
+        # that gap, and the level's requests summarized again, which the
+        # scorecard and a soak's thirds read, hold it as their largest, where
+        # they held the 100 ms of the request before it.
+        self.level(
+            8,
+            [0.0, 100.0],
+            events=[
+                {
+                    "kind": "unanswered",
+                    "t": 13.0,
+                    "start": 1.0,
+                    "client": 0,
+                    "role": "agent",
+                    "tag": "agent8-t1",
+                    "chunks_ms": [100.0, 150.0],
+                    "error": "Deadline: a request still streaming",
+                }
+            ],
+        )
+        self.assertIn(
+            "G4: a client gap of 11.85 s, past 10 s", self.judged()["failures"]
+        )
+        events = check.Run(self.directory, "l").servers["l-n8"]["events"]
+        self.assertEqual(check.summarized(events, 60, 1)["gap_ms"]["max"], 11850.0)
+
     def test_metal_held_by_nothing_must_not_rise_over_a_level(self):
         def held(memory, charged, footprint, kv, states):
             return load_sample(
@@ -3433,9 +3790,14 @@ class LoadScenarioTests(unittest.TestCase):
                 )
             )
 
-    def test_a_soak_reads_out_its_windows_and_is_judged_on_its_drift(self):
-        def request(start, ttft):
-            return {
+    def soaked(self, requests, footprints, events=()):
+        """Load run l's check, its N=1 a soak of a minute: `requests` as
+        (start, ttft_ms, output tokens), each answered whole in three chunks
+        50 ms apart; a /status sample at each time of `footprints`, with that
+        footprint in MiB beside 1,000 MiB of Metal memory; and its clients'
+        other `events`."""
+        records = [
+            {
                 "kind": "done",
                 "t": start + 1,
                 "client": 0,
@@ -3446,12 +3808,13 @@ class LoadScenarioTests(unittest.TestCase):
                 "queue_ms": 0.0,
                 "prompt": 10,
                 "cached": 0,
-                "out": 3,
+                "out": tokens,
                 "chunks_ms": [ttft, ttft + 50.0, ttft + 100.0],
             }
-
-        def sample(t, footprint):
-            return status(
+            for start, ttft, tokens in requests
+        ]
+        samples = [
+            status(
                 t,
                 memory_actual__current_bytes=1000 << 20,
                 memory_governor__charged_bytes=1200 << 20,
@@ -3459,18 +3822,7 @@ class LoadScenarioTests(unittest.TestCase):
                 kv__allocated_bytes=100 << 20,
                 state__allocated_bytes=300 << 20,
             )
-
-        # A soak of a minute: its second third's first tokens took 100 ms and
-        # its last's 130, more than 10 % more; its decode gaps and its output
-        # held; the footprint outside Metal memory was 500 MiB on average
-        # over its second third and 540 over its last, within 10 %.
-        records = [request(at, 100.0) for at in (5.0, 25.0, 30.0)]
-        records += [request(at, 130.0) for at in (45.0, 50.0)]
-        samples = [
-            sample(0, 1400),
-            sample(10, 1450),
-            sample(30, 1500),
-            sample(50, 1540),
+            for t, footprint in footprints.items()
         ]
         values = [(s["t"], clients.load_values(s["status"])) for s in samples]
         write_jsonl(
@@ -3478,12 +3830,25 @@ class LoadScenarioTests(unittest.TestCase):
             [
                 {"kind": "start", "t": 0.0, "scenario": "load", "n": 1, "soak": True},
                 *records,
+                *events,
                 level_summary(1, 60, records, values),
                 {"kind": "end", "t": 61.0},
             ],
         )
         write_jsonl(self.directory / "l-n1.status.jsonl", samples)
-        result = self.judged()
+        return self.judged()
+
+    def test_a_soak_reads_out_its_windows_and_is_judged_on_its_drift(self):
+        # A soak of a minute: its second third's first tokens took 100 ms and
+        # its last's 130, more than 10 % more; its decode gaps and its output
+        # held; the footprint outside Metal memory was 500 MiB on average
+        # over its second third and 540 over its last, within 10 %.
+        result = self.soaked(
+            [(at, 100.0, 3) for at in (5.0, 25.0, 30.0)]
+            + [(at, 130.0, 3) for at in (45.0, 50.0)],
+            {0: 1400, 10: 1450, 30: 1500, 50: 1540},
+        )
+        self.assertEqual(result["invalid"], [])
         self.assertEqual(
             [f for f in result["failures"] if f.startswith("Soak")],
             [
@@ -3519,6 +3884,94 @@ class LoadScenarioTests(unittest.TestCase):
             windows[6],
             "l-n1 soak 30-35 s: first token p50 100 ms, p99 100 ms; decode gaps p99 "
             "50 ms; 0.6 tokens/s; requests {'done': 1}; " + memory.format("500.0"),
+        )
+
+    def test_a_soak_fails_output_that_fell_and_a_rise_by_a_measures_size(self):
+        def drifted(last, footprints):
+            """The soak's drift failures, its second third's two requests
+            writing 20 tokens each and its last's 20 and `last`."""
+            result = self.soaked(
+                [(at, 100.0, 20) for at in (25.0, 30.0, 45.0)] + [(50.0, 100.0, last)],
+                footprints,
+            )
+            self.assertEqual(result["invalid"], [])
+            return [f for f in result["failures"] if f.startswith("Soak")]
+
+        failed = (
+            "Soak: l-n1's {} from its load window's second third to its last, more "
+            "than 10 % worse"
+        )
+        level = {0: 1400, 30: 1500, 50: 1540}
+        # Output is the measure a fall of is worse: 40 tokens in the second
+        # third's 20 s, then 34, 15 % fewer, where 38 are within 10 %.
+        self.assertEqual(
+            drifted(14, level), [failed.format("output went from 2.0 to 1.7 tokens/s")]
+        )
+        self.assertEqual(drifted(18, level), [])
+        # A footprint 100 MiB under the Metal memory that fell another 5 is no
+        # worse, where 10 % of -100 made any fall of less than 10 a failure;
+        # one that rose 15, more than a tenth of its size, is.
+        self.assertEqual(drifted(20, {0: 900, 30: 900, 50: 895}), [])
+        self.assertEqual(
+            drifted(20, {0: 900, 30: 900, 50: 915}),
+            [failed.format("footprint outside Metal went from -100.0 to -85.0 MiB")],
+        )
+
+    def test_a_soak_measure_a_third_did_not_sample_is_not_judged(self):
+        requests = [(at, 100.0, 3) for at in (25.0, 30.0, 45.0, 50.0)]
+        unsampled = "soak: l-n1's {} has no sample in its load window's {}"
+        # Its /status polls failed from 40 s on, so no sample of its last
+        # third holds the footprint: the leak line passed unjudged, and the
+        # failed polls went unread.
+        result = self.soaked(
+            requests,
+            {0: 1400, 10: 1450, 30: 1500},
+            events=[
+                {"kind": "status_error", "t": t, "error": "timed out"}
+                for t in (45.0, 50.0)
+            ],
+        )
+        self.assertEqual(
+            result["invalid"],
+            [unsampled.format("footprint outside Metal", "last third")],
+        )
+        self.assertIn(
+            "l-n1 soak: 2 /status polls failed, the first at 45 s: timed out",
+            result["notes"],
+        )
+        self.assertIn(
+            "l-n1 soak, its load window's second third then its last: first token "
+            "p50 100.0 then 100.0 ms; first token p99 100.0 then 100.0 ms; decode "
+            "gap p99 50.0 then 50.0 ms; output 0.3 then 0.3 tokens/s",
+            result["notes"],
+        )
+        # Sampled in neither third.
+        result = self.soaked(requests, {0: 1400, 10: 1450})
+        self.assertEqual(
+            result["invalid"],
+            [
+                unsampled.format(
+                    "footprint outside Metal", "second third and last third"
+                )
+            ],
+        )
+        # No request sent in its last third had a first token: its first
+        # tokens and decode gaps are not judged there, and its output fell to
+        # nothing.
+        result = self.soaked(requests[:2], {0: 1400, 10: 1450, 30: 1500, 50: 1540})
+        self.assertEqual(
+            result["invalid"],
+            [
+                unsampled.format(measure, "last third")
+                for measure in ("first token p50", "first token p99", "decode gap p99")
+            ],
+        )
+        self.assertEqual(
+            [f for f in result["failures"] if f.startswith("Soak")],
+            [
+                "Soak: l-n1's output went from 0.3 to 0.0 tokens/s from its load "
+                "window's second third to its last, more than 10 % worse"
+            ],
         )
 
     def test_a_soak_names_itself_and_samples_its_leak_lines(self):
@@ -3626,12 +4079,13 @@ class LoadScenarioTests(unittest.TestCase):
         ]
         self.assertEqual(check.gap_bound(statuses), (500, 110.0))
 
-    def test_with_the_split_on_its_floors_units_set_the_units_target(self):
+    def test_the_floors_units_set_the_units_target(self):
         # Every server has a G of 500 ms and a decode cycle of 80 ms, and its
         # units took 1,050 ms at p99: those its floor sized 900 ms and its
-        # rests 1,100. Where the Neural Engine split takes 517 rows and more
-        # (N=8) their target is 1,100 ms; without the split (N=4) it is
-        # 575 ms, as it is with it where its floor's units took no more (N=2).
+        # rests 1,100. Their target is 1,100 ms, the split's floor's where the
+        # Neural Engine split takes 517 rows and more (N=8) and the floor's
+        # without the split (N=4); where the floor's units took no more than
+        # 575 ms it is that (N=2).
         def served(least, floor=900, rest=1100):
             return {
                 "ane_ffn__minimum_rows": least,
@@ -3648,11 +4102,10 @@ class LoadScenarioTests(unittest.TestCase):
         self.level(8, [0.0, 100.0, 1250.0], **served(517))
         result = self.judged()
         self.assertEqual(result["invalid"] + result["failures"], [])
-        floor = "the split's 517-row floor's units at p99"
         for n, gap, target in (
             (2, 600, "575 ms, 1.15 G"),
-            (4, 1150, "575 ms, 1.15 G"),
-            (8, 1150, f"1100 ms, {floor}"),
+            (4, 1150, "1100 ms, the floor's units at p99"),
+            (8, 1150, "1100 ms, the split's 517-row floor's units at p99"),
         ):
             self.assertIn(
                 f"l-n{n}: client gaps 2, p99 {gap:.1f} ms, max {gap:.1f} ms, "
@@ -3915,7 +4368,7 @@ class LoadScenarioTests(unittest.TestCase):
         self.assertIsNone(clients.next_request(session, FakeReply()))
 
     def test_a_run_without_max_tokens_sends_none(self):
-        fake = FakeCachingServer(calls=False)
+        fake = FakeCachingServer(calls=lambda number: False)
         with mock.patch.object(clients, "LOAD_CUT_SHARE", 0):
             requests, summary, result = self.load(
                 fake.answer,

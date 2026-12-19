@@ -9,7 +9,9 @@
 // Inkling-2-Mini's: 24 query heads over 8 KV heads of 128 dimensions.
 
 // Bindings: the convolved K and V rows, the command's layout, the parameters
-// and its page tables (splash_attention_page_table).
+// and its page tables (splash_attention_page_table). StagedCodes: the bytes
+// an INT8 page's codes stage in (RelativeAttentionStored::StagedBytes), a word
+// where BF16 pages stage none.
 #define RELATIVE_ATTENTION_STORE(Name, CacheElement, StagedCodes)                                              \
   kernel void Name(device const bfloat *keys [[buffer(0)]], device const bfloat *values [[buffer(1)]],        \
                    device const SplashLaneRows *layout [[buffer(2)]],                                         \
@@ -22,7 +24,7 @@
         keys, values, splash_attention_page_table(page_tables, params, group.z), layout, params, staged, group, \
         thread_index, lane, simd_group);                                                                      \
   }
-RELATIVE_ATTENTION_STORE(relative_attention_q8_store, int8_t, SplashRelativeHeadDim * (SplashKvPageTokens + 4))
+RELATIVE_ATTENTION_STORE(relative_attention_q8_store, int8_t, RelativeAttentionStored::StagedBytes)
 RELATIVE_ATTENTION_STORE(relative_attention_bf16_store, bfloat, 4)
 #undef RELATIVE_ATTENTION_STORE
 
@@ -60,7 +62,10 @@ inline void relative_attention_phase(
       group - sequence.first_slot, SPLASH_RELATIVE_ATTENTION_PARTS(sequence.row_bound), sequence.split_count);
   const SplashAttentionRows rows = splash_attention_rows(layout, params, s);
   const uint fused = rows.rows * SplashRelativeGroup, first = place.part * MostRows;
-  if (!splash_attention_contract_valid(params, sequence) || place.kv_head >= SplashRelativeKvHeads || first >= fused)
+  // A part's merge holds SPLASH_RELATIVE_ATTENTION_SPLITS splits, fewer than
+  // the paged attention's contract allows.
+  if (!splash_attention_contract_valid(params, sequence) || sequence.split_count > SPLASH_RELATIVE_ATTENTION_SPLITS ||
+      place.kv_head >= SplashRelativeKvHeads || first >= fused)
     return;
   const RelativeAttentionPart part{sequence.committed_tokens, first, min(MostRows, fused - first),
                                    Decode && params.trees ? tree + rows.first : nullptr};
@@ -107,6 +112,12 @@ template <class... Forms> constexpr ushort relative_attention_page_rows() {
   ((most = Forms::Rows * Forms::Pages > most ? Forms::Rows * Forms::Pages : most), ...);
   return most;
 }
+// The fewest pages a step of any of Forms takes.
+template <class... Forms> constexpr ushort relative_attention_step_pages() {
+  ushort fewest = 0xffff;
+  ((fewest = Forms::Pages < fewest ? Forms::Pages : fewest), ...);
+  return fewest;
+}
 
 // Bindings: the projection rows, the convolved K and V rows and the learned
 // scales of the queries and states, the bias table
@@ -143,6 +154,9 @@ template <class... Forms> constexpr ushort relative_attention_page_rows() {
 #define RELATIVE_QUAD_FORMS RelativeAttentionForm<8, 4>, RelativeAttentionForm<16, 2>, RelativeAttentionForm<32, 2>
 #define RELATIVE_PAIR_FORMS \
   RelativeAttentionForm<8, 4>, RelativeAttentionForm<16, 4>, RelativeAttentionForm<24, 4>, RelativeAttentionForm<32, 2>
+static_assert(relative_attention_step_pages<RELATIVE_QUAD_FORMS>() == SPLASH_RELATIVE_ATTENTION_STEP_PAGES &&
+                  relative_attention_step_pages<RELATIVE_PAIR_FORMS>() == SPLASH_RELATIVE_ATTENTION_STEP_PAGES,
+              "a plan counts a step's pages as the fewest any form takes");
 #define RELATIVE_ATTENTION_FORMATS(Suffix, Decode, Window)                                                    \
   RELATIVE_ATTENTION(relative_attention_q8##Suffix, Decode, Window, int8_t, bfloat, MatmulLaneQuads,          \
                      RELATIVE_QUAD_FORMS)                                                                     \
@@ -164,8 +178,8 @@ RELATIVE_ATTENTION_FORMATS(_lanes_w1023, true, 1023)
 #undef RELATIVE_ATTENTION
 
 // The path commit (kernels/common/kv_path_commit.h) of the pages relative
-// attention stores: 8 KV heads of 128 dimensions, values dimension-major
+// attention stores: its KV heads, values dimension-major
 // (ops::RelativeAttention::addPathCommit).
-PAGED_ATTENTION_PATH_COMMIT(relative_attention_q8_commit, 8, 128, int8_t, false)
-PAGED_ATTENTION_PATH_COMMIT(relative_attention_bf16_commit, 8, 128, bfloat, false)
+PAGED_ATTENTION_PATH_COMMIT(relative_attention_q8_commit, SplashRelativeKvHeads, SplashRelativeHeadDim, int8_t, false)
+PAGED_ATTENTION_PATH_COMMIT(relative_attention_bf16_commit, SplashRelativeKvHeads, SplashRelativeHeadDim, bfloat, false)
 #undef PAGED_ATTENTION_PATH_COMMIT

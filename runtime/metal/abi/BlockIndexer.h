@@ -55,7 +55,8 @@
 #define BLOCK_INDEXER_SCORE_THREADS 256u
 // The select kernel's threads, a threadgroup per row, and its sharded long-
 // context scratch layout per row: up to BLOCK_INDEXER_SELECT_MAX_SHARDS
-// 2048-bin histograms, a 16-byte aligned candidate counter, and up to
+// 2048-bin histograms, a 16-byte aligned candidate counter, the first pass's
+// 16-byte threshold record (META_OFFSET), and up to
 // BLOCK_INDEXER_SELECT_MAX_CANDIDATES (score, block) pairs.
 #define BLOCK_INDEXER_SELECT_THREADS 1024u
 #define BLOCK_INDEXER_SELECT_SHARD_THREADS 256u
