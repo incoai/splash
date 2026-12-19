@@ -425,7 +425,7 @@ def model_config(metadata, vision=None):
     }
     if vision is not None:
         config["vision_config"] = vision_config(vision)
-        if projector_type(vision) == "muse-glimmer":
+        if projector_type(vision) in GLIMMER_PROJECTOR_TYPES:
             config.update(glimmer_projector_config(vision))
     return config
 
@@ -744,12 +744,18 @@ def muse_glimmer_text_config(metadata, arch):
 
 def projector_type(vision):
     """The clip projector type of a vision GGUF: Qwen's and Muse Glimmer's
-    state it as clip.projector_type, Inkling's as
+    state it as clip.projector_type, Inkling's and Muse Glimmer 1.5's as
     clip.vision.projector_type."""
     if vision.require("general.architecture", str) != "clip":
         raise ModelError("unsupported GGUF vision architecture")
     kind = vision.values.get("clip.projector_type")
     return kind if kind is not None else vision.values.get("clip.vision.projector_type")
+
+
+# The clip projector types of a Muse Glimmer tower's projectors: 1.0's state
+# muse-glimmer, and 1.5's (meta-models/Muse-Glimmer-1.5-30B's mmprojs)
+# muse-glimmer-1.5. Its tower is the same in both.
+GLIMMER_PROJECTOR_TYPES = ("muse-glimmer", "muse-glimmer-1.5")
 
 
 def inkling_vision_config(vision):
@@ -868,7 +874,7 @@ def vision_config(vision):
     kind = projector_type(vision)
     if kind == "inkling2v":
         return inkling_vision_config(vision)
-    if kind == "muse-glimmer":
+    if kind in GLIMMER_PROJECTOR_TYPES:
         return glimmer_vision_config(vision)
     if kind != "qwen3vl_merger" or vision.require("clip.use_gelu", bool) is not True:
         raise ModelError("unsupported GGUF vision architecture")

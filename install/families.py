@@ -26,7 +26,7 @@ if __name__ == "__main__" and not __package__:
     __package__ = "install"
 
 from server import serve_options
-from server.chat_format import FLINT, GLIMMER, INKLING2, QWEN, ChatFormat
+from server.chat_format import FLINT, GLIMMER, GLIMMER15, INKLING2, QWEN, ChatFormat
 from server.glimmer_images import GLIMMER_IMAGES
 from server.images import INKLING_IMAGES, QWEN_IMAGES, ImageFormat
 
@@ -60,6 +60,9 @@ INKLING2_SAMPLING = SamplingDefaults(temperature=1.0, top_p=1.0, top_k=0)
 # What Muse Glimmer's release states (generation_config.json do_sample
 # false): greedy decoding.
 GLIMMER_SAMPLING = SamplingDefaults(temperature=0.0, top_p=1.0, top_k=0)
+# What Muse Glimmer 1.5's release states (generation_config.json, and its
+# GGUFs' general.sampling): temperature 1.0, top_p 0.95, top_k 64.
+GLIMMER_15_SAMPLING = SamplingDefaults(temperature=1.0, top_p=0.95, top_k=64)
 
 
 @dataclass(frozen=True)
@@ -218,6 +221,19 @@ FAMILIES = (
         "z-lab/Muse-Glimmer-30B-DFlash2",
         GLIMMER,
         GLIMMER_SAMPLING,
+        image_format=GLIMMER_IMAGES,
+        projectors=("BF16", "F32", "F16", "Q8_0", "K-quant"),
+    ),
+    # Muse Glimmer 1.5 (meta-models/Muse-Glimmer-1.5-30B): the same model at
+    # the runtime's native window, its config stating 1'048'576; Meta's
+    # official DFlash2 draft, qwen3's, which states no finish of its own and
+    # takes its target's; and its sampled decoding, where 1.0's release
+    # stated greedy. Its tower is 1.0's.
+    ModelFamily(
+        "Muse Glimmer 1.5",
+        "meta-models/Muse-Glimmer-1.5-30B-assistant",
+        GLIMMER15,
+        GLIMMER_15_SAMPLING,
         image_format=GLIMMER_IMAGES,
         projectors=("BF16", "F32", "F16", "Q8_0", "K-quant"),
     ),

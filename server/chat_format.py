@@ -13,7 +13,7 @@ launcher through serve_options."""
 
 import copy
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 # The tags Qwen's and Flint's templates frame reasoning and calls with, each
 # one token of their tokenizers: a think block, and a call's opening and
@@ -309,6 +309,11 @@ class ChatFormat:
     # reasoning_effort alone.
     reasoning_strengths: tuple[tuple[str, str], ...] = ()
     default_strength: str | None = None
+    # The template variable a request's reasoning strength is written as
+    # (strength_options): Muse Glimmer 1.0's template reads reasoning_strength,
+    # and 1.5's reasoning_effort, which its template maps to the strength
+    # itself.
+    reasoning_kwarg: str = "reasoning_strength"
     # The content part type its template writes image_pad for: the request's
     # own image_url (Qwen's template reads it), or "image", the type an
     # image_url part takes for a template that reads only that (Muse
@@ -375,7 +380,7 @@ class ChatFormat:
         if effort is None and enable_thinking is False:
             effort = "none"
         strength = dict(self.reasoning_strengths).get(effort)
-        return {} if strength is None else {"reasoning_strength": strength}
+        return {} if strength is None else {self.reasoning_kwarg: strength}
 
     def strength_reasoning(self, effort=None, default_effort=None):
         """What /v1/models reports of reasoning for a format with reasoning
@@ -556,4 +561,19 @@ GLIMMER = ChatFormat(
     image_part="image",
     image_open="<|image_start|>",
     image_close="<|image_end|>",
+)
+# Muse Glimmer 1.5's (meta-models/Muse-Glimmer-1.5-30B): the same messages,
+# ATEM calls and image pads, at the runtime's native window. Its template
+# reads the effort as reasoning_effort, mapping low to xhigh itself (its
+# default xhigh, where 1.0's is high), and its output may address a
+# commentary between its calls: user-visible like its answer, and no turn's
+# end, so its header joins the answer's among the framing the server drops.
+GLIMMER15 = replace(
+    GLIMMER,
+    reasoning_kwarg="reasoning_effort",
+    default_strength="xhigh",
+    answer_opens=(
+        "<|start|>assistant to=user<|message|>",
+        "<|start|>assistant to=commentary<|message|>",
+    ),
 )

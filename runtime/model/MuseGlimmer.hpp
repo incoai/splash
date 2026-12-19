@@ -70,8 +70,11 @@ struct MuseGlimmerLayout final : QwenHybridLayout {
   static constexpr ops::VisionTower visionTower = ops::VisionTower::MuseGlimmer;
 
   // Its context is the native one: its full layers have no RoPE to stretch.
-  constexpr MuseGlimmerLayout()
-      : QwenHybridLayout{{.nativeContextTokens = 131'072,
+  // Its families differ only in the window their configs state: 1.0's
+  // 131'072, and 1.5's (meta-models/Muse-Glimmer-1.5-30B) the runtime's,
+  // which no YaRN stretches either.
+  constexpr MuseGlimmerLayout(uint32_t nativeContextTokens, std::string_view familyName)
+      : QwenHybridLayout{{.nativeContextTokens = nativeContextTokens,
                           .layers = kMuseGlimmerLayers,
                           .hiddenSize = 6656,
                           .vocabularySize = 202'048,
@@ -105,9 +108,16 @@ struct MuseGlimmerLayout final : QwenHybridLayout {
                           .postNormEpsilon = 1e-8F,
                           .statedNormEpsilon = 1e-5F,
                           .ropeAxes = 1},
-                         "Muse Glimmer"} {}
+                         familyName} {}
+  constexpr MuseGlimmerLayout() : MuseGlimmerLayout(131'072, "Muse Glimmer") {}
   bool operator==(const MuseGlimmerLayout &) const = default;
 };
+
+// Muse Glimmer 1.5: the same model at the runtime's native window, its
+// config's max_position_embeddings stating 1'048'576. Its DFlash2 draft is
+// qwen3's (meta-models/Muse-Glimmer-1.5-30B-assistant), which states no
+// finish of its own and takes its target's (readDraftLayout).
+inline constexpr MuseGlimmerLayout kMuseGlimmer15Layout{1'048'576, "Muse Glimmer 1.5"};
 
 // A layer: the norm before its attention, the attention, the attention
 // output's post norm, the norm before its FFN (postAttentionNorm, as the

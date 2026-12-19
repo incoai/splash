@@ -1274,13 +1274,14 @@ DFlashDraftLayout readDraftLayout(NSDictionary *draft, const QwenTargetDimension
   // their edges (selector_softcap_mode after_correction, the one placement
   // the selector runs), stated where its target has one; and its tokens
   // (valid_vocab_size). A finish that scales the logits (Muse Glimmer's)
-  // runs whole before the selector, as such a draft was trained: it states
-  // its target's multiplier and softcap, and no selector placement.
+  // runs whole before the selector, as such a draft was trained. A draft
+  // states its target's multiplier and softcap (z-lab's Muse Glimmer draft
+  // does) or takes them unstated, as Meta's Muse-Glimmer-1.5-30B-assistant
+  // does, DFlashDraft running its target's finish either way; a stated
+  // value must be its target's, and no selector placement is taken.
   if (target.logitScale != 1.0F) {
     const std::initializer_list<std::pair<const char *, float>> finish{
         {"output_multiplier", target.logitScale}, {"final_logit_softcapping", target.logitSoftcap}};
-    for (const auto &field : finish)
-      static_cast<void>(requireNumber(flash[@(field.first)], "draft config dflash_config " + std::string(field.first)));
     requireStatedFloats(flash, "checkpoint", "draft config dflash_config", finish);
     if (stated(flash, @"selector_softcap_mode"))
       throw std::invalid_argument("draft config dflash_config selector_softcap_mode is not taken by a draft whose "

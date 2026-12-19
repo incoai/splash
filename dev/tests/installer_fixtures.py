@@ -421,6 +421,30 @@ def glimmer_vision_fixture():
     }
 
 
+def glimmer_15_vision_fixture():
+    """The metadata of unsloth's BF16 projector of Muse Glimmer 1.5's tower
+    (Muse-Glimmer-1.5-30B-GGUF's mmproj-Muse-Glimmer-1.5-30B-BF16.gguf): the
+    same tower, its projector type versioned with the model and under
+    clip.vision's key, and the merge and image side it states (896 over the
+    14-pixel patches merged 2x2, the position grid the table states)."""
+    return {
+        "general.architecture": "clip",
+        "clip.vision.projector_type": "muse-glimmer-1.5",
+        "clip.has_vision_encoder": True,
+        "clip.vision.block_count": 50,
+        "clip.vision.embedding_length": 1536,
+        "clip.vision.attention.head_count": 16,
+        "clip.vision.feed_forward_length": 8960,
+        "clip.vision.projection_dim": 6656,
+        "clip.vision.patch_size": 14,
+        "clip.vision.attention.layer_norm_epsilon": 1e-5,
+        "clip.vision.image_size": 896,
+        "clip.vision.spatial_merge_size": 2,
+        "clip.vision.image_mean": [0.5] * 3,
+        "clip.vision.image_std": [0.5] * 3,
+    }
+
+
 def glimmer_projector_tensors():
     """The tensors of a muse-glimmer projector its configuration reads,
     (name, extents innermost first, GGML type): its two-frame patch

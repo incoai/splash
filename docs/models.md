@@ -105,6 +105,16 @@ config states, its end of text, the config's own list); and `rms_norm_eps`,
 (its RoPE base on each sliding layer, 0 on each full one), the activation,
 `attention_bias` and `tie_word_embeddings` where it states them, which an MLX
 checkpoint's config must ([Muse Glimmer's MLX checkpoints](#muse-glimmers-mlx-checkpoints)).
+Muse Glimmer 1.5 (`meta-models/Muse-Glimmer-1.5-30B`, and unsloth's GGUFs of
+it) is the same architecture at the runtime's native window, its config
+stating 1'048'576; Splash serves it as its own family, with Meta's official
+DFlash2 draft, `meta-models/Muse-Glimmer-1.5-30B-assistant`, which states no
+finish of its own and takes its target's ([Drafts](#drafts)), and with the
+sampled decoding its release states (temperature 1.0, top_p 0.95, top_k 64),
+where 1.0's stated greedy. Its template reads a request's effort as
+`reasoning_effort`, whose default is `xhigh`, and its output may address a
+commentary, user-visible like its answer, which the server reads as its
+content.
 An MLX target must declare `quantization` in `config.json` in formats it loads
 ([MLX targets](#mlx-targets)). Every start checks the configuration again.
 Remote Python code is not loaded.
