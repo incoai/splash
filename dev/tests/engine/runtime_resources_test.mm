@@ -559,7 +559,7 @@ void testPersistentCacheNamespace() {
   // persistent cache cold.
   // bf16 activations (--activations bf16) compute other pages and states
   // than auto's, whatever the KV format: each mode has a namespace of its
-  // own, and auto's is the one 1.7.3 named (above).
+  // own, and auto's is the one pinned below.
   for (const kv::Format format : {kv::Format::Int8, kv::Format::BFloat16}) {
     RuntimeCacheIdentity automatic = identity('a', "build", format), bf16 = automatic;
     bf16.activations = ops::Int8Activations::Off;
@@ -569,9 +569,13 @@ void testPersistentCacheNamespace() {
                 persistentCacheNamespace(bf16, model.stateLayout) == persistentCacheNamespace(otherBuild, model.stateLayout),
             "bf16 activations shared auto's cache namespace, or the build changed theirs");
   }
-  require(name == "88a6a28cadb13dc02b99998aa48baa72" &&
+  // The cache's format 3, whose keys went through the reference
+  // implementation's RoPE frequencies, renamed every family's caches once:
+  // the same build names the same one again, and never format 2's.
+  require(name == "0b4ff9eaa3b883eed2a98ac9a4fc5b93" && name != "88a6a28cadb13dc02b99998aa48baa72" &&
+              persistentCacheNamespace(identity('a', "build", kv::Format::Int8), model.stateLayout) == name &&
               persistentCacheNamespace(identity('a', "build", kv::Format::Int8), bfloatStates) == name,
-          "a dense layout's cache namespace is not the one its codes name");
+          "a dense layout's cache namespace is not the one its codes name under the reference's RoPE");
   // A QSA layout's pages hold token-major values and the index's pooled
   // keys, and its states the PLE history and the index's pending keys.
   RuntimeCacheIdentity tokenMajor = identity('a', "build", kv::Format::Int8), indexed = tokenMajor;
