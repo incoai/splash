@@ -2,6 +2,7 @@
 10,10 attention-prefill Flint ca495b8a1ac122ff
 10,10 attention-prefill Inkling-2-Mini 4d6989750038aec7
 10,10 attention-prefill Muse Glimmer 75dc533d84982523
+10,10 attention-prefill Muse Glimmer 1.5 75dc533d84982523
 10,10 attention-prefill Qwen3.5-122B-A10B afd8650d75b6daf5
 10,10 attention-prefill Qwen3.6-35B-A3B 2862b9f69accecbf
 10,10 attention-prefill Qwen3.8-27B 3f1b4558a33a7a59
@@ -11,6 +12,7 @@
 10,10 attention-verify Flint bee1d33d4ead2e19
 10,10 attention-verify Inkling-2-Mini f9735be4078527cf
 10,10 attention-verify Muse Glimmer 0f7ea14112472313
+10,10 attention-verify Muse Glimmer 1.5 0f7ea14112472313
 10,10 attention-verify Qwen3.5-122B-A10B c21cc0fbe167e64b
 10,10 attention-verify Qwen3.6-35B-A3B 8dd7c776ebe7605b
 10,10 attention-verify Qwen3.8-27B 67783780289e815f
@@ -20,6 +22,7 @@
 10,10 attention-verify-wide Flint 5393d267b36f1795
 10,10 attention-verify-wide Inkling-2-Mini b28392a99e626229
 10,10 attention-verify-wide Muse Glimmer a7f23007126fb37d
+10,10 attention-verify-wide Muse Glimmer 1.5 a7f23007126fb37d
 10,10 attention-verify-wide Qwen3.5-122B-A10B 064cef08099f3fd5
 10,10 attention-verify-wide Qwen3.6-35B-A3B 78e6767c5ba6fb5d
 10,10 attention-verify-wide Qwen3.8-27B 0d1138e68d45b595
@@ -29,6 +32,7 @@
 10,10 attention-workspace Flint 647741642204c52d
 10,10 attention-workspace Inkling-2-Mini 30da2f0b4bba8225
 10,10 attention-workspace Muse Glimmer 647741642204c52d
+10,10 attention-workspace Muse Glimmer 1.5 647741642204c52d
 10,10 attention-workspace Qwen3.5-122B-A10B 7abd50f3c1de6071
 10,10 attention-workspace Qwen3.6-35B-A3B 0a04a4ae1d819fbd
 10,10 attention-workspace Qwen3.8-27B 834354cd338a8401
@@ -408,6 +412,7 @@
 10,16 attention-prefill Flint ca495b8a1ac122ff
 10,16 attention-prefill Inkling-2-Mini 4d6989750038aec7
 10,16 attention-prefill Muse Glimmer 75dc533d84982523
+10,16 attention-prefill Muse Glimmer 1.5 75dc533d84982523
 10,16 attention-prefill Qwen3.5-122B-A10B afd8650d75b6daf5
 10,16 attention-prefill Qwen3.6-35B-A3B 2862b9f69accecbf
 10,16 attention-prefill Qwen3.8-27B 3f1b4558a33a7a59
@@ -417,6 +422,7 @@
 10,16 attention-verify Flint bee1d33d4ead2e19
 10,16 attention-verify Inkling-2-Mini 8f4b621a120b6ea4
 10,16 attention-verify Muse Glimmer 0f7ea14112472313
+10,16 attention-verify Muse Glimmer 1.5 0f7ea14112472313
 10,16 attention-verify Qwen3.5-122B-A10B c21cc0fbe167e64b
 10,16 attention-verify Qwen3.6-35B-A3B 8dd7c776ebe7605b
 10,16 attention-verify Qwen3.8-27B 67783780289e815f
@@ -426,6 +432,7 @@
 10,16 attention-verify-wide Flint 5393d267b36f1795
 10,16 attention-verify-wide Inkling-2-Mini 32a311e539384819
 10,16 attention-verify-wide Muse Glimmer a7f23007126fb37d
+10,16 attention-verify-wide Muse Glimmer 1.5 a7f23007126fb37d
 10,16 attention-verify-wide Qwen3.5-122B-A10B 064cef08099f3fd5
 10,16 attention-verify-wide Qwen3.6-35B-A3B 78e6767c5ba6fb5d
 10,16 attention-verify-wide Qwen3.8-27B 0d1138e68d45b595
@@ -435,6 +442,7 @@
 10,16 attention-workspace Flint 647741642204c52d
 10,16 attention-workspace Inkling-2-Mini 30da2f0b4bba8225
 10,16 attention-workspace Muse Glimmer 647741642204c52d
+10,16 attention-workspace Muse Glimmer 1.5 647741642204c52d
 10,16 attention-workspace Qwen3.5-122B-A10B 7abd50f3c1de6071
 10,16 attention-workspace Qwen3.6-35B-A3B 0a04a4ae1d819fbd
 10,16 attention-workspace Qwen3.8-27B 834354cd338a8401
@@ -814,6 +822,7 @@
 10,20 attention-prefill Flint ca495b8a1ac122ff
 10,20 attention-prefill Inkling-2-Mini 4d6989750038aec7
 10,20 attention-prefill Muse Glimmer 75dc533d84982523
+10,20 attention-prefill Muse Glimmer 1.5 75dc533d84982523
 10,20 attention-prefill Qwen3.5-122B-A10B afd8650d75b6daf5
 10,20 attention-prefill Qwen3.6-35B-A3B 2862b9f69accecbf
 10,20 attention-prefill Qwen3.8-27B 3f1b4558a33a7a59
@@ -823,6 +832,7 @@
 10,20 attention-verify Flint bee1d33d4ead2e19
 10,20 attention-verify Inkling-2-Mini 8faa19f5de886702
 10,20 attention-verify Muse Glimmer 0f7ea14112472313
+10,20 attention-verify Muse Glimmer 1.5 0f7ea14112472313
 10,20 attention-verify Qwen3.5-122B-A10B c21cc0fbe167e64b
 10,20 attention-verify Qwen3.6-35B-A3B 8dd7c776ebe7605b
 10,20 attention-verify Qwen3.8-27B 67783780289e815f
@@ -832,6 +842,7 @@
 10,20 attention-verify-wide Flint 5393d267b36f1795
 10,20 attention-verify-wide Inkling-2-Mini 1b489641513fed49
 10,20 attention-verify-wide Muse Glimmer a7f23007126fb37d
+10,20 attention-verify-wide Muse Glimmer 1.5 a7f23007126fb37d
 10,20 attention-verify-wide Qwen3.5-122B-A10B 064cef08099f3fd5
 10,20 attention-verify-wide Qwen3.6-35B-A3B 78e6767c5ba6fb5d
 10,20 attention-verify-wide Qwen3.8-27B 0d1138e68d45b595
@@ -841,6 +852,7 @@
 10,20 attention-workspace Flint 647741642204c52d
 10,20 attention-workspace Inkling-2-Mini 30da2f0b4bba8225
 10,20 attention-workspace Muse Glimmer 647741642204c52d
+10,20 attention-workspace Muse Glimmer 1.5 647741642204c52d
 10,20 attention-workspace Qwen3.5-122B-A10B 7abd50f3c1de6071
 10,20 attention-workspace Qwen3.6-35B-A3B 0a04a4ae1d819fbd
 10,20 attention-workspace Qwen3.8-27B 834354cd338a8401
@@ -1220,6 +1232,7 @@
 10,32 attention-prefill Flint ca495b8a1ac122ff
 10,32 attention-prefill Inkling-2-Mini 4d6989750038aec7
 10,32 attention-prefill Muse Glimmer 75dc533d84982523
+10,32 attention-prefill Muse Glimmer 1.5 75dc533d84982523
 10,32 attention-prefill Qwen3.5-122B-A10B afd8650d75b6daf5
 10,32 attention-prefill Qwen3.6-35B-A3B 2862b9f69accecbf
 10,32 attention-prefill Qwen3.8-27B 3f1b4558a33a7a59
@@ -1229,6 +1242,7 @@
 10,32 attention-verify Flint bee1d33d4ead2e19
 10,32 attention-verify Inkling-2-Mini de1aea666eaec95a
 10,32 attention-verify Muse Glimmer 0f7ea14112472313
+10,32 attention-verify Muse Glimmer 1.5 0f7ea14112472313
 10,32 attention-verify Qwen3.5-122B-A10B c21cc0fbe167e64b
 10,32 attention-verify Qwen3.6-35B-A3B 8dd7c776ebe7605b
 10,32 attention-verify Qwen3.8-27B 67783780289e815f
@@ -1238,6 +1252,7 @@
 10,32 attention-verify-wide Flint 5393d267b36f1795
 10,32 attention-verify-wide Inkling-2-Mini e131c71056d00183
 10,32 attention-verify-wide Muse Glimmer a7f23007126fb37d
+10,32 attention-verify-wide Muse Glimmer 1.5 a7f23007126fb37d
 10,32 attention-verify-wide Qwen3.5-122B-A10B 064cef08099f3fd5
 10,32 attention-verify-wide Qwen3.6-35B-A3B 78e6767c5ba6fb5d
 10,32 attention-verify-wide Qwen3.8-27B 0d1138e68d45b595
@@ -1247,6 +1262,7 @@
 10,32 attention-workspace Flint 647741642204c52d
 10,32 attention-workspace Inkling-2-Mini 30da2f0b4bba8225
 10,32 attention-workspace Muse Glimmer 647741642204c52d
+10,32 attention-workspace Muse Glimmer 1.5 647741642204c52d
 10,32 attention-workspace Qwen3.5-122B-A10B 7abd50f3c1de6071
 10,32 attention-workspace Qwen3.6-35B-A3B 0a04a4ae1d819fbd
 10,32 attention-workspace Qwen3.8-27B 834354cd338a8401
@@ -1626,6 +1642,7 @@
 10,40 attention-prefill Flint ca495b8a1ac122ff
 10,40 attention-prefill Inkling-2-Mini 4d6989750038aec7
 10,40 attention-prefill Muse Glimmer 75dc533d84982523
+10,40 attention-prefill Muse Glimmer 1.5 75dc533d84982523
 10,40 attention-prefill Qwen3.5-122B-A10B afd8650d75b6daf5
 10,40 attention-prefill Qwen3.6-35B-A3B 2862b9f69accecbf
 10,40 attention-prefill Qwen3.8-27B 3f1b4558a33a7a59
@@ -1635,6 +1652,7 @@
 10,40 attention-verify Flint bee1d33d4ead2e19
 10,40 attention-verify Inkling-2-Mini 7f19c75c22d804a2
 10,40 attention-verify Muse Glimmer 0f7ea14112472313
+10,40 attention-verify Muse Glimmer 1.5 0f7ea14112472313
 10,40 attention-verify Qwen3.5-122B-A10B c21cc0fbe167e64b
 10,40 attention-verify Qwen3.6-35B-A3B 8dd7c776ebe7605b
 10,40 attention-verify Qwen3.8-27B 67783780289e815f
@@ -1644,6 +1662,7 @@
 10,40 attention-verify-wide Flint 5393d267b36f1795
 10,40 attention-verify-wide Inkling-2-Mini d1339653d4581661
 10,40 attention-verify-wide Muse Glimmer a7f23007126fb37d
+10,40 attention-verify-wide Muse Glimmer 1.5 a7f23007126fb37d
 10,40 attention-verify-wide Qwen3.5-122B-A10B 064cef08099f3fd5
 10,40 attention-verify-wide Qwen3.6-35B-A3B 78e6767c5ba6fb5d
 10,40 attention-verify-wide Qwen3.8-27B 0d1138e68d45b595
@@ -1653,6 +1672,7 @@
 10,40 attention-workspace Flint 647741642204c52d
 10,40 attention-workspace Inkling-2-Mini 30da2f0b4bba8225
 10,40 attention-workspace Muse Glimmer 647741642204c52d
+10,40 attention-workspace Muse Glimmer 1.5 647741642204c52d
 10,40 attention-workspace Qwen3.5-122B-A10B 7abd50f3c1de6071
 10,40 attention-workspace Qwen3.6-35B-A3B 0a04a4ae1d819fbd
 10,40 attention-workspace Qwen3.8-27B 834354cd338a8401
@@ -2032,6 +2052,7 @@
 11,12 attention-prefill Flint ca495b8a1ac122ff
 11,12 attention-prefill Inkling-2-Mini 4d6989750038aec7
 11,12 attention-prefill Muse Glimmer 75dc533d84982523
+11,12 attention-prefill Muse Glimmer 1.5 75dc533d84982523
 11,12 attention-prefill Qwen3.5-122B-A10B afd8650d75b6daf5
 11,12 attention-prefill Qwen3.6-35B-A3B 2862b9f69accecbf
 11,12 attention-prefill Qwen3.8-27B 3f1b4558a33a7a59
@@ -2041,6 +2062,7 @@
 11,12 attention-verify Flint bee1d33d4ead2e19
 11,12 attention-verify Inkling-2-Mini 114c88b484e7709b
 11,12 attention-verify Muse Glimmer 0f7ea14112472313
+11,12 attention-verify Muse Glimmer 1.5 0f7ea14112472313
 11,12 attention-verify Qwen3.5-122B-A10B c21cc0fbe167e64b
 11,12 attention-verify Qwen3.6-35B-A3B 8dd7c776ebe7605b
 11,12 attention-verify Qwen3.8-27B 67783780289e815f
@@ -2050,6 +2072,7 @@
 11,12 attention-verify-wide Flint 5393d267b36f1795
 11,12 attention-verify-wide Inkling-2-Mini b28392a99e626229
 11,12 attention-verify-wide Muse Glimmer a7f23007126fb37d
+11,12 attention-verify-wide Muse Glimmer 1.5 a7f23007126fb37d
 11,12 attention-verify-wide Qwen3.5-122B-A10B 064cef08099f3fd5
 11,12 attention-verify-wide Qwen3.6-35B-A3B 78e6767c5ba6fb5d
 11,12 attention-verify-wide Qwen3.8-27B 0d1138e68d45b595
@@ -2059,6 +2082,7 @@
 11,12 attention-workspace Flint 647741642204c52d
 11,12 attention-workspace Inkling-2-Mini 30da2f0b4bba8225
 11,12 attention-workspace Muse Glimmer 647741642204c52d
+11,12 attention-workspace Muse Glimmer 1.5 647741642204c52d
 11,12 attention-workspace Qwen3.5-122B-A10B 7abd50f3c1de6071
 11,12 attention-workspace Qwen3.6-35B-A3B 0a04a4ae1d819fbd
 11,12 attention-workspace Qwen3.8-27B 834354cd338a8401
@@ -2438,6 +2462,7 @@
 11,20 attention-prefill Flint ca495b8a1ac122ff
 11,20 attention-prefill Inkling-2-Mini 4d6989750038aec7
 11,20 attention-prefill Muse Glimmer 75dc533d84982523
+11,20 attention-prefill Muse Glimmer 1.5 75dc533d84982523
 11,20 attention-prefill Qwen3.5-122B-A10B afd8650d75b6daf5
 11,20 attention-prefill Qwen3.6-35B-A3B 2862b9f69accecbf
 11,20 attention-prefill Qwen3.8-27B 3f1b4558a33a7a59
@@ -2447,6 +2472,7 @@
 11,20 attention-verify Flint bee1d33d4ead2e19
 11,20 attention-verify Inkling-2-Mini 8faa19f5de886702
 11,20 attention-verify Muse Glimmer 0f7ea14112472313
+11,20 attention-verify Muse Glimmer 1.5 0f7ea14112472313
 11,20 attention-verify Qwen3.5-122B-A10B c21cc0fbe167e64b
 11,20 attention-verify Qwen3.6-35B-A3B 8dd7c776ebe7605b
 11,20 attention-verify Qwen3.8-27B 67783780289e815f
@@ -2456,6 +2482,7 @@
 11,20 attention-verify-wide Flint 5393d267b36f1795
 11,20 attention-verify-wide Inkling-2-Mini 1b489641513fed49
 11,20 attention-verify-wide Muse Glimmer a7f23007126fb37d
+11,20 attention-verify-wide Muse Glimmer 1.5 a7f23007126fb37d
 11,20 attention-verify-wide Qwen3.5-122B-A10B 064cef08099f3fd5
 11,20 attention-verify-wide Qwen3.6-35B-A3B 78e6767c5ba6fb5d
 11,20 attention-verify-wide Qwen3.8-27B 0d1138e68d45b595
@@ -2465,6 +2492,7 @@
 11,20 attention-workspace Flint 647741642204c52d
 11,20 attention-workspace Inkling-2-Mini 30da2f0b4bba8225
 11,20 attention-workspace Muse Glimmer 647741642204c52d
+11,20 attention-workspace Muse Glimmer 1.5 647741642204c52d
 11,20 attention-workspace Qwen3.5-122B-A10B 7abd50f3c1de6071
 11,20 attention-workspace Qwen3.6-35B-A3B 0a04a4ae1d819fbd
 11,20 attention-workspace Qwen3.8-27B 834354cd338a8401
@@ -2844,6 +2872,7 @@
 9,0 attention-prefill Flint 700248d29d4cac6d
 9,0 attention-prefill Inkling-2-Mini 592ac018e44fdad3
 9,0 attention-prefill Muse Glimmer 1a22f6a7e0b0c181
+9,0 attention-prefill Muse Glimmer 1.5 1a22f6a7e0b0c181
 9,0 attention-prefill Qwen3.5-122B-A10B 5d8486ba103d23ef
 9,0 attention-prefill Qwen3.6-35B-A3B 25c2ecb63e0aa80b
 9,0 attention-prefill Qwen3.8-27B 400756a680143151
@@ -2853,6 +2882,7 @@
 9,0 attention-verify Flint bd3164e6f8c1af27
 9,0 attention-verify Inkling-2-Mini ce47a44653a1b171
 9,0 attention-verify Muse Glimmer 7e3418872b42749d
+9,0 attention-verify Muse Glimmer 1.5 7e3418872b42749d
 9,0 attention-verify Qwen3.5-122B-A10B 2d4f166faad7be85
 9,0 attention-verify Qwen3.6-35B-A3B 7939d3ddfc95ad4d
 9,0 attention-verify Qwen3.8-27B c839fed6b49ccee9
@@ -2862,6 +2892,7 @@
 9,0 attention-verify-wide Flint 0aff96cf3d66fba1
 9,0 attention-verify-wide Inkling-2-Mini f815075b209c6a5d
 9,0 attention-verify-wide Muse Glimmer 9375c5f899786875
+9,0 attention-verify-wide Muse Glimmer 1.5 9375c5f899786875
 9,0 attention-verify-wide Qwen3.5-122B-A10B 7c1de2371f40c3a1
 9,0 attention-verify-wide Qwen3.6-35B-A3B 087218b1a64bfe3d
 9,0 attention-verify-wide Qwen3.8-27B d9219ba5695f651f
@@ -2871,6 +2902,7 @@
 9,0 attention-workspace Flint 647741642204c52d
 9,0 attention-workspace Inkling-2-Mini 30da2f0b4bba8225
 9,0 attention-workspace Muse Glimmer 647741642204c52d
+9,0 attention-workspace Muse Glimmer 1.5 647741642204c52d
 9,0 attention-workspace Qwen3.5-122B-A10B 7abd50f3c1de6071
 9,0 attention-workspace Qwen3.6-35B-A3B 0a04a4ae1d819fbd
 9,0 attention-workspace Qwen3.8-27B 834354cd338a8401
@@ -3250,6 +3282,7 @@
 9,1 attention-prefill Flint 5fe76599c807ee1b
 9,1 attention-prefill Inkling-2-Mini e0580f0f44f47b1b
 9,1 attention-prefill Muse Glimmer 594264879cc20525
+9,1 attention-prefill Muse Glimmer 1.5 594264879cc20525
 9,1 attention-prefill Qwen3.5-122B-A10B 1d6f03df5764d255
 9,1 attention-prefill Qwen3.6-35B-A3B 0c2586812b136bb5
 9,1 attention-prefill Qwen3.8-27B 06736a31fd4b50e1
@@ -3259,6 +3292,7 @@
 9,1 attention-verify Flint bd3164e6f8c1af27
 9,1 attention-verify Inkling-2-Mini 798a38198571a3c1
 9,1 attention-verify Muse Glimmer 7e3418872b42749d
+9,1 attention-verify Muse Glimmer 1.5 7e3418872b42749d
 9,1 attention-verify Qwen3.5-122B-A10B 2d4f166faad7be85
 9,1 attention-verify Qwen3.6-35B-A3B 7939d3ddfc95ad4d
 9,1 attention-verify Qwen3.8-27B c839fed6b49ccee9
@@ -3268,6 +3302,7 @@
 9,1 attention-verify-wide Flint 0aff96cf3d66fba1
 9,1 attention-verify-wide Inkling-2-Mini eaa98d8ba3b94e2d
 9,1 attention-verify-wide Muse Glimmer 9375c5f899786875
+9,1 attention-verify-wide Muse Glimmer 1.5 9375c5f899786875
 9,1 attention-verify-wide Qwen3.5-122B-A10B 7c1de2371f40c3a1
 9,1 attention-verify-wide Qwen3.6-35B-A3B 087218b1a64bfe3d
 9,1 attention-verify-wide Qwen3.8-27B d9219ba5695f651f
@@ -3277,6 +3312,7 @@
 9,1 attention-workspace Flint 647741642204c52d
 9,1 attention-workspace Inkling-2-Mini 30da2f0b4bba8225
 9,1 attention-workspace Muse Glimmer 647741642204c52d
+9,1 attention-workspace Muse Glimmer 1.5 647741642204c52d
 9,1 attention-workspace Qwen3.5-122B-A10B 7abd50f3c1de6071
 9,1 attention-workspace Qwen3.6-35B-A3B 0a04a4ae1d819fbd
 9,1 attention-workspace Qwen3.8-27B 834354cd338a8401
@@ -3656,6 +3692,7 @@
 9,10 attention-prefill Flint 5fe76599c807ee1b
 9,10 attention-prefill Inkling-2-Mini e0580f0f44f47b1b
 9,10 attention-prefill Muse Glimmer 594264879cc20525
+9,10 attention-prefill Muse Glimmer 1.5 594264879cc20525
 9,10 attention-prefill Qwen3.5-122B-A10B 1d6f03df5764d255
 9,10 attention-prefill Qwen3.6-35B-A3B 0c2586812b136bb5
 9,10 attention-prefill Qwen3.8-27B 06736a31fd4b50e1
@@ -3665,6 +3702,7 @@
 9,10 attention-verify Flint bd3164e6f8c1af27
 9,10 attention-verify Inkling-2-Mini 08ac0a01d346206d
 9,10 attention-verify Muse Glimmer 7e3418872b42749d
+9,10 attention-verify Muse Glimmer 1.5 7e3418872b42749d
 9,10 attention-verify Qwen3.5-122B-A10B 2d4f166faad7be85
 9,10 attention-verify Qwen3.6-35B-A3B 7939d3ddfc95ad4d
 9,10 attention-verify Qwen3.8-27B c839fed6b49ccee9
@@ -3674,6 +3712,7 @@
 9,10 attention-verify-wide Flint 0aff96cf3d66fba1
 9,10 attention-verify-wide Inkling-2-Mini bccb247c0d7bbb95
 9,10 attention-verify-wide Muse Glimmer 9375c5f899786875
+9,10 attention-verify-wide Muse Glimmer 1.5 9375c5f899786875
 9,10 attention-verify-wide Qwen3.5-122B-A10B 7c1de2371f40c3a1
 9,10 attention-verify-wide Qwen3.6-35B-A3B 087218b1a64bfe3d
 9,10 attention-verify-wide Qwen3.8-27B d9219ba5695f651f
@@ -3683,6 +3722,7 @@
 9,10 attention-workspace Flint 647741642204c52d
 9,10 attention-workspace Inkling-2-Mini 30da2f0b4bba8225
 9,10 attention-workspace Muse Glimmer 647741642204c52d
+9,10 attention-workspace Muse Glimmer 1.5 647741642204c52d
 9,10 attention-workspace Qwen3.5-122B-A10B 7abd50f3c1de6071
 9,10 attention-workspace Qwen3.6-35B-A3B 0a04a4ae1d819fbd
 9,10 attention-workspace Qwen3.8-27B 834354cd338a8401
@@ -4062,6 +4102,7 @@
 9,11 attention-prefill Flint 700248d29d4cac6d
 9,11 attention-prefill Inkling-2-Mini 592ac018e44fdad3
 9,11 attention-prefill Muse Glimmer 1a22f6a7e0b0c181
+9,11 attention-prefill Muse Glimmer 1.5 1a22f6a7e0b0c181
 9,11 attention-prefill Qwen3.5-122B-A10B 5d8486ba103d23ef
 9,11 attention-prefill Qwen3.6-35B-A3B 25c2ecb63e0aa80b
 9,11 attention-prefill Qwen3.8-27B 400756a680143151
@@ -4071,6 +4112,7 @@
 9,11 attention-verify Flint bd3164e6f8c1af27
 9,11 attention-verify Inkling-2-Mini 381b50f187f138db
 9,11 attention-verify Muse Glimmer 7e3418872b42749d
+9,11 attention-verify Muse Glimmer 1.5 7e3418872b42749d
 9,11 attention-verify Qwen3.5-122B-A10B 2d4f166faad7be85
 9,11 attention-verify Qwen3.6-35B-A3B 7939d3ddfc95ad4d
 9,11 attention-verify Qwen3.8-27B c839fed6b49ccee9
@@ -4080,6 +4122,7 @@
 9,11 attention-verify-wide Flint 0aff96cf3d66fba1
 9,11 attention-verify-wide Inkling-2-Mini e303b8699f34e03b
 9,11 attention-verify-wide Muse Glimmer 9375c5f899786875
+9,11 attention-verify-wide Muse Glimmer 1.5 9375c5f899786875
 9,11 attention-verify-wide Qwen3.5-122B-A10B 7c1de2371f40c3a1
 9,11 attention-verify-wide Qwen3.6-35B-A3B 087218b1a64bfe3d
 9,11 attention-verify-wide Qwen3.8-27B d9219ba5695f651f
@@ -4089,6 +4132,7 @@
 9,11 attention-workspace Flint 647741642204c52d
 9,11 attention-workspace Inkling-2-Mini 30da2f0b4bba8225
 9,11 attention-workspace Muse Glimmer 647741642204c52d
+9,11 attention-workspace Muse Glimmer 1.5 647741642204c52d
 9,11 attention-workspace Qwen3.5-122B-A10B 7abd50f3c1de6071
 9,11 attention-workspace Qwen3.6-35B-A3B 0a04a4ae1d819fbd
 9,11 attention-workspace Qwen3.8-27B 834354cd338a8401
@@ -4468,6 +4512,7 @@
 9,14 attention-prefill Flint 700248d29d4cac6d
 9,14 attention-prefill Inkling-2-Mini 592ac018e44fdad3
 9,14 attention-prefill Muse Glimmer 1a22f6a7e0b0c181
+9,14 attention-prefill Muse Glimmer 1.5 1a22f6a7e0b0c181
 9,14 attention-prefill Qwen3.5-122B-A10B 5d8486ba103d23ef
 9,14 attention-prefill Qwen3.6-35B-A3B 25c2ecb63e0aa80b
 9,14 attention-prefill Qwen3.8-27B 400756a680143151
@@ -4477,6 +4522,7 @@
 9,14 attention-verify Flint bd3164e6f8c1af27
 9,14 attention-verify Inkling-2-Mini 37b13ef3bb13ea21
 9,14 attention-verify Muse Glimmer 7e3418872b42749d
+9,14 attention-verify Muse Glimmer 1.5 7e3418872b42749d
 9,14 attention-verify Qwen3.5-122B-A10B 2d4f166faad7be85
 9,14 attention-verify Qwen3.6-35B-A3B 7939d3ddfc95ad4d
 9,14 attention-verify Qwen3.8-27B c839fed6b49ccee9
@@ -4486,6 +4532,7 @@
 9,14 attention-verify-wide Flint 0aff96cf3d66fba1
 9,14 attention-verify-wide Inkling-2-Mini e8fc2c3c51e45815
 9,14 attention-verify-wide Muse Glimmer 9375c5f899786875
+9,14 attention-verify-wide Muse Glimmer 1.5 9375c5f899786875
 9,14 attention-verify-wide Qwen3.5-122B-A10B 7c1de2371f40c3a1
 9,14 attention-verify-wide Qwen3.6-35B-A3B 087218b1a64bfe3d
 9,14 attention-verify-wide Qwen3.8-27B d9219ba5695f651f
@@ -4495,6 +4542,7 @@
 9,14 attention-workspace Flint 647741642204c52d
 9,14 attention-workspace Inkling-2-Mini 30da2f0b4bba8225
 9,14 attention-workspace Muse Glimmer 647741642204c52d
+9,14 attention-workspace Muse Glimmer 1.5 647741642204c52d
 9,14 attention-workspace Qwen3.5-122B-A10B 7abd50f3c1de6071
 9,14 attention-workspace Qwen3.6-35B-A3B 0a04a4ae1d819fbd
 9,14 attention-workspace Qwen3.8-27B 834354cd338a8401
@@ -4874,6 +4922,7 @@
 9,16 attention-prefill Flint 700248d29d4cac6d
 9,16 attention-prefill Inkling-2-Mini 592ac018e44fdad3
 9,16 attention-prefill Muse Glimmer 1a22f6a7e0b0c181
+9,16 attention-prefill Muse Glimmer 1.5 1a22f6a7e0b0c181
 9,16 attention-prefill Qwen3.5-122B-A10B 5d8486ba103d23ef
 9,16 attention-prefill Qwen3.6-35B-A3B 25c2ecb63e0aa80b
 9,16 attention-prefill Qwen3.8-27B 400756a680143151
@@ -4883,6 +4932,7 @@
 9,16 attention-verify Flint bd3164e6f8c1af27
 9,16 attention-verify Inkling-2-Mini aad1a13f4197d1cb
 9,16 attention-verify Muse Glimmer 7e3418872b42749d
+9,16 attention-verify Muse Glimmer 1.5 7e3418872b42749d
 9,16 attention-verify Qwen3.5-122B-A10B 2d4f166faad7be85
 9,16 attention-verify Qwen3.6-35B-A3B 7939d3ddfc95ad4d
 9,16 attention-verify Qwen3.8-27B c839fed6b49ccee9
@@ -4892,6 +4942,7 @@
 9,16 attention-verify-wide Flint 0aff96cf3d66fba1
 9,16 attention-verify-wide Inkling-2-Mini b20a497d8904fe91
 9,16 attention-verify-wide Muse Glimmer 9375c5f899786875
+9,16 attention-verify-wide Muse Glimmer 1.5 9375c5f899786875
 9,16 attention-verify-wide Qwen3.5-122B-A10B 7c1de2371f40c3a1
 9,16 attention-verify-wide Qwen3.6-35B-A3B 087218b1a64bfe3d
 9,16 attention-verify-wide Qwen3.8-27B d9219ba5695f651f
@@ -4901,6 +4952,7 @@
 9,16 attention-workspace Flint 647741642204c52d
 9,16 attention-workspace Inkling-2-Mini 30da2f0b4bba8225
 9,16 attention-workspace Muse Glimmer 647741642204c52d
+9,16 attention-workspace Muse Glimmer 1.5 647741642204c52d
 9,16 attention-workspace Qwen3.5-122B-A10B 7abd50f3c1de6071
 9,16 attention-workspace Qwen3.6-35B-A3B 0a04a4ae1d819fbd
 9,16 attention-workspace Qwen3.8-27B 834354cd338a8401
@@ -5280,6 +5332,7 @@
 9,20 attention-prefill Flint 700248d29d4cac6d
 9,20 attention-prefill Inkling-2-Mini 592ac018e44fdad3
 9,20 attention-prefill Muse Glimmer 1a22f6a7e0b0c181
+9,20 attention-prefill Muse Glimmer 1.5 1a22f6a7e0b0c181
 9,20 attention-prefill Qwen3.5-122B-A10B 5d8486ba103d23ef
 9,20 attention-prefill Qwen3.6-35B-A3B 25c2ecb63e0aa80b
 9,20 attention-prefill Qwen3.8-27B 400756a680143151
@@ -5289,6 +5342,7 @@
 9,20 attention-verify Flint bd3164e6f8c1af27
 9,20 attention-verify Inkling-2-Mini e7f0387b13a4597d
 9,20 attention-verify Muse Glimmer 7e3418872b42749d
+9,20 attention-verify Muse Glimmer 1.5 7e3418872b42749d
 9,20 attention-verify Qwen3.5-122B-A10B 2d4f166faad7be85
 9,20 attention-verify Qwen3.6-35B-A3B 7939d3ddfc95ad4d
 9,20 attention-verify Qwen3.8-27B c839fed6b49ccee9
@@ -5298,6 +5352,7 @@
 9,20 attention-verify-wide Flint 0aff96cf3d66fba1
 9,20 attention-verify-wide Inkling-2-Mini 02d3ef11cfdd21bd
 9,20 attention-verify-wide Muse Glimmer 9375c5f899786875
+9,20 attention-verify-wide Muse Glimmer 1.5 9375c5f899786875
 9,20 attention-verify-wide Qwen3.5-122B-A10B 7c1de2371f40c3a1
 9,20 attention-verify-wide Qwen3.6-35B-A3B 087218b1a64bfe3d
 9,20 attention-verify-wide Qwen3.8-27B d9219ba5695f651f
@@ -5307,6 +5362,7 @@
 9,20 attention-workspace Flint 647741642204c52d
 9,20 attention-workspace Inkling-2-Mini 30da2f0b4bba8225
 9,20 attention-workspace Muse Glimmer 647741642204c52d
+9,20 attention-workspace Muse Glimmer 1.5 647741642204c52d
 9,20 attention-workspace Qwen3.5-122B-A10B 7abd50f3c1de6071
 9,20 attention-workspace Qwen3.6-35B-A3B 0a04a4ae1d819fbd
 9,20 attention-workspace Qwen3.8-27B 834354cd338a8401
@@ -5686,6 +5742,7 @@
 9,40 attention-prefill Flint 700248d29d4cac6d
 9,40 attention-prefill Inkling-2-Mini 592ac018e44fdad3
 9,40 attention-prefill Muse Glimmer 1a22f6a7e0b0c181
+9,40 attention-prefill Muse Glimmer 1.5 1a22f6a7e0b0c181
 9,40 attention-prefill Qwen3.5-122B-A10B 5d8486ba103d23ef
 9,40 attention-prefill Qwen3.6-35B-A3B 25c2ecb63e0aa80b
 9,40 attention-prefill Qwen3.8-27B 400756a680143151
@@ -5695,6 +5752,7 @@
 9,40 attention-verify Flint bd3164e6f8c1af27
 9,40 attention-verify Inkling-2-Mini 1dc9e6ae270f6415
 9,40 attention-verify Muse Glimmer 7e3418872b42749d
+9,40 attention-verify Muse Glimmer 1.5 7e3418872b42749d
 9,40 attention-verify Qwen3.5-122B-A10B 2d4f166faad7be85
 9,40 attention-verify Qwen3.6-35B-A3B 7939d3ddfc95ad4d
 9,40 attention-verify Qwen3.8-27B c839fed6b49ccee9
@@ -5704,6 +5762,7 @@
 9,40 attention-verify-wide Flint 0aff96cf3d66fba1
 9,40 attention-verify-wide Inkling-2-Mini 0961c2aaae79d5a5
 9,40 attention-verify-wide Muse Glimmer 9375c5f899786875
+9,40 attention-verify-wide Muse Glimmer 1.5 9375c5f899786875
 9,40 attention-verify-wide Qwen3.5-122B-A10B 7c1de2371f40c3a1
 9,40 attention-verify-wide Qwen3.6-35B-A3B 087218b1a64bfe3d
 9,40 attention-verify-wide Qwen3.8-27B d9219ba5695f651f
@@ -5713,6 +5772,7 @@
 9,40 attention-workspace Flint 647741642204c52d
 9,40 attention-workspace Inkling-2-Mini 30da2f0b4bba8225
 9,40 attention-workspace Muse Glimmer 647741642204c52d
+9,40 attention-workspace Muse Glimmer 1.5 647741642204c52d
 9,40 attention-workspace Qwen3.5-122B-A10B 7abd50f3c1de6071
 9,40 attention-workspace Qwen3.6-35B-A3B 0a04a4ae1d819fbd
 9,40 attention-workspace Qwen3.8-27B 834354cd338a8401
