@@ -366,15 +366,19 @@ def usage_dict(result, job):
 def timings_dict(result):
     """llama-server-compatible counts and request lifecycle timings.
 
-    Counts are final totals. Rates exclude cached prompt tokens and the first
-    emission respectively: those tokens precede the intervals being measured.
-    These are elapsed request intervals, not isolated GPU execution times.
+    prompt_n counts the prompt tokens processed and cache_n the ones reused
+    from the cache, so the two sum to the whole prompt usage reports: a
+    145,119-token prompt with 144,704 cached reports 415 and 144,704.
+    Consumers adding the two recover the prompt total, so prompt_n alone must
+    not carry it. Rates exclude cached prompt tokens and the first emission
+    respectively: those tokens precede the intervals being measured. These are
+    elapsed request intervals, not isolated GPU execution times.
     """
     latency = result.metrics["request_latency"]
     prompt_ms = latency.get("start_to_first_token_ms", 0.0)
     prompt_rate = result.prefill_tokens * 1000.0 / prompt_ms if prompt_ms else 0.0
     timings = {
-        "prompt_n": result.prompt_tokens,
+        "prompt_n": result.prefill_tokens,
         "prompt_ms": prompt_ms,
         "prompt_per_second": prompt_rate if math.isfinite(prompt_rate) else 0.0,
         "predicted_n": result.completion_tokens,
