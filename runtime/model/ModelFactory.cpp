@@ -3,6 +3,7 @@
 #include "model/ExpertStore.hpp"
 #include "model/GgufTarget.hpp"
 #include "model/LoraAdapter.hpp"
+#include "model/Qwen3_8Loop.hpp"
 #include "model/QwenState.hpp"
 #include "model/QwenTargetLoader.hpp"
 #include "model/SafetensorsTarget.hpp"
@@ -47,11 +48,6 @@ VisionTowerWeights loadVisionWeights(metal::MetalBackend &backend, WeightImages 
 
 namespace {
 
-TargetWeights readTarget(metal::MetalBackend &backend, const Qwen3_8Layout &layout,
-                         const QwenTargetFiles &files) {
-  return loadQwen3_8Weights(backend, layout, files);
-}
-
 TargetWeights readTarget(metal::MetalBackend &backend, const Qwen3_6MoeLayout &layout,
                          const QwenTargetFiles &files) {
   return loadQwen3_6MoeWeights(backend, layout, files);
@@ -71,6 +67,13 @@ template <class Layout>
 TargetWeights readTarget(metal::MetalBackend &backend, WeightImages &, const ModelDescriptor &, const Layout &layout,
                          const QwenTargetFiles &files) {
   return readTarget(backend, layout, files);
+}
+// The dense family's, with its LoopRes adapter when its descriptor names one.
+TargetWeights readTarget(metal::MetalBackend &backend, WeightImages &images, const ModelDescriptor &descriptor,
+                         const Qwen3_8Layout &layout, const QwenTargetFiles &files) {
+  std::optional<Qwen3_8LoopFiles> adapter;
+  if (descriptor.loopResAdapter) adapter.emplace(backend, images, *descriptor.loopResAdapter, layout);
+  return loadQwen3_8Weights(backend, layout, files, adapter ? &*adapter : nullptr);
 }
 TargetWeights readTarget(metal::MetalBackend &backend, WeightImages &images, const ModelDescriptor &descriptor,
                          const Qwen4ExpLayout &layout, const QwenTargetFiles &files) {

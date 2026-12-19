@@ -947,21 +947,27 @@ def loop_adapter_folder(adapter, *, cached=False):
         if cached:
             for commit in _cached_commits(adapter.repo, None, None):
                 path = snapshot(adapter.repo, commit) / adapter.folder
-                if all(
-                    (path / name).is_file() for name in serve_options.LOOP_ADAPTER_FILES
+                if any(
+                    all((path / name).is_file() for name in files)
+                    for files in serve_options.LOOP_ADAPTER_FILE_SETS
                 ):
                     return path
-        names = [
-            f"{adapter.folder}/{name}" for name in serve_options.LOOP_ADAPTER_FILES
-        ]
         repository = Repository.resolve(adapter.repo)
-        if repository.unreachable_reason and not repository.files.issuperset(names):
+        # Whichever kind the folder holds, its files fetched together: a Qwen4
+        # loop adapter's, or a LoopRes adapter's.
+        for files in serve_options.LOOP_ADAPTER_FILE_SETS:
+            names = [f"{adapter.folder}/{name}" for name in files]
+            if repository.files.issuperset(names):
+                return repository.download(names)[names[0]].parent
+        if repository.unreachable_reason:
             raise models.ModelError(
                 f"cannot fetch {adapter}: could not reach the Hub "
                 f"({repository.unreachable_reason}), and the Hub cache lacks it",
                 kind=repository.unreachable_kind,
             )
-        return repository.download(names)[names[0]].parent
+        raise models.ModelError(
+            f"cannot fetch {adapter}: its folder holds no loop adapter"
+        )
 
 
 def _paths(directory):

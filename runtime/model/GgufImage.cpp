@@ -733,7 +733,19 @@ void hyperImage(Builder &b, const QwenTargetDimensions &g, const std::string &st
 struct HybridGguf final {
   static constexpr std::array<std::string_view, 2> architectures{"qwen35", "qwen35moe"};
   template <class Expect, class ExpectFloat, class ExpectArray>
-  static void metadata(const Expect &, const ExpectFloat &, const ExpectArray &, const QwenTargetDimensions &) {}
+  static void metadata(const Expect &expect, const ExpectFloat &, const ExpectArray &, const QwenTargetDimensions &g) {
+    if (!g.loopRes.enabled()) return;
+    const LoopResConfig &lr = g.loopRes;
+    expect("loopres.num_loops", lr.numLoops);
+    expect("loopres.max_loops", lr.maxLoops);
+    expect("loopres.loop_start", lr.loopStart);
+    expect("loopres.loop_end", lr.loopEnd);
+    expect("loopres.window", lr.window);
+    expect("loopres.include_prelude", lr.includePrelude ? 1 : 0);
+    expect("loopres.query_rank", lr.queryRank);
+    expect("loopres.exit_attn", lr.exitAttn ? 1 : 0);
+    expect("loopres.num_heads", lr.numHeads);
+  }
   static void layer(Builder &b, const QwenTargetDimensions &g, uint32_t index) {
     const std::string p = prefix(index);
     b.floatNorm(p + "attn_norm.weight", g.hiddenSize);
@@ -742,8 +754,27 @@ struct HybridGguf final {
     ffnImage(b, g, p, index);
   }
   static void head(Builder &b, const QwenTargetDimensions &g) { b.floatNorm("output_norm.weight", g.hiddenSize); }
-  static void tables(const GgufFile &, const QwenTargetDimensions &, PlanOptions, Problems &,
-                     std::vector<Image> &) {}
+  // A LoopRes target's routing tensors, F32, in an image of its own after
+  // the embedding's: loopres.bin (QwenTargetLoader's table()).
+  static void tables(const GgufFile &file, const QwenTargetDimensions &g, PlanOptions options, Problems &problems,
+                     std::vector<Image> &images) {
+    if (!g.loopRes.enabled()) return;
+    Builder b(file, g, problems, "loopres.bin", g.weightLayerCount() + 2, 3, options);
+    const LoopResConfig &lr = g.loopRes;
+    const uint64_t hidden = g.hiddenSize;
+    const uint64_t superblocks = lr.superblocks();
+    const uint64_t sites = lr.numSites();
+    const uint64_t keyIds = lr.numKeyIds();
+    const uint64_t relSlots = 1 + uint64_t{lr.maxLoops} * superblocks;
+    b.floatNorm("loopres.norm_key.weight", hidden);
+    b.floatNorm("loopres.norm_query.weight", hidden);
+    b.floatValues("loopres.k_loop.weight", keyIds * hidden);
+    b.floatValues("loopres.rel_bias.weight", sites * lr.numHeads * relSlots);
+    b.floatValues("loopres.w_pseudo.weight", sites * lr.passSlots() * hidden);
+    b.floatValues("loopres.a_q.weight", lr.queryRank * sites * hidden);
+    b.floatValues("loopres.b_q.weight", hidden * sites * lr.queryRank);
+    images.push_back(b.finish());
+  }
 };
 
 // The Qwen4 architecture's GGUFs (qwen4exp): hyper-connection mixes in place of
@@ -914,7 +945,7 @@ std::vector<Image> targetImages(const GgufFile &file, const QwenTargetDimensions
 template <class Family>
 std::vector<Image> familyImages(const GgufFile &file, const QwenTargetDimensions &g, PlanOptions options) {
   return targetImages(
-      file, g, g.layers, options, [&](Builder &b, uint32_t index) { Family::layer(b, g, index); },
+      file, g, g.weightLayerCount(), options, [&](Builder &b, uint32_t index) { Family::layer(b, g, index); },
       [&](Builder &b) { Family::head(b, g); },
       [&](Problems &problems, std::vector<Image> &images) { Family::tables(file, g, options, problems, images); });
 }
@@ -1264,7 +1295,8 @@ void requireMetadata(const GgufFile &file, std::string_view architecture, const 
   const auto expect = [&](const char *key, uint64_t value) { check.expect(key, value); };
   const auto expectFloat = [&](const char *key, double value) { check.expectFloat(key, value); };
   const auto expectArray = [&](const char *key, const auto &matches) { check.expectArray(key, matches); };
-  expect("block_count", geometry.layers + metadata.unsignedValue(arch + ".nextn_predict_layers").value_or(0));
+  expect("block_count", geometry.weightLayerCount() +
+                            metadata.unsignedValue(arch + ".nextn_predict_layers").value_or(0));
   expect("embedding_length", geometry.hiddenSize);
   expect("attention.head_count", geometry.attentionWidth / geometry.attentionHeadDimension);
   expect("attention.head_count_kv", geometry.attentionKvHeads);
@@ -1279,6 +1311,12 @@ void requireMetadata(const GgufFile &file, std::string_view architecture, const 
   expectFloat("attention.layer_norm_rms_epsilon", SPLASH_RMS_EPSILON);
   if (const auto scaling = metadata.stringValue(arch + ".rope.scaling.type"); scaling && *scaling != "none")
     check.mismatch("rope.scaling.type " + *scaling + " (expected none)");
+  if (geometry.loopRes.enabled()) {
+    const auto granularity = metadata.stringValue(arch + ".loopres.granularity");
+    if (!granularity || *granularity != "superblock")
+      check.mismatch("loopres.granularity " + (granularity ? *granularity : std::string("missing")) +
+                     " (expected superblock)");
+  }
   if (geometry.gdnLayerCount()) {
     expect("full_attention_interval", geometry.fullAttentionPeriod);
     expect("ssm.conv_kernel", kGdnConvolutionTaps);

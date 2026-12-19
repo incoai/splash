@@ -102,12 +102,12 @@ std::filesystem::path requireModelRoot(std::string_view argument) {
 }
 
 // The model `root` holds (model::inspectModelRoot), with its loop adapter
-// (model::withLoopAdapter), whose refusal is the root's.
+// (model::withLoopAdapterFolder), whose refusal is the root's.
 model::ModelDescriptor inspectModel(const std::filesystem::path &root,
                                     const std::optional<std::filesystem::path> &loopAdapter) {
   try {
     model::ModelDescriptor model = model::inspectModelRoot(root);
-    return loopAdapter ? model::withLoopAdapter(std::move(model), *loopAdapter) : model;
+    return loopAdapter ? model::withLoopAdapterFolder(std::move(model), *loopAdapter) : model;
   } catch (const std::exception &error) {
     throw ModelRootError(error.what());
   }

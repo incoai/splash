@@ -286,6 +286,7 @@ ENGINE_CPP_SOURCES := \
 	runtime/ops/KvSlotFormat.cpp \
 	runtime/ops/RoPE.cpp \
 	runtime/ops/RowCopy.cpp \
+	runtime/ops/LoopRes.cpp \
 	runtime/ops/Sampling.cpp \
 	runtime/ops/StateCodec.cpp \
 	runtime/ops/Vision.cpp \
@@ -336,6 +337,7 @@ ENGINE_CPP_SOURCES := \
 	runtime/model/LookupProposals.cpp \
 	runtime/model/Qwen3_6Moe.cpp \
 	runtime/model/Qwen3_8.cpp \
+	runtime/model/Qwen3_8Loop.cpp \
 	runtime/model/Qwen4Exp.cpp \
 	runtime/model/Qwen4Loop.cpp \
 	runtime/model/Qwen4Steps.cpp \

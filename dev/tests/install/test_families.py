@@ -20,7 +20,6 @@ UNUSABLE = {
         "--ple-memory",
         "--ple-file-cache",
         "--sparse-kv-memory",
-        "--loop-adapter",
     },
     "Qwen3.6-35B-A3B": {
         "--ple-memory",

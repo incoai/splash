@@ -100,6 +100,10 @@ struct ModelDescriptor final {
   // The folder of a looped Qwen4's adapter (withLoopAdapter), whose loop its
   // target's layout runs.
   std::optional<std::filesystem::path> loopAdapter;
+  // The folder of a LoopRes adapter (withLoopResAdapter), whose routing
+  // weights a looped Qwen3.8-27B target runs where its checkpoint is not a
+  // GGUF holding them.
+  std::optional<std::filesystem::path> loopResAdapter;
   // The target's LoRA adapter, if its root holds one.
   std::optional<LoraAdapterLayout> lora;
 
@@ -158,6 +162,18 @@ inspectModelRoot(const std::filesystem::path &root);
 // too. std::invalid_argument for a target other than a Qwen4 one, or a
 // manifest whose loop or steps Splash does not run.
 [[nodiscard]] ModelDescriptor withLoopAdapter(ModelDescriptor model, const std::filesystem::path &adapter);
+// `model` with the LoopRes adapter in `adapter` (model/Qwen3_8Loop.hpp): its
+// manifest's loop over the target's layers (LoopResConfig), the KV and state
+// of every layer application, the draft reading the last pass's rows of each
+// layer it reads, and a source identity of the adapter's files too.
+// std::invalid_argument for a target other than a plain Qwen3.8-27B one, or a
+// manifest whose loop or router Splash does not run.
+[[nodiscard]] ModelDescriptor withLoopResAdapter(ModelDescriptor model, const std::filesystem::path &adapter);
+// `model` with the loop adapter in `adapter`, whichever kind its folder holds:
+// a Qwen4 loop's (withLoopAdapter) where it holds that loop's manifest, else a
+// LoopRes one (withLoopResAdapter), whose read refuses a folder holding
+// neither.
+[[nodiscard]] ModelDescriptor withLoopAdapterFolder(ModelDescriptor model, const std::filesystem::path &adapter);
 
 // What a family's layout gives the options a start takes, which the
 // installer reports to the app (the engine's families command): whether its

@@ -27,7 +27,7 @@ from urllib.parse import unquote
 from install import assembly, hub
 from install.models import ModelError
 
-from . import dialects, json_codec, serve_options, serve_record, unix_socket
+from . import dialects, json_codec, loopres, serve_options, serve_record, unix_socket
 from . import runtime as engine_runtime
 from .backend import (
     NativeBackend,
@@ -1326,14 +1326,19 @@ def parse_args(argv=None):
 
 def _loop_passes(folder):
     """How many times a token runs the middle layers, as the manifest in the
-    loop adapter's folder names it; None where it names no count, which the
-    engine refuses, saying why."""
-    try:
-        manifest = folder / serve_options.LOOP_ADAPTER_FILES[0]
-        passes = json.loads(manifest.read_bytes())["num_passes"]
-    except (OSError, ValueError, TypeError, KeyError):
-        return None
-    return passes if type(passes) is int else None
+    loop adapter's folder names it: a Qwen4 loop adapter's num_passes, a
+    LoopRes adapter's num_loops (checked at length by server/loopres.py);
+    None where it names no count, which the engine refuses, saying why."""
+    for manifest, key in (
+        (serve_options.LOOP_ADAPTER_FILES[0], "num_passes"),
+        (serve_options.LOOPRES_ADAPTER_FILES[0], "num_loops"),
+    ):
+        try:
+            passes = json.loads((folder / manifest).read_bytes())[key]
+        except (OSError, ValueError, TypeError, KeyError):
+            continue
+        return passes if type(passes) is int else None
+    return None
 
 
 def _sampling_defaults(family, args):
@@ -1541,7 +1546,13 @@ def main():
         if args.loop_adapter is not None:
             named = args.loop_adapter
             args.loop_adapter = hub.loop_adapter_folder(named)
-            passes = _loop_passes(args.loop_adapter)
+            if (args.loop_adapter / serve_options.LOOPRES_ADAPTER_FILES[0]).is_file():
+                # A LoopRes adapter is checked here, before the engine starts,
+                # so one this release cannot serve fails naming the file and
+                # the key (server/loopres.py).
+                passes = loopres.validate(args.loop_adapter)
+            else:
+                passes = _loop_passes(args.loop_adapter)
             print_status(
                 f"Loop adapter · {named}" + (f", {passes} passes" if passes else "")
             )

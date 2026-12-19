@@ -303,6 +303,7 @@ QwenTargetPrefillBuffers targetBuffers(const TargetArena &target, uint32_t chunk
   buffers.attentionOutput = t(TargetTensor::AttentionOutput);
   buffers.ropeCos = t(TargetTensor::RopeCos);
   buffers.ropeSin = t(TargetTensor::RopeSin);
+  buffers.loopResBank = t(TargetTensor::LoopResBank);
   buffers.moe = target.moeScratch(chunk);
   return buffers;
 }

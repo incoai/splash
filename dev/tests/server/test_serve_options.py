@@ -24,6 +24,9 @@ PARSERS = ((api.parse_args, SERVER_ARGS), (launcher.parse_args, LAUNCHER_ARGS))
 # Looped-Qwen4-35B-A3B's adapter manifest (mlx/default_t3), as released.
 LOOP_ADAPTER = Path(__file__).resolve().parents[1] / "fixtures" / "loop-adapter"
 
+# Sabi-Noema-1.5's LoopRes adapter manifest, as released.
+LOOPRES_ADAPTER = Path(__file__).resolve().parents[1] / "fixtures" / "loopres-adapter"
+
 
 def values(flag, accepted, refused, repeatable=False):
     """Arguments that give `flag` each accepted value, with the value both
@@ -125,6 +128,7 @@ OPTIONS = {
         "--loop-adapter",
         {
             str(LOOP_ADAPTER): LOOP_ADAPTER,
+            str(LOOPRES_ADAPTER): LOOPRES_ADAPTER,
             "owner/looped:mlx/default_t2": serve_options.HubLoopAdapter(
                 "owner/looped", "mlx/default_t2"
             ),

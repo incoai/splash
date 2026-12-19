@@ -1,6 +1,7 @@
 #include "ModelDescriptor.hpp"
 #include "GgufImage.hpp"
 #include "GgufTarget.hpp"
+#include "Qwen3_8Loop.hpp"
 #include "SafetensorsImage.hpp"
 #include "SafetensorsTarget.hpp"
 #include "VisionLoader.hpp"
@@ -312,7 +313,7 @@ std::optional<SizeDifference> sizeDifference(NSDictionary *text, const QwenHybri
                                              TargetSource source) {
   return sizeDifference(text, target.family, source,
                         {{"hidden_size", target.hiddenSize},
-                         {"num_hidden_layers", target.layers},
+                         {"num_hidden_layers", target.weightLayerCount()},
                          {"vocab_size", target.vocabularySize},
                          {"max_position_embeddings", target.nativeContextTokens},
                          {"num_attention_heads", target.attentionQueryHeads},
@@ -351,8 +352,15 @@ void validateTextConfig(NSDictionary *text, const QwenHybridLayout &target, Targ
                   {"linear_key_head_dim", target.gdnHeadDimension},
                   {"linear_value_head_dim", target.gdnHeadDimension},
                   {"linear_conv_kernel_dim", kGdnConvolutionTaps},
-                  {"full_attention_interval", target.fullAttentionPeriod},
                   {"rms_norm_eps", SPLASH_RMS_EPSILON}});
+  // The attention period a config states as an interval, where it states
+  // one: a config that names each of its layers' types (layer_types, which
+  // requireLayerTypes checks below) need not also name it — Sabi-Noema-1.5's
+  // keeps no full_attention_interval — and a config that names neither
+  // states no attention pattern at all.
+  if (text[@"full_attention_interval"] || text[@"layer_types"] == nil)
+    requireNumbers(text, name, "text config",
+                   {{"full_attention_interval", target.fullAttentionPeriod}});
   if (target.ffnKind == QwenFfnKind::SparseMoe)
     requireNumbers(text, name, "text config",
                    {{"num_experts", target.experts},
@@ -1105,7 +1113,7 @@ DFlashDraftLayout readDraftLayout(NSDictionary *draft, const QwenTargetDimension
   // layers (a draft numbered by another count, such as Inkling 2's weight
   // layers beside its 48 applications, would read other rows).
   if (stated(draft, @"num_target_layers"))
-    requireNumbers(draft, "checkpoint", "draft config", {{"num_target_layers", target.layers}});
+    requireNumbers(draft, "checkpoint", "draft config", {{"num_target_layers", target.weightLayerCount()}});
   requireEqual(requireString(draft, @"hidden_act", "draft config hidden_act"),
                "silu", "checkpoint", "draft config hidden_act");
   NSDictionary *rope =
@@ -1123,7 +1131,7 @@ DFlashDraftLayout readDraftLayout(NSDictionary *draft, const QwenTargetDimension
   NSDictionary *flash =
       requireObject(draft, @"dflash_config", "draft config dflash_config");
   if (stated(flash, @"num_target_layers"))
-    requireNumbers(flash, "checkpoint", "draft config dflash_config", {{"num_target_layers", target.layers}});
+    requireNumbers(flash, "checkpoint", "draft config dflash_config", {{"num_target_layers", target.weightLayerCount()}});
   requireStatedBooleans(flash, "draft config dflash_config", {{"attention_sink_bias", false}});
   // Its attention as the kernels run it, where a config names it: grouped
   // query heads (attention_mode gqa), scores scaled by the head width alone
@@ -1193,8 +1201,12 @@ DFlashDraftLayout readDraftLayout(NSDictionary *draft, const QwenTargetDimension
   NSArray *ids = requireArray(flash, @"target_layer_ids", "draft config target_layer_ids");
   std::vector<uint32_t> targetLayers;
   for (id value : ids) {
-    targetLayers.push_back(
-        requireWhole(value, "draft config target_layer_ids " + std::to_string(targetLayers.size())));
+    uint32_t layer = requireWhole(value, "draft config target_layer_ids " + std::to_string(targetLayers.size()));
+    // A LoopRes target's draft names physical weight layers; it reads the
+    // rows of their last application.
+    if (target.loopRes.enabled() && layer < target.weightLayerCount())
+      layer = target.applicationOfWeightLayer(layer);
+    targetLayers.push_back(layer);
     if (targetLayers.back() >= target.draftReadableLayers())
       throw std::invalid_argument(target.draftReadsNextMix
                                       ? "draft config target_layer_ids names the target's last layer or past it, "
@@ -1290,8 +1302,11 @@ void validateVisionConfig(NSDictionary *vision, const ops::VisionLayout &layout,
                   {"num_position_embeddings", layout.positionGridSide * layout.positionGridSide}});
   requireEqual(requireString(vision, @"hidden_act", "vision config hidden_act"), "gelu_pytorch_tanh",
                sourceName(source), "vision config hidden_act");
-  if (requireArray(vision, @"deepstack_visual_indexes", "vision config deepstack_visual_indexes").count)
-    throw std::invalid_argument("vision deepstack layers are unsupported");
+  // A vision config that keeps no deepstack layers need not name them at all,
+  // as Sabi-Noema-1.5's does not; one that names any is refused.
+  if (vision[@"deepstack_visual_indexes"])
+    if (requireArray(vision, @"deepstack_visual_indexes", "vision config deepstack_visual_indexes").count)
+      throw std::invalid_argument("vision deepstack layers are unsupported");
 }
 
 // The descriptor, named name, of an upstream model of the family its text
@@ -1346,6 +1361,26 @@ ModelDescriptor describeSourceModel(std::string name, std::string_view targetFor
     else if (!nearest || difference->matched > nearest->matched) nearest = std::move(difference);
   });
   if (!target) throw unsupportedModel(nearest ? nearest->difference : "text model type " + type);
+  // A LoopRes core (Sabi-Noema-1.5), which the installer's GGUF config states
+  // under loopres, runs its physical layers over the applications the loop
+  // adds.
+  if (auto *qwen = std::get_if<Qwen3_8Layout>(&*target)) {
+    if (NSDictionary *lr = text[@"loopres"]; [lr isKindOfClass:[NSDictionary class]]) {
+      LoopResConfig config;
+      config.numLoops = requireWhole(lr[@"num_loops"], "text config loopres num_loops");
+      config.maxLoops = requireWhole(lr[@"max_loops"], "text config loopres max_loops");
+      config.loopStart = requireWhole(lr[@"loop_start"], "text config loopres loop_start");
+      config.loopEnd = requireWhole(lr[@"loop_end"], "text config loopres loop_end");
+      config.window = requireWhole(lr[@"window"], "text config loopres window");
+      config.queryRank = requireWhole(lr[@"query_rank"], "text config loopres query_rank");
+      config.numHeads = requireWhole(lr[@"num_heads"], "text config loopres num_heads");
+      config.includePrelude = requireBoolean(lr, @"include_prelude", "text config loopres include_prelude");
+      config.exitAttn = requireBoolean(lr, @"exit_attn", "text config loopres exit_attn");
+      if (requireString(lr, @"granularity", "text config loopres granularity") != "superblock")
+        throw std::invalid_argument("text config loopres granularity must be superblock");
+      *qwen = Qwen3_8Layout(config);
+    }
+  }
   VisionSource visionSource;
   if (visionFormat == "none") visionSource = VisionSource::None;
   else if (visionFormat == "safetensors") visionSource = VisionSource::Safetensors;
@@ -1420,6 +1455,10 @@ bool ModelDescriptor::valid() const noexcept {
   // A loop adapter's folder exactly with a looped target (withLoopAdapter).
   const auto *qwen4 = std::get_if<Qwen4ExpLayout>(&target);
   if (loopAdapter.has_value() != (qwen4 && qwen4->looped())) return false;
+  // A LoopRes adapter's folder only with a looped dense target (a GGUF's own
+  // loop has none).
+  const auto *dense = std::get_if<Qwen3_8Layout>(&target);
+  if (loopResAdapter && !(dense && dense->loopRes.enabled())) return false;
   if (name.empty() || targetSource == TargetSource{} || visionSource == VisionSource{} ||
       !capabilities.vocabularySize ||
       !capabilities.maximumContextTokens ||
@@ -1522,6 +1561,81 @@ ModelDescriptor withLoopAdapter(ModelDescriptor model, const std::filesystem::pa
     if (!model.valid()) throw std::invalid_argument("the looped model is invalid");
     return model;
   }
+}
+
+ModelDescriptor withLoopResAdapter(ModelDescriptor model, const std::filesystem::path &adapter) {
+  @autoreleasepool {
+    const auto *target = std::get_if<Qwen3_8Layout>(&model.target);
+    if (!target || target->loopRes.enabled())
+      throw std::invalid_argument("a LoopRes adapter runs on a Qwen3.8-27B target without a loop of its own");
+    std::string manifestDigest;
+    NSDictionary *manifest = readObject(adapter / kLoopResManifest, "loopres adapter manifest", &manifestDigest);
+    const std::string weightsDigest = fileDigest(adapter / kLoopResWeights, "loopres adapter weights");
+    // The loop the router serves, as the manifest names it: its span and
+    // passes in superblocks of the family's attention period, and the
+    // router's shape. The prelude's output in the bank, the exit route before
+    // the coda and no LoRA are the values this release runs; the exit routes
+    // at the last pass alone only when the loop runs twice, so this release
+    // serves two passes.
+    const std::string_view where = "loopres adapter";
+    requireEqual(requireString(manifest, @"mixer_type", "loopres adapter mixer_type"), "loopres", "adapter",
+                 "loopres adapter mixer_type");
+    LoopResConfig config;
+    config.loopStart = requireWhole(manifest[@"loop_start"], "loopres adapter loop_start");
+    config.loopEnd = requireWhole(manifest[@"loop_end"], "loopres adapter loop_end");
+    config.numLoops = requireWhole(manifest[@"num_loops"], "loopres adapter num_loops");
+    if (config.numLoops != 2)
+      throw std::invalid_argument("the loopres adapter's num_loops must be 2: the exit router runs at the last pass alone");
+    config.maxLoops = requireWhole(stated(manifest, @"max_loops") ?: @(2 * config.numLoops - 1),
+                                   "loopres adapter max_loops");
+    if (config.maxLoops < config.numLoops)
+      throw std::invalid_argument("the loopres adapter's max_loops is under its num_loops");
+    const uint32_t period = target->fullAttentionPeriod;
+    if (!config.loopStart || config.loopEnd <= config.loopStart || config.loopEnd > Qwen3_8Layout::kPhysicalLayers ||
+        !period || config.loopStart % period || (config.loopEnd - config.loopStart) % period)
+      throw std::invalid_argument("the loopres adapter's loop does not fit " + std::string(target->family) +
+                                  ": whole periods of its attention layers after a prelude");
+    requireNumbers(manifest, "adapter", where,
+                   {{"lora_rank", 0}, {"gate_lora_rank", 0}, {"coda_lora_rank", 0}});
+    config.queryRank = requireWhole(manifest[@"loopres_query_rank"], "loopres adapter loopres_query_rank");
+    if (!config.queryRank || config.queryRank > 128)
+      throw std::invalid_argument("the loopres adapter's loopres_query_rank must be 1 to 128, not " +
+                                  std::to_string(config.queryRank));
+    config.numHeads = requireWhole(manifest[@"loopres_num_heads"], "loopres adapter loopres_num_heads");
+    if (!config.numHeads || target->hiddenSize % config.numHeads)
+      throw std::invalid_argument("the loopres adapter's loopres_num_heads does not divide the hidden size " +
+                                  std::to_string(target->hiddenSize));
+    requireEqual(requireString(manifest, @"loopres_granularity", "loopres adapter granularity"), "superblock",
+                 "adapter", "loopres adapter granularity");
+    requireBooleans(manifest, where,
+                    {{"loopres_include_prelude", true}, {"loopres_exit_attn", true}, {"per_pass_lora", false}});
+    config.window = requireWhole(stated(manifest, @"loopres_window") ?: @2, "loopres adapter loopres_window");
+    if (config.window >= config.maxLoops)
+      throw std::invalid_argument("the loopres adapter's loopres_window must be under its max_loops " +
+                                  std::to_string(config.maxLoops) + ", not " + std::to_string(config.window));
+    if (const id policy = stated(manifest, @"state_policy");
+        policy && requireString(manifest, @"state_policy", "loopres adapter state_policy") != "A_FULL")
+      throw std::invalid_argument("the loopres adapter's state_policy must be A_FULL");
+    if (const id kvPolicy = stated(manifest, @"kv_policy");
+        kvPolicy && requireString(manifest, @"kv_policy", "loopres adapter kv_policy") != "a_full")
+      throw std::invalid_argument("the loopres adapter's kv_policy must be a_full");
+    const Qwen3_8Layout looped(config);
+    // The draft reads each layer's last application.
+    for (uint32_t index = 0; index < model.draft.targetLayerCount; ++index)
+      model.draft.targetLayers[index] = looped.applicationOfWeightLayer(model.draft.targetLayers[index]);
+    model.target = looped;
+    model.targetKvLayout = looped.kvLayout();
+    model.stateLayout.target = looped.gdnStateLayout();
+    model.sourceIdentity = weightDigest(model.sourceIdentity + "\n" + manifestDigest + "\n" + weightsDigest);
+    model.loopResAdapter = adapter;
+    if (!model.valid()) throw std::invalid_argument("the looped model is invalid");
+    return model;
+  }
+}
+
+ModelDescriptor withLoopAdapterFolder(ModelDescriptor model, const std::filesystem::path &adapter) {
+  return std::filesystem::exists(adapter / kLoopAdapterManifest) ? withLoopAdapter(std::move(model), adapter)
+                                                                 : withLoopResAdapter(std::move(model), adapter);
 }
 
 std::vector<FamilyFacts> familyFacts() {

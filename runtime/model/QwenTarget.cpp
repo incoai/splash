@@ -1,4 +1,5 @@
 #include "model/QwenTarget.hpp"
+#include "ops/LoopRes.hpp"
 
 #include "model/Flint.hpp"
 #include "model/Qwen3_6Moe.hpp"
@@ -556,6 +557,9 @@ private:
     const Layer &layer = weights_.layers[index];
     const QwenTargetPrefillBuffers &b = step.buffers;
     const metal::MetalBuffer input = b.hidden[index & 1];
+    // A LoopRes route replaces the rows a repeated superblock start reads.
+    if (const std::optional<LoopResRouteSite> route = loopResRouteBefore(index))
+      addLoopResRoute(step, input, *route);
     planOutputRows(step, index);
     const metal::MetalBuffer residual = std::visit(
         [&](const auto &mixer) {
@@ -576,6 +580,96 @@ private:
     addReadRows(step, b.hidden[index & 1], b.hidden[(index & 1) ^ 1]);
     // The draft reads its layers' output rows.
     addDraftCapture(step, index, b.hidden[(index & 1) ^ 1]);
+    // A LoopRes superblock's end saves its rows into the bank.
+    loopResStoreBank(step, index, b.hidden[(index & 1) ^ 1]);
+  }
+  // LoopRes (Sabi-Noema-1.5, QwenTargetDimensions::loopRes): the route sites
+  // and bank slots of the layer applications.
+  struct LoopResRouteSite final {
+    uint32_t site = 0, passSlot = 0, pass = 0;
+  };
+  [[nodiscard]] std::optional<LoopResRouteSite> loopResRouteBefore(uint32_t index) const noexcept {
+    const LoopResConfig &lr = geometry_.loopRes;
+    if (!lr.enabled()) return std::nullopt;
+    const uint32_t core = lr.coreLayers();
+    const uint32_t loopEndApps = lr.loopStart + lr.numLoops * core;
+    if (index >= loopEndApps) {
+      if (lr.exitAttn && index == loopEndApps)
+        return LoopResRouteSite{lr.superblocks(), std::min<uint32_t>(lr.numLoops - 2, lr.passSlots() - 1),
+                                lr.numLoops};
+      return std::nullopt;
+    }
+    if (index < lr.loopEnd) return std::nullopt;
+    const uint32_t pass = 1 + (index - lr.loopStart) / core;
+    if (pass < 2) return std::nullopt;
+    const uint32_t within = (index - lr.loopStart) % core;
+    if (within % 4 != 0) return std::nullopt;
+    const uint32_t site = within / 4;
+    if (site >= lr.superblocks()) return std::nullopt;
+    return LoopResRouteSite{site, std::min<uint32_t>(pass - 2, lr.passSlots() - 1), pass};
+  }
+  void addLoopResRoute(PrefillStep &step, metal::MetalBuffer hidden, const LoopResRouteSite &at) const {
+    const LoopResConfig &lr = geometry_.loopRes;
+    if (!weights_.loopRes) throw std::logic_error("LoopRes target has no routing weights");
+    const LoopResWeights &weights = *weights_.loopRes;
+    const uint32_t S = lr.superblocks();
+    const uint32_t keyIds = lr.numKeyIds();
+    const uint32_t relSlots = 1 + lr.maxLoops * S;
+    const auto clampId = [](uint32_t value, uint32_t count) { return value < count ? value : count - 1; };
+    std::vector<ops::LoopRes::Source> sources;
+    sources.reserve(1 + lr.numLoops * S);
+    if (lr.includePrelude) sources.push_back({0, 0, 0});
+    const uint32_t pass = at.pass;
+    const uint32_t rStart = lr.window == 0 ? 1 : (pass > lr.window ? pass - lr.window : 1);
+    for (uint32_t rPrev = rStart; rPrev < pass; ++rPrev) {
+      const uint32_t lag = pass - rPrev;
+      for (uint32_t sPrev = 0; sPrev < S; ++sPrev) {
+        const uint32_t slot = 1 + (rPrev - 1) * S + sPrev;
+        sources.push_back({slot, clampId(slot, keyIds), clampId(1 + lag * S + sPrev, relSlots)});
+      }
+    }
+    if (at.site > 0) {
+      const uint32_t upper = at.site >= S ? S : at.site;
+      for (uint32_t sCur = 0; sCur < upper; ++sCur) {
+        const uint32_t slot = 1 + (pass - 1) * S + sCur;
+        sources.push_back({slot, clampId(slot, keyIds), clampId(1 + sCur, relSlots)});
+      }
+    }
+    ops::LoopRes::Route route;
+    route.site = at.site;
+    route.passSlot = at.passSlot;
+    route.sites = lr.numSites();
+    route.relSlots = relSlots;
+    route.hiddenSize = geometry_.hiddenSize;
+    route.numHeads = lr.numHeads;
+    route.queryRank = lr.queryRank;
+    route.sources = sources;
+    const uint32_t maxRows =
+        step.decode ? decodeStorageRows(geometry_.lanes) : ExecutionLimits::prefillTokenBudget;
+    ops::LoopRes::addRoute(step.graph, std::move(hidden), step.buffers.loopResBank, weights.normKey,
+                           weights.normQuery, weights.kLoop, weights.relBias, weights.wPseudo, weights.aQ,
+                           weights.bQ, route, step.rows, maxRows);
+  }
+  void loopResStoreBank(PrefillStep &step, uint32_t index, metal::MetalBuffer hidden) const {
+    const LoopResConfig &lr = geometry_.loopRes;
+    if (!lr.enabled()) return;
+    std::optional<uint32_t> slot;
+    if (index + 1 == lr.loopStart) {
+      slot = 0;
+    } else if (index >= lr.loopStart) {
+      const uint32_t core = lr.coreLayers();
+      const uint32_t rel = index - lr.loopStart;
+      if (rel < lr.numLoops * core) {
+        const uint32_t pass = rel / core;
+        const uint32_t within = rel % core;
+        if (within % 4 == 3) slot = 1 + pass * lr.superblocks() + within / 4;
+      }
+    }
+    if (!slot) return;
+    const uint32_t maxRows =
+        step.decode ? decodeStorageRows(geometry_.lanes) : ExecutionLimits::prefillTokenBudget;
+    ops::LoopRes::addStoreBank(step.graph, std::move(hidden), step.buffers.loopResBank, *slot, step.rows, maxRows,
+                               geometry_.hiddenSize);
   }
   // A decode step's head reads every row's final norm.
   [[nodiscard]] metal::MetalBuffer addPrefillEnd(PrefillStep &step) const {

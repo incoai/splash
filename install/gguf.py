@@ -824,9 +824,31 @@ class Architecture:
     flat: bool = False
 
 
+def qwen_loopres_text_config(metadata, arch):
+    """LoopRes (Sabi-Noema-1.5): a routing core's keys, when the GGUF's
+    metadata states them (qwen35.loopres.*), else none."""
+    prefix = arch + ".loopres."
+    if prefix + "num_loops" not in metadata.values:
+        return {}
+    return {
+        "loopres": {
+            "num_loops": metadata.positive(prefix + "num_loops"),
+            "max_loops": metadata.positive(prefix + "max_loops"),
+            "loop_start": metadata.positive(prefix + "loop_start"),
+            "loop_end": metadata.positive(prefix + "loop_end"),
+            "window": metadata.require(prefix + "window", int),
+            "query_rank": metadata.require(prefix + "query_rank", int),
+            "num_heads": metadata.positive(prefix + "num_heads"),
+            "include_prelude": metadata.require(prefix + "include_prelude", bool),
+            "exit_attn": metadata.require(prefix + "exit_attn", bool),
+            "granularity": metadata.require(prefix + "granularity", str),
+        }
+    }
+
+
 # The GGUF text architectures Splash serves, by general.architecture.
 ARCHITECTURES = {
-    "qwen35": Architecture("qwen3_5_text", moe=False),
+    "qwen35": Architecture("qwen3_5_text", moe=False, text_config=qwen_loopres_text_config),
     "qwen35moe": Architecture("qwen3_5_moe_text", moe=True),
     "qwen4exp": Architecture("qwen4_exp_text", moe=True),
     "flint": Architecture(
