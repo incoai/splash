@@ -59,6 +59,13 @@ struct AttentionGeometry final {
   return row;
 }
 
+// An attention row as a device of `cores` GPU cores has it
+// (KernelCalibration::of), by which its decode steps of several lanes plan.
+[[nodiscard]] constexpr ops::AttentionCalibration onCores(ops::AttentionCalibration row, uint32_t cores) noexcept {
+  row.cores = cores;
+  return row;
+}
+
 // The history splits of each tile of a sequence of `rows` rows after
 // `history` tokens (ops::PagedAttention's rule, written out): one tile, a
 // split per 16 pages it reads, between 32 and 128; more tiles, a whole split

@@ -494,6 +494,12 @@ public:
   // lay at or below them, since the last call, oldest first
   // (stillTakenBack).
   [[nodiscard]] std::vector<uint64_t> takeBrokenCopies() noexcept { return std::exchange(brokenCopies_, {}); }
+  // The order's value now, and the value whose later uses are recent: on a
+  // full quota a point only the SSD holds that no request has used since
+  // gives its room to a copy ahead (freeDiskSpace). It is what adopt took
+  // back, then what WriteBehind, which has the engine's clock, names.
+  [[nodiscard]] uint64_t recency() const noexcept { return recency_.value(); }
+  void idleSince(uint64_t recency) noexcept { idleSince_ = recency; }
   // The blocks of the chain ending at this block, root first; none once it
   // is gone.
   [[nodiscard]] std::vector<uint64_t> chainBlocks(uint64_t block) const {
@@ -520,14 +526,17 @@ public:
       static_cast<void>(freeDiskSpace(false, false));
     states_.relabel();
   }
-  // Measures the volume the disk tier lives on and sets the budget's limit
-  // (DiskSpace::measure), for keepDiskLimit(); none without such a tier.
-  void setDiskMeasure(std::function<void()> measure) { diskMeasure_ = std::move(measure); }
+  // DiskSpace::measure, for keepDiskLimit(), and DiskSpace::fullReportWaits,
+  // for pollTransfers(); none without a disk tier.
+  void setDiskMeasure(std::function<void()> measure, std::function<bool()> fullReportWaits) {
+    diskMeasure_ = std::move(measure);
+    diskFullReportWaits_ = std::move(fullReportWaits);
+  }
   void setDiskOff(std::string reason) { kvTier_.offReason = std::move(reason); }
-  // At a control pass, and when a write found the volume full: measures it
-  // again, then gives up copies while the tier holds more than the limit,
-  // in the order a full quota replaces them (freeDiskSpace), never a copy in
-  // transfer or the only copy of a state in use.
+  // At a control pass, and for a write that found the volume full: applies
+  // the reading that landed (DiskSpace::measure), then gives up copies while
+  // the tier holds more than the limit, in the order a full quota replaces
+  // them (freeDiskSpace), never a copy in transfer or a state's only one in use.
   void keepDiskLimit();
   // When the write budget admits cache writes again, on its clock; empty
   // while it does now or without a budget.
@@ -885,7 +894,7 @@ public:
                                         bool checkpoint, std::optional<uint64_t> lane = std::nullopt);
   // The request holding the handle is unfinished and its conversation
   // resumes from the state at this block: see StateCache::useState.
-  [[nodiscard]] StateUse useState(uint64_t kvBlock) { return states_.useState(kvBlock); }
+  [[nodiscard]] StateUse useState(uint64_t kvBlock, bool keep) { return states_.useState(kvBlock, keep); }
   // A state at this block is in use, published or yet to be: its writes
   // pass the disk tier's write budget.
   [[nodiscard]] bool stateInUse(uint64_t kvBlock) const noexcept { return states_.inUse(kvBlock); }
@@ -1849,8 +1858,8 @@ private:
   //   3  a request: the only copy of a state in use
   // A room request takes only what is worth less than what it writes (its
   // Worth: the rank of what it writes and its last use, writeWorth):
-  //   a copy ahead (persistent), of what  rank 0 and history
-  //   memory holds
+  //   a copy ahead (persistent), of what  rank 0, history, then the only copy
+  //   memory holds                         of a point idle (idleSince)
   //   a point's only copy (a demotion, a   ranks 0-1, and the points used
   //   state's write; rank 2)               before it (Worth::lastUse)
   //   history's copy (rank 1: what sparse  rank 0, and the rank-1 copies
@@ -2262,8 +2271,8 @@ private:
   uint32_t sparseHistoryTokens_ = kSparseHistoryTokens;
   CacheAdoption adoption_;
   std::shared_ptr<model::DiskBudget> diskBudget_;
-  // A copy ahead found the quota full of only copies, and none has found
-  // room since (freeDiskSpace's console line).
+  // A copy ahead found nothing it may take on a full quota, and none has
+  // found room since (freeDiskSpace's console line).
   bool quotaFullAhead_ = false;
   // The last room request was refused: what was left was worth no less than
   // what it would write (freeDiskSpace). Its item leaves without a copy.
@@ -2273,7 +2282,9 @@ private:
   // takeBrokenCopies().
   std::vector<uint64_t> brokenCopies_;
   std::function<void()> diskMeasure_;
+  std::function<bool()> diskFullReportWaits_;
   CacheRecency recency_;
+  uint64_t idleSince_ = 0;
   KvCache kv_;
   StateCache states_;
   std::unordered_map<uint64_t, Request> requests_;

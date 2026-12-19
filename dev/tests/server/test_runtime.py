@@ -395,9 +395,9 @@ class RuntimeTests(unittest.TestCase):
                 runtime.submit(request(500))
             serialize.assert_not_called()
 
-        expected = {item.frame.prompt_tokens: item for item in requests}
+        expected = {tuple(item.frame.prompt_tokens): item for item in requests}
         for frame, raw in process.stdin.records_of(wire.RequestFrame):
-            source = expected[frame.prompt_tokens]
+            source = expected[tuple(frame.prompt_tokens)]
             self.assertEqual(frame.priority, source.frame.priority)
             self.assertEqual(
                 raw[wire.FRAME_HEADER_BYTES + 8], int(source.frame.priority)
@@ -2054,10 +2054,18 @@ class RuntimeTests(unittest.TestCase):
         factory = FakeFactory(initial_output=b"")
         runtime = engine_runtime.MultiplexedRuntime(process_factory=factory)
         self.addCleanup(runtime.close)
+
+        def wait_until(predicate):
+            deadline = time.monotonic() + 2
+            while not predicate():
+                self.assertLess(time.monotonic(), deadline)
+                time.sleep(0.005)
+
         with ThreadPoolExecutor(max_workers=1) as executor:
             started = time.monotonic()
             ready = executor.submit(runtime.wait_ready, 1.0)
             self.assertIsNone(runtime.last_start_seconds)
+            wait_until(lambda: runtime.spawned_at is not None)
             time.sleep(0.3)
             factory.processes[0].send(READY)
             self.assertTrue(ready.result(1.0))
@@ -2066,12 +2074,6 @@ class RuntimeTests(unittest.TestCase):
         self.assertGreaterEqual(first_start, 0.3)
         self.assertLessEqual(first_start, elapsed)
         self.assertIsNone(runtime.spawned_at)
-
-        def wait_until(predicate):
-            deadline = time.monotonic() + 2
-            while not predicate():
-                self.assertLess(time.monotonic(), deadline)
-                time.sleep(0.005)
 
         # The engine fails and ignores SIGTERM; killed past the shutdown
         # grace, by the failure's fallback and by the relaunch, it exits only
@@ -3132,7 +3134,7 @@ class RuntimeTests(unittest.TestCase):
             self.assertTrue(long.result(0.5))
         call = runtime.submit(request(2))
         frames = process.stdin.messages(wire.RequestFrame)
-        self.assertEqual([frame.prompt_tokens for frame in frames], [(2, 3)])
+        self.assertEqual([tuple(frame.prompt_tokens) for frame in frames], [(2, 3)])
         send_success(process, call)
         call.result(0.5)
         self.assertEqual(runtime.pending_count, 0)
@@ -3285,7 +3287,7 @@ class RuntimeTests(unittest.TestCase):
         self.assertGreater(attempts, 3)
         (frame,) = stdin.messages(wire.RequestFrame)
         self.assertEqual(frame.request_id, call.request_id)
-        self.assertEqual(frame.prompt_tokens, (1, 2))
+        self.assertEqual(frame.prompt_tokens, array("I", (1, 2)))
 
     def test_partial_os_pipe_write_fails_generation_and_releases_all_calls(self):
         process = FakeProcess(1000)

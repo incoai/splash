@@ -944,7 +944,7 @@ class ResponsesTests(HarnessTestCase):
         )
         self.assertEqual(
             namespaces,
-            {alias: (namespace, name) for alias, name in zip(aliases, names)},
+            {alias: (namespace, name, False) for alias, name in zip(aliases, names)},
         )
         # The name a call carries follows the tools' name rule.
         tools[0]["tools"][1]["name"] = "a" * 200
@@ -1223,7 +1223,7 @@ class ResponsesTests(HarnessTestCase):
         self.assertEqual(runtime.requests, [])
 
     def test_responses_system_items_keep_their_input_position(self):
-        messages = responses_dialect.normalize_input(
+        messages, _ = responses_dialect.normalize_input(
             "Be concise.",
             [
                 {"type": "message", "role": "user", "content": "hello"},
@@ -1262,7 +1262,7 @@ class ResponsesTests(HarnessTestCase):
             "summary": [{"type": "summary_text", "text": text}],
         }
         started = time.monotonic()
-        messages = responses_dialect.normalize_input(
+        messages, _ = responses_dialect.normalize_input(
             None,
             [assistant, reasoning] * 10_000
             + [{"type": "message", "role": "user", "content": "again"}],

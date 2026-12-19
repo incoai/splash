@@ -7,6 +7,7 @@
 #include "model/CommandCost.hpp"
 #include "model/ElasticPool.hpp"
 #include "model/StateTransfer.hpp"
+#include "model/WeightMemory.hpp"
 
 #include <algorithm>
 #include <array>
@@ -389,6 +390,12 @@ struct BatchPlan final {
   uint32_t pass = 0;
   uint32_t passes = 1;
   uint32_t layer = 0;
+  // The most a decode command's cycle may take by its step's predicted cost
+  // (StepCosts::choose): the engine's cycle bound while a prefill of the
+  // cycle's priority or a higher one waits (Scheduler::next,
+  // EngineConfig::decodeCycleBoundMilliseconds); with none waiting, none,
+  // and the cycle takes the rows its costs choose.
+  double cycleBoundMilliseconds = std::numeric_limits<double>::infinity();
 
   [[nodiscard]] bool empty() const noexcept { return items.empty(); }
   [[nodiscard]] uint32_t width() const noexcept {
@@ -730,12 +737,13 @@ struct ExecutionLimits final {
   static constexpr uint32_t defaultLanes = SPLASH_DEFAULT_LANES;
   // The startup runway of a runtime of `lanes` lanes in extents of
   // `extentPages` pages: the whole extents that hold warmupKvPages, and 16
-  // pages a lane past the default's four. A start measures each lane count's
-  // decode steps on it from page 5 (Runtime::measureDecodeSteps), a lane
-  // taking StepCosts::lanePages of its table's points: 8 pages for the 14
-  // points of a MoE target's table, the most today, so four lanes take 37 of
-  // the 64 pages and eight 69 of 128. 16 pages a lane hold tables of up to
-  // 28 points (StepCosts::requireRunway refuses more) and keep eight lanes'
+  // pages a lane past the default's four. A start measures each measured
+  // width's decode steps on it from page 5 (Runtime::measureDecodeSteps), a
+  // lane taking StepCosts::lanePages of the rows its table's steps write of
+  // it, a lane cap's each: a table of 14 points takes at most 8 pages, so
+  // four lanes take at most 37 of the 64 pages and eight 69 of 128. 16 pages
+  // a lane hold tables of up to 28 points at the wide cap and more at the
+  // narrow one (StepCosts::requireRunway refuses more), and keep eight lanes'
   // runway to 128 pages: one extent where extents are 128 pages or more.
   // A block takes `blockPages` pages (kv::Layout::blockPages): warmup's
   // block b takes the runway's pages from b x blockPages, its base page and
@@ -747,18 +755,39 @@ struct ExecutionLimits final {
     return (pages + extentPages - 1) / extentPages * extentPages;
   }
   // The most rows of a decode step of `lanes` lanes: a verify block a lane,
-  // 64 at four lanes and 128 at eight. A step of 64 rows bound five
-  // to eight lanes of predictable text (2K-token code prompts on a 64 GB M5
-  // Pro: 53-100% of the steps of Qwen3.6-35B-A3B and Qwen3.8-27B took all 64,
-  // chat at most 48). Past 64 rows a step's projections run two row groups of
-  // the staged decode tile (ops::stagedRowGroups) and its head passes of at
-  // most 64 rows, every one on a decode step's plans (ops::StepKind), which
-  // take no int8 prefill path at any rows: a lane's logits keep their
-  // precision whatever the other lanes' load, but where a rotated PQ2_0
-  // unit's plan stores fewer than 16 rows (one or two rows on the column
-  // tile, three to eight split: a lone lane's short step, a head's short last
-  // pass), which keeps bf16 activations.
-  [[nodiscard]] static constexpr uint32_t stepRows(uint32_t lanes) noexcept { return lanes * targetVerifyRows; }
+  // 64 at four lanes and 128 at eight, up to maximumStepRows, so that up to
+  // 32 lanes take a verify block each and the most lanes a draft's block,
+  // whose --verify-rows all steps (StepCosts::block) every lane count holds.
+  // A step of 64 rows bound five to eight lanes of predictable text (2K-token
+  // code prompts on a 64 GB M5 Pro: 53-100% of the steps of Qwen3.6-35B-A3B and
+  // Qwen3.8-27B took all 64, chat at most 48). Past 64 rows a step's
+  // projections run row groups of the matrix or the prefill tile
+  // (ops::prefillTakes), Apple9's of the staged tile (ops::stagedRowGroups) and
+  // past its rows of the prefill tile, a rotated PQ2_0 unit's of the int8
+  // decode tiles, and a head on the staged tile passes of 64 rows up to 128
+  // (ops::headPassRows), every one on a decode step's plans (ops::StepKind),
+  // which take no int8 prefill path at any rows: a lane's logits keep their
+  // precision whatever the other lanes' load, but where a rotated PQ2_0 unit's
+  // plan stores fewer than 16 rows (one or two rows on the column tile, three
+  // to eight split: a lone lane's short step, a head's short last pass), which
+  // keeps bf16 activations.
+  static constexpr uint32_t maximumStepRows = SPLASH_MAXIMUM_STEP_ROWS;
+  [[nodiscard]] static constexpr uint32_t stepRows(uint32_t lanes) noexcept {
+    return std::min(lanes * targetVerifyRows, maximumStepRows);
+  }
+  // The widths a start of `lanes` lanes warms and whose decode steps it
+  // measures (StepCosts): each up to eight, then 16, 32 and so on below
+  // `lanes`, and `lanes`. A width between two of them is priced from both
+  // (StepCosts::choose), and the start creates its pipelines without a step
+  // (Runtime::prepareDecodeBatch): measuring every width up to 64 would
+  // take 64 widths' warmups at each first start.
+  [[nodiscard]] static std::vector<uint32_t> measuredLanes(uint32_t lanes) {
+    std::vector<uint32_t> widths;
+    for (uint32_t width = 1; width < lanes; width = width < 8 ? width + 1 : 2 * width)
+      widths.push_back(width);
+    widths.push_back(lanes);
+    return widths;
+  }
   static constexpr uint32_t draftQueryRows = SPLASH_DRAFT_QUERY_ROWS;
   static constexpr uint32_t draftProposalTokens = SPLASH_DRAFT_PROPOSAL_TOKENS;
   // The most rows of a lane's verify block, which every target kernel takes.
@@ -779,18 +808,49 @@ struct ExecutionLimits final {
 static_assert(ExecutionLimits::draftQueryRows ==
               ExecutionLimits::draftProposalTokens + 1);
 static_assert(ExecutionLimits::draftQueryRows <= ExecutionLimits::targetVerifyRows);
+static_assert(ExecutionLimits::maximumStepRows >= ExecutionLimits::maximumBatchWidth * ExecutionLimits::draftQueryRows,
+              "a decode step holds a draft's block of each of the most lanes");
+
+// The rows of a lane's `rows` left that a prefill chunk with `room` rows
+// left holds: all of them where they fit, else the whole attention tiles of
+// them that do, after which the chunk ends, the rest of its rows, fewer than
+// a tile's, empty. Attention tiles each lane's part of a chunk from its first
+// row, and a sparse tile walks its rows' blocks together, so a lane's rows
+// keep the tiles they have alone, whatever shares its chunks.
+[[nodiscard]] constexpr uint32_t chunkPartRows(uint32_t room, uint32_t rows) noexcept {
+  return rows <= room ? rows : room / SPLASH_ATTENTION_TILE_ROWS * SPLASH_ATTENTION_TILE_ROWS;
+}
+
+// How a prefill command's lanes fill its chunks of prefillTokenBudget rows,
+// one after another (chunkPartRows): the chunks' rows they take, those a
+// chunk ends with empty included, and the lanes whose rows run past a chunk.
+struct ChunkFill final {
+  uint64_t rows = 0;
+  uint32_t lanesPastChunk = 0;
+  void add(uint32_t laneRows) noexcept {
+    constexpr uint64_t chunk = ExecutionLimits::prefillTokenBudget;
+    if (!laneRows)
+      return;
+    const auto room = static_cast<uint32_t>(chunk - rows % chunk);
+    if (laneRows > room)
+      rows += room - chunkPartRows(room, laneRows);
+    lanesPastChunk += rows / chunk != (rows + laneRows - 1) / chunk;
+    rows += laneRows;
+  }
+};
 
 // The first rule a command breaks, or none: at most the runtime's
 // lanes; and for a prefill, pass `pass` of at most maximumPasses passes,
 // from layer 0 for the first and past it for a later one, with no more
 // passes left than layers left of the target's `layers`, at most
-// commandRows rows, at most lanesPastChunk lanes whose rows run past a chunk
-// as the lanes fill the chunks in order, and at most indexPageLanes lanes
-// whose history holds Index pages. Any lane of a decode may hold Index
-// pages: each reads its spilled K/V through the hot block cache.
-// CommandLimits::attentionPairs and minimumUnitRows bound planning and are
-// not checked here. Neither the runtime nor the engine tests' model runs a
-// command that breaks one.
+// commandRows rows of its chunks and at most lanesPastChunk lanes whose rows
+// run past a chunk as the lanes fill them (ChunkFill), and at most
+// indexPageLanes lanes whose history holds Index pages. Any lane of a decode
+// may hold Index pages: each reads its spilled K/V through the hot block
+// cache. CommandLimits::attentionPairs, which bounds planning, and
+// minimumUnitRows, which splits its cost lines and floors its contended
+// units, are not checked here. Neither the runtime nor the engine tests'
+// model runs a command that breaks one.
 [[nodiscard]] inline std::optional<std::string_view>
 commandViolation(const CommandLimits &limits, const BatchPlan &plan,
                  std::span<const ModelBatchItem> items) noexcept {
@@ -801,17 +861,15 @@ commandViolation(const CommandLimits &limits, const BatchPlan &plan,
   if (plan.pass >= plan.passes || plan.passes > limits.maximumPasses || !plan.pass != !plan.layer ||
       plan.layer + (plan.passes - plan.pass) > limits.layers)
     return "a prefill command's passes are not ones the runtime runs";
-  constexpr uint64_t chunk = ExecutionLimits::prefillTokenBudget;
-  uint64_t rows = 0;
-  uint32_t pastChunk = 0, indexed = 0;
+  ChunkFill fill;
+  uint32_t indexed = 0;
   for (const ModelBatchItem &item : items) {
-    pastChunk += item.tokenCount && rows / chunk != (rows + item.tokenCount - 1) / chunk;
+    fill.add(item.tokenCount);
     indexed += item.pageSources && item.pageSources->indexPages();
-    rows += item.tokenCount;
   }
-  if (rows > limits.commandRows)
+  if (fill.rows > limits.commandRows)
     return "a prefill command's rows exceed its chunks";
-  if (pastChunk > limits.lanesPastChunk)
+  if (fill.lanesPastChunk > limits.lanesPastChunk)
     return "several lanes' rows run past a prefill chunk";
   if (indexed > limits.indexPageLanes)
     return "a prefill command streams the history of more lanes than the runtime reads";
@@ -861,11 +919,11 @@ struct ModelMemoryPlan final {
   // without a context that needs it, nor a context that needs it without
   // the scratch.
   bool holdShardedSelection(uint32_t askedTokens, uint32_t heldTokens);
-  // Whether the arenas of a start asked for `requestedTokens` (--max-context,
-  // zero: the automatic context) are planned with that scratch from the
-  // first: where that context reaches it, as the streamed stores are sized
-  // beside the arenas and the KV of that context alone, which the scratch
-  // would come out of were it taken in later.
+  // Whether the arenas of a start that may serve `requestedTokens`
+  // (--max-context, else the model's window) are planned with that scratch
+  // from the first: where that context reaches it, as the streamed stores
+  // are sized beside the arenas, and the context served beside them would
+  // lack the scratch were it taken in later.
   [[nodiscard]] static bool plannedWithShardedSelection(uint32_t requestedTokens);
 };
 
@@ -875,8 +933,12 @@ struct ModelMemoryPlan final {
 inline constexpr uint64_t kPipelineReserveBytes = 256ULL << 20;
 inline constexpr uint64_t kRuntimeOverheadReserveBytes = 512ULL << 20;
 // What a resident request's lookup index (LookupIndex) holds on the host a
-// token: 84 bytes on a traced 128K-token prompt, 89 on a 100K one. The plan
-// counts it with the tokens of the KV pages it prices.
+// token, at most, beside its table's first 2 KB: the token itself, 4 bytes,
+// and one 24-byte node or one 8-byte slot of a table at least 37.5% full;
+// 56 bytes with every vector up to twice what it holds, and 80 while the
+// nodes reallocate. Of the inputs measured, tokens drawn at random from four
+// held the most: 36 bytes, 48 at peak. The plan counts 89, above that bound,
+// with the tokens of the KV pages it prices.
 inline constexpr uint64_t kLookupIndexTokenBytes = 89;
 
 struct ModelMemoryActual final {
@@ -925,6 +987,9 @@ struct ModelTelemetry final {
   // budget's acceptance (--verify-rows auto): the rows of the steps they
   // choose, rather than every row of a draft's block a lane.
   bool verifyBudget = false;
+  // By lane count, each measured one's decode cycles' walls less their
+  // predicted costs (StepCosts::residual): none before such a cycle.
+  std::array<std::optional<double>, ExecutionLimits::maximumBatchWidth> stepResidualMilliseconds{};
   double lastConstrainedTargetForwardGpuSeconds = 0.0;
   double totalConstrainedTargetForwardGpuSeconds = 0.0;
   double lastConstrainedMaskWaitSeconds = 0.0;
@@ -1111,6 +1176,11 @@ public:
   [[nodiscard]] virtual uint64_t releaseIdleBuffer(bool keepLane) noexcept = 0;
   // The model's elastic memories, stable for its lifetime; none by default.
   [[nodiscard]] virtual std::span<ElasticPool *const> pools() noexcept { return {}; }
+  // The scratch its steps compute in, which holds nothing between requests:
+  // the engine gives it back with the weights while it holds no request and
+  // takes it again before the next one runs (WeightMemory); null for a model
+  // that keeps its own.
+  [[nodiscard]] virtual WeightMemory *stepScratch() noexcept { return nullptr; }
   // Why this request's mask is unusable, or nothing when the model took it:
   // its rows' words, and pairs of a mask row and a token its grammar forces
   // after the row's path, the rows ascending and each row's tokens in order.

@@ -1,7 +1,6 @@
 #include "metal/kernels/common/attention_sequence.h"
 #include "metal/kernels/common/kv_extent.h"
 #include "metal/kernels/common/kv_path_commit.h"
-#include "metal/kernels/common/lane_bindings.h"
 
 // The path commit (kernels/common/kv_path_commit.h) of the pages of each
 // layout the paged attention stores.

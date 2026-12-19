@@ -9,8 +9,9 @@ using namespace metal;
 using namespace mpp::tensor_ops;
 
 // The staged tiles of kernels/shared/gguf_linear.metal and kernels/shared/moe_gguf.metal: dequantize the weights into
-// a half stage and run matmul2d on it, in the decode tile each simdgroup its own columns alone, in the prefill tile
-// every thread for the columns all simdgroups share. Includers set `#pragma clang fp reassociate(off)` first.
+// a half stage and run matmul2d on it, in the decode and prefill tiles each simdgroup its own columns alone, in the
+// expert tiles every thread for the columns all simdgroups share. Includers set `#pragma clang fp reassociate(off)`
+// first.
 
 // The two stages of a simdgroup, and of the threadgroup's GGUF_TILE_COLUMNS / GGUF_STAGED_COLUMNS simdgroups.
 constant constexpr uint kStagedSimdgroupStage = 2 * GGUF_STAGED_COLUMNS * GGUF_STAGED_STEP;
@@ -189,7 +190,7 @@ inline void gguf_staged_steps(Input input, device uchar *w0, device uchar *w1, d
   gguf_staged_tile_walk(step_begin, step_end, step_first, run_step);
 }
 
-// gguf_staged_steps for a hyper-connection mix's prefill tile (gguf_prefill_hyper_mix): the Cols columns are Cols /
+// gguf_staged_steps for a hyper-connection mix's prefill tile (gguf_prefill_mix_rows): the Cols columns are Cols /
 // GroupCols groups of GroupCols from output_origin, group_stride apart, each group inside one plane tile (group_stride
 // a multiple of QUANT_TILE_ROWS), the mix's columns of every stream. A loop of its own rather than a parameter of
 // gguf_staged_steps: with the groups in that loop, the 10-core M4's (Apple9) compile under shader validation of the
