@@ -18,6 +18,7 @@
 #include "model/SparseRowStore.hpp"
 #include "model/SsdReaders.hpp"
 #include "model/WorkFormulas.hpp"
+#include "ops/AneFfn.hpp"
 #include "tools/LoadOptions.hpp"
 
 #import <Foundation/Foundation.h>
@@ -34,6 +35,7 @@
 #include <fstream>
 #include <functional>
 #include <iostream>
+#include <map>
 #include <numeric>
 #include <optional>
 #include <set>
@@ -1283,19 +1285,15 @@ void testAPreparedWidthCreatesNothingWhileServing(const char *metallibPath) {
   }
 }
 
-// A model whose draft has 16 query heads over 2 KV heads and causal block
-// rows (RadixArk's Qwen4-35B-A3B draft's attention) serves through the one
-// draft path: its start warms every decode width up to its two lanes, and a
-// cycle of one lane and cycles of two, after each lane's prompt, run without
-// a failure or a pipeline created while serving, its draft's own kernels
-// among those the warmups made.
-void testANarrowCausalDraftServes(const char *metallibPath) {
-  const test::TemporaryDirectory root("splash-narrow-draft");
-  RuntimeResourcesConfig config =
-      loadableConfig(metallibPath, root.path(), "narrow-draft-test", {.query = 16, .kv = 2, .causal = true});
+// A start of `config`'s model on two lanes serves through the one target and
+// draft path: it warms every prompt chunk's commands and every decode width
+// up to its lanes, and a cycle of one lane and cycles of two, after each
+// lane's prompt, run without a failure or a pipeline created while serving,
+// the model's own kernels among those the warmups made. Each lane holds two
+// blocks of K/V, their base pages and, where its K/V has a window, the pages
+// of their window units after each. `what` names the model.
+void requireTwoLanesServe(RuntimeResourcesConfig config, const std::string &what) {
   config.lanes = 2;
-  require(config.model.draft.attentionShape() == ops::DraftAttentionShape{2048, 512, 2560, 2048, 16, 2, 128, true},
-          "the narrow causal draft made another attention");
   std::unique_ptr<RuntimeResources> resources;
   static_cast<void>(test::capturedStderr([&] { resources = RuntimeResources::create(config, 0); }));
   const EngineMemoryBreakdown &budget = resources->memoryPlan().breakdown();
@@ -1303,7 +1301,7 @@ void testANarrowCausalDraftServes(const char *metallibPath) {
   require(static_cast<bool>(resources->memoryGovernor().allocationAdmission()(
               budget.sharedPrefillBytes + budget.sharedDecodeBytes,
               [&] { runtime = model::createRuntime(resources->modelContext()); })),
-          "the narrow draft runtime's arenas were refused");
+          "the arenas of " + what + "'s runtime were refused");
   const KvPool::RunwayHold runway(resources->kvPool());
   static_cast<void>(runtime->warmupPrefill(model::ExecutionLimits::prefillTokenBudget));
   for (const uint32_t rows : runtime->prefillRowClasses()) static_cast<void>(runtime->warmupPrefill(rows));
@@ -1313,40 +1311,87 @@ void testANarrowCausalDraftServes(const char *metallibPath) {
   backend.beginServing();
   auto &executor = dynamic_cast<model::Runtime &>(*runtime);
   const std::vector<uint32_t> prompt{11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21};
+  const uint32_t unitPages = config.model.targetKvLayout.windowUnitPages(), blockPages = 1 + unitPages;
+  std::vector<std::vector<uint32_t>> pageTables(config.lanes);
+  std::vector<std::vector<std::vector<uint32_t>>> windowTables(config.lanes);
+  for (uint32_t lane = 0; lane < config.lanes; ++lane) {
+    const uint32_t first = 2 * lane * blockPages;
+    pageTables[lane] = {first, first + blockPages};
+    for (uint32_t unit = 1; unit <= unitPages; ++unit)
+      windowTables[lane].push_back({first + unit, first + blockPages + unit});
+  }
   const std::string log = test::capturedStderr([&] {
     std::vector<ModelBatchItem> items;
     for (uint32_t lane = 0; lane < config.lanes; ++lane) {
       const uint64_t id = 700 + lane;
-      const std::vector<uint32_t> pages{2 * lane, 2 * lane + 1};
+      const std::vector<uint32_t> &pages = pageTables[lane];
       executor.beginColdRequest({.id = id, .prompt = prompt, .maxNewTokens = 64}, lane);
       ModelBatchItem item{.requestId = id,
                           .logicalPosition = 0,
                           .tokenCount = static_cast<uint32_t>(prompt.size()),
                           .pageTable = pages,
-                          .pageTableRevision = 1};
+                          .pageTableRevision = 1,
+                          .windowTables = windowTables[lane]};
       item.inputTokens = prompt;
       const auto prefilled =
           executor.prefill({.kind = WorkKind::Prefill, .items = {{id, static_cast<uint32_t>(prompt.size())}}},
                            std::span<const ModelBatchItem>(&item, 1));
-      require(prefilled.size() == 1 && prefilled[0].failure.empty(), "a narrow draft lane's prompt failed");
-      items.push_back(
-          {.requestId = id, .logicalPosition = prompt.size(), .pageTable = pages, .pageTableRevision = 1});
+      require(prefilled.size() == 1 && prefilled[0].failure.empty(),
+              "a lane's prompt failed on " + what + (prefilled.size() == 1 ? ": " + prefilled[0].failure : ""));
+      items.push_back({.requestId = id,
+                       .logicalPosition = prompt.size(),
+                       .pageTable = pages,
+                       .pageTableRevision = 1,
+                       .windowTables = windowTables[lane]});
     }
     for (const uint32_t width : {1u, 2u, 2u}) {
       BatchPlan plan{.kind = WorkKind::Decode};
       for (uint32_t lane = 0; lane < width; ++lane) plan.items.push_back({items[lane].requestId, 0});
       const auto decoded = executor.decode(plan, std::span(items).first(width));
-      require(decoded.size() == width, "a narrow draft cycle failed");
+      require(decoded.size() == width, "a cycle failed on " + what);
       for (uint32_t lane = 0; lane < width; ++lane) {
         require(decoded[lane].failure.empty() && !decoded[lane].outputTokens.empty(),
-                "a narrow draft lane's cycle failed: " + decoded[lane].failure);
+                "a lane's cycle failed on " + what + ": " + decoded[lane].failure);
         items[lane].logicalPosition += decoded[lane].outputTokens.size() - decoded[lane].outputTokensWithoutKv;
       }
     }
     for (const ModelBatchItem &item : items) executor.end(item.requestId);
   });
-  require(backend.pipelinesCreatedWhileServing() == 0,
-          "the narrow causal draft created pipelines while serving: " + log);
+  require(backend.pipelinesCreatedWhileServing() == 0, what + " created pipelines while serving: " + log);
+}
+
+// A model whose draft has 16 query heads over 2 KV heads and causal block
+// rows (RadixArk's Qwen4-35B-A3B draft's attention) serves through the one
+// draft path (requireTwoLanesServe), its draft's own kernels among those the
+// warmups made.
+void testANarrowCausalDraftServes(const char *metallibPath) {
+  const test::TemporaryDirectory root("splash-narrow-draft");
+  const RuntimeResourcesConfig config =
+      loadableConfig(metallibPath, root.path(), "narrow-draft-test", {.query = 16, .kv = 2, .causal = true});
+  require(config.model.draft.attentionShape() == ops::DraftAttentionShape{2048, 512, 2560, 2048, 16, 2, 128, true},
+          "the narrow causal draft made another attention");
+  requireTwoLanesServe(config, "the narrow causal draft's model");
+}
+
+// A small Muse Glimmer (museGlimmerConfig) serves through the Qwen3.5
+// architecture's target (requireTwoLanesServe): its token rows pass their
+// norm, its attention's and FFN's outputs their post norms and its logits its
+// final norm scaled by their multiplier, in a prompt chunk's commands and a
+// decode step's alike, each norm a kernel of its epsilon. Its files plan the
+// runtime memory of the loaded model, and the Neural Engine's split takes
+// its FFNs, which end in a post norm (ops::AneFfn::End::PostNorm).
+void testASmallMuseGlimmerServes(const char *metallibPath) {
+  const test::TemporaryDirectory root("splash-muse-glimmer");
+  const RuntimeResourcesConfig config = test::museGlimmerConfig(metallibPath, root.path());
+  {
+    metal::MetalBackend backend(metallibPath);
+    const model::LoadedModel loaded = model::loadModel(backend, config.modelRoot, config.model);
+    require(!ops::AneFfn::unsupported(model::aneFfnLayers(loaded)),
+            "the Neural Engine's split does not take FFNs that end in a post norm");
+    const std::array<const model::LoadedModel *, 1> loads{&loaded};
+    requireArenasPlannedFromTheFiles(backend, config, loads, 0);
+  }
+  requireTwoLanesServe(config, "a small Muse Glimmer");
 }
 
 // Where eight lanes leave less context than four would, the start says so
@@ -2125,21 +2170,33 @@ void testThePlanCountsEveryBuffer(const char *metallibPath) {
 
 // A start of the most lanes serves them all at once with the pipelines its
 // warmups created, on synthetic dense and MoE weights hashed so that a lane's
-// tokens and state follow its prompt, every lane a draft's block a cycle
+// tokens and state follow its prompt, and a small Muse Glimmer's random ones
+// (test::museGlimmerConfig), every lane a draft's block a cycle
 // (--verify-rows all): distinct prompts of distinct lengths decode the same
 // tokens and commit the same states in their lanes in order and reversed
 // (test::requireBatchedLanesMatchReordered, the model oracle's check), the
 // reversed lanes on cells, and their tapes, other lanes left in the pool.
-// The lanes' pages are the runway's, which the start gave back, held again.
-// Once every lane has run at once and ended, the state pool holds each
-// lane's buffers, its two cells with their decode tapes among them, and
-// gives them all back.
+// The lanes' pages are the runway's, which the start gave back, held again;
+// a windowed target's blocks take their window units' pages kWindowStride
+// apart past them, as the oracle lays them out (OracleBlocks), so that its
+// lanes' window tables are their own too. Once every lane has run at once
+// and ended, the state pool holds each lane's buffers, its two cells with
+// their decode tapes among them where its target has GDN layers, and gives
+// them all back.
 void testTheMostLanesServeAlike(const char *metallibPath) {
-  for (const bool moe : {false, true}) {
-    const test::TemporaryDirectory root(std::string("splash-most-lanes-") + (moe ? "moe" : "dense"));
+  // Past every base page the check takes at 64 lanes: from page 40, eight a
+  // request.
+  constexpr uint32_t kWindowStride = 1024;
+  // Muse Glimmer twice: at its family's default, bf16 activations, and as --activations auto starts it.
+  constexpr const char *kMuseGlimmerAuto = "Muse Glimmer on auto's activations";
+  for (const std::string what : {"dense", "MoE", "Muse Glimmer", kMuseGlimmerAuto}) {
+    const test::TemporaryDirectory root(std::string("splash-most-lanes-") +
+                                        (what == "dense" ? "dense" : what == "MoE" ? "moe" : "muse-glimmer"));
     RuntimeResourcesConfig config =
-        moe ? moeConfig(metallibPath, root.path(), test::SyntheticFill::Hashed)
-            : loadableConfig(metallibPath, root.path(), "most-lanes-test", {}, test::SyntheticFill::Hashed);
+        what == "MoE"     ? moeConfig(metallibPath, root.path(), test::SyntheticFill::Hashed)
+        : what == "dense" ? loadableConfig(metallibPath, root.path(), "most-lanes-test", {}, test::SyntheticFill::Hashed)
+                          : test::museGlimmerConfig(metallibPath, root.path(), test::SyntheticFill::Hashed);
+    if (what == kMuseGlimmerAuto) config.int8Activations = ops::Int8Activations::On;
     config.lanes = model::ExecutionLimits::maximumBatchWidth;
     config.verifyRows = model::VerifyRows::All;
     std::string log;
@@ -2149,21 +2206,29 @@ void testTheMostLanesServeAlike(const char *metallibPath) {
     // The lanes' requests and pages, in service outside the engine.
     const test::ClaimScope claim(bootstrap->resources().memoryGovernor(), ClaimClass::InService);
     KvPool &pool = bootstrap->resources().kvPool();
-    const KvPool::RunwayHold runway(pool, pool.runwayPages());
+    const uint32_t unitPages = config.model.targetKvLayout.windowUnitPages();
+    const KvPool::RunwayHold runway(pool, unitPages ? (1 + unitPages) * kWindowStride : pool.runwayPages());
     std::vector<uint32_t> seed(1000);
     std::iota(seed.begin(), seed.end(), 11u);
-    test::requireBatchedLanesMatchReordered(executor, states, seed, [](ModelBatchItem each) {
+    // Each request's window tables, which its items view.
+    std::map<uint64_t, std::vector<std::vector<uint32_t>>> windows;
+    test::requireBatchedLanesMatchReordered(executor, states, seed, [&](ModelBatchItem each) {
       each.pageTableRevision = 1;
+      std::vector<std::vector<uint32_t>> &tables = windows[each.requestId];
+      tables.assign(unitPages, {});
+      for (uint32_t table = 0; table < unitPages; ++table)
+        for (const uint32_t page : each.pageTable) tables[table].push_back(page + (table + 1) * kWindowStride);
+      each.windowTables = tables;
       return each;
     });
-    const std::string what = moe ? "MoE" : "dense";
     require(bootstrap->resources().backend().pipelinesCreatedWhileServing() == 0,
             what + ": a cycle of the start's lanes created pipelines while serving: " + log);
     const uint64_t laneBytes = uint64_t{config.lanes} * states.layout().laneBytes();
-    require(states.actualAllocatedBytes() == laneBytes && states.idleCells() == 2 * config.lanes,
+    const uint32_t cells = states.layout().target.layers ? 2 * config.lanes : 0;
+    require(states.actualAllocatedBytes() == laneBytes && states.idleCells() == cells,
             what + ": the pool holds " + std::to_string(states.actualAllocatedBytes()) + " bytes and " +
                 std::to_string(states.idleCells()) + " cells after every lane ran, not each lane's " +
-                std::to_string(laneBytes) + " and two cells");
+                std::to_string(laneBytes) + " and " + std::to_string(cells) + " cells");
     uint64_t released = 0;
     while (const uint64_t bytes = states.releaseOneIdle(false)) released += bytes;
     require(released == laneBytes && !states.actualAllocatedBytes(),
@@ -2859,6 +2924,7 @@ int main(int argc, char **argv) {
       testRuntimesOfOtherLanesWarm(argv[1]);
       testAPreparedWidthCreatesNothingWhileServing(argv[1]);
       testANarrowCausalDraftServes(argv[1]);
+      testASmallMuseGlimmerServes(argv[1]);
       testTheMostLanesServeAlike(argv[1]);
       testARelaunchKeepsTheLanesNote(argv[1]);
       testSpilledRuntimeBoundary(argv[1]);

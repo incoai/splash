@@ -202,14 +202,14 @@ metal::InlineVector<PrefillSegments, kFusedSegments> prefillSegments(const Proje
   return dispatches;
 }
 
-// The gate tensor of a gate/up pair that runs as two passes, whose gate pass
-// runs its tile's kernel of the gate's format: F32 or BF16 rows have none (no
-// source instantiates gguf_decode_f32_m8).
+// The gate tensor of a gate/up pair that runs as two passes, its one segment
+// (Linear::addPlan), whose gate pass runs its tile's kernel of the gate's
+// format: F32 or BF16 rows have none (no source instantiates
+// gguf_decode_f32_m8).
 const QuantizedSegment &gateTensor(const Projection &gate) {
-  const std::vector<QuantizedSegment> &gates = gate.blocks().segments;
-  if (gates.size() != 1) throw std::invalid_argument("block gate/up takes single tensors");
-  if (gates.front().isFloat()) throw std::invalid_argument("float segments take no epilogue");
-  return gates.front();
+  const QuantizedSegment &tensor = gate.blocks().segments.front();
+  if (tensor.isFloat()) throw std::invalid_argument("float segments take no epilogue");
+  return tensor;
 }
 
 // A single tensor's decode dispatches through `tensor(segment, epilogue
@@ -227,13 +227,14 @@ void addDecodeTensor(const LinearBuffers &b, LinearEpilogue epilogue, const Quan
   tensor(segment, epilogueSuffix(LinearEpilogue::UpWithGate), b.output, b.gateScratch);
 }
 
-// The gate and up tensors of a one-pass gate/up: single tensors of one format.
+// The gate and up tensors of a one-pass gate/up, each its projection's one
+// segment (Linear::addPlan), of one format: its kernels decode both in the up's.
 std::pair<const QuantizedSegment &, const QuantizedSegment &> onePassTensors(const Projection &up,
                                                                              const Projection &gate) {
-  const std::vector<QuantizedSegment> &ups = up.blocks().segments, &gates = gate.blocks().segments;
-  if (ups.size() != 1 || gates.size() != 1 || gates.front().formatId != ups.front().formatId)
-    throw std::invalid_argument("a one-pass block gate/up takes single tensors of one format");
-  return {gates.front(), ups.front()};
+  const QuantizedSegment &g = gate.blocks().segments.front(), &u = up.blocks().segments.front();
+  if (g.formatId != u.formatId)
+    throw std::invalid_argument("a one-pass block gate/up takes a gate and an up of one format");
+  return {g, u};
 }
 
 } // namespace
@@ -304,6 +305,11 @@ void LinearPlan::requireConfiguration() const {
   }
   if (c.tile == LinearTile::GgufPrefill || c.tile == LinearTile::GgufPrefillInt8) {
     if (c.splits != 1) throw std::invalid_argument("invalid block prefill configuration");
+    // The int8 prefill tile has no gate pass (addGgufPrefillInt8): a SwiGLU's gate and up run plans of their own on
+    // it, the up's on its gate's codes. Selection plans no pair there: a pair's rows are the decode tiles' (validate),
+    // and the tile runs only past them (selectProjection, decodeTileRows).
+    if (c.tile == LinearTile::GgufPrefillInt8 && workload_.epilogue == LinearEpilogue::GateUp)
+      throw std::invalid_argument("the int8 prefill tile runs no gate/up pair: it has no gate pass");
     return;
   }
   if (!c.validSplits() || !stagedTakesSplits(k, c.splits))
@@ -476,6 +482,21 @@ void Linear::addGguf(metal::CommandGraph &graph, const LinearBuffers &b,
     addGguf(graph, rotated, plain, plan, gate);
     return;
   }
+  if (segments.size() > kFusedSegments) {
+    // A fused dispatch runs up to three segments (GgufDecodeFusedParams): a projection of more (Muse Glimmer's
+    // attention input of queries, gates, keys and values of four types) runs its segments three at a time, each view
+    // (Projection::segmentView) its tile's dispatches over its own columns at the plan, the rest reading the input
+    // the first one prepares, the register tile's table or the int8 prefill tile's codes. A gate/up pair takes single
+    // tensors (Linear::addPlan), so the parts take no gate.
+    const LinearTile tile = plan.configuration().tile;
+    LinearBuffers part = b;
+    for (size_t first = 0; first < segments.size(); first += kFusedSegments) {
+      addGguf(graph, part, p.segmentView(first, kFusedSegments), plan, nullptr);
+      if (tile == LinearTile::GgufRegister) part.prepared = {b.input, LinearInput::Table16};
+      if (tile == LinearTile::GgufPrefillInt8) part.prepared = {b.input, LinearInput::Int8};
+    }
+    return;
+  }
   switch (plan.configuration().tile) {
   case LinearTile::GgufRegister: addGgufRegister(graph, b, p, plan, gate); break;
   case LinearTile::GgufStaged: addGgufStaged(graph, b, p, plan, gate); break;
@@ -570,8 +591,6 @@ void Linear::addGgufStaged(metal::CommandGraph &graph, const LinearBuffers &b,
     fused();
     return;
   }
-  if (w.epilogue == LinearEpilogue::GateUp && segments.size() != 1)
-    throw std::invalid_argument("block gate/up takes single tensors");
   for (const QuantizedSegment &s : segments) addDecodeTensor(b, w.epilogue, s, gate, tensor);
 }
 
@@ -666,10 +685,13 @@ void Linear::addGgufPrefill(metal::CommandGraph &graph, const LinearBuffers &b,
 // and scales, unless it holds them from the plan before over the same rows
 // (b.prepared: a SwiGLU's gate for its up), then a GEMM dispatch per format
 // over its segments' columns (prefillSegments) and the chunk's row tiles,
-// stacked in its threadgroups (int8PrefillStack), at every epilogue, on a
-// grid GGUF_PREFILL_INT8_GRID threadgroups wide
-// (kernels/prefill/gguf_prefill_int8.metal); a view of leading inputs reads
-// its planes' rows at their own stride.
+// stacked in its threadgroups (int8PrefillStack), on a grid
+// GGUF_PREFILL_INT8_GRID threadgroups wide
+// (kernels/prefill/gguf_prefill_int8.metal). It runs a plain, residual or
+// up-with-gate epilogue (its _a, _r and _g kernels); LinearPlan refuses it a
+// gate/up pair, which it has no gate pass for, and the hyper-connection low
+// step and mix. A view of leading inputs reads its planes' rows at their own
+// stride.
 void Linear::addGgufPrefillInt8(metal::CommandGraph &graph, const LinearBuffers &b, const Projection &p,
                                 const LinearPlan &plan) const {
   const LinearWorkload w = plan.workload();

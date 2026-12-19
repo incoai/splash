@@ -25,6 +25,30 @@ def tokenizable(text):
     return _SURROGATE.sub("\ufffd", text)
 
 
+def load_tokenizer(directory):
+    """The tokenizer of an installation's tokenizer folder, from its files
+    alone and without a repository's code, its pre-tokenizer the folder's
+    own. transformers repairs the split pattern of a Mistral tokenizer
+    (fix_mistral_regex), and takes a folder of a large vocabulary for one
+    where the config.json beside it states no transformers_version, which
+    the configuration the installer derives from a GGUF does not state: any
+    GGUF installation's. Left unsaid, the repair only warns that the
+    tokenizer wants it, and changes nothing; asked for, it sets Mistral's
+    pattern in place of the folder's, which splits digits and contractions
+    otherwise, and a later default could ask. No tokenizer Splash serves is
+    Mistral's: the load says so."""
+    # Imported here: transformers takes 0.35-0.75 s, which a start spends
+    # while its engine loads.
+    from transformers import AutoTokenizer
+
+    return AutoTokenizer.from_pretrained(
+        directory,
+        local_files_only=True,
+        trust_remote_code=False,
+        fix_mistral_regex=False,
+    )
+
+
 # The mark PromptTokenizer.quote sets after the first character of an added
 # token that begins in what a client sent: a text no request can hold, as its
 # 128 random bits are drawn when the server starts, and of characters that a

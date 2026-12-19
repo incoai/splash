@@ -17,6 +17,7 @@
 #include "model/SpilledKvReads.hpp"
 #include "model/StepCosts.hpp"
 #include "model/StepScratch.hpp"
+#include "model/Thinking.hpp"
 #include "model/VerifyBudget.hpp"
 #include "model/WorkFormulas.hpp"
 
@@ -332,6 +333,9 @@ struct Runtime::Impl {
     uint32_t gridWidth = 0;
     uint32_t contentHeight = 0;
     uint32_t contentWidth = 0;
+    // A video's group's frames and pool (ImageSpan::frames).
+    uint32_t frames = 1;
+    uint32_t pool = 1;
 
     bool operator==(const ImageKey &) const = default;
   };
@@ -384,27 +388,15 @@ struct Runtime::Impl {
     // RequestFlag bits.
     uint32_t flags = 0;
     std::optional<uint32_t> pendingToken;
-    // While the request thinks under a budget (ModelRequest::thinkingBudget),
-    // that budget with the thinking tokens it may still select and, once
-    // they ran out, the tokens of its end it selected; none once thinking
-    // ended. A budget whose model opens its thinking itself
-    // (ThinkingBudget::start) is open from a block's opening to its close,
-    // and while it waits for the block its output begins with, holds the
-    // opening's tokens the output selected; one whose model opens its
-    // thinking again after text (RequestThinkingReturns) stays for the whole
-    // output.
-    struct Thinking final {
-      ThinkingBudget budget;
-      uint32_t endSelected = 0;
-      bool open = true;
-      uint32_t startSelected = 0;
-    };
+    // Its thinking under its budget (ModelRequest::thinkingBudget), none
+    // once thinking ended or without a budget.
     std::optional<Thinking> thinking;
     // A constrained request's final prompt row, held from its prompt's end
     // until its first token is selected under its first mask, suspensions
-    // included. Composite cache state never stores it; every cache hit
-    // replays one input token and regenerates this value.
-    std::vector<uint16_t> finalTargetHidden;
+    // included, as its bytes in the residual stream's element, bf16 or fp32
+    // (streamRowBytes). Composite cache state never stores it; every cache
+    // hit replays one input token and regenerates this value.
+    std::vector<uint8_t> finalTargetHidden;
     std::array<float, kSamplingUniformCount> cycleUniforms{};
     // A decode cycle's noise, with which a sampled lane's draft draws the
     // children of its tree's rows (ops::DraftTreeLane).
@@ -547,6 +539,10 @@ struct Runtime::Impl {
 
   MetalBackend &backend;
   const LoadedModel &model;
+  // Whether the target's image rows take their tokens' positions
+  // (QwenHybridLayout::sequentialImagePositions), not M-RoPE's.
+  const bool sequentialImagePositions =
+      std::visit([](const auto &layout) { return layout.sequentialImagePositions; }, model.descriptor.target);
   const RuntimeGeometry geometry;
   const ops::ExecutionPlans &operators;
   kv::PageStorage &kvPages;
@@ -849,7 +845,7 @@ struct Runtime::Impl {
         draftHead(withoutLora(targetModel->vocabularyProjection())),
         draftModel(value.model.draft, value.backend, operators,
                    targetModel->vocabularyProjection().lora ? draftHead : targetModel->vocabularyProjection(),
-                   geometry.target.draftVocabulary, geometry.target.logitFinish(), geometry.target.stopTokens,
+                   geometry.target.draftVocabulary, geometry.target.draftLogitFinish(), geometry.target.stopTokens,
                    geometry.target.narrowDraftVocabulary),
         aneFfn(value.aneFfn), blockCache(value.blockCache), historyStream(value.historyStream),
         limits(splash::model::commandLimits(geometry, aneFfn ? aneFfn->minimumRows() : 0)) {
@@ -959,7 +955,9 @@ struct Runtime::Impl {
   // engine meanwhile; compile them now. A sampled, penalized and constrained
   // lane whose thinking budget ran out and that excludes a token, and a
   // greedy one, reach every kernel the first-token and verify selections and
-  // the drafts they verify dispatch.
+  // the drafts they verify dispatch, and a greedy lane that excludes a
+  // header's recipient after the header's start, beside a greedy one, the
+  // exclusion such a lane dispatches instead (RequestThinkingHeader).
   void preparePolicyPipelines() const {
     const std::array<uint32_t, 1> end{};
     const ops::SamplingPolicy sampled{
@@ -971,9 +969,10 @@ struct Runtime::Impl {
         .minP = 0.05F,
         .thinkingCutoff = ops::ThinkingCutoff{.end = end},
         .excludedToken = 0};
-    const std::array<ops::SamplingPolicy, 2> policies{sampled, {}};
+    const ops::SamplingPolicy header{.excludedToken = 0, .excludedAfter = end, .excludedAfterRead = 1};
+    const std::array<ops::SamplingPolicy, 4> policies{sampled, {}, header, {}};
     const std::array<uint32_t, 2> stateLanes{0, 1};
-    // Both policies in one command of two lanes, or one after the other on a
+    // Two policies in one command of two lanes, or one after the other on a
     // runtime of one.
     const uint32_t lanes = std::min<uint32_t>(2, geometry.target.lanes);
     CommandGraph graph;
@@ -1001,16 +1000,21 @@ struct Runtime::Impl {
 
   // Qwen3.5 M-RoPE: text rows advance one counter shared by all three axes;
   // an image's rows spread over (t, h, w) from the counter at the image start
-  // and the counter then advances by max(merged height, merged width).
-  static std::array<uint32_t, 3> ropePosition(const Request &entry,
-                                              uint64_t logical) {
+  // and the counter then advances by max(merged height, merged width). A
+  // target whose image rows take their tokens' positions
+  // (sequentialImagePositions) rotates every row at its index on all three.
+  std::array<uint32_t, 3> ropePosition(const Request &entry, uint64_t logical) const {
+    if (sequentialImagePositions) {
+      const auto position = static_cast<uint32_t>(logical);
+      return {position, position, position};
+    }
     int64_t delta = 0;
     for (const ImageState &image : entry.images) {
       const ImageSpan &span = image.span;
       if (logical < span.offset)
         break;
-      const uint32_t mergedHeight = span.gridHeight / 2;
-      const uint32_t mergedWidth = span.gridWidth / 2;
+      const uint32_t mergedHeight = span.gridHeight / (2 * span.pool);
+      const uint32_t mergedWidth = span.gridWidth / (2 * span.pool);
       const uint32_t start =
           static_cast<uint32_t>(static_cast<int64_t>(span.offset) + delta);
       if (logical < span.end()) {
@@ -1035,7 +1039,8 @@ struct Runtime::Impl {
   uint64_t pixelBytes(const ImageSpan &span) const { return span.pixelBytes(model.descriptor.vision.patchSize); }
 
   static ImageKey imageKey(const ImageSpan &span) noexcept {
-    return {span.digestLo, span.digestHi, span.gridHeight, span.gridWidth, span.contentHeight, span.contentWidth};
+    return {span.digestLo, span.digestHi,     span.gridHeight, span.gridWidth,
+            span.contentHeight, span.contentWidth, span.frames, span.pool};
   }
 
   // The rows of an identical image that something still holds, moved to the
@@ -1371,7 +1376,7 @@ struct Runtime::Impl {
       const QwenTargetImageRows run{rowBegin + static_cast<uint32_t>(begin - chunkBegin),
                                     static_cast<uint32_t>(end - begin)};
       ops::RowCopy::add(graph, rows.embeddings, {static_cast<uint32_t>(begin - image.span.offset), width, 0}, hidden,
-                        {run.begin, width, 0}, run.rows, width);
+                        {run.begin, width, 0, geometry.target.residualElement()}, run.rows, width);
       runs.push_back(run);
     }
     return runs;
@@ -1539,10 +1544,15 @@ struct Runtime::Impl {
   // A constrained lane keeps its final prompt row, which prefill leaves at
   // its lane's row of Hidden0, until its first mask arrives.
   void captureFinalHidden(Request &entry, uint32_t lane) const {
-    const uint16_t *source =
-        contents<uint16_t>(decodeArena->rows(TargetTensor::Hidden0, {lane, 1}), "target final hidden source");
-    entry.finalTargetHidden.assign(source,
-                                   source + geometry.target.hiddenSize);
+    const uint8_t *source =
+        contents<uint8_t>(decodeArena->rows(TargetTensor::Hidden0, {lane, 1}), "target final hidden source");
+    entry.finalTargetHidden.assign(source, source + streamRowBytes());
+  }
+
+  // The bytes of a row of the target's residual stream, of its element: what
+  // a constrained lane holds of its final prompt row.
+  [[nodiscard]] uint64_t streamRowBytes() const noexcept {
+    return uint64_t{geometry.target.hiddenSize} * ops::elementBytes(geometry.target.residualElement());
   }
 
   static DispatchDraftCapturePlan
@@ -1622,59 +1632,19 @@ struct Runtime::Impl {
             entry.sampling.frequencyPenalty};
   }
 
-  // A constrained request's grammar admits the end of its thinking only where
-  // the thinking text may end, such as between whole characters. Until the
-  // end starts, it waits for a row whose mask admits its first token, and
-  // the request thinks past its budget meanwhile: a few tokens, such as the
-  // rest of a character the budget's last token began. The end's other
-  // tokens are text, which the grammar admits after its first.
-  static bool thinkingEndWaits(const Request &entry) noexcept {
-    return entry.constraint == ConstraintMode::TokenMask &&
-           !entry.thinking->endSelected;
-  }
-
-  // A selection's rows select the request's next tokens in order, so with n
-  // thinking tokens left, its row n starts the budget's end, and once none
-  // are left, its row 0 goes on with the end's tokens not yet selected; an
-  // end that waits (thinkingEndWaits) starts at the first of those rows
-  // whose mask admits it. Outside a block of a model that opens its
-  // thinking itself, nothing is cut, and once no thinking token is left, no
-  // row selects the opening's last token.
+  // Its request's selection, its thinking budget's cutoff and excluded token
+  // among it (thinkingPolicy).
   static ops::SamplingPolicy samplingPolicy(const Request &entry) noexcept {
-    std::optional<ops::ThinkingCutoff> cutoff;
-    uint32_t excludedToken = SPLASH_NO_TOKEN;
-    if (entry.thinking) {
-      const ThinkingBudget &budget = entry.thinking->budget;
-      if (entry.thinking->open)
-        cutoff = ops::ThinkingCutoff{
-            budget.tokens,
-            std::span(budget.end).subspan(entry.thinking->endSelected),
-            budget.alsoEnds, thinkingEndWaits(entry)};
-      else if (!budget.tokens)
-        excludedToken = budget.start.back();
-    }
-    return {entry.sampling.topK, entry.sampling.temperature,
-            entry.sampling.topP, entry.constraint == ConstraintMode::TokenMask,
-            (entry.flags & RequestIgnoreEndOfSequence) != 0 || thinksStrictly(entry),
-            samplingPenalties(entry), entry.sampling.minP, cutoff, excludedToken};
-  }
-
-  // A strictly thinking request selects no stop token while its thinking is
-  // open (RequestStrictThinking), and its acceptance retains no row past a
-  // token that ends it (thinkingEnds). So does a request whose model opens
-  // its thinking itself, which retains none past the opening's last token
-  // either, so that each of its cycles starts in or out of a block, as its
-  // cutoff and its excluded token (samplingPolicy) read it.
-  static bool thinksStrictly(const Request &entry) noexcept {
-    return (entry.flags & RequestStrictThinking) != 0 && entry.thinking && entry.thinking->open;
-  }
-  static ops::ThinkingEnds thinkingEnds(const Request &entry) noexcept {
-    if (!entry.thinking || (entry.thinking->budget.start.empty() && !thinksStrictly(entry)))
-      return {};
-    const ThinkingBudget &budget = entry.thinking->budget;
-    if (!entry.thinking->open)
-      return {budget.start.back(), SPLASH_NO_TOKEN};
-    return {budget.end.back(), budget.alsoEnds};
+    ops::SamplingPolicy policy{entry.sampling.topK,
+                               entry.sampling.temperature,
+                               entry.sampling.topP,
+                               entry.constraint == ConstraintMode::TokenMask,
+                               (entry.flags & RequestIgnoreEndOfSequence) != 0 ||
+                                   thinksStrictly(entry.thinking, entry.flags),
+                               samplingPenalties(entry),
+                               entry.sampling.minP};
+    thinkingPolicy(policy, entry.thinking, entry.flags, entry.constraint, entry.tokens, entry.pendingToken);
+    return policy;
   }
 
   ops::SamplingBuffers samplingBuffers(uint32_t lanes) const {
@@ -1741,52 +1711,16 @@ struct Runtime::Impl {
   }
 
   // The one place a token the target selected becomes the pending anchor:
-  // tokens are one step's selections in order, the new anchor last. The
-  // command that selected them has completed, and the next one that reads
-  // the lane's words is encoded after this. Each token counts against the
-  // thinking budget until one ends thinking, and once the budget ran out,
-  // it is the end's next token, or while the end waits (thinkingEndWaits),
-  // a thinking token past the budget; the cutoff (samplingPolicy) never lets
-  // thinking run past it otherwise. A budget whose model opens its thinking
-  // itself counts the tokens inside its block alone: it opens where the
-  // output begins with the opening and ends with the block, and an output
-  // that begins otherwise does not think under it. Where the model opens its
-  // thinking again after text, a block opens wherever the output selects
-  // the opening's last token and closes where thinking ends, either the
-  // last token of its selections (thinkingEnds), and leaves the thinking
-  // tokens it did not spend to the next.
+  // tokens are one step's selections in order, the new anchor last, each of
+  // which the request's thinking takes (commitThinking). The command that
+  // selected them has completed, and the next one that reads the lane's
+  // words is encoded after this.
   void commitSelected(Request &entry, std::span<const uint32_t> tokens) {
     if (tokens.empty())
       throw std::logic_error("no selected token to commit");
     if (samplingPenalties(entry).active())
       ops::Sampling::countPenaltyTokens(penaltyWords(entry.stateLane), tokens);
-    for (const uint32_t token : tokens) {
-      if (!entry.thinking)
-        break;
-      Request::Thinking &thinking = *entry.thinking;
-      ThinkingBudget &budget = thinking.budget;
-      const bool returns = (entry.flags & RequestThinkingReturns) != 0;
-      if (!thinking.open && returns) {
-        thinking.open = token == budget.start.back();
-      } else if (!thinking.open && token == budget.start[thinking.startSelected]) {
-        thinking.open = ++thinking.startSelected == budget.start.size();
-      } else if (!thinking.open) {
-        entry.thinking.reset();
-      } else if (token == budget.end.back() || token == budget.alsoEnds) {
-        if (returns) {
-          thinking.open = false;
-          thinking.endSelected = 0;
-        } else {
-          entry.thinking.reset();
-        }
-      } else if (budget.tokens) {
-        --budget.tokens;
-      } else if (token == budget.end[thinking.endSelected]) {
-        ++thinking.endSelected;
-      } else if (!thinkingEndWaits(entry)) {
-        throw std::logic_error("thinking went past its budget");
-      }
-    }
+    commitThinking(entry.thinking, entry.flags, entry.constraint, entry.tokens, entry.pendingToken, tokens);
     // The previous anchor and every selection before the new one are now
     // read (Request::tokens); its lookup index, which holds the previous
     // anchor, takes every selection.
@@ -1937,12 +1871,12 @@ struct Runtime::Impl {
       if (entry.decodeStage != DecodeStage::ApplyInitialMask ||
           entry.pendingToken ||
           entry.maskWords.size() != geometry.maskWords() ||
-          entry.finalTargetHidden.size() != geometry.target.hiddenSize) {
+          entry.finalTargetHidden.size() != streamRowBytes()) {
         throw std::logic_error("initial selection state is invalid");
       }
       std::ranges::copy(entry.finalTargetHidden,
-                        contents<uint16_t>(decodeArena->rows(TargetTensor::Hidden0, {lane, 1}),
-                                           "final prompt hidden"));
+                        contents<uint8_t>(decodeArena->rows(TargetTensor::Hidden0, {lane, 1}),
+                                          "final prompt hidden"));
       if (samplingEnabled(entry))
         uploadInitialUniform(entry, lane);
       uploadConstraintMasks(lane, entry.maskWords);
@@ -2028,10 +1962,11 @@ struct Runtime::Impl {
     uint32_t capturedRows = 0;
   };
 
-  MetalBuffer prefillU16(const MetalBuffer &tensor, uint32_t begin,
-                         uint32_t rows, uint32_t width) const {
-    return backend.view(tensor, bytesFor<uint16_t>(uint64_t{begin} * width),
-                        bytesFor<uint16_t>(uint64_t{rows} * width));
+  // Rows [begin, begin + rows) of a prefill's output rows (addPrefill), rows
+  // of the residual stream's element.
+  MetalBuffer prefillOutputRows(const MetalBuffer &tensor, uint32_t begin, uint32_t rows) const {
+    const uint64_t row = streamRowBytes();
+    return backend.view(tensor, begin * row, rows * row);
   }
 
   // The states a lane's command captures, ascending in (logicalPosition,
@@ -2123,8 +2058,8 @@ struct Runtime::Impl {
 
   // A request as the target reads it beyond a step's rows: its tokens, a
   // prefill's its prompt, and their RoPE positions.
-  static QwenTargetRequest targetRequest(const Request &entry) {
-    return {entry.tokens, [&entry](uint64_t logical) { return ropePosition(entry, logical); }};
+  QwenTargetRequest targetRequest(const Request &entry) const {
+    return {entry.tokens, [this, &entry](uint64_t logical) { return ropePosition(entry, logical); }};
   }
 
   // The states a sequence of `rows` rows captures inside them, in their
@@ -2478,11 +2413,15 @@ struct Runtime::Impl {
     MetalBuffer lastRow;
   };
 
-  // Whether every value of a BF16 row is finite.
-  static bool finiteRow(const MetalBuffer &row) {
+  // Whether every value of a row of the residual stream's element is
+  // finite: a bf16's bits are the top 16 of an fp32's.
+  bool finiteRow(const MetalBuffer &row) const {
     const uint16_t *bits = contents<uint16_t>(row, "final prefill row");
-    return std::none_of(bits, bits + row.sizeBytes() / sizeof(uint16_t),
-                        [](uint16_t value) { return (value & 0x7F80) == 0x7F80; });
+    const uint64_t words = row.sizeBytes() / sizeof(uint16_t),
+                   step = ops::elementBytes(geometry.target.residualElement()) / sizeof(uint16_t);
+    for (uint64_t top = step - 1; top < words; top += step)
+      if ((bits[top] & 0x7F80) == 0x7F80) return false;
+    return true;
   }
 
   // A lane whose command finishes its prompt copies the prompt's row of the
@@ -2497,9 +2436,9 @@ struct Runtime::Impl {
     if (entry.replayingGeneration || item.logicalPosition + item.tokenCount != entry.promptTokens)
       return std::nullopt;
     const uint32_t hidden = geometry.target.hiddenSize;
-    ops::RowCopy::add(graph, lastRow, {0, hidden, 0},
-                      decodeArena->rows(TargetTensor::Hidden0, {lane, 1}), {0, hidden, 0}, 1,
-                      hidden);
+    const ops::FloatOutput element = geometry.target.residualElement();
+    ops::RowCopy::add(graph, lastRow, {0, hidden, 0, element}, decodeArena->rows(TargetTensor::Hidden0, {lane, 1}),
+                      {0, hidden, 0, element}, 1, hidden);
     if (entry.constraint != ConstraintMode::None) return std::nullopt;
     const bool scoring = !entry.scoreTokens.empty();
     if (!scoring && samplingEnabled(entry)) uploadInitialUniform(entry, lane);
@@ -2652,7 +2591,7 @@ struct Runtime::Impl {
         const auto [c, s] = parts[lane].back();
         const PrefillSequence &last = chunks[c].sequences[s];
         const MetalBuffer lastRow =
-            prefillU16(finalHidden[c], last.rowBegin + last.part.tokenCount - 1, 1, geometry.target.hiddenSize);
+            prefillOutputRows(finalHidden[c], last.rowBegin + last.part.tokenCount - 1, 1);
         if (const auto selection = finishPrompt(graph, *entries[lane], items[lane], lastRow, lane))
           selections[selectionCount++] = *selection;
         outputs[lane].lastRow = lastRow;
@@ -2717,8 +2656,8 @@ struct Runtime::Impl {
   // Each lane's anchor's RoPE position, from which the target rotates its
   // verify rows by their depths in its tree (encodeBatchVerifyInput): its
   // pending token's, a text row after any image, whose three axes are one.
-  static std::array<uint32_t, kLaneCount> anchorPositions(std::span<Request *const> entries,
-                                                         std::span<const ModelBatchItem> items) {
+  std::array<uint32_t, kLaneCount> anchorPositions(std::span<Request *const> entries,
+                                                  std::span<const ModelBatchItem> items) const {
     std::array<uint32_t, kLaneCount> anchors{};
     for (size_t lane = 0; lane < entries.size(); ++lane)
       anchors[lane] = ropePosition(*entries[lane], items[lane].logicalPosition)[0];
@@ -3324,7 +3263,7 @@ struct Runtime::Impl {
     const uint32_t width = static_cast<uint32_t>(lanes.size());
     std::array<ops::ThinkingEnds, kLaneCount> ends{};
     for (uint32_t lane = 0; lane < width; ++lane)
-      ends[lane] = thinkingEnds(*lanes[lane]);
+      ends[lane] = thinkingEnds(lanes[lane]->thinking, lanes[lane]->flags);
     sampling.addAcceptance(
         graph,
         {decodeArena->batchSlice(DecodeTensor::InputTokens, width),
@@ -3789,7 +3728,7 @@ struct Runtime::Impl {
         CommandGraph target = impl_.newGraph(GraphSite::VerifyForward);
         const uint32_t width = static_cast<uint32_t>(lanes_.size());
         impl_.encodeBatchVerifyInput(target, step_,
-                                     anchorPositions(std::span(entries).first(lanes_.size()), items_));
+                                     impl_.anchorPositions(std::span(entries).first(lanes_.size()), items_));
         impl_.encodeBatchEmbedding(target, DecodeTensor::InputTokens,
                                    impl_.decodeArena->lanesRows(TargetTensor::Hidden0, width), width, step_.rows);
         impl_.encodeTargetDecodeForward(target, {entries.data(), lanes_.size()}, items_, step_, *reads_);
@@ -4040,13 +3979,7 @@ StateAdmission Runtime::beginAt(const ModelRequest &request, uint32_t stateLane)
   entry.sampling = request.sampling;
   entry.constraint = request.constraint;
   entry.flags = request.flags;
-  // A prompt that ends with the opening opened the block its output starts
-  // in.
-  if (request.thinkingBudget) {
-    const std::vector<uint32_t> &start = request.thinkingBudget->start;
-    entry.thinking = Impl::Request::Thinking{
-        *request.thinkingBudget, 0, start.empty() || request.prompt.back() == start.back()};
-  }
+  entry.thinking = startThinking(request.thinkingBudget, request.flags, request.prompt);
   entry.scoreTokens.assign(request.scoreTokens.begin(),
                            request.scoreTokens.end());
   std::vector<Impl::ImageState> images;
@@ -4252,7 +4185,7 @@ Runtime::prefillAsync(const BatchPlan &plan,
     // lane commits nothing of the chunk.
     std::array<bool, kLaneCount> finite{};
     for (uint32_t lane = 0; lane < items.size(); ++lane)
-      finite[lane] = Impl::finiteRow(outputs[lane].lastRow);
+      finite[lane] = impl->finiteRow(outputs[lane].lastRow);
 
     std::vector<ModelStepResult> results;
     results.reserve(items.size());
@@ -4604,7 +4537,7 @@ Runtime::decodeAsync(const BatchPlan &plan,
   CommandGraph target = impl_->newGraph(Impl::GraphSite::DecodeTarget);
   const auto targetPart = [&] {
     impl_->targetModel->startVerifyReads();
-    impl_->encodeBatchVerifyInput(target, step, Impl::anchorPositions(entries, items));
+    impl_->encodeBatchVerifyInput(target, step, impl_->anchorPositions(entries, items));
     impl_->encodeBatchEmbedding(target, DecodeTensor::InputTokens,
                                 impl_->decodeArena->lanesRows(TargetTensor::Hidden0, width), width, step.rows);
     impl_->encodeTargetDecodeForward(target, entries, items, step, *reads);
@@ -5559,6 +5492,11 @@ std::span<const float> RuntimeInstrumentation::lastLogits(const Runtime &runtime
 std::span<const uint16_t> RuntimeInstrumentation::lastCapturedRows(const Runtime &runtime, uint32_t chunk) {
   const MetalBuffer captured = runtime.impl_->prefillArena->get(PrefillTensor::Captured, chunk);
   return {contents<uint16_t>(captured, "captured target rows"), captured.sizeBytes() / sizeof(uint16_t)};
+}
+
+std::span<const uint32_t> RuntimeInstrumentation::lastTargetPositions(const Runtime &runtime, uint32_t chunk) {
+  const MetalBuffer positions = runtime.impl_->prefillArena->get(PrefillTensor::TargetPositions, chunk);
+  return {contents<uint32_t>(positions, "target RoPE positions"), positions.sizeBytes() / sizeof(uint32_t)};
 }
 
 // The selector's buffers (Impl::encodeDraftBatchGraph): its candidates and

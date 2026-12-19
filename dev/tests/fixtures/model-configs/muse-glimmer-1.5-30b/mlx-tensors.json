@@ -1,0 +1,17 @@
+[
+  ["lm_head.weight", "BF16", [202048, 6656]],
+  ["model.language_model.embed_tokens.weight", "BF16", [202048, 6656]],
+  ["model.language_model.layers.N.input_layernorm.weight", "BF16", [6656], [[0, 52, 1]]],
+  ["model.language_model.layers.N.mlp.down_proj.weight", "BF16", [6656, 19968], [[0, 52, 1]]],
+  ["model.language_model.layers.N.mlp.gate_proj.weight", "BF16", [19968, 6656], [[0, 52, 1]]],
+  ["model.language_model.layers.N.mlp.up_proj.weight", "BF16", [19968, 6656], [[0, 52, 1]]],
+  ["model.language_model.layers.N.post_attention_layernorm.weight", "BF16", [6656], [[0, 52, 1]]],
+  ["model.language_model.layers.N.post_feedforward_layernorm.weight", "BF16", [6656], [[0, 52, 1]]],
+  ["model.language_model.layers.N.pre_feedforward_layernorm.weight", "BF16", [6656], [[0, 52, 1]]],
+  ["model.language_model.layers.N.self_attn.gate_proj.weight", "BF16", [4096, 6656], [[0, 52, 1]]],
+  ["model.language_model.layers.N.self_attn.k_proj.weight", "BF16", [256, 6656], [[0, 52, 1]]],
+  ["model.language_model.layers.N.self_attn.o_proj.weight", "BF16", [6656, 4096], [[0, 52, 1]]],
+  ["model.language_model.layers.N.self_attn.q_proj.weight", "BF16", [4096, 6656], [[0, 52, 1]]],
+  ["model.language_model.layers.N.self_attn.v_proj.weight", "BF16", [256, 6656], [[0, 52, 1]]],
+  ["model.language_model.norm.weight", "BF16", [6656]]
+]

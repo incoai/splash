@@ -160,6 +160,9 @@ void testServerCommandLines(const char *path) {
       // 4194304 / (16 x 16) patches, so the server leaves it out.
       {"image_patches_default",
        [](NativeArguments &read) { read.maxImagePatches = 16384; }},
+      // A family whose server takes video states its video format's most:
+      // Muse Glimmer's 600 frames of 256 tokens of 56 x 56 RGB pixels.
+      {"video_muse_glimmer", [](NativeArguments &read) { read.maxVideoBytes = 1'445'068'800; }},
       {"idle_sleep", [](NativeArguments &read) { read.preventIdleSleep = false; }},
       {"disable_ane", [](NativeArguments &read) { read.neuralEngine = false; }},
       {"recalibrate_ane", [](NativeArguments &read) { read.recalibrateAne = true; }},
@@ -228,7 +231,7 @@ void testServerCommandLines(const char *path) {
            read.exactCachedStates == meant.exactCachedStates &&
            read.decodeShare == meant.decodeShare && read.decodeGapMilliseconds == meant.decodeGapMilliseconds &&
            read.gpuSharePercent == meant.gpuSharePercent &&
-           read.maxImagePatches == meant.maxImagePatches &&
+           read.maxImagePatches == meant.maxImagePatches && read.maxVideoBytes == meant.maxVideoBytes &&
            read.idleReleaseSeconds == meant.idleReleaseSeconds &&
            read.preventIdleSleep == meant.preventIdleSleep &&
            read.neuralEngine == meant.neuralEngine && read.recalibrateAne == meant.recalibrateAne &&
@@ -346,6 +349,8 @@ void testRefusals() {
   for (const char *patches : {"0", "6", "16388"})
     refuses({"auto", "auto", "--max-image-patches", patches},
             "--max-image-patches requires a positive multiple of 4");
+  for (const char *bytes : {"0", "-1", "1.5G", ""})
+    refuses({"auto", "auto", "--max-video-bytes", bytes}, "--max-video-bytes requires a positive integer byte count");
   // The server passes seconds: a duration's unit is its to resolve.
   for (const char *release : {"0", "-1", "30m", "inf"})
     refuses({"auto", "auto", "--idle-release", release},

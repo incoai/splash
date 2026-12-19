@@ -644,6 +644,32 @@ class ServerMainTests(unittest.TestCase):
             api.main()
             self.assertEqual(api.Frontend.call_args.kwargs["reasoning_effort"], "none")
 
+    def test_a_video_s_frames_are_served_within_the_pixel_cap(self):
+        """The engine holds a video's groups to the patches --max-image-pixels
+        allows, as it holds an image: under a lower cap the frontend resizes
+        a frame into fewer tokens, and the engine stages a video of them."""
+        for args, tokens, staged in (
+            (main_args(), 256, "1445068800"),
+            (main_args(max_image_pixels=65536), 16, "90316800"),
+        ):
+            with self.subTest(max_image_pixels=args.max_image_pixels):
+                runtime = mock.Mock()
+                runtime.capabilities = engine_ready(131072)
+                with contextlib.ExitStack() as stack:
+                    for patch in self.main_starting(
+                        args, runtime, family="Muse-Glimmer-1.5-30B"
+                    ):
+                        stack.enter_context(patch)
+                    stack.enter_context(mock.patch.object(api, "check_capabilities"))
+                    stack.enter_context(mock.patch.object(api, "print_status"))
+                    api.main()
+                    served = api.Frontend.call_args.kwargs["video_format"]
+                    command = api.engine_runtime.MultiplexedRuntime.call_args.args[0]
+                self.assertEqual(served.frame_tokens, tokens)
+                self.assertEqual(
+                    command[command.index("--max-video-bytes") + 1], staged
+                )
+
     def test_a_port_the_server_cannot_bind_is_recorded_as_the_port(self):
         record = Path(self.enterContext(tempfile.TemporaryDirectory())) / "s.json"
         with contextlib.ExitStack() as stack:
@@ -1249,7 +1275,10 @@ class ServerMainTests(unittest.TestCase):
         # The tokenizer and every engine, a relaunched one too, are the
         # assembly's the link named, wherever the link points later.
         tokenizer.assert_called_once_with(
-            served / "tokenizer", local_files_only=True, trust_remote_code=False
+            served / "tokenizer",
+            local_files_only=True,
+            trust_remote_code=False,
+            fix_mistral_regex=False,
         )
         command = runtime_type.call_args.args[0]
         relaunch = runtime_type.call_args.kwargs["relaunch_command"]

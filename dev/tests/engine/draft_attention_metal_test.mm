@@ -82,7 +82,8 @@ constexpr float kScale = 0.08838834765F;
 // Qwen3.5-122B-A10B (32 query heads over 8 KV heads, the block seen whole):
 // one convolution kernel takes every hidden width. Then RadixArk's
 // Qwen4-35B-A3B draft (16 over 2, causal), and the other two pairings of
-// heads and causality, so every attention core instantiation runs.
+// heads and causality, so every attention core instantiation runs; and Muse
+// Glimmer's draft, 32 over 8 at 6656, whose q/k norms are of epsilon 1e-5.
 constexpr std::array kShapes{
     DraftAttentionShape{5120, 1280, 6144, 4096, 32, 8, 128},
     DraftAttentionShape{2560, 640, 6144, 4096, 32, 8, 128},
@@ -90,7 +91,8 @@ constexpr std::array kShapes{
     DraftAttentionShape{3072, 768, 6144, 4096, 32, 8, 128},
     DraftAttentionShape{2048, 512, 2560, 2048, 16, 2, 128, true},
     DraftAttentionShape{2048, 512, 2560, 2048, 16, 2, 128, false},
-    DraftAttentionShape{2048, 512, 6144, 4096, 32, 8, 128, true}};
+    DraftAttentionShape{2048, 512, 6144, 4096, 32, 8, 128, true},
+    DraftAttentionShape{6656, 1664, 6144, 4096, 32, 8, 128, false, SPLASH_RMS_EPSILON_E5}};
 
 // A shape's query groups, and the KV head whose keys and values group
 // `group`'s four query heads read.
@@ -130,6 +132,17 @@ MetalBuffer randomBfloat(MetalBackend &backend, uint64_t count, Random &random,
   for (uint64_t index = 0; index < count; ++index)
     values[index] = floatToBf16(random.unit());
   return buffer;
+}
+
+// Scales every `every`-th row of `width` values, from row `first` on, by
+// 2^-10: a head of such a row has a mean square of about 3e-7, below every
+// epsilon a norm is compiled for, so that its norm is the epsilon's and a
+// kernel that computed another's is off by half or more.
+void shrinkRows(const MetalBuffer &buffer, uint64_t width, uint64_t first, uint64_t every) {
+  auto *values = static_cast<uint16_t *>(buffer.contents());
+  for (uint64_t row = first; (row + 1) * width * 2 <= buffer.sizeBytes(); row += every)
+    for (uint64_t index = row * width; index < (row + 1) * width; ++index)
+      values[index] = floatToBf16(bf16ToFloat(values[index]) * 0x1p-10F);
 }
 
 // Reference for one lane and query group: every row attends to the ring
@@ -469,6 +482,16 @@ void planGeometry() {
   rejects([&] { (void)DraftAttention::plan(unsupported, 1, kSplits); },
           "unsupported compiled draft attention shape",
           "a draft shape without a compiled kernel was accepted");
+  // The q/k norms' epsilon is one their kernels are compiled for: 1e-5 for
+  // the first pair of heads alone, and no other but SPLASH_RMS_EPSILON.
+  for (const auto &[shape, epsilon] :
+       {std::pair{kShapes[4], SPLASH_RMS_EPSILON_E5}, std::pair{kShapes[0], SPLASH_RMS_EPSILON_E8},
+        std::pair{kShapes[0], 1e-7}}) {
+    auto other = shape;
+    other.epsilon = epsilon;
+    rejects([&] { (void)DraftAttention::plan(other, 1, kSplits); }, "unsupported compiled draft attention shape",
+            "a draft whose q/k norms no kernel computes was accepted");
+  }
   // Head pairs the kernels are not built for, with widths that agree with
   // their heads: 16 over 8, 32 over 2 and 8 over 2.
   for (const auto &[query, kv] : std::array<std::pair<uint32_t, uint32_t>, 3>{{{16, 8}, {32, 2}, {8, 2}}}) {
@@ -517,6 +540,8 @@ void surroundingPhases(MetalBackend &backend, DraftAttentionShape shape,
 
   Random random(0x5eed1234 + shape.hiddenSize + lanes);
   const auto qkv = randomBfloat(backend, workspace.qkvBytes / 2, random, "QKV");
+  // Each lane's last row is tiny, where the epsilon makes its heads' norms.
+  shrinkRows(qkv, shape.qkvSize, kRows - 1, kRows);
   const auto queries = allocate(workspace.groupedQueriesBytes);
   const auto queryKeys = allocate(workspace.queryKeysBytes);
   const auto queryValues = allocate(workspace.queryValuesBytes);
@@ -582,8 +607,13 @@ void surroundingPhases(MetalBackend &backend, DraftAttentionShape shape,
   require(std::equal(originalQkv.begin(), originalQkv.end(),
                      static_cast<const uint16_t *>(qkv.contents())),
           "draft prepare wrote its QKV input");
-  // Every query and key head RMS-normalized (unit norm weights), rounded to
-  // bf16 and rotated, and every value head copied. A rotated value is within
+  require(graph.dispatches()[0].pipelineName ==
+              std::string("draft_attention_qkv") + (shape.queryHeads == 16 ? "_q16kv2" : "") +
+                  (shape.epsilon == SPLASH_RMS_EPSILON ? "" : "_e5"),
+          "draft prepare runs another head pair's kernel, or another epsilon's");
+  // Every query and key head RMS-normalized by the shape's epsilon (unit norm
+  // weights), rounded to bf16 and rotated, and every value head copied. A
+  // rotated value is within
   // an ulp of the fp64 rotation of the bf16-rounded norms plus an ulp of the
   // larger input, which covers fp32 rounding a norm to its other neighbour.
   const uint32_t kPacked = shape.qkvSize, kAttention = shape.attentionSize, kKvHeads = shape.kvHeads;
@@ -602,7 +632,7 @@ void surroundingPhases(MetalBackend &backend, DraftAttentionShape shape,
         double squares = 0;
         for (uint32_t d = 0; d < kHeadDim; ++d)
           squares += double(bf16ToFloat(source[d])) * bf16ToFloat(source[d]);
-        const double inverse = 1 / std::sqrt(squares / kHeadDim + SPLASH_RMS_EPSILON);
+        const double inverse = 1 / std::sqrt(squares / kHeadDim + shape.epsilon);
         for (uint32_t d = 0; d < kPairs; ++d) {
           const double first = bf16ToFloat(
               floatToBf16(float(bf16ToFloat(source[d]) * inverse)));
@@ -669,12 +699,13 @@ void surroundingPhases(MetalBackend &backend, DraftAttentionShape shape,
     }
 }
 
-// The context writers against a CPU ring: a row's key is RMS-normalized,
-// scaled by the key norm and rotated, its value copied, into slot
-// position % 2048 of each KV head's ring (keys [head][slot][dim], values
-// [head][dim][slot]); every other slot keeps its bits. The prefill writes
-// its rows from a start position, the commit each lane's retained verify
-// rows (at most eight). The buffers hold exactly what the writers read.
+// The context writers against a CPU ring: a row's key is RMS-normalized by
+// the shape's epsilon, scaled by the key norm and rotated, its value copied,
+// into slot position % 2048 of each KV head's ring (keys [head][slot][dim],
+// values [head][dim][slot]); every other slot keeps its bits. The prefill
+// writes its rows from a start position, the commit each lane's retained
+// verify rows (at most eight). Every third row is tiny, where the epsilon
+// makes its keys' norms. The buffers hold exactly what the writers read.
 void contextWriters(MetalBackend &backend, DraftAttentionShape shape) {
   // A context row holds its keys, then its values.
   const uint32_t kKvHeads = shape.kvHeads, kRowWidth = shape.qkvSize - shape.attentionSize, kKeyColumn = 0,
@@ -719,7 +750,7 @@ void contextWriters(MetalBackend &backend, DraftAttentionShape shape) {
         for (uint32_t d = 0; d < kHeadDim; ++d)
           square += bf16ToFloat(key[d]) * bf16ToFloat(key[d]);
         const float inverse =
-            1.0F / std::sqrt(square / kHeadDim + float(SPLASH_RMS_EPSILON));
+            1.0F / std::sqrt(square / kHeadDim + float(shape.epsilon));
         std::array<float, kHeadDim> normalized;
         for (uint32_t d = 0; d < kHeadDim; ++d)
           normalized[d] = bf16ToFloat(
@@ -756,6 +787,7 @@ void contextWriters(MetalBackend &backend, DraftAttentionShape shape) {
   constexpr uint32_t kTokens = 37, kStart = 6130;
   const MetalBuffer kv = randomBfloat(backend, uint64_t{kTokens} * kRowWidth,
                                       random, "draft context kv");
+  shrinkRows(kv, kRowWidth, 1, 3);
   const MetalBuffer ropeCos = table(kTokens, false),
                     ropeSin = table(kTokens, true);
   const MetalBuffer keys = ring(), values = ring();
@@ -776,6 +808,7 @@ void contextWriters(MetalBackend &backend, DraftAttentionShape shape) {
   const MetalBuffer laneKv =
       randomBfloat(backend, uint64_t{kCommitLanes} * kRows * kRowWidth, random,
                    "draft lane kv");
+  shrinkRows(laneKv, kRowWidth, 1, 3);
   const MetalBuffer laneCos = table(kCommitLanes * kRopeRows, false),
                     laneSin = table(kCommitLanes * kRopeRows, true);
   MetalBuffer retainedRows = backend.allocateBuffer(

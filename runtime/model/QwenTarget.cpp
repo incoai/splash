@@ -91,7 +91,7 @@ QwenTarget::QwenTarget(const QwenTargetWeightsBase &weights, const QwenTargetGeo
 
 void QwenTarget::requireSharedAttention() const {
   if (!ops::PagedAttention::compiles(geometry_.attentionQueryHeads, geometry_.kvLayout, geometry_.attentionGate,
-                                     geometry_.rotaryPairs))
+                                     geometry_.rotaryPairs, geometry_.attentionGatesAfterQueries))
     throw std::invalid_argument("no attention kernel for the target's output gate and RoPE");
 }
 
@@ -127,12 +127,12 @@ void QwenTarget::addEmbedding(metal::CommandGraph &graph,
                               metal::MetalBuffer hidden,
                               uint32_t rows) const {
   ops::Embedding::add(graph, std::move(tokens), weightsBase_.tokenEmbedding, std::move(hidden),
-                      rows);
+                      rows, geometry_.residualElement());
 }
 
 void QwenTarget::addDraftEmbedding(metal::CommandGraph &graph, metal::MetalBuffer tokens, metal::MetalBuffer hidden,
                                    uint32_t rows) const {
-  addEmbedding(graph, std::move(tokens), std::move(hidden), rows);
+  ops::Embedding::add(graph, std::move(tokens), weightsBase_.tokenEmbedding, std::move(hidden), rows);
 }
 
 void QwenTarget::addStateCommit(metal::CommandGraph &, QwenTargetCommitBuffers buffers,
@@ -281,11 +281,25 @@ void QwenTarget::planOutputRows(PrefillStep &step, uint32_t index) const {
     step.moe = operators_.moe(geometry_.moeShape(), geometry_.moeRouterFormat, step.outputRows(), ops::StepKind::Prefill);
 }
 
+metal::MetalBuffer QwenTarget::addReadResidual(const PrefillStep &step, metal::MetalBuffer rows,
+                                               metal::MetalBuffer gathered) const {
+  if (step.readRows.empty()) return rows;
+  if (!gathered) gathered = step.buffers.normalized;
+  const uint32_t width = geometry_.hiddenSize;
+  const ops::FloatOutput element = geometry_.residualElement();
+  for (uint32_t row = 0; row < step.readRows.size(); ++row)
+    ops::RowCopy::add(step.graph, rows, {step.readRows[row], width, 0, element}, gathered, {row, width, 0, element},
+                      1, width);
+  return gathered;
+}
+
 void QwenTarget::addReadRows(const PrefillStep &step, const metal::MetalBuffer &compact,
                              const metal::MetalBuffer &output) const {
   const uint32_t width = geometry_.hiddenSize;
+  const ops::FloatOutput element = geometry_.residualElement();
   for (uint32_t row = 0; row < step.readRows.size(); ++row)
-    ops::RowCopy::add(step.graph, compact, {row, width, 0}, output, {step.readRows[row], width, 0}, 1, width);
+    ops::RowCopy::add(step.graph, compact, {row, width, 0, element}, output, {step.readRows[row], width, 0, element},
+                      1, width);
 }
 
 // The mixer reads the normalized rows as its input projection's plan takes
@@ -360,8 +374,10 @@ void QwenTarget::addPrefillMixer(PrefillStep &step, const QwenAttentionWeights &
   if (!blocks.empty() && blocks.size() != step.sequences.size())
     throw std::invalid_argument("Qwen attention blocks do not match its sequences");
   // A layer that outputs its read rows alone adds its output to their
-  // residual rows, which it gathers.
-  if (!step.readRows.empty() && !output.residual)
+  // residual rows, which it gathers; a family whose sublayers add theirs
+  // through a post norm (ffnEndsOnResidual false) passes none and gathers
+  // them itself (addReadResidual).
+  if (!step.readRows.empty() && !output.residual && geometry_.ffnEndsOnResidual)
     throw std::logic_error("a Qwen prefill layer that outputs its read rows alone has no residual rows");
   const std::span<const kv::ChunkedPrefillParams> sequences = step.attentionSequences();
   const ops::AttentionRows rows = step.attentionRows(variant.windowTokens != 0);
@@ -415,15 +431,11 @@ void QwenTarget::addPrefillMixer(PrefillStep &step, const QwenAttentionWeights &
       {b.fullPacked, b.attentionHidden, lastRows ? ops::AttentionOutput::Last : ops::AttentionOutput::Every,
        b.linearScratch, lastRows ? ops::LinearInput::Plain : outputPlan.input()},
       mixer.sinks);
-  // The read rows' residual rows, gathered into the normalized rows the
-  // input projection has read.
-  metal::MetalBuffer residual = std::move(output.residual);
-  if (lastRows) {
-    for (uint32_t row = 0; row < step.readRows.size(); ++row)
-      ops::RowCopy::add(step.graph, residual, {step.readRows[row], geometry_.hiddenSize, 0}, b.normalized,
-                        {row, geometry_.hiddenSize, 0}, 1, geometry_.hiddenSize);
-    residual = b.normalized;
-  }
+  // A projection that adds its residual adds the read rows' own, gathered
+  // into the normalized rows the input projection has read; a layer whose
+  // output takes its residual later gathers them then (addReadResidual).
+  metal::MetalBuffer residual =
+      output.residual ? addReadResidual(step, std::move(output.residual)) : metal::MetalBuffer{};
   linear.add(step.graph,
              {.input = b.attentionHidden, .output = std::move(output.rows), .residual = std::move(residual),
               .scratch = b.linearScratch, .prepared = hidden},
@@ -442,15 +454,45 @@ void QwenTarget::addPrefillDenseFfn(PrefillStep &step, uint32_t index, const ops
   // The other step's split FFN joins once this step's mixer is encoded
   // (addPrefillLayers); read rows alone run on the GPU.
   if (step.aneFfn) step.aneFfn->join(step.graph);
-  if (step.aneFfn && step.readRows.empty()) {
-    ops::Normalization::addRms(step.graph, residual, norm, b.normalized, geometry_.hiddenSize, rows);
+  const ops::PreparedInput normalized =
+      ops::Normalization::addRms(step.graph, residual, norm, b.normalized, geometry_.hiddenSize, rows,
+                                 b.linearScratch, denseFfnInput(step, ffn));
+  if (step.splitsFfn()) {
     step.aneFfn->add(step.graph, index, buffers, std::move(residual), std::move(output), rows);
     return;
   }
-  const ops::PreparedInput normalized =
-      ops::Normalization::addRms(step.graph, residual, norm, b.normalized, geometry_.hiddenSize, rows,
-                                 b.linearScratch, linear.swiGluInput(ffn, rows, step.rows));
   linear.addSwiGlu(step.graph, ffn, buffers, std::move(residual), std::move(output), rows, step.rows, normalized);
+}
+
+std::optional<ops::PreparedInput> QwenTarget::addPrefillPostNormedFfn(PrefillStep &step, uint32_t index,
+                                                                      ops::SwiGluProjections ffn,
+                                                                      ops::PreparedInput normalized,
+                                                                      metal::MetalBuffer stream,
+                                                                      const ops::PostNorm &postNorm) const {
+  const QwenTargetPrefillBuffers &b = step.buffers;
+  const ops::Linear &linear = this->linear(step);
+  const uint32_t rows = step.outputRows(), width = geometry_.hiddenSize;
+  const ops::PrefillFfnBuffers buffers = b.ffn();
+  // The other step's split FFN joins once this step's mixer is encoded
+  // (addPrefillLayers); read rows alone run on the GPU.
+  if (step.aneFfn) step.aneFfn->join(step.graph);
+  if (step.splitsFfn()) {
+    step.aneFfn->add(step.graph, index, buffers, stream, stream, rows, &postNorm);
+    return std::nullopt;
+  }
+  linear.addGateUp(step.graph, ffn, buffers, rows, step.rows, normalized);
+  linear.addProjection(step.graph, buffers.intermediate, *ffn.down, postNorm.rows, rows, buffers.scratch, step.rows);
+  if (const std::optional<ops::NextNorm> &next = postNorm.next)
+    return ops::Normalization::addRmsResidualRms(step.graph, postNorm.rows, postNorm.weights, std::move(stream),
+                                                 next->weights, next->output, width, rows, next->scratch,
+                                                 next->layout);
+  ops::Normalization::addRmsResidual(step.graph, postNorm.rows, postNorm.weights, std::move(stream), width, rows);
+  return std::nullopt;
+}
+
+ops::LinearInput QwenTarget::denseFfnInput(const PrefillStep &step, ops::SwiGluProjections ffn) const {
+  if (step.splitsFfn()) return ops::LinearInput::Plain;
+  return linear(step).swiGluInput(ffn, step.outputRows(), step.rows);
 }
 
 // A decode step's lanes route their rows alone (ops::MoeBuffers::lanes).
@@ -472,8 +514,8 @@ void QwenTarget::addNormalizedHead(metal::CommandGraph &graph, const ops::Linear
                                    metal::MetalBuffer finalHidden, metal::MetalBuffer logits, uint32_t rows,
                                    ops::LinearScratch scratch) const {
   const ops::PreparedInput normalized =
-      ops::Normalization::addRms(graph, std::move(hidden), finalNorm, finalHidden, geometry_.hiddenSize, rows,
-                                 scratch, linear.headInput(vocabularyProjection(), rows));
+      ops::Normalization::addRms(graph, {std::move(hidden), geometry_.residualElement()}, finalNorm, finalHidden,
+                                 geometry_.hiddenSize, rows, scratch, linear.headInput(vocabularyProjection(), rows));
   addHead(graph, linear, std::move(finalHidden), std::move(logits), rows, scratch, normalized);
 }
 
@@ -493,7 +535,7 @@ void QwenTarget::addCapture(metal::CommandGraph &graph, uint32_t slot, metal::Me
   const uint32_t width = geometry_.hiddenSize, capturedWidth = geometry_.capturedHiddenSize();
   if (slot >= capturedWidth / width)
     throw std::logic_error("Qwen target capture slot past the captured hidden rows");
-  ops::RowCopy::add(graph, std::move(output), {sourceRow, width, 0}, std::move(captured),
+  ops::RowCopy::add(graph, std::move(output), {sourceRow, width, 0, geometry_.residualElement()}, std::move(captured),
                     {destinationRow, capturedWidth, slot * width}, rows, width);
 }
 

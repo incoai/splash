@@ -84,7 +84,7 @@ its `--revision`, `--draft-model`, `--draft-revision` and `--language-only`:
 | Target | Runs |
 | --- | --- |
 | `verify-models` | the installer's restarts without the Hub, `verify --full`, and the record of the weight images (`dev/tools/installer_restarts.py`, `weight-digests` with `WEIGHT_DIGESTS_ARGS` added, such as `WEIGHT_DIGESTS_ARGS="--expert-memory 7G --ple-memory 2G"` to stream the routed experts and the PLE table, [Release check](#release-check)) |
-| `test-real` | vision parity with the family's fixture in `dev/tests/fixtures/vision-parity/` when the installation serves vision, twice: under shader validation, which compares no embedding digests, and without it, which compares the fixture's pinned digests too; and the native model runtime oracle, its three runs, a fourth on a runtime of `ORACLE_LANES` lanes (`--lanes`, eight by default; up to 64, such as `ORACLE_LANES=32`) and its sibling check on as many lanes, its widths up to 32, where a step holds a verify block a lane (`--siblings-only`: a branched lane's path against the same step with its tree's other rows replaced, and on a target whose expert tiles follow their routes the states captured inside commands, every expert tile on the staged tile), each with `ORACLE_ARGS` added (`ORACLE_ARGS="--kv-format bf16"`, `"--expert-memory 16G"` or `"--max-context 1010000"`); for a block-sparse target the spill checks of all but the sibling check take the default prompts, two staging buffers, and 32K tokens with the default window, sizes that a `--spill-tokens` in `ORACLE_ARGS` replaces in each (on a 24 GB Mac, `ORACLE_ARGS="--expert-memory 6656M --ple-memory 237M"`; below) |
+| `test-real` | vision parity with each of the family's fixtures in `dev/tests/fixtures/vision-parity/` (its own and, where the family has one, its video group's, named after it with `-video`, as Muse Glimmer's; with its publisher's projector installed, Muse Glimmer's two are the only check of its whole tower against its fp32 reference, the engine tests checking the tower's kernels and image rows) when the installation serves vision, each twice: under shader validation, which compares no embedding digests, and without it, which compares the fixture's pinned digests too; and the native model runtime oracle, its three runs, a fourth on a runtime of `ORACLE_LANES` lanes (`--lanes`, eight by default; up to 64, such as `ORACLE_LANES=32`) and its sibling check on as many lanes, its widths up to 32, where a step holds a verify block a lane (`--siblings-only`: a branched lane's path against the same step with its tree's other rows replaced, and on a target whose expert tiles follow their routes the states captured inside commands, every expert tile on the staged tile), each with `ORACLE_ARGS` added (`ORACLE_ARGS="--kv-format bf16"`, `"--expert-memory 16G"` or `"--max-context 1010000"`); for a block-sparse target the spill checks of all but the sibling check take the default prompts, two staging buffers, and 32K tokens with the default window, sizes that a `--spill-tokens` in `ORACLE_ARGS` replaces in each (on a 24 GB Mac, `ORACLE_ARGS="--expert-memory 6656M --ple-memory 237M"`; below) |
 | `test-http-real` | the HTTP frontend on an isolated server (`dev/tests/smoke_real.py`), whose greedy comparisons (a penalized greedy request repeats once its prompt is cached, `min_p` 1 answers as greedy) run where `/status` reports `verify_rows` `all`, which takes `HTTP_SMOKE_ARGS="--verify-rows all"`; where `/status` reports `reasoning_switch` `false` (Flint, Inkling 2), it gives each request whose answer it checks room for the model's reasoning and leaves out the thinking budget's check; with `HTTP_SMOKE_ARGS="--persistent-cache --max-cache-disk 8G"`, instead of that smoke, the [persistent cache](server.md#persistent-cache) across a restart in a fresh cache directory: a clean stop, a restart that takes the restore point back, and a next turn that restores the prompt from disk; `release-check` runs both |
 | `test-agent-real` | the five official clients through `splash serve` (`dev/tests/agent_real.py`), in `AGENT_SCENARIO` `complete` (the default) or `smoke` |
 | `test-release-real` | the HTTP smoke and all five clients on one `splash serve` |
@@ -368,7 +368,9 @@ build/engine-tests/backend-benchmark build/splash.metallib "$MODEL_ROOT" --scena
 ```
 
 The second line also measures this build's noise floor: the same prefixes
-prefilled four at a time.
+prefilled four at a time. The benchmark starts four lanes, as `splash serve`
+does by default; `--lanes N` starts N, as `--max-concurrent-requests` does,
+for a `--logits-width` of up to N.
 
 A change of the weight images' layout (`EXPECT_IMAGE_CHANGE=1`) makes
 `backend_regression` report the images it changed instead of failing on them.
@@ -406,8 +408,9 @@ window's prefill computed, in one command, to `OUTPUT-END.captures.f32` (fp32,
 a row per position of each layer's hidden values in the draft's layer order),
 which a reference's residuals after those layers compare with, or Inkling 2's
 after the application before each id
-(`dev/tools/flint_reference.py` writes Flint's and
-`dev/tools/inkling2_reference.py` Inkling 2's, `residuals.npy`): a draft of
+(`dev/tools/flint_reference.py` writes Flint's,
+`dev/tools/inkling2_reference.py` Inkling 2's and
+`dev/tools/muse_glimmer_reference.py` Muse Glimmer's, `residuals.npy`): a draft of
 the layers to compare, such as a test draft whose `fc` reads them, makes them
 its captures. With `--draft yes` it writes the draft's lattice of each
 window's first decode cycle to `OUTPUT-END.draft.json`: the cycle's anchor
@@ -425,6 +428,32 @@ reference's read the same rows: whole rows laid out as `--captures yes`
 writes them, each value a bf16, that cover the prefill; an empty file is
 refused. `--captures yes` beside it writes the rows the draft read, FILE's;
 to save the target's own, leave `--captured-rows` out.
+
+`python dev/tools/muse_glimmer_reference.py MODEL TOKENS OUT_DIR` runs Muse
+Glimmer's forward as the checkpoint's reference implementation defines it, in
+numpy fp32, one layer and one projection at a time, from a GGUF whose tensors
+it dequantizes or from a checkpoint's directory: its release's, its Model
+Optimizer one's, its packed INT4 one's or an MLX conversion's, read without
+the GGUF's conversion. From a GGUF it rotates the adjacent RoPE pairs its
+`attn_q` and `attn_k` rows hold, where the engine's plan restores them
+half-split, so the two read the file independently. `logits.npy` holds the
+logits after each prefix of the tokens, row i after the first i + 1, which is
+the `teacher-logits` window row that predicts token i + 1 of the same IDs;
+`residuals.npy` the residual stream's rows after each attention and each FFN
+of the layers `--residual-layers` names, of which a layer's rows after its
+FFN are those `--captures yes` writes at the draft's ids 1, 13, 25, 37 and
+49; and `logits.f32`, with `sequences.txt` and `records.txt`, the logits
+after `--records` prefixes, which `dev/benchmarks/logit_compare.py` compares
+with the engine's (`backend-benchmark --logits-from` scores the same
+prefixes). With `--draft DIR --draft-anchors POSITIONS` it runs the model's
+DFlash2 draft too, from its release's `config.json` and BF16
+`model.safetensors`, after the target, and writes `draft.json`: at each anchor
+the candidates, unary scores, edges and greedy chain, in the layout
+`teacher-logits --draft yes` writes the engine's lattice in. The draft reads
+the reference target's own rows, so the two references chain with no engine
+between them, or, with `--draft-context FILE`, the rows `--captures yes`
+wrote, so that the engine's draft and the reference's read the same rows;
+`--draft-rows` sets the block's rows (8, the rows a cycle drafts).
 
 `python -m dev.tools.draft_golden METALLIB MODEL_ROOT GOLDEN_DIR WORK_DIR`
 grades the installed model's draft against a reference's golden vectors,

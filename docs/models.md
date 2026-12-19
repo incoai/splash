@@ -39,7 +39,9 @@ which must not be quantized (`VisionLoader.cpp`), are refused before the
 download where their names keep a quantized module's scales, and their
 types are checked once its files have downloaded ([Vision](#vision)) and at
 every load.
-`families.FAMILIES` names the draft trained for each family (incoai's;
+`families.FAMILIES` names the draft trained for each family (incoai's, but
+Muse Glimmer's, its publisher's own,
+`meta-models/Muse-Glimmer-1.5-30B-assistant`;
 `incoai/Qwen4-35B-A3B-DFlash2` is a fine-tune of RadixArk's
 `RadixArk/Qwen4-35B-A3B-Dflash2`); repository names and model-card `base_model`
 fields play no part. Families of one model type, Qwen3.6-35B-A3B and
@@ -49,7 +51,8 @@ Ornith-1.5-122B, is its family; so are Qwen3.8-Flash-Next and Qwen4-35B-A3B, of
 one architecture (GGUF `qwen4exp`; `qwen4_exp_text` and `qwen4_moe_text`
 checkpoints). A layout type
 (`Qwen3_8.hpp`, `Qwen3_6Moe.hpp`, `Qwen4Exp.hpp`, `Flint.hpp`,
-`Inkling2Loop.hpp` in `runtime/model/`) is an architecture, whose code its
+`Inkling2Loop.hpp`, `MuseGlimmer.hpp` in `runtime/model/`) is an
+architecture, whose code its
 families share, and each family is a value of it in one list,
 `model::kFamilies` (`ModelDescriptor.hpp`):
 another size of an architecture is one more value there, built by the
@@ -93,6 +96,44 @@ the relative bias, clips, softcaps, routing and the rest where it states
 them), its clip and log-scaling alpha as F32 values. Its vocabulary keeps
 no mask token: its draft reads its last unused special token,
 `<|unused_200056|>` ([Drafts](#drafts)).
+Muse Glimmer 1.5 (model type `muse_glimmer_text`, GGUF `muse-glimmer`) is an
+architecture of its own, as Inkling 2 is: its layout, weights and loader in
+`MuseGlimmer.hpp`, its GGUF plan in `MuseGlimmerGguf.cpp`, its checkpoints'
+in `MuseGlimmerSafetensors.cpp` and its target, with its own layer loop, in
+`MuseGlimmerTarget.hpp`; with the other families it shares operators and
+kernels, the runtime's dimensions (`QwenHybridLayout`, of no GDN layers) and
+the Qwen target's attention mixer and head, as they are. Its 52 layers all
+attend, 32 query heads over 2 KV heads of 128 with an output gate: three of
+every four, 39, over a sliding window of the 2,048 keys that end at a row,
+rotated by RoPE over whole heads, and every fourth, 13, over every key without
+RoPE. Each sublayer's output passes a norm of its own before it adds to the
+residual, which Splash holds in fp32 (`QwenTargetDimensions::residualElement`):
+each such norm adds to it unrounded, and only the rows its projections and its
+draft read are rounded to bf16. Its token rows pass a norm without weights,
+and its logits take a multiplier and then a softcap of 20. It is served up to
+its native window, 1,048,576 tokens, as Qwen4-35B-A3B is: its full layers have
+no RoPE to stretch ([memory and context](server.md#memory-and-context)). It
+loads from a GGUF ([GGUF targets](#gguf-targets)) or from its publisher's
+checkpoints and their MLX conversions ([Muse Glimmer's
+checkpoints](#muse-glimmers-checkpoints)). Its configuration, under
+`text_config` (its release's `config.json`, or the one the installer derives
+from its GGUF), is held to its values key by key: its sizes, FFN width,
+window, `layer_types` and `eos_token_id` (its two stop tokens, 200001 and
+200008, as its generation config states them, or one of them, as its
+`config.json` states the first), and where it states them each layer's RoPE
+base (`layer_rope_theta`, 0 on its full layers), its norms' and post norms'
+epsilons (`rms_norm_eps` 1e-5, `post_norm_eps` 1e-8), its queries' scale
+(`qk_scale_factor` 3.87) and its logits' multiplier (`output_multiplier`),
+each as its F32 value, and its softcap, activation, bias-free attention and
+untied head. Its drafts' mask token is one of its reserved special tokens,
+201818 ([Drafts](#drafts)). Its prefill splits each FFN with the Neural
+Engine as Qwen3.8-27B's does, the FFN's post norm running where the two parts
+join ([Neural Engine prefill](internals.md#neural-engine-prefill)). On a
+36 GB M5 Max, running its publisher's GGUF with its draft under INT8 KV and
+`--activations auto`, a decode cycle cost what one of Qwen3.8-27B's
+(`unsloth/Qwen3.8-27B-GGUF:UD-Q4_K_M`) did, 47 to 49 ms at one lane. A [LoRA
+adapter](#lora-adapters) applies to its attention's projections, its output
+gate's among them, its FFN's and its head.
 An MLX target must declare `quantization` in `config.json` in formats it loads
 ([MLX targets](#mlx-targets)). Every start checks the configuration again.
 Remote Python code is not loaded.
@@ -458,6 +499,73 @@ BF16 values, so all of them load as BF16. A checkpoint's MTP head is not loaded;
 its vision tower is ([Vision](#vision)). Where a checkpoint and a GGUF hold
 the same values, the images are the same bytes (`gguf-preparation`).
 
+## Muse Glimmer's checkpoints
+
+Muse Glimmer's release (`meta-models/Muse-Glimmer-1.5-30B`, BF16), its Model
+Optimizer checkpoint (`-NVFP4`), its packed INT4 checkpoint (`-INT4`) and
+MLX conversions of them load into the images of its GGUFs
+(`MuseGlimmerSafetensors.cpp`): each section its GGUF plan lays out
+(`MuseGlimmerSections.hpp`) is read from the tensors a checkpoint names for
+it, by the names its release gives them (`model.language_model.*`,
+`lm_head`) or by those of its MLX conversions (`language_model.model.*`,
+`language_model.lm_head`). A
+checkpoint holds the model as its code reads it, where its GGUFs' converter
+writes it otherwise ([GGUF targets](#gguf-targets)): each head's query and key
+rows half-split, as the image holds them, so the plan reads them in no other
+order; the queries' output gate a projection of its own,
+`self_attn.gate_proj`, whose rows the image holds after every head's
+queries; the weights `w` of its four layer norms, which multiply by `1 + w`
+and load as the F32 `1 + w` the model's code computes; no q or k norm
+weights, as those norms have none, the image holding the queries' scale,
+3.87, as the q norm's weights beside a k norm of 1s; and the final norm's
+weights as its GGUFs hold them, which the image holds times the logits'
+multiplier. The release's projections and head are BF16 and load as an MLX
+target's unquantized projections do ([16-bit weights](#16-bit-weights)): as
+stored by default, and as Q8_0 under `--weights auto`; the engine's model
+check plans 56.1 GB of its images for the one and 30.9 GB for the other.
+
+Its Model Optimizer checkpoint (`quant_algo` `MIXED_PRECISION`) holds every
+projection, the head and the token table in NVFP4 groups of 16 (its FFN
+`NVFP4`, its attention, head and table `W4A16_NVFP4`), which load as every
+Model Optimizer checkpoint's NVFP4 does ([Model Optimizer
+targets](#model-optimizer-targets)), weights-only, its `input_scale` unread;
+its head and token table load as native NVFP4 rows.
+
+Its packed INT4 checkpoint (`quant_method` `fractional_q4`) stores each
+projection, the head and the token table as 4-bit codes, two a byte
+(`.weight_packed`, the low nibble the even column), and per 256 columns an
+F16 scale `s` (`.weight_scale`) and fractional zero point `o`
+(`.weight_offset`), each value `(code + o) s`. Its GGUF holds the same codes
+as Q4_K, so the checkpoint loads as Q4_K, no other format: preparation builds
+each group's block as that GGUF's converter does (`RowReader::Fractional`),
+`d` the scale `s`, every sub-block's 6-bit scale 1, and its 6-bit min `m`, of
+1 to 63, the one whose `dmin m` comes nearest `-s o` for `dmin` the F16
+nearest `-s o / m`. Codes and scales are the checkpoint's exactly; the min
+term `s o`, of up to 22 significant bits, rounds to the 17 of `dmin m`. Read
+whole on 12-18, every projection, the head and the token table it loads into
+(3,625,600 rows, 15.67 GB) were the rows of its GGUF's images byte for byte,
+and only the layer norms differed: its GGUF holds their `1 + w` rounded to
+bf16. A checkpoint of another bit width, group or packing of `fractional_q4`
+is refused before any download.
+
+An MLX conversion, affine of any bits and groups MLX loads ([MLX
+targets](#mlx-targets)), holds the model as the checkpoints do: the Hub's
+eighteen, read by range on 12-18, store their norms as the checkpoint's `w`
+bit for bit, their queries and keys half-split and their gate apart. A
+layer's `q_proj` and `gate_proj` of two formats, as five of them hold, load
+as two tensors of the image at the same columns, as a GGUF's queries and gate
+of two types do. A conversion of other names is refused, naming the first
+tensor the plan reads that it lacks, as one that names its head `lm_head`
+beside the conversions' other names is.
+
+Every checkpoint of the model keeps its vision tower beside the text model
+(`model.vision_tower.*`, `model.vision_adapter.*` and
+`model.vision_projection.weight`, or the same without `model.` in an MLX
+conversion), which Splash loads from none: an installation of one serves text
+and notes why, as one of a GGUF repository whose projectors Splash does not
+load does ([Vision](#vision)), and leaves out a shard that holds the tower
+alone, as the Model Optimizer checkpoint's fifth (1.73 GB).
+
 ## GGUF targets
 
 `--model unsloth/Qwen3.8-27B-GGUF:UD-Q4_K_M` selects the repository's GGUF
@@ -469,7 +577,10 @@ GGUF: the parts of a split GGUF, as repositories publish files too large for
 one (`VARIANT/MODEL-VARIANT-00001-of-0000N.gguf`), or one whole file
 (`VARIANT/MODEL.VARIANT.gguf`, as DevQuasar publishes theirs;
 `upstream.folder_targets`). Vision projectors (named `mmproj`), MTP heads
-(`mtp-*.gguf`) and importance matrices (`imatrix*.gguf`, `*-imatrix.gguf`
+(`mtp-*.gguf`), DFlash drafts (`dflash-*.gguf`, which Splash does not load
+from a GGUF, as `meta-models/Muse-Glimmer-1.5-30B-GGUF` and other
+repositories of Muse Glimmer hold them beside its targets) and importance
+matrices (`imatrix*.gguf`, `*-imatrix.gguf`
 and `*.imatrix.gguf`) are never targets, at the root or in a folder
 (`upstream.companion_named`), so a repository of an importance matrix alone
 holds none. The variant names, in this order: the root target named with the
@@ -599,6 +710,80 @@ page ([Replay points and
 checkpoints](internals.md#replay-points-and-checkpoints)), so a conversation's
 next turn whose prompt renders the reply back resumes at the reply's last page
 instead of prefilling the reply again.
+
+Muse Glimmer's GGUFs (`muse-glimmer`, such as its publisher's
+`meta-models/Muse-Glimmer-1.5-30B-GGUF`, whose
+`Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf` holds the codes of its INT4 checkpoint
+as Q4_K, every projection, its token table and its head, and its norms in
+F32: [Muse Glimmer's checkpoints](#muse-glimmers-checkpoints)) derive a
+configuration that holds the text model under `text_config`, as the
+release's config.json does, with the keys of that `text_config` the header
+states (`gguf.muse_glimmer_text_config`): every size, `intermediate_size`,
+`rms_norm_eps`, `sliding_window`, `layer_types` from
+`attention.sliding_window_pattern`, `output_multiplier` from `logit_scale`
+and `final_logit_softcapping`, each float the shortest decimal of the
+header's float32 (`0.19611613` for the release's 0.19611613513818404), and
+`eos_token_id` from `tokenizer.ggml.eog_token_ids`, or, in a header without
+it, as its publisher's is, its EOS and its EOT, 200001 and 200008, each a
+control token. The header states no layer that rotates, no epsilon of the
+post norms and no scale of the queries, which are the architecture's, so the
+configuration states none of them either. The plan (`MuseGlimmerGguf.cpp`)
+holds the header key by key to the layout: the sizes, heads and head widths,
+the RMS epsilon (1e-5, as an F32), the window, a bool a layer for the layers
+that slide, the RoPE base, and again for the sliding layers
+(`rope.freq_base_swa`) and the rotated dimensions (128) where the header
+states them, no RoPE scaling, and the logits' multiplier (`logit_scale`) and
+softcap. The file stores three things otherwise than the kernels read them,
+which the plan undoes as it lays out each layer's image, so that no kernel
+reads the file's layout:
+
+- The queries' projection and their output gate are two tensors, `attn_q`
+  and `attn_gate`. The image holds them as one projection, the 128 rows of
+  every query head and then the 128 gate rows of every head, as the kernels of its
+  attention's geometry read them (`attentionGatesAfterQueries`), each tensor
+  read whole: one tensor of the image where the two share a type, as in its
+  publisher's GGUF, and the queries' and then the gates' where a
+  quantization gave them two, as most of bartowski's files and several of
+  Unsloth's do (`gguf::Section::gathered`). The attention's input projection
+  then holds four segments, of up to four types, which the fused projection
+  runs three at a time (`Projection::segmentView`): one dispatch more in each
+  layer that holds them. Every row is the file's, none quantized again; a
+  16-bit tensor takes the type `--weights` gives it, so F16 queries beside a
+  Q8_0 gate load as one Q8_0 segment under `auto`.
+- Its converter stored each head's rows of `attn_q` and `attn_k` with its
+  RoPE pairs adjacent, rows 2j and 2j + 1 the pair j; the image holds them
+  half-split, a head's first 64 rows the pairs' firsts and its last 64 their
+  seconds, the pairs (j, j + 64) the kernels rotate
+  (`gguf::RowOrder::pairedHeadRows`). Each row moves whole, as stored.
+- The checkpoint's q and k norms have no weights, and its queries take a
+  scale of 3.87 after theirs (`qk_scale_factor`): the converter writes the
+  two norms' F32 weights, `attn_q_norm` all 3.87 and `attn_k_norm` all 1,
+  which the shared q/k norm multiplies by, at an epsilon of 1e-5. A weight
+  scales one element of a head, so the plan reads the two vectors in the
+  order it reads the head's rows in, a weight a row
+  (`gguf::Section::order`): a GGUF whose q or k norm's weights differ loads
+  each beside the row it scales.
+
+A layer's four norms (`attn_norm`, `post_attention_norm`, `ffn_norm`,
+`post_ffw_norm`) store `1 + w`, the weight each multiplies by, which loads as
+stored: its publisher's converter rounded it to bf16, where a checkpoint loads
+the F32 sum. The final norm (`output_norm`) stores `w`, which loads times the
+logits' multiplier, the F32 product rounded once (`Conversion::ScaledNorm`):
+the head is linear, so its logits are then the multiplied ones, which the
+softcap of 20 finishes as any softcapped head's (`ops::LogitFinish`). The
+token rows' norm has no weights, and the head's image holds weights of 1 for
+it, which no tensor holds (`Section::Kind::Ones`). Its publisher's,
+Unsloth's and lmstudio-community's headers name the `inkling2` tokenizer
+profile, and the other publishers' `llama4`, the GGUF converter's label of an
+o200k tokenizer, which tokenizes this vocabulary alike ([Tokenizer and chat
+templates](#tokenizer-and-chat-templates)); a header that inserts its BOS
+(`add_bos_token`), as its publisher's does, is accepted as its chat template
+names `bos_token`, which it writes first. Its publisher's repository is
+selected without `:VARIANT`, or by `:Q4_K` or `:INT4-Q4_K`, and an
+installation of it holds its draft, the publisher's BF16
+`meta-models/Muse-Glimmer-1.5-30B-assistant` ([Drafts](#drafts)), and its
+vision tower, the repository's `muse-glimmer-1.5` projector
+([Vision](#vision)).
 
 A split GGUF is the parts of one name, `NAME-0000K-of-0000N.gguf`: every part
 from 1 to N must be present, at the root or in its folder, and a folder that
@@ -965,7 +1150,8 @@ those the kernels are built for. Its block rows see each other, or, where its
 `is_causal` is true (Qwen4-35B-A3B's), each only those up to its own; either
 way every row sees the window of context it reaches. A key its config states as
 `null` reads as absent. Its block is at least the kernels' 8 rows, of which a
-cycle drafts the first (the Qwen3.5-122B-A10B draft was trained to fill 16;
+cycle drafts the first (the Qwen3.5-122B-A10B and Muse Glimmer drafts were
+trained to fill 16;
 `readDraftLayout` in `ModelDescriptor.mm`); the kernels take any hidden width of
 whole 16-channel convolution groups. How a draft reads its target is its
 target's family's, as its drafts' producer captured it
@@ -997,6 +1183,44 @@ say by naming the id past the target's layers), how its own rows are made
 Inkling 2's: 200,058 of 201,024 rows). One it states must be the one its
 target makes, and one it leaves out is that one. A draft trained on others
 would only be accepted less: the target verifies every token it proposes.
+Muse Glimmer's draft, its publisher's
+`meta-models/Muse-Glimmer-1.5-30B-assistant` (5 layers, 32 query and 8 KV
+heads of 128, a block of 16), reads the rows its target's layers 1, 13, 25,
+37 and 49 write, each layer's output once its FFN's post norm has added to
+its residual, and its own rows, its anchor's and its mask token's (201818),
+are the token table's rows as stored, though its target's first layer reads
+them through a norm without weights: the family's input takes that norm, its
+drafts not (`draftEmbeddingNorm` false), as they were trained. Its RMS
+epsilon is its target's, 1e-5 (`QwenTargetDimensions::rmsEpsilon`), which its
+config states (`rms_norm_eps`) and its norms' and q/k norms' kernels are
+compiled for (`DFlashDraftLayout::rmsEpsilon`, the `_e5` instances). Its
+scores take neither the softcap nor the multiplier of its target's logits:
+the layout says its drafts take no softcap (`draftSoftcap` false,
+`QwenTargetDimensions::draftLogitFinish`), so its config states none, or 0,
+and no placement of one (`selector_softcap_mode`), and the multiplier is in
+the weights of the target's final norm ([GGUF targets](#gguf-targets)), which
+the draft's head pass does not read: it reads the head's rows after its own
+final norm. The family takes this BF16 draft for every source of the model:
+its publisher's drafts for its INT4 and NVFP4 checkpoints, and the
+`dflash-*.gguf` beside its GGUFs, are not its own ([GGUF
+targets](#gguf-targets)). On a 36 GB M5 Max, serving the publisher's GGUF
+under INT8 KV with `--activations auto` to chat requests that reasoned at the
+template's lowest strength (`reasoning_effort` `low`) before answering, its
+INT4 draft, unpacked to BF16, accepted as many tokens a cycle as this one,
+within 3% on eight coding prompts and on prose, and so did this one left BF16
+rather than in af4g64 planes (below), at 9 ms a cycle more. What it accepts
+is the draft's own: a chain of references independent of the engine, the
+fp32 reference target's rows at those five layers, a numpy reference of the
+draft from its BF16 weights and the target's head
+(`dev/tools/muse_glimmer_reference.py --draft`), scored on four of the
+engine's own outputs at the engine's anchors, accepted 2.74 draft tokens a
+cycle, its first proposal the target's token 80% of the time and its
+fourth 42%. The same chain accepted 2.25 with the
+draft's rows passed through its target's token norm, and 2.88, 5% more, with
+blocks of 16 rows. Served on a 64 GB M5 Pro to requests answered without
+reasoning, with the publisher's GGUF, INT8 KV and `--activations auto`, a
+chain of one candidate a row kept 16 to 25% fewer tokens a cycle than the
+trees its cycles verify, on coding prompts, prose and chat.
 A draft's rows after its anchor read the
 target's token table row of the mask token, unless its release ships that
 token's BF16 embedding, which they read instead (`DFlashDraft::addMaskRows`):
@@ -1332,10 +1556,13 @@ transformers' `model.visual.*`, as Model Optimizer keeps them, whose patch
 embedding is already in the image's order, or MLX-LM's `visual.*`), linking
 only `config.json` and the shards holding them, or the GGUF repository's root
 projector, a GGUF whose name holds `mmproj` (as `mmproj-BF16.gguf` or
-`MODEL-mmproj-BF16.gguf`), chosen by its header: a `clip` projector whose
-weights are a type the family's tower takes, in its order of preference
-(`projectors` in `install/families.py`): BF16, F32 or F16 for the Qwen
-families. An F16 projector made
+`MODEL-mmproj-BF16.gguf`), chosen by its header: a `clip` projector of the
+family's tower's type (`clip.projector_type` or `clip.vision.projector_type`;
+`projector_type` in `install/families.py`: `qwen3vl_merger` for the Qwen
+families), whose weights are a type that tower takes, in its order of
+preference (`projectors`): BF16, F32 or F16 for the Qwen families. A
+projector of another type is passed over, whatever its weights. An F16
+projector made
 from a BF16 tower, llama.cpp's default output, loads exactly: F16 rounds the
 smallest BF16 weights onto its subnormal grid, and what that keeps is still a
 BF16. The processor configuration (MLX `preprocessor_config.json`, or the
@@ -1411,6 +1638,100 @@ without biases. Measured against an fp32 tower of the same BF16 weights
 128 x 2, 6 x 124, 20 x 200 and 60 x 60 patches, padded or not; `vision-encoder`
 holds a 6 x 8 grid to within 3%.
 
+Muse Glimmer's tower, the third (`ops::VisionTower::MuseGlimmer`), loads from
+a GGUF repository's projector alone, a `clip` projector of type
+`muse-glimmer-1.5` (`clip.vision.projector_type`) that holds its patch
+embedding's two frames as two tensors, as its publisher's
+`mmproj-Muse-Glimmer-1.5-30B-INT4.gguf` and AtomicChat's F16 one do: a
+checkpoint's tower is not read ([Muse Glimmer's
+checkpoints](#muse-glimmers-checkpoints)). A projector of type `muse-glimmer`
+with one patch tensor, the two frames' sum, is refused. That is the form the
+GGUF converter wrote from 2026-10-15 to 2026-12-18 for Muse Glimmer 1.0 and
+1.5 alike, bartowski's and djinnn's conversions of 1.5 among them: its header
+cannot tell a 1.0 tower, which samples its position table transposed and
+pools no video, from a 1.5 one, and a 1.5 file of that form stores the sum as
+F32 values BF16 does not hold exactly ([weight
+loading](internals.md#weight-loading)). The installer passes it over beside a
+`muse-glimmer-1.5` projector, and a source with no other serves text (below).
+It derives the `vision_config` its release states from the header
+(`gguf.muse_glimmer_vision_config`), and the engine holds it to the tower's
+values; the image processor's patch, temporal
+frames, merge and normalization the header states are checked as the other
+families' are (`gguf.processor_config`); a header that leaves `clip.use_gelu`
+out, as most converters' do, takes the GELU its type fixes. Its publisher's projector
+holds its q, k, attention output and MLP up projections in Q4_1 and its v and
+MLP down in Q8_0, which the image keeps as the planes of a GGUF target's Q4_1
+and Q8_0 tensors and the dense GGUF tile multiplies, its projector BF16 and
+the rest F32 values BF16 holds exactly (`model/MuseGlimmerVision.hpp` lays
+out its image); other publishers' are BF16, F16 or Q8_0. The installer
+prefers BF16, then F32, F16, Q8_0 and Q4_1, a projector's precision told by
+its tensors' types, not by its file's name.
+
+Its images are resized, as its processor resizes them
+(`images.prepare_muse`), into whole tokens of 28 x 28 pixels, four 14-pixel
+patches merged 2 x 2: as many as the image holds, or where those pass the cap
+(`--max-image-pixels` / 1,024 tokens, 4,096 at the default), as many as the
+cap holds at its aspect ratio, of the grids a token under or over that on
+either side the one whose ratio is nearest the image's, with the Lanczos
+filter; a transparent pixel keeps the colour it stores, as the processor
+composites nothing, and a strip so narrow that one row of tokens passes the
+cap is refused with a 400. Its template writes `<|patch|>` for an image,
+which the server widens to one `<|patch|>` a token between `<|image_start|>`
+and `<|image_end|>`. Its encoder (`ops::MuseGlimmerVision`) puts an image's
+one frame in both temporal slots of each patch (1,176 values), adds the
+32 x 32 position table resampled bilinearly at the patches' centres, a tap
+past the table's edge weighing nothing, where Inkling's tower clamps, and runs
+50 blocks of 16 heads of 96 with an axial 2D RoPE, by each patch's column and
+row counted from 1, each block attending within windows of 32 x 32 patches
+but every fourth and the last, which attend the whole image; then it merges
+the patch rows 2 x 2, channel-major, into a projector of three matrices
+without biases, 6,144 to 4,096, 4,096 to 4,096 and 4,096 to the text width,
+an exact GELU after the first two. Its rows keep the reference's window order
+from the patches to the merge, so that a window's attention is the shared
+dense attention over a view of its rows, and its residual stream stays fp32.
+Its output takes no norm of its own: the target's norm of its token rows,
+which the model applies to an image's rows too, runs once over every row of a
+step, after the image's rows replace their placeholders, and its image rows
+take their tokens' positions, as its text model rotates every row of a prompt
+at its index, not the positions of an image's grid Qwen's rows take
+(`sequentialImagePositions`). This tower amplifies rounding: one image's
+output rows have norms of 7 to 2,938, and a bf16 run of the reference
+implementation moves the publisher's projector's embeddings of a 36 x 40-patch
+image by 18.6% (relative error) from its fp32 run. Measured against that fp32
+run (`dev/tools/vision_reference.py`), the engine's were within 4.6%, and a
+synthetic projector's of the same widths within 0.43%; `vision-encoder`
+holds the publisher's, on each of its fixtures, to 1.5 times the engine's own
+error measured there (`engine_errors.txt`): 2.76% and a worst row of 0.124
+for its image, 22.1% and 1.37 for its video group.
+
+It takes video too, in Chat alone ([Images and PDFs](api.md#images-and-pdfs)),
+as its processor prepares one: the frames it samples, two a second, at most
+600, in pairs, each resized as an image is into the grid of 56-pixel cells
+nearest the video's shape, at most 256 cells, and each pair a group, whose
+first frame the tower embeds in its patch embedding's first temporal slot and
+whose second in the other, where an image fills both with its one frame, and
+whose patches it averages 2 x 2 after its last LayerNorm, before the merge, in
+fp32: a group of H x W patches gives (H / 4) x (W / 4) tokens, one a cell.
+Its template writes `<|video|>` for a video, which the server widens to
+`<|vid_start|>`, then for each group the time of its first frame as text
+(`Time: 1.5s`) and its tokens of `<|video|>`, `<|vid_frame_separator|>`
+between two groups and `<|vid_end|>` after the last. Each group is an image
+span of two frames, whose pixels are both frames, and counts as one of the
+request's images. A start stages a whole video's groups at once, and the
+engine's staging limit for this tower is 256 MiB and one video at the
+format's most more (600 frames of 256 cells, 1,445,068,800 bytes of RGB), so
+it is the 64 MiB upload that bounds a video: about 1.8 to 4.5 minutes of a
+real 720p clip at 2 to 5 Mb/s; 600 frames are 5 minutes at two a second, and
+a longer video's frames are spread out to 600 ([Images and
+PDFs](api.md#images-and-pdfs)). A 5-minute 720p clip is 300 groups, 75,600
+tokens and 1.42 GB of pixels, whose 300 encodes and prefill come before its
+first token; where its cached prefix holds the video, a second question
+about it takes neither again. On the publisher's projector a group of
+36 x 8 patches came within 22.1% (relative error) of the fp32 reference's, whose
+own bf16 run is 33.3% from it, and with its two frames swapped 84.7%, which
+the test refuses; a synthetic projector's within 0.40%. The decoder's
+sandbox was checked on macOS 27.0 and 26.5.2.
+
 A tower's sources are all written into one image, which its BF16 encoder
 (`ops::ImageEncoder`) reads: BF16 tensors are
 copied, and F32 or F16 tensors are converted under the exact-BF16 rule of
@@ -1432,7 +1753,11 @@ projector, a checkpoint without its tower): the installation records why
 do not ask again until the commit moves. An Inkling 2 installation that 1.7.2
 made, text only, takes its tower in at its next start that reaches the Hub (a
 GGUF repository's projector downloads); offline, or where its tower cannot
-download, it goes on serving text and is updated otherwise as before.
+download, it goes on serving text and is updated otherwise as before. Muse
+Glimmer serves text so too, from a source that holds no tower Splash loads: a
+GGUF repository with no projector or only a `muse-glimmer` one of one patch
+tensor (above), as bartowski's and djinnn's of 1.5 hold, and every checkpoint
+of it ([Muse Glimmer's checkpoints](#muse-glimmers-checkpoints)).
 
 A prefill command encodes the images whose rows begin in it, from no cached
 rows, in a command of its own, and is submitted once that command has
@@ -1488,12 +1813,23 @@ algorithms: `gpt2/qwen35` NFC and Qwen's split, `gpt2/qwen4` Qwen's split
 without a normalizer and with `ignore_merges` (as Qwen4's tiktoken tokenizer
 and its `tokenizer-compat/tokenizer.json` encode), `gpt2/flint` Flint's three
 splits (digits in runs of up to three, runs of Han and kana, then o200k's
-pattern) without a normalizer, `gpt2/inkling2` o200k's pattern alone without a
+pattern) without a normalizer, `gpt2/inkling2` (Inkling 2's, and Muse
+Glimmer's in its publisher's, Unsloth's and lmstudio-community's GGUFs)
+o200k's pattern alone without a
 normalizer, its BPE taking a piece its vocabulary holds whole as that token
-before any merge (`ignore_merges`), each before byte-level BPE, as the
-release's own tokenizer.json has them. Unknown profiles, malformed metadata
-and automatic BOS/EOS insertion are rejected, with no cross-repository
+before any merge (`ignore_merges`), and `gpt2/llama4`, the GGUF converter's
+label of an o200k tokenizer, which the other GGUFs of Muse Glimmer state, the
+same pattern with its pieces made by their merges alone, each before
+byte-level BPE, as the release's own tokenizer.json has them. Muse Glimmer's
+vocabulary holds no piece whole that its merges do not make, so the two
+encode its texts alike. Unknown profiles, malformed metadata
+and automatic EOS insertion are rejected, with no cross-repository
 fallback; GGUF sidecar tokenizer/config files do not override embedded metadata.
+A header that inserts its BOS (`tokenizer.ggml.add_bos_token`) derives a
+tokenizer that sets the BOS before a text encoded with its special tokens, as a
+raw completion's prompt is. A rendered chat prompt is encoded without them and
+has the BOS only where its template writes it, so such a header is rejected
+unless its chat template names `bos_token`.
 Model geometry is translated from the same metadata, subtracting any declared
 MTP layers from the layer count. Only the header is read before the download.
 The tokenizer and configuration are derived from the downloaded file once and
@@ -1615,8 +1951,9 @@ Flint's templates keep the copy. The Qwen templates' tools block also writes
 the system prompt, and Qwen3.8's the reasoning instructions, which a copy
 would write again, so their later system messages' tools are declared with
 the top-level tools, as are those of a template without such a block, or one
-that declares tools after the conversation: that request is served, and
-reads its prompt again from the tools on.
+that declares tools after the conversation, and Muse Glimmer's, whose system
+message also names each tool among the recipients its model may write to:
+that request is served, and reads its prompt again from the tools on.
 
 Every request, including image placeholder, token-count and judgment
 (`/v1/judgments`, `/v1/systemone`) rendering, uses the template chosen at
@@ -1700,26 +2037,58 @@ format of the family its installation found, which the assembly records:
   function (`INKLING2_JSON`),
   `<|message_model|>NAME<|content_invoke_tool_json|>{"name":NAME,"args":{...}}<|end_message|>`;
   `<|content_model_end_sampling|>` stops.
+- Muse Glimmer's (`MUSE_GLIMMER`): the generation prompt writes
+  `<|start|>assistant`, and the model each of its messages from there,
+  ` to=RECIPIENT<|message|>` and its text, the two tags special tokens and
+  the recipient text between them; `<|eom|>` closes a message that another
+  follows, and the stop token `<|eot|>` the turn's last. A message to `self`
+  is reasoning, which may come again after text and which a thinking budget
+  caps by its header; one to `user` is the answer and ends the turn, and one to
+  `commentary` is the answer's text too, what the model tells the user
+  before and between its calls: a blank line sets the texts of two messages
+  apart in the one text a client reads. Where a grammar lets no call start
+  (`tool_choice` `none`), it lets no message to `commentary` come either:
+  the turn is its reasoning and its answer. A message to a tool the request
+  declares is that tool's call, its arguments read from the call's block
+  (`MUSE_ATEM`), `<atem:function_calls>`, `<atem:invoke name="NAME">`, an
+  `<atem:parameter name="KEY">VALUE</atem:parameter>` for each argument,
+  `</atem:invoke>` and `</atem:function_calls>`, a line each, the names
+  attribute values and a value as it is; one that writes its arguments some
+  other way is the call without them, as a call written wrong is in every
+  format. A message to any other recipient is a call where it holds that
+  block, and text, its header with it, otherwise. A tool named `self`,
+  `user` or `commentary` cannot be offered. A request's stop strings are
+  searched for in the text of the messages, not in a header's recipient,
+  which no client receives: `user` does not end the output at the answer's
+  header. `<|end_of_text|>` and `<|eot|>` stop.
 
 A format holds the model's vocabulary and the engine's stop tokens, which are
 its target layout's; the tags that open and close its reasoning (`<think>` and
 `</think>` for Qwen and Flint), with their tokens where the model opens its
 reasoning itself, and those that frame its answer's text where it has any,
-each frame and its close the format's visible tags alone, which grammars
-write as their tokens (a format whose frames hold other text is refused where
-it is defined);
+each frame and its close the format's visible tags, with text at most between
+two of them, which grammars write as their tokens and that text (a frame that
+text begins or ends, which text could spell, is refused where the format is
+defined); what the generation prompt writes of the model's first message,
+where it writes its start, and whether the turn's stop token closes the
+turn's last message, each message then closing only where another follows;
 the call syntax, with the tags a call opens and closes with and the token of
 its opening, its arguments either tags around each argument or one JSON
 object, after a header that names the function, whose keys for the name and
 the arguments the syntax states (`"name"` and `"args"` for Inkling 2; a syntax
-that lays a call out otherwise is refused where it is defined); whether the
+that lays a call out otherwise is refused where it is defined), where a call
+of tags may name its function again, hold the names in its tags as attribute
+values and set its arguments in a block of their own inside the message that
+names the function, which is then, where it names no tool the request
+declares, a call only where that block opens, and text otherwise; whether the
 model opens its own message; the special tokens decoding
-keeps in the text it reads (`visible_tags`: Inkling 2's tags, every other
-special token, its stop token among them, decoding to nothing); and the
+keeps in the text it reads (`visible_tags`: Inkling 2's tags, Muse Glimmer's
+`<|start|>`, `<|message|>` and `<|eom|>`, every other special token, its stop
+token among them, decoding to nothing); and the
 special token after which prompt tokenization reuses a cached prompt's tokens,
-`<|im_end|>`, `<|assistant|>` or `<|end_message|>`. Startup checks that the
-tokenizer encodes each as the format has it, and that it can keep its added
-tokens out of a request's text ([tokenizer and chat
+`<|im_end|>`, `<|assistant|>`, `<|end_message|>` or `<|eot|>`. Startup checks
+that the tokenizer encodes each as the format has it, and that it can keep its
+added tokens out of a request's text ([tokenizer and chat
 templates](#tokenizer-and-chat-templates)). Grammars write reasoning and calls
 as the format lays
 them out: Flint's optional think block may come before any constrained output,
@@ -1729,7 +2098,13 @@ before a call, so a `<tool_call>` inside its think block is reasoning, as
 Flint's own parser reads it. A call of JSON arguments streams them as the
 model writes them, after the object's name, and its grammar writes them to
 the tool's schema as JSON; where the format frames the answer's text, a
-grammar's text and JSON answer are written in that frame.
+grammar's text and JSON answer are written in that frame. Where a message
+closes only if another follows, a grammar writes the turn as messages with
+their close between them: the reasoning and the text of a turn that goes on,
+in the frame the format names for it, before a call and between calls, and
+the answer last. Beside a response schema that text is left out, and the
+reasoning alone comes before a call or the JSON answer: the first text of
+such a turn is read as the answer's JSON.
 
 Inkling 2's template renders as shipped, and tells the model the request's
 effort in a system message before the first message that is not one
@@ -1749,6 +2124,39 @@ message declares tools, each assistant turn's reasoning and calls, and tool
 results as `<|observation|>` turns. Request
 preparation merges leading system and developer messages into one system
 message for every family, so a developer message renders as `<|system|>`.
+
+Muse Glimmer's template renders as shipped: its BOS, then a system message it
+always writes, with the request's system text, its tools, the JSON schema of
+its response format ([structured output](api.md#structured-output)), its effort
+as a reasoning strength and the recipients the model may write to; each turn's
+messages by their recipients, an assistant's reasoning to `self`, its text to
+`user`, or to `commentary` before its calls, and each call to its function; a
+tool's result as a `tool` turn of the tool's name, which it finds by the
+result's `tool_call_id` ([tool calls](api.md#tool-calls)); and the generation
+prompt `<|start|>assistant`, after which the model writes its first message's
+recipient. A later system message renders where it occurs. The template takes
+the efforts `low`, `medium`, `high` and `xhigh`, `Reasoning strength: 8.`,
+`32.`, `256.` and `512.`, and `xhigh` where the request names none; `minimal`
+renders as `low` and `max` as `xhigh`. It takes no `none` and reads no
+`enable_thinking`, so nothing in it turns the model's reasoning off: a request
+of `none` or `enable_thinking: false` renders its least effort, `low`. Where no
+call may start, such a request, or one of a thinking budget of 0 at any effort,
+starts the model in its answer, its generation prompt going on with the rest of
+the answer's opening, ` to=user<|message|>` (`ChatFormat.answer_opening`),
+unless a grammar it asks for holds its turn, which then holds no message to
+`self`; where a call may start, the model reasons all the same under a budget
+other than 0, at `low`, as it decides on a call while it reasons, and under a
+budget of 0 a grammar of its calls and its answer, with no message to `self`,
+holds its turn. The response holds none of such a request's reasoning ([default
+reasoning effort](server.md#default-reasoning-effort),
+`Frontend._reasoning_off`). Otherwise the model opens its reasoning itself and
+may reason again after text, as Inkling 2's does; its reasoning stays where it
+is in Messages and Responses, and joins the rest in Chat Completions'
+`reasoning_content`. A thinking budget caps all of it: each message the model
+writes to `self` counts against it, found by its whole header, and once it has
+run out the engine closes the open message with `<|eom|>` and never selects
+`=self` after `<|start|>assistant to`, so the model writes its next message to
+another recipient ([thinking token budget](server.md#thinking-token-budget)).
 
 ## Local model files
 
@@ -1777,8 +2185,9 @@ Qwen4-35B-A3B, with a line naming it and the `hf download` of the family's
 own, which the next start takes. A missing draft is refused with its download
 instruction; it is never downloaded implicitly.
 
-`--mmproj` supplies a local BF16, F32 or F16 GGUF vision projector (or Q8_0,
-for Inkling 2). Without
+`--mmproj` supplies a local GGUF vision projector of the family's tower's
+type, BF16, F32 or F16 (or Q8_0, for Inkling 2; Q8_0 or Q4_1, for Muse
+Glimmer). Without
 one, a GGUF serves text only. An MLX target uses its own vision tower unless
 `--language-only` is set. `--revision` and `--draft-revision` cannot be
 combined with `--model-dir`, and `--mmproj` requires `--model-dir` and cannot be combined with
@@ -1915,11 +2324,16 @@ on layer 3 is `layers.3.self_attn.q_proj`.
 
 | Component | Module prefix | Projection names |
 |---|---|---|
-| Attention | `self_attn.` | `q_proj`, `k_proj`, `v_proj`, `o_proj` |
+| Attention | `self_attn.` | `q_proj`, `k_proj`, `v_proj`, `o_proj`; Muse Glimmer's `gate_proj` |
 | GDN | `linear_attn.` | `in_proj_qkv`, `in_proj_z`, `in_proj_b`, `in_proj_a`, `out_proj` |
 | Dense FFN | `mlp.` | `gate_proj`, `up_proj`, `down_proj` |
 | MoE shared expert | `mlp.shared_expert.` | `gate_proj`, `up_proj`, `down_proj` |
 | Vocabulary head | None | `lm_head` |
+
+Muse Glimmer keeps the attention's output gate in a module of its own,
+`self_attn.gate_proj`, beside the FFN's `mlp.gate_proj`. Splash tells the
+two apart by their prefix, so a name without one is refused. The Qwen
+families' `q_proj` holds that gate, and they take no `self_attn.gate_proj`.
 
 Shared expert updates require Qwen4-35B-A3B or Qwen3.8-Flash-Next with
 looping off. An adapted shared expert runs separately on the GPU, which

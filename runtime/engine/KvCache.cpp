@@ -50,6 +50,9 @@ BlockIdentity blockImageIdentity(uint64_t blockBegin, uint32_t blockTokens,
     // The image's own size, where its grid pads past it, as the model's image cache keys it.
     if (const uint64_t content = (uint64_t{span.contentHeight} << 32) | span.contentWidth)
       lo = mix(lo, content), hi = mix(hi, ~content);
+    // A video's group's frames and pool, where they are not an image's.
+    if (span.frames != 1)
+      lo = mix(lo, (uint64_t{span.frames} << 32) | span.pool), hi = mix(hi, ~((uint64_t{span.frames} << 32) | span.pool));
     identity = {lo, hi};
   }
   return identity;

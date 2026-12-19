@@ -176,6 +176,11 @@ class StopSearch:
         """The length of the output's longest end that begins a stop."""
         return max(self._states)
 
+    def reset(self):
+        """Forget the stops the output's end began: text follows that is not
+        searched, and no stop begins before it and ends after it."""
+        self._states = [0] * len(self.stops)
+
 
 def _prefix_function(text):
     """For each prefix of `text`, the length of its longest proper end that
@@ -211,11 +216,17 @@ class ReasoningSplitter:
     (Inkling 2's), the model may name a message between its call_tag and its
     kind, as the format's own parser reads it: a name, text without "<" as
     long as a tool's at most, is dropped with the frame or think_open its
-    kind completes, and a message of any other kind is a call. A text
-    completion, which has no chat format, reasons only where thinking says
-    so, and calls no tool."""
+    kind completes, and a message of any other kind is a call. Where a
+    frame holds text between its tags, that text is its kind, and a message
+    is the frame it spells whole or a call. Where the generation prompt
+    wrote the start of the model's first message (chat_format.prompt_opens),
+    the output is read as going on from it, so that each message is a whole
+    frame, unless the prompt opened the reasoning; where it opened the
+    answer (answering, chat_format.answer_opening), as going on in the
+    answer's text. A text completion, which has no chat format, reasons only
+    where thinking says so, and calls no tool."""
 
-    def __init__(self, thinking, tool_calls=False, chat_format=None):
+    def __init__(self, thinking, tool_calls=False, chat_format=None, answering=False):
         self.reasoning = thinking
         self.think_open = THINK_START if chat_format is None else chat_format.think_open
         self.think_close = THINK_END if chat_format is None else chat_format.think_close
@@ -247,7 +258,15 @@ class ReasoningSplitter:
         # whole through its call_close (call_close), which may be a frame's
         # close too.
         self.content_tags = ()
+        # What sets the texts of two messages apart in the answer's text
+        # (ChatFormat.text_break), whether a message's text has been sent,
+        # and whether the break is owed before the next: a text frame opened
+        # after it.
+        self.text_frames, self.text_break = (), ""
+        self.texted = self.owes_break = False
         self.call_tag = self.call_close = None
+        # What a call's opening holds between its call_tag and its name.
+        self.name_open = ""
         self.in_call = False
         # The kinds after the call_tag of the tags it begins, which a message
         # the model names holds after its name.
@@ -258,15 +277,26 @@ class ReasoningSplitter:
                 + tuple(tag for tag in (chat_format.text_close,) if tag)
                 + ((self.think_open,) if chat_format.reasoning_returns else ())
             )
+            self.text_frames = chat_format.text_frames
+            self.text_break = chat_format.text_break
             if chat_format.text_frames:
                 syntax = chat_format.call_syntax
                 self.call_tag, self.call_close = syntax.call_tag, syntax.call_close
+                self.name_open = syntax.name_open
                 self.kinds = tuple(
                     tag[len(self.call_tag) :]
                     for tag in self.content_tags
                     if tag.startswith(self.call_tag)
                 )
                 self.content_tags += (self.call_tag,)
+            if not thinking:
+                # The start of the first message, which the prompt wrote: the
+                # answer's whole frame where it opened the answer.
+                self.pending = (
+                    chat_format.text_frames[0]
+                    if answering
+                    else chat_format.prompt_opens
+                )
 
     def put(self, text):
         self.interrupted = False
@@ -338,10 +368,10 @@ class ReasoningSplitter:
             ]
             if not found:
                 ready, self.pending = hold_partial(self.pending, *self.content_tags)
-                return output + ([("content", ready)] if ready else [])
+                return output + ([self._said(ready)] if ready else [])
             index, _, tag = min(found)
             if index:
-                output.append(("content", self.pending[:index]))
+                output.append(self._said(self.pending[:index]))
             self.pending = self.pending[index:]
             if tag == self.call_tag:
                 # The message's name, up to its kind: a name that may go on,
@@ -377,6 +407,18 @@ class ReasoningSplitter:
                 # A call, its tag and its text, as it is written.
                 output.append(("content", tag))
                 self.in_call = True
+            elif tag in self.text_frames:
+                # A message of text after one whose text was sent.
+                self.owes_break = self.texted and bool(self.text_break)
+
+    def _said(self, text):
+        """A part of the answer's text `text`: after the break where its
+        message opened after another's text was sent, so that two messages'
+        texts do not run together in the one text a client reads."""
+        if self.owes_break:
+            text, self.owes_break = self.text_break + text, False
+        self.texted = True
+        return ("content", text)
 
     def finish(self):
         if not self.pending:
@@ -384,13 +426,22 @@ class ReasoningSplitter:
         kind = "reasoning_content" if self.reasoning else "content"
         text, self.pending = self.pending, ""
         # A message the output ends in before its kind, held at its call_tag
-        # (_content): one that names nothing is neither text nor a call, and
-        # one that names something goes on as a call's opening, which the
-        # projector reads as a call cut or closed at its name.
+        # (_content): one that names nothing, in a name of space alone or
+        # where a frame or a call's name may yet begin, is neither text nor
+        # a call, and one that names something goes on as a call's opening,
+        # which the projector reads as a call cut or closed at its name, or
+        # as text where a call is one only by its block.
         if self.call_tag and text.startswith(self.call_tag):
-            name = text[len(self.call_tag) :].split("<", 1)[0]
-            if not name.strip(NAME_SPACE):
+            header = text[len(self.call_tag) :]
+            name = header.removeprefix(self.name_open).split("<", 1)[0]
+            openings = (*self.content_tags, self.call_tag + self.name_open)
+            if not name.strip(NAME_SPACE) or any(
+                opening.startswith(text) for opening in openings
+            ):
                 return []
+        elif kind == "content" and not self.in_call:
+            # Text held for the tag it might have begun.
+            return [self._said(text)]
         return [(kind, text)]
 
 
@@ -482,13 +533,25 @@ class StreamingToolCallProjector:
     written after the object's name and ends at the call's close; one whose
     header names no function, its name's close straight after the call's
     opening, is held until it closes and named by its object, as a header
-    names one. Names lose the space around them, and a call's name, from its
-    header or its object, is one a tool could be declared under
+    names one. Names lose the space around them, a parameter's also the
+    escapes its tag holds it with (syntax.read_name), and a call's name,
+    from its header or its object, is one a tool could be declared under
     (_call_name); any other opening that names no function reads as text,
     as does a call whose object names none; other text inside a call is
-    dropped, and a repeated parameter keeps its first value. A value typed
-    as string alone, or untyped, streams as written; any other converts at
-    its end (convert_value). Text outside calls streams as it arrives, and the
+    dropped, and a repeated parameter keeps its first value. Where the
+    arguments stand in a block inside a message (syntax.block_open), a
+    message to a tool the request declares is its call whatever it holds,
+    as a name opens a call in any syntax, and one that writes its
+    arguments some other way is the call without them; a message to any
+    other name is a call only where the block opens after it
+    (header_close): one that goes on otherwise is text, its header with it,
+    and its header streams only once its block has opened. A call in a
+    block ends at its arguments' close, with or without the block's. A
+    value ends at its close, and also at it without the layout's space
+    after it where the syntax's model may leave that out
+    (syntax.layout_space_optional, value_closes). A value typed as string
+    alone, or untyped, streams as written; any other converts at its end
+    (convert_value). Text outside calls streams as it arrives, and the
     reasoning's close there (think_close) is dropped: a model may write one
     again after its reasoning has ended, or with thinking off. Text after a
     call the model opened in its reasoning (reasoning) is the reasoning's, as
@@ -563,6 +626,9 @@ class StreamingToolCallProjector:
         self.call_id = None
         self.function_name = None
         self.written_name = None
+        # Its header's name as the text holds it, while the block that makes
+        # the message a call may yet open (syntax.header_close).
+        self.header_name = ""
         # The types by which its declared parameters and any others convert.
         self.parameter_types = {}
         self.other_types = None
@@ -685,19 +751,30 @@ class StreamingToolCallProjector:
         self.parameter_count = 0
         self.parameter_names = set()
         self.written_name = written or ""
-        name = self.policy.declared_name(self.written_name) or self.written_name
+        declared = self.policy.declared_name(self.written_name)
+        name = declared or self.written_name
         self.function_name = name
         self.call_id = f"call_{self.request_id}_{self.call_index}"
         self.parameter_types, self.other_types = self.tool_types.of(name)
         self.arguments_read = False
-        if self.streaming and self.syntax.arguments != "json":
-            # Arguments the projector writes are an object from their start.
-            self._start_call(events)
         if self.syntax.arguments == "json":
             # The name's close, then the call's JSON object.
             self.state = "body_open"
+        elif self.syntax.header_close and declared is None:
+            # A message to a name the request declares no tool under is a
+            # call's only where its block opens after the name, as written.
+            self.header_name = name
+            self.state = "header"
         else:
-            self._emit_argument("{", events)
+            self._open_arguments(events)
+
+    def _open_arguments(self, events):
+        """The arguments of a call of the "tags" kind from their start."""
+        self.state = "arguments"
+        if self.streaming:
+            # Arguments the projector writes are an object from their start.
+            self._start_call(events)
+        self._emit_argument("{", events)
 
     def _key(self, name):
         separator = "," if self.parameter_count else ""
@@ -705,7 +782,7 @@ class StreamingToolCallProjector:
         return f"{separator}{json_codec.dumps(name)}:"
 
     def _begin_parameter(self, name, events):
-        name = name.strip(NAME_SPACE)
+        name = self.syntax.read_name(name.strip(NAME_SPACE))
         # A repeated parameter keeps its first value, which may have streamed;
         # a parameter without a name keeps none.
         kept = name and name not in self.parameter_names
@@ -903,6 +980,20 @@ class StreamingToolCallProjector:
                     break
                 self._begin_call(name, events)
                 continue
+            if self.state == "header":
+                # What makes the message a call, which the name left in the
+                # text: its name's close and its block's opening. A message
+                # that goes on otherwise is text, its header with it, and
+                # nothing of a call has streamed.
+                close = syntax.header_close
+                if self.pending.startswith(close):
+                    self.pending = self.pending[len(close) :]
+                    self._open_arguments(events)
+                elif close.startswith(self.pending):
+                    break
+                else:
+                    self._not_a_call(self.header_name, events)
+                continue
             if self.state == "body_open":
                 # The name's close, which the name left in the text. A header
                 # that names no function is a call's only where it closes:
@@ -1002,14 +1093,25 @@ class StreamingToolCallProjector:
                     break
                 self._end_parameter(self.pending[:start], events)
                 # The tag after the close stays for the arguments to read.
-                self.pending = self.pending[start + len(syntax.value_close) :]
+                close = next(
+                    close for close in syntax.value_closes if tag.startswith(close)
+                )
+                self.pending = self.pending[start + len(close) :]
                 continue
             if self.state == "closing":
-                # After </function>, the template closes the call's block.
+                # After </function>, the template closes the call's block:
+                # with the close of the block the arguments stand in, where
+                # they stand in one, and then the call's.
                 rest = self.pending.lstrip(NAME_SPACE)
+                block = syntax.block_close
+                if block and rest.startswith(block):
+                    self.pending = rest[len(block) :]
+                    continue
                 if rest.startswith(syntax.call_close):
                     self.pending = rest[len(syntax.call_close) :]
-                elif syntax.call_close.startswith(rest):
+                elif syntax.call_close.startswith(rest) or (
+                    block and block.startswith(rest)
+                ):
                     break
                 self.state = "content"
         if self.rejected_call is not None and self.state == "content":
@@ -1021,6 +1123,7 @@ class StreamingToolCallProjector:
         """Whether the output so far ends inside a call, past its opening."""
         return self.state in (
             "name",
+            "header",
             "arguments",
             "parameter",
             "value",
@@ -1073,6 +1176,9 @@ class StreamingToolCallProjector:
                 # Output that ends in a call's name ends the name there.
                 name, self.pending = self.pending, ""
                 self._begin_call(name, events)
+            if self.state == "header":
+                # Output that ends before the call's block opens holds none.
+                self._not_a_call(self.header_name, events)
             if self.state == "value":
                 self.pending = ""
                 self._end_parameter("", events)
@@ -1241,12 +1347,16 @@ class BlockSequencer:
     """Output in order as blocks, one open at a time: the reasoning, each run
     of text, each tool call. A new kind or a tool header closes the open
     block. Messages and Responses render the same sequence, streamed or not;
-    each callback receives a block with its position."""
+    each callback receives a block with its position. What sets the texts
+    of two of the model's messages apart in one text (text_break of the
+    request's chat_format) stands inside a block and begins none: two texts
+    in two blocks are apart already."""
 
-    def __init__(self, on_open=None, on_delta=None, on_close=None):
+    def __init__(self, on_open=None, on_delta=None, on_close=None, chat_format=None):
         self.on_open = on_open
         self.on_delta = on_delta
         self.on_close = on_close
+        self.text_break = "" if chat_format is None else chat_format.text_break
         self.blocks = []
         self.open = None
 
@@ -1275,7 +1385,10 @@ class BlockSequencer:
         kind = "reasoning" if field == "reasoning_content" else "text"
         if self.open is None or self.open.kind != kind:
             self._start(Block(kind, []))
-        self._append(text)
+            if kind == "text" and self.text_break:
+                text = text.removeprefix(self.text_break)
+        if text:
+            self._append(text)
 
     def tool(self, delta):
         """A projected tool delta: a call's header or its arguments."""

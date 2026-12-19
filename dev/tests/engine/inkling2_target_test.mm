@@ -122,7 +122,7 @@ std::vector<uint32_t> prompt(uint32_t tokens) {
 
 // The fixture's draft, of one layer, reading the target layer ids `ids`.
 model::DFlashDraftLayout draftReading(const model::Inkling2LoopLayout &layout, std::span<const uint32_t> ids) {
-  return model::draftLayout(layout.hiddenSize, layout.vocabularySize, 1, 256, 10'000.0F, ids);
+  return model::draftLayout(layout.hiddenSize, layout.vocabularySize, 1, 256, 10'000.0F, ids, {}, layout.rmsEpsilon);
 }
 
 // The kCaptured ids from `first` on.
@@ -670,21 +670,6 @@ double relativeError(const Run &run, uint32_t slot, std::span<const float> want,
   return difference / magnitude;
 }
 
-double klDivergence(std::span<const float> reference, std::span<const float> engine) {
-  const auto logSoftmax = [](std::span<const float> logits) {
-    const double top = *std::max_element(logits.begin(), logits.end());
-    double sum = 0.0;
-    for (const float logit : logits) sum += std::exp(logit - top);
-    std::vector<double> result(logits.size());
-    for (size_t i = 0; i < logits.size(); ++i) result[i] = logits[i] - top - std::log(sum);
-    return result;
-  };
-  const std::vector<double> p = logSoftmax(reference), q = logSoftmax(engine);
-  double kl = 0.0;
-  for (size_t i = 0; i < p.size(); ++i) kl += std::exp(p[i]) * (p[i] - q[i]);
-  return kl;
-}
-
 // The fixture loaded, with its prompt and the reference's outputs, its draft
 // reading the ids from 1 on (`model`); and loaded again with its routed
 // experts streamed through the smallest store, which holds a block's
@@ -1114,7 +1099,7 @@ int runComparisons(Loaded &loaded) {
     if (first == 1) wholeRun = run;
   }
   const std::span<const float> wholeLogits = std::span(wholeRun->logits).first(tokens);
-  const double kl = klDivergence(loaded.expected.logits, wholeLogits);
+  const double kl = test::klDivergence(loaded.expected.logits, wholeLogits);
   std::printf("%slast row's logits: KL %.3g (bound %.3g)\n", kl <= kLogitsBound ? "" : "FAIL: ", kl, kLogitsBound);
   failures += kl > kLogitsBound;
   // The prompt in two commands: the second's rows read the convolutions'
@@ -1122,7 +1107,7 @@ int runComparisons(Loaded &loaded) {
   Harness harness(loaded.backend, loaded.model);
   const std::array<uint32_t, 2> split{kSplitRow, kPromptRows - kSplitRow};
   const Run two = harness.run(ids, split, 1);
-  const double splitKl = klDivergence(wholeLogits, std::span(two.logits).first(tokens));
+  const double splitKl = test::klDivergence(wholeLogits, std::span(two.logits).first(tokens));
   std::printf("%stwo commands against one: KL %.3g (bound %.3g)\n", splitKl <= kLogitsBound ? "" : "FAIL: ", splitKl,
               kLogitsBound);
   failures += splitKl > kLogitsBound;
@@ -1141,7 +1126,7 @@ int runComparisons(Loaded &loaded) {
   // predicts that block's routes with its selection bias.
   Harness streamed(loaded.backend, loaded.streamed);
   const Run streamedRun = streamed.run(ids, whole, 1);
-  const double streamedKl = klDivergence(loaded.expected.logits, std::span(streamedRun.logits).first(tokens));
+  const double streamedKl = test::klDivergence(loaded.expected.logits, std::span(streamedRun.logits).first(tokens));
   std::printf("%sstreamed experts, last row's logits: KL %.3g (bound %.3g)\n",
               streamedKl <= kLogitsBound ? "" : "FAIL: ", streamedKl, kLogitsBound);
   failures += streamedKl > kLogitsBound;
@@ -1204,8 +1189,9 @@ int runBitwise(Loaded &loaded) {
     const std::array<uint32_t, 1> longer{static_cast<uint32_t>(extended.size())};
     const Run next = harness.run(extended, longer, 1);
     const double prefillKl =
-        klDivergence(std::span(single.logits).first(tokens), std::span(lanes[lane][0]).first(tokens));
-    const double decodeKl = klDivergence(std::span(next.logits).first(tokens), std::span(lanes[lane][1]).first(tokens));
+        test::klDivergence(std::span(single.logits).first(tokens), std::span(lanes[lane][0]).first(tokens));
+    const double decodeKl =
+        test::klDivergence(std::span(next.logits).first(tokens), std::span(lanes[lane][1]).first(tokens));
     const bool within = prefillKl <= kLanePrefillBound && decodeKl <= kLaneDecodeBound;
     std::printf("%slane %u of %u against its own prompt alone: prefill KL %.3g (bound %.3g), decode step KL %.3g "
                 "(bound %.3g)\n",

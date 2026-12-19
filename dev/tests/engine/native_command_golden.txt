@@ -1,7 +1,8 @@
 # serve-native command lines both sides must agree on, as
 # "<name> | <splash serve options> | <arguments after MODEL_DIRECTORY>" lines.
 # A line whose name starts with relaunch is a relaunch's, after a first engine
-# that served 61433 tokens of context.
+# that served 61433 tokens of context; one whose name starts with video is a
+# family's whose server takes video, Muse Glimmer's.
 #
 # server/server.py's _native_command writes the arguments for the options
 # (dev/tests/server/test_serve_options.py checks it), and
@@ -33,6 +34,7 @@ gpu_share_default | --gpu-share 100 | auto auto
 image_patches | --max-image-pixels 1048576 | auto auto --max-image-patches 4096
 image_patches_rounded | --max-image-pixels 1000000 | auto auto --max-image-patches 3904
 image_patches_default | --max-image-pixels 4194304 | auto auto
+video_muse_glimmer |  | auto auto --max-video-bytes 1445068800
 idle_sleep | --allow-idle-sleep | auto auto --idle-sleep allow
 disable_ane | --disable-ane | auto auto --ane off
 recalibrate_ane | --recalibrate-ane | auto auto --ane-calibration again

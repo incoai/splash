@@ -89,7 +89,12 @@ Completions, text completions, Responses and Messages share these fields:
   output where the model writes it, inside a tool call or structured output too,
   which it cuts as the token limit does ([tool calls](#tool-calls)): no call of
   the output counts as made, and the finish reason is the stop; a cut
-  structured answer is not validated.
+  structured answer is not validated. It is searched for in what a client
+  receives of the output: a format whose messages open with a header of text,
+  as Muse Glimmer's `<|start|>assistant to=RECIPIENT<|message|>` spells its
+  recipient in ordinary tokens, keeps its headers out of the search, so a stop
+  such as `user`, `self` or `to=` ends no output at a header ([chat
+  formats](models.md#chat-formats)).
 - `return_progress`, with `stream` true: prompt progress before the output
   ([output limits and streaming](#output-limits-and-streaming)).
 - `cache_salt`: a nonempty string. A request shares cached prompts, their
@@ -116,8 +121,10 @@ of turns before the last user message only with it, Qwen3.8's and Qwen4's unless
 it is `false`), `max_completion_tokens` or `max_tokens`, `ignore_eos` and the
 [sampling](#sampling) fields. The reply's reasoning comes in
 `reasoning_content`, beside `content`, in the message and in each stream
-delta. Send an assistant message back with its `reasoning_content` (or
-`reasoning` text): the templates of Qwen3.8 and Qwen4 render a think block for
+delta, but for a request that turns Muse Glimmer's reasoning off, which gets
+none ([default reasoning effort](server.md#default-reasoning-effort)). Send
+an assistant message back with its `reasoning_content` (or `reasoning`
+text): the templates of Qwen3.8 and Qwen4 render a think block for
 every earlier turn, an empty one where the reasoning is missing, and over a
 history of empty blocks the model often stops reasoning and plans in its answer.
 Message content may hold Responses' `input_text`, `output_text` and
@@ -141,7 +148,10 @@ continues. `n` other than 1, `logprobs: true` and a `top_logprobs` return 400.
 `POST /v1/completions` serves OpenAI's legacy text completions. `prompt` is one
 string, which the loaded tokenizer encodes as a raw prompt, adding its own
 special tokens such as a BOS and recognizing special-token strings, or one array
-of token IDs from its vocabulary. No chat template, reasoning split, tools or
+of token IDs from its vocabulary. A string that already begins with the model's
+BOS gets no second one, here and from `/tokenize` with `add_special`, so the
+prompt `/apply-template` returns can be sent as it is; token IDs are the prompt
+as sent. No chat template, reasoning split, tools or
 images apply: `text` is the generated text, decoded without special tokens.
 `max_tokens` defaults to 16, OpenAI's default for the endpoint; that or a
 larger value is lowered to what the context leaves, as in Chat
@@ -194,9 +204,10 @@ whose `enable_thinking` outranks `thinking`. Otherwise `thinking` sets the
 effort: `{"type": "enabled", "budget_tokens": N}` and
 `{"type": "adaptive"}` reason at `output_config.effort`, one of `low`, `medium`,
 `high` (the default), `xhigh` and `max`, while `{"type": "disabled"}` and an
-omitted `thinking` ask for none, under which the Qwen families do not reason;
-Flint, whose model decides each turn, and Inkling 2, which still reasons
-briefly at `none`, may ([default reasoning
+omitted `thinking` ask for none, under which the Qwen families do not reason
+and Muse Glimmer starts in its answer, or, offered a tool it may call, reasons
+at `low` in no `thinking` block; Flint, whose model decides each turn,
+and Inkling 2, which still reasons briefly at `none`, may ([default reasoning
 effort](server.md#default-reasoning-effort)). Enabled thinking requires `budget_tokens`, an integer
 of at least 1024, which caps it ([thinking token
 budget](server.md#thinking-token-budget)). Reasoning comes back in `thinking` blocks.
@@ -215,8 +226,10 @@ Splash makes no other edit, so the model reads the conversation as sent.
 `parse_special:false` and `with_pieces:true` are unsupported.
 `POST /apply-template` accepts Chat-style `messages`, `tools` and reasoning options,
 and returns `{"prompt":"..."}` using the same template as generation.
-`add_generation_prompt` defaults to true. Image prompts retain textual placeholders;
-raw tokenization does not account for image embeddings (use `count_tokens` for that).
+`add_generation_prompt` defaults to true. Image and video prompts retain textual
+placeholders, and a video is not decoded, its data URL only checked; raw
+tokenization does not account for image or video embeddings (use `count_tokens`
+for that).
 Nor does it tell a tag a message quotes, which the prompt encodes as text, from
 the template's own: `/tokenize` reads both as the token, so the tokens of a
 returned prompt are the request's only where it quotes none.
@@ -301,9 +314,11 @@ Chat, text completions, Responses and Messages sample with `temperature`
 `generation_config.json`, with thinking or without: 1.0, 0.95 and 20 for the
 Qwen families and Flint
 (Qwen's, and the same numbers in Flint's GGUF release), but 0.6, 0.95 and 20
-for Qwen3.5-122B-A10B (its and Ornith-1.5-122B's), and for Inkling-2-Mini
+for Qwen3.5-122B-A10B (its and Ornith-1.5-122B's), for Inkling-2-Mini
 `temperature` 1.0, the only value its file sets, with `top_p` 1.0 and `top_k`
-0, so that it samples over every token. The publishers set no penalties: a
+0, so that it samples over every token, and 1.0, 0.95 and 64 for
+Muse-Glimmer-1.5-30B (its file's, and its GGUF's `general.sampling` keys). The
+publishers set no penalties: a
 model card's other sets, such as Qwen's for thinking off (`temperature` 0.7,
 `top_p` 0.8, `presence_penalty` 1.5) and the `presence_penalty` 1.5 that
 Qwen3.6-35B-A3B's and Qwen3.5-122B-A10B's cards give for general tasks, are
@@ -321,7 +336,17 @@ Splash does not implement `logit_bias`: a non-empty one returns 400; `null` and
 the Qwen templates that includes the tool-call syntax every tool-enabled system
 prompt carries, earlier tool calls and reasoning, and the `<think>` markers of
 the generation prompt, so a `repetition_penalty` above 1 can delay tool calls
-and the end of reasoning and change names copied from the context. Anthropic
+and the end of reasoning and change names copied from the context. The
+penalties count and lower every token, control tokens among them, for every
+family, and a call's syntax repeats from one call to the next: Qwen's tags
+inside a call are text, and Muse Glimmer's messages open with headers of text,
+`assistant`, ` to` and their recipient, and its calls spell `atem` six times
+each in their `<atem:…>` tags, so a frequency penalty lowers a turn's later
+calls most. On Muse Glimmer the penalties can make the model write stray text
+of its call tags, such as `</tool:function_calls>`, into the content and drop
+tool calls. Leave the penalties out of a turn that may call tools, or make its
+tools strict, whose grammar holds each call to the template's layout ([tool
+calls](#tool-calls)). Anthropic
 defines no penalties and no `min_p` for Messages; Splash's Messages takes
 them and `logit_bias` as Chat does, with the same 400 for a bad value, so that
 a client whose requests go only to Messages can set them too.
@@ -365,11 +390,12 @@ to runs them on the column tile, which sums in another order than the staged
 matmul, so a row's result also depends on the rows decoded or prefilled beside
 it. Dense attention adds up a request's history in splits, whose size a decode
 step sets for all its requests, so a score's last bits follow the requests
-beside it. Inkling-2 and Qwen4-35B-A3B default to `--activations bf16`. Other
-models default to `--activations auto`. On M5 and later Macs with `auto`,
-attention over INT8 KV scores INT8 queries where its splits read 8 pages or
-more, which follows the chunk's rows and history and, in verify, the batch's
-longest lane; a target's Q8_0 projection or MLX one of 4, 5 or 8 bits in groups of 64 rounds
+beside it. Inkling-2, Qwen4-35B-A3B and Muse Glimmer default to
+`--activations bf16`. Other models default to `--activations auto`. On M5 and
+later Macs with `auto`, attention over INT8 KV scores INT8 queries where its
+splits read 8 pages or more, which follows the chunk's rows and history and,
+in verify, the batch's longest lane; a target's Q8_0 projection or MLX one of
+4, 5 or 8 bits in groups of 64 rounds
 its prefill rows to int8 when their chunk, with the rows prefilled beside them,
 has more than 64 rows; and a rotated PQ2_0 projection decodes in int8
 activations on plans of 16 rows or more, though not on a lone lane's split plans
@@ -579,7 +605,10 @@ back as written. A grammar constrains the output when any of these holds:
 - a tool is strict;
 - the request also sets a response format;
 - `tool_choice` is `"none"`, which renders the tools like any other choice and
-  only prevents calls.
+  prevents calls; in a format that writes a turn as messages (Muse Glimmer's)
+  it also refuses the commentary that would stand beside them, so that the
+  turn is its reasoning and its answer ([chat
+  formats](models.md#chat-formats)).
 
 A grammar's output ends no thinking on a stop token. Without one, a request
 that offers tools ends its thinking only at its close under
@@ -647,8 +676,10 @@ Which calls are returned, in every dialect:
   not have, and the model goes on, where the call as text in the answer would
   end an agent's turn;
 - streaming, a call streams as the model writes it, as OpenAI and Anthropic
-  stream one, once its arguments begin as an object: at once in Qwen's and
-  Flint's tags, whose arguments the server writes, and at the first non-space
+  stream one, once its arguments begin as an object: at once in Qwen's,
+  Flint's and Muse Glimmer's tags, whose arguments the server writes (Muse
+  Glimmer's message to a tool the request declares at its name, one to another
+  name once its block opens), and at the first non-space
   character, `{`, where the model writes its arguments as JSON (Inkling);
   arguments that begin otherwise make the call its text;
 - not streaming, a call is returned once it closes, if its arguments read as a
@@ -676,6 +707,29 @@ follows; in Flint's GLM tags a call opens at `<tool_call>`, the function's name
 follows it up to the first tag, and a value ends at `</arg_value>` where the
 next `<arg_key>` or `</tool_call>` follows. A value may hold the tags in any
 other order, as a file an agent writes may. Tags written otherwise are text.
+Muse Glimmer's call is a message of its own to the function,
+`<|start|>assistant to=NAME<|message|>`, whose recipient names it, its
+arguments in a block, `<atem:function_calls>`,
+`<atem:invoke name="NAME">`, an `<atem:parameter name="KEY">` for each and
+their closes: a message to a tool the request declares is that tool's call
+whatever it holds, the call without its arguments where it writes them some
+other way, and a message to any other recipient but `self`, `user` and
+`commentary` is a call where its block opens right after the header, and
+otherwise the text it holds, its header with it. A value ends at
+`</atem:parameter>`, with or without the line break after it, where the next
+`<atem:parameter name="`, `</atem:invoke>` or `<|eom|>` follows, and the call at
+`</atem:invoke>`, with or without `</atem:function_calls>` after it; the names
+in its tags are attribute values, read with `&amp;`, `&quot;`, `&#39;`, `&lt;`
+and `&gt;` undone, and the name the block writes again in
+`<atem:invoke name="...">` is not read (on the served model it was the
+recipient's in 40 calls of 40). A tool named `self`, `user` or `commentary`,
+whose call would open as the model's reasoning or text, cannot be offered to
+it: a request that declares one returns 400. Its template names a tool's
+result by the call it answers, so a Chat `tool` message without a
+`tool_call_id` returns 400 before it renders, `messages[N] is a tool message
+without a tool_call_id: this model's chat template names a tool's result by
+the call it answers`, N the message's index in the request; the other
+families' templates render such a result.
 Besides:
 
 - names lose the space around them, and a call's name is one a tool could be
@@ -705,11 +759,12 @@ Besides:
   it in `reasoning_content`, Responses in a `reasoning` item and Messages in a
   `thinking` block after the call's. An opening there that names no function
   ends the reasoning, and its text and what follows are content. In a format
-  that does not, Flint's and Inkling 2's, a call's opening inside the
-  reasoning block is reasoning.
+  that does not, Flint's, Inkling 2's and Muse Glimmer's, a call's opening
+  inside the reasoning block is reasoning.
 
 `dev/tests/server/test_tool_call_reading.py` holds model outputs with the calls
-and content they read as, and `dev/tests/server/test_chat_formats.py` Flint's.
+and content they read as, and `dev/tests/server/test_chat_formats.py` Flint's,
+Inkling 2's and Muse Glimmer's.
 
 A strict tool's schema is checked against its JSON Schema dialect on arrival,
 and every tool's arguments are framed through schema composition and local
@@ -800,9 +855,12 @@ and fuzziness other than its own that a call reaches it in, as a call in a
 look-behind to a group outside one does, and `\X` counts as six items. A
 pattern that turns on full case folding (`(?i)` with `(?f)` or `(?V1)`) is
 refused.
-`response_format` constrains generation and validates final output; it does
-not inject formatting instructions into the prompt.
-Clients should describe their output requirements in their own messages.
+`response_format` constrains generation and validates final output. A chat
+template that reads a `response_format` variable is given the request's, in
+Chat Completions' form whichever API sent it, and tells the model of it as it
+is written to: Muse Glimmer's states a JSON schema in its system message. No
+other template is given it, and the prompt then says nothing of the format:
+clients should describe their output requirements in their own messages.
 Matching one of an answer's strings to a pattern stops after 50 ms, and all of
 its matches after ten seconds of processor time: the answer then fails with
 `output_validation_failed`, a 500, or an error event in a stream.
@@ -871,7 +929,11 @@ gives its pixels and the limit. Inkling 2
 takes an image of any aspect ratio at its own size, padded to whole 40-pixel
 tokens, and resizes only an image of more patches than the cap gives
 (`--max-image-pixels` / 256: 16,384 patches at the default, which make 4,096
-tokens) ([Vision](models.md#vision)); `/v1/models` reports
+tokens) ([Vision](models.md#vision)). Muse Glimmer resizes every image into
+whole 28-pixel tokens, of the grid nearest its aspect ratio, at most
+`--max-image-pixels` / 1,024 tokens (4,096 at the default), and refuses with a
+400 an image so narrow that one row of its tokens passes that
+([Vision](models.md#vision)); `/v1/models` reports
 `limits.image_aspect` 200 for every model, Inkling 2 included. A request
 carries at most 1,024 images, PDF pages included (`limits.images`), and its
 PDFs at most 64 pages together (`limits.pdf_pages`). When a request exceeds
@@ -901,11 +963,17 @@ bytes a pixel at the size the model takes them (Inkling 2's padding included),
 from its image cache, which decodes again only an image it let go of. The
 cached prefix of a conversation holds its earlier images, so a turn's pixels
 are mostly its new screenshots, however many the conversation holds; the
-engine lets go of the pixels once the start that asked for them staged them.
-The engine reserves up to 256 MiB of RGB across foreground requests and
-another 256 MiB across normal and background requests. Each occurrence
-past the restored prefix counts, including repeats. A start needing more
-than 256 MiB returns 400 `limit_exceeded`. For example, 22 uncached
+engine lets go of the pixels once the lane of the start that asked for them
+takes them, or the request ends. The engine reserves up to 256 MiB of RGB
+across foreground requests and another 256 MiB across normal and background
+requests; where a tower that takes video loads (Muse Glimmer's) each limit
+is 256 MiB and one video at its format's most, 1,445,068,800 bytes more: up
+to 1.7 GB a class, which images alone may fill too, and 3.4 GB for both. This
+is host memory, held while the start waits for a lane or for memory too, and
+`--max-memory` does not count it ([memory and
+context](server.md#memory-and-context)). Each occurrence past the restored
+prefix counts, including repeats. A start needing more than its class's
+limit returns 400 `limit_exceeded`. For example, 22 uncached
 2048 × 2048 images on Qwen need 264 MiB. If other transfers leave too
 little room, the server returns 503 `image_staging_busy` with `Retry-After`.
 A token count alone reserves no RGB.
@@ -929,11 +997,46 @@ process of its own, with no environment variables, sandboxed to read only the
 system's libraries and fonts and Splash's runtime, and to write nothing, reach
 no network and start no program.
 
-A model serving without vision refuses both with 400: one served with
+Videos arrive inline as base64 `data:` URLs too, in Chat alone and only for
+a family whose model takes them, Muse Glimmer: `video_url` parts, and the
+template's other names for one, `video` and `input_video`, the URL a string
+or `{"url": ...}` in the part's `video_url` field (`video`'s for `video`), of
+`video/mp4` or `video/quicktime` and up to 64 MiB. Every other family refuses
+a video part with 400, `video_url content is not supported` for `video_url`,
+`video content is not supported` for `video` and, as for a part of an unknown
+type, `unsupported message content part` for `input_video`; Responses and
+Messages have none. A video decodes as macOS decodes it (H.264, HEVC and
+the rest AVFoundation reads), its first video track upright as its transform
+shows it, in a process of the engine binary of its own: one at a time, without
+holding any of the server's preparation capacity, for at most 60 s and 1 GiB,
+sandboxed to read only the system's libraries, its binary and the video, and
+to reach only the system's video decoder; a file it cannot take returns 400
+`video could not be decoded:` and the reason. Its frames are sampled as the
+model's processor samples them, two a second, at most 600, in pairs, each
+frame resized to the grid of 56-pixel cells nearest its shape, at most 256
+cells; under a `--max-image-pixels` below 1,048,576 at most that value /
+4,096, fewer than the 256 the model's processor gives a frame, as the engine
+holds a pair to the patches that cap allows. Each pair is one of the
+request's images (`limits.images`), of one frame's cells in tokens after the
+time it begins (`Time: 1.5s`). A video the request resends is described from
+a cache, and decoded again only where the engine asks for its pixels; a
+request keeps its videos' frames in a temporary file until it ends. Those
+files hold at most 16 GiB across all requests, each video's charged whole as
+its first frame is decoded, and a video past what is left gets 503
+`frontend_overloaded`, `video frame capacity is exhausted; retry shortly`.
+`/status` reports that limit and what is charged against it, each video's
+whole size from its first frame until its file goes, as
+`http.video_frame_bytes`, `null` for a model that takes no video. A pair's
+pixels count towards the RGB the engine stages, whose limit holds a whole
+video of 600 frames for such a model: a pair of frames of 256 cells is 4.8
+MB, and a 5-minute 720p video 1.42 GB. The 64 MiB upload is what bounds a
+video's length: about 1.8 to 4.5 minutes of a real 720p clip at 2 to 5 Mb/s.
+
+A model serving without vision refuses all of them with 400: one served with
 `--language-only`, one of a family without a vision tower such as Flint, a
-GGUF served without a projector, or an Inkling 2 installation that serves text
-because its source has no tower Splash serves or it has not taken its tower in
-yet ([vision](models.md#vision)).
+GGUF served without a projector, or an Inkling 2 or Muse Glimmer installation
+that serves text because its source has no tower Splash serves or it has not
+taken its tower in yet ([vision](models.md#vision)).
 
 ## Responses state
 
@@ -1009,7 +1112,11 @@ assistant prompt boundary. Prompts render without thinking, as effort `none`
 renders them. A model that opens its reasoning itself (Flint), which no effort
 turns off, would open it where the generation prompt ends: its prompt ends with
 an empty think block, `<think></think>`, and the answer slots are read after it,
-where its answer starts. Besides the row it takes `model`, `timeout`,
+where its answer starts. Muse Glimmer's, which opens its reasoning itself too,
+ends after its generation prompt's `<|start|>assistant` with an empty message
+to `self` and the opening of its answer,
+` to=self<|message|><|eom|><|start|>assistant to=user<|message|>`. Besides the
+row it takes `model`, `timeout`,
 `priority` and `cache_salt` as the generation APIs do ([request
 fields](#request-fields)); other generation controls return errors rather than
 silently changing the scoring protocol. A row's text is text to the model, as a
@@ -1031,8 +1138,9 @@ share the scheduler. Disconnects and timeouts cancel the current question.
 
 Preparation renders each prompt once, then enforces the context limit and the
 batch token budget before the per-slot boundary checks. A label can change only
-the tokens after the prompt's last message boundary (`<|im_end|>`, or Flint's
-`<|assistant|>`), which the tokenizer encodes on its own, so each check encodes
+the tokens after the prompt's last message boundary (`<|im_end|>`, Flint's
+`<|assistant|>`, Inkling 2's `<|end_message|>` or Muse Glimmer's `<|eot|>`),
+which the tokenizer encodes on its own, so each check encodes
 that end with the option appended rather than the whole prompt. The checks
 observe the request deadline and stop when the client disconnects.
 Prompts that exceed the context limit are rejected, not truncated.
@@ -1110,10 +1218,10 @@ fields; additional fields may be added:
 | `maximum_context_tokens` | Declared context limit; available memory may limit admission |
 | `gpu_share.percent`, `gpu_share.paused_ms` | The share of the time the engine keeps the GPU at work (`--gpu-share`, `POST /v1/gpu-share`), and the time it paused since engine start to pay what its commands owed, a pause an idle engine paid included, each counted as it ends ([GPU share](internals.md#gpu-share)). Below 100 the decode's GPU time in `model_timing` spans the pauses: a decode command's span starts at the draft-ahead tail the command before it left on the GPU, which runs as the pause begins |
 | `thermal_state` | The Mac's thermal state as macOS reports it: `nominal`, `fair`, `serious` or `critical`. As the Mac heats, its CPU and GPU clocks drop and prefill and decode slow down, on some Macs already at `fair`; readiness ignores it. The engine samples it twice a second and logs each change (`Thermal state: fair → serious`) |
-| `vision`, `input_modalities` | Whether image and PDF input is accepted; `false` and `["text"]` for a model serving without vision |
+| `vision`, `input_modalities` | Whether image and PDF input is accepted, and video where the model takes it (`video`); `false` and `["text"]` for a model serving without vision |
 | `reasoning_switch` | Whether a request's reasoning effort or `enable_thinking` turns the model's reasoning on and off ([default reasoning effort](server.md#default-reasoning-effort)): `true` for the Qwen families; `false` for Flint, whose model decides each turn, for Inkling 2, whose model is told the effort but opens its reasoning itself and still reasons at `none`, and under `--reasoning-effort`, where the server sets every request's effort |
 | `reasoning_effort` | The effort `--reasoning-effort` gives every request, whatever it asks; `null` without the option |
-| `reasoning_effort_aliases` | Each reasoning effort, a request's own or the server's, that the chat template rejected since the server started, with the alias requests with it were served as, which the log names once ([default reasoning effort](server.md#default-reasoning-effort)): `{"medium": "high"}` once a Qwen4 request asks for `medium`; empty until then |
+| `reasoning_effort_aliases` | Each reasoning effort, a request's own or the server's, that the chat template rejected since the server started, with the alias requests with it were served as, which the log names once ([default reasoning effort](server.md#default-reasoning-effort)): `{"medium": "high"}` once a Qwen4 request asks for `medium`, `{"none": "low"}` once a Muse Glimmer request asks for `none`; empty until then |
 | `strict_thinking` | The `--strict-thinking` mode, `auto`, `on` or `off`, and since the server started: the `requests` it ran under (however each ended), and, of every request, those the output limit ended inside their thinking (`thinking_open_at_length`). A model that returns to thinking may have already emitted text ([strict thinking](server.md#strict-thinking)) |
 | `chat_template.later_system` | `native`, `patched` or `unsupported`: how system messages after the first render (per name for named templates) |
 | `chat_template.later_tools` | `in_place` or `top_level`: where the tools a system message after the first carries are declared, where it occurs or with the top-level tools ([tool calls](#tool-calls); per name for named templates) |
@@ -1228,7 +1336,7 @@ its path, `/v1/systemone`'s included: OpenAI's `server_error` with code
 | Status | `code` | Meaning |
 | --- | --- | --- |
 | 400 | `invalid_request_error` | A malformed request, or a field Splash cannot honor; the message names it. |
-| 400 | `limit_exceeded` | The [images](#images-and-pdfs) past the restored prefix need more than 256 MiB of RGB. Send fewer or smaller images. |
+| 400 | `limit_exceeded` | The [images and videos](#images-and-pdfs) past the restored prefix need more RGB than the engine stages: 256 MiB, and one video at its format's most beside it for a model that takes video. Send fewer or smaller images or videos. |
 | 400 | `context_length_exceeded` | The prompt exceeds the context limit, or leaves no room in it for output; the message names both counts (`prompt exceeds the context window: N tokens > M maximum input tokens`, in Messages Anthropic's `prompt is too long: ...`). Also a request that cannot fit even alone, in memory or in the SSD cache's quota (`--max-cache-disk`), one included that memory has no room for beside the cached prefix it reuses and whose images do not fit without that prefix: its message names its tokens and, where the engine can say it and its prompt is what does not fit, the prompt tokens memory or the quota holds it now (`prompt does not fit in this server's memory: N tokens > M tokens it holds for this request now`, in Messages `prompt is too long: N tokens > M maximum input tokens ...`), and what helps (a shorter conversation or a larger `--max-memory`, `--max-cache-disk` for the quota, for a request with images a smaller image, `--max-memory` or `--max-image-pixels`); retrying it unchanged fails the same way, so agents compact as for an overlong prompt. The console line keeps the engine's code (`capacity_exhausted`, `kv_disk_quota`) and its sentence, with the same advice. |
 | 400 | `request_quarantined` | The engine had started this request at each of two engine failures in a row, a failure while it ran only re-runs not counted; Splash refuses it for an hour after the second failure, or until the server restarts, and retrying within that hour fails the same way ([engine restarts](server.md#engine-restarts-and-sleep)). |
 | 401 | `authentication_error` | The API key is missing or wrong. |
@@ -1244,7 +1352,7 @@ its path, `/v1/systemone`'s included: OpenAI's `server_error` with code
 | 501 | `not_implemented` | The request's method is not one the server has. |
 | 503 | `engine_recovering`, `runtime_unavailable` | The engine is recovering. Splash can retry once before output begins, unless the old process is overdue to exit ([engine restarts](server.md#engine-restarts-and-sleep)). `engine_recovering` refuses a new request (`engine is recovering; retry shortly (last failure: …)`), and `runtime_unavailable` ends one whose engine stopped under it (`the inference engine stopped unexpectedly. Retry the request`). While the old process is overdue to exit, both say instead that `engine recovery is blocked because the previous engine has not exited. Check /health and retry when /ready returns 200`. |
 | 503 | `server_shutdown` | The server is stopping: requests that arrive or are still running get it. |
-| 503 | `frontend_overloaded` | The server holds `--queue-size` requests, every connection slot holds a request ([request limits](#request-limits-and-timeouts)), or a shared input budget or request preparation is full; retry. |
+| 503 | `frontend_overloaded` | The server holds `--queue-size` requests, every connection slot holds a request ([request limits](#request-limits-and-timeouts)), or a shared input budget, the [video frames'](#images-and-pdfs) 16 GiB or request preparation is full; retry. |
 | 503 | `image_staging_busy` | Other requests hold the space needed to receive the [images](#images-and-pdfs). Retry after the indicated delay. |
 | 503 | `resource_timeout` | The request waited for memory, or for the SSD cache's room for its KV, and got none in time; retry, or free memory. |
 | 503 | `mask_timeout` | The server left the request's token mask unanswered for 5 s; retry. |

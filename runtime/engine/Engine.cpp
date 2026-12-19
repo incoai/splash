@@ -2308,8 +2308,8 @@ bool Engine::reservePixels(Request &active, uint64_t bytes) {
   const uint64_t limit = config_.pixelStagingBytes;
   if (bytes > limit) {
     settle(active, {LaneOutcome::PixelLimit,
-                    "uncached images need " + std::to_string(bytes) + " RGB bytes, over the limit of " +
-                        std::to_string(limit) + "; send fewer or smaller images"});
+                    "uncached images and videos need " + std::to_string(bytes) + " RGB bytes, over the limit of " +
+                        std::to_string(limit) + "; send fewer or smaller images or videos"});
     return false;
   }
   const auto foreground = [](const Request &r) { return r.request.priority == RequestPriority::Foreground; };

@@ -19,7 +19,7 @@ void requireLayout(const DFlashDraftLayout &layout) {
   if (!layout.layers || !layout.hiddenSize || !layout.vocabularySize ||
       !layout.dynamicSize || !layout.qkvSize || !layout.attentionSize ||
       !layout.intermediateSize || !layout.attentionHeadDimension ||
-      !(layout.rotaryTheta > 0.0F) ||
+      !(layout.rotaryTheta > 0.0F) || !(layout.rmsEpsilon > 0.0) ||
       !layout.targetLayerCount || !layout.selectorRank ||
       !layout.kvHeads) {
     throw WeightStoreError("DFlash draft layout contains a zero dimension");
@@ -46,7 +46,7 @@ std::vector<ops::Projection> contextKvRows(const metal::MetalBackend &backend,
 
 DFlashDraftLayout draftLayout(uint32_t hiddenSize, uint32_t vocabularySize, uint32_t layers,
                               uint32_t intermediateSize, float rotaryTheta, std::span<const uint32_t> targetLayers,
-                              DraftAttentionHeads heads) {
+                              DraftAttentionHeads heads, double rmsEpsilon) {
   constexpr uint32_t most = ExecutionLimits::maximumDraftTargetLayers;
   if (targetLayers.empty() || targetLayers.size() > most ||
       std::ranges::adjacent_find(targetLayers, std::ranges::greater_equal{}) != targetLayers.end())
@@ -79,6 +79,7 @@ DFlashDraftLayout draftLayout(uint32_t hiddenSize, uint32_t vocabularySize, uint
                            .selectorRank = SPLASH_DRAFT_SELECTOR_RANK,
                            .kvHeads = heads.kv,
                            .causalAttention = heads.causal,
+                           .rmsEpsilon = rmsEpsilon,
                            .targetLayerCount = static_cast<uint32_t>(targetLayers.size())};
   std::ranges::copy(targetLayers, layout.targetLayers.begin());
   requireLayout(layout);
@@ -489,10 +490,14 @@ DFlashDraftWeights loadDFlashDraftWeights(metal::MetalBackend &backend,
       layout.attentionHeadDimension, kBFloat16Bytes,
       "draft head norm bytes");
 
+  // A norm's bf16 weights, of the draft's epsilon.
+  const auto norm = [&](WeightFile &file, std::string_view label) {
+    return readNorm(file, layout.hiddenSize, false, label, layout.rmsEpsilon);
+  };
   for (uint32_t layerIndex = 0; layerIndex < layout.layers; ++layerIndex) {
     WeightFile file = files.layer(layerIndex);
     DFlashDraftLayerWeights layer;
-    layer.inputNorm = readNorm(file, layout.hiddenSize, false, "input-norm");
+    layer.inputNorm = norm(file, "input-norm");
     layer.attentionConvolution =
         file.section(convolutionBytes, "attention-convolution");
     layer.attentionDynamic = readBlockProjection(
@@ -505,8 +510,7 @@ DFlashDraftWeights loadDFlashDraftWeights(metal::MetalBackend &backend,
     layer.outputProjection = readBlockProjection(
         file, layout.hiddenSize, layout.attentionSize,
         "attention-output");
-    layer.postAttentionNorm =
-        readNorm(file, layout.hiddenSize, false, "post-attention-norm");
+    layer.postAttentionNorm = norm(file, "post-attention-norm");
     layer.mlpConvolution = file.section(convolutionBytes, "mlp-convolution");
     layer.mlpDynamic = readBlockProjection(
         file, layout.dynamicSize, layout.hiddenSize, "mlp-dynamic");
@@ -526,8 +530,8 @@ DFlashDraftWeights loadDFlashDraftWeights(metal::MetalBackend &backend,
     result.contextProjection = readBlockProjection(
         file, layout.hiddenSize, layout.targetHiddenSize(),
         "context-projection");
-    result.hiddenNorm = readNorm(file, layout.hiddenSize, false, "hidden-norm");
-    result.finalNorm = readNorm(file, layout.hiddenSize, false, "final-norm");
+    result.hiddenNorm = norm(file, "hidden-norm");
+    result.finalNorm = norm(file, "final-norm");
     result.selectorProjection = readBlockProjection(
         file, layout.selectorRank, layout.hiddenSize, "selector");
     const uint64_t codebookBytes = checkedMultiply<WeightStoreError>(

@@ -257,7 +257,8 @@ the Hub's listing too. The installer never rewrites upstream files.
 Every start writes a model's target, draft and vision tensors into weight
 images in memory, in the layouts the kernels read: any vision tower in the
 BF16 layout of its tower's encoder, an Inkling projector's Q8_0 projections
-as `MDGG0001` Q8_0 planes in it, and the target, safetensors or GGUF, and
+as `MDGG0001` Q8_0 planes in it and a Muse Glimmer projector's Q4_1 and Q8_0
+ones as Q4_1 and Q8_0 planes, and the target, safetensors or GGUF, and
 the DFlash2 draft in the `MDGG0001` layout of the GGUF kernels ([MLX
 targets](models.md#mlx-targets)). Each source adapter is a loader, which validates the
 source's metadata and plans its images, and a writer:
@@ -328,7 +329,9 @@ quantized tensors the kernels read unquantized, in the Q8_0 of 16-bit
 projections, routed experts and heads under `--weights auto`, in the F32 quotient of an expert's global scale a checkpoint
 holds as one (as llama.cpp's converter computes Inkling 2's `.scale`),
 in the BF16 values of an Inkling projector's Q8_0 tensors that are not a projection's matrix
-([Vision](models.md#vision)), and
+([Vision](models.md#vision)), in the min term of each group of a packed INT4
+checkpoint, which loads as Q4_K blocks (Muse Glimmer's `fractional_q4`, [Muse
+Glimmer's checkpoints](models.md#muse-glimmers-checkpoints)), and
 in two conversions: the GDN decay above and the RMSNorm weights below. The first are a safetensors
 target's quantized shared-expert gate, and its quantized GDN alpha
 or beta beside one of another format or an unquantized one, an MLX target's
@@ -344,7 +347,11 @@ multiplies by, as transformers' checkpoints store theirs (Model Optimizer's,
 compressed-tensors', fine-grained FP8's, GPTQ's, AWQ's, AutoRound's and the
 16-bit releases', which a start tells by its q and k norms' mean), loads as
 the F32 `1 + w` ([Model Optimizer targets](models.md#model-optimizer-targets)), which
-can round where `|w| < 2^-16` or `|w| >= 2^24`. Loading rounds the draft's
+can round where `|w| < 2^-16` or `|w| >= 2^24`. Muse Glimmer's checkpoints,
+whose q and k norms have no weights to tell it by, store their layer norms
+so, which its plan states by name, and its final norm's weights load as the F32 product of `w` and its
+logits' multiplier, from a checkpoint or a GGUF, rounded once
+(`Conversion::ScaledNorm`, [GGUF targets](models.md#gguf-targets)). Loading rounds the draft's
 projections only as MLX's affine quantization does ([Drafts](models.md#drafts)). A
 tensor it converts to BF16 (vision tensors stored as F32 or F16, a GGUF's
 convolution taps and time-step bias) must be exactly representable in BF16;
@@ -396,7 +403,7 @@ At load time the engine validates the GGUF metadata, including the data
 alignment (`general.alignment`, a power of two of 8 or more, as the GGUF spec
 requires: the repack reads blocks as words) and the rotary embedding and norm
 epsilon the kernels assume (`rope.freq_base`, `rope.dimension_count`, which a
-Flint GGUF, whose RoPE rotates whole heads, need not state,
+Flint or Muse Glimmer GGUF, whose RoPE rotates whole heads, need not state,
 `attention.layer_norm_rms_epsilon`, and no `rope.scaling.type` but `none`),
 and plans the `MDGG0001` layout. A Flint GGUF's family keys hold its window,
 leading dense layers, shared expert's slices, sigmoid router and normalized,
@@ -889,8 +896,11 @@ engine or the models branches on the GPU:
 One setting sits beside the measured row: `Int8Activations`
 (`runtime/ops/Linear.hpp`; `splash serve --activations`, on at `auto`, off at `bf16`; where a start gives neither,
 its model's family's default, `QwenTargetDimensions::activations`: `auto` for every family but Inkling-2, whose
-prefill gains little from it, and Qwen4-35B-A3B, whose GGUFs' int8 paths take nothing off its prompts while moving
-its logits most of any precision option; their default is `bf16`),
+prefill gains little from it, Qwen4-35B-A3B, whose GGUFs' int8 paths take nothing off its prompts while moving
+its logits most of any precision option, and Muse Glimmer, whose publisher's Q4_K GGUF takes no int8 projection
+path, so that `auto` changes there only its attention's INT8 queries over long histories, and whose Q8_0
+projections and MLX 4-bit packs, which take one, prefill faster under it but less exactly
+([server options](server.md#server-options)); their default is `bf16`),
 whether a plan may round activations to int8 where an int8-activation path of
 rules 1, 2, 4 and 5 takes them. The engine decides it once for `ExecutionPlans`,
 whose `Linear` holds it beside the calibration for `selectProjection` and
@@ -1925,7 +1935,10 @@ The [adapter loader](../runtime/model/LoraAdapter.cpp) packs the matrices of eac
 [LoRA adapter](models.md#lora-adapters) in BF16. It distributes the module's
 scale between `A` and `B` and pads the rank to a multiple of 32. The GDN
 input packs `in_proj_b` and `in_proj_a` into one segment with their ranks
-combined. For GGUF, the loader reorders the columns of the GDN output's
+combined. Muse Glimmer's attention input does the same for `q_proj` and
+its `self_attn.gate_proj`: their rows `[q | gate]` share one update, whether
+the image holds them as one segment or, for a GGUF that gives them two
+types, as two. For GGUF, the loader reorders the columns of the GDN output's
 `A` to match the model's value heads.
 
 A module with an all-zero `A` or `B` contributes nothing. The loader still
@@ -2148,6 +2161,22 @@ events order each evaluation between the GPU's packing and that join inside
 the one prefill command (`metal::EventStep`); each signal ends a Metal command
 buffer, so the queue holds 512. MoE targets, the mixers and decode stay on the
 GPU.
+
+A dense FFN whose output passes a post norm before it adds to the residual
+(Muse Glimmer's) splits too (`AneFfn::End::PostNorm`, from the layout's
+`ffnEndsOnResidual`). The norm is nonlinear in the FFN's whole output, so it
+runs in the join, once the ANE's part is added to the FFN's bf16 rows, and
+adds their norm to the family's fp32 residual stream in place
+(`Normalization::addRmsResidual`, `QwenTargetDimensions::residualElement`);
+the GPU's part adds its down projection to
+rows of zeros of the split's own, as the prefill tiles read a view of leading
+inputs through their residual epilogue alone (2048 rows of the hidden size,
+27 MB on Muse Glimmer, which the split's planned memory holds). The layer loop
+joins every step before its rows are read, so each step's norm runs before
+the rows it writes are. The input rotation takes rows of whole 128-value
+blocks, a run of at most 8 a simdgroup (`AneFfn::rotateThreads`): 8
+simdgroups for every multiple of 1,024 up to 8,192, as before, and 13 for
+Muse Glimmer's 6,656.
 
 A command of 1,024 rows or more runs as two steps, its rows' halves
 (`AneFfn::firstStepRows`, each at least one step's least 512 rows), so that the Neural
@@ -5007,12 +5036,20 @@ where the output begins with them all; the budget ends with that block. Where
 the model opens its thinking again after text, as Inkling 2 does, bit 3 of the
 flags word says so and the budget holds for the whole output: a block opens
 wherever the request selects the opening's last token, its kind, and closes
-where thinking ends, keeping the thinking tokens left for the next block. A
+where thinking ends, keeping the thinking tokens left for the next block. Where
+the opening is a message's header, which every message of the model opens with
+and which names the message's recipient in its token before the last, as Muse
+Glimmer's `<|start|>assistant to=self<|message|>` does, bit 4 says so too: a
+block opens only where the request's tokens, its prompt's then its output's,
+come to end with the whole header, which the prompt may have begun. A
 cycle's acceptance retains no row past an opening or a close, so each cycle
 starts in a block or out of one: in one, the cutoff counts from its first token,
 and out of one with no thinking token left, one small dispatch gives the
 opening's last token -inf as its logit in each of the lane's rows before the
-selection reads them, so the model opens no other block. In the selection where
+selection reads them, so the model opens no other block; for a header it gives
+the recipient -inf only in the rows whose context, the lane's tokens and then
+the draft tokens on the row's path, ends with the header's tokens before the
+recipient, so the model writes its next message to another. In the selection where
 the budget runs out, one small dispatch gives the rows of that depth and deeper
 the end's tokens, unless a draft token on the row's path up to that depth ended
 thinking, so acceptance keeps the draft only where it drafted the end. Once no

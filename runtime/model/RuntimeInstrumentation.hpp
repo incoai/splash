@@ -36,6 +36,10 @@ public:
   // draft's context plan captured
   // them (a cold prompt's first command: its rows).
   [[nodiscard]] static std::span<const uint16_t> lastCapturedRows(const Runtime &runtime, uint32_t chunk);
+  // The target's RoPE positions of the last prefill command's rows in chunk
+  // `chunk`, until the next prefill: three (t, h, w) a row, in its rows'
+  // order, as the command wrote them (Runtime's ropePosition).
+  [[nodiscard]] static std::span<const uint32_t> lastTargetPositions(const Runtime &runtime, uint32_t chunk);
   // Has every later prefill command's draft read `rows`, the captured rows of
   // positions 0 .. their count - 1 (capturedHiddenSize bf16 values each), in
   // place of those its target captures at those positions, so that a

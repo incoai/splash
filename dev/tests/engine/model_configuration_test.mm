@@ -10,11 +10,14 @@
 //   model-configuration FIXTURES
 
 #include "GgufFixtures.hpp"
+#include "MuseGlimmerCheckpoints.hpp"
+#include "MuseGlimmerFixtures.hpp"
 #include "TestCheckpoint.hpp"
 #include "TestChecks.hpp"
 #include "TestDrafts.hpp"
 #include "TestFiles.hpp"
 #include "TestModel.hpp"
+#include "model/GgufPreparation.hpp"
 #include "model/ModelDescriptor.hpp"
 #include "model/RopeScaling.hpp"
 #include "model/WeightStore.hpp"
@@ -31,6 +34,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <variant>
 #include <vector>
 
@@ -61,6 +65,81 @@ struct SourceModel final {
 std::string text(const std::filesystem::path &path) {
   const auto bytes = test::readFile(path);
   return {bytes.begin(), bytes.end()};
+}
+
+// A real checkpoint's language-model tensors as a family's mlx-tensors.json
+// keeps them (dev/tests/installer_fixtures.py safetensors_tensors): each
+// tensor of every layer of one name (its layer number N), dtype and shape
+// once, with its layers as [first, end, step] runs.
+std::vector<test::SyntheticTensor> fixtureTensors(const std::filesystem::path &path) {
+  NSData *data = [NSData dataWithContentsOfFile:@(path.c_str())];
+  NSArray *entries = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
+  require([entries isKindOfClass:[NSArray class]], "unreadable tensor fixture " + path.string());
+  std::vector<test::SyntheticTensor> tensors;
+  for (NSArray *entry in entries) {
+    const std::string name = [entry[0] UTF8String], dtype = [entry[1] UTF8String];
+    std::vector<uint64_t> shape;
+    for (NSNumber *size in entry[2]) shape.push_back(size.unsignedLongLongValue);
+    if (entry.count < 4) {
+      tensors.push_back({name, dtype, shape});
+      continue;
+    }
+    const size_t at = name.find(".layers.N.");
+    for (NSArray *run in entry[3])
+      for (uint64_t layer = [run[0] unsignedLongLongValue]; layer < [run[1] unsignedLongLongValue];
+           layer += [run[2] unsignedLongLongValue])
+        tensors.push_back(
+            {name.substr(0, at) + ".layers." + std::to_string(layer) + name.substr(at + 9), dtype, shape});
+  }
+  return tensors;
+}
+
+// Meta's own bytes (int4-q4k-groups.json): a fractional_q4 group of each min
+// m its INT4 GGUF's blocks take, read from its -INT4 checkpoint (codes, F16
+// scale and fractional zero point) and from its GGUF (the block_q4_K it holds
+// for that group), from the token table, the head and projections of layers
+// 0, 3, 10 and 30. The loader's native rows of the groups, as a checkpoint of
+// one module of them stores them, are the GGUF's blocks byte for byte
+// (model/GgufPreparation.cpp readFractionalRows).
+void checkFractionalBlocks(const std::filesystem::path &fixtures) {
+  const std::filesystem::path path = fixtures / "muse-glimmer-1.5-30b" / "int4-q4k-groups.json";
+  NSData *data = [NSData dataWithContentsOfFile:@(path.c_str())];
+  NSDictionary *document = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
+  require([document isKindOfClass:[NSDictionary class]], "unreadable int4-q4k-groups.json");
+  const auto hex = [](NSString *text, std::vector<uint8_t> &into) {
+    const std::string digits = text.UTF8String;
+    for (size_t at = 0; at + 1 < digits.size(); at += 2)
+      into.push_back(uint8_t(std::stoul(digits.substr(at, 2), nullptr, 16)));
+  };
+  std::vector<uint8_t> codes, scales, offsets, blocks;
+  NSArray *groups = document[@"groups"];
+  for (NSDictionary *group in groups) {
+    hex(group[@"packed"], codes);
+    hex(group[@"scale"], scales);
+    hex(group[@"offset"], offsets);
+    hex(group[@"q4k"], blocks);
+  }
+  const uint64_t rows = groups.count;
+  require(rows == 32 && codes.size() == rows * 128 && scales.size() == rows * 2 && offsets.size() == rows * 2 &&
+              blocks.size() == rows * 144,
+          "int4-q4k-groups.json is not 32 groups of codes, scales, zero points and blocks");
+  const test::TemporaryDirectory directory("splash-fractional-q4");
+  test::writeSyntheticShard(directory.path() / "model.safetensors", {{"m.weight_packed", "U8", {rows, 128}, codes},
+                                                                     {"m.weight_scale", "F16", {rows, 1}, scales},
+                                                                     {"m.weight_offset", "F16", {rows, 1}, offsets}});
+  const model::SafetensorsCheckpoint checkpoint(directory.path());
+  model::gguf::TensorRows source{"m", kQuantFormats[GGUF_FMT_Q4K].ggml_type, 0, rows, 144, {},
+                                 checkpoint.require("m.weight_packed").file,
+                                 {&checkpoint.require("m.weight_packed"), &checkpoint.require("m.weight_scale")}};
+  source.safetensors.offsets = &checkpoint.require("m.weight_offset");
+  model::gguf::Repack repack;
+  repack.format = GGUF_FMT_Q4K;
+  repack.rows = rows;
+  repack.columns = 256;
+  repack.sources = {source};
+  std::vector<uint8_t> native(rows * 144);
+  model::readRepackRows(repack, 0, rows, native.data());
+  require(native == blocks, "a fractional_q4 group's Q4_K is not its INT4 GGUF's block");
 }
 
 // The family's MLX model as the fixtures hold it, text only.
@@ -235,7 +314,7 @@ void testFamilies(const std::filesystem::path &fixtures) {
                       .with(&SourceModel::draft, R"("intermediate_size": 17408)", R"("intermediate_size": 8192)")
                       .with(&SourceModel::draft, R"("rope_theta": 10000000)", R"("rope_theta": 1000000)")
                       .with(&SourceModel::draft, "61\n", "61,\n      63\n"))
-                  .draft == model::draftLayout(5120, 248320, 3, 8192, 1e6F, ownLayers),
+                  .draft == model::draftLayout(5120, 248320, 3, 8192, 1e6F, ownLayers, {}, SPLASH_RMS_EPSILON),
           "a draft's own sizes were not its descriptor's");
   // The model type names the family; the sizes every source's config states
   // tell its target from other models of the architecture, which Splash does
@@ -290,7 +369,7 @@ void testSources() {
           "a descriptor without a source was valid");
   constexpr std::array<uint32_t, 2> pastLastLayer{5, 64};
   require(!described(model::TargetSource::Safetensors, model::VisionSource::None,
-                     model::draftLayout(5120, 248320, 5, 17408, 1e7F, pastLastLayer))
+                     model::draftLayout(5120, 248320, 5, 17408, 1e7F, pastLastLayer, {}, SPLASH_RMS_EPSILON))
                .valid(),
           "a descriptor whose draft reads past the target's last layer was valid");
 }
@@ -1540,6 +1619,17 @@ void testRotaryFrequencies() {
       0x393a7753, 0x39164324, 0x38f22ce2, 0x38c327b5, 0x389d43a4, 0x387d75d4, 0x384c3fbe, 0x382497ab,
       0x3804a2b2, 0x37d5c441, 0x37ac431d, 0x378ad0ed, 0x375fba4f, 0x37344a0e, 0x371148e3, 0x36ea2732,
       0x36bcb0c1, 0x36980e02, 0x36751070, 0x36457bab, 0x361f23e4, 0x36003dec, 0x35ceaf79, 0x35a68e4c};
+  // Muse-Glimmer-1.5-30B's sliding layers and its draft: 64 pairs of base
+  // 5e5, at absolute positions to the end of its 1,048,576-token window.
+  constexpr std::array<uint32_t, 64> kBase5e5Pairs64{
+      0x3f800000, 0x3f508ac1, 0x3f29e1c6, 0x3f0a6384, 0x3ee177bc, 0x3eb7ab7d, 0x3e959ee3, 0x3e73c461,
+      0x3e4693b0, 0x3e21c3a0, 0x3e03c6a0, 0x3dd6b19c, 0x3daee4ad, 0x3d8e7898, 0x3d681e67, 0x3d3d1684,
+      0x3d1a08c8, 0x3cfaf53f, 0x3ccc6f49, 0x3ca68939, 0x3c87a9c3, 0x3c5d06ec, 0x3c340d6d, 0x3c12ac7f,
+      0x3beef74f, 0x3bc2aa76, 0x3b9e9402, 0x3b812e35, 0x3b527720, 0x3b2b72dc, 0x3b0baa41, 0x3ae38c10,
+      0x3ab95d21, 0x3a970023, 0x3a7603ea, 0x3a486886, 0x3a23418d, 0x3a04fdbf, 0x39d8ac81, 0x39b08199,
+      0x398fc8f8, 0x396a426f, 0x393ed4f4, 0x391b7475, 0x38fd45c3, 0x38ce51f5, 0x38a8126b, 0x3888ea0f,
+      0x385f10c4, 0x3835b687, 0x381406cb, 0x37f12b80, 0x37c47610, 0x37a00a69, 0x37825f34, 0x37546808,
+      0x372d07a7, 0x370cf400, 0x36e5a54d, 0x36bb12c7, 0x369864a7, 0x367848c2, 0x364a41b0, 0x3624c2ff};
   // Qwen's 32 pairs with YaRN over its native 262,144 tokens, served for
   // 262,145 tokens (a factor of 1 + 2^-18) and for 1,010,000, the most:
   // pairs 0 to 14 keep their frequency, 22 on take 1 / (factor * power),
@@ -1583,6 +1673,7 @@ void testRotaryFrequencies() {
   target("Qwen3.8-Flash-Next", model::Qwen4ExpLayout{}, kBase1e7Pairs32);
   target("Qwen4-35B-A3B", model::kQwen4_35BLayout, kBase1e7Pairs32);
   target("Flint", model::FlintLayout{}, kBase1e4Pairs64);
+  target("Muse-Glimmer-1.5-30B", model::MuseGlimmerLayout{}, kBase5e5Pairs64);
   const auto draft = [&](const std::string &name, const model::DFlashDraftLayout &layout,
                          std::span<const uint32_t> reference) {
     check(name + "'s draft", layout.rotaryTheta, layout.attentionHeadDimension / 2, {}, reference);
@@ -1594,6 +1685,7 @@ void testRotaryFrequencies() {
   draft("Flint", test::flintDraft(), kBase1e7Pairs64);
   draft("Qwen3.8-Flash-Next", test::flashNextDraft(), kBase1e6Pairs64);
   draft("Inkling-2-Mini", test::inkling2Draft(), kBase1e4Pairs64);
+  draft("Muse-Glimmer-1.5-30B", test::museGlimmerDraft(), kBase5e5Pairs64);
   const model::Qwen3_8Layout qwen;
   for (const auto &[tokens, reference] : {std::pair{262'145U, std::span<const uint32_t>{kYarnLeast}},
                                           std::pair{1'010'000U, std::span<const uint32_t>{kYarnMost}}})
@@ -1785,6 +1877,271 @@ void testInkling2(const std::filesystem::path &fixtures) {
   refuses(eightBit.with(&SourceModel::config, R"("posemb_grid_size": 32,)",
                         R"("posemb_grid_size": 32, "text_hidden_size": 2048,)"),
           "vision config text_hidden_size mismatch", "a tower projecting into another width was accepted");
+}
+
+// Muse Glimmer's config, nested in text_config: its release's config.json
+// and the config.json an installation of its GGUF holds (gguf-config.json,
+// which the installer derives from the GGUF's header: the sizes, its FFN's
+// width, its window, layer_types, both stop tokens, the epsilon, the softcap
+// and the logits' multiplier as the shortest decimal of its header's F32),
+// each a GGUF target of its family, which the engine's check plans from the
+// headers of a GGUF of its layout; the epsilon and the multiplier may be
+// stated as the header's F32 values widened too. Each value a config states
+// is held to the family's by name, its stop tokens as both or as either one.
+// Its release's config, its Model Optimizer checkpoint's
+// (modelopt-config.json: its projections, head and token table NVFP4 or
+// W4A16_NVFP4 in groups of 16) and its packed INT4 checkpoint's
+// (int4-config.json: fractional_q4, 4 bits in groups of 256) are each a
+// safetensors target of its family, which the engine's check plans from the
+// headers of a checkpoint of its layout (its release's, mlx-tensors.json, its
+// INT4 one's, int4-tensors.json, and museGlimmerCheckpoint's NVFP4 one), the
+// BF16 one's otherwise under --weights auto, and so is an MLX conversion of
+// it by mlx-vlm's names (mlx-4bit-config.json, mlx-4bit-tensors.json);
+// headers that lack a projection are refused, naming it, and so are a
+// fractional_q4 of other bits, groups or packing and an MLX conversion's head
+// named lm_head, before any download. Its released draft
+// reads the rows its layers 1, 13, 25, 37 and 49 write, at its target's RMS
+// epsilon, 1e-5, with mask token 201818 and no softcap, which a draft of it
+// states as 0 or not at all, beside its release's config and its GGUF
+// installation's alike; every other family's drafts keep their epsilon and
+// their softcap's rule.
+void testMuseGlimmer(const std::filesystem::path &fixtures) {
+  const SourceModel release{
+      R"({"version":1,"model":"community/fine-tune","target_format":"gguf","vision_format":"none"})",
+      text(fixtures / "muse-glimmer-1.5-30b" / "config.json"),
+      text(fixtures / "muse-glimmer-1.5-30b" / "draft" / "config.json")};
+  const SourceModel installed{release.record, text(fixtures / "muse-glimmer-1.5-30b" / "gguf-config.json"),
+                              release.draft};
+  const model::MuseGlimmerLayout layout;
+  // The installer's check before a draft is chosen, with the headers of a
+  // GGUF of the family's layout.
+  const test::TemporaryDirectory directory("splash-muse-glimmer");
+  std::filesystem::create_directory(directory.path() / "target");
+  test::writeFile(directory.path() / "target" / "model.gguf",
+                  test_gguf::file(gguf_fixtures::museGlimmerMetadata(layout),
+                                  gguf_fixtures::museGlimmerTable(layout, gguf_fixtures::museGlimmerTypes())));
+  const auto family = [&](std::string_view config) {
+    test::writeFile(directory.path() / "config.json", config);
+    return std::string(model::inspectSourceConfiguration("gguf", "none", directory.path() / "config.json",
+                                                         directory.path() / "target", std::nullopt));
+  };
+  require(family(release.config) == layout.family && family(installed.config) == layout.family,
+          "Muse Glimmer's release's config and its GGUF installation's, with its GGUF's headers, were not found to "
+          "be its family");
+  const SourceModel widened =
+      installed.with(&SourceModel::config, R"("rms_norm_eps": 1e-05)", R"("rms_norm_eps": 9.999999747378752e-06)")
+          .with(&SourceModel::config, R"("output_multiplier": 0.19611613)",
+                R"("output_multiplier": 0.1961161345243454)");
+  require(family(widened.config) == layout.family,
+          "a Muse Glimmer config that states its GGUF header's F32 values widened was refused");
+  for (const std::string_view stops : {"200008", "[200001, 200008]"})
+    require(family(release.with(&SourceModel::config, R"("eos_token_id": 200001)",
+                                R"("eos_token_id": )" + std::string(stops))
+                       .config) == layout.family,
+            "Muse Glimmer's stop tokens as " + std::string(stops) + " were refused");
+  struct Refused final {
+    std::string_view from, to, error;
+  };
+  for (const Refused &refused : std::initializer_list<Refused>{
+           {R"("num_key_value_heads": 2)", R"("num_key_value_heads": 4)",
+            "text config num_key_value_heads: GGUF 4, Muse-Glimmer-1.5-30B 2"},
+           {R"("intermediate_size": 19968)", R"("intermediate_size": 16384)",
+            "text config intermediate_size mismatch"},
+           {R"("sliding_window": 2048)", R"("sliding_window": 4096)", "text config sliding_window mismatch"},
+           {R"("sliding_attention")", R"("full_attention")", "text config layer_types 0 must be sliding_attention"},
+           {R"("eos_token_id": 200001)", R"("eos_token_id": 200007)",
+            "text config eos_token_id mismatch: GGUF [200007], runtime [200001, 200008]"},
+           {R"("eos_token_id": 200001)", R"("eos_token_id": [200008, 200001])", "text config eos_token_id mismatch"},
+           {"\"layer_rope_theta\": [\n      500000.0,", "\"layer_rope_theta\": [\n      0,",
+            "text config layer_rope_theta 0 mismatch"},
+           {R"("rope_theta": 500000.0)", R"("rope_theta": 10000.0)",
+            "text config rope_parameters rope_theta mismatch"},
+           {R"("rms_norm_eps": 1e-05)", R"("rms_norm_eps": 1e-06)", "text config rms_norm_eps mismatch"},
+           {R"("post_norm_eps": 1e-08)", R"("post_norm_eps": 1e-06)", "text config post_norm_eps mismatch"},
+           {R"("qk_scale_factor": 3.87)", R"("qk_scale_factor": 4.0)", "text config qk_scale_factor mismatch"},
+           {R"("output_multiplier": 0.19611613513818404)", R"("output_multiplier": 1.0)",
+            "text config output_multiplier mismatch"},
+           {R"("final_logit_softcapping": 20.0)", R"("final_logit_softcapping": 30.0)",
+            "text config final_logit_softcapping mismatch"},
+           {R"("hidden_activation": "silu")", R"("hidden_activation": "gelu")",
+            "text config hidden_activation mismatch"},
+           {R"("attention_bias": false)", R"("attention_bias": true)", "text config attention_bias must be false"},
+           {R"("tie_word_embeddings": false)", R"("tie_word_embeddings": true)",
+            "text config tie_word_embeddings must be false"}})
+    refuses(release.with(&SourceModel::config, refused.from, refused.to), refused.error,
+            "a Muse Glimmer config with " + std::string(refused.to) + " was accepted");
+  // Its release as a safetensors target, checked with its shards' headers as
+  // the installer checks them (mlx-tensors.json: its language model's
+  // tensors as its shards' headers state them, which the small checkpoints
+  // of the planner and preparation tests name and shape alike,
+  // museGlimmerCheckpoint): its 16-bit weights load otherwise under
+  // --weights auto; headers that lack a projection are refused, naming it.
+  const std::vector<test::SyntheticTensor> released =
+      fixtureTensors(fixtures / "muse-glimmer-1.5-30b" / "mlx-tensors.json");
+  std::vector<test::SyntheticTensor> written =
+      gguf_fixtures::museGlimmerCheckpoint(layout, gguf_fixtures::MuseGlimmerForm::Bf16);
+  std::erase_if(written, [](const test::SyntheticTensor &tensor) { return tensor.name.starts_with("model.vision_"); });
+  const auto byName = [](std::vector<test::SyntheticTensor> tensors) {
+    std::ranges::sort(tensors, {}, &test::SyntheticTensor::name);
+    std::vector<std::tuple<std::string, std::string, std::vector<uint64_t>>> table;
+    for (const test::SyntheticTensor &tensor : tensors) table.emplace_back(tensor.name, tensor.dtype, tensor.shape);
+    return table;
+  };
+  require(released.size() == 627 && byName(written) == byName(released),
+          "the release's tensors are not those museGlimmerCheckpoint names and shapes");
+  const SourceModel checkpoint = release.with(&SourceModel::record, R"("gguf")", R"("mlx-affine")");
+  const auto safetensorsTarget = [&](const SourceModel &source) {
+    const model::ModelDescriptor described = inspect(source);
+    const auto *target = std::get_if<model::MuseGlimmerLayout>(&described.target);
+    return target && *target == layout && described.targetSource == model::TargetSource::Safetensors &&
+           described.valid() && described.draft == test::museGlimmerDraft();
+  };
+  std::optional<model::gguf::WeightModes> weights;
+  const auto checked = [&](const SourceModel &source, const std::vector<test::SyntheticTensor> &tensors) {
+    test::writeFile(directory.path() / "config.json", source.config);
+    test::writeSyntheticHeader(directory.path() / "checkpoint" / "model.safetensors", tensors);
+    weights.reset();
+    return std::string(model::inspectSourceConfiguration("mlx-affine", "none", directory.path() / "config.json",
+                                                         directory.path() / "checkpoint", std::nullopt, &weights));
+  };
+  require(safetensorsTarget(checkpoint) && checked(checkpoint, released) == layout.family && weights &&
+              weights->differ && weights->originalBytes > weights->autoBytes,
+          "Muse Glimmer's release as a safetensors target, with its headers, made another descriptor or did not "
+          "load otherwise under --weights auto");
+  std::vector<test::SyntheticTensor> ungated = released;
+  std::erase_if(ungated, [](const test::SyntheticTensor &tensor) {
+    return tensor.name.starts_with("model.language_model.layers.5.self_attn.gate_proj.");
+  });
+  rejects([&] { static_cast<void>(checked(checkpoint, ungated)); },
+          "safetensors weights this build cannot load: missing source tensor: "
+          "model.language_model.layers.5.self_attn.gate_proj.weight",
+          "a Muse Glimmer checkpoint's headers lacking a gate were accepted");
+  // Its MLX conversions, by mlx-vlm's names (language_model.model.*,
+  // language_model.lm_head): Duckets/Muse-Glimmer-1.5-30B-MLX-4bit's config
+  // (mlx-4bit-config.json, revision abc5725, 4-bit affine in groups of 64)
+  // and its text shards' headers (mlx-4bit-tensors.json), which
+  // museGlimmerCheckpoint's MLX one names and shapes alike, load the same
+  // under either --weights; the release's tensors by those names load as
+  // the release's. A conversion whose head is named lm_head is refused,
+  // naming the head it lacks.
+  SourceModel mlx = checkpoint;
+  mlx.config = text(fixtures / "muse-glimmer-1.5-30b" / "mlx-4bit-config.json");
+  const std::vector<test::SyntheticTensor> mlxReleased =
+      fixtureTensors(fixtures / "muse-glimmer-1.5-30b" / "mlx-4bit-tensors.json");
+  std::vector<test::SyntheticTensor> mlxWritten =
+      gguf_fixtures::museGlimmerCheckpoint(layout, gguf_fixtures::MuseGlimmerForm::Mlx);
+  std::erase_if(mlxWritten, [](const test::SyntheticTensor &tensor) { return tensor.name.starts_with("vision_"); });
+  require(mlxReleased.size() == 1463 && byName(mlxWritten) == byName(mlxReleased),
+          "the MLX conversion's tensors are not those museGlimmerCheckpoint names and shapes");
+  require(safetensorsTarget(mlx) && checked(mlx, mlxReleased) == layout.family && weights && !weights->differ,
+          "Muse Glimmer's MLX conversion, with its headers, made another descriptor or loaded otherwise under "
+          "--weights auto");
+  std::vector<test::SyntheticTensor> mlxNames = released;
+  for (test::SyntheticTensor &tensor : mlxNames)
+    tensor.name = tensor.name.starts_with("lm_head.") ? "language_model." + tensor.name
+                                                      : "language_model.model." + tensor.name.substr(21);
+  require(checked(checkpoint, mlxNames) == layout.family && weights && weights->differ,
+          "Muse Glimmer's release by MLX's names did not load as the release");
+  std::vector<test::SyntheticTensor> topHead = mlxReleased;
+  for (test::SyntheticTensor &tensor : topHead)
+    if (tensor.name.starts_with("language_model.lm_head.")) tensor.name = tensor.name.substr(15);
+  rejects([&] { static_cast<void>(checked(mlx, topHead)); },
+          "safetensors weights this build cannot load: missing source tensor: language_model.lm_head.weight",
+          "a Muse Glimmer MLX conversion whose head is named lm_head was accepted");
+  // Its packed INT4 checkpoint (int4-config.json, quant_method
+  // fractional_q4; int4-tensors.json, its text shards' headers, which
+  // museGlimmerCheckpoint's INT4 one names and shapes alike): its
+  // projections, head and token table load as Q4_K, the same under either
+  // --weights. A fractional_q4 of other bits, groups or packing is refused.
+  SourceModel int4 = checkpoint;
+  int4.config = text(fixtures / "muse-glimmer-1.5-30b" / "int4-config.json");
+  const std::vector<test::SyntheticTensor> int4Released =
+      fixtureTensors(fixtures / "muse-glimmer-1.5-30b" / "int4-tensors.json");
+  std::vector<test::SyntheticTensor> int4Written =
+      gguf_fixtures::museGlimmerCheckpoint(layout, gguf_fixtures::MuseGlimmerForm::Int4);
+  std::erase_if(int4Written,
+                [](const test::SyntheticTensor &tensor) { return tensor.name.starts_with("model.vision_"); });
+  require(int4Released.size() == 1463 && byName(int4Written) == byName(int4Released),
+          "the INT4 checkpoint's tensors are not those museGlimmerCheckpoint names and shapes");
+  require(safetensorsTarget(int4) && checked(int4, int4Released) == layout.family && weights && !weights->differ &&
+              weights->originalBytes == weights->autoBytes,
+          "Muse Glimmer's packed INT4 checkpoint, with its headers, made another descriptor or loaded otherwise "
+          "under --weights auto");
+  for (const Refused &refused : std::initializer_list<Refused>{
+           {R"("bits": 4)", R"("bits": 8)", "quantization_config of fractional_q4 must be 4 bits in groups of 256"},
+           {R"("group_size": 256)", R"("group_size": 128)",
+            "quantization_config of fractional_q4 must be 4 bits in groups of 256"},
+           {R"("format": "packed")", R"("format": "float")",
+            "quantization_config format of fractional_q4 must be packed"}})
+    refuses(int4.with(&SourceModel::config, refused.from, refused.to), refused.error,
+            "a fractional_q4 checkpoint with " + std::string(refused.to) + " was accepted");
+  // Its Model Optimizer checkpoint (modelopt-config.json): its projections,
+  // head and token table NVFP4, which load the same under either --weights.
+  SourceModel modelopt = checkpoint;
+  modelopt.config = text(fixtures / "muse-glimmer-1.5-30b" / "modelopt-config.json");
+  require(safetensorsTarget(modelopt) &&
+              checked(modelopt, gguf_fixtures::museGlimmerCheckpoint(layout, gguf_fixtures::MuseGlimmerForm::Nvfp4)) ==
+                  layout.family &&
+              weights &&
+              !weights->differ && weights->originalBytes == weights->autoBytes,
+          "Muse Glimmer's Model Optimizer checkpoint, with its headers, made another descriptor or loaded otherwise "
+          "under --weights auto");
+  // Either config beside the released draft's is the family's descriptor,
+  // and so is one that states the header's F32 values widened: its layout's
+  // and its draft's epsilons are the family's constants, which its norms'
+  // kernels are compiled for, not the values a config states.
+  const model::ModelDescriptor descriptor = inspect(release);
+  for (const SourceModel *source : {&release, &installed, &widened}) {
+    const model::ModelDescriptor described = inspect(*source);
+    const auto *target = std::get_if<model::MuseGlimmerLayout>(&described.target);
+    require(target && *target == layout && described.family() == layout.family &&
+                described.targetSource == model::TargetSource::Gguf && described.valid() &&
+                described.draft == test::museGlimmerDraft() && described.targetKvLayout.attentionLayers == 52 &&
+                described.targetKvLayout.windowTokens == 2047 &&
+                std::popcount(described.targetKvLayout.windowedLayers) == 39 && !described.stateLayout.target.layers,
+            "a Muse Glimmer config and its released draft's made another descriptor");
+  }
+  require(inspect(release.with(&SourceModel::draft, R"("block_size": 16,)",
+                               R"("block_size": 16, "final_logit_softcapping": 0.0,)"))
+                  .draft == descriptor.draft,
+          "a Muse Glimmer draft that states its softcap as none made another draft");
+  // With its vision tower, its release's vision_config, which the installer
+  // derives from its mmproj too (install/gguf.py), names Muse Glimmer 1.5's
+  // tower; one of another tower is refused naming the key.
+  const SourceModel seeing =
+      release.with(&SourceModel::record, R"("vision_format":"none")", R"("vision_format":"gguf")");
+  const model::ModelDescriptor withVision = inspect(seeing);
+  require(withVision.hasVision() && withVision.valid() &&
+              withVision.vision == ops::visionLayout(ops::VisionTower::MuseGlimmer, layout.hiddenSize),
+          "a Muse Glimmer config with its vision tower made another descriptor");
+  for (const Refused &refused : std::initializer_list<Refused>{
+           {R"("use_ij_pos_encoding": true)", R"("use_ij_pos_encoding": false)",
+            "vision config use_ij_pos_encoding must be true"},
+           {R"("video_compression_ratio": 4)", R"("video_compression_ratio": 1)",
+            "vision config video_compression_ratio mismatch"},
+           {R"("patch_temporal": 2)", R"("patch_temporal": 1)", "vision config patch_temporal mismatch"},
+           {R"("model_type": "muse_glimmer_vision")", R"("model_type": "inkling2_vision")",
+            "vision config model_type mismatch"},
+           {"\"full_attention\"\n    ],\n    \"max_position_embeddings\": 1024",
+            "\"window_attention\"\n    ],\n    \"max_position_embeddings\": 1024",
+            "vision config layer_types 49 must be full_attention"}})
+    refuses(seeing.with(&SourceModel::config, refused.from, refused.to), refused.error,
+            "a Muse Glimmer vision config with " + std::string(refused.to) + " was accepted");
+  for (const Refused &refused : std::initializer_list<Refused>{
+           {R"("rms_norm_eps": 1e-05)", R"("rms_norm_eps": 1e-06)",
+            "draft config rms_norm_eps mismatch: checkpoint 1e-06, runtime 1e-05"},
+           {R"("block_size": 16,)", R"("block_size": 16, "final_logit_softcapping": 20.0,)",
+            "draft config dflash_config final_logit_softcapping mismatch: checkpoint 20, runtime 0"},
+           {R"("block_size": 16,)", R"("block_size": 16, "selector_softcap_mode": "after_correction",)",
+            "draft config dflash_config selector_softcap_mode places a softcap"},
+           {R"("mask_token_id": 201818)", R"("mask_token_id": 201819)",
+            "draft config dflash_config mask_token_id mismatch: checkpoint 201819, runtime 201818"}})
+    refuses(release.with(&SourceModel::draft, refused.from, refused.to), refused.error,
+            "a Muse Glimmer draft with " + std::string(refused.to) + " was accepted");
+  refuses(mlxModel(fixtures, "qwen3.8-27b")
+              .with(&SourceModel::draft, R"("rms_norm_eps": 1e-06)", R"("rms_norm_eps": 1e-05)"),
+          "draft config rms_norm_eps mismatch: checkpoint 1e-05, runtime 1e-06",
+          "a Qwen3.8-27B draft at another family's epsilon was accepted");
 }
 
 // RadixArk's Qwen4-35B-A3B draft, as released: 16 query heads over 2 KV
@@ -2062,6 +2419,15 @@ void testLoraAdapter(const std::filesystem::path &fixtures) {
       text(fixtures / "inkling-2-mini" / "config.json"), text(fixtures / "inkling-2-mini" / "draft" / "config.json")};
   rejects([&] { static_cast<void>(inspect(inkling, plain)); }, "Splash applies no LoRA adapter to Inkling-2-Mini",
           "an Inkling-2-Mini adapter was accepted");
+  // Muse Glimmer's own layers hold those projections: an adapter of its
+  // attention's modules, its gates' among them, or of its FFN's describes as
+  // a Qwen family's does.
+  const SourceModel muse{inkling.record, text(fixtures / "muse-glimmer-1.5-30b" / "config.json"),
+                         text(fixtures / "muse-glimmer-1.5-30b" / "draft" / "config.json")};
+  for (const std::string modules :
+       {R"("q_proj","k_proj","v_proj","o_proj")", R"("gate_proj","up_proj","down_proj")"})
+    require(inspect(muse, with(R"("q_proj","v_proj")", modules)).lora == model::LoraAdapterLayout{32, 2.0f},
+            "a Muse Glimmer adapter of " + modules + " was refused");
 }
 
 int main(int argc, char **argv) {
@@ -2080,12 +2446,15 @@ int main(int argc, char **argv) {
     testRotaryFrequencies();
     testFlint(argv[1]);
     testInkling2(argv[1]);
+    testMuseGlimmer(argv[1]);
+    checkFractionalBlocks(argv[1]);
     testNextLayerMix(argv[1]);
     testLoopAdapter(argv[1]);
     testDraftHeads(argv[1]);
     std::cout << "model configuration: every family, LoRA adapters, sources, one rule per value, quantization, vision, "
                  "pruned experts, the installer's check, YaRN, every family's RoPE frequencies and angles to 1M, Flint, "
-                 "Inkling-2-Mini, the next layer's mix, loop adapters, draft heads PASS\n";
+                 "Inkling-2-Mini, Muse Glimmer and its INT4 GGUF's blocks, the next layer's mix, loop adapters, draft "
+                 "heads PASS\n";
   } catch (const std::exception &error) {
     std::cerr << error.what() << '\n';
     return 1;

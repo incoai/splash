@@ -122,6 +122,7 @@ protocol::ProtocolLimits protocolLimitsFor(
   limits.maxMaskWords = model::maskWordsPerToken(capabilities.vocabularySize) *
                         (model::ExecutionLimits::targetVerifyRows + 1);
   limits.imagePatchPixels = capabilities.imagePatchPixels;
+  limits.videoPool = capabilities.videoPool;
   return limits;
 }
 
@@ -465,12 +466,16 @@ std::unique_ptr<ServingRuntime> ServingRuntime::start(
       config.resources.model.hasVision() ? config.resources.maximumImagePatches
                                          : 0;
   config.nativeLoop.engine.imagePatchPixels = config.resources.model.capabilities.imagePatchPixels;
-  // An image start whose vision memory and prompt cannot fit together spills,
-  // or else is refused before it takes any (Engine::imagesFit).
-  if (config.nativeLoop.engine.maxImagePatches)
+  if (config.nativeLoop.engine.maxImagePatches) {
+    // A tower that takes video stages a whole one (pixelStagingFor).
+    config.nativeLoop.engine.pixelStagingBytes =
+        pixelStagingFor(config.resources.model.capabilities.videoPool, config.resources.maximumVideoBytes);
+    // An image start whose vision memory and prompt cannot fit together
+    // spills, or else is refused before it takes any (Engine::imagesFit).
     config.nativeLoop.engine.residentTokensBeside = [plan = resources->memoryPlan()](uint64_t bytes) {
       return plan.residentTokensBeside(bytes, true);
     };
+  }
 
   std::unique_ptr<model::RuntimeModel> modelRuntime;
   try {

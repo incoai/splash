@@ -123,6 +123,7 @@ TEST_KV_BLOCK_CACHE := $(ENGINE_TEST_BUILD)/kv-block-cache
 TEST_KV_HISTORY_STREAM := $(ENGINE_TEST_BUILD)/kv-history-stream
 TEST_QWEN4_KERNELS := $(ENGINE_TEST_BUILD)/qwen4-kernels
 TEST_INKLING2_TARGET := $(ENGINE_TEST_BUILD)/inkling2-target
+TEST_MUSE_GLIMMER_TARGET := $(ENGINE_TEST_BUILD)/muse-glimmer-target
 TEST_CONVOLUTION_MIX_KERNELS := $(ENGINE_TEST_BUILD)/convolution-mix-kernels
 TEST_GGUF_REFERENCE := $(ENGINE_TEST_BUILD)/gguf-reference
 TEST_GGUF_PLANNER := $(ENGINE_TEST_BUILD)/gguf-planner
@@ -178,8 +179,10 @@ TEST_DRAFT_VOCABULARY := $(ENGINE_TEST_BUILD)/draft-vocabulary
 TEST_COMMAND_LIMITS := $(ENGINE_TEST_BUILD)/command-limits
 TEST_ATTENTION_PLAN := $(ENGINE_TEST_BUILD)/paged-attention-plan
 TEST_ATTENTION_VARIANTS := $(ENGINE_TEST_BUILD)/attention-variants
+TEST_ATTENTION_VARIANTS_KV2 := $(ENGINE_TEST_BUILD)/attention-variants-kv2
 TEST_RELATIVE_ATTENTION := $(ENGINE_TEST_BUILD)/relative-attention
 TEST_ROPE_TABLES := $(ENGINE_TEST_BUILD)/rope-tables
+TEST_NORMALIZATION := $(ENGINE_TEST_BUILD)/normalization
 TEST_LINEAR_PLAN := $(ENGINE_TEST_BUILD)/linear-plan
 TEST_DFLASH_BATCH_CONTROL_TEST := $(ENGINE_TEST_BUILD)/dflash-batch-control
 TEST_DRAFT_ATTENTION_TEST := $(ENGINE_TEST_BUILD)/draft-attention
@@ -192,6 +195,8 @@ TEST_VISION_METAL_TEST := $(ENGINE_TEST_BUILD)/vision-metal
 TEST_DENSE_ATTENTION_TEST := $(ENGINE_TEST_BUILD)/dense-attention
 TEST_DENSE_LINEAR_TEST := $(ENGINE_TEST_BUILD)/dense-linear
 TEST_INKLING_VISION_METAL_TEST := $(ENGINE_TEST_BUILD)/inkling-vision-metal
+TEST_MUSE_GLIMMER_VISION_METAL_TEST := $(ENGINE_TEST_BUILD)/muse-glimmer-vision-metal
+TEST_MUSE_GLIMMER_IMAGE_ROWS := $(ENGINE_TEST_BUILD)/muse-glimmer-image-rows
 TEST_BACKEND_BENCHMARK := $(ENGINE_TEST_BUILD)/backend-benchmark
 TEST_EXPERT_ROUTING := $(ENGINE_TEST_BUILD)/expert-routing
 TEST_DECODE_PROFILE := $(ENGINE_TEST_BUILD)/decode-profile
@@ -207,6 +212,7 @@ TEST_GGUF_MOE_BENCHMARK := $(ENGINE_TEST_BUILD)/gguf-moe-benchmark
 TEST_MESSAGE_GATE_BENCHMARK := $(ENGINE_TEST_BUILD)/message-gate-benchmark
 TEST_MODEL_RUNTIME_ORACLE := $(ENGINE_TEST_BUILD)/model-runtime-oracle
 WEIGHT_DIGESTS := $(ENGINE_TEST_BUILD)/weight-digests
+WRITE_TEST_CLIP := $(ENGINE_TEST_BUILD)/write-test-clip
 TEST_VISION_ENCODER_TEST := $(ENGINE_TEST_BUILD)/vision-encoder
 TEST_Q8_AIR := $(ENGINE_TEST_BUILD)/q8-paged-kv.air
 # The attention tests' store of K/V they stage themselves, over the
@@ -261,12 +267,14 @@ TEST_SLOT_RECYCLER := $(ENGINE_TEST_BUILD)/slot-recycler
 TEST_EXPERT_CHUNK_LAYOUT := $(ENGINE_TEST_BUILD)/expert-chunk-layout
 TEST_VERIFY_BUDGET := $(ENGINE_TEST_BUILD)/verify-budget
 TEST_LOOKUP_PROPOSALS := $(ENGINE_TEST_BUILD)/lookup-proposals
+TEST_THINKING := $(ENGINE_TEST_BUILD)/thinking
 TEST_CACHE_DIRECTORY := $(ENGINE_TEST_BUILD)/cache-directory
 TEST_DISK_SPACE := $(ENGINE_TEST_BUILD)/disk-space
 TEST_PERSISTENT_CACHE := $(ENGINE_TEST_BUILD)/persistent-cache
+TEST_VIDEO_FRAMES := $(ENGINE_TEST_BUILD)/video-frames
 
 TEST_CPU_TARGETS := $(TEST_SLOT_FILE) $(TEST_SPARSE_ROW_STORE) $(TEST_SSD_READERS) $(TEST_SLOT_RECYCLER) \
-	$(TEST_EXPERT_CHUNK_LAYOUT) $(TEST_EXPERT_ROUTING) $(TEST_VERIFY_BUDGET) $(TEST_LOOKUP_PROPOSALS) \
+	$(TEST_EXPERT_CHUNK_LAYOUT) $(TEST_EXPERT_ROUTING) $(TEST_VERIFY_BUDGET) $(TEST_LOOKUP_PROPOSALS) $(TEST_THINKING) \
 	$(TEST_CACHE_DIRECTORY) $(TEST_DISK_SPACE) $(TEST_LEGACY_WEIGHT_CACHE) $(TEST_VISION_PREPARATION) $(TEST_SAFETENSORS_CHECKPOINT) $(TEST_WEIGHT_SOURCE) $(TEST_OPERATOR_WORKSPACE) \
 	$(TEST_MODEL_CONFIGURATION) $(TEST_FAMILY_VALUES) \
 	$(TEST_KV_SLOT_FORMAT) $(TEST_KV_PAGE_TIER_HOST) $(TEST_MOE_FORMATS) \
@@ -305,7 +313,8 @@ TEST_CPU_TARGETS := $(TEST_SLOT_FILE) $(TEST_SPARSE_ROW_STORE) $(TEST_SSD_READER
 	$(TEST_MEMORY_LEDGER) \
 	$(TEST_STATUS_TEST) \
 	$(TEST_JSON_WRITER) \
-	$(TEST_Q8_CPU_TEST)
+	$(TEST_Q8_CPU_TEST) \
+	$(TEST_VIDEO_FRAMES)
 
 TEST_METAL_TARGETS := $(TEST_DRAFT_PREPARATION) \
 	$(TEST_GGUF_PROJECTION) \
@@ -325,13 +334,16 @@ TEST_METAL_TARGETS := $(TEST_DRAFT_PREPARATION) \
 	$(TEST_KV_HISTORY_STREAM) \
 	$(TEST_QWEN4_KERNELS) \
 	$(TEST_INKLING2_TARGET) \
+	$(TEST_MUSE_GLIMMER_TARGET) \
 	$(TEST_CONVOLUTION_MIX_KERNELS) \
 	$(TEST_GGUF_PREPARATION) \
 	$(TEST_ATTENTION_PLAN) \
 	$(TEST_ATTENTION_VARIANTS) \
+	$(TEST_ATTENTION_VARIANTS_KV2) \
 	$(TEST_RELATIVE_ATTENTION) \
 	$(TEST_KERNEL_SELECTION) \
 	$(TEST_ROPE_TABLES) \
+	$(TEST_NORMALIZATION) \
 	$(TEST_LINEAR_PLAN) \
 	$(TEST_RESOURCES_TEST) \
 	$(TEST_KV_PAGE_TIER_TEST) \
@@ -354,6 +366,8 @@ TEST_METAL_TARGETS := $(TEST_DRAFT_PREPARATION) \
 	$(TEST_DENSE_ATTENTION_TEST) \
 	$(TEST_DENSE_LINEAR_TEST) \
 	$(TEST_INKLING_VISION_METAL_TEST) \
+	$(TEST_MUSE_GLIMMER_VISION_METAL_TEST) \
+	$(TEST_MUSE_GLIMMER_IMAGE_ROWS) \
 	$(TEST_METAL_BACKEND_TEST) \
 	$(TEST_HANDOFF_TEST) \
 	$(TEST_PRESSURE_SERVING) \
@@ -379,7 +393,7 @@ TEST_CONFIG_TARGETS := $(filter-out $(LIB) $(HOST_STEP_LIB) $(TEST_KERNEL_CONFIG
 	$(TEST_MESSAGE_GATE_BENCHMARK) \
 	$(TEST_Q8_AIR) $(TEST_HOST_STEP_AIR) $(TEST_METAL_BACKEND_AIR)
 # Benchmarks and tools that build with the production flags.
-PRODUCTION_FLAG_TOOLS := $(TEST_BACKEND_BENCHMARK) $(WEIGHT_DIGESTS)
+PRODUCTION_FLAG_TOOLS := $(TEST_BACKEND_BENCHMARK) $(WEIGHT_DIGESTS) $(WRITE_TEST_CLIP)
 SANITIZER_CONFIG_TARGETS := $(TEST_SLOT_FILE_ASAN) $(TEST_SLOT_FILE_TSAN) \
 	$(TEST_KV_SLOT_FORMAT_ASAN) $(TEST_MOE_FORMATS_ASAN) \
 	$(TEST_KV_PAGE_TIER_HOST_ASAN) $(TEST_KV_PAGE_TIER_HOST_TSAN) \
@@ -425,6 +439,7 @@ $(TEST_WEIGHT_SOURCE): dev/tests/engine/weight_source_test.cpp runtime/model/Wei
 $(TEST_VERIFY_BUDGET): dev/tests/engine/verify_budget_test.cpp runtime/model/VerifyBudget.cpp \
 		runtime/model/StepCosts.cpp
 $(TEST_LOOKUP_PROPOSALS): dev/tests/engine/lookup_proposals_test.cpp runtime/model/LookupProposals.cpp
+$(TEST_THINKING): dev/tests/engine/thinking_test.cpp
 $(TEST_EXPERT_CHUNK_LAYOUT): dev/tests/engine/expert_chunk_layout_test.cpp
 $(TEST_EXPERT_ROUTING): dev/tests/engine/expert_routing_test.cpp dev/benchmarks/ExpertRouting.hpp
 $(TEST_GGUF_FILE): dev/tests/engine/gguf_file_test.cpp runtime/model/GgufFile.cpp \
@@ -455,7 +470,7 @@ $(TEST_WEIGHT_SOURCE) $(TEST_GGUF_FILE) $(TEST_MEMORY_TEST) $(TEST_KV_PAGE_CACHE
 		$(TEST_MEMORY_AUDIT_TEST) $(TEST_MEMORY_GOVERNOR_TEST) $(TEST_MEMORY_LEDGER) $(TEST_STATUS_TEST) \
 		$(TEST_JSON_WRITER) \
 		$(TEST_Q8_CPU_TEST) $(TEST_SLOT_FILE) $(TEST_SPARSE_ROW_STORE) $(TEST_SSD_READERS) $(TEST_SLOT_RECYCLER) \
-		$(TEST_EXPERT_CHUNK_LAYOUT) $(TEST_EXPERT_ROUTING) $(TEST_VERIFY_BUDGET) $(TEST_LOOKUP_PROPOSALS) \
+		$(TEST_EXPERT_CHUNK_LAYOUT) $(TEST_EXPERT_ROUTING) $(TEST_VERIFY_BUDGET) $(TEST_LOOKUP_PROPOSALS) $(TEST_THINKING) \
 		$(TEST_CACHE_DIRECTORY) $(TEST_DISK_SPACE) $(TEST_KV_SLOT_FORMAT) $(TEST_KV_PAGE_TIER_HOST) \
 		$(TEST_MOE_FORMATS) \
 		$(TEST_LEGACY_WEIGHT_CACHE) $(TEST_PERSISTENT_CACHE) $(TEST_ENGINE_CACHE_TEST) $(TEST_CACHE_PROPERTY) \
@@ -568,9 +583,17 @@ $(TEST_ATTENTION_PLAN): dev/tests/engine/paged_attention_plan_test.mm \
 		$(ENGINE_LIBRARY) $(TEST_PRODUCTION_LIB)
 $(TEST_ATTENTION_VARIANTS): dev/tests/engine/attention_variants_metal_test.mm \
 		$(ENGINE_LIBRARY) $(TEST_PRODUCTION_LIB)
+# The same test at Muse Glimmer's geometry: two KV heads with an output gate
+# and no sinks, a window of 2047 keys, RoPE of theta 5e5 and q/k norms of
+# epsilon 1e-5.
+$(TEST_ATTENTION_VARIANTS_KV2): dev/tests/engine/attention_variants_metal_test.mm \
+		$(ENGINE_LIBRARY) $(TEST_PRODUCTION_LIB)
+$(TEST_ATTENTION_VARIANTS_KV2): ENGINE_TEST_CXXFLAGS += -DATTENTION_VARIANTS_FAMILY=1
 $(TEST_RELATIVE_ATTENTION): dev/tests/engine/relative_attention_metal_test.mm \
 		$(ENGINE_LIBRARY) $(LIB)
 $(TEST_ROPE_TABLES): dev/tests/engine/rope_tables_metal_test.mm \
+		$(ENGINE_LIBRARY) $(LIB)
+$(TEST_NORMALIZATION): dev/tests/engine/normalization_metal_test.mm \
 		$(ENGINE_LIBRARY) $(LIB)
 $(TEST_LINEAR_PLAN): dev/tests/engine/linear_plan_test.mm \
 		$(ENGINE_LIBRARY) $(LIB)
@@ -596,6 +619,8 @@ $(TEST_DENSE_LINEAR_TEST): dev/tests/engine/dense_linear_metal_test.mm \
 		$(ENGINE_LIBRARY) $(LIB)
 $(TEST_INKLING_VISION_METAL_TEST): dev/tests/engine/inkling_vision_metal_test.mm \
 		$(ENGINE_LIBRARY) $(LIB)
+$(TEST_MUSE_GLIMMER_VISION_METAL_TEST): dev/tests/engine/muse_glimmer_vision_metal_test.mm \
+		$(ENGINE_LIBRARY) $(LIB)
 $(TEST_Q8_METAL_TEST): dev/tests/engine/q8_paged_kv_metal_test.mm
 $(TEST_Q8_STORAGE_TEST): dev/tests/engine/q8_page_storage_test.mm \
 		$(ENGINE_LIBRARY)
@@ -616,6 +641,10 @@ $(TEST_DECODE_PROFILE): dev/benchmarks/decode_profile.mm dev/benchmarks/ExpertRo
 		dev/tools/LoadOptions.hpp \
 		$(ENGINE_INSTRUMENTED_METAL_OBJECT) $(ENGINE_INSTRUMENTED_RUNTIME_OBJECT) $(ENGINE_LIBRARY) $(LIB)
 $(TEST_INKLING2_TARGET): dev/tests/engine/inkling2_target_test.mm \
+		$(ENGINE_INSTRUMENTED_RUNTIME_OBJECT) $(ENGINE_LIBRARY) $(LIB)
+$(TEST_MUSE_GLIMMER_IMAGE_ROWS): dev/tests/engine/muse_glimmer_image_rows_test.mm \
+		$(ENGINE_INSTRUMENTED_RUNTIME_OBJECT) $(ENGINE_LIBRARY) $(LIB)
+$(TEST_MUSE_GLIMMER_TARGET): dev/tests/engine/muse_glimmer_target_test.mm \
 		$(ENGINE_INSTRUMENTED_RUNTIME_OBJECT) $(ENGINE_LIBRARY) $(LIB)
 $(TEST_TEACHER_LOGITS): dev/benchmarks/teacher_logits.mm \
 		dev/tools/LoadOptions.hpp \
@@ -648,13 +677,16 @@ $(TEST_MODEL_CONFIGURATION) $(TEST_DRAFT_PREPARATION) $(TEST_GGUF_PROJECTION) $(
 		$(TEST_GGUF_MOE_BIASED) \
 		$(TEST_EXPERT_STORE) $(TEST_KV_BLOCK_CACHE) $(TEST_KV_HISTORY_STREAM) $(TEST_QWEN4_KERNELS) \
 		$(TEST_INKLING2_TARGET) \
+		$(TEST_MUSE_GLIMMER_TARGET) \
 		$(TEST_CONVOLUTION_MIX_KERNELS) \
 		$(TEST_GDN_METAL_TEST) $(TEST_STATE_CODEC_TEST) $(TEST_ATTENTION_PLAN) $(TEST_LINEAR_PLAN) \
 		$(TEST_DFLASH_BATCH_CONTROL_TEST) $(TEST_DRAFT_ATTENTION_TEST) \
 		$(TEST_GDN_DECODE_TEST) $(TEST_DRAFT_SELECTOR_TEST) $(TEST_DRAFT_HEAD_TEST) \
 		$(TEST_TARGET_SAMPLING_TEST) $(TEST_TARGET_SAMPLING_WIDE_TEST) $(TEST_DENSE_ATTENTION_TEST) $(TEST_INKLING_VISION_METAL_TEST) \
+		$(TEST_MUSE_GLIMMER_VISION_METAL_TEST) $(TEST_MUSE_GLIMMER_IMAGE_ROWS) \
 		$(TEST_DENSE_LINEAR_TEST) $(TEST_Q8_METAL_TEST) $(TEST_Q8_STORAGE_TEST) $(TEST_ATTENTION_VARIANTS) \
-		$(TEST_RELATIVE_ATTENTION) $(TEST_ROPE_TABLES) \
+		$(TEST_ATTENTION_VARIANTS_KV2) \
+		$(TEST_RELATIVE_ATTENTION) $(TEST_ROPE_TABLES) $(TEST_NORMALIZATION) \
 		$(TEST_METAL_BACKEND_TEST) $(TEST_HANDOFF_TEST) $(TEST_PRESSURE_SERVING) $(TEST_VISION_ENCODER_TEST) \
 		$(TEST_MODEL_RUNTIME_ORACLE) \
 		$(TEST_DECODE_PROFILE) $(TEST_TEACHER_LOGITS) $(TEST_ATTENTION_SWEEP) $(TEST_DRAFT_ATTENTION_SWEEP) \
@@ -664,6 +696,15 @@ $(TEST_MODEL_CONFIGURATION) $(TEST_DRAFT_PREPARATION) $(TEST_GGUF_PROJECTION) $(
 	$(RUN_CONFIGURED) $(CXX) $(ENGINE_TEST_CXXFLAGS) -fobjc-arc $(TEST_INPUTS) \
 		$(ENGINE_LINKFLAGS) -o $@
 
+# The video decoder's test and the clip writer: the decoder's source and
+# the frameworks it decodes with, and those the clips are drawn with.
+VIDEO_LINKFLAGS := -framework Foundation -framework AVFoundation -framework CoreMedia \
+	-framework CoreVideo -framework CoreGraphics -framework CoreText
+$(TEST_VIDEO_FRAMES): dev/tests/engine/video_frames_test.mm runtime/VideoFrames.mm \
+		dev/tools/TestClip.hpp | $(ENGINE_TEST_BUILD)
+	$(RUN_CONFIGURED) $(CXX) $(ENGINE_TEST_CXXFLAGS) -fobjc-arc $(TEST_INPUTS) \
+		$(VIDEO_LINKFLAGS) -o $@
+
 # Tools built with the production flags.
 $(WEIGHT_DIGESTS): dev/tools/weight_digests.mm \
 		dev/tools/LoadOptions.hpp $(ENGINE_LIBRARY)
@@ -671,6 +712,10 @@ $(WEIGHT_DIGESTS): dev/tools/weight_digests.mm \
 $(WEIGHT_DIGESTS): | $(ENGINE_TEST_BUILD)
 	$(RUN_CONFIGURED) $(CXX) $(ENGINE_OBJCXXFLAGS) -Idev $(TEST_INPUTS) \
 		$(ENGINE_LINKFLAGS) -o $@
+
+$(WRITE_TEST_CLIP): dev/tools/write_test_clip.mm dev/tools/TestClip.hpp | $(ENGINE_TEST_BUILD)
+	$(RUN_CONFIGURED) $(CXX) $(ENGINE_OBJCXXFLAGS) -Idev $(TEST_INPUTS) \
+		$(VIDEO_LINKFLAGS) -o $@
 
 $(TEST_BACKEND_BENCHMARK): dev/benchmarks/backend_benchmark.mm \
 		dev/benchmarks/PrefillWork.hpp dev/benchmarks/TranscriptPrompts.hpp \
@@ -780,9 +825,11 @@ test-engine-cpu: $(TEST_CPU_TARGETS) $(TEST_ATTENTION_SWEEP) $(TEST_BACKEND_BENC
 	$(ENGINE_CPU_STEP) $(TEST_EXPERT_CHUNK_LAYOUT)
 	$(ENGINE_CPU_STEP) $(TEST_VERIFY_BUDGET)
 	$(ENGINE_CPU_STEP) $(TEST_LOOKUP_PROPOSALS) dev/tests/engine/lookup_replay_fixture.txt
+	$(ENGINE_CPU_STEP) $(TEST_THINKING)
 	$(ENGINE_CPU_STEP) $(TEST_CACHE_DIRECTORY)
 	$(ENGINE_CPU_STEP) $(TEST_DISK_SPACE)
 	$(ENGINE_CPU_STEP) $(TEST_LEGACY_WEIGHT_CACHE)
+	$(ENGINE_CPU_STEP) $(TEST_VIDEO_FRAMES)
 	$(ENGINE_CPU_STEP) $(BUILD_ID_PYTHON) dev/tests/engine/run_vision_preparation.py $(TEST_VISION_PREPARATION) $(WEIGHT_GOLDENS)
 	$(ENGINE_CPU_STEP) $(TEST_SAFETENSORS_CHECKPOINT)
 	$(ENGINE_CPU_STEP) $(TEST_MODEL_CONFIGURATION) $(MODEL_CONFIGS)
@@ -865,14 +912,18 @@ test-engine-metal: $(TEST_METAL_TARGETS)
 	$(TEST_QWEN4_KERNELS) $(LIB) bitwise
 	$(METAL_TEST_ENV) $(TEST_INKLING2_TARGET) $(LIB) dev/tests/fixtures/inkling2-target
 	$(TEST_INKLING2_TARGET) $(LIB) dev/tests/fixtures/inkling2-target bitwise
+	$(METAL_TEST_ENV) $(TEST_MUSE_GLIMMER_TARGET) $(LIB) dev/tests/fixtures/muse-glimmer-target
+	$(TEST_MUSE_GLIMMER_TARGET) $(LIB) dev/tests/fixtures/muse-glimmer-target bitwise
 	$(METAL_TEST_ENV) $(TEST_CONVOLUTION_MIX_KERNELS) $(TEST_PRODUCTION_LIB)
 	$(TEST_CONVOLUTION_MIX_KERNELS) $(TEST_PRODUCTION_LIB) bitwise
 	$(METAL_TEST_ENV) $(TEST_ATTENTION_PLAN) $(TEST_PRODUCTION_LIB)
 	$(METAL_TEST_ENV) $(TEST_ATTENTION_VARIANTS) $(TEST_PRODUCTION_LIB)
+	$(METAL_TEST_ENV) $(TEST_ATTENTION_VARIANTS_KV2) $(TEST_PRODUCTION_LIB)
 	$(METAL_TEST_ENV) $(TEST_RELATIVE_ATTENTION) $(LIB)
 	$(TEST_RELATIVE_ATTENTION) $(LIB)
 	$(METAL_TEST_ENV) $(TEST_KERNEL_SELECTION) --library $(LIB) dev/tests/engine/kernel_selection_golden.txt
 	$(METAL_TEST_ENV) $(TEST_ROPE_TABLES) $(LIB)
+	$(METAL_TEST_ENV) $(TEST_NORMALIZATION) $(LIB)
 	$(METAL_TEST_ENV) $(TEST_LINEAR_PLAN) $(LIB)
 	$(TEST_RESOURCES_TEST) $(LIB)
 	$(METAL_TEST_ENV) $(TEST_KV_PAGE_TIER_TEST) $(TEST_METAL_BACKEND_LIB)
@@ -895,18 +946,22 @@ test-engine-metal: $(TEST_METAL_TARGETS)
 	$(METAL_TEST_ENV) $(TEST_DENSE_ATTENTION_TEST) $(LIB)
 	$(METAL_TEST_ENV) $(TEST_DENSE_LINEAR_TEST) $(LIB)
 	$(METAL_TEST_ENV) $(TEST_INKLING_VISION_METAL_TEST) $(LIB)
+	$(METAL_TEST_ENV) $(TEST_MUSE_GLIMMER_VISION_METAL_TEST) $(LIB)
+	$(METAL_TEST_ENV) $(TEST_MUSE_GLIMMER_IMAGE_ROWS) $(LIB)
 	$(METAL_TEST_ENV) $(TEST_METAL_BACKEND_TEST) $(TEST_METAL_BACKEND_LIB)
 	$(METAL_TEST_ENV) $(TEST_HANDOFF_TEST) $(TEST_METAL_BACKEND_LIB)
 	$(TEST_PRESSURE_SERVING) $(LIB)
 
 .PHONY: test-real
-# The vision fixture is named after the installed model's family, which its
-# model.json records. Nothing is printed when the installation serves no
-# vision (vision_format none: --language-only, or a GGUF without an mmproj).
-# vision-encoder runs twice: under shader validation, where it holds the fp32
-# parity on real shapes and compares no embedding digests (validation
-# compiles the shaders to other bits), and without it, where it compares the
-# fixture's pinned digests too.
+# The vision fixtures are named after the installed model's family, which
+# its model.json records: its own, and where the family has one its video
+# group's, named after it with -video (Muse Glimmer's), no other name.
+# Nothing is printed when the installation serves no vision (vision_format
+# none: --language-only, or a GGUF without an mmproj). vision-encoder runs
+# twice on each: under shader validation, where it holds the fp32 parity on
+# real shapes and compares no embedding digests (validation compiles the
+# shaders to other bits), and without it, where it compares the fixture's
+# pinned digests too.
 # ORACLE_ARGS: options every run of the runtime oracle takes besides its own,
 # as the oracle takes them (model_runtime_oracle_test.mm), an option given
 # twice taking its later value. A block-sparse target's spill check runs in
@@ -943,10 +998,11 @@ test-real: preflight $(TARGET) $(TEST_MODEL_RUNTIME_ORACLE) \
 		$(TEST_VISION_ENCODER_TEST) $(LIB)
 	family=$$($(BUILD_ID_PYTHON) -c '$(VISION_FIXTURE_FAMILY)' "$(MODEL_ROOT)") && \
 		if test -n "$$family"; then \
-			$(METAL_TEST_ENV) $(TEST_VISION_ENCODER_TEST) $(LIB) "$(MODEL_ROOT)" \
-				dev/tests/fixtures/vision-parity/$$family && \
-			$(TEST_VISION_ENCODER_TEST) $(LIB) "$(MODEL_ROOT)" \
-				dev/tests/fixtures/vision-parity/$$family; \
+			own=dev/tests/fixtures/vision-parity/$$family; \
+			for fixture in $$own $$(test -d $$own-video && echo $$own-video); do \
+				$(METAL_TEST_ENV) $(TEST_VISION_ENCODER_TEST) $(LIB) "$(MODEL_ROOT)" "$$fixture" && \
+				$(TEST_VISION_ENCODER_TEST) $(LIB) "$(MODEL_ROOT)" "$$fixture" || exit 1; \
+			done; \
 		else echo "vision parity: skipped, the installation serves text only"; fi
 	$(TEST_MODEL_RUNTIME_ORACLE) $(LIB) "$(MODEL_ROOT)" --ane-ffn-share 0 $(ORACLE_ARGS)
 	$(TEST_MODEL_RUNTIME_ORACLE) $(LIB) "$(MODEL_ROOT)" --ane-ffn-share 0 --state-format bf16 \

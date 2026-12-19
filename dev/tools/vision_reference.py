@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""fp32 reference for the vision tower of an installed model: Qwen3.5's or
-Inkling 2's.
+"""fp32 reference for the vision tower of an installed model: Qwen3.5's,
+Inkling 2's or Muse Glimmer 1.5's.
 
 This is the executable specification the native Metal encoder is graded
 against. It reads the vision weights of an installed model from the source the
@@ -22,17 +22,39 @@ token in front, a LayerNorm, 23 pre-norm blocks with LayerScale and 2D rotary
 attention over interleaved pairs, and the 2x2 merge into its two-layer
 projector (encode_inkling).
 
+Muse Glimmer 1.5's tower (a clip muse-glimmer-1.5 projector, its q, k,
+attention output and MLP up Q4_1, its v and MLP down Q8_0) encodes uint8 RGB
+pixels of 14-pixel patches, the frame in both of a patch's temporal slots:
+patch embedding plus the bilinear (half-pixel, zero past the edges) resample
+of its learned 32x32 position table, a LayerNorm, 50 pre-norm blocks with
+axial 2D rotary attention, in windows of the table's side but in every
+fourth block and the last, a LayerNorm, the channel-major 2x2 merge and its
+projector of three matrices (encode_muse_glimmer). It is written from the
+reference implementation in its own terms: raster order, the checkpoint's
+half-split rotation (the mmproj's q and k rows moved back from their
+adjacent pairs) and each window a group of raster rows.
+
     python dev/tools/vision_reference.py MODEL_ROOT OUT_DIR
 
 writes a small deterministic parity fixture (pixels, grid, fp32 embeddings)
 consumed by ``dev/tests/engine/vision_encoder_test.mm``. The fixtures in
 ``dev/tests/fixtures/vision-parity/`` are the default image, 96x128 for a
-Qwen tower and 120x160 for Inkling's, but the 35B's, which is ``--height 192
---width 192``.
+Qwen tower, 120x160 for Inkling's and 476x28 for Muse Glimmer's (34x2
+patches: a whole window and a cut one, past the table's side in its
+height), but the 35B's, which is ``--height 192 --width 192``. A Muse
+Glimmer video group's (``--video``) is the family's directory named with
+``-video`` (muse-glimmer-1.5-30b-video), the one other fixture of a family
+test-real runs. For a Muse Glimmer fixture it also prints the errors of
+the tower's own bf16 run against the fp32 one (encode_muse_glimmer's
+bf16_run), which this tower's rows amplify; the fixture's bars are the
+engine's own errors on it (engine_errors.txt, as vision_encoder_test
+measures them), which a fixture written over another loses: they are
+measured again on the new one.
 """
 
 import argparse
 import json
+import math
 import struct
 import sys
 from dataclasses import dataclass
@@ -54,6 +76,16 @@ ROPE_THETA = 10000.0
 INKLING_PATCH = 20
 INKLING_NORM_EPS = 1e-5
 INKLING_PAD = -1.0
+# Muse Glimmer 1.5's tower: its projector type, the temporal slots of a
+# patch, and the epsilon of its LayerNorms and of the text model's
+# weightless RMS norm of every input row, an image's too.
+MUSE_PROJECTOR = "muse-glimmer-1.5"
+MUSE_TEMPORAL = 2
+# The side of the average pool of a video group's patch grid after ln_post:
+# sqrt of the release's video_compression_ratio, 4.
+MUSE_VIDEO_POOL = 2
+MUSE_NORM_EPS = 1e-5
+MUSE_TEXT_NORM_EPS = 1e-5
 
 
 @dataclass(frozen=True)
@@ -135,13 +167,17 @@ def safetensors_names(directory: Path) -> set:
     return names
 
 
-# ggml type -> (name, element dtype); the ones a projector's tensors may be.
-# Q8_0 (Inkling's) is blocks of an F16 scale and 32 int8 values.
+# ggml type -> (name, element dtype, bytes of a block of 32 values for a
+# quantized type); the ones a projector's tensors may be. Q8_0 (Inkling's and
+# Muse Glimmer's) is blocks of an F16 scale and 32 int8 values, Q4_1 (Muse
+# Glimmer's) blocks of an F16 scale d, an F16 offset m and 32 4-bit codes q,
+# each value d q + m.
 GGUF_TYPES = {
-    0: ("F32", np.float32),
-    1: ("F16", np.float16),
-    8: ("Q8_0", np.uint8),
-    30: ("BF16", np.uint16),
+    0: ("F32", np.float32, 0),
+    1: ("F16", np.float16, 0),
+    3: ("Q4_1", np.uint8, 20),
+    8: ("Q8_0", np.uint8, 34),
+    30: ("BF16", np.uint16, 0),
 }
 
 
@@ -152,10 +188,21 @@ def dequantize_q8_0(raw: np.ndarray) -> np.ndarray:
     return (scales * values).reshape(-1)
 
 
+def dequantize_q4_1(raw: np.ndarray) -> np.ndarray:
+    """A block's 16 code bytes hold values 0-15 in their low nibbles and
+    16-31 in their high ones."""
+    blocks = raw.reshape(-1, 20)
+    scales = blocks[:, 0:2].copy().view(np.float16).astype(np.float32)
+    offsets = blocks[:, 2:4].copy().view(np.float16).astype(np.float32)
+    codes = blocks[:, 4:]
+    values = np.concatenate([codes & 0x0F, codes >> 4], axis=1).astype(np.float32)
+    return (scales * values + offsets).reshape(-1)
+
+
 def read_gguf_tensors(path: Path, names, projector: str = "qwen3vl_merger") -> dict:
-    """The fp32 values of the named tensors of a GGUF file, F32, F16, BF16 or
-    Q8_0. GGUF lists a tensor's dimensions innermost first; each value is
-    returned row-major, in the reversed shape."""
+    """The fp32 values of the named tensors of a GGUF file, F32, F16, BF16,
+    Q8_0 or Q4_1. GGUF lists a tensor's dimensions innermost first; each value
+    is returned row-major, in the reversed shape."""
     header = gguf.Metadata(path, tensors=True)
     # Qwen's projectors state their type as clip.projector_type, Inkling's
     # as clip.vision.projector_type.
@@ -175,12 +222,14 @@ def read_gguf_tensors(path: Path, names, projector: str = "qwen3vl_merger") -> d
         dims, kind = header.extents[name], header.tensors[name]
         if kind not in GGUF_TYPES:
             raise ValueError(f"unsupported vision tensor type {kind}: {name}")
-        label, dtype = GGUF_TYPES[kind]
+        label, dtype, block = GGUF_TYPES[kind]
         count = int(np.prod(dims))
         offset = data + header.offsets[name]
-        if label == "Q8_0":
-            raw = np.fromfile(path, dtype=dtype, count=count // 32 * 34, offset=offset)
-            values = dequantize_q8_0(raw)
+        if block:
+            raw = np.fromfile(
+                path, dtype=dtype, count=count // 32 * block, offset=offset
+            )
+            values = (dequantize_q8_0 if label == "Q8_0" else dequantize_q4_1)(raw)
         else:
             raw = np.fromfile(path, dtype=dtype, count=count, offset=offset)
             values = bf16_to_f32(raw) if label == "BF16" else raw.astype(np.float32)
@@ -226,8 +275,10 @@ def read_tensors(directory: Path, names) -> dict:
 def load_model(root: Path) -> tuple[VisionLayout, dict]:
     """The installed model's vision layout and its fp32 weights by reference
     name, from ``vision/mmproj.gguf`` when the installation links one, else
-    the ``vision/`` safetensors shards; Inkling's tower (inkling_weights)
-    when its config names one. Patchify orders a patch [channel,
+    the ``vision/`` safetensors shards; Inkling's or Muse Glimmer's tower
+    (inkling_weights, muse_glimmer_weights) when its config names one, the
+    latter with its geometry (MuseGlimmerTower) in the layout's place.
+    Patchify orders a patch [channel,
     frame, patch-row, patch-col]: MLX stores the patch embedding [frame,
     patch-row, patch-col, channel], the original layout [channel, frame,
     patch-row, patch-col], and a GGUF projector one [channel, patch-row,
@@ -235,6 +286,8 @@ def load_model(root: Path) -> tuple[VisionLayout, dict]:
     config = json.loads((root / "config.json").read_text())
     if config.get("vision_config", {}).get("model_type") == "inkling2_vision":
         return INKLING_LAYOUT, inkling_weights(root / "vision" / "mmproj.gguf")
+    if config.get("vision_config", {}).get("model_type") == "muse_glimmer_vision":
+        return muse_glimmer_weights(root / "vision" / "mmproj.gguf")
     layout = VisionLayout(out_hidden=config["text_config"]["hidden_size"])
     mmproj = root / "vision" / "mmproj.gguf"
     if mmproj.exists():
@@ -334,10 +387,10 @@ def rotate_half(x):
     return np.concatenate([-x[..., half:], x[..., :half]], axis=-1)
 
 
-def layer_norm(x, weight, bias):
+def layer_norm(x, weight, bias, epsilon=NORM_EPS):
     mean = x.mean(axis=-1, keepdims=True)
     variance = ((x - mean) ** 2).mean(axis=-1, keepdims=True)
-    return (x - mean) / np.sqrt(variance + NORM_EPS) * weight + bias
+    return (x - mean) / np.sqrt(variance + epsilon) * weight + bias
 
 
 def linear(x, weight, bias):
@@ -572,6 +625,302 @@ def encode_inkling(weights: dict, pixels: np.ndarray, content=None) -> np.ndarra
     return merged @ weights["mm.2.weight"].T
 
 
+@dataclass(frozen=True)
+class MuseGlimmerTower:
+    """Muse Glimmer's tower as its mmproj states it: its blocks, heads, patch
+    side and merge, and the side of its position table, in patches, which is
+    a window's side too."""
+
+    depth: int
+    heads: int
+    patch: int
+    merge: int
+    side: int
+
+
+def muse_glimmer_full(block: int, depth: int) -> bool:
+    """Whether a block attends the whole image, not its windows: every
+    fourth and the last (the configuration's layer_types, which the mmproj
+    leaves to its projector type)."""
+    return (block + 1) % 4 == 0 or block == depth - 1
+
+
+def half_split(rows: np.ndarray, heads: int) -> np.ndarray:
+    """A q or k projection's rows, or its bias, in the checkpoint's order,
+    from the mmproj's: its converter moved each head's rotation pair (j,
+    half + j) to rows (2j, 2j + 1)."""
+    dim = rows.shape[0] // heads
+    pairs = rows.reshape(heads, dim // 2, 2, *rows.shape[1:])
+    return np.ascontiguousarray(np.swapaxes(pairs, 1, 2)).reshape(rows.shape)
+
+
+def muse_glimmer_weights(mmproj: Path) -> tuple[MuseGlimmerTower, dict]:
+    """The tower's geometry and its fp32 weights by their mmproj names: q's
+    and k's rows half-split (half_split), the two frames' patch embeddings
+    one [hidden, frame * channel * patch-row * patch-col] matrix, as the
+    checkpoint's linear patch embedding orders a patch's values."""
+    header = gguf.Metadata(mmproj, tensors=True)
+    table = header.extents.get("v.position_embd.weight")
+    side = math.isqrt(table[1]) if table else 0
+    if not table or side * side != table[1]:
+        raise ValueError(f"{mmproj} has no square position table")
+    tower = MuseGlimmerTower(
+        depth=header.values["clip.vision.block_count"],
+        heads=header.values["clip.vision.attention.head_count"],
+        patch=header.values["clip.vision.patch_size"],
+        merge=header.values["clip.vision.spatial_merge_size"],
+        side=side,
+    )
+    names = ["v.patch_embd.weight", "v.patch_embd.weight.1", "v.position_embd.weight"]
+    names += [
+        f"v.{norm}.{part}"
+        for norm in ("pre_ln", "post_ln")
+        for part in ("weight", "bias")
+    ]
+    names += [f"mm.{index}.weight" for index in range(3)]
+    for block in range(tower.depth):
+        for name in (
+            "ln1",
+            "attn_q",
+            "attn_k",
+            "attn_v",
+            "attn_out",
+            "ln2",
+            "ffn_up",
+            "ffn_down",
+        ):
+            names += [f"v.blk.{block}.{name}.weight", f"v.blk.{block}.{name}.bias"]
+    weights = read_gguf_tensors(mmproj, names, MUSE_PROJECTOR)
+    for block in range(tower.depth):
+        for name in ("attn_q", "attn_k"):
+            for part in ("weight", "bias"):
+                key = f"v.blk.{block}.{name}.{part}"
+                weights[key] = half_split(weights[key], tower.heads)
+    hidden = weights["v.pre_ln.weight"].shape[0]
+    frames = [weights.pop("v.patch_embd.weight"), weights.pop("v.patch_embd.weight.1")]
+    weights["v.patch_embd.weight"] = np.concatenate(
+        [frame.reshape(hidden, -1) for frame in frames], axis=1
+    )
+    return tower, weights
+
+
+def patchify_muse_glimmer(pixels: np.ndarray, patch: int, merge: int, pool: int = 1):
+    """pixels: (H, W, 3) uint8, an image, or (2, H, W, 3), a video's temporal
+    group of two frames, sides multiples of a merged patch (of a pooled one
+    for a group) -> (patches, 2 * 3 * patch^2) in raster order, each patch's
+    values [frame, channel, patch-row, patch-col] normalized x / 127.5 - 1:
+    the image's one frame in both temporal slots, as the reference's
+    processor expands it, or the group's frames, the first in the first."""
+    frames = pixels if pixels.ndim == 4 else pixels[None]
+    count, height, width, channels = frames.shape
+    align = patch * merge * pool
+    if (
+        count not in (1, MUSE_TEMPORAL)
+        or channels != 3
+        or height % align
+        or width % align
+    ):
+        raise ValueError(f"frames must be RGB with sides divisible by {align}")
+    grid_h, grid_w = height // patch, width // patch
+    normalized = frames.astype(np.float32) / 127.5 - 1.0
+    patches = normalized.transpose(0, 3, 1, 2).reshape(
+        count, 3, grid_h, patch, grid_w, patch
+    )
+    patches = patches.transpose(2, 4, 0, 1, 3, 5).reshape(grid_h * grid_w, count, -1)
+    patches = np.broadcast_to(
+        patches, (grid_h * grid_w, MUSE_TEMPORAL, patches.shape[-1])
+    )
+    return np.ascontiguousarray(patches).reshape(grid_h * grid_w, -1), grid_h, grid_w
+
+
+def muse_glimmer_positions(table: np.ndarray, grid_h: int, grid_w: int, side: int):
+    """The learned side x side table resampled to the grid, in raster order,
+    a patch's row over the table's rows and its column over its columns (the
+    1.5 tower's use_ij_pos_encoding; 1.0's transposed the grid): bilinear at
+    half-pixel centres, a tap past the table's edge weighing nothing
+    (grid_sample's zero padding, which the reference keeps), the taps in fp32
+    as the reference computes them."""
+
+    def taps(size):
+        scale = np.float32(side / size)
+        source = (
+            np.arange(size, dtype=np.float32) + np.float32(0.5)
+        ) * scale - np.float32(0.5)
+        lower = np.floor(source)
+        fraction = source - lower
+        tap = lower.astype(np.int64)[:, None] + np.arange(2)
+        weight = np.stack([1 - fraction, fraction], axis=1)
+        weight = np.where((tap >= 0) & (tap < side), weight, np.float32(0))
+        return np.clip(tap, 0, side - 1), weight
+
+    h_taps, h_weights = taps(grid_h)
+    w_taps, w_weights = taps(grid_w)
+    indices = h_taps[:, None, :, None] * side + w_taps[None, :, None, :]
+    weights = h_weights[:, None, :, None] * w_weights[None, :, None, :]
+    return (table[indices.reshape(-1, 4)] * weights.reshape(-1, 4, 1)).sum(axis=1)
+
+
+def muse_glimmer_windows(grid_h: int, grid_w: int, side: int) -> list:
+    """Each window's raster rows: side x side windows from the top left,
+    those at the bottom and right edges cut there."""
+    index = np.arange(grid_h * grid_w).reshape(grid_h, grid_w)
+    return [
+        index[top : top + side, left : left + side].reshape(-1)
+        for top in range(0, grid_h, side)
+        for left in range(0, grid_w, side)
+    ]
+
+
+def muse_glimmer_rope(grid_h: int, grid_w: int, head_dim: int):
+    """cos and sin per patch in raster order at its 1-based (row, column),
+    half-split over a head (rotate_half): frequencies by the column, the
+    row, the column and the row again, each quarter of the head at
+    theta^(-2i / (head_dim / 2))."""
+    rows, cols = np.divmod(np.arange(grid_h * grid_w), grid_w)
+    frequencies = 1.0 / (
+        ROPE_THETA
+        ** (np.arange(0, head_dim // 2, 2, dtype=np.float32) / (head_dim // 2))
+    )
+    by_col = (cols + 1).astype(np.float32)[:, None] * frequencies[None, :]
+    by_row = (rows + 1).astype(np.float32)[:, None] * frequencies[None, :]
+    angles = np.concatenate([by_col, by_row, by_col, by_row], axis=1)
+    return np.cos(angles), np.sin(angles)
+
+
+def bf16(values) -> np.ndarray:
+    """Each value rounded to its nearest bfloat16, ties to even, as float32."""
+    bits = np.asarray(values, dtype=np.float32).view(np.uint32).astype(np.uint64)
+    bits = ((bits + 0x7FFF + ((bits >> 16) & 1)) >> 16) << 16
+    return bits.astype(np.uint32).view(np.float32)
+
+
+def encode_muse_glimmer(
+    tower: MuseGlimmerTower,
+    weights: dict,
+    pixels: np.ndarray,
+    normed: bool = False,
+    bf16_run: bool = False,
+) -> np.ndarray:
+    """Returns (patches / 4, width) fp32 language-space embeddings, row-major
+    over the merged grid: the projector's output, which the text model's
+    weightless RMS norm of its input rows takes next (normed applies it, as
+    the reference's perception_emb_norm does before the rows replace their
+    placeholders).
+
+    pixels of two frames, (2, H, W, 3), are a video's temporal group: each
+    patch embeds both, and after ln_post the raster grid is averaged in fp32
+    over MUSE_VIDEO_POOL x MUSE_VIDEO_POOL patches (the reference's
+    _pool_video_features, as get_video_features calls it), so the rows are
+    patches / 16, over the pooled grid's merge.
+
+    bf16_run rounds every value to bf16 where a bf16 run of the reference
+    implementation stores one (its default attention, SDPA): the pixels, each
+    projection's output, the positions and their sum with the patches, every
+    LayerNorm's output, the residual stream after each add, q and k after
+    their rotation, the attention's probabilities and output, and each GELU's;
+    its sums, scores and softmax stay fp32. It is this tower's bf16 floor
+    (write_fixture), which its outputs, of rows whose norms span three
+    decades, amplify."""
+    r = bf16 if bf16_run else (lambda values: values)
+    pool = MUSE_VIDEO_POOL if pixels.ndim == 4 else 1
+    patches, grid_h, grid_w = patchify_muse_glimmer(
+        pixels, tower.patch, tower.merge, pool
+    )
+    tokens = grid_h * grid_w
+    hidden = weights["v.pre_ln.weight"].shape[0]
+    head_dim = hidden // tower.heads
+    x = r(r(patches) @ weights["v.patch_embd.weight"].T)
+    x = r(
+        x
+        + r(
+            muse_glimmer_positions(
+                weights["v.position_embd.weight"], grid_h, grid_w, tower.side
+            )
+        )
+    )
+    x = r(
+        layer_norm(
+            x, weights["v.pre_ln.weight"], weights["v.pre_ln.bias"], MUSE_NORM_EPS
+        )
+    )
+    cos, sin = muse_glimmer_rope(grid_h, grid_w, head_dim)
+    windows = muse_glimmer_windows(grid_h, grid_w, tower.side)
+    scale = head_dim**-0.5
+    for block in range(tower.depth):
+        p = f"v.blk.{block}."
+
+        def project(values, name):
+            return r(
+                values @ weights[p + name + ".weight"].T + weights[p + name + ".bias"]
+            )
+
+        normalized = r(
+            layer_norm(
+                x, weights[p + "ln1.weight"], weights[p + "ln1.bias"], MUSE_NORM_EPS
+            )
+        )
+        heads = (tokens, tower.heads, head_dim)
+        queries = project(normalized, "attn_q").reshape(heads)
+        keys = project(normalized, "attn_k").reshape(heads)
+        values = project(normalized, "attn_v").reshape(heads)
+        queries = r(queries * cos[:, None, :] + rotate_half(queries) * sin[:, None, :])
+        keys = r(keys * cos[:, None, :] + rotate_half(keys) * sin[:, None, :])
+        context = np.empty_like(values)
+        # Each row attends its group's rows alone, a head at a time.
+        groups = (
+            [np.arange(tokens)] if muse_glimmer_full(block, tower.depth) else windows
+        )
+        for group in groups:
+            for head in range(tower.heads):
+                scores = queries[group, head] @ keys[group, head].T * scale
+                scores -= scores.max(axis=-1, keepdims=True)
+                probabilities = np.exp(scores)
+                probabilities /= probabilities.sum(axis=-1, keepdims=True)
+                context[group, head] = r(r(probabilities) @ values[group, head])
+        x = r(x + project(context.reshape(tokens, hidden), "attn_out"))
+        normalized = r(
+            layer_norm(
+                x, weights[p + "ln2.weight"], weights[p + "ln2.bias"], MUSE_NORM_EPS
+            )
+        )
+        x = r(x + project(r(gelu_erf(project(normalized, "ffn_up"))), "ffn_down"))
+    x = r(
+        layer_norm(
+            x, weights["v.post_ln.weight"], weights["v.post_ln.bias"], MUSE_NORM_EPS
+        )
+    )
+    if pool > 1:
+        # The mean of each pool x pool block of the raster grid, in fp32.
+        x = x.astype(np.float32).reshape(
+            grid_h // pool, pool, grid_w // pool, pool, hidden
+        )
+        x = r(x.mean(axis=(1, 3), dtype=np.float32))
+        grid_h, grid_w = grid_h // pool, grid_w // pool
+        tokens = grid_h * grid_w
+    # Merged token (i, j) holds channel c of its patch (2i + s // 2, 2j + s
+    # % 2) at c * 4 + s: channel-major.
+    m = tower.merge
+    merged = x.reshape(grid_h // m, m, grid_w // m, m, hidden).transpose(0, 2, 4, 1, 3)
+    merged = merged.reshape(tokens // (m * m), hidden * m * m)
+    merged = r(gelu_erf(r(merged @ weights["mm.0.weight"].T)))
+    merged = r(gelu_erf(r(merged @ weights["mm.1.weight"].T)))
+    embeddings = r(merged @ weights["mm.2.weight"].T)
+    if normed:
+        mean_square = (embeddings**2).mean(axis=-1, keepdims=True)
+        embeddings = r(embeddings / np.sqrt(mean_square + MUSE_TEXT_NORM_EPS))
+    return embeddings
+
+
+def parity(actual: np.ndarray, expected: np.ndarray) -> tuple[float, float]:
+    """The errors vision_encoder_test bounds (its compare): the sum of
+    absolute errors over the sum of absolute values, and the worst row's
+    error over the mean row norm."""
+    error = np.linalg.norm(actual - expected, axis=-1)
+    norm = np.linalg.norm(expected, axis=-1)
+    relative = float(np.abs(actual - expected).sum() / np.abs(expected).sum())
+    return relative, float(error.max() / norm.mean())
+
+
 def fixture_image(height: int = 96, width: int = 128) -> np.ndarray:
     """A deterministic image with structure along both axes and all channels."""
     rows = np.arange(height, dtype=np.float32)[:, None]
@@ -582,34 +931,87 @@ def fixture_image(height: int = 96, width: int = 128) -> np.ndarray:
     return np.clip(np.stack([red, green, blue], axis=-1), 0, 255).astype(np.uint8)
 
 
-def write_fixture(root: Path, out: Path, height=None, width=None, content=None) -> None:
+def video_group(height: int, width: int) -> np.ndarray:
+    """Two frames of a video's temporal group, (2, H, W, 3): the fixture
+    image, then the same scene moved down and right by 9 and 5 pixels with
+    its red and blue channels swapped, so that the frames' order, the frames'
+    patch embeddings and the pool all show in the rows."""
+    first = fixture_image(height, width)
+    second = np.roll(first, (9, 5), axis=(0, 1))[..., ::-1]
+    return np.ascontiguousarray(np.stack([first, second]))
+
+
+def write_fixture(
+    root: Path, out: Path, height=None, width=None, content=None, video=False
+) -> None:
     """content, an Inkling image's own (height, width) at the top left of
     the fixture's pixels: past it, they hold zero, as a request's padding
-    does, and the expected embeddings pad it as the reference does."""
+    does, and the expected embeddings pad it as the reference does. video,
+    of a Muse Glimmer tower: a video's group of two frames (video_group),
+    its sides multiples of a pooled merged patch, 56 pixels."""
     layout, weights = load_model(root)
     inkling = layout == INKLING_LAYOUT
-    patch = INKLING_PATCH if inkling else PATCH
-    pixels = fixture_image(
-        height or (120 if inkling else 96), width or (160 if inkling else 128)
+    muse = isinstance(layout, MuseGlimmerTower)
+    if video and not muse:
+        raise ValueError("only a Muse Glimmer tower takes a video's group")
+    patch = layout.patch if muse else INKLING_PATCH if inkling else PATCH
+    default = (
+        (504, 56)
+        if video
+        else (476, 28)
+        if muse
+        else (120, 160)
+        if inkling
+        else (96, 128)
     )
+    make = video_group if video else fixture_image
+    pixels = make(height or default[0], width or default[1])
     if content is not None:
         pixels[content[0] :] = 0
         pixels[:, content[1] :] = 0
-    if inkling:
+    floor = None
+    if muse:
+        expected = encode_muse_glimmer(layout, weights, pixels).astype(np.float32)
+        # The tower's bf16 floor: its own bf16 run's errors against this.
+        floor = parity(
+            encode_muse_glimmer(layout, weights, pixels, bf16_run=True), expected
+        )
+    elif inkling:
         expected = encode_inkling(weights, pixels, content).astype(np.float32)
     else:
         expected = encode(layout, weights, pixels).astype(np.float32)
     out.mkdir(parents=True, exist_ok=True)
-    sides = f"{pixels.shape[0] // patch} {pixels.shape[1] // patch}"
+    # The engine's errors on the fixture this replaces, which vision_encoder_test
+    # reads as its bars, are no measure of the new one's.
+    measured = out / "engine_errors.txt"
+    stale = measured.exists()
+    measured.unlink(missing_ok=True)
+    frame_shape = pixels.shape[-3:-1]
+    sides = f"{frame_shape[0] // patch} {frame_shape[1] // patch}"
     if content is not None:
         sides += f" {content[0]} {content[1]}"
+    if video:
+        sides += f" {MUSE_TEMPORAL}"
     (out / "grid.txt").write_text(sides + "\n")
     (out / "pixels.bin").write_bytes(pixels.tobytes())
     (out / "expected_fp32.bin").write_bytes(expected.tobytes())
     print(
-        f"wrote parity fixture for grid {pixels.shape[0] // patch}x"
-        f"{pixels.shape[1] // patch}: {expected.shape} embeddings"
+        f"wrote parity fixture for grid {frame_shape[0] // patch}x"
+        f"{frame_shape[1] // patch}{' of two frames' if video else ''}: "
+        f"{expected.shape} embeddings"
     )
+    if floor is not None:
+        print(
+            f"its tower's own bf16 run: relative_error {floor[0]:.4f} "
+            f"worst_row_error {floor[1]:.4f}"
+        )
+    if stale:
+        print(
+            f"removed {measured}, the engine's errors on the fixture it replaced: "
+            "measure the engine's errors on this one again (vision_encoder_test "
+            "prints them, on an Apple10 GPU without shader validation) and write "
+            "them there"
+        )
 
 
 if __name__ == "__main__":
@@ -622,8 +1024,13 @@ if __name__ == "__main__":
         "--content",
         help="HxW, an Inkling image's own pixels at the top left, padded past",
     )
+    parser.add_argument(
+        "--video",
+        action="store_true",
+        help="a Muse Glimmer video's temporal group of two frames",
+    )
     args = parser.parse_args()
     content = None
     if args.content:
         content = tuple(int(side) for side in args.content.split("x"))
-    write_fixture(args.model, args.output, args.height, args.width, content)
+    write_fixture(args.model, args.output, args.height, args.width, content, args.video)

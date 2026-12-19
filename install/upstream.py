@@ -116,10 +116,13 @@ def projector_named(name):
 def companion_named(name):
     """Whether a GGUF is named as a file published beside a model rather
     than a model: an MTP head (mtp-*.gguf, as ggml-org publishes one for each
-    quant) or an importance matrix (imatrix*.gguf, *-imatrix.gguf, or
-    *.imatrix.gguf as mradermacher names theirs). Neither is a target."""
+    quant), a DFlash draft (dflash-*.gguf, as
+    meta-models/Muse-Glimmer-1.5-30B-GGUF holds one beside its target), which
+    Splash does not load from a GGUF, or an importance matrix (imatrix*.gguf,
+    *-imatrix.gguf, or *.imatrix.gguf as mradermacher names theirs). None is
+    a target."""
     stem = Path(name).stem.lower()
-    return stem.startswith(("mtp-", "imatrix")) or stem.endswith(
+    return stem.startswith(("mtp-", "dflash-", "imatrix")) or stem.endswith(
         (".imatrix", "-imatrix")
     )
 
@@ -262,10 +265,10 @@ def gigabytes(size):
 
 def root_targets(files):
     """The GGUF targets at a repository's root (target_of), in name order, a
-    whole file before the split GGUF of its name. Vision projectors, MTP heads
-    and importance matrices are never targets (companion_named). A split GGUF
-    that lacks only its last part takes the repository's shared table as that
-    part (shared_table)."""
+    whole file before the split GGUF of its name. Vision projectors, MTP
+    heads, drafts and importance matrices are never targets (companion_named).
+    A split GGUF that lacks only its last part takes the repository's shared
+    table as that part (shared_table)."""
     targets = {}
     for name in root_ggufs(files):
         if not projector_named(name) and not companion_named(name):
@@ -287,12 +290,12 @@ def folder_targets(files):
     a split GGUF's parts, as repositories publish the files too large for
     one (VARIANT/MODEL-VARIANT-00001-of-0000N.gguf ...), or one whole file
     (VARIANT/MODEL.VARIANT.gguf, as DevQuasar publishes theirs). A folder's
-    target is its GGUF files but vision projectors, MTP heads and importance
-    matrices (companion_named), in name order: one whole file, or else a
-    split GGUF's parts, which folder_gguf holds to split_order. The shared
-    tables' folder (SHARED_TABLES) holds no target. :VARIANT names a folder
-    whatever its case, so folders whose names differ in case alone are one
-    target, named as the first is."""
+    target is its GGUF files but vision projectors, MTP heads, drafts and
+    importance matrices (companion_named), in name order: one whole file, or
+    else a split GGUF's parts, which folder_gguf holds to split_order. The
+    shared tables' folder (SHARED_TABLES) holds no target. :VARIANT names a
+    folder whatever its case, so folders whose names differ in case alone are
+    one target, named as the first is."""
     targets = {}
     for name in sorted(files):
         folder, _, file = name.partition("/")
@@ -498,13 +501,23 @@ def split_order(names, split):
     return [parts[n][1] for n in range(1, count + 1)]
 
 
+# The weight types of the vision projectors Splash loads. A projector's
+# precision is the first of them its tensors hold (read_projector): the type
+# of its quantized matrices where it has any, the least precise first, else
+# F16 where it holds F16 weights, else BF16, else F32.
+PROJECTOR_TYPES = ("Q4_1", "Q8_0", "F16", "BF16", "F32")
+
+
 def select_vision(repo, family):
     """The name and header of the GGUF repository's vision projector for
     family's tower, chosen by content among its root GGUF files named
     mmproj, whatever the publisher calls them: a projector Splash loads
-    (read_projector) of a weight type the family's tower takes, preferred in
-    its order (ModelFamily.projectors: BF16, F32, then F16 for Qwen's; Q8_0
-    last for Inkling's). Each header costs a few range requests."""
+    (read_projector) of the family's projector type (another type's, such
+    as a muse-glimmer one beside a muse-glimmer-1.5 one, is passed over) and
+    of a weight type the family's tower takes, preferred in its order
+    (ModelFamily.projectors: BF16, F32, then F16 for Qwen's; Q8_0 last for
+    Inkling's; Q8_0, then Q4_1, last for Muse Glimmer's). Each header costs
+    a few range requests."""
     usable, found = {precision: [] for precision in family.projectors}, []
     for name in filter(projector_named, root_ggufs(repo.files)):
         try:
@@ -513,8 +526,9 @@ def select_vision(repo, family):
             # A header Splash cannot read is no projector it loads.
             found.append(f"{name} ({error})")
             continue
-        found.append(f"{name} ({kind})")
-        if precision in usable:
+        loads, description = projector_fit(header, precision, kind, family)
+        found.append(f"{name} ({description})")
+        if loads:
             usable[precision].append((name, header))
     for precision, projectors in usable.items():
         if len(projectors) == 1:
@@ -526,8 +540,29 @@ def select_vision(repo, family):
                 + ", describe no single tower"
             )
     raise models.VisionError(
-        f"the GGUF repository has no {either(family.projectors)} vision "
-        "projector (" + ("; ".join(found) or "no GGUF named mmproj") + ")"
+        f"the GGUF repository has no {wanted_projector(family)} ("
+        + ("; ".join(found) or "no GGUF named mmproj")
+        + ")"
+    )
+
+
+def projector_fit(header, precision, kind, family):
+    """Whether family's tower loads a projector as read_projector read it
+    (its header, precision and kind): a clip projector of the family's type
+    (ModelFamily.projector_type) of a weight type it takes
+    (ModelFamily.projectors); and how a refusal describes it, its kind and,
+    where it is of another type, its type."""
+    if precision is not None:
+        if (other := gguf.projector_type(header)) != family.projector_type:
+            return False, f"{kind}, projector type {other}"
+    return precision in family.projectors, kind
+
+
+def wanted_projector(family):
+    """The projectors family's tower loads, as a refusal names them."""
+    return (
+        f"{family.projector_type} vision projector of "
+        f"{either(family.projectors)} weights"
     )
 
 
@@ -540,13 +575,14 @@ def either(names):
 def read_projector(repo, name):
     """The header of the GGUF name in repo; the precision of a vision
     projector Splash loads (a clip model of BF16, F32 or F16 weights, or of
-    Q8_0 matrices beside them), else None; and how a refusal describes it,
+    Q8_0 or Q4_1 matrices beside them), named by its weight types
+    (PROJECTOR_TYPES), else None; and how a refusal describes it,
     ARCHITECTURE: TYPES. The tower runs in BF16 and preparation rounds no
     float weight: it converts F32 and F16 only where every value is exact,
     as in an F16 projector made from a BF16 tower, where F16 rounds the
     smallest BF16 weights onto its subnormal grid and what that keeps is
-    still a BF16. Q8_0 projections it keeps in Q8_0, for the towers whose
-    family takes Q8_0 projectors (ModelFamily.projectors)."""
+    still a BF16. Q8_0 and Q4_1 projections it keeps as they are, for the
+    towers whose family takes such projectors (ModelFamily.projectors)."""
     with repo.open(name) as stream:
         header = gguf.Metadata(stream, tensors=True)
     architecture = header.values.get("general.architecture")
@@ -554,8 +590,8 @@ def read_projector(repo, name):
         gguf.TENSOR_TYPES.get(kind, f"type {kind}") for kind in header.tensors.values()
     }
     precision = None
-    if architecture == "clip" and types and types <= {"BF16", "F32", "F16", "Q8_0"}:
-        precision = next(p for p in ("Q8_0", "F16", "BF16", "F32") if p in types)
+    if architecture == "clip" and types and types <= set(PROJECTOR_TYPES):
+        precision = next(p for p in PROJECTOR_TYPES if p in types)
     return header, precision, f"{architecture}: {', '.join(sorted(types))}"
 
 
@@ -1085,9 +1121,10 @@ def safetensors_headers(repo, shards, scratch):
 
 def _validate_processor(config, family):
     """Splash prepares images one way for each family's tower
-    (server/images.py, ModelFamily.image_format): patches of its side (Qwen's
-    16 pixels in two temporal slices, Inkling's 20 in one), merged 2x2 and
-    normalized to [-1, 1]. A processor configuration asking for another is
+    (server/images.py, ModelFamily.image_format): patches of its side and
+    temporal slots (ImageFormat.temporal_patch: Qwen's 16 pixels in two,
+    Inkling's 20 in one), merged 2x2 and normalized to [-1, 1]. A processor
+    configuration asking for another is
     rejected before any download; it is not installed, since nothing reads
     it. Inkling's processor (transformers' Inkling2ImageProcessor) states a
     token's side instead, its patches' merged 2x2, and a value it leaves out
@@ -1118,8 +1155,8 @@ def _validate_processor(config, family):
         "image_mean": [0.5, 0.5, 0.5],
         "image_std": [0.5, 0.5, 0.5],
     }
-    if family.image_format.name == "qwen":
-        expected["temporal_patch_size"] = 2
+    if family.image_format.temporal_patch > 1:
+        expected["temporal_patch_size"] = family.image_format.temporal_patch
     elif "temporal_patch_size" in config:
         raise models.ModelError("unsupported vision preprocessing configuration")
     if any(config.get(key) != value for key, value in expected.items()):

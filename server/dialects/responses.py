@@ -9,7 +9,7 @@ from functools import partial
 
 from .. import json_codec, request_fields
 from .. import protocol as wire
-from ..chat_messages import field_value, image_part, image_urls, media_content
+from ..chat_messages import field_value, media_content, media_part, media_urls
 from ..errors import APIError, oldest_image_named
 from ..lru import LRUCache
 from ..metrics import timings_dict
@@ -109,7 +109,9 @@ def prepare(app, body, *, deadline, reserve_input, flags=wire.RequestFlag(0)):
         if store and job.pixel_provider is not None:
             # These URLs belong to the original input or its history. A PDF
             # is still a file here. Only the provider holds its page URLs.
-            job.retained_image_bytes = sum(map(len, image_urls(chat["messages"])))
+            job.retained_image_bytes = sum(
+                map(len, media_urls(chat["messages"], "image_url"))
+            )
         return job, conversation
 
 
@@ -215,7 +217,7 @@ def _content(content):
         if kind == "input_image":
             image_url = part.get("image_url")
             url = image_url.get("url") if isinstance(image_url, dict) else image_url
-            parts.append(image_part(url))
+            parts.append(media_part(url, "image_url"))
         elif kind == "input_file":
             parts.append(
                 {"type": "file", "file": {k: v for k, v in part.items() if k != "type"}}
@@ -615,7 +617,7 @@ def to_chat_body(body, items):
 
 def complete(exchange, job, *, conversation):
     app = exchange.app
-    sequencer = BlockSequencer()
+    sequencer = BlockSequencer(chat_format=job.chat_format)
     collected = exchange.collect(
         job,
         on_text=sequencer.text,
@@ -765,7 +767,7 @@ def stream(exchange, job, *, conversation):
         send("response.output_item.done", output_index=index, item=item)
         output.append(item)
 
-    sequencer = BlockSequencer(open_item, item_delta, close_item)
+    sequencer = BlockSequencer(open_item, item_delta, close_item, job.chat_format)
 
     def keepalive():
         begin()

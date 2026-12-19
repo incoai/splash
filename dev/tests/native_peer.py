@@ -182,6 +182,13 @@ def _words(payload: bytes, offset: int, count: int) -> tuple[int, ...]:
     return struct.unpack_from(f"<{count}I", payload, offset)
 
 
+# The request flag whose frame ends with its spans' frame counts
+# (server/protocol.py _SPAN_FRAMES); a span of two frames is a video's group,
+# pooled 2x2 by the one tower that takes them, Muse Glimmer's.
+_SPAN_FRAMES = 1 << 5
+_VIDEO_POOL = 2
+
+
 def _decode_request(payload: bytes, patch: int) -> wire.RequestFrame:
     (
         request_id,
@@ -242,6 +249,17 @@ def _decode_request(payload: bytes, patch: int) -> wire.RequestFrame:
         offset + 4 * (score_count + thinking_end_count),
         thinking_start_count,
     )
+    if flags & _SPAN_FRAMES:
+        counts = _words(
+            payload,
+            offset + 4 * (score_count + thinking_end_count + thinking_start_count),
+            span_count,
+        )
+        spans = tuple(
+            replace(span, frames=count, pool=_VIDEO_POOL if count > 1 else 1)
+            for span, count in zip(spans, counts, strict=True)
+        )
+        flags &= ~_SPAN_FRAMES
     return wire.RequestFrame(
         request_id,
         wire.RequestPriority(priority),

@@ -124,6 +124,7 @@ PreparedInput MessageGate::add(metal::CommandGraph &graph, const MessageGateBuff
         gate.message >= MESSAGE_GATE_MESSAGES)
       throw std::invalid_argument("invalid message gate");
     if (!gate.norm.float32) throw std::invalid_argument("a message gate norm is not F32");
+    requireDefaultEpsilon(gate.norm, "message gate norm");
     for (const QuantizedSegment &weight : {gate.weights.down, gate.weights.forget, gate.weights.gain})
       requireBytes(weight.plane0, uint64_t{weight.outputSize} * weight.inputSize * weightBytes, "message gate weights");
     requireBytes(gate.norm.buffer, gate.norm.bytes(hidden), "message gate norm");

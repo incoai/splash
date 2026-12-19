@@ -240,8 +240,9 @@ struct ProjectionLora final {
 
 // A projection of outputSize x inputSize. Its segments tile its leading
 // output columns in order: each takes every input and starts where the
-// previous one ends; the columns past the last are padding. A default value
-// holds no segments, which a reader replaces.
+// previous one ends; the columns past the last are padding. A view of some of
+// its segments (segmentView) keeps their columns. A default value holds no
+// segments, which a reader replaces.
 class Projection final {
 public:
   Projection() = default;
@@ -357,6 +358,13 @@ public:
   // inputs it leaves out as well.
   [[nodiscard]] Projection rows(const metal::MetalBackend &backend, std::initializer_list<RowRange> ranges) const;
   [[nodiscard]] Projection leadingInputs(uint32_t inputs) const;
+  // A view of its segments [first, first + count), past its last one those it
+  // has, each at its own output columns of the projection's outputSize, the
+  // columns of its other segments those of none: the segments one fused
+  // dispatch runs of a projection of more than it takes (Linear.cpp). It
+  // multiplies its input, rotation and destination as the projection does,
+  // and holds no LoRA update, which Linear adds over the whole projection.
+  [[nodiscard]] Projection segmentView(size_t first, size_t count) const;
   // Whether the view of leading inputs takes it: its own planes, not a view,
   // of one unrotated quantized tensor.
   [[nodiscard]] bool takesPlaneViews() const noexcept;

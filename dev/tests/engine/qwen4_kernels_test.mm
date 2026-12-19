@@ -2971,6 +2971,16 @@ void hyperExtentsTest(MetalBackend &backend) {
                                       scratch(backend, normalizedBytes), scratch(backend, weightBytes), shape, rows);
       },
       "the hyper-connection norm is not F32", "a hyper-connection norm of bf16 weights was encoded");
+  // Its kernels compute SPLASH_RMS_EPSILON alone.
+  splash::test::rejects(
+      [&] {
+        ops::HyperConnection::addNorm(refused, scratch(backend, streamBytes),
+                                      {scratch(backend, width * 4), true, SPLASH_RMS_EPSILON_E5},
+                                      scratch(backend, uint64_t{streams} * width * 4),
+                                      scratch(backend, normalizedBytes), scratch(backend, weightBytes), shape, rows);
+      },
+      "the hyper-connection norm is of another epsilon than its kernels compute",
+      "a hyper-connection norm of another epsilon was encoded");
   check(refused.empty(), "hyper-connection buffers at their extents, and bf16 norm weights refused");
 }
 
@@ -3086,6 +3096,20 @@ void pleExtentsTest(MetalBackend &backend) {
                                        scratch(backend, inputBytes), shape, rows);
         },
         "the n-gram embedding norms are not F32", "a PLE gate of a bf16 norm was encoded");
+  // And in turn of another epsilon than its kernels compute.
+  for (uint32_t other = 0; other < 3; ++other) {
+    const auto of = [&](uint32_t which) {
+      return ops::NormWeights{norm, true, which == other ? SPLASH_RMS_EPSILON_E5 : SPLASH_RMS_EPSILON};
+    };
+    splash::test::rejects(
+        [&] {
+          ops::NgramEmbedding::addGate(refused, scratch(backend, inputBytes), scratch(backend, inputBytes),
+                                       scratch(backend, floatBytes), of(0), of(1), of(2),
+                                       scratch(backend, floatBytes), scratch(backend, inputBytes), shape, rows);
+        },
+        "the n-gram embedding norm is of another epsilon than its kernels compute",
+        "a PLE gate of a norm of another epsilon was encoded");
+  }
   check(refused.empty(), "PLE buffers at their extents, and each bf16 norm refused");
 }
 

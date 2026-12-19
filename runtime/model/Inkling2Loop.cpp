@@ -156,7 +156,7 @@ Inkling2LoopWeights loadInkling2LoopWeights(metal::MetalBackend &backend, Inklin
   TargetImages &loader = std::visit([](const auto &source) -> TargetImages & { return source.get(); }, files);
   const uint64_t allocationBaseline = backend.memoryStats().allocatedBytes;
   const MoeExperts experts = openMoeExperts(backend, files, layout);
-  const BlockTargetFormat format;
+  const BlockTargetFormat format{.rmsEpsilon = layout.rmsEpsilon};
   Inkling2LoopWeights result;
   result.layout = layout;
   result.layers.reserve(layout.weightLayers);

@@ -30,6 +30,7 @@
 #include "model/SafetensorsCheckpoint.hpp"
 
 #include <functional>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -56,9 +57,15 @@ enum class ModuleNames : uint8_t { Mlx, MlxLm, Transformers };
 
 // The names the checkpoint's tensors take, by where its token table is:
 // language_model.model.embed_tokens (mlx-vlm's), model.language_model.
-// (transformers') or model.embed_tokens (mlx-lm's).
+// (transformers') or model.embed_tokens (mlx-lm's), its .weight or its
+// .weight_packed.
 [[nodiscard]] ModuleNames moduleNames(const SafetensorsCheckpoint &checkpoint);
 
+// The prefix of a checkpoint's language-model modules (language_model.model.,
+// model. or model.language_model.) and its head's name
+// (language_model.lm_head or lm_head) by `names`.
+[[nodiscard]] std::string modelPrefix(ModuleNames names);
+[[nodiscard]] std::string headName(ModuleNames names);
 // The prefix of layer `layer`'s modules by `names` (language_model.model.layers.N.
 // and the like), for what a family reads beside its images.
 [[nodiscard]] std::string layerPrefix(ModuleNames names, uint32_t layer);
@@ -132,16 +139,25 @@ enum class NormStorage : uint8_t { Multipliers, BelowMultipliers };
 // release interleaves its experts' gate and up rows, which are windows of a
 // row pair), or its values transposed, its rows the section's columns, with
 // `reversed` its rows last first. A FloatTensor section of a `widened`
-// source holds its BF16 rows as F32.
+// source holds its BF16 rows as F32. A Norm section of a `centered` source,
+// whose weights w a checkpoint stores 1 below the multipliers its norm takes
+// (Muse Glimmer's, x (1 + w), whose GGUFs hold 1 + w), holds their F32 1 + w
+// (gguf::Conversion::CenteredNorm). A source of a `value` holds no tensor: a
+// Norm section of it holds that value for every weight, which a checkpoint
+// leaves to its model's code (Muse Glimmer's q and k norms, whose GGUFs hold
+// the queries' scale and 1s).
 struct SectionSource final {
   std::string name;
   uint64_t first = 0, rows = 0;
   uint32_t windows = 1, window = 0;
-  bool transposed = false, reversed = false, widened = false;
+  bool transposed = false, reversed = false, widened = false, centered = false;
+  std::optional<float> value{};
 };
 // A family's names for the sections of its images: the sources of a section,
-// one but for the routed experts' three (gate, up and down) and a Values
-// section's parts, which it gathers in order.
+// one but for the routed experts' three (gate, up and down) and a Values or a
+// Quantized section's parts, which it gathers in order (a Quantized section's
+// each its rows of a module, the parts of one format one tensor of the image,
+// as a GGUF's gathered rows are).
 using SectionSources = std::function<std::vector<SectionSource>(const gguf::Section &)>;
 
 // The images of a target whose family lists its images' sections, as its
@@ -150,8 +166,11 @@ using SectionSources = std::function<std::vector<SectionSource>(const gguf::Sect
 // (output.weight), and the embedding's (token_embd.weight), each section of
 // the sources `sources` names, its values in the kind of section's form:
 // Norm and Values the F32 values of F32 or BF16 tensors (gathered, or a
-// transposed one's); Quantized the planes of a quantized or BF16 module's
-// rows (projection rows, gguf::float16Planes's for BF16); FloatTensor a tensor's or an
+// transposed one's), a Norm's of one tensor times its factor
+// (gguf::Section::factor) or their 1 + w (a centered source's), or a value's;
+// Quantized the planes of quantized or BF16 modules' rows, gathered, a tensor
+// of each run of one format (projection rows, gguf::float16Planes's for
+// BF16); FloatTensor a tensor's or an
 // unquantized module's F32 or BF16 rows as stored (a widened source's as F32),
 // a quantized module's F32 values or a transposed tensor's; SmallProjection a
 // float module's rows as stored or a quantized one's planes padded to whole

@@ -51,6 +51,7 @@ from dev.tests.installer_fixtures import (
     fake_hub,
     family_config,
     fixture,
+    gguf_config,
     http_error,
     ista_qwen4,
     linked_table,
@@ -252,7 +253,8 @@ class UpstreamTest(unittest.TestCase):
 
     def test_family_is_identified_by_architecture_not_name(self):
         # The engine's check (its model-check command), with and without the
-        # draft, of each family's MLX checkpoint (Inkling 2's release's).
+        # draft, of each family's MLX checkpoint (Inkling 2's and Muse
+        # Glimmer's release's).
         for family in families.FAMILIES:
             config = mlx_target(self.root / family.name, family) / "config.json"
             draft = draft_dir(self.root / family.name / "draft", family)
@@ -263,11 +265,11 @@ class UpstreamTest(unittest.TestCase):
                     family,
                 )
 
-        # Qwen3.8-Flash-Next, Flint and Inkling 2 load from a GGUF too: the
-        # config the installer derives from it and its header name the
-        # family, with and without its draft (Flint's flat config, its
-        # release's keys, and a test draft naming one of its reserved tokens
-        # as its mask; Inkling 2's release draft), and another family's draft
+        # The GGUF_CONFIGS families load from a GGUF too: the config the
+        # installer derives from it and its header name the family, with and
+        # without its draft (Flint's flat config, its release's keys, and a
+        # test draft naming one of its reserved tokens as its mask; Inkling
+        # 2's and Muse Glimmer's release drafts), and another family's draft
         # is refused.
         def headers(family):
             directory = self.root / family.name / "target"
@@ -285,7 +287,7 @@ class UpstreamTest(unittest.TestCase):
                     upstream.check_model(
                         "gguf",
                         "none",
-                        configs / "config.json",
+                        gguf_config(family),
                         **gguf_check,
                         **arguments,
                     ),
@@ -428,6 +430,119 @@ class UpstreamTest(unittest.TestCase):
             ),
             (["Q8_0/Qwen3.8-Flash-Next-Q8_0-00001-of-00001.gguf"], False),
         )
+
+    def test_gguf_selection_passes_over_a_draft_beside_its_target(self):
+        # meta-models/Muse-Glimmer-1.5-30B-GGUF's files: its target, a DFlash
+        # draft of it in GGUF, which is no target, and its vision projector.
+        # The target is the repository's one, which no :VARIANT, its quant
+        # and the words before it select alike; the draft's name selects
+        # nothing.
+        target = "Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf"
+        draft = "dflash-" + target
+        files = {target, draft, "mmproj-Muse-Glimmer-1.5-30B-INT4.gguf"}
+        self.assertTrue(upstream.companion_named(draft))
+        self.assertEqual(
+            [found.files for found in upstream.root_targets(files)], [(target,)]
+        )
+        for variant in (None, "Q4_K", "INT4-Q4_K", "int4-q4_k"):
+            with self.subTest(variant=variant):
+                self.assertEqual(
+                    upstream.select_gguf(files, variant), ([target], False)
+                )
+        with self.assertRaisesRegex(
+            models.ModelError,
+            r"^no single GGUF matches :dflash-Muse-Glimmer-1\.5-30B-INT4-Q4_K "
+            r"\(GGUF targets: Muse-Glimmer-1\.5-30B-INT4-Q4_K\)$",
+        ):
+            upstream.select_gguf(files, draft.removesuffix(".gguf"))
+        # Other publishers' repositories of it, their GGUF files as the Hub
+        # listed them on 12-18: drafts named dflash-MODEL-QUANT.gguf at the
+        # root or in a dflash/ folder (unsloth's), beside targets of some of
+        # the same quants. No target holds a draft's file: a quant published
+        # as a target and a draft selects the target, one published only as
+        # a draft selects nothing, and nor does the drafts' folder.
+        model = "Muse-Glimmer-1.5-30B"
+
+        def repository(targets, drafts, projectors, other=()):
+            return (
+                {f"{model}-{quant}.gguf" for quant in targets}
+                | {f"dflash-{model}-{quant}.gguf" for quant in drafts}
+                | {f"mmproj-{model}-{quant}.gguf" for quant in projectors}
+                | set(other)
+            )
+
+        bf16_parts = [
+            f"{model}-bf16/{model}-bf16-0000{n}-of-00002.gguf" for n in (1, 2)
+        ]
+        for publisher, files, selected in (
+            (
+                "unsloth",
+                repository(
+                    ("BF16", "NVFP4", "Q8_0", "UD-Q4_K_XL"),
+                    ("Q4_K_M",),
+                    ("BF16", "Q4_K_M", "Q8_0"),
+                    [
+                        f"dflash/dflash-{model}-{quant}.gguf"
+                        for quant in ("BF16", "NVFP4", "Q8_0")
+                    ],
+                ),
+                {
+                    "Q8_0": [f"{model}-Q8_0.gguf"],
+                    "UD-Q4_K_XL": [f"{model}-UD-Q4_K_XL.gguf"],
+                    "Q4_K_M": None,
+                    "dflash": None,
+                },
+            ),
+            (
+                "bartowski",
+                repository(
+                    (
+                        *("IQ2_M", "IQ2_S", "IQ2_XS", "IQ2_XXS", "IQ3_M", "IQ3_XS"),
+                        *("IQ3_XXS", "IQ4_NL", "IQ4_XS", "Q2_K", "Q3_K_L", "Q3_K_M"),
+                        *("Q3_K_S", "Q4_0", "Q4_1", "Q4_K_L", "Q4_K_M", "Q4_K_S"),
+                        *("Q5_K_M", "Q5_K_S", "Q6_K", "Q6_K_L", "Q8_0"),
+                    ),
+                    ("Q4_0", "Q8_0", "bf16"),
+                    ("bf16", "f16"),
+                    [*bf16_parts, f"{model}-imatrix.gguf"],
+                ),
+                {
+                    "Q4_0": [f"{model}-Q4_0.gguf"],
+                    "Q8_0": [f"{model}-Q8_0.gguf"],
+                    f"{model}-bf16": bf16_parts,
+                    "bf16": None,
+                },
+            ),
+            (
+                "ggml-org",
+                repository(
+                    ("BF16", "Q4_K_M", "Q8_0"),
+                    ("BF16", "Q4_0", "Q8_0"),
+                    ("BF16", "Q8_0"),
+                ),
+                {
+                    "BF16": [f"{model}-BF16.gguf"],
+                    "Q4_K_M": [f"{model}-Q4_K_M.gguf"],
+                    "Q8_0": [f"{model}-Q8_0.gguf"],
+                    "Q4_0": None,
+                },
+            ),
+        ):
+            targets = upstream.root_targets(files) + upstream.folder_targets(files)
+            self.assertFalse(
+                [name for found in targets for name in found.files if "dflash" in name]
+            )
+            for variant, chosen in selected.items():
+                with self.subTest(publisher=publisher, variant=variant):
+                    if chosen is not None:
+                        self.assertEqual(
+                            upstream.select_gguf(files, variant), (chosen, False)
+                        )
+                        continue
+                    with self.assertRaisesRegex(
+                        models.ModelError, f"^no single GGUF matches :{variant} "
+                    ):
+                        upstream.select_gguf(files, variant)
 
     def test_gguf_selection_takes_the_one_name_ending_in_dot_variant(self):
         # mradermacher/Qwen4-35B-A3B-GGUF's files, named MODEL.QUANT.gguf:
@@ -1831,6 +1946,59 @@ class UpstreamTest(unittest.TestCase):
             sorted(p.name for p in (chosen.link / "vision").iterdir()),
             ["model-00002-of-00002.safetensors"],
         )
+
+    def test_a_tower_s_adapter_and_projection_are_the_tower_s_shards(self):
+        # Muse Glimmer's checkpoints keep beside their tower
+        # (model.vision_tower.*) its adapter and its projection into the text
+        # model (model.vision_adapter.*, model.vision_projection.weight), which
+        # the engine names a tower's too (vision_prefixes). Its Model Optimizer
+        # checkpoint (meta-models/Muse-Glimmer-1.5-30B-NVFP4, revision
+        # 10be8b0) keeps them in its fifth shard alone, which serving text
+        # leaves out; its release (meta-models/Muse-Glimmer-1.5-30B, revision
+        # 4bc2b40) keeps them in its twelfth beside text tensors, which the
+        # target keeps. Each shard as its index lists it, by some of its names.
+        config = CONFIGS / DENSE.name.lower() / "config.json"
+        checked = upstream._model_check("mlx-affine", "none", config, None, None)
+        tower = tuple(checked["vision_prefixes"])
+        nvfp4 = "model-0000{}-of-00005.safetensors".format
+        release = "model-000{:02}-of-00012.safetensors".format
+        for weights, target, towers in (
+            (
+                {
+                    "lm_head.weight": nvfp4(1),
+                    "lm_head.weight_scale_2": nvfp4(1),
+                    "model.language_model.layers.10.mlp.up_proj.weight": nvfp4(2),
+                    "model.language_model.layers.29.mlp.up_proj.weight": nvfp4(3),
+                    "model.language_model.norm.weight": nvfp4(4),
+                    "model.vision_adapter.fc1.weight": nvfp4(5),
+                    "model.vision_adapter.fc2.weight": nvfp4(5),
+                    "model.vision_projection.weight": nvfp4(5),
+                    "model.vision_tower.ln_post.weight": nvfp4(5),
+                },
+                {nvfp4(n) for n in range(1, 5)},
+                {nvfp4(5)},
+            ),
+            (
+                {
+                    "lm_head.weight": release(1),
+                    "model.language_model.embed_tokens.weight": release(2),
+                    "model.language_model.layers.51.mlp.up_proj.weight": release(12),
+                    "model.vision_adapter.fc1.weight": release(12),
+                    "model.vision_projection.weight": release(12),
+                    "model.vision_tower.ln_post.weight": release(12),
+                },
+                {release(n) for n in (1, 2, 12)},
+                {release(12)},
+            ),
+        ):
+            with self.subTest(shards=len(target | towers)):
+                index = self.root / "model.safetensors.index.json"
+                index.write_text(json.dumps({"weight_map": weights}))
+                files = frozenset(weights.values()) | {index.name}
+                located = {index.name: index}
+                repo = hub.Repository("meta-models/muse", None, files, located)
+                self.assertEqual(upstream._weight_files(repo, exclude=tower), target)
+                self.assertEqual(upstream._weight_files(repo, tower), towers)
 
     def test_a_shard_name_read_as_a_glob_is_never_downloaded(self):
         def target(root):

@@ -93,9 +93,9 @@ template <class Family> [[nodiscard]] AttentionGeometry attentionGeometry(const 
 }
 // Each family's full attention of 256-wide heads, the paged and sparse
 // attention tests' (q8_flash_attention_metal_test, paged_attention_plan_test).
-// Flint's heads of 128, with its sinks, windows and NoPE, run in
-// attention_variants_metal_test (its kGeometry) against an fp64 reference of
-// their own.
+// Flint's heads of 128, with its sinks, windows and NoPE, and Muse Glimmer's,
+// with their gates, run in attention_variants_metal_test (its kGeometry)
+// against an fp64 reference of their own.
 [[nodiscard]] inline std::vector<AttentionGeometry> familyAttentionGeometries() {
   std::vector<AttentionGeometry> geometries;
   model::forEachFamily([&](const auto &family) {

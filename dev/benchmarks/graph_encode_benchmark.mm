@@ -133,7 +133,8 @@ model::RuntimeGeometry qwen27bGeometry() {
   model::RuntimeGeometry geometry;
   geometry.target = model::QwenTargetGeometry(layout, captured);
   geometry.target.kvLayout = layout.kvLayout();
-  geometry.draft = model::draftLayout(layout.hiddenSize, layout.vocabularySize, 2, 1024, 10'000'000.0F, captured);
+  geometry.draft = model::draftLayout(layout.hiddenSize, layout.vocabularySize, 2, 1024, 10'000'000.0F, captured,
+                                      {}, layout.rmsEpsilon);
   return geometry;
 }
 

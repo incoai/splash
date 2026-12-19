@@ -37,10 +37,19 @@ constexpr bool registerBoundsHold(const RegisterBoundary &boundary) noexcept {
   }
   return true;
 }
+// On every device row (KernelCalibration::of), a prefill chunk's decode tiles
+// (decodeTileRows) hold one row group's rows at least, kMaximumDecodeTileRows:
+// the int8 prefill tile runs only past them (selectProjection), so selection
+// never puts a gate/up pair, of at most that many rows (validate), on that
+// tile, which has no gate pass (LinearPlan::requireConfiguration).
 static_assert(kApple9Projection.prefillDecodeTileRows >= kMaximumDecodeTileRows &&
                   kApple9Projection.prefillDecodeTileRows <= kMaximumFineStagedRows &&
                   kApple10Projection.prefillDecodeTileRows >= kMaximumDecodeTileRows &&
-                  kApple10Projection.prefillDecodeTileRows <= kMaximumStagedRows,
+                  kApple10Projection.prefillDecodeTileRows <= kMaximumStagedRows &&
+                  kApple10LargeProjection.prefillDecodeTileRows >= kMaximumDecodeTileRows &&
+                  kApple10LargeProjection.prefillDecodeTileRows <= kMaximumStagedRows &&
+                  kApple11Projection.prefillDecodeTileRows >= kMaximumDecodeTileRows &&
+                  kApple11Projection.prefillDecodeTileRows <= kMaximumStagedRows,
               "a prefill chunk's decode tiles hold one row group's rows at least and their row groups' at most");
 static_assert(registerBoundsHold(kApple9Projection.decodeRegister) &&
                   registerBoundsHold(kApple10Projection.decodeRegister) &&

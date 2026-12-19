@@ -91,6 +91,17 @@ std::optional<Projection> Projection::sideBySide(std::span<const Projection *con
   return result;
 }
 
+Projection Projection::segmentView(size_t first, size_t count) const {
+  const std::vector<QuantizedSegment> &segments = weights_.segments;
+  if (first >= segments.size() || !count || planeInputs_)
+    throw std::invalid_argument("a view of segments takes some of a projection's own");
+  Projection result = *this;
+  result.weights_.segments.assign(segments.begin() + first,
+                                  segments.begin() + std::min(segments.size(), first + count));
+  result.lora = {};
+  return result;
+}
+
 bool Projection::takesPlaneViews() const noexcept {
   const std::vector<QuantizedSegment> &segments = weights_.segments;
   return !planeInputs_ && segments.size() == 1 && segments.front().layout == QuantizedSegment::Layout::Planes && !rotation;
@@ -414,8 +425,15 @@ PreparedInput Linear::addPlan(metal::CommandGraph &graph, LinearBuffers b, const
                               const LinearPlan &selected, const Projection *gate) const {
   const LinearWorkload w = selected.workload();
   const auto [n, k] = w.matrix;
+  // A gate/up plan runs its gate beside its up, and no other plan takes one: a gate and an up of one segment each,
+  // which the tiles run as a gate pass into the gate scratch and an up pass over it, or in one pass. The matrix tile
+  // would run an up of several segments a segment at a time over gate scratch no gate pass wrote, and a projection's
+  // parts of three segments (Projection::segmentView) would each take the whole gate. No gate/up plan is on the int8
+  // prefill tile, which has no gate pass (LinearPlan::requireConfiguration).
   if ((w.epilogue == LinearEpilogue::GateUp) != (gate != nullptr))
     throw std::invalid_argument("a gate/up plan takes a gate projection and no other plan does");
+  if (gate && (p.blocks().segments.size() != 1 || gate->blocks().segments.size() != 1))
+    throw std::invalid_argument("a gate/up pair takes single tensors, a gate and an up of one segment each");
   requireLeadingInputs(selected, p);
   if (gate) requireLeadingInputs(selected, *gate);
   const uint64_t rows = selected.storageRows();

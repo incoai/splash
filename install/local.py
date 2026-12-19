@@ -382,17 +382,17 @@ def _entry(target, names):
 
 def _projector(mmproj, repo, family):
     """mmproj's name and header in repo, if it is a vision projector Splash
-    loads for family's tower (upstream.read_projector,
-    ModelFamily.projectors); a refusal names mmproj."""
+    loads for family's tower (upstream.read_projector, upstream.projector_fit);
+    a refusal names mmproj."""
     try:
         header, precision, kind = upstream.read_projector(repo, mmproj.name)
     except ModelError as error:
         raise models.VisionError(f"{mmproj}: {error}") from None
-    if precision not in family.projectors:
+    loads, description = upstream.projector_fit(header, precision, kind, family)
+    if not loads:
         raise models.VisionError(
-            f"{mmproj} ({kind}) is not a vision projector Splash loads for "
-            f"{family.name}, a clip model of {upstream.either(family.projectors)} "
-            "weights"
+            f"{mmproj} ({description}) is not a vision projector Splash loads "
+            f"for {family.name}, a {upstream.wanted_projector(family)}"
         )
     return mmproj.name, header
 

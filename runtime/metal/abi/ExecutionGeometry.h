@@ -74,6 +74,13 @@
 // the row's groups.
 #define SPLASH_TARGET_VOCABULARY_RANGES                                    \
   (SPLASH_TARGET_VOCABULARY_GROUPS * (SPLASH_TARGET_VOCABULARY_THREADS / 32u))
+// The most tokens before a lane's excluded token that its rows' contexts must
+// end with (ExcludedAfterParams, metal/abi/Sampling.h): a header's before its
+// recipient, the thinking budget's start less the recipient and the close.
+// The engine reads it through the model interface (model/Model.hpp), as it
+// does the other limits here: engine/Protocol.hpp asserts that the
+// protocol's cap on a start (kMaximumThinkingStartTokens) fits it.
+#define SPLASH_EXCLUSION_CONTEXT_TOKENS 6u
 // The most shards a draft proposal row's top-16 takes (SelectorBatchParams,
 // ops::DraftSelector::shards). The merge's simdgroup holds each shard's
 // sixteen in 32 / shards lanes, so a row's shards are a power of two from 2
@@ -92,9 +99,24 @@
 #define SPLASH_GDN_SCAN_STATE_ROWS 16u
 #define SPLASH_GDN_SCAN_THREADS 64u
 // The epsilon of every RMS norm the kernels compute, which a target's and a
-// draft's configurations must state. Unsuffixed, so the host compares a
-// configuration's double with it exactly and the kernels take it as a float.
+// draft's configurations must state, but for the norms of a family that
+// states another (below). Unsuffixed, so the host compares a configuration's
+// double with it exactly and the kernels take it as a float.
 #define SPLASH_RMS_EPSILON 1e-6
+// The other epsilons a norm is compiled for, unsuffixed likewise. An epsilon
+// is a compiled value of a kernel, as an attention's geometry is: each of
+// these has instances of the kernels the norms that state it run, named by
+// its suffix, and no other kernel computes it.
+#define SPLASH_RMS_EPSILON_E5 1e-5
+#define SPLASH_RMS_EPSILON_E8 1e-8
+// Every epsilon a norm is compiled for, the one list of them, as
+// X(epsilon, type, suffix): the type the kernels take as a norm's Epsilon
+// (kernels/common/rms_inverse.h), and the suffix after the names of the
+// kernels instanced for it (ops::normKernel), none for SPLASH_RMS_EPSILON.
+#define SPLASH_RMS_EPSILONS(X)                                                 \
+  X(SPLASH_RMS_EPSILON, RmsEpsilon, )                                          \
+  X(SPLASH_RMS_EPSILON_E5, RmsEpsilonE5, _e5)                                  \
+  X(SPLASH_RMS_EPSILON_E8, RmsEpsilonE8, _e8)
 // Plain norms of at most SPLASH_STAGED_NORM_ROWS rows of at most
 // SPLASH_STAGED_NORM_WIDTH columns run norm_rms_staged, whose 1024-thread
 // groups hold a row in threadgroup memory: the region where it beats norm_rms
