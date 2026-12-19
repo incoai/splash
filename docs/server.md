@@ -1587,7 +1587,9 @@ writes from `reasoning_strength`: an effort, the default or a request's own,
 reaches it as that strength, `low`, `medium`, `high` or `xhigh` as named,
 `max` as `xhigh`, and `minimal` and `none`, which cannot turn its reasoning
 off, as `low`. A `reasoning_strength` among the request's `chat_template_kwargs`
-outranks its effort.
+outranks its effort. Muse Glimmer 1.5's template reads the same mapping as
+`reasoning_effort` instead — `low`, `medium`, `high` or `xhigh` — and defaults
+to `xhigh`, where 1.0's defaults to `high`.
 
 Inkling 2's template tells the model the effort, `Thinking effort level: 0.9`
 unless the request names one, `0` for `none` and `enable_thinking: false`, and
@@ -1643,7 +1645,7 @@ and under `--reasoning-effort`, where the server does, and `/status` names its
 effort as `reasoning_effort`. For Muse Glimmer, whose model decides whether to
 reason but not how hard, `thinks` is `null`, `efforts` its strengths (`low`,
 `medium`, `high`, `xhigh`) and `default` the strength a request without an
-effort renders (`high`, or `--default-reasoning-effort`'s); under
+effort renders (`high`, 1.5's `xhigh`, or `--default-reasoning-effort`'s); under
 `--reasoning-effort`, `efforts` is empty and `default` that effort's strength.
 
 `/apply-template` uses the same default. Anthropic `thinking` keeps its protocol

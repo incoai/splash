@@ -1077,7 +1077,9 @@ A draft of Muse Glimmer
 scale and cap of its logits (`dflash_config.output_multiplier`,
 `final_logit_softcapping`), which must equal the target's, and no
 `selector_softcap_mode`: its head finishes its logits as the target's does
-(`LogitFinish`, scaled and capped) before its selector reads them. A draft's rows after its anchor read the
+(`LogitFinish`, scaled and capped) before its selector reads them. Muse
+Glimmer 1.5's official assistant (`meta-models/Muse-Glimmer-1.5-30B-assistant`)
+states neither, and takes its target's. A draft's rows after its anchor read the
 target's token table row of the mask token, unless its release ships that
 token's BF16 embedding, which they read instead (`DFlashDraft::addMaskRows`):
 `mask_embedding.safetensors`, one tensor `mask_embedding` of the hidden size.
@@ -1806,6 +1808,11 @@ format of the family its installation found, which the assembly records:
   (`ATEM`), `<atem:function_calls>`, `<atem:invoke name="NAME">` and an
   `<atem:parameter name="K">V</atem:parameter>` line for each argument;
   `<|end_of_text|>` and `<|eot|>` stop.
+- Muse Glimmer 1.5's (`GLIMMER15`): the same messages, calls and stops, at
+  the runtime's native window; its template reads a request's effort as
+  `reasoning_effort`, defaulting to `xhigh`, and its output may address a
+  `commentary` between its calls, user-visible like its answer, whose header
+  the server drops as framing.
 
 A format holds the model's vocabulary and the engine's stop tokens, which are
 its target layout's; the tags that open and close its reasoning (`<think>` and
@@ -1859,8 +1866,10 @@ place, the longest is read, once the text shows which it is: `<|start|>assistant
 to=user<|message|>` is the answer's header, not a call to `user`. Its grammars
 write the output as messages, each after the first opened by `<|eom|>` and the
 prefix: its optional reasoning, then under an auto choice a message to the user
-that may come before the calls or be the whole answer, then the calls, each a
-message, and a response schema's JSON as the message to the user. A free
+that may come before the calls or be the whole answer (1.5's template frames
+text before its calls as a `commentary`'s, and its grammar writes that
+message so), then the calls, each a message, and a response schema's JSON as
+the message to the user. A free
 argument's name holds no `"`, which closes its tag. Its template writes each
 tool's `description` and `parameters` as JSON without checking for them, so a
 tool that leaves one out is declared with `""` or an empty object schema
