@@ -1277,7 +1277,7 @@ void walkImages(const QwenTargetDimensions &g, ModuleNames names, const std::vec
   done(table);
 }
 
-// Muse Glimmer's images, mlx-vlm's muse_glimmer modules in the order of its
+// Muse Glimmer's images, its MLX checkpoint's modules in the order of its
 // GGUF's (GgufImage.cpp MuseGlimmerGguf): a layer's input norm, its queries
 // and gates (gatedQueries), k and v, the q/k norms (its q scale and ones), the
 // output projection, the attention output's norm (post_attention_layernorm),
@@ -1426,7 +1426,7 @@ std::vector<gguf::Image> planTargetImages(const SafetensorsCheckpoint &checkpoin
 std::vector<gguf::Image> planMuseGlimmerImages(const SafetensorsCheckpoint &checkpoint,
                                               const QwenTargetDimensions &geometry, gguf::PlanOptions options) {
   const ModuleNames names = moduleNames(checkpoint);
-  // Its layers' centered norms as the F32 1 + w (mlx-vlm computes 1 + w by
+  // Its layers' centered norms as the F32 1 + w (the MLX model computes 1 + w by
   // MLX names too); its final norm, stored as it multiplies by as the GDN's
   // gated norm is, widened as that is in images of F32 norms (gatedNorm).
   const auto builder = [&](std::string name, uint32_t layer, uint32_t type) {

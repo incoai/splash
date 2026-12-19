@@ -1,6 +1,6 @@
 // The staged GGUF tile's dequantization (dequant32, kernels/shared/gguf_linear.metal, which the test kernels of
 // gguf_dequant_test.metal expose before the matmul): every weight of every format is the half rounding of its
-// GGML fp32 value, the CPU reference that gguf-reference pins to llama.cpp's golden hashes; and vision
+// GGML fp32 value, the CPU reference that gguf-reference pins to its golden hashes; and vision
 // preparation's dequantization of an mmproj's Q8_0, Q4_K and Q6_K matrices, the BF16 rounding of that value.
 #include "GgufFormatReference.hpp"
 #include "TestBuffers.hpp"

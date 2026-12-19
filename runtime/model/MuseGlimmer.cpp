@@ -37,6 +37,8 @@ MuseGlimmerWeights loadMuseGlimmerWeights(metal::MetalBackend &backend, MuseGlim
           for (ops::NormWeights *norm : {&layer.inputNorm, &layer.postAttentionNorm, &attention.queryNorm,
                                          &attention.keyNorm})
             norm->epsilon = layout.statedNormEpsilon;
+          for (ops::NormWeights *norm : {&layer.postMixerNorm, &layer.postFfnNorm})
+            norm->epsilon = layout.postNormEpsilon;
           file.finish();
           result.files.push_back(file.record());
         }

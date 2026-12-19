@@ -1324,7 +1324,7 @@ void checkFlint(const std::filesystem::path &directory) {
   }
 }
 
-// A small muse-glimmer target, its GGUF as llama.cpp writes Muse Glimmer's:
+// A small muse-glimmer target, its GGUF as a converter writes Muse Glimmer's:
 // four layers that attend, 0 to 2 over a sliding window with RoPE and 3 over
 // every key without (its period of 4), four query heads of 128 over two KV
 // heads, each query head gated by attn_gate, sandwich norms around the
@@ -1374,8 +1374,8 @@ std::optional<test_gguf::Bytes> repackRows(const std::filesystem::path &path, co
   return rows;
 }
 
-// Muse Glimmer's GGUF plans its layers as llama.cpp writes them. llama.cpp's
-// converter stores each head's q and k rows in its interleaved RoPE order
+// Muse Glimmer's GGUF plans its layers as a GGUF stores them. Its converter
+// stores each head's q and k rows in its interleaved RoPE order
 // (HF row j * 64 + i of a head of 128 at GGUF row 2 i + j), which the plan
 // gathers back into the rotate-half order the kernels rotate: image row
 // h * 128 + r of the queries is GGUF row h * 128 + 2 (r % 64) + r / 64 of
@@ -1383,10 +1383,10 @@ std::optional<test_gguf::Bytes> repackRows(const std::filesystem::path &path, co
 // (gatesAfterQueries), in the queries' planes; the keys are gathered per KV
 // head alike, without a gate, and the values as stored. Its norms, sandwich
 // norms among them, are copied as stored. A gate of another type than its
-// queries, as unsloth's dynamic quants store some layers', is planned as
+// queries, as some GGUF quantizations store some layers', is planned as
 // stored in planes of its own between the queries' and the keys', the
 // segment readQwenAttention reads after the queries. Its header states its
-// sliding layers as a flag a layer or as their period (unsloth's 4), and the
+// sliding layers as a flag a layer or as their period (4 in some GGUFs), and the
 // plan names a window, pattern, period, epsilon, logit scale or softcap of
 // another model; its tensors a missing gate.
 void checkMuseGlimmer(const std::filesystem::path &directory) {
@@ -1463,8 +1463,8 @@ void checkMuseGlimmer(const std::filesystem::path &directory) {
       if (key.name == replacement.name) key = replacement;
     return keys;
   };
-  // unsloth's GGUFs state the period of the sliding layers, which llama.cpp
-  // reads as layer il sliding when il % n < n - 1.
+  // Some GGUFs state the period of the sliding layers, which a loader reads
+  // as layer il sliding when il % n < n - 1.
   const Plan period = planned(withKey(test_gguf::uint32Key("muse-glimmer.attention.sliding_window_pattern", 4)),
                               tensors);
   check(!period.error && period.images.size() == glimmer.images.size(),

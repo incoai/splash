@@ -618,15 +618,17 @@ def glimmer_fixture(root, source, shift=0, case=None):
     """Writes a tiny Muse Glimmer tower (depth 2, width 8 over two heads of
     4, 2x2 patches of two frames, an FFN of 10, an adapter of 8 and a
     language width of 8) of source "mlx", "original" (the checkpoint's own
-    model.vision_tower.* names) or "gguf" (llama.cpp's muse-glimmer mmproj),
+    model.vision_tower.* names) or "gguf" (a muse-glimmer GGUF mmproj),
     whose tensors cycle through BF16, F16 and F32, and the vision/model.bin
     it must prepare: q, k and v stacked, a GGUF's q and k rows put back in
     halves and its summed patch embedding as the first frame's, the
     adapter's columns from channel-major to [patch][channel], zero biases
     for the matrices that have none, with case "quantized" an MLX affine
     4-bit adapter and projection, which preparation refuses, and with case
-    "q8" a GGUF's Q8_0 adapter (unsloth's Q8_0 mmproj's), dequantized and
-    rounded."""
+    "q8" a GGUF's Q8_0 adapter (a Q8_0 mmproj's), dequantized and
+    rounded, and with case "frames" a GGUF like 1.5's mmprojs, whose
+    two patch frames are apart (v.patch_embd.weight and .weight.1), each
+    its own frame's."""
     tensors, sections = {}, []
     gguf = source == "gguf"
     prefix = "model." if source == "original" else ""
@@ -690,8 +692,8 @@ def glimmer_fixture(root, source, shift=0, case=None):
         plain(mlx + ".bias", gguf_name + ".bias", 8)
 
     def interleaved(values, columns):
-        """Rows (head, 2 j + p) of llama.cpp's order from rows (head,
-        p * 2 + j) in halves, heads of 4."""
+        """Rows (head, 2 j + p) of a GGUF's interleaved order from rows
+        (head, p * 2 + j) in halves, heads of 4."""
         rows = [
             values[r * columns : (r + 1) * columns]
             for r in range(len(values) // columns)
@@ -704,12 +706,25 @@ def glimmer_fixture(root, source, shift=0, case=None):
         return out
 
     # The patch embedding, [frame, channel, patch-row, patch-col] padded to
-    # 128 columns; a GGUF's is one frame's 12 columns.
-    patch = values_of(8 * (12 if gguf else 24))
+    # 128 columns; a GGUF's is one frame's 12 columns, or with case "frames"
+    # two tensors of a frame's each.
+    split = gguf and case == "frames"
+    patch = values_of(8 * (12 if gguf and not split else 24))
     if case == "inexact" and gguf:
         patch[5] = 1 + 2.0**-20
     patch_dtype = "F32" if case == "inexact" else None
-    if gguf:
+    if split:
+        for frame, name in enumerate(("v.patch_embd.weight", "v.patch_embd.weight.1")):
+            tensor(
+                "",
+                name,
+                [8, 3, 2, 2],
+                [x for r in range(8) for x in patch[r * 24 + frame * 12 :][:12]],
+            )
+        image = bfloat16(
+            [x for r in range(8) for x in patch[r * 24 : (r + 1) * 24] + [0.0] * 104]
+        )
+    elif gguf:
         tensor("", "v.patch_embd.weight", [8, 3, 2, 2], patch, patch_dtype)
         rows = [patch[r * 12 : (r + 1) * 12] + [0.0] * 116 for r in range(8)]
         image = b"".join(b"".join(bfloat16_round(x) for x in row) for row in rows)
@@ -841,7 +856,7 @@ def glimmer_fixture(root, source, shift=0, case=None):
         metadata["clip.vision.attention.layer_norm_epsilon"] = 1e-6
     if case == "projector":
         metadata["clip.projector_type"] = "qwen3vl_merger"
-    if case == "projector-1.5":
+    if case in ("projector-1.5", "frames"):
         # 1.5's mmproj states the type versioned with the model, under
         # clip.vision's key (the installer's GLIMMER_PROJECTOR_TYPES reads
         # either key's).
@@ -866,8 +881,8 @@ def glimmer_fixture(root, source, shift=0, case=None):
 
 def check_glimmer(binary, root):
     """Muse Glimmer's tower from MLX's names, the original checkpoint's and a
-    GGUF, in each dtype, and from a Q8_0 GGUF adapter and a 1.5 mmproj's
-    versioned projector type; then what each refusal names, a quantized MLX
+    GGUF, in each dtype, and from a Q8_0 GGUF adapter, a 1.5 mmproj's
+    versioned projector type and its patch frames apart; then what each refusal names, a quantized MLX
     adapter's among them."""
     for source in ("mlx", "original", "gguf"):
         loader = "glimmer-gguf" if source == "gguf" else "glimmer-safetensors"
@@ -875,6 +890,7 @@ def check_glimmer(binary, root):
         cases = [(None, shift) for shift in range(3)]
         cases += (
             [("inexact", 0), ("q8", 0), ("projector-1.5", 0)]
+            + [("frames", shift) for shift in range(3)]
             if source == "gguf"
             else []
         )

@@ -1,7 +1,7 @@
 """Muse Glimmer's GGUFs (general.architecture muse-glimmer): the
 configuration and tokenizer the installer derives from a header like
-unsloth/Muse-Glimmer-30B-GGUF's Muse-Glimmer-30B-UD-Q4_K_XL.gguf, with its
-vision tower's from llama.cpp's muse-glimmer projector, and its
+the release GGUF's Muse-Glimmer-30B-UD-Q4_K_XL.gguf, with its
+vision tower's from a muse-glimmer projector, and its
 installation of one. Its scalar metadata, its tensor table, the
 configuration derived from it and the vision configuration of its MLX
 releases are fixtures (dev/tests/fixtures/model-configs/muse glimmer), and
@@ -92,7 +92,7 @@ def header_values():
 
 
 def period_layers(period):
-    """The layer types a sliding_window_pattern period states, as llama.cpp
+    """The layer types a sliding_window_pattern period states, as a loader
     reads it: layer il slides where il % period < period - 1."""
     return [
         "sliding_attention" if layer % period < period - 1 else "full_attention"
@@ -124,7 +124,7 @@ class GlimmerGgufTests(unittest.TestCase):
         return gguf.Metadata(path, tensors=True)
 
     def test_the_projector_s_config_is_the_mlx_release_s(self):
-        # llama.cpp's muse-glimmer projector describes the tower Muse
+        # A muse-glimmer projector describes the tower Muse
         # Glimmer's MLX releases state, and the processor Splash prepares
         # images for (14-pixel patches merged 2x2).
         config = gguf.model_config(self.metadata(), self.projector())
@@ -192,7 +192,7 @@ class GlimmerGgufTests(unittest.TestCase):
         self.assertEqual(text["eos_token_id"], [200001, 200008])
 
     def test_the_sliding_pattern_is_a_flag_a_layer_or_a_period(self):
-        # unsloth's GGUFs state the period 4; others a flag a layer.
+        # Some GGUFs state the period 4; others a flag a layer.
         flags = [layer % 3 != 2 for layer in range(LAYERS)]
         for value, expected in (
             (4, period_layers(4)),
@@ -279,7 +279,7 @@ class GlimmerGgufTests(unittest.TestCase):
 
     def glimmer_gguf(self, path, values=None):
         """A GGUF target of the header (values) and tensor table at path,
-        and its vision projector beside it, as unsloth names its BF16 one."""
+        and its vision projector beside it, as the release names its BF16 one."""
         path.parent.mkdir(parents=True, exist_ok=True)
         write_target(
             path, header_values() if values is None else values, tensor_table(FAMILY)
@@ -363,7 +363,7 @@ class GlimmerGgufTests(unittest.TestCase):
         self.assertEqual(
             assembly.verify(prepare(mmproj=mmproj))["vision_format"], "gguf"
         )
-        # Unsloth's Q8_0 projector, whose matrices are Q8_0, loads too.
+        # A Q8_0 projector, whose matrices are Q8_0, loads too.
         q8 = write_target(
             root / "model" / "mmproj-Q8_0.gguf",
             glimmer_vision_fixture(),
@@ -373,7 +373,7 @@ class GlimmerGgufTests(unittest.TestCase):
             ],
         )
         self.assertEqual(assembly.verify(prepare(mmproj=q8))["vision_format"], "gguf")
-        # And unsloth's K-quant projector, whose matrices are Q4_K and Q6_K.
+        # And a K-quant projector, whose matrices are Q4_K and Q6_K.
         kquant = write_target(
             root / "model" / "mmproj-kquant.gguf",
             glimmer_vision_fixture(),

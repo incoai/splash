@@ -557,7 +557,7 @@ inline std::vector<Tensor> withFusedLayers(std::vector<Tensor> tensors, const mo
 // layers their keys and the rotated dimensions, in a flint GGUF its
 // window, dense layers, shared slices and routing and its two layer
 // patterns, and in a muse-glimmer GGUF its window, its sliding layers as a
-// flag a layer (unsloth's GGUFs state their period, 4, instead) and the
+// flag a layer (some GGUFs state their period, 4, instead) and the
 // scale and softcap of its logits. The RMS epsilon is the one a family
 // states (statedNormEpsilon), else the kernels' 1e-6.
 inline std::vector<test_gguf::Key> metadata(const model::QwenTargetDimensions &g) {
@@ -596,7 +596,7 @@ inline std::vector<test_gguf::Key> metadata(const model::QwenTargetDimensions &g
   if (hybrid) key("rope.dimension_count", 2 * g.rotaryPairs);
   keys.push_back(test_gguf::float32Key(arch + ".rope.freq_base", g.rotaryTheta));
   keys.push_back(test_gguf::float32Key(arch + ".attention.layer_norm_rms_epsilon",
-                                       g.statedNormEpsilon ? g.statedNormEpsilon : 1e-6F));
+                                       g.statedNormEpsilon));
   if (hybrid) {
     key("full_attention_interval", g.fullAttentionPeriod);
     key("ssm.conv_kernel", model::kGdnConvolutionTaps);

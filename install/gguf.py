@@ -295,7 +295,7 @@ def tokenizer_files(metadata):
             raise ModelError("invalid GGUF BPE merge")
         pairs.append(tuple(parts))
     # A family whose chat template writes the BOS itself (Muse Glimmer's
-    # begins with bos_token) has its header's add_bos_token for llama.cpp's
+    # begins with bos_token) has its header's add_bos_token for other runtimes'
     # raw prompts; the server tokenizes the rendered template as it is.
     template_bos = ARCHITECTURES[text_architecture(metadata)].template_bos
     for key in ("tokenizer.ggml.add_bos_token", "tokenizer.ggml.add_eos_token"):
@@ -455,9 +455,8 @@ def dense_layers(metadata, arch):
 
 def layer_pattern(metadata, arch, name, period=False):
     """A boolean per loaded layer, the header's array `name`; or, where
-    `period` allows it, a positive integer n in its place, which llama.cpp's
-    load_swa_pattern reads as layer il sliding when il % n < n - 1 (unsloth's
-    Muse Glimmer GGUFs state 4)."""
+    `period` allows it, a positive integer n in its place, which states
+    layer il sliding when il % n < n - 1 (some Muse Glimmer GGUFs state 4)."""
     key = f"{arch}.{name}"
     values = metadata.values.get(key)
     if period and type(values) is int and values > 0:
@@ -697,7 +696,7 @@ def muse_glimmer_stop_tokens(metadata):
     """The tokens that end a Muse Glimmer turn: the header's
     tokenizer.ggml.eog_token_ids where it states them, else its EOS
     (<|end_of_text|>) and its end of turn (eot_token_id, <|eot|>), as its
-    generation_config.json lists them."""
+    generation config lists them."""
     key = "tokenizer.ggml.eog_token_ids"
     if key in metadata.values:
         stops = metadata.values[key]
@@ -753,8 +752,8 @@ def projector_type(vision):
 
 
 # The clip projector types of a Muse Glimmer tower's projectors: 1.0's state
-# muse-glimmer, and 1.5's (meta-models/Muse-Glimmer-1.5-30B's mmprojs)
-# muse-glimmer-1.5. Its tower is the same in both.
+# muse-glimmer, and 1.5's mmprojs muse-glimmer-1.5. Its tower is the same in
+# both.
 GLIMMER_PROJECTOR_TYPES = ("muse-glimmer", "muse-glimmer-1.5")
 
 
@@ -797,7 +796,7 @@ def inkling_vision_config(vision):
 
 def glimmer_merge(vision):
     """A muse-glimmer projector's spatial merge, 2 where it states none, as
-    llama.cpp reads it."""
+    a loader reads it."""
     merge = vision.values.get("clip.vision.spatial_merge_size", 2)
     if type(merge) is not int or merge <= 0:
         raise ModelError("invalid GGUF metadata: clip.vision.spatial_merge_size")
@@ -805,7 +804,7 @@ def glimmer_merge(vision):
 
 
 def glimmer_vision_config(vision):
-    """Muse Glimmer's vision_config (muse_glimmer_vision) from llama.cpp's
+    """Muse Glimmer's vision_config (muse_glimmer_vision) from a
     muse-glimmer projector: its sizes, LayerNorm epsilon and spatial merge
     from the header and its position table's side from v.position_embd's
     extents. The header states no RoPE theta and no attention pattern, which
@@ -980,7 +979,7 @@ class Architecture:
     # Flint's is; otherwise under text_config, as Qwen's and Inkling 2's are.
     flat: bool = False
     # Whether its chat template writes the BOS itself, so that the header's
-    # add_bos_token, which llama.cpp's raw prompts read, is not refused.
+    # add_bos_token, which other runtimes' raw prompts read, is not refused.
     template_bos: bool = False
 
 

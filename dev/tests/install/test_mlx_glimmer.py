@@ -1,5 +1,5 @@
-"""Muse Glimmer's MLX checkpoints (mlx-vlm's muse_glimmer): the config.json of
-the release mlx-community/Muse-Glimmer-30B-4bit is a fixture
+"""Muse Glimmer's MLX checkpoints: the config.json of its 4-bit MLX release
+is a fixture
 (dev/tests/fixtures/model-configs/muse glimmer/mlx-config.json), which the
 engine checks as at every start. An installation of one links the shards that
 hold its text model's tensors as its target and those of its vision tower,

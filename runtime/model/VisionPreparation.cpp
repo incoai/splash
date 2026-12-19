@@ -222,7 +222,10 @@ void addSectionTasks(uint8_t *image, const Section &s, uint32_t pixels,
                                      " is not exactly representable in BF16");
         };
         if (!s.patch && !s.inputs[part].interleavedHead && !s.mergeChannels) {
-          convertRows(s.inputs[part], output, s.storedColumns);
+          // An unstacked section of several inputs (a Muse Glimmer mmproj's
+          // patch frames) holds each input's columns after the last's.
+          for (uint32_t frame = 0; frame < frames; ++frame)
+            convertRows(s.inputs[part + frame], output + uint64_t(frame) * columns, s.storedColumns);
         } else if (!s.patch) {
           const Input &in = s.inputs[part];
           if (staging.values.size() < uint64_t(count) * columns) staging.values.resize(uint64_t(count) * columns);

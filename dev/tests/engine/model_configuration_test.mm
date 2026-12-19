@@ -1433,9 +1433,9 @@ void testConfigurationCheck(const std::filesystem::path &fixtures) {
   rejects([&] { static_cast<void>(check("gguf", "none", kMoeGgufConfig, unloadable, std::nullopt)); },
           "GGUF tensors this build cannot load: ffn_gate_exps.weight (Q8_1) in 40 layers, token_embd.weight (F32)",
           "a GGUF of experts and a token table of types the planner does not load was accepted");
-  // Muse Glimmer: the config the installer derives from unsloth's
+  // Muse Glimmer: the config the installer derives from a
   // UD-Q4_K_XL with that GGUF's header, whose 731 tensors the planner plans
-  // as at every start, alone and with z-lab's draft. Its header
+  // as at every start, alone and with 1.0's released draft. Its header
   // states the sliding layers' period (4); a flag a layer, as other
   // converters write them, is the same 39 of 52 layers. The header's window,
   // pattern, epsilon, logit scale and softcap are the planner's, and a gate
@@ -1485,7 +1485,7 @@ void testConfigurationCheck(const std::filesystem::path &fixtures) {
     if (tensor.name == "blk.7.attn_gate.weight") tensor.type = gguf_fixtures::kQ5_K;
     return true;
   });
-  // A gate of another type than its queries, as unsloth's dynamic quants
+  // A gate of another type than its queries, as some GGUF quantizations
   // store some layers', loads as stored, a segment of its own.
   require(check("gguf", "none", glimmerConfig, otherGate, glimmerDraft) == "Muse Glimmer",
           "a Muse Glimmer gate of another type than its queries was refused");
@@ -1886,8 +1886,8 @@ void testNextLayerMix(const std::filesystem::path &fixtures) {
 // among them, and those a release's config states beside them (q scale,
 // post-norm epsilon, RoPE base, activation, untied head). Its DFlash2 draft
 // states the family's epsilon, and states the target's logit scale and
-// softcap — as z-lab's released draft does — or states neither, as Meta's
-// assistant of 1.5 does, DFlashDraft running its target's finish on its
+// softcap — as 1.0's released draft does — or states neither, as 1.5's
+// assistant does, DFlashDraft running its target's finish on its
 // proposals either way; a draft stating another scale or softcap is
 // refused, as is one of a scale beside a target whose logits take none.
 void testMuseGlimmer(const std::filesystem::path &fixtures) {
@@ -1909,8 +1909,8 @@ void testMuseGlimmer(const std::filesystem::path &fixtures) {
               kv.windowedLayers == model::kMuseGlimmerSlidingLayers && std::popcount(kv.windowedLayers) == 39 &&
               !kv.windowed(3) && !descriptor.stateLayout.target.layers,
           "Muse Glimmer's KV and state layouts are not its layers'");
-  // Its MLX release (mlx-community/Muse-Glimmer-30B-4bit's config.json)
-  // makes the descriptor the GGUF's does, from safetensors.
+  // Its 4-bit MLX release's config.json makes the descriptor the GGUF's does,
+  // from safetensors.
   const SourceModel mlx{std::string(mlxModel(fixtures, "muse glimmer").record),
                         text(fixtures / "muse glimmer" / "mlx-config.json"), glimmer.draft};
   const model::ModelDescriptor mlxDescriptor = inspect(mlx);
@@ -2005,7 +2005,7 @@ void testMuseGlimmer(const std::filesystem::path &fixtures) {
        })
     refuses(refused.model.with(refused.file, refused.from, refused.to), refused.error,
             "a Muse Glimmer source was accepted with " + std::string(refused.to));
-  // A draft stating no finish of its own, as Meta's assistant of 1.5 does,
+  // A draft stating no finish of its own, as 1.5's assistant does,
   // takes its target's: its descriptor is the stated one's.
   const model::ModelDescriptor unstated = inspect(glimmer
               .with(&SourceModel::draft, R"("final_logit_softcapping": 20.0,)", "")
@@ -2020,7 +2020,7 @@ void testMuseGlimmer(const std::filesystem::path &fixtures) {
 
 // Muse Glimmer 1.5's config, the one the installer derives from its GGUF's
 // header at the runtime's native window, makes the 1.5 family's layout
-// value; Meta's assistant, stating no finish of its own, reads as its
+// value; its official assistant, stating no finish of its own, reads as its
 // target's, and one stating another's is still refused.
 void testMuseGlimmer15(const std::filesystem::path &fixtures) {
   const SourceModel glimmer =

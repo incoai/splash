@@ -54,7 +54,7 @@ uint32_t tileParts(uint32_t queryHeads, kv::Layout layout) {
 // F32 and bf16, or F32 alone for the geometries of families whose norms load
 // as F32 from GGUFs and MLX images alike (Qwen3.8-Flash-Next's, Flint's:
 // model/SafetensorsImage.hpp float32Norms), at the epsilon they compile in,
-// normEpsilon (0: SPLASH_RMS_EPSILON; Muse Glimmer's 1e-5). Its kernels are
+// normEpsilon (SPLASH_RMS_EPSILON; Muse Glimmer's 1e-5). Its kernels are
 // compiled for the page formats `formats` holds: INT8 and BF16 for every
 // geometry, and NVFP4 for Qwen4-35B-A3B's alone, the family trained with it.
 struct CompiledAttention final {
@@ -71,7 +71,7 @@ struct CompiledAttention final {
   std::string_view suffix;
   std::string_view commitSuffix;
   kv::Formats formats = kv::kElementFormats;
-  float normEpsilon = 0.0F;
+  float normEpsilon = float(SPLASH_RMS_EPSILON);
 };
 constexpr std::array kCompiledAttention{
     CompiledAttention{24, 4, 256, kv::Reads::EveryPage, true, false, false, 32, false, 0, "", ""},

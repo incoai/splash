@@ -93,7 +93,7 @@ Planned planned(const ops::VisionLayout &l) {
   return result;
 }
 
-// GGML's quantized types an mmproj's matrices may be (unsloth's Q8_0 and
+// GGML's quantized types an mmproj's matrices may be (its Q8_0 and
 // K-quant projectors').
 bool ggmlQuantized(const std::string &dtype) { return dtype == "Q8_0" || dtype == "Q4_K" || dtype == "Q6_K"; }
 
@@ -154,7 +154,7 @@ void requireMuseGlimmerMmproj(const GgufFile &gguf, const ops::VisionLayout &lay
            {"clip.vision.block_count", layout.depth},
            {"clip.vision.attention.head_count", layout.heads}})
     if (metadata.unsignedValue(key) != expected) throw WeightStoreError(std::string("vision metadata mismatch: ") + key);
-  // llama.cpp merges 2x2 when the key is absent.
+  // A projector that states no merge merges 2x2.
   if (const auto merge = metadata.unsignedValue("clip.vision.spatial_merge_size"); merge && *merge != layout.spatialMerge)
     throw WeightStoreError("vision metadata mismatch: clip.vision.spatial_merge_size");
   const auto epsilon = metadata.floatValue("clip.vision.attention.layer_norm_epsilon");
@@ -170,24 +170,29 @@ void requireMuseGlimmerMmproj(const GgufFile &gguf, const ops::VisionLayout &lay
 
 } // namespace
 
-// llama.cpp's converter sums the patch embedding's two frames into one
+// A GGUF converter sums the patch embedding's two frames into one
 // [channel, patch-row, patch-col] weight, which the image holds as the first
 // frame's (the second's columns stay zero: patchify repeats the frame), and
-// writes the q and k rows of each head interleaved.
+// writes the q and k rows of each head interleaved. 1.5's mmprojs
+// keep the frames apart instead, as a Qwen mmproj does (v.patch_embd.weight
+// and .weight.1), which the image holds each as its own frame's.
 void bindMuseGlimmerMmproj(const GgufFile &gguf, const ops::VisionLayout &layout, Plan &plan) {
   requireMuseGlimmerMmproj(gguf, layout);
-  const vision::Planned names = vision::planned(layout);
+  vision::Planned names = vision::planned(layout);
   const uint64_t p = layout.patchSize;
+  const bool frames = gguf.find("v.patch_embd.weight.1") != nullptr;
+  if (frames) names.parts.front().gguf.push_back("v.patch_embd.weight.1");
   std::set<std::string, std::less<>> used;
   for (size_t index = 0; index < plan.sections.size(); ++index) {
     Section &s = plan.sections[index];
     const vision::Parts &parts = names.parts[index];
     const bool patch = index == 0;
-    if (patch) {
+    if (patch && !frames) {
       s.columns = layout.patchDimension / 2;
       s.rounds = true;
     }
-    const uint32_t partRows = parts.gguf.empty() ? s.rows : s.rows / uint32_t(parts.gguf.size());
+    const uint32_t partRows =
+        parts.gguf.empty() || patch ? s.rows : s.rows / uint32_t(parts.gguf.size());
     for (size_t part = 0; part < parts.gguf.size(); ++part) {
       const std::string &name = parts.gguf[part];
       const GgufTensor &t = gguf.require(name);

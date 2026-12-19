@@ -1,10 +1,9 @@
 #pragma once
 
-// Muse Glimmer 30B (meta-models/Muse-Glimmer-30B; GGUF architecture
-// muse-glimmer, text model type muse_glimmer_text): a dense decoder whose
-// layers all attend, as a layout of the Qwen hybrid's with no GDN layers
-// (QwenHybridLayout). What it changes are values of the blocks the Qwen
-// targets share:
+// Muse Glimmer 30B (GGUF architecture muse-glimmer, text model type
+// muse_glimmer_text): a dense decoder whose layers all attend, as a layout of
+// the Qwen hybrid's with no GDN layers (QwenHybridLayout). What it changes are
+// values of the blocks the Qwen targets share:
 //  - Attention of 32 query heads over 2 KV heads of 128 with a sigmoid output
 //    gate, as Qwen3.5's, but of a projection of its own (gate_proj, which a
 //    GGUF stores as attn_gate), whose rows pack after every head's queries
@@ -26,8 +25,8 @@
 //    0.19611613513818404 and caps them by 20 tanh(x / 20), as its DFlash2
 //    draft's logits take it before their selector.
 //  - A dense SwiGLU of 19968 on every layer.
-// A GGUF folds the centered norms' 1 + w into their weights, as llama.cpp's
-// converter writes them; an MLX checkpoint (mlx-vlm's muse_glimmer) stores
+// A GGUF folds the centered norms' 1 + w into their weights, as its
+// converter writes them; an MLX checkpoint stores
 // their w, whose 1 + w its images hold as F32 norms, and its output gates in
 // a gate_proj, which its images hold after its queries as a GGUF's
 // attn_gate. Its target is the Qwen3.5 architecture's
@@ -71,8 +70,7 @@ struct MuseGlimmerLayout final : QwenHybridLayout {
 
   // Its context is the native one: its full layers have no RoPE to stretch.
   // Its families differ only in the window their configs state: 1.0's
-  // 131'072, and 1.5's (meta-models/Muse-Glimmer-1.5-30B) the runtime's,
-  // which no YaRN stretches either.
+  // 131'072, and 1.5's the runtime's, which no YaRN stretches either.
   constexpr MuseGlimmerLayout(uint32_t nativeContextTokens, std::string_view familyName)
       : QwenHybridLayout{{.nativeContextTokens = nativeContextTokens,
                           .layers = kMuseGlimmerLayers,
@@ -115,8 +113,8 @@ struct MuseGlimmerLayout final : QwenHybridLayout {
 
 // Muse Glimmer 1.5: the same model at the runtime's native window, its
 // config's max_position_embeddings stating 1'048'576. Its DFlash2 draft is
-// qwen3's (meta-models/Muse-Glimmer-1.5-30B-assistant), which states no
-// finish of its own and takes its target's (readDraftLayout).
+// qwen3's, which states no finish of its own and takes its target's
+// (readDraftLayout).
 inline constexpr MuseGlimmerLayout kMuseGlimmer15Layout{1'048'576, "Muse Glimmer 1.5"};
 
 // A layer: the norm before its attention, the attention, the attention

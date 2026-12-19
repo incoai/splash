@@ -942,7 +942,7 @@ void checkDenseTarget(MetalBackend &backend, const std::filesystem::path &direct
 
 // A muse-glimmer target read through the production loader, its attn_gate of
 // attn_q's type in layers 0 and 3 and of others in layers 1 and 2 (Q4_K and
-// Q6_K beside Q8_0, as unsloth's dynamic quants store some layers'): each
+// Q6_K beside Q8_0, as some GGUF quantizations store some layers'): each
 // attention input projection the queries and their gates in one Q8_0
 // segment, or the queries' and a gate segment of its own type after them,
 // then the keys' and the values', in the layout's packed width.

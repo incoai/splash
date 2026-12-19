@@ -38,7 +38,7 @@ namespace splash::model::gguf {
 // Or, `reversed`, the rows last first (Inkling 2's static convolution taps,
 // which its release stores in the order llama.cpp's converter flips).
 // Of single rows (headRows 1), keyHeads 2 and valueHeadsPerKey n, it is
-// llama.cpp's interleaved RoPE order of a head of 2 n rows back in
+// a GGUF's interleaved RoPE order of a head of 2 n rows back in
 // rotate-half order (Builder::rotaryHeads).
 struct RowOrder {
   uint64_t from = UINT64_MAX; // UINT64_MAX: rows as stored
@@ -501,7 +501,7 @@ public:
   void expectFloat(std::string_view key, double value);
   void expectArray(std::string_view key, const std::function<bool(std::span<const double>)> &matches);
   // An array `matches` takes, or an unsigned scalar in its place that
-  // `scalar` takes (Muse Glimmer's sliding pattern, a period in unsloth's
+  // `scalar` takes (Muse Glimmer's sliding pattern, a period in some
   // GGUFs).
   void expectArray(std::string_view key, const std::function<bool(std::span<const double>)> &matches,
                    const std::function<bool(uint64_t)> &scalar);

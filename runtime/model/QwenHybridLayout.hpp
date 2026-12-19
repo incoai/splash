@@ -212,12 +212,12 @@ struct QwenTargetDimensions {
   // outputs before they add to the residual (a layer's postMixerNorm and
   // postFfnNorm, QwenTarget.cpp SandwichLayer). Its other norms, and its
   // draft's, run at statedNormEpsilon, which its configs, GGUF headers and
-  // drafts state (zero: SPLASH_RMS_EPSILON itself), which the norm kernels
+  // drafts state (SPLASH_RMS_EPSILON unless the family states another), which the norm kernels
   // take at runtime (ops::NormWeights::epsilon).
   bool embeddingNorm = false;
   float embeddingNormEpsilon = 0.0F;
   float postNormEpsilon = 0.0F;
-  float statedNormEpsilon = 0.0F;
+  float statedNormEpsilon = float(SPLASH_RMS_EPSILON);
   // The axes of a position its RoPE rotates by: M-RoPE's (t, h, w), over
   // which an image's rows spread by its rows and columns, or one, Muse
   // Glimmer's, whose image rows take sequential positions as text does.

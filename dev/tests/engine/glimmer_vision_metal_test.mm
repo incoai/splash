@@ -1,7 +1,7 @@
 // Muse Glimmer's vision tower (ops::GlimmerVision of kMuseGlimmerVisionLayout)
-// against an fp32 CPU reference of mlx-vlm's muse_glimmer vision path
-// (dev/tools/glimmer_vision_reference.py, which is checked against mlx-vlm
-// itself), on random weights of a four-block tower: three window blocks and
+// against an fp32 CPU reference of the MLX vision path
+// (dev/tools/glimmer_vision_reference.py, which is checked against that
+// path itself), on random weights of a four-block tower: three window blocks and
 // a full one. The reference works in raster order and finds each patch's
 // window by its grid coordinates, independently of the kernels' window-major
 // order. A 34x36 grid has four windows (32x32, 32x4, 2x32 and 2x4) and a
@@ -301,7 +301,7 @@ std::vector<float> reference(const HostTower &tower, ImageGrid grid, const std::
     for (uint64_t i = 0; i < x.size(); ++i) x[i] += down[i];
   }
   layerNorm(x, hidden, tower.post);
-  // mlx-vlm's pixel shuffle: feature d * 4 + s, s = 2 * row + col in the
+  // The reference pixel shuffle: feature d * 4 + s, s = 2 * row + col in the
   // block. The tower's adapter weight holds column s * hidden + d instead.
   const uint32_t merged = grid.mergedTokens(), mergedWidth = W / 2, wide = l.mergedHiddenSize;
   std::vector<float> shuffled(uint64_t{merged} * wide), up(uint64_t{l.projectorHiddenSize} * wide);

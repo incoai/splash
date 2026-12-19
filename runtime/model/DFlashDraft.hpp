@@ -98,10 +98,10 @@ struct DFlashDraftLayout final {
   // row.
   std::array<uint32_t, ExecutionLimits::maximumDraftTargetLayers> targetLayers{};
   uint32_t targetLayerCount = 0;
-  // The epsilon of its RMS norms where its target's family states another
-  // than the compiled one (QwenTargetDimensions::statedNormEpsilon, which its
-  // config states too): zero, or Muse Glimmer's 1e-5 (ops::NormWeights::epsilon).
-  float normEpsilon = 0.0F;
+  // The epsilon of its RMS norms, its target family's
+  // (QwenTargetDimensions::statedNormEpsilon, which its config states too):
+  // SPLASH_RMS_EPSILON, or Muse Glimmer's 1e-5 (ops::NormWeights::epsilon).
+  float normEpsilon = float(SPLASH_RMS_EPSILON);
 
   [[nodiscard]] constexpr DraftStateLayout stateLayout() const noexcept {
     return {layers, kvHeads, attentionHeadDimension, hiddenSize};

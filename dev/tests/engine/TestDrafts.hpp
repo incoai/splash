@@ -76,9 +76,8 @@ namespace splash::test {
   return draft;
 }
 
-// Muse Glimmer 1.5's official assistant (Meta's
-// meta-models/Muse-Glimmer-1.5-30B-assistant), the same sizes as 1.0's
-// released draft and of no finish of its own: it takes its target's.
+// Muse Glimmer 1.5's official assistant, the same sizes as 1.0's released
+// draft and of no finish of its own: it takes its target's.
 [[nodiscard]] inline model::DFlashDraftLayout museGlimmer15Draft() {
   constexpr model::MuseGlimmerLayout target = model::kMuseGlimmer15Layout;
   constexpr std::array<uint32_t, 5> targetLayers{1, 13, 25, 37, 49};

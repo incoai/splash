@@ -57,10 +57,10 @@ FLINT_SAMPLING = SamplingDefaults(temperature=1.0, top_p=0.95, top_k=20)
 # What Inkling 2's GGUF release states (general.sampling.temp, top_p, top_k):
 # temperature 1.0 over every token.
 INKLING2_SAMPLING = SamplingDefaults(temperature=1.0, top_p=1.0, top_k=0)
-# What Muse Glimmer's release states (generation_config.json do_sample
+# What Muse Glimmer's release states (its generation config's do_sample
 # false): greedy decoding.
 GLIMMER_SAMPLING = SamplingDefaults(temperature=0.0, top_p=1.0, top_k=0)
-# What Muse Glimmer 1.5's release states (generation_config.json, and its
+# What Muse Glimmer 1.5's release states (its generation config, and its
 # GGUFs' general.sampling): temperature 1.0, top_p 0.95, top_k 64.
 GLIMMER_15_SAMPLING = SamplingDefaults(temperature=1.0, top_p=0.95, top_k=64)
 
@@ -214,8 +214,8 @@ FAMILIES = (
         text_fallback=True,
     ),
     # Its tower is its MLX checkpoints' own, in MLX's names and the
-    # original's, and a muse-glimmer projector beside its GGUFs: Unsloth
-    # publishes one of Q8_0 matrices and one of Q4_K and Q6_K matrices.
+    # original's, and a muse-glimmer projector beside its GGUFs, among
+    # them one of Q8_0 matrices and one of Q4_K and Q6_K matrices.
     ModelFamily(
         "Muse Glimmer",
         "z-lab/Muse-Glimmer-30B-DFlash2",
@@ -224,11 +224,10 @@ FAMILIES = (
         image_format=GLIMMER_IMAGES,
         projectors=("BF16", "F32", "F16", "Q8_0", "K-quant"),
     ),
-    # Muse Glimmer 1.5 (meta-models/Muse-Glimmer-1.5-30B): the same model at
-    # the runtime's native window, its config stating 1'048'576; Meta's
-    # official DFlash2 draft, qwen3's, which states no finish of its own and
-    # takes its target's; and its sampled decoding, where 1.0's release
-    # stated greedy. Its tower is 1.0's.
+    # Muse Glimmer 1.5: the same model at the runtime's native window, its
+    # config stating 1'048'576; its official DFlash2 draft, qwen3's, which
+    # states no finish of its own and takes its target's; and its sampled
+    # decoding, where 1.0's release stated greedy. Its tower is 1.0's.
     ModelFamily(
         "Muse Glimmer 1.5",
         "meta-models/Muse-Glimmer-1.5-30B-assistant",

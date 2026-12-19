@@ -49,7 +49,7 @@ inline std::vector<double> rmsNorm(const uint16_t *row, const ops::NormWeights &
     const double value = bf16ToFloat(row[index]);
     squares += value * value;
   }
-  const double epsilon = norm.epsilon ? double(norm.epsilon) : SPLASH_RMS_EPSILON;
+  const double epsilon = norm.epsilon;
   const double inverse = 1 / std::sqrt(squares / size + epsilon);
   std::vector<double> normalized(size);
   for (uint32_t index = 0; index < size; ++index)

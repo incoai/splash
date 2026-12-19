@@ -108,7 +108,7 @@ kernel void glimmer_vision_patchify(
 
 // The two taps along one side of the grid and their weights: the table's
 // cells around the half-pixel center of cell `index` of `size`, a tap
-// outside the table weighing nothing (mlx-vlm's PatchEmbedder).
+// outside the table weighing nothing, as in the reference patch embedding.
 inline void glimmer_bilinear_taps(uint index, uint size, thread uint *tap, thread float *weight) {
     const float source = (float(index) + 0.5f) * (float(kGlimmerGridSide) / float(size)) - 0.5f;
     const float lower = floor(source);

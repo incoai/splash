@@ -11,7 +11,7 @@ namespace splash::ops {
 
 std::string normKernel(std::string_view name, const NormWeights &weights, uint32_t width, bool takesEpsilon) {
   requireBytes(weights.buffer, weights.bytes(width), "norm weight");
-  if (weights.epsilon != 0.0F && !takesEpsilon)
+  if (weights.epsilon != float(SPLASH_RMS_EPSILON) && !takesEpsilon)
     throw std::invalid_argument(std::string(name) + " runs at the default epsilon, not at " +
                                 std::to_string(weights.epsilon));
   return std::string(name) + (weights.float32 ? "_f32" : "");
@@ -39,7 +39,7 @@ RmsNormEpilogueParams RmsNormEpilogue::params(uint32_t rows, uint32_t width, uin
   requireBytes(output, uint64_t{rows} * width * sizeof(uint16_t), "RMS norm epilogue output");
   requireBytes(partials, partialsBytes(tiles, rows), "RMS norm epilogue partials");
   requireBytes(counter, kCounterBytes, "RMS norm epilogue counter");
-  if (weights.epsilon != 0.0F)
+  if (weights.epsilon != float(SPLASH_RMS_EPSILON))
     throw std::invalid_argument("an RMS norm epilogue runs at the default epsilon alone");
   return {rows, width, tiles, weights.float32 ? 1u : 0u};
 }
@@ -57,16 +57,17 @@ PreparedInput Normalization::addRms(metal::CommandGraph &graph,
     requireTableScratch(scratch, layout, width, rows);
     graph.add(normKernel(std::string("norm_rms") + tableSuffix(layout) + "_decode", weight, width, true),
               {input, weight.buffer, output, scratch.input, scratch.sums},
-              LayerNormParams{width, weight.runEpsilon()}, {rows, 1, 1});
+              LayerNormParams{width, weight.epsilon}, {rows, 1, 1});
     return {std::move(output), layout};
   }
   // The staged norm runs at SPLASH_RMS_EPSILON alone.
-  if (rows <= SPLASH_STAGED_NORM_ROWS && width <= SPLASH_STAGED_NORM_WIDTH && width % 4 == 0 && !weight.epsilon)
+  if (rows <= SPLASH_STAGED_NORM_ROWS && width <= SPLASH_STAGED_NORM_WIDTH && width % 4 == 0 &&
+      weight.epsilon == float(SPLASH_RMS_EPSILON))
     graph.add(normKernel("norm_rms_staged", weight, width), {std::move(input), weight.buffer, output},
               width, {rows, 1, 1}, {SPLASH_STAGED_NORM_THREADS, 1, 1});
   else
     graph.add(normKernel("norm_rms", weight, width, true), {std::move(input), weight.buffer, output},
-              LayerNormParams{width, weight.runEpsilon()}, {rows, 1, 1});
+              LayerNormParams{width, weight.epsilon}, {rows, 1, 1});
   return {};
 }
 
@@ -86,7 +87,7 @@ void Normalization::addRmsAdd(metal::CommandGraph &graph, metal::MetalBuffer inp
   requireBytes(input, bytes, "norm input");
   requireBytes(residual, bytes, "norm residual");
   requireBytes(output, bytes, "norm output");
-  if (weight.epsilon != 0.0F && weight.epsilon != epsilon)
+  if (weight.epsilon != epsilon)
     throw std::invalid_argument("norm_rms_add runs at " + std::to_string(epsilon) + ", not at its weights' " +
                                 std::to_string(weight.epsilon));
   graph.add(normKernel("norm_rms_add", weight, width, true),

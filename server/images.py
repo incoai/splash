@@ -427,15 +427,20 @@ class ImageFormat:
     of a payload within a pixel cap, and whether a checkpoint may leave its
     processor's configuration out (defaulted): Inkling2ImageProcessor's is its
     class's defaults alone, which an MLX conversion does not save, while a
-    Qwen processor's sizes are its checkpoint's."""
+    Qwen processor's sizes are its checkpoint's. A processor configuration
+    states the frames a patch spans (temporal_patch_size, None where it
+    states none) and, where its tower caps them, the merged tokens of an
+    image (max_image_tokens, which it may leave out)."""
 
     name: str
     patch: int
     prepare: Callable[[bytes, int], PreparedImage]
     defaulted: bool = False
+    temporal_patch_size: int | None = None
+    max_image_tokens: int | None = None
 
 
-QWEN_IMAGES = ImageFormat("qwen", PATCH, prepare)
+QWEN_IMAGES = ImageFormat("qwen", PATCH, prepare, temporal_patch_size=2)
 INKLING_IMAGES = ImageFormat("inkling", INKLING_PATCH, prepare_inkling, defaulted=True)
 
 

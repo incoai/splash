@@ -876,7 +876,7 @@ class GlimmerImageTests(unittest.TestCase):
                 self.assertEqual(span.pixel_bytes, grid[0] * 14 * grid[1] * 14 * 3)
 
     def test_the_processor_resizes_as_mlx_vlm_s(self):
-        # mlx-vlm's processing_muse_glimmer.smart_resize, run on these sizes
+        # The reference smart_resize, run on these sizes
         # and budgets (4096 tokens, and those of 1 MP and of the smallest
         # budget, 64), gives these sides, but for 17 x 3000 at the smallest:
         # its 28 x 2968 are 106 units, past the 64, of which the server

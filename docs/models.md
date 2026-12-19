@@ -1505,8 +1505,10 @@ An MLX release that quantizes the adapter and projection (mlx-community's
 vision roundings are Muse Glimmer's projector's: llama.cpp's `muse-glimmer`
 converter adds the two frames' patch weights into one F32 tensor, which
 loads rounded as the first frame's (the second's columns are zero, the
-frames being one). A Q8_0 projector (unsloth's
-`mmproj-Muse-Glimmer-30B-Q8_0.gguf`, the one Splash takes after BF16, F32
+frames being one); unsloth's 1.5 mmprojs keep the frames apart
+(`v.patch_embd.weight` and `.weight.1`), each loaded as its own. A Q8_0
+projector (unsloth's `mmproj-Muse-Glimmer-30B-Q8_0.gguf`, the one Splash
+takes after BF16, F32
 and F16 ones) keeps its blocks' matrices and its adapter's second as Q8_0
 planes, as an Inkling 2 projector does, 1.6 GB less than BF16; its
 adapter's first matrix, whose columns loading reorders, and its projection,

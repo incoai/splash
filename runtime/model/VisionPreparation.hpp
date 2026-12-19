@@ -52,7 +52,7 @@ inline constexpr std::string_view kCheckpointPrefixes[] = {"vision_tower.",     
 [[nodiscard]] const SourceTensor &checkpointTensor(const SafetensorsCheckpoint &checkpoint, const std::string &name);
 
 // A source tensor and the name it has in its file. A tensor whose rows are
-// in llama.cpp's interleaved RoPE order (a Muse Glimmer mmproj's q and k)
+// in a GGUF's interleaved RoPE order (a Muse Glimmer mmproj's q and k)
 // names its heads' rows, which the writer puts back in halves: row
 // (head, 2 j + p) of the source is row (head, p * interleavedHead / 2 + j)
 // of the image.
@@ -81,13 +81,13 @@ struct Section {
   // Q8_0, of whole 64-row plane tiles and unpadded columns of whole blocks.
   bool projection = false;
   bool q8Planes = false;
-  // mergeChannels permutes a row's columns from mlx-vlm's channel-major
+  // mergeChannels permutes a row's columns from the MLX model's channel-major
   // pixel shuffle, column c * 4 + s, to the image's [patch][channel], column
   // s * mergeChannels + c (Muse Glimmer's adapter).
   uint32_t mergeChannels = 0;
   // Values that are not exactly BF16 are rounded to the nearest one, and
   // GGML blocks dequantized: a Muse Glimmer mmproj's patch embedding, which
-  // llama.cpp's converter writes as the F32 sum of its frames, and its
+  // a GGUF converter writes as the F32 sum of its frames, and its
   // K-quant matrices and Q8_0 ones that take no planes (its adapter's first
   // and its projection).
   bool rounds = false;
@@ -126,8 +126,8 @@ void placeQ8Matrices(Plan &plan);
 void writeVision(std::span<uint8_t> destination, const Plan &plan);
 
 // The BF16 bits of `count` values, whole blocks, of a row of GGML's Q8_0,
-// Q4_K or Q6_K (dtype as GGUF names it): each value as llama.cpp's
-// dequantize_row_* computes it in fp32, rounded to the nearest BF16.
+// Q4_K or Q6_K (dtype as GGUF names it): each value as the format
+// dequantizes it in fp32, rounded to the nearest BF16.
 void dequantizeGgmlRow(std::string_view dtype, const uint8_t *source, uint16_t *destination, uint64_t count);
 
 } // namespace splash::model::vision

@@ -518,7 +518,7 @@ public:
   }
 
   // `heads` heads of headRows rows [heads * headRows, columns] stored in
-  // llama.cpp's interleaved RoPE order (pair i's two rows at 2 i, 2 i + 1) in
+  // a GGUF's interleaved RoPE order (pair i's two rows at 2 i, 2 i + 1) in
   // the rotate-half order the kernels rotate (row j * headRows / 2 + i of a
   // head reads its row 2 i + j: a RowOrder of single rows): Muse Glimmer's
   // attn_q and attn_k. Given a gate tensor of as many rows (its attn_gate),
@@ -906,12 +906,12 @@ struct FlintGguf final {
 
 // Muse Glimmer's GGUFs (muse-glimmer): every layer attends, those
 // sliding_window_pattern names over a sliding window with RoPE, the others
-// without; its q and k rows in llama.cpp's interleaved RoPE order
+// without; its q and k rows in a GGUF's interleaved RoPE order
 // (rotaryHeads), its output gate a tensor of its own (attn_gate, in some of
-// unsloth's dynamic quants of another type than attn_q), its q/k
+// its quantizations of another type than attn_q), its q/k
 // norms F32 vectors (3.87s and ones, the qk_scale_factor the converter
 // absorbs); a norm before the mixer (attn_norm) and the FFN (ffn_norm) and
-// after each (post_attention_norm, post_ffw_norm), as llama.cpp's converter
+// after each (post_attention_norm, post_ffw_norm), as the converter
 // writes its centered norms (1 + w); a dense SwiGLU; and the scale and
 // softcap of its logits (QwenTargetDimensions::logitScale, logitSoftcap).
 struct MuseGlimmerGguf final {
@@ -924,8 +924,8 @@ struct MuseGlimmerGguf final {
     expectFloat("logit_scale", g.logitScale);
     expectFloat("final_logit_softcapping", g.logitSoftcap);
     const auto slides = [&g](uint32_t layer) { return layer < 64 && (g.slidingLayers >> layer & 1); };
-    // A flag a layer, or (unsloth's GGUFs) a period n, which llama.cpp's
-    // load_swa_pattern reads as layer il sliding when il % n < n - 1.
+    // A flag a layer, or (some GGUFs) a period n, which states layer il
+    // sliding when il % n < n - 1.
     expectArray(
         "attention.sliding_window_pattern",
         [&](std::span<const double> values) {
@@ -1383,7 +1383,7 @@ void requireMetadata(const GgufFile &file, std::string_view architecture, const 
   // The epsilon its header states: the kernels' compiled one, or the one a
   // family states and runs as it (QwenTargetDimensions::statedNormEpsilon).
   expectFloat("attention.layer_norm_rms_epsilon",
-              geometry.statedNormEpsilon ? geometry.statedNormEpsilon : SPLASH_RMS_EPSILON);
+              geometry.statedNormEpsilon);
   if (const auto scaling = metadata.stringValue(arch + ".rope.scaling.type"); scaling && *scaling != "none")
     check.mismatch("rope.scaling.type " + *scaling + " (expected none)");
   if (geometry.gdnLayerCount()) {

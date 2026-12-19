@@ -130,15 +130,13 @@ MetalBuffer randomBfloat(MetalBackend &backend, uint64_t count, Random &random,
   return buffer;
 }
 
-// A shape's q/k norm epsilon: its stated one, or the compiled one.
-double normEpsilon(DraftAttentionShape shape) {
-  return shape.normEpsilon ? double(shape.normEpsilon) : SPLASH_RMS_EPSILON;
-}
+// A shape's q/k norm epsilon.
+double normEpsilon(DraftAttentionShape shape) { return shape.normEpsilon; }
 // Under a stated epsilon, the q/k/v rows times 1e-3: a mean square below it,
 // where a norm at the compiled 1e-6 is over twice the one at 1e-5.
 void belowStatedEpsilon(const MetalBuffer &buffer, DraftAttentionShape shape) {
   auto *values = static_cast<uint16_t *>(buffer.contents());
-  for (uint64_t index = 0; shape.normEpsilon && index < buffer.sizeBytes() / 2; ++index)
+  for (uint64_t index = 0; shape.normEpsilon != float(SPLASH_RMS_EPSILON) && index < buffer.sizeBytes() / 2; ++index)
     values[index] = floatToBf16(bf16ToFloat(values[index]) * 1e-3F);
 }
 

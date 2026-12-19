@@ -243,6 +243,31 @@ def bpe_tokenizer(special, tags, splits, template, *, nfc):
     return tokenizer
 
 
+def as_template_reads(messages, chat_format):
+    """The messages with each image_url part of the type the format's
+    template writes its image placeholder for (ChatFormat.image_part)."""
+    if chat_format.image_part == "image_url":
+        return messages
+    return [
+        (
+            message
+            | {
+                "content": [
+                    (
+                        part | {"type": chat_format.image_part}
+                        if part.get("type") == "image_url"
+                        else part
+                    )
+                    for part in message["content"]
+                ]
+            }
+            if isinstance(message.get("content"), list)
+            else message
+        )
+        for message in messages
+    ]
+
+
 def laid_out(name, chat_format, special, tags, splits, *, nfc, vision):
     """The fixture template `name` over a tokenizer laid out as its
     family's, in the family's format over that tokenizer's token ids."""
@@ -667,7 +692,7 @@ class QuotedTokenTests(unittest.TestCase):
                     # placeholder for.
                     expected, _ = chat_templates.render_chat_template(
                         family.tokenizer,
-                        family.app._template_messages(messages),
+                        as_template_reads(messages, family.app.chat_format),
                         {
                             **template_options(
                                 reasoning_effort=effort,
@@ -690,7 +715,16 @@ class QuotedTokenTests(unittest.TestCase):
                         # Each image's pad, widened to its 64 tokens between
                         # the tokens the format frames an image with.
                         pad_id = family.added[pad]
-                        opening, closing = family.app._image_frame()
+                        chat_format = family.app.chat_format
+                        token_id = family.tokenizer.convert_tokens_to_ids
+                        opening, closing = (
+                            ([], [])
+                            if chat_format.image_open is None
+                            else (
+                                [token_id(chat_format.image_open)],
+                                [token_id(chat_format.image_close)],
+                            )
+                        )
                         tokens = [
                             widened
                             for token in tokens

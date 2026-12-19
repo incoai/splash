@@ -67,7 +67,7 @@ struct Geometry final {
   std::string_view suffix;
   std::string_view commitSuffix;
 };
-constexpr Geometry kFlint{"Flint", 4, 512, true, false, 0.0F, "_kv4_g8_d128", "_kv4_d128"};
+constexpr Geometry kFlint{"Flint", 4, 512, true, false, float(SPLASH_RMS_EPSILON), "_kv4_g8_d128", "_kv4_d128"};
 constexpr Geometry kGlimmer{"Muse Glimmer", 2, 2047, false, true, 1e-5F, "_kv2_g16_d128", "_kv2_d128"};
 // The geometry the checks run, one after the other (main).
 const Geometry *gGeometry = &kFlint;
@@ -1049,7 +1049,8 @@ void checkProjection(metal::MetalBackend &backend, kv::Format format, bool rotat
   // square below it, where the compiled epsilon's norm misses by 2x.
   for (uint64_t i = 0; i < packed.sizeBytes() / 2; ++i)
     contents<uint16_t>(packed)[i] =
-        floatToBf16(float(2 * unit(seed++ << 20) * (gGeometry->normEpsilon && i / packedWidth % 2 ? 1e-3 : 1)));
+        floatToBf16(float(2 * unit(seed++ << 20) *
+                          (gGeometry->normEpsilon != float(SPLASH_RMS_EPSILON) && i / packedWidth % 2 ? 1e-3 : 1)));
   for (uint64_t i = 0; rotated && i < ropeCos.sizeBytes() / 4; ++i) {
     const double angle = 3.14159265358979 * unit(seed++ << 20);
     contents<float>(ropeCos)[i] = float(std::cos(angle));

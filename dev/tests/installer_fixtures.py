@@ -406,8 +406,8 @@ def prepared_towers(test):
 
 
 def glimmer_vision_fixture():
-    """The metadata of llama.cpp's muse-glimmer projector of Muse Glimmer's
-    tower, as its converter writes it (no spatial merge: llama.cpp's 2)."""
+    """The metadata of a muse-glimmer projector of Muse Glimmer's tower, as
+    its converter writes it (no spatial merge: a loader takes 2)."""
     return {
         "general.architecture": "clip",
         "clip.projector_type": "muse-glimmer",
@@ -425,7 +425,7 @@ def glimmer_vision_fixture():
 
 
 def glimmer_15_vision_fixture():
-    """The metadata of unsloth's BF16 projector of Muse Glimmer 1.5's tower
+    """The metadata of the release's BF16 projector of Muse Glimmer 1.5's tower
     (Muse-Glimmer-1.5-30B-GGUF's mmproj-Muse-Glimmer-1.5-30B-BF16.gguf): the
     same tower, its projector type versioned with the model and under
     clip.vision's key, and the merge and image side it states (896 over the

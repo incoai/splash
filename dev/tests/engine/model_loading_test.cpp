@@ -2218,7 +2218,7 @@ MuseGlimmerLayout syntheticMuseGlimmer() {
     return target;
 }
 
-// Muse Glimmer's MLX checkpoint as mlx-vlm's muse_glimmer saves it: bf16
+// Muse Glimmer's MLX checkpoint as an MLX release stores it: bf16
 // centered norms (w, of 1 + w), its final norm's plain w, no q/k norm
 // weights, and each head's output gate in a gate_proj of its own, every
 // projection 4-bit in groups of 64 but the gate's, in `gateBits`. The

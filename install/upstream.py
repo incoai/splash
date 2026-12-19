@@ -27,8 +27,6 @@ from contextlib import suppress
 from dataclasses import dataclass, replace
 from pathlib import Path
 
-from server.glimmer_images import GLIMMER_MAX_TOKENS
-
 from . import assembly, families, gguf, hub, models
 
 # The tokenizer files an MLX target may supply, linked when present, from
@@ -533,23 +531,24 @@ def either(names):
     return f"{', '.join(others)} or {last}" if others else last
 
 
-# The K-quant types of the matrices of a Muse Glimmer projector Splash
-# loads (Unsloth's mmproj-kquant.gguf), beside float and Q8_0 ones.
-GLIMMER_PROJECTOR_KQUANTS = {"Q4_K", "Q6_K"}
+# The K-quant types of a projector's matrices Splash reads, beside float and
+# Q8_0 ones; a family takes such a projector where its projectors list
+# K-quant (ModelFamily.projectors).
+PROJECTOR_KQUANTS = {"Q4_K", "Q6_K"}
 
 
 def read_projector(repo, name):
-    """The header of the GGUF name in repo; the precision of a vision
-    projector Splash loads (a clip model of BF16, F32 or F16 weights, or of
-    Q8_0 matrices beside them, or a muse-glimmer one of K-quant matrices,
-    K-quant), else None; and how a refusal describes it, ARCHITECTURE:
-    TYPES. The tower runs in BF16 and preparation rounds no float weight: it
-    converts F32 and F16 only where every value is exact, as in an F16
-    projector made from a BF16 tower, where F16 rounds the smallest BF16
-    weights onto its subnormal grid and what that keeps is still a BF16.
-    Q8_0 projections it keeps in Q8_0, for the towers whose family takes
-    Q8_0 projectors (ModelFamily.projectors); Muse Glimmer's K-quant
-    matrices it dequantizes as GGML does and rounds to BF16."""
+    """The header of the GGUF name in repo; the precision of a vision projector
+    Splash reads (a clip model of BF16, F32 or F16 weights, or of Q8_0
+    matrices beside them, or of K-quant matrices, K-quant), else None; and
+    how a refusal describes it, ARCHITECTURE: TYPES. The tower runs in BF16
+    and preparation rounds no float weight: it converts F32 and F16 only
+    where every value is exact, as in an F16 projector made from a BF16
+    tower, where F16 rounds the smallest BF16 weights onto its subnormal
+    grid and what that keeps is still a BF16. Q8_0 projections it keeps in
+    Q8_0, for the towers whose family takes Q8_0 projectors
+    (ModelFamily.projectors); K-quant matrices, for the towers whose family
+    takes K-quant projectors, it dequantizes and rounds to BF16."""
     with repo.open(name) as stream:
         header = gguf.Metadata(stream, tensors=True)
     architecture = header.values.get("general.architecture")
@@ -561,9 +560,8 @@ def read_projector(repo, name):
         precision = next(p for p in ("Q8_0", "F16", "BF16", "F32") if p in types)
     elif (
         architecture == "clip"
-        and gguf.projector_type(header) in gguf.GLIMMER_PROJECTOR_TYPES
-        and types & GLIMMER_PROJECTOR_KQUANTS
-        and types <= GLIMMER_PROJECTOR_KQUANTS | {"BF16", "F32", "F16", "Q8_0"}
+        and types & PROJECTOR_KQUANTS
+        and types <= PROJECTOR_KQUANTS | {"BF16", "F32", "F16", "Q8_0"}
     ):
         precision = "K-quant"
     return header, precision, f"{architecture}: {', '.join(sorted(types))}"
@@ -1129,14 +1127,13 @@ def _validate_processor(config, family):
         "image_mean": [0.5, 0.5, 0.5],
         "image_std": [0.5, 0.5, 0.5],
     }
-    if family.image_format.name in ("qwen", "glimmer"):
-        expected["temporal_patch_size"] = 2
+    image_format = family.image_format
+    if image_format.temporal_patch_size is not None:
+        expected["temporal_patch_size"] = image_format.temporal_patch_size
     elif "temporal_patch_size" in config:
         raise models.ModelError("unsupported vision preprocessing configuration")
-    if (
-        family.image_format.name == "glimmer"
-        and config.get("max_image_tokens", GLIMMER_MAX_TOKENS) != GLIMMER_MAX_TOKENS
-    ):
+    cap = image_format.max_image_tokens
+    if cap is not None and config.get("max_image_tokens", cap) != cap:
         raise models.ModelError("unsupported vision preprocessing configuration")
     if any(config.get(key) != value for key, value in expected.items()):
         raise models.ModelError("unsupported vision preprocessing configuration")

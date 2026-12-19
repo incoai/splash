@@ -1,8 +1,8 @@
 """Muse Glimmer 1.5's GGUFs (general.architecture muse-glimmer, context
 1'048'576): the configuration and tokenizer the installer derives from a
-header like unsloth/Muse-Glimmer-1.5-30B-GGUF's Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf,
-with its vision tower's from unsloth's muse-glimmer-1.5 projector, and its
-installation of one with Meta's official DFlash2 draft, which states no
+header like the release GGUF's Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf, with
+its vision tower's from a muse-glimmer-1.5 projector, and its installation
+of one with its official DFlash2 draft, which states no
 finish of its own and takes its target's. Its scalar metadata, its tensor
 table, the configuration derived from it, the vision configuration of its
 release and its chat template are fixtures
@@ -119,7 +119,7 @@ class Glimmer15GgufTests(unittest.TestCase):
         return gguf.Metadata(path, tensors=True)
 
     def test_the_projector_s_config_is_the_release_s(self):
-        # unsloth's muse-glimmer-1.5 projector describes the tower Muse
+        # A muse-glimmer-1.5 projector describes the tower Muse
         # Glimmer 1.5's release states, and the processor Splash prepares
         # images for (14-pixel patches merged 2x2).
         config = gguf.model_config(self.metadata(), self.projector())
@@ -192,7 +192,7 @@ class Glimmer15GgufTests(unittest.TestCase):
         self.assertEqual(text["eos_token_id"], [200001, 200008])
 
     def test_the_sliding_pattern_is_a_flag_array_or_a_period(self):
-        # unsloth's 1.5 GGUFs state a flag a layer; their 1.0's a period.
+        # 1.5's GGUFs state a flag a layer; some of 1.0's a period.
         for value, expected in (
             (
                 FLAGS,
@@ -284,7 +284,7 @@ class Glimmer15GgufTests(unittest.TestCase):
 
     def glimmer_gguf(self, path, values=None):
         """A GGUF target of the header (values) and tensor table at path,
-        and its vision projector beside it, as unsloth names its BF16 one."""
+        and its vision projector beside it, as the release names its BF16 one."""
         path.parent.mkdir(parents=True, exist_ok=True)
         write_target(
             path, header_values() if values is None else values, tensor_table(FAMILY)
@@ -338,7 +338,7 @@ class Glimmer15GgufTests(unittest.TestCase):
                 )
 
     def test_a_draft_that_states_no_finish_is_taken_from_its_target(self):
-        # Meta's Muse-Glimmer-1.5-30B-assistant states no output_multiplier
+        # 1.5's official assistant states no output_multiplier
         # or final_logit_softcapping of its own: DFlashDraft runs its
         # target's finish either way, so the installation takes it.
         root = self.root.resolve()
@@ -379,7 +379,7 @@ class Glimmer15GgufTests(unittest.TestCase):
         self.assertEqual(
             assembly.verify(prepare(mmproj=mmproj))["vision_format"], "gguf"
         )
-        # unsloth's Q8_0 projector, whose matrices are Q8_0, loads too.
+        # A Q8_0 projector, whose matrices are Q8_0, loads too.
         q8 = write_target(
             root / "model" / "mmproj-Q8_0.gguf",
             glimmer_15_vision_fixture(),

@@ -567,14 +567,13 @@ GLIMMER = ChatFormat(
     image_open="<|image_start|>",
     image_close="<|image_end|>",
 )
-# Muse Glimmer 1.5's (meta-models/Muse-Glimmer-1.5-30B): the same messages,
-# ATEM calls and image pads, at the runtime's native window. Its template
-# reads the effort as reasoning_effort, mapping low to xhigh itself (its
-# default xhigh, where 1.0's is high), and its output may address a
-# commentary between its calls: user-visible like its answer, and no turn's
-# end, so its header joins the answer's among the framing the server drops.
-# Text before its calls is a commentary's message too, as its template reads
-# and re-renders it, so a grammar writes that message so.
+# Muse Glimmer 1.5's: the same messages, ATEM calls and image pads, at the
+# runtime's native window. Its template reads the effort as reasoning_effort,
+# mapping low to xhigh itself (its default xhigh, where 1.0's is high), and its
+# output may address a commentary between its calls: user-visible like its
+# answer, and no turn's end, so its header joins the answer's among the framing
+# the server drops. Text before its calls is a commentary's message too, as its
+# template reads and re-renders it, so a grammar writes that message so.
 GLIMMER15 = replace(
     GLIMMER,
     reasoning_kwarg="reasoning_effort",

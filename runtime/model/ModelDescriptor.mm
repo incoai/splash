@@ -358,7 +358,7 @@ std::optional<SizeDifference> sizeDifference(NSDictionary *text, const Inkling2L
 // holds the rest of what the kernels compute; a GGUF's is what the installer
 // derived from the GGUF's metadata, which the GGUF planner checks
 // (gguf::planImages).
-void validateTextConfig(NSDictionary *text, const QwenHybridLayout &target, TargetSource source,
+void validateTextConfig(NSDictionary *, NSDictionary *text, const QwenHybridLayout &target, TargetSource source,
                         bool statesAttentionGate = true) {
   const std::string_view name = sourceName(source);
   if (const auto difference = sizeDifference(text, target, source)) throw unsupportedModel(difference->difference);
@@ -431,8 +431,8 @@ void requireWholes(NSArray *values, std::span<const uint32_t> expected, std::str
 // its blocks select), its PLE n-gram embedding (n-grams, heads, convolution,
 // width, its layer by its 1-based id), and the end-of-sequence token its
 // hash reads (Qwen4ExpLayout::pleEosToken).
-void validateTextConfig(NSDictionary *text, const Qwen4ExpLayout &target, TargetSource source) {
-  validateTextConfig(text, static_cast<const QwenHybridLayout &>(target), source, false);
+void validateTextConfig(NSDictionary *config, NSDictionary *text, const Qwen4ExpLayout &target, TargetSource source) {
+  validateTextConfig(config, text, static_cast<const QwenHybridLayout &>(target), source, false);
   if (source != TargetSource::Safetensors) return;
   requireNumbers(text, sourceName(source), "text config",
                  {{"hc_count", target.hyperConnections},
@@ -473,7 +473,7 @@ std::vector<uint32_t> layersOf(uint64_t mask, uint32_t layers) {
 // holds them; where a config states them too (the release's config.json
 // does), its learned sinks, RoPE base, RMS epsilon, activation, bias-free
 // attention and untied head.
-void validateTextConfig(NSDictionary *text, const FlintLayout &target, TargetSource source) {
+void validateTextConfig(NSDictionary *, NSDictionary *text, const FlintLayout &target, TargetSource source) {
   const std::string_view name = sourceName(source);
   if (const auto difference = sizeDifference(text, target, source)) throw unsupportedModel(difference->difference);
   requireNumbers(text, name, "text config",
@@ -520,7 +520,7 @@ void validateTextConfig(NSDictionary *text, const FlintLayout &target, TargetSou
 // residual, softcaps, router bias and scale, shared experts (none), stop
 // token, RMS epsilon and bias-free attention; its clip and log-scaling alpha
 // are held as the layout's F32 values, the nearest F32 of the config's.
-void validateTextConfig(NSDictionary *text, const Inkling2LoopLayout &target, TargetSource source) {
+void validateTextConfig(NSDictionary *, NSDictionary *text, const Inkling2LoopLayout &target, TargetSource source) {
   const std::string_view name = sourceName(source);
   if (const auto difference = sizeDifference(text, target, source)) throw unsupportedModel(difference->difference);
   requireNumbers(text, name, "text config",
@@ -1163,7 +1163,7 @@ DFlashDraftLayout readDraftLayout(NSDictionary *draft, const QwenTargetDimension
                   {"sliding_window", ExecutionLimits::draftContextTokens}});
   // Its epsilon: the kernels' compiled one, or the one its family states and
   // runs as it (QwenTargetDimensions::statedNormEpsilon).
-  if (target.statedNormEpsilon)
+  if (target.statedNormEpsilon != float(SPLASH_RMS_EPSILON))
     requireStatedFloats(draft, "checkpoint", "draft config", {{"rms_norm_eps", target.statedNormEpsilon}});
   else
     requireNumbers(draft, "checkpoint", "draft config", {{"rms_norm_eps", SPLASH_RMS_EPSILON}});
@@ -1275,10 +1275,10 @@ DFlashDraftLayout readDraftLayout(NSDictionary *draft, const QwenTargetDimension
   // the selector runs), stated where its target has one; and its tokens
   // (valid_vocab_size). A finish that scales the logits (Muse Glimmer's)
   // runs whole before the selector, as such a draft was trained. A draft
-  // states its target's multiplier and softcap (z-lab's Muse Glimmer draft
-  // does) or takes them unstated, as Meta's Muse-Glimmer-1.5-30B-assistant
-  // does, DFlashDraft running its target's finish either way; a stated
-  // value must be its target's, and no selector placement is taken.
+  // states its target's multiplier and softcap (1.0's Muse Glimmer draft
+  // does) or takes them unstated, as 1.5's assistant does, DFlashDraft
+  // running its target's finish either way; a stated value must be its
+  // target's, and no selector placement is taken.
   if (target.logitScale != 1.0F) {
     const std::initializer_list<std::pair<const char *, float>> finish{
         {"output_multiplier", target.logitScale}, {"final_logit_softcapping", target.logitSoftcap}};
@@ -1509,12 +1509,7 @@ ModelDescriptor describeSourceModel(std::string name, std::string_view targetFor
   DFlashDraftLayout dflashLayout;
   std::vector<gguf::IntegerScheme> schemes;
   std::visit([&](auto &layout) {
-    // Muse Glimmer's check reads the config's stop tokens beside its text
-    // config's.
-    if constexpr (std::is_same_v<std::decay_t<decltype(layout)>, MuseGlimmerLayout>)
-      validateTextConfig(config, text, layout, targetSource);
-    else
-      validateTextConfig(text, layout, targetSource);
+    validateTextConfig(config, text, layout, targetSource);
     if (targetSource == TargetSource::Safetensors) requireQuantization(config, schemes);
     if (targetSource == TargetSource::Gguf && layout.ffnKind == QwenFfnKind::SparseMoe)
       layout.experts = ggufRoutedExperts(text, layout);

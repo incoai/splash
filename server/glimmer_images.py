@@ -18,14 +18,14 @@ from .images import (
     prepare_resized,
 )
 
-# Muse Glimmer's tower (mlx-vlm's MuseGlimmerImageProcessor): 14-pixel
-# patches merged 2x2, at most 4096 merged tokens an image.
+# Muse Glimmer's tower: 14-pixel patches merged 2x2, at most 4096 merged
+# tokens an image.
 GLIMMER_PATCH = 14
 GLIMMER_MAX_TOKENS = 4096
 
 
 def glimmer_resize(height: int, width: int, max_pixels: int) -> tuple[int, int]:
-    """Muse Glimmer's smart_resize (mlx-vlm's processing_muse_glimmer): the
+    """Muse Glimmer's smart_resize: the
     grid of 28-pixel merge units nearest the image's aspect ratio among the
     floors and ceilings of its own size in them, scaled down first to fit the
     token limit. That limit is GLIMMER_MAX_TOKENS within the patches the
@@ -77,4 +77,10 @@ def prepare_glimmer(payload: bytes, max_pixels: int = MAX_PIXELS) -> PreparedIma
     )
 
 
-GLIMMER_IMAGES = ImageFormat("glimmer", GLIMMER_PATCH, prepare_glimmer)
+GLIMMER_IMAGES = ImageFormat(
+    "glimmer",
+    GLIMMER_PATCH,
+    prepare_glimmer,
+    temporal_patch_size=2,
+    max_image_tokens=GLIMMER_MAX_TOKENS,
+)

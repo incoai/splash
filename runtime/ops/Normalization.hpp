@@ -16,17 +16,13 @@ namespace splash::ops {
 // target and the draft, F32 in a GGUF, which keeps its norms unquantized as
 // llama.cpp does. Every kernel that reads them widens them to fp32, so the type only
 // selects the kernel variant that loads them (normKernel). `epsilon` is the
-// norm's where its family states another than SPLASH_RMS_EPSILON (zero), as
-// Muse Glimmer's 1e-5: the kernels that take a norm's epsilon run at
-// runEpsilon(), and the others refuse a stated one.
+// norm's, SPLASH_RMS_EPSILON unless its family states another (Muse
+// Glimmer's 1e-5): the kernels that take a norm's epsilon run at it, and the
+// others, which compile SPLASH_RMS_EPSILON in, refuse another.
 struct NormWeights final {
   metal::MetalBuffer buffer;
   bool float32 = false;
-  float epsilon = 0.0F;
-
-  [[nodiscard]] constexpr float runEpsilon() const noexcept {
-    return epsilon != 0.0F ? epsilon : float(SPLASH_RMS_EPSILON);
-  }
+  float epsilon = float(SPLASH_RMS_EPSILON);
 
   [[nodiscard]] constexpr uint64_t bytes(uint32_t width) const noexcept {
     return uint64_t{width} * (float32 ? 4 : 2);

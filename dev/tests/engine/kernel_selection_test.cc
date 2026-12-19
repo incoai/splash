@@ -202,8 +202,7 @@ public:
     });
   }
   // A layer's q/k norms and RoPE (PagedAttention::addProjection) for norms
-  // stored as F32 or as bf16, at the family's stated epsilon (zero: the
-  // compiled one).
+  // stored as F32 or as bf16, at the family's epsilon.
   void queryKeyNorms(const std::string &where, uint32_t queryHeads, kv::Layout layout, AttentionVariant variant,
                      bool float32, float epsilon) {
     encode(where, true, [&](metal::CommandGraph &graph) {
