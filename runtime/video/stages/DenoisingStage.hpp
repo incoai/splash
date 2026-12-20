@@ -77,9 +77,10 @@ public:
   // fp32 [Nv][96] / [Na][32] (the target rows). cancelled, when given, is asked before each block is encoded; once it
   // returns true the forward waits for the block in flight and throws Cancelled, so a Cancel stops the request within
   // one block rather than one step. The weight stream is then mid-sequence: the Dit runs no forward after it.
+  // step is the zero-based sampler step, including any forwards on the original weights.
   void forward(const uint16_t *adaBlocks, const uint16_t *adaFinal, const float *videoIn, const float *audioIn,
                float *videoOut, float *audioOut, ForwardStats &stats,
-               const std::function<bool()> &cancelled = {}, bool original = false);
+               const std::function<bool()> &cancelled = {}, bool original = false, int step = 0);
   // Steps on the original bf16 weights (video/model/OriginalWeights.hpp): startOriginal opens the recipe's 12-bit
   // blocks and starts their stream for `forwards` forwards (and, with an adapter, loads its unrotated A from the
   // recipe's adapter_source); forward(..., original = true) then runs a forward on them with the 16-bit kernels;
@@ -101,8 +102,8 @@ private:
 
   [[nodiscard]] BlockBinding residentBinding(int block) const;
   // Encodes block `block`, its kernels in order.
-  void encodeBlock(int block, const BlockBinding &weights, Encoder &e) const;
-  void encodeVsaBlock(int block, const BlockBinding &weights, Encoder &e) const;  // stages/FastH3Block.mm
+  void encodeBlock(int step, int block, const BlockBinding &weights, Encoder &e) const;
+  void encodeVsaBlock(int step, int block, const BlockBinding &weights, Encoder &e) const;  // stages/FastH3Block.mm
   // A block on the original weights (bf16 q / k / v, out, fc1, fc2 of the original stream's slot): 16-bit kernels,
   // its attention the QKFIX kernels' (stages/FastH3Block.mm).
   void encode16Block(int block, const model::OriginalStream::Slot &slot, Encoder &e) const;

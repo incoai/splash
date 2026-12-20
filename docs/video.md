@@ -458,6 +458,32 @@ attends to all rows with the int8 QK^T / fp16 PV fine stage (VSA's flags
 bit 1), QKFIX's fp16 QK and split term unchanged. The plan drops the gate,
 coarse-stage and selection tensors (0.5 GB at 1344x768 5 s).
 
+### Optional sparse attention for Pika-6
+
+By default the gate-free `pika-6` model runs dense attention. To evaluate
+sparse routing, start a fresh server with this environment variable set.
+
+```sh
+export SPLASH_PIKA_SPARSE='0.50,tau=0.7,max_sparsity=0.90,dense_steps=2,dense_head=2,dense_tail=0,dense_qkfix=1,local_t=1,local_hw=1,residual=1'
+```
+
+Steps 0 and 1, the first two blocks of each step and QKFIX blocks stay
+dense. Steps on original weights always follow the model's native path.
+For the remaining blocks each head scores 4×4×4 video tiles by their
+mean queries and keys. Keep tiles scoring at least the row mean plus
+0.7 population standard deviations, protecting the local 3×3×3
+neighborhood. The keep range is 10–50% of video tiles, rounded up and
+raised as needed for the protected neighborhood. Prefix keys remain
+visible to every query. Skipped tiles contribute through their key and
+value centroids weighted by their actual token counts. This changes
+the generated output and can increase peak activation memory.
+
+Check the DiT log for `Pika-Sparse` and `residual=1`. At 832×480 and
+124 frames, expect `video_tiles=280` and `topk=140[min=28]`. The
+logged density is an upper-bound estimate based on the tile budget.
+To compare against dense attention, run `unset SPLASH_PIKA_SPARSE`
+and restart the server with the same weights and request.
+
 ## Runtime adapters
 
 A DiT can run a LoRA adapter at run time instead of having it merged at
@@ -498,7 +524,7 @@ the release's fp32 modules in fp32 (time embedder, patch projections, output
 heads; `LoraStudent(keep_f32=True)`), as Pika runs them: rounded to bf16, as a
 FastVideo student holds them, they move half the adaLN table entries by a
 bf16 ulp and the step-0 velocity by 4-8 points of relRMS against a reference
-run of Pika's pipeline. Its attention is dense (`vsa.attention`, [Video engine](#video-engine)).
+run of Pika's pipeline. Its attention defaults to dense (`vsa.attention`, [Video engine](#video-engine)).
 The installer converts it into `dit-pika-6/`, its adapter in
 `dit-pika-6/adapter/` (the manifest's relative path), with the release's
 `vae/`, `audio/`, `preview/`, `tokenizer/`, `LICENSE` and `NOTICE`.
