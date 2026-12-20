@@ -393,6 +393,13 @@ public:
   virtual ~VictimSource() = default;
   [[nodiscard]] virtual std::string_view name() const noexcept = 0;
   [[nodiscard]] virtual std::optional<Victim> peek(const VictimQuery &query, const Victim *after) const = 0;
+  // After a successful take the ledger only needs the next head's stage
+  // and whether it serves this need. A source may offer one step of that
+  // head if it can establish both without pricing the entire unit. Only
+  // peek supplies amounts for the admission bound.
+  [[nodiscard]] virtual std::optional<Victim> nextForTake(const VictimQuery &query) const {
+    return peek(query, nullptr);
+  }
   virtual FreeResult take(const VictimQuery &query, const Victim &victim) = 0;
   // The free pages of each form the source's units for `query` count on
   // moving pages into (VictimQuery::movedInto); none by default.

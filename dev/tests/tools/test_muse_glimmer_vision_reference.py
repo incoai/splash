@@ -27,6 +27,7 @@ import numpy as np
 from gguf import GGMLQuantizationType, quants
 
 from dev.tests import fixture_files
+from dev.tests.engine.run_vision_preparation import muse_fixture
 from dev.tools import vision_reference as reference
 
 F32 = GGMLQuantizationType.F32
@@ -576,6 +577,47 @@ class MuseGlimmerVisionReferenceTest(unittest.TestCase):
             )
             with self.assertRaisesRegex(ValueError, "muse-glimmer-1.5"):
                 reference.muse_glimmer_weights(path)
+
+    def test_checkpoint_weights_and_fixture_selection(self):
+        # The independent writer produces a packed checkpoint equivalent
+        # to the two-frame projector and dense checkpoints in both namespaces.
+        family = "muse-glimmer-1.5-30b"
+        config = dict(
+            model_type="muse_glimmer_vision",
+            num_hidden_layers=2,
+            num_attention_heads=2,
+            patch_size=2,
+            merge_size=2,
+            pos_emb_height=2,
+        )
+        with TemporaryDirectory() as tmp:
+            for source in ("gguf", "int4", "bf16", "mlx"):
+                root = Path(tmp) / source
+                vision = root / "vision"
+                vision.mkdir(parents=True)
+                muse_fixture(vision, checkpoint=None if source == "gguf" else source)
+                kind = "gguf" if source == "gguf" else "safetensors"
+                (root / "model.json").write_text(
+                    json.dumps(dict(family=family, vision_format=kind))
+                )
+                (root / "config.json").write_text(
+                    json.dumps(dict(vision_config=config))
+                )
+                suffix = "-bf16" if source in ("bf16", "mlx") else ""
+                self.assertEqual(reference.fixture_family(root), family + suffix)
+                geometry, values = reference.load_model(root)
+                if source in ("gguf", "bf16"):
+                    expected = values
+                    shape = geometry
+                else:
+                    self.assertEqual(shape, geometry)
+                    self.assertEqual(expected.keys(), values.keys())
+                    for name in expected:
+                        np.testing.assert_array_equal(
+                            values[name], expected[name], err_msg=name
+                        )
+            (root / "model.json").write_text(json.dumps(dict(vision_format="none")))
+            self.assertEqual(reference.fixture_family(root), "")
 
     def test_writes_a_parity_fixture(self):
         with TemporaryDirectory() as directory:

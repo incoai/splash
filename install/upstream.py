@@ -718,7 +718,7 @@ def with_text_fallback(inspect, language_only):
 def check_vision(target, paths, scratch, *, headers=False):
     """Refuse target's tower, as a VisionError, where the engine cannot
     prepare it from its files as every start does (the engine's
-    vision-check): of a configuration it does not take, quantized, of names
+    vision-check): of a configuration or quantization it does not take, of names
     it does not bind, of types or shapes it does not read, or of a weight not
     exactly a BF16. With headers, of the tower's files' headers alone, before
     any download: all but the last, which headers do not show. An engine
@@ -1471,12 +1471,20 @@ def _lacks_tower(selection, installed):
     (vision_unavailable): one assembled while its family served text only
     (Inkling-2-Mini's before 1.7.3), or from the Hub cache."""
     family = families.named(installed["family"])
+    # Older engines cached this refusal for every Muse checkpoint. Recheck
+    # it once, preserving all other refusals and explicit text-only choices.
+    legacy = (
+        installed["family"] == "Muse-Glimmer-1.5-30B"
+        and installed["target_format"] == "mlx-affine"
+        and installed.get("vision_unavailable")
+        == "its vision tower: this vision tower is read from its GGUF mmproj only"
+    )
     return bool(
         family
         and family.vision
         and not selection.language_only
         and installed["vision_format"] == "none"
-        and "vision_unavailable" not in installed
+        and ("vision_unavailable" not in installed or legacy)
     )
 
 

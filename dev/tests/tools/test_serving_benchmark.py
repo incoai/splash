@@ -3574,6 +3574,29 @@ class LoadScenarioTests(unittest.TestCase):
         self.assertLessEqual(recovery["idle_s"], idle - answered + 0.02)
         self.assertLessEqual(sum(s["t"] > idle for s in samples[:at]), 1)
 
+    def test_burst_requires_output_after_the_reasoning_header(self):
+        body = clients.burst_body("model", synthetic_corpus(), 1, 0)
+        self.assertEqual(json.loads(body)["max_tokens"], 8)
+
+        def answer(request):
+            # The first two tokens frame the reasoning without any text.
+            limit = json.loads(request)["max_tokens"]
+            if limit > 2:
+                yield {"choices": [{"delta": {"reasoning_content": "The"}}]}
+            yield {
+                "choices": [],
+                "usage": {"prompt_tokens": 300, "completion_tokens": min(3, limit)},
+            }
+
+        with StreamingServer(answer) as server:
+            recorder = mock.Mock()
+            recorder.seconds.return_value = 0
+            clients.burst(server.port, recorder, "trimmed", [body], 10)
+            self.assertIsNotNone(recorder.emit.call_args.kwargs["ttft_ms"])
+            short = json.dumps({**json.loads(body), "max_tokens": 2})
+            with self.assertRaisesRegex(clients.RequestFailed, "no output delta"):
+                clients.burst(server.port, recorder, "warm", [short], 10)
+
     def test_the_first_burst_after_the_trim_is_measured_against_a_warm_one(self):
         # Three clients on two lanes. The cache copies for 0.3 s after the
         # load's last answer, past the trim; once its writes are quiet two

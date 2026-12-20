@@ -1917,7 +1917,7 @@ POOL_TRIM_SECONDS = 12.0
 # (quiet_writes: the load's last restore points come due for their copies
 # 10 s after their publication, as the trim does), the level's clients, at
 # most the server's lanes, each send a cold prompt of about BURST_TOKENS
-# tokens, answered with one token, at once, and then again at once while the
+# tokens, with a short reply, at once, and then again at once while the
 # pool holds the buffers the first burst allocated: the first's start waits
 # beyond the second's are what the trim costs, and the pool's rise over each
 # what it allocated anew. A temporary cache copies restore points ahead
@@ -2362,12 +2362,12 @@ class LoadSummary:
 
 
 def burst_body(model: str, text: str, n: int, index: int) -> str:
-    """Burst request `index` of a load level of `n` clients: a prompt of
-    about BURST_TOKENS tokens that no other request sends, answered with
-    one token."""
+    """A cold prompt for the trim comparison. A reasoning header can
+    consume the first tokens without a single output delta. Give both
+    bursts the same short allowance and still require actual output."""
     part = material(text, index, BURST_TOKENS)
     content = f"Burst {index} of level {n}. An excerpt:\n\n{part}\n\nReply with OK."
-    return ttft_body(model, [{"role": "user", "content": content}], 1)
+    return ttft_body(model, [{"role": "user", "content": content}], 8)
 
 
 def burst(
@@ -2386,8 +2386,13 @@ def burst(
     for stream in send_together(port, bodies, timeout):
         if isinstance(stream, Exception):
             raise stream
-        if not stream.ok or stream.began is None:
+        if not stream.ok:
             raise RequestFailed(f"{name} burst: {stream.status} {stream.error_body}")
+        if stream.began is None:
+            tokens = stream.usage.get("completion_tokens")
+            raise RequestFailed(
+                f"{name} burst: no output delta ({tokens} completion tokens)"
+            )
         record = load_request_record(stream, recorder)
         recorder.emit("burst", burst=name, **record)
         measures.add({"kind": "done", **record}, [], [])

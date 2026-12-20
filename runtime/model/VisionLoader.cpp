@@ -154,8 +154,7 @@ void bindMmproj(const GgufFile &gguf, const ops::VisionLayout &layout, Plan &pla
 }
 
 // A tower's image: its sections, a safetensors checkpoint's binding to them
-// (none for a tower read from its GGUF mmproj alone), a GGUF mmproj's, and
-// its weights read back.
+// or a GGUF mmproj's, and its weights read back.
 struct TowerImage {
   Plan (*plan)(const ops::VisionLayout &);
   void (*bindCheckpoint)(const SafetensorsCheckpoint &, const ops::VisionLayout &, Plan &);
@@ -169,8 +168,8 @@ const TowerImage &towerImage(const ops::VisionLayout &layout) {
       qwenPlan, bindCheckpoint, bindMmproj,
       [](WeightFile &file, const ops::VisionLayout &tower, const Plan &) { return readQwenVision(file, tower); }};
   static constexpr TowerImage kInkling{inklingVisionPlan, bindInklingCheckpoint, bindInklingMmproj, readInklingVision};
-  static constexpr TowerImage kMuseGlimmer{museGlimmerVisionPlan, nullptr, bindMuseGlimmerMmproj,
-                                           readMuseGlimmerVision};
+  static constexpr TowerImage kMuseGlimmer{museGlimmerVisionPlan, bindMuseGlimmerCheckpoint,
+                                           bindMuseGlimmerMmproj, readMuseGlimmerVision};
   if (layout.tower == ops::VisionTower::MuseGlimmer) return kMuseGlimmer;
   return layout.tower == ops::VisionTower::Inkling ? kInkling : kQwen;
 }
@@ -197,8 +196,6 @@ VisionLoader::VisionLoader(const std::filesystem::path &directory, VisionSource 
   const TowerImage &tower = towerImage(layout);
   planned->plan = tower.plan(layout);
   if (source == VisionSource::Safetensors) {
-    // Muse Glimmer's tower is read from its mmproj alone.
-    if (!tower.bindCheckpoint) throw WeightStoreError("this vision tower is read from its GGUF mmproj only");
     planned->checkpoint = std::make_unique<SafetensorsCheckpoint>(directory, contents);
     tower.bindCheckpoint(*planned->checkpoint, layout, planned->plan);
   } else if (source == VisionSource::Gguf) {

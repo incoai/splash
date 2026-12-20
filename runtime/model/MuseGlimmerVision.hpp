@@ -1,8 +1,8 @@
 #pragma once
 
-// Muse Glimmer 1.5's vision tower (ops::kMuseGlimmerVisionLayout) from a clip
-// muse-glimmer-1.5 mmproj (GGUF, as its release publishes it): its image's
-// plan, the mmproj's binding to that plan, and its weights read back from the
+// Muse Glimmer 1.5's vision tower (ops::kMuseGlimmerVisionLayout) from a
+// checkpoint or a clip muse-glimmer-1.5 mmproj: its plan, the source
+// binding to that plan, and its weights read back from the
 // image. The image (vision/model.bin) holds, in order:
 //  - the patch embedding [1536][1176], a patch's values [channel, frame,
 //    patch-row, patch-col] over the mmproj's two frame tensors, stored with
@@ -36,6 +36,10 @@ inline constexpr uint32_t kMuseGlimmerVisionFormats[] = {GGUF_FMT_Q80, GGUF_FMT_
 
 // The image's sections, bound to no source.
 [[nodiscard]] vision::Plan museGlimmerVisionPlan(const ops::VisionLayout &layout);
+
+// Bind a floating-point or Meta INT4 checkpoint, with or without model.
+void bindMuseGlimmerCheckpoint(const SafetensorsCheckpoint &checkpoint, const ops::VisionLayout &layout,
+                               vision::Plan &plan);
 
 // Binds every section of plan to its tensors in gguf, a muse-glimmer-1.5
 // mmproj of the layout's tower, whose every tensor the tower uses

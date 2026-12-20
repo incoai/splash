@@ -398,6 +398,25 @@ Projection projection(const ProjectionCase &c, const FormatSet &set, size_t firs
   return Projection(c.n, c.k, std::move(weights));
 }
 
+// A fused projection that writes KV can keep its decode reduction
+// across batches without changing prompt plans or ordinary projections.
+void checkDecodeMatrix() {
+  const ExecutionPlans plans(device(10, 20), Int8Activations::Off);
+  const Projection ordinary = projection({"qkv", 8704, 6656, 2}, {"q4_k", {GGUF_FMT_Q4K}});
+  Projection stable = ordinary;
+  stable.keepDecodeMatrix = true;
+  const auto &decode = plans.decodeLinear();
+  test::require(decode.plan(ordinary, 42).configuration().tile == LinearTile::GgufPrefill,
+                "the ordinary fused plan should exercise the prefill crossover");
+  for (uint32_t rows : {5u, 16u, 32u, 42u, 64u, 128u, 256u, 512u}) {
+    test::require(decode.plan(stable, rows).configuration().tile == LinearTile::GgufMatrix,
+                  "a KV projection switched decode reductions");
+    test::require(plans.linear().plan(stable, rows).configuration() ==
+                      plans.linear().plan(ordinary, rows).configuration(),
+                  "a decode preference changed prompt projection");
+  }
+}
+
 // Whether the case in the set's formats stands for a rotated PQ2_0 unit,
 // whose int8 decode tiles take it (UnitFormats::decodeInt8Takes, which only a
 // rotation's sign buffer sets, so the CPU plans from its formats).
@@ -2166,6 +2185,7 @@ int main(int argc, char **argv) {
     std::cout << "PASS kernel selection: a MoE step's router lies with its row tiles on x from 2.5 MiB of rows on Apple9 "
                  "GPUs of up to ten cores alone\n";
     chainedMoeSteps();
+    checkDecodeMatrix();
     matrixMoeSteps();
     std::cout << "PASS kernel selection: every MoE step runs the matrix tile on Apple10 and Apple11, its passes "
                  "chained up to the calibration's rows; on Apple9 one of up to 8 rows reads them in place and one of "

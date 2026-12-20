@@ -164,6 +164,24 @@ public:
     cache_.checkInvariants();
   }
 
+  // Seed 3 reaches a shared window while the state writer is busy.
+  // A waiting owner must not hide a release by a later owner of the
+  // same block. checkTails compares every candidate with the subtree.
+  void runWithByteClaims() {
+    constexpr std::array classes{ClaimClass::Host, ClaimClass::InService, ClaimClass::Start, ClaimClass::Growth};
+    constexpr std::array levels{MemoryPressure::Normal, MemoryPressure::Warning, MemoryPressure::Critical};
+    idles_ = true;
+    for (uint32_t i = 1; i <= 600; ++i) {
+      step();
+      if ((i - 1) % 11 == 0) {
+        const ClaimSpec spec{.cls = classes[i % classes.size()], .takesReuse = i % 3 == 0};
+        static_cast<void>(test::freeFromCache(cache_, spec, {.bytes = (i % 9 + 1) * 400ULL}, levels[i % levels.size()]));
+        cache_.checkInvariants();
+      }
+    }
+    drain();
+  }
+
   uint64_t steps = 0;
   // Growths the budget refused in the end, and admissions refused again for a
   // need the ledger had met.
@@ -999,6 +1017,7 @@ void testRandomRuns(const Seeds &seeds) {
               << ", " << promotions << " promotions whose copies reclaimed\n";
     return;
   }
+  Run(3, true, false, false, false, false, true).runWithByteClaims();
   check(9454, {.windowed = true}, false);
   check(173965, {.windowed = true, .tight = true}, false);
   require(refusedGrowths > 0, "no tight run's budget refused a growth");
