@@ -384,15 +384,17 @@ inline void splash_attention_chunk_split(
         finite = finite && !int8_activation_not_finite(query[q]);
       }
       const Int8Block block = int8_activation_block(simd_max(largest));
-      const auto codes = [&]() __attribute__((always_inline)) {
-        if constexpr (Int8PV)
-          return reinterpret_cast<threadgroup char4 *>(scratch.weights.queries + row * D);
-        else
-          return reinterpret_cast<device char4 *>(scored + row * D);
-      }();
+      if constexpr (Int8PV) {
+        threadgroup char4 *codes = reinterpret_cast<threadgroup char4 *>(scratch.weights.queries + row * D);
 #pragma unroll
-      for (ushort q = 0; q < Quads; ++q)
-        codes[lane + 32 * q] = char4(int8_activation_code(float4(query[q]), block.inverse));
+        for (ushort q = 0; q < Quads; ++q)
+          codes[lane + 32 * q] = char4(int8_activation_code(float4(query[q]), block.inverse));
+      } else {
+        device char4 *codes = reinterpret_cast<device char4 *>(scored + row * D);
+#pragma unroll
+        for (ushort q = 0; q < Quads; ++q)
+          codes[lane + 32 * q] = char4(int8_activation_code(float4(query[q]), block.inverse));
+      }
       const float scale = as_type<float>(int8_activation_bits(block.scale, simd_all(finite)));
       if (lane == 0)
         scratch.scales[row] = row < part.active ? ScoreScale * scale : 0.0f;
@@ -411,12 +413,15 @@ inline void splash_attention_chunk_split(
     atomic_store_explicit(&scratch.raised[0], part.resumes ? 0u : ~0u, memory_order_relaxed);
   threadgroup_barrier(SlotCodes ? mem_flags::mem_threadgroup | mem_flags::mem_device : mem_flags::mem_threadgroup);
 
-  auto query_rows = [&]() __attribute__((always_inline)) {
-    if constexpr (Int8PV)
-      return tensor(scratch.weights.queries, extents<int, D, M>(), array<int, 2>{1, D});
-    else
-      return tensor(scored, extents<int, D, M>(), array<int, 2>{1, D});
-  }();
+  auto query_rows = tensor(scored, extents<int, D, M>(), array<int, 2>{1, D});
+  // Int8PV's lie in threadgroup memory.
+  threadgroup int8_t *int8_pv_queries = nullptr;
+  if constexpr (Int8PV)
+    int8_pv_queries = scratch.weights.queries;
+  const auto pv_query_rows = [&]() __attribute__((always_inline)) {
+    return tensor(int8_pv_queries, extents<int, D, M>(), array<int, 2>{1, D});
+  };
+  using QueryRows = conditional_t<Int8PV, decltype(pv_query_rows()), decltype(query_rows)>;
   device const SplashKvPage *page_table = splash_attention_page_table(page_tables, params, s);
   const SplashKvAddressing<KVHeads, HeadDim, CacheElement> addressing(params.kv, kv_head);
   const SplashAttentionWholePages whole = splash_attention_whole_pages<Window>(
@@ -433,11 +438,15 @@ inline void splash_attention_chunk_split(
     const bool held = !General || page < page_end;
     SplashKvPageTensors<CacheElement> tensors{};
     auto scores = qk.template get_destination_cooperative_tensor<
-        decltype(query_rows), decltype(key_tokens(nullptr)), Score>();
+        QueryRows, decltype(key_tokens(nullptr)), Score>();
     if (held) {
       tensors = addressing.page(page_table[page]);
       auto keys = key_tokens(tensors.keys);
-      qk.run(query_rows, keys, scores);
+      if constexpr (Int8PV) {
+        auto int8_pv_rows = pv_query_rows();
+        qk.run(int8_pv_rows, keys, scores);
+      } else
+        qk.run(query_rows, keys, scores);
     }
     // The scales of the keys or values of run j of the lane's columns.
     const auto token_scales = [&](device const float *scales, ushort j) __attribute__((always_inline)) {
