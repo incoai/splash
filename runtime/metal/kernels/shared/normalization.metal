@@ -288,11 +288,65 @@ inline void norm_layer_row(
     uint simd_group,
     threadgroup float *reductions)
 {
-    device const float *row = input + ulong(group) * params.width;
-    device Output *out = output + ulong(group) * params.width;
+    const uint width = params.width;
+    device const float *row = input + ulong(group) * width;
+    device Output *out = output + ulong(group) * width;
+
+    // Every vision tower's width (1024-2048) fits in 8 fp32 registers per thread:
+    // read the row once instead of three times from device memory while keeping
+    // the exact same two-pass column accumulation order.
+    constexpr uint kLayerCols = 8;
+    if (width <= kNormThreads * kLayerCols) {
+        float x[kLayerCols];
+        float sum = 0.0f;
+        #pragma unroll
+        for (uint i = 0; i < kLayerCols; ++i) {
+            const uint column = thread_index + kNormThreads * i;
+            const float value = column < width ? row[column] : 0.0f;
+            x[i] = value;
+            sum += value;
+        }
+        sum = simd_sum(sum);
+        if (simd_lane == 0) reductions[simd_group] = sum;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float total = 0.0f;
+        #pragma unroll
+        for (ushort i = 0; i < 8; ++i) total += reductions[i];
+        const float mean = total / float(width);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        float squares = 0.0f;
+        #pragma unroll
+        for (uint i = 0; i < kLayerCols; ++i) {
+            const uint column = thread_index + kNormThreads * i;
+            if (column < width) {
+                const float centered = x[i] - mean;
+                squares += centered * centered;
+            }
+        }
+        squares = simd_sum(squares);
+        if (simd_lane == 0) reductions[simd_group] = squares;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float variance = 0.0f;
+        #pragma unroll
+        for (ushort i = 0; i < 8; ++i) variance += reductions[i];
+        variance /= float(width);
+        const float inverse = rsqrt(variance + params.epsilon);
+
+        #pragma unroll
+        for (uint i = 0; i < kLayerCols; ++i) {
+            const uint column = thread_index + kNormThreads * i;
+            if (column < width) {
+                const float normalized = (x[i] - mean) * inverse;
+                out[column] = Output(normalized * float(weight[column]) +
+                                     float(bias[column]));
+            }
+        }
+        return;
+    }
 
     float sum = 0.0f;
-    for (uint column = thread_index; column < params.width; column += 256) {
+    for (uint column = thread_index; column < width; column += 256) {
         sum += row[column];
     }
     sum = simd_sum(sum);
@@ -301,11 +355,11 @@ inline void norm_layer_row(
     float total = 0.0f;
     #pragma unroll
     for (ushort i = 0; i < 8; ++i) total += reductions[i];
-    float mean = total / float(params.width);
+    float mean = total / float(width);
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     float squares = 0.0f;
-    for (uint column = thread_index; column < params.width; column += 256) {
+    for (uint column = thread_index; column < width; column += 256) {
         float centered = row[column] - mean;
         squares += centered * centered;
     }
@@ -315,10 +369,10 @@ inline void norm_layer_row(
     float variance = 0.0f;
     #pragma unroll
     for (ushort i = 0; i < 8; ++i) variance += reductions[i];
-    variance /= float(params.width);
+    variance /= float(width);
     float inverse = rsqrt(variance + params.epsilon);
 
-    for (uint column = thread_index; column < params.width; column += 256) {
+    for (uint column = thread_index; column < width; column += 256) {
         float normalized = (row[column] - mean) * inverse;
         out[column] = Output(normalized * float(weight[column]) +
                              float(bias[column]));
