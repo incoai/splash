@@ -2232,6 +2232,40 @@ void testPixelStagingBoundsPendingStarts() {
           "a retry after the partial transfer did not finish");
 }
 
+// A start stages all of its images' pixels at once, a video's groups too:
+// with the staging of a tower that takes video (pixelStagingFor), the
+// engine asks for a 5-minute 720p video's 300 groups of two 48 x 84-patch
+// frames, 1,422,489,600 bytes; with a tower's that takes none, 256 MiB,
+// it refuses them.
+void testVideoTowerStagesAWholeVideo() {
+  constexpr uint64_t video = 600ULL * 256 * 56 * 56 * 3;
+  for (const uint32_t videoPool : {2U, 0U}) {
+    test::EngineHarness h({.engine = {.imagePatchPixels = 14,
+                                      .pixelStagingBytes = engine::pixelStagingFor(videoPool, video)}});
+    auto value = h.request(1, std::vector<uint32_t>(301, 7));
+    uint64_t bytes = 0;
+    for (uint32_t group = 0; group < 300; ++group) {
+      // Its pixels alone count here; a token a group keeps the prompt short.
+      ImageSpan span{group, 1, 48, 84, group + 1, 0x2222};
+      span.frames = 2;
+      span.pool = 2;
+      span.pixelsOmitted = true;
+      bytes += span.pixelBytes(14);
+      value.images.push_back(span);
+    }
+    require(bytes == 1'422'489'600, "the video's groups are not its pixels");
+    h.engine.submit(std::move(value));
+    static_cast<void>(h.tick());
+    if (videoPool)
+      require(h.events.failures.empty() && h.events.pixelRequests.size() == 1 &&
+                  h.events.pixelRequests.front().second.size() == 300,
+              "a tower that takes video did not ask for a whole video's groups");
+    else
+      require(h.events.failures == std::vector<std::string>{"limit_exceeded"} && h.events.pixelRequests.empty(),
+              "a tower that takes no video staged more than 256 MiB");
+  }
+}
+
 // Pixels that come in any order take their images' places: the start holds each image's in span order.
 void testAskedPixelsTakeTheirImagesPlaces() {
   test::EngineHarness h({.pages = 32});
@@ -3229,13 +3263,13 @@ void testBackToBackRequestsAboveStillPromoteAStarvedOne() {
 // a Background start promoted to Foreground waits for a lane, with none below
 // its own priority to take, and a Foreground start behind it takes a Normal
 // lane in its first pass, its prompt of 40 tokens, which joins the promoted
-// start's command, or of 600, too long to join it in the 512-row unit beside
-// the Foreground decode. On rc/1.7.5 only the first start that waited for a
-// lane sought one, and the Foreground start waited for a lane to end. On
-// 1.7.5 the 600-token one did: the promoted start led the plan, which left
-// it waiting for scheduling.
+// start's command, or of 540, too long to join it in the 512 rows G holds
+// beside the Foreground decode before any command was timed. On rc/1.7.5
+// only the first start that waited for a lane sought one, and the
+// Foreground start waited for a lane to end. On 1.7.5 one of 600 tokens did:
+// the promoted start led the plan, which left it waiting for scheduling.
 void testAStartBehindAPromotedOneTakesALaneBelowIt() {
-  for (const uint32_t prompt : {40u, 600u}) {
+  for (const uint32_t prompt : {40u, 540u}) {
     Starving s;
     for (uint64_t id = 2; id <= 4; ++id)
       s.submit(id, RequestPriority::Normal);
@@ -3510,7 +3544,7 @@ void checkResumePastItsBlocks(uint32_t firstRows) {
 
 void testResumePastItsBlocksCountsAnotherRequestsKv() {
   checkResumePastItsBlocks(2048);
-  checkResumePastItsBlocks(2047);
+  checkResumePastItsBlocks(2040);
 }
 
 void testPrefillCanCompleteTheRequest() {
@@ -3671,7 +3705,7 @@ void testInvalidConfigIsRefused() {
   refused([](EngineConfig &config) { config.spill.capable = true; },
           "a target that can spill needs its page and slot sizes");
   for (const double share : {-0.5, std::numeric_limits<double>::infinity(), std::numeric_limits<double>::quiet_NaN()})
-    refused([share](EngineConfig &config) { config.decodeShare = share; },
+    refused([share](EngineConfig &config) { config.scheduling.decodeShare = share; },
             "decode share must be nonnegative and finite");
 }
 
@@ -3868,6 +3902,7 @@ std::span<const test::TestCase> requestsTests() {
       {"testImageSpansKeyPrefixIdentity", testImageSpansKeyPrefixIdentity},
       {"testTheEngineAsksForTheImagePixelsItsStartNeeds", testTheEngineAsksForTheImagePixelsItsStartNeeds},
       {"testPixelStagingBoundsPendingStarts", testPixelStagingBoundsPendingStarts},
+      {"testVideoTowerStagesAWholeVideo", testVideoTowerStagesAWholeVideo},
       {"testAskedPixelsTakeTheirImagesPlaces", testAskedPixelsTakeTheirImagesPlaces},
       {"testACutCaptureLeavesAnOmittedImageItsPixelsToAskFor", testACutCaptureLeavesAnOmittedImageItsPixelsToAskFor},
       {"testAWaiterWithoutAnImagesPixelsStartsFromTheSharedPrefix",

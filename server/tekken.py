@@ -1,6 +1,7 @@
 """Mistral's v15 conversation encoding and byte-level streaming decoder."""
 
 import json
+from array import array
 from pathlib import Path
 
 import numpy as np
@@ -20,7 +21,7 @@ from tiktoken import Encoding
 from tokenizers import Tokenizer, decoders, models
 
 from .chat_format import TEKKEN
-from .chat_messages import image_urls
+from .chat_messages import media_urls
 from .errors import APIError, remaining_request_time
 from .frontend import RenderedPrompt, _head_tokens
 
@@ -70,6 +71,8 @@ class _TekkenValidator(MistralRequestValidatorV15):
 class Tekken:
     frames_text_parts = False
     reads_effort = True
+    reads_response_format = False
+    needs_tool_call_id = True
     thinking_end = None
     effort_names = {
         "minimal": "low",
@@ -97,6 +100,7 @@ class Tekken:
         )
         self.mistral.instruct_tokenizer.image_encoder = _placeholder
         self.tok = tok
+        self.bos_token_id = tok.bos_id
         self.eos_token_id = tok.eos_id
         special = {tok.id_to_piece(i): i for i in range(tok.num_special_tokens)}
         if (
@@ -224,9 +228,9 @@ class Tekken:
             raise APIError(400, "Unexpected image placeholders", "invalid_messages")
         return RenderedPrompt(
             text,
-            ids,
+            array("I", ids),
             images,
-            image_urls(messages),
+            media_urls(messages, "image_url"),
             positions,
             thinking and add_generation_prompt,
             len(suffix),

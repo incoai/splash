@@ -10,6 +10,7 @@ import tempfile
 import threading
 import time
 import unittest
+from array import array
 from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
@@ -318,7 +319,7 @@ class CrashTraceTest(unittest.TestCase):
             priority=wire.RequestPriority.FOREGROUND,
             remaining_deadline_micros=45_000_000,
             logical_max_output_tokens=16,
-            prompt_tokens=(1,) * 262_144,
+            prompt_tokens=array("I", (1,) * 262_144),
             seed=99,
         )
         for outcome in ("timeout", "protocol_error", "eof"):
@@ -494,7 +495,7 @@ class CrashTraceTest(unittest.TestCase):
             remaining_deadline_micros=45_000_000,
             logical_max_output_tokens=16,
             # Exceed pipe capacity to exercise successful partial writes too.
-            prompt_tokens=(1, 2, 3) * 100_000,
+            prompt_tokens=array("I", (1, 2, 3) * 100_000),
             sampling=wire.SamplingParameters(0.5, 0.25, 8),
             seed=99,
             constraint=wire.ConstraintMode.TOKEN_MASK,

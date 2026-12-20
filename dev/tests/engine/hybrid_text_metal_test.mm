@@ -2,7 +2,7 @@
 #include "TestChecks.hpp"
 #include "metal/Allocation.hpp"
 #include "metal/abi/LatentExperts.h"
-#include "model/Bfloat16.hpp"
+#include "Bfloat16.hpp"
 #include "model/LatentExpertStore.hpp"
 #include "model/NemoChonk.hpp"
 #include "model/ResidentDecoder.hpp"
@@ -25,8 +25,8 @@ namespace {
 
 using namespace splash::test;
 using namespace splash::metal;
-using splash::model::roundBfloat16;
-using splash::model::widenBfloat16;
+using splash::roundBfloat16;
+using splash::widenBfloat16;
 
 MetalBuffer zeros(MetalBackend &backend, uint64_t bytes) {
   auto b = sharedBuffer(backend, bytes);

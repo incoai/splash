@@ -92,12 +92,12 @@ def prepare_local_model(
 
     The directory links the files and never changes. Preparing the same
     files again returns it again, reading only their metadata, sizes and
-    times, and a vision tower's weights, which the engine prepares each time
-    (under a second); the first preparation reads each file outside the
-    Hugging Face cache once, for its digest. Once a file changes, or a
-    download moves the draft's default branch, preparing again returns
-    another directory: serve that one. The server holds the directory it
-    serves until it exits, and takes models_dir's installation lock to hold
+    modification times, and a vision tower's weights, which the engine
+    prepares each time (under a second); the first preparation reads each
+    file outside the Hugging Face cache once, for its digest. Once a file
+    changes, or a download moves the draft's default branch, preparing again
+    returns another directory: serve that one. The server holds the directory
+    it serves until it exits, and takes models_dir's installation lock to hold
     it when it starts, so it needs write access there; a directory a later
     preparation no longer returns is removed only once no server holds it,
     with the files of its Hub snapshots no other installation links, unless
@@ -425,17 +425,17 @@ def _entry(target, names):
 
 def _projector(mmproj, repo, family):
     """mmproj's name and header in repo, if it is a vision projector Splash
-    loads for family's tower (upstream.read_projector,
-    ModelFamily.projectors); a refusal names mmproj."""
+    loads for family's tower (upstream.read_projector, upstream.projector_fit);
+    a refusal names mmproj."""
     try:
         header, precision, kind = upstream.read_projector(repo, mmproj.name)
     except ModelError as error:
         raise models.VisionError(f"{mmproj}: {error}") from None
-    if precision not in family.projectors:
+    loads, description = upstream.projector_fit(header, precision, kind, family)
+    if not loads:
         raise models.VisionError(
-            f"{mmproj} ({kind}) is not a vision projector Splash loads for "
-            f"{family.name}, a clip model of {upstream.either(family.projectors)} "
-            "weights"
+            f"{mmproj} ({description}) is not a vision projector Splash loads "
+            f"for {family.name}, a {upstream.wanted_projector(family)}"
         )
     return mmproj.name, header
 

@@ -2,7 +2,7 @@
 // tile. Counts include the predictor cache and sparse index projections.
 // make benchmark-nano-q8 NANO_Q8_ARGS="8192 8"  (rows, timed rounds)
 #include "metal/abi/LatentExperts.h"
-#include "model/Bfloat16.hpp"
+#include "Bfloat16.hpp"
 #include "ops/HybridText.hpp"
 
 #include <algorithm>
@@ -17,7 +17,7 @@
 
 namespace {
 using namespace splash::metal;
-using splash::model::roundBfloat16;
+using splash::roundBfloat16;
 
 struct Shape {
   uint32_t inputs, outputs, calls;

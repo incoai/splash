@@ -5,8 +5,9 @@
 // uses. The stores are an expert size's slots (model::ExpertStore), whose
 // keys are experts, and a layer of the hot block cache of spilled K/V
 // (model::KvBlockCache), whose keys are blocks' tier copies. A load is a
-// number that grows from load to load; a long prefill chunk's (`chunk`)
-// routes nearly every expert of its block, a scan of them.
+// number that grows from load to load; one of so many rows that it routes
+// nearly every expert of its block (`chunk`: a long prefill chunk's, or a
+// wide decode step's) is a scan of them.
 //
 // Adaptive replacement (ARC, Megiddo and Modha, FAST 2003): the slots of
 // keys used once lately (T1) and of those used again since (T2), each
@@ -20,7 +21,8 @@
 // layers would keep none (each cycle's experts of a layer gone before the
 // next cycle routes them again). A long chunk's routes are a scan: its
 // misses enter T1 at its least recently used end and leave no ghost, and its
-// hits move nothing, so a prompt does not flush what decode steps route.
+// hits move nothing, so a prompt does not flush what decode steps route, nor
+// a wide decode step the experts the next one finds.
 //
 // The keys of the slots and of the ghosts are in flat tables, and the ghosts
 // in lists over arrays as many as the slots: a claim allocates nothing, and

@@ -119,8 +119,8 @@ const WeightFileRecord &WeightFile::record() const noexcept {
 }
 
 ops::NormWeights readNorm(WeightFile &file, uint32_t width, bool float32,
-                          std::string_view label) {
-    ops::NormWeights norm{{}, float32};
+                          std::string_view label, double epsilon) {
+    ops::NormWeights norm{{}, float32, epsilon};
     norm.buffer = file.section(norm.bytes(width), label);
     return norm;
 }

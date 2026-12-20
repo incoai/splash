@@ -103,7 +103,7 @@ std::vector<CachedSpans::Span> TableReader::Planes::reopen() {
   };
   for (gguf::TensorRows &rows : table.sources) {
     for (const SourceTensor **tensor : {&rows.safetensors.codes, &rows.safetensors.scales, &rows.safetensors.biases,
-                                        &rows.safetensors.bfloat16})
+                                        &rows.safetensors.bfloat16, &rows.safetensors.offsets})
       *tensor = plane(*tensor);
     // A table's rows as stored or its E4M3 values read from the tensor's file.
     if (rows.file && cached(rows.file) != rows.file) {

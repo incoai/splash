@@ -21,6 +21,7 @@ from server import frontend, json_codec, serve_options
 from server import server as api
 from server.dialects import responses as responses_dialect
 from server.errors import RequestValidationError
+from server.tool_schema import ResponsesTool
 
 
 class HttpBodyBudgetTests(unittest.TestCase):
@@ -464,7 +465,8 @@ class HttpBodyBudgetTests(unittest.TestCase):
         job = SimpleJob()
         schema = {"type": "string", "description": "x" * 300}
         job.tool_policy = SimpleNamespace(
-            schemas={"tool": schema}, namespaces={"tool": ("ns", "tool")}
+            schemas={"tool": schema},
+            responses_tools={"tool": ResponsesTool("ns", "tool", False)},
         )
         job.response_format = {"type": "json_schema", "json_schema": {"schema": schema}}
         reservation = api.RequestBodyReservation(admission, 2048)

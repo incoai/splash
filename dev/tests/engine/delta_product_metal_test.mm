@@ -1,6 +1,6 @@
 #include "TestBuffers.hpp"
 #include "TestChecks.hpp"
-#include "model/Bfloat16.hpp"
+#include "Bfloat16.hpp"
 #include "ops/DeltaProduct.hpp"
 
 #include <algorithm>
@@ -16,8 +16,8 @@ namespace {
 
 using namespace splash::ops;
 using namespace splash::test;
-using splash::model::roundBfloat16;
-using splash::model::widenBfloat16;
+using splash::roundBfloat16;
+using splash::widenBfloat16;
 using splash::metal::CommandGraph;
 using splash::metal::MetalBackend;
 using splash::metal::MetalBuffer;

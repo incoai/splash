@@ -188,8 +188,8 @@ dense_attention<dimensions>(device bfloat *, device bfloat *, device bfloat *, \
                             device bfloat *, constant DenseAttentionParams &, \
                             uint2, uint);
 
-// Qwen3.5's vision tower's heads of 72, Inkling 2's of 64.
+// Qwen3.5's vision tower's heads of 72, Inkling 2's of 64, Muse Glimmer 1.5's of 96, Pixtral's of 128.
 DENSE_ATTENTION_KERNEL(72)
 DENSE_ATTENTION_KERNEL(64)
-
+DENSE_ATTENTION_KERNEL(96)
 DENSE_ATTENTION_KERNEL(128)

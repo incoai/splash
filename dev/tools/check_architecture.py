@@ -112,6 +112,8 @@ CONCRETE_MODEL_HEADERS = (
     "model/Inkling2LoopSteps.hpp",
     "model/Inkling2LoopTarget.hpp",
     "model/ModelFactory.hpp",
+    "model/MuseGlimmer.hpp",
+    "model/MuseGlimmerTarget.hpp",
     "model/NemoChonk.hpp",
     "model/ResidentDecoder.hpp",
     "model/Qwen3_6Moe.hpp",
@@ -231,7 +233,7 @@ NOTE_ALLOWANCE: dict[str, int] = {
 }
 # runtime/engine's production lines, which go down unless the owner raises
 # them; why each raise was made is in the git log of this line.
-ENGINE_LINE_BUDGET = 36_500
+ENGINE_LINE_BUDGET = 37_316
 C_LIKE_SUFFIXES = SOURCE_SUFFIXES | {".swift"}
 HASH_COMMENT_SUFFIXES = {"", ".sh", ".bash", ".fish", ".mk", ".yml", ".yaml", ".toml"}
 C_LIKE_COMMENT = re.compile(

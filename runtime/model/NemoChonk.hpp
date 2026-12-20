@@ -64,7 +64,7 @@ struct NemoLaneSubmit final {
   uint32_t externalProposals = 0;
 };
 
-// Resident causal text model supporting up to ExecutionLimits::maximumBatchWidth
+// Resident causal text model supporting up to NemoChonk::maximumLanes
 // concurrent lanes. Each lane owns its recurrent state and final logits.
 class NemoChonk final {
 public:
@@ -72,6 +72,7 @@ public:
   static constexpr uint32_t hiddenWidth = WIDE_WIDTH;
   static constexpr uint32_t vocabulary = 262144;
   static constexpr uint32_t maximumContext = 1048576;
+  static constexpr uint32_t maximumLanes = 8;
   static constexpr uint32_t predictionDepth = 3;
   static constexpr uint32_t firstTextToken = 1000;
   static constexpr uint32_t compactDraftRows = vocabulary / 2;

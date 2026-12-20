@@ -12,7 +12,9 @@
 // ops::DraftAttention accepts, each of 128-dimension heads, as
 // X(query heads, KV heads, query rows, query heads per group, suffix, KV suffix):
 // the suffix ends the names of a variant's kernels and the KV suffix those of
-// its context writers, which read the KV heads alone.
+// its context writers, which read the KV heads alone. The first pair's kernels
+// that compute q/k norms (prepare and context writers) are also compiled for
+// norms of epsilon 1e-5 (_e5, metal/abi/ExecutionGeometry.h).
 //   - 32Q / 8KV, 8 query rows, 4Q/group (M=32, 8 groups)
 //   - 16Q / 2KV, 8 query rows, 4Q/group (M=32, 4 groups)
 //   - 24Q / 8KV, 16 query rows, 3Q/group (M=48, 8 groups; TensorFold NemoChonk)
@@ -70,7 +72,7 @@ inline constexpr uint32_t draft_dynamic_width(uint32_t hidden,
 }
 
 // The batched draft kernels' grids cover exactly the dispatch's lanes:
-// per-lane arrays hold those lanes, and entries past them are zero and unread.
+// per-lane arrays hold those lanes, and entries past them are unread.
 
 // A convolution stage (finish: the second, with the residual) of a draft
 // `hidden` wide, a whole number of convolution groups, with `taps` (2 or 4)

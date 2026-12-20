@@ -5,6 +5,7 @@ import json
 import re
 import tempfile
 import unittest
+from array import array
 from pathlib import Path
 
 from llguidance import LLMatcher
@@ -232,6 +233,8 @@ class TekkenTest(unittest.TestCase):
             ]
         )
         inst = self.tokenizer.convert_tokens_to_ids("[INST]")
+        self.assertIs(type(job.prompt_tokens), array)
+        self.assertEqual(job.prompt_tokens.typecode, "I")
         self.assertGreater(job.head_tokens, 0)
         self.assertEqual(job.prompt_tokens[job.head_tokens], inst)
 

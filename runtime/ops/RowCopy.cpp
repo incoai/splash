@@ -14,7 +14,16 @@ constexpr uint32_t kThreads = metal::CommandGraph::kDefaultThreads;
 // The bytes from a buffer's start to the end of `rows` rows of `width`
 // values of `region`, which the copy reads or writes.
 uint64_t regionBytes(RowRegion region, uint32_t rows, uint32_t width) {
-  return rowBytes(uint64_t{region.row} + rows, region.stride, uint64_t{region.column} + width, 2);
+  return rowBytes(uint64_t{region.row} + rows, region.stride, uint64_t{region.column} + width,
+                  elementBytes(region.element));
+}
+
+// The kernel of a copy between `from`'s elements and `to`'s
+// (kernels/shared/row_copy.metal).
+const char *copyKernel(FloatOutput from, FloatOutput to) {
+  constexpr FloatOutput bf16 = FloatOutput::BFloat16;
+  if (from == to) return from == bf16 ? "copy_rows_bf16" : "copy_rows_f32";
+  return from == bf16 ? "copy_rows_bf16_f32" : "copy_rows_f32_bf16";
 }
 
 } // namespace
@@ -31,7 +40,7 @@ void RowCopy::add(metal::CommandGraph &graph, metal::MetalBuffer source,
                              from.stride, from.column, to.row,
                              to.stride,   to.column};
   // One thread per value.
-  graph.add("copy_rows_bf16", {std::move(source), std::move(destination)},
+  graph.add(copyKernel(from.element, to.element), {std::move(source), std::move(destination)},
             params, {(uint64_t{rows} * width + kThreads - 1) / kThreads, 1, 1},
             {kThreads, 1, 1});
 }

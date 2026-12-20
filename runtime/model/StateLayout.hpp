@@ -68,6 +68,20 @@ struct GdnStateLayout final {
   [[nodiscard]] constexpr uint64_t cellBytes() const noexcept {
     return convolutionBytes() + recurrentBytes() + alignUp(auxiliaryBytes);
   }
+  // A decode tape's k and v rows' width: half the convolution's channels and
+  // the values together, since q is as wide as k (requireQwenLayout), and
+  // the values are recurrentGroups x recurrentRows wide.
+  [[nodiscard]] constexpr uint32_t tapeKvWidth() const noexcept {
+    return (convolutionChannels + recurrentGroups * recurrentRows) / 2;
+  }
+  // One layer's decode tape (ops::gdnTapeLayerBytes).
+  [[nodiscard]] constexpr uint64_t tapeLayerBytes() const noexcept {
+    return gdn_tape_layer_bytes(convolutionChannels, tapeKvWidth(), recurrentGroups);
+  }
+  [[nodiscard]] constexpr uint64_t tapeBytes() const noexcept { return alignUp(uint64_t{layers} * tapeLayerBytes()); }
+  // A lane's cell: the state, then the decode tape of the step that writes
+  // the cell, which the lane's next step folds from as it reads the cell.
+  [[nodiscard]] constexpr uint64_t runningCellBytes() const noexcept { return cellBytes() + tapeBytes(); }
   // A cached state's recurrent layer: the codes and scales of every value
   // head's rows (ops::StateCodec), or a lane's layer.
   [[nodiscard]] constexpr uint64_t cachedRecurrentLayerBytes() const noexcept {
@@ -131,10 +145,12 @@ struct DraftStateLayout final {
   bool operator==(const DraftStateLayout &) const = default;
 };
 
-// A lane holds two GDN cells, its draft rings and their context window; a
-// cached state one cached cell (GdnStateLayout::cachedCellBytes) and the
-// window, from which a restore that needs the rings computes them again. A
-// cell of no bytes takes no memory (QwenGdnCell).
+// A lane holds two GDN cells, each with its decode tape
+// (GdnStateLayout::runningCellBytes), its draft rings and their context
+// window; a cached state one cached cell (GdnStateLayout::cachedCellBytes),
+// which holds no tape, and the window, from which a restore that needs the
+// rings computes them again. A cell of no bytes takes no memory
+// (QwenGdnCell).
 struct CompositeStateLayout final {
   static constexpr uint32_t kLaneGdnCells = 2;
 
@@ -145,7 +161,7 @@ struct CompositeStateLayout final {
     return target.valid() && draft.valid();
   }
   [[nodiscard]] constexpr uint64_t laneBytes() const noexcept {
-    return kLaneGdnCells * target.cellBytes() + draft.ringBytes() +
+    return kLaneGdnCells * target.runningCellBytes() + draft.ringBytes() +
            draft.windowBytes();
   }
   [[nodiscard]] constexpr uint64_t cachedBytes() const noexcept {

@@ -15,7 +15,8 @@ that another engine writes in its layout:
   the same way.
 
 Records are matched by the tokens of their prefixes, so the two dumps may hold
-them in any order; the candidate must hold every prefix of the reference. Per
+distinct prefixes in any order. Repeated scores of the same prefix match in
+occurrence order; the candidate must hold every reference occurrence. Per
 record it computes the KL divergence of the candidate's softmax from the
 reference's in fp64, whether their most likely tokens agree, and the change in
 the negative log likelihood of the token the sequence goes on with. It prints
@@ -29,13 +30,14 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from collections import Counter
 from pathlib import Path
 
 import numpy as np
 
 
 def read_dump(directory: Path) -> tuple[dict, np.ndarray]:
-    """A dump's records by the tokens of their prefix, each the row of its
+    """A dump's records by prefix tokens and occurrence, each the row of its
     logits and the token its sequence goes on with, and the logits rows."""
     sequences = [
         tuple(int(token) for token in line.split())
@@ -51,11 +53,14 @@ def read_dump(directory: Path) -> tuple[dict, np.ndarray]:
         raise ValueError(f"{directory}: logits.f32 does not hold one row per record")
     rows = logits.reshape(len(records), -1)
     keyed = {}
+    occurrences = Counter()
     for row, (sequence, prefix) in enumerate(records):
         tokens = sequences[sequence]
         if not 0 < prefix < len(tokens):
             raise ValueError(f"{directory}: record {row} is no proper prefix")
-        keyed[tokens[:prefix]] = (row, tokens[prefix])
+        key = tokens[:prefix]
+        keyed[key, occurrences[key]] = (row, tokens[prefix])
+        occurrences[key] += 1
     return keyed, rows
 
 
@@ -107,7 +112,11 @@ def main(argv=None) -> int:
     parser.add_argument("--min-top1", type=float, help="least top-1 agreement")
     parser.add_argument("--max-mean-kl", type=float, help="largest mean KL")
     parser.add_argument("--max-p99-kl", type=float, help="largest p99 KL")
-    parser.add_argument("--json", type=Path, help="also write the summary here")
+    parser.add_argument(
+        "--json",
+        type=Path,
+        help="also write the summary here, with null for non-finite metrics",
+    )
     args = parser.parse_args(argv)
     summary = compare(args.reference, args.candidate)
     failures = [
@@ -125,9 +134,12 @@ def main(argv=None) -> int:
         )
         if bound is not None and not passes(summary[key], bound)
     ]
-    summary["failures"] = failures
     if args.json:
-        args.json.write_text(json.dumps(summary, indent=2) + "\n")
+        report = {
+            key: value if np.isfinite(value) else None for key, value in summary.items()
+        }
+        report["failures"] = failures
+        args.json.write_text(json.dumps(report, indent=2, allow_nan=False) + "\n")
     print(
         f"{summary['records']} prefixes: top-1 agreement {summary['top1_agreement']:.4f}, "
         f"KL mean {summary['kl_mean']:.3e} median {summary['kl_median']:.3e} "

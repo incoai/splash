@@ -1,4 +1,5 @@
 #include "engine/NativeArguments.hpp"
+#include "Supervision.hpp"
 #include "model/NemoChonk.hpp"
 
 #include <charconv>
@@ -56,6 +57,17 @@ double parseDecodeShare(std::string_view value) {
   if (!parseFinite(value, result) || result < 0.0)
     throw UsageError("--decode-share requires a nonnegative number");
   return result;
+}
+
+// G in whole milliseconds from 1 to the loop-stall budget
+// (supervision::kLoopStall), past which the server takes a silent engine for
+// hung.
+double parseDecodeGap(std::string_view value) {
+  uint32_t milliseconds = 0;
+  if (!parsePositive(value, milliseconds) || milliseconds > supervision::kLoopStall.count())
+    throw UsageError("--decode-gap requires whole milliseconds in [1, " +
+                     std::to_string(supervision::kLoopStall.count()) + "]");
+  return milliseconds;
 }
 
 // BYTES|auto|off, as the server writes the memory of a store of streamed
@@ -130,8 +142,13 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv) {
       result.exactCachedStates = value == "exact";
     } else if (option == "--decode-share") {
       result.decodeShare = parseDecodeShare(value);
+    } else if (option == "--decode-gap") {
+      result.decodeGapMilliseconds = parseDecodeGap(value);
     } else if (option == "--max-image-patches") {
       result.maxImagePatches = parseMaxImagePatches(value);
+    } else if (option == "--max-video-bytes") {
+      if (!parsePositive(value, result.maxVideoBytes))
+        throw UsageError("--max-video-bytes requires a positive integer byte count");
     } else if (option == "--persistent-cache") {
       if (value != "on" && value != "off")
         throw UsageError("--persistent-cache requires on or off");
@@ -223,6 +240,9 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv) {
   if (result.residentTarget) {
     if (loopAdapter || result.persistentCache)
       throw UsageError("this target runs without a loop adapter or persistent cache");
+    if (result.lanes > model::NemoChonk::maximumLanes)
+      throw UsageError("--max-concurrent-requests requires an integer in [1, " +
+                       std::to_string(model::NemoChonk::maximumLanes) + "] for this target");
     if (result.maxContext > model::NemoChonk::maximumContext)
       throw UsageError("MAX_CONTEXT exceeds the target's native context");
     if (!result.maxContext) result.maxContext = model::NemoChonk::maximumContext;
