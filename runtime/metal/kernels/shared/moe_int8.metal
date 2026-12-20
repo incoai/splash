@@ -50,10 +50,15 @@ inline void moe_int8_sums(device const char *codes, device const float2 *scales,
 #pragma unroll
     for (ushort f = 0; f < Fragments; ++f)
 #pragma unroll
-      for (ushort e = 0; e < kInt8Elements; ++e) {
-        const uint2 offset = MatmulLaneQuads::offset(e, kInt8Runs);
-        const uint row = coord.y + GGUF_FRAGMENT_ROWS * f + offset.y;
-        if (row < rows) fn(row, uint(coord.x + offset.x), sums[f][e]);
+      for (uint r = 0; r < 2; ++r) {
+        const uint row = coord.y + GGUF_FRAGMENT_ROWS * f + r * 8;
+        if (row >= rows) continue;
+#pragma unroll
+        for (uint h = 0; h < 2; ++h) {
+          const uint base = h * 8 + r * 4;
+          fn(row, uint(coord.x + h * MatmulLaneQuads::Stride),
+             float4(sums[f][base + 0], sums[f][base + 1], sums[f][base + 2], sums[f][base + 3]));
+        }
       }
   };
   if (rows <= GGUF_FRAGMENT_ROWS) run(integral_constant<ushort, 1>());
@@ -78,7 +83,7 @@ kernel void moe_expert_int8_gate_up(device const char *codes [[buffer(0)]], devi
                                     constant ulong *chunks [[buffer(16)]], uint2 group [[threadgroup_position_in_grid]],
                                     ushort lane [[thread_index_in_simdgroup]],
                                     ushort simd_group [[simdgroup_index_in_threadgroup]]) {
-  threadgroup bfloat parked[2][GGUF_PREFILL_INT8_ROWS][GGUF_PREFILL_INT8_GROUP];
+  alignas(bfloat4) threadgroup bfloat parked[2][GGUF_PREFILL_INT8_ROWS][GGUF_PREFILL_INT8_GROUP];
   const uint t = moe_first_tile(tile_count, p.tiles) + group.y;
   if (t >= moe_end_tile(tile_count, p.tiles)) return;
   const MoeTileDescriptor tile = tiles[t];
@@ -89,8 +94,9 @@ kernel void moe_expert_int8_gate_up(device const char *codes [[buffer(0)]], devi
   moe_int8_sums<F>(codes, scales, p.input_rows,
                    [&](uint row) { return grouped_routes[tile.first_row + row] / p.routes_per_row; }, tile.rows,
                    p.input_size, s, group.x * GGUF_TILE_COLUMNS + half_tile * kInt8FragN, lane,
-                   [&](uint row, uint column, float v) {
-                     parked[up][row][half_tile * kInt8FragN + column] = bfloat(v * scale);
+                   [&](uint row, uint column, float4 v) {
+                     *reinterpret_cast<threadgroup bfloat4 *>(&parked[up][row][half_tile * kInt8FragN + column]) =
+                         bfloat4(v * scale);
                    });
   threadgroup_barrier(mem_flags::mem_threadgroup);
   for (uint pair = simd_group; 2 * pair < tile.rows; pair += 2 * GGUF_PREFILL_INT8_SIMDGROUPS) {
@@ -130,8 +136,10 @@ kernel void moe_expert_int8_down(device const char *codes [[buffer(0)]], device 
   for (uint i = 0; i < across; ++i) {
     const uint column0 = (group.x * across + i) * GGUF_TILE_COLUMNS + simd_group * kInt8FragN;
     moe_int8_sums<F>(codes, scales, p.routes, [&](uint row) { return tile.first_row + row; }, tile.rows,
-                     p.down.input_size, s, column0, lane, [&](uint row, uint column, float v) {
-                       output[ulong(tile.first_row + row) * p.down.output_size + column0 + column] = bfloat(v * scale);
+                     p.down.input_size, s, column0, lane, [&](uint row, uint column, float4 v) {
+                       *reinterpret_cast<device bfloat4 *>(
+                           output + ulong(tile.first_row + row) * p.down.output_size + column0 + column) =
+                           bfloat4(v * scale);
                      });
   }
 }

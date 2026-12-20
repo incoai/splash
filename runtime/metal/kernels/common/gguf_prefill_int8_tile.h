@@ -267,14 +267,39 @@ inline void prefill_int8_tile(device const char *codes, device const float2 *sca
                             p.input_size / GGUF_PREFILL_INT8_GROUP, 1, lane, cf);
   const ushort2 coord = MatmulLaneQuads::at(lane);
   const uint m_base = row_base + coord.y, n_run = col_base + coord.x;
+  // out_stride and out_offset are multiples of GGUF_TILE_COLUMNS (64) and n_run is a multiple of 4, so each
+  // MatmulLaneQuads 4-column run is 4-element aligned (8 bytes for bf16, 16 for fp32).
 #pragma unroll
   for (int i = 0; i < kInt8RowFrags; ++i)
 #pragma unroll
-    for (ushort e = 0; e < kInt8Elements; ++e) {
-      const uint2 offset = MatmulLaneQuads::offset(e, kInt8Runs);
-      const uint m = m_base + i * GGUF_FRAGMENT_ROWS + offset.y;
+    for (uint r = 0; r < 2; ++r) {
+      const uint m = m_base + i * GGUF_FRAGMENT_ROWS + r * 8;
       if (m >= p.rows) continue;
-      const ulong o = ulong(m) * p.out_stride + p.out_offset + n_run + offset.x;
-      output[o] = gguf_epilogue<Ep, Out>(cf[i][e], aux, o);
+      const ulong row_o = ulong(m) * p.out_stride + p.out_offset + n_run;
+#pragma unroll
+      for (uint h = 0; h < 2; ++h) {
+        const ulong o = row_o + h * MatmulLaneQuads::Stride;
+        const uint base = h * 8 + r * 4;
+        vec<Out, 4> out_v;
+        if constexpr (Ep == EpResidual || Ep == EpUpWithGate) {
+          const bfloat4 av = *((device const bfloat4 *)(aux + o));
+#pragma unroll
+          for (uint j = 0; j < 4; ++j) {
+            float v = cf[i][base + j];
+            if constexpr (Ep == EpResidual) v += float(av[j]);
+            else v = float(bfloat(v)) * splash_silu(float(av[j]));
+            out_v[j] = Out(v);
+          }
+        } else {
+#pragma unroll
+          for (uint j = 0; j < 4; ++j) {
+            float v = cf[i][base + j];
+            if constexpr (Ep == EpHyperLow)
+              v = splash_silu(float(bfloat(v)) / float(HYPER_CONNECTION_MAXIMUM_STREAMS));
+            out_v[j] = Out(v);
+          }
+        }
+        *((device vec<Out, 4> *)(output + o)) = out_v;
+      }
     }
 }
