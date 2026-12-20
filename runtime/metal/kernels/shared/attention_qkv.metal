@@ -54,12 +54,11 @@
       uint lane [[thread_index_in_simdgroup]],                                                               \
       uint simd_group [[simdgroup_index_in_threadgroup]]) {                                                  \
     threadgroup float reductions[HeadDim / 32];                                                              \
-    threadgroup bfloat normalized[HeadDim];                                                                  \
     SPLASH_STORE_MAXIMA_##CacheElement(HeadDim)                                                              \
     full_qkv_storage_phase<QHeads, KHeads, HeadDim, 0, Gated, W, CacheElement, __VA_ARGS__>(                 \
         qkv, q_norm, k_norm, nullptr, nullptr, queries,                                                      \
         splash_attention_page_table(page_tables, params, group.z), layout, params,                           \
-        reductions, normalized, maxima, group, thread_index, lane, simd_group);                              \
+        reductions, nullptr, maxima, group, thread_index, lane, simd_group);                                 \
   }
 // Each geometry's instances for its pages' formats and the norm types its
 // families load: bf16 (an MLX target's) and F32, or F32 alone for the Qwen4

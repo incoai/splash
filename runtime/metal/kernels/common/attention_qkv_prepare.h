@@ -62,24 +62,31 @@ inline void full_qkv_storage_phase(
 
   float element = float(source[thread_index]);
   const bfloat value = query ? bfloat(0.0f) : source[KWidth + thread_index];
+  const float w = float(weight[thread_index]);
+  float cosine = 0.0f, sine = 0.0f;
+  if constexpr (RotaryPairs != 0) {
+    if (thread_index < 2 * RotaryPairs) {
+      const uint pair = thread_index % RotaryPairs;
+      cosine = rope_cos[packed * RotaryPairs + pair];
+      sine = rope_sin[packed * RotaryPairs + pair];
+    }
+  }
   const float inverse = rms_inverse_of_sums<HeadDim / 32, Epsilon>(element * element, HeadDim,
                                                                    reductions, thread_index, lane,
                                                                    simd_group);
-  const bfloat norm_value = bfloat(element * inverse * float(weight[thread_index]));
-  // The thread's dimension of the head: a rotated pair's first or second
-  // half, or the rest as normalized (NoPE skips the threadgroup round-trip).
-  bfloat result = norm_value;
+  bfloat result = bfloat(element * inverse * w);
   if constexpr (RotaryPairs != 0) {
-    normalized[thread_index] = norm_value;
+    if (thread_index < 2 * RotaryPairs)
+      normalized[thread_index] = result;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (thread_index < 2 * RotaryPairs) {
       const uint pair = thread_index % RotaryPairs;
       const float first = float(normalized[pair]), second = float(normalized[pair + RotaryPairs]);
-      const float cosine = rope_cos[packed * RotaryPairs + pair];
-      const float sine = rope_sin[packed * RotaryPairs + pair];
       result = thread_index < RotaryPairs ? bfloat(first * cosine - second * sine)
                                           : bfloat(second * cosine + first * sine);
     }
+  } else {
+    static_cast<void>(normalized);
   }
   if (query) {
     const uint kv_head = head_index / (QHeads / KHeads), local_head = head_index % (QHeads / KHeads);
