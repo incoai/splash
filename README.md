@@ -132,7 +132,7 @@ The server listens on localhost without authentication by default. For LAN
 access, authentication, browser apps on other origins, and other options, see
 [server configuration](docs/server.md#server-configuration) or
 `splash serve --help`.
-[Many requests at once](docs/server.md#many-requests-at-once) ·
+[Concurrent requests](docs/server.md#many-requests-at-once) ·
 [KV precision](docs/server.md#kv-cache-precision) ·
 [SSD cache](docs/server.md#ssd-cache) ·
 [Advanced memory settings](docs/server.md#memory-and-context)
