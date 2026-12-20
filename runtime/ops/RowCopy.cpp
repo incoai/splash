@@ -3,6 +3,7 @@
 #include "metal/abi/RowCopy.h"
 #include "ops/BufferExtent.hpp"
 
+#include <algorithm>
 #include <stdexcept>
 #include <utility>
 
@@ -39,10 +40,12 @@ void RowCopy::add(metal::CommandGraph &graph, metal::MetalBuffer source,
   const RowCopyParams params{rows,        width,     from.row,
                              from.stride, from.column, to.row,
                              to.stride,   to.column};
-  // One thread per value.
+  // Four values per thread on a 2D (column-quad, row) grid.
+  const uint64_t quads = (uint64_t{width} + 3) / 4;
+  const uint64_t threads = std::min<uint64_t>(kThreads, quads);
   graph.add(copyKernel(from.element, to.element), {std::move(source), std::move(destination)},
-            params, {(uint64_t{rows} * width + kThreads - 1) / kThreads, 1, 1},
-            {kThreads, 1, 1});
+            params, {(quads + threads - 1) / threads, rows, 1},
+            {static_cast<uint32_t>(threads), 1, 1});
 }
 
 } // namespace splash::ops
