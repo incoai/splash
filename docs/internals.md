@@ -1928,13 +1928,15 @@ M5 Ultra after 128K and 512K tokens, and cold prefill with the int8 projections 
 (`--disable-ane`). The weights' rounding changes logits; those runs take the int8 projections'
 persistent cache namespace.
 
-The same switch moves Glimmer's layer projections of Q8_0 alone onto a walk of their own
-(`Projection::enableGlimmerFormats`, `kernels/common/glimmer_int8.h`): the quantizer writes each
-32-row tile's codes as consecutive input quads of four rows a word, so a lane's eight weight
-bytes, as the plane holds them, meet their inputs in one K32 product a fragment. The sums are
-the stock kernel's bits. Q6_K, Q5_K and Q8_0 beside them keep the stock plans: their int8 walks
-measured slower than the bf16 tile. Decode and bf16 activations keep the stock plans too, and
-no other model opts in.
+The same switch moves Glimmer's layer projections of Q8_0 alone, and of af4g64 and af5g64
+alone, onto walks of their own (`Projection::enableGlimmerFormats`). A Q8_0 projection takes
+packed codes (`kernels/common/glimmer_int8.h`): the quantizer writes each 32-row tile's codes as
+consecutive input quads of four rows a word, so a lane's eight weight bytes, as the plane holds
+them, meet their inputs in one K32 product a fragment. af4g64 loads a lane's codes as one vector
+a group, and a mixed affine QKV runs one quantization and a dispatch a format. Every output is
+the stock kernels' bits. Q6_K, Q5_K, af6g64 and mixed GGUF projections keep the stock plans:
+their int8 walks measured slower than the bf16 tile, at 2,048 rows or below 512. Decode and
+bf16 activations keep the stock plans too, and no other model opts in.
 
 A MoE target's experts run on the same tile in such a chunk where every block's experts are
 resident, its routing is one the passes compile (one or two shared slices and SiLU's activation:

@@ -244,8 +244,9 @@ struct ProjectionLora final {
 // repeated in every block can use four affine groups of 64 per block, exactly.
 [[nodiscard]] bool uniformQ4KHeaders(std::span<const uint8_t> headers) noexcept;
 
-// Muse Glimmer 1.5's own int8 prefill walks (Projection::enableGlimmerFormats): Q8_0 on packed codes.
-enum GlimmerFormat : uint32_t { GlimmerQ80 = 1 };
+// Muse Glimmer 1.5's own int8 prefill walks (Projection::enableGlimmerFormats): Q8_0 on packed codes, and af4g64
+// on vector loads, beside af5g64 in a mixed QKV in one pass.
+enum GlimmerFormat : uint32_t { GlimmerQ80 = 1, GlimmerAffine = 2 };
 
 // A projection of outputSize x inputSize. Its segments tile its leading
 // output columns in order: each takes every input and starts where the
@@ -288,7 +289,7 @@ public:
   // Only the Glimmer loader opts in. Planning reserves the codes and scales
   // by format. Execution additionally requires verification of every header.
   void enableQ4KPrefill() noexcept;
-  // Only the Glimmer loader opts in: a projection of Q8_0 alone (GlimmerFormat).
+  // Only the Glimmer loader opts in: a projection of Q8_0 alone, or of af4g64 and af5g64 alone (GlimmerFormat).
   void enableGlimmerFormats() noexcept;
   [[nodiscard]] uint32_t glimmerFormats() const noexcept { return rotation ? 0 : glimmerFormats_; }
   [[nodiscard]] bool packedInt8() const noexcept { return glimmerFormats() & GlimmerQ80; }

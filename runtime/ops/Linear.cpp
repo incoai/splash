@@ -82,9 +82,14 @@ bool uniformQ4KHeaders(std::span<const uint8_t> headers) noexcept {
 void Projection::enableGlimmerFormats() noexcept {
   glimmerFormats_ = 0;
   if (rotation || !inputSize || inputSize % GGUF_PREFILL_INT8_GROUP || weights_.segments.empty()) return;
-  for (const auto &s : weights_.segments)
-    if (s.layout != QuantizedSegment::Layout::Planes || s.inputSize != inputSize || s.formatId != GGUF_FMT_Q80) return;
-  glimmerFormats_ = GlimmerQ80;
+  bool q8 = false, affine = false;
+  for (const auto &s : weights_.segments) {
+    if (s.layout != QuantizedSegment::Layout::Planes || s.inputSize != inputSize) return;
+    if (s.formatId == GGUF_FMT_Q80) q8 = true;
+    else if (s.formatId == GGUF_FMT_AF4G64 || s.formatId == GGUF_FMT_AF5G64) affine = true;
+    else return;
+  }
+  if (q8 != affine) glimmerFormats_ = q8 ? GlimmerQ80 : GlimmerAffine;
 }
 
 void Projection::enableQ4KPrefill() noexcept {

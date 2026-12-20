@@ -218,7 +218,7 @@ void int8ActivationsSetting() {
   }
 }
 
-// Muse Glimmer 1.5's walks (Projection::enableGlimmerFormats): Q8_0 alone takes them,
+// Muse Glimmer 1.5's walks (Projection::enableGlimmerFormats): Q8_0 alone and affine groups of 64 alone take them,
 // reserved and live plans pick the same scratch sizes without reading weight bytes, compact reads and leading inputs
 // keep them, and bf16 activations, decode and every other format or mix keep the stock plans.
 void glimmerFormatPlans() {
@@ -260,14 +260,18 @@ void glimmerFormatPlans() {
       }
     }
   };
-  for (auto [n, k] : {LinearMatrix{8704, 6656}, {6656, 4096}, {19968, 6656}, {6656, 19968}})
-    check(weights(k, {{GGUF_FMT_Q80, n}}), GlimmerQ80, true);
-  auto down = weights(19968, {{GGUF_FMT_Q80, 6656}});
-  down.enableGlimmerFormats();
-  require(down.leadingInputs(17408).glimmerFormats() == down.glimmerFormats(), "lost leading input layout");
+  for (uint32_t f : {GGUF_FMT_Q80, GGUF_FMT_AF4G64, GGUF_FMT_AF5G64}) {
+    for (auto [n, k] : {LinearMatrix{8704, 6656}, {6656, 4096}, {19968, 6656}, {6656, 19968}})
+      check(weights(k, {{f, n}}), f == GGUF_FMT_Q80 ? GlimmerQ80 : GlimmerAffine, true);
+    auto down = weights(19968, {{f, 6656}});
+    down.enableGlimmerFormats();
+    require(down.leadingInputs(17408).glimmerFormats() == down.glimmerFormats(), "lost leading input layout");
+  }
+  check(weights(6656, {{GGUF_FMT_AF5G64, 4096}, {GGUF_FMT_AF4G64, 4096}, {GGUF_FMT_AF5G64, 256},
+                       {GGUF_FMT_AF5G64, 256}}),
+        GlimmerAffine, true);
   for (auto parts : {std::initializer_list<std::pair<uint32_t, uint32_t>>{{GGUF_FMT_Q6K, 6656}},
                      {{GGUF_FMT_Q5K, 6656}},
-                     {{GGUF_FMT_AF4G64, 6656}},
                      {{GGUF_FMT_AF4G64, 8192}, {GGUF_FMT_AF5G64, 256}, {GGUF_FMT_AF6G64, 256}},
                      {{GGUF_FMT_Q80, 4096}, {GGUF_FMT_Q6K, 4096}, {GGUF_FMT_Q80, 256}, {GGUF_FMT_Q80, 256}},
                      {{GGUF_FMT_Q80, 4096}, {GGUF_FMT_AF4G64, 4096}}}) {

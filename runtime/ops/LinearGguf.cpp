@@ -482,6 +482,13 @@ void Linear::addGguf(metal::CommandGraph &graph, const LinearBuffers &b,
     addGguf(graph, rotated, plain, plan, gate);
     return;
   }
+  // A mixed four-part Glimmer QKV (affine: Projection::enableGlimmerFormats) fits in one pass over prefillSegments:
+  // each distinct format binds at most three segments.
+  if (segments.size() == 4 && p.glimmerFormats() && plan.configuration().tile == LinearTile::GgufPrefillInt8 &&
+      std::ranges::any_of(segments, [&](const auto &s) { return s.formatId != segments.front().formatId; })) {
+    addGgufPrefillInt8(graph, b, p, plan);
+    return;
+  }
   if (segments.size() > kFusedSegments) {
     // A fused dispatch runs up to three segments (GgufDecodeFusedParams): a projection of more (Muse Glimmer's
     // attention input of queries, gates, keys and values of four types) runs its segments three at a time, each view
@@ -712,12 +719,13 @@ void Linear::addGgufPrefillInt8(metal::CommandGraph &graph, const LinearBuffers 
     const uint32_t stack = int8PrefillStack(calibration_, w.rows, d.columns, k, d.formatId),
                    simdgroups = stack == 1 ? GGUF_PREFILL_INT8_SIMDGROUPS : stack,
                    groups = d.columns / GGUF_TILE_COLUMNS * GGUF_PREFILL_INT8_SIMDGROUPS * rowTiles / simdgroups;
-    // Muse Glimmer 1.5's Q8_0 walk (gguf_prefill_int8.metal); Q4_K and packed Q8_0 simdgroups each stage their
-    // coefficients in a slice of their own.
-    const bool packed = d.formatId == GGUF_FMT_Q80 && p.packedInt8();
+    // Muse Glimmer 1.5's Q8_0 and af4g64 walks (gguf_prefill_int8.metal); Q4_K and packed Q8_0 simdgroups each stage
+    // their coefficients in a slice of their own.
+    const bool packed = d.formatId == GGUF_FMT_Q80 && p.packedInt8(),
+               vector = d.formatId == GGUF_FMT_AF4G64 && (p.glimmerFormats() & GlimmerAffine);
     if ((d.formatId == GGUF_FMT_Q4K || packed) && simdgroups > GGUF_PREFILL_INT8_MOST_SIMDGROUPS)
       throw std::logic_error("an int8 prefill threadgroup holds at most GGUF_PREFILL_INT8_MOST_SIMDGROUPS simdgroups");
-    const char *variant = packed ? "_packed" : "";
+    const char *variant = packed ? "_packed" : vector ? "_vector" : "";
     graph.add(kernelInstance(std::string("gguf_prefill_int8_") + d.format + variant + "_" + epilogue,
                              plan.destination()),
               std::move(bindings),

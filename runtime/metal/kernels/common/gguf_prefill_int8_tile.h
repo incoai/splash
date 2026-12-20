@@ -45,6 +45,23 @@ struct Int8DeviceRows {
   float2 scale(uint m, uint g) const { return scales[ulong(g) * storage_rows + min(m, last)]; }
 };
 
+// An affine lane consumes 16 consecutive code bytes a row in its four K16
+// steps: Muse Glimmer 1.5's af4g64 walk loads them as one vector a group
+// instead of four scalar loads, from the stock activation table.
+struct Int8VectorRows {
+  Int8DeviceRows source;
+  uint4 words[4];
+  void load(uint row, uint at) {
+#pragma unroll
+    for (uint r = 0; r < 4; ++r) {
+      const ulong i = ulong(min(row + 8 * r, source.last)) * source.input_size + at;
+      words[r] = *((device const uint4 *)(source.codes + i));
+    }
+  }
+  char4 quad(uint m, uint at) const { return as_type<char4>(words[(m / 8) % 4][(at / 4) % 4]); }
+  float2 scale(uint m, uint g) const { return source.scale(m, g); }
+};
+
 // A simdgroup's sums over the 64-input groups g_begin, g_begin + stride, ... below g_end of its 32 weight columns from
 // column0 (in format F, GGUF_FMT_*, one of QUANT_PREFILL_INT8_FORMATS, from planes of plane_input_size inputs a row)
 // by Fragments fragments of 16 rows from row0, into `sums` in the destination's layout: with (x, y) =
@@ -276,6 +293,7 @@ __attribute__((always_inline)) inline void int8_group_sums(device const uchar *w
         }
       }
       Coefficients c;
+      if constexpr (is_same<Rows, Int8VectorRows>::value) rows.load(m_base, g * 64 + cx * 16);
       if constexpr (Early) coefficients(g, c);
 #pragma unroll
       for (int t = 0; t < 4; ++t) {
@@ -310,7 +328,7 @@ inline constexpr bool prefill_int8_early(uint format) {
 // A simdgroup's tile of GGUF_PREFILL_INT8_ROWS rows (two 16-row fragments) by kInt8FragN columns at (column tile, row
 // tile) `tile`, of weights in format F (GGUF_FMT_*, one of QUANT_PREFILL_INT8_FORMATS), into rows of the destination's
 // type, with Q4_K's stage (int8_group_sums).
-template <uint F, bool Early, GgufEpilogue Ep, class Out, class Stage = Int8Unstaged>
+template <uint F, bool Early, GgufEpilogue Ep, bool Vector = false, class Out, class Stage = Int8Unstaged>
 inline void prefill_int8_tile(device const char *codes, device const float2 *scales, device const uchar *w0,
                               device const uchar *w1, device const uchar *meta, device Out *output,
                               device const bfloat *aux, PrefillInt8Shape p, uint2 tile, ushort lane,
@@ -320,9 +338,13 @@ inline void prefill_int8_tile(device const char *codes, device const float2 *sca
   static_assert(BM == GGUF_PREFILL_INT8_ROWS, "a simdgroup holds the tile's rows");
   const uint row_base = tile.y * BM, col_base = tile.x * kInt8FragN;
   float cf[kInt8RowFrags][kInt8Elements];
-  int8_group_sums<F, Early>(w0, w1, meta, p.plane_input_size, col_base,
-                            Int8DeviceRows{codes, scales, p.input_size, p.storage_rows, p.rows - 1}, row_base, 0,
-                            p.input_size / GGUF_PREFILL_INT8_GROUP, 1, lane, cf, stage);
+  const Int8DeviceRows input{codes, scales, p.input_size, p.storage_rows, p.rows - 1};
+  if constexpr (Vector)
+    int8_group_sums<F, Early>(w0, w1, meta, p.plane_input_size, col_base, Int8VectorRows{input, {}}, row_base, 0,
+                              p.input_size / GGUF_PREFILL_INT8_GROUP, 1, lane, cf, stage);
+  else
+    int8_group_sums<F, Early>(w0, w1, meta, p.plane_input_size, col_base, input, row_base, 0,
+                              p.input_size / GGUF_PREFILL_INT8_GROUP, 1, lane, cf, stage);
   const ushort2 coord = MatmulLaneQuads::at(lane);
   const uint m_base = row_base + coord.y, n_run = col_base + coord.x;
 #pragma unroll

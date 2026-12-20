@@ -1938,8 +1938,7 @@ void prefillInt8(MetalBackend &backend, const Linear &linear) {
                          out, [](uint64_t) { return Interval{-INFINITY, INFINITY}; }, covered, label);
     };
     const std::vector<uint32_t> fp32 = epilogue == LinearEpilogue::None ? sums(linear, name) : std::vector<uint32_t>{};
-    // A Glimmer walk over formats the stock tile takes (packed Q8_0) gives the stock kernels' bits, the unrounded sums
-    // too.
+    // A Glimmer walk (packed Q8_0, vector af4g64) gives the stock kernels' bits, the unrounded sums too.
     if (p.glimmerFormats() && std::ranges::all_of(parts, [](const Tensor *t) {
           return quant_prefill_int8_format(t->format);
         })) {
@@ -2054,7 +2053,7 @@ void prefillInt8(MetalBackend &backend, const Linear &linear) {
     const auto want = [&](uint64_t i) {
       const uint32_t r = i / N, k = 256 + r;
       const double value = double(x[r * K + k]) * weights[(i % N) * K + k];
-      // Four fp32 ulps at unit magnitude.
+      // Native affine decoding can round a subtraction before scaling by 127: four fp32 ulps at unit magnitude.
       const double tol = 0x1p-21 * std::max(1.0, std::abs(value));
       return Interval{value - tol, value + tol};
     };
@@ -2075,7 +2074,7 @@ void prefillInt8(MetalBackend &backend, const Linear &linear) {
         chunk(eligible({&t}, t.N), {&t}, LinearEpilogue::None, 65, false, "Glimmer Q4_K");
       }
     }
-    if (glimmerWalks && f == Q80) {
+    if (glimmerWalks && (f == Q80 || f == GGUF_FMT_AF4G64)) {
       impulses(f);
       for (uint32_t K : {4096u, 6656u, 19968u}) {
         const Tensor t = tensor(backend, f, 128, K);
@@ -2168,6 +2167,21 @@ void prefillInt8(MetalBackend &backend, const Linear &linear) {
           chunk(eligible(parts, segmentColumns(parts) + kPadding), parts, LinearEpilogue::None, rows, outliers,
                 std::string("af4g64+") + fmtName(Fmt(other)) + " fused");
     }
+  // Muse Glimmer 1.5's Q | attention gate | K | V widths in oQ4e's mixed affine formats: one quantization, a dispatch
+  // a format, each segment's columns its own bits.
+  const auto mixed = [&](Fmt q, Fmt gate, Fmt key, Fmt value) {
+    constexpr uint32_t K = 6656;
+    const Tensor a = tensor(backend, q, 4096, K), b = tensor(backend, gate, 4096, K),
+                 c = tensor(backend, key, 256, K), d = tensor(backend, value, 256, K);
+    const std::vector<const Tensor *> parts{&a, &b, &c, &d};
+    const Projection p = eligible(parts, 8704);
+    if (!p.glimmerFormats()) fail("mixed Glimmer QKV missed its walk");
+    chunk(p, parts, LinearEpilogue::None, 65, false, "mixed Glimmer QKV");
+  };
+  if (glimmerWalks) {
+    mixed(Fmt(GGUF_FMT_AF5G64), Fmt(GGUF_FMT_AF4G64), Fmt(GGUF_FMT_AF5G64), Fmt(GGUF_FMT_AF5G64));
+    mixed(Fmt(GGUF_FMT_AF4G64), Fmt(GGUF_FMT_AF4G64), Fmt(GGUF_FMT_AF5G64), Fmt(GGUF_FMT_AF4G64));
+  }
   // A SwiGLU's up after its gate over the same rows takes the codes and scales the gate's plan left in the scratch
   // (LinearInput::Int8): it quantizes nothing itself and writes the bits of its plan run alone, an affine gate's
   // up and a Q8_0 gate's alike. A Glimmer pair of packed and stock layouts quantizes once more.
@@ -2256,7 +2270,7 @@ void prefillInt8(MetalBackend &backend, const Linear &linear) {
   for (const uint32_t walk : {4u, 8u, 16u})
     if (!walked[walk] && std::getenv("SPLASH_TEST_FORMATS") == nullptr)
       fail("int8 prefill: no chunk walked " + std::to_string(walk) + " row tiles");
-  const char *walks = glimmerWalks ? "int8 prefill, Glimmer walks (packed q80)" : "int8 prefill";
+  const char *walks = glimmerWalks ? "int8 prefill, Glimmer walks (packed q80, vector af4g64)" : "int8 prefill";
   section(std::string(walks) +
           ": uniform Q4_K, af4g64, af5g64, af8g64, q80, af4g64 fused with af5g64, af8g64 and q80, K 1024 and 5120 (q80 "
           "320 too), "
@@ -2299,7 +2313,7 @@ void glimmerInt8Grids(MetalBackend &backend, const Linear &linear) {
                           p, nullptr, input, aux, kPoisonNaN, n, label + " bf16");
     if (got.int8Gemms.size() != 1) fail(label + ": missing GEMM");
     const auto &name = got.int8Gemms.front().pipeline;
-    if (!name.starts_with("gguf_prefill_int8_q80_packed_"))
+    if (!name.starts_with(std::string("gguf_prefill_int8_") + (f == Q80 ? "q80_packed_" : "af4g64_vector_")))
       fail(label + ": unexpected pipeline " + name);
     double error = 0, baseline = 0, energy = 0, rounded = 0;
     std::vector<float> weights(k), coded(k);
@@ -2329,7 +2343,7 @@ void glimmerInt8Grids(MetalBackend &backend, const Linear &linear) {
       fail(label + ": full grid exceeds the int8 RMS bounds");
     section("Glimmer 2048 rows: " + label + " " + name + " within both RMS bounds");
   };
-  for (Fmt f : {Q80}) {
+  for (Fmt f : {Q80, Fmt(GGUF_FMT_AF4G64)}) {
     if (!testedFormat(f)) continue;
     grid(f, 8704, 6656, LinearEpilogue::None);
     grid(f, 6656, 4096, LinearEpilogue::None);
