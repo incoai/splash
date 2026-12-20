@@ -493,7 +493,7 @@ void Linear::addGguf(metal::CommandGraph &graph, const LinearBuffers &b,
     for (size_t first = 0; first < segments.size(); first += kFusedSegments) {
       addGguf(graph, part, p.segmentView(first, kFusedSegments), plan, nullptr);
       if (tile == LinearTile::GgufRegister) part.prepared = {b.input, LinearInput::Table16};
-      if (tile == LinearTile::GgufPrefillInt8) part.prepared = {b.input, LinearInput::Int8};
+      if (tile == LinearTile::GgufPrefillInt8) part.prepared = {b.input, LinearInput::Int8, p.packedInt8()};
     }
     return;
   }
@@ -700,8 +700,9 @@ void Linear::addGgufPrefillInt8(metal::CommandGraph &graph, const LinearBuffers 
   for (const QuantizedSegment &s : p.blocks().segments)
     if (!quant_prefill_int8_format(s.formatId) && !p.q4kPrefill())
       throw std::invalid_argument(std::string("the int8 prefill tile does not take ") + s.name() + " weights");
-  if (b.prepared.layout != LinearInput::Int8 || !b.prepared.source.sameView(b.input))
-    addGgufPrefillInt8Quantize(graph, b.input, b.scratch.input, b.scratch.sums, k, w.rows, storage);
+  if (b.prepared.layout != LinearInput::Int8 || b.prepared.packedInt8 != p.packedInt8() ||
+      !b.prepared.source.sameView(b.input))
+    addGgufPrefillInt8Quantize(graph, b.input, b.scratch.input, b.scratch.sums, k, w.rows, storage, p.packedInt8());
   const std::string epilogue(1, epilogueSuffix(w.epilogue));
   for (const PrefillSegments &d : prefillSegments(p, w)) {
     metal::BufferList bindings{b.scratch.input};
@@ -711,10 +712,14 @@ void Linear::addGgufPrefillInt8(metal::CommandGraph &graph, const LinearBuffers 
     const uint32_t stack = int8PrefillStack(calibration_, w.rows, d.columns, k, d.formatId),
                    simdgroups = stack == 1 ? GGUF_PREFILL_INT8_SIMDGROUPS : stack,
                    groups = d.columns / GGUF_TILE_COLUMNS * GGUF_PREFILL_INT8_SIMDGROUPS * rowTiles / simdgroups;
-    // Each Q4_K simdgroup's stage of its coefficients is its own (gguf_prefill_int8.metal).
-    if (d.formatId == GGUF_FMT_Q4K && simdgroups > GGUF_PREFILL_INT8_MOST_SIMDGROUPS)
+    // Muse Glimmer 1.5's Q8_0 walk (gguf_prefill_int8.metal); Q4_K and packed Q8_0 simdgroups each stage their
+    // coefficients in a slice of their own.
+    const bool packed = d.formatId == GGUF_FMT_Q80 && p.packedInt8();
+    if ((d.formatId == GGUF_FMT_Q4K || packed) && simdgroups > GGUF_PREFILL_INT8_MOST_SIMDGROUPS)
       throw std::logic_error("an int8 prefill threadgroup holds at most GGUF_PREFILL_INT8_MOST_SIMDGROUPS simdgroups");
-    graph.add(kernelInstance(std::string("gguf_prefill_int8_") + d.format + "_" + epilogue, plan.destination()),
+    const char *variant = packed ? "_packed" : "";
+    graph.add(kernelInstance(std::string("gguf_prefill_int8_") + d.format + variant + "_" + epilogue,
+                             plan.destination()),
               std::move(bindings),
               GgufPrefillInt8Params{d.params, storage, p.planeInputs() ? p.planeInputs() : k,
                                     std::max(int8PrefillWalk(calibration_, w.rows, k), stack), stack},
@@ -1023,12 +1028,14 @@ FloatPlan Linear::floatPlan(uint32_t rows, const QuantizedSegment &segment) cons
 // GGUF_PREFILL_INT8_QUANTIZE_ROWS rows a threadgroup, a simdgroup a pair.
 void addGgufPrefillInt8Quantize(metal::CommandGraph &graph, const metal::MetalBuffer &input,
                                 const metal::MetalBuffer &codes, const metal::MetalBuffer &scales, uint32_t inputSize,
-                                uint32_t rows, uint32_t scaleStride) {
+                                uint32_t rows, uint32_t scaleStride, bool packed) {
   constexpr uint32_t kGroups = 2 * GGUF_PREFILL_INT8_QUANTIZE_SIMDGROUPS, kRows = GGUF_PREFILL_INT8_QUANTIZE_ROWS;
   const uint32_t groups = inputSize / GGUF_PREFILL_INT8_GROUP;
-  graph.add("gguf_prefill_int8_quantize", {input, codes, scales},
+  if (packed && (scaleStride != prefillStorageRows(rows) || inputSize % GGUF_PREFILL_INT8_GROUP))
+    throw std::invalid_argument("packed int8 rows require whole row tiles and activation groups");
+  graph.add(packed ? "gguf_prefill_int8_quantize_packed" : "gguf_prefill_int8_quantize", {input, codes, scales},
             GgufPrefillInt8QuantizeParams{inputSize, rows, scaleStride},
-            {(groups + kGroups - 1) / kGroups, (rows + kRows - 1) / kRows, 1},
+            {(groups + kGroups - 1) / kGroups, ((packed ? scaleStride : rows) + kRows - 1) / kRows, 1},
             {GGUF_PREFILL_INT8_QUANTIZE_SIMDGROUPS * 32, 1, 1});
 }
 

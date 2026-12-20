@@ -5,7 +5,9 @@
 // K split, the measurements behind the tile rule and split law of runtime/ops/KernelCalibration.hpp:
 //   gguf-projection-benchmark <metallib> <fmt[+fmt+fmt]> <N[+N+N]> <K> [none|residual|gateup|logits|mix|low] [rounds]
 //                             [prefill=R[,R...]|rows=R[,R...]]
-// The projection has one segment per format and width (up to three, fused, no epilogue), each a multiple of 64 columns.
+// One segment per format and width, up to three (four for prefill), each a multiple of 64 columns.
+// Fused segments take no epilogue. SPLASH_GLIMMER_INT8_PREFILL=1 takes Muse Glimmer 1.5's walks on the int8 prefill
+// tile (Projection::enableGlimmerFormats) where the weights' formats have one.
 // With rows=, it times a decode step's tiles at those row counts alone, up to a step's most rows (512): the matrix tile
 // at each, the staged tile and its row groups up to the device's most (ops::stagedRowGroups), and past 32 rows the bf16
 // prefill tile (prefill) beside them; a gate/up pair takes at most 64 rows. mix and low are a hyper-connection
@@ -267,7 +269,7 @@ int main(int argc, char **argv) {
                                   : epilogueName != "gateup"   ? LinearEpilogue::None
                                   : prefill                    ? LinearEpilogue::UpWithGate
                                                                : LinearEpilogue::GateUp;
-    if (formats.size() != widths.size() || formats.size() > 3 ||
+    if (formats.size() != widths.size() || formats.size() > (prefill ? 4u : 3u) ||
         (formats.size() > 1 && epilogue != LinearEpilogue::None) ||
         (epilogue == LinearEpilogue::None && epilogueName != "none" && !logits) || !rounds || (hyper && !decodeRows) ||
         (prefill && (prefillRows.empty() ||
@@ -275,8 +277,9 @@ int main(int argc, char **argv) {
         std::any_of(rowCounts.begin(), rowCounts.end(), [&](uint32_t r) {
           return !r || r > (epilogue == LinearEpilogue::GateUp ? kMaximumDecodeTileRows : SPLASH_MAXIMUM_STEP_ROWS);
         })) {
-      std::cerr << "one format per width, at most three, fused projections take no epilogue; prefill takes chunks "
-                   "of more than 32 rows, rows= steps of 1 to 512, a gate/up pair of 64, mix and low rows= alone\n";
+      std::cerr << "one format per width, at most three (four for prefill), fused projections take no epilogue; "
+                   "prefill takes chunks of more than 32 rows, rows= steps of 1 to 512, a gate/up pair of 64, mix and "
+                   "low rows= alone\n";
       return 2;
     }
     try {
@@ -337,7 +340,12 @@ int main(int argc, char **argv) {
       // int8 cases opt into the uniform-header interpretation.
       const Projection stock = ring.front();
       if (prefill && linear.calibration().projection.prefillInt8)
-        for (Projection &p : ring) p.enableQ4KPrefill();
+        for (Projection &p : ring) {
+          p.enableQ4KPrefill();
+          if (const char *glimmer = std::getenv("SPLASH_GLIMMER_INT8_PREFILL"); glimmer && std::string(glimmer) == "1")
+            p.enableGlimmerFormats();
+        }
+      if (prefill) std::printf("Glimmer walks on the weights: %u\n", ring.front().glimmerFormats());
       std::vector<Case> cases;
       for (const uint32_t rows : prefillRows) {
         const LinearWorkload w{{N, K}, rows, epilogue};
@@ -550,11 +558,19 @@ int main(int argc, char **argv) {
       uint32_t next = 0;
       const auto time = [&](Case &c) {
         CommandGraph graph;
+        // Cases alternate and can overwrite scratch with another stride or layout.
+        // Prepare the exact input of this case outside its timed command.
+        if (c.codes) {
+          CommandGraph prepare;
+          addGgufPrefillInt8Quantize(prepare, input, scratch.input, scratch.sums, K, c.plan.workload().rows,
+                                     c.plan.storageRows(), ring.front().packedInt8());
+          static_cast<void>(backend.submitCommandAsync(prepare.dispatches()).wait());
+        }
         const LinearBuffers b{.input = input, .output = output,
                               .residual = epilogue == LinearEpilogue::Residual || epilogue == LinearEpilogue::HyperMix
                                               ? residual : MetalBuffer{},
                               .gateScratch = gate, .scratch = scratch,
-                              .prepared = c.codes ? PreparedInput{input, LinearInput::Int8}
+                              .prepared = c.codes ? PreparedInput{input, LinearInput::Int8, ring.front().packedInt8()}
                                           : c.plan.input() == LinearInput::Table16 ? table
                                                                                    : PreparedInput{}};
         const uint32_t step = epilogue == LinearEpilogue::GateUp ? 2 : 1;

@@ -79,6 +79,14 @@ bool uniformQ4KHeaders(std::span<const uint8_t> headers) noexcept {
   return true;
 }
 
+void Projection::enableGlimmerFormats() noexcept {
+  glimmerFormats_ = 0;
+  if (rotation || !inputSize || inputSize % GGUF_PREFILL_INT8_GROUP || weights_.segments.empty()) return;
+  for (const auto &s : weights_.segments)
+    if (s.layout != QuantizedSegment::Layout::Planes || s.inputSize != inputSize || s.formatId != GGUF_FMT_Q80) return;
+  glimmerFormats_ = GlimmerQ80;
+}
+
 void Projection::enableQ4KPrefill() noexcept {
   q4kCandidate_ = !rotation && !weights_.segments.empty() && inputSize && inputSize % 256 == 0 &&
                   std::ranges::all_of(weights_.segments, [this](const QuantizedSegment &s) {
@@ -188,6 +196,7 @@ Projection Projection::rows(const metal::MetalBackend &backend, std::initializer
   result.rotation = rotation;
   result.q4kCandidate_ = q4kCandidate_;
   result.uniformQ4K_ = uniformQ4K_;
+  result.glimmerFormats_ = glimmerFormats_;
   result.lora = std::move(update);
   return result;
 }
@@ -203,6 +212,7 @@ Projection Projection::leadingInputs(uint32_t inputs) const {
   result.planeInputs_ = inputSize;
   result.q4kCandidate_ = q4kCandidate_;
   result.uniformQ4K_ = uniformQ4K_;
+  result.glimmerFormats_ = glimmerFormats_;
   return result;
 }
 
@@ -495,7 +505,8 @@ PreparedInput Linear::addPlan(metal::CommandGraph &graph, LinearBuffers b, const
   // rows, which no other plan reads. The int8 prefill tile leaves its codes
   // and scales of the input in the table, for a next plan over the same rows.
   if (p.rotation) return {};
-  if (selected.configuration().tile == LinearTile::GgufPrefillInt8) return {b.input, LinearInput::Int8};
+  if (selected.configuration().tile == LinearTile::GgufPrefillInt8)
+    return {b.input, LinearInput::Int8, p.packedInt8()};
   // Only quantized segments run the plan's tile: float segments alone leave
   // the scratch table as it was.
   const std::vector<QuantizedSegment> &segments = p.blocks().segments;

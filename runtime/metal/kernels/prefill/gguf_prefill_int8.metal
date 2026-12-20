@@ -26,6 +26,7 @@
 #include "metal/abi/Gguf.h"
 #include "metal/kernels/common/gguf_prefill_int8_tile.h"
 #include "metal/kernels/common/gguf_segments.h"
+#include "metal/kernels/common/glimmer_int8.h"
 #include "metal/kernels/common/gguf_tile.h"
 #include "metal/kernels/common/int8_activations.h"
 
@@ -73,7 +74,9 @@ inline uint2 prefill_int8_walk(uint at, uint2 grid, uint down) {
 // plain epilogue, which reads none), the scales, then GgufPrefillInt8Params. The plain kernel's _f32 instance writes
 // the fp32 sums of a projection whose LoRA update a kernel after it adds (ops::Linear::add, lora_tile). Q4_K's
 // simdgroups each stage their coefficients in GGUF_PREFILL_INT8_STAGE_WORDS of threadgroup memory (int8_group_sums).
-#define GGUF_PREFILL_INT8_KERNEL(F, f, ep, Ep, Out)                                                                    \
+// A kernel's walk: the stock tile's, or one of Muse Glimmer 1.5's (below).
+enum GlimmerWalk { Standard, PackedQ80 };
+#define GGUF_PREFILL_INT8_KERNEL(F, f, ep, Ep, Out, Walk)                                                              \
   kernel void gguf_prefill_int8_##f##_##ep(                                                                            \
       device const char *codes [[buffer(0)]], GGUF_SEGMENTS, device Out *output [[buffer(10)]],                        \
       device const bfloat *aux [[buffer(11)]], device const float2 *scales [[buffer(12)]],                             \
@@ -91,20 +94,28 @@ inline uint2 prefill_int8_walk(uint at, uint2 grid, uint down) {
     const PrefillInt8Shape shape{p.input_size, p.rows, params.storage_rows, p.out_stride, p.offset[s],                 \
                                  params.plane_input_size};                                                             \
     const uint2 tile(group.x * across + simd_group % across, group.y * stack + simd_group / across);                   \
-    if constexpr (F == GGUF_FMT_Q4K) {                                                                                 \
+    if constexpr (F == GGUF_FMT_Q4K || Walk != Standard) {                                                      \
       threadgroup uint stage[GGUF_PREFILL_INT8_MOST_SIMDGROUPS * GGUF_PREFILL_INT8_STAGE_WORDS];                       \
-      prefill_int8_tile<F, false, Ep>(codes, scales, w0, w1, meta, output, aux, shape, tile, lane,                     \
-                                      stage + simd_group * GGUF_PREFILL_INT8_STAGE_WORDS);                             \
+      threadgroup uint *own = stage + simd_group * GGUF_PREFILL_INT8_STAGE_WORDS;                                      \
+      if constexpr (Walk == PackedQ80)                                                                                 \
+        glimmer_q80_tile<Ep>(codes, scales, w0, meta, output, aux, shape, tile, lane, own);                            \
+      else                                                                                                             \
+        prefill_int8_tile<F, false, Ep>(codes, scales, w0, w1, meta, output, aux, shape, tile, lane, own);             \
     } else {                                                                                                           \
       prefill_int8_tile<F, prefill_int8_early(F), Ep>(codes, scales, w0, w1, meta, output, aux, shape, tile, lane);    \
     }                                                                                                                  \
   }
-#define GGUF_PREFILL_INT8_FORMAT(F, f)                                                                                 \
-  GGUF_PREFILL_INT8_KERNEL(F, f, a, EpNone, bfloat) GGUF_PREFILL_INT8_KERNEL(F, f, a_f32, EpNone, float)               \
-  GGUF_PREFILL_INT8_KERNEL(F, f, r, EpResidual, bfloat) GGUF_PREFILL_INT8_KERNEL(F, f, g, EpUpWithGate, bfloat)
+#define GGUF_PREFILL_WALK(F, f, Walk)                                                                                  \
+  GGUF_PREFILL_INT8_KERNEL(F, f, a, EpNone, bfloat, Walk) GGUF_PREFILL_INT8_KERNEL(F, f, a_f32, EpNone, float, Walk)   \
+  GGUF_PREFILL_INT8_KERNEL(F, f, r, EpResidual, bfloat, Walk)                                                          \
+  GGUF_PREFILL_INT8_KERNEL(F, f, g, EpUpWithGate, bfloat, Walk)
+#define GGUF_PREFILL_INT8_FORMAT(F, f) GGUF_PREFILL_WALK(F, f, Standard)
 QUANT_PREFILL_INT8_FORMATS(GGUF_PREFILL_INT8_FORMAT)
 // Only for verified uniform superblocks. Q4_K in general cannot use the affine g64 schedule.
 GGUF_PREFILL_INT8_FORMAT(GGUF_FMT_Q4K, q4k)
+// Muse Glimmer 1.5's own walks (Projection::enableGlimmerFormats): Q8_0 on packed codes (glimmer_int8.h).
+GGUF_PREFILL_WALK(GGUF_FMT_Q80, q80_packed, PackedQ80)
+#undef GGUF_PREFILL_WALK
 #undef GGUF_PREFILL_INT8_FORMAT
 #undef GGUF_PREFILL_INT8_KERNEL
 #undef GGUF_SEGMENT_OF

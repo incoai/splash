@@ -70,7 +70,7 @@ void addGgufFloat(metal::CommandGraph &graph, metal::MetalBuffer input, std::spa
 // at row stride `scaleStride` (gguf_prefill_int8_scale_bytes).
 void addGgufPrefillInt8Quantize(metal::CommandGraph &graph, const metal::MetalBuffer &input,
                                 const metal::MetalBuffer &codes, const metal::MetalBuffer &scales, uint32_t inputSize,
-                                uint32_t rows, uint32_t scaleStride);
+                                uint32_t rows, uint32_t scaleStride, bool packed = false);
 
 struct LinearMatrix final {
   uint32_t outputSize = 0;
@@ -452,6 +452,7 @@ void requireTableScratch(const LinearScratch &scratch, LinearInput layout, uint3
 struct PreparedInput final {
   metal::MetalBuffer source;
   LinearInput layout = LinearInput::Plain;
+  bool packedInt8 = false; // Muse Glimmer 1.5's packed Q8_0 codes (Projection::packedInt8)
 };
 
 class LinearPlan final {

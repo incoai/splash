@@ -1928,6 +1928,14 @@ M5 Ultra after 128K and 512K tokens, and cold prefill with the int8 projections 
 (`--disable-ane`). The weights' rounding changes logits; those runs take the int8 projections'
 persistent cache namespace.
 
+The same switch moves Glimmer's layer projections of Q8_0 alone onto a walk of their own
+(`Projection::enableGlimmerFormats`, `kernels/common/glimmer_int8.h`): the quantizer writes each
+32-row tile's codes as consecutive input quads of four rows a word, so a lane's eight weight
+bytes, as the plane holds them, meet their inputs in one K32 product a fragment. The sums are
+the stock kernel's bits. Q6_K, Q5_K and Q8_0 beside them keep the stock plans: their int8 walks
+measured slower than the bf16 tile. Decode and bf16 activations keep the stock plans too, and
+no other model opts in.
+
 A MoE target's experts run on the same tile in such a chunk where every block's experts are
 resident, its routing is one the passes compile (one or two shared slices and SiLU's activation:
 not Inkling-2-Mini's softcapped one without a shared expert) and each projection's routed and

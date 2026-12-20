@@ -25,9 +25,10 @@ MuseGlimmerWeights loadMuseGlimmerWeights(metal::MetalBackend &backend, MuseGlim
         const uint32_t hidden = layout.hiddenSize;
         // Opt-in until the int8 tile's Q4_K bound is measured beyond the 64-core M5 Ultra
         // (ProjectionCalibration::q4kInt8FromTiles); unset, every plan is the stock one.
-        // The same switch takes INT8 page products in attention (PagedAttention::glimmerInt8PV).
+        // The same switch takes INT8 page products in attention (PagedAttention::glimmerInt8PV), and Q8_0
+        // projections onto Glimmer's own int8 walk (Projection::enableGlimmerFormats).
         const char *opt = std::getenv("SPLASH_GLIMMER_INT8_PREFILL");
-        const bool q4k = opt && std::string_view(opt) == "1";
+        const bool enabled = opt && std::string_view(opt) == "1";
         MuseGlimmerWeights result;
         result.layout = layout;
         result.layers.reserve(layout.layers);
@@ -49,10 +50,12 @@ MuseGlimmerWeights loadMuseGlimmerWeights(metal::MetalBackend &backend, MuseGlim
           layer.upProjection = format.projection(file, layout.intermediateSize, hidden, "mlp-up");
           layer.downProjection = format.projection(file, hidden, layout.intermediateSize, "mlp-down");
           layer.ffnPostNorm = format.norm(file, hidden, "ffn-post-norm", layout.postNormEpsilon);
-          if (q4k) {
+          if (enabled) {
             for (auto *p : {&layer.mixer.inputProjection, &layer.mixer.outputProjection, &layer.gateProjection,
-                            &layer.upProjection, &layer.downProjection})
+                            &layer.upProjection, &layer.downProjection}) {
               p->enableQ4KPrefill();
+              p->enableGlimmerFormats();
+            }
           }
           file.finish();
           result.files.push_back(file.record());
