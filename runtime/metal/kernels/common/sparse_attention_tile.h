@@ -251,18 +251,28 @@ inline void splash_sparse_softmax_lane(
           (first + t < anchor || ((ancestors >> min(first + t - anchor, 31u)) & 1u)))
         allowed |= 1u << (slot * SplashSparseBlockTokens + t);
   }
+  threadgroup const float4 *scores4 =
+      reinterpret_cast<threadgroup const float4 *>(scores + fused_row * Tokens + column);
+  const uint vector = column / 4;
   float score[TokensPerLane];
-#pragma unroll
-  for (uint j = 0; j < TokensPerLane; ++j) {
-    float value = scores[fused_row * Tokens + column + j];
-    if constexpr (Quantized)
-      value *= key_scales[column + j];
-    score[j] = (allowed >> j) & 1u ? value * Scale : -INFINITY;
+  {
+    float4 low = scores4[0], high = scores4[1];
+    if constexpr (Quantized) {
+      threadgroup const float4 *k_scales4 = reinterpret_cast<threadgroup const float4 *>(key_scales);
+      low *= k_scales4[vector];
+      high *= k_scales4[vector + 1];
+    }
+    low *= Scale;
+    high *= Scale;
+    score[0] = low.x; score[1] = low.y; score[2] = low.z; score[3] = low.w;
+    score[4] = high.x; score[5] = high.y; score[6] = high.z; score[7] = high.w;
   }
   float local_max = -INFINITY;
 #pragma unroll
-  for (uint j = 0; j < TokensPerLane; ++j)
+  for (uint j = 0; j < TokensPerLane; ++j) {
+    score[j] = (allowed >> j) & 1u ? score[j] : -INFINITY;
     local_max = max(local_max, score[j]);
+  }
   local_max = max(local_max, simd_shuffle_xor(local_max, 1));
   if (LanesPerRow == 4)
     local_max = max(local_max, simd_shuffle_xor(local_max, 2));
@@ -288,13 +298,19 @@ inline void splash_sparse_softmax_lane(
     if (scale != 1.0f)
       atomic_store_explicit(rescale, 1u, memory_order_relaxed);
   }
-#pragma unroll
-  for (uint j = 0; j < TokensPerLane; ++j) {
-    float weighted = probability[j];
-    if constexpr (Quantized)
-      weighted = (allowed >> j) & 1u ? weighted * value_scales[column + j] : 0.0f;
-    probabilities[fused_row * Tokens + column + j] = bfloat(weighted);
+  float4 low(probability[0], probability[1], probability[2], probability[3]);
+  float4 high(probability[4], probability[5], probability[6], probability[7]);
+  if constexpr (Quantized) {
+    threadgroup const float4 *v_scales4 = reinterpret_cast<threadgroup const float4 *>(value_scales);
+    low = select(float4(0.0f), low * v_scales4[vector],
+                 bool4((allowed & 1u) != 0u, (allowed & 2u) != 0u, (allowed & 4u) != 0u, (allowed & 8u) != 0u));
+    high = select(float4(0.0f), high * v_scales4[vector + 1],
+                  bool4((allowed & 16u) != 0u, (allowed & 32u) != 0u, (allowed & 64u) != 0u, (allowed & 128u) != 0u));
   }
+  threadgroup bfloat4 *probabilities4 =
+      reinterpret_cast<threadgroup bfloat4 *>(probabilities + fused_row * Tokens + column);
+  probabilities4[0] = bfloat4(low);
+  probabilities4[1] = bfloat4(high);
 }
 
 // One part of a tile over its split's run of the part's block list (`list`,
