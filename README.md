@@ -6,11 +6,13 @@
 
 **A local inference engine for Apple silicon, built around the model.**
 
-Splash runs coding agents and OpenAI or Anthropic compatible applications on
-one Mac. It combines [DFlash 2](https://inco.ai/blog/dflash2/) speculative
-decoding, specialized Metal kernels, and automatic memory planning, with
-vision, tool calling, and a built-in chat page.
-It reuses cached prefixes and batches concurrent requests automatically.
+Splash runs coding agents and OpenAI- or Anthropic-compatible applications
+on a single Mac. It combines [DFlash2](https://inco.ai/blog/dflash2/)
+speculative decoding with specialized Metal kernels, continuous batching,
+and automatic memory management.
+
+Splash reuses cached prefixes across requests and conversations, even under
+memory pressure.
 
 ## Quick start
 
@@ -24,6 +26,9 @@ Install the CLI with [Homebrew](https://brew.sh) and start a model:
 brew install incoai/tap/splash
 splash serve --model unsloth/Qwen3.8-27B-GGUF:UD-Q4_K_M
 ```
+
+See recommended models for Macs with [16 GB](docs/performance.md#smaller-ggufs-on-16-gb-macs)
+or [24 GB](docs/performance.md#smaller-ggufs-on-24-gb-macs) of memory.
 
 The first run downloads the model and its matching draft. Later starts reuse
 both. See [storage requirements](docs/server.md#model-storage).
