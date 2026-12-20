@@ -484,6 +484,10 @@ logged density is an upper-bound estimate based on the tile budget.
 To compare against dense attention, run `unset SPLASH_PIKA_SPARSE`
 and restart the server with the same weights and request.
 
+The [Pika-6 benchmark guide](../dev/benchmarks/pika_sparse/README.md) includes
+paired Mac runs, sample videos and logs, and a PyTorch reference for
+checking the tile selection and centroid approximation.
+
 ## Runtime adapters
 
 A DiT can run a LoRA adapter at run time instead of having it merged at

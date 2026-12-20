@@ -1,0 +1,3 @@
+patches/*.patch -text -whitespace
+experiments/**/*.mp4 binary
+experiments/**/*.json -text

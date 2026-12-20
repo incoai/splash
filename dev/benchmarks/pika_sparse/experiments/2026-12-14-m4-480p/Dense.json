@@ -1,0 +1,81 @@
+{
+  "run": "Dense",
+  "model": "MiniMaxAI/MiniMax-H3:pika-6",
+  "request": {
+    "variant": "pika-6",
+    "seconds": "4",
+    "seed": "42",
+    "size": "832x480",
+    "audio": true,
+    "preview": false,
+    "prompt": "A golden retriever runs along a sunlit ocean beach at sunset, waves crashing gently on the wet sand, warm golden hour lighting, cinematic handheld camera."
+  },
+  "config": "dense",
+  "profile_ops": false,
+  "binary": "75aef866c393f6b5b9084b469db835448b433ec16f28d7753483184c24f19db0",
+  "metallib": "c8c14d420d87b134b0f0bbcc264b4868d181de4fa8992c104e66a28f4b00afdd",
+  "model_json": "e974126ead9327671ed1227cca859b62067afddd151a9aa0f50f75514cd5e5bf",
+  "encoder_bits": 4,
+  "start": {
+    "at": "2026-12-14T18:33:18.527+08:00",
+    "unix": 1797244398.527789,
+    "awake": 135726.913220208,
+    "thermal": "nominal",
+    "source": "Now drawing from 'AC Power'"
+  },
+  "finish": {
+    "at": "2026-12-14T19:13:19.220+08:00",
+    "unix": 1797246799.220416,
+    "awake": 138127.653294833,
+    "thermal": "fair",
+    "source": "Now drawing from 'AC Power'"
+  },
+  "job": {
+    "id": "video_4686f4f8ad8530715fa7aeb7bd70832e",
+    "object": "video",
+    "model": "MiniMaxAI/MiniMax-H3:pika-6",
+    "status": "completed",
+    "progress": 100,
+    "created_at": 1797244398,
+    "completed_at": 1797246798,
+    "expires_at": null,
+    "size": "832x480",
+    "seconds": "4",
+    "remixed_from_video_id": null,
+    "error": null,
+    "phase": null,
+    "variant": "pika-6",
+    "seed": 42,
+    "preview": false,
+    "phases": {
+      "encode": {
+        "seconds": 10.056,
+        "peak_footprint_bytes": 905233512
+      },
+      "prepare": {
+        "seconds": 1.187,
+        "peak_footprint_bytes": 2095794216
+      },
+      "denoise": {
+        "seconds": 2076.178,
+        "peak_footprint_bytes": 6774248104
+      },
+      "decode": {
+        "seconds": 311.432,
+        "peak_footprint_bytes": 6774248104
+      },
+      "audio": {
+        "seconds": 0.845,
+        "peak_footprint_bytes": 6774248104
+      },
+      "mux": {
+        "seconds": 0.368,
+        "peak_footprint_bytes": 6774248104
+      },
+      "total": {
+        "seconds": 2400.11
+      }
+    }
+  },
+  "mp4_sha256": "13577f57d312ecdf7f39758784bfa26df1f58f4a55208090647be02428c85958"
+}

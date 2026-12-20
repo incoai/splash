@@ -1,0 +1,78 @@
+{
+  "model": "pika-6",
+  "producer": "H200 PyTorch",
+  "seed": 0,
+  "width": 832,
+  "height": 480,
+  "frames": 124,
+  "fps": 24,
+  "text_encoder": "vendor_bf16",
+  "lora": "runtime_unmerged",
+  "source_prompts": {
+    "file": "MovieGenVideoBench.txt",
+    "lines": 1003,
+    "cases": 100
+  },
+  "reference": "A",
+  "cells": {
+    "A": {
+      "implementation": "vendor_unmodified",
+      "dit": "bf16",
+      "sparse": false
+    },
+    "Ct": {
+      "implementation": "h3c_Ct",
+      "dit": "step 0 bf16, steps 1-5 W8A8 with Ct exceptions",
+      "sparse": false
+    },
+    "CtB": {
+      "implementation": "h3c_Ct",
+      "dit": "step 0 bf16, steps 1-5 W8A8 with Ct exceptions",
+      "sparse": true
+    }
+  },
+  "sparse_source": "experiments/2026-12-14-m4-480p/B.json",
+  "qkfix_blocks": [
+    45,
+    48,
+    49
+  ],
+  "video_tile": [
+    4,
+    4,
+    4
+  ],
+  "paired": [
+    "prompt",
+    "seed",
+    "initial_noise",
+    "device_type",
+    "campaign",
+    "scorer_stack"
+  ],
+  "fidelity": {
+    "input": "frames.rgb",
+    "format": "uint8 THWC RGB",
+    "metrics": [
+      "PSNR_clip",
+      "SSIM",
+      "LPIPS"
+    ]
+  },
+  "quality": {
+    "input": "mp4",
+    "encoder": "libx264",
+    "pix_fmt": "yuv420p",
+    "crf": 10,
+    "preset": "medium",
+    "audio": false,
+    "scorer_seed": 0,
+    "metrics": [
+      "VQA_A",
+      "VQA_T",
+      "DOVER++",
+      "Q-Align",
+      "FIRM-Video"
+    ]
+  }
+}
