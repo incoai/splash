@@ -427,6 +427,8 @@ struct MetalAllocation {
     // The last encoder that declared the buffer for reading, and for reading
     // and writing (MetalBackend::Impl::EncoderResidency, its only writer).
     uint64_t declaredIn[2] = {};
+    // The last prepare() epoch that retained this allocation (submitting thread only).
+    uint64_t retainedIn = 0;
 
     // Takes the buffer, which joins the residency set and the accounting.
     void attach(id<MTLBuffer> allocated) {
@@ -1195,7 +1197,8 @@ struct MetalBackend::Impl {
         uint64_t threadCount = 0;
         // The argument table entries its buffers take, one bit each.
         uint32_t bufferIndices = 0;
-        __strong id<MTLComputePipelineState> pipeline = nil;
+        // Non-owning pointer into MetalBackend::Impl::pipelines (append-only for the backend's lifetime).
+        __unsafe_unretained id<MTLComputePipelineState> pipeline = nil;
         // The index of its address table among its command's tables, or
         // kNoTable.
         static constexpr size_t kNoTable = SIZE_MAX;
@@ -1437,7 +1440,8 @@ struct MetalBackend::Impl {
     // `command` with the snapshot's host step after its first dispatch of the
     // snapshot's pipeline, its events in `events`; none if it holds none.
     std::optional<Command> withSnapshot(const Command &command, std::vector<EventStep> &events) {
-        const auto at = std::ranges::find(command.dispatches, snapshotPipeline, &ComputeDispatch::pipelineName);
+        const auto at = std::ranges::find(command.dispatches, std::string_view(snapshotPipeline),
+                                          [](const ComputeDispatch &d) { return d.pipelineName.view(); });
         if (at == command.dispatches.end()) return std::nullopt;
         std::vector<MetalBuffer> views;
         for (const uint32_t binding : snapshotBindings) {
@@ -1477,6 +1481,8 @@ struct MetalBackend::Impl {
     std::unordered_map<PipelineKey, id<MTLComputePipelineState>,
                        PipelineKeyHash, PipelineKeyEqual>
         pipelines;
+    // Monotonic stamp for O(1) retained-allocation deduplication in prepare().
+    uint64_t retainStamp = 0;
     // From Ready on (MetalBackend::beginServing), the pipelines created since.
     std::atomic<bool> serving{false};
     std::atomic<uint64_t> pipelinesWhileServing{0};
@@ -1543,20 +1549,32 @@ struct MetalBackend::Impl {
     void resolvePipelines(std::span<PreparedDispatch> dispatches) {
         // What the cache lacks, each once, in the order dispatches name it.
         std::vector<PipelineKeyView> missing;
+        PipelineKeyView lastKey{};
+        __unsafe_unretained id<MTLComputePipelineState> lastPipeline = nil;
         for (PreparedDispatch &item : dispatches) {
-            const PipelineKeyView key{item.source->pipelineName, item.source->constants};
+            const PipelineKeyView key{
+                item.source->pipelineName.view(),
+                std::span<const uint32_t>(item.source->constants.data(), item.source->constants.size())};
             if (key.name.empty()) throw MetalBackendError("Metal pipeline name must not be empty");
-            if (const auto cached = pipelines.find(key); cached != pipelines.end())
+            if (lastPipeline && PipelineKeyEqual{}(lastKey, key)) {
+                item.pipeline = lastPipeline;
+                continue;
+            }
+            if (const auto cached = pipelines.find(key); cached != pipelines.end()) {
                 item.pipeline = cached->second;
-            else if (std::ranges::none_of(missing, [&](PipelineKeyView known) { return PipelineKeyEqual{}(known, key); }))
+                lastKey = key;
+                lastPipeline = cached->second;
+            } else if (std::ranges::none_of(missing, [&](PipelineKeyView known) { return PipelineKeyEqual{}(known, key); })) {
                 missing.push_back(key);
+            }
         }
         if (!missing.empty()) {
             createPipelines(missing);
             for (PreparedDispatch &item : dispatches)
                 if (!item.pipeline)
-                    item.pipeline =
-                        pipelines.find(PipelineKeyView{item.source->pipelineName, item.source->constants})->second;
+                    item.pipeline = pipelines.find(PipelineKeyView{
+                        item.source->pipelineName.view(),
+                        std::span<const uint32_t>(item.source->constants.data(), item.source->constants.size())})->second;
         }
         for (const PreparedDispatch &item : dispatches)
             if (item.threadCount > item.pipeline.maxTotalThreadsPerThreadgroup)
@@ -1671,10 +1689,14 @@ struct MetalBackend::Impl {
         }
         PreparedCommand command;
         command.dispatches.reserve(dispatches.size());
-        // A command has at most a table per dispatch: room for them all, so
-        // the tables are allocated once.
-        command.tables.reserve(dispatches.size());
-        size_t bindings = 0;
+        const uint64_t stamp = ++retainStamp;
+        const auto retain = [&](const std::shared_ptr<MetalAllocation> &owner) {
+            MetalAllocation *alloc = owner.get();
+            if (alloc->retainedIn != stamp) {
+                alloc->retainedIn = stamp;
+                command.retainedAllocations.push_back(owner);
+            }
+        };
         auto step = events.begin();
         for (size_t index = 0; index < dispatches.size(); ++index) {
             const ComputeDispatch &dispatch = dispatches[index];
@@ -1732,6 +1754,7 @@ struct MetalBackend::Impl {
                 }
                 claim(binding.index);
                 item.bufferIndices |= uint32_t{1} << binding.index;
+                retain(binding.buffer.impl_->allocation);
                 if (writes) requireApart(*binding.buffer.impl_, *writes, dispatch);
             }
             for (const BytesBinding &binding : dispatch.bytes) {
@@ -1752,6 +1775,7 @@ struct MetalBackend::Impl {
                 const auto known = std::ranges::find(command.tables, source, &PreparedTable::source);
                 item.table = static_cast<size_t>(known - command.tables.begin());
                 if (known == command.tables.end()) {
+                    if (command.tables.empty()) command.tables.reserve(dispatches.size());
                     PreparedTable &table = command.tables.emplace_back();
                     table.source = source;
                     table.addresses.reserve(source->size());
@@ -1773,12 +1797,12 @@ struct MetalBackend::Impl {
                             throw MetalBackendError(message.str());
                         }
                         MetalAllocation *allocation = buffer.impl_->allocation.get();
+                        retain(buffer.impl_->allocation);
                         table.addresses.push_back(allocation->buffer.gpuAddress + buffer.impl_->offsetBytes);
                         if (std::ranges::find(table.allocations, allocation) == table.allocations.end())
                             table.allocations.push_back(allocation);
                         if (!allocation->reaches.empty()) table.reaching.push_back(buffer.impl_.get());
                     }
-                    bindings += source->size();
                 }
                 claim(dispatch.addresses.index);
                 // The table's buffers in an allocation the step writes.
@@ -1807,38 +1831,12 @@ struct MetalBackend::Impl {
                         "' reads its grid outside a buffer of this backend");
                 }
                 if (writes) requireApart(arguments, *writes, dispatch);
-                ++bindings;
+                retain(grid.buffer.impl_->allocation);
             }
-            bindings += dispatch.buffers.size();
             command.dispatches.push_back(item);
         }
 
         resolvePipelines(command.dispatches);
-
-        // Each allocation the command binds, once.
-        std::vector<const std::shared_ptr<MetalAllocation> *> bound;
-        bound.reserve(bindings);
-        for (const ComputeDispatch &dispatch : dispatches) {
-            for (const BufferBinding &binding : dispatch.buffers)
-                bound.push_back(&binding.buffer.impl_->allocation);
-            if (dispatch.indirectThreadgroups.buffer)
-                bound.push_back(
-                    &dispatch.indirectThreadgroups.buffer.impl_->allocation);
-        }
-        for (const PreparedTable &table : command.tables) {
-            for (const MetalBuffer &buffer : *table.source)
-                bound.push_back(&buffer.impl_->allocation);
-        }
-        const auto allocation =
-            [](const std::shared_ptr<MetalAllocation> *owner) {
-                return owner->get();
-            };
-        std::ranges::sort(bound, {}, allocation);
-        const auto repeated = std::ranges::unique(bound, {}, allocation);
-        bound.erase(repeated.begin(), repeated.end());
-        command.retainedAllocations.reserve(bound.size());
-        for (const std::shared_ptr<MetalAllocation> *owner : bound)
-            command.retainedAllocations.push_back(*owner);
         return command;
     }
 
@@ -2209,6 +2207,7 @@ struct MetalBackend::Impl {
                     // keep the buffers alive.
                     __unsafe_unretained id<MTLBuffer> buffers[kBufferArgumentEntries];
                     NSUInteger offsets[kBufferArgumentEntries];
+                    __unsafe_unretained id<MTLComputePipelineState> activePipeline = nil;
                     EncoderResidency encoderResidency(encoderStamps, tables);
                     for (size_t index = 0; index < dispatches.size(); ++index) {
                         encodeSteps(index);
@@ -2220,8 +2219,12 @@ struct MetalBackend::Impl {
                                 failEncoding("unable to create Metal compute encoder");
                             }
                             encoderResidency.begin(encoder);
+                            activePipeline = nil;
                         }
-                        [encoder setComputePipelineState:item.pipeline];
+                        if (item.pipeline != activePipeline) {
+                            [encoder setComputePipelineState:item.pipeline];
+                            activePipeline = item.pipeline;
+                        }
                         for (const BufferBinding &binding : dispatch.buffers) {
                             const MetalBuffer::Impl &buffer = *binding.buffer.impl_;
                             buffers[binding.index] = buffer.allocation->buffer;

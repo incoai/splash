@@ -3,6 +3,7 @@
 #include "Supervision.hpp"
 #include "metal/Allocation.hpp"
 #include "metal/DeviceCapabilities.hpp"
+#include "metal/InlineString.hpp"
 #include "metal/InlineVector.hpp"
 
 #include <cstddef>
@@ -152,6 +153,10 @@ inline constexpr size_t kInlineBufferBindings = 20;
 // Production dispatches bind at most two structs: their parameters, and a
 // dense attention's splits as its host lists them (SplashAttentionSplits).
 inline constexpr size_t kInlineBytesBindings = 2;
+// Production dispatches bind at most eight function constants (MOE_CONSTANT_*)
+// and pipeline names of at most 55 bytes.
+inline constexpr size_t kInlineFunctionConstants = 8;
+inline constexpr size_t kInlinePipelineNameBytes = 63;
 // The most bytes setBytes passes, which bounds a dispatch's parameter struct
 // (CommandGraph::add) and its address table, to 512 addresses (AddressTable).
 inline constexpr uint64_t kBytesArgumentLimit = 4096;
@@ -173,7 +178,7 @@ struct AddressTable {
 };
 
 struct ComputeDispatch {
-  std::string pipelineName;
+  InlineString<kInlinePipelineNameBytes> pipelineName;
   InlineVector<BufferBinding, kInlineBufferBindings> buffers;
   InlineVector<BytesBinding, kInlineBytesBindings> bytes;
   // With a buffer in indirectThreadgroups the dispatch runs the grid it
@@ -184,7 +189,7 @@ struct ComputeDispatch {
   AddressTable addresses = {};
   // The values of the function's uint function constants at indices 0 up,
   // which specialize its pipeline: a pipeline per name and values.
-  std::vector<uint32_t> constants = {};
+  InlineVector<uint32_t, kInlineFunctionConstants> constants = {};
 };
 
 // A host step's round trip on the host clock (AwakeClock, the time base of

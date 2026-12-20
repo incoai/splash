@@ -24,14 +24,15 @@ namespace splash::metal {
 // maximum, so building one from a braced list allocates nothing.
 using BufferList = InlineVector<MetalBuffer, kInlineBufferBindings>;
 
-// A dispatch's pipeline name, which the dispatch owns: a std::string the
-// caller built moves in, and a literal or view is copied once.
+// Non-owning view of a dispatch's pipeline name; copied directly into
+// ComputeDispatch::pipelineName's inline storage with no heap allocation.
 struct PipelineName final {
-  PipelineName(std::string name) : value(std::move(name)) {}
-  PipelineName(std::string_view name) : value(name) {}
-  PipelineName(const char *name) : value(name) {}
+  PipelineName(const std::string &name) noexcept : value(name) {}
+  PipelineName(std::string_view name) noexcept : value(name) {}
+  PipelineName(const char *name) noexcept : value(name ? std::string_view(name) : std::string_view{}) {}
+  PipelineName(const InlineString<kInlinePipelineNameBytes> &name) noexcept : value(name.view()) {}
 
-  std::string value;
+  std::string_view value;
 };
 
 // Bindings a caller collected in a std::vector rather than a BufferList.
@@ -138,10 +139,10 @@ public:
   };
   void specialize(std::initializer_list<FunctionConstant> constants) {
     if (dispatches_.empty()) throw std::logic_error("function constants need a dispatch");
-    std::vector<uint32_t> &values = dispatches_.back().constants;
+    auto &values = dispatches_.back().constants;
     values.clear();
     for (const FunctionConstant &constant : constants) {
-      if (values.size() <= constant.index) values.resize(constant.index + 1, 0);
+      while (values.size() <= constant.index) values.push_back(0);
       values[constant.index] = constant.value;
     }
   }
@@ -161,7 +162,7 @@ public:
     if (!preparesAlternates_) return;
     if (dispatches_.empty()) throw std::logic_error("an alternate needs a dispatch");
     ComputeDispatch copy = dispatches_.back();
-    copy.pipelineName = std::move(pipeline.value);
+    copy.pipelineName = pipeline.value;
     dispatches_.push_back(std::move(copy));
   }
 
@@ -242,7 +243,7 @@ private:
   ComputeDispatch &push(PipelineName &&pipeline, BufferList &&buffers,
                         DispatchSize groups, DispatchSize threads) {
     ComputeDispatch &dispatch = dispatches_.emplace_back();
-    dispatch.pipelineName = std::move(pipeline.value);
+    dispatch.pipelineName = pipeline.value;
     dispatch.threadgroups = groups;
     dispatch.threadsPerThreadgroup = threads;
     dispatch.buffers.reserve(buffers.size());
