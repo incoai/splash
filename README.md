@@ -192,7 +192,7 @@ ship precompiled, with no Xcode or local tuning required.
 
 ## More
 
-- [What’s new in Splash 1.8.2](docs/release-notes/1.8.2.md)
+- [What’s new in Splash 1.9.0](docs/release-notes/1.9.0.md)
 - [Documentation](docs/README.md): configuration, API, internals, building, and testing.
 - [Issues and feedback](https://github.com/incoai/splash/issues)
 - [Apache-2.0](LICENSE). GGUF kernels include MIT-licensed material from
