@@ -43,8 +43,8 @@ namespace {
 std::mt19937 rng(20261203);
 constexpr uint16_t kSentinel = 0x7FC1; // a NaN no kernel writes
 
-uint16_t toBf16(float value) { return model::roundBfloat16(value); }
-float fromBf16(uint16_t bits) { return model::widenBfloat16(bits); }
+uint16_t toBf16(float value) { return roundBfloat16(value); }
+float fromBf16(uint16_t bits) { return widenBfloat16(bits); }
 
 // bf16 values of N(0, sigma), and their floats.
 std::vector<float> bf16Values(size_t count, float sigma) {
@@ -267,7 +267,7 @@ int floatInputRouter(MetalBackend &backend, uint32_t rows) {
   const MetalBuffer scores = floatOutput(backend, size_t{rows} * n, n);
   CommandGraph graph;
   ops::addGgufFloat(graph, upload(backend, x), router, scores, rows, n, 0, ops::FloatOutput::Float32,
-                    ops::FloatTile::Simdgroup, ops::FloatInput::Float32);
+                    ops::FloatPlan{ops::FloatTile::Simdgroup}, ops::FloatInput::Float32);
   submit(backend, graph);
   const auto *got = static_cast<const float *>(scores.contents());
   Comparison c;

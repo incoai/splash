@@ -108,16 +108,17 @@ class Gemma4PlaceholderTest(unittest.TestCase):
             tokenizer = Tokenizer()
             chat_format = GEMMA4
             max_context = 1000
-            _image_brackets = frontend.Frontend._image_brackets
+            _image_tags = frontend.Frontend._image_tags
             _image_token_count = frontend.Frontend._image_token_count
+            _span = staticmethod(frontend.Frontend._span)
             _expand_image_pads = frontend.Frontend._expand_image_pads
 
         # Its processor scales an image up or down to the budget: 6 tokens of
         # 3x3 patches fit 96x144 exactly.
         prepared = images.prepare_gemma4(png(96, 144), soft_tokens=6)
         self.assertEqual((prepared.grid_height, prepared.grid_width), (6, 9))
-        tokens, spans = App()._expand_image_pads([1, 9, 2], [prepared], [1])
-        self.assertEqual(tokens, [1, 7, *[9] * 6, 8, 2])
+        tokens, spans, _ = App()._expand_image_pads([1, 9, 2], [prepared], [1])
+        self.assertEqual(list(tokens), [1, 7, *[9] * 6, 8, 2])
         self.assertEqual((spans[0].offset, spans[0].tokens, spans[0].merge), (2, 6, 3))
         self.assertEqual(App()._image_token_count([1, 9, 2], [prepared]), len(tokens))
         request = protocol.RequestFrame.__new__(protocol.RequestFrame)

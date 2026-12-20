@@ -59,6 +59,13 @@ struct AttentionGeometry final {
   return row;
 }
 
+// An attention row as a device of `cores` GPU cores has it
+// (KernelCalibration::of), by which its decode steps of several lanes plan.
+[[nodiscard]] constexpr ops::AttentionCalibration onCores(ops::AttentionCalibration row, uint32_t cores) noexcept {
+  row.cores = cores;
+  return row;
+}
+
 // The history splits of each tile of a sequence of `rows` rows after
 // `history` tokens (ops::PagedAttention's rule, written out): one tile, a
 // split per 16 pages it reads, between 32 and 128; more tiles, a whole split
@@ -86,10 +93,11 @@ template <class Family> [[nodiscard]] AttentionGeometry attentionGeometry(const 
 }
 // Each family's full attention of 256-wide heads, the paged and sparse
 // attention tests' (q8_flash_attention_metal_test, paged_attention_plan_test).
-// Flint's heads of 128, with its sinks, windows and NoPE, run in
-// attention_variants_metal_test (its kGeometry) against an fp64 reference of
-// their own. Gemma 4's layers (a sliding window, and a view of 2 heads of 512
-// in its pages, kv::Layout::hasBaseView) run in gemma4_attention_metal_test.
+// Flint's heads of 128, with its sinks, windows and NoPE, and Muse Glimmer's,
+// with their gates, run in attention_variants_metal_test (its kGeometry)
+// against an fp64 reference of their own. Gemma 4's layers (a sliding window,
+// and a view of 2 heads of 512 in its pages, kv::Layout::hasBaseView) run in
+// gemma4_attention_metal_test.
 [[nodiscard]] inline std::vector<AttentionGeometry> familyAttentionGeometries() {
   std::vector<AttentionGeometry> geometries;
   model::forEachFamily([&](const auto &family) {

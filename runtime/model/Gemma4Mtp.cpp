@@ -215,23 +215,23 @@ std::optional<Gemma4MtpWeights> loadGemma4Mtp(metal::MetalBackend &backend, Weig
     const auto attention = target.attentionGeometry(gemma4MtpFullLayer(index) ? target.layers - 1 : 0);
     WeightFile file = open(index);
     Gemma4MtpLayerWeights &layer = result.layers.emplace_back();
-    layer.inputNorm = readNorm(file, hidden, false, "input-norm");
+    layer.inputNorm = readNorm(file, hidden, false, "input-norm", target.rmsEpsilon);
     layer.query = readBlockProjection(file, attention.queryWidth(), hidden, "query");
-    layer.queryNorm = readNorm(file, attention.headDimension, true, "query-norm");
+    layer.queryNorm = readNorm(file, attention.headDimension, true, "query-norm", target.rmsEpsilon);
     layer.output = readBlockProjection(file, hidden, attention.queryWidth(), "attention-output");
-    layer.postAttentionNorm = readNorm(file, hidden, false, "post-attention-norm");
-    layer.preFeedforwardNorm = readNorm(file, hidden, false, "pre-feedforward-norm");
+    layer.postAttentionNorm = readNorm(file, hidden, false, "post-attention-norm", target.rmsEpsilon);
+    layer.preFeedforwardNorm = readNorm(file, hidden, false, "pre-feedforward-norm", target.rmsEpsilon);
     layer.mlp = {readBlockProjection(file, intermediate, hidden, "mlp-gate"),
                  readBlockProjection(file, intermediate, hidden, "mlp-up"),
                  readBlockProjection(file, hidden, intermediate, "mlp-down")};
-    layer.postFeedforwardNorm = readNorm(file, hidden, false, "post-feedforward-norm");
+    layer.postFeedforwardNorm = readNorm(file, hidden, false, "post-feedforward-norm", target.rmsEpsilon);
     layer.layerScalar = file.section(sizeof(uint16_t), "layer-scalar");
     file.finish();
     records.push_back(file.record());
   }
   WeightFile file = open(kGemma4MtpLayers);
   result.preProjection = readBlockProjection(file, hidden, 2 * target.hiddenSize, "pre-projection");
-  result.finalNorm = readNorm(file, hidden, false, "final-norm");
+  result.finalNorm = readNorm(file, hidden, false, "final-norm", target.rmsEpsilon);
   result.headRows = target.vocabularySize;
   result.head = readBlockProjection(file, result.headRows, hidden, "head");
   result.head.destination = ops::FloatOutput::Float32;
@@ -296,9 +296,9 @@ Gemma4MtpChain::Gemma4MtpChain(metal::MetalBackend &backend, const Gemma4MtpWeig
   // A lane's staged queries take its chunk stride of rows (a page's), fp32 at the most.
   queries_ = shared(uint64_t{queryWidth} * kv::kPageTokens * 2 * sizeof(float), "mtp queries");
   const ops::AttentionWorkspace slidingWorkspace =
-      operators.laneAttentionWorkspace(sliding.queryHeads, geometry.kvLayout);
+      operators.stepAttentionWorkspace(sliding.queryHeads, geometry.kvLayout, 1);
   const ops::AttentionWorkspace fullWorkspace =
-      operators.laneAttentionWorkspace(full.queryHeads, geometry.kvLayout.baseView());
+      operators.stepAttentionWorkspace(full.queryHeads, geometry.kvLayout.baseView(), 1);
   partials_ = shared(std::max(slidingWorkspace.partialsBytes, fullWorkspace.partialsBytes), "mtp partials");
   statistics_ = shared(std::max(slidingWorkspace.statisticsBytes, fullWorkspace.statisticsBytes), "mtp statistics");
   attention_ = bf16(queryWidth, "mtp attention");
@@ -370,9 +370,10 @@ bool Gemma4MtpChain::add(metal::CommandGraph &graph, const ops::EmbeddingWeights
   const ops::AttentionWorkspace workspace{partials_.sizeBytes(), statistics_.sizeBytes()};
   const ops::AttentionPlan sliding =
       operators_.attention(sequences, geometry_.attentionGeometry(slidingLayer_).queryHeads, geometry_.kvLayout,
-                           workspace, {.windowTokens = geometry_.kvLayout.windowTokens});
-  const ops::AttentionPlan full = operators_.attention(
-      sequences, geometry_.attentionGeometry(fullLayer_).queryHeads, geometry_.kvLayout.baseView(), workspace);
+                           workspace, ops::StepKind::Decode, {.windowTokens = geometry_.kvLayout.windowTokens});
+  const ops::AttentionPlan full =
+      operators_.attention(sequences, geometry_.attentionGeometry(fullLayer_).queryHeads,
+                           geometry_.kvLayout.baseView(), workspace, ops::StepKind::Decode);
   const uint32_t hidden = weights_.hiddenSize;
   const bool narrowed = narrow(lane);
   const ops::Projection &head = narrowed ? weights_.narrowHead : weights_.head;
@@ -405,7 +406,8 @@ void Gemma4MtpChain::addLayer(metal::CommandGraph &graph, const Gemma4MtpLayerWe
   const uint32_t attended = full ? fullLayer_ : slidingLayer_;
   const kv::Layout layout = full ? geometry_.kvLayout.baseView() : geometry_.kvLayout;
   const std::span sequences(&lane.chunk, 1);
-  const std::span pageTables(&lane.pageTables[geometry_.kvLayout.blockPage(attended)], 1);
+  const ops::LaneTable pageTables =
+      ops::laneTable({std::span(&lane.pageTables[geometry_.kvLayout.blockPage(attended)], 1)});
   const ops::AttentionRows rows{laneRows_, 1};
   ops::Normalization::addRms(graph, residual_, layer.inputNorm, normalized_, hidden, 1);
   linear_.addProjection(graph, normalized_, layer.query, packed_, 1, scratch_);
@@ -413,9 +415,9 @@ void Gemma4MtpChain::addLayer(metal::CommandGraph &graph, const Gemma4MtpLayerWe
                                   full ? slot.fullSin : slot.slidingSin, queries_, kv[attended], pageTables, sequences, rows,
                                   geometry_.attentionGeometry(attended).queryHeads, layout,
                                   geometry_.attentionVariant(attended));
-  const ops::AttentionHistory history{kv[attended], pageTables.front(), {}};
+  const ops::AttentionHistory history{kv[attended], {}};
   static_cast<void>(ops::PagedAttention::addAttention(
-      graph, plan, queries_, partials_, statistics_, sequences, std::span(&history, 1), rows,
+      graph, plan, queries_, partials_, statistics_, sequences, pageTables, std::span(&history, 1), rows,
       {packed_, attention_, ops::AttentionOutput::Every, scratch_, ops::LinearInput::Plain}));
   linear_.addProjection(graph, attention_, layer.output, output_, 1, scratch_);
   ops::Gemma4Ffn::addInputs(graph,

@@ -19,7 +19,8 @@ namespace splash::model {
 // .lora_A.weight" of [rank][in] and ".lora_B.weight" of [out][rank], updates
 // the projection of that name: y = W x + scale B (A x)
 // (ops::ProjectionLora). The modules are those of the Qwen layers' attention
-// (self_attn.q_proj, k_proj, v_proj, o_proj), GDN mixer (linear_attn
+// (self_attn.q_proj, k_proj, v_proj, o_proj, and gate_proj where its gates
+// are a module of their own, Muse Glimmer's), GDN mixer (linear_attn
 // .in_proj_qkv, in_proj_z, in_proj_b, in_proj_a, out_proj), dense FFN
 // (mlp.gate_proj, up_proj, down_proj) and shared expert, and lm_head. An
 // adapter applies whole or not at all: a tensor of any other name, of
@@ -44,6 +45,12 @@ struct LoraLayerTargets final {
   // projections that carry its updates (see BlockMoeWeights::sharedLora);
   // null without one.
   ops::BlockMoeWeights *moe = nullptr;
+  // The rows of the attention's packed input its gates take as a module of
+  // their own (self_attn.gate_proj), a row a query row, after its queries'
+  // and before its keys', in the queries' segment or in one of their own
+  // (QwenTargetDimensions::attentionGatesAfterQueries); 0 where the queries'
+  // module holds its gates, or it has none.
+  uint32_t attentionGateRows = 0;
 };
 
 // A target's GDN value heads: of each key head valueHeads / keyHeads, of
@@ -67,16 +74,18 @@ struct LoraSegment final {
   bool operator==(const LoraSegment &) const = default;
 };
 // What a target gives each module, as rows by inputs of the segment it
-// updates: of each decoder layer, and of the vocabulary head. A GDN's b and a
-// take its input's third segment, a row of each value head, b's first (HF's
-// beta | alpha), and the B of the slot they share holds the rows the loaders
-// may pad that segment to, whole quantized tiles (gguf::tiledRows). The
-// shared expert's are none where the target takes no update of it
-// (loraSharedExpert).
+// updates: of each decoder layer, and of the vocabulary head. An attention's
+// queries hold each head's gates with them, or the gates are a module of
+// their own, attentionGate, whose rows follow the queries' in the slot they
+// share. A GDN's b and a take its input's third segment, a row of each value
+// head, b's first (HF's beta | alpha), and the B of the slot they share holds
+// the rows the loaders may pad that segment to, whole quantized tiles
+// (gguf::tiledRows). The shared expert's are none where the target takes no
+// update of it (loraSharedExpert).
 struct LoraTargetShapes final {
   struct Layer final {
-    LoraSegment query, key, value, attentionOutput, gate, up, down, gdnQkv, gdnZ, gdnBeta, gdnAlpha, gdnOutput,
-        sharedGate, sharedUp, sharedDown;
+    LoraSegment query, attentionGate, key, value, attentionOutput, gate, up, down, gdnQkv, gdnZ, gdnBeta, gdnAlpha,
+        gdnOutput, sharedGate, sharedUp, sharedDown;
     bool operator==(const Layer &) const = default;
   };
   std::vector<Layer> layers;
@@ -119,13 +128,17 @@ void attachLoraAdapter(metal::MetalBackend &backend, std::span<const LoraLayerTa
 // FFN's, by the members the families name them with.
 template <class Layer> [[nodiscard]] LoraLayerTargets loraLayerTargets(Layer &layer) {
   LoraLayerTargets targets;
-  // A family whose layers are not Qwen's has none (inspectModelRoot refuses
-  // its adapter).
-  if constexpr (requires { std::get_if<QwenAttentionWeights>(&layer.mixer); })
-    if (auto *attention = std::get_if<QwenAttentionWeights>(&layer.mixer)) {
-      targets.attentionInput = &attention->inputProjection;
-      targets.attentionOutput = &attention->outputProjection;
-    }
+  const auto attention = [&](QwenAttentionWeights &mixer) {
+    targets.attentionInput = &mixer.inputProjection;
+    targets.attentionOutput = &mixer.outputProjection;
+  };
+  // A layer's mixer is the attention, or one of the mixers its family's
+  // layers hold. A family whose layers are not Qwen's has none
+  // (inspectModelRoot refuses its adapter).
+  if constexpr (requires { attention(layer.mixer); })
+    attention(layer.mixer);
+  else if constexpr (requires { std::get_if<QwenAttentionWeights>(&layer.mixer); })
+    if (auto *mixer = std::get_if<QwenAttentionWeights>(&layer.mixer)) attention(*mixer);
   const auto gdn = [&](auto &mixer) {
     if constexpr (requires { mixer.convolutionWeights; }) {
       targets.gdnInput = &mixer.inputProjection;
@@ -160,6 +173,12 @@ void attachLoraAdapter(metal::MetalBackend &backend, Weights &weights, const std
                        const LoraAdapterLayout &layout) {
   std::vector<LoraLayerTargets> layers;
   for (auto &layer : weights.layers) layers.push_back(loraLayerTargets(layer));
+  // A family whose gates follow every head's queries holds them as a module
+  // of their own, a row a query row.
+  if constexpr (requires { weights.layout.attentionGatesAfterQueries; })
+    if (weights.layout.attentionGate && weights.layout.attentionGatesAfterQueries)
+      for (LoraLayerTargets &layer : layers)
+        if (layer.attentionInput) layer.attentionGateRows = weights.layout.attentionWidth;
   // Reject unsupported shared experts before allocating adapter buffers.
   const bool sharedExpert = loraSharedExpert(weights.layout);
   LoraGdnHeads gdnHeads;

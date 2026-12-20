@@ -10,11 +10,11 @@
 // convolves its keys, values and output (ops/ShortConvolution.hpp); mixes the
 // stack and its residual into its MoE's input; and convolves the MoE's output
 // onto its residual into its output rows, a decode step's in its MoE
-// combine's dispatch (ops::MoeCombineConvolution). The head reads the output norm of
-// the final mix, and the shared head finishes its logits (QwenTarget::addHead,
-// ops/LogitFinish.hpp). Its DFlash2 draft reads the rows passed into its
-// captured applications and the final norm's, as its producer captured them,
-// and its token rows through the table's norm.
+// combine's dispatch (ops::MoE::addCombineConvolution). The head reads the
+// output norm of the final mix, and the shared head finishes its logits
+// (QwenTarget::addHead, ops/LogitFinish.hpp). Its DFlash2 draft reads the
+// rows passed into its captured applications and the final norm's, as its
+// producer captured them, and its token rows through the table's norm.
 // Its step scratch is Inkling2LoopSteps'; its convolutions' state is the
 // auxiliary state of a lane's cell, which a decode step's commit writes and
 // a decode capture's fold writes at a boundary inside the retained rows.
@@ -39,6 +39,8 @@ public:
                      metal::MetalBackend &backend, const ops::ExecutionPlans &operators, uint32_t prefillChunks);
 
   [[nodiscard]] QwenTargetScratchBytes allocatedScratchBytes() const noexcept override;
+  [[nodiscard]] std::vector<metal::MetalBuffer> scratchBuffers() const override;
+  void writeScratchConstants() override;
   [[nodiscard]] std::vector<metal::MetalBuffer> addPrefill(metal::CommandGraph &graph,
                                                            std::span<const QwenTargetPrefillChunk> chunks,
                                                            const kv::PageStorage &kv, SpilledKvReads &spilled,
@@ -64,23 +66,20 @@ public:
                     const ops::StepRows &step) const override;
   // The relative attention's commit of the K/V it stores.
   void addKvPathCommit(metal::CommandGraph &graph, kv::Layout layout, uint32_t regions, uint32_t extentPages,
-                       std::span<const metal::MetalBuffer> pageTables, std::span<const uint32_t> committed,
-                       uint32_t laneRows, const metal::MetalBuffer &paths) const override;
+                       const ops::LaneTable &pageTables, std::span<const uint32_t> committed, uint32_t laneRows,
+                       const metal::MetalBuffer &paths) const override;
 
 private:
   // The shared prefill's layer loop runs the family's
   // (QwenTarget::addPrefillLayers), a "layer" of it an application.
   friend class QwenTarget;
 
-  // A step's family state: the shared one, its scratch, its relative
-  // attention's plans (the full layers' and the sliding layers'), and its rows
-  // as the convolutions take them: a prompt chunk's sequences', or a decode
-  // step's lanes' along their trees.
+  // A step's family state: the shared one, its scratch, and its relative
+  // attention's plans (the full layers' and the sliding layers').
   struct PrefillStep : QwenTarget::PrefillStep {
     Inkling2LoopScratch scratch{};
     std::optional<ops::RelativeAttentionPlan> fullAttention{};
     std::optional<ops::RelativeAttentionPlan> slidingAttention{};
-    ops::LayoutRows layoutRows{};
   };
 
   // With the first application, the embedding's rows through the token
@@ -118,24 +117,30 @@ private:
   // buffers.attentionOutput, its output projection's rows.
   void addAttention(PrefillStep &step, uint32_t application, const std::array<metal::MetalBuffer, 3> &inputs) const;
   // One of an application's message gates: `message` (0 to 3: q, k, v, FFN)
-  // of its fp32 mix rows, query `column`'s, by its message, into `output`
+  // of its fp32 mix rows, query `input`'s, by its message, into `output`
   // through `norm`.
   struct Gate final {
     uint32_t message = 0;
-    uint32_t column = 0;
+    uint32_t input = 0;
     ops::NormWeights norm;
     metal::MetalBuffer output;
   };
   // The application's gates `gates` of its mix rows of `queries` queries, one
-  // call (ops::MessageGate::add), which reads the mixes' rows normalized
-  // where the mixes wrote them (ops::MessageGate::readsNormalized).
+  // call (ops::MessageGate::add).
   void addGates(const PrefillStep &step, uint32_t application, uint32_t queries, std::span<const Gate> gates) const;
-  // One of the application's convolutions over the step's rows: its state
-  // columns in each lane's matrix, the sequences' states in and out, the
-  // states captured inside them, and a decode step's tree and tape.
-  void addConvolution(const PrefillStep &step, uint32_t application, Inkling2LoopConvolution convolution,
-                      const ops::ShortConvBuffers &buffers, ops::ShortConvShape shape,
-                      ops::ShortConvOutput output) const;
+  // The states captured inside a prompt chunk's sequences, as its
+  // convolutions take them, and the columns of a convolution of the
+  // application in each lane's state matrix.
+  [[nodiscard]] static std::vector<ops::ShortConvCapture> convolutionCaptures(const PrefillStep &step);
+  [[nodiscard]] ops::ShortConvState convolutionState(uint32_t application, Inkling2LoopConvolution convolution) const;
+  // One of the application's convolutions over a prompt chunk's rows: its
+  // state columns in each lane's matrix, the sequences' states in and out,
+  // and the states captured inside them. A decode step's convolutions run
+  // inside its mix (ops::ShortConvVerify) and its experts' combine
+  // (ops::MoE::addCombineConvolution).
+  void addPromptConvolution(const PrefillStep &step, uint32_t application, Inkling2LoopConvolution convolution,
+                            const ops::ShortConvBuffers &buffers, ops::ShortConvShape shape,
+                            ops::ShortConvOutput output) const;
 
   const Inkling2LoopWeights &weights_;
   Inkling2LoopSchedule schedule_;

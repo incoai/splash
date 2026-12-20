@@ -209,6 +209,9 @@ void testUnspillableLayouts() {
                                    kv::Layout{12, 2, 256, kv::Format::Int8, 0, true},
                                    kv::Layout{6, 4, 128, kv::Format::Int8, 0, false, 512, 0b011010},
                                    kv::Layout{7, 4, 128, kv::Format::BFloat16, 0, false, 512, 0b1110110},
+                                   // Muse Glimmer's, whose 39 windowed layers of 52 fill their units' 3 pages.
+                                   kv::Layout{52, 2, 128, kv::Format::Int8, 0, false, 2047, 0x7777777777777},
+                                   kv::Layout{52, 2, 128, kv::Format::BFloat16, 0, false, 2047, 0x7777777777777},
                                    gemma4(kv::Format::Int8, false), gemma4(kv::Format::Int8, true),
                                    gemma4(kv::Format::BFloat16, true)}) {
     require(layout.valid(), "an invalid test layout");

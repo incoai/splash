@@ -456,7 +456,7 @@ std::vector<std::string> checkKernels(kv::Format format) {
         const std::array chunk{ops::PagedAttention::chunkParams(history, rows, stride, pages)};
         const ops::AttentionPlan plan = ops::PagedAttention::plan(
             chunk, 16, layout, ops::kApple10Attention, activations,
-            ops::PagedAttention::workspace(4096, 16, layout), isFull ? full : sliding);
+            ops::PagedAttention::workspace(4096, 16, layout), ops::StepKind::Prefill, isFull ? full : sliding);
         const std::string suffix = isFull ? "_kv2_g8_d512_view" : "_kv8_g2_w1023";
         const bool mayScoreInt8 = format == kv::Format::Int8 && activations == ops::Int8Activations::On;
         const bool scoresInt8 = mayScoreInt8 && plan.splitPipeline() == "attention_q8q_split" + suffix;
@@ -534,10 +534,8 @@ int main(int argc, char **argv) {
         for (std::string word; words >> word;) listed.insert(word.front() == '_' ? word.substr(1) : word);
       }
       for (const char *extra : {"rope_build_tables_p128", "rope_build_tree_tables_p128",
-                                "attention_bf16_split_kv2_g8_d512_view_p4", "attention_reduce_kv2_g8_d512_view_p4",
                                 "attention_reduce_kv8_g2_w1023_table16", "attention_reduce_kv2_g8_d512_view_table16",
-                                "attention_q8q_split_kv8_g2_w1023", "attention_q8_split_kv2_g8_d512_view_p4",
-                                "attention_q8q_split_kv2_g8_d512_view_p4"})
+                                "attention_q8q_split_kv8_g2_w1023", "attention_q8q_split_kv2_g8_d512_view"})
         kernels.push_back(extra);
       for (const std::string &kernel : std::set(kernels.begin(), kernels.end()))
         require(listed.count(kernel), kernel + " is not in the metallib");

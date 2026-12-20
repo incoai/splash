@@ -813,6 +813,7 @@ class LauncherTests(unittest.TestCase):
 
     def test_clients_discover_and_connect_to_selected_http_port(self):
         requests = []
+        reasoning = {"thinks": True, "efforts": ["low", "xhigh"], "default": "xhigh"}
 
         class Handler(BaseHTTPRequestHandler):
             def do_GET(self):
@@ -824,6 +825,7 @@ class LauncherTests(unittest.TestCase):
                             "owned_by": "splash",
                             "context_length": 102400,
                             "input_modalities": ["text", "image", "pdf"],
+                            "reasoning": reasoning,
                         }
                     ]
                 }
@@ -883,6 +885,9 @@ class LauncherTests(unittest.TestCase):
                                 )
                                 self.assertEqual(
                                     command.call_args.kwargs["client_args"], []
+                                )
+                                self.assertEqual(
+                                    command.call_args.kwargs["reasoning"], reasoning
                                 )
                     self.assertEqual(
                         execute.call_count, 2 * len(launcher.clients.INSTALL_URLS)

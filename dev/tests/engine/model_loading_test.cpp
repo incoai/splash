@@ -128,7 +128,7 @@ splash::model::ImagePlan fileImage(const std::filesystem::path &path, std::strin
 
 void testStartupCapabilities() {
     using splash::model::ExecutionLimits;
-    require(ExecutionLimits::maximumBatchWidth == 8 &&
+    require(ExecutionLimits::maximumBatchWidth == 64 &&
                 ExecutionLimits::prefillTokenBudget == 2048 &&
                 ExecutionLimits::draftQueryRows == 8 &&
                 ExecutionLimits::draftProposalTokens == 7 &&
@@ -849,8 +849,9 @@ ModelDescriptor writeBlockModel(const std::filesystem::path &root, const Layout 
 // An MLX target loads as block images: each quantized module in the format of
 // its tensors, GDN alpha and beta of two formats as F32, bf16 norms and
 // grouped GDN value heads, and streamableWeights plans the bytes it loads. A
-// raw checkpoint, whose convolution mlx-lm has not sanitized, is refused; a
-// head mlx-lm left unquantized, BF16 or F16, loads under --weights auto, the
+// raw checkpoint, whose convolution mlx-lm has not sanitized ([C, 1, K] for
+// [C, K, 1], the same bytes), loads the same convolution; a head mlx-lm left
+// unquantized, BF16 or F16, loads under --weights auto, the
 // default, as the Q8_0 rows the reference GGUF quantization of Q8_0 makes of
 // its values, and under original as its values as stored, in its own format;
 // a bf16 token table as its bf16 rows.
@@ -900,10 +901,15 @@ void testSyntheticBlockModel(MetalBackend &backend, const std::filesystem::path 
     for (splash::test::SyntheticTensor &tensor : raw)
         if (tensor.name.ends_with("conv1d.weight")) tensor.shape = {tensor.shape[0], 1, tensor.shape[1]};
     splash::test::writeSyntheticShard(root / "target" / "model.safetensors", raw);
-    rejects([&] { static_cast<void>(loadModel(backend, root, descriptor)); },
-            "source tensor type or shape does not match: "
-            "language_model.model.layers.0.linear_attn.conv1d.weight",
-            "a raw checkpoint's convolution was accepted");
+    {
+        const auto rawModel = loadModel(backend, root, descriptor);
+        const MetalBuffer &loaded = std::get<QwenGdnWeights>(
+            std::get<Qwen3_8Weights>(rawModel.target).layers[0].mixer).convolutionWeights;
+        require(loaded.contents() && gdn.convolutionWeights.contents() &&
+                    loaded.sizeBytes() == gdn.convolutionWeights.sizeBytes() &&
+                    std::memcmp(loaded.contents(), gdn.convolutionWeights.contents(), loaded.sizeBytes()) == 0,
+                "a raw checkpoint's convolution did not load as its sanitized one");
+    }
 
     // The same checkpoint with its attention q and k norms at `value`: nearer
     // the family's mean less 1 (Qwen3.8-27B's 1.491 less 1), its norms are

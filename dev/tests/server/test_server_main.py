@@ -27,6 +27,7 @@ from dev.tests.server_fixtures import (
     keep_stop_signals,
     main_args,
     unprepared_hold,
+    wait_until,
 )
 from install import families
 from server import backend as backend_api
@@ -115,7 +116,7 @@ class ServerMainTests(unittest.TestCase):
         runtime.kill.assert_called_once_with()
         command = ["splash", "serve-native", "model", "auto", "auto"]
         runtime_type.assert_called_once_with(
-            command, relaunch_command=mock.ANY, pending_limit=1
+            command, relaunch_command=mock.ANY, pending_limit=args.queue_size
         )
         # Every relaunch asks for the context the first engine served.
         relaunch_command = runtime_type.call_args.kwargs["relaunch_command"]
@@ -282,9 +283,12 @@ class ServerMainTests(unittest.TestCase):
                     status.call_args_list,
                 )
 
-    def main_starting(self, args, runtime, tokenizer=None, family="Qwen3.8-27B"):
-        """main() over a runtime stand-in, serving a model of `family`, its
-        prints captured: its patches."""
+    def main_starting(
+        self, args, runtime, tokenizer=None, family="Qwen3.8-27B", server=None
+    ):
+        """main() over a runtime stand-in, serving a model of `family` through
+        `server`, a FrontendServer stand-in, its prints captured: its
+        patches."""
         return (
             mock.patch.object(api, "parse_args", return_value=args),
             unprepared_hold(family),
@@ -303,11 +307,31 @@ class ServerMainTests(unittest.TestCase):
             mock.patch.object(api, "ConstraintFactory"),
             mock.patch.object(api, "Frontend"),
             mock.patch.object(
-                api, "FrontendServer", return_value=mock.Mock(server_port=8000)
+                api,
+                "FrontendServer",
+                return_value=server or mock.Mock(server_port=8000),
             ),
             mock.patch.object(api.signal, "signal"),
             mock.patch.object(api.os, "getpid", return_value=4242),
         )
+
+    def main_started(self, args, server=None):
+        """main() on args up to serving, through `server` where given: its
+        status lines, and the calls that made its FrontendServer and its
+        runtime."""
+        runtime = mock.Mock()
+        runtime.capabilities = engine_ready(131072)
+        with contextlib.ExitStack() as stack:
+            for patch in self.main_starting(args, runtime, server=server):
+                stack.enter_context(patch)
+            stack.enter_context(mock.patch.object(api, "check_capabilities"))
+            status = stack.enter_context(mock.patch.object(api, "print_status"))
+            api.main()
+            return (
+                status.call_args_list,
+                api.FrontendServer.call_args,
+                api.engine_runtime.MultiplexedRuntime.call_args,
+            )
 
     def test_main_serves_the_context_the_engine_announces(self):
         """The engine is authoritative for its context: it refuses a
@@ -620,6 +644,32 @@ class ServerMainTests(unittest.TestCase):
             api.main()
             self.assertEqual(api.Frontend.call_args.kwargs["reasoning_effort"], "none")
 
+    def test_a_video_s_frames_are_served_within_the_pixel_cap(self):
+        """The engine holds a video's groups to the patches --max-image-pixels
+        allows, as it holds an image: under a lower cap the frontend resizes
+        a frame into fewer tokens, and the engine stages a video of them."""
+        for args, tokens, staged in (
+            (main_args(), 256, "1445068800"),
+            (main_args(max_image_pixels=65536), 16, "90316800"),
+        ):
+            with self.subTest(max_image_pixels=args.max_image_pixels):
+                runtime = mock.Mock()
+                runtime.capabilities = engine_ready(131072)
+                with contextlib.ExitStack() as stack:
+                    for patch in self.main_starting(
+                        args, runtime, family="Muse-Glimmer-1.5-30B"
+                    ):
+                        stack.enter_context(patch)
+                    stack.enter_context(mock.patch.object(api, "check_capabilities"))
+                    stack.enter_context(mock.patch.object(api, "print_status"))
+                    api.main()
+                    served = api.Frontend.call_args.kwargs["video_format"]
+                    command = api.engine_runtime.MultiplexedRuntime.call_args.args[0]
+                self.assertEqual(served.frame_tokens, tokens)
+                self.assertEqual(
+                    command[command.index("--max-video-bytes") + 1], staged
+                )
+
     def test_a_port_the_server_cannot_bind_is_recorded_as_the_port(self):
         record = Path(self.enterContext(tempfile.TemporaryDirectory())) / "s.json"
         with contextlib.ExitStack() as stack:
@@ -777,13 +827,6 @@ class ServerMainTests(unittest.TestCase):
             mock.patch.object(backend_api, "print_status"),
         )
 
-    def wait_until(self, predicate, what):
-        deadline = time.monotonic() + 5
-        while not predicate():
-            if time.monotonic() >= deadline:
-                self.fail(f"{what} within 5 s")
-            time.sleep(0.01)
-
     def test_the_record_follows_a_relaunch(self):
         """The record follows the engine's life, not its first start alone:
         once the engine of a ready server fails it says recovering, as the
@@ -804,7 +847,7 @@ class ServerMainTests(unittest.TestCase):
         def serve(fail):
             phases.append(read())
             fail()
-            self.wait_until(
+            wait_until(
                 lambda: read()["phase"] == "ready", "the record did not say ready"
             )
             phases.append(read())
@@ -844,7 +887,7 @@ class ServerMainTests(unittest.TestCase):
             fail()
             self.assertTrue(relaunched.wait(5))
             # One for the failure and one for the relaunch that serves.
-            self.wait_until(lambda: warnings() == 2, "two warnings were not written")
+            wait_until(lambda: warnings() == 2, "two warnings were not written")
 
         with contextlib.ExitStack() as stack:
             for patch in self.main_relaunching(record, serve, relaunch=relaunched.set):
@@ -952,45 +995,70 @@ class ServerMainTests(unittest.TestCase):
             ([ANY_ORIGIN], "key", False),
         ):
             with self.subTest(origins=origins, key=key):
-                runtime = mock.Mock()
-                runtime.capabilities = engine_ready(131072)
-                with (
-                    mock.patch.object(
-                        api,
-                        "parse_args",
-                        return_value=main_args(allowed_origin=origins, api_key=key),
-                    ),
-                    unprepared_hold(),
-                    mock.patch.object(api, "load_thinking_key", return_value=None),
-                    mock.patch.object(
-                        transformers.AutoTokenizer,
-                        "from_pretrained",
-                        return_value=object(),
-                    ),
-                    mock.patch.object(api, "validate_tokenizer"),
-                    mock.patch.object(api, "check_capabilities"),
-                    mock.patch.object(api, "ChatTemplates", **NO_THINKING_END),
-                    mock.patch.object(
-                        api.engine_runtime,
-                        "MultiplexedRuntime",
-                        return_value=runtime,
-                    ),
-                    mock.patch.object(api, "NativeBackend"),
-                    mock.patch.object(api, "ConstraintFactory"),
-                    mock.patch.object(api, "Frontend"),
-                    mock.patch.object(
-                        api,
-                        "FrontendServer",
-                        return_value=mock.Mock(server_port=8000),
-                    ) as server_type,
-                    mock.patch.object(api.signal, "signal"),
-                    mock.patch.object(api, "print_status") as status,
-                ):
-                    api.main()
-                self.assertEqual(
-                    server_type.call_args.kwargs["allowed_origins"], origins
+                status, server, _ = self.main_started(
+                    main_args(allowed_origin=origins, api_key=key)
                 )
-                self.assertIs(warning in status.call_args_list, warned)
+                self.assertEqual(server.kwargs["allowed_origins"], origins)
+                self.assertIs(warning in status, warned)
+
+    def test_main_warns_when_listening_beyond_this_mac_without_a_key(self):
+        # Where the server it bound is reached beyond this Mac
+        # (FrontendServer.local_only) and no key guards it.
+        for local, key, warned in (
+            (True, None, False),
+            (False, None, True),
+            (False, "key", False),
+        ):
+            with self.subTest(local=local, key=key):
+                status, _, _ = self.main_started(
+                    main_args(host="0.0.0.0", api_key=key),
+                    mock.Mock(server_port=8000, local_only=local),
+                )
+                warning = mock.call(
+                    "Warning · --host 0.0.0.0 without --api-key lets any device "
+                    "that can reach this server use it",
+                    error=True,
+                )
+                self.assertIs(warning in status, warned)
+
+    def test_main_raises_a_queue_size_below_the_lanes_with_a_warning(self):
+        # A --queue-size below --max-concurrent-requests admits the lanes, in
+        # the runtime's pending limit and the server's capacity alike, and
+        # the start says so; auto and a size at or above the lanes start as
+        # they are, without the warning.
+        for queue, lanes, admitted in (
+            (3, 4, 4),
+            (32, 64, 64),
+            (4, 4, 4),
+            (64, 8, 64),
+            (None, 8, 32),
+            (None, 64, 128),
+        ):
+            with self.subTest(queue=queue, lanes=lanes):
+                status, server, runtime = self.main_started(
+                    main_args(queue_size=queue, max_concurrent_requests=lanes)
+                )
+                self.assertEqual(runtime.kwargs["pending_limit"], admitted)
+                self.assertEqual(server.kwargs["request_capacity"], admitted)
+                warnings = [
+                    line
+                    for line in status
+                    if line.args[0].startswith("Warning · --queue-size")
+                ]
+                raised = queue is not None and queue < lanes
+                self.assertEqual(
+                    warnings,
+                    [
+                        mock.call(
+                            f"Warning · --queue-size {queue} admits fewer "
+                            f"requests than --max-concurrent-requests {lanes} "
+                            f"runs; it admits {admitted}",
+                            error=True,
+                        )
+                    ]
+                    if raised
+                    else [],
+                )
 
     def test_main_cleans_up_when_native_startup_fails_after_reserved_bind(self):
         args = main_args(max_context=128, max_memory=32 * 1024**3)
@@ -1207,7 +1275,10 @@ class ServerMainTests(unittest.TestCase):
         # The tokenizer and every engine, a relaunched one too, are the
         # assembly's the link named, wherever the link points later.
         tokenizer.assert_called_once_with(
-            served / "tokenizer", local_files_only=True, trust_remote_code=False
+            served / "tokenizer",
+            local_files_only=True,
+            trust_remote_code=False,
+            fix_mistral_regex=False,
         )
         command = runtime_type.call_args.args[0]
         relaunch = runtime_type.call_args.kwargs["relaunch_command"]

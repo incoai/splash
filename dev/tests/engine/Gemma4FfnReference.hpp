@@ -5,7 +5,7 @@
 // gemma4-ffn-metal checks the kernels against them. The GPU's rsqrt and tanh, and its fused multiply-adds, may
 // round apart from these, so the kernels compare within a bf16 step, not bit for bit.
 
-#include "model/Bfloat16.hpp"
+#include "Bfloat16.hpp"
 
 #include <cmath>
 #include <cstdint>
@@ -13,7 +13,7 @@
 
 namespace gemma4_reference {
 
-inline float bf16(float value) { return splash::model::widenBfloat16(splash::model::roundBfloat16(value)); }
+inline float bf16(float value) { return splash::widenBfloat16(splash::roundBfloat16(value)); }
 inline constexpr float kEpsilon = 1e-6f; // SPLASH_RMS_EPSILON, Gemma's rms_norm_eps
 
 // kernels/common/activation.h splash_gelu_tanh and GeluTanhGate, in fp32.

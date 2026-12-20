@@ -18,7 +18,6 @@
 #include "Gemma4FfnReference.hpp"
 #include "metal/abi/Gemma4Ffn.h"
 #include "metal/abi/MoE.h"
-#include "model/Bfloat16.hpp"
 #include "model/Gemma4.hpp"
 #include "model/ModelDescriptor.hpp"
 #include "model/QwenTarget.hpp"
@@ -117,8 +116,7 @@ void routingChecks() {
   });
 
   // Every tile and the narrow decode plans: Gemma's plans and their workspace.
-  for (const ops::MoeExpertTile tile :
-       {ops::MoeExpertTile::M8, ops::MoeExpertTile::M16, ops::MoeExpertTile::M32, ops::MoeExpertTile::M64})
+  for (const ops::MoeExpertTile tile : {ops::MoeExpertTile::M8, ops::MoeExpertTile::M32})
     for (const uint32_t rows : {1u, 2u, 8u, 16u, 17u, 64u, 512u}) {
       ops::MoeConfig config;
       config.expertTile = tile;
@@ -132,11 +130,6 @@ void routingChecks() {
       check(planned, "Gemma's MoE plan of " + std::to_string(rows) + " rows on M" +
                          std::to_string(static_cast<int>(tile)) + " tiles");
     }
-  {
-    ops::MoeConfig k2;
-    k2.gateUpPartitions = k2.downPartitions = 2;
-    check(!throws([&] { (void)ops::MoE::plan(gemma, 4, k2); }), "Gemma's 8-row plan of two K partitions");
-  }
 }
 
 // ---- parameters -------------------------------------------------------------------------------------------------
@@ -613,7 +606,8 @@ void denseStorageChecks() {
         for (uint32_t rows = 1; rows <= model::kPrefillRows; ++rows) serves(prefill, rows, whole, whole, "prefill");
         for (uint32_t rows = 1; rows <= model::kPrefillRows / 2; ++rows)
           serves(prefill, rows, whole, half, "prefill group chunk");
-        const uint32_t decodeRows = model::decodeStorageRows(SPLASH_MAXIMUM_BATCH_WIDTH);
+        const uint32_t decodeRows =
+            model::stepStorageRows(model::ExecutionLimits::stepRows(SPLASH_MAXIMUM_BATCH_WIDTH));
         const model::TargetRows step{.rows = decodeRows, .chunks = 1, .chunkRows = decodeRows,
                                      .lanes = SPLASH_MAXIMUM_BATCH_WIDTH};
         for (uint32_t rows = 1; rows <= model::ExecutionLimits::stepRows(SPLASH_MAXIMUM_BATCH_WIDTH); ++rows)

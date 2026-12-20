@@ -33,10 +33,10 @@ inline void ane_ffn_rotate_block(thread float (&value)[K][4], uint lane, device 
     for (uint e = 0; e < 4; ++e) value[k][e] *= sign[k * ANE_FFN_ROTATION_UNIT + lane * 4 + e] * norm;
 }
 
-// One threadgroup of ANE_FFN_ROTATE_THREADS per token, each simdgroup
-// rotating at most ANE_FFN_ROTATE_BLOCKS of its input blocks: the rotated row
-// scaled to +-ANE_FFN_INT8_PEAK, and the scale back times the ANE's
-// ANE_FFN_INT8_UNIT.
+// One threadgroup per token, of the simdgroups ops::AneFfn::rotateThreads
+// gives, each rotating a run of at most ANE_FFN_ROTATE_BLOCKS of its input
+// blocks: the rotated row scaled to +-ANE_FFN_INT8_PEAK, and the scale back
+// times the ANE's ANE_FFN_INT8_UNIT.
 static_assert(ANE_FFN_INPUT_BLOCK == ANE_FFN_ROTATION_UNIT, "ane_ffn_rotate rotates an input block per unit");
 kernel void ane_ffn_rotate(device const bfloat *input [[buffer(0)]],
                            device const float *sign [[buffer(1)]],

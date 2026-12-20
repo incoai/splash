@@ -981,6 +981,32 @@ class UnixSocketTests(HarnessTestCase):
         self.assertEqual(refused.exception.errno, errno.EADDRINUSE)
         self.assertEqual(self.get("/health")[0], 200)
 
+    def test_a_server_says_whether_only_this_mac_reaches_it(self):
+        # As its bind resolved --host: a name such as localhost that resolves
+        # to loopback listens there alone, as a UNIX socket does, and an empty
+        # host on every interface.
+        for host, local in (
+            ("127.0.0.1", True),
+            ("localhost", True),
+            ("localhost.", True),
+            (f"unix:{self.path}", True),
+            ("", False),
+            ("0.0.0.0", False),
+        ):
+            with self.subTest(host=host):
+                server = api.FrontendServer((host, 0), None, bind_and_activate=False)
+                try:
+                    server.server_bind()
+                    self.assertIs(server.local_only, local)
+                finally:
+                    server.server_close()
+        # Addresses this Mac holds none of, as a bind there would leave them.
+        server = api.FrontendServer(("127.0.0.1", 0), None, bind_and_activate=False)
+        self.addCleanup(server.server_close)
+        for address, local in (("127.0.0.2", True), ("192.168.1.50", False)):
+            server.server_address = (address, 8000)
+            self.assertIs(server.local_only, local)
+
     def test_a_server_that_has_not_listened_yet_keeps_its_path(self):
         """A server binds before its model loads and listens after: a second
         one started meanwhile is refused, though the first's socket refuses a

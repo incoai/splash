@@ -5,7 +5,7 @@ from functools import partial
 from itertools import islice
 
 from .. import json_codec, request_fields
-from ..chat_messages import field_value, image_part, media_content
+from ..chat_messages import field_value, media_content, media_part
 from ..documents import document_parts
 from ..errors import APIError, ContextLengthError, ErrorDialect, oldest_image_named
 from ..metrics import timings_dict
@@ -86,7 +86,9 @@ def _content(value, label):
             ):
                 raise APIError(400, "Anthropic image blocks must be base64 sources")
             parts.append(
-                image_part(f"data:{source['media_type']};base64,{source['data']}")
+                media_part(
+                    f"data:{source['media_type']};base64,{source['data']}", "image_url"
+                )
             )
         elif kind == "document":
             parts.extend(document_parts(block))
@@ -570,7 +572,7 @@ def _tool_choice(choice):
 
 def complete(exchange, job, *, omitted):
     app = exchange.app
-    sequencer = BlockSequencer()
+    sequencer = BlockSequencer(chat_format=job.chat_format)
     collected = exchange.collect(
         job,
         on_text=sequencer.text,
@@ -659,7 +661,7 @@ def stream(exchange, job, *, omitted):
             )
         send("content_block_stop", {"index": index})
 
-    sequencer = BlockSequencer(open_block, block_delta, close_block)
+    sequencer = BlockSequencer(open_block, block_delta, close_block, job.chat_format)
 
     def run():
         collected = exchange.collect(

@@ -144,8 +144,10 @@ Qwen4LoopWeights readQwen4Loop(WeightFile &file, const Qwen4ExpLayout &layout) {
   const uint32_t width = layout.streamWidth();
   const uint64_t gateBytes = uint64_t{width} * sizeof(float);
   Qwen4LoopWeights loop;
-  loop.exitNorm = readNorm(file, width, true, "loop-exit-norm");
-  loop.anchorNorm = readNorm(file, width, true, "loop-anchor-norm");
+  // Its norms are of the epsilon their kernels compute alone
+  // (ops::HyperConnection).
+  loop.exitNorm = readNorm(file, width, true, "loop-exit-norm", SPLASH_RMS_EPSILON);
+  loop.anchorNorm = readNorm(file, width, true, "loop-anchor-norm", SPLASH_RMS_EPSILON);
   ops::QuantizedSegment down = readFloatSegment(file, "loop-entry-down");
   loop.rank = down.outputSize;
   loop.entryDown = projection(std::move(down), loop.rank, 2 * width, "loop-entry-down");
@@ -153,7 +155,7 @@ Qwen4LoopWeights readQwen4Loop(WeightFile &file, const Qwen4ExpLayout &layout) {
   for (const uint32_t layer : mixerLayers(layout)) {
     Qwen4LoopMixer &mixer = loop.mixers.emplace_back();
     mixer.layer = layer;
-    mixer.norm = readNorm(file, width, true, "loop-mixer-norm");
+    mixer.norm = readNorm(file, width, true, "loop-mixer-norm", SPLASH_RMS_EPSILON);
     mixer.down = readProjection(file, loop.rank, width, "loop-mixer-down");
     mixer.up = readProjection(file, width, loop.rank, "loop-mixer-up");
   }
