@@ -193,6 +193,10 @@ struct Case final {
   std::optional<uint32_t> passPages{};
 
   [[nodiscard]] uint32_t page(uint32_t lane, uint32_t token) const { return pages[lane][token / kPageTokens]; }
+  [[nodiscard]] bool int8PV() const {
+    return parts && int8Queries && kFamily.gatesAfterQueries && !variant.windowTokens &&
+           ops::PagedAttention::glimmerInt8PV(layout);
+  }
   // The plans' attention row: INT8 queries in every split, or none.
   [[nodiscard]] ops::AttentionCalibration attention() const {
     ops::AttentionCalibration row = test::attentionRow(int8Queries ? 1U : ops::kNever);
@@ -417,14 +421,14 @@ StoredKv stored(const Case &data, uint32_t lane, uint32_t first, uint32_t end) {
 // are the kernel's codes times their row's scale (test::int8Block).
 struct Reference final {
   std::array<double, kHeadDimension> output{};
-  std::array<double, kHeadDimension> mass{};
+  std::array<double, kHeadDimension> mass{}, quantization{};
 };
 
 double sinkLogit(const Case &data, uint32_t head) {
   return kFamily.sinks ? contents<float>(data.sinks)[head] : -INFINITY;
 }
 
-Reference reference(const Case &data, const StoredKv &kv, uint32_t lane, uint32_t row, uint32_t head) {
+Reference reference(const Case &data, const StoredKv &kv, uint32_t lane, uint32_t row, uint32_t head, bool pv8) {
   const uint32_t position = data.histories[lane] + row, kvHead = head / kGroup;
   const uint32_t start = windowStart(data.variant, position);
   const double sink = sinkLogit(data, head);
@@ -452,6 +456,31 @@ Reference reference(const Case &data, const StoredKv &kv, uint32_t lane, uint32_
     denominator += score;
   }
   Reference result;
+  // INT8 weights (PagedAttention::glimmerInt8PV) round each token's weight
+  // times its value scale to a 127th of the largest of its step's, four pages
+  // from wherever its split starts: within half of that, and the largest lies
+  // in the three pages either side of the token's. The bound is the reference's
+  // up to the online reference, which cancels in the ratio.
+  if (pv8) {
+    const auto scale = [&](uint32_t t) {
+      return double(data.pool.slab<float>(kLayer, SPLASH_KV_VALUE_SCALES, data.page(lane, t))[
+          splash_kv_scale_element(kvHead, t % kPageTokens)]);
+    };
+    const uint32_t pages = position / kPageTokens + 1;
+    std::vector<double> peaks(pages, 0.0);
+    for (uint32_t t = 0; t <= position; ++t)
+      peaks[t / kPageTokens] = std::max(peaks[t / kPageTokens], scores[t] * scale(t));
+    for (uint32_t t = 0; t <= position; ++t) {
+      const uint32_t page = t / kPageTokens;
+      double peak = 0;
+      for (uint32_t near = page >= 3 ? page - 3 : 0; near <= std::min(page + 3, pages - 1); ++near)
+        peak = std::max(peak, peaks[near]);
+      if (const double tokenScale = scale(t))
+        for (uint32_t d = 0; d < kHeadDimension; ++d)
+          result.quantization[d] +=
+              0.5 * peak / 127.0 * std::fabs(kv.values[kv.index(kvHead, t, d)]) / tokenScale / denominator;
+    }
+  }
   for (uint32_t token = start; token <= position; ++token) {
     const double weight = scores[token - start] / denominator;
     const double *values = &kv.values[kv.index(kvHead, token, 0)];
@@ -479,18 +508,21 @@ std::vector<uint32_t> checkedRows(uint32_t position, uint32_t rows) {
 // Each checked output against the reference: within the bf16 rounding of
 // the probabilities (2^-9 of the mass, twice over) and of the output.
 // Returns the largest error in units of that bound.
-double checkOutput(const Case &data, const Staging &staging, const std::string &what) {
+double checkOutput(const Case &data, const Staging &staging, const std::string &what,
+                   ops::StepKind step = ops::StepKind::Prefill) {
   double largest = 0;
   for (uint32_t lane = 0; lane < data.lanes; ++lane) {
     const uint32_t position = data.histories[lane] + staging.first;
     const StoredKv kv = stored(data, lane, windowStart(data.variant, position), position + staging.rows);
     for (const uint32_t row : checkedRows(position, staging.rows))
       for (uint32_t head = 0; head < kQueryHeads; ++head) {
-        const Reference expected = reference(data, kv, lane, staging.first + row, head);
+        const Reference expected = reference(data, kv, lane, staging.first + row, head,
+                                             step == ops::StepKind::Prefill && data.int8PV());
         for (uint32_t dimension = 0; dimension < kHeadDimension; ++dimension) {
           const double actual =
               bf16ToFloat(contents<uint16_t>(staging.output)[staging.outputIndex(lane, head, row, dimension)]);
-          const double bound = expected.mass[dimension] / 256 + ulpBf16(float(expected.output[dimension]));
+          const double bound = expected.mass[dimension] / 256 + ulpBf16(float(expected.output[dimension])) +
+                               expected.quantization[dimension];
           const double error = std::fabs(actual - expected.output[dimension]);
           if (!(std::isfinite(actual) && error <= bound))
             throw std::runtime_error(what + ": lane " + std::to_string(lane) + " row " +
@@ -617,7 +649,8 @@ void checkPlan(const Case &data, const Staging &staging, const ops::AttentionPla
     const auto &chunk = graph.dispatches();
     require(plan.sinks == kFamily.sinks &&
                 plan.splitPipeline() ==
-                    "attention_" + (data.int8Queries ? std::string("q8q") : format) + "_chunk" + suffix &&
+                    "attention_" + (data.int8Queries ? std::string("q8q") : format) + "_chunk" + suffix +
+                        (data.int8PV() ? "_pv8" : "") &&
                 plan.reducePipeline() == "attention_chunk_reduce" + suffix + sinks,
             "a chunk's plan names another variant's kernels");
     uint32_t passes = 1;
@@ -725,7 +758,7 @@ void checkVerify(metal::MetalBackend &backend, kv::Format format, bool int8Queri
   run(backend, data, staging, planOf(data, staging, ops::StepKind::Decode), {}, ops::StepKind::Decode);
   const std::string what = describe(data, "verify");
   checkStore(data, staging, what);
-  const double largest = checkOutput(data, staging, what);
+  const double largest = checkOutput(data, staging, what, ops::StepKind::Decode);
   std::cout << what << ": " << data.poisoned << " table entries of NaNs below the windows, largest error "
             << largest << " of its bound PASS\n";
 }
@@ -969,7 +1002,8 @@ void checkSplitCounts(metal::MetalBackend &backend, kv::Format format, bool int8
                 {kHeadDimension, 1, 1});
       graph.alsoBind(listed);
       static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
-      checkOutput(data, staging, describe(data, "lanes") + " of " + std::to_string(splits) + " splits");
+      checkOutput(data, staging, describe(data, "lanes") + " of " + std::to_string(splits) + " splits",
+                  ops::StepKind::Decode);
     }
   };
   // 85 of three lanes are as many as a dispatch lists.
@@ -1154,7 +1188,7 @@ void checkWindowEdges(metal::MetalBackend &backend, kv::Format format, bool int8
     run(backend, data, staging, planOf(data, staging, step), {}, step);
     const std::string what = describe(data, verify ? "verify with keys at its windows' edges"
                                                    : "prefill with keys at its windows' edges");
-    const double largest = checkOutput(data, staging, what);
+    const double largest = checkOutput(data, staging, what, step);
     std::cout << what << ": largest error " << largest << " of its bound PASS\n";
   }
 }
@@ -1215,9 +1249,11 @@ void checkWindowWithinHistory(metal::MetalBackend &backend, kv::Format format, b
       std::array<uint32_t, 8>{0, 31, 200, kWindow - 8, 1, 100, 300, kWindow - 16}, SPLASH_MAXIMUM_BATCH_WIDTH);
   require(outputs(kWindowed, true, within.size(), 8, within) == outputs(whole, true, within.size(), 8, within),
           "a windowed verify inside its window differs from the whole history's");
-  require(outputs(kWindowed, false, 1, 300, {0}) == outputs(whole, false, 1, 300, {0}) &&
-              outputs(kWindowed, false, 1, 24, {200}) == outputs(whole, false, 1, 24, {200}),
-          "a windowed prefill inside its window differs from the whole history's");
+  // Glimmer's INT8 weights round a whole-history chunk's weights alone.
+  if (!(int8Queries && kFamily.gatesAfterQueries && ops::PagedAttention::glimmerInt8PV(layoutOf(format))))
+    require(outputs(kWindowed, false, 1, 300, {0}) == outputs(whole, false, 1, 300, {0}) &&
+                outputs(kWindowed, false, 1, 24, {200}) == outputs(whole, false, 1, 24, {200}),
+            "a windowed prefill inside its window differs from the whole history's");
   std::cout << "windows within the history: " << formatLabel(format, int8Queries)
             << " bit for bit the whole history's PASS\n";
 }
@@ -1654,6 +1690,12 @@ int main(int argc, char **argv) {
       checkPrefill(backend, format, int8Queries, kWindowed, 4103, 2048, {509});
       checkPrefill(backend, format, int8Queries, kWindowed, kWindow + 188, 1057, {31, 512});
       checkPrefill(backend, format, int8Queries, kWindowed, kWindow - 7, 13, {1, 3});
+      if (int8Queries && ops::PagedAttention::glimmerInt8PV(layoutOf(format))) {
+        require(backend.capabilities().gpuClass() != GpuClass::Apple9, "INT8 PV needs quads");
+        checkPrefill(backend, format, int8Queries, kWhole, 127, 35, {1, 2, 31});
+        checkPrefill(backend, format, int8Queries, kWhole, 1500, 129, {1, 3});
+        std::cout << "INT8 PV steps PASS\n";
+      }
       checkPrefill(backend, format, int8Queries, kWhole, 0, 300);
       checkPrefill(backend, format, int8Queries, kWhole, 300, 517, {129});
       // Verify lanes of one to a full batch, each with a history of its own:

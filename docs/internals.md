@@ -1916,6 +1916,18 @@ spills a short second wave, from 22 to below 30 tiles a core counted in 16-row h
 (`q4kInt8TailInputs`): down's long threadgroups left a tail that took 2-6% more there, at 209 to
 288 rows. Those runs keep their own persistent cache namespace and Neural Engine calibration.
 
+The same switch has its full-history (NoPE) prefill chunks multiply their attention weights by the
+values in INT8 where they already score INT8 queries (`--kv-format int8`, `--activations auto`):
+`attention_q8q_chunk_kv2_g16_d128_pv8` (`PagedAttention::glimmerInt8PV`), which keeps the part's
+query codes in threadgroup memory beside the weights' codes. Each step of four pages a row rounds
+its weights, each times its token's value scale, to codes from 0 to 127 against the largest of the
+step's 128; the four page products add in INT32 and fold into the FP32 output once, and the
+denominator still sums the FP32 weights. Apple9 runs no prompt chunk in parts and scores no INT8
+queries, so only Apple10 and Apple11 take it. A layer's 1,024-row step took 15% less on the 64-core
+M5 Ultra after 128K and 512K tokens, and cold prefill with the int8 projections 4.2% / 10.2% less
+(`--disable-ane`). The weights' rounding changes logits; those runs take the int8 projections'
+persistent cache namespace.
+
 A MoE target's experts run on the same tile in such a chunk where every block's experts are
 resident, its routing is one the passes compile (one or two shared slices and SiLU's activation:
 not Inkling-2-Mini's softcapped one without a shared expert) and each projection's routed and

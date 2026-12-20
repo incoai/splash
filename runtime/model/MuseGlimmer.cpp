@@ -25,6 +25,7 @@ MuseGlimmerWeights loadMuseGlimmerWeights(metal::MetalBackend &backend, MuseGlim
         const uint32_t hidden = layout.hiddenSize;
         // Opt-in until the int8 tile's Q4_K bound is measured beyond the 64-core M5 Ultra
         // (ProjectionCalibration::q4kInt8FromTiles); unset, every plan is the stock one.
+        // The same switch takes INT8 page products in attention (PagedAttention::glimmerInt8PV).
         const char *opt = std::getenv("SPLASH_GLIMMER_INT8_PREFILL");
         const bool q4k = opt && std::string_view(opt) == "1";
         MuseGlimmerWeights result;

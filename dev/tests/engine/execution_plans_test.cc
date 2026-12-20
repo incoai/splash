@@ -768,6 +768,7 @@ void precisionLineNamesWhatThePlansSelect() {
         const std::string before = plans.activationsDescription(layout, model.attentionQueryHeads, context, paged, relative);
         require(!names(before, "prefill chunks") && !names(before, "PQ2_0") &&
                     names(before, "attention queries") == queries &&
+                    names(before, "PV8") == (queries && PagedAttention::glimmerInt8PV(layout)) &&
                     (queries || before == "auto, bf16 throughout for this model on this GPU") &&
                     off.activationsDescription(layout, model.attentionQueryHeads, context, paged, relative) == "bf16",
                 where + "the precision line named what no plan selected: " + before);

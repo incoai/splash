@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cstdlib>
 #include <limits>
 #include <stdexcept>
 #include <string>
@@ -339,6 +340,15 @@ metal::DispatchSize AttentionPlan::reduceGroups(const Dispatch &dispatch) const 
   return {layout.kvHeads, kv::kAttentionTileRows * (queryHeads / layout.kvHeads), dispatch.tiles};
 }
 
+bool PagedAttention::glimmerInt8PV(kv::Layout layout) noexcept {
+  static const bool enabled = [] {
+    const char *value = std::getenv("SPLASH_GLIMMER_INT8_PREFILL");
+    return value && std::string_view(value) == "1";
+  }();
+  return enabled && layout.format == kv::Format::Int8 && layout.reads == kv::Reads::EveryPage &&
+         layout.kvHeads == 2 && layout.headDimension == 128 && !layout.valuesTokenMajor;
+}
+
 AttentionPlan PagedAttention::plan(std::span<const kv::ChunkedPrefillParams> sequences, uint32_t queryHeads,
                                    kv::Layout layout, const AttentionCalibration &calibration,
                                    Int8Activations int8Activations, AttentionWorkspace capacity, StepKind step,
@@ -454,6 +464,11 @@ AttentionPlan PagedAttention::plan(std::span<const kv::ChunkedPrefillParams> seq
   plan.splitPipeline_ = kernelName((int8Queries ? "q8q" : kernelFormat(layout)) +
                                        (sparse ? "_sparse" : inParts ? "" : "_split") + (inParts ? "_chunk" : ""),
                                    suffix);
+  // Glimmer's full-history chunks, whatever their queries' rotation: the
+  // model plans its NoPE layers as rotated, and the chunk's kernel is the same.
+  // Apple9 runs no chunk in parts and scores no INT8 queries, so never this.
+  if (inParts && int8Queries && kernel.gatesAfterQueries && !variant.windowTokens && glimmerInt8PV(layout))
+    plan.splitPipeline_ += "_pv8";
   if (sparse)
     plan.locatedSplitPipeline_ = kernelName(kernelFormat(layout) + "_sparse_located", kernel.suffix);
   plan.reducePipeline_ = kernelName(std::string(sparse ? "sparse_" : "") + (inParts ? "chunk_reduce" : "reduce"),

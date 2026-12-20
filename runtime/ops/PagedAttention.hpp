@@ -362,6 +362,11 @@ struct BlockListRows final {
 // kernels and of their split counts.
 class PagedAttention final {
 public:
+  // Glimmer's INT8 page products, opted into with its int8 projections
+  // (SPLASH_GLIMMER_INT8_PREFILL=1), whose cache namespace they take even
+  // where no projection runs the int8 tile.
+  [[nodiscard]] static bool glimmerInt8PV(kv::Layout layout) noexcept;
+
   // The plan of a command's sequences (their chunks, in row order), whose
   // dispatches each fit `capacity`, a workspace. Each sequence's tiles take the
   // history splits its rows and the pages its tiles read of its history decide,

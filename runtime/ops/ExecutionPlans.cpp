@@ -29,7 +29,7 @@ std::string ExecutionPlans::activationsDescription(kv::Layout layout, uint32_t q
   // Whether a chunk of 8 or 64 rows at the end of the context scores INT8
   // queries in the attention the target runs: the plan names its split
   // kernel q8q then (PagedAttention::plan, RelativeAttention::plan).
-  bool queries = false;
+  bool queries = false, int8PV = false;
   for (const uint32_t rows : {8U, 64U}) {
     if (contextTokens <= rows) continue;
     const uint32_t history = contextTokens - rows;
@@ -37,10 +37,12 @@ std::string ExecutionPlans::activationsDescription(kv::Layout layout, uint32_t q
                                                                              kv::kPageTokens * kv::kPageTokens,
                                                           (history + rows + kv::kPageTokens - 1) / kv::kPageTokens)};
     const auto q8q = [](const std::string &pipeline) { return pipeline.find("q8q") != std::string::npos; };
-    for (const AttentionVariant &variant : paged)
-      queries |= q8q(attention(sequence, queryHeads, layout, sequenceAttentionWorkspace(queryHeads, layout),
-                               StepKind::Prefill, variant)
-                         .splitPipeline());
+    for (const AttentionVariant &variant : paged) {
+      const auto plan = attention(sequence, queryHeads, layout, sequenceAttentionWorkspace(queryHeads, layout),
+                                  StepKind::Prefill, variant);
+      queries |= q8q(plan.splitPipeline());
+      int8PV |= plan.splitPipeline().ends_with("_pv8");
+    }
     for (const RelativeAttentionVariant &variant : relative)
       queries |= q8q(RelativeAttention::plan(sequence, layout, calibration().attention, linear_.int8Activations(),
                                              RelativeAttention::sequenceWorkspace(layout), variant)
@@ -56,6 +58,7 @@ std::string ExecutionPlans::activationsDescription(kv::Layout layout, uint32_t q
     paths.push_back("rotated PQ2_0 projections in " +
                     (decode && prefill ? "decode and " + shortChunks : decode ? std::string("decode") : shortChunks));
   if (queries) paths.push_back("attention queries over long histories");
+  if (int8PV) paths.push_back("full-history prefill attention weights (PV8)");
   if (paths.empty()) return "auto, bf16 throughout for this model on this GPU";
   std::string description = "auto, int8 in ";
   for (size_t index = 0; index < paths.size(); ++index)

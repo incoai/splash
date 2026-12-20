@@ -13,22 +13,24 @@
 // the packed rows, from which a gated geometry's gates are read, the
 // out-projection's input rows, the command's layout, a layer's sinks where its
 // geometry has them, then the parameters and the command's page tables.
-#define ATTENTION_CHUNK_GATE(Name, Heads, Group, HeadDim, Window, CacheElement, Int8Queries, GatesAfterQueries)    \
+#define ATTENTION_CHUNK_GATE(Name, Heads, Group, HeadDim, Window, CacheElement, Int8Queries, GatesAfterQueries,      \
+                             Int8PV)                                                                                 \
   kernel void Name(device bfloat *queries [[buffer(0)]], device float *partials [[buffer(1)]],                       \
                    device float *statistics [[buffer(2)]], device const bfloat *packed_qkv [[buffer(3)]],            \
                    device bfloat *hidden [[buffer(4)]], device const SplashLaneRows *layout [[buffer(5)]],           \
                    constant SplashAttentionChunkParams &params [[buffer(6)]],                                        \
                    constant ulong *page_tables [[buffer(7)]], uint group [[threadgroup_position_in_grid]],           \
                    ushort lane [[thread_index_in_simdgroup]], ushort simd_group [[simdgroup_index_in_threadgroup]]) { \
-    threadgroup SplashChunkScratch<HeadDim> scratch;                                                                 \
-    splash_attention_chunk_phase<Heads, Group, HeadDim, Window, true, CacheElement, Int8Queries, GatesAfterQueries>( \
+    threadgroup SplashChunkScratch<HeadDim, Int8PV> scratch;                                                         \
+    splash_attention_chunk_phase<Heads, Group, HeadDim, Window, true, CacheElement, Int8Queries, GatesAfterQueries,  \
+                                 Int8PV>(                                                                            \
         queries, partials, statistics, packed_qkv, hidden, layout, params, page_tables, scratch, group, lane,        \
         simd_group);                                                                                                 \
   }
 #define ATTENTION_CHUNK_GATED(Name, Heads, Group, HeadDim, Window, CacheElement, Int8Queries)                        \
-  ATTENTION_CHUNK_GATE(Name, Heads, Group, HeadDim, Window, CacheElement, Int8Queries, false)
+  ATTENTION_CHUNK_GATE(Name, Heads, Group, HeadDim, Window, CacheElement, Int8Queries, false, false)
 #define ATTENTION_CHUNK_GATES_AFTER_QUERIES(Name, Heads, Group, HeadDim, Window, CacheElement, Int8Queries)          \
-  ATTENTION_CHUNK_GATE(Name, Heads, Group, HeadDim, Window, CacheElement, Int8Queries, true)
+  ATTENTION_CHUNK_GATE(Name, Heads, Group, HeadDim, Window, CacheElement, Int8Queries, true, false)
 #define ATTENTION_CHUNK_SINKS(Name, Heads, Group, HeadDim, Window, CacheElement, Int8Queries)                        \
   kernel void Name(device bfloat *queries [[buffer(0)]], device float *partials [[buffer(1)]],                       \
                    device float *statistics [[buffer(2)]], device const bfloat *packed_qkv [[buffer(3)]],            \
@@ -48,6 +50,8 @@
   ATTENTION_CHUNK_##Output(attention_q8q_chunk##Suffix, Heads, Group, HeadDim, Window, int8_t, true)                 \
   ATTENTION_CHUNK_##Output(attention_bf16_chunk##Suffix, Heads, Group, HeadDim, Window, bfloat, false)
 SPLASH_ATTENTION_DENSE_GEOMETRIES(ATTENTION_CHUNKS)
+// Muse Glimmer's full-history chunks with INT8 weights (PagedAttention::glimmerInt8PV).
+ATTENTION_CHUNK_GATE(attention_q8q_chunk_kv2_g16_d128_pv8, 2, 16, 128, 0, int8_t, true, true, true)
 #undef ATTENTION_CHUNKS
 #undef ATTENTION_CHUNK_SINKS
 #undef ATTENTION_CHUNK_GATES_AFTER_QUERIES

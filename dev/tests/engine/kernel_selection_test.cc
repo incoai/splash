@@ -1273,6 +1273,9 @@ bool bf16Twin(const LinearConfig &int8, const LinearConfig &plan, uint32_t rows)
 // An attention plan's line with bf16 queries: its INT8-query entries (q8q) as
 // the INT8 pages' bf16-query ones (q8).
 std::string bf16Queries(std::string line) {
+  // Only Glimmer's full-history q8q chunk can also quantize weights.
+  constexpr std::string_view pv = "attention_q8q_chunk_kv2_g16_d128_pv8";
+  if (line.starts_with(pv)) line.erase(pv.size() - 4, 4);
   for (size_t at = line.find("q8q_"); at != std::string::npos; at = line.find("q8q_", at)) line.replace(at, 4, "q8_");
   return line;
 }
