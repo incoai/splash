@@ -32,7 +32,7 @@ struct Planes {
 // first, took 6% more time over Inkling-2-Mini's k, o and k|v at 3 to 16 rows on a 12-core M6.)
 struct Shared {
   half2 table[kQuantPairTableEntries];
-  float parts[GGUF_COLUMN_SPLITS][GGUF_FRAGMENT_ROWS][GGUF_COLUMN_COLUMNS];
+  alignas(16) float parts[GGUF_COLUMN_SPLITS][GGUF_FRAGMENT_ROWS][GGUF_COLUMN_COLUMNS];
   uint arrival;
 };
 
@@ -72,9 +72,10 @@ inline void project(device const bfloat *input, Planes planes, device const bflo
       // The fragment's live rows, which alone meet: a plan's rows past them are padding.
       const uint first = uint(fi) * GGUF_FRAGMENT_ROWS,
                  rows = live > first ? min(live - first, GGUF_FRAGMENT_ROWS) : 0;
-      threadgroup_barrier(mem_flags::mem_threadgroup);
-      elements([&](uint row, uint column, float v) __attribute__((always_inline)) {
-        if (row < rows) shared.parts[sg][row][column] = v;
+      if (fi > 0 || F::Kind == QuantCodebook) threadgroup_barrier(mem_flags::mem_threadgroup);
+      elements([&](uint row, uint column, float4 v) __attribute__((always_inline)) {
+        if (row < rows)
+          *reinterpret_cast<threadgroup float4 *>(&shared.parts[sg][row][column ^ ((row & 7u) << 2)]) = v;
       });
       threadgroup_barrier(mem_flags::mem_threadgroup);
 #pragma unroll
@@ -82,8 +83,9 @@ inline void project(device const bfloat *input, Planes planes, device const bflo
         const uint index = tid + o * GGUF_COLUMN_THREADS, row = index / GGUF_COLUMN_COLUMNS,
                    column = index % GGUF_COLUMN_COLUMNS, r = row0 + first + row;
         if (row >= rows) continue;
+        const uint swizzled = column ^ ((row & 7u) << 2);
         float total = 0.0f;
-        for (uint s = 0; s < GGUF_COLUMN_SPLITS; ++s) total += shared.parts[s][row][column];
+        for (uint s = 0; s < GGUF_COLUMN_SPLITS; ++s) total += shared.parts[s][row][swizzled];
         own[fi][o] = total;
         if (p.splits > 1) partials[partial(split, r, column)] = total;
         else output[at(r, column)] = gguf_epilogue<Ep, Out>(total, aux, at(r, column));
@@ -150,9 +152,10 @@ inline void project_hyper_mix(device const bfloat *input, Planes planes, device 
       const uint stream_col0 = stream * hidden + out_col0;
       const auto fold = [&](ushort fi, auto elements) __attribute__((always_inline)) {
         const uint rows = live_rows(fi);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        elements([&](uint row, uint col, float v) __attribute__((always_inline)) {
-          if (row < rows) shared.parts[sg][row][col] = v;
+        if (stream > 0 || fi > 0 || F::Kind == QuantCodebook) threadgroup_barrier(mem_flags::mem_threadgroup);
+        elements([&](uint row, uint col, float4 v) __attribute__((always_inline)) {
+          if (row < rows)
+            *reinterpret_cast<threadgroup float4 *>(&shared.parts[sg][row][col ^ ((row & 7u) << 2)]) = v;
         });
         threadgroup_barrier(mem_flags::mem_threadgroup);
 #pragma unroll
@@ -160,8 +163,9 @@ inline void project_hyper_mix(device const bfloat *input, Planes planes, device 
           const uint index = tid + o * GGUF_COLUMN_THREADS, row = index / GGUF_COLUMN_COLUMNS,
                      col = index % GGUF_COLUMN_COLUMNS;
           if (row >= rows) continue;
+          const uint swizzled = col ^ ((row & 7u) << 2);
           float total = 0.0f;
-          for (uint s = 0; s < GGUF_COLUMN_SPLITS; ++s) total += shared.parts[s][row][col];
+          for (uint s = 0; s < GGUF_COLUMN_SPLITS; ++s) total += shared.parts[s][row][swizzled];
           const ulong norm_at = ulong(row0 + fi * GGUF_FRAGMENT_ROWS + row) * p.out_stride + stream_col0 + col;
           mix_sum[fi][o] = hyper_mix_accum(mix_sum[fi][o], float(normalized[norm_at]), float(bfloat(total)));
         }
