@@ -77,7 +77,6 @@ struct Weights final {
   std::vector<Layer> layers;
   ops::WideReader readout;
   TextMatrix output;
-  ops::DraftHeadMatrix draftOutput;
   ops::PredictionWeights predictor;
 };
 
@@ -239,7 +238,6 @@ public:
     result.readout = reader("wide_residual_readout.", "norm.");
     result.output = trunkMatrix("output", NemoChonk::vocabulary, WIDE_WIDTH);
     if (!skipPredictor) {
-      result.draftOutput = draftHead("output", NemoChonk::vocabulary, WIDE_WIDTH);
       const std::string p = "mtp_layers.0.";
       auto norm = [&](const std::string &name) { return tensor(name + ".weight", {WIDE_WIDTH}); };
       result.predictor = {norm("mtp_norm_e"), norm("mtp_norm_h"), trunkMatrix("mtp_linear", WIDE_WIDTH, 2 * WIDE_WIDTH),
@@ -320,63 +318,6 @@ private:
     const auto *t = &require(name + ".weight", {out, in}, "BF16");
     const std::array<const SourceTensor *, 1> parts{t};
     return quantizeQ8Parts(name + ".q8", parts, out, in);
-  }
-
-  ops::DraftHeadMatrix draftHead(const std::string &name, uint32_t out, uint32_t in) const {
-    const auto &t = require(name + ".weight", {out, in}, "BF16");
-    if (!storage_) return {{}, {}, out, in};
-    const uint64_t codeBytes = uint64_t{out} * (in / 2);
-    const uint64_t scaleBytes = uint64_t{out} * (in / 32) * 2;
-    auto combined = storage_->loadBuffer(
-        name + ".draft_q4", codeBytes + scaleBytes,
-        [&t, out, in, codeBytes](std::span<uint8_t> data, const MetalBuffer &) {
-          std::vector<uint16_t> raw(uint64_t{out} * in);
-          t.read(0, {reinterpret_cast<uint8_t *>(raw.data()), raw.size() * 2});
-          t.file->checkUnchanged();
-          auto *codes = data.data();
-          auto *scales = reinterpret_cast<uint16_t *>(data.data() + codeBytes);
-          const uint32_t blocks = in / 32;
-          const uint32_t workers = std::min<uint32_t>(8u, std::max<uint32_t>(1u, std::thread::hardware_concurrency()));
-          auto quantizeRows = [&](uint32_t rBegin, uint32_t rEnd) {
-            for (uint32_t r = rBegin; r < rEnd; ++r) {
-              const uint16_t *src = raw.data() + uint64_t{r} * in;
-              uint8_t *dstCode = codes + uint64_t{r} * (in / 2);
-              uint16_t *dstScale = scales + uint64_t{r} * blocks;
-              for (uint32_t b = 0; b < blocks; ++b) {
-                float vals[32];
-                float maxAbs = 0.0f;
-                for (uint32_t k = 0; k < 32; ++k) {
-                  uint32_t u = uint32_t{src[b * 32 + k]} << 16;
-                  float f;
-                  std::memcpy(&f, &u, sizeof(f));
-                  vals[k] = f;
-                  const float a = std::fabs(f);
-                  if (a > maxAbs) maxAbs = a;
-                }
-                const float scale = maxAbs / 7.0f;
-                uint32_t su;
-                std::memcpy(&su, &scale, sizeof(su));
-                su += 0x7fffu + ((su >> 16) & 1u);
-                dstScale[b] = static_cast<uint16_t>(su >> 16);
-                const float inv = maxAbs > 0.0f ? 7.0f / maxAbs : 0.0f;
-                uint8_t *outBlk = dstCode + b * 16;
-                for (uint32_t k = 0; k < 16; ++k) {
-                  const int q0 = std::clamp<int>(static_cast<int>(std::lround(vals[2 * k] * inv)), -7, 7) + 8;
-                  const int q1 = std::clamp<int>(static_cast<int>(std::lround(vals[2 * k + 1] * inv)), -7, 7) + 8;
-                  outBlk[k] = static_cast<uint8_t>(q0 | (q1 << 4));
-                }
-              }
-            }
-          };
-          std::vector<std::thread> threads;
-          const uint32_t chunk = (out + workers - 1) / workers;
-          for (uint32_t w = 0; w < workers; ++w) {
-            const uint32_t b = w * chunk, e = std::min(out, b + chunk);
-            if (b < e) threads.emplace_back(quantizeRows, b, e);
-          }
-          for (auto &th : threads) th.join();
-        });
-    return {backend_->view(combined, 0, codeBytes), backend_->view(combined, codeBytes, scaleBytes), out, in};
   }
 
   ops::WideReader reader(const std::string &p, const std::string &norm) const {
@@ -829,7 +770,9 @@ public:
     result.readout = reader(target_, "hc_head_read.weight", "output_norm.weight");
     result.output = trunkMatrix(target_, "output.weight", NemoChonk::vocabulary, WIDE_WIDTH);
     if (hasPred) {
-      result.draftOutput = draftHead(target_, "output.weight", NemoChonk::vocabulary, WIDE_WIDTH);
+      constexpr uint64_t proxyBytes =
+          uint64_t{TEXT_PROXY_TILES} * TEXT_PROXY_GPS * TEXT_PROXY_TILE_ROWS * 20u + uint64_t{TEXT_PROXY_TOTAL_ROWS} * 4u;
+      countFixed(proxyBytes);
       const std::string p = "blk.40.";
       auto norm = [&](const std::string &name) { return tensorBf16(*predFile, name, {WIDE_WIDTH}, 1u, WIDE_WIDTH); };
       result.predictor = {norm(p + "nextn.enorm.weight"),
@@ -1076,71 +1019,6 @@ private:
     const bool useQ8 = quantizeTrunk_ || t.type == ggml::kQ8_0;
     if (useQ8) return packQ8Parts(file, name + ".q8", {{t, out, 0u}}, out, in);
     return {packBf16Parts(file, name, {{t, out, 0u}}, out, in), out, in};
-  }
-
-  ops::DraftHeadMatrix draftHead(const GgufFile &file, const std::string &name, uint32_t out, uint32_t in) {
-    const GgufTensor &t = requireTensor(file, name, {in, out}, {ggml::kBF16, ggml::kQ8_0});
-    const uint64_t codeBytes = uint64_t{out} * (in / 2u);
-    const uint64_t scaleBytes = uint64_t{out} * (in / 32u) * 2u;
-    countFixed(codeBytes + scaleBytes);
-    if (!storage_) return {{}, {}, out, in};
-    auto combined = storage_->loadBuffer(
-        name + ".draft_q4", codeBytes + scaleBytes,
-        [&file, t, out, in, codeBytes](std::span<uint8_t> data, const MetalBuffer &) {
-          std::vector<uint8_t> raw(t.bytes);
-          readGgufRaw(file, t, raw);
-          auto *codes = data.data();
-          auto *scales = reinterpret_cast<uint16_t *>(data.data() + codeBytes);
-          const uint32_t blocks = in / 32u;
-          const uint32_t workers = std::min<uint32_t>(8u, std::max<uint32_t>(1u, std::thread::hardware_concurrency()));
-          auto quantizeRows = [&](uint32_t rBegin, uint32_t rEnd) {
-            for (uint32_t r = rBegin; r < rEnd; ++r) {
-              uint8_t *dstCode = codes + uint64_t{r} * (in / 2u);
-              uint16_t *dstScale = scales + uint64_t{r} * blocks;
-              for (uint32_t b = 0; b < blocks; ++b) {
-                float vals[32];
-                float maxAbs = 0.0f;
-                if (t.type == ggml::kBF16) {
-                  const auto *src = reinterpret_cast<const uint16_t *>(raw.data()) + uint64_t{r} * in + b * 32u;
-                  for (uint32_t k = 0; k < 32u; ++k) {
-                    const float f = bf16ToFloat(src[k]);
-                    vals[k] = f;
-                    const float a = std::fabs(f);
-                    if (a > maxAbs) maxAbs = a;
-                  }
-                } else {
-                  const uint8_t *blk = raw.data() + (uint64_t{r} * blocks + b) * 34u;
-                  uint16_t d16 = 0;
-                  std::memcpy(&d16, blk, 2);
-                  const float d = fp16ToFloat(d16);
-                  const auto *qs = reinterpret_cast<const int8_t *>(blk + 2);
-                  for (uint32_t k = 0; k < 32u; ++k) {
-                    const float f = d * static_cast<float>(qs[k]);
-                    vals[k] = f;
-                    const float a = std::fabs(f);
-                    if (a > maxAbs) maxAbs = a;
-                  }
-                }
-                dstScale[b] = floatToBf16(maxAbs / 7.0f);
-                const float inv = maxAbs > 0.0f ? 7.0f / maxAbs : 0.0f;
-                uint8_t *outBlk = dstCode + b * 16u;
-                for (uint32_t k = 0; k < 16u; ++k) {
-                  const int q0 = std::clamp<int>(static_cast<int>(std::lround(vals[2u * k] * inv)), -7, 7) + 8;
-                  const int q1 = std::clamp<int>(static_cast<int>(std::lround(vals[2u * k + 1u] * inv)), -7, 7) + 8;
-                  outBlk[k] = static_cast<uint8_t>(q0 | (q1 << 4));
-                }
-              }
-            }
-          };
-          std::vector<std::thread> threads;
-          const uint32_t chunk = (out + workers - 1u) / workers;
-          for (uint32_t w = 0; w < workers; ++w) {
-            const uint32_t b = w * chunk, e = std::min(out, b + chunk);
-            if (b < e) threads.emplace_back(quantizeRows, b, e);
-          }
-          for (auto &th : threads) th.join();
-        });
-    return {backend_->view(combined, 0, codeBytes), backend_->view(combined, codeBytes, scaleBytes), out, in};
   }
 
   Delta delta(const GgufFile &file, const std::string &p) {
@@ -1739,7 +1617,7 @@ uint64_t NemoChonk::nonExpertBytes(uint32_t context, uint32_t lanes, bool quanti
                                    bool vision) {
   if (!lanes || lanes > maximumLanes)
     throw std::invalid_argument("invalid NemoChonk lane count");
-  const uint64_t base = (quantizeTrunk ? (6656ULL << 20) : (11904ULL << 20)) + (vision ? (1408ULL << 20) : 0ULL);
+  const uint64_t base = (quantizeTrunk ? (6272ULL << 20) : (11520ULL << 20)) + (vision ? (1408ULL << 20) : 0ULL);
   const uint64_t scoresBytes = uint64_t{64} * context * 4;
   // HybridText falls back to a standalone scores_ allocation when scores_ cannot
   // fit past the sparse attention views inside expertHidden_ (~150 MiB at 4096 rows).
@@ -1793,9 +1671,8 @@ struct NemoChonk::Impl final {
     uint32_t batchRowOffset = 0, batchRows = 0;
     uint32_t verifyOffset = 0, verifyCount = 0;
     uint32_t predSlot = 0;
-    uint32_t draftOutputs = vocabulary;
     uint32_t lastStartPos = 0;
-    bool usedGpuArgmax = false, hasLogits = false, hasFiltered = false, hasDraftFiltered = false;
+    bool usedGpuArgmax = false, hasLogits = false, hasFiltered = false;
     bool pendingDraftCommit = false, needsDraftRebuild = false;
     uint32_t pendingContextStart = 0, pendingContextRows = 0;
     std::vector<ops::DeltaProductState> states;
@@ -1813,9 +1690,17 @@ struct NemoChonk::Impl final {
   MetalBuffer prevReadouts, batchReadout, targetIds, anchorIds, draftIds, draftHidden;
   MetalBuffer draftRowParams, packVerifyMeta, packCacheMeta, gatherIndices;
   MetalBuffer mtpCacheTokens, mtpCacheHidden;
-  MetalBuffer batchGreedyIds, verifyRowMasks, batchLogits, batchDraftLogits;
+  MetalBuffer batchGreedyIds, verifyRowMasks, batchLogits;
   MetalBuffer filterRowParams, filterSummaries, filterTgSums, filterCandidates;
-  MetalBuffer draftFilterRowParams, draftFilterSummaries, draftFilterTgSums, draftFilterCandidates;
+
+  // Built-in 2-bit proxy draft head + 512-token dynamic context ring.
+  ops::ProxyDraftHead proxyHead;
+  MetalBuffer proxyPackPairs, proxySampleDist;
+  std::vector<uint8_t> proxyInSub;
+  std::array<uint32_t, TEXT_PROXY_CTX_ROWS> proxyCtxToks{};
+  std::array<uint8_t, TEXT_PROXY_CTX_ROWS> proxyDirty{};
+  std::vector<uint32_t> proxyDirtySlots;
+  uint32_t proxyCtxCursor = 0;
 
   // External DFlash2 draft state (populated only when draftDirectory is given).
   uint32_t dflashMaskToken = 0;
@@ -2179,14 +2064,26 @@ struct NemoChonk::Impl final {
       dflashSelector.logits = batchLogits;
     }
     if (hasPredictor) {
-      batchDraftLogits = shared(backend, uint64_t{predictionDepth} * numLanes * vocabulary * 4, "batch draft logits");
-      const uint32_t maxDraftTotal = predictionDepth * numLanes;
-      draftFilterRowParams = shared(backend, uint64_t{maxDraftTotal} * sizeof(TextLogitsFilterRow), "draft filter rows");
-      draftFilterSummaries =
-          shared(backend, uint64_t{maxDraftTotal} * sizeof(TextLogitsSummary), "draft filter summaries");
-      draftFilterTgSums = shared(backend, uint64_t{maxDraftTotal} * TEXT_FILTER_GROUPS * 4, "draft filter sums");
-      draftFilterCandidates = shared(backend, uint64_t{maxDraftTotal} * TEXT_MAX_CANDIDATES * sizeof(TextCandidate),
-                                     "draft filter cands");
+      constexpr uint64_t proxyCodeBytes = uint64_t{TEXT_PROXY_TILES} * TEXT_PROXY_GPS * TEXT_PROXY_TILE_ROWS * 16u;
+      constexpr uint64_t proxyScaleBytes = uint64_t{TEXT_PROXY_TILES} * TEXT_PROXY_GPS * TEXT_PROXY_TILE_ROWS * 4u;
+      proxyHead.codes = shared(backend, proxyCodeBytes, "proxy draft codes");
+      proxyHead.scales = shared(backend, proxyScaleBytes, "proxy draft scales");
+      proxyHead.dv2v = shared(backend, uint64_t{TEXT_PROXY_TOTAL_ROWS} * 4u, "proxy draft vocab");
+      proxyHead.capacityRows = TEXT_PROXY_TOTAL_ROWS;
+      proxyHead.activeRows = TEXT_PROXY_BASE_ROWS;
+      auto *dvPtr = static_cast<uint32_t *>(proxyHead.dv2v.contents());
+      std::fill_n(dvPtr, TEXT_PROXY_TOTAL_ROWS, UINT32_MAX);
+      proxyPackPairs = shared(backend, uint64_t{TEXT_PROXY_CTX_ROWS} * 8u, "proxy pack pairs");
+      proxySampleDist =
+          shared(backend, uint64_t{predictionDepth} * numLanes * sizeof(TextProxySampleDist), "proxy sample dist");
+      proxyInSub.assign(vocabulary, 0u);
+      std::fill_n(proxyInSub.begin(), TEXT_PROXY_BASE_ROWS, uint8_t{1});
+      proxyCtxToks.fill(UINT32_MAX);
+      proxyDirty.fill(0u);
+      proxyDirtySlots.reserve(TEXT_PROXY_CTX_ROWS);
+      CommandGraph initGraph(8);
+      text.packProxyRows(initGraph, weights.output, proxyHead, proxyPackPairs, TEXT_PROXY_BASE_ROWS, true, 0u);
+      static_cast<void>(backend.submitCommandAsync(initGraph.command()).wait());
     }
     filterRowParams = shared(backend, uint64_t{maxVerifyTotal} * sizeof(TextLogitsFilterRow), "verify filter rows");
     filterSummaries = shared(backend, uint64_t{maxVerifyTotal} * sizeof(TextLogitsSummary), "verify filter summaries");
@@ -2264,8 +2161,42 @@ struct NemoChonk::Impl final {
     lane.used = lane.pending = 0;
     lane.batchRowOffset = lane.batchRows = lane.verifyOffset = lane.verifyCount = lane.predSlot = 0;
     lane.lastStartPos = lane.pendingContextStart = lane.pendingContextRows = 0;
-    lane.usedGpuArgmax = lane.hasLogits = lane.hasFiltered = lane.hasDraftFiltered = false;
+    lane.usedGpuArgmax = lane.hasLogits = lane.hasFiltered = false;
     lane.pendingDraftCommit = lane.needsDraftRebuild = false;
+  }
+
+  void noteProxyTokens(std::span<const uint32_t> tokens) {
+    if (!hasPredictor || tokens.empty()) return;
+    if (tokens.size() > TEXT_PROXY_CTX_ROWS) tokens = tokens.last(TEXT_PROXY_CTX_ROWS);
+    for (uint32_t tok : tokens) {
+      if (tok < TEXT_PROXY_BASE_ROWS || tok >= vocabulary || proxyInSub[tok]) continue;
+      const uint32_t slot = proxyCtxCursor;
+      proxyCtxCursor = (proxyCtxCursor + 1u) % TEXT_PROXY_CTX_ROWS;
+      const uint32_t prev = proxyCtxToks[slot];
+      if (prev < vocabulary) proxyInSub[prev] = 0u;
+      proxyCtxToks[slot] = tok;
+      proxyInSub[tok] = 1u;
+      const uint32_t dstRow = TEXT_PROXY_BASE_ROWS + slot;
+      if (dstRow + 1u > proxyHead.activeRows) proxyHead.activeRows = dstRow + 1u;
+      if (!proxyDirty[slot]) {
+        proxyDirty[slot] = 1u;
+        proxyDirtySlots.push_back(slot);
+      }
+    }
+  }
+
+  void flushProxyUpdates(CommandGraph &graph) {
+    if (!hasPredictor || proxyDirtySlots.empty()) return;
+    auto *pairs = static_cast<uint32_t *>(proxyPackPairs.contents());
+    const uint32_t count = static_cast<uint32_t>(proxyDirtySlots.size());
+    for (uint32_t i = 0; i < count; ++i) {
+      const uint32_t slot = proxyDirtySlots[i];
+      pairs[i * 2u + 0u] = TEXT_PROXY_BASE_ROWS + slot;
+      pairs[i * 2u + 1u] = proxyCtxToks[slot];
+      proxyDirty[slot] = 0u;
+    }
+    proxyDirtySlots.clear();
+    text.packProxyRows(graph, weights.output, proxyHead, proxyPackPairs, count, false, 0u);
   }
 
   void encodePendingDraftContext(CommandGraph &graph, std::span<const uint32_t> laneIds) {
@@ -2339,10 +2270,6 @@ struct NemoChonk::Impl final {
         throw std::invalid_argument("invalid or duplicate NemoChonk lane");
       seenMask |= 1u << item.lane;
       const auto &L = lanes[item.lane];
-      // Even if all control tokens are masked, at least one text row must be eligible.
-      for (uint32_t extent : {item.options.lateDraftRows, item.options.draftRows})
-        if (extent && (extent <= firstTextToken || extent > vocabulary))
-          throw std::invalid_argument("invalid draft vocabulary size");
       const uint32_t maxPropLimit = hasExternalDraft ? SPLASH_DRAFT_PROPOSAL_TOKENS : predictionDepth;
       const bool canPropose = hasExternalDraft || (hasPredictor && L.predict);
       if (L.pending || item.proposals > maxPropLimit || item.externalProposals > maxExternalProposals ||
@@ -2383,9 +2310,8 @@ struct NemoChonk::Impl final {
       L.usedGpuArgmax = false;
       L.hasLogits = false;
       L.hasFiltered = false;
-      L.hasDraftFiltered = false;
       L.predSlot = 0;
-      L.draftOutputs = batch.size() == 1 && item.options.draftRows ? item.options.draftRows : vocabulary;
+      noteProxyTokens(item.tokens);
       totalRows += rows;
     }
 
@@ -2402,9 +2328,6 @@ struct NemoChonk::Impl final {
     predOrder.reserve(batch.size());
     for (size_t b = 0; b < batch.size(); ++b)
       if (batch[b].proposals > 0) predOrder.push_back(b);
-    uint32_t draftFilterMaxProp = 0;
-    std::array<uint32_t, predictionDepth> draftStepActiveP{};
-    std::array<bool, predictionDepth> draftStepSampled{};
     if (!predOrder.empty() && hasExternalDraft) {
       const uint32_t P = static_cast<uint32_t>(predOrder.size());
       const uint32_t qRows = dflashLayout.queryRows;
@@ -2469,10 +2392,10 @@ struct NemoChonk::Impl final {
       dflash->addSelection(graph, dflashSelector, dStep);
       text.packDFlashVerifyIds(graph, dflashSelector.treeTokens, dflashSelector.treeSizes, packVerifyMeta, targetIds, P);
     } else if (!predOrder.empty()) {
+      flushProxyUpdates(graph);
       std::ranges::stable_sort(predOrder, [&](size_t a, size_t c) { return batch[a].proposals > batch[c].proposals; });
       const uint32_t P = static_cast<uint32_t>(predOrder.size());
       const uint32_t maxProp = batch[predOrder.front()].proposals;
-      draftFilterMaxProp = maxProp;
       auto *draftIdPtr = static_cast<uint32_t *>(draftIds.contents());
       auto *anchorPtr = static_cast<uint32_t *>(anchorIds.contents());
       auto *verifyMetaPtr = static_cast<uint32_t *>(packVerifyMeta.contents());
@@ -2495,7 +2418,6 @@ struct NemoChonk::Impl final {
       predLanes.reserve(P);
       for (uint32_t j = 0; j < maxProp; ++j) {
         predLanes.clear();
-        bool anySampled = false;
         for (uint32_t p = 0; p < P; ++p) {
           const auto &item = batch[predOrder[p]];
           if (j >= item.proposals) break;
@@ -2503,40 +2425,23 @@ struct NemoChonk::Impl final {
           predLanes.push_back({p, 1u, L.used - 1 + j, L.pages});
           const uint32_t draftMask = item.options.allowMask ? item.options.allowMask : TEXT_ALLOW_ALL;
           const uint64_t seed = item.options.seed + uint64_t{j} * 0x9e3779b97f4a7c15ULL;
-          const bool sampled = item.options.invTemperature > 0.0f;
-          anySampled = anySampled || sampled;
           rowParamBase[j * numLanes + p] = TextDraftRowParams{draftMask,
                                                               item.options.invTemperature,
                                                               static_cast<uint32_t>(seed & 0xffffffffULL),
                                                               static_cast<uint32_t>(seed >> 32),
-                                                              sampled ? 1u : 0u,
+                                                              0u,
                                                               {0u, 0u, 0u}};
         }
         const uint32_t activeP = static_cast<uint32_t>(predLanes.size());
-        draftStepActiveP[j] = activeP;
-        draftStepSampled[j] = anySampled;
         auto inIds = backend.view(draftIds, uint64_t{j} * P * 4, uint64_t{activeP} * 4);
         auto outIds = backend.view(draftIds, uint64_t{j + 1} * P * 4, uint64_t{activeP} * 4);
         text.predict(graph, weights.predictor, history.back(), inIds, weights.embedding,
                      j ? text.prediction : draftHidden, predLanes, false);
-        MetalBuffer dLogits = anySampled
-                                  ? backend.view(batchDraftLogits, uint64_t{j} * numLanes * vocabulary * 4,
-                                                 uint64_t{activeP} * vocabulary * 4)
-                                  : MetalBuffer{};
-        if (activeP == 1) {
-          const auto &rp = rowParamBase[j * numLanes];
-          const uint64_t seed = uint64_t{rp.seed_lo} | (uint64_t{rp.seed_hi} << 32);
-          const auto &item = batch[predOrder.front()];
-          auto head = weights.draftOutput;
-          head.outputs = lanes[item.lane].draftOutputs;
-          if (j && !anySampled && item.options.lateDraftRows)
-            head.outputs = std::min(head.outputs, item.options.lateDraftRows);
-          text.propose(graph, head, outIds, rp.allow_mask, rp.inv_temperature, seed, dLogits);
-        } else {
-          auto rpView = backend.view(draftRowParams, uint64_t{j} * numLanes * sizeof(TextDraftRowParams),
-                                     uint64_t{activeP} * sizeof(TextDraftRowParams));
-          text.proposeBatch(graph, weights.draftOutput, outIds, rpView, activeP, dLogits);
-        }
+        auto rpView = backend.view(draftRowParams, uint64_t{j} * numLanes * sizeof(TextDraftRowParams),
+                                   uint64_t{activeP} * sizeof(TextDraftRowParams));
+        auto distView = backend.view(proxySampleDist, uint64_t{j} * numLanes * sizeof(TextProxySampleDist),
+                                     uint64_t{activeP} * sizeof(TextProxySampleDist));
+        text.proposeProxy(graph, weights.output, proxyHead, text.prediction, rpView, outIds, distView, activeP);
       }
       text.packVerifyIds(graph, anchorIds, draftIds, packVerifyMeta, targetIds, P);
     }
@@ -2773,36 +2678,6 @@ struct NemoChonk::Impl final {
                             totalVerifyRows, vocabulary);
       }
     }
-    if (draftFilterMaxProp > 0) {
-      auto *dfPtr = static_cast<TextLogitsFilterRow *>(draftFilterRowParams.contents());
-      const auto *rpBase = static_cast<const TextDraftRowParams *>(draftRowParams.contents());
-      for (uint32_t j = 0; j < draftFilterMaxProp; ++j) {
-        if (!draftStepSampled[j]) continue;
-        const uint32_t activeP = draftStepActiveP[j];
-        for (uint32_t p = 0; p < activeP; ++p) {
-          const auto &rp = rpBase[j * numLanes + p];
-          const bool sampled = rp.write_logits != 0u && rp.inv_temperature > 0.0f;
-          dfPtr[j * numLanes + p] =
-              sampled ? TextLogitsFilterRow{rp.allow_mask, rp.inv_temperature, -18.5f / rp.inv_temperature, 0u}
-                      : TextLogitsFilterRow{TEXT_ALLOW_ALL, 0.0f, 0.0f, 0u};
-          if (sampled) lanes[batch[predOrder[p]].lane].hasDraftFiltered = true;
-        }
-        const uint64_t rowOff = uint64_t{j} * numLanes;
-        auto dLogits = backend.view(batchDraftLogits, rowOff * vocabulary * 4, uint64_t{activeP} * vocabulary * 4);
-        auto dRows = backend.view(draftFilterRowParams, rowOff * sizeof(TextLogitsFilterRow),
-                                  uint64_t{activeP} * sizeof(TextLogitsFilterRow));
-        auto dSums = backend.view(draftFilterSummaries, rowOff * sizeof(TextLogitsSummary),
-                                  uint64_t{activeP} * sizeof(TextLogitsSummary));
-        auto dTg = backend.view(draftFilterTgSums, rowOff * TEXT_FILTER_GROUPS * 4,
-                                uint64_t{activeP} * TEXT_FILTER_GROUPS * 4);
-        auto dCands = backend.view(draftFilterCandidates, rowOff * TEXT_MAX_CANDIDATES * sizeof(TextCandidate),
-                                   uint64_t{activeP} * TEXT_MAX_CANDIDATES * sizeof(TextCandidate));
-        // The row stride can only shrink for one sequence. Never normalize
-        // sampled proposals over the stale tail of a previous step.
-        const auto outputs = lanes[batch[predOrder.front()].lane].draftOutputs;
-        text.filterLogits(graph, dLogits, dRows, dSums, dTg, dCands, activeP, outputs);
-      }
-    }
 
     // 4. Draft context update: DFlash2 prefill context or built-in MTP KV rebuild.
     if (hasExternalDraft) {
@@ -2976,16 +2851,23 @@ uint32_t NemoChonk::dflashProposalCount(uint32_t laneIndex) const {
   return size > 1 ? std::min<uint32_t>(L.pending, size - 1) : 0u;
 }
 
-NemoDFlashProposalDist NemoChonk::dflashProposalDist(uint32_t index, uint32_t laneIndex) const {
+NemoProposalDist NemoChonk::proposalDist(uint32_t index, uint32_t laneIndex) const {
   const auto &L = impl_->laneAt(laneIndex);
-  if (!impl_->hasExternalDraft || index >= L.pending) throw std::out_of_range("dflash proposal index");
-  const uint32_t token = static_cast<const uint32_t *>(impl_->dflashSelector.treeTokens.contents())
-      [uint64_t{L.predSlot} * SPLASH_TARGET_VERIFY_ROWS + index + 1];
-  const auto *cands = static_cast<const uint32_t *>(impl_->dflashSelector.candidates.contents()) +
-                      (uint64_t{L.predSlot} * SPLASH_DRAFT_PROPOSAL_TOKENS + index) * SPLASH_DRAFT_CANDIDATES;
-  const auto *probs = static_cast<const float *>(impl_->dflashSelector.treeNext.contents()) +
-                      (uint64_t{L.predSlot} * SPLASH_TARGET_VERIFY_ROWS + index) * SPLASH_DRAFT_CANDIDATES;
-  return {token, {cands, SPLASH_DRAFT_CANDIDATES}, {probs, SPLASH_DRAFT_CANDIDATES}};
+  if (index >= L.pending) throw std::out_of_range("proposal distribution index");
+  if (impl_->hasExternalDraft) {
+    const uint32_t token = static_cast<const uint32_t *>(impl_->dflashSelector.treeTokens.contents())
+        [uint64_t{L.predSlot} * SPLASH_TARGET_VERIFY_ROWS + index + 1];
+    const auto *cands = static_cast<const uint32_t *>(impl_->dflashSelector.candidates.contents()) +
+                        (uint64_t{L.predSlot} * SPLASH_DRAFT_PROPOSAL_TOKENS + index) * SPLASH_DRAFT_CANDIDATES;
+    const auto *probs = static_cast<const float *>(impl_->dflashSelector.treeNext.contents()) +
+                        (uint64_t{L.predSlot} * SPLASH_TARGET_VERIFY_ROWS + index) * SPLASH_DRAFT_CANDIDATES;
+    return {token, {cands, SPLASH_DRAFT_CANDIDATES}, {probs, SPLASH_DRAFT_CANDIDATES}};
+  }
+  if (!impl_->hasPredictor) throw std::out_of_range("proposal distribution unavailable");
+  const auto &d = static_cast<const TextProxySampleDist *>(impl_->proxySampleDist.contents())
+      [uint64_t{index} * impl_->numLanes + L.predSlot];
+  const uint32_t n = std::min<uint32_t>(d.count, TEXT_PROXY_TOP_CANDS);
+  return {d.token, {d.ids, n}, {d.probs, n}};
 }
 
 uint32_t NemoChonk::verifiedArgmax(uint32_t index, uint32_t laneIndex) const {
@@ -3001,14 +2883,6 @@ std::span<const float> NemoChonk::verifiedLogits(uint32_t index, uint32_t laneIn
           vocabulary};
 }
 
-std::span<const float> NemoChonk::draftLogits(uint32_t index, uint32_t laneIndex) const {
-  const auto &L = impl_->laneAt(laneIndex);
-  if (index >= L.pending) throw std::out_of_range("draft logits index");
-  return {static_cast<const float *>(impl_->batchDraftLogits.contents()) +
-              (uint64_t{index} * impl_->numLanes + L.predSlot) * vocabulary,
-          L.draftOutputs};
-}
-
 std::optional<NemoFilteredLogits> NemoChonk::verifiedFiltered(uint32_t index, uint32_t laneIndex) const {
   const auto &L = impl_->laneAt(laneIndex);
   if (index > L.pending || !L.hasFiltered) return std::nullopt;
@@ -3021,18 +2895,6 @@ std::optional<NemoFilteredLogits> NemoChonk::verifiedFiltered(uint32_t index, ui
       static_cast<const TextCandidate *>(impl_->filterCandidates.contents()) + uint64_t{row} * TEXT_MAX_CANDIDATES;
   return NemoFilteredLogits{s.max_val, s.nonfinite != 0, s.overflow != 0, sum,
                             {cands, std::min<uint32_t>(s.count, TEXT_MAX_CANDIDATES)}};
-}
-
-std::optional<NemoFilteredLogits> NemoChonk::draftFiltered(uint32_t index, uint32_t laneIndex) const {
-  const auto &L = impl_->laneAt(laneIndex);
-  if (index >= L.pending || !L.hasDraftFiltered) return std::nullopt;
-  const uint32_t row = index * impl_->numLanes + L.predSlot;
-  const auto &s = static_cast<const TextLogitsSummary *>(impl_->draftFilterSummaries.contents())[row];
-  const auto *tg =
-      static_cast<const float *>(impl_->draftFilterTgSums.contents()) + uint64_t{row} * TEXT_FILTER_GROUPS;
-  double sum = 0.0;
-  for (uint32_t g = 0; g < TEXT_FILTER_GROUPS; ++g) sum += tg[g];
-  return NemoFilteredLogits{s.max_val, s.nonfinite != 0, s.overflow != 0, sum, {}};
 }
 
 void NemoChonk::commit(uint32_t acceptedProposals, uint32_t laneIndex, bool copyLogits) {
@@ -3159,7 +3021,7 @@ void NemoChonk::restoreState(uint32_t laneIndex, uint32_t boundary, std::span<co
   L.pending = 0;
   L.predict = predict && impl_->hasPredictor;
   L.batchRowOffset = L.batchRows = L.verifyOffset = L.verifyCount = L.predSlot = 0;
-  L.usedGpuArgmax = L.hasLogits = L.hasFiltered = L.hasDraftFiltered = false;
+  L.usedGpuArgmax = L.hasLogits = L.hasFiltered = false;
 }
 
 void NemoChonk::copyPage(uint32_t from, uint32_t to) {

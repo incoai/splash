@@ -15,7 +15,6 @@ namespace {
 
 constexpr uint32_t kRows = 4096;
 constexpr uint32_t kStreamedRows = 4096;
-constexpr uint32_t kDirectDraftRows = 3u * NemoChonk::vocabulary / 8u;
 constexpr uint32_t kEnd = 2, kTools = 5, kCall = 9, kArgs = 32, kThink = 34, kEndThink = 35;
 constexpr uint32_t kText = NemoChonk::firstTextToken;
 
@@ -99,7 +98,6 @@ struct ResidentDecoder::Sequence final {
   double dflashAccDen = 5.0;
   uint32_t draftCooldown = 0;
   uint32_t mtpCooldown = 0;
-  uint32_t fullDraftRemaining = 0;
   LookupIndex lookup;
   std::vector<uint32_t> mask, scoreTokens;
   std::unordered_map<uint32_t, uint32_t> counts;
@@ -191,12 +189,9 @@ struct ResidentDecoder::Sequence final {
       // An extra rejected row routes more experts and issues another
       // draft projection. Keep deep batches for predictable stretches.
       cap = mtpAcceptEma >= 0.70 ? 3u : (mtpAcceptEma >= 0.49 ? 2u : 1u);
-    } else if (sampling.temperature > 0.0) {
-      const double t3 = streamedExperts ? 0.62 : 0.55;
-      cap = mtpAcceptEma >= t3 ? 3u : (mtpAcceptEma >= 0.25 ? 2u : 1u);
     } else {
-      const double t3 = streamedExperts ? 0.60 : 0.40;
-      cap = mtpAcceptEma >= t3 ? 3u : (mtpAcceptEma >= 0.22 ? 2u : 1u);
+      const double t3 = streamedExperts ? (sampling.temperature > 0.0 ? 0.62 : 0.60) : 0.55;
+      cap = mtpAcceptEma >= t3 ? 3u : (mtpAcceptEma >= 0.34 ? 2u : 1u);
     }
     return std::min(cap, remaining);
   }
@@ -236,10 +231,6 @@ struct ResidentDecoder::Sequence final {
   void accept(uint32_t token, ModelStepResult &result) {
     if (token == kEndThink || stopsThinking(token)) thinking = false;
     if (hasPenalties()) ++counts[token];
-    // Frequent upper-range tokens keep full-vocabulary drafting active.
-    const uint32_t compactLimit = (!longContext() && !thinking) ? kDirectDraftRows : NemoChonk::compactDraftRows;
-    if (token >= compactLimit) fullDraftRemaining = 32;
-    else if (fullDraftRemaining) --fullDraftRemaining;
     result.outputTokens.push_back(token);
     lookup.append(std::span<const uint32_t>(&token, 1));
     ++generated;
@@ -410,88 +401,15 @@ struct ResidentDecoder::Sequence final {
     return drawFrom(dist);
   }
 
-  // Exact speculative rejection sampling against softmax(draftLogits / T) over draftMask.
+  // Exact lossless speculative rejection sampling against any sparse proposal distribution.
   struct VerifySampledResult {
     bool accepted = false;
     std::optional<uint32_t> token;
   };
 
-  VerifySampledResult verifySampled(std::span<const float> targetLogits, std::span<const float> draftLogits,
-                                    uint32_t proposal, uint32_t draftMask,
-                                    const std::optional<NemoFilteredLogits> &targetFiltered = std::nullopt,
-                                    const std::optional<NemoFilteredLogits> &draftFiltered = std::nullopt) {
-    auto pDist = targetDistributionFast(targetFiltered, targetLogits);
-    if (pDist.empty()) return {false, std::nullopt};
-    if (proposal >= draftLogits.size()) return {false, drawFrom(pDist)};
-    const double temp = sampling.temperature;
-    auto draftAllowed = [&](uint32_t id) {
-      if (id >= kText || (draftMask & TEXT_ALLOW_ALL)) return true;
-      if (id == kEnd) return (draftMask & TEXT_ALLOW_END) != 0;
-      if (id == kEndThink) return (draftMask & TEXT_ALLOW_END_THINK) != 0;
-      if (id == kCall) return (draftMask & TEXT_ALLOW_CALL) != 0;
-      if (id == kArgs) return (draftMask & TEXT_ALLOW_ARGS) != 0;
-      return false;
-    };
-    double qBest = -INFINITY;
-    double qTotal = 0.0;
-    if (draftFiltered && !draftFiltered->nonfinite && std::isfinite(draftFiltered->maxVal) &&
-        draftFiltered->sumExp > 0.0) {
-      qBest = draftFiltered->maxVal;
-      qTotal = draftFiltered->sumExp;
-    } else {
-      for (uint32_t id = 0; id < draftLogits.size(); ++id) {
-        if (!draftAllowed(id)) continue;
-        const double v = draftLogits[id];
-        if (std::isfinite(v) && v > qBest) qBest = v;
-      }
-      if (!std::isfinite(qBest)) return {false, drawFrom(pDist)};
-      const double qCutoff = qBest - 18.5 * temp;
-      for (uint32_t id = 0; id < draftLogits.size(); ++id) {
-        if (!draftAllowed(id)) continue;
-        const double v = draftLogits[id];
-        if (v >= qCutoff) qTotal += std::exp((v - qBest) / temp);
-      }
-    }
-    if (!std::isfinite(qBest) || !(qTotal > 0.0)) return {false, drawFrom(pDist)};
-    const double qCutoff = qBest - 18.5 * temp;
-    auto qProb = [&](uint32_t id) -> double {
-      // Target tokens outside a compact proposal have zero draft mass.
-      if (id >= draftLogits.size() || !draftAllowed(id)) return 0.0;
-      const double v = draftLogits[id];
-      if (!std::isfinite(v) || v < qCutoff) return 0.0;
-      return std::exp((v - qBest) / temp) / qTotal;
-    };
-    double pProp = 0.0;
-    for (const auto &e : pDist) {
-      if (e.id == proposal) {
-        pProp = e.prob;
-        break;
-      }
-    }
-    const double qProp = qProb(proposal);
-    const double u = std::generate_canonical<double, 53>(random);
-    if (qProp > 0.0 && u * qProp <= pProp) return {true, proposal};
-    std::vector<DistEntry> residual;
-    residual.reserve(pDist.size());
-    double rTotal = 0.0;
-    for (const auto &e : pDist) {
-      const double diff = e.prob - qProb(e.id);
-      if (diff > 0.0) {
-        rTotal += diff;
-        residual.push_back({e.id, diff});
-      }
-    }
-    if (rTotal > 0.0) {
-      const double inv = 1.0 / rTotal;
-      for (auto &e : residual) e.prob *= inv;
-      return {false, drawFrom(residual)};
-    }
-    return {false, drawFrom(pDist)};
-  }
-
-  VerifySampledResult verifyDFlashSampled(std::span<const float> targetLogits,
+  VerifySampledResult verifySparseSampled(std::span<const float> targetLogits,
                                           const std::optional<NemoFilteredLogits> &targetFiltered,
-                                          const NemoDFlashProposalDist &draft) {
+                                          const NemoProposalDist &draft) {
     const auto pDist = targetFiltered ? targetDistributionFast(targetFiltered, targetLogits)
                                       : targetDistribution(targetLogits);
     if (pDist.empty()) return {false, std::nullopt};
@@ -928,8 +846,6 @@ std::unique_ptr<ModelBatchTicket> ResidentDecoder::submit(const BatchPlan &plan,
     NemoChonk::DraftOptions draftOptions{};
     const bool sampledMtp = totalProps > 0 && s.sampling.temperature > 0.0;
     if (gpuArgmax) {
-      if (!externalDraft && count > 1 && activeLanes == 1 && s.longContext() && !s.fullDraftRemaining)
-        draftOptions.lateDraftRows = NemoChonk::compactDraftRows;
       draftOptions.allowMask = s.allowMask();
     } else if (gpuFilter) {
       draftOptions.allowMask = s.allowMask();
@@ -942,13 +858,6 @@ std::unique_ptr<ModelBatchTicket> ResidentDecoder::submit(const BatchPlan &plan,
       draftOptions.allowMask = s.allowMask();
       draftOptions.invTemperature = static_cast<float>(1.0 / s.sampling.temperature);
       draftOptions.seed = s.random();
-    }
-    // A single streamed request reads up to three 432 MiB draft heads
-    // per cycle. Keep more candidates during reasoning, where a rejected
-    // proposal costs more cycles. The target still scores every token.
-    if (count && !externalDraft && activeLanes == 1 && model_.streamsExperts() && !s.longContext() &&
-        (gpuArgmax || gpuFilter) && !s.fullDraftRemaining) {
-      draftOptions.draftRows = s.thinking ? NemoChonk::compactDraftRows : kDirectDraftRows;
     }
     batch.push_back({c.lane, submitTokens, true, item.pageTable, count, draftOptions, extCount});
     active.push_back({c.itemIndex, c.requestId, c.lane, totalProps, gpuArgmax, gpuFilter, sampledMtp,
@@ -1015,12 +924,8 @@ std::unique_ptr<ModelBatchTicket> ResidentDecoder::submit(const BatchPlan &plan,
                 e.isLookup
                     ? s.verifyLookupSampled(model_.verifiedLogits(j, e.lane), e.lookupTokens[j],
                                             model_.verifiedFiltered(j, e.lane))
-                    : (e.isDFlash
-                           ? s.verifyDFlashSampled(model_.verifiedLogits(j, e.lane), model_.verifiedFiltered(j, e.lane),
-                                                   model_.dflashProposalDist(j, e.lane))
-                           : s.verifySampled(model_.verifiedLogits(j, e.lane), model_.draftLogits(j, e.lane),
-                                             model_.proposal(j, e.lane), e.draftMask,
-                                             model_.verifiedFiltered(j, e.lane), model_.draftFiltered(j, e.lane)));
+                    : s.verifySparseSampled(model_.verifiedLogits(j, e.lane), model_.verifiedFiltered(j, e.lane),
+                                            model_.proposalDist(j, e.lane));
             if (!ver.token) {
               r.failure = "no finite verification token";
               break;

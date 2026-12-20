@@ -29,8 +29,6 @@ struct NemoDraftOptions final {
   uint64_t seed = 0;
   float filterCutoffOffset = 0.0f;
   bool gpuFilterLogits = false;
-  uint32_t lateDraftRows = 0; // Greedy proposals after the first one.
-  uint32_t draftRows = 0; // Single-sequence MTP only. Zero keeps the full head.
 };
 
 struct NemoFilteredLogits final {
@@ -41,7 +39,7 @@ struct NemoFilteredLogits final {
   std::span<const TextCandidate> candidates;
 };
 
-struct NemoDFlashProposalDist final {
+struct NemoProposalDist final {
   uint32_t token = 0;
   std::span<const uint32_t> candidates;
   std::span<const float> probs;
@@ -75,7 +73,6 @@ public:
   static constexpr uint32_t maximumLanes = 8;
   static constexpr uint32_t predictionDepth = 3;
   static constexpr uint32_t firstTextToken = 1000;
-  static constexpr uint32_t compactDraftRows = vocabulary / 2;
   static constexpr uint32_t maxExternalProposals = 7;
   static constexpr std::array<uint32_t, 5> draftTapLayers = {5u, 21u, 39u, 57u, 72u};
   static constexpr bool imageRowSeparators = true;
@@ -121,12 +118,10 @@ public:
                                                  Phase phase);
   [[nodiscard]] uint32_t proposal(uint32_t index, uint32_t lane = 0) const;
   [[nodiscard]] uint32_t dflashProposalCount(uint32_t lane = 0) const;
-  [[nodiscard]] NemoDFlashProposalDist dflashProposalDist(uint32_t index, uint32_t lane = 0) const;
+  [[nodiscard]] NemoProposalDist proposalDist(uint32_t index, uint32_t lane = 0) const;
   [[nodiscard]] uint32_t verifiedArgmax(uint32_t index, uint32_t lane = 0) const;
   [[nodiscard]] std::span<const float> verifiedLogits(uint32_t index, uint32_t lane = 0) const;
-  [[nodiscard]] std::span<const float> draftLogits(uint32_t index, uint32_t lane = 0) const;
   [[nodiscard]] std::optional<NemoFilteredLogits> verifiedFiltered(uint32_t index, uint32_t lane = 0) const;
-  [[nodiscard]] std::optional<NemoFilteredLogits> draftFiltered(uint32_t index, uint32_t lane = 0) const;
   void commit(uint32_t acceptedProposals, uint32_t lane = 0, bool copyLogits = true);
   void finishStep(uint32_t lane = 0, bool copyLogits = true);
   [[nodiscard]] std::span<const float> logits(uint32_t lane = 0) const;

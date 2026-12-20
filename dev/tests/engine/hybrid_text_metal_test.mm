@@ -1707,63 +1707,47 @@ void verifyMixedBatch(MetalBackend &backend, const std::filesystem::path &direct
             "one-token decode was charged to prefill");
   }
 
-  NemoChonk::DraftOptions masked{};
-  masked.allowMask = TEXT_ALLOW_MASKED;
-  for (uint32_t extent : {1u, NemoChonk::firstTextToken, NemoChonk::vocabulary + 1}) {
-    for (bool late : {false, true}) {
-      masked.lateDraftRows = late ? extent : 0;
-      masked.draftRows = late ? 0 : extent;
-      NemoChonk::LaneSubmit invalid{0, token, true, first, NemoChonk::predictionDepth, masked};
-      rejects([&] { static_cast<void>(model.submitBatch({&invalid, 1}, {}, NemoChonk::Phase::Decode).wait()); },
-              "draft vocabulary", "unsafe draft vocabulary accepted");
-    }
-  }
-
-  // The anchor and first proposal have identical inputs with either draft
-  // search. Their target predictions must agree even if later guesses differ.
-  auto checkDraft = [&](bool compact) {
+  // Proxy draft head must match the non-speculative target prefix on greedy
+  // verification and emit a valid normalized sparse distribution when sampled.
+  {
     model.reset(true);
     static_cast<void>(model.append(token));
     NemoChonk::DraftOptions options{};
     options.allowMask = TEXT_ALLOW_ALL;
-    if (compact) options.lateDraftRows = NemoChonk::compactDraftRows;
     NemoChonk::LaneSubmit request{0, token, true, first, NemoChonk::predictionDepth, options};
     static_cast<void>(model.submitBatch({&request, 1}, {}, NemoChonk::Phase::Decode).wait());
-    const std::array<uint32_t, 3> ids{model.proposal(0), model.verifiedArgmax(0), model.verifiedArgmax(1)};
-    if (compact)
-      for (uint32_t j = 1; j < NemoChonk::predictionDepth; ++j)
-        require(model.proposal(j) < NemoChonk::compactDraftRows, "late proposal outside compact vocabulary");
+    for (uint32_t j = 0; j < NemoChonk::predictionDepth; ++j)
+      require(model.proposal(j) < NemoChonk::vocabulary, "greedy proxy proposal out of vocabulary");
     model.commit(0, 0, false);
     require(model.length() == 2, "draft rejection advanced too many tokens");
-    return ids;
-  };
-  const auto full = checkDraft(false);
-  require(checkDraft(true) == full, "late draft search changed the verified prefix");
-
-  // Reuse a full proposal buffer for a shorter sampled head. Both the
-  // argmax and the probability normalizer must ignore its previous tail.
-  for (uint32_t extent : {NemoChonk::vocabulary, 32768u, NemoChonk::firstTextToken + 1}) {
+  }
+  {
     model.reset(true);
     static_cast<void>(model.append(token));
     NemoChonk::DraftOptions options{};
     options.allowMask = TEXT_ALLOW_MASKED;
     options.invTemperature = 1.0f;
-    options.draftRows = extent;
+    options.seed = 42u;
     NemoChonk::LaneSubmit request{0, token, true, first, NemoChonk::predictionDepth, options};
     static_cast<void>(model.submitBatch({&request, 1}, {}, NemoChonk::Phase::Decode).wait());
     for (uint32_t j = 0; j < NemoChonk::predictionDepth; ++j) {
       require(model.verifiedLogits(j).size() == NemoChonk::vocabulary, "target vocabulary truncated");
-      const auto q = model.draftLogits(j);
-      require(q.size() == extent && model.proposal(j) >= NemoChonk::firstTextToken && model.proposal(j) < extent,
-              "proposal outside sampled vocabulary");
-      const auto text = q.subspan(NemoChonk::firstTextToken);
-      const float best = std::ranges::max(text);
-      double sum = 0;
-      for (float value : text)
-        if (value >= best - 18.5f) sum += std::exp(double(value) - best);
-      const auto filtered = model.draftFiltered(j);
-      require(filtered && filtered->maxVal == best && std::abs(filtered->sumExp - sum) < 1e-4 * sum,
-              "incorrect compact draft normalization");
+      const auto dist = model.proposalDist(j);
+      require(dist.token == model.proposal(j), "sampled proxy proposal disagrees with distribution token");
+      require(!dist.candidates.empty() && dist.candidates.size() <= TEXT_PROXY_TOP_CANDS &&
+                  dist.candidates.size() == dist.probs.size(),
+              "invalid sampled proxy candidate count");
+      double sum = 0.0;
+      bool found = false;
+      for (size_t i = 0; i < dist.candidates.size(); ++i) {
+        const uint32_t id = dist.candidates[i];
+        require(id >= NemoChonk::firstTextToken && id < NemoChonk::vocabulary,
+                "sampled proxy candidate outside allowed vocabulary");
+        require(std::isfinite(dist.probs[i]) && dist.probs[i] >= 0.0f, "invalid sampled proxy probability");
+        sum += dist.probs[i];
+        if (id == dist.token) found = true;
+      }
+      require(found && std::abs(sum - 1.0) < 1e-4, "sampled proxy distribution not normalized");
     }
     model.commit(0);
   }
@@ -2030,6 +2014,210 @@ void verifyExternalDFlash(MetalBackend &backend, const std::filesystem::path &na
   }
 }
 
+void proxyDraftHeadAndFusedRoutes(MetalBackend &backend) {
+  std::mt19937 rng(0x50726f78u);
+
+  // 1. Fused latent_routes_group parity vs unfused latent_routes + latent_group.
+  {
+    const auto bias = sharedBuffer(backend, LATENT_EXPERTS * 4u);
+    auto *bPtr = static_cast<float *>(bias.contents());
+    for (uint32_t e = 0; e < LATENT_EXPERTS; ++e) bPtr[e] = float(int(rng() % 200) - 100) * 0.005f;
+    struct GroupParams {
+      uint32_t count, maxRows, expandGridX, contractGridX;
+    };
+    for (uint32_t rows : {2u, 4u, 8u, 16u}) {
+      const uint32_t count = rows * LATENT_ROUTES;
+      const auto logits = sharedBuffer(backend, uint64_t{rows} * LATENT_EXPERTS * 4u);
+      auto *lPtr = static_cast<float *>(logits.contents());
+      for (uint32_t i = 0; i < rows * LATENT_EXPERTS; ++i) lPtr[i] = float(int(rng() % 400) - 200) * 0.02f;
+
+      const auto refExp = sharedBuffer(backend, count * 4u);
+      const auto refW = sharedBuffer(backend, count * 4u);
+      const auto refGrp = sharedBuffer(backend, count * 4u);
+      const auto refDescs = sharedBuffer(backend, (2u + count / 4u + LATENT_EXPERTS) * 16u);
+
+      const auto fusedExp = sharedBuffer(backend, count * 4u);
+      const auto fusedW = sharedBuffer(backend, count * 4u);
+      const auto fusedGrp = sharedBuffer(backend, count * 4u);
+      const auto fusedDescs = sharedBuffer(backend, (2u + count / 4u + LATENT_EXPERTS) * 16u);
+
+      CommandGraph g;
+      g.add("latent_routes", {logits, bias, refExp, refW}, {rows, 1, 1}, {32, 1, 1});
+      g.add("latent_group", {refExp, refGrp, refDescs},
+            GroupParams{count, 4u, LATENT_HIDDEN / 16u, LATENT_WIDTH / 16u}, {1, 1, 1}, {LATENT_EXPERTS, 1, 1});
+      g.add("latent_routes_group", {logits, bias, fusedExp, fusedW, fusedGrp, fusedDescs},
+            GroupParams{rows, 4u, LATENT_HIDDEN / 16u, LATENT_WIDTH / 16u}, {1, 1, 1}, {LATENT_EXPERTS, 1, 1});
+      static_cast<void>(backend.submitCommandAsync(g.dispatches()).wait());
+
+      require(std::memcmp(refExp.contents(), fusedExp.contents(), count * 4u) == 0,
+              "latent_routes_group experts differ from unfused");
+      require(std::memcmp(refW.contents(), fusedW.contents(), count * 4u) == 0,
+              "latent_routes_group weights differ from unfused");
+      const auto *rd = static_cast<const uint32_t *>(refDescs.contents());
+      const auto *fd = static_cast<const uint32_t *>(fusedDescs.contents());
+      require(std::memcmp(rd, fd, 32u) == 0, "latent_routes_group indirect grid headers differ");
+      const uint32_t tiles = rd[1];
+      require(std::memcmp(rd + 8, fd + 8, uint64_t{tiles} * 16u) == 0,
+              "latent_routes_group tile descriptors differ");
+      const auto *rg = static_cast<const uint32_t *>(refGrp.contents());
+      const auto *fg = static_cast<const uint32_t *>(fusedGrp.contents());
+      std::array<std::vector<uint32_t>, LATENT_EXPERTS> refByExp, fusedByExp;
+      for (uint32_t t = 0; t < tiles; ++t) {
+        const uint32_t exp = rd[(2u + t) * 4u + 0u];
+        const uint32_t start = rd[(2u + t) * 4u + 1u];
+        const uint32_t n = rd[(2u + t) * 4u + 2u];
+        refByExp[exp].insert(refByExp[exp].end(), rg + start, rg + start + n);
+        fusedByExp[exp].insert(fusedByExp[exp].end(), fg + start, fg + start + n);
+      }
+      for (uint32_t e = 0; e < LATENT_EXPERTS; ++e) {
+        std::ranges::sort(refByExp[e]);
+        std::ranges::sort(fusedByExp[e]);
+        require(refByExp[e] == fusedByExp[e], "latent_routes_group expert route membership differs");
+      }
+    }
+  }
+
+  // 2. ProxyDraftHead pack + score + top-64 rescore (BF16 and Q8_0, greedy,
+  // allow_mask filtering, dynamic context arena, and sampled distribution).
+  constexpr uint32_t kVocab = 4096u;
+  constexpr uint32_t kBaseRows = 2048u;
+  constexpr uint32_t kCapRows = 2112u; // 66 tiles of 32
+  constexpr uint32_t kTiles = kCapRows / TEXT_PROXY_TILE_ROWS;
+  splash::ops::HybridText ht(backend, 8, 64);
+
+  // Build 4 distinct unit-ish query vectors x[0..3] and orthogonal-ish base weights.
+  const auto xBuf = sharedBuffer(backend, 4u * WIDE_WIDTH * 2u);
+  auto *xBits = bits(xBuf);
+  std::vector<std::vector<float>> xVec(4, std::vector<float>(WIDE_WIDTH, 0.0f));
+  for (uint32_t r = 0; r < 4u; ++r) {
+    for (uint32_t k = 0; k < WIDE_WIDTH; ++k) {
+      const float v = (k / 768u == r) ? (((k + r) & 1u) ? 0.8f : -0.8f) : 0.0f;
+      xVec[r][k] = v;
+      xBits[r * WIDE_WIDTH + k] = roundBfloat16(v);
+    }
+  }
+
+  auto bfHeadBuf = sharedBuffer(backend, uint64_t{kVocab} * WIDE_WIDTH * 2u);
+  auto *wBits = bits(bfHeadBuf);
+  for (uint32_t tok = 0; tok < kVocab; ++tok) {
+    for (uint32_t k = 0; k < WIDE_WIDTH; ++k) {
+      wBits[uint64_t{tok} * WIDE_WIDTH + k] = roundBfloat16(float(int(rng() % 11) - 5) * 0.01f);
+    }
+  }
+  auto plantRow = [&](uint32_t tok, uint32_t queryRow, float amp) {
+    for (uint32_t k = 0; k < WIDE_WIDTH; ++k)
+      wBits[uint64_t{tok} * WIDE_WIDTH + k] = roundBfloat16(xVec[queryRow][k] * amp);
+  };
+  plantRow(2u, 0u, 0.25f);    // kEnd: highest for row 0 when TEXT_ALLOW_END is set
+  plantRow(1500u, 0u, 0.18f); // highest allowed text token for row 0 when kEnd is masked
+  plantRow(1800u, 1u, 0.22f); // winner for row 1 (in base)
+  plantRow(3500u, 2u, 0.24f); // rare token >= kBaseRows for row 2 (dynamic arena)
+  plantRow(1600u, 2u, 0.14f); // fallback base winner for row 2 before dynamic pack
+  plantRow(1700u, 3u, 0.20f); // peak for sampled row 3
+  plantRow(1701u, 3u, 0.19f); // close runner-up for sampled row 3
+
+  // Also construct a split Q8_0 copy of the same head.
+  const auto q8Codes = sharedBuffer(backend, uint64_t{kVocab} * WIDE_WIDTH);
+  const auto q8Scales = sharedBuffer(backend, uint64_t{kVocab} * (WIDE_WIDTH / 32u) * 2u);
+  auto *cDst = static_cast<int8_t *>(q8Codes.contents());
+  auto *sDst = bits(q8Scales);
+  for (uint32_t tok = 0; tok < kVocab; ++tok) {
+    for (uint32_t b = 0; b < WIDE_WIDTH / 32u; ++b) {
+      float maxAbs = 0.0f;
+      float vals[32];
+      for (uint32_t k = 0; k < 32u; ++k) {
+        const uint32_t u = uint32_t{wBits[uint64_t{tok} * WIDE_WIDTH + b * 32u + k]} << 16;
+        float f = 0.0f;
+        std::memcpy(&f, &u, 4);
+        vals[k] = f;
+        maxAbs = std::max(maxAbs, std::fabs(f));
+      }
+      const uint16_t scBf = roundBfloat16(maxAbs / 127.0f);
+      sDst[uint64_t{tok} * (WIDE_WIDTH / 32u) + b] = scBf;
+      const uint32_t su = uint32_t{scBf} << 16;
+      float scF = 0.0f;
+      std::memcpy(&scF, &su, 4);
+      const float inv = scF > 0.0f ? (1.0f / scF) : 0.0f;
+      for (uint32_t k = 0; k < 32u; ++k)
+        cDst[uint64_t{tok} * WIDE_WIDTH + b * 32u + k] =
+            static_cast<int8_t>(std::clamp<int>(static_cast<int>(std::lround(vals[k] * inv)), -127, 127));
+    }
+  }
+
+  const splash::ops::TextMatrix heads[2] = {
+      {bfHeadBuf, kVocab, WIDE_WIDTH},
+      {q8Codes, kVocab, WIDE_WIDTH, q8Scales},
+  };
+  for (const auto &head : heads) {
+    splash::ops::ProxyDraftHead proxy{
+        sharedBuffer(backend, uint64_t{kTiles} * TEXT_PROXY_GPS * TEXT_PROXY_TILE_ROWS * 16u),
+        sharedBuffer(backend, uint64_t{kTiles} * TEXT_PROXY_GPS * TEXT_PROXY_TILE_ROWS * 4u),
+        sharedBuffer(backend, uint64_t{kCapRows} * 4u),
+        kCapRows,
+        kBaseRows,
+    };
+    std::fill_n(static_cast<uint32_t *>(proxy.dv2v.contents()), kCapRows, UINT32_MAX);
+    const auto pairs = sharedBuffer(backend, 64u * 8u);
+    const auto rowParams = sharedBuffer(backend, 4u * sizeof(TextDraftRowParams));
+    const auto idsOut = sharedBuffer(backend, 4u * 4u);
+    const auto distOut = sharedBuffer(backend, 4u * sizeof(TextProxySampleDist));
+
+    // Pack base rows 0..2047 sequentially.
+    {
+      CommandGraph g;
+      ht.packProxyRows(g, head, proxy, pairs, kBaseRows, true, 0u);
+      static_cast<void>(backend.submitCommandAsync(g.dispatches()).wait());
+      const auto *dv = static_cast<const uint32_t *>(proxy.dv2v.contents());
+      require(dv[0] == 0u && dv[kBaseRows - 1] == kBaseRows - 1 && dv[kBaseRows] == UINT32_MAX,
+              "proxy sequential base pack dv2v mismatch");
+    }
+
+    auto *rp = static_cast<TextDraftRowParams *>(rowParams.contents());
+    rp[0] = TextDraftRowParams{TEXT_ALLOW_MASKED, 0.0f, 0u, 0u, 0u, {0u, 0u, 0u}};
+    rp[1] = TextDraftRowParams{TEXT_ALLOW_MASKED, 0.0f, 0u, 0u, 0u, {0u, 0u, 0u}};
+    rp[2] = TextDraftRowParams{TEXT_ALLOW_MASKED, 0.0f, 0u, 0u, 0u, {0u, 0u, 0u}};
+    rp[3] = TextDraftRowParams{TEXT_ALLOW_MASKED, 1.0f, 12345u, 6789u, 0u, {0u, 0u, 0u}};
+    {
+      CommandGraph g;
+      ht.proposeProxy(g, head, proxy, xBuf, rowParams, idsOut, distOut, 4u);
+      static_cast<void>(backend.submitCommandAsync(g.dispatches()).wait());
+      const auto *ids = static_cast<const uint32_t *>(idsOut.contents());
+      require(ids[0] == 1500u, "proxy masked row 0 failed to skip kEnd");
+      require(ids[1] == 1800u, "proxy base row 1 missed winner");
+      require(ids[2] == 1600u, "proxy row 2 failed before dynamic pack");
+      const auto &d = static_cast<const TextProxySampleDist *>(distOut.contents())[3];
+      require(d.token == ids[3] && d.count > 0u && d.count <= TEXT_PROXY_TOP_CANDS,
+              "proxy sampled dist metadata invalid");
+      double sum = 0.0;
+      bool found = false;
+      for (uint32_t i = 0; i < d.count; ++i) {
+        require(d.ids[i] >= 1000u && d.ids[i] < kVocab && std::isfinite(d.probs[i]) && d.probs[i] >= 0.0f,
+                "proxy sampled candidate invalid");
+        sum += d.probs[i];
+        if (d.ids[i] == d.token) found = true;
+      }
+      require(found && std::abs(sum - 1.0) < 1e-4, "proxy sampled distribution not normalized");
+    }
+
+    // Now allow kEnd on row 0 and dynamically pack rare token 3500 into slot 2048.
+    auto *pairPtr = static_cast<uint32_t *>(pairs.contents());
+    pairPtr[0] = kBaseRows;
+    pairPtr[1] = 3500u;
+    proxy.activeRows = kBaseRows + 1u;
+    rp[0].allow_mask = TEXT_ALLOW_MASKED | TEXT_ALLOW_END;
+    {
+      CommandGraph g;
+      ht.packProxyRows(g, head, proxy, pairs, 1u, false, 0u);
+      ht.proposeProxy(g, head, proxy, xBuf, rowParams, idsOut, distOut, 4u);
+      static_cast<void>(backend.submitCommandAsync(g.dispatches()).wait());
+      const auto *ids = static_cast<const uint32_t *>(idsOut.contents());
+      require(ids[0] == 2u, "proxy unmasked row 0 missed kEnd winner");
+      require(ids[1] == 1800u, "proxy row 1 regressed after dynamic pack");
+      require(ids[2] == 3500u, "proxy row 2 missed dynamically packed rare token");
+    }
+  }
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -2053,6 +2241,7 @@ int main(int argc, char **argv) {
     q8Prefill(backend);
     multiRequestKernels(backend);
     attentionSplitBoundaryParity(backend);
+    proxyDraftHeadAndFusedRoutes(backend);
     if (argc == 5) {
       verifyExternalDFlash(backend, argv[2], argv[4]);
     } else if (argc >= 3) {

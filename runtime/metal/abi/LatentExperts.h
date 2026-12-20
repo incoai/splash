@@ -123,3 +123,43 @@ struct TextPackCacheParams {
   uint32_t width;
   uint32_t lanes;
 };
+
+// 2-bit unshrunk least-squares proxy draft head: 32,768 sequential base tokens
+// plus a 512-token dynamic context ring, rescored exactly against top-64 rows
+// of weights.output for both greedy and lossless sampled MTP drafting.
+#define TEXT_PROXY_BASE_ROWS 32768u
+#define TEXT_PROXY_CTX_ROWS 512u
+#define TEXT_PROXY_TOTAL_ROWS (TEXT_PROXY_BASE_ROWS + TEXT_PROXY_CTX_ROWS)
+#define TEXT_PROXY_TILE_ROWS 32u
+#define TEXT_PROXY_TILES (TEXT_PROXY_TOTAL_ROWS / TEXT_PROXY_TILE_ROWS)
+#define TEXT_PROXY_BLOCKS (WIDE_WIDTH / 32u)
+#define TEXT_PROXY_GPS (WIDE_WIDTH / 64u)
+#define TEXT_PROXY_TOP_CANDS 64u
+
+struct TextProxyPackParams {
+  uint32_t inputs;
+  uint32_t count;
+  uint32_t sequential;
+  uint32_t base_row;
+};
+
+struct TextProxyScoreParams {
+  uint32_t inputs;
+  uint32_t vocab_size;
+  uint32_t n_tiles;
+  uint32_t rows;
+};
+
+struct TextProxyRescoreParams {
+  uint32_t inputs;
+  uint32_t vocab_size;
+  uint32_t n_cands;
+  uint32_t rows;
+};
+
+struct TextProxySampleDist {
+  uint32_t token;
+  uint32_t count;
+  uint32_t ids[TEXT_PROXY_TOP_CANDS];
+  float probs[TEXT_PROXY_TOP_CANDS];
+};

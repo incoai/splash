@@ -34,6 +34,12 @@ struct DraftHeadMatrix final {
   uint32_t outputs, inputs;
 };
 
+struct ProxyDraftHead final {
+  metal::MetalBuffer codes, scales, dv2v;
+  uint32_t capacityRows = 0;
+  uint32_t activeRows = 0;
+};
+
 struct WideReader final {
   metal::MetalBuffer read, norm;
 };
@@ -151,6 +157,12 @@ public:
   void proposeBatch(metal::CommandGraph &graph, const DraftHeadMatrix &head, const metal::MetalBuffer &idsOut,
                     const metal::MetalBuffer &rowParams, uint32_t rows,
                     const metal::MetalBuffer &draftLogits = {}) const;
+  void packProxyRows(metal::CommandGraph &graph, const TextMatrix &head, const ProxyDraftHead &proxy,
+                     const metal::MetalBuffer &pairs, uint32_t count, bool sequential = false,
+                     uint32_t baseRow = 0) const;
+  void proposeProxy(metal::CommandGraph &graph, const TextMatrix &head, const ProxyDraftHead &proxy,
+                    const metal::MetalBuffer &input, const metal::MetalBuffer &rowParams,
+                    const metal::MetalBuffer &idsOut, const metal::MetalBuffer &sampleDist, uint32_t rows) const;
   void projectArgmax(metal::CommandGraph &graph, const TextMatrix &head, const metal::MetalBuffer &input,
                      const metal::MetalBuffer &idsOut, uint32_t rows, uint32_t allowMask,
                      std::span<const uint32_t> rowMasks = {}) const;
@@ -186,6 +198,7 @@ private:
       expertHidden_, expertOut_, routedOut_, unpacked_;
   metal::MetalBuffer queries_, keys_, values_, indexQ_, indexK_, indexHeads_, scores_, positions_;
   metal::MetalBuffer selectScratch_, mqaPartials_, mqaMeta_;
+  metal::MetalBuffer proxyXHalf_, proxyXBias_, proxyCandVal_, proxyCandRow_;
 };
 
 } // namespace splash::ops
