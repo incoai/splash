@@ -111,6 +111,72 @@ void checkLayout(kv::Format format) {
           what + "a layout without a view changed");
 }
 
+// The packed layout (kv::Layout::packedBase): two full layers a slot, each
+// place's view heads apart in the slot, the attention's view unchanged, the
+// base page 3 slots instead of 5, a commit over both places; and the KV
+// bytes a token a full layer takes before and after, printed as a plan line.
+void checkPackedLayout(kv::Format format) {
+  const std::string what = "gemma4 " + name(format) + " packed layout: ";
+  const kv::Layout pool = gemmaLayout(format);
+  kv::Layout packed = pool;
+  packed.packedBase = true;
+  require(packed.valid() && packed.basePlaces() == 2 && pool.basePlaces() == 1, what + "invalid or not 2 places");
+  require(packed.pageSlots() == 3 && packed.windowUnitPages() == 9 && packed.blockPages() == 10 &&
+              packed.blockRegions() == 28,
+          what + "slots");
+  require(packed.baseView() == pool.baseView(), what + "the full layers attend another view");
+  std::set<uint32_t> regions, places;
+  for (uint32_t layer = 0; layer < 30; ++layer) {
+    kv::Layout attends = packed.layerLayout(layer);
+    attends.packedBase = false;
+    require(attends == pool.layerLayout(layer), what + "layer layout of " + std::to_string(layer));
+    require(regions.insert(packed.region(layer) * 2 + packed.place(layer)).second,
+            what + "two layers share a place, layer " + std::to_string(layer));
+    if (!packed.windowed(layer)) {
+      const auto index = uint32_t(std::find(kFullLayers.begin(), kFullLayers.end(), layer) - kFullLayers.begin());
+      require(packed.blockPage(layer) == 0 && packed.slot(layer) == index / 2 && packed.place(layer) == index % 2,
+              what + "full layer " + std::to_string(layer) + " placed");
+    } else {
+      require(packed.blockPage(layer) >= 1 && packed.place(layer) == 0, what + "sliding layer " + std::to_string(layer));
+    }
+  }
+  // Each place's two view heads lie apart inside the page's slab of 8 x 256,
+  // keys, values and scale rows alike (SplashKvAddressing: head + place x 2).
+  for (uint32_t head = 0; head < 4; ++head) {
+    require(splash_kv_view_slab(0, 8, 256, head, 512) == uint64_t{head} * kPageTokens * 512 &&
+                splash_kv_view_slab(0, 8, 256, head, 512) + kPageTokens * 512 <= uint64_t{8} * kPageTokens * 256 &&
+                splash_kv_view_scale_slab(0, 8, head) == uint64_t{head} * kPageTokens,
+            what + "place heads overlap or leave the slot");
+  }
+  const kv::Layout commits = packed.pageLayout(0);
+  require(commits.valid() && commits.isView() && commits.kvHeads == 4 && commits.headDimension == 512,
+          what + "base page commit geometry");
+  require(ops::PagedAttention::pathCommitKernel(commits) == "attention_" +
+                                                                std::string(format == kv::Format::Int8 ? "q8" : "bf16") +
+                                                                "_commit_kv4_d512_view",
+          what + "base page commit kernel");
+  require(ops::PagedAttention::pathCommitKernel(packed.pageLayout(1)) == ops::PagedAttention::pathCommitKernel(pool.pageLayout(1)),
+          what + "window page commit");
+  // Bytes: a base page holds the five full layers of 32 tokens.
+  const uint64_t before = pool.bytesPerModelPage(), after = packed.bytesPerModelPage();
+  require(before == 5 * pool.bytesPerLayerPage() && after == 3 * pool.bytesPerLayerPage(), what + "base page bytes");
+  const uint64_t element = format == kv::Format::Int8 ? 1 : 2, scales = format == kv::Format::Int8 ? 4 : 0;
+  const uint64_t used = 2 * (2 * 512 * element + 2 * scales);
+  const double perLayerBefore = double(before) / kPageTokens / 5, perLayerAfter = double(after) / kPageTokens / 5;
+  require(perLayerAfter >= double(used) && perLayerAfter < perLayerBefore, what + "a full layer's bytes");
+  std::cout << "  plan kv_pack_base format=" << name(format) << " base_page_bytes_before=" << before
+            << " base_page_bytes_after=" << after << " bytes_per_token_full_layer_before=" << perLayerBefore
+            << " bytes_per_token_full_layer_after=" << perLayerAfter << " bytes_per_token_full_layer_used=" << used
+            << " bytes_per_token_all_full_layers_before=" << before / kPageTokens
+            << " bytes_per_token_all_full_layers_after=" << after / kPageTokens
+            << " ratio=" << double(before) / double(after) << '\n';
+  // Packing takes a base view.
+  kv::Layout noView = pool;
+  noView.baseKvHeads = noView.baseHeadDimension = 0;
+  noView.packedBase = true;
+  require(!noView.valid(), what + "packing without a base view accepted");
+}
+
 // Every element of the view in pages of extents of `extentPages`, slot
 // `slot`, against the 2 x 512 layout of a page's slab and the pages' heads.
 void checkOffsets(kv::Format format, uint32_t extentPages, uint32_t slot) {
@@ -442,6 +508,11 @@ int main(int argc, char **argv) {
   std::vector<std::string> kernels;
   for (const kv::Format format : {kv::Format::BFloat16, kv::Format::Int8}) {
     run(name(format) + " layout and view", [&] { checkLayout(format); });
+    run(name(format) + " packed base layout (two full layers a slot)", [&] {
+      checkPackedLayout(format);
+      kernels.push_back(std::string("attention_") + (format == kv::Format::Int8 ? "q8" : "bf16") +
+                        "_commit_kv4_d512_view");
+    });
     run(name(format) + " view offsets equal a 2 x 512 page's (extents of 3 pages, slots 0 and 4)", [&] {
       checkOffsets(format, 3, 0);
       checkOffsets(format, 3, 4);

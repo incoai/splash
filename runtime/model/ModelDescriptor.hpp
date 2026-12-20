@@ -150,8 +150,14 @@ struct ModelDescriptor final {
 // (RuntimeGeometry::from) ask before they plan anything of it.
 [[nodiscard]] std::optional<std::string> kvFormatRefusal(const ModelDescriptor &model, kv::Format format);
 
+// Whether a start packs a base view's layers in their slots
+// (kv::Layout::packedBase): SPLASH_KV_PACK_BASE=1 in its environment. Off
+// by default; a layout that cannot pack keeps its own.
+[[nodiscard]] bool kvPackBaseRequested() noexcept;
+
 // Derives the capabilities and cache layouts the engine consumes from the
-// concrete target and draft layouts.
+// concrete target and draft layouts; the KV layout packed where
+// kvPackBaseRequested() and it fits.
 [[nodiscard]] ModelDescriptor makeModelDescriptor(std::string name,
                                                   TargetLayout target,
                                                   DFlashDraftLayout draft,

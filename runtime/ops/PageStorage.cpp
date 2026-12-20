@@ -39,10 +39,11 @@ PageStorage::PageStorage(metal::MetalBackend &backend,
     // a layer's is its slot on the page of its block that holds it.
     const auto data = static_cast<uint32_t>(layout_.dataBytesPerLayerPage());
     const auto scale = static_cast<uint32_t>(layout_.scaleBytesPerLayerPage());
-    regionLayers_.resize(layout_.attentionLayers);
+    // A packed base layer carries its place in its slot (Layout::place).
+    static_assert(kExtentRegionAlignmentBytes > SPLASH_KV_PLACE_MASK, "a region's offset leaves the place bits");
     for (uint32_t layer = 0; layer < layout_.attentionLayers; ++layer) {
         layers_.push_back(splash_kv_layer(extentPages_, data, scale, layout_.slot(layer)));
-        regionLayers_[layout_.region(layer)] = layer;
+        layers_.back().offset |= layout_.place(layer);
     }
     extents_.resize(pageCount_ / extentPages_);
 }
@@ -248,12 +249,15 @@ std::vector<std::span<std::byte>> PageStorage::blockSpans(std::span<const uint32
         throw std::invalid_argument("a KV block has " + std::to_string(layout_.blockPages()) +
                                     " pages, or its base page alone");
     std::vector<std::span<std::byte>> result;
-    result.reserve(size_t{layout_.attentionLayers} * (layout_.scaleBytesPerLayerPage() ? 4 : 2) +
+    result.reserve(size_t{layout_.blockRegions()} * (layout_.scaleBytesPerLayerPage() ? 4 : 2) +
                    (layout_.indexDimension ? layout_.attentionLayers : 0));
     const std::lock_guard lock(records_);
-    for (const uint32_t layer : regionLayers_) {
-        if (layout_.blockPage(layer) >= pages.size()) continue;
-        for (const std::span<std::byte> tensor : layerSpans(pages[layout_.blockPage(layer)], layer)) {
+    // Each region in its order, the slot of its page (Layout::region); a
+    // shared slot once.
+    for (uint32_t region = 0; region < layout_.blockRegions(); ++region) {
+        if (region / layout_.pageSlots() >= pages.size()) continue;
+        for (const std::span<std::byte> tensor :
+             slotSpans(pages[region / layout_.pageSlots()], region % layout_.pageSlots())) {
             if (!tensor.empty()) result.push_back(tensor);
         }
     }

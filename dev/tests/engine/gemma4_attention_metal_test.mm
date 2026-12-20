@@ -130,17 +130,20 @@ struct Case final {
   std::vector<std::vector<uint32_t>> pages;
   std::vector<metal::MetalBuffer> tables;
   uint32_t poisonedEntries = 0;
+  // The layer's place in its slot (kv::Layout::packedBase): its heads sit
+  // after place x kvHeads view heads.
+  uint32_t place = 0;
 
   [[nodiscard]] uint32_t page(uint32_t lane, uint32_t token) const { return pages[lane][token / kPageTokens]; }
-  [[nodiscard]] double key(uint32_t lane, uint32_t head, uint32_t token, uint32_t d) const {
-    const uint32_t id = page(lane, token);
+  [[nodiscard]] double key(uint32_t lane, uint32_t kvHead, uint32_t token, uint32_t d) const {
+    const uint32_t id = page(lane, token), head = kvHead + place * g.kvHeads;
     if (layout.format == kv::Format::BFloat16)
       return bf16ToFloat(pool.slab<uint16_t>(kLayer, SPLASH_KV_KEYS, id)[keyIndex(g, head, token, d)]);
     return double(pool.slab<int8_t>(kLayer, SPLASH_KV_KEYS, id)[keyIndex(g, head, token, d)]) *
            pool.slab<float>(kLayer, SPLASH_KV_KEY_SCALES, id)[splash_kv_scale_element(head, token % kPageTokens)];
   }
-  [[nodiscard]] double value(uint32_t lane, uint32_t head, uint32_t token, uint32_t d) const {
-    const uint32_t id = page(lane, token);
+  [[nodiscard]] double value(uint32_t lane, uint32_t kvHead, uint32_t token, uint32_t d) const {
+    const uint32_t id = page(lane, token), head = kvHead + place * g.kvHeads;
     if (layout.format == kv::Format::BFloat16)
       return bf16ToFloat(pool.slab<uint16_t>(kLayer, SPLASH_KV_VALUES, id)[valueIndex(g, head, token, d)]);
     return double(pool.slab<int8_t>(kLayer, SPLASH_KV_VALUES, id)[valueIndex(g, head, token, d)]) *
@@ -160,8 +163,11 @@ uint32_t windowStart(const Geometry &g, uint32_t position) {
 // Every lane's history and rows written into its pages as the store would
 // leave them (the attention reads the rows' K/V from the pages); a sliding
 // lane's pages wholly below its first row's window are a page of NaNs.
+// At place `place` of the slot (kv::Layout::packedBase) the layer's heads
+// move by place x kvHeads, every other byte of its pages a NaN where a format
+// has one (INT8 scales, BF16 elements), so a read of the other place shows.
 Case makeCase(metal::MetalBackend &backend, const Geometry &g, kv::Format format, bool int8Queries, uint32_t rows,
-              std::vector<uint32_t> histories) {
+              std::vector<uint32_t> histories, uint32_t place = 0) {
   const auto lanes = uint32_t(histories.size());
   uint32_t allPages = 1;
   std::vector<uint32_t> counts(lanes);
@@ -171,18 +177,23 @@ Case makeCase(metal::MetalBackend &backend, const Geometry &g, kv::Format format
   Case data{g, attentionLayout(g, format), int8Queries, lanes, rows, histories,
             HostKvExtents(backend, poolLayout(format), spread.extentPages, spread.extents), {}, {}, {}, 0};
   data.layer = data.pool.layer(kLayer);
+  data.place = place;
+  data.layer.offset |= place;
   const bool quantized = format == kv::Format::Int8;
   const uint32_t nan = ids.back();
-  for (uint32_t tensor = SPLASH_KV_KEYS; tensor <= SPLASH_KV_VALUE_SCALES; ++tensor) {
-    const auto bytes = data.pool.layerSpans(nan, kLayer)[tensor];
-    if (tensor % 2 == 0 && quantized)
-      std::fill(bytes.begin(), bytes.end(), std::byte{0x7f});
-    else
-      for (size_t at = 0; at + 4 <= bytes.size(); at += 4) {
-        const uint32_t bits = tensor % 2 ? 0x7fc00000u : 0x7fc07fc0u;
-        std::memcpy(bytes.data() + at, &bits, 4);
-      }
-  }
+  const auto poison = [&](uint32_t id) {
+    for (uint32_t tensor = SPLASH_KV_KEYS; tensor <= SPLASH_KV_VALUE_SCALES; ++tensor) {
+      const auto bytes = data.pool.layerSpans(id, kLayer)[tensor];
+      if (tensor % 2 == 0 && quantized)
+        std::fill(bytes.begin(), bytes.end(), std::byte{0x7f});
+      else
+        for (size_t at = 0; at + 4 <= bytes.size(); at += 4) {
+          const uint32_t bits = tensor % 2 ? 0x7fc00000u : 0x7fc07fc0u;
+          std::memcpy(bytes.data() + at, &bits, 4);
+        }
+    }
+  };
+  poison(nan);
   for (uint32_t lane = 0, first = 0; lane < lanes; first += counts[lane++]) {
     data.pages.emplace_back(ids.begin() + first, ids.begin() + first + counts[lane]);
     std::vector<uint32_t> table = data.pages[lane];
@@ -190,17 +201,24 @@ Case makeCase(metal::MetalBackend &backend, const Geometry &g, kv::Format format
       for (uint32_t p = 0; p < windowStart(g, histories[lane]) / kPageTokens; ++p, ++data.poisonedEntries) table[p] = nan;
     data.tables.push_back(zeroed(backend, table.size() * sizeof(SplashKvPage)));
     data.pool.writeTable(table, data.tables.back());
+    // A view's other place holds another layer's K/V (seeds 5 and 6, larger
+    // scales): a read of it parts from the reference.
     for (uint32_t token = 0; token < histories[lane] + rows; ++token)
-      for (uint32_t head = 0; head < g.kvHeads; ++head) {
-        const uint32_t id = data.page(lane, token);
+      for (uint32_t at = 0; at < (g.view ? 2U : 1U); ++at)
+      for (uint32_t kvHead = 0; kvHead < g.kvHeads; ++kvHead) {
+        const uint32_t id = data.page(lane, token), head = kvHead + at * g.kvHeads;
+        const bool own = at == place;
         if (quantized) {
           const uint64_t scale = splash_kv_scale_element(head, token % kPageTokens);
-          data.pool.slab<float>(kLayer, SPLASH_KV_KEY_SCALES, id)[scale] = 0.012f * (1 + float((token + head) % 9) / 16);
+          data.pool.slab<float>(kLayer, SPLASH_KV_KEY_SCALES, id)[scale] =
+              (own ? 0.012f : 0.05f) * (1 + float((token + kvHead) % 9) / 16);
           data.pool.slab<float>(kLayer, SPLASH_KV_VALUE_SCALES, id)[scale] =
-              0.008f * (1 + float((token * 5 + head) % 11) / 16);
+              (own ? 0.008f : 0.03f) * (1 + float((token * 5 + kvHead) % 11) / 16);
         }
+        // The same values at either place.
         for (uint32_t d = 0; d < g.headDimension; ++d) {
-          const float key = unit(seedOf(3, lane, head, token, d)), value = unit(seedOf(4, lane, head, token, d));
+          const float key = unit(seedOf(own ? 3 : 5, lane, kvHead, token, d)),
+                      value = unit(seedOf(own ? 4 : 6, lane, kvHead, token, d));
           if (quantized) {
             data.pool.slab<int8_t>(kLayer, SPLASH_KV_KEYS, id)[keyIndex(g, head, token, d)] = int8_t(std::lround(127 * key));
             data.pool.slab<int8_t>(kLayer, SPLASH_KV_VALUES, id)[valueIndex(g, head, token, d)] =
@@ -253,10 +271,12 @@ void reference(const Case &data, uint32_t lane, uint32_t row, uint32_t head, std
 
 // One attention of a case's rows: staged queries [lane][KV head][row][query
 // head in group][dimension], the plan's split and reduce, every output row
-// against the reference within the bf16 bound of attention_variants.
-void checkAttention(metal::MetalBackend &backend, const Geometry &g, kv::Format format, bool int8Queries,
-                    uint32_t rows, const std::vector<uint32_t> &histories) {
-  const Case data = makeCase(backend, g, format, int8Queries, rows, histories);
+// against the reference within the bf16 bound of attention_variants; the
+// layer at `place` of its slot (kv::Layout::packedBase). Returns the output.
+std::vector<uint16_t> checkAttention(metal::MetalBackend &backend, const Geometry &g, kv::Format format,
+                                     bool int8Queries, uint32_t rows, const std::vector<uint32_t> &histories,
+                                     uint32_t place = 0) {
+  const Case data = makeCase(backend, g, format, int8Queries, rows, histories, place);
   const uint32_t stride = (rows + kPageTokens - 1) / kPageTokens * kPageTokens;
   const uint32_t width = kQueryHeads * g.headDimension;
   const metal::MetalBuffer queries = zeroed(backend, uint64_t{data.lanes} * g.kvHeads * stride * g.group() * g.headDimension * 2);
@@ -294,6 +314,7 @@ void checkAttention(metal::MetalBackend &backend, const Geometry &g, kv::Format 
   std::string what = std::string(g.name) + " " + std::string(kv::formatName(format)) +
                      (int8Queries ? " INT8 queries" : "") + " rows " + std::to_string(rows) + " histories";
   for (const uint32_t history : histories) what += " " + std::to_string(history);
+  if (place) what += " place " + std::to_string(place);
   double largest = 0;
   std::vector<double> expected, mass;
   for (uint32_t lane = 0; lane < data.lanes; ++lane)
@@ -317,6 +338,21 @@ void checkAttention(metal::MetalBackend &backend, const Geometry &g, kv::Format 
     }
   std::cout << what << ": " << data.poisonedEntries << " NaN entries below the window, largest error " << largest
             << " of its bound PASS\n";
+  const auto *first = contents<uint16_t>(output);
+  return {first, first + uint64_t{data.lanes} * rows * width};
+}
+
+// The full layer at either place of a packed slot (kv::Layout::packedBase)
+// attends bit for bit as at place 0, the other place holding another
+// layer's K/V.
+void checkPackedPlaces(metal::MetalBackend &backend, kv::Format format, bool int8Queries, uint32_t rows,
+                       const std::vector<uint32_t> &histories) {
+  const std::vector<uint16_t> first = checkAttention(backend, kFull, format, int8Queries, rows, histories, 0);
+  const std::vector<uint16_t> second = checkAttention(backend, kFull, format, int8Queries, rows, histories, 1);
+  require(first == second, std::string("packed places: ") + std::string(kv::formatName(format)) +
+                               " place 1's attention is not bit-identical to place 0's");
+  std::cout << "packed places " << kv::formatName(format) << (int8Queries ? " INT8 queries" : "") << " rows " << rows
+            << ": " << first.size() << " output elements bit-identical PASS\n";
 }
 
 // ---------------------------------------------------------------- prepare
@@ -326,7 +362,11 @@ void checkAttention(metal::MetalBackend &backend, const Geometry &g, kv::Format 
 // NeoX pairs (p, p + half) for p < rotaryPairs rotated by the row's table
 // entry, the rest as normed; v the weightless RMS norm of its v row (of the
 // raw k row with K = V), unrotated. Queries staged, K/V in their page slots.
-void checkPrepare(metal::MetalBackend &backend, const Geometry &g, kv::Format format, bool verify) {
+// At `place` of the slot (kv::Layout::packedBase) the K/V go to the view
+// heads after place x kvHeads, the other place's bytes untouched. Returns
+// the stored heads' bytes, page by page, tensor by tensor.
+std::vector<std::byte> checkPrepare(metal::MetalBackend &backend, const Geometry &g, kv::Format format, bool verify,
+                                    uint32_t place = 0) {
   const kv::Layout layout = attentionLayout(g, format);
   const bool int8 = format == kv::Format::Int8;
   const uint32_t lanes = verify ? 3 : 1, rows = verify ? ops::kNarrowLaneRows : 37, stride = verify ? kPageTokens : 64;
@@ -367,15 +407,18 @@ void checkPrepare(metal::MetalBackend &backend, const Geometry &g, kv::Format fo
     pool.writeTable(pageIds.back(), tables.back());
   }
   metal::CommandGraph graph;
-  ops::PagedAttention::addProjection(graph, packed, queryNorm, keyNorm, ropeCos, ropeSin, queries, pool.layer(0), tables,
+  SplashKvLayer layer = pool.layer(0);
+  layer.offset |= place;
+  ops::PagedAttention::addProjection(graph, packed, queryNorm, keyNorm, ropeCos, ropeSin, queries, layer, tables,
                                      sequences, {layoutRows, lanes * rows}, kQueryHeads, layout, g.variant());
   const std::string kernel = ops::PagedAttention::projectionKernel(kQueryHeads, layout, g.variant(), true);
   require(graph.dispatches().size() == 1 && graph.dispatches()[0].pipelineName == kernel &&
               kernel == std::string("attention_") + (int8 ? "q8" : "bf16") + "_qkv" + g.suffix() + "_f32",
           std::string(g.name) + ": the prepare runs another kernel");
   static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
-  const auto stored = [&](uint32_t lane, uint32_t row, bool value, uint32_t head, uint32_t d) {
+  const auto stored = [&](uint32_t lane, uint32_t row, bool value, uint32_t kvHead, uint32_t d) {
     const uint32_t token = sequences[lane].committed_tokens + row, id = pageIds[lane][token / 32];
+    const uint32_t head = kvHead + place * g.kvHeads;
     const uint64_t index = value ? valueIndex(g, head, token, d) : keyIndex(g, head, token, d);
     if (!int8)
       return std::pair{double(bf16ToFloat(pool.slab<uint16_t>(0, value ? SPLASH_KV_VALUES : SPLASH_KV_KEYS, id)[index])),
@@ -428,7 +471,26 @@ void checkPrepare(metal::MetalBackend &backend, const Geometry &g, kv::Format fo
         }
       }
     }
-  std::cout << "prepare " << g.name << " " << kv::formatName(format) << (verify ? " lanes" : " chunk") << " PASS\n";
+  // The place's heads' bytes, and the rest of each view page as it was (zero).
+  std::vector<std::byte> own;
+  const uint64_t slabElements = uint64_t{kPageTokens} * g.kvHeads * D, element = int8 ? 1 : 2;
+  for (const std::vector<uint32_t> &ids : pageIds)
+    for (const uint32_t id : ids)
+      for (uint32_t tensor = SPLASH_KV_KEYS; tensor <= SPLASH_KV_VALUE_SCALES; ++tensor) {
+        const std::span<std::byte> bytes = pool.layerSpans(id, 0)[tensor];
+        if (bytes.empty()) continue;
+        const bool scales = tensor % 2;
+        const uint64_t size = g.view ? (scales ? uint64_t{kPageTokens} * g.kvHeads * 4 : slabElements * element)
+                                     : bytes.size();
+        const uint64_t begin = g.view ? place * size : 0;
+        own.insert(own.end(), bytes.begin() + begin, bytes.begin() + begin + size);
+        for (uint64_t at = 0; at < bytes.size(); ++at)
+          require((at >= begin && at < begin + size) || bytes[at] == std::byte{0},
+                  std::string(g.name) + ": the prepare wrote outside its place");
+      }
+  std::cout << "prepare " << g.name << " " << kv::formatName(format) << (verify ? " lanes" : " chunk")
+            << (place ? " place " + std::to_string(place) : std::string()) << " PASS\n";
+  return own;
 }
 
 // ---------------------------------------------------------------- commit
@@ -437,8 +499,12 @@ void checkPrepare(metal::MetalBackend &backend, const Geometry &g, kv::Format fo
 // accepted, committed through the layout's commit kernel in both layers;
 // after it each path's row at depth k sits at committed + k in every head
 // of the geometry, and every other byte of every extent is as it was.
-void checkCommit(metal::MetalBackend &backend, const Geometry &g, kv::Format format) {
-  const kv::Layout layout = attentionLayout(g, format);
+// Packed (kv::Layout::packedBase): the base page's commit of both places'
+// view heads at once (kv::Layout::pageLayout), 4 of 512.
+void checkCommit(metal::MetalBackend &backend, const Geometry &g, kv::Format format, bool packed = false) {
+  kv::Layout layout = attentionLayout(g, format);
+  if (packed) layout.kvHeads *= 2;
+  require(layout.valid(), "invalid commit layout");
   const bool int8 = format == kv::Format::Int8;
   const std::array<uint32_t, 2> committed{30, 61}, paths{0b10101101u, 0b11u};
   const uint32_t laneRows = 8;
@@ -472,7 +538,7 @@ void checkCommit(metal::MetalBackend &backend, const Geometry &g, kv::Format for
   };
   for (uint32_t lane = 0; lane < 2; ++lane)
     for (uint32_t layer = 0; layer < 2; ++layer)
-      for (uint32_t head = 0; head < g.kvHeads; ++head)
+      for (uint32_t head = 0; head < layout.kvHeads; ++head)
         for (uint32_t depth = 0, rows = paths[lane]; rows; ++depth, rows &= rows - 1) {
           const auto row = uint32_t(std::countr_zero(rows));
           if (row == depth) continue;
@@ -496,14 +562,15 @@ void checkCommit(metal::MetalBackend &backend, const Geometry &g, kv::Format for
   const std::string kernel = ops::PagedAttention::pathCommitKernel(layout);
   require(graph.dispatches().size() == 1 && graph.dispatches()[0].pipelineName == kernel &&
               kernel == std::string("attention_") + (int8 ? "q8" : "bf16") + "_commit" +
-                            (g.view ? "_kv2_d512_view" : "_kv8"),
+                            (packed ? "_kv4_d512_view" : g.view ? "_kv2_d512_view" : "_kv8"),
           std::string(g.name) + ": the commit runs another kernel");
   static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
   for (uint32_t e = 0; e < pool.extentCount(); ++e)
     require(!std::memcmp(pool.bytes(e).data(), expected[e].data(), expected[e].size()),
             std::string(g.name) + " " + std::string(kv::formatName(format)) +
                 ": the commit's extents differ from the host's moves of the path rows");
-  std::cout << "path commit " << g.name << " " << kv::formatName(format) << " PASS\n";
+  std::cout << "path commit " << g.name << (packed ? " packed (both places)" : "") << " " << kv::formatName(format)
+            << " PASS\n";
 }
 
 // ---------------------------------------------------------------- RoPE
@@ -567,6 +634,18 @@ int main(int argc, char **argv) {
         checkAttention(backend, g, format, int8Queries, ops::kNarrowLaneRows, {0, 1023, 4097, 10000});
         checkAttention(backend, g, format, int8Queries, ops::kNarrowLaneRows, {31, 32, 1024, 7, 520, 2047, 9000, 1});
       }
+    for (const auto &[format, int8Queries] : {std::pair{kv::Format::Int8, false}, std::pair{kv::Format::Int8, true},
+                                              std::pair{kv::Format::BFloat16, false}}) {
+      checkPackedPlaces(backend, format, int8Queries, 33, {1057});
+      checkPackedPlaces(backend, format, int8Queries, 512, {3000});
+      checkPackedPlaces(backend, format, int8Queries, ops::kNarrowLaneRows, {0, 1023, 4097, 10000});
+    }
+    for (const kv::Format format : {kv::Format::Int8, kv::Format::BFloat16}) {
+      checkCommit(backend, kFull, format, true);
+      for (const bool verify : {false, true})
+        require(checkPrepare(backend, kFull, format, verify, 0) == checkPrepare(backend, kFull, format, verify, 1),
+                "packed places: the prepare's stored bytes at place 1 differ from place 0's");
+    }
     std::cout << "gemma4 attention metal: PASS\n";
   } catch (const std::exception &error) {
     std::cerr << "gemma4 attention metal: FAIL: " << error.what() << '\n';

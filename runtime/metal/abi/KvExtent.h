@@ -107,13 +107,21 @@ inline uint64_t splash_kv_offset(uint32_t extent_pages, uint32_t data_bytes,
 }
 
 // Where one attention layer sits in every extent of a pool: its region
-// begins `offset` bytes into each extent.
+// begins `offset` bytes into each extent. A packed base layer
+// (kv::Layout::packedBase) holds its place in its slot in the low
+// SPLASH_KV_PLACE_BITS bits of `offset`, which are zero in a region's (every
+// region starts 64 KiB-aligned): splash_kv_region and splash_kv_place.
 struct SplashKvLayer {
   uint32_t extent_pages;
   uint32_t offset;
 };
 
 static_assert(sizeof(SplashKvLayer) == 8, "KV layer placement is 8 bytes on both sides");
+
+#define SPLASH_KV_PLACE_BITS 2u
+#define SPLASH_KV_PLACE_MASK ((1u << SPLASH_KV_PLACE_BITS) - 1u)
+inline uint32_t splash_kv_region(SplashKvLayer layer) { return layer.offset & ~SPLASH_KV_PLACE_MASK; }
+inline uint32_t splash_kv_place(SplashKvLayer layer) { return layer.offset & SPLASH_KV_PLACE_MASK; }
 
 // The placement of `layer` in a pool of extents of extent_pages pages.
 inline SplashKvLayer splash_kv_layer(uint32_t extent_pages, uint32_t data_bytes,

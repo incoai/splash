@@ -140,7 +140,7 @@ std::vector<Span> SlotFormat::componentSpans(std::vector<Span> spans, Component 
   const uint64_t tensors = layout_.scaleBytesPerLayerPage() ? 4 : 2;
   const auto first = static_cast<std::ptrdiff_t>(std::min<uint64_t>(layout_.pageSlots() * tensors, spans.size()));
   const auto last = static_cast<std::ptrdiff_t>(
-      std::min<uint64_t>(uint64_t{layout_.attentionLayers} * tensors, spans.size()));
+      std::min<uint64_t>(uint64_t{layout_.blockRegions()} * tensors, spans.size()));
   if (component == Component::Window)
     return {spans.begin() + first, spans.begin() + last};
   spans.erase(spans.begin() + first, spans.begin() + last);

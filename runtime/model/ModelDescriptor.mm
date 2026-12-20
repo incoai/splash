@@ -18,6 +18,7 @@
 #include <cctype>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <initializer_list>
 #include <numeric>
 #include <optional>
@@ -1531,6 +1532,11 @@ std::optional<SparseKvShape> sparseKvShape(const QwenHybridLayout &layout) {
 
 } // namespace
 
+bool kvPackBaseRequested() noexcept {
+  const char *value = std::getenv("SPLASH_KV_PACK_BASE");
+  return value && std::string_view(value) == "1";
+}
+
 ModelDescriptor makeModelDescriptor(std::string name, TargetLayout target,
                                     DFlashDraftLayout draft,
                                     ops::VisionLayout vision,
@@ -1549,6 +1555,8 @@ ModelDescriptor makeModelDescriptor(std::string name, TargetLayout target,
                                layout.nativeContextTokens, sparseKvShape(layout), vision.patchSize,
                                vision.spatialMerge};
         result.targetKvLayout = layout.kvLayout();
+        result.targetKvLayout.packedBase = kvPackBaseRequested() && result.targetKvLayout.hasBaseView();
+        if (!result.targetKvLayout.valid()) result.targetKvLayout.packedBase = false;
         result.stateLayout = {layout.gdnStateLayout(), draft.stateLayout()};
       },
       target);
@@ -1592,7 +1600,11 @@ bool ModelDescriptor::valid() const noexcept {
                // A family whose drafts choose the mask token holds its draft's.
                (!layout.draftChoosesMaskToken() ||
                 (layout.maskToken >= layout.firstDraftMaskToken && layout.maskToken <= layout.lastDraftMaskToken)) &&
-               layout.kvLayout() == targetKvLayout &&
+               [&] {
+                 kv::Layout own = layout.kvLayout();
+                 own.packedBase = targetKvLayout.packedBase;
+                 return own == targetKvLayout;
+               }() &&
                layout.gdnStateLayout() == stateLayout.target;
       },
       target);

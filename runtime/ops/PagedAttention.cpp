@@ -104,6 +104,11 @@ constexpr std::array kCompiledAttention{
                       kv::kElementFormats, 0, 0, 1.0F, true, false},
     CompiledAttention{16, 2, 512, kv::Reads::EveryPage, false, false, 64, false, 0, "_kv2_g8_d512_view",
                       "_kv2_d512_view", kv::kElementFormats, 8, 256, 1.0F, true, true},
+    // Its packed base page (kv::Layout::packedBase, pageLayout): both places'
+    // heads commit as one view of 4 heads of 512. A commit alone: no query
+    // heads, so no layer attends through it.
+    CompiledAttention{0, 4, 512, kv::Reads::EveryPage, false, false, 0, false, 0, "", "_kv4_d512_view",
+                      kv::kElementFormats, 8, 256, 1.0F, true, true},
 };
 
 // Whether a compiled geometry's pages are a layout's: its KV heads, head

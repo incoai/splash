@@ -730,8 +730,10 @@ std::vector<std::vector<double>> referenceChain(const Harness &harness, const Dr
           const auto *keys = reinterpret_cast<const uint16_t *>(spans[SPLASH_KV_KEYS].data());
           const auto *vals = reinterpret_cast<const uint16_t *>(spans[SPLASH_KV_VALUES].data());
           const uint32_t slot = static_cast<uint32_t>(p % kv::kPageTokens);
+          // A packed full layer's heads follow its place's (kv::Layout::packedBase).
+          const uint32_t viewHead = kvHead + harness.pages().layout().place(layer) * g.kvHeads;
           const uint64_t slab = full ? splash_kv_view_slab(0, target.attentionKvHeads, target.attentionHeadDimension,
-                                                           kvHead, g.headDimension)
+                                                           viewHead, g.headDimension)
                                      : 0;
           const uint32_t pageHead = full ? 0 : kvHead;
           double score = 0.0;

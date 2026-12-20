@@ -21,5 +21,8 @@ PAGED_ATTENTION_PATH_COMMIT(attention_q8_commit_kv8, 8, 256, int8_t, false)
 PAGED_ATTENTION_PATH_COMMIT(attention_bf16_commit_kv8, 8, 256, bfloat, false)
 PAGED_ATTENTION_PATH_COMMIT_VIEW(attention_q8_commit_kv2_d512_view, 2, 512, 8, 256, int8_t)
 PAGED_ATTENTION_PATH_COMMIT_VIEW(attention_bf16_commit_kv2_d512_view, 2, 512, 8, 256, bfloat)
+// The packed base page (kv::Layout::packedBase): both places' heads.
+PAGED_ATTENTION_PATH_COMMIT_VIEW(attention_q8_commit_kv4_d512_view, 4, 512, 8, 256, int8_t)
+PAGED_ATTENTION_PATH_COMMIT_VIEW(attention_bf16_commit_kv4_d512_view, 4, 512, 8, 256, bfloat)
 #undef PAGED_ATTENTION_PATH_COMMIT_VIEW
 #undef PAGED_ATTENTION_PATH_COMMIT

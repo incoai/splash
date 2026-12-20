@@ -64,8 +64,10 @@ struct SplashKvAddressing {
   ulong values_offset;
   ulong value_scales_offset;
 
+  // A view's head moves by its layer's place (kv::Layout::packedBase):
+  // place p's heads follow the KVHeads heads of each place before it.
   SplashKvAddressing(SplashKvLayer kv, uint kv_head)
-      : layer_offset(kv.offset), head(kv_head),
+      : layer_offset(splash_kv_region(kv)), head(View ? splash_kv_place(kv) * KVHeads + kv_head : kv_head),
         key_scales_offset(splash_kv_offset(kv.extent_pages, Bytes::Data, Bytes::Scale,
                                            0, SPLASH_KV_KEY_SCALES, 0)),
         values_offset(splash_kv_offset(kv.extent_pages, Bytes::Data, Bytes::Scale,

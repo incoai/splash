@@ -605,6 +605,8 @@ std::string persistentCacheNamespace(const RuntimeCacheIdentity &identity,
     canonical << " window " << kv.windowTokens << " layers 0x" << std::hex << kv.windowedLayers << std::dec;
   // A base view's arrangement in its slots (kv::Layout::baseKvHeads); a layout without one keeps its line.
   if (kv.hasBaseView()) canonical << " base-view " << kv.baseKvHeads << ' ' << kv.baseHeadDimension << " v1";
+  // Packed base layers (kv::Layout::packedBase): other slots and pages, never read as unpacked ones.
+  if (kv.packedBase) canonical << " packed-base places " << kv.basePlaces();
   // How a slot holds a page; nothing for the spans' order, so the caches
   // written before slots had another order stay valid.
   canonical << KvPageTier::slotFormatToken(kv) << '\n'

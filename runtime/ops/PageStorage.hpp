@@ -181,8 +181,6 @@ private:
   uint32_t pageCount_ = 0;
   uint32_t extentPages_ = 0;
   std::vector<SplashKvLayer> layers_;
-  // The layer of each region, in region order (Layout::region).
-  std::vector<uint32_t> regionLayers_;
   std::vector<Extent> extents_;
   // Held where an extent's record changes (allocateExtent, releaseExtent)
   // and where a tier's reader finds a block's spans (blockSpans): a window

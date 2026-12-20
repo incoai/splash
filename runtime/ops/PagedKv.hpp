@@ -281,6 +281,16 @@ struct Layout final {
   uint32_t baseHeadDimension = 0;
   uint32_t pageKvHeads = 0;
   uint32_t pageHeadDimension = 0;
+  // Base layers packed: a view's heads fill only part of a slot (Gemma 4:
+  // keys and values of 2 x 512 in a slot of 8 x 256, half of it), so each
+  // base layer takes one place of a slot, basePlaces() of them a slot. Place
+  // p holds its view heads at p x baseKvHeads of the slot read as basePlaces()
+  // x baseKvHeads heads of baseHeadDimension: keys, values and INT8 scales
+  // alike. The base page then holds pageSlots() slots, not one a base layer;
+  // every byte a layer stores and reads is the same, at another address. The
+  // place travels in the low bits of the layer's region offset
+  // (SPLASH_KV_PLACE_BITS). Opt-in: model::kvPackBaseRequested.
+  bool packedBase = false;
 
   // The geometry the pages are laid out in: a view's pages', or
   // the layout's own.
@@ -318,8 +328,33 @@ struct Layout final {
            !(hasBaseView() && isView()) &&
            (!hasBaseView() || (windowedLayers && fits(baseKvHeads, baseHeadDimension, kvHeads, headDimension))) &&
            (!isView() || fits(kvHeads, headDimension, pageKvHeads, pageHeadDimension)) &&
-           (!viewed || (reads == Reads::EveryPage && !valuesTokenMajor && !indexDimension));
+           (!viewed || (reads == Reads::EveryPage && !valuesTokenMajor && !indexDimension)) &&
+           (!packedBase || (hasBaseView() &&
+                            uint64_t{kvHeads} * headDimension % (uint64_t{baseKvHeads} * baseHeadDimension) == 0 &&
+                            basePlaces() <= (1u << SPLASH_KV_PLACE_BITS) && basePlaces() * baseKvHeads <= kvHeads));
   }
+  // The places of a slot a packed base layer takes one of (packedBase): as
+  // many view layers' keys as a slot's keys plane holds; one otherwise.
+  [[nodiscard]] constexpr uint32_t basePlaces() const noexcept {
+    return packedBase && baseKvHeads && baseHeadDimension
+               ? static_cast<uint32_t>(uint64_t{kvHeads} * headDimension /
+                                       (uint64_t{baseKvHeads} * baseHeadDimension))
+               : 1;
+  }
+  // The layers a window bounds, and those it does not (the base layers).
+  [[nodiscard]] constexpr uint32_t windowedCount() const noexcept {
+    return static_cast<uint32_t>(std::popcount(windowedLayers));
+  }
+  [[nodiscard]] constexpr uint32_t baseLayers() const noexcept { return attentionLayers - windowedCount(); }
+  // A layer's place in its slot (basePlaces): a base layer's index among the
+  // base layers modulo the places; 0 for every other layer.
+  [[nodiscard]] constexpr uint32_t place(uint32_t layer) const noexcept {
+    if (windowed(layer)) return 0;
+    const uint64_t below = layer < 64 ? windowedLayers & ((uint64_t{1} << layer) - 1) : windowedLayers;
+    return (layer - static_cast<uint32_t>(std::popcount(below))) % basePlaces();
+  }
+  // A block's regions: its base page's slots and the windowed layers'.
+  [[nodiscard]] constexpr uint32_t blockRegions() const noexcept { return pageSlots() + windowedCount(); }
   // The layout the base layers' attention reads and stores in:
   // the view's heads, in pages of this layout's geometry. A layout without a
   // base view has none (an invalid layout).
@@ -328,6 +363,7 @@ struct Layout final {
     view.kvHeads = baseKvHeads;
     view.headDimension = baseHeadDimension;
     view.baseKvHeads = view.baseHeadDimension = 0;
+    view.packedBase = false;
     view.pageKvHeads = hasBaseView() ? kvHeads : 0;
     view.pageHeadDimension = hasBaseView() ? headDimension : 0;
     return view;
@@ -339,8 +375,13 @@ struct Layout final {
   [[nodiscard]] constexpr Layout layerLayout(uint32_t layer) const noexcept {
     return hasBaseView() && !windowed(layer) ? baseView() : *this;
   }
+  // A packed base page commits as the view of every place's heads
+  // (basePlaces() x baseKvHeads), moving each place's rows.
   [[nodiscard]] constexpr Layout pageLayout(uint32_t page) const noexcept {
-    return hasBaseView() && page == 0 ? baseView() : *this;
+    if (!hasBaseView() || page != 0) return *this;
+    Layout view = baseView();
+    view.kvHeads *= basePlaces();
+    return view;
   }
   [[nodiscard]] constexpr bool windowed(uint32_t layer) const noexcept {
     return layer < 64 && (windowedLayers >> layer & 1);
@@ -352,7 +393,7 @@ struct Layout final {
   [[nodiscard]] constexpr uint32_t region(uint32_t layer) const noexcept {
     const uint64_t below = layer < 64 ? windowedLayers & ((uint64_t{1} << layer) - 1) : windowedLayers;
     const auto windowedBelow = static_cast<uint32_t>(std::popcount(below));
-    return windowed(layer) ? pageSlots() + windowedBelow : layer - windowedBelow;
+    return windowed(layer) ? pageSlots() + windowedBelow : (layer - windowedBelow) / basePlaces();
   }
   // A page holds one region of each of this many layers, its slots: the
   // layers no window bounds, every layer without a window. A block's K/V is
@@ -362,12 +403,13 @@ struct Layout final {
   // Mini: 8 slots and 5 window pages, exact; Flint: 14 slots and 3, 7 of
   // their 42 slots unused). Every page is one size, so a page a window unit
   // frees serves a base unit and the other way.
+  // Packed base layers share slots (packedBase): Gemma 4's five full layers
+  // take 3 slots, and its 25 sliding layers 9 window pages of 3.
   [[nodiscard]] constexpr uint32_t pageSlots() const noexcept {
-    return attentionLayers - static_cast<uint32_t>(std::popcount(windowedLayers));
+    return (baseLayers() + basePlaces() - 1) / basePlaces();
   }
   [[nodiscard]] constexpr uint32_t windowUnitPages() const noexcept {
-    const auto windowedCount = static_cast<uint32_t>(std::popcount(windowedLayers));
-    return windowedCount && pageSlots() ? (windowedCount + pageSlots() - 1) / pageSlots() : 0;
+    return windowedCount() && pageSlots() ? (windowedCount() + pageSlots() - 1) / pageSlots() : 0;
   }
   [[nodiscard]] constexpr uint32_t blockPages() const noexcept { return 1 + windowUnitPages(); }
   // The components of a block's K/V (Component): the base, and the window
@@ -382,7 +424,7 @@ struct Layout final {
   // The slots page `page` of a block holds a layer in.
   [[nodiscard]] constexpr uint32_t usedSlots(uint32_t page) const noexcept {
     const uint32_t first = page * pageSlots();
-    return first < attentionLayers ? std::min(pageSlots(), attentionLayers - first) : 0;
+    return first < blockRegions() ? std::min(pageSlots(), blockRegions() - first) : 0;
   }
   // The slot regions a page of the form holds: all of them, or none (Index).
   [[nodiscard]] constexpr uint32_t regions(PageForm form) const noexcept {

@@ -457,6 +457,17 @@ int main() {
         if (!layout.spillable())
           adoptedCopiesRestore(readers, layout);
       }
+      // Gemma 4 26B-A4B's (model::Gemma4Layout::kvLayout): 25 sliding
+      // layers, 5 full ones of 2 x 512 in a base view, packed two a slot
+      // (kv::Layout::packedBase) or not.
+      for (const bool packed : {false, true}) {
+        kv::Layout gemma{30, 8, 256, format, 0, false, 1023, 0x1f7df7df};
+        gemma.baseKvHeads = 2;
+        gemma.baseHeadDimension = 512;
+        gemma.packedBase = packed;
+        require(gemma.valid() && gemma.pageSlots() == (packed ? 3u : 5u), "Gemma 4's layout");
+        adoptedCopiesRestore(readers, gemma);
+      }
       windowedCopiesAreTwoParts(readers, format);
       aPartThatFailsFailsItsCopy(readers, format);
     }

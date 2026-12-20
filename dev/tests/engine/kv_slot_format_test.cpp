@@ -42,6 +42,16 @@ constexpr kv::Layout kFlashNextBf16{12, 2, 256, kv::Format::BFloat16, 128, true,
 // Qwen4-35B-A3B's pages in NVFP4 (kv::Format::Nvfp4).
 constexpr kv::Layout kQwen4Nvfp4{10, 2, 256, kv::Format::Nvfp4, 128, true, 0, 0, kv::Reads::SelectedBlocks};
 
+// Gemma 4 26B-A4B's (model::Gemma4Layout::kvLayout): 25 sliding layers, 5
+// full ones of 2 x 512 in a base view, packed two a slot or not.
+kv::Layout gemma4(kv::Format format, bool packed) {
+  kv::Layout layout{30, 8, 256, format, 0, false, 1023, 0x1f7df7df};
+  layout.baseKvHeads = 2;
+  layout.baseHeadDimension = 512;
+  layout.packedBase = packed;
+  return layout;
+}
+
 // Block b's pages, base page first: from b x kv::Layout::blockPages on.
 std::vector<uint32_t> blockOf(const kv::Layout &layout, uint32_t block) {
   std::vector<uint32_t> pages(layout.blockPages());
@@ -198,9 +208,12 @@ void testUnspillableLayouts() {
   for (const kv::Layout &layout : {kv::Layout{16, 4, 256}, kv::Layout{10, 2, 256, kv::Format::BFloat16},
                                    kv::Layout{12, 2, 256, kv::Format::Int8, 0, true},
                                    kv::Layout{6, 4, 128, kv::Format::Int8, 0, false, 512, 0b011010},
-                                   kv::Layout{7, 4, 128, kv::Format::BFloat16, 0, false, 512, 0b1110110}}) {
+                                   kv::Layout{7, 4, 128, kv::Format::BFloat16, 0, false, 512, 0b1110110},
+                                   gemma4(kv::Format::Int8, false), gemma4(kv::Format::Int8, true),
+                                   gemma4(kv::Format::BFloat16, true)}) {
+    require(layout.valid(), "an invalid test layout");
     const SlotFormat format(layout);
-    const uint64_t block = uint64_t{layout.attentionLayers} * layout.bytesPerLayerPage();
+    const uint64_t block = uint64_t{layout.blockRegions()} * layout.bytesPerLayerPage();
     const bool windowed = layout.components() != kv::componentBit(kv::Component::Base);
     const uint64_t base = windowed ? uint64_t{layout.pageSlots()} * layout.bytesPerLayerPage() : block;
     require(format.version() == 0 && format.payloadBytes() == base &&
@@ -218,12 +231,15 @@ void testUnspillableLayouts() {
       spans.insert(spans.end(), window.begin(), window.end());
     }
     std::vector<std::span<std::byte>> expected;
-    for (uint32_t region = 0; region < layout.attentionLayers; ++region)
+    // A region once, whatever layers share it (kv::Layout::packedBase).
+    for (uint32_t region = 0; region < layout.blockRegions(); ++region)
       for (uint32_t layer = 0; layer < layout.attentionLayers; ++layer)
-        if (layout.region(layer) == region)
+        if (layout.region(layer) == region) {
           for (const std::span<std::byte> tensor : pages.layerSpans(blockOf(layout, 0)[layout.blockPage(layer)], layer))
             if (!tensor.empty())
               expected.push_back(tensor);
+          break;
+        }
     require(std::ranges::equal(spans, expected,
                                [](auto left, auto right) {
                                  return left.data() == right.data() && left.size() == right.size();
