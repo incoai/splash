@@ -558,13 +558,15 @@ of two types do. A conversion of other names is refused, naming the first
 tensor the plan reads that it lacks, as one that names its head `lm_head`
 beside the conversions' other names is.
 
-Every checkpoint of the model keeps its vision tower beside the text model
-(`model.vision_tower.*`, `model.vision_adapter.*` and
-`model.vision_projection.weight`, or the same without `model.` in an MLX
-conversion), which Splash loads from none: an installation of one serves text
-and notes why, as one of a GGUF repository whose projectors Splash does not
-load does ([Vision](#vision)), and leaves out a shard that holds the tower
-alone, as the Model Optimizer checkpoint's fifth (1.73 GB).
+The BF16 and packed INT4 checkpoints serve images and video from
+`model.vision_tower.*`, `model.vision_adapter.*` and
+`model.vision_projection.weight`. An MLX conversion with the same BF16
+tower, such as [`mlx-community/Muse-Glimmer-1.5-30B-MLX-4bit`](https://huggingface.co/mlx-community/Muse-Glimmer-1.5-30B-MLX-4bit),
+also works with or without the `model.` prefix. The quantization
+of the text model does not determine the format of the tower.
+The NVFP4 release and MLX conversions that quantize the tower with MLX
+affine weights serve text only. The installer records why and omits
+shards holding only unsupported vision weights ([Vision](#vision)).
 
 ## GGUF targets
 
@@ -1706,15 +1708,13 @@ BF16. The processor configuration (MLX `preprocessor_config.json`, or the
 releases save it; the GGUF's `clip.vision` metadata) must describe the
 preprocessing Splash implements for the family's tower, such as
 [Hy4-flash's](#hy4-flash-images) (`server/images.py`); it is checked before
-any weight download and not installed. A checkpoint's
-tower is checked then too: the engine binds it to its shards' headers as
-every start binds it (its `vision-check` of headers alone), which refuses a
-tower of names, types or shapes it does not read, or one that keeps a
-quantized module's scales (MLX's `.scales`, Model Optimizer's
-`.weight_scale`, a fine-grained FP8 checkpoint's `.weight_scale_inv`), as
-MLX-LM's exports keep theirs under `visual.*` (`ukisai/Swift-1.5-4bit-MLX`),
-as preparation reads BF16, F16 or F32 vision weights; `--language-only`
-installs the text without its shards. The engine names the prefixes a tower's
+any weight download and not installed. The engine's
+`vision-check` binds a checkpoint's tower from its shard headers before
+download, checking tensor names, types, shapes and quantization. It
+rejects unsupported scales such as MLX's `.scales`, Model Optimizer's
+`.weight_scale` and fine-grained FP8's `.weight_scale_inv`. Muse Glimmer's
+packed INT4 layout is described below. `--language-only` installs the text
+without the tower's shards. The engine names the prefixes a tower's
 tensors take (its `model-check`'s `vision_prefixes`), by which the installer
 tells the tower's shards from the target's. The models of a
 family without a vision tower (Flint; `vision` in `install/families.py`) serve
@@ -1775,13 +1775,22 @@ without biases. Measured against an fp32 tower of the same BF16 weights
 128 x 2, 6 x 124, 20 x 200 and 60 x 60 patches, padded or not; `vision-encoder`
 holds a 6 x 8 grid to within 3%.
 
-Muse Glimmer's tower, the third (`ops::VisionTower::MuseGlimmer`), loads from
-a GGUF repository's projector alone, a `clip` projector of type
-`muse-glimmer-1.5` (`clip.vision.projector_type`) that holds its patch
-embedding's two frames as two tensors, as its publisher's
-`mmproj-Muse-Glimmer-1.5-30B-INT4.gguf` and AtomicChat's F16 one do: a
-checkpoint's tower is not read ([Muse Glimmer's
-checkpoints](#muse-glimmers-checkpoints)). A projector of type `muse-glimmer`
+Muse Glimmer's tower (`ops::VisionTower::MuseGlimmer`) uses the same
+encoder for [checkpoints](#muse-glimmers-checkpoints) and GGUF projectors.
+A checkpoint stores both frames of each patch in one row, frame first.
+Preparation interleaves the frames per channel and pairs the two halves
+of each query and key head, including their biases. Meta's packed INT4
+tower stores adjacent four-bit codes in each byte, low nibble first.
+Each group of 32 has an F16 scale and minimum. The value and MLP down
+projections instead use signed eight-bit codes and an F16 scale.
+Preparation copies the codes and metadata into the same Q4_1 and Q8_0
+planes as the publisher's GGUF projector, without requantization.
+
+A GGUF needs a `clip` projector of type `muse-glimmer-1.5`
+(`clip.vision.projector_type`) with one patch embedding tensor per frame,
+such as `mmproj-Muse-Glimmer-1.5-30B-INT4.gguf` or AtomicChat's F16
+projector. For a local GGUF, `--mmproj` can supply a matching two-frame
+projector. A projector of type `muse-glimmer`
 with one patch tensor, the two frames' sum, is refused. That is the form the
 GGUF converter wrote from 2026-10-15 to 2026-12-18 for Muse Glimmer 1.0 and
 1.5 alike, bartowski's and djinnn's conversions of 1.5 among them: its header
@@ -1893,8 +1902,11 @@ GGUF repository's projector downloads); offline, or where its tower cannot
 download, it goes on serving text and is updated otherwise as before. Muse
 Glimmer serves text so too, from a source that holds no tower Splash loads: a
 GGUF repository with no projector or only a `muse-glimmer` one of one patch
-tensor (above), as bartowski's and djinnn's of 1.5 hold, and every checkpoint
-of it ([Muse Glimmer's checkpoints](#muse-glimmers-checkpoints)).
+tensor (above), as bartowski's and djinnn's of 1.5 hold, or a checkpoint
+with an unsupported vision tower ([Muse Glimmer's
+checkpoints](#muse-glimmers-checkpoints)). A Muse checkpoint previously
+refused because the engine only read GGUF projectors gets another check
+when the Hub answers for its commit.
 
 A prefill command encodes the images whose rows begin in it, from no cached
 rows, in a command of its own, and is submitted once that command has
@@ -2018,9 +2030,13 @@ the prompt's only control tokens, and each `<|image_pad|>` among them is one
 the template wrote for an image. A prompt that quotes nothing encodes as the
 tokenizer encodes it, token for token.
 
+Muse Glimmer also quotes `<|`, `<image>` and `<video>` in caller text.
+Its template would otherwise insert a space in a literal path such as
+`parsers/<|im_end|>.py`. Tool and parameter names in XML attributes keep
+the template's entity escaping.
+
 The template renders marked text as any other text, so it finds no tag in a
-request either. Three templates read tags there, and none does once the tag
-is quoted: Qwen's take a user message that is one
+request either. Several templates read tags there: Qwen's take a user message that is one
 `<tool_response>…</tool_response>` block for a tool's result where they look
 for the last question, Qwen3.6's split an assistant's content at `</think>`,
 and Flint's deletes `<think>` and `</think>` from a message and rewrites its
