@@ -15,10 +15,18 @@ inline half2 staged_linear(uint pair, float s, float m) {
   if constexpr (F::Zero) return half2(code * s);
   else return half2(fma(code, float2(s), float2(m)));
 }
+// Prescale linear coefficients for subnormal-half code conversion when F::Zero == 0: F::codes(q) puts unsigned codes
+// directly in the low bits of half lanes (exact 2^-24 * code), so scaling s by 2^24 makes fma(code*2^-24, s*2^24, m)
+// bit-identical to fma(code, s, m) while eliminating the `| 0x64006400u` and `- half2(1024)` pair per code pair.
+template <class F>
+inline QuantCoef staged_linear_coef(QuantCoef k) {
+  if constexpr (F::Kind == QuantLinear && F::Zero == 0) k.s *= 0x1p24f;
+  return k;
+}
 // One chunk of a group, its coefficients `k` (F::coef of the group's meta and, where its scale is in every chunk, of
 // any of its chunks): lo its pairs 0, 1 (elements 4c..4c+3 of a chunk c), hi its pairs 2, 3 (elements 16+4c..16+4c+3),
 // each value rounded once to half. The matrix tile decodes the chunk a lane's fragment elements hold alone.
-template <class F, bool WideDirect = false>
+template <class F, bool WideDirect = false, bool Prescaled = false>
 inline void dequant_chunk(typename F::Chunk q, QuantCoef k, threadgroup half2 *tl, thread half4 &lo, thread half4 &hi) {
   if constexpr (F::Kind == QuantLinear) {
     if constexpr (WideDirect && QuantWideCodes<F>::value) {
@@ -26,6 +34,11 @@ inline void dequant_chunk(typename F::Chunk q, QuantCoef k, threadgroup half2 *t
       // matching staged_linear's 1024 + code - 1024 bit for bit without pair unpacking.
       lo = half4(fma(float4(as_type<uchar4>(q.x)), float4(k.s.x), float4(k.m.x)));
       hi = half4(fma(float4(as_type<uchar4>(q.y)), float4(k.s.y), float4(k.m.y)));
+    } else if constexpr (F::Zero == 0) {
+      const QuantCoef ck = Prescaled ? k : staged_linear_coef<F>(k);
+      const uint4 p = F::codes(q);
+      lo = half4(fma(float4(as_type<half4>(p.xy)), float4(ck.s.x), float4(ck.m.x)));
+      hi = half4(fma(float4(as_type<half4>(p.zw)), float4(ck.s.y), float4(ck.m.y)));
     } else {
       const uint4 p = F::codes(q);
       lo = half4(staged_linear<F>(p.x, k.s.x, k.m.x), staged_linear<F>(p.y, k.s.x, k.m.x));
@@ -62,10 +75,12 @@ template <class F, bool WideDirect = false, class Sink>
 inline void dequant32_chunks(typename F::Payload w, typename F::Meta meta, ushort j, threadgroup half2 *tl, Sink sink) {
   QuantCoef k;
   if constexpr (F::ScaleInChunk) k = F::coef(meta, F::chunk(w, 0)); else k = F::coef(meta, j);
+  constexpr bool Prescale = F::Kind == QuantLinear && F::Zero == 0 && !(WideDirect && QuantWideCodes<F>::value);
+  if constexpr (Prescale) k = staged_linear_coef<F>(k);
 #pragma unroll
   for (ushort c = 0; c < 4; ++c) {
     half4 lo, hi;
-    dequant_chunk<F, WideDirect>(F::chunk(w, c), k, tl, lo, hi);
+    dequant_chunk<F, WideDirect, Prescale>(F::chunk(w, c), k, tl, lo, hi);
     sink(c, lo, hi);
   }
 }
