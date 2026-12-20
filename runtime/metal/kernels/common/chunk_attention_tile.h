@@ -41,9 +41,11 @@ constant constexpr uint SplashChunkRows = SPLASH_ATTENTION_CHUNK_PART_ROWS;
 // whose reference a step raises, a bit each. The sums lie here, as the
 // references do, and not in the lanes that score a row, whose registers lost
 // some of them over the steps under macOS 27's shader validation.
-template <uint HeadDim> struct SplashChunkScratch {
+template <uint HeadDim, bool Int8Queries = false> struct SplashChunkScratch {
   static constexpr constant uint Simdgroups = HeadDim / 32, Pages = Simdgroups;
   alignas(16) half weights[Pages * SplashChunkRows * SplashKvPageTokens];
+  alignas(16) int8_t queries[Int8Queries ? SplashChunkRows * HeadDim : 1];
+  ulong page_values[Pages];
   float reference[SplashChunkRows];
   float sums[SplashChunkRows];
   float rescale[SplashChunkRows];
@@ -277,17 +279,16 @@ inline void splash_attention_chunk_split(
     device bfloat *queries, device float *partials, device float *statistics, device const bfloat *packed_qkv,
     device bfloat *hidden, constant SplashAttentionChunkParams &chunk, constant ulong *page_tables, uint s,
     SplashAttentionRows rows, uint kv_head, SplashChunkPart part, uint split,
-    threadgroup SplashChunkScratch<HeadDim> &scratch, ushort lane, ushort simd_group, Sinks... sinks) {
+    threadgroup SplashChunkScratch<HeadDim, Int8Queries> &scratch, ushort lane, ushort simd_group, Sinks... sinks) {
   using Lanes = MatmulLaneQuads;
   constexpr ushort N = SplashKvPageTokens, M = SplashChunkRows, D = HeadDim;
-  constexpr ushort Pages = SplashChunkScratch<HeadDim>::Pages;
+  constexpr ushort Pages = SplashChunkScratch<HeadDim, Int8Queries>::Pages;
   constexpr ushort Run = Lanes::Run, Stride = Lanes::Stride, Runs = 32 / Stride;
   constexpr ushort OwnRows = M / 8;
   static_assert(OwnRows * Runs * Run == M, "a lane holds a row's eight tokens");
   static_assert(splash_kv_element_per_dimension<CacheElement>(), "the chunk's tile reads one element a dimension");
   constexpr bool Quantized = SplashKvFormat<CacheElement>::TokenScales;
   static_assert(Quantized || !Int8Queries, "INT8 queries take INT8 keys");
-  using QueryElement = conditional_t<Int8Queries, int8_t, bfloat>;
   using Score = conditional_t<Int8Queries, int, float>;
   using Few = vec<float, Run>;
   constant SplashAttentionParams &params = chunk.attention;
@@ -316,8 +317,7 @@ inline void splash_attention_chunk_split(
   const auto value_columns = [](device CacheElement *values) __attribute__((always_inline)) {
     return tensor(values, extents<int, N, 32>(), array<int, 2>{1, N});
   };
-  // The output as it runs, from an earlier pass the part's state, read before
-  // the codes below take its place in the slot.
+  // The output as it runs, from an earlier pass the part's state.
   auto running = pv.template get_destination_cooperative_tensor<
       decltype(page_weights(nullptr)), decltype(value_columns(nullptr)), float>();
   device float *state = reinterpret_cast<device float *>(slot);
@@ -334,19 +334,16 @@ inline void splash_attention_chunk_split(
     for (ushort i = 0; i < Run; ++i)
       running[e + i] = value[i];
   }
-  if (Int8Queries && part.resumes)
-    threadgroup_barrier(mem_flags::mem_device);
 
   // The rows' queries, and each row's score scale in powers of two. A row past
-  // the chunk's scores nothing.
+  // the chunk's scores nothing. INT8 query codes are staged in threadgroup
+  // memory so qk.run reads them without touching device memory or device fences.
   device bfloat *part_queries =
       queries + ((ulong(sequence.stage_row) + ulong(kv_head) * sequence.chunk_stride) * QueryHeadsPerKVHead +
                  part.first) * D;
   constexpr float ScoreScale = splash_attention_scale<HeadDim>() * SplashLog2E;
-  device QueryElement *scored;
   if constexpr (Int8Queries) {
     constexpr ushort Quads = D / 128;
-    scored = reinterpret_cast<device int8_t *>(slot);
     for (ushort row = simd_group; row < M; row += Pages) {
       device const bfloat4 *source = reinterpret_cast<device const bfloat4 *>(part_queries + row * D);
       bfloat4 query[Quads];
@@ -360,7 +357,7 @@ inline void splash_attention_chunk_split(
         finite = finite && !int8_activation_not_finite(query[q]);
       }
       const Int8Block block = int8_activation_block(simd_max(largest));
-      device char4 *codes = reinterpret_cast<device char4 *>(scored + row * D);
+      threadgroup char4 *codes = reinterpret_cast<threadgroup char4 *>(scratch.queries + row * D);
 #pragma unroll
       for (ushort q = 0; q < Quads; ++q)
         codes[lane + 32 * q] = char4(int8_activation_code(float4(query[q]), block.inverse));
@@ -369,7 +366,6 @@ inline void splash_attention_chunk_split(
         scratch.scales[row] = row < part.active ? ScoreScale * scale : 0.0f;
     }
   } else {
-    scored = part_queries;
     if (thread_index < M)
       scratch.scales[thread_index] = thread_index < part.active ? ScoreScale : 0.0f;
   }
@@ -380,9 +376,15 @@ inline void splash_attention_chunk_split(
   }
   if (thread_index == 0)
     atomic_store_explicit(&scratch.raised[0], part.resumes ? 0u : ~0u, memory_order_relaxed);
-  threadgroup_barrier(Int8Queries ? mem_flags::mem_threadgroup | mem_flags::mem_device : mem_flags::mem_threadgroup);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
 
-  auto query_rows = tensor(scored, extents<int, D, M>(), array<int, 2>{1, D});
+  float row_scale[Int8Queries ? OwnRows : 1];
+  if constexpr (Int8Queries) {
+#pragma unroll
+    for (ushort r = 0; r < OwnRows; ++r)
+      row_scale[r] = scratch.scales[y + 8 * r];
+  }
+
   device const SplashKvPage *page_table = splash_attention_page_table(page_tables, params, s);
   const SplashKvAddressing<KVHeads, HeadDim, CacheElement> addressing(params.kv, kv_head);
   const SplashAttentionWholePages whole = splash_attention_whole_pages<Window>(
@@ -393,18 +395,34 @@ inline void splash_attention_chunk_split(
   // every row, and raises nothing. With every step the general one a chunk took
   // 1.4% longer on average on a 16-core M5 Pro (1 to 2,048 rows of the 35B's
   // shape), at most 4%.
+  bool prev_ran_pv = false;
   const auto step = [&](uint first, bool raise, auto general) __attribute__((always_inline)) {
     constexpr bool General = decltype(general)::value;
     const uint page = first + simd_group;
     const bool held = !General || page < page_end;
     SplashKvPageTensors<CacheElement> tensors{};
+    using QueryTensor = conditional_t<
+        Int8Queries, decltype(tensor(scratch.queries, extents<int, D, M>(), array<int, 2>{1, D})),
+        decltype(tensor(part_queries, extents<int, D, M>(), array<int, 2>{1, D}))>;
     auto scores = qk.template get_destination_cooperative_tensor<
-        decltype(query_rows), decltype(key_tokens(nullptr)), Score>();
+        QueryTensor, decltype(key_tokens(nullptr)), Score>();
     if (held) {
       tensors = addressing.page(page_table[page]);
       auto keys = key_tokens(tensors.keys);
-      qk.run(query_rows, keys, scores);
+      if constexpr (Int8Queries) {
+        auto query_rows = tensor(scratch.queries, extents<int, D, M>(), array<int, 2>{1, D});
+        qk.run(query_rows, keys, scores);
+      } else {
+        auto query_rows = tensor(part_queries, extents<int, D, M>(), array<int, 2>{1, D});
+        qk.run(query_rows, keys, scores);
+      }
     }
+    if (prev_ran_pv) {
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      prev_ran_pv = false;
+    }
+    if (lane == 0 && held)
+      scratch.page_values[simd_group] = reinterpret_cast<ulong>(tensors.values);
     // The scales of the keys or values of run j of the lane's columns.
     const auto token_scales = [&](device const float *scales, ushort j) __attribute__((always_inline)) {
       if constexpr (Quantized)
@@ -419,7 +437,8 @@ inline void splash_attention_chunk_split(
 #pragma unroll
       for (ushort i = 0; i < Run; ++i)
         raw[i] = float(scores[Lanes::element(r, j, Runs) + i]);
-      return fma(raw, scales * scratch.scales[row], offset);
+      const float row_s = Int8Queries ? row_scale[r] : (row < part.active ? ScoreScale : 0.0f);
+      return fma(raw, scales * row_s, offset);
     };
     // The tokens of run j row `row` sees.
     const auto seen = [&](ushort row, ushort j) __attribute__((always_inline)) {
@@ -499,12 +518,16 @@ inline void splash_attention_chunk_split(
               scratch.weights + (simd_group * M + row) * N + Stride * j + x) = weighted;
         }
       }
-      if (!raise)
+      if (!raise) {
+        uint raise_mask = 0;
 #pragma unroll
         for (ushort r = 0; r < OwnRows; ++r)
           if (added[r] * largest_scale[General ? r : 0] >= SplashChunkMostWeight)
-            atomic_fetch_or_explicit(&scratch.raised[splash_chunk_raised_word<M>(y + 8 * r)],
-                                     1u << splash_chunk_raised_place<M>(y + 8 * r), memory_order_relaxed);
+            raise_mask |= 1u << (y + 8 * r);
+        raise_mask = simd_or(raise_mask);
+        if (lane == 0 && raise_mask)
+          atomic_fetch_or_explicit(&scratch.raised[0], raise_mask, memory_order_relaxed);
+      }
     }
     splash_chunk_reduce_weights<M>(scratch, added, at, simd_group);
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -516,15 +539,10 @@ inline void splash_attention_chunk_split(
       if (General && first + p >= page_end)
         break;
       auto weights = page_weights(scratch.weights + p * M * N);
-      auto values = value_columns(addressing.page(page_table[first + p]).values + simd_group * 32 * N);
+      auto values = value_columns(reinterpret_cast<device CacheElement *>(scratch.page_values[p]) + simd_group * 32 * N);
       pv.run(weights, values, running);
     }
-    // Past the products a barrier, before the lanes go on: the next step's
-    // weights take these' place, and without it the driver of macOS 26.5
-    // (Apple10) gave whole rows of a part wrong outputs, though nothing else
-    // the lanes do from here on races by the language's rules. The step's
-    // scores, of device operands, need none before their weights.
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    prev_ran_pv = true;
     return true;
   };
   // The first step sets every row's reference, which a later pass goes on from.
@@ -537,9 +555,6 @@ inline void splash_attention_chunk_split(
       first += Pages;
   }
 
-  // Below, partials take the codes' place, which no simdgroup then still reads.
-  if (Int8Queries)
-    threadgroup_barrier(mem_flags::mem_device);
   if (thread_index < M) {
     // The statistics' maximum, in the scores' natural units.
     const float sum = scratch.sums[thread_index], maximum = scratch.reference[thread_index] / SplashLog2E;
@@ -596,7 +611,7 @@ template <uint KVHeads, uint QueryHeadsPerKVHead, uint HeadDim, uint Window, boo
 inline void splash_attention_chunk_phase(
     device bfloat *queries, device float *partials, device float *statistics, device const bfloat *packed_qkv,
     device bfloat *hidden, device const SplashLaneRows *layout, constant SplashAttentionChunkParams &chunk,
-    constant ulong *page_tables, threadgroup SplashChunkScratch<HeadDim> &scratch, uint group, ushort lane,
+    constant ulong *page_tables, threadgroup SplashChunkScratch<HeadDim, Int8Queries> &scratch, uint group, ushort lane,
     ushort simd_group, Sinks... sinks) {
   constant SplashAttentionParams &params = chunk.attention;
   const uint s = chunk.place_sequence[(group / KVHeads) >> chunk.entry_shift];

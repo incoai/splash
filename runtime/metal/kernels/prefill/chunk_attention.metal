@@ -20,7 +20,7 @@
                    constant SplashAttentionChunkParams &params [[buffer(6)]],                                        \
                    constant ulong *page_tables [[buffer(7)]], uint group [[threadgroup_position_in_grid]],           \
                    ushort lane [[thread_index_in_simdgroup]], ushort simd_group [[simdgroup_index_in_threadgroup]]) { \
-    threadgroup SplashChunkScratch<HeadDim> scratch;                                                                 \
+    threadgroup SplashChunkScratch<HeadDim, Int8Queries> scratch;                                                    \
     splash_attention_chunk_phase<Heads, Group, HeadDim, Window, true, CacheElement, Int8Queries, GatesAfterQueries>( \
         queries, partials, statistics, packed_qkv, hidden, layout, params, page_tables, scratch, group, lane,        \
         simd_group);                                                                                                 \
@@ -36,7 +36,7 @@
                    device const float *sinks [[buffer(6)]], constant SplashAttentionChunkParams &params [[buffer(7)]], \
                    constant ulong *page_tables [[buffer(8)]], uint group [[threadgroup_position_in_grid]],           \
                    ushort lane [[thread_index_in_simdgroup]], ushort simd_group [[simdgroup_index_in_threadgroup]]) { \
-    threadgroup SplashChunkScratch<HeadDim> scratch;                                                                 \
+    threadgroup SplashChunkScratch<HeadDim, Int8Queries> scratch;                                                    \
     splash_attention_chunk_phase<Heads, Group, HeadDim, Window, false, CacheElement, Int8Queries>(                   \
         queries, partials, statistics, packed_qkv, hidden, layout, params, page_tables, scratch, group, lane,        \
         simd_group, sinks);                                                                                          \
