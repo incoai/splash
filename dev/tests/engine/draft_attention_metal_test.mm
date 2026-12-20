@@ -1254,6 +1254,260 @@ void bufferExtents(MetalBackend &backend, DraftAttentionShape shape) {
                                });
 }
 
+// Verifies the 24Q/8KV, 16-query-row, 4-tap convolution, and NoPE draft
+// kernels (used by TensorFold's NemoChonk DFlash2 drafter) against direct CPU
+// references across multi-lane batches and ring wrap boundaries.
+void wideBlockAndNope(MetalBackend &backend) {
+  constexpr uint32_t qRows = 16, gq = 3, groupRows = gq * qRows, groups = 24 / gq;
+  constexpr uint32_t convTaps = 4, lanes = 2;
+  const DraftAttentionShape baseShape{3072, draft_dynamic_width(3072, convTaps), draft_qkv_width(24, 8),
+                                      draft_attention_width(24), 24, 8, kHeadDim, false, convTaps, qRows};
+  const auto plan = DraftAttention::plan(baseShape, lanes, kSplits);
+  const auto ws = plan.workspace();
+  const uint64_t totalRows = uint64_t{lanes} * qRows;
+  require(ws.convolutionBytes == totalRows * 3072 * 2 &&
+              ws.qkvBytes == totalRows * baseShape.qkvSize * 2 &&
+              ws.groupedQueriesBytes ==
+                  totalRows * baseShape.attentionSize * 2 +
+                      uint64_t{lanes} * groups * kSplits * groupRows * (kHeadDim + 2) * sizeof(float) &&
+              ws.queryKeysBytes == totalRows * 8 * kHeadDim * 2 &&
+              ws.queryValuesBytes == totalRows * 8 * kHeadDim * 2,
+          "24Q/8KV 16-row draft workspace sizing mismatch");
+
+  auto alloc = [&](uint64_t bytes) {
+    return backend.allocateBuffer(bytes, BufferStorage::Shared, "wide draft");
+  };
+
+  // 1. 4-tap 16-row convolution (Prepare and Residual) against exact CPU arithmetic.
+  {
+    const auto input = alloc(ws.convolutionBytes);
+    const auto dynamic = alloc(totalRows * baseShape.dynamicSize * 2);
+    const auto weights = alloc(uint64_t{SPLASH_DRAFT_CONVOLUTION_STAGES} * convTaps * 3072 * 2);
+    const auto residual = alloc(ws.convolutionBytes);
+    const auto output = alloc(ws.convolutionBytes);
+    fillDyadic(input, 7, 23);
+    fillDyadic(dynamic, 5, 17);
+    fillDyadic(weights, 3, 13);
+    fillDyadic(residual, 11, 19);
+    const auto *in = static_cast<const uint16_t *>(input.contents());
+    const auto *dyn = static_cast<const uint16_t *>(dynamic.contents());
+    const auto *base = static_cast<const uint16_t *>(weights.contents());
+    const auto *res = static_cast<const uint16_t *>(residual.contents());
+    constexpr uint32_t cpg = 16, convGroups = 3072 / cpg;
+    for (const auto stage : {DraftConvolutionStage::Prepare, DraftConvolutionStage::Residual}) {
+      CommandGraph graph;
+      DraftAttention::addConvolution(graph, {input, dynamic, weights, residual, output}, plan, stage);
+      static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
+      const auto *actual = static_cast<const uint16_t *>(output.contents());
+      const uint32_t kind = stage == DraftConvolutionStage::Residual ? 1u : 0u;
+      for (uint64_t row = 0; row < totalRows; ++row) {
+        const uint32_t localRow = static_cast<uint32_t>(row % qRows);
+        for (uint32_t ch = 0; ch < 3072; ++ch) {
+          const uint64_t idx = row * 3072 + ch;
+          const uint32_t g = ch / cpg;
+          float val = bf16ToFloat(in[idx]) *
+                      (bf16ToFloat(base[(kind * convTaps) * 3072 + ch]) +
+                       bf16ToFloat(dyn[row * baseShape.dynamicSize + (kind * convTaps) * convGroups + g]));
+          for (uint32_t tap = 1; tap < convTaps; ++tap) {
+            if (localRow >= tap) {
+              val += bf16ToFloat(in[(row - tap) * 3072 + ch]) *
+                     (bf16ToFloat(base[(kind * convTaps + tap) * 3072 + ch]) +
+                      bf16ToFloat(dyn[row * baseShape.dynamicSize + (kind * convTaps + tap) * convGroups + g]));
+            }
+          }
+          if (kind) val += bf16ToFloat(res[idx]);
+          require(actual[idx] == floatToBf16(val), "4-tap 16-row draft convolution diverged from CPU reference");
+        }
+      }
+    }
+  }
+
+  // 2. 16-row QKV prepare (both RoPE and NoPE) + 24Q/8KV 16-row decode attention (non-causal & causal).
+  Random random(0x24081600ULL);
+  const auto qkv = randomBfloat(backend, ws.qkvBytes / 2, random, "wide qkv");
+  const auto queries = alloc(ws.groupedQueriesBytes);
+  const auto queryKeys = alloc(ws.queryKeysBytes);
+  const auto queryValues = alloc(ws.queryValuesBytes);
+  const auto qNorm = randomBfloat(backend, kHeadDim, random, "wide qnorm");
+  const auto kNorm = randomBfloat(backend, kHeadDim, random, "wide knorm");
+  const auto ropeCos = alloc(uint64_t{lanes} * kRopeRows * (kHeadDim / 2) * sizeof(float));
+  const auto ropeSin = alloc(uint64_t{lanes} * kRopeRows * (kHeadDim / 2) * sizeof(float));
+  for (uint64_t i = 0; i < uint64_t{lanes} * kRopeRows * (kHeadDim / 2); ++i) {
+    static_cast<float *>(ropeCos.contents())[i] = std::cos(float(i) * 0.013F);
+    static_cast<float *>(ropeSin.contents())[i] = std::sin(float(i) * 0.013F);
+  }
+  const auto *origQkv = static_cast<const uint16_t *>(qkv.contents());
+  const auto *qn = static_cast<const uint16_t *>(qNorm.contents());
+  const auto *kn = static_cast<const uint16_t *>(kNorm.contents());
+  for (const bool useRope : {true, false}) {
+    CommandGraph graph;
+    DraftAttention::addPrepare(graph, {qkv, queries, qNorm, kNorm, ropeCos, ropeSin, queryKeys, queryValues}, plan,
+                               useRope);
+    static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
+    constexpr uint32_t kPairs = kHeadDim / 2;
+    for (uint32_t lane = 0; lane < lanes; ++lane) {
+      for (uint32_t row = 0; row < qRows; ++row) {
+        const uint16_t *packed = origQkv + (uint64_t{lane} * qRows + row) * baseShape.qkvSize;
+        for (uint32_t head = 0; head < 24 + 8; ++head) {
+          const bool isQ = head < 24;
+          const uint32_t h = isQ ? head : head - 24;
+          const uint16_t *src = packed + (isQ ? 0 : baseShape.attentionSize) + h * kHeadDim;
+          const uint16_t *nw = isQ ? qn : kn;
+          const auto *got = static_cast<const uint16_t *>((isQ ? queries : queryKeys).contents()) +
+                            ((uint64_t{lane} * (isQ ? 24 : 8) + h) * qRows + row) * kHeadDim;
+          double sq = 0.0;
+          for (uint32_t d = 0; d < kHeadDim; ++d) sq += double(bf16ToFloat(src[d])) * bf16ToFloat(src[d]);
+          const double inv = 1.0 / std::sqrt(sq / kHeadDim + SPLASH_RMS_EPSILON);
+          if (!useRope) {
+            for (uint32_t d = 0; d < kHeadDim; ++d) {
+              const float want = float(bf16ToFloat(src[d]) * inv * bf16ToFloat(nw[d]));
+              require(std::fabs(bf16ToFloat(got[d]) - want) <= 2.0F * ulpBf16(want) + 1e-4F,
+                      "16-row NoPE draft prepare diverged from CPU reference");
+            }
+          } else {
+            for (uint32_t d = 0; d < kPairs; ++d) {
+              const double a = bf16ToFloat(floatToBf16(float(bf16ToFloat(src[d]) * inv * bf16ToFloat(nw[d]))));
+              const double b = bf16ToFloat(floatToBf16(float(bf16ToFloat(src[d + kPairs]) * inv * bf16ToFloat(nw[d + kPairs]))));
+              const uint64_t rRow = uint64_t{lane} * kRopeRows + row;
+              const double c = static_cast<const float *>(ropeCos.contents())[rRow * kPairs + d];
+              const double s = static_cast<const float *>(ropeSin.contents())[rRow * kPairs + d];
+              const double rot[2] = {a * c - b * s, b * c + a * s};
+              for (uint32_t half = 0; half < 2; ++half)
+                require(std::fabs(bf16ToFloat(got[d + half * kPairs]) - rot[half]) <=
+                            2.0F * ulpBf16(float(rot[half])) +
+                                2.0F * ulpBf16(float(std::max(std::fabs(a), std::fabs(b)))) + 1e-4F,
+                        "16-row RoPE draft prepare diverged from CPU reference");
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // 3. 24Q/8KV 16-row decode attention (M = 48) across wrapped ring and multiple splits.
+  const uint64_t ringElems = ringElementsOf(baseShape);
+  const uint64_t tailElems = uint64_t{128} * kHeadDim;
+  std::array<MetalBuffer, kLanes> keys, values;
+  for (uint32_t l = 0; l < kLanes; ++l) {
+    keys[l] = randomBfloat(backend, ringElems + tailElems, random, "wide keys");
+    values[l] = randomBfloat(backend, ringElems + tailElems, random, "wide vals");
+    std::fill_n(static_cast<uint16_t *>(keys[l].contents()) + ringElems, tailElems, uint16_t{0x7FC0});
+    std::fill_n(static_cast<uint16_t *>(values[l].contents()) + ringElems, tailElems, uint16_t{0x7FC0});
+  }
+  const std::array<uint32_t, 2> cacheLengths{2049, 137};
+  for (const bool causal : {false, true}) {
+    DraftAttentionShape s = baseShape;
+    s.causal = causal;
+    for (const uint32_t splits : {1U, 4U, 7U}) {
+      const auto dplan = DraftAttention::plan(s, lanes, splits);
+      const MetalBuffer qBuf = randomBfloat(backend, dplan.workspace().groupedQueriesBytes / 2, random, "wide q");
+      const std::vector<uint16_t> qIn(static_cast<const uint16_t *>(qBuf.contents()),
+                                      static_cast<const uint16_t *>(qBuf.contents()) + totalRows * s.attentionSize);
+      const MetalBuffer lenBuf = alloc(sizeof(DraftAttentionBatchParams));
+      DraftAttention::writeLengths(lenBuf, cacheLengths, dplan);
+      CommandGraph graph;
+      DraftAttention::addDecode(graph, {qBuf, keys, values, queryKeys, queryValues}, lenBuf, dplan);
+      static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
+      const auto *out = static_cast<const uint16_t *>(qBuf.contents());
+      for (uint32_t lane = 0; lane < lanes; ++lane) {
+        const uint32_t cl = cacheLengths[lane];
+        const uint32_t commonStart = cl >= kWindow - 1 ? cl - (kWindow - 1) : 0;
+        const uint32_t oldCount = cl - commonStart;
+        for (uint32_t group = 0; group < groups; ++group) {
+          const uint32_t kvHead = group;
+          const uint16_t *kRing = static_cast<const uint16_t *>(keys[lane].contents()) + uint64_t{kvHead} * kWindow * kHeadDim;
+          const uint16_t *vRing = static_cast<const uint16_t *>(values[lane].contents()) + uint64_t{kvHead} * kWindow * kHeadDim;
+          const uint16_t *qk = static_cast<const uint16_t *>(queryKeys.contents()) + (uint64_t{lane} * 8 + kvHead) * qRows * kHeadDim;
+          const uint16_t *qv = static_cast<const uint16_t *>(queryValues.contents()) + (uint64_t{lane} * 8 + kvHead) * kHeadDim * qRows;
+          for (uint32_t row = 0; row < groupRows; ++row) {
+            const uint32_t prop = row % qRows;
+            const uint32_t qPos = cl + prop;
+            const uint32_t rowStart = qPos >= kWindow - 1 ? qPos - (kWindow - 1) : 0;
+            const uint32_t hiddenPrefix = rowStart - commonStart;
+            const uint16_t *qVec = qIn.data() + uint64_t{lane} * qRows * s.attentionSize + uint64_t{group} * groupRows * kHeadDim + uint64_t{row} * kHeadDim;
+            std::vector<double> scores(oldCount + qRows, -INFINITY);
+            double best = -INFINITY;
+            for (uint32_t k = 0; k < oldCount + qRows; ++k) {
+              if (k >= oldCount && (!causal || k - oldCount <= prop)) {
+                double dot = 0.0;
+                for (uint32_t d = 0; d < kHeadDim; ++d) dot += double(bf16ToFloat(qVec[d])) * bf16ToFloat(qk[(k - oldCount) * kHeadDim + d]);
+                scores[k] = dot * kScale;
+              } else if (k < oldCount && k >= hiddenPrefix) {
+                const uint32_t slot = (commonStart + k) % kWindow;
+                double dot = 0.0;
+                for (uint32_t d = 0; d < kHeadDim; ++d) dot += double(bf16ToFloat(qVec[d])) * bf16ToFloat(kRing[uint64_t{slot} * kHeadDim + d]);
+                scores[k] = dot * kScale;
+              }
+              best = std::max(best, scores[k]);
+            }
+            double sum = 0.0;
+            std::array<double, kHeadDim> acc{};
+            for (uint32_t k = 0; k < oldCount + qRows; ++k) {
+              if (scores[k] == -INFINITY) continue;
+              const double prob = std::exp(scores[k] - best);
+              sum += prob;
+              for (uint32_t d = 0; d < kHeadDim; ++d) {
+                const float v = k >= oldCount ? bf16ToFloat(qv[uint64_t{d} * qRows + (k - oldCount)])
+                                              : bf16ToFloat(vRing[uint64_t{d} * kWindow + (commonStart + k) % kWindow]);
+                acc[d] += prob * v;
+              }
+            }
+            const uint64_t dstOff = uint64_t{lane} * qRows * s.attentionSize +
+                                    (uint64_t{prop} * 24 + group * gq + row / qRows) * kHeadDim;
+            for (uint32_t d = 0; d < kHeadDim; ++d) {
+              const float actual = bf16ToFloat(out[dstOff + d]);
+              const float expected = static_cast<float>(acc[d] / sum);
+              require(std::isfinite(actual) && std::fabs(actual - expected) <= 0.02F + 0.02F * std::fabs(expected),
+                      "24Q/8KV 16-row draft attention diverged from CPU reference");
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // 4. NoPE context prefill + commit writers (unrotated normalized keys, untouched slots intact).
+  {
+    constexpr uint32_t kTokens = 19, kStart = 2040;
+    constexpr uint16_t kUntouched = 0xC2C2;
+    const uint32_t kvWidth = baseShape.qkvSize - baseShape.attentionSize;
+    const MetalBuffer kv = randomBfloat(backend, uint64_t{kTokens} * kvWidth, random, "nope ctx kv");
+    const MetalBuffer rCos = alloc(uint64_t{kTokens} * (kHeadDim / 2) * sizeof(float));
+    const MetalBuffer rSin = alloc(uint64_t{kTokens} * (kHeadDim / 2) * sizeof(float));
+    std::memset(rCos.contents(), 0x7F, rCos.sizeBytes()); // Poison RoPE with NaNs to prove NoPE ignores it.
+    std::memset(rSin.contents(), 0x7F, rSin.sizeBytes());
+    const MetalBuffer kOut = alloc(ringElems * 2), vOut = alloc(ringElems * 2);
+    std::fill_n(static_cast<uint16_t *>(kOut.contents()), ringElems, kUntouched);
+    std::fill_n(static_cast<uint16_t *>(vOut.contents()), ringElems, kUntouched);
+    CommandGraph graph;
+    DraftAttention::addContextPrefill(graph, kv, kNorm, rCos, rSin, kOut, vOut, kTokens, kStart, baseShape, false);
+    static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
+    const auto *kvPtr = static_cast<const uint16_t *>(kv.contents());
+    const auto *gotK = static_cast<const uint16_t *>(kOut.contents());
+    const auto *gotV = static_cast<const uint16_t *>(vOut.contents());
+    for (uint32_t row = 0; row < kTokens; ++row) {
+      const uint32_t slot = (kStart + row) % kWindow;
+      for (uint32_t h = 0; h < 8; ++h) {
+        const uint16_t *kSrc = kvPtr + uint64_t{row} * kvWidth + h * kHeadDim;
+        const uint16_t *vSrc = kvPtr + uint64_t{row} * kvWidth + (8 + h) * kHeadDim;
+        float sq = 0.0F;
+        for (uint32_t d = 0; d < kHeadDim; ++d) sq += bf16ToFloat(kSrc[d]) * bf16ToFloat(kSrc[d]);
+        const float inv = 1.0F / std::sqrt(sq / kHeadDim + float(SPLASH_RMS_EPSILON));
+        for (uint32_t d = 0; d < kHeadDim; ++d) {
+          const float want = bf16ToFloat(kSrc[d]) * inv * bf16ToFloat(kn[d]);
+          const float actual = bf16ToFloat(gotK[(uint64_t{h} * kWindow + slot) * kHeadDim + d]);
+          require(std::isfinite(actual) && std::fabs(actual - want) <= 0.02F + 0.02F * std::fabs(want),
+                  "NoPE context prefill key diverged from unrotated RMSNorm reference");
+          require(gotV[(uint64_t{h} * kHeadDim + d) * kWindow + slot] == vSrc[d],
+                  "NoPE context prefill value diverged");
+        }
+      }
+    }
+    require(gotK[uint64_t{(kStart + kTokens) % kWindow} * kHeadDim] == kUntouched,
+            "NoPE context prefill wrote past its rows");
+  }
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -1288,6 +1542,7 @@ int main(int argc, char **argv) {
                   splits);
       }
     }
+    wideBlockAndNope(backend);
     std::cout << "draft_attention_metal_test: PASS\n";
     return 0;
   } catch (const std::exception &error) {

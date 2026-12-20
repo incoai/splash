@@ -344,7 +344,7 @@ void testOneRulePerValue(const std::filesystem::path &fixtures) {
             "a DFlash2 draft's rotary theta is positive"},
            {&SourceModel::draft, R"("num_attention_heads": 32)", R"("num_attention_heads": 16)",
             "a DFlash2 draft's attention has 16 query heads over 8 KV heads; the draft kernels are built for 32 "
-            "over 8 and 16 over 2"},
+            "over 8, 16 over 2 and 24 over 8"},
            {&SourceModel::draft, R"("selector_top_k": 16)", R"("selector_top_k": 8)",
             "draft config dflash_config selector_top_k mismatch"},
            {&SourceModel::draft, R"("selector_top_k": 16)",

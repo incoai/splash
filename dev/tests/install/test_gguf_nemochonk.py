@@ -616,6 +616,58 @@ class NemoChonkGgufTests(unittest.TestCase):
         self.assertEqual(set(draft_record["sources"]), {"target", "draft"})
         self.assertIn("draft/model.safetensors", draft_record["files"])
 
+        # TensorFold block_readout 40-block 24Q/8KV 16-row 4-tap NoPE draft is accepted.
+        tf_draft = self.root / "tensorfold-dflash2"
+        tf_draft.mkdir()
+        tf_cfg = {
+            "architectures": ["DFlash2DraftModel"],
+            "hidden_size": 3072,
+            "vocab_size": 262144,
+            "draft_vocab_size": 262144,
+            "head_dim": 128,
+            "sliding_window": 4096,
+            "rms_norm_eps": 1e-6,
+            "hidden_act": "silu",
+            "attention_bias": False,
+            "tie_word_embeddings": False,
+            "num_hidden_layers": 5,
+            "num_target_layers": 40,
+            "intermediate_size": 12288,
+            "num_attention_heads": 24,
+            "num_key_value_heads": 8,
+            "is_causal": False,
+            "layer_types": ["sliding_attention"] * 4 + ["full_attention"],
+            "no_rope_layers": [4],
+            "rope_parameters": {"rope_type": "default", "rope_theta": 10000.0},
+            "dflash_config": {
+                "block_size": 16,
+                "conv_group_size": 16,
+                "conv_kernel_size": 4,
+                "selector_rank": 256,
+                "selector_top_k": 32,
+                "mask_token_id": 999,
+                "tap_mode": "block_readout",
+                "target_layer_ids": [0, 10, 19, 29, 39],
+            },
+        }
+        (tf_draft / "config.json").write_text(json.dumps(tf_cfg))
+        (tf_draft / "model.safetensors").write_bytes((2).to_bytes(8, "little") + b"{}")
+        prepared_tf = local.prepare_local_model(
+            gguf_file, draft=tf_draft, models_dir=models_dir
+        )
+        tf_record = assembly.verify(prepared_tf)
+        self.assertEqual(set(tf_record["sources"]), {"target", "draft"})
+        self.assertIn("draft/model.safetensors", tf_record["files"])
+
+        # Out-of-range no_rope_layers index is rejected by model-check.
+        bad_nope = self.root / "bad-nope-dflash2"
+        bad_nope.mkdir()
+        bad_nope_cfg = dict(tf_cfg, no_rope_layers=[5])
+        (bad_nope / "config.json").write_text(json.dumps(bad_nope_cfg))
+        (bad_nope / "model.safetensors").write_bytes((2).to_bytes(8, "little") + b"{}")
+        with self.assertRaisesRegex(models.ModelError, "no_rope_layers"):
+            local.prepare_local_model(gguf_file, draft=bad_nope, models_dir=models_dir)
+
         # Incompatible draft target_layer_ids is rejected by model-check.
         bad_draft = self.root / "bad-dflash2"
         bad_draft.mkdir()

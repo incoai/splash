@@ -3,6 +3,7 @@
 #include "DraftCheckpoint.hpp"
 #include "metal/abi/DraftAttention.h"
 #include "ops/Embedding.hpp"
+#include "ops/RowCopy.hpp"
 
 #include <algorithm>
 #include <array>
@@ -20,13 +21,20 @@ void requireLayout(const DFlashDraftLayout &layout) {
       !layout.intermediateSize || !layout.attentionHeadDimension ||
       !(layout.rotaryTheta > 0.0F) ||
       !layout.targetLayerCount || !layout.selectorRank ||
-      !layout.kvHeads) {
+      !layout.kvHeads || !layout.convTaps || !layout.queryRows) {
     throw WeightStoreError("DFlash draft layout contains a zero dimension");
+  }
+  if (layout.convTaps != 2u && layout.convTaps != 4u) {
+    throw WeightStoreError("draft convolution kernels are compiled for 2 or 4 taps");
   }
   if (layout.selectorRank != SPLASH_DRAFT_SELECTOR_RANK) {
     throw WeightStoreError("draft selector kernels are compiled for rank " +
                            std::to_string(SPLASH_DRAFT_SELECTOR_RANK));
   }
+}
+
+constexpr bool layerUsesRope(uint32_t noRopeLayerMask, uint32_t layer) noexcept {
+  return layer >= 32u || ((noRopeLayerMask >> layer) & 1u) == 0u;
 }
 
 // The key and value rows of each layer's fused QKV projection, a view of its
@@ -65,9 +73,12 @@ DFlashDraftLayout draftLayout(uint32_t hiddenSize, uint32_t vocabularySize, uint
   if (!intermediateSize || intermediateSize % 64)
     throw std::invalid_argument("a DFlash2 draft's intermediate size is a positive multiple of 64");
   if (!(rotaryTheta > 0)) throw std::invalid_argument("a DFlash2 draft's rotary theta is positive");
-  if (!draft_heads_compiled(heads.query, heads.kv)) {
+  if (heads.convTaps != 2u && heads.convTaps != 4u)
+    throw std::invalid_argument("a DFlash2 draft's convolution has 2 or 4 taps");
+  if (!draft_heads_compiled(heads.query, heads.kv, heads.queryRows)) {
     std::vector<std::string> pairs;
-#define SPLASH_DRAFT_HEADS_NAME(q, kv, suffix, kv_suffix) pairs.push_back(std::to_string(q) + " over " + std::to_string(kv));
+#define SPLASH_DRAFT_HEADS_NAME(q, kv, rows, gq, suffix, kv_suffix) \
+  pairs.push_back(std::to_string(q) + " over " + std::to_string(kv));
     SPLASH_DRAFT_HEAD_PAIRS(SPLASH_DRAFT_HEADS_NAME)
 #undef SPLASH_DRAFT_HEADS_NAME
     std::string compiled = pairs.front();
@@ -78,7 +89,7 @@ DFlashDraftLayout draftLayout(uint32_t hiddenSize, uint32_t vocabularySize, uint
   DFlashDraftLayout layout{.layers = layers,
                            .hiddenSize = hiddenSize,
                            .vocabularySize = vocabularySize,
-                           .dynamicSize = draft_dynamic_width(hiddenSize),
+                           .dynamicSize = draft_dynamic_width(hiddenSize, heads.convTaps),
                            .qkvSize = draft_qkv_width(heads.query, heads.kv),
                            .attentionSize = draft_attention_width(heads.query),
                            .intermediateSize = intermediateSize,
@@ -87,6 +98,9 @@ DFlashDraftLayout draftLayout(uint32_t hiddenSize, uint32_t vocabularySize, uint
                            .selectorRank = SPLASH_DRAFT_SELECTOR_RANK,
                            .kvHeads = heads.kv,
                            .causalAttention = heads.causal,
+                           .convTaps = heads.convTaps,
+                           .queryRows = heads.queryRows,
+                           .noRopeLayerMask = heads.noRopeLayerMask,
                            .targetLayerCount = static_cast<uint32_t>(targetLayers.size())};
   std::ranges::copy(targetLayers, layout.targetLayers.begin());
   requireLayout(layout);
@@ -273,7 +287,8 @@ void DFlashDraft::addContextKv(metal::CommandGraph &graph,
           backend_.view(buffers.ropeSin, ropeOffset,
                         uint64_t{span.rows} * (layout.attentionHeadDimension / 2) * sizeof(float)),
           span.ring[layer].keys, span.ring[layer].values, span.rows,
-          span.startPosition, layout.attentionShape());
+          span.startPosition, layout.attentionShape(),
+          layerUsesRope(layout.noRopeLayerMask, layer));
     }
   }
 }
@@ -286,7 +301,7 @@ void DFlashDraft::addLayers(metal::CommandGraph &graph, const DFlashDecodeBuffer
     throw std::invalid_argument("invalid draft decode batch");
   }
   const DFlashDraftLayout &layout = weights_.layout;
-  const uint32_t rows = lanes * ExecutionLimits::draftQueryRows;
+  const uint32_t rows = lanes * layout.queryRows;
   const auto attentionPlan =
       operators_.draftAttention(layout.attentionShape(), lanes);
   const ops::Linear &linear = operators_.draftLinear();
@@ -316,7 +331,7 @@ void DFlashDraft::addLayers(metal::CommandGraph &graph, const DFlashDecodeBuffer
         {buffers.proposalQkv, buffers.attention, weights.queryNorm,
          weights.keyNorm, buffers.ropeCos, buffers.ropeSin, buffers.queryKeys,
          buffers.queryValues},
-        attentionPlan);
+        attentionPlan, layerUsesRope(layout.noRopeLayerMask, layer));
     const ops::DraftDecodeAttentionBuffers attention{buffers.attention, buffers.persistentKeys[layer],
                                                      buffers.persistentValues[layer], buffers.queryKeys,
                                                      buffers.queryValues};
@@ -360,7 +375,8 @@ void DFlashDraft::addLayers(metal::CommandGraph &graph, const DFlashDecodeBuffer
 void DFlashDraft::addHead(metal::CommandGraph &graph, const DFlashDecodeBuffers &buffers,
                           const DFlashDraftStep &step) const {
   const DFlashDraftLayout &layout = weights_.layout;
-  const uint32_t rows = static_cast<uint32_t>(step.cacheLengths.size()) * ExecutionLimits::draftQueryRows;
+  const uint32_t lanes = static_cast<uint32_t>(step.cacheLengths.size());
+  const uint32_t rows = lanes * ExecutionLimits::draftQueryRows;
   const ops::Linear &linear = operators_.draftLinear();
   const ops::LinearScratch &scratch = buffers.linearScratch;
   // The final norm feeds the shared vocabulary head and then the selector;
@@ -372,8 +388,18 @@ void DFlashDraft::addHead(metal::CommandGraph &graph, const DFlashDecodeBuffers 
   const ops::Linear &target = operators_.decodeLinear();
   const ops::Projection &vocabularyProjection = head(step.vocabulary);
   const ops::LinearPlan headPlan = target.plan(vocabularyProjection, rows);
+  metal::MetalBuffer headInput = buffers.hidden[layout.layers & 1];
+  if (layout.queryRows > ExecutionLimits::draftQueryRows && lanes > 1) {
+    for (uint32_t lane = 0; lane < lanes; ++lane) {
+      ops::RowCopy::add(graph, buffers.hidden[layout.layers & 1],
+                        {lane * layout.queryRows, layout.hiddenSize, 0u}, buffers.normalized,
+                        {lane * ExecutionLimits::draftQueryRows, layout.hiddenSize, 0u},
+                        ExecutionLimits::draftQueryRows, layout.hiddenSize);
+    }
+    headInput = buffers.normalized;
+  }
   const ops::PreparedInput finalHidden = ops::Normalization::addRms(
-      graph, buffers.hidden[weights_.layout.layers & 1], weights_.finalNorm,
+      graph, headInput, weights_.finalNorm,
       buffers.finalHidden, layout.hiddenSize, rows, scratch, headPlan.input());
   const ops::PreparedInput afterHead = target.add(
       graph, {.input = buffers.finalHidden, .output = buffers.logits, .scratch = scratch, .prepared = finalHidden},
@@ -391,8 +417,17 @@ void DFlashDraft::addHead(metal::CommandGraph &graph, const DFlashDecodeBuffers 
 
 void DFlashDraft::addMaskRows(metal::CommandGraph &graph, metal::MetalBuffer rows, uint32_t lanes) const {
   if (!weights_.maskEmbedding) return;
-  ops::Embedding::addDraftMaskRows(graph, weights_.maskEmbedding, std::move(rows), weights_.layout.hiddenSize,
-                                   lanes);
+  if (weights_.layout.queryRows == SPLASH_DRAFT_QUERY_ROWS) {
+    ops::Embedding::addDraftMaskRows(graph, weights_.maskEmbedding, std::move(rows), weights_.layout.hiddenSize,
+                                     lanes);
+    return;
+  }
+  const uint32_t width = weights_.layout.hiddenSize;
+  const uint32_t queryRows = weights_.layout.queryRows;
+  for (uint32_t lane = 0; lane < lanes; ++lane)
+    for (uint32_t r = 1; r < queryRows; ++r)
+      ops::RowCopy::add(graph, weights_.maskEmbedding, {0u, width, 0u}, rows, {lane * queryRows + r, width, 0u}, 1u,
+                        width);
 }
 
 void DFlashDraft::addContextCommit(
@@ -440,7 +475,8 @@ void DFlashDraft::addContextCommit(
         graph, buffers.contextKv, weights_.layers[layer].keyNorm, buffers.ropeCos,
         buffers.ropeSin, buffers.persistentKeys[layer],
         buffers.persistentValues[layer], buffers.retainedRows, buffers.laneRows,
-        startPositions, step, layout.attentionShape());
+        startPositions, step, layout.attentionShape(),
+        layerUsesRope(layout.noRopeLayerMask, layer));
   }
 }
 
@@ -454,7 +490,7 @@ DFlashDraftWeights loadDFlashDraftWeights(metal::MetalBackend &backend,
   result.layout = layout;
   result.layers.reserve(layout.layers);
   const uint64_t convolutionBytes = checkedMultiply<WeightStoreError>(
-      checkedMultiply<WeightStoreError>(SPLASH_DRAFT_CONVOLUTION_STAGES * SPLASH_DRAFT_CONVOLUTION_TAPS,
+      checkedMultiply<WeightStoreError>(SPLASH_DRAFT_CONVOLUTION_STAGES * layout.convTaps,
                                         layout.hiddenSize, "draft convolution elements"),
       kBFloat16Bytes, "draft convolution bytes");
   const uint64_t headNormBytes = checkedMultiply<WeightStoreError>(

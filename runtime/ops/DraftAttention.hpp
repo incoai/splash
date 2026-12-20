@@ -22,6 +22,8 @@ struct DraftAttentionShape final {
   uint32_t kvHeads = 0;
   uint32_t headDimension = 0;
   bool causal = false;
+  uint32_t convTaps = 2;
+  uint32_t queryRows = SPLASH_DRAFT_QUERY_ROWS;
 
   bool operator==(const DraftAttentionShape &) const = default;
 };
@@ -101,7 +103,8 @@ public:
                              DraftConvolutionStage stage);
   static void addPrepare(metal::CommandGraph &graph,
                          DraftPrepareBuffers buffers,
-                         const DraftAttentionPlan &plan);
+                         const DraftAttentionPlan &plan,
+                         bool useRope = true);
   // The attention over each lane's history up to its cache length in
   // `lengths`, a DraftAttentionBatchParams of this plan's, which the host
   // (writeLengths) or the GPU (addAhead) writes before the step runs.
@@ -136,7 +139,7 @@ public:
       metal::MetalBuffer keyNorm, metal::MetalBuffer ropeCos,
       metal::MetalBuffer ropeSin, metal::MetalBuffer keys,
       metal::MetalBuffer values, uint32_t tokens, uint32_t startPosition,
-      DraftAttentionShape shape);
+      DraftAttentionShape shape, bool useRope = true);
   // Each lane's retained rows of a decode step (a GPU mask of its rows, which
   // acceptance writes) among its rows of the step (laneRows, SplashLaneRows,
   // which the step's proposer writes): the path's context rows among the
@@ -151,7 +154,7 @@ public:
       std::span<const metal::MetalBuffer> persistentValues,
       metal::MetalBuffer retainedRows, metal::MetalBuffer laneRows,
       std::span<const uint32_t> startPositions, const StepRows &step,
-      DraftAttentionShape shape);
+      DraftAttentionShape shape, bool useRope = true);
 
   // A context window: for each slot of a ring, the bf16 context row of
   // `width` values the slot's keys and values are computed from, in 4-bit

@@ -1975,8 +1975,58 @@ void verifyExternalDFlash(MetalBackend &backend, const std::filesystem::path &na
     }
     require(sampledDrafted > 0, "dflash sampled decode did not draft tokens");
     dec.end(11);
-    std::cout << "external DFlash2 parity + sampled passed (drafted=" << totalDrafted << ", sampledDrafted="
-              << sampledDrafted << ")\n";
+
+    // 2c. Concurrent 2-lane greedy DFlash2 decode (exercises multi-lane head RowCopy path).
+    splash::ModelRequest reqA{}, reqB{};
+    reqA.id = 20;
+    reqA.prompt = prompt;
+    reqA.maxNewTokens = kGen;
+    reqA.flags = splash::RequestIgnoreEndOfSequence;
+    reqB = reqA;
+    reqB.id = 21;
+    require(dec.begin(reqA).granted() && dec.begin(reqB).granted(), "dflash 2-lane begin failed");
+    std::array<splash::ModelBatchItem, 2> items2{};
+    items2[0].requestId = 20;
+    items2[0].pageTable = pages0;
+    items2[0].inputTokens = prompt;
+    items2[0].tokenCount = static_cast<uint32_t>(prompt.size());
+    items2[1].requestId = 21;
+    items2[1].pageTable = pages1;
+    items2[1].inputTokens = prompt;
+    items2[1].tokenCount = static_cast<uint32_t>(prompt.size());
+    plan.kind = splash::WorkKind::Prefill;
+    static_cast<void>(dec.submit(plan, items2, {})->wait());
+    for (auto &it : items2) {
+      it.logicalPosition = static_cast<uint32_t>(prompt.size());
+      it.inputTokens = {};
+      it.tokenCount = 1;
+    }
+    plan.kind = splash::WorkKind::Decode;
+    std::array<std::vector<uint32_t>, 2> toks2{};
+    uint32_t drafted2 = 0;
+    while (toks2[0].size() < kGen || toks2[1].size() < kGen) {
+      std::vector<splash::ModelBatchItem> active;
+      std::vector<size_t> activeIdx;
+      for (size_t i = 0; i < 2; ++i)
+        if (toks2[i].size() < kGen) {
+          active.push_back(items2[i]);
+          activeIdx.push_back(i);
+        }
+      const auto res = dec.submit(plan, active, {})->wait();
+      for (size_t k = 0; k < active.size(); ++k) {
+        const size_t i = activeIdx[k];
+        require(res[k].failure.empty() && !res[k].outputTokens.empty(), "dflash 2-lane decode failed");
+        drafted2 += res[k].draftedTokens;
+        toks2[i].insert(toks2[i].end(), res[k].outputTokens.begin(), res[k].outputTokens.end());
+        items2[i].logicalPosition += static_cast<uint32_t>(res[k].outputTokens.size());
+      }
+    }
+    require(drafted2 > 0, "dflash 2-lane decode did not draft tokens");
+    require(toks2[0] == refTokens && toks2[1] == refTokens, "dflash 2-lane greedy output diverged from reference");
+    dec.end(20);
+    dec.end(21);
+    std::cout << "external DFlash2 parity + sampled + 2-lane passed (drafted=" << totalDrafted << ", sampledDrafted="
+              << sampledDrafted << ", twoLaneDrafted=" << drafted2 << ")\n";
   }
 }
 

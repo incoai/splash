@@ -133,12 +133,13 @@ Pixtral vision projectors (`BF16` preferred over `F16`).
 
 By default NemoChonk uses its built-in MTP predictor (`mtp_layers.0` or
 companion `mtp-*.gguf`). To draft with an external DFlash2 checkpoint instead
-(e.g. a Hub repo or local directory trained against Nano's `[5, 21, 39, 57, 72]`
-hidden taps), pass `--draft-model`:
+(either `block_readout` 40-block `24Q/8KV` 16-row 4-tap drafts such as
+[TensorFold/NemoChonk-Nano-95B-A7B-DFlash2](https://huggingface.co/TensorFold/NemoChonk-Nano-95B-A7B-DFlash2)
+or `[5, 21, 39, 57, 72]` 8-row 2-tap drafts), pass `--draft-model`:
 
 ```sh
 ./splash serve --model mistralai/NemoChonk-Nano-95B-A7B-Preview \
-  --draft-model DominicVonk/NemoChonk-Nano-95B-A7B-DFlash2
+  --draft-model TensorFold/NemoChonk-Nano-95B-A7B-DFlash2
 ```
 
 The Metal engine keeps the weights and KV in unified memory. At full

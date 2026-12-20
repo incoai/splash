@@ -91,6 +91,10 @@ struct DFlashDraftLayout final {
   // (is_causal), as Qwen4-35B-A3B's drafts were trained, or all of them, as
   // the other families' drafts were.
   bool causalAttention = false;
+  uint32_t convTaps = SPLASH_DRAFT_CONVOLUTION_TAPS;
+  uint32_t queryRows = SPLASH_DRAFT_QUERY_ROWS;
+  // Bitmask of draft layers that omit rotary position embeddings on Q and K.
+  uint32_t noRopeLayerMask = 0;
   // The target layer ids whose rows the draft reads, ascending, as its
   // target's family names them (QwenTargetDimensions::draftReadsLayerInputs,
   // draftReadsNextMix):
@@ -110,7 +114,7 @@ struct DFlashDraftLayout final {
   [[nodiscard]] constexpr ops::DraftAttentionShape attentionShape() const noexcept {
     return {hiddenSize, dynamicSize, qkvSize, attentionSize,
             attentionSize / attentionHeadDimension, kvHeads,
-            attentionHeadDimension, causalAttention};
+            attentionHeadDimension, causalAttention, convTaps, queryRows};
   }
   // The key and value columns of the fused QKV projection, all the context
   // writers read.
@@ -128,6 +132,9 @@ struct DraftAttentionHeads final {
   uint32_t query = SPLASH_DRAFT_QUERY_HEADS;
   uint32_t kv = SPLASH_DRAFT_KV_HEADS;
   bool causal = false;
+  uint32_t convTaps = SPLASH_DRAFT_CONVOLUTION_TAPS;
+  uint32_t queryRows = SPLASH_DRAFT_QUERY_ROWS;
+  uint32_t noRopeLayerMask = 0;
 };
 
 // The layout of a DFlash2 draft of a target of `hiddenSize` and

@@ -10,15 +10,18 @@
 
 // The draft attentions the kernels are compiled for, the only ones
 // ops::DraftAttention accepts, each of 128-dimension heads, as
-// X(query heads, KV heads, suffix, KV suffix): the suffix ends the names of a
-// pair's kernels and the KV suffix those of its context writers, which read
-// the KV heads alone. 32 query heads over 8 KV heads (a q|k|v row of 6144
-// values, an attention row of 4096) and 16 over 2 (2560 and 2048). The
-// attention core runs four query heads of one KV head over the eight query
-// rows together, as 32 attention rows, a query group: a KV head of 32/8 is
-// one group, one of 16/2 two. The first pair is SPLASH_DRAFT_QUERY_HEADS over
-// SPLASH_DRAFT_KV_HEADS, a draft's unless its config states others.
-#define SPLASH_DRAFT_HEAD_PAIRS(X) X(32u, 8u, , ) X(16u, 2u, _q16kv2, _kv2)
+// X(query heads, KV heads, query rows, query heads per group, suffix, KV suffix):
+// the suffix ends the names of a variant's kernels and the KV suffix those of
+// its context writers, which read the KV heads alone.
+//   - 32Q / 8KV, 8 query rows, 4Q/group (M=32, 8 groups)
+//   - 16Q / 2KV, 8 query rows, 4Q/group (M=32, 4 groups)
+//   - 24Q / 8KV, 16 query rows, 3Q/group (M=48, 8 groups; TensorFold NemoChonk)
+#define SPLASH_DRAFT_HEAD_PAIRS(X)                                             \
+  X(32u, 8u, 8u, 4u, , )                                                       \
+  X(16u, 2u, 8u, 4u, _q16kv2, _kv2)                                            \
+  X(24u, 8u, 16u, 3u, _q24kv8_r16, )
+// Distinct KV head counts for context KV writers (avoids duplicate kv=8 symbols).
+#define SPLASH_DRAFT_KV_HEAD_COUNTS(X) X(8u, ) X(2u, _kv2)
 #define SPLASH_DRAFT_QUERY_HEADS 32u
 #define SPLASH_DRAFT_KV_HEADS 8u
 #define SPLASH_DRAFT_HEAD_DIMENSION 128u
@@ -26,34 +29,43 @@
 #define SPLASH_DRAFT_ATTENTION_ROWS                                            \
   (SPLASH_DRAFT_GROUP_QUERY_HEADS * SPLASH_DRAFT_QUERY_ROWS)
 // A draft of `query_heads` over `kv_heads`: its attention row's values, its
-// q|k|v row's, and the attention core's query groups.
+// q|k|v row's, its group query heads, and the attention core's query groups.
 inline constexpr uint32_t draft_attention_width(uint32_t query_heads) {
   return query_heads * SPLASH_DRAFT_HEAD_DIMENSION;
 }
 inline constexpr uint32_t draft_qkv_width(uint32_t query_heads, uint32_t kv_heads) {
   return (query_heads + 2u * kv_heads) * SPLASH_DRAFT_HEAD_DIMENSION;
 }
-inline constexpr uint32_t draft_query_groups(uint32_t query_heads) {
-  return query_heads / SPLASH_DRAFT_GROUP_QUERY_HEADS;
+inline constexpr uint32_t draft_group_query_heads(uint32_t query_heads, uint32_t kv_heads) {
+  return (query_heads == 24u && kv_heads == 8u) ? 3u : SPLASH_DRAFT_GROUP_QUERY_HEADS;
 }
-// Whether the kernels are compiled for the pair (SPLASH_DRAFT_HEAD_PAIRS).
-inline constexpr bool draft_heads_compiled(uint32_t query_heads, uint32_t kv_heads) {
-#define SPLASH_DRAFT_HEADS_MATCH(q, kv, suffix, kv_suffix) (query_heads == q && kv_heads == kv) ||
+inline constexpr uint32_t draft_query_groups(uint32_t query_heads, uint32_t kv_heads = 0u) {
+  const uint32_t per_group =
+      kv_heads ? draft_group_query_heads(query_heads, kv_heads) : SPLASH_DRAFT_GROUP_QUERY_HEADS;
+  return query_heads / per_group;
+}
+// Whether the kernels are compiled for the (query_heads, kv_heads, query_rows) tuple.
+inline constexpr bool draft_heads_compiled(uint32_t query_heads, uint32_t kv_heads,
+                                           uint32_t query_rows = SPLASH_DRAFT_QUERY_ROWS) {
+#define SPLASH_DRAFT_HEADS_MATCH(q, kv, rows, gq, suffix, kv_suffix)           \
+  (query_heads == q && kv_heads == kv && query_rows == rows) ||
   return SPLASH_DRAFT_HEAD_PAIRS(SPLASH_DRAFT_HEADS_MATCH) false;
 #undef SPLASH_DRAFT_HEADS_MATCH
 }
 
 // The dynamic convolutions of a draft layer (draft_conv), each run in two
 // stages, before its attention or MLP and after it with the residual: a
-// stage weighs a channel's row and the row before it, its two taps, each by
-// a base weight plus the dynamic weight of the channel's group of 16
+// stage weighs a channel's current and preceding rows (`taps` = 2 or 4), each
+// by a base weight plus the dynamic weight of the channel's group of 16
 // channels. The draft projects every row's dynamic weights, for each stage,
 // tap and group of a `hidden`-wide layer.
 #define SPLASH_DRAFT_CONVOLUTION_STAGES 2u
 #define SPLASH_DRAFT_CONVOLUTION_TAPS 2u
+#define SPLASH_DRAFT_CONVOLUTION_MAX_TAPS 4u
 #define SPLASH_DRAFT_CONVOLUTION_GROUP 16u
-inline constexpr uint32_t draft_dynamic_width(uint32_t hidden) {
-  return SPLASH_DRAFT_CONVOLUTION_STAGES * SPLASH_DRAFT_CONVOLUTION_TAPS *
+inline constexpr uint32_t draft_dynamic_width(uint32_t hidden,
+                                              uint32_t taps = SPLASH_DRAFT_CONVOLUTION_TAPS) {
+  return SPLASH_DRAFT_CONVOLUTION_STAGES * taps *
          (hidden / SPLASH_DRAFT_CONVOLUTION_GROUP);
 }
 
@@ -61,14 +73,17 @@ inline constexpr uint32_t draft_dynamic_width(uint32_t hidden) {
 // per-lane arrays hold those lanes, and entries past them are zero and unread.
 
 // A convolution stage (finish: the second, with the residual) of a draft
-// `hidden` wide, a whole number of convolution groups.
+// `hidden` wide, a whole number of convolution groups, with `taps` (2 or 4)
+// causal taps across `query_rows` (8 or 16) rows per lane.
 struct DraftConvBatchParams {
   uint32_t finish;
   uint32_t hidden;
+  uint32_t taps;
+  uint32_t query_rows;
 };
 
-static_assert(sizeof(DraftConvBatchParams) == 8,
-              "Draft convolution parameters are 8 bytes on both sides");
+static_assert(sizeof(DraftConvBatchParams) == 16,
+              "Draft convolution parameters are 16 bytes on both sides");
 
 // The attention core deals the live ring tiles of one (lane, query group)
 // round-robin to `splits` groups, the last of which also attends the eight

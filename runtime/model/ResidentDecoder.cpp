@@ -95,6 +95,8 @@ struct ResidentDecoder::Sequence final {
   std::optional<ThinkingBudget> budget;
   uint32_t prefill = 0, limit = 0, generated = 0;
   double mtpAcceptEma = 0.70;
+  double dflashAccNum = 3.5;
+  double dflashAccDen = 5.0;
   uint32_t draftCooldown = 0;
   uint32_t mtpCooldown = 0;
   uint32_t fullDraftRemaining = 0;
@@ -150,13 +152,13 @@ struct ResidentDecoder::Sequence final {
         --draftCooldown;
         if (draftCooldown > 0) return 0;
         // Probe after cooldown so drafting recovers when output becomes predictable.
-        mtpAcceptEma = std::max(mtpAcceptEma, 0.42);
+        dflashAccNum = std::max(dflashAccNum, 0.48 * dflashAccDen);
         return std::min<uint32_t>(2u, maxCap);
       }
-      const double p = std::clamp(mtpAcceptEma, 0.05, 0.95);
+      const double p = std::clamp(dflashAccNum / std::max(dflashAccDen, 1e-6), 0.05, 0.95);
       const double singleMs = activeLanes == 1 ? (longContext() ? 18.0 : 14.0) : (activeLanes == 2 ? 21.5 : 29.5);
-      const double baseMs = singleMs + 2.5;
-      const double rowMs = activeLanes == 1 ? 2.6 : (activeLanes == 2 ? 3.5 : 4.5);
+      const double baseMs = singleMs + (streamedExperts ? 4.3 : 3.8);
+      const double rowMs = activeLanes == 1 ? (streamedExperts ? 3.8 : 2.4) : (activeLanes == 2 ? 4.0 : 4.8);
       uint32_t bestK = longContext() ? 1u : 0u;
       double bestRate = longContext() ? 0.0 : (1.0 / singleMs);
       double expected = 1.0, pPow = 1.0;
@@ -202,10 +204,18 @@ struct ResidentDecoder::Sequence final {
   void noteMtpAcceptance(uint32_t drafted, uint32_t accepted, bool externalDraft = false) {
     if (!drafted) return;
     const uint32_t denom = std::min(drafted, accepted + 1);
+    if (externalDraft) {
+      // Ratio of decayed accepted successes to Bernoulli verification trials is
+      // an unbiased geometric acceptance estimator (avoiding Jensen's downward
+      // bias in E[accepted / min(drafted, accepted + 1)]).
+      constexpr double decay = 0.85;
+      dflashAccNum = decay * dflashAccNum + double(accepted);
+      dflashAccDen = decay * dflashAccDen + double(denom);
+      return;
+    }
     const double observed = double(accepted) / double(denom);
-    const double alpha = externalDraft ? 0.18 : 0.15;
-    mtpAcceptEma = (1.0 - alpha) * mtpAcceptEma + alpha * observed;
-    if (!externalDraft && !longContext() && mtpAcceptEma < 0.10) {
+    mtpAcceptEma = 0.85 * mtpAcceptEma + 0.15 * observed;
+    if (!longContext() && mtpAcceptEma < 0.10) {
       mtpCooldown = 4;
       mtpAcceptEma = 0.22;
     }
@@ -630,6 +640,8 @@ StateAdmission ResidentDecoder::resume(const ModelRequest &request) {
   sequence.limit = request.maxNewTokens;
   sequence.pendingToken.reset();
   sequence.draftCooldown = 0;
+  sequence.dflashAccNum = 3.5;
+  sequence.dflashAccDen = 5.0;
   sequence.lookup = LookupIndex();
   sequence.lookup.append(request.prompt);
   // Always keep predictor KV and prevReadout current when a predictor is
