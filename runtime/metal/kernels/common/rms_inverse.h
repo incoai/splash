@@ -20,27 +20,25 @@ SPLASH_RMS_EPSILONS(SPLASH_RMS_EPSILON_TYPE)
 #undef SPLASH_RMS_EPSILON_TYPE
 
 // The inverse RMS of `width` values from each thread's sum of squares,
-// reduced per simdgroup and then over the first Simdgroups simdgroups, in
-// order, by thread 0, and returned to every thread: of a norm of Epsilon.
-// `reductions` holds a partial per simdgroup. This and row_squares keep the
-// source order of their float additions (reassociate(off), scoped to their
-// bodies), whichever file includes them.
+// reduced per simdgroup and then over the first Simdgroups simdgroups in order
+// by every thread (identical bits under reassociate(off), avoiding a second
+// threadgroup barrier): of a norm of Epsilon. `reductions` holds a partial per
+// simdgroup. This and row_squares keep the source order of their float
+// additions (reassociate(off), scoped to their bodies), whichever file includes
+// them.
 template <ushort Simdgroups = 8, class Epsilon = RmsEpsilon>
 inline float rms_inverse_of_sums(float sum, uint width, threadgroup float *reductions,
-                                 uint thread_index, uint lane, uint simd_group) {
+                                 uint /*thread_index*/, uint lane, uint simd_group) {
 #pragma clang fp reassociate(off)
   sum = simd_sum(sum);
   if (lane == 0)
     reductions[simd_group] = sum;
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  if (thread_index == 0) {
-    float total = 0.0f;
-    for (uint i = 0; i < Simdgroups; ++i)
-      total += reductions[i];
-    reductions[0] = rsqrt(total / width + Epsilon::value);
-  }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  return reductions[0];
+  float total = 0.0f;
+  #pragma unroll
+  for (uint i = 0; i < Simdgroups; ++i)
+    total += reductions[i];
+  return rsqrt(total / width + Epsilon::value);
 }
 
 // A thread's squares of columns thread_index + 256 i of a row in device or
