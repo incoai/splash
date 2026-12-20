@@ -177,10 +177,9 @@ public:
   // dropKept): what a search of history (superseded) reads there (Search);
   // the state at it, its class, copies or write (State); a copy or a part
   // of it landing or going, which the tails of the states below it read too
-  // (Copy); a unit taken or given up, which only those tails read (Unit). Past kHistoryChanges unread, the cache drops every
-  // answer.
+  // (Copy). Past kHistoryChanges unread, the cache drops every answer.
   static constexpr size_t kHistoryChanges = 65536;
-  enum class Change : uint8_t { Search, State, Copy, Unit };
+  enum class Change : uint8_t { Search, State, Copy };
   struct HistoryChange final {
     uint64_t block;
     Change change;
@@ -246,7 +245,18 @@ public:
   // StateCache counts each of its entries in and out, and each entry while
   // an unfinished request uses it: a state restores through the KV of its
   // own block and every block above.
-  void countState(uint64_t blockId, bool added, bool inUse) noexcept;
+  void countState(uint64_t blockId, bool added, bool inUse);
+  // The nearest strict ancestor with a state, or zero. Removals only
+  // invalidate a link to the removed point. Insertions can shorten any
+  // path, so a new publication starts a fresh generation.
+  [[nodiscard]] uint64_t previousState(uint64_t id, uint32_t limit) const;
+  // The inverse of a state's tail. Membership follows the state, not its
+  // copies: a point in both tiers contributes one id and two distinct pins.
+  [[nodiscard]] std::span<const uint64_t> tailOwners(uint64_t id) const { return block(id).owners; }
+  [[nodiscard]] bool hasTailUnit(uint64_t id, bool behind) const {
+    const Block &entry = block(id);
+    return behind ? entry.behindUnits != 0 : entry.tailUnits != 0;
+  }
   // With a window a state holds its tail, the windowPages blocks that end at
   // its block, which a row past the state's boundary reads whole: StateCache
   // counts each RAM copy in and out (windowPins), whose tail holds the
@@ -316,15 +326,14 @@ public:
     std::vector<uint64_t> landing;
   };
   [[nodiscard]] Freed freedBy(uint64_t stateBlock, Gone &gone, PinRelease release) const;
-  // The counts freedBy() would collect, in the same walk and with the same
-  // `gone` updates, for callers that read only sizes (Cache::releaseMode,
-  // Cache::unitMost): no vectors are built.
+  // One release in isolation. No earlier pins to consult or later ones
+  // to record: the walk needs neither a map nor the lists of units.
   struct FreedCounts final {
     uint32_t now = 0;
     uint32_t written = 0;
     uint32_t landing = 0;
   };
-  [[nodiscard]] FreedCounts freedCounts(uint64_t stateBlock, Gone &gone, PinRelease release) const;
+  [[nodiscard]] FreedCounts freedCounts(uint64_t stateBlock, PinRelease release) const;
   // Units given up at a last pin's leaving whose pages no lane held, so that
   // they went free (freedBy's take).
   [[nodiscard]] uint64_t unitsFreed() const noexcept { return unitsFreed_; }
@@ -645,6 +654,7 @@ private:
     uint32_t children = 0;
     uint32_t residentChildren = 0;
     uint32_t statesHere = 0;
+    mutable uint64_t previous = 0, searched = 0;
     uint32_t statesBelow = 0;
     uint32_t statesInUseBelow = 0;
     uint32_t activeUsers = 0;
@@ -674,6 +684,11 @@ private:
     uint32_t copyPins = 0;
     // The publications that hold the tail of a state at the block.
     uint32_t tailHolds = 0;
+    std::vector<uint64_t> owners;
+    // At a state: units of its tail and those on active base pages. At a
+    // unit: its contributions to the two counts of every owner.
+    uint32_t tailUnits = 0, behindUnits = 0;
+    bool countedUnit = false, countedBehind = false;
     // While a resident leaf, in the order of its kind (leaves_).
     RecencyOrder::Node ramNode;
     RecencyOrder::Node diskNode;
@@ -746,7 +761,7 @@ private:
   // (now), 1 (written) or 2 (landing), and updating `gone` exactly as
   // freedBy does. One walk serves both the collecting and counting forms,
   // so their `gone` accounting cannot drift apart.
-  template <typename Visit> void freedWalk(uint64_t stateBlock, Gone &gone, PinRelease release, Visit &&visit) const;
+  template <typename Visit> void freedWalk(uint64_t stateBlock, Gone *gone, PinRelease release, Visit &&visit) const;
 
   // The orders a block waits in, as its fields stand: of the resident
   // leaves, that of its kind (leafOrder).
@@ -862,6 +877,7 @@ private:
   CacheRecency &recency_;
   const bool spill_;
   const bool persistent_;
+  uint64_t publications_ = 1;
   const uint32_t windowPages_;
   const uint32_t unitPages_;
   std::unordered_map<uint64_t, Block> blocks_;

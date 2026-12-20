@@ -29,8 +29,8 @@ constant constexpr ushort kMatrixRuns = GGUF_COLUMN_COLUMNS / MatmulLaneQuads::S
 // ops::selectMoe plans its passes by them (ops::MatmulLanes).
 
 // A simdgroup's sums over the groups g_begin, g_begin + stride, ... below g_end of K of the 32 columns from `column0`
-// for Fragments (one or two) fragments of 16 rows of `x` (rows [0, 16 Fragments) of a matrix of K inputs a row, which MPP reads from
-// device memory), fragment by fragment: fold(f, elements) for each, where elements(write) hands write(row, column,
+// for one to three 16-row fragments of `x` (K inputs per row, read from device memory by MPP), fragment by fragment:
+// fold(f, elements) for each, where elements(write) hands write(row, column,
 // sum) the lane's sums of fragment f (row within the fragment), so the caller can meet its simdgroups' barriers around
 // them. Every row's sums are its own. Per group a lane loads and decodes the chunk of each of its four columns its
 // elements hold (dequant_chunk). Measured against this on a 12-core M6 (Inkling-2-Mini's k, o and k|v at 3 to 16
@@ -42,26 +42,29 @@ template <class F, ushort Fragments, class Fold>
 inline void matrix_sums(device const bfloat *x, uint input_size, device uchar *w0, device uchar *w1, device uchar *meta,
                         uint column0, uint g_begin, uint g_end, uint stride, threadgroup half2 *tl, ushort lane,
                         Fold fold) {
-  constexpr auto descriptor = matmul2d_descriptor(GGUF_FRAGMENT_ROWS, GGUF_COLUMN_COLUMNS, kMatrixStep, false, true,
+  // For 33-48 rows, one 48 x 32 x 32 operation consumes the entire group. Its operand packs both
+  // 16-input steps in order and its accumulator holds three consecutive 16-row fragments per lane.
+  static_assert(Fragments >= 1 && Fragments <= 3);
+  constexpr ushort batch = Fragments == 3 ? 3 : 1;
+  constexpr ushort height = batch * GGUF_FRAGMENT_ROWS, depth = batch == 3 ? 32 : kMatrixStep;
+  constexpr auto descriptor = matmul2d_descriptor(height, GGUF_COLUMN_COLUMNS, depth, false, true,
                                                   false, matmul2d_descriptor::mode::multiply_accumulate);
   matmul2d<descriptor, execution_simdgroup> op;
-  // A step's 16 inputs of a fragment's 16 rows, a tensor of static extents at its offset (no bounds to check).
+  // A step of one batch of fragments, a tensor of static extents at its offset (no bounds to check).
   device bfloat *rows = const_cast<device bfloat *>(x);
   const array<int, 2> strides{1, int(input_size)};
   const auto step = [&](uint input, ushort fi) __attribute__((always_inline)) {
-    return tensor(rows + input + ulong(fi) * GGUF_FRAGMENT_ROWS * input_size,
-                  extents<int, kMatrixStep, GGUF_FRAGMENT_ROWS>(), strides);
+    return tensor(rows + input + ulong(fi) * GGUF_FRAGMENT_ROWS * input_size, extents<int, depth, height>(), strides);
   };
   auto first = op.template get_right_input_cooperative_tensor<bfloat, half, float>();
   auto second = op.template get_right_input_cooperative_tensor<bfloat, half, float>();
   auto slice = step(0, 0);
-  // A cooperative tensor is no array element: the fragments' sums are two tensors, the second unused at one fragment.
-  static_assert(Fragments == 1 || Fragments == 2, "a simdgroup holds one or two fragments' sums");
+  // Cooperative tensors cannot be array elements. Only the two-fragment tile needs both accumulators.
   auto s0 = op.template get_destination_cooperative_tensor<decltype(slice), decltype(first), float>();
   auto s1 = op.template get_destination_cooperative_tensor<decltype(slice), decltype(first), float>();
   const auto each = [&](auto fn) __attribute__((always_inline)) {
     fn(ushort(0), s0);
-    if constexpr (Fragments > 1) fn(ushort(1), s1);
+    if constexpr (Fragments == 2) fn(ushort(1), s1);
   };
   each([&](ushort, thread auto &sums) __attribute__((always_inline)) {
 #pragma unroll
@@ -90,24 +93,30 @@ inline void matrix_sums(device const bfloat *x, uint input_size, device uchar *w
 #pragma unroll
       for (ushort i = 0; i < 4; ++i) {
         first[4 * j + i] = lo[i];
-        second[4 * j + i] = hi[i];
+        if constexpr (depth == 32) first[16 + 4 * j + i] = hi[i];
+        else second[4 * j + i] = hi[i];
       }
     }
     each([&](ushort fi, thread auto &sums) __attribute__((always_inline)) {
       auto a = step(g * 32, fi);
       op.run(a, first, sums);
-      auto b = step(g * 32 + kMatrixStep, fi);
-      op.run(b, second, sums);
+      if constexpr (depth == kMatrixStep) {
+        auto b = step(g * 32 + kMatrixStep, fi);
+        op.run(b, second, sums);
+      }
     });
   }
   each([&](ushort fi, thread auto &sums) __attribute__((always_inline)) {
-    fold(fi, [&](auto write) __attribute__((always_inline)) {
 #pragma unroll
-      for (ushort e = 0; e < 16; ++e) {
-        const uint2 offset = MatmulLaneQuads::offset(e, kMatrixRuns);
-        write(uint(coord.y + offset.y), uint(coord.x + offset.x), float(sums[e]));
-      }
-    });
+    for (ushort f = 0; f < batch; ++f) {
+      fold(fi + f, [&](auto write) __attribute__((always_inline)) {
+#pragma unroll
+        for (ushort e = 0; e < 16; ++e) {
+          const uint2 offset = MatmulLaneQuads::offset(e, kMatrixRuns);
+          write(uint(coord.y + offset.y), uint(coord.x + offset.x), float(sums[f * 16 + e]));
+        }
+      });
+    }
   });
 }
 
@@ -161,10 +170,7 @@ inline void trellis_strip_sums(device const bfloat *x, device const bfloat *low,
 #define TRELLIS_ACC op.template get_destination_cooperative_tensor<decltype(slice), Right, float>()
   Acc s0 = TRELLIS_ACC, s1 = TRELLIS_ACC, s2 = TRELLIS_ACC, s3 = TRELLIS_ACC;
 #undef TRELLIS_ACC
-#define TRELLIS_LAST_ACC last_op.template get_destination_cooperative_tensor<decltype(last_rows(rows, 0)), Right, float>()
-  conditional_t<Last != 0, decltype(TRELLIS_LAST_ACC), bool> last;
-  if constexpr (Last) last = TRELLIS_LAST_ACC;
-#undef TRELLIS_LAST_ACC
+  auto last = last_op.template get_destination_cooperative_tensor<decltype(last_rows(rows, 0)), Right, float>();
   const auto each = [&](auto fn) __attribute__((always_inline)) {
     if constexpr (Fragments > 0) fn(ushort(0), s0);
     if constexpr (Fragments > 1) fn(ushort(1), s1);
