@@ -285,7 +285,9 @@ LinearConfig bf16Projection(const KernelCalibration &calibration, StepKind step,
   const ProjectionCalibration &p = calibration.projection;
   const uint32_t cores = calibration.cores;
   const bool matrix = runsMatrix(calibration, k, unit);
-  if ((matrix ? prefillTakes(calibration, w.rows, w.matrix, unit) : w.rows > decodeTileRows(p, step)) ||
+  const bool keepMatrix = step == StepKind::Decode && unit.keepDecodeMatrix;
+  if ((matrix ? !keepMatrix && prefillTakes(calibration, w.rows, w.matrix, unit)
+              : w.rows > decodeTileRows(p, step)) ||
       (p.fineStagedRows && unit.fused && w.epilogue == LinearEpilogue::None && w.rows > kMostFineGroupRows))
     return {.tile = LinearTile::GgufPrefill};
   const bool gateUp = w.epilogue == LinearEpilogue::GateUp;
@@ -382,6 +384,7 @@ UnitFormats unitFormats(std::span<const Projection *const> projections) noexcept
   }
   unit.fused = count == 1 && quantized > 1 && projections.front()->destination == FloatOutput::BFloat16 &&
                !projections.front()->planOutputs();
+  unit.keepDecodeMatrix = unit.fused && projections.front()->keepDecodeMatrix;
   unit.decodeInt8Takes = quantized && decodeInt8;
   unit.prefillInt8Takes = quantized && prefillInt8;
   unit.formatClass = classes.formatClass();

@@ -380,6 +380,9 @@ public:
   // the bf16 plan.
   FloatOutput destination = FloatOutput::BFloat16;
   InputRotation rotation;
+  // Keep a decode projection on the matrix tile across row groups where
+  // switching its reduction order changes the keys and values it stores.
+  bool keepDecodeMatrix = false;
   // The projection's LoRA update, which Linear adds wherever it runs the
   // projection; a loader attaches it (one ProjectionLora::Segment per
   // segment).

@@ -224,9 +224,8 @@ FAMILIES = (
     # Unsloth's, though named Q4_K_M), and other publishers' are BF16, F16 or
     # Q8_0. Some publishers ship only a muse-glimmer projector, of one summed
     # patch embedding, the converter's form for 1.0's and 1.5's towers alike
-    # (see the comment on gguf.MUSE_GLIMMER_PROJECTOR), and its checkpoints'
-    # towers load from no checkpoint: such a source serves text, as
-    # Inkling 2's. Its DFlash2 draft is its publisher's own.
+    # (see gguf.MUSE_GLIMMER_PROJECTOR). Checkpoints can carry a BF16 or
+    # Meta INT4 tower. Unsupported towers fall back to text as Inkling 2's do.
     ModelFamily(
         "Muse-Glimmer-1.5-30B",
         "meta-models/Muse-Glimmer-1.5-30B-assistant",

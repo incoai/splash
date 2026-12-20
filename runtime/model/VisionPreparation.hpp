@@ -74,6 +74,9 @@ inline constexpr std::string_view kCheckpointPrefixes[] = {
 struct Input {
   std::string name;
   SourceTensor tensor;
+  // Packed checkpoint projections store their per-32 F16 scale and
+  // (four bits only) minimum separately from the codes.
+  SourceTensor scale{}, minimum{};
 };
 
 // A section of rows x columns values, stored as storedRows x storedColumns
@@ -97,6 +100,10 @@ struct Section {
   bool projection = false;
   bool quantizedPlanes = false;
   uint32_t planeFormat = GGUF_FMT_Q80;
+  // Checkpoint layouts only. Interleave the two halves of each Q/K
+  // head, and transpose [frame, channel, pixel] patch columns.
+  uint32_t splitHead = 0;
+  bool frameChannelPatch = false;
 };
 
 // The header (magic, block count, file kind 0) in a 16 KiB block, then

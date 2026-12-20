@@ -22,8 +22,8 @@ token in front, a LayerNorm, 23 pre-norm blocks with LayerScale and 2D rotary
 attention over interleaved pairs, and the 2x2 merge into its two-layer
 projector (encode_inkling).
 
-Muse Glimmer 1.5's tower (a clip muse-glimmer-1.5 projector, its q, k,
-attention output and MLP up Q4_1, its v and MLP down Q8_0) encodes uint8 RGB
+Muse Glimmer 1.5's tower (a clip muse-glimmer-1.5 projector, or a floating
+point or Meta INT4 checkpoint) encodes uint8 RGB
 pixels of 14-pixel patches, the frame in both of a patch's temporal slots:
 patch embedding plus the bilinear (half-pixel, zero past the edges) resample
 of its learned 32x32 position table, a LayerNorm, 50 pre-norm blocks with
@@ -42,9 +42,10 @@ consumed by ``dev/tests/engine/vision_encoder_test.mm``. The fixtures in
 Qwen tower, 120x160 for Inkling's and 476x28 for Muse Glimmer's (34x2
 patches: a whole window and a cut one, past the table's side in its
 height), but the 35B's, which is ``--height 192 --width 192``. A Muse
-Glimmer video group's (``--video``) is the family's directory named with
+Glimmer video group's (``--video --height 504 --width 112``) is the family's directory named with
 ``-video`` (muse-glimmer-1.5-30b-video), the one other fixture of a family
-test-real runs. For a Muse Glimmer fixture it also prints the errors of
+test-real runs. The BF16 tower has its own pair with a ``-bf16`` suffix
+before ``-video``. For a Muse Glimmer fixture it also prints the errors of
 the tower's own bf16 run against the fp32 one (encode_muse_glimmer's
 bf16_run), which this tower's rows amplify; the fixture's bars are the
 engine's own errors on it (engine_errors.txt, as vision_encoder_test
@@ -240,9 +241,9 @@ def read_gguf_tensors(path: Path, names, projector: str = "qwen3vl_merger") -> d
     return found
 
 
-def read_tensors(directory: Path, names) -> dict:
+def read_tensors(directory: Path, names, *, codes=False) -> dict:
     """The fp32 values of the named tensors among directory's safetensors
-    shards, BF16, F16 or F32."""
+    shards, BF16, F16 or F32. With codes, retain packed Muse bytes too."""
     found = {}
     for shard in sorted(directory.glob("*.safetensors")):
         with shard.open("rb") as file:
@@ -255,7 +256,9 @@ def read_tensors(directory: Path, names) -> dict:
             record = header[name]
             begin, end = record["data_offsets"]
             raw = np.asarray(data[begin:end])
-            if record["dtype"] == "BF16":
+            if codes and record["dtype"] in ("I8", "U8"):
+                values = raw.view(np.int8 if record["dtype"] == "I8" else np.uint8)
+            elif record["dtype"] == "BF16":
                 values = bf16_to_f32(raw.view(np.uint16))
             elif record["dtype"] == "F16":
                 values = raw.view(np.float16).astype(np.float32)
@@ -272,11 +275,35 @@ def read_tensors(directory: Path, names) -> dict:
     return found
 
 
+def fixture_family(root: Path) -> str:
+    """Select the pinned reference by the vision weights, independently
+    of the text model's quantization. An installation may serve text alone.
+    """
+    model = json.loads((root / "model.json").read_text())
+    if model["vision_format"] == "none":
+        return ""
+    family = model["family"].lower()
+    if family != "muse-glimmer-1.5-30b":
+        return family
+    vision = root / "vision"
+    if model["vision_format"] == "safetensors":
+        packed = any(
+            name.removeprefix("model.")
+            == "vision_tower.layers.0.attn.q_proj.weight_packed"
+            for name in safetensors_names(vision)
+        )
+    else:
+        types = gguf.Metadata(vision / "mmproj.gguf", tensors=True).tensors
+        _, _, block = GGUF_TYPES[types["v.blk.0.attn_q.weight"]]
+        packed = bool(block)
+    return family if packed else family + "-bf16"
+
+
 def load_model(root: Path) -> tuple[VisionLayout, dict]:
     """The installed model's vision layout and its fp32 weights by reference
     name, from ``vision/mmproj.gguf`` when the installation links one, else
     the ``vision/`` safetensors shards; Inkling's or Muse Glimmer's tower
-    (inkling_weights, muse_glimmer_weights) when its config names one, the
+    (inkling_weights, muse_glimmer_weights or muse_checkpoint) when its config names one, the
     latter with its geometry (MuseGlimmerTower) in the layout's place.
     Patchify orders a patch [channel,
     frame, patch-row, patch-col]: MLX stores the patch embedding [frame,
@@ -287,7 +314,10 @@ def load_model(root: Path) -> tuple[VisionLayout, dict]:
     if config.get("vision_config", {}).get("model_type") == "inkling2_vision":
         return INKLING_LAYOUT, inkling_weights(root / "vision" / "mmproj.gguf")
     if config.get("vision_config", {}).get("model_type") == "muse_glimmer_vision":
-        return muse_glimmer_weights(root / "vision" / "mmproj.gguf")
+        projector = root / "vision" / "mmproj.gguf"
+        if projector.exists():
+            return muse_glimmer_weights(projector)
+        return muse_checkpoint(root / "vision", config["vision_config"])
     layout = VisionLayout(out_hidden=config["text_config"]["hidden_size"])
     mmproj = root / "vision" / "mmproj.gguf"
     if mmproj.exists():
@@ -652,6 +682,81 @@ def half_split(rows: np.ndarray, heads: int) -> np.ndarray:
     dim = rows.shape[0] // heads
     pairs = rows.reshape(heads, dim // 2, 2, *rows.shape[1:])
     return np.ascontiguousarray(np.swapaxes(pairs, 1, 2)).reshape(rows.shape)
+
+
+def muse_checkpoint(directory: Path, config: dict) -> tuple[MuseGlimmerTower, dict]:
+    """Read native half-split Q/K rows and frame-major patch rows directly.
+    Only the names and packed block matrices need converting for the reference.
+    """
+    tower = MuseGlimmerTower(
+        depth=config["num_hidden_layers"],
+        heads=config["num_attention_heads"],
+        patch=config["patch_size"],
+        merge=config["merge_size"],
+        side=config["pos_emb_height"],
+    )
+    prefix = ("vision_tower.", "vision_projection.", "vision_adapter.")
+    names = {
+        key.removeprefix("model."): key
+        for key in safetensors_names(directory)
+        if key.removeprefix("model.").startswith(prefix)
+    }
+    tensors = read_tensors(directory, names.values(), codes=True)
+
+    def take(key):
+        return tensors.pop(names[key])
+
+    def weight(module):
+        key = module + ".weight"
+        if key + "_packed" in names:
+            packed = take(key + "_packed")
+            # The low and high nibbles are consecutive input columns.
+            codes = np.stack((packed & 15, packed >> 4), axis=-1)
+            scale = take(key + "_scale")
+            minimum = take(key + "_min")
+            blocks = codes.reshape(*scale.shape, 32)
+            values = blocks * scale[..., None] + minimum[..., None]
+        elif key + "_scale" in names:
+            codes = take(key)
+            scale = take(key + "_scale")
+            values = codes.reshape(*scale.shape, 32) * scale[..., None]
+        else:
+            return take(key)
+        return values.reshape(len(values), -1)
+
+    weights = {
+        "v.patch_embd.weight": take(
+            "vision_tower.patch_embedder.patch_embedding.weight"
+        ),
+        "v.position_embd.weight": take(
+            "vision_tower.patch_embedder.position_embedding_table.weight"
+        ),
+        "mm.0.weight": take("vision_adapter.fc1.weight"),
+        "mm.1.weight": take("vision_adapter.fc2.weight"),
+        "mm.2.weight": take("vision_projection.weight"),
+    }
+
+    def affine(dst, src):
+        weights[dst + ".weight"] = weight(src)
+        weights[dst + ".bias"] = take(src + ".bias")
+
+    affine("v.pre_ln", "vision_tower.ln_pre")
+    affine("v.post_ln", "vision_tower.ln_post")
+    for i in range(tower.depth):
+        for dst, src in (
+            ("ln1", "norm1"),
+            ("ln2", "norm2"),
+            ("attn_q", "attn.q_proj"),
+            ("attn_k", "attn.k_proj"),
+            ("attn_v", "attn.v_proj"),
+            ("attn_out", "attn.proj"),
+            ("ffn_up", "mlp.fc1"),
+            ("ffn_down", "mlp.fc2"),
+        ):
+            affine(f"v.blk.{i}.{dst}", f"vision_tower.layers.{i}.{src}")
+    if tensors:
+        raise ValueError(f"unused vision tensor: {next(iter(tensors))}")
+    return tower, weights
 
 
 def muse_glimmer_weights(mmproj: Path) -> tuple[MuseGlimmerTower, dict]:

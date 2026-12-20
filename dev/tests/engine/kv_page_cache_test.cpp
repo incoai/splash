@@ -1045,7 +1045,14 @@ void testStateTailsCountOnBoundedWindows() {
   for (uint32_t index = 0; index < 10; ++index)
     chain.push_back(cache.insert(index ? chain.back() : 0, page(100 + index), acquired.pages[index], {}).id);
   countRamState(cache, chain[9], true);
+  require(!cache.previousState(chain[9], 3), "a new state had an ancestor before it was published");
   countRamState(cache, chain[7], true);
+  require(!cache.previousState(chain[9], 1) && cache.previousState(chain[9], 2) == chain[7],
+          "inserting a nearer state left a stale predecessor or crossed the spacing");
+  countRamState(cache, chain[8], true);
+  require(cache.previousState(chain[9], 2) == chain[8], "an inserted intermediate state was skipped");
+  countRamState(cache, chain[8], false);
+  require(cache.previousState(chain[9], 2) == chain[7], "a removed state remained a predecessor");
   require(cache.pinnedBlocks() == 5 && cache.tailHeld(chain[5]) && !cache.tailHeld(chain[4]),
           "two states two blocks apart did not count on five blocks");
   countRamState(cache, chain[9], false);
@@ -1099,6 +1106,10 @@ void testWindowUnitsLiveWhileATailHoldsThem() {
               cache.window(chain[3])[0] == unit(3)[0] && cache.blockOn(unit(2)[1]) == chain[2],
           "a state's tail did not take its lane's units");
   countRamState(cache, chain[2], true, {{chain[1], unit(1)}});
+  const auto owners = cache.tailOwners(chain[2]);
+  require(owners.size() == 2 && std::ranges::count(owners, chain[2]) == 1 &&
+              std::ranges::count(owners, chain[3]) == 1 && !cache.hasTailUnit(chain[2], true),
+          "overlapping states did not share one idle unit");
   cache.checkInvariants();
   // Releases in turn: the state at 3 frees block 3's unit; block 2's two
   // tails share, so the second release frees it, with block 1's.
@@ -1110,6 +1121,9 @@ void testWindowUnitsLiveWhileATailHoldsThem() {
   cache.setSlot(chain[3], std::make_shared<FakeSlot>());
   cache.setTransfer(chain[3], KvCache::Transfer::Draining);
   countRamState(cache, chain[3], false);
+  require(cache.tailOwners(chain[3]).empty() && cache.tailOwners(chain[2]).size() == 1 &&
+              cache.tailOwners(chain[2]).front() == chain[2] && !cache.hasTailUnit(chain[3], false),
+          "the transfer retained a departed owner");
   require(cache.holdsUnit(chain[3]) && pool.freePageCount() == free,
           "a unit a transfer moves went with its last pin");
   cache.setTransfer(chain[3], KvCache::Transfer::None);
@@ -1123,6 +1137,7 @@ void testWindowUnitsLiveWhileATailHoldsThem() {
   const std::vector<uint32_t> writerUnit2{writer.pages[2], writer.pages[3]}, writerUnit3{writer.pages[4], writer.pages[5]};
   static_cast<void>(cache.insert(chain[1], page(202), writer.pages[0], {}, writerUnit2));
   static_cast<void>(cache.insert(chain[2], page(203), writer.pages[1], {}, writerUnit3));
+  require(cache.hasTailUnit(chain[2], true), "a writer's active base did not update the tail");
   require(cache.window(chain[2])[0] == writerUnit2[0] && !cache.holdsUnit(chain[3]) && cache.upgrades() == 2,
           "a writer gave its unit to a block no tail holds, or kept it from one a tail holds");
   countRamState(cache, chain[2], false);

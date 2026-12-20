@@ -201,7 +201,7 @@ class PromptTokenizer:
     # CPython stores each of a text that holds any past U+FFFF, as an emoji.
     BYTES_PER_TOKEN = 24
 
-    def __init__(self, tokenizer, marker, max_context, lanes):
+    def __init__(self, tokenizer, marker, max_context, lanes, *, quote_literals=()):
         self.tokenizer = tokenizer
         self.marker = marker
         self.added = added_tokens(tokenizer)
@@ -222,7 +222,9 @@ class PromptTokenizer:
         # first character of one, that character before the rest of any, or
         # before the text's end where that comes first (_rest_pattern).
         rests = {}
-        for text in self.added:
+        # Include the template's own replacements, such as Muse's <|.
+        # They need a mark in caller text but never an added-token ID.
+        for text in (*self.added, *quote_literals):
             rests.setdefault(text[0], []).append(text[1:])
         self._begins = [
             (first, re.compile(f"{re.escape(first)}(?={_rest_pattern(rest)})"))

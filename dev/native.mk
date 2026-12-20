@@ -952,10 +952,9 @@ test-engine-metal: $(TEST_METAL_TARGETS)
 	$(METAL_TEST_ENV) $(TEST_HANDOFF_TEST) $(TEST_METAL_BACKEND_LIB)
 	$(TEST_PRESSURE_SERVING) $(LIB)
 
-.PHONY: test-real
-# The vision fixtures are named after the installed model's family, which
-# its model.json records: its own, and where the family has one its video
-# group's, named after it with -video (Muse Glimmer's), no other name.
+.PHONY: test-real test-vision-real
+# Select by the installed family's vision weights. Muse has separate
+# references for the INT4 and BF16 towers, each with a -video companion.
 # Nothing is printed when the installation serves no vision (vision_format
 # none: --language-only, or a GGUF without an mmproj). vision-encoder runs
 # twice on each: under shader validation, where it holds the fp32 parity on
@@ -991,12 +990,10 @@ ORACLE_ARGS ?=
 # Mac's memory holds them, the checks of branched and sibling paths running
 # the widths up to 32, where a step holds a verify block a lane.
 ORACLE_LANES ?= 8
-VISION_FIXTURE_FAMILY := import json, pathlib, sys; \
-	model = json.loads((pathlib.Path(sys.argv[1]) / "model.json").read_text()); \
-	print("" if model["vision_format"] == "none" else model["family"].lower())
-test-real: preflight $(TARGET) $(TEST_MODEL_RUNTIME_ORACLE) \
-		$(TEST_VISION_ENCODER_TEST) $(LIB)
-	family=$$($(BUILD_ID_PYTHON) -c '$(VISION_FIXTURE_FAMILY)' "$(MODEL_ROOT)") && \
+VISION_FIXTURE_FAMILY := from dev.tools.vision_reference import fixture_family; \
+	from pathlib import Path; import sys; print(fixture_family(Path(sys.argv[1])))
+test-vision-real: preflight $(TARGET) $(TEST_VISION_ENCODER_TEST) $(LIB)
+	family=$$($(PYTHON) -c '$(VISION_FIXTURE_FAMILY)' "$(MODEL_ROOT)") && \
 		if test -n "$$family"; then \
 			own=dev/tests/fixtures/vision-parity/$$family; \
 			for fixture in $$own $$(test -d $$own-video && echo $$own-video); do \
@@ -1004,6 +1001,8 @@ test-real: preflight $(TARGET) $(TEST_MODEL_RUNTIME_ORACLE) \
 				$(TEST_VISION_ENCODER_TEST) $(LIB) "$(MODEL_ROOT)" "$$fixture" || exit 1; \
 			done; \
 		else echo "vision parity: skipped, the installation serves text only"; fi
+
+test-real: test-vision-real $(TEST_MODEL_RUNTIME_ORACLE)
 	$(TEST_MODEL_RUNTIME_ORACLE) $(LIB) "$(MODEL_ROOT)" --ane-ffn-share 0 $(ORACLE_ARGS)
 	$(TEST_MODEL_RUNTIME_ORACLE) $(LIB) "$(MODEL_ROOT)" --ane-ffn-share 0 --state-format bf16 \
 		--spill-buffers 2 $(ORACLE_ARGS)
