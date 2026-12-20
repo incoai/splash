@@ -159,6 +159,12 @@ std::string AneFfn::calibrationKey(std::span<const SwiGluProjections> layers, co
     for (const Projection *projection : {layer.gate, layer.up, layer.down})
       key += " " + std::to_string(projection->outputSize) + "x" + std::to_string(projection->inputSize) + ":g" +
              std::to_string(projection->blocks().segments.front().formatId);
+  // Recalibrate the split when the GPU part switches to the Q4_K int8 tile.
+  if (linear.int8Activations() == Int8Activations::On && linear.calibration().projection.prefillInt8 &&
+      std::ranges::any_of(layers, [](const SwiGluProjections &layer) {
+        return layer.gate->q4kPrefill() || layer.up->q4kPrefill() || layer.down->q4kPrefill();
+      }))
+    key += " q4k-int8";
   return key + " int8-activations " + (linear.int8Activations() == Int8Activations::On ? "on" : "off");
 }
 

@@ -1899,6 +1899,23 @@ and bounds the RMS error it adds over the bf16 tile on dense inputs at 1%, that 
 quantizes once and runs a GEMM per format, and that each of its segments' columns and an up on its
 gate's codes are bitwise their own runs; `gguf-projection-benchmark` times it as `prefill int8`.
 
+Muse Glimmer 1.5's Q4_K projections can take the same tile, opted into with
+`SPLASH_GLIMMER_INT8_PREFILL=1` at load and int8 activations on (`--activations auto`). Q4_K in
+general has eight six-bit scale and minimum pairs a 256-weight block, which the tile's affine
+schedule cannot take; Glimmer's checkpoint repeats one pair across all eight, so each block is
+exactly four affine groups of 64 with `s = d * sc` and `z = -dmin * mn`, its nibbles in `af4g64`'s
+order, and the tile reads the native weights with no second image and decode unchanged. The loader
+marks every unrotated layer projection wholly in Q4_K (`Projection::enableQ4KPrefill`), so the
+arena reserves the codes by format; a projection runs the tile only once every one of its headers
+is checked to repeat its pair (`uniformQ4KHeaders`), else it keeps its plan. A chunk runs it where
+its grid holds at least `ProjectionCalibration::q4kInt8FromTiles` (16) of its 32 x 32 tiles a GPU
+core (`q4kInt8Fills`), else the plan of bf16 activations, faster there: on the 64-core M5 Ultra
+from 97 rows of the packed QKV, 129 of the attention output and down, and every chunk past the
+decode tiles of gate and up. Over 16384 inputs or more it also keeps that plan where the grid
+spills a short second wave, from 22 to below 30 tiles a core counted in 16-row halves
+(`q4kInt8TailInputs`): down's long threadgroups left a tail that took 2-6% more there, at 209 to
+288 rows. Those runs keep their own persistent cache namespace and Neural Engine calibration.
+
 A MoE target's experts run on the same tile in such a chunk where every block's experts are
 resident, its routing is one the passes compile (one or two shared slices and SiLU's activation:
 not Inkling-2-Mini's softcapped one without a shared expert) and each projection's routed and

@@ -121,6 +121,8 @@ struct ProjectionShape final {
   // whose input rotation covers blocks of rotationBlock inputs.
   bool trellis = false;
   uint32_t rotationBlock = 0;
+  // The load-time plan reserves int8 rows before the Q4_K headers are available.
+  bool q4kCandidate = false;
   auto operator<=>(const ProjectionShape &) const = default;
 };
 
@@ -238,6 +240,10 @@ struct ProjectionLora final {
   [[nodiscard]] uint32_t values() const noexcept { return slots * rank; }
 };
 
+// Each Q4_K header has eight 6-bit scales and minima. A projection with one pair
+// repeated in every block can use four affine groups of 64 per block, exactly.
+[[nodiscard]] bool uniformQ4KHeaders(std::span<const uint8_t> headers) noexcept;
+
 // A projection of outputSize x inputSize. Its segments tile its leading
 // output columns in order: each takes every input and starts where the
 // previous one ends; the columns past the last are padding. A view of some of
@@ -276,6 +282,11 @@ public:
   [[nodiscard]] bool isTrellis() const noexcept {
     return !weights_.segments.empty() && weights_.segments.front().isTrellis();
   }
+  // Only the Glimmer loader opts in. Planning reserves the codes and scales
+  // by format. Execution additionally requires verification of every header.
+  void enableQ4KPrefill() noexcept;
+  [[nodiscard]] bool q4kPrefill() const noexcept { return uniformQ4K_ && !rotation; }
+
   [[nodiscard]] ProjectionShape shape() const noexcept {
     if (isTrellis()) {
       // Bits per weight in sixteenths: a code's words per 256-weight tile, times two.
@@ -308,11 +319,12 @@ public:
             classes.formatClass(),
             light,
             weights ? uint32_t(128 * bytes / weights) : 0,
-            weights && prefillInt8Formats,
+            weights && (prefillInt8Formats || q4kCandidate_),
             weights && decodeInt8Formats,
             planOutputs_,
             lora.values(),
-            destination == FloatOutput::Float32};
+            destination == FloatOutput::Float32,
+            false, 0, q4kCandidate_};
   }
 
   // Two or three projections of one input, each one unrotated tensor of one
@@ -390,6 +402,7 @@ public:
 
 private:
   BlockWeights weights_;
+  bool q4kCandidate_ = false, uniformQ4K_ = false;
   uint32_t planeInputs_ = 0;
   uint32_t planOutputs_ = 0;
 };

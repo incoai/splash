@@ -417,6 +417,20 @@ inline std::vector<uint8_t> makeNative(Fmt f, uint32_t N, uint32_t K, std::mt199
   return makeNative(f, N, K, rng, [&] { return f2h(range(rng)); });
 }
 
+// Synthetic Q4_K with Glimmer's repeated pairs. Keep independent d and dmin
+// per superblock and exercise all six bits in both integer fields.
+inline void uniformQ4K(std::vector<uint8_t> &native) {
+  for (size_t i = 0; i < native.size(); i += kQuantFormats[Q4K].block_bytes) {
+    uint8_t *h = native.data() + i + 4;
+    const uint8_t s = h[0] & 63, m = h[4] & 63;
+    for (int j = 0; j < 4; ++j) {
+      h[j] = s | ((s >> 4) << 6);
+      h[4 + j] = m | ((m >> 4) << 6);
+      h[8 + j] = (m << 4) | (s & 15);
+    }
+  }
+}
+
 inline void scale_min_k4(const uint8_t *sc, int j, uint8_t &s, uint8_t &m) {
   if (j < 4) { s = sc[j] & 63; m = sc[j + 4] & 63; }
   else { s = (sc[j + 4] & 0xF) | ((sc[j - 4] >> 6) << 4); m = (sc[j + 4] >> 4) | ((sc[j] >> 6) << 4); }

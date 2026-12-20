@@ -4,6 +4,8 @@
 #include "model/SparseRowStore.hpp"
 
 #include <algorithm>
+#include <cstdlib>
+#include <string_view>
 
 namespace splash::model {
 
@@ -21,6 +23,10 @@ MuseGlimmerWeights loadMuseGlimmerWeights(metal::MetalBackend &backend, MuseGlim
   return loadQwenTarget<MuseGlimmerWeights>(
       backend, layout, files, [&](auto &loader, const BlockTargetFormat &format, const MoeExperts &) {
         const uint32_t hidden = layout.hiddenSize;
+        // Opt-in until the int8 tile's Q4_K bound is measured beyond the 64-core M5 Ultra
+        // (ProjectionCalibration::q4kInt8FromTiles); unset, every plan is the stock one.
+        const char *opt = std::getenv("SPLASH_GLIMMER_INT8_PREFILL");
+        const bool q4k = opt && std::string_view(opt) == "1";
         MuseGlimmerWeights result;
         result.layout = layout;
         result.layers.reserve(layout.layers);
@@ -42,6 +48,11 @@ MuseGlimmerWeights loadMuseGlimmerWeights(metal::MetalBackend &backend, MuseGlim
           layer.upProjection = format.projection(file, layout.intermediateSize, hidden, "mlp-up");
           layer.downProjection = format.projection(file, hidden, layout.intermediateSize, "mlp-down");
           layer.ffnPostNorm = format.norm(file, hidden, "ffn-post-norm", layout.postNormEpsilon);
+          if (q4k) {
+            for (auto *p : {&layer.mixer.inputProjection, &layer.mixer.outputProjection, &layer.gateProjection,
+                            &layer.upProjection, &layer.downProjection})
+              p->enableQ4KPrefill();
+          }
           file.finish();
           result.files.push_back(file.record());
         }

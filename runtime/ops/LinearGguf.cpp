@@ -698,7 +698,7 @@ void Linear::addGgufPrefillInt8(metal::CommandGraph &graph, const LinearBuffers 
   const uint32_t k = w.matrix.inputSize, storage = plan.storageRows(),
                  rowTiles = (w.rows + GGUF_PREFILL_INT8_ROWS - 1) / GGUF_PREFILL_INT8_ROWS;
   for (const QuantizedSegment &s : p.blocks().segments)
-    if (!quant_prefill_int8_format(s.formatId))
+    if (!quant_prefill_int8_format(s.formatId) && !p.q4kPrefill())
       throw std::invalid_argument(std::string("the int8 prefill tile does not take ") + s.name() + " weights");
   if (b.prepared.layout != LinearInput::Int8 || !b.prepared.source.sameView(b.input))
     addGgufPrefillInt8Quantize(graph, b.input, b.scratch.input, b.scratch.sums, k, w.rows, storage);

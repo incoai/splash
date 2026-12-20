@@ -218,6 +218,104 @@ void int8ActivationsSetting() {
   }
 }
 
+// Exercise all 4096 pairs, including corrupt high bits in the second block.
+void q4kPrefillPlans() {
+  std::array<uint8_t, 32> headers{};
+  require(!uniformQ4KHeaders({}) && !uniformQ4KHeaders(std::span(headers).first(31)),
+          "missing or incomplete Q4_K headers passed verification");
+  for (uint32_t s = 0; s < 64; ++s)
+    for (uint32_t m = 0; m < 64; ++m) {
+      for (size_t j = 0; j < 4; ++j) {
+        headers[20 + j] = s | ((s >> 4) << 6);
+        headers[24 + j] = m | ((m >> 4) << 6);
+        headers[28 + j] = (m << 4) | (s & 15);
+      }
+      require(uniformQ4KHeaders(headers), "repeated Q4_K pair refused");
+      for (size_t bit = 0; bit < 96; ++bit) {
+        auto changed = headers;
+        changed[20 + bit / 8] ^= 1u << (bit % 8);
+        require(!uniformQ4KHeaders(changed), "a changed Q4_K subblock passed verification");
+      }
+    }
+  constexpr uint32_t n = 6656, k = 19968;
+  const auto planes = [](uint32_t format) { return QuantizedSegment::planes(format, n, k, {}, {}, {}); };
+  Projection down(n, k, BlockWeights{{planes(GGUF_FMT_Q4K)}});
+  const Projection plain = down;
+  down.enableQ4KPrefill();
+  auto other = planes(GGUF_FMT_Q80);
+  other.columnOffset = n;
+  Projection mixed(2 * n, k, BlockWeights{{planes(GGUF_FMT_Q4K), other}});
+  mixed.enableQ4KPrefill();
+  require(!mixed.shape().q4kCandidate && !plain.shape().q4kCandidate && !down.q4kPrefill() &&
+              down.leadingInputs(4096).shape().q4kCandidate,
+          "Q4_K reservation lost on a view or enabled for unverified weights");
+  // Muse Glimmer's shapes (packed QKV, attention output, gate/up and down, and
+  // the GPU's part of the last two beside the Neural Engine) on a 64-core
+  // Apple10: the int8 tile from 16 of its tiles a core, below that exactly the
+  // plan of bf16 activations, and so for down's tail band (209 to 288 rows);
+  // every chunk past the decode tiles on 16 cores, and on any core count for the
+  // other formats the tile takes.
+  for (const uint32_t cores : {16u, 64u}) {
+    auto gpu = device(10);
+    gpu.gpuCoreCount = cores;
+    const auto calibration = KernelCalibration::of(gpu);
+    const ExecutionPlans plans(gpu, Int8Activations::On);
+    const auto unit = unitFormats(down.shape());
+    auto af4g64 = unit;
+    af4g64.q4kPrefill = false;
+    require(unit.q4kPrefill && unit.prefillInt8Takes, "a Q4_K candidate shape lost its unit flag");
+    struct GlimmerShape {
+      LinearMatrix matrix;
+      uint32_t from, tailFrom = 0, tailTo = 0;
+    };
+    for (const auto [matrix, from, tailFrom, tailTo] :
+         {GlimmerShape{{8704, 6656}, 97}, {{6656, 4096}, 129}, {{19968, 6656}, 65}, {{17408, 6656}, 65},
+          {{6656, 19968}, 129, 209, 288}, {{6656, 17408}, 129, 209, 288}}) {
+      ProjectionShape shape = down.shape();
+      shape.outputSize = matrix.outputSize, shape.inputSize = matrix.inputSize;
+      const auto bound = plans.linear().scratchSize(shape, 2048);
+      for (uint32_t rows = 1; rows <= 2048; ++rows) {
+        const LinearWorkload w{matrix, rows};
+        const auto selected = selectProjection(calibration, Int8Activations::On, StepKind::Prefill, w, unit);
+        const auto stock = selectProjection(calibration, Int8Activations::Off, StepKind::Prefill, w, unit);
+        const bool int8 = rows > kMaximumDecodeTileRows &&
+                          (cores == 16 || (rows >= from && (rows < tailFrom || rows > tailTo)));
+        require(int8 ? selected.tile == LinearTile::GgufPrefillInt8 : selected == stock,
+                "a Glimmer Q4_K chunk left the int8 tile or the plan of bf16 activations at its rows");
+        require((rows > kMaximumDecodeTileRows) ==
+                    (selectProjection(calibration, Int8Activations::On, StepKind::Prefill, w, af4g64).tile ==
+                     LinearTile::GgufPrefillInt8),
+                "the Q4_K bound reached another format's int8 tile");
+        const auto needed = Linear::plan(w, selected, FloatOutput::BFloat16).scratchSize();
+        require(needed.input <= bound.input && needed.sums <= bound.sums && needed.partials <= bound.partials &&
+                    needed.counters <= bound.counters,
+                "a Glimmer Q4_K chunk's plan outgrew the arena of its shape");
+      }
+    }
+  }
+  for (uint32_t family : {9u, 10u, 11u}) {
+    const ExecutionPlans on(device(family), Int8Activations::On), off(device(family), Int8Activations::Off);
+    for (uint32_t rows : {1u, 32u, 64u, 65u, 512u, 2048u}) {
+      const LinearWorkload w{{n, k}, rows};
+      const auto tile = [&](const Linear &linear, StepKind step) {
+        return selectProjection(linear.calibration(), linear.int8Activations(), step, w, unitFormats(down.shape())).tile;
+      };
+      const bool take = family >= 10 && rows > 64;
+      require((tile(on.linear(), StepKind::Prefill) == LinearTile::GgufPrefillInt8) == take &&
+                  tile(off.linear(), StepKind::Prefill) != LinearTile::GgufPrefillInt8 &&
+                  tile(on.draftLinear(), StepKind::Prefill) != LinearTile::GgufPrefillInt8 &&
+                  tile(on.decodeLinear(), StepKind::Decode) != LinearTile::GgufPrefillInt8 &&
+                  on.linear().plan(down, rows).configuration() == on.linear().plan(plain, rows).configuration(),
+              "Q4_K prefill did not honor verification, device, step or activation policy");
+      if (!take) continue;
+      const auto bound = on.linear().scratchSize(down.shape(), rows);
+      require(bound.input >= gguf_prefill_int8_table_bytes(k, prefillStorageRows(rows)) &&
+                  bound.sums >= gguf_prefill_int8_scale_bytes(k, prefillStorageRows(rows)),
+              "Q4_K codes or scales outside the arena");
+    }
+  }
+}
+
 // A DFlash2 draft's plans (draftLinear) keep bf16 activations, int8
 // activations on or off: the 27B draft's context projection, prepared af4g64,
 // prefills a full chunk on the bf16 prefill tile where the target's plans
@@ -807,6 +905,7 @@ int main() {
   try {
     baselinePlans();
     int8ActivationsSetting();
+    q4kPrefillPlans();
     precisionLineNamesWhatThePlansSelect();
     draftPlans();
     ggufMoePlans();

@@ -133,6 +133,11 @@ std::string familyValues() {
         bf16.activations = ops::Int8Activations::Off;
         require(engine::persistentCacheNamespace(bf16, states) != engine::persistentCacheNamespace(identity, states),
                 "bf16 activations shared auto's persistent cache namespace");
+        auto q4k = identity;
+        q4k.q4kPrefill = true;
+        require(engine::persistentCacheNamespace(q4k, states) != engine::persistentCacheNamespace(identity, states) &&
+                    engine::persistentCacheNamespace(q4k, states) != engine::persistentCacheNamespace(bf16, states),
+                "Q4_K int8 prefill shared a persistent cache namespace");
       }
     }
   });

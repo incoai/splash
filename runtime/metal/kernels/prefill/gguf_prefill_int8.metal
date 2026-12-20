@@ -95,6 +95,8 @@ inline uint2 prefill_int8_walk(uint at, uint2 grid, uint down) {
   GGUF_PREFILL_INT8_KERNEL(F, f, a, EpNone, bfloat) GGUF_PREFILL_INT8_KERNEL(F, f, a_f32, EpNone, float)               \
   GGUF_PREFILL_INT8_KERNEL(F, f, r, EpResidual, bfloat) GGUF_PREFILL_INT8_KERNEL(F, f, g, EpUpWithGate, bfloat)
 QUANT_PREFILL_INT8_FORMATS(GGUF_PREFILL_INT8_FORMAT)
+// Only for verified uniform superblocks. Q4_K in general cannot use the affine g64 schedule.
+GGUF_PREFILL_INT8_FORMAT(GGUF_FMT_Q4K, q4k)
 #undef GGUF_PREFILL_INT8_FORMAT
 #undef GGUF_PREFILL_INT8_KERNEL
 #undef GGUF_SEGMENT_OF

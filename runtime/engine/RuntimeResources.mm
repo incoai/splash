@@ -16,6 +16,7 @@
 
 #import <Foundation/Foundation.h>
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <cmath>
@@ -591,21 +592,14 @@ std::string_view runtimeResourceStageName(RuntimeResourceStage stage) {
 RuntimeCacheIdentity makeRuntimeCacheIdentity(std::string_view combinedManifestSha256,
                                               std::string_view targetManifestSha256, std::string_view buildId,
                                               kv::Layout targetKvLayout, model::RopeScaling ropeScaling) {
-  if (buildId.empty()) {
-    throw std::invalid_argument("runtime build id is required");
-  }
-  if (!targetKvLayout.valid()) {
-    throw std::invalid_argument("runtime target KV layout is invalid");
-  }
-  // Parsing rejects a malformed manifest digest before the KV pool and the
-  // cache are built.
-  RuntimeCacheIdentity result;
-  result.modelLayoutSha256 = model::digestHex(parseSha256(combinedManifestSha256));
-  result.buildId = buildId;
-  result.kvLayout = targetKvLayout;
-  result.ropeScaling = ropeScaling;
-  result.targetModelSha256 = model::digestHex(parseSha256(targetManifestSha256));
-  return result;
+  if (buildId.empty()) throw std::invalid_argument("runtime build id is required");
+  if (!targetKvLayout.valid()) throw std::invalid_argument("runtime target KV layout is invalid");
+  // Reject malformed manifest digests before the KV pool and cache are built.
+  return {.modelLayoutSha256 = model::digestHex(parseSha256(combinedManifestSha256)),
+          .buildId = std::string(buildId),
+          .kvLayout = targetKvLayout,
+          .ropeScaling = ropeScaling,
+          .targetModelSha256 = model::digestHex(parseSha256(targetManifestSha256))};
 }
 
 std::string persistentCacheNamespace(const RuntimeCacheIdentity &identity,
@@ -657,8 +651,10 @@ std::string persistentCacheNamespace(const RuntimeCacheIdentity &identity,
   if (const model::RopeScaling &rope = identity.ropeScaling; rope.yarn())
     canonical << "rope yarn " << std::setprecision(std::numeric_limits<double>::max_digits10) << rope.factor
               << ' ' << rope.originalContextTokens << '\n';
-  // So is auto's activations line: bf16 activations, asked for or a model's default, compute other pages and states.
+  // So is auto's activations line: bf16 activations, asked for or a model's default, and Q4_K projections on the int8
+  // prefill tile (Projection::enableQ4KPrefill) compute other pages and states.
   if (identity.activations == ops::Int8Activations::Off) canonical << "activations bf16\n";
+  else if (identity.q4kPrefill) canonical << "activations q4k-int8\n";
   // 128 bits name it.
   return model::weightDigest(canonical.str()).substr(0, CacheDirectory::kNamespaceDigits);
 }
@@ -1245,6 +1241,9 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
                                              loaded.descriptor.ropeScaling);
     cacheIdentity.cachedStates = !states.target.layers ? "none" : states.target.cachedCodes ? "int8" : "exact";
     cacheIdentity.activations = operators.linear().int8Activations();
+    cacheIdentity.q4kPrefill = cacheIdentity.activations == ops::Int8Activations::On &&
+                               operators.calibration().projection.prefillInt8 &&
+                               std::ranges::any_of(plannedTarget.prefillProjections, &ops::ProjectionShape::q4kCandidate);
   } catch (const std::exception &error) {
     throw RuntimeResourcesError(RuntimeResourceStage::ModelLoading, error.what(), memoryPlan.breakdown().describe());
   }

@@ -194,8 +194,9 @@ MetalBuffer upload(MetalBackend &backend, const std::vector<uint8_t> &bytes) {
   return buffer;
 }
 
-Tensor tensor(MetalBackend &backend, Fmt f, uint32_t N, uint32_t K) {
+Tensor tensor(MetalBackend &backend, Fmt f, uint32_t N, uint32_t K, bool uniform = false) {
   Tensor t{f, N, K, makeNative(f, N, K, rng), {}};
+  if (uniform && f == Q4K) uniformQ4K(t.native);
   const Packed planes = repack(f, t.native, N, K, nullptr);
   t.segment = QuantizedSegment::planes(f, N, K, upload(backend, planes.w0),
                                        kQuantFormats[f].plane1_bytes ? upload(backend, planes.w1) : MetalBuffer{},
@@ -1816,6 +1817,24 @@ void prefillInt8(MetalBackend &backend, const Linear &linear) {
     return;
   }
   constexpr LinearConfig kTile{.tile = LinearTile::GgufPrefill}, kInt8{.tile = LinearTile::GgufPrefillInt8};
+  const auto eligible = [&](const std::vector<const Tensor *> &parts, uint32_t columns) {
+    const Projection stock = projection(parts, columns);
+    Projection p = stock;
+    p.enableQ4KPrefill();
+    // Production runs the tile where the chunk fills enough of its grid (q4kInt8Fills), else the stock plan.
+    if (parts.front()->format == Q4K)
+      for (const uint32_t rows : {65u, 136u, 2048u}) {
+        const bool fills = q4kInt8Fills(linear.calibration(), {{p.outputSize, p.inputSize}, rows});
+        const auto selected = [&](const LinearPlan &plan) {
+          return fills ? plan.configuration().tile == LinearTile::GgufPrefillInt8
+                       : plan.configuration() == linear.plan(stock, rows).configuration();
+        };
+        if (!p.q4kPrefill() || !selected(linear.plan(p, rows)) ||
+            !selected(linear.plan(p, 1, LinearEpilogue::None, nullptr, rows)))
+          fail("uniform Q4_K failed the production prefill selection or compact read");
+      }
+    return p;
+  };
   constexpr double kBound = 1e-2;
   // The tile computes the products of the rounded inputs: its error from them stays within this multiple of the bf16
   // tile's error on the exact inputs (1.01x measured, 20-core M5 Pro; at most 1.024x with Q8_0's cases, 12-core M6).
@@ -1915,7 +1934,7 @@ void prefillInt8(MetalBackend &backend, const Linear &linear) {
       uint32_t offset = 0;
       for (const Tensor *t : parts) {
         const LinearPlan own = Linear::plan({{t->N, K}, rows, epilogue}, kInt8, FloatOutput::BFloat16);
-        const Outcome segment = run(backend, linear, own, projection({t}, t->N), nullptr,
+        const Outcome segment = run(backend, linear, own, eligible({t}, t->N), nullptr,
                                     storageRows(x, K, rows, own.storageRows()), aux, kPoisonNaN, t->N,
                                     name + " " + fmtName(t->format) + " alone");
         for (uint32_t r = 0; r < rows; ++r)
@@ -1972,11 +1991,24 @@ void prefillInt8(MetalBackend &backend, const Linear &linear) {
       if (!sameRows(alone.output, 0, out.output, rows - last, last, columns)) fail(own + ": differ from the chunk's");
     }
   };
-  for (const Fmt f : tileFormats(LinearTile::GgufPrefillInt8)) {
+  auto formats = tileFormats(LinearTile::GgufPrefillInt8);
+  formats.push_back(Q4K);
+  for (const Fmt f : formats) {
     if (!testedFormat(f)) continue;
+    if (f == Q4K) {
+      const Tensor ordinary = tensor(backend, f, 128, 1024);
+      Projection generic = projection({&ordinary}, ordinary.N);
+      generic.enableQ4KPrefill();
+      if (generic.q4kPrefill() || linear.plan(generic, 2048).configuration().tile == LinearTile::GgufPrefillInt8)
+        fail("nonuniform Q4_K took the int8 prefill tile");
+      for (uint32_t K : {4096u, 6656u, 19968u}) {
+        const Tensor t = tensor(backend, f, 128, K, true);
+        chunk(eligible({&t}, t.N), {&t}, LinearEpilogue::None, 65, false, "Glimmer Q4_K");
+      }
+    }
     for (const uint32_t K : {1024u, 5120u}) {
-      const Tensor t = tensor(backend, f, 1024, K);
-      const Projection p = projection({&t}, t.N);
+      const Tensor t = tensor(backend, f, 1024, K, true);
+      const Projection p = eligible({&t}, t.N);
       for (const LinearEpilogue e : {LinearEpilogue::None, LinearEpilogue::Residual, LinearEpilogue::UpWithGate})
         for (const uint32_t rows : {224u, 168u, 136u, 65u})
           for (const bool outliers : {false, true}) chunk(p, {&t}, e, rows, outliers, fmtName(f));
@@ -1986,39 +2018,40 @@ void prefillInt8(MetalBackend &backend, const Linear &linear) {
       for (const uint32_t rows : {600u, 260u, 128u})
         chunk(p, {&t}, LinearEpilogue::Residual, rows, false, fmtName(f));
       // 5 column tiles by 19 row tiles: 95 tiles on a grid of 6 runs of 16.
-      const Tensor narrow = tensor(backend, f, 5 * GGUF_TILE_COLUMNS, K);
-      chunk(projection({&narrow}, narrow.N), {&narrow}, LinearEpilogue::Residual, 600, false,
+      const Tensor narrow = tensor(backend, f, 5 * GGUF_TILE_COLUMNS, K, true);
+      chunk(eligible({&narrow}, narrow.N), {&narrow}, LinearEpilogue::Residual, 600, false,
             std::string(fmtName(f)) + " 5 column tiles");
       chunk(p, {&t}, LinearEpilogue::None, SPLASH_PREFILL_TOKEN_BUDGET, false, fmtName(f));
-      const Tensor b = tensor(backend, f, 256, K), c = tensor(backend, f, 512, K);
+      const Tensor b = tensor(backend, f, 256, K, true), c = tensor(backend, f, 512, K, true);
       const std::vector<const Tensor *> parts{&t, &b, &c};
       // 600 rows: each segment on its own walk, whole blocks of row tiles down its columns, then one of 3; 96, 160 and
       // 224 rows: whole chunks of 3, 5 and 7 row tiles, a stack a column of each segment in turn.
       for (const uint32_t rows : {96u, 160u, 168u, 224u, 600u})
-        chunk(projection(parts, segmentColumns(parts) + kPadding), parts, LinearEpilogue::None, rows, false,
+        chunk(eligible(parts, segmentColumns(parts) + kPadding), parts, LinearEpilogue::None, rows, false,
               std::string(fmtName(f)) + " fused");
     }
     // A deep K, which Apple11 walks 16 row tiles at a time: 640 rows, 20 row tiles, a block of 16 and one of 4, which
     // af8g64 pairs.
-    const Tensor deep = tensor(backend, f, 128, 12288);
-    chunk(projection({&deep}, deep.N), {&deep}, LinearEpilogue::Residual, 640, false, fmtName(f));
+    const Tensor deep = tensor(backend, f, 128, 12288, true);
+    chunk(eligible({&deep}, deep.N), {&deep}, LinearEpilogue::Residual, 640, false, fmtName(f));
     // A view of 512 of 1024 inputs against those inputs repacked, over six plane tiles of columns, its row tiles
     // stacked and not.
     constexpr uint32_t N = 384, K = 1024, kLeading = 512;
-    const Tensor whole = tensor(backend, f, N, K);
+    const Tensor whole = tensor(backend, f, N, K, true);
     std::vector<uint8_t> leading;
     for (uint32_t row = 0; row < N; ++row) {
       const auto begin = whole.native.begin() + uint64_t{row} * rowBytes(f, K);
       leading.insert(leading.end(), begin, begin + rowBytes(f, kLeading));
     }
     const Packed planes = repack(f, leading, N, kLeading, nullptr);
-    const Projection compact(
+    Projection compact(
         N, kLeading,
         BlockWeights{{QuantizedSegment::planes(f, N, kLeading, upload(backend, planes.w0),
                                                kQuantFormats[f].plane1_bytes ? upload(backend, planes.w1)
                                                                              : MetalBuffer{},
                                                upload(backend, planes.meta))}});
-    const Projection view = Projection(N, K, BlockWeights{{whole.segment}}).leadingInputs(kLeading);
+    compact.enableQ4KPrefill();
+    const Projection view = eligible({&whole}, N).leadingInputs(kLeading);
     for (const uint32_t rows : {96u, 160u, 168u, 224u}) {
       const LinearPlan plan = Linear::plan({{N, kLeading}, rows, LinearEpilogue::Residual},
                                            kInt8, FloatOutput::BFloat16);
@@ -2039,7 +2072,7 @@ void prefillInt8(MetalBackend &backend, const Linear &linear) {
   // inputs in Q8_0.
   {
     const Tensor t = tensor(backend, Q80, 1024, 320);
-    const Projection p = projection({&t}, t.N);
+    const Projection p = eligible({&t}, t.N);
     for (const LinearEpilogue e : {LinearEpilogue::None, LinearEpilogue::Residual})
       for (const bool outliers : {false, true}) chunk(p, {&t}, e, 168, outliers, "q80");
   }
@@ -2053,7 +2086,7 @@ void prefillInt8(MetalBackend &backend, const Linear &linear) {
       const std::vector<const Tensor *> parts{&a, &b, &c};
       for (const uint32_t rows : {96u, 168u})
         for (const bool outliers : {false, true})
-          chunk(projection(parts, segmentColumns(parts) + kPadding), parts, LinearEpilogue::None, rows, outliers,
+          chunk(eligible(parts, segmentColumns(parts) + kPadding), parts, LinearEpilogue::None, rows, outliers,
                 std::string("af4g64+") + fmtName(Fmt(other)) + " fused");
     }
   // A SwiGLU's up after its gate over the same rows takes the codes and scales the gate's plan left in the scratch
@@ -2062,10 +2095,12 @@ void prefillInt8(MetalBackend &backend, const Linear &linear) {
   for (const auto [gateFormat, upFormat] : {std::pair{GGUF_FMT_AF4G64, GGUF_FMT_AF5G64},
                                             std::pair{GGUF_FMT_Q80, GGUF_FMT_AF4G64},
                                             std::pair{GGUF_FMT_AF4G64, GGUF_FMT_Q80},
-                                            std::pair{GGUF_FMT_AF8G64, GGUF_FMT_AF4G64}}) {
+                                            std::pair{GGUF_FMT_AF8G64, GGUF_FMT_AF4G64},
+                                            std::pair{GGUF_FMT_Q4K, GGUF_FMT_Q4K}}) {
     constexpr uint32_t N = 256, K = 1024, kRows = 168;
-    const Tensor gateTensor = tensor(backend, Fmt(gateFormat), N, K), upTensor = tensor(backend, Fmt(upFormat), N, K);
-    const Projection gate = projection({&gateTensor}, N), up = projection({&upTensor}, N);
+    const Tensor gateTensor = tensor(backend, Fmt(gateFormat), N, K, true),
+                 upTensor = tensor(backend, Fmt(upFormat), N, K, true);
+    const Projection gate = eligible({&gateTensor}, N), up = eligible({&upTensor}, N);
     const std::string pair = std::string("int8 SwiGLU ") + fmtName(Fmt(gateFormat)) + "/" + fmtName(Fmt(upFormat));
     const LinearPlan gatePlan =
         Linear::plan({{N, K}, kRows, LinearEpilogue::None}, kInt8, FloatOutput::BFloat16);
@@ -2107,11 +2142,11 @@ void prefillInt8(MetalBackend &backend, const Linear &linear) {
       "the int8 prefill tile runs no gate/up pair", "int8 prefill: a gate/up plan on the tile was not refused");
   // A NaN in one row's inputs and an infinity in another's leave those rows' outputs not finite, on this tile as on
   // the bf16 tile, and every other row's as they were.
-  for (const Fmt f : tileFormats(LinearTile::GgufPrefillInt8)) {
+  for (const Fmt f : formats) {
     if (!testedFormat(f)) continue;
     constexpr uint32_t K = 1024, kRows = 136, kNaNRow = 3, kInfiniteRow = 70;
-    const Tensor t = tensor(backend, f, 256, K);
-    const Projection p = projection({&t}, t.N);
+    const Tensor t = tensor(backend, f, 256, K, true);
+    const Projection p = eligible({&t}, t.N);
     for (const LinearConfig config : {kInt8, kTile}) {
       const LinearWorkload w{{t.N, K}, kRows, LinearEpilogue::Residual};
       const LinearPlan plan = Linear::plan(w, config, FloatOutput::BFloat16);
@@ -2141,7 +2176,7 @@ void prefillInt8(MetalBackend &backend, const Linear &linear) {
   for (const uint32_t walk : {4u, 8u, 16u})
     if (!walked[walk] && std::getenv("SPLASH_TEST_FORMATS") == nullptr)
       fail("int8 prefill: no chunk walked " + std::to_string(walk) + " row tiles");
-  section("int8 prefill: af4g64, af5g64, af8g64, q80, af4g64 fused with af5g64, af8g64 and q80, K 1024 and 5120 (q80 "
+  section("int8 prefill: uniform Q4_K, af4g64, af5g64, af8g64, q80, af4g64 fused with af5g64, af8g64 and q80, K 1024 and 5120 (q80 "
           "320 too), "
           "plain/residual/up-with-gate over 224-, 168-, 136- and 65-row chunks with and without outliers, 600, 260 and "
           "128 rows, 640 at K 12288 and the " +

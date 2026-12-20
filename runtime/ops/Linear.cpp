@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cstring>
 #include <stdexcept>
 #include <string>
 #include <type_traits>
@@ -61,6 +62,37 @@ LinearWorkload selectedWorkload(LinearWorkload w, uint32_t planOutputs) noexcept
 }
 
 } // namespace
+
+bool uniformQ4KHeaders(std::span<const uint8_t> headers) noexcept {
+  if (headers.empty() || headers.size() % 16) return false;
+  for (size_t i = 0; i < headers.size(); i += 16) {
+    // In each of the first two words, bits 0..5 of byte j hold group j,
+    // bits 6..7 the high bits of group j+4. Its low nibbles share word 3.
+    uint32_t words[3];
+    std::memcpy(words, headers.data() + i + 4, sizeof(words));
+    const uint32_t s = words[0] & 63, m = words[1] & 63;
+    constexpr uint32_t repeat = 0x01010101u;
+    if (words[0] != (s | ((s & 48) << 2)) * repeat || words[1] != (m | ((m & 48) << 2)) * repeat ||
+        words[2] != ((s & 15) | ((m & 15) << 4)) * repeat)
+      return false;
+  }
+  return true;
+}
+
+void Projection::enableQ4KPrefill() noexcept {
+  q4kCandidate_ = !rotation && !weights_.segments.empty() && inputSize && inputSize % 256 == 0 &&
+                  std::ranges::all_of(weights_.segments, [this](const QuantizedSegment &s) {
+                    return s.layout == QuantizedSegment::Layout::Planes && s.formatId == GGUF_FMT_Q4K &&
+                           s.inputSize == inputSize;
+                  });
+  // Reserved images have no contents. Their shape still sizes the same arena
+  // as the live image, even when the latter falls back to bf16.
+  uniformQ4K_ = q4kCandidate_ && std::ranges::all_of(weights_.segments, [](const QuantizedSegment &s) {
+    const auto *bytes = static_cast<const uint8_t *>(s.meta.contents());
+    return bytes && s.meta.sizeBytes() == uint64_t{s.outputSize} * (s.inputSize / 256) * 16 &&
+           uniformQ4KHeaders({bytes, s.meta.sizeBytes()});
+  });
+}
 
 std::optional<Projection> Projection::sideBySide(std::span<const Projection *const> projections) {
   // The fused dispatches run up to three segments (GgufDecodeFusedParams).
@@ -154,6 +186,8 @@ Projection Projection::rows(const metal::MetalBackend &backend, std::initializer
   Projection result(columns, inputSize, std::move(weights));
   result.destination = destination;
   result.rotation = rotation;
+  result.q4kCandidate_ = q4kCandidate_;
+  result.uniformQ4K_ = uniformQ4K_;
   result.lora = std::move(update);
   return result;
 }
@@ -167,6 +201,8 @@ Projection Projection::leadingInputs(uint32_t inputs) const {
                     BlockWeights{{QuantizedSegment::planes(segment.formatId, outputSize, inputs, segment.plane0,
                                                            segment.plane1, segment.meta)}});
   result.planeInputs_ = inputSize;
+  result.q4kCandidate_ = q4kCandidate_;
+  result.uniformQ4K_ = uniformQ4K_;
   return result;
 }
 

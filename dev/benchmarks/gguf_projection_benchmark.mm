@@ -15,7 +15,7 @@
 // With prefill=, it times the bf16 prefill tile instead, one case per chunk of R rows (more than 32), the staged tile
 // and its row groups up to the device's most at every K split on the policy's walk too, and past 64 the decode tiles'
 // two passes, a plan of 64 rows and one of the rest (passes64), and for segments the int8 prefill tile takes
-// (quant_prefill_int8_format) that tile (prefill int8) and its GEMM alone on the codes
+// (quant_prefill_int8_format or uniform Q4_K) that tile (prefill int8) and its GEMM alone on the codes
 // the scratch holds (int8 codes, as a SwiGLU's up runs on its gate's); gateup is then the up projection's gated
 // epilogue, and logits the vocabulary head's plain projection into fp32 rows, on the decode tiles alone. Each median
 // is followed by the first and third quartiles of its rounds. The weights stay DRAM-cold: a command streams every copy of a ring of at least 384 MiB once, each
@@ -296,7 +296,9 @@ int main(int argc, char **argv) {
         const uint32_t n = uint32_t(std::stoul(widths[i]));
         if (f == FMT_COUNT || !n || n % GGUF_TILE_COLUMNS || !K || K % 64)
           throw std::invalid_argument("bad segment " + formats[i]);
-        images.push_back({f, n, N, repack(f, makeNative(f, n, K, rng), n, K, nullptr)});
+        auto native = makeNative(f, n, K, rng);
+        if (prefill && f == Q4K) uniformQ4K(native);
+        images.push_back({f, n, N, repack(f, native, n, K, nullptr)});
         N += n;
         for (const std::vector<uint8_t> *plane : {&images.back().planes.w0, &images.back().planes.w1,
                                                   &images.back().planes.meta})
@@ -331,17 +333,24 @@ int main(int argc, char **argv) {
           decodeLinear(backend.capabilities(), Int8Activations::On, StepKind::Decode);
       const bool fine = linear.calibration().projection.fineStagedRows;
       const uint32_t mostStagedRows = fine ? kMaximumFineStagedRows : kMaximumStagedRows;
+      // Compare with the stock plan on the very same weights. Only the forced
+      // int8 cases opt into the uniform-header interpretation.
+      const Projection stock = ring.front();
+      if (prefill && linear.calibration().projection.prefillInt8)
+        for (Projection &p : ring) p.enableQ4KPrefill();
       std::vector<Case> cases;
       for (const uint32_t rows : prefillRows) {
         const LinearWorkload w{{N, K}, rows, epilogue};
         // The policy's plan, a prefill chunk's, or a decode step's for the vocabulary head's fp32 rows.
-        const LinearConfig policy = (logits ? decodeLinear : linear).plan(w, ring.front()).configuration();
+        const LinearConfig policy = (logits ? decodeLinear : linear).plan(w, stock).configuration();
         const LinearConfig config{.tile = LinearTile::GgufPrefill};
         if (!logits)
           cases.push_back({"R" + std::to_string(rows), "prefill", Linear::plan(w, config, FloatOutput::BFloat16),
                            config == policy, {}});
-        if (!logits && std::all_of(images.begin(), images.end(),
-                                   [](const Image &i) { return quant_prefill_int8_format(i.format); })) {
+        if (!logits && ring.front().q4kPrefill() && policy.tile == LinearTile::GgufMatrix)
+          cases.push_back({"R" + std::to_string(rows), "matrix", Linear::plan(w, policy, destination), true, {}});
+        const bool regular = std::ranges::all_of(images, [](const Image &i) { return quant_prefill_int8_format(i.format); });
+        if (!logits && (regular || ring.front().q4kPrefill())) {
           const LinearConfig int8{.tile = LinearTile::GgufPrefillInt8};
           cases.push_back({"R" + std::to_string(rows), "prefill int8", Linear::plan(w, int8, FloatOutput::BFloat16),
                            int8 == policy, {}});
@@ -351,9 +360,9 @@ int main(int argc, char **argv) {
         // Chunks of more rows on the decode tiles in two passes, each on the device policy's plan of its rows
         // (passes64), as the vocabulary head runs a decode step past them.
         if (rows > kMaximumDecodeTileRows) {
-          const LinearPlan first = linear.plan({{N, K}, kMaximumDecodeTileRows, epilogue}, ring.front());
+          const LinearPlan first = linear.plan({{N, K}, kMaximumDecodeTileRows, epilogue}, stock);
           cases.push_back({"R" + std::to_string(rows), "passes64", first, false, {}, false,
-                           linear.plan({{N, K}, rows - kMaximumDecodeTileRows, epilogue}, ring.front())});
+                           linear.plan({{N, K}, rows - kMaximumDecodeTileRows, epilogue}, stock)});
         }
         // Chunks the staged tile or its row groups hold (stagedRowGroups) on them too, on a decode step's walk, at
         // every split; a decode step's plan marked ^.

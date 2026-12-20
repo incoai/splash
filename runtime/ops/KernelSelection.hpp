@@ -46,6 +46,9 @@ struct UnitFormats final {
   // Projection::keepDecodeMatrix. Shape-only scratch planning already
   // covers both tiles past the first matrix group (decodeConfigurations).
   bool keepDecodeMatrix = false;
+  // One projection at least is Muse Glimmer's verified uniform Q4_K
+  // (Projection::q4kPrefill), of a shape a candidate (arena bounds).
+  bool q4kPrefill = false;
   bool operator==(const UnitFormats &) const = default;
 };
 // The formats of the projections of a plan (a gate/up plan's up and gate).
@@ -78,6 +81,10 @@ struct SplitChoice final {
 // (ProjectionCalibration::prefillDecodeTileRows), past which a prefill chunk's
 // plan may run the int8 prefill tile, whatever its unit.
 [[nodiscard]] uint32_t decodeTileRows(const ProjectionCalibration &p, StepKind step) noexcept;
+// Whether a uniform Q4_K chunk of `w` (UnitFormats::q4kPrefill) fills enough
+// of the int8 prefill tile's grid to run it (ProjectionCalibration::q4kInt8FromTiles),
+// and over a deep K no short tail past one wave (q4kInt8TailInputs).
+[[nodiscard]] bool q4kInt8Fills(const KernelCalibration &calibration, LinearWorkload w) noexcept;
 // Whether a bf16 plan of `rows` rows of `matrix` runs the prefill tile rather
 // than the matrix tile, on a device that runs that one (MatmulLanes::Quads), a
 // decode step's or a prompt chunk's alike (MatrixLaw): never in one row group

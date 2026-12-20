@@ -6,6 +6,7 @@
 #include "metal/abi/Gguf.h"
 #include "metal/kernels/common/gguf_tile.h"
 #include "metal/kernels/common/matmul_lanes.h"
+#include "metal/kernels/common/quant_formats.h"
 
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
 #include <metal_stdlib>
@@ -67,7 +68,7 @@ __attribute__((always_inline)) inline void int8_group_sums(device const uchar *w
   static_assert(Fragments <= 2, "a fragment's int32 sums are acc0 or acc1");
   // The codes' width; an affine format's group of 64 holds one s and z, Q8_0's 32-groups a d each.
   constexpr bool kAffine = quant_affine_format(F);
-  constexpr int BITS = kAffine ? int(quant_affine_bits(F)) : 8;
+  constexpr int BITS = F == GGUF_FMT_Q4K ? 4 : kAffine ? int(quant_affine_bits(F)) : 8;
   constexpr uint T = QUANT_TILE_ROWS;
   const uint plane_groups32 = plane_input_size / 32, plane_units = plane_input_size / GGUF_PREFILL_INT8_GROUP;
   // The lane's place, which its folds read the scales of: taking the destination's from get_multidimensional_index
@@ -151,7 +152,51 @@ __attribute__((always_inline)) inline void int8_group_sums(device const uchar *w
     }
   };
 
-  if constexpr (BITS == 8) {
+  if constexpr (F == GGUF_FMT_Q4K) {
+    // Dense, unsplit only. The loader verified that every superblock repeats
+    // one pair eight times. Each lane reads one column and shares its exact
+    // fp32 coefficients across the four af4g64 products of the block.
+    device const uint4 *headers = (device const uint4 *)meta +
+        ulong(column0 / T) * (plane_input_size / 256) * T + column0 % T + lane;
+    for (uint block = 0; block < g_end / 4; ++block) {
+      const QuantCoef pair = quant_k4_coef(headers[ulong(block) * T], 0);
+      float4 s0, s1, z0, z1;
+#pragma unroll
+      for (ushort i = 0; i < 4; ++i) {
+        s0[i] = simd_shuffle(pair.s.x, coord.x + i);
+        z0[i] = simd_shuffle(pair.m.x, coord.x + i);
+        s1[i] = simd_shuffle(pair.s.x, coord.x + i + 16);
+        z1[i] = simd_shuffle(pair.m.x, coord.x + i + 16);
+      }
+#pragma clang loop unroll(disable)
+      for (uint g = 4 * block; g < 4 * block + 4; ++g) {
+        uint2 wv[4];
+#pragma unroll
+        for (int q = 0; q < 4; ++q)
+          wv[q] = *((device const uint2 *)(wl0 + (ulong(2 * g) * T + 8 * q) * 16));
+        Coefficients c;
+        coefficients(g, c);
+#pragma unroll
+        for (int t = 0; t < 4; ++t) {
+#pragma unroll
+          for (int q = 0; q < 4; ++q) {
+            const char4 quad = as_type<char4>((wv[q][t >> 1] >> (4 * (t & 1))) & 0x0f0f0f0fu);
+            ct_b[q * 4] = quad.x; ct_b[q * 4 + 1] = quad.y; ct_b[q * 4 + 2] = quad.z; ct_b[q * 4 + 3] = quad.w;
+          }
+#pragma unroll
+          for (int f = 0; f < Fragments; ++f) step(f, g * GGUF_PREFILL_INT8_GROUP + cx * 16 + t * 4, t == 0);
+        }
+#pragma unroll
+        for (int e = 0; e < kInt8Elements; ++e) {
+          const int r = (e & 7) >> 2;
+          const float s = (e >> 3) ? s1[e & 3] : s0[e & 3], z = (e >> 3) ? z1[e & 3] : z0[e & 3];
+#pragma unroll
+          for (int f = 0; f < Fragments; ++f)
+            sums[f][e] = fma(c.sa[f][r].x * s, float(f ? acc1[e] : acc0[e]), fma(z, c.sa[f][r].y, sums[f][e]));
+        }
+      }
+    }
+  } else if constexpr (BITS == 8) {
     static_assert(!Early, "an 8-bit format's coefficients load at its fold, and Q8_0's scales before its steps");
     // Q8_0's planes, which af8g64 keeps its codes in: records of 32 codes, chunk c at bytes 8c .. 8c + 7 (slots
     // 8c .. 8c + 7). Steps 2h and 2h + 1 of a 64-input group take its 32-group h alone, lane column x its chunk x,
