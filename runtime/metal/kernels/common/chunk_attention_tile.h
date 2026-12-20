@@ -279,6 +279,63 @@ inline SplashChunkPart splash_chunk_part(constant SplashAttentionChunkParams &ch
   return result;
 }
 
+// A page's scores of Muse Glimmer's INT8 weights (Int8PV) on a plain step,
+// over four 32-input slices of 16x32x32 fragments, each page operand loaded
+// once for both halves of the rows. The integer products and their order are
+// the 16-input fragments', so the scores' bits too; a layer of 1,024 rows after
+// 32K to 512K tokens took 2-4% less on the 64-core M5 Ultra.
+template <class Key, class Scores>
+__attribute__((always_inline)) inline void splash_chunk_qk32(threadgroup const int8_t *queries,
+                                                             device const Key *keys, ushort2 at,
+                                                             thread Scores &scores) {
+  constexpr auto set = matmul2d_descriptor(16, 32, 32, false, true, false, matmul2d_descriptor::mode::multiply);
+  constexpr auto add =
+      matmul2d_descriptor(16, 32, 32, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+  matmul2d<set, execution_simdgroup> start;
+  matmul2d<add, execution_simdgroup> accumulate;
+  auto q = start.template get_left_input_cooperative_tensor<int8_t, int8_t, int>();
+  auto k = start.template get_right_input_cooperative_tensor<int8_t, int8_t, int>();
+  auto lo = start.template get_destination_cooperative_tensor<decltype(q), decltype(k), int>();
+  auto hi = start.template get_destination_cooperative_tensor<decltype(q), decltype(k), int>();
+#pragma unroll
+  for (ushort d = 0; d < 128; d += 32) {
+#pragma unroll
+    for (ushort t = 0; t < 2; ++t)
+#pragma unroll
+      for (ushort j = 0; j < 4; ++j) {
+        const char4 v = *reinterpret_cast<device const char4 *>(keys + (at.y + 8 * j) * 128 + d + 16 * t + at.x);
+#pragma unroll
+        for (ushort i = 0; i < 4; ++i)
+          k[4 * (4 * t + j) + i] = v[i];
+      }
+    // Rows base to base + 15 into out, the two halves laid consecutively in
+    // the 32-row scores as MatmulLaneQuads holds them.
+    const auto half_rows = [&](ushort base, thread auto &out) __attribute__((always_inline)) {
+#pragma unroll
+      for (ushort t = 0; t < 2; ++t)
+#pragma unroll
+        for (ushort r = 0; r < 2; ++r) {
+          const char4 v = *reinterpret_cast<threadgroup const char4 *>(
+              queries + (base + at.y + 8 * r) * 128 + d + 16 * t + at.x);
+#pragma unroll
+          for (ushort i = 0; i < 4; ++i)
+            q[4 * (2 * t + r) + i] = v[i];
+        }
+      if (d == 0)
+        start.run(q, k, out);
+      else
+        accumulate.run(q, k, out);
+    };
+    half_rows(0, lo);
+    half_rows(16, hi);
+  }
+#pragma unroll
+  for (ushort i = 0; i < 16; ++i) {
+    scores[i] = lo[i];
+    scores[i + 16] = hi[i];
+  }
+}
+
 // Split `split` of a part (`part`), of dispatch sequence s and KV head kv_head,
 // over its pages. A part that writes rows puts them in the
 // out-projection's input as a reduce does: gated by its query head's gate in
@@ -434,6 +491,9 @@ inline void splash_attention_chunk_split(
   // shape), at most 4%.
   const auto step = [&](uint first, bool raise, auto general) __attribute__((always_inline)) {
     constexpr bool General = decltype(general)::value;
+    // Int8PV's plain steps score in K32 slices and sum their weights past the
+    // products (2-4% less at 32K-512K tokens, the same bits).
+    constexpr bool Int8PVPlain = Int8PV && !General;
     const uint page = first + simd_group;
     const bool held = !General || page < page_end;
     SplashKvPageTensors<CacheElement> tensors{};
@@ -442,7 +502,9 @@ inline void splash_attention_chunk_split(
     if (held) {
       tensors = addressing.page(page_table[page]);
       auto keys = key_tokens(tensors.keys);
-      if constexpr (Int8PV) {
+      if constexpr (Int8PVPlain) {
+        splash_chunk_qk32(int8_pv_queries, tensors.keys, at, scores);
+      } else if constexpr (Int8PV) {
         auto int8_pv_rows = pv_query_rows();
         qk.run(int8_pv_rows, keys, scores);
       } else
@@ -581,6 +643,8 @@ inline void splash_attention_chunk_split(
           scratch.weights.scales[simd_group * M + y + 8 * r] = peak;
       }
       threadgroup_barrier(mem_flags::mem_threadgroup);
+      if constexpr (Int8PVPlain)
+        splash_chunk_reduce_weights<M>(scratch, added, at, simd_group);
 #pragma unroll
       for (ushort r = 0; r < OwnRows; ++r) {
         const ushort row = y + 8 * r;
@@ -598,11 +662,13 @@ inline void splash_attention_chunk_split(
                                                    x) = char4(fma(folded[r][j], Few(inverse), Few(0.5f)));
       }
     }
-    splash_chunk_reduce_weights<M>(scratch, added, at, simd_group);
+    if constexpr (!Int8PVPlain)
+      splash_chunk_reduce_weights<M>(scratch, added, at, simd_group);
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (!raise && splash_chunk_raises<M>(scratch))
       return false;
-    splash_chunk_sum_weights<M>(scratch, thread_index);
+    if constexpr (!Int8PVPlain)
+      splash_chunk_sum_weights<M>(scratch, thread_index);
     if constexpr (Int8PV) {
       constexpr auto acc_descriptor =
           matmul2d_descriptor(M, 32, N, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
@@ -624,6 +690,9 @@ inline void splash_attention_chunk_split(
         auto codes = page_codes(p);
         accumulate.run(codes, values, product);
       }
+      // Independent of the products: between the last and its fold.
+      if constexpr (Int8PVPlain)
+        splash_chunk_sum_weights<M>(scratch, thread_index);
 #pragma unroll
       for (ushort r = 0; r < OwnRows; ++r)
 #pragma unroll
