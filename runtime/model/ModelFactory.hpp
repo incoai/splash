@@ -33,8 +33,8 @@ class QwenStateStorage;
 class SsdReaders;
 class VisionLoader;
 
-using TargetWeights =
-    std::variant<Qwen3_8Weights, Qwen3_6MoeWeights, Qwen4ExpWeights, FlintWeights, Inkling2LoopWeights>;
+using TargetWeights = std::variant<Qwen3_8Weights, Qwen3_6MoeWeights, Qwen4ExpWeights, FlintWeights,
+                                   Inkling2LoopWeights, MuseGlimmerWeights>;
 
 // How a model loads beside its descriptor: with streamedTableBytes, the rows
 // of a table the target's GGUF holds (model/ModelSizing.hpp) stream from its
@@ -47,12 +47,12 @@ using TargetWeights =
 // ExpertStoreOptions, --expert-memory). Other models load as without them.
 // Streamed weights read on `readers`, the engine's one pool of SSD readers,
 // which KV reads share. The target's 16-bit projections load as `weights`
-// says (gguf::float16Planes, --weights). With tableFileCache, a streamed MLX
-// table reads its scales and biases through the file cache while the host
-// has room for them (SparseRowStoreOptions::fileCache, --ple-file-cache).
+// says (gguf::float16Planes, --weights). A streamed table reads its rows as
+// tableFileCache asks of its format on this Mac (tableFileCacheOf,
+// SparseRowStoreOptions::fileCache, --ple-file-cache).
 struct ModelLoadOptions final {
   uint64_t streamedTableBytes = 0;
-  bool tableFileCache = false;
+  TableFileCache tableFileCache = TableFileCache::Auto;
   uint64_t expertMemoryBytes = 0;
   uint64_t expertFloorBytes = 0;
   double expertFloorShare = kExpertFloorShare;

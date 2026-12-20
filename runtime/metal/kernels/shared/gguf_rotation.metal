@@ -3,8 +3,11 @@
 // butterfly stages of strides below 32 pair values of one simdgroup, the others pass through threadgroup memory.
 #pragma clang fp reassociate(off)
 #include "metal/abi/Gguf.h"
+#include "metal/abi/Trellis.h"
+#include "metal/kernels/common/hadamard.h"
 #include "metal/kernels/common/gguf_embedding_formats.h"
 #include "metal/kernels/common/int8_activations.h"
+#include "metal/kernels/common/trellis_tile.h"
 #include <metal_stdlib>
 
 using namespace metal;
@@ -17,10 +20,7 @@ static_assert(GGUF_ROTATION_BLOCK == 1024, "kRotationScale is 1 / sqrt(GGUF_ROTA
 // The unnormalized transform of a block, v[i] being value tid + 256 i: each stage maps the pair (x, y) of values
 // `stride` apart to (x + y, x - y). The transformed block is left in `values`.
 inline void rotation_butterflies(float4 v, threadgroup float *values, uint tid) {
-  for (ushort stride = 1; stride < 32; stride *= 2) {
-    const float4 peer = simd_shuffle_xor(v, stride);
-    v = (tid & stride) ? peer - v : v + peer;
-  }
+  v = hadamard32(v, tid);
   for (uint i = 0; i < 4; ++i) values[tid + i * GGUF_ROTATION_THREADS] = v[i];
   threadgroup_barrier(mem_flags::mem_threadgroup);
   for (uint stride = 32; stride < GGUF_ROTATION_BLOCK; stride *= 2) {
@@ -58,9 +58,10 @@ kernel void gguf_rotate(device const bfloat *input [[buffer(0)]], device const c
 // each rotation block of a row quantized by the int8-activation rule (kernels/common/int8_activations.h), in the
 // tiles' stage order (gguf_decode_int8_position), each row group's p.rows rows (ops::int8RowGroups) their codes then
 // their scales. Grid (width / GGUF_ROTATION_BLOCK, rows of a group, row groups), as the int8 tiles' row groups, which
-// function constant 0 gives (the host sets it on every dispatch): a pipeline of one group takes no group offsets (on a
-// 20-core M5 Pro they took a Ternary-Bonsai 16-row cycle's rotations 1.73 ms against 1.7.0's 1.58-1.69).
-constant uint kInt8RowGroups [[function_constant(0)]];
+// function constant GGUF_CONSTANT_INT8_ROW_GROUPS gives (the host sets it on every dispatch): a pipeline of one group
+// takes no group offsets (on a 20-core M5 Pro they took a Ternary-Bonsai 16-row cycle's rotations 1.73 ms against
+// 1.7.0's 1.58-1.69).
+constant uint kInt8RowGroups [[function_constant(GGUF_CONSTANT_INT8_ROW_GROUPS)]];
 kernel void gguf_rotate_int8(device const bfloat *input [[buffer(0)]], device const char *signs [[buffer(1)]],
                              device uchar *output [[buffer(2)]], constant GgufRotationInt8Params &p [[buffer(3)]],
                              uint3 group [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
@@ -132,3 +133,34 @@ kernel void gguf_embed_rotated_pq20(device const uint *tokens [[buffer(0)]], dev
     output[ulong(group.y) * p.hidden + column + j] = bfloat(values[j] * kRotationScale * float(signs[column + j]));
   }
 }
+
+// An oQh tensor's input rotation (ops::InputRotation with bit signs, metal/abi/Trellis.h): H (D x) / sqrt(Block) of
+// each block of a row (trellis_rotate_block) in bf16, and for the plans of an fp32 destination (`_f32`) the low parts
+// `low_offset` bytes past the rows, and the block sums of the rows, `sums_offset` bytes past them, for the codes whose
+// centre the tiles correct. Grid (width / Block, rows), trellis_rotation_threads(Block) threads.
+#define GGUF_ROTATE_BITS_AS(Name, Block, Split)                                                                      \
+  kernel void Name(device const bfloat *input [[buffer(0)]], device const uint *signs [[buffer(1)]],                 \
+                   device uchar *output [[buffer(2)]], constant TrellisRotationParams &p [[buffer(3)]],             \
+                   uint2 group [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {        \
+    threadgroup float values[Block];                                                                                  \
+    threadgroup float partial[trellis_rotation_threads(Block) / 32];                                                  \
+    const uint column = group.x * Block;                                                                              \
+    const ulong row = ulong(group.y) * p.width + column;                                                              \
+    const float sum = trellis_rotate_block<Block, Split>(                                                             \
+        [&](uint j) { return float(input[row + j]); }, signs, column, reinterpret_cast<device bfloat *>(output) + row, \
+        reinterpret_cast<device bfloat *>(output + p.low_offset) + row, tid, values, partial);                       \
+    if (tid == 0)                                                                                                     \
+      reinterpret_cast<device float *>(output + p.sums_offset)[ulong(group.y) * (p.width / Block) + group.x] = sum;  \
+  }
+#define GGUF_ROTATE_BITS(Block)                                                                                       \
+  GGUF_ROTATE_BITS_AS(gguf_rotate_bits_b##Block, Block, false)                                                        \
+  GGUF_ROTATE_BITS_AS(gguf_rotate_bits_f32_b##Block, Block, true)
+GGUF_ROTATE_BITS(64)
+GGUF_ROTATE_BITS(128)
+GGUF_ROTATE_BITS(256)
+GGUF_ROTATE_BITS(512)
+GGUF_ROTATE_BITS(1024)
+GGUF_ROTATE_BITS(2048)
+GGUF_ROTATE_BITS(4096)
+#undef GGUF_ROTATE_BITS
+#undef GGUF_ROTATE_BITS_AS

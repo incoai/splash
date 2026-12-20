@@ -99,6 +99,30 @@ void testColdRequestReportsTheBlocksItReadFromTheCache() {
           "a cold request did not report the cached blocks it read");
 }
 
+// The initial mask can itself end a request. It selects from the saved
+// prompt row without reading the pages swapped in after prefill.
+void testInitialMaskDefersCountingSwappedPagesUntilDecode() {
+  test::EngineHarness h({.pages = 64});
+  std::vector<uint32_t> prompt(100, 7);
+  h.engine.submit(request(1, prompt));
+  h.runUntilIdle();
+  auto next = constrainedRequest(2);
+  std::fill(prompt.begin() + 69, prompt.end(), 9);
+  next.prompt = prompt;
+  h.engine.submit(std::move(next));
+  h.runUntil([&] { return h.events.maskRequests.size() == 1; }, "missing initial mask");
+  const std::array<uint32_t, 1> mask{1};
+  h.engine.provideMask(2, mask, {});
+  require(h.tick() && h.engine.commandInFlight() && !h.engine.snapshot().deduplicatedKvTokens,
+          "initial selection counted pages before reading them");
+  h.runUntil([&] { return h.events.maskRequests.size() == 2; }, "missing verify mask");
+  h.engine.provideMask(2, mask, {});
+  h.runUntilIdle();
+  require(h.events.deduplicatedTokens.at(2) == 2 * KvCache::pageTokens &&
+              h.engine.snapshot().deduplicatedKvTokens == 2 * KvCache::pageTokens,
+          "the first forward did not count the swapped pages exactly once");
+}
+
 // Requests of different cache salts share nothing: concurrent ones each
 // compute their prefix instead of waiting for another's state, and a later
 // one restores only a state of its own salt and swaps no other salt's
@@ -1974,6 +1998,323 @@ void testImageSpansKeyPrefixIdentity() {
           "image request lifecycle did not complete cleanly");
 }
 
+// A request can wait first for the only lane, then for the pixels it
+// needs. Only its request deadline wakes the loop while it waits for input.
+void testWaitingForPixelsEndsTheLaneRetry() {
+  for (const bool cancel : {false, true}) {
+    test::EngineHarness h({.pages = 128, .shape = [](Executor &m) { m.lanes = 1; }});
+    auto text = h.request(1, std::vector<uint32_t>(65, 11));
+    text.maxNewTokens = 12;
+    h.engine.submit(std::move(text));
+    static_cast<void>(h.tick());
+    auto image = h.request(2, std::vector<uint32_t>(65, 248056));
+    const double deadline = image.deadlineMilliseconds;
+    image.images = {{8, 16, 8, 8, 0x1111, 0x2222}};
+    image.images[0].pixelsOmitted = true;
+    const uint64_t bytes = image.images[0].pixelBytes(ops::kImagePatchPixels);
+    h.engine.submit(std::move(image));
+    h.runUntil([&] { return h.events.completedCount == 1; }, "the first request did not finish");
+    require(h.events.pixelRequests.empty(), "the image did not wait for the lane");
+    static_cast<void>(h.tick());
+    require(h.events.pixelRequests.size() == 1, "the queued request did not ask for its pixels");
+    for (const double elapsed : {1., kResourceRetryBackoffMilliseconds}) {
+      h.advanceTo(h.now() + elapsed);
+      require(!h.tick() && h.engine.nextWakeupMilliseconds() == deadline,
+              "an obsolete lane retry woke a request waiting for pixels");
+    }
+    if (cancel)
+      h.engine.cancel(2, h.now());
+    h.engine.providePixels(2, 0, std::vector<uint8_t>(bytes, 1));
+    h.runUntilIdle();
+    require(h.events.pixelRequests.size() == 1 && h.engine.snapshot().completed == (cancel ? 1u : 2u) &&
+                h.engine.snapshot().cancelled == (cancel ? 1u : 0u),
+            "a pixel frame woke the wrong request");
+  }
+}
+
+// A higher priority request can take the lane once its pixels arrive.
+void testAnImageWaitsForPixelsBeforePreempting() {
+  test::EngineHarness h({.pages = 128, .shape = [](Executor &m) { m.lanes = 1; }});
+  h.model.decodeFinishes = false;
+  auto text = h.request(1, std::vector<uint32_t>(65, 11));
+  text.priority = RequestPriority::Background;
+  text.maxNewTokens = 16;
+  h.engine.submit(std::move(text));
+  h.runUntil([&] { return h.events.outputs.contains(1); }, "background decode never began");
+  auto image = h.request(2, std::vector<uint32_t>(65, 248056));
+  image.priority = RequestPriority::Foreground;
+  image.images = {{8, 16, 8, 8, 0x1111, 0x2222}};
+  image.images[0].pixelsOmitted = true;
+  const uint64_t bytes = image.images[0].pixelBytes(ops::kImagePatchPixels);
+  h.engine.submit(std::move(image));
+  h.runUntil([&] { return !h.events.pixelRequests.empty(); }, "the image never requested its pixels");
+  const auto sent = h.events.outputs.at(1).size();
+  h.runUntil([&] { return h.events.outputs.at(1).size() > sent; }, "the pixel wait blocked the resident");
+  require(!h.engine.snapshot().prioritySuspensions, "a request without pixels preempted the resident");
+  h.engine.providePixels(2, 0, std::vector<uint8_t>(bytes, 1));
+  h.runUntilIdle();
+  require(h.engine.snapshot().prioritySuspensions == 1 && h.events.completedCount == 2 &&
+              h.events.outputs.at(1).size() == 16,
+          "the ready image did not run before the background reply finished");
+}
+
+// A request holds none of an image's pixels until the engine asks for them:
+// one whose restored prefix holds the image reads none and starts from it.
+// Where the cache holds no such prefix, under another salt or after another
+// prompt, the engine asks once for the pixels of the images past what it
+// restores, before it takes a lane or a page, and starts once they are there;
+// those that come before it asks spare it the ask. Pixels of another size, or
+// of a span the request does not have, fail it (invalid_image_pixels); those
+// of a request that ended are let go.
+void testTheEngineAsksForTheImagePixelsItsStartNeeds() {
+  test::EngineHarness h({.pages = 32});
+  Events &events = h.events;
+  Executor &model = h.model;
+  engine::Engine &engine = h.engine;
+  const std::vector<uint32_t> prompt(65, 248056);
+  const ImageSpan image{8, 16, 8, 8, 0x1111, 0x2222};
+  const std::vector<uint8_t> pixels(image.pixelBytes(splash::ops::kImagePatchPixels), 1);
+  auto withImage = [&](uint64_t id, bool held, const std::vector<uint32_t> &tokens) {
+    EngineRequest result = h.request(id, tokens);
+    result.images = {image};
+    result.images[0].pixelsOmitted = !held;
+    if (held)
+      result.imagePixels = pixels;
+    return result;
+  };
+  // The engine asks for request `id`'s image, once, and waits holding nothing.
+  const auto asks = [&](uint64_t id, const char *what) {
+    for (uint32_t tick = 0; tick < 4; ++tick)
+      static_cast<void>(h.tick());
+    require(events.pixelRequests == std::vector<std::pair<uint64_t, std::vector<uint32_t>>>{{id, {0}}} &&
+                model.requests.empty() && engine.snapshot().resources.pool.pagesActive == 0 &&
+                !engine.commandInFlight() && events.failures.empty(),
+            what);
+    events.pixelRequests.clear();
+  };
+
+  engine.submit(withImage(1, true, prompt));
+  h.runUntilIdle();
+  require(events.completedCount == 1 && events.starts[0] == 0 && events.pixelRequests.empty(),
+          "the image's first request did not run cold on the pixels it held");
+  // It needs none.
+  engine.submit(withImage(2, false, prompt));
+  h.runUntilIdle();
+  require(events.completedCount == 2 && events.starts[1] == 64 && model.lastRestoredTokens == 64 &&
+              events.pixelRequests.empty(),
+          "a request without the pixels of a cached image did not start from its prefix");
+
+  EngineRequest salted = withImage(3, false, prompt);
+  salted.cacheSalt = {7, 0};
+  engine.submit(std::move(salted));
+  asks(3, "another salt's request did not ask for the image's pixels before it started");
+  engine.providePixels(3, 0, pixels);
+  h.runUntilIdle();
+  require(events.completedCount == 3 && events.starts[2] == 0 && events.failures.empty(),
+          "the request did not start once its image's pixels were there");
+
+  std::vector<uint32_t> other = prompt;
+  other[0] = 7;
+  engine.submit(withImage(4, false, other));
+  asks(4, "another prompt's request did not ask for the image's pixels before it started");
+  engine.providePixels(4, 0, std::vector<uint8_t>(pixels.size() - 1, 1));
+  h.runUntilIdle();
+  require(events.failures == std::vector<std::string>{"invalid_image_pixels"} && model.requests.empty() && idle(engine),
+          "pixels not of the image's size did not fail the request");
+  events.failures.clear();
+  engine.providePixels(4, 0, pixels);
+  engine.submit(withImage(5, false, other));
+  asks(5, "a request did not ask for the image's pixels again");
+  engine.providePixels(5, 1, pixels);
+  h.runUntilIdle();
+  require(events.failures == std::vector<std::string>{"invalid_image_pixels"} && events.completedCount == 3,
+          "pixels of a span the request does not have did not fail it");
+  engine.submit(withImage(6, false, other));
+  engine.providePixels(6, 0, pixels);
+  h.runUntilIdle();
+  require(events.completedCount == 4 && events.pixelRequests.empty(),
+          "pixels that came before the engine asked for them did not spare it the ask");
+  const engine::EngineSnapshot counted = engine.snapshot();
+  require(counted.submitted == 6 && counted.completed == 4 && counted.failed == 2 && counted.pixelsRequested == 3,
+          "the engine did not count the images whose pixels it asked for");
+}
+
+// Charge a whole transfer before asking, including duplicate images, and
+// leave foreground starts independent of a slow background sender.
+void testPixelStagingBoundsPendingStarts() {
+  const ImageSpan image{8, 16, 8, 8, 0x1111, 0x2222};
+  const uint64_t bytes = image.pixelBytes(ops::kImagePatchPixels);
+  test::EngineHarness h({.engine = {.pixelStagingBytes = 2 * bytes}});
+  auto &engine = h.engine;
+  auto &events = h.events;
+  const auto submit = [&](uint32_t id, uint32_t count, RequestPriority priority) {
+    auto value = h.request(id, std::vector<uint32_t>(97, id));
+    value.priority = priority;
+    for (uint32_t i = 0; i < count; ++i) {
+      auto &span = value.images.emplace_back(image);
+      span.offset += i * 32;
+      span.pixelsOmitted = true;
+    }
+    engine.submit(std::move(value));
+    static_cast<void>(h.tick());
+  };
+  const std::vector<uint8_t> pixels(bytes, 1);
+  submit(1, 3, RequestPriority::Normal);
+  require(events.failures == std::vector<std::string>{"limit_exceeded"} && !events.failureDetails.back().second &&
+              events.pixelRequests.empty(),
+          "an oversized cold start requested pixels or invited a retry");
+  submit(2, 2, RequestPriority::Background);
+  engine.providePixels(2, 1, pixels);
+  submit(3, 1, RequestPriority::Normal);
+  require(events.pixelRequests.size() == 1 && events.failures.size() == 2 &&
+              events.failures.back() == "image_staging_busy" && events.failureDetails.back().second,
+          "a partial transfer did not reserve all its pixels or refused a retry");
+  submit(4, 2, RequestPriority::Foreground);
+  require(events.pixelRequests.size() == 2 && events.pixelRequests.back().first == 4,
+          "a slow background sender held up a foreground start");
+  engine.providePixels(4, 0, pixels);
+  engine.providePixels(4, 1, pixels);
+  h.runUntil([&] { return events.outputs.contains(4); }, "foreground did not finish beside a partial transfer");
+  engine.cancel(2, h.now());
+  engine.providePixels(2, 0, pixels);
+  submit(5, 2, RequestPriority::Normal);
+  require(events.pixelRequests.size() == 3 && events.pixelRequests.back().first == 5,
+          "cancellation left the image budget occupied");
+  engine.providePixels(5, 0, {});
+  submit(6, 2, RequestPriority::Normal);
+  require(events.pixelRequests.size() == 4 && events.pixelRequests.back().first == 6,
+          "a failed transfer did not release the image budget");
+  engine.providePixels(6, 1, pixels);
+  engine.providePixels(6, 0, pixels);
+  h.runUntilIdle();
+  require(engine.snapshot().completed == 2 && engine.snapshot().cancelled == 1 && events.failures.size() == 3 &&
+              events.failures.back() == "invalid_image_pixels",
+          "a retry after the partial transfer did not finish");
+}
+
+// A start stages all of its images' pixels at once, a video's groups too:
+// with the staging of a tower that takes video (pixelStagingFor), the
+// engine asks for a 5-minute 720p video's 300 groups of two 48 x 84-patch
+// frames, 1,422,489,600 bytes; with a tower's that takes none, 256 MiB,
+// it refuses them.
+void testVideoTowerStagesAWholeVideo() {
+  constexpr uint64_t video = 600ULL * 256 * 56 * 56 * 3;
+  for (const uint32_t videoPool : {2U, 0U}) {
+    test::EngineHarness h({.engine = {.imagePatchPixels = 14,
+                                      .pixelStagingBytes = engine::pixelStagingFor(videoPool, video)}});
+    auto value = h.request(1, std::vector<uint32_t>(301, 7));
+    uint64_t bytes = 0;
+    for (uint32_t group = 0; group < 300; ++group) {
+      // Its pixels alone count here; a token a group keeps the prompt short.
+      ImageSpan span{group, 1, 48, 84, group + 1, 0x2222};
+      span.frames = 2;
+      span.pool = 2;
+      span.pixelsOmitted = true;
+      bytes += span.pixelBytes(14);
+      value.images.push_back(span);
+    }
+    require(bytes == 1'422'489'600, "the video's groups are not its pixels");
+    h.engine.submit(std::move(value));
+    static_cast<void>(h.tick());
+    if (videoPool)
+      require(h.events.failures.empty() && h.events.pixelRequests.size() == 1 &&
+                  h.events.pixelRequests.front().second.size() == 300,
+              "a tower that takes video did not ask for a whole video's groups");
+    else
+      require(h.events.failures == std::vector<std::string>{"limit_exceeded"} && h.events.pixelRequests.empty(),
+              "a tower that takes no video staged more than 256 MiB");
+  }
+}
+
+// Pixels that come in any order take their images' places: the start holds each image's in span order.
+void testAskedPixelsTakeTheirImagesPlaces() {
+  test::EngineHarness h({.pages = 32});
+  EngineRequest value = h.request(1, std::vector<uint32_t>(65, 248056));
+  value.images = {{8, 16, 8, 8, 0x1111, 0x2222}, {40, 16, 8, 8, 0x3333, 0x4444}};
+  for (ImageSpan &span : value.images)
+    span.pixelsOmitted = true;
+  const uint64_t bytes = value.images[0].pixelBytes(splash::ops::kImagePatchPixels);
+  h.engine.submit(std::move(value));
+  for (uint32_t tick = 0; tick < 4; ++tick)
+    static_cast<void>(h.tick());
+  require(h.events.pixelRequests == std::vector<std::pair<uint64_t, std::vector<uint32_t>>>{{1, {0, 1}}},
+          "the start did not ask for both images' pixels at once");
+  h.engine.providePixels(1, 1, std::vector<uint8_t>(bytes, 2));
+  for (uint32_t tick = 0; tick < 4; ++tick)
+    static_cast<void>(h.tick());
+  require(h.model.beginAttempts == 0, "the start began with one of the two images it asked for");
+  h.engine.providePixels(1, 0, std::vector<uint8_t>(bytes, 1));
+  h.runUntilIdle();
+  std::vector<uint8_t> expected(bytes, 1);
+  expected.resize(2 * bytes, 2);
+  require(h.events.completedCount == 1 && h.model.lastImagePixels == expected,
+          "the start did not hold its images' pixels in span order");
+}
+
+// A prompt's state its capture never got, refused for memory, leaves a request without the pixels of an image in
+// that prompt no prefix to restore: it asks for them before it claims anything, the memory ledger holds no claim of
+// it and the memory, the pages and the lane it never took stay as they were until they are there.
+void testACutCaptureLeavesAnOmittedImageItsPixelsToAskFor() {
+  test::EngineHarness h({.pages = 64, .pageBytes = 16, .memory = test::FakeMemory::Config{},
+                         .limits = {.limitBytes = 1 << 20}});
+  h.model.reservationRoom = [] { return false; };
+  EngineRequest first = h.request(1, std::vector<uint32_t>(65, 248056));
+  first.images = {{8, 16, 8, 8, 0x1111, 0x2222}};
+  first.imagePixels.assign(first.images[0].pixelBytes(splash::ops::kImagePatchPixels), 1);
+  EngineRequest second = first;
+  second.id = 2;
+  second.images[0].pixelsOmitted = true;
+  const std::vector<uint8_t> pixels = std::exchange(second.imagePixels, {});
+  h.engine.submit(std::move(first));
+  h.runUntilIdle();
+  require(h.events.completedCount == 1 && h.engine.snapshot().resources.stateCache.entries == 0,
+          "the prompt's state was captured");
+  const uint64_t held = h.memory->total();
+  const uint32_t pages = h.engine.snapshot().resources.pool.pagesAllocated;
+  h.engine.submit(std::move(second));
+  for (uint32_t tick = 0; tick < 4; ++tick)
+    static_cast<void>(h.tick());
+  require(h.events.pixelRequests == std::vector<std::pair<uint64_t, std::vector<uint32_t>>>{{2, {0}}} &&
+              h.model.requests.empty() && h.governor->ledger().claims().empty() && h.memory->total() == held &&
+              h.engine.snapshot().resources.pool.pagesAllocated == pages &&
+              h.engine.snapshot().resources.pool.pagesActive == 0,
+          "a request without its image's pixels took memory where no prefix held the image");
+  h.engine.providePixels(2, 0, pixels);
+  h.runUntilIdle();
+  require(h.events.completedCount == 2 && h.events.failures.empty() && h.events.starts.back() == 0,
+          "the request did not run once its image's pixels were there");
+}
+
+// A request without an image's pixels that comes while another prefills the
+// prefix it shares waits for it, as one with them does, and starts from it:
+// whether a request carries an image's pixels is not where their prefixes
+// differ.
+void testAWaiterWithoutAnImagesPixelsStartsFromTheSharedPrefix() {
+  ImageSpan a{40, 16, 8, 8, 0x1111, 0x2222};
+  const ImageSpan b{200, 16, 8, 8, 0x3333, 0x4444};
+  const ImageSpan c{200, 16, 8, 8, 0x5555, 0x6666};
+  test::EngineHarness h({.pages = 64});
+  Executor &model = h.model;
+  Events &events = h.events;
+  engine::Engine &engine = h.engine;
+  EngineRequest producer = request(1, std::vector<uint32_t>(289, 248056));
+  producer.images = {a, b};
+  producer.imagePixels.assign(2 * a.pixelBytes(splash::ops::kImagePatchPixels), 1);
+  EngineRequest waiter = request(2, std::vector<uint32_t>(289, 248056));
+  a.pixelsOmitted = true;
+  waiter.images = {a, c};
+  waiter.imagePixels.assign(c.pixelBytes(splash::ops::kImagePatchPixels), 1);
+  engine.submit(std::move(producer));
+  engine.submit(std::move(waiter));
+  static_cast<void>(tickAt(h, 0));
+  require(model.requests.size() == 1 && engine.snapshot().scheduler.waitingPrefix == 1,
+          "the request without the image's pixels did not wait for the shared prefix");
+  h.runUntilIdle();
+  require(events.starts.size() == 2 && events.starts[1] == 192 && events.completedCount == 2 &&
+              events.failedCount == 0,
+          "the request without the image's pixels did not start from the shared prefix");
+}
+
 // Two token-identical prompts share their prefix up to the block that holds
 // the start of the first image on which they differ: the later one waits for
 // the junction there and resumes from it.
@@ -2882,13 +3223,13 @@ void testBackToBackRequestsAboveStillPromoteAStarvedOne() {
 // a Background start promoted to Foreground waits for a lane, with none below
 // its own priority to take, and a Foreground start behind it takes a Normal
 // lane in its first pass, its prompt of 40 tokens, which joins the promoted
-// start's command, or of 600, too long to join it in the 512-row unit beside
-// the Foreground decode. On rc/1.7.5 only the first start that waited for a
-// lane sought one, and the Foreground start waited for a lane to end. On
-// 1.7.5 the 600-token one did: the promoted start led the plan, which left
-// it waiting for scheduling.
+// start's command, or of 540, too long to join it in the 512 rows G holds
+// beside the Foreground decode before any command was timed. On rc/1.7.5
+// only the first start that waited for a lane sought one, and the
+// Foreground start waited for a lane to end. On 1.7.5 one of 600 tokens did:
+// the promoted start led the plan, which left it waiting for scheduling.
 void testAStartBehindAPromotedOneTakesALaneBelowIt() {
-  for (const uint32_t prompt : {40u, 600u}) {
+  for (const uint32_t prompt : {40u, 540u}) {
     Starving s;
     for (uint64_t id = 2; id <= 4; ++id)
       s.submit(id, RequestPriority::Normal);
@@ -3119,8 +3460,8 @@ void testReplayFindsItsOwnBlocks() {
 // cached past the blocks it published: it reads the KV of the blocks it
 // restores there, which the other request computed, and counts it though it
 // started cold.
-void testResumePastItsBlocksCountsAnotherRequestsKv() {
-  test::EngineHarness h({.pages = 1024});
+void checkResumePastItsBlocks(uint32_t firstRows) {
+  test::EngineHarness h({.pages = 1024, .shape = test::commandShape(firstRows)});
   Executor &executor = h.model;
   Events &events = h.events;
   engine::Engine &engine = h.engine;
@@ -3135,7 +3476,7 @@ void testResumePastItsBlocksCountsAnotherRequestsKv() {
   engine.submit(std::move(background));
   double now = 1;
   tickUntil(h, now,
-            [&] { return !engine.commandInFlight() && executor.prefillRows == 2048; },
+            [&] { return !engine.commandInFlight() && executor.prefillRows == firstRows; },
             "the lane did not prefill its first chunk");
   // A Normal request of the same prompt suspends the lane, which resumes
   // only once that request has computed the prompt and completed.
@@ -3151,13 +3492,19 @@ void testResumePastItsBlocksCountsAnotherRequestsKv() {
               events.starts == std::vector<uint32_t>{0, 0} && events.completedCount == 2 &&
               events.failedCount == 0,
           "the lane did not resume from the Normal request's replay point");
-  // The Normal request read the lane's first chunk. The lane read the blocks
+  // The Normal request read only whole pages of the first chunk. The lane read the blocks
   // the Normal request computed past it: those it restored, and the last
   // one, which it computed and then found cached.
-  require(events.deduplicatedTokens.at(2) == 2048 &&
-              events.deduplicatedTokens.at(1) == prompt.size() - 2048 &&
+  const uint32_t published = firstRows / KvCache::pageTokens * KvCache::pageTokens;
+  require(events.deduplicatedTokens.at(2) == published &&
+              events.deduplicatedTokens.at(1) == prompt.size() - published &&
               engine.snapshot().deduplicatedKvTokens == prompt.size(),
           "a resume did not count the blocks another request computed");
+}
+
+void testResumePastItsBlocksCountsAnotherRequestsKv() {
+  checkResumePastItsBlocks(2048);
+  checkResumePastItsBlocks(2040);
 }
 
 void testPrefillCanCompleteTheRequest() {
@@ -3318,7 +3665,7 @@ void testInvalidConfigIsRefused() {
   refused([](EngineConfig &config) { config.spill.capable = true; },
           "a target that can spill needs its page and slot sizes");
   for (const double share : {-0.5, std::numeric_limits<double>::infinity(), std::numeric_limits<double>::quiet_NaN()})
-    refused([share](EngineConfig &config) { config.decodeShare = share; },
+    refused([share](EngineConfig &config) { config.scheduling.decodeShare = share; },
             "decode share must be nonnegative and finite");
 }
 
@@ -3436,6 +3783,8 @@ void testStopInFlightFinishesAfterTheCommand() {
 
 std::span<const test::TestCase> requestsTests() {
   static constexpr test::TestCase kTests[] = {
+      {"testAnImageWaitsForPixelsBeforePreempting", testAnImageWaitsForPixelsBeforePreempting},
+      {"testWaitingForPixelsEndsTheLaneRetry", testWaitingForPixelsEndsTheLaneRetry},
       {"testSpeculativeCountsStayWithEachConcurrentRequest", testSpeculativeCountsStayWithEachConcurrentRequest},
       {"testImpossibleSpeculativeCountsFailOnlyTheirOwnLane", testImpossibleSpeculativeCountsFailOnlyTheirOwnLane},
       {"testUnusableThinkingBudgetIsRefused", testUnusableThinkingBudgetIsRefused},
@@ -3443,6 +3792,8 @@ std::span<const test::TestCase> requestsTests() {
       {"testColdRequestReportsTheBlocksItReadFromTheCache", testColdRequestReportsTheBlocksItReadFromTheCache},
       {"testBlocksFoundCachedAfterTheLastCommandAreNotReported",
        testBlocksFoundCachedAfterTheLastCommandAreNotReported},
+      {"testInitialMaskDefersCountingSwappedPagesUntilDecode",
+       testInitialMaskDefersCountingSwappedPagesUntilDecode},
       {"testCacheSaltsShareNothing", testCacheSaltsShareNothing},
       {"testSharedPrefillRebuildsTheMissingJunctionOnce", testSharedPrefillRebuildsTheMissingJunctionOnce},
       {"testSharedPrefillReleasesDifferentJunctionsIndependently",
@@ -3508,6 +3859,13 @@ std::span<const test::TestCase> requestsTests() {
       {"testRetryPublishesNoStateInsideTheGenerationPrompt", testRetryPublishesNoStateInsideTheGenerationPrompt},
       {"testSharedJunctionEndsBeforeTheGenerationPrompt", testSharedJunctionEndsBeforeTheGenerationPrompt},
       {"testImageSpansKeyPrefixIdentity", testImageSpansKeyPrefixIdentity},
+      {"testTheEngineAsksForTheImagePixelsItsStartNeeds", testTheEngineAsksForTheImagePixelsItsStartNeeds},
+      {"testPixelStagingBoundsPendingStarts", testPixelStagingBoundsPendingStarts},
+      {"testVideoTowerStagesAWholeVideo", testVideoTowerStagesAWholeVideo},
+      {"testAskedPixelsTakeTheirImagesPlaces", testAskedPixelsTakeTheirImagesPlaces},
+      {"testACutCaptureLeavesAnOmittedImageItsPixelsToAskFor", testACutCaptureLeavesAnOmittedImageItsPixelsToAskFor},
+      {"testAWaiterWithoutAnImagesPixelsStartsFromTheSharedPrefix",
+       testAWaiterWithoutAnImagesPixelsStartsFromTheSharedPrefix},
       {"testSharedPrefillBoundaryStopsAtTheFirstDifferentImage",
        testSharedPrefillBoundaryStopsAtTheFirstDifferentImage},
       {"testOneRequestPublishesJunctionAndLatestReplayState", testOneRequestPublishesJunctionAndLatestReplayState},

@@ -94,9 +94,12 @@ StatusInputs representativeStatus() {
   engine.maximumContextTokens = 102400;
   require(memoryPlan.maximumContextTokens() > engine.maximumContextTokens,
           "context regression needs a model capacity larger than the limit");
-  engine.submitted = 3;
+  // As a start notes them (RuntimeResources): its lanes all run at once.
+  memoryPlan.noteConcurrentRequests(engine.maximumContextTokens);
+  engine.submitted = 4;
   engine.completed = 2;
   engine.timedOut = 1;
+  engine.pixelsRequested = 1;
   engine.cacheHits = 1;
   engine.coldMisses = 2;
   engine.reusedTokens = 64;
@@ -166,6 +169,9 @@ StatusInputs representativeStatus() {
   engine.resources.kvTier.copies = 64;
   engine.resources.adoption = {2, 96, 4096, 1};
   engine.writeBehind = {1, 5, 3, 0};
+  // A GPU share of 60%, whose waits held commands back 1.2 s in all.
+  engine.gpuSharePercent = 60;
+  engine.pausedMilliseconds = 1234.5;
   // Sliding windows, and a target whose KV can spill: a request spilled,
   // one converted and one's output was bounded.
   engine.resources.window =
@@ -190,6 +196,20 @@ StatusInputs representativeStatus() {
   engine.scheduler.abandonedPassCommands = 1;
   engine.scheduler.boundCuts = 1;
   engine.scheduler.indexPageConflicts = 2;
+  // Two of the units uncontended, two cut, a rest an overdue request led and
+  // a group's pass.
+  const auto units = [&](engine::UnitCause cause, uint64_t count, double milliseconds, uint64_t rows, uint64_t lanes,
+                         uint64_t overdue) {
+    engine.scheduler.units[static_cast<size_t>(cause)] = {
+        .milliseconds = {.count = count, .totalMilliseconds = count * milliseconds,
+                         .maximumMilliseconds = milliseconds, .p50Milliseconds = milliseconds,
+                         .p95Milliseconds = milliseconds, .p99Milliseconds = milliseconds},
+        .rows = rows, .lanes = lanes, .overdueLeaders = overdue, .longPromptMilliseconds = overdue * milliseconds};
+  };
+  units(engine::UnitCause::Uncontended, 2, 3400.0, 4096, 2, 0);
+  units(engine::UnitCause::Cut, 2, 480.0, 592, 2, 0);
+  units(engine::UnitCause::Rest, 1, 240.0, 408, 1, 1);
+  units(engine::UnitCause::GroupPass, 1, 450.0, 8192, 1, 0);
   engine.replans = 1;
   // Twelve ticks submitted a command, the longest after 1.75 ms of planning.
   engine.tickHostMilliseconds = {.count = 12, .totalMilliseconds = 4.5, .maximumMilliseconds = 1.75,
@@ -353,6 +373,8 @@ StatusInputs representativeStatus() {
   executorTelemetry.imageRowsBytes = 8;
   executorTelemetry.aneFfnReruns = 1;
   executorTelemetry.verifyBudget = true;
+  executorTelemetry.stepResidualMilliseconds[0] = 0.75;
+  executorTelemetry.stepResidualMilliseconds[3] = -1.25;
   const AneFfnSnapshot aneFfn{AneFfnSnapshot::State::Stopped,
                               "an evaluation did not complete within 2 s",
                               0.235,
@@ -455,11 +477,11 @@ void testCleanRuntimeStatus(const char *goldenPath) {
 // spilling target: the plan's kv_spill, readers not yet built, a Spill
 // request, the Neural Engine split serving, SSD writes closed and two warmup
 // steps memory-limited. A resident target with windows: no kv_spill or
-// kv.window, no host telemetry, the idle release off, the
-// split off, the streamed stores absent, SSD writes open, Metal failed with a
-// reason that needs escaping after it created two pipelines while serving,
-// YaRN, BF16 token-major KV, no requests, no ledger accounts and one warmup
-// step memory-limited.
+// kv.window, no host telemetry, the idle release off, the split off, the
+// streamed stores absent, SSD writes open, Metal failed with a reason that
+// needs escaping after it created two pipelines while serving, YaRN, BF16
+// token-major KV, no requests, no ledger accounts and one warmup step
+// memory-limited.
 std::vector<std::pair<const char *, StatusInputs>> statusVariants() {
   const StatusInputs representative = representativeStatus();
 
@@ -646,6 +668,14 @@ void testWarmupStepsReportMeasurementTruth() {
                   std::string::npos &&
               limited.find("\"decode_b1\":true") != std::string::npos,
           "single-lane status omitted or mislabeled memory-limited steps");
+  // A decode width the start does not measure is prepared without a step.
+  warmup.decodeBatches[1] = WarmupStepStatus::Prepared;
+  const std::string prepared = status();
+  require(prepared.find("\"decode_b2\":false") != std::string::npos &&
+              prepared.find("\"prepared_steps\":[\"decode_b2\"]") != std::string::npos &&
+              prepared.find("\"memory_limited_steps\":[\"decode_b3\",\"decode_b4\",\"composite_state_restore\"]") !=
+                  std::string::npos,
+          "a prepared decode width was reported as run, memory-limited or not listed");
 }
 
 void testMemoryPressureTelemetry() {
@@ -936,8 +966,10 @@ void testKvWindowStatus() {
 }
 
 // A streamed table's store (--ple-memory): null without one; with one its
-// memory, per use its stages, rows, hit rate and stage latencies, its reads,
-// prefetches and failure. An added field: the schema version stays.
+// memory, per use its stages, rows, hit rate, stages and rows read through
+// the file cache and stage latencies, its reads, prefetches, the spans it
+// reads through the file cache (null without them) and failure. An added
+// field: the schema version stays.
 void testStreamedTableStatus() {
   const auto memoryPlan = plan();
   const auto status = [&](const std::optional<model::SparseRowStats> &table) {
@@ -951,23 +983,29 @@ void testStreamedTableStatus() {
   table.cacheBytes = 2147483648;
   table.cacheCapacityRows = 18000000;
   table.cachedRows = 1200;
-  table.uses[1] = {10, 1280, 1000, 750, 250, {10, 12.5, 3.25, 1.024, 2.048, 4.096}};
+  table.uses[1] = {10, 1280, 1000, 750, 250, {10, 12.5, 3.25, 1.024, 2.048, 4.096}, 8, 6, 190};
   table.readBytes = 22500;
   table.prefetchRequestedRows = 32768;
   table.prefetchReadRows = 30000;
   table.poisoned = true;
   table.failure = "injected";
+  require(status(table).find("\"prefetch_dropped_rows\":0,\"file_cache\":null,\"poisoned\":true,") !=
+              std::string::npos,
+          "a streamed table that reads nothing through the file cache does not report null for it");
+  table.fileCache = model::CachedSpansStats{.bytes = 1279262720, .cached = true, .samples = 42, .drops = 1};
   const std::string json = status(table);
   require(json.find("\"streamed_table\":{\"table\":\"per_layer_token_embd.weight\",\"table_bytes\":28800138240,"
                     "\"cache_bytes\":2147483648,\"cache_capacity_rows\":18000000,\"cached_rows\":1200,"
                     "\"evictions\":0,\"prefill\":{\"stages\":0,") != std::string::npos &&
               json.find("\"decode\":{\"stages\":10,\"requested_rows\":1280,\"unique_rows\":1000,"
-                        "\"hit_rows\":750,\"read_rows\":250,\"hit_rate\":0.75,\"stage_ms\":{\"p50\":1.024,"
+                        "\"hit_rows\":750,\"read_rows\":250,\"hit_rate\":0.75,\"read_stages\":8,"
+                        "\"cached_stages\":6,\"cached_read_rows\":190,\"stage_ms\":{\"p50\":1.024,"
                         "\"p95\":2.048,\"p99\":4.096,\"max\":3.25,\"total\":12.5,\"samples\":10}}") !=
                   std::string::npos &&
               json.find("\"read_errors\":0,\"read_ms\":{\"p50\":0,\"p95\":0,\"p99\":0,\"max\":0,\"total\":0,"
                         "\"samples\":0},\"prefetch_requested_rows\":32768,") != std::string::npos &&
-              json.find("\"prefetch_read_rows\":30000,\"prefetch_dropped_rows\":0,\"poisoned\":true,"
+              json.find("\"prefetch_read_rows\":30000,\"prefetch_dropped_rows\":0,\"file_cache\":{\"bytes\":"
+                        "1279262720,\"cached\":true,\"samples\":42,\"drops\":1},\"poisoned\":true,"
                         "\"failure\":\"injected\"}") != std::string::npos &&
               json.find("\"schema_version\":8,") != std::string::npos &&
               json.find("\"weights_read_bytes\":22500,") != std::string::npos,

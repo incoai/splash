@@ -50,12 +50,13 @@
 // inkling2_target_fixture.py); --write-fixture writes the GGUF and the
 // prompt's ids (prompt.u32) the reference reads, to DIR.
 
+#include "Bfloat16.hpp"
 #include "Inkling2Fixtures.hpp"
 #include "TestCheckpoint.hpp"
+#include "TestChecks.hpp"
 #include "engine/MemoryGovernor.hpp"
 #include "engine/Types.hpp"
 #include "metal/MetalBackend.hpp"
-#include "model/Bfloat16.hpp"
 #include "model/Inkling2LoopSteps.hpp"
 #include "model/ModelFactory.hpp"
 #include "model/ModelSizing.hpp"
@@ -121,7 +122,7 @@ std::vector<uint32_t> prompt(uint32_t tokens) {
 
 // The fixture's draft, of one layer, reading the target layer ids `ids`.
 model::DFlashDraftLayout draftReading(const model::Inkling2LoopLayout &layout, std::span<const uint32_t> ids) {
-  return model::draftLayout(layout.hiddenSize, layout.vocabularySize, 1, 256, 10'000.0F, ids);
+  return model::draftLayout(layout.hiddenSize, layout.vocabularySize, 1, 256, 10'000.0F, ids, {}, layout.rmsEpsilon);
 }
 
 // The kCaptured ids from `first` on.
@@ -217,10 +218,31 @@ public:
 
   // Each prompt on its own lane, their rows in one prefill command (a chunk of
   // several sequences), then one decode step of every lane: each lane's
-  // logits after its prompt and after the token its prompt selected.
-  std::vector<std::array<std::vector<float>, 2>> runLanes(const std::vector<std::vector<uint32_t>> &prompts) {
+  // logits after its prompt and after the token its prompt selected. With
+  // `restoredScratch`, of a runtime that ran them once already, gave its step
+  // scratch back and took it again, as an idle engine does between requests
+  // (model::StepScratch).
+  std::vector<std::array<std::vector<float>, 2>> runLanes(const std::vector<std::vector<uint32_t>> &prompts,
+                                                          bool restoredScratch = false) {
     model::RuntimeContext context{backend_, model_, *pages_, *states_, operators_};
     model::Runtime executor(context);
+    if (restoredScratch) {
+      static_cast<void>(runLanes(executor, prompts));
+      model::WeightMemory *scratch = executor.stepScratch();
+      require(scratch && !scratch->released(), "the runtime names no step scratch to give back");
+      const uint64_t held = backend_.memoryStats().allocatedBytes;
+      scratch->release();
+      require(scratch->released() && backend_.memoryStats().allocatedBytes < held,
+              "the step scratch's release freed no memory");
+      require(scratch->restore(metal::admittedWithin) && !scratch->released(),
+              "the step scratch did not come back in one part");
+      require(backend_.memoryStats().allocatedBytes == held, "the step scratch came back at another size");
+    }
+    return runLanes(executor, prompts);
+  }
+
+  std::vector<std::array<std::vector<float>, 2>> runLanes(model::Runtime &executor,
+                                                          const std::vector<std::vector<uint32_t>> &prompts) {
     const auto lanes = static_cast<uint32_t>(prompts.size());
     std::vector<std::vector<uint32_t>> tables(lanes);
     BatchPlan prefill{.kind = WorkKind::Prefill, .decodeStage = DecodeStage::Regular};
@@ -517,7 +539,7 @@ public:
     Run result;
     const std::span<const uint16_t> captured = model::RuntimeInstrumentation::lastCapturedRows(executor, 0);
     result.captured.resize(captured.size());
-    std::ranges::transform(captured, result.captured.begin(), model::widenBfloat16);
+    std::ranges::transform(captured, result.captured.begin(), widenBfloat16);
     const std::span<const float> logits = model::RuntimeInstrumentation::lastLogits(executor, 0);
     result.logits.assign(logits.begin(), logits.end());
     executor.end(request.id);
@@ -586,56 +608,54 @@ Expected readExpected(const std::filesystem::path &directory, const model::Inkli
 // Each application's output against the fp32 reference, the engine's most
 // exact path (bf16 KV and activations): mean |engine - reference| over mean
 // |reference| at the sampled rows, at most its bound, twice what an M5 Pro
-// measured (2026-11-21); an M6, and both under shader validation, stay within
-// them. The references' own distance (the source's bf16 rounding against
-// fp32) grows on this fixture as the engine's does, 0.008 at application 0 to
-// 0.18 at 23, as the loop's later passes take the earlier ones' rounding
-// through their messages; a wrong plane or gate moves an application by far
-// more.
+// measured (2026-12-17); an M4, an M5 Max and an M6, and all four under shader
+// validation, stay within them. The reference's own distance (the source's
+// bf16 rounding against fp32) grows on this fixture as the engine's does, from
+// 0.008 at application 0 to 0.15 at 23, as the loop's later passes take the
+// earlier ones' rounding through their messages; the three applications whose
+// output no run captures (8, 14 and 23) are bound at twice it. A mix that reads
+// the newest stack plane's neighbour takes every application after the sixth to
+// 5 to 22 times its bound, and the q and k inputs' messages exchanged those
+// after the ninth to 1.3 to 2.2 times theirs.
 constexpr std::array<double, 24> kOutputBounds{
-    0.0161, 0.0205, 0.0223, 0.0281, 0.0296, 0.0321, 0.0404, 0.0456, 0.0459, 0.0770, 0.0775, 0.0961,
-    0.1665, 0.1846, 0.1844, 0.3472, 0.3059, 0.3280, 0.3765, 0.4390, 0.4584, 0.6012, 0.6439, 0.6661};
+    0.0165, 0.0196, 0.0204, 0.0245, 0.0295, 0.0313, 0.0345, 0.0373, 0.0364, 0.0834, 0.0971, 0.0930,
+    0.0829, 0.1003, 0.1090, 0.1796, 0.1894, 0.2083, 0.1905, 0.2032, 0.2463, 0.2558, 0.3018, 0.2978};
 // The final norm's rows, the final mix of the stack and the last
-// application's output through output_norm: twice what an M5 Pro measured
-// (0.216, 2026-11-22).
-constexpr double kFinalNormBound = 0.4324;
+// application's output through output_norm: twice what an M5 Pro measured.
+constexpr double kFinalNormBound = 0.2161;
 // The last row's logits against the reference's, and a run's against another
-// run of the same rows in other commands (KL). Rounding moved them by at most
-// 0.0028 (an M5 Pro and an M6, with and without shader validation: a
-// command's rows choose its tiles, and validation compiles the kernels
-// apart). A wrong stack plane or message gate moved the logits by 0.04 and
-// more; a second command that read nothing of the first by 0.19, and one
-// after other tokens in the three rows before the split by 0.06.
-constexpr double kLogitsBound = 0.02;
+// run of the same rows in other commands (KL): twice the most any of four Macs
+// (an M4, an M5 Pro, an M5 Max, an M6) measured, with this build and with each
+// of its benign changes below (0.0124, the M5 Max as it is; two commands
+// 0.0020 at most). In fp64 forwards of the same file the source's own rounding
+// moves them by 0.0023; one application's newest stack plane misread by 0.06
+// and more, every message's two states exchanged by 0.36, the FFN's gates on
+// the q inputs' messages by 0.11; and a second command that read nothing of
+// the first by 0.41, one after other tokens in the three rows before the split
+// by 0.03.
+constexpr double kLogitsBound = 0.025;
 // A lane of a several-lane command against its prompt alone, uninstrumented.
 // The lanes' joint prefill takes other tiles than a prompt's own command, and
-// its 1,000 rows run the message gates' tiled kernel where a prompt of at most
-// MessageGate::kFusedRows rows alone, and every decode step, runs the decode
-// step's fused gates (ops/MessageGate.hpp): other summation orders of the
-// same roundings, which this fixture carries through its 24 applications into
-// the lane's KV and states, which its decode step reads, and through its
-// near-tied routes into other experts. So a lane's KL measures how far an
-// order's rounding carries, not an op's accuracy, which the kernel tests hold
-// against fp64 (convolution_mix_kernels_test.mm's op precision test). The
-// bounds are twice the most that 1.7.4 (61806e7b) and its benign
-// perturbations, each one op's sums in another order, measured on a 10-core
-// M4 (Apple9), a 20-core M5 Pro (Apple10) and a 12-core M6 (Apple11), the
-// most of the four lanes' prefill / decode KL (2026-11-27):
+// its 1,000 rows other kernels and splits of the message gates than a short
+// prompt alone and a decode step (ops::MessageGate::plan): other summation
+// orders of the same roundings, which this fixture carries through its 24
+// applications into the lane's KV and states, which its decode step reads, and
+// through its near-tied routes into other experts. So a lane's KL measures how
+// far an order's rounding carries, not an op's accuracy, which the kernel
+// tests hold against fp64 (convolution_mix_kernels_test.mm's op precision
+// test). The bounds are twice the most that this build and its benign changes,
+// each one op's sums in another order, measured on the four Macs, the most of
+// the four lanes' prefill / decode KL (2026-12-17):
 //
-//                                               M4                 M5 Pro, M6
-//   1.7.4                                       0.00015 / 0.0435   0.00064 / 0.034
-//   the convolution's taps summed in order,
-//   forward or reversed                         0.00337 / 0.274    0.00162 / 0.011
-//   a mix's simdgroup partials reversed         0.00454 / 0.0296   0.00418 / 0.028-0.030
-//   a gate's simdgroup partials reversed        0.00015 / 0.0432
-//   the MoE combine's routes reversed           0.00015 / 0.0435
-//   the mixes of 512 threads                    1.7.4's bits
+//                                             M4                M5 Pro, M5 Max, M6
+//   this build                                0.0035 / 0.0044   0.0041 / 0.0010-0.0080
+//   the convolution's taps summed in reverse  0.0035 / 0.0034   0.0041 / 0.0102-0.0177
+//   a mix's simdgroup partials reversed       0.0069 / 0.0059   0.0122 / 0.0114-0.0142
+//   a gate's splits' and slices' sums
+//   reversed                                  0.0035 / 0.0016   0.0041 / 0.0010-0.0077
+//   the MoE combine's routes reversed         0.0037 / 0.0030   0.0043 / 0.0017-0.0034
 //
-// The M5 Pro and the M6 measured the same prefill KLs, and decode KLs within
-// 10%, wherever both ran. The most is the M4's: 0.00454, and 0.274, the
-// one-token lane 1's decode row, whose near-tied route every fixed order of
-// the convolution's taps flips there.
-constexpr double kLanePrefillBound = 0.0091, kLaneDecodeBound = 0.55;
+constexpr double kLanePrefillBound = 0.0244, kLaneDecodeBound = 0.0354;
 
 // A captured slot's rows against the reference's (`want`, the sampled
 // rows'): the mean absolute difference over the mean absolute value.
@@ -648,21 +668,6 @@ double relativeError(const Run &run, uint32_t slot, std::span<const float> want,
       magnitude += std::abs(want[uint64_t{sample} * hidden + column]);
     }
   return difference / magnitude;
-}
-
-double klDivergence(std::span<const float> reference, std::span<const float> engine) {
-  const auto logSoftmax = [](std::span<const float> logits) {
-    const double top = *std::max_element(logits.begin(), logits.end());
-    double sum = 0.0;
-    for (const float logit : logits) sum += std::exp(logit - top);
-    std::vector<double> result(logits.size());
-    for (size_t i = 0; i < logits.size(); ++i) result[i] = logits[i] - top - std::log(sum);
-    return result;
-  };
-  const std::vector<double> p = logSoftmax(reference), q = logSoftmax(engine);
-  double kl = 0.0;
-  for (size_t i = 0; i < p.size(); ++i) kl += std::exp(p[i]) * (p[i] - q[i]);
-  return kl;
 }
 
 // The fixture loaded, with its prompt and the reference's outputs, its draft
@@ -862,7 +867,7 @@ int runCycleRows(Loaded &loaded) {
   const model::Inkling2LoopLayout &layout = loaded.fixture.layout;
   constexpr uint32_t kCycles = 6;
   const std::filesystem::path root = loaded.root.string() + "-cycle-rows";
-  writePassThroughRoot(loaded.fixture, root, std::vector<uint16_t>(layout.hiddenSize, *model::exactBfloat16(1.0F)));
+  writePassThroughRoot(loaded.fixture, root, std::vector<uint16_t>(layout.hiddenSize, *exactBfloat16(1.0F)));
   model::LoadedModel model = model::loadModel(loaded.backend, root, loaded.fixture.descriptor(captureIds(1)));
   Harness harness(loaded.backend, model);
   const std::span<const uint32_t> ids = std::span(loaded.ids).first(100);
@@ -989,8 +994,8 @@ int runScratchLayout(metal::MetalBackend &backend) {
       require(allocated.prefill == planned.prefill && allocated.decode == planned.decode,
               "Inkling-2-Mini step scratch planned bytes do not match allocated bytes");
 
-      // Prefill: carried slices across chunks, persistent views, Gate (tiled
-      // and fused) and Attention.
+      // Prefill: carried slices across chunks, persistent views, Gate and
+      // Attention.
       std::vector<Span> persistent;
       for (uint32_t c = 0; c < chunks; ++c) {
         const model::Inkling2LoopScratch s = steps.prefillScratch(c);
@@ -1000,51 +1005,42 @@ int runScratchLayout(metal::MetalBackend &backend) {
       }
       const model::Inkling2LoopScratch p = steps.prefillScratch(0);
       for (const metal::MetalBuffer &b :
-           {p.messages, p.normalizedMessages, p.keyInput, p.valueInput, p.gateCounters, p.zeros})
+           {p.gateRows, p.keyInput, p.valueInput, p.gateCounters, p.zeros, p.attentionCounters})
         persistent.push_back(spanOf(b));
       requireAllZero(p.zeros, "prefill zeros");
       requireAllZero(p.gateCounters, "prefill gateCounters");
-      const std::array<Span, 4> prefillGateTiled{spanOf(p.mixed), spanOf(p.gateForget), spanOf(p.gateGain),
-                                                 spanOf(p.gateConcat)};
-      const std::array<Span, 5> prefillGateFused{spanOf(p.mixed), spanOf(p.normalizedMixed), spanOf(p.gateForget),
-                                                 spanOf(p.gateGain), spanOf(p.gateLow)};
-      const std::array<Span, 8> prefillAttention{spanOf(p.keys),          spanOf(p.values),        spanOf(p.keyTaps),
-                                                 spanOf(p.valueTaps),     spanOf(p.convolvedKeys), spanOf(p.convolvedValues),
-                                                 spanOf(p.relativeStates), spanOf(p.rowSinks)};
+      requireAllZero(p.attentionCounters, "prefill attentionCounters");
+      const std::array<Span, 4> prefillGate{spanOf(p.mixed), spanOf(p.gateSums), spanOf(p.gatedRows),
+                                            spanOf(p.gateSquares)};
+      const std::array<Span, 6> prefillAttention{spanOf(p.keys),      spanOf(p.values),        spanOf(p.keyTaps),
+                                                 spanOf(p.valueTaps), spanOf(p.convolvedKeys), spanOf(p.convolvedValues)};
       const auto withPersistent = [&](std::span<const Span> phase) {
         std::vector<Span> all = persistent;
         all.insert(all.end(), phase.begin(), phase.end());
         return all;
       };
-      requireDisjoint(withPersistent(prefillGateTiled), "prefill persistent + tiled gate");
-      requireDisjoint(withPersistent(prefillGateFused), "prefill persistent + fused gate");
+      requireDisjoint(withPersistent(prefillGate), "prefill persistent + gate");
       requireDisjoint(withPersistent(prefillAttention), "prefill persistent + attention");
-      require(overlaps(spanOf(p.gateConcat), spanOf(p.normalizedMixed)) &&
-                  overlaps(spanOf(p.gateConcat), spanOf(p.gateLow)),
-              "prefill normalizedMixed and gateLow did not share bytes with mutually exclusive gateConcat");
       require(overlaps(spanOf(p.mixed), spanOf(p.keys)),
               "prefill attention scratch did not share bytes with gate scratch");
       uint64_t unaliasedPrefill = 0;
       for (const Span &s : persistent) unaliasedPrefill += alignUp(static_cast<uint64_t>(s.end - s.begin));
-      for (const Span &s : prefillGateTiled) unaliasedPrefill += alignUp(static_cast<uint64_t>(s.end - s.begin));
-      unaliasedPrefill += alignUp(p.normalizedMixed.sizeBytes());
-      unaliasedPrefill += alignUp(p.gateLow.sizeBytes());
+      for (const Span &s : prefillGate) unaliasedPrefill += alignUp(static_cast<uint64_t>(s.end - s.begin));
       for (const Span &s : prefillAttention) unaliasedPrefill += alignUp(static_cast<uint64_t>(s.end - s.begin));
       require(allocated.prefill < unaliasedPrefill, "prefill step scratch aliasing saved no memory");
 
-      // Decode: persistent views (including tape and attentionCounters), Gate
-      // (no gateConcat), and Attention (separate K/V and paired keyValues).
+      // Decode: persistent views (including tape, attentionCounters and
+      // biasTables), Gate, and Attention (separate K/V and paired keyValues).
       const model::Inkling2LoopScratch d = steps.verifyScratch();
-      require(!d.gateConcat, "decode step scratch should not allocate unused gateConcat");
       requireAllZero(d.zeros, "decode zeros");
       requireAllZero(d.gateCounters, "decode gateCounters");
       requireAllZero(d.attentionCounters, "decode attentionCounters");
       const std::array<Span, 11> decodePersistent{
-          spanOf(d.stack),      spanOf(d.previous),          spanOf(d.residual),         spanOf(d.messages),
-          spanOf(d.normalizedMessages), spanOf(d.keyInput),  spanOf(d.valueInput),       spanOf(d.gateCounters),
-          spanOf(d.zeros),      spanOf(d.tape),              spanOf(d.attentionCounters)};
-      const std::array<Span, 5> decodeGate{spanOf(d.mixed), spanOf(d.normalizedMixed), spanOf(d.gateForget),
-                                           spanOf(d.gateGain), spanOf(d.gateLow)};
+          spanOf(d.stack),    spanOf(d.previous),   spanOf(d.residual),     spanOf(d.gateRows),
+          spanOf(d.keyInput), spanOf(d.valueInput), spanOf(d.gateCounters), spanOf(d.zeros),
+          spanOf(d.tape),     spanOf(d.attentionCounters), spanOf(d.biasTables)};
+      const std::array<Span, 4> decodeGate{spanOf(d.mixed), spanOf(d.gateSums), spanOf(d.gatedRows),
+                                           spanOf(d.gateSquares)};
       const std::array<Span, 6> decodeAttentionSplit{spanOf(d.keys),      spanOf(d.values),        spanOf(d.keyTaps),
                                                      spanOf(d.valueTaps), spanOf(d.convolvedKeys), spanOf(d.convolvedValues)};
       const std::array<Span, 5> decodeAttentionPaired{spanOf(d.keyValues), spanOf(d.keyTaps), spanOf(d.valueTaps),
@@ -1103,7 +1099,7 @@ int runComparisons(Loaded &loaded) {
     if (first == 1) wholeRun = run;
   }
   const std::span<const float> wholeLogits = std::span(wholeRun->logits).first(tokens);
-  const double kl = klDivergence(loaded.expected.logits, wholeLogits);
+  const double kl = test::klDivergence(loaded.expected.logits, wholeLogits);
   std::printf("%slast row's logits: KL %.3g (bound %.3g)\n", kl <= kLogitsBound ? "" : "FAIL: ", kl, kLogitsBound);
   failures += kl > kLogitsBound;
   // The prompt in two commands: the second's rows read the convolutions'
@@ -1111,7 +1107,7 @@ int runComparisons(Loaded &loaded) {
   Harness harness(loaded.backend, loaded.model);
   const std::array<uint32_t, 2> split{kSplitRow, kPromptRows - kSplitRow};
   const Run two = harness.run(ids, split, 1);
-  const double splitKl = klDivergence(wholeLogits, std::span(two.logits).first(tokens));
+  const double splitKl = test::klDivergence(wholeLogits, std::span(two.logits).first(tokens));
   std::printf("%stwo commands against one: KL %.3g (bound %.3g)\n", splitKl <= kLogitsBound ? "" : "FAIL: ", splitKl,
               kLogitsBound);
   failures += splitKl > kLogitsBound;
@@ -1130,7 +1126,7 @@ int runComparisons(Loaded &loaded) {
   // predicts that block's routes with its selection bias.
   Harness streamed(loaded.backend, loaded.streamed);
   const Run streamedRun = streamed.run(ids, whole, 1);
-  const double streamedKl = klDivergence(loaded.expected.logits, std::span(streamedRun.logits).first(tokens));
+  const double streamedKl = test::klDivergence(loaded.expected.logits, std::span(streamedRun.logits).first(tokens));
   std::printf("%sstreamed experts, last row's logits: KL %.3g (bound %.3g)\n",
               streamedKl <= kLogitsBound ? "" : "FAIL: ", streamedKl, kLogitsBound);
   failures += streamedKl > kLogitsBound;
@@ -1193,8 +1189,9 @@ int runBitwise(Loaded &loaded) {
     const std::array<uint32_t, 1> longer{static_cast<uint32_t>(extended.size())};
     const Run next = harness.run(extended, longer, 1);
     const double prefillKl =
-        klDivergence(std::span(single.logits).first(tokens), std::span(lanes[lane][0]).first(tokens));
-    const double decodeKl = klDivergence(std::span(next.logits).first(tokens), std::span(lanes[lane][1]).first(tokens));
+        test::klDivergence(std::span(single.logits).first(tokens), std::span(lanes[lane][0]).first(tokens));
+    const double decodeKl =
+        test::klDivergence(std::span(next.logits).first(tokens), std::span(lanes[lane][1]).first(tokens));
     const bool within = prefillKl <= kLanePrefillBound && decodeKl <= kLaneDecodeBound;
     std::printf("%slane %u of %u against its own prompt alone: prefill KL %.3g (bound %.3g), decode step KL %.3g "
                 "(bound %.3g)\n",
@@ -1207,6 +1204,11 @@ int runBitwise(Loaded &loaded) {
   check(streamed.run(ids, whole, 1).logits == harness.run(ids, whole, 1).logits,
         "streamed experts, the prompt: the resident experts' bits");
   check(streamed.runLanes(prompts) == lanes, "streamed experts, four lanes: the resident experts' bits");
+  // A runtime's step scratch given back and taken again between requests
+  // holds what a constructed one's does: the same bits from the next prompt
+  // and decode step.
+  check(harness.runLanes(prompts, true) == lanes,
+        "four lanes after the step scratch went and came back: the same bits");
   // A decode capture's fold of a lane's first `taken` retained rows: the
   // convolution state the lane's commit writes where it retained exactly
   // those, bit for bit, whether its cycle retained them alone or a longer
@@ -1270,7 +1272,7 @@ int main(int argc, char **argv) {
       }
       // Shader validation compiles the kernels apart, which can move a value
       // by its last bit (qwen4_kernels_test.mm).
-      if (bitwise && std::getenv("MTL_SHADER_VALIDATION"))
+      if (bitwise && splash::test::shaderValidation())
         throw std::runtime_error("bitwise runs without shader validation");
       Loaded loaded(argv[1], argv[2]);
       const int failures = bitwise ? runBitwise(loaded) : runComparisons(loaded);

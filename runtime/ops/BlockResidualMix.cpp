@@ -1,52 +1,47 @@
 #include "ops/BlockResidualMix.hpp"
 
 #include "metal/abi/BlockResidualMix.h"
+#include "metal/abi/MessageGate.h"
 #include "ops/BufferExtent.hpp"
-#include "ops/LaneBindings.hpp"
 
-#include <algorithm>
 #include <cmath>
 #include <stdexcept>
 #include <string>
 #include <utility>
-#include <vector>
 
 namespace splash::ops {
 namespace {
 
-// A call's kernel and grid (metal/abi/BlockResidualMix.h): a threadgroup a
-// row and query for at most BLOCK_RESIDUAL_MIX_QUERY_ROWS rows, a threadgroup
-// a row for more.
-struct MixLaunch final {
-  const char *suffix;
-  metal::DispatchSize groups;
-  metal::DispatchSize threads;
-};
-MixLaunch launch(BlockResidualShape shape, uint32_t rows) {
-  if (!BlockResidualMix::rowKernels(rows))
-    return {"", {rows, shape.queries, 1}, {BLOCK_RESIDUAL_MIX_THREADS, 1, 1}};
-  return {"_rows", {rows, 1, 1}, {BLOCK_RESIDUAL_MIX_ROW_THREADS, 1, 1}};
-}
+// A threadgroup a row (metal/abi/BlockResidualMix.h).
+constexpr metal::DispatchSize kThreads{BLOCK_RESIDUAL_MIX_THREADS, 1, 1};
 
-// States and queries the kernels hold, and planes that hold the rows.
-void requireShape(BlockResidualShape shape, const BlockResidualStates &states, uint32_t rows) {
-  if (!shape.hidden || !rows || shape.stack + 1 > BLOCK_RESIDUAL_MIX_MAXIMUM_STATES || !shape.queries ||
+// States and queries the kernels hold, of rows they divide into quads, and
+// buffers that hold them.
+void requireStates(const BlockResidualStates &states, const metal::MetalBuffer &queries, BlockResidualShape shape,
+                   uint32_t rows) {
+  if (!rows || shape.stack + 1 > BLOCK_RESIDUAL_MIX_MAXIMUM_STATES || !shape.queries ||
       shape.queries > BLOCK_RESIDUAL_MIX_MAXIMUM_QUERIES || (shape.stack && states.planeRows < rows))
     throw std::invalid_argument("invalid block residual mix shape");
-}
-
-void requireStates(const BlockResidualStates &states, BlockResidualShape shape, uint32_t rows) {
+  if (!shape.hidden || shape.hidden % 4 || shape.hidden > BLOCK_RESIDUAL_MIX_MAXIMUM_HIDDEN)
+    throw std::invalid_argument("a block residual mix is of rows of whole float4s, at most " +
+                                std::to_string(BLOCK_RESIDUAL_MIX_MAXIMUM_HIDDEN) + " values");
   requireBytes(states.current, uint64_t{rows} * shape.hidden * (states.currentFloat ? 4 : 2),
                "block residual mix current rows");
   if (shape.stack)
     requireBytes(states.stack, (uint64_t{shape.stack - 1} * states.planeRows + rows) * shape.hidden * 2,
                  "block residual mix stack");
+  requireBytes(queries, uint64_t{shape.queries} * shape.hidden * sizeof(float), "block residual mix queries");
 }
 
 // The scores' scale, hidden^-1/2, as the source scales its dot products.
 BlockResidualMixParams mixParams(const BlockResidualStates &states, BlockResidualShape shape, uint32_t rows) {
-  return {rows, shape.hidden, shape.stack, shape.queries, states.planeRows * shape.hidden,
-          static_cast<float>(1.0 / std::sqrt(static_cast<double>(shape.hidden)))};
+  return {.rows = rows,
+          .hidden = shape.hidden,
+          .stack = shape.stack,
+          .queries = shape.queries,
+          .stack_plane = states.planeRows * shape.hidden,
+          .message_plane = 0,
+          .scale = static_cast<float>(1.0 / std::sqrt(static_cast<double>(shape.hidden)))};
 }
 
 // Without stack states the kernel reads no stack, which binds the current
@@ -55,124 +50,90 @@ metal::MetalBuffer stackBinding(const BlockResidualStates &states, BlockResidual
   return shape.stack ? states.stack : states.current;
 }
 
-// The instance of the launch's shape for the current rows' type.
-std::string instance(const char *name, const MixLaunch &launch, const BlockResidualStates &states) {
-  return std::string(name) + launch.suffix + (states.currentFloat ? "_f32" : "");
-}
-
-// A call's one mix of one query whose fp32 current rows are its
-// convolution's (BlockResidualStates::convolution), in the convolved kernel,
-// a threadgroup a row and query: Norm through `norm` into its bf16
-// `normalized` rows, or not into its fp32 `output` and, where it names them,
-// `normalized` rows. Slots a kernel does not touch bind the current rows or
-// the queries. A call of more rows than that threadgroup's mix takes is
-// refused (BlockResidualMix::convolves).
-void addConvolved(metal::CommandGraph &graph, const char *name, const BlockResidualStates &states,
-                  BlockResidualShape shape, uint32_t rows, const metal::MetalBuffer &queries,
-                  const metal::MetalBuffer &output, const metal::MetalBuffer &norm,
-                  const metal::MetalBuffer &normalized) {
+// Adds `kernel` of `bindings`, or, of current rows that are a convolution's
+// (BlockResidualStates::convolution), its _convolved form, the convolution's
+// bindings after them.
+void addRows(metal::CommandGraph &graph, std::string kernel, metal::BufferList bindings,
+             const BlockResidualStates &states, BlockResidualShape shape, uint32_t rows) {
+  const BlockResidualMixParams mix = mixParams(states, shape, rows);
+  if (!states.convolution) {
+    graph.add(std::move(kernel), std::move(bindings), mix, {rows, 1, 1}, kThreads);
+    return;
+  }
   const ShortConvVerify &c = *states.convolution;
   if (shape.queries != 1 || !states.currentFloat || c.shape.channels != shape.hidden || c.rows.rows != rows ||
       !c.buffers.output.sameView(states.current))
     throw std::invalid_argument("invalid block residual mix of a convolution's rows");
-  if (!BlockResidualMix::convolves(rows))
-    throw std::invalid_argument("a block residual mix of more than " + std::to_string(BLOCK_RESIDUAL_MIX_QUERY_ROWS) +
-                                " rows runs its convolution's dispatch, not the convolution");
-  const BlockResidualMixParams mix = mixParams(states, shape, rows);
-  const BlockResidualMixConvolutionParams p{
-      {{mix, mix}, 1, output && normalized ? 1u : 0u},
-      ShortConvolution::verifyParams(c.buffers, c.shape, c.stateIn, c.state, c.layout, c.rows, c.tree, c.tape,
-                                     ShortConvOutput::Sum)};
-  const auto in = laneBindings(c.stateIn);
-  const MixLaunch convolved = launch(shape, rows);
-  graph.add(std::string(name) + "_convolved",
-            {stackBinding(states, shape), states.current, queries, output ? output : states.current,
-             norm ? norm : queries, normalized ? normalized : states.current, c.buffers.input, in[0], in[1], in[2],
-             in[3], in[4], in[5], in[6], in[7], c.buffers.taps, c.buffers.residual ? c.buffers.residual : states.current,
-             c.layout, c.tree, c.tape},
-            p, convolved.groups, convolved.threads);
+  // Without a residual the kernels read none: its slot binds the current rows.
+  for (const metal::MetalBuffer &buffer :
+       {c.buffers.input, c.buffers.taps, c.buffers.residual ? c.buffers.residual : states.current, c.layout, c.tree, c.tape})
+    bindings.push_back(buffer);
+  graph.add(kernel + "_convolved", std::move(bindings),
+            BlockResidualMixConvolutionParams{
+                mix, ShortConvolution::verifyParams(c.buffers, c.shape, c.matrices, c.state, c.layout, c.rows, c.tree,
+                                                    c.tape, ShortConvOutput::Sum)},
+            {rows, 1, 1}, kThreads);
+  graph.addresses(c.matrices);
 }
 
 } // namespace
 
-void BlockResidualMix::addMix(metal::CommandGraph &graph, std::span<const BlockResidualMixInput> mixes,
-                              uint32_t rows) {
-  if (mixes.empty() || mixes.size() > BLOCK_RESIDUAL_MIX_MAXIMUM_MIXES)
-    throw std::invalid_argument("a block residual mix call takes 1 to 2 mixes");
-  const BlockResidualMixInput &first = mixes.front();
-  const bool normalized = static_cast<bool>(first.normalized);
-  for (const BlockResidualMixInput &mix : mixes) {
-    requireShape(mix.shape, mix.states, rows);
-    requireStates(mix.states, mix.shape, rows);
-    const uint64_t values = uint64_t{rows} * mix.shape.queries * mix.shape.hidden;
-    requireBytes(mix.queries, uint64_t{mix.shape.queries} * mix.shape.hidden * sizeof(float),
-                 "block residual mix queries");
-    requireBytes(mix.output, values * sizeof(float), "block residual mix output");
-    if (normalized) requireBytes(mix.normalized, values * sizeof(uint16_t), "block residual mix normalized output");
-    if (mix.shape.hidden != first.shape.hidden || mix.states.currentFloat != first.states.currentFloat ||
-        static_cast<bool>(mix.normalized) != normalized)
-      throw std::invalid_argument("a block residual mix call's mixes are of one hidden size, current type and "
-                                  "normalized outputs or none");
-  }
-  if (normalized && first.shape.hidden % 4) throw std::invalid_argument("normalized mix outputs of whole float4s");
-  if (std::ranges::any_of(mixes, [](const BlockResidualMixInput &mix) { return mix.states.convolution; })) {
-    if (mixes.size() != 1) throw std::invalid_argument("a block residual mix of a convolution's rows is its call's one");
-    addConvolved(graph, "block_residual_mix", first.states, first.shape, rows, first.queries, first.output, {},
-                 first.normalized);
+void BlockResidualMix::addMix(metal::CommandGraph &graph, const BlockResidualStates &states, metal::MetalBuffer queries,
+                              metal::MetalBuffer output, metal::MetalBuffer gates, BlockResidualShape shape,
+                              uint32_t rows, const BlockResidualMessages *messages) {
+  requireStates(states, queries, shape, rows);
+  requireBytes(output, uint64_t{rows} * shape.queries * shape.hidden * sizeof(float), "block residual mix output");
+  requireBytes(gates, uint64_t{rows} * sizeof(MessageGateRow), "block residual mix gate rows");
+  if (states.currentFloat == static_cast<bool>(messages))
+    throw std::invalid_argument("a mix for message gates is of bf16 rows with its layer's messages, or of fp32 rows");
+  metal::BufferList bindings{stackBinding(states, shape), states.current, std::move(queries), std::move(output),
+                             std::move(gates)};
+  if (!messages) {
+    addRows(graph, "block_residual_mix", std::move(bindings), states, shape, rows);
     return;
   }
-  // The second mix's slots bind the first's where the call has one, and the
-  // normalized outputs' the outputs where it writes none.
-  BlockResidualMixesParams p{{}, static_cast<uint32_t>(mixes.size()), normalized ? 1u : 0u};
-  metal::BufferList bindings;
-  uint32_t queries = 0;
-  for (uint32_t m = 0; m < BLOCK_RESIDUAL_MIX_MAXIMUM_MIXES; ++m) {
-    const BlockResidualMixInput &mix = mixes[m < mixes.size() ? m : 0];
-    p.mix[m] = mixParams(mix.states, mix.shape, rows);
-    if (m < mixes.size()) queries += mix.shape.queries;
-    bindings.insert(bindings.end(), {stackBinding(mix.states, mix.shape), mix.states.current, mix.queries, mix.output,
-                                     normalized ? mix.normalized : mix.output});
-  }
-  // A threadgroup a row and query of each mix, or of the _rows kernels a row
-  // of each mix.
-  MixLaunch mix = launch(first.shape, rows);
-  mix.groups.y = BlockResidualMix::rowKernels(rows) ? p.mixes : queries;
-  graph.add(instance("block_residual_mix", mix, first.states), std::move(bindings), p, mix.groups, mix.threads);
+  // The messages' kernel convolves nothing: a convolution there would be dropped.
+  if (states.convolution) throw std::invalid_argument("a mix for message gates runs no convolution");
+  if (messages->planeRows < rows) throw std::invalid_argument("invalid block residual messages");
+  requireBytes(messages->states,
+               (uint64_t{MESSAGE_GATE_MESSAGE_STATES - 1} * messages->planeRows + rows) * shape.hidden * 2,
+               "block residual messages' states");
+  requireBytes(messages->queries, uint64_t{MESSAGE_GATE_MESSAGES} * shape.hidden * sizeof(float),
+               "block residual messages' queries");
+  bindings.push_back(messages->states);
+  bindings.push_back(messages->queries);
+  BlockResidualMixParams p = mixParams(states, shape, rows);
+  p.message_plane = messages->planeRows * shape.hidden;
+  graph.add("block_residual_mix_messages", std::move(bindings), p, {rows, 1, 1}, kThreads);
 }
 
 PreparedInput BlockResidualMix::addMixNorm(metal::CommandGraph &graph, const BlockResidualStates &states,
                                            metal::MetalBuffer queries, std::span<const NormWeights> norms,
                                            std::span<const metal::MetalBuffer> outputs, BlockResidualShape shape,
                                            uint32_t rows) {
-  requireShape(shape, states, rows);
-  if (shape.queries > BLOCK_RESIDUAL_MIX_MAXIMUM_NORMS || norms.size() != shape.queries ||
-      outputs.size() != shape.queries)
+  requireStates(states, queries, shape, rows);
+  if (norms.size() != shape.queries || outputs.size() != shape.queries)
     throw std::invalid_argument("invalid block residual mix norms");
-  requireStates(states, shape, rows);
-  requireBytes(queries, uint64_t{shape.queries} * shape.hidden * sizeof(float), "block residual mix queries");
+  for (uint32_t q = 0; q < shape.queries; ++q) {
+    if (!norms[q].float32) throw std::invalid_argument("a block residual mix norm is not F32");
+    requireDefaultEpsilon(norms[q], "block residual mix norm");
+    requireBytes(norms[q].buffer, norms[q].bytes(shape.hidden), "block residual mix norm");
+    requireBytes(outputs[q], uint64_t{rows} * shape.hidden * sizeof(uint16_t), "block residual mix normalized");
+  }
   metal::BufferList bindings{stackBinding(states, shape), states.current, std::move(queries)};
-  // Unused norm and output slots bind the first query's, which they never
-  // read or write.
-  for (uint32_t q = 0; q < BLOCK_RESIDUAL_MIX_MAXIMUM_NORMS; ++q) {
-    const NormWeights &norm = norms[q < shape.queries ? q : 0];
-    if (!norm.float32) throw std::invalid_argument("a block residual mix norm is not F32");
-    requireBytes(norm.buffer, norm.bytes(shape.hidden), "block residual mix norm");
-    bindings.push_back(norm.buffer);
-  }
-  for (uint32_t q = 0; q < BLOCK_RESIDUAL_MIX_MAXIMUM_NORMS; ++q) {
-    const metal::MetalBuffer &out = outputs[q < shape.queries ? q : 0];
-    requireBytes(out, uint64_t{rows} * shape.hidden * sizeof(uint16_t), "block residual mix normalized");
-    bindings.push_back(out);
-  }
   if (states.convolution) {
-    addConvolved(graph, "block_residual_mix_norm", states, shape, rows, bindings[2], {}, norms[0].buffer,
-                 outputs[0]);
+    bindings.push_back(norms[0].buffer);
+    bindings.push_back(outputs[0]);
+    addRows(graph, "block_residual_mix_norm", std::move(bindings), states, shape, rows);
     return {};
   }
-  const BlockResidualMixParams mix = mixParams(states, shape, rows);
-  const MixLaunch norm = launch(shape, rows);
-  graph.add(instance("block_residual_mix_norm", norm, states), std::move(bindings),
-            BlockResidualMixesParams{{mix, mix}, 1, 0}, norm.groups, norm.threads);
+  // Unused norm and output slots bind the first query's, which they never
+  // read or write.
+  const auto slot = [&](uint32_t q) { return q < shape.queries ? q : 0; };
+  for (uint32_t q = 0; q < BLOCK_RESIDUAL_MIX_MAXIMUM_QUERIES; ++q) bindings.push_back(norms[slot(q)].buffer);
+  for (uint32_t q = 0; q < BLOCK_RESIDUAL_MIX_MAXIMUM_QUERIES; ++q) bindings.push_back(outputs[slot(q)]);
+  addRows(graph, states.currentFloat ? "block_residual_mix_norm_f32" : "block_residual_mix_norm", std::move(bindings),
+          states, shape, rows);
   return {};
 }
 

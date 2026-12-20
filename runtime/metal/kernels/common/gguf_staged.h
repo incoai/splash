@@ -77,3 +77,16 @@ inline void dequant32(typename F::Payload w, typename F::Meta meta, ushort j, th
     *((threadgroup half4 *)(dst + 4 * c)) = lo; *((threadgroup half4 *)(dst + 16 + 4 * c)) = hi;
   });
 }
+
+// Whether a tile's input comes through a coherent(device) pointer: rows that other threadgroups of its dispatch write,
+// the chained MoE passes' intermediate (kernels/shared/moe_gguf.metal). The column and staged tiles then load the rows
+// through coherent(device) pointers alone, never as an MPP tensor, whose sources exclude coherent(device).
+template <class Input> constant constexpr bool kCoherentInput = is_same_v<Input, device coherent(device) bfloat *>;
+// `rows` as rows of T, coherent(device) where `rows` is. The compiler refuses to convert a coherent pointer to a plain
+// one, but a cast that names a plain type drops the qualifier silently, and a GPU of two dies then reads stale values.
+template <class T, class S> inline device const T *input_cast(device const S *rows) {
+  return reinterpret_cast<device const T *>(rows);
+}
+template <class T, class S> inline device coherent(device) const T *input_cast(device coherent(device) const S *rows) {
+  return reinterpret_cast<device coherent(device) const T *>(rows);
+}

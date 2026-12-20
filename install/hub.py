@@ -32,6 +32,8 @@ import time
 from contextlib import contextmanager, suppress
 from pathlib import Path
 
+from server import serve_options
+
 from . import models
 from .paths import PIN_OWNERS
 
@@ -133,8 +135,9 @@ def reason(error) -> str:
 
 def failure_kind(error) -> str | None:
     """What the app words a Hub, network or disk failure by
-    (models.ModelError.kind): no such repository, no connection, a
-    connection that dropped during the download ("interrupted"), access
+    (models.ModelError.kind): no such repository, no connection (a SOCKS
+    proxy's too, network_errors), a connection that dropped during the
+    download ("interrupted"), access
     denied, or a disk that filled ("disk", without the figures
     _require_room gives, as a disk can fill after that check, which counts
     the purgeable space macOS frees only as it is needed); None for any
@@ -148,6 +151,7 @@ def failure_kind(error) -> str | None:
         HfHubHTTPError,
         RepositoryNotFoundError,
     )
+    from socksio.exceptions import SOCKSError
 
     status = (
         error.response.status_code
@@ -160,7 +164,7 @@ def failure_kind(error) -> str | None:
         return "not_found"
     if status in (401, 403):
         return "auth"
-    if isinstance(error, (httpx.ConnectError, httpx.TimeoutException)):
+    if isinstance(error, (httpx.ConnectError, httpx.TimeoutException, SOCKSError)):
         return "offline"
     if isinstance(error, (httpx.NetworkError, httpx.RemoteProtocolError)):
         return "interrupted"
@@ -169,16 +173,25 @@ def failure_kind(error) -> str | None:
     return None
 
 
+def network_errors():
+    """What a Hub request raises where the Hub, the network, the cache or a
+    proxy fails: OSError, httpx's errors, and socksio's, which httpx raises
+    as they are where a SOCKS proxy's answer is no SOCKS reply, as ssh -D's
+    when its far end cannot reach the Hub (it closes the channel)."""
+    import httpx
+    from socksio.exceptions import SOCKSError
+
+    return (OSError, httpx.HTTPError, SOCKSError)
+
+
 @contextmanager
 def as_model_errors(context: str):
     """Report a Hub, network or cache failure in the block as a ModelError,
     "context: reason", which callers print without a traceback, classed for
     the app (failure_kind)."""
-    import httpx
-
     try:
         yield
-    except (OSError, httpx.HTTPError) as error:
+    except network_errors() as error:
         raise models.ModelError(
             f"{context}: {reason(error)}", kind=failure_kind(error)
         ) from error
@@ -196,12 +209,18 @@ def folder(repo_id: str) -> Path:
     return Path(constants.HF_HUB_CACHE) / folder_name(repo_id)
 
 
+def _repository_id(name: str) -> str:
+    """The ID of the model repository a Hub cache keeps in the folder named
+    name (folder_name)."""
+    return name.removeprefix("models--").replace("--", "/")
+
+
 def cached_repositories() -> list[str]:
     """The IDs of the model repositories the Hub cache holds."""
     from huggingface_hub import constants
 
     return sorted(
-        path.name.removeprefix("models--").replace("--", "/")
+        _repository_id(path.name)
         for path in Path(constants.HF_HUB_CACHE).glob("models--*")
     )
 
@@ -241,6 +260,22 @@ def snapshot_of(path) -> Path | None:
         if parent.parent.name == "snapshots":
             return parent
     return None
+
+
+def _in_snapshot(path: Path) -> bool:
+    """Whether path is a snapshot folder of a Hub cache or lies in one, told
+    from its own parts, wherever that cache is and whether or not it is
+    there: a model repository's folder (folder_name), `snapshots` and a
+    commit, in that order, as snapshot builds one (snapshot_commit). A path
+    through folders that are only named like some of these lies in none."""
+    for candidate in (path, *path.parents):
+        repo_id = _repository_id(candidate.parent.parent.name)
+        try:
+            snapshot_commit(candidate, models.validate_repo_id(repo_id))
+        except models.ModelError:
+            continue
+        return True
+    return False
 
 
 def pin_owner(installation: Path) -> str:
@@ -344,7 +379,7 @@ def record_owner(installation: Path):
     where the link is not there or its volume has no UUID, remove that
     record. Call it before pinning and once the link is published: until
     then another models root takes the pins for an installation's that is
-    there (_went), as it must while one is published, its pins written
+    there (_pin_scope), as it must while one is published, its pins written
     before its link, even where a link removed earlier left its record. A
     record that cannot be written or removed stays as it was."""
     link = _owner_link(installation)
@@ -359,27 +394,87 @@ def record_owner(installation: Path):
             _publish(record, content)
 
 
-def _went(owner: str) -> bool:
-    """Whether the installation whose pins lie in refs/splash/<owner> went:
-    its record (record_owner) names a selection link that is not there, on
-    the volume recorded, which holds the nearest folder of the link's path
-    that is there. One without a record, which an earlier release, another
-    account or a held assembly in its own name (upstream.publish) pinned
-    for, is there, and so is one whose volume is not mounted, and one whose
-    link cannot be looked at, as in a folder the user has not let the app
-    read (Documents, Desktop, Downloads)."""
+def _pin_scope(snapshot: Path, ref: Path) -> Path | None:
+    """What this pin keeps. A standalone component in a snapshot subfolder
+    owns that folder. An installation elsewhere, a pin of the snapshot root
+    or one whose owner we cannot verify keeps the snapshot whole. Only a
+    missing owner on its recorded volume has gone."""
+    from . import components
+
+    owner = ref.parent.name
     try:
         record = models.read_json(PIN_OWNERS / owner)
-    except models.ModelError:
-        return False
-    link = Path(record["link"])
-    try:
-        os.lstat(link)
-    except (FileNotFoundError, NotADirectoryError):
-        return _volume(link.parent) == record["volume"]
-    except OSError:
+        link = Path(record["link"])
+        volume = record["volume"]
+        if hashlib.sha256(os.fsencode(link)).hexdigest() != owner or not volume:
+            return snapshot
+        pin = ref.lstat()
+        if not stat.S_ISREG(pin.st_mode) or pin.st_size != len(snapshot.name):
+            return snapshot
+        if ref.read_bytes() != snapshot.name.encode():
+            return snapshot
+        try:
+            status = link.lstat()
+        except (FileNotFoundError, NotADirectoryError):
+            return None if _volume(link.parent) == volume else snapshot
+        if (
+            stat.S_ISDIR(status.st_mode)
+            and (root := snapshot.resolve()) in link.parents
+            and link.resolve() == link
+            and _volume(link.parent) == volume
+            and components.pinned_adapter(root, link)
+        ):
+            return link
+    except (models.ModelError, OSError, KeyError, TypeError, ValueError):
         pass
-    return False
+    return snapshot
+
+
+def known_models_roots() -> list[Path] | None:
+    """The models roots of this account whose installations may link files
+    of the Hub cache, as far as it can tell: the app's, beside PIN_OWNERS,
+    whose installations an earlier release made may have left no record,
+    and the models root of each link recorded there (record_owner), two
+    folders above it. A standalone component's record names no models root
+    and is left out, wherever its volume is: its link is its own folder in a
+    Hub snapshot (components.fetch, _in_snapshot), whose files its pin
+    keeps. A root gone from the volume its record names is left out; None
+    where one cannot be told apart from a root still there, as one whose
+    volume is not mounted at its place or that cannot be looked at, whose
+    installations may link any file."""
+    # Derived from PIN_OWNERS so a test that moves those reads no real models root.
+    roots, gone = {PIN_OWNERS.parent / "models"}, set()
+    try:
+        records = list(PIN_OWNERS.iterdir())
+    except FileNotFoundError:
+        records = []
+    except OSError:
+        return None
+    for path in records:
+        try:
+            record = models.read_json(path)
+            link, volume = Path(record["link"]), record["volume"]
+        except (models.ModelError, KeyError, TypeError, ValueError):
+            continue  # a record being written, or none: it names no root
+        root = link.parent.parent
+        if (
+            not isinstance(volume, str)
+            or _in_snapshot(link)
+            or root in roots
+            or (root, volume) in gone
+        ):
+            continue
+        try:
+            root.lstat()
+        except (FileNotFoundError, NotADirectoryError):
+            if _volume(root) != volume:
+                return None
+            gone.add((root, volume))
+            continue
+        except OSError:
+            return None
+        roots.add(root)
+    return sorted(roots)
 
 
 def _volume(path: Path) -> str | None:
@@ -418,11 +513,13 @@ def release(entries, kept, owners, *, keep_shared=False) -> int:
     Hub's folders of a repository whose snapshots and blobs are empty, with
     the repository's own unless something else lies in it. A snapshot an
     installation of another models root pins (a pin whose owner is not in
-    owners and did not go: _pinned_elsewhere) keeps every entry, and with
-    keep_shared, as an update asks, so
-    does one another tool has downloaded into (_holds_others), which may use
-    the rest, and nobody asked for them to go as a deletion does. Nothing
-    else is touched: no
+    owners and did not go: _pinned_elsewhere) keeps every entry. A pin of a
+    component subfolder keeps its entries. The files the installations of
+    the other models roots this account knows link are among kept, pinned
+    or not (assembly.collect_garbage). With keep_shared, as an update asks,
+    so does one another tool has downloaded into (_holds_others), which may
+    use the rest, and nobody asked for them to go as a deletion does.
+    Nothing else is touched: no
     entry or blob the assembly did not link, such as another tool's download
     of the same commit or a download under way, and no partial .incomplete
     file. It only frees space: a failure is a warning (models.freeing), and
@@ -438,15 +535,19 @@ def release(entries, kept, owners, *, keep_shared=False) -> int:
     named = {}
     for snapshot, paths in sorted(snapshots.items()):
         folder = snapshot.parent.parent
-        if _pinned_elsewhere(snapshot, owners):
+        protected = _pinned_elsewhere(snapshot, owners)
+        if snapshot in protected:
             continue
         if keep_shared and _holds_others(snapshot, paths, kept_entries):
             continue
         blobs = named.setdefault(folder, set())
         with models.freeing():
+            folders = {_file(path) for path in protected}
             for entry in sorted(paths):
                 try:
                     if _file(entry) in kept_entries:
+                        continue
+                    if folders and folders & _identities(entry.parents, os.stat):
                         continue
                     if entry.is_symlink():
                         blobs.add(entry.resolve())
@@ -475,21 +576,19 @@ def release(entries, kept, owners, *, keep_shared=False) -> int:
 
 
 def _pinned_elsewhere(snapshot, owners):
-    """Whether an installation of another models root than owners name pins
-    snapshot. The pins of one that went (_went) are removed: they hold
-    nothing for anyone, and `hf cache prune`, which counts every reference,
-    would keep the snapshot for them."""
-    elsewhere = False
+    """Folders protected by other owners. Retire the pins of owners that
+    went, or even hf cache prune would keep their snapshots."""
+    protected = set()
     for ref in (snapshot.parent.parent / "refs" / "splash").glob(f"*/{snapshot.name}"):
-        owner = ref.parent.name
-        if owner in owners:
+        if ref.parent.name in owners:
             continue
-        if not _went(owner):
-            elsewhere = True
-            continue
-        with models.freeing():
-            unpin(ref)
-    return elsewhere
+        scope = _pin_scope(snapshot, ref)
+        if scope is not None:
+            protected.add(scope)
+        else:
+            with models.freeing():
+                unpin(ref)
+    return protected
 
 
 def _holds_others(snapshot, entries, kept):
@@ -744,14 +843,13 @@ class Repository:
             # alone took 67 ms of that start's 0.14 s). The clients take the
             # system's proxy from the environment (take_system_proxy).
             take_system_proxy()
-            import httpx
             from huggingface_hub import HfApi
 
             try:
                 info = HfApi().model_info(
                     name, revision=revision, files_metadata=True, timeout=HUB_TIMEOUT
                 )
-            except (OSError, httpx.HTTPError) as error:
+            except network_errors() as error:
                 why, kind = reason(error), failure_kind(error)
             else:
                 if not models.is_hex_digest(info.sha, 40):
@@ -814,9 +912,10 @@ class Repository:
 
         return Path(hf_hub_download(self.name, name, revision=self.revision))
 
-    def open(self, name):
+    def open(self, name, *, block_size=8 << 20):
         """A binary stream of one file read on demand: reading a GGUF header
-        costs a few range requests, not a download."""
+        costs a few range requests, not a download, each of the bytes asked
+        for and block_size more."""
         self._require(name)
         if self.paths is not None:
             return self.paths[name].open("rb")
@@ -826,7 +925,7 @@ class Repository:
         if isinstance(cached, str):
             return open(cached, "rb")
         return HfFileSystem().open(
-            f"{self.name}/{name}", "rb", revision=self.revision, block_size=8 << 20
+            f"{self.name}/{name}", "rb", revision=self.revision, block_size=block_size
         )
 
     def stored(self, names):
@@ -898,6 +997,41 @@ class Repository:
 
     def identity(self):
         return {"repo": self.name, "revision": self.revision}
+
+
+def loop_adapter_folder(adapter, *, cached=False):
+    """The local folder --loop-adapter names: a local one as it is; a Hub
+    repository's (serve_options.HubLoopAdapter) once its files are in the Hub
+    cache, the commit the default branch names asked for and fetched unless
+    HF_HUB_OFFLINE is set (Repository.resolve). With cached, the files the
+    Hub cache holds at the commit it records for that branch are taken
+    without a request: `install/models.py prepare --loop-adapter` fetches an
+    adapter once, ahead of the offline starts that serve it. Where the Hub
+    does not answer and the snapshot that stands in lacks the folder, as
+    that of another adapter of the repository, the refusal is the Hub's, by
+    its kind; a download that fails is worded by its kind, as a model's
+    (as_model_errors)."""
+    if not isinstance(adapter, serve_options.HubLoopAdapter):
+        return adapter
+    with as_model_errors(f"cannot fetch {adapter}"):
+        if cached:
+            for commit in _cached_commits(adapter.repo, None, None):
+                path = snapshot(adapter.repo, commit) / adapter.folder
+                if all(
+                    (path / name).is_file() for name in serve_options.LOOP_ADAPTER_FILES
+                ):
+                    return path
+        names = [
+            f"{adapter.folder}/{name}" for name in serve_options.LOOP_ADAPTER_FILES
+        ]
+        repository = Repository.resolve(adapter.repo)
+        if repository.unreachable_reason and not repository.files.issuperset(names):
+            raise models.ModelError(
+                f"cannot fetch {adapter}: could not reach the Hub "
+                f"({repository.unreachable_reason}), and the Hub cache lacks it",
+                kind=repository.unreachable_kind,
+            )
+        return repository.download(names)[names[0]].parent
 
 
 def _paths(directory):

@@ -26,10 +26,11 @@ if __name__ == "__main__" and not __package__:
     __package__ = "install"
 
 from server import serve_options
-from server.chat_format import FLINT, INKLING2, QWEN, ChatFormat
-from server.images import INKLING_IMAGES, QWEN_IMAGES, ImageFormat
+from server.chat_format import FLINT, INKLING2, MUSE_GLIMMER, QWEN, ChatFormat
+from server.images import INKLING_IMAGES, MUSE_IMAGES, QWEN_IMAGES, ImageFormat
+from server.videos import MUSE_VIDEO, VideoFormat
 
-from . import models
+from . import gguf, models
 
 
 @dataclass(frozen=True)
@@ -42,8 +43,10 @@ class SamplingDefaults:
     top_k: int
 
 
-# What Qwen publishes with its models (generation_config.json): temperature
-# 1.0, top_p 0.95, top_k 20.
+# What Qwen publishes with every model of its families here but
+# Qwen3.5-122B-A10B (generation_config.json): temperature 1.0, top_p 0.95,
+# top_k 20. Each family's values hold with thinking or without, as vLLM's
+# and SGLang's do (docs/api.md, Sampling).
 QWEN_SAMPLING = SamplingDefaults(temperature=1.0, top_p=0.95, top_k=20)
 # What Qwen3.5-122B-A10B's generation_config.json gives, and Ornith-1.5-122B's
 # the same: Qwen's with temperature 0.6.
@@ -54,13 +57,69 @@ FLINT_SAMPLING = SamplingDefaults(temperature=1.0, top_p=0.95, top_k=20)
 # What Inkling 2's GGUF release states (general.sampling.temp, top_p, top_k):
 # temperature 1.0 over every token.
 INKLING2_SAMPLING = SamplingDefaults(temperature=1.0, top_p=1.0, top_k=0)
+# What Muse Glimmer's release publishes (generation_config.json), and its GGUF
+# release states (general.sampling.temp, top_p, top_k).
+MUSE_GLIMMER_SAMPLING = SamplingDefaults(temperature=1.0, top_p=0.95, top_k=64)
+
+
+@dataclass(frozen=True)
+class TokenizerRelease:
+    """A release whose transformers tokenizer, whole in its tokenizer-compat/,
+    serves the checkpoints made of it that keep only its tiktoken tokenizer
+    (tiktoken.model and its remote code, which Splash does not run): one
+    whose tiktoken tokenizer files are the release's, byte for byte
+    (upstream.borrowed_tokenizer)."""
+
+    # The release's repository, and the commit whose tokenizer-compat/ files
+    # an installation links.
+    repo: str
+    revision: str
+    # The files of the release's tiktoken tokenizer at that commit, each with
+    # its SHA-256: the vocabulary, the configuration that adds its tokens and
+    # splits text before it, and the remote code that tokenizes and renders
+    # a chat with them. A checkpoint that holds the same bytes has the
+    # release's tokenizer, whose transformers form tokenizer-compat/ is; one
+    # that changes any of them may not.
+    files: tuple[tuple[str, str], ...]
+
+    def identity(self):
+        """The source an assembly's record names it by."""
+        return {"repo": self.repo, "revision": self.revision}
+
+
+# Qwen4-35B-A3B's release, whose tokenizer-compat/ its MLX conversions may
+# leave out (dsif2012/Qwen4-35B-A3B-Uncensored-oQ4e-mtp and
+# mlx-community/Qwen4-35B-A3B-oQ4e-mtp, whose four files are these, read
+# 12-10). Its tokenizer files have not changed since 419177ea (12-03).
+QWEN4_TOKENIZER = TokenizerRelease(
+    "Qwen/Qwen4-35B-A3B",
+    "c93e56b88723044caa5fb44d752795e41f7a0cc8",
+    (
+        (
+            "tiktoken.model",
+            "0962a705e31bbe4a227efd28017240ad97378a5aeb16ea0fa0b818048dda7315",
+        ),
+        (
+            "tokenizer_config.json",
+            "905ca410d792e6ac350c8b3047f49ea51ab5e9a2e83f054226a68cf458112d15",
+        ),
+        (
+            "tokenization_qwen4.py",
+            "ce4252e2cbc736892abbb28b20270c3aa72246c42699367d926de1128e6eaa18",
+        ),
+        (
+            "encoding_qwen4.py",
+            "65b904c1196040fce39387469b9c94a80d005a031eef441fdcdc282f2ee50ad7",
+        ),
+    ),
+)
 
 
 @dataclass(frozen=True)
 class ModelFamily:
     # The family's name, as the engine names it (each target layout's family,
-    # runtime/model/Qwen3_8.hpp, Qwen3_6Moe.hpp, Qwen4Exp.hpp, Flint.hpp and
-    # Inkling2Loop.hpp).
+    # runtime/model/Qwen3_8.hpp, Qwen3_6Moe.hpp, Qwen4Exp.hpp, Flint.hpp,
+    # Inkling2Loop.hpp and MuseGlimmer.hpp).
     name: str
     # The repository of the DFlash2 draft released for the family, as its
     # release publishes it (config.json and BF16 safetensors). Installations
@@ -80,9 +139,18 @@ class ModelFamily:
     # the order it prefers them when a repository holds several
     # (upstream.select_vision). Qwen's tower loads only exact ones, which
     # preparation copies or converts without rounding; Inkling's also Q8_0,
-    # last, whose projections preparation keeps in Q8_0.
+    # last, whose projections preparation keeps in Q8_0; Muse Glimmer's Q8_0
+    # and then Q4_1, kept so too.
     image_format: ImageFormat = QWEN_IMAGES
     projectors: tuple[str, ...] = ("BF16", "F32", "F16")
+    # The clip projector type of its tower's projectors (gguf.projector_type):
+    # a projector of another type it does not load, whatever its weight
+    # types (a muse-glimmer one beside a muse-glimmer-1.5 one).
+    projector_type: str = gguf.QWEN_PROJECTOR
+    # How its tower takes a video (server/videos.py), which its chat format
+    # widens (ChatFormat.video_pad); None for a family whose models take no
+    # video, whose video parts are refused.
+    video_format: VideoFormat | None = None
     # Whether a source whose tower the installer refuses serves text, with
     # the refusal noted, rather than being refused: Inkling 2's, many of whose
     # conversions hold no tower, and which 1.7.2 served as text only. Another
@@ -98,6 +166,10 @@ class ModelFamily:
     # draft moves an installation of one to draft_repo, as from any other
     # draft.
     former_drafts: tuple[str, ...] = ()
+    # The release whose tokenizer serves an MLX target that keeps only its
+    # tiktoken tokenizer (TokenizerRelease); None where a target must hold a
+    # tokenizer.json.
+    tokenizer_release: TokenizerRelease | None = None
 
 
 FAMILIES = (
@@ -130,6 +202,7 @@ FAMILIES = (
         QWEN_SAMPLING,
         loops=True,
         former_drafts=("RadixArk/Qwen4-35B-A3B-Dflash2",),
+        tokenizer_release=QWEN4_TOKENIZER,
     ),
     # It has no vision tower.
     ModelFamily("Flint", "incoai/Flint-DFlash2", FLINT, FLINT_SAMPLING, vision=False),
@@ -143,7 +216,26 @@ FAMILIES = (
         INKLING2_SAMPLING,
         image_format=INKLING_IMAGES,
         projectors=("BF16", "F32", "F16", "Q8_0"),
+        projector_type=gguf.INKLING_PROJECTOR,
         text_fallback=True,
+    ),
+    # Its vision tower is a muse-glimmer-1.5 projector beside its GGUFs: its
+    # publisher's holds the blocks' matrices in Q4_1 and Q8_0 (and so does
+    # Unsloth's, though named Q4_K_M), and other publishers' are BF16, F16 or
+    # Q8_0. Some publishers ship only a muse-glimmer projector, of one summed
+    # patch embedding, the converter's form for 1.0's and 1.5's towers alike
+    # (see gguf.MUSE_GLIMMER_PROJECTOR). Checkpoints can carry a BF16 or
+    # Meta INT4 tower. Unsupported towers fall back to text as Inkling 2's do.
+    ModelFamily(
+        "Muse-Glimmer-1.5-30B",
+        "meta-models/Muse-Glimmer-1.5-30B-assistant",
+        MUSE_GLIMMER,
+        MUSE_GLIMMER_SAMPLING,
+        image_format=MUSE_IMAGES,
+        projectors=("BF16", "F32", "F16", "Q8_0", "Q4_1"),
+        projector_type=gguf.MUSE_GLIMMER_PROJECTOR,
+        text_fallback=True,
+        video_format=MUSE_VIDEO,
     ),
 )
 
@@ -185,10 +277,7 @@ def option_report(engine_facts):
             "reasoning_switch": family.chat_format.reasoning_switch,
             "prompt_switches_reasoning": family.chat_format.prompt_switches_reasoning,
             "loops": family.loops,
-            # A budget caps the reasoning a generation prompt opens, and a
-            # model that opens its reasoning itself (think_start_ids).
-            "thinking_budget": family.chat_format.prompt_switches_reasoning
-            or bool(family.chat_format.think_start_ids),
+            "thinking_budget": family.chat_format.takes_thinking_budget,
         }
         report[family.name] = {
             "unusable": [flag for flag, fact in needs.items() if not facts[fact]],

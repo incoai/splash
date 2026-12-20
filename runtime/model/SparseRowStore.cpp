@@ -42,21 +42,35 @@ static_assert(kSparseRowMaximumBytes <= kBlockReadBytes);
 
 // Reads the source a table's metadata was parsed from, as it was opened
 // (WeightSource): a new file at its path changes nothing, and a write to it
-// is a change. A row reads as the aligned blocks it lies in
+// is a change. An uncached row reads as the aligned blocks it lies in
 // (SourceRead::Blocks): on a TB5 NVMe (M5 Max) a cold row's read takes about
 // 0.3 ms so, against 0.6-0.8 ms at its own offset; a resident page is copied
-// as before.
+// as before. With the file cache on or auto, a row reads through it, on the
+// source opened again, as its spans allow (CachedSpans).
 class SourceRowReader final : public RowReader {
 public:
-  explicit SourceRowReader(std::shared_ptr<const WeightSource> source) : source_(std::move(source)) {}
-  void read(uint64_t offset, std::span<uint8_t> bytes) override {
+  SourceRowReader(std::shared_ptr<const WeightSource> source, TableFileCache fileCache, const SparseRowTable &table)
+      : source_(std::move(source)),
+        cached_(fileCache == TableFileCache::Off ? nullptr : reopenWeightSource(*source_, WeightReads::Cached)) {
+    if (cached_)
+      spans_.emplace(std::vector{CachedSpans::Span{cached_.get(), table.offset, table.rows * table.rowBytes}},
+                     fileCache);
+  }
+  WeightReads read(uint64_t offset, std::span<uint8_t> bytes) override {
+    if (spans_ && spans_->cached()) {
+      cached_->readFile(offset, bytes);
+      return WeightReads::Cached;
+    }
     source_->readFile(offset, bytes, SourceRead::Blocks);
+    return WeightReads::Uncached;
   }
   void checkUnchanged() override { source_->checkUnchanged(); }
   [[nodiscard]] uint64_t size() const override { return source_->bytes(); }
+  [[nodiscard]] CachedSpans *cachedSpans() noexcept override { return spans_ ? &*spans_ : nullptr; }
 
 private:
-  std::shared_ptr<const WeightSource> source_;
+  std::shared_ptr<const WeightSource> source_, cached_;
+  std::optional<CachedSpans> spans_;
 };
 
 uint64_t nanosecondsSince(Clock::time_point start) {
@@ -189,6 +203,7 @@ struct SparseRowStore::Impl {
   // Statistics.
   struct UseCounters final {
     std::atomic<uint64_t> stages{0}, requested{0}, unique{0}, hits{0}, read{0};
+    std::atomic<uint64_t> readStages{0}, cachedStages{0}, cachedRead{0};
     LatencyHistogram latency;
   };
   std::array<UseCounters, kSparseRowUses> uses;
@@ -290,11 +305,13 @@ struct SparseRowStore::Impl {
     throw SparseRowError("rows of " + table.name + " are unavailable: " + failure);
   }
 
-  void readRow(uint32_t id, uint8_t *destination) {
+  WeightReads readRow(uint32_t id, uint8_t *destination) {
     const auto started = Clock::now();
-    reader->read(table.offset + uint64_t{id} * table.rowBytes, {destination, table.rowBytes});
+    const WeightReads reads =
+        reader->read(table.offset + uint64_t{id} * table.rowBytes, {destination, table.rowBytes});
     readLatency.add(nanosecondsSince(started));
     readBytes.fetch_add(table.rowBytes, std::memory_order_relaxed);
+    return reads;
   }
   void count(const SsdReaders::Tally &tally) {
     readRetries.fetch_add(tally.retries, std::memory_order_relaxed);
@@ -431,6 +448,8 @@ SparseRowStageResult SparseRowStore::stage(std::span<const uint32_t> ids, std::s
     }
   }
 
+  // Rows read through the file cache (RowReader::read).
+  std::atomic<uint32_t> cachedRows{0};
   if (!s.missing.empty()) {
     s.destinations.clear();
     for (const uint32_t u : s.missing) s.destinations.push_back(rows.data() + uint64_t{u} * rowBytes);
@@ -438,7 +457,11 @@ SparseRowStageResult SparseRowStore::stage(std::span<const uint32_t> ids, std::s
     SsdReaders::Tally tally;
     try {
       s.options.readers->run(
-          s.missing.size(), [&](size_t index) { s.readRow(s.unique[s.missing[index]], s.destinations[index]); },
+          s.missing.size(),
+          [&](size_t index) {
+            if (s.readRow(s.unique[s.missing[index]], s.destinations[index]) == WeightReads::Cached)
+              cachedRows.fetch_add(1, std::memory_order_relaxed);
+          },
           &tally);
       s.count(tally);
       s.reader->checkUnchanged();
@@ -456,6 +479,7 @@ SparseRowStageResult SparseRowStore::stage(std::span<const uint32_t> ids, std::s
   result.uniqueRows = uint32_t(s.unique.size());
   result.readRows = uint32_t(s.missing.size());
   result.hitRows = result.uniqueRows - result.readRows;
+  result.cachedRows = cachedRows.load(std::memory_order_relaxed);
   result.nanoseconds = nanosecondsSince(started);
   Impl::UseCounters &counters = s.uses[static_cast<uint32_t>(use)];
   counters.stages.fetch_add(1, std::memory_order_relaxed);
@@ -463,6 +487,9 @@ SparseRowStageResult SparseRowStore::stage(std::span<const uint32_t> ids, std::s
   counters.unique.fetch_add(result.uniqueRows, std::memory_order_relaxed);
   counters.hits.fetch_add(result.hitRows, std::memory_order_relaxed);
   counters.read.fetch_add(result.readRows, std::memory_order_relaxed);
+  counters.readStages.fetch_add(result.readRows != 0, std::memory_order_relaxed);
+  counters.cachedStages.fetch_add(result.cachedRows != 0, std::memory_order_relaxed);
+  counters.cachedRead.fetch_add(result.cachedRows, std::memory_order_relaxed);
   counters.latency.add(result.nanoseconds);
   return result;
 }
@@ -499,7 +526,7 @@ void SparseRowStore::prefetch(std::span<const uint32_t> ids) {
   prefetch->batch = s.options.readers->start(
       reading->ids.size(),
       [&s, reading](size_t index) {
-        s.readRow(reading->ids[index], reading->rows.data() + index * s.table.rowBytes);
+        static_cast<void>(s.readRow(reading->ids[index], reading->rows.data() + index * s.table.rowBytes));
       },
       std::max(1u, s.options.readers->readers()),
       [&s, reading](const SsdReaders::Batch &batch) { s.endPrefetch(*reading, batch); });
@@ -521,8 +548,9 @@ SparseRowStats SparseRowStore::stats() const {
   }
   for (uint32_t use = 0; use < kSparseRowUses; ++use) {
     const Impl::UseCounters &counters = s.uses[use];
-    result.uses[use] = {counters.stages.load(), counters.requested.load(), counters.unique.load(),
-                        counters.hits.load(),   counters.read.load(),      counters.latency.snapshot()};
+    result.uses[use] = {counters.stages.load(),     counters.requested.load(),    counters.unique.load(),
+                        counters.hits.load(),       counters.read.load(),         counters.latency.snapshot(),
+                        counters.readStages.load(), counters.cachedStages.load(), counters.cachedRead.load()};
   }
   result.readBytes = s.readBytes.load();
   result.readRetries = s.readRetries.load();
@@ -531,6 +559,7 @@ SparseRowStats SparseRowStore::stats() const {
   result.prefetchReadRows = s.prefetchRead.load();
   result.prefetchDroppedRows = s.prefetchDropped.load();
   result.read = s.readLatency.snapshot();
+  if (CachedSpans *spans = s.reader->cachedSpans()) result.fileCache = spans->stats();
   result.poisoned = s.poisoned.load();
   {
     const std::lock_guard lock(s.failureMutex);
@@ -539,8 +568,9 @@ SparseRowStats SparseRowStore::stats() const {
   return result;
 }
 
-std::unique_ptr<RowReader> openRowReader(std::shared_ptr<const WeightSource> source) {
-  return std::make_unique<SourceRowReader>(std::move(source));
+std::unique_ptr<RowReader> openRowReader(std::shared_ptr<const WeightSource> source, TableFileCache fileCache,
+                                         const SparseRowTable &table) {
+  return std::make_unique<SourceRowReader>(std::move(source), fileCache, table);
 }
 
 } // namespace splash::model

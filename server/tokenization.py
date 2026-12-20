@@ -25,6 +25,30 @@ def tokenizable(text):
     return _SURROGATE.sub("\ufffd", text)
 
 
+def load_tokenizer(directory):
+    """The tokenizer of an installation's tokenizer folder, from its files
+    alone and without a repository's code, its pre-tokenizer the folder's
+    own. transformers repairs the split pattern of a Mistral tokenizer
+    (fix_mistral_regex), and takes a folder of a large vocabulary for one
+    where the config.json beside it states no transformers_version, which
+    the configuration the installer derives from a GGUF does not state: any
+    GGUF installation's. Left unsaid, the repair only warns that the
+    tokenizer wants it, and changes nothing; asked for, it sets Mistral's
+    pattern in place of the folder's, which splits digits and contractions
+    otherwise, and a later default could ask. No tokenizer Splash serves is
+    Mistral's: the load says so."""
+    # Imported here: transformers takes 0.35-0.75 s, which a start spends
+    # while its engine loads.
+    from transformers import AutoTokenizer
+
+    return AutoTokenizer.from_pretrained(
+        directory,
+        local_files_only=True,
+        trust_remote_code=False,
+        fix_mistral_regex=False,
+    )
+
+
 # The mark PromptTokenizer.quote sets after the first character of an added
 # token that begins in what a client sent: a text no request can hold, as its
 # 128 random bits are drawn when the server starts, and of characters that a
@@ -147,33 +171,37 @@ class PromptTokenizer:
     cached prompt, which keeps where each of its markers ends. So a branch
     of a conversation, or a return to an earlier turn, reuses the messages
     they share: on an M5 Max a 13.8K-token Qwen3.8 prompt whose last
-    message differs encodes in 0.30 ms where it took 9.9 ms. It keeps up
-    to CAPACITY prompts, in storage for BUDGET_PROMPTS of `max_context`
-    tokens, the served context. A cached prompt is its text
-    with its marks, which say how it encodes, so a conversation that quotes
-    a tag reuses its tokens as any other does: a later turn of a 66K-token
-    one tokenizes in 1.0 ms either way. A prompt reuses and replaces only
-    the cached prompts of its own cache salt (request_fields.cache_salt), as
-    the engine shares cached KV only among requests of one salt: what a
-    request reuses, which /status counts, would otherwise tell it whether
-    another salt's conversation holds the messages it sends."""
+    message differs encodes in 0.30 ms where it took 9.9 ms. It keeps up to
+    LANE_PROMPTS prompts for each of the engine's `lanes`, in storage for
+    BUDGET_PROMPTS of `max_context` tokens, the served context, at any
+    lanes. A cached prompt is its text with its marks, which say how it
+    encodes, so a conversation that quotes a tag reuses its tokens as any
+    other does: a later turn of a 66K-token one tokenizes in 1.0 ms either
+    way. A prompt reuses and replaces only the cached prompts of its own
+    cache salt (request_fields.cache_salt), as the engine shares cached KV
+    only among requests of one salt: what a request reuses, which /status
+    counts, would otherwise tell it whether another salt's conversation
+    holds the messages it sends."""
 
     MIN_PREFIX_CHARS = 4096
     # A conversation keeps one prompt, its newest, and each branch of it its
     # own, so the count bounds the conversations whose next turn reuses it,
-    # and agents interleave more of them than there are lanes: with 4, eight
-    # coding agents on 4 lanes reused 6% of their 44K-token prompts, each
-    # miss encoding one in 27 ms; with 16 every turn found its prompt, 1.8 ms
-    # a request.
-    CAPACITY = 16
-    # The storage, which bounds the memory however many prompts it holds.
+    # and agents interleave more of them than there are lanes: with one a
+    # lane, 4 in all, eight coding agents on 4 lanes reused 6% of their
+    # 44K-token prompts, each miss encoding one in 27 ms; with four a lane,
+    # 16 in all, every turn found its prompt, 1.8 ms a request.
+    LANE_PROMPTS = 4
+    # The storage, which bounds the memory however many prompts and lanes it
+    # holds: at a 128K context it keeps about 30 agents' 44K-token prompts
+    # (about 9 bytes a token of ASCII text), so past seven lanes of such
+    # prompts the bytes bound the prompts kept, not the count.
     BUDGET_PROMPTS = 4
     # The bytes a kept prompt takes per token, at most: the token's 4 and its
     # text, up to about 5 characters (code's; prose's are 4) at the 4 bytes
     # CPython stores each of a text that holds any past U+FFFF, as an emoji.
     BYTES_PER_TOKEN = 24
 
-    def __init__(self, tokenizer, marker, max_context):
+    def __init__(self, tokenizer, marker, max_context, lanes, *, quote_literals=()):
         self.tokenizer = tokenizer
         self.marker = marker
         self.added = added_tokens(tokenizer)
@@ -194,7 +222,9 @@ class PromptTokenizer:
         # first character of one, that character before the rest of any, or
         # before the text's end where that comes first (_rest_pattern).
         rests = {}
-        for text in self.added:
+        # Include the template's own replacements, such as Muse's <|.
+        # They need a mark in caller text but never an added-token ID.
+        for text in (*self.added, *quote_literals):
             rests.setdefault(text[0], []).append(text[1:])
         self._begins = [
             (first, re.compile(f"{re.escape(first)}(?={_rest_pattern(rest)})"))
@@ -215,7 +245,8 @@ class PromptTokenizer:
                 self._plain.normalizer = backend.normalizer
             self._plain.pre_tokenizer = backend.pre_tokenizer
         self.entries = LRUCache(
-            self.BUDGET_PROMPTS * max_context * self.BYTES_PER_TOKEN, self.CAPACITY
+            self.BUDGET_PROMPTS * max_context * self.BYTES_PER_TOKEN,
+            self.LANE_PROMPTS * lanes,
         )
         self.hits = self.misses = self.reused_tokens = 0
         self.lock = threading.Lock()
@@ -276,14 +307,15 @@ class PromptTokenizer:
         return tokens
 
     def encode(self, text, salt=0):
-        """The tokens of the rendered prompt `text` (tokens), reusing a
-        cached prompt of its request's cache salt `salt`, zero for none."""
+        """The tokens of the rendered prompt `text` (tokens) as uint32 words,
+        the form its request carries them in, reusing a cached prompt of its
+        request's cache salt `salt`, zero for none. The caller owns them."""
         boundary = text.rfind(self.marker)
         if not self.enabled or boundary < 0:
-            return self.tokens(text)
+            return array("I", self.tokens(text))
         boundary += len(self.marker)
         if boundary < self.MIN_PREFIX_CHARS:
-            return self.tokens(text)
+            return array("I", self.tokens(text))
         prefix = text[:boundary]
         with self.lock:
             # An extension, an agent's ordinary request, reuses the longest
@@ -321,14 +353,13 @@ class PromptTokenizer:
                         key, shared, reused_chars = kept, count, start
             if key is None:
                 self.misses += 1
-                reused, char_ends, token_ends = array("I"), array("Q"), array("Q")
+                tokens, char_ends, token_ends = array("I"), array("Q"), array("Q")
             else:
                 cached_tokens, char_ends, token_ends = self.entries.get((salt, key))
                 char_ends, token_ends = char_ends[:shared], token_ends[:shared]
-                reused = cached_tokens[: token_ends[-1]]
+                tokens = cached_tokens[: token_ends[-1]]
                 self.hits += 1
-                self.reused_tokens += len(reused)
-        tokens = reused.tolist()
+                self.reused_tokens += len(tokens)
         if reused_chars < boundary:
             # The rest of the prefix encodes in one call: one call per message
             # took a cold 800-message, 15.9K-token Qwen3.8 prompt from 11.9 to
@@ -338,17 +369,18 @@ class PromptTokenizer:
             # consume part of a marker, which is then no tokenizer boundary:
             # fewer tokens than markers are left, the last marker finds none,
             # and the prompt encodes whole.
-            index = len(tokens) - 1
-            tokens.extend(self.tokens(prefix[reused_chars:]))
+            suffix = self.tokens(prefix[reused_chars:])
+            index = -1
             end = reused_chars
             while end < boundary:
                 end = prefix.find(self.marker, end) + len(self.marker)
                 try:
-                    index = tokens.index(self.marker_id, index + 1)
+                    index = suffix.index(self.marker_id, index + 1)
                 except ValueError:
-                    return self.tokens(text)
+                    return array("I", self.tokens(text))
                 char_ends.append(end)
-                token_ends.append(index + 1)
+                token_ends.append(len(tokens) + index + 1)
+            tokens.extend(suffix)
             # A cached prompt: its tokens, and where each of its messages
             # ends, in characters and in tokens.
             entry = (array("I", tokens), char_ends, token_ends)
@@ -361,7 +393,8 @@ class PromptTokenizer:
                     if key is not None and prefix.startswith(key):
                         self.entries.pop((salt, key))
                     self.entries.put((salt, prefix), entry, size)
-        return tokens + self.tokens(text[boundary:])
+        tokens.extend(self.tokens(text[boundary:]))
+        return tokens
 
     def split(self, text):
         """`text` cut just past its last marker where the tokenizer splits it

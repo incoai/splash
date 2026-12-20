@@ -177,10 +177,9 @@ public:
   // dropKept): what a search of history (superseded) reads there (Search);
   // the state at it, its class, copies or write (State); a copy or a part
   // of it landing or going, which the tails of the states below it read too
-  // (Copy); a unit taken or given up, which only those tails read (Unit). Past kHistoryChanges unread, the cache drops every
-  // answer.
+  // (Copy). Past kHistoryChanges unread, the cache drops every answer.
   static constexpr size_t kHistoryChanges = 65536;
-  enum class Change : uint8_t { Search, State, Copy, Unit };
+  enum class Change : uint8_t { Search, State, Copy };
   struct HistoryChange final {
     uint64_t block;
     Change change;
@@ -246,7 +245,18 @@ public:
   // StateCache counts each of its entries in and out, and each entry while
   // an unfinished request uses it: a state restores through the KV of its
   // own block and every block above.
-  void countState(uint64_t blockId, bool added, bool inUse) noexcept;
+  void countState(uint64_t blockId, bool added, bool inUse);
+  // The nearest strict ancestor with a state, or zero. Removals only
+  // invalidate a link to the removed point. Insertions can shorten any
+  // path, so a new publication starts a fresh generation.
+  [[nodiscard]] uint64_t previousState(uint64_t id, uint32_t limit) const;
+  // The inverse of a state's tail. Membership follows the state, not its
+  // copies: a point in both tiers contributes one id and two distinct pins.
+  [[nodiscard]] std::span<const uint64_t> tailOwners(uint64_t id) const { return block(id).owners; }
+  [[nodiscard]] bool hasTailUnit(uint64_t id, bool behind) const {
+    const Block &entry = block(id);
+    return behind ? entry.behindUnits != 0 : entry.tailUnits != 0;
+  }
   // With a window a state holds its tail, the windowPages blocks that end at
   // its block, which a row past the state's boundary reads whole: StateCache
   // counts each RAM copy in and out (windowPins), whose tail holds the
@@ -316,15 +326,14 @@ public:
     std::vector<uint64_t> landing;
   };
   [[nodiscard]] Freed freedBy(uint64_t stateBlock, Gone &gone, PinRelease release) const;
-  // The counts freedBy() would collect, in the same walk and with the same
-  // `gone` updates, for callers that read only sizes (Cache::releaseMode,
-  // Cache::unitMost): no vectors are built.
+  // One release in isolation. No earlier pins to consult or later ones
+  // to record: the walk needs neither a map nor the lists of units.
   struct FreedCounts final {
     uint32_t now = 0;
     uint32_t written = 0;
     uint32_t landing = 0;
   };
-  [[nodiscard]] FreedCounts freedCounts(uint64_t stateBlock, Gone &gone, PinRelease release) const;
+  [[nodiscard]] FreedCounts freedCounts(uint64_t stateBlock, PinRelease release) const;
   // Units given up at a last pin's leaving whose pages no lane held, so that
   // they went free (freedBy's take).
   [[nodiscard]] uint64_t unitsFreed() const noexcept { return unitsFreed_; }
@@ -399,9 +408,8 @@ public:
   // tier takes one and needs its chain from then on. Used: the state at it
   // is in use, which a reclaim of the ordinary class keeps. Wanted: a chain
   // a waiting request restores ends at it (countWanted). ResumePoint: the
-  // resume point (moveResumePoint). A request that holds a page holds every
-  // page above it, so the chains of Used, Wanted and ResumePoint count no
-  // page from one a request holds up.
+  // resume point (moveResumePoint). Every reclaim includes Busy. A page
+  // held by a request propagates Busy alone, which also protects its prefix.
   enum class Keep : uint8_t { Busy, Moving, Uncopied, Writer, UsedWriter, Used, Wanted, ResumePoint };
   static constexpr size_t kKeeps = 8;
   // A set of Keep reasons.
@@ -430,14 +438,15 @@ public:
   // before the leaf (LeafKind). A RAM copy sits on a block with a page
   // (Cache::checkInvariants), so a Writer or UsedWriter names a resident block.
   void setStateMarks(uint64_t blockId, StateMarks state, bool inRam) noexcept;
-  // The reasons at the block or below it: its page frees now for a walk
-  // none of whose reasons they hold.
+  // Effective reclaim reasons at or below this block. A held page
+  // suppresses all other reasons while it propagates Busy.
   [[nodiscard]] Keeps keeps(uint64_t blockId) const;
   // Cache names, as they change, the chains requests waiting to start
   // restore, each by its last block: one more or one less ends at the block.
   void countWanted(uint64_t blockId, bool added) noexcept;
   // StateCache names the resume point as it moves (0 for none).
   void moveResumePoint(uint64_t from, uint64_t to) noexcept;
+  // The reclaim mask must include Busy.
   // Of each form, in pages (its base page and its unit, if it holds one,
   // each block), what a reclaim's walk that leaves the pages `mask` names
   // in place reaches; the units of `released` blocks, whose last pins the
@@ -645,6 +654,7 @@ private:
     uint32_t children = 0;
     uint32_t residentChildren = 0;
     uint32_t statesHere = 0;
+    mutable uint64_t previous = 0, searched = 0;
     uint32_t statesBelow = 0;
     uint32_t statesInUseBelow = 0;
     uint32_t activeUsers = 0;
@@ -674,21 +684,22 @@ private:
     uint32_t copyPins = 0;
     // The publications that hold the tail of a state at the block.
     uint32_t tailHolds = 0;
+    std::vector<uint64_t> owners;
+    // At a state: units of its tail and those on active base pages. At a
+    // unit: its contributions to the two counts of every owner.
+    uint32_t tailUnits = 0, behindUnits = 0;
+    bool countedUnit = false, countedBehind = false;
     // While a resident leaf, in the order of its kind (leaves_).
     RecencyOrder::Node ramNode;
     RecencyOrder::Node diskNode;
     RecencyOrder::Node unneededNode;
     RecencyOrder::Node unwrittenNode;
     RecencyOrder::Node windowNode;
-    // What keeps its page, and those above it, in place (Keep): its state's
-    // reasons and whether that state needs its KV (setStateMarks), the
-    // waiting chains that end at it and whether it is the resume point;
-    // from those and its own fields the reasons at it, and those at it or
-    // below it with the children that have each, and whether a state that
-    // needs its KV sits at it or below, with the children below which one
-    // does. A resident block counts in keepCounts_ under its form, its
-    // reasons and whether it is idle (no request holds it, no transfer
-    // moves it): `counted` names where, noCount for none.
+    // Local state, waiting requests and the resume point feed reasons().
+    // Keep child counts current even while a request holds the page so
+    // the last release can restore the subtree's reasons without a scan.
+    // A resident block's index in keepCounts_ encodes form, reasons and
+    // whether it is idle (no holder or transfer). Others use noCount.
     StateMarks state;
     // No reason: whether the state has a RAM copy, which places a resident
     // leaf (LeafKind).
@@ -714,14 +725,10 @@ private:
     return static_cast<uint16_t>((static_cast<unsigned>(form) << (kKeeps + 2)) | (unit ? 1u << (kKeeps + 1) : 0u) |
                                  (unsigned{keeps} << 1) | (idle ? 1u : 0u));
   }
-  // The one rule of a block's reasons to stay (Keep), from its fields, the
-  // counts of its children with each reason and of those below which a
-  // state needs its KV: the reasons at it (keepsHere); those at it or below
-  // it, the chain reasons only up to a page a request holds (keeps);
-  // whether a state that needs its KV sits at it or below (needed); and
-  // where a resident block counts in keepCounts_ (counted) and, with a RAM
-  // copy a reclaim may take, in candidateCounts_ (candidate), noCount for
-  // none. rekeep keeps the block by it, and checkInvariants recounts by it.
+  // rekeep and checkInvariants use the same rule. Local reasons (here)
+  // and child counts give the reasons and KV requirement passed to the
+  // parent (keeps, needed). A held page passes only Busy. The remaining
+  // fields index keepCounts_ and candidateCounts_, or noCount if absent.
   struct Reasons final {
     Keeps here = 0;
     Keeps keeps = 0;
@@ -754,7 +761,7 @@ private:
   // (now), 1 (written) or 2 (landing), and updating `gone` exactly as
   // freedBy does. One walk serves both the collecting and counting forms,
   // so their `gone` accounting cannot drift apart.
-  template <typename Visit> void freedWalk(uint64_t stateBlock, Gone &gone, PinRelease release, Visit &&visit) const;
+  template <typename Visit> void freedWalk(uint64_t stateBlock, Gone *gone, PinRelease release, Visit &&visit) const;
 
   // The orders a block waits in, as its fields stand: of the resident
   // leaves, that of its kind (leafOrder).
@@ -803,6 +810,8 @@ private:
   // The block takes its unit from `units` where it comes to need one, or
   // gives it up where it no longer does and no transfer moves it.
   void reunit(Block &entry, const TailUnits &units = {}) noexcept;
+  enum class Pin : uint8_t { Ram, Disk };
+  void countTail(uint64_t blockId, bool added, const TailUnits &units, Pin pin) noexcept;
   [[nodiscard]] Orders orders(const Block &entry) const noexcept;
   [[nodiscard]] Orders orders(const Block &entry, const SlotView &view) const noexcept;
   // Places the block in its orders.
@@ -868,6 +877,7 @@ private:
   CacheRecency &recency_;
   const bool spill_;
   const bool persistent_;
+  uint64_t publications_ = 1;
   const uint32_t windowPages_;
   const uint32_t unitPages_;
   std::unordered_map<uint64_t, Block> blocks_;

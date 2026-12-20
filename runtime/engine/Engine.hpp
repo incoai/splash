@@ -40,11 +40,27 @@ inline constexpr double kResourceWaitTimeoutMilliseconds = 30000.0;
 // host's does, it finds by retrying this often: at most a tenth of a second
 // later, without spinning the loop on attempts.
 inline constexpr double kResourceRetryBackoffMilliseconds = 100.0;
+// How long an idle engine keeps its lanes' pooled state buffers before it
+// trims the pool as the start does (Engine::collectLandings): as long as a
+// published point waits to be copied (WriteBehind::kDelayMilliseconds), past
+// which the cache takes its conversation as paused.
+inline constexpr double kIdleTrimMilliseconds = WriteBehind::kDelayMilliseconds;
 // The output a request's KV is projected to hold at admission, at most: the
 // tokens it may still generate, clipped to this many. A request that
 // outgrows it converts to Spill when memory refuses its growth
 // (EngineSpillConfig).
 inline constexpr uint32_t kProjectedOutputTokens = 4096;
+
+// The host RGB the engine stages across pending starts of each priority
+// class (EngineConfig::pixelStagingBytes): 256 MiB, and where the model's
+// tower takes video (ModelCapabilities::videoPool), 256 MiB and one video at
+// the server's video format's most (--max-video-bytes), since a start stages
+// all of a video's groups at once. It is one limit a class, which a start of
+// images alone may take as much of.
+inline constexpr uint64_t kImageStagingBytes = 256ULL << 20;
+[[nodiscard]] constexpr uint64_t pixelStagingFor(uint32_t videoPool, uint64_t maximumVideoBytes) noexcept {
+  return kImageStagingBytes + (videoPool ? maximumVideoBytes : 0);
+}
 
 // The engine's constructor refuses a config without its context window, its
 // vocabulary or its governor, which the bootstrap sets from the model, its
@@ -55,16 +71,15 @@ struct EngineConfig final {
   // Patches per image the server's --max-image-pixels allows; zero rejects
   // images.
   uint32_t maxImagePatches = ops::kMaximumImagePatches;
-  // Decode time owed for each unit of time a prefill runs while requests of
-  // equal or higher priority decode. At 0.5 a stream keeps about a third of
-  // its solo rate through a long prefill, which meanwhile takes 1.5x as long;
-  // zero alternates one command of each kind.
-  double decodeShare = 0.5;
-  // G: the longest a prefill unit (a command, or one pass of it) may take
-  // while requests of equal or higher priority decode; a unit takes longer
-  // only where one layer of a group, or a cut at its floor rows, does
-  // (Scheduler). Finite and positive.
-  double decodeGapMilliseconds = 500.0;
+  // The side of an image grid's patches in pixels, which sizes an image's
+  // pixels (ModelCapabilities::imagePatchPixels).
+  uint32_t imagePatchPixels = ops::kImagePatchPixels;
+  // Host RGB reserved across pending starts, separately for Foreground and
+  // for all other requests (pixelStagingFor). The model's image buffers have
+  // their own claim.
+  uint64_t pixelStagingBytes = kImageStagingBytes;
+  // How the scheduler shares the time between prefill and decode.
+  SchedulerConfig scheduling;
   // The prefill checkpoint interval and the resource wait limit.
   uint32_t prefillCheckpointTokens = kPrefillCheckpointTokens;
   double resourceWaitTimeoutMilliseconds = kResourceWaitTimeoutMilliseconds;
@@ -78,11 +93,11 @@ struct EngineConfig final {
   // the next request (WeightResidency): the native loop's; empty where
   // nothing is released.
   std::optional<WeightResidencyConfig> weights;
-  // The tokens of KV the memory plan holds a lone request beside so many
-  // bytes more than its lane's state (EngineMemoryPlan::
-  // residentTokensBeside), by which a start whose images' vision memory and
-  // prompt cannot fit together spills, or else is refused at once
-  // (Engine::imagesFit); none checks nothing.
+  // The tokens of KV a lone request's claims take beside so many bytes more
+  // than its lane's state (EngineMemoryPlan::residentTokensBeside, lone), by
+  // which a start whose images' vision memory and prompt cannot fit together
+  // spills, or else is refused at once (Engine::imagesFit); none checks
+  // nothing.
   std::function<uint64_t(uint64_t)> residentTokensBeside;
 };
 
@@ -200,6 +215,8 @@ struct EngineSnapshot final {
   // Ended by their deadlines, counted neither cancelled nor failed (Engine::settle).
   uint64_t timedOut = 0;
   uint64_t failed = 0;
+  // The images whose pixels starts and resumes asked for (Engine::awaitsPixels).
+  uint64_t pixelsRequested = 0;
   uint64_t cacheHits = 0;
   uint64_t coldMisses = 0;
   uint64_t reusedTokens = 0;
@@ -247,6 +264,11 @@ struct EngineSnapshot final {
   // The host time of each tick that submitted a command, from its first
   // planning call (admission) to the command's submission.
   model::LatencyStats tickHostMilliseconds;
+  // The GPU share (Engine::setGpuShare), and the time of the pauses it made,
+  // each from a command's retirement, or the idle tick that began it, to the
+  // tick or the change of share that ended it.
+  uint32_t gpuSharePercent = 100;
+  double pausedMilliseconds = 0.0;
 };
 
 // KV blocks define prefix identity; composite recurrent state is attached
@@ -257,7 +279,7 @@ struct EngineSnapshot final {
 // reports an invalid request with std::invalid_argument, which the caller
 // answers with that request's error. Any other exception out of submit(), and
 // every exception out of tick(), cancel(), stop(), failRequest(),
-// provideMask(), collectLandings() and flushRestorePoints(), is
+// provideMask(), providePixels(), collectLandings() and flushRestorePoints(), is
 // engine-fatal: NativeRuntime reports EngineUnhealthy and the process exits.
 // Code below them therefore does not roll back on an exception; the only
 // cleanup on that path is RAII teardown itself needs (state IO drains,
@@ -283,6 +305,13 @@ public:
   void stop(uint64_t requestId);
   void failRequest(uint64_t requestId, LaneOutcome outcome, std::string message);
   void provideMask(uint64_t requestId, std::span<const uint32_t> words, std::span<const uint32_t> forced);
+  // The pixels of the image of a request's span, by its index in the request,
+  // as the engine asks for them (EngineEventSink::pixelsRequested): the
+  // request starts once every image it asked for is there, and keeps them
+  // until it does. Pixels of an image it holds or of a span it does not
+  // have, or not of the image's size, fail the request (InvalidPixels); an
+  // unknown id is ignored.
+  void providePixels(uint64_t requestId, uint32_t span, std::vector<uint8_t> pixels);
   void setCompletionNotifier(std::function<void()> notifier);
 
   // While the weights are released or being restored (weightsHeld), a tick
@@ -322,7 +351,8 @@ public:
   // the lanes' projected growth and highest priority, and the cache the
   // chains of the requests without a lane, which their start restores
   // (Cache::setWantedChains): those admission probed, their probes brought
-  // up to date, and the others from a probe of this pass alone.
+  // up to date, and the others from a probe of this pass alone. Idle for
+  // kIdleTrimMilliseconds, it trims the state pool as the start does.
   void collectLandings(double nowMilliseconds);
   // Releases the weights (EngineConfig::weights) while the engine is idle
   // and they are held: once the idle release has passed without a request
@@ -331,6 +361,18 @@ public:
   [[nodiscard]] bool releaseWeights(double nowMilliseconds);
   // At Ready: the idle release counts from here, not from warmup.
   void startIdleClock(double nowMilliseconds);
+  // The share of the time the engine keeps the GPU at work, in percent, from
+  // kLeastGpuSharePercent to 100 (100 until set): below 100 each command owes
+  // a pause of its own time, from its plan or the pause before it to its
+  // retirement, times 100 / percent - 1, and once the commands owe
+  // kGpuSharePauseMilliseconds a retirement holds the next plan back for all
+  // they owe (tick), so that the GPU idles, draws less power and the fans
+  // slow down; an engine with nothing to do pays what they owe as it idles.
+  // Every command still runs at full speed; a pause follows prefill and
+  // decode alike and holds every lane. A change, at `nowMilliseconds`, ends
+  // the pause in effect and what the commands owed; the share in effect
+  // again changes nothing.
+  void setGpuShare(uint32_t percent, double nowMilliseconds);
   // Restoring from the arrival of a request that found them released.
   [[nodiscard]] WeightsSnapshot weightsSnapshot() const;
   // Neither released nor being restored; true for an engine with no weights
@@ -480,6 +522,10 @@ private:
     uint64_t resumeKvTargetTokens = 0;
     ResourceWait resourceWait;
     ClaimHandle claim;
+    // The spans of the images whose pixels it asked for at its latest attempt
+    // to start (awaitsPixels), not yet there: admission passes it by until
+    // they are.
+    std::vector<uint32_t> pixelsAwaited;
     // The latest attempt to start it was refused memory, or the SSD cache's
     // quota of active KV. While the scheduler wants it, it holds back the
     // starts the scheduler wants after it that compete for it
@@ -603,7 +649,8 @@ private:
     std::vector<std::vector<LaneCapture>> captures;
     std::unique_ptr<ModelBatchTicket> ticket;
     // Where the engine's time for this command starts: the previous
-    // command's retirement when the engine stayed busy, else its plan.
+    // command's retirement, or the end of the pause after it, when the engine
+    // stayed busy, else its plan.
     double startedMilliseconds = 0.0;
   };
   enum class Prepared : uint8_t {
@@ -624,7 +671,11 @@ private:
   double nextHealthCheckMilliseconds_ = 0.0;
 
   [[nodiscard]] Request &request(uint64_t requestId);
-  [[nodiscard]] bool admitQueued(double nowMilliseconds);
+  // The tick's admission pass, true when it made progress. `waiting` takes
+  // the starts it left waiting with a lane free for them or a lower
+  // priority's to take, which the tick's planning reads: an overdue long
+  // prompt leads them only within the long-prompt share (PlanInputs::waiting).
+  [[nodiscard]] bool admitQueued(double nowMilliseconds, std::vector<PrefillAdmission> &waiting);
   [[nodiscard]] bool admit(Request &request, double nowMilliseconds);
   // Whether the request competes for the SSD cache's quota of active KV
   // (Cache::spillRoom): a lane while it holds some of it by its own count,
@@ -649,9 +700,10 @@ private:
   // spill, Spill only when its projection's Resident KV is more than its
   // Spill peak (its floor, and the larger of the staging its prompt's
   // history takes and its lane's hot block floor, priced as laneDemand
-  // prices it), and either its images do not fit beside its prompt's
-  // Resident KV in what a lone request may take (imagesFit, its probe's
-  // cached tokens restored) or memory for the Resident KV, less the pages in
+  // prices it), and either its images do not fit beside the Resident KV of
+  // its prompt through the command that writes their last rows in what a
+  // lone request may take (imagesFit, its probe's cached tokens restored) or
+  // memory for the Resident KV, less the pages in
   // memory of the chain it restores (Cache::residentChainPages), beside
   // every lane's projected growth (laneDemand) is not there for its start
   // without the expert store, as the governor finds it keeping that chain,
@@ -691,7 +743,14 @@ private:
     uint32_t fullPages = 0;  // the Resident lanes' pages and the Spill lanes' next prefill commands'
     uint64_t bytes = 0;      // the Spill lanes' floors and the readers' hot block floors
   };
-  [[nodiscard]] LaneDemand laneDemand() const;
+  [[nodiscard]] LaneDemand laneDemand(bool withScratch = false) const;
+  // The start's extra KV and replay costs beside the lanes in service.
+  [[nodiscard]] StartExchange startExchange(const Request &start);
+  void refreshWantedChains();
+  // Whether a start that takes all its buffers from the pool may go on under
+  // pressure: the cache that frees at once pays for its projection, or else
+  // the writes of what would pay start (exchangeFitsElseWritesAhead).
+  [[nodiscard]] bool pooledStartFitsElseWritesAhead(const Request *start, const ClaimSpec &spec, ClaimId claim);
   // laneDemand in bytes, the Full pages at a Full page's bytes.
   [[nodiscard]] uint64_t laneDemandBytes() const;
   // The highest priority among the lanes in service, none without one.
@@ -887,6 +946,9 @@ private:
   bool publishStateBoundary(Request &request, Request::StateBoundary objective,
                             std::shared_ptr<const CompositeState> state, bool recycled,
                             bool fromLane, double nowMilliseconds);
+  // Only a new checkpoint belongs to the reply. Reuse preserves the previous owner's priority.
+  bool publishReply(Request &request, uint32_t tokens, std::shared_ptr<const CompositeState> state,
+                    bool recycled, double nowMilliseconds);
   // Takes what the plan's lanes need to run it as planned, and returns
   // Runnable with its items and captures; or, when that changed what the
   // plan was made from, Replan, the lanes refused added to `excluded`, a
@@ -1010,7 +1072,7 @@ private:
   // The governor whose ledger holds the requests' claims.
   [[nodiscard]] MemoryGovernor &governor() const;
   // The pages a request's KV admission leaves free for the waiting claims
-  // ranked above its claim (MemoryLedger::heldPages); none before its claim
+  // ahead of its claim (MemoryLedger::heldPages); none before its claim
   // opens.
   [[nodiscard]] std::array<uint32_t, kv::kPageForms> heldPages(const Request &request) const;
   // Settles every lane that ended (Request::pendingEnd) that no command in
@@ -1091,6 +1153,7 @@ private:
   enum class Verdict : uint8_t { Wait, Yield, Fail };
   [[nodiscard]] Verdict judge(const Denial &denial, uint64_t requestId) const;
   [[nodiscard]] bool anotherResident(uint64_t requestId) const;
+  [[nodiscard]] bool uncontended(uint64_t requestId) const;
   // The prompt rows a lane in prefill has processed, the tokens a decoding
   // lane holds, or what the start of a request that runs neither would
   // restore (its admission probe's cached tokens; none before it is probed).
@@ -1331,11 +1394,18 @@ private:
   // Whether a Resident start's images fit beside its prompt's KV in what a
   // lone request may take (EngineConfig::residentTokensBeside): with none
   // held or encoded, its vision scratch and image buffers, its lane's state
-  // and its prompt's KV. Its refusal otherwise, which takes nothing: the
-  // vision scratch would make the governor reclaim every cached prefix
-  // before the request failed for its KV. One whose KV the SSD cache holds in
-  // less memory spills instead (placement).
+  // and the KV of its prompt through the command that writes the images'
+  // last rows, past which their memory is reclaimable. Its refusal
+  // otherwise, which takes nothing: the vision scratch would make the
+  // governor reclaim every cached prefix before the request failed for its
+  // KV. One whose KV the SSD cache holds in less memory spills instead
+  // (placement).
   [[nodiscard]] std::optional<LaneEnd> imagesFit(const Request &request, uint32_t restoredTokens) const;
+  // Make room for pixels already received and the frames still due, or end
+  // the request. A start needing frames cannot take a lane in either case.
+  [[nodiscard]] bool reservePixels(Request &request, uint64_t bytes);
+  // Whether missing pixels held up or ended this start or resume.
+  [[nodiscard]] bool awaitsPixels(Request &request, uint32_t restoredTokens);
   // The end of a request that cannot fit even alone: what it could not
   // allocate and why, and its memoryShortfall; for a Resident lane, the
   // prompt tokens its KV and the free blocks beside hold it.
@@ -1343,6 +1413,8 @@ private:
                                           std::string_view what,
                                           metal::AllocationFailure failure,
                                           std::string_view detail = {}) const;
+  // Whether the lane published a private capture while returning its buffers.
+  [[nodiscard]] bool saveStagedReply(Request &request);
   void finish(Request &request, EngineFinishReason reason,
               std::span<const float> optionLogits);
   void finishFailure(Request &request, LaneEnd end);
@@ -1397,9 +1469,26 @@ private:
   [[nodiscard]] bool belowRunnable(const Request &request) const;
   std::function<void()> completionNotifier_;
   std::optional<Pending> pending_;
+  std::optional<Cache::IdleReply> idleReply_;
+  // When the latest request left the engine (sweepTerminal).
+  double idleSinceMilliseconds_ = 0.0;
   PassCommand passCommand_{scheduler_, [this](uint64_t id) { return requests_.at(id).pendingEnd.has_value(); }};
-  // When the latest command retired, until a tick finds nothing to do.
+  // When the latest command retired, or the pause after it ended, until a
+  // tick finds nothing to do.
   std::optional<double> busySinceMilliseconds_;
+  // setGpuShare's; below 100 the pause the commands since the latest one owe
+  // (less, after a late pause, its lateness), and the pause after the latest
+  // command, or after the engine found nothing to do: from then until the
+  // next plan may start. Only a pause after a command leaves its lateness as
+  // credit; it holds that command's lanes (tick's resource waits).
+  uint32_t gpuShare_ = 100;
+  double gpuShareOwedMilliseconds_ = 0.0;
+  struct Pause final {
+    double since = 0.0, until = 0.0;
+    bool credits = true;
+    std::vector<uint64_t> lanes;
+  };
+  std::optional<Pause> pause_;
   // The next prefill unit's wait for a decoder whose memory lands
   // (Scheduler::waitsUntil), as the last tick left it: since the tick that
   // began it, until the scheduler's bound, when the loop wakes. Every tick
@@ -1423,6 +1512,7 @@ private:
   // suspension itself met a limit that only freed memory lifts, unlike a
   // host pause.
   bool allocationFailed_ = false;
+  bool refreshBeforeExchange_ = true;  // once per admission pass, only if a start needs an exchange
   EngineSnapshot counters_;
   // EngineSnapshot::tickHostMilliseconds.
   model::LatencyHistogram tickHosts_;

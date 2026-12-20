@@ -1,41 +1,67 @@
 // The GGUF image planner on the small dense and MoE targets, a rotated dense
 // one, a small Flash-Next one, a small Flint one and a small Inkling-2-Mini
-// one, whose family lists its images' tensors (gguf::planTargetImages): where
-// each tensor goes and in which row
+// and a small Muse Glimmer one, whose families list their images' tensors
+// (gguf::planTargetImages): where each tensor goes and in which row
 // order, which F32 tensors it narrows to bf16, in which 16-bit form it keeps
 // a float projection's values (also a safetensors checkpoint's), where a
 // streamed table's rows are, which part of a split GGUF each tensor is read
 // from, and the sources it refuses; and the safetensors planner on a small
-// Qwen4 target in transformers' layout.
+// Qwen4 target in transformers' layout, on the integer checkpoints of GPTQ,
+// AWQ and compressed-tensors and on a small Muse Glimmer's checkpoints.
 //   gguf-planner
 #include "GgufFixtures.hpp"
 #include "Inkling2Fixtures.hpp"
+#include "MuseGlimmerCheckpoints.hpp"
+#include "MuseGlimmerFixtures.hpp"
+#include "OqhFixture.hpp"
 #include "TestCheckpoint.hpp"
 #include "TestChecks.hpp"
 #include "metal/abi/Gguf.h"
+#include "model/ExpertStore.hpp"
 #include "model/GgufPreparation.hpp"
 #include "model/GgufTarget.hpp"
 #include "model/Inkling2Loop.hpp"
 #include "model/Qwen4Exp.hpp"
 #include "model/SafetensorsTarget.hpp"
+#include "model/WeightLayout.hpp"
 #include "model/WeightStore.hpp"
 
+#include <dlfcn.h>
 #include <fcntl.h>
 #include <unistd.h>
 
 #include <array>
+#include <atomic>
 #include <bit>
 #include <chrono>
 #include <cstring>
+#include <fstream>
 #include <map>
 #include <memory>
+#include <numeric>
 #include <optional>
+#include <set>
 #include <span>
 #include <sstream>
 #include <tuple>
 #include <utility>
 
 using namespace gguf_fixtures;
+
+// The preads taken while gCountReads is set, and those of them that do not
+// start on a 4 KiB block: the engine's library, linked in, reads its sources
+// with pread, which this definition takes before the system's.
+static std::atomic<bool> gCountReads{false};
+static std::atomic<uint64_t> gReads{0}, gUnalignedReads{0};
+extern "C" ssize_t pread(int descriptor, void *buffer, size_t bytes, off_t offset) {
+  using Pread = ssize_t (*)(int, void *, size_t, off_t);
+  static const Pread system = reinterpret_cast<Pread>(dlsym(RTLD_NEXT, "pread"));
+  if (gCountReads.load(std::memory_order_relaxed)) {
+    ++gReads;
+    if (offset % 4096) ++gUnalignedReads;
+  }
+  return system(descriptor, buffer, bytes, offset);
+}
 
 namespace {
 
@@ -122,7 +148,7 @@ bool grouped(const model::gguf::RowOrder &order, uint64_t from, uint32_t headRow
 
 // A copy of the tensor's rows as the GGUF stores them.
 bool asStored(const model::gguf::Copy *copy, const test_gguf::Bytes &data) {
-  return copy && copy->conversion == model::gguf::Conversion::None && copy->source.order.from == UINT64_MAX &&
+  return copy && copy->conversion == model::gguf::Conversion::None && copy->source.order.asStored() &&
          copy->source.rows * copy->source.rowBytes == data.size();
 }
 
@@ -207,6 +233,25 @@ void checkDense(const std::filesystem::path &directory) {
             "planner refuses mismatched KV rows by name: " + name + " rows=" + std::to_string(rows));
     }
   }
+
+  // A projection of F32 values, as a whole-F32 GGUF holds them, is a type the
+  // planes do not hold: refused by name, and the refusal names the variant
+  // that loads. Another type's refusal says nothing of F32.
+  std::vector<Tensor> float32 = target.tensors;
+  Tensor &key = tensorNamed(float32, "blk.1.attn_k.weight");
+  key.type = model::ggml::kF32;
+  key.data.resize(key.dims[0] * key.dims[1] * sizeof(float));
+  writeGguf(path, float32, g);
+  check(names(plan(path, g), {"attn_k.weight (F32) in 1 layer",
+                              "; projections, experts and heads load quantized or as BF16 or F16, not F32: take "
+                              "the repository's BF16 variant"}),
+        "planner refuses an F32 projection naming the variant that loads");
+  key.type = kQ8_1;
+  key.data.resize(key.dims[0] * key.dims[1] / 32 * 36);
+  writeGguf(path, float32, g);
+  const Plan other = plan(path, g);
+  check(names(other, {"attn_k.weight (Q8_1) in 1 layer"}) && other.error->find("F32") == std::string::npos,
+        "planner names F32 where no F32 projection is refused");
 }
 
 // alpha/beta of any one GGUF tensor type of a format but BF16 and F16
@@ -566,7 +611,9 @@ void checkFusedTensors(const std::filesystem::path &directory) {
 }
 
 // The rotary embedding and norms the kernels compute: a GGUF declares their
-// RoPE base, rotated dimensions and RMS epsilon, and no RoPE scaling.
+// RoPE base, rotated dimensions and RMS epsilon, and no RoPE scaling. The
+// epsilon is its geometry's: a geometry of another its norms' kernels are
+// compiled for plans from a GGUF that states that one.
 void checkRotary(const std::filesystem::path &directory) {
   const SmallTarget target = smallTarget(false);
   const model::QwenTargetDimensions &g = target.geometry;
@@ -591,6 +638,16 @@ void checkRotary(const std::filesystem::path &directory) {
   check(names(planned(keys), {"rope.dimension_count 128 (expected 64)", "rope.freq_base 1e+06 (expected 1e+07)",
                               "attention.layer_norm_rms_epsilon 1e-05 (expected 1e-06)"}),
         "planner names another rotated width, RoPE base and RMS epsilon");
+
+  other = g;
+  other.rmsEpsilon = SPLASH_RMS_EPSILON_E5;
+  splash::test::writeFile(path, test_gguf::file(metadata(other), target.tensors));
+  const Plan stated = plan(path, other);
+  check(!stated.error, "planner plans a geometry of another RMS epsilon from a GGUF that states it" +
+                           (stated.error ? ": " + *stated.error : ""));
+  splash::test::writeFile(path, test_gguf::file(metadata(g), target.tensors));
+  check(names(plan(path, other), {"attention.layer_norm_rms_epsilon 1e-06 (expected 1e-05)"}),
+        "planner names an RMS epsilon that is not its geometry's");
 
   keys = metadata(g);
   std::erase_if(keys, [](const test_gguf::Key &key) {
@@ -1086,7 +1143,7 @@ void checkSplitUnread(const std::filesystem::path &directory) {
     parts.push_back(split / ("part-" + std::to_string(number) + ".gguf"));
     splash::test::writeFile(parts.back(), test_gguf::file(keys, tensors));
   }
-  const model::OpenGguf gguf(parts, model::GgufContents::Headers);
+  const model::OpenGguf gguf(parts, model::SourceContents::Headers);
   std::string refusal;
   const auto start = std::chrono::steady_clock::now();
   try {
@@ -1278,6 +1335,443 @@ void checkFlint(const std::filesystem::path &directory) {
           std::string("planner holds a BF16 shared expert's two 384-input slices in ") + kQuantFormats[format].name +
               (slices.error ? ": " + *slices.error : ""));
   }
+}
+
+// Muse Glimmer's own GGUF plan (model/MuseGlimmerGguf.cpp), of a small layout
+// of its family's attention: each layer's queries' projection holds every
+// head's query rows, then every head's gate rows from the gate's own tensor,
+// one tensor of the image, the queries' and the keys' rows of each head
+// half-split where the GGUF stores their RoPE pairs adjacent, which the rows
+// read back show; its norms and post norms as stored, in the order its loader
+// reads them, and its q and k norms' weights a row each, half-split as the
+// rows they scale (an F16 one's widened); the head's image the weights of 1
+// of the token rows' norm and the final norm times the logits' multiplier.
+// Queries and gates of two types, as third-party quantizations give them
+// (q6_k beside q4_k, q4_k beside iq2_xxs, four types in a layer, f16 beside
+// q8_0), plan as two tensors, each its rows exactly, and F16 queries under
+// --weights auto as Q8_0 rows of the one tensor a Q8_0 gate joins. Its
+// metadata names each mismatch, a missing gate is a problem by name, and a
+// GGUF that states no RoPE base of its sliding layers plans.
+void checkMuseGlimmer(const std::filesystem::path &directory) {
+  const model::MuseGlimmerLayout g = museGlimmerLayout(256, 256, 256);
+  std::vector<Tensor> tensors = museGlimmerTensors(g, museGlimmerTypes());
+  tensorNamed(tensors, "blk.2.attn_k_norm.weight").type = model::ggml::kF16;
+  randomize(tensors, 1200);
+  const auto path = directory / "muse-glimmer.gguf";
+  // The plan's rows read `source`, which the last plan opened.
+  std::unique_ptr<model::WeightSource> source;
+  const auto planned = [&](const std::vector<test_gguf::Key> &keys, const std::vector<Tensor> &written) -> Plan {
+    source.reset();
+    splash::test::writeFile(path, test_gguf::file(keys, written));
+    try {
+      source = std::make_unique<model::WeightSource>(path);
+      const model::GgufFile gguf(*source);
+      return {model::ggufTargetPlan(g).images(gguf, {}), std::nullopt};
+    } catch (const model::GgufError &error) {
+      return {{}, error.what()};
+    }
+  };
+  const Plan muse = planned(museGlimmerMetadata(g), tensors);
+  check(!muse.error && muse.images.size() == g.layers + 2,
+        "planner plans the Muse Glimmer target" + (muse.error ? ": " + *muse.error : ""));
+  if (muse.error) return;
+  // The source row an image row of heads whose pairs the GGUF stores
+  // adjacent is read from: a head's pairs' firsts, its even rows, then their
+  // seconds, its odd ones.
+  const uint64_t headRows = g.attentionHeadDimension, pairs = g.rotaryPairs;
+  const auto pairedRow = [&](uint64_t row) {
+    const uint64_t at = row % headRows;
+    return row - at + (at < pairs ? 2 * at : 2 * (at - pairs) + 1);
+  };
+  // `count` image rows of `tensor`, of `rowBytes` bytes each, from its row
+  // `first` on: as stored, or with `paired` in that order.
+  const auto rowsOf = [&](const Tensor &tensor, uint64_t rowBytes, uint64_t first, uint64_t count, bool paired) {
+    test_gguf::Bytes rows;
+    for (uint64_t row = 0; row < count; ++row) {
+      const auto at = tensor.data.begin() + (first + (paired ? pairedRow(row) : row)) * rowBytes;
+      rows.insert(rows.end(), at, at + rowBytes);
+    }
+    return rows;
+  };
+  const uint64_t rowBytes = gguf_reference::rowBytes(Fmt(gguf_format_of(kQ4_K)), g.hiddenSize);
+  for (uint32_t layer = 0; layer < g.layers; ++layer) {
+    const model::gguf::Image &image = muse.images[layer];
+    const std::string p = "blk." + std::to_string(layer) + ".", at = "planner plans layer " + std::to_string(layer);
+    const Tensor &query = tensorNamed(tensors, p + "attn_q.weight"), &key = tensorNamed(tensors, p + "attn_k.weight");
+    const Tensor &gate = tensorNamed(tensors, p + "attn_gate.weight");
+    const auto *queries = repackOf(image, p + "attn_q.weight");
+    const bool together = queries && queries->rows == 2 * g.attentionWidth && queries->columns == g.hiddenSize &&
+                          queries->sources.size() == 2 && image.type == 1 && queries->sources[0].name == query.name &&
+                          queries->sources[1].name == gate.name && !queries->sources[0].first &&
+                          !queries->sources[1].first && queries->sources[0].rows == g.attentionWidth &&
+                          queries->sources[1].rows == g.attentionWidth &&
+                          queries->sources[0].order.pairedHeadRows == headRows &&
+                          !queries->sources[1].order.pairedHeadRows;
+    check(together, at + "'s queries as every head's query rows, then every head's gate's, one tensor");
+    test_gguf::Bytes expected = rowsOf(query, rowBytes, 0, g.attentionWidth, true);
+    const test_gguf::Bytes gateRows = rowsOf(gate, rowBytes, 0, g.attentionWidth, false);
+    expected.insert(expected.end(), gateRows.begin(), gateRows.end());
+    test_gguf::Bytes read(expected.size());
+    if (together) model::readRepackRows(*queries, 0, queries->rows, read.data());
+    check(together && read == expected, at + "'s queries half-split and its gates as stored, by their rows");
+    const auto *keys = repackOf(image, p + "attn_k.weight");
+    const bool keyed = keys && keys->rows == headRows * g.attentionKvHeads && keys->sources.size() == 1 &&
+                       keys->sources[0].order.pairedHeadRows == headRows;
+    read.assign(key.data.size(), 0);
+    if (keyed) model::readRepackRows(*keys, 0, keys->rows, read.data());
+    check(keyed && read == rowsOf(key, rowBytes, 0, headRows * g.attentionKvHeads, true),
+          at + "'s keys half-split, by their rows");
+    const auto *values = repackOf(image, p + "attn_v.weight");
+    check(values && values->sources.size() == 1 && values->sources[0].order.asStored(),
+          at + "'s values as stored");
+    for (const std::string name :
+         {"attn_norm.weight", "post_attention_norm.weight", "ffn_norm.weight", "post_ffw_norm.weight"})
+      check(asStored(copyOf(image, p + name), tensorNamed(tensors, p + name).data),
+            "planner copies the F32 norm as stored: " + p + name);
+    // A q or k norm's weights, one an element of a head: a row each, read
+    // half-split as the head's rows they scale are; layer 2's F16 k norm's
+    // widened.
+    for (const std::string name : {"attn_q_norm.weight", "attn_k_norm.weight"}) {
+      const Tensor &norm = tensorNamed(tensors, p + name);
+      const bool f16 = norm.type == model::ggml::kF16;
+      const model::gguf::Copy *copy = copyOf(image, p + name);
+      check(copy && copy->source.rows == headRows && copy->source.rowBytes == norm.data.size() / headRows &&
+                copy->source.order.pairedHeadRows == headRows &&
+                copy->conversion ==
+                    (f16 ? model::gguf::Conversion::WidenToFloat32 : model::gguf::Conversion::None),
+            "planner reads the norm's weights half-split, a row each: " + p + name);
+    }
+    // The image's sections in the order its loader reads them: the post
+    // norms after the attention's output and the FFN's down projection.
+    const auto *output = repackOf(image, p + "attn_output.weight"), *down = repackOf(image, p + "ffn_down.weight");
+    const auto *afterAttention = copyOf(image, p + "post_attention_norm.weight");
+    const auto *beforeFfn = copyOf(image, p + "ffn_norm.weight"), *afterFfn = copyOf(image, p + "post_ffw_norm.weight");
+    check(output && down && afterAttention && beforeFfn && afterFfn && output->meta < afterAttention->destination &&
+              afterAttention->destination < beforeFfn->destination && beforeFfn->destination < down->plane0 &&
+              down->meta < afterFfn->destination,
+          at + "'s post norms after its attention and its FFN");
+  }
+  // The head's image: the token rows' norm of 1s, then the final norm times
+  // the multiplier, before the head.
+  const model::gguf::Image &head = muse.images[g.layers];
+  const auto *finalNorm = copyOf(head, "output_norm.weight");
+  check(finalNorm && finalNorm->conversion == model::gguf::Conversion::ScaledNorm &&
+            finalNorm->factor == g.logitMultiplier,
+        "planner scales the final norm by the logits' multiplier");
+  const std::vector<float> ones(g.hiddenSize, 1.0F);
+  check(finalNorm && std::ranges::any_of(head.fills, [&](const model::gguf::Fill &fill) {
+          return fill.offset < finalNorm->destination && fill.bytes.size() == ones.size() * sizeof(float) &&
+                 !std::memcmp(fill.bytes.data(), ones.data(), fill.bytes.size());
+        }),
+        "planner begins the head's image with the weights of 1 of the token rows' norm");
+
+  const auto withKey = [&](const test_gguf::Key &replacement) {
+    std::vector<test_gguf::Key> keys = museGlimmerMetadata(g);
+    for (test_gguf::Key &key : keys)
+      if (key.name == replacement.name) key = replacement;
+    return keys;
+  };
+  check(names(planned(withKey(test_gguf::boolArrayKey("muse-glimmer.attention.sliding_window_pattern",
+                                                      {true, true, false, true})),
+                      tensors),
+              {"does not match the target: attention.sliding_window_pattern"}),
+        "planner names a sliding window pattern of other layers");
+  check(names(planned(withKey(test_gguf::float32Key("muse-glimmer.logit_scale", 0.5F)), tensors),
+              {"logit_scale 0.5 (expected 0.196116)"}),
+        "planner names another logit scale");
+  check(names(planned(withKey(test_gguf::float32Key("muse-glimmer.final_logit_softcapping", 30.0F)), tensors),
+              {"final_logit_softcapping 30 (expected 20)"}),
+        "planner names another softcap");
+  check(names(planned(withKey(test_gguf::float32Key("muse-glimmer.attention.layer_norm_rms_epsilon", 1e-6F)),
+                      tensors),
+              {"attention.layer_norm_rms_epsilon 1e-06 (expected 1e-05)"}),
+        "planner names another RMS epsilon");
+  check(names(planned(withKey(test_gguf::uint32Key("muse-glimmer.attention.sliding_window", 4096)), tensors),
+              {"attention.sliding_window 4096 (expected 2048)"}),
+        "planner names another window");
+  check(names(planned(withKey(test_gguf::float32Key("muse-glimmer.rope.freq_base_swa", 1e4F)), tensors),
+              {"rope.freq_base_swa 10000 (expected 500000)"}),
+        "planner names another RoPE base of the sliding layers");
+  check(names(planned(withKey(test_gguf::uint32Key("muse-glimmer.attention.head_count_kv", 4)), tensors),
+              {"attention.head_count_kv 4 (expected 2)"}),
+        "planner names other KV heads");
+  std::vector<test_gguf::Key> oneBase = museGlimmerMetadata(g);
+  std::erase_if(oneBase, [](const test_gguf::Key &key) { return key.name.ends_with("rope.freq_base_swa"); });
+  check(!planned(oneBase, tensors).error, "planner plans a Muse Glimmer GGUF that states one RoPE base");
+  std::vector<Tensor> ungated = tensors;
+  std::erase_if(ungated, [](const Tensor &tensor) { return tensor.name == "blk.2.attn_gate.weight"; });
+  check(names(planned(museGlimmerMetadata(g), ungated), {"attn_gate.weight (missing) in 1 layer"}),
+        "planner names a missing gate");
+
+  // Each layer's queries, gate, keys and values of a third-party quantization's types: bartowski's Q4_K_M (q6_k
+  // beside q4_k) and IQ2_XXS (q4_k beside iq2_xxs, values q6_k), four types (an IQ3_S mix's), and F16 queries beside
+  // a Q8_0 gate.
+  constexpr uint32_t kIQ2_XXS = ggmlType("IQ2_XXS"), kIQ3_XXS = ggmlType("IQ3_XXS");
+  const std::array<std::array<uint32_t, 4>, 4> types{{{kQ6_K, kQ4_K, kQ5_K, kQ6_K},
+                                                      {kQ4_K, kIQ2_XXS, kQ4_K, kQ6_K},
+                                                      {kIQ3_S, kIQ3_XXS, kQ5_K, kQ6_K},
+                                                      {model::ggml::kF16, kQ8_0, kQ4_K, kQ8_0}}};
+  std::vector<Tensor> mixed = tensors;
+  uint32_t seed = 1250;
+  for (uint32_t layer = 0; layer < g.layers; ++layer)
+    for (size_t i = 0; i < 4; ++i) {
+      Tensor &tensor = tensorNamed(mixed, "blk." + std::to_string(layer) + "." +
+                                              std::array{"attn_q", "attn_gate", "attn_k", "attn_v"}[i] + ".weight");
+      tensor.type = types[layer][i];
+      tensor.data.clear();
+      // F16 values of q8_0Values, finite, the others random blocks.
+      if (tensor.type == model::ggml::kF16)
+        for (const float value : q8_0Values(tensor.dims[0] * tensor.dims[1], ++seed)) {
+          const uint16_t bits = gguf_reference::f2h(value);
+          tensor.data.insert(tensor.data.end(), {uint8_t(bits), uint8_t(bits >> 8)});
+        }
+      else
+        tensor.data = fixture(Fmt(gguf_format_of(tensor.type)), uint32_t(tensor.dims[1]), uint32_t(tensor.dims[0]),
+                              ++seed);
+    }
+  for (const model::gguf::Float16Weights weights :
+       {model::gguf::Float16Weights::Published, model::gguf::Float16Weights::Q8_0}) {
+    const bool q8 = weights == model::gguf::Float16Weights::Q8_0;
+    const std::string mode = q8 ? " under q8" : " as published";
+    source.reset();
+    splash::test::writeFile(path, test_gguf::file(museGlimmerMetadata(g), mixed));
+    std::vector<model::gguf::Image> images;
+    try {
+      source = std::make_unique<model::WeightSource>(path);
+      images = model::ggufTargetPlan(g).images(model::GgufFile(*source), {.weights = weights});
+    } catch (const model::GgufError &error) {
+      check(false, "planner plans queries and gates of two types" + mode + ": " + error.what());
+      continue;
+    }
+    for (uint32_t layer = 0; layer < g.layers; ++layer) {
+      const model::gguf::Image &image = images[layer];
+      const std::string p = "blk." + std::to_string(layer) + ".", at = "planner plans mixed layer " +
+                                                                    std::to_string(layer) + mode;
+      const Tensor &query = tensorNamed(mixed, p + "attn_q.weight"), &gate = tensorNamed(mixed, p + "attn_gate.weight");
+      // A tensor's rows of `columns` inputs in the image: as stored, half-split, or F16 ones as Q8_0.
+      const auto imageRows = [&](const Tensor &tensor, bool paired) {
+        const bool f16 = tensor.type == model::ggml::kF16;
+        const uint64_t bytes = f16 ? 2 * g.hiddenSize : gguf_reference::rowBytes(Fmt(gguf_format_of(tensor.type)),
+                                                                                 g.hiddenSize);
+        const test_gguf::Bytes rows = rowsOf(tensor, bytes, 0, g.attentionWidth, paired);
+        return f16 && q8 ? gguf_reference::quantizeQ8_0(float16Values(rows, tensor.type)) : rows;
+      };
+      // F16 queries under q8 join the Q8_0 gate; any other two types plan as two tensors.
+      const bool joined = query.type == model::ggml::kF16 && q8;
+      const auto *queries = repackOf(image, query.name), *gates = repackOf(image, gate.name);
+      const uint32_t queryFormat = query.type == model::ggml::kF16 ? (q8 ? GGUF_FMT_Q80 : GGUF_FMT_F16)
+                                                                   : gguf_format_of(query.type);
+      test_gguf::Bytes expected = imageRows(query, true), gateExpected = imageRows(gate, false);
+      if (joined) {
+        expected.insert(expected.end(), gateExpected.begin(), gateExpected.end());
+        test_gguf::Bytes read(expected.size());
+        const bool shaped = queries && !gates && queries->format == GGUF_FMT_Q80 &&
+                            queries->rows == 2 * g.attentionWidth && queries->sources.size() == 2 &&
+                            queries->sources[0].float16Type == model::ggml::kF16 &&
+                            queries->sources[1].name == gate.name;
+        if (shaped) model::readRepackRows(*queries, 0, queries->rows, read.data());
+        check(shaped && read == expected, at + ": F16 queries as Q8_0 rows of one tensor with their Q8_0 gate");
+        continue;
+      }
+      test_gguf::Bytes read(expected.size()), gateRead(gateExpected.size());
+      const bool shaped = queries && gates && queries->format == queryFormat &&
+                          gates->format == gguf_format_of(gate.type) && queries->rows == g.attentionWidth &&
+                          gates->rows == g.attentionWidth && queries->sources.size() == 1 &&
+                          gates->sources.size() == 1 && queries->sources[0].order.pairedHeadRows == headRows &&
+                          !gates->sources[0].order.pairedHeadRows && queries->meta < gates->plane0;
+      if (shaped) {
+        model::readRepackRows(*queries, 0, queries->rows, read.data());
+        model::readRepackRows(*gates, 0, gates->rows, gateRead.data());
+      }
+      check(shaped && read == expected && gateRead == gateExpected,
+            at + ": queries half-split, then the gate as stored, two tensors of their own types");
+    }
+  }
+}
+
+// Muse Glimmer's checkpoints (model/MuseGlimmerSafetensors.cpp), its
+// release's BF16 one, its Model Optimizer one of NVFP4 projections, head and
+// token table and its packed INT4 one of fractional_q4 projections, head and
+// token table, of a small layout of its family's attention, planned from
+// their headers as a start plans them (with its integer packings): images of
+// the names, types and bytes of those of its GGUF of the same values
+// (museGlimmerConverted), their planes of the same formats, shapes and rows,
+// under either --weights; each layer's queries' projection q_proj's rows,
+// then gate_proj's, and its keys' rows as stored, half-split as the image
+// holds them; its four layer norms the F32 1 + w of their weights,
+// its q and k norms, which no tensor holds, the queries' scale and 1s; the
+// head's image the weights of 1 of the token rows' norm and the final norm
+// times the logits' multiplier. Only the BF16 one loads otherwise under
+// --weights auto. Its MLX conversions, by mlx-vlm's names, plan as the same
+// tensors by transformers' names do, queries and a gate of two formats as
+// two tensors. A missing norm, a norm or queries of another shape and an MLX
+// conversion's head named lm_head are refused by name.
+void checkMuseGlimmerCheckpoints(const std::filesystem::path &directory) {
+  using model::gguf::Float16Weights;
+  const model::MuseGlimmerLayout g = museGlimmerLayout(256, 256, 256);
+  const uint64_t head = g.attentionHeadDimension;
+  const model::SafetensorsTargetPlan plan = model::safetensorsTargetPlan(g, {});
+  // A checkpoint of `tensors` written as headers alone.
+  const auto headers = [&](const std::string &name, const std::vector<splash::test::SyntheticTensor> &tensors) {
+    splash::test::writeSyntheticHeader(directory / name / "model.safetensors", tensors);
+    return model::SafetensorsCheckpoint(directory / name, model::SourceContents::Headers);
+  };
+  for (const MuseGlimmerForm form : kMuseGlimmerForms) {
+    const std::string kind = weightsName(form), name = "muse-glimmer-" + kind;
+    std::vector<splash::test::SyntheticTensor> tensors = museGlimmerCheckpoint(g, form);
+    seedCheckpoint(tensors, 1301 + uint32_t(form));
+    const auto path = directory / (name + ".gguf");
+    writeMuseGlimmerGguf(path, museGlimmerConverted(g, tensors, form), g);
+    model::WeightSource source(path);
+    const model::GgufFile gguf(source);
+    const model::SafetensorsCheckpoint checkpoint = headers(name, museGlimmerCheckpoint(g, form));
+    for (const Float16Weights weights : {Float16Weights::Published, Float16Weights::Q8_0}) {
+      const std::string mode = weights == Float16Weights::Q8_0 ? " under --weights auto" : " as published";
+      const model::SafetensorsTargetPlan::Images images = plan.images(checkpoint, {.weights = weights});
+      const std::vector<model::gguf::Image> converted = model::ggufTargetPlan(g).images(gguf, {.weights = weights});
+      bool same = images.float32Norms && images.images.size() == converted.size();
+      for (size_t index = 0; same && index < converted.size(); ++index) {
+        const model::gguf::Image &image = images.images[index], &other = converted[index];
+        same = image.name == other.name && image.layer == other.layer && image.type == other.type &&
+               image.bytes == other.bytes && image.repacks.size() == other.repacks.size();
+        for (size_t at = 0; same && at < other.repacks.size(); ++at) {
+          const model::gguf::Repack &repack = image.repacks[at], &expected = other.repacks[at];
+          same = repack.format == expected.format && repack.rows == expected.rows &&
+                 repack.columns == expected.columns && repack.plane0 == expected.plane0 &&
+                 repack.meta == expected.meta && repack.sources.size() == expected.sources.size();
+          for (size_t part = 0; same && part < expected.sources.size(); ++part)
+            same = repack.sources[part].first == expected.sources[part].first &&
+                   repack.sources[part].rows == expected.sources[part].rows;
+        }
+      }
+      check(same, "planner lays out a " + kind + " Muse Glimmer checkpoint as its GGUF" + mode);
+    }
+    const std::vector<model::gguf::Image> images = plan.images(checkpoint, {}).images;
+    for (uint32_t layer = 0; layer < g.layers; ++layer) {
+      const model::gguf::Image &image = images[layer];
+      const std::string p = "model.language_model.layers." + std::to_string(layer) + ".";
+      const std::string at = "planner plans " + kind + " checkpoint layer " + std::to_string(layer);
+      const auto *queries = repackOf(image, p + "self_attn.q_proj");
+      bool whole = queries && queries->sources.size() == 2;
+      for (size_t part = 0; whole && part < 2; ++part) {
+        const model::gguf::TensorRows &rows = queries->sources[part];
+        whole = rows.name == p + (part ? "self_attn.gate_proj" : "self_attn.q_proj") && rows.first == 0 &&
+                rows.rows == g.attentionWidth && !rows.order.pairedHeadRows;
+      }
+      const auto *keys = repackOf(image, p + "self_attn.k_proj");
+      check(whole && keys && keys->sources.size() == 1 && !keys->sources[0].order.pairedHeadRows,
+            at + "'s queries q_proj's rows, then gate_proj's, and its keys as stored");
+      bool centered = true;
+      for (const char *norm : {"input_layernorm", "post_attention_layernorm", "pre_feedforward_layernorm",
+                               "post_feedforward_layernorm"}) {
+        const model::gguf::Copy *copy = copyOf(image, p + norm + ".weight");
+        centered = centered && copy && copy->conversion == model::gguf::Conversion::CenteredNorm;
+      }
+      check(centered, at + "'s layer norms as the F32 1 + w of their weights");
+      const auto holds = [&](float value) {
+        const std::vector<float> values(head, value);
+        return std::ranges::any_of(image.fills, [&](const model::gguf::Fill &fill) {
+          return fill.bytes.size() == values.size() * sizeof(float) &&
+                 !std::memcmp(fill.bytes.data(), values.data(), fill.bytes.size());
+        });
+      };
+      check(holds(model::MuseGlimmerLayout::queryScale) && holds(1.0F),
+            at + "'s q and k norms the queries' scale and 1s, which no tensor holds");
+    }
+    const model::gguf::Image &headImage = images[g.layers];
+    const model::gguf::Copy *finalNorm = copyOf(headImage, "model.language_model.norm.weight");
+    const std::vector<float> ones(g.hiddenSize, 1.0F);
+    check(finalNorm && finalNorm->conversion == model::gguf::Conversion::ScaledNorm &&
+              finalNorm->factor == g.logitMultiplier &&
+              std::ranges::any_of(headImage.fills,
+                                  [&](const model::gguf::Fill &fill) {
+                                    return fill.offset < finalNorm->destination &&
+                                           fill.bytes.size() == ones.size() * sizeof(float) &&
+                                           !std::memcmp(fill.bytes.data(), ones.data(), fill.bytes.size());
+                                  }),
+          "planner begins a " + kind +
+              " checkpoint's head image with the token rows' norm of 1s, then the final norm times the multiplier");
+    const bool bf16 = form == MuseGlimmerForm::Bf16;
+    check(model::weightModes(plan, checkpoint).differ == bf16,
+          "planner loads a " + kind + " Muse Glimmer checkpoint " + (bf16 ? "otherwise" : "the same") +
+              " under --weights auto");
+  }
+
+  // Refused by name, as a start refuses each.
+  const auto refuses = [&](const std::string &tensor, std::vector<splash::test::SyntheticTensor> tensors,
+                           const std::string &error, const std::string &what) {
+    std::string refusal;
+    try {
+      static_cast<void>(plan.images(headers("muse-glimmer-refused", tensors), {}));
+    } catch (const model::WeightStoreError &thrown) {
+      refusal = thrown.what();
+    }
+    check(refusal.find(error) != std::string::npos && refusal.find(tensor) != std::string::npos,
+          "planner refuses a Muse Glimmer checkpoint " + what + (refusal.empty() ? "" : ": " + refusal));
+  };
+  // An MLX conversion (4-bit affine in groups of 64, by mlx-vlm's names):
+  // its images those of the same tensors by transformers' names, section by
+  // section, each layer's queries its q_proj's rows, then its gate_proj's,
+  // the same under either --weights.
+  const std::vector<splash::test::SyntheticTensor> mlx = museGlimmerCheckpoint(g, MuseGlimmerForm::Mlx);
+  const model::SafetensorsCheckpoint mlxCheckpoint = headers("muse-glimmer-MLX", mlx);
+  const std::vector<model::gguf::Image> mlxImages = plan.images(mlxCheckpoint, {}).images;
+  const std::vector<model::gguf::Image> named =
+      plan.images(headers("muse-glimmer-MLX-named", transformersNamed(mlx)), {}).images;
+  bool same = mlxImages.size() == named.size() && mlxImages.size() == g.layers + 2;
+  for (size_t index = 0; same && index < named.size(); ++index) {
+    const model::gguf::Image &image = mlxImages[index], &other = named[index];
+    same = image.name == other.name && image.bytes == other.bytes && image.repacks.size() == other.repacks.size() &&
+           image.copies.size() == other.copies.size();
+    for (size_t at = 0; same && at < other.repacks.size(); ++at)
+      same = image.repacks[at].format == GGUF_FMT_AF4G64 && image.repacks[at].format == other.repacks[at].format &&
+             image.repacks[at].rows == other.repacks[at].rows && image.repacks[at].plane0 == other.repacks[at].plane0 &&
+             image.repacks[at].meta == other.repacks[at].meta;
+    for (size_t at = 0; same && at < other.copies.size(); ++at)
+      same = image.copies[at].conversion == other.copies[at].conversion &&
+             image.copies[at].destination == other.copies[at].destination;
+  }
+  const auto *mlxQueries = repackOf(mlxImages.front(), "language_model.model.layers.0.self_attn.q_proj");
+  check(same && mlxQueries && mlxQueries->sources.size() == 2 &&
+            mlxQueries->sources[1].name == "language_model.model.layers.0.self_attn.gate_proj" &&
+            !model::weightModes(plan, mlxCheckpoint).differ,
+        "planner lays out an MLX Muse Glimmer conversion as the same tensors by transformers' names");
+  std::vector<splash::test::SyntheticTensor> topHead = mlx;
+  for (splash::test::SyntheticTensor &tensor : topHead)
+    if (tensor.name.starts_with("language_model.lm_head.")) tensor.name = tensor.name.substr(15);
+  refuses("language_model.lm_head", topHead, "missing source tensor: ", "whose MLX head is named lm_head");
+
+  // An MLX conversion of 8-bit queries beside a 4-bit gate in a layer (as
+  // avi0n's and VisualInference's give a layer's attention more bits): its
+  // queries and its gate two tensors of the image, each of its own format.
+  std::vector<splash::test::SyntheticTensor> mixed = mlx;
+  const std::string mixedQueries = "language_model.model.layers.1.self_attn.q_proj";
+  for (splash::test::SyntheticTensor &tensor : mixed)
+    if (tensor.name == mixedQueries + ".weight") tensor.shape = {g.attentionWidth, g.hiddenSize / 4};
+  const std::vector<model::gguf::Image> mixedImages = plan.images(headers("muse-glimmer-MLX-mixed", mixed), {}).images;
+  const auto *mixedQueryRows = repackOf(mixedImages[1], mixedQueries);
+  const auto *mixedGates = repackOf(mixedImages[1], "language_model.model.layers.1.self_attn.gate_proj");
+  check(mixedQueryRows && mixedGates && mixedQueryRows != mixedGates && mixedQueryRows->format == GGUF_FMT_AF8G64 &&
+            mixedGates->format == GGUF_FMT_AF4G64 && mixedQueryRows->rows == g.attentionWidth &&
+            mixedGates->rows == g.attentionWidth && mixedQueryRows->sources.size() == 1 &&
+            mixedGates->sources.size() == 1,
+        "planner lays out an MLX conversion's 8-bit queries and 4-bit gate as two tensors of their own formats");
+
+  const std::string layer1 = "model.language_model.layers.1.", layer2 = "model.language_model.layers.2.";
+  std::vector<splash::test::SyntheticTensor> unnormed = museGlimmerCheckpoint(g, MuseGlimmerForm::Bf16);
+  std::erase_if(unnormed,
+                [&](const auto &tensor) { return tensor.name == layer2 + "post_feedforward_layernorm.weight"; });
+  refuses(layer2 + "post_feedforward_layernorm.weight", unnormed, "missing source tensor: ", "without a post norm");
+  std::vector<splash::test::SyntheticTensor> reshaped = museGlimmerCheckpoint(g, MuseGlimmerForm::Bf16);
+  for (splash::test::SyntheticTensor &tensor : reshaped)
+    if (tensor.name == layer1 + "input_layernorm.weight") tensor.shape = {g.hiddenSize / 2};
+    else if (tensor.name == layer2 + "self_attn.q_proj.weight") tensor.shape = {g.attentionWidth / 2, g.hiddenSize};
+  refuses(layer1 + "input_layernorm.weight", reshaped, "source tensor type or shape does not match: ",
+          "of a norm of another shape");
+  std::erase_if(reshaped, [&](const auto &tensor) { return tensor.name == layer1 + "input_layernorm.weight"; });
+  reshaped.push_back({layer1 + "input_layernorm.weight", "BF16", {g.hiddenSize}});
+  refuses(layer2 + "self_attn.q_proj", reshaped, "source tensor type or shape does not match: ",
+          "of queries of another shape");
 }
 
 // llama.cpp NVFP4 weights each beside an F32 .scale and the .input_scale of
@@ -1856,31 +2350,36 @@ void checkSafetensorsFloat16Widths(const std::filesystem::path &directory) {
 // s * q + z. (No MLX tensor holds part of a group: mlx.core.quantize takes
 // rows of whole groups, and a width that is not one reads as another group
 // size, which the loader refuses by its scales.)
+// A small Flint of experts `expertWidth` wide: two dense layers whose down
+// projection takes 384 inputs, then MoE layers whose shared expert's down
+// projection takes two slices of the experts' width.
+model::FlintLayout smallFlint(uint32_t expertWidth) {
+  model::FlintLayout g;
+  g.layers = 4;
+  g.hiddenSize = 256;
+  g.vocabularySize = 256;
+  g.attentionWidth = 512;
+  g.attentionQueryHeads = 4;
+  g.attentionKvHeads = 1;
+  g.attentionHeadDimension = 128;
+  g.packedFullWidth = 512 + 2 * 128;
+  g.slidingWindow = 33;
+  g.slidingLayers = 0b0110;
+  g.unrotatedLayers = 0b1001;
+  g.firstDraftMaskToken = 240;
+  g.lastDraftMaskToken = 255;
+  g.maskToken = 240;
+  g.stopTokens = {1, 2};
+  g.intermediateSize = 384;
+  g.experts = 8;
+  g.expertsPerToken = 2;
+  g.expertIntermediateSize = expertWidth;
+  g.leadingDenseLayers = 2;
+  return g;
+}
+
 void checkSafetensorsAffineGroups128(const std::filesystem::path &directory) {
-  const auto flint = [](uint32_t expertWidth) {
-    model::FlintLayout g;
-    g.layers = 4;
-    g.hiddenSize = 256;
-    g.vocabularySize = 256;
-    g.attentionWidth = 512;
-    g.attentionQueryHeads = 4;
-    g.attentionKvHeads = 1;
-    g.attentionHeadDimension = 128;
-    g.packedFullWidth = 512 + 2 * 128;
-    g.slidingWindow = 33;
-    g.slidingLayers = 0b0110;
-    g.unrotatedLayers = 0b1001;
-    g.firstDraftMaskToken = 240;
-    g.lastDraftMaskToken = 255;
-    g.maskToken = 240;
-    g.stopTokens = {1, 2};
-    g.intermediateSize = 384;
-    g.experts = 8;
-    g.expertsPerToken = 2;
-    g.expertIntermediateSize = expertWidth;
-    g.leadingDenseLayers = 2;
-    return g;
-  };
+  const auto flint = smallFlint;
   const std::string dense = "model.layers.0.mlp.down_proj", shared = "model.layers.2.mlp.shared_expert.down_proj";
   const std::filesystem::path root = directory / "safetensors-affine-g128";
   std::filesystem::create_directories(root);
@@ -1976,6 +2475,426 @@ void checkSafetensorsAffineGroups128(const std::filesystem::path &directory) {
               exact(*slices, shared, 2),
           "planner keeps an " + name + " shared expert of two 640-wide slices as its groups, which the CPU "
           "reference reads as MLX does");
+  }
+}
+
+// A finite stored scale need not give finite projection and embedding
+// coefficients. The codes here would decode to all zeros in real arithmetic.
+void checkScaleOverflow(const std::filesystem::path &directory) {
+  const auto root = directory / "scale-overflow";
+  std::vector<uint8_t> exponents(256);
+  std::iota(exponents.begin(), exponents.end(), 0);
+  // The largest BF16 values that encode exactly with e = 246 and e = 247.
+  std::vector<uint8_t> wide(2 * 32 * 2);
+  wide[0] = 0x60;
+  wide[64] = 0x70;
+  wide[1] = wide[65] = 0x7f;
+  splash::test::writeSyntheticShard(root / "model.safetensors",
+                                    {{"codes", "I32", {1, 4}, std::vector<uint8_t>(16, 0x88)},
+                                     {"scale", "BF16", {1, 1}, {0, 0x7e}}, // 2^125
+                                     {"fp8", "F8_E4M3", {1, 128}},
+                                     {"mx", "F8_E4M3", {256, 32}},
+                                     {"exponents", "U8", {256, 1}, exponents},
+                                     {"wide", "BF16", {2, 32}, wide}});
+  const model::SafetensorsCheckpoint checkpoint(root);
+  for (const uint32_t f : {GGUF_FMT_ZP4G32, GGUF_FMT_FP8128}) {
+    const bool integer = quant_zero_point_format(f);
+    const auto &codes = checkpoint.require(integer ? "codes" : "fp8");
+    const auto &format = kQuantFormats[f];
+    model::gguf::TensorRows source{format.name, format.ggml_type, 0, 1, format.block_bytes, {}, codes.file, {&codes}};
+    if (integer) {
+      source.safetensors.scales = &checkpoint.require("scale");
+      source.safetensors.group = 32; // implicit zero point 8
+    } else {
+      source.scale.value = 0x1p120F;
+    }
+    const model::gguf::Repack repack{.format = f, .rows = 1, .columns = format.block_elements, .sources = {source}};
+    std::vector<uint8_t> row(format.block_bytes);
+    std::string error;
+    try {
+      model::readRepackRows(repack, 0, 1, row.data());
+    } catch (const model::GgufError &e) {
+      error = e.what();
+    }
+    check(error.find(integer ? "non-finite zero-point bias" : "non-finite FP8 coefficient") != std::string::npos,
+          std::string(format.name) + " refuses an overflowing coefficient");
+  }
+  // Streamed experts' planes bypass the row reader. Check each path on
+  // one row of the scale tensor at a time, including nonzero offsets.
+  const auto &codes = checkpoint.require("mx"), &scales = checkpoint.require("exponents");
+  const auto &format = kQuantFormats[GGUF_FMT_MXFP8];
+  model::gguf::TensorRows source{"mx", format.ggml_type, 0, 1, format.block_bytes, {}, codes.file, {&codes, &scales}};
+  model::gguf::Repack repack{.format = GGUF_FMT_MXFP8, .rows = 1, .columns = 32, .sources = {source}};
+  for (bool planes : {false, true}) {
+    bool exact = true;
+    for (uint32_t e = 0; e < 256; ++e) {
+      repack.sources.front().first = e;
+      std::array<uint8_t, 33> row{};
+      try {
+        if (planes)
+          model::validateStoredPlanes(repack);
+        else
+          model::readRepackRows(repack, 0, 1, row.data());
+        exact &= e <= 246 && (planes || row[0] == e);
+      } catch (const model::GgufError &error) {
+        exact &= e >= 247 && std::string_view(error.what()) == "non-finite MXFP8 coefficient of mx";
+      }
+    }
+    check(exact, std::string("MXFP8 ") + (planes ? "stored planes" : "rows") + " accept exactly exponents 0-246");
+  }
+  const auto &values = checkpoint.require("wide");
+  check(model::exactlyMxfp8(*values.file, values.offset, 32, model::ggml::kBF16) &&
+            !model::exactlyMxfp8(*values.file, values.offset + 64, 32, model::ggml::kBF16),
+        "BF16 experts use MXFP8 only with finite kernel coefficients");
+}
+
+// The integer checkpoints of GPTQ, AWQ, AutoRound and compressed-tensors'
+// pack-quantized (model/GgufImage.hpp IntegerLayout), each in its own tensor
+// names and packing: a small MLX Flint whose dense down projection (256 rows,
+// 384 inputs), gate projection (384 rows, 256 inputs) and shared expert's
+// down projection (two slices of 640) one layout stores, in 4 and 8 bits, in
+// groups of 32, 64 and 128 and of whole rows, with and without zero points
+// and column groups (g_idx). Each loads in the zero-point format of its bits
+// and the largest of 128, 64 and 32 that divides its group, and the CPU
+// reference's value of every weight of its planned rows is, bit for bit, the
+// one its method's own dequantization computes from the stored tensors:
+// compressed-tensors 0.17's unpack_from_int32 and dequantize ((x_q -
+// zero_point) * scale, both stored 2^(b-1) above their signed values), vLLM's
+// GPTQ (fixed midpoint for symmetric weights, q_gemm.cu's v1 z + 1 otherwise) and awq_triton.py
+// ((q - z) * s, codes and zeros in reverse_awq_order), and its rows read in
+// runs from any row on are the same rows. A g_idx that keeps each group's
+// columns together loads its groups as it orders them; one of act-order
+// groups, a 3-bit tensor and 8-bit AWQ are refused. And
+// compressed-tensors' MXFP4 and MXFP8 and Model Optimizer's MXFP8 load as the
+// same native rows as MLX's mxfp4 and mxfp8 of the same codes and exponents.
+void checkSafetensorsIntegers(const std::filesystem::path &directory) {
+  using splash::test::SyntheticTensor;
+  enum class Method { CompressedTensors, Gptq, Awq };
+  struct Case {
+    Method method;
+    uint32_t bits;
+    int32_t group;   // -1: a whole row (a channel's scale)
+    bool zeros = true, bfloat16 = false;
+    enum Index { None, Trivial, Shuffled, ActOrder } index = None;
+    bool symmetric = false; // GPTQ's sym, independent of the stored zero points
+    std::optional<uint32_t> qzerosWord{};
+  };
+  const model::FlintLayout g = smallFlint(640);
+  const std::vector<std::pair<std::string, std::pair<uint64_t, uint64_t>>> modules{
+      {"model.layers.0.mlp.down_proj", {256, 384}},
+      {"model.layers.0.mlp.gate_proj", {384, 256}},
+      {"model.layers.2.mlp.shared_expert.down_proj", {256, 1280}}};
+  const std::filesystem::path root = directory / "safetensors-integers";
+  std::filesystem::create_directories(root);
+  std::unique_ptr<model::SafetensorsCheckpoint> checkpoint;
+  // A module's stored tensors by name, as its method writes them.
+  std::map<std::string, std::vector<uint8_t>> stored;
+  const auto word = [](const std::vector<uint8_t> &data, uint64_t index) {
+    uint32_t value;
+    std::memcpy(&value, data.data() + 4 * index, 4);
+    return value;
+  };
+  const auto scaleAt = [](const std::vector<uint8_t> &data, uint64_t index, bool bfloat16) {
+    uint16_t value;
+    std::memcpy(&value, data.data() + 2 * index, 2);
+    return bfloat16 ? splash::test::bf16ToFloat(value) : gguf_reference::h2f(value);
+  };
+  // The method's value of weight (row, column) of module `name` of rows x columns.
+  const auto methodValue = [&](const Case &c, const std::string &name, uint64_t rows, uint64_t columns, uint64_t row,
+                               uint64_t column) {
+    const uint32_t b = c.bits, perWord = 32 / b, mask = (1u << b) - 1;
+    const uint64_t group = c.group < 0 ? columns : uint64_t(c.group), groups = (columns + group - 1) / group;
+    uint64_t j = column / group;
+    if (c.index != Case::None) j = word(stored.at(name + (c.method == Method::Gptq ? ".g_idx" : ".weight_g_idx")), column);
+    switch (c.method) {
+    case Method::CompressedTensors: {   // unpack_from_int32: unsigned less 2^(b-1); dequantize
+      const int q = int((word(stored.at(name + ".weight_packed"), row * (columns / perWord) + column / perWord) >>
+                         (b * (column % perWord))) & mask) - int(1u << (b - 1));
+      const int zp = c.zeros ? int((word(stored.at(name + ".weight_zero_point"), row / perWord * groups + j) >>
+                                    (b * (row % perWord))) & mask) - int(1u << (b - 1))
+                             : 0;
+      return float(q - zp) * scaleAt(stored.at(name + ".weight_scale"), row * groups + j, c.bfloat16);
+    }
+    case Method::Gptq: {
+      const int q = int((word(stored.at(name + ".qweight"), column / perWord * rows + row) >> (b * (column % perWord))) & mask);
+      const uint32_t zeros = word(stored.at(name + ".qzeros"), j * (rows / perWord) + row / perWord);
+      const int z = c.symmetric ? int(1u << (b - 1)) : int((zeros >> (b * (row % perWord))) & mask) + 1;
+      return float(q - z) * scaleAt(stored.at(name + ".scales"), j * rows + row, c.bfloat16);
+    }
+    case Method::Awq: {   // awq_triton.py: shifts = reverse_awq_order * 4
+      constexpr uint32_t reverse[8] = {0, 4, 1, 5, 2, 6, 3, 7};
+      const uint32_t shift = 4 * reverse[row % 8];
+      const int q = int((word(stored.at(name + ".qweight"), column * (rows / 8) + row / 8) >> shift) & 15);
+      const int z = int((word(stored.at(name + ".qzeros"), j * (rows / 8) + row / 8) >> shift) & 15);
+      return float(q - z) * scaleAt(stored.at(name + ".scales"), j * rows + row, c.bfloat16);
+    }
+    }
+    return 0.0F;
+  };
+  // The checkpoint of the case's modules, every other module MLX's 4 bits in groups of 64.
+  const auto planned = [&](const Case &c, uint32_t seed, uint32_t otherGroup = 0) -> Plan {
+    std::mt19937 rng(seed);
+    std::uniform_int_distribution<uint32_t> bits32;
+    std::uniform_real_distribution<float> scale(0.002F, 0.02F);
+    stored.clear();
+    std::vector<SyntheticTensor> tensors;
+    for (SyntheticTensor &tensor : splash::test::mlxTargetTensors(g, [](const std::string &) {
+           return std::pair{4u, 64u};
+         })) {
+      const std::string module = tensor.name.substr(0, tensor.name.rfind('.'));
+      if (std::ranges::none_of(modules, [&](const auto &entry) { return entry.first == module; }))
+        tensors.push_back(std::move(tensor));
+    }
+    for (const auto &[name, shape] : modules) {
+      const auto [rows, columns] = shape;
+      const uint32_t perWord = 32 / c.bits;
+      // A remainder of a row's columns is a group of its own, as compressed-tensors stores it (ceil).
+      const uint64_t group = c.group < 0 ? columns : uint64_t(c.group), groups = (columns + group - 1) / group;
+      const auto add = [&](const std::string &suffix, const std::string &dtype, std::vector<uint64_t> dims) {
+        uint64_t count = dtype == "I32" ? 4 : 2;
+        for (uint64_t dim : dims) count *= dim;
+        std::vector<uint8_t> data(count);
+        if (dtype == "I32") {
+          for (uint64_t at = 0; at < count; at += 4) {
+            const uint32_t value = suffix == ".qzeros" && c.qzerosWord ? *c.qzerosWord : bits32(rng);
+            std::memcpy(data.data() + at, &value, 4);
+          }
+        } else {
+          for (uint64_t at = 0; at < count; at += 2) {
+            const uint16_t value = c.bfloat16 ? splash::test::floatToBf16(scale(rng)) : gguf_reference::f2h(scale(rng));
+            std::memcpy(data.data() + at, &value, 2);
+          }
+        }
+        stored[name + suffix] = data;
+        tensors.push_back({name + suffix, dtype, std::move(dims), std::move(data)});
+      };
+      const auto groupIndex = [&](const std::string &suffix) {
+        // Column k's group: its own (Trivial), its group's in a shuffled order of the groups (Shuffled), or the
+        // groups dealt out column by column (ActOrder).
+        std::vector<uint32_t> order(groups);
+        std::iota(order.begin(), order.end(), 0u);
+        if (c.index == Case::Shuffled) std::shuffle(order.begin(), order.end(), rng);
+        std::vector<uint8_t> data(columns * 4);
+        for (uint64_t k = 0; k < columns; ++k) {
+          const uint32_t value = c.index == Case::ActOrder ? uint32_t(k % groups) : order[k / group];
+          std::memcpy(data.data() + 4 * k, &value, 4);
+        }
+        stored[name + suffix] = data;
+        tensors.push_back({name + suffix, "I32", {columns}, std::move(data)});
+      };
+      switch (c.method) {
+      case Method::CompressedTensors:
+        add(".weight_packed", "I32", {rows, columns / perWord});
+        add(".weight_scale", c.bfloat16 ? "BF16" : "F16", {rows, groups});
+        if (c.zeros) add(".weight_zero_point", "I32", {rows / perWord, groups});
+        if (c.index != Case::None) groupIndex(".weight_g_idx");
+        tensors.push_back({name + ".weight_shape", "I64", {2}});
+        break;
+      case Method::Gptq:
+        add(".qweight", "I32", {columns / perWord, rows});
+        if (c.zeros) add(".qzeros", "I32", {groups, rows / perWord});
+        add(".scales", c.bfloat16 ? "BF16" : "F16", {groups, rows});
+        if (c.index != Case::None) groupIndex(".g_idx");
+        break;
+      case Method::Awq:
+        add(".qweight", "I32", {columns, rows / perWord});
+        add(".qzeros", "I32", {groups, rows / perWord});
+        add(".scales", c.bfloat16 ? "BF16" : "F16", {groups, rows});
+        break;
+      }
+    }
+    checkpoint.reset();
+    splash::test::writeSyntheticShard(root / "model.safetensors", tensors);
+    try {
+      checkpoint = std::make_unique<model::SafetensorsCheckpoint>(root);
+      using model::gguf::IntegerLayout;
+      const auto layout = c.method == Method::Gptq ? IntegerLayout::Gptq
+                          : c.method == Method::Awq ? IntegerLayout::Awq : IntegerLayout::Rows;
+      const bool zeroPoints = c.method == Method::Gptq || c.zeros;
+      std::vector<model::gguf::IntegerScheme> schemes{
+          {layout, c.bits, c.group < 0 ? 0u : uint32_t(c.group), zeroPoints, {}, c.symmetric}};
+      if (otherGroup) schemes.push_back({layout, c.bits, otherGroup, zeroPoints, {}, c.symmetric});
+      return {model::safetensors::planImages(*checkpoint, g, model::safetensors::normStorage(*checkpoint, g),
+                                             {.integerSchemes = schemes}),
+              std::nullopt};
+    } catch (const std::exception &error) {
+      return {{}, error.what()};
+    }
+  };
+  const auto repackOf = [](const Plan &result, const std::string &module) -> const model::gguf::Repack * {
+    for (const model::gguf::Image &image : result.images)
+      for (const model::gguf::Repack &repack : image.repacks)
+        if (!repack.sources.empty() && repack.sources.front().name == module) return &repack;
+    return nullptr;
+  };
+  // Whether every weight of the module's planned rows is its method's value, bit for bit; a refusal to read them
+  // in `error`.
+  const auto exact = [&](const Case &c, const model::gguf::Repack &repack, const std::string &name, uint64_t rows,
+                         uint64_t columns, std::string *error = nullptr) {
+    const uint64_t windows = repack.rows / rows, width = repack.columns;
+    const uint64_t rowBytes = model::ggufRowBytes(kQuantFormats[repack.format], width);
+    std::vector<uint8_t> native(repack.rows * rowBytes);
+    try {
+      model::readRepackRows(repack, 0, repack.rows, native.data());
+    } catch (const std::exception &refused) {
+      if (error) *error = refused.what();
+      return false;
+    }
+    std::vector<float> values;
+    gguf_reference::repack(gguf_reference::Fmt(repack.format), native, uint32_t(repack.rows), uint32_t(width), &values);
+    for (uint64_t row = 0; row < repack.rows; ++row)
+      for (uint64_t k = 0; k < width; ++k) {
+        const float method = methodValue(c, name, rows, columns, row % rows, row / rows * width + k);
+        if (std::memcmp(&method, &values[row * width + k], 4)) return false;
+      }
+    return windows * width == columns;
+  };
+  // Whether the repack's rows read in runs that start and end on any row, as its load's chunks and a streamed
+  // expert's pieces read them, are its rows read at once: codes stored along the columns, and zero points packed
+  // along the rows, from any row on.
+  const auto piecewise = [](const model::gguf::Repack &repack) {
+    const uint64_t rowBytes = model::ggufRowBytes(kQuantFormats[repack.format], repack.columns);
+    std::vector<uint8_t> whole(repack.rows * rowBytes), pieces(whole.size());
+    model::readRepackRows(repack, 0, repack.rows, whole.data());
+    for (uint64_t first = 0, run = 1; first < repack.rows; first += run, run = run % 61 * 3 + 1)
+      model::readRepackRows(repack, first, std::min(run, repack.rows - first), pieces.data() + first * rowBytes);
+    return pieces == whole;
+  };
+  const std::vector<Case> cases{
+      {Method::CompressedTensors, 4, 128, false, true},
+      {Method::CompressedTensors, 4, 32, true, true},
+      {Method::CompressedTensors, 8, 128, false, true},
+      {Method::CompressedTensors, 8, 64, true, false},
+      {Method::CompressedTensors, 4, -1, false, true},
+      {Method::CompressedTensors, 4, 128, false, true, Case::Trivial},
+      {Method::Gptq, 4, 128},
+      {Method::Gptq, 4, 32},
+      {Method::Gptq, 8, 32},
+      {Method::Gptq, 8, 128, true, true},
+      {Method::Gptq, 4, -1},
+      {Method::Gptq, 4, 128, true, false, Case::Trivial},
+      {Method::Gptq, 4, 64, true, false, Case::Shuffled},
+      {Method::Awq, 4, 128},
+      {Method::Awq, 4, 32},
+      {Method::Awq, 4, 64, true, true},
+      {Method::CompressedTensors, 4, 96, false, true},
+      {Method::CompressedTensors, 4, 256, true, true},
+      {Method::Gptq, 4, 160, true, false, Case::Trivial},
+      {Method::CompressedTensors, 4, 160, false, true},
+      {Method::CompressedTensors, 4, 160, true, true, Case::Trivial},
+      // The same stored 8 means 8 with sym, but 9 without it. A v1 exporter can store 7 for symmetric 8.
+      {Method::Gptq, 4, 128, true, false, Case::None, true, 0x88888888u},
+      {Method::Gptq, 4, 128, true, false, Case::None, true, 0x77777777u},
+      {Method::Gptq, 4, 128, true, false, Case::None, false, 0x88888888u},
+      {Method::Gptq, 8, 128, true, false, Case::None, true, 0x80808080u},
+      {Method::Gptq, 8, 64, true, true, Case::Shuffled, true}};
+  const char *methods[] = {"compressed-tensors", "GPTQ", "AWQ"};
+  uint32_t seed = 1300;
+  for (const Case &c : cases) {
+    const std::string label = std::string(methods[int(c.method)]) + " " + std::to_string(c.bits) + "-bit in groups of " +
+                              (c.group < 0 ? std::string("whole rows") : std::to_string(c.group)) +
+                              (c.symmetric || !c.zeros ? ", symmetric" : "") +
+                              (c.qzerosWord ? ", stored zero " + std::to_string(*c.qzerosWord & ((1u << c.bits) - 1)) : "") +
+                              (c.bfloat16 ? ", bf16 scales" : ", fp16 scales") +
+                              (c.index == Case::Trivial ? ", its g_idx" : c.index == Case::Shuffled ? ", groups reordered by its g_idx" : "");
+    const Plan result = planned(c, ++seed);
+    check(!result.error, "planner plans " + label + (result.error ? ": " + *result.error : ""));
+    for (const auto &[name, shape] : modules) {
+      const model::gguf::Repack *repack = repackOf(result, name);
+      const uint64_t group = c.group < 0 ? shape.second : uint64_t(c.group);
+      const uint32_t formatGroup = group % 128 == 0 ? 128 : group % 64 == 0 ? 64 : 32;
+      check(repack && repack->format == quant_zero_point_format_of(c.bits, formatGroup) &&
+                exact(c, *repack, name, shape.first, shape.second),
+            label + ": " + name + " loads as " + kQuantFormats[quant_zero_point_format_of(c.bits, formatGroup)].name +
+                ", each weight its method's value");
+      check(repack && piecewise(*repack), label + ": " + name + "'s rows read in runs from any row are its rows");
+    }
+  }
+  {
+    const Plan missing = planned({Method::Gptq, 4, 128, false, false, Case::None, true}, 1398);
+    check(missing.error && missing.error->find(".qzeros") != std::string::npos,
+          "symmetric GPTQ still requires qzeros" + (missing.error ? ": " + *missing.error : ""));
+  }
+  // Act-order groups: planned (the plan reads no g_idx), refused when the rows are read.
+  {
+    const Case c{Method::Gptq, 4, 128, true, false, Case::ActOrder};
+    const Plan result = planned(c, 1399);
+    const model::gguf::Repack *repack = result.error ? nullptr : repackOf(result, modules.front().first);
+    std::string error;
+    check(repack && !exact(c, *repack, modules.front().first, 256, 384, &error) &&
+              error.find("activation order") != std::string::npos,
+          "loader refuses GPTQ whose g_idx deals its columns out to act-order groups" +
+              (error.empty() ? std::string() : ": " + error));
+  }
+  // Groups of 256 over the 384 columns of the first module, two of them: the shapes tell groups of 192, which
+  // would take columns 192-255 into the second group. If both 192 and 256 are declared, refuse the ambiguity
+  // unless a g_idx gives each column's group, by which each weight is its method's value.
+  for (const Method method : {Method::CompressedTensors, Method::Gptq}) {
+    Case c{method, 4, 256};
+    const std::string label = std::string(methods[int(method)]) + " 4-bit in groups of 256 over 384 columns";
+    const Plan refused = planned(c, 1410 + int(method), 192);
+    check(refused.error && refused.error->find(modules.front().first + " holds 2 groups of 384 columns") !=
+                               std::string::npos,
+          "planner refuses " + label + " without a g_idx" + (refused.error ? ": " + *refused.error : ""));
+    c.index = Case::Trivial;
+    const Plan result = planned(c, 1420 + int(method), 192);
+    const model::gguf::Repack *repack = result.error ? nullptr : repackOf(result, modules.front().first);
+    check(repack && exact(c, *repack, modules.front().first, 256, 384),
+          "planner loads " + label + " by its g_idx, each weight its method's value" +
+              (result.error ? ": " + *result.error : ""));
+  }
+  for (const Case &c : {Case{Method::Gptq, 3, 128}, Case{Method::Awq, 8, 128}, Case{Method::CompressedTensors, 2, 32}}) {
+    const Plan result = planned(c, 1400 + c.bits);
+    check(result.error && result.error->find("integer weights load as 4 or 8 bits") != std::string::npos,
+          std::string("planner refuses ") + methods[int(c.method)] + " " + std::to_string(c.bits) + "-bit" +
+              (result.error ? ": " + *result.error : ""));
+  }
+
+  // MXFP4 and MXFP8: MLX's modules against compressed-tensors' and Model Optimizer's of the same bytes.
+  for (const bool mxfp8 : {false, true}) {
+    std::mt19937 rng(1500 + mxfp8);
+    const auto [rows, columns] = modules.front().second;
+    const std::string name = modules.front().first;
+    std::vector<uint8_t> codes(rows * columns / (mxfp8 ? 1 : 2)), exponents(rows * columns / 32);
+    for (uint8_t &byte : codes) byte = uint8_t(rng());
+    if (mxfp8)
+      for (uint8_t &byte : codes)
+        if ((byte & 0x7F) == 0x7F) byte ^= 1;
+    for (uint8_t &byte : exponents) byte = uint8_t(110 + rng() % 20);
+    const auto nativeRows = [&](bool mlx) -> std::optional<std::pair<uint32_t, std::vector<uint8_t>>> {
+      std::vector<SyntheticTensor> tensors;
+      for (SyntheticTensor &tensor : splash::test::mlxTargetTensors(g, [](const std::string &) {
+             return std::pair{4u, 64u};
+           }))
+        if (tensor.name.substr(0, tensor.name.rfind('.')) != name) tensors.push_back(std::move(tensor));
+      if (mlx) {
+        tensors.push_back({name + ".weight", "U32", {rows, columns * (mxfp8 ? 8 : 4) / 32}, codes});
+        tensors.push_back({name + ".scales", "U8", {rows, columns / 32}, exponents});
+      } else {
+        tensors.push_back({name + (mxfp8 ? ".weight" : ".weight_packed"), mxfp8 ? "F8_E4M3" : "U8",
+                           {rows, columns / (mxfp8 ? 1 : 2)}, codes});
+        tensors.push_back({name + ".weight_scale", "U8", {rows, columns / 32}, exponents});
+      }
+      checkpoint.reset();
+      splash::test::writeSyntheticShard(root / "model.safetensors", tensors);
+      try {
+        checkpoint = std::make_unique<model::SafetensorsCheckpoint>(root);
+        const Plan result{model::safetensors::planImages(*checkpoint, g, model::safetensors::normStorage(*checkpoint, g)),
+                          std::nullopt};
+        const model::gguf::Repack *repack = repackOf(result, name);
+        if (!repack) return std::nullopt;
+        std::vector<uint8_t> native(repack->rows * model::ggufRowBytes(kQuantFormats[repack->format], repack->columns));
+        model::readRepackRows(*repack, 0, repack->rows, native.data());
+        return std::pair{repack->format, native};
+      } catch (const std::exception &) {
+        return std::nullopt;
+      }
+    };
+    const auto mlx = nativeRows(true), packed = nativeRows(false);
+    check(mlx && packed && mlx->first == (mxfp8 ? GGUF_FMT_MXFP8 : GGUF_FMT_MXFP4) && *mlx == *packed,
+          std::string(mxfp8 ? "compressed-tensors' and Model Optimizer's MXFP8 (F8_E4M3 values, U8 exponents)"
+                            : "compressed-tensors' MXFP4 (U8 codes, U8 exponents)") +
+              " load as the native rows MLX's of the same bytes do");
   }
 }
 
@@ -2173,13 +3092,13 @@ void checkFloat16Weights(const std::filesystem::path &directory) {
         "planner loads a checkpoint's 16-bit projections as stored by default");
   // What the app offers --weights by (model-check): a checkpoint with 16-bit
   // projections plans otherwise under auto, one of quantized modules alike.
-  check(model::weightsAutoChanges(model::safetensorsTargetPlan(flint), checkpoint),
+  check(model::weightModes(model::safetensorsTargetPlan(flint), checkpoint).differ,
         "a checkpoint with BF16 projections was found to load alike under --weights auto");
   const std::filesystem::path quantizedRoot = directory / "quantized-mlx";
   std::filesystem::create_directories(quantizedRoot);
   splash::test::writeSyntheticShard(quantizedRoot / "model.safetensors",
                                     splash::test::mlxTargetTensors(flint, bitsAndGroup));
-  check(!model::weightsAutoChanges(model::safetensorsTargetPlan(flint), model::SafetensorsCheckpoint(quantizedRoot)),
+  check(!model::weightModes(model::safetensorsTargetPlan(flint), model::SafetensorsCheckpoint(quantizedRoot)).differ,
         "a checkpoint of quantized modules was found to load otherwise under --weights auto");
   for (const bool isQ8 : {true, false}) {
     const std::vector<model::gguf::Image> &images = isQ8 ? mlxQ8 : mlxPublished;
@@ -2254,20 +3173,10 @@ void checkFloat16Weights(const std::filesystem::path &directory) {
 
 // The small qwen4exp target made a MoE (qwen4ExpGeometry: layer 0 a GDN layer
 // that feeds the PLE, layer 1 full attention) in transformers' names, as
-// RadixArk's NVFP4 checkpoint of Qwen4-35B-A3B lays it out (Model Optimizer):
-// each routed expert's projections NVFP4 modules of their own; the
-// hyper-connection mixes (block_inject_weight beside input_mix_weight_down),
-// attention, its QSA indexer's index_qk_proj, GDN, router, shared expert and
-// its gate, PLE projections, head and token table bf16; both convolutions
-// [channels, 1, taps]; the attention q and k norms 0.5, nearer the 0.49 of
-// norms stored 1 below the family's 1.49 than 1.49 itself; and the PLE table
-// FP8, rows of E4M3 values in shards ngram_embedding.shard_S under one
-// per-tensor ngram_embedding.weight_scale (RadixArk's 0.005126953125). Every
-// tensor plans: the convolutions as the MLX shape of their bytes holds them,
-// the indexer's queries and key the bf16 rows of index_qk_proj as float
-// segments, and the table the shards' rows back to back as bf16 rows in
-// 64-element blocks, each value g e4m3 rounded once, loaded or streamed.
-void checkQwen4Transformers(const std::filesystem::path &directory) {
+// RadixArk's NVFP4 checkpoint of Qwen4-35B-A3B lays it out
+// (checkQwen4Transformers), its PLE table the tensors `table` adds under its
+// stem ...ple.ple_embedding.ngram_embedding.
+model::QwenTargetDimensions qwen4TransformersGeometry() {
   model::QwenTargetDimensions g = qwen4ExpGeometry();
   g.ffnKind = model::QwenFfnKind::SparseMoe;
   g.experts = 4;
@@ -2275,12 +3184,17 @@ void checkQwen4Transformers(const std::filesystem::path &directory) {
   g.expertIntermediateSize = 128;
   g.float32NormsOnly = true;
   g.attentionNormMean = 1.49F;
-  constexpr uint64_t kShards = 4, kShardRows = 5;
-  constexpr float kScale = 0.005126953125F;
-  const uint64_t hidden = g.hiddenSize, streams = g.streamWidth(), columns = g.pleHeadDimension;
+  return g;
+}
+std::vector<splash::test::SyntheticTensor>
+qwen4TransformersTensors(const model::QwenTargetDimensions &g,
+                         const std::function<void(std::vector<splash::test::SyntheticTensor> &, const std::string &)>
+                             &table,
+                         bool float16 = false) {
+  const uint64_t hidden = g.hiddenSize, streams = g.streamWidth();
   std::vector<splash::test::SyntheticTensor> tensors;
   const auto bfloat16 = [&](const std::string &name, std::vector<uint64_t> shape, std::vector<uint8_t> data = {}) {
-    tensors.push_back({name, "BF16", std::move(shape), std::move(data)});
+    tensors.push_back({name, float16 ? "F16" : "BF16", std::move(shape), std::move(data)});
   };
   const auto nvfp4 = [&](const std::string &module, uint64_t rows, uint64_t inputs) {
     tensors.push_back({module + ".weight", "U8", {rows, inputs / 2}});
@@ -2295,14 +3209,8 @@ void checkQwen4Transformers(const std::filesystem::path &directory) {
     if (inject) bfloat16(stem + "block_inject_weight.weight", {g.hyperConnections, streams});
   };
   std::vector<uint8_t> half;
-  for (uint32_t at = 0; at < g.attentionHeadDimension; ++at) half.insert(half.end(), {0x00, 0x3F});
-  // The table's E4M3 values, any but the NaNs 0x7F and 0xFF.
-  std::mt19937 rng(4135);
-  std::vector<uint8_t> table(kShards * kShardRows * columns);
-  for (uint8_t &value : table) {
-    value = static_cast<uint8_t>(rng());
-    if ((value & 0x7F) == 0x7F) value ^= 1;
-  }
+  for (uint32_t at = 0; at < g.attentionHeadDimension; ++at)
+    half.insert(half.end(), {0x00, uint8_t(float16 ? 0x38 : 0x3F)});   // 0.5
   const std::string language = "model.language_model.";
   for (uint32_t layer = 0; layer < g.layers; ++layer) {
     const std::string p = language + "layers." + std::to_string(layer) + ".";
@@ -2328,7 +3236,9 @@ void checkQwen4Transformers(const std::filesystem::path &directory) {
       bfloat16(l + "conv1d.weight", {g.convolutionDimension, 1, model::kGdnConvolutionTaps});
       bfloat16(l + "A_log", {g.gdnValueHeads});
       bfloat16(l + "dt_bias", {g.gdnValueHeads});
-      bfloat16(l + "norm.weight", {g.gdnHeadDimension});
+      // Layer 0's gated norm F32, as Qwen's GPTQ release keeps them.
+      if (layer == 0) tensors.push_back({l + "norm.weight", "F32", {g.gdnHeadDimension}});
+      else bfloat16(l + "norm.weight", {g.gdnHeadDimension});
       bfloat16(l + "out_proj.weight", {hidden, g.attentionWidth});
     }
     hyper(p + "mlp_hyper_connection.", true);
@@ -2350,67 +3260,182 @@ void checkQwen4Transformers(const std::filesystem::path &directory) {
     bfloat16(e + "value_proj.weight", {hidden, g.pleWidth()});
     for (const char *norm : {"norm_key", "norm_query", "norm_conv"}) bfloat16(e + norm + ".weight", {streams});
     bfloat16(e + "conv1d.weight", {streams, 1, g.pleConvolutionTaps});
-    for (uint64_t shard = 0; shard < kShards; ++shard) {
-      const auto rows = table.begin() + shard * kShardRows * columns;
-      tensors.push_back({e + "ple_embedding.ngram_embedding.shard_" + std::to_string(shard) + ".weight", "F8_E4M3",
-                         {kShardRows, columns}, std::vector<uint8_t>(rows, rows + kShardRows * columns)});
-    }
-    std::vector<uint8_t> scale(sizeof kScale);
-    std::memcpy(scale.data(), &kScale, sizeof kScale);
-    tensors.push_back({e + "ple_embedding.ngram_embedding.weight_scale", "F32", {1}, std::move(scale)});
+    table(tensors, e + "ple_embedding.ngram_embedding.");
   }
   hyper(language + "hyper_connection_mixer.", false);
   bfloat16("lm_head.weight", {g.vocabularySize, hidden});
   bfloat16(language + "embed_tokens.weight", {g.vocabularySize, hidden});
-  const std::filesystem::path root = directory / "qwen4-transformers";
+  return tensors;
+}
+
+// FP8 table shards share one optional scale. A BF16 shard beside them
+// already has the image's type but does not take that scale. Neither order
+// can describe a table, even before the installer has any tensor values.
+void checkPleTableFormats(const std::filesystem::path &directory) {
+  const auto g = qwen4TransformersGeometry();
+  const auto checkTable = [&](int bf16, const std::string &extra, const std::string &expected) {
+    const auto tensors = qwen4TransformersTensors(g, [&](auto &out, const std::string &stem) {
+      for (int i = 0; i < 4; ++i)
+        out.push_back({stem + "shard_" + std::to_string(i) + ".weight", i == bf16 ? "BF16" : "F8_E4M3",
+                       {5, g.pleHeadDimension}});
+      if (!extra.empty()) out.push_back({stem + extra, "F32", {1}, {0, 0, 0, 64}}); // 2
+    });
+    for (auto contents : {model::SourceContents::Headers, model::SourceContents::Files}) {
+      const auto path = directory / "model.safetensors";
+      if (contents == model::SourceContents::Headers) splash::test::writeSyntheticHeader(path, tensors);
+      else splash::test::writeSyntheticShard(path, tensors);
+      const model::SafetensorsCheckpoint checkpoint(directory, contents);
+      for (bool stream : {false, true}) {
+        std::string refused;
+        try {
+          static_cast<void>(model::safetensors::planImages(
+              checkpoint, g, model::safetensors::NormStorage::BelowMultipliers, {.streamTable = stream}));
+        } catch (const model::WeightStoreError &error) {
+          refused = error.what();
+        }
+        check(expected.empty() ? refused.empty() : refused.find(expected) != std::string::npos,
+              std::string("PLE FP8 table") + (bf16 < 0 ? "" : " with BF16 shard " + std::to_string(bf16)) +
+                  (extra.empty() ? " unscaled" : " with " + extra) +
+                  (contents == model::SourceContents::Headers ? " (headers)" : " (files)") +
+                  (stream ? " streamed" : " loaded") + (refused.empty() ? "" : ": " + refused));
+      }
+    }
+  };
+  checkTable(-1, "", "");
+  checkTable(-1, "weight_scale", "");
+  for (int bf16 : {0, 1}) checkTable(bf16, "weight_scale", "another format");
+  for (const char *scale : {"shard_1.weight_scale", "shard_1.weight_scale_inv", "shard_1.scales", "weight_scale_inv",
+                            "shard_1.global_scale", "shard_1.weight_scale_2", "shard_1.weight_global_scale"})
+    checkTable(-1, scale, scale);
+}
+
+// The small qwen4exp target made a MoE (qwen4ExpGeometry: layer 0 a GDN layer
+// that feeds the PLE, layer 1 full attention) in transformers' names, as
+// RadixArk's NVFP4 checkpoint of Qwen4-35B-A3B lays it out (Model Optimizer):
+// each routed expert's projections NVFP4 modules of their own; the
+// hyper-connection mixes (block_inject_weight beside input_mix_weight_down),
+// attention, its QSA indexer's index_qk_proj, GDN, router, shared expert and
+// its gate, PLE projections, head and token table bf16; both convolutions
+// [channels, 1, taps]; the attention q and k norms 0.5, nearer the 0.49 of
+// norms stored 1 below the family's 1.49 than 1.49 itself; and the PLE table
+// FP8, rows of E4M3 values in shards ngram_embedding.shard_S under one
+// per-tensor ngram_embedding.weight_scale (RadixArk's 0.005126953125), in
+// rows of the target's width or of 160, Qwen3.8-Flash-Next-FP8's. Every
+// tensor plans: the convolutions as the MLX shape of their bytes holds them,
+// the indexer's queries and key the bf16 rows of index_qk_proj as float
+// segments, and the table the shards' rows back to back as bf16 rows as
+// stored, each value g e4m3 rounded once, loaded or streamed.
+// With float16, every unquantized tensor F16, as AWQ's and GPTQ's F16
+// checkpoints hold them (cyankiwi/Qwen3.6-35B-A3B-AWQ-4bit): the norms load
+// as their F32 1 + w, the convolution and time bias as the bf16 values they
+// equal, the router, gate and indexer as F32 rows and the token table as
+// stored.
+// With mlxPleTaps, the PLE convolution [channels, taps, 1], MLX's shape,
+// beside the GDN's [channels, 1, taps]: both plan as their bytes, each
+// channel's taps in order.
+void checkQwen4Transformers(const std::filesystem::path &directory, uint32_t tableWidth, bool float16 = false,
+                            bool mlxPleTaps = false) {
+  model::QwenTargetDimensions g = qwen4TransformersGeometry();
+  g.pleHeadDimension = tableWidth;
+  const bool blocks = tableWidth % 64 == 0;
+  const std::string width = " of " + std::to_string(tableWidth) + " values";
+  constexpr uint64_t kShards = 4, kShardRows = 5;
+  constexpr float kScale = 0.005126953125F;
+  const uint64_t streams = g.streamWidth(), columns = g.pleHeadDimension;
+  const std::string language = "model.language_model.";
+  // The table's E4M3 values, any but the NaNs 0x7F and 0xFF.
+  std::mt19937 rng(4135);
+  std::vector<uint8_t> table(kShards * kShardRows * columns);
+  for (uint8_t &value : table) {
+    value = static_cast<uint8_t>(rng());
+    if ((value & 0x7F) == 0x7F) value ^= 1;
+  }
+  std::vector<splash::test::SyntheticTensor> tensors =
+      qwen4TransformersTensors(g, [&](std::vector<splash::test::SyntheticTensor> &out, const std::string &stem) {
+        for (uint64_t shard = 0; shard < kShards; ++shard) {
+          const auto rows = table.begin() + shard * kShardRows * columns;
+          out.push_back({stem + "shard_" + std::to_string(shard) + ".weight", "F8_E4M3", {kShardRows, columns},
+                         std::vector<uint8_t>(rows, rows + kShardRows * columns)});
+        }
+        std::vector<uint8_t> scale(sizeof kScale);
+        std::memcpy(scale.data(), &kScale, sizeof kScale);
+        out.push_back({stem + "weight_scale", "F32", {1}, std::move(scale)});
+      },
+      float16);
+  if (mlxPleTaps) {
+    for (auto &tensor : tensors)
+      if (tensor.name.ends_with(".ple.conv1d.weight")) std::swap(tensor.shape[1], tensor.shape[2]);
+  }
+  const std::filesystem::path root = directory / ("qwen4-transformers-" + std::to_string(tableWidth) +
+                                                  (float16 ? "-f16" : "") + (mlxPleTaps ? "-mlx-ple" : ""));
   splash::test::writeSyntheticShard(root / "model.safetensors", tensors);
   const model::SafetensorsCheckpoint checkpoint(root);
   check(model::safetensors::normStorage(checkpoint, g) == model::safetensors::NormStorage::BelowMultipliers,
         "planner reads Qwen4's transformers norms as stored below their multipliers");
   for (const bool stream : {false, true}) {
-    const std::string mode = stream ? " (table streamed)" : "";
+    const std::string mode = width + (stream ? " (table streamed)" : "") + (float16 ? " (F16)" : "") +
+                             (mlxPleTaps ? " (MLX PLE taps)" : "");
     std::vector<model::gguf::Image> images;
     try {
       images = model::safetensors::planImages(checkpoint, g, model::safetensors::NormStorage::BelowMultipliers,
                                               {.streamTable = stream});
     } catch (const std::exception &error) {
-      check(false, std::string("planner refused Qwen4's transformers layout: ") + error.what());
+      check(false, "planner refused Qwen4's transformers layout" + mode + ": " + error.what());
       return;
     }
     check(images.size() == g.layers + 3,
           "planner makes Qwen4's transformers layers, head, embedding and table images" + mode);
+    const model::gguf::Copy *gated = copyOf(images[0], language + "layers.0.linear_attn.norm.weight");
+    check(gated && gated->source.type == model::ggml::kF32 && gated->conversion == model::gguf::Conversion::None,
+          "planner keeps an F32 gated norm as stored in images of F32 norms" + mode);
     const model::gguf::Copy *gdn = copyOf(images[0], language + "layers.0.linear_attn.conv1d.weight");
     const model::gguf::Copy *ple = copyOf(images[0], language + "layers.0.ple.conv1d.weight");
-    check(gdn && gdn->conversion == model::gguf::Conversion::None &&
+    check(gdn &&
+              gdn->conversion == (float16 ? model::gguf::Conversion::NarrowToBfloat16 : model::gguf::Conversion::None) &&
               gdn->source.rowBytes == g.convolutionDimension * model::kGdnConvolutionTaps * 2 && ple &&
               ple->conversion == model::gguf::Conversion::WidenToFloat32 &&
               ple->source.rowBytes == streams * g.pleConvolutionTaps * 2,
-          "planner copies Qwen4's transformers convolutions [channels, 1, taps] as their bytes" + mode);
+          "planner copies Qwen4's GDN and PLE taps in channel order" + mode);
     const std::string qk = language + "layers.1.self_attn.indexer.index_qk_proj";
     const uint64_t queries = uint64_t{g.indexerHeads} * g.indexerHeadDimension;
     std::vector<std::pair<uint64_t, uint64_t>> indexer;
     for (const model::gguf::Copy &copy : images[1].copies)
-      if (copy.source.name == qk && copy.source.type == model::ggml::kBF16 &&
-          copy.conversion == model::gguf::Conversion::None)
+      if (copy.source.name == qk &&
+          copy.source.type == (float16 ? model::ggml::kF16 : model::ggml::kBF16) &&
+          copy.conversion == (float16 ? model::gguf::Conversion::WidenToFloat32 : model::gguf::Conversion::None))
         indexer.emplace_back(copy.source.first, copy.source.rows);
     check(indexer == std::vector<std::pair<uint64_t, uint64_t>>{{0, queries}, {queries, g.indexerHeadDimension}},
           "planner takes Qwen4's bf16 indexer queries and key as index_qk_proj's rows" + mode);
+    if (float16) {
+      const model::gguf::Copy *norm = copyOf(images[0], language + "layers.0.mlp_hyper_connection.hc_norm.weight");
+      const model::gguf::Copy *bias = copyOf(images[0], language + "layers.0.linear_attn.dt_bias");
+      const model::gguf::Copy *router = copyOf(images[0], language + "layers.0.mlp.gate");
+      const model::gguf::Copy *table = copyOf(images[g.layers + 1], language + "embed_tokens.weight");
+      check(norm && norm->source.type == model::ggml::kF16 &&
+                norm->conversion == model::gguf::Conversion::CenteredNorm && bias &&
+                bias->conversion == model::gguf::Conversion::NarrowToBfloat16 && router &&
+                router->conversion == model::gguf::Conversion::WidenToFloat32 && table &&
+                table->source.type == model::ggml::kF16 && table->conversion == model::gguf::Conversion::None,
+            "planner loads F16 norms as 1 + w, the time bias as bf16, the router as F32 and the table as stored" +
+                mode);
+    }
     const model::gguf::Image &plan = images.back();
     model::gguf::Repack rows;
-    rows.format = GGUF_FMT_BF1664;
+    rows.format = GGUF_FMT_BF16;
     rows.rows = kShards * kShardRows;
     rows.columns = columns;
     for (const model::gguf::Copy &copy : plan.copies) rows.sources.push_back(copy.source);
-    const bool streamed = plan.streamedRows && plan.streamedRows->format == GGUF_FMT_BF1664 &&
-                          plan.streamedRows->rows == rows.rows && plan.streamedRows->rowBytes == columns * 2;
+    const bool streamed = plan.streamedRows && plan.streamedRows->format == GGUF_FMT_BF16 &&
+                          plan.streamedRows->rows == rows.rows && plan.streamedRows->rowBytes == columns * 2 &&
+                          plan.streamedRows->columns == columns;
     check(plan.name == "ple.bin" && rows.sources.size() == kShards &&
               std::ranges::all_of(rows.sources,
                                   [&](const model::gguf::TensorRows &source) {
-                                    return source.type == QUANT_BF1664_TYPE && source.rows == kShardRows &&
+                                    return source.type == model::ggml::kBF16 && source.rows == kShardRows &&
                                            source.rowBytes == columns * 2;
                                   }) &&
               streamed == stream,
-          "planner takes Qwen4's FP8 table shards as bf16 rows in 64-element blocks" + mode);
+          "planner takes Qwen4's FP8 table shards as bf16 rows as stored" + mode);
     if (rows.sources.size() != kShards) continue;
     std::vector<uint8_t> written(rows.rows * columns * 2);
     model::readRepackRows(rows, 0, rows.rows, written.data());
@@ -2422,7 +3447,868 @@ void checkQwen4Transformers(const std::filesystem::path &directory) {
     }
     check(differing == 0, "planner's Qwen4 FP8 table rows are each value g e4m3 rounded once to bf16 (" +
                               std::to_string(differing) + " differ)" + mode);
+    if (!stream) continue;
+    // A streamed table's row reads its E4M3 values alone, as the 4 KiB blocks
+    // they lie in (SourceRead::Blocks), as a step reads it: the plan read
+    // the scale they share once (TensorScale::value).
+    std::vector<uint8_t> row(columns * 2);
+    gReads = 0;
+    gUnalignedReads = 0;
+    gCountReads = true;
+    for (uint64_t r = 0; r < rows.rows; ++r) model::readRepackRows(rows, r, 1, row.data(), model::SourceRead::Blocks);
+    gCountReads = false;
+    check(gReads == rows.rows && gUnalignedReads == 0,
+          "planner's streamed Qwen4 FP8 table reads a row's values alone as the blocks they lie in (" +
+              std::to_string(gReads.load()) + " reads of " + std::to_string(rows.rows) + " rows, " +
+              std::to_string(gUnalignedReads.load()) + " not of blocks)" + mode);
   }
+  // Its shards' headers alone plan the images its files plan, loaded or
+  // streamed, without reading a value; and so do those of the table as MLX's
+  // 8-bit rows in groups of 64 under the per-tensor scale of 1 an oQ
+  // conversion keeps, which a start reads (unitScale), at a width of whole
+  // groups.
+  std::vector<splash::test::SyntheticTensor> affineTable;
+  for (const splash::test::SyntheticTensor &tensor : tensors) {
+    if (tensor.name.find(".ngram_embedding.") == std::string::npos) {
+      affineTable.push_back(tensor);
+    } else if (tensor.name.ends_with(".weight")) {
+      const std::string module = tensor.name.substr(0, tensor.name.size() - std::string_view(".weight").size());
+      affineTable.push_back({module + ".weight", "U32", {kShardRows, columns / 4}});
+      affineTable.push_back({module + ".scales", "BF16", {kShardRows, columns / 64}});
+      affineTable.push_back({module + ".biases", "BF16", {kShardRows, columns / 64}});
+    } else {
+      const float one = 1.0F;
+      std::vector<uint8_t> scale(sizeof one);
+      std::memcpy(scale.data(), &one, sizeof one);
+      affineTable.push_back({tensor.name, "F32", {1}, std::move(scale)});
+    }
+  }
+  struct Table final {
+    std::string_view name, directory;
+    const std::vector<splash::test::SyntheticTensor> *tensors;
+  };
+  std::vector<Table> tables{{"FP8", "fp8", &tensors}};
+  if (blocks) tables.push_back({"8-bit MLX", "mlx8", &affineTable});
+  for (const Table &table : tables) {
+    const std::string suffix =
+        std::string(table.directory) + "-" + std::to_string(tableWidth) + (float16 ? "-f16" : "");
+    const std::filesystem::path files = directory / ("qwen4-transformers-files-" + suffix),
+                                headers = directory / ("qwen4-transformers-headers-" + suffix);
+    splash::test::writeSyntheticShard(files / "model.safetensors", *table.tensors);
+    splash::test::writeSyntheticHeader(headers / "model.safetensors", *table.tensors);
+    for (const bool stream : {false, true}) {
+      const auto planned = [&](const model::SafetensorsCheckpoint &checkpoint) {
+        std::vector<std::string> result;
+        for (const model::gguf::Image &image : model::safetensors::planImages(
+                 checkpoint, g, model::safetensors::NormStorage::BelowMultipliers, {.streamTable = stream}))
+          result.push_back(image.name + " " + std::to_string(image.bytes) + " " + model::gguf::imageFormats(image));
+        return result;
+      };
+      std::vector<std::string> fromHeaders, fromFiles;
+      std::string refused;
+      try {
+        fromFiles = planned(model::SafetensorsCheckpoint(files));
+        fromHeaders = planned(model::SafetensorsCheckpoint(headers, model::SourceContents::Headers));
+      } catch (const std::exception &error) {
+        refused = error.what();
+      }
+      check(refused.empty() && !fromFiles.empty() && fromHeaders == fromFiles,
+            "a Qwen4 checkpoint of transformers names and its " + std::string(table.name) +
+                " table plans from its headers alone the images its files plan" + width +
+                (float16 ? " (F16)" : "") + (mlxPleTaps ? " (MLX PLE taps)" : "") + (stream ? " (streamed)" : "") +
+                (refused.empty() ? "" : ": " + refused));
+    }
+  }
+}
+
+// The MLX tensors of a MoE's routed experts as NVFP4, in place of the affine
+// ones of tensors (mlxTargetTensors): each switch_mlp module's U32 codes and
+// U8 E4M3 scales in groups of 16, its gate and up projections beside MLX's
+// global_scale of each expert (2688, its 6 * 448 range: g 1) and its down
+// projection beside mlx-lm's weight_scale_2 (1), the values the plan reads as
+// the experts' scales (expertScaleValues).
+std::vector<splash::test::SyntheticTensor>
+withNvfp4Experts(const std::vector<splash::test::SyntheticTensor> &tensors) {
+  const auto floats = [](uint64_t count, float value) {
+    std::vector<uint8_t> bytes(count * sizeof(float));
+    for (uint64_t at = 0; at < count; ++at) std::memcpy(bytes.data() + at * sizeof(float), &value, sizeof(float));
+    return bytes;
+  };
+  std::vector<splash::test::SyntheticTensor> result;
+  for (const splash::test::SyntheticTensor &tensor : tensors) {
+    if (tensor.name.find(".switch_mlp.") == std::string::npos) {
+      result.push_back(tensor);
+      continue;
+    }
+    if (!tensor.name.ends_with(".weight")) continue;
+    const std::string module = tensor.name.substr(0, tensor.name.size() - std::string_view(".weight").size());
+    const uint64_t experts = tensor.shape[0], rows = tensor.shape[1], columns = tensor.shape[2] * 8;
+    result.push_back({module + ".weight", "U32", {experts, rows, columns / 8}});
+    result.push_back({module + ".scales", "U8", {experts, rows, columns / 16}});
+    const bool down = module.ends_with("down_proj");
+    result.push_back({module + (down ? ".weight_scale_2" : ".global_scale"), "F32", {experts},
+                      floats(experts, down ? 1.0F : 2688.0F)});
+  }
+  return result;
+}
+
+// A safetensors checkpoint of its shards' headers alone, as the installer
+// copies them before any download (SourceContents::Headers), plans the
+// images its files plan, the same images of the same formats and bytes,
+// without reading a value: of an MLX target of each family's layout (4-bit in
+// groups of 64, a MoE's router and shared-expert gate 8-bit, as
+// mlx-community's releases keep them), whose q and k norms tell multipliers,
+// of a MoE whose routed experts are NVFP4 beside the global scales its
+// files' plan reads (withNvfp4Experts), and of a MoE whose affine scales and
+// biases are F16, as MLX keeps them for F16 weights (issue #1172). Its
+// tensors' data lies past its files, which a checkpoint of whole files
+// refuses, and a tensor it lacks is refused alike, by name.
+void checkSafetensorsHeaders(const std::filesystem::path &directory) {
+  const auto images = [](const model::SafetensorsCheckpoint &checkpoint, const auto &layout) {
+    std::vector<std::string> result;
+    for (const model::gguf::Image &image :
+         model::safetensors::planImages(checkpoint, layout, model::safetensors::normStorage(checkpoint, layout)))
+      result.push_back(image.name + " " + std::to_string(image.bytes) + " " + model::gguf::imageFormats(image));
+    return result;
+  };
+  const auto planned = [&](const auto &layout, const std::string &name, auto made) {
+    const std::filesystem::path files = directory / ("safetensors-files-" + name),
+                                headers = directory / ("safetensors-headers-" + name);
+    std::vector<splash::test::SyntheticTensor> tensors =
+        made(splash::test::mlxTargetTensors(layout, splash::test::releaseBits));
+    splash::test::writeSyntheticShard(files / "model.safetensors", tensors);
+    splash::test::writeSyntheticHeader(headers / "model.safetensors", tensors);
+    const model::SafetensorsCheckpoint whole(files), header(headers, model::SourceContents::Headers);
+    check(whole.holdsValues() && !header.holdsValues() &&
+              model::safetensors::normStorage(header, layout) == model::safetensors::NormStorage::Multipliers,
+          "a checkpoint of headers alone holds no values to read: " + name);
+    check(images(header, layout) == images(whole, layout),
+          "a checkpoint of headers alone plans the images its files plan: " + name);
+    // Some MLX checkpoints keep the transformers tap axis under MLX module names.
+    for (auto &tensor : tensors)
+      if (tensor.name.ends_with(".conv1d.weight")) std::swap(tensor.shape[1], tensor.shape[2]);
+    splash::test::writeSyntheticHeader(headers / "model.safetensors", tensors);
+    const model::SafetensorsCheckpoint tapsLast(headers, model::SourceContents::Headers);
+    check(images(tapsLast, layout) == images(whole, layout), "the depthwise tap axis changed the image plan: " + name);
+    std::string refused;
+    try {
+      const model::SafetensorsCheckpoint asFiles(headers);
+    } catch (const std::exception &error) {
+      refused = error.what();
+    }
+    check(refused == "safetensors data range is invalid",
+          "a checkpoint of headers alone opened as files was not refused: " + name);
+    const std::string dropped = tensors[tensors.size() / 2].name;
+    std::erase_if(tensors, [&](const splash::test::SyntheticTensor &tensor) { return tensor.name == dropped; });
+    splash::test::writeSyntheticHeader(headers / "model.safetensors", tensors);
+    refused.clear();
+    try {
+      const model::SafetensorsCheckpoint lacking(headers, model::SourceContents::Headers);
+      static_cast<void>(images(lacking, layout));
+    } catch (const std::exception &error) {
+      refused = error.what();
+    }
+    check(refused.find(dropped) != std::string::npos,
+          "a checkpoint of headers alone lacking " + dropped + " was not refused by name: " + refused);
+  };
+  const auto asSaved = [](std::vector<splash::test::SyntheticTensor> tensors) { return tensors; };
+  const auto withFloat16Scales = [](std::vector<splash::test::SyntheticTensor> tensors) {
+    for (splash::test::SyntheticTensor &tensor : tensors)
+      if (tensor.name.ends_with(".scales") || tensor.name.ends_with(".biases")) tensor.dtype = "F16";
+    return tensors;
+  };
+  planned(model::Qwen3_8Layout{}, "dense", asSaved);
+  planned(model::Qwen3_6MoeLayout{}, "moe", asSaved);
+  planned(model::Qwen3_6MoeLayout{}, "moe-nvfp4-experts", withNvfp4Experts);
+  planned(model::Qwen3_6MoeLayout{}, "moe-f16-scales", withFloat16Scales);
+}
+
+// A checkpoint of transformers' fine-grained FP8, as Qwen's FP8 releases store
+// it (F8_E4M3 values beside a BF16 weight_scale_inv per 128 x 128 block, and
+// no weight_scale), plans each module it quantizes and the projections read
+// as FP8_128, the routed and shared experts' too, from its files and from its
+// shards' headers alone, as the model check plans it before any download: no
+// weight_scale is the MX exponents' absence, not a missing tensor.
+void checkFineGrainedFp8(const std::filesystem::path &directory) {
+  const auto fp8128 = [](const std::string &) -> uint32_t { return GGUF_FMT_FP8128; };
+  const auto planned = [&](const auto &layout, const std::string &name) {
+    const std::vector<splash::test::SyntheticTensor> tensors =
+        splash::test::floatTargetTensors(layout, fp8128, splash::test::FloatCheckpoint::FineGrainedFp8);
+    const std::filesystem::path files = directory / ("fine-grained-fp8-files-" + name),
+                                headers = directory / ("fine-grained-fp8-headers-" + name);
+    splash::test::writeSyntheticShard(files / "model.safetensors", tensors);
+    splash::test::writeSyntheticHeader(headers / "model.safetensors", tensors);
+    std::set<std::string> quantized, read;
+    for (const splash::test::SyntheticTensor &tensor : tensors)
+      if (tensor.name.ends_with(".weight_scale_inv"))
+        quantized.insert(tensor.name.substr(0, tensor.name.size() - std::string_view(".weight_scale_inv").size()));
+    bool fp8 = true;
+    std::vector<std::string> fromFiles, fromHeaders;
+    std::string refused;
+    try {
+      const model::SafetensorsCheckpoint whole(files), header(headers, model::SourceContents::Headers);
+      const model::safetensors::NormStorage norms = model::safetensors::normStorage(whole, layout);
+      for (const model::gguf::Image &image : model::safetensors::planImages(whole, layout, norms)) {
+        fromFiles.push_back(image.name + " " + std::to_string(image.bytes) + " " + model::gguf::imageFormats(image));
+        const auto readBy = [&](const model::gguf::Repack &repack) {
+          for (const model::gguf::TensorRows &rows : repack.sources)
+            if (quantized.contains(rows.name)) read.insert(rows.name), fp8 &= repack.format == GGUF_FMT_FP8128;
+        };
+        for (const model::gguf::Repack &repack : image.repacks) readBy(repack);
+        if (image.experts)
+          for (const model::gguf::Repack &repack : image.experts->projections) readBy(repack);
+      }
+      for (const model::gguf::Image &image : model::safetensors::planImages(header, layout, norms))
+        fromHeaders.push_back(image.name + " " + std::to_string(image.bytes) + " " + model::gguf::imageFormats(image));
+    } catch (const std::exception &error) {
+      refused = error.what();
+    }
+    check(refused.empty() && fp8 && read == quantized &&
+              fromHeaders == fromFiles,
+          "a fine-grained FP8 checkpoint plans its projections as FP8_128 from its files and its headers: " + name +
+              (refused.empty() ? "" : ": " + refused));
+  };
+  planned(model::Qwen3_8Layout{}, "dense");
+  planned(model::Qwen3_6MoeLayout{}, "moe");
+}
+
+// A checkpoint that keeps every tensor it does not quantize in F16, as
+// AutoAWQ's and GPTQ's casts do (cyankiwi's AWQ of Qwen3.6-35B-A3B, an
+// F16 input_layernorm among 131 F16 norms), plans from its shards' headers
+// alone, as the model check plans it before any download, the tensors it
+// plans from its files. Headers tell no norm storage, so their plan holds
+// the norms as stored, where the files' holds them 1 below as F32.
+void checkSixteenBitNorms(const std::filesystem::path &directory) {
+  const auto fp8 = [](const std::string &) -> uint32_t { return GGUF_FMT_FP8; };
+  const auto sources = [](const std::vector<model::gguf::Image> &images) {
+    std::set<std::string> names;
+    for (const model::gguf::Image &image : images) {
+      for (const model::gguf::Copy &copy : image.copies) names.insert(copy.source.name);
+      for (const model::gguf::Repack &repack : image.repacks)
+        for (const model::gguf::TensorRows &rows : repack.sources) names.insert(rows.name);
+      if (image.experts)
+        for (const model::gguf::Repack &repack : image.experts->projections)
+          for (const model::gguf::TensorRows &rows : repack.sources) names.insert(rows.name);
+    }
+    return names;
+  };
+  const auto planned = [&](const auto &layout, const std::string &name) {
+    std::vector<splash::test::SyntheticTensor> tensors =
+        splash::test::floatTargetTensors(layout, fp8, splash::test::FloatCheckpoint::ModelOptimizer);
+    for (splash::test::SyntheticTensor &tensor : tensors) {
+      if (tensor.dtype != "BF16") continue;
+      tensor.dtype = "F16";
+      for (size_t at = 0; at < tensor.data.size(); at += 2) {
+        const uint16_t value = uint16_t(tensor.data[at] | tensor.data[at + 1] << 8);
+        const uint16_t half = std::bit_cast<uint16_t>(static_cast<__fp16>(std::bit_cast<float>(uint32_t{value} << 16)));
+        tensor.data[at] = uint8_t(half), tensor.data[at + 1] = uint8_t(half >> 8);
+      }
+    }
+    const std::filesystem::path files = directory / ("sixteen-bit-norms-files-" + name),
+                                headers = directory / ("sixteen-bit-norms-headers-" + name);
+    splash::test::writeSyntheticShard(files / "model.safetensors", tensors);
+    splash::test::writeSyntheticHeader(headers / "model.safetensors", tensors);
+    std::set<std::string> fromFiles, fromHeaders;
+    std::string refused;
+    try {
+      const model::SafetensorsCheckpoint whole(files), header(headers, model::SourceContents::Headers);
+      fromFiles = sources(
+          model::safetensors::planImages(whole, layout, model::safetensors::normStorage(whole, layout)));
+      fromHeaders = sources(
+          model::safetensors::planImages(header, layout, model::safetensors::normStorage(header, layout)));
+    } catch (const std::exception &error) {
+      refused = error.what();
+    }
+    check(refused.empty() && !fromFiles.empty() && fromHeaders == fromFiles,
+          "a checkpoint of F16 norms plans from its headers the tensors it plans from its files: " + name +
+              (refused.empty() ? "" : ": " + refused));
+  };
+  planned(model::Qwen3_8Layout{}, "dense");
+  planned(model::Qwen3_6MoeLayout{}, "moe");
+}
+
+// What an image's plan writes, short of the GPU's repacks: its bytes with its
+// fills and every copy written as stored in place, each converted copy's
+// destination, conversion and rows as stored after them, then each repack's
+// format, shape, planes and native rows (readRepackRows), from which the GPU
+// writes the planes alike. Two plans the same here write the same image.
+std::vector<uint8_t> written(const model::gguf::Image &image) {
+  std::vector<uint8_t> bytes(image.bytes);
+  const auto append = [&](const void *data, size_t size) {
+    const auto *at = static_cast<const uint8_t *>(data);
+    bytes.insert(bytes.end(), at, at + size);
+  };
+  // A source's rows: as stored, read in place, or the native rows a repack
+  // of them alone builds.
+  const auto storedRows = [](const model::gguf::TensorRows &rows) {
+    std::vector<uint8_t> out(rows.rows * rows.imageRowBytes());
+    if (!rows.safetensors.codes && !rows.safetensors.bfloat16 && !rows.ggufNvfp4RowBytes && !rows.float16RowBytes &&
+        !rows.float8RowBytes) {
+      if (rows.windows != 1 || !rows.order.asStored())
+        throw std::runtime_error("written() reads rows as stored in order alone: " + rows.name);
+      rows.file->readData(rows.offset + rows.first * rows.rowBytes, out);
+      return out;
+    }
+    model::gguf::Repack alone;
+    alone.format = gguf_format_of(rows.type);
+    alone.rows = rows.rows;
+    alone.columns = model::gguf::decodedColumns(rows);
+    alone.sources = {rows};
+    model::readRepackRows(alone, 0, rows.rows, out.data());
+    return out;
+  };
+  std::vector<uint8_t> converted;
+  for (const model::gguf::Fill &fill : image.fills)
+    std::memcpy(bytes.data() + fill.offset, fill.bytes.data(), fill.bytes.size());
+  for (const model::gguf::Copy &copy : image.copies) {
+    const std::vector<uint8_t> rows = storedRows(copy.source);
+    if (copy.conversion == model::gguf::Conversion::None) {
+      std::memcpy(bytes.data() + copy.destination, rows.data(), rows.size());
+      continue;
+    }
+    append(&copy.destination, sizeof copy.destination);
+    append(&copy.conversion, sizeof copy.conversion);
+    append(&copy.source.type, sizeof copy.source.type);
+    append(rows.data(), rows.size());
+  }
+  std::vector<const model::gguf::Repack *> repacks;
+  for (const model::gguf::Repack &repack : image.repacks) repacks.push_back(&repack);
+  if (image.experts)
+    for (const model::gguf::Repack &repack : image.experts->projections) repacks.push_back(&repack);
+  for (const model::gguf::Repack *repack : repacks) {
+    uint64_t sourceRows = 0;
+    for (const model::gguf::TensorRows &source : repack->sources) sourceRows += source.rows;
+    for (const uint64_t value : {uint64_t{repack->format}, repack->rows, repack->columns, repack->plane0,
+                                 repack->plane1, repack->meta, sourceRows})
+      append(&value, sizeof value);
+    std::vector<uint8_t> rows(sourceRows * quant_stored_row_bytes(repack->format, repack->columns));
+    model::readRepackRows(*repack, 0, sourceRows, rows.data());
+    append(rows.data(), rows.size());
+  }
+  return bytes;
+}
+
+// The native rows of an image's repacks whose first source's name holds
+// `part`, in order, each followed by its format.
+std::vector<std::vector<uint8_t>> repackRows(const model::gguf::Image &image, std::string_view part) {
+  std::vector<std::vector<uint8_t>> result;
+  for (const model::gguf::Repack &repack : image.repacks) {
+    if (repack.sources.front().name.find(part) == std::string::npos) continue;
+    result.emplace_back(repack.rows * quant_stored_row_bytes(repack.format, repack.columns));
+    model::readRepackRows(repack, 0, repack.rows, result.back().data());
+    result.back().push_back(uint8_t(repack.format));
+  }
+  return result;
+}
+
+// The routed experts of BF16 values a safetensors checkpoint holds in any of
+// its layouts (Builder::experts), the tensors it holds telling which: MLX's
+// stacked switch_mlp modules, transformers' one tensor of every expert,
+// experts.gate_up_proj [experts, 2 rows, columns] of each expert's gate rows
+// then its up rows (Qwen3.6-35B-A3B's, Qwen4-35B-A3B's and the other Qwen
+// MoE releases') and experts.down_proj [experts, rows, columns], or a module
+// of each expert's, under transformers' names or, as Flint's BF16 release
+// stores them, mlx-lm's. The small MoE target's experts (256 x 512, down 512
+// x 256) and an MLX Flint's (384 x 256, down 256 x 384, its 16-bit form of
+// 64-element blocks): every layout of the same values writes the same images
+// (written), the target's experts the rows its GGUF of those BF16 experts
+// writes, under --weights auto and original, as a start plans them (their
+// values read): MXFP8 where MXFP8 holds every expert's values exactly, else
+// Q8_0 or as stored, a module of each expert's too where all but one
+// expert's are MXFP8's (which refused, as of experts of two formats, before
+// the experts of 16-bit modules loaded as one stack of them does).
+void checkSafetensorsExpertLayouts(const std::filesystem::path &directory) {
+  using model::gguf::Float16Weights;
+  enum class Values { Other, Mxfp8, AllButOneMxfp8 };
+  // `count` BF16 values of `experts` experts: q8_0Values, or MXFP8's (0,
+  // +-0.5, +-1), or MXFP8's but expert 1's.
+  const auto bitsOf = [](uint64_t count, uint64_t experts, Values kind, uint32_t seed) {
+    const std::vector<float> drawn = q8_0Values(count, seed);
+    std::vector<uint8_t> bytes(count * 2);
+    for (uint64_t i = 0; i < count; ++i) {
+      const bool mxfp8 = kind == Values::Mxfp8 || (kind == Values::AllButOneMxfp8 && i / (count / experts) != 1);
+      const uint16_t bits = splash::test::floatToBf16(mxfp8 ? float(int((i * 7 + seed) % 5) - 2) * 0.5F : drawn[i]);
+      std::memcpy(bytes.data() + 2 * i, &bits, 2);
+    }
+    return bytes;
+  };
+  using Tensors = std::vector<splash::test::SyntheticTensor>;
+  // Each layout's plan of the checkpoint `tensors`, by name.
+  const auto planned = [&](const std::string &name, const Tensors &tensors, const auto &geometry,
+                           std::optional<model::safetensors::NormStorage> norms, Float16Weights weights) {
+    const std::filesystem::path root = directory / ("expert-layouts-" + name);
+    splash::test::writeSyntheticShard(root / "model.safetensors", tensors);
+    const model::SafetensorsCheckpoint checkpoint(root);
+    const std::vector<model::gguf::Image> images = model::safetensors::planImages(
+        checkpoint, geometry, norms ? *norms : model::safetensors::normStorage(checkpoint, geometry),
+        {.weights = weights, .exactlyMxfp8 = model::exactlyMxfp8});
+    std::vector<std::vector<uint8_t>> result;
+    for (const model::gguf::Image &image : images) result.push_back(written(image));
+    return result;
+  };
+  const auto plannedOrError = [&](const std::string &name, const Tensors &tensors, const auto &geometry,
+                                  std::optional<model::safetensors::NormStorage> norms, Float16Weights weights,
+                                  std::string &error) {
+    try {
+      return planned(name, tensors, geometry, norms, weights);
+    } catch (const std::exception &refusal) {
+      error = name + ": " + refusal.what();
+      return std::vector<std::vector<uint8_t>>{};
+    }
+  };
+  const auto plain = [](const std::string &) { return std::pair{4u, 64u}; };
+
+  // The small MoE target: MLX's names and stacked experts, transformers'
+  // names (the convolution [channels, 1, taps]) with fused or per-expert
+  // tensors, and its GGUF; its experts 256 wide, and 384 (down's rows of no
+  // whole 256-value block, BF16's form of 64-element blocks as stored, as
+  // Qwen3.8-Flash-Next's 640).
+  const std::string mlx = "language_model.model.layers.0.mlp.", hf = "model.language_model.layers.0.mlp.";
+  const std::array<std::string, 3> projections{"gate_proj", "up_proj", "down_proj"};
+  const auto transformersName = [](std::string name) {
+    if (name.starts_with("language_model.model.")) return "model.language_model." + name.substr(21);
+    if (name.starts_with("language_model.lm_head.")) return name.substr(15);
+    return name;
+  };
+  for (const uint32_t expertWidth : {256u, 384u}) {
+    SmallTarget target = smallTarget(true);
+    model::QwenTargetDimensions &g = target.geometry;
+    if (g.expertIntermediateSize != expertWidth) {
+      // Its tensors of that width, in their types, of zeros: the experts take
+      // their values below, and no other tensor's values are compared.
+      TensorTypes types;
+      for (const Tensor &tensor : target.tensors) types[tensor.name] = tensor.type;
+      g.expertIntermediateSize = expertWidth;
+      target.tensors = targetTensors(g, types);
+    }
+    const uint64_t experts = g.experts, width = g.expertIntermediateSize, hidden = g.hiddenSize;
+    const std::string wide = " (experts " + std::to_string(width) + " wide)";
+    for (const Values kind : {Values::Other, Values::Mxfp8, Values::AllButOneMxfp8}) {
+      // gate, up [experts, width, hidden] and down [experts, hidden, width].
+      std::array<std::vector<uint8_t>, 3> bits;
+      for (size_t p = 0; p < 3; ++p) bits[p] = bitsOf(experts * width * hidden, experts, kind, 3100 + uint32_t(p));
+      const uint64_t matrix = width * hidden * 2; // bytes of an expert's matrix
+      Tensors stacked, fused, perExpert;
+      for (splash::test::SyntheticTensor &tensor : splash::test::mlxTargetTensors(g, plain)) {
+        if (tensor.name.find(".switch_mlp.") != std::string::npos) continue;
+        splash::test::SyntheticTensor renamed = tensor;
+        renamed.name = transformersName(tensor.name);
+        if (tensor.name.ends_with("conv1d.weight")) renamed.shape = {tensor.shape[0], 1, tensor.shape[1]};
+        stacked.push_back(std::move(tensor));
+        fused.push_back(renamed);
+        perExpert.push_back(std::move(renamed));
+      }
+      std::vector<uint8_t> gateUp;
+      for (uint64_t e = 0; e < experts; ++e)
+        for (size_t p = 0; p < 2; ++p)
+          gateUp.insert(gateUp.end(), bits[p].begin() + e * matrix, bits[p].begin() + (e + 1) * matrix);
+      fused.push_back({hf + "experts.gate_up_proj", "BF16", {experts, 2 * width, hidden}, gateUp});
+      fused.push_back({hf + "experts.down_proj", "BF16", {experts, hidden, width}, bits[2]});
+      for (size_t p = 0; p < 3; ++p) {
+        const std::vector<uint64_t> shape = p == 2 ? std::vector<uint64_t>{hidden, width}
+                                                   : std::vector<uint64_t>{width, hidden};
+        stacked.push_back({mlx + "switch_mlp." + projections[p] + ".weight", "BF16",
+                           {experts, shape[0], shape[1]}, bits[p]});
+        for (uint64_t e = 0; e < experts; ++e)
+          perExpert.push_back({hf + "experts." + std::to_string(e) + "." + projections[p] + ".weight", "BF16", shape,
+                               {bits[p].begin() + e * matrix, bits[p].begin() + (e + 1) * matrix}});
+      }
+      std::vector<Tensor> gguf = target.tensors;
+      for (const auto &[name, p] : {std::pair{"blk.0.ffn_gate_exps.weight", 0},
+                                    std::pair{"blk.0.ffn_up_exps.weight", 1},
+                                    std::pair{"blk.0.ffn_down_exps.weight", 2}}) {
+        Tensor &tensor = tensorNamed(gguf, name);
+        tensor.type = model::ggml::kBF16;
+        tensor.data = test_gguf::Bytes(bits[p].begin(), bits[p].end());
+      }
+      const auto ggufPath = directory / "expert-layouts.gguf";
+      writeGguf(ggufPath, gguf, g);
+      const std::string values = kind == Values::Other ? "other values"
+                                 : kind == Values::Mxfp8 ? "MXFP8's values"
+                                                         : "MXFP8's values but one expert's";
+      for (const Float16Weights weights : {Float16Weights::Q8_0, Float16Weights::Published}) {
+        const std::string mode = weights == Float16Weights::Q8_0 ? " under q8" : " as published";
+        const auto norms = model::safetensors::NormStorage::Multipliers;
+        std::string error;
+        const auto mlxImages = plannedOrError("mlx", stacked, g, norms, weights, error);
+        const auto fusedImages = plannedOrError("fused", fused, g, norms, weights, error);
+        const auto perExpertImages = plannedOrError("per-expert", perExpert, g, norms, weights, error);
+        check(error.empty() && !mlxImages.empty() && mlxImages == fusedImages && mlxImages == perExpertImages,
+              "a checkpoint's BF16 experts of " + values + " write the same images stacked, fused and per expert" +
+                  mode + wide + (error.empty() ? "" : ": " + error));
+        // The plans read their files, which they hold open.
+        model::WeightSource source(ggufPath);
+        const model::GgufFile file(source);
+        const std::vector<model::gguf::Image> ggufPlan = model::gguf::planImages(
+            file, architecture(g), g, {.weights = weights, .exactlyMxfp8 = model::exactlyMxfp8});
+        const model::SafetensorsCheckpoint checkpoint(directory / "expert-layouts-fused");
+        const std::vector<model::gguf::Image> fusedPlan = model::safetensors::planImages(
+            checkpoint, g, norms, {.weights = weights, .exactlyMxfp8 = model::exactlyMxfp8});
+        // Gate's and up's rows of hidden values, down's of width.
+        const auto formatOf = [&](uint64_t columns) {
+          if (kind == Values::Mxfp8) return uint32_t{GGUF_FMT_MXFP8};
+          return weights == Float16Weights::Q8_0 ? uint32_t{GGUF_FMT_Q80} : quant_float16_form(GGUF_FMT_BF16, columns);
+        };
+        const std::array<uint32_t, 3> formats{formatOf(hidden), formatOf(hidden), formatOf(width)};
+        const auto ours = repackRows(fusedPlan[0], ".mlp.experts.");
+        const bool same = ours.size() == 3 && ours == repackRows(ggufPlan[0], "_exps.") &&
+                          ours[0].back() == formats[0] && ours[1].back() == formats[1] && ours[2].back() == formats[2];
+        check(same, "a checkpoint's fused BF16 experts of " + values + " are its GGUF's expert rows in " +
+                        kQuantFormats[formats[0]].name + ", down's in " + kQuantFormats[formats[2]].name + mode + wide);
+      }
+    }
+  }
+
+  // An MLX Flint's experts stacked, and as Flint's BF16 release stores them,
+  // a module of each expert's under mlx-lm's names.
+  model::FlintLayout flint;
+  flint.layers = 4;
+  flint.hiddenSize = 256;
+  flint.vocabularySize = 256;
+  flint.attentionWidth = 512;
+  flint.attentionQueryHeads = 4;
+  flint.attentionKvHeads = 1;
+  flint.attentionHeadDimension = 128;
+  flint.packedFullWidth = 512 + 2 * 128;
+  flint.slidingWindow = 33;
+  flint.slidingLayers = 0b0110;
+  flint.unrotatedLayers = 0b1001;
+  flint.firstDraftMaskToken = 240;
+  flint.lastDraftMaskToken = 255;
+  flint.maskToken = 240;
+  flint.stopTokens = {1, 2};
+  flint.intermediateSize = 256;
+  flint.experts = 8;
+  flint.expertsPerToken = 2;
+  flint.expertIntermediateSize = 384;
+  flint.leadingDenseLayers = 2;
+  for (const Values kind : {Values::Other, Values::Mxfp8}) {
+    Tensors stacked, perExpert;
+    uint32_t seed = 3200;
+    for (splash::test::SyntheticTensor &tensor : splash::test::mlxTargetTensors(flint, plain)) {
+      const size_t at = tensor.name.find(".switch_mlp.");
+      if (at == std::string::npos) {
+        perExpert.push_back(tensor);
+        stacked.push_back(std::move(tensor));
+        continue;
+      }
+      if (!tensor.name.ends_with(".weight")) continue; // its scales and biases
+      std::vector<uint64_t> shape = tensor.shape;
+      shape.back() = shape.back() * 32 / 4;
+      const std::vector<uint8_t> bits = bitsOf(shape[0] * shape[1] * shape[2], shape[0], kind, ++seed);
+      stacked.push_back({tensor.name, "BF16", shape, bits});
+      const uint64_t matrix = bits.size() / shape[0];
+      for (uint64_t e = 0; e < shape[0]; ++e)
+        perExpert.push_back({tensor.name.substr(0, at) + ".experts." + std::to_string(e) +
+                                 tensor.name.substr(at + 11),
+                             "BF16", {shape[1], shape[2]},
+                             {bits.begin() + e * matrix, bits.begin() + (e + 1) * matrix}});
+    }
+    for (const Float16Weights weights : {Float16Weights::Q8_0, Float16Weights::Published}) {
+      std::string error;
+      const auto mlxImages = plannedOrError("flint-mlx", stacked, flint, std::nullopt, weights, error);
+      const auto releaseImages = plannedOrError("flint-release", perExpert, flint, std::nullopt, weights, error);
+      check(error.empty() && !mlxImages.empty() && mlxImages == releaseImages,
+            std::string("an MLX Flint's BF16 experts of ") + (kind == Values::Mxfp8 ? "MXFP8's" : "other") +
+                " values write the same images as a module of each expert's under mlx-lm's names" +
+                (weights == Float16Weights::Q8_0 ? " under q8" : " as published") +
+                (error.empty() ? "" : ": " + error));
+    }
+  }
+}
+
+// An MLX checkpoint whose affine scales and biases are F16, as MLX writes
+// them where it quantized F16 weights (ukisai/Swift-Qwen4-35B-A3B-MLX-4bit's,
+// issue #1172), writes the images (written) of its BF16 twin, whose scales
+// and biases are its F16 ones rounded to the nearest bf16, most of these
+// drawn values moving: the small MoE target, its routed experts loaded and
+// streamed. The CPU builds its streamed experts' rows, where the GPU builds
+// the twin's from their planes as stored (storedPlanes).
+void checkSafetensorsFloat16Scales(const std::filesystem::path &directory) {
+  const model::QwenTargetDimensions g = smallTarget(true).geometry;
+  std::mt19937 rng(1172);
+  std::normal_distribution<float> draw(0.0f, 0.02f);
+  std::vector<splash::test::SyntheticTensor> float16 = splash::test::mlxTargetTensors(g, splash::test::releaseBits),
+                                             bfloat16;
+  uint64_t values = 0, rounded = 0;
+  for (splash::test::SyntheticTensor &tensor : float16) {
+    bfloat16.push_back(tensor);
+    if (!tensor.name.ends_with(".scales") && !tensor.name.ends_with(".biases")) continue;
+    uint64_t count = 1;
+    for (uint64_t dim : tensor.shape) count *= dim;
+    tensor.dtype = "F16";
+    tensor.data.resize(2 * count);
+    bfloat16.back().data.resize(2 * count);
+    for (uint64_t at = 0; at < count; ++at) {
+      const uint16_t half = gguf_reference::f2h(draw(rng));
+      const uint16_t twin = splash::test::floatToBf16(gguf_reference::h2f(half));
+      rounded += splash::test::bf16ToFloat(twin) != gguf_reference::h2f(half);
+      std::memcpy(tensor.data.data() + 2 * at, &half, 2);
+      std::memcpy(bfloat16.back().data.data() + 2 * at, &twin, 2);
+    }
+    values += count;
+  }
+  splash::test::writeSyntheticShard(directory / "f16-scales" / "model.safetensors", float16);
+  splash::test::writeSyntheticShard(directory / "bf16-scales" / "model.safetensors", bfloat16);
+  // Each image written, and of each streamed projection whether the GPU
+  // builds it from its planes as stored.
+  const auto planned = [&](const std::string &name, bool stream) {
+    const model::SafetensorsCheckpoint checkpoint(directory / name);
+    std::pair<std::vector<std::vector<uint8_t>>, std::vector<bool>> result;
+    for (const model::gguf::Image &image : model::safetensors::planImages(
+             checkpoint, g, model::safetensors::NormStorage::Multipliers, {.streamExperts = stream})) {
+      result.first.push_back(written(image));
+      if (image.experts)
+        for (const model::gguf::Repack &projection : image.experts->projections)
+          result.second.push_back(model::storedPlanes(projection).has_value());
+    }
+    return result;
+  };
+  for (const bool stream : {false, true}) {
+    const auto [ours, oursStored] = planned("f16-scales", stream);
+    const auto [twin, twinStored] = planned("bf16-scales", stream);
+    const std::string mode = stream ? " (experts streamed)" : "";
+    check(rounded && !ours.empty() && ours == twin,
+          "an MLX checkpoint of F16 scales and biases writes the images of its BF16 twin, " +
+              std::to_string(rounded) + " of its " + std::to_string(values) + " values rounded" + mode);
+    if (stream)
+      check(!twinStored.empty() && oursStored == std::vector<bool>(twinStored.size(), false) &&
+                twinStored == std::vector<bool>(twinStored.size(), true),
+            "the GPU builds streamed experts from their planes as stored where their scales are BF16 alone");
+  }
+}
+
+// A checkpoint's PLE n-gram table of BF16 or F16 shards loads as stored, at
+// any width, as a GGUF's table of those values does: Qwen's Qwen4-35B-A3B
+// release's 128 values a row (rows of BF16's 256-value blocks would be no
+// whole one) and Qwen3.8-Flash-Next's 160. The table image is the bytes the
+// GGUF's writes (written); streamed, its rows are where its shards hold them,
+// of the table's width (StreamedRows::columns), which the streamed table
+// reads as its rows as stored (readRepackRows over the image's copies, as
+// SafetensorsTargetLoader::streamTable reads them).
+void checkSafetensorsFloat16Tables(const std::filesystem::path &directory) {
+  constexpr uint64_t kShards = 4, kShardRows = 5;
+  for (const uint64_t columns : {128, 160})
+    for (const uint32_t type : {model::ggml::kBF16, model::ggml::kF16}) {
+      const std::string name = model::ggmlTypeName(type) + " table of " + std::to_string(columns) + " values";
+      model::QwenTargetDimensions g = qwen4TransformersGeometry();
+      g.pleHeadDimension = uint32_t(columns);
+      std::mt19937 rng(4200 + uint32_t(columns) + type);
+      std::vector<uint8_t> table(kShards * kShardRows * columns * 2);
+      for (uint8_t &byte : table) byte = uint8_t(rng());
+      const std::filesystem::path root = directory / ("float16-table-" + std::to_string(columns) + "-" +
+                                                      model::ggmlTypeName(type));
+      splash::test::writeSyntheticShard(
+          root / "model.safetensors",
+          qwen4TransformersTensors(g, [&](std::vector<splash::test::SyntheticTensor> &out, const std::string &stem) {
+            const uint64_t shardBytes = kShardRows * columns * 2;
+            for (uint64_t shard = 0; shard < kShards; ++shard)
+              out.push_back({stem + "shard_" + std::to_string(shard) + ".weight", type == model::ggml::kBF16 ? "BF16" : "F16",
+                             {kShardRows, columns},
+                             {table.begin() + shard * shardBytes, table.begin() + (shard + 1) * shardBytes}});
+          }));
+      // The GGUF of the dense target with that table.
+      model::QwenTargetDimensions dense = qwen4ExpGeometry();
+      dense.pleHeadDimension = uint32_t(columns);
+      TensorTypes types = qwen4ExpTypes();
+      for (const char *hyper : {"hc_attn_down.weight", "hc_attn_up.weight", "hc_ffn_down.weight", "hc_ffn_up.weight",
+                                "output_hc_down.weight", "output_hc_up.weight"})
+        types[hyper] = kQ8_0;
+      types["per_layer_token_embd.weight"] = type;
+      std::vector<Tensor> ggufTensors = targetTensors(dense, types, kShards * kShardRows);
+      tensorNamed(ggufTensors, "per_layer_token_embd.weight").data = test_gguf::Bytes(table.begin(), table.end());
+      const auto path = directory / "float16-table.gguf";
+      writeGguf(path, ggufTensors, dense);
+      model::WeightSource source(path);
+      const model::GgufFile gguf(source);
+      const model::SafetensorsCheckpoint checkpoint(root);
+      for (const bool stream : {false, true}) {
+        const std::string mode = stream ? " (streamed)" : "";
+        std::string error;
+        std::vector<model::gguf::Image> ours, theirs;
+        try {
+          ours = model::safetensors::planImages(checkpoint, g, model::safetensors::NormStorage::BelowMultipliers,
+                                                {.streamTable = stream});
+          theirs = model::gguf::planImages(gguf, architecture(dense), dense, {.streamTable = stream});
+        } catch (const std::exception &refusal) {
+          error = refusal.what();
+        }
+        check(error.empty() && ours.back().name == "ple.bin" && theirs.back().name == "ple.bin" &&
+                  written(ours.back()) == written(theirs.back()),
+              "planner loads a checkpoint's " + name + " as the image its GGUF's writes" + mode +
+                  (error.empty() ? "" : ": " + error));
+        if (!error.empty() || !stream) continue;
+        const std::optional<model::gguf::StreamedRows> &rows = ours.back().streamedRows;
+        model::gguf::Repack streamed;
+        if (rows) {
+          streamed.format = rows->format;
+          streamed.rows = rows->rows;
+          streamed.columns = rows->columns;
+          for (const model::gguf::Copy &copy : ours.back().copies) streamed.sources.push_back(copy.source);
+        }
+        std::vector<uint8_t> read(table.size());
+        if (rows && rows->rows * rows->rowBytes == read.size()) model::readRepackRows(streamed, 0, rows->rows, read.data());
+        check(rows && rows->format == gguf_format_of(type) && rows->rows == kShards * kShardRows &&
+                  rows->rowBytes == columns * 2 && rows->columns == columns && read == table,
+              "planner streams a checkpoint's " + name + " as its shards' rows as stored");
+      }
+    }
+}
+
+// A checkpoint's F32 norm weights (Qwen3.5-122B-A10B's release keeps its GDN
+// gated norms in F32) load into the values their BF16 ones would: in images
+// of norms as stored (bf16), narrowed to the bf16 values they must equal; in
+// images of F32 norms, as stored where a BF16 one widens (the gated norm)
+// and centered as a BF16 one is (1 + w).
+void checkSafetensorsFloat32Norms(const std::filesystem::path &directory) {
+  SmallTarget target = smallTarget(true);
+  const model::QwenTargetDimensions &g = target.geometry;
+  const std::string layer = "language_model.model.layers.0.";
+  const std::string gated = layer + "linear_attn.norm.weight", input = layer + "input_layernorm.weight";
+  std::vector<splash::test::SyntheticTensor> tensors =
+      splash::test::mlxTargetTensors(g, [](const std::string &) { return std::pair{4u, 64u}; });
+  for (splash::test::SyntheticTensor &tensor : tensors)
+    if (tensor.name == gated || tensor.name == input) {
+      const float value = 1.5F;
+      tensor.dtype = "F32";
+      tensor.data.resize(tensor.shape.front() * sizeof value);
+      for (uint64_t at = 0; at < tensor.shape.front(); ++at)
+        std::memcpy(tensor.data.data() + at * sizeof value, &value, sizeof value);
+    }
+  const std::filesystem::path root = directory / "float32-norms";
+  splash::test::writeSyntheticShard(root / "model.safetensors", tensors);
+  const model::SafetensorsCheckpoint checkpoint(root);
+  using model::gguf::Conversion;
+  using model::safetensors::NormStorage;
+  for (const auto &[storage, gatedConversion, inputConversion] :
+       {std::tuple{NormStorage::Multipliers, Conversion::NarrowToBfloat16, Conversion::NarrowToBfloat16},
+        std::tuple{NormStorage::BelowMultipliers, Conversion::None, Conversion::CenteredNorm}}) {
+    const std::string mode = storage == NormStorage::Multipliers ? " of norms as stored" : " of F32 norms";
+    std::vector<model::gguf::Image> images;
+    std::string error;
+    try {
+      images = model::safetensors::planImages(checkpoint, g, storage);
+    } catch (const std::exception &refusal) {
+      error = refusal.what();
+    }
+    const model::gguf::Copy *gatedCopy = images.empty() ? nullptr : copyOf(images[0], gated);
+    const model::gguf::Copy *inputCopy = images.empty() ? nullptr : copyOf(images[0], input);
+    check(gatedCopy && gatedCopy->source.type == model::ggml::kF32 && gatedCopy->conversion == gatedConversion &&
+              inputCopy && inputCopy->source.type == model::ggml::kF32 && inputCopy->conversion == inputConversion,
+          "planner loads a checkpoint's F32 gated and input norms into the values of its BF16 ones in an image" +
+              mode + (error.empty() ? "" : ": " + error));
+  }
+}
+
+// A streamed expert keeps the same input signs, output signs and row
+// scales as its rows of the resident projection. Check every word against
+// the source ordinals, including the boundary between successive experts.
+void checkOqhMetadata(model::OqhSection part, bool down) {
+  const auto &d = part.descriptor;
+  constexpr uint32_t guard = 0xdeadbeef;
+  part.signs = sizeof(uint32_t);
+  part.scales = part.signs + d.plane1Bytes;
+  std::vector<uint32_t> storage((part.scales + d.metaTotalBytes) / 4 + 1, guard);
+  model::writeOqhMetadata(reinterpret_cast<uint8_t *>(storage.data()), part);
+  splash::test::require(storage.front() == guard && storage.back() == guard, "oQh metadata overran its bounds");
+  const auto *signs = storage.data() + 1, *scales = storage.data() + part.scales / 4;
+  for (uint32_t expert = 0; expert < d.p1; ++expert) {
+    const uint32_t first = expert * part.source->rows + part.first;
+    for (uint32_t word = 0; word < d.inputSize / 32; ++word)
+      splash::test::require(*signs++ == (down ? expert * d.inputSize / 32 : 0) + word, "oQh expert input sign");
+    for (uint32_t word = 0; word < part.rows / 32; ++word)
+      splash::test::require(*signs++ == first / 32 + word, "oQh expert output sign");
+    for (uint32_t row = 0; row < part.rows; ++row)
+      splash::test::require(std::bit_cast<float>(*scales++) == float(first + row + 1), "oQh expert row scale");
+  }
+}
+
+void checkOqhStreaming(const std::filesystem::path &directory) {
+  using model::ExpertStore;
+  const auto [g, root, manifest] = splash::test::oqhTarget(directory);
+  const auto plan = model::safetensorsTargetPlan(g);
+  const auto shape = g.moeBlockShape();
+  uint64_t lastScale = 0;
+  for (auto contents : {model::SourceContents::Headers, model::SourceContents::Files}) {
+    const model::SafetensorsCheckpoint checkpoint(root, contents, &manifest);
+    const auto resident = plan.images(checkpoint, {}).images;
+    const auto streamed = plan.images(checkpoint, {.streamExperts = true}).images;
+    for (uint32_t layer = 0; layer < g.layers; ++layer) {
+      const auto &full = resident.at(layer), &image = streamed.at(layer);
+      splash::test::require(!full.experts && image.experts && image.bytes < full.bytes &&
+                                image.residentBytes == full.bytes &&
+                                model::gguf::imageFormats(full) == model::gguf::imageFormats(image),
+                            "streaming changed the expert image identity or retained its routed sections");
+    }
+    const auto &layer = streamed[1];
+    check(model::gguf::imageFormats(layer).find("oqh3/24") != std::string::npos &&
+              resident[1].trellis.size() == layer.trellis.size() + 3 &&
+              std::ranges::none_of(layer.trellis, [](const auto &p) { return p.source->experts > 1; }),
+          "only routed oQh projections move to the store");
+    model::StreamedBlocks mixed{.blocks = model::gguf::streamedExperts(std::span(streamed).first(g.layers))};
+    const auto &mlx = mixed.blocks.at(0), &oqh = mixed.blocks.at(1);
+    check(!mlx.trellis[0].source && !mlx.projections[0].sources.empty(), "a mixed layer keeps its MLX repack");
+    uint64_t arenaBytes = 0, metadataBytes = 0;
+    for (uint32_t z = 0; z < 3; ++z) {
+      const auto &part = oqh.trellis[z];
+      const bool down = z == 2;
+      const uint32_t n = down ? 512 : 256, k = down ? 256 : 512, code = down ? TrellisT4 : TrellisT3;
+      const auto &d = part.descriptor;
+      splash::test::require(part.source && part.source == checkpoint.oqh(part.name) &&
+                                part.source->code == code && part.source->experts == g.experts &&
+                                part.first == (z == 1 ? n : 0) && part.rows == n &&
+                                d.type == model::kOqhImageType && d.p0 == code && d.p1 == g.experts &&
+                                d.outputSize == n * g.experts && d.inputSize == k &&
+                                d.plane0Bytes == g.experts * n * k / 256 * code * 4 &&
+                                d.plane1Bytes == g.experts * (n + k) / 8 && d.metaTotalBytes == g.experts * n * 4,
+                            "incorrect streamed oQh source slice or plane extents");
+      for (uint64_t bytes : {d.plane0Bytes, d.plane1Bytes, d.metaTotalBytes})
+        arenaBytes += model::alignWeightOffset(bytes);
+      metadataBytes += d.plane1Bytes + d.metaTotalBytes;
+      if (checkpoint.holdsValues()) checkOqhMetadata(part, down);
+    }
+    const auto &scales = *oqh.trellis[1].source->rowScales;
+    lastScale = scales.file->dataOffset() + scales.offset + scales.bytes - sizeof(float);
+    // The image has three extra aligned descriptors. A store holds one
+    // block of slots per distinct layout, even when two layers share one.
+    check(resident[1].bytes - layer.bytes == arenaBytes + 3 * model::kWeightFileAlignment,
+          "resident credit includes the three oQh descriptors");
+    const auto arena = [&](const model::StreamedBlocks &blocks) {
+      return ExpertStore::minimumBytes(blocks, shape) - ExpertStore::fixedBytes(blocks, shape);
+    };
+    check(arena({.blocks = {oqh}}) == arenaBytes && arena({.blocks = {oqh, oqh}}) == arenaBytes &&
+              arena(mixed) == arena({.blocks = {mlx}}) + arenaBytes,
+          "the oQh minimum holds nine aligned planes per distinct layout");
+
+    const auto fixed = [&](const model::StreamedBlocks &blocks) { return ExpertStore::fixedBytes(blocks, shape); };
+    check(fixed({.blocks = {oqh, oqh}}) - fixed({.blocks = {oqh}}) ==
+              metadataBytes + 2 * g.experts * sizeof(uint32_t),
+          "each additional oQh block pays for its signs, scales and two slot tables");
+
+    const auto reject = [&](auto corrupt, const char *why = "streamed oQh experts") {
+      model::StreamedBlocks bad{.blocks = {oqh}};
+      corrupt(bad.blocks.front().trellis);
+      splash::test::rejects([&] { static_cast<void>(ExpertStore::minimumBytes(bad, shape)); }, why,
+                            "invalid streamed expert accepted by sizing");
+    };
+    reject([](auto &parts) { parts = {}; }, "streamed experts do not match the MoE shape");
+    for (size_t i = 0; i < 3; ++i) reject([&](auto &parts) { parts[i].source = nullptr; });
+    reject([](auto &parts) { ++parts[1].first; });
+    reject([](auto &parts) { --parts[2].descriptor.plane1Bytes; });
+  }
+
+  // A bad scale at the very end of the last up slice must fail even
+  // when no request has routed to that expert yet.
+  {
+    std::fstream file(root / "model.safetensors", std::ios::in | std::ios::out | std::ios::binary);
+    const float zero = 0;
+    file.seekp(lastScale).write(reinterpret_cast<const char *>(&zero), sizeof(zero));
+    splash::test::require(bool(file), "could not corrupt the last expert scale");
+  }
+  const model::SafetensorsCheckpoint bad(root, model::SourceContents::Files, &manifest);
+  const auto images = plan.images(bad, {.streamExperts = true}).images;
+  splash::test::rejects([&] { checkOqhMetadata(images.at(1).experts.value().trellis[1], false); },
+                        "invalid oQh row scale", "streamed zero expert scale accepted");
 }
 
 } // namespace
@@ -2442,6 +4328,8 @@ int main() {
     guarded("planner on a split GGUF", [&] { checkSplit(directory.path()); });
     guarded("planner on a split GGUF's unread tensors", [&] { checkSplitUnread(directory.path()); });
     guarded("planner on Flint", [&] { checkFlint(directory.path()); });
+    guarded("planner on Muse Glimmer", [&] { checkMuseGlimmer(directory.path()); });
+    guarded("planner on Muse Glimmer's checkpoints", [&] { checkMuseGlimmerCheckpoints(directory.path()); });
     guarded("planner on NVFP4 activation scales", [&] { checkNvfp4InputScale(directory.path()); });
     guarded("planner on gathered values", [&] { checkGatheredValues(directory.path()); });
     guarded("planner on Inkling-2-Mini", [&] { checkInkling2(directory.path()); });
@@ -2449,8 +4337,28 @@ int main() {
             [&] { checkSafetensorsFloat16Widths(directory.path()); });
     guarded("planner on a safetensors checkpoint's affine groups of 128",
             [&] { checkSafetensorsAffineGroups128(directory.path()); });
+    guarded("overflowing coefficients", [&] { checkScaleOverflow(directory.path()); });
+    guarded("planner on integer checkpoints and MX floats", [&] { checkSafetensorsIntegers(directory.path()); });
     guarded("planner on 16-bit weights under --weights", [&] { checkFloat16Weights(directory.path()); });
-    guarded("planner on Qwen4's transformers layout", [&] { checkQwen4Transformers(directory.path()); });
+    guarded("planner on Qwen4's transformers layout", [&] {
+      for (const uint32_t width : {qwen4TransformersGeometry().pleHeadDimension, 160u})
+        checkQwen4Transformers(directory.path(), width);
+    });
+    guarded("planner on Qwen4's transformers layout in F16", [&] {
+      checkQwen4Transformers(directory.path(), qwen4TransformersGeometry().pleHeadDimension, true);
+    });
+    guarded("Qwen4 GDN and PLE with different tap axes", [&] {
+      checkQwen4Transformers(directory.path(), qwen4TransformersGeometry().pleHeadDimension, false, true);
+    });
+    guarded("PLE table formats", [&] { checkPleTableFormats(directory.path() / "table-formats"); });
+    guarded("planner on a safetensors checkpoint's headers", [&] { checkSafetensorsHeaders(directory.path()); });
+    guarded("planner on a fine-grained FP8 checkpoint", [&] { checkFineGrainedFp8(directory.path()); });
+    guarded("streamed oQh expert layout", [&] { checkOqhStreaming(directory.path()); });
+    guarded("planner on a checkpoint of F16 norms", [&] { checkSixteenBitNorms(directory.path()); });
+    guarded("planner on a checkpoint's expert layouts", [&] { checkSafetensorsExpertLayouts(directory.path()); });
+    guarded("planner on a checkpoint's F16 scales", [&] { checkSafetensorsFloat16Scales(directory.path()); });
+    guarded("planner on a checkpoint's 16-bit tables", [&] { checkSafetensorsFloat16Tables(directory.path()); });
+    guarded("planner on a checkpoint's F32 norms", [&] { checkSafetensorsFloat32Norms(directory.path()); });
     std::printf("%s (%d failures)\n", failures ? "GGUF planner tests FAILED" : "GGUF planner tests passed", failures);
     return failures ? 1 : 0;
   }

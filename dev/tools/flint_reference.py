@@ -64,6 +64,17 @@ from pathlib import Path
 import gguf
 import numpy as np
 
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT))
+
+from dev.tools.reference_common import (  # noqa: E402
+    layer_list,
+    read_tokens,
+    record_prefixes,
+    rms_norm,
+    sigmoid,
+)
+
 ARCHITECTURE = "flint"
 # expert_gating_func's sigmoid, llama.cpp's LLAMA_EXPERT_GATING_FUNC_TYPE_SIGMOID.
 SIGMOID_GATING = 2
@@ -140,7 +151,7 @@ class FlintModel:
             raise ValueError("Flint routes by sigmoid scores")
         if not key("expert_weights_norm") or key("expert_weights_scale", 1.0) != 1.0:
             raise ValueError("Flint's routing weights are normalized, unscaled")
-        if any(name.endswith(".ffn_exp_probs_b.bias") for name in self.tensors):
+        if any(name.endswith(".exp_probs_b.bias") for name in self.tensors):
             raise ValueError("Flint's router has no expert bias")
         sliding = tuple(key("attention.sliding_window_pattern"))
         rotary = tuple(key("attention.rope_pattern"))
@@ -178,15 +189,6 @@ class FlintModel:
 
     def weight(self, layer: int, name: str, rows=None) -> np.ndarray:
         return self.tensor(f"blk.{layer}.{name}.weight", rows)
-
-
-def rms_norm(x: np.ndarray, weight: np.ndarray, eps: float) -> np.ndarray:
-    return x * (1.0 / np.sqrt(np.mean(x * x, axis=-1, keepdims=True) + eps)) * weight
-
-
-def sigmoid(x: np.ndarray) -> np.ndarray:
-    with np.errstate(over="ignore"):
-        return 1.0 / (1.0 + np.exp(-x))
 
 
 def swiglu(x: np.ndarray, gate: np.ndarray, up: np.ndarray, down: np.ndarray):
@@ -334,21 +336,6 @@ def forward(
     return Forward(head(model, hidden), norms, residuals, experts, expert_weights)
 
 
-def record_prefixes(count: int, records: int) -> list[int]:
-    """Up to records prefix lengths spread evenly over 1 to count - 1, the
-    longest included: the proper prefixes a logits dump scores."""
-    if count < 2 or records < 1:
-        return []
-    spread = np.linspace(1, count - 1, min(records, count - 1))
-    return sorted({int(length) for length in spread.round()})
-
-
-def read_tokens(path: Path) -> np.ndarray:
-    if path.suffix == ".npy":
-        return np.load(path).astype(np.int64).reshape(-1)
-    return np.array(path.read_text().split(), dtype=np.int64)
-
-
 def write_reference(
     path: Path,
     tokens: np.ndarray,
@@ -395,10 +382,6 @@ def write_reference(
         f"{description['seconds']} s; the next token is "
         f"{int(result.logits[-1].argmax())}"
     )
-
-
-def layer_list(text: str) -> list[int]:
-    return [int(layer) for layer in text.split(",") if layer]
 
 
 if __name__ == "__main__":

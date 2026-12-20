@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import threading
 import time
+from contextlib import contextmanager
 
 from . import protocol as wire
 
@@ -36,13 +37,48 @@ class RequestValidationError(APIError):
         self.details = list(details)
 
 
-class FrameSizeError(APIError):
-    """Images whose pixels, with the rest of the request, exceed the frame
-    that carries a request to the engine (wire.MAX_FRAME_PAYLOAD_BYTES).
-    Messages names its oldest image block in the refusal."""
+class ImageCountError(APIError):
+    """Too many images in a request, including rendered PDF pages."""
 
     def __init__(self):
-        super().__init__(400, "images exceed the request size limit")
+        super().__init__(400, f"requests support at most {wire.MAX_IMAGE_SPANS} images")
+
+
+@contextmanager
+def oldest_image_named(paths):
+    """Only on a count refusal, locate the oldest image the client can remove."""
+    try:
+        yield
+    except ImageCountError as error:
+        if path := next(paths, None):
+            raise APIError(400, f"{path}: {error.message}") from error
+        raise
+
+
+@contextmanager
+def held_on_disk(what, code):
+    """A failure of a temporary file that holds a request's `what`, as a
+    full disk's, as the refusal of work the server cannot take now: a 503 of
+    the work's unavailable `code`, as when its worker cannot start, which
+    the client may retry (Retry-After), naming `what` and the reason."""
+    try:
+        yield
+    except OSError as error:
+        raise APIError(
+            503, f"{what} could not be held on disk: {error.strerror or error}", code
+        ) from None
+
+
+def write_all(file, data):
+    """Write all of `data` to the unbuffered temporary `file`, within
+    held_on_disk: a write may take only some of it, as one to a filling disk
+    does, and the next says why it takes no more. Unbuffered, a failure
+    surfaces at the write that met it, and closing the file has nothing left
+    to write: a buffered file whose flush failed fails again as it closes,
+    past held_on_disk, which the server answers with a 500."""
+    view = memoryview(data)
+    while view:
+        view = view[file.write(view) :]
 
 
 def remaining_request_time(deadline):

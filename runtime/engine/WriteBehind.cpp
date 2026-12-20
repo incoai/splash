@@ -1,6 +1,7 @@
 #include "engine/WriteBehind.hpp"
 
 #include <algorithm>
+#include <utility>
 
 namespace splash::engine {
 
@@ -15,29 +16,29 @@ void WriteBehind::published(uint64_t block, uint32_t tokens, double now, bool he
     point.due = head || fallsDue(point) ? now : kNever;
   // While copies wait for demand, and of the points not due, the queue keeps
   // only those their conversations still resume from.
-  copying_ = copying();
   std::erase_if(waiting_, [&](const Point &point) {
-    if ((copying_ && point.due != kNever) || cache_.newestPoint(point.block))
+    const bool due = copying_ && point.due != kNever;
+    if (due ? cache_.keepDuePoint(point.block) : cache_.newestPoint(point.block))
       return false;
     queued_.erase(point.block);
     ++counters_.unneeded;
     return true;
   });
   queued_.insert(block);
-  waiting_.push_back(point);
+  waiting_.push_back(std::move(point));
 }
 
 bool WriteBehind::fallsDue(Point &point) const {
   // A gone point settles at once and one being copied goes on. Its base is
   // found by a walk of its chain only when the last one is no longer taken
-  // back, a point landed (settle) or a copy its chain holds went (step), and
+  // back, a point landed (settle) or a copy its chain holds went (run), and
   // checked in O(1) a step.
   if (!cache_.chainLength(point.block) || cache_.stillTakenBack(point.block))
     return true;
   if (!point.base || !cache_.stillTakenBack(point.base)) {
     if (point.chain.empty())
       point.chain = cache_.chainBlocks(point.block);
-    point.base = cache_.deepestTakenBack(point.block);
+    point.base = cache_.deepestTakenBack(point.chain);
   }
   const uint32_t pages = cache_.chainLength(point.block) - (point.base ? cache_.chainLength(point.base) : 0);
   return pages * KvCache::pageTokens >= kMinimumTokens;
@@ -57,40 +58,14 @@ bool WriteBehind::settle(uint64_t block, PersistStatus status) {
   return true;
 }
 
-bool WriteBehind::copying() const noexcept { return cache_.persistent() || demandBytes_ != 0; }
-
-bool WriteBehind::demanded(uint64_t demandBytes) const {
-  // What the cache gives a claim that cannot wait now, which waits for no
-  // write to land, and what the copies ahead in flight let go once they
-  // land. An upper bound, as peek counts (VictimSource), the count the
-  // ledger judges a claim by (MemoryLedger::bound): copies ahead are
-  // demanded where that count does not cover the claims ahead. A lower
-  // bound would copy ahead where the ledger takes what frees at once and
-  // reaches no uncopied cache.
-  uint64_t covered = cache_.copyingAheadBytes();
-  if (covered >= demandBytes)
-    return false;
-  const VictimQuery query{.need = {.bytes = demandBytes}};
-  for (std::optional<Victim> unit = cache_.peek(query, nullptr); unit; unit = cache_.peek(query, &*unit)) {
-    if (!unit->later)
-      covered += unit->bytes;
-    if (covered >= demandBytes)
-      return false;
-  }
-  return true;
-}
-
 bool WriteBehind::inUse(uint64_t block) const noexcept {
   return !cache_.persistent() && cache_.stateInUse(block);
 }
 
 bool WriteBehind::run(double now, uint64_t demandBytes, bool claimWaiting) {
-  demandBytes_ = demandBytes;
-  copying_ = copying();
-  return step(now, claimWaiting, [&] { return cache_.persistent() || demanded(demandBytes); });
-}
-
-bool WriteBehind::step(double now, bool claimWaiting, const std::function<bool()> &copies) {
+  if (const std::optional<uint64_t> idle = uses_.follow(now, cache_.recency()))
+    cache_.idleSince(*idle);
+  copying_ = cache_.persistent() || demandBytes != 0;
   stopped_ = Stop::None;
   if (!copying_)
     return false;
@@ -115,7 +90,7 @@ bool WriteBehind::step(double now, bool claimWaiting, const std::function<bool()
       ++point;
       continue;
     }
-    if (!copies()) {
+    if (!cache_.persistent() && !cache_.needsWriteAhead(demandBytes)) {
       stopped_ = Stop::Covered;
       break;
     }

@@ -215,6 +215,21 @@ private:
 // left only its emitted anchor. Its other members are the tests' knobs and
 // records.
 class Executor final : public model::Model {
+  // As the runtime's activation: the engine activates no request without the
+  // pixels of an image past the prefix it restores (Engine::awaitsPixels),
+  // which it holds in span order, its grid's each.
+  void requirePixels(const ModelRequest &request) {
+    uint64_t held = 0;
+    for (const ImageSpan &span : request.images) {
+      if (span.pixelsOmitted && span.end() > request.restoredTokens)
+        throw std::logic_error("an image without its pixels lies past the restored prefix");
+      held += span.carriedPixelBytes(splash::ops::kImagePatchPixels);
+    }
+    if (held != request.imagePixels.size())
+      throw std::logic_error("a request's pixels are not its images'");
+    lastImagePixels.assign(request.imagePixels.begin(), request.imagePixels.end());
+  }
+
 public:
   explicit Executor(
       uint32_t maximumLanes = model::ExecutionLimits::defaultLanes)
@@ -226,6 +241,7 @@ public:
   }
 
   StateAdmission begin(const ModelRequest &request) override {
+    requirePixels(request);
     ++beginAttempts;
     lastBeginId = request.id;
     lastRestoredTokens = request.restoredTokens;
@@ -262,6 +278,8 @@ public:
     return {{}, StateFailure::ConcurrencyLimit};
   }
   void suspend(uint64_t id) override {
+    if (id == borrower)
+      borrower = 0;
     Request &entry = requests.at(id);
     if (!entry.resident)
       throw std::logic_error("request is already suspended");
@@ -279,11 +297,14 @@ public:
       *kvGrowthBlocked = false;
   }
   StateAdmission resume(const ModelRequest &request) override {
+    requirePixels(request);
     ++resumeAttempts;
     lastRestoredTokens = request.restoredTokens;
     outputLimits[request.id] = request.maxNewTokens;
     if (resumeDenied)
       return {{}, StateFailure::MemoryPressure, metal::AllocationFailure::HostPressure};
+    if (resumeGrowthBlocked && resumeGrowthBlocked())
+      return {{}, StateFailure::MemoryPressure, metal::AllocationFailure::EngineBudget};
     const uint64_t id = request.id;
     Request &entry = requests.at(id);
     for (uint32_t lane = 0; lane < maximumLanes; ++lane) {
@@ -373,6 +394,7 @@ public:
         captures.push_back({item.requestId, capture.tokens, end});
         captured.push_back(seal(static_cast<Reservation &>(*capture.reservation)));
       }
+      borrower = 0;
       // The step that completes the prompt selects its first token; a replay
       // never does again. A constrained prompt's end waits for the first
       // mask instead, and a score request's returns its option logits.
@@ -461,7 +483,13 @@ public:
           if (capture.tokens > stored)
             continue;
           captures.push_back({item.requestId, capture.tokens, stored});
-          step.capturedStates.push_back(seal(static_cast<Reservation &>(*capture.reservation)));
+          if (dynamic_cast<Borrowed *>(capture.reservation.get())) {
+            staged = capture.tokens;
+          } else {
+            if (item.requestId == borrower)
+              borrower = 0;
+            step.capturedStates.push_back(seal(static_cast<Reservation &>(*capture.reservation)));
+          }
         }
         if (speculative != speculativeCounts.end()) {
           step.draftedTokens = speculative->second.first;
@@ -572,17 +600,44 @@ public:
   }
   // A command holds groupRows rows in up to `passes` passes over as many
   // layers, the rows of one lane at most past a chunk, and streams the
-  // history of one lane at most; it runs `lanes` lanes.
+  // history of one lane at most; it runs `lanes` lanes, and a Neural Engine
+  // split, if any, from splitRows rows.
   model::CommandLimits commandLimits() const noexcept override {
     return {.commandRows = groupRows,
             .layers = passes,
             .maximumPasses = passes,
+            .minimumUnitRows = splitRows ? splitRows : 1u,
             .lanesPastChunk = 1,
             .lanes = lanes,
             .indexPageLanes = 1,
             .streamsWeights = streamedExperts};
   }
   bool capturesInDecode() const noexcept override { return decodeStateCaptures; }
+  bool lendPrefill = false;
+  struct Borrowed final : StateReservation {};
+  uint64_t borrower = 0;
+  uint32_t staged = 0;
+  std::shared_ptr<StateReservation> borrowReply(uint64_t id) override {
+    if (!lendPrefill || laneFootprintBytes < State().bytes())
+      return {};
+    if (borrower != id)
+      staged = 0;
+    borrower = id;
+    return std::make_shared<Borrowed>();
+  }
+  uint32_t stagedReply(uint64_t id) const noexcept override { return id == borrower ? staged : 0; }
+  std::shared_ptr<const CompositeState> finishReply(uint64_t id, const std::function<void(uint64_t)> &fund) override {
+    auto &entry = requests.at(id);
+    releaseLane(id);
+    entry.resident = false;
+    borrower = 0;
+    const uint64_t cost = State().bytes();
+    if (pooledLaneBytes < cost)
+      return {};
+    pooledLaneBytes -= cost;
+    fund(giveBackStates(cost));
+    return restoredCopy();
+  }
   // With timing, the profile's work (TimedWork); otherwise the default.
   model::CommandWork prefillWork(std::span<const model::PrefillLane> lanes, uint32_t first,
                                  uint32_t passesLeft) const override {
@@ -681,7 +736,10 @@ public:
   // What a start with images builds for them (Model::imageStartBytes).
   uint64_t imageBytes = 0;
   uint64_t imageStartBytes(const ModelRequest &request) const override {
-    return request.images.empty() ? 0 : imageBytes;
+    for (const auto &span : request.images)
+      if (span.end() > request.restoredTokens)
+        return imageBytes;
+    return 0;
   }
   // The production model's pool releases the buffers beyond a lane's with
   // keepLane, else all of them (QwenStateStorage::idleBytes); the fake's are
@@ -757,6 +815,8 @@ public:
     return std::nullopt;
   }
   void end(uint64_t id) override {
+    if (id == borrower)
+      borrower = 0;
     ++ends;
     if (const auto found = requests.find(id); found != requests.end() && found->second.resident) {
       releaseLane(id);
@@ -895,8 +955,10 @@ public:
   uint32_t beginAttempts = 0;
   // The request of the latest begin(), for hooks that refuse only some.
   uint64_t lastBeginId = 0;
-  // The restored prefix the latest begin() or resume() activated with.
+  // The restored prefix the latest begin() or resume() activated with, and
+  // the image pixels it held.
   uint32_t lastRestoredTokens = 0;
+  std::vector<uint8_t> lastImagePixels;
   // Begins the budget refuses, and resumes the host refuses.
   uint32_t deniedBegins = 0;
   uint32_t suspensions = 0;
@@ -916,6 +978,9 @@ public:
   std::function<bool()> reservationRoom;
   metal::AllocationFailure reservationFailure = metal::AllocationFailure::EngineBudget;
   std::function<bool()> beginGrowthBlocked;
+  // While this says so, a resume is refused memory for the engine's budget,
+  // not by the host.
+  std::function<bool()> resumeGrowthBlocked;
   std::vector<std::vector<uint32_t>> resumedPrompts;
   std::vector<uint32_t> prefillWidths;
   bool restoredDraft = false;
@@ -987,6 +1052,9 @@ public:
   uint32_t passes = 1;
   // Whether its experts stream (CommandLimits::streamsWeights).
   bool streamedExperts = false;
+  // The least rows of a command its Neural Engine FFN split takes, none
+  // without one (CommandLimits::minimumUnitRows).
+  uint32_t splitRows = 0;
   // The tokens a decode step emits.
   uint32_t decodeTokens = 1;
   // The masks the model took.
@@ -1227,13 +1295,13 @@ inline const TimingProfile &heavyHistoryTarget() {
   return profile;
 }
 
-// A dense target whose prefill takes 4 ms a row and nothing else, and whose
+// A dense target whose prefill takes 3 ms a row and nothing else, and whose
 // decode commands take 10 ms: beside a decoding lane a command is cut to the
-// floor of 512 rows, as G holds only 125 of them.
-inline const TimingProfile &fourMillisecondRows() {
+// floor of 512 rows, as G holds only 160 of them.
+inline const TimingProfile &threeMillisecondRows() {
   static const TimingProfile profile{
-      .name = "four-millisecond-rows",
-      .rowMilliseconds = 4.0,
+      .name = "three-millisecond-rows",
+      .rowMilliseconds = 3.0,
       .decodeMilliseconds = {10.0, 10.0, 10.0, 10.0},
   };
   return profile;

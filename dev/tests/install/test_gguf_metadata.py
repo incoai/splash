@@ -292,36 +292,13 @@ class GgufMetadataTests(unittest.TestCase):
                 qwen35.pre_tokenizer.pre_tokenize_str(text),
             )
 
-    def test_a_target_quantized_in_its_experts_alone_is_served(self):
-        # The routed experts hold most of a MoE's values: quantized alone, as
-        # in llmfan46's Qwen3.6-35B-A3B NVFP4-Experts-Only, they make a
-        # quantized target, here split with every quantized tensor in its
-        # second part.
-        table = tensor_table()
-        parts = [
-            gguf.Metadata(
-                write_target(
-                    self.root / f"model-0000{part + 1}-of-00002.gguf",
-                    values,
-                    [
-                        (name, extents, GGML[kind])
-                        for name, extents, _ in table
-                        if ("_exps." in name) == bool(part)
-                    ],
-                ),
-                tensors=True,
-            )
-            for part, (values, kind) in enumerate(((fixture(), "BF16"), ({}, "NVFP4")))
-        ]
-        gguf.require_quantized(map(gguf.tensor_values, parts))
-
     def test_a_split_gguf_s_later_parts_are_read_for_their_tensors_alone(self):
         # The engine reads a later part's metadata past but for split.no. The
-        # inspection reads it past too, and keeps nothing of a later part but
-        # how many values its tensors hold once its header is written whole
-        # for the engine: a split GGUF of nine parts takes no more memory to
-        # inspect than one of three, though each later part repeats the
-        # first's metadata and adds an array of 65,536 values.
+        # inspection reads it past too, and keeps nothing of a later part once
+        # its header is written whole for the engine: a split GGUF of nine
+        # parts takes no more memory to inspect than one of three, though each
+        # later part repeats the first's metadata and adds an array of 65,536
+        # values.
         table = tensor_table()
 
         def inspect(count):
@@ -342,7 +319,7 @@ class GgufMetadataTests(unittest.TestCase):
             scratch = directory / "scratch"
             scratch.mkdir()
             # The engine's model check runs in a process of its own.
-            with mock.patch.object(upstream, "check_model", return_value=MOE):
+            with mock.patch.object(upstream, "check_headers", return_value=MOE):
                 tracemalloc.start()
                 try:
                     upstream.gguf_target(repo, names, scratch)
@@ -417,13 +394,11 @@ class GgufMetadataTests(unittest.TestCase):
                 metadata = gguf.Metadata(header)
                 path.write_bytes(models.json_bytes(gguf.model_config(metadata)))
                 if refusal is None:
-                    family = upstream.check_model(
-                        "gguf", "none", path, gguf_headers=headers
-                    )
+                    family = upstream.check_model("gguf", "none", path, headers=headers)
                     self.assertEqual(family.name, "Qwen3.6-35B-A3B")
                     continue
                 with self.assertRaisesRegex(models.ModelError, refusal):
-                    upstream.check_model("gguf", "none", path, gguf_headers=headers)
+                    upstream.check_model("gguf", "none", path, headers=headers)
 
     def test_config_uses_metadata_and_subtracts_only_mtp_layers(self):
         values = fixture()
@@ -530,23 +505,38 @@ class GgufMetadataTests(unittest.TestCase):
         # Text only, the model is served: the caller says how to ask for it.
         with self.assertRaisesRegex(
             models.VisionError,
-            r"no BF16, F32 or F16 vision projector \(mmproj-q8.gguf \(clip: F32, Q8_0\); "
+            r"no qwen3vl_merger vision projector of BF16, F32 or F16 weights "
+            r"\(mmproj-q8.gguf \(clip: F32, Q8_0\); "
             r"mmproj-x.gguf \(qwen35moe: BF16, F32\)\)$",
         ):
             upstream.select_vision(
                 projectors(**{"mmproj-q8": quantized, "mmproj-x": text}), qwen
             )
-        # Inkling's tower takes a Q8_0 projector too, after an exact one.
+        # Inkling's tower takes a Q8_0 projector too, after an exact one, of
+        # its own type; another tower's of a type it takes is none it loads.
         both = projectors(**{"mmproj-Model-Q8_0": quantized, "mmproj-Model-BF16": bf16})
+        self.assertEqual(
+            upstream.select_vision(both, qwen)[0], "mmproj-Model-BF16.gguf"
+        )
+        with self.assertRaisesRegex(
+            models.VisionError,
+            r"\(mmproj-Model-BF16.gguf \(clip: BF16, F32, projector type "
+            r"qwen3vl_merger\); ",
+        ):
+            upstream.select_vision(both, inkling)
+        values = {**vision_fixture(), "clip.projector_type": "inkling2v"}
+        both = projectors(
+            **{
+                "mmproj-Model-Q8_0": (values, quantized[1]),
+                "mmproj-Model-BF16": (values, bf16[1]),
+            }
+        )
         self.assertEqual(
             upstream.select_vision(both, inkling)[0], "mmproj-Model-BF16.gguf"
         )
         self.assertEqual(
-            upstream.select_vision(both, qwen)[0], "mmproj-Model-BF16.gguf"
-        )
-        self.assertEqual(
             upstream.select_vision(
-                projectors(**{"mmproj-Model-Q8_0": quantized}), inkling
+                projectors(**{"mmproj-Model-Q8_0": (values, quantized[1])}), inkling
             )[0],
             "mmproj-Model-Q8_0.gguf",
         )
@@ -567,7 +557,8 @@ class GgufMetadataTests(unittest.TestCase):
         )
         with self.assertRaisesRegex(
             models.VisionError,
-            r"no BF16, F32 or F16 vision projector \(mmproj-a.gguf \(.+\)\)$",
+            r"no qwen3vl_merger vision projector of BF16, F32 or F16 weights "
+            r"\(mmproj-a.gguf \(.+\)\)$",
         ):
             upstream.select_vision(projectors(**{"mmproj-a": unreadable}), qwen)
         # Prism ML prefixes the model's name.
@@ -774,9 +765,9 @@ class GgufMetadataTests(unittest.TestCase):
         # An assembly made before 1.7.4 records nothing of --weights.
         build = assembly.build
 
-        def older(models_root, record, files):
+        def older(models_root, record, files, **options):
             del record["quantizable_weights"]
-            return build(models_root, record, files)
+            return build(models_root, record, files, **options)
 
         with mock.patch.object(assembly, "build", older):
             self.prepare(chosen)
@@ -815,20 +806,15 @@ class GgufMetadataTests(unittest.TestCase):
 
     def test_a_header_splash_refuses_is_refused_before_any_download(self):
         # A GGUF whose header states what the planner refuses at every start,
-        # or a model unquantized, with its projector: the header is checked
-        # before the projector is chosen, and neither a weight file nor the
-        # draft is downloaded.
+        # with its projector: the header is checked before the projector is
+        # chosen, and neither a weight file nor the draft is downloaded. An
+        # F32 projection is a type the planes do not load.
         fake = FakeHub(self, self.root / "hub")
         fake.publish(MOE.draft_repo, DRAFT_COMMIT, lambda p: draft_dir(p, MOE))
 
         def retyped(kind):
             return [(name, e, kind(name, k)) for name, e, k in tensor_table()]
 
-        unquantized = (
-            "^this GGUF stores its weights unquantized [(]BF16, F16 or F32[)]: "
-            "Splash loads quantized GGUFs, not whole-BF16 or F16 models; choose "
-            "a quantized variant of the repository$"
-        )
         for index, (changes, tensors, refusal) in enumerate(
             (
                 (
@@ -848,16 +834,13 @@ class GgufMetadataTests(unittest.TestCase):
                     "GGUF tensors this build cannot load: "
                     "ffn_gate_exps.weight [(]Q8_1[)] in 40 layers$",
                 ),
-                ({}, retyped(lambda n, k: GGML["F32"]), unquantized),
-                # BF16 with its token table quantized is still a BF16 model.
                 (
                     {},
-                    retyped(
-                        lambda n, k: GGML[
-                            "Q8_0" if n == "token_embd.weight" else "BF16"
-                        ]
-                    ),
-                    unquantized,
+                    retyped(lambda n, k: GGML["F32"]),
+                    "GGUF tensors this build cannot load: "
+                    "attn_qkv.weight [(]F32[)] in 30 layers, .*; projections, "
+                    "experts and heads load quantized or as BF16 or F16, not F32: "
+                    "take the repository's BF16 variant$",
                 ),
             )
         ):
@@ -881,6 +864,53 @@ class GgufMetadataTests(unittest.TestCase):
                     )
                 self.assertEqual(fake.range_reads, [f"{repo}/model-Q4_K_M.gguf"])
                 self.assertEqual(fake.downloads, [])
+
+    def test_a_whole_bf16_or_f16_gguf_installs_as_a_quantized_one_does(self):
+        # unsloth's BF16 variants: every tensor a quantized file quantizes in
+        # BF16 or F16, its F32 ones F32, split as theirs are. The engine plans
+        # them from their headers before any download, and its check of the
+        # files says --weights auto loads them in another format (Q8_0).
+        fake = FakeHub(self, self.root / "hub")
+        fake.publish(MOE.draft_repo, DRAFT_COMMIT, lambda p: draft_dir(p, MOE))
+        for kind in ("BF16", "F16"):
+            table = [
+                (name, extents, k if k == GGML["F32"] else GGML[kind])
+                for name, extents, k in tensor_table()
+            ]
+            names = [f"{kind}/model-{kind}-0000{n}-of-00002.gguf" for n in (1, 2)]
+            split = {"split.count": 2, "split.tensors.count": len(table)}
+
+            def build(root, table=table, names=names, split=split):
+                for number, name in enumerate(names):
+                    (root / name).parent.mkdir(parents=True, exist_ok=True)
+                    write_target(
+                        root / name,
+                        fixture(native=True) | split | {"split.no": number},
+                        table[number::2],
+                    )
+
+            repo = f"someone/{kind}-GGUF"
+            fake.publish(repo, "a" * 40, build)
+            with self.subTest(kind=kind):
+                chosen = selection(self.root, f"{repo}:{kind}", language_only=True)
+                # On a Mac of 64 GB, whose GPU holds them only as Q8_0.
+                checked = upstream._model_check
+
+                def on_64_gb(*arguments):
+                    return checked(*arguments) | {"memory_budget_bytes": 49 * 2**30}
+
+                with mock.patch.object(upstream, "_model_check", on_64_gb):
+                    output = self.prepare(chosen)
+                self.assertIn(f"Selected 2 split files {names[0]} ...", output)
+                self.assertRegex(
+                    output,
+                    r"Its weights take [\d.]+ GiB as stored [(]--weights original, the "
+                    r"default[)] and [\d.]+ GiB under --weights auto, .* this Mac's "
+                    r"GPU holds at most 49.0 GiB of a start: start it with --weights auto",
+                )
+                record = assembly.verify(chosen.link, full=True)
+                self.assertEqual(record["family"], MOE.name)
+                self.assertIs(record["quantizable_weights"], True)
 
     def test_an_unsupported_projector_normalization_is_rejected_before_download(self):
         fake = self.gguf_repository(vision=False)
@@ -1065,15 +1095,16 @@ class GgufMetadataTests(unittest.TestCase):
         chosen = self.install_while_its_family_served_text_only(fake)
         output, warnings = self.prepare_warned(chosen)
         self.assertIn(
-            "vision disabled (the GGUF repository has no BF16, F32 or F16 vision "
-            "projector",
+            "vision disabled (the GGUF repository has no qwen3vl_merger vision "
+            "projector of BF16, F32 or F16 weights",
             output,
         )
         self.assertEqual(warnings, "")
         record = assembly.verify(chosen.link)
         self.assertEqual(record["vision_format"], "none")
         self.assertIn(
-            "no BF16, F32 or F16 vision projector", record["vision_unavailable"]
+            "no qwen3vl_merger vision projector of BF16, F32 or F16 weights",
+            record["vision_unavailable"],
         )
         # Its commit's listing had none: later starts ask nothing more.
         fake.requests.clear()

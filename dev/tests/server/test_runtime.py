@@ -1,5 +1,6 @@
 import dataclasses
 import errno
+import gc
 import math
 import os
 import select
@@ -26,6 +27,8 @@ from dev.tests.server_fixtures import (
     request,
     send_success,
     starts_read_late,
+    thread_start_refused,
+    wait_until,
 )
 from server import crash_trace, supervision
 from server import protocol as wire
@@ -139,6 +142,31 @@ def engine_factory(first, order=None):
     return factory
 
 
+class StallingPipe:
+    """The write end of an OS pipe, as an engine's stdin: the first write
+    that finds the pipe full sets `stalled` and holds its writer there,
+    within the write, until `release` is set (5 s at most), so that a test
+    sees the writer hold its write lock as long as it needs."""
+
+    def __init__(self, fd):
+        self._file = os.fdopen(fd, "wb", buffering=0)
+        self.stalled = threading.Event()
+        self.release = threading.Event()
+
+    def fileno(self):
+        return self._file.fileno()
+
+    def write(self, data):
+        written = self._file.write(data)
+        if written is None and not self.stalled.is_set():
+            self.stalled.set()
+            self.release.wait(5)
+        return written
+
+    def close(self):
+        self._file.close()
+
+
 class RuntimeTests(unittest.TestCase):
     def test_the_engine_is_told_to_stop_on_the_servers_signal_alone(self):
         # A stop sent to the process group reaches the engine too: told so,
@@ -148,6 +176,107 @@ class RuntimeTests(unittest.TestCase):
         environment = popen.call_args.kwargs["env"]
         self.assertEqual(environment["SPLASH_ENGINE_STOPPED_BY_PARENT"], "1")
         self.assertEqual(environment.get("PATH"), os.environ.get("PATH"))
+
+    def test_failed_startup_thread_does_not_block_the_next_launch(self):
+        # The startup thread fails before it spawns an engine; the reader
+        # fails with its engine spawned, which exits before the next launch.
+        for name, spawned in (
+            ("splash-native-startup", 0),
+            ("splash-native-reader-1", 1),
+        ):
+            with self.subTest(name=name):
+                factory = FakeFactory()
+                runtime = engine_runtime.MultiplexedRuntime(
+                    process_factory=factory, startup_timeout=1
+                )
+                self.addCleanup(runtime.close)
+                with thread_start_refused(name):
+                    with self.assertRaisesRegex(
+                        engine_runtime.EngineUnhealthy, "cannot start thread"
+                    ):
+                        runtime.wait_ready(timeout=0.5)
+                self.assertTrue(runtime.wait_ready(timeout=0.5))
+                self.assertEqual(
+                    [p.poll() is None for p in factory.processes],
+                    [False] * spawned + [True],
+                )
+                runtime.close()
+
+    @thresholds(stop_grace=0.01)
+    def test_a_failed_console_relay_still_owns_the_engine_until_exit(self):
+        old = StuckEngine()
+        factory = engine_factory(old)
+        runtime = engine_runtime.MultiplexedRuntime(("splash",), startup_timeout=0.2)
+        self.addCleanup(runtime.close)
+        self.addCleanup(old.release)
+        with mock.patch.object(runtime, "_spawn", lambda command: factory()):
+            with thread_start_refused("splash-engine-console"):
+                with self.assertRaisesRegex(
+                    engine_runtime.EngineUnhealthy, "cannot start thread"
+                ):
+                    runtime.wait_ready()
+            self.assertFalse(runtime.wait_for_failed_exit())
+            self.assertTrue(runtime.exit_overdue)
+            with self.assertRaisesRegex(
+                engine_runtime.EngineUnhealthy, "has not exited"
+            ):
+                runtime.wait_ready()
+            self.assertEqual(factory.made, [old])
+            old.release()
+            self.assertTrue(runtime.wait_ready())
+            self.assertFalse(runtime.exit_overdue)
+            self.assertEqual(len(factory.made), 2)
+
+    @thresholds(stop_grace=0.01)
+    def test_an_expired_spawn_cannot_overlap_its_replacement(self):
+        old = StuckEngine()
+        factory = engine_factory(old)
+        release = threading.Event()
+        started = threading.Event()
+
+        def launch():
+            process = factory()
+            if process is old:
+                started.set()
+                release.wait()
+            return process
+
+        runtime = engine_runtime.MultiplexedRuntime(
+            process_factory=launch, startup_timeout=0.3
+        )
+        self.addCleanup(runtime.close)
+        self.addCleanup(old.release)
+        self.addCleanup(release.set)
+
+        def launches_done():
+            # Every launch so far has published its engine or given up.
+            self.assertTrue(runtime._launch_lock.acquire(timeout=5))
+            runtime._launch_lock.release()
+
+        runtime.start()
+        self.assertTrue(started.wait(1))
+        with self.assertRaisesRegex(engine_runtime.EngineUnhealthy, "timed out"):
+            runtime.wait_ready()
+        # The engine still being spawned holds up the next start as one that
+        # has not exited would, and so does not count as a failed start.
+        with self.assertRaisesRegex(engine_runtime.EngineUnhealthy, "has not exited"):
+            runtime.wait_ready()
+        self.assertFalse(runtime.wait_for_failed_exit())
+        self.assertTrue(runtime.exit_overdue)
+        self.assertEqual(factory.made, [old])
+        release.set()
+        launches_done()
+        # The late engine is the one the next start waits for.
+        with self.assertRaisesRegex(
+            engine_runtime.EngineUnhealthy, rf"\(pid {old.pid}\) has not exited"
+        ):
+            runtime.wait_ready()
+        self.assertEqual(factory.made, [old])
+        old.release()
+        launches_done()
+        self.assertTrue(runtime.wait_ready())
+        self.assertFalse(runtime.exit_overdue)
+        self.assertEqual(len(factory.made), 2)
 
     def test_start_spawns_the_engine_and_returns_before_its_ready(self):
         """The server starts the engine and loads its tokenizer meanwhile:
@@ -177,12 +306,6 @@ class RuntimeTests(unittest.TestCase):
         runtime = engine_runtime.MultiplexedRuntime(process_factory=factory)
         self.addCleanup(runtime.close)
 
-        def wait_until(predicate):
-            deadline = time.monotonic() + 2
-            while not predicate():
-                self.assertLess(time.monotonic(), deadline)
-                time.sleep(0.005)
-
         runtime.start()
         wait_until(lambda: runtime.ready)
         self.assertTrue(runtime.wait_ready(timeout=5))
@@ -190,6 +313,29 @@ class RuntimeTests(unittest.TestCase):
         wait_until(lambda: not runtime.ready)
         self.assertTrue(runtime.wait_ready(timeout=5))
         self.assertEqual(len(factory.processes), 2)
+
+    def test_serving_held_fences_no_failure_until_its_caller_is_done(self):
+        """serving_held answers whether the engine serves with the state lock
+        held while its caller acts on the answer: an engine whose output ends
+        then is fenced only once the caller is done, and one that failed
+        answers that it does not serve."""
+        factory = FakeFactory()
+        runtime = engine_runtime.MultiplexedRuntime(process_factory=factory)
+        self.addCleanup(runtime.close)
+        self.assertTrue(runtime.wait_ready(timeout=5))
+        with runtime.serving_held() as serving:
+            self.assertTrue(serving)
+            # The reader finds the output's end and fails the engine, under
+            # the lock this caller holds.
+            factory.processes[0].close_stdout()
+            time.sleep(0.3)
+            self.assertTrue(runtime.ready)
+        deadline = time.monotonic() + 2
+        while runtime.ready:
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(0.005)
+        with runtime.serving_held() as serving:
+            self.assertFalse(serving)
 
     def test_direct_admission_and_out_of_order_demultiplexing(self):
         factory = FakeFactory()
@@ -269,9 +415,9 @@ class RuntimeTests(unittest.TestCase):
                 runtime.submit(request(500))
             serialize.assert_not_called()
 
-        expected = {item.frame.prompt_tokens: item for item in requests}
+        expected = {tuple(item.frame.prompt_tokens): item for item in requests}
         for frame, raw in process.stdin.records_of(wire.RequestFrame):
-            source = expected[frame.prompt_tokens]
+            source = expected[tuple(frame.prompt_tokens)]
             self.assertEqual(frame.priority, source.frame.priority)
             self.assertEqual(
                 raw[wire.FRAME_HEADER_BYTES + 8], int(source.frame.priority)
@@ -881,6 +1027,189 @@ class RuntimeTests(unittest.TestCase):
                 self.assertEqual(healthy.result(1.0).completion_tokens, 3)
                 self.assertTrue(runtime.ready)
 
+    def image_request(self, provider, **options):
+        """A request of two images, a token each, whose pixels `provider`
+        gives."""
+        spans = tuple(wire.ImageSpan(index, 1, 2, 2, index, 9) for index in (1, 2))
+        return request(
+            10,
+            prompt_tokens=(5, 6, 6, 7),
+            image_spans=spans,
+            pixel_provider=provider,
+            **options,
+        )
+
+    def test_a_queued_pixel_task_releases_its_cancelled_source(self):
+        factory = FakeFactory()
+        runtime = engine_runtime.MultiplexedRuntime(
+            process_factory=factory, eager_start=True
+        )
+        self.addCleanup(runtime.close)
+        process = factory.processes[0]
+        tasks = []
+        queued = threading.Event()
+
+        def enqueue(task):
+            tasks.append(task)
+            queued.set()
+
+        provider = mock.Mock()
+        mask = mock.Mock()
+        source = weakref.ref(provider)
+        constraint = weakref.ref(mask)
+        with mock.patch.object(runtime._pixel_executor, "submit", side_effect=enqueue):
+            call = runtime.submit(
+                self.image_request(
+                    provider,
+                    constraint=wire.ConstraintMode.TOKEN_MASK,
+                    mask_provider=mask,
+                )
+            )
+            del provider, mask
+            process.send(wire.PixelsRequestEvent(call.request_id, (0,)))
+            self.assertTrue(queued.wait(2))
+            self.assertTrue(call.cancel())
+            process.send(
+                wire.DoneEvent(
+                    call.request_id, wire.FinishReason.CANCELLED, 4, 0, 0, 0, 10, ()
+                )
+            )
+            call.result(2)
+            self.assertIsNone(source())
+            # A mask provider may itself capture the job and its input.
+            self.assertIsNone(constraint())
+            tasks.pop()()
+            self.assertFalse(process.stdin.messages(wire.ImagePixelsFrame))
+
+    def test_the_pixels_the_engine_asks_for_go_one_image_a_frame(self):
+        given = []
+
+        def provider(span):
+            given.append((span, threading.current_thread().name))
+            return bytes([span]) * (2 * 16 * 2 * 16 * 3)
+
+        factory = FakeFactory()
+        runtime = engine_runtime.MultiplexedRuntime(
+            process_factory=factory, eager_start=True
+        )
+        self.addCleanup(runtime.close)
+        process = factory.processes[0]
+        call = runtime.submit(self.image_request(provider))
+        (written,) = process.stdin.wait_for(wire.RequestFrame)
+        self.assertEqual(len(written.image_spans), 2)
+        process.send(wire.PixelsRequestEvent(call.request_id, (0, 1)))
+        frames = process.stdin.wait_for(wire.ImagePixelsFrame, count=2)
+        self.assertEqual(
+            [(frame.request_id, frame.span, frame.pixels[:1]) for frame in frames],
+            [(call.request_id, 0, b"\0"), (call.request_id, 1, b"\1")],
+        )
+        self.assertEqual([span for span, _ in given], [0, 1])
+        self.assertTrue(given[0][1].startswith("splash-image-pixels"))
+        # Reclaiming an image during scheduling can require it again.
+        process.send(wire.PixelsRequestEvent(call.request_id, (0,)))
+        frames = process.stdin.wait_for(wire.ImagePixelsFrame, count=3)
+        self.assertEqual(frames[2], frames[0])
+        self.assertEqual([span for span, _ in given], [0, 1, 0])
+        send_success(process, call)
+        self.assertEqual(call.result(1.0).completion_tokens, 3)
+
+    def test_a_pixel_error_releases_the_source_even_with_a_chained_cause(self):
+        # A decoder's error and the error reporting it both have frames
+        # holding the source. Keep the failure to report, without the source.
+        class Source:
+            def __call__(self, span):
+                try:
+                    raise OSError("decode failed")
+                except OSError as error:
+                    raise ValueError("image unavailable") from error
+
+        factory = FakeFactory()
+        runtime = engine_runtime.MultiplexedRuntime(
+            process_factory=factory, eager_start=True
+        )
+        self.addCleanup(runtime.close)
+        process = factory.processes[0]
+        provider = Source()
+        source = weakref.ref(provider)
+        call = runtime.submit(self.image_request(provider))
+        del provider
+        process.send(wire.PixelsRequestEvent(call.request_id, (0,)))
+        self.assertEqual(
+            process.stdin.wait_for(wire.CancelFrame)[0].request_id, call.request_id
+        )
+        process.send(
+            wire.DoneEvent(
+                call.request_id, wire.FinishReason.CANCELLED, 4, 0, 0, 0, 10, ()
+            )
+        )
+        with self.assertRaises(engine_runtime.PixelsUnavailable) as failed:
+            call.result(2)
+        self.assertIsInstance(failed.exception.cause, ValueError)
+        self.assertEqual(str(failed.exception), "image unavailable")
+        runtime.close()
+        self.assertIsNone(source())
+
+    def test_pixels_that_cannot_be_given_end_their_request_alone(self):
+        cause = ValueError("the image cannot be decoded again")
+
+        def provider(_span):
+            raise cause
+
+        factory = FakeFactory()
+        runtime = engine_runtime.MultiplexedRuntime(
+            process_factory=factory, eager_start=True
+        )
+        self.addCleanup(runtime.close)
+        process = factory.processes[0]
+        call = runtime.submit(self.image_request(provider))
+        healthy = runtime.submit(request(40))
+        process.send(wire.PixelsRequestEvent(call.request_id, (1,)))
+        cancel = process.stdin.wait_for(wire.CancelFrame)[0]
+        self.assertEqual(cancel.request_id, call.request_id)
+        process.send(
+            wire.DoneEvent(
+                call.request_id, wire.FinishReason.CANCELLED, 4, 0, 0, 0, 10, ()
+            )
+        )
+        with self.assertRaises(engine_runtime.PixelsUnavailable) as failed:
+            call.result(1.0)
+        self.assertIs(failed.exception.cause, cause)
+        self.assertEqual(process.stdin.messages(wire.ImagePixelsFrame), [])
+        send_success(process, healthy)
+        self.assertEqual(healthy.result(1.0).completion_tokens, 3)
+        self.assertTrue(runtime.ready)
+
+    def test_pixels_of_an_image_a_request_does_not_have_are_protocol_fatal(self):
+        for submitted, span in ((request(10), 0), (self.image_request(bytes), 2)):
+            with self.subTest(span=span):
+                factory = FakeFactory()
+                runtime = engine_runtime.MultiplexedRuntime(
+                    process_factory=factory, eager_start=True
+                )
+                self.addCleanup(runtime.close)
+                call = runtime.submit(submitted)
+                factory.processes[0].send(
+                    wire.PixelsRequestEvent(call.request_id, (span,))
+                )
+                with self.assertRaisesRegex(
+                    engine_runtime.ProtocolFatal,
+                    "pixels of an image the request does not have",
+                ):
+                    call.result(1.0)
+                self.assertFalse(runtime.ready)
+
+    def test_an_image_request_and_its_pixel_provider_go_together(self):
+        spans = (wire.ImageSpan(1, 1, 2, 2, 1, 9),)
+        for image_spans, pixel_provider in ((spans, None), ((), bytes)):
+            with self.subTest(image_spans=image_spans):
+                with self.assertRaisesRegex(ValueError, "exactly one pixel provider"):
+                    request(
+                        10,
+                        prompt_tokens=(5, 6, 7),
+                        image_spans=image_spans,
+                        pixel_provider=pixel_provider,
+                    )
+
     def test_token_mask_mode_and_provider_go_together(self):
         def provider(_event):
             return b""
@@ -1023,6 +1352,62 @@ class RuntimeTests(unittest.TestCase):
         time.sleep(0.02)
         self.assertEqual(process.stdin.messages(wire.MaskResponseFrame), [])
         self.assertTrue(runtime.ready)
+
+    def test_failed_first_worker_releases_its_request_and_can_retry(self):
+        runtime = engine_runtime.MultiplexedRuntime(
+            process_factory=FakeFactory(), pending_limit=1
+        )
+        self.addCleanup(runtime.close)
+        job = self.image_request(
+            lambda _: b"",
+            constraint=wire.ConstraintMode.TOKEN_MASK,
+            mask_provider=lambda _: (b"", ()),
+        )
+        for pool, submit, event in (
+            (
+                runtime._mask_executor,
+                runtime._submit_mask,
+                wire.MaskRequestEvent(1, 1, 1, (), ()),
+            ),
+            (
+                runtime._pixel_executor,
+                runtime._submit_pixels,
+                wire.PixelsRequestEvent(1, (0,)),
+            ),
+        ):
+            with self.subTest(event=event):
+                call = engine_runtime.RuntimeCall(runtime, 1, 1, job, None, None)
+                ref = weakref.ref(call)
+                with mock.patch.object(
+                    threading.Thread, "start", side_effect=RuntimeError
+                ):
+                    submit(call, event)
+                self.assertTrue(call.end_requested)
+                del call
+                gc.collect()
+                self.assertIsNone(ref())
+                self.assertEqual(pool.submit(lambda: 42).result(1), 42)
+
+    def test_failed_pool_growth_releases_rejected_work(self):
+        runtime = engine_runtime.MultiplexedRuntime(
+            process_factory=FakeFactory(), mask_workers=2
+        )
+        self.addCleanup(runtime.close)
+        pool = runtime._mask_executor
+        release = threading.Event()
+        self.addCleanup(release.set)
+        busy = pool.submit(release.wait)
+        rejected = mock.Mock()
+        ref = weakref.ref(rejected)
+        with mock.patch.object(threading.Thread, "start", side_effect=RuntimeError):
+            with self.assertRaises(RuntimeError):
+                pool.submit(rejected)
+        del rejected
+        gc.collect()
+        self.assertIsNone(ref())
+        release.set()
+        self.assertTrue(busy.result(1))
+        self.assertEqual(pool.submit(lambda: 42).result(1), 42)
 
     def test_cancel_churn_bounds_mask_queue_and_skips_cancelled_work(self):
         started, release = threading.Event(), threading.Event()
@@ -1194,6 +1579,220 @@ class RuntimeTests(unittest.TestCase):
         self.assertEqual(status.correlation_id, sent[0].correlation_id)
         self.assertEqual(status.json, READY_STATUS)
         self.assertEqual(process.stdin.messages(wire.StatusRequestFrame), [])
+
+    def gpu_share_runtime(self, factory):
+        launches = []
+
+        def command(_first):
+            launches.append(runtime.gpu_share)
+            return ("engine",)
+
+        runtime = engine_runtime.MultiplexedRuntime(
+            ("engine",),
+            relaunch_command=command,
+            process_factory=factory,
+            eager_start=True,
+        )
+        self.addCleanup(runtime.close)
+        return runtime, launches
+
+    def check_relaunched_share(self, runtime, factory, launches, expected):
+        factory.processes[0].close_stdout()
+        self.assertTrue(runtime._generation_failed.wait(2))
+        self.assertTrue(runtime.wait_ready(2))
+        self.assertEqual(launches, [expected])
+
+    def test_a_gpu_share_is_answered_by_the_correlated_status_and_kept(self):
+        # The share written to the engine is the one a relaunched engine
+        # starts with (gpu_share), answered or not: the engine takes its
+        # frames in order, so one it has not answered yet it takes later.
+        answering = threading.Event()
+        answering.set()
+
+        def handler(process, message):
+            if isinstance(message, wire.GpuShareFrame) and answering.is_set():
+                answer_status(process, message)
+
+        factory = FakeFactory(handler)
+        runtime, launches = self.gpu_share_runtime(factory)
+        process = factory.processes[0]
+        self.assertIsNone(runtime.gpu_share)
+
+        status = runtime.set_gpu_share(60, timeout=1.0)
+        sent = process.stdin.messages(wire.GpuShareFrame)
+        self.assertEqual([share.percent for share in sent], [60])
+        self.assertEqual(status.correlation_id, sent[0].correlation_id)
+        self.assertEqual(status.json, READY_STATUS)
+        self.assertEqual(runtime.gpu_share, 60)
+        answering.clear()
+        self.assertIsNone(runtime.set_gpu_share(50, timeout=0.02))
+        self.assertEqual(
+            [share.percent for share in process.stdin.messages(wire.GpuShareFrame)],
+            [60, 50],
+        )
+        self.assertEqual(runtime.gpu_share, 50)
+        self.check_relaunched_share(runtime, factory, launches, 50)
+
+    def test_racing_gpu_shares_keep_the_one_written_last(self):
+        # Two shares set at once are kept in the order their frames reach the
+        # engine, whichever caller resumes first after its write.
+        factory = FakeFactory(answer_status)
+        runtime, launches = self.gpu_share_runtime(factory)
+        process = factory.processes[0]
+        write = runtime._write_bytes
+        first_written, second_done = threading.Event(), threading.Event()
+
+        def written_then_descheduled(encoded, generation, **arguments):
+            write(encoded, generation, **arguments)
+            if threading.current_thread().name == "first":
+                first_written.set()
+                second_done.wait(2.0)
+
+        runtime._write_bytes = written_then_descheduled
+        first = threading.Thread(
+            target=runtime.set_gpu_share, args=(75, 1.0), name="first"
+        )
+        first.start()
+        self.assertTrue(first_written.wait(2.0))
+        runtime.set_gpu_share(50, timeout=1.0)
+        second_done.set()
+        first.join(2.0)
+        sent = process.stdin.messages(wire.GpuShareFrame)
+        self.assertEqual([share.percent for share in sent], [75, 50])
+        self.assertEqual(runtime.gpu_share, 50)
+        self.check_relaunched_share(runtime, factory, launches, 50)
+
+    def test_a_relaunch_observes_an_acknowledged_share_before_the_writer_returns(self):
+        received = threading.Event()
+        release = threading.Event()
+        written = threading.Event()
+        factory = FakeFactory(answer_status)
+        runtime, launches = self.gpu_share_runtime(factory)
+        record = runtime._crash_trace.record_bytes
+        dispatch = runtime._dispatch_status
+
+        def pause(generation, direction, data):
+            record(generation, direction, data)
+            if direction == "client_to_engine":
+                written.set()
+                self.assertTrue(release.wait(5))
+
+        def answered(event):
+            dispatch(event)
+            received.set()
+
+        runtime._crash_trace.record_bytes = pause
+        runtime._dispatch_status = answered
+        with ThreadPoolExecutor(1) as pool:
+            change = pool.submit(runtime.set_gpu_share, 75, 4)
+            try:
+                self.assertTrue(written.wait(2))
+                self.assertTrue(received.wait(2))
+                factory.processes[0].close_stdout()
+                self.assertTrue(runtime._generation_failed.wait(2))
+                # A caller can time out while the shared relaunch waits for the writer.
+                with self.assertRaises(TimeoutError):
+                    runtime.wait_ready(0.2)
+            finally:
+                release.set()
+            self.assertEqual(change.result(2).json, READY_STATUS)
+        self.assertTrue(runtime.wait_ready(2))
+        self.assertEqual(launches, [75])
+
+    def test_a_gpu_share_never_written_is_not_kept(self):
+        # A frame the runtime could not write sets nothing.
+        factory = FakeFactory(answer_status)
+        runtime, launches = self.gpu_share_runtime(factory)
+        runtime.set_gpu_share(60, timeout=1.0)
+        with mock.patch.object(
+            runtime, "_write_bytes", side_effect=TimeoutError("write timed out")
+        ):
+            with self.assertRaises(TimeoutError):
+                runtime.set_gpu_share(50, timeout=0.5)
+        self.assertEqual(runtime.gpu_share, 60)
+        self.check_relaunched_share(runtime, factory, launches, 60)
+
+    @fast_liveness_probe
+    def test_liveness_start_failure_leaves_the_next_submission_monitored(self):
+        factory = FakeFactory()
+        runtime = engine_runtime.MultiplexedRuntime(
+            process_factory=factory, pending_limit=1, eager_start=True
+        )
+        self.addCleanup(runtime.close)
+        with mock.patch.object(threading.Thread, "start", side_effect=RuntimeError):
+            with self.assertRaisesRegex(engine_runtime.EngineUnhealthy, "monitor"):
+                runtime.submit(request(1))
+        self.assertEqual(factory.processes[0].stdin.messages(wire.RequestFrame), [])
+        self.assertEqual(runtime.pending_count, 0)
+        self.assertTrue(runtime.ready)
+
+        # One thread must cover the next probe too, even if no more start.
+        call = runtime.submit(request(2))
+        stream = factory.processes[0].stdin
+        first = stream.wait_for(wire.StatusRequestFrame)[0]
+        with mock.patch.object(threading.Thread, "start", side_effect=RuntimeError):
+            answer_status(factory.processes[0], first)
+            stream.wait_for(wire.StatusRequestFrame, count=2, timeout=1)
+        with self.assertRaisesRegex(engine_runtime.EngineUnhealthy, "did not answer"):
+            call.result(2)
+        self.assertTrue(runtime.wait_ready(2))
+        replacement = runtime.submit(request(3))
+        with self.assertRaisesRegex(engine_runtime.EngineUnhealthy, "did not answer"):
+            replacement.result(2)
+
+    @fast_liveness_probe
+    def test_the_probe_holds_each_end_to_its_acknowledgement_deadline(self):
+        answering = threading.Event()
+        answering.set()
+
+        def handler(process, message):
+            if isinstance(message, wire.StatusRequestFrame) and answering.is_set():
+                answer_status(process, message)
+
+        factory = FakeFactory(handler)
+        # The status answer the test holds back below is not overdue.
+        with thresholds(end_acknowledgement=0.2, status_answer=2.0):
+            runtime = engine_runtime.MultiplexedRuntime(
+                process_factory=factory, eager_start=True
+            )
+        self.addCleanup(runtime.close)
+        process = factory.processes[0]
+        first, second = runtime.submit(request(1)), runtime.submit(request(2))
+        # An end starts no thread: the probe of the pending calls watches it.
+        with mock.patch.object(threading.Thread, "start", side_effect=RuntimeError):
+            self.assertTrue(first.cancel())
+        process.send(
+            wire.DoneEvent(
+                first.request_id, wire.FinishReason.CANCELLED, 2, 0, 0, 0, 10, ()
+            )
+        )
+        self.assertEqual(first.result(1).reason, wire.FinishReason.CANCELLED)
+        send_success(process, second)
+        self.assertEqual(second.result(1).completion_tokens, 3)
+
+        # Even a loop still answering status must acknowledge the stop, and
+        # by its deadline: the probe's next round would come 30 s later.
+        lost = runtime.submit(request(3))
+        self.assertTrue(lost.stop())
+        with mock.patch.object(supervision, "LIVENESS_INTERVAL_SECONDS", 30.0):
+            with self.assertRaisesRegex(engine_runtime.EngineUnhealthy, "acknowledge"):
+                lost.result(2)
+        self.assertEqual(runtime.pending_count, 0)
+
+        # A deadline that passes while the probe waits for a status answer
+        # fails the engine when the answer comes, not a round later.
+        self.assertTrue(runtime.wait_ready(2))
+        process = factory.processes[1]
+        answering.clear()
+        lost = runtime.submit(request(4))
+        status = process.stdin.wait_for(wire.StatusRequestFrame)[0]
+        self.assertTrue(lost.stop())
+        with mock.patch.object(supervision, "LIVENESS_INTERVAL_SECONDS", 30.0):
+            with self.assertRaises(TimeoutError):
+                lost.result(0.25)
+            answer_status(process, status)
+            with self.assertRaisesRegex(engine_runtime.EngineUnhealthy, "acknowledge"):
+                lost.result(1)
 
     @fast_liveness_probe
     def test_liveness_probe_fails_a_generation_whose_loop_stops_answering(self):
@@ -1475,10 +2074,12 @@ class RuntimeTests(unittest.TestCase):
         factory = FakeFactory(initial_output=b"")
         runtime = engine_runtime.MultiplexedRuntime(process_factory=factory)
         self.addCleanup(runtime.close)
+
         with ThreadPoolExecutor(max_workers=1) as executor:
             started = time.monotonic()
             ready = executor.submit(runtime.wait_ready, 1.0)
             self.assertIsNone(runtime.last_start_seconds)
+            wait_until(lambda: runtime.spawned_at is not None)
             time.sleep(0.3)
             factory.processes[0].send(READY)
             self.assertTrue(ready.result(1.0))
@@ -1487,12 +2088,6 @@ class RuntimeTests(unittest.TestCase):
         self.assertGreaterEqual(first_start, 0.3)
         self.assertLessEqual(first_start, elapsed)
         self.assertIsNone(runtime.spawned_at)
-
-        def wait_until(predicate):
-            deadline = time.monotonic() + 2
-            while not predicate():
-                self.assertLess(time.monotonic(), deadline)
-                time.sleep(0.005)
 
         # The engine fails and ignores SIGTERM; killed past the shutdown
         # grace, by the failure's fallback and by the relaunch, it exits only
@@ -2305,6 +2900,36 @@ class RuntimeTests(unittest.TestCase):
         finally:
             runtime.close()
 
+    def test_kill_timer_failure_still_notifies_and_ends_calls(self):
+        for phase in ("create", "start"):
+            with self.subTest(phase=phase):
+                old = StuckEngine(exit_after=0)
+                factory = engine_factory(old)
+                runtime = engine_runtime.MultiplexedRuntime(
+                    process_factory=factory, pending_limit=1, eager_start=True
+                )
+                self.addCleanup(runtime.close)
+                self.addCleanup(old.release)
+                failed = mock.Mock()
+                runtime.on_engine_failure = failed
+                call = runtime.submit(request(1))
+                with mock.patch.object(threading, "Timer") as timer:
+                    step = timer if phase == "create" else timer.return_value.start
+                    step.side_effect = RuntimeError("can't start new thread")
+                    runtime._fail_generation(
+                        call.generation, engine_runtime.EngineUnhealthy("engine failed")
+                    )
+                self.assertIsNotNone(old.poll())
+                failed.assert_called_once()
+                with self.assertRaisesRegex(
+                    engine_runtime.EngineUnhealthy, "engine failed"
+                ):
+                    call.result(1.0)
+                self.assertTrue(runtime.wait_ready(2.0))
+                replacement = runtime.submit(request(2))
+                send_success(factory.made[-1], replacement)
+                self.assertEqual(replacement.result(1.0).completion_tokens, 3)
+
     def fail_first_engine(self, runtime, process):
         call = runtime.submit(request(1))
         process.close_stdout()
@@ -2329,6 +2954,9 @@ class RuntimeTests(unittest.TestCase):
             runtime.wait_ready(2)
         self.assertLess(time.monotonic() - started, 2.0)
         self.assertEqual(len(factory.made), 1)
+        self.assertTrue(runtime.exit_overdue)
+        old.release()
+        self.assertFalse(runtime.exit_overdue)
 
     def test_relaunch_spawns_only_after_the_old_engine_has_exited(self):
         patcher = thresholds(stop_grace=0.05)
@@ -2520,7 +3148,7 @@ class RuntimeTests(unittest.TestCase):
             self.assertTrue(long.result(0.5))
         call = runtime.submit(request(2))
         frames = process.stdin.messages(wire.RequestFrame)
-        self.assertEqual([frame.prompt_tokens for frame in frames], [(2, 3)])
+        self.assertEqual([tuple(frame.prompt_tokens) for frame in frames], [(2, 3)])
         send_success(process, call)
         call.result(0.5)
         self.assertEqual(runtime.pending_count, 0)
@@ -2673,13 +3301,13 @@ class RuntimeTests(unittest.TestCase):
         self.assertGreater(attempts, 3)
         (frame,) = stdin.messages(wire.RequestFrame)
         self.assertEqual(frame.request_id, call.request_id)
-        self.assertEqual(frame.prompt_tokens, (1, 2))
+        self.assertEqual(frame.prompt_tokens, array("I", (1, 2)))
 
     def test_partial_os_pipe_write_fails_generation_and_releases_all_calls(self):
         process = FakeProcess(1000)
         process.stdin.close()
         read_fd, write_fd = os.pipe()
-        process.stdin = os.fdopen(write_fd, "wb", buffering=0)
+        pipe = process.stdin = StallingPipe(write_fd)
         self.addCleanup(os.close, read_fd)
         replacement_factory = FakeFactory()
         processes = [process]
@@ -2709,24 +3337,27 @@ class RuntimeTests(unittest.TestCase):
         large = request(0, prompt_tokens=tuple(range(131072)), deadline=1.0)
         with ThreadPoolExecutor(max_workers=1) as executor:
             writer = executor.submit(runtime.submit, large)
-            self.assertTrue(select.select([read_fd], [], [], 0.5)[0])
-            # The pipe now holds a real partial frame; no reader drains it.
+            # The pipe now holds a real partial frame; no reader drains it,
+            # and the writer, stalled within its write, holds the write lock.
+            self.assertTrue(pipe.stalled.wait(5))
+            self.assertTrue(runtime._write_lock.locked())
             with self.assertRaises(TimeoutError):
                 runtime.status(timeout=0.01)
+            pipe.release.set()
             with self.assertRaisesRegex(
                 engine_runtime.EngineUnhealthy, "frame write timed out"
             ):
-                writer.result(0.5)
+                writer.result(5)
         with self.assertRaises(engine_runtime.EngineUnhealthy):
-            active.result(0.5)
+            active.result(5)
         self.assertEqual(
             failure_state, [(False, False), engine_runtime.EngineUnhealthy]
         )
         self.assertIsNotNone(process.poll())
-        self.assertTrue(runtime.wait_ready(1))
+        self.assertTrue(runtime.wait_ready(5))
         recovered = runtime.submit(request(2))
         send_success(replacement_factory.processes[0], recovered)
-        recovered.result(0.5)
+        recovered.result(5)
         self.assertEqual(runtime.pending_count, 0)
         self.assertEqual(runtime.restart_count, 1)
 

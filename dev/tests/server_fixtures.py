@@ -17,6 +17,7 @@ import subprocess
 import threading
 import time
 import unittest
+from array import array
 from types import SimpleNamespace
 from unittest import mock
 
@@ -34,7 +35,7 @@ from server import frontend as request_frontend
 from server import protocol as wire
 from server import runtime as engine_runtime
 from server import server as api
-from server.chat_format import FLINT, INKLING2, QWEN
+from server.chat_format import FLINT, INKLING2, MUSE_GLIMMER, QWEN
 from server.chat_templates import ChatTemplates
 from server.dialects import responses as responses_dialect
 from server.lru import LRUCache
@@ -47,11 +48,13 @@ FOREVER = math.inf
 # (QwenTargetDimensions::nativeContextTokens).
 NATIVE_CONTEXT = 262144
 # The vocabulary and stop tokens the engine of each chat format's targets
-# announces in Ready (runtime/model/Qwen3_8.hpp, Flint.hpp, Inkling2Loop.hpp).
+# announces in Ready (runtime/model/Qwen3_8.hpp, Flint.hpp, Inkling2Loop.hpp,
+# MuseGlimmer.hpp).
 ENGINE_TOKENS = {
     QWEN: (248_320, (248_044, 248_046)),
     FLINT: (150_144, (150_001, 150_003, 150_005, 150_018)),
     INKLING2: (201_024, (200_006,)),
+    MUSE_GLIMMER: (202_048, (200_001, 200_008)),
 }
 
 
@@ -124,6 +127,27 @@ def byte_backend(fragments):
     backend = Tokenizer(models.WordLevel(vocabulary, unk_token="[UNK]"))
     backend.decoder = decoders.ByteLevel()
     return backend
+
+
+class TextTokenizer:
+    """A tokenizer whose tokens are `texts`' values by their IDs, which a
+    CallbackStreamer streams and decodes as it does a model's."""
+
+    def __init__(self, texts):
+        self.texts = texts
+        self.backend_tokenizer = byte_backend(texts)
+
+    def decode(self, token_ids, **_options):
+        return "".join(self.texts[token] for token in token_ids)
+
+
+def streamed(tokenizer, token_ids, tags=()):
+    """The CallbackStreamer of an output of token_ids that ended, through
+    `tokenizer`, its chat format's `tags` read as tags."""
+    streamer = backend_api.CallbackStreamer(tokenizer, lambda _text: None, tags=tags)
+    streamer.put_tokens(token_ids)
+    streamer.end()
+    return streamer
 
 
 def grammar_tokenizers():
@@ -209,6 +233,9 @@ class FakeTokenizer:
         "{%- endfor %}"
         "{%- if add_generation_prompt %}{{- '<|im_start|>assistant\\n' }}{%- endif %}"
     )
+
+    # It has no BOS, as Qwen's has none.
+    bos_token_id = None
 
     def apply_chat_template(self, messages, **kwargs):
         self.templates.append((messages, kwargs))
@@ -312,8 +339,14 @@ class PassthroughStreamer:
         pass
 
     @staticmethod
-    def count_reasoning_tokens(_chat_format, _thinking, _tool_calls=False):
+    def count_reasoning_tokens(
+        _chat_format, _thinking, _tool_calls=False, _answering=False
+    ):
         return 0
+
+    @staticmethod
+    def reasoning_open(_chat_format, _thinking, _tool_calls=False, _answering=False):
+        return False
 
 
 class Plan:
@@ -378,6 +411,7 @@ class FakeCall:
     def __init__(self, runtime, request_id, request, on_event, on_complete, plan):
         self.runtime = runtime
         self.request_id = request_id
+        self.generation = runtime.restart_count + 1
         self.request = request
         self.on_event = on_event
         self.on_complete = on_complete
@@ -467,6 +501,7 @@ class FakeRuntime:
         self.calls = []
         self.cancel_count = 0
         self.stop_count = 0
+        self.exit_overdue = False
         self.closed = False
         self.ready = True
         # The state lock the runtime fences a failed engine under (serving_held).
@@ -480,6 +515,9 @@ class FakeRuntime:
         self.status_event = native_peer.status_event()
         self.release_event = native_peer.status_event(weights=RELEASED_WEIGHTS)
         self.release_calls = 0
+        # The GPU shares set (set_gpu_share), in order, and the last.
+        self.gpu_shares = []
+        self.gpu_share = None
         self.threads = []
 
     @property
@@ -496,6 +534,9 @@ class FakeRuntime:
         that fences a failed one held while the caller acts on the answer."""
         with self.state_lock:
             yield self.ready
+
+    def wait_for_failed_exit(self):
+        return not self.exit_overdue
 
     def wait_ready(self, timeout=None):
         # The fake starts no engine: it is as ready as the test sets it.
@@ -514,15 +555,36 @@ class FakeRuntime:
             raise engine_runtime.EngineUnhealthy("native process is not ready")
         return self.release_event
 
+    def set_gpu_share(self, percent, timeout=5.0):
+        if not self.ready:
+            raise engine_runtime.EngineUnhealthy("native process is not ready")
+        self.gpu_shares.append(percent)
+        self.gpu_share = percent
+        return native_peer.status_event(
+            gpu_share={"percent": percent, "paused_ms": 0.0}
+        )
+
     def submit(self, request, *, on_event=None, on_complete=None):
         if self.pending_count >= self.pending_limit:
             raise engine_runtime.PendingLimitExceeded("fake runtime is full")
+        request_id = len(self.calls) + 1
+        # Serialized as MultiplexedRuntime.submit serializes it, so a frame
+        # it refuses is refused here too.
+        absolute, remaining = engine_runtime._wire_deadline(request.deadline)
+        wire.serialize_message(
+            dataclasses.replace(
+                request.frame,
+                request_id=request_id,
+                absolute_deadline_unix_micros=absolute,
+                remaining_deadline_micros=remaining,
+            )
+        )
         plan = None
         if not self.manual:
             plan = self.plans.pop(0) if self.plans else Plan([[4]])
         call = FakeCall(
             self,
-            len(self.calls) + 1,
+            request_id,
             request,
             on_event,
             on_complete,
@@ -606,11 +668,34 @@ class FakeRuntime:
         self.ready = False
 
 
+def wait_until(predicate, what="the test's condition did not hold", timeout=5.0):
+    """Returns once predicate() is true, read every 5 ms; fails the test,
+    saying `what`, where it is not true within `timeout` seconds."""
+    deadline = time.monotonic() + timeout
+    while not predicate():
+        if time.monotonic() >= deadline:
+            raise AssertionError(f"{what} within {timeout:g} s")
+        time.sleep(0.005)
+
+
 def console_written():
     """Wait for the console lines printed so far to be written
     (diagnostics.flush_console); a failure once 5 s pass first."""
     if not diagnostics.flush_console(5.0):
         raise AssertionError("the console did not write its lines within 5 s")
+
+
+def thread_start_refused(name):
+    """Within the block, the thread named `name` cannot start, as when the
+    system has no thread left for it; every other thread starts."""
+    start = threading.Thread.start
+
+    def refuse(thread):
+        if thread.name == name:
+            raise RuntimeError("cannot start thread")
+        start(thread)
+
+    return mock.patch.object(threading.Thread, "start", refuse)
 
 
 def full_pipe():
@@ -838,6 +923,8 @@ def request(
     return_progress=False,
     score_tokens=(),
     generation_prompt_tokens=0,
+    image_spans=(),
+    pixel_provider=None,
 ):
     """A request whose deadline is `deadline` seconds from now."""
     frame = native_peer.request_frame(
@@ -846,7 +933,7 @@ def request(
         absolute_deadline_unix_micros=0,
         remaining_deadline_micros=0,
         logical_max_output_tokens=logical_max_output_tokens,
-        prompt_tokens=prompt_tokens or (token, token + 1),
+        prompt_tokens=array("I", prompt_tokens or (token, token + 1)),
         sampling=sampling or wire.SamplingParameters(),
         seed=seed,
         constraint=constraint,
@@ -855,12 +942,14 @@ def request(
         if return_progress
         else wire.RequestFlag(0),
         generation_prompt_tokens=generation_prompt_tokens,
+        image_spans=image_spans,
     )
     return engine_runtime.GenerationRequest(
         frame,
         time.monotonic() + deadline,
         mask_provider,
         wire.request_fingerprint(frame),
+        pixel_provider,
     )
 
 
@@ -962,7 +1051,7 @@ def main_args(**overrides):
             "default_reasoning_effort": None,
             "thinking_token_budget": None,
             "thinking_end_text": None,
-            "strict_thinking": False,
+            "strict_thinking": "off",
             "chat_template_file": None,
             "max_context": None,
             "max_memory": None,
@@ -973,6 +1062,8 @@ def main_args(**overrides):
             "persistent_cache": False,
             "cache_dir": None,
             "decode_share": None,
+            "decode_gap": serve_options.DEFAULT_DECODE_GAP_MS,
+            "gpu_share": 100,
             "max_concurrent_requests": serve_options.DEFAULT_CONCURRENT_REQUESTS,
             "disable_ane": False,
             "recalibrate_ane": False,
@@ -982,7 +1073,9 @@ def main_args(**overrides):
             "max_image_pixels": images.MAX_PIXELS,
             "request_timeout": None,
             "shutdown_timeout": serve_options.DEFAULT_SHUTDOWN_TIMEOUT,
-            "queue_size": 1,
+            # The fewest the start admits beside the default lanes: a size below
+            # them is raised, with a warning (serve_options.queue_size).
+            "queue_size": serve_options.DEFAULT_CONCURRENT_REQUESTS,
             "host": "127.0.0.1",
             "allowed_host": [],
             "allowed_origin": [],
@@ -993,7 +1086,7 @@ def main_args(**overrides):
             "port": 0,
             "binary": "splash",
             "ple_memory": None,
-            "ple_file_cache": "off",
+            "ple_file_cache": "auto",
             "expert_memory": None,
             "sparse_kv_memory": None,
             "weights": "original",
@@ -1049,12 +1142,13 @@ def make_frontend(
     backend = backend or SimpleNamespace()
     runtime = getattr(backend, "runtime", None)
     if runtime is None:
-        backend.runtime = SimpleNamespace(capabilities=capabilities)
+        backend.runtime = SimpleNamespace(capabilities=capabilities, restart_count=0)
     elif not isinstance(runtime, engine_runtime.MultiplexedRuntime):
         # A runtime that runs engines serves what they announce.
         runtime.capabilities = capabilities
     # Unless a test passes its own, requests get the sampling the Qwen
-    # families publish, as the server serving one does.
+    # families but Qwen3.5-122B-A10B publish, as the server serving one does,
+    # with thinking or without.
     options.setdefault("sampling_defaults", dataclasses.asdict(families.QWEN_SAMPLING))
     if chat_templates is None:
         chat_templates = ChatTemplates(tokenizer)
@@ -1080,7 +1174,7 @@ def no_signed_thinking(signature):
 def make_job(request_id=101, *, constraint=None, temperature=0.0):
     return backend_api.Job(
         request_id=request_id,
-        prompt_tokens=[11, 12, 13, 14],
+        prompt_tokens=array("I", [11, 12, 13, 14]),
         max_new_tokens=37,
         seed=0x123456789ABCDEF0,
         sampling=wire.SamplingParameters(
@@ -1106,6 +1200,7 @@ class Harness:
         queue_size=4,
         timeout=2,
         max_context=128,
+        lanes=2,
         model="test-model",
         request_logger=lambda _record: None,
         constraint_factory=None,
@@ -1122,7 +1217,8 @@ class Harness:
         **frontend_options,
     ):
         self.tokenizer = tokenizer or FakeTokenizer()
-        runtime.pending_limit = queue_size
+        if isinstance(runtime, FakeRuntime):
+            runtime.pending_limit = queue_size
         self.backend = backend_api.NativeBackend(
             runtime,
             self.tokenizer,
@@ -1135,7 +1231,7 @@ class Harness:
             model,
             max_context,
             timeout,
-            2,
+            lanes,
             constraint_factory=constraint_factory,
             thinking_codec=thinking_codec,
             vision=vision,
@@ -1162,7 +1258,10 @@ class Harness:
         if io_timeout is not None:
             self._io_timeout = mock.patch.object(api, "HTTP_IO_TIMEOUT", io_timeout)
             self._io_timeout.start()
-        self.thread = threading.Thread(target=self.server.serve_forever)
+        # Short-lived test servers need not wait up to half a second for shutdown.
+        self.thread = threading.Thread(
+            target=self.server.serve_forever, kwargs={"poll_interval": 0.01}
+        )
         self.thread.start()
 
     def request(self, method, path, body=None, headers=None):

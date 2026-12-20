@@ -4,6 +4,7 @@ module in dialects/."""
 
 import argparse
 import errno
+import ipaddress
 import json
 import math
 import os
@@ -24,7 +25,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from urllib.parse import unquote
 
-from install import assembly
+from install import assembly, hub
 from install.models import ModelError
 
 from . import dialects, json_codec, serve_options, serve_record, unix_socket
@@ -62,7 +63,12 @@ from .http_security import (
     socket_hosts,
     validate_headers,
 )
-from .images import MAX_ASPECT, MAX_IMAGE_BYTES
+from .images import (
+    MAX_ASPECT,
+    MAX_IMAGE_BYTES,
+    MAX_JPEG_SOURCE_PIXELS,
+    MAX_SOURCE_PIXELS,
+)
 from .latency import RequestLatency
 from .metrics import prometheus_metrics
 from .origins import ANY_ORIGIN
@@ -73,8 +79,9 @@ from .output import (
     unmark,
     validate_response_content,
 )
-from .protocol import MAX_IMAGE_SPANS
+from .protocol import LEAST_GPU_SHARE_PERCENT, MAX_IMAGE_SPANS
 from .thinking import ThinkingCodec, ThinkingKeyError, load_thinking_key
+from .tokenization import load_tokenizer
 
 # Request bodies held at once, from upload through preparation and, for what
 # a generation retains of them, until it ends, take at most max(this, twice
@@ -107,6 +114,12 @@ TCP_KEEPALIVE_OPTIONS = (
     (socket.IPPROTO_TCP, socket.TCP_KEEPINTVL, 10),
     (socket.IPPROTO_TCP, socket.TCP_KEEPCNT, 3),
 )
+# A stream writes each event as the engine produces it, and Nagle's algorithm
+# holds a small write until the client has acknowledged the one before, a
+# round trip or longer: a stream's connection sends each write as it is made.
+# A response written whole leaves at once without it, as its connection
+# closes after it.
+STREAM_TCP_OPTIONS = ((socket.IPPROTO_TCP, socket.TCP_NODELAY, 1),)
 ROOT = Path(__file__).parents[1]
 CHAT_HTML = Path(__file__).with_name("chat.html").read_bytes()
 CHAT_ASSETS = {
@@ -206,16 +219,24 @@ class Collected:
     # incomplete with the arguments it sent; None where the call was held,
     # and is not returned (a call that did not close is not one).
     cut_call: str | None = None
+    # The output ended inside reasoning the response withholds
+    # (Job.reasoning_withheld), which is no block a client receives.
+    cut_unseen: bool = False
 
     @property
     def cut(self):
         """Whether the output's end cut its last block short: the token limit
         cuts any block, but a held call has none, so a call cut before it
-        streamed leaves the block before it whole; a stop sequence, which
-        text may end at where the client asks, cuts only a streamed call."""
+        streamed leaves the block before it whole, as does reasoning the
+        response withholds (cut_unseen); a stop sequence, which text may end
+        at where the client asks, cuts only a streamed call."""
         if self.cut_call is not None:
             return True
-        return self.result.reason == "length" and not self.cut_in_call
+        return (
+            self.result.reason == "length"
+            and not self.cut_in_call
+            and not self.cut_unseen
+        )
 
     @property
     def called(self):
@@ -241,23 +262,25 @@ class FrontendHandler(BaseHTTPRequestHandler):
         # The native job submitted last, which a failure cancels.
         self._submitted = None
         self._last_sse_write = time.monotonic()
+        self._set_tcp_options(TCP_KEEPALIVE_OPTIONS)
+        super().setup()
+        self.connection.settimeout(HTTP_IO_TIMEOUT)
+
+    def _set_tcp_options(self, options):
         # A UNIX socket's peer is a process on this Mac, whose end closes the
         # connection, and macOS refuses the TCP options on one.
-        keepalive = (
-            () if self.request.family == socket.AF_UNIX else TCP_KEEPALIVE_OPTIONS
-        )
+        if self.request.family == socket.AF_UNIX:
+            return
         try:
-            for level, option, value in keepalive:
+            for level, option, value in options:
                 self.request.setsockopt(level, option, value)
         except OSError as error:
-            # macOS refuses options on a connection its client reset before
-            # it was served (EINVAL): it ends as any reset does. Any other
-            # refusal is the server's to report.
+            # macOS refuses options on a connection its client reset (EINVAL):
+            # it ends as any reset does. Any other refusal is the server's to
+            # report.
             if error.errno != errno.EINVAL:
                 raise
             raise ConnectionResetError from error
-        super().setup()
-        self.connection.settimeout(HTTP_IO_TIMEOUT)
 
     def finish(self):
         if self._unread_body:
@@ -550,7 +573,10 @@ class FrontendHandler(BaseHTTPRequestHandler):
             self._send(200, CHAT_HTML, "text/html; charset=utf-8")
 
     def _get_health(self):
-        self.send_json(200, {"status": "ok"})
+        if self.app.backend.runtime.exit_overdue:
+            self.send_json(503, {"status": "engine_exit_overdue"})
+        else:
+            self.send_json(200, {"status": "ok"})
 
     def _get_ready(self):
         ready = self.app.backend.is_ready()
@@ -593,13 +619,15 @@ class FrontendHandler(BaseHTTPRequestHandler):
     def _limits(self):
         """What a request may carry, which a client can check an attachment
         against before it sends: its bytes (--max-request-size); its images,
-        a PDF's pages counted among them; an image's bytes and its longer
-        side over its shorter; a PDF's bytes, which the request's PDFs share,
-        and its pages."""
+        a PDF's pages counted among them; an image's bytes, source pixels (a
+        JPEG's apart, as it decodes reduced) and longer side over its shorter;
+        a PDF's bytes and pages, which the request's PDFs share."""
         return {
             "request_bytes": self.server.max_request_bytes,
             "images": MAX_IMAGE_SPANS,
             "image_bytes": MAX_IMAGE_BYTES,
+            "image_source_pixels": MAX_SOURCE_PIXELS,
+            "image_jpeg_source_pixels": MAX_JPEG_SOURCE_PIXELS,
             "image_aspect": MAX_ASPECT,
             "pdf_bytes": MAX_PDF_BYTES,
             "pdf_pages": MAX_PAGES,
@@ -750,6 +778,24 @@ class FrontendHandler(BaseHTTPRequestHandler):
             log=False,
         )
 
+    def _post_gpu_share(self, body, deadline):
+        for field in body:
+            if field != "percent":
+                raise APIError(400, f"{field} is not supported")
+        # A whole number, as --gpu-share takes.
+        percent = body.get("percent")
+        if type(percent) is not int or not LEAST_GPU_SHARE_PERCENT <= percent <= 100:
+            raise APIError(
+                400,
+                f"percent must be a whole number from {LEAST_GPU_SHARE_PERCENT} to 100",
+            )
+        snapshot = self.app.backend.set_gpu_share(percent)
+        if snapshot is None:
+            # The engine has it and takes it once its command ends.
+            self.send_json(202, {"gpu_share": {"percent": percent}})
+            return
+        self.send_json(200, {"gpu_share": snapshot.get("gpu_share") or {}})
+
     def next_event(self, job, on_idle=None):
         while True:
             if self.client_disconnected():
@@ -834,7 +880,9 @@ class FrontendHandler(BaseHTTPRequestHandler):
         start, each piece of output, the idle waits and prompt progress:
         streams send them, and complete Messages and Responses gather the
         output into blocks."""
-        splitter = ReasoningSplitter(job.thinking, job.may_call_tools, job.chat_format)
+        splitter = ReasoningSplitter(
+            job.thinking, job.may_call_tools, job.chat_format, job.answering
+        )
         # A chat answer is parsed as it arrives whether it streams or not:
         # its calls where tools may be called, and in any answer, a close of
         # the reasoning the model writes after its reasoning ended is
@@ -853,6 +901,9 @@ class FrontendHandler(BaseHTTPRequestHandler):
             else None
         )
         reasoning, content, result = [], [], None
+        # A request that turned its reasoning off receives none of what its
+        # model reasons (Job.reasoning_withheld), whole or streamed.
+        withheld = job.reasoning_withheld
 
         # The text the splitter and the projector read keeps the marks of the
         # tags the model spelled (CallbackStreamer), and nothing they return
@@ -861,14 +912,24 @@ class FrontendHandler(BaseHTTPRequestHandler):
             if on_text is None:
                 return
             for kind, value in events:
+                if withheld and kind == "reasoning_content":
+                    continue
                 if kind == "tool":
                     on_tool_delta(unmark(value))
                 elif text := unmark(value):
                     on_text(kind, text)
 
+        # What the projector read: reasoning after a call too, where the model
+        # opened the call in its reasoning.
+        def read(events):
+            reasoning.extend(
+                unmark(value) for kind, value in events if kind == "reasoning_content"
+            )
+            publish(events)
+
         def append(field, text):
             if field == "content" and projector is not None:
-                publish(projector.put(text))
+                read(projector.put(text, splitter.interrupted))
             elif text := unmark(text):
                 (reasoning if field == "reasoning_content" else content).append(text)
                 publish([(field, text)])
@@ -894,19 +955,23 @@ class FrontendHandler(BaseHTTPRequestHandler):
         content_text, tool_calls, events = self._finalize_content(
             "".join(content), job, result, projector, cut_in_call
         )
-        publish(events)
+        read(events)
         if projector is not None and projector.rejections:
             self._report_rejected_calls(job, projector.rejections)
         if unenforced := getattr(job.response_validator, "unenforced", None):
             self._report_unenforced(job, unenforced)
+        reasoning_open = splitter.reasoning or (
+            projector is not None and projector.reasoning
+        )
         return Collected(
-            "".join(reasoning),
+            "" if withheld else "".join(reasoning),
             content_text,
             tool_calls,
             result,
-            splitter.reasoning,
+            reasoning_open,
             cut_in_call,
             None if projector is None else projector.cut_call,
+            cut_unseen=withheld and reasoning_open,
         )
 
     @staticmethod
@@ -936,6 +1001,7 @@ class FrontendHandler(BaseHTTPRequestHandler):
     def start_event_stream(self):
         if self.response_started:
             return
+        self._set_tcp_options(STREAM_TCP_OPTIONS)
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.send_header("Cache-Control", "no-cache")
@@ -1050,6 +1116,7 @@ ROUTES = {
     ("POST", "/v1/memory/release"): Route(
         FrontendHandler._post_memory_release, fieldless=True
     ),
+    ("POST", "/v1/gpu-share"): Route(FrontendHandler._post_gpu_share),
 }
 
 
@@ -1160,6 +1227,9 @@ class FrontendServer(HTTPServer):
 
     def status(self):
         status = self.app.status()
+        # The bytes of the requests' video frames on disk; none where the
+        # model takes no video.
+        videos = self.app.videos
         status["instance"] = {
             "id": self.instance_id,
             "pid": os.getpid(),
@@ -1171,6 +1241,7 @@ class FrontendServer(HTTPServer):
         status["http"] = {
             "requests": self.requests.stats(),
             "request_body_bytes": self.request_bodies.stats(),
+            "video_frame_bytes": None if videos is None else videos.frame_bytes.stats(),
             "max_request_bytes": self.max_request_bytes,
             "token_counts": self.token_counts.stats(),
             "connections": self.connections.stats(),
@@ -1185,6 +1256,16 @@ class FrontendServer(HTTPServer):
         if self.address_family == socket.AF_UNIX:
             return unix_socket.PREFIX + self.server_address
         return self.server_address[0]
+
+    @property
+    def local_only(self):
+        """Whether only this Mac reaches it, once bound: on a UNIX socket, or
+        on a loopback address, as its bind resolved --host, so that a name
+        such as localhost that resolves there listens there alone."""
+        return (
+            self.address_family == socket.AF_UNIX
+            or ipaddress.ip_address(self.server_address[0]).is_loopback
+        )
 
     def server_bind(self):
         if self.address_family != socket.AF_UNIX:
@@ -1286,16 +1367,16 @@ def parse_args(argv=None):
     return args
 
 
-def _loop_adapter_folder(adapter):
-    """The local folder --loop-adapter names: a Hub repository's
-    (serve_options.HubLoopAdapter) once its files are in the Hub cache,
-    fetched unless HF_HUB_OFFLINE is set; a local one as it is."""
-    if not isinstance(adapter, serve_options.HubLoopAdapter):
-        return adapter
-    from install import hub
-
-    names = [f"{adapter.folder}/{name}" for name in serve_options.LOOP_ADAPTER_FILES]
-    return hub.Repository.resolve(adapter.repo).download(names)[names[0]].parent
+def _loop_passes(folder):
+    """How many times a token runs the middle layers, as the manifest in the
+    loop adapter's folder names it; None where it names no count, which the
+    engine refuses, saying why."""
+    try:
+        manifest = folder / serve_options.LOOP_ADAPTER_FILES[0]
+        passes = json.loads(manifest.read_bytes())["num_passes"]
+    except (OSError, ValueError, TypeError, KeyError):
+        return None
+    return passes if type(passes) is int else None
 
 
 def _sampling_defaults(family, args):
@@ -1305,19 +1386,27 @@ def _sampling_defaults(family, args):
     return {**asdict(family.sampling), **dict(args.sampling_default)}
 
 
-def _native_command(args, model_root, relaunch_context=None):
+def _native_command(
+    args, model_root, relaunch_context=None, gpu_share=None, video_format=None
+):
     """The engine's command line serving model_root, a relaunch's with
-    `relaunch_context`, the context the first engine served. A relaunch is
-    planned as the first engine was, for --max-context or the automatic
-    context, and serves what its plan holds of the first engine's context,
-    where its own automatic one would follow a Neural Engine split calibrated
-    anew."""
+    `relaunch_context`, the context the first engine served, and `gpu_share`,
+    the GPU share POST /v1/gpu-share set last, if any. A relaunch is planned
+    as the first engine was, for --max-context or the automatic context, and
+    serves what its plan holds of the first engine's context, where its own
+    automatic one would follow a Neural Engine split calibrated anew. A
+    family that takes video (`video_format`) states its largest video's
+    pixels, which the engine stages whole where its tower takes video."""
+    if gpu_share is not None:
+        args = argparse.Namespace(**{**vars(args), "gpu_share": gpu_share})
     command = [
         args.binary,
         "serve-native",
         str(model_root),
         *serve_options.engine_argv(args),
     ]
+    if video_format is not None:
+        command.extend(("--max-video-bytes", str(video_format.max_pixel_bytes)))
     if relaunch_context is not None:
         command.extend(("--relaunch-context", str(relaunch_context)))
     return command
@@ -1457,6 +1546,8 @@ def main():
         if app := os.environ.get("SPLASH_APP_PID"):
             _stop_with(int(app))
         _raise_descriptor_limit()
+        # The requests the server and the engine admit at once.
+        admitted = serve_options.queue_size(args)
         # Bind before loading the tokenizer or model so duplicates fail early.
         # Activate only after the runtime is ready, keeping a partially started
         # service from receiving requests.
@@ -1464,7 +1555,7 @@ def main():
             (args.host, args.port),
             None,
             bind_and_activate=False,
-            request_capacity=args.queue_size,
+            request_capacity=admitted,
             allowed_hosts=args.allowed_host,
             api_key=args.api_key,
             webui=not args.no_webui,
@@ -1479,6 +1570,19 @@ def main():
             print_status(
                 "Warning · --allowed-origin '*' without --api-key lets every web "
                 "page open in a browser that reaches this server use it",
+                error=True,
+            )
+        if args.api_key is None and not server.local_only:
+            print_status(
+                f"Warning · --host {args.host} without --api-key lets any device "
+                "that can reach this server use it",
+                error=True,
+            )
+        if args.queue_size is not None and args.queue_size != admitted:
+            print_status(
+                f"Warning · --queue-size {args.queue_size} admits fewer requests "
+                f"than --max-concurrent-requests {args.max_concurrent_requests} "
+                f"runs; it admits {admitted}",
                 error=True,
             )
         thinking_codec = ThinkingCodec(load_thinking_key())
@@ -1498,7 +1602,13 @@ def main():
             )
         # Its vocabulary, which the grammars' table covers (ConstraintFactory).
         vocabulary = assembly.vocabulary(model_root)
-        args.loop_adapter = _loop_adapter_folder(args.loop_adapter)
+        if args.loop_adapter is not None:
+            named = args.loop_adapter
+            args.loop_adapter = hub.loop_adapter_folder(named)
+            passes = _loop_passes(args.loop_adapter)
+            print_status(
+                f"Loop adapter · {named}" + (f", {passes} passes" if passes else "")
+            )
         if args.reasoning_effort is not None and not (
             family.chat_format.reasoning_switch
         ):
@@ -1527,6 +1637,13 @@ def main():
             print_status(f"Warming up · {event.steps_done} of {event.steps} steps")
             serve_record.warming(args.serve_record, event.steps_done, event.steps)
 
+        # The family's video format with its frames within the pixel cap,
+        # which the engine holds a video's groups to as it holds an image.
+        video_format = (
+            None
+            if family.video_format is None
+            else family.video_format.within(args.max_image_pixels)
+        )
         # The engine starts now and reads its weights while this process
         # imports the tokenizer's library and loads the tokenizer and the
         # chat template, which it needs none of: on a 32-core M5 Max, with
@@ -1534,24 +1651,24 @@ def main():
         # failure here closes the engine (finally, below); one of the
         # engine's is raised by wait_ready.
         runtime = engine_runtime.MultiplexedRuntime(
-            _native_command(args, model_root),
+            _native_command(args, model_root, video_format=video_format),
             relaunch_command=lambda first: _native_command(
-                args, model_root, first.max_context_tokens
+                args,
+                model_root,
+                first.max_context_tokens,
+                runtime.gpu_share,
+                video_format,
             ),
-            pending_limit=args.queue_size,
+            pending_limit=admitted,
         )
         runtime.on_warming = warming
         runtime.start()
-        # Imported here, while the engine loads: transformers takes 0.35-0.75 s.
-        from transformers import AutoTokenizer
-
-        # A tokenizer the loader cannot read fails with whatever its parsers
-        # raise, such as a KeyError for a tokenizer.json without added_tokens:
-        # each is the model's.
+        # Loaded here, while the engine loads: importing transformers takes
+        # 0.35-0.75 s. A tokenizer the loader cannot read fails with whatever
+        # its parsers raise, such as a KeyError for a tokenizer.json without
+        # added_tokens: each is the model's.
         try:
-            tokenizer = AutoTokenizer.from_pretrained(
-                model_root / "tokenizer", local_files_only=True, trust_remote_code=False
-            )
+            tokenizer = load_tokenizer(model_root / "tokenizer")
         except Exception as error:
             raise ModelError(
                 f"cannot load the tokenizer of {args.model}: "
@@ -1623,6 +1740,8 @@ def main():
             sampling_defaults=_sampling_defaults(family, args),
             max_image_pixels=args.max_image_pixels,
             image_format=family.image_format,
+            video_format=video_format,
+            engine_binary=args.binary,
             thinking_codec=thinking_codec,
             response_store=dialects.responses.ResponseStore(),
             served_model_names=args.served_model_name,
