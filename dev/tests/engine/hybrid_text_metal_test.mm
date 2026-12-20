@@ -1394,6 +1394,36 @@ void attentionSplitBoundaryParity(MetalBackend &backend) {
   }
 }
 
+// Queued expert work can follow a failed host step. Before the first
+// load, every entry has exactly the unpublished state such work sees.
+void unpublishedSlots(MetalBackend &backend, const splash::model::LatentExpertStore &store) {
+  const auto slots = store.slotTable(0);
+  const auto ids = zeros(backend, LATENT_ROUTES * sizeof(uint32_t));
+  const auto desc = zeros(backend, 3 * 16);
+  auto *words = static_cast<uint32_t *>(desc.contents());
+  words[1] = 1;  // one tile
+  words[10] = 1; // one row of expert 0
+  constexpr size_t count = 64 * LATENT_HIDDEN;
+  const auto x = zeros(backend, count * 2);
+  const auto y = sharedBuffer(backend, count * 2);
+  std::fill_n(bits(y), count, uint16_t{0xaaaa});
+  CommandGraph graph;
+  for (const bool up : {true, false}) {
+    const uint32_t width = up ? LATENT_EXPAND_TILE : LATENT_CONTRACT_TILE;
+    graph.add(up ? "latent_expand_streamed" : "latent_contract_streamed", {x, slots, ids, y}, {1, 1, 1});
+    graph.addresses(store.liveChunks());
+    graph.add(up ? "latent_expand_dedup_streamed" : "latent_contract_dedup_streamed",
+              {x, slots, ids, desc, y}, {1, 1, 1});
+    graph.addresses(store.liveChunks());
+    graph.add(up ? "latent_expand_batch_streamed" : "latent_contract_batch_streamed",
+              {x, slots, ids, desc, y}, {1, 1, 1}, {width, 1, 1});
+    graph.addresses(store.liveChunks());
+  }
+  static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
+  require(std::all_of(bits(y), bits(y) + count, [](uint16_t v) { return v == 0xaaaa; }),
+          "an unpublished expert wrote output");
+}
+
 void streamedExperts(MetalBackend &backend) {
   constexpr uint32_t kUnique = 4;
   constexpr uint32_t kLayers = 2;
@@ -1570,6 +1600,7 @@ void streamedExperts(MetalBackend &backend) {
   opts.readers = std::make_shared<splash::model::SsdReaders>(8);
   splash::model::LatentExpertStore store(backend, std::move(layerSources), owner, std::move(opts));
 
+  unpublishedSlots(backend, store);
   auto runStreamed = [&](uint32_t layer, uint32_t rows, bool isPrefill, const MetalBuffer &biasBuf,
                          const std::vector<uint16_t> &expected, const char *label) {
     splash::ops::LatentWeights wStream = wBase;

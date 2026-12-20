@@ -1766,14 +1766,18 @@ inline bfloat4 decode_mxfp4_4(uint bits, float scale) {
 }
 
 template<bool Up>
-inline void latent_streamed_ptrs(device const uint *slot_table, constant ulong *chunk_addrs, uint expert,
+// A failed host load still releases queued GPU work. Its command reports
+// the failure, but an unpublished slot must never index chunk 255.
+inline bool latent_streamed_ptrs(device const uint *slot_table, constant ulong *chunk_addrs, uint expert,
                                  thread device const uchar *&packed, thread device const uchar *&scales) {
   const uint entry = slot_table[expert];
+  if (entry == LATENT_EXPERT_INVALID_SLOT) return false;
   const uint chunk = entry >> 24;
   const uint local = entry & 0xFFFFFFu;
   const ulong base = chunk_addrs[chunk] + ulong(local) * LATENT_EXPERT_SLOT_STRIDE;
   packed = reinterpret_cast<device const uchar *>(base + (Up ? 0ul : ulong(LATENT_W2_CODES_OFF)));
   scales = reinterpret_cast<device const uchar *>(base + (Up ? ulong(LATENT_W1_SCALES_OFF) : ulong(LATENT_W2_SCALES_OFF)));
+  return true;
 }
 
 // Two output rows share the same eight inputs in each lane. Accumulate
@@ -1917,7 +1921,7 @@ kernel void name(device const bfloat *x [[buffer(0)]], device const uint *slot_t
                  constant ulong *chunk_addrs [[buffer(4)]], uint2 g [[threadgroup_position_in_grid]], \
                  uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) { \
   device const uchar *ep, *es; \
-  latent_streamed_ptrs<up>(slot_table, chunk_addrs, route[g.y], ep, es); \
+  if (!latent_streamed_ptrs<up>(slot_table, chunk_addrs, route[g.y], ep, es)) return; \
   latent_project<up>(x, ep, es, y, g, lane, sg); }
 LATENT_PROJECT_STREAMED(latent_expand_streamed, true)
 LATENT_PROJECT_STREAMED(latent_contract_streamed, false)
@@ -2104,7 +2108,7 @@ kernel void name(device const bfloat *x [[buffer(0)]], device const uint *slot_t
   const uint4 desc = tile_descs[2 + g.y]; \
   const uint col0 = (g.x * 8u + sg) * 2u; \
   device const uchar *ep, *es; \
-  latent_streamed_ptrs<up>(slot_table, chunk_addrs, desc.x, ep, es); \
+  if (!latent_streamed_ptrs<up>(slot_table, chunk_addrs, desc.x, ep, es)) return; \
   if (desc.z == 1u) latent_dedup_impl<up, 1>(x, ep, es, grouped_routes, desc.y, col0, y, lane); \
   else if (desc.z == 2u) latent_dedup_impl<up, 2>(x, ep, es, grouped_routes, desc.y, col0, y, lane); \
   else if (desc.z == 3u) latent_dedup_impl<up, 3>(x, ep, es, grouped_routes, desc.y, col0, y, lane); \
@@ -2341,7 +2345,7 @@ kernel void name(device bfloat *x [[buffer(0)]], device const uint *slot_table [
   const uint4 desc = tile_descs[2 + g.y]; \
   constexpr uint inputs = up ? LATENT_WIDTH : LATENT_HIDDEN; \
   device const uchar *ep, *es; \
-  latent_streamed_ptrs<up>(slot_table, chunk_addrs, desc.x, ep, es); \
+  if (!latent_streamed_ptrs<up>(slot_table, chunk_addrs, desc.x, ep, es)) return; \
   device bfloat *rx = x + ulong(desc.y) * inputs; \
   const uint col0 = g.x * LatentBatchStage<up>::columns(); \
   if (desc.z <= 8u)       latent_batch_m<up, 8>(rx, ep, es, grouped_routes, col0, desc.y, desc.z, stage, tid, y); \
