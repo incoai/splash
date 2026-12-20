@@ -187,6 +187,11 @@ OWN: tuple[tuple[str, str, str], ...] = (
         "selected",
         "the dispatch is one threadgroup, which reads its routes back after its device barrier",
     ),
+    (
+        "hy4_latent_rotated_*",
+        "lines",
+        "a simdgroup rewrites its own line, each lane the values it read",
+    ),
 )
 
 NAME = re.compile(r'[%@](?:[\w.$-]+|"[^"]*")')
