@@ -219,6 +219,12 @@ static_assert(sizeof(GgufPrefillMixParams) == 32, "GGUF prefill mix parameters a
 #define GGUF_PREFILL_INT8_SIMDGROUPS (GGUF_TILE_COLUMNS / 32u)
 #define GGUF_PREFILL_INT8_ROWS 32u
 #define GGUF_PREFILL_INT8_THREADS (GGUF_PREFILL_INT8_SIMDGROUPS * 32u)
+// The most simdgroups a threadgroup holds: a stack of a chunk's 7 row tiles
+// (ops::int8PrefillStack).
+#define GGUF_PREFILL_INT8_MOST_SIMDGROUPS 7u
+// The words of threadgroup memory a simdgroup of Muse Glimmer 1.5's uniform
+// Q4_K stages its weight coefficients in: its 32 columns' s and m.
+#define GGUF_PREFILL_INT8_STAGE_WORDS 64u
 // The dispatch grid's width: its threadgroups in order of their index.
 #define GGUF_PREFILL_INT8_GRID 16u
 // gguf_prefill_int8_quantize: a simdgroup per pair of groups, this many per

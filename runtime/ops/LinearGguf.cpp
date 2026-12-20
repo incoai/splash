@@ -711,6 +711,9 @@ void Linear::addGgufPrefillInt8(metal::CommandGraph &graph, const LinearBuffers 
     const uint32_t stack = int8PrefillStack(calibration_, w.rows, d.columns, k, d.formatId),
                    simdgroups = stack == 1 ? GGUF_PREFILL_INT8_SIMDGROUPS : stack,
                    groups = d.columns / GGUF_TILE_COLUMNS * GGUF_PREFILL_INT8_SIMDGROUPS * rowTiles / simdgroups;
+    // Each Q4_K simdgroup's stage of its coefficients is its own (gguf_prefill_int8.metal).
+    if (d.formatId == GGUF_FMT_Q4K && simdgroups > GGUF_PREFILL_INT8_MOST_SIMDGROUPS)
+      throw std::logic_error("an int8 prefill threadgroup holds at most GGUF_PREFILL_INT8_MOST_SIMDGROUPS simdgroups");
     graph.add(kernelInstance(std::string("gguf_prefill_int8_") + d.format + "_" + epilogue, plan.destination()),
               std::move(bindings),
               GgufPrefillInt8Params{d.params, storage, p.planeInputs() ? p.planeInputs() : k,

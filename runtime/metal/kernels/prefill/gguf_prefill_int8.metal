@@ -71,7 +71,8 @@ inline uint2 prefill_int8_walk(uint at, uint2 grid, uint down) {
 // walk over all of their columns would come back to a column's weights for the next block only after every segment's.
 // Bindings: the codes, the segments' planes (GGUF_SEGMENTS), output, aux (the residual or the gate, the output for the
 // plain epilogue, which reads none), the scales, then GgufPrefillInt8Params. The plain kernel's _f32 instance writes
-// the fp32 sums of a projection whose LoRA update a kernel after it adds (ops::Linear::add, lora_tile).
+// the fp32 sums of a projection whose LoRA update a kernel after it adds (ops::Linear::add, lora_tile). Q4_K's
+// simdgroups each stage their coefficients in GGUF_PREFILL_INT8_STAGE_WORDS of threadgroup memory (int8_group_sums).
 #define GGUF_PREFILL_INT8_KERNEL(F, f, ep, Ep, Out)                                                                    \
   kernel void gguf_prefill_int8_##f##_##ep(                                                                            \
       device const char *codes [[buffer(0)]], GGUF_SEGMENTS, device Out *output [[buffer(10)]],                        \
@@ -87,9 +88,16 @@ inline uint2 prefill_int8_walk(uint at, uint2 grid, uint down) {
     if (at >= groups[0] + groups[1] + groups[2]) return;                                                               \
     GGUF_SEGMENT_OF(at, groups, 1u);                                                                                   \
     const uint2 group = prefill_int8_walk(local, uint2(p.cols[s] / width, rows), params.walk / stack);                 \
-    prefill_int8_tile<F, prefill_int8_early(F), Ep>(codes, scales, w0, w1, meta, output, aux,                          \
-        {p.input_size, p.rows, params.storage_rows, p.out_stride, p.offset[s], params.plane_input_size},               \
-        uint2(group.x * across + simd_group % across, group.y * stack + simd_group / across), lane);                   \
+    const PrefillInt8Shape shape{p.input_size, p.rows, params.storage_rows, p.out_stride, p.offset[s],                 \
+                                 params.plane_input_size};                                                             \
+    const uint2 tile(group.x * across + simd_group % across, group.y * stack + simd_group / across);                   \
+    if constexpr (F == GGUF_FMT_Q4K) {                                                                                 \
+      threadgroup uint stage[GGUF_PREFILL_INT8_MOST_SIMDGROUPS * GGUF_PREFILL_INT8_STAGE_WORDS];                       \
+      prefill_int8_tile<F, false, Ep>(codes, scales, w0, w1, meta, output, aux, shape, tile, lane,                     \
+                                      stage + simd_group * GGUF_PREFILL_INT8_STAGE_WORDS);                             \
+    } else {                                                                                                           \
+      prefill_int8_tile<F, prefill_int8_early(F), Ep>(codes, scales, w0, w1, meta, output, aux, shape, tile, lane);    \
+    }                                                                                                                  \
   }
 #define GGUF_PREFILL_INT8_FORMAT(F, f)                                                                                 \
   GGUF_PREFILL_INT8_KERNEL(F, f, a, EpNone, bfloat) GGUF_PREFILL_INT8_KERNEL(F, f, a_f32, EpNone, float)               \

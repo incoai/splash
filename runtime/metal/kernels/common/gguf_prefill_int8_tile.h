@@ -58,12 +58,17 @@ struct Int8DeviceRows {
 // most row counts and 10% more at 384 (32-core M5 Max), but failed gguf-projection's int8 section on the M6 under Metal
 // shader validation, which loses stores to a thread's own arrays on macOS 27.0, in 6 of 6 runs, against none of 6 at
 // the fold. To be measured again once a macOS release no longer loses them.
-template <uint F, bool Early, ushort Fragments, class Rows>
+//
+// Muse Glimmer 1.5's uniform Q4_K takes a `stage`, GGUF_PREFILL_INT8_STAGE_WORDS of threadgroup memory of the
+// simdgroup's own, for its superblocks' s and m; every other format none (Int8Unstaged).
+struct Int8Unstaged {};
+template <uint F, bool Early, ushort Fragments, class Rows, class Stage = Int8Unstaged>
 __attribute__((always_inline)) inline void int8_group_sums(device const uchar *w0, device const uchar *w1,
                                                            device const uchar *meta, uint plane_input_size,
                                                            uint column0, Rows rows, uint row0, uint g_begin,
                                                            uint g_end, uint stride, ushort lane,
-                                                           thread float (&sums)[Fragments][kInt8Elements]) {
+                                                           thread float (&sums)[Fragments][kInt8Elements],
+                                                           Stage stage = {}) {
   using namespace mpp::tensor_ops;
   static_assert(Fragments <= 2, "a fragment's int32 sums are acc0 or acc1");
   // The codes' width; an affine format's group of 64 holds one s and z, Q8_0's 32-groups a d each.
@@ -158,16 +163,18 @@ __attribute__((always_inline)) inline void int8_group_sums(device const uchar *w
     // fp32 coefficients across the four af4g64 products of the block.
     device const uint4 *headers = (device const uint4 *)meta +
         ulong(column0 / T) * (plane_input_size / 256) * T + column0 % T + lane;
+    // The block's pairs of the simdgroup's 32 columns lie in its stage, s at words 0-31 and m at 32-63, which each fold
+    // reads its runs' from, rather than 16 shuffled values held over the block's matmuls: Muse Glimmer 1.5's
+    // projections took 9-22% less time so at 2048 rows and 16-23% at 512 (64-core M5 Ultra). Staged on every GPU: a
+    // walk that held them gave other fp32 bits, and a row's results must not depend on the device.
+    static_assert(!is_same<Stage, Int8Unstaged>::value, "Q4_K's walk stages its coefficients");
     for (uint block = 0; block < g_end / 4; ++block) {
       const QuantCoef pair = quant_k4_coef(headers[ulong(block) * T], 0);
       float4 s0, s1, z0, z1;
-#pragma unroll
-      for (ushort i = 0; i < 4; ++i) {
-        s0[i] = simd_shuffle(pair.s.x, coord.x + i);
-        z0[i] = simd_shuffle(pair.m.x, coord.x + i);
-        s1[i] = simd_shuffle(pair.s.x, coord.x + i + 16);
-        z1[i] = simd_shuffle(pair.m.x, coord.x + i + 16);
-      }
+      simdgroup_barrier(mem_flags::mem_threadgroup);
+      stage[lane] = as_type<uint>(pair.s.x);
+      stage[32 + lane] = as_type<uint>(pair.m.x);
+      simdgroup_barrier(mem_flags::mem_threadgroup);
 #pragma clang loop unroll(disable)
       for (uint g = 4 * block; g < 4 * block + 4; ++g) {
         uint2 wv[4];
@@ -186,6 +193,11 @@ __attribute__((always_inline)) inline void int8_group_sums(device const uchar *w
 #pragma unroll
           for (int f = 0; f < Fragments; ++f) step(f, g * GGUF_PREFILL_INT8_GROUP + cx * 16 + t * 4, t == 0);
         }
+        threadgroup const float4 *staged = (threadgroup const float4 *)stage;
+        s0 = staged[coord.x / 4];
+        s1 = staged[coord.x / 4 + 4];
+        z0 = staged[8 + coord.x / 4];
+        z1 = staged[12 + coord.x / 4];
 #pragma unroll
         for (int e = 0; e < kInt8Elements; ++e) {
           const int r = (e & 7) >> 2;
@@ -297,11 +309,12 @@ inline constexpr bool prefill_int8_early(uint format) {
 
 // A simdgroup's tile of GGUF_PREFILL_INT8_ROWS rows (two 16-row fragments) by kInt8FragN columns at (column tile, row
 // tile) `tile`, of weights in format F (GGUF_FMT_*, one of QUANT_PREFILL_INT8_FORMATS), into rows of the destination's
-// type.
-template <uint F, bool Early, GgufEpilogue Ep, class Out>
+// type, with Q4_K's stage (int8_group_sums).
+template <uint F, bool Early, GgufEpilogue Ep, class Out, class Stage = Int8Unstaged>
 inline void prefill_int8_tile(device const char *codes, device const float2 *scales, device const uchar *w0,
                               device const uchar *w1, device const uchar *meta, device Out *output,
-                              device const bfloat *aux, PrefillInt8Shape p, uint2 tile, ushort lane) {
+                              device const bfloat *aux, PrefillInt8Shape p, uint2 tile, ushort lane,
+                              Stage stage = {}) {
   constexpr int BM = kInt8RowFrags * GGUF_FRAGMENT_ROWS;
   static_assert(GGUF_TILE_COLUMNS == kInt8FragN * GGUF_PREFILL_INT8_SIMDGROUPS, "the simdgroups cover a column tile");
   static_assert(BM == GGUF_PREFILL_INT8_ROWS, "a simdgroup holds the tile's rows");
@@ -309,7 +322,7 @@ inline void prefill_int8_tile(device const char *codes, device const float2 *sca
   float cf[kInt8RowFrags][kInt8Elements];
   int8_group_sums<F, Early>(w0, w1, meta, p.plane_input_size, col_base,
                             Int8DeviceRows{codes, scales, p.input_size, p.storage_rows, p.rows - 1}, row_base, 0,
-                            p.input_size / GGUF_PREFILL_INT8_GROUP, 1, lane, cf);
+                            p.input_size / GGUF_PREFILL_INT8_GROUP, 1, lane, cf, stage);
   const ushort2 coord = MatmulLaneQuads::at(lane);
   const uint m_base = row_base + coord.y, n_run = col_base + coord.x;
 #pragma unroll
