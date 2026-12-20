@@ -135,6 +135,15 @@ std::vector<gguf::Image> planImages(const SafetensorsCheckpoint &checkpoint, con
 
 } // namespace
 
+std::vector<float> gemma4MtpInverseFrequencies(const QwenTargetDimensions::AttentionGeometry &g, bool full) {
+  std::vector<float> frequencies(full ? g.rotatedPairs : g.rotaryPairs);
+  if (full)
+    proportionalInverseFrequencies(g.rotaryTheta, g.rotaryPairs, g.rotatedPairs, {}, frequencies);
+  else
+    rotaryInverseFrequencies(g.rotaryTheta, g.rotaryPairs, {}, frequencies);
+  return frequencies;
+}
+
 std::vector<uint32_t> readGemma4MtpKeepList(const std::filesystem::path &path, uint32_t vocabulary) {
   const auto refuse = [&](uint64_t line, const std::string &cause) -> void {
     throw WeightStoreError("the keep-list " + path.string() + (line ? ", line " + std::to_string(line) : "") +
@@ -355,17 +364,16 @@ bool Gemma4MtpChain::add(metal::CommandGraph &graph, const ops::EmbeddingWeights
   };
   // The query's RoPE at its position, as the target's tables rotate its keys.
   const auto rope = [&](const QwenTargetDimensions::AttentionGeometry &g, const metal::MetalBuffer &cosines,
-                        const metal::MetalBuffer &sines) {
-    std::vector<float> frequencies(g.rotatedPairs);
-    proportionalInverseFrequencies(g.rotaryTheta, g.rotaryPairs, g.rotatedPairs, {}, frequencies);
+                        const metal::MetalBuffer &sines, bool full) {
+    const std::vector<float> frequencies = gemma4MtpInverseFrequencies(g, full);
     for (uint32_t pair = 0; pair < g.rotatedPairs; ++pair) {
       const double angle = static_cast<double>(lane.chunk.committed_tokens) * frequencies[pair];
       static_cast<float *>(cosines.contents())[pair] = static_cast<float>(std::cos(angle));
       static_cast<float *>(sines.contents())[pair] = static_cast<float>(std::sin(angle));
     }
   };
-  rope(geometry_.attentionGeometry(slidingLayer_), slot.slidingCos, slot.slidingSin);
-  rope(geometry_.attentionGeometry(fullLayer_), slot.fullCos, slot.fullSin);
+  rope(geometry_.attentionGeometry(slidingLayer_), slot.slidingCos, slot.slidingSin, false);
+  rope(geometry_.attentionGeometry(fullLayer_), slot.fullCos, slot.fullSin, true);
   const std::span sequences(&lane.chunk, 1);
   const ops::AttentionWorkspace workspace{partials_.sizeBytes(), statistics_.sizeBytes()};
   const ops::AttentionPlan sliding =

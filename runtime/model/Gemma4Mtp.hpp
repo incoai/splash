@@ -27,6 +27,12 @@ struct Gemma4MtpOptions final {
   std::filesystem::path keepList;
 };
 
+// The inverse frequencies a drafter's query rotates by in a layer of `g`, the
+// target's own tables (RuntimeArenas::writeConstants), as its keys were: a
+// full layer's proportional table, a sliding layer's rotaryInverseFrequencies.
+[[nodiscard]] std::vector<float> gemma4MtpInverseFrequencies(const QwenTargetDimensions::AttentionGeometry &g,
+                                                             bool full);
+
 // The token ids of the keep-list file at `path` for a vocabulary of
 // `vocabulary`: UTF-8 text, its first line "# splash-keep-list v1 vocab=N"
 // with N `vocabulary`, then one decimal id below it a line, strictly

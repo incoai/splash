@@ -15,6 +15,7 @@
 #include "TestChecks.hpp"
 #include "metal/abi/KvExtent.h"
 #include "model/Gemma4.hpp"
+#include "model/Gemma4Mtp.hpp"
 #include "model/RopeScaling.hpp"
 #include "ops/KernelCalibration.hpp"
 #include "ops/PagedAttention.hpp"
@@ -524,6 +525,22 @@ int main(int argc, char **argv) {
   }
   run("store -> commit -> read through the view (bf16, int8; 8 x 256 commit refused)", checkStoreCommitRead);
   run("proportional RoPE frequencies", checkProportionalRope);
+  run("the MTP drafter rotates its queries by the target's tables", [] {
+    constexpr model::Gemma4Layout target;
+    const auto sliding = target.attentionGeometry(0), full = target.attentionGeometry(target.layers - 1);
+    std::vector<float> slidingTable(sliding.rotaryPairs), fullTable(full.rotatedPairs);
+    model::rotaryInverseFrequencies(sliding.rotaryTheta, sliding.rotaryPairs, {}, slidingTable);
+    model::proportionalInverseFrequencies(full.rotaryTheta, full.rotaryPairs, full.rotatedPairs, {}, fullTable);
+    require(model::gemma4MtpInverseFrequencies(sliding, false) == slidingTable,
+            "the drafter's sliding table is not the target's");
+    require(model::gemma4MtpInverseFrequencies(full, true) == fullTable, "the drafter's full table is not the target's");
+    std::vector<float> fp32Pow(sliding.rotaryPairs);
+    model::proportionalInverseFrequencies(sliding.rotaryTheta, sliding.rotaryPairs, sliding.rotaryPairs, {}, fp32Pow);
+    uint32_t moved = 0;
+    for (uint32_t pair = 0; pair < sliding.rotaryPairs; ++pair) moved += fp32Pow[pair] != slidingTable[pair];
+    std::cout << "sliding pairs whose fp32 pow frequency is not the target's: " << moved << " of "
+              << sliding.rotaryPairs << '\n';
+  });
   if (argc > 1) {
     run("every kernel named is in the metallib's list", [&] {
       std::ifstream list(argv[1]);
