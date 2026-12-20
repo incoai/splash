@@ -518,8 +518,10 @@ and Messages `cache_read_input_tokens` (with `input_tokens` the uncached rest)
 and `output_tokens_details.thinking_tokens`, in a stream's `message_delta`.
 Responses `cache_write_tokens` is 0: clients price cache writes apart from the
 rest of the uncached input, and the prefix cache keeps a prompt as prefill
-computes it, at no cost of its own. So uncached input is `input_tokens` less
-`cached_tokens`, as in Messages, which reports no `cache_creation_input_tokens`.
+computes it, at no cost of its own. For a 100-token prompt with 80 cached
+tokens, Responses reports 100 `input_tokens` and 80 `cached_tokens`.
+Messages reports 20 `input_tokens` and 80 `cache_read_input_tokens`, with
+no `cache_creation_input_tokens`. Both count 20 uncached tokens.
 
 Beside the cached tokens, the same object (Messages: `usage` itself) says what
 the request reused: `prefix_tokens`, how far the cache matched its prompt's KV;
