@@ -1719,6 +1719,8 @@ void testRotaryFrequencies() {
   draft("Qwen3.8-27B", test::qwen3_8Draft(), kBase1e7Pairs64);
   draft("Qwen3.6-35B-A3B", test::qwen3_6MoeDraft(), kBase1e7Pairs64);
   draft("Qwen3.5-122B-A10B", test::qwen3_5_122BDraft(), kBase1e7Pairs64);
+  draft("Qwen3.5-9B", test::qwen3_5_9BDraft(), kBase1e7Pairs64);
+  draft("Qwen3.5-4B", test::qwen3_5_4BDraft(), kBase1e7Pairs64);
   draft("Qwen4-35B-A3B", test::qwen4_35bDraft(), kBase1e7Pairs64);
   draft("Flint", test::flintDraft(), kBase1e7Pairs64);
   draft("Qwen3.8-Flash-Next", test::flashNextDraft(), kBase1e6Pairs64);
