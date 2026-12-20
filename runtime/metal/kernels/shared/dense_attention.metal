@@ -206,8 +206,9 @@ dense_attention<dimensions, float>(device float *, device float *,            \
                                    constant DenseAttentionParams &, uint2,    \
                                    uint);
 
-// Qwen3.5's vision tower's heads of 72, Inkling 2's of 64.
+// Qwen3.5's vision tower's heads of 72, Inkling 2's of 64, Muse Glimmer 1.5's of 96.
 DENSE_ATTENTION_KERNEL(72)
 DENSE_ATTENTION_KERNEL(64)
+DENSE_ATTENTION_KERNEL(96)
 // Qwen3.5's tower in fp32 (ops/Vision.cpp gives the reason).
 DENSE_ATTENTION_F32_KERNEL(72)

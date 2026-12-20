@@ -12,6 +12,7 @@
 #include <bit>
 #include <charconv>
 #include <cmath>
+#include <iterator>
 #include <limits>
 #include <map>
 #include <optional>
@@ -203,14 +204,23 @@ public:
   // A vector the kernels read as F32 unrounded, as the reference GGUF
   // implementation does: a norm (ops::NormWeights) or Qwen3.8-Flash-Next's PLE
   // convolution. As stored, or the F32 values a BF16 or F16 one widens to
-  // exactly.
-  void floatNorm(const std::string &name, uint64_t elements) {
+  // exactly; with a `factor` other than 1, the F32 products of its values by
+  // it (Conversion::ScaledNorm). Its elements are one row as stored, or in
+  // another `order` a row each, read in it: the weights of a norm over rows
+  // the image holds in that order (Section::order).
+  void floatNorm(const std::string &name, uint64_t elements, double factor = 1.0, RowOrder order = {}) {
     const GgufTensor *tensor = find(name, normType);
     if (!tensor) return;
     if (tensor->elements() != elements) throw GgufError("unexpected shape for " + name);
-    image_.copy(tensorRows(*tensor, 1, tensor->bytes),
-                floatType(tensor->type) ? Conversion::None : Conversion::WidenToFloat32);
+    const uint64_t count = order.asStored() ? 1 : elements;
+    const TensorRows rows = tensorRows(*tensor, count, tensor->bytes / count, order);
+    if (factor != 1.0) return image_.copy(rows, Conversion::ScaledNorm, factor);
+    image_.copy(rows, floatType(tensor->type) ? Conversion::None : Conversion::WidenToFloat32);
   }
+
+  // `elements` F32 values of 1, which no tensor holds: the weights a norm
+  // kernel takes for an RMS norm without weights.
+  void ones(uint64_t elements) { image_.values(std::vector<float>(elements, 1.0F)); }
 
   // The rows a projection's image takes of a GGUF tensor: the tensor `name`
   // whole, or, where tensorRows is set, rows [first, first + its rows) of a
@@ -256,6 +266,30 @@ public:
       repack.sources.push_back(std::move(part));
     }
     image_.repack(std::move(repack));
+  }
+
+  // Quantized rows [rows, columns] gathered from rows of other tensors
+  // (`parts`, each rows [first, first + count) of a tensor of `columns`
+  // inputs, in its order), one part after another, repacked into planes
+  // (ImageBuilder::gatheredPlanes).
+  void gatheredRows(const std::vector<Section::Rows> &parts, uint64_t rows, uint64_t columns) {
+    std::vector<TensorRows> sources;
+    uint64_t gathered = 0;
+    for (const Section::Rows &part : parts) {
+      const GgufTensor *tensor = find(part.tensor, quantizedType);
+      if (!tensor) continue;
+      if (!part.count || part.count > tensor->rows() || part.first > tensor->rows() - part.count ||
+          tensor->columns() != columns)
+        throw GgufError("unexpected shape for " + part.tensor);
+      TensorRows slice = planeRows(*tensor, tensor->rows(), columns, part.order);
+      slice.first = part.first;
+      slice.rows = part.count;
+      gathered += part.count;
+      sources.push_back(std::move(slice));
+    }
+    if (sources.size() < parts.size()) return;
+    if (gathered != rows) throw GgufError("unexpected shape for " + parts.front().tensor);
+    image_.gatheredPlanes(std::move(sources), columns);
   }
 
   // The format of a routed experts' tensor [N, K] and its rows (planeRows),
@@ -634,7 +668,7 @@ private:
   // or a message gate, which widen BF16 rows to the fp32 values F32 rows
   // hold), in the type it reads them in (floatRowsType): BF16 as stored, and
   // F32 as BF16 rows where every value is a BF16 value (lossless, half the
-  // bytes, the same outputs where the tile is unchanged: selectFloatTile takes
+  // bytes, the same outputs where the tile is unchanged: selectFloatPlan takes
   // the accelerator's tile from fewer half tiles a core for BF16 rows, so some
   // prefill chunks change tile), else as stored. `narrows` false keeps F32 as
   // stored (a call of message gates that mixes formats).
@@ -922,11 +956,14 @@ std::vector<Image> familyImages(const GgufFile &file, const QwenTargetDimensions
 // Adds `section` to the image `b` plans (Section::Kind).
 void addSection(Builder &b, const QwenTargetDimensions &g, const Section &section) {
   switch (section.kind) {
-  case Section::Kind::Norm: return b.floatNorm(section.name, section.rows);
+  case Section::Kind::Norm: return b.floatNorm(section.name, section.rows, section.factor, section.order);
+  case Section::Kind::Ones: return b.ones(section.rows);
   case Section::Kind::Values:
     return section.gathered.empty() ? b.floatValues(section.name, section.rows)
                                     : b.gatheredValues(section.gathered, section.rows);
-  case Section::Kind::Quantized: return b.quantized(section.name, section.rows, section.columns);
+  case Section::Kind::Quantized:
+    return section.gathered.empty() ? b.quantized(section.name, section.rows, section.columns, section.order)
+                                    : b.gatheredRows(section.gathered, section.rows, section.columns);
   case Section::Kind::FloatTensor: return b.floatTensor(section.name, section.rows, section.columns, section.widened);
   case Section::Kind::SmallProjection: return b.smallProjection(section.name, section.rows, section.columns);
   case Section::Kind::Router: return b.router(section.name, section.rows, section.columns);
@@ -1089,7 +1126,8 @@ uint64_t convertedBytes(const TensorRows &source, Conversion conversion, uint64_
   switch (conversion) {
   case Conversion::NarrowToBfloat16: return source.type == ggml::kF16 ? sourceBytes : sourceBytes / 2;
   case Conversion::WidenToFloat32: return sourceBytes * 2;
-  case Conversion::CenteredNorm: case Conversion::TransposeToFloat32: case Conversion::Decay:
+  case Conversion::CenteredNorm: case Conversion::ScaledNorm: case Conversion::TransposeToFloat32:
+  case Conversion::Decay:
     return source.type == ggml::kBF16 || source.type == ggml::kF16 ? sourceBytes * 2 : sourceBytes;
   case Conversion::DequantizeToFloat32: {
     const uint64_t columns = decodedColumns(source);
@@ -1132,21 +1170,26 @@ uint64_t ImageBuilder::section(uint64_t bytes) {
   return start;
 }
 
-void ImageBuilder::copy(TensorRows source, Conversion conversion) {
+void ImageBuilder::copy(TensorRows source, Conversion conversion, double factor) {
   const uint64_t bytes = convertedBytes(source, conversion, source.rows * source.imageRowBytes());
-  copyAt(section(bytes), std::move(source), conversion);
+  copyAt(section(bytes), std::move(source), conversion, factor);
 }
 
-void ImageBuilder::copyAt(uint64_t destination, TensorRows source, Conversion conversion) {
-  image_.copies.push_back({destination, std::move(source), conversion});
+void ImageBuilder::copyAt(uint64_t destination, TensorRows source, Conversion conversion, double factor) {
+  image_.copies.push_back({destination, std::move(source), conversion, factor});
 }
 
-void ImageBuilder::gather(const std::vector<TensorRows> &sources, Conversion conversion) {
+void ImageBuilder::values(std::span<const float> given) {
+  const auto *bytes = reinterpret_cast<const uint8_t *>(given.data());
+  image_.fills.push_back({section(given.size_bytes()), {bytes, bytes + given.size_bytes()}});
+}
+
+void ImageBuilder::gather(const std::vector<TensorRows> &sources, Conversion conversion, double factor) {
   uint64_t bytes = 0;
   for (const TensorRows &source : sources) bytes += convertedBytes(source, conversion, source.rows * source.rowBytes);
   uint64_t destination = section(bytes);
   for (const TensorRows &source : sources) {
-    copyAt(destination, source, conversion);
+    copyAt(destination, source, conversion, factor);
     destination += convertedBytes(source, conversion, source.rows * source.rowBytes);
   }
 }
@@ -1181,6 +1224,18 @@ Repack ImageBuilder::planes(uint32_t format, uint64_t rows, uint64_t columns, co
 }
 
 void ImageBuilder::repack(Repack repack) { image_.repacks.push_back(std::move(repack)); }
+
+void ImageBuilder::gatheredPlanes(std::vector<TensorRows> parts, uint64_t columns) {
+  for (auto run = parts.begin(); run != parts.end();) {
+    const auto end = std::find_if(run, parts.end(), [&](const TensorRows &part) { return part.type != run->type; });
+    uint64_t rows = 0;
+    for (auto part = run; part != end; ++part) rows += part->rows;
+    Repack tensor = planes(gguf_format_of(run->type), rows, columns, run->name);
+    tensor.sources.assign(std::make_move_iterator(run), std::make_move_iterator(end));
+    repack(std::move(tensor));
+    run = end;
+  }
+}
 
 void ImageBuilder::trellis(const std::string &name, const OqhProjection &source, uint32_t first, uint32_t rows,
                            bool routed) {
@@ -1276,7 +1331,7 @@ void requireMetadata(const GgufFile &file, std::string_view architecture, const 
       metadata.unsignedValue(arch + ".rope.dimension_count"))
     expect("rope.dimension_count", 2ull * geometry.rotaryPairs);
   expectFloat("rope.freq_base", geometry.rotaryTheta);
-  expectFloat("attention.layer_norm_rms_epsilon", SPLASH_RMS_EPSILON);
+  expectFloat("attention.layer_norm_rms_epsilon", geometry.rmsEpsilon);
   if (const auto scaling = metadata.stringValue(arch + ".rope.scaling.type"); scaling && *scaling != "none")
     check.mismatch("rope.scaling.type " + *scaling + " (expected none)");
   if (geometry.gdnLayerCount()) {

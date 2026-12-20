@@ -1,3 +1,4 @@
+#include "Checked.hpp"
 #include "TestChecks.hpp"
 #include "TestJson.hpp"
 #include "engine/MemoryPlan.hpp"
@@ -106,6 +107,35 @@ void testAContextCappedForTheScratchItLacksIsBoundByMemory() {
           "the memory plan in /status does not name memory as the bound of a context capped for the scratch: " + json);
 }
 
+// A start asked for less context than its plan holds (--max-context) serves
+// that, and its plan says so (#1201): the context asked for is its most,
+// which its bound names beside the bounds of what it holds, in the breakdown
+// a failed start prints and in the memory plan in /status. Asked for more
+// than memory holds, memory bounds it, as the start's refusal says.
+void testAnAskedContextBoundsThePlan() {
+  ModelMemoryProfile profile = model();
+  const EngineMemoryPlan whole = test::requireMemoryPlan(device(), profile);
+  profile.requestedContextTokens = 65'536;
+  const EngineMemoryPlan asked = test::requireMemoryPlan(device(), profile);
+  const ContextBounds &bounds = asked.breakdown().contextBounds, &held = whole.breakdown().contextBounds;
+  require(whole.maximumContextTokens() > 65'536 && asked.maximumContextTokens() == 65'536 &&
+              bounds.bound() == "asked" && bounds.window == held.window && bounds.resident == held.resident,
+          "a plan asked for 64K of the " + std::to_string(whole.maximumContextTokens()) + " tokens it holds served " +
+              std::to_string(asked.maximumContextTokens()) + " bound by " + std::string(bounds.bound()));
+  const std::string json = test::jsonOf(asked);
+  require(asked.breakdown().describe().find("context: 65536 tokens (asked; window 262144, resident " +
+                                            std::to_string(held.resident)) != std::string::npos &&
+              json.find("{\"valid\":true,\"maximum_context_tokens\":65536,") != std::string::npos &&
+              json.find("\"disk\":0,\"asked\":65536,\"bound\":\"asked\"}") != std::string::npos,
+          "the breakdown or the memory plan in /status does not give the context asked for: " + json);
+  profile.requestedContextTokens = 262'144;
+  profile.footprint.runtime.shardedSelection = false;
+  profile.footprint.runtime.contextCapTokens = 131'072;
+  const EngineMemoryPlan capped = test::requireMemoryPlan(device(), profile);
+  require(capped.maximumContextTokens() == 131'072 && capped.breakdown().contextBounds.bound() == "memory",
+          "a plan asked for more than memory holds was not bound by memory");
+}
+
 // What the budget holds a lone request beside more than its lane's state is
 // its KV capacity less the speculative scratch beside nothing, and an extent's
 // tokens less beside an extent's bytes, windowed or not.
@@ -161,6 +191,40 @@ void testTheRequestsRunAtOnceAreTheLanesWhoseStatesFitBesideOne() {
     require(test::jsonOf(*plan).find("\"concurrent_requests\":" + std::to_string(requests)) != std::string::npos,
             "the status does not report the requests the budget runs at once");
   }
+}
+
+// At typical contexts each request holds its own tokens' KV: n requests
+// where one fits beside n - 1 others and, short of every lane, not beside n,
+// as /status reports them. Beside the automatic plan's whole context, which
+// takes its memory, one runs at a time, and at 4K more. Past the context
+// served none count: at 16K, 32K's.
+void testTypicalContextsRunTheRequestsThatFit() {
+  EngineMemoryPlan plan = test::requireMemoryPlan(device(), model());
+  const EngineMemoryBreakdown &budget = plan.breakdown();
+  const uint32_t width = budget.maximumBatchWidth;
+  const auto typicalHold = [&](uint32_t served) {
+    const std::string json = test::jsonOf(plan);
+    for (size_t i = 0; i < kTypicalContextTokens.size(); ++i) {
+      const uint32_t tokens = kTypicalContextTokens[i], fit = budget.typicalRequests[i];
+      const uint64_t other = plan.residentRequestBytes(tokens);
+      const std::string reported = "{\"context_tokens\":" + std::to_string(tokens);
+      require(tokens > served ? fit == 0 && json.find(reported) == std::string::npos
+                              : fit >= 1 && fit <= width && plan.residentTokensBeside((fit - 1) * other) >= tokens &&
+                                    (fit == width || plan.residentTokensBeside(fit * other) < tokens) &&
+                                    json.find(reported + ",\"requests\":" + std::to_string(fit) + "}") !=
+                                        std::string::npos,
+              "the requests at " + std::to_string(tokens) + " tokens of a " + std::to_string(served) +
+                  "-token context are not those that fit: " + std::to_string(fit) + " of " + std::to_string(width));
+    }
+  };
+  const uint32_t whole = plan.noteConcurrentRequests(plan.maximumContextTokens());
+  require(plan.maximumContextTokens() >= kTypicalContextTokens.back() && whole == 1 &&
+              budget.typicalRequests.front() > whole,
+          "the automatic plan's whole context did not run one request while 4K ran more: " + std::to_string(whole) +
+              ", " + std::to_string(budget.typicalRequests.front()));
+  typicalHold(plan.maximumContextTokens());
+  plan.noteConcurrentRequests(16384);
+  typicalHold(16384);
 }
 
 void testBf16BudgetAndStatus() {
@@ -607,8 +671,8 @@ const Target k35BQ2{"Qwen3.6-35B-A3B",
                     1'761'600'784,
                     480'165'888,
                     901'939'200,
-                    {181'469'184, 629'981'184, 194'560'128},
-                    {181'469'184, 1'027'620'864, 194'715'776},
+                    {209'190'912, 629'981'184, 83'722'368},
+                    {209'190'912, 1'027'620'864, 83'878'016},
                     64 * kMiB,
                     kv::Layout{10, 2, 256},
                     262'144,
@@ -623,6 +687,9 @@ const Target k35BQ4 = [] {
   target.experts.minimumBytes = 2 * kGiB;
   return target;
 }();
+// What four lanes more of the 35B add to its decode arena: eight lanes' less
+// four's (model::plannedDecodeBytes, Apple10).
+constexpr uint64_t k35BFourLanesDecode = 80'805'888;
 // Qwen3.8-Flash-Next's automatic row cache: the 2M rows of 90 bytes of
 // every id a 128K-token prompt stages, with their ids, recency links and
 // index, beside the working memory of its stages and prefetches.
@@ -765,11 +832,11 @@ void testSpillAllowanceFollowsASmallerRequestedContext() {
 }
 
 // Main's plan for the 35B on the three Macs: every routed expert loads with
-// its layer, and the KV holds main's context, pinned: the M6 229,361 tokens
+// its layer, and the KV holds main's context, pinned: the M6 237,553 tokens
 // beside the whole Q2_K_XL, the others the 256K window of UD-Q4_K_M.
 void testDense35BKeepsMainsPlan() {
   const std::tuple<Mac, Target, uint32_t, uint64_t> pinned[] = {
-      {kM6, k35BQ2, 229'361, 229'376}, {kStudio, k35BQ4, 262'144, 344'064}, {kM5Pro, k35BQ4, 262'144, 2'777'088}};
+      {kM6, k35BQ2, 237'553, 237'568}, {kStudio, k35BQ4, 262'144, 352'256}, {kM5Pro, k35BQ4, 262'144, 2'785'280}};
   for (const auto &[mac, target, context, capacityTokens] : pinned) {
     const StreamedMemoryPlan plan = requirePlan(target.inputs(mac));
     require(!plan.expertBytes && !plan.tableBytes && !plan.spill.enabled,
@@ -862,8 +929,7 @@ void testCapacityBesideImagesNeverFallsWithMoreMemory() {
         const uint32_t extent = budget.kvExtentPages;
         const uint64_t budgetPages = kvPagesWithin(layout, budget.dynamicBudgetBytes - budget.laneStateBytes,
                                                    floorBlocks, 1);
-        require(extent == layout.extentPagesFor(budgetPages) && extent >= layout.minimumExtentPages() &&
-                    extent <= layout.maximumExtentPages() &&
+        require(extent == layout.extentPagesFor(budgetPages) && layout.extentSize(extent) &&
                     budget.kvSmallestExtentPages == layout.minimumExtentPages() &&
                     budget.kvCapacityPages == kvCapacityPagesFor(layout, budgetPages) &&
                     budget.kvCapacityPages >= capacity,
@@ -892,12 +958,12 @@ void testCapacityBesideImagesNeverFallsWithMoreMemory() {
 // the extents the pool allocates, the most whole ones the room holds: the
 // 35B's pool on the M6 took extents of 512 pages, of the 256 and 512 its
 // layout allows, and an extent size of the smaller room's own, 256 pages
-// beside 56 MiB of images, counted 221,169 tokens where the pool held
-// 212,977, so an image prompt between the two took its images' memory, made
+// beside 56 MiB of images, counted 229,361 tokens where the pool held
+// 221,169, so an image prompt between the two took its images' memory, made
 // the governor reclaim every cached prefix and failed for its KV. Its pool,
 // with vision or without, now takes the 256 pages that leave as few of its
 // budget over as 512 (kv::Layout::extentPagesFor), whose whole extents hold
-// those 221,169. A store of streamed experts gives a lone request's claims
+// those 229,361. A store of streamed experts gives a lone request's claims
 // what it holds above its floor.
 void testWhatARequestHoldsBesideMoreIsCountedInThePoolsExtents() {
   const EngineMemoryPlan plan = test::requireMemoryPlan(deviceOf(kM6), k35BQ2.profile());
@@ -905,7 +971,7 @@ void testWhatARequestHoldsBesideMoreIsCountedInThePoolsExtents() {
   auto text = k35BQ2.profile();
   text.footprint.targetWeightsBytes += std::exchange(text.footprint.visionWeightsBytes, 0);
   const EngineMemoryPlan original = test::requireMemoryPlan(deviceOf(kM6), text);
-  require(original.breakdown().kvExtentPages == 256 && original.residentTokensBeside(56 * kMiB, true) == 221'169 &&
+  require(original.breakdown().kvExtentPages == 256 && original.residentTokensBeside(56 * kMiB, true) == 229'361 &&
               original.maximumContextTokens() == plan.maximumContextTokens(),
           "the 35B's text plan on the M6 does not take the 256-page extents that hold as much as 512");
   require(budget.kvExtentPages == 256 && budget.kvSmallestExtentPages == 256 && !budget.hostHeldBackBytes,
@@ -918,9 +984,9 @@ void testWhatARequestHoldsBesideMoreIsCountedInThePoolsExtents() {
                ? tokens - model::ExecutionLimits::speculativeScratchTokens
                : 0;
   };
-  require(plan.residentTokensBeside(56 * kMiB, true) == 221'169,
+  require(plan.residentTokensBeside(56 * kMiB, true) == 229'361,
           "beside 56 MiB of images a lone request holds " + std::to_string(plan.residentTokensBeside(56 * kMiB, true)) +
-              " tokens, not the 221,169 the pool's extents hold");
+              " tokens, not the 229,361 the pool's extents hold");
   for (uint64_t beside = 0; beside <= room; beside += kMiB)
     for (const bool lone : {false, true})
       require(plan.residentTokensBeside(beside, lone) == held(beside),
@@ -951,14 +1017,14 @@ void testWhatARequestHoldsBesideMoreIsCountedInThePoolsExtents() {
 }
 
 // A runtime of eight lanes is planned as eight: its arenas, which hold
-// 191.6 MB more decode and 1.0 MB more prefill than four lanes' on the 35B
+// 80.8 MB more decode and 1.0 MB more prefill than four lanes' on the 35B
 // (model::plannedDecodeBytes, Apple10), and their KV runway are in the plan
 // and its minimum. Where memory bounds the context, the 35B's on a 24 GB M6, the
 // plan offers less than four lanes' and carries what four would leave
 // (EngineMemoryPlan::compareDefaultLanes); where it holds the window beside
 // them, a 36 GB M5 Max's, it carries nothing.
 void testEightLanesArePlannedAsEight() {
-  constexpr uint64_t kDecode = 191'643'648, kPrefill = 1'015'808;
+  constexpr uint64_t kDecode = k35BFourLanesDecode, kPrefill = 1'015'808;
   for (const auto &[mac, target, costs] : {std::tuple{kM6, k35BQ2, true}, {kStudio, k35BQ4, false}}) {
     const EngineMemoryPlan four = test::requireMemoryPlan(deviceOf(mac), target.profile());
     Target wide = target;
@@ -977,38 +1043,81 @@ void testEightLanesArePlannedAsEight() {
             std::string("eight lanes of the 35B on the ") + mac.name + " were not planned as eight");
     require((eight.maximumContextTokens() < four.maximumContextTokens()) == costs,
             std::string("eight lanes of the 35B on the ") + mac.name + (costs ? " cost no" : " cost") + " context");
-    eight.compareDefaultLanes(four, eight.maximumContextTokens(), 0);
+    eight.compareDefaultLanes(four, eight.maximumContextTokens());
     require(b.defaultLanesContextTokens == (costs ? four.maximumContextTokens() : 0),
             std::string("eight lanes of the 35B on the ") + mac.name + " did not carry four lanes' context");
     // A --max-context both hold is served alike: nothing to say.
-    eight.compareDefaultLanes(four, 65'536, 65'536);
-    require(b.defaultLanesContextTokens == 0,
+    ModelMemoryProfile askedFour = target.profile(), askedEight = wide.profile();
+    askedFour.requestedContextTokens = askedEight.requestedContextTokens = 65'536;
+    require(!test::requireMemoryPlan(deviceOf(mac), askedEight)
+                 .compareDefaultLanes(test::requireMemoryPlan(deviceOf(mac), askedFour), 65'536),
             std::string("eight lanes of the 35B on the ") + mac.name + " said a cost a 64K context does not pay");
   }
 }
 
+// A lane's GDN decode tape lives in its running cells, each rounded to whole
+// host pages with its tape (model::GdnStateLayout::runningCellBytes), not in
+// the decode arena's two slots of every configured lane: the 35B's tape is
+// 461,824 B a layer of its 30 GDN layers. Against a plan whose arena held the
+// slots and whose lane state left them out, charged the two host pages a
+// lane each cell's rounding may take more, a start of 4 to 64 lanes on the M6
+// and the M5 Max serves at least the context, and beside one request of that
+// context and at each typical context runs at least the requests; where the
+// arena's slots leave no start (64 lanes on the M6) the cells' plan starts.
+// Both take the eight lanes' decode arena a lane more past four lanes.
+void testRunningCellsHoldWhatTheArenaHeld() {
+  constexpr uint64_t kSlot = 30 * 461'824;
+  for (const auto &[mac, target] : {std::pair{kM6, k35BQ2}, {kStudio, k35BQ4}})
+    for (const uint32_t lanes : {4U, 8U, 16U, 32U, 64U}) {
+      Target cells = target;
+      cells.chunk.lanes = lanes;
+      cells.chunk.sharedDecodePlannedAllocatedBytes += (lanes - 4) * k35BFourLanesDecode / 4;
+      Target arena = cells;
+      arena.chunk.laneStatePlannedAllocatedBytes -= 2 * alignUp(kSlot);
+      arena.chunk.sharedDecodePlannedAllocatedBytes += alignUp(lanes * 2 * kSlot) + lanes * 2 * kHostPageBytes;
+      EngineMemoryPlan inCells = test::requireMemoryPlan(deviceOf(mac), cells.profile());
+      EngineMemoryPlanResult planned = evaluateEngineMemoryPlan(deviceOf(mac), arena.profile(), 0);
+      require(planned.plan.has_value() == (mac.workingSet != kM6.workingSet || lanes < 64),
+              std::string("a plan whose arena held the tapes ") + (planned.plan ? "started " : "did not start ") +
+                  std::to_string(lanes) + " lanes of the 35B on the " + mac.name);
+      if (!planned.plan) continue;
+      EngineMemoryPlan &inArena = *planned.plan;
+      const uint32_t served = inArena.maximumContextTokens();
+      inCells.noteConcurrentRequests(served);
+      inArena.noteConcurrentRequests(served);
+      const EngineMemoryBreakdown &a = inCells.breakdown(), &b = inArena.breakdown();
+      bool typical = true;
+      for (size_t i = 0; i < kTypicalContextTokens.size(); ++i) typical &= a.typicalRequests[i] >= b.typicalRequests[i];
+      require(inCells.maximumContextTokens() >= served && a.concurrentRequests >= b.concurrentRequests && typical,
+              std::string("the 35B's running cells on the ") + mac.name + " at " + std::to_string(lanes) +
+                  " lanes serve " + std::to_string(inCells.maximumContextTokens()) + " tokens and " +
+                  std::to_string(a.concurrentRequests) + " requests where the arena's tapes served " +
+                  std::to_string(served) + " and " + std::to_string(b.concurrentRequests));
+    }
+}
+
 // An explicit context loads every expert of the 35B where main holds it so
-// on the M6, beside the SSD cache's state staging up to main's 229,361
+// on the M6, beside the SSD cache's state staging up to main's 237,553
 // tokens, and without it up to main's context then (the automatic SSD cache
 // gives its staging up for them, RuntimeResources::create); a token more
-// streams them. 225,000 tokens load them beside the staging, and 233,000
+// streams them. 233,000 tokens load them beside the staging, and 241,000
 // without it.
 void testDenseExplicitContextKeepsMainsExperts() {
   ModelMemoryProfile withoutStaging = k35BQ2.profile();
   withoutStaging.footprint.stateStagingBytes = 0;
   const uint32_t beside = test::requireMemoryPlan(deviceOf(kM6), k35BQ2.profile()).maximumContextTokens(),
                  alone = test::requireMemoryPlan(deviceOf(kM6), withoutStaging).maximumContextTokens();
-  require(beside == 229'361 && beside < 233'000 && alone >= 233'000 && alone < 262'144,
+  require(beside == 237'553 && beside < 241'000 && alone >= 241'000 && alone < 262'144,
           "main's contexts of the 35B on the M6 moved");
   StreamedMemoryInputs inputs = k35BQ2.inputs(kM6);
   const auto streams = [&](uint32_t context) {
     inputs.requestedContextTokens = context;
     return requirePlan(inputs).expertBytes != 0;
   };
-  require(!streams(225'000) && !streams(beside) && streams(beside + 1) && streams(233'000),
+  require(!streams(233'000) && !streams(beside) && streams(beside + 1) && streams(241'000),
           "the 35B beside the SSD cache's staging did not stream its experts exactly past main's context");
   inputs.fixedBytes -= k35BQ2.stagingBytes;
-  require(!streams(233'000) && !streams(alone) && streams(alone + 1),
+  require(!streams(241'000) && !streams(alone) && streams(alone + 1),
           "the 35B without the SSD cache's staging did not stream its experts exactly past main's context");
 }
 
@@ -1606,6 +1715,75 @@ void testEnginePlanServesTheSpilledContext() {
           "a request's KV is not its pages, Full or Index");
 }
 
+// At typical contexts a target whose KV spills places each request as
+// admission does (Engine::placement): Flash-Next's 4K, 16K and 32K pass its
+// 64 pages of history read whole, so a request whose KV no longer fits beside
+// those before it spills where its floor, its tokens' lookup index and its
+// readers hold less than its KV in memory, and else waits. Its readers, the
+// hot block cache of the 512 blocks its rows select, hold more than any of
+// them saves: on each Mac as many run as with every request's KV in memory. At
+// --max-context 64K and --expert-memory 8G on the M6 the dynamic budget is
+// 2,202,688,368 B. A 32K request's 32,783 tokens with a cycle's scratch hold
+// 713,949,984 B in memory: its lane's 276,496,384 B state and 1,025 pages of
+// 423,936 B, each with its 32 tokens' lookup index of 89 B. Beside two such,
+// the budget less a lane's state and what a spilling target holds from its
+// start leaves four 256-page extents, 32,753 tokens past the scratch, so no
+// third fits in memory. Spilled it holds its lane's state, 640 Full pages (64
+// of dense history, 64 of window, two groups of 256), the Index pages of its
+// other 385 at 24,576 B, its tokens' lookup index and the readers:
+// Flash-Next's 613,416,960 B, more than spilling saves, and two run; where its
+// rows select 64 blocks, 153,354,240 B, 713,549,111 B in all, which fits
+// beside the two, and three run.
+void testSpillingTypicalRequestsArePlacedAsAdmissionPlacesThem() {
+  for (const Mac &mac : kMacs) {
+    const StreamedMemoryPlan streamed = requirePlan(kFlashNext.inputs(mac));
+    EngineMemoryPlan plan = test::requireMemoryPlan(
+        deviceOf(mac), kFlashNext.profile(streamed.expertBytes, streamed.tableBytes, streamed.spill));
+    plan.noteConcurrentRequests(plan.maximumContextTokens());
+    const EngineMemoryBreakdown &budget = plan.breakdown();
+    const SpillGeometry geometry = plan.spillGeometry();
+    for (size_t i = 0; i < kTypicalContextTokens.size(); ++i) {
+      const uint32_t tokens = kTypicalContextTokens[i];
+      const uint64_t kvTokens = tokens + model::ExecutionLimits::speculativeScratchTokens;
+      const uint64_t inMemory = plan.residentRequestBytes(tokens);
+      const bool spillsLess = budget.laneStateBytes + geometry.spillFloorBytes(kvTokens) +
+                                  kvTokens * model::kLookupIndexTokenBytes + streamed.spill.readerBytes() <
+                              inMemory;
+      uint32_t resident = 0;
+      while (resident < budget.maximumBatchWidth && plan.residentTokensBeside(resident * inMemory) >= tokens)
+        ++resident;
+      const uint32_t fit = budget.typicalRequests[i];
+      require(tokens > uint64_t{streamed.spill.densePages} * kv::kPageTokens && !spillsLess && fit == resident,
+              std::string("Flash-Next on the ") + mac.name + " runs " + std::to_string(fit) + " requests of " +
+                  std::to_string(tokens) + " tokens where every one's KV in memory runs " +
+                  std::to_string(resident) + (spillsLess ? ", spilling holding less" : ""));
+    }
+  }
+  constexpr uint64_t kLane = 276'496'384, kFull = 423'936, kIndex = 24'576, kLookup = 89;
+  constexpr uint64_t kInMemory = kLane + 1'025 * (kFull + 32 * kLookup);
+  for (const auto &[blocks, readers, runs] :
+       {std::tuple{512U, uint64_t{613'416'960}, 2U}, {64U, uint64_t{153'354'240}, 3U}}) {
+    Target target = kFlashNext;
+    target.sparseKv->selectedBlocks = blocks;
+    StreamedMemoryInputs inputs = target.inputs(kM6);
+    inputs.requestedContextTokens = 65'536;
+    inputs.experts.setting = {StreamedSetting::Mode::Size, 8 * kGiB};
+    const StreamedMemoryPlan streamed = requirePlan(inputs);
+    EngineMemoryPlan plan = test::requireMemoryPlan(
+        deviceOf(kM6), target.profile(streamed.expertBytes, streamed.tableBytes, streamed.spill));
+    plan.noteConcurrentRequests(65'536);
+    const EngineMemoryBreakdown &budget = plan.breakdown();
+    const uint64_t spilled = kLane + 640 * kFull + 385 * kIndex + 32'783 * kLookup + readers;
+    require(budget.dynamicBudgetBytes == 2'202'688'368 && budget.laneStateBytes == kLane &&
+                plan.residentRequestBytes(32'768) == kInMemory && plan.residentTokensBeside(2 * kInMemory) == 32'753 &&
+                streamed.spill.readerBytes() == readers && (spilled < kInMemory) == (runs == 3) &&
+                budget.typicalRequests.back() == runs,
+            "Flash-Next whose rows select " + std::to_string(blocks) + " blocks runs " +
+                std::to_string(budget.typicalRequests.back()) + " requests of 32K tokens at a 64K context on the M6, "
+                "not " + std::to_string(runs));
+  }
+}
+
 // A target whose KV spills runs a request of a served context past its
 // resident one with that KV on the SSD cache, since no start holds it in
 // memory (Engine::placement), so the requests its plan runs at once beside one
@@ -1698,10 +1876,19 @@ void testResidentContextIsWhatALoneStartTakes() {
 }
 
 // A disk bound below the resident context leaves the resident context, and
-// names what bounds the maximum.
+// names what bounds the maximum: a context asked for that the plan holds
+// names the ask, one it does not hold the plan's bound, and no context, where
+// none is asked for, memory.
 void testContextBoundNames() {
+  const ContextBounds asked{.window = 1'010'000, .resident = 60'000, .spilled = 1'010'000, .disk = 1'010'000,
+                            .asked = 262'144};
   require(ContextBounds{.window = 262'144, .resident = 300'000}.bound() == std::string_view("model") &&
               ContextBounds{.window = 262'144, .resident = 100'000}.bound() == std::string_view("memory") &&
+              ContextBounds{.window = 262'144}.bound() == std::string_view("memory") &&
+              asked.maximum() == 262'144 && asked.bound() == std::string_view("asked") &&
+              ContextBounds{.window = 1'010'000, .resident = 60'000, .spilled = 1'010'000, .disk = 400'000,
+                            .asked = 500'000}
+                      .bound() == std::string_view("disk") &&
               ContextBounds{.window = 1'010'000, .resident = 60'000, .spilled = 1'010'000, .disk = 400'000}.bound() ==
                   std::string_view("disk") &&
               ContextBounds{.window = 1'010'000, .resident = 60'000, .spilled = 500'000, .disk = 900'000}.bound() ==
@@ -1773,7 +1960,9 @@ int main() {
     testUnifiedElasticBudget();
     testTheContextBesideMoreIsTheCapacityLessWhatItTakes();
     testAContextCappedForTheScratchItLacksIsBoundByMemory();
+    testAnAskedContextBoundsThePlan();
     testTheRequestsRunAtOnceAreTheLanesWhoseStatesFitBesideOne();
+    testTypicalContextsRunTheRequestsThatFit();
     testBf16BudgetAndStatus();
     testStateFormatStatus();
     testMinimumHoldsTheWarmupRunway();
@@ -1797,6 +1986,7 @@ int main() {
     testDense35BKeepsMainsPlan();
     testWhatARequestHoldsBesideMoreIsCountedInThePoolsExtents();
     testEightLanesArePlannedAsEight();
+    testRunningCellsHoldWhatTheArenaHeld();
     testDenseExplicitContextKeepsMainsExperts();
     testDenseExplicitContextStreamsExperts();
     testAWindowedRequestGetsItsKvAndTheExpertsTheRest();
@@ -1812,6 +2002,7 @@ int main() {
     testServedPlanStagesAsTheSizedPlan();
     testPlanSetsTheStoresFloor();
     testEnginePlanServesTheSpilledContext();
+    testSpillingTypicalRequestsArePlacedAsAdmissionPlacesThem();
     testASpilledContextCappedForTheScratchItLacksIsBoundByMemory();
     testASpillingTargetRunsItsLanesBesideTheServedContextsFloor();
     testResidentContextIsWhatALoneStartTakes();

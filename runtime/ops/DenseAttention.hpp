@@ -33,10 +33,10 @@ public:
   [[nodiscard]] static uint32_t paddedKeys(uint32_t rows) noexcept;
   // softmax(q k^T scale) v of `rows` rows of `heads` heads of `dimensions`,
   // every row over all `rows` keys, written for the rows alone. The kernel
-  // takes heads of 72 or 64, Qwen3.5's and Inkling 2's vision towers'.
-  // With fp32 (heads of 72 alone), queries, keys and values are fp32 and
-  // the probabilities stay fp32; the output is bf16 either way. Throws
-  // unless every tensor holds what the kernel reaches.
+  // takes heads of 72, 64 or 96, Qwen3.5's, Inkling 2's and Muse Glimmer
+  // 1.5's vision towers'. With fp32 (heads of 72 alone), queries, keys and
+  // values are fp32 and the probabilities stay fp32; the output is bf16
+  // either way. Throws unless every tensor holds what the kernel reaches.
   static void add(metal::CommandGraph &graph, const DenseAttentionTensors &tensors, uint32_t heads,
                   uint32_t dimensions, uint32_t rows, float scale, bool fp32 = false);
 };

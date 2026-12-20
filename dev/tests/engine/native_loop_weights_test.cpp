@@ -121,7 +121,7 @@ void testIdleWeightsAreReleasedAndRestored(bool releasable) {
   constexpr double kIdleReleaseSeconds = 2.0;
   constexpr double idleRelease = 1000.0 * kIdleReleaseSeconds;
   Weights weights;
-  ReleasableMemory memory({&weights}, std::nullopt);
+  ReleasableMemory memory(&weights, nullptr, std::nullopt);
   engine::NativeLoopConfig config;
   config.engine.maxContext = 1024;
   config.engine.weights = WeightResidencyConfig{
@@ -222,7 +222,7 @@ void testReleasableMemoryRestoresTheExpertsAfterTheImages() {
       return true;
     }
   } experts;
-  ReleasableMemory memory({&weights, &experts}, std::nullopt);
+  ReleasableMemory memory(&weights, &experts, std::nullopt);
   const metal::AllocationAdmission admit = [](uint64_t, const std::function<void()> &operation) {
     operation();
     return metal::AllocationResult{};
@@ -260,29 +260,29 @@ void testIdleReleaseRestoresTheSplitLast() {
   // whose program does not load again (`failLoad`) does.
   bool loaded = true, released = false, stopped = false, failLoad = false;
   uint32_t loads = 0;
-  ReleasableMemory memory(
-      {&weights}, ReleasableMemory::Split{
-                   [&] {
-                     require(weights.released(),
-                             "the split's program was unloaded before the images were released");
-                     if (released)
-                       return false;
-                     released = true;
-                     loaded = false;
-                     return true;
-                   },
-                   [&] {
-                     require(!weights.released() && !loaded,
-                             "the split's program was loaded before every image was written back");
-                     if (!released || stopped)
-                       return;
-                     released = false;
-                     ++loads;
-                     if (failLoad)
-                       stopped = true;
-                     else
-                       loaded = true;
-                   }});
+  ReleasableMemory memory(&weights, nullptr,
+                          ReleasableMemory::Split{
+                              [&] {
+                                require(weights.released(),
+                                        "the split's program was unloaded before the images were released");
+                                if (released)
+                                  return false;
+                                released = true;
+                                loaded = false;
+                                return true;
+                              },
+                              [&] {
+                                require(!weights.released() && !loaded,
+                                        "the split's program was loaded before every image was written back");
+                                if (!released || stopped)
+                                  return;
+                                released = false;
+                                ++loads;
+                                if (failLoad)
+                                  stopped = true;
+                                else
+                                  loaded = true;
+                              }});
   engine::NativeLoopConfig config;
   config.engine.maxContext = 1024;
   config.engine.weights = WeightResidencyConfig{.weights = &memory};
@@ -373,11 +373,12 @@ void testRefusedRestoreWaitsForMemory() {
                           [&] { return hostMemory(hostAvailable); }, 0);
   Weights weights;
   uint32_t programReleases = 0, programLoads = 0;
-  ReleasableMemory memory({&weights}, ReleasableMemory::Split{[&] {
-                                                             ++programReleases;
-                                                             return true;
-                                                           },
-                                                           [&] { ++programLoads; }});
+  ReleasableMemory memory(&weights, nullptr,
+                          ReleasableMemory::Split{[&] {
+                                                    ++programReleases;
+                                                    return true;
+                                                  },
+                                                  [&] { ++programLoads; }});
   engine::NativeLoopConfig config;
   config.engine.maxContext = 1024;
   config.engine.resourceWaitTimeoutMilliseconds = kWaitLimit;
@@ -528,7 +529,7 @@ void testIdleReleaseOffReleasesOnlyOnRequest() {
 // request restores them as after the idle release.
 void testReleaseRequestGivesTheWeightsBackWhenIdle() {
   Weights weights;
-  ReleasableMemory memory({&weights}, std::nullopt);
+  ReleasableMemory memory(&weights, nullptr, std::nullopt);
   engine::NativeLoopConfig config;
   config.engine.maxContext = 1024;
   config.engine.weights = WeightResidencyConfig{.weights = &memory};

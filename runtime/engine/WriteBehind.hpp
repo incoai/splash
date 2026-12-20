@@ -1,6 +1,7 @@
 #pragma once
 
 #include "engine/Cache.hpp"
+#include "engine/CacheRecency.hpp"
 
 #include <cstdint>
 #include <deque>
@@ -48,6 +49,14 @@ struct WriteBehindSnapshot final {
 // demand keep their turn while they stay the newest of their conversations:
 // a publication drops those that are not (Cache::newestPoint), so demand
 // finds no backlog of superseded points.
+//
+// On a full quota a persistent tier's copies ahead take the room of a
+// conversation memory has let go once no request has used it for
+// RecencyTimeline::kIdleMilliseconds (Cache::freeDiskSpace): run() follows
+// the cache's recency order by the engine's clock and tells the cache how far
+// back that lies. One memory still holds keeps its copies: conversations that
+// fit in memory and not in the quota would else take each other's room at
+// each return and write their chains again.
 //
 // Points are copied one at a time, in publication order, skipping those
 // that wait, and none while a claim waits for memory on its way back: what
@@ -113,17 +122,14 @@ private:
   // Counts a step that settled its point; false while it is in progress.
   bool settle(uint64_t block, PersistStatus status);
   static constexpr double kNever = std::numeric_limits<double>::infinity();
-  // What the cache's units that go at once, waiting for no write to land
-  // (the state the idle staging buffer writes among them), free at most
-  // (Cache::peek), plus what the copies ahead in flight free once they
-  // land, is less than `demandBytes`.
-  [[nodiscard]] bool demanded(uint64_t demandBytes) const;
   // A temporary tier's point whose request has not ended.
   [[nodiscard]] bool inUse(uint64_t block) const noexcept;
 
   Cache &cache_;
   std::deque<Point> waiting_;
   std::unordered_set<uint64_t> queued_;
+  // The cache's recency order by the engine's clock, which run() follows.
+  RecencyTimeline uses_;
   // Why the last step stopped before the points due: a claim waits, the
   // demand was covered, or the first point due and not in use waits for
   // writes or restores to land, its own or the tier's, or for the write

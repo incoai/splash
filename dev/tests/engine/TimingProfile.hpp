@@ -16,6 +16,8 @@
 #include <cstdint>
 #include <functional>
 #include <span>
+#include <stdexcept>
+#include <string>
 #include <string_view>
 #include <utility>
 
@@ -40,6 +42,12 @@ struct TimingProfile final {
   // and per distinct expert a layer routes.
   double chunkMilliseconds = 0, rowMilliseconds = 0, megapairMilliseconds = 0, indexMegapairMilliseconds = 0;
   double expertMilliseconds = 0;
+  // The Neural Engine FFN split: the least rows of a command it takes
+  // (CommandLimits::minimumUnitRows), none without one, and a row's time in
+  // those commands in place of rowMilliseconds, and where it has one their
+  // turnaround in place of turnaroundMilliseconds.
+  uint32_t splitRows = 0;
+  double splitRowMilliseconds = 0, splitTurnaroundMilliseconds = 0;
   // SSD reads of a prefill: weights read on demand and spilled K/V.
   double weightBytesPerMillisecond = 0, spilledKvBytesPerMillisecond = 0;
   // A command's host steps take at least hostFloorMilliseconds (every
@@ -142,15 +150,19 @@ struct TimedCommand final {
 
 // What a prefill command or pass takes on the profile, its layers routing
 // `distinctPerLayer` experts each: compute (its layers' share of the whole
-// command's, the pairs it counts and its experts), the reads compute does
-// not hide, at least its layers' share of the host floor, and its
-// turnaround.
+// command's, its rows at the split's time where it takes them, the pairs it
+// counts and its experts), the reads compute does not hide, at least its
+// layers' share of the host floor, and its turnaround.
 [[nodiscard]] inline CommandTimes prefillTimes(const TimingProfile &profile, const TimedCommand &command,
                                                double distinctPerLayer) noexcept {
   const model::CommandWork &work = command.work;
   const double layers = double(command.layers) / profile.layers;
+  const bool split = profile.splitRows && command.rows >= profile.splitRows;
+  const double row = split ? profile.splitRowMilliseconds : profile.rowMilliseconds;
+  const double turnaround = split && profile.splitTurnaroundMilliseconds ? profile.splitTurnaroundMilliseconds
+                                                                          : profile.turnaroundMilliseconds;
   const double compute =
-      layers * (command.chunks * profile.chunkMilliseconds + command.rows * profile.rowMilliseconds) +
+      layers * (command.chunks * profile.chunkMilliseconds + command.rows * row) +
       double(work.attentionPairs) * profile.megapairMilliseconds / 1e6 +
       double(command.indexPairs) * profile.indexMegapairMilliseconds / 1e6 +
       command.layers * distinctPerLayer * profile.expertMilliseconds;
@@ -162,7 +174,7 @@ struct TimedCommand final {
   const double reads = weights + stream;
   const double host =
       std::max(layers * profile.hostFloorMilliseconds, reads - profile.hiddenShare * std::min(reads, compute));
-  return {.wallMilliseconds = profile.turnaroundMilliseconds + compute + host,
+  return {.wallMilliseconds = turnaround + compute + host,
           .hostWaitMilliseconds = host,
           .historyWaitMilliseconds = stream,
           .sample = {.work = work}};
@@ -173,9 +185,13 @@ struct TimedCommand final {
 }
 
 // A decode command of `width` lanes verifying `rows` rows at the experts'
-// residency, `spillLanes` of its lanes reading spilled K/V.
+// residency, `spillLanes` of its lanes reading spilled K/V. A width past
+// those the profile measured (decodeMilliseconds holds zeros there) throws:
+// its command would take no time, and every bound on it would hold.
 [[nodiscard]] inline CommandTimes decodeTimes(const TimingProfile &profile, uint32_t width, uint32_t rows,
-                                              double residentShare, uint32_t spillLanes) noexcept {
+                                              double residentShare, uint32_t spillLanes) {
+  if (!(profile.decodeMilliseconds.at(width - 1) > 0.0))
+    throw std::logic_error("a decode command of " + std::to_string(width) + " lanes, past its profile's widths");
   const double reads =
       profile.decodeWeightBytesPerMillisecond
           ? (decodeBytesPerToken(profile, residentShare) - decodeBytesPerToken(profile, profile.measuredResidentShare)) *
@@ -283,7 +299,7 @@ private:
 
 // Fitted profiles (TimingProfile.cpp records the fits and their sources).
 extern const TimingProfile kM6FlashNextQ2, kStudio18GFlashNextQ2, kStudio36FlashNextQ2, kStoreLessSpillFlashNext,
-    kDense27B, kFlint, k35BStudio18G;
+    kDense27B, k48G27B, k48G27BLoad, k48GQwen4, kM635B, kStudioQwen4, kFlint, k35BStudio18G;
 extern const std::array<MeasuredCommand, 11> kM6FlashNextQ2Commands;
 extern const std::array<MeasuredCommand, 4> kStudio18GFlashNextQ2Commands;
 extern const std::array<MeasuredPrompt, 3> kDense27BPrompts;
