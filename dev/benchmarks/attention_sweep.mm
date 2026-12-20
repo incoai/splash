@@ -14,7 +14,7 @@
 // print the same digests, whatever their storage.
 //
 // usage: attention-sweep METALLIB [--histories 0,2048,...] [--rows 2048,...]
-//                        [--shapes 27b,35b,122b,fn,q4,flint-window,flint-full,inkling-window,inkling-full]
+//                        [--shapes 27b,35b,122b,fn,q4,flint-window,flint-full,glimmer-window,glimmer-full,inkling-window,inkling-full]
 //                        [--lanes 1,4] [--verify-rows 8,16] [--lane-rows 16,6,5,5] [--repeat N]
 //                        [--phases both|verify|prefill] [--compare-metallib PATH] [--kv-format int8|bf16|nvfp4]
 //                        [--extent-pages N] [--qsa shared|independent|overlapping|pages|indexer]
@@ -32,6 +32,11 @@
 // over 4 KV heads of 128 dimensions with a learned sink per query head, 35
 // that attend a window of the 512 keys before each row and 14 that attend
 // the whole history (ops::AttentionVariant).
+//
+// glimmer-window and glimmer-full are Muse Glimmer 1.5's two kinds of layers:
+// 32 query heads over 2 KV heads of 128 dimensions with an output gate after
+// every head's queries, 39 that attend a window of the 2047 keys before each
+// row with whole-head RoPE and 13 full attention layers without RoPE.
 //
 // inkling-window and inkling-full are Inkling-2-Mini's relative attention
 // (ops::RelativeAttention): 24 query heads over 8 KV heads of 128
@@ -129,7 +134,7 @@ constexpr uint32_t kLayer = 1;
 // The memory plan's extents of the full models: 16, 10, 12, 12 and 49
 // attention layers.
 constexpr uint32_t kModelLayers27b = 16, kModelLayers35b = 10, kModelLayers122b = 12, kModelLayersFn = 12, kModelLayersQ4 = 10,
-                   kModelLayersFlint = 49, kModelLayersInkling = 48;
+                   kModelLayersFlint = 49, kModelLayersGlimmer = 52, kModelLayersInkling = 48;
 // Qwen3.8-Flash-Next's QSA: the indexer's top_k of 2048 tokens in blocks of 4.
 constexpr uint32_t kQsaTopBlocks = 512, kQsaBlockTokens = SPLASH_ATTENTION_BLOCK_TOKENS;
 // --qsa overlapping: the blocks a tile's rows choose theirs from, three times
@@ -140,6 +145,7 @@ constexpr uint32_t kQsaOverlapBlocks = 3 * kQsaTopBlocks;
 // The shapes that attend sparsely, through QSA lists where --qsa makes them.
 bool isSparse(const std::string &shape) { return shape == "fn" || shape == "q4"; }
 bool isFlint(const std::string &shape) { return shape == "flint-window" || shape == "flint-full"; }
+bool isGlimmer(const std::string &shape) { return shape == "glimmer-window" || shape == "glimmer-full"; }
 bool isInkling(const std::string &shape) { return shape == "inkling-window" || shape == "inkling-full"; }
 
 // An Inkling-2-Mini shape's application: a sliding one's window, or a full
@@ -154,6 +160,10 @@ AttentionShape shapeOf(const std::string &shape, kv::Format format) {
                           format};
   if (shape == "flint-window") return AttentionShape{32, 4, 128, format, false, {.rotated = true, .windowTokens = 512}};
   if (shape == "flint-full") return AttentionShape{32, 4, 128, format, false, {.rotated = false, .windowTokens = 0}};
+  if (shape == "glimmer-window")
+    return AttentionShape{32, 2, 128, format, false, {.rotated = true, .windowTokens = 2047}};
+  if (shape == "glimmer-full")
+    return AttentionShape{32, 2, 128, format, false, {.rotated = false, .windowTokens = 0}};
   if (shape == "fn") return AttentionShape{24, 2, 256, format, true};
   if (shape == "q4") return AttentionShape{16, 2, 256, format, true};
   if (shape == "122b") return AttentionShape{32, 2, 256, format};
@@ -166,6 +176,7 @@ uint32_t modelLayers(const std::string &shape) {
          : shape == "35b"  ? kModelLayers35b
          : shape == "122b" ? kModelLayers122b
          : isFlint(shape)  ? kModelLayersFlint
+         : isGlimmer(shape) ? kModelLayersGlimmer
          : isInkling(shape) ? kModelLayersInkling
          : shape == "q4"   ? kModelLayersQ4
                            : kModelLayersFn;
@@ -175,7 +186,7 @@ std::string modelName(const std::string &shape) {
   return shape == "27b"    ? "qwen3.8-27b"
          : shape == "35b"  ? "qwen3.6-35b-a3b"
          : shape == "122b" ? "qwen3.5-122b-a10b"
-         : isFlint(shape) || isInkling(shape) ? shape
+         : isFlint(shape) || isGlimmer(shape) || isInkling(shape) ? shape
          : shape == "q4"   ? "qwen4-35b-a3b"
                            : "qwen3.8-flash-next";
 }
@@ -772,7 +783,7 @@ int main(int argc, const char *argv[]) {
   try {
     if (argc < 2) {
       std::cerr << "usage: attention-sweep METALLIB [--histories LIST] [--rows LIST] "
-                   "[--shapes 27b,35b,122b,fn,q4,flint-window,flint-full,inkling-window,inkling-full] "
+                   "[--shapes 27b,35b,122b,fn,q4,flint-window,flint-full,glimmer-window,glimmer-full,inkling-window,inkling-full] "
                    "[--lanes LIST] [--verify-rows LIST] [--lane-rows LIST] [--repeat N] [--phases both|verify|prefill] "
                    "[--compare-metallib PATH] [--kv-format int8|bf16|nvfp4] "
                    "[--extent-pages N] [--qsa shared|independent|overlapping|pages|indexer] "
@@ -837,9 +848,10 @@ int main(int argc, const char *argv[]) {
           const std::string shape =
               value.substr(start, comma == std::string::npos ? std::string::npos : comma - start);
           if (shape != "27b" && shape != "35b" && shape != "122b" && !isSparse(shape) && !isFlint(shape) &&
-              !isInkling(shape))
+              !isGlimmer(shape) && !isInkling(shape))
             throw std::invalid_argument(
-                "--shapes takes 27b, 35b, 122b, fn, q4, flint-window, flint-full, inkling-window or inkling-full");
+                "--shapes takes 27b, 35b, 122b, fn, q4, flint-window, flint-full, glimmer-window, glimmer-full, "
+                "inkling-window or inkling-full");
           shapes.push_back(shape);
           if (comma == std::string::npos) break;
           start = comma + 1;
