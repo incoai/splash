@@ -123,8 +123,8 @@ inline void moe_matrix_down_tiles(Input input, device const MoeTileDescriptor *t
       formats(s.format, [&](auto f) {
         moe_matrix_sums<decltype(f)>(row_at, tile.rows, K, s, origin, tl, scales, ushort(simd_lane), sums);
       });
-      moe_matrix_elements(tile.rows, ushort(simd_lane), sums, [&](uint row, uint column, float v) {
-        output[out + ulong(row) * N + column] = bfloat(v * scale);
+      moe_matrix_quads(tile.rows, ushort(simd_lane), sums, [&](uint row, uint column, float4 v) {
+        *reinterpret_cast<device bfloat4 *>(output + out + ulong(row) * N + column) = bfloat4(v * scale);
       });
     }
   }
@@ -367,6 +367,11 @@ template [[host_name("moe_expert_gguf_m8_gate_up_mixed_s0_softcap4_25")]] kernel
 template [[host_name("moe_expert_gguf_m32_gate_up_mixed_s0_softcap4_25")]] kernel MoeExpertGgufGateUpKernel
     moe_expert_gguf_gate_up<32, 2, 0, SoftcappedSwiglu<4, 25>>;
 
+inline void moe_store_bfloat4(device bfloat *dst, bfloat4 v) { *reinterpret_cast<device bfloat4 *>(dst) = v; }
+inline void moe_store_bfloat4(device coherent(device) bfloat *dst, bfloat4 v) {
+  *reinterpret_cast<device coherent(device) bfloat4 *>(dst) = v;
+}
+
 // Column tile x of tile t of the matrix tile's gate/up pass: the gate's simdgroup parks its bf16 sums in the
 // threadgroup's `gate`, and after a barrier the up one writes the activation of both to `output`.
 template <ushort Tables, uint Shared, class Activation, class Output>
@@ -386,10 +391,17 @@ inline void moe_matrix_gate_up_tile(device bfloat *input, device const MoeTileDe
   const auto row_at = [&](uint row) {
     return input + ulong(grouped_routes[tile.first_row + row] / p.routes_per_row) * K;
   };
-  const auto park = [&](uint row, uint column, float v) { gate[row][column] = bfloat(v * w.scale); };
-  const auto activate = [&](uint row, uint column, float v) {
-    output[out + ulong(row) * N + column] =
-        bfloat(Activation::value(float(bfloat(v * w.scale)), float(gate[row][column])));
+  const auto park = [&](uint row, uint column, float4 v) {
+    *reinterpret_cast<threadgroup bfloat4 *>(&gate[row][column]) = bfloat4(v * w.scale);
+  };
+  const auto activate = [&](uint row, uint column, float4 v) {
+    const bfloat4 up_bf = bfloat4(v * w.scale);
+    const bfloat4 g_bf = *reinterpret_cast<threadgroup const bfloat4 *>(&gate[row][column]);
+    moe_store_bfloat4(output + out + ulong(row) * N + column,
+                      bfloat4(float4(Activation::value(float(up_bf.x), float(g_bf.x)),
+                                     Activation::value(float(up_bf.y), float(g_bf.y)),
+                                     Activation::value(float(up_bf.z), float(g_bf.z)),
+                                     Activation::value(float(up_bf.w), float(g_bf.w)))));
   };
   // The simdgroups meet outside the switches, whose formats may differ.
   if (kMoeColumnTiles && moe_column_tile(tiles, t)) {
@@ -401,9 +413,9 @@ inline void moe_matrix_gate_up_tile(device bfloat *input, device const MoeTileDe
   moe_formats<4>()(w.segment.format, [&](auto f) {
     moe_matrix_sums<decltype(f)>(row_at, tile.rows, K, w.segment, origin, w.table, scales, ushort(simd_lane), sums);
   });
-  if (!up) moe_matrix_elements(tile.rows, ushort(simd_lane), sums, park);
+  if (!up) moe_matrix_quads(tile.rows, ushort(simd_lane), sums, park);
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  if (up) moe_matrix_elements(tile.rows, ushort(simd_lane), sums, activate);
+  if (up) moe_matrix_quads(tile.rows, ushort(simd_lane), sums, activate);
 }
 
 // The 32-row gate/up pass on the matrix tile (ops::MoeConfig::matrixTile), which reads the step's rows in place
@@ -420,7 +432,7 @@ kernel void moe_expert_gguf_matrix_gate_up(
     uint simd_group [[simdgroup_index_in_threadgroup]]) {
   threadgroup half2 tl[Tables * kQuantPairTableEntries];
   alignas(16) threadgroup float2 scales[2][kMoeScaleStage];
-  threadgroup bfloat gate[kMoeMatrixRows][GGUF_COLUMN_COLUMNS];
+  alignas(16) threadgroup bfloat gate[kMoeMatrixRows][GGUF_COLUMN_COLUMNS];
   const uint t = moe_first_tile(tile_count, p.tiles) + group.y;
   if (t >= moe_end_tile(tile_count, p.tiles)) return;
   moe_matrix_gate_up_tile<Tables, Shared, Activation>(input, tiles, t, gsw0, gsw1, gsmeta, usw0, usw1, usmeta, output,

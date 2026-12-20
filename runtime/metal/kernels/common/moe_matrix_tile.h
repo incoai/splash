@@ -207,3 +207,19 @@ inline void moe_matrix_elements(uint rows, ushort lane, thread const MoeMatrixSu
       if (row < rows) fn(row, uint(coord.x + offset.x), sums[fi][e]);
     }
 }
+// fn(row, column, float4) for each four-column quad of a lane's live rows (MatmulLaneQuads::Run == 4).
+template <class Fn>
+inline void moe_matrix_quads(uint rows, ushort lane, thread const MoeMatrixSums &sums, Fn fn) {
+  static_assert(MatmulLaneQuads::Run == 4, "each matmul lane quad holds four adjacent columns");
+  const ushort2 coord = MatmulLaneQuads::at(lane);
+#pragma unroll
+  for (ushort fi = 0; fi < kMoeMatrixFragments; ++fi)
+#pragma unroll
+    for (ushort q = 0; q < 4; ++q) {
+      const uint2 offset = MatmulLaneQuads::offset(q * 4, kMatrixRuns);
+      const uint row = fi * GGUF_FRAGMENT_ROWS + coord.y + offset.y;
+      if (row < rows)
+        fn(row, uint(coord.x + offset.x),
+           float4(sums[fi][q * 4], sums[fi][q * 4 + 1], sums[fi][q * 4 + 2], sums[fi][q * 4 + 3]));
+    }
+}
