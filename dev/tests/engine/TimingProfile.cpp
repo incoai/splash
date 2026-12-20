@@ -162,7 +162,9 @@ const TimingProfile kStoreLessSpillFlashNext = [] {
 // Qwen3.8-27B UD-IQ3_XXS on the M6, dense: 64 layers, full attention every
 // 4th. The backend benchmark's prompts (kDense27BPrompts) as commands of 2048
 // rows, solved exactly; decode the benchmark's GPU time a step by width
-// (round1001/intB backend-regression.json, baseline round 1, medians).
+// (round1001/intB backend-regression.json, baseline round 1, medians). It
+// models no Neural Engine split, which that M6 takes from 512 rows by
+// default: its contended units are cut as under --disable-ane.
 const TimingProfile kDense27B{
     .name = "m6-dense-27b",
     .layers = 64,
@@ -172,6 +174,127 @@ const TimingProfile kDense27B{
     .rowMilliseconds = 2.9725,
     .megapairMilliseconds = 1.8532,
     .decodeMilliseconds = {114.61, 114.49, 140.14, 145.34},
+};
+
+// Two Macs' contended prefill units in the serving benchmark's load scenario
+// on 1.8.2 (2026-12-15) as shapes, not fits: its /status samples gave a
+// unit's rows, lanes and wall, not its depth. Decode at a draft's block a
+// lane, each start's measured steps of 8 rows a lane, one to eight lanes.
+//
+// Qwen3.8-27B MLX 4-bit on a 48 GB M5 Pro, kDense27B's layers, its Neural
+// Engine split from 517 rows: units of those rows took 766-1109 ms, a median
+// of 856 (eight clients), which 1.35 ms a row with the split and a pair at
+// kDense27B's cost scaled as the GPU alone's rows' (1.65 against 2.97 ms)
+// put at 0.71 s at a history's start and 1.07 s at 40K; units cut within G
+// below the split, on the GPU alone, held 247-269 rows at a p50 of 0.49 s,
+// 1.65 ms a row beside a fixed part of 0-20 ms. 1.8.3's uncontended units of
+// 1,579 rows at 2.73 lanes, mostly the split's larger share from 1,024 rows,
+// took a median of 2,329 ms, 1.47 ms a row with their attention.
+const TimingProfile k48G27B = [] {
+  TimingProfile profile = kDense27B;
+  profile.name = "48g-27b";
+  profile.turnaroundMilliseconds = 10.0;
+  profile.chunkMilliseconds = 0.0;
+  profile.rowMilliseconds = 1.65;
+  profile.splitRows = 517;
+  profile.splitRowMilliseconds = 1.35;
+  profile.megapairMilliseconds = kDense27B.megapairMilliseconds * 1.65 / kDense27B.rowMilliseconds;
+  profile.decodeMilliseconds = {68.1, 71.7, 92.0, 95.4, 141.4, 143.8, 232.0, 232.8};
+  return profile;
+}();
+
+// The same target and Mac as they served the load scenario at 24 lanes
+// (2026-12-16, seven levels of 16 and 32 clients on the 1.9.0 candidates), fits
+// of its commands, each read from its prompts' first-token log lines: 408 below
+// the split's least rows, 62 ms and 1.40 ms a row within 20 ms of them (one
+// deviation), and 1,053 from them, 250 ms and 1.03 ms a row and 1.15 ms per 1e6
+// pairs within 62 ms. Beside k48G27B's shapes of the same commands it prices
+// the fixed part the split's commands pay. Decode the cycles' mean wall by
+// width over the same levels' /status samples, one to eight lanes, and 12 ms a
+// lane more. In 15 minutes of the scenario's clients at 1, 2, 4, 8 and 16,
+// 1.8.2's scheduler on these costs gave 34, 40, 42, 44 and 44 tok/s where the
+// Mac gave 34, 40, 40, 42 and 41.
+const TimingProfile k48G27BLoad = [] {
+  TimingProfile profile = k48G27B;
+  profile.name = "48g-27b-load";
+  profile.turnaroundMilliseconds = 62.0;
+  profile.rowMilliseconds = 1.40;
+  profile.splitTurnaroundMilliseconds = 250.0;
+  profile.splitRowMilliseconds = 1.03;
+  profile.megapairMilliseconds = 1.15;
+  profile.decodeMilliseconds = {75.8, 86.8, 91.2, 98.9, 104.6, 110.1, 114.7, 126.3};
+  for (uint32_t lane = 8; lane < 24; ++lane)
+    profile.decodeMilliseconds.at(lane) = profile.decodeMilliseconds.at(lane - 1) + 12.0;
+  return profile;
+}();
+
+// Qwen4-35B-A3B oQ4e on a 48 GB M5 Pro, its experts resident, at 64 lanes
+// (2026-12-16, 64 clients' prompts of 86 to 334 tokens): a least-squares line
+// through 441 prefill commands of 6 to 1,427 rows, each read from its prompts'
+// first-token log lines, 75 ms and 0.34 ms a row, within 11 ms of them (one
+// deviation); so short a history shows no cost a pair. Decode at a draft's
+// block a lane, the start's measured steps of 8 rows a lane at 1 to 8, 16, 32
+// and 64 lanes, linear between them: 294 ms at 54 lanes, where the cycles
+// those prompts waited out took 255 to 295.
+const TimingProfile k48GQwen4 = [] {
+  TimingProfile profile{
+      .name = "48g-qwen4",
+      .layers = 40,
+      .attentionEvery = 4,
+      .turnaroundMilliseconds = 75.0,
+      .rowMilliseconds = 0.34,
+  };
+  constexpr std::array<std::pair<uint32_t, double>, 11> kSteps{
+      {{1, 21.1}, {2, 25.4}, {3, 35.2}, {4, 41.6}, {5, 49.9}, {6, 54.0}, {7, 65.6}, {8, 72.4},
+       {16, 122.2}, {32, 198.7}, {64, 337.1}}};
+  for (size_t step = 0; step + 1 < kSteps.size(); ++step) {
+    const auto [from, least] = kSteps[step];
+    const auto [to, most] = kSteps[step + 1];
+    for (uint32_t width = from; width <= to; ++width)
+      profile.decodeMilliseconds.at(width - 1) = least + (most - least) * (width - from) / (to - from);
+  }
+  return profile;
+}();
+
+// Qwen3.6-35B-A3B UD-Q2_K_XL on the M6, its experts resident: 40 layers,
+// full attention every 4th. A 16K prompt's 512-row units took 230-405 ms, a
+// median of 290 (eight clients), which 30 ms a command, 0.40 ms a row and
+// 1.3 ms per 1e6 pairs put at 237-346 ms over its depths, 291 halfway.
+const TimingProfile kM635B{
+    .name = "m6-35b",
+    .layers = 40,
+    .attentionEvery = 4,
+    .turnaroundMilliseconds = 30.0,
+    .rowMilliseconds = 0.40,
+    .megapairMilliseconds = 1.3,
+    .decodeMilliseconds = {23.3, 32.8, 40.5, 46.8, 62.0, 64.2, 88.2, 83.9},
+};
+
+// unsloth/Qwen4-35B-A3B-GGUF UD-Q4_K_M on the Studio at --expert-memory 16G,
+// its routed experts streaming (8416 of 10,240 slots, a prefill hit of 0.86):
+// 40 layers of 256 experts, 8 a token, routing as k35BStudio18G's. From the
+// same load baseline's /status counters, not a fit of commands: a command
+// took about 308 ms and 0.189 ms a row whatever its depth (one client, 936
+// rows a command at 0.518 ms a row; four, 2746 at 0.301; eight, 3280 at
+// 0.286), here a host floor of 240 ms and 20 ms a pass, its experts' reads
+// hidden under compute. Decode the commands' mean wall at one lane, 20.8 ms,
+// and 5.5 ms a lane more (eight clients: 31.1 ms at 2.87 lanes).
+const TimingProfile kStudioQwen4{
+    .name = "studio-qwen4",
+    .layers = 40,
+    .attentionEvery = 4,
+    .turnaroundMilliseconds = 20.0,
+    .rowMilliseconds = 0.189,
+    .weightBytesPerMillisecond = 12.4e6,
+    .hostFloorMilliseconds = 240.0,
+    .hiddenShare = 1.0,
+    .decodeMilliseconds = {20.8, 26.3, 31.8, 37.3, 42.8, 48.3, 53.8, 59.3},
+    .experts = {.experts = 256,
+                .topK = 8,
+                .expertBytes = 1911603,
+                .routing = {{{183, 108.0}, {1024, 192.0}, {4096, 197.0}, {8192, 203.0}}}},
+    .curve = {.prefillHit = {{{8416, 0.86}, {8416, 0.86}}}},
+    .measuredResidentShare = 8416.0 / 10240,
 };
 
 // unsloth/flint-GGUF UD-Q4_K_XL on the Studio: 49 attending layers, a

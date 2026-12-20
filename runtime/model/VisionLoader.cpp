@@ -2,6 +2,7 @@
 #include "metal/abi/Vision.h"
 #include "model/GgufFile.hpp"
 #include "model/InklingVision.hpp"
+#include "model/MuseGlimmerVision.hpp"
 #include "model/QwenVision.hpp"
 #include "model/SafetensorsCheckpoint.hpp"
 #include "model/VisionPreparation.hpp"
@@ -13,7 +14,6 @@
 #include <array>
 #include <string_view>
 #include <cerrno>
-#include <cmath>
 #include <functional>
 #include <memory>
 #include <set>
@@ -113,28 +113,9 @@ void bindCheckpoint(const SafetensorsCheckpoint &checkpoint, const ops::VisionLa
 // The metadata of a clip qwen3vl_merger mmproj of this layout, with no
 // deepstack block.
 void requireMmprojMetadata(const GgufFile &gguf, const ops::VisionLayout &layout) {
-  const GgufMetadata &metadata = gguf.metadata();
-  if (metadata.architecture() != "clip" || metadata.stringValue("clip.projector_type") != "qwen3vl_merger")
-    throw WeightStoreError("unsupported vision GGUF architecture");
-  for (const auto &[key, expected] : std::initializer_list<std::pair<const char *, uint64_t>>{
-           {"clip.vision.projection_dim", layout.outputHiddenSize},
-           {"clip.vision.patch_size", layout.patchSize},
-           {"clip.vision.embedding_length", layout.hiddenSize},
-           {"clip.vision.feed_forward_length", layout.intermediateSize},
-           {"clip.vision.block_count", layout.depth},
-           {"clip.vision.attention.head_count", layout.heads},
-           {"clip.vision.spatial_merge_size", layout.spatialMerge},
-           {"clip.use_gelu", 1}})
-    if (metadata.unsignedValue(key) != expected) throw WeightStoreError(std::string("vision metadata mismatch: ") + key);
-  const auto epsilon = metadata.floatValue("clip.vision.attention.layer_norm_epsilon");
-  if (!epsilon || !std::isfinite(*epsilon) || std::abs(*epsilon - SPLASH_VISION_NORM_EPSILON) > 1e-12)
-    throw WeightStoreError("vision LayerNorm epsilon mismatch");
-  for (const char *key : {"clip.vision.image_mean", "clip.vision.image_std"}) {
-    const auto values = gguf.numericArray(key);
-    if (!values || values->size() != 3 ||
-        !std::all_of(values->begin(), values->end(), [](double x) { return x == 0.5; }))
-      throw WeightStoreError("vision image normalization mismatch");
-  }
+  vision::requireClipMetadata(gguf, "clip.projector_type", "qwen3vl_merger", layout, SPLASH_VISION_NORM_EPSILON);
+  if (gguf.metadata().unsignedValue("clip.use_gelu") != 1)
+    throw WeightStoreError("vision metadata mismatch: clip.use_gelu");
   // Each block must be declared: a deepstack block feeds the language model
   // through tensors this tower does not have.
   const auto deepstack = gguf.numericArray("clip.vision.is_deepstack_layers");
@@ -172,9 +153,25 @@ void bindMmproj(const GgufFile &gguf, const ops::VisionLayout &layout, Plan &pla
                            gguf.source().path().string() + ")");
 }
 
-// The sections of the layout's tower's image.
-Plan plan(const ops::VisionLayout &layout) {
-  return layout.tower == ops::VisionTower::Inkling ? inklingVisionPlan(layout) : qwenPlan(layout);
+// A tower's image: its sections, a safetensors checkpoint's binding to them
+// or a GGUF mmproj's, and its weights read back.
+struct TowerImage {
+  Plan (*plan)(const ops::VisionLayout &);
+  void (*bindCheckpoint)(const SafetensorsCheckpoint &, const ops::VisionLayout &, Plan &);
+  void (*bindMmproj)(const GgufFile &, const ops::VisionLayout &, Plan &);
+  ops::VisionWeights (*read)(WeightFile &, const ops::VisionLayout &, const Plan &);
+};
+
+// The image of the layout's tower.
+const TowerImage &towerImage(const ops::VisionLayout &layout) {
+  static constexpr TowerImage kQwen{
+      qwenPlan, bindCheckpoint, bindMmproj,
+      [](WeightFile &file, const ops::VisionLayout &tower, const Plan &) { return readQwenVision(file, tower); }};
+  static constexpr TowerImage kInkling{inklingVisionPlan, bindInklingCheckpoint, bindInklingMmproj, readInklingVision};
+  static constexpr TowerImage kMuseGlimmer{museGlimmerVisionPlan, bindMuseGlimmerCheckpoint,
+                                           bindMuseGlimmerMmproj, readMuseGlimmerVision};
+  if (layout.tower == ops::VisionTower::MuseGlimmer) return kMuseGlimmer;
+  return layout.tower == ops::VisionTower::Inkling ? kInkling : kQwen;
 }
 
 } // namespace
@@ -196,17 +193,15 @@ VisionLoader::VisionLoader(const std::filesystem::path &directory, VisionSource 
   requireVisionLayout(layout);
   auto planned = std::make_shared<Planned>();
   planned->layout = layout;
-  planned->plan = plan(layout);
-  const bool inkling = layout.tower == ops::VisionTower::Inkling;
+  const TowerImage &tower = towerImage(layout);
+  planned->plan = tower.plan(layout);
   if (source == VisionSource::Safetensors) {
     planned->checkpoint = std::make_unique<SafetensorsCheckpoint>(directory, contents);
-    if (inkling) bindInklingCheckpoint(*planned->checkpoint, layout, planned->plan);
-    else bindCheckpoint(*planned->checkpoint, layout, planned->plan);
+    tower.bindCheckpoint(*planned->checkpoint, layout, planned->plan);
   } else if (source == VisionSource::Gguf) {
     planned->mmproj = std::make_unique<WeightSource>(directory / "mmproj.gguf");
     const GgufFile mmproj(std::array<WeightSource *, 1>{planned->mmproj.get()}, contents);
-    if (inkling) bindInklingMmproj(mmproj, layout, planned->plan);
-    else bindMmproj(mmproj, layout, planned->plan);
+    tower.bindMmproj(mmproj, layout, planned->plan);
   } else {
     throw WeightStoreError("only MLX and GGUF vision sources are written into images");
   }
@@ -244,8 +239,7 @@ VisionTowerWeights loadVisionTowerWeights(metal::MetalBackend &backend, WeightIm
   const ops::VisionLayout &layout = source.layout();
   VisionTowerWeights result;
   WeightFile file = images.load(source.image());
-  result.tensors = layout.tower == ops::VisionTower::Inkling ? readInklingVision(file, layout, source.imagePlan())
-                                                             : readQwenVision(file, layout);
+  result.tensors = towerImage(layout).read(file, layout, source.imagePlan());
   file.finish();
   result.files.push_back(file.record());
   result.actualAllocatedBytes =
@@ -253,20 +247,25 @@ VisionTowerWeights loadVisionTowerWeights(metal::MetalBackend &backend, WeightIm
   return result;
 }
 
-// The writer relies on the patch embedding's width, two frames of RGB
-// patches for a Qwen tower and one of Inkling's, whose stored width only
-// adds zero columns, and on padding that only adds rows or columns.
+// The writer relies on the patch embedding's width, RGB patches of as many
+// frames as its tower's own layout's hold (two of a Qwen or Muse Glimmer
+// tower, one of Inkling's), whose stored width adds zero columns only where
+// its tower's own does, and on padding that only adds rows or columns; a
+// projector of three matrices has a width between them where its tower's
+// own has one (Muse Glimmer's), and none other has.
 void requireVisionLayout(const ops::VisionLayout &layout) {
-  const uint32_t frames = layout.tower == ops::VisionTower::Inkling ? 1 : 2;
+  const ops::VisionLayout own = ops::visionLayout(layout.tower, layout.outputHiddenSize);
+  const uint32_t frames = own.patchDimension / (ops::kImageChannels * own.patchSize * own.patchSize);
   if (!layout.depth || !layout.hiddenSize || !layout.patchDimension || !layout.intermediateSize ||
       !layout.paddedIntermediateSize || !layout.mergedHiddenSize || !layout.outputHiddenSize || !layout.heads ||
       !layout.headDimension || !layout.positionGridSide || !layout.patchSize || !layout.spatialMerge ||
       layout.heads * layout.headDimension != layout.hiddenSize ||
       layout.paddedIntermediateSize < layout.intermediateSize ||
       layout.mergedHiddenSize != layout.hiddenSize * layout.spatialMerge * layout.spatialMerge ||
-      layout.patchDimension != 3 * frames * layout.patchSize * layout.patchSize ||
+      layout.patchDimension != ops::kImageChannels * frames * layout.patchSize * layout.patchSize ||
       layout.paddedPatchDimension < layout.patchDimension ||
-      (layout.tower == ops::VisionTower::Qwen && layout.paddedPatchDimension != layout.patchDimension))
+      (own.paddedPatchDimension == own.patchDimension && layout.paddedPatchDimension != layout.patchDimension) ||
+      (own.projectorHiddenSize != 0) != (layout.projectorHiddenSize != 0))
     throw WeightStoreError("vision layout is inconsistent");
 }
 

@@ -5,12 +5,14 @@ import socket
 import subprocess
 import sys
 import tempfile
+import types
 import unittest
 from contextlib import nullcontext
 from dataclasses import asdict
 from pathlib import Path
 from unittest import mock
 
+from dev.tests.server.test_video_worker import NO_SPACE, FillingDisk, no_space
 from dev.tests.server_fixtures import (
     empty_page_cache,
     full_render_limits,
@@ -229,6 +231,56 @@ class DocumentWorkerTests(unittest.TestCase):
         self.assertEqual(caught.exception.code, "document_unavailable")
         self.assertFalse(document_worker._workers)
         self.assertFalse(documents._cache)
+
+    def test_a_disk_that_cannot_hold_its_files_refuses_the_pdf_for_now(self):
+        # The PDF the worker reads and the file it writes its pages to: a
+        # disk that cannot hold either refuses the PDF with the 503 of one
+        # the server cannot take now, as a worker that cannot start does,
+        # before any worker starts. The PDF is written unbuffered, the rest
+        # of it again where the disk filled (FillingDisk), which a buffered
+        # file, or a write that left the rest unwritten, would not; each
+        # file is closed.
+        payload = pdf_bytes()
+        sources, made = [], []
+
+        def source(**options):
+            return FillingDisk.opened(sources, **options)
+
+        def output(**options):
+            # The PDF's file is made, the one for its pages is not.
+            if made:
+                return no_space(**options)
+            made.append(tempfile.TemporaryFile(**options))
+            return made[-1]
+
+        for what, opened in (("PDF", source), ("rendered PDF", output)):
+            with self.subTest(what=what):
+                with (
+                    mock.patch.object(
+                        document_worker,
+                        "tempfile",
+                        types.SimpleNamespace(TemporaryFile=opened),
+                    ),
+                    mock.patch.object(document_worker.subprocess, "Popen") as spawn,
+                    self.assertRaises(APIError) as caught,
+                ):
+                    document_worker.render(payload, asdict(full_render_limits()), 60.0)
+                error = caught.exception
+                self.assertEqual(
+                    (error.status, error.message, error.code),
+                    (
+                        503,
+                        f"{what} could not be held on disk: {NO_SPACE}",
+                        "document_unavailable",
+                    ),
+                )
+                spawn.assert_not_called()
+                self.assertFalse(document_worker._workers)
+        self.assertEqual(len(sources), 1)
+        self.assertEqual(sources[0].offered, [payload, payload[-1:]])
+        self.assertTrue(sources[0].closed)
+        self.assertEqual(len(made), 1)
+        self.assertTrue(made[0].closed)
 
 
 class SandboxTests(unittest.TestCase):

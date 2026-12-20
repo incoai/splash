@@ -20,7 +20,9 @@ namespace splash::engine {
 // its known files only, and so is one the root's limit no longer holds
 // (engine::DiskSpace). Removal decides on a namespace nobody holds at that
 // moment, so one a starting process is about to open can go first: the open
-// then makes it again, and that start begins cold.
+// then makes it again, and that start begins cold. Looking at a namespace
+// takes its lock shared, so that every process looking at one root at once
+// sees the same caches.
 //
 // Marks say how the last processes ended. A serving process is marked
 // until it closes cleanly, so a start that finds the mark follows an
@@ -59,18 +61,17 @@ public:
   open(const std::filesystem::path &root, std::string_view cacheNamespace,
        std::chrono::milliseconds lockWait, const std::function<bool()> &cancelled = {});
   // The namespaces under root whose lock nobody holds, this process's own
-  // included, oldest first; a directory of any other name is none.
-  // Housekeeping: one that cannot be looked at is left out.
+  // included, oldest first: another process looking at one at the same time
+  // does not hold it. A directory of any other name is none. Housekeeping:
+  // one that cannot be looked at is left out.
   [[nodiscard]] static std::vector<Idle> idle(const std::filesystem::path &root) noexcept;
   // Removes the idle namespaces nobody opened or wrote for staleAfter, by
-  // their known files only, and returns the others. One someone holds by now
-  // stays, this process's own included. Housekeeping: nothing it meets is
-  // reported.
-  [[nodiscard]] static std::vector<Idle> removeStale(std::vector<Idle> caches,
-                                                     std::chrono::hours staleAfter) noexcept;
+  // their known files only. One someone holds by now stays, this process's
+  // own included. Housekeeping: nothing it meets is reported.
+  static void removeStale(const std::vector<Idle> &caches, std::chrono::hours staleAfter) noexcept;
   // Removes an idle namespace by its known files, and its directory once
-  // nothing else is in it, unless someone holds it or used it since it was
-  // looked at; false then.
+  // nothing else is in it, unless someone holds it, looks at it, or used it
+  // since it was looked at; false then.
   static bool remove(const Idle &cache) noexcept;
   ~CacheDirectory();
   CacheDirectory(const CacheDirectory &) = delete;

@@ -30,4 +30,14 @@ if [ "$status" -ne 1 ] ||
     cat "$work/err" >&2
     exit 1
 fi
+# An explicitly supplied empty capture cannot stand in for the target's rows.
+: > "$work/empty.f32"
+run --window 64:8 --captured-rows "$work/empty.f32"
+if [ "$status" -ne 1 ] ||
+    ! grep -Fqx 'teacher-logits: --captured-rows requires a nonempty file' "$work/err" ||
+    [ -s "$work/out" ]; then
+    echo 'teacher-logits did not refuse an empty capture file' >&2
+    cat "$work/err" >&2
+    exit 1
+fi
 echo 'teacher-logits CLI validation: PASS'

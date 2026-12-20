@@ -25,7 +25,7 @@ Messages requires it.
 | `GET /v1/models`, `/v1/models/{id}` | The served model and its aliases, with the context limit, the input it takes (`input_modalities`), what a request may carry (`limits`: `request_bytes`, `images`, `image_bytes`, `image_source_pixels`, `image_jpeg_source_pixels`, `image_aspect`, `pdf_bytes`, `pdf_pages`, as [images and PDFs](#images-and-pdfs) has them) and what reasoning efforts do ([default reasoning effort](server.md#default-reasoning-effort)) |
 | `POST /tokenize`, `/apply-template` | A text's tokens, or a conversation's rendered prompt, without inference |
 | `POST /v1/judgments`, `/v1/systemone` | Scores over fixed answers ([judgment contracts](#judgment-contracts)) |
-| `POST /v1/memory/release` | Gives the weights back now, as the idle release does, when no request is in service, and the prefix cache's memory as it writes the cache to the SSD cache (dropped where that cache takes no writes); the next request restores the weights and reads back, or prefills again, what it reuses ([explicit release](internals.md#explicit-weights-release)). It takes no body (or `{}`); `200` with `{"released": true, "weights": …}`, `409 engine_busy` while the engine serves a request or restores its weights, `503 engine_busy` when the engine does not answer within 5 s, `503 engine_recovering` or `server_shutdown` while the engine restarts or the server stops, and `500 engine_failed` once the engine has stopped for good, before the server exits |
+| `POST /v1/memory/release` | Gives the weights and the steps' scratch back now, as the idle release does, when no request is in service, and the prefix cache's memory as it writes the cache to the SSD cache (dropped where that cache takes no writes); the next request restores the weights and the scratch and reads back, or prefills again, what it reuses ([explicit release](internals.md#explicit-weights-release)). It takes no body (or `{}`); `200` with `{"released": true, "weights": …}`, `409 engine_busy` while the engine serves a request or restores its weights, `503 engine_busy` when the engine does not answer within 5 s, `503 engine_recovering` or `server_shutdown` while the engine restarts or the server stops, and `500 engine_failed` once the engine has stopped for good, before the server exits |
 | `POST /v1/gpu-share` | Sets the share of the time the engine keeps the GPU at work, as `--gpu-share` does at the start, from the engine's next command on, and for every engine a restart starts after it ([GPU share](internals.md#gpu-share)). The body is `{"percent": P}`, a whole percent from 50 to 100; `200` with `{"gpu_share": …}`, the status's section; `202` with `{"gpu_share": {"percent": P}}` when the engine, in a long command, has the share but has not answered within 5 s: it takes it once that command ends, and a restart starts with it; `400` for another body, a percent below 50 too, `401` without the API key the server takes, `415` for a body not sent as JSON, `503 engine_busy` when the share could not reach the engine within 5 s, `503 engine_recovering` or `server_shutdown` while the engine restarts or the server stops, `503 runtime_unavailable` when the engine fails as it is asked, before a restart begins, `503 frontend_overloaded` while as many requests are in flight as the server takes |
 | `GET /status`, `/metrics` | JSON status and Prometheus metrics ([status](#status-readiness-and-metrics)) |
 | `GET /health` | 200 while the server answers, or 503 if a failed engine is overdue to exit; public |
@@ -89,7 +89,12 @@ Completions, text completions, Responses and Messages share these fields:
   output where the model writes it, inside a tool call or structured output too,
   which it cuts as the token limit does ([tool calls](#tool-calls)): no call of
   the output counts as made, and the finish reason is the stop; a cut
-  structured answer is not validated.
+  structured answer is not validated. It is searched for in what a client
+  receives of the output: a format whose messages open with a header of text,
+  as Muse Glimmer's `<|start|>assistant to=RECIPIENT<|message|>` spells its
+  recipient in ordinary tokens, keeps its headers out of the search, so a stop
+  such as `user`, `self` or `to=` ends no output at a header ([chat
+  formats](models.md#chat-formats)).
 - `return_progress`, with `stream` true: prompt progress before the output
   ([output limits and streaming](#output-limits-and-streaming)).
 - `cache_salt`: a nonempty string. A request shares cached prompts, their
@@ -106,23 +111,29 @@ carry `tools` of their own, `tools`, `tool_choice` and `parallel_tool_calls`
 ([tool calls](#tool-calls)), `response_format`
 ([structured output](#structured-output)), `reasoning_effort` (`none`,
 `minimal`, `low`, `medium`, `high`, `xhigh` or `max`; `off` is the same as
-`none`, as Qwen4's template and SGLang name it) and `chat_template_kwargs`
+`none`, as Qwen4's template names it) and `chat_template_kwargs`
 ([default reasoning effort](server.md#default-reasoning-effort)),
 `enable_thinking`, which is `chat_template_kwargs`' `enable_thinking` sent at
 the top level (the two may not differ),
 `thinking_token_budget` ([thinking token budget](server.md#thinking-token-budget)),
-`preserve_thinking`, which reaches the template (the Qwen templates keep earlier
-turns' reasoning with it), `max_completion_tokens` or `max_tokens`,
-`ignore_eos` and the [sampling](#sampling) fields. The reply's reasoning comes
-in `reasoning_content`, beside `content`, in the message and in each stream
-delta, and an assistant message sent back may carry its `reasoning_content`
-(or `reasoning` text). Message content may hold Responses' `input_text`,
-`output_text` and `input_image` parts too, and a `refusal` part, an assistant's
-refusal, is text. What a request sends is text to the model, never one of its
-control tokens: a `<tool_call>`, `<think>` or `<|im_end|>` that a message, a
-tool result, a call or a tool definition spells reaches the model as those
-characters, in every API, and so does one that a text only begins, such as a
-call's name ending in `<|im_end|` before the `>` the template writes after it
+`preserve_thinking`, which reaches the template (Qwen3.6's keeps the reasoning
+of turns before the last user message only with it, Qwen3.8's and Qwen4's unless
+it is `false`), `max_completion_tokens` or `max_tokens`, `ignore_eos` and the
+[sampling](#sampling) fields. The reply's reasoning comes in
+`reasoning_content`, beside `content`, in the message and in each stream
+delta, but for a request that turns Muse Glimmer's reasoning off, which gets
+none ([default reasoning effort](server.md#default-reasoning-effort)). Send
+an assistant message back with its `reasoning_content` (or `reasoning`
+text): the templates of Qwen3.8 and Qwen4 render a think block for
+every earlier turn, an empty one where the reasoning is missing, and over a
+history of empty blocks the model often stops reasoning and plans in its answer.
+Message content may hold Responses' `input_text`, `output_text` and
+`input_image` parts too, and a `refusal` part, an assistant's refusal, is text.
+What a request sends is text to the model, never one of its control tokens: a
+`<tool_call>`, `<think>` or `<|im_end|>` that a message, a tool result, a call
+or a tool definition spells reaches the model as those characters, in every API,
+and so does one that a text only begins, such as a call's name ending in
+`<|im_end|` before the `>` the template writes after it
 ([tokenizer and chat templates](models.md#tokenizer-and-chat-templates)). The
 reply is read the same way: a tag ends the reasoning, frames the answer or opens
 a call only where the model wrote the tag's token, and one the model spells in
@@ -137,7 +148,10 @@ continues. `n` other than 1, `logprobs: true` and a `top_logprobs` return 400.
 `POST /v1/completions` serves OpenAI's legacy text completions. `prompt` is one
 string, which the loaded tokenizer encodes as a raw prompt, adding its own
 special tokens such as a BOS and recognizing special-token strings, or one array
-of token IDs from its vocabulary. No chat template, reasoning split, tools or
+of token IDs from its vocabulary. A string that already begins with the model's
+BOS gets no second one, here and from `/tokenize` with `add_special`, so the
+prompt `/apply-template` returns can be sent as it is; token IDs are the prompt
+as sent. No chat template, reasoning split, tools or
 images apply: `text` is the generated text, decoded without special tokens.
 `max_tokens` defaults to 16, OpenAI's default for the endpoint; that or a
 larger value is lowered to what the context leaves, as in Chat
@@ -146,8 +160,9 @@ below, `seed`, `stop`, `priority`, `timeout` and `stream` with
 `stream_options.include_usage` work as in Chat. Batched prompts, `suffix`,
 `echo`, `logprobs`, `best_of` and `n` other than 1 are rejected.
 
-Responses takes `input` and `instructions`, function `tools` and `namespace`
-groups of them, custom (freeform) `tools`, `tool_choice`,
+Responses takes `input` and `instructions`, function and custom (freeform)
+`tools` and `namespace` groups of them, `additional_tools` input items,
+`tool_choice`,
 `parallel_tool_calls`, `reasoning.effort` (Chat's `reasoning_effort` values),
 `thinking_token_budget`,
 `text.format` for structured output, `max_output_tokens`, the sampling fields,
@@ -159,6 +174,12 @@ comes back as `reasoning` output items. `conversation`, `background: true` and
 (`web_search`, `file_search`, `code_interpreter`, `image_generation` or a remote
 `mcp` server) returns 400 saying so: Splash runs no tool itself, so offer it as
 a function tool your client runs, or leave it out.
+
+An `additional_tools` input item, as Codex sends in place of top-level
+`tools`, offers its `tools`, which are what the top-level `tools` takes, from
+where it occurs, as a Chat system message's `tools` do: a later item that
+declares a tool again, as Codex does a tool that changed, replaces its earlier
+definition.
 
 A custom tool, such as Codex's `apply_patch`, reaches the model as a function
 of one string parameter, `input`, whose description carries the tool's
@@ -183,9 +204,10 @@ whose `enable_thinking` outranks `thinking`. Otherwise `thinking` sets the
 effort: `{"type": "enabled", "budget_tokens": N}` and
 `{"type": "adaptive"}` reason at `output_config.effort`, one of `low`, `medium`,
 `high` (the default), `xhigh` and `max`, while `{"type": "disabled"}` and an
-omitted `thinking` ask for none, under which the Qwen families do not reason;
-Flint, whose model decides each turn, and Inkling 2, which still reasons
-briefly at `none`, may ([default reasoning
+omitted `thinking` ask for none, under which the Qwen families do not reason
+and Muse Glimmer starts in its answer, or, offered a tool it may call, reasons
+at `low` in no `thinking` block; Flint, whose model decides each turn,
+and Inkling 2, which still reasons briefly at `none`, may ([default reasoning
 effort](server.md#default-reasoning-effort)). Enabled thinking requires `budget_tokens`, an integer
 of at least 1024, which caps it ([thinking token
 budget](server.md#thinking-token-budget)). Reasoning comes back in `thinking` blocks.
@@ -204,8 +226,10 @@ Splash makes no other edit, so the model reads the conversation as sent.
 `parse_special:false` and `with_pieces:true` are unsupported.
 `POST /apply-template` accepts Chat-style `messages`, `tools` and reasoning options,
 and returns `{"prompt":"..."}` using the same template as generation.
-`add_generation_prompt` defaults to true. Image prompts retain textual placeholders;
-raw tokenization does not account for image embeddings (use `count_tokens` for that).
+`add_generation_prompt` defaults to true. Image and video prompts retain textual
+placeholders, and a video is not decoded, its data URL only checked; raw
+tokenization does not account for image or video embeddings (use `count_tokens`
+for that).
 Nor does it tell a tag a message quotes, which the prompt encodes as text, from
 the template's own: `/tokenize` reads both as the token, so the tokens of a
 returned prompt are the request's only where it quotes none.
@@ -251,10 +275,11 @@ history tool call's arguments nested deeper stay text, as other arguments that
 are not a JSON object do.
 
 The server holds at most `--queue-size` + 64 connections at once (96 by
-default), each in a connection slot. A connection waits for its request without
-a thread until the request's head, its request line and headers, has arrived, or
-its client has closed; one of the server's worker threads, one per slot and all
-started with the server, then reads and serves the request, and the connection
+default, 192 at `--max-concurrent-requests 64`), each in a connection slot. A
+connection waits for its request without a thread until the request's head, its
+request line and headers, has arrived, or its client has closed; one of the
+server's worker threads, one per slot and all started with the server, then
+reads and serves the request, and the connection
 keeps its slot until it has been answered. A connection carries one request:
 every response says `Connection: close`, and the server closes the connection
 after it, so a client sends each request on a new connection, and one sent after
@@ -286,13 +311,14 @@ Chat, text completions, Responses and Messages sample with `temperature`
 -1), `min_p` (0, in [0, 1]), `presence_penalty` and `frequency_penalty` (0, in
 [-2, 2]) and `repetition_penalty` (1, positive). The defaults of `temperature`,
 `top_p` and `top_k` are the ones the served model's family publishes in its
-`generation_config.json`, with thinking or without, as vLLM gives a Chat, text
-completions or Responses request that leaves them out and SGLang a Chat,
-Responses or Messages one: 1.0, 0.95 and 20 for the Qwen families and Flint
+`generation_config.json`, with thinking or without: 1.0, 0.95 and 20 for the
+Qwen families and Flint
 (Qwen's, and the same numbers in Flint's GGUF release), but 0.6, 0.95 and 20
-for Qwen3.5-122B-A10B (its and Ornith-1.5-122B's), and for Inkling-2-Mini
+for Qwen3.5-122B-A10B (its and Ornith-1.5-122B's), for Inkling-2-Mini
 `temperature` 1.0, the only value its file sets, with `top_p` 1.0 and `top_k`
-0, so that it samples over every token. The publishers set no penalties: a
+0, so that it samples over every token, and 1.0, 0.95 and 64 for
+Muse-Glimmer-1.5-30B (its file's, and its GGUF's `general.sampling` keys). The
+publishers set no penalties: a
 model card's other sets, such as Qwen's for thinking off (`temperature` 0.7,
 `top_p` 0.8, `presence_penalty` 1.5) and the `presence_penalty` 1.5 that
 Qwen3.6-35B-A3B's and Qwen3.5-122B-A10B's cards give for general tasks, are
@@ -310,7 +336,17 @@ Splash does not implement `logit_bias`: a non-empty one returns 400; `null` and
 the Qwen templates that includes the tool-call syntax every tool-enabled system
 prompt carries, earlier tool calls and reasoning, and the `<think>` markers of
 the generation prompt, so a `repetition_penalty` above 1 can delay tool calls
-and the end of reasoning and change names copied from the context. Anthropic
+and the end of reasoning and change names copied from the context. The
+penalties count and lower every token, control tokens among them, for every
+family, and a call's syntax repeats from one call to the next: Qwen's tags
+inside a call are text, and Muse Glimmer's messages open with headers of text,
+`assistant`, ` to` and their recipient, and its calls spell `atem` six times
+each in their `<atem:…>` tags, so a frequency penalty lowers a turn's later
+calls most. On Muse Glimmer the penalties can make the model write stray text
+of its call tags, such as `</tool:function_calls>`, into the content and drop
+tool calls. Leave the penalties out of a turn that may call tools, or make its
+tools strict, whose grammar holds each call to the template's layout ([tool
+calls](#tool-calls)). Anthropic
 defines no penalties and no `min_p` for Messages; Splash's Messages takes
 them and `logit_bias` as Chat does, with the same 400 for a bad value, so that
 a client whose requests go only to Messages can set them too.
@@ -352,19 +388,25 @@ A lane's arithmetic can depend on the batch it decodes in and on how its prompt
 is chunked. On a GGUF MoE target, an expert that a step routes at most two rows
 to runs them on the column tile, which sums in another order than the staged
 matmul, so a row's result also depends on the rows decoded or prefilled beside
-it. Inkling-2 and Qwen4-35B-A3B default to `--activations bf16`. Other models
-default to `--activations auto`. On M5 and later Macs with `auto`, attention
-over INT8 KV scores INT8 queries where its splits read 8 pages or more, which
-follows the chunk's rows and history and, in verify, the batch's longest lane;
-a target's MLX 4-, 5- or 8-bit or Q8_0 projection rounds its prefill rows to int8
-when their chunk, with the rows prefilled beside them, has more than 64 rows;
-and a rotated PQ2_0 projection decodes in int8 activations on plans of 16 rows
-or more, though not on a lone lane's split plans of 8 rows, which keep bf16.
+it. Dense attention adds up a request's history in splits, whose size a decode
+step sets for all its requests, so a score's last bits follow the requests
+beside it. Inkling-2, Qwen4-35B-A3B and Muse Glimmer default to
+`--activations bf16`. Other models default to `--activations auto`. On M5 and
+later Macs with `auto`, attention over INT8 KV scores INT8 queries where its
+splits read 8 pages or more, which follows the chunk's rows and history and,
+in verify, the batch's longest lane; a target's Q8_0 projection or MLX one of
+4, 5 or 8 bits in groups of 64 rounds
+its prefill rows to int8 when their chunk, with the rows prefilled beside them,
+has more than 64 rows; and a rotated PQ2_0 projection decodes in int8
+activations on plans of 16 rows or more, though not on a lone lane's split plans
+of 8 rows, which keep bf16.
 Concurrent requests change the batch and the chunking, and chunk boundaries also
 come from the cached boundary a request resumes from, from a boundary another
 request waits to resume from, and from one whose state, or the KV past it,
-memory could not hold. With `--state-format bf16` the state is also rounded at
-each state a chunk captures (a replay point, junction or checkpoint). So under
+memory could not hold. A GDN state rounds by the states a chunk captures too (a
+replay point, junction or checkpoint): a scan in blocks starts its blocks again
+after each ([Kernels](internals.md#kernels)), and with `--state-format bf16` the
+state itself is rounded there. So under
 `--verify-rows all` a greedy or seeded request repeats its output when it runs
 alone with the same cached prefixes and memory to spare (below); alongside other
 requests, or with other prefixes cached, it can differ. A request's own repeat
@@ -421,7 +463,7 @@ invalid value returns 400 naming the field the request sent. Messages refuses
 a final assistant message (prefill) with 400; `count_tokens` still counts it.
 
 Chat, text completions, Responses and Messages accept `"ignore_eos":true`
-(default false), as llama.cpp does: the model never selects its own
+(default false): the model never selects its own
 stop tokens, and a draft proposal of one is rejected, so generation runs to its
 output budget and finishes with `length` (Messages' `max_tokens`) unless a stop
 string ends it first. Benchmarks use it
@@ -437,6 +479,23 @@ recovery; they are not a time estimate. Chat uses empty-delta chunks, text
 completions empty-text chunks, Responses `response.in_progress`, and Messages
 `ping`. Queueing and prompt preparation do not advance this counter.
 Non-streaming requests cannot enable it.
+
+To watch prefill before the first output token, stream with
+`return_progress`; `-N` makes curl print each event as it arrives:
+
+```sh
+curl -N http://127.0.0.1:8000/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "messages": [{"role": "user", "content": "Explain speculative decoding."}],
+    "stream": true,
+    "return_progress": true
+  }'
+```
+
+Until the first output token, each progress event carries `prompt_progress`
+at its top level, with an empty `choices[0].delta`; the first event, which
+carries the assistant's role, and the keepalives carry none.
 
 While waiting for engine events, an idle stream sends a keepalive about every
 two seconds. Some are SSE comments that clients skip. A keepalive shows the
@@ -546,7 +605,10 @@ back as written. A grammar constrains the output when any of these holds:
 - a tool is strict;
 - the request also sets a response format;
 - `tool_choice` is `"none"`, which renders the tools like any other choice and
-  only prevents calls.
+  prevents calls; in a format that writes a turn as messages (Muse Glimmer's)
+  it also refuses the commentary that would stand beside them, so that the
+  turn is its reasoning and its answer ([chat
+  formats](models.md#chat-formats)).
 
 A grammar's output ends no thinking on a stop token. Without one, a request
 that offers tools ends its thinking only at its close under
@@ -555,10 +617,13 @@ thinking](server.md#strict-thinking)).
 
 The grammar holds each call to the template's layout and an offered tool's
 name, and a strict tool's arguments to its schema; other tools' arguments stay
-free. A strict tool's parameters come in schema order, as OpenAI's strict mode
-writes them, which requires every field; an optional field written after a
-later one cannot be placed. A Responses tool that omits `strict` is not
-strict.
+free. A strict tool's call follows the order of `properties` in its schema.
+Once the call emits a later parameter, it cannot go back to a skipped one.
+In Messages, a parameter listed only in `input_schema.properties` can be
+omitted even if the prompt asks for it. To require a limit such as
+`max_results` on every call, include its name in `input_schema.required`.
+OpenAI's strict mode requires every field. A Responses tool that omits
+`strict` is not strict.
 
 The model writes each argument as text, which converts by the JSON types the
 tool declares for that parameter. A type name reads whatever its case and the
@@ -611,8 +676,10 @@ Which calls are returned, in every dialect:
   not have, and the model goes on, where the call as text in the answer would
   end an agent's turn;
 - streaming, a call streams as the model writes it, as OpenAI and Anthropic
-  stream one, once its arguments begin as an object: at once in Qwen's and
-  Flint's tags, whose arguments the server writes, and at the first non-space
+  stream one, once its arguments begin as an object: at once in Qwen's,
+  Flint's and Muse Glimmer's tags, whose arguments the server writes (Muse
+  Glimmer's message to a tool the request declares at its name, one to another
+  name once its block opens), and at the first non-space
   character, `{`, where the model writes its arguments as JSON (Inkling);
   arguments that begin otherwise make the call its text;
 - not streaming, a call is returned once it closes, if its arguments read as a
@@ -640,6 +707,29 @@ follows; in Flint's GLM tags a call opens at `<tool_call>`, the function's name
 follows it up to the first tag, and a value ends at `</arg_value>` where the
 next `<arg_key>` or `</tool_call>` follows. A value may hold the tags in any
 other order, as a file an agent writes may. Tags written otherwise are text.
+Muse Glimmer's call is a message of its own to the function,
+`<|start|>assistant to=NAME<|message|>`, whose recipient names it, its
+arguments in a block, `<atem:function_calls>`,
+`<atem:invoke name="NAME">`, an `<atem:parameter name="KEY">` for each and
+their closes: a message to a tool the request declares is that tool's call
+whatever it holds, the call without its arguments where it writes them some
+other way, and a message to any other recipient but `self`, `user` and
+`commentary` is a call where its block opens right after the header, and
+otherwise the text it holds, its header with it. A value ends at
+`</atem:parameter>`, with or without the line break after it, where the next
+`<atem:parameter name="`, `</atem:invoke>` or `<|eom|>` follows, and the call at
+`</atem:invoke>`, with or without `</atem:function_calls>` after it; the names
+in its tags are attribute values, read with `&amp;`, `&quot;`, `&#39;`, `&lt;`
+and `&gt;` undone, and the name the block writes again in
+`<atem:invoke name="...">` is not read (on the served model it was the
+recipient's in 40 calls of 40). A tool named `self`, `user` or `commentary`,
+whose call would open as the model's reasoning or text, cannot be offered to
+it: a request that declares one returns 400. Its template names a tool's
+result by the call it answers, so a Chat `tool` message without a
+`tool_call_id` returns 400 before it renders, `messages[N] is a tool message
+without a tool_call_id: this model's chat template names a tool's result by
+the call it answers`, N the message's index in the request; the other
+families' templates render such a result.
 Besides:
 
 - names lose the space around them, and a call's name is one a tool could be
@@ -653,19 +743,28 @@ Besides:
   is named by its object's `name` as a header would name it, by the same rule,
   and is held until it closes; one whose object names no function is its text;
 - a repeated parameter keeps its first value, which has streamed;
-- text after a call stays content, with or without its `</tool_call>`;
+- text after a call stays content, with or without its `</tool_call>`, but
+  after one the model opens in its reasoning (below);
 - a call the token limit or a stop sequence cuts ends as the table above says;
 - JSON that would decode to a lone surrogate or nest past 122 levels keeps its
   text, which writes back as valid JSON, so that the call's arguments read back
   within the 128 levels the server reads where a request carries them deepest,
   as a `tool_use` block's `input` in a Messages history, five levels into the
   body;
-- a call's opening also ends the reasoning where a call may follow, but for a
-  model that opens its reasoning itself, as Flint does, which closes it before
-  a call.
+- where a family's format lets a call open inside the reasoning block, as
+  Qwen's does, a call the model opens there, before the block's `</think>`, is
+  a call where one may follow, and the block's own `</think>` ends the
+  reasoning, not the call: the text after the call is reasoning again up to
+  that `</think>`, to the output's end where the model writes none. Chat sends
+  it in `reasoning_content`, Responses in a `reasoning` item and Messages in a
+  `thinking` block after the call's. An opening there that names no function
+  ends the reasoning, and its text and what follows are content. In a format
+  that does not, Flint's, Inkling 2's and Muse Glimmer's, a call's opening
+  inside the reasoning block is reasoning.
 
 `dev/tests/server/test_tool_call_reading.py` holds model outputs with the calls
-and content they read as, and `dev/tests/server/test_chat_formats.py` Flint's.
+and content they read as, and `dev/tests/server/test_chat_formats.py` Flint's,
+Inkling 2's and Muse Glimmer's.
 
 A strict tool's schema is checked against its JSON Schema dialect on arrival,
 and every tool's arguments are framed through schema composition and local
@@ -704,24 +803,32 @@ holds 1 to 256 characters in Unicode NFC, which a tokenizer such as Qwen's
 keeps text in, other than `<`, `>`, line breaks and lone surrogates, and does
 not start or end with whitespace; a `tool_reference` names a tool the same way.
 A Chat tool or named `tool_choice` that gives no `type` is a function. A
-Responses `namespace` function goes by `namespace__name`.
+Responses `namespace` function or custom tool goes by `namespace__name`, a
+named `tool_choice` names it by its `namespace` and `name`, and its calls come
+back with the `namespace`; another tool the request offers that goes by the
+same name returns 400.
 
 A Chat system or developer message may carry `tools`, function tools as the
 top-level `tools` takes them, to offer them from where it occurs, as a client
 that finds a tool during a conversation does:
 `{"role": "system", "tools": [{"type": "function", "function": {"name": "weather", "parameters": {"type": "object"}}}]}`,
 with or without `content`; `null` and `[]` offer none. The tools of the
-top level and of every message share one name space, so a name offered twice
-returns 400, one `tool_choice` and one grammar. Before the first user,
-assistant or tool message, a message's tools are declared after the top-level
-ones, as its text joins the leading system message. After it, they are
-declared where the message occurs, ahead of its text, in the block the
-template declares tools with, wherever the template can declare them there
+top level and of every message share one name space, one `tool_choice` and
+one grammar. A list that offers a name twice returns 400; a message that
+offers a name again, as a client whose tool changed during a conversation
+does, replaces its earlier definition, and calls follow the last one. Before
+the first user, assistant or tool message, a message's tools are declared
+after the top-level ones, as its text joins the leading system message, a tool
+declared again there in the place of its first. After it, they are declared
+where the message occurs, ahead of its text, in the block the template
+declares tools with, wherever the template can declare them there
 ([tokenizer and chat templates](models.md#tokenizer-and-chat-templates);
 `/status` `chat_template.later_tools` is then `in_place`): the turns before
-the message keep their tokens, so the cache reads only what follows them.
+the message keep their tokens, an earlier definition of a tool it declares
+again among them, so the cache reads only what follows them.
 Elsewhere (`top_level`) they are declared after the top-level tools, as
-though the request had sent them there: the request is served, and its
+though the request had sent them there, a tool declared again in the place
+of its first with its last definition: the request is served, and its
 prompt changes from the top-level tools on, which the cache reads again. A
 later request sends the top-level `tools` and the messages, the declaration
 among them, as before, for the model to see the tools in the same place.
@@ -748,9 +855,12 @@ and fuzziness other than its own that a call reaches it in, as a call in a
 look-behind to a group outside one does, and `\X` counts as six items. A
 pattern that turns on full case folding (`(?i)` with `(?f)` or `(?V1)`) is
 refused.
-`response_format` constrains generation and validates final output; it does
-not inject formatting instructions into the prompt.
-Clients should describe their output requirements in their own messages.
+`response_format` constrains generation and validates final output. A chat
+template that reads a `response_format` variable is given the request's, in
+Chat Completions' form whichever API sent it, and tells the model of it as it
+is written to: Muse Glimmer's states a JSON schema in its system message. No
+other template is given it, and the prompt then says nothing of the format:
+clients should describe their output requirements in their own messages.
 Matching one of an answer's strings to a pattern stops after 50 ms, and all of
 its matches after ten seconds of processor time: the answer then fails with
 `output_validation_failed`, a 500, or an error event in a stream.
@@ -819,7 +929,11 @@ gives its pixels and the limit. Inkling 2
 takes an image of any aspect ratio at its own size, padded to whole 40-pixel
 tokens, and resizes only an image of more patches than the cap gives
 (`--max-image-pixels` / 256: 16,384 patches at the default, which make 4,096
-tokens) ([Vision](models.md#vision)); `/v1/models` reports
+tokens) ([Vision](models.md#vision)). Muse Glimmer resizes every image into
+whole 28-pixel tokens, of the grid nearest its aspect ratio, at most
+`--max-image-pixels` / 1,024 tokens (4,096 at the default), and refuses with a
+400 an image so narrow that one row of its tokens passes that
+([Vision](models.md#vision)); `/v1/models` reports
 `limits.image_aspect` 200 for every model, Inkling 2 included. A request
 carries at most 1,024 images, PDF pages included (`limits.images`), and its
 PDFs at most 64 pages together (`limits.pdf_pages`). When a request exceeds
@@ -830,6 +944,17 @@ such as `messages[2].content[1].image_url` and
 `input[2].output[1].input_image`. For Responses, only the current input can
 supply a path. Stored history and rendered PDF pages have no image path.
 
+At 150 DPI an A0 page rendered to PNG exceeds the source pixel limit. If
+your pipeline can change the render resolution, Poppler can scale the longest
+side to 5,792 pixels while preserving the aspect ratio. Even a square page
+then fits under 33,554,432 pixels. Rerendering can change the pixels the
+model sees even when its patch grid has the same dimensions. The 32 MiB
+file limit still applies.
+
+```sh
+pdftoppm -png -scale-to 5792 drawing.pdf page
+```
+
 A request reaches the engine with its images' sizes and content digests and
 none of their pixels. The engine asks for the pixels of the images it encodes,
 those past the cached prefix it restores, as a request starts or resumes,
@@ -838,11 +963,17 @@ bytes a pixel at the size the model takes them (Inkling 2's padding included),
 from its image cache, which decodes again only an image it let go of. The
 cached prefix of a conversation holds its earlier images, so a turn's pixels
 are mostly its new screenshots, however many the conversation holds; the
-engine lets go of the pixels once the start that asked for them staged them.
-The engine reserves up to 256 MiB of RGB across foreground requests and
-another 256 MiB across normal and background requests. Each occurrence
-past the restored prefix counts, including repeats. A start needing more
-than 256 MiB returns 400 `limit_exceeded`. For example, 22 uncached
+engine lets go of the pixels once the lane of the start that asked for them
+takes them, or the request ends. The engine reserves up to 256 MiB of RGB
+across foreground requests and another 256 MiB across normal and background
+requests; where a tower that takes video loads (Muse Glimmer's) each limit
+is 256 MiB and one video at its format's most, 1,445,068,800 bytes more: up
+to 1.7 GB a class, which images alone may fill too, and 3.4 GB for both. This
+is host memory, held while the start waits for a lane or for memory too, and
+`--max-memory` does not count it ([memory and
+context](server.md#memory-and-context)). Each occurrence past the restored
+prefix counts, including repeats. A start needing more than its class's
+limit returns 400 `limit_exceeded`. For example, 22 uncached
 2048 × 2048 images on Qwen need 264 MiB. If other transfers leave too
 little room, the server returns 503 `image_staging_busy` with `Retry-After`.
 A token count alone reserves no RGB.
@@ -866,11 +997,46 @@ process of its own, with no environment variables, sandboxed to read only the
 system's libraries and fonts and Splash's runtime, and to write nothing, reach
 no network and start no program.
 
-A model serving without vision refuses both with 400: one served with
+Videos arrive inline as base64 `data:` URLs too, in Chat alone and only for
+a family whose model takes them, Muse Glimmer: `video_url` parts, and the
+template's other names for one, `video` and `input_video`, the URL a string
+or `{"url": ...}` in the part's `video_url` field (`video`'s for `video`), of
+`video/mp4` or `video/quicktime` and up to 64 MiB. Every other family refuses
+a video part with 400, `video_url content is not supported` for `video_url`,
+`video content is not supported` for `video` and, as for a part of an unknown
+type, `unsupported message content part` for `input_video`; Responses and
+Messages have none. A video decodes as macOS decodes it (H.264, HEVC and
+the rest AVFoundation reads), its first video track upright as its transform
+shows it, in a process of the engine binary of its own: one at a time, without
+holding any of the server's preparation capacity, for at most 60 s and 1 GiB,
+sandboxed to read only the system's libraries, its binary and the video, and
+to reach only the system's video decoder; a file it cannot take returns 400
+`video could not be decoded:` and the reason. Its frames are sampled as the
+model's processor samples them, two a second, at most 600, in pairs, each
+frame resized to the grid of 56-pixel cells nearest its shape, at most 256
+cells; under a `--max-image-pixels` below 1,048,576 at most that value /
+4,096, fewer than the 256 the model's processor gives a frame, as the engine
+holds a pair to the patches that cap allows. Each pair is one of the
+request's images (`limits.images`), of one frame's cells in tokens after the
+time it begins (`Time: 1.5s`). A video the request resends is described from
+a cache, and decoded again only where the engine asks for its pixels; a
+request keeps its videos' frames in a temporary file until it ends. Those
+files hold at most 16 GiB across all requests, each video's charged whole as
+its first frame is decoded, and a video past what is left gets 503
+`frontend_overloaded`, `video frame capacity is exhausted; retry shortly`.
+`/status` reports that limit and what is charged against it, each video's
+whole size from its first frame until its file goes, as
+`http.video_frame_bytes`, `null` for a model that takes no video. A pair's
+pixels count towards the RGB the engine stages, whose limit holds a whole
+video of 600 frames for such a model: a pair of frames of 256 cells is 4.8
+MB, and a 5-minute 720p video 1.42 GB. The 64 MiB upload is what bounds a
+video's length: about 1.8 to 4.5 minutes of a real 720p clip at 2 to 5 Mb/s.
+
+A model serving without vision refuses all of them with 400: one served with
 `--language-only`, one of a family without a vision tower such as Flint, a
-GGUF served without a projector, or an Inkling 2 installation that serves text
-because its source has no tower Splash serves or it has not taken its tower in
-yet ([vision](models.md#vision)).
+GGUF served without a projector, or an Inkling 2 or Muse Glimmer installation
+that serves text because its source has no tower Splash serves or it has not
+taken its tower in yet ([vision](models.md#vision)).
 
 ## Responses state
 
@@ -946,7 +1112,11 @@ assistant prompt boundary. Prompts render without thinking, as effort `none`
 renders them. A model that opens its reasoning itself (Flint), which no effort
 turns off, would open it where the generation prompt ends: its prompt ends with
 an empty think block, `<think></think>`, and the answer slots are read after it,
-where its answer starts. Besides the row it takes `model`, `timeout`,
+where its answer starts. Muse Glimmer's, which opens its reasoning itself too,
+ends after its generation prompt's `<|start|>assistant` with an empty message
+to `self` and the opening of its answer,
+` to=self<|message|><|eom|><|start|>assistant to=user<|message|>`. Besides the
+row it takes `model`, `timeout`,
 `priority` and `cache_salt` as the generation APIs do ([request
 fields](#request-fields)); other generation controls return errors rather than
 silently changing the scoring protocol. A row's text is text to the model, as a
@@ -968,8 +1138,9 @@ share the scheduler. Disconnects and timeouts cancel the current question.
 
 Preparation renders each prompt once, then enforces the context limit and the
 batch token budget before the per-slot boundary checks. A label can change only
-the tokens after the prompt's last message boundary (`<|im_end|>`, or Flint's
-`<|assistant|>`), which the tokenizer encodes on its own, so each check encodes
+the tokens after the prompt's last message boundary (`<|im_end|>`, Flint's
+`<|assistant|>`, Inkling 2's `<|end_message|>` or Muse Glimmer's `<|eot|>`),
+which the tokenizer encodes on its own, so each check encodes
 that end with the option appended rather than the whole prompt. The checks
 observe the request deadline and stop when the client disconnects.
 Prompts that exceed the context limit are rejected, not truncated.
@@ -1001,7 +1172,8 @@ fields; additional fields may be added:
 | `identity.cache.rope_scaling` | With a `--max-context` past 256K, the target's RoPE scaling, which every cached key went through: `type` `yarn`, its `factor` and `original_context_tokens`; `null` otherwise |
 | `identity.cache.cached_states`, `activations` | The precision options every cached page and state was computed at besides the KV format (`identity.kv.format`): how cached states keep their recurrent layers (`--cached-states`: `int8` codes, `exact`, or `none` for a target without recurrent layers) and `--activations` (`auto` or `bf16`), as the start's `Runtime precision` line names them ([KV cache precision](server.md#kv-cache-precision)). `--weights` (`original` or `auto`), which the line names first, is in the weights' manifest that `identity.cache.loaded_model_layout_sha256` and `identity.kv.target_model_sha256` digest, which name the format each tensor loads in: the two modes of a model with 16-bit projections differ there ([16-bit weights](models.md#16-bit-weights)) |
 | `streamed_table` | While the PLE table streams, the [streamed PLE table](server.md#ple-table-streaming)'s cache, stages, reads and prefetches; `null` otherwise |
-| `streamed_experts` | While routed experts stream, the [streamed experts](server.md#streamed-experts)' store: its bytes at its cap and floor, its live chunks and those at the cap, the chunks it gave back and took back, its live chunks' bytes and slots and its resident experts, each streamed expert size's bytes a slot (`slot_bytes`: the store holds one share of each size's experts, its chunks' regions whole), per use its loads, reads, read-ahead and host-step round trips, and its failure; `null` otherwise |
+| `streamed_experts` | While routed experts stream, the [streamed experts](server.md#streamed-experts)' store: its bytes at its cap and floor, its live chunks and those at the cap, the chunks it gave back and took back, its live chunks' bytes and slots, each streamed expert size's bytes a slot (`slot_bytes`: the store holds one share of each size's experts, its chunks' regions whole), per use its loads, reads, read-ahead and host-step round trips, and its failure; `null` when expert streaming is off, including for an MoE model with resident weights |
+| `streamed_experts.experts`, `slots`, `resident` | `experts` counts the routed experts of every block in the store: 10,240 for 40 MoE blocks of 256 experts each. `slots` counts the slots of its live chunks, and `resident` those that hold an expert |
 | `kv_spill` | While a block-sparse target's KV can go to the SSD, its [KV on the SSD](server.md#kv-on-the-ssd): the requests that started in each mode, converted to `spill`, had their output bounded (once per request, at its start or a resume) or ended at that bound (and of those, the converted ones: `converted_bounded`, `converted_length_ends`), and were refused for the quota, the write budget or a closed tier, and the starts waiting for the quota (`requests`); the pages that hold only their index and those whose KV is on the SSD; the write-through of spilling requests' pages; page moves (`spill_moves`), and of those the releases that gave a spilling request's pages' memory back for a claim and their pages (`releases`, `released_pages`); rewrites and restores; the quota of KV in service; the hot block cache's memory, hits, reads and host steps (`block_cache`; `read` over `resolves` is the blocks a layer's step missed on average) and the history streams' reads, how long each layer's took (`read_ms`, whose total gives with `bytes` the streams' bandwidth) and staging (`history_stream`); absent for a target whose KV stays in memory, whose plan's `memory_plan.budget.kv_spill` is `null` |
 | `disk.read_bytes`, `spilled_kv_read_bytes`, `weights_read_bytes` | Bytes read from the SSD since engine start: by the [SSD cache](server.md#ssd-cache) (`read_bytes`: restored KV pages and states, and spilled K/V), of which spilled K/V a decode's block reads and a prefill's history stream took (`spilled_kv_read_bytes`); and from the model's own files by the weights that stay there, streamed experts and a streamed table (`weights_read_bytes`), which `read_bytes` does not count. A long prompt of a streamed model reads tens of GB of weights: 29 GB for 50,842 tokens of Qwen3.6-35B-A3B on a 16 GB Mac |
 | `disk.written_last_hour_bytes`, `written_last_day_bytes` | The [SSD cache](server.md#ssd-cache)'s write rate: the bytes its writes took over the last hour and the last day the Mac was awake, in the host pages each write stores, as `--max-cache-disk-writes` counts them, with a write budget or without. Each window ends now and is exact to a minute; an engine that started less than an hour or a day ago has written all of its count |
@@ -1014,14 +1186,16 @@ fields; additional fields may be added:
 | `kv.window` | For a target with sliding-window layers, its [windows](internals.md#sliding-windows): the `window_pages` a row's window and a state's tail read, the `pinned_blocks` states' tails hold, the `window_units` blocks hold (a block holds its window unit while a state's tail holds it), the `upgrades` of blocks that took the page of a writer that computed them again, and the `refused_states` not published because a block of their tail held no window unit; absent for other targets |
 | `memory_plan.budget.kv_window` | For a target with sliding-window layers, the `floor_pages` of window units a lane holds whole beside its blocks' base pages (its window, its command and one block more), by which one request's KV capacity is counted; absent for other targets |
 | `memory_plan.budget.concurrent_requests` | The requests the planned memory runs at once beside one request of the served context: the lanes, up to `maximum_batch_width` (`--max-concurrent-requests`), whose states fit beside its KV and what a spilling target holds from its start, in `dynamic_budget_bytes`; on a target whose KV spills, where the served context is past the resident one (`context_bounds.resident`), beside what that request holds in memory with its KV on the [SSD cache](server.md#kv-on-the-ssd), as the engine runs it: its floor, its lookup index and its readers. Where it is less, further requests wait for a lane's memory although lanes are free, and the start logs it; `more_requests_context_tokens` is then the most context that leaves room for one more lane's state (`--max-context`), and `more_requests_bytes` what the state and KV budget lacks for one more beside the served context (a larger `--max-memory`, or a smaller `--expert-memory` where the routed experts stream); both 0 where every lane fits |
+| `memory_plan.budget.typical_requests` | The requests the planned memory runs at once where each holds a typical context, `context_tokens` of 4096, 16384 and 32768 up to the context served (a longer one is not listed): the lanes, up to `maximum_batch_width`, whose states and KV of that context fit together in `dynamic_budget_bytes`, each placed beside those before it as admission places a request of its tokens: its KV in memory where it fits and, on a target whose KV spills, past the history a row reads whole, on the SSD cache where it does not, if its floor, its lookup index and its readers hold less than its KV. Where the lanes' requests are far shorter than the served context, `concurrent_requests` understates them; the start logs these where they or `concurrent_requests` are short of the lanes |
 | `memory_plan.budget.kv_smallest_extent_pages` | The KV layout's smallest extent, in pages, to which the startup runway (`minimum_dynamic_bytes`) rounds its warmup blocks' pages up |
 | `memory_plan.model.memory.page_table_bytes`, `window_table_bytes` | The decode arena's page tables of one page a lane, in whole host pages, as a target without a window holds them, and what a windowed target's tables of its window unit's pages add to them; `shared_decode_bytes` counts both |
-| `memory_plan.budget.context_bounds` | What bounds `maximum_context_tokens` ([memory and context](server.md#memory-and-context)): the model's `window`, one request's KV in memory (`resident`), the longest context a block-sparse target's floors hold (`spilled`) and its SSD cache's room holds (`disk`), and the `bound` that sets the limit: `model`, `memory` or `disk` |
+| `memory_plan.budget.context_bounds` | What bounds `maximum_context_tokens` ([memory and context](server.md#memory-and-context)): the model's `window`, one request's KV in memory (`resident`), the longest context a block-sparse target's floors hold (`spilled`) and its SSD cache's room holds (`disk`), the `--max-context` asked for (`asked`, 0 for the automatic context), and the `bound` that sets the limit: `asked`, `model`, `memory` or `disk` |
 | `memory_plan.budget.host_held_back_bytes` | The expert store's chunks above its floor, which it started without and the memory ledger grows into as the host allows ([memory and context](server.md#memory-and-context)): no memory at the start, but among the fixed bytes, so that the context and the KV the plan holds are the limit's |
 | `memory_plan.budget.cached_states_bytes` | Of the dynamic budget, the room kept for cached states beside one request's K/V where the routed experts stream: as many states as the K/V capacity holds the tails of (a windowed layout's), taken from the experts, so that the K/V reaches its capacity with them held; 0 where the experts load whole or the layout has no window |
 | `ane_ffn.state`, `share`, `minimum_rows`, `reason` | The prefill FFN's [Neural Engine split](internals.md#neural-engine-prefill): `split` while it serves, over commands of `minimum_rows` rows or more, at most `share` of the FFN's channels (where commands of two steps take a larger share than those of one, `reason` gives both); `off` when the start left the GPU alone (`share` and `minimum_rows` 0); `stopped` once it stopped while serving, until the engine restarts. `reason` is the start's outcome, or why the split stopped |
 | `ane_ffn.split_commands`, `evaluations`, `ane_ms`, `reruns` | Prefill commands the split ran since engine start, the Neural Engine's evaluations in them and its milliseconds over them (each evaluation's from the GPU's signal to start it to its report); and the chunks the GPU ran again alone after the split's work for them failed |
 | `verify_rows` | The rows decode cycles verify ([drafts](models.md#drafts), `--verify-rows`): `auto` where each cycle's step is the one of the most expected accepted tokens per measured cost, with what its cycles show a long history adds to it, every row of which its lanes' trees fill is verified, or, where the target's experts stream, each cycle verifies the rows whose chance of a token is worth their time by its cycles' cost line (the default), `all` where each verifies every row of a draft's block a lane, whatever output the lane has left (`--verify-rows all`) |
+| `step_residual_ms` | Under `--verify-rows auto`, for each lane count whose decode steps a start measures (`b1` to `b8`, then `b16` and `b32` below the start's lanes, and the start's lanes), its decode cycles' wall time, at most twice their predicted cost, less that cost, a mean in which each cycle counts a 64th less than the one after it; a count memory kept from its measurement has its cycles priced from the widest measured one. `null` before such a cycle, and where the target's experts stream or under `--verify-rows all` |
 | `model_timing.prefill.last_gpu_ms`, `total_gpu_ms` | GPU time of the last prefill command, and of all since engine start, warmup included: each from its first Metal command buffer's start to its last one's end, so with the Neural Engine split it spans the GPU's waits on the Neural Engine; a chunk's image encodes, a command of their own ahead of it, add theirs, as a chunk run again adds the rerun's |
 | `metrics.decode_tokens_per_second` | Aggregate native decode throughput, not a request's end-to-end rate |
 | `metrics.decode_wall_ms` | Total wall time of the decode commands on the GPU, from submission to completion |
@@ -1029,9 +1203,10 @@ fields; additional fields may be added:
 | `metrics.decode_gap_ms` | Every interval a request saw between two of its token events after its first, since engine start, undivided by the tokens an event carries (`itl_ms` divides it): what a streaming client waits between chunks, whatever the engine ran meanwhile. `p50`, `p95` and `p99` within a factor of two, `max` exact, `total` and `samples` |
 | `metrics.decode_gap_causes` | The decode gaps since engine start longer than the bound the scheduler sizes contended prefill work by (`scheduler.decode_gap_target_ms`), each counted once under the first cause that held in it: `prefill_unit` (a prefill command or pass ran), `claim_wait` (the lane's memory claim waited for memory on its way back, or to retry what the host refused), `ssd_read` (the decode command that ended it read from the SSD: experts the store missed, or spilled K/V), `pool_release` (a pool gave a unit back), `replan` (a plan was made again) or `other`, a GPU share's pause among them, each with its `gaps` and their `ms`; and of the gaps a prefill unit caused, the time those units took (`prefill_ms`) |
 | `metrics.ttft_parts_ms` | Each request's time to its first token since engine start, split by what held it, each interval counted once by precedence, the parts of a request summing to its native TTFT: `own_prefill` (a prefill command in flight carried its prompt's rows), `claim_wait` (its memory claim waited for memory on its way back, or to retry what the host refused), `decode` (a decode command ran), `other_prefill` (another request's prefill command ran), `unit_wait` (the next prefill unit waited, with nothing running, for a decoder whose memory was on its way back, at most as long as the last unit took) and `rest` (the host, admission, idle, a GPU share's pause), each in the shape of `metrics.decode_gap_ms`. The native log has one line per request at its first token with the same six parts |
-| `scheduler.decode_gap_target_ms`, `contended_prefill_ms` | The decode gap the scheduler sizes contended prefill work by, and the wall time of each prefill unit (a command, or one pass of it) that ran while a request of its priority or a higher one decoded, in the shape of `metrics.decode_gap_ms`, its `p50`, `p95` and `p99` within a millisecond and never above `max` |
+| `scheduler.decode_gap_target_ms`, `contended_prefill_ms` | The decode gap the scheduler sizes contended prefill work by (`--decode-gap`), which bounds a decode cycle's predicted time too while a prefill of its priority waits, except under `--verify-rows all`, at a lane count no step table prices and on a model whose experts stream, and the wall time of each prefill unit (a command, or one pass of it) that ran while a request of its priority or a higher one decoded, in the shape of `metrics.decode_gap_ms`, its `p50`, `p95` and `p99` within a millisecond and never above `max` |
 | `scheduler.prefill_units`, `pass_commands`, `abandoned_pass_commands` | Prefill units run since engine start, commands split into passes over the model's layers, and commands abandoned between passes for any reason |
 | `scheduler.bound_cuts`, `index_page_conflicts`, `replans` | Times the scheduler cut the leader's rows to fit a prefill unit, excluded a request because the command reached its limit for lanes with index pages, or retried a plan because of memory limits, a state capture boundary or a switch to `spill` |
+| `scheduler.prefill_unit_causes` | The prefill units since engine start by what sized them: `uncontended` (no request of the unit's priority or a higher one decoded), `cut` (the leader's rows its measured cost puts within the decode gap target), `floor` (the fewest rows a contended unit takes, 512 or the Neural Engine split's least where more, where fewer fit), `rest` (the rest of the leader's prompt, whole or in two halves) and `group_pass` (a pass of a command in passes), each with the wall time of its units in the shape of `contended_prefill_ms` (`ms`), their `rows` and `lanes`, and the units an overdue request led (`overdue_leaders`), and the time overdue long prompts took of them from the long-prompt share of prefill time, leading requests that would lead them otherwise (`long_prompt_ms`, as the share counts it: the time its commands' rows took, image encoding left out) |
 | `memory_governor.host_telemetry` | The host's memory as macOS counts it, beside the governor's estimate, which no rule acts on: the engine process's `phys_footprint_bytes` and the part of them macOS holds `compressed_bytes`, the host's `file_backed_bytes` (its file cache, active and inactive alike) and `inactive_bytes` (its inactive and speculative pages, file-backed and anonymous alike: macOS splits neither queue), and the file cache macOS keeps however short memory is (`filecache_min_bytes`, `vm.vm_page_filecache_min`); `null` where macOS does not report it |
 | `memory_governor.accounts` | Each account of the engine's memory ledger, by the `name` its owner gives it (`kv`, `states`, `fixed`, or a model pool such as `experts`): its `floor_bytes`, `current_bytes` and `cap_bytes` (the bound its growth approaches), its `unit_bytes`, and the units it took (`grows`) and gave back (`shrinks`) since engine start |
 | `memory_governor.owed`, `claims` | The `bytes` the `transfers` in flight or owed free when they land, the part of them owed to requests waiting for memory (`to_claims_bytes`) and the oldest transfer's age (`oldest_ms`); and the requests `waiting` for memory, the `bytes` they lack and how long the oldest has waited (`oldest_ms`) |
@@ -1043,10 +1218,10 @@ fields; additional fields may be added:
 | `maximum_context_tokens` | Declared context limit; available memory may limit admission |
 | `gpu_share.percent`, `gpu_share.paused_ms` | The share of the time the engine keeps the GPU at work (`--gpu-share`, `POST /v1/gpu-share`), and the time it paused since engine start to pay what its commands owed, a pause an idle engine paid included, each counted as it ends ([GPU share](internals.md#gpu-share)). Below 100 the decode's GPU time in `model_timing` spans the pauses: a decode command's span starts at the draft-ahead tail the command before it left on the GPU, which runs as the pause begins |
 | `thermal_state` | The Mac's thermal state as macOS reports it: `nominal`, `fair`, `serious` or `critical`. As the Mac heats, its CPU and GPU clocks drop and prefill and decode slow down, on some Macs already at `fair`; readiness ignores it. The engine samples it twice a second and logs each change (`Thermal state: fair → serious`) |
-| `vision`, `input_modalities` | Whether image and PDF input is accepted; `false` and `["text"]` for a model serving without vision |
+| `vision`, `input_modalities` | Whether image and PDF input is accepted, and video where the model takes it (`video`); `false` and `["text"]` for a model serving without vision |
 | `reasoning_switch` | Whether a request's reasoning effort or `enable_thinking` turns the model's reasoning on and off ([default reasoning effort](server.md#default-reasoning-effort)): `true` for the Qwen families; `false` for Flint, whose model decides each turn, for Inkling 2, whose model is told the effort but opens its reasoning itself and still reasons at `none`, and under `--reasoning-effort`, where the server sets every request's effort |
 | `reasoning_effort` | The effort `--reasoning-effort` gives every request, whatever it asks; `null` without the option |
-| `reasoning_effort_aliases` | Each reasoning effort, a request's own or the server's, that the chat template rejected since the server started, with the alias requests with it were served as, which the log names once ([default reasoning effort](server.md#default-reasoning-effort)): `{"medium": "high"}` once a Qwen4 request asks for `medium`; empty until then |
+| `reasoning_effort_aliases` | Each reasoning effort, a request's own or the server's, that the chat template rejected since the server started, with the alias requests with it were served as, which the log names once ([default reasoning effort](server.md#default-reasoning-effort)): `{"medium": "high"}` once a Qwen4 request asks for `medium`, `{"none": "low"}` once a Muse Glimmer request asks for `none`; empty until then |
 | `strict_thinking` | The `--strict-thinking` mode, `auto`, `on` or `off`, and since the server started: the `requests` it ran under (however each ended), and, of every request, those the output limit ended inside their thinking (`thinking_open_at_length`). A model that returns to thinking may have already emitted text ([strict thinking](server.md#strict-thinking)) |
 | `chat_template.later_system` | `native`, `patched` or `unsupported`: how system messages after the first render (per name for named templates) |
 | `chat_template.later_tools` | `in_place` or `top_level`: where the tools a system message after the first carries are declared, where it occurs or with the top-level tools ([tool calls](#tool-calls); per name for named templates) |
@@ -1123,10 +1298,11 @@ restarts with `--persistent-cache` ([persistent cache](server.md#persistent-cach
 Chat requests also reuse tokenized history at literal message-end boundaries,
 with images and with tags a message quotes as without, where the family's
 boundary is one added token of the tokenizer and no other holds it. This
-process-local cache retains the newest prefix of up to sixteen conversations,
-in storage sized for four prompts of the served context however Python stores
-their text (24 bytes a token), and a request reuses only the history of
-requests of its own `cache_salt`.
+process-local cache retains the newest prefix of up to four conversations a
+lane (`--max-concurrent-requests`), sixteen at the default four, in storage
+sized for four prompts of the served context however Python stores their text
+(24 bytes a token) and however many lanes there are, and a request reuses only
+the history of requests of its own `cache_salt`.
 `/status.tokenizer_cache` reports its usage: `hits` and `misses` count the
 prompts long enough to look up (4,096 characters through their last message
 end) that found a cached prefix and that did not, and `evictions` the prefixes
@@ -1160,7 +1336,7 @@ its path, `/v1/systemone`'s included: OpenAI's `server_error` with code
 | Status | `code` | Meaning |
 | --- | --- | --- |
 | 400 | `invalid_request_error` | A malformed request, or a field Splash cannot honor; the message names it. |
-| 400 | `limit_exceeded` | The [images](#images-and-pdfs) past the restored prefix need more than 256 MiB of RGB. Send fewer or smaller images. |
+| 400 | `limit_exceeded` | The [images and videos](#images-and-pdfs) past the restored prefix need more RGB than the engine stages: 256 MiB, and one video at its format's most beside it for a model that takes video. Send fewer or smaller images or videos. |
 | 400 | `context_length_exceeded` | The prompt exceeds the context limit, or leaves no room in it for output; the message names both counts (`prompt exceeds the context window: N tokens > M maximum input tokens`, in Messages Anthropic's `prompt is too long: ...`). Also a request that cannot fit even alone, in memory or in the SSD cache's quota (`--max-cache-disk`), one included that memory has no room for beside the cached prefix it reuses and whose images do not fit without that prefix: its message names its tokens and, where the engine can say it and its prompt is what does not fit, the prompt tokens memory or the quota holds it now (`prompt does not fit in this server's memory: N tokens > M tokens it holds for this request now`, in Messages `prompt is too long: N tokens > M maximum input tokens ...`), and what helps (a shorter conversation or a larger `--max-memory`, `--max-cache-disk` for the quota, for a request with images a smaller image, `--max-memory` or `--max-image-pixels`); retrying it unchanged fails the same way, so agents compact as for an overlong prompt. The console line keeps the engine's code (`capacity_exhausted`, `kv_disk_quota`) and its sentence, with the same advice. |
 | 400 | `request_quarantined` | The engine had started this request at each of two engine failures in a row, a failure while it ran only re-runs not counted; Splash refuses it for an hour after the second failure, or until the server restarts, and retrying within that hour fails the same way ([engine restarts](server.md#engine-restarts-and-sleep)). |
 | 401 | `authentication_error` | The API key is missing or wrong. |
@@ -1176,7 +1352,7 @@ its path, `/v1/systemone`'s included: OpenAI's `server_error` with code
 | 501 | `not_implemented` | The request's method is not one the server has. |
 | 503 | `engine_recovering`, `runtime_unavailable` | The engine is recovering. Splash can retry once before output begins, unless the old process is overdue to exit ([engine restarts](server.md#engine-restarts-and-sleep)). `engine_recovering` refuses a new request (`engine is recovering; retry shortly (last failure: …)`), and `runtime_unavailable` ends one whose engine stopped under it (`the inference engine stopped unexpectedly. Retry the request`). While the old process is overdue to exit, both say instead that `engine recovery is blocked because the previous engine has not exited. Check /health and retry when /ready returns 200`. |
 | 503 | `server_shutdown` | The server is stopping: requests that arrive or are still running get it. |
-| 503 | `frontend_overloaded` | The server holds `--queue-size` requests, every connection slot holds a request ([request limits](#request-limits-and-timeouts)), or a shared input budget or request preparation is full; retry. |
+| 503 | `frontend_overloaded` | The server holds `--queue-size` requests, every connection slot holds a request ([request limits](#request-limits-and-timeouts)), or a shared input budget, the [video frames'](#images-and-pdfs) 16 GiB or request preparation is full; retry. |
 | 503 | `image_staging_busy` | Other requests hold the space needed to receive the [images](#images-and-pdfs). Retry after the indicated delay. |
 | 503 | `resource_timeout` | The request waited for memory, or for the SSD cache's room for its KV, and got none in time; retry, or free memory. |
 | 503 | `mask_timeout` | The server left the request's token mask unanswered for 5 s; retry. |
