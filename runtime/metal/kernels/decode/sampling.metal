@@ -45,7 +45,7 @@ struct TargetRow {
     return !exclude_stop || !stop_token(stop_tokens, token);
   }
   float weight(float value) const {
-    return exp((value - maximum) / temperature);
+    return exp2((value - maximum) * (M_LOG2E_F / temperature));
   }
 };
 
@@ -102,6 +102,7 @@ kernel void decode_sample_first_rows(
 template <class Shares>
 inline TargetShardMass merge_masses(Shares shares, uint count,
                                     float temperature) {
+  const float inv_temp_log2e = M_LOG2E_F / temperature;
   TargetShardMass total{-FLT_MAX, 0.0f, 0};
   for (uint index = 0; index < count; ++index)
     total.maximum = max(total.maximum, shares[index].maximum);
@@ -109,10 +110,22 @@ inline TargetShardMass merge_masses(Shares shares, uint count,
     const TargetShardMass share = shares[index];
     if (share.sum > 0.0f)
       total.sum +=
-          share.sum * exp((share.maximum - total.maximum) / temperature);
+          share.sum * exp2((share.maximum - total.maximum) * inv_temp_log2e);
     total.admitted += share.admitted;
   }
   return total;
+}
+
+inline void shard_mass_accum(thread TargetShardMass &mass, float value,
+                             float inv_temp_log2e) {
+  if (value > mass.maximum) {
+    mass.sum =
+        mass.sum * exp2((mass.maximum - value) * inv_temp_log2e) + 1.0f;
+    mass.maximum = value;
+  } else {
+    mass.sum += exp2((value - mass.maximum) * inv_temp_log2e);
+  }
+  ++mass.admitted;
 }
 
 // One shard's share of a sampled row's softmax denominator: each thread
@@ -124,25 +137,42 @@ inline void shard_mass(TargetRow row, uint shard,
                        threadgroup TargetShardMass *group_masses,
                        uint thread_index, uint lane, uint simd_group) {
   constexpr uint Shards = SPLASH_TARGET_SAMPLING_SHARDS;
+  const float inv_temp_log2e = M_LOG2E_F / row.temperature;
   TargetShardMass mass{-FLT_MAX, 0.0f, 0};
-  for (uint token = shard * 256 + thread_index; token < row.vocabulary;
-       token += Shards * 256) {
-    if (!row.admits(token))
-      continue;
-    const float value = row.logits[token];
-    if (value > mass.maximum) {
-      mass.sum =
-          mass.sum * exp((mass.maximum - value) / row.temperature) + 1.0f;
-      mass.maximum = value;
-    } else {
-      mass.sum += exp((value - mass.maximum) / row.temperature);
+  if (!row.constrained && !row.exclude_stop && (row.vocabulary & 3u) == 0u) {
+    device const float4 *logits4 =
+        reinterpret_cast<device const float4 *>(row.logits);
+    const uint quads = row.vocabulary >> 2;
+    for (uint q = shard * 256 + thread_index; q < quads; q += Shards * 256) {
+      const float4 v = logits4[q];
+      const float m4 = max(max(v.x, v.y), max(v.z, v.w));
+      if (isfinite(m4)) {
+        if (m4 > mass.maximum) {
+          mass.sum *= exp2((mass.maximum - m4) * inv_temp_log2e);
+          mass.maximum = m4;
+        }
+        const float4 d = (v - mass.maximum) * inv_temp_log2e;
+        mass.sum += exp2(d.x) + exp2(d.y) + exp2(d.z) + exp2(d.w);
+        mass.admitted += 4;
+      } else {
+        shard_mass_accum(mass, v.x, inv_temp_log2e);
+        shard_mass_accum(mass, v.y, inv_temp_log2e);
+        shard_mass_accum(mass, v.z, inv_temp_log2e);
+        shard_mass_accum(mass, v.w, inv_temp_log2e);
+      }
     }
-    ++mass.admitted;
+  } else {
+    for (uint token = shard * 256 + thread_index; token < row.vocabulary;
+         token += Shards * 256) {
+      if (!row.admits(token))
+        continue;
+      shard_mass_accum(mass, row.logits[token], inv_temp_log2e);
+    }
   }
   const float simd_maximum = simd_max(mass.maximum);
   const float scaled =
       mass.sum > 0.0f
-          ? mass.sum * exp((mass.maximum - simd_maximum) / row.temperature)
+          ? mass.sum * exp2((mass.maximum - simd_maximum) * inv_temp_log2e)
           : 0.0f;
   const float simd_total = simd_sum(scaled);
   const uint simd_admitted = simd_sum(mass.admitted);
@@ -198,6 +228,11 @@ inline uint logit_key(float value) {
   uint bits = as_type<uint>(value);
   bits = (bits << 1) ? bits : 0u;
   return (bits & 0x80000000u) ? ~bits : bits | 0x80000000u;
+}
+inline uint4 logit_key4(float4 value) {
+  uint4 bits = as_type<uint4>(value);
+  bits = select(bits, uint4(0u), (bits << 1) == 0u);
+  return select(~bits, bits | 0x80000000u, (bits & 0x80000000u) == 0u);
 }
 inline float key_logit(uint key) {
   return as_type<float>((key & 0x80000000u) ? key & 0x7fffffffu : ~key);
@@ -357,24 +392,54 @@ inline void measure_pivots(TargetRow row, Order order, OrderBoundary floor,
       masses[pivot] = 0.0f;
     lowest = min(lowest, pivots[pivot]);
   }
-  for (uint token = thread_index; token < row.vocabulary;
-       token += kVocabularyThreads) {
-    const float value = row.logits[token];
-    const uint key = order.key(value, token);
-    // Tokens below every pivot add nothing.
-    if (key < lowest || !row.admits(token) ||
-        !at_or_before(logit_key(value), token, floor))
-      continue;
-    if constexpr (Masses) {
-      const float weight = row.weight(value);
-      for (uint pivot = 0; pivot < Pivots; ++pivot) {
-        const bool above = key >= pivots[pivot];
-        counts[pivot] += above ? 1u : 0u;
-        masses[pivot] += above ? weight : 0.0f;
+  if (Order::by_logit && (row.vocabulary & 3u) == 0u) {
+    device const float4 *logits4 =
+        reinterpret_cast<device const float4 *>(row.logits);
+    const uint quads = row.vocabulary >> 2;
+    for (uint q = thread_index; q < quads; q += kVocabularyThreads) {
+      const float4 v = logits4[q];
+      const uint4 keys = logit_key4(v);
+      if (max(max(keys.x, keys.y), max(keys.z, keys.w)) < lowest)
+        continue;
+      const uint base = q << 2;
+      for (uint i = 0; i < 4; ++i) {
+        const uint key = keys[i], token = base + i;
+        if (key < lowest || !row.admits(token) ||
+            !at_or_before(key, token, floor))
+          continue;
+        if constexpr (Masses) {
+          const float weight = row.weight(v[i]);
+          for (uint pivot = 0; pivot < Pivots; ++pivot) {
+            const bool above = key >= pivots[pivot];
+            counts[pivot] += above ? 1u : 0u;
+            masses[pivot] += above ? weight : 0.0f;
+          }
+        } else {
+          for (uint pivot = 0; pivot < Pivots; ++pivot)
+            counts[pivot] += key >= pivots[pivot] ? 1u : 0u;
+        }
       }
-    } else {
-      for (uint pivot = 0; pivot < Pivots; ++pivot)
-        counts[pivot] += key >= pivots[pivot] ? 1u : 0u;
+    }
+  } else {
+    for (uint token = thread_index; token < row.vocabulary;
+         token += kVocabularyThreads) {
+      const float value = row.logits[token];
+      const uint key = order.key(value, token);
+      // Tokens below every pivot add nothing.
+      if (key < lowest || !row.admits(token) ||
+          !at_or_before(logit_key(value), token, floor))
+        continue;
+      if constexpr (Masses) {
+        const float weight = row.weight(value);
+        for (uint pivot = 0; pivot < Pivots; ++pivot) {
+          const bool above = key >= pivots[pivot];
+          counts[pivot] += above ? 1u : 0u;
+          masses[pivot] += above ? weight : 0.0f;
+        }
+      } else {
+        for (uint pivot = 0; pivot < Pivots; ++pivot)
+          counts[pivot] += key >= pivots[pivot] ? 1u : 0u;
+      }
     }
   }
   for (uint pivot = 0; pivot < Pivots; ++pivot) {
@@ -482,23 +547,53 @@ inline Selection resolve(TargetRow row, Order order, OrderBoundary floor,
     atomic_store_explicit(&scratch.gathered, 0u, memory_order_relaxed);
   threadgroup_barrier(mem_flags::mem_threadgroup);
   float above = 0.0f;
-  for (uint token = thread_index; token < row.vocabulary;
-       token += kVocabularyThreads) {
-    const float value = row.logits[token];
-    const uint key = order.key(value, token);
-    if (key < bracket.lo || !row.admits(token) ||
-        !at_or_before(logit_key(value), token, floor))
-      continue;
-    if (!ranked && key >= bracket.hi) {
-      if (measures)
-        above += row.weight(value);
-      continue;
+  if (Order::by_logit && (row.vocabulary & 3u) == 0u) {
+    device const float4 *logits4 =
+        reinterpret_cast<device const float4 *>(row.logits);
+    const uint quads = row.vocabulary >> 2;
+    for (uint q = thread_index; q < quads; q += kVocabularyThreads) {
+      const float4 v = logits4[q];
+      const uint4 keys = logit_key4(v);
+      if (max(max(keys.x, keys.y), max(keys.z, keys.w)) < bracket.lo)
+        continue;
+      const uint base = q << 2;
+      for (uint i = 0; i < 4; ++i) {
+        const uint key = keys[i], token = base + i;
+        if (key < bracket.lo || !row.admits(token) ||
+            !at_or_before(key, token, floor))
+          continue;
+        if (!ranked && key >= bracket.hi) {
+          if (measures)
+            above += row.weight(v[i]);
+          continue;
+        }
+        const uint slot = atomic_fetch_add_explicit(&scratch.gathered, 1u,
+                                                    memory_order_relaxed);
+        if (slot < kVocabularyThreads) {
+          scratch.keys[slot] = key;
+          scratch.ids[slot] = token;
+        }
+      }
     }
-    const uint slot = atomic_fetch_add_explicit(&scratch.gathered, 1u,
-                                                memory_order_relaxed);
-    if (slot < kVocabularyThreads) {
-      scratch.keys[slot] = key;
-      scratch.ids[slot] = token;
+  } else {
+    for (uint token = thread_index; token < row.vocabulary;
+         token += kVocabularyThreads) {
+      const float value = row.logits[token];
+      const uint key = order.key(value, token);
+      if (key < bracket.lo || !row.admits(token) ||
+          !at_or_before(logit_key(value), token, floor))
+        continue;
+      if (!ranked && key >= bracket.hi) {
+        if (measures)
+          above += row.weight(value);
+        continue;
+      }
+      const uint slot = atomic_fetch_add_explicit(&scratch.gathered, 1u,
+                                                  memory_order_relaxed);
+      if (slot < kVocabularyThreads) {
+        scratch.keys[slot] = key;
+        scratch.ids[slot] = token;
+      }
     }
   }
   if (measures) {
@@ -722,11 +817,34 @@ inline bool vocabulary_draw(
   const uint finish = min(begin + range_tokens, row.vocabulary);
   float kept = 0.0f;
   uint after = 0;
-  for (uint first = begin; first < finish; first += 32) {
-    const uint token = first + lane;
-    const float weight = token < finish ? kept_weight(row, end, token) : 0.0f;
-    kept += weight;
-    after = weight > 0.0f ? token + 1 : after;
+  if ((row.vocabulary & 3u) == 0u && (begin & 3u) == 0u && (finish & 3u) == 0u) {
+    device const float4 *logits4 =
+        reinterpret_cast<device const float4 *>(row.logits);
+    for (uint first = begin; first < finish; first += 128) {
+      const uint q = (first >> 2) + lane;
+      if ((q << 2) < finish) {
+        const float4 v = logits4[q];
+        const uint4 keys = logit_key4(v);
+        if (max(max(keys.x, keys.y), max(keys.z, keys.w)) >= end.key) {
+          const uint base = q << 2;
+          for (uint i = 0; i < 4; ++i) {
+            const uint token = base + i;
+            if (at_or_before(keys[i], token, end) && row.admits(token)) {
+              const float weight = row.weight(v[i]);
+              kept += weight;
+              after = weight > 0.0f ? token + 1 : after;
+            }
+          }
+        }
+      }
+    }
+  } else {
+    for (uint first = begin; first < finish; first += 32) {
+      const uint token = first + lane;
+      const float weight = token < finish ? kept_weight(row, end, token) : 0.0f;
+      kept += weight;
+      after = weight > 0.0f ? token + 1 : after;
+    }
   }
   kept = simd_sum(kept);
   after = simd_max(after);
