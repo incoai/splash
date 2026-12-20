@@ -80,24 +80,29 @@ GgufPlaneBytes planeBytes(const Section &s) { return ggufPlaneBytes(kQuantFormat
 
 // Source bytes and patch values of one task.
 struct Staging {
-  std::vector<uint8_t> source;
+  std::vector<uint8_t> source, scales, minima;
   std::vector<uint16_t> values;
 };
 
-// A block's codes into its plane0 record, as gguf_repack writes them: a Q8_0
-// block's 32 codes, after its scale, at their chunk-order slots (quant_slot);
-// a Q4_1 block's 32 4-bit codes, the low nibbles of its 16 bytes after its
-// scale and offset first, as pair words (gguf_store_pairs: word c holds
-// slots 8c..8c+7, slot 8c + i at bit 16 (i % 2) + 4 (i / 2)).
-void writeCodes(uint32_t format, const uint8_t *block, uint8_t *record) {
+// Checkpoint Q and K store the first component of every rotation
+// pair, then every second component. The kernel reads adjacent pairs.
+uint32_t imageRow(const Section &s, uint32_t row) {
+  if (!s.splitHead) return row;
+  const uint32_t within = row % s.splitHead, half = s.splitHead / 2;
+  return row - within + 2 * (within % half) + within / half;
+}
+
+// GGUF Q4_1 packs columns i and i+16 together. Packed checkpoints
+// pair adjacent columns, low nibble first. Both write the same planes.
+void writeCodes(uint32_t format, const uint8_t *codes, bool adjacent, uint8_t *record) {
   if (format == GGUF_FMT_Q80) {
-    for (uint32_t e = 0; e < kBlockValues; ++e) record[quant_slot(e)] = block[2 + e];
+    for (uint32_t e = 0; e < kBlockValues; ++e) record[quant_slot(e)] = codes[e];
     return;
   }
   uint8_t slots[kBlockValues];
   for (uint32_t l = 0; l < kBlockValues / 2; ++l) {
-    slots[quant_slot(l)] = block[4 + l] & 0x0F;
-    slots[quant_slot(16 + l)] = block[4 + l] >> 4;
+    slots[quant_slot(adjacent ? 2 * l : l)] = codes[l] & 0x0F;
+    slots[quant_slot(adjacent ? 2 * l + 1 : 16 + l)] = codes[l] >> 4;
   }
   for (uint32_t c = 0; c < 4; ++c) {
     uint32_t word = 0;
@@ -124,15 +129,36 @@ void addPlaneTasks(uint8_t *image, const Section &s, std::vector<std::function<v
       tasks.push_back([&s, image, plane0, meta, part, partRows, row, count, groups, rowBytes](Staging &staging) {
         const QuantFormat &format = kQuantFormats[s.planeFormat];
         const Input &in = s.inputs[part];
-        if (staging.source.size() < count * rowBytes) staging.source.resize(count * rowBytes);
-        in.tensor.read(row * rowBytes, std::span(staging.source).first(count * rowBytes));
+        const auto read = [&](const SourceTensor &tensor, uint64_t stride, std::vector<uint8_t> &bytes) {
+          if (bytes.size() < count * stride) bytes.resize(count * stride);
+          tensor.read(row * stride, std::span(bytes).first(count * stride));
+        };
+        const bool separate = in.scale.file != nullptr;
+        const uint32_t codeBytes = format.block_bytes - format.meta_bytes;
+        if (separate) {
+          read(in.tensor, uint64_t{groups} * codeBytes, staging.source);
+          read(in.scale, 2 * groups, staging.scales);
+          if (in.minimum.file) read(in.minimum, 2 * groups, staging.minima);
+        } else {
+          read(in.tensor, rowBytes, staging.source);
+        }
         for (uint32_t r = 0; r < count; ++r) {
-          const uint32_t n = part * partRows + row + r;
+          const uint32_t n = part * partRows + imageRow(s, row + r);
           for (uint32_t g = 0; g < groups; ++g) {
-            const uint8_t *block = staging.source.data() + r * rowBytes + g * format.block_bytes;
+            const uint64_t index = uint64_t{r} * groups + g;
             const uint64_t record = quant_tile_index(n, g, groups);
-            writeCodes(s.planeFormat, block, image + plane0 + record * format.plane0_bytes);
-            std::memcpy(image + meta + record * format.meta_bytes, block, format.meta_bytes);
+            uint8_t *metadata = image + meta + record * format.meta_bytes;
+            const uint8_t *codes;
+            if (separate) {
+              codes = staging.source.data() + index * codeBytes;
+              std::memcpy(metadata, staging.scales.data() + 2 * index, 2);
+              if (in.minimum.file) std::memcpy(metadata + 2, staging.minima.data() + 2 * index, 2);
+            } else {
+              const uint8_t *block = staging.source.data() + index * format.block_bytes;
+              std::memcpy(metadata, block, format.meta_bytes);
+              codes = block + format.meta_bytes;
+            }
+            writeCodes(s.planeFormat, codes, separate, image + plane0 + record * format.plane0_bytes);
           }
         }
       });
@@ -157,20 +183,21 @@ void addSectionTasks(uint8_t *image, const Section &s, uint32_t pixels,
   const uint64_t stagedRowBytes = widest + (s.patch ? uint64_t(s.columns) * kBFloat16Bytes : 0);
   const auto batchRows = static_cast<uint32_t>(std::clamp<uint64_t>(kLoadStepBytes / stagedRowBytes, 1, partRows));
   for (uint32_t part = 0; part < parts; ++part) {
+    auto *output = reinterpret_cast<uint16_t *>(image + s.offset) + uint64_t{part} * partRows * s.storedColumns;
     for (uint32_t row = 0; row < partRows; row += batchRows) {
       const uint32_t count = std::min(batchRows, partRows - row);
-      auto *output =
-          reinterpret_cast<uint16_t *>(image + s.offset) + (uint64_t(part) * partRows + row) * s.storedColumns;
       tasks.push_back([&s, pixels, frames, columns, part, row, count, output](Staging &staging) {
         // Converts count rows of one input to rows of stride BF16 values.
         const auto convertRows = [&](const Input &in, uint16_t *to, uint32_t stride) {
           const uint64_t bytes = sourceBytes(in.tensor, columns);
           if (staging.source.size() < count * bytes) staging.source.resize(count * bytes);
           in.tensor.read(row * bytes, std::span(staging.source).first(count * bytes));
-          for (uint32_t r = 0; r < count; ++r)
-            if (!convert(in.tensor, staging.source.data() + r * bytes, to + uint64_t(r) * stride, columns))
+          for (uint32_t r = 0; r < count; ++r) {
+            const uint64_t target = s.patch ? r : imageRow(s, row + r);
+            if (!convert(in.tensor, staging.source.data() + r * bytes, to + target * stride, columns))
               throw WeightStoreError("vision tensor " + in.name + " in " + in.tensor.file->path().string() +
                                      " is not exactly representable in BF16");
+          }
         };
         if (!s.patch) {
           convertRows(s.inputs[part], output, s.storedColumns);
@@ -184,13 +211,16 @@ void addSectionTasks(uint8_t *image, const Section &s, uint32_t pixels,
             for (uint32_t c = 0; c < s.columns; ++c) {
               const uint32_t channel = c / (patchFrames * pixels), frame = c / pixels % patchFrames,
                              pixel = c % pixels;
-              output[uint64_t(r) * s.storedColumns + c] =
-                  frames == 1 ? values[uint64_t(r) * columns + (uint64_t(frame) * pixels + pixel) * 3 + channel]
-                              : values[(uint64_t(frame) * count + r) * columns + uint64_t(channel) * pixels + pixel];
+              const uint64_t source = s.frameChannelPatch ? (frame * 3 + channel) * pixels + pixel
+                                      : frames == 1       ? (frame * pixels + pixel) * 3 + channel
+                                                          : uint64_t(frame) * count * columns + channel * pixels + pixel;
+              output[uint64_t{row + r} * s.storedColumns + c] = values[uint64_t(r) * columns + source];
             }
         }
-        for (uint32_t r = 0; r < count; ++r)
-          std::fill_n(output + uint64_t(r) * s.storedColumns + s.columns, s.storedColumns - s.columns, uint16_t{0});
+        for (uint32_t r = 0; r < count; ++r) {
+          auto *padding = output + uint64_t{row + r} * s.storedColumns + s.columns;
+          std::fill_n(padding, s.storedColumns - s.columns, uint16_t{0});
+        }
       });
     }
   }
@@ -263,7 +293,13 @@ void requireClipMetadata(const GgufFile &gguf, std::string_view typeKey, std::st
 void placeQuantizedMatrices(Plan &plan, std::span<const uint32_t> formats) {
   if (std::ranges::any_of(formats, [](uint32_t f) { return f != GGUF_FMT_Q80 && f != GGUF_FMT_Q41; }))
     throw std::logic_error("the vision image's writer writes Q8_0 and Q4_1 planes alone");
-  const auto format = [&](const Input &in) { return quantizedFormat(formats, in.tensor.dtype); };
+  const auto format = [&](const Input &in) -> uint32_t {
+    if (!in.scale.file) return quantizedFormat(formats, in.tensor.dtype);
+    const uint32_t packed = in.minimum.file ? GGUF_FMT_Q41 : GGUF_FMT_Q80;
+    if (std::ranges::find(formats, packed) == formats.end())
+      throw WeightStoreError("unsupported packed vision tensor: " + in.name);
+    return packed;
+  };
   for (Section &s : plan.sections) {
     const uint32_t first = s.inputs.empty() ? GGUF_FMT_COUNT : format(s.inputs.front());
     const auto same = [&](const Input &in) { return format(in) == first; };

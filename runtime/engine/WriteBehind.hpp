@@ -122,11 +122,6 @@ private:
   // Counts a step that settled its point; false while it is in progress.
   bool settle(uint64_t block, PersistStatus status);
   static constexpr double kNever = std::numeric_limits<double>::infinity();
-  // What the cache's units that go at once, waiting for no write to land
-  // (the state the idle staging buffer writes among them), free at most
-  // (Cache::peek), plus what the copies ahead in flight free once they
-  // land, is less than `demandBytes`.
-  [[nodiscard]] bool demanded(uint64_t demandBytes) const;
   // A temporary tier's point whose request has not ended.
   [[nodiscard]] bool inUse(uint64_t block) const noexcept;
 

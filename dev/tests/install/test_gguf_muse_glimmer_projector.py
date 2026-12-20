@@ -276,6 +276,25 @@ class MuseGlimmerProjectorTests(unittest.TestCase):
         self.assertIn(summed, record["vision_unavailable"])
         self.assertNotIn(f"{GGUF_REPO}/{summed}", fake.downloads)
 
+    def test_only_the_legacy_mmproj_only_refusal_is_retried(self):
+        repo = "meta-models/Muse-Glimmer-1.5-30B-INT4"
+        record = {
+            "family": MUSE.name,
+            "target_format": "mlx-affine",
+            "vision_format": "none",
+            "vision_unavailable": (
+                "its vision tower: this vision tower is read from its GGUF mmproj only"
+            ),
+        }
+        chosen = selection(self.root, repo, language_only=False)
+        self.assertTrue(upstream._lacks_tower(chosen, record))
+        text = selection(self.root, repo, language_only=True)
+        self.assertFalse(upstream._lacks_tower(text, record))
+        record["vision_unavailable"] = (
+            "its vision tower: unsupported vision tensor type"
+        )
+        self.assertFalse(upstream._lacks_tower(chosen, record))
+
     def test_local_files_install_its_publisher_s_projector(self):
         repo = self.repository({INT4: tensors()}, target=True)
         prepared_towers(self)

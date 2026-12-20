@@ -477,7 +477,7 @@ public:
       return;
     }
     head.before.reset();
-    head.victim = ledger_.sources_[head.source]->peek(query_, nullptr);
+    head.victim = ledger_.sources_[head.source]->nextForTake(query_);
   }
 
   std::vector<Head> heads;
@@ -658,7 +658,8 @@ MemoryLedger::Run MemoryLedger::take(const VictimQuery &query, const Lacking &la
       run.took.back().bytes = saturatingAdd(run.took.back().bytes, saturatingAdd(taken.nowBytes, taken.laterBytes));
     else
       run.took.push_back({best->source, best->pool, unit, saturatingAdd(taken.nowBytes, taken.laterBytes)});
-    order.again(*best);
+    if (!lack.covered(run.bytes, run.pages, run.buffers))
+      order.again(*best);
   }
   run.covered = lack.covered(run.bytes, run.pages, run.buffers);
   if (run.freed.laterBytes)

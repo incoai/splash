@@ -12,7 +12,8 @@ channel], each with its q, k and v stacked, its class token's two rows and
 its zero biases. Last a tiny Muse Glimmer 1.5 tower: a muse-glimmer-1.5
 mmproj of Q4_1 and Q8_0 matrices, each kept as a GGUF image's planes of its
 format, its q and k stacked into one Q4_1 matrix, its patch embedding's two
-frames interleaved per channel."""
+frames interleaved per channel. The same oracle checks Meta INT4, BF16 and
+MLX checkpoint layouts."""
 
 import json
 import math
@@ -676,8 +677,126 @@ MUSE_TYPES = {
 }
 
 
-def muse_fixture(root, case=None):
-    """Writes the tiny tower's mmproj.gguf and the vision/model.bin it must
+def muse_checkpoint(root, tensors, prefix, case):
+    """Encode the same tiny tower in checkpoint order. The oracle still
+    uses the original two frames, adjacent Q/K pairs and GGUF blocks."""
+    tower = prefix + "vision_tower."
+    out = {}
+    patch = tower + "patch_embedder.patch_embedding.weight"
+    frames = [tensors["v.patch_embd.weight" + s][2] for s in ("", ".1")]
+    stride = len(frames[0]) // MUSE_HIDDEN
+    out[patch] = (
+        [MUSE_HIDDEN, 24],
+        "BF16",
+        b"".join(
+            frame[i : i + stride]
+            for i in range(0, len(frames[0]), stride)
+            for frame in frames
+        ),
+    )
+    names = {
+        "v.position_embd": tower + "patch_embedder.position_embedding_table",
+        "v.pre_ln": tower + "ln_pre",
+        "v.post_ln": tower + "ln_post",
+        "mm.0": prefix + "vision_adapter.fc1",
+        "mm.1": prefix + "vision_adapter.fc2",
+        "mm.2": prefix + "vision_projection",
+    }
+    for layer in range(2):
+        for gguf, module in (
+            ("ln1", "norm1"),
+            ("ln2", "norm2"),
+            ("attn_q", "attn.q_proj"),
+            ("attn_k", "attn.k_proj"),
+            ("attn_v", "attn.v_proj"),
+            ("attn_out", "attn.proj"),
+            ("ffn_up", "mlp.fc1"),
+            ("ffn_down", "mlp.fc2"),
+        ):
+            names[f"v.blk.{layer}.{gguf}"] = f"{tower}layers.{layer}.{module}"
+    for source, (shape, dtype, raw) in tensors.items():
+        if source.startswith("v.patch_embd"):
+            continue
+        stem, suffix = source.rsplit(".", 1)
+        name = names[stem] + "." + suffix
+        if stem.endswith(("attn_q", "attn_k")):
+            stride = len(raw) // MUSE_HIDDEN
+            raw = b"".join(
+                raw[i * stride : (i + 1) * stride]
+                for head in range(0, MUSE_HIDDEN, 32)
+                for parity in (0, 1)
+                for i in range(head + parity, head + 32, 2)
+            )
+        if dtype == "BF16":
+            out[name] = (shape[::-1], dtype, raw)
+            continue
+        cols, rows = shape
+        size = 20 if dtype == "Q4_1" else 34
+        blocks = [raw[i : i + size] for i in range(0, len(raw), size)]
+        groups = [rows, cols // 32]
+        out[name + "_scale"] = (groups, "F16", b"".join(b[:2] for b in blocks))
+        if dtype == "Q8_0":
+            out[name] = ([rows, cols], "I8", b"".join(b[2:] for b in blocks))
+        else:
+            out[name + "_min"] = (groups, "F16", b"".join(b[2:4] for b in blocks))
+            codes = [
+                (x >> shift) & 15 for b in blocks for shift in (0, 4) for x in b[4:]
+            ]
+            packed = bytes(a | b << 4 for a, b in zip(codes[::2], codes[1::2]))
+            out[name + "_packed"] = ([rows, cols // 2], "U8", packed)
+    key = tower + "layers.1.attn.k_proj.weight"
+    if case == "scale":
+        shape, dtype, raw = out[key + "_scale"]
+        out[key + "_scale"] = (shape[::-1], dtype, raw)
+    if case == "minimum":
+        del out[key + "_min"]
+    if case == "mixed":
+        shape, _, raw = out[key + "_packed"]
+        out[key + "_packed"] = (shape, "I8", raw)
+    if case == "extra":
+        out[key.removesuffix("weight") + "scales"] = ([1], "BF16", bytes(2))
+    if case == "namespace":
+        out["model." + patch] = out[patch]
+    if case == "frame":
+        out[patch] = ([MUSE_HIDDEN, 12], "BF16", bytes(MUSE_HIDDEN * 24))
+    write_safetensors(root / "model.safetensors", out)
+
+
+def check_muse_checkpoints(binary, root):
+    for source, case, refused in (
+        ("bf16", None, ""),
+        ("mlx", None, ""),
+        ("int4", None, ""),
+        ("int4", "scale", "k_proj.weight_scale"),
+        ("int4", "minimum", "k_proj.weight_min"),
+        ("int4", "mixed", "k_proj.weight_packed"),
+        ("mlx", "extra", "k_proj.scales"),
+        ("mlx", "namespace", "model.vision_tower"),
+        ("bf16", "frame", "patch_embedding.weight"),
+    ):
+        directory = root / f"muse-{source}-{case}"
+        directory.mkdir()
+        muse_fixture(directory, case, source)
+        result = subprocess.run(
+            [
+                binary,
+                "muse-safetensors",
+                str(directory),
+                str(directory / "expected.bin"),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert result.returncode == int(bool(refused)) and refused in result.stderr, (
+            source,
+            case,
+            result.stderr,
+        )
+
+
+def muse_fixture(root, case=None, checkpoint=None):
+    """Writes the tiny tower's source and the vision/model.bin it must
     prepare: its patch embedding's two frames interleaved per channel
     [channel, frame, row, column], q and k stacked into one Q4_1 matrix's
     planes, each other Q4_1 and Q8_0 matrix its own planes, and zero biases
@@ -689,6 +808,8 @@ def muse_fixture(root, case=None):
         return values
 
     def floats(name, rows, columns=1, dtype="F32"):
+        if checkpoint:
+            dtype = "BF16"
         index = len(tensors)
         values = [
             ((i * 7 + index * 11) % 255 - 127) / 64 for i in range(rows * columns)
@@ -704,11 +825,17 @@ def muse_fixture(root, case=None):
         sections.append(bf16_nearest(out))
 
     def quantized(name, rows, columns, dtype):
+        if checkpoint in ("bf16", "mlx"):
+            floats(name, rows, columns)
+            return tensors[name][2]
         raw, _ = (q4_1 if dtype == "Q4_1" else q8_0)(rows, columns, len(tensors))
         add(name, [columns, rows], dtype, raw)
         return raw
 
     def planes(raw, rows, columns, dtype):
+        if checkpoint in ("bf16", "mlx"):
+            sections.append(raw)
+            return
         sections.extend(
             (q4_1_planes if dtype == "Q4_1" else q8_planes)(raw, rows, columns)
         )
@@ -739,7 +866,7 @@ def muse_fixture(root, case=None):
         g = f"v.blk.{layer}."
         norm(g + "ln1")
         types = dict(MUSE_TYPES)
-        if case == "mixed" and layer == 0:
+        if not checkpoint and case == "mixed" and layer == 0:
             types["attn_k"] = "Q8_0"
         raws = [
             quantized(g + p + ".weight", MUSE_HIDDEN, MUSE_HIDDEN, types[p])
@@ -781,6 +908,9 @@ def muse_fixture(root, case=None):
         section(floats(f"mm.{index}.weight", rows, columns, "BF16"), rows, columns)
         section([0.0] * rows, rows, 1)
     (root / "expected.bin").write_bytes(weight_file("MDFV0001", 2, 0, sections))
+    if checkpoint:
+        muse_checkpoint(root, tensors, "" if checkpoint == "mlx" else "model.", case)
+        return
     metadata = {
         "general.architecture": "clip",
         "clip.vision.projector_type": "muse-glimmer-1.5",
@@ -948,13 +1078,14 @@ def main():
         assert result.returncode == 0, result.stderr
         check_inkling(binary, root)
         check_muse(binary, root)
+        check_muse_checkpoints(binary, root)
         print(
             "Vision layouts from MLX, transformers, mlx-community's Qwen4, MLX-LM and "
             "GGUF, exact BF16 conversion, "
             "rejected sources and zero padding, Inkling's tower from an mmproj "
             "with Q8_0 matrices and from its release's and transformers' "
             "checkpoints and oMLX's and an nvfp4 conversion's under vision_tower, "
-            "and Muse Glimmer's from an mmproj with Q4_1 and Q8_0 matrices. PASS"
+            "and Muse Glimmer's from GGUF, BF16, MLX and packed INT4. PASS"
         )
 
 

@@ -285,6 +285,7 @@ class Frontend:
             chat_format.message_boundary,
             served.max_context_tokens,
             served.max_concurrent_requests,
+            quote_literals=chat_format.quote_literals,
         )
         # The tokens of each of its turn openings, where a prompt's head ends.
         self.turn_openings = tuple(
