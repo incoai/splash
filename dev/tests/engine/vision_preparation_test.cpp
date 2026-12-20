@@ -2,7 +2,7 @@
 // width 8, 2x2 patches; Inkling's of width 32, Muse Glimmer's of width 64)
 // and prints its image's SHA-256.
 //
-//   vision-preparation [inkling-]safetensors|[inkling-|muse-]gguf DIRECTORY EXPECTED
+//   vision-preparation [inkling-|muse-](safetensors|gguf) DIRECTORY EXPECTED
 //   vision-preparation padding DIRECTORY
 //
 // EXPECTED is an independently serialized file the image must equal; the
@@ -67,11 +67,11 @@ int main(int argc, char **argv) {
     }
     if (argc != 4)
       throw std::runtime_error(
-          "usage: vision-preparation [inkling-]safetensors|[inkling-|muse-]gguf DIRECTORY EXPECTED | padding DIRECTORY");
+          "usage: vision-preparation [inkling-|muse-](safetensors|gguf) DIRECTORY EXPECTED | padding DIRECTORY");
     std::string_view format = argv[1];
-    const bool inkling = format.starts_with("inkling-"), muse = format == "muse-gguf";
+    const bool inkling = format.starts_with("inkling-"), muse = format.starts_with("muse-");
     if (inkling) format.remove_prefix(std::string_view("inkling-").size());
-    if (muse) format = "gguf";
+    if (muse) format.remove_prefix(std::string_view("muse-").size());
     if (format != "safetensors" && format != "gguf")
       throw std::runtime_error("invalid vision-preparation arguments");
     const auto source = format == "safetensors" ? model::VisionSource::Safetensors

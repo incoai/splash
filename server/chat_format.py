@@ -400,6 +400,9 @@ class ChatFormat:
     # The template's special token after which prompt tokenization reuses a
     # cached prompt's tokens (tokenization.PromptTokenizer).
     message_boundary: str
+    # Literal sequences the template would rewrite even when they are not
+    # tokenizer tokens. Quote them at the same boundary as added tokens.
+    quote_literals: tuple[str, ...] = ()
     # The texts that open a message of a role outside a prompt's head, as the
     # template writes them, one for each role that follows it: the user's,
     # the assistant's and a tool result's. The head is the system or
@@ -800,6 +803,7 @@ MUSE_GLIMMER = ChatFormat(
     calls_in_reasoning=False,
     visible_tags=("<|start|>", "<|message|>", "<|eom|>"),
     message_boundary="<|eot|>",
+    quote_literals=("<|", "<image>", "<video>"),
     turn_openings=("<|start|>user", "<|start|>assistant", "<|start|>tool"),
     # Its template writes an image as <|patch|> alone, and its processor
     # sets <|image_start|> and <|image_end|> around the image's tokens

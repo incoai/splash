@@ -58,27 +58,6 @@ bool WriteBehind::settle(uint64_t block, PersistStatus status) {
   return true;
 }
 
-bool WriteBehind::demanded(uint64_t demandBytes) const {
-  // What the cache gives a claim that cannot wait now, which waits for no
-  // write to land, and what the copies ahead in flight let go once they
-  // land. An upper bound, as peek counts (VictimSource), the count the
-  // ledger judges a claim by (MemoryLedger::bound): copies ahead are
-  // demanded where that count does not cover the claims ahead. A lower
-  // bound would copy ahead where the ledger takes what frees at once and
-  // reaches no uncopied cache.
-  uint64_t covered = cache_.copyingAheadBytes();
-  if (covered >= demandBytes)
-    return false;
-  const VictimQuery query{.need = {.bytes = demandBytes}};
-  for (std::optional<Victim> unit = cache_.peek(query, nullptr); unit; unit = cache_.peek(query, &*unit)) {
-    if (!unit->later)
-      covered += unit->bytes;
-    if (covered >= demandBytes)
-      return false;
-  }
-  return true;
-}
-
 bool WriteBehind::inUse(uint64_t block) const noexcept {
   return !cache_.persistent() && cache_.stateInUse(block);
 }
@@ -111,7 +90,7 @@ bool WriteBehind::run(double now, uint64_t demandBytes, bool claimWaiting) {
       ++point;
       continue;
     }
-    if (!cache_.persistent() && !demanded(demandBytes)) {
+    if (!cache_.persistent() && !cache_.needsWriteAhead(demandBytes)) {
       stopped_ = Stop::Covered;
       break;
     }

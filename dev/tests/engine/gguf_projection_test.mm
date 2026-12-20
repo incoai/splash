@@ -770,6 +770,44 @@ void matrixWalks(MetalBackend &backend) {
   matrixWalk(backend, m6, 128, 8192, {200, 224, 256, 264, 400, 512}, 4);
 }
 
+// On a small grid, simulate two cores so the 48-row path and its grid cutoff both run.
+void matrixWideQ4K(MetalBackend &backend) {
+  DeviceCapabilities device = backend.capabilities();
+  if (device.appleGpuFamily != 10) return;
+  device.gpuCoreCount = 2;
+  const Linear decode(device, Int8Activations::On, StepKind::Decode);
+  constexpr uint32_t K = 4096;
+  const Tensor q = tensor(backend, Q4K, 384, K), k = tensor(backend, Q4K, 64, K), v = tensor(backend, Q4K, 64, K);
+  const auto x = activations(Inputs::Dense, 64, K);
+  const auto check = [&](const std::vector<const Tensor *> &parts, const std::string &kernel, bool wide) {
+    const uint32_t covered = segmentColumns(parts), columns = covered + kPadding;
+    const Projection p = projection(parts, columns);
+    const auto tile = config(decode, LinearTile::GgufMatrix, 1);
+    const auto project = [&](uint32_t rows) {
+      const LinearPlan plan = Linear::plan({{columns, K}, rows, LinearEpilogue::None}, tile, FloatOutput::BFloat16);
+      return run(backend, decode, plan, p, nullptr, storageRows(x, K, rows, plan.storageRows()), {}, kPoisonFinite,
+                 covered, kernel);
+    };
+    const auto reference = project(64);
+    const auto dots = products(parts, columns, x, 49);
+    for (uint32_t rows : {32u, 33u, 42u, 48u, 49u}) {
+      const auto out = project(rows);
+      const std::string label = kernel + " at " + std::to_string(rows) + " rows";
+      const char *suffix = rows == 32 ? "_m32" : wide && rows <= 48 ? "_m48" : "_w32";
+      if (out.pipelines != std::vector<std::string>{kernel + suffix})
+        fail(label + ": unexpected row group");
+      if (!sameRows(out.output, 0, reference.output, 0, rows, columns)) fail(label + ": differs from 64 rows");
+      checkValues(out, within(dots, true), {}, {}, {{columns, K}, rows, LinearEpilogue::None}, rows, covered, label);
+    }
+  };
+  check({&q}, "gguf_matrix_a", true);
+  check({&q, &k, &v}, "gguf_matrix_fused", true);
+  check({&k, &v}, "gguf_matrix_fused", false);
+  const Tensor other = tensor(backend, Q80, 64, K);
+  check({&q, &other, &v}, "gguf_matrix_fused", false);
+  section("Q4_K matrix decode, plain and fused 33-48 rows equal to a 64-row plan and within fp64");
+}
+
 // A decode step of one or two live rows on the column tile, which the device's policy picks for it: single tensors
 // [512, K] in every format, and a fused projection of three formats ([512 | 256 | 256, K], each format with the two
 // after it), at K 2048 and 2304 (a split of K whose parts end inside a meta unit), plain, residual, one-pass gate/up
@@ -2773,6 +2811,7 @@ int main(int argc, char **argv) {
                      tileFormats(LinearTile::GgufMatrix));
           fusedDecode(backend, linear, LinearTile::GgufMatrix, false);
           matrixWalks(backend);
+          matrixWideQ4K(backend);
         } else {
           section("matrix decode, fused and row groups: skipped, the family does not plan the matrix tile");
         }

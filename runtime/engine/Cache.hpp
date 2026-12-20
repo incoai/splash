@@ -516,6 +516,7 @@ public:
   // once after they land: the bytes of the pages they copy and of the RAM
   // copy of the state they write.
   [[nodiscard]] uint64_t copyingAheadBytes() const noexcept;
+  [[nodiscard]] bool needsWriteAhead(uint64_t demandBytes) const;
   // At a clean stop: the KV copies no state needs go, as a full quota gives
   // them up first (freeDiskSpace), since the next process takes back only
   // restore points (adopt), each at once, its punch queued, and none past
@@ -979,27 +980,14 @@ public:
   // takes the other forms' empty extents first. A state need's units are
   // its states, one each.
   //
-  // peek() changes nothing and counts each unit as VictimSource's contract
-  // asks, the units through it an upper bound of what its take frees (a
-  // take frees the free pages, and the extents they fill, first, which the
-  // units before it may count): a phase's unit what its reclaims can free
-  // (reach), from the counts the pool and the KV cache keep, at a cost that
-  // does not grow with the cache, and none is given once that is nothing.
-  // take() makes one reclaim of the unit's phase, of the state alone in a
-  // phase of the staging buffer's write (the copied part of its chain,
-  // which its unit counts too, then frees with no write, in the first
-  // phase, which the ledger peeks again after a take), and reports what it
-  // freed: the bytes of the extents released now, and those it adds to the
-  // extents the landing pages complete beside the free ones (laterBytes,
-  // landingFill), less any of them a release took; the pages of the need's
-  // form free now, or for a claim that can wait landing; and the state
-  // buffers it gave up.
-  // A device need's reclaim that demotes a leaf starts the demotions of its
-  // chain above it, child before parent, while the tier and the quota have
-  // room (a waiting claim's chain lands in about ceil(pages/64) ticks rather
-  // than one tick a page). Pending when it took nothing and a transfer in
-  // flight holds what the walk needs, Short when nothing goes.
+  // peek prices a phase without changing the cache. After each take
+  // nextForTake may use the ordinary state count to select just one step
+  // of Now. The ledger checks its actual return before asking for more.
+  // A device step ends at an extent or a state. A demotion can start
+  // writes up the same chain, child first, while the tier has room.
+  // Cache::take settles landing credit once across all its steps.
   [[nodiscard]] std::string_view name() const noexcept override { return "cache"; }
+  [[nodiscard]] std::optional<engine::Victim> nextForTake(const VictimQuery &query) const override;
   [[nodiscard]] std::optional<engine::Victim> peek(const VictimQuery &query,
                                                    const engine::Victim *after) const override;
   FreeResult take(const VictimQuery &query, const engine::Victim &victim) override;
@@ -1067,13 +1055,8 @@ public:
   // idle KV that states in use restore through.
   [[nodiscard]] uint32_t reusablePages(ReclaimClass upTo, kv::PageForm form = kv::PageForm::Full) const;
   [[nodiscard]] CacheSnapshot snapshot() const;
-  // What the reclaim counts looked at beside the counts the caches keep:
-  // the blocks of the chain a start reuses and the staged state's
-  // (KvCache::reachVisits), and the states the walk keeps and those of its
-  // order up to the staged one (StateCache::reclaimVisits); never the cache.
-  // and the blocks and states the walk's searches visited: the states a
-  // release of tails considers, the history search below each
-  // (superseded), the points below an unwritten unit (unitPoints).
+  // Work beyond maintained counters: traversals of chains, states,
+  // window owners and candidates during pricing and eviction.
   [[nodiscard]] uint64_t reachVisits() const noexcept {
     return kv_.reachVisits() + states_.reclaimVisits() + searchVisits_;
   }
@@ -1085,9 +1068,7 @@ public:
   // Tests: a walk that resumes within a take (takeOldest) also walks from
   // the head and throws std::logic_error where the two give different units.
   void checkResumes(bool check) noexcept { checkResumes_ = check; }
-  // Tests: each block a tail release's search asks (nextTailRelease) is also
-  // judged by the states within a window below it walked afresh
-  // (unitPoints), std::logic_error where the two differ.
+  // Compare indexed tail releases with a fresh subtree walk (unitPoints).
   void checkTails(bool check) noexcept { checkTails_ = check; }
   // The resident leaves the takes' walks were given (KvCache::leafVisits):
   // the leaves they tried, never the cache.
@@ -1104,8 +1085,13 @@ public:
   // copy under one (quotaGaveUpState_).
   [[nodiscard]] uint64_t unitsFreedElsewhere() const noexcept { return kv_.unitsFreed() - unitsReleased_; }
   // Tests: every reach the reclaim counts take also follows its rule over
-  // the whole cache (KvCache::checkReaches).
-  void checkReaches(bool check) noexcept { kv_.checkReaches(check); }
+  // the whole cache (KvCache::checkReaches), and the units a walk keeps are
+  // those its rule finds unit by unit (unitsKeptByRule); std::logic_error
+  // otherwise.
+  void checkReaches(bool check) noexcept {
+    kv_.checkReaches(check);
+    checkUnits_ = check;
+  }
   // Tests: every release of a state frees exactly the window units its
   // count names (releaseState), std::logic_error otherwise.
   void checkReleases(bool check) noexcept { checkReleases_ = check; }
@@ -1312,6 +1298,10 @@ private:
   // the newer states of its phase (statesHeld), and a leaf whose demotion
   // waits for the tier the newer leaves of its phase that need one
   // (demotionsHeld).
+  struct TailScan final {
+    bool exhausted = false;
+    bool pending = false;
+  };
   struct WalkCursor final {
     enum class Phase : uint8_t { Checkpoints, DeadLeaves, History, Tails, Unwritten, ByUse, InUse, Done };
     Phase phase = Phase::Checkpoints;
@@ -1435,9 +1425,9 @@ private:
   // a state in RAM, which goes first. Each leaf comes from the orders of the
   // leaves the walk goes over (KvCache::leafCandidate), so that a walk costs
   // the units it gives, not the cache. Nothing changes.
-  [[nodiscard]] std::optional<WalkUnit> nextUnit(const Walk &walk, WalkCursor &cursor) const;
+  [[nodiscard]] std::optional<WalkUnit> nextUnit(const Walk &walk, WalkCursor &cursor, TailScan *tails) const;
   // The next unit a step of the walk tries: past the units it keeps.
-  [[nodiscard]] std::optional<WalkUnit> nextStepUnit(const Walk &walk, WalkCursor &cursor) const;
+  [[nodiscard]] std::optional<WalkUnit> nextStepUnit(const Walk &walk, WalkCursor &cursor, TailScan *tails = nullptr) const;
   // A cursor whose next unit is the one after this state unit of the walk
   // for states alone; at the walk's end when the unit is gone.
   [[nodiscard]] WalkCursor cursorAfter(Unit unit, uint64_t block) const;
@@ -1492,8 +1482,8 @@ private:
   [[nodiscard]] bool keptLeaving(uint64_t block, const std::unordered_set<uint64_t> &gone, bool writes,
                                  const uint64_t *below) const;
 
-  // The state's leaving loses it: the SSD holds no copy, and its release
-  // would not write one.
+  [[nodiscard]] bool needsFirstWrite(const Walk &walk, uint64_t id) const;
+  // The SSD holds no copy and the release would write none.
   [[nodiscard]] bool lostOnLeaving(uint64_t block) const;
   // The walk's History phase (`history`) or its Ordinary phase takes the
   // ordinary state in RAM: lost history in the one, none in the other, and
@@ -1540,22 +1530,14 @@ private:
   [[nodiscard]] ReleaseMode releaseMode(uint64_t block, const std::unordered_set<uint64_t> &gone = {},
                                         const uint64_t *below = nullptr) const;
   [[nodiscard]] KvCache::PinRelease pinRelease(uint64_t block, bool evict) const;
-  // The next state past `after`, oldest first, that a release of tails
-  // takes at the stage: of the states it may take (the checkpoints, the
-  // ordinary states and the only copies on the SSD, none in use, pinned,
-  // kept by the walk or `released` already; at History the superseded ones,
-  // behind the lanes all but each running lane's newest), one whose tail
-  // holds a block every pin in memory left on which,
-  // beside those `gone`, is such a state's, whose unit then frees or, for a
-  // walk that writes and waits, is left to the write of its window part,
-  // the block's unit idle and, behind the lanes, its base page a lane's.
-  // What the walk gives (nextUnit) and what its count releases
-  // (releasedUnits) alike; it judges the states it reaches and those whose
-  // tails share a block with theirs, not the whole cache.
+  // Oldest eligible point past `after` sharing a unit whose remaining
+  // pins this stage can release together. In a count, apply earlier
+  // releases first. History considers superseded points; BehindLanes
+  // needs an active base page and protects each lane's latest point.
   [[nodiscard]] std::optional<CacheEvictionCandidate>
   nextTailRelease(const Walk &walk, TailRelease stage, const std::optional<CacheEvictionCandidate> &after,
                   const std::unordered_set<uint64_t> &released, const std::unordered_set<uint64_t> &evicted,
-                  const KvCache::Gone &gone) const;
+                  const KvCache::Gone &gone, bool *waited = nullptr) const;
   // The blocks whose units the releases of states a walk of the class
   // makes with no write free, each at the release that takes its last pin
   // (KvCache::freedBy), in the walk's order (phaseAfter) and as its phases
@@ -1586,22 +1568,19 @@ private:
   // unwritable unit takes with it (dropPoisoned, dropUnitPoints) and a lost
   // copy's leaf (evictStateOnDiskLeaf), whose units are freed elsewhere.
   [[nodiscard]] StateEviction releaseState(uint64_t block, bool evict, bool counted = true);
-  // Starts the writes of the window parts of units held for points on the
-  // SSD alone, those a release left so or unwrittenUnit ones: Started, or
-  // as demoteKv says what holds it back.
-  [[nodiscard]] LeafReclaim writeUnit(const Walk &walk, uint64_t block);
+  // A full write share with a transfer to wait for. A spent budget
+  // or an unwritable tier instead lets the walk give up a copy.
+  [[nodiscard]] bool reclaimWriteBlocked(const Walk &walk) const;
   // Gives up the points on the SSD whose tails hold an unwritten unit, and
   // with them the unit, where the walk takes the unit (unitTakes); whether
   // the unit went.
   [[nodiscard]] bool dropUnitPoints(const Walk &walk, uint64_t block);
-  // The states at the block and below it within a window, whose tails hold
-  // it; whether the walk takes the block's unwritten unit, every one of them
-  // a point it may give up should the write find no room (none in use for a
-  // class short of InUse, pinned or kept); the unwritten units it does not
-  // take, which its reach leaves out.
+  // Subtree order for dropping points, and the reference for tailOwners.
+  // The walk cannot take an unwritten unit while any owner must stay.
   [[nodiscard]] std::vector<uint64_t> unitPoints(uint64_t block) const;
   [[nodiscard]] bool unitTakes(const Walk &walk, uint64_t block) const;
   [[nodiscard]] std::vector<uint64_t> unitsKept(const Walk &walk) const;
+  [[nodiscard]] std::vector<uint64_t> unitsKeptByRule(const Walk &walk) const;
   // What a walk does with the RAM copy of a state it reaches, the one rule
   // every step and count of the walk follows (holdAfter, reclaimState,
   // victimOf, reach through StateCache::reclaims, recycleState): passes it
@@ -1647,29 +1626,12 @@ private:
   // frees at once, then what frees only as the writes the reclaims start
   // land.
   enum class ReclaimPhase : uint8_t { Now, Written, Later, UsedNow, UsedWritten, UsedLater };
-  // At most what a walk's reclaims of a class free, from counts: of each
-  // form, the whole extents of the pages within the class's reach, but the
-  // idle pages of the chains it keeps, the free pages a KV need takes and
-  // the runway it keeps, as compaction gathers what stays; now, the free
-  // pages and those nothing keeps or lets go only later (KvCache::Keep: a
-  // state that needs a write, which stays in RAM until its write starts and
-  // needs its chain on the SSD after, or that waits for the write in
-  // flight; a block a writable tier writes before its page frees, as a
-  // state that stays needs it; a block in use or in transfer, a page a
-  // request holds; and their chains); written, those the state the idle
-  // staging buffer writes lets go once it has left RAM, the copied part of
-  // its chain; later the rest, but the extents the landing pages complete
-  // beside the free ones (landingExtents), which the ledger counts as
-  // landing. For a walk that can wait, now and written count too the
-  // extents landing pages complete beside the pages then free, with the
-  // landings that taking a state in RAM lets free, as its takes credit them
-  // (Cache::take). States: the RAM copies the walk takes, now those
-  // that need no write; written the first that needs one, while no write
-  // holds the staging buffer, which frees at once; later the others, which
-  // wait for that buffer (StateCache::reclaims). The counts cost the chains
-  // the walk keeps that the KV cache does not count by itself (the one a
-  // start reuses), the staged state's chain and the writes in flight, not
-  // the cache.
+  // Upper bound for each phase. Count whole movable extents after
+  // reserves and pages kept in place. Now includes idle pages and
+  // releases with no write. Written adds the first staged state and the
+  // pages it releases. Later adds what a transfer must finish first.
+  // The phases never duplicate landing credit (reach, landingExtents).
+  // State counts price the buffers a reclaim returns to the model pool.
   struct ReclaimReach final {
     struct Amount final {
       uint64_t bytes = 0;
@@ -1681,7 +1643,8 @@ private:
     Amount later;
     [[nodiscard]] const Amount &of(ReclaimPhase phase) const noexcept;
   };
-  [[nodiscard]] ReclaimReach reach(const Walk &walk, ReclaimClass upTo) const;
+  // With a positive coverageBytes, only the write-ahead decision is valid.
+  [[nodiscard]] ReclaimReach reach(const Walk &walk, ReclaimClass upTo, uint64_t coverageBytes = 0) const;
   // One reclaim of the phase for a take of its unit (Cache::take), which
   // settles what lands over all its steps.
   [[nodiscard]] FreeResult reclaimStep(const Walk &walk, ReclaimPhase phase);
@@ -2156,7 +2119,7 @@ private:
       std::vector<uint64_t> passed;
     };
     const std::unordered_set<uint64_t> *gone = nullptr;
-    std::unordered_set<uint64_t> seen;
+    std::vector<uint64_t> newlyGone;
     std::unordered_map<uint64_t, bool> answers;
     std::unordered_map<uint64_t, Walked> walked;
     // The states gone and those their walks passed: any other's answer is
@@ -2198,11 +2161,11 @@ private:
   // (std::logic_error otherwise).
   void checkKept() const;
   bool checkResumes_ = false;
+  bool checkUnits_ = false;
   bool checkTails_ = false;
   bool checkReleases_ = false;
-  // Where the next walk of the take in hand may start (takeOldest): the
-  // cursor of the leaf the last walk took, for the same walk and forms in
-  // reach, its parent and the states then held.
+  // Where a take may resume after dropping a leaf or starting a write
+  // for a disk-only point (takeOldest).
   struct WalkResume final {
     Walk walk;
     std::optional<std::array<bool, kv::kPageForms>> reach;
@@ -2210,6 +2173,7 @@ private:
     uint64_t parent = 0;
     size_t states = 0;
     uint64_t disk = 0;
+    TailScan tails{};
   };
   std::optional<WalkResume> resume_;
   // The pages a take's next step may still free within its unit's count:
@@ -2247,8 +2211,6 @@ private:
   // reply's end no prompt rendered through is not kept: its answer reads
   // the blocks beside its own (leftBehind), not those below it.
   mutable std::unordered_map<uint64_t, bool> history_;
-  // Kept the same way: whether a state's tail holds a unit (tailHoldsUnit).
-  mutable std::unordered_map<uint64_t, bool> tailUnits_;
   // The nearest point of the block's chain below it, within sparse
   // history's spacing of it, whose copy stays (copyStays), through those
   // that leave without one (0 for none): what sparse history spaces its
@@ -2256,8 +2218,6 @@ private:
   [[nodiscard]] uint64_t copiedBelow(uint64_t block, const std::unordered_set<uint64_t> &gone = {}) const;
   void dropKept() const;
   [[nodiscard]] bool keptHistory(uint64_t block) const;
-  // A block of the state's tail holds a unit.
-  [[nodiscard]] bool tailHoldsUnit(uint64_t block) const;
   // A reply's end no prompt has rendered through: a held reply, a leaf, no
   // request's chain ends there.
   [[nodiscard]] bool unrenderedReply(uint64_t block) const;

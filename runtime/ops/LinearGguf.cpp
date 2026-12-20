@@ -914,10 +914,18 @@ void Linear::addGgufMatrix(metal::CommandGraph &graph, const LinearBuffers &b, c
   const LinearWorkload w = plan.workload();
   const uint32_t splits = plan.configuration().splits;
   const auto [partials, counters] = splitScratch(b, splits);
-  const MatrixRowGroups groups = matrixRowGroups(w.rows);
-  const uint32_t walk = matrixWalkGroups(calibration_.projection.matrixSplits, w.rows, w.matrix.inputSize, calibration_.cores);
-  const std::string rows = (groups.groups > 1 ? "_w" : "_m") + std::to_string(groups.rows);
   const std::vector<QuantizedSegment> &segments = p.blocks().segments;
+  const auto &policy = calibration_.projection;
+  // A full group and a one-fragment tail share their weights. Keep the same padded input and K reduction.
+  constexpr uint32_t wideRows = 3 * GGUF_FRAGMENT_ROWS;
+  const bool wide = step_ == StepKind::Decode && splits == 1 && matrixStorageRows(w.rows) == wideRows &&
+                    w.epilogue == LinearEpilogue::None && plan.destination() == FloatOutput::BFloat16 &&
+                    w.matrix.inputSize >= policy.matrixSplits.deepInputs &&
+                    segmentColumns(p) / GGUF_COLUMN_COLUMNS / calibration_.cores >= policy.q4kWideFromTiles &&
+                    std::ranges::all_of(segments, [](const auto &s) { return s.formatId == GGUF_FMT_Q4K; });
+  const MatrixRowGroups groups = wide ? MatrixRowGroups{1, wideRows} : matrixRowGroups(w.rows);
+  const uint32_t walk = matrixWalkGroups(policy.matrixSplits, w.rows, w.matrix.inputSize, calibration_.cores);
+  const std::string rows = (groups.groups > 1 ? "_w" : "_m") + std::to_string(groups.rows);
   const auto tensor = [&](const QuantizedSegment &s, char epilogue, const metal::MetalBuffer &output,
                           const metal::MetalBuffer &aux) {
     metal::BufferList bindings{b.input, s.plane0, s.plane1Slot(), s.meta, output};

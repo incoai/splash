@@ -3,6 +3,8 @@
 #include "model/QwenTargetLoader.hpp"
 #include "model/SparseRowStore.hpp"
 
+#include <algorithm>
+
 namespace splash::model {
 
 // A layer image holds the layer's input norm, its attention
@@ -27,6 +29,13 @@ MuseGlimmerWeights loadMuseGlimmerWeights(metal::MetalBackend &backend, MuseGlim
           MuseGlimmerLayerWeights &layer = result.layers.emplace_back();
           layer.inputNorm = format.norm(file, hidden, "input-norm");
           layer.mixer = readQwenAttention(file, format, layout);
+          // The matrix and prefill tiles reduce K in different orders.
+          // Muse's INT8 KV magnifies that rounding when a lane joins a
+          // wider decode. Keep the Q4_K QKV reduction across batches.
+          auto &qkv = layer.mixer.inputProjection;
+          qkv.keepDecodeMatrix = std::ranges::any_of(qkv.blocks().segments, [](const auto &segment) {
+            return segment.formatId == GGUF_FMT_Q4K;
+          });
           layer.attentionPostNorm = format.norm(file, hidden, "attention-post-norm", layout.postNormEpsilon);
           layer.ffnNorm = format.norm(file, hidden, "ffn-norm");
           layer.gateProjection = format.projection(file, layout.intermediateSize, hidden, "mlp-gate");
