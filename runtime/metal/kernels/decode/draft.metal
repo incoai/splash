@@ -102,7 +102,6 @@ inline void draft_qkv_prepare_phase(
       destination[thread_index + HeadDim / 2] =
           bfloat(second * cosine + first * sine);
     }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
   }
 }
 
@@ -243,10 +242,11 @@ inline void draft_attention_split_phase(
   // - QK stores float scores[32 * 128] (16,384 B).
   // - Softmax reads all 4 rows per simdgroup into registers, then writes
   //   bfloat probs[32 * 128] (8,192 B) at workspace[0..2047],
-  //   previous_scale[32] (128 B) at workspace[2048..2079], and rescale flag at workspace[2080].
+  //   previous_scale[32] (128 B) at workspace[2048..2079], and per-simdgroup
+  //   rescale flags[8] (32 B) at workspace[2080..2087].
   threadgroup bfloat *prob_storage = reinterpret_cast<threadgroup bfloat *>(workspace);
   threadgroup float *previous_scale = workspace + (M * N) / 2;
-  threadgroup atomic_uint *rescale_flag = reinterpret_cast<threadgroup atomic_uint *>(previous_scale + M);
+  threadgroup uint *sg_rescale = reinterpret_cast<threadgroup uint *>(previous_scale + M);
 
   auto qt = tensor(queries, dextents<int, 2>{D, M}, array<int, 2>{1, D});
   auto q0 = qt.slice<D, M>(0, 0);
@@ -329,10 +329,8 @@ inline void draft_attention_split_phase(
       row_max_log2[b] = next_max;
     }
     // Wait until all simdgroups have finished reading float scores before writing
-    // bfloat probabilities and previous_scale into the aliased 16 KiB workspace.
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (thread_index == 0)
-      atomic_store_explicit(rescale_flag, 0u, memory_order_relaxed);
+    // bfloat probabilities, previous_scale, and per-simdgroup rescale flags into
+    // the aliased 16 KiB workspace (4 barriers/tile, no atomic reset barrier).
     threadgroup_barrier(mem_flags::mem_threadgroup);
 #pragma unroll
     for (ushort b = 0; b < 4; ++b) {
@@ -343,11 +341,13 @@ inline void draft_attention_split_phase(
       }
       if (lane == 0) previous_scale[matrix_row] = local_scale[b];
     }
-    if (lane == 0 && any_rescale)
-      atomic_store_explicit(rescale_flag, 1u, memory_order_relaxed);
+    if (lane == 0) sg_rescale[simd_group] = any_rescale ? 1u : 0u;
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    if (atomic_load_explicit(rescale_flag, memory_order_relaxed)) {
+    const bool need_rescale =
+        (sg_rescale[0] | sg_rescale[1] | sg_rescale[2] | sg_rescale[3] |
+         sg_rescale[4] | sg_rescale[5] | sg_rescale[6] | sg_rescale[7]) != 0u;
+    if (need_rescale) {
 #pragma unroll
       for (ushort i = 0; i < running.get_capacity(); ++i) {
         if (!running_full && !running.is_valid_element(i)) continue;
@@ -359,7 +359,8 @@ inline void draft_attention_split_phase(
                      array<int, 2>{1, int(value_stride)});
     auto v0 = vt.slice<N, D>(0, 0);
     pv.run(p0, v0, running);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tile + splits < live_tiles || split + 1 == splits)
+      threadgroup_barrier(mem_flags::mem_threadgroup);
   }
 
   if (split + 1 == splits) {
@@ -467,16 +468,17 @@ inline void draft_attention_reduce_phase(device const float *partials,
                                          uint thread_index) {
   constexpr uint M = SPLASH_DRAFT_ATTENTION_ROWS, D = SPLASH_DRAFT_HEAD_DIMENSION,
                  Rows = SPLASH_DRAFT_QUERY_ROWS, Stride = M * D + 2 * M;
-  constexpr uint Chunk = D / 8;
-  uint row = thread_index / 8;
-  uint dim = (thread_index % 8) * Chunk;
+  constexpr uint Vecs = D / 32;  // 4 float4 vectors per thread (8 threads cover D=128)
+  const uint row = thread_index / 8;
+  const uint sub = thread_index % 8;
   float maximum = -INFINITY;
   for (uint split = 0; split < splits; ++split)
     maximum = max(maximum, partials[split * Stride + M * D + row]);
   float total = 0.0f;
-  float accumulated[Chunk];
-  for (uint i = 0; i < Chunk; ++i)
-    accumulated[i] = 0.0f;
+  float4 accumulated[Vecs];
+#pragma unroll
+  for (uint k = 0; k < Vecs; ++k)
+    accumulated[k] = float4(0.0f);
   for (uint split = 0; split < splits; ++split) {
     device const float *partial = partials + split * Stride;
     float split_max = partial[M * D + row];
@@ -486,15 +488,19 @@ inline void draft_attention_reduce_phase(device const float *partials,
       continue;
     float scale = fast::exp(split_max - maximum);
     total += scale * partial[M * D + M + row];
-    for (uint i = 0; i < Chunk; ++i)
-      accumulated[i] += scale * partial[row * D + dim + i];
+    device const float4 *row_vecs = reinterpret_cast<device const float4 *>(partial + row * D);
+#pragma unroll
+    for (uint k = 0; k < Vecs; ++k)
+      accumulated[k] += scale * row_vecs[k * 8 + sub];
   }
-  uint proposal_row = row % Rows;
-  uint query_head = query_group * (M / Rows) + row / Rows;
-  device bfloat *destination =
-      output + (proposal_row * QHeads + query_head) * D + dim;
-  for (uint i = 0; i < Chunk; ++i)
-    destination[i] = bfloat(accumulated[i] / total);
+  const uint proposal_row = row % Rows;
+  const uint query_head = query_group * (M / Rows) + row / Rows;
+  device bfloat4 *destination =
+      reinterpret_cast<device bfloat4 *>(output + (proposal_row * QHeads + query_head) * D);
+  const float inv_total = 1.0f / total;
+#pragma unroll
+  for (uint k = 0; k < Vecs; ++k)
+    destination[k * 8 + sub] = bfloat4(accumulated[k] * inv_total);
 }
 
 kernel void draft_conv(device const bfloat *input [[buffer(0)]],
