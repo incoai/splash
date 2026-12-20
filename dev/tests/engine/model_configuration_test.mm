@@ -1693,6 +1693,7 @@ void testRotaryFrequencies() {
   target("Qwen3.8-27B", model::Qwen3_8Layout{}, kBase1e7Pairs32);
   target("Qwen3.6-35B-A3B", model::Qwen3_6MoeLayout{}, kBase1e7Pairs32);
   target("Qwen3.5-122B-A10B", model::kQwen3_5_122BLayout, kBase1e7Pairs32);
+  target("Qwen3.5-9B", model::kQwen3_5_9BLayout, kBase1e7Pairs32);
   target("Qwen3.8-Flash-Next", model::Qwen4ExpLayout{}, kBase1e7Pairs32);
   target("Qwen4-35B-A3B", model::kQwen4_35BLayout, kBase1e7Pairs32);
   target("Flint", model::FlintLayout{}, kBase1e4Pairs64);
@@ -1704,6 +1705,7 @@ void testRotaryFrequencies() {
   draft("Qwen3.8-27B", test::qwen3_8Draft(), kBase1e7Pairs64);
   draft("Qwen3.6-35B-A3B", test::qwen3_6MoeDraft(), kBase1e7Pairs64);
   draft("Qwen3.5-122B-A10B", test::qwen3_5_122BDraft(), kBase1e7Pairs64);
+  draft("Qwen3.5-9B", test::qwen3_5_9BDraft(), kBase1e7Pairs64);
   draft("Qwen4-35B-A3B", test::qwen4_35bDraft(), kBase1e7Pairs64);
   draft("Flint", test::flintDraft(), kBase1e7Pairs64);
   draft("Qwen3.8-Flash-Next", test::flashNextDraft(), kBase1e6Pairs64);
