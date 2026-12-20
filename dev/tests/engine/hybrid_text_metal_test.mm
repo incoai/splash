@@ -1,10 +1,11 @@
+#include "Bfloat16.hpp"
 #include "TestBuffers.hpp"
 #include "TestChecks.hpp"
 #include "metal/Allocation.hpp"
 #include "metal/abi/LatentExperts.h"
-#include "Bfloat16.hpp"
 #include "model/LatentExpertStore.hpp"
 #include "model/NemoChonk.hpp"
+#include "model/NemoMlx.hpp"
 #include "model/ResidentDecoder.hpp"
 #include "model/WeightSource.hpp"
 #include "ops/HybridText.hpp"
@@ -35,6 +36,128 @@ MetalBuffer zeros(MetalBackend &backend, uint64_t bytes) {
 }
 
 uint16_t *bits(MetalBuffer b) { return static_cast<uint16_t *>(b.contents()); }
+
+// Slice a projection across a 64-element boundary, including a product that
+// rounds differently if the bias is added before the BF16 multiply rounds.
+void nanoMlxDense() {
+  using splash::model::SourceTensor;
+  std::array<uint8_t, 128> codes{};
+  for (size_t i = 0; i < codes.size(); ++i) codes[i] = static_cast<uint8_t>(i + 128);
+  std::array<uint16_t, 2> scales = {roundBfloat16(0.0031F), roundBfloat16(0.0123F)};
+  std::array<uint16_t, 2> biases = {roundBfloat16(-0.413F), roundBfloat16(-1.65F)};
+  auto memory = [](const auto &values) {
+    SourceTensor t;
+    t.bytes = sizeof(values);
+    t.unpack = [&values](uint64_t at, std::span<uint8_t> dst) {
+      std::memcpy(dst.data(), reinterpret_cast<const uint8_t *>(values.data()) + at, dst.size());
+    };
+    return t;
+  };
+  std::array<uint16_t, 97> result;
+  auto bytes = std::span<uint8_t>(reinterpret_cast<uint8_t *>(result.data()), sizeof(result));
+  splash::model::NemoMlx::unpack8(memory(codes), memory(scales), memory(biases), 27, bytes);
+  for (size_t i = 0; i < result.size(); ++i) {
+    const auto source = i + 27;
+    const auto group = source / 64;
+    const auto product = roundBfloat16(widenBfloat16(scales[group]) * codes[source]);
+    require(result[i] == roundBfloat16(widenBfloat16(product) + widenBfloat16(biases[group])),
+            "MLX projection changed group alignment or BF16 rounding");
+  }
+}
+
+// Check both shapes, repeated routes and multiple tokens. Scale and bias
+// vary across group boundaries. Products are dyadic so reduction order cannot
+// change the reference sum.
+void affineExperts(MetalBackend &backend, bool expand) {
+  // Five route counts reach all five tile sizes and a partial second tile.
+  constexpr uint32_t rows = 16, count = rows * LATENT_ROUTES, experts = 5;
+  constexpr uint32_t runs[experts] = {5, 12, 26, 42, 75};
+  static_assert(std::accumulate(std::begin(runs), std::end(runs), 0u) == count);
+  constexpr size_t perExpert = LATENT_WIDTH * LATENT_HIDDEN;
+  constexpr size_t biasOffset = size_t{LATENT_EXPERTS} * perExpert / 64;
+  const uint32_t inner = expand ? LATENT_WIDTH : LATENT_HIDDEN;
+  const uint32_t outer = expand ? LATENT_HIDDEN : LATENT_WIDTH;
+  const auto codes = sharedBuffer(backend, perExpert * experts / 4);
+  const auto affine = sharedBuffer(backend, (biasOffset + experts * perExpert / 64) * 2);
+  const auto ids = sharedBuffer(backend, count * 4);
+  const auto x = sharedBuffer(backend, (expand ? rows : count) * inner * 2);
+  const auto out = sharedBuffer(backend, (count * outer + 16) * 2);
+  auto *packed = static_cast<uint8_t *>(codes.contents());
+  auto *routes = static_cast<uint32_t *>(ids.contents());
+  std::mt19937 rng(9216);
+  for (size_t i = 0; i < perExpert * experts / 4; ++i) packed[i] = static_cast<uint8_t>(rng());
+  for (size_t i = 0; i < perExpert * experts / 64; ++i) {
+    bits(affine)[i] = roundBfloat16(float(1 + i % 4) / 32);
+    bits(affine)[biasOffset + i] = roundBfloat16(-float(i % 7) / 32);
+  }
+  auto *next = routes;
+  for (uint32_t i = 0; i < experts; ++i) next = std::fill_n(next, runs[i], i);
+  std::shuffle(routes, routes + count, rng);
+  for (uint32_t i = 0; i < (expand ? rows : count) * inner; ++i)
+    bits(x)[i] = roundBfloat16(float(int(rng() % 15) - 7) / 16);
+  std::fill_n(bits(out) + count * outer, 16, uint16_t{0xaaaa});
+  CommandGraph graph;
+  graph.add(expand ? "latent_expand_af2g64" : "latent_contract_af2g64", {x, codes, affine, ids, out},
+            {outer / 16, count, 1});
+  static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
+  for (uint32_t r = 0; r < count; ++r) {
+    const auto base = (expand ? r / LATENT_ROUTES : r) * inner;
+    for (uint32_t c : {0u, 1u, 15u, 16u, outer / 2, outer - 1}) {
+      float expected = 0;
+      for (uint32_t pos = 0; pos < inner; ++pos) {
+        const size_t i = routes[r] * perExpert + c * inner + pos;
+        const auto v = (packed[i / 4] >> (2 * (i % 4))) & 3;
+        const float w = v * widenBfloat16(bits(affine)[i / 64]) + widenBfloat16(bits(affine)[biasOffset + i / 64]);
+        expected += w * widenBfloat16(bits(x)[base + pos]);
+      }
+      if (expand) {
+        const auto h = 16.0F * std::tanh(std::max(0.0F, widenBfloat16(roundBfloat16(expected))) / 16.0F);
+        expected = h * h;
+      }
+      const auto actual = widenBfloat16(bits(out)[r * outer + c]);
+      require(std::abs(actual - widenBfloat16(roundBfloat16(expected))) <= (expand ? 0.001F : 0.0F),
+              "2-bit affine expert differs from scalar reference");
+    }
+  }
+  require(
+      std::all_of(bits(out) + count * outer, bits(out) + count * outer + 16, [](uint16_t n) { return n == 0xaaaa; }),
+      "affine projection overwrote output");
+  // The prefill variant reads rows in grouped order. Expansion writes in
+  // that order; contraction must restore the original route order.
+  constexpr uint32_t tileCount = count / 64 + LATENT_EXPERTS;
+  const auto grouped = sharedBuffer(backend, count * 4);
+  const auto desc = sharedBuffer(backend, (2 + tileCount) * 16);
+  const auto sortedInput = zeros(backend, (count + 64) * inner * 2);
+  const auto batch = sharedBuffer(backend, (count + 64) * outer * 2);
+  struct GroupParams {
+    uint32_t n, rows, x, y;
+  };
+  CommandGraph order;
+  order.add("latent_group", {ids, grouped, desc},
+            GroupParams{count, 64, LATENT_HIDDEN / LATENT_EXPAND_TILE, LATENT_WIDTH / LATENT_CONTRACT_TILE}, {1, 1, 1},
+            {LATENT_EXPERTS, 1, 1});
+  static_cast<void>(backend.submitCommandAsync(order.dispatches()).wait());
+  const auto *permutation = static_cast<const uint32_t *>(grouped.contents());
+  for (uint32_t i = 0; i < count; ++i) {
+    const auto slot = expand ? permutation[i] / LATENT_ROUTES : permutation[i];
+    std::copy_n(bits(x) + slot * inner, inner, bits(sortedInput) + i * inner);
+  }
+  constexpr uint32_t up = LATENT_EXPAND_TILE, down = LATENT_CONTRACT_TILE;
+  const uint32_t tile = expand ? up : down;
+  CommandGraph prefill;
+  prefill.add(expand ? "latent_expand_batch_af2g64" : "latent_contract_batch_af2g64",
+              {sortedInput, codes, affine, grouped, desc, batch}, {outer / tile, tileCount, 1},
+              IndirectGrid{desc, expand ? 0u : 16u}, {tile, 1, 1});
+  std::fill_n(bits(batch) + count * outer, 64 * outer, uint16_t{0xaaaa});
+  static_cast<void>(backend.submitCommandAsync(prefill.dispatches()).wait());
+  require(std::all_of(bits(batch) + count * outer, bits(batch) + (count + 64) * outer,
+                      [](uint16_t n) { return n == 0xaaaa; }),
+          "2-bit prefill wrote beyond the last route");
+  for (uint32_t i = 0; i < count; ++i) {
+    const auto *ref = bits(out) + (expand ? permutation[i] : i) * outer;
+    require(std::equal(ref, ref + outer, bits(batch) + i * outer), "2-bit prefill routed a row incorrectly");
+  }
+}
 
 // The last dense row and nine sparse rows span two pages. Only the newest
 // key and token zero carry nonzero values. A future key must never win.
@@ -1804,7 +1927,8 @@ void verifyMixedBatch(MetalBackend &backend, const std::filesystem::path &direct
 // Lane 0 needs a two-token close while lane 1 can still draft.
 void verifyThinkingBudget(MetalBackend &backend, const std::filesystem::path &directory) {
   using splash::model::ResidentDecoder;
-  const auto floor = ResidentDecoder::minimumExpertMemoryBytes();
+  const auto floor =
+      ResidentDecoder::packedExpertBytes(directory, false) ? 0 : ResidentDecoder::minimumExpertMemoryBytes();
   ResidentDecoder decoder(backend, directory, 256, 0, 2, true, {floor, floor});
   constexpr uint32_t think = 34, close = 35;
   const uint32_t prompt[] = {1, 3, 2048, 4, think};
@@ -1866,7 +1990,8 @@ void verifyExternalDFlash(MetalBackend &backend, const std::filesystem::path &na
                           const std::filesystem::path &draftDir) {
   using splash::model::NemoChonk;
   using splash::model::ResidentDecoder;
-  const auto floor = ResidentDecoder::minimumExpertMemoryBytes();
+  const auto floor =
+      ResidentDecoder::packedExpertBytes(nanoDir, true) ? 0 : ResidentDecoder::minimumExpertMemoryBytes();
   const std::vector<uint32_t> prompt = {1, 3, 2048, 2049, 2050, 2051, 2052, 2053, 2054, 2055, 2056, 2057, 2058, 2059,
                                         2060, 2061, 2062, 2063, 2064, 2065, 2066, 2067, 2068, 2069, 2070, 2071, 2072,
                                         2073, 2074, 2075, 2076, 2077, 2078, 2079, 4, 34, 35};
@@ -2047,6 +2172,9 @@ int main(int argc, char **argv) {
       require(used <= (1536ULL << 20), "wide Nano scratch no longer fits 1.5 GiB");
       std::cout << "wide workspace " << (used >> 20) << " MiB\n";
     }
+    nanoMlxDense();
+    affineExperts(backend, true);
+    affineExperts(backend, false);
     pagedAttention(backend);
     groupedExperts(backend);
     projectionsAndArgmax(backend);

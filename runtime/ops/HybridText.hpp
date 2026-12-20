@@ -42,8 +42,11 @@ struct WideWriter final {
   metal::MetalBuffer write, retention;
 };
 
+enum class ExpertEncoding { Mxfp4, Affine2G64 };
+
 struct ExpertMatrix final {
   metal::MetalBuffer codes, scales;
+  ExpertEncoding encoding = ExpertEncoding::Mxfp4;
 };
 
 // Streamed MXFP4 routed expert store interface (implemented by

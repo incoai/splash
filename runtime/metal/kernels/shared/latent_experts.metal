@@ -1776,6 +1776,54 @@ inline void latent_streamed_ptrs(device const uint *slot_table, constant ulong *
   scales = reinterpret_cast<device const uchar *>(base + (Up ? ulong(LATENT_W1_SCALES_OFF) : ulong(LATENT_W2_SCALES_OFF)));
 }
 
+// Two output rows share the same eight inputs in each lane. Accumulate
+// the 2-bit dot and the sum of inputs separately for each affine group.
+template<bool Expand>
+inline void latent_af2g64(device const bfloat *x, device const uint *weights, device const bfloat *params,
+                        device const uint *routes, device bfloat *out, uint2 g, uint lane, uint sg) {
+  constexpr uint K = Expand ? LATENT_WIDTH : LATENT_HIDDEN;
+  constexpr uint O = Expand ? LATENT_HIDDEN : LATENT_WIDTH;
+  constexpr uint groups = K / 64u;
+  constexpr uint groupCount = LATENT_EXPERTS * O * groups;
+  const uint column = g.x * 16u + 2u * sg;
+  const uint wi = routes[g.y] * O + column;
+  device const bfloat4 *xx = reinterpret_cast<device const bfloat4 *>(x + (Expand ? g.y / LATENT_ROUTES : g.y) * K);
+  device const ushort *p0 = reinterpret_cast<device const ushort *>(weights) + wi * (K / 8u);
+  device const ushort *p1 = p0 + K / 8u;
+  const ushort4 shift0(0, 2, 4, 6), shift1(8, 10, 12, 14);
+  float v0 = 0, v1 = 0;
+#pragma clang loop unroll_count(2)
+  for (uint k = lane; k < K / 8u; k += 32u) {
+    const uint j = wi * groups + k / 8u;
+    const float a0 = float(params[j]), b0 = float(params[groupCount + j]);
+    const float a1 = float(params[j + groups]), b1 = float(params[groupCount + j + groups]);
+    const float4 xa = float4(xx[k * 2u]), xb = float4(xx[k * 2u + 1u]);
+    const ushort4 u(p0[k]), v(p1[k]);
+    const float sx = dot(xa + xb, float4(1.0f));
+    float d0 = dot(xa, float4((u >> shift0) & 3u)) + dot(xb, float4((u >> shift1) & 3u));
+    float d1 = dot(xa, float4((v >> shift0) & 3u)) + dot(xb, float4((v >> shift1) & 3u));
+    v0 += d0 * a0 + sx * b0;
+    v1 += d1 * a1 + sx * b1;
+  }
+  const float a = simd_sum(v0), b = simd_sum(v1);
+  if (lane == 0u) {
+    const uint offset = g.y * O + column;
+    out[offset] = Expand ? bfloat(clamped_square(float(bfloat(a)))) : bfloat(a);
+    out[offset + 1] = Expand ? bfloat(clamped_square(float(bfloat(b)))) : bfloat(b);
+  }
+}
+
+#define LATENT_AF2G64(name, expand) \
+kernel void name(device const bfloat *x [[buffer(0)]], device const uint *w [[buffer(1)]], \
+                 device const bfloat *params [[buffer(2)]], device const uint *routes [[buffer(3)]], \
+                 device bfloat *out [[buffer(4)]], uint2 g [[threadgroup_position_in_grid]], \
+                 uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) { \
+  latent_af2g64<expand>(x, w, params, routes, out, g, lane, sg); \
+}
+LATENT_AF2G64(latent_expand_af2g64, true)
+LATENT_AF2G64(latent_contract_af2g64, false)
+#undef LATENT_AF2G64
+
 // Dual-column MXFP4 GEMV for single-row decode: uses 32-bit chunks for Up
 // (inputs=768 -> 96 chunks, 100% 32-lane SIMD utilization) and 128-bit uint4
 // full-block loads for Down (inputs=4096 -> 128 blocks, 4x fewer loads/scales).
@@ -2159,7 +2207,52 @@ union LatentBatchStage {
   uint tile_routes[64];
 };
 
-template<bool Up, ushort M>
+// The same 32-column staging tile serves two formats. An affine group
+// spans two consecutive tiles, with its bias in the bank's second plane.
+template<bool Affine> struct LatentTile;
+
+template<> struct LatentTile<false> {
+  uint4 words;
+  uchar exponent;
+
+  void load(device const uchar *codes, device const uchar *scales, ulong start) {
+    words = *reinterpret_cast<device const uint4 *>(codes + start / 2);
+    exponent = scales[start / 32];
+  }
+
+  void store(threadgroup bfloat4 *dst) const {
+    const float scale = as_type<float>(uint(exponent) << 23);
+#pragma unroll
+    for (uint q = 0; q < 4u; ++q) {
+      dst[q * 2 + 0] = decode_mxfp4_4(words[q], scale);
+      dst[q * 2 + 1] = decode_mxfp4_4(words[q] >> 16, scale);
+    }
+  }
+};
+
+template<> struct LatentTile<true> {
+  uint2 words;
+  float scale, bias;
+
+  void load(device const uchar *codes, device const uchar *scales, ulong start) {
+    constexpr uint groups = LATENT_EXPERTS * LATENT_WIDTH * LATENT_HIDDEN / 64u;
+    words = *reinterpret_cast<device const uint2 *>(codes + start / 4);
+    device const bfloat *params = reinterpret_cast<device const bfloat *>(scales);
+    scale = float(params[start / 64]);
+    bias = float(params[start / 64 + groups]);
+  }
+
+  void store(threadgroup bfloat4 *dst) const {
+#pragma unroll
+    for (uint q = 0; q < 8u; ++q) {
+      const uint bits = words[q / 4] >> ((q % 4) * 8);
+      const uint4 digits = (uint4(bits) >> uint4(0, 2, 4, 6)) & 3u;
+      dst[q] = bfloat4(float4(digits) * scale + bias);
+    }
+  }
+};
+
+template<bool Up, ushort M, bool Affine = false>
 __attribute__((noinline)) void latent_batch_m(device bfloat *rows_x, device const uchar *expert_packed,
                                               device const uchar *expert_scales, device const uint *grouped_routes,
                                               uint col0, uint start, uint row_count,
@@ -2182,22 +2275,12 @@ __attribute__((noinline)) void latent_batch_m(device bfloat *rows_x, device cons
   const ulong base = ulong(col0 + tid) * inputs;
   threadgroup bfloat4 *dst = reinterpret_cast<threadgroup bfloat4 *>(stage.w + tid * K);
   constexpr uint steps = inputs / K;
-  uint4 words = *reinterpret_cast<device const uint4 *>(expert_packed + base / 2);
-  uchar sc_byte = expert_scales[base / 32];
-
+  LatentTile<Affine> tile;
+  tile.load(expert_packed, expert_scales, base);
   for (uint s = 0; s < steps; ++s) {
-    const float scale = as_type<float>(uint(sc_byte) << 23);
-#pragma unroll
-    for (uint q = 0; q < 4u; ++q) {
-      dst[q * 2 + 0] = decode_mxfp4_4(words[q], scale);
-      dst[q * 2 + 1] = decode_mxfp4_4(words[q] >> 16, scale);
-    }
+    tile.store(dst);
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (s + 1u < steps) {
-      const ulong nbase = base + (s + 1u) * K;
-      words = *reinterpret_cast<device const uint4 *>(expert_packed + nbase / 2);
-      sc_byte = expert_scales[nbase / 32];
-    }
+    if (s + 1u < steps) tile.load(expert_packed, expert_scales, base + (s + 1u) * K);
     auto as = a.template slice<K, M>(int(s * K), 0);
     operation.run(as, b, accum);
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -2222,7 +2305,7 @@ __attribute__((noinline)) void latent_batch_m(device bfloat *rows_x, device cons
   }
 }
 
-#define LATENT_BATCH(name, up) \
+#define LATENT_BATCH(name, up, affine) \
 kernel void name(device bfloat *x [[buffer(0)]], device const uchar *weight [[buffer(1)]], \
                  device const uchar *scale [[buffer(2)]], device const uint *grouped_routes [[buffer(3)]], \
                  device const uint4 *tile_descs [[buffer(4)]], device bfloat *y [[buffer(5)]], \
@@ -2233,18 +2316,20 @@ kernel void name(device bfloat *x [[buffer(0)]], device const uchar *weight [[bu
   constexpr uint inputs = up ? LATENT_WIDTH : LATENT_HIDDEN; \
   constexpr ulong kCodes = up ? ulong(LATENT_W1_CODES_BYTES) : ulong(LATENT_W2_CODES_BYTES); \
   constexpr ulong kScales = up ? ulong(LATENT_W1_SCALES_BYTES) : ulong(LATENT_W2_SCALES_BYTES); \
-  device const uchar *ep = weight + ulong(desc.x) * kCodes; \
+  device const uchar *ep = weight + ulong(desc.x) * (affine ? kCodes / 2 : kCodes); \
   device const uchar *es = scale + ulong(desc.x) * kScales; \
   device bfloat *rx = x + ulong(desc.y) * inputs; \
   const uint col0 = g.x * LatentBatchStage<up>::columns(); \
-  if (desc.z <= 8u)       latent_batch_m<up, 8>(rx, ep, es, grouped_routes, col0, desc.y, desc.z, stage, tid, y); \
-  else if (desc.z <= 16u) latent_batch_m<up, 16>(rx, ep, es, grouped_routes, col0, desc.y, desc.z, stage, tid, y); \
-  else if (desc.z <= 32u) latent_batch_m<up, 32>(rx, ep, es, grouped_routes, col0, desc.y, desc.z, stage, tid, y); \
-  else if (desc.z <= 48u) latent_batch_m<up, 48>(rx, ep, es, grouped_routes, col0, desc.y, desc.z, stage, tid, y); \
-  else                    latent_batch_m<up, 64>(rx, ep, es, grouped_routes, col0, desc.y, desc.z, stage, tid, y); \
+  if (desc.z <= 8u)       latent_batch_m<up, 8, affine>(rx, ep, es, grouped_routes, col0, desc.y, desc.z, stage, tid, y); \
+  else if (desc.z <= 16u) latent_batch_m<up, 16, affine>(rx, ep, es, grouped_routes, col0, desc.y, desc.z, stage, tid, y); \
+  else if (desc.z <= 32u) latent_batch_m<up, 32, affine>(rx, ep, es, grouped_routes, col0, desc.y, desc.z, stage, tid, y); \
+  else if (desc.z <= 48u) latent_batch_m<up, 48, affine>(rx, ep, es, grouped_routes, col0, desc.y, desc.z, stage, tid, y); \
+  else                    latent_batch_m<up, 64, affine>(rx, ep, es, grouped_routes, col0, desc.y, desc.z, stage, tid, y); \
 }
-LATENT_BATCH(latent_expand_batch, true)
-LATENT_BATCH(latent_contract_batch, false)
+LATENT_BATCH(latent_expand_batch, true, false)
+LATENT_BATCH(latent_contract_batch, false, false)
+LATENT_BATCH(latent_expand_batch_af2g64, true, true)
+LATENT_BATCH(latent_contract_batch_af2g64, false, true)
 
 #define LATENT_BATCH_STREAMED(name, up) \
 kernel void name(device bfloat *x [[buffer(0)]], device const uint *slot_table [[buffer(1)]], \

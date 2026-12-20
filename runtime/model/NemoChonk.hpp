@@ -82,6 +82,8 @@ public:
   static constexpr uint32_t imagePatchPixels = 14;
   static constexpr uint32_t expertLayers = 29;
   static bool isResidentRoot(const std::filesystem::path &root);
+  // Resident MLX banks, including the embedded predictor only when loaded.
+  static uint64_t packedExpertBytes(const std::filesystem::path &directory, bool externalDraft);
   static bool trunkIsQ8(const std::filesystem::path &directory);
   static void inspect(const std::filesystem::path &directory, bool vision);
   static void inspectGguf(const std::filesystem::path &targetHeaders, bool vision,

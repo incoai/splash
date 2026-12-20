@@ -963,6 +963,20 @@ def mlx_target(repo, language_only, scratch):
             missing.append(" or ".join(PROCESSOR_FILES))
         refuse(models.ModelError, missing)
     config = repo.file("config.json")
+    if models.read_json(config).get("model_type") == "mistral_large5":
+        if tiktoken:
+            raise models.ModelError("Nano MLX requires its byte-level tokenizer.json")
+        shards = _weight_files(repo)
+        headers = safetensors_headers(repo, shards, scratch)
+        params = headers / "params.json"
+        params.write_bytes(config.read_bytes())
+        family = check_model("mistral", "none", params, headers=headers)
+        files = {
+            "target/params.json": "config.json",
+            "tokenizer/tokenizer.json": tokenizer + "tokenizer.json",
+        }
+        files.update({f"target/{name}": name for name in shards})
+        return Target("mistral", "none", params, headers, family, files)
     checked = _model_check("mlx-affine", "none", config, None, None)
     family = families.named(checked["family"])
     if tiktoken and family.tokenizer_release is None:
@@ -1843,7 +1857,7 @@ def _reasoning(family, files):
     os.environ.setdefault("TRANSFORMERS_VERBOSITY", "error")
     from server import chat_templates
 
-    if "tokenizer/tekken.json" in files:
+    if "tokenizer/tekken.json" in files or "target/params.json" in files:
         from server.tekken import Tekken
 
         return Tekken.reasoning

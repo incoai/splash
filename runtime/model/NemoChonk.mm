@@ -10,6 +10,7 @@
 #include "model/GgufTarget.hpp"
 #include "model/LatentExpertStore.hpp"
 #include "model/Model.hpp"
+#include "model/NemoMlx.hpp"
 #include "model/SafetensorsCheckpoint.hpp"
 #include "model/WeightImages.hpp"
 #include "ops/DraftAttention.hpp"
@@ -81,7 +82,49 @@ struct Weights final {
   ops::PredictionWeights predictor;
 };
 
-void checkParameters(const std::filesystem::path &directory, bool vision) {
+bool mlxParameters(NSDictionary *root) {
+  return [root[@"model_type"] isEqual:@"mistral_large5"];
+}
+
+void validateMlx(NSDictionary *root, bool vision) {
+  if (vision) throw WeightStoreError("Nano MLX is text only");
+  NSDictionary *t = root[@"text_config"], *q = root[@"quantization"];
+  if (![t isKindOfClass:NSDictionary.class] || ![q isKindOfClass:NSDictionary.class] ||
+      ![t[@"model_type"] isEqual:@"mistral_large5"] ||
+      ![t[@"hidden_size"] isEqual:@(WIDE_WIDTH)] || ![t[@"vocab_size"] isEqual:@(NemoChonk::vocabulary)] ||
+      ![t[@"num_hidden_layers"] isEqual:@(40)] || ![t[@"hybrid_layer_pattern"] isEqual:@(kLayers.data())] ||
+      ![t[@"max_position_embeddings"] isEqual:@(NemoChonk::maximumContext)] ||
+      ![t[@"num_attention_heads"] isEqual:@(SPARSE_QUERY_HEADS)] || ![t[@"num_key_value_heads"] isEqual:@1] ||
+      ![t[@"head_dim"] isEqual:@(SPARSE_MQA_WIDTH)] || ![t[@"v_head_dim"] isEqual:@(SPARSE_MQA_WIDTH)] ||
+      ![t[@"rms_norm_eps"] isEqual:@1e-5] || ![t[@"wide_residual_max_forget"] isEqual:@0.1] ||
+      ![t[@"bos_token_id"] isEqual:@1] || ![t[@"eos_token_id"] isEqual:@2] ||
+      ![t[@"num_residual_streams"] isEqual:@3] || ![t[@"activation_tanh_clamp_scale"] isEqual:@16] ||
+      ![t[@"linear_num_householder"] isEqual:@(GDP_STEPS)] || ![t[@"linear_conv_kernel_dim"] isEqual:@(GDP_TAPS)] ||
+      ![t[@"linear_num_key_heads"] isEqual:@(GDP_HEADS)] || ![t[@"linear_num_value_heads"] isEqual:@(GDP_HEADS)] ||
+      ![t[@"linear_key_head_dim"] isEqual:@(GDP_KEY)] || ![t[@"linear_value_head_dim"] isEqual:@(GDP_VALUE)] ||
+      ![t[@"index_topk"] isEqual:@(SPARSE_KEYS)] || ![t[@"index_n_heads"] isEqual:@(SPARSE_INDEX_HEADS)] ||
+      ![t[@"index_head_dim"] isEqual:@(SPARSE_INDEX_WIDTH)] || ![t[@"indexer_norm_eps"] isEqual:@1e-6] ||
+      ![t[@"n_routed_experts"] isEqual:@(LATENT_EXPERTS)] || ![t[@"num_experts_per_tok"] isEqual:@(LATENT_ROUTES)] ||
+      ![t[@"moe_latent_size"] isEqual:@(LATENT_WIDTH)] || ![t[@"moe_intermediate_size"] isEqual:@(LATENT_HIDDEN)] ||
+      ![t[@"routed_scaling_factor"] isEqual:@3.16] || ![t[@"scoring_func"] isEqual:@"sigmoid"] ||
+      ![t[@"router_bias_space"] isEqual:@"score"] || ![t[@"norm_topk_prob"] isEqual:@YES] ||
+      ![t[@"use_load_balancing_bias"] isEqual:@YES] || ![t[@"n_shared_experts"] isEqual:@1])
+    throw WeightStoreError("unsupported Nano MLX geometry");
+  if (![q[@"bits"] isEqual:@2] || ![q[@"group_size"] isEqual:@64] || ![q[@"mode"] isEqual:@"affine"])
+    throw WeightStoreError("Nano MLX experts require affine 2-bit groups of 64");
+  for (NSString *key in q) {
+    if (![key hasPrefix:@"language_model."]) continue;
+    NSDictionary *spec = q[key];
+    const bool bank = [key containsString:@".switch_mlp."];
+    const bool predictor = bank && [key hasPrefix:@"language_model.mtp."];
+    if (![spec isKindOfClass:NSDictionary.class] || ![spec[@"bits"] isEqual:@(predictor ? 4 : bank ? 2 : 8)] ||
+        ![spec[@"group_size"] isEqual:@(predictor ? 32 : 64)] ||
+        ![spec[@"mode"] isEqual:(predictor ? @"mxfp4" : @"affine")])
+      throw WeightStoreError("unsupported MLX quantization for " + std::string([key UTF8String]));
+  }
+}
+
+bool checkParameters(const std::filesystem::path &directory, bool vision) {
   @autoreleasepool {
     NSData *data = [NSData dataWithContentsOfFile:@((directory / "params.json").c_str())];
     id root = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
@@ -102,8 +145,10 @@ void checkParameters(const std::filesystem::path &directory, bool vision) {
           ![v[@"projector_gelu_tanh_approximate"] isEqual:@YES])
         throw WeightStoreError("unsupported Pixtral configuration");
     }
-    NSDictionary *index = section(@"dsa"), *delta = section(@"gdp"), *moe = section(@"moe");
-    NSDictionary *mtp = section(@"mtp");
+    const bool mlx = mlxParameters(root);
+    if (mlx) validateMlx(root, vision);
+    NSDictionary *mtp = mlx ? section(@"text_config")[@"mtp_config"] : section(@"mtp");
+    if (![mtp isKindOfClass:NSDictionary.class]) throw WeightStoreError("missing Nano MTP configuration");
     id mtpIndex = mtp[@"dsa"];
     if (![mtpIndex isKindOfClass:NSDictionary.class] || ![mtp[@"n_layers"] isEqual:@1] ||
         ![mtp[@"depth"] isEqual:@(NemoChonk::predictionDepth)] || ![mtp[@"is_moe"] isEqual:@YES] ||
@@ -113,6 +158,8 @@ void checkParameters(const std::filesystem::path &directory, bool vision) {
         ![mtpIndex[@"topk"] isEqual:@(SPARSE_KEYS)] || ![mtpIndex[@"head_dim"] isEqual:@(SPARSE_INDEX_WIDTH)] ||
         ![mtpIndex[@"n_heads"] isEqual:@(SPARSE_INDEX_HEADS)] || ![mtpIndex[@"norm_eps"] isEqual:@1e-6])
       throw WeightStoreError("unsupported Nano predictor configuration");
+    if (mlx) return true;
+    NSDictionary *index = section(@"dsa"), *delta = section(@"gdp"), *moe = section(@"moe");
     if (![root[@"dim"] isEqual:@(WIDE_WIDTH)] || ![root[@"vocab_size"] isEqual:@(NemoChonk::vocabulary)] ||
         ![root[@"n_layers"] isEqual:@(kLayers.size())] || ![root[@"hybrid_layer_pattern"] isEqual:@(kLayers.data())] ||
         ![root[@"max_position_embeddings"] isEqual:@(NemoChonk::maximumContext)] ||
@@ -129,6 +176,7 @@ void checkParameters(const std::filesystem::path &directory, bool vision) {
         ![moe[@"expert_latent_dim"] isEqual:@(LATENT_WIDTH)] || ![moe[@"expert_hidden_dim"] isEqual:@(LATENT_HIDDEN)] ||
         ![moe[@"routed_scale"] isEqual:@3.16] || ![moe[@"shortcut_moe_pos1"] isEqual:@YES])
       throw WeightStoreError("unsupported Nano checkpoint geometry");
+    return false;
   }
 }
 
@@ -496,6 +544,26 @@ private:
   }
 
   ops::ExpertMatrix experts(const std::string &p, const std::string &name, uint32_t out, uint32_t in) const {
+    const auto stem = p + "experts." + name;
+    if (source_.find(stem + ".weight")) {
+      if (!source_.find(stem + ".biases"))
+        return {tensor(stem + ".weight", {LATENT_EXPERTS, out, in / 8u}, "U32"),
+                tensor(stem + ".scales", {LATENT_EXPERTS, out, in / 32u}, "U8")};
+      auto codes = tensor(stem + ".weight", {LATENT_EXPERTS, out, in / 16u}, "U32");
+      const auto &sc = require(stem + ".scales", {LATENT_EXPERTS, out, in / 64u}, "BF16");
+      const auto &bs = require(stem + ".biases", {LATENT_EXPERTS, out, in / 64u}, "BF16");
+      MetalBuffer affine;
+      if (storage_) {
+        affine = storage_->loadBuffer(stem + ".affine", sc.bytes + bs.bytes,
+            [&sc, &bs](std::span<uint8_t> bytes, const MetalBuffer &) {
+              sc.read(0, bytes.first(sc.bytes));
+              bs.read(0, bytes.subspan(sc.bytes));
+              sc.file->checkUnchanged();
+              bs.file->checkUnchanged();
+            });
+      }
+      return {std::move(codes), std::move(affine), ops::ExpertEncoding::Affine2G64};
+    }
     auto bank = [&](const char *suffix, uint32_t columns) {
       std::vector<const SourceTensor *> tensors;
       for (uint32_t i = 0; i < LATENT_EXPERTS; ++i) {
@@ -1687,6 +1755,22 @@ bool NemoChonk::isResidentRoot(const std::filesystem::path &root) {
   }
 }
 
+uint64_t NemoChonk::packedExpertBytes(const std::filesystem::path &directory, bool externalDraft) {
+  std::error_code error;
+  if (!std::filesystem::is_regular_file(directory / "params.json", error)) return 0;
+  @autoreleasepool {
+    NSData *data = [NSData dataWithContentsOfFile:@((directory / "params.json").c_str())];
+    id root = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
+    if (![root isKindOfClass:NSDictionary.class] || !mlxParameters(root)) return 0;
+  }
+  // A pair is the two expert projections in one layer. Each 64 main
+  // weights share two BF16 values. The predictor has one byte per 32.
+  constexpr uint64_t pair = uint64_t{LATENT_EXPERTS} * LATENT_WIDTH * LATENT_HIDDEN * 2;
+  constexpr uint64_t body = (expertLayers - 1) * (pair / 4 + pair / 64 * 4);
+  constexpr uint64_t head = pair / 2 + pair / 32;
+  return body + (externalDraft ? 0 : head);
+}
+
 bool NemoChonk::trunkIsQ8(const std::filesystem::path &directory) {
   std::error_code error;
   if (std::filesystem::is_regular_file(directory / "params.json", error)) return false;
@@ -1700,8 +1784,9 @@ bool NemoChonk::trunkIsQ8(const std::filesystem::path &directory) {
 }
 
 void NemoChonk::inspect(const std::filesystem::path &directory, bool vision) {
-  checkParameters(directory, vision);
-  const SafetensorsCheckpoint source(directory, SourceContents::Headers);
+  const bool mlx = checkParameters(directory, vision);
+  SafetensorsCheckpoint source(directory, SourceContents::Headers);
+  if (mlx) NemoMlx(source).map(kLayers);
   Loader(source, nullptr).load();
   if (vision) Loader(source, nullptr).vision();
 }
@@ -1850,8 +1935,12 @@ struct NemoChonk::Impl final {
     std::error_code fsErr;
     const bool isSafetensors = std::filesystem::is_regular_file(directory / "params.json", fsErr);
     if (isSafetensors) {
+      const bool mlx = checkParameters(directory, imagePatches != 0);
       source = std::make_shared<SafetensorsCheckpoint>(directory);
-      checkParameters(directory, imagePatches != 0);
+      if (mlx) {
+        if (expertStreaming.memoryBytes) throw WeightStoreError("Nano MLX requires resident experts");
+        NemoMlx(*source).map(kLayers);
+      }
       Loader(*source, nullptr).load(hasExternalDraft);
       if (imagePatches) {
         Loader(*source, nullptr).vision();

@@ -245,6 +245,11 @@ SafetensorsCheckpoint::~SafetensorsCheckpoint() = default;
 
 bool SafetensorsCheckpoint::holdsValues() const noexcept { return impl_->contents == SourceContents::Files; }
 
+void SafetensorsCheckpoint::addView(std::string name, SourceTensor view) {
+  if (!impl_->tensors.emplace(name, std::move(view)).second)
+    throw WeightStoreError("duplicate tensor view: " + name);
+}
+
 const SourceTensor *SafetensorsCheckpoint::find(std::string_view name) const noexcept {
   const auto found = impl_->tensors.find(name);
   return found == impl_->tensors.end() ? nullptr : &found->second;

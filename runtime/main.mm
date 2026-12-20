@@ -346,7 +346,9 @@ int serveResident(engine::RuntimeBootstrapConfig config, engine::FdTransport &tr
   const bool externalDraft = draftDir.has_value();
   const bool hasVision = core.maxImagePatches != 0;
   ResidentModel::ExpertStreaming expertStreaming{};
-  const uint64_t residentBytes = ResidentModel::requiredBytes(context, lanes, q8Trunk, 0, externalDraft, hasVision);
+  const auto packedBytes = ResidentModel::packedExpertBytes(resources.modelRoot / "target", externalDraft);
+  const uint64_t residentBytes =
+      ResidentModel::requiredBytes(context, lanes, q8Trunk, packedBytes, externalDraft, hasVision);
   const uint64_t minExperts = ResidentModel::minimumExpertMemoryBytes();
   const uint64_t allExperts = ResidentModel::totalExpertMemoryBytes();
   const uint64_t charged = governor.snapshot().chargedBytes;
@@ -356,6 +358,7 @@ int serveResident(engine::RuntimeBootstrapConfig config, engine::FdTransport &tr
       break;
     case StreamedSetting::Mode::Size:
     case StreamedSetting::Mode::Loaded:
+      if (packedBytes) throw UsageError("Nano MLX experts are resident; use --expert-memory off");
       if (resources.expertMemory.bytes < minExperts)
         throw UsageError("--expert-memory needs at least " + std::to_string((minExperts + (1ULL << 20) - 1) >> 20) +
                          " MiB for " + std::string(ResidentModel::family));
@@ -363,7 +366,7 @@ int serveResident(engine::RuntimeBootstrapConfig config, engine::FdTransport &tr
         expertStreaming = {.memoryBytes = resources.expertMemory.bytes, .floorBytes = resources.expertMemory.bytes};
       break;
     case StreamedSetting::Mode::Auto:
-      if (residentBytes > budget) {
+      if (!packedBytes && residentBytes > budget) {
         const uint64_t nonExpert = ResidentModel::nonExpertBytes(context, lanes, q8Trunk, externalDraft, hasVision);
         if (budget < nonExpert + minExperts)
           throw UsageError("resident target needs at least " + std::to_string((nonExpert + minExperts) >> 20) +
@@ -382,8 +385,9 @@ int serveResident(engine::RuntimeBootstrapConfig config, engine::FdTransport &tr
                    : std::clamp(static_cast<uint64_t>(double(expertStreaming.memoryBytes) * model::kExpertFloorShare),
                                 minExperts, expertStreaming.memoryBytes))
             : 0;
-    const auto bytes =
-        ResidentModel::requiredBytes(context, lanes, q8Trunk, startupExpertBytes, externalDraft, hasVision);
+    const auto bytes = startupExpertBytes
+                           ? ResidentModel::requiredBytes(context, lanes, q8Trunk, startupExpertBytes, externalDraft, hasVision)
+                           : residentBytes;
     const auto result = admit(bytes, [&] {
       target = std::make_unique<ResidentModel>(backend, resources.modelRoot / "target", context, core.maxImagePatches,
                                                lanes, quantizeTrunk, expertStreaming, draftDir);

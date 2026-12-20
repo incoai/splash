@@ -1,6 +1,7 @@
 """Mistral's v15 conversation encoding and byte-level streaming decoder."""
 
 import json
+import tempfile
 from array import array
 from pathlib import Path
 
@@ -68,6 +69,51 @@ class _TekkenValidator(MistralRequestValidatorV15):
             previous = message
 
 
+def _from_mlx(path):
+    """Recover the Tekken ranks from a converted byte-level BPE vocabulary."""
+    from install import gguf, models
+
+    data = models.read_json(path)
+    model = data.get("model")
+    if not isinstance(model, dict) or model.get("type") != "BPE":
+        raise ValueError("expected a byte-level BPE tokenizer")
+    # Conversion preserves the byte table. A different split rule would
+    # silently change the tokens of prompts containing long numbers.
+    match data.get("pre_tokenizer"):
+        case {
+            "type": "Sequence",
+            "pretokenizers": [
+                {
+                    "type": "Split",
+                    "pattern": {"Regex": gguf.TEKKEN_NUM3_PATTERN},
+                    "behavior": "Isolated",
+                    "invert": False,
+                },
+                {"type": "ByteLevel", "add_prefix_space": False, "use_regex": False},
+            ],
+        } if data.get("normalizer") is None:
+            pass
+        case _:
+            raise ValueError("expected the Tekken v15 pre-tokenizer")
+    vocab = model.get("vocab")
+    if not isinstance(vocab, dict) or len(vocab) != 262144:
+        raise ValueError("expected the Nano vocabulary")
+    tokens = [None] * len(vocab)
+    for piece, index in vocab.items():
+        if (
+            not piece
+            or type(index) is not int
+            or not 0 <= index < len(tokens)
+            or tokens[index] is not None
+        ):
+            raise ValueError("invalid Nano vocabulary index")
+        tokens[index] = piece
+    with tempfile.TemporaryDirectory(prefix="splash-tekken-") as folder:
+        tekken = Path(folder) / "tekken.json"
+        tekken.write_bytes(gguf.tekken_bytes(tokens))
+        return MistralTokenizer.from_file(tekken)
+
+
 class Tekken:
     frames_text_parts = False
     reads_effort = True
@@ -85,7 +131,11 @@ class Tekken:
     reasoning = {"thinks": False, "default": None, "efforts": ["low", "high", "max"]}
 
     def __init__(self, path: Path):
-        mistral = MistralTokenizer.from_file(path)
+        mistral = (
+            _from_mlx(path.with_name("tokenizer.json"))
+            if not path.exists() and path.with_name("tokenizer.json").is_file()
+            else MistralTokenizer.from_file(path)
+        )
         tok = mistral.instruct_tokenizer.tokenizer
         if (
             not isinstance(tok, Tekkenizer)
