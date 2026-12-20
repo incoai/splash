@@ -1,0 +1,17 @@
+17:55:29 Loading · MiniMaxAI/MiniMax-H3:pika-6
+17:55:31 H3 video profile m4 device Apple M4 family 9 cores 8
+17:55:31 Ready · MiniMaxAI/MiniMax-H3:pika-6 · video · http://127.0.0.1:62626
+17:55:32 H3 video profile m4 device Apple M4 family 9 cores 8
+17:55:44 H3 prep M=12867 L=31 C=0 steps=6 distinct_t=11 total 1.4s (layout 0.00s, keyframe encode 0.00s, text+noise 1.26s, adaLN tables 0.1s reading 0.1 GB) device_MB=1
+17:55:46 H3 DiT adapter pika-6 rank 128 scale 1 resident_MB=1281
+17:55:46 H3 DiT M=12867 L=31 C=0 Na=356 F=32 Spad=13056 Pika-Sparse tiles=231 video_tiles=224 (8x4x7) topk=112[min=27] (tf_sparsity 0.50, topk_est_density=0.5296, dense_steps=2, dense_head=2, dense_tail=0, dense_qkfix=1, local=1x1, residual=1, tau=0.70) qkfix=3 stream_slots=8 weights_MB=3694 activations_MB=1141 device_MB=6128
+18:01:01 H3 step 1/6 wall 315.0s blocks 312.9s (GPU 312.2s) stream wait 0.01s (1 waits) read 21.9 GB device_MB=6129
+18:06:23 H3 step 2/6 wall 322.6s blocks 322.2s (GPU 321.9s) stream wait 0.01s (0 waits) read 21.9 GB device_MB=6129
+18:10:53 H3 step 3/6 wall 269.1s blocks 268.8s (GPU 268.5s) stream wait 0.01s (0 waits) read 21.9 GB device_MB=6129
+18:15:40 H3 step 4/6 wall 287.8s blocks 287.4s (GPU 287.2s) stream wait 0.01s (0 waits) read 21.9 GB device_MB=6129
+18:20:17 H3 step 5/6 wall 276.8s blocks 276.4s (GPU 276.2s) stream wait 0.01s (0 waits) read 21.9 GB device_MB=6129
+18:25:02 H3 step 6/6 wall 284.6s blocks 284.3s (GPU 284.1s) stream wait 0.00s (0 waits) read 21.9 GB device_MB=6129
+18:30:11 H3 decode 107 frames wall 308.1s gpu 308.1s nonfinite 0 device_MB 3219
+18:30:12 H3 audio 142400 samples x 2 wall 0.69s gpu 0.69s nonfinite 0 device_MB 308
+18:30:15 Video · video_0f4660fc0e8ad40a4233eb6f975152c1 · completed · 2082.642 s
+18:30:16 Stopping · releasing engine resources

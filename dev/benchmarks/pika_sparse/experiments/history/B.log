@@ -1,0 +1,10 @@
+09:45:58 H3 DiT M=12867 L=31 C=0 Na=356 F=32 Spad=13056 Pika-Sparse tiles=231 video_tiles=224 (8x4x7) topk=112[min=27] (tf_sparsity 0.50, sparse_density=0.5296, dense_steps=2, dense_head=2, dense_tail=0, dense_qkfix=1, local=1x1, residual=1, tau=0.70) qkfix=3 stream_slots=8 weights_MB=3694 activations_MB=1141 device_MB=6128
+09:51:24 H3 step 1/6 wall 326.6s blocks 323.5s (GPU 321.5s) stream wait 0.00s (0 waits) read 21.9 GB device_MB=6129
+09:57:20 H3 step 2/6 wall 356.0s blocks 355.7s (GPU 355.1s) stream wait 0.00s (0 waits) read 21.9 GB device_MB=6129
+10:02:34 H3 step 3/6 wall 313.7s blocks 313.4s (GPU 312.3s) stream wait 0.00s (0 waits) read 21.9 GB device_MB=6129
+10:07:54 H3 step 4/6 wall 320.3s blocks 319.9s (GPU 319.1s) stream wait 0.00s (1 waits) read 21.9 GB device_MB=6129
+10:13:15 H3 step 5/6 wall 320.8s blocks 320.5s (GPU 319.9s) stream wait 0.00s (0 waits) read 21.9 GB device_MB=6129
+10:18:26 H3 step 6/6 wall 310.5s blocks 310.2s (GPU 309.5s) stream wait 0.00s (0 waits) read 21.9 GB device_MB=6129
+10:58:59 H3 decode 107 frames wall 635.7s gpu 635.7s nonfinite 0 device_MB 3219
+10:59:00 H3 audio 142400 samples x 2 wall 1.52s gpu 1.51s nonfinite 0 device_MB 308
+10:59:01 Video · video_4c2f5b90c7cd0826545ea8972fe9695d · completed · 2600.848 s

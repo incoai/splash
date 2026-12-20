@@ -1,0 +1,10 @@
+11:32:27 H3 DiT M=12867 L=31 C=0 Na=356 F=32 Spad=13056 VSA tiles=231 video_tiles=224 topk=224 (sparsity 0.00) density=1.0000 qkfix=3 stream_slots=8 weights_MB=3694 activations_MB=1102 device_MB=6089
+11:38:06 H3 step 1/6 wall 339.1s blocks 338.3s (GPU 333.5s) stream wait 0.00s (0 waits) read 21.9 GB device_MB=6090
+11:44:06 H3 step 2/6 wall 360.7s blocks 360.4s (GPU 359.8s) stream wait 0.00s (0 waits) read 21.9 GB device_MB=6090
+11:50:13 H3 step 3/6 wall 367.0s blocks 366.7s (GPU 366.1s) stream wait 0.00s (1 waits) read 21.9 GB device_MB=6090
+11:56:22 H3 step 4/6 wall 369.0s blocks 368.6s (GPU 368.1s) stream wait 0.00s (0 waits) read 21.9 GB device_MB=6090
+12:02:42 H3 step 5/6 wall 379.6s blocks 379.1s (GPU 378.6s) stream wait 0.00s (0 waits) read 21.9 GB device_MB=6090
+12:09:00 H3 step 6/6 wall 377.8s blocks 377.4s (GPU 376.9s) stream wait 0.00s (0 waits) read 21.9 GB device_MB=6090
+12:14:33 H3 decode 107 frames wall 332.1s gpu 331.4s nonfinite 0 device_MB 3219
+12:14:36 H3 audio 142400 samples x 2 wall 2.18s gpu 0.73s nonfinite 0 device_MB 308
+12:14:36 Video · video_7a5888fffd574beb7f1c02239e66c0d7 · completed · 2543.944 s

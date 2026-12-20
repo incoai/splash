@@ -1,0 +1,33 @@
+diff --git a/install/families.py b/install/families.py
+index 7a84cee44dcd70e2b0d4170e8f3e5c8e22426fad..a85ea0ec8c30118a9c8d5467ac3bacebfebaeb64 100644
+--- a/install/families.py
++++ b/install/families.py
+@@ -16,6 +16,7 @@ models of these families, each only the options it can use (option_report):
+ from __future__ import annotations
+ 
+ import json
++import os
+ import sys
+ from dataclasses import dataclass
+ from pathlib import Path
+@@ -309,7 +310,11 @@ H3 = VideoFamily(
+     default_variant="pika-6",
+     # Qwen3-VL-32B's MLX checkpoint: decoder layers 0 to 49
+     # (TextEncoder::kLayers: MiniMax-H3 conditions on hidden_states[50]).
+-    encoder="mlx-community/Qwen3-VL-32B-Instruct-8bit",
++    encoder=(
++        "mlx-community/Qwen3-VL-32B-Instruct-4bit"
++        if os.environ.get("SPLASH_H3_ENCODER") == "4bit"
++        else "mlx-community/Qwen3-VL-32B-Instruct-8bit"
++    ),
+     encoder_layers=50,
+     encoder_package="qwen3-vl-encoder-package-v1",
+     revisions={
+@@ -320,6 +325,7 @@ H3 = VideoFamily(
+         "FastVideo/FastVideo-FastH3-4-step-Preview-v1-VSA-DataFree": "5ea076f35b84da4c3c82217112fa733d8eea2ae1",
+         PIKA: "3ff166447d5edb1406107ab8370c42000ce173e4",
+         "mlx-community/Qwen3-VL-32B-Instruct-8bit": "14fd4c76af6bd02d1f3dbe5ea7b03da5a1ae25cf",
++        "mlx-community/Qwen3-VL-32B-Instruct-4bit": "6e5644d3ea4b953b5221ffd02339bf897041038a",
+         "github.com/madebyollin/taehv": "62f7591f59dfbb4c3c02b7a621d180a9eeaba26c",
+     },
+     images=("vae", "audio", "preview"),

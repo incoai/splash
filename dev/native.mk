@@ -199,6 +199,10 @@ TEST_VIDEO_SYNTHETIC_TEST := $(ENGINE_TEST_BUILD)/video-synthetic
 TEST_VIDEO_CANVAS := $(ENGINE_TEST_BUILD)/video-canvas
 # MiniMax-H3-Image request preparation against the CPU reference's fixture, on the CPU (image_request_test.mm).
 TEST_IMAGE_REQUEST := $(ENGINE_TEST_BUILD)/image-request
+# Training-free sparse VSA table policy & memory plan on the CPU (video_vsa_sparse_test.mm).
+TEST_VIDEO_VSA_SPARSE := $(ENGINE_TEST_BUILD)/video-vsa-sparse
+# Gate-free VSA routing and centroid residual merge on Apple10+ GPUs (video_vsa_residual_metal_test.mm).
+TEST_VIDEO_VSA_RESIDUAL := $(ENGINE_TEST_BUILD)/video-vsa-residual
 # The production kernels and the synthetic weights' fill (video_synthetic.metal)
 # in one library, which the synthetic forward runs on.
 TEST_VIDEO_SYNTHETIC_AIR := $(ENGINE_TEST_BUILD)/video-synthetic.air
@@ -273,7 +277,7 @@ TEST_DISK_SPACE := $(ENGINE_TEST_BUILD)/disk-space
 TEST_PERSISTENT_CACHE := $(ENGINE_TEST_BUILD)/persistent-cache
 
 TEST_CPU_TARGETS := $(TEST_SLOT_FILE) $(TEST_SPARSE_ROW_STORE) $(TEST_SSD_READERS) $(TEST_SLOT_RECYCLER) \
-	$(TEST_EXPERT_CHUNK_LAYOUT) $(TEST_VIDEO_CANVAS) $(TEST_IMAGE_REQUEST) $(TEST_VERIFY_BUDGET) $(TEST_LOOKUP_PROPOSALS) \
+	$(TEST_EXPERT_CHUNK_LAYOUT) $(TEST_VIDEO_CANVAS) $(TEST_VIDEO_VSA_SPARSE) $(TEST_IMAGE_REQUEST) $(TEST_VERIFY_BUDGET) $(TEST_LOOKUP_PROPOSALS) \
 	$(TEST_CACHE_DIRECTORY) $(TEST_DISK_SPACE) $(TEST_LEGACY_WEIGHT_CACHE) $(TEST_VISION_PREPARATION) $(TEST_SAFETENSORS_CHECKPOINT) $(TEST_WEIGHT_SOURCE) $(TEST_OPERATOR_WORKSPACE) \
 	$(TEST_MODEL_CONFIGURATION) $(TEST_FAMILY_VALUES) \
 	$(TEST_KV_SLOT_FORMAT) $(TEST_KV_PAGE_TIER_HOST) \
@@ -361,6 +365,7 @@ TEST_METAL_TARGETS := $(TEST_DRAFT_PREPARATION) \
 	$(TEST_INKLING_VISION_METAL_TEST) \
 	$(TEST_TEXT_ENCODER_TEST) \
 	$(TEST_VIDEO_SYNTHETIC_TEST) $(TEST_VIDEO_SYNTHETIC_LIB) \
+	$(TEST_VIDEO_VSA_RESIDUAL) \
 	$(TEST_METAL_BACKEND_TEST) \
 	$(TEST_HANDOFF_TEST) \
 	$(TEST_PRESSURE_SERVING) \
@@ -658,7 +663,7 @@ $(TEST_MODEL_CONFIGURATION) $(TEST_DRAFT_PREPARATION) $(TEST_GGUF_PROJECTION) $(
 	$(RUN_CONFIGURED) $(CXX) $(ENGINE_TEST_CXXFLAGS) -fobjc-arc $(TEST_INPUTS) \
 		$(ENGINE_LINKFLAGS) -o $@
 
-# The video engine's synthetic forward and canvas test compile as the engine's
+# The video engine's synthetic forward, VSA and canvas tests compile as the engine's
 # host code does (VIDEO_OBJCXXFLAGS) and link the video library and the engine
 # library under it, whose Metal backend and weight readers it runs on, and its
 # mp4 writer's frameworks.
@@ -667,7 +672,9 @@ $(TEST_VIDEO_SYNTHETIC_TEST): dev/tests/engine/video_synthetic_metal_test.mm \
 		dev/tests/engine/VideoSyntheticABI.h
 $(TEST_VIDEO_CANVAS): dev/tests/engine/video_canvas_test.mm
 $(TEST_IMAGE_REQUEST): dev/tests/engine/image_request_test.mm
-$(TEST_VIDEO_SYNTHETIC_TEST) $(TEST_VIDEO_CANVAS) $(TEST_IMAGE_REQUEST): $(VIDEO_LIBRARY) $(ENGINE_LIBRARY) | $(ENGINE_TEST_BUILD)
+$(TEST_VIDEO_VSA_SPARSE): dev/tests/engine/video_vsa_sparse_test.mm
+$(TEST_VIDEO_VSA_RESIDUAL): dev/tests/engine/video_vsa_residual_metal_test.mm
+$(TEST_VIDEO_SYNTHETIC_TEST) $(TEST_VIDEO_CANVAS) $(TEST_IMAGE_REQUEST) $(TEST_VIDEO_VSA_SPARSE) $(TEST_VIDEO_VSA_RESIDUAL): $(VIDEO_LIBRARY) $(ENGINE_LIBRARY) | $(ENGINE_TEST_BUILD)
 	$(RUN_CONFIGURED) $(CXX) $(ENGINE_TEST_CXXFLAGS) -ffp-contract=off -fobjc-arc $(filter %.mm %.cpp,$^) \
 		$(VIDEO_LIBRARY) $(ENGINE_LIBRARY) $(ENGINE_LINKFLAGS) $(VIDEO_LINKFLAGS) -o $@
 
@@ -778,6 +785,7 @@ test-engine-cpu: $(TEST_CPU_TARGETS) $(TEST_ATTENTION_SWEEP) $(TEST_BACKEND_BENC
 	$(ENGINE_CPU_STEP) $(TEST_VIDEO_CANVAS)
 	$(ENGINE_CPU_STEP) $(TEST_IMAGE_REQUEST) dev/tests/fixtures/h3_image/request.txt
 	$(ENGINE_CPU_STEP) $(TEST_IMAGE_ENGINE_CPU)
+	$(ENGINE_CPU_STEP) $(TEST_VIDEO_VSA_SPARSE)
 	$(ENGINE_CPU_STEP) $(TEST_VERIFY_BUDGET)
 	$(ENGINE_CPU_STEP) $(TEST_LOOKUP_PROPOSALS) dev/tests/engine/lookup_replay_fixture.txt
 	$(ENGINE_CPU_STEP) $(TEST_CACHE_DIRECTORY)
@@ -887,6 +895,7 @@ test-engine-metal: $(TEST_METAL_TARGETS)
 	$(METAL_TEST_ENV) $(TEST_INKLING_VISION_METAL_TEST) $(LIB)
 	$(METAL_TEST_ENV) $(TEST_TEXT_ENCODER_TEST) $(LIB)
 	$(TEST_VIDEO_SYNTHETIC_TEST) $(TEST_VIDEO_SYNTHETIC_LIB)
+	$(METAL_TEST_ENV) $(TEST_VIDEO_VSA_RESIDUAL) $(LIB)
 	$(METAL_TEST_ENV) $(TEST_METAL_BACKEND_TEST) $(TEST_METAL_BACKEND_LIB)
 	$(METAL_TEST_ENV) $(TEST_HANDOFF_TEST) $(TEST_METAL_BACKEND_LIB)
 	$(METAL_TEST_ENV) $(TEST_PRESSURE_SERVING) $(LIB)

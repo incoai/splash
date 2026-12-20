@@ -1,0 +1,4 @@
+Frames: ref=107 cand=107 compared=107 (832x480)
+Video PSNR (dB): mean=19.34  min=16.53  f0=19.86  fmid=20.63  flast=20.46
+Video SSIM:      mean=0.7451  min=0.6934  f0=0.7488  fmid=0.7458  flast=0.7941
+Audio (32k stereo, 284800 samples): pearson_r=0.9071  SNR=6.44 dB

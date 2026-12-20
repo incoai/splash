@@ -104,6 +104,7 @@ struct Profile {
   // 64-row query chunks per threadgroup of vsaAttentionDense, compiled into it, which its grid follows: 1 for
   // dit_vsa_attention_dense, H3_VSA_DENSE_CHUNKS for dit_vsa_attention_dense_staged
   int32_t vsaDenseChunks;
+  const char *vsaResidualMerge;                                                                // ops::vsaResidualMerge
 
   // ---- Video VAE --------------------------------------------------------------------------------------------------
   int32_t vaeBatch;  // tile-clips per layer dispatch (768p-tuned: 28 tiles = 4 x 7; 480p 12 / 15)
@@ -181,6 +182,7 @@ inline constexpr Profile kM5{
     .vsaAttentionQkFix = "dit_vsa_attention_qkfix",
     .vsaAttentionQkFixDense = "dit_vsa_attention_qkfix_dense",
     .vsaDenseChunks = 1,
+    .vsaResidualMerge = "dit_vsa_residual_merge",
     .vaeBatch = 7,
     .vaeQkvTile = {H3_VAE_QKV_TM, H3_VAE_TN, H3_VAE_NSG},
     .vaeTile = {H3_VAE_TM, H3_VAE_TN, H3_VAE_NSG},

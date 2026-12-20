@@ -1,0 +1,8 @@
+2026-12-08 10:18:42 +0800 Sleep               	Entering Sleep state due to 'Clamshell Sleep':TCPKeepAlive=active Using AC (Charge:67%) 3 secs
+2026-12-08 10:18:45 +0800 DarkWake            	DarkWake from Deep Idle [CDNP] : due to smc.sysState.Wake(0x70070000) wifibt SMC.OutboxNotEmpty/ Using AC (Charge:67%) 8 secs
+2026-12-08 10:18:52 +0800 ThermalEvent        	Ignored DarkWake thermal emergency signal TCPKeepAlive=active
+2026-12-08 10:18:53 +0800 Sleep               	Entering Sleep state due to 'Thermal Emergency Sleep':TCPKeepAlive=inactive Using AC (Charge:67%) 900 secs
+2026-12-08 10:33:53 +0800 DarkWake            	DarkWake from Deep Idle [CDNP] : due to NUB.SPMI0.SW3 nub-spmi0.0x02 rtc/Maintenance Using AC (Charge:67%) 155 secs
+2026-12-08 10:36:28 +0800 Sleep               	Entering Sleep state due to 'Maintenance Sleep':TCPKeepAlive=inactive Using AC (Charge:81%) 900 secs
+2026-12-08 10:51:28 +0800 DarkWake            	DarkWake from Deep Idle [CDNPB] : due to NUB.SPMI0.SW3 nub-spmi0.0x02 rtc/Maintenance Using AC (Charge:81%)
+2026-12-08 15:57:24 +0800 Wake                	DarkWake to FullWake from Deep Idle [CDNVA] : due to UserActivity Assertion Using AC (Charge:100%)

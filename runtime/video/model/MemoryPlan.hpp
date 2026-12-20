@@ -20,7 +20,7 @@ enum class Slab : uint8_t {
   Pivots, TextPivots, ScanStart, ScanScratch, StateScale, BranchRowScale, Bounds,
   QueryScale, KeyScale, KeyMean, KeyMeanPartial, WindowPartials, WindowStats, QkFixQueryExact, QkFixKeyExact,
   AdaBlocks, AdaFinal, AudioIn, AudioOut, SignsHidden, SignsFfn,
-  VsaPooled, VsaOutC, VsaSelected, TagsPacked,
+  VsaPooled, VsaOutC, VsaSelected, VsaLse, TagsPacked,
   Count
 };
 
@@ -40,7 +40,8 @@ enum class Tensor : uint8_t {
   ValueFeatures, StatsA, StatsB, Inverse, TextA, TextB, TextInverse, Pivots, TextPivots, ScanPre, ScanSuf,
   ScanStart, ScanScratch, LinearState, StateScale, Bounds, Readout, BranchIn, BranchRowScale,
   // FastH3 (VSA)
-  Gate, PooledQ, PooledK, PooledV, OutC, Selected, ResidualPacked, TagsPacked, VsaScores,
+  Gate, PooledQ, PooledK, PooledV, PooledKHalf, PooledVHalf, OutC, Selected, ResidualPacked, TagsPacked, VsaScores,
+  VsaLse,
   Count
 };
 

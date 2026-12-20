@@ -144,11 +144,14 @@ void MemoryPlan::layOut(const ops::SequenceLayout &lay, int32_t partialSlots, co
   set(Tensor::BranchRowScale, "to_out_linear row scales fp32 [Nin]", Slab::BranchRowScale, 0, Nin * 4,
       "branch producer -> to_out_linear");
   // ---- FastH3 VSA (rows in tile order inside the blocks)
-  // dense attention (VsaSpec::dense): no gate, coarse stage or selection
-  const bool sparse = vsa && !vsa->spec().dense;
-  const size_t Tp = sparse ? vsa->paddedTiles() : 0, Vt = sparse ? vsa->videoTiles() : 0, k = sparse ? vsa->topk() : 0;
+  // Gate-free dense models (pika-6) omit Gate and OutC; training-free sparse routing allocates only the coarse
+  // routing buffers (PooledQ/K/V, VsaScores, Selected).
+  const bool hasGate = vsa && vsa->hasCompressionGate();
+  const bool hasRouting = vsa && vsa->hasSparseRouting();
+  const size_t Tp = hasRouting ? vsa->paddedTiles() : 0, Vt = hasRouting ? vsa->videoTiles() : 0,
+               k = hasRouting ? vsa->topk() : 0;
   const size_t pooled = H * Tp * HD * 4;
-  set(Tensor::Gate, "VSA compression gate fp16 [M][7168]", Slab::RawQ, 0, sparse ? M * C * 2 : 0,
+  set(Tensor::Gate, "VSA compression gate fp16 [M][7168]", Slab::RawQ, 0, hasGate ? M * C * 2 : 0,
       "qkv -> VSA producer (video in / out are read / written outside the blocks)");
   set(Tensor::PooledQ, "VSA tile means of Q fp32 [56][Tp][128] (pad rows 0)", Slab::VsaPooled, 0, pooled,
       "pool -> scores");
@@ -157,9 +160,19 @@ void MemoryPlan::layOut(const ops::SequenceLayout &lay, int32_t partialSlots, co
       "pool -> compress");
   set(Tensor::VsaScores, "VSA tile scores, then softmax fp32 [56][Tp][Tp]", Slab::RawK, 0, H * Tp * Tp * 4,
       "scores -> route -> compress (the attention output takes the slab after them)");
-  set(Tensor::OutC, "VSA compressed output fp32 [56][Tp][128]", Slab::VsaOutC, 0, pooled, "compress -> VSA producer");
+  set(Tensor::OutC, "VSA compressed output fp32 [56][Tp][128]", Slab::VsaOutC, 0, hasGate ? pooled : 0,
+      "compress -> VSA producer");
   set(Tensor::Selected, "VSA selected video tiles int32 [56][V][k]", Slab::VsaSelected, 0, H * Vt * k * 4,
       "route -> attention");
+  const bool hasResidual = vsa && vsa->hasSolResidual();
+  const size_t pooledHalf = H * Tp * HD * 2;
+  // Gate-free models never use OutC, so Slab::VsaOutC holds the fp16 centered PK / PV for matmul2d residual merge.
+  set(Tensor::PooledKHalf, "VSA centered tile keys fp16 [56][Tp][128]", Slab::VsaOutC, 0,
+      hasResidual ? pooledHalf : 0, "residual prep -> residual merge");
+  set(Tensor::PooledVHalf, "VSA tile values fp16 [56][Tp][128]", Slab::VsaOutC, hasResidual ? pooledHalf : 0,
+      hasResidual ? pooledHalf : 0, "residual prep -> residual merge");
+  set(Tensor::VsaLse, "VSA fine-stage (m, l) fp32 [56][Spad][2]", Slab::VsaLse, 0, hasResidual ? H * Spad * 8 : 0,
+      "attention -> residual merge");
   set(Tensor::ResidualPacked, "residual in packed order bf16 [M][5376]", Slab::QkHidden, 0, vsa ? M * D * 2 : 0,
       "embed -> tile order; tile order -> final layer (outside the blocks)");
   set(Tensor::TagsPacked, "modality tags in packed order u8 [M]", Slab::TagsPacked, 0, vsa ? M : 0,

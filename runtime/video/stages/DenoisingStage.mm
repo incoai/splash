@@ -15,6 +15,7 @@
 #include "video/stages/RequestProfile.hpp"
 
 #include <cmath>
+#include <cstdlib>
 #include <set>
 #include <string>
 #include <cstring>
@@ -176,6 +177,21 @@ Dit::Dit(metal::MetalBackend &backend, const device::Profile &profile, const ops
   if (layout_.condAudio)
     condAudio_.assign(inputs.condAudio, inputs.condAudio + size_t(layout_.condAudio) * H3_DIT_AUDIO_CHANNELS);
   const double weightsMb = (weights_->residentBytes() + (stream_ ? stream_->slotBytes() : 0)) / 1048576.0;
+  if (vsa_ && vsa_->hasSparseRouting() && !vsa_->hasCompressionGate()) {
+    const auto &vs = vsa_->spec();
+    splash::logLine(std::format(
+        "H3 DiT M={} L={} C={} Na={} F={} Spad={} Pika-Sparse tiles={} video_tiles={} ({}x{}x{}) topk={}[min={}] "
+        "(tf_sparsity {:.2f}, topk_est_density={:.4f}, dense_steps={}, dense_head={}, dense_tail={}, dense_qkfix={}, "
+        "local={}x{}, residual={}{}) qkfix={} stream_slots={} weights_MB={:.0f} activations_MB={:.0f} device_MB={:.0f}",
+        M, layout_.text, layout_.cond, layout_.audio, layout_.frames, layout_.paddedRows(), vsa_->tiles(),
+        vsa_->videoTiles(), vsa_->tilesT(), vsa_->tilesH(), vsa_->tilesW(), vsa_->topk(), vsa_->minTopk(),
+        vs.trainingFreeSparsity, vsa_->density(), vs.denseSteps, vs.densePrefixBlocks, vs.denseSuffixBlocks,
+        vs.denseQkFix ? 1 : 0, vs.localRadiusT, vs.localRadiusHW, vs.solResidual ? 1 : 0,
+        vs.dynamicThreshold ? std::format(", tau={:.2f}", vs.dynamicBeta) : std::string(),
+        weights_->qkfixBlocks().size(), stream_ ? stream_->slots() : 0, weightsMb, plan_.totalBytes() / 1048576.0,
+        deviceMb(backend_)));
+    return;
+  }
   if (vsa_) {
     splash::logLine(std::format("H3 DiT M={} L={} C={} Na={} F={} Spad={} VSA tiles={} video_tiles={} topk={} "
                                 "(sparsity {:.2f}) density={:.4f} qkfix={} stream_slots={} weights_MB={:.0f} "
@@ -287,8 +303,8 @@ Dit::BlockBinding Dit::residentBinding(int block) const {
 
 // Kernel order and the MemoryPlan aliases depend on each other: a kernel may only overwrite a slab view whose last
 // reader has been encoded before it (see the lifetimes in video/model/MemoryPlan.mm).
-void Dit::encodeBlock(int block, const BlockBinding &bind, Encoder &e) const {
-  if (vsa_) return encodeVsaBlock(block, bind, e);
+void Dit::encodeBlock(int step, int block, const BlockBinding &bind, Encoder &e) const {
+  if (vsa_) return encodeVsaBlock(step, block, bind, e);
   const model::DitBlockWeights &w = *bind.w;
   const bool qkfix = weights_->qkfixBlocks().count(block) != 0;
   const int32_t M = layout_.rows(), Nin = layout_.innerRows();
@@ -396,7 +412,7 @@ void Dit::endOriginal() {
 
 void Dit::forward(const uint16_t *adaBlocks, const uint16_t *adaFinal, const float *videoIn, const float *audioIn,
                   float *videoOut, float *audioOut, ForwardStats &stats,
-                  const std::function<bool()> &cancelled, bool original) {
+                  const std::function<bool()> &cancelled, bool original, int step) {
   if (original && !originalStream_) throw std::logic_error("a forward on the original weights before startOriginal");
   const auto t0 = splash::AwakeClock::now();
   stats = ForwardStats{};
@@ -484,7 +500,7 @@ void Dit::forward(const uint16_t *adaBlocks, const uint16_t *adaFinal, const flo
       if (qkfixSlot) binding.qkfixWeight = qkfixSlot->tensor[0];
     }
     Encoder e(backend_);
-    encodeBlock(block, binding, e);
+    encodeBlock(step, block, binding, e);
     if (pending) {
       stats.blocksGpuMs += wait(running) * 1e3;
       if (runningSlot) stream_->release(*runningSlot, runningQkFix);
@@ -517,7 +533,12 @@ void DenoisingStage::forward(VideoBatch &batch, StageEvents &events) {
   const ops::VideoGeometry &g = batch.geometry;
   const std::string dir = (weights_ / model::ditDirectory(batch.options.dit)).string();
   std::optional<ops::VsaSpec> vsa;
-  if (model::isFastH3(dir)) vsa = model::fastH3Contract(dir).vsa;
+  if (model::isFastH3(dir)) {
+    vsa = model::fastH3Contract(dir).vsa;
+    if (batch.options.dit == "pika-6") {
+      if (const char *policy = std::getenv("SPLASH_PIKA_SPARSE")) ops::applyPikaSparseConfig(*vsa, policy);
+    }
+  }
   const std::vector<model::AdapterSpec> specs = model::adapterSpecs(dir, adapters_);
   {
     const bool references = p.references;
@@ -556,7 +577,7 @@ void DenoisingStage::forward(VideoBatch &batch, StageEvents &events) {
       const bool original = originalSteps.count(step) != 0;
       dit.forward(p.adaBlocks.data() + size_t(step) * adaStepBlocks, p.adaFinal.data() + size_t(step) * adaStepFinal,
                   video.data(), audio.data(), videoV.data(), audioV.data(), stats,
-                  [&events] { return events.cancelled(); }, original);
+                  [&events] { return events.cancelled(); }, original, step);
       if (original && step == *originalSteps.rbegin()) dit.endOriginal();
       if (!allFinite(videoV) || !allFinite(audioV)) splash::logWarning("H3 non-finite velocity at step ", step);
       if (step == 0) {

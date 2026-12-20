@@ -19,17 +19,20 @@ ops::VsaBuffers Dit::vsaBuffers() const {
   v.pooledQ = plan_.view(Tensor::PooledQ);
   v.pooledK = plan_.view(Tensor::PooledK);
   v.pooledV = plan_.view(Tensor::PooledV);
+  v.pooledKHalf = plan_.view(Tensor::PooledKHalf);
+  v.pooledVHalf = plan_.view(Tensor::PooledVHalf);
   v.outC = plan_.view(Tensor::OutC);
   v.selected = plan_.view(Tensor::Selected);
   v.scores = plan_.view(Tensor::VsaScores);
+  v.lse = plan_.view(Tensor::VsaLse);
   return v;
 }
 
 // A FastH3 block, its rows in tile order: norm1 -> QKV + compression gate -> VSA (tile means, routing, fine stage) ->
 // O + gate (.) compressed output -> out; the MLP as VDN-H3's blocks. QKFIX blocks take q / k / v from the fp16 GEMM
-// and the gate rows from the int8 GEMM, read before the fp16 x takes the LinearIn slab. Dense attention
-// (VsaSpec::dense): QKV without gate rows, no coarse stage or selection, every 64-row chunk attends to all rows.
-void Dit::encodeVsaBlock(int block, const BlockBinding &bind, Encoder &e) const {
+// and the gate rows from the int8 GEMM, read before the fp16 x takes the LinearIn slab. Gate-free models
+// may route a subset of video tiles without running the trained compression branch.
+void Dit::encodeVsaBlock(int step, int block, const BlockBinding &bind, Encoder &e) const {
   const model::DitBlockWeights &w = *bind.w;
   const bool qkfix = weights_->qkfixBlocks().count(block) != 0;
   const ops::VsaTable &t = *vsa_;
@@ -53,18 +56,16 @@ void Dit::encodeVsaBlock(int block, const BlockBinding &bind, Encoder &e) const 
   const ops::LoraBinding none;
   const device::Profile &pr = *profile_;
 
-  // ---- attention half (the LoRA of q / k / v: the int8 GEMM's, or the QKFIX blocks' fp16 GEMM's). Dense attention
-  // (pika-6's base): no gate rows, coarse stage or selection; the QKFIX blocks skip the int8 GEMM altogether. The
-  // weight stream reads only the qkv + gates rows qkvGate binds here, by the same two facts: not a QKFIX block's int8
-  // q / k / v rows, not the gate rows under dense. A kernel that reads other rows of that slot needs WeightStream's
-  // constructor changed with it.
-  const bool dense = t.spec().dense;
-  if (!(dense && qkfix))  // a dense QKFIX block reads no int8 x: its q / k / v come from the fp16 GEMM, no gate rows
+  // The stream reads gate rows only for trained VSA. A gate-free QKFIX block takes all QKV from
+  // its fp16 GEMM, so the gate and int8 QKV rows are absent even when routing is enabled.
+  const bool hasGate = t.hasCompressionGate();
+  const bool useDense = t.shouldRunDense(step, block, qkfix);
+  if (hasGate || !qkfix) {
     ops::normQuantize(e, x, M, w.norm1, ada, AdaRow::Shift1, AdaRow::Scale1, tags, signsHidden, linearIn);
-  if (!(dense && qkfix))
-    ops::qkvGate(e, pr, linearIn, M, bind.qkvg, w.qkvgScale, w.qNorm, w.kNorm, rope, qkv, dense ? BufferView() : gate,
-                 qkfix ? ops::QkvRows::GateOnly : (dense ? ops::QkvRows::QkvOnly : ops::QkvRows::All),
+    ops::qkvGate(e, pr, linearIn, M, bind.qkvg, w.qkvgScale, w.qNorm, w.kNorm, rope, qkv, hasGate ? gate : BufferView(),
+                 qkfix ? ops::QkvRows::GateOnly : (hasGate ? ops::QkvRows::All : ops::QkvRows::QkvOnly),
                  ab && !qkfix ? lora(ab->qkv) : none);
+  }
   if (qkfix) {
     ops::qkfixNormalize(e, x, M, w.norm1, ada, tags, plan_.view(Tensor::QkFixInput));
     ops::qkfixQkv(e, pr, plan_.view(Tensor::QkFixInput), M, bind.qkfixWeight, bind.qkfixSplit, w.qNorm, w.kNorm, rope,
@@ -72,12 +73,13 @@ void Dit::encodeVsaBlock(int block, const BlockBinding &bind, Encoder &e) const 
   } else {
     ops::quantize(e, attention);
   }
-  if (!dense) {
+  if (!useDense) {
     ops::vsaPool(e, t, attention, qkfixQkv.qExact, qkfixQkv.kExact, qkfix ? bind.qkfixSplit : BufferView(), v);
-    ops::vsaRoute(e, t, attention, v);
+    ops::vsaRoute(e, t, attention, v, hasGate);
   }
   ops::vsaAttention(e, pr, t, attention, qkfix ? qkfixQkv.qExact : BufferView(),
-                    qkfix ? qkfixQkv.kExact : BufferView(), v, attentionOut);
+                    qkfix ? qkfixQkv.kExact : BufferView(), v, attentionOut, useDense);
+  if (!useDense && !qkfix && t.hasSolResidual()) ops::vsaResidualMerge(e, pr, t, attention, v, attentionOut);
   const BufferView hidden = plan_.view(Tensor::Hidden);
   ops::vsaQuantize(e, t, attentionOut, gate, v, M, layout_.paddedRows(), signsFfn, outProjIn);
   ops::gatedResidual(e, pr, outProjIn, M, C, bind.out, w.outScale, x, tags, ada, AdaRow::Gate1,
@@ -133,7 +135,8 @@ void Dit::encode16Block(int block, const model::OriginalStream::Slot &slot, Enco
     ops::vsaPool(e, t, attention, targets.qExact, targets.kExact, qkfix ? split : BufferView(), v);
     ops::vsaRoute(e, t, attention, v);
   }
-  ops::vsaAttention(e, pr, t, attention, targets.qExact, targets.kExact, v, attentionOut);
+  // Original-weight steps keep the model's native path. A dense block has no selection buffer contents.
+  ops::vsaAttention(e, pr, t, attention, targets.qExact, targets.kExact, v, attentionOut, dense);
   if (!dense) ops::vsaCombine16(e, t, attentionOut, gate, v, M, layout_.paddedRows(), attentionOut);
   ops::gatedResidual16(e, pr, attentionOut, M, C, slot.tensor[model::OriginalStream::Out], x, tags, ada,
                        AdaRow::Gate1, ab ? lora(ab->out, &ab->outPlain) : none);

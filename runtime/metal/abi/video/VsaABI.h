@@ -22,10 +22,17 @@ struct VsaPermuteParams {
 //   32, zero pad rows); selection int32 [H][V][topk] (ascending tile indices)
 struct VsaParams {
   int32_t M, Spad, H, T;  // rows (tile order), padded rows of the head-major tensors, heads, tiles
-  int32_t Tp, pad0, pad1, pad2;  // tiles padded to 32
+  int32_t Tp, tilesH, tilesW, localRadii;  // tiles padded to 32; 3D video tile grid H/W; localT | (localHW << 16)
   int32_t V, Nv, topk, nkb;  // video tiles, video rows (= start of the prefix rows), kept video tiles, key blocks/head
-  int32_t nitems, head0, hb, flags;  // attention items (prefix tiles first), head range; flags bit0: QKFIX split
-                                     // term, bit1: dense (every query chunk attends to [0, M); no gate term)
+  int32_t nitems, head0, hb, flags;  // attention items (prefix tiles first), head range;
+                                     // flags bit0: QKFIX split term,
+                                     //       bit1: dense (every query chunk attends to [0, M); no gate term),
+                                     //       bit2: force-keep 3D local tile neighborhood in dit_vsa_route,
+                                     //       bit3: skip softmax writeback in dit_vsa_route (no compression branch),
+                                     //       bit4: dit_vsa_attention -> write fine-stage (m, l) LSE for residual merge;
+                                     //             dit_vsa_route -> head-adaptive dynamic threshold (mu + dynamicBeta * sigma)
   float score_scale;  // 1 / sqrt(128) (routing scores)
-  float qk_scale;     // QKFIX attention: log2(e) / sqrt(128)
+  float qk_scale;     // QKFIX attention / residual merge: log2(e) / sqrt(128)
+  int32_t minTopk;    // lower bound on kept video tiles per (head, qt) in dynamic-threshold routing
+  float dynamicBeta;  // beta in thresh = mean + beta * std (dit_vsa_route flags bit4)
 };
