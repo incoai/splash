@@ -15,13 +15,14 @@ from server import output as model_output
 from server.chat_format import NEMOTRON
 from server.chat_templates import ChatTemplates
 
-TEMPLATE = (
-    Path(__file__).resolve().parents[1]
-    / "fixtures/chat_templates/nemotron_cascade3.jinja"
-).read_text()
+TEMPLATES = Path(__file__).resolve().parents[1] / "fixtures/chat_templates"
+TEMPLATE = (TEMPLATES / "nemotron_cascade3.jinja").read_text()
+# NVIDIA-Nemotron-3.5-Lightning-30B-A3B's chat_template.jinja: the same tokens,
+# a "<think>\n" generation prompt, tool results as user turns.
+LIGHTNING_TEMPLATE = (TEMPLATES / "nemotron_3_5_lightning.jinja").read_text()
 
 # Cascade-3's exact token IDs 0..15 from nvidia/Nemotron-Labs-Cascade-3-30B-A3B
-# tokenizer_config.json.
+# tokenizer_config.json, which Nemotron 3.5 Lightning's shares.
 CASCADE3_PREFIX_TOKENS = (
     ("<unk>", True),
     ("<s>", True),
@@ -50,7 +51,7 @@ WEATHER_TOOL = {
 }
 
 
-def _nemotron_tokenizer():
+def _nemotron_tokenizer(template=TEMPLATE):
     backend = Tokenizer(models.BPE())
     backend.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False)
     backend.decoder = decoders.ByteLevel()
@@ -77,7 +78,7 @@ def _nemotron_tokenizer():
         eos_token="<|im_end|>",
         unk_token="<unk>",
         pad_token="<unk>",
-        chat_template=TEMPLATE,
+        chat_template=template,
     )
     # Verify exact Cascade-3 IDs for every stop, think, and tool tag.
     assert tok.convert_tokens_to_ids("</s>") == 2
@@ -191,6 +192,79 @@ class NemotronChatFormatTests(unittest.TestCase):
         )
         self.assertEqual(reasoning, "")
         self.assertEqual(answer, "It is sunny and 22C.")
+
+
+class NemotronLightningTemplateTests(unittest.TestCase):
+    """The NEMOTRON format against Nemotron 3.5 Lightning's own template."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tokenizer = _nemotron_tokenizer(LIGHTNING_TEMPLATE)
+        cls.templates = ChatTemplates(cls.tokenizer)
+
+    def render(self, messages, **options):
+        return self.tokenizer.apply_chat_template(
+            messages, tokenize=False, add_generation_prompt=True, **options
+        )
+
+    def test_thinking_switch(self):
+        messages = [{"role": "user", "content": "Hello"}]
+        self.assertTrue(
+            self.render(messages, enable_thinking=True).endswith(
+                "<|im_start|>assistant\n<think>\n"
+            )
+        )
+        self.assertTrue(
+            self.render(messages, enable_thinking=False).endswith(
+                "<|im_start|>assistant\n<think></think>"
+            )
+        )
+
+    def test_tool_turns_render_and_close_at_the_message_boundary(self):
+        call = {
+            "type": "function",
+            "function": {"name": "get_weather", "arguments": {"city": "Paris"}},
+        }
+        prompt = self.render(
+            [
+                {"role": "user", "content": "Weather in Paris?"},
+                {"role": "assistant", "content": "", "tool_calls": [call]},
+                {"role": "tool", "content": "sunny, 22C"},
+            ],
+            tools=[{"type": "function", "function": {"name": "get_weather"}}],
+        )
+        self.assertIn(
+            "<tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n"
+            "</parameter>\n</function>\n</tool_call>",
+            prompt,
+        )
+        # Its tool results are a user turn, one of the format's turn openings.
+        self.assertIn(
+            "<|im_start|>user\n<tool_response>\nsunny, 22C\n</tool_response>\n",
+            prompt,
+        )
+        self.assertIn("<|im_start|>user", NEMOTRON.turn_openings)
+        # Every turn but the generation prompt's closes at the boundary.
+        self.assertEqual(
+            prompt.count(NEMOTRON.message_boundary), prompt.count("<|im_start|>") - 1
+        )
+
+    def test_reply_parses_with_the_generation_prompts_newline(self):
+        # The prompt opens <think> and its newline, so a reply starts inside
+        # the reasoning and ends it with </think> (id 13) before its call.
+        reasoning, answer = _split(
+            "Paris weather.\n</think>\n<tool_call>\n<function=get_weather>\n"
+            "<parameter=city>\nParis\n</parameter>\n</function>\n</tool_call>",
+            thinking=True,
+            tool_calls=True,
+        )
+        self.assertEqual(reasoning.strip(), "Paris weather.")
+        _, calls, _ = project(
+            answer, tool_policy(WEATHER_TOOL), syntax=NEMOTRON.call_syntax
+        )
+        self.assertEqual(
+            [json.loads(c["function"]["arguments"]) for c in calls], [{"city": "Paris"}]
+        )
 
 
 if __name__ == "__main__":
