@@ -1,4 +1,5 @@
 #include "model/Qwen3_8.hpp"
+#include "model/Qwen3_8Loop.hpp"
 #include "model/QwenTargetLoader.hpp"
 
 #include <cstring>
@@ -54,7 +55,7 @@ std::optional<ops::SwiGluProjections> denseFfn(const Qwen3_8LayerWeights &layer)
 }
 
 Qwen3_8Weights loadQwen3_8Weights(metal::MetalBackend &backend, Qwen3_8Layout layout,
-                                  const QwenTargetFiles &files) {
+                                  const QwenTargetFiles &files, Qwen3_8LoopFiles *loop) {
   const auto readFfn = [&](WeightFile &file, Qwen3_8LayerWeights &layer, const BlockTargetFormat &format, uint32_t) {
     layer.gateProjection =
         format.projection(file, layout.intermediateSize, layout.hiddenSize, "mlp-gate");
@@ -65,7 +66,51 @@ Qwen3_8Weights loadQwen3_8Weights(metal::MetalBackend &backend, Qwen3_8Layout la
   };
   Qwen3_8Weights weights = loadQwenTarget<Qwen3_8Weights>(
       backend, layout, files, [&](auto &loader, const BlockTargetFormat &format, const MoeExperts &) {
-        return readQwenTargetWeights<Qwen3_8Weights>(layout, loader, format, readFfn);
+        Qwen3_8Weights result;
+        result.layout = layout;
+        const uint32_t physical = layout.weightLayerCount();
+        std::vector<Qwen3_8LayerWeights> base;
+        base.reserve(physical);
+        for (uint32_t index = 0; index < physical; ++index) {
+          const bool fullAttention = layout.isFullAttentionLayer(index);
+          WeightFile file = loader.layer(index);
+          auto &layer = base.emplace_back();
+          layer.inputNorm = format.norm(file, layout.hiddenSize, "input-norm");
+          layer.mixer = readQwenMixer(file, format, layout, fullAttention);
+          layer.postAttentionNorm = format.norm(file, layout.hiddenSize, "post-attention-norm");
+          readFfn(file, layer, format, index);
+          file.finish();
+          result.files.push_back(file.record());
+        }
+        if (layout.loopRes.enabled()) {
+          // The routing weights: a GGUF's own tables, or a LoopRes adapter's folder.
+          const auto *gguf = std::get_if<std::reference_wrapper<GgufTargetLoader>>(&files);
+          if (!gguf && !loop) throw WeightStoreError("LoopRes needs a GGUF checkpoint or a LoopRes adapter folder");
+          WeightFile file = gguf ? gguf->get().table() : loop->open();
+          LoopResWeights routing;
+          routing.config = layout.loopRes;
+          const uint64_t hidden = layout.hiddenSize;
+          const LoopResConfig &lr = layout.loopRes;
+          const uint64_t sites = lr.numSites();
+          const uint64_t keyIds = lr.numKeyIds();
+          const uint64_t relSlots = 1 + uint64_t{lr.maxLoops} * lr.superblocks();
+          routing.normKey = readNorm(file, layout.hiddenSize, true, "loopres-norm-key", SPLASH_RMS_EPSILON);
+          routing.normQuery = readNorm(file, layout.hiddenSize, true, "loopres-norm-query", SPLASH_RMS_EPSILON);
+          routing.kLoop = file.section(keyIds * hidden * kFloat32Bytes, "loopres-k-loop");
+          routing.relBias = file.section(sites * lr.numHeads * relSlots * kFloat32Bytes, "loopres-rel-bias");
+          routing.wPseudo = file.section(sites * lr.passSlots() * hidden * kFloat32Bytes, "loopres-w-pseudo");
+          routing.aQ = file.section(sites * lr.queryRank * hidden * kFloat32Bytes, "loopres-a-q");
+          routing.bQ = file.section(sites * hidden * lr.queryRank * kFloat32Bytes, "loopres-b-q");
+          file.finish();
+          result.files.push_back(file.record());
+          result.loopRes = std::move(routing);
+        }
+        // The applications: each runs the weights of its physical layer.
+        result.layers.resize(layout.layers);
+        for (uint32_t application = 0; application < layout.layers; ++application)
+          result.layers[application] = base[layout.weightLayer(application)];
+        readQwenTargetHead(result, layout, loader, format);
+        return result;
       });
   if (const auto *gguf = std::get_if<std::reference_wrapper<GgufTargetLoader>>(&files))
     if (const std::optional<GgufRotation> &rotation = gguf->get().rotation()) rotateInputs(backend, weights, *rotation);
