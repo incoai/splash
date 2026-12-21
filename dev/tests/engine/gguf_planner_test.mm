@@ -4336,6 +4336,37 @@ void checkOqhStreaming(const std::filesystem::path &directory) {
                         "invalid oQh row scale", "streamed zero expert scale accepted");
 }
 
+// A fused expert stack whose row scales outgrow one load step (Flash-Next's routed
+// down: 512 experts x 2560 rows x 4 B = 5 MiB) must still load: the metadata read
+// chunks per expert instead of refusing. One expert of more rows than a step holds
+// carries the same bytes through the same path.
+void checkWideOqhMetadata() {
+  const splash::test::TemporaryDirectory directory("splash-oqh-wide-metadata");
+  constexpr uint32_t code = TrellisT2, k = 128; // inputs/64 must reach trellis_tile_parts(false) = 2
+  constexpr uint32_t rows = 1114112; // rows x 4 B = 4.25 MiB, past the 4 MiB step
+  splash::test::require(uint64_t{rows} * sizeof(float) > (4u << 20), "the fixture must outgrow one load step");
+  std::vector<uint32_t> words(uint64_t{rows} * k / 256 * code);
+  for (uint64_t i = 0; i < words.size(); ++i) words[i] = uint32_t(i);
+  std::vector<uint32_t> signs(k / 32 + rows / 32);
+  for (uint32_t i = 0; i < k / 32; ++i) signs[i] = i;
+  for (uint32_t i = 0; i < rows / 32; ++i) signs[k / 32 + i] = i;
+  std::vector<float> scales(rows);
+  for (uint32_t i = 0; i < rows; ++i) scales[i] = float(i + 1);
+  splash::test::writeOqhProjection(directory.path(), "projection", code, rows, k, words, signs, scales);
+  const model::OqhManifest manifest{{"projection", model::oqhCode(splash::test::fitqCode(code).name)}};
+  const model::SafetensorsCheckpoint checkpoint(directory.path(), model::SourceContents::Files, &manifest);
+  const model::OqhProjection *source = checkpoint.oqh("projection");
+  splash::test::require(source && source->rows == rows && source->experts == 1 &&
+                            source->rowScales->bytes == uint64_t{rows} * sizeof(float),
+                        "the checkpoint reads a wide projection's row scales");
+  const auto descriptor = model::oqhDescriptor(code, rows, k, 1, source->rotIn, source->rotOut);
+  splash::test::require(descriptor.has_value(),
+                        "a wide oQh projection of whole 64-input units has an image descriptor");
+  const uint64_t signsAt = descriptor->plane0Bytes, scalesAt = signsAt + descriptor->plane1Bytes;
+  const model::OqhSection section{"projection", source, 0, rows, *descriptor, 0, signsAt, scalesAt};
+  checkOqhMetadata(section, false);
+}
+
 } // namespace
 
 int main() {
@@ -4379,6 +4410,7 @@ int main() {
     guarded("planner on a safetensors checkpoint's headers", [&] { checkSafetensorsHeaders(directory.path()); });
     guarded("planner on a fine-grained FP8 checkpoint", [&] { checkFineGrainedFp8(directory.path()); });
     guarded("streamed oQh expert layout", [&] { checkOqhStreaming(directory.path()); });
+    guarded("wide oQh metadata beyond one load step", [] { checkWideOqhMetadata(); });
     guarded("planner on a checkpoint of F16 norms", [&] { checkSixteenBitNorms(directory.path()); });
     guarded("planner on a checkpoint's expert layouts", [&] { checkSafetensorsExpertLayouts(directory.path()); });
     guarded("planner on a checkpoint's F16 scales", [&] { checkSafetensorsFloat16Scales(directory.path()); });
