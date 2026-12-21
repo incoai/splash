@@ -218,7 +218,16 @@ void testOqhConfig(const std::filesystem::path &fixtures) {
   refuses(source.with(&SourceModel::config, "{", R"({"omlx_oqh":{"version":2,"tensors":{}},)"),
           "omlx_oqh tensors must not be empty", "empty oQh manifest accepted");
   refuses(mlxModel(fixtures, "qwen3.8-27b").with(&SourceModel::config, "{", declaration),
-          "oQh version 2 requires Qwen4-35B-A3B", "oQh on another target accepted");
+          "oQh version 2 requires a Qwen4Exp-family target", "oQh on a non-Qwen4Exp target accepted");
+  // The gate admits any Qwen4Exp-family target, not only Qwen4-35B's: Flash-Next's
+  // own layout declares oQh v2 through the same inspection path.
+  SourceModel flash = mlxModel(fixtures, "qwen3.8-flash-next");
+  flash.config = text(fixtures / "qwen3.8-flash-next" / "mlx-config.json");
+  const auto flashManifest = inspect(flash.with(&SourceModel::config, "{", declaration)).oqh;
+  require(flashManifest.size() == 2 &&
+              flashManifest.at("language_model.model.layers.0.mlp.switch_mlp.gate_up_proj") == TrellisT3p5 &&
+              flashManifest.at("language_model.model.layers.3.self_attn.k_proj") == TrellisT6,
+          "oQh on another Qwen4Exp-family target was rejected");
 }
 
 // Each family's MLX config and draft config make its descriptor, with the
