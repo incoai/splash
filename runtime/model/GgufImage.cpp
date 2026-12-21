@@ -645,8 +645,14 @@ private:
   // or F16 values, of routed experts with `experts`.
   TensorRows planeRows(const GgufTensor &tensor, uint64_t count, uint64_t columns, RowOrder order = {},
                        bool experts = false) const {
-    if (!float16Type(tensor.type))
-      return tensorRows(tensor, count, ggufRowBytes(kQuantFormats[imageFormat(tensor)], tensor.columns()), order);
+    if (!float16Type(tensor.type)) {
+      TensorRows rows = tensorRows(tensor, count, ggufRowBytes(kQuantFormats[imageFormat(tensor)], tensor.columns()), order);
+      if (tensor.type == kQuantFormats[GGUF_FMT_Q4K].ggml_type && options_.exactlyUniformQ4K &&
+          options_.exactlyUniformQ4K(file_.source(tensor.file), tensor.offset,
+                                     tensor.bytes / kQuantFormats[GGUF_FMT_Q4K].block_bytes))
+        rows.type = QUANT_Q4KU_TYPE;
+      return rows;
+    }
     return float16Planes(tensorRows(tensor, count, tensor.bytes / count, order), columns, experts, options_);
   }
 

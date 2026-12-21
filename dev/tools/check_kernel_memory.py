@@ -69,8 +69,7 @@ OWN: tuple[tuple[str, str, str], ...] = (
     (
         "norm_rms_residual_*",
         "stream",
-        "a threadgroup rewrites its own row, each thread the columns it read; the fused norm's table reads the"
-        " row back after a device barrier of that threadgroup",
+        "a threadgroup rewrites its own row, each thread the columns it read",
     ),
     (
         "decode_sample_penalize logit_finish",

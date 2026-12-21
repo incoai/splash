@@ -47,7 +47,7 @@ inline constexpr size_t kFormatClasses = 4;
 // and 25% less to 4% more.
 [[nodiscard]] constexpr bool lightDecode(uint32_t format) noexcept {
   switch (format) {
-  case GGUF_FMT_Q4K: case GGUF_FMT_IQ4XS: case GGUF_FMT_IQ4NL: case GGUF_FMT_Q40: case GGUF_FMT_Q41:
+  case GGUF_FMT_Q4K: case GGUF_FMT_Q4KU: case GGUF_FMT_IQ4XS: case GGUF_FMT_IQ4NL: case GGUF_FMT_Q40: case GGUF_FMT_Q41:
   case GGUF_FMT_MXFP4: case GGUF_FMT_Q20: case GGUF_FMT_PQ20:
   case GGUF_FMT_AF2G32: case GGUF_FMT_AF2G64: case GGUF_FMT_AF2G128:
   case GGUF_FMT_AF3G32: case GGUF_FMT_AF3G64: case GGUF_FMT_AF3G128:

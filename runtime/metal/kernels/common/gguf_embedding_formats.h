@@ -431,7 +431,7 @@ GGUF_EMBED_ZERO_POINT(4) GGUF_EMBED_ZERO_POINT(8)
   X(af6g32, GgufEmbedAF6G32) X(af6g64, GgufEmbedAF6G64) X(af6g128, GgufEmbedAF6G128)                               \
   X(af8g32, GgufEmbedAF8G32) X(af8g64, GgufEmbedAF8G64) X(af8g128, GgufEmbedAF8G128)                               \
   X(zp4g32, GgufEmbedZP4G32) X(zp4g64, GgufEmbedZP4G64) X(zp4g128, GgufEmbedZP4G128)                               \
-  X(zp8g32, GgufEmbedZP8G32) X(zp8g64, GgufEmbedZP8G64) X(zp8g128, GgufEmbedZP8G128)
+  X(zp8g32, GgufEmbedZP8G32) X(zp8g64, GgufEmbedZP8G64) X(zp8g128, GgufEmbedZP8G128) X(q4ku, GgufEmbedQ4K)
 #define GGUF_EMBEDDING_FORMATS(X)                                                                                  \
   GGUF_QUANTIZED_EMBEDDING_FORMATS(X) X(bf16, GgufEmbedBF16) X(f16, GgufEmbedF16) X(bf1664, GgufEmbedBF16)         \
   X(f1664, GgufEmbedF16)

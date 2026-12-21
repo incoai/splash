@@ -203,6 +203,77 @@ inline void decode(device const bfloat *table, device const float *sums, device 
   for (uint r = 0; r < L; ++r) acc[r][0] = acc[r][1] = float2(0);
   load(cur);
   for (uint u = u0; u < u1; ++u) {
+    if constexpr (S::CPG >= 2 && S::CG == 1 && !S::Seeded) {
+      // One coefficient covers kGroupSpans spans (64, 128 or 256 inputs: af*g64/128, zp*g64/128,
+      // q4ku, fp8, bf16): keep it in registers with no threadgroup barrier and close each MMA chain
+      // once per coefficient group instead of every 32 inputs.
+      constexpr uint kGroupSpans = S::CPG / 2;
+      C cs[2];
+      float2 dot[L][2];
+      float2 sum[L];
+#pragma unroll
+      for (uint us = 0; us < S::UnitSpans; ++us) {
+        if (us % kGroupSpans == 0) {
+          const uint j = us / kGroupSpans;
+#pragma unroll
+          for (uint nf = 0; nf < 2; ++nf)
+            cs[nf] = coefficient<F>(
+                coefficient_source<F>(w0, w1, meta, plane_tile, groups, plane_row + nf * 8 + fm, u, j), u, j);
+#pragma unroll
+          for (uint r = 0; r < L; ++r) {
+            dot[r][0] = dot[r][1] = float2(0);
+            sum[r] = float2(0);
+          }
+        }
+        const bool more = us + 1 < S::UnitSpans || u + 1 < u1;
+#pragma unroll
+        for (uint nf = 0; nf < 2; ++nf) {
+          p0[nf] += 2 * QUANT_TILE_ROWS * F::P0;
+          p1[nf] += 2 * QUANT_TILE_ROWS * F::P1;
+        }
+        if (more) load(nxt);
+#pragma unroll
+        for (uint q = 0; q < 2; ++q) {
+          bfloat2 a[2][4];
+#pragma unroll
+          for (uint nf = 0; nf < 2; ++nf)
+#pragma unroll
+            for (uint f = 0; f < 4; ++f) a[nf][f] = operand<F>(cur[nf][q], f, lut);
+#pragma unroll
+          for (uint r = 0; r < L; ++r) {
+            const vec<bfloat, 8> bq = xt[ulong(r) * K + (8 * q + fm) * 4 + c];
+            if constexpr (S::HasMin) sum[r] += *(device const float2 *)(s32 + ulong(r) * tileSums + q * 8 + fn);
+#pragma unroll
+            for (uint nf = 0; nf < 2; ++nf)
+#pragma unroll
+              for (uint f = 0; f < 4; ++f)
+                sgmatrix::mma_acc<bfloat>(dot[r][nf], a[nf][f], reinterpret_cast<thread const bfloat2 *>(&bq)[f]);
+          }
+        }
+        xt += GGUF_TABLE16_SPAN_VALUES / 8;
+        seeds += GGUF_TABLE16_SPAN_SEEDS;
+        s32 += GGUF_TABLE16_SPAN_SUMS;
+        if (more) {
+#pragma unroll
+          for (uint nf = 0; nf < 2; ++nf) cur[nf][0] = nxt[nf][0], cur[nf][1] = nxt[nf][1];
+        }
+        if (us % kGroupSpans == kGroupSpans - 1) {
+#pragma unroll
+          for (uint r = 0; r < L; ++r) {
+#pragma unroll
+            for (uint nf = 0; nf < 2; ++nf) {
+              if constexpr (S::HasMin) {
+                acc[r][nf] = fma(dot[r][nf], cs[nf].x, acc[r][nf]);
+                acc[r][nf] = fma(sum[r], cs[nf].y, acc[r][nf]);
+              } else {
+                acc[r][nf] = fma(dot[r][nf], float(cs[nf]), acc[r][nf]);
+              }
+            }
+          }
+        }
+      }
+      continue;
+    }
     // This unit's coefficients for the simdgroup's NC columns, each decoded
     // once. Every source load is issued before the first decode waits for one,
     // which takes up to 8% off the zero-point formats of 16-input scales (16

@@ -35,7 +35,7 @@ enum Fmt { Q4K = GGUF_FMT_Q4K, IQ4XS = GGUF_FMT_IQ4XS, IQ4NL = GGUF_FMT_IQ4NL, Q
            PQ20 = GGUF_FMT_PQ20, NVFP4 = GGUF_FMT_NVFP4, FP8 = GGUF_FMT_FP8, Q50 = GGUF_FMT_Q50, Q51 = GGUF_FMT_Q51,
            BF16 = GGUF_FMT_BF16, F16 = GGUF_FMT_F16, Q20 = GGUF_FMT_Q20, NVFP464 = GGUF_FMT_NVFP464,
            MXFP8 = GGUF_FMT_MXFP8, BF1664 = GGUF_FMT_BF1664, F1664 = GGUF_FMT_F1664, FP8128 = GGUF_FMT_FP8128,
-           FMT_COUNT = GGUF_FMT_COUNT };
+           Q4KU = GGUF_FMT_Q4KU, FMT_COUNT = GGUF_FMT_COUNT };
 inline const char *fmtName(uint32_t f) { return kQuantFormats[f].name; }
 // The format of kQuantFormats name `name`, FMT_COUNT for none.
 inline Fmt fmtNamed(const std::string &name) {
@@ -269,9 +269,17 @@ std::vector<uint8_t> makeNative(Fmt f, uint32_t N, uint32_t K, std::mt19937 &rng
     } else {
       memcpy(blk + off, &d, 2);
     }
-    if (f == Q4K || f == Q5K || f == Q2K || f == Q41 || f == Q51) {
+    if (f == Q4K || f == Q4KU || f == Q5K || f == Q2K || f == Q41 || f == Q51) {
       const uint16_t m = scale();
       memcpy(blk + off + 2, &m, 2);
+    }
+    if (f == Q4KU) {
+      const uint8_t sc = blk[4] & 63u, mn = blk[8] & 63u;
+      for (int j = 0; j < 4; ++j) {
+        blk[4 + j] = uint8_t(sc | ((sc >> 4) << 6));
+        blk[8 + j] = uint8_t(mn | ((mn >> 4) << 6));
+        blk[12 + j] = uint8_t((sc & 15u) | ((mn & 15u) << 4));
+      }
     }
   }
   return v;
@@ -391,7 +399,7 @@ inline std::uniform_real_distribution<float> scaleRange(Fmt f) {
     return std::uniform_real_distribution<float>(top / 4, top);
   }
   switch (f) {
-    case Q4K: case Q5K: case Q3K: case IQ4NL: case Q80: case Q2K: case Q40: case Q41: case Q50: case Q51: case MXFP4:
+    case Q4K: case Q4KU: case Q5K: case Q3K: case IQ4NL: case Q80: case Q2K: case Q40: case Q41: case Q50: case Q51: case MXFP4:
       return std::uniform_real_distribution<float>(0.0005f, 0.004f);
     case IQ4XS: return std::uniform_real_distribution<float>(0.00002f, 0.00015f);
     case Q6K: return std::uniform_real_distribution<float>(0.00002f, 0.0001f);
@@ -463,7 +471,7 @@ inline void groupPack(Fmt f, const uint8_t *row, uint32_t g, float vals[32], uin
     return;
   }
   switch (f) {
-    case Q4K: {
+    case Q4K: case Q4KU: {
       const uint8_t *q = blk + 16 + (j / 2) * 32;
       const int sh = (j % 2) * 4;
       uint16_t d16, m16; memcpy(&d16, blk, 2); memcpy(&m16, blk + 2, 2);
@@ -734,6 +742,11 @@ inline void metaPack(Fmt f, const uint8_t *row, uint32_t unit, uint8_t *dst) {
     case Q3K: memcpy(dst, blk + kQ3KD, 2); dst[2] = dst[3] = 0; memcpy(dst + 4, blk + kQ3KScales, 12); return;
     case Q2K: memcpy(dst, blk + kQ2KD, 4); memcpy(dst + 4, blk, 16); return;
     case IQ1M: memcpy(dst, blk + kIQ1MScales, 8); return;
+    case Q4KU: {
+      uint16_t d16, m16; memcpy(&d16, blk, 2); memcpy(&m16, blk + 2, 2);
+      const float sm[2] = {h2f(d16) * float(blk[4] & 63u), -h2f(m16) * float(blk[8] & 63u)};
+      memcpy(dst, sm, 8); return;
+    }
     case BF16: case F16: case BF1664: case F1664: {   // the repack's g
       const float g = 1.0f; memcpy(dst, &g, 4); return;
     }

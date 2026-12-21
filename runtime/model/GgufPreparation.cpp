@@ -96,7 +96,8 @@ bool readsCodeColumns(const gguf::TensorRows &rows) {
 // fractional_q4 tensor.
 const QuantFormat &nativeFormat(const gguf::TensorRows &rows) {
   const uint32_t format = gguf_format_of(rows.type);
-  if (rowReader(rows) == RowReader::Fractional ? format != GGUF_FMT_Q4K : !gguf::safetensorsFormat(format))
+  if (rowReader(rows) == RowReader::Fractional ? (format != GGUF_FMT_Q4K && format != GGUF_FMT_Q4KU)
+                                               : !gguf::safetensorsFormat(format))
     throw GgufError("not a format the loader builds: " + rows.name);
   return kQuantFormats[format];
 }
@@ -251,8 +252,9 @@ void readSafetensorsRows(const gguf::TensorRows &rows, uint64_t start, uint64_t 
 // scale and bias are stored as BF16. The loops have no early exit, so they
 // vectorize; the sign of a zero minimum or maximum, which the order of a
 // vector reduction may change, does not reach any output.
+template <size_t Group>
 void quantizeGroup(const uint8_t *weights, uint8_t *block) {
-  std::array<float, 64> w;
+  std::array<float, Group> w;
   bool finite = true;
   for (size_t i = 0; i < w.size(); ++i) {
     uint16_t bits;
@@ -277,7 +279,7 @@ void quantizeGroup(const uint8_t *weights, uint8_t *block) {
     step = edge / q0;
     offset = edge;
   }
-  std::array<uint8_t, 64> code;
+  std::array<uint8_t, Group> code;
   for (size_t i = 0; i < w.size(); ++i)
     code[i] = static_cast<uint8_t>(std::clamp(std::round((w[i] - offset) / step), 0.0F, 15.0F));
   const uint16_t scale = roundBfloat16(step), bias = roundBfloat16(offset);
@@ -286,22 +288,29 @@ void quantizeGroup(const uint8_t *weights, uint8_t *block) {
   for (size_t i = 0; i < w.size(); i += 2) block[4 + i / 2] = static_cast<uint8_t>(code[i] | code[i + 1] << 4);
 }
 
-// Native af4g64 bytes [column, column + span) of `count` rows of a BF16
-// weight from source row `start` on, back to back, each group quantized as
+// Native af4g64 or af4g128 bytes [column, column + span) of `count` rows of a
+// BF16 weight from source row `start` on, back to back, each group quantized as
 // MLX's affine quantization rounds it. One read per run of rows when they are
 // read whole, else per row.
 void quantizeRows(const gguf::TensorRows &rows, uint64_t start, uint64_t count, uint64_t column, uint64_t span,
                   uint8_t *to) {
-  const QuantFormat &format = kQuantFormats[GGUF_FMT_AF4G64];
-  if (gguf_format_of(rows.type) != GGUF_FMT_AF4G64 || column % format.block_bytes || span % format.block_bytes)
-    throw GgufError("a BF16 weight is quantized into whole af4g64 groups: " + rows.name);
+  const uint32_t id = gguf_format_of(rows.type);
+  if (id != GGUF_FMT_AF4G64 && id != GGUF_FMT_AF4G128)
+    throw GgufError("a BF16 weight is quantized into whole af4g64 or af4g128 groups: " + rows.name);
+  const QuantFormat &format = kQuantFormats[id];
+  if (column % format.block_bytes || span % format.block_bytes)
+    throw GgufError("a BF16 weight is quantized into whole af4g64 or af4g128 groups: " + rows.name);
   const uint64_t groupBytes = format.block_elements * 2, groups = rows.rowBytes / format.block_bytes;
   const uint64_t perRead = span == rows.rowBytes ? count : 1, spanGroups = span / format.block_bytes;
   std::vector<uint8_t> weights(perRead * spanGroups * groupBytes);
   for (uint64_t row = 0; row < count; row += perRead) {
     rows.safetensors.bfloat16->read(((start + row) * groups + column / format.block_bytes) * groupBytes, weights);
-    for (uint64_t group = 0; group < perRead * spanGroups; ++group)
-      quantizeGroup(weights.data() + group * groupBytes, to + row * span + group * format.block_bytes);
+    for (uint64_t group = 0; group < perRead * spanGroups; ++group) {
+      const uint8_t *src = weights.data() + group * groupBytes;
+      uint8_t *dst = to + row * span + group * format.block_bytes;
+      if (id == GGUF_FMT_AF4G128) quantizeGroup<128>(src, dst);
+      else quantizeGroup<64>(src, dst);
+    }
   }
 }
 
@@ -1063,7 +1072,7 @@ void addDecodedChunks(metal::MetalBackend &backend, const metal::MetalBuffer &im
 namespace {
 
 // Which format a tensor's values are asked to be exactly (exactly).
-enum class Exactly : uint8_t { Mxfp8, Bfloat16 };
+enum class Exactly : uint8_t { Mxfp8, Bfloat16, UniformQ4K };
 
 // Whether every run of `run` of a tensor's `values` values of `valueBytes`
 // bytes at data offset `offset` of `file` holds `exact`'s question, read in
@@ -1121,6 +1130,25 @@ bool exactlyBfloat16(const WeightSource &file, uint64_t offset, uint64_t values)
     float value;
     std::memcpy(&value, bytes, 4);
     return exactBfloat16(value).has_value();
+  });
+}
+
+bool exactlyUniformQ4K(const WeightSource &file, uint64_t offset, uint64_t blocks) {
+  // All 8 sub-blocks of a block_q4_K share one 6-bit (sc, mn) pair iff the 12
+  // scale bytes at bytes 4..15 equal:
+  //   b0 = sc | ((sc >> 4) << 6) repeated at 4..7,
+  //   b1 = mn | ((mn >> 4) << 6) repeated at 8..11,
+  //   b2 = (sc & 15) | ((mn & 15) << 4) repeated at 12..15.
+  return exactly(file, offset, blocks, kQ4KBlockBytes, 1, Exactly::UniformQ4K, [](const uint8_t *blk) {
+    const uint8_t sc = blk[4] & 63u, mn = blk[8] & 63u;
+    const uint8_t b0 = static_cast<uint8_t>(sc | ((sc >> 4) << 6));
+    const uint8_t b1 = static_cast<uint8_t>(mn | ((mn >> 4) << 6));
+    const uint8_t b2 = static_cast<uint8_t>((sc & 15u) | ((mn & 15u) << 4));
+    uint32_t w0, w1, w2;
+    std::memcpy(&w0, blk + 4, 4);
+    std::memcpy(&w1, blk + 8, 4);
+    std::memcpy(&w2, blk + 12, 4);
+    return w0 == uint32_t{b0} * 0x01010101u && w1 == uint32_t{b1} * 0x01010101u && w2 == uint32_t{b2} * 0x01010101u;
   });
 }
 

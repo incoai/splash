@@ -138,6 +138,17 @@ struct FmtQ4K {
   static uint4 codes(Chunk q) { return quant_nibble_pairs(q); }
   static QuantCoef coef(Meta hdr, ushort j) { return quant_k4_coef(hdr, j); }
 };
+// Uniform Q4_K: plane0 4-bit codes as Q4_K's; meta float2(d * sc, -dmin * mn) shared across all 256 weights.
+struct FmtQ4KU {
+  QUANT_FORMAT(GGUF_FMT_Q4KU, QuantLinear, 0, 256, false);
+  typedef FmtQ4K::Payload Payload; typedef FmtQ4K::Chunk Chunk; typedef float2 Meta;
+  static Payload load(device uchar *p0, device uchar *p1) { return FmtQ4K::load(p0, p1); }
+  static Meta loadMeta(device uchar *m) { return *((device float2 *)m); }
+  static Chunk chunk(Payload w, ushort c) { return FmtQ4K::chunk(w, c); }
+  static Chunk loadChunk(device uchar *p0, device uchar *p1, ushort c) { return FmtQ4K::loadChunk(p0, p1, c); }
+  static uint4 codes(Chunk q) { return FmtQ4K::codes(q); }
+  static QuantCoef coef(Meta mt, ushort) { return {float2(mt.x), float2(mt.y)}; }
+};
 // Q5_K: plane0 low 4 bits, plane1 the fifth bits (byte c = chunk c); meta as Q4_K.
 struct FmtQ5K {
   QUANT_FORMAT(GGUF_FMT_Q5K, QuantLinear, 0, 32, false);
@@ -641,7 +652,7 @@ QUANT_ZERO_POINT_GROUPS(4) QUANT_ZERO_POINT_GROUPS(8)
   X(FmtAF8G32, af8g32) X(FmtAF8G64, af8g64) X(FmtAF8G128, af8g128) X(FmtNVFP4, nvfp4) X(FmtFP8, fp8)            \
   X(FmtQ50, q50) X(FmtQ51, q51) X(FmtBF16, bf16) X(FmtQ20, q20) X(FmtNVFP464, nvfp464) X(FmtMXFP8, mxfp8)      \
   X(FmtBF1664, bf1664) X(FmtFP8128, fp8128) X(FmtZP4G32, zp4g32) X(FmtZP4G64, zp4g64) X(FmtZP4G128, zp4g128)   \
-  X(FmtZP8G32, zp8g32) X(FmtZP8G64, zp8g64) X(FmtZP8G128, zp8g128)
+  X(FmtZP8G32, zp8g32) X(FmtZP8G64, zp8g64) X(FmtZP8G128, zp8g128) X(FmtQ4KU, q4ku)
 #define QUANT_FORMATS(X) QUANT_REGISTER_FORMATS(X) X(FmtF16, f16) X(FmtF1664, f1664)
 // Those of 8 bits a weight and more (quant_wide_format).
 #define QUANT_WIDE_FORMATS(X)                                                                                       \

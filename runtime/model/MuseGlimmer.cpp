@@ -34,7 +34,7 @@ MuseGlimmerWeights loadMuseGlimmerWeights(metal::MetalBackend &backend, MuseGlim
           // wider decode. Keep the Q4_K QKV reduction across batches.
           auto &qkv = layer.mixer.inputProjection;
           qkv.keepDecodeMatrix = std::ranges::any_of(qkv.blocks().segments, [](const auto &segment) {
-            return segment.formatId == GGUF_FMT_Q4K;
+            return segment.formatId == GGUF_FMT_Q4K || segment.formatId == GGUF_FMT_Q4KU;
           });
           layer.attentionPostNorm = format.norm(file, hidden, "attention-post-norm", layout.postNormEpsilon);
           layer.ffnNorm = format.norm(file, hidden, "ffn-norm");

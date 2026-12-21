@@ -31,9 +31,11 @@ public:
     image_.copy({name, ggml::kBF16, tensor.offset, 1, tensor.bytes, {}, tensor.file});
   }
 
-  // A projection of `columns` inputs: its parts' rows in order, af4g64 planes.
+  // A projection of `columns` inputs: af4g128 planes from 1024 inputs when 128
+  // divides `columns` (4.25 vs 4.5 bits/weight), else af4g64.
   void projection(std::initializer_list<std::pair<std::string, uint64_t>> parts, uint64_t columns) {
-    const QuantFormat &format = kQuantFormats[GGUF_FMT_AF4G64];
+    const uint32_t fmt = columns >= 1024 && columns % 128 == 0 ? GGUF_FMT_AF4G128 : GGUF_FMT_AF4G64;
+    const QuantFormat &format = kQuantFormats[fmt];
     std::vector<gguf::TensorRows> sources;
     uint64_t rows = 0;
     for (const auto &[name, count] : parts) {
@@ -42,7 +44,7 @@ public:
                          {.bfloat16 = &tensor}});
       rows += count;
     }
-    gguf::Repack repack = image_.planes(GGUF_FMT_AF4G64, rows, columns, parts.begin()->first);
+    gguf::Repack repack = image_.planes(fmt, rows, columns, parts.begin()->first);
     repack.sources = std::move(sources);
     image_.repack(std::move(repack));
   }

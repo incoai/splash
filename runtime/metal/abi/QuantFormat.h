@@ -166,7 +166,10 @@
 #define GGUF_FMT_ZP8G32 52u
 #define GGUF_FMT_ZP8G64 53u
 #define GGUF_FMT_ZP8G128 54u
-#define GGUF_FMT_COUNT 55u
+// Q4_K with one shared (sc, mn) across all 8 sub-blocks: plane0 4-bit codes as Q4_K's;
+// meta float2(d * sc, -dmin * mn) per 256-weight superblock (8 bytes, bit-exact).
+#define GGUF_FMT_Q4KU 55u
+#define GGUF_FMT_COUNT 56u
 
 // The tensor type an image descriptor names for an MLX affine format: no GGUF
 // type is of this form.
@@ -188,6 +191,8 @@
 // "F164"), whose native blocks are 64 of a GGUF tensor's 16-bit values.
 #define QUANT_BF1664_TYPE 0x42463634u
 #define QUANT_F1664_TYPE 0x46313634u
+// Loader type for Q4_K whose 8 sub-blocks share one (sc, mn) pair ("Q4KU").
+#define QUANT_Q4KU_TYPE 0x51344B55u
 // Byte offsets in NVFP4's native block (its scales at 0) and FP8's (its g at 0,
 // as FP8_128's).
 #define QUANT_NVFP4_G 16u
@@ -269,6 +274,8 @@ QUANT_CONSTANT QuantFormat kQuantFormats[GGUF_FMT_COUNT] = {
     {QUANT_ZERO_POINT_TYPE(8, 32), 32, 36, 32, 0, 4, 1, "zp8g32"},
     {QUANT_ZERO_POINT_TYPE(8, 64), 64, 68, 32, 0, 4, 2, "zp8g64"},
     {QUANT_ZERO_POINT_TYPE(8, 128), 128, 132, 32, 0, 4, 4, "zp8g128"},
+    // Uniform Q4_K: native block_q4_K input (144 bytes), compacted meta float2(s, m) (8 bytes).
+    {QUANT_Q4KU_TYPE, 256, 144, 16, 0, 8, 8, "q4ku"},
 };
 
 // The format that stores a GGUF tensor type (or a loader's);
@@ -305,7 +312,8 @@ inline constexpr uint32_t quant_affine_bits(uint32_t format) { return (kQuantFor
 inline constexpr bool quant_loader_format(uint32_t format) {
   return quant_affine_format(format) || format == GGUF_FMT_NVFP4 || format == GGUF_FMT_NVFP464 ||
          format == GGUF_FMT_FP8 || format == GGUF_FMT_FP8128 || format == GGUF_FMT_MXFP8 ||
-         format == GGUF_FMT_BF1664 || format == GGUF_FMT_F1664 || quant_zero_point_format(format);
+         format == GGUF_FMT_BF1664 || format == GGUF_FMT_F1664 || quant_zero_point_format(format) ||
+         format == GGUF_FMT_Q4KU;
 }
 // Whether a format is FP8 of either block size: E4M3 values under an FP32 g
 // per native block.

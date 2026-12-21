@@ -72,12 +72,16 @@ void writeGgufImage(metal::MetalBackend &backend, const metal::MetalBuffer &imag
 // is a BF16 value (exactBfloat16), read as exactlyMxfp8 reads: a start's
 // gguf::PlanOptions::exactlyBfloat16.
 [[nodiscard]] bool exactlyBfloat16(const WeightSource &file, uint64_t offset, uint64_t values);
+// Whether every Q4_K superblock of `blocks` blocks at data offset `offset` of `file`
+// repeats one (sc, mn) pair across all eight 32-weight sub-blocks (lossless compaction to Q4KU).
+[[nodiscard]] bool exactlyUniformQ4K(const WeightSource &file, uint64_t offset, uint64_t blocks);
 // `options` with the readers of the values a start's plan holds exactly in
-// fewer bytes (exactlyMxfp8, exactlyBfloat16), which its sizing and its load
+// fewer bytes (exactlyMxfp8, exactlyBfloat16, exactlyUniformQ4K), which its sizing and its load
 // plan with alike.
 [[nodiscard]] inline gguf::PlanOptions readingValues(gguf::PlanOptions options) {
   options.exactlyMxfp8 = exactlyMxfp8;
   options.exactlyBfloat16 = exactlyBfloat16;
+  options.exactlyUniformQ4K = exactlyUniformQ4K;
   return options;
 }
 

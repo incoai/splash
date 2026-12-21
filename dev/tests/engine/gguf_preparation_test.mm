@@ -922,8 +922,9 @@ void checkDenseTarget(MetalBackend &backend, const std::filesystem::path &direct
     check(blockProjection(layer.gateProjection, layout.intermediateSize, hidden, {layout.intermediateSize}) &&
               layer.gateProjection.blocks().segments.front().formatId == GGUF_FMT_F16,
           at + "gate F16 block projection");
+    const uint32_t upFormat = layer.upProjection.blocks().segments.front().formatId;
     check(blockProjection(layer.upProjection, layout.intermediateSize, hidden, {layout.intermediateSize}) &&
-              layer.upProjection.blocks().segments.front().formatId == GGUF_FMT_Q4K,
+              (upFormat == GGUF_FMT_Q4K || upFormat == GGUF_FMT_Q4KU),
           at + "up Q4_K block projection");
     check(blockProjection(layer.downProjection, hidden, layout.intermediateSize, {hidden}),
           at + "down block projection");
@@ -2840,6 +2841,44 @@ void checkInkling2Checkpoints(MetalBackend &backend, const std::filesystem::path
         "its other calls as BF16 rows");
 }
 
+void checkUniformQ4K(MetalBackend &backend, const std::filesystem::path &directory) {
+  std::mt19937 rng(4242);
+  constexpr uint32_t kRows = 64, kCols = 256;
+  const std::vector<uint8_t> uniform = makeNative(Q4KU, kRows, kCols, rng);
+  std::vector<uint8_t> mixed = uniform;
+  mixed[5] ^= 1u; // flip one scale bit in sub-block 1 of block 0
+  const auto writeAndCheck = [&](const std::string &name, const std::vector<uint8_t> &bytes) {
+    const auto path = directory / name;
+    splash::test::writeFile(path, bytes);
+    const model::WeightSource source(path);
+    return model::exactlyUniformQ4K(source, 0, bytes.size() / kQuantFormats[GGUF_FMT_Q4K].block_bytes);
+  };
+  check(writeAndCheck("uniform-q4k.bin", uniform), "uniform Q4_K superblocks are detected as uniform");
+  check(!writeAndCheck("mixed-q4k.bin", mixed), "non-uniform Q4_K superblocks are rejected by one flipped scale bit");
+  std::vector<float> refQ4K, refQ4KU;
+  const Packed packedQ4K = repack(Q4K, uniform, kRows, kCols, &refQ4K);
+  const Packed packedQ4KU = repack(Q4KU, uniform, kRows, kCols, &refQ4KU);
+  check(refQ4K == refQ4KU && packedQ4K.w0 == packedQ4KU.w0 && packedQ4KU.meta.size() * 2 == packedQ4K.meta.size(),
+        "Q4KU keeps Q4_K's values and plane0 while halving meta bytes");
+  // Verify GPU repack of Q4KU matches CPU reference byte-for-byte.
+  const auto path = directory / "gpu-q4ku.bin";
+  splash::test::writeFile(path, uniform);
+  const model::WeightSource source(path);
+  model::gguf::ImageBuilder builder("q4ku-test.bin", 0, 0);
+  model::gguf::Repack r = builder.planes(GGUF_FMT_Q4KU, kRows, kCols, "q4ku");
+  r.sources.push_back({"q4ku", QUANT_Q4KU_TYPE, 0, kRows, rowBytes(Q4KU, kCols), {}, &source});
+  builder.repack(std::move(r));
+  const model::gguf::Image plan = builder.finish();
+  const splash::metal::MetalBuffer image =
+      backend.allocateBuffer(plan.bytes, splash::metal::BufferStorage::Shared, "q4ku-test");
+  model::writeGgufImage(backend, image, plan);
+  const auto *bytes = static_cast<const uint8_t *>(image.contents());
+  const model::gguf::Repack &rp = plan.repacks.front();
+  check(!std::memcmp(bytes + rp.plane0, packedQ4KU.w0.data(), packedQ4KU.w0.size()) &&
+            !std::memcmp(bytes + rp.meta, packedQ4KU.meta.data(), packedQ4KU.meta.size()),
+        "GPU Q4KU repack matches CPU reference plane0 and compacted float2 meta byte-for-byte");
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -2866,6 +2905,7 @@ int main(int argc, char **argv) {
             });
     guarded("preparation of quantized routers", [&] { checkQuantizedRouter(backend, directory.path()); });
     guarded("preparation of F32 tensors of BF16's values", [&] { checkBfloat16Values(backend, directory.path()); });
+    guarded("uniform Q4_K detection and compaction", [&] { checkUniformQ4K(backend, directory.path()); });
     guarded("preparation of BF16 experts", [&] { checkFloatExperts(backend, directory.path()); });
     guarded("preparation of quantized alpha/beta", [&] { checkQuantizedAlphaBeta(backend, directory.path()); });
     guarded("llama.cpp NVFP4", [&] { checkGgufNvfp4(backend, directory.path()); });

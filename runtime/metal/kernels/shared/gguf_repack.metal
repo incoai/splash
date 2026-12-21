@@ -117,6 +117,21 @@ static inline void gguf_repack_group(device const uchar *row, uint fmt, uint G, 
     case GGUF_FMT_Q4K:
       gguf_repack_k_words(blk, 16, false, j, out0, out1, meta);
       break;
+    case GGUF_FMT_Q4KU: {
+      device const uint *qs = (device const uint *)(blk + 16 + (j / 2) * 32);
+      uint4 pairs;
+      for (uint c = 0; c < 4; ++c)
+        pairs[c] = gguf_nibble_pairs((qs[c] >> (4 * (j % 2))) & 0x0F0F0F0Fu) |
+                   gguf_nibble_pairs((qs[4 + c] >> (4 * (j % 2))) & 0x0F0F0F0Fu) << 8;
+      *(device uint4 *)out0 = pairs;
+      if (j == 0) {
+        const uint w0 = ((device const uint *)blk)[0];
+        const half d = as_type<half>(ushort(w0 & 0xFFFFu)), dmin = as_type<half>(ushort(w0 >> 16));
+        const uint sc = blk[4] & 63u, mn = blk[8] & 63u;
+        *(device float2 *)meta = float2(float(d) * float(sc), -float(dmin) * float(mn));
+      }
+      break;
+    }
     case GGUF_FMT_Q5K:
       gguf_repack_k_words(blk, 48, true, j, out0, out1, meta);
       break;

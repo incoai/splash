@@ -320,6 +320,7 @@ struct PlanOptions {
   Float16Weights weights = Float16Weights::Published;
   std::function<bool(const WeightSource &file, uint64_t offset, uint64_t values, uint32_t type)> exactlyMxfp8{};
   std::function<bool(const WeightSource &file, uint64_t offset, uint64_t values)> exactlyBfloat16{};
+  std::function<bool(const WeightSource &file, uint64_t offset, uint64_t blocks)> exactlyUniformQ4K{};
   std::span<const IntegerScheme> integerSchemes{}; // sorted by module, empty names first (checkpoint defaults)
 };
 

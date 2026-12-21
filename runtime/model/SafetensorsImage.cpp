@@ -1103,7 +1103,8 @@ private:
     source.codes = &require(module + ".weight_packed", {"U8"}, {rows, columns / 2});
     source.scales = &require(module + ".weight_scale", {"F16"}, {rows, columns / group});
     source.offsets = &require(module + ".weight_offset", {"F16"}, {rows, columns / group});
-    return {module, kQuantFormats[GGUF_FMT_Q4K].ggml_type, 0, rows, ggufRowBytes(kQuantFormats[GGUF_FMT_Q4K], columns),
+    const uint32_t format = options_.exactlyUniformQ4K ? GGUF_FMT_Q4KU : GGUF_FMT_Q4K;
+    return {module, kQuantFormats[format].ggml_type, 0, rows, ggufRowBytes(kQuantFormats[format], columns),
             {}, source.codes->file, source};
   }
 
