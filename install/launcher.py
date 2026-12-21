@@ -896,7 +896,7 @@ def parse_args(argv=None):
         action="append",
         metavar="DRAFT",
         help="override the family's default DFlash2 draft with a repository or local "
-        "directory containing BF16 draft weights (a local directory with --model-dir); "
+        "directory containing compatible draft weights (a local directory with --model-dir); "
         "for Hy4-flash, its DFly2 GGUF, the Hy4-flash GGUF a target without an MTP "
         "block borrows one from, or none to decode without a draft (repeatable "
         "for Hy4-flash, to name its DFly2 draft and that GGUF)",

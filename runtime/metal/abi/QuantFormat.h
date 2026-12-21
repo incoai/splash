@@ -169,6 +169,8 @@
 #define GGUF_FMT_COUNT 55u
 // Stored-row format only. Never indexes the projection format table.
 #define GGUF_ROW_F8_E4M3 0xfffffffeu
+// Dispatch only. Q4_K whose eight subgroups all have the same coefficients.
+#define GGUF_FMT_Q4K_UNIFORM 0x100u
 
 // The tensor type an image descriptor names for an MLX affine format: no GGUF
 // type is of this form.

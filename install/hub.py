@@ -52,8 +52,9 @@ def take_system_proxy(environment=os.environ):
     it, in an environment that names none: the Hub's clients, httpx and
     hf-xet, take their proxy from the environment alone, so without it a Mac
     that reaches the Hub only through that proxy cannot download. Loopback and
-    the hosts the system exempts stay direct (no_proxy). An environment that
-    names a proxy, or a Mac without one, is left as it is."""
+    the hosts the system exempts stay direct (no_proxy), but for the entries
+    httpx cannot read (_no_proxy_entry). An environment that names a proxy, or
+    a Mac without one, is left as it is."""
     if any(
         value and name.lower() in PROXY_VARIABLES for name, value in environment.items()
     ):
@@ -71,15 +72,36 @@ def take_system_proxy(environment=os.environ):
         return
     for scheme, url in named.items():
         environment[f"{scheme}_proxy"] = url
-    exempt = [
-        h
-        for h in (
-            environment.get("no_proxy") or environment.get("NO_PROXY") or ""
-        ).split(",")
-        if h
-    ]
-    exempt += [h for h in (*DIRECT_HOSTS, *exceptions) if h not in exempt]
-    environment["no_proxy"] = ",".join(exempt)
+    inherited = environment.get("no_proxy") or environment.get("NO_PROXY") or ""
+    hosts = ",".join((inherited, *DIRECT_HOSTS, *exceptions)).split(",")
+    entries = filter(None, map(_no_proxy_entry, hosts))
+    environment["no_proxy"] = ",".join(dict.fromkeys(entries))
+
+
+def _no_proxy_entry(entry):
+    """entry as httpx reads it in no_proxy, an IPv6 address without its
+    brackets, or None where httpx cannot: it makes each entry a URL pattern,
+    and one it cannot parse, as an IPv6 network (fe80::/10), fails every
+    client it builds."""
+    # Imported here for the start that needs no request (Repository.resolve).
+    import ipaddress
+
+    import httpx
+
+    entry = entry.strip()
+    address = entry[1:-1] if entry.startswith("[") and entry.endswith("]") else entry
+    try:
+        ipaddress.IPv6Address(address)
+    except ValueError:
+        pattern = entry if "://" in entry else f"all://*{entry}"
+    else:
+        entry, pattern = address, f"all://[{address}]"
+    try:
+        # The client reads the host too, which decodes a punycode name.
+        httpx.URL(pattern).host
+    except (httpx.InvalidURL, UnicodeError):
+        return None
+    return entry
 
 
 # Seconds between two measurements of a download's progress.

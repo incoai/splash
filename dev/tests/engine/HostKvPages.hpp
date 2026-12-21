@@ -29,15 +29,15 @@ public:
   void setForm(uint32_t page, kv::PageForm form) { forms_.at(page) = form; }
 
   [[nodiscard]] kv::SlotFormat::LayerSpans layerSpans(uint32_t page, uint32_t layer) const {
-    return slotSpans(page, layout_.slot(layer));
+    return slotSpans(page, layout_.slot(layer), layout_.forLayer(layer));
   }
-  [[nodiscard]] kv::SlotFormat::LayerSpans slotSpans(uint32_t page, uint32_t slot) const {
-    std::byte *at = bytes_.data() + page * layout_.bytesPerModelPage() + slot * layout_.bytesPerLayerPage();
+  [[nodiscard]] kv::SlotFormat::LayerSpans slotSpans(uint32_t page, uint32_t slot, kv::Layout physical) const {
+    std::byte *at = bytes_.data() + page * layout_.bytesPerModelPage() + slot * physical.bytesPerLayerPage();
     kv::SlotFormat::LayerSpans result;
     for (uint32_t tensor = SPLASH_KV_KEYS; tensor <= SPLASH_KV_VALUE_SCALES; ++tensor) {
-      const uint64_t bytes = splash_kv_page_bytes(static_cast<uint32_t>(layout_.dataBytesPerLayerPage()),
-                                                  static_cast<uint32_t>(layout_.valueBytesPerLayerPage()),
-                                                  static_cast<uint32_t>(layout_.scaleBytesPerLayerPage()), tensor);
+      const uint64_t bytes = splash_kv_page_bytes(static_cast<uint32_t>(physical.dataBytesPerLayerPage()),
+                                                  static_cast<uint32_t>(physical.valueBytesPerLayerPage()),
+                                                  static_cast<uint32_t>(physical.scaleBytesPerLayerPage()), tensor);
       result[tensor] = {at, bytes};
       at += bytes;
     }
@@ -54,7 +54,7 @@ public:
   [[nodiscard]] std::vector<std::span<std::byte>> spans(uint32_t page) const {
     std::vector<std::span<std::byte>> result;
     for (uint32_t slot = 0; slot < layout_.regions(form(page)); ++slot)
-      for (const std::span<std::byte> tensor : slotSpans(page, slot))
+      for (const std::span<std::byte> tensor : slotSpans(page, slot, layout_))
         if (!tensor.empty()) result.push_back(tensor);
     const std::vector<std::span<std::byte>> index = indexSpans(page);
     result.insert(result.end(), index.begin(), index.end());

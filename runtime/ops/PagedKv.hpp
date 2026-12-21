@@ -25,18 +25,19 @@ enum class Format : uint32_t {
   Int8 = 1,
   BFloat16 = 2,
   Nvfp4 = 3,
-  Rotated8 = 4,
-  RotatedK8V4 = 5,
-  Rotated4 = 6,
+  Q4 = 4,
+  Rotated8 = 5,
+  RotatedK8V4 = 6,
+  Rotated4 = 7,
 };
 
 // What a format is, its row of kFormatFacts: the name its options, status
 // and caches give it; its kernels' name prefix (ops::kernelFormat); the bits
 // a value of keys or values takes in their planes; its scales, one fp32 per
-// (KV head, token) of each tensor (tokenScaleBytes) or one byte per
-// scaleBlock dimensions of it, or none; whether it stores values token-major
-// alone; the quantization and scale type /status reports and the storage its
-// cache identity names, with values token-major and dimension-major.
+// (KV head, token) of each tensor (tokenScaleBytes) or blockScaleBytes per
+// scaleBlock dimensions, or none. The two storage names identify its
+// cache with token-major and dimension-major values. An empty name rules
+// out that order.
 // Every format fact is read here, never by comparing formats, so that a
 // format is a row (the kernels' side: kv_paging.h SplashKvFormat).
 //
@@ -68,34 +69,40 @@ struct FormatFacts final {
   uint32_t dataBits;
   uint32_t tokenScaleBytes;
   uint32_t scaleBlock;
-  bool tokenMajorValuesOnly;
   std::string_view quantization;
   std::string_view scaleType;
   std::string_view storageTokenMajor;
   std::string_view storageDimensionMajor;
+  uint32_t blockScaleBytes = 0;
+  // A format trained on the full layers alone can leave windowed layers unquantized.
+  std::optional<Format> windowFormat = std::nullopt;
   uint32_t valueBits = 0;
   bool rotated = false;
   uint32_t codeGroup = 0;
 };
 inline constexpr std::array kFormatFacts{
-    FormatFacts{Format::Int8, "int8", "q8", 8, sizeof(float), 0, false, "symmetric_int8", "float32",
+    FormatFacts{Format::Int8, "int8", "q8", 8, sizeof(float), 0, "symmetric_int8", "float32",
                 "q8s8_f32_scale_per_token_head_k_token_major_v_token_major",
                 "q8s8_f32_scale_per_token_head_k_token_major_v_dimension_major"},
-    FormatFacts{Format::BFloat16, "bf16", "bf16", 16, 0, 0, false, "none", "none", "bf16_k_token_major_v_token_major",
+    FormatFacts{Format::BFloat16, "bf16", "bf16", 16, 0, 0, "none", "none", "bf16_k_token_major_v_token_major",
                 "bf16_k_token_major_v_dimension_major"},
-    FormatFacts{Format::Nvfp4, "nvfp4", "nvfp4", 4, 0, 16, true, "e2m1_block16", "float8_e4m3",
-                "e2m1_e4m3_scale_per_16_k_token_major_v_token_major", ""},
-    FormatFacts{Format::Rotated8, "rot8", "r8", 8, sizeof(float), 0, false, "rotated_symmetric_int8", "float32",
+    FormatFacts{Format::Nvfp4, "nvfp4", "nvfp4", 4, 0, 16, "e2m1_block16", "float8_e4m3",
+                "e2m1_e4m3_scale_per_16_k_token_major_v_token_major", "", 1},
+    FormatFacts{Format::Q4, "q4_gs32_zpf16", "q4", 4, 0, 32, "affine_int4_group32", "float16", "",
+                "q4_gs32_zpf16_k_token_major_v_dimension_major_window_bf16", 4, Format::BFloat16},
+    FormatFacts{Format::Rotated8, "rot8", "r8", 8, sizeof(float), 0, "rotated_symmetric_int8", "float32",
                 "rotated_q8s8_f32_scale_per_token_head_k_token_major_v_token_major",
-                "rotated_q8s8_f32_scale_per_token_head_k_token_major_v_dimension_major", 0, true, 0},
-    FormatFacts{Format::RotatedK8V4, "rot-k8v4", "rk8v4", 8, sizeof(float), 0, false,
+                "rotated_q8s8_f32_scale_per_token_head_k_token_major_v_dimension_major", 0, std::nullopt, 0, true,
+                0},
+    FormatFacts{Format::RotatedK8V4, "rot-k8v4", "rk8v4", 8, sizeof(float), 0,
                 "rotated_symmetric_int8_keys_4bit_group32_values", "float32",
                 "rotated_k_q8s8_v_q4_i8_factor_per_32_f32_scale_per_token_head_k_token_major_v_token_major",
-                "rotated_k_q8s8_v_q4_i8_factor_per_32_f32_scale_per_token_head_k_token_major_v_dimension_major", 4,
-                true, 32},
-    FormatFacts{Format::Rotated4, "rot4", "r4", 4, sizeof(float), 0, false, "rotated_symmetric_4bit_group32", "float32",
+                "rotated_k_q8s8_v_q4_i8_factor_per_32_f32_scale_per_token_head_k_token_major_v_dimension_major", 0,
+                std::nullopt, 4, true, 32},
+    FormatFacts{Format::Rotated4, "rot4", "r4", 4, sizeof(float), 0, "rotated_symmetric_4bit_group32", "float32",
                 "rotated_q4_i8_factor_per_32_f32_scale_per_token_head_k_token_major_v_token_major",
-                "rotated_q4_i8_factor_per_32_f32_scale_per_token_head_k_token_major_v_dimension_major", 0, true, 32},
+                "rotated_q4_i8_factor_per_32_f32_scale_per_token_head_k_token_major_v_dimension_major", 0,
+                std::nullopt, 0, true, 32},
 };
 
 // A format's facts; nullptr for a value that names none.
@@ -165,6 +172,7 @@ inline constexpr Formats kAllFormats = [] {
   case Format::Rotated8: return "rotated_q8s8_f32_scale_per_token_128_bf16_rope_k_token_major";
   case Format::Rotated4: return "rotated_q4_i8_factor_per_32_f32_scale_per_token_128_bf16_rope_k_token_major";
   case Format::Nvfp4:
+  case Format::Q4:
   case Format::RotatedK8V4: break;
   }
   return "invalid";
@@ -172,8 +180,9 @@ inline constexpr Formats kAllFormats = [] {
 
 [[nodiscard]] constexpr std::string_view storageFormatName(Format format, bool valuesTokenMajor) noexcept {
   const FormatFacts *facts = formatFacts(format);
-  if (!facts || (!valuesTokenMajor && facts->tokenMajorValuesOnly)) return "invalid";
-  return valuesTokenMajor ? facts->storageTokenMajor : facts->storageDimensionMajor;
+  if (!facts) return "invalid";
+  const auto name = valuesTokenMajor ? facts->storageTokenMajor : facts->storageDimensionMajor;
+  return name.empty() ? "invalid" : name;
 }
 
 // Whether a format stores its heads rotated (FormatFacts::rotated): its
@@ -262,7 +271,7 @@ inline constexpr uint32_t kMaximumPhysicalTokens =
     SPLASH_MAXIMUM_PHYSICAL_KV_TOKENS;
 inline constexpr int32_t kQuantizedMinimum = -127;
 inline constexpr int32_t kQuantizedMaximum = 127;
-// Every tensor region of an extent starts on this boundary. The attention
+// In uniform layouts each tensor region starts on this boundary. The attention
 // kernels were tuned on it, and regions aligned to less cost Apple10's 35B
 // verify kernel a fixed ~25 µs per dispatch.
 inline constexpr uint64_t kExtentRegionAlignmentBytes = 64 * 1024;
@@ -353,15 +362,17 @@ struct Layout final {
   // layout's rows are read on every page, with no window: no reader selects
   // their blocks, so they never spill a block alone (spillable).
   [[nodiscard]] constexpr bool valid() const noexcept {
-    return attentionLayers && kvHeads && headDimension && validFormat(format) &&
+    const FormatFacts *facts = formatFacts(format);
+    return attentionLayers && kvHeads && headDimension && facts &&
            (!sharedKeyValue || format == Format::BFloat16 || latentRows()) && !windowTokens == !windowedLayers &&
            (!sharedKeyValue || (reads == Reads::EveryPage && !windowedLayers)) &&
-           (!formatFacts(format)->tokenMajorValuesOnly || valuesTokenMajor) &&
-           (!formatFacts(format)->scaleBlock || headDimension % formatFacts(format)->scaleBlock == 0) &&
-           (!rotated(format) || (sharedKeyValue ? latentRows() : SPLASH_KV_ROTATION_FITS(headDimension))) &&
+           !(valuesTokenMajor ? facts->storageTokenMajor : facts->storageDimensionMajor).empty() &&
+           (!facts->scaleBlock || headDimension % facts->scaleBlock == 0) &&
+           (!facts->rotated || (sharedKeyValue ? latentRows() : SPLASH_KV_ROTATION_FITS(headDimension))) &&
            (attentionLayers >= 64 || !(windowedLayers >> attentionLayers)) &&
            static_cast<uint32_t>(std::popcount(windowedLayers)) < attentionLayers &&
-           (!windowedLayers || !indexDimension) && (reads != Reads::SelectedBlocks || valuesTokenMajor) &&
+           (!windowedLayers || (!indexDimension && windowSlots())) &&
+           (reads != Reads::SelectedBlocks || valuesTokenMajor) &&
            (!indexDimension || reads == Reads::SelectedBlocks || sharedKeyValue);
   }
   [[nodiscard]] constexpr bool windowed(uint32_t layer) const noexcept {
@@ -376,7 +387,7 @@ struct Layout final {
     const auto windowedBelow = static_cast<uint32_t>(std::popcount(below));
     return windowed(layer) ? pageSlots() + windowedBelow : layer - windowedBelow;
   }
-  // A page holds one region of each of this many layers, its slots: the
+  // A base page holds one region of each of this many layers, its slots: the
   // layers no window bounds, every layer without a window. A block's K/V is
   // its base unit, one page of those layers, and with a window its window
   // unit, windowUnitPages() pages that hold the windowed layers in their
@@ -387,9 +398,28 @@ struct Layout final {
   [[nodiscard]] constexpr uint32_t pageSlots() const noexcept {
     return attentionLayers - static_cast<uint32_t>(std::popcount(windowedLayers));
   }
+  // Mixed blocks keep the same physical page size and pool for either component.
+  // The layer format changes only the number of window slots that fit on one page.
+  [[nodiscard]] constexpr bool mixed() const noexcept {
+    return windowedLayers && validFormat(format) && formatFacts(format)->windowFormat.has_value();
+  }
+  [[nodiscard]] constexpr Layout forPage(uint32_t page) const noexcept {
+    Layout result = *this;
+    if (page && mixed()) result.format = *formatFacts(format)->windowFormat;
+    return result;
+  }
+  [[nodiscard]] constexpr Layout forLayer(uint32_t layer) const noexcept {
+    return forPage(windowed(layer));
+  }
+  [[nodiscard]] constexpr uint32_t windowSlots() const noexcept {
+    if (!mixed()) return pageSlots();
+    const uint64_t slotBytes = forPage(1).bytesPerLayerPage();
+    return slotBytes ? static_cast<uint32_t>(bytesPerModelPage() / slotBytes) : 0;
+  }
   [[nodiscard]] constexpr uint32_t windowUnitPages() const noexcept {
-    const auto windowedCount = static_cast<uint32_t>(std::popcount(windowedLayers));
-    return windowedCount && pageSlots() ? (windowedCount + pageSlots() - 1) / pageSlots() : 0;
+    const uint32_t count = std::popcount(windowedLayers);
+    const uint32_t slots = windowSlots();
+    return count && slots ? (count + slots - 1) / slots : 0;
   }
   [[nodiscard]] constexpr uint32_t blockPages() const noexcept { return 1 + windowUnitPages(); }
   // The components of a block's K/V (Component): the base, and the window
@@ -399,12 +429,16 @@ struct Layout final {
   }
   // The page of a block that holds a layer, 0 its base unit's and j its
   // window unit's j-th, and the layer's slot there.
-  [[nodiscard]] constexpr uint32_t blockPage(uint32_t layer) const noexcept { return region(layer) / pageSlots(); }
-  [[nodiscard]] constexpr uint32_t slot(uint32_t layer) const noexcept { return region(layer) % pageSlots(); }
-  // The slots page `page` of a block holds a layer in.
+  [[nodiscard]] constexpr uint32_t blockPage(uint32_t layer) const noexcept {
+    return windowed(layer) ? 1 + (region(layer) - pageSlots()) / windowSlots() : 0;
+  }
+  [[nodiscard]] constexpr uint32_t slot(uint32_t layer) const noexcept {
+    return windowed(layer) ? (region(layer) - pageSlots()) % windowSlots() : region(layer);
+  }
   [[nodiscard]] constexpr uint32_t usedSlots(uint32_t page) const noexcept {
-    const uint32_t first = page * pageSlots();
-    return first < attentionLayers ? std::min(pageSlots(), attentionLayers - first) : 0;
+    if (!page) return pageSlots();
+    const uint32_t first = (page - 1) * windowSlots(), count = std::popcount(windowedLayers);
+    return first < count ? std::min(windowSlots(), count - first) : 0;
   }
   // The slot regions a page of the form holds: all of them, or none (Index).
   [[nodiscard]] constexpr uint32_t regions(PageForm form) const noexcept {
@@ -433,7 +467,7 @@ struct Layout final {
     return latentBits() && SPLASH_KV_LATENT_FITS(latent, latentBits());
   }
   // The values of a (KV head, token) each scale covers: a head's for INT8,
-  // a block's for NVFP4, none for BF16; a latent row's group of
+  // a block's for NVFP4 or Q4, none for BF16; a latent row's group of
   // SPLASH_KV_LATENT_GROUP for a shared key-value layout's latent rows.
   [[nodiscard]] constexpr uint32_t elementsPerScale() const noexcept {
     if (sharedKeyValue) return latentRows() ? SPLASH_KV_LATENT_GROUP : 0;
@@ -482,7 +516,7 @@ struct Layout final {
     const FormatFacts *facts = formatFacts(format);
     return !facts || sharedKeyValue ? 0
            : facts->tokenScaleBytes ? facts->tokenScaleBytes
-           : facts->scaleBlock      ? headDimension / facts->scaleBlock
+           : facts->scaleBlock      ? headDimension / facts->scaleBlock * facts->blockScaleBytes
                                     : 0;
   }
   // Keys and values share one scale geometry per layer page, and one data
@@ -509,7 +543,8 @@ struct Layout final {
   }
   // A block's K/V in every layer, what its tier slot holds beside its index.
   [[nodiscard]] constexpr uint64_t kvBytesPerModelPage() const noexcept {
-    return uint64_t{attentionLayers} * bytesPerLayerPage();
+    return uint64_t{pageSlots()} * bytesPerLayerPage() +
+           uint64_t{attentionLayers - pageSlots()} * forPage(1).bytesPerLayerPage();
   }
   [[nodiscard]] constexpr uint64_t indexBytesPerModelPage() const noexcept {
     return uint64_t{attentionLayers} * indexBytesPerLayerPage();
@@ -530,8 +565,9 @@ struct Layout final {
     return reads == Reads::SelectedBlocks && indexDimension &&
            kPageTokens == SPLASH_ATTENTION_BLOCK_TOKENS << SPLASH_ATTENTION_LOCATION_BLOCK_BITS;
   }
-  // An extent holds a whole number of these pages, so that every tensor
-  // region starts 64 KiB-aligned. The INT8 scales are the tightest
+  // An extent holds a whole number of these pages. In uniform layouts this
+  // aligns each tensor region to 64 KiB. Mixed layouts keep tensors within
+  // one page (PageStorage::layerExtentPages). The INT8 scales are the tightest
   // constraint: 4 heads require 128 pages and 2 heads require 256. BF16
   // needs only 1 or 2 pages, or 32 with a 128-wide index; NVFP4's scales of 2
   // heads of 256, 64. This is allocation geometry only; prefix matching

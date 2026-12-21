@@ -17,6 +17,7 @@ ROOT = Path(__file__).resolve().parents[3]
 UNUSABLE = {
     "Qwen3.8-27B": {
         "--expert-memory",
+        "--expert-file-cache",
         "--ple-memory",
         "--ple-file-cache",
         "--sparse-kv-memory",
@@ -74,6 +75,7 @@ UNUSABLE = {
     # budget caps from its header; it has no recurrent state.
     "Muse-Glimmer-1.5-30B": {
         "--expert-memory",
+        "--expert-file-cache",
         "--state-format",
         "--cached-states",
         "--ple-memory",
@@ -147,24 +149,22 @@ class OptionReportTests(unittest.TestCase):
                 for name in UNUSABLE
             },
         )
-        # The --kv-format values each family's models take, which the app's
-        # menu offers: NVFP4 only for the family trained with it, and the
-        # rotated formats for every family whose attention kernels read them
-        # (not yet Muse Glimmer's), of one width for keys and values alone for
-        # Hy4-flash's latent rows.
+        # The app offers each 4-bit KV format the family was trained with
+        # only to its own family, and the rotated formats to every family
+        # whose attention kernels read them (not yet Muse Glimmer's), of one
+        # width for keys and values alone for Hy4-flash's latent rows.
         rotated = ["rot8", "rot-k8v4", "rot4"]
+        formats = {name: ["int8", "bf16"] for name in UNUSABLE}
+        formats["Qwen4-35B-A3B"].append("nvfp4")
+        formats["Muse-Glimmer-1.5-30B"].append("q4_gs32_zpf16")
+        for name, family_formats in formats.items():
+            if name == "Hy4-flash":
+                family_formats.extend(["rot8", "rot4"])
+            elif name != "Muse-Glimmer-1.5-30B":
+                family_formats.extend(rotated)
         self.assertEqual(
             {name: family["kv_formats"] for name, family in report.items()},
-            {
-                name: ["int8", "bf16", "nvfp4", *rotated]
-                if name == "Qwen4-35B-A3B"
-                else ["int8", "bf16", "rot8", "rot4"]
-                if name == "Hy4-flash"
-                else ["int8", "bf16"]
-                if name == "Muse-Glimmer-1.5-30B"
-                else ["int8", "bf16", *rotated]
-                for name in UNUSABLE
-            },
+            formats,
         )
         # The sampling a request gets unless it names its own, which the
         # app's sampling fields show.

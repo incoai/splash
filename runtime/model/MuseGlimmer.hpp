@@ -133,9 +133,10 @@ struct MuseGlimmerLayout final : QwenHybridLayout {
                           // how many of its projections take them: an MLX pack's most, a Q4_K GGUF's, which take
                           // none, least (docs/server.md, --activations).
                           .activations = ops::Int8Activations::Off,
-                          // INT8 and BF16 alone: its attention kernels' host rows (ops::PagedAttention's
-                          // compiled geometries, its path commits) take no rotated format yet.
-                          .kvFormats = kv::kElementFormats},
+                          // INT8, BF16 and its trained Q4: its attention kernels' host rows
+                          // (ops::PagedAttention's compiled geometries, its path commits) take no
+                          // rotated format yet.
+                          .kvFormats = kv::kElementFormats | kv::formatBit(kv::Format::Q4)},
                          "Muse-Glimmer-1.5-30B"} {}
   bool operator==(const MuseGlimmerLayout &) const = default;
 };

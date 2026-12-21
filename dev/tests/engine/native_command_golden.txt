@@ -21,6 +21,7 @@ persistent | --max-cache-disk 5G --persistent-cache | auto auto 5368709120 --per
 persistent_dir | --max-cache-disk 5G --persistent-cache --cache-dir /srv/cache | auto auto 5368709120 --persistent-cache on --cache-dir /srv/cache
 bf16 | --kv-format bf16 | auto auto --kv-format bf16
 nvfp4 | --kv-format nvfp4 | auto auto --kv-format nvfp4
+q4_gs32_zpf16 | --kv-format q4_gs32_zpf16 | auto auto --kv-format q4_gs32_zpf16
 rot8 | --kv-format rot8 | auto auto --kv-format rot8
 rot_k8v4 | --kv-format rot-k8v4 | auto auto --kv-format rot-k8v4
 rot4 | --kv-format rot4 | auto auto --kv-format rot4
@@ -65,4 +66,6 @@ ple_file_cache_default | --ple-file-cache auto | auto auto
 expert_memory | --expert-memory 16G | auto auto --expert-memory 17179869184
 expert_memory_off | --expert-memory off | auto auto --expert-memory off
 expert_memory_auto | --expert-memory auto --ple-memory auto | auto auto
+expert_file_cache | --expert-file-cache on | auto auto --expert-file-cache on
+expert_file_cache_off | --expert-file-cache off | auto auto
 sparse_kv_memory | --sparse-kv-memory 1200M | auto auto --sparse-kv-memory 1258291200

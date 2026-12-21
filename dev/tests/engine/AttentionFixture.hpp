@@ -3,6 +3,7 @@
 #include "HostKvExtents.hpp"
 #include "LinearNumerics.hpp"
 #include "Nvfp4PageFormatReference.hpp"
+#include "Q4PageFormatReference.hpp"
 #include "metal/CommandGraph.hpp"
 #include "metal/MetalBackend.hpp"
 #include "metal/abi/KvExtent.h"
@@ -285,6 +286,19 @@ public:
               keys[d] = floatToBf16(key(d) * 0.006f);
               *valueOf<uint16_t>(lane, head, token, d) = floatToBf16(value(d) * 0.007f);
             }
+            break;
+          }
+          case kv::Format::Q4: {
+            std::array<float, q4::kWidth> keys, values;
+            for (uint32_t d = 0; d < q4::kWidth; ++d) {
+              keys[d] = bf16ToFloat(floatToBf16(key(d) * 0.006f));
+              values[d] = bf16ToFloat(floatToBf16(value(d) * 0.007f));
+            }
+            const auto row = [&](uint32_t tensor) {
+              return q4::row(pages_, plan_.geometry.layer, tensor, page(lane, token), head, token % kv::kPageTokens);
+            };
+            q4::Encoded(keys).store(row(SPLASH_KV_KEYS));
+            q4::Encoded(values).store(row(SPLASH_KV_VALUES));
             break;
           }
           case kv::Format::Nvfp4: {

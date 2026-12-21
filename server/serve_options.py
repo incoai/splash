@@ -775,6 +775,22 @@ SERVE_OPTIONS = (
         needs="experts",
     ),
     ServeOption(
+        "--expert-file-cache",
+        "memory",
+        dict(
+            choices=("off", "on"),
+            default="off",
+            help="whether the reads of streamed experts a decode step waits "
+            "for go through the macOS file cache while memory pressure is "
+            "normal (default: off): on keeps them as reclaimable file pages "
+            "outside --max-memory, up to about the size of the expert files, "
+            "so an expert read before is no SSD read, and a read that finds "
+            "no page can take longer; see streamed experts",
+        ),
+        engine=EngineArgument("--expert-file-cache"),
+        needs="experts",
+    ),
+    ServeOption(
         "--sparse-kv-memory",
         "memory",
         dict(
@@ -808,15 +824,23 @@ SERVE_OPTIONS = (
         "--kv-format",
         "memory",
         dict(
-            choices=("int8", "bf16", "nvfp4", "rot8", "rot-k8v4", "rot4"),
+            choices=(
+                "int8",
+                "bf16",
+                "nvfp4",
+                "q4_gs32_zpf16",
+                "rot8",
+                "rot-k8v4",
+                "rot4",
+            ),
             default=None,
             help="target KV cache storage (default: the engine's for the "
             "model's family, int8); bf16 uses about twice the memory; nvfp4, "
-            "for Qwen4-35B-A3B alone, stores the 4-bit KV the model was "
-            "trained with, in about 0.58 times int8's memory; rot8, rot-k8v4 "
-            "and rot4, for every family, rotate each head and store keys and "
-            "values in 8 bits, keys in 8 and values in 4, or both in 4 "
-            "(Hy4-flash: rot8 and rot4 alone)",
+            "for Qwen4-35B-A3B alone, and q4_gs32_zpf16, for Muse Glimmer "
+            "alone, store the 4-bit KV the model was trained with, Muse "
+            "Glimmer's sliding windows staying bf16; rot8, rot-k8v4 and rot4 "
+            "rotate each head and store keys and values in 8 bits, keys in 8 "
+            "and values in 4, or both in 4 (Hy4-flash: rot8 and rot4 alone)",
         ),
         engine=EngineArgument("--kv-format"),
     ),

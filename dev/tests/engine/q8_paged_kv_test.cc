@@ -62,11 +62,13 @@ void testByteAccounting() {
               sharedBf16.storageName() == "bf16_k_token_major" && sharedBf16.valueLayoutName() == "key_prefix",
           "shared key-value pages did not name their storage");
   // INT8, BF16, rot8 and rot4 hold it, not rot-k8v4's two widths nor
-  // NVFP4's blocks; rot4's rows take 416 bytes with a factor per 32 codes.
+  // NVFP4's or Q4's blocks; rot4's rows take 416 bytes with a factor per 32
+  // codes.
   for (const FormatFacts &facts : kFormatFacts)
     require(Layout{.attentionLayers = 1, .kvHeads = 1, .headDimension = 576, .format = facts.format,
                    .sharedKeyValue = true}
-                    .valid() == (facts.format != Format::RotatedK8V4 && facts.format != Format::Nvfp4),
+                    .valid() == (facts.format != Format::RotatedK8V4 && facts.format != Format::Nvfp4 &&
+                                 facts.format != Format::Q4),
             "a shared key and value row took a format of two widths or blocks, or refused one of one width");
   constexpr Layout sharedRot4{.attentionLayers = 1, .kvHeads = 1, .headDimension = 576, .format = Format::Rotated4,
                               .sharedKeyValue = true};
