@@ -1976,7 +1976,7 @@ void testMtpHead() {
   const auto add = [](Tensors &to, const std::string &name, std::vector<uint64_t> shape, const char *type = "BF16") {
     to.push_back({name, type, std::move(shape)});
   };
-  // A 4-bit affine g64 module, as oMLX's oQ4 conversions hold them.
+  // A 4-bit affine g64 module, as MLX conversions hold them.
   const auto module = [&](Tensors &to, const std::string &name, std::vector<uint64_t> shape) {
     const uint64_t columns = shape.back();
     shape.back() = columns / 8;
@@ -2022,8 +2022,8 @@ void testMtpHead() {
   add(head, "mtp.layers.0.hnorm.weight", {hidden});
   moe(head, "mtp.layers.1.");
   add(head, "mtp.layers.1.final_layernorm.weight", {hidden});
-  // The tensors of NVIDIA-Nemotron-3.5-Lightning-30B-A3B-oQ4-mtp's head.
-  require(head.size() == 34, "the fake MTP head is not the released one's tensors");
+  // As many as an MLX conversion of Nemotron 3.5 Lightning's head holds.
+  require(head.size() == 34, "the fake MTP head is not a converted one's tensors");
 
   const test::TemporaryDirectory directory("splash-mtp-head");
   const auto write = [&](const Tensors &mtp) {
@@ -2080,6 +2080,25 @@ void testMtpHead() {
     rejects([&] { static_cast<void>(images(target)); }, unknown, std::string("an unknown MTP tensor was accepted: ") + unknown);
     require(images(layout) == 5, "a target that loads no MTP head read its tensors");
   }
+  // The same head with each expert its own modules and a quantized gate, as
+  // some conversions keep it.
+  Tensors unstacked;
+  for (const test::SyntheticTensor &tensor : head)
+    if (tensor.name.find("switch_mlp") == std::string::npos && tensor.name != "mtp.layers.1.mixer.gate.weight")
+      unstacked.push_back(tensor);
+  module(unstacked, "mtp.layers.1.mixer.gate", {experts, hidden});
+  for (uint64_t expert = 0; expert < experts; ++expert) {
+    const std::string p = "mtp.layers.1.mixer.experts." + std::to_string(expert) + ".";
+    module(unstacked, p + "up_proj", {width, hidden});
+    module(unstacked, p + "down_proj", {hidden, width});
+  }
+  write(unstacked);
+  require(images(target) == images(layout) + model::kNemotronMtpBlocks,
+          "an MTP head of unstacked experts and a quantized gate did not plan");
+  std::erase_if(unstacked, [](const auto &tensor) { return tensor.name == "mtp.layers.1.mixer.experts.7.up_proj.weight"; });
+  write(unstacked);
+  rejects([&] { static_cast<void>(images(target)); }, "mtp.layers.1.mixer.experts.7.up_proj",
+          "an MTP head without one expert was accepted");
   write({});
   require(same(attached(model::kDefaultMtpDepth)), "a checkpoint without mtp.* tensors changed with the MTP head's option");
 }

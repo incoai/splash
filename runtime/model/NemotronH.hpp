@@ -66,13 +66,13 @@ inline constexpr uint64_t nemotronPatternMask(std::string_view pattern, char sym
 inline constexpr uint32_t kNemotronMtpBlocks = 2;
 inline constexpr uint32_t kNemotronMtpRing = 1024;
 inline constexpr uint32_t kNemotronMtpHidden = ExecutionLimits::targetVerifyRows;
-// The tokens an MTP head's chain drafts by default (the best depth measured of
-// Nemotron 3.5 Lightning's head in oMLX, +22% decode), and the most a verify
+// The tokens an MTP head's chain drafts by default, the depth Nemotron 3.5
+// Lightning's head decoded fastest at of those measured, and the most a verify
 // block's rows past its anchor take.
 inline constexpr uint32_t kDefaultMtpDepth = 2;
 inline constexpr uint32_t kMaximumMtpDepth = kNemotronMtpHidden - 1;
 
-inline constexpr uint64_t kNemotronCascade3AttentionMask =nemotronPatternMask(kNemotronCascade3Pattern, '*');
+inline constexpr uint64_t kNemotronCascade3AttentionMask = nemotronPatternMask(kNemotronCascade3Pattern, '*');
 inline constexpr uint64_t kNemotronCascade3MambaMask = nemotronPatternMask(kNemotronCascade3Pattern, 'M');
 
 struct NemotronHLayout final : QwenHybridLayout {

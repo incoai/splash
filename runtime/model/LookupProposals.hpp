@@ -225,7 +225,7 @@ private:
 // The probability that the target accepts a token its own head drafted
 // (QwenTarget::addHeadDraft) given that it accepted the token's parent, by
 // the token's depth: kPrior, within the rates Nemotron 3.5 Lightning's MTP
-// head was accepted at in oMLX (70-81%), and on top of it decayed counts of
+// head was accepted at (70-81% a token), and on top of it decayed counts of
 // what the engine's own cycles accepted, greedy lanes' and sampled lanes'
 // apart, weighed as LookupAcceptance weighs its table and its counts.
 class HeadAcceptance final {
