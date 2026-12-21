@@ -599,6 +599,12 @@ class SyntheticCheckpoint:
             self.norm(p + "post_attention_layernorm", -0.4)
             self.norm(p + "pre_feedforward_layernorm", 0.0)
             self.norm(p + "post_feedforward_layernorm", -0.4)
+        if self.form == "int4":
+            self.tensors["model.vision_tower.layers.0.attn.v_proj.weight"] = (
+                [1, 32],
+                "I8",
+                bytes(32),
+            )
         # A tower's tensor, which the forward pass of text does not read.
         self.tensors[self.stored_name("model.vision_projection.weight")] = (
             [hidden, 8],
@@ -914,6 +920,25 @@ class CheckpointTest(unittest.TestCase):
                 ):
                     np.testing.assert_array_equal(got, expected)
                 self.assertEqual(model.describe()["weights"], weights)
+
+    def test_mlx_root_head_and_half_norms(self):
+        synthetic = SyntheticCheckpoint("mlx")
+        tensors = synthetic.tensors.copy()
+        for part in ("weight", "scales", "biases"):
+            tensors[f"lm_head.{part}"] = tensors.pop(f"language_model.lm_head.{part}")
+        for name, (shape, dtype, raw) in tensors.items():
+            if name.endswith("norm.weight"):
+                values = reference.widen_bfloat16(np.frombuffer(raw, dtype="<u2"))
+                tensors[name] = shape, "F16", values.astype("<f2").tobytes()
+        model = reference.MuseGlimmerCheckpoint(
+            synthetic.write(self.directory / "root-head", tensors)
+        )
+        original = reference.MuseGlimmerCheckpoint(
+            synthetic.write(self.directory / "nested-head")
+        )
+        np.testing.assert_array_equal(
+            self.forward(model).logits, self.forward(original).logits
+        )
 
     def test_a_checkpoint_runs_as_its_converted_gguf(self):
         for form in FORMS:
@@ -1395,6 +1420,37 @@ class DraftTest(unittest.TestCase):
                 draft_anchors=DRAFT_ANCHORS,
                 draft_context=path,
             )
+
+    def test_packed_assistant(self):
+        root = Path(self.directory.name) / "packed"
+        root.mkdir()
+        quant = {"quant_method": "fractional_q4", "bits": 4, "group_size": 256}
+        config = self.draft.config() | {"quantization_config": quant}
+        (root / "config.json").write_text(json.dumps(config))
+        scales = np.array([[0.123, 0.456]], "<f2")
+        offsets = np.array([[-6.375, -8.75]], "<f2")
+        tensors = {
+            "fc.weight_packed": ([1, 256], "U8", bytes(range(256))),
+            "fc.weight_scale": ([1, 2], "F16", scales.tobytes()),
+            "fc.weight_offset": ([1, 2], "F16", offsets.tobytes()),
+        }
+        fixture_files.write_safetensors(root / "model.safetensors", tensors)
+        codes = np.array([[v for i in range(256) for v in (i % 16, i // 16)]])
+        values = (codes + offsets.repeat(256, axis=1)) * scales.repeat(256, axis=1)
+        draft = reference.DraftCheckpoint(root)
+        np.testing.assert_array_equal(draft.tensor("fc.weight"), bfloat(values))
+        quant["format"] = None
+        (root / "config.json").write_text(json.dumps(config))
+        np.testing.assert_array_equal(
+            reference.DraftCheckpoint(root).tensor("fc.weight"), bfloat(values)
+        )
+        del draft.arrays["fc.weight_offset"], draft.dtypes["fc.weight_offset"]
+        with self.assertRaisesRegex(ValueError, "fc.weight_offset"):
+            draft.tensor("fc.weight")
+        quant["group_size"] = 64
+        (root / "config.json").write_text(json.dumps(config))
+        with self.assertRaisesRegex(ValueError, "unsupported draft quantization"):
+            reference.DraftCheckpoint(root)
 
     def test_a_draft_it_does_not_compute_is_refused_by_name(self):
         root = Path(self.directory.name)

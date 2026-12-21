@@ -79,7 +79,7 @@ uint32_t listedSlots(uint32_t workspaceSlots) { return std::min(workspaceSlots, 
 // state (normEpsilon): SPLASH_RMS_EPSILON, or for Muse Glimmer's
 // (_kv2_g16_d128), whose GGUFs' norms are F32, 1e-5 alone. Its kernels are
 // compiled for the page formats `formats` holds: INT8 and BF16 for every
-// geometry, and NVFP4 for Qwen4-35B-A3B's alone, the family trained with it.
+// geometry, NVFP4 for Qwen4-35B-A3B and Q4 for Muse Glimmer's full layers.
 struct CompiledAttention final {
   uint32_t queryHeads;
   uint32_t kvHeads;
@@ -105,7 +105,7 @@ constexpr std::array kCompiledAttention{
                       kv::kElementFormats | kv::formatBit(kv::Format::Nvfp4)},
     CompiledAttention{32, 4, 128, kv::Reads::EveryPage, false, true, 64, true, 512, "_kv4_g8_d128", "_kv4_d128"},
     CompiledAttention{32, 2, 128, kv::Reads::EveryPage, true, false, 64, true, 2047, "_kv2_g16_d128", "_kv2_d128",
-                      kv::kElementFormats, true, SPLASH_RMS_EPSILON_E5},
+                      kv::kElementFormats | kv::formatBit(kv::Format::Q4), true, SPLASH_RMS_EPSILON_E5},
 };
 
 // Whether a compiled geometry's pages are a layout's: its KV heads, head
@@ -134,6 +134,8 @@ const CompiledAttention &compiledAttention(uint32_t queryHeads, kv::Layout layou
   for (const CompiledAttention &compiled : kCompiledAttention) {
     if (compiled.queryHeads != queryHeads || compiled.reads != layout.reads || !storesLayout(compiled, layout))
       continue;
+    if (variant.windowTokens && kv::formatFacts(layout.format)->windowFormat && !layout.windowedLayers)
+      throw std::invalid_argument("no windowed attention for this KV layout");
     if ((!variant.rotated && !compiled.unrotated) ||
         (variant.windowTokens && variant.windowTokens != compiled.windowTokens) ||
         (variant.selectedBlocks && !selectsBlocks(layout)))
@@ -344,6 +346,7 @@ AttentionPlan PagedAttention::plan(std::span<const kv::ChunkedPrefillParams> seq
                                    Int8Activations int8Activations, AttentionWorkspace capacity, StepKind step,
                                    AttentionVariant variant) {
   const CompiledAttention &kernel = compiledAttention(queryHeads, layout, variant);
+  if (variant.windowTokens) layout = layout.forPage(1);
   static_cast<void>(commandRows(sequences, layout));
   if (step == StepKind::Decode)
     for (const kv::ChunkedPrefillParams &chunk : sequences)
@@ -583,6 +586,9 @@ void PagedAttention::addProjection(metal::CommandGraph &graph, metal::MetalBuffe
                                    std::span<const kv::ChunkedPrefillParams> sequences, const AttentionRows &rows,
                                    uint32_t queryHeads, kv::Layout layout, AttentionVariant variant) {
   const CompiledAttention &kernel = compiledAttention(queryHeads, layout, variant);
+  if (variant.windowTokens) layout = layout.forPage(1);
+  if (layout.format == kv::Format::Q4 && variant.rotated)
+    throw std::invalid_argument("Q4 KV requires unrotated full attention");
   const CommandRows command = commandRows(sequences, layout);
   requirePageTables(pageTables, sequences);
   requireRows(rows, command, sequences.size());

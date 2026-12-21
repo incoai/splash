@@ -326,6 +326,31 @@ void aFailingSourceIsNamed(const std::filesystem::path &path) {
           "a failed read as blocks was reported without its path");
 }
 
+void expertPagesBackOff(const std::filesystem::path &path) {
+  constexpr uint64_t page = 16384;
+  splash::test::writeFile(path, std::vector<uint8_t>(4 * page));
+  WeightSource file(path, WeightReads::Cached);
+  const FileCacheSample room{true, 2 * page, 3 * page, 2 * page};
+  std::optional<FileCacheSample> sample = room;
+  CachedSpans spans({{&file, 0, file.bytes()}}, TableFileCache::On,
+                    expertCacheSampler(page, [&] { return sample; }), std::chrono::nanoseconds(0));
+  require(spans.cached(), "free memory and reclaimable pages together suffice");
+  uint64_t drops = 0;
+  for (const std::optional<FileCacheSample> &bad : std::array<std::optional<FileCacheSample>, 3>{
+           FileCacheSample{false, 5 * page, 3 * page}, FileCacheSample{true, 3 * page, 3 * page}, std::nullopt}) {
+    sample = bad;
+    require(!spans.cached() && spans.stats().drops == ++drops, "stop and release expert pages");
+    sample = room;
+    require(!spans.cached(), "one good sample does not restart the cache");
+    sample = bad;
+    require(!spans.cached() && spans.stats().drops == drops, "no repeated release");
+    sample = room;
+    for (int n = 1; n < std::chrono::seconds(1) / CachedSpans::kInterval; ++n)
+      require(!spans.cached(), "expert cache resumed too early");
+    require(spans.cached(), "healthy samples restore the expert cache");
+  }
+}
+
 } // namespace
 
 int main() {
@@ -342,6 +367,7 @@ int main() {
     judgesTheFileCacheRoom();
     autoReadsOnlyAnMlxTableOnALargeMac();
     readsAsTheHostAllows(directory.path() / "spans.bin");
+    expertPagesBackOff(directory.path() / "experts.bin");
     aFailingSourceIsNamed(path);
     std::cout << "weight source: reads, reads as blocks, reads through the file cache as the host allows and "
                  "auto as the table and the Mac allow, writes to the open file, replacement and naming PASS\n";

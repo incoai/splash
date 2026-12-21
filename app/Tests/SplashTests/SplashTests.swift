@@ -170,15 +170,15 @@ struct ServeSettingsTests {
 
     /// Flint's options, as the runtime reports its family: no vision, recurrent state, PLE table,
     /// sparse KV, Neural Engine or thinking switch.
-    static let flint = ModelFamily(unusable: ["--language-only", "--state-format", "--cached-states", "--ple-memory", "--sparse-kv-memory",
+    static let flint = ModelFamily(unusable: ["--language-only", "--state-format", "--cached-states", "--ple-memory", "--ple-file-cache", "--sparse-kv-memory",
                                               "--disable-ane", "--recalibrate-ane", "--max-image-pixels", "--default-reasoning-effort",
                                               "--strict-thinking"],
                                    contextTokens: 262_144, maxContextTokens: 262_144)
-    static let moe = ModelFamily(unusable: ["--ple-memory", "--sparse-kv-memory", "--disable-ane", "--recalibrate-ane"],
+    static let moe = ModelFamily(unusable: ["--ple-memory", "--ple-file-cache", "--sparse-kv-memory", "--disable-ane", "--recalibrate-ane"],
                                  contextTokens: 262_144, maxContextTokens: 1_010_000)
     /// Inkling 2's options, as the runtime reports its family: no recurrent state, PLE table,
     /// sparse KV, Neural Engine or thinking switch.
-    static let inkling = ModelFamily(unusable: ["--state-format", "--cached-states", "--ple-memory", "--sparse-kv-memory",
+    static let inkling = ModelFamily(unusable: ["--state-format", "--cached-states", "--ple-memory", "--ple-file-cache", "--sparse-kv-memory",
                                                 "--disable-ane", "--recalibrate-ane", "--strict-thinking"],
                                      contextTokens: 1_010_000, maxContextTokens: 1_010_000)
 
@@ -212,12 +212,12 @@ struct ServeSettingsTests {
         #expect(settings.differs(from: other, model: "a/b", family: .unknown))
         // The card leaves them out, and the bands of parts left empty.
         #expect(LaunchOptions.options(.memory, for: Self.flint).map(\.flag)
-            == ["--weights", "--kv-format", "--expert-memory"])
+            == ["--weights", "--kv-format", "--expert-memory", "--expert-file-cache"])
         // Weights is kept only for a model some of whose weights Auto would load otherwise: left
         // out for one that has none and for one whose record doesn't say, which starts without it.
         for quantizable in [false, nil] as [Bool?] {
             #expect(LaunchOptions.options(.memory, for: Self.flint.weights(quantizable: quantizable)).map(\.flag)
-                == ["--kv-format", "--expert-memory"])
+                == ["--kv-format", "--expert-memory", "--expert-file-cache"])
             #expect(ServeSettings(values: ["--weights": "auto"], apiKey: "k")
                 .usable(by: Self.flint.weights(quantizable: quantizable)).values.isEmpty)
         }
@@ -249,18 +249,22 @@ struct ServeSettingsTests {
     /// `kv_formats` names: any other model, or one whose family is not known yet, starts on 8-bit,
     /// and its menu leaves the choice out.
     @Test func fourBitKvGoesOnlyToAFamilyTrainedWithIt() {
-        var qwen4 = Self.moe, flashNext = Self.moe
-        qwen4.kvFormats = ["int8", "bf16", "nvfp4"]
-        flashNext.kvFormats = ["int8", "bf16"]
-        let fourBit = ServeSettings(values: ["--kv-format": "nvfp4"])
+        let qwen4 = ModelFamily(kvFormats: ["int8", "bf16", "nvfp4"])
+        let muse = ModelFamily(kvFormats: ["int8", "bf16", "q4_gs32_zpf16"])
+        let flashNext = ModelFamily(kvFormats: ["int8", "bf16"])
         let plain = ["serve", "--model", "a/b", "--port", "8000", "--offline"]
-        #expect(fourBit.usable(by: qwen4).serveArguments(model: "a/b") == plain + ["--kv-format", "nvfp4"])
-        #expect(fourBit.usable(by: flashNext).serveArguments(model: "a/b") == plain)
-        #expect(fourBit.usable(by: .unknown).serveArguments(model: "a/b") == plain)
-        #expect(flashNext.refusal("--kv-format", "nvfp4") == "The model picked was not trained with this KV cache; it starts on 8-bit.")
-        #expect(qwen4.refusal("--kv-format", "nvfp4") == nil && flashNext.refusal("--kv-format", "bf16") == nil)
         let option = LaunchOption.all.first { $0.flag == "--kv-format" }
-        #expect(option?.choices(for: qwen4).map(\.value) == ["bf16", "nvfp4"])
+        for (family, other, format) in [(qwen4, muse, "nvfp4"), (muse, qwen4, "q4_gs32_zpf16")] {
+            let fourBit = ServeSettings(values: ["--kv-format": format])
+            #expect(family.refusal("--kv-format", format) == nil)
+            #expect(fourBit.usable(by: family).serveArguments(model: "a/b") == plain + ["--kv-format", format])
+            #expect(option?.choices(for: family).map(\.value) == ["bf16", format])
+            for unsupported in [other, flashNext, .unknown] {
+                #expect(fourBit.usable(by: unsupported).serveArguments(model: "a/b") == plain)
+                #expect(unsupported.refusal("--kv-format", format) == "The model picked was not trained with this KV cache; it starts on 8-bit.")
+            }
+        }
+        #expect(flashNext.refusal("--kv-format", "bf16") == nil)
         #expect(option?.choices(for: flashNext).map(\.value) == ["bf16"])
     }
 
@@ -337,6 +341,56 @@ struct ServeSettingsTests {
         #expect(choices.map(\.value) == ["75", "50"] && choices.map(\.title) == ["Balanced", "Power Saver"])
         #expect(custom == nil && choices.last.flatMap { Int($0.value) } == GpuShare.least)
         #expect(["100", "60", "49", "40", "10"].allSatisfy { !option.accepts($0) })
+    }
+
+    @Test func fileCachesFollowTheModelAndKeepTheirOwnDefaults() throws {
+        let expert = "--expert-file-cache", ple = "--ple-file-cache"
+        let both = ModelFamily()
+        let options = LaunchOptions.options(.memory, for: both)
+        let experts = try #require(options.first { $0.flag == expert })
+        let table = try #require(options.first { $0.flag == ple })
+        #expect(experts.standard(for: both) == "Off" && experts.choices(for: both).map(\.value) == ["on"])
+        #expect(table.standard(for: both) == "Auto" && table.choices(for: both).map(\.value) == ["on", "off"])
+
+        let saved = ServeSettings(values: [expert: "on", ple: "off"])
+        let plain = ServeSettings().serveArguments(model: "a/b")
+        for family in [ModelFamily.unknown, ModelFamily(unusable: [expert, ple, "--expert-memory", "--ple-memory"])] {
+            #expect(!LaunchOptions.options(.memory, for: family).contains { $0.flag == expert || $0.flag == ple })
+            #expect(saved.usable(by: family).serveArguments(model: "a/b") == plain)
+            #expect(saved.defaults(for: family) == saved)
+        }
+        #expect(saved.usable(by: Self.moe).serveArguments(model: "a/b") == plain + [expert, "on"])
+        #expect(saved.usable(by: both).serveArguments(model: "a/b") == plain + [expert, "on", ple, "off"])
+        #expect(saved.defaults(for: both).serveArguments(model: "a/b") == plain)
+    }
+
+    @Test func fileCachesShareTheirSourceRows() throws {
+        let expert = "--expert-file-cache", ple = "--ple-file-cache"
+        let saved = ServeSettings(values: [expert: "on", ple: "off"])
+        for family in [ModelFamily(), Self.moe, ModelFamily.unknown] {
+            let group = try #require(LaunchOptions.groups(for: family, settings: saved).first { $0.id == .memory })
+            #expect(!group.rows.contains { $0.flag == expert || $0.flag == ple })
+            let caches = group.rows.compactMap { parent in
+                group.fileCache(for: parent).map { [parent.flag, $0.flag] }
+            }
+            let expected = [["--expert-memory", expert], ["--ple-memory", ple]].filter { family.uses($0[1]) }
+            #expect(caches == expected)
+            #expect(group.count == expected.count)
+        }
+    }
+
+    @Test func loadingAllWeightsDisablesOnlyTheirFileCache() throws {
+        for (memory, cache, other) in [("--expert-memory", "--expert-file-cache", "--ple-file-cache"),
+                                      ("--ple-memory", "--ple-file-cache", "--expert-file-cache")] {
+            let option = try #require(LaunchOption.all.first { $0.flag == cache })
+            var settings = ServeSettings(values: [memory: "off", cache: "on", other: "on", "--max-cache-disk": "0"])
+            #expect(option.lacks(settings) != nil)
+            let arguments = settings.serveArguments(model: "a/b")
+            #expect(!arguments.contains(cache) && arguments.contains(other))
+            settings[memory] = "2G"
+            #expect(option.applies(settings))
+            #expect(settings.serveArguments(model: "a/b").contains(cache))
+        }
     }
 
     @Test func loopNeedsAnIdentifiedCompatibleFamily() throws {
@@ -626,7 +680,8 @@ struct ServeSettingsTests {
         let defaults = UserDefaults.kept(in: folder)
         #expect(ServeSettings.current(defaults).values.isEmpty)
         let settings = ServeSettings(values: ["--port": "9000", "--max-context": "100000", "--max-memory": "20G",
-                                              "--allowed-host": "mymac.local", "--allow-idle-sleep": "true"])
+                                              "--allowed-host": "mymac.local", "--allow-idle-sleep": "true",
+                                              "--expert-file-cache": "on", "--ple-file-cache": "off"])
         settings.save(defaults)
         #expect(ServeSettings.current(defaults) == settings)
         defaults.set(["--port": "70000", "--max-context": "-1", "--max-memory": "lots", "--nope": "1",

@@ -338,7 +338,9 @@ std::span<const uint64_t> CacheProbe::restoredChain() const noexcept {
 }
 
 std::span<const uint64_t> CacheProbe::matchableChain(std::span<const uint64_t> chain) const noexcept {
-  if (kvGeneration_ == owner_->kv_.generation())
+  // Erasure is leaf first. Only poison can hide a live descendant.
+  if (chain.empty() || kvGeneration_ == owner_->kv_.generation() ||
+      (owner_->poisoned_.empty() && owner_->kv_.matchable(chain.back())))
     return chain;
   const auto end = std::ranges::find_if(chain, [&](uint64_t block) { return !owner_->kv_.matchable(block); });
   return chain.first(static_cast<size_t>(end - chain.begin()));
@@ -436,9 +438,16 @@ void Cache::leavePassedUnits(Request &active) {
     }
 }
 
-PageTableView Cache::cutPageTable(uint64_t requestId) {
+PageTableView Cache::cutPageTable(uint64_t requestId, uint64_t position, uint32_t rows) {
   Request &active = request(requestId);
   leavePassedUnits(active);
+  // A shortened prefill first touches this block if its tail fits in these
+  // rows. Never clear a block whose beginning an earlier command wrote.
+  const uint64_t end = position + rows, block = end / KvCache::pageTokens, tail = end % KvCache::pageTokens;
+  if (tail && tail <= rows && block < active.unclearedEnd) {
+    pool_.clearPage(active.pages[block]);
+    for (const auto &table : active.windows) pool_.clearPage(table[block]);
+  }
   if (active.dirtyFrom) {
     ++active.revision;
     active.firstChanged = *active.dirtyFrom;
@@ -659,8 +668,7 @@ bool Cache::retireCheckpointState(StateCheckpoint checkpoint) noexcept {
 TokenAdmission Cache::ensureTokens(uint64_t requestId, uint64_t tokenCount,
                                    uint64_t writtenTokens, std::array<uint32_t, kv::kPageForms> held) {
   Request &active = request(requestId);
-  const uint64_t needed64 =
-      (tokenCount + KvCache::pageTokens - 1) / KvCache::pageTokens;
+  const uint64_t needed64 = (tokenCount + KvCache::pageTokens - 1) / KvCache::pageTokens;
   if (needed64 > std::numeric_limits<uint32_t>::max())
     throw std::invalid_argument("KV target exceeds the page id range");
   const uint32_t needed = static_cast<uint32_t>(needed64);
@@ -677,10 +685,10 @@ TokenAdmission Cache::ensureTokens(uint64_t requestId, uint64_t tokenCount,
   const TokenAdmission admission = admitPages(count * blockPages, acquired, kv::PageForm::Full, kept);
   if (!admission.granted())
     return admission;
-  const uint64_t written = std::min(writtenTokens, tokenCount);
-  for (uint32_t index = 0; index < acquired.size(); ++index)
-    if (uint64_t{previousSize + index / blockPages + 1} * KvCache::pageTokens > written)
-      pool_.clearPage(acquired[index]);
+  const auto full = static_cast<uint32_t>(std::min(writtenTokens, tokenCount) / KvCache::pageTokens);
+  if (full > previousSize) active.unclearedEnd = full;
+  for (uint32_t index = (std::max(full, previousSize) - previousSize) * blockPages; index < acquired.size(); ++index)
+    pool_.clearPage(acquired[index]);
   for (uint32_t block = 0; block < count; ++block) {
     active.pages.push_back(acquired[block * blockPages]);
     for (uint32_t table = 0; table < active.windows.size(); ++table)
@@ -1252,6 +1260,23 @@ bool Cache::lostOnLeaving(uint64_t block) const {
   return !states_.onDisk(block) && !states_.reclaimWrites(block);
 }
 
+// Test the children of block, descending only where a state remains below.
+// Both the order and the visit count are shared by the reclaim walks.
+template <class Predicate>
+bool Cache::anyOnStatePath(uint64_t block, const Predicate &matches) const {
+  for (std::vector<uint64_t> pending = kv_.children(block); !pending.empty();) {
+    const uint64_t at = pending.back();
+    pending.pop_back();
+    ++searchVisits_;
+    if (matches(at))
+      return true;
+    if (kv_.stateBelow(at))
+      for (const uint64_t child : kv_.children(at))
+        pending.push_back(child);
+  }
+  return false;
+}
+
 bool Cache::ordinaryTakes(const Walk &walk, uint64_t block, bool history, const std::unordered_set<uint64_t> &released,
                           const KvCache::Gone &gone, const std::unordered_set<uint64_t> &evicted) const {
   // History, or any state with another in RAM below it on its path, whose
@@ -1270,19 +1295,9 @@ bool Cache::ordinaryTakes(const Walk &walk, uint64_t block, bool history, const 
                       (!walk.scope.statesOnly && kv_.residentLeaf(block));
   // A state in RAM below the block, which keeps its chain's pages.
   const auto keptBelow = [&] {
-    if (!kv_.stateBelow(block))
-      return false;
-    for (std::vector<uint64_t> pending = kv_.children(block); !pending.empty();) {
-      const uint64_t at = pending.back();
-      pending.pop_back();
-      ++searchVisits_;
-      if (states_.stateResident(at) && !released.contains(at))
-        return true;
-      if (kv_.stateBelow(at))
-        for (const uint64_t child : kv_.children(at))
-          pending.push_back(child);
-    }
-    return false;
+    return kv_.stateBelow(block) && anyOnStatePath(block, [&](uint64_t at) {
+      return states_.stateResident(at) && !released.contains(at);
+    });
   };
   return (serves || (!history && !keptBelow())) && freeHistory(block, evicted) == history;
 }
@@ -3902,7 +3917,7 @@ void Cache::checkInvariants() const {
 // states promoted back into RAM.
 
 TokenAdmission Cache::restoreRequest(uint64_t requestId, const CacheLookup &lookup,
-                                     std::array<uint32_t, kv::kPageForms> held) {
+                                     std::array<uint32_t, kv::kPageForms> held, uint64_t workEnd) {
   Request &active = request(requestId);
   if (!active.pages.empty() || !active.cachedBlocks.empty()) {
     throw std::logic_error("restore target already owns KV pages");
@@ -3928,24 +3943,38 @@ TokenAdmission Cache::restoreRequest(uint64_t requestId, const CacheLookup &look
   // page, and in the window each block's unit where it holds none: a
   // disk-only block's, which it holds while its restore fills it, or the
   // lane's own, into which a resident block's window part is read.
-  const auto restoredPages = [&](uint32_t position) {
-    const uint64_t block = chain.blocks[position];
-    return (chain.pages[position] == KvCache::noPage ? 1 : 0) +
-           (position >= windowFrom && !kv_.holdsUnit(block) ? kv_.unitPages() : 0);
-  };
   std::array<uint32_t, kv::kPageForms> restored{};
   std::array<std::vector<uint32_t>, kv::kPageForms> taken;
   std::vector<uint32_t> unspilled;
+  bool readsWindow = false;
   for (uint32_t position = 0; position < chain.blocks.size(); ++position) {
     const uint32_t page = chain.pages[position];
     const uint64_t block = chain.blocks[position];
-    restored[static_cast<size_t>(restoredForm(position))] += restoredPages(position);
+    const auto window = position >= windowFrom && !kv_.holdsUnit(block) ? kv_.unitPages() : 0;
+    restored[static_cast<size_t>(restoredForm(position))] += (page == KvCache::noPage ? 1u : 0u) + window;
+    readsWindow |= window != 0;
     if (page != KvCache::noPage && !spills && pool_.form(page) == kv::PageForm::Index && !kv_.held(block) &&
              kv_.transfer(block) == KvCache::Transfer::None)
       unspilled.push_back(page);
   }
   if (std::ranges::any_of(restored, [](uint32_t pages) { return pages != 0; }) && !tier_)
     throw std::logic_error("disk-only KV block without a disk tier");
+  // Releasing the lane can drop its restored window units, even those
+  // read with their base pages. Keep space for the lane's first work so
+  // refusing it cannot force a retry to read the same window again.
+  const auto withWork = [&](uint32_t pages) {
+    if (!readsWindow || !workEnd)
+      return pages;
+    const uint64_t blocks = (workEnd - 1) / KvCache::pageTokens + 1;
+    if (blocks <= restoredBlocks)
+      return pages;
+    constexpr uint32_t limit = std::numeric_limits<uint32_t>::max();
+    const uint64_t extra = blocks - restoredBlocks;
+    return extra > (limit - pages) / kv_.blockPages()
+               ? limit : pages + static_cast<uint32_t>(extra) * kv_.blockPages();
+  };
+  auto &full = held[static_cast<size_t>(kv::PageForm::Full)];
+  full = withWork(full);
   // All or nothing: pages one admission took go back when the next fails,
   // and the refusal names the free pages of every form the attempt takes
   // (beyond those held), which the room made for it keeps: their extents,
@@ -3966,9 +3995,12 @@ TokenAdmission Cache::restoreRequest(uint64_t requestId, const CacheLookup &look
     const auto each = static_cast<size_t>(form);
     if (!restored[each])
       continue;
-    if (const TokenAdmission admission = admitPages(restored[each], taken[each], form, held[each]);
-        !admission.granted())
+    if (TokenAdmission admission = admitPages(restored[each], taken[each], form, held[each]);
+        !admission.granted()) {
+      if (form == kv::PageForm::Full)
+        admission.additionalPages = withWork(admission.additionalPages);
       return refused(admission);
+    }
   }
   if (!unspilled.empty()) {
     const KvPageMoveResult moved =
@@ -4356,21 +4388,9 @@ Cache::DiskChoice Cache::nextDiskReplacement(bool inUse, bool active, bool ahead
 }
 
 bool Cache::diskHistory(uint64_t block) const {
-  if (!superseded(block))
-    return false;
   // The nearest states below it on each branch: one with an SSD copy
   // supersedes it there; one without passes the search on below it.
-  for (std::vector<uint64_t> pending = kv_.children(block); !pending.empty();) {
-    const uint64_t at = pending.back();
-    pending.pop_back();
-    ++searchVisits_;
-    if (states_.onDisk(at))
-      return true;
-    if (kv_.stateBelow(at))
-      for (const uint64_t child : kv_.children(at))
-        pending.push_back(child);
-  }
-  return false;
+  return superseded(block) && anyOnStatePath(block, [&](uint64_t at) { return states_.onDisk(at); });
 }
 
 std::optional<CacheEvictionCandidate> Cache::unneededWindow() const {
@@ -4982,21 +5002,8 @@ bool Cache::stateBelow(uint64_t block, const std::unordered_set<uint64_t> &gone)
   const uint32_t all = kv_.statesBelow(block);
   if (all > gone.size())
     return true;
-  if (!all)
-    return false;
   // Walk only paths leading to a state until one survives.
-  for (std::vector<uint64_t> pending = kv_.children(block); !pending.empty();) {
-    const uint64_t id = pending.back();
-    pending.pop_back();
-    ++searchVisits_;
-    if (states_.contains(id) && !gone.contains(id))
-      return true;
-    if (kv_.stateBelow(id)) {
-      const std::vector<uint64_t> children = kv_.children(id);
-      pending.insert(pending.end(), children.begin(), children.end());
-    }
-  }
-  return false;
+  return all && anyOnStatePath(block, [&](uint64_t at) { return states_.contains(at) && !gone.contains(at); });
 }
 
 bool Cache::stopsSearch(uint64_t block, const std::unordered_set<uint64_t> &gone) const {
@@ -5051,17 +5058,9 @@ bool Cache::supersededNow(uint64_t block, const std::unordered_set<uint64_t> &go
           return chain.size() >= depth && chain[depth - 1] == id;
         }))
       return true;
-    for (std::vector<uint64_t> pending = kv_.children(id); !pending.empty();) {
-      const uint64_t at = pending.back();
-      pending.pop_back();
-      ++searchVisits_;
-      if (states_.ordinary(at) && !gone.contains(at) && !unrendered(at))
-        return true;
-      if (kv_.stateBelow(at))
-        for (const uint64_t child : kv_.children(at))
-          pending.push_back(child);
-    }
-    return false;
+    return anyOnStatePath(id, [&](uint64_t at) {
+      return states_.ordinary(at) && !gone.contains(at) && !unrendered(at);
+    });
   };
   // What supersedes it: an ordinary state below it. In a persistent tier,
   // where a restart takes the block's state back, only one a restart takes

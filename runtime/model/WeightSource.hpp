@@ -106,6 +106,7 @@ struct FileCacheSample final {
   bool normalPressure = false;
   uint64_t fileBackedBytes = 0;
   uint64_t floorBytes = 0;
+  uint64_t freeBytes = 0; // excludes speculative pages, already counted as file-backed
 };
 // The live sample; none when macOS does not report any part of it.
 [[nodiscard]] std::optional<FileCacheSample> sampleFileCache() noexcept;
@@ -183,6 +184,12 @@ private:
   std::atomic<bool> cached_{false};
   std::atomic<uint64_t> samples_{0}, drops_{0};
 };
+
+// An opt-in expert cache needs enough reclaimable or free memory above
+// the file cache floor for a round of staging. After pressure or a failed
+// sample it waits for a full second of normal samples before caching again.
+[[nodiscard]] CachedSpans::Sampler expertCacheSampler(uint64_t stagingBytes,
+                                                      CachedSpans::Sampler sample = sampleFileCache);
 
 // A tensor of a source file: dtype and shape as the file names them, and
 // where its bytes are in the file's tensor data.

@@ -6,14 +6,16 @@
 #include "metal/kernels/common/int8_activations.h"
 #include "metal/kernels/common/kv_extent.h"
 #include "metal/kernels/common/kv_paging.h"
+#include "metal/kernels/common/kv_q4.h"
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
 #include <metal_stdlib>
 
 using namespace metal;
 using namespace mpp::tensor_ops;
 
-// Paged attention over INT8 or BF16 KV. INT8 has one fp32 scale per
-// (token, KV head); BF16 reads the stored values directly. The preceding
+// Paged attention over INT8, BF16 or packed Q4 KV. INT8 has one fp32 scale per
+// (token, KV head); BF16 reads the stored values directly. Q4 expands to BF16 on
+// the way to the matrix products. The preceding
 // store writes each row's K/V to its row's slot: a prompt row's is final, a
 // decode tree row's is its own row of the block, whose accepted path a commit
 // moves to the slots of its depths; committed_tokens controls visibility,
@@ -31,7 +33,7 @@ using namespace mpp::tensor_ops;
 // (splash_attention_combine_splits). Window 0 and no sinks is plain causal
 // attention over the whole history.
 //
-// Every attention dispatch's tiles share this device-operand page loop.
+// Every dense attention dispatch's tiles share this page loop.
 constant uint SplashAttentionMaximumSplits = SPLASH_ATTENTION_MAXIMUM_SPLITS;
 constant uint SplashAttentionTileRows = SPLASH_ATTENTION_TILE_ROWS;
 
@@ -365,14 +367,63 @@ inline float splash_attention_query_codes(device const bfloat *queries, device i
   return as_type<float>(int8_activation_bits(block.scale, finite != 0));
 }
 
-// One tile over its split's pages, whose K/V (INT8 with their scales, or
-// BF16) it consumes in place as device tensor operands: a tile (or a part of
-// one) of RowsPerTile rows. Queries are KV-head-major
+// The 256 threads expand a packed page into a BF16 stage, used first
+// for K and then, after the QK barrier, for V. Each thread takes half a
+// group (16 consecutive dimensions) of one token's keys.
+template <uint D>
+inline void splash_q4_stage_keys(SplashKvPageTensors<SplashKvQ4> page, threadgroup bfloat *stage, uint thread_index) {
+  constexpr ushort Block = SplashKvFormat<SplashKvQ4>::ScaleBlock;
+  static_assert(D == 128 && SplashKvPageTokens == 32 && Block == 32);
+  const uint key = thread_index * 16;
+  const ushort4 codes = *reinterpret_cast<device const ushort4 *>(page.keys + key / 2);
+  const half2 scale = page.key_scales[key / Block];
+#pragma unroll
+  for (ushort i = 0; i < 4; ++i)
+    *reinterpret_cast<threadgroup bfloat4 *>(stage + key + i * 4) = splash_q4_expand4(codes[i], scale);
+}
+
+// A thread reads eight dimensions of V for two tokens. Fetch the codes
+// and scales before the QK barrier and expand them after the softmax.
+// A stale, non-finite scale beyond the last visible token must never
+// reach PV, even at zero weight.
+template <uint D> struct SplashQ4PageValues {
+  static constexpr constant ushort N = SplashKvPageTokens, Block = SplashKvFormat<SplashKvQ4>::ScaleBlock;
+  ushort token, dimension;
+  half2 first, second;
+  uchar2 codes[4];
+
+  void load(SplashKvPageTensors<SplashKvQ4> page, uint live, uint thread_index) {
+    token = (thread_index % 16) * 2;
+    dimension = thread_index / 16 * 8;
+    const auto scale = [&](ushort t) {
+      return t < live ? page.value_scales[t * (D / Block) + dimension / Block] : half2(0);
+    };
+    first = scale(token);
+    second = scale(token + 1);
+#pragma unroll
+    for (ushort i = 0; i < 4; ++i)
+      codes[i] = *reinterpret_cast<device const uchar2 *>(page.values + (dimension / 2 + i) * N + token);
+  }
+
+  void store(threadgroup bfloat *stage) const {
+#pragma unroll
+    for (ushort i = 0; i < 4; ++i) {
+      const ushort d = dimension + i * 2;
+      const bfloat2 a = splash_q4_expand(codes[i].x, first), b = splash_q4_expand(codes[i].y, second);
+      *reinterpret_cast<threadgroup bfloat2 *>(stage + d * N + token) = bfloat2(a.x, b.x);
+      *reinterpret_cast<threadgroup bfloat2 *>(stage + (d + 1) * N + token) = bfloat2(a.y, b.y);
+    }
+  }
+};
+
+// One tile over its split's pages, whose K/V it reads in place or, for
+// packed Q4, through a BF16 stage: a tile (or a part of one) of
+// RowsPerTile rows. Queries are KV-head-major
 // [kv head][row][query head in group][dimension], so the tile's fused rows
 // form one contiguous M x D tensor. Each page is reached through its table
 // entry (kv_extent.h).
 // Three barriers per page order the score store, the softmax and the
-// probability reads of PV.
+// probability reads of PV. Packed pages use the same three barriers.
 // Int8Queries (INT8 K/V only) scores the tile's queries as INT8 codes
 // against the INT8 keys, exact in int32 (|sum| < 2^22 at 256 dimensions);
 // the codes live in the threadgroup's own partials slot, which it writes
@@ -389,9 +440,11 @@ inline void splash_paged_attention_tile(
     threadgroup float *scores, threadgroup bfloat *probabilities,
     threadgroup float *row_max, threadgroup float *row_sum,
     threadgroup float *previous_scale, threadgroup atomic_uint *rescale,
-    SplashAttentionTree tree, uint thread_index) {
+    SplashAttentionTree tree, uint thread_index, threadgroup bfloat *stage) {
   constexpr ushort M = RowsPerTile * QueryHeadsPerKVHead;
-  static_assert(splash_kv_element_per_dimension<CacheElement>(), "the page loop reads one element a dimension");
+  constexpr bool Packed = is_same<CacheElement, SplashKvQ4>::value;
+  static_assert(Packed || splash_kv_element_per_dimension<CacheElement>());
+  using Operand = conditional_t<Packed, threadgroup bfloat *, device CacheElement *>;
   constexpr bool Quantized = SplashKvFormat<CacheElement>::TokenScales;
   constexpr ushort N = SplashKvPageTokens;
   constexpr ushort D = HeadDim;
@@ -430,20 +483,30 @@ inline void splash_paged_attention_tile(
     ancestors = place.ancestors;
     depth = place.depth;
   }
-  // The query codes are device writes the whole threadgroup reads.
+  const SplashKvAddressing<KVHeads, HeadDim, CacheElement> addressing(kv, kv_head);
+  // The split reserves 64 rows of scores even for a partial tile.
+  // At D = 128 that is the size of one expanded plane (8 KiB).
+  // Stage the first K now; subsequent pages use the previous scores.
+  SplashKvPageTensors<CacheElement> tensors{};
+  if constexpr (Packed) {
+    constexpr uint Capacity = SPLASH_ATTENTION_TILE_ROWS * QueryHeadsPerKVHead /
+                              SPLASH_ATTENTION_TILE_PARTS(QueryHeadsPerKVHead);
+    static_assert(Capacity * sizeof(Score) == D * sizeof(bfloat));
+    tensors = addressing.page(page_table[page_begin]);
+    splash_q4_stage_keys<D>(tensors, stage, thread_index);
+  }
+  // Share staged keys and, for INT8 queries, the codes written to device memory.
   threadgroup_barrier(Int8Queries ? mem_flags::mem_threadgroup | mem_flags::mem_device
                                   : mem_flags::mem_threadgroup);
 
   threadgroup Score *page_score_tile = reinterpret_cast<threadgroup Score *>(scores);
   auto qt = tensor(queries, dextents<int, 2>{D, M}, array<int, 2>{1, D});
-  auto st = tensor(page_score_tile, dextents<int, 2>{N, M}, array<int, 2>{1, N});
   auto pt = tensor(probabilities, dextents<int, 2>{N, M}, array<int, 2>{1, N});
   auto p0 = pt.slice<N, M>(0, 0);
-  auto key_type = tensor(static_cast<device CacheElement *>(nullptr),
+  auto key_type = tensor(static_cast<Operand>(nullptr),
                          dextents<int, 2>{D, N}, array<int, 2>{1, D});
-  auto value_type = tensor(static_cast<device CacheElement *>(nullptr),
+  auto value_type = tensor(static_cast<Operand>(nullptr),
                            dextents<int, 2>{N, D}, array<int, 2>{1, N});
-  const SplashKvAddressing<KVHeads, HeadDim, CacheElement> addressing(kv, kv_head);
   auto q0 = qt.template slice<D, M>(0, 0);
   auto k0 = key_type.template slice<D, N>(0, 0);
   auto v0 = value_type.template slice<N, D>(0, 0);
@@ -472,20 +535,32 @@ inline void splash_paged_attention_tile(
   const SplashAttentionWholePages whole =
       splash_attention_whole_pages<Window>(committed_tokens, active_rows, in_tree, tree.anchor);
   for (uint page = page_begin; page < page_end; ++page) {
-    const SplashKvPageTensors<CacheElement> tensors =
-        addressing.page(page_table[page]);
     uint token_start = page * N;
-    auto kt = tensor(tensors.keys, dextents<int, 2>{D, N}, array<int, 2>{1, D});
-    auto vt = tensor(tensors.values, dextents<int, 2>{N, D}, array<int, 2>{1, N});
-    device const float *key_scales = tensors.key_scales;
-    device const float *value_scales = tensors.value_scales;
+    Operand keys, values;
+    device const float *key_scales = nullptr, *value_scales = nullptr;
+    if constexpr (Packed) {
+      keys = stage;
+      values = stage;
+    } else {
+      tensors = addressing.page(page_table[page]);
+      keys = tensors.keys;
+      values = tensors.values;
+      key_scales = tensors.key_scales;
+      value_scales = tensors.value_scales;
+    }
+    auto kt = tensor(keys, dextents<int, 2>{D, N}, array<int, 2>{1, D});
+    auto vt = tensor(values, dextents<int, 2>{N, D}, array<int, 2>{1, N});
 
     auto page_scores = qk.template get_destination_cooperative_tensor<
         decltype(q0), decltype(k0), Score>();
     // One full-dimension product initializes the score CT through MPP.
     auto ks = kt.template slice<D, N>(0, 0);
     qk.run(q0, ks, page_scores);
+    auto st = tensor(page_score_tile, dextents<int, 2>{N, M}, array<int, 2>{1, N});
     page_scores.store(st.template slice<N, M>(0, 0));
+    SplashQ4PageValues<D> pending;
+    if constexpr (Packed)
+      pending.load(tensors, visible_tokens - token_start, thread_index);
     if (thread_index == 0)
       atomic_store_explicit(rescale, 0u, memory_order_relaxed);
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -501,7 +576,20 @@ inline void splash_paged_attention_tile(
           reinterpret_cast<device const float4 *>(key_scales),
           reinterpret_cast<device const float4 *>(value_scales), token_start,
           visible_tokens, committed_tokens, active_rows, in_tree, tree.anchor, ancestors, depth, thread_index);
+    if constexpr (Packed)
+      pending.store(stage);
     threadgroup_barrier(mem_flags::mem_threadgroup);
+    if constexpr (Packed) {
+      // The softmax no longer needs the scores. Reuse their space for
+      // the next K. The current V stays in vt until the PV barrier.
+      if (page + 1 < page_end) {
+        tensors = addressing.page(page_table[page + 1]);
+        auto next = reinterpret_cast<threadgroup bfloat *>(page_score_tile);
+        splash_q4_stage_keys<D>(tensors, next, thread_index);
+        page_score_tile = reinterpret_cast<threadgroup Score *>(stage);
+        stage = next;
+      }
+    }
     if (atomic_load_explicit(rescale, memory_order_relaxed)) {
 #pragma unroll
       for (ushort index = 0; index < running.get_capacity(); ++index) {

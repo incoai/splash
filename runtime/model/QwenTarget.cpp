@@ -253,11 +253,15 @@ ops::LaneTable QwenTarget::addPrefillHistories(PrefillStep &step, uint32_t layer
   for (size_t index = 0; index < step.sequences.size(); ++index) {
     const QwenTargetPrefillSequence &sequence = step.sequences[index];
     const uint32_t firstPage = sequence.chunk.committed_tokens / kv::kPageTokens;
+    // Only a single chunk's lists cover the whole command. A later
+    // chunk could attend to other blocks of this layer.
+    const ops::AttentionBlocks lists = blocks.empty() ? ops::AttentionBlocks{} : blocks[index];
+    const uint32_t count = step.singleStep && lists.stride ? kv::attentionLists(sequence.rows) : 0;
     const PrefillKv history =
         step.spilled.prefill(step.graph, layer, sequence.lane, firstPage,
                              kv::chunkedPrefillRequiredPages(sequence.chunk) - firstPage,
-                             {(*pageTables)[index], step.kvLayers[layer]});
-    histories[index] = {history.kv, blocks.empty() ? ops::AttentionBlocks{} : blocks[index]};
+                             {(*pageTables)[index], step.kvLayers[layer]}, lists, count);
+    histories[index] = {history.kv, lists};
     tables.push_back(history.table);
   }
   return step.spilled.active() ? ops::laneTable({tables}) : pageTables;

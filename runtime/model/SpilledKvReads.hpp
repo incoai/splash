@@ -64,7 +64,8 @@ public:
   // `pool`. The chunk's pages are [chunkFirstPage, chunkFirstPage +
   // chunkPages).
   [[nodiscard]] PrefillKv prefill(metal::CommandGraph &graph, uint32_t layer, uint32_t sequence,
-                                  uint32_t chunkFirstPage, uint32_t chunkPages, const PrefillKv &pool);
+                                  uint32_t chunkFirstPage, uint32_t chunkPages, const PrefillKv &pool,
+                                  const ops::AttentionBlocks &blocks, uint32_t count);
   // After a layer's attention in every chunk of the command: the hand-off
   // of a stream with one buffer to the next layer's reads.
   void layerEnd(metal::CommandGraph &graph, uint32_t layer);

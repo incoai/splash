@@ -737,6 +737,66 @@ class SystemProxyTest(unittest.TestCase):
             hub.take_system_proxy(environment)
             self.assertEqual(environment, {"PATH": "/bin"})
 
+    def test_httpx_builds_under_the_no_proxy_taken_from_the_system_and_the_user(self):
+        """httpx refuses an IPv6 network and a bracketed IPv6 address in
+        no_proxy: the one is left out, the other written bare, whoever named
+        it, and every other host stays in its order."""
+        import httpx
+
+        system = {"http": "http://127.0.0.1:7890", "https": "http://127.0.0.1:7890"}
+        loopback = "127.0.0.1,localhost,::1"
+        kept = "*.local,169.254/16,10.0.0.0/8,localhost:8080"
+        refused = "::1/128,fc00::/7,fe80::/10,[::1]"
+        for exceptions, user, expected in (
+            (f"{refused},{kept}", None, f"{loopback},{kept}"),
+            (
+                "*.local",
+                f"[::1],.corp,{refused},10.0.0.0/8,localhost:8080",
+                "::1,.corp,10.0.0.0/8,localhost:8080,127.0.0.1,localhost,*.local",
+            ),
+            # Hosts httpx takes as they are stay as they are.
+            (kept, ".corp,::1", f".corp,::1,127.0.0.1,localhost,{kept}"),
+        ):
+            settings = {"exclude_simple": False, "exceptions": exceptions.split(",")}
+            environment = {} if user is None else {"NO_PROXY": user}
+            with (
+                self.subTest(exceptions=exceptions, user=user),
+                mock.patch(
+                    "urllib.request.getproxies_macosx_sysconf", return_value=system
+                ),
+                mock.patch("_scproxy._get_proxy_settings", return_value=settings),
+            ):
+                hub.take_system_proxy(environment)
+                with mock.patch.dict(os.environ, environment, clear=True):
+                    httpx.Client().close()
+                self.assertEqual(environment["no_proxy"], expected)
+
+    def test_an_exception_that_holds_several_hosts_is_read_host_by_host(self):
+        """One system exception may hold a comma, which separates hosts in
+        no_proxy: httpx reads each, so each is kept or left out by itself."""
+        import httpx
+
+        system = {"http": "http://127.0.0.1:7890", "https": "http://127.0.0.1:7890"}
+        for exception, kept in (
+            ("10.0.0.0/8,fe80::/10", "10.0.0.0/8"),
+            ("*.local, fe80::/10", "*.local"),
+        ):
+            settings = {"exclude_simple": False, "exceptions": (exception,)}
+            environment = {}
+            with (
+                self.subTest(exception=exception),
+                mock.patch(
+                    "urllib.request.getproxies_macosx_sysconf", return_value=system
+                ),
+                mock.patch("_scproxy._get_proxy_settings", return_value=settings),
+            ):
+                hub.take_system_proxy(environment)
+                with mock.patch.dict(os.environ, environment, clear=True):
+                    httpx.Client().close()
+                self.assertEqual(
+                    environment["no_proxy"], f"127.0.0.1,localhost,::1,{kept}"
+                )
+
 
 if __name__ == "__main__":
     unittest.main()

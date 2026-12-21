@@ -2387,6 +2387,19 @@ void qsaScratchCoversWindow(MetalBackend &backend) {
       const uint64_t scores = uint64_t{prefill.scoreRows} * prefill.scoreStride;
       if (!nativeScores) nativeScores = scores;
       const std::string name = std::string(family) + "'s " + std::to_string(window) + "-token window";
+      // PLE's two bf16 streams and one fp32 stream coexist, and every
+      // history must be copied out before the mix and QSA can use them.
+      const uint64_t stream = uint64_t{kChunk} * geometry.streamWidth() * sizeof(uint16_t);
+      const auto *base = static_cast<const uint8_t *>(prefill.qsaScores.contents());
+      check(prefill.qsaScores.sizeBytes() == std::max(scores * sizeof(float), 4 * stream) &&
+                prefill.normalized.contents() == base &&
+                prefill.pleConvolution.contents() == prefill.normalized.contents() &&
+                prefill.gate.contents() == base + stream &&
+                prefill.pleGated.contents() == base + 2 * stream &&
+                prefill.pleGated.sizeBytes() == 2 * stream &&
+                verify.pleConvolution.contents() != verify.normalized.contents() &&
+                verify.pleGated.contents() != verify.qsaScores.contents(),
+            "only prefill reuses the PLE streams for the mix and QSA scores of " + name);
       check(geometry.contextTokens() == window && selects(prefill, kChunk, {window - kChunk}) &&
                 selects(verify, kVerify, std::vector<uint32_t>(verifyLanes, window - kVerify)) &&
                 selects(verify, kBlock, std::vector<uint32_t>(blockLanes, window - 2)) && scores <= nativeScores,
@@ -2579,6 +2592,14 @@ void qsaShardedRankTest(MetalBackend &backend) {
   const std::array<QsaRankLane, 1> one{{{4 * 40'003 + 1, 8}}};
   qsaShardedRank(backend, "distinct", one, top, [&](uint32_t, std::vector<float> &v) {
     for (float &x : v) x = std::uniform_real_distribution<float>(0.0f, 1.0f)(rng);
+  });
+  // A power of two at the edge of a simdgroup's run of histogram bins.
+  // The top 511 scores are higher, so the first of the ties wins on every row.
+  qsaShardedRank(backend, "threshold at a simdgroup boundary", one, top, [&](uint32_t row, std::vector<float> &v) {
+    const float edge = std::ldexp(1.0f, int(row) * 32 - 119);
+    std::fill(v.begin(), v.end(), edge / 2);
+    for (uint32_t i = 0; i < top - 1; ++i) v[i * 64] = edge * 2;
+    for (uint32_t i = 0; i < 1000; ++i) v[i * 36 + 1] = edge;
   });
   // Every score zero: one bin of every block, past the gather's candidates.
   qsaShardedRank(backend, "all zero", one, top, [&](uint32_t, std::vector<float> &v) {
@@ -2870,8 +2891,10 @@ void prefillStagesInItsCommand(MetalBackend &backend) {
     CommandGraph graph;
     for (uint32_t index = 0; index < kChunks; ++index) {
       const model::Qwen4Scratch s = steps.prefillScratch(index);
-      ops::Embedding::add(graph, s.pleIndices, table, backend.view(expected, index * bytes, bytes), count);
       steps.addPrefillStage(graph, s, count, index + 1 == kChunks ? std::move(ahead) : std::vector<uint32_t>{});
+      ops::Embedding::add(graph, s.pleIndices, table, backend.view(expected, index * bytes, bytes), count);
+      graph.joinHost();
+      check(graph.command().events.back().beside == 1, "the PLE stage overlaps the independent embedding");
       ops::Embedding::add(graph, s.pleSlots,
                           ops::EmbeddingWeights(count, width, ops::StoredRows(s.pleStaging, GGUF_FMT_BF16)),
                           backend.view(got, index * bytes, bytes), count);

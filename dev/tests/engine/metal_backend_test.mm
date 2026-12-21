@@ -489,6 +489,32 @@ bool awaitAllocationsReleased(const MetalBackend &backend) {
     return backend.memoryStats().allocatedBytes == 0;
 }
 
+// A rejected preparation saw the owners in one order. The next command
+// binds them in reverse, including two views of the first allocation.
+void retainsReorderedViews(const std::string &metallibPath) {
+    MetalBackend backend(metallibPath);
+    SharedEvent hold = backend.newSharedEvent();
+    CommandTicket ticket;
+    uint64_t bytes = 0;
+    {
+        const uint32_t one = 1;
+        const MetalBuffer a = sharedBuffer(backend, 2 * sizeof(uint32_t));
+        const MetalBuffer b = sharedBuffer(backend, sizeof(uint32_t));
+        bytes = backend.memoryStats().allocatedBytes;
+        const std::array invalid{addition(a, one, one), addition(b, one, one), addition({}, one, one)};
+        rejects([&] { backend.preparePipelines(invalid); }, "empty buffer", "an empty binding was accepted");
+        const std::array dispatches{addition(b, one, one), addition(a, one, one),
+                                    addition(backend.view(a, sizeof(uint32_t), sizeof(uint32_t)), one, one)};
+        const std::array events{EventStep{0, hold, 1, EventStep::Kind::Wait}};
+        ticket = backend.submitCommandAsync(Command{dispatches, events});
+    }
+    const uint64_t retained = backend.memoryStats().allocatedBytes;
+    hold.signal(1);
+    (void)ticket.wait();
+    require(retained == bytes && awaitAllocationsReleased(backend),
+            "a command did not keep both allocations until completion");
+}
+
 // A synchronous submission throws once the watchdog gives up on its command,
 // which keeps its allocations until the GPU ends it.
 void synchronousWaitObeysTheWatchdog(const std::string &metallibPath) {
@@ -4058,6 +4084,7 @@ std::span<const splash::test::TestCase> behaviourTests() {
         {"shutdownLeavesTicketTeardownToTheCommand", [] { shutdownLeavesTicketTeardownToTheCommand(metallib); }},
         {"shutdownSparesACommandThatCompletes", [] { shutdownSparesACommandThatCompletes(metallib); }},
         {"dispatchProfilingCoversEveryCommand", [] { dispatchProfilingCoversEveryCommand(metallib); }},
+        {"retainsReorderedViews", [] { retainsReorderedViews(metallib); }},
         {"preparedPipelinesCompileAhead", [] { preparedPipelinesCompileAhead(metallib); }},
         {"functionConstantsSpecializePipelines", [] { functionConstantsSpecializePipelines(metallib); }},
         {"pipelinesCreatedTogether", [] { pipelinesCreatedTogether(metallib); }},

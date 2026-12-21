@@ -1170,6 +1170,54 @@ void checkMuseGlimmerCheckpoints(MetalBackend &backend, const std::filesystem::p
     model::WeightImages images(backend, "fixture");
     model::SafetensorsTargetLoader files(backend, images, root, model::safetensorsTargetPlan(g));
     const model::MuseGlimmerWeights weights = model::loadMuseGlimmerWeights(backend, g, files);
+    const auto &head = weights.logitsProjection.blocks().segments.front();
+    check(head.uniformQ4K == (form == MuseGlimmerForm::Int4), "only Muse's INT4 projections have uniform coefficients");
+    if (form == MuseGlimmerForm::Int4) {
+      model::WeightImages converted(backend, "fixture");
+      model::GgufTargetLoader input(backend, converted, {path}, model::ggufTargetPlan(g));
+      const auto gguf = model::loadMuseGlimmerWeights(backend, g, input);
+      const auto &other = gguf.logitsProjection.blocks().segments.front();
+      check(other.uniformQ4K && other.meta.sizeBytes() == head.meta.sizeBytes() &&
+                std::memcmp(other.meta.contents(), head.meta.contents(), head.meta.sizeBytes()) == 0,
+            "Muse's GGUF and INT4 use identical compact metadata");
+      const auto before = bytesOf(images);
+      images.release();
+      splash::test::restoreWeights(images);
+      check(before == bytesOf(images), "restoring the INT4 images repeats the compact layout");
+
+      // A subgroup different only in the high half of the last block must
+      // keep the ordinary representation of the whole layer, including
+      // earlier tensors that passed their checks.
+      auto mixed = museGlimmerConverted(g, tensors, form);
+      // Negative F16 scale and minimum, times 63 and 37 respectively.
+      // Both six-bit integers use the upper bits of the scale bytes.
+      auto &output = tensorNamed(mixed, "output.weight").data;
+      const uint32_t header[] = {0xb000b400, 0xffffffff, 0xa5a5a5a5, 0x5f5f5f5f};
+      std::memcpy(output.data(), header, sizeof(header));
+      auto &down = tensorNamed(mixed, "blk.0.ffn_down.weight").data;
+      down[down.size() - 129] ^= 1;
+      const auto fallback = directory / "different-subgroup.gguf";
+      writeMuseGlimmerGguf(fallback, mixed, g);
+      model::WeightImages alternate(backend, "fixture");
+      model::GgufTargetLoader mixedFiles(backend, alternate, {fallback}, model::ggufTargetPlan(g));
+      const auto changed = model::loadMuseGlimmerWeights(backend, g, mixedFiles);
+      const auto &signedHead = changed.logitsProjection.blocks().segments.front();
+      const float expected[] = {-15.75f, 4.625f};
+      check(signedHead.uniformQ4K && !std::memcmp(signedHead.meta.contents(), expected, sizeof(expected)),
+            "uniform Q4_K stores signed products of the scale and minimum");
+      check(!changed.layers[0].gateProjection.blocks().segments.front().uniformQ4K &&
+                !changed.layers[0].downProjection.blocks().segments.front().uniformQ4K &&
+                changed.layers[1].gateProjection.blocks().segments.front().uniformQ4K,
+            "one differing Q4_K subgroup falls back for just that image");
+
+      model::WeightImages reserved(backend, "fixture");
+      reserved.release();
+      model::GgufTargetLoader planned(backend, reserved, {path}, model::ggufTargetPlan(g));
+      const auto plain = model::loadMuseGlimmerWeights(backend, g, planned);
+      check(!plain.logitsProjection.blocks().segments.front().uniformQ4K &&
+                plain.manifestFingerprintSha256 == gguf.manifestFingerprintSha256,
+            "a reserved image keeps ordinary Q4_K with the same cache identity");
+    }
     const std::array<uint32_t, 2> captured{1, g.layers - 1};
     bool norms = weights.layers.size() == g.layers && weights.finalNorm.float32 && weights.tokenNorm.float32 &&
                  weights.finalNorm.epsilon == SPLASH_RMS_EPSILON_E5;
@@ -1183,15 +1231,37 @@ void checkMuseGlimmerCheckpoints(MetalBackend &backend, const std::filesystem::p
   }
   std::vector<splash::test::SyntheticTensor> mlx = museGlimmerCheckpoint(g, MuseGlimmerForm::Mlx);
   seedCheckpoint(mlx, 2204);
-  const auto mlxRoot = directory / "muse-glimmer-MLX", namedRoot = directory / "muse-glimmer-MLX-named";
-  splash::test::writeSyntheticShard(mlxRoot / "model.safetensors", mlx);
-  splash::test::writeSyntheticShard(namedRoot / "model.safetensors", transformersNamed(mlx));
-  {
-    const model::SafetensorsCheckpoint checkpoint(mlxRoot), named(namedRoot);
-    check(written(model::safetensorsTargetPlan(g).images(checkpoint, {}).images) ==
-              written(model::safetensorsTargetPlan(g).images(named, {}).images),
-          "an MLX Muse Glimmer conversion writes the images of its tensors by transformers' names");
+  const auto mlxRoot = directory / "muse-glimmer-MLX";
+  const auto prepared = [&](const auto &root, const auto &tensors) {
+    splash::test::writeSyntheticShard(root / "model.safetensors", tensors);
+    const model::SafetensorsCheckpoint checkpoint(root);
+    return written(model::safetensorsTargetPlan(g).images(checkpoint, {}).images);
+  };
+  const auto canonical = prepared(mlxRoot, mlx);
+  check(canonical == prepared(directory / "muse-glimmer-MLX-named", transformersNamed(mlx)) &&
+            canonical == prepared(directory / "muse-glimmer-MLX-root", rootHead(mlx)),
+        "Muse Glimmer's MLX head and trunk names preserve every prepared image");
+
+  // Cover all four centered norms and the scaled final norm with independent
+  // F32 values, including F16 values that would change if rounded to BF16.
+  auto halfNorms = museGlimmerMlx128(g);
+  seedCheckpoint(halfNorms, 2205);
+  auto floatNorms = halfNorms;
+  for (auto &tensor : floatNorms) {
+    if (tensor.shape.size() != 1) continue;
+    tensor.dtype = "F32";
+    std::vector<uint8_t> data(tensor.shape[0] * sizeof(float));
+    for (uint64_t i = 0; i < tensor.shape[0]; ++i) {
+      uint16_t bits;
+      std::memcpy(&bits, tensor.data.data() + 2 * i, 2);
+      const float value = h2f(bits);
+      std::memcpy(data.data() + 4 * i, &value, 4);
+    }
+    tensor.data = std::move(data);
   }
+  check(prepared(directory / "muse-glimmer-MLX128-f16", halfNorms) ==
+            prepared(directory / "muse-glimmer-MLX128-f32", floatNorms),
+        "Muse Glimmer's F16 norms give the same centered and scaled images as their F32 values");
   model::WeightImages images(backend, "fixture");
   model::SafetensorsTargetLoader files(backend, images, mlxRoot, model::safetensorsTargetPlan(g));
   const model::MuseGlimmerWeights weights = model::loadMuseGlimmerWeights(backend, g, files);
@@ -1308,6 +1378,40 @@ void checkRepack(MetalBackend &backend, const std::filesystem::path &directory, 
     check(std::equal(actual.begin(), actual.end(), reference.begin(), reference.end()), what);
   } catch (const std::exception &error) {
     check(false, what + ": " + error.what());
+  }
+}
+
+// A source begins partway through a file. Compare whole heads (including
+// an odd number of pairs) and slices across heads to the stored row IDs.
+void checkPairedHeadReads(const std::filesystem::path &directory) {
+  constexpr uint64_t rowBytes = 144, offset = 19, first = 3;
+  for (uint32_t head : {2u, 6u, 128u}) {
+    const uint32_t rows = 3 * head;
+    std::vector<uint8_t> input(offset + (first + rows) * rowBytes);
+    for (size_t i = 0; i < input.size(); ++i) input[i] = uint8_t(i * 29 + i / rowBytes);
+    const auto path = directory / "paired-heads";
+    splash::test::writeFile(path, input);
+    model::WeightSource source(path);
+    model::gguf::Repack step;
+    step.format = GGUF_FMT_Q4K;
+    step.columns = 256;
+    step.rows = rows;
+    step.sources.push_back({"query", kQuantFormats[step.format].ggml_type, offset, rows, rowBytes,
+                            {.pairedHeadRows = head}, &source});
+    step.sources.front().first = first;
+    std::vector<uint8_t> expected(rows * rowBytes), actual(rows * rowBytes);
+    for (uint32_t i = 0; i < rows; ++i) {
+      const uint32_t at = (i / head) * head + (2 * i) % head + (i % head >= head / 2);
+      std::memcpy(expected.data() + i * rowBytes, input.data() + offset + (first + at) * rowBytes, rowBytes);
+    }
+    model::readRepackRows(step, 0, rows, actual.data());
+    check(actual == expected, "paired heads read in order");
+    model::readRepackRows(step, head - 1, head + 2, actual.data());
+    check(std::equal(actual.begin(), actual.begin() + (head + 2) * rowBytes,
+                     expected.begin() + (head - 1) * rowBytes), "read across partial paired heads");
+    ++step.sources.front().first;
+    splash::test::rejects([&] { model::readRepackRows(step, 0, rows, actual.data()); },
+                          "truncated", "a truncated paired head was accepted");
   }
 }
 
@@ -2851,6 +2955,7 @@ int main(int argc, char **argv) {
     const splash::test::TemporaryDirectory directory("splash-gguf-preparation");
     const Goldens hashes = goldens(argv[2], @"gguf_images");
     MetalBackend backend(argv[1]);
+    checkPairedHeadReads(directory.path());
     checkPipelineOrder();
     checkMxfp8Blocks();
     // First of the GPU's, so that the peak allocation it checks against is its own.

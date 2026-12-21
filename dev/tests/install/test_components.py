@@ -413,6 +413,53 @@ class ComponentTest(unittest.TestCase):
         with self.assertRaisesRegex(models.ModelError, "BF16"):
             components.fetch("draft", REPO, self.models)
 
+    def test_fractional_draft_can_be_reused_offline(self):
+        config = dict(
+            DRAFT,
+            quantization_config=dict(
+                quant_method="fractional_q4", bits=4, group_size=256, format="packed"
+            ),
+        )
+        (self.repo / "config.json").write_text(json.dumps(config))
+        write_safetensors(
+            self.repo / "model.safetensors",
+            {
+                "fc.weight_packed": ([1, 128], "U8", bytes(128)),
+                "fc.weight_scale": ([1, 1], "F16", bytes(2)),
+                "fc.weight_offset": ([1, 1], "F16", bytes(2)),
+                "norm.weight": BF16,
+            },
+        )
+        self.assertEqual(components.fetch("draft", REPO, self.models), self.snapshot)
+        with mock.patch("huggingface_hub.constants.HF_HUB_OFFLINE", True):
+            self.assertEqual(
+                components.fetch("draft", REPO, self.models), self.snapshot
+            )
+        self.assertEqual(len(self.hub.downloads), 2)
+
+    def test_draft_types_must_match_the_declared_quantization(self):
+        config = self.repo / "config.json"
+        path = self.repo / "model.safetensors"
+        quant = dict(quant_method="fractional_q4", bits=4, group_size=256)
+        nullable = dict(DRAFT, quantization_config=dict(quant, format=None))
+        config.write_text(json.dumps(nullable))
+        write_safetensors(path, {"fc.weight_scale": ([1], "F16", bytes(2))})
+        components._check_weights(path, "draft", config)
+        for metadata, name, dtype, error in (
+            (None, "fc.weight_packed", "U8", "BF16"),
+            (dict(quant, format=""), "fc.weight_scale", "F16", "quantization"),
+            (dict(quant, group_size=128), "fc.weight_scale", "F16", "quantization"),
+            (quant, "fc.weight_scale", "BF16", "F16"),
+            (quant, "norm.weight", "F16", "BF16"),
+        ):
+            with self.subTest(name=name, dtype=dtype):
+                config.write_text(json.dumps(dict(DRAFT, quantization_config=metadata)))
+                write_safetensors(
+                    path, {name: ([1], dtype, bytes(1 if dtype == "U8" else 2))}
+                )
+                with self.assertRaisesRegex(models.ModelError, error):
+                    components._check_weights(path, "draft", config)
+
     def test_a_partial_or_corrupt_adapter_is_not_selected(self):
         (self.repo / "adapter_config.json").write_text(json.dumps(LORA))
         with self.assertRaisesRegex(models.ModelError, "adapter_model"):

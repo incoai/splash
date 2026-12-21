@@ -1736,11 +1736,12 @@ per-row kernel (q/k norm and RoPE) takes a grid of each sequence's rows up to th
 threadgroup reading its sequence's layout entry once, and a row or tile past its sequence's rows
 writes nothing. The projection's K-head threadgroups also store their row's key
 and value in its page slot through the sequence's page table (`splash_store_kv_slot`: INT8 at a
-scale per row and head of the largest magnitude over 127, BF16 as it is, or on Qwen4-35B-A3B NVFP4 at
-a scale per 16 dimensions), so the attention
-reads every row's K/V from the pages with no store of its own: the projection's kernels are
-compiled for each page format (`attention_q8_qkv…`, `attention_bf16_qkv…`, `attention_nvfp4_qkv…`).
-It runs the geometries of `kCompiledAttention` (`runtime/ops/PagedAttention.cpp`):
+scale per row and head of the largest magnitude over 127, BF16 as it is, Qwen4-35B-A3B's NVFP4 at
+a scale per 16 dimensions, or Muse Glimmer's 4-bit codes at a scale and offset per 32 dimensions).
+Attention reads every row's K/V from the pages with no store of its own. The projection's kernels
+are compiled for each page format (`attention_q8_qkv…`, `attention_bf16_qkv…`,
+`attention_nvfp4_qkv…`, `attention_q4_qkv…`).
+The projection runs the geometries of `kCompiledAttention` (`runtime/ops/PagedAttention.cpp`):
 query heads over KV heads of a head dimension (`_d128` in the names of 128-wide heads' kernels;
 256 is unnamed) in a value order, each compiled with the variants its layers take, which a layer
 selects with an `ops::AttentionVariant`. Its queries and keys are rotated by the geometry's
@@ -4120,11 +4121,10 @@ rows: from 1,024 rows a command runs in two steps at a share of its own, on
 that 48 GB Mac 0.50-0.53 of the channels against 0.35 in one step, so a prompt
 beside a decoder, where its units hold fewer rows than that and its chunks
 alone do not, computes less of its FFN in the split's W8A8 and its logits
-differ slightly. A split that stops while serving ([Neural
-Engine prefill](#neural-engine-prefill)) leaves the floor in place: the
-engine reads the model's limits once, as the start sets the split up, so
-its units keep the split's least rows on the GPU alone. `--disable-ane`
-leaves the FFN to the GPU alone and the floor at 512 rows.
+differ slightly. The scheduler refreshes the model's limits between commands.
+When the [Neural Engine split](#neural-engine-prefill) pauses or stops, it
+uses the GPU cost estimate and a 512-row floor, as with `--disable-ane`.
+When the split resumes, its calibrated minimum and cost estimate apply again.
 A request that decodes beside a prompt of its priority or a lower one so
 waits between two of its token events at most about G and one decode cycle,
 a unit and the decode command after it, whose predicted time
@@ -4411,8 +4411,10 @@ in int8). A block's base unit is one page of those layers; its window unit
 is `Layout::windowUnitPages` pages that hold the windowed layers in their
 regions' order, taken and given back together, the last padded where they
 do not fill it (Inkling-2-Mini 5 pages, exact; Flint 3, 7 of their 42 slots
-unused). A page a window unit frees serves a base unit and the other way:
-there is no exchange between forms or pools. Only the pool and the lanes'
+unused). With `--kv-format q4_gs32_zpf16`, one Muse Glimmer page fits
+13 full-attention layers in 4 bits or four windowed layers in BF16. Its
+39 windowed layers take ten such pages per block. A page a window unit frees
+can serve a base unit and vice versa. Only the pool and the lanes'
 tables see pages; the block tree, its counts and the SSD see a block's two
 units (`KvCache::Block::page` and `window`). A lane has a page table per page
 of a block (`DecodeTensor::PageTable`, one after another): the base pages'
