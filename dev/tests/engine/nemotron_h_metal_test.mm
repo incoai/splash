@@ -42,6 +42,7 @@
 #include "model/SafetensorsCheckpoint.hpp"
 #include "model/SafetensorsImage.hpp"
 #include "model/SafetensorsTarget.hpp"
+#include "model/SlotFile.hpp"
 #include "model/WeightImages.hpp"
 #include "ops/ExecutionPlans.hpp"
 #include "ops/LaneRows.hpp"
@@ -72,6 +73,7 @@
 #include <random>
 #include <span>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -1807,9 +1809,12 @@ public:
         claim_(governor_, governor_.ledger().open({.cls = ClaimClass::Floor})),
         pages_(backend, governor_.allocationAdmission(), kvLayout(), kvLayout().minimumExtentPages(),
                kvLayout().minimumExtentPages()),
-        states_(backend, governor_.allocationAdmission(), model_.stateLayout(ops::GdnStateFormat::Float32), nullptr),
+        states_(backend, governor_.allocationAdmission(), stateLayout(),
+                std::make_shared<model::SlotFile>(
+                    model::SlotFile::slotBytesFor(stateLayout().cachedBytes()),
+                    std::make_shared<model::DiskBudget>(4 * model::SlotFile::slotBytesFor(stateLayout().cachedBytes())))),
         operators_(backend.capabilities(), ops::Int8Activations::Off) {
-    require(kvLayout().minimumExtentPages() >= pageTable_.size() && pages_.allocateExtent(0),
+    require(kvLayout().minimumExtentPages() >= 2 * pageTable_.size() && pages_.allocateExtent(0),
             "could not allocate the MTP test's KV extent");
     runtime_.emplace(model::RuntimeContext{backend, model_, pages_, states_, operators_});
   }
@@ -1849,11 +1854,24 @@ public:
     std::vector<Cycle> cycles;
   };
   enum class Break : uint8_t { None, FoldRejected, KeepRejectedInRing };
+  // A state a decode captures at `boundary`, once its rows reach it: into a
+  // reservation, or as a reply staged in idle prefill workspace, which the
+  // end of its request saves (Runtime::finishReply).
+  struct Capture final {
+    uint32_t boundary = 0;
+    bool reply = false;
+    std::shared_ptr<const CompositeState> state;
+    // The lane's own auxiliary state after the cycle that reached it.
+    std::vector<uint8_t> lane;
+  };
+  // Whether later requests take KV pages of their own, which leave those a
+  // cached state's prompt wrote as the engine's cache does.
+  void usePagesApart(bool apart) { std::iota(pageTable_.begin(), pageTable_.end(), apart ? kMtpPages : 0u); }
 
   // At least `count` tokens of request `id`, whose prompt of `prompt` tokens
   // is prefilled, at the rows its cycles choose or at `rows` a cycle.
   Decoded decode(uint64_t id, size_t prompt, uint32_t count, std::optional<uint32_t> rows = std::nullopt,
-                 Break broken = Break::None) {
+                 Break broken = Break::None, Capture *capture = nullptr) {
     using Instrumentation = model::RuntimeInstrumentation;
     const uint32_t V = fixture_.layout.vocabularySize;
     Instrumentation::forceStepRows(runtime(), rows);
@@ -1866,6 +1884,15 @@ public:
       cycle.at = prompt + out.tokens.size();
       BatchPlan plan{.kind = WorkKind::Decode, .items = {{id, 0}}, .decodeStage = DecodeStage::Regular};
       ModelBatchItem item{id, cycle.at, 0, pageTable_, 1};
+      const bool reaches = capture && capture->boundary > cycle.at &&
+                           capture->boundary <= cycle.at + model::ExecutionLimits::targetVerifyRows;
+      if (reaches) {
+        metal::AllocationFailure refusal{};
+        auto reservation = capture->reply ? runtime().borrowReply(id)
+                                          : runtime().reserveState(id, capture->boundary, refusal);
+        require(reservation != nullptr, "no room for a state the MTP test's decode captures");
+        item.stateCaptures.push_back({capture->boundary, std::move(reservation)});
+      }
       const std::vector<ModelStepResult> step = runtime().decode(plan, {&item, 1});
       require(step.size() == 1 && step[0].failure.empty() && !step[0].outputTokens.empty(),
               "MTP test decode cycle failed: " + (step.empty() ? std::string() : step[0].failure));
@@ -1879,6 +1906,13 @@ public:
         cycle.head.assign(head.begin(), head.end());
       }
       out.tokens.insert(out.tokens.end(), step[0].outputTokens.begin(), step[0].outputTokens.end());
+      if (reaches && cycle.at + cycle.kept >= capture->boundary) {
+        capture->lane = state(id);
+        if (!capture->reply) {
+          require(step[0].capturedStates.size() == 1, "a decode past its state's boundary captured none");
+          capture->state = step[0].capturedStates[0];
+        }
+      }
       if (broken == Break::KeepRejectedInRing && cycle.laid.size() > cycle.kept) {
         // The first rejected row's slot over the last committed row's.
         auto *ring = static_cast<uint8_t *>(Instrumentation::auxiliaryState(runtime(), id).contents());
@@ -1917,6 +1951,9 @@ private:
     return loaded;
   }
   [[nodiscard]] kv::Layout kvLayout() const { return model_.targetKvLayout(kv::Format::BFloat16); }
+  [[nodiscard]] model::CompositeStateLayout stateLayout() const {
+    return model_.stateLayout(ops::GdnStateFormat::Float32);
+  }
 
   const MtpFixture &fixture_;
   std::shared_ptr<model::WeightImages> images_;
@@ -1981,6 +2018,36 @@ MtpErrors mtpErrors(const MtpFixture &fixture, const std::vector<uint32_t> &prom
                 "the head's draft at step " + std::to_string(s + 1) + " is not its greedy token");
     }
   }
+  return out;
+}
+
+// The slots two head states differ in, as "ring 3-5 7; hidden 2": K/V rows,
+// then hidden rows; empty for equal states.
+std::string stateDifference(const model::NemotronHLayout &layout, const std::vector<uint8_t> &a,
+                            const std::vector<uint8_t> &b) {
+  require(a.size() == b.size() && a.size() >= layout.mtpRingBytes() + uint64_t{model::kNemotronMtpHidden} *
+                                                                          layout.hiddenSize * sizeof(uint16_t),
+          "an MTP head's state is cut");
+  std::string out;
+  const auto part = [&](const char *name, uint64_t begin, uint32_t slots, uint64_t bytes) {
+    std::string runs;
+    for (uint32_t slot = 0; slot < slots;) {
+      const auto differs = [&](uint32_t at) {
+        const auto from = ptrdiff_t(begin + at * bytes);
+        return at < slots && !std::equal(a.begin() + from, a.begin() + from + ptrdiff_t(bytes), b.begin() + from);
+      };
+      if (!differs(slot)) {
+        ++slot;
+        continue;
+      }
+      const uint32_t first = slot;
+      while (differs(slot)) ++slot;
+      runs += " " + std::to_string(first) + (slot - first > 1 ? "-" + std::to_string(slot - 1) : "");
+    }
+    if (!runs.empty()) out += (out.empty() ? "" : "; ") + std::string(name) + runs;
+  };
+  part("ring", 0, model::kNemotronMtpRing, uint64_t{layout.mtpKvWidth()} * sizeof(uint16_t));
+  part("hidden", layout.mtpRingBytes(), model::kNemotronMtpHidden, uint64_t{layout.hiddenSize} * sizeof(uint16_t));
   return out;
 }
 
@@ -2074,48 +2141,104 @@ void testMtpHead(MetalBackend *device, const MtpFixture &fixture) {
     static_cast<void>(drafting.prefill(id, paged, 0, kPage));
     const std::shared_ptr<const CompositeState> cached = drafting.runtime().snapshot(id);
     require(cached != nullptr, "the MTP test's state was not cached");
+    const std::vector<uint8_t> atBoundary = drafting.state(id);
     static_cast<void>(drafting.prefill(id, paged, kPage, size));
     const std::vector<uint8_t> state = drafting.state(id);
     const MtpHarness::Decoded straight = drafting.decode(id, size, 16);
     drafting.runtime().end(id++);
-    // Another prompt's rows fill the lane's pooled cells in between, both of
-    // them, so that a state left behind is not taken for a restored one.
-    static_cast<void>(run(drafting, prompt, 4));
-
-    const auto restored = [&](const std::shared_ptr<const CompositeState> &from) {
-      drafting.begin(id, paged, 16);
-      require(!drafting.runtime().beginRestore(id, kPage, from, true, {}), "a state in memory was read from a file");
-      drafting.runtime().setDraftContextPlan(id, planDraftContext(kPage, size, {}));
-      static_cast<void>(drafting.prefill(id, paged, kPage, size));
+    // Another prompt's rows fill the lane's pooled cells, both of them, so that
+    // a state left behind is not taken for a restored one; on pages of its
+    // own, as a restored lane attends the K/V its prefix's pages keep.
+    const auto refillCells = [&] {
+      drafting.usePagesApart(true);
+      static_cast<void>(run(drafting, prompt, 4));
+      drafting.usePagesApart(false);
+    };
+    const auto same = [&](const char *what, const std::vector<uint8_t> &a, const std::vector<uint8_t> &b) {
+      const std::string difference = stateDifference(fixture.layout, a, b);
+      require(difference.empty(), std::string(what) + ": the MTP head's state differs in " + difference);
+    };
+    const auto finished = [](auto &ticket) {
+      while (!ticket.ready()) std::this_thread::yield();
+      return ticket.finish();
+    };
+    // Request `id` of `tokens` restored from `from` at `boundary`, its head
+    // state there `expected`, then prefilled to its end and decoded; its
+    // state at the prompt's end and its decode.
+    const auto restored = [&](const char *what, const std::vector<uint32_t> &tokens, uint32_t boundary,
+                              const std::shared_ptr<const CompositeState> &from, const std::vector<uint8_t> &expected) {
+      refillCells();
+      const auto end = static_cast<uint32_t>(tokens.size());
+      drafting.begin(id, tokens, 16);
+      if (const auto read = drafting.runtime().beginRestore(id, boundary, from, true, {}))
+        require(finished(*read), std::string(what) + ": the state file's read failed");
+      same(what, drafting.state(id), expected);
+      drafting.runtime().setDraftContextPlan(id, planDraftContext(boundary, end, {}));
+      static_cast<void>(drafting.prefill(id, tokens, boundary, end));
       std::pair<std::vector<uint8_t>, MtpHarness::Decoded> out{drafting.state(id), {}};
-      out.second = drafting.decode(id, size, 16);
+      out.second = drafting.decode(id, end, 16);
       drafting.runtime().end(id++);
+      const MtpErrors from64 = mtpErrors(fixture, tokens, out.second);
+      report(what, out.second, from64);
+      require(from64.heads[1] && from64.target < kMtpTolerance && from64.head < kMtpTolerance,
+              std::string(what) + ": the MTP head's logits left the FP64 reference");
       return out;
     };
-    const auto [again, tokens] = restored(cached);
-    require(again == state, "a restored lane's MTP head state is not the one it was cached from");
-    require(tokens.tokens == straight.tokens && tokens.cycles.size() == straight.cycles.size() &&
-                tokens.cycles.back().head == straight.cycles.back().head,
-            "a restored lane's MTP head drafts other chains");
+    const auto asStraight = [&](const char *what, const std::shared_ptr<const CompositeState> &from) {
+      const auto [again, decoded] = restored(what, paged, kPage, from, atBoundary);
+      same(what, again, state);
+      require(decoded.tokens == straight.tokens && decoded.cycles.size() == straight.cycles.size() &&
+                  decoded.cycles.back().head == straight.cycles.back().head,
+              std::string(what) + ": the MTP head drafts other chains than without the restore");
+    };
+    asStraight("restored from memory", cached);
+    {
+      const std::unique_ptr<StateOffload> write = cached->offload({});
+      require(write && finished(*write), "the MTP test's state was not written to its file");
+      asStraight("restored from the state file", write->state());
+    }
 
-    // A state captured inside a command's rows holds the rows before it.
+    // A state captured inside a command's rows holds the rows before it, of
+    // which the lane's own state after them all still holds each K/V row.
     drafting.begin(id, paged, 16);
     metal::AllocationFailure refusal{};
     auto reservation = drafting.runtime().reserveState(id, kPage, refusal);
     require(reservation != nullptr, "no room for the MTP test's inside state");
     const ModelStepResult whole = drafting.prefill(id, paged, 0, size, {{kPage, std::move(reservation)}});
     require(whole.capturedStates.size() == 1, "a prompt captured no state inside its rows");
-    const std::vector<uint8_t> uncut = drafting.state(id);
+    std::vector<uint8_t> uncut = drafting.state(id);
     drafting.runtime().end(id++);
-    static_cast<void>(run(drafting, prompt, 4));
+    refillCells();
     drafting.begin(id, paged, 16);
     require(!drafting.runtime().beginRestore(id, kPage, whole.capturedStates[0], true, {}), "a state in memory was read");
-    const std::vector<uint8_t> inside = drafting.state(id);
+    std::vector<uint8_t> inside = drafting.state(id);
     drafting.runtime().end(id++);
     const uint64_t rows = uint64_t{kPage - 1} * fixture.layout.mtpKvWidth() * sizeof(uint16_t);
-    require(std::equal(inside.begin(), inside.begin() + ptrdiff_t(rows), uncut.begin()),
+    require(std::any_of(inside.begin(), inside.begin() + ptrdiff_t(rows), [](uint8_t byte) { return byte != 0; }) &&
+                std::equal(inside.begin(), inside.begin() + ptrdiff_t(rows), uncut.begin()),
             "a state captured inside a prompt does not hold the MTP head's rows before it");
-    std::cout << "    restore: the head's state and chains are those without it\n";
+    static_cast<void>(restored("captured inside a prompt", paged, kPage, whole.capturedStates[0], inside));
+
+    // States a decode captures where its rows reach a page's end, in a
+    // reservation and staged as a reply: each is the lane's own after that
+    // cycle, and a next turn restored from it drafts from the reply's rows.
+    for (const bool reply : {false, true}) {
+      drafting.begin(id, paged, kMtpMostTokens);
+      static_cast<void>(drafting.prefill(id, paged, 0, size));
+      MtpHarness::Capture capture{.boundary = (size / kv::kPageTokens + 1) * kv::kPageTokens, .reply = reply};
+      const MtpHarness::Decoded turn = drafting.decode(id, size, 24, std::nullopt, Break::None, &capture);
+      if (reply) {
+        require(drafting.runtime().stagedReply(id) == capture.boundary, "a decode staged no reply state");
+        capture.state = drafting.runtime().finishReply(id, [](uint64_t) {});
+      }
+      drafting.runtime().end(id++);
+      require(capture.state != nullptr, "a decode captured no state");
+      std::vector<uint32_t> next = joined(paged, turn.tokens);
+      next.resize(capture.boundary);
+      for (const uint32_t token : {9U, 77U, 150U, 31U}) next.push_back(token);
+      static_cast<void>(restored(reply ? "staged by a decode as a reply" : "captured by a decode", next,
+                                 capture.boundary, capture.state, capture.lane));
+    }
   }
 
   // Negative controls: a rejected row folded into the target's Mamba-2 state
