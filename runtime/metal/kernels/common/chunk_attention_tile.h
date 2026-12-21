@@ -336,6 +336,69 @@ __attribute__((always_inline)) inline void splash_chunk_qk32(threadgroup const i
   }
 }
 
+// The prompt tile runs on MatmulLaneQuads. A lane owns dimensions x to
+// x + 3 of every 16, of the four tokens y + 8 j. Expand the page directly
+// into the right operand, sharing each scale between its two runs.
+template <uint D, class Keys>
+inline void splash_q4_chunk_keys(SplashKvPageTensors<SplashKvQ4> page, ushort group, ushort x, ushort y,
+                                 thread Keys &keys) {
+  constexpr ushort Block = SplashKvFormat<SplashKvQ4>::ScaleBlock;
+  static_assert(Block == 32 && SplashKvPageTokens == 32);
+#pragma unroll
+  for (ushort j = 0; j < 4; ++j) {
+    const ushort token = y + 8 * j;
+    const half2 params = page.key_scales[token * (D / Block) + group];
+#pragma unroll
+    for (ushort t = 0; t < 2; ++t) {
+      const ushort run = group * Block + t * 16 + x;
+      const ushort codes = reinterpret_cast<device const ushort *>(page.keys + token * (D / 2))[run / 4];
+      const bfloat4 values = splash_q4_expand4(codes, params);
+#pragma unroll
+      for (ushort i = 0; i < 4; ++i)
+        keys[t * 16 + j * 4 + i] = values[i];
+    }
+  }
+}
+
+// In the transposed value plane the same lane holds four adjacent tokens
+// for each of four dimensions, all sharing the simdgroup's 32-wide block.
+// A token past the end of a partial page cannot contribute even if a
+// previous occupant left a non-finite scale there.
+template <uint D, class Values>
+inline void splash_q4_chunk_values(SplashKvPageTensors<SplashKvQ4> page, uint live, ushort simd_group,
+                                   ushort x, ushort y, thread Values &values) {
+#pragma clang fp reassociate(off) contract(off)
+  constexpr ushort N = SplashKvPageTokens, Block = SplashKvFormat<SplashKvQ4>::ScaleBlock;
+  static_assert(Block == 32 && N == 32);
+#pragma unroll
+  for (ushort t = 0; t < 2; ++t) {
+    const ushort token = 16 * t + x;
+    // One word holds four tokens at a dimension pair. Fetch the words
+    // before the scales and select the same nibble of all four bytes at once.
+    uint packed[4];
+#pragma unroll
+    for (ushort j = 0; j < 4; ++j) {
+      const ushort pair = (simd_group * Block + y + 8 * j) / 2;
+      packed[j] = *reinterpret_cast<device const uint *>(page.values + pair * N + token);
+    }
+    float4 scales, offsets;
+#pragma unroll
+    for (ushort i = 0; i < 4; ++i) {
+      const half2 params = token + i < live ? page.value_scales[(token + i) * (D / Block) + simd_group] : half2(0);
+      scales[i] = params.x;
+      offsets[i] = params.y;
+    }
+#pragma unroll
+    for (ushort j = 0; j < 4; ++j) {
+      const float4 codes = float4(as_type<uchar4>((packed[j] >> (4 * (y & 1))) & 0x0f0f0f0fu));
+      const bfloat4 expanded = bfloat4((codes + offsets) * scales);
+#pragma unroll
+      for (ushort i = 0; i < 4; ++i)
+        values[t * 16 + j * 4 + i] = expanded[i];
+    }
+  }
+}
+
 // Split `split` of a part (`part`), of dispatch sequence s and KV head kv_head,
 // over its pages. A part that writes rows puts them in the
 // out-projection's input as a reduce does: gated by its query head's gate in
@@ -360,7 +423,9 @@ inline void splash_attention_chunk_split(
   constexpr ushort Run = Lanes::Run, Stride = Lanes::Stride, Runs = 32 / Stride;
   constexpr ushort OwnRows = M / 8;
   static_assert(OwnRows * Runs * Run == M, "a lane holds a row's eight tokens");
-  static_assert(splash_kv_element_per_dimension<CacheElement>(), "the chunk's tile reads one element a dimension");
+  constexpr bool Packed = is_same<CacheElement, SplashKvQ4>::value;
+  static_assert(Packed || splash_kv_element_per_dimension<CacheElement>());
+  using Staged = typename SplashKvFormat<CacheElement>::Staged;
   constexpr bool Quantized = SplashKvFormat<CacheElement>::TokenScales;
   static_assert(Quantized || !Int8Queries, "INT8 queries take INT8 keys");
   using QueryElement = conditional_t<Int8Queries, int8_t, bfloat>;
@@ -382,19 +447,22 @@ inline void splash_attention_chunk_split(
     return sequence.committed_tokens + (part.first + min(uint(row), part.active - 1)) / QueryHeadsPerKVHead;
   };
 
-  constexpr auto qk_descriptor = matmul2d_descriptor(M, N, D, false, true, false, matmul2d_descriptor::mode::multiply);
+  constexpr ushort Slice = Packed ? SplashKvFormat<SplashKvQ4>::ScaleBlock : D;
+  constexpr auto qk_descriptor =
+      matmul2d_descriptor(M, N, Slice, false, true, false,
+                          Packed ? matmul2d_descriptor::mode::multiply_accumulate : matmul2d_descriptor::mode::multiply);
   constexpr auto pv_descriptor = matmul2d_descriptor(
       M, 32, N, false, true, false,
       Int8PV ? matmul2d_descriptor::mode::multiply : matmul2d_descriptor::mode::multiply_accumulate);
   matmul2d<qk_descriptor, execution_simdgroup> qk;
   matmul2d<pv_descriptor, execution_simdgroup> pv;
-  const auto key_tokens = [](device CacheElement *keys) __attribute__((always_inline)) {
-    return tensor(keys, extents<int, D, N>(), array<int, 2>{1, D});
+  const auto key_tokens = [](device Staged *keys) __attribute__((always_inline)) {
+    return tensor(keys, extents<int, Slice, N>(), array<int, 2>{1, D});
   };
   const auto page_weights = [](threadgroup half *weights) __attribute__((always_inline)) {
     return tensor(weights, extents<int, N, M>(), array<int, 2>{1, N});
   };
-  const auto value_columns = [](device CacheElement *values) __attribute__((always_inline)) {
+  const auto value_columns = [](device Staged *values) __attribute__((always_inline)) {
     return tensor(values, extents<int, N, 32>(), array<int, 2>{1, N});
   };
   // The output as it runs, from an earlier pass the part's state, read before
@@ -470,7 +538,7 @@ inline void splash_attention_chunk_split(
     atomic_store_explicit(&scratch.raised[0], part.resumes ? 0u : ~0u, memory_order_relaxed);
   threadgroup_barrier(SlotCodes ? mem_flags::mem_threadgroup | mem_flags::mem_device : mem_flags::mem_threadgroup);
 
-  auto query_rows = tensor(scored, extents<int, D, M>(), array<int, 2>{1, D});
+  auto query_rows = tensor(scored, extents<int, Slice, M>(), array<int, 2>{1, D});
   // Int8PV's lie in threadgroup memory.
   threadgroup int8_t *int8_pv_queries = nullptr;
   if constexpr (Int8PV)
@@ -501,17 +569,31 @@ inline void splash_attention_chunk_split(
         QueryRows, decltype(key_tokens(nullptr)), Score>();
     if (held) {
       tensors = addressing.page(page_table[page]);
-      auto keys = key_tokens(tensors.keys);
-      if constexpr (Int8PVPlain) {
-        splash_chunk_qk32(int8_pv_queries, tensors.keys, at, scores);
-      } else if constexpr (Int8PV) {
-        auto int8_pv_rows = pv_query_rows();
-        qk.run(int8_pv_rows, keys, scores);
-      } else
-        qk.run(query_rows, keys, scores);
+      if constexpr (Packed) {
+        // Bound each lane's live keys to one 32-dimension group.
+#pragma unroll
+        for (ushort e = 0; e < M; ++e)
+          scores[e] = 0.0f;
+#pragma clang loop unroll(disable)
+        for (ushort offset = 0; offset < D; offset += Slice) {
+          auto keys = qk.template get_right_input_cooperative_tensor<bfloat, bfloat, float>();
+          splash_q4_chunk_keys<D>(tensors, offset / Slice, x, y, keys);
+          auto query = tensor(scored + offset, extents<int, Slice, M>(), array<int, 2>{1, D});
+          qk.run(query, keys, scores);
+        }
+      } else {
+        auto keys = key_tokens(tensors.keys);
+        if constexpr (Int8PVPlain) {
+          splash_chunk_qk32(int8_pv_queries, tensors.keys, at, scores);
+        } else if constexpr (Int8PV) {
+          auto int8_pv_rows = pv_query_rows();
+          qk.run(int8_pv_rows, keys, scores);
+        } else
+          qk.run(query_rows, keys, scores);
+      }
     }
     // The scales of the keys or values of run j of the lane's columns.
-    const auto token_scales = [&](device const float *scales, ushort j) __attribute__((always_inline)) {
+    const auto token_scales = [&](auto scales, ushort j) __attribute__((always_inline)) {
       if constexpr (Quantized)
         return *reinterpret_cast<device const Few *>(scales + x + Stride * j);
       else
@@ -708,8 +790,16 @@ inline void splash_attention_chunk_split(
       if (General && first + p >= page_end)
         break;
       auto weights = page_weights(scratch.weights + p * M * N);
-      auto values = value_columns(addressing.page(page_table[first + p]).values + simd_group * 32 * N);
-      pv.run(weights, values, running);
+      const auto operand = addressing.page(page_table[first + p]);
+      if constexpr (Packed) {
+        auto values = pv.template get_right_input_cooperative_tensor<half, bfloat, float>();
+        const uint live = General ? part.last_position + 1 - (first + p) * N : N;
+        splash_q4_chunk_values<D>(operand, live, simd_group, x, y, values);
+        pv.run(weights, values, running);
+      } else {
+        auto values = value_columns(operand.values + simd_group * 32 * N);
+        pv.run(weights, values, running);
+      }
     }
     // Past the products a barrier, before the lanes go on: the next step's
     // weights take these' place, and without it the driver of macOS 26.5

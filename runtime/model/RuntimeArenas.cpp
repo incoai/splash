@@ -338,11 +338,11 @@ decodeTensorBytes(const RuntimeGeometry &geometry,
 namespace {
 
 // A draft projection of `outputSize` by `inputSize` as its checkpoint stores
-// it: af4g64 planes (DraftCheckpoint).
-ops::ProjectionShape draftShape(uint32_t outputSize, uint32_t inputSize) {
+// it (DraftCheckpoint). The selector and convolutions always use af4g64.
+ops::ProjectionShape draftShape(uint32_t outputSize, uint32_t inputSize, bool fractionalQ4 = false) {
+  const uint32_t format = fractionalQ4 ? GGUF_FMT_Q4K : GGUF_FMT_AF4G64;
   return ops::Projection(outputSize, inputSize,
-                         ops::BlockWeights{{ops::QuantizedSegment::planes(GGUF_FMT_AF4G64, outputSize, inputSize, {},
-                                                                          {}, {})}})
+                         ops::BlockWeights{{ops::QuantizedSegment::planes(format, outputSize, inputSize, {}, {}, {})}})
       .shape();
 }
 
@@ -352,12 +352,12 @@ uint32_t draftStepLanes(const RuntimeGeometry &geometry, const ops::ExecutionPla
   const auto &d = geometry.draft;
   const auto &t = geometry.target;
   const uint32_t rows = lanes * kDraftRows;
-  uint32_t storage = rows;
-  for (const auto &[output, input] : {std::pair{d.dynamicSize, d.hiddenSize}, {d.qkvSize, d.hiddenSize},
+  uint32_t storage = operators.draftLinear().storageRows(rows, draftShape(d.dynamicSize, d.hiddenSize));
+  for (const auto &[output, input] : {std::pair{d.qkvSize, d.hiddenSize},
                                       {d.hiddenSize, d.attentionSize}, {d.intermediateSize, d.hiddenSize},
                                       {d.hiddenSize, d.intermediateSize}, {d.hiddenSize, d.targetHiddenSize()},
                                       {d.contextKvSize(), d.hiddenSize}})
-    storage = std::max(storage, operators.draftLinear().storageRows(rows, draftShape(output, input)));
+    storage = std::max(storage, operators.draftLinear().storageRows(rows, draftShape(output, input, d.fractionalQ4)));
   // The lanes' proposal rows, packed (DFlashDraft::addHead): the selector's
   // rows, and the target's vocabulary head and the draft's view of its
   // subset's rows, which its blocks are planned as, as the target's weights

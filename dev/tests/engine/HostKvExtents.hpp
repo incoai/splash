@@ -236,12 +236,13 @@ public:
                                                     uint32_t token) const {
     std::vector<std::byte *> bytes;
     if (tensor == SPLASH_KV_VALUES && !layout_.valuesTokenMajor) {
-      const uint32_t element = layout_.dataBytesPerTokenHead() / layout_.headDimension;
+      // A dimension-major plane transposes whole bytes (pairs of dimensions for Q4).
+      const uint32_t width = layout_.dataBytesPerTokenHead();
+      const uint32_t element = std::max(1U, width / layout_.headDimension), columns = width / element;
       std::byte *values = slab<std::byte>(layer, tensor, page);
-      for (uint32_t dimension = 0; dimension < layout_.headDimension; ++dimension)
+      for (uint32_t column = 0; column < columns; ++column)
         for (uint32_t byte = 0; byte < element; ++byte)
-          bytes.push_back(values + splash_kv_value_element(head, token, dimension, layout_.headDimension) * element +
-                          byte);
+          bytes.push_back(values + splash_kv_value_element(head, token, column, columns) * element + byte);
       return bytes;
     }
     const uint64_t width = tensor % 2 ? layout_.scaleBytesPerTokenHead() : layout_.dataBytesPerTokenHead();

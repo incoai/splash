@@ -9,7 +9,7 @@
 
 // W: the q/k norm weights' stored type (float: a GGUF's F32 norms, _f32);
 // CacheElement and ValuesTokenMajor: the layer's pages' (int8_t for q8_,
-// SplashKvNvfp4 for nvfp4_, and
+// SplashKvNvfp4 for nvfp4_, SplashKvQ4 for q4_, and
 // token-major values for the selected blocks' readers); HeadDim, RotaryPairs
 // and Gated: full_qkv_storage_phase's, as are the q/k norms' epsilon, which an
 // entry of another than RmsEpsilon (_e5) names after ValuesTokenMajor, the
@@ -94,6 +94,8 @@ ATTENTION_QKV_FORMATS(_kv2_g16_d128_e5_f32, 32, 2, 128, 64, true, float, false, 
 ATTENTION_QKV_NOPE(attention_q8_qkv_kv2_g16_d128_nope_e5_f32, 32, 2, 128, true, float, int8_t, false,
                    RmsEpsilonE5, true)
 ATTENTION_QKV_NOPE(attention_bf16_qkv_kv2_g16_d128_nope_e5_f32, 32, 2, 128, true, float, bfloat, false,
+                   RmsEpsilonE5, true)
+ATTENTION_QKV_NOPE(attention_q4_qkv_kv2_g16_d128_nope_e5_f32, 32, 2, 128, true, float, SplashKvQ4, false,
                    RmsEpsilonE5, true)
 #undef ATTENTION_QKV_FORMATS
 #undef ATTENTION_QKV_NOPE

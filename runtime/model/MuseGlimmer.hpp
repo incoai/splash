@@ -132,7 +132,8 @@ struct MuseGlimmerLayout final : QwenHybridLayout {
                           // move its next tokens further than INT8 KV alone moves them, and shorten its prefill by
                           // how many of its projections take them: an MLX pack's most, a Q4_K GGUF's, which take
                           // none, least (docs/server.md, --activations).
-                          .activations = ops::Int8Activations::Off},
+                          .activations = ops::Int8Activations::Off,
+                          .kvFormats = kv::kElementFormats | kv::formatBit(kv::Format::Q4)},
                          "Muse-Glimmer-1.5-30B"} {}
   bool operator==(const MuseGlimmerLayout &) const = default;
 };

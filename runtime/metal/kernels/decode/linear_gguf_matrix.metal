@@ -89,15 +89,20 @@ inline void project(device const bfloat *input, Planes planes, device const bflo
         else output[at(r, column)] = gguf_epilogue<Ep, Out>(total, aux, at(r, column));
       }
     };
-    const auto sums = [&](auto fragments) __attribute__((always_inline)) {
-      matrix_sums<F, decltype(fragments)::value>(input + ulong(row0) * K, K, planes.w0, planes.w1, planes.meta, column0,
+    const auto sums = [&](auto tile_rows) __attribute__((always_inline)) {
+      matrix_sums<F, decltype(tile_rows)::value>(input + ulong(row0) * K, K, planes.w0, planes.w1, planes.meta, column0,
                                                  begin + sg, end, GGUF_COLUMN_SPLITS, shared.table, ushort(lane), fold);
     };
-    // A walked plan's last group of at most one fragment's live rows runs that fragment alone, which computes what it
-    // would beside another. The branch is uniform and outside the loop of K: inside it, a test a group cost 1-2%. A
-    // kernel of one group has none: both loops in it cost a plan of 17 to 32 rows, which never takes the branch, 1%.
-    if (Walked && live <= GGUF_FRAGMENT_ROWS) sums(integral_constant<ushort, 1>());
-    else sums(integral_constant<ushort, Fragments>());
+    // Select once outside the K loop. Short tiles and the final fragment of a walked group
+    // keep the full tile's input order and K reduction.
+    constexpr bool shortTile = Fragments == 1 && (F::Id == GGUF_FMT_Q4K || is_same<F, FmtAF4G64>::value ||
+                                                  is_same<F, FmtAF4G128>::value);
+    if (shortTile && live <= 8)
+      sums(integral_constant<ushort, 8>());
+    else if (Walked && live <= GGUF_FRAGMENT_ROWS)
+      sums(integral_constant<ushort, GGUF_FRAGMENT_ROWS>());
+    else
+      sums(integral_constant<ushort, kGroupRows>());
   });
   if (p.splits == 1) return;
   // One counter per 32 destination columns of each row group.
@@ -167,9 +172,9 @@ inline void project_hyper_mix(device const bfloat *input, Planes planes, device 
         }
       };
       const auto sums = [&](auto fragments) __attribute__((always_inline)) {
-        matrix_sums<F, decltype(fragments)::value>(input + ulong(row0) * K, K, planes.w0, planes.w1, planes.meta,
-                                                   stream_col0, sg, groups, GGUF_COLUMN_SPLITS, shared.table,
-                                                   ushort(lane), fold);
+        constexpr ushort rows = decltype(fragments)::value * GGUF_FRAGMENT_ROWS;
+        matrix_sums<F, rows>(input + ulong(row0) * K, K, planes.w0, planes.w1, planes.meta, stream_col0, sg,
+                             groups, GGUF_COLUMN_SPLITS, shared.table, ushort(lane), fold);
       };
       // As project's: a walked plan's last group of at most one fragment's live rows runs that fragment alone.
       if (Walked && live <= GGUF_FRAGMENT_ROWS) sums(integral_constant<ushort, 1>());

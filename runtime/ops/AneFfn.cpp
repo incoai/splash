@@ -158,7 +158,7 @@ std::string AneFfn::calibrationKey(std::span<const SwiGluProjections> layers, co
   for (const SwiGluProjections &layer : layers)
     for (const Projection *projection : {layer.gate, layer.up, layer.down})
       key += " " + std::to_string(projection->outputSize) + "x" + std::to_string(projection->inputSize) + ":g" +
-             std::to_string(projection->blocks().segments.front().formatId);
+             std::to_string(projection->blocks().segments.front().kernelFormat());
   // Recalibrate the split when the GPU part switches to the Q4_K int8 tile.
   if (linear.int8Activations() == Int8Activations::On && linear.calibration().projection.prefillInt8 &&
       std::ranges::any_of(layers, [](const SwiGluProjections &layer) {
@@ -266,7 +266,7 @@ AneFfn::Planes::Planes(const Projection &projection) {
   const QuantizedSegment &segment = projection.blocks().segments.front();
   requireSegmentPlanes(segment, "ANE FFN projection");
   groups = projection.inputSize / 32;
-  format = segment.formatId;
+  format = segment.kernelFormat();
   buffers = {segment.plane0, segment.plane1Slot(), segment.meta};
 }
 

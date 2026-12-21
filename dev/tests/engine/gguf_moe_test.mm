@@ -1842,6 +1842,32 @@ int nativeRouter(MetalBackend &backend) {
     std::memcpy(bytes.data() + 2 * routes, b.moe.output.contents(), output);
     return bytes;
   };
+  if constexpr (kSharedSlices == 1) {
+    // Omitting unused experts must leave the last row's groups intact,
+    // even when just one route of that row would select the column tile.
+    for (const MoeConfig &config : wideTilePasses(backend)) {
+      const MoePlan plan = MoE::plan(shape, kRaggedChunkRows, config);
+      const auto reference = run(plan, m.weights.router);
+      const uint32_t tiles = *static_cast<const uint32_t *>(b.moe.scratch.tileCount.contents());
+      std::memset(b.moe.output.contents(), 0xff, b.moe.output.sizeBytes());
+      CommandGraph graph;
+      MoE::addRouting(graph, b.moe, m.weights, plan, true);
+      MoE::addRouted(graph, b.moe, m.weights, plan);
+      static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
+      require(*static_cast<const uint32_t *>(b.moe.scratch.tileCount.contents()) < tiles,
+              "last-row routing kept all expert tiles");
+      const auto *last = static_cast<const __bf16 *>(b.moe.output.contents()) + (plan.rows() - 1) * kHidden;
+      require(!std::memcmp(last, reference.data() + reference.size() - 2 * kHidden, 2 * kHidden),
+              "last-row routing changed the last row");
+      const auto *experts = static_cast<const uint32_t *>(b.moe.scratch.selectedExperts.contents());
+      const auto *route = static_cast<const uint32_t *>(b.moe.scratch.routeRows.contents());
+      const auto *read = experts + (plan.rows() - 1) * kRoutes;
+      for (uint32_t i = 0; i < plan.rows() * kRoutes; ++i) {
+        const bool keep = i % kRoutes >= kTopK || std::find(read, read + kTopK, experts[i]) != read + kTopK;
+        require((route[i] != UINT32_MAX) == keep, "last-row routing split an expert group");
+      }
+    }
+  }
   int failures = 0;
   for (const Fmt f : {Fmt(GGUF_FMT_AF8G64), Q80}) {
     const std::vector<uint8_t> native = makeNative(f, kExperts, kHidden, rng);

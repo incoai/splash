@@ -1,7 +1,8 @@
 """Prompt tokenization: a rendered prompt's tokens, in which only the text
 the chat template wrote reads as a token the tokenizer adds, and bounded token
-reuse at literal chat-message boundaries."""
+reuse at literal chat-message and verified BPE boundaries."""
 
+import bisect
 import json
 import re
 import secrets
@@ -10,6 +11,8 @@ import threading
 from array import array
 
 from tokenizers import Tokenizer
+
+from install.gguf import FLINT_PATTERNS, INKLING2_PATTERN, QWEN35_PATTERN
 
 from .lru import LRUCache
 
@@ -22,7 +25,7 @@ _SURROGATE = re.compile("[\ud800-\udfff]")
 def tokenizable(text):
     """text with each surrogate code point as U+FFFD, as a UTF-8 decoder reads
     an invalid byte. One character replaces one, so offsets into text hold."""
-    return _SURROGATE.sub("\ufffd", text)
+    return text if text.isascii() else _SURROGATE.sub("\ufffd", text)
 
 
 def load_tokenizer(directory):
@@ -152,6 +155,64 @@ def _rest_pattern(rests):
     return pattern(shared)
 
 
+# A text longer than this, where its tokenizer's cuts are safe
+# (_segmentable), encodes a segment at a time: each segment runs to the
+# first _SEGMENT_END at least this many characters on, or to the text's end
+# where there is none, so a shorter text encodes in one call, and a cached
+# prompt keeps at most one cut inside a message per this many characters.
+# Keeping the BPE encoder's working set small also bounds the large, freed
+# allocations a long-lived server leaves resident between prompts.
+_SEGMENT_CHARS = 32 * 1024
+_SEGMENT_END = re.compile(r"\w(?= )|\n(?=\w)")
+
+
+def _segmentable(backend, added):
+    """Can a word end before a space, and a line end before a word,
+    independently of what the rest of the text encodes to?"""
+    # added_tokens already checked BPE, no prefix space, normalization and
+    # literal splitting. A literal could itself straddle either cut.
+    if not added or any(" " in t or "\n" in t for t in added):
+        return False
+    pre = json.loads(backend.pre_tokenizer.__getstate__())
+    parts = pre.get("pretokenizers", ())
+    if not parts or parts[-1].get("use_regex", True):
+        return False
+    if any(p.get("behavior") != "Isolated" or p.get("invert") for p in parts[:-1]):
+        return False
+    patterns = tuple(p["pattern"].get("Regex") for p in parts[:-1])
+    if patterns not in ((QWEN35_PATTERN,), (INKLING2_PATTERN,), FLINT_PATTERNS):
+        return False
+    if backend.post_processor is None:
+        return True
+    post = json.loads(backend.post_processor.__getstate__())
+    return post["type"] == "ByteLevel" or (
+        post["type"] == "TemplateProcessing"
+        and [p for p in post["single"] if "Sequence" in p]
+        == [{"Sequence": {"id": "A", "type_id": 0}}]
+    )
+
+
+def _segments(backend, text, begin=0):
+    # Neither NFC nor a split spans these boundaries. In all three
+    # profiles a space after a word can belong to the next piece, so keep
+    # it on the right. A newline before a word can end the preceding piece.
+    while True:
+        cut = _SEGMENT_END.search(text, begin + _SEGMENT_CHARS)
+        end = cut.end() if cut else len(text)
+        part = text[begin:end]
+        yield end, backend.encode_batch_fast([part], add_special_tokens=False)[0].ids
+        if not cut:
+            return
+        begin = end
+
+
+def _segment_ids(backend, text):
+    ids = []
+    for _, piece in _segments(backend, text):
+        ids.extend(piece)
+    return ids
+
+
 class PromptTokenizer:
     """Encodes rendered prompts so that only the chat template's own text
     reads as a token the tokenizer adds (added_tokens). A tokenizer finds an
@@ -166,9 +227,9 @@ class PromptTokenizer:
     It reuses a cached prompt's tokens up to a message end: a `marker`, the
     chat template's special token at a message boundary
     (ChatFormat.message_boundary), where the tokenizer splits its input. A
-    prompt that extends a cached prompt reuses it whole; any other prompt
-    reuses the longest run of whole messages it shares with a
-    cached prompt, which keeps where each of its markers ends. So a branch
+    prompt that extends a cached prompt reuses it whole. Other prompts
+    can reuse the ends of shared messages and the safe BPE cuts within
+    long messages without quote marks. So a branch
     of a conversation, or a return to an earlier turn, reuses the messages
     they share: on an M5 Max a 13.8K-token Qwen3.8 prompt whose last
     message differs encodes in 0.30 ms where it took 9.9 ms. It keeps up to
@@ -214,6 +275,7 @@ class PromptTokenizer:
         self.literal = backend.normalizer is None or not any(
             token.normalized for token in backend.get_added_tokens_decoder().values()
         )
+        self._segmentable = self.literal and _segmentable(backend, self.added)
         # The marker is a boundary where it is one added token and no other
         # holds it.
         self.enabled = [text for text in self.added if marker in text] == [marker]
@@ -285,6 +347,46 @@ class PromptTokenizer:
             return [self.quote(item) for item in value]
         return value
 
+    def _fast_backend(self):
+        backend = self.tokenizer.backend_tokenizer
+        if (
+            self.added
+            and backend.truncation is None
+            and backend.padding is None
+            and backend.encode_special_tokens
+            == getattr(self.tokenizer, "split_special_tokens", None)
+        ):
+            return backend
+        return None
+
+    def raw_ids(self, text, *, add_special_tokens=False):
+        """A tokenizable string's IDs. For the validated BPE path we need
+        no character offsets. Let the wrapper handle any change of settings
+        such as clearing a tokenizer file's padding or truncation."""
+        backend = self._fast_backend()
+        if backend is not None:
+            if (
+                self._segmentable
+                and not add_special_tokens
+                and len(text) > _SEGMENT_CHARS
+            ):
+                return _segment_ids(backend, text)
+            return backend.encode_batch_fast(
+                [text], add_special_tokens=add_special_tokens
+            )[0].ids
+        return self.tokenizer(text, add_special_tokens=add_special_tokens)["input_ids"]
+
+    def _plain_ids(self, texts):
+        # Preserve one batch for the short runs between template tokens.
+        limit = _SEGMENT_CHARS if self._segmentable else sys.maxsize
+        short = [text for text in texts if len(text) <= limit]
+        batch = iter(self._plain.encode_batch_fast(short, add_special_tokens=False))
+        for text in texts:
+            if len(text) <= limit:
+                yield next(batch).ids
+            else:
+                yield _segment_ids(self._plain, text)
+
     def tokens(self, text):
         """The tokens of `text`, a rendered prompt or a part of one that
         encodes on its own. Without a mark it encodes as the tokenizer
@@ -295,15 +397,13 @@ class PromptTokenizer:
         it splits at those tokens alone."""
         text = tokenizable(text)
         if QUOTE not in text and self.literal:
-            return self.tokenizer(text, add_special_tokens=False)["input_ids"]
+            return self.raw_ids(text)
         parts = self._tokens.split(text)
-        plain = self._plain.encode_batch(
-            [unquoted(part) for part in parts[::2]], add_special_tokens=False
-        )
-        tokens = list(plain[0].ids)
-        for token, following in zip(parts[1::2], plain[1:]):
+        plain = self._plain_ids([unquoted(part) for part in parts[::2]])
+        tokens = next(plain)
+        for token, following in zip(parts[1::2], plain):
             tokens.append(self.added[token])
-            tokens.extend(following.ids)
+            tokens.extend(following)
         return tokens
 
     def encode(self, text, salt=0):
@@ -321,9 +421,11 @@ class PromptTokenizer:
             # An extension, an agent's ordinary request, reuses the longest
             # cached prompt it extends, whole: one comparison a prompt, which
             # stops at the first character that differs. Only a prompt that
-            # extends none, which would encode from its start, compares
-            # message by message: over 16 cached 42K-token prompts that
-            # share a head, every request doing so took 0.21 ms more on an
+            # extends none, which would encode from its start, compares cut
+            # by cut, at a cached prompt's message ends and, where the prompt
+            # itself encodes in segments, at the cached one's segment ends
+            # too: over 16 cached 42K-token prompts that share a head, every
+            # request comparing message by message took 0.21 ms more on an
             # M5 Max. A shorter cached prompt the prompt extends is taken
             # even where another shares more of its messages: that needs a
             # stale entry beside a longer branch, and costs encode time,
@@ -337,19 +439,41 @@ class PromptTokenizer:
                 key=len,
                 default=None,
             )
-            # How many of its messages: all ([:None]) of one the prompt extends.
+            # How many of its cuts, message ends and segment ends alike: all
+            # ([:None]) of one the prompt extends.
             shared = None
             reused_chars = 0 if key is None else len(key)
+            segmented = (
+                self._segmentable
+                and boundary - reused_chars > _SEGMENT_CHARS
+                and QUOTE not in prefix
+                and self._fast_backend() is not None
+            )
             if key is None:
                 for (owner, kept), (_, ends, _) in self.entries.items():
                     if owner != salt:
                         continue
-                    count = start = 0
-                    for end in ends:
-                        if prefix[start:end] != kept[start:end]:
+                    # Try only the cuts that could improve the match,
+                    # checking the skipped text too before taking a longer
+                    # branch. The last boundary failed the extension check.
+                    count = bisect.bisect_right(ends, reused_chars)
+                    start = reused_chars
+                    for i in range(count, len(ends) - 1):
+                        end = ends[i]
+                        # A message ends at the marker even in quoted text.
+                        # Interior cuts need the same character on the right.
+                        marker = kept.endswith(self.marker, 0, end)
+                        if not marker and not segmented:
+                            continue
+                        if prefix[start:end] != kept[start:end] or (
+                            not marker and prefix[end : end + 1] != kept[end : end + 1]
+                        ):
                             break
-                        count, start = count + 1, end
-                    if start > reused_chars:
+                        count, start = i + 1, end
+                    if (
+                        start > reused_chars
+                        and prefix[:reused_chars] == kept[:reused_chars]
+                    ):
                         key, shared, reused_chars = kept, count, start
             if key is None:
                 self.misses += 1
@@ -361,28 +485,42 @@ class PromptTokenizer:
                 self.hits += 1
                 self.reused_tokens += len(tokens)
         if reused_chars < boundary:
-            # The rest of the prefix encodes in one call: one call per message
-            # took a cold 800-message, 15.9K-token Qwen3.8 prompt from 11.9 to
-            # 17.1 ms on an M5 Max. Each marker in it is the marker's token,
-            # which no other text encodes to (enabled), so the n-th marker's
-            # token ends the n-th message. A different added token can
-            # consume part of a marker, which is then no tokenizer boundary:
-            # fewer tokens than markers are left, the last marker finds none,
-            # and the prompt encodes whole.
-            suffix = self.tokens(prefix[reused_chars:])
-            index = -1
+            # The rest of the prefix encodes in one call, or where it is
+            # segmented in one call a segment (_segments), never one a
+            # message: one call per message took a cold 800-message,
+            # 15.9K-token Qwen3.8 prompt from 11.9 to 17.1 ms on an M5 Max.
+            # Each marker in a piece is the marker's token, which no other
+            # text encodes to (enabled), so the n-th marker's token of a
+            # piece ends the n-th message that ends in it. A different added
+            # token can consume part of a marker, which is then no tokenizer
+            # boundary: fewer tokens than markers are left, the last marker
+            # finds none, and the prompt encodes whole. A segment that ends
+            # inside a message leaves a cut there too, where its tokens end.
+            pieces = (
+                _segments(
+                    self.tokenizer.backend_tokenizer, tokenizable(prefix), reused_chars
+                )
+                if segmented and boundary - reused_chars > _SEGMENT_CHARS
+                else [(boundary, self.tokens(prefix[reused_chars:]))]
+            )
             end = reused_chars
-            while end < boundary:
-                end = prefix.find(self.marker, end) + len(self.marker)
-                try:
-                    index = suffix.index(self.marker_id, index + 1)
-                except ValueError:
-                    return array("I", self.tokens(text))
-                char_ends.append(end)
-                token_ends.append(len(tokens) + index + 1)
-            tokens.extend(suffix)
+            for stop, suffix in pieces:
+                index = -1
+                while (mark := prefix.find(self.marker, end, stop)) >= 0:
+                    end = mark + len(self.marker)
+                    try:
+                        index = suffix.index(self.marker_id, index + 1)
+                    except ValueError:
+                        return array("I", self.tokens(text))
+                    char_ends.append(end)
+                    token_ends.append(len(tokens) + index + 1)
+                tokens.extend(suffix)
+                if end < stop:
+                    char_ends.append(stop)
+                    token_ends.append(len(tokens))
+                    end = stop
             # A cached prompt: its tokens, and where each of its messages
-            # ends, in characters and in tokens.
+            # and segments ends, in characters and in tokens.
             entry = (array("I", tokens), char_ends, token_ends)
             size = sys.getsizeof(prefix) + sys.getsizeof(entry)
             size += sum(map(sys.getsizeof, entry))

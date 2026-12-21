@@ -22,6 +22,7 @@ MuseGlimmerWeights loadMuseGlimmerWeights(metal::MetalBackend &backend, MuseGlim
                                           const QwenTargetFiles &files) {
   return loadQwenTarget<MuseGlimmerWeights>(
       backend, layout, files, [&](auto &loader, const BlockTargetFormat &format, const MoeExperts &) {
+        loader.tryUniformQ4K();
         const uint32_t hidden = layout.hiddenSize;
         // Opt-in until the int8 tile's Q4_K bound is measured beyond the 64-core M5 Ultra
         // (ProjectionCalibration::q4kInt8FromTiles); unset, every plan is the stock one.

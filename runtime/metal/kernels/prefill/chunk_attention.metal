@@ -53,6 +53,7 @@ SPLASH_ATTENTION_DENSE_GEOMETRIES(ATTENTION_CHUNKS)
 // Muse Glimmer's full-history chunks with INT8 weights (PagedAttention::glimmerInt8PV).
 ATTENTION_CHUNK_GATE(attention_q8q_chunk_kv2_g16_d128_pv8, 2, 16, 128, 0, int8_t, true, true, true)
 #undef ATTENTION_CHUNKS
+ATTENTION_CHUNK_GATES_AFTER_QUERIES(attention_q4_chunk_kv2_g16_d128, 2, 16, 128, 0, SplashKvQ4, false)
 #undef ATTENTION_CHUNK_SINKS
 #undef ATTENTION_CHUNK_GATES_AFTER_QUERIES
 #undef ATTENTION_CHUNK_GATED
