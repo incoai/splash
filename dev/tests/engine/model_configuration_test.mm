@@ -208,8 +208,8 @@ void testOqhConfig(const std::filesystem::path &fixtures) {
           "oQh projections did not survive an MLX affine declaration");
   const auto adapter = R"({"peft_type":"LORA","r":8,"lora_alpha":16,"target_modules":["gate_proj"]})";
   require(inspect(source, adapter).lora.has_value(), "ordinary Qwen4 lost LoRA support");
-  rejects([&] { static_cast<void>(inspect(with, adapter)); }, "LoRA adapters are not supported with oQh",
-          "oQh with a runtime LoRA adapter passed model inspection");
+  const model::ModelDescriptor adapted = inspect(with, adapter);
+  require(adapted.lora.has_value() && !adapted.oqh.empty(), "oQh with a runtime LoRA adapter lost LoRA support");
   refuses(with.with(&SourceModel::config, R"("version":2)", R"("version":1)"), "unsupported oQh version",
           "oQh v1 loaded as trellis");
   refuses(with.with(&SourceModel::config, "t3p5", "t7"), "unsupported oQh trellis code", "unknown oQh code accepted");

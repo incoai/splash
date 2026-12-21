@@ -16,6 +16,7 @@
 // Every run leaves the guard bands past its buffers as they were.
 #include "GgufFormatReference.hpp"
 #include "LinearNumerics.hpp"
+#include "OqhFixture.hpp"
 #include "TestBuffers.hpp"
 #include "TestCheckpoint.hpp"
 #include "TestFiles.hpp"
@@ -85,6 +86,23 @@ QuantizedSegment tensor(MetalBackend &backend, Fmt f, uint32_t N, uint32_t K) {
       f, N, K, upload(backend, planes.w0.data(), planes.w0.size()),
       kQuantFormats[f].plane1_bytes ? upload(backend, planes.w1.data(), planes.w1.size()) : MetalBuffer{},
       upload(backend, planes.meta.data(), planes.meta.size()));
+}
+
+QuantizedSegment trellisTensor(MetalBackend &backend, TrellisCode code, uint32_t N, uint32_t K,
+                               const std::vector<uint32_t> *inputSigns = nullptr) {
+  const uint32_t rotation = std::min(TRELLIS_ROTATION_MAX, K & -K);
+  std::vector<uint32_t> words(size_t{N} * K / 256 * code);
+  for (uint32_t &word : words) word = rng();
+  std::vector<uint32_t> signs((N + K) / 32);
+  for (uint32_t &word : signs) word = rng();
+  if (inputSigns) std::copy_n(inputSigns->begin(), K / 32, signs.begin());
+  std::vector<float> scales(N);
+  for (float &scale : scales) scale = (8 + rng() % 32) / 16384.f;
+  const std::vector<uint32_t> tiles = test::imageWords(words, static_cast<uint32_t>(code));
+  return QuantizedSegment::trellis(static_cast<uint32_t>(code), rotation, TRELLIS_OUTPUT_BLOCK, N, K,
+                                   upload(backend, tiles.data(), tiles.size() * 4),
+                                   upload(backend, signs.data(), signs.size() * 4),
+                                   upload(backend, scales.data(), scales.size() * 4));
 }
 
 Projection projection(std::vector<QuantizedSegment> segments) {
@@ -583,16 +601,126 @@ void rounding(MetalBackend &backend, const Linear &linear) {
           "prefill tiles, plain and residual, corrections of about a unit and below half a unit");
 }
 
+void trellisDispatch(MetalBackend &backend, const Linear &linear, const Projection &p, uint32_t rows,
+                     const std::string &label) {
+  const LinearPlan plan = linear.plan(p, rows);
+  const uint32_t storage = plan.storageRows();
+  const Scratch scratch(backend, scratchSize(linear, plan, p, rows));
+  const std::vector<float> x = activations(rows, p.inputSize);
+  const Guarded input = rowsOf(backend, x, p.inputSize, rows, storage);
+  const Guarded output(backend, uint64_t{storage} * p.outputSize * 2, 0xFF);
+  CommandGraph graph;
+  static_cast<void>(linear.add(graph, {.input = input.view, .output = output.view, .scratch = scratch.bindings()},
+                               p, plan));
+  const bool matrix = rows <= kMaximumDecodeTileRows;
+  const std::string expectedSuffix =
+      "a_sums_m" + std::to_string(trellisKernelRows(rows, trellisStaged(linear.calibration())));
+  bool rotation = false, sums = false, tile = false;
+  for (const auto &dispatch : graph.dispatches()) {
+    const std::string &name = dispatch.pipelineName;
+    if (name == "gguf_rotate_bits_b" + std::to_string(p.rotation.block)) {
+      rotation = true;
+      test::require(dispatch.bytes.size() == 1 && dispatch.bytes[0].sizeBytes == sizeof(TrellisRotationParams),
+                    label + ": missing trellis rotation parameters");
+      TrellisRotationParams stored;
+      std::memcpy(&stored, dispatch.bytes[0].data, sizeof stored);
+      if (stored.low_offset != 0) fail(label + ": a LoRA trellis rotation wrote low parts");
+    }
+    sums |= matrix ? name.starts_with("gguf_matrix_trellis_") && name.ends_with(expectedSuffix)
+                   : name == "gguf_prefill_trellis_a_sums";
+    tile |= name.starts_with("lora_tile_");
+    if (name.find("_f32") != std::string::npos)
+      fail(label + ": an oQh LoRA plan dispatched an fp32/low-part kernel " + name);
+  }
+  if (!rotation || !sums || !tile) fail(label + ": missing rotation, sums or LoRA tile dispatch");
+}
+
+void trellisUpdates(MetalBackend &backend, const Linear &prefill) {
+  const Linear decode(backend.capabilities(), Int8Activations::On, StepKind::Decode);
+  constexpr uint32_t K = 512, N = 256;
+  // One trellis tensor, plain and residual, on the matrix and prefill tiles.
+  {
+    Projection p = projection({trellisTensor(backend, TrellisT6, N, K)});
+    const Update update = attach(backend, p, 32, {true});
+    for (const auto epilogue : {LinearEpilogue::None, LinearEpilogue::Residual}) {
+      const std::string kind = epilogue == LinearEpilogue::None ? "plain" : "residual";
+      for (const uint32_t rows : {1u, 8u, 64u, 65u, 129u})
+        checkPlan(backend, prefill, prefill.plan(p, rows, epilogue), p, update,
+                  "trellis " + kind + " rows " + std::to_string(rows));
+      for (const uint32_t rows : {1u, 8u, 64u})
+        checkPlan(backend, decode, decode.plan(p, rows, epilogue), p, update,
+                  "decode trellis " + kind + " rows " + std::to_string(rows));
+    }
+    // A zero-B update leaves the trellis base output unchanged, bit for bit.
+    Projection zero = projection({trellisTensor(backend, TrellisT6, N, K)});
+    static_cast<void>(attach(backend, zero, 32, {true}, 0.0f));
+    for (const auto epilogue : {LinearEpilogue::None, LinearEpilogue::Residual})
+      for (const uint32_t rows : {8u, 80u}) {
+        const std::vector<float> x = activations(rows, K);
+        std::vector<float> residual;
+        if (epilogue == LinearEpilogue::Residual) residual = activations(rows, N, kResidualMagnitude);
+        const std::string label = std::string("zero trellis ") +
+                                  (epilogue == LinearEpilogue::None ? "plain" : "residual") + " rows " +
+                                  std::to_string(rows);
+        const Projection bare = withoutUpdate(zero);
+        const auto plain = run(backend, prefill, prefill.plan(bare, rows, epilogue), bare, x, residual, label);
+        const auto updated = run(backend, prefill, prefill.plan(zero, rows, epilogue), zero, x, residual, label);
+        const auto end = updated.begin() + uint64_t{rows} * N;
+        if (std::mismatch(updated.begin(), end, plain.begin()).first != end)
+          fail(label + ": changed an active row");
+        if (std::find_if(end, updated.end(), [](uint16_t v) { return v != kUnwritten; }) != updated.end())
+          fail(label + ": standalone tile wrote a padding row");
+      }
+    trellisDispatch(backend, prefill, p, 8, "trellis dispatch matrix");
+    trellisDispatch(backend, prefill, p, 80, "trellis dispatch prefill");
+  }
+  // Three segments of one input, the middle without an update.
+  {
+    QuantizedSegment first = trellisTensor(backend, TrellisT6, 256, K);
+    const uint32_t *raw = static_cast<const uint32_t *>(first.plane1.contents());
+    const std::vector<uint32_t> signs(raw, raw + K / 32);
+    Projection p = projection({std::move(first), trellisTensor(backend, TrellisT4, 128, K, &signs),
+                               trellisTensor(backend, TrellisT3, 128, K, &signs)});
+    const Update update = attach(backend, p, 64, {true, false, true});
+    for (const auto epilogue : {LinearEpilogue::None, LinearEpilogue::Residual}) {
+      const std::string kind = epilogue == LinearEpilogue::None ? "plain" : "residual";
+      for (const uint32_t rows : {16u, 80u, 129u})
+        checkPlan(backend, prefill, prefill.plan(p, rows, epilogue), p, update,
+                  "trellis fused " + kind + " rows " + std::to_string(rows));
+      checkPlan(backend, decode, decode.plan(p, 8, epilogue), p, update,
+                "decode trellis fused " + kind + " rows 8");
+    }
+  }
+  // A trellis segment followed by a float one, as a GDN's qkv|z|b|a.
+  {
+    constexpr uint32_t tail = 64;
+    const std::vector<float> values = bf16Values(uint64_t{tail} * K, 0.05f);
+    QuantizedSegment floats = QuantizedSegment::floats(tail, K, upload(backend, values.data(), values.size() * 4));
+    Projection p = projection({trellisTensor(backend, TrellisT6, 256, K), floats});
+    const Update update = attach(backend, p, 32, {true, true});
+    for (const uint32_t rows : {16u, 200u})
+      checkPlan(backend, prefill, prefill.plan(p, rows), p, update, "trellis+float rows " + std::to_string(rows));
+  }
+  section("update: oQh trellis projections, fused segments and a following float segment, plain and residual on "
+          "the matrix and prefill tiles, with bitwise zero-B equality and sums dispatch names");
+}
+
 double silu(double x) { return x / (1.0 + std::exp(-x)); }
 
 // Production plans for short decode steps, two row groups and prefill chunks.
 enum class SwiGluUpdates { All, GateOnly, UpOnly };
-void swiGlu(MetalBackend &backend, const Linear &linear, StepKind step, SwiGluUpdates updates = SwiGluUpdates::All) {
-  constexpr uint32_t hidden = 1024, intermediate = 256;
+void swiGlu(MetalBackend &backend, const Linear &linear, StepKind step, SwiGluUpdates updates = SwiGluUpdates::All,
+            bool trellis = false) {
+  constexpr uint32_t hidden = 1024;
+  const uint32_t intermediate = trellis ? 512 : 256;
   const Fmt affine = Fmt(GGUF_FMT_AF4G64);
-  Projection gate = projection({tensor(backend, affine, intermediate, hidden)});
-  Projection up = projection({tensor(backend, affine, intermediate, hidden)});
-  Projection down = projection({tensor(backend, affine, hidden, intermediate)});
+  const auto make = [&](uint32_t n, uint32_t k) {
+    return trellis ? projection({trellisTensor(backend, TrellisT6, n, k)})
+                   : projection({tensor(backend, affine, n, k)});
+  };
+  Projection gate = make(intermediate, hidden);
+  Projection up = make(intermediate, hidden);
+  Projection down = make(hidden, intermediate);
   // Updates small enough to leave the gate in the range where silu is far from its floor.
   Update gateUpdate, upUpdate, downUpdate;
   if (updates != SwiGluUpdates::UpOnly) gateUpdate = attach(backend, gate, 32, {true}, 0.25f);
@@ -603,12 +731,14 @@ void swiGlu(MetalBackend &backend, const Linear &linear, StepKind step, SwiGluUp
   const std::string which = updates == SwiGluUpdates::GateOnly ? "gate only" :
                             updates == SwiGluUpdates::UpOnly ? "up only" : "gate, up and down";
   std::vector<uint32_t> counts;
-  if (updates == SwiGluUpdates::All)
+  if (trellis)
+    counts = decode ? std::vector<uint32_t>{1, 17} : std::vector<uint32_t>{16, 80};
+  else if (updates == SwiGluUpdates::All)
     counts = decode ? std::vector<uint32_t>{1, 2, 80, 128, 200} : std::vector<uint32_t>{16, 200};
   else
     counts = decode ? std::vector<uint32_t>{1, 2, 17} : std::vector<uint32_t>{129};
   for (const uint32_t rows : counts) {
-    const std::string label = "SwiGLU " + which + " rows " + std::to_string(rows);
+    const std::string label = "SwiGLU " + which + (trellis ? " trellis" : "") + " rows " + std::to_string(rows);
     const std::vector<float> x = activations(rows, hidden), residual = activations(rows, hidden, kResidualMagnitude);
     LinearScratchSize size;
     uint32_t storage = 0;
@@ -674,8 +804,9 @@ void swiGlu(MetalBackend &backend, const Linear &linear, StepKind step, SwiGluUp
         break;
       }
   }
-  section("SwiGLU: " + which + (decode ? " in decode" : linear.int8Activations() == Int8Activations::Off
-                                                           ? " in bf16 prefill" : " in prefill"));
+  section("SwiGLU: " + which + (trellis ? " trellis" : "") +
+          (decode ? " in decode" : linear.int8Activations() == Int8Activations::Off ? " in bf16 prefill"
+                                                                                     : " in prefill"));
 }
 void float32Head(MetalBackend &backend) {
   const Linear linear(backend.capabilities(), Int8Activations::On, StepKind::Decode);
@@ -1389,6 +1520,7 @@ int main(int argc, char **argv) {
       standaloneUpdates(backend);
       matrixRepeats(backend);
       adapter(backend);
+      trellisUpdates(backend, linear);
       for (const float odd : {0x1p-25f, 0x1.8p-25f}) wideUpdate(backend, linear, odd);
       section("update: small B times large t on a staged tile and in prefill");
       const Linear decode(backend.capabilities(), Int8Activations::On, StepKind::Decode);
@@ -1396,6 +1528,8 @@ int main(int argc, char **argv) {
         swiGlu(backend, decode, StepKind::Decode, side);
         swiGlu(backend, linear, StepKind::Prefill, side);
       }
+      swiGlu(backend, linear, StepKind::Prefill, SwiGluUpdates::All, true);
+      swiGlu(backend, decode, StepKind::Decode, SwiGluUpdates::All, true);
     } catch (const std::exception &e) {
       std::cerr << "lora-projection: FAIL: " << e.what() << '\n';
       return 1;

@@ -472,8 +472,12 @@ public:
   [[nodiscard]] uint64_t gateScratchBytes() const noexcept;
   // The plan's tile and configuration over its rows without its epilogue:
   // the sums a kernel after it adds a LoRA update to (Linear::add). A tile
-  // takes the same rows whatever its epilogue.
+  // takes the same rows whatever its epilogue. An oQh plan's sums keep the
+  // bf16 input rotation and write fp32 output without low-part rotation.
   [[nodiscard]] LinearPlan sums() const;
+  // Whether an oQh plan's rotation stores and its tiles read bf16 low parts
+  // (the fp32 plans of the QSA indexer, not LoRA sums).
+  [[nodiscard]] bool trellisLowParts() const noexcept { return trellisLowParts_; }
 
 private:
   friend class Linear;
@@ -493,6 +497,8 @@ private:
   // counter per output block.
   bool trellis_ = false;
   uint32_t block_ = 0;
+  // An oQh plan's rotation writes low parts for its tiles to read.
+  bool trellisLowParts_ = false;
 };
 
 // An oQh plan's rotated scratch on the GGUF tiles: `rows` rotated bf16 rows of
