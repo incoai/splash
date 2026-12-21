@@ -139,42 +139,64 @@ kernel void vision_qkv_prepare(
     uint token [[threadgroup_position_in_grid]],
     uint thread_index [[thread_index_in_threadgroup]])
 {
-    constexpr ushort half_dim = kVisionHeadDim / 2;
+    constexpr ushort half_dim = kVisionHeadDim / 2;   // 36
+    constexpr ushort qk_vecs = kVisionQkDim / 4;      // 20
+    constexpr ushort hd_vecs = kVisionHeadDim / 4;    // 18
+    constexpr ushort half_vecs = half_dim / 4;        // 9
     const bool valid = token < params.tokens;
-    device const bfloat *row =
-        qkv + ulong(token) * 3 * kVisionHeads * kVisionHeadDim;
-    device const float *cos_row = rope_cos + ulong(token) * kVisionHeadDim;
-    device const float *sin_row = rope_sin + ulong(token) * kVisionHeadDim;
-    uint key_tile = token / 128, within = token % 128;
-    uint tiles = params.padded_tokens / 128;
 
-    for (uint index = thread_index;
-         index < uint(kVisionHeads) * kVisionQkDim; index += 256) {
-        uint head = index / kVisionQkDim;
-        uint dim = index % kVisionQkDim;
-        ulong plane = (ulong(head) * params.padded_tokens + token) *
-            kVisionQkDim + dim;
-        if (!valid || dim >= kVisionHeadDim) {
-            queries[plane] = bfloat(0.0f);
-            keys[plane] = bfloat(0.0f);
-            if (dim < kVisionHeadDim) {
-                values[(((ulong(head) * tiles + key_tile) * 128) + within) *
-                       kVisionHeadDim + dim] = bfloat(0.0f);
+    threadgroup float4 tg_cos[hd_vecs];
+    threadgroup float4 tg_sin[hd_vecs];
+    if (valid && thread_index < hd_vecs) {
+        device const float4 *cos_row =
+            reinterpret_cast<device const float4 *>(
+                rope_cos + ulong(token) * kVisionHeadDim);
+        device const float4 *sin_row =
+            reinterpret_cast<device const float4 *>(
+                rope_sin + ulong(token) * kVisionHeadDim);
+        tg_cos[thread_index] = cos_row[thread_index];
+        tg_sin[thread_index] = sin_row[thread_index];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    device const bfloat4 *row =
+        reinterpret_cast<device const bfloat4 *>(
+            qkv + ulong(token) * 3 * kVisionHeads * kVisionHeadDim);
+    device bfloat4 *q_out = reinterpret_cast<device bfloat4 *>(queries);
+    device bfloat4 *k_out = reinterpret_cast<device bfloat4 *>(keys);
+    device bfloat4 *v_out = reinterpret_cast<device bfloat4 *>(values);
+
+    for (uint vec = thread_index; vec < uint(kVisionHeads) * qk_vecs;
+         vec += 256) {
+        const uint head = vec / qk_vecs;
+        const uint dv = vec % qk_vecs;
+        const ulong qk_index =
+            (ulong(head) * params.padded_tokens + token) * qk_vecs + dv;
+        if (!valid || dv >= hd_vecs) {
+            const bfloat4 zero(bfloat(0.0f));
+            q_out[qk_index] = zero;
+            k_out[qk_index] = zero;
+            if (dv < hd_vecs) {
+                const ulong v_index =
+                    (ulong(head) * params.padded_tokens + token) * hd_vecs + dv;
+                v_out[v_index] = zero;
             }
             continue;
         }
-        uint base = head * kVisionHeadDim + dim;
-        uint rotated = head * kVisionHeadDim +
-            (dim < half_dim ? dim + half_dim : dim - half_dim);
-        float sign = dim < half_dim ? -1.0f : 1.0f;
-        float cos_value = cos_row[dim];
-        float sin_value = sin_row[dim];
-        queries[plane] = bfloat(float(row[base]) * cos_value +
-            sign * float(row[rotated]) * sin_value);
-        keys[plane] = bfloat(float(row[kVisionHidden + base]) * cos_value +
-            sign * float(row[kVisionHidden + rotated]) * sin_value);
-        values[(((ulong(head) * tiles + key_tile) * 128) + within) *
-               kVisionHeadDim + dim] =
-            bfloat(float(row[2 * kVisionHidden + base]));
+        const uint base = head * hd_vecs + dv;
+        const uint rotated = head * hd_vecs +
+            (dv < half_vecs ? dv + half_vecs : dv - half_vecs);
+        const float sign = dv < half_vecs ? -1.0f : 1.0f;
+        const float4 cos_v = tg_cos[dv];
+        const float4 sin_v = tg_sin[dv];
+        const float4 qb = float4(row[base]);
+        const float4 qr = float4(row[rotated]);
+        q_out[qk_index] = bfloat4(fma(sign * qr, sin_v, qb * cos_v));
+        const float4 kb = float4(row[kVisionHeads * hd_vecs + base]);
+        const float4 kr = float4(row[kVisionHeads * hd_vecs + rotated]);
+        k_out[qk_index] = bfloat4(fma(sign * kr, sin_v, kb * cos_v));
+        const ulong v_index =
+            (ulong(head) * params.padded_tokens + token) * hd_vecs + dv;
+        v_out[v_index] = row[2 * kVisionHeads * hd_vecs + base];
     }
 }
