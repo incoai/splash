@@ -801,6 +801,9 @@ struct Runtime::Impl {
   // Whether a lane's next step folds every row its step laid, the rejected
   // ones too (RuntimeInstrumentation::foldRejectedRows).
   bool foldRejectedRows = false;
+  // The lookup chain each request's cycle proposes in place of its index's
+  // (RuntimeInstrumentation::proposeLookupChains).
+  std::function<std::vector<uint32_t>(uint64_t)> lookupChains;
   // The captured rows of positions 0 .. replacedCaptureRows - 1 that every
   // prefill command's draft reads in place of those its target captured
   // (RuntimeInstrumentation::replaceCapturedRows).
@@ -3151,10 +3154,19 @@ struct Runtime::Impl {
     const LookupIndex &index = entry.lookup;
     if (index.tokens().size() != entry.tokens.size() + 1 || index.tokens().back() != *entry.pendingToken)
       throw std::logic_error("a lookup index does not hold its request's tokens");
-    const std::span<const uint32_t> chain = index.proposals(std::min(depth, SPLASH_TREE_CHAIN_TOKENS));
+    std::span<const uint32_t> chain = index.proposals(std::min(depth, SPLASH_TREE_CHAIN_TOKENS));
+    uint32_t length = index.match().length;
+#ifdef SPLASH_RUNTIME_INSTRUMENTATION
+    std::vector<uint32_t> given;
+    if (lookupChains) {
+      given = lookupChains(entry.id);
+      given.resize(std::min<size_t>(given.size(), std::min(depth, SPLASH_TREE_CHAIN_TOKENS)));
+      chain = given;
+      length = LookupIndex::kMinimumMatch;
+    }
+#endif
     if (chain.empty())
       return {};
-    const uint32_t length = index.match().length;
     const bool samples = samplingEnabled(entry);
     auto *tokens = contents<uint32_t>(decodeArena->get(lane, DecodeTensor::ChainTokens), "chain tokens");
     auto *rates = contents<float>(decodeArena->get(lane, DecodeTensor::ChainRates), "chain rates");
@@ -5642,6 +5654,11 @@ void RuntimeInstrumentation::forceStepRows(Runtime &runtime, std::optional<uint3
 }
 
 void RuntimeInstrumentation::foldRejectedRows(Runtime &runtime, bool fold) { runtime.impl_->foldRejectedRows = fold; }
+
+void RuntimeInstrumentation::proposeLookupChains(Runtime &runtime,
+                                                 std::function<std::vector<uint32_t>(uint64_t requestId)> chains) {
+  runtime.impl_->lookupChains = std::move(chains);
+}
 
 void RuntimeInstrumentation::skipDraft(Runtime &runtime, std::optional<uint32_t> laneRows) {
   if (laneRows && (!*laneRows || *laneRows > ExecutionLimits::targetVerifyRows))

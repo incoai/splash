@@ -1036,7 +1036,11 @@ void testSyntheticEndToEndRuntime(MetalBackend &backend, std::optional<MixedBits
   require(!stateLayout.target.cachedCodes && stateLayout.target.format == ops::GdnStateFormat::Float32,
           "Nemotron-H stateLayout must keep exact FP32 cached states");
 
-  // Full-model exact FP64 CPU reference over any token sequence.
+  // Full-model exact FP64 CPU reference over any token sequence, and each
+  // position's routing margin: how far its last chosen expert's biased score
+  // lies above the next one's (a near tie the GPU's rounding may break the
+  // other way, routing that row alone through another expert).
+  std::vector<double> routingMargins;
   const auto cpuForwardSequence = [&](std::span<const uint32_t> tokens) -> std::vector<std::vector<double>> {
     CpuMamba2Weights cpuM;
     cpuM.shape = mShape;
@@ -1072,6 +1076,7 @@ void testSyntheticEndToEndRuntime(MetalBackend &backend, std::optional<MixedBits
     }
 
     // Layer 1: Ungated ReLU^2 MoE + Shared Expert
+    routingMargins.assign(T, 0.0);
     for (uint32_t t = 0; t < T; ++t) {
       const std::vector<double> n = rmsNorm(seq[t], norm1, SPLASH_RMS_EPSILON_E5);
       std::vector<double> sh = matvec(shUp, n, SI, H);
@@ -1089,6 +1094,7 @@ void testSyntheticEndToEndRuntime(MetalBackend &backend, std::optional<MixedBits
       std::vector<uint32_t> order(E);
       std::iota(order.begin(), order.end(), 0u);
       std::stable_sort(order.begin(), order.end(), [&](uint32_t a, uint32_t b) { return biased[a] > biased[b]; });
+      routingMargins[t] = biased[order[layout.expertsPerToken - 1]] - biased[order[layout.expertsPerToken]];
       double sumW = 0.0;
       for (uint32_t k = 0; k < layout.expertsPerToken; ++k) sumW += scores[order[k]];
       std::vector<double> moeOut(H, 0.0);
@@ -1252,15 +1258,43 @@ void testSyntheticEndToEndRuntime(MetalBackend &backend, std::optional<MixedBits
   // the chain its lookup proposes, and keeps the longest verified prefix; a
   // rejected row's Mamba-2 state never reaches the lane (its tape folds the
   // accepted path alone). Greedy tokens match the anchors-alone decode bit
-  // for bit, and the same run with the rejected rows folded must not.
-  enum class Lookup : uint8_t { Off, On, Broken };
+  // for bit, and the same run with the rejected rows folded must not. The
+  // random model rarely repeats three tokens of its context, which a lookup
+  // match needs (LookupIndex::kMinimumMatch), so its own chains seldom start:
+  // given chains of the anchors-alone tokens, every other one wrong at its
+  // third token, make cycles that accept and reject rows whatever it repeats.
+  enum class Lookup : uint8_t { Off, On, Given, Broken };
+  // A row's logits within the decode checks' distance of the FP64 reference.
+  constexpr double kRowTolerance = 0.08;
+  // Biased scores of a row's last chosen and next expert within this of each
+  // other: a routing near tie.
+  constexpr double kRoutingTie = 5e-3;
   struct Decoded final {
     std::vector<uint32_t> tokens;
-    uint32_t cycles = 0, accepted = 0, rejectedCycles = 0;
+    uint32_t cycles = 0, accepted = 0, rejectedCycles = 0, proposedCycles = 0, laidRows = 0;
+    // With `rows` checked: the largest distance of any laid row's logits
+    // from the FP64 reference of the tokens up to its own.
+    double rowError = 0.0;
+    // Rows past the tolerance at a routing near tie, and the widest margin.
+    uint32_t routingTies = 0;
+    double widestTie = 0.0;
+    // Each checked cycle's rows laid and kept and each row's distance.
+    std::vector<std::string> trace;
   };
-  const auto decodeWith = [&](uint64_t id, const std::vector<uint32_t> &tokens, uint32_t count, Lookup mode) {
+  const auto decodeWith = [&](uint64_t id, const std::vector<uint32_t> &tokens, uint32_t count, Lookup mode,
+                              const std::vector<uint32_t> &known = {}, bool rows = false) {
+    Decoded out;
     model::RuntimeInstrumentation::forceStepRows(runtime, mode == Lookup::Off ? std::optional(1U) : std::nullopt);
     model::RuntimeInstrumentation::foldRejectedRows(runtime, mode == Lookup::Broken);
+    if (mode == Lookup::Given || mode == Lookup::Broken)
+      model::RuntimeInstrumentation::proposeLookupChains(runtime, [&](uint64_t) {
+        // This cycle's anchor is known[n]: the chain is what follows it.
+        const size_t n = out.tokens.size();
+        std::vector<uint32_t> chain;
+        for (size_t i = n + 1; i < known.size() && chain.size() < 6; ++i) chain.push_back(known[i]);
+        if (out.cycles % 2 && chain.size() > 2) chain[2] = (chain[2] + 1) % V;
+        return chain;
+      });
     EngineRequest r;
     r.id = id;
     r.prompt = tokens;
@@ -1274,7 +1308,6 @@ void testSyntheticEndToEndRuntime(MetalBackend &backend, std::optional<MixedBits
     item.inputTokens = tokens;
     const auto pre = runtime.prefill(p, {&item, 1});
     require(pre.size() == 1 && pre[0].failure.empty(), "lookup decode prefill failed");
-    Decoded out;
     uint64_t at = tokens.size();
     while (out.tokens.size() < count) {
       BatchPlan d{.kind = WorkKind::Decode, .items = {{r.id, 0}}, .decodeStage = DecodeStage::Regular};
@@ -1283,14 +1316,52 @@ void testSyntheticEndToEndRuntime(MetalBackend &backend, std::optional<MixedBits
       require(step.size() == 1 && step[0].failure.empty() && !step[0].outputTokens.empty(),
               "lookup decode cycle failed: " + (step.empty() ? std::string() : step[0].failure));
       const auto kept = static_cast<uint32_t>(step[0].outputTokens.size());
+      const uint32_t laid = model::RuntimeInstrumentation::lastVerifyRows(runtime, 0);
       ++out.cycles;
       out.accepted += kept - 1;
-      if (model::RuntimeInstrumentation::lastVerifyRows(runtime, 0) > kept) ++out.rejectedCycles;
+      out.laidRows += laid;
+      if (!model::RuntimeInstrumentation::lookupChain(runtime, r.id).empty()) ++out.proposedCycles;
+      if (laid > kept) ++out.rejectedCycles;
+      // Row d holds the anchor's d - 1 chain tokens past it: its logits are
+      // the reference's at the last of them, whatever the rows before it
+      // left behind if a rollback leaked.
+      if (rows && out.rowError < 1.0) {
+        std::vector<uint32_t> sequence = tokens;
+        sequence.insert(sequence.end(), out.tokens.begin(), out.tokens.end());
+        sequence.push_back(step[0].outputTokens[0]);
+        const std::span<const uint32_t> chain = model::RuntimeInstrumentation::lookupChain(runtime, r.id);
+        require(chain.size() + 1 >= laid, "a cycle laid more rows than its chain");
+        sequence.insert(sequence.end(), chain.begin(), chain.begin() + (laid - 1));
+        const auto reference = cpuForwardSequence(sequence);
+        const std::span<const float> logits = model::RuntimeInstrumentation::lastLogits(runtime, 0);
+        std::ostringstream trace;
+        trace << "c" << out.cycles - 1 << " at " << sequence.size() - laid << " laid " << laid << " kept " << kept
+              << ":" << std::fixed << std::setprecision(3);
+        for (uint32_t row = 0; row < laid; ++row) {
+          const size_t position = reference.size() - laid + row;
+          double error = 0.0;
+          for (uint32_t i = 0; i < V; ++i)
+            error = std::max(error, std::fabs(double(logits[uint64_t{row} * V + i]) - reference[position][i]));
+          trace << ' ' << error;
+          // A row whose experts the reference nearly ties is routed as the
+          // GPU rounds, which may differ: its distance is the tie's, not the
+          // step's (its state is the Mamba-2 layer's, before the routing).
+          if (error >= kRowTolerance && routingMargins[position] < kRoutingTie) {
+            ++out.routingTies;
+            out.widestTie = std::max(out.widestTie, routingMargins[position]);
+            trace << " (routing tie, margin " << std::scientific << routingMargins[position] << std::fixed << ')';
+            continue;
+          }
+          out.rowError = std::max(out.rowError, error);
+        }
+        out.trace.push_back(trace.str());
+      }
       out.tokens.insert(out.tokens.end(), step[0].outputTokens.begin(), step[0].outputTokens.end());
       at += kept - step[0].outputTokensWithoutKv;
     }
     out.tokens.resize(count);
     runtime.end(r.id);
+    model::RuntimeInstrumentation::proposeLookupChains(runtime, {});
     model::RuntimeInstrumentation::foldRejectedRows(runtime, false);
     model::RuntimeInstrumentation::forceStepRows(runtime, std::nullopt);
     return out;
@@ -1300,27 +1371,72 @@ void testSyntheticEndToEndRuntime(MetalBackend &backend, std::optional<MixedBits
     std::vector<uint32_t> repeated, novel;
     for (uint32_t i = 0; i < 49; ++i) repeated.push_back((i % 7) * 37 + 11);
     for (uint32_t i = 0; i < 20; ++i) novel.push_back((i * 101 + 3) % V);
-    uint32_t accepted = 0, rejected = 0;
-    bool brokenDiffers = false;
     uint64_t id = 10;
+    const auto line = [](const char *what, const Decoded &d, bool rows) {
+      std::cout << "    " << what << ": " << d.tokens.size() << " tokens in " << d.cycles << " cycles, " << d.laidRows
+                << " rows laid, " << d.proposedCycles << " cycles proposed a chain, " << d.accepted
+                << " lookup tokens accepted, " << d.rejectedCycles << " cycles with rejected rows";
+      if (rows)
+        std::cout << ", rows' logits within " << d.rowError << " of FP64 but " << d.routingTies
+                  << " rows at a routing near tie (widest margin " << d.widestTie << ")";
+      std::cout << '\n';
+    };
+    // The tokens of `other` are the anchors-alone decode's up to a first
+    // difference, if any, where the reference ranks the two within twice a
+    // row's tolerance: a near tie that a step of other rows, whose kernels
+    // round otherwise, breaks the other way. Past it the two decode
+    // different histories.
+    const auto sameUpToTie = [&](const std::vector<uint32_t> &prompt, const Decoded &off, const Decoded &other,
+                                 const std::string &label) {
+      const size_t at = static_cast<size_t>(std::ranges::mismatch(off.tokens, other.tokens).in1 - off.tokens.begin());
+      if (at == off.tokens.size()) return std::string("same tokens");
+      std::vector<uint32_t> sequence = prompt;
+      sequence.insert(sequence.end(), off.tokens.begin(), off.tokens.begin() + int64_t(at));
+      const std::vector<double> reference = cpuForwardSequence(sequence).back();
+      const double gap = std::fabs(reference[off.tokens[at]] - reference[other.tokens[at]]);
+      const double margin = routingMargins.back();
+      require(gap < 2 * kRowTolerance || margin < kRoutingTie,
+              label + ": token " + std::to_string(at) + " differs from anchors alone, " + std::to_string(gap) +
+                  " apart in the FP64 reference at routing margin " + std::to_string(margin) + ": not a near tie");
+      return "same up to a near tie at token " + std::to_string(at) + " (" + std::to_string(gap) +
+             " apart, routing margin " + std::to_string(margin) + ")";
+    };
+    const bool rows = !mlx;
     for (const auto &[name, tokens] : {std::pair{"repeated", repeated}, std::pair{"novel", novel}}) {
-      const Decoded off = decodeWith(id++, tokens, kCount, Lookup::Off);
+      const std::string label = std::string("lookup ") + name;
+      const Decoded off = decodeWith(id++, tokens, kCount, Lookup::Off, {}, rows);
       const Decoded on = decodeWith(id++, tokens, kCount, Lookup::On);
-      const Decoded broken = decodeWith(id++, tokens, kCount, Lookup::Broken);
-      require(off.cycles == kCount && off.accepted == 0, std::string(name) + ": anchors-alone decode accepted lookup tokens");
-      require(on.tokens == off.tokens, std::string(name) + ": greedy tokens with lookup chains differ from anchors alone");
-      accepted += on.accepted;
-      rejected += on.rejectedCycles;
-      brokenDiffers = brokenDiffers || (broken.rejectedCycles && broken.tokens != off.tokens);
-      std::cout << "  lookup " << name << ": " << kCount << " tokens in " << on.cycles << " cycles (" << on.accepted
-                << " lookup tokens accepted, " << on.rejectedCycles << " cycles with rejected rows); folded rejected rows "
-                << (broken.tokens == off.tokens ? "same" : "differ") << '\n';
+      const Decoded given = decodeWith(id++, tokens, kCount, Lookup::Given, off.tokens, rows);
+      const Decoded broken = decodeWith(id++, tokens, kCount, Lookup::Broken, off.tokens, rows);
+      std::cout << "  " << label << ":\n";
+      line("anchors alone", off, rows);
+      line("own lookup", on, false);
+      line("given chains", given, rows);
+      line("given, rejected rows folded", broken, rows);
+      require(off.cycles == kCount && off.accepted == 0 && off.laidRows == kCount,
+              label + ": the anchors-alone decode laid more than its anchors");
+      const std::string ownTokens = sameUpToTie(tokens, off, on, label + " own lookup");
+      require(given.accepted > 0 && given.laidRows > given.cycles,
+              label + ": given chains were not verified (no row past an anchor laid or accepted)");
+      require(given.rejectedCycles > 0, label + ": no given row was rejected: the rollback was not exercised");
+      for (size_t c = 0; rows && c < given.trace.size(); ++c)
+        if ((given.rowError >= kRowTolerance && c < 12) || given.trace[c].find("routing tie") != std::string::npos)
+          std::cout << "      " << given.trace[c] << '\n';
+      require(!rows || given.rowError < kRowTolerance,
+              label + ": a verified row's logits are " + std::to_string(given.rowError) + " from the FP64 reference");
+      const std::string givenTokens = sameUpToTie(tokens, off, given, label + " given chains");
+      std::cout << "    own lookup: " << ownTokens << "; given chains: " << givenTokens << '\n';
+      // Negative control: with the rejected rows' Mamba-2 state folded, the
+      // next rows' logits must leave the reference, or this test could not
+      // see a broken rollback.
+      if (rows) {
+        require(broken.rejectedCycles > 0 && broken.rowError >= kRowTolerance,
+                label + ": folding rejected rows kept every row's logits within " + std::to_string(broken.rowError) +
+                    " of FP64: the test cannot see a broken rollback");
+        std::cout << "    negative control: rejected rows folded put a row's logits " << broken.rowError
+                  << " from FP64 (tolerance " << kRowTolerance << "): caught\n";
+      }
     }
-    require(accepted > 0, "no lookup token was accepted");
-    require(rejected > 0, "no lookup row was rejected: the rollback was not exercised");
-    // Negative control: folding the rejected rows' Mamba-2 state must change
-    // the tokens, or this test could not see a broken rollback.
-    require(brokenDiffers, "folding rejected rows left the tokens unchanged: the test cannot see a broken rollback");
   }
 
   // Verify draftless bootstrap warmupCompositeStateRestore() (prefill -> snapshot -> restore -> continue -> decode).

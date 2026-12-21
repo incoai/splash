@@ -7,6 +7,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <span>
 #include <utility>
@@ -78,6 +79,12 @@ public:
   // row its last step laid, rejected rows too, in place of the path it
   // accepted: a broken rollback, for tests that must catch one.
   static void foldRejectedRows(Runtime &runtime, bool fold);
+  // Each later cycle of an unconstrained lane proposes the chain `chains`
+  // gives for its request in place of its lookup index's (estimated as a
+  // shortest match's), none its index's again: chains of known tokens, for
+  // tests that must see rows accepted and rejected whatever the context
+  // repeats.
+  static void proposeLookupChains(Runtime &runtime, std::function<std::vector<uint32_t>(uint64_t requestId)> chains);
   // With `laneRows` R, every later decode cycle is a plain step: no draft
   // dispatch runs, and each lane verifies a chain of R rows that all hold its
   // anchor (R = 1: the anchor alone; more: the copied rows of another
