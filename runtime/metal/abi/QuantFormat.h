@@ -7,6 +7,9 @@
 //   plane0 [N / T][G][T][plane0_bytes]
 //   plane1 [N / T][G][T][plane1_bytes]   (none when plane1_bytes is 0)
 //   meta   [N / T][G / meta_groups][T][meta_bytes]
+// For Q6_K, 8 consecutive logical 18-byte records share a 144-byte packet:
+// 8 rows of 16 int8 scales followed by 8 half block factors. The meta plane
+// starts on a 16-byte boundary and the 64-row tiles preserve this alignment.
 // A meta unit is one native block and holds its scale fields.
 //
 // It holds what defines the image's bytes, plus each format's kernel name
@@ -214,7 +217,7 @@ QUANT_CONSTANT QuantFormat kQuantFormats[GGUF_FMT_COUNT] = {
     {23, 256, 136, 16, 0, 8, 8, "iq4xs"}, // meta: d, scales_h, scales_l
     {20, 32, 18, 16, 0, 2, 1, "iq4nl"},   // meta: d
     {13, 256, 176, 16, 4, 16, 8, "q5k"},  // plane1: fifth bits; meta as Q4_K
-    {14, 256, 210, 16, 8, 20, 8, "q6k"},  // plane1: high 2 bits; meta: 16 int8 scales, d, 0, 0
+    {14, 256, 210, 16, 8, 18, 8, "q6k"},  // meta: eight 16-byte rows of int8 scales followed by eight half d
     {11, 256, 110, 8, 4, 16, 8, "q3k"},   // plane1: hmask bits; meta: d, 0, 0, 12 scale bytes
     {8, 32, 34, 32, 0, 2, 1, "q80"},      // meta: d
     {21, 256, 110, 16, 0, 2, 8, "iq3s"},  // plane0 also holds signs, qh and the scale; meta: d

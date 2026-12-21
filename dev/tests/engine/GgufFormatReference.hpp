@@ -728,7 +728,7 @@ inline void metaPack(Fmt f, const uint8_t *row, uint32_t unit, uint8_t *dst) {
     case Q4K: case Q5K: case IQ4XS: case IQ4NL: case Q80: case IQ3S: case IQ3XXS: case IQ2XXS: case IQ2XS: case IQ2S:
     case IQ1S: case Q40: case Q41: case Q50: case Q51: case MXFP4: case PQ20: case Q20:
       memcpy(dst, blk, fi.meta_bytes); return;
-    case Q6K: memcpy(dst, blk + kQ6KScales, 16); memcpy(dst + 16, blk + kQ6KD, 2); dst[18] = dst[19] = 0; return;
+    case Q6K: memcpy(dst, blk + kQ6KScales, 16); memcpy(dst + 16, blk + kQ6KD, 2); return;
     case NVFP4: case NVFP464: case FP8: case FP8128: case MXFP8:   // scales, g or e
       memcpy(dst, blk, fi.meta_bytes); return;
     case Q3K: memcpy(dst, blk + kQ3KD, 2); dst[2] = dst[3] = 0; memcpy(dst + 4, blk + kQ3KScales, 12); return;
@@ -767,8 +767,18 @@ inline Packed repack(Fmt f, const std::vector<uint8_t> &native, uint32_t N, uint
       if (Wf) for (int k = 0; k < 32; ++k) (*Wf)[(size_t)n * K + g * 32 + k] = vals[k];
       if (Ws) for (int k = 0; k < 32; ++k) (*Ws)[(size_t)n * K + g * 32 + k] = h2f(f2h(vals[k]));
     }
-    for (uint32_t u = 0; u < units; ++u)
-      metaPack(f, row, u, p.meta.data() + quant_tile_index(n, u, units) * fi.meta_bytes);
+    for (uint32_t u = 0; u < units; ++u) {
+      const auto index = quant_tile_index(n, u, units);
+      if (f == Q6K) {
+        uint8_t record[18];
+        metaPack(f, row, u, record);
+        uint8_t *packet = p.meta.data() + (index / 8) * 144;
+        memcpy(packet + (index % 8) * 16, record, 16);
+        memcpy(packet + 128 + (index % 8) * 2, record + 16, 2);
+      } else {
+        metaPack(f, row, u, p.meta.data() + index * fi.meta_bytes);
+      }
+    }
   }
   return p;
 }

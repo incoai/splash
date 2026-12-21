@@ -134,7 +134,13 @@ static inline void gguf_repack_group(device const uchar *row, uint fmt, uint G, 
       }
       gguf_store_pairs(lo, out0);
       gguf_store_bits(hi, 2, out1);
-      if (j == 0) { for (uint i = 0; i < 16; ++i) meta[i] = blk[192 + i]; meta[16] = blk[208]; meta[17] = blk[209]; meta[18] = 0; meta[19] = 0; }
+      if (j == 0) {
+        const uint slot = n & 7u;
+        device uchar *start = meta - 18 * slot;
+        for (uint i = 0; i < 16; ++i) start[16 * slot + i] = blk[192 + i];
+        start[128 + 2 * slot] = blk[208];
+        start[129 + 2 * slot] = blk[209];
+      }
       break;
     }
     case GGUF_FMT_Q3K: {

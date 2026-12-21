@@ -165,7 +165,16 @@ struct FmtQ6K {
   QUANT_FORMAT(GGUF_FMT_Q6K, QuantLinear, 32, 16, false);
   struct Payload { uint4 a; uint2 b; }; typedef uint2 Chunk; struct Meta { packed_uint4 sc; uint d; };
   static Payload load(device uchar *p0, device uchar *p1) { return {*((device uint4 *)p0), *((device uint2 *)p1)}; }
-  static Meta loadMeta(device uchar *m) { Meta r; r.sc = *((device packed_uint4 *)m); r.d = *((device uint *)(m + 16)); return r; }
+  static Meta loadMeta(device uchar *m) {
+    // The logical stride is 18. Every eight records start at a 16-byte boundary.
+    // Bits 1..3 of the logical pointer select the record within the eight.
+    const uint slot = (reinterpret_cast<ulong>(m) >> 1) & 7u;
+    device uchar *start = m - 18 * slot;
+    Meta r;
+    r.sc = *reinterpret_cast<device uint4 *>(start + 16 * slot);
+    r.d = *reinterpret_cast<device ushort *>(start + 128 + 2 * slot);
+    return r;
+  }
   static Chunk chunk(Payload w, ushort c) { return uint2(w.a[c], quant_spread2(w.b[c >> 1] >> (16 * (c & 1)))); }
   static Chunk loadChunk(device uchar *p0, device uchar *p1, ushort c) {
     return uint2(*((device uint *)(p0 + 4 * c)), quant_spread2(*((device ushort *)(p1 + 2 * c))));
