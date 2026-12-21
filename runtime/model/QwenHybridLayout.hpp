@@ -329,6 +329,9 @@ struct QwenTargetDimensions {
 struct QwenHybridLayout : QwenTargetDimensions {
   static constexpr bool flatConfig = false;
   static constexpr bool hasDraft = true;
+  // Whether its checkpoints may hold a drafter of the target's own, an MTP
+  // head (withMtpHead).
+  static constexpr bool targetDrafter = false;
   // The text model types its checkpoints name beside modelType, which a
   // layout type whose families' checkpoints name others states (the Qwen4
   // families: qwen4_exp_text and qwen4_moe_text).

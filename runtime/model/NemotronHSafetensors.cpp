@@ -4,8 +4,10 @@
 #include "model/SafetensorsTarget.hpp"
 #include "model/WeightStore.hpp"
 
+#include <algorithm>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace splash::model {
@@ -13,21 +15,29 @@ namespace {
 
 using safetensors::SectionSource;
 
+constexpr std::string_view kMtpPrefix = "mtp.";
+
 std::vector<SectionSource> nemotronSources(const SafetensorsCheckpoint &checkpoint, const gguf::Section &section) {
   if (section.name == "token_embd.weight") return {{"backbone.embeddings"}};
   if (section.name == "output_norm.weight") return {{"backbone.norm_f.weight"}};
   if (section.name == "output.weight") return {{"lm_head"}};
 
-  if (!section.name.starts_with("blk."))
+  // A layer's, or a block's of the MTP head, whose sections name it as the
+  // checkpoint does.
+  const bool mtp = section.name.starts_with(kMtpPrefix);
+  if (!mtp && !section.name.starts_with("blk."))
     throw WeightStoreError("unsupported Nemotron-H section: " + section.name);
-  const size_t dot = section.name.find('.', 4);
+  const size_t begin = mtp ? std::string_view("mtp.layers.").size() : 4;
+  const size_t dot = section.name.find('.', begin);
   if (dot == std::string::npos)
     throw WeightStoreError("malformed Nemotron-H layer section: " + section.name);
-  const std::string layerIdx = section.name.substr(4, dot - 4);
+  const std::string layerIdx = section.name.substr(begin, dot - begin);
   const std::string_view rest = std::string_view(section.name).substr(dot + 1);
-  const std::string p = "backbone.layers." + layerIdx + ".";
+  const std::string p = (mtp ? "mtp.layers." : "backbone.layers.") + layerIdx + ".";
 
   if (rest == "attn_norm.weight") return {{p + "norm.weight"}};
+  if (rest == "eh_proj") return {{section.name}};
+  if (rest == "enorm" || rest == "hnorm" || rest == "final_layernorm") return {{section.name + ".weight"}};
   // Mamba-2
   if (rest == "ssm_in.weight") return {{p + "mixer.in_proj"}};
   if (rest == "ssm_conv1d.weight") return {{p + "mixer.conv1d.weight"}};
@@ -61,16 +71,50 @@ std::vector<SectionSource> nemotronSources(const SafetensorsCheckpoint &checkpoi
   throw WeightStoreError("unsupported Nemotron-H layer section: " + section.name);
 }
 
+// Throws unless every tensor of the checkpoint's MTP head is one the head's
+// sections read: a head of another shape than Splash runs (a second block, a
+// norm more) would draft other tokens than it was trained to.
+void requireKnownMtpTensors(const SafetensorsCheckpoint &checkpoint, const NemotronHLayout &layout) {
+  std::vector<SectionSource> sources;
+  for (uint32_t block = 0; block < kNemotronMtpBlocks; ++block)
+    for (const gguf::Section &section : nemotron::mtpSections(layout, block))
+      for (SectionSource &source : nemotronSources(checkpoint, section))
+        if (!source.name.empty()) sources.push_back(std::move(source));
+  // A module's tensors, or an expert's of a stack named one by one.
+  const auto module = [](std::string_view rest) {
+    return rest == ".weight" || rest == ".scales" || rest == ".biases";
+  };
+  const auto reads = [&](const SectionSource &source, std::string_view name) {
+    if (!name.starts_with(source.name)) return false;
+    const std::string_view rest = name.substr(source.name.size());
+    if (source.expertSuffix.empty()) return rest.empty() || module(rest);
+    const size_t digits = rest.find_first_not_of("0123456789");
+    return digits && digits != std::string_view::npos && rest.substr(digits).starts_with(source.expertSuffix) &&
+           module(rest.substr(digits + source.expertSuffix.size()));
+  };
+  for (const std::string &name : checkpoint.names(kMtpPrefix))
+    if (std::ranges::none_of(sources, [&](const SectionSource &source) { return reads(source, name); }))
+      throw WeightStoreError("the checkpoint's MTP head has a tensor Splash does not run: " + name);
+}
+
 } // namespace
 
+bool holdsMtpHead(const SafetensorsCheckpoint &checkpoint) { return !checkpoint.names(kMtpPrefix).empty(); }
+
 SafetensorsTargetPlan safetensorsTargetPlan(const NemotronHLayout &layout) {
-  return {layout.layers, 0,
-          [layout](const SafetensorsCheckpoint &checkpoint, gguf::PlanOptions options) {
+  // The MTP head's blocks are layer images after the layers'.
+  const uint32_t layerImages = layout.layers + (layout.mtpDepth ? kNemotronMtpBlocks : 0);
+  return {layerImages, 0,
+          [layout, layerImages](const SafetensorsCheckpoint &checkpoint, gguf::PlanOptions options) {
             if (!checkpoint.find("backbone.embeddings.weight"))
               throw WeightStoreError("the checkpoint holds no Nemotron-H token table: backbone.embeddings.weight");
+            if (layout.mtpDepth) requireKnownMtpTensors(checkpoint, layout);
             auto images = safetensors::planTargetImages(
-                checkpoint, layout, layout.layers, std::move(options),
-                [&](uint32_t index) { return nemotron::layerSections(layout, index); },
+                checkpoint, layout, layerImages, std::move(options),
+                [&](uint32_t index) {
+                  return index < layout.layers ? nemotron::layerSections(layout, index)
+                                               : nemotron::mtpSections(layout, index - layout.layers);
+                },
                 nemotron::headSections(layout),
                 [&](const gguf::Section &section) { return nemotronSources(checkpoint, section); });
             return SafetensorsTargetPlan::Images{std::move(images), true};

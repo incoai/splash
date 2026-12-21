@@ -53,18 +53,16 @@ void requireMetadata(const GgufFile &file, const NemotronHLayout &layout) {
   check.finish();
 }
 
-} // namespace
-
-std::vector<gguf::Section> nemotron::layerSections(const NemotronHLayout &layout, uint32_t index) {
+// The sections of a layer of `kind`, their names after `p`.
+std::vector<gguf::Section> blockSections(const NemotronHLayout &layout, NemotronHLayerKind kind, const std::string &p) {
   using Kind = gguf::Section::Kind;
-  const std::string p = "blk." + std::to_string(index) + ".";
   const uint64_t hidden = layout.hiddenSize;
   std::vector<gguf::Section> sections;
   const auto add = [&](Kind kind, const std::string &name, uint64_t rows, uint64_t columns = 0) {
     sections.push_back({kind, p + name, rows, columns});
   };
   add(Kind::Norm, "attn_norm.weight", hidden);
-  switch (layout.layerKind(index)) {
+  switch (kind) {
   case NemotronHLayerKind::Mamba2: {
     const ops::Mamba2Shape shape = layout.mamba2Shape();
     add(Kind::Quantized, "ssm_in.weight", shape.packedWidth(), hidden);
@@ -93,6 +91,28 @@ std::vector<gguf::Section> nemotron::layerSections(const NemotronHLayout &layout
     add(Kind::Quantized, "attn_output.weight", hidden, layout.attentionWidth);
     break;
   }
+  }
+  return sections;
+}
+
+} // namespace
+
+std::vector<gguf::Section> nemotron::layerSections(const NemotronHLayout &layout, uint32_t index) {
+  return blockSections(layout, layout.layerKind(index), "blk." + std::to_string(index) + ".");
+}
+
+std::vector<gguf::Section> nemotron::mtpSections(const NemotronHLayout &layout, uint32_t block) {
+  using Kind = gguf::Section::Kind;
+  const std::string p = "mtp.layers." + std::to_string(block) + ".";
+  const uint64_t hidden = layout.hiddenSize;
+  std::vector<gguf::Section> sections =
+      blockSections(layout, block ? NemotronHLayerKind::Moe : NemotronHLayerKind::Attention, p);
+  if (block) {
+    sections.push_back({Kind::Norm, p + "final_layernorm", hidden, 0});
+  } else {
+    sections.push_back({Kind::Quantized, p + "eh_proj", hidden, 2 * hidden});
+    sections.push_back({Kind::Norm, p + "enorm", hidden, 0});
+    sections.push_back({Kind::Norm, p + "hnorm", hidden, 0});
   }
   return sections;
 }

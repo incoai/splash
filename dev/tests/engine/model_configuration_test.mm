@@ -1952,6 +1952,138 @@ void testLoraAdapter(const std::filesystem::path &fixtures) {
           "an Inkling-2-Mini adapter was accepted");
 }
 
+// A Nemotron-H checkpoint's MTP head (withMtpHead, safetensorsTargetPlan): its
+// two images after the layers' and its state in every cell where a start loads
+// it, neither at depth 0 nor without mtp.* tensors, and a head with a tensor
+// missing, of another shape or unknown refused with that tensor's module.
+void testMtpHead() {
+  using Tensors = std::vector<test::SyntheticTensor>;
+  model::NemotronHLayout layout;
+  layout.layers = 3;
+  layout.layerPattern = "ME*";
+  layout.attentionLayerMask = model::nemotronPatternMask(layout.layerPattern, '*');
+  layout.recurrentLayerMask = model::nemotronPatternMask(layout.layerPattern, 'M');
+  layout.unrotatedLayers = 1;
+  layout.hiddenSize = 256;
+  layout.vocabularySize = 512;
+  layout.intermediateSize = 256;
+  layout.experts = 16;
+  layout.expertIntermediateSize = 128;
+  const uint64_t hidden = layout.hiddenSize, shared = layout.intermediateSize, experts = layout.experts,
+                 width = layout.expertIntermediateSize, queries = layout.attentionWidth,
+                 kv = uint64_t{layout.attentionKvHeads} * layout.attentionHeadDimension;
+  Tensors trunk, head;
+  const auto add = [](Tensors &to, const std::string &name, std::vector<uint64_t> shape, const char *type = "BF16") {
+    to.push_back({name, type, std::move(shape)});
+  };
+  // A 4-bit affine g64 module, as oMLX's oQ4 conversions hold them.
+  const auto module = [&](Tensors &to, const std::string &name, std::vector<uint64_t> shape) {
+    const uint64_t columns = shape.back();
+    shape.back() = columns / 8;
+    add(to, name + ".weight", shape, "U32");
+    shape.back() = columns / 64;
+    add(to, name + ".scales", shape);
+    add(to, name + ".biases", shape);
+  };
+  const auto attention = [&](Tensors &to, const std::string &p) {
+    add(to, p + "norm.weight", {hidden});
+    module(to, p + "mixer.q_proj", {queries, hidden});
+    module(to, p + "mixer.k_proj", {kv, hidden});
+    module(to, p + "mixer.v_proj", {kv, hidden});
+    module(to, p + "mixer.o_proj", {hidden, queries});
+  };
+  const auto moe = [&](Tensors &to, const std::string &p) {
+    add(to, p + "norm.weight", {hidden});
+    add(to, p + "mixer.gate.weight", {experts, hidden});
+    add(to, p + "mixer.gate.e_score_correction_bias", {experts}, "F32");
+    module(to, p + "mixer.switch_mlp.fc1", {experts, width, hidden});
+    module(to, p + "mixer.switch_mlp.fc2", {experts, hidden, width});
+    module(to, p + "mixer.shared_experts.up_proj", {shared, hidden});
+    module(to, p + "mixer.shared_experts.down_proj", {hidden, shared});
+  };
+  const ops::Mamba2Shape mamba = layout.mamba2Shape();
+  module(trunk, "backbone.embeddings", {layout.vocabularySize, hidden});
+  add(trunk, "backbone.layers.0.norm.weight", {hidden});
+  module(trunk, "backbone.layers.0.mixer.in_proj", {mamba.packedWidth(), hidden});
+  add(trunk, "backbone.layers.0.mixer.conv1d.weight", {mamba.convolutionDimension(), 4, 1});
+  add(trunk, "backbone.layers.0.mixer.conv1d.bias", {mamba.convolutionDimension()});
+  for (const char *name : {"A_log", "dt_bias", "D"})
+    add(trunk, std::string("backbone.layers.0.mixer.") + name, {mamba.heads});
+  add(trunk, "backbone.layers.0.mixer.norm.weight", {mamba.innerSize()});
+  module(trunk, "backbone.layers.0.mixer.out_proj", {hidden, mamba.innerSize()});
+  moe(trunk, "backbone.layers.1.");
+  attention(trunk, "backbone.layers.2.");
+  add(trunk, "backbone.norm_f.weight", {hidden});
+  module(trunk, "lm_head", {layout.vocabularySize, hidden});
+
+  attention(head, "mtp.layers.0.");
+  module(head, "mtp.layers.0.eh_proj", {hidden, 2 * hidden});
+  add(head, "mtp.layers.0.enorm.weight", {hidden});
+  add(head, "mtp.layers.0.hnorm.weight", {hidden});
+  moe(head, "mtp.layers.1.");
+  add(head, "mtp.layers.1.final_layernorm.weight", {hidden});
+  // The tensors of NVIDIA-Nemotron-3.5-Lightning-30B-A3B-oQ4-mtp's head.
+  require(head.size() == 34, "the fake MTP head is not the released one's tensors");
+
+  const test::TemporaryDirectory directory("splash-mtp-head");
+  const auto write = [&](const Tensors &mtp) {
+    Tensors tensors = trunk;
+    tensors.insert(tensors.end(), mtp.begin(), mtp.end());
+    test::writeSyntheticHeader(directory.path() / "target" / "model.safetensors", tensors);
+  };
+  const auto images = [&](const model::NemotronHLayout &of) {
+    const model::SafetensorsTargetPlan plan = model::safetensorsTargetPlan(of);
+    const model::SafetensorsCheckpoint checkpoint(directory.path() / "target", model::SourceContents::Headers);
+    const size_t count = plan.images(checkpoint, {}).images.size();
+    require(count == plan.layerImages + 2, "a Nemotron-H plan's images are not its layers', head's and embedding's");
+    return count;
+  };
+  const model::ModelDescriptor plain = model::makeModelDescriptor(
+      "nemotron", layout, {}, ops::visionLayout(layout.visionTower, layout.hiddenSize),
+      model::TargetSource::Safetensors, model::VisionSource::None);
+  const auto attached = [&](uint32_t depth) { return model::withMtpHead(plain, directory.path(), depth); };
+
+  write(head);
+  const model::ModelDescriptor drafting = attached(model::kDefaultMtpDepth);
+  const auto &target = std::get<model::NemotronHLayout>(drafting.target);
+  require(drafting.valid() && target.mtpDepth == 2, "a checkpoint's MTP head was not attached");
+  // 1024 K/V rows of two heads' 128 keys and values and 16 hidden rows, bf16.
+  require(drafting.stateLayout.target.auxiliaryBytes == 1024 * 512 * 2 + 16 * hidden * 2 &&
+              plain.stateLayout.target.auxiliaryBytes == 0,
+          "an MTP head's state is not its ring's and hidden rows'");
+  require(images(target) == images(layout) + model::kNemotronMtpBlocks, "an MTP head did not plan as two images");
+  const auto same = [&](const model::ModelDescriptor &descriptor) {
+    return descriptor.target == plain.target && descriptor.stateLayout == plain.stateLayout;
+  };
+  require(same(attached(0)), "--mtp-depth 0 attached a head");
+  rejects([&] { static_cast<void>(attached(model::kMaximumMtpDepth + 1)); }, "drafts at most 15 tokens",
+          "a chain past a verify block was accepted");
+
+  // Every tensor missing, then of another shape, names its module.
+  for (size_t at = 0; at < head.size(); ++at) {
+    const std::string &name = head[at].name;
+    const std::string moduleName = name.substr(0, name.rfind('.'));
+    Tensors missing = head;
+    missing.erase(missing.begin() + static_cast<std::ptrdiff_t>(at));
+    write(missing);
+    rejects([&] { static_cast<void>(images(target)); }, moduleName, "an MTP head without " + name + " was accepted");
+    Tensors reshaped = head;
+    reshaped[at].shape.front() += 64;
+    write(reshaped);
+    rejects([&] { static_cast<void>(images(target)); }, moduleName,
+            "an MTP head with " + name + " of another shape was accepted");
+  }
+  for (const char *unknown : {"mtp.layers.0.mixer.q_norm.weight", "mtp.layers.2.norm.weight", "mtp.embed.weight"}) {
+    Tensors more = head;
+    add(more, unknown, {hidden});
+    write(more);
+    rejects([&] { static_cast<void>(images(target)); }, unknown, std::string("an unknown MTP tensor was accepted: ") + unknown);
+    require(images(layout) == 5, "a target that loads no MTP head read its tensors");
+  }
+  write({});
+  require(same(attached(model::kDefaultMtpDepth)), "a checkpoint without mtp.* tensors changed with the MTP head's option");
+}
+
 int main(int argc, char **argv) {
   try {
     if (argc != 2) throw std::invalid_argument("usage: model-configuration FIXTURES");
@@ -1970,9 +2102,10 @@ int main(int argc, char **argv) {
     testNextLayerMix(argv[1]);
     testLoopAdapter(argv[1]);
     testDraftHeads(argv[1]);
+    testMtpHead();
     std::cout << "model configuration: every family, LoRA adapters, sources, one rule per value, quantization, vision, "
                  "pruned experts, the installer's check, YaRN, Flint, Inkling-2-Mini, the next layer's mix, loop "
-                 "adapters, draft heads PASS\n";
+                 "adapters, draft heads, Nemotron-H's MTP head PASS\n";
   } catch (const std::exception &error) {
     std::cerr << error.what() << '\n';
     return 1;

@@ -12,6 +12,42 @@ namespace {
 
 constexpr uint64_t floatBytes(uint64_t count) noexcept { return count * kFloat32Bytes; }
 
+NemotronHMoeWeights readMoe(WeightFile &file, const NemotronHLayout &layout, const BlockTargetFormat &format,
+                            const MoeExperts &experts, uint32_t moeBlock) {
+  NemotronHMoeWeights moe;
+  moe.routed = readMoeBlock(file, layout, experts, moeBlock);
+  moe.sharedUp = format.projection(file, layout.intermediateSize, layout.hiddenSize, "shared-up");
+  moe.sharedDown = format.projection(file, layout.hiddenSize, layout.intermediateSize, "shared-down");
+  return moe;
+}
+
+// The MTP head's two images (nemotron::mtpSections), after the layers'; its
+// MoE block is block `moeBlock`, after theirs.
+NemotronHMtpWeights readMtpHead(TargetImages &loader, const NemotronHLayout &layout, const BlockTargetFormat &format,
+                                const MoeExperts &experts, uint32_t moeBlock, std::vector<WeightFileRecord> &files) {
+  const uint32_t hidden = layout.hiddenSize;
+  NemotronHMtpWeights head;
+  {
+    WeightFile file = loader.layer(layout.layers);
+    head.attentionNorm = format.norm(file, hidden, "mtp-attention-norm");
+    head.query = format.projection(file, layout.attentionWidth, hidden, "mtp-attn-q");
+    head.keyValue = format.fused(file, layout.mtpKvWidth(), hidden, {"mtp-attn-k", "mtp-attn-v"});
+    head.output = format.projection(file, hidden, layout.attentionWidth, "mtp-attn-output");
+    head.fusion = format.projection(file, hidden, 2 * hidden, "mtp-fusion");
+    head.embeddingNorm = format.norm(file, hidden, "mtp-embedding-norm");
+    head.hiddenNorm = format.norm(file, hidden, "mtp-hidden-norm");
+    file.finish();
+    files.push_back(file.record());
+  }
+  WeightFile file = loader.layer(layout.layers + 1);
+  head.moeNorm = format.norm(file, hidden, "mtp-moe-norm");
+  head.moe = readMoe(file, layout, format, experts, moeBlock);
+  head.finalNorm = format.norm(file, hidden, "mtp-final-norm");
+  file.finish();
+  files.push_back(file.record());
+  return head;
+}
+
 NemotronHLayerWeights readLayer(WeightFile &file, const NemotronHLayout &layout, const BlockTargetFormat &format,
                                 const MoeExperts &experts, uint32_t index, uint32_t &moeBlock) {
   const uint32_t hidden = layout.hiddenSize;
@@ -33,14 +69,9 @@ NemotronHLayerWeights readLayer(WeightFile &file, const NemotronHLayout &layout,
     layer.mixer = std::move(m);
     break;
   }
-  case NemotronHLayerKind::Moe: {
-    NemotronHMoeWeights moe;
-    moe.routed = readMoeBlock(file, layout, experts, moeBlock++);
-    moe.sharedUp = format.projection(file, layout.intermediateSize, hidden, "shared-up");
-    moe.sharedDown = format.projection(file, hidden, layout.intermediateSize, "shared-down");
-    layer.mixer = std::move(moe);
+  case NemotronHLayerKind::Moe:
+    layer.mixer = readMoe(file, layout, format, experts, moeBlock++);
     break;
-  }
   case NemotronHLayerKind::Attention: {
     QwenAttentionWeights attn;
     attn.inputProjection = format.fused(file, layout.packedFullWidth, hidden, {"attn-q", "attn-k", "attn-v"});
@@ -70,7 +101,8 @@ void requireNemotronHLayout(const NemotronHLayout &layout) {
           layout.attentionWidth + 2 * layout.attentionKvHeads * layout.attentionHeadDimension ||
       layout.attentionGate || layout.attentionSinks || layout.rotaryPairs != 0 ||
       layout.ffnKind != QwenFfnKind::SparseMoe || !layout.moeBlockShape().valid() ||
-      !layout.expertUngatedRelu2 || !layout.intermediateSize || layout.intermediateSize % 64 != 0)
+      !layout.expertUngatedRelu2 || !layout.intermediateSize || layout.intermediateSize % 64 != 0 ||
+      layout.mtpDepth > kMaximumMtpDepth)
     throw WeightStoreError("Nemotron-H layout is inconsistent");
 }
 
@@ -91,6 +123,7 @@ NemotronHWeights loadNemotronHWeights(metal::MetalBackend &backend, NemotronHLay
     file.finish();
     result.files.push_back(file.record());
   }
+  if (layout.mtpDepth) result.mtp = readMtpHead(loader, layout, format, experts, moeBlock, result.files);
   {
     WeightFile file = loader.head();
     result.finalNorm = format.norm(file, layout.hiddenSize, "final-norm");

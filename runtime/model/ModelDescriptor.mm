@@ -1587,6 +1587,18 @@ ModelDescriptor withLoopAdapter(ModelDescriptor model, const std::filesystem::pa
   }
 }
 
+ModelDescriptor withMtpHead(ModelDescriptor model, const std::filesystem::path &root, uint32_t depth) {
+  auto *target = std::get_if<NemotronHLayout>(&model.target);
+  if (!depth || !target || model.targetSource != TargetSource::Safetensors ||
+      !holdsMtpHead(SafetensorsCheckpoint(root / "target", SourceContents::Headers)))
+    return model;
+  if (depth > kMaximumMtpDepth)
+    throw std::invalid_argument("an MTP head drafts at most " + std::to_string(kMaximumMtpDepth) + " tokens a chain");
+  target->mtpDepth = depth;
+  model.stateLayout.target = target->gdnStateLayout();
+  return model;
+}
+
 std::vector<FamilyFacts> familyFacts() {
   std::vector<FamilyFacts> facts;
   forEachFamily([&](const auto &layout) {
@@ -1598,6 +1610,7 @@ std::vector<FamilyFacts> familyFacts() {
                      .denseFfn = layout.ffnKind == QwenFfnKind::Dense,
                      .contextTokens = layout.nativeContextTokens,
                      .maximumContextTokens = layout.maximumContextTokens(),
+                     .mtpDrafter = layout.targetDrafter,
                      .activations = layout.activations == ops::Int8Activations::On ? "auto" : "bf16",
                      .kvFormats = layout.kvFormats});
   });
@@ -1772,7 +1785,7 @@ std::string_view inspectSourceConfiguration(std::string_view targetFormat, std::
     NSDictionary *target = readObject(config, "upstream model config");
     NSDictionary *checkpoint = draft ? readObject(*draft, "draft config") : nil;
     // Unnamed: the record names an installation, which this precedes.
-    const ModelDescriptor descriptor = describeSourceModel({}, targetFormat, visionFormat, target, checkpoint);
+    ModelDescriptor descriptor = describeSourceModel({}, targetFormat, visionFormat, target, checkpoint);
     if (descriptor.targetSource == TargetSource::Gguf) {
       if (!targetHeaders) throw std::invalid_argument("a GGUF target is checked with its headers");
       const OpenGguf headers(findTargetGgufs(*targetHeaders), SourceContents::Headers);
@@ -1791,6 +1804,9 @@ std::string_view inspectSourceConfiguration(std::string_view targetFormat, std::
       // type or shape the images do not read.
       try {
         const SafetensorsCheckpoint checkpoint(*targetHeaders, SourceContents::Headers, &descriptor.oqh);
+        // With the MTP head a start loads by default (withMtpHead).
+        if (auto *nemotron = std::get_if<NemotronHLayout>(&descriptor.target); nemotron && holdsMtpHead(checkpoint))
+          nemotron->mtpDepth = kDefaultMtpDepth;
         const gguf::WeightModes modes = std::visit(
             [&](const auto &layout) {
               return weightModes(safetensorsTargetPlan(layout, descriptor.integerSchemes), checkpoint);

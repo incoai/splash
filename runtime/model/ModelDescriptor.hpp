@@ -161,6 +161,13 @@ inspectModelRoot(const std::filesystem::path &root);
 // too. std::invalid_argument for a target other than a Qwen4 one, or a
 // manifest whose loop or steps Splash does not run.
 [[nodiscard]] ModelDescriptor withLoopAdapter(ModelDescriptor model, const std::filesystem::path &adapter);
+// `model`, installed in `root`, with its target's own MTP head drafting
+// chains of `depth` tokens, at most kMaximumMtpDepth: the head's images and
+// its state in every lane's and cached state's cell. As it is at depth 0, for
+// a family without one (FamilyFacts::mtpDrafter), and where the target's
+// checkpoint holds none (holdsMtpHead, read of its headers); a head it holds
+// in part is refused as its images are planned.
+[[nodiscard]] ModelDescriptor withMtpHead(ModelDescriptor model, const std::filesystem::path &root, uint32_t depth);
 
 // What a family's layout gives the options a start takes, which the
 // installer reports to the app (the engine's families command): whether its
@@ -179,6 +186,8 @@ struct FamilyFacts final {
   bool denseFfn = false;
   uint32_t contextTokens = 0;
   uint32_t maximumContextTokens = 0;
+  // Whether its checkpoints may hold an MTP head that drafts (withMtpHead).
+  bool mtpDrafter = false;
   // Its default --activations (QwenTargetDimensions::activations), as the option spells it.
   std::string_view activations = "auto";
   // The --kv-format values it takes (QwenTargetDimensions::kvFormats).

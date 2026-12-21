@@ -13,7 +13,10 @@
 //  - 6 NoPE attention ('*') layers (indices 5, 12, 19, 26, 33, 42): 32 query
 //    heads, 2 KV heads, head_dim 128, no RoPE, no Q/K norm, no output gate,
 //    no sinks.
-//  - Draftless serving (no DFlash2 draft model).
+//  - Draftless serving (no DFlash2 draft model). A checkpoint may hold an MTP
+//    head (mtp.layers.0, an attention block fusing a token's embedding with
+//    the hidden row before it, and mtp.layers.1, a MoE block), whose chains
+//    the target's steps verify (NemotronHLayout::mtpDepth).
 //
 // Architecture conventions informed by incoai/splash#771 (@ansoncat).
 
@@ -34,6 +37,7 @@
 namespace splash::model {
 
 struct GgufTargetPlan;
+class SafetensorsCheckpoint;
 struct SafetensorsTargetPlan;
 struct SparseRowStoreOptions;
 
@@ -51,7 +55,24 @@ inline constexpr uint64_t nemotronPatternMask(std::string_view pattern, char sym
   return mask;
 }
 
-inline constexpr uint64_t kNemotronCascade3AttentionMask = nemotronPatternMask(kNemotronCascade3Pattern, '*');
+// The MTP head's blocks, images after the layers', and its state beside a
+// lane's Mamba-2 state (GdnStateLayout::auxiliaryBytes): a ring of the K/V
+// rows of its latest positions, position t in row t % kNemotronMtpRing, then
+// one of the target's final-normed hidden rows, position t in row
+// t % kNemotronMtpHidden. A verify writes the rows of every row it laid, whose
+// positions past those its lane retained the lane's next step writes again:
+// its attention leaves out the kNemotronMtpHidden oldest rows, which such rows
+// may have overwritten, so that a state needs no trim.
+inline constexpr uint32_t kNemotronMtpBlocks = 2;
+inline constexpr uint32_t kNemotronMtpRing = 1024;
+inline constexpr uint32_t kNemotronMtpHidden = ExecutionLimits::targetVerifyRows;
+// The tokens an MTP head's chain drafts by default (the best depth measured of
+// Nemotron 3.5 Lightning's head in oMLX, +22% decode), and the most a verify
+// block's rows past its anchor take.
+inline constexpr uint32_t kDefaultMtpDepth = 2;
+inline constexpr uint32_t kMaximumMtpDepth = kNemotronMtpHidden - 1;
+
+inline constexpr uint64_t kNemotronCascade3AttentionMask =nemotronPatternMask(kNemotronCascade3Pattern, '*');
 inline constexpr uint64_t kNemotronCascade3MambaMask = nemotronPatternMask(kNemotronCascade3Pattern, 'M');
 
 struct NemotronHLayout final : QwenHybridLayout {
@@ -60,7 +81,13 @@ struct NemotronHLayout final : QwenHybridLayout {
   static constexpr std::string_view ggufArchitecture = "nemotron_h_moe";
   static constexpr bool hasDraft = false;
 
+  // Its checkpoints may hold an MTP head, which a start loads with the target.
+  static constexpr bool targetDrafter = true;
+
   std::string_view layerPattern = kNemotronCascade3Pattern;
+  // The tokens a chain of the checkpoint's MTP head drafts, 0 for a target
+  // that loads none (withMtpHead).
+  uint32_t mtpDepth = 0;
 
   // Measured mean of backbone.layers.{5,12,19,26,33,42}.norm.weight across
   // nvidia/Nemotron-Labs-Cascade-3-30B-A3B BF16 safetensors: 0.7734.
@@ -122,6 +149,21 @@ struct NemotronHLayout final : QwenHybridLayout {
   [[nodiscard]] constexpr ops::Mamba2Shape mamba2Shape() const noexcept {
     return {gdnKeyHeads, gdnValueHeads, gdnHeadDimension, mamba2StateDimension};
   }
+  // The values of a K/V row of the MTP head: its heads' keys, then values.
+  [[nodiscard]] constexpr uint32_t mtpKvWidth() const noexcept {
+    return 2 * attentionKvHeads * attentionHeadDimension;
+  }
+  [[nodiscard]] constexpr uint64_t mtpRingBytes() const noexcept {
+    return uint64_t{kNemotronMtpRing} * mtpKvWidth() * GdnStateLayout::bfloat16Bytes;
+  }
+  // The Mamba-2 layers' state and, with an MTP head, the head's.
+  [[nodiscard]] constexpr GdnStateLayout gdnStateLayout() const noexcept {
+    GdnStateLayout state = QwenHybridLayout::gdnStateLayout();
+    if (mtpDepth)
+      state.auxiliaryBytes =
+          mtpRingBytes() + uint64_t{kNemotronMtpHidden} * hiddenSize * GdnStateLayout::bfloat16Bytes;
+    return state;
+  }
 
   bool operator==(const NemotronHLayout &) const = default;
 };
@@ -156,7 +198,32 @@ struct NemotronHLayerWeights final {
   NemotronHLayerMixer mixer;
 };
 
-using NemotronHWeights = QwenTargetWeights<NemotronHLayout, NemotronHLayerWeights>;
+// The checkpoint's MTP head: h = fusion(embeddingNorm(token's embedding) |
+// hiddenNorm(hidden row that selected the token)), h += attention over its own
+// K/V, h += its MoE block, and finalNorm(h), which the target's vocabulary
+// head reads and the chain's next step takes as its hidden row.
+struct NemotronHMtpWeights final {
+  ops::Projection fusion; // [2688, 2 * 2688]
+  ops::NormWeights embeddingNorm, hiddenNorm;
+  ops::NormWeights attentionNorm;
+  ops::Projection query;    // [4096, 2688]
+  ops::Projection keyValue; // [512, 2688]: k | v
+  ops::Projection output;   // [2688, 4096]
+  ops::NormWeights moeNorm;
+  NemotronHMoeWeights moe;
+  ops::NormWeights finalNorm;
+};
+
+struct NemotronHWeights final : QwenTargetWeightsBase {
+  NemotronHLayout layout;
+  std::vector<NemotronHLayerWeights> layers;
+  ops::NormWeights finalNorm;
+  std::optional<NemotronHMtpWeights> mtp;
+};
+
+// Whether a safetensors checkpoint holds an MTP head: any tensor under mtp.,
+// which must then be a whole head (safetensorsTargetPlan).
+[[nodiscard]] bool holdsMtpHead(const SafetensorsCheckpoint &checkpoint);
 
 void requireNemotronHLayout(const NemotronHLayout &layout);
 
@@ -186,6 +253,15 @@ inline void includeMixer(QwenTargetGeometry &geometry, const NemotronHLayerMixer
         }
       },
       mixer);
+}
+
+// The MTP head's projections, whose plans the arenas' linear scratch holds.
+inline void includeFamilyProjections(QwenTargetGeometry &geometry, const NemotronHWeights &weights) {
+  if (!weights.mtp) return;
+  const NemotronHMtpWeights &head = *weights.mtp;
+  for (const ops::Projection *projection :
+       {&head.fusion, &head.query, &head.keyValue, &head.output, &head.moe.sharedUp, &head.moe.sharedDown})
+    geometry.include(*projection);
 }
 
 [[nodiscard]] inline const ops::BlockMoeWeights *qwenMoeBlock(const NemotronHLayerWeights &layer) noexcept {
