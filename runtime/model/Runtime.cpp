@@ -316,6 +316,7 @@ QwenTargetPrefillBuffers prefillBuffers(const PrefillArena &arena, uint32_t chun
   buffers.denseGateScratch = arena.get(PrefillTensor::GateIntermediate);
   buffers.ropeInverseFrequencies = arena.get(PrefillTensor::TargetInverseFrequencies);
   buffers.laneRows = arena.get(PrefillTensor::LaneLayout, chunk);
+  buffers.inputTokens = arena.get(PrefillTensor::InputTokens, chunk);
   return buffers;
 }
 
@@ -457,6 +458,14 @@ struct Runtime::Impl {
     // the match's length and the chain's tokens, none without.
     uint32_t lookupLength = 0;
     std::vector<uint32_t> lookupChain;
+    // The tokens its target's own head drafts in its current cycle
+    // (encodeHeadChains), 0 for none, and what it drafted so far.
+    uint32_t headSteps = 0;
+    HeadDraftCounts headCounts;
+    // A start's warmup request (Runtime::prepareWarmupDecode): its cycles
+    // take no head chain, so that the step costs they measure are the
+    // verify's, and its end reports none.
+    bool warmup = false;
     // The estimates of the rows draft steps made or joined past its anchor
     // of its latest tree in which the draft made a child of the anchor, best
     // first (keepChances), for the choice of a cycle's rows (laneCurve):
@@ -473,11 +482,15 @@ struct Runtime::Impl {
   // A lane's proposals of a cycle beside its draft's (proposeChain): its
   // host chain's tokens, whether they are forced, tokens the target selects
   // whatever its logits, which grows no tree of its draft's beside them, and
-  // their chances (VerifyBudget::laneChances).
+  // their chances (VerifyBudget::laneChances). A chain of the target's own
+  // head (`head`) has its tokens drafted on the GPU, in the cycle's draft
+  // part, into the rows it takes (encodeHeadChains): the host knows its
+  // length alone.
   struct LaneProposals final {
     uint32_t chain = 0;
     bool forced = false;
     std::vector<float> chances;
+    bool head = false;
   };
 
   // Two disjoint views in idle prefill workspace alternate: a rejected
@@ -643,6 +656,10 @@ struct Runtime::Impl {
   // The lookup chains' acceptance, which every unconstrained request's
   // cycles teach under --verify-rows auto, greedy and sampled lanes apart.
   LookupAcceptance lookupAcceptance;
+  // The target's own head's chains' acceptance, which they teach alike, and
+  // what it drafted for the requests that ended.
+  HeadAcceptance headAcceptance;
+  HeadDraftCounts headTotals;
   ops::AneFfn *aneFfn;
   // The readers of spilled K/V, when the target's K/V spills.
   KvBlockCache *blockCache;
@@ -928,6 +945,9 @@ struct Runtime::Impl {
         }
       }
     }
+    if (const uint32_t depth = targetModel->headDraftDepth())
+      logLine("MTP drafter on: chains of up to ", depth, depth == 1 ? " token" : " tokens",
+              stepCosts ? " a cycle" : ", but --verify-rows all verifies none of them");
     rememberStepCosts = std::move(value.rememberStepCosts);
     forgetStepCosts = std::move(value.forgetStepCosts);
     if (states.stagingState().currentBytes)
@@ -2367,6 +2387,7 @@ struct Runtime::Impl {
         backend.preparePipelines(draft.dispatches());
       } else {
         layOutAnchors(entries, 1);
+        prepareHeadChains(entries, items);
       }
       for (uint32_t lane = 0; lane < width; ++lane)
         retained[lane] = std::min({entries[lane]->maxNewTokens - entries[lane]->generatedTokens, step.laneCap,
@@ -2889,6 +2910,53 @@ struct Runtime::Impl {
     return first;
   }
 
+  // A lane's chain of `steps` tokens of its target's own head, from its anchor
+  // in row `row` of the verify's input into the rows after it.
+  void addHeadChain(CommandGraph &graph, const Request &entry, const ModelBatchItem &item, uint32_t row,
+                    uint32_t steps) const {
+    targetModel->addHeadDraft(graph, {.position = item.logicalPosition,
+                                      .auxiliary = states.current(entry.stateLane).auxiliary,
+                                      .tokens = backend.view(decodeArena->all(DecodeTensor::InputTokens),
+                                                             uint64_t{row} * sizeof(uint32_t),
+                                                             (uint64_t{steps} + 1) * sizeof(uint32_t)),
+                                      .steps = steps,
+                                      .linearScratch = decodeArena->linearScratch(),
+                                      .moe = targetBuffers(decodeArena->target(), 0).moe});
+  }
+
+  // The draft part of a cycle whose target drafts with a head of its own:
+  // each head lane's chain (LaneProposals::head), as deep as the rows the step
+  // laid for it (layOutPlainRows), one lane after another. The target's part
+  // follows it on the GPU, as a draft's.
+  void encodeHeadChains(CommandGraph &graph, std::span<Request *const> entries, std::span<const ModelBatchItem> items,
+                        std::span<const LaneProposals> proposals) const {
+    for (uint32_t lane = 0; lane < entries.size(); ++lane) {
+      if (!proposals[lane].head) continue;
+      Request &entry = *entries[lane];
+      // A forced step's rows past its chain hold its anchor.
+      const ops::LaneRows rows = laneRows(lane);
+      entry.headSteps = std::min(rows.rows - 1, proposals[lane].chain);
+      if (!entry.headSteps) {
+        ++entry.headCounts.skipped[HeadDraftCounts::NoRows];
+        continue;
+      }
+      addHeadChain(graph, entry, items[lane], rows.first, entry.headSteps);
+      ++entry.headCounts.chains;
+      for (uint32_t depth = 0; depth < entry.headSteps; ++depth) ++entry.headCounts.drafted[depth];
+    }
+  }
+
+  // Creates the pipelines of the target's own head's chains, without running
+  // them: a chain's steps run the same ones at every depth, but its lanes'
+  // rows of the verify's input.
+  void prepareHeadChains(std::span<Request *const> entries, std::span<const ModelBatchItem> items) const {
+    if (!targetModel->headDraftDepth()) return;
+    CommandGraph graph;
+    graph.prepareAlternates();
+    addHeadChain(graph, *entries.front(), items.front(), 0, 1);
+    backend.preparePipelines(graph.dispatches());
+  }
+
   // The draft step's buffers of `lanes` lanes: the decode arena's batch slices
   // of a draft step of that many (draftStorageLanes), and the lanes' rings.
   DFlashDecodeBuffers draftDecodeBuffers(std::span<Request *const> entries) const {
@@ -3109,13 +3177,41 @@ struct Runtime::Impl {
   // and ChainRates) and its chances (VerifyBudget::laneChances). A thinking
   // end at the lane's first row is its proposals, a chain the verify selects
   // whatever its logits. Its host chain is otherwise the tokens its grammar
-  // forces after its anchor, where it forces any, or its lookup chain.
+  // forces after its anchor, where it forces any, or its lookup chain, or
+  // where none matches, a chain of its target's own head (proposeHead). A
+  // constrained request's cycle verifies a row a lane (chooseStep), so its
+  // head drafts none.
   LaneProposals proposeChain(Request &entry, uint32_t lane, const ops::SamplingPolicy &policy, uint32_t depth) {
     entry.lookupChain.clear();
-    if (const uint32_t forced = policy.thinkingCutoff ? policy.thinkingCutoff->replacedProposals() : 0)
+    entry.headSteps = 0;
+    const bool heads = !draftModel && targetModel->headDraftDepth() && !entry.warmup;
+    const auto skip = [&](HeadDraftCounts::Skip cause) {
+      if (heads) ++entry.headCounts.skipped[cause];
+    };
+    if (const uint32_t forced = policy.thinkingCutoff ? policy.thinkingCutoff->replacedProposals() : 0) {
+      skip(HeadDraftCounts::Forced);
       return proposeForcedChain(lane, policy.thinkingCutoff->end.first(forced), depth);
-    return entry.grammarChain.empty() ? proposeLookup(entry, lane, depth)
-                                      : proposeForcedChain(lane, entry.grammarChain, depth);
+    }
+    if (!entry.grammarChain.empty()) {
+      skip(HeadDraftCounts::Forced);
+      return proposeForcedChain(lane, entry.grammarChain, depth);
+    }
+    LaneProposals lookup = proposeLookup(entry, lane, depth);
+    if (lookup.chain || entry.constraint == ConstraintMode::TokenMask) {
+      skip(lookup.chain ? HeadDraftCounts::Lookup : HeadDraftCounts::Constrained);
+      return lookup;
+    }
+    return heads ? proposeHead(depth, samplingEnabled(entry)) : lookup;
+  }
+
+  // A chain of the target's own head, at most `depth` tokens, each estimated
+  // at the one before it times its depth's rate (HeadAcceptance).
+  LaneProposals proposeHead(uint32_t depth, bool samples) const {
+    LaneProposals proposals{std::min(targetModel->headDraftDepth(), depth), false, {}, true};
+    float chance = 1.0F;
+    for (uint32_t at = 0; at < proposals.chain; ++at)
+      proposals.chances.push_back(chance *= headAcceptance.rate(samples, at));
+    return proposals;
   }
 
   // A host chain whose every token the target selects once the path before
@@ -3440,7 +3536,8 @@ struct Runtime::Impl {
   // The target's commit after acceptance (QwenTarget::addStateCommit): each
   // lane's auxiliary state after its retained rows. The GDN state folds the
   // retained rows into the lane's next step instead.
-  void encodeTargetStateCommit(CommandGraph &graph, std::span<Request *const> lanes, const ops::StepRows &step) {
+  void encodeTargetStateCommit(CommandGraph &graph, std::span<Request *const> lanes,
+                               std::span<const ModelBatchItem> items, const ops::StepRows &step) {
     if (lanes.empty() || lanes.size() > kLaneCount)
       throw std::invalid_argument("invalid target state commit batch");
     const uint32_t width = static_cast<uint32_t>(lanes.size());
@@ -3448,8 +3545,12 @@ struct Runtime::Impl {
     buffers.retainedRows = decodeArena->batchSlice(DecodeTensor::RetainedRows, width);
     buffers.laneRows = decodeArena->batchSlice(DecodeTensor::LaneLayout, width);
     buffers.indexLayerBytes = kvPages.indexLayerBytes();
+    buffers.inputTokens = decodeArena->all(DecodeTensor::InputTokens);
+    buffers.finalHidden = decodeArena->all(DecodeTensor::FinalHidden);
+    buffers.linearScratch = decodeArena->linearScratch();
     for (uint32_t lane = 0; lane < width; ++lane) {
       Request &entry = laneEntry(lanes, lane);
+      buffers.positions[lane] = items[lane].logicalPosition;
       buffers.auxiliaryIn[lane] = states.current(entry.stateLane).auxiliary;
       buffers.auxiliaryOut[lane] = states.next(entry.stateLane).auxiliary;
       buffers.indexTables[lane] = laneTables(entry.stateLane).index;
@@ -3504,6 +3605,7 @@ struct Runtime::Impl {
                                .gdnTape = decodeArena->all(DecodeTensor::GdnTape),
                                .stepSlot = stepSlot,
                                .auxiliaryIn = states.current(stateLane).auxiliary,
+                               .auxiliaryOut = states.next(stateLane).auxiliary,
                                .position = position,
                                .fold = fold.stateBase,
                                .foldAuxiliary = fold.auxiliary},
@@ -3527,7 +3629,7 @@ struct Runtime::Impl {
     encodeTargetVerifyBatchPolicy(graph, entries, step);
     encodeBatchAcceptance(graph, entries, maximumRetained, step);
     encodeKvPathCommit(graph, entries, items, step);
-    encodeTargetStateCommit(graph, entries, step);
+    encodeTargetStateCommit(graph, entries, items, step);
 #ifdef SPLASH_RUNTIME_INSTRUMENTATION
     // A plain step leaves the draft's context and the captures alone.
     if (plainRows)
@@ -3638,7 +3740,22 @@ struct Runtime::Impl {
     for (uint32_t lane = 0; lane < items.size() && commits && verifyBudget && !forcedStep; ++lane) {
       const DecodeLaneResult &laneResult = lanes[lane];
       Request &entry = *laneResult.request;
-      if (entry.lookupChain.empty() || entry.constraint == ConstraintMode::TokenMask)
+      if (entry.constraint == ConstraintMode::TokenMask)
+        continue;
+      // A head chain's rows are its lane's after its anchor, each a label up
+      // to its first rejection, none past the tokens the lane retained.
+      if (entry.headSteps) {
+        const uint32_t *chain = contents<uint32_t>(decodeArena->all(DecodeTensor::InputTokens), "verify input tokens") +
+                                laneResult.rows.first + 1;
+        const uint32_t *retained = retainedTokens(laneResult);
+        const uint32_t labelled = std::min(entry.headSteps, laneResult.retained);
+        uint32_t accepted = 0;
+        while (accepted < labelled && chain[accepted] == retained[accepted])
+          ++accepted;
+        headAcceptance.observe(samplingEnabled(entry), std::min(accepted + 1, labelled), accepted);
+        continue;
+      }
+      if (entry.lookupChain.empty())
         continue;
       const uint32_t size =
           std::min(*contents<uint32_t>(decodeArena->get(lane, DecodeTensor::DraftTreeSizes), "draft tree size"),
@@ -3744,6 +3861,10 @@ struct Runtime::Impl {
       const uint32_t accepted =
           std::min(laneResult.accepted, laneResult.retained - 1);
       const uint32_t verified = std::min(laneResult.rows.rows, laneResult.maximumRetained) - 1;
+      for (uint32_t depth = 0; depth < std::min(entry.headSteps, verified); ++depth) {
+        ++entry.headCounts.verified[depth];
+        entry.headCounts.accepted[depth] += depth < accepted;
+      }
       results.push_back({entry.id,
                          0,
                          std::move(output),
@@ -4037,7 +4158,38 @@ struct Runtime::Impl {
 Runtime::Runtime(RuntimeContext context)
     : impl_(std::make_unique<Impl>(context)) {}
 
-Runtime::~Runtime() = default;
+Runtime::~Runtime() {
+  if (const HeadDraftCounts &totals = impl_->headTotals; totals.requests)
+    logLine("MTP summary · requests ", totals.requests, totals.describe(impl_->targetModel->headDraftDepth()));
+}
+
+void HeadDraftCounts::add(const HeadDraftCounts &other) {
+  const auto sum = [](auto &to, const auto &from) {
+    std::ranges::transform(to, from, to.begin(), std::plus<>());
+  };
+  requests += other.requests;
+  chains += other.chains;
+  sum(drafted, other.drafted);
+  sum(verified, other.verified);
+  sum(accepted, other.accepted);
+  sum(skipped, other.skipped);
+}
+
+bool HeadDraftCounts::any() const noexcept {
+  return chains || std::ranges::any_of(skipped, [](uint64_t count) { return count != 0; });
+}
+
+std::string HeadDraftCounts::describe(uint32_t depth) const {
+  const auto depths = [&](const std::array<uint64_t, kDepths> &counts) {
+    std::string text;
+    for (uint32_t at = 0; at < std::min(depth, kDepths); ++at) text += (at ? "/" : "") + std::to_string(counts[at]);
+    return text;
+  };
+  return " · chains " + std::to_string(chains) + " · by depth: drafted " + depths(drafted) + " · verified " +
+         depths(verified) + " · accepted " + depths(accepted) + " · cycles without a chain: lookup " +
+         std::to_string(skipped[Lookup]) + ", no rows " + std::to_string(skipped[NoRows]) + ", constrained " +
+         std::to_string(skipped[Constrained]) + ", forced " + std::to_string(skipped[Forced]);
+}
 
 void Runtime::checkHealth() { impl_->backend.checkHealth(); }
 
@@ -4648,9 +4800,11 @@ Runtime::decodeAsync(const BatchPlan &plan,
     }
 
     // Its verify path's tokens the CPU knows: its anchor, then its host
-    // chain as far as the step's rows may reach along it.
+    // chain as far as the step's rows may reach along it, but one the target's
+    // own head drafts on the GPU.
     std::array<uint32_t, kDecodeRows> path{*entry.pendingToken};
-    const uint32_t chain = std::min({proposals[lane].chain, depths[lane], step.laneCap - 1});
+    const uint32_t chain =
+        proposals[lane].head ? 0 : std::min({proposals[lane].chain, depths[lane], step.laneCap - 1});
     std::copy_n(contents<uint32_t>(impl_->decodeArena->get(lane, DecodeTensor::ChainTokens), "chain tokens"), chain,
                 path.begin() + 1);
     impl_->prepareDecodeLane(entry, item, lane, std::span(path).first(1 + chain), layers);
@@ -4671,6 +4825,8 @@ Runtime::decodeAsync(const BatchPlan &plan,
       throw std::logic_error("a plain decode step takes no constrained lane");
     if (impl_->draftModel)
       impl_->layOutAnchors(entries, step.laneCap);
+    else
+      impl_->encodeHeadChains(draft, entries, items, std::span(proposals).first(width));
   } else {
     impl_->encodeDraftBatchGraph(draft, entries, {logicalPositions.data(), width}, {depths.data(), width},
                                  std::span(proposals).first(width), step, choice.floor, layers);
@@ -4721,9 +4877,13 @@ Runtime::decodeAsync(const BatchPlan &plan,
                  constrained](CommandTiming timing) mutable {
     return impl->finalizeDecode(lanes, items, timing, *reads, step, planned, constrained);
   };
-  // A plain/draftless step has no draft part: its command is the target's alone.
+  // A plain/draftless step's command is the target's alone, after the chains
+  // its own head drafts, where it drafts any; it has no tail.
   if (runPlain) {
-    CommandTicket command = impl_->backend.submitCommandAsync(targetPart(), std::move(completion));
+    CommandTicket command =
+        draft.dispatches().empty()
+            ? impl_->backend.submitCommandAsync(targetPart(), std::move(completion))
+            : impl_->backend.submitCommandPartsAsync(draft.command(), targetPart, std::move(completion));
     return std::make_unique<DeferredMetalTicket>(std::move(command), std::move(finish), std::move(count));
   }
   // Its tail: the next cycle's draft layers, which the GPU runs while the
@@ -4941,6 +5101,11 @@ void Runtime::end(uint64_t requestId) {
   auto found = impl_->requests.find(requestId);
   if (found == impl_->requests.end())
     return;
+  if (HeadDraftCounts &counts = found->second.headCounts; counts.any() && !found->second.warmup) {
+    counts.requests = 1;
+    impl_->headTotals.add(counts);
+    logLine("MTP · request ", requestId, counts.describe(impl_->targetModel->headDraftDepth()));
+  }
   impl_->releaseImages(found->second);
   if (found->second.resident)
     impl_->releaseLane(found->second);
@@ -5011,6 +5176,7 @@ void Runtime::prepareWarmupDecode(uint64_t requestId, uint32_t anchor) {
   if (anchor >= impl_->geometry.target.vocabularySize)
     throw std::logic_error("decode warmup has no non-terminal input token");
   auto &entry = impl_->request(requestId);
+  entry.warmup = true;
   entry.pendingToken = anchor;
   entry.generatedTokens = 0;
   // In its lookup index too, the forced anchor replaces the one its prompt
