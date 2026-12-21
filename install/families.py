@@ -219,6 +219,16 @@ FAMILIES = (
         NEMOTRON_SAMPLING,
         vision=False,
     ),
+    # NVIDIA-Nemotron-3.5-Lightning-30B-A3B: Cascade-3's architecture with a
+    # 262,144-token window, its tokens and tool calls, and the same sampling
+    # recommended (temperature 1.0, top_p 0.95).
+    ModelFamily(
+        "Nemotron-3.5-Lightning-30B-A3B",
+        "",
+        NEMOTRON,
+        NEMOTRON_SAMPLING,
+        vision=False,
+    ),
 )
 
 

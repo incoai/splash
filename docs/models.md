@@ -101,7 +101,8 @@ NoPE attention layers of 32 query and 2 KV heads of 128). Its Mamba-2 state is
 kept in exact FP32 (so `--cached-states` never quantizes its SSM state), it
 serves up to 1,010,000 tokens of its 1,048,576-token window, and it decodes
 draftlessly until a compatible draft is supplied ([Nemotron-Cascade-3
-checkpoints](#nemotron-cascade-3-checkpoints)).
+checkpoints](#nemotron-cascade-3-checkpoints)). NVIDIA-Nemotron-3.5-Lightning-30B-A3B
+is the same architecture with a 262,144-token window, served whole.
 An MLX target must declare `quantization` in `config.json` in formats it loads
 ([MLX targets](#mlx-targets)). Every start checks the configuration again.
 Remote Python code is not loaded.
@@ -482,6 +483,21 @@ Nemotron-Cascade-3-30B-A3B loads from three formats into the same runtime images
   per-layer `attention.head_count_kv` and `feed_forward_length` arrays, and
   `gguf.tokenizer_files` derives its Tekken tokenizer (`gpt2/tekken` and
   `gpt2/pixtral` profiles, `ignore_merges: true`, optional `add_bos_token`).
+
+NVIDIA-Nemotron-3.5-Lightning-30B-A3B is a second family of the architecture
+(`kNemotronLightningLayout`): Cascade-3's sizes, layer schedule, tokens and
+tool calls, with a 262,144-token window. Its configs state the schedule as
+transformers 4.57 writes it, a `layers_block_type` list (`mamba`, `moe`,
+`attention`), which the engine reads as it reads `hybrid_override_pattern`;
+the MTP layers its release describes (`mtp_layers_block_type`) are not part
+of the backbone, and a checkpoint stating `num_nextn_predict_layers` 0 holds
+none. Its MLX mixed-precision conversions, such as oMLX's oQ4 (affine 4 bits
+in groups of 64 with per-module 5-, 6- and 8-bit overrides in its
+`quantization` object), load as any MLX checkpoint does: each module's format
+is read from its tensors, and a fused attention input whose queries and
+keys differ in bits keeps a segment for each. It serves with its own
+`chat_template.jinja`, whose generation prompt opens `<think>` and a line
+break and which renders tool results as user turns.
 
 ## GGUF targets
 
@@ -945,7 +961,7 @@ implement, and Q2_0 keeps a Q2_0 token table the rotation cannot gather.
 ## Drafts
 
 Most families decode with a DFlash2 draft; a family whose `draft_repo` is empty
-(`Nemotron-Cascade-3-30B-A3B`) decodes directly from the target, one token per
+(`Nemotron-Cascade-3-30B-A3B`, `Nemotron-3.5-Lightning-30B-A3B`) decodes directly from the target, one token per
 step, unless `--draft-model` names a compatible draft. Each drafted family names the repository
 of the DFlash2 checkpoint trained for it (`families.FAMILIES`), which holds
 it as the release publishes it: `config.json` and BF16 `model.safetensors`
@@ -1683,7 +1699,9 @@ format of the family its installation found, which the assembly records:
   `<tool_call>NAME<arg_key>K</arg_key><arg_value>V</arg_value></tool_call>`,
   each tag a token; `<|end_of_text|>`, `<|user|>`, `<|observation|>` and
   `<|developer|>` stop.
-- Nemotron's (`NEMOTRON`, `Nemotron-Cascade-3-30B-A3B`): the generation prompt
+- Nemotron's (`NEMOTRON`, `Nemotron-Cascade-3-30B-A3B` and
+  `Nemotron-3.5-Lightning-30B-A3B`, whose template adds a line break after
+  `<think>` and renders tool results as user turns): the generation prompt
   opens `<think>` when thinking is enabled and closes it (`<think></think>`)
   when disabled; `</think>` (token 13) closes reasoning, calls are Qwen3-Coder's
   XML (`QWEN_XML`, `<tool_call>` token 14, which also closes reasoning if

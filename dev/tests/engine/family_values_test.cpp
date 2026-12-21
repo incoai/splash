@@ -48,7 +48,7 @@ model::DFlashDraftLayout draftOf(std::string_view family) {
     return test::flintDraft();
   if (family == model::Inkling2LoopLayout{}.family)
     return test::inkling2Draft();
-  if (family == model::NemotronHLayout{}.family)
+  if (family == model::NemotronHLayout{}.family || family == model::kNemotronLightningLayout.family)
     return {};
   throw std::logic_error(std::string(family) + " has no draft to take its values with");
 }

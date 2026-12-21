@@ -79,6 +79,16 @@ UNUSABLE = {
         "--max-image-pixels",
         "--loop-adapter",
     },
+    "Nemotron-3.5-Lightning-30B-A3B": {
+        "--language-only",
+        "--ple-memory",
+        "--ple-file-cache",
+        "--sparse-kv-memory",
+        "--disable-ane",
+        "--recalibrate-ane",
+        "--max-image-pixels",
+        "--loop-adapter",
+    },
 }
 # The context each family's models serve: their native window, and the most
 # past it, with YaRN, which stretches only the Qwen families'. Inkling 2's own
@@ -89,6 +99,7 @@ CONTEXT = {
     "Inkling-2-Mini": (1010000, 1010000),
     "Qwen4-35B-A3B": (1048576, 1048576),
     "Nemotron-Cascade-3-30B-A3B": (1048576, 1048576),
+    "Nemotron-3.5-Lightning-30B-A3B": (262144, 262144),
 }
 
 
@@ -153,10 +164,11 @@ class OptionReportTests(unittest.TestCase):
             report["Qwen3.5-122B-A10B"]["sampling"],
             {"temperature": 0.6, "top_p": 0.95, "top_k": 20},
         )
-        self.assertEqual(
-            report["Nemotron-Cascade-3-30B-A3B"]["sampling"],
-            {"temperature": 1.0, "top_p": 0.95, "top_k": 0},
-        )
+        for nemotron in ("Nemotron-Cascade-3-30B-A3B", "Nemotron-3.5-Lightning-30B-A3B"):
+            self.assertEqual(
+                report[nemotron]["sampling"],
+                {"temperature": 1.0, "top_p": 0.95, "top_k": 0},
+            )
         # --max-context takes at most the most context any family serves.
         self.assertEqual(
             serve_options.MAX_CONTEXT_TOKENS,

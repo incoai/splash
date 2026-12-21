@@ -77,7 +77,10 @@ def safetensors_tensors(family):
     (07b5dc6c5460), Qwen4-35B-A3B's mlx-community/Qwen4-35B-A3B-4bit
     (8f55c0174eea), Flint's mlx-community/flint-mixed-3-4bit (b1c305855ae7) and
     Inkling-2-Mini's release, thinkingmachines/Inkling-2-Mini (fcd43a4241eb),
-    whose config.json the family's fixture is."""
+    whose config.json the family's fixture is, and
+    Nemotron-3.5-Lightning-30B-A3B's TensorFold's oQ4 conversion,
+    TensorFold/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-oQ4 (e66379203bff; mixed
+    4/5/6/8-bit affine), whose config.json its fixture is too."""
     tensors = {}
     for name, dtype, shape, *runs in family_config(family, "mlx-tensors.json"):
         layers = [n for run in runs[0] for n in range(*run)] if runs else [None]

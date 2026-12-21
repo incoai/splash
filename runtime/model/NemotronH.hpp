@@ -105,6 +105,8 @@ struct NemotronHLayout final : QwenHybridLayout {
                           .expertUngatedRelu2 = true,
                           .leadingDenseLayers = 0},
                          "Nemotron-Cascade-3-30B-A3B"} {}
+  // A family of the architecture.
+  constexpr explicit NemotronHLayout(const QwenHybridLayout &family) : QwenHybridLayout(family) {}
 
   [[nodiscard]] constexpr NemotronHLayerKind layerKind(uint32_t layer) const noexcept {
     const char c = layer < layerPattern.size() ? layerPattern[layer] : 'M';
@@ -123,6 +125,17 @@ struct NemotronHLayout final : QwenHybridLayout {
 
   bool operator==(const NemotronHLayout &) const = default;
 };
+
+// NVIDIA-Nemotron-3.5-Lightning-30B-A3B: Cascade-3's architecture, sizes and
+// layer schedule, with a 262,144-token window (its max_position_embeddings).
+// Its attention norms' mean is Cascade-3's until one is measured on its own
+// checkpoint: the storage it tells holds within 0.5 of it.
+inline constexpr NemotronHLayout kNemotronLightningLayout = [] {
+  QwenHybridLayout family = NemotronHLayout{};
+  family.nativeContextTokens = 262'144;
+  family.family = "Nemotron-3.5-Lightning-30B-A3B";
+  return NemotronHLayout{family};
+}();
 
 struct NemotronHMamba2Weights final {
   ops::Projection inputProjection;  // [10304, 2688]: z (4096) | xBC (6144) | dt (64)
