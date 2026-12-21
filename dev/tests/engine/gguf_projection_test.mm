@@ -446,7 +446,8 @@ std::vector<Int8Gemm> int8Gemms(const CommandGraph &graph) {
       const auto named = [&](uint32_t format) {
         return d.pipelineName.starts_with("gguf_prefill_int8_" + std::string(kQuantFormats[format].name) + "_");
       };
-      uint32_t format = 0;
+      // Compacted uniform Q4_K (q4ku) is Q4_K's.
+      uint32_t format = d.pipelineName.starts_with("gguf_prefill_int8_q4ku_") ? GGUF_FMT_Q4K : 0;
       while (format < GGUF_FMT_COUNT && !named(format)) ++format;
       if (format == GGUF_FMT_COUNT) fail(d.pipelineName + ": no format of the int8 prefill tile");
       const auto &cols = params->segments.cols;
@@ -2148,6 +2149,46 @@ void prefillInt8(MetalBackend &backend, const Linear &linear) {
       for (uint32_t K : {4096u, 6656u, 19968u}) {
         const Tensor t = tensor(backend, f, 128, K, true);
         chunk(eligible({&t}, t.N), {&t}, LinearEpilogue::None, 65, false, "Glimmer Q4_K");
+      }
+      // The loader's compacted uniform Q4_K (GGUF_FMT_Q4K_UNIFORM): the same tile on its fp32 pairs, the bits of the
+      // 16-byte headers, and never Glimmer's K-quant walk.
+      for (uint32_t K : {1024u, 6656u}) {
+        const Tensor t = tensor(backend, f, 256, K, true);
+        Tensor small = t;
+        small.segment.uniformQ4K = true;
+        const MetalBuffer &headers = t.segment.meta;
+        small.segment.meta = test::sharedBuffer(backend, headers.sizeBytes() / 2);
+        const auto *bytes = static_cast<const uint8_t *>(headers.contents());
+        auto *pairs = static_cast<float *>(small.segment.meta.contents());
+        for (uint64_t i = 0; i < headers.sizeBytes(); i += 16) {
+          uint16_t d[2];
+          std::memcpy(d, bytes + i, sizeof(d));
+          *pairs++ = h2f(d[0]) * (bytes[i + 4] & 63);
+          *pairs++ = -h2f(d[1]) * (bytes[i + 8] & 63);
+        }
+        const Projection full = eligible({&t}, t.N), compact = eligible({&small}, small.N);
+        if (!compact.q4kPrefill() || compact.glimmerKQuant(GGUF_FMT_Q4K_UNIFORM) ||
+            compact.int8Order() != Int8Order::Stock)
+          fail("compacted uniform Q4_K missed the int8 tile");
+        for (const LinearEpilogue e : {LinearEpilogue::None, LinearEpilogue::Residual, LinearEpilogue::UpWithGate})
+          for (const uint32_t rows : {65u, 224u}) {
+            const LinearPlan plan = Linear::plan({{t.N, K}, rows, e}, kInt8, FloatOutput::BFloat16);
+            const uint32_t storage = plan.storageRows();
+            const auto x = storageRows(activations(Inputs::Dense, storage, K), K, rows, storage);
+            const auto aux = storageRows(e == LinearEpilogue::Residual ? residuals(storage, t.N)
+                                                                       : activations(Inputs::Dense, storage, t.N),
+                                         t.N, storage, storage);
+            const std::string label = std::string("compacted uniform Q4_K ") + epilogueName(e) + " " +
+                                      std::to_string(rows) + " rows K " + std::to_string(K);
+            const Outcome a = run(backend, linear, plan, full, nullptr, x, aux, kPoisonNaN, t.N, label);
+            const Outcome b = run(backend, linear, plan, compact, nullptr, x, aux, kPoisonNaN, t.N, label);
+            if (b.int8Gemms.empty() || !std::ranges::all_of(b.int8Gemms, [](const Int8Gemm &g) {
+                  return g.pipeline.starts_with("gguf_prefill_int8_q4ku_");
+                }))
+              fail(label + ": did not run the q4ku int8 tile");
+            if (a.output != b.output) fail(label + ": differs from the 16-byte headers' bits");
+          }
+        chunk(compact, {&t}, LinearEpilogue::Residual, 136, true, "compacted Glimmer Q4_K");
       }
     }
     if (glimmerWalks && (f == Q80 || f == GGUF_FMT_AF4G64)) {

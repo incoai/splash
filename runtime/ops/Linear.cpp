@@ -100,8 +100,8 @@ Int8Order Projection::int8Order() const noexcept {
   uint32_t last = 0;
   for (size_t i = 0; i < weights_.segments.size(); ++i)
     if (std::none_of(weights_.segments.begin(), weights_.segments.begin() + i,
-                     [&](const QuantizedSegment &s) { return s.formatId == weights_.segments[i].formatId; }))
-      last = weights_.segments[i].formatId;
+                     [&](const QuantizedSegment &s) { return s.kernelFormat() == weights_.segments[i].kernelFormat(); }))
+      last = weights_.segments[i].kernelFormat();
   return int8Order(last);
 }
 
@@ -111,9 +111,13 @@ void Projection::enableQ4KPrefill() noexcept {
                     return s.layout == QuantizedSegment::Layout::Planes && s.formatId == GGUF_FMT_Q4K &&
                            s.inputSize == inputSize;
                   });
-  // Reserved images have no contents. Their shape still sizes the same arena
-  // as the live image, even when the latter falls back to bf16.
+  // The loader compacts an image whose Q4_K repeats one pair in every block
+  // (QuantizedSegment::uniformQ4K), verified there. An image it left whole
+  // (another tensor of it not uniform) is verified here. Reserved images
+  // have no contents. Their shape still sizes the same arena as the live
+  // image, even when the latter falls back to bf16.
   uniformQ4K_ = q4kCandidate_ && std::ranges::all_of(weights_.segments, [](const QuantizedSegment &s) {
+    if (s.uniformQ4K) return true;
     const auto *bytes = static_cast<const uint8_t *>(s.meta.contents());
     return bytes && s.meta.sizeBytes() == uint64_t{s.outputSize} * (s.inputSize / 256) * 16 &&
            uniformQ4KHeaders({bytes, s.meta.sizeBytes()});

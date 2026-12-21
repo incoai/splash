@@ -173,6 +173,7 @@ struct PrefillSegments {
   GgufPrefillSegmentsParams params;
   metal::InlineVector<metal::MetalBuffer, 3 * kFusedSegments> planes;
   uint32_t columns;
+  uint32_t kernelFormat = 0; // QuantizedSegment::kernelFormat: GGUF_FMT_Q4K_UNIFORM for compacted Q4_K
 };
 metal::InlineVector<PrefillSegments, kFusedSegments> prefillSegments(const Projection &p, const LinearWorkload &w) {
   const std::vector<QuantizedSegment> &segments = p.blocks().segments;
@@ -188,6 +189,7 @@ metal::InlineVector<PrefillSegments, kFusedSegments> prefillSegments(const Proje
     dispatches.push_back({group.front()->formatId, group.front()->name(),
                           {w.matrix.inputSize, w.rows, w.matrix.outputSize, {0, 0, 0}, {0, 0, 0}}, {}, 0});
     PrefillSegments &d = dispatches.back();
+    d.kernelFormat = format;
     for (size_t i = 0; i < kFusedSegments; ++i) {
       // Slots past the group's last segment bind its planes, which no tile reads.
       const QuantizedSegment &s = *group[std::min(i, group.size() - 1)];
@@ -488,7 +490,7 @@ void Linear::addGguf(metal::CommandGraph &graph, const LinearBuffers &b,
   // A mixed four-part Glimmer QKV (affine: Projection::enableGlimmerFormats) fits in one pass over prefillSegments:
   // each distinct format binds at most three segments.
   if (segments.size() == 4 && p.glimmerFormats() && plan.configuration().tile == LinearTile::GgufPrefillInt8 &&
-      std::ranges::any_of(segments, [&](const auto &s) { return s.formatId != segments.front().formatId; })) {
+      std::ranges::any_of(segments, [&](const auto &s) { return s.kernelFormat() != segments.front().kernelFormat(); })) {
     addGgufPrefillInt8(graph, b, p, plan);
     return;
   }
@@ -709,7 +711,7 @@ void Linear::addGgufPrefillInt8(metal::CommandGraph &graph, const LinearBuffers 
   const uint32_t k = w.matrix.inputSize, storage = plan.storageRows(),
                  rowTiles = (w.rows + GGUF_PREFILL_INT8_ROWS - 1) / GGUF_PREFILL_INT8_ROWS;
   for (const QuantizedSegment &s : p.blocks().segments)
-    if (!quant_prefill_int8_format(s.formatId) && !p.q4kPrefill() && !p.glimmerKQuant(s.formatId))
+    if (!quant_prefill_int8_format(s.formatId) && !p.q4kPrefill() && !p.glimmerKQuant(s.kernelFormat()))
       throw std::invalid_argument(std::string("the int8 prefill tile does not take ") + s.name() + " weights");
   // The codes in the scratch: the plan's before over the same rows (b.prepared), else none. A dispatch whose walk
   // reads them in another order quantizes the rows again (a mixed Glimmer QKV of Q4_K and IQ3_XXS).
@@ -717,7 +719,7 @@ void Linear::addGgufPrefillInt8(metal::CommandGraph &graph, const LinearBuffers 
   if (b.prepared.layout == LinearInput::Int8 && b.prepared.source.sameView(b.input)) held = b.prepared.int8;
   const std::string epilogue(1, epilogueSuffix(w.epilogue));
   for (const PrefillSegments &d : prefillSegments(p, w)) {
-    const Int8Order order = p.int8Order(d.formatId);
+    const Int8Order order = p.int8Order(d.kernelFormat);
     if (order == Int8Order::Sixteens && !plan.configuration().int8Sixteens)
       throw std::invalid_argument("Glimmer's Q2_K takes a plan with 16-input code sums (LinearConfig::int8Sixteens)");
     if (held != order)
@@ -727,7 +729,7 @@ void Linear::addGgufPrefillInt8(metal::CommandGraph &graph, const LinearBuffers 
     bindings.insert(bindings.end(), d.planes.begin(), d.planes.end());
     bindings.insert(bindings.end(), {b.output, epilogueInput(b, w.epilogue), b.scratch.sums});
     // Glimmer's K-quant walk runs one row tile a threadgroup, its stage sized for that alone.
-    const bool kquant = p.glimmerKQuant(d.formatId);
+    const bool kquant = p.glimmerKQuant(d.kernelFormat);
     // A simdgroup a tile: `stack` row tiles down one column, or one row tile of a column tile's.
     const uint32_t stack = kquant ? 1 : int8PrefillStack(calibration_, w.rows, d.columns, k, d.formatId),
                    simdgroups = stack == 1 ? GGUF_PREFILL_INT8_SIMDGROUPS : stack,

@@ -79,6 +79,10 @@ struct Int8VectorRows {
 // Muse Glimmer 1.5's uniform Q4_K takes a `stage`, GGUF_PREFILL_INT8_STAGE_WORDS of threadgroup memory of the
 // simdgroup's own, for its superblocks' s and m; every other format none (Int8Unstaged).
 struct Int8Unstaged {};
+// Muse Glimmer 1.5's uniform Q4_K, of 16-byte headers or compacted (GGUF_FMT_Q4K_UNIFORM).
+inline constexpr bool prefill_int8_uniform_q4k(uint format) {
+  return format == GGUF_FMT_Q4K || format == GGUF_FMT_Q4K_UNIFORM;
+}
 template <uint F, bool Early, ushort Fragments, class Rows, class Stage = Int8Unstaged>
 __attribute__((always_inline)) inline void int8_group_sums(device const uchar *w0, device const uchar *w1,
                                                            device const uchar *meta, uint plane_input_size,
@@ -90,7 +94,7 @@ __attribute__((always_inline)) inline void int8_group_sums(device const uchar *w
   static_assert(Fragments <= 2, "a fragment's int32 sums are acc0 or acc1");
   // The codes' width; an affine format's group of 64 holds one s and z, Q8_0's 32-groups a d each.
   constexpr bool kAffine = quant_affine_format(F);
-  constexpr int BITS = F == GGUF_FMT_Q4K ? 4 : kAffine ? int(quant_affine_bits(F)) : 8;
+  constexpr int BITS = prefill_int8_uniform_q4k(F) ? 4 : kAffine ? int(quant_affine_bits(F)) : 8;
   constexpr uint T = QUANT_TILE_ROWS;
   const uint plane_groups32 = plane_input_size / 32, plane_units = plane_input_size / GGUF_PREFILL_INT8_GROUP;
   // The lane's place, which its folds read the scales of: taking the destination's from get_multidimensional_index
@@ -174,11 +178,14 @@ __attribute__((always_inline)) inline void int8_group_sums(device const uchar *w
     }
   };
 
-  if constexpr (F == GGUF_FMT_Q4K) {
+  if constexpr (prefill_int8_uniform_q4k(F)) {
     // Dense, unsplit only. The loader verified that every superblock repeats
-    // one pair eight times. Each lane reads one column and shares its exact
-    // fp32 coefficients across the four af4g64 products of the block.
-    device const uint4 *headers = (device const uint4 *)meta +
+    // one pair eight times: its 16-byte headers, or the fp32 pairs it
+    // compacted them to (GGUF_FMT_Q4K_UNIFORM, FmtQ4KUniform), the same
+    // products. Each lane reads one column and shares its exact fp32
+    // coefficients across the four af4g64 products of the block.
+    using Q4K = QuantQ4K<conditional_t<F == GGUF_FMT_Q4K_UNIFORM, float2, uint4>>;
+    device const typename Q4K::Meta *headers = (device const typename Q4K::Meta *)meta +
         ulong(column0 / T) * (plane_input_size / 256) * T + column0 % T + lane;
     // The block's pairs of the simdgroup's 32 columns lie in its stage, s at words 0-31 and m at 32-63, which each fold
     // reads its runs' from, rather than 16 shuffled values held over the block's matmuls: Muse Glimmer 1.5's
@@ -186,7 +193,7 @@ __attribute__((always_inline)) inline void int8_group_sums(device const uchar *w
     // walk that held them gave other fp32 bits, and a row's results must not depend on the device.
     static_assert(!is_same<Stage, Int8Unstaged>::value, "Q4_K's walk stages its coefficients");
     for (uint block = 0; block < g_end / 4; ++block) {
-      const QuantCoef pair = quant_k4_coef(headers[ulong(block) * T], 0);
+      const QuantCoef pair = Q4K::coef(headers[ulong(block) * T], 0);
       float4 s0, s1, z0, z1;
       simdgroup_barrier(mem_flags::mem_threadgroup);
       stage[lane] = as_type<uint>(pair.s.x);

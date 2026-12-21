@@ -381,7 +381,7 @@ UnitFormats unitFormats(std::span<const Projection *const> projections) noexcept
       classes.add(s.formatId);
       unit.lightDecode &= lightDecode(s.formatId);
       decodeInt8 &= static_cast<bool>(p->rotation) && quant_decode_int8_format(s.formatId);
-      prefillInt8 &= quant_prefill_int8_format(s.formatId) || p->q4kPrefill() || p->glimmerKQuant(s.formatId);
+      prefillInt8 &= quant_prefill_int8_format(s.formatId) || p->q4kPrefill() || p->glimmerKQuant(s.kernelFormat());
       ++quantized;
     }
   }

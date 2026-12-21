@@ -322,13 +322,14 @@ public:
   void enableGlimmerFormats() noexcept;
   [[nodiscard]] uint32_t glimmerFormats() const noexcept { return rotation ? 0 : glimmerFormats_; }
   [[nodiscard]] bool packedInt8() const noexcept { return glimmerFormats() & GlimmerQ80; }
-  // Whether the int8 prefill tile runs this projection's `formatId` segments on Glimmer's register-decoding walk:
-  // its Q4_K only where not uniform (q4kPrefill keeps the affine schedule).
-  [[nodiscard]] bool glimmerKQuant(uint32_t formatId) const noexcept {
-    return (glimmerFormats() & GlimmerKQuant) && glimmerKQuantFormat(formatId) &&
-           !(formatId == GGUF_FMT_Q4K && q4kPrefill());
+  // Whether the int8 prefill tile runs this projection's segments of `kernelFormat` (QuantizedSegment::kernelFormat)
+  // on Glimmer's register-decoding walk: its Q4_K only where not uniform (q4kPrefill keeps the affine schedule), and
+  // never compacted Q4_K (GGUF_FMT_Q4K_UNIFORM), whose blocks hold no headers.
+  [[nodiscard]] bool glimmerKQuant(uint32_t kernelFormat) const noexcept {
+    return (glimmerFormats() & GlimmerKQuant) && glimmerKQuantFormat(kernelFormat) &&
+           !(kernelFormat == GGUF_FMT_Q4K && q4kPrefill());
   }
-  // The order of the codes the int8 prefill tile's dispatch of `formatId` segments reads, and that of its last
+  // The order of the codes the int8 prefill tile's dispatch of `kernelFormat` segments reads, and that of its last
   // dispatch, which a next plan over the same rows finds in the scratch.
   [[nodiscard]] Int8Order int8Order(uint32_t formatId) const noexcept {
     if (glimmerKQuant(formatId))
@@ -341,7 +342,7 @@ public:
   // Whether a segment takes Glimmer's Q2_K walk, whose plans take 16-input code sums (LinearConfig::int8Sixteens).
   [[nodiscard]] bool glimmerKQuantSixteens() const noexcept {
     return std::ranges::any_of(weights_.segments, [this](const QuantizedSegment &s) {
-      return int8Order(s.formatId) == Int8Order::Sixteens;
+      return int8Order(s.kernelFormat()) == Int8Order::Sixteens;
     });
   }
   [[nodiscard]] bool q4kPrefill() const noexcept { return uniformQ4K_ && !rotation; }

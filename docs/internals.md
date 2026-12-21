@@ -1908,7 +1908,10 @@ exactly four affine groups of 64 with `s = d * sc` and `z = -dmin * mn`, its nib
 order, and the tile reads the native weights with no second image and decode unchanged. The loader
 marks every unrotated layer projection wholly in Q4_K (`Projection::enableQ4KPrefill`), so the
 arena reserves the codes by format; a projection runs the tile only once every one of its headers
-is checked to repeat its pair (`uniformQ4KHeaders`), else it keeps its plan. A chunk runs it where
+is checked to repeat its pair, else it keeps its plan. Where the loader compacted the image's Q4_K
+to one fp32 pair a block (`QuantizedSegment::uniformQ4K`, `q4ku`), it checked them already, and the
+tile's `q4ku` instance reads those pairs, the same products; an image it left whole is checked here
+(`uniformQ4KHeaders`). Glimmer's K-quant walk below never takes `q4ku`. A chunk runs it where
 its grid holds at least `ProjectionCalibration::q4kInt8FromTiles` (16) of its 32 x 32 tiles a GPU
 core (`q4kInt8Fills`), else the plan of bf16 activations, faster there: on the 64-core M5 Ultra
 from 97 rows of the packed QKV, 129 of the attention output and down, and every chunk past the
