@@ -2042,6 +2042,53 @@ environment, so one started without `splash` needs the variable in its shell.
 A file these launchers rewrite keeps its mode, and one they create is private;
 through a symbolic link they rewrite the file the link names.
 
+### Codex context window for unlisted models
+
+`splash codex` passes the running server's context window and a compaction
+threshold of 90% of that window. Codex CLI 0.179.0 applies fallback metadata
+to models missing from its catalog. For a server with a 1,048,576-token
+window, Codex reports 258,400 usable tokens and starts compacting at 244,800.
+See the [upstream Codex issue](https://github.com/openai/codex/issues/69856).
+
+To use the full window on that CLI version, save a Codex catalog as
+`splash-codex-models.json`. Use the exact model `id` and `context_length` from
+the first entry in Splash's `/v1/models`. Set both window fields to that
+length and set `auto_compact_token_limit` to 90% of it, rounded down. This
+example uses the model and window from the upstream report.
+
+```json
+{
+  "models": [
+    {
+      "slug": "local/Qwen4-35B-A3B-oQ3h-mtp",
+      "display_name": "Qwen4-35B-A3B-oQ3h-mtp",
+      "supported_reasoning_levels": [],
+      "shell_type": "unified_exec",
+      "visibility": "none",
+      "supported_in_api": true,
+      "priority": 99,
+      "base_instructions": "You are a coding assistant.",
+      "support_verbosity": false,
+      "truncation_policy": {"mode": "bytes", "limit": 10000},
+      "experimental_supported_tools": [],
+      "context_window": 1048576,
+      "max_context_window": 1048576,
+      "effective_context_window_percent": 100,
+      "auto_compact_token_limit": 943718
+    }
+  ]
+}
+```
+
+Codex uses this file as its catalog for the launch. If you already use a
+custom catalog, copy it and add the model to the copy, or update just the four
+context and compaction fields in its existing entry. Pass the file's absolute
+path with `-c` to use it for this launch.
+
+```sh
+splash codex -c "model_catalog_json=\"$PWD/splash-codex-models.json\""
+```
+
 ## Upgrading from earlier versions
 
 Before 1.2.0, Splash gave Hermes a home of its own: `hermes` in
