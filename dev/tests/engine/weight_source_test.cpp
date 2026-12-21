@@ -17,6 +17,7 @@
 #include <filesystem>
 #include <functional>
 #include <iostream>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <stdexcept>
@@ -41,6 +42,33 @@ void readsTensorDataAfterItsOffset(const std::filesystem::path &path) {
   const SourceTensor tensor{&source, "U8", {4}, 2, 4};
   rejects([&] { tensor.read(2, bytes); }, "out of bounds", "a read past a tensor was accepted");
   rejects([&] { source.setDataOffset(kBytes.size() + 1); }, "starts past its end", "data past the file was accepted");
+}
+
+// One read takes a span wider than INT_MAX bytes, as a 2.75 GiB tensor needs:
+// the fixture is sparse, so only its two marked bytes reach the disk.
+void readsMoreThanIntMaxBytesAtOnce(const std::filesystem::path &path) {
+  constexpr uint64_t size = uint64_t{std::numeric_limits<int>::max()} + 4097;
+  const uint8_t first = 7, last = 9;
+  const int out = open(path.c_str(), O_CREAT | O_TRUNC | O_WRONLY, 0600);
+  const bool written = out >= 0 && ftruncate(out, static_cast<off_t>(size)) == 0 && pwrite(out, &first, 1, 0) == 1 &&
+                       pwrite(out, &last, 1, static_cast<off_t>(size - 1)) == 1;
+  if (out >= 0) close(out);
+  require(written, "write the sparse source fixture");
+  void *memory = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+  require(memory != MAP_FAILED, "map the read buffer");
+  const std::unique_ptr<void, std::function<void(void *)>> buffer(memory, [](void *m) { munmap(m, size); });
+  const int in = open(path.c_str(), O_RDONLY);
+  require(in >= 0, "open the sparse source fixture");
+  try {
+    readWeightBytes(in, 0, {static_cast<uint8_t *>(memory), size});
+  } catch (...) {
+    close(in);
+    throw;
+  }
+  close(in);
+  std::filesystem::remove(path);
+  const auto *bytes = static_cast<const uint8_t *>(memory);
+  require(bytes[0] == first && bytes[size - 1] == last, "a read wider than INT_MAX bytes lost its ends");
 }
 
 void aWriteToTheOpenFileIsRejected(const std::filesystem::path &path) {
@@ -359,6 +387,7 @@ int main() {
     const auto path = directory.path() / "source.bin";
     splash::test::writeFile(path, kBytes);
     readsTensorDataAfterItsOffset(path);
+    readsMoreThanIntMaxBytesAtOnce(directory.path() / "wide.bin");
     aWriteToTheOpenFileIsRejected(path);
     splash::test::writeFile(path, kBytes);
     aNewFileAtThePathChangesNothing(path);
@@ -369,7 +398,8 @@ int main() {
     readsAsTheHostAllows(directory.path() / "spans.bin");
     expertPagesBackOff(directory.path() / "experts.bin");
     aFailingSourceIsNamed(path);
-    std::cout << "weight source: reads, reads as blocks, reads through the file cache as the host allows and "
+    std::cout << "weight source: reads, reads past INT_MAX bytes at once, reads as blocks, reads through the file "
+                 "cache as the host allows and "
                  "auto as the table and the Mac allow, writes to the open file, replacement and naming PASS\n";
   } catch (const std::exception &error) {
     std::cerr << error.what() << '\n';
