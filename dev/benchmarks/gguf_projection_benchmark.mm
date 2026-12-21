@@ -7,8 +7,8 @@
 //                             [prefill=R[,R...]|rows=R[,R...]]
 // One segment per format and width, up to three (four for prefill), each a multiple of 64 columns.
 // Fused segments take no epilogue. SPLASH_GLIMMER_INT8_PREFILL=1 takes Muse Glimmer 1.5's walks on the int8 prefill
-// tile (Projection::enableGlimmerFormats) where the weights' formats have one, their lossy decode pass too;
-// GGUF_PROJECTION_Q4K=pairs keeps a Q4_K block's eight scale and minimum pairs.
+// tile (Projection::enableGlimmerFormats) where the weights' formats have one, their lossy decode pass too unless
+// SPLASH_GLIMMER_INT8_LOSSY=0; GGUF_PROJECTION_Q4K=pairs keeps a Q4_K block's eight scale and minimum pairs.
 // With rows=, it times a decode step's tiles at those row counts alone, up to a step's most rows (512): the matrix tile
 // at each, the staged tile and its row groups up to the device's most (ops::stagedRowGroups), and past 32 rows the bf16
 // prefill tile (prefill) beside them; a gate/up pair takes at most 64 rows. mix and low are a hyper-connection
@@ -347,7 +347,8 @@ int main(int argc, char **argv) {
         for (Projection &p : ring) {
           p.enableQ4KPrefill();
           if (const char *glimmer = std::getenv("SPLASH_GLIMMER_INT8_PREFILL"); glimmer && std::string(glimmer) == "1") {
-            p.enableGlimmerFormats(true);
+            const char *lossy = std::getenv("SPLASH_GLIMMER_INT8_LOSSY");
+            p.enableGlimmerFormats(!(lossy && std::string(lossy) == "0"));
           }
         }
       if (prefill) std::printf("Glimmer walks on the weights: %u\n", ring.front().glimmerFormats());

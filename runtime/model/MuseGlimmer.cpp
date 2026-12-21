@@ -30,6 +30,10 @@ MuseGlimmerWeights loadMuseGlimmerWeights(metal::MetalBackend &backend, MuseGlim
         // projections onto Glimmer's own int8 walks (Projection::enableGlimmerFormats).
         const char *opt = std::getenv("SPLASH_GLIMMER_INT8_PREFILL");
         const bool enabled = opt && std::string_view(opt) == "1";
+        // With it, the formats with no exact int8 walk run on weights rounded to 8 bits a 64-input group
+        // (GlimmerLossy); SPLASH_GLIMMER_INT8_LOSSY=0 keeps them on the stock plans, the exact walks only.
+        const char *lossyOpt = std::getenv("SPLASH_GLIMMER_INT8_LOSSY");
+        const bool lossy = !(lossyOpt && std::string_view(lossyOpt) == "0");
         MuseGlimmerWeights result;
         result.layout = layout;
         result.layers.reserve(layout.layers);
@@ -55,7 +59,7 @@ MuseGlimmerWeights loadMuseGlimmerWeights(metal::MetalBackend &backend, MuseGlim
             for (auto *p : {&layer.mixer.inputProjection, &layer.mixer.outputProjection, &layer.gateProjection,
                             &layer.upProjection, &layer.downProjection}) {
               p->enableQ4KPrefill();
-              p->enableGlimmerFormats();
+              p->enableGlimmerFormats(lossy);
             }
           }
           file.finish();

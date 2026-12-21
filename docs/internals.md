@@ -1961,10 +1961,31 @@ each segment runs an inlined copy of the walk on its planes: reached through pla
 run time, Q3_K's took 15% more. On the 64-core M5 Ultra at 2,048 rows the walk took 9-22% less
 than the bf16 tile on Glimmer's projections (`gguf-projection-benchmark`, quantization
 included; `GGUF_PROJECTION_Q4K=pairs` keeps a Q4_K block's eight pairs), and 8-25% less at 512.
-Q6_K, NVFP4, Q5_K, Q5_1, IQ4_NL, IQ4_XS, MXFP4, IQ1_S, IQ1_M, IQ2_XS, IQ2_S, af6g64 and mixed
-projections with any of them keep the stock plans: their int8 walks measured within 4% of the
-bf16 tile, or their weights do not fit int8 exactly. Decode and bf16 activations keep the stock
-plans too, and no other model opts in.
+Q6_K, NVFP4, Q5_K, Q5_1, IQ4_NL, IQ4_XS, MXFP4, IQ1_S, IQ1_M, IQ2_XS and IQ2_S have no exact
+int8 walk that gains (their walks measured within 4% of the bf16 tile, or their weights do not fit
+int8 exactly). By default the same switch runs them, alone or mixed with Q8_0 and the K-quant
+walk's formats (UD-Q6_K_XL's QKV of Q8_0 and Q6_K, UD-Q3_K_XL's of Q4_K, IQ3_XXS and Q6_K), on
+weights rounded to 8 bits (`GlimmerLossy`, `kernels/common/glimmer_lossy.h`). Before each chunk's
+GEMM a decode pass writes every 64-input group of a weight column as 64 int8 codes
+`rint(w * (127 / amax))`, half to even, and one fp32 scale `amax / 127`, `w` the format's fp32
+values as its decoder computes them; the tile reads those codes as the packed Q8_0 walk does,
+chains a group's two K32 products in int32 and folds once. The codes and scales live in the
+prefill arena's linear partials (`LinearConfig::int8Lossy`, `glimmerLossyBytes`: at most 134.7 MB,
+gate's 19968 x 6656), which every projection of a chunk reuses; no copy of the weights persists.
+The rounding adds 0.3-0.7% relative RMS to the weights, so the outputs are no longer the format's
+own: such runs take a persistent cache namespace (`activations q4k-int8 lossy`,
+`ops::int8PrefillValues`) and Neural Engine calibration (`lossy-int8`) of their own.
+`SPLASH_GLIMMER_INT8_LOSSY=0` turns it off and keeps these formats, and any mix with them, on the
+stock plans: the exact walks alone, with their namespace. A chunk takes it from
+`ProjectionCalibration::glimmerLossyFromRowTiles` (14) 32-row tiles, 417 rows: the pass costs each
+weight what the tile saves it over about that many row tiles on any GPU of the family, as both
+scale with the cores. On the 64-core M5 Ultra (`gguf-projection-benchmark`, Glimmer's five
+shapes, Q6_K, NVFP4 and IQ2_S) it took 14-27% less than the bf16 tile at 2,048 rows and 6-23% less
+at 448, but for Q6_K's up 1% more at 432 rows; below 14 row tiles gate and up took up to 46% more.
+At the model, cold TTFT fell 8-9% on UD-Q6_K_XL and 14-16% on NVFP4 at 8K to 128K tokens against
+the exact walks, and 1-2% on UD-Q3_K_XL and UD-Q2_K_XL; mean KL against bf16 activations rose by
+1e-4 to 6e-4 and top-1 agreement stayed at 97-99%. af6g64 keeps the stock plans. Decode and bf16
+activations keep the stock plans too, and no other model opts in.
 
 A MoE target's experts run on the same tile in such a chunk where every block's experts are
 resident, its routing is one the passes compile (one or two shared slices and SiLU's activation:

@@ -277,7 +277,7 @@ struct ProjectionLora final {
 // registers (kernels/common/glimmer_int8.h), and Q3_K, Q4_0, Q4_1, Q5_0 and IQ2_XXS likewise.
 // GlimmerLossy: the formats of glimmerLossyFormat on the int8 tile through a decode pass a chunk that rounds their
 // weights to 8 bits a 64-input group (kernels/common/glimmer_lossy.h), alone or beside Q8_0 and the K-quant walk's
-// formats in a mixed projection.
+// formats in a mixed projection; the loader takes it unless SPLASH_GLIMMER_INT8_LOSSY=0.
 enum GlimmerFormat : uint32_t { GlimmerQ80 = 1, GlimmerAffine = 2, GlimmerKQuant = 4, GlimmerLossy = 8 };
 // The order of the int8 codes in a projection's scratch (ops::LinearInput::Int8): the stock tiles', the packed
 // tiles of Glimmer's Q8_0 and K-quant walks (gguf_prefill_int8_quantize_packed), the nibble-order tiles
