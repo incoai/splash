@@ -494,17 +494,36 @@ transformers 4.57 writes it, a `layers_block_type` list (`mamba`, `moe`,
 `attention`), which the engine reads as it reads `hybrid_override_pattern`;
 the MTP layers its release describes (`mtp_layers_block_type`) are not part
 of the backbone, and a checkpoint stating `num_nextn_predict_layers` 0 holds
-none. Where a safetensors checkpoint holds them (`mtp.layers.0`, an attention
-block with the fusion before it, and `mtp.layers.1`, a MoE block), they load
-as the target's MTP head (`NemotronHMtpHead`), and a head with a tensor
-missing, of another shape or unknown is refused with its name;
-`--mtp-depth off` leaves them unread. Its MLX mixed-precision conversions, such as oMLX's oQ4 (affine 4 bits
+none ([MTP head](#nemotron-hs-mtp-head)). Its MLX mixed-precision conversions, such as oMLX's oQ4 (affine 4 bits
 in groups of 64 with per-module 5-, 6- and 8-bit overrides in its
 `quantization` object), load as any MLX checkpoint does: each module's format
 is read from its tensors, and a fused attention input whose queries and
 keys differ in bits keeps a segment for each. It serves with its own
 `chat_template.jinja`, whose generation prompt opens `<think>` and a line
 break and which renders tool results as user turns.
+
+### Nemotron-H's MTP head
+
+A safetensors checkpoint of either family may hold the MTP head its release
+trained, beside the layers' tensors and in a shard its index names. A start
+then loads it with the target (`withMtpHead`) and drafts with it
+([Drafts](#drafts)); `--mtp-depth off` leaves its tensors unread. The head is
+every tensor under `mtp.`:
+
+| Tensors | What |
+|---|---|
+| `mtp.layers.0.enorm`, `hnorm`, `eh_proj` | the norms of a token's embedding and of the target's final-normed hidden row before it, and the projection of the two side by side, embedding first, `[2688, 5376]` |
+| `mtp.layers.0.norm`, `mixer.{q,k,v,o}_proj` | an attention block of the layers' shape, without positions |
+| `mtp.layers.1.norm`, `mixer.gate`, `mixer.gate.e_score_correction_bias`, `mixer.shared_experts.{up,down}_proj` | a MoE block of the layers' shape |
+| `mtp.layers.1.mixer.switch_mlp.fc1`, `fc2`, or `mixer.experts.{e}.{up,down}_proj` | its routed experts, stacked or each a module of its own |
+| `mtp.layers.1.final_layernorm` | the norm the target's `lm_head` reads its rows through |
+
+Each module loads in the format its tensors hold, as the layers' do, the gate
+quantized or not. A head with a tensor missing, of another shape, or one not
+above is refused with that tensor's name. A checkpoint without `mtp.` tensors,
+as a conversion that drops them or keeps them in a file its index does not
+name, serves without a head, and so does a GGUF. A target whose experts stream
+from the SSD loads its head but drafts nothing with it.
 
 ## GGUF targets
 
@@ -970,9 +989,9 @@ implement, and Q2_0 keeps a Q2_0 token table the rotation cannot gather.
 Most families decode with a DFlash2 draft; a family whose `draft_repo` is empty
 (`Nemotron-Cascade-3-30B-A3B`, `Nemotron-3.5-Lightning-30B-A3B`) decodes directly from the target, one token per
 step past its lookup chains, unless `--draft-model` names a compatible draft or its checkpoint holds
-an MTP head: the head then drafts `--mtp-depth` tokens a cycle where no lookup
-chain matches, from its own K/V over the latest 1008 positions, which every
-lane's and cached state's cell keeps (1.1 MiB). Each drafted family names the repository
+[an MTP head](#nemotron-hs-mtp-head): the head then drafts up to `--mtp-depth`
+tokens a cycle where no lookup chain matches, from its own K/V over the latest
+1008 positions, which every lane's and cached state's cell keeps (1.1 MiB). Each drafted family names the repository
 of the DFlash2 checkpoint trained for it (`families.FAMILIES`), which holds
 it as the release publishes it: `config.json` and BF16 `model.safetensors`
 (or the shards its index names), and `mask_embedding.safetensors` when the
