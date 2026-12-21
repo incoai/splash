@@ -29,6 +29,13 @@ a {
   text-decoration: none;
 }
 
+/* Let wide display equations scroll within the reply. */
+.katex:has(> math[display="block"]) {
+  display: block;
+  overflow-x: auto;
+  padding-block: 4px;
+}
+
 /* Filled as high as the line's text reaches. */
 code {
   padding-top: 1.5px;
