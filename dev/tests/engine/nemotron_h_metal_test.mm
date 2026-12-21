@@ -35,6 +35,7 @@
 #include "model/ModelDescriptor.hpp"
 #include "model/ModelFactory.hpp"
 #include "model/NemotronH.hpp"
+#include "model/NemotronHTarget.hpp"
 #include "model/QwenState.hpp"
 #include "model/Runtime.hpp"
 #include "model/RuntimeInstrumentation.hpp"
@@ -60,8 +61,12 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
+#include <filesystem>
+#include <functional>
 #include <iostream>
 #include <limits>
+#include <map>
 #include <memory>
 #include <numeric>
 #include <random>
@@ -874,7 +879,89 @@ struct MixedBits final {
   uint32_t q = 4, k = 5, v = 5, o = 5, head = 8;
 };
 
-void testSyntheticEndToEndRuntime(MetalBackend &backend, std::optional<MixedBits> mlx = std::nullopt) {
+// A MoE block's weights, its experts' and its shared expert's, and its exact
+// FP64 output of one normed row (without its residual), with how far the last
+// chosen expert's biased score lies above the next one's.
+struct CpuMoeWeights final {
+  std::vector<float> gate, bias;
+  std::vector<std::vector<float>> up, down;
+  std::vector<float> sharedUp, sharedDown;
+};
+struct CpuMoeOut final {
+  std::vector<double> row;
+  double margin = 0.0;
+};
+CpuMoeOut cpuMoe(const model::NemotronHLayout &layout, const CpuMoeWeights &w, const std::vector<double> &n) {
+  const uint32_t H = layout.hiddenSize, E = layout.experts, EI = layout.expertIntermediateSize,
+                 SI = layout.intermediateSize, K = layout.expertsPerToken;
+  const auto expert = [&](const std::vector<float> &up, const std::vector<float> &down, uint32_t width) {
+    std::vector<double> inter = matvec(up, n, width, H);
+    for (double &v : inter) {
+      const double r = std::max(v, 0.0);
+      v = r * r;
+    }
+    return matvec(down, inter, H, width);
+  };
+  CpuMoeOut out{expert(w.sharedUp, w.sharedDown, SI)};
+  const std::vector<double> logits = matvec(w.gate, n, E, H);
+  std::vector<double> scores(E), biased(E);
+  for (uint32_t e = 0; e < E; ++e) {
+    scores[e] = sigmoid(logits[e]);
+    biased[e] = scores[e] + double(w.bias[e]);
+  }
+  std::vector<uint32_t> order(E);
+  std::iota(order.begin(), order.end(), 0u);
+  std::stable_sort(order.begin(), order.end(), [&](uint32_t a, uint32_t b) { return biased[a] > biased[b]; });
+  out.margin = biased[order[K - 1]] - biased[order[K]];
+  double sum = 0.0;
+  for (uint32_t k = 0; k < K; ++k) sum += scores[order[k]];
+  for (uint32_t k = 0; k < K; ++k) {
+    const double weight = scores[order[k]] / (sum + 1e-20) * double(layout.expertRoutedScale);
+    const std::vector<double> row = expert(w.up[order[k]], w.down[order[k]], EI);
+    for (uint32_t h = 0; h < H; ++h) out.row[h] += weight * row[h];
+  }
+  return out;
+}
+
+// The synthetic model with an MTP head, for testMtpHead: its checkpoint's
+// directory, the head's weights, and the target's FP64 reference.
+struct MtpFixture final {
+  // The target's logits, final-normed hidden row and routing margin at each
+  // position of `tokens`; with `leaks`, its Mamba-2 state takes besides, after
+  // position p, the rows of tokens leaks[p], as a broken rollback would.
+  struct Forward final {
+    std::vector<std::vector<double>> logits, hidden;
+    std::vector<double> margins;
+  };
+  using Leaks = std::map<size_t, std::vector<uint32_t>>;
+
+  model::NemotronHLayout layout;
+  std::filesystem::path root;
+  std::function<Forward(std::span<const uint32_t> tokens, const Leaks &leaks)> forward;
+  std::vector<float> embeddings, vocabulary;
+  std::vector<float> fusion, embeddingNorm, hiddenNorm, attentionNorm, query, key, value, output, moeNorm, finalNorm;
+  CpuMoeWeights moe;
+  std::string name;
+};
+void testMtpHead(MetalBackend *backend, const MtpFixture &fixture);
+
+// Whether the synthetic model holds an MTP head: none, or one that
+// testMtpHead checks.
+enum class Mtp : uint8_t { None, Head };
+
+// The token the synthetic target with an MTP head mostly selects after `v`:
+// one cycle through the whole vocabulary, so that a decode repeats nothing its
+// lookup index could match before its head's chain.
+constexpr uint32_t nextToken(uint32_t v, uint32_t vocabulary) { return (5 * v + 3) % vocabulary; }
+// The fixture's scales, chosen by its references (checkMtpReferences): the
+// target's margins are wide, the head errs on some drafts at either depth, and
+// its attention weighs enough that a wrong context row shows.
+constexpr float kMtpLayerScale = 0.2F, kMtpVocabularyScale = 0.35F, kMtpFusionNoise = 0.3F,
+                kMtpAttentionScale = 0.15F;
+
+// Without a device only an MTP head's references run, on the CPU.
+void testSyntheticEndToEndRuntime(MetalBackend *device, std::optional<MixedBits> mlx = std::nullopt,
+                                  Mtp mtp = Mtp::None) {
   // Small 3-layer ("ME*") Nemotron-H model exercising every mixer type, HF
   // safetensors planning (BF16 A_log, per-expert experts.{e}.{up,down}_proj,
   // F32 e_score_correction_bias), NemotronHTarget, and draftless Runtime!
@@ -950,6 +1037,25 @@ void testSyntheticEndToEndRuntime(MetalBackend &backend, std::optional<MixedBits
   const auto normF = makePosBf16Vec(H, 0.95F, 0.15F);
   auto lmHead = makeBf16Vec(uint64_t{V} * H, 0.12F);
 
+  // With an MTP head, a target the head can follow: its vocabulary head holds
+  // token v's embedding in the row of the token after v (kNextToken), and its
+  // layers add little enough to v's embedding that it mostly selects that
+  // one. The random model's own tokens no head could draft.
+  if (mtp == Mtp::Head) {
+    const auto scale = [](std::vector<float> &values, float by) {
+      for (float &x : values) x = bf16ToFloat(floatToBf16(x * by));
+    };
+    scale(outProj, kMtpLayerScale);
+    for (std::vector<float> &expert : expDown) scale(expert, kMtpLayerScale);
+    scale(shDown, kMtpLayerScale);
+    scale(oProj, kMtpLayerScale);
+    for (uint32_t v = 0; v < V; ++v)
+      for (uint32_t h = 0; h < H; ++h) {
+        float &x = lmHead[uint64_t{nextToken(v, V)} * H + h];
+        x = bf16ToFloat(floatToBf16(kMtpVocabularyScale * emb[uint64_t{v} * H + h] + 0.05F * x));
+      }
+  }
+
   // Build synthetic HF safetensors checkpoint (matching real Cascade-3 dtypes & names).
   std::vector<test::SyntheticTensor> tensors;
   const auto addBf16 = [&](std::string name, std::vector<uint64_t> shp, const std::vector<float> &vals) {
@@ -985,23 +1091,27 @@ void testSyntheticEndToEndRuntime(MetalBackend &backend, std::optional<MixedBits
   addBf16("backbone.layers.1.norm.weight", {H}, norm1);
   addBf16("backbone.layers.1.mixer.gate.weight", {E, H}, gateW);
   tensors.push_back({"backbone.layers.1.mixer.gate.e_score_correction_bias", "F32", {E}, toF32Bytes(gateBias)});
-  if (mlx) {
+  const auto addExperts = [&](const std::string &mixer, std::vector<std::vector<float>> &ups,
+                              std::vector<std::vector<float>> &downs) {
+    if (!mlx) {
+      for (uint32_t e = 0; e < E; ++e) {
+        addBf16(mixer + "experts." + std::to_string(e) + ".up_proj.weight", {EI, H}, ups[e]);
+        addBf16(mixer + "experts." + std::to_string(e) + ".down_proj.weight", {H, EI}, downs[e]);
+      }
+      return;
+    }
     // Stacked [E, rows, cols] as switch_mlp.fc1 (up) and fc2 (down), each
     // expert's values read back from the stack once quantized.
     for (auto [module, experts, rows, cols] :
-         {std::tuple{"fc1", &expUp, uint64_t{EI}, uint64_t{H}}, std::tuple{"fc2", &expDown, uint64_t{H}, uint64_t{EI}}}) {
+         {std::tuple{"fc1", &ups, uint64_t{EI}, uint64_t{H}}, std::tuple{"fc2", &downs, uint64_t{H}, uint64_t{EI}}}) {
       std::vector<float> stacked;
       for (const std::vector<float> &expert : *experts) stacked.insert(stacked.end(), expert.begin(), expert.end());
-      addModule(std::string("backbone.layers.1.mixer.switch_mlp.") + module, {E, rows, cols}, stacked, mlx->experts);
+      addModule(mixer + "switch_mlp." + module, {E, rows, cols}, stacked, mlx->experts);
       for (uint32_t e = 0; e < E; ++e)
         std::copy_n(stacked.begin() + int64_t(e * rows * cols), rows * cols, (*experts)[e].begin());
     }
-  } else {
-    for (uint32_t e = 0; e < E; ++e) {
-      addBf16("backbone.layers.1.mixer.experts." + std::to_string(e) + ".up_proj.weight", {EI, H}, expUp[e]);
-      addBf16("backbone.layers.1.mixer.experts." + std::to_string(e) + ".down_proj.weight", {H, EI}, expDown[e]);
-    }
-  }
+  };
+  addExperts("backbone.layers.1.mixer.", expUp, expDown);
   addModule("backbone.layers.1.mixer.shared_experts.up_proj", {SI, H}, shUp, mlx ? mlx->sharedUp : 0);
   addModule("backbone.layers.1.mixer.shared_experts.down_proj", {H, SI}, shDown, mlx ? mlx->sharedDown : 0);
 
@@ -1014,34 +1124,65 @@ void testSyntheticEndToEndRuntime(MetalBackend &backend, std::optional<MixedBits
   addBf16("backbone.norm_f.weight", {H}, normF);
   addModule("lm_head", {V, H}, lmHead, mlx ? mlx->head : 0);
 
+  // The MTP head: its fusion passes the token's normed embedding through, of
+  // which the target's vocabulary head tells the token after it, beside
+  // random parts of it and of the hidden row, large enough that the head
+  // often errs; its blocks are random.
+  MtpFixture head;
+  if (mtp == Mtp::Head) {
+    head.fusion = makeBf16Vec(uint64_t{H} * 2 * H, kMtpFusionNoise);
+    for (uint32_t h = 0; h < H; ++h) {
+      float &x = head.fusion[uint64_t{h} * 2 * H + h];
+      x = bf16ToFloat(floatToBf16(x + 1.0F));
+    }
+    head.embeddingNorm = makePosBf16Vec(H, 0.9F, 0.2F);
+    head.hiddenNorm = makePosBf16Vec(H, 0.9F, 0.2F);
+    head.attentionNorm = makePosBf16Vec(H, 0.9F, 0.2F);
+    head.query = makeBf16Vec(uint64_t{qDim} * H, 0.16F);
+    head.key = makeBf16Vec(uint64_t{kvDim} * H, 0.16F);
+    head.value = makeBf16Vec(uint64_t{kvDim} * H, 0.08F);
+    head.output = makeBf16Vec(uint64_t{H} * qDim, kMtpAttentionScale);
+    head.moeNorm = makePosBf16Vec(H, 0.9F, 0.2F);
+    head.moe.gate = makeBf16Vec(uint64_t{E} * H, 0.15F);
+    head.moe.bias.resize(E);
+    for (float &b : head.moe.bias) b = rng.scaled(0.25F);
+    for (uint32_t e = 0; e < E; ++e) {
+      head.moe.up.push_back(makeBf16Vec(uint64_t{EI} * H, 0.08F));
+      head.moe.down.push_back(makeBf16Vec(uint64_t{H} * EI, mlx ? 0.004F : 0.016F));
+    }
+    head.moe.sharedUp = makeBf16Vec(uint64_t{SI} * H, 0.08F);
+    head.moe.sharedDown = makeBf16Vec(uint64_t{H} * SI, 0.016F);
+    head.finalNorm = makePosBf16Vec(H, 0.95F, 0.15F);
+
+    addModule("mtp.layers.0.eh_proj", {H, 2 * H}, head.fusion, mlx ? 4 : 0);
+    addBf16("mtp.layers.0.enorm.weight", {H}, head.embeddingNorm);
+    addBf16("mtp.layers.0.hnorm.weight", {H}, head.hiddenNorm);
+    addBf16("mtp.layers.0.norm.weight", {H}, head.attentionNorm);
+    addModule("mtp.layers.0.mixer.q_proj", {qDim, H}, head.query, mlx ? 4 : 0);
+    addModule("mtp.layers.0.mixer.k_proj", {kvDim, H}, head.key, mlx ? 4 : 0);
+    addModule("mtp.layers.0.mixer.v_proj", {kvDim, H}, head.value, mlx ? 4 : 0);
+    addModule("mtp.layers.0.mixer.o_proj", {H, qDim}, head.output, mlx ? 4 : 0);
+    addBf16("mtp.layers.1.norm.weight", {H}, head.moeNorm);
+    addModule("mtp.layers.1.mixer.gate", {E, H}, head.moe.gate, mlx ? 4 : 0);
+    tensors.push_back({"mtp.layers.1.mixer.gate.e_score_correction_bias", "F32", {E}, toF32Bytes(head.moe.bias)});
+    addExperts("mtp.layers.1.mixer.", head.moe.up, head.moe.down);
+    addModule("mtp.layers.1.mixer.shared_experts.up_proj", {SI, H}, head.moe.sharedUp, mlx ? 4 : 0);
+    addModule("mtp.layers.1.mixer.shared_experts.down_proj", {H, SI}, head.moe.sharedDown, mlx ? 4 : 0);
+    addBf16("mtp.layers.1.final_layernorm.weight", {H}, head.finalNorm);
+  }
+
   const test::TemporaryDirectory tmp("splash-nemotron-e2e");
   test::writeSyntheticShard(tmp.path() / "target" / "model.safetensors", tensors);
-
-  // Plan and load through Splash's real SafetensorsTargetLoader + loadNemotronHWeights!
-  auto images = std::make_shared<model::WeightImages>(backend, "synthetic-nemotron-h");
-  const model::SafetensorsTargetPlan plan = model::safetensorsTargetPlan(layout);
-  model::SafetensorsTargetLoader loader(backend, *images, tmp.path() / "target", plan);
-
-  model::LoadedModel loaded;
-  loaded.descriptor = model::makeModelDescriptor("Nemotron-Cascade-3-Synthetic", layout, model::DFlashDraftLayout{},
-                                                 ops::visionLayout(layout.visionTower, layout.hiddenSize),
-                                                 model::TargetSource::Safetensors, model::VisionSource::None);
-  require(loaded.descriptor.valid(), "synthetic Nemotron-H descriptor must be valid");
-  loaded.images = images;
-  loaded.target = model::loadNemotronHWeights(backend, layout, std::ref(loader));
-  loaded.manifestFingerprintSha256 = "synthetic";
-
-  // Verify ModelFactory::stateLayout preserves cachedCodes=false even when caller passes cachedCodes=true!
-  const model::CompositeStateLayout stateLayout = loaded.stateLayout(ops::GdnStateFormat::Float32, true);
-  require(!stateLayout.target.cachedCodes && stateLayout.target.format == ops::GdnStateFormat::Float32,
-          "Nemotron-H stateLayout must keep exact FP32 cached states");
 
   // Full-model exact FP64 CPU reference over any token sequence, and each
   // position's routing margin: how far its last chosen expert's biased score
   // lies above the next one's (a near tie the GPU's rounding may break the
   // other way, routing that row alone through another expert).
   std::vector<double> routingMargins;
-  const auto cpuForwardSequence = [&](std::span<const uint32_t> tokens) -> std::vector<std::vector<double>> {
+  std::vector<std::vector<double>> finalHidden;
+  const CpuMoeWeights targetMoe{gateW, gateBias, expUp, expDown, shUp, shDown};
+  const auto cpuForwardSequence = [&](std::span<const uint32_t> tokens,
+                                      const MtpFixture::Leaks &leaks = {}) -> std::vector<std::vector<double>> {
     CpuMamba2Weights cpuM;
     cpuM.shape = mShape;
     cpuM.convW = convW;
@@ -1064,12 +1205,20 @@ void testSyntheticEndToEndRuntime(MetalBackend &backend, std::optional<MixedBits
     }
 
     // Layer 0: Mamba-2
-    for (uint32_t t = 0; t < T; ++t) {
-      const std::vector<double> n = rmsNorm(seq[t], norm0, SPLASH_RMS_EPSILON_E5);
+    const auto mambaStep = [&](const std::vector<double> &row) {
+      const std::vector<double> n = rmsNorm(row, norm0, SPLASH_RMS_EPSILON_E5);
       const std::vector<double> proj = matvec(inProj, n, packedM, H);
       std::vector<uint16_t> projBf(packedM);
       for (uint32_t i = 0; i < packedM; ++i) projBf[i] = floatToBf16(static_cast<float>(proj[i]));
-      const CpuMamba2StepOut step = cpuMamba2Step(cpuM, projBf.data(), mState);
+      return cpuMamba2Step(cpuM, projBf.data(), mState);
+    };
+    for (uint32_t t = 0; t < T; ++t) {
+      const CpuMamba2StepOut step = mambaStep(seq[t]);
+      if (const auto leaked = leaks.find(t); leaked != leaks.end())
+        for (const uint32_t token : leaked->second) {
+          const float *row = emb.data() + uint64_t{token} * H;
+          static_cast<void>(mambaStep(std::vector<double>(row, row + H)));
+        }
       const std::vector<double> normed = cpuGroupNorm(step.yGated, mNorm, 1, mShape, SPLASH_RMS_EPSILON_E5);
       const std::vector<double> out = matvec(outProj, normed, H, inner);
       for (uint32_t h = 0; h < H; ++h) seq[t][h] += out[h];
@@ -1078,38 +1227,9 @@ void testSyntheticEndToEndRuntime(MetalBackend &backend, std::optional<MixedBits
     // Layer 1: Ungated ReLU^2 MoE + Shared Expert
     routingMargins.assign(T, 0.0);
     for (uint32_t t = 0; t < T; ++t) {
-      const std::vector<double> n = rmsNorm(seq[t], norm1, SPLASH_RMS_EPSILON_E5);
-      std::vector<double> sh = matvec(shUp, n, SI, H);
-      for (double &v : sh) {
-        const double r = std::max(v, 0.0);
-        v = r * r;
-      }
-      const std::vector<double> shOut = matvec(shDown, sh, H, SI);
-      const std::vector<double> rLogits = matvec(gateW, n, E, H);
-      std::vector<double> scores(E), biased(E);
-      for (uint32_t e = 0; e < E; ++e) {
-        scores[e] = sigmoid(rLogits[e]);
-        biased[e] = scores[e] + double(gateBias[e]);
-      }
-      std::vector<uint32_t> order(E);
-      std::iota(order.begin(), order.end(), 0u);
-      std::stable_sort(order.begin(), order.end(), [&](uint32_t a, uint32_t b) { return biased[a] > biased[b]; });
-      routingMargins[t] = biased[order[layout.expertsPerToken - 1]] - biased[order[layout.expertsPerToken]];
-      double sumW = 0.0;
-      for (uint32_t k = 0; k < layout.expertsPerToken; ++k) sumW += scores[order[k]];
-      std::vector<double> moeOut(H, 0.0);
-      for (uint32_t k = 0; k < layout.expertsPerToken; ++k) {
-        const uint32_t e = order[k];
-        const double w = scores[e] / (sumW + 1e-20) * double(layout.expertRoutedScale);
-        std::vector<double> inter = matvec(expUp[e], n, EI, H);
-        for (double &v : inter) {
-          const double r = std::max(v, 0.0);
-          v = r * r;
-        }
-        const std::vector<double> eOut = matvec(expDown[e], inter, H, EI);
-        for (uint32_t h = 0; h < H; ++h) moeOut[h] += w * eOut[h];
-      }
-      for (uint32_t h = 0; h < H; ++h) seq[t][h] += shOut[h] + moeOut[h];
+      const CpuMoeOut out = cpuMoe(layout, targetMoe, rmsNorm(seq[t], norm1, SPLASH_RMS_EPSILON_E5));
+      routingMargins[t] = out.margin;
+      for (uint32_t h = 0; h < H; ++h) seq[t][h] += out.row[h];
     }
 
     // Layer 2: NoPE unnormed 32Q/2KV/128D Attention
@@ -1152,12 +1272,46 @@ void testSyntheticEndToEndRuntime(MetalBackend &backend, std::optional<MixedBits
 
     // Final norm + lm_head -> logits per position.
     std::vector<std::vector<double>> allLogits(T);
+    finalHidden.assign(T, {});
     for (uint32_t t = 0; t < T; ++t) {
-      const std::vector<double> n = rmsNorm(seq[t], normF, SPLASH_RMS_EPSILON_E5);
-      allLogits[t] = matvec(lmHead, n, V, H);
+      finalHidden[t] = rmsNorm(seq[t], normF, SPLASH_RMS_EPSILON_E5);
+      allLogits[t] = matvec(lmHead, finalHidden[t], V, H);
     }
     return allLogits;
   };
+
+  if (mtp == Mtp::Head) {
+    head.layout = layout;
+    head.root = tmp.path();
+    head.embeddings = emb;
+    head.vocabulary = lmHead;
+    head.name = mlx ? "MLX 4/5/6/8-bit affine g64" : "HF BF16";
+    head.forward = [&](std::span<const uint32_t> tokens, const MtpFixture::Leaks &leaks) {
+      auto logits = cpuForwardSequence(tokens, leaks);
+      return MtpFixture::Forward{std::move(logits), finalHidden, routingMargins};
+    };
+    return testMtpHead(device, head);
+  }
+  MetalBackend &backend = *device;
+
+  // Plan and load through Splash's real SafetensorsTargetLoader + loadNemotronHWeights!
+  auto images = std::make_shared<model::WeightImages>(backend, "synthetic-nemotron-h");
+  const model::SafetensorsTargetPlan plan = model::safetensorsTargetPlan(layout);
+  model::SafetensorsTargetLoader loader(backend, *images, tmp.path() / "target", plan);
+
+  model::LoadedModel loaded;
+  loaded.descriptor = model::makeModelDescriptor("Nemotron-Cascade-3-Synthetic", layout, model::DFlashDraftLayout{},
+                                                 ops::visionLayout(layout.visionTower, layout.hiddenSize),
+                                                 model::TargetSource::Safetensors, model::VisionSource::None);
+  require(loaded.descriptor.valid(), "synthetic Nemotron-H descriptor must be valid");
+  loaded.images = images;
+  loaded.target = model::loadNemotronHWeights(backend, layout, std::ref(loader));
+  loaded.manifestFingerprintSha256 = "synthetic";
+
+  // Verify ModelFactory::stateLayout preserves cachedCodes=false even when caller passes cachedCodes=true!
+  const model::CompositeStateLayout stateLayout = loaded.stateLayout(ops::GdnStateFormat::Float32, true);
+  require(!stateLayout.target.cachedCodes && stateLayout.target.format == ops::GdnStateFormat::Float32,
+          "Nemotron-H stateLayout must keep exact FP32 cached states");
 
   // Run draftless model::Runtime: prefill 5 tokens + 3 consecutive decode steps!
   MemoryGovernor governor(backend, backend.capabilities().recommendedMaxWorkingSetBytes, 1, 1, queryHostMemory, 0);
@@ -1447,22 +1601,558 @@ void testSyntheticEndToEndRuntime(MetalBackend &backend, std::optional<MixedBits
             << (mlx ? ", MLX mixed 4/5/6/8-bit affine g64" : ", HF BF16") << '\n';
 }
 
+// ---- Test 6: the MTP head ---------------------------------------------------
+
+// The most context rows a head attends (NemotronHMtpHead).
+constexpr size_t kMtpWindow = model::kNemotronMtpRing - model::kNemotronMtpHidden;
+// A row's logits within this of the FP64 reference, the target's or the
+// head's: testMtpHead's references hold the head's own bf16 rounding to a
+// third of it, and each broken state past it.
+constexpr double kMtpTolerance = 0.15;
+constexpr double kMtpRoutingTie = 5e-3;
+
+uint32_t argmax(std::span<const double> values) {
+  return static_cast<uint32_t>(std::ranges::max_element(values) - values.begin());
+}
+double topGap(std::vector<double> values) {
+  std::ranges::partial_sort(values, values.begin() + 2, std::greater<>());
+  return values[0] - values[1];
+}
+
+// The head's exact FP64 reference (NemotronHMtpHead): the K/V row of each
+// context position, and a chain's logits. With `rounds`, its rows round to
+// bf16 where the kernels store them, which tells how far rounding alone moves
+// its logits.
+class MtpReference final {
+public:
+  MtpReference(const MtpFixture &fixture, bool rounds) : f_(fixture), rounds_(rounds) {}
+
+  struct Row final {
+    std::vector<double> fused, normed, key, value;
+  };
+  // The row of a token after the hidden row before it.
+  [[nodiscard]] Row row(uint32_t token, const std::vector<double> &hidden) const {
+    const uint32_t H = f_.layout.hiddenSize;
+    const float *embedded = f_.embeddings.data() + uint64_t{token} * H;
+    std::vector<double> input = norm({embedded, embedded + H}, f_.embeddingNorm);
+    const std::vector<double> before = norm(stored(hidden), f_.hiddenNorm);
+    input.insert(input.end(), before.begin(), before.end());
+    Row out;
+    out.fused = stored(matvec(f_.fusion, input, H, 2 * H));
+    out.normed = norm(out.fused, f_.attentionNorm);
+    const uint32_t kv = f_.layout.attentionKvHeads * f_.layout.attentionHeadDimension;
+    out.key = stored(matvec(f_.key, out.normed, kv, H));
+    out.value = stored(matvec(f_.value, out.normed, kv, H));
+    return out;
+  }
+  // The context rows of `tokens` and their target's hidden rows: row t of
+  // token t + 1 and hidden row t.
+  [[nodiscard]] std::vector<Row> context(std::span<const uint32_t> tokens,
+                                         const std::vector<std::vector<double>> &hidden) const {
+    std::vector<Row> rows;
+    for (size_t t = 0; t + 1 < tokens.size(); ++t) rows.push_back(row(tokens[t + 1], hidden[t]));
+    return rows;
+  }
+
+  struct Step final {
+    std::vector<double> logits;
+    double margin = 0.0;
+  };
+  // A chain from `anchor` after `context`'s last kMtpWindow rows and the
+  // hidden row that selected it, each later step's token `drafted`'s or,
+  // past those, the step before's own.
+  [[nodiscard]] std::vector<Step> chain(std::span<const Row> context, uint32_t anchor, std::vector<double> hidden,
+                                        uint32_t steps, std::span<const uint32_t> drafted = {}) const {
+    const model::NemotronHLayout &l = f_.layout;
+    const uint32_t H = l.hiddenSize, D = l.attentionHeadDimension, Q = l.attentionQueryHeads, K = l.attentionKvHeads;
+    std::vector<const Row *> rows;
+    for (const Row &r : context.last(std::min(context.size(), kMtpWindow))) rows.push_back(&r);
+    std::deque<Row> own;
+    std::vector<Step> out;
+    uint32_t token = anchor;
+    for (uint32_t s = 0; s < steps; ++s) {
+      if (s) token = s <= drafted.size() ? drafted[s - 1] : argmax(out.back().logits);
+      const Row &r = own.emplace_back(row(token, hidden));
+      rows.push_back(&r);
+      const std::vector<double> query = stored(matvec(f_.query, r.normed, l.attentionWidth, H));
+      std::vector<double> attended(l.attentionWidth, 0.0);
+      for (uint32_t q = 0; q < Q; ++q) {
+        const uint32_t at = q / (Q / K) * D;
+        std::vector<double> weights;
+        for (const Row *key : rows) {
+          double dot = 0.0;
+          for (uint32_t d = 0; d < D; ++d) dot += query[q * D + d] * key->key[at + d];
+          weights.push_back(dot / std::sqrt(double(D)));
+        }
+        const double top = std::ranges::max(weights);
+        double sum = 0.0;
+        for (double &w : weights) sum += w = std::exp(w - top);
+        for (size_t k = 0; k < rows.size(); ++k)
+          for (uint32_t d = 0; d < D; ++d) attended[q * D + d] += weights[k] / sum * rows[k]->value[at + d];
+      }
+      std::vector<double> x = matvec(f_.output, stored(std::move(attended)), H, l.attentionWidth);
+      for (uint32_t h = 0; h < H; ++h) x[h] += r.fused[h];
+      x = stored(std::move(x));
+      const CpuMoeOut moe = cpuMoe(l, f_.moe, norm(x, f_.moeNorm));
+      for (uint32_t h = 0; h < H; ++h) x[h] += moe.row[h];
+      hidden = norm(stored(std::move(x)), f_.finalNorm);
+      out.push_back({matvec(f_.vocabulary, hidden, l.vocabularySize, H), moe.margin});
+    }
+    return out;
+  }
+
+private:
+  [[nodiscard]] std::vector<double> stored(std::vector<double> values) const {
+    if (rounds_)
+      for (double &v : values) v = bf16Round(v);
+    return values;
+  }
+  [[nodiscard]] std::vector<double> norm(const std::vector<double> &row, const std::vector<float> &weights) const {
+    return stored(rmsNorm(row, weights, SPLASH_RMS_EPSILON_E5));
+  }
+
+  const MtpFixture &f_;
+  bool rounds_;
+};
+
+double distance(std::span<const double> a, std::span<const double> b) {
+  double most = 0.0;
+  for (size_t i = 0; i < a.size(); ++i) most = std::max(most, std::fabs(a[i] - b[i]));
+  return most;
+}
+
+std::vector<uint32_t> joined(std::vector<uint32_t> a, std::span<const uint32_t> b) {
+  a.insert(a.end(), b.begin(), b.end());
+  return a;
+}
+
+// The context rows a broken head ring holds that keeps the rejected row after
+// position `kept` - 1's in the place of the last committed one.
+void keepRejected(std::vector<MtpReference::Row> &context, MtpReference::Row rejected) {
+  context.back() = std::move(rejected);
+}
+
+// What the references alone tell of the fixture, on the CPU: decoded at
+// depth 2 it accepts and rejects drafts at both depths, the head's bf16
+// rounding stays well inside kMtpTolerance, and a rejected row left in the
+// target's Mamba-2 state or in the head's ring moves logits past it. So the
+// checks on the GPU below can fail where they must.
+void checkMtpReferences(const MtpFixture &fixture, const std::vector<uint32_t> &prompt, uint32_t count) {
+  std::vector<uint32_t> tokens = prompt;
+  double gap = std::numeric_limits<double>::infinity();
+  while (tokens.size() < prompt.size() + count + model::kDefaultMtpDepth) {
+    const std::vector<double> logits = fixture.forward(tokens, {}).logits.back();
+    gap = std::min(gap, topGap(logits));
+    tokens.push_back(argmax(logits));
+  }
+  const auto target = fixture.forward(tokens, {});
+  const MtpReference exact(fixture, false), rounded(fixture, true);
+  const auto context = exact.context(tokens, target.hidden), roundedContext = rounded.context(tokens, target.hidden);
+  std::array<uint32_t, 2> accepted{}, rejected{};
+  uint32_t cycles = 0;
+  double rounding = 0.0, leakedRing = 0.0, leakedState = 0.0;
+  MtpFixture::Leaks leaks;
+  for (size_t at = prompt.size(); at < prompt.size() + count; ++cycles) {
+    // The pending token is tokens[at], selected from hidden row at - 1.
+    const auto rows = std::span(context).first(at - 1), near = std::span(roundedContext).first(at - 1);
+    const auto chain = exact.chain(rows, tokens[at], target.hidden[at - 1], 2);
+    const std::array<uint32_t, 2> drafts{argmax(chain[0].logits), argmax(chain[1].logits)};
+    const auto roundedChain = rounded.chain(near, tokens[at], target.hidden[at - 1], 2, drafts);
+    for (uint32_t s = 0; s < 2; ++s)
+      if (chain[s].margin >= kMtpRoutingTie)
+        rounding = std::max(rounding, distance(chain[s].logits, roundedChain[s].logits));
+    uint32_t kept = 1;
+    while (kept <= 2 && drafts[kept - 1] == tokens[at + kept]) ++accepted[kept++ - 1];
+    if (kept <= 2) {
+      ++rejected[kept - 1];
+      for (uint32_t d = kept; d <= 2; ++d) leaks[at + kept - 1].push_back(drafts[d - 1]);
+      const size_t next = at + kept;
+      std::vector<MtpReference::Row> broken(context.begin(), context.begin() + ptrdiff_t(next - 1));
+      keepRejected(broken, exact.row(drafts[kept - 1], target.hidden[next - 1]));
+      leakedRing = std::max(leakedRing, distance(exact.chain(broken, tokens[next], target.hidden[next - 1], 1)[0].logits,
+                                                 exact.chain(std::span(context).first(next - 1), tokens[next],
+                                                             target.hidden[next - 1], 1)[0].logits));
+    }
+    at += kept;
+  }
+  const auto leaked = fixture.forward(tokens, leaks);
+  for (size_t t = prompt.size(); t < tokens.size(); ++t)
+    leakedState = std::max(leakedState, distance(leaked.logits[t], target.logits[t]));
+  std::cout << "  references, " << fixture.name << ": " << cycles << " cycles for " << count << " tokens, accepted "
+            << accepted[0] << '/' << accepted[1] << ", rejected " << rejected[0] << '/' << rejected[1]
+            << " by depth; least top-2 gap " << gap << "; head rounding " << rounding << ", rejected row in the ring "
+            << leakedRing << ", in the Mamba-2 state " << leakedState << " (tolerance " << kMtpTolerance << ")\n";
+  require(accepted[0] && accepted[1] && rejected[0] && rejected[1],
+          "the MTP fixture does not accept and reject drafts at both depths");
+  require(3 * rounding < kMtpTolerance, "the MTP head's own rounding is no small part of the tolerance");
+  require(leakedRing > 2 * kMtpTolerance && leakedState > 2 * kMtpTolerance,
+          "a broken rollback stays within the tolerance: the MTP test could not see one");
+}
+
+// The synthetic model loaded with chains of `depth` tokens, 0 without its
+// head, and a runtime of it.
+class MtpHarness final {
+public:
+  MtpHarness(MetalBackend &backend, const MtpFixture &fixture, uint32_t depth)
+      : fixture_(fixture), images_(std::make_shared<model::WeightImages>(backend, "synthetic-nemotron-mtp")),
+        model_(load(backend, depth)),
+        governor_(backend, backend.capabilities().recommendedMaxWorkingSetBytes, 1, 1, queryHostMemory, 0),
+        claim_(governor_, governor_.ledger().open({.cls = ClaimClass::Floor})),
+        pages_(backend, governor_.allocationAdmission(), kvLayout(), kvLayout().minimumExtentPages(),
+               kvLayout().minimumExtentPages()),
+        states_(backend, governor_.allocationAdmission(), model_.stateLayout(ops::GdnStateFormat::Float32), nullptr),
+        operators_(backend.capabilities(), ops::Int8Activations::Off) {
+    require(kvLayout().minimumExtentPages() >= pageTable_.size() && pages_.allocateExtent(0),
+            "could not allocate the MTP test's KV extent");
+    runtime_.emplace(model::RuntimeContext{backend, model_, pages_, states_, operators_});
+  }
+
+  [[nodiscard]] model::Runtime &runtime() { return *runtime_; }
+
+  void begin(uint64_t id, const std::vector<uint32_t> &prompt, uint32_t count) {
+    EngineRequest request;
+    request.id = id;
+    request.prompt = prompt;
+    request.maxNewTokens = count + model::ExecutionLimits::targetVerifyRows;
+    request.flags = RequestIgnoreEndOfSequence;
+    runtime().beginColdRequest(request.modelView(), 0);
+  }
+  // Prefills prompt rows [first, end) in one command, capturing `captures`.
+  ModelStepResult prefill(uint64_t id, const std::vector<uint32_t> &prompt, uint32_t first, uint32_t end,
+                          std::vector<StateCapture> captures = {}) {
+    BatchPlan plan{.kind = WorkKind::Prefill, .items = {{id, end - first, 0}}, .decodeStage = DecodeStage::Regular};
+    ModelBatchItem item{id, first, end - first, pageTable_, 1};
+    item.inputTokens = std::span(prompt).subspan(first, end - first);
+    item.stateCaptures = std::move(captures);
+    std::vector<ModelStepResult> results = runtime().prefill(plan, {&item, 1});
+    require(results.size() == 1 && results[0].failure.empty(), "MTP test prefill failed");
+    return std::move(results[0]);
+  }
+
+  struct Cycle final {
+    size_t at = 0;                // its anchor's position
+    std::vector<uint32_t> laid;   // its rows' tokens
+    uint32_t kept = 0;
+    std::vector<double> rows;     // its kept rows' logits
+    std::vector<double> head;     // the head's last step's logits; none where it drafted none
+  };
+  struct Decoded final {
+    std::vector<uint32_t> tokens;
+    std::vector<Cycle> cycles;
+  };
+  enum class Break : uint8_t { None, FoldRejected, KeepRejectedInRing };
+
+  // At least `count` tokens of request `id`, whose prompt of `prompt` tokens
+  // is prefilled, at the rows its cycles choose or at `rows` a cycle.
+  Decoded decode(uint64_t id, size_t prompt, uint32_t count, std::optional<uint32_t> rows = std::nullopt,
+                 Break broken = Break::None) {
+    using Instrumentation = model::RuntimeInstrumentation;
+    const uint32_t V = fixture_.layout.vocabularySize;
+    Instrumentation::forceStepRows(runtime(), rows);
+    Instrumentation::foldRejectedRows(runtime(), broken == Break::FoldRejected);
+    const auto *target = dynamic_cast<const model::NemotronHTarget *>(&Instrumentation::target(runtime()));
+    require(target != nullptr, "the MTP test's target is not Nemotron-H's");
+    Decoded out;
+    while (out.tokens.size() < count) {
+      Cycle &cycle = out.cycles.emplace_back();
+      cycle.at = prompt + out.tokens.size();
+      BatchPlan plan{.kind = WorkKind::Decode, .items = {{id, 0}}, .decodeStage = DecodeStage::Regular};
+      ModelBatchItem item{id, cycle.at, 0, pageTable_, 1};
+      const std::vector<ModelStepResult> step = runtime().decode(plan, {&item, 1});
+      require(step.size() == 1 && step[0].failure.empty() && !step[0].outputTokens.empty(),
+              "MTP test decode cycle failed: " + (step.empty() ? std::string() : step[0].failure));
+      const std::span<const uint32_t> laid = Instrumentation::lastVerifyTokens(runtime(), 0);
+      cycle.laid.assign(laid.begin(), laid.end());
+      cycle.kept = static_cast<uint32_t>(step[0].outputTokens.size());
+      const std::span<const float> logits = Instrumentation::lastLogits(runtime(), 0);
+      cycle.rows.assign(logits.begin(), logits.begin() + ptrdiff_t(uint64_t{cycle.kept} * V));
+      if (target->mtpHead() && cycle.laid.size() > 1 && Instrumentation::lookupChain(runtime(), id).empty()) {
+        const std::span<const float> head = target->mtpHead()->logits();
+        cycle.head.assign(head.begin(), head.end());
+      }
+      out.tokens.insert(out.tokens.end(), step[0].outputTokens.begin(), step[0].outputTokens.end());
+      if (broken == Break::KeepRejectedInRing && cycle.laid.size() > cycle.kept) {
+        // The first rejected row's slot over the last committed row's.
+        auto *ring = static_cast<uint8_t *>(Instrumentation::auxiliaryState(runtime(), id).contents());
+        const uint64_t bytes = uint64_t{fixture_.layout.mtpKvWidth()} * sizeof(uint16_t);
+        const auto slot = [&](size_t position) { return ring + position % model::kNemotronMtpRing * bytes; };
+        const size_t next = cycle.at + cycle.kept;
+        std::memcpy(slot(next - 2), slot(next - 1), bytes);
+      }
+    }
+    Instrumentation::forceStepRows(runtime(), std::nullopt);
+    Instrumentation::foldRejectedRows(runtime(), false);
+    return out;
+  }
+  // The auxiliary state of request `id`, as bytes.
+  [[nodiscard]] std::vector<uint8_t> state(uint64_t id) {
+    const MetalBuffer buffer = model::RuntimeInstrumentation::auxiliaryState(runtime(), id);
+    const auto *bytes = static_cast<const uint8_t *>(buffer.contents());
+    return {bytes, bytes + buffer.sizeBytes()};
+  }
+
+private:
+  [[nodiscard]] model::LoadedModel load(MetalBackend &backend, uint32_t depth) {
+    model::LoadedModel loaded;
+    loaded.descriptor = model::withMtpHead(
+        model::makeModelDescriptor("Nemotron-MTP-Synthetic", fixture_.layout, model::DFlashDraftLayout{},
+                                   ops::visionLayout(fixture_.layout.visionTower, fixture_.layout.hiddenSize),
+                                   model::TargetSource::Safetensors, model::VisionSource::None),
+        fixture_.root, depth);
+    const auto &layout = std::get<model::NemotronHLayout>(loaded.descriptor.target);
+    require(loaded.descriptor.valid() && layout.mtpDepth == depth, "the synthetic MTP head was not attached");
+    model::SafetensorsTargetLoader loader(backend, *images_, fixture_.root / "target",
+                                          model::safetensorsTargetPlan(layout));
+    loaded.images = images_;
+    loaded.target = model::loadNemotronHWeights(backend, layout, std::ref(loader));
+    loaded.manifestFingerprintSha256 = "synthetic";
+    return loaded;
+  }
+  [[nodiscard]] kv::Layout kvLayout() const { return model_.targetKvLayout(kv::Format::BFloat16); }
+
+  const MtpFixture &fixture_;
+  std::shared_ptr<model::WeightImages> images_;
+  model::LoadedModel model_;
+  std::vector<uint32_t> pageTable_{0, 1, 2, 3, 4, 5};
+  MemoryGovernor governor_;
+  MemoryGovernor::Scope claim_;
+  kv::PageStorage pages_;
+  model::QwenStateStorage states_;
+  ops::ExecutionPlans operators_;
+  std::optional<model::Runtime> runtime_;
+};
+
+// How far a decode's logits lie from the FP64 references of its own tokens:
+// the target's kept rows', and the head's last steps', over the cycles whose
+// chain has as many steps as `heads` counts them by. Rows at a routing near
+// tie are left out, which rounding may route through another expert.
+struct MtpErrors final {
+  double target = 0.0, head = 0.0;
+  std::array<uint32_t, 2> heads{};
+  uint32_t ties = 0, accepted = 0, rejected = 0;
+};
+MtpErrors mtpErrors(const MtpFixture &fixture, const std::vector<uint32_t> &prompt,
+                    const MtpHarness::Decoded &decoded) {
+  const uint32_t V = fixture.layout.vocabularySize;
+  const std::vector<uint32_t> tokens = joined(prompt, decoded.tokens);
+  const auto target = fixture.forward(tokens, {});
+  const MtpReference reference(fixture, false);
+  const auto context = reference.context(tokens, target.hidden);
+  MtpErrors out;
+  for (const MtpHarness::Cycle &cycle : decoded.cycles) {
+    out.accepted += cycle.kept - 1;
+    out.rejected += cycle.laid.size() > cycle.kept;
+    for (uint32_t row = 0; row < cycle.kept; ++row) {
+      if (target.margins[cycle.at + row] < kMtpRoutingTie) {
+        ++out.ties;
+        continue;
+      }
+      out.target = std::max(out.target, distance(std::span(cycle.rows).subspan(uint64_t{row} * V, V),
+                                                 target.logits[cycle.at + row]));
+    }
+    if (cycle.head.empty()) continue;
+    const auto steps = static_cast<uint32_t>(cycle.laid.size() - 1);
+    const auto drafted = std::span(cycle.laid).subspan(1);
+    const auto chain = reference.chain(std::span(context).first(cycle.at - 1), tokens[cycle.at],
+                                       target.hidden[cycle.at - 1], steps, drafted);
+    if (std::ranges::any_of(chain, [](const auto &step) { return step.margin < kMtpRoutingTie; })) {
+      ++out.ties;
+      continue;
+    }
+    ++out.heads.at(steps - 1);
+    out.head = std::max(out.head, distance(cycle.head, chain.back().logits));
+    // Each drafted token is the largest logit's, up to a near tie.
+    for (uint32_t s = 0; s < steps; ++s) {
+      const std::vector<double> &logits = chain[s].logits;
+      if (out.head < kMtpTolerance)
+        require(logits[argmax(logits)] - logits[drafted[s]] < 2 * kMtpTolerance,
+                "the head's draft at step " + std::to_string(s + 1) + " is not its greedy token");
+    }
+  }
+  return out;
+}
+
+void testMtpHead(MetalBackend *device, const MtpFixture &fixture) {
+  std::vector<uint32_t> prompt{7, 42, 13, 255, 99, 301, 17, 444, 80, 5, 210, 63};
+  constexpr uint32_t kCount = 48;
+  checkMtpReferences(fixture, prompt, kCount);
+  if (!device) return;
+  using Break = MtpHarness::Break;
+  uint64_t id = 1;
+  const auto report = [&](const char *what, const MtpHarness::Decoded &decoded, const MtpErrors &errors) {
+    std::cout << "    " << what << ": " << decoded.cycles.size() << " cycles for " << decoded.tokens.size()
+              << " tokens, accepted " << errors.accepted << ", cycles with a rejected draft " << errors.rejected
+              << "; from FP64: target rows " << errors.target << ", head " << errors.head << " over " << errors.heads[0]
+              << " chains of 1 and " << errors.heads[1] << " of 2; " << errors.ties << " routing ties left out\n";
+  };
+  const auto run = [&](MtpHarness &harness, const std::vector<uint32_t> &tokens, uint32_t count,
+                       std::optional<uint32_t> rows = std::nullopt, Break broken = Break::None) {
+    harness.begin(id, tokens, count);
+    static_cast<void>(harness.prefill(id, tokens, 0, static_cast<uint32_t>(tokens.size())));
+    MtpHarness::Decoded decoded = harness.decode(id, tokens.size(), count, rows, broken);
+    harness.runtime().end(id++);
+    return decoded;
+  };
+
+  MtpHarness drafting(*device, fixture, model::kDefaultMtpDepth);
+  const MtpHarness::Decoded on = run(drafting, prompt, kCount);
+  const MtpErrors errors = mtpErrors(fixture, prompt, on);
+  report("depth 2", on, errors);
+  require(errors.accepted && errors.rejected && errors.heads[1],
+          "the MTP head's chains were not both accepted and rejected");
+  require(errors.target < kMtpTolerance, "a verified row's logits left the FP64 reference");
+  require(errors.head < kMtpTolerance, "the MTP head's second step's logits left the FP64 reference");
+  // The runtime's own counts of that request.
+  const model::HeadDraftCounts counts = model::RuntimeInstrumentation::headTotals(drafting.runtime());
+  const auto total = [](const auto &values) { return std::accumulate(values.begin(), values.end(), uint64_t{0}); };
+  require(counts.requests == 1 && total(counts.accepted) <= errors.accepted && counts.drafted[1] <= counts.drafted[0] &&
+              counts.verified == counts.drafted && counts.accepted[0] && counts.accepted[1] <= counts.accepted[0] &&
+              counts.accepted[0] < counts.verified[0],
+          "the runtime's counts are not its cycles'");
+
+  // Steps of two rows draft one token: the first step's logits.
+  const MtpHarness::Decoded one = run(drafting, prompt, kCount / 2, 2);
+  const MtpErrors first = mtpErrors(fixture, prompt, one);
+  report("depth 1 (steps of 2 rows)", one, first);
+  require(first.heads[0] && first.target < kMtpTolerance && first.head < kMtpTolerance,
+          "the MTP head's first step's logits left the FP64 reference");
+
+  // Greedy tokens without the head's weights or state, up to a near tie.
+  {
+    MtpHarness plain(*device, fixture, 0);
+    const MtpHarness::Decoded off = run(plain, prompt, kCount, 1);
+    require(off.cycles.size() == kCount, "a target without its MTP head laid more than its anchors");
+    for (const MtpHarness::Decoded *other : {&on, &one}) {
+      const size_t count = std::min(off.tokens.size(), other->tokens.size());
+      const size_t at = static_cast<size_t>(
+          std::mismatch(off.tokens.begin(), off.tokens.begin() + ptrdiff_t(count), other->tokens.begin()).first -
+          off.tokens.begin());
+      if (at == count) continue;
+      const auto reference = fixture.forward(joined(prompt, std::span(off.tokens).first(at)), {});
+      const double gap =
+          std::fabs(reference.logits.back()[off.tokens[at]] - reference.logits.back()[other->tokens[at]]);
+      require(gap < 2 * kMtpTolerance || reference.margins.back() < kMtpRoutingTie,
+              "token " + std::to_string(at) + " differs from the decode without the head, " + std::to_string(gap) +
+                  " apart in the FP64 reference: not a near tie");
+      std::cout << "    same tokens as without the head up to a near tie at token " << at << " (" << gap << " apart)\n";
+    }
+  }
+
+  // Past the ring: its oldest slots are written again, and the head attends
+  // its window alone.
+  {
+    std::vector<uint32_t> longPrompt = prompt;
+    while (longPrompt.size() < model::kNemotronMtpRing + 40)
+      longPrompt.push_back(nextToken(longPrompt.back(), fixture.layout.vocabularySize) ^ (longPrompt.size() % 7 == 0));
+    const MtpHarness::Decoded past = run(drafting, longPrompt, 12, 3);
+    const MtpErrors wrapped = mtpErrors(fixture, longPrompt, past);
+    report("past the ring", past, wrapped);
+    require(wrapped.heads[1] && wrapped.target < kMtpTolerance && wrapped.head < kMtpTolerance,
+            "the MTP head's logits past its ring left the FP64 reference");
+  }
+
+  // A restored state brings the head's whole state back, and the decode after
+  // it is the one without the restore, bit for bit.
+  {
+    constexpr uint32_t kPage = kv::kPageTokens;
+    std::vector<uint32_t> paged = prompt;
+    while (paged.size() < kPage + 20) paged.push_back(nextToken(paged.back(), fixture.layout.vocabularySize) ^ 1U);
+    const auto size = static_cast<uint32_t>(paged.size());
+    drafting.begin(id, paged, 16);
+    static_cast<void>(drafting.prefill(id, paged, 0, kPage));
+    const std::shared_ptr<const CompositeState> cached = drafting.runtime().snapshot(id);
+    require(cached != nullptr, "the MTP test's state was not cached");
+    static_cast<void>(drafting.prefill(id, paged, kPage, size));
+    const std::vector<uint8_t> state = drafting.state(id);
+    const MtpHarness::Decoded straight = drafting.decode(id, size, 16);
+    drafting.runtime().end(id++);
+    // Another prompt's rows fill the lane's pooled cells in between, both of
+    // them, so that a state left behind is not taken for a restored one.
+    static_cast<void>(run(drafting, prompt, 4));
+
+    const auto restored = [&](const std::shared_ptr<const CompositeState> &from) {
+      drafting.begin(id, paged, 16);
+      require(!drafting.runtime().beginRestore(id, kPage, from, true, {}), "a state in memory was read from a file");
+      drafting.runtime().setDraftContextPlan(id, planDraftContext(kPage, size, {}));
+      static_cast<void>(drafting.prefill(id, paged, kPage, size));
+      std::pair<std::vector<uint8_t>, MtpHarness::Decoded> out{drafting.state(id), {}};
+      out.second = drafting.decode(id, size, 16);
+      drafting.runtime().end(id++);
+      return out;
+    };
+    const auto [again, tokens] = restored(cached);
+    require(again == state, "a restored lane's MTP head state is not the one it was cached from");
+    require(tokens.tokens == straight.tokens && tokens.cycles.size() == straight.cycles.size() &&
+                tokens.cycles.back().head == straight.cycles.back().head,
+            "a restored lane's MTP head drafts other chains");
+
+    // A state captured inside a command's rows holds the rows before it.
+    drafting.begin(id, paged, 16);
+    metal::AllocationFailure refusal{};
+    auto reservation = drafting.runtime().reserveState(id, kPage, refusal);
+    require(reservation != nullptr, "no room for the MTP test's inside state");
+    const ModelStepResult whole = drafting.prefill(id, paged, 0, size, {{kPage, std::move(reservation)}});
+    require(whole.capturedStates.size() == 1, "a prompt captured no state inside its rows");
+    const std::vector<uint8_t> uncut = drafting.state(id);
+    drafting.runtime().end(id++);
+    static_cast<void>(run(drafting, prompt, 4));
+    drafting.begin(id, paged, 16);
+    require(!drafting.runtime().beginRestore(id, kPage, whole.capturedStates[0], true, {}), "a state in memory was read");
+    const std::vector<uint8_t> inside = drafting.state(id);
+    drafting.runtime().end(id++);
+    const uint64_t rows = uint64_t{kPage - 1} * fixture.layout.mtpKvWidth() * sizeof(uint16_t);
+    require(std::equal(inside.begin(), inside.begin() + ptrdiff_t(rows), uncut.begin()),
+            "a state captured inside a prompt does not hold the MTP head's rows before it");
+    std::cout << "    restore: the head's state and chains are those without it\n";
+  }
+
+  // Negative controls: a rejected row folded into the target's Mamba-2 state
+  // or kept in the head's ring must leave the references.
+  const MtpHarness::Decoded folded = run(drafting, prompt, kCount, std::nullopt, Break::FoldRejected);
+  const MtpErrors foldedErrors = mtpErrors(fixture, prompt, folded);
+  report("control, rejected rows folded", folded, foldedErrors);
+  require(foldedErrors.rejected && foldedErrors.target >= kMtpTolerance,
+          "folding rejected rows kept every row within the tolerance: the test cannot see a broken rollback");
+  const MtpHarness::Decoded kept = run(drafting, prompt, kCount, std::nullopt, Break::KeepRejectedInRing);
+  const MtpErrors keptErrors = mtpErrors(fixture, prompt, kept);
+  report("control, rejected row in the ring", kept, keptErrors);
+  require(keptErrors.rejected && keptErrors.head >= kMtpTolerance && keptErrors.target < kMtpTolerance,
+          "a rejected row in the head's ring kept its logits within the tolerance, or changed the target's");
+  std::cout << "PASS Nemotron-H MTP head (FP64 logits at both steps, depth 2 as without it, ring wrap, restore, "
+               "negative controls), "
+            << fixture.name << '\n';
+}
+
 } // namespace
 
+// METALLIB alone runs every suite, the MLX conversions' last; with mtp or
+// mtp-mlx the MTP head's alone, of the Hugging Face or the MLX checkpoint.
+// `references` in the metallib's place runs the MTP fixtures' FP64
+// references, which need no device.
 int main(int argc, char **argv) {
-  if (argc != 2) {
-    std::cerr << "usage: " << argv[0] << " METALLIB\n";
+  const std::string_view suite = argc == 3 ? argv[2] : "";
+  if (argc < 2 || argc > 3 || (argc == 3 && suite != "mtp" && suite != "mtp-mlx")) {
+    std::cerr << "usage: " << argv[0] << " METALLIB [mtp|mtp-mlx] | references\n";
     return 2;
   }
   @autoreleasepool {
     try {
+      if (argc == 2 && std::string_view(argv[1]) == "references") {
+        testSyntheticEndToEndRuntime(nullptr, std::nullopt, Mtp::Head);
+        testSyntheticEndToEndRuntime(nullptr, MixedBits{}, Mtp::Head);
+        return EXIT_SUCCESS;
+      }
       MetalBackend backend(argv[1]);
-      testMamba2PrefillAndNorm(backend);
-      testMamba2DecodeAndFold(backend);
-      testUngatedRelu2Moe(backend);
-      testNopeAttentionAndE5Norm(backend);
-      testSyntheticEndToEndRuntime(backend);
-      testSyntheticEndToEndRuntime(backend, MixedBits{});
+      if (suite.empty()) {
+        testMamba2PrefillAndNorm(backend);
+        testMamba2DecodeAndFold(backend);
+        testUngatedRelu2Moe(backend);
+        testNopeAttentionAndE5Norm(backend);
+        testSyntheticEndToEndRuntime(&backend);
+      }
+      if (suite != "mtp-mlx") testSyntheticEndToEndRuntime(&backend, std::nullopt, Mtp::Head);
+      if (suite.empty()) testSyntheticEndToEndRuntime(&backend, MixedBits{});
+      if (suite != "mtp") testSyntheticEndToEndRuntime(&backend, MixedBits{}, Mtp::Head);
       return EXIT_SUCCESS;
     } catch (const std::exception &error) {
       std::cerr << "FAIL nemotron-h-metal: " << error.what() << '\n';

@@ -15,6 +15,8 @@
 
 namespace splash::model {
 
+class QwenTarget;
+
 // What tests impose on a Runtime beyond its serving API. Only the
 // instrumented build of Runtime.cpp (SPLASH_RUNTIME_INSTRUMENTATION) defines
 // these; production binaries never link it.
@@ -66,6 +68,18 @@ public:
   // a bit a row of its rows from its first (metal/abi/VerifyTree.h): a chain
   // of r rows is its first r bits; until the next command that selects.
   [[nodiscard]] static uint32_t lastRetainedRows(const Runtime &runtime, uint32_t lane);
+  // Those rows' tokens: the anchor's, then of a chain its tokens in order, a
+  // chain the target's own head drafted among them.
+  [[nodiscard]] static std::span<const uint32_t> lastVerifyTokens(const Runtime &runtime, uint32_t lane);
+  // The target the runtime drives, for what a family's own target tells of
+  // its last command (NemotronHTarget::mtpHead).
+  [[nodiscard]] static const QwenTarget &target(const Runtime &runtime);
+  // Resident request `requestId`'s auxiliary state after its last command
+  // (GdnStateLayout::auxiliaryBytes), which its next command reads: a test
+  // may write it between the two.
+  [[nodiscard]] static metal::MetalBuffer auxiliaryState(const Runtime &runtime, uint64_t requestId);
+  // What the target's own head drafted for the requests that ended.
+  [[nodiscard]] static HeadDraftCounts headTotals(const Runtime &runtime);
   // Every later decode step of a runtime takes `rows` rows, at most a verify
   // block's a lane and at least a row a lane, each of them verified but
   // those past an anchor estimated below `floor` (VerifyRowsParams), in

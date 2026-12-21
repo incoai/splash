@@ -5809,6 +5809,21 @@ uint32_t RuntimeInstrumentation::lastVerifyRows(const Runtime &runtime, uint32_t
   return runtime.impl_->laneRows(lane).rows;
 }
 
+std::span<const uint32_t> RuntimeInstrumentation::lastVerifyTokens(const Runtime &runtime, uint32_t lane) {
+  const ops::LaneRows rows = runtime.impl_->laneRows(lane);
+  return {contents<uint32_t>(runtime.impl_->decodeArena->all(DecodeTensor::InputTokens), "verify input tokens") +
+              rows.first,
+          rows.rows};
+}
+
+const QwenTarget &RuntimeInstrumentation::target(const Runtime &runtime) { return *runtime.impl_->targetModel; }
+
+MetalBuffer RuntimeInstrumentation::auxiliaryState(const Runtime &runtime, uint64_t requestId) {
+  return runtime.impl_->states.current(runtime.impl_->requests.at(requestId).stateLane).auxiliary;
+}
+
+HeadDraftCounts RuntimeInstrumentation::headTotals(const Runtime &runtime) { return runtime.impl_->headTotals; }
+
 uint32_t RuntimeInstrumentation::lastRetainedRows(const Runtime &runtime, uint32_t lane) {
   return *contents<uint32_t>(runtime.impl_->decodeArena->get(lane, DecodeTensor::RetainedRows), "retained rows");
 }
