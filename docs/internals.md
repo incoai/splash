@@ -1934,9 +1934,33 @@ packed codes (`kernels/common/glimmer_int8.h`): the quantizer writes each 32-row
 consecutive input quads of four rows a word, so a lane's eight weight bytes, as the plane holds
 them, meet their inputs in one K32 product a fragment. af4g64 loads a lane's codes as one vector
 a group, and a mixed affine QKV runs one quantization and a dispatch a format. Every output is
-the stock kernels' bits. Q6_K, Q5_K, af6g64 and mixed GGUF projections keep the stock plans:
-their int8 walks measured slower than the bf16 tile, at 2,048 rows or below 512. Decode and
-bf16 activations keep the stock plans too, and no other model opts in.
+the stock kernels' bits.
+
+Its projections of Q4_K (of eight scale and minimum pairs a block, as Unsloth's files hold it),
+IQ3_S, IQ3_XXS, Q3_K, Q2_K, Q4_0, Q4_1, Q5_0 and IQ2_XXS alone, in any mix of them, take a
+K-quant walk of their own (`GlimmerKQuant`): each lane decodes its four columns' plane records
+into int8 weight codes in registers, exactly, from the image the loader writes and with no
+second copy, and runs one K32 product a 32-input block. IQ3_S and IQ3_XXS look their grids up,
+and IQ3_XXS and IQ2_XXS their 7-bit sign indices, in a table in threadgroup memory. Each
+block's int32 sums fold into FP32 with the rows' scales times the column's block coefficient.
+Q3_K's code `-(sc - 32)(q - 4)` and Q2_K's `sc q` hold a 16-input sub-block's scale and fit
+int8, so a 64-input group chains in int32 and folds once. A minimum (Q4_K's `-dmin mn`, Q4_1's
+`m`, Q2_K's per 16 inputs) enters once a superblock as a half x half -> float product of the
+minimums, exact halves, against the rows' scales times their blocks' code sums, carried as a
+high and a low half. The quantizer writes the codes in the order the walk reads: the packed
+tiles, the 4-bit linear formats' nibble order with each 32-input block's code sums
+(`gguf_prefill_int8_quantize_nibble`), or Q2_K's packed tiles with each 16-input block's
+(`gguf_prefill_int8_quantize_sixteens`, a second span of the scales in the scratch,
+`LinearConfig::int8Sixteens`); a projection whose formats read two orders, UD-Q2_K_XL's QKV of
+Q4_K and IQ3_XXS, quantizes its rows once for each. Each threadgroup holds one row tile, and
+each segment runs an inlined copy of the walk on its planes: reached through planes selected at
+run time, Q3_K's took 15% more. On the 64-core M5 Ultra at 2,048 rows the walk took 9-22% less
+than the bf16 tile on Glimmer's projections (`gguf-projection-benchmark`, quantization
+included; `GGUF_PROJECTION_Q4K=pairs` keeps a Q4_K block's eight pairs), and 8-25% less at 512.
+Q6_K, NVFP4, Q5_K, Q5_1, IQ4_NL, IQ4_XS, MXFP4, IQ1_S, IQ1_M, IQ2_XS, IQ2_S, af6g64 and mixed
+projections with any of them keep the stock plans: their int8 walks measured within 4% of the
+bf16 tile, or their weights do not fit int8 exactly. Decode and bf16 activations keep the stock
+plans too, and no other model opts in.
 
 A MoE target's experts run on the same tile in such a chunk where every block's experts are
 resident, its routing is one the passes compile (one or two shared slices and SiLU's activation:

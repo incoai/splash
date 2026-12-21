@@ -260,6 +260,8 @@ void LinearPlan::requireConfiguration() const {
     throw std::invalid_argument("only a staged or column block gate/up of up to 32 rows runs gate and up in one pass");
   if (c.sixteenRows && (c.tile != LinearTile::GgufStaged || workload_.rows > 8))
     throw std::invalid_argument("only a staged block plan of at most 8 rows runs the 16-row tile");
+  if (c.int8Sixteens && c.tile != LinearTile::GgufPrefillInt8)
+    throw std::invalid_argument("only the int8 prefill tile takes 16-input code sums");
   if (c.decodeInt8 && (c.tile != LinearTile::GgufStaged || !decodeInt8TakesSplits(k, c.splits)))
     throw std::invalid_argument("only a staged block plan of whole PQ2_0 blocks per split runs int8 activations");
   if (trellis_) {
@@ -370,9 +372,10 @@ LinearScratchSize LinearPlan::scratchSize() const noexcept {
             config_.splits > 1 ? config_.splits * rows * n * sizeof(float) : 0,
             config_.splits > 1 ? uint64_t{n / GGUF_TILE_COLUMNS} * sizeof(uint32_t) : 0};
   }
-  // Int8 prefill: the codes and scales of the stored rows.
+  // Int8 prefill: the codes and scales of the stored rows, and their 16-input code sums where it takes them.
   if (config_.tile == LinearTile::GgufPrefillInt8)
-    return {gguf_prefill_int8_table_bytes(k, storageRows()), gguf_prefill_int8_scale_bytes(k, storageRows()), 0, 0};
+    return {gguf_prefill_int8_table_bytes(k, storageRows()),
+            (config_.int8Sixteens ? 2 : 1) * gguf_prefill_int8_scale_bytes(k, storageRows()), 0, 0};
   // Staged split-K: [split][row][column] fp32 partials over the tile's rows,
   // a one-pass gate/up's of both tensors, and one counter per column tile of
   // each row group (a tile covers every row of its group): 64 columns, 32 in
@@ -500,7 +503,8 @@ void Linear::addGguf(metal::CommandGraph &graph, const LinearBuffers &b,
     for (size_t first = 0; first < segments.size(); first += kFusedSegments) {
       addGguf(graph, part, p.segmentView(first, kFusedSegments), plan, nullptr);
       if (tile == LinearTile::GgufRegister) part.prepared = {b.input, LinearInput::Table16};
-      if (tile == LinearTile::GgufPrefillInt8) part.prepared = {b.input, LinearInput::Int8, p.packedInt8()};
+      if (tile == LinearTile::GgufPrefillInt8)
+        part.prepared = {b.input, LinearInput::Int8, p.segmentView(first, kFusedSegments).int8Order()};
     }
     return;
   }
@@ -705,27 +709,36 @@ void Linear::addGgufPrefillInt8(metal::CommandGraph &graph, const LinearBuffers 
   const uint32_t k = w.matrix.inputSize, storage = plan.storageRows(),
                  rowTiles = (w.rows + GGUF_PREFILL_INT8_ROWS - 1) / GGUF_PREFILL_INT8_ROWS;
   for (const QuantizedSegment &s : p.blocks().segments)
-    if (!quant_prefill_int8_format(s.formatId) && !p.q4kPrefill())
+    if (!quant_prefill_int8_format(s.formatId) && !p.q4kPrefill() && !p.glimmerKQuant(s.formatId))
       throw std::invalid_argument(std::string("the int8 prefill tile does not take ") + s.name() + " weights");
-  if (b.prepared.layout != LinearInput::Int8 || b.prepared.packedInt8 != p.packedInt8() ||
-      !b.prepared.source.sameView(b.input))
-    addGgufPrefillInt8Quantize(graph, b.input, b.scratch.input, b.scratch.sums, k, w.rows, storage, p.packedInt8());
+  // The codes in the scratch: the plan's before over the same rows (b.prepared), else none. A dispatch whose walk
+  // reads them in another order quantizes the rows again (a mixed Glimmer QKV of Q4_K and IQ3_XXS).
+  std::optional<Int8Order> held;
+  if (b.prepared.layout == LinearInput::Int8 && b.prepared.source.sameView(b.input)) held = b.prepared.int8;
   const std::string epilogue(1, epilogueSuffix(w.epilogue));
   for (const PrefillSegments &d : prefillSegments(p, w)) {
+    const Int8Order order = p.int8Order(d.formatId);
+    if (order == Int8Order::Sixteens && !plan.configuration().int8Sixteens)
+      throw std::invalid_argument("Glimmer's Q2_K takes a plan with 16-input code sums (LinearConfig::int8Sixteens)");
+    if (held != order)
+      addGgufPrefillInt8Quantize(graph, b.input, b.scratch.input, b.scratch.sums, k, w.rows, storage, order);
+    held = order;
     metal::BufferList bindings{b.scratch.input};
     bindings.insert(bindings.end(), d.planes.begin(), d.planes.end());
     bindings.insert(bindings.end(), {b.output, epilogueInput(b, w.epilogue), b.scratch.sums});
+    // Glimmer's K-quant walk runs one row tile a threadgroup, its stage sized for that alone.
+    const bool kquant = p.glimmerKQuant(d.formatId);
     // A simdgroup a tile: `stack` row tiles down one column, or one row tile of a column tile's.
-    const uint32_t stack = int8PrefillStack(calibration_, w.rows, d.columns, k, d.formatId),
+    const uint32_t stack = kquant ? 1 : int8PrefillStack(calibration_, w.rows, d.columns, k, d.formatId),
                    simdgroups = stack == 1 ? GGUF_PREFILL_INT8_SIMDGROUPS : stack,
                    groups = d.columns / GGUF_TILE_COLUMNS * GGUF_PREFILL_INT8_SIMDGROUPS * rowTiles / simdgroups;
-    // Muse Glimmer 1.5's Q8_0 and af4g64 walks (gguf_prefill_int8.metal); Q4_K and packed Q8_0 simdgroups each stage
-    // their coefficients in a slice of their own.
+    // Muse Glimmer 1.5's Q8_0, af4g64 and K-quant walks (gguf_prefill_int8.metal); Q4_K and packed Q8_0 simdgroups
+    // each stage their coefficients in a slice of their own.
     const bool packed = d.formatId == GGUF_FMT_Q80 && p.packedInt8(),
                vector = d.formatId == GGUF_FMT_AF4G64 && (p.glimmerFormats() & GlimmerAffine);
     if ((d.formatId == GGUF_FMT_Q4K || packed) && simdgroups > GGUF_PREFILL_INT8_MOST_SIMDGROUPS)
       throw std::logic_error("an int8 prefill threadgroup holds at most GGUF_PREFILL_INT8_MOST_SIMDGROUPS simdgroups");
-    const char *variant = packed ? "_packed" : vector ? "_vector" : "";
+    const char *variant = kquant ? "_glimmer" : packed ? "_packed" : vector ? "_vector" : "";
     graph.add(kernelInstance(std::string("gguf_prefill_int8_") + d.format + variant + "_" + epilogue,
                              plan.destination()),
               std::move(bindings),
@@ -1036,12 +1049,17 @@ FloatPlan Linear::floatPlan(uint32_t rows, const QuantizedSegment &segment) cons
 // GGUF_PREFILL_INT8_QUANTIZE_ROWS rows a threadgroup, a simdgroup a pair.
 void addGgufPrefillInt8Quantize(metal::CommandGraph &graph, const metal::MetalBuffer &input,
                                 const metal::MetalBuffer &codes, const metal::MetalBuffer &scales, uint32_t inputSize,
-                                uint32_t rows, uint32_t scaleStride, bool packed) {
+                                uint32_t rows, uint32_t scaleStride, Int8Order order) {
   constexpr uint32_t kGroups = 2 * GGUF_PREFILL_INT8_QUANTIZE_SIMDGROUPS, kRows = GGUF_PREFILL_INT8_QUANTIZE_ROWS;
   const uint32_t groups = inputSize / GGUF_PREFILL_INT8_GROUP;
+  const bool packed = order != Int8Order::Stock;
   if (packed && (scaleStride != prefillStorageRows(rows) || inputSize % GGUF_PREFILL_INT8_GROUP))
     throw std::invalid_argument("packed int8 rows require whole row tiles and activation groups");
-  graph.add(packed ? "gguf_prefill_int8_quantize_packed" : "gguf_prefill_int8_quantize", {input, codes, scales},
+  graph.add(order == Int8Order::Nibble     ? "gguf_prefill_int8_quantize_nibble"
+            : order == Int8Order::Sixteens ? "gguf_prefill_int8_quantize_sixteens"
+            : packed                       ? "gguf_prefill_int8_quantize_packed"
+                                           : "gguf_prefill_int8_quantize",
+            {input, codes, scales},
             GgufPrefillInt8QuantizeParams{inputSize, rows, scaleStride},
             {(groups + kGroups - 1) / kGroups, ((packed ? scaleStride : rows) + kRows - 1) / kRows, 1},
             {GGUF_PREFILL_INT8_QUANTIZE_SIMDGROUPS * 32, 1, 1});

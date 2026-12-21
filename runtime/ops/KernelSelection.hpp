@@ -49,6 +49,9 @@ struct UnitFormats final {
   // One projection at least is Muse Glimmer's verified uniform Q4_K
   // (Projection::q4kPrefill), of a shape a candidate (arena bounds).
   bool q4kPrefill = false;
+  // One projection at least is Muse Glimmer's Q2_K, whose int8 prefill plans take 16-input code sums
+  // (LinearConfig::int8Sixteens); of a shape, ProjectionShape::prefillInt8Sixteens.
+  bool prefillInt8Sixteens = false;
   bool operator==(const UnitFormats &) const = default;
 };
 // The formats of the projections of a plan (a gate/up plan's up and gate).

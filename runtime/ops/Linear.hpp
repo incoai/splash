@@ -67,10 +67,10 @@ void addGgufFloat(metal::CommandGraph &graph, metal::MetalBuffer input, std::spa
                   uint32_t rows, FloatOutput type);
 // The int8 prefill tile's input (gguf_prefill_int8_quantize): `rows` bf16
 // rows of `inputSize` as int8 activations (LinearInput::Int8), their scales
-// at row stride `scaleStride` (gguf_prefill_int8_scale_bytes).
+// at row stride `scaleStride` (gguf_prefill_int8_scale_bytes), in `order`.
 void addGgufPrefillInt8Quantize(metal::CommandGraph &graph, const metal::MetalBuffer &input,
                                 const metal::MetalBuffer &codes, const metal::MetalBuffer &scales, uint32_t inputSize,
-                                uint32_t rows, uint32_t scaleStride, bool packed = false);
+                                uint32_t rows, uint32_t scaleStride, Int8Order order = Int8Order::Stock);
 
 struct LinearMatrix final {
   uint32_t outputSize = 0;
@@ -372,6 +372,10 @@ struct LinearConfig final {
   // (gguf_decode_int8_pq20_m<rows>*) at the plan's storage rows, splits,
   // spread and passes.
   bool decodeInt8 = false;
+  // GgufPrefillInt8 of Muse Glimmer's Q2_K (Int8Order::Sixteens): the scratch's
+  // sums hold, past the scales, each row's 16-input code sums, a second span
+  // of the scales' size (gguf_prefill_int8_quantize_sixteens).
+  bool int8Sixteens = false;
   [[nodiscard]] constexpr bool validSplits() const noexcept {
     return splits && splits <= kMaximumSplits && !(splits & (splits - 1));
   }
@@ -452,7 +456,7 @@ void requireTableScratch(const LinearScratch &scratch, LinearInput layout, uint3
 struct PreparedInput final {
   metal::MetalBuffer source;
   LinearInput layout = LinearInput::Plain;
-  bool packedInt8 = false; // Muse Glimmer 1.5's packed Q8_0 codes (Projection::packedInt8)
+  Int8Order int8 = Int8Order::Stock; // the order of Int8's codes (Projection::int8Order)
 };
 
 class LinearPlan final {

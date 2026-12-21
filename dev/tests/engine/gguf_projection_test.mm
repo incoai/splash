@@ -127,6 +127,8 @@ std::mt19937 rng(42);
 // The int8-glimmer section runs the int8 prefill cases again with Muse Glimmer 1.5's walks
 // (Projection::enableGlimmerFormats) on every projection that has one.
 bool glimmerWalks = false;
+// The formats of Glimmer's K-quant walk (glimmerKQuantFormat): its Q4_K is of eight pairs a block, not uniform.
+constexpr Fmt kKQuant[] = {Q4K, IQ3S, IQ3XXS, Q3K, Q2K, Q40, Q41, Q50, IQ2XXS};
 int failures = 0;
 int sectionFailures = 0;
 
@@ -1792,7 +1794,7 @@ void int8Activations(MetalBackend &backend) {
     const Guarded packed(backend, gguf_prefill_int8_table_bytes(K, storage), kGuardByte),
                   meta(backend, gguf_prefill_int8_scale_bytes(K, storage), kGuardByte);
     CommandGraph transpose;
-    addGgufPrefillInt8Quantize(transpose, input.view, packed.view, meta.view, K, kRows, storage, true);
+    addGgufPrefillInt8Quantize(transpose, input.view, packed.view, meta.view, K, kRows, storage, Int8Order::Packed);
     static_cast<void>(backend.submitCommandAsync(transpose.dispatches()).wait());
     const auto *bytes = static_cast<const int8_t *>(packed.view.contents());
     const auto *fields = static_cast<const uint32_t *>(meta.view.contents());
@@ -1808,6 +1810,59 @@ void int8Activations(MetalBackend &backend) {
         }
       }
     if (!packed.intact() || !meta.intact()) fail("packed int8 quantizer wrote past storage");
+    // The nibble order: word 8h + 4u + x of a group's tile the inputs 32h + {4x + 2u, 16 + 4x + 2u, 4x + 2u + 1,
+    // 17 + 4x + 2u}, and the scale words' second half each row's two 32-input code sums as int16.
+    const Guarded nibbles(backend, gguf_prefill_int8_table_bytes(K, storage), kGuardByte),
+                  sums(backend, gguf_prefill_int8_scale_bytes(K, storage), kGuardByte);
+    CommandGraph nibble;
+    addGgufPrefillInt8Quantize(nibble, input.view, nibbles.view, sums.view, K, kRows, storage, Int8Order::Nibble);
+    static_cast<void>(backend.submitCommandAsync(nibble.dispatches()).wait());
+    const auto *nb = static_cast<const int8_t *>(nibbles.view.contents());
+    const auto *ns = static_cast<const uint32_t *>(sums.view.contents());
+    for (uint32_t r = 0; r < storage; ++r)
+      for (uint32_t g = 0; g < kGroups; ++g) {
+        const uint32_t row = 4 * (r % 8) + r / 8, index = g * 64 + row;
+        const uint32_t bits = r < kRows ? scale[2 * (g * kStorage + r)] : 0;
+        if (ns[index] != bits) fail("nibble activation scale or NaN marker differs");
+        if (bits == kNaNBits) continue;
+        const auto at = [&](uint32_t k) -> int { return r < kRows ? code[r * K + g * 64 + gguf_int8_rows_position(k)] : 0; };
+        int sum[2] = {};
+        for (uint32_t k = 0; k < 64; ++k) sum[k / 32] += at(k);
+        if (ns[index + 32] != ((uint32_t(sum[0]) & 0xFFFFu) | (uint32_t(sum[1]) << 16)))
+          fail("nibble activation code sums differ");
+        for (uint32_t w = 0; w < 16; ++w) {
+          const uint32_t h = w / 8, u = w / 4 % 2, x = w % 4, first = 32 * h + 4 * x + 2 * u;
+          const uint32_t inputs[4] = {first, first + 16, first + 1, first + 17};
+          for (uint32_t i = 0; i < 4; ++i)
+            if (nb[4 * (512 * g + 32 * w + row) + i] != at(inputs[i])) fail("nibble activation code differs");
+        }
+      }
+    if (!nibbles.intact() || !sums.intact()) fail("nibble int8 quantizer wrote past storage");
+    // The sixteens: the packed codes and scales, then each row's four 16-input code sums a group as int16.
+    const Guarded sixteenCodes(backend, gguf_prefill_int8_table_bytes(K, storage), kGuardByte),
+                  sixteenSums(backend, 2 * gguf_prefill_int8_scale_bytes(K, storage), kGuardByte);
+    CommandGraph sixteens;
+    addGgufPrefillInt8Quantize(sixteens, input.view, sixteenCodes.view, sixteenSums.view, K, kRows, storage,
+                               Int8Order::Sixteens);
+    static_cast<void>(backend.submitCommandAsync(sixteens.dispatches()).wait());
+    const auto *s16 = static_cast<const uint32_t *>(sixteenSums.view.contents());
+    if (std::memcmp(sixteenCodes.view.contents(), packed.view.contents(), gguf_prefill_int8_table_bytes(K, storage)))
+      fail("sixteens activation codes differ from the packed ones");
+    for (uint32_t r = 0; r < storage; ++r)
+      for (uint32_t g = 0; g < kGroups; ++g) {
+        const uint32_t row = 4 * (r % 8) + r / 8, index = g * 64 + row;
+        const uint32_t bits = r < kRows ? scale[2 * (g * kStorage + r)] : 0;
+        if (s16[index] != bits) fail("sixteens activation scale or NaN marker differs");
+        if (bits == kNaNBits) continue;
+        int sum[4] = {};
+        for (uint32_t k = 0; k < 64; ++k)
+          sum[k / 16] += r < kRows ? code[r * K + g * 64 + gguf_int8_rows_position(k)] : 0;
+        const uint32_t *at = s16 + uint64_t{storage / 32} * kGroups * 64 + (r / 32 * kGroups + g) * 64 + row % 32;
+        if (at[0] != ((uint32_t(sum[0]) & 0xFFFFu) | (uint32_t(sum[1]) << 16)) ||
+            at[32] != ((uint32_t(sum[2]) & 0xFFFFu) | (uint32_t(sum[3]) << 16)))
+          fail("sixteens activation code sums differ");
+      }
+    if (!sixteenCodes.intact() || !sixteenSums.intact()) fail("sixteens int8 quantizer wrote past storage");
   }
   section("int8 activations: 5 rows of K 1216 in storage of 8, each code at its byte and each group's scales bit for "
           "bit by the int8-activation rule, NaN scales for a NaN or an infinity, nothing past the rows");
@@ -1842,25 +1897,35 @@ void prefillInt8(MetalBackend &backend, const Linear &linear) {
     return;
   }
   constexpr LinearConfig kTile{.tile = LinearTile::GgufPrefill}, kInt8{.tile = LinearTile::GgufPrefillInt8};
+  // The int8 plan of a projection: Glimmer's Q2_K's takes its 16-input code sums.
+  const auto int8For = [&](const Projection &p) {
+    LinearConfig config = kInt8;
+    config.int8Sixteens = p.glimmerKQuantSixteens();
+    return config;
+  };
   const auto eligible = [&](const std::vector<const Tensor *> &parts, uint32_t columns) {
     const Projection stock = projection(parts, columns);
     Projection p = stock;
     p.enableQ4KPrefill();
     if (glimmerWalks) p.enableGlimmerFormats();
-    if (p.glimmerFormats() && (linear.plan(p, 2048).configuration().tile != LinearTile::GgufPrefillInt8 ||
+    if (p.glimmerFormats() && !p.q4kCandidate() &&
+        (linear.plan(p, 2048).configuration().tile != LinearTile::GgufPrefillInt8 ||
         linear.plan(p, 1, LinearEpilogue::None, nullptr, 2048).configuration().tile != LinearTile::GgufPrefillInt8))
       fail("a Glimmer walk lost the int8 plan or its compact read");
-    // Production runs the tile where the chunk fills enough of its grid (q4kInt8Fills), else the stock plan.
-    if (parts.front()->format == Q4K)
+    // Production runs the tile where the chunk fills enough of its grid (q4kInt8Fills), else the stock plan: uniform
+    // Q4_K, and Glimmer's of eight pairs a block alike.
+    if (p.q4kCandidate() && !p.q4kPrefill() && !p.glimmerKQuant(Q4K))
+      fail("Q4_K took neither the uniform schedule nor Glimmer's walk");
+    if (p.q4kCandidate())
       for (const uint32_t rows : {65u, 136u, 2048u}) {
         const bool fills = q4kInt8Fills(linear.calibration(), {{p.outputSize, p.inputSize}, rows});
         const auto selected = [&](const LinearPlan &plan) {
           return fills ? plan.configuration().tile == LinearTile::GgufPrefillInt8
                        : plan.configuration() == linear.plan(stock, rows).configuration();
         };
-        if (!p.q4kPrefill() || !selected(linear.plan(p, rows)) ||
+        if (!selected(linear.plan(p, rows)) ||
             !selected(linear.plan(p, 1, LinearEpilogue::None, nullptr, rows)))
-          fail("uniform Q4_K failed the production prefill selection or compact read");
+          fail("Q4_K failed the production prefill selection or compact read");
       }
     return p;
   };
@@ -1891,7 +1956,9 @@ void prefillInt8(MetalBackend &backend, const Linear &linear) {
   const auto checkShapes = [&](const Outcome &o, const Linear &shaped, uint32_t rows, uint32_t K,
                                const std::string &name) {
     for (const Int8Gemm &gemm : o.int8Gemms) {
-      const uint32_t stack = int8PrefillStack(shaped.calibration(), rows, gemm.columns, K, gemm.formatId),
+      // Glimmer's K-quant walk runs one row tile a threadgroup.
+      const bool kquant = gemm.pipeline.find("_glimmer_") != std::string::npos;
+      const uint32_t stack = kquant ? 1 : int8PrefillStack(shaped.calibration(), rows, gemm.columns, K, gemm.formatId),
                      walk = std::max(int8PrefillWalk(shaped.calibration(), rows, K), stack);
       if (gemm.walk != walk || gemm.stack != stack ||
           gemm.threads != (stack == 1 ? GGUF_PREFILL_INT8_SIMDGROUPS : stack) * 32)
@@ -1906,7 +1973,8 @@ void prefillInt8(MetalBackend &backend, const Linear &linear) {
                          uint32_t rows, bool outliers, const std::string &what) {
     const uint32_t K = p.inputSize, columns = p.outputSize, covered = segmentColumns(parts);
     const LinearWorkload w{{columns, K}, rows, epilogue};
-    const LinearPlan plan = Linear::plan(w, kInt8, FloatOutput::BFloat16);
+    const LinearConfig int8 = int8For(p);
+    const LinearPlan plan = Linear::plan(w, int8, FloatOutput::BFloat16);
     const uint32_t storage = plan.storageRows();
     std::vector<float> x = activations(Inputs::Dense, storage, K);
     if (outliers)
@@ -1934,7 +2002,7 @@ void prefillInt8(MetalBackend &backend, const Linear &linear) {
     // A plain chunk's fp32 instance writes the sums its bf16 instance rounds (LinearPlan::sums), whose error the
     // checks below bound.
     const auto sums = [&](const Linear &on, const std::string &label) {
-      return floatOutput(backend, on, Linear::plan(w, kInt8, FloatOutput::Float32), p, storageRows(x, K, rows, storage),
+      return floatOutput(backend, on, Linear::plan(w, int8, FloatOutput::Float32), p, storageRows(x, K, rows, storage),
                          out, [](uint64_t) { return Interval{-INFINITY, INFINITY}; }, covered, label);
     };
     const std::vector<uint32_t> fp32 = epilogue == LinearEpilogue::None ? sums(linear, name) : std::vector<uint32_t>{};
@@ -1970,15 +2038,23 @@ void prefillInt8(MetalBackend &backend, const Linear &linear) {
       });
     };
     std::set<Fmt> formats;
-    for (const Tensor *t : parts) formats.insert(t->format);
-    if (dispatches(false) != 1 || size_t(dispatches(true)) != formats.size())
+    // A quantization each time the code order of the next format's dispatch changes (Projection::int8Order).
+    std::optional<Int8Order> order;
+    long quantizations = 0;
+    for (const Tensor *t : parts)
+      if (formats.insert(t->format).second && order != p.int8Order(t->format)) {
+        order = p.int8Order(t->format);
+        ++quantizations;
+      }
+    if (dispatches(false) != quantizations || size_t(dispatches(true)) != formats.size())
       fail(name + ": ran " + std::to_string(dispatches(false)) + " quantizations and " +
            std::to_string(dispatches(true)) + " GEMM dispatches for " + std::to_string(formats.size()) + " formats");
     if (parts.size() > 1) {
       uint32_t offset = 0;
       for (const Tensor *t : parts) {
-        const LinearPlan own = Linear::plan({{t->N, K}, rows, epilogue}, kInt8, FloatOutput::BFloat16);
-        const Outcome segment = run(backend, linear, own, eligible({t}, t->N), nullptr,
+        const Projection alone = eligible({t}, t->N);
+        const LinearPlan own = Linear::plan({{t->N, K}, rows, epilogue}, int8For(alone), FloatOutput::BFloat16);
+        const Outcome segment = run(backend, linear, own, alone, nullptr,
                                     storageRows(x, K, rows, own.storageRows()), aux, kPoisonNaN, t->N,
                                     name + " " + fmtName(t->format) + " alone");
         for (uint32_t r = 0; r < rows; ++r)
@@ -2024,7 +2100,7 @@ void prefillInt8(MetalBackend &backend, const Linear &linear) {
       fail(name + ": rows past the chunk written");
     for (const uint32_t last : {1u, 4u}) {
       const LinearPlan part =
-          Linear::plan({w.matrix, last, epilogue}, kInt8, FloatOutput::BFloat16);
+          Linear::plan({w.matrix, last, epilogue}, int8, FloatOutput::BFloat16);
       const auto tail = [&](const std::vector<float> &values, uint32_t width) {
         const auto end = values.begin() + uint64_t{rows} * width;
         return storageRows(std::vector<float>(end - uint64_t{last} * width, end), width, last, part.storageRows());
@@ -2146,6 +2222,27 @@ void prefillInt8(MetalBackend &backend, const Linear &linear) {
       });
     }
   }
+  // Muse Glimmer 1.5's K-quant walk (glimmer_int8.h) against the CPU reference decoder: each format at every
+  // epilogue over 224-, 136- and 65-row chunks with and without outliers, Glimmer's inputs and three segments fused.
+  if (glimmerWalks)
+    for (const Fmt f : kKQuant) {
+      if (!testedFormat(f)) continue;
+      const std::string label = std::string("Glimmer K-quant ") + fmtName(f);
+      const Tensor t = tensor(backend, f, 256, 1024);
+      const Projection p = eligible({&t}, t.N);
+      if (p.glimmerFormats() != GlimmerKQuant || !p.glimmerKQuant(f)) fail(label + " missed its walk");
+      for (const LinearEpilogue e : {LinearEpilogue::None, LinearEpilogue::Residual, LinearEpilogue::UpWithGate})
+        for (const uint32_t rows : {224u, 136u, 65u})
+          for (const bool outliers : {false, true}) chunk(p, {&t}, e, rows, outliers, label);
+      for (const uint32_t K : {4096u, 6656u, 19968u}) {
+        const Tensor deep = tensor(backend, f, 128, K);
+        chunk(eligible({&deep}, deep.N), {&deep}, LinearEpilogue::Residual, 136, false, label);
+      }
+      const Tensor b = tensor(backend, f, 128, 1024), c = tensor(backend, f, 192, 1024);
+      const std::vector<const Tensor *> parts{&t, &b, &c};
+      chunk(eligible(parts, segmentColumns(parts) + kPadding), parts, LinearEpilogue::None, 168, false,
+            label + " fused");
+    }
   // Q8_0 at K 320, five 64-input groups, no multiple of 256: Flash-Next's hyper-connection up projection takes 320
   // inputs in Q8_0.
   {
@@ -2181,6 +2278,9 @@ void prefillInt8(MetalBackend &backend, const Linear &linear) {
   if (glimmerWalks) {
     mixed(Fmt(GGUF_FMT_AF5G64), Fmt(GGUF_FMT_AF4G64), Fmt(GGUF_FMT_AF5G64), Fmt(GGUF_FMT_AF5G64));
     mixed(Fmt(GGUF_FMT_AF4G64), Fmt(GGUF_FMT_AF4G64), Fmt(GGUF_FMT_AF5G64), Fmt(GGUF_FMT_AF4G64));
+    // UD-Q2_K_XL's Q4_K queries, keys and values beside IQ3_XXS gates: a quantization in each code order.
+    mixed(Q4K, IQ3XXS, Q4K, Q4K);
+    mixed(IQ3S, Q4K, IQ3XXS, Q40);
   }
   // A SwiGLU's up after its gate over the same rows takes the codes and scales the gate's plan left in the scratch
   // (LinearInput::Int8): it quantizes nothing itself and writes the bits of its plan run alone, an affine gate's
@@ -2188,11 +2288,14 @@ void prefillInt8(MetalBackend &backend, const Linear &linear) {
   std::vector<std::pair<uint32_t, uint32_t>> pairs{
       {GGUF_FMT_AF4G64, GGUF_FMT_AF5G64}, {GGUF_FMT_Q80, GGUF_FMT_AF4G64}, {GGUF_FMT_AF4G64, GGUF_FMT_Q80},
       {GGUF_FMT_AF8G64, GGUF_FMT_AF4G64}, {GGUF_FMT_Q4K, GGUF_FMT_Q4K}};
-  if (glimmerWalks) pairs.emplace_back(GGUF_FMT_Q80, GGUF_FMT_Q80);
+  if (glimmerWalks)
+    pairs.insert(pairs.end(), {{GGUF_FMT_Q80, GGUF_FMT_Q80}, {GGUF_FMT_IQ3S, GGUF_FMT_Q4K}, {GGUF_FMT_Q4K, GGUF_FMT_Q41},
+                               {GGUF_FMT_IQ3XXS, GGUF_FMT_IQ2XXS}, {GGUF_FMT_Q80, GGUF_FMT_IQ3S}});
   for (const auto [gateFormat, upFormat] : pairs) {
     constexpr uint32_t N = 256, K = 1024, kRows = 168;
-    const Tensor gateTensor = tensor(backend, Fmt(gateFormat), N, K, true),
-                 upTensor = tensor(backend, Fmt(upFormat), N, K, true);
+    // Glimmer's walks take Q4_K of eight pairs a block.
+    const Tensor gateTensor = tensor(backend, Fmt(gateFormat), N, K, !glimmerWalks),
+                 upTensor = tensor(backend, Fmt(upFormat), N, K, !glimmerWalks);
     const Projection gate = eligible({&gateTensor}, N), up = eligible({&upTensor}, N);
     const std::string pair = std::string("int8 SwiGLU ") + fmtName(Fmt(gateFormat)) + "/" + fmtName(Fmt(upFormat));
     const LinearPlan gatePlan =
@@ -2218,8 +2321,8 @@ void prefillInt8(MetalBackend &backend, const Linear &linear) {
     static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
     const auto refreshed = std::count_if(graph.dispatches().begin() + gateDispatches, graph.dispatches().end(),
         [](const ComputeDispatch &d) { return d.pipelineName.starts_with("gguf_prefill_int8_quantize"); });
-    if (codes.layout != LinearInput::Int8 || codes.packedInt8 != gate.packedInt8() ||
-        refreshed != int(gate.packedInt8() != up.packedInt8()))
+    if (codes.layout != LinearInput::Int8 || codes.int8 != gate.int8Order() ||
+        refreshed != int(gate.int8Order() != up.int8Order()))
       fail(pair + ": wrong reuse of the gate's activation layout");
     const Outcome alone = run(backend, linear, upPlan, up, nullptr, x, gateOutput.halves(), kPoisonNaN, N,
                               pair + " up alone");
@@ -2236,19 +2339,23 @@ void prefillInt8(MetalBackend &backend, const Linear &linear) {
       "the int8 prefill tile runs no gate/up pair", "int8 prefill: a gate/up plan on the tile was not refused");
   // A NaN in one row's inputs and an infinity in another's leave those rows' outputs not finite, on this tile as on
   // the bf16 tile, and every other row's as they were.
-  for (const Fmt f : formats) {
+  std::vector<std::pair<Fmt, bool>> nonFinite;
+  for (const Fmt f : formats) nonFinite.emplace_back(f, true);
+  if (glimmerWalks)
+    for (const Fmt f : kKQuant) nonFinite.emplace_back(f, false);
+  for (const auto [f, uniform] : nonFinite) {
     if (!testedFormat(f)) continue;
     constexpr uint32_t K = 1024, kRows = 136, kNaNRow = 3, kInfiniteRow = 70;
-    const Tensor t = tensor(backend, f, 256, K, true);
+    const Tensor t = tensor(backend, f, 256, K, uniform);
     const Projection p = eligible({&t}, t.N);
-    for (const LinearConfig config : {kInt8, kTile}) {
+    for (const LinearConfig config : {int8For(p), kTile}) {
       const LinearWorkload w{{t.N, K}, kRows, LinearEpilogue::Residual};
       const LinearPlan plan = Linear::plan(w, config, FloatOutput::BFloat16);
       const uint32_t storage = plan.storageRows();
       std::vector<float> x = activations(Inputs::Dense, storage, K);
       const std::vector<uint16_t> aux = storageRows(residuals(storage, t.N), t.N, storage, storage);
       const std::string label =
-          std::string(fmtName(f)) + (config == kInt8 ? " int8" : " bf16 tile") + " non-finite inputs";
+          std::string(fmtName(f)) + (config != kTile ? " int8" : " bf16 tile") + " non-finite inputs";
       const Outcome clean =
           run(backend, linear, plan, p, nullptr, storageRows(x, K, kRows, storage), aux, kPoisonNaN, t.N, label);
       x[uint64_t{kNaNRow} * K + 5] = std::numeric_limits<float>::quiet_NaN();
@@ -2270,7 +2377,7 @@ void prefillInt8(MetalBackend &backend, const Linear &linear) {
   for (const uint32_t walk : {4u, 8u, 16u})
     if (!walked[walk] && std::getenv("SPLASH_TEST_FORMATS") == nullptr)
       fail("int8 prefill: no chunk walked " + std::to_string(walk) + " row tiles");
-  const char *walks = glimmerWalks ? "int8 prefill, Glimmer walks (packed q80, vector af4g64)" : "int8 prefill";
+  const char *walks = glimmerWalks ? "int8 prefill, Glimmer walks (packed q80, vector af4g64, K-quant)" : "int8 prefill";
   section(std::string(walks) +
           ": uniform Q4_K, af4g64, af5g64, af8g64, q80, af4g64 fused with af5g64, af8g64 and q80, K 1024 and 5120 (q80 "
           "320 too), "
@@ -2313,7 +2420,9 @@ void glimmerInt8Grids(MetalBackend &backend, const Linear &linear) {
                           p, nullptr, input, aux, kPoisonNaN, n, label + " bf16");
     if (got.int8Gemms.size() != 1) fail(label + ": missing GEMM");
     const auto &name = got.int8Gemms.front().pipeline;
-    if (!name.starts_with(std::string("gguf_prefill_int8_") + (f == Q80 ? "q80_packed_" : "af4g64_vector_")))
+    const std::string walk = f == Q80 ? "q80_packed_" : f == GGUF_FMT_AF4G64 ? "af4g64_vector_"
+                                                                            : std::string(fmtName(f)) + "_glimmer_";
+    if (!name.starts_with("gguf_prefill_int8_" + walk))
       fail(label + ": unexpected pipeline " + name);
     double error = 0, baseline = 0, energy = 0, rounded = 0;
     std::vector<float> weights(k), coded(k);
@@ -2340,10 +2449,13 @@ void glimmerInt8Grids(MetalBackend &backend, const Linear &linear) {
       }
     }
     if (!(error <= baseline + 1e-4 * energy && rounded <= 1.25 * 1.25 * baseline))
-      fail(label + ": full grid exceeds the int8 RMS bounds");
+      fail(label + ": full grid exceeds the int8 RMS bounds: error " + std::to_string(error / energy) + ", bf16 tile's " +
+           std::to_string(baseline / energy) + ", from the rounded inputs " + std::to_string(rounded / energy));
     section("Glimmer 2048 rows: " + label + " " + name + " within both RMS bounds");
   };
-  for (Fmt f : {Q80, Fmt(GGUF_FMT_AF4G64)}) {
+  std::vector<Fmt> walks{Q80, Fmt(GGUF_FMT_AF4G64)};
+  walks.insert(walks.end(), std::begin(kKQuant), std::end(kKQuant));
+  for (Fmt f : walks) {
     if (!testedFormat(f)) continue;
     grid(f, 8704, 6656, LinearEpilogue::None);
     grid(f, 6656, 4096, LinearEpilogue::None);

@@ -218,7 +218,8 @@ void int8ActivationsSetting() {
   }
 }
 
-// Muse Glimmer 1.5's walks (Projection::enableGlimmerFormats): Q8_0 alone and affine groups of 64 alone take them,
+// Muse Glimmer 1.5's walks (Projection::enableGlimmerFormats): Q8_0 alone, affine groups of 64 alone and the K-quant
+// walk's formats alone take them,
 // reserved and live plans pick the same scratch sizes without reading weight bytes, compact reads and leading inputs
 // keep them, and bf16 activations, decode and every other format or mix keep the stock plans.
 void glimmerFormatPlans() {
@@ -270,11 +271,34 @@ void glimmerFormatPlans() {
   check(weights(6656, {{GGUF_FMT_AF5G64, 4096}, {GGUF_FMT_AF4G64, 4096}, {GGUF_FMT_AF5G64, 256},
                        {GGUF_FMT_AF5G64, 256}}),
         GlimmerAffine, true);
+  // The K-quant walk: each of its formats alone and mixed, as UD-Q2_K_XL's QKV mixes Q4_K and IQ3_XXS.
+  for (uint32_t f : {GGUF_FMT_Q4K, GGUF_FMT_IQ3S, GGUF_FMT_IQ3XXS, GGUF_FMT_Q3K, GGUF_FMT_Q2K, GGUF_FMT_Q40,
+                     GGUF_FMT_Q41, GGUF_FMT_Q50, GGUF_FMT_IQ2XXS})
+    for (auto [n, k] : {LinearMatrix{8704, 6656}, {6656, 4096}, {19968, 6656}, {6656, 19968}})
+      check(weights(k, {{f, n}}), GlimmerKQuant, false);
+  check(weights(6656, {{GGUF_FMT_Q4K, 4096}, {GGUF_FMT_IQ3XXS, 4096}, {GGUF_FMT_Q4K, 256}, {GGUF_FMT_Q4K, 256}}),
+        GlimmerKQuant, false);
+  // Q2_K's plans take 16-input code sums, a second span of scales, in the reserved arena too.
+  {
+    auto q2k = weights(6656, {{GGUF_FMT_Q2K, 19968}});
+    const auto stock = q2k.shape();
+    q2k.enableGlimmerFormats();
+    const Linear on(device(10), Int8Activations::On, StepKind::Prefill);
+    const auto plan = on.plan(q2k, 2048);
+    require(plan.configuration().int8Sixteens && q2k.shape().prefillInt8Sixteens && !stock.prefillInt8Sixteens &&
+                plan.scratchSize().sums == 2 * gguf_prefill_int8_scale_bytes(6656, 2048) &&
+                on.scratchSize(q2k.shape(), 2048).sums >= plan.scratchSize().sums,
+            "Glimmer's Q2_K plans no 16-input code sums");
+  }
   for (auto parts : {std::initializer_list<std::pair<uint32_t, uint32_t>>{{GGUF_FMT_Q6K, 6656}},
                      {{GGUF_FMT_Q5K, 6656}},
                      {{GGUF_FMT_AF4G64, 8192}, {GGUF_FMT_AF5G64, 256}, {GGUF_FMT_AF6G64, 256}},
                      {{GGUF_FMT_Q80, 4096}, {GGUF_FMT_Q6K, 4096}, {GGUF_FMT_Q80, 256}, {GGUF_FMT_Q80, 256}},
-                     {{GGUF_FMT_Q80, 4096}, {GGUF_FMT_AF4G64, 4096}}}) {
+                     {{GGUF_FMT_Q80, 4096}, {GGUF_FMT_AF4G64, 4096}},
+                     {{GGUF_FMT_Q4K, 4096}, {GGUF_FMT_Q6K, 4096}},
+                     {{GGUF_FMT_IQ3S, 4096}, {GGUF_FMT_Q80, 4096}},
+                     {{GGUF_FMT_IQ2XS, 6656}},
+                     {{GGUF_FMT_IQ4XS, 6656}}}) {
     auto other = weights(6656, parts);
     const bool stock = other.shape().prefillInt8Formats;
     other.enableGlimmerFormats();

@@ -120,6 +120,66 @@ GGUF_PREFILL_INT8_FORMAT(GGUF_FMT_Q4K, q4k)
 GGUF_PREFILL_WALK(GGUF_FMT_Q80, q80_packed, PackedQ80)
 GGUF_PREFILL_WALK(GGUF_FMT_AF4G64, af4g64_vector, VectorAffine)
 #undef GGUF_PREFILL_WALK
+// Muse Glimmer 1.5's K-quant walk (glimmer_int8.h): one row tile a threadgroup (GGUF_PREFILL_INT8_SIMDGROUPS
+// simdgroups across its column tile, stack 1), each format's table filled first. Each segment runs its own inlined
+// copy of the walk on its planes as kernel arguments: through planes selected at run time the walk took up to 15%
+// more (Q3_K).
+template <class D, GgufEpilogue Ep, class Out>
+inline void glimmer_kq_walk(device const char *codes, device const float2 *scales, device const uchar *w0,
+                            device const uchar *w1, device const uchar *meta, device Out *output,
+                            device const bfloat *aux, PrefillInt8Shape shape, uint2 tile, ushort lane,
+                            threadgroup uint *own, threadgroup const uint *table) {
+  if constexpr (is_same_v<D, GlimmerQ2K>)
+    glimmer_q2k_tile<Ep>(codes, scales,
+                         (device const uint *)scales + ulong(shape.storage_rows / 32) * (shape.input_size / 64) * 64,
+                         w0, meta, output, aux, shape, tile, lane, own);
+  else if constexpr (GlimmerChain<D>::value)
+    glimmer_q3k_tile<Ep>(codes, scales, w0, w1, meta, output, aux, shape, tile, lane, own);
+  else
+    glimmer_kq_tile<D, Ep>(codes, scales, w0, w1, meta, output, aux, shape, tile, lane, own, table);
+}
+#define GLIMMER_KQ_KERNEL(f, D, ep, Ep, Out)                                                                           \
+  kernel void gguf_prefill_int8_##f##_glimmer_##ep(                                                                    \
+      device const char *codes [[buffer(0)]], GGUF_SEGMENTS, device Out *output [[buffer(10)]],                        \
+      device const bfloat *aux [[buffer(11)]], device const float2 *scales [[buffer(12)]],                             \
+      constant GgufPrefillInt8Params &params [[buffer(13)]], uint2 tid [[threadgroup_position_in_grid]],               \
+      ushort lane [[thread_index_in_simdgroup]], ushort simd_group [[simdgroup_index_in_threadgroup]],                 \
+      ushort place [[thread_index_in_threadgroup]]) {                                                                 \
+    threadgroup uint table[D::Table ? D::Table : 1];                                                                   \
+    if constexpr (D::Table) glimmer_kq_table<D>(table, place, GGUF_PREFILL_INT8_THREADS);                             \
+    constant GgufPrefillSegmentsParams &p = params.segments;                                                           \
+    const uint width = GGUF_TILE_COLUMNS, rows = (p.rows + GGUF_PREFILL_INT8_ROWS - 1) / GGUF_PREFILL_INT8_ROWS,       \
+               groups[3] = {p.cols[0] / width * rows, p.cols[1] / width * rows, p.cols[2] / width * rows},             \
+               at = tid.y * GGUF_PREFILL_INT8_GRID + tid.x;                                                            \
+    if (at >= groups[0] + groups[1] + groups[2]) return;                                                               \
+    GGUF_SEGMENT_INDEX(at, groups, 1u);                                                                                \
+    const uint2 group = prefill_int8_walk(local, uint2(p.cols[s] / width, rows), params.walk);                         \
+    const PrefillInt8Shape shape{p.input_size, p.rows, params.storage_rows, p.out_stride, p.offset[s],                 \
+                                 params.plane_input_size};                                                             \
+    const uint2 tile(group.x * GGUF_PREFILL_INT8_SIMDGROUPS + simd_group, group.y);                                    \
+    threadgroup uint stage[GGUF_PREFILL_INT8_SIMDGROUPS * GLIMMER_KQ_STAGE_WORDS(D)];                                  \
+    threadgroup uint *own = stage + simd_group * GLIMMER_KQ_STAGE_WORDS(D);                                            \
+    if (s == 0)                                                                                                        \
+      glimmer_kq_walk<D, Ep>(codes, scales, w0a, w1a, ma, output, aux, shape, tile, lane, own, table);                \
+    else if (s == 1)                                                                                                   \
+      glimmer_kq_walk<D, Ep>(codes, scales, w0b, w1b, mb, output, aux, shape, tile, lane, own, table);                \
+    else                                                                                                               \
+      glimmer_kq_walk<D, Ep>(codes, scales, w0c, w1c, mc, output, aux, shape, tile, lane, own, table);                \
+  }
+#define GLIMMER_KQ_FORMAT(f, D)                                                                                        \
+  GLIMMER_KQ_KERNEL(f, D, a, EpNone, bfloat) GLIMMER_KQ_KERNEL(f, D, a_f32, EpNone, float)                             \
+  GLIMMER_KQ_KERNEL(f, D, r, EpResidual, bfloat) GLIMMER_KQ_KERNEL(f, D, g, EpUpWithGate, bfloat)
+GLIMMER_KQ_FORMAT(q4k, GlimmerQ4K)
+GLIMMER_KQ_FORMAT(iq3s, GlimmerIQ3S)
+GLIMMER_KQ_FORMAT(iq3xxs, GlimmerIQ3XXS)
+GLIMMER_KQ_FORMAT(q40, GlimmerQ40)
+GLIMMER_KQ_FORMAT(q41, GlimmerQ41)
+GLIMMER_KQ_FORMAT(q50, GlimmerQ50)
+GLIMMER_KQ_FORMAT(iq2xxs, GlimmerIQ2XXS)
+GLIMMER_KQ_FORMAT(q3k, GlimmerQ3K)
+GLIMMER_KQ_FORMAT(q2k, GlimmerQ2K)
+#undef GLIMMER_KQ_FORMAT
+#undef GLIMMER_KQ_KERNEL
 #undef GGUF_PREFILL_INT8_FORMAT
 #undef GGUF_PREFILL_INT8_KERNEL
 #undef GGUF_SEGMENT_OF

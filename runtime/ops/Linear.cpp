@@ -82,14 +82,27 @@ bool uniformQ4KHeaders(std::span<const uint8_t> headers) noexcept {
 void Projection::enableGlimmerFormats() noexcept {
   glimmerFormats_ = 0;
   if (rotation || !inputSize || inputSize % GGUF_PREFILL_INT8_GROUP || weights_.segments.empty()) return;
-  bool q8 = false, affine = false;
+  bool q8 = false, affine = false, kquant = false;
   for (const auto &s : weights_.segments) {
     if (s.layout != QuantizedSegment::Layout::Planes || s.inputSize != inputSize) return;
     if (s.formatId == GGUF_FMT_Q80) q8 = true;
     else if (s.formatId == GGUF_FMT_AF4G64 || s.formatId == GGUF_FMT_AF5G64) affine = true;
+    else if (glimmerKQuantFormat(s.formatId)) kquant = true;
     else return;
   }
-  if (q8 != affine) glimmerFormats_ = q8 ? GlimmerQ80 : GlimmerAffine;
+  // The K-quant walk reads whole 256-input superblocks.
+  if (kquant && (q8 || affine || inputSize % 256)) return;
+  glimmerFormats_ = kquant ? GlimmerKQuant : q8 != affine ? (q8 ? GlimmerQ80 : GlimmerAffine) : 0;
+}
+
+Int8Order Projection::int8Order() const noexcept {
+  // The int8 tile's last dispatch is of the last format to first appear in its segments (prefillSegments).
+  uint32_t last = 0;
+  for (size_t i = 0; i < weights_.segments.size(); ++i)
+    if (std::none_of(weights_.segments.begin(), weights_.segments.begin() + i,
+                     [&](const QuantizedSegment &s) { return s.formatId == weights_.segments[i].formatId; }))
+      last = weights_.segments[i].formatId;
+  return int8Order(last);
 }
 
 void Projection::enableQ4KPrefill() noexcept {
@@ -511,7 +524,7 @@ PreparedInput Linear::addPlan(metal::CommandGraph &graph, LinearBuffers b, const
   // and scales of the input in the table, for a next plan over the same rows.
   if (p.rotation) return {};
   if (selected.configuration().tile == LinearTile::GgufPrefillInt8)
-    return {b.input, LinearInput::Int8, p.packedInt8()};
+    return {b.input, LinearInput::Int8, p.int8Order()};
   // Only quantized segments run the plan's tile: float segments alone leave
   // the scratch table as it was.
   const std::vector<QuantizedSegment> &segments = p.blocks().segments;

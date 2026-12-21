@@ -371,7 +371,9 @@ UnitFormats unitFormats(std::span<const Projection *const> projections) noexcept
   uint32_t quantized = 0;
   for (const Projection *p : projections) {
     if (!p) continue;
-    unit.q4kPrefill |= p->q4kPrefill();
+    // Glimmer's Q4_K takes the uniform one's bound on the int8 tile, as its reserved shape plans it.
+    unit.q4kPrefill |= p->q4kPrefill() || p->q4kCandidate();
+    unit.prefillInt8Sixteens |= p->glimmerKQuantSixteens();
     bits += p->shape().weightBits16, ++count;
     for (const QuantizedSegment &s : p->blocks().segments) {
       if (s.isFloat()) continue;
@@ -379,7 +381,7 @@ UnitFormats unitFormats(std::span<const Projection *const> projections) noexcept
       classes.add(s.formatId);
       unit.lightDecode &= lightDecode(s.formatId);
       decodeInt8 &= static_cast<bool>(p->rotation) && quant_decode_int8_format(s.formatId);
-      prefillInt8 &= quant_prefill_int8_format(s.formatId) || p->q4kPrefill();
+      prefillInt8 &= quant_prefill_int8_format(s.formatId) || p->q4kPrefill() || p->glimmerKQuant(s.formatId);
       ++quantized;
     }
   }
@@ -406,7 +408,8 @@ UnitFormats unitFormats(const ProjectionShape &shape) noexcept {
           .weightBits16 = shape.weightBits16,
           .decodeInt8Takes = shape.rotated && shape.decodeInt8Formats,
           .prefillInt8Takes = shape.prefillInt8Formats,
-          .q4kPrefill = shape.q4kCandidate};
+          .q4kPrefill = shape.q4kCandidate,
+          .prefillInt8Sixteens = shape.prefillInt8Sixteens};
 }
 
 SplitChoice splitsFor(const SplitLaw &law, uint32_t n, uint32_t k, uint32_t rows, uint32_t bits16, uint32_t cores,
@@ -450,7 +453,7 @@ LinearConfig selectProjection(const KernelCalibration &calibration, Int8Activati
   const bool decodeTiles = w.rows <= decodeTileRows(calibration.projection, step);
   if (!decodeTiles && int8PrefillPaths(calibration, int8Activations, step) && unit.prefillInt8Takes &&
       (!unit.q4kPrefill || q4kInt8Fills(calibration, w)))
-    return {.tile = LinearTile::GgufPrefillInt8};
+    return {.tile = LinearTile::GgufPrefillInt8, .int8Sixteens = unit.prefillInt8Sixteens};
   if (!unit.decodeInt8Takes) return config;
   LinearConfig int8 = decodeTiles ? config : stagedProjection(calibration, step, w, unit, pairTensors);
   int8.decodeInt8 = decodeInt8(calibration.projection, step, w, int8);
