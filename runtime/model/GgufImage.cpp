@@ -1317,6 +1317,7 @@ void requireMetadata(const GgufFile &file, std::string_view architecture, const 
   const std::string arch(architecture);
   MetadataCheck check(file, architecture);
   const auto expect = [&](const char *key, uint64_t value) { check.expect(key, value); };
+  const auto expectOneOf = [&](const char *key, std::span<const uint64_t> values) { check.expectOneOf(key, values); };
   const auto expectFloat = [&](const char *key, double value) { check.expectFloat(key, value); };
   const auto expectArray = [&](const char *key, const auto &matches) { check.expectArray(key, matches); };
   expect("block_count", geometry.layers + metadata.unsignedValue(arch + ".nextn_predict_layers").value_or(0));
@@ -1345,7 +1346,10 @@ void requireMetadata(const GgufFile &file, std::string_view architecture, const 
   withFamily(architecture, [&](auto family) { family.metadata(expect, expectFloat, expectArray, geometry); });
   if (geometry.ffnKind == QwenFfnKind::SparseMoe) {
     expect("expert_count", geometry.experts);
-    expect("expert_used_count", geometry.expertsPerToken);
+    // The routed-expert count the file declares; a layout that raises it for
+    // the Eq. 4 experiment accepts its own raised count beside the file's.
+    const uint64_t expertCounts[] = {8, geometry.expertsPerToken};
+    expectOneOf("expert_used_count", expertCounts);
     expect("expert_feed_forward_length", geometry.expertIntermediateSize);
     expect("expert_shared_feed_forward_length",
            uint64_t{geometry.sharedExpertSlices} * geometry.expertIntermediateSize);
@@ -1365,6 +1369,16 @@ MetadataCheck::MetadataCheck(const GgufFile &file, std::string_view architecture
 }
 
 void MetadataCheck::mismatch(const std::string &text) { mismatched_ += (mismatched_.empty() ? "" : ", ") + text; }
+
+void MetadataCheck::expectOneOf(std::string_view key, std::span<const uint64_t> values) {
+  const std::optional<uint64_t> found = file_.metadata().unsignedValue(prefix_ + std::string(key));
+  if (found)
+    for (const uint64_t value : values)
+      if (*found == value) return;
+  std::string expected;
+  for (const uint64_t value : values) expected += (expected.empty() ? "" : " or ") + std::to_string(value);
+  mismatch(std::string(key) + " " + (found ? std::to_string(*found) : "missing") + " (expected " + expected + ")");
+}
 
 void MetadataCheck::expect(std::string_view key, uint64_t value) {
   const std::optional<uint64_t> found = file_.metadata().unsignedValue(prefix_ + std::string(key));

@@ -530,6 +530,8 @@ class MetadataCheck final {
 public:
   MetadataCheck(const GgufFile &file, std::string_view architecture);
   void expect(std::string_view key, uint64_t value);
+  // A whole number that must be one of `values`.
+  void expectOneOf(std::string_view key, std::span<const uint64_t> values);
   void expectFloat(std::string_view key, double value);
   void expectArray(std::string_view key, const std::function<bool(std::span<const double>)> &matches);
   // Names `text` among the mismatches.

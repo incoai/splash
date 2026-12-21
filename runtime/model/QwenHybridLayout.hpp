@@ -184,6 +184,10 @@ struct QwenTargetDimensions {
   // silu(gate) * up).
   uint32_t experts = 0;
   uint32_t expertsPerToken = 0;
+  // Eq. 4's preserved route mass for the MoE blocks (0 = the router's own
+  // weights): set only by a layout whose routed experts are raised above the
+  // mass its residual was calibrated with.
+  uint32_t moeEq4Preserve = 0;
   uint32_t expertIntermediateSize = 0;
   ops::MoeRouter moeRouter = ops::MoeRouter::Softmax;
   uint32_t sharedExpertSlices = 1;
@@ -274,6 +278,7 @@ struct QwenTargetDimensions {
     return {.hiddenSize = hiddenSize,
             .experts = experts,
             .expertsPerToken = expertsPerToken,
+            .routerPreserve = moeEq4Preserve,
             .expertIntermediateSize = expertIntermediateSize,
             .router = moeRouter,
             .sharedSlices = sharedExpertSlices,

@@ -200,7 +200,9 @@ inline constexpr Qwen4ExpLayout kQwen4_35BLayout{
                       .draftReadsNextMix = true,
                       .ffnKind = QwenFfnKind::SparseMoe,
                       .experts = 256,
-                      .expertsPerToken = 8,
+                      .expertsPerToken = 16,
+                      // Eq. 4: keep the routed sum at the 8-expert mass its residual was trained with.
+                      .moeEq4Preserve = 8,
                       .expertIntermediateSize = 512,
                       .hyperConnections = 4,
                       .hyperRank = 256,
@@ -234,6 +236,9 @@ constexpr bool compiledForQwen4Kernels(const Qwen4ExpLayout &layout) {
 }
 static_assert(compiledForQwen4Kernels(Qwen4ExpLayout{}) && compiledForQwen4Kernels(kQwen4_35BLayout),
               "the hyper-connection, n-gram and QSA kernels are compiled for each Qwen4 family's shape");
+// The Flash-Next layout routes 10 experts and was calibrated with all 10: no Eq. 4 rescale.
+static_assert(Qwen4ExpLayout{}.moeEq4Preserve == 0 && kQwen4_35BLayout.moeEq4Preserve == 8,
+              "only the 256-expert Qwen4-35B-A3B block preserves an 8-expert route mass");
 
 // Looped-Qwen4-35B-A3B's loop: layers 12-27 three times a token, 72
 // applications whose last pass's outputs the layers after read, attending

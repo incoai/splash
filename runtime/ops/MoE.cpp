@@ -578,7 +578,8 @@ void MoE::addRoutes(metal::CommandGraph &graph, const metal::MetalBuffer &input,
   // sigmoid of the input's product with the scalar gate.
   const uint32_t width = shape.routerWidth();
   addGgufFloat(graph, input, router, scores, rows, width, 0, FloatOutput::Float32, routerPlan);
-  const MoeRouteParams route{rows, shape.hiddenSize, shape.experts, shape.expertsPerToken};
+  const MoeRouteParams route{rows, shape.hiddenSize, shape.experts, shape.expertsPerToken,
+                             shape.routerPreserve};
   const std::string select = routingKernel("moe_route_select_f32", shape, &CompiledMoeRouting::selectSuffix);
   if (shape.selectionBias) {
     graph.add(select, {scores, selectionBias, selected, routingWeights}, MoeBiasedRouteParams{route, shape.routedScale},

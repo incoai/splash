@@ -26,10 +26,15 @@ struct MoeRouteParams {
   uint32_t input_size;
   uint32_t experts;
   uint32_t top_k;
+  // Eq. 4's preserved route mass (`MoeShape::routerPreserve`): 0 = the router's
+  // own top-k weights, else the routed weights are scaled so their sum matches
+  // the sum of this many experts' weights. Non-zero only where a layout asks
+  // for it (the Qwen4-35B-A3B block), never for another family.
+  uint32_t preserve;
 };
 
-static_assert(sizeof(MoeRouteParams) == 16,
-              "MoE routing parameters are 16 bytes on both sides");
+static_assert(sizeof(MoeRouteParams) == 20,
+              "MoE routing parameters are 20 bytes on both sides");
 
 // A biased selection's routing (ops::MoeShape::selectionBias): the scale of
 // its routing weights beside the routing's parameters.
@@ -38,8 +43,8 @@ struct MoeBiasedRouteParams {
   float scale;
 };
 
-static_assert(sizeof(MoeBiasedRouteParams) == 20,
-              "biased MoE routing parameters are 20 bytes on both sides");
+static_assert(sizeof(MoeBiasedRouteParams) == 24,
+              "biased MoE routing parameters are 24 bytes on both sides");
 
 // Every row carries top_k routed experts followed by the slices of the shared
 // expert, ids `experts` on, whose routing weight is the sigmoid of the
