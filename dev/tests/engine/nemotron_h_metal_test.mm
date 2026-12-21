@@ -1248,6 +1248,81 @@ void testSyntheticEndToEndRuntime(MetalBackend &backend, std::optional<MixedBits
   }
   runtime.end(req2.id);
 
+  // Lookup chains verified without a draft: a cycle lays a lane's anchor and
+  // the chain its lookup proposes, and keeps the longest verified prefix; a
+  // rejected row's Mamba-2 state never reaches the lane (its tape folds the
+  // accepted path alone). Greedy tokens match the anchors-alone decode bit
+  // for bit, and the same run with the rejected rows folded must not.
+  enum class Lookup : uint8_t { Off, On, Broken };
+  struct Decoded final {
+    std::vector<uint32_t> tokens;
+    uint32_t cycles = 0, accepted = 0, rejectedCycles = 0;
+  };
+  const auto decodeWith = [&](uint64_t id, const std::vector<uint32_t> &tokens, uint32_t count, Lookup mode) {
+    model::RuntimeInstrumentation::forceStepRows(runtime, mode == Lookup::Off ? std::optional(1U) : std::nullopt);
+    model::RuntimeInstrumentation::foldRejectedRows(runtime, mode == Lookup::Broken);
+    EngineRequest r;
+    r.id = id;
+    r.prompt = tokens;
+    r.maxNewTokens = count + model::ExecutionLimits::targetVerifyRows;
+    r.flags = RequestIgnoreEndOfSequence;
+    runtime.beginColdRequest(r.modelView(), 0);
+    BatchPlan p{.kind = WorkKind::Prefill,
+                .items = {{r.id, static_cast<uint32_t>(tokens.size()), 0}},
+                .decodeStage = DecodeStage::Regular};
+    ModelBatchItem item{r.id, 0, static_cast<uint32_t>(tokens.size()), pageTable, 1};
+    item.inputTokens = tokens;
+    const auto pre = runtime.prefill(p, {&item, 1});
+    require(pre.size() == 1 && pre[0].failure.empty(), "lookup decode prefill failed");
+    Decoded out;
+    uint64_t at = tokens.size();
+    while (out.tokens.size() < count) {
+      BatchPlan d{.kind = WorkKind::Decode, .items = {{r.id, 0}}, .decodeStage = DecodeStage::Regular};
+      ModelBatchItem di{r.id, at, 0, pageTable, 1};
+      const auto step = runtime.decode(d, {&di, 1});
+      require(step.size() == 1 && step[0].failure.empty() && !step[0].outputTokens.empty(),
+              "lookup decode cycle failed: " + (step.empty() ? std::string() : step[0].failure));
+      const auto kept = static_cast<uint32_t>(step[0].outputTokens.size());
+      ++out.cycles;
+      out.accepted += kept - 1;
+      if (model::RuntimeInstrumentation::lastVerifyRows(runtime, 0) > kept) ++out.rejectedCycles;
+      out.tokens.insert(out.tokens.end(), step[0].outputTokens.begin(), step[0].outputTokens.end());
+      at += kept - step[0].outputTokensWithoutKv;
+    }
+    out.tokens.resize(count);
+    runtime.end(r.id);
+    model::RuntimeInstrumentation::foldRejectedRows(runtime, false);
+    model::RuntimeInstrumentation::forceStepRows(runtime, std::nullopt);
+    return out;
+  };
+  {
+    constexpr uint32_t kCount = 40;
+    std::vector<uint32_t> repeated, novel;
+    for (uint32_t i = 0; i < 49; ++i) repeated.push_back((i % 7) * 37 + 11);
+    for (uint32_t i = 0; i < 20; ++i) novel.push_back((i * 101 + 3) % V);
+    uint32_t accepted = 0, rejected = 0;
+    bool brokenDiffers = false;
+    uint64_t id = 10;
+    for (const auto &[name, tokens] : {std::pair{"repeated", repeated}, std::pair{"novel", novel}}) {
+      const Decoded off = decodeWith(id++, tokens, kCount, Lookup::Off);
+      const Decoded on = decodeWith(id++, tokens, kCount, Lookup::On);
+      const Decoded broken = decodeWith(id++, tokens, kCount, Lookup::Broken);
+      require(off.cycles == kCount && off.accepted == 0, std::string(name) + ": anchors-alone decode accepted lookup tokens");
+      require(on.tokens == off.tokens, std::string(name) + ": greedy tokens with lookup chains differ from anchors alone");
+      accepted += on.accepted;
+      rejected += on.rejectedCycles;
+      brokenDiffers = brokenDiffers || (broken.rejectedCycles && broken.tokens != off.tokens);
+      std::cout << "  lookup " << name << ": " << kCount << " tokens in " << on.cycles << " cycles (" << on.accepted
+                << " lookup tokens accepted, " << on.rejectedCycles << " cycles with rejected rows); folded rejected rows "
+                << (broken.tokens == off.tokens ? "same" : "differ") << '\n';
+    }
+    require(accepted > 0, "no lookup token was accepted");
+    require(rejected > 0, "no lookup row was rejected: the rollback was not exercised");
+    // Negative control: folding the rejected rows' Mamba-2 state must change
+    // the tokens, or this test could not see a broken rollback.
+    require(brokenDiffers, "folding rejected rows left the tokens unchanged: the test cannot see a broken rollback");
+  }
+
   // Verify draftless bootstrap warmupCompositeStateRestore() (prefill -> snapshot -> restore -> continue -> decode).
   const auto restoredWarmup = runtime.warmupCompositeStateRestore();
   require(!restoredWarmup.detail.empty(), "draftless warmupCompositeStateRestore returned empty detail");

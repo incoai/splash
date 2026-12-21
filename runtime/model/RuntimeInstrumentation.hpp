@@ -70,8 +70,14 @@ public:
   // those past an anchor estimated below `floor` (VerifyRowsParams), in
   // place of its cycles' choice (StepCosts::choose), which such steps do
   // not teach; none gives the choice back. For measuring steps' costs by
-  // their rows, and for steps whose lanes take fewer rows than they hold.
+  // their rows, and for steps whose lanes take fewer rows than they hold. A
+  // model loaded without a draft given a row a lane runs its anchors alone:
+  // its cycles as they are without their lookup chains.
   static void forceStepRows(Runtime &runtime, std::optional<uint32_t> rows, float floor = 0.0F);
+  // Whether each lane's next decode step folds into its recurrent state every
+  // row its last step laid, rejected rows too, in place of the path it
+  // accepted: a broken rollback, for tests that must catch one.
+  static void foldRejectedRows(Runtime &runtime, bool fold);
   // With `laneRows` R, every later decode cycle is a plain step: no draft
   // dispatch runs, and each lane verifies a chain of R rows that all hold its
   // anchor (R = 1: the anchor alone; more: the copied rows of another

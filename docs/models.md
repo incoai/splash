@@ -100,7 +100,10 @@ of 128 routed experts taking 6 per token plus 1 dense ReLU² shared expert, and 
 NoPE attention layers of 32 query and 2 KV heads of 128). Its Mamba-2 state is
 kept in exact FP32 (so `--cached-states` never quantizes its SSM state), it
 serves up to 1,010,000 tokens of its 1,048,576-token window, and it decodes
-draftlessly until a compatible draft is supplied ([Nemotron-Cascade-3
+draftlessly until a compatible draft is supplied, each step verifying the chain
+its lookup copies from earlier repeats of the context at the rows the measured
+step costs choose; a rejected row's Mamba-2 state is never folded into the
+lane's ([Nemotron-Cascade-3
 checkpoints](#nemotron-cascade-3-checkpoints)). NVIDIA-Nemotron-3.5-Lightning-30B-A3B
 is the same architecture with a 262,144-token window, served whole.
 An MLX target must declare `quantization` in `config.json` in formats it loads

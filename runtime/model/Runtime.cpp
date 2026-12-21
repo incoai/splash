@@ -798,6 +798,9 @@ struct Runtime::Impl {
   // A plain step's rows a lane, while decode cycles are plain steps
   // (RuntimeInstrumentation::skipDraft).
   std::optional<uint32_t> plainRows;
+  // Whether a lane's next step folds every row its step laid, the rejected
+  // ones too (RuntimeInstrumentation::foldRejectedRows).
+  bool foldRejectedRows = false;
   // The captured rows of positions 0 .. replacedCaptureRows - 1 that every
   // prefill command's draft reads in place of those its target captured
   // (RuntimeInstrumentation::replaceCapturedRows).
@@ -893,7 +896,10 @@ struct Runtime::Impl {
         geometry.layout);
     prefillClasses = operators.prefillRowClasses(moe, relativeAttention, geometry.target.kvLayout,
                                                  geometry.target.hyperConnected());
-    if (value.verifyRows == VerifyRows::Auto && draftModel) {
+    // A model loaded without a draft verifies its lanes' lookup chains, at
+    // the rows its step costs choose; one whose experts stream from a store
+    // has no cost line for those and keeps a row a lane.
+    if (value.verifyRows == VerifyRows::Auto && (draftModel || !model.expertStore())) {
       verifyBudget.emplace();
       if (model.expertStore()) {
         costLine.emplace(stepClasses);
@@ -2305,7 +2311,7 @@ struct Runtime::Impl {
   // them, every kernel a step of any rows and cap within mostStepRows runs,
   // so that no cycle --verify-rows auto chooses creates one while serving.
   [[nodiscard]] std::vector<ops::StepRows> preparedSteps(uint32_t lanes) const {
-    if (!draftModel) return {{lanes, lanes, 1}};
+    if (!draftModel && !stepCosts) return {{lanes, lanes, 1}};
     const uint32_t most = std::min(mostStepRows, lanes * kDecodeRows);
     std::vector<ops::StepRows> steps;
     for (uint32_t rows = lanes; rows <= most; ++rows)
@@ -2818,6 +2824,68 @@ struct Runtime::Impl {
     }
   }
 
+  // A step's rows of a model loaded without a draft, and how many they are:
+  // each lane's rows after the lane before it's, a chain from its anchor laid
+  // out as layOutAnchors lays one, and the lane's tree of the same rows,
+  // which acceptance and the lookup rates read (finalizeDecode). The step's
+  // rows past the anchors go to the lanes' host chains (`proposals`,
+  // proposeChain), best chance first as the step's choice counted them
+  // (StepCosts::choose: among equal chances the lane holding the fewest
+  // rows, then the earlier), no token deeper than depths[lane] or estimated
+  // below `floor`. Row d of a lane holds its chain's token d - 1, which
+  // acceptance retains only where it is the selection of the row before it,
+  // so the cycle's tokens are those of cycles of the anchors alone; a
+  // recurrent layer's state takes the rows of the accepted path alone when
+  // the lane's next step folds its tape (QwenLaneMetadata::pendingPath). A
+  // forced step's rows left over go to the lanes in order, up to its cap
+  // each, and hold the lane's anchor: rows to run, whatever they propose.
+  uint32_t layOutPlainRows(std::span<Request *const> entries, std::span<const LaneProposals> proposals,
+                           std::span<const uint32_t> depths, const ops::StepRows &step, float floor) {
+    const auto width = static_cast<uint32_t>(entries.size());
+    std::array<uint32_t, kLaneCount> chains{}, rows{};
+    uint32_t left = step.rows - width;
+    const auto next = [&](uint32_t lane) { return proposals[lane].chances[chains[lane]]; };
+    while (left) {
+      std::optional<uint32_t> taker;
+      for (uint32_t lane = 0; lane < width; ++lane)
+        if (chains[lane] < std::min({proposals[lane].chain, depths[lane], step.laneCap - 1}) && next(lane) >= floor &&
+            (!taker || next(lane) > next(*taker) || (next(lane) == next(*taker) && chains[lane] < chains[*taker])))
+          taker = lane;
+      if (!taker)
+        break;
+      ++chains[*taker];
+      --left;
+    }
+    for (uint32_t lane = 0; lane < width; ++lane) {
+      const uint32_t more = forcedStep ? std::min(step.laneCap - 1 - chains[lane], left) : 0;
+      rows[lane] = 1 + chains[lane] + more;
+      left -= more;
+    }
+    auto *tokens = contents<uint32_t>(decodeArena->batchSlice(DecodeTensor::InputTokens, width), "verify input tokens");
+    auto *tree = contents<SplashTreeRow>(decodeArena->batchSlice(DecodeTensor::TreeRows, width), "verify tree rows");
+    auto *sources = contents<uint32_t>(decodeArena->batchSlice(DecodeTensor::VerifySources, width), "verify sources");
+    uint32_t first = 0;
+    for (uint32_t lane = 0; lane < width; ++lane) {
+      const uint32_t *chain = contents<uint32_t>(decodeArena->get(lane, DecodeTensor::ChainTokens), "chain tokens");
+      auto *laneTokens = contents<uint32_t>(decodeArena->get(lane, DecodeTensor::DraftTreeTokens), "draft tree tokens");
+      auto *laneTree = contents<ops::TreeRow>(decodeArena->get(lane, DecodeTensor::DraftTrees), "draft trees");
+      for (uint32_t depth = 0; depth < rows[lane]; ++depth) {
+        tokens[first + depth] = laneTokens[depth] =
+            depth && depth <= chains[lane] ? chain[depth - 1] : *laneEntry(entries, lane).pendingToken;
+        tree[first + depth] = laneTree[depth] = {(2u << depth) - 1u,
+                                                 static_cast<uint16_t>(depth ? depth - 1 : SPLASH_TREE_ROOT),
+                                                 static_cast<uint16_t>(depth)};
+        sources[first + depth] = depth;
+      }
+      *contents<ops::LaneRows>(decodeArena->get(lane, DecodeTensor::LaneLayout), "lane rows") = {first, rows[lane]};
+      *contents<uint32_t>(decodeArena->get(lane, DecodeTensor::DraftTreeSizes), "draft tree size") = rows[lane];
+      std::fill_n(contents<uint8_t>(decodeArena->get(lane, DecodeTensor::DraftTreeDraws), "draft tree draws"),
+                  rows[lane] * SPLASH_TREE_CHILDREN, uint8_t{0xff});
+      first += rows[lane];
+    }
+    return first;
+  }
+
   // The draft step's buffers of `lanes` lanes: the decode arena's batch slices
   // of a draft step of that many (draftStorageLanes), and the lanes' rings.
   DFlashDecodeBuffers draftDecodeBuffers(std::span<Request *const> entries) const {
@@ -3114,10 +3182,10 @@ struct Runtime::Impl {
   // one. A row's children have estimates that sum to at most its own, a host
   // chain's child at its rate beside those its draft drew (DraftTreeParams).
   // A tree of no such child (a host chain's that outranked each of the
-  // draft's), and a forced chain's, which grows none, leave the chances as
-  // they were.
+  // draft's), a forced chain's, which grows none, and a model's loaded
+  // without a draft leave the chances as they were.
   void keepChances(Request &entry, uint32_t lane, bool forced) const {
-    if (forced)
+    if (forced || !draftModel)
       return;
     const uint32_t size =
         std::min(*contents<uint32_t>(decodeArena->get(lane, DecodeTensor::DraftTreeSizes), "draft tree size"),
@@ -3156,10 +3224,11 @@ struct Runtime::Impl {
   // its last tree (keepChances), before its first every row's 1 of a draft's
   // block, and its host chain's, or where it proposes none, those of its last
   // chain's path that draft steps joined, which its draft proposes again.
+  // A model loaded without a draft has its host chain's alone.
   std::vector<float> laneCurve(const Request &entry, const LaneProposals &proposals, uint32_t depth) const {
     static const std::vector<float> unknown(kDraftRows - 1, 1.0F);
     std::span<const float> draft, chain = proposals.chances;
-    if (!proposals.forced) {
+    if (!proposals.forced && draftModel) {
       draft = entry.chances ? std::span<const float>(entry.chances->draft) : std::span<const float>(unknown);
       if (!proposals.chain && entry.chances)
         chain = entry.chances->joined;
@@ -3182,7 +3251,10 @@ struct Runtime::Impl {
   StepCosts::Choice chooseStep(std::span<const std::vector<float>> curves, std::span<const uint32_t> holds,
                                std::span<const uint64_t> contexts, bool constrained) const {
     const auto lanes = static_cast<uint32_t>(curves.size());
-    if (!draftModel)
+    // A model loaded without a draft keeps a row a lane where it has no step
+    // costs to price its lookup chains by, and in a constrained cycle, which
+    // runs as it did before lookup chains were verified without a draft.
+    if (!draftModel && (!stepCosts || constrained))
       return {.step = {lanes, lanes, 1}};
     if (forcedStep)
       return {.step = StepCosts::forced(lanes, forcedStep->rows, forcedStep->laneCap), .floor = forcedStep->floor};
@@ -3563,16 +3635,18 @@ struct Runtime::Impl {
           contents<uint32_t>(decodeArena->get(lane, DecodeTensor::DraftTreeTokens), "draft tree tokens"), size);
       const std::span<const ops::TreeRow> tree(
           contents<ops::TreeRow>(decodeArena->get(lane, DecodeTensor::DraftTrees), "draft trees"), size);
+      // A model loaded without a draft has no candidates for a copied token
+      // to agree with: its lanes' trees are their chains (layOutPlainRows).
       const std::span<const uint32_t> candidates(
           contents<uint32_t>(decodeArena->get(lane, DecodeTensor::Candidates), "draft candidates"),
-          uint64_t{kDraftProposalTokens} * SPLASH_DRAFT_CANDIDATES);
+          draftModel ? uint64_t{kDraftProposalTokens} * SPLASH_DRAFT_CANDIDATES : 0);
       const LookupOutcome outcome =
           lookupOutcome(entry.lookupChain, treeTokens, tree, std::min(laneResult.rows.rows, size),
                         {retainedTokens(laneResult), laneResult.retained}, candidates);
       if (!outcome.verified.empty())
         lookupAcceptance.observe(samplingEnabled(entry), entry.lookupLength, outcome.verified, outcome.accepted);
     }
-    if (verifyBudget && commits && !forcedStep) {
+    if (verifyBudget && commits && !forcedStep && draftModel) {
       std::array<VerifyBudget::Lane, kLaneCount> observed{};
       for (uint32_t lane = 0; lane < items.size(); ++lane) {
         const DecodeLaneResult &laneResult = lanes[lane];
@@ -3625,7 +3699,12 @@ struct Runtime::Impl {
                     targetTokens + (laneResult.retained - 1));
 
       // The lane's next step folds the path of rows acceptance retained.
-      states.swapDecodeParity(entry.stateLane, laneResult.retainedRows);
+      uint32_t folded = laneResult.retainedRows;
+#ifdef SPLASH_RUNTIME_INSTRUMENTATION
+      if (foldRejectedRows)
+        folded = (1U << laneResult.rows.rows) - 1U;
+#endif
+      states.swapDecodeParity(entry.stateLane, folded);
       const uint64_t nextLength =
           items[lane].logicalPosition + laneResult.retained;
       states.updateLengths(
@@ -4507,15 +4586,24 @@ Runtime::decodeAsync(const BatchPlan &plan,
     proposals[lane] = impl_->proposeChain(entry, lane, policy, depths[lane]);
     curves[lane] = impl_->laneCurve(entry, proposals[lane], depths[lane]);
     // The rows the lane holds: its anchor and its tree to its depth, or, for
-    // a forced chain, which grows no tree beside it, the chain.
-    holds[lane] = 1 + (proposals[lane].forced ? std::min(proposals[lane].chain, depths[lane]) : depths[lane]);
+    // a forced chain, which grows no tree beside it, and for any host chain
+    // of a model loaded without a draft, the chain.
+    holds[lane] = 1 + (proposals[lane].forced || !impl_->draftModel ? std::min(proposals[lane].chain, depths[lane])
+                                                                    : depths[lane]);
     requests[lane] = &entry;
     logicalPositions[lane] = item.logicalPosition;
   }
   // The cycle's rows, which every one of its commands lays out alike.
   const StepCosts::Choice choice = impl_->chooseStep(curves, std::span(holds).first(width),
                                                      std::span(logicalPositions).first(width), constrained);
-  const ops::StepRows step = choice.step;
+  ops::StepRows step = choice.step;
+  const std::span<Impl::Request *const> entries(requests.data(), width);
+  // A model loaded without a draft runs no draft: the host lays its rows
+  // out, and the step is the rows it laid (a floor leaves a lane's chain
+  // short of them).
+  if (!impl_->draftModel)
+    step.rows = impl_->layOutPlainRows(entries, std::span(proposals).first(width), std::span(depths).first(width),
+                                       step, choice.floor);
 #ifdef SPLASH_RUNTIME_INSTRUMENTATION
   if ((impl_->stepCosts || impl_->costLine) && !impl_->forcedStep) {
     uint32_t chances = 0;
@@ -4561,7 +4649,6 @@ Runtime::decodeAsync(const BatchPlan &plan,
     maximumRetained[lane] = laneResult.maximumRetained;
   }
 
-  const std::span<Impl::Request *const> entries(requests.data(), width);
   CommandGraph draft = impl_->newGraph(Impl::GraphSite::DecodeDraft);
   bool runPlain = !impl_->draftModel;
 #ifdef SPLASH_RUNTIME_INSTRUMENTATION
@@ -4570,7 +4657,8 @@ Runtime::decodeAsync(const BatchPlan &plan,
   if (runPlain) {
     if (constrained && impl_->draftModel)
       throw std::logic_error("a plain decode step takes no constrained lane");
-    impl_->layOutAnchors(entries, step.laneCap);
+    if (impl_->draftModel)
+      impl_->layOutAnchors(entries, step.laneCap);
   } else {
     impl_->encodeDraftBatchGraph(draft, entries, {logicalPositions.data(), width}, {depths.data(), width},
                                  std::span(proposals).first(width), step, choice.floor, layers);
@@ -5552,6 +5640,8 @@ void RuntimeInstrumentation::forceStepRows(Runtime &runtime, std::optional<uint3
   if (rows)
     runtime.impl_->forcedStep = Runtime::Impl::ForcedStep{.rows = *rows, .laneCap = std::nullopt, .floor = floor};
 }
+
+void RuntimeInstrumentation::foldRejectedRows(Runtime &runtime, bool fold) { runtime.impl_->foldRejectedRows = fold; }
 
 void RuntimeInstrumentation::skipDraft(Runtime &runtime, std::optional<uint32_t> laneRows) {
   if (laneRows && (!*laneRows || *laneRows > ExecutionLimits::targetVerifyRows))
