@@ -222,6 +222,31 @@ private:
   std::array<Counts, 2> counts_{};
 };
 
+// The probability that the target accepts a token its own head drafted
+// (QwenTarget::addHeadDraft) given that it accepted the token's parent, by
+// the token's depth: kPrior, within the rates Nemotron 3.5 Lightning's MTP
+// head was accepted at in oMLX (70-81%), and on top of it decayed counts of
+// what the engine's own cycles accepted, greedy lanes' and sampled lanes'
+// apart, weighed as LookupAcceptance weighs its table and its counts.
+class HeadAcceptance final {
+public:
+  static constexpr float kPrior = 0.75F;
+
+  [[nodiscard]] float rate(bool samples, uint32_t depth) const;
+  // A cycle's outcome for one head chain of a lane that samples or a greedy
+  // one: the chain's first `verified` tokens were labelled, of which the
+  // target accepted the first `accepted`, and rejected the next where
+  // `accepted` is short of `verified`.
+  void observe(bool samples, uint32_t verified, uint32_t accepted);
+
+private:
+  struct Count final {
+    double accepted = 0.0;
+    double labels = 0.0;
+  };
+  std::array<std::array<Count, LookupAcceptance::kDepthBuckets>, 2> counts_{};
+};
+
 // A lookup token's agreement with the draft's candidates at its depth: the
 // lane's candidates at each proposal position, SPLASH_DRAFT_CANDIDATES a
 // position, most likely first (ops::DraftSelectorBuffers::candidates).
