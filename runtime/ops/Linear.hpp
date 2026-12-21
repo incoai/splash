@@ -137,6 +137,11 @@ enum class LinearTile : uint8_t { GgufStaged, GgufPrefill, GgufRegister, GgufPre
 // take it (selectProjection) the int8 one; a gate/up pair of more runs as a gate
 // plan and an up plan (LinearEpilogue).
 inline constexpr uint32_t kMaximumDecodeTileRows = GGUF_ROW_GROUP_ROWS;
+// Muse Glimmer's lossy decode scratch of `columns` columns of `k` inputs (kernels/common/glimmer_lossy.h): a byte a
+// weight and an fp32 scale a 64-input group.
+[[nodiscard]] constexpr uint64_t glimmerLossyBytes(uint32_t columns, uint32_t k) noexcept {
+  return uint64_t{columns} * k + uint64_t{columns} * (k / 64) * 4;
+}
 inline constexpr uint32_t kMaximumStagedRows = GGUF_STAGED_ROWS;
 // Whether the staged tile runs K in `splits` partitions: each of whole pairs
 // of its steps of GGUF_STAGED_STEP inputs, so that every one starts on an even
@@ -376,6 +381,9 @@ struct LinearConfig final {
   // sums hold, past the scales, each row's 16-input code sums, a second span
   // of the scales' size (gguf_prefill_int8_quantize_sixteens).
   bool int8Sixteens = false;
+  // GgufPrefillInt8 of Muse Glimmer's lossy formats (Projection::glimmerLossy): the partials hold their decode
+  // pass's codes and scales (glimmerLossyBytes of the projection's columns).
+  bool int8Lossy = false;
   [[nodiscard]] constexpr bool validSplits() const noexcept {
     return splits && splits <= kMaximumSplits && !(splits & (splits - 1));
   }

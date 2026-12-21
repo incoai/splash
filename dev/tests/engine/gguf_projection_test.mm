@@ -129,6 +129,10 @@ std::mt19937 rng(42);
 bool glimmerWalks = false;
 // The formats of Glimmer's K-quant walk (glimmerKQuantFormat): its Q4_K is of eight pairs a block, not uniform.
 constexpr Fmt kKQuant[] = {Q4K, IQ3S, IQ3XXS, Q3K, Q2K, Q40, Q41, Q50, IQ2XXS};
+// The int8-lossy section runs them again with Glimmer's lossy decode pass (enableGlimmerFormats with `lossy`) on its
+// formats (glimmerLossyFormat) in place of the others.
+bool lossyWalks = false;
+constexpr Fmt kLossy[] = {Q6K, NVFP4, IQ2XS, IQ2S, IQ1M, Q5K, Q51, IQ4NL, IQ4XS, MXFP4, IQ1S};
 int failures = 0;
 int sectionFailures = 0;
 
@@ -247,10 +251,28 @@ std::vector<float> residuals(uint32_t rows, uint32_t width) {
   return r;
 }
 
+// Muse Glimmer's lossy rule (kernels/common/glimmer_lossy.h) on a weight row `w` of K values, in place: each 64-input
+// group as int8 codes rint(w * (127 / amax)), half to even, times its scale amax / 127, both divisions in fp32; a group
+// of zeros codes as zeros at scale 0. Its codes and scales also into `codes` and `scales` where given.
+void lossyRule(float *w, uint32_t K, int8_t *codes = nullptr, float *scales = nullptr) {
+  for (uint32_t g = 0; g < K / 64; ++g) {
+    float amax = 0;
+    for (uint32_t j = 0; j < 64; ++j) amax = std::max(amax, std::fabs(w[64 * g + j]));
+    const float scale = amax / 127.0f, inverse = amax > 0 ? 127.0f / amax : 0.0f;
+    if (scales) scales[g] = scale;
+    for (uint32_t j = 0; j < 64; ++j) {
+      const float code = std::clamp(std::nearbyint(w[64 * g + j] * inverse), -127.0f, 127.0f);
+      if (codes) codes[64 * g + j] = int8_t(code);
+      w[64 * g + j] = code * scale;
+    }
+  }
+}
+
 // dots[r * columns + c]: the fp64 products of input row r with the weight row of destination column c (the
-// parts' columns in order; the padding columns hold none).
+// parts' columns in order; the padding columns hold none), of the weights after Glimmer's lossy rule where `lossy`
+// and their format takes it (glimmerLossyFormat).
 std::vector<Dot> products(const std::vector<const Tensor *> &parts, uint32_t columns, const std::vector<float> &x,
-                          uint32_t rows) {
+                          uint32_t rows, bool lossy = false) {
   std::vector<Dot> dots(uint64_t{rows} * columns);
   Dot *out = dots.data();
   const float *input = x.data();
@@ -259,9 +281,11 @@ std::vector<Dot> products(const std::vector<const Tensor *> &parts, uint32_t col
     const Fmt f = t->format;
     const uint32_t K = t->K, at = offset;
     const uint8_t *native = t->native.data();
+    const bool rounded = lossy && glimmerLossyFormat(f);
     dispatch_apply(t->N, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t n) {
       std::vector<float> w(K);
       rowValues(f, native + n * rowBytes(f, K), K, w.data());
+      if (rounded) lossyRule(w.data(), K);
       for (uint32_t r = 0; r < rows; ++r)
         out[uint64_t{r} * columns + at + n] = dot(input + uint64_t{r} * K, w.data(), K);
     });
@@ -441,15 +465,17 @@ struct Outcome {
 std::vector<Int8Gemm> int8Gemms(const CommandGraph &graph) {
   std::vector<Int8Gemm> gemms;
   for (const ComputeDispatch &d : graph.dispatches())
-    if (d.pipelineName.starts_with("gguf_prefill_int8_") && !d.pipelineName.starts_with("gguf_prefill_int8_quantize")) {
+    if (d.pipelineName.starts_with("gguf_prefill_int8_") && !d.pipelineName.starts_with("gguf_prefill_int8_quantize") &&
+        !d.pipelineName.starts_with("gguf_prefill_int8_lossy_decode_")) {
       const auto *params = static_cast<const GgufPrefillInt8Params *>(d.bytes.front().data);
       const auto named = [&](uint32_t format) {
         return d.pipelineName.starts_with("gguf_prefill_int8_" + std::string(kQuantFormats[format].name) + "_");
       };
-      // Compacted uniform Q4_K (q4ku) is Q4_K's.
-      const bool compact = d.pipelineName.starts_with("gguf_prefill_int8_q4ku_");
-      uint32_t format = compact ? GGUF_FMT_Q4K : 0;
-      while (!compact && format < GGUF_FMT_COUNT && !named(format)) ++format;
+      // Compacted uniform Q4_K (q4ku) is Q4_K's; Glimmer's lossy tile stacks as af8g64 (int8PrefillStack).
+      const bool compact = d.pipelineName.starts_with("gguf_prefill_int8_q4ku_"),
+                 lossy = d.pipelineName.starts_with("gguf_prefill_int8_lossy_glimmer_");
+      uint32_t format = compact ? GGUF_FMT_Q4K : lossy ? GGUF_FMT_AF8G64 : 0;
+      while (!compact && !lossy && format < GGUF_FMT_COUNT && !named(format)) ++format;
       if (format == GGUF_FMT_COUNT) fail(d.pipelineName + ": no format of the int8 prefill tile");
       const auto &cols = params->segments.cols;
       gemms.push_back({d.pipelineName, cols[0] + cols[1] + cols[2], format, params->walk, params->stack,
@@ -1899,20 +1925,27 @@ void prefillInt8(MetalBackend &backend, const Linear &linear) {
     return;
   }
   constexpr LinearConfig kTile{.tile = LinearTile::GgufPrefill}, kInt8{.tile = LinearTile::GgufPrefillInt8};
-  // The int8 plan of a projection: Glimmer's Q2_K's takes its 16-input code sums.
+  // The int8 plan of a projection: Glimmer's Q2_K's takes its 16-input code sums, its lossy formats' the decode
+  // scratch.
   const auto int8For = [&](const Projection &p) {
     LinearConfig config = kInt8;
     config.int8Sixteens = p.glimmerKQuantSixteens();
+    config.int8Lossy = p.glimmerLossySegments();
     return config;
   };
   const auto eligible = [&](const std::vector<const Tensor *> &parts, uint32_t columns) {
     const Projection stock = projection(parts, columns);
     Projection p = stock;
     p.enableQ4KPrefill();
-    if (glimmerWalks) p.enableGlimmerFormats();
+    if (glimmerWalks) p.enableGlimmerFormats(lossyWalks);
+    // A lossy chunk runs the tile from glimmerLossyFromRowTiles row tiles, else the stock plan.
+    const bool fills =
+        !p.glimmerLossySegments() || glimmerLossyFills(linear.calibration(), {{p.outputSize, p.inputSize}, 2048});
     if (p.glimmerFormats() && !p.q4kCandidate() &&
-        (linear.plan(p, 2048).configuration().tile != LinearTile::GgufPrefillInt8 ||
-        linear.plan(p, 1, LinearEpilogue::None, nullptr, 2048).configuration().tile != LinearTile::GgufPrefillInt8))
+        ((linear.plan(p, 2048).configuration().tile == LinearTile::GgufPrefillInt8) != fills ||
+         linear.plan(p, 1, LinearEpilogue::None, nullptr, 2048).configuration() !=
+             linear.plan(p, 2048).configuration() ||
+         (!fills && linear.plan(p, 2048).configuration() != linear.plan(stock, 2048).configuration())))
       fail("a Glimmer walk lost the int8 plan or its compact read");
     // Production runs the tile where the chunk fills enough of its grid (q4kInt8Fills), else the stock plan: uniform
     // Q4_K, and Glimmer's of eight pairs a block alike.
@@ -1932,6 +1965,8 @@ void prefillInt8(MetalBackend &backend, const Linear &linear) {
     return p;
   };
   constexpr double kBound = 1e-2;
+  // Glimmer's lossy formats add their weights' rounding (0.3-0.7% relative RMS on these weights) to the inputs'.
+  constexpr double kLossyBound = 2e-2;
   // The tile computes the products of the rounded inputs: its error from them stays within this multiple of the bf16
   // tile's error on the exact inputs (1.01x measured, 20-core M5 Pro; at most 1.024x with Q8_0's cases, 12-core M6).
   constexpr double kRoundedBound = 1.25;
@@ -1958,8 +1993,9 @@ void prefillInt8(MetalBackend &backend, const Linear &linear) {
   const auto checkShapes = [&](const Outcome &o, const Linear &shaped, uint32_t rows, uint32_t K,
                                const std::string &name) {
     for (const Int8Gemm &gemm : o.int8Gemms) {
-      // Glimmer's K-quant walk runs one row tile a threadgroup.
-      const bool kquant = gemm.pipeline.find("_glimmer_") != std::string::npos;
+      // Glimmer's K-quant walk runs one row tile a threadgroup; its lossy tile stacks as af8g64 (Int8Gemm::formatId).
+      const bool kquant = gemm.pipeline.find("_glimmer_") != std::string::npos &&
+                          !gemm.pipeline.starts_with("gguf_prefill_int8_lossy_");
       const uint32_t stack = kquant ? 1 : int8PrefillStack(shaped.calibration(), rows, gemm.columns, K, gemm.formatId),
                      walk = std::max(int8PrefillWalk(shaped.calibration(), rows, K), stack);
       if (gemm.walk != walk || gemm.stack != stack ||
@@ -1994,7 +2030,8 @@ void prefillInt8(MetalBackend &backend, const Linear &linear) {
       for (uint32_t k = 0; k < GGUF_PREFILL_INT8_GROUP; ++k)
         rounded[at + k] = float(test::int8Code(x[at + k], block)) * block.scale;
     }
-    const std::vector<Dot> roundedDots = products(parts, columns, rounded, rows);
+    // Of the weights after Glimmer's lossy rule where its decode pass runs them.
+    const std::vector<Dot> roundedDots = products(parts, columns, rounded, rows, lossyWalks);
     const std::string name = what + " " + epilogueName(epilogue) + " " + std::to_string(rows) + " rows K " +
                              std::to_string(K) + (outliers ? " outliers" : "");
     const Outcome out = run(backend, linear, plan, p, nullptr, storageRows(x, K, rows, storage), aux, kPoisonNaN,
@@ -2035,10 +2072,23 @@ void prefillInt8(MetalBackend &backend, const Linear &linear) {
     // bitwise its own projection's.
     const auto dispatches = [&](bool gemm) {
       return std::count_if(out.pipelines.begin(), out.pipelines.end(), [&](const std::string &pipeline) {
-        return pipeline.starts_with("gguf_prefill_int8_") &&
+        return pipeline.starts_with("gguf_prefill_int8_") && !pipeline.starts_with("gguf_prefill_int8_lossy_decode_") &&
                (!pipeline.starts_with("gguf_prefill_int8_quantize")) == gemm;
       });
     };
+    // A decode pass before each lossy format's GEMM dispatch, each into the scratch's partials.
+    std::vector<std::string> decodes;
+    for (const std::string &pipeline : out.pipelines)
+      if (pipeline.starts_with("gguf_prefill_int8_lossy_decode_")) decodes.push_back(pipeline);
+    std::set<std::string> lossyFormats;
+    for (const Tensor *t : parts)
+      if (p.glimmerLossy(t->format))
+        lossyFormats.insert("gguf_prefill_int8_lossy_decode_" + std::string(fmtName(t->format)));
+    if (decodes.size() != lossyFormats.size() || !std::ranges::all_of(decodes, [&](const std::string &d) {
+          return lossyFormats.contains(d);
+        }))
+      fail(name + ": ran " + std::to_string(decodes.size()) + " lossy decode passes for " +
+           std::to_string(lossyFormats.size()) + " lossy formats");
     std::set<Fmt> formats;
     // A quantization each time the code order of the next format's dispatch changes (Projection::int8Order).
     std::optional<Int8Order> order;
@@ -2093,7 +2143,8 @@ void prefillInt8(MetalBackend &backend, const Linear &linear) {
     if (!outliers) worst = std::max(worst, added);
     worstRounded = std::max(worstRounded, fromRounded);
     if (nonfinite) fail(name + ": " + std::to_string(nonfinite) + " non-finite outputs");
-    if (!outliers && added > kBound) fail(name + ": adds relative RMS error " + std::to_string(added));
+    if (!outliers && added > (lossyWalks ? kLossyBound : kBound))
+      fail(name + ": adds relative RMS error " + std::to_string(added));
     if (fromRounded > kRoundedBound)
       fail(name + ": differs from the products of its inputs rounded per row and group by " +
            std::to_string(fromRounded) + "x the bf16 tile's error");
@@ -2137,10 +2188,100 @@ void prefillInt8(MetalBackend &backend, const Linear &linear) {
     };
     floatOutput(backend, linear, plan.sums(), p, input, out, want, N, label);
   };
+  // Glimmer's lossy decode pass on its own: each code and scale it writes into the partials (their layout:
+  // glimmer_lossy.h) is the CPU reference decoder's values after lossyRule, bit for bit, and the fp32 sums of the
+  // tile on them lie within 2^-18 of the sum of the products' magnitudes from the fp64 products of the rounded inputs
+  // with the rule's weights.
+  uint64_t ruleCodes = 0, ruleScales = 0;
+  double worstTerms = 0;
+  const auto lossyRuleCase = [&](Fmt f, uint32_t N, uint32_t K, uint32_t rows) {
+    const Tensor t = tensor(backend, f, N, K);
+    const Projection p = eligible({&t}, N);
+    const std::string label = std::string(fmtName(f)) + " lossy rule " + std::to_string(N) + "x" + std::to_string(K);
+    if (!p.glimmerLossy(f)) {
+      fail(label + ": missed the decode pass");
+      return;
+    }
+    const LinearPlan plan = Linear::plan({{N, K}, rows, LinearEpilogue::None}, int8For(p), FloatOutput::Float32);
+    const uint32_t storage = plan.storageRows();
+    const std::vector<float> x = activations(Inputs::Dense, storage, K);
+    const Scratch scratch(backend, plan.scratchSize());
+    const Guarded input = bfloats(backend, storageRows(x, K, rows, storage));
+    const Guarded output(backend, uint64_t{storage} * N * sizeof(float), 0xFF);
+    scratch.poison(kPoisonNaN);
+    CommandGraph graph;
+    static_cast<void>(linear.add(graph, {.input = input.view, .output = output.view, .scratch = scratch.bindings()},
+                                 p, plan));
+    static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
+    if (!scratch.intact() || !input.intact() || !output.intact()) fail(label + ": a write past a buffer");
+    const auto *codes = static_cast<const int8_t *>(scratch.partials.view.contents());
+    const auto *scales = reinterpret_cast<const uint32_t *>(codes + uint64_t{N} * K);
+    const auto record = [](uint32_t n, uint32_t unit, uint32_t units) {
+      return (uint64_t{n / QUANT_TILE_ROWS} * units + unit) * QUANT_TILE_ROWS + n % QUANT_TILE_ROWS;
+    };
+    std::vector<float> w(K), ruled(uint64_t{N} * K);
+    std::vector<int8_t> code(K);
+    std::vector<float> scale(K / 64);
+    uint64_t wrongCodes = 0, wrongScales = 0;
+    for (uint32_t n = 0; n < N; ++n) {
+      rowValues(f, t.native.data() + uint64_t{n} * rowBytes(f, K), K, w.data());
+      lossyRule(w.data(), K, code.data(), scale.data());
+      std::copy(w.begin(), w.end(), ruled.begin() + uint64_t{n} * K);
+      for (uint32_t g = 0; g < K / 64; ++g) {
+        ++ruleScales;
+        wrongScales += scales[record(n, g, K / 64)] != std::bit_cast<uint32_t>(scale[g]);
+      }
+      // Element e of a 32-input record: chunk c = (e % 16) / 4 at byte 8c, its low half e < 16, then 4 (e / 16).
+      for (uint32_t k = 0; k < K; ++k) {
+        const uint32_t e = k % 32, byte = 8 * ((e % 16) / 4) + 4 * (e / 16) + e % 4;
+        ++ruleCodes;
+        wrongCodes += codes[record(n, k / 32, K / 32) * 32 + byte] != code[k];
+      }
+    }
+    if (wrongCodes || wrongScales)
+      fail(label + ": " + std::to_string(wrongCodes) + " codes and " + std::to_string(wrongScales) +
+           " scales differ from the rule on the reference decoder's values");
+    // The tile: fp64 sums of the inputs' int8 codes times their scales with the rule's weights.
+    const auto *sums = static_cast<const float *>(output.view.contents());
+    uint64_t outside = 0;
+    std::vector<double> xr(K);
+    for (uint32_t r = 0; r < rows; ++r) {
+      for (uint32_t g = 0; g < K / 64; ++g) {
+        float most = 0;
+        for (uint32_t j = 0; j < 64; ++j) most = std::max(most, std::fabs(x[uint64_t{r} * K + 64 * g + j]));
+        const test::Int8Block block = test::int8Block(most);
+        for (uint32_t j = 0; j < 64; ++j)
+          xr[64 * g + j] = double(test::int8Code(x[uint64_t{r} * K + 64 * g + j], block)) * block.scale;
+      }
+      for (uint32_t n = 0; n < N; ++n) {
+        double sum = 0, terms = 0;
+        for (uint32_t k = 0; k < K; ++k) {
+          const double term = xr[k] * ruled[uint64_t{n} * K + k];
+          sum += term;
+          terms += std::fabs(term);
+        }
+        const double error = std::fabs(double(sums[uint64_t{r} * N + n]) - sum);
+        worstTerms = std::max(worstTerms, terms > 0 ? error / terms : error);
+        outside += !(error <= 0x1p-18 * terms);
+      }
+    }
+    if (outside) fail(label + ": " + std::to_string(outside) + " fp32 sums outside 2^-18 of their terms from fp64");
+  };
   auto formats = tileFormats(LinearTile::GgufPrefillInt8);
   formats.push_back(Q4K);
+  if (lossyWalks) formats.assign(std::begin(kLossy), std::end(kLossy));
   for (const Fmt f : formats) {
     if (!testedFormat(f)) continue;
+    if (lossyWalks) {
+      lossyRuleCase(f, 256, 1024, 136);
+      lossyRuleCase(f, 128, 6656, 65);
+      // Glimmer's projection inputs, as the K-quant walk's cases run them.
+      for (const uint32_t K : {4096u, 6656u, 19968u}) {
+        const Tensor deep = tensor(backend, f, 128, K);
+        chunk(eligible({&deep}, deep.N), {&deep}, LinearEpilogue::Residual, 136, false, std::string("Glimmer ") +
+              fmtName(f));
+      }
+    }
     if (f == Q4K) {
       const Tensor ordinary = tensor(backend, f, 128, 1024);
       Projection generic = projection({&ordinary}, ordinary.N);
@@ -2249,11 +2390,11 @@ void prefillInt8(MetalBackend &backend, const Linear &linear) {
                                                                              : MetalBuffer{},
                                                upload(backend, planes.meta))}});
     compact.enableQ4KPrefill();
-    if (glimmerWalks) compact.enableGlimmerFormats();
+    if (glimmerWalks) compact.enableGlimmerFormats(lossyWalks);
     const Projection view = eligible({&whole}, N).leadingInputs(kLeading);
     for (const uint32_t rows : {96u, 160u, 168u, 224u}) {
-      const LinearPlan plan = Linear::plan({{N, kLeading}, rows, LinearEpilogue::Residual},
-                                           kInt8, FloatOutput::BFloat16);
+      const LinearPlan plan = Linear::plan({{N, kLeading}, rows, LinearEpilogue::Residual}, int8For(view),
+                                           FloatOutput::BFloat16);
       const uint32_t storage = plan.storageRows();
       const std::vector<uint16_t> x = storageRows(activations(Inputs::Dense, storage, kLeading), kLeading, rows,
                                                   storage);
@@ -2269,7 +2410,7 @@ void prefillInt8(MetalBackend &backend, const Linear &linear) {
   }
   // Muse Glimmer 1.5's K-quant walk (glimmer_int8.h) against the CPU reference decoder: each format at every
   // epilogue over 224-, 136- and 65-row chunks with and without outliers, Glimmer's inputs and three segments fused.
-  if (glimmerWalks)
+  if (glimmerWalks && !lossyWalks)
     for (const Fmt f : kKQuant) {
       if (!testedFormat(f)) continue;
       const std::string label = std::string("Glimmer K-quant ") + fmtName(f);
@@ -2290,7 +2431,7 @@ void prefillInt8(MetalBackend &backend, const Linear &linear) {
     }
   // Q8_0 at K 320, five 64-input groups, no multiple of 256: Flash-Next's hyper-connection up projection takes 320
   // inputs in Q8_0.
-  {
+  if (!lossyWalks) {
     const Tensor t = tensor(backend, Q80, 1024, 320);
     const Projection p = eligible({&t}, t.N);
     for (const LinearEpilogue e : {LinearEpilogue::None, LinearEpilogue::Residual})
@@ -2301,6 +2442,7 @@ void prefillInt8(MetalBackend &backend, const Linear &linear) {
   // quantization of the rows for both tiles' schedules).
   for (const uint32_t other : {GGUF_FMT_AF5G64, GGUF_FMT_AF8G64, GGUF_FMT_Q80})
     for (const uint32_t K : {1024u, 5120u}) {
+      if (lossyWalks) break;
       const Tensor a = tensor(backend, Fmt(GGUF_FMT_AF4G64), 512, K), b = tensor(backend, Fmt(other), 384, K),
                    c = tensor(backend, Fmt(GGUF_FMT_AF4G64), 256, K);
       const std::vector<const Tensor *> parts{&a, &b, &c};
@@ -2320,7 +2462,15 @@ void prefillInt8(MetalBackend &backend, const Linear &linear) {
     if (!p.glimmerFormats()) fail("mixed Glimmer QKV missed its walk");
     chunk(p, parts, LinearEpilogue::None, 65, false, "mixed Glimmer QKV");
   };
-  if (glimmerWalks) {
+  if (lossyWalks) {
+    // UD-Q6_K_XL's Q8_0 queries and gates beside Q6_K keys and values, UD-Q3_K_XL's Q4_K and IQ3_XXS beside Q6_K, and
+    // two lossy formats in one projection, each its own decode pass into the same partials.
+    mixed(Q80, Q80, Q6K, Q6K);
+    mixed(Q6K, Q80, Q80, Q6K);
+    mixed(Q4K, IQ3XXS, Q6K, Q6K);
+    mixed(Q4K, IQ3XXS, Q5K, Q6K);
+    mixed(NVFP4, Q80, IQ2S, Q4K);
+  } else if (glimmerWalks) {
     mixed(Fmt(GGUF_FMT_AF5G64), Fmt(GGUF_FMT_AF4G64), Fmt(GGUF_FMT_AF5G64), Fmt(GGUF_FMT_AF5G64));
     mixed(Fmt(GGUF_FMT_AF4G64), Fmt(GGUF_FMT_AF4G64), Fmt(GGUF_FMT_AF5G64), Fmt(GGUF_FMT_AF4G64));
     // UD-Q2_K_XL's Q4_K queries, keys and values beside IQ3_XXS gates: a quantization in each code order.
@@ -2333,7 +2483,10 @@ void prefillInt8(MetalBackend &backend, const Linear &linear) {
   std::vector<std::pair<uint32_t, uint32_t>> pairs{
       {GGUF_FMT_AF4G64, GGUF_FMT_AF5G64}, {GGUF_FMT_Q80, GGUF_FMT_AF4G64}, {GGUF_FMT_AF4G64, GGUF_FMT_Q80},
       {GGUF_FMT_AF8G64, GGUF_FMT_AF4G64}, {GGUF_FMT_Q4K, GGUF_FMT_Q4K}};
-  if (glimmerWalks)
+  if (lossyWalks)
+    pairs = {{GGUF_FMT_Q6K, GGUF_FMT_Q6K}, {GGUF_FMT_Q80, GGUF_FMT_Q6K}, {GGUF_FMT_Q6K, GGUF_FMT_IQ3XXS},
+             {GGUF_FMT_NVFP4, GGUF_FMT_Q5K}, {GGUF_FMT_IQ2S, GGUF_FMT_Q4K}};
+  else if (glimmerWalks)
     pairs.insert(pairs.end(), {{GGUF_FMT_Q80, GGUF_FMT_Q80}, {GGUF_FMT_IQ3S, GGUF_FMT_Q4K}, {GGUF_FMT_Q4K, GGUF_FMT_Q41},
                                {GGUF_FMT_IQ3XXS, GGUF_FMT_IQ2XXS}, {GGUF_FMT_Q80, GGUF_FMT_IQ3S}});
   for (const auto [gateFormat, upFormat] : pairs) {
@@ -2344,9 +2497,9 @@ void prefillInt8(MetalBackend &backend, const Linear &linear) {
     const Projection gate = eligible({&gateTensor}, N), up = eligible({&upTensor}, N);
     const std::string pair = std::string("int8 SwiGLU ") + fmtName(Fmt(gateFormat)) + "/" + fmtName(Fmt(upFormat));
     const LinearPlan gatePlan =
-        Linear::plan({{N, K}, kRows, LinearEpilogue::None}, kInt8, FloatOutput::BFloat16);
+        Linear::plan({{N, K}, kRows, LinearEpilogue::None}, int8For(gate), FloatOutput::BFloat16);
     const LinearPlan upPlan =
-        Linear::plan({{N, K}, kRows, LinearEpilogue::UpWithGate}, kInt8, FloatOutput::BFloat16);
+        Linear::plan({{N, K}, kRows, LinearEpilogue::UpWithGate}, int8For(up), FloatOutput::BFloat16);
     const uint32_t storage = gatePlan.storageRows();
     const std::vector<uint16_t> x = storageRows(activations(Inputs::Dense, storage, K), K, kRows, storage);
     LinearScratchSize size = gatePlan.scratchSize();
@@ -2386,7 +2539,7 @@ void prefillInt8(MetalBackend &backend, const Linear &linear) {
   // the bf16 tile, and every other row's as they were.
   std::vector<std::pair<Fmt, bool>> nonFinite;
   for (const Fmt f : formats) nonFinite.emplace_back(f, true);
-  if (glimmerWalks)
+  if (glimmerWalks && !lossyWalks)
     for (const Fmt f : kKQuant) nonFinite.emplace_back(f, false);
   for (const auto [f, uniform] : nonFinite) {
     if (!testedFormat(f)) continue;
@@ -2422,6 +2575,20 @@ void prefillInt8(MetalBackend &backend, const Linear &linear) {
   for (const uint32_t walk : {4u, 8u, 16u})
     if (!walked[walk] && std::getenv("SPLASH_TEST_FORMATS") == nullptr)
       fail("int8 prefill: no chunk walked " + std::to_string(walk) + " row tiles");
+  if (lossyWalks) {
+    section("int8 prefill, Glimmer's lossy decode pass: q6k, nvfp4, iq2xs, iq2s, iq1m, q5k, q51, iq4nl, iq4xs, mxfp4 "
+            "and iq1s: " + std::to_string(ruleCodes) + " codes and " + std::to_string(ruleScales) +
+            " scales of the rule on the reference decoder's values bit for bit, fp32 sums within " +
+            digits(worstTerms) + " of their terms from fp64; K 1024, 4096, 5120, 6656, 12288 and 19968, every "
+            "epilogue over 224-, 168-, 136- and 65-row chunks with and without outliers, 600, 260 and 128 rows and "
+            "the " + std::to_string(SPLASH_PREFILL_TOKEN_BUDGET) +
+            "-row budget, fused, stacked and alone bitwise, last rows and "
+            "leading inputs bitwise; mixed QKVs of q80+q6k, q4k+iq3xxs+q6k, q4k+iq3xxs+q5k+q6k and nvfp4+q80+iq2s+q4k, "
+            "each segment its own bits; ups on their gates' codes; worst added relative RMS " + std::to_string(worst) +
+            ", worst error from the rounded inputs and the rule's weights " + std::to_string(worstRounded) +
+            "x the bf16 tile's; a non-finite input leaves its row alone not finite");
+    return;
+  }
   const char *walks = glimmerWalks ? "int8 prefill, Glimmer walks (packed q80, vector af4g64, K-quant)" : "int8 prefill";
   section(std::string(walks) +
           ": uniform Q4_K, af4g64, af5g64, af8g64, q80, af4g64 fused with af5g64, af8g64 and q80, K 1024 and 5120 (q80 "
@@ -2449,9 +2616,10 @@ void glimmerInt8Grids(MetalBackend &backend, const Linear &linear) {
   const auto grid = [&](Fmt f, uint32_t n, uint32_t k, LinearEpilogue ep) {
     const Tensor t = tensor(backend, f, n, k);
     Projection p = projection({&t}, n);
-    p.enableGlimmerFormats();
+    p.enableGlimmerFormats(lossyWalks);
     const LinearPlan plan = linear.plan(p, rows, ep);
-    if (!p.glimmerFormats() || plan.configuration().tile != LinearTile::GgufPrefillInt8)
+    if (!p.glimmerFormats() || plan.configuration().tile != LinearTile::GgufPrefillInt8 ||
+        plan.configuration().int8Lossy != lossyWalks)
       fail("Glimmer full grid missed int8");
     const std::string label = std::string(fmtName(f)) + " " + std::to_string(n) + "x" + std::to_string(k) +
                               " " + epilogueName(ep);
@@ -2465,12 +2633,18 @@ void glimmerInt8Grids(MetalBackend &backend, const Linear &linear) {
                           p, nullptr, input, aux, kPoisonNaN, n, label + " bf16");
     if (got.int8Gemms.size() != 1) fail(label + ": missing GEMM");
     const auto &name = got.int8Gemms.front().pipeline;
-    const std::string walk = f == Q80 ? "q80_packed_" : f == GGUF_FMT_AF4G64 ? "af4g64_vector_"
-                                                                            : std::string(fmtName(f)) + "_glimmer_";
+    const std::string walk = lossyWalks             ? "lossy_glimmer_"
+                             : f == Q80             ? "q80_packed_"
+                             : f == GGUF_FMT_AF4G64 ? "af4g64_vector_"
+                                                    : std::string(fmtName(f)) + "_glimmer_";
     if (!name.starts_with("gguf_prefill_int8_" + walk))
       fail(label + ": unexpected pipeline " + name);
+    const std::string decodePass = "gguf_prefill_int8_lossy_decode_" + std::string(fmtName(f));
+    if (lossyWalks && std::ranges::count(got.pipelines, decodePass) != 1)
+      fail(label + ": not one decode pass");
     double error = 0, baseline = 0, energy = 0, rounded = 0;
-    std::vector<float> weights(k), coded(k);
+    // The products of the rounded inputs with the weights the tile multiplies: the lossy rule's where it runs.
+    std::vector<float> weights(k), ruled(k), coded(k);
     for (uint32_t r : {0u, 1u, 7u, 8u, 15u, 16u, 31u, 32u, 95u, 257u, 1023u, 1024u, 2046u, 2047u}) {
       const float *row = x.data() + uint64_t{r} * k;
       for (uint32_t g = 0; g < k; g += 64) {
@@ -2483,9 +2657,11 @@ void glimmerInt8Grids(MetalBackend &backend, const Linear &linear) {
         const uint32_t c = j < 64 ? j : n - 1 - (j - 64) * (n / 64);
         const uint64_t i = uint64_t{r} * n + c;
         rowValues(f, t.native.data() + uint64_t{c} * rowBytes(f, k), k, weights.data());
+        ruled = weights;
+        if (lossyWalks) lossyRule(ruled.data(), k);
         const double factor = aux.empty() ? 1.0 : silu(bf16ToFloat(aux[i]));
         const double exact = dot(row, weights.data(), k).value * factor;
-        const double want = dot(coded.data(), weights.data(), k).value * factor;
+        const double want = dot(coded.data(), ruled.data(), k).value * factor;
         const double value = bf16ToFloat(got.output[i]), control = bf16ToFloat(base.output[i]);
         error += (value - exact) * (value - exact);
         baseline += (control - exact) * (control - exact);
@@ -2493,13 +2669,15 @@ void glimmerInt8Grids(MetalBackend &backend, const Linear &linear) {
         rounded += (value - want) * (value - want);
       }
     }
-    if (!(error <= baseline + 1e-4 * energy && rounded <= 1.25 * 1.25 * baseline))
+    // The lossy rule's weights add up to 2% relative RMS over the bf16 tile's, the exact walks' inputs 1%.
+    if (!(error <= baseline + (lossyWalks ? 4e-4 : 1e-4) * energy && rounded <= 1.25 * 1.25 * baseline))
       fail(label + ": full grid exceeds the int8 RMS bounds: error " + std::to_string(error / energy) + ", bf16 tile's " +
            std::to_string(baseline / energy) + ", from the rounded inputs " + std::to_string(rounded / energy));
     section("Glimmer 2048 rows: " + label + " " + name + " within both RMS bounds");
   };
   std::vector<Fmt> walks{Q80, Fmt(GGUF_FMT_AF4G64)};
   walks.insert(walks.end(), std::begin(kKQuant), std::end(kKQuant));
+  if (lossyWalks) walks.assign(std::begin(kLossy), std::end(kLossy));
   for (Fmt f : walks) {
     if (!testedFormat(f)) continue;
     grid(f, 8704, 6656, LinearEpilogue::None);
@@ -2508,6 +2686,51 @@ void glimmerInt8Grids(MetalBackend &backend, const Linear &linear) {
     grid(f, 19968, 6656, LinearEpilogue::UpWithGate);
     grid(f, 6656, 19968, LinearEpilogue::None);
   }
+}
+
+// The exact walks alone (enableGlimmerFormats without `lossy`): Glimmer's lossy formats, alone and beside Q8_0 or the
+// K-quant walk's, keep the stock plans and their bits, and with `lossy` take the lossy plans; the exact walks'
+// projections keep their plans and bits either way.
+void glimmerLossyOptOut(MetalBackend &backend, const Linear &linear) {
+  if (!linear.calibration().projection.prefillInt8) return;
+  constexpr uint32_t K = 6656, kRows = 2048;
+  uint32_t cases = 0;
+  const auto check = [&](const std::vector<const Tensor *> &parts, bool lossyFormats, const std::string &label) {
+    const uint32_t columns = segmentColumns(parts);
+    const Projection stock = projection(parts, columns);
+    Projection exact = stock, lossy = stock;
+    exact.enableGlimmerFormats(false);
+    lossy.enableGlimmerFormats(true);
+    const LinearPlan plan = linear.plan(exact, kRows), stockPlan = linear.plan(stock, kRows),
+                     lossyPlan = linear.plan(lossy, kRows);
+    if (lossyFormats ? exact.glimmerFormats() || plan.configuration() != stockPlan.configuration() ||
+                           !lossy.glimmerLossySegments() || !lossyPlan.configuration().int8Lossy
+                     : lossy.glimmerFormats() != exact.glimmerFormats() ||
+                           lossyPlan.configuration() != plan.configuration())
+      fail(label + ": wrong plan with or without the lossy decode pass");
+    const auto x = storageRows(activations(Inputs::Dense, plan.storageRows(), K), K, kRows, plan.storageRows());
+    const Outcome a = run(backend, linear, plan, exact, nullptr, x, {}, kPoisonNaN, columns, label + " opt-out");
+    const Outcome b = run(backend, linear, stockPlan, stock, nullptr, x, {}, kPoisonNaN, columns, label + " stock");
+    const bool decodes = std::ranges::any_of(a.pipelines, [](const std::string &d) {
+      return d.starts_with("gguf_prefill_int8_lossy_");
+    });
+    if (decodes || (lossyFormats && a.output != b.output))
+      fail(label + ": the opt-out ran the lossy decode pass or left the stock bits");
+    ++cases;
+  };
+  for (const Fmt f : kLossy) {
+    if (!testedFormat(f)) continue;
+    const Tensor t = tensor(backend, f, 256, K);
+    check({&t}, true, std::string(fmtName(f)) + " opt-out");
+  }
+  const Tensor q80 = tensor(backend, Q80, 512, K), q6k = tensor(backend, Q6K, 256, K),
+               q4k = tensor(backend, Q4K, 512, K), iq3 = tensor(backend, IQ3XXS, 256, K);
+  check({&q80, &q6k}, true, "q80+q6k opt-out");
+  check({&q4k, &iq3, &q6k}, true, "q4k+iq3xxs+q6k opt-out");
+  check({&q80}, false, "q80 opt-out");
+  check({&q4k, &iq3}, false, "q4k+iq3xxs opt-out");
+  section("int8-lossy opt-out: " + std::to_string(cases) +
+          " projections without the lossy decode pass keep the stock plans and bits, the exact walks theirs");
 }
 
 // ---------------------------------------------------------------- int8 prefill edges
@@ -3202,8 +3425,8 @@ void uniformQ4K(MetalBackend &backend, const Linear &linear) {
 }
 
 // GGUF_PROJECTION_ONLY=name[,name...] runs the sections of those names alone (register, staged, matrix, spread,
-// column, side-by-side, four-segments, one-pass, prefill, int8, int8-glimmer, leading, row-views, split-visibility,
-// narrow, float16, groups128, gather, uniform): a long suite in calls of its own.
+// column, side-by-side, four-segments, one-pass, prefill, int8, int8-glimmer, int8-lossy, leading, row-views,
+// split-visibility, narrow, float16, groups128, gather, uniform): a long suite in calls of its own.
 bool wants(const char *name) {
   const char *only = std::getenv("GGUF_PROJECTION_ONLY");
   if (!only) return true;
@@ -3265,6 +3488,17 @@ int main(int argc, char **argv) {
         prefillInt8Edges(backend, linear);
         glimmerInt8Grids(backend, linear);
         glimmerWalks = false;
+        rng = kept;
+      }
+      if (wants("int8-lossy")) {
+        // Glimmer's lossy decode pass, on draws of its own; the int8-glimmer section above runs the exact walks alone
+        // (enableGlimmerFormats without `lossy`).
+        const std::mt19937 kept = rng;
+        glimmerWalks = lossyWalks = true;
+        prefillInt8(backend, linear);
+        glimmerInt8Grids(backend, linear);
+        glimmerLossyOptOut(backend, linear);
+        glimmerWalks = lossyWalks = false;
         rng = kept;
       }
       if (wants("leading")) leadingInputs(backend, linear);

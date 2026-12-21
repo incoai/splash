@@ -264,6 +264,8 @@ void LinearPlan::requireConfiguration() const {
     throw std::invalid_argument("only a staged block plan of at most 8 rows runs the 16-row tile");
   if (c.int8Sixteens && c.tile != LinearTile::GgufPrefillInt8)
     throw std::invalid_argument("only the int8 prefill tile takes 16-input code sums");
+  if (c.int8Lossy && c.tile != LinearTile::GgufPrefillInt8)
+    throw std::invalid_argument("only the int8 prefill tile takes the lossy decode scratch");
   if (c.decodeInt8 && (c.tile != LinearTile::GgufStaged || !decodeInt8TakesSplits(k, c.splits)))
     throw std::invalid_argument("only a staged block plan of whole PQ2_0 blocks per split runs int8 activations");
   if (trellis_) {
@@ -377,7 +379,8 @@ LinearScratchSize LinearPlan::scratchSize() const noexcept {
   // Int8 prefill: the codes and scales of the stored rows, and their 16-input code sums where it takes them.
   if (config_.tile == LinearTile::GgufPrefillInt8)
     return {gguf_prefill_int8_table_bytes(k, storageRows()),
-            (config_.int8Sixteens ? 2 : 1) * gguf_prefill_int8_scale_bytes(k, storageRows()), 0, 0};
+            (config_.int8Sixteens ? 2 : 1) * gguf_prefill_int8_scale_bytes(k, storageRows()),
+            config_.int8Lossy ? glimmerLossyBytes(n, k) : 0, 0};
   // Staged split-K: [split][row][column] fp32 partials over the tile's rows,
   // a one-pass gate/up's of both tensors, and one counter per column tile of
   // each row group (a tile covers every row of its group): 64 columns, 32 in
@@ -711,7 +714,8 @@ void Linear::addGgufPrefillInt8(metal::CommandGraph &graph, const LinearBuffers 
   const uint32_t k = w.matrix.inputSize, storage = plan.storageRows(),
                  rowTiles = (w.rows + GGUF_PREFILL_INT8_ROWS - 1) / GGUF_PREFILL_INT8_ROWS;
   for (const QuantizedSegment &s : p.blocks().segments)
-    if (!quant_prefill_int8_format(s.formatId) && !p.q4kPrefill() && !p.glimmerKQuant(s.kernelFormat()))
+    if (!quant_prefill_int8_format(s.formatId) && !p.q4kPrefill() && !p.glimmerKQuant(s.kernelFormat()) &&
+        !p.glimmerLossy(s.kernelFormat()))
       throw std::invalid_argument(std::string("the int8 prefill tile does not take ") + s.name() + " weights");
   // The codes in the scratch: the plan's before over the same rows (b.prepared), else none. A dispatch whose walk
   // reads them in another order quantizes the rows again (a mixed Glimmer QKV of Q4_K and IQ3_XXS).
@@ -725,23 +729,43 @@ void Linear::addGgufPrefillInt8(metal::CommandGraph &graph, const LinearBuffers 
     if (held != order)
       addGgufPrefillInt8Quantize(graph, b.input, b.scratch.input, b.scratch.sums, k, w.rows, storage, order);
     held = order;
+    // Glimmer's lossy formats decode into the scratch's partials first, which their tile reads in their planes' place
+    // (kernels/common/glimmer_lossy.h): a thread a column's 64-input group.
+    const bool lossy = p.glimmerLossy(d.kernelFormat);
+    if (lossy) {
+      if (!plan.configuration().int8Lossy)
+        throw std::invalid_argument("Glimmer's lossy formats take a plan with the decode scratch (int8Lossy)");
+      requireBytes(b.scratch.partials, glimmerLossyBytes(d.columns, k), "lossy int8 decode scratch");
+      metal::BufferList decode{b.scratch.partials};
+      decode.insert(decode.end(), d.planes.begin(), d.planes.end());
+      graph.add(std::string("gguf_prefill_int8_lossy_decode_") + d.format, std::move(decode),
+                GgufPrefillInt8Params{d.params, storage, p.planeInputs() ? p.planeInputs() : k, 1, 1},
+                {d.columns / 64, k / GGUF_PREFILL_INT8_GROUP, 1}, {64, 1, 1});
+    }
     metal::BufferList bindings{b.scratch.input};
-    bindings.insert(bindings.end(), d.planes.begin(), d.planes.end());
+    if (lossy)
+      for (size_t i = 0; i < d.planes.size(); ++i) bindings.push_back(b.scratch.partials);
+    else
+      bindings.insert(bindings.end(), d.planes.begin(), d.planes.end());
     bindings.insert(bindings.end(), {b.output, epilogueInput(b, w.epilogue), b.scratch.sums});
-    // Glimmer's K-quant walk runs one row tile a threadgroup, its stage sized for that alone.
+    // Glimmer's K-quant walk runs one row tile a threadgroup, its stage sized for that alone. The lossy tile reads
+    // its codes as packed Q8_0's and stacks its row tiles as an 8-bit byte format's (af8g64) does.
     const bool kquant = p.glimmerKQuant(d.kernelFormat);
     // A simdgroup a tile: `stack` row tiles down one column, or one row tile of a column tile's.
-    const uint32_t stack = kquant ? 1 : int8PrefillStack(calibration_, w.rows, d.columns, k, d.formatId),
+    const uint32_t stack = kquant  ? 1
+                           : lossy ? int8PrefillStack(calibration_, w.rows, d.columns, k, GGUF_FMT_AF8G64)
+                                   : int8PrefillStack(calibration_, w.rows, d.columns, k, d.formatId),
                    simdgroups = stack == 1 ? GGUF_PREFILL_INT8_SIMDGROUPS : stack,
                    groups = d.columns / GGUF_TILE_COLUMNS * GGUF_PREFILL_INT8_SIMDGROUPS * rowTiles / simdgroups;
     // Muse Glimmer 1.5's Q8_0, af4g64 and K-quant walks (gguf_prefill_int8.metal); Q4_K and packed Q8_0 simdgroups
     // each stage their coefficients in a slice of their own.
     const bool packed = d.formatId == GGUF_FMT_Q80 && p.packedInt8(),
                vector = d.formatId == GGUF_FMT_AF4G64 && (p.glimmerFormats() & GlimmerAffine);
-    if ((d.formatId == GGUF_FMT_Q4K || packed) && simdgroups > GGUF_PREFILL_INT8_MOST_SIMDGROUPS)
+    if ((d.formatId == GGUF_FMT_Q4K || packed || lossy) && simdgroups > GGUF_PREFILL_INT8_MOST_SIMDGROUPS)
       throw std::logic_error("an int8 prefill threadgroup holds at most GGUF_PREFILL_INT8_MOST_SIMDGROUPS simdgroups");
-    const char *variant = kquant ? "_glimmer" : packed ? "_packed" : vector ? "_vector" : "";
-    graph.add(kernelInstance(std::string("gguf_prefill_int8_") + d.format + variant + "_" + epilogue,
+    const char *variant = kquant || lossy ? "_glimmer" : packed ? "_packed" : vector ? "_vector" : "";
+    graph.add(kernelInstance(std::string("gguf_prefill_int8_") + (lossy ? "lossy" : d.format) + variant + "_" +
+                                 epilogue,
                              plan.destination()),
               std::move(bindings),
               GgufPrefillInt8Params{d.params, storage, p.planeInputs() ? p.planeInputs() : k,

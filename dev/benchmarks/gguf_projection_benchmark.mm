@@ -7,8 +7,8 @@
 //                             [prefill=R[,R...]|rows=R[,R...]]
 // One segment per format and width, up to three (four for prefill), each a multiple of 64 columns.
 // Fused segments take no epilogue. SPLASH_GLIMMER_INT8_PREFILL=1 takes Muse Glimmer 1.5's walks on the int8 prefill
-// tile (Projection::enableGlimmerFormats) where the weights' formats have one; GGUF_PROJECTION_Q4K=pairs keeps a Q4_K
-// block's eight scale and minimum pairs.
+// tile (Projection::enableGlimmerFormats) where the weights' formats have one, their lossy decode pass too;
+// GGUF_PROJECTION_Q4K=pairs keeps a Q4_K block's eight scale and minimum pairs.
 // With rows=, it times a decode step's tiles at those row counts alone, up to a step's most rows (512): the matrix tile
 // at each, the staged tile and its row groups up to the device's most (ops::stagedRowGroups), and past 32 rows the bf16
 // prefill tile (prefill) beside them; a gate/up pair takes at most 64 rows. mix and low are a hyper-connection
@@ -346,8 +346,9 @@ int main(int argc, char **argv) {
       if (prefill && linear.calibration().projection.prefillInt8)
         for (Projection &p : ring) {
           p.enableQ4KPrefill();
-          if (const char *glimmer = std::getenv("SPLASH_GLIMMER_INT8_PREFILL"); glimmer && std::string(glimmer) == "1")
-            p.enableGlimmerFormats();
+          if (const char *glimmer = std::getenv("SPLASH_GLIMMER_INT8_PREFILL"); glimmer && std::string(glimmer) == "1") {
+            p.enableGlimmerFormats(true);
+          }
         }
       if (prefill) std::printf("Glimmer walks on the weights: %u\n", ring.front().glimmerFormats());
       std::vector<Case> cases;
@@ -359,12 +360,15 @@ int main(int argc, char **argv) {
         if (!logits)
           cases.push_back({"R" + std::to_string(rows), "prefill", Linear::plan(w, config, FloatOutput::BFloat16),
                            config == policy, {}});
-        if (!logits && ring.front().q4kPrefill() && policy.tile == LinearTile::GgufMatrix)
+        if (!logits && (ring.front().q4kPrefill() || ring.front().glimmerLossySegments()) &&
+            policy.tile == LinearTile::GgufMatrix)
           cases.push_back({"R" + std::to_string(rows), "matrix", Linear::plan(w, policy, destination), true, {}});
         const bool regular = std::ranges::all_of(images, [](const Image &i) { return quant_prefill_int8_format(i.format); });
-        if (!logits && (regular || ring.front().q4kPrefill() || (ring.front().glimmerFormats() & GlimmerKQuant))) {
+        if (!logits &&
+            (regular || ring.front().q4kPrefill() || (ring.front().glimmerFormats() & (GlimmerKQuant | GlimmerLossy)))) {
           const LinearConfig int8{.tile = LinearTile::GgufPrefillInt8,
-                                  .int8Sixteens = ring.front().glimmerKQuantSixteens()};
+                                  .int8Sixteens = ring.front().glimmerKQuantSixteens(),
+                                  .int8Lossy = ring.front().glimmerLossySegments()};
           cases.push_back({"R" + std::to_string(rows), "prefill int8", Linear::plan(w, int8, FloatOutput::BFloat16),
                            int8 == policy, {}});
           cases.push_back({"R" + std::to_string(rows), "int8 codes", Linear::plan(w, int8, FloatOutput::BFloat16),

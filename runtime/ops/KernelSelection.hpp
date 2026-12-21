@@ -52,6 +52,9 @@ struct UnitFormats final {
   // One projection at least is Muse Glimmer's Q2_K, whose int8 prefill plans take 16-input code sums
   // (LinearConfig::int8Sixteens); of a shape, ProjectionShape::prefillInt8Sixteens.
   bool prefillInt8Sixteens = false;
+  // One projection at least runs Muse Glimmer's lossy decode pass, whose int8 prefill plans take its scratch
+  // (LinearConfig::int8Lossy); of a shape, ProjectionShape::prefillInt8Lossy.
+  bool prefillInt8Lossy = false;
   bool operator==(const UnitFormats &) const = default;
 };
 // The formats of the projections of a plan (a gate/up plan's up and gate).
@@ -88,6 +91,9 @@ struct SplitChoice final {
 // of the int8 prefill tile's grid to run it (ProjectionCalibration::q4kInt8FromTiles),
 // and over a deep K no short tail past one wave (q4kInt8TailInputs).
 [[nodiscard]] bool q4kInt8Fills(const KernelCalibration &calibration, LinearWorkload w) noexcept;
+// Whether a chunk of `w` of Muse Glimmer's lossy formats (UnitFormats::prefillInt8Lossy) holds enough row tiles of
+// the int8 prefill tile to win back its decode pass (ProjectionCalibration::glimmerLossyFromRowTiles).
+[[nodiscard]] bool glimmerLossyFills(const KernelCalibration &calibration, LinearWorkload w) noexcept;
 // Whether a bf16 plan of `rows` rows of `matrix` runs the prefill tile rather
 // than the matrix tile, on a device that runs that one (MatmulLanes::Quads), a
 // decode step's or a prompt chunk's alike (MatrixLaw): never in one row group

@@ -229,6 +229,10 @@ struct ProjectionCalibration final {
   uint32_t q4kInt8TailInputs = 0;
   uint32_t q4kInt8TailFromTiles = 0;
   uint32_t q4kInt8TailToTiles = 0;
+  // Muse Glimmer 1.5's lossy formats (UnitFormats::prefillInt8Lossy) run the int8 prefill tile, after a decode pass
+  // over the whole matrix, only on chunks of at least this many of its 32-row tiles, else the plan of bf16
+  // activations: the pass costs a weight what the tile saves a weight over that many row tiles.
+  uint32_t glimmerLossyFromRowTiles = kNever;
 };
 
 struct FloatTileCalibration final {
@@ -695,6 +699,14 @@ inline constexpr uint32_t kApple10Q4kInt8FromTiles = 16;
 inline constexpr uint32_t kApple10Q4kInt8TailInputs = 16384;
 inline constexpr uint32_t kApple10Q4kInt8TailFromTiles = 22;
 inline constexpr uint32_t kApple10Q4kInt8TailToTiles = 30;
+// Muse Glimmer 1.5's lossy formats on the int8 prefill tile, decode pass and quantization included, against the plan
+// of bf16 activations on the 64-core M5 Ultra (Q6_K, NVFP4 and IQ2_S; the packed QKV, attention output, gate, up with
+// its gate and down; 65 to 2,048 rows, 20 rounds): from 14 row tiles (417 rows) every one took less time but Q6_K's up
+// at 432 rows (1% more), 6-23% less at 448; below, gate and up took up to 46% more at 65-384 rows, the narrower QKV,
+// attention output and down up to 70% more below 256 rows. The pass costs each weight the same on every GPU of the
+// family, and the tile saves each weight the same a row tile, so the count of row tiles, not their tiles a core,
+// decides: no tiles-a-core bound held across the shapes (gate and up took more at 117 a core, QKV less from 30).
+inline constexpr uint32_t kApple10GlimmerLossyFromRowTiles = 14;
 inline constexpr ProjectionCalibration kApple10Projection{
     .operationsPerSecond = 1'640'000'000'000,
     .columnSplits = kColumnLaw,
@@ -729,6 +741,7 @@ inline constexpr ProjectionCalibration kApple10Projection{
     .q4kInt8TailInputs = kApple10Q4kInt8TailInputs,
     .q4kInt8TailFromTiles = kApple10Q4kInt8TailFromTiles,
     .q4kInt8TailToTiles = kApple10Q4kInt8TailToTiles,
+    .glimmerLossyFromRowTiles = kApple10GlimmerLossyFromRowTiles,
 };
 
 // The 32-core M5 Max's row, which the 40-core one, unmeasured, takes too.

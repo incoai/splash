@@ -79,16 +79,24 @@ bool uniformQ4KHeaders(std::span<const uint8_t> headers) noexcept {
   return true;
 }
 
-void Projection::enableGlimmerFormats() noexcept {
+void Projection::enableGlimmerFormats(bool lossy) noexcept {
   glimmerFormats_ = 0;
   if (rotation || !inputSize || inputSize % GGUF_PREFILL_INT8_GROUP || weights_.segments.empty()) return;
-  bool q8 = false, affine = false, kquant = false;
+  bool q8 = false, affine = false, kquant = false, rounded = false;
   for (const auto &s : weights_.segments) {
     if (s.layout != QuantizedSegment::Layout::Planes || s.inputSize != inputSize) return;
     if (s.formatId == GGUF_FMT_Q80) q8 = true;
     else if (s.formatId == GGUF_FMT_AF4G64 || s.formatId == GGUF_FMT_AF5G64) affine = true;
     else if (glimmerKQuantFormat(s.formatId)) kquant = true;
+    else if (lossy && glimmerLossyFormat(s.formatId)) rounded = true;
     else return;
+  }
+  // A projection with lossy formats (decode pass) beside any of Q8_0 (packed walk) and the K-quant walk's formats:
+  // each dispatch on its own walk. Without them a mix keeps the stock plans, as with `lossy` off.
+  if (rounded) {
+    if (affine || inputSize % 256) return;
+    glimmerFormats_ = GlimmerLossy | (q8 ? GlimmerQ80 : 0) | (kquant ? GlimmerKQuant : 0);
+    return;
   }
   // The K-quant walk reads whole 256-input superblocks.
   if (kquant && (q8 || affine || inputSize % 256)) return;
