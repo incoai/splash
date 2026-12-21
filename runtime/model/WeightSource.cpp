@@ -30,6 +30,10 @@ namespace {
 // The block a Blocks read takes (SourceRead).
 constexpr uint64_t kBlockBytes = 4096;
 
+// The most bytes one pread reads: Darwin fails a count above INT_MAX with
+// EINVAL, and one tensor can be larger (a 2.75 GiB BF16 embedding).
+constexpr size_t kPreadBytes = size_t{1} << 30;
+
 // Bytes [offset, offset + size) of the file open at `fd`, of `fileBytes`
 // bytes, as the aligned blocks they lie in, into the reading thread's buffer
 // (grown to blockReadBufferBytes of the span when it is smaller), copied out;
@@ -62,7 +66,8 @@ void readWeightBytes(int fd, uint64_t offset, std::span<uint8_t> bytes) {
       offset > uint64_t(std::numeric_limits<off_t>::max()) - bytes.size())
     throw std::overflow_error("weight read offset overflow");
   while (!bytes.empty()) {
-    const ssize_t count = pread(fd, bytes.data(), bytes.size(), static_cast<off_t>(offset));
+    const ssize_t count =
+        pread(fd, bytes.data(), std::min<size_t>(bytes.size(), kPreadBytes), static_cast<off_t>(offset));
     if (count < 0 && errno == EINTR) continue;
     if (count < 0) throw std::system_error(errno, std::generic_category(), "read weight bytes");
     if (!count) throw std::runtime_error("truncated weight file");
