@@ -3580,10 +3580,12 @@ void checkKernels(metal::MetalBackend &backend) {
         checkNvfp4MatchesBf16(backend, geometry.queryHeads, geometry.layout(format));
       }
   // The accepted path moves once per distinct page geometry, including
-  // the 128-wide heads of the families with windowed attention.
+  // the 128-wide heads of the families with windowed attention. A shared
+  // key-value layout (Hy4-flash's latent rows) has no paged path commit: its
+  // commit writes the accepted rows again (Hy4Target::addMtpCommit).
   std::set<std::tuple<uint32_t, uint32_t, bool, kv::Format>> checked;
   model::forEachFamily([&](const auto &family) {
-    if (!family.relativeAttention().empty()) return;
+    if (!family.relativeAttention().empty() || family.kvLayout().sharedKeyValue) return;
     for (const kv::FormatFacts &facts : kv::kFormatFacts) {
       if (!(family.kvFormats & kv::formatBit(facts.format))) continue;
       const kv::Layout layout = test::attentionGeometry(family).layout(facts.format);
