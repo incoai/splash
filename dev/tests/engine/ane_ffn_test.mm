@@ -525,6 +525,14 @@ void keys(const DeviceCapabilities &device, const Model &mlx, const Model &gguf)
     return AneFfn::calibrationKey(std::array{SwiGluProjections{&p, &p, gguf.layers.front().down}}, on);
   };
   if (key(ordinary) == key(compact)) fail("ordinary and uniform Q4_K share a calibration key");
+  // Muse Glimmer's Q6_K on weights rounded to 8 bits (GlimmerLossy) against its stock plans and the exact walks only.
+  const Projection q6k(kIntermediate, kHidden,
+                       BlockWeights{{QuantizedSegment::planes(GGUF_FMT_Q6K, kIntermediate, kHidden, {}, {}, {})}});
+  Projection exact = q6k, lossy = q6k;
+  exact.enableGlimmerFormats(false);
+  lossy.enableGlimmerFormats(true);
+  if (key(q6k) != key(exact) || key(lossy) == key(q6k))
+    fail("Glimmer's lossy int8 prefill shares the stock calibration key, or its exact walks do not");
   test::rejects([&] { static_cast<void>(AneFfn::calibrationKey({}, on)); }, "ANE FFN split has no layers",
                 "layers the split does not take have a calibration key");
   section("keys: a calibration's key holds its layers and the int8-activation setting");

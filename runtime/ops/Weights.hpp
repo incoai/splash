@@ -12,6 +12,7 @@
 #include <initializer_list>
 #include <optional>
 #include <span>
+#include <string_view>
 #include <stdexcept>
 #include <utility>
 #include <vector>
@@ -131,10 +132,22 @@ struct ProjectionShape final {
   // (LinearConfig::int8Lossy).
   bool prefillInt8Lossy = false;
   // Its int8 prefill computes other values than the stock plans: on the uniform Q4_K tile or the K-quant walk. The
-  // persistent caches' namespace names it (engine::RuntimeCacheIdentity::q4kPrefill).
+  // persistent caches' namespace names it (int8PrefillValues).
   [[nodiscard]] bool int8Walk() const noexcept { return q4kCandidate || glimmerKQuant; }
   auto operator<=>(const ProjectionShape &) const = default;
 };
+
+// What the int8 prefill of a model's projections `shapes` computes where it runs (`int8Prefill`: int8 activations on a
+// device that takes the int8 prefill tile), as the persistent caches' namespace names it
+// (engine::RuntimeCacheIdentity::int8Prefill): the stock plans' values (none); Glimmer's exact int8 walks'
+// (ProjectionShape::int8Walk) or INT8 attention weights' (`int8Attention`), "q4k-int8"; or, where a projection rounds
+// its weights to 8 bits (ProjectionShape::prefillInt8Lossy), "q4k-int8 lossy", values neither of the others computes.
+[[nodiscard]] inline std::string_view int8PrefillValues(bool int8Prefill, std::span<const ProjectionShape> shapes,
+                                                        bool int8Attention) noexcept {
+  if (!int8Prefill) return {};
+  if (std::ranges::any_of(shapes, &ProjectionShape::prefillInt8Lossy)) return "q4k-int8 lossy";
+  return int8Attention || std::ranges::any_of(shapes, &ProjectionShape::int8Walk) ? "q4k-int8" : "";
+}
 
 // Prism ML's input rotation (metal/abi/Gguf.h, GGUF_ROTATION_BLOCK): a block
 // projection whose weights were stored for rotated inputs multiplies H (D x)

@@ -333,6 +333,13 @@ void glimmerLossyPlans() {
                 lossy.shape().prefillInt8Formats && !exact.glimmerFormats() && !exact.shape().prefillInt8Lossy &&
                 exact.shape() == stock.shape(),
             "wrong Glimmer lossy walk, or the exact walks took one");
+    const std::array lossyShapes{lossy.shape()}, exactShapes{exact.shape()};
+    require(int8PrefillValues(true, lossyShapes, false) == "q4k-int8 lossy" &&
+                int8PrefillValues(true, lossyShapes, true) == "q4k-int8 lossy" &&
+                int8PrefillValues(false, lossyShapes, true).empty() &&
+                int8PrefillValues(true, exactShapes, true) == "q4k-int8" &&
+                int8PrefillValues(true, exactShapes, false) == (exact.shape().int8Walk() ? "q4k-int8" : ""),
+            "lossy int8 prefill shared the exact or the stock plans' cache namespace");
     const uint32_t n = stock.outputSize, k = stock.inputSize;
     for (uint32_t family : {9u, 10u, 11u})
       for (uint32_t cores : {10u, 16u, 40u, 64u, 80u}) {

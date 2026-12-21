@@ -136,10 +136,18 @@ std::string familyValues() {
         require(engine::persistentCacheNamespace(bf16, states) != engine::persistentCacheNamespace(identity, states),
                 "bf16 activations shared auto's persistent cache namespace");
         auto q4k = identity;
-        q4k.q4kPrefill = true;
+        q4k.int8Prefill = "q4k-int8";
         require(engine::persistentCacheNamespace(q4k, states) != engine::persistentCacheNamespace(identity, states) &&
                     engine::persistentCacheNamespace(q4k, states) != engine::persistentCacheNamespace(bf16, states),
                 "Q4_K int8 prefill shared a persistent cache namespace");
+        // Glimmer's int8 prefill on weights rounded to 8 bits computes values of its own, which neither the exact
+        // walks' namespace nor the stock one holds.
+        auto lossy = identity;
+        lossy.int8Prefill = "q4k-int8 lossy";
+        require(engine::persistentCacheNamespace(lossy, states) != engine::persistentCacheNamespace(identity, states) &&
+                    engine::persistentCacheNamespace(lossy, states) != engine::persistentCacheNamespace(q4k, states) &&
+                    engine::persistentCacheNamespace(lossy, states) != engine::persistentCacheNamespace(bf16, states),
+                "lossy int8 prefill shared a persistent cache namespace");
       }
     }
   });

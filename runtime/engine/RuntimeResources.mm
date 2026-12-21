@@ -651,10 +651,10 @@ std::string persistentCacheNamespace(const RuntimeCacheIdentity &identity,
   if (const model::RopeScaling &rope = identity.ropeScaling; rope.yarn())
     canonical << "rope yarn " << std::setprecision(std::numeric_limits<double>::max_digits10) << rope.factor
               << ' ' << rope.originalContextTokens << '\n';
-  // So is auto's activations line: bf16 activations, asked for or a model's default, and Glimmer's int8 prefill of Q4_K
-  // and K-quant projections (ProjectionShape::int8Walk) or INT8 attention weights compute other pages and states.
+  // So is auto's activations line: bf16 activations, asked for or a model's default, and Glimmer's int8 prefill, exact
+  // or on weights rounded to 8 bits (ops::int8PrefillValues), compute other pages and states.
   if (identity.activations == ops::Int8Activations::Off) canonical << "activations bf16\n";
-  else if (identity.q4kPrefill) canonical << "activations q4k-int8\n";
+  else if (!identity.int8Prefill.empty()) canonical << "activations " << identity.int8Prefill << '\n';
   // 128 bits name it.
   return model::weightDigest(canonical.str()).substr(0, CacheDirectory::kNamespaceDigits);
 }
@@ -1242,10 +1242,9 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
                                              loaded.descriptor.ropeScaling);
     cacheIdentity.cachedStates = !states.target.layers ? "none" : states.target.cachedCodes ? "int8" : "exact";
     cacheIdentity.activations = operators.linear().int8Activations();
-    cacheIdentity.q4kPrefill =
-        cacheIdentity.activations == ops::Int8Activations::On && operators.calibration().projection.prefillInt8 &&
-        (std::ranges::any_of(plannedTarget.prefillProjections, &ops::ProjectionShape::int8Walk) ||
-         ops::PagedAttention::glimmerInt8PV(loaded.targetKvLayout(config.kvFormat)));
+    cacheIdentity.int8Prefill = ops::int8PrefillValues(
+        cacheIdentity.activations == ops::Int8Activations::On && operators.calibration().projection.prefillInt8,
+        plannedTarget.prefillProjections, ops::PagedAttention::glimmerInt8PV(loaded.targetKvLayout(config.kvFormat)));
   } catch (const std::exception &error) {
     throw RuntimeResourcesError(RuntimeResourceStage::ModelLoading, error.what(), memoryPlan.breakdown().describe());
   }
