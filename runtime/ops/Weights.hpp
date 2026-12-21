@@ -125,6 +125,11 @@ struct ProjectionShape final {
   bool q4kCandidate = false;
   // Muse Glimmer's Q2_K: the int8 prefill tile also takes 16-input code sums (LinearConfig::int8Sixteens).
   bool prefillInt8Sixteens = false;
+  // Its segments take Muse Glimmer's K-quant walk (GlimmerKQuant), whose formats the stock plans run on bf16.
+  bool glimmerKQuant = false;
+  // Its int8 prefill computes other values than the stock plans: on the uniform Q4_K tile or the K-quant walk. The
+  // persistent caches' namespace names it (engine::RuntimeCacheIdentity::q4kPrefill).
+  [[nodiscard]] bool int8Walk() const noexcept { return q4kCandidate || glimmerKQuant; }
   auto operator<=>(const ProjectionShape &) const = default;
 };
 
@@ -374,7 +379,7 @@ public:
             planOutputs_,
             lora.values(),
             destination == FloatOutput::Float32,
-            false, 0, q4kCandidate_, glimmerKQuantSixteens()};
+            false, 0, q4kCandidate_, glimmerKQuantSixteens(), (glimmerFormats() & GlimmerKQuant) != 0};
   }
 
   // Two or three projections of one input, each one unrotated tensor of one

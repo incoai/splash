@@ -651,8 +651,8 @@ std::string persistentCacheNamespace(const RuntimeCacheIdentity &identity,
   if (const model::RopeScaling &rope = identity.ropeScaling; rope.yarn())
     canonical << "rope yarn " << std::setprecision(std::numeric_limits<double>::max_digits10) << rope.factor
               << ' ' << rope.originalContextTokens << '\n';
-  // So is auto's activations line: bf16 activations, asked for or a model's default, and Q4_K projections on the int8
-  // prefill tile (Projection::enableQ4KPrefill), with Glimmer's INT8 attention weights, compute other pages and states.
+  // So is auto's activations line: bf16 activations, asked for or a model's default, and Glimmer's int8 prefill of Q4_K
+  // and K-quant projections (ProjectionShape::int8Walk) or INT8 attention weights compute other pages and states.
   if (identity.activations == ops::Int8Activations::Off) canonical << "activations bf16\n";
   else if (identity.q4kPrefill) canonical << "activations q4k-int8\n";
   // 128 bits name it.
@@ -1243,7 +1243,7 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
     cacheIdentity.activations = operators.linear().int8Activations();
     cacheIdentity.q4kPrefill =
         cacheIdentity.activations == ops::Int8Activations::On && operators.calibration().projection.prefillInt8 &&
-        (std::ranges::any_of(plannedTarget.prefillProjections, &ops::ProjectionShape::q4kCandidate) ||
+        (std::ranges::any_of(plannedTarget.prefillProjections, &ops::ProjectionShape::int8Walk) ||
          ops::PagedAttention::glimmerInt8PV(loaded.targetKvLayout(config.kvFormat)));
   } catch (const std::exception &error) {
     throw RuntimeResourcesError(RuntimeResourceStage::ModelLoading, error.what(), memoryPlan.breakdown().describe());

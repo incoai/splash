@@ -240,6 +240,9 @@ void glimmerFormatPlans() {
     require(p.glimmerFormats() == walk && p.packedInt8() == (walk == GlimmerQ80) && p.shape().prefillInt8Formats &&
                 !stock.glimmerFormats() && stock.shape().prefillInt8Formats == stockInt8,
             "wrong Glimmer walk or stock eligibility");
+    // The K-quant walk's values are not the stock plans': its shape names it for the persistent caches' namespace.
+    require(p.shape().int8Walk() == (walk == GlimmerKQuant) && !stock.shape().int8Walk(),
+            "a Glimmer K-quant walk shared the stock plans' cache namespace");
     for (uint32_t family : {9u, 10u, 11u}) {
       const Linear on(device(family), Int8Activations::On, StepKind::Prefill);
       const Linear off(device(family), Int8Activations::Off, StepKind::Prefill);
@@ -335,7 +338,7 @@ void q4kPrefillPlans() {
   Projection mixed(2 * n, k, BlockWeights{{planes(GGUF_FMT_Q4K), other}});
   mixed.enableQ4KPrefill();
   require(!mixed.shape().q4kCandidate && !plain.shape().q4kCandidate && !down.q4kPrefill() &&
-              down.leadingInputs(4096).shape().q4kCandidate,
+              down.leadingInputs(4096).shape().q4kCandidate && down.shape().int8Walk() && !plain.shape().int8Walk(),
           "Q4_K reservation lost on a view or enabled for unverified weights");
   // Muse Glimmer's shapes (packed QKV, attention output, gate/up and down, and
   // the GPU's part of the last two beside the Neural Engine) on a 64-core
