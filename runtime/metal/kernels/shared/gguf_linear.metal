@@ -252,28 +252,31 @@ template [[host_name("gguf_decode_pq20_m32_gate_up")]] kernel GgufDecodeGateUpKe
 // GPU compiler builds a staged loop for each format a pipeline decodes, and a cold 16-row fused pipeline took 18 s to
 // build with all 44 on the 16-core M5 Pro, 0.5 s with three.
 #define GGUF_DECODE_FUSED(R)                                                                                       \
-  kernel void gguf_decode_fused_m##R(device bfloat *input [[buffer(0)]], GGUF_SEGMENTS,                          \
-                                     device bfloat *output [[buffer(10)]],                                        \
-                                     device coherent(device) float *partials [[buffer(11)]],                      \
-                                     device atomic_uint *counters [[buffer(12)]],                                 \
-                                     constant GgufDecodeFusedParams &p [[buffer(13)]],                            \
-                                     uint2 group [[threadgroup_position_in_grid]],                                \
-                                     uint simd_lane [[thread_index_in_simdgroup]],                                \
-                                     uint simd_group [[simdgroup_index_in_threadgroup]]) {                        \
+  kernel void gguf_decode_fused_m##R(device bfloat *input [[buffer(0)]], GGUF_SEGMENTS,                            \
+                                     device bfloat *output [[buffer(10)]],                                         \
+                                     device coherent(device) float *partials [[buffer(11)]],                       \
+                                     device atomic_uint *counters [[buffer(12)]],                                  \
+                                     constant GgufDecodeFusedParams &p [[buffer(13)]],                             \
+                                     uint2 group [[threadgroup_position_in_grid]],                                 \
+                                     uint simd_lane [[thread_index_in_simdgroup]],                                 \
+                                     uint simd_group [[simdgroup_index_in_threadgroup]]) {                         \
     threadgroup half stage[kStagedStages]; threadgroup half2 tl[kQuantPairTableEntries]; threadgroup uint arrival; \
     GGUF_SEGMENT_OF(group.x, p.cols, GGUF_TILE_COLUMNS);                                                           \
-    const uint per = p.input_size / GGUF_STAGED_STEP / p.splits;                                                  \
-    const uint sb = group.y * per, se = sb + per;                                                                 \
+    const uint per = p.input_size / GGUF_STAGED_STEP / p.splits;                                                   \
+    const uint sb = group.y * per, se = sb + per;                                                                  \
     const uint origin = local * GGUF_TILE_COLUMNS + simd_group * GGUF_STAGED_COLUMNS, column0 = p.offset[s] + origin; \
-    threadgroup half *my = stage + simd_group * kStagedSimdgroupStage;                                            \
-    auto acc = staged_accumulator<R, GGUF_STAGED_COLUMNS, GGUF_STAGED_STEP>(input, p.input_size, my);                                         \
-    gguf_zero(acc);                                                                                               \
+    threadgroup half *my = stage + simd_group * kStagedSimdgroupStage;                                             \
+    auto acc = staged_accumulator<R, GGUF_STAGED_COLUMNS, GGUF_STAGED_STEP>(input, p.input_size, my);              \
+    gguf_zero(acc);                                                                                                \
     staged_accumulate_any<R, GGUF_STAGED_COLUMNS, GGUF_STAGED_STEP>(p.fmt[s], input, w0, w1, meta, p.input_size, origin, my, tl, \
-                                            simd_group * 32 + simd_lane, simd_lane, sb, se,                       \
-                                            staged_first_step(local, sb, se, p.spread), acc, fused_formats());    \
+                                            simd_group * 32 + simd_lane, simd_lane, sb, se,                        \
+                                            staged_first_step(local, sb, se, p.spread), acc, fused_formats());     \
     gguf_store_sums<R>(acc, p.splits, group.y, partials, counters + p.offset[s] / GGUF_TILE_COLUMNS + local,       \
-                       p.out_stride, column0, simd_group * 32 + simd_lane, &arrival,                              \
-                       [&](uint row, uint column, float v) { output[ulong(row) * p.out_stride + column0 + column] = bfloat(v); }); \
+                       p.out_stride, column0, simd_group * 32 + simd_lane, &arrival,                               \
+                       [&](uint row, uint column, float v) {                                                       \
+                         gguf_decode_store(output, v, nullptr, ulong(row) * p.out_stride + column0 + column,       \
+                                           kDecodeEpilogue);                                                       \
+                       });                                                                                         \
   }
 GGUF_DECODE_FUSED(8) GGUF_DECODE_FUSED(16) GGUF_DECODE_FUSED(24) GGUF_DECODE_FUSED(32)
 GGUF_DECODE_FUSED(40) GGUF_DECODE_FUSED(48) GGUF_DECODE_FUSED(56) GGUF_DECODE_FUSED(64)
@@ -667,7 +670,7 @@ kernel void gguf_decode_int8_fused(device char *input [[buffer(0)]], GGUF_SEGMEN
   if (kInt8RowGroups > 1) {
     const ulong group_rows = ulong(group.z) * Rows;
     input += group.z * gguf_rotation_int8_bytes(p.input_size, Rows);
-    output += group_rows * p.out_stride;
+    output += group_rows * p.out_stride * (kDecodeEpilogue == GGUF_DECODE_FLOAT32 ? sizeof(float) / sizeof(bfloat) : 1);
     partials += group_rows * p.splits * p.out_stride;
     counters += group.z * (p.out_stride / GGUF_TILE_COLUMNS);
   }
@@ -681,7 +684,10 @@ kernel void gguf_decode_int8_fused(device char *input [[buffer(0)]], GGUF_SEGMEN
   const uint stride = p.out_stride;
   gguf_store_sums<Rows>(sums, p.splits, group.y, partials, counters + p.offset[s] / GGUF_TILE_COLUMNS + local,
                         stride, column0, simd_group * 32 + simd_lane, &arrival,
-                        [=](uint row, uint column, float v) { output[ulong(row) * stride + column0 + column] = bfloat(v); });
+                        [=](uint row, uint column, float v) {
+                          gguf_decode_store(output, v, nullptr, ulong(row) * stride + column0 + column,
+                                            kDecodeEpilogue);
+                        });
 }
 // A gate/up pair in one pass, as gguf_decode_gate_up runs the bf16 pair: grid (32-column tiles, K partitions), one
 // simdgroup staging both tensors' same 32 columns on stages of their own, two each; the output is

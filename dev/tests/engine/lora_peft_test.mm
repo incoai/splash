@@ -56,6 +56,7 @@
 #include "model/QwenTarget.hpp"
 #include "model/WeightStore.hpp"
 #include "ops/Linear.hpp"
+#include "ops/Lora.hpp"
 #include "ops/MoE.hpp"
 
 #include <dispatch/dispatch.h>
@@ -392,20 +393,22 @@ Run run(MetalBackend &backend, const Linear &linear, Kind kind, const Projection
     out.grids.push_back({g.x, g.y, g.z, t.x, t.y, t.z});
     out.constants.push_back(d.constants);
   }
+  const uint32_t tileHeight = rows <= 8 ? 8u : rows <= 16 ? 16u : 32u;
+  const std::string stem = "lora_tile_m" + std::to_string(tileHeight) + "_";
   if (p.lora) {
-    const char *finish = kind == Kind::Head     ? "lora_tile_a_f32"
-                         : kind == Kind::Plain  ? "lora_tile_a"
-                         : kind == Kind::GateUp ? "lora_tile_g"
-                                                : "lora_tile_r";
+    const std::string finish = stem + (kind == Kind::Head     ? "a_f32"
+                                       : kind == Kind::Plain  ? "a"
+                                       : kind == Kind::GateUp ? "g"
+                                                              : "r");
     if (out.pipelines.empty() || out.pipelines.back() != finish)
-      fail(std::string("expected the projection to finish with ") + finish);
+      fail("expected the projection to finish with " + finish);
   }
   if (ffn || pair) {
-    const auto has = [&](const char *name) {
+    const auto has = [&](const std::string &name) {
       return std::find(out.pipelines.begin(), out.pipelines.end(), name) != out.pipelines.end();
     };
-    if (has("lora_tile_a") != bool(gate->lora)) fail("gate epilogue does not match its adapter");
-    if (has("lora_tile_g") != bool(up->lora)) fail("up epilogue does not match its adapter");
+    if (has(stem + "a") != bool(gate->lora)) fail("gate epilogue does not match its adapter");
+    if (has(stem + "g") != bool(up->lora)) fail("up epilogue does not match its adapter");
   }
   out.y.resize(uint64_t{rows} * outWidth);
   if (kind == Kind::Head) {

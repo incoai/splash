@@ -8,8 +8,7 @@
 #include "metal/kernels/common/dense_epilogue.h"
 #include "metal/kernels/common/gguf_staged_tile.h"
 
-constant constexpr ushort kLoraTileRows = 32;
-template <GgufEpilogue Ep, class Out>
+template <ushort TileRows, GgufEpilogue Ep, class Out>
 kernel void lora_tile(device const float *sums [[buffer(0)]], device const bfloat *t [[buffer(1)]],
                       device const bfloat *b0 [[buffer(2)]], device const bfloat *b1 [[buffer(3)]],
                       device const bfloat *b2 [[buffer(4)]], device const bfloat *aux [[buffer(5)]],
@@ -23,10 +22,10 @@ kernel void lora_tile(device const float *sums [[buffer(0)]], device const bfloa
     local -= tiles;
     column += p.cols[s];
   }
-  const uint origin = local * GGUF_STAGED_COLUMNS, row0 = tile.y * kLoraTileRows;
+  const uint origin = local * GGUF_STAGED_COLUMNS, row0 = tile.y * TileRows;
   constexpr ushort Cols = GGUF_STAGED_COLUMNS, KS = GGUF_STAGED_STEP;
   using Matrix = tensor<device bfloat, dextents<int, 2>, tensor_inline>;
-  constexpr auto descriptor = matmul2d_descriptor(kLoraTileRows, Cols, KS, false, true, false,
+  constexpr auto descriptor = matmul2d_descriptor(TileRows, Cols, KS, false, true, false,
                                                   matmul2d_descriptor::mode::multiply_accumulate);
   matmul2d<descriptor, execution_simdgroups<1>> operation;
   auto acc = operation.template get_destination_cooperative_tensor<Matrix, Matrix, float>();
@@ -34,11 +33,11 @@ kernel void lora_tile(device const float *sums [[buffer(0)]], device const bfloa
   if (p.lora.flags & (1u << s)) {
     const uint rank = p.lora.rank;
     Matrix a(const_cast<device bfloat *>(t) + ulong(row0) * p.lora.t_stride + p.lora.t_offset[s],
-             dextents<int, 2>{int(rank), kLoraTileRows}, array<int, 2>{1, int(p.lora.t_stride)});
+             dextents<int, 2>{int(rank), TileRows}, array<int, 2>{1, int(p.lora.t_stride)});
     Matrix b(const_cast<device bfloat *>(s == 0 ? b0 : s == 1 ? b1 : b2),
              dextents<int, 2>{int(rank), int(p.cols[s])}, array<int, 2>{1, int(rank)});
     for (uint step = 0; step < rank; step += KS) {
-      auto x = a.template slice<KS, kLoraTileRows>(step, 0);
+      auto x = a.template slice<KS, TileRows>(step, 0);
       auto w = b.template slice<KS, Cols>(step, origin);
       operation.run(x, w, acc);
     }
@@ -57,12 +56,20 @@ template <class Out>
 using LoraTileKernel = void(device const float *, device const bfloat *, device const bfloat *, device const bfloat *,
                             device const bfloat *, device const bfloat *, device Out *, constant LoraTileParams &,
                             uint2);
-// lora_tile_<epilogue>: of a plain projection into bf16 (a) or fp32 (a_f32, the vocabulary head's logits), of a
-// residual projection (r) and of an up projection of the gate's SiLU (g).
-template [[host_name("lora_tile_a")]] kernel LoraTileKernel<bfloat> lora_tile<EpNone, bfloat>;
-template [[host_name("lora_tile_a_f32")]] kernel LoraTileKernel<float> lora_tile<EpNone, float>;
-template [[host_name("lora_tile_r")]] kernel LoraTileKernel<bfloat> lora_tile<EpResidual, bfloat>;
-template [[host_name("lora_tile_g")]] kernel LoraTileKernel<bfloat> lora_tile<EpUpWithGate, bfloat>;
+// lora_tile_m<rows>_<epilogue>: of a plain projection into bf16 (a) or fp32 (a_f32, the vocabulary head's logits),
+// of a residual projection (r) and of an up projection of the gate's SiLU (g).
+#define LORA_TILE(R, ep, Ep, Out)                                                                                    \
+  template [[host_name("lora_tile_m" #R "_" #ep)]] kernel LoraTileKernel<Out> lora_tile<R, Ep, Out>;
+#define LORA_TILE_ROWS(R)                                                                                            \
+  LORA_TILE(R, a, EpNone, bfloat)                                                                                    \
+  LORA_TILE(R, a_f32, EpNone, float)                                                                                 \
+  LORA_TILE(R, r, EpResidual, bfloat)                                                                                \
+  LORA_TILE(R, g, EpUpWithGate, bfloat)
+LORA_TILE_ROWS(8)
+LORA_TILE_ROWS(16)
+LORA_TILE_ROWS(32)
+#undef LORA_TILE_ROWS
+#undef LORA_TILE
 
 // The single shared expert occupies the last route of each input row.
 // Its grouped position follows the resident experts and varies by batch.

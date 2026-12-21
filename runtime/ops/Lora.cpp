@@ -66,10 +66,10 @@ void addUpdate(metal::CommandGraph &graph, const Linear &linear, const LinearBuf
   if (epilogue != LinearEpilogue::None)
     requireBytes(aux, values * sizeof(uint16_t), epilogue == LinearEpilogue::Residual ? "LoRA residual" : "LoRA gate");
   addDown(graph, linear, buffers.input, rows, update, t, decode);
-  const std::string kernel = kernelInstance(epilogue == LinearEpilogue::None       ? "lora_tile_a"
-                                            : epilogue == LinearEpilogue::Residual ? "lora_tile_r"
-                                                                                   : "lora_tile_g",
-                                            destination);
+  const uint32_t tileHeight = tileRows(rows);
+  const char epilogueSuffix = epilogue == LinearEpilogue::None ? 'a' : epilogue == LinearEpilogue::Residual ? 'r' : 'g';
+  const std::string kernel =
+      kernelInstance("lora_tile_m" + std::to_string(tileHeight) + "_" + epilogueSuffix, destination);
   // Every segment's rows take the epilogue, a segment without a correction its sums alone: up to three consecutive
   // segments a dispatch, each correction's B in its slot, a slot without one binding another buffer no tile reads.
   constexpr size_t kDispatchSegments = std::extent_v<decltype(LoraTileParams::cols)>;
@@ -94,7 +94,7 @@ void addUpdate(metal::CommandGraph &graph, const Linear &linear, const LinearBuf
     graph.add(kernel,
               {sums, t, b[0] ? b[0] : spare, b[1] ? b[1] : spare, b[2] ? b[2] : spare,
                epilogue == LinearEpilogue::None ? sums : aux, y},
-              params, {columnTiles, (rows + kTileRows - 1) / kTileRows, 1}, {32, 1, 1});
+              params, {columnTiles, (rows + tileHeight - 1) / tileHeight, 1}, {32, 1, 1});
   }
 }
 

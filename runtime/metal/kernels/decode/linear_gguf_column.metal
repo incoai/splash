@@ -205,15 +205,19 @@ kernel void gguf_column_u(GGUF_COLUMN_ARGS, device bfloat *output [[buffer(4)]],
 // them on the staged tile: the threadgroup's columns pick their segment, whose planes and format they decode as the
 // segment's own dispatch does, bit for bit. Grid (the segments' columns / GGUF_COLUMN_COLUMNS, K partitions).
 // Bindings: input, the segments' planes, output, the split partials and counters; then GgufColumnFusedParams.
-kernel void gguf_column_fused(device const bfloat *input [[buffer(0)]], GGUF_SEGMENTS,
-                              device bfloat *output [[buffer(10)]], GGUF_COLUMN_SPLIT_ARGS(11),
-                              constant GgufColumnFusedParams &p [[buffer(13)]], GGUF_COLUMN_THREAD_ARGS) {
-  threadgroup gguf_column::Shared<false> shared;
-  GGUF_SEGMENT_OF(group.x, p.cols, GGUF_COLUMN_COLUMNS);
-  const GgufColumnParams segment{p.rows, p.input_size, p.out_stride, p.offset[s], p.fmt[s], p.splits};
-  gguf_column::project<EpNone, false, bfloat>(input, {w0, w1, meta}, {w0, w1, meta}, input, output, partials,
-                                              counters, segment, local, group.y, sg, lane, shared);
-}
+#define GGUF_COLUMN_FUSED(Name, Out)                                                                           \
+  kernel void Name(device const bfloat *input [[buffer(0)]], GGUF_SEGMENTS,                                    \
+                   device Out *output [[buffer(10)]], GGUF_COLUMN_SPLIT_ARGS(11),                              \
+                   constant GgufColumnFusedParams &p [[buffer(13)]], GGUF_COLUMN_THREAD_ARGS) {                \
+    threadgroup gguf_column::Shared<false> shared;                                                             \
+    GGUF_SEGMENT_OF(group.x, p.cols, GGUF_COLUMN_COLUMNS);                                                     \
+    const GgufColumnParams segment{p.rows, p.input_size, p.out_stride, p.offset[s], p.fmt[s], p.splits};       \
+    gguf_column::project<EpNone, false, Out>(input, {w0, w1, meta}, {w0, w1, meta}, input, output, partials,   \
+                                             counters, segment, local, group.y, sg, lane, shared);             \
+  }
+GGUF_COLUMN_FUSED(gguf_column_fused, bfloat)
+GGUF_COLUMN_FUSED(gguf_column_fused_f32, float)
+#undef GGUF_COLUMN_FUSED
 #undef GGUF_COLUMN_PLAIN
 #undef GGUF_COLUMN_THREAD_ARGS
 #undef GGUF_COLUMN_SPLIT_ARGS
