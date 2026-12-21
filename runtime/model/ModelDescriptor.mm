@@ -1086,8 +1086,8 @@ OqhManifest readOqh(NSDictionary *config, const TargetLayout &target) {
   if (requireWhole(block[@"version"], "omlx_oqh version") != 2)
     throw std::invalid_argument("unsupported oQh version; Splash reads omlx_oqh version 2");
   const auto *layout = std::get_if<Qwen4ExpLayout>(&target);
-  if (!layout || *layout != kQwen4_35BLayout)
-    throw std::invalid_argument("oQh version 2 requires Qwen4-35B-A3B");
+  if (!layout)
+    throw std::invalid_argument("oQh version 2 requires a Qwen4Exp-family target");
   NSDictionary *tensors = requireObject(block, @"tensors", "omlx_oqh tensors");
   if (!tensors.count) throw std::invalid_argument("omlx_oqh tensors must not be empty");
   OqhManifest result;

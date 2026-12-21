@@ -57,8 +57,11 @@ void writeWords(uint8_t *to, const OqhProjection &source, uint64_t offset, uint6
 // gate/up stack. Read these small tensors in bulk, not once per expert.
 void writeOqhMetadata(uint8_t *image, const OqhSection &part) {
   const OqhProjection &source = *part.source;
-  if (source.rowScales->bytes > kLoadStepBytes || source.inputSigns->bytes > kLoadStepBytes ||
-      source.outputSigns->bytes > kLoadStepBytes)
+  // The signs tensors are bit-packed (8x smaller than the float scales) and
+  // stay single reads; the row scales of a wide fused expert stack (512 x
+  // 2560 x 4 B = 5 MiB for Qwen3.8-Flash-Next) can outgrow one load step,
+  // so they are read per expert, well inside it.
+  if (source.inputSigns->bytes > kLoadStepBytes || source.outputSigns->bytes > kLoadStepBytes)
     throw WeightStoreError("oQh metadata exceeds one load step: " + part.name);
   const uint64_t in = source.columns / 8, out = part.rows / 8;
   const bool common = source.inputSigns->bytes == in;
@@ -66,17 +69,18 @@ void writeOqhMetadata(uint8_t *image, const OqhSection &part) {
   source.inputSigns->read(0, input);
   std::vector<uint8_t> output(uint64_t{source.rows} * source.experts / 8);
   source.outputSigns->read(0, output);
-  std::vector<float> scales(uint64_t{source.rows} * source.experts);
-  source.rowScales->read(0, {reinterpret_cast<uint8_t *>(scales.data()), scales.size() * sizeof(float)});
+  std::vector<float> scales(part.rows);
   for (uint32_t expert = 0; expert < source.experts; ++expert) {
     const uint64_t first = uint64_t{expert} * source.rows + part.first;
     uint8_t *signs = image + part.signs + expert * (in + out);
-    std::memcpy(signs, input.data() + (common ? 0 : expert * in), in);
-    std::memcpy(signs + in, output.data() + first / 8, out);
-    const float *rows = scales.data() + first;
-    for (float scale : std::span(rows, part.rows))
+    memcpy(signs, input.data() + (common ? 0 : expert * in), in);
+    memcpy(signs + in, output.data() + first / 8, out);
+    source.rowScales->read(first * sizeof(float),
+                           {reinterpret_cast<uint8_t *>(scales.data()), part.rows * sizeof(float)});
+    for (float scale : std::span(scales.data(), part.rows))
       if (!std::isfinite(scale) || scale == 0) throw WeightStoreError("invalid oQh row scale: " + part.name);
-    std::memcpy(image + part.scales + uint64_t{expert} * part.rows * sizeof(float), rows, part.rows * sizeof(float));
+    memcpy(image + part.scales + uint64_t{expert} * part.rows * sizeof(float), scales.data(),
+           part.rows * sizeof(float));
   }
 }
 
