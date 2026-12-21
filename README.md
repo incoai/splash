@@ -86,7 +86,7 @@ Use `--model OWNER/REPO:VARIANT` to select a GGUF variant.
 
 - **Weights** · Splash also supports compatible [AWQ, GPTQ, AutoRound and compressed-tensors](docs/models.md#integer-targets)
   checkpoints, [block-scaled FP8](docs/models.md#fine-grained-fp8-targets), MXFP4, MXFP8, NVFP4 and [BF16/F16](docs/models.md#16-bit-weights).
-  Qwen4-35B-A3B also loads [oQh v2](docs/models.md#oqh-v2) checkpoints.
+  Qwen4-35B-A3B and Qwen3.8-Flash-Next also load [oQh v2](docs/models.md#oqh-v2) checkpoints.
 - **[LoRA](docs/models.md#lora-adapters)** · Add `--lora DIR` to apply a PEFT adapter without changing the base weights.
 - **[Mac app](docs/package.md#desktop-app)** · Open **…** next to a model to choose a chat template or load a LoRA adapter
   or DFlash2 draft from disk or Hugging Face.
