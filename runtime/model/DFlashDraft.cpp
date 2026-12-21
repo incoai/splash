@@ -53,7 +53,8 @@ DFlashDraftLayout draftLayout(uint32_t hiddenSize, uint32_t vocabularySize, uint
     throw std::invalid_argument("a DFlash2 draft reads 1 to " + std::to_string(most) +
                                 " target layers, ascending");
   if (!layers) throw std::invalid_argument("a DFlash2 draft has at least one layer");
-  // Its projections quantize in groups of 64 columns (DraftCheckpoint.cpp).
+  // BF16 projections load in groups of 64. DraftCheckpoint checks packed
+  // projections against the wider Q4_K block when it plans their images.
   if (!intermediateSize || intermediateSize % 64)
     throw std::invalid_argument("a DFlash2 draft's intermediate size is a positive multiple of 64");
   if (!(rotaryTheta > 0)) throw std::invalid_argument("a DFlash2 draft's rotary theta is positive");

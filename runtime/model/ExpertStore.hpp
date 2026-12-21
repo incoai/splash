@@ -52,18 +52,20 @@
 //
 // Once a round has staged its experts, the next experts are read ahead while
 // the GPU runs, into the places the round left free, an expert at a time in
-// pieces of at most kAheadPieceBytes (whole, where reading any of its rows
-// reads all of its codes: GPTQ's, AWQ's), most likely first: the load's experts
-// of its next round, or after a cycle's load's round the next block's experts
-// that are likely routed and not resident, those the next block's router
-// picks from the rows this block's input routes (the rows change little from
-// block to block), by their summed routing weights. A long chunk (rows * topK
-// >= 3 * experts) routes nearly every expert of the next block: one more host
-// step after its last repack reads them ahead into the whole staging, while
-// the GPU runs this block's experts and the next block's mixing. The next
-// round stops the read-ahead and takes over the experts it routes where they
-// are, reading what the readers had not (or failed to: a read ahead of an
-// expert no step routes is no failure).
+// pieces of at most kAheadPieceBytes, or kPrefillPieceBytes where a long
+// prefill chunk reads the next block's ahead (whole, where reading any of
+// its rows reads all of its codes: GPTQ's, AWQ's), most likely first: the
+// load's experts of its next round, or after a cycle's load's round the next
+// block's experts that are likely routed and not resident, those the next
+// block's router picks from the rows this block's input routes (the rows
+// change little from block to block), by their summed routing weights.
+// Decode reads ahead only the highest-ranked missing expert. A long chunk
+// (rows * topK >= 3 * experts) routes nearly every expert of the next block:
+// one more host step after its last repack reads them ahead into the whole
+// staging, while the GPU runs this block's experts and the next block's
+// mixing. The next round stops the read-ahead and takes over the experts it
+// routes where they are, reading what the readers had not (or failed to: a
+// read ahead of an expert no step routes is no failure).
 //
 // The live chunks and the staging are memory the engine gives back while
 // idle (model::WeightMemory): released, every slot is free. A restore takes
@@ -155,6 +157,9 @@ struct ExpertStoreOptions final {
   // size needs larger ones to fit the expert kernels' table
   // (streamedExpertChunkLayout).
   uint64_t elasticChunkBytes = kExpertElasticChunkBytes;
+  // Retain demand reads for small decode steps as reclaimable system file
+  // pages outside memoryBytes. No speculative reads or prefill populate it.
+  bool fileCache = false;
 };
 
 class ExpertStore final : public ops::MoeExpertStream, public WeightMemory {

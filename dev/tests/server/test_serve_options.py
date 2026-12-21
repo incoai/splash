@@ -149,7 +149,7 @@ OPTIONS = {
     ),
     "--kv-format": values(
         "--kv-format",
-        {"int8": "int8", "bf16": "bf16", "nvfp4": "nvfp4"},
+        {name: name for name in ("int8", "bf16", "nvfp4", "q4_gs32_zpf16")},
         ("fp16", "fp4"),
     ),
     "--state-format": values(
@@ -198,6 +198,11 @@ OPTIONS = {
             "16G": 16 * 1024**3,
         },
         ("0", "bad", "-2G"),
+    ),
+    "--expert-file-cache": values(
+        "--expert-file-cache",
+        {"off": "off", "on": "on"},
+        ("", "auto", "ON", "true"),
     ),
     "--sparse-kv-memory": values(
         "--sparse-kv-memory",

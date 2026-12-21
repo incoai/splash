@@ -517,6 +517,14 @@ void keys(const DeviceCapabilities &device, const Model &mlx, const Model &gguf)
       AneFfn::calibrationKey(gguf.layers, on) == AneFfn::calibrationKey(gguf.layers, off))
     fail("int8 activations on and off share a calibration key");
   if (mlxOn == AneFfn::calibrationKey(gguf.layers, on)) fail("two models' layers share a calibration key");
+  auto gate = QuantizedSegment::planes(GGUF_FMT_Q4K, kIntermediate, kHidden, {}, {}, {});
+  const Projection ordinary(kIntermediate, kHidden, BlockWeights{{gate}});
+  gate.uniformQ4K = true;
+  const Projection compact(kIntermediate, kHidden, BlockWeights{{gate}});
+  const auto key = [&](const Projection &p) {
+    return AneFfn::calibrationKey(std::array{SwiGluProjections{&p, &p, gguf.layers.front().down}}, on);
+  };
+  if (key(ordinary) == key(compact)) fail("ordinary and uniform Q4_K share a calibration key");
   test::rejects([&] { static_cast<void>(AneFfn::calibrationKey({}, on)); }, "ANE FFN split has no layers",
                 "layers the split does not take have a calibration key");
   section("keys: a calibration's key holds its layers and the int8-activation setting");

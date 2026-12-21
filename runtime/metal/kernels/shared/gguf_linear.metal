@@ -201,6 +201,7 @@ using GgufDecodeKernel = void(device bfloat *, device uchar *, device uchar *, d
   GGUF_DECODE(F, f, 8) GGUF_DECODE(F, f, 16) GGUF_DECODE(F, f, 24) GGUF_DECODE(F, f, 32) GGUF_DECODE(F, f, 40)    \
   GGUF_DECODE(F, f, 48) GGUF_DECODE(F, f, 56) GGUF_DECODE(F, f, 64)
 QUANT_FORMATS(GGUF_DECODE_FORMAT)
+GGUF_DECODE_FORMAT(FmtQ4KUniform, q4ku)
 #undef GGUF_DECODE_FORMAT
 #undef GGUF_DECODE
 
@@ -331,6 +332,7 @@ inline void gguf_leading_planes(thread device uchar *&w0, thread device uchar *&
   GGUF_PREFILL(F, f, a, EpNone, bfloat) GGUF_PREFILL(F, f, a_f32, EpNone, float)                                   \
   GGUF_PREFILL(F, f, r, EpResidual, bfloat) GGUF_PREFILL(F, f, g, EpUpWithGate, bfloat)
 QUANT_FORMATS(GGUF_PREFILL_FORMAT)
+GGUF_PREFILL_FORMAT(FmtQ4KUniform, q4ku)
 #undef GGUF_PREFILL_FORMAT
 #undef GGUF_PREFILL
 

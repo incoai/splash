@@ -193,6 +193,11 @@ struct QuantizedSegment final {
   uint32_t formatId = kFloat32;
   Layout layout = Layout::Rows;
   uint32_t trellisCode = 0, rotIn = 0, rotOut = 0;
+  // A Q4_K projection with one pair of F32 coefficients per block keeps
+  // Q4_K's plans and reductions. Only the kernels and metadata stride differ.
+  bool uniformQ4K = false;
+  [[nodiscard]] uint32_t kernelFormat() const noexcept { return uniformQ4K ? GGUF_FMT_Q4K_UNIFORM : formatId; }
+  [[nodiscard]] uint32_t metaBytes() const noexcept { return uniformQ4K ? 8u : format().meta_bytes; }
 
   [[nodiscard]] bool isTrellis() const noexcept { return layout == Layout::Trellis; }
 

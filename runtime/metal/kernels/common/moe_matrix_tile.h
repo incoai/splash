@@ -45,9 +45,7 @@ template <class F>
 inline void moe_dequant_chunk(typename F::Chunk q, QuantCoef k, threadgroup half2 *table, thread half4 &lo,
                               thread half4 &hi) {
   if constexpr (F::Kind == QuantLinear) {
-    const uint4 codes = F::codes(q);
-    lo = half4(fma(float4(as_type<half4>(codes.xy)), float4(k.s.x), float4(k.m.x)));
-    hi = half4(fma(float4(as_type<half4>(codes.zw)), float4(k.s.y), float4(k.m.y)));
+    dequant_linear_chunk<F>(q, k, lo, hi);
   } else dequant_chunk<F>(q, k, table, lo, hi);
 }
 

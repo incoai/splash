@@ -37,16 +37,21 @@ _SURROGATE = re.compile("[\ud800-\udfff]")
 MAX_STOP_CHARACTERS = 16 * 1024
 
 
+@functools.cache
+def _marker_prefixes(markers):
+    # The chat format's fixed markers, longest proper prefix first.
+    prefixes = {m[:n] for m in markers for n in range(1, len(m))}
+    return tuple(sorted(prefixes, key=len, reverse=True))
+
+
 def hold_partial(text, *markers):
     """`text` split before its longest end that begins one of `markers`, which
     more text may complete."""
-    longest = max(len(marker) for marker in markers)
-    for length in range(min(len(text), longest - 1), 0, -1):
-        if any(
-            length < len(marker) and text.endswith(marker[:length])
-            for marker in markers
-        ):
-            return text[:-length], text[-length:]
+    prefixes = _marker_prefixes(markers)
+    if text.endswith(prefixes):
+        for prefix in prefixes:
+            if text.endswith(prefix):
+                return text[: -len(prefix)], prefix
     return text, ""
 
 
@@ -111,8 +116,11 @@ class TagMarker:
         return self._let_out(text, [])
 
     def _let_out(self, text, marks):
-        self.marks += [self.length + mark for mark in marks]
+        start = self.length
         self.length += len(text)
+        if not marks:
+            return text
+        self.marks += [start + mark for mark in marks]
         return _with_marks(text, marks)
 
     def marked(self, text, start, stop):

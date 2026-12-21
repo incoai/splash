@@ -416,6 +416,13 @@ bool Engine::tick(double now) {
   // submission of the command it plans (tickHostMilliseconds).
   const AwakeClock::time_point planning = AwakeClock::now();
   std::vector<PrefillAdmission> waitingStarts;
+  // A Neural Engine split pauses, resumes or stops when a command finishes,
+  // and the model's limits change with it (model::Runtime::commandLimits):
+  // the scheduler takes them again before the tick admits and plans, but not
+  // while a command is between its passes, whose remaining passes run under
+  // the limits it was planned with.
+  if (!passCommand_.progress())
+    refreshCommandLimits();
   progressed = admitQueued(now, waitingStarts) || progressed;
   sweepTerminal(now);
   // Lanes that wait for memory on its way back cannot run before it lands;
@@ -1017,7 +1024,7 @@ uint32_t Engine::sharedPrefillBoundary(const Request &left,
   return start - start % KvCache::pageTokens;
 }
 
-bool Engine::pendingSharedPrefill(const Request &active,
+bool Engine::pendingSharedPrefill(Request &active,
                                   uint32_t resumeBoundary) const {
   for (const auto &[id, peer] : requests_) {
     if (!peer.lane || peer.request.priority > active.request.priority)
@@ -1035,11 +1042,15 @@ bool Engine::pendingSharedPrefill(const Request &active,
   return false;
 }
 
-uint32_t Engine::awaitedSharedBoundary(const Request &waiter, uint32_t resumeBoundary,
+uint32_t Engine::awaitedSharedBoundary(Request &waiter, uint32_t resumeBoundary,
                                        const Request &producer) {
-  const uint32_t shared = sharedPrefillBoundary(waiter, producer);
   const auto remaining =
       std::span(producer.stateBoundaries).subspan(producer.stateBoundaryCursor);
+  if (remaining.empty() || remaining.back().tokens <= resumeBoundary)
+    return 0;
+  const auto &[admission, shared] = waiter.sharedPrefix;
+  if (admission != producer.admission)
+    waiter.sharedPrefix = {producer.admission, sharedPrefillBoundary(waiter, producer)};
   const auto past =
       std::ranges::upper_bound(remaining, shared, {}, &Request::StateBoundary::tokens);
   if (past == remaining.begin() || std::prev(past)->tokens <= resumeBoundary)
@@ -1047,13 +1058,13 @@ uint32_t Engine::awaitedSharedBoundary(const Request &waiter, uint32_t resumeBou
   return std::prev(past)->tokens;
 }
 
-uint32_t Engine::awaitedBoundary(const Request &producer, uint32_t end) const {
+uint32_t Engine::awaitedBoundary(const Request &producer, uint32_t end) {
   // Most commands reach no boundary, and compare no prompts.
   if (producer.stateBoundaryCursor == producer.stateBoundaries.size() ||
       producer.stateBoundaries[producer.stateBoundaryCursor].tokens > end)
     return end;
   uint32_t awaited = end;
-  for (const auto &[id, waiter] : requests_) {
+  for (auto &[id, waiter] : requests_) {
     // An unstarted request of the producer's priority starts once the states
     // it waits for are published, resuming where its probe last found; one
     // of a lower priority waits for the producer's priority to be done.
@@ -1197,9 +1208,12 @@ bool Engine::admit(Request &active, double now) {
   // that resumes, or one that waits for a restore. As for its lane, beside
   // a resident request its pages wait for the host.
   Allocation<TokenAdmission> kv;
+  const uint64_t workEnd = resuming && active.kvMode == KvMode::Resident
+                               ? active.resumeKvTargetTokens
+                               : uint64_t{resumeBoundary} + 1;
   if (lookup.state)
-    kv = allocate([&] { return cache_.restoreRequest(requestId, lookup, heldPages(active)); }, spec,
-                  Refusal::Waits);
+    kv = allocate([&] { return cache_.restoreRequest(requestId, lookup, heldPages(active), workEnd); },
+                  spec, Refusal::Waits);
   const bool restoring =
       lookup.state && (!lookup.state->state()->residentBytes() ||
                        cache_.kvRestoreStatus(requestId) == KvRestoreStatus::Pending);
@@ -1210,11 +1224,7 @@ bool Engine::admit(Request &active, double now) {
     // at once. A Spill lane takes the first work's page, as a start that
     // waits for its restore does: its replay takes Full pages a command at a
     // time (prepare), written through as its output's were.
-    const auto workEnd = [&] {
-      return resuming && active.kvMode == KvMode::Resident ? active.resumeKvTargetTokens
-                                                           : uint64_t{resumeBoundary} + 1;
-    };
-    kv = allocate([&] { return cache_.ensureTokens(requestId, workEnd(), resumeBoundary, heldPages(active)); },
+    kv = allocate([&] { return cache_.ensureTokens(requestId, workEnd, resumeBoundary, heldPages(active)); },
                   spec, Refusal::Waits);
   }
   if (!kv.admission.granted()) {
@@ -1261,6 +1271,7 @@ void Engine::completeAdmission(Request &active, CacheLookup &lookup,
                                 DraftContextPlan draft) {
   const bool resuming = scheduler_.suspended(active.request.id);
   active.admissionProbe.reset();
+  active.sharedPrefix = {};
   const uint32_t resumeBoundary = lookup.resumeBoundary();
   // The blocks a resume restores past those the request published are blocks
   // another request computed, which its replay reads; the chain a start
@@ -1455,6 +1466,7 @@ bool Engine::addStateBoundary(Request &active, uint32_t after, uint32_t tokens,
 }
 
 bool Engine::addSharedPrefillBoundaries(Request &active, uint32_t after, bool completeAfter) {
+  active.peersThrough = counters_.submitted;
   bool changed = false;
   for (const auto &[id, peer] : requests_) {
     // A request finalized earlier in this admission pass is still listed
@@ -1536,7 +1548,7 @@ void Engine::publishCommittedBlocks(Request &active, uint32_t committedTokens) {
 void Engine::publishReachedStateBoundaries(
     Request &active, uint32_t promptProcessed, std::span<const LaneCapture> captures,
     std::span<const std::shared_ptr<const CompositeState>> states, double now) {
-  bool materialized = false;
+  bool checkPeers = active.peersThrough != counters_.submitted;
   // The lane's draft state is complete at its progress when the command
   // ended at a boundary.
   bool endedAtBoundary = false;
@@ -1569,17 +1581,20 @@ void Engine::publishReachedStateBoundaries(
         throw std::logic_error("prefill passed a state boundary it did not capture");
       continue;
     }
-    materialized = true;
+    checkPeers = true;
     endedAtBoundary = objective.tokens == promptProcessed;
     publishStateBoundary(active, objective, std::move(state), recycled, fromLane, now);
   }
   if (captured != captures.size())
     throw std::logic_error("prefill captured a state boundary it did not reach");
   // Late siblings extend the remaining plan after a command that reached a
-  // boundary, which bounds how often the peers are compared, and only with a
+  // boundary, and after any other once a request was submitted since the
+  // lane last looked among its peers (peersThrough), so a sibling that
+  // arrives before the lane's first boundary gets its junction too; both
+  // bound how often the peers are compared. They extend it only with a
   // boundary whose whole draft window can still be captured
   // (addStateBoundary).
-  if (materialized && addSharedPrefillBoundaries(active, promptProcessed, endedAtBoundary))
+  if (checkPeers && addSharedPrefillBoundaries(active, promptProcessed, endedAtBoundary))
     model_.setDraftContextPlan(
         active.request.id, pendingDraftStatePlan(active, promptProcessed));
   if (active.stateBoundaryCursor == active.stateBoundaries.size()) {
@@ -1902,7 +1917,7 @@ Engine::Prepared Engine::prepare(const BatchPlan &plan, std::vector<ModelBatchIt
     item.requestId = active.request.id;
     item.logicalPosition = prefill ? scheduled.promptOffset : active.exactTokens.size();
     item.tokenCount = scheduled.tokenCount;
-    setPageTable(item, cache_.cutPageTable(active.request.id));
+    setPageTable(item, cache_.cutPageTable(active.request.id, item.logicalPosition, item.tokenCount));
     if (prefill)
       item.inputTokens =
           std::span<const uint32_t>(active.exactTokens)

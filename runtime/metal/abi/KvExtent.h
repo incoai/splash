@@ -19,7 +19,8 @@
 
 // One KV page as kernels address it: the GPU address of the extent that holds
 // it, or of its index plane, 16 KiB-aligned, with the page's index in the
-// extent in the low bits.
+// extent in the low bits. A single-page layer (extent_pages == 1) can
+// instead use the page's address directly, with no index bits.
 typedef uint64_t SplashKvPage;
 #define SPLASH_KV_PAGE_INDEX_BITS 14u
 #define SPLASH_KV_PAGE_INDEX_MASK ((1u << SPLASH_KV_PAGE_INDEX_BITS) - 1u)

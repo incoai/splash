@@ -7,8 +7,8 @@
 // NVFP4 in groups of 16) and its packed INT4 one's (-INT4, fractional_q4, as
 // Q4_K), by transformers' names (model.language_model.*, lm_head); and its
 // MLX conversions (affine, of any bits and groups MLX loads), by mlx-vlm's
-// (language_model.model.*, language_model.lm_head), which hold the model as
-// mlx-vlm's code of it reads it, as the checkpoints do (their norms the
+// (language_model.model.*, language_model.lm_head or lm_head), which hold the
+// model as mlx-vlm's code of it reads it, as the checkpoints do (their norms the
 // checkpoints' w bit for bit, their queries and keys half-split). A
 // checkpoint holds the model as its code reads it, where its GGUFs'
 // converter writes it otherwise:
@@ -65,12 +65,36 @@ constexpr Alias kLayerAliases[] = {
     {"post_ffw_norm.weight", "post_feedforward_layernorm.weight", true},
 };
 
+// Some MLX conversions put the entire affine head at the root alongside
+// language_model.model.*. Pick one module, never planes from both.
+struct Names final {
+  std::string model, head;
+};
+
+Names checkpointNames(const SafetensorsCheckpoint &checkpoint) {
+  const auto names = safetensors::moduleNames(checkpoint);
+  std::string head = safetensors::headName(names);
+  const auto root = checkpoint.names("lm_head.");
+  if (!root.empty()) {
+    if (!checkpoint.names("language_model.lm_head.").empty())
+      throw WeightStoreError("Muse Glimmer checkpoint holds both lm_head and language_model.lm_head");
+    if (names == safetensors::ModuleNames::Mlx) {
+      const auto *scales = checkpoint.find("lm_head.scales");
+      if (root.size() != 3 || !scales || (scales->dtype != "BF16" && scales->dtype != "F16") ||
+          !checkpoint.find("lm_head.biases") || checkpoint.require("lm_head.weight").dtype != "U32")
+        throw WeightStoreError("Muse Glimmer MLX lm_head needs affine weight, scales and biases");
+      head = "lm_head";
+    }
+  }
+  return {safetensors::modelPrefix(names), std::move(head)};
+}
+
 // The source of the GGUF tensor `name` in a checkpoint of `names`: a layer's
 // (blk.N.<rest>), the final norm's, the head's or the token table's.
-SectionSource source(safetensors::ModuleNames names, const std::string &name) {
-  const std::string model = safetensors::modelPrefix(names);
+SectionSource source(const Names &names, const std::string &name) {
+  const std::string &model = names.model;
   if (name == "output_norm.weight") return {model + "norm.weight"};
-  if (name == "output.weight") return {safetensors::headName(names)};
+  if (name == "output.weight") return {names.head};
   if (name == "token_embd.weight") return {model + "embed_tokens"};
   if (const size_t dot = name.find('.', 4); name.starts_with("blk.") && dot != std::string::npos) {
     const std::string_view rest = std::string_view(name).substr(dot + 1);
@@ -86,7 +110,7 @@ SectionSource source(safetensors::ModuleNames names, const std::string &name) {
 // of 1 no source holds (Kind::Ones); the q and k norms' values; the rows of
 // each part it gathers (the queries' projection: q_proj's rows, then
 // gate_proj's); else its tensor's.
-std::vector<SectionSource> sources(safetensors::ModuleNames names, const gguf::Section &section) {
+std::vector<SectionSource> sources(const Names &names, const gguf::Section &section) {
   if (section.kind == gguf::Section::Kind::Ones) return {};
   if (section.name.ends_with(".attn_q_norm.weight")) return {{.value = MuseGlimmerLayout::queryScale}};
   if (section.name.ends_with(".attn_k_norm.weight")) return {{.value = 1.0F}};
@@ -107,13 +131,13 @@ SafetensorsTargetPlan safetensorsTargetPlan(const MuseGlimmerLayout &layout) {
   return {.layerImages = layout.layers,
           .firstMoeLayer = 0,
           .images = [layout](const SafetensorsCheckpoint &checkpoint, gguf::PlanOptions options) {
-            const safetensors::ModuleNames names = safetensors::moduleNames(checkpoint);
+            const Names names = checkpointNames(checkpoint);
             return SafetensorsTargetPlan::Images{
                 safetensors::planTargetImages(
                     checkpoint, layout, layout.layers, options,
                     [&](uint32_t index) { return muse_glimmer::layerSections(layout, index, {}); },
                     muse_glimmer::headSections(layout),
-                    [names](const gguf::Section &section) { return sources(names, section); }),
+                    [&](const gguf::Section &section) { return sources(names, section); }),
                 true};
           }};
 }

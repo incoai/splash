@@ -540,22 +540,24 @@ void requirePenalizedRows(const Batch &batch, const std::vector<float> &original
                           const SamplingPenalties &penalties, bool verify,
                           const std::string &label) {
   const uint32_t vocabulary = batch.vocabulary;
+  const float *logits = batch.logits();
   const uint32_t *inputs = batch.inputTokens() + uint64_t{lane} * kRows;
   for (uint32_t row = first; row < first + rows; ++row) {
     const uint64_t origin = (uint64_t{lane} * kRows + row) * vocabulary;
     for (uint32_t token = 0; token < vocabulary; ++token) {
       const float before = original[origin + token];
-      const float after = batch.logits()[origin + token];
+      const float after = logits[origin + token];
       const uint32_t word = words.empty() ? 0U : words[token];
       const uint32_t count = (word & SPLASH_PENALTY_COUNT_MASK) +
                              (verify ? draftedCount(inputs, row, token) : 0U);
       const bool prompt = (word & SPLASH_PENALTY_PROMPT_BIT) != 0;
-      require(penalties.active()
-                  ? penaltyMatches(after, before, count, prompt, penalties)
-                  : std::memcmp(&after, &before, sizeof(float)) == 0,
-              label + ": row " + std::to_string(row) + " token " +
-                  std::to_string(token) + " wrote " + std::to_string(after) +
-                  " for " + std::to_string(before));
+      const bool matches = penalties.active()
+                               ? penaltyMatches(after, before, count, prompt, penalties)
+                               : std::memcmp(&after, &before, sizeof(float)) == 0;
+      if (!matches)
+        throw std::runtime_error(label + ": row " + std::to_string(row) + " token " +
+                                 std::to_string(token) + " wrote " + std::to_string(after) +
+                                 " for " + std::to_string(before));
     }
   }
 }

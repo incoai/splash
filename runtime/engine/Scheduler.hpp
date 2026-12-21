@@ -269,12 +269,15 @@ public:
 
   // `limits`: what one prefill command of the model may hold.
   Scheduler(SchedulerConfig config, const model::CommandLimits &limits, const model::PrefillWorkSource &work);
-  // What one prefill command may hold from the next plan on, before any
-  // request: a Neural Engine split joined the model's commands
-  // (model::RuntimeModel::setAneFfn). Its one caller passes the model's
-  // limits (Engine::refreshCommandLimits), whose faster path takes a row at
-  // least as the constructor requires: model::commandLimits and the
-  // CommandLimits default give it one where no split joined.
+  // What one prefill command may hold from the next plan on: a Neural Engine
+  // split joined the model's commands before any request
+  // (model::RuntimeModel::setAneFfn), or pauses, resumes or stops between
+  // commands. Its one caller passes the model's limits
+  // (Engine::refreshCommandLimits), whose faster path takes a row at least as
+  // the constructor requires: model::commandLimits and the CommandLimits
+  // default give it one where no split joined, and so do a paused or stopped
+  // split's limits (model::Runtime::commandLimits), whose rows the GPU's line
+  // prices. The command that ended is priced before its limits change.
   void setLimits(const model::CommandLimits &limits) noexcept { limits_ = limits; }
 
   void submit(RequestSpec request);
@@ -445,8 +448,6 @@ private:
   [[nodiscard]] static bool terminal(Phase phase) noexcept;
   // Whether it has prompt rows to run, with a lane or waiting for one.
   [[nodiscard]] static bool waitsToPrefill(const Request &request) noexcept;
-  [[nodiscard]] static bool byPriorityThenOrder(const Request *a,
-                                                const Request *b) noexcept;
   [[nodiscard]] static bool samePlan(const BatchPlan &a, const BatchPlan &b) noexcept;
   // Whether prefill takes lane `a` before lane `b`: the order planning leads
   // by and joins in.
@@ -510,6 +511,9 @@ private:
   // whose FFN runs on the GPU alone, or from them; the other's while it has
   // none; before any command, G over kFloorRows a row.
   [[nodiscard]] PrefillCost::Line lineOf(uint64_t rows) const;
+  [[nodiscard]] bool split(uint64_t rows) const noexcept {
+    return limits_.minimumUnitRows > 1 && rows >= limits_.minimumUnitRows;
+  }
   // The time the line puts on a command of `lanes`.
   [[nodiscard]] double predicted(std::span<const model::PrefillLane> lanes) const;
   // The most whole tiles of rows, up to `most`, the line puts within
