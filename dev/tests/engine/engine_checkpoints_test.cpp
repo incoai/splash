@@ -1647,10 +1647,41 @@ void testCheckpointsSkipNearResumeAndReplayBoundaries() {
           "a request checkpointed within a chunk of the state it resumed from");
 }
 
+// A third request waits for the second's 960-token state. The joiner
+// reserved 30 full blocks but after the cut starts with just 40 tokens.
+// Its second block needs a clean tail in the base and every window page.
+void testReplannedPrefillClearsItsNewTail() {
+  test::EngineHarness h({.pages = 512, .timing = &test::kDense27B, .window = CacheWindowPolicy{64, 10}});
+  std::ranges::fill(h.storage.content, 0xffff);
+  h.engine.submit(h.request(1, std::vector<uint32_t>(65, 1)));
+  h.engine.submit(h.request(2, std::vector<uint32_t>(1000, 2)));
+  std::vector<uint32_t> waiting(1030, 3);
+  std::fill_n(waiting.begin(), 960, 2);
+  h.engine.submit(h.request(3, std::move(waiting)));
+  require(h.tick() && h.engine.snapshot().captureCuts == 1 && h.commands().size() == 1 &&
+              h.commands().front().lanes == std::vector<uint64_t>{1, 2} &&
+              h.commands().front().rows == std::vector<uint32_t>{65, 40},
+          "the waiting request did not shorten the joiner's first command");
+  const auto table = h.cache.pageTable(2);
+  const auto check = [&](std::span<const uint32_t> pages) {
+    require(pages.size() == 30 && h.storage.content.at(pages[0]) == 0xffff &&
+                h.storage.content.at(pages[1]) == 0 && h.storage.content.at(pages[2]) == 0xffff,
+            "a shortened prefill left a dirty tail or cleared a whole block");
+  };
+  check(table.pages);
+  for (const auto &window : table.windows) check(window);
+  require(table.windows.size() == 10 && h.storage.cleared.size() == 22,
+          "the two tails were not each cleared exactly once");
+  h.runUntilIdle();
+  require(h.events.failedCount == 0 && !h.events.starts.empty() && h.events.starts.back() == 960,
+          "the waiting request lost its shared prefix");
+}
+
 } // namespace
 
 std::span<const test::TestCase> checkpointsTests() {
   static constexpr test::TestCase kTests[] = {
+      {"testReplannedPrefillClearsItsNewTail", testReplannedPrefillClearsItsNewTail},
       {"testPromptGrowthKeepsProgressWithoutTakingAWaitingPrefix",
        testPromptGrowthKeepsProgressWithoutTakingAWaitingPrefix},
       {"testRecoveryCostUsesOnlyUncoveredPages",

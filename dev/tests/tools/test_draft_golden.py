@@ -36,6 +36,9 @@ class TargetTokensTests(unittest.TestCase):
             {"text_config": {"vocab_size": 201024, "unpadded_vocab_size": 200058}}
         )
         self.assertEqual(draft_golden.target_tokens(root, {}), 200058)
+        self.assertEqual(
+            draft_golden.target_tokens(root, {"valid_vocab_size": None}), 200058
+        )
 
     def test_a_target_whose_rows_are_all_tokens_gives_its_vocabulary(self):
         root = self.root({"vocab_size": 248320})
@@ -89,6 +92,7 @@ class MainTests(unittest.TestCase):
             "block_anchor_position": np.array([4], np.int32),
             "logits_topk_ids": ids[None],
             "logits_topk_values": values[None],
+            "af4g64.logits_topk_values": values[None] + np.float32(0.25),
             "logits_top24_ids": top24[None],
             "logits_top24_values": top24_values[None],
             "selector_predecessor_ids": np.concatenate([[0], proposals[:-1]]).astype(
@@ -107,7 +111,9 @@ class MainTests(unittest.TestCase):
             "edges": [0.0] * (self.P * self.C * self.C),
         }
 
-    def run_main(self, lattice: dict, *, prompts=("prompt",)) -> tuple[int, str]:
+    def run_main(
+        self, lattice: dict, *, prompts=("prompt",), golden_set=""
+    ) -> tuple[int, str]:
         directory = Path(tempfile.mkdtemp())
         root, golden, work = (
             directory / "root",
@@ -161,7 +167,7 @@ class MainTests(unittest.TestCase):
             str(golden),
             str(work),
             "--set",
-            "",
+            golden_set,
             "--teacher-logits",
             str(teacher),
         ]
@@ -169,6 +175,17 @@ class MainTests(unittest.TestCase):
         with mock.patch.object(sys, "argv", argv), contextlib.redirect_stdout(output):
             status = draft_golden.main()
         return status, output.getvalue()
+
+    def test_only_a_present_named_set_can_be_graded(self):
+        status, output = self.run_main({}, golden_set="af4g46")
+        self.assertEqual(status, 1, output)
+        self.assertIn("no reference tensors for set 'af4g46'", output)
+
+        status, output = self.run_main(
+            {}, prompts=("short", "prompt"), golden_set="af4g64"
+        )
+        self.assertEqual(status, 0, output)
+        self.assertIn("unary max |d| 0.250", output)
 
     def test_an_empty_manifest_has_no_blocks_to_grade(self):
         status, output = self.run_main({}, prompts=())
@@ -184,10 +201,17 @@ class MainTests(unittest.TestCase):
         self.assertEqual(status, 0, output)
         self.assertIn("prompt block 0", output)
 
+    def test_a_null_softcap_grades_the_uncapped_scores(self):
+        with mock.patch.object(self, "CAP", None):
+            status, output = self.run_main({})
+        self.assertEqual(status, 0, output)
+        self.assertIn("draft golden: passed", output)
+
     def test_the_reference_lattice_passes(self):
         status, output = self.run_main({})
         self.assertEqual(status, 0, output)
         self.assertIn("draft golden: passed", output)
+        self.assertIn("unary max |d| 0.000", output)
 
     def test_a_close_candidate_at_the_cutoff_must_still_be_distinct(self):
         with tempfile.TemporaryDirectory() as directory:

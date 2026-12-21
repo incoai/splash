@@ -94,6 +94,8 @@ StatusInputs representativeStatus() {
   engine.maximumContextTokens = 102400;
   require(memoryPlan.maximumContextTokens() > engine.maximumContextTokens,
           "context regression needs a model capacity larger than the limit");
+  // As a start notes them (RuntimeResources): its lanes all run at once.
+  memoryPlan.noteConcurrentRequests(engine.maximumContextTokens);
   engine.submitted = 4;
   engine.completed = 2;
   engine.timedOut = 1;
@@ -194,6 +196,20 @@ StatusInputs representativeStatus() {
   engine.scheduler.abandonedPassCommands = 1;
   engine.scheduler.boundCuts = 1;
   engine.scheduler.indexPageConflicts = 2;
+  // Two of the units uncontended, two cut, a rest an overdue request led and
+  // a group's pass.
+  const auto units = [&](engine::UnitCause cause, uint64_t count, double milliseconds, uint64_t rows, uint64_t lanes,
+                         uint64_t overdue) {
+    engine.scheduler.units[static_cast<size_t>(cause)] = {
+        .milliseconds = {.count = count, .totalMilliseconds = count * milliseconds,
+                         .maximumMilliseconds = milliseconds, .p50Milliseconds = milliseconds,
+                         .p95Milliseconds = milliseconds, .p99Milliseconds = milliseconds},
+        .rows = rows, .lanes = lanes, .overdueLeaders = overdue, .longPromptMilliseconds = overdue * milliseconds};
+  };
+  units(engine::UnitCause::Uncontended, 2, 3400.0, 4096, 2, 0);
+  units(engine::UnitCause::Cut, 2, 480.0, 592, 2, 0);
+  units(engine::UnitCause::Rest, 1, 240.0, 408, 1, 1);
+  units(engine::UnitCause::GroupPass, 1, 450.0, 8192, 1, 0);
   engine.replans = 1;
   // Twelve ticks submitted a command, the longest after 1.75 ms of planning.
   engine.tickHostMilliseconds = {.count = 12, .totalMilliseconds = 4.5, .maximumMilliseconds = 1.75,
@@ -357,6 +373,8 @@ StatusInputs representativeStatus() {
   executorTelemetry.imageRowsBytes = 8;
   executorTelemetry.aneFfnReruns = 1;
   executorTelemetry.verifyBudget = true;
+  executorTelemetry.stepResidualMilliseconds[0] = 0.75;
+  executorTelemetry.stepResidualMilliseconds[3] = -1.25;
   const AneFfnSnapshot aneFfn{AneFfnSnapshot::State::Stopped,
                               "an evaluation did not complete within 2 s",
                               0.235,
@@ -412,6 +430,13 @@ void testCleanRuntimeStatus(const char *goldenPath) {
               nvfp4Status.find("\"format\":\"nvfp4\",\"quantization\":\"e2m1_block16\",\"scale_type\":\"float8_e4m3\","
                                "\"key_layout\":\"token_major\",\"value_layout\":\"token_major\"") != std::string::npos,
           "NVFP4 cache identity advertised another storage");
+  StatusInputs q4 = status;
+  q4.identity.kvLayout = kv::Layout{52, 2, 128, kv::Format::Q4, 0, false, 2047, 0x7777777777777};
+  const std::string q4Status = q4.json();
+  require(q4Status.find("\"dtype\":\"q4_gs32_zpf16_k_token_major_v_dimension_major_window_bf16\"") != std::string::npos &&
+              q4Status.find("\"format\":\"q4_gs32_zpf16\",\"quantization\":\"affine_int4_group32\",\"scale_type\":\"float16\","
+                            "\"key_layout\":\"token_major\",\"value_layout\":\"dimension_major\"") != std::string::npos,
+          "Muse Q4 cache identity did not describe its full and windowed layers");
   // YaRN's factor, to the digits that read back as it, as a context of a
   // million tokens takes it, and its original window, which every key went
   // through; the rest of the document keeps its precision.
@@ -459,11 +484,11 @@ void testCleanRuntimeStatus(const char *goldenPath) {
 // spilling target: the plan's kv_spill, readers not yet built, a Spill
 // request, the Neural Engine split serving, SSD writes closed and two warmup
 // steps memory-limited. A resident target with windows: no kv_spill or
-// kv.window, no host telemetry, the idle release off, the
-// split off, the streamed stores absent, SSD writes open, Metal failed with a
-// reason that needs escaping after it created two pipelines while serving,
-// YaRN, BF16 token-major KV, no requests, no ledger accounts and one warmup
-// step memory-limited.
+// kv.window, no host telemetry, the idle release off, the split off, the
+// streamed stores absent, SSD writes open, Metal failed with a reason that
+// needs escaping after it created two pipelines while serving, YaRN, BF16
+// token-major KV, no requests, no ledger accounts and one warmup step
+// memory-limited.
 std::vector<std::pair<const char *, StatusInputs>> statusVariants() {
   const StatusInputs representative = representativeStatus();
 
@@ -650,6 +675,14 @@ void testWarmupStepsReportMeasurementTruth() {
                   std::string::npos &&
               limited.find("\"decode_b1\":true") != std::string::npos,
           "single-lane status omitted or mislabeled memory-limited steps");
+  // A decode width the start does not measure is prepared without a step.
+  warmup.decodeBatches[1] = WarmupStepStatus::Prepared;
+  const std::string prepared = status();
+  require(prepared.find("\"decode_b2\":false") != std::string::npos &&
+              prepared.find("\"prepared_steps\":[\"decode_b2\"]") != std::string::npos &&
+              prepared.find("\"memory_limited_steps\":[\"decode_b3\",\"decode_b4\",\"composite_state_restore\"]") !=
+                  std::string::npos,
+          "a prepared decode width was reported as run, memory-limited or not listed");
 }
 
 void testMemoryPressureTelemetry() {

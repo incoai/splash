@@ -137,6 +137,9 @@ final class Server {
     private(set) var cacheOff: String?
     /// What the server running pays in context for its concurrency limit, where it pays any.
     private(set) var lanesCost: LanesCost?
+    /// How many requests the server running's memory runs at once at typical contexts, where
+    /// that is fewer than its concurrency limit.
+    private(set) var concurrency: Concurrency?
     /// Once ready: whether the model takes images and PDFs, which come together (`input_modalities`).
     private(set) var acceptsImages = false
     /// Once ready: what a request to it may carry, as `/v1/models` says.
@@ -310,6 +313,7 @@ final class Server {
         context = nil
         cacheOff = nil
         lanesCost = nil
+        concurrency = nil
         activity = Activity()
         requests = []
         acceptsImages = false
@@ -722,6 +726,7 @@ final class Server {
         if let served = report.context { context = served }
         cacheOff = report.cacheOff
         lanesCost = report.lanesCost
+        concurrency = report.concurrency
     }
 
     /// The requests a server answers at once past the default's, the context it serves with them
@@ -730,6 +735,18 @@ final class Server {
         var lanes: Int
         var context: Int
         var defaultContext: Int
+    }
+
+    /// The requests a server's memory runs at once where each holds a typical context, of its
+    /// concurrency limit (`memory_plan.budget.typical_requests`).
+    struct Concurrency: Equatable {
+        struct Typical: Equatable {
+            var context: Int
+            var requests: Int
+        }
+
+        var lanes: Int
+        var typical: [Typical]
     }
 
     /// What the server's status says: the work it has done, whether it has given the weights back
@@ -744,6 +761,8 @@ final class Server {
         var cacheOff: String?
         /// What its concurrency limit costs in context, where it costs any.
         var lanesCost: LanesCost?
+        /// What its memory runs at once at typical contexts, where fewer than its limit.
+        var concurrency: Concurrency?
         /// The requests the engine works on, as they were at `taken`.
         var live: [LiveRequest] = []
         /// When the engine's requests were as `live` has them, at the earliest: as the status was
@@ -778,6 +797,12 @@ final class Server {
                 guard let lanes = budget.maximum_batch_width, let more = budget.default_lanes_context_tokens,
                       more > 0, let context = status.capabilities?.max_context_tokens else { return nil }
                 return LanesCost(lanes: lanes, context: context, defaultContext: more)
+            },
+            concurrency: status.memory_plan?.budget.flatMap { budget in
+                guard let lanes = budget.maximum_batch_width, let typical = budget.typical_requests,
+                      typical.contains(where: { $0.requests < lanes }) else { return nil }
+                return Concurrency(lanes: lanes,
+                                   typical: typical.map { Concurrency.Typical(context: $0.context_tokens, requests: $0.requests) })
             },
             // A request without the engine's id has none: no line or later status could be told
             // from it.
@@ -824,8 +849,14 @@ final class Server {
         struct Disk: Decodable { let off_reason: String? }
         struct MemoryPlan: Decodable {
             struct Budget: Decodable {
+                struct Typical: Decodable {
+                    let context_tokens: Int
+                    let requests: Int
+                }
+
                 let maximum_batch_width: Int?
                 let default_lanes_context_tokens: Int?
+                let typical_requests: [Typical]?
             }
             let budget: Budget?
         }

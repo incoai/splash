@@ -2,6 +2,7 @@
 #include "LegacyWeightCache.hpp"
 #include "StderrLine.hpp"
 #include "Supervision.hpp"
+#include "VideoFrames.hpp"
 #include "engine/FdTransport.hpp"
 #include "engine/Bootstrap.hpp"
 #include "engine/Json.hpp"
@@ -19,10 +20,13 @@
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
+#include <charconv>
 #include <chrono>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <iostream>
 #include <limits.h>
 #include <memory>
 #include <optional>
@@ -148,14 +152,14 @@ void printUsage(std::string_view executable) {
       "usage: " + command +
       " serve-native MODEL_DIRECTORY"
       " MAX_CONTEXT|auto MAX_MEMORY_BYTES|auto [MAX_CACHE_DISK_BYTES]"
-      " [--kv-format int8|bf16|nvfp4] [--state-format fp32|bf16] [--cached-states int8|exact] [--decode-share SHARE]"
-      " [--gpu-share PERCENT]"
-      " [--max-image-patches PATCHES] [--persistent-cache on|off] [--cache-dir DIRECTORY]"
+      " [--kv-format int8|bf16|nvfp4|q4_gs32_zpf16] [--state-format fp32|bf16] [--cached-states int8|exact] [--decode-share SHARE]"
+      " [--decode-gap MS] [--gpu-share PERCENT]"
+      " [--max-image-patches PATCHES] [--max-video-bytes BYTES] [--persistent-cache on|off] [--cache-dir DIRECTORY]"
       " [--max-cache-disk-writes BYTES] [--cache-history-spacing TOKENS]"
       " [--idle-release SECONDS|off] [--idle-sleep prevent|allow] [--ane on|off]"
       " [--activations auto|bf16] [--weights original|auto] [--relaunch-context TOKENS]"
       " [--ple-memory BYTES|auto|off] [--ple-file-cache on|off|auto]"
-      " [--expert-memory BYTES|auto|off] [--sparse-kv-memory BYTES|auto]"
+      " [--expert-memory BYTES|auto|off] [--expert-file-cache on|off] [--sparse-kv-memory BYTES|auto]"
       " [--kv-spill always] [--verify-rows auto|all]"
       " [--max-concurrent-requests REQUESTS]");
   writeStderrLine("       " + command + " model-check mlx-affine none|safetensors CONFIG [SHARDS] [DRAFT_CONFIG]");
@@ -163,6 +167,7 @@ void printUsage(std::string_view executable) {
   writeStderrLine("       " + command + " vision-check mlx-affine|gguf safetensors|gguf CONFIG ROOT [headers]");
   writeStderrLine("       " + command + " device-check");
   writeStderrLine("       " + command + " families");
+  writeStderrLine("       " + command + " video-frames VIDEO_FILE");
 }
 
 // Reports the exception in flight on stderr, as every command ends on one,
@@ -234,6 +239,7 @@ bootstrapConfig(const engine::NativeArguments &arguments) {
   config.resources.stateFormat = arguments.stateFormat;
   config.resources.exactCachedStates = arguments.exactCachedStates;
   config.resources.maximumImagePatches = arguments.maxImagePatches;
+  config.resources.maximumVideoBytes = arguments.maxVideoBytes;
   config.resources.idleReleaseSeconds = arguments.idleReleaseSeconds;
   config.resources.aneFfn.enabled = arguments.neuralEngine;
   config.resources.aneFfn.recalibrate = arguments.recalibrateAne;
@@ -241,6 +247,7 @@ bootstrapConfig(const engine::NativeArguments &arguments) {
   config.resources.pleMemory = arguments.pleMemory;
   config.resources.pleFileCache = arguments.pleFileCache;
   config.resources.expertMemory = arguments.expertMemory;
+  config.resources.expertFileCache = arguments.expertFileCache;
   config.resources.sparseKvMemory = arguments.sparseKvMemory;
   config.resources.kvSpillAlways = arguments.kvSpillAlways;
   config.resources.verifyRows = arguments.verifyRows;
@@ -248,7 +255,8 @@ bootstrapConfig(const engine::NativeArguments &arguments) {
   config.resources.int8Activations = arguments.int8Activations;
   config.resources.weights = arguments.weights;
   config.nativeLoop.engine.maxContext = arguments.maxContext;
-  config.nativeLoop.engine.decodeShare = arguments.decodeShare;
+  config.nativeLoop.engine.scheduling.decodeShare = arguments.decodeShare;
+  config.nativeLoop.engine.scheduling.decodeGapMilliseconds = arguments.decodeGapMilliseconds;
   config.nativeLoop.gpuSharePercent = arguments.gpuSharePercent;
   return config;
 }
@@ -517,6 +525,65 @@ int printFamilies(int argc) {
   return 0;
 }
 
+// The frame indices of `line`, separated by spaces, as video-frames reads
+// them: ascending, a frame repeated as wanted, each below the video's
+// `frames`.
+std::vector<uint64_t> frameIndices(std::string_view line, uint64_t frames) {
+  std::vector<uint64_t> indices;
+  for (const char *at = line.data(), *end = at + line.size(); at < end;) {
+    if (*at == ' ') {
+      ++at;
+      continue;
+    }
+    uint64_t index = 0;
+    const auto [stop, error] = std::from_chars(at, end, index);
+    if (error != std::errc() || index >= frames || (!indices.empty() && index < indices.back()))
+      throw engine::UsageError("video-frames reads ascending frame indices below the video's frame count");
+    indices.push_back(index);
+    at = stop;
+  }
+  return indices;
+}
+
+// The frames of a video file a client sent, which the server runs sandboxed
+// (server/video_worker.py), as it samples them: first one JSON line of the
+// video's frame count and rate (video::probe), then, for the frame indices
+// the line on stdin names (frameIndices), each frame (video::decode) as its
+// upright width and height (two little-endian uint32) and its RGB rows; the
+// server times a frame by its index, as the reference does. Everything goes
+// through stdout's stream, flushed after the line and after each frame,
+// which the server reads as it comes. A file it cannot take as a video ends
+// it with EX_DATAERR and the reason on stderr.
+int videoFrames(int argc, char **argv) {
+  if (argc != 3)
+    throw engine::UsageError("video-frames takes a video file");
+  const std::filesystem::path path(argv[2]);
+  try {
+    const video::Track track = video::probe(path);
+    json::Writer w;
+    w.object([&] {
+      w.field("frames", track.frames);
+      w.key("fps").exact(track.fps);
+    });
+    std::printf("%s\n", w.str().c_str());
+    if (std::fflush(stdout) != 0)
+      throw std::system_error(errno, std::generic_category(), "cannot write the video's track");
+    std::string line;
+    std::getline(std::cin, line);
+    const std::vector<uint64_t> indices = frameIndices(line, track.frames);
+    video::decode(path, indices, [](const video::Frame &frame) {
+      const uint32_t sides[2] = {frame.width, frame.height};
+      if (std::fwrite(sides, sizeof sides, 1, stdout) != 1 ||
+          std::fwrite(frame.rgb.data(), 1, frame.rgb.size(), stdout) != frame.rgb.size() || std::fflush(stdout) != 0)
+        throw std::system_error(errno, std::generic_category(), "cannot write a video frame");
+    });
+    return 0;
+  } catch (const video::VideoError &error) {
+    writeStderrLine(std::string("error: ") + error.what());
+    return EX_DATAERR;
+  }
+}
+
 } // namespace
 } // namespace splash
 
@@ -534,6 +601,8 @@ int main(int argc, char **argv) {
         return splash::printFamilies(argc);
       if (command == "serve-native")
         return splash::serveNative(argc, argv);
+      if (command == "video-frames")
+        return splash::videoFrames(argc, argv);
       throw splash::engine::UsageError(command.empty() ? std::string("expected a command")
                                                        : "unknown command " + std::string(command));
     } catch (const std::exception &) {
