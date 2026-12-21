@@ -3,8 +3,7 @@ import unittest
 
 from dev.tests import native_peer
 from server import protocol as wire
-from server import request_fields
-from server import serve_options
+from server import request_fields, serve_options
 from server.errors import APIError
 
 

@@ -436,6 +436,24 @@ bool StateCache::pinned(uint64_t kvBlock) const noexcept {
   return found != entries_.end() && found->second.pins;
 }
 
+std::vector<uint64_t> StateCache::blocksInUse() const {
+  std::vector<uint64_t> blocks;
+  blocks.reserve(uses_.size());
+  for (const auto &[block, _] : uses_)
+    blocks.push_back(block);
+  return blocks;
+}
+
+std::vector<uint64_t> StateCache::pinnedBlocks() const {
+  std::vector<uint64_t> blocks;
+  if (!pinnedEntries_)
+    return blocks;
+  for (const auto &[block, entry] : entries_)
+    if (entry.pins)
+      blocks.push_back(block);
+  return blocks;
+}
+
 uint64_t StateCache::lastUsed(uint64_t kvBlock) const noexcept {
   const auto found = entries_.find(kvBlock);
   return found == entries_.end() ? 0 : found->second.lastUsed;
@@ -744,7 +762,12 @@ StateCache::Entry &StateCache::entryFor(uint64_t kvBlock) {
   fresh.writeNode = RecencyOrder::allocate();
   fresh.publication = nextPublication();
   Entry &placed = entries_.emplace(kvBlock, std::move(fresh)).first->second;
-  kv_.countState(kvBlock, true, inUse(kvBlock));
+  try {
+    kv_.countState(kvBlock, true, inUse(kvBlock));
+  } catch (...) {
+    entries_.erase(kvBlock);
+    throw;
+  }
   reindex(kvBlock, placed);
   return placed;
 }

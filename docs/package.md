@@ -110,7 +110,7 @@ window's drawer in the folder the agents work in, the last one chosen, whose
 environment holds the running server's API key. The app keeps the launch options in
 \`LaunchOption.all\`. It sets the model and offline mode itself. The command
 line also offers \`--revision\`, \`--draft-revision\`, \`--reasoning-effort\`
-and \`--ple-file-cache\`.
+and `--ple-file-cache`. Repeatable `--steering-vec` and `--steering-alias` lists are CLI-only.
 
 On the Server screen, open a model’s **…** menu or right-click the row.
 For both downloaded and local models, **LoRA Adapter** and **Draft Model**

@@ -128,6 +128,8 @@ FrameType write(Writer &out, const RequestFrame &request) {
   out.raw(std::span<const uint8_t>(
       reinterpret_cast<const uint8_t *>(request.steeringVectorName.data()),
       request.steeringVectorName.size()));
+  if (request.flags & kSpanFramesFlag)
+    for (const ImageSpan &span : request.imageSpans) out.u32(span.frames);
   return FrameType::Request;
 }
 

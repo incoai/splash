@@ -75,13 +75,14 @@ inline engine::FreeResult takeFirst(engine::Cache &cache, const engine::ClaimSpe
 // its only source (MemoryLedger::free): nothing, Pending, while what the
 // cache's transfers return covers the need, as the engine's claims wait.
 inline engine::FreeResult freeFromCache(engine::Cache &cache, const engine::ClaimSpec &spec,
-                                        const engine::Need &need) {
+                                        const engine::Need &need,
+                                        engine::MemoryPressure pressure = engine::MemoryPressure::Normal) {
   engine::MemoryLedger ledger;
   ledger.addSource(cache);
   ledger.setReturning([&cache] { return cache.returning(); },
                       [&cache](std::span<const uint64_t> requestIds) { return cache.returningFor(requestIds); });
   const engine::ClaimId claim = ledger.open(spec);
-  const engine::FreeResult result = ledger.free(claim, need, 0, engine::MemoryPressure::Normal);
+  const engine::FreeResult result = ledger.free(claim, need, 0, pressure);
   ledger.close(claim);
   return result;
 }

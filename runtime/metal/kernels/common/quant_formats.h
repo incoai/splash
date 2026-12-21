@@ -643,6 +643,11 @@ QUANT_ZERO_POINT_GROUPS(4) QUANT_ZERO_POINT_GROUPS(8)
   X(FmtBF1664, bf1664) X(FmtFP8128, fp8128) X(FmtZP4G32, zp4g32) X(FmtZP4G64, zp4g64) X(FmtZP4G128, zp4g128)   \
   X(FmtZP8G32, zp8g32) X(FmtZP8G64, zp8g64) X(FmtZP8G128, zp8g128)
 #define QUANT_FORMATS(X) QUANT_REGISTER_FORMATS(X) X(FmtF16, f16) X(FmtF1664, f1664)
+// Those of 8 bits a weight and more (quant_wide_format).
+#define QUANT_WIDE_FORMATS(X)                                                                                       \
+  X(FmtQ80, q80) X(FmtAF8G32, af8g32) X(FmtAF8G64, af8g64) X(FmtAF8G128, af8g128) X(FmtFP8, fp8) X(FmtMXFP8, mxfp8) \
+  X(FmtFP8128, fp8128) X(FmtZP8G32, zp8g32) X(FmtZP8G64, zp8g64) X(FmtZP8G128, zp8g128) X(FmtBF16, bf16)         \
+  X(FmtBF1664, bf1664) X(FmtF16, f16) X(FmtF1664, f1664)
 
 // Runs body(F()) with the format type of run-time format id `format` (GGUF_FMT_*), for kernels whose tiles pick
 // their tensor, and so its format, at run time: any format (quant_format_switch), or one of the register tile's
@@ -665,15 +670,33 @@ inline void quant_register_format_switch(uint format, Body body) {
   }
 }
 #undef QUANT_FORMAT_CASE
+// The two switches as types, for the tiles that pick a format: staged_accumulate_any calls one as an object (its
+// Formats), fused_constants as a type (run).
+struct any_quant_format {
+  template <class Body> void operator()(uint format, Body body) const { quant_format_switch(format, body); }
+  template <class Body> __attribute__((always_inline)) static void run(uint format, Body body) {
+    quant_format_switch(format, body);
+  }
+};
+struct register_quant_format {
+  template <class Body> __attribute__((always_inline)) static void run(uint format, Body body) {
+    quant_register_format_switch(format, body);
+  }
+};
 
 // QUANT_FORMATS lists every format, by its kQuantFormats name, and so does the switch above; QUANT_REGISTER_FORMATS
-// lists exactly those of quant_register_format.
+// lists exactly those of quant_register_format, and QUANT_WIDE_FORMATS those of quant_wide_format.
 #define QUANT_FORMAT_ONE(F, f) +1
 #define QUANT_REGISTER_ONE(F, f) +quant_register_format(F::Id)
+#define QUANT_WIDE_ONE(F, f) +quant_wide_format(F::Id)
 static_assert(0 QUANT_FORMATS(QUANT_FORMAT_ONE) == GGUF_FMT_COUNT, "QUANT_FORMATS lists every format");
 static_assert(0 QUANT_REGISTER_FORMATS(QUANT_REGISTER_ONE) == 0 QUANT_REGISTER_FORMATS(QUANT_FORMAT_ONE) &&
                   0 QUANT_FORMATS(QUANT_REGISTER_ONE) == 0 QUANT_REGISTER_FORMATS(QUANT_FORMAT_ONE),
               "QUANT_REGISTER_FORMATS lists the register tile's formats");
+static_assert(0 QUANT_WIDE_FORMATS(QUANT_WIDE_ONE) == 0 QUANT_WIDE_FORMATS(QUANT_FORMAT_ONE) &&
+                  0 QUANT_FORMATS(QUANT_WIDE_ONE) == 0 QUANT_WIDE_FORMATS(QUANT_FORMAT_ONE),
+              "QUANT_WIDE_FORMATS lists the formats of 8 bits a weight and more");
+#undef QUANT_WIDE_ONE
 #undef QUANT_REGISTER_ONE
 #undef QUANT_FORMAT_ONE
 template <uint N> constexpr bool quant_format_named(uint id, const constant char (&token)[N]) {

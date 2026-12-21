@@ -76,7 +76,9 @@ class PackagedServerTests(unittest.TestCase):
 
     def test_staged_launcher_shares_the_origin_rule_without_dependencies(self):
         # As the entry point runs it, but with no site-packages: the launcher
-        # refuses an origin by the server's rule before .venv exists.
+        # refuses an origin by the server's rule before .venv exists. Its home
+        # is the test's: a packaged launcher keeps its serve records in
+        # Application Support, and the user's must not get this start's.
         with tempfile.TemporaryDirectory() as directory:
             result = subprocess.run(
                 [
@@ -91,11 +93,18 @@ class PackagedServerTests(unittest.TestCase):
                     "tauri://*",
                 ],
                 cwd=stage_release(Path(directory)),
+                env={**os.environ, "HOME": directory},
                 text=True,
                 capture_output=True,
                 timeout=40,
             )
             self.assertEqual(result.returncode, 2, result.stderr)
+            self.assertTrue(
+                (
+                    Path(directory) / "Library/Application Support/Splash/runtime"
+                ).is_dir(),
+                "the launcher kept its serve record outside the test's home",
+            )
             self.assertIn(
                 "tauri://* is not an origin: only a bare '*' admits every origin",
                 result.stderr,
