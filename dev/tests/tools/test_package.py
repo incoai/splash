@@ -88,6 +88,41 @@ class PackageTests(unittest.TestCase):
                             self.assertNotIn(b"hf_legacycredential", content)
                             self.assertNotIn(b"hf_testcredential", content)
 
+    def test_archive_is_readable_from_another_account(self):
+        def private_stage(stage, version, checkout):
+            launcher = stage / "install/launcher.py"
+            launcher.parent.mkdir(mode=0o700)
+            launcher.write_text("fixture")
+            launcher.chmod(0o600)
+            engine = stage / "splash"
+            engine.touch()
+            engine.chmod(0o700)
+            (stage / "linked-engine").symlink_to("splash")
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            with (
+                mock.patch.object(package, "ROOT", root),
+                mock.patch.object(package, "build_runtime", side_effect=private_stage),
+                mock.patch.object(
+                    package.subprocess,
+                    "run",
+                    return_value=subprocess.CompletedProcess([], 0, ""),
+                ),
+                mock.patch("sys.stdout"),
+            ):
+                package.main(["--version", "test", "--macos-min", "26.4"])
+            name = package.archive_name("test", "26.4")
+            with tarfile.open(root / f"dist/{name}.tar.gz") as archive:
+                self.assertEqual(archive.getmember(f"{name}/install").mode, 0o755)
+                self.assertEqual(
+                    archive.getmember(f"{name}/install/launcher.py").mode, 0o644
+                )
+                self.assertEqual(archive.getmember(f"{name}/splash").mode, 0o755)
+                self.assertEqual(
+                    archive.getmember(f"{name}/linked-engine").linkname, "splash"
+                )
+
     def test_the_archive_records_the_checkout_it_is_built_from(self):
         # Its commit and whether it was clean, which make release-app checks
         # of the archive it carries: one built with an edit, since stashed,
