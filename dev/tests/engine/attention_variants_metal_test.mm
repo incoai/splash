@@ -2,6 +2,7 @@
 #include "LinearInputReference.hpp"
 #include "LinearNumerics.hpp"
 #include "NormReference.hpp"
+#include "Q4PageFormatReference.hpp"
 #include "StagedKvStore.hpp"
 #include "TestBuffers.hpp"
 #include "TestChecks.hpp"
@@ -10,6 +11,7 @@
 #include "metal/CommandGraph.hpp"
 #include "metal/MetalBackend.hpp"
 #include "metal/abi/KvExtent.h"
+#include "model/MuseGlimmer.hpp"
 #include "model/RopeScaling.hpp"
 #include "ops/AttentionPlanning.hpp"
 #include "ops/Linear.hpp"
@@ -201,8 +203,13 @@ struct Case final {
     return row;
   }
 
+  [[nodiscard]] test::q4::Row q4Row(uint32_t tensor, uint32_t lane, uint32_t head, uint32_t token) const {
+    return test::q4::row(pool, kLayer, tensor, page(lane, token), head, token % kPageTokens);
+  }
+
   // The stored K/V of a lane's token, which the reference attends.
   [[nodiscard]] double key(uint32_t lane, uint32_t head, uint32_t token, uint32_t dimension) const {
+    if (layout.format == kv::Format::Q4) return q4Row(SPLASH_KV_KEYS, lane, head, token).load(dimension);
     const uint64_t index = splash_kv_key_element(head, token % kPageTokens, dimension, kHeadDimension);
     if (layout.format == kv::Format::BFloat16)
       return bf16ToFloat(pool.slab<uint16_t>(kLayer, SPLASH_KV_KEYS, page(lane, token))[index]);
@@ -211,6 +218,7 @@ struct Case final {
                splash_kv_scale_element(head, token % kPageTokens)];
   }
   [[nodiscard]] double value(uint32_t lane, uint32_t head, uint32_t token, uint32_t dimension) const {
+    if (layout.format == kv::Format::Q4) return q4Row(SPLASH_KV_VALUES, lane, head, token).load(dimension);
     const uint64_t index = pool.valueElement(head, token % kPageTokens, dimension);
     if (layout.format == kv::Format::BFloat16)
       return bf16ToFloat(pool.slab<uint16_t>(kLayer, SPLASH_KV_VALUES, page(lane, token))[index]);
@@ -274,9 +282,25 @@ Case makeCase(metal::MetalBackend &backend, kv::Format format, bool int8Queries,
       }
     tables[lane] = zeroed(backend, table.size() * sizeof(SplashKvPage));
     data.pool.writeTable(table, tables[lane]);
+    // The previous occupant of the last page left NaN scales beyond the live tokens.
+    if (format == kv::Format::Q4)
+      for (const uint32_t tensor : {SPLASH_KV_KEY_SCALES, SPLASH_KV_VALUE_SCALES}) {
+        auto scales = data.pool.layerSpans(table.back(), kLayer)[tensor];
+        std::fill(scales.begin(), scales.end(), std::byte{0xff});
+      }
     for (uint32_t token = 0; token < histories[lane]; ++token)
       for (uint32_t head = 0; head < kKvHeads; ++head) {
         const uint32_t id = data.page(lane, token), place = token % kPageTokens;
+        if (format == kv::Format::Q4) {
+          std::array<float, kHeadDimension> keys, values;
+          for (uint32_t d = 0; d < kHeadDimension; ++d) {
+            keys[d] = bf16ToFloat(floatToBf16(1.5f * unit(seedOf(3, lane, head, token, d))));
+            values[d] = bf16ToFloat(floatToBf16(unit(seedOf(4, lane, head, token, d))));
+          }
+          test::q4::Encoded(keys).store(data.q4Row(SPLASH_KV_KEYS, lane, head, token));
+          test::q4::Encoded(values).store(data.q4Row(SPLASH_KV_VALUES, lane, head, token));
+          continue;
+        }
         const uint64_t scale = splash_kv_scale_element(head, place);
         if (quantized) {
           // Scales differ from token to token, so that one read at another
@@ -506,13 +530,24 @@ double checkOutput(const Case &data, const Staging &staging, const std::string &
 }
 
 // The store wrote each staged row to its page: BF16 bit for bit, INT8 within
-// half a step of its row's scale, the head's largest magnitude over 127.
+// half a step of its row's scale, Q4 with the reference's codes and parameters.
 void checkStore(const Case &data, const Staging &staging, const std::string &what) {
   for (uint32_t lane = 0; lane < data.lanes; ++lane)
     for (uint32_t row = 0; row < staging.rows; ++row) {
       const uint32_t token = data.histories[lane] + staging.first + row;
       for (uint32_t head = 0; head < kKvHeads; ++head)
         for (const bool values : {false, true}) {
+          if (data.layout.format == kv::Format::Q4) {
+            const uint32_t tensor = values ? SPLASH_KV_VALUES : SPLASH_KV_KEYS;
+            const auto *input = contents<uint16_t>(values ? staging.values : staging.keys) +
+                                (uint64_t{lane} * kKvHeads + head) * staging.stride * kHeadDimension;
+            std::array<float, kHeadDimension> source;
+            for (uint32_t d = 0; d < kHeadDimension; ++d)
+              source[d] = bf16ToFloat(input[values ? d * staging.stride + row : row * kHeadDimension + d]);
+            require(test::q4::Encoded(source).matches(data.q4Row(tensor, lane, head, token)),
+                    what + ": Q4 codes or parameters differ from the staged row at token " + std::to_string(token));
+            continue;
+          }
           float largest = 0;
           for (uint32_t dimension = 0; dimension < kHeadDimension; ++dimension)
             largest = std::max(largest, std::fabs(values ? chunkValue(lane, head, staging.first + row, dimension)
@@ -972,6 +1007,8 @@ void checkSplitCounts(metal::MetalBackend &backend, kv::Format format, bool int8
       checkOutput(data, staging, describe(data, "lanes") + " of " + std::to_string(splits) + " splits");
     }
   };
+  // Keep many full pages and a masked tail in the same split.
+  counts(makeCase(backend, format, int8Queries, kWhole, 1, kLaneRows, {4091}), std::array<uint32_t, 1>{1});
   // 85 of three lanes are as many as a dispatch lists.
   constexpr std::array<uint32_t, 9> laneCounts{1, 2, 3, 7, 17, 18, 19, 32, SPLASH_ATTENTION_DISPATCH_SPLITS / 3};
   counts(makeCase(backend, format, int8Queries, kWindowed, 3, kLaneRows, {4097, kWindow + 3, 10000}), laneCounts);
@@ -1046,6 +1083,10 @@ void checkChunkPasses(metal::MetalBackend &backend, kv::Format format, bool int8
 void writeToken(const Case &data, uint32_t tensor, uint32_t head, uint32_t token,
                 const std::array<float, kHeadDimension> &row) {
   const uint32_t id = data.page(0, token), place = token % kPageTokens;
+  if (data.layout.format == kv::Format::Q4) {
+    test::q4::Encoded(row).store(data.q4Row(tensor, 0, head, token));
+    return;
+  }
   float largest = 1e-30f;
   for (const float element : row) largest = std::max(largest, std::fabs(element));
   if (data.layout.format == kv::Format::Int8)
@@ -1286,6 +1327,20 @@ void checkPlans(metal::MetalBackend &backend) {
                                      rows > SPLASH_TARGET_VERIFY_ROWS ? ops::StepKind::Prefill : ops::StepKind::Decode,
                                      variant);
   };
+  if (kKvHeads == 2) {
+    rejects([&] { (void)planOf(8, 0, kQueryHeads, layoutOf(kv::Format::Q4), kWindowed); },
+            "no windowed attention", "a Q4-only page was read as a BF16 window");
+    auto mixed = model::MuseGlimmerLayout{}.kvLayout();
+    mixed.format = kv::Format::Q4;
+    for (uint32_t rows : {8U, 257U}) {
+      const auto full = planOf(rows, 8192, kQueryHeads, mixed, kWhole);
+      const auto window = planOf(rows, 8192, kQueryHeads, mixed, kWindowed);
+      require(full.layout.format == kv::Format::Q4 && window.layout.format == kv::Format::BFloat16 &&
+                  full.splitPipeline().starts_with("attention_q4_") &&
+                  window.splitPipeline().starts_with("attention_bf16_"),
+              "mixed KV selected the wrong full or windowed attention");
+    }
+  }
   const auto splitsAfter = [&](uint32_t rows, uint32_t history, ops::AttentionVariant variant) {
     return planOf(rows, history, kQueryHeads, layout, variant).sequences()[0].splits;
   };
@@ -1489,6 +1544,33 @@ void checkProjection(metal::MetalBackend &backend, kv::Format format, bool rotat
           }
       }
     }
+  // The Q4 projection packs the same normalized BF16 keys and untouched values that we just
+  // checked against fp64. Check every code and both group parameters, across page boundaries.
+  if (kKvHeads == 2 && !rotated && !int8) {
+    const auto q4 = layoutOf(kv::Format::Q4);
+    HostKvExtents compressed(backend, q4, spread.extentPages, spread.extents);
+    for (uint32_t lane = 0; lane < lanes; ++lane) compressed.writeTable(pageIds[lane], tables[lane]);
+    metal::CommandGraph encoded;
+    const auto q4Queries = zeroed(backend, queries.sizeBytes());
+    ops::PagedAttention::addProjection(encoded, packed, queryNorm, keyNorm, {}, {}, q4Queries, compressed.layer(0),
+                                       ops::laneTable({tables}), sequences, {layoutRows, lanes * rows}, kQueryHeads,
+                                       q4, variant);
+    static_cast<void>(backend.submitCommandAsync(encoded.dispatches()).wait());
+    require(!std::memcmp(queries.contents(), q4Queries.contents(), queries.sizeBytes()), "Q4 changed the queries");
+    for (uint32_t lane = 0; lane < lanes; ++lane)
+      for (uint32_t row = 0; row < rows; ++row) {
+        const uint32_t token = sequences[lane].committed_tokens + row;
+        for (uint32_t head = 0; head < kKvHeads; ++head)
+          for (const uint32_t tensor : {SPLASH_KV_KEYS, SPLASH_KV_VALUES}) {
+            std::array<float, kHeadDimension> source;
+            for (uint32_t d = 0; d < kHeadDimension; ++d)
+              source[d] = float(stored(lane, row, tensor == SPLASH_KV_VALUES, head, d).first);
+            const auto dest =
+                test::q4::row(compressed, 0, tensor, pageIds[lane][token / kPageTokens], head, token % kPageTokens);
+            require(test::q4::Encoded(source).matches(dest), "Q4 projection differs from packing the BF16 projection");
+          }
+      }
+  }
   std::cout << "attention prepare: " << kv::formatName(format) << (rotated ? " RoPE 64" : " NoPE")
             << (verify ? " lanes" : " chunk") << (float32 ? " f32" : " bf16") << " norms PASS\n";
 }
@@ -1621,6 +1703,43 @@ void checkOutputRows(metal::MetalBackend &backend, uint32_t lanes, uint32_t rows
           "the table reduce's sums differ from its rows' preparation");
 }
 
+// Scale rounding, a subnormal scale, signed constants, nearest-even ties and invalid
+// groups, in K and transposed V. The store alone runs so NaNs cannot reach the attention.
+void checkQ4Edges(metal::MetalBackend &backend) {
+  constexpr uint32_t rows = 8;
+  const Case data = makeCase(backend, kv::Format::Q4, false, kWhole, 1, rows, {29});
+  const Staging staging = stage(backend, data, 0, rows, kPageTokens);
+  for (uint32_t row = 0; row < rows; ++row)
+    for (uint32_t head = 0; head < kKvHeads; ++head)
+      for (uint32_t d = 0; d < kHeadDimension; ++d) {
+        const uint32_t i = d % test::q4::kGroup;
+        const auto value = [&](uint32_t group) -> float {
+          switch (group % 8) {
+          case 0: return row % 2 ? -0.0f : 0.0f;
+          case 1: return -1.5f;
+          case 2: return 3;
+          case 3: return i == 0 ? -182 : i == 1 ? 0.87109375f : 0;
+          case 4: return i == 1 ? 0x1.2cp-19f : 0;
+          case 5: return i == 0 ? INFINITY : 0;
+          case 6: return i == 31 ? NAN : 0;
+          default: {
+            constexpr std::array<float, rows> scales{3, 5, 7, 11, 13, 0.375f, 0x1.8p-11f, 0x1.4p-18f};
+            return scales[row] * (i == 0 ? -8.0f : i == 1 ? 7.0f : float((i - 2) % 15) - 7.5f);
+          }
+          }
+        };
+        const uint32_t group = (head * kHeadDimension + d) / test::q4::kGroup;
+        contents<uint16_t>(staging.keys)[(head * kPageTokens + row) * kHeadDimension + d] = floatToBf16(value(group));
+        contents<uint16_t>(staging.values)[(head * kHeadDimension + d) * kPageTokens + row] = floatToBf16(value(7 - group));
+      }
+  metal::CommandGraph graph;
+  test::addStagedStore(graph, data.layer, staging.keys, staging.values, data.tables, sequencesOf(data, staging),
+                        {staging.layout, rows}, data.layout);
+  static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
+  checkStore(data, staging, "Q4 groups");
+  std::cout << "Q4 KV store and rounding edges PASS\n";
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -1629,6 +1748,19 @@ int main(int argc, char **argv) {
     metal::MetalBackend backend(argv[1]);
     checkPlans(backend);
     checkRopeTables(backend);
+    if (kKvHeads == 2) {
+      constexpr auto q4 = kv::Format::Q4;
+      checkQ4Edges(backend);
+      checkPrefill(backend, q4, false, kWhole, 31, 517, {129});
+      checkPrefill(backend, q4, false, kWhole, 8191, 35, {17});
+      checkVerify(backend, q4, false, kWhole, std::array<uint32_t, 4>{0, 31, 1000, 4097});
+      checkTreeVerify(backend, q4, false, kWhole, std::array<uint32_t, 4>{0, 31, 1000, 2047});
+      checkRaggedTreeVerify(backend, q4, false, kWhole, {1000, 31, 40, 2, 3, 2047, 11, 0});
+      checkChunkPasses(backend, q4, false);
+      checkChunkReferences(backend, q4, false);
+      checkGatedRows(backend, q4, false, ops::StepKind::Decode, 16);
+      for (const uint32_t cores : {1U, 16U}) checkGatedRows(backend, q4, false, ops::StepKind::Prefill, cores);
+    }
     for (const bool rotated : {true, false})
       for (const bool float32 : test::familyNorms(kGeometry))
         for (const bool verify : {false, true})
@@ -1651,6 +1783,10 @@ int main(int argc, char **argv) {
       for (const uint32_t history : {31U, 32U, kWindow - 1, kWindow, kWindow + 1, kWindow + 32})
         for (const uint32_t rows : {1U, 8U, 33U})
           checkPrefill(backend, format, int8Queries, kWindowed, history, rows);
+      // A short, unaligned split beyond the window catches premature
+      // reuse of PV weights on Apple10 without shader validation.
+      for (uint32_t repeat = 0; repeat < (format == kv::Format::BFloat16 ? 4u : 1u); ++repeat)
+        checkPrefill(backend, format, int8Queries, kWindowed, 4130, 35, {17});
       checkPrefill(backend, format, int8Queries, kWindowed, 4103, 2048, {509});
       checkPrefill(backend, format, int8Queries, kWindowed, kWindow + 188, 1057, {31, 512});
       checkPrefill(backend, format, int8Queries, kWindowed, kWindow - 7, 13, {1, 3});

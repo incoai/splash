@@ -92,6 +92,10 @@ struct DFlashDraftLayout final {
   // (is_causal), as Qwen4-35B-A3B's drafts were trained, or all of them, as
   // the other families' drafts were.
   bool causalAttention = false;
+  // Muse Glimmer's packed INT4 assistant stores the context, attention
+  // and MLP projections as fractional_q4. Its convolutions and selector
+  // keep their BF16 sources.
+  bool fractionalQ4 = false;
   // The epsilon of its RMS norms, its target's
   // (QwenTargetDimensions::rmsEpsilon): its layers' and its final norms',
   // which its weights carry to their kernels (ops::NormWeights::epsilon), and

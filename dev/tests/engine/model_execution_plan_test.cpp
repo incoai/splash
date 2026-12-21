@@ -1293,8 +1293,19 @@ void checkTargetArenaTransientAliasing(const char *name, const model::LoadedMode
                                   phase == other;
         if (!mustDisjoint) continue;
         const uint64_t otherStart = layout.offsets[j], otherEnd = otherStart + alignUp(layout.sizes[j]);
-        require(end <= otherStart || otherEnd <= start,
-                std::string(name) + " " + kind + ": carried or same-phase target tensors overlap");
+        const auto mixRows = [](uint32_t index) {
+          const auto tensor = static_cast<model::TargetTensor>(index);
+          return tensor == model::TargetTensor::Hidden0 || tensor == model::TargetTensor::Hidden1 ||
+                 tensor == model::TargetTensor::Normalized;
+        };
+        if (shape.chunks > 1 && geometry.target.hyperConnected() && mixRows(i) && mixRows(j)) {
+          const uint64_t chunk = alignUp(uint64_t{shape.chunkRows} * geometry.target.hiddenSize * sizeof(uint16_t));
+          require(start == otherStart && size == layout.sizes[j] && size == chunk * shape.chunks,
+                  std::string(name) + ": grouped mixes must share one complete bf16 row table per chunk");
+        } else {
+          require(end <= otherStart || otherEnd <= start,
+                  std::string(name) + " " + kind + ": carried or same-phase target tensors overlap");
+        }
       }
     }
     uint32_t nonEmptyTransient = 0;
@@ -1409,8 +1420,10 @@ int main() {
                               {299'270'144, 230'572'032, 230'572'032});
     checkArenasHoldTheirLanes("Qwen3.6-35B-A3B of oQh experts", trellisExperts(), {109'068'288, 101'924'864},
                               {320'536'576, 302'956'544, 302'956'544});
+    // PLE and the mixer share their row buffers with the block scores,
+    // saving one 40 MiB stream and the 64 MiB + 32 KiB score matrix.
     checkArenasHoldTheirLanes("Qwen3.8-Flash-Next", loadedModel<model::Qwen4ExpWeights>(),
-                              {136'413'184, 127'827'968}, {787'136'512, 669'974'528, 669'974'528});
+                              {136'413'184, 127'827'968}, {678'051'840, 560'889'856, 560'889'856});
     checkArenasHoldTheirLanes("Inkling-2-Mini", loadedModel<model::Inkling2LoopWeights>(),
                               {148'275'200, 143'900'672}, {470'155'264, 382'812'160, 382'812'160});
     checkArenasHoldTheirLanes("Muse-Glimmer-1.5-30B", loadedModel<model::MuseGlimmerWeights>(),

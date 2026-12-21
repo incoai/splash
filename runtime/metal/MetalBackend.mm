@@ -427,6 +427,8 @@ struct MetalAllocation {
     // The last encoder that declared the buffer for reading, and for reading
     // and writing (MetalBackend::Impl::EncoderResidency, its only writer).
     uint64_t declaredIn[2] = {};
+    // A hint into the submitting thread's current list of owners (prepare).
+    size_t ownerIndex = 0;
 
     // Takes the buffer, which joins the residency set and the accounting.
     void attach(id<MTLBuffer> allocated) {
@@ -1674,7 +1676,15 @@ struct MetalBackend::Impl {
         // A command has at most a table per dispatch: room for them all, so
         // the tables are allocated once.
         command.tables.reserve(dispatches.size());
-        size_t bindings = 0;
+        // Retain each allocation once as we validate its bindings. The
+        // index can be from an earlier command, even a failed preparation.
+        const auto retain = [&](const std::shared_ptr<MetalAllocation> &allocation) {
+            auto &owners = command.retainedAllocations;
+            const size_t index = allocation->ownerIndex;
+            if (index < owners.size() && owners[index] == allocation) return;
+            allocation->ownerIndex = owners.size();
+            owners.push_back(allocation);
+        };
         auto step = events.begin();
         for (size_t index = 0; index < dispatches.size(); ++index) {
             const ComputeDispatch &dispatch = dispatches[index];
@@ -1731,6 +1741,7 @@ struct MetalBackend::Impl {
                     throw MetalBackendError(message.str());
                 }
                 claim(binding.index);
+                retain(binding.buffer.impl_->allocation);
                 item.bufferIndices |= uint32_t{1} << binding.index;
                 if (writes) requireApart(*binding.buffer.impl_, *writes, dispatch);
             }
@@ -1772,13 +1783,13 @@ struct MetalBackend::Impl {
                                     << "' reaches released memory at address " << entry;
                             throw MetalBackendError(message.str());
                         }
+                        retain(buffer.impl_->allocation);
                         MetalAllocation *allocation = buffer.impl_->allocation.get();
                         table.addresses.push_back(allocation->buffer.gpuAddress + buffer.impl_->offsetBytes);
                         if (std::ranges::find(table.allocations, allocation) == table.allocations.end())
                             table.allocations.push_back(allocation);
                         if (!allocation->reaches.empty()) table.reaching.push_back(buffer.impl_.get());
                     }
-                    bindings += source->size();
                 }
                 claim(dispatch.addresses.index);
                 // The table's buffers in an allocation the step writes.
@@ -1807,38 +1818,12 @@ struct MetalBackend::Impl {
                         "' reads its grid outside a buffer of this backend");
                 }
                 if (writes) requireApart(arguments, *writes, dispatch);
-                ++bindings;
+                retain(arguments.allocation);
             }
-            bindings += dispatch.buffers.size();
             command.dispatches.push_back(item);
         }
 
         resolvePipelines(command.dispatches);
-
-        // Each allocation the command binds, once.
-        std::vector<const std::shared_ptr<MetalAllocation> *> bound;
-        bound.reserve(bindings);
-        for (const ComputeDispatch &dispatch : dispatches) {
-            for (const BufferBinding &binding : dispatch.buffers)
-                bound.push_back(&binding.buffer.impl_->allocation);
-            if (dispatch.indirectThreadgroups.buffer)
-                bound.push_back(
-                    &dispatch.indirectThreadgroups.buffer.impl_->allocation);
-        }
-        for (const PreparedTable &table : command.tables) {
-            for (const MetalBuffer &buffer : *table.source)
-                bound.push_back(&buffer.impl_->allocation);
-        }
-        const auto allocation =
-            [](const std::shared_ptr<MetalAllocation> *owner) {
-                return owner->get();
-            };
-        std::ranges::sort(bound, {}, allocation);
-        const auto repeated = std::ranges::unique(bound, {}, allocation);
-        bound.erase(repeated.begin(), repeated.end());
-        command.retainedAllocations.reserve(bound.size());
-        for (const std::shared_ptr<MetalAllocation> *owner : bound)
-            command.retainedAllocations.push_back(*owner);
         return command;
     }
 
