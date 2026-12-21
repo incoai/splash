@@ -5,9 +5,11 @@
 // QwenTarget interface.
 
 #include "model/NemotronH.hpp"
+#include "model/NemotronHMtp.hpp"
 #include "model/QwenTarget.hpp"
 
 #include <cstdint>
+#include <optional>
 #include <span>
 #include <vector>
 
@@ -26,8 +28,23 @@ public:
   void addHeadBatch(metal::CommandGraph &graph, metal::MetalBuffer hidden, metal::MetalBuffer finalHidden,
                     metal::MetalBuffer logits, uint32_t rows, ops::LinearScratch scratch) const override;
 
+  // The MTP head's state is a function of the rows whatever the lane retained
+  // (kNemotronMtpRing), so a fold's is its commit's.
+  [[nodiscard]] bool foldsState() const noexcept override { return true; }
   void addStateFold(metal::CommandGraph &graph, QwenTargetFoldBuffers buffers, uint32_t rows,
                     const ops::StepRows &step) const override;
+  void addStateCommit(metal::CommandGraph &graph, QwenTargetCommitBuffers buffers,
+                      const ops::StepRows &step) const override;
+
+  // None where the experts stream: a cycle then verifies a row a lane, and
+  // the head's own MoE block has no load beside the layers'.
+  [[nodiscard]] uint32_t headDraftDepth() const noexcept override {
+    return mtp_ && !weights_.experts ? weights_.layout.mtpDepth : 0;
+  }
+  void addHeadDraft(metal::CommandGraph &graph, const QwenHeadDraftLane &lane) const override;
+  [[nodiscard]] QwenTargetScratchBytes allocatedScratchBytes() const noexcept override;
+  // The MTP head, for tests; null without one.
+  [[nodiscard]] const NemotronHMtpHead *mtpHead() const noexcept { return mtp_ ? &*mtp_ : nullptr; }
 
 private:
   friend class QwenTarget;
@@ -52,6 +69,7 @@ private:
                          const metal::MetalBuffer &input, const metal::MetalBuffer &output) const;
 
   const NemotronHWeights &weights_;
+  std::optional<NemotronHMtpHead> mtp_;
 };
 
 } // namespace splash::model

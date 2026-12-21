@@ -116,6 +116,10 @@ std::vector<uint32_t> QwenTarget::verifyTableRows(const ops::LaneRows &) const {
 
 void QwenTarget::addVerifyInput(metal::CommandGraph &, const QwenVerifyInput &) const {}
 
+void QwenTarget::addHeadDraft(metal::CommandGraph &, const QwenHeadDraftLane &) const {
+  throw std::logic_error("a target without a head of its own drafts no chain");
+}
+
 void QwenTarget::addEmbedding(metal::CommandGraph &graph,
                               metal::MetalBuffer tokens,
                               metal::MetalBuffer hidden,

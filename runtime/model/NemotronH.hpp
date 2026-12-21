@@ -239,6 +239,10 @@ void requireNemotronHLayout(const NemotronHLayout &layout);
                                                          metal::MetalBackend &backend,
                                                          const ops::ExecutionPlans &operators,
                                                          uint32_t prefillChunks);
+// The MTP head's own scratch, which its prompt rows and drafts share.
+[[nodiscard]] QwenTargetScratchBytes qwenTargetScratchBytes(const NemotronHLayout &layout,
+                                                            const QwenTargetGeometry &geometry, uint32_t prefillChunks,
+                                                            uint64_t tableRowBytes);
 
 inline void includeMixer(QwenTargetGeometry &geometry, const NemotronHLayerMixer &mixer) {
   std::visit(

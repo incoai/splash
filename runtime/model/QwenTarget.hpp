@@ -347,6 +347,9 @@ struct QwenTargetPrefillBuffers final {
   // Each sequence's rows of the chunk (SplashLaneRows), as the host writes
   // them, which the attention layers read (ops::AttentionRows).
   metal::MetalBuffer laneRows;
+  // The chunk's rows' tokens, of which hidden[0] first held the embeddings;
+  // none for a decode step.
+  metal::MetalBuffer inputTokens;
   ops::MoeScratch moe;
 
   // The dense FFN's buffers among these.
@@ -424,6 +427,26 @@ struct QwenTargetCommitBuffers final {
   std::array<metal::MetalBuffer, ExecutionLimits::maximumBatchWidth> auxiliaryOut;
   std::array<metal::MetalBuffer, ExecutionLimits::maximumBatchWidth> indexTables;
   uint32_t indexLayerBytes = 0;
+  // What an MTP head's state takes of the step: its rows' tokens and
+  // final-normed hidden rows, each lane's position before the step, its
+  // anchor's, and the linear scratch of a decode step's plans.
+  metal::MetalBuffer inputTokens;
+  metal::MetalBuffer finalHidden;
+  std::array<uint64_t, ExecutionLimits::maximumBatchWidth> positions{};
+  ops::LinearScratch linearScratch{};
+};
+
+// A lane's chain of drafts by its target's own head (QwenTarget::
+// addHeadDraft): `tokens` holds its pending token, of position `position`,
+// and takes the `steps` tokens drafted after it, from the lane's auxiliary
+// state before the cycle, through a decode step's scratch.
+struct QwenHeadDraftLane final {
+  uint64_t position = 0;
+  metal::MetalBuffer auxiliary;
+  metal::MetalBuffer tokens;
+  uint32_t steps = 0;
+  ops::LinearScratch linearScratch{};
+  ops::MoeScratch moe{};
 };
 
 // The state after the first rows of the path a lane accepted of its verify,
@@ -433,9 +456,10 @@ struct QwenTargetCommitBuffers final {
 // cell the verify wrote, which holds the state before its rows, the lanes'
 // decode tapes and the offset of the verify's slot in them; for a family's
 // auxiliary state, the lane's before the step, which its commit reads
-// (QwenTargetCommitBuffers::auxiliaryIn), and the lane's position before
-// the step, its anchor's; and the cached cell, which takes
-// the GDN state's codes, and its auxiliary state.
+// (QwenTargetCommitBuffers::auxiliaryIn), and after it, as its commit wrote
+// it (auxiliaryOut), and the lane's position before the step, its anchor's;
+// and the cached cell, which takes the GDN state's codes, and its auxiliary
+// state.
 struct QwenTargetFoldBuffers final {
   metal::MetalBuffer retainedRows;
   metal::MetalBuffer laneRows;
@@ -443,6 +467,7 @@ struct QwenTargetFoldBuffers final {
   metal::MetalBuffer gdnTape;
   uint64_t stepSlot = 0;
   metal::MetalBuffer auxiliaryIn;
+  metal::MetalBuffer auxiliaryOut;
   uint32_t position = 0;
   metal::MetalBuffer fold;
   metal::MetalBuffer foldAuxiliary;
@@ -585,6 +610,11 @@ public:
   virtual void addHeadBatch(metal::CommandGraph &graph, metal::MetalBuffer hidden,
                             metal::MetalBuffer finalHidden, metal::MetalBuffer logits,
                             uint32_t rows, ops::LinearScratch scratch) const = 0;
+  // The tokens a chain of the target's own head drafts at most (Nemotron-H's
+  // MTP head), 0 for a target that runs none; and a lane's chain, which the
+  // cycle's verify takes as any host chain.
+  [[nodiscard]] virtual uint32_t headDraftDepth() const noexcept { return 0; }
+  virtual void addHeadDraft(metal::CommandGraph &graph, const QwenHeadDraftLane &lane) const;
   // The inputs the target makes itself of a step's verify input, which the
   // draft's selector writes and addEmbedding gathers: none, but a family's
   // that reads them itself.

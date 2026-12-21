@@ -350,6 +350,7 @@ ENGINE_CPP_SOURCES := \
 	runtime/model/Inkling2LoopTarget.cpp \
 	runtime/model/NemotronH.cpp \
 	runtime/model/NemotronHGguf.cpp \
+	runtime/model/NemotronHMtp.cpp \
 	runtime/model/NemotronHSafetensors.cpp \
 	runtime/model/NemotronHTarget.cpp \
 	runtime/model/InklingVision.cpp \

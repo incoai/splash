@@ -22,6 +22,7 @@ NemotronHTarget::NemotronHTarget(const NemotronHWeights &weights, const QwenTarg
   requireDraftRows(false, false);
   if (geometry_.stateLayout.format != ops::GdnStateFormat::Float32 || geometry_.stateLayout.cachedCodes)
     throw std::invalid_argument("Nemotron-H requires exact FP32 Mamba-2 state");
+  if (weights_.mtp) mtp_.emplace(backend, weights_, geometry_, operators);
 }
 
 std::vector<metal::MetalBuffer> NemotronHTarget::addPrefill(metal::CommandGraph &graph,
@@ -30,7 +31,29 @@ std::vector<metal::MetalBuffer> NemotronHTarget::addPrefill(metal::CommandGraph 
                                                             QwenPrefillLayers layers, ops::AneFfn *aneFfn) {
   std::vector<PrefillStep> steps = prefillSteps(graph, chunks, kv, spilled, layers, aneFfn);
   for (PrefillStep &step : steps) planAttention(step);
-  return addPrefillLayers(std::span(steps), *this, layers);
+  std::vector<metal::MetalBuffer> hidden = addPrefillLayers(std::span(steps), *this, layers);
+  // A prompt chunk's rows into the MTP head's state, with the last layer (the
+  // rows are all computed: it is no attention layer, whose prompt's last row
+  // alone may be, planOutputRows); a decode step's its commit adds.
+  if (mtp_)
+    for (size_t index = 0; index < hidden.size(); ++index)
+      if (!chunks[index].decode) mtp_->addPrefill(graph, chunks[index], hidden[index]);
+  return hidden;
+}
+
+void NemotronHTarget::addStateCommit(metal::CommandGraph &graph, QwenTargetCommitBuffers buffers,
+                                     const ops::StepRows &step) const {
+  QwenTarget::addStateCommit(graph, buffers, step);
+  if (mtp_) mtp_->addCommit(graph, buffers, step);
+}
+
+void NemotronHTarget::addHeadDraft(metal::CommandGraph &graph, const QwenHeadDraftLane &lane) const {
+  if (!headDraftDepth()) return QwenTarget::addHeadDraft(graph, lane);
+  mtp_->addDraft(graph, lane);
+}
+
+QwenTargetScratchBytes NemotronHTarget::allocatedScratchBytes() const noexcept {
+  return {.decode = mtp_ ? NemotronHMtpHead::scratchBytes(weights_.layout) : 0};
 }
 
 void NemotronHTarget::addHeadBatch(metal::CommandGraph &graph, metal::MetalBuffer hidden,
@@ -42,6 +65,7 @@ void NemotronHTarget::addHeadBatch(metal::CommandGraph &graph, metal::MetalBuffe
 
 void NemotronHTarget::addStateFold(metal::CommandGraph &graph, QwenTargetFoldBuffers buffers, uint32_t rows,
                                    const ops::StepRows &) const {
+  if (mtp_) mtp_->addStateCopy(graph, buffers.auxiliaryOut, buffers.foldAuxiliary);
   if (!geometry_.stateLayout.layers) return;
   ops::Mamba2::addFold(graph, buffers.state, buffers.gdnTape, buffers.fold, buffers.stepSlot, rows,
                        geometry_.stateLayout.layers, geometry_.stateLayout.strides(), geometry_.mamba2Shape());
@@ -199,6 +223,11 @@ void NemotronHTarget::addAttentionLayer(PrefillStep &step, const QwenAttentionWe
       step.graph, input, norm, b.normalized, geometry_.hiddenSize, step.rows, b.linearScratch,
       linear(step).plan(attn.inputProjection, step.rows).input(), geometry_.normEpsilon);
   addPrefillMixer(step, attn, normalized, {output, input});
+}
+
+QwenTargetScratchBytes qwenTargetScratchBytes(const NemotronHLayout &layout, const QwenTargetGeometry &, uint32_t,
+                                              uint64_t) {
+  return {.decode = layout.mtpDepth ? NemotronHMtpHead::scratchBytes(layout) : 0};
 }
 
 std::unique_ptr<QwenTarget> makeQwenTarget(const NemotronHWeights &weights, const QwenTargetGeometry &geometry,
