@@ -430,7 +430,7 @@ inline void splash_attention_chunk_split(
   static_assert(Quantized || !Int8Queries, "INT8 queries take INT8 keys");
   using QueryElement = conditional_t<Int8Queries, int8_t, bfloat>;
   constexpr bool SlotCodes = Int8Queries && !Int8PV;
-  static_assert(!Int8PV || (Int8Queries && GatesAfterQueries && Gated && !Window && KVHeads == 2 &&
+  static_assert(!Int8PV || (Int8Queries && !Packed && GatesAfterQueries && Gated && !Window && KVHeads == 2 &&
                             QueryHeadsPerKVHead == 16 && HeadDim == 128 && M == 32 && N == 32),
                 "INT8 weights are for Glimmer's full-history q8q chunks");
   using Score = conditional_t<Int8Queries, int, float>;

@@ -1376,6 +1376,19 @@ void checkPlans(metal::MetalBackend &backend) {
                   window.splitPipeline().starts_with("attention_bf16_"),
               "mixed KV selected the wrong full or windowed attention");
     }
+    // Muse Glimmer's INT8 weights (PagedAttention::glimmerInt8PV) take INT8 pages alone: its 4-bit KV runs no _pv8
+    // chunk, with SPLASH_GLIMMER_INT8_PREFILL set or not, nor INT8 queries.
+    require(!ops::PagedAttention::glimmerInt8PV(mixed), "Q4 pages took INT8 weights");
+    for (const uint32_t rows : {257U, 2048U}) {
+      const std::array sequence{ops::PagedAttention::chunkParams(32768, rows, (rows + 31) / 32 * 32,
+                                                                 (32768 + rows + 31) / 32)};
+      const auto plan = ops::PagedAttention::plan(
+          sequence, kQueryHeads, mixed, test::attentionRow(1U), ops::Int8Activations::On,
+          ops::PagedAttention::workspace(ops::kAttentionSequenceSplits, kQueryHeads, mixed), ops::StepKind::Prefill,
+          kWhole);
+      require(plan.splitPipeline().starts_with("attention_q4_") && !plan.splitPipeline().ends_with("_pv8"),
+              "Q4 pages selected INT8 queries or weights: " + plan.splitPipeline());
+    }
   }
   const auto splitsAfter = [&](uint32_t rows, uint32_t history, ops::AttentionVariant variant) {
     return planOf(rows, history, kQueryHeads, layout, variant).sequences()[0].splits;
