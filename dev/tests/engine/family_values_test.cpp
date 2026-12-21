@@ -96,13 +96,15 @@ std::string familyValues() {
         formats.push_back(facts.format);
         continue;
       }
-      require(refusal == "--kv-format " + std::string(facts.name) + " is the KV format Qwen4-35B-A3B was trained with; " +
-                             std::string(family.family) + " takes int8 or bf16",
+      const std::string trained = facts.format == kv::Format::Q4 ? "Muse-Glimmer-1.5-30B" : "Qwen4-35B-A3B";
+      require(refusal == "--kv-format " + std::string(facts.name) + " is the KV format " + trained +
+                             " was trained with; " + std::string(family.family) + " takes " + kv::formatChoices(own.kvFormats),
               std::string(family.family) + "'s refusal of " + std::string(facts.name) + " is " + refusal.value_or("none"));
     }
     for (const kv::Format format : formats) {
       kv::Layout layout = kv;
       layout.format = format;
+      require(layout.valid(), std::string(family.family) + " takes a KV format its layout cannot hold");
       out << "kv " << kv::formatName(format) << " page " << layout.bytesPerModelPage(kv::PageForm::Full)
           << " index-page " << layout.bytesPerModelPage(kv::PageForm::Index)
           << " alignment " << layout.extentAlignmentPages() << " extents " << layout.minimumExtentPages() << ".."

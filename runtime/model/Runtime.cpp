@@ -627,6 +627,7 @@ struct Runtime::Impl {
   // tables an earlier start measured (StepCosts::kStale), and whether this
   // start measured a table, whose set replaces the kept one.
   bool warmedUp = false, measuredSteps = false;
+  bool preparedVision = false;
   // The fewest rows of each class of a decode step's kernels, up to the most
   // rows a step runs in one pass (ops::ExecutionPlans::decodeRowClasses),
   // which no lane count changes.
@@ -2085,7 +2086,8 @@ struct Runtime::Impl {
   // the command is `atEnd`. Each chunk's rows go into its slot of the arena:
   // their tokens and RoPE positions, and the draft positions of the rows the
   // DFlash2 draft captures.
-  std::vector<PrefillChunk> preparePrefill(std::span<const ModelBatchItem> items, std::span<Request *> entries) {
+  std::vector<PrefillChunk> preparePrefill(std::span<const ModelBatchItem> items, std::span<Request *> entries,
+                                           bool begins) {
     std::vector<PrefillChunk> chunks(1);
     // A chunk holds kPrefillRows rows, and ends after the whole attention
     // tiles of a lane's rows that run past it (model::chunkPartRows, as
@@ -2141,6 +2143,7 @@ struct Runtime::Impl {
         // A next part starts from the lengths a commit of this part's rows
         // would leave; the completion folds the last part's (prefillAsync).
         if (offset < item.tokenCount) {
+          if (begins) part.clearSplitTail(kvPages, end);
           lengths.targetTokens = partEnd;
           for (const DispatchDraftCaptureSpan &span : sequence.captures)
             lengths = advanceDraftContext(lengths, partEnd, span.absoluteBegin, span.absoluteEnd, span.resetDraftState,
@@ -2468,7 +2471,7 @@ struct Runtime::Impl {
                                                 std::span<const ModelBatchItem> items, std::span<Request *> entries,
                                                 SpilledKvReads &reads, QwenPrefillLayers layers) {
     const bool begins = !layers.first, ends = layers.end == geometry.target.layers;
-    const std::vector<PrefillChunk> chunks = preparePrefill(items, entries);
+    const std::vector<PrefillChunk> chunks = preparePrefill(items, entries, begins);
     const uint32_t lanes = static_cast<uint32_t>(items.size());
     // Each lane's parts, (chunk, sequence) in order.
     std::vector<std::vector<std::pair<uint32_t, uint32_t>>> parts(lanes);
@@ -2801,18 +2804,52 @@ struct Runtime::Impl {
     return buffers;
   }
 
+  // The draft's positions serve both its layers and the target's commit
+  // to the draft ring, even on a step without neural proposals.
+  void encodeDraftPositions(CommandGraph &graph, uint32_t lanes) const {
+    addRopeTables(graph, {}, 0, decodeArena->batchSlice(DecodeTensor::DraftPositions, lanes), lanes * kDecodeRows, {},
+                  {}, decodeArena->batchSlice(DecodeTensor::DraftRopeCos, lanes),
+                  decodeArena->batchSlice(DecodeTensor::DraftRopeSin, lanes));
+  }
+
   // The draft's inputs of `lanes` lanes from the rows the host
   // (prepareDecodeLane) or a tail (ops::DraftAttention::addAhead) wrote: the
   // RoPE tables of its positions, the draft's rows alone (the target's follow
   // the layout the cycle's selector writes: encodeBatchVerifyInput), the
   // embedding of its input tokens and the mask rows its block fills.
   void encodeDraftInputs(CommandGraph &graph, uint32_t lanes) const {
-    addRopeTables(graph, {}, 0, decodeArena->batchSlice(DecodeTensor::DraftPositions, lanes), lanes * kDecodeRows, {},
-                  {}, decodeArena->batchSlice(DecodeTensor::DraftRopeCos, lanes),
-                  decodeArena->batchSlice(DecodeTensor::DraftRopeSin, lanes));
+    encodeDraftPositions(graph, lanes);
     targetModel->addDraftEmbedding(graph, decodeArena->batchSlice(DecodeTensor::DraftInputTokens, lanes),
                                    decodeArena->batchSlice(DecodeTensor::DraftHidden0, lanes), lanes * kDraftRows);
     draftModel.addMaskRows(graph, decodeArena->batchSlice(DecodeTensor::DraftHidden0, lanes), lanes);
+  }
+
+  // A forced chain grows no draft children. Its scores and caps are one,
+  // its rows have no draft draws or probabilities. As in draft_select_tree,
+  // a sampled lane keeps the stop row and a greedy lane stops before it.
+  void writeForcedTree(uint32_t lane, const ops::DraftTreeLane &plan) {
+    auto d = [&](DecodeTensor tensor) { return decodeArena->get(lane, tensor); };
+    const auto *chain = contents<uint32_t>(d(DecodeTensor::ChainTokens), "forced chain");
+    auto *tokens = contents<uint32_t>(d(DecodeTensor::DraftTreeTokens), "tree tokens");
+    auto *tree = contents<ops::TreeRow>(d(DecodeTensor::DraftTrees), "tree");
+    auto *scores = contents<float>(d(DecodeTensor::DraftTreeScores), "tree scores");
+    uint32_t size = 0;
+    for (uint32_t i = 0; i <= plan.chain; ++i) {
+      const uint32_t token = i ? chain[i - 1] : plan.anchor;
+      const bool stop = i && isStopToken(geometry, token);
+      if (stop && !plan.temperature)
+        break;
+      tokens[i] = token;
+      tree[i] = {(2u << i) - 1u, static_cast<uint16_t>(i ? i - 1 : SPLASH_TREE_ROOT), static_cast<uint16_t>(i)};
+      scores[2 * i] = i ? -1.0F : 1.0F;
+      scores[2 * i + 1] = 1.0F;
+      ++size;
+      if (stop)
+        break;
+    }
+    *contents<uint32_t>(d(DecodeTensor::DraftTreeSizes), "tree size") = size;
+    std::fill_n(contents<uint8_t>(d(DecodeTensor::DraftTreeDraws), "draws"), size * SPLASH_TREE_CHILDREN, uint8_t{0xff});
+    std::fill_n(contents<float>(d(DecodeTensor::DraftTreeCaps), "caps"), size, 1.0F);
   }
 
   // The draft step of a decode cycle: its inputs and its layers, over the
@@ -2837,7 +2874,7 @@ struct Runtime::Impl {
     std::array<uint32_t, kLaneCount> cacheLengths{};
     for (uint32_t lane = 0; lane < lanes; ++lane)
       cacheLengths[lane] = static_cast<uint32_t>(logicalPositions[lane]);
-    const DFlashDecodeBuffers buffers = draftDecodeBuffers(entries);
+    bool grammarOnly = true;
     std::array<ops::DraftTreeLane, kLaneCount> trees{};
     std::array<std::span<const uint32_t>, kLaneCount> tokens{};
     for (uint32_t lane = 0; lane < lanes; ++lane) {
@@ -2853,6 +2890,7 @@ struct Runtime::Impl {
       // lane's grammar finds each row's mask along the row's path
       // (ConstrainedDecodeTicket).
       tree.children = proposals[lane].forced ? 0 : SPLASH_TREE_CHILDREN;
+      grammarOnly = grammarOnly && proposals[lane].forced && entry.constraint == ConstraintMode::TokenMask;
       tree.chain = std::min(proposals[lane].chain, tree.depth);
       entry.lookupChain.resize(std::min<size_t>(entry.lookupChain.size(), tree.chain));
       // Its draft steps' estimates are its policy's acceptance model's, a
@@ -2875,16 +2913,6 @@ struct Runtime::Impl {
       }
 #endif
     }
-    const DFlashDraftStep draft = draftModel.step(std::span(cacheLengths).first(lanes),
-                                                  std::span(tokens).first(lanes), std::span(trees).first(lanes));
-    if (layers == DraftLayers::Run) {
-      encodeDraftInputs(graph, lanes);
-      const MetalBuffer lengths = decodeArena->get(0, DecodeTensor::DraftAttentionLengths);
-      ops::DraftAttention::writeLengths(lengths, draft.cacheLengths,
-                                        operators.draftAttention(geometry.draft.attentionShape(), lanes));
-      draftModel.addLayers(graph, buffers, lanes, lengths);
-    }
-    draftModel.addHead(graph, buffers, draft);
     const ops::DraftSelectorBuffers selection{
         d(DecodeTensor::Logits),          d(DecodeTensor::TopPartialIds),   d(DecodeTensor::TopPartialValues),
         d(DecodeTensor::Candidates),      d(DecodeTensor::Unary),           d(DecodeTensor::SelectorHidden),
@@ -2893,7 +2921,27 @@ struct Runtime::Impl {
         d(DecodeTensor::DraftTreeDraws),  d(DecodeTensor::DraftTreeNext),   d(DecodeTensor::DraftTreeCaps),
         d(DecodeTensor::InputTokens),     d(DecodeTensor::TreeRows),        d(DecodeTensor::LaneLayout),
         d(DecodeTensor::VerifySources)};
-    draftModel.addSelection(graph, selection, draft);
+    // Only skip a whole batch of forced grammar lanes. An ordinary or
+    // mixed batch keeps its draft, including its probabilities and draws.
+    if (grammarOnly) {
+      if (layers == DraftLayers::Run)
+        encodeDraftPositions(graph, lanes);
+      for (uint32_t lane = 0; lane < lanes; ++lane)
+        writeForcedTree(lane, trees[lane]);
+    } else {
+      const DFlashDecodeBuffers buffers = draftDecodeBuffers(entries);
+      const DFlashDraftStep draft = draftModel.step(std::span(cacheLengths).first(lanes),
+                                                    std::span(tokens).first(lanes), std::span(trees).first(lanes));
+      if (layers == DraftLayers::Run) {
+        encodeDraftInputs(graph, lanes);
+        const MetalBuffer lengths = decodeArena->get(0, DecodeTensor::DraftAttentionLengths);
+        ops::DraftAttention::writeLengths(lengths, draft.cacheLengths,
+                                          operators.draftAttention(geometry.draft.attentionShape(), lanes));
+        draftModel.addLayers(graph, buffers, lanes, lengths);
+      }
+      draftModel.addHead(graph, buffers, draft);
+      draftModel.addSelection(graph, selection, draft);
+    }
     ops::DraftSelector::addVerifyRows(graph, selection, step, floor);
   }
 
@@ -3288,10 +3336,12 @@ struct Runtime::Impl {
     // One commit a page of a block, each moving the rows of the slots it
     // holds through that page's tables.
     std::vector<MetalBuffer> tables(lanes);
-    for (uint32_t page = 0; page < kvPages.layout().blockPages(); ++page) {
+    const kv::Layout layout = kvPages.layout();
+    for (uint32_t page = 0; page < layout.blockPages(); ++page) {
       for (uint32_t lane = 0; lane < lanes; ++lane)
         tables[lane] = laneTables(entries[lane]->stateLane).pages[page];
-      targetModel->addKvPathCommit(graph, kvPages.layout(), kvPages.layout().usedSlots(page), kvPages.extentPages(),
+      targetModel->addKvPathCommit(graph, layout.forPage(page), layout.usedSlots(page),
+                                   kvPages.layerExtentPages(),
                                    ops::laneTable({tables}), std::span(committed).first(lanes), step.laneCap,
                                    decodeArena->batchSlice(DecodeTensor::RetainedRows, lanes));
     }
@@ -4660,7 +4710,12 @@ Runtime::snapshotToDisk(uint64_t requestId, std::function<void()> completion) {
   return impl_->states.snapshotToDisk(residentLane(requestId), std::move(completion));
 }
 
-CommandLimits Runtime::commandLimits() const noexcept { return impl_->limits; }
+CommandLimits Runtime::commandLimits() const noexcept {
+  CommandLimits limits = impl_->limits;
+  if (impl_->aneFfn && !impl_->aneFfn->splits(limits.minimumUnitRows))
+    limits.minimumUnitRows = 1;
+  return limits;
+}
 
 CommandWork Runtime::prefillWork(std::span<const PrefillLane> lanes, uint32_t first, uint32_t passesLeft) const {
   return impl_->prefillWork(lanes, first, passesLeft);
@@ -4923,6 +4978,16 @@ std::string Runtime::activationsDescription(uint32_t contextTokens) const {
 WarmupStepResult Runtime::warmupPrefill(uint32_t rows) {
   if (!rows || rows > kPrefillRows)
     throw std::invalid_argument("invalid prefill warmup row count");
+  // No warmup encodes an image, as a prompt with one does: a model's first
+  // image created its tower's pipelines while serving. So the first prefill
+  // warmup of a model with vision also creates, encoding none, those an
+  // image of any size encodes with (ops::ImageEncoder::preparePipelines):
+  // once for the runtime, and before the warmup's lane allocates its state,
+  // by when the encoder and the buffers the preparation makes are freed.
+  if (!impl_->preparedVision && impl_->model.descriptor.hasVision()) {
+    ops::ImageEncoder::preparePipelines(impl_->backend, impl_->model.vision.tensors);
+    impl_->preparedVision = true;
+  }
   constexpr uint64_t id = warmupId(WarmupRequests::Prefill);
   double wallSeconds = 0.0;
   std::vector<WarmupLaneResult> lanes;
@@ -4974,12 +5039,6 @@ WarmupStepResult Runtime::warmupPrefill(uint32_t rows) {
     // So each prefill warmup also creates the pipelines of its chunk after the
     // longest history.
     impl_->prepareLongestPrefill(impl_->request(id), rows);
-    // No warmup encodes an image, as a prompt with one does: a model's first
-    // image created its tower's pipelines while serving. So each prefill
-    // warmup of a model with vision also creates, encoding none, those an
-    // image of any size encodes with.
-    if (impl_->model.descriptor.hasVision())
-      ops::ImageEncoder::preparePipelines(impl_->backend, impl_->model.vision.tensors);
     end(id);
   } catch (...) {
     end(id);

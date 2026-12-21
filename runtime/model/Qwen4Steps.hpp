@@ -131,12 +131,13 @@ public:
   // each sequence's blocks.
   [[nodiscard]] std::vector<Qwen4Blocks> preparePrefill(uint32_t index, const QwenTargetPrefillChunk &chunk);
   // When the table streams, a host step that stages the `count` PLE rows
-  // preparePrefill wrote for the chunk of `scratch`, before the work added
-  // after it gathers them, and then starts reading the rows of `ahead`
-  // (readAhead's, for a command's last chunk): on the backend's host-step
-  // thread, so that the engine's loop goes on answering the server while a
-  // slow volume reads them, and the command watchdog bounds the reads, not
-  // the loop's 30 s (supervision::kLoopStall).
+  // preparePrefill wrote for the chunk of `scratch`, beside the work added
+  // after it, up to their gather at the latest, which joins it
+  // (Qwen4ExpTarget::addPleGather), and then starts reading the rows of
+  // `ahead` (readAhead's, for a command's last chunk): on the backend's
+  // host-step thread, so that the engine's loop goes on answering the server
+  // while a slow volume reads them, and the command watchdog bounds the
+  // reads, not the loop's 30 s (supervision::kLoopStall).
   void addPrefillStage(metal::CommandGraph &graph, const Qwen4Scratch &scratch, uint32_t count,
                        std::vector<uint32_t> ahead) const;
   // Each sequence's blocks preparePrefill wrote, which the chunk's later

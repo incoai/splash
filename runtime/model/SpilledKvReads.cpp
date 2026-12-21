@@ -44,14 +44,16 @@ ops::AttentionBlocks SpilledKvReads::verify(metal::CommandGraph &graph, uint32_t
 // The sequence's first chunk of the command begins the stream, and its first
 // chunk of each layer stages the layer.
 PrefillKv SpilledKvReads::prefill(metal::CommandGraph &graph, uint32_t layer, uint32_t sequence,
-                                  uint32_t chunkFirstPage, uint32_t chunkPages, const PrefillKv &pool) {
+                                  uint32_t chunkFirstPage, uint32_t chunkPages, const PrefillKv &pool,
+                                  const ops::AttentionBlocks &blocks, uint32_t count) {
   if (!stream_ || sequence != sequence_) return pool;
   if (!running_) {
-    stream_->begin(*sources_.front(), pages_, poolTable_, poolLayers_, layers_);
+    stream_->begin(*sources_.front(), pages_, poolTable_, poolLayers_, layers_,
+                   uint64_t{count} * blocks.stride);
     running_ = true;
   }
   if (stagedLayer_ != layer) {
-    staged_ = stream_->addLayer(graph, layer);
+    staged_ = stream_->addLayer(graph, layer, blocks, count);
     stagedLayer_ = layer;
   }
   stream_->addChunk(graph, layer, chunkFirstPage, chunkPages);

@@ -131,6 +131,7 @@ void testServerCommandLines(const char *path) {
        }},
       {"bf16", [](NativeArguments &read) { read.kvFormat = kv::Format::BFloat16; }},
       {"nvfp4", [](NativeArguments &read) { read.kvFormat = kv::Format::Nvfp4; }},
+      {"q4_gs32_zpf16", [](NativeArguments &read) { read.kvFormat = kv::Format::Q4; }},
       {"disk_bf16",
        [](NativeArguments &read) {
          read.maxCacheDisk = {.bytes = 5 * kGiB};
@@ -213,6 +214,8 @@ void testServerCommandLines(const char *path) {
       {"expert_memory_off", [](NativeArguments &read) { read.expertMemory = {StreamedSetting::Mode::Off, 0}; }},
       // Auto is the engine's default, which the server leaves out.
       {"expert_memory_auto", [](NativeArguments &) {}},
+      {"expert_file_cache", [](NativeArguments &read) { read.expertFileCache = true; }},
+      {"expert_file_cache_off", [](NativeArguments &) {}},
       {"sparse_kv_memory", [](NativeArguments &read) { read.sparseKvMemory = 1200 * (kGiB >> 10); }},
   };
   // Every field but the model inspected from the directory, whose RoPE
@@ -292,6 +295,10 @@ void testPleFileCacheDefault() {
   const ModelDirectory model;
   constexpr uint64_t kGiB = uint64_t{1} << 30;
   using enum model::TableFileCache;
+  require(!parse(model, {"auto", "auto"}).expertFileCache &&
+              !parse(model, {"auto", "auto", "--expert-file-cache", "off"}).expertFileCache &&
+              !engine::RuntimeResourcesConfig{}.expertFileCache && !model::ModelLoadOptions{}.expertFileCache,
+          "--expert-file-cache must default to off");
   const model::TableFileCache asked = parse(model, {"auto", "auto"}).pleFileCache;
   require(asked == Auto && engine::RuntimeResourcesConfig{}.pleFileCache == Auto &&
               model::ModelLoadOptions{}.tableFileCache == Auto,
@@ -329,9 +336,9 @@ void testRefusals() {
             "the engine read a command line it must refuse");
   };
   refuses({"auto", "auto", "--kv-format", "fp16"},
-          "--kv-format requires int8, bf16 or nvfp4");
+          "--kv-format requires int8, bf16, nvfp4 or q4_gs32_zpf16");
   // An option's missing value fails its check.
-  refuses({"auto", "auto", "--kv-format"}, "--kv-format requires int8, bf16 or nvfp4");
+  refuses({"auto", "auto", "--kv-format"}, "--kv-format requires int8, bf16, nvfp4 or q4_gs32_zpf16");
   refuses({"auto", "auto", "--state-format", "fp16"},
           "--state-format requires fp32 or bf16");
   refuses({"auto", "auto", "--state-format"}, "--state-format requires fp32 or bf16");
@@ -373,6 +380,8 @@ void testRefusals() {
     refuses({"auto", "auto", "--ple-memory", size}, "--ple-memory requires a positive byte count, auto or off");
   for (const char *value : {"AUTO", "ON", "1", ""})
     refuses({"auto", "auto", "--ple-file-cache", value}, "--ple-file-cache requires on, off or auto");
+  for (const char *value : {"auto", "ON", "true", ""})
+    refuses({"auto", "auto", "--expert-file-cache", value}, "--expert-file-cache requires on or off");
   for (const char *size : {"0", "16G", "Auto", ""})
     refuses({"auto", "auto", "--expert-memory", size},
             "--expert-memory requires a positive byte count, auto or off");
