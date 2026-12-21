@@ -273,6 +273,7 @@ ENGINE_CPP_SOURCES := \
 	runtime/ops/KernelSelection.cpp \
 	runtime/ops/Mamba2.cpp \
 	runtime/ops/MoE.cpp \
+	runtime/ops/MtpHead.cpp \
 	runtime/ops/Normalization.cpp \
 	runtime/ops/HyperConnection.cpp \
 	runtime/ops/NgramEmbedding.cpp \
