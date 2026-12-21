@@ -508,8 +508,8 @@ MLX conversions of them load into the images of its GGUFs
 (`MuseGlimmerSections.hpp`) is read from the tensors a checkpoint names for
 it, by the names its release gives them (`model.language_model.*`,
 `lm_head`) or by those of its MLX conversions (`language_model.model.*`,
-`language_model.lm_head`). A
-checkpoint holds the model as its code reads it, where its GGUFs' converter
+with the head under `language_model.lm_head` or an affine `lm_head`).
+A checkpoint holds the model as its code reads it, where its GGUFs' converter
 writes it otherwise ([GGUF targets](#gguf-targets)): each head's query and key
 rows half-split, as the image holds them, so the plan reads them in no other
 order; the queries' output gate a projection of its own,
@@ -548,15 +548,10 @@ and only the layer norms differed: its GGUF holds their `1 + w` rounded to
 bf16. A checkpoint of another bit width, group or packing of `fractional_q4`
 is refused before any download.
 
-An MLX conversion, affine of any bits and groups MLX loads ([MLX
-targets](#mlx-targets)), holds the model as the checkpoints do: the Hub's
-eighteen, read by range on 12-18, store their norms as the checkpoint's `w`
-bit for bit, their queries and keys half-split and their gate apart. A
-layer's `q_proj` and `gate_proj` of two formats, as five of them hold, load
-as two tensors of the image at the same columns, as a GGUF's queries and gate
-of two types do. A conversion of other names is refused, naming the first
-tensor the plan reads that it lacks, as one that names its head `lm_head`
-beside the conversions' other names is.
+[MLX affine conversions](#mlx-targets) can use different formats for
+`q_proj` and `gate_proj`. The output head must use one name for all its
+tensors. F16 norm vectors, as stored by Locals in its 4-bit conversion
+with groups of 128, widen directly to F32.
 
 The BF16 and packed INT4 checkpoints serve images and video from
 `model.vision_tower.*`, `model.vision_adapter.*` and
@@ -1106,7 +1101,7 @@ implement, and Q2_0 keeps a Q2_0 token table the rotation cannot gather.
 
 Every model decodes with a DFlash2 draft. Each family names the repository
 of the DFlash2 checkpoint trained for it (`families.FAMILIES`), which holds
-it as the release publishes it: `config.json` and BF16 `model.safetensors`
+it as the release publishes it: `config.json` and `model.safetensors`
 (or the shards its index names), and `mask_embedding.safetensors` when the
 release ships its mask token's embedding. Installation downloads only those files and follows the repository's default
 branch as it follows the target's ([Revisions](server.md#revisions)), or the
@@ -1202,16 +1197,14 @@ the layout says its drafts take no softcap (`draftSoftcap` false,
 and no placement of one (`selector_softcap_mode`), and the multiplier is in
 the weights of the target's final norm ([GGUF targets](#gguf-targets)), which
 the draft's head pass does not read: it reads the head's rows after its own
-final norm. The family takes this BF16 draft for every source of the model:
-its publisher's drafts for its INT4 and NVFP4 checkpoints, and the
-`dflash-*.gguf` beside its GGUFs, are not its own ([GGUF
-targets](#gguf-targets)). On a 36 GB M5 Max, serving the publisher's GGUF
-under INT8 KV with `--activations auto` to chat requests that reasoned at the
-template's lowest strength (`reasoning_effort` `low`) before answering, its
-INT4 draft, unpacked to BF16, accepted as many tokens a cycle as this one,
-within 3% on eight coding prompts and on prose, and so did this one left BF16
-rather than in af4g64 planes (below), at 9 ms a cycle more. What it accepts
-is the draft's own: a chain of references independent of the engine, the
+final norm. Every Muse Glimmer target defaults to the publisher's BF16
+assistant. To use its packed INT4 assistant, pass
+`--draft-model meta-models/Muse-Glimmer-1.5-30B-INT4-assistant`.
+Its context, attention and MLP projections load as Q4_K. Both assistants
+draft eight rows per cycle. The NVFP4 assistant and `dflash-*.gguf` files
+remain unsupported.
+
+For the default assistant, a chain of references independent of the engine, the
 fp32 reference target's rows at those five layers, a numpy reference of the
 draft from its BF16 weights and the target's head
 (`dev/tools/muse_glimmer_reference.py --draft`), scored on four of the

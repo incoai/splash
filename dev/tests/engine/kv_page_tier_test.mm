@@ -1,4 +1,5 @@
 #include "engine/KvPageTier.hpp"
+#include "engine/KvPool.hpp"
 #include "tests/engine/AllocationFailure.hpp"
 #include "tests/engine/ClaimScope.hpp"
 #include "tests/engine/TestBuffers.hpp"
@@ -14,6 +15,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -37,6 +39,7 @@ using model::SlotFile;
 
 constexpr auto cached = DiskBudget::Draw::Cache;
 constexpr kv::Components kBase = kv::componentBit(kv::Component::Base);
+constexpr kv::Layout kMuseQ4{52, 2, 128, kv::Format::Q4, 0, false, 2047, 0x7777777777777};
 
 namespace {
 
@@ -578,6 +581,107 @@ void teardown(metal::MetalBackend &backend, engine::MemoryGovernor &governor,
   std::cout << "teardown tests passed\n";
 }
 
+// One slot for each part, sharing the budget of one whole copy.
+std::vector<std::shared_ptr<SlotFile>> windowSlotFiles(const kv::SlotFormat &slotFormat) {
+  uint64_t copyBytes = 0;
+  for (const kv::Component part : kv::kAllComponents)
+    copyBytes += SlotFile::slotBytesFor(slotFormat.payloadBytes(part));
+  const auto budget = std::make_shared<DiskBudget>(copyBytes);
+  std::vector<std::shared_ptr<SlotFile>> files;
+  for (const kv::Component part : kv::kAllComponents)
+    files.push_back(std::make_shared<SlotFile>(SlotFile::slotBytesFor(slotFormat.payloadBytes(part)), budget,
+                                               SlotFile::Options{.segments = slotFormat.segments(part)}));
+  return files;
+}
+
+// The pool moves equal-sized pages, but each Muse window page holds up to four BF16 layers
+// where the base page holds thirteen Q4 layers. The last window page holds three. Copy the
+// whole block to another extent, then recover the window and base independently from disk.
+void mixedPageRoundTrip(metal::MetalBackend &backend, engine::MemoryGovernor &governor,
+                        const std::shared_ptr<model::SsdReaders> &readers) {
+  constexpr auto layout = kMuseQ4;
+  static_assert(layout.blockPages() == 11 && layout.usedSlots(0) == 13 &&
+                layout.usedSlots(1) == 4 && layout.usedSlots(10) == 3);
+  const kv::SlotFormat format(layout);
+  require(format.payloadBytes() == 13 * 10240 && format.payloadBytes(kv::Component::Window) == 39 * 32768,
+          "the mixed block's slots include padding or have the wrong precision");
+  const test::ClaimScope start(governor, engine::ClaimClass::Floor);
+  const uint32_t extent = layout.minimumExtentPages();
+  kv::PageStorage pages(backend, governor.allocationAdmission(), layout, 2 * extent, extent);
+  engine::KvPool pool(pages, 2 * extent);
+  std::array<uint32_t, layout.blockPages()> block{};
+  for (uint32_t i = 0; i < block.size(); ++i) {
+    block[i] = extent - 1 - i;
+    pool.retainPage(block[i], false);
+  }
+  pool.retainPage(extent, false);
+  const auto guard = fill(pages, extent, 0xfeed1234);
+  constexpr auto window = kv::componentBit(kv::Component::Window);
+  const auto check = [&](kv::Components present, bool initialize = false) {
+    for (uint32_t layer = 0; layer < layout.attentionLayers; ++layer) {
+      const bool local = layer % 4 != 3;
+      const auto tensors = pages.layerSpans(block.at(layout.blockPage(layer)), layer);
+      for (uint32_t t = 0; t < tensors.size(); ++t) {
+        const auto span = tensors[t];
+        require(span.size() == (local ? (t % 2 ? 0u : 16384u) : (t % 2 ? 1024u : 4096u)),
+                "a mixed layer has the wrong data or scale bytes");
+        const auto value = static_cast<std::byte>(present & (local ? window : kBase) ? 4 * layer + t + 1 : 0);
+        if (initialize) std::ranges::fill(span, value);
+        else require(std::ranges::all_of(span, [value](std::byte b) { return b == value; }),
+                     "a mixed layer's data or scales changed");
+      }
+    }
+    require(contents(pages, extent) == guard, "a neighbouring page was overwritten");
+  };
+  check(layout.components(), true);
+  const auto moves = pool.compactExtent(std::array{extent});
+  require(moves.moved.size() == block.size() && pool.reclaimEmptyExtents(false, 1) == pages.extentBytes(),
+          "the mixed block did not move to the other extent");
+  for (uint32_t &page : block) page = moves.follow(page);
+  check(layout.components());
+
+  KvPageTier tier(pages, format, windowSlotFiles(format), readers);
+  const auto slot = tier.acquireSlot(layout.components(), cached, nullptr);
+  require(slot != nullptr, "the mixed block did not fit its quota");
+  const auto complete = [&](std::unique_ptr<KvTransfer> transfer) {
+    require(transfer != nullptr, "a mixed block transfer was refused");
+    runUntilReady(tier, *transfer);
+    require(transfer->finish(), "a mixed block transfer failed");
+  };
+  complete(tier.demote(block, slot, layout.components(), WriteClass::Reclaim, {}));
+  for (const uint32_t page : block) pool.clearPage(page);
+  check(0);
+  complete(tier.restore(slot, window, block, {}));
+  check(window);
+  complete(tier.restore(slot, kBase, std::span(block).first(1), {}));
+  check(layout.components());
+
+  // Reach each moved layer through its new page table entry. The low bits of a
+  // direct address belong to the page, even when it is not 16 KiB aligned.
+  std::array<uint32_t, layout.attentionLayers> keyPages{};
+  for (uint32_t layer = 0; layer < keyPages.size(); ++layer)
+    keyPages[layer] = block.at(layout.blockPage(layer));
+  const auto table = test::sharedBuffer(backend, keyPages.size() * sizeof(SplashKvPage));
+  pages.writeEntries(keyPages, 0, table);
+  auto *keys = static_cast<SplashKvPage *>(table.contents());
+  for (uint32_t layer = 0; layer < keyPages.size(); ++layer) {
+    const auto placement = pages.layers()[layer];
+    require(placement.extent_pages == 1, "a mixed layer would mask off bits of its page address");
+    keys[layer] += placement.offset;
+  }
+  constexpr uint32_t words = 1, seed = 0x9e3779b9u;
+  static_cast<void>(backend.submit({"addressed_write_u32", {{0, table}},
+                                   {{1, &words, sizeof(words)}, {2, &seed, sizeof(seed)}},
+                                   {1, keyPages.size(), 1}, {1, 1, 1}}));
+  for (uint32_t layer = 0; layer < keyPages.size(); ++layer) {
+    const auto written = pages.layerSpans(keyPages[layer], layer)[SPLASH_KV_KEYS];
+    uint32_t word;
+    std::memcpy(&word, written.data(), sizeof(word));
+    require(word == (seed ^ (layer * 131071u)), "the GPU wrote a moved layer's key at the wrong address");
+  }
+  require(contents(pages, extent) == guard, "a GPU write reached a neighbouring page");
+}
+
 // A window part's read holds the unit pages it fills but not its block's base page
 // (engine::Cache::startUnitRead), whose extent a reclaim may release while the read is in flight. The
 // read then fails, or lands what it read if it found the base page's spans first; either way it writes
@@ -601,15 +705,7 @@ void windowReadBesideARelease(metal::MetalBackend &backend, engine::MemoryGovern
   const std::array<uint32_t, 2> block{0, extent + 1};
   const kv::SlotFormat slotFormat(layout);
   constexpr kv::Components window = kv::componentBit(kv::Component::Window);
-  uint64_t copyBytes = 0;
-  for (const kv::Component part : kv::kAllComponents)
-    copyBytes += SlotFile::slotBytesFor(slotFormat.payloadBytes(part));
-  const auto budget = std::make_shared<DiskBudget>(copyBytes);
-  std::vector<std::shared_ptr<SlotFile>> files;
-  for (const kv::Component part : kv::kAllComponents)
-    files.push_back(std::make_shared<SlotFile>(SlotFile::slotBytesFor(slotFormat.payloadBytes(part)), budget,
-                                               SlotFile::Options{.segments = slotFormat.segments(part)}));
-  KvPageTier tier(pages, slotFormat, files, readers);
+  KvPageTier tier(pages, slotFormat, windowSlotFiles(slotFormat), readers);
   static_cast<void>(fill(pages, block[0], 0x2545f491u));
   const auto written = fill(pages, block[1], 0x9e3779b9u);
   const auto copy = tier.acquireSlot(kBase | window, cached, nullptr);
@@ -739,6 +835,12 @@ void namespaceNamesTheSlotFormat() {
               KvPageTier::slotFormatToken(flashNext) == " slots block-records-v1" &&
               KvPageTier::slotFormatToken(windowed) == " slots base-window-parts-v1",
           "the slot format's token changed");
+  const auto mixedName = name(kMuseQ4, model.stateLayout);
+  for (const auto format : {kv::Format::Int8, kv::Format::BFloat16}) {
+    auto uniform = kMuseQ4;
+    uniform.format = format;
+    require(name(uniform, model.stateLayout) != mixedName, "a mixed cache shares a uniform cache's namespace");
+  }
   // What the stack's builds name these caches since every key goes through
   // the reference implementation's RoPE frequencies (the cache's format 3),
   // which renamed every family's caches once. From cached GDN states' int8
@@ -767,6 +869,7 @@ void run(const std::string &metallib) {
       engine::queryHostMemory, 0);
   const auto readers = std::make_shared<model::SsdReaders>(model::kSsdReaders);
   namespaceNamesTheSlotFormat();
+  mixedPageRoundTrip(backend, governor, readers);
   for (const auto format : {kv::Format::Int8, kv::Format::BFloat16}) {
     roundTrip(backend, governor, readers, kv::Layout{2, 2, 256, format});
     roundTrip(backend, governor, readers, kv::Layout{10, 2, 256, format}); // Qwen3.6-35B

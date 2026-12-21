@@ -29,7 +29,7 @@ constant constexpr ushort kMatrixRuns = GGUF_COLUMN_COLUMNS / MatmulLaneQuads::S
 // ops::selectMoe plans its passes by them (ops::MatmulLanes).
 
 // A simdgroup's sums over the groups g_begin, g_begin + stride, ... below g_end of K of the 32 columns from `column0`
-// for one to three 16-row fragments of `x` (K inputs per row, read from device memory by MPP), fragment by fragment:
+// for Rows rows of `x` (8 or whole 16-row fragments, read from device memory by MPP), fragment by fragment:
 // fold(f, elements) for each, where elements(write) hands write(row, column,
 // sum) the lane's sums of fragment f (row within the fragment), so the caller can meet its simdgroups' barriers around
 // them. Every row's sums are its own. Per group a lane loads and decodes the chunk of each of its four columns its
@@ -38,15 +38,16 @@ constant constexpr ushort kMatrixRuns = GGUF_COLUMN_COLUMNS / MatmulLaneQuads::S
 // ahead took 10-39% more time; the four lanes of a column set sharing its coefficients by simd_shuffle (each decoding
 // one column's) 3% more over six formats, Q4_K 9-14%; simdgroups on contiguous K rather than interleaved 2.5% more;
 // four plane addresses a lane rather than one 8% more.
-template <class F, ushort Fragments, class Fold>
+template <class F, ushort Rows, class Fold>
 inline void matrix_sums(device const bfloat *x, uint input_size, device uchar *w0, device uchar *w1, device uchar *meta,
                         uint column0, uint g_begin, uint g_end, uint stride, threadgroup half2 *tl, ushort lane,
                         Fold fold) {
-  // For 33-48 rows, one 48 x 32 x 32 operation consumes the entire group. Its operand packs both
-  // 16-input steps in order and its accumulator holds three consecutive 16-row fragments per lane.
-  static_assert(Fragments >= 1 && Fragments <= 3);
-  constexpr ushort batch = Fragments == 3 ? 3 : 1;
-  constexpr ushort height = batch * GGUF_FRAGMENT_ROWS, depth = batch == 3 ? 32 : kMatrixStep;
+  // A short tile reads eight rows. Q4_K holds both fragments of a 32-row tile in one accumulator,
+  // preserving the two 16-input steps of each group. The 48-row tile consumes a whole group at once.
+  static_assert(Rows == 8 || Rows == 16 || Rows == 32 || Rows == 48);
+  constexpr bool split = Rows == 32 && F::Id != GGUF_FMT_Q4K;
+  constexpr ushort height = split ? GGUF_FRAGMENT_ROWS : Rows, depth = Rows == 48 ? 32 : kMatrixStep;
+  constexpr ushort batch = (height + GGUF_FRAGMENT_ROWS - 1) / GGUF_FRAGMENT_ROWS;
   constexpr auto descriptor = matmul2d_descriptor(height, GGUF_COLUMN_COLUMNS, depth, false, true,
                                                   false, matmul2d_descriptor::mode::multiply_accumulate);
   matmul2d<descriptor, execution_simdgroup> op;
@@ -59,12 +60,12 @@ inline void matrix_sums(device const bfloat *x, uint input_size, device uchar *w
   auto first = op.template get_right_input_cooperative_tensor<bfloat, half, float>();
   auto second = op.template get_right_input_cooperative_tensor<bfloat, half, float>();
   auto slice = step(0, 0);
-  // Cooperative tensors cannot be array elements. Only the two-fragment tile needs both accumulators.
+  // Cooperative tensors cannot be array elements. Only the split 32-row tile needs both accumulators.
   auto s0 = op.template get_destination_cooperative_tensor<decltype(slice), decltype(first), float>();
   auto s1 = op.template get_destination_cooperative_tensor<decltype(slice), decltype(first), float>();
   const auto each = [&](auto fn) __attribute__((always_inline)) {
     fn(ushort(0), s0);
-    if constexpr (Fragments == 2) fn(ushort(1), s1);
+    if constexpr (split) fn(ushort(1), s1);
   };
   each([&](ushort, thread auto &sums) __attribute__((always_inline)) {
 #pragma unroll
@@ -89,7 +90,10 @@ inline void matrix_sums(device const bfloat *x, uint input_size, device uchar *w
       QuantCoef k;
       if constexpr (F::ScaleInChunk) k = F::coef(m, q); else k = F::coef(m, ushort(g % F::MetaGroups));
       half4 lo, hi;
-      dequant_chunk<F>(q, k, tl, lo, hi);
+      if constexpr (F::Id == GGUF_FMT_Q4K) {
+        k.s *= 0x1p24f;
+        dequant_linear_chunk<F>(q, k, lo, hi);
+      } else dequant_chunk<F>(q, k, tl, lo, hi);
 #pragma unroll
       for (ushort i = 0; i < 4; ++i) {
         first[4 * j + i] = lo[i];
@@ -113,6 +117,7 @@ inline void matrix_sums(device const bfloat *x, uint input_size, device uchar *w
 #pragma unroll
         for (ushort e = 0; e < 16; ++e) {
           const uint2 offset = MatmulLaneQuads::offset(e, kMatrixRuns);
+          if (offset.y >= height) continue;  // the padded half of an eight-row tile
           write(uint(coord.y + offset.y), uint(coord.x + offset.x), float(sums[f * 16 + e]));
         }
       });

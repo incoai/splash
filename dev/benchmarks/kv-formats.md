@@ -54,7 +54,8 @@ power condition.
   state cells returned to zero after each request. The M5 INT8 output also
   matched the retained main run on the same input token-for-token.
 
-The benchmark tools accept `--kv-format int8|bf16|nvfp4`. `attention-sweep` accepts
+The benchmark tools take the [server's KV formats](../../docs/server.md#kv-cache-precision)
+for the models they support. `attention-sweep` accepts
 `--compare-metallib BASELINE` and checks exact output equality (the baseline
 must be built from a tree with `residency_kick`, which every backend loads);
 `paged-attention-plan METALLIB --long` runs the long independent references.

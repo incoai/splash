@@ -47,6 +47,10 @@ namespace splash::model::safetensors {
 inline constexpr std::string_view kMlxAffineFormats = "affine 2, 3, 4, 5, 6 or 8 bits in groups of 32, 64 or 128";
 inline constexpr std::string_view kMlxFloatFormats = "mxfp4, mxfp8 or nvfp4";
 
+// Meta's packed INT4 rows, shared by Muse Glimmer's target and draft.
+[[nodiscard]] gguf::TensorRows fractionalQuantized(const SafetensorsCheckpoint &checkpoint, const std::string &module,
+                                                  uint64_t rows, uint64_t columns);
+
 // The names a checkpoint's language-model modules take: mlx-vlm's
 // (language_model.model.*, language_model.lm_head) or mlx-lm's (model.*,
 // lm_head), the routed experts of both stacked under mlp.switch_mlp; or
@@ -166,8 +170,8 @@ using SectionSources = std::function<std::vector<SectionSource>(const gguf::Sect
 // (output.weight), and the embedding's (token_embd.weight), each section of
 // the sources `sources` names, its values in the kind of section's form:
 // Norm and Values the F32 values of F32 or BF16 tensors (gathered, or a
-// transposed one's), a Norm's of one tensor times its factor
-// (gguf::Section::factor) or their 1 + w (a centered source's), or a value's;
+// transposed one's), a Norm's of one vector (also F16) times its factor
+// (gguf::Section::factor) or its 1 + w (a centered source's), or a value's;
 // Quantized the planes of quantized or BF16 modules' rows, gathered, a tensor
 // of each run of one format (projection rows, gguf::float16Planes's for
 // BF16); FloatTensor a tensor's or an

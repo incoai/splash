@@ -22,7 +22,7 @@ inline void splash_attention_split_phase(
     constant SplashAttentionSplits &splits, constant ulong *page_tables,
     threadgroup float *scores, threadgroup bfloat *probabilities,
     threadgroup float *row_max, threadgroup float *row_sum, threadgroup float *previous_scale,
-    threadgroup atomic_uint *rescale, uint3 group, uint thread_index, Tiles... tiles) {
+    threadgroup atomic_uint *rescale, uint3 group, uint thread_index, threadgroup bfloat *stage, Tiles... tiles) {
   constexpr uint Parts = SPLASH_ATTENTION_TILE_PARTS(QueryHeadsPerKVHead);
   static_assert(QueryHeadsPerKVHead <= 16, "a dense tile's parts take a group of at most sixteen");
   static_assert(Parts <= SPLASH_ATTENTION_DENSE_PARTS, "a list holds a place for every part of a dispatch's splits");
@@ -43,7 +43,7 @@ inline void splash_attention_split_phase(
       queries + tile.offset, splash_attention_page_table(page_tables, params, s),
       params.kv, kv_head, tile.first_position, tile.active_rows, tile.splits, split, partials, statistics,
       tile.first_slot + split, scores, probabilities, row_max, row_sum, previous_scale, rescale,
-      splash_attention_tree(params, sequence, rows, tree, tile.first_position), thread_index, tiles...);
+      splash_attention_tree(params, sequence, rows, tree, tile.first_position), thread_index, stage, tiles...);
 }
 
 // Reduce: a threadgroup of HeadDim threads per fused row of a tile, group.z
@@ -111,11 +111,13 @@ inline void splash_attention_reduce_phase(
     threadgroup float row_max[M];                                                                             \
     threadgroup float row_sum[M];                                                                             \
     threadgroup float previous_scale[M];                                                                      \
+    constexpr bool packed = is_same<CacheElement, SplashKvQ4>::value;                                         \
+    alignas(16) threadgroup bfloat stage[packed ? N * HeadDim : 1];                                           \
     threadgroup atomic_uint rescale;                                                                          \
     SPLASH_KV_TILES_##CacheElement(HeadDim)                                                                   \
     splash_attention_split_phase<Heads, Group, HeadDim, Window, CacheElement, Int8Queries>(                   \
         queries, partials, statistics, tree, layout, params, splits, page_tables, scores, probabilities,      \
-        row_max, row_sum, previous_scale, &rescale, group, thread_index SPLASH_KV_TILE_ARGS_##CacheElement);  \
+        row_max, row_sum, previous_scale, &rescale, group, thread_index, stage SPLASH_KV_TILE_ARGS_##CacheElement); \
   }
 
 // A geometry's splits (SPLASH_ATTENTION_DENSE_GEOMETRIES): INT8 pages; INT8
@@ -136,6 +138,7 @@ inline void splash_attention_reduce_phase(
 SPLASH_ATTENTION_DENSE_GEOMETRIES(PAGED_ATTENTION_SPLITS)
 #undef PAGED_ATTENTION_SPLITS
 #undef PAGED_ATTENTION_ROTATED_SPLITS
+PAGED_ATTENTION_SPLIT(attention_q4_split_kv2_g16_d128, 2, 16, 128, 0, SplashKvQ4, false)
 #undef PAGED_ATTENTION_SPLIT
 
 // Bindings: the partials and statistics, the projection's packed rows (a

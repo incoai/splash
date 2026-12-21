@@ -101,7 +101,7 @@ the model's tokenizer and chat template give them. OUT_DIR receives:
 
 With --draft DIR the model's DFlash2 draft runs too, in fp32, as its
 reference implementation computes it. DIR holds the draft as its repository
-releases it, config.json and BF16 model.safetensors, and --draft-anchors
+releases it, config.json and BF16 or packed INT4 weights. --draft-anchors
 names the positions of the tokens whose blocks it drafts, each after the
 tokens before it:
 
@@ -444,7 +444,7 @@ def bit_codes(words: np.ndarray, bits: int) -> np.ndarray:
     return (fields.astype(np.uint32) << np.arange(bits, dtype=np.uint32)).sum(-1)
 
 
-def map_safetensors(directory: Path) -> tuple[dict, dict]:
+def map_safetensors(directory: Path, *, skip_vision=False) -> tuple[dict, dict]:
     """Each tensor of a directory's safetensors files: its values as stored,
     a view of its file's one mapping, and its safetensors dtype."""
     arrays, dtypes = {}, {}
@@ -456,6 +456,9 @@ def map_safetensors(directory: Path) -> tuple[dict, dict]:
         for name, entry in header.items():
             if name == "__metadata__":
                 continue
+            # The INT4 release also stores I8 projections in its vision shard.
+            if skip_vision and name.startswith(VISION_PREFIXES):
+                continue
             if entry["dtype"] not in SAFETENSORS_TYPES:
                 raise ValueError(f"{shard.name} holds {name} of {entry['dtype']}")
             start, stop = (8 + length + offset for offset in entry["data_offsets"])
@@ -463,6 +466,37 @@ def map_safetensors(directory: Path) -> tuple[dict, dict]:
             arrays[name] = stored.reshape(entry["shape"])
             dtypes[name] = entry["dtype"]
     return arrays, dtypes
+
+
+def fractional_q4(arrays, dtypes, name, rows=None, group=None):
+    """Meta's trained BF16 values from the source codes and fractional
+    offsets, without the engine's conversion to Q4_K."""
+    packed, scale, offset = (
+        name + suffix for suffix in QUANTIZED_TENSORS["fractional_q4"]
+    )
+    for key, dtype in ((packed, "U8"), (scale, "F16"), (offset, "F16")):
+        if dtypes.get(key) != dtype or arrays[key].ndim != 2:
+            raise ValueError(f"expected a {dtype} matrix for {key}")
+    n, width = arrays[packed].shape
+    groups = arrays[scale].shape[1]
+    if (
+        not groups
+        or 2 * width % groups
+        or (group and 2 * width != group * groups)
+        or arrays[scale].shape != (n, groups)
+        or arrays[offset].shape != (n, groups)
+    ):
+        raise ValueError(
+            f"{name}'s scales and zero points are not one a group of its codes"
+        )
+    pick = (lambda array: array) if rows is None else (lambda array: array[rows])
+    codes = nibbles(pick(arrays[packed])).astype(np.float32)
+    offsets = pick(arrays[offset]).astype(np.float32)
+    scales = pick(arrays[scale]).astype(np.float32)
+    grouped = codes.reshape(codes.shape[:-1] + (groups, -1))
+    return round_bfloat16(
+        ((grouped + offsets[..., None]) * scales[..., None]).reshape(codes.shape)
+    )
 
 
 class MuseGlimmerCheckpoint:
@@ -479,21 +513,22 @@ class MuseGlimmerCheckpoint:
         # An MLX conversion's quantization, which its config also states as
         # a quantization_config of no method.
         self.mlx = self.config.get("quantization")
-        self.arrays, self.dtypes = map_safetensors(path)
+        self.arrays, self.dtypes = map_safetensors(path, skip_vision=True)
         # Its names: mlx-vlm's, where its token table is theirs, else
         # transformers'.
         mlx_names = "language_model.model.embed_tokens.weight" in self.arrays
         self.prefix = "language_model.model." if mlx_names else "model.language_model."
+        nested_head = mlx_names and self.stored("lm_head") != "affine"
         self.names = {
             "token_embd": self.prefix + "embed_tokens",
             "output_norm": self.prefix + "norm",
-            "output": "language_model.lm_head" if mlx_names else "lm_head",
+            "output": "language_model.lm_head" if nested_head else "lm_head",
         }
         self.layout = self.read_layout()
 
     def stored(self, module: str) -> str | None:
         """How a module is stored: quantized (QUANTIZED_TENSORS' kinds), or
-        None for a BF16 or F32 weight."""
+        None for an unquantized weight."""
         if module + ".weight_packed" in self.arrays:
             return "fractional_q4"
         return {"U8": "nvfp4", "U32": "affine"}.get(self.dtypes.get(module + ".weight"))
@@ -549,12 +584,9 @@ class MuseGlimmerCheckpoint:
             if kind == "nvfp4" and module + ".input_scale" in self.arrays:
                 read.add(module + ".input_scale")
         if unread := self.arrays.keys() - read:
-            if unread := {
-                name for name in unread if not name.startswith(VISION_PREFIXES)
-            }:
-                raise ValueError(
-                    f"{self.path} holds {min(unread)}, which Muse Glimmer's forward pass does not read"
-                )
+            raise ValueError(
+                f"{self.path} holds {min(unread)}, which Muse Glimmer's forward pass does not read"
+            )
         self.qk_scale = float(text["qk_scale_factor"])
         return MuseGlimmerLayout(
             layers=layers,
@@ -589,26 +621,11 @@ class MuseGlimmerCheckpoint:
         kind = self.stored(name)
         pick = (lambda array: array) if rows is None else (lambda array: array[rows])
         if kind == "fractional_q4":
-            codes = nibbles(pick(self.arrays[name + ".weight_packed"])).astype(
-                np.float32
-            )
-            offsets = pick(self.arrays[name + ".weight_offset"]).astype(np.float32)
-            scales = pick(self.arrays[name + ".weight_scale"]).astype(np.float32)
-            groups = offsets.shape[-1]
-            if codes.shape[-1] % groups or scales.shape != offsets.shape:
-                raise ValueError(
-                    f"{name}'s scales and zero points are not one a group of its codes"
-                )
-            grouped = codes.reshape(codes.shape[:-1] + (groups, -1))
-            return round_bfloat16(
-                ((grouped + offsets[..., None]) * scales[..., None]).reshape(
-                    codes.shape
-                )
-            )
+            return fractional_q4(self.arrays, self.dtypes, name, rows)
         codes, dtype = self.arrays[name + ".weight"], self.dtypes[name + ".weight"]
         if dtype == "BF16":
             return widen_bfloat16(pick(codes))
-        if dtype == "F32":
+        if dtype == "F32" or (dtype == "F16" and name.endswith("norm")):
             return np.array(pick(codes), np.float32)
         if kind == "affine":
             entry = self.mlx.get(name, self.mlx) if isinstance(self.mlx, dict) else None
@@ -882,14 +899,23 @@ def head(model: MuseGlimmerModel, x: np.ndarray) -> np.ndarray:
 
 
 class DraftCheckpoint:
-    """A DFlash2 draft as its repository releases it: its config and its BF16
-    tensors, each widened to fp32 as it is read."""
+    """A BF16 or packed INT4 DFlash2 draft, widened to fp32 as it is read."""
 
     def __init__(self, directory: Path):
         self.directory = directory
         self.config = json.loads((directory / "config.json").read_text())
         self.flash = self.config["dflash_config"]
         self.arrays, self.dtypes = map_safetensors(directory)
+        quant = self.config.get("quantization_config")
+        self.packed = quant is not None
+        if self.packed and not (
+            isinstance(quant, dict)
+            and quant.get("quant_method") == "fractional_q4"
+            and quant.get("group_size") == 256
+            and quant.get("bits") == 4
+            and quant.get("format") in (None, "packed")
+        ):
+            raise ValueError("unsupported draft quantization")
         # What the forward pass implements, which every Muse Glimmer draft
         # has.
         if self.config.get("is_causal"):
@@ -902,6 +928,12 @@ class DraftCheckpoint:
     def tensor(self, name: str, rows=None) -> np.ndarray:
         """A tensor's fp32 values, or those of the given rows of it: the
         selector's codebooks hold a row a token."""
+        if self.packed and (name == "fc.weight" or name.endswith("_proj.weight")):
+            if name in self.arrays:
+                raise ValueError(f"unexpected {name} in a packed draft")
+            return fractional_q4(
+                self.arrays, self.dtypes, name.removesuffix(".weight"), rows, 256
+            )
         if name not in self.arrays:
             raise ValueError(f"{self.directory} lacks {name}")
         if self.dtypes[name] != "BF16":

@@ -419,7 +419,18 @@ struct TargetArenaLayout final {
   layout.sizes = targetTensorBytes(target, shape);
   uint64_t carried = 0;
   for (uint32_t index = 0; index < targetTensorCount; ++index) {
-    if (targetTensorPhase(static_cast<TargetTensor>(index)) != TargetPhase::Carried) continue;
+    const auto tensor = static_cast<TargetTensor>(index);
+    if (targetTensorPhase(tensor) != TargetPhase::Carried) continue;
+    // Qwen4ExpTarget initializes the streams from Hidden0 before any mix
+    // (addPrefillBegin). Its mixers and experts then use Normalized
+    // (addPrefillLayer, addPrefillExperts), and only the final mix writes
+    // Hidden1 (addPrefillEnd). A group can share those bf16 rows within each
+    // chunk, by that order, which addPrefillBegin and addPrefillEnd note.
+    if (shape.chunks > 1 && target.hyperConnected() &&
+        (tensor == TargetTensor::Hidden1 || tensor == TargetTensor::Normalized)) {
+      layout.offsets[index] = layout.offsets[static_cast<uint32_t>(TargetTensor::Hidden0)];
+      continue;
+    }
     layout.offsets[index] = carried;
     carried = checkedAdd(carried, alignUp(layout.sizes[index]), "target arena");
   }

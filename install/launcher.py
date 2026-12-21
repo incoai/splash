@@ -884,7 +884,7 @@ def parse_args(argv=None):
         type=model_artifacts.parse_draft_model,
         metavar="DRAFT",
         help="override the family's default DFlash2 draft with a repository or local "
-        "directory containing BF16 draft weights (a local directory with --model-dir)",
+        "directory containing compatible draft weights (a local directory with --model-dir)",
     )
     model.add_argument(
         "--draft-revision",
