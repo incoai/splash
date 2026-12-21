@@ -546,9 +546,12 @@ void testScoreRequestAndDoneLogits() {
   withOutput.logicalMaxOutputTokens = 8;
   expectRequestIssue(test, withOutput, IssueCode::InvalidCount);
 
+  // A score request reads the logits where its prompt ends, whatever the
+  // prompt holds, so it carries images as a generation request does.
   RequestFrame withImage = request;
-  withImage.imageSpans = {exampleSpan(0, 0x1111222233334444ULL, 0x5555666677778888ULL)};
-  expectRequestIssue(test, withImage, IssueCode::InvalidCount);
+  withImage.promptTokens = exampleImageRequest().promptTokens;
+  withImage.imageSpans = exampleImageRequest().imageSpans;
+  CHECK(test, roundTrip(withImage) == withImage);
 
   RequestFrame constrained = request;
   constrained.constraint = ConstraintMode::TokenMask;
