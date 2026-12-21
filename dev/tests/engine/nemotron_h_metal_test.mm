@@ -1610,6 +1610,13 @@ constexpr size_t kMtpWindow = model::kNemotronMtpRing - model::kNemotronMtpHidde
 // third of it, and each broken state past it.
 constexpr double kMtpTolerance = 0.15;
 constexpr double kMtpRoutingTie = 5e-3;
+// The longest prompt, past the head's ring, and the pages of a lane that
+// decodes the most tokens after it, whose last verify block reaches past
+// them, as the engine reserves a lane's.
+constexpr uint32_t kMtpLongPrompt = model::kNemotronMtpRing + 40, kMtpMostTokens = 64;
+constexpr uint32_t kMtpPages =
+    (kMtpLongPrompt + kMtpMostTokens + 2 * model::ExecutionLimits::targetVerifyRows + kv::kPageTokens - 1) /
+    kv::kPageTokens;
 
 uint32_t argmax(std::span<const double> values) {
   return static_cast<uint32_t>(std::ranges::max_element(values) - values.begin());
@@ -1810,6 +1817,7 @@ public:
   [[nodiscard]] model::Runtime &runtime() { return *runtime_; }
 
   void begin(uint64_t id, const std::vector<uint32_t> &prompt, uint32_t count) {
+    require(prompt.size() <= kMtpLongPrompt && count <= kMtpMostTokens, "an MTP test request outgrows its page table");
     EngineRequest request;
     request.id = id;
     request.prompt = prompt;
@@ -1913,7 +1921,11 @@ private:
   const MtpFixture &fixture_;
   std::shared_ptr<model::WeightImages> images_;
   model::LoadedModel model_;
-  std::vector<uint32_t> pageTable_{0, 1, 2, 3, 4, 5};
+  std::vector<uint32_t> pageTable_ = [] {
+    std::vector<uint32_t> pages(kMtpPages);
+    std::iota(pages.begin(), pages.end(), 0u);
+    return pages;
+  }();
   MemoryGovernor governor_;
   MemoryGovernor::Scope claim_;
   kv::PageStorage pages_;
@@ -2042,7 +2054,7 @@ void testMtpHead(MetalBackend *device, const MtpFixture &fixture) {
   // its window alone.
   {
     std::vector<uint32_t> longPrompt = prompt;
-    while (longPrompt.size() < model::kNemotronMtpRing + 40)
+    while (longPrompt.size() < kMtpLongPrompt)
       longPrompt.push_back(nextToken(longPrompt.back(), fixture.layout.vocabularySize) ^ (longPrompt.size() % 7 == 0));
     const MtpHarness::Decoded past = run(drafting, longPrompt, 12, 3);
     const MtpErrors wrapped = mtpErrors(fixture, longPrompt, past);
@@ -2054,7 +2066,7 @@ void testMtpHead(MetalBackend *device, const MtpFixture &fixture) {
   // A restored state brings the head's whole state back, and the decode after
   // it is the one without the restore, bit for bit.
   {
-    constexpr uint32_t kPage = kv::kPageTokens;
+    constexpr uint32_t kPage = 8 * kv::kPageTokens; // the state's boundary, a page's end
     std::vector<uint32_t> paged = prompt;
     while (paged.size() < kPage + 20) paged.push_back(nextToken(paged.back(), fixture.layout.vocabularySize) ^ 1U);
     const auto size = static_cast<uint32_t>(paged.size());
