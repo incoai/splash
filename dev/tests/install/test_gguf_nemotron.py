@@ -278,5 +278,47 @@ class NemotronGgufTests(unittest.TestCase):
         self.assertEqual(set(rec["sources"]), {"target"})
 
 
+KINDS = {"M": "mamba", "E": "moe", "*": "attention"}
+
+
+class NemotronConfigTests(unittest.TestCase):
+    """The engine's check (model-check) of a Nemotron-H config.json whose
+    layer schedule is a layers_block_type list, as transformers 4.57's
+    configs state it, in place of hybrid_override_pattern."""
+
+    def check(self, config):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "config.json"
+            path.write_text(json.dumps(config))
+            return upstream.check_model("mlx-affine", "none", path)
+
+    def listed(self, kinds, **changes):
+        config = {k: v for k, v in HF_CONFIG.items() if k != "hybrid_override_pattern"}
+        return config | {"layers_block_type": kinds} | changes
+
+    def test_layers_block_type_states_the_pattern(self):
+        cascade = families.named("Nemotron-Cascade-3-30B-A3B")
+        kinds = [KINDS[c] for c in PATTERN]
+        self.assertIs(self.check(self.listed(kinds)), cascade)
+        # MTP layers described beside a backbone that has none are not its own.
+        self.assertIs(
+            self.check(
+                self.listed(
+                    kinds,
+                    mtp_layers_block_type=["attention", "moe"],
+                    num_nextn_predict_layers=0,
+                )
+            ),
+            cascade,
+        )
+
+    def test_a_differing_or_unknown_layer_list_is_refused(self):
+        kinds = [KINDS[c] for c in PATTERN]
+        with self.assertRaisesRegex(models.ModelError, "layer pattern mismatch"):
+            self.check(self.listed(["attention", *kinds[1:]]))
+        with self.assertRaisesRegex(models.ModelError, "unknown layer kind: hybrid"):
+            self.check(self.listed(["hybrid", *kinds[1:]]))
+
+
 if __name__ == "__main__":
     unittest.main()

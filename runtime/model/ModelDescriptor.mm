@@ -555,11 +555,31 @@ void validateTextConfig(NSDictionary *text, const Inkling2LoopLayout &target, Ta
     if (text[@(key)]) requireBooleans(text, "text config", {{key, expected}});
 }
 
+// A Nemotron-H config's layer schedule, a character a layer ('M' Mamba-2,
+// 'E' MoE, '*' attention, '-' MLP): its hybrid_override_pattern, or as
+// transformers 4.57's configs state it instead, its layers_block_type list
+// ("mamba", "moe", "attention", "mlp"). The MTP layers some releases describe
+// beside it (mtp_layers_block_type) are not the backbone's, and a checkpoint
+// without them states num_nextn_predict_layers 0: the target loads none.
+std::string nemotronLayerPattern(NSDictionary *text) {
+  if (text[@"hybrid_override_pattern"] || !text[@"layers_block_type"])
+    return requireString(text, @"hybrid_override_pattern", "text config hybrid_override_pattern");
+  std::string pattern;
+  for (id kind in requireArray(text, @"layers_block_type", "text config layers_block_type")) {
+    const std::string name = [kind isKindOfClass:[NSString class]] ? [kind UTF8String] : "";
+    if (name == "mamba") pattern += 'M';
+    else if (name == "moe") pattern += 'E';
+    else if (name == "attention") pattern += '*';
+    else if (name == "mlp") pattern += '-';
+    else throw std::invalid_argument("text config layers_block_type names an unknown layer kind: " + name);
+  }
+  return pattern;
+}
+
 void validateTextConfig(NSDictionary *text, const NemotronHLayout &target, TargetSource source) {
   const std::string_view name = sourceName(source);
   if (const auto difference = sizeDifference(text, target, source)) throw unsupportedModel(difference->difference);
-  requireEqual(requireString(text, @"hybrid_override_pattern", "text config hybrid_override_pattern"),
-               target.layerPattern, name, "text config hybrid_override_pattern");
+  requireEqual(nemotronLayerPattern(text), target.layerPattern, name, "text config layer pattern");
   const ops::Mamba2Shape mamba = target.mamba2Shape();
   requireNumbers(text, name, "text config",
                  {{"mamba_num_heads", mamba.heads},
