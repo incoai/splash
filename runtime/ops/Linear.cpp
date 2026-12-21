@@ -77,7 +77,7 @@ std::optional<Projection> Projection::sideBySide(std::span<const Projection *con
   for (const Projection *p : projections) {
     const QuantizedSegment &tensor = p->blocks().segments.front();
     if (p->outputSize != first.outputSize || p->inputSize != first.inputSize || tensor.outputSize != p->outputSize ||
-        tensor.formatId != lead.formatId || tensor.layout != lead.layout || p->destination != first.destination ||
+        tensor.kernelFormat() != lead.kernelFormat() || tensor.layout != lead.layout || p->destination != first.destination ||
         p->rotation || p->planeInputs_ || p->planOutputs_)
       return std::nullopt;
     QuantizedSegment segment = tensor;
@@ -140,7 +140,8 @@ Projection Projection::rows(const metal::MetalBackend &backend, std::initializer
       segment = QuantizedSegment::planes(tensor.formatId, range.count, inputSize,
                                          view(tensor.plane0, groups * format.plane0_bytes, range),
                                          view(tensor.plane1, groups * format.plane1_bytes, range),
-                                         view(tensor.meta, groups / format.meta_groups * format.meta_bytes, range));
+                                         view(tensor.meta, groups / format.meta_groups * tensor.metaBytes(), range));
+      segment.uniformQ4K = tensor.uniformQ4K;
     }
     segment.columnOffset = columns;
     columns += range.count;
@@ -163,9 +164,9 @@ Projection Projection::leadingInputs(uint32_t inputs) const {
   const QuantizedSegment &segment = weights_.segments.front();
   if (!inputs || inputs > inputSize || inputs % (32 * segment.format().meta_groups))
     throw std::invalid_argument("a view of leading inputs takes whole quant groups and meta units of the projection's");
-  Projection result(outputSize, inputs,
-                    BlockWeights{{QuantizedSegment::planes(segment.formatId, outputSize, inputs, segment.plane0,
-                                                           segment.plane1, segment.meta)}});
+  QuantizedSegment view = segment;
+  view.inputSize = inputs;
+  Projection result(outputSize, inputs, BlockWeights{{std::move(view)}});
   result.planeInputs_ = inputSize;
   return result;
 }

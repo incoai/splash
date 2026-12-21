@@ -548,7 +548,7 @@ class Frontend:
             if starts:
                 tokens.append(separator)
             text = chat_format.video_timestamp.format(timestamp=timestamp)
-            tokens += self._tokenize(text, add_special_tokens=False)["input_ids"]
+            tokens += self._tokenize(text)
             starts.append(len(tokens))
             tokens += [pad] * group.tokens
         tokens.append(ids(chat_format.video_close))
@@ -978,9 +978,11 @@ class Frontend:
             body.get("response_format") if response_schema is not None else None,
         )
 
-    def _tokenize(self, text, **options):
+    def _tokenize(self, text, *, add_special_tokens=False):
         with self.latencies.measure("tokenization"):
-            return self.tokenizer(tokenizable(text), **options)
+            return self.prompt_tokenizer.raw_ids(
+                tokenizable(text), add_special_tokens=add_special_tokens
+            )
 
     @cached_property
     def _adds_bos(self):
@@ -999,7 +1001,7 @@ class Frontend:
         does where the template writes it. A BOS the text spells again is
         the client's and stays, and a tokenizer that adds none encodes every
         text as before."""
-        tokens = self._tokenize(text, add_special_tokens=add_special)["input_ids"]
+        tokens = self._tokenize(text, add_special_tokens=add_special)
         if add_special:
             bos = self.tokenizer.bos_token_id
             if bos is not None and tokens[:2] == [bos, bos] and self._adds_bos:
@@ -1200,7 +1202,7 @@ class Frontend:
             # the answer, and it writes no reasoning before it.
             opening = self.chat_format.answer_opening
             rendered += opening
-            added = self._tokenize(opening, add_special_tokens=False)["input_ids"]
+            added = self._tokenize(opening)
             tokens.extend(added)
             if generation_prompt_tokens:
                 generation_prompt_tokens += len(added)
@@ -1369,9 +1371,7 @@ class Frontend:
             # generation prompt wrote the start of the first.
             begun = "" if thinking else self.chat_format.prompt_opens
             if constraint is not None and begun:
-                constraint.commit(
-                    self._tokenize(begun, add_special_tokens=False)["input_ids"]
-                )
+                constraint.commit(self._tokenize(begun))
         remaining_request_time(deadline)
         tools_signature = None
         if tools:
@@ -1479,8 +1479,7 @@ class Frontend:
                 + self._tokenize(
                     chat_format.call_syntax.call_tag
                     + chat_format.call_syntax.function_opening(name),
-                    add_special_tokens=False,
-                )["input_ids"],
+                ),
                 f"tool {name} has too many parameters to constrain",
             )
             for name in policy.schemas

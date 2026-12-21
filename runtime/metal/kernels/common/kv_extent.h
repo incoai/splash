@@ -46,6 +46,7 @@ template <typename CacheElement> struct SplashKvPageTensors {
 template <uint KVHeads, uint HeadDim, typename CacheElement> struct SplashKvAddressing {
   using Bytes = SplashKvPageBytes<KVHeads, HeadDim, CacheElement>;
   using Format = SplashKvFormat<CacheElement>;
+  uint index_mask;
   uint layer_offset;
   uint head;
   ulong key_scales_offset;
@@ -53,7 +54,8 @@ template <uint KVHeads, uint HeadDim, typename CacheElement> struct SplashKvAddr
   ulong value_scales_offset;
 
   SplashKvAddressing(SplashKvLayer kv, uint kv_head)
-      : layer_offset(kv.offset), head(kv_head),
+      : index_mask(kv.extent_pages == 1 ? 0u : SPLASH_KV_PAGE_INDEX_MASK),
+        layer_offset(kv.offset), head(kv_head),
         key_scales_offset(splash_kv_offset(kv.extent_pages, Bytes::Data, Bytes::Scale,
                                            0, SPLASH_KV_KEY_SCALES, 0)),
         values_offset(splash_kv_offset(kv.extent_pages, Bytes::Data, Bytes::Scale,
@@ -68,7 +70,8 @@ template <uint KVHeads, uint HeadDim, typename CacheElement> struct SplashKvAddr
   SplashKvPageTensors<CacheElement> page(SplashKvPage entry) const {
     using Stored = typename Format::Stored;
     using Scale = typename Format::Scale;
-    const uint index = splash_kv_page_index(entry);
+    // A single-page layout carries the page address itself, including its low bits.
+    const uint index = uint(entry) & index_mask;
     device uchar *region = splash_kv_extent(entry, index) + layer_offset;
     SplashKvPageTensors<CacheElement> tensors{};
     if constexpr (splash_kv_element_per_dimension<CacheElement>()) {

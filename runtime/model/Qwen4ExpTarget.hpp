@@ -80,7 +80,6 @@ private:
     Qwen4LaneBlocks laneBlocks{};
     ops::LaneTable indexTables{};
     std::span<const uint32_t> indexOffsets{};
-    bool singleStep = false;
     uint32_t rangeFirst = 0;
     uint32_t rangeEnd = 0;
     std::vector<uint32_t> readAhead{};

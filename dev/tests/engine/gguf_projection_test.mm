@@ -2778,9 +2778,79 @@ void gatherExtents(MetalBackend &backend) {
           "extent and refused one element short");
 }
 
+// Q4_K with identical coefficients for all eight subgroups of each block.
+// Compare the two layouts alone and beside a nonuniform segment. Raw and
+// compact segments deliberately share the codes and the arithmetic plan.
+void uniformQ4K(MetalBackend &backend, const Linear &linear) {
+  constexpr uint32_t N = 128, K = 1024;
+  Tensor raw = tensor(backend, Q4K, N, K);
+  for (size_t offset = 0; offset < raw.native.size(); offset += 144) {
+    uint8_t *scale = raw.native.data() + offset + 4;
+    const uint32_t s = rng() % 64, m = rng() % 64;
+    std::fill_n(scale, 4, s | ((s >> 4) << 6));
+    std::fill_n(scale + 4, 4, m | ((m >> 4) << 6));
+    std::fill_n(scale + 8, 4, (s & 15) | ((m & 15) << 4));
+  }
+  const auto metadata = repack(Q4K, raw.native, N, K, nullptr).meta;
+  raw.segment.meta = upload(backend, metadata);
+  Tensor small = raw;
+  small.segment.uniformQ4K = true;
+  small.segment.meta = test::sharedBuffer(backend, metadata.size() / 2);
+  auto *pairs = static_cast<float *>(small.segment.meta.contents());
+  for (size_t i = 0; i < metadata.size(); i += 16) {
+    uint16_t d[2];
+    std::memcpy(d, metadata.data() + i, sizeof(d));
+    *pairs++ = h2f(d[0]) * (metadata[i + 4] & 63);
+    *pairs++ = -h2f(d[1]) * (metadata[i + 8] & 63);
+  }
+  // The second tile begins halfway through the compact plane.
+  const auto view = projection({&small}, N).rows(backend, {{N / 2, N / 2}});
+  const auto &last = view.blocks().segments.front();
+  const size_t half = metadata.size() / 4;
+  if (last.kernelFormat() != GGUF_FMT_Q4K_UNIFORM || !last.meta.sameView(backend.view(small.segment.meta, half, half)))
+    fail("uniform Q4_K row view lost the compact stride");
+  const Tensor other = tensor(backend, Q4K, N, K);
+  const auto x = activations(Inputs::Dense, 64, K);
+  for (const LinearTile tile : {LinearTile::GgufRegister, LinearTile::GgufStaged, LinearTile::GgufColumn,
+                                LinearTile::GgufMatrix, LinearTile::GgufPrefill}) {
+    if (tile == LinearTile::GgufMatrix && !matrixRuns(linear)) continue;
+    const uint32_t rows = tile == LinearTile::GgufColumn ? 2 : tile == LinearTile::GgufPrefill ? 37 : 8;
+    for (const bool mixed : {false, true}) {
+      const uint32_t columns = mixed ? N * 2 : N;
+      const LinearWorkload work{{columns, K}, rows, LinearEpilogue::None};
+      const auto cfg = config(linear, tile, tile == LinearTile::GgufPrefill ? 1 : 2);
+      const auto plan = Linear::plan(work, cfg, FloatOutput::BFloat16);
+      const auto input = storageRows(x, K, rows, plan.storageRows());
+      const std::string label = std::string("uniform Q4_K ") + tileName(tile) + (mixed ? " mixed" : "");
+      const auto apply = [&](const Tensor &t) {
+        std::vector<const Tensor *> parts{&t};
+        if (mixed) parts.push_back(&other);
+        Projection p = projection(parts, columns);
+        const auto out = run(backend, linear, plan, p, nullptr, input, {}, kPoisonNaN, columns, label);
+        p.destination = FloatOutput::Float32;
+        const auto dots = products(parts, columns, x, rows);
+        return floatOutput(backend, linear, Linear::plan(work, cfg, FloatOutput::Float32), p, input, out,
+                           within(dots, tile != LinearTile::GgufRegister), columns, label);
+      };
+      if (apply(raw) != apply(small)) fail(label + ": compact coefficients changed a projection");
+    }
+  }
+  // ANE split: the GPU reads the leading inputs of the down projection.
+  const LinearWorkload work{{N, K / 2}, 37, LinearEpilogue::Residual};
+  const auto plan = Linear::plan(work, {.tile = LinearTile::GgufPrefill}, FloatOutput::BFloat16);
+  const auto input = storageRows(x, K / 2, work.rows, plan.storageRows());
+  const auto aux = storageRows(residuals(work.rows, N), N, work.rows, plan.storageRows());
+  const auto leading = [&](const Tensor &t) {
+    const Projection p = projection({&t}, N).leadingInputs(K / 2);
+    return run(backend, linear, plan, p, nullptr, input, aux, kPoisonNaN, N, "uniform Q4_K leading inputs").output;
+  };
+  if (leading(raw) != leading(small)) fail("uniform Q4_K changed the ANE split's GPU projection");
+  section("uniform Q4_K projection bits, alone, fused and over leading inputs");
+}
+
 // GGUF_PROJECTION_ONLY=name[,name...] runs the sections of those names alone (register, staged, matrix, spread,
 // column, side-by-side, four-segments, one-pass, prefill, int8, leading, row-views, split-visibility, narrow, float16,
-// groups128, gather): a long suite in calls of its own.
+// groups128, gather, uniform): a long suite in calls of its own.
 bool wants(const char *name) {
   const char *only = std::getenv("GGUF_PROJECTION_ONLY");
   if (!only) return true;
@@ -2919,6 +2989,7 @@ int main(int argc, char **argv) {
         for (const uint32_t K : {384u, 640u, 896u})
           decodeTile(backend, linear, LinearTile::GgufMatrix, false, K, groups128);
       }
+      if (wants("uniform") && testedFormat(Q4K)) uniformQ4K(backend, linear);
       if (wants("gather")) {
         tokenGather(backend);
         stagedGather(backend);
