@@ -327,6 +327,15 @@ end
 """
 
 
+def archive_permissions(member):
+    # A shared Homebrew installation can be run by someone other than its owner.
+    if member.isdir():
+        member.mode = 0o755
+    elif member.isfile() or member.islnk():
+        member.mode = 0o755 if member.mode & 0o100 else 0o644
+    return member
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--version", required=True)
@@ -364,7 +373,7 @@ def main(argv=None):
         build_runtime(stage, args.version, checkout)
         temporary_archive = Path(temporary) / archive.name
         with tarfile.open(temporary_archive, "w:gz") as release:
-            release.add(stage, arcname=name)
+            release.add(stage, arcname=name, filter=archive_permissions)
         # An earlier release may still have a hard link to the checksum.
         # Replace both files by name so that its copies keep their bytes.
         checksum = digest(temporary_archive)
