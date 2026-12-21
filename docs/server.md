@@ -211,7 +211,7 @@ paths for `--model-dir`, `--draft-model`, `--mmproj`, `--lora` and
 | `--mmproj` | None | A local GGUF target's vision projector; requires `--model-dir`. |
 | `--lora` | None | A local PEFT LoRA adapter directory for a Hub or local model. Splash applies the adapter at runtime. See [LoRA adapters](models.md#lora-adapters). |
 | `--revision` | Default branch | Select an upstream target branch, tag, or commit. See [revisions](#revisions). |
-| `--draft-model` | The family's released DFlash2 draft | A compatible repository or local directory containing the draft's BF16 weights, even for a quantized target. Splash quantizes the draft projections at load time. See [drafts](models.md#drafts). |
+| `--draft-model` | The family's released DFlash2 draft | A repository or local directory with compatible DFlash2 weights. Muse Glimmer also accepts Meta's packed INT4 assistant. See [drafts](models.md#drafts). |
 | `--draft-revision` | The draft repository's default branch | A draft branch, tag or commit; a 40-hex commit pins the draft ([Revisions](#revisions)). |
 | `--language-only` | Off | Skip vision loading; image and PDF input is rejected. See [vision](models.md#vision). |
 | `--offline` | Off | Start the installed model without asking the Hub, as `HF_HUB_OFFLINE=1` does; a source checkout's build uses only installed packages and local wheel directories listed in `PIP_FIND_LINKS`. It ignores pip configuration files and other pip environment settings. See [revisions](#revisions). |
@@ -224,12 +224,13 @@ paths for `--model-dir`, `--draft-model`, `--mmproj`, `--lora` and
 | `--max-memory` | Auto | Set the ceiling on Metal allocations in place of the automatic one, e.g. `28G`, up to the GPU's recommended working set less a margin; not combined process RSS. See [memory and context](#memory-and-context). |
 | `--max-context` | Auto | Set the context limit, e.g. `100K` or `1M` (K = 1024 tokens, M = 1,000,000), up to the model's limit; past the 256K native window a model with YaRN turns it on. See [memory and context](#memory-and-context). |
 | `--weights` | `original` | How a model's weights load: `original`, the default, every weight as the model's files store it; `auto` its BF16 and F16 projections, routed experts and output head in the form the engine picks, which is Q8_0, the reference GGUF quantization of their values, in about half the memory and of the bytes each decode step reads (Inkling-2-Mini's release: 0.98 GiB less weights, a one-lane decode cycle 45.1 ms against 52.6 on a 16-core M5 Pro). Against 1.7.3, the default newly keeps a checkpoint's 16-bit projections as stored, which 1.7.3 loaded as Q8_0, and loads a GGUF's as 1.7.3 did; `auto` loads a checkpoint's (MLX, Model Optimizer, compressed-tensors, Inkling 2's release) and Flash-Next's hyper-connection projections as 1.7.3 did, and a GGUF's other 16-bit projections and heads, which 1.7.3 kept as stored, as Q8_0 too (Unsloth's UD-Q8_K_XL attention projections and heads, a Flash-Next GGUF's BF16 PLE projections). Routed experts whose values MXFP8 holds exactly load as MXFP8, and every quantized weight, router, gate, norm and token table as stored, under either; a model without 16-bit projections, as most quants are, loads the same weights under both. The start's `Runtime precision` line names the mode (`--activations`, below), and the two modes of such a model keep apart [persistent caches](#persistent-cache). The desktop app shows the option only for an installed model that has such weights, as its installation recorded (`quantizable_weights` in its `model.json`: whether the engine plans any of its tensors, a GGUF's or a checkpoint's, in another form under `auto`); the app gives a model installed before 1.7.4 that record as it launches, and a start gives it to the model it starts. A model whose weights take more than the Mac's memory as stored and fit it under `auto`, such as a 35B-A3B's BF16 variant on a 64 GB Mac, is told so as it installs, before any download. See [16-bit weights](models.md#16-bit-weights). |
-| `--kv-format` | `int8` | Target KV storage: `int8`, `bf16`, or for Qwen4-35B-A3B `nvfp4`. See [KV cache precision](#kv-cache-precision). |
+| `--kv-format` | `int8` | All models support `int8` and `bf16`. For [4-bit KV](#kv-cache-precision), use `nvfp4` on Qwen4-35B-A3B or `q4_gs32_zpf16` on Muse Glimmer. |
 | `--state-format` | `fp32` | Recurrent state storage: `fp32`, or `bf16`, half the size, which lets memory run [more requests at once](#many-requests-at-once). See [state precision](#state-precision). |
 | `--cached-states` | `int8` | Cached recurrent state storage: `int8` codes, or `exact`, in `--state-format`'s precision. See [state precision](#state-precision). |
 | `--ple-memory` | Auto | Qwen3.8-Flash-Next and Qwen4-35B-A3B: read the PLE n-gram table from the SSD through a host row cache of this size, e.g. `2G`; `off` loads the whole table, 28.8 GB of Flash-Next's IQ4_NL GGUF and 11.5 GB of Qwen4-35B-A3B's. Auto streams it through a cache of at most the rows of a 128K-token prompt, less where memory is short. See [PLE table streaming](#ple-table-streaming). |
 | `--ple-file-cache` | `auto` | A streamed PLE table (Qwen3.8-Flash-Next, Qwen4-35B-A3B), MLX or GGUF: `on` reads its rows through the macOS file cache while macOS reports normal memory pressure, `auto` only a table with separate code, scale and bias planes on a Mac of 48 GB or more, while its file cache is also above its floor, and as `off` otherwise, so that a row read before, by this server or an earlier one, is a copy of its kept pages instead of SSD reads (three a row of an MLX checkpoint, one of a GGUF); the pages are outside `--max-memory`, macOS takes them back as other file pages, and they are dropped under memory pressure. `off` reads every row uncached. See [PLE table streaming](#ple-table-streaming). |
 | `--expert-memory` | Auto | MoE targets: the memory routed experts keep, e.g. `16G`; they stream through a store of exactly this size, which neither grows nor gives memory back, and read the other experts from the SSD when a step routes them; a size that holds every expert, or `off`, loads them all. Auto loads them all where memory holds them, else gives them what the context leaves, given back down to their floor while requests need it. See [streamed experts](#streamed-experts). |
+| `--expert-file-cache` | `off` | Streamed routed experts (a MoE target under `--expert-memory` auto or a size): `on` reads the experts a decode step waits for through the macOS file cache while macOS reports normal memory pressure, so that an expert read before, by this server or an earlier one, is a copy of its kept pages instead of an SSD read; read-ahead and prefill read uncached, as with `off`. The pages are outside `--max-memory`, can approach the size of the expert files, macOS takes them back as other file pages, and they are dropped under memory pressure. A read that finds no page can take longer than an uncached one. See [streamed experts](#streamed-experts). |
 | `--sparse-kv-memory` | Auto | Qwen3.8-Flash-Next and Qwen4-35B-A3B: memory for the KV blocks read back from the SSD for requests whose KV is there, e.g. `1200M`; never below its floor; auto takes the memory the history staging already sets aside. See [KV on the SSD](#kv-on-the-ssd). |
 | `--idle-release` | `10m` | Time without a request before the engine unwires its memory and frees the weights, its steps' scratch and the prefix cache's memory, writing the cache to the SSD cache first; the next request restores the weights and the scratch and reads back what it reuses. Without the SSD cache, or where it takes no more writes, the cache is dropped and the next turn prefills it again. `off` keeps all of it, though `POST /v1/memory/release` still frees the weights, the scratch and the cache. The state buffers a burst of requests leaves idle go back after 10 s without a request, whatever this is set to ([memory rules](internals.md#memory-rules)). See [weight loading](internals.md#weight-loading). |
 | `--max-cache-disk` | `auto` | SSD quota for cached KV pages and states: `auto` follows the volume, a quarter of its free space beyond a floor of 10 GiB (5% of a volume under 200 GiB), at most 32 GiB; a size such as `16G` is held as given while the volume keeps that floor; `0` turns the cache off. Kept for the session, or across restarts with `--persistent-cache`. See [SSD cache](#ssd-cache). |
@@ -559,10 +560,12 @@ than a full chunk's at the native window's end, which keeps it well within the
 quarter of its short-context speed, and the 27B takes about half an hour for
 512K. The KV of one long request also leaves the cache little room.
 
-Muse Glimmer's KV takes 6,864 bytes a token in INT8 and 13,312 in BF16: only
-its 13 full layers keep every token's keys and values, and its 39 sliding
-layers a row's last 2,048, of which a lane holds 387 pages whatever its
-length, 85 MB in INT8 (`/status` `memory_plan.budget.kv_window.floor_pages`).
+Muse Glimmer's 13 full-attention layers keep every token's keys and values,
+taking 6,864 bytes per token in INT8, 13,312 in BF16 or 4,160 in
+[4-bit KV](#kv-cache-precision). Its 39 sliding-window layers attend to the
+last 2,048 tokens. A lane reserves space for these windows even at short
+contexts (387 pages or 85 MB in INT8, reported by `/status` as
+`memory_plan.budget.kv_window.floor_pages`).
 Its full layers read every key at every step, so that its prefill and decode
 slow as the context grows. INT8 KV moves its next tokens' distributions from
 BF16 KV's, and the INT8 queries `--activations auto` adds over long histories
@@ -829,6 +832,16 @@ off` loads every expert, as a SIZE that holds them all does.
   staging (`F_NOCACHE`, widened to whole 16 KiB pages, which the kernel reads
   without the buffer cache: an M5 Pro reads 460 KiB pieces from four threads
   at 9.3 GB/s instead of 8.1, with less than half the CPU).
+- With `--expert-file-cache on` the reads a decode step waits for, though
+  not its read-ahead and no prefill's, go through the macOS file cache while
+  macOS reports normal memory pressure, from the same files opened a second
+  time: an expert the store gave up and a step routes again is then a copy of
+  pages macOS kept instead of an SSD read, which helps where the store is much
+  smaller than the experts a conversation routes. The pages are outside
+  `--max-memory` and can approach the size of the expert files; macOS takes
+  them back as other file pages, and under memory pressure the server drops
+  them and reads uncached until it passes. A read that finds no page costs
+  more than an uncached one, so it is off by default.
 - An MLX checkpoint's experts are read the same way as the checkpoint stores
   them: each projection's codes, scales and biases, nine ranges an expert,
   and the repack kernel builds the slot's planes from them, bitwise those of
@@ -966,7 +979,22 @@ BF16 avoids target KV quantization, uses approximately twice the target KV
 memory, and can be slower at long contexts. Model weights are unchanged. Restart
 to switch formats. Omit `--kv-format` or use `--kv-format int8` for the default.
 The [SSD cache](#ssd-cache) supports every format, preserving their stored
-bytes without further quantization.
+bytes without further quantization. Each format has its own
+[persistent cache](#persistent-cache).
+
+To use 4-bit KV with Muse Glimmer 1.5, from a GGUF or a
+[checkpoint](models.md#muse-glimmers-checkpoints), pass
+`--kv-format q4_gs32_zpf16` when starting the server, here with its INT4 GGUF:
+
+```bash
+splash serve --model meta-models/Muse-Glimmer-1.5-30B-GGUF:INT4-Q4_K --kv-format q4_gs32_zpf16
+```
+
+In the 13 full-attention layers, each group of 32 key or value dimensions
+shares an FP16 scale and offset. Each layer takes 320 bytes per token,
+down from 528 in INT8. The 39 sliding-window layers and the DFlash2 draft
+use BF16. At short contexts the larger windows can outweigh the savings
+in the full-attention layers.
 
 `--kv-format nvfp4` stores Qwen4-35B-A3B's KV in the 4-bit format the model was
 trained with (quantization-aware): each block of 16 dimensions of a key or
@@ -974,10 +1002,8 @@ value head holds 16 E2M1 codes and one E4M3 scale computed from the block, with
 no global scale. Its full-attention layers take 576 bytes a token each against
 INT8's 1,040 (6,400 B a token over its 10 layers with the block index's keys,
 which stay BF16, against 11,040 B), so the same KV memory holds about 1.7 times
-the context. The DFlash2 draft's own KV stays BF16. Other models refuse it at
-start (`--kv-format nvfp4 is the KV format Qwen4-35B-A3B was trained with; …`),
-and a [persistent cache](#persistent-cache) of NVFP4 pages is kept apart from
-INT8's and BF16's.
+the context. The DFlash2 draft's own KV stays BF16. The server refuses a
+4-bit format on any family other than the one it belongs to.
 
 On M5 and later Macs, whose GPUs multiply int8 at twice their bf16 rate, INT8 KV
 also quantizes the attention queries to INT8 where each split of dense attention
@@ -985,7 +1011,7 @@ reads at least 8 pages of 32 tokens. Prefill chunks of about 225 tokens or more
 take INT8 queries even with no history. A decode step takes them for all its
 requests once one of them has about 7K tokens of history, or about 3.6K where
 the step gives a request more than eight rows. `--activations bf16` keeps the
-queries bf16 with either KV format.
+queries bf16 with any KV format.
 
 ### State precision
 

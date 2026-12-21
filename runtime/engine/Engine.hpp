@@ -338,8 +338,11 @@ public:
   [[nodiscard]] bool idle() const noexcept {
     return requests_.empty() && !pending_;
   }
-  // Before any request: the model's command limits changed, as the Neural
-  // Engine split joined its commands; the scheduler plans with them.
+  // The scheduler takes the model's command limits as they are now and plans
+  // with them: before any request, once the Neural Engine split joined the
+  // model's commands, and at each tick that finds no command between its
+  // passes (tick), as a split pauses, resumes or stops when a command
+  // finishes and the limits change with it (model::Runtime::commandLimits).
   void refreshCommandLimits() noexcept { scheduler_.setLimits(model_.commandLimits()); }
   [[nodiscard]] std::optional<double> nextWakeupMilliseconds() const;
   [[nodiscard]] EngineSnapshot snapshot() const;
@@ -586,12 +589,13 @@ private:
     // constrained lane's under its first mask; a lane in prefill holds what
     // it held when its replay began.
     bool suspendedWithAnchor = false;
-    // Made from exactTokens and the request's prompt identity, which do not
-    // change while the request waits; refreshed each pass and dropped once
-    // it starts.
+    // A start's prompt is fixed while it waits. Refresh the cache probe
+    // each pass, but compare prompts just once per producer admission.
     std::optional<CacheProbe> admissionProbe;
+    std::pair<uint64_t, uint32_t> sharedPrefix{};  // producer admission, shared tokens
     std::vector<StateBoundary> stateBoundaries;
     size_t stateBoundaryCursor = 0;
+    uint64_t peersThrough = 0;  // submissions considered for shared boundaries
     StateCheckpoint latestCheckpoint;
     // The page its reply's capture claim was refused at (reserveReplyCapture).
     uint32_t captureRefusedAt = 0;
@@ -881,17 +885,17 @@ private:
                                                       const Request &right);
   // An unstarted request waits while a resident producer has yet to publish
   // a state it would start from (awaitedSharedBoundary).
-  [[nodiscard]] bool pendingSharedPrefill(const Request &request,
+  [[nodiscard]] bool pendingSharedPrefill(Request &request,
                                           uint32_t resumeBoundary) const;
   // The last of the producer's unpublished boundaries that a request
   // resuming at resumeBoundary would start from: past it, within the prefix
   // they share. The producer publishes its boundaries in order, so the
   // request waits until that one is published; 0 when none.
-  [[nodiscard]] static uint32_t awaitedSharedBoundary(const Request &waiter, uint32_t resumeBoundary,
+  [[nodiscard]] static uint32_t awaitedSharedBoundary(Request &waiter, uint32_t resumeBoundary,
                                                       const Request &producer);
   // The first boundary up to `end` that ends a request's wait for the
   // producer's prefix (awaitedSharedBoundary), else `end`.
-  [[nodiscard]] uint32_t awaitedBoundary(const Request &producer, uint32_t end) const;
+  [[nodiscard]] uint32_t awaitedBoundary(const Request &producer, uint32_t end);
   void completeAdmission(Request &request, CacheLookup &lookup, DraftContextPlan draft);
   [[nodiscard]] bool pollRestores();
   // The RAM copy of the state the request's restore read from disk, which

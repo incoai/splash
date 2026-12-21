@@ -703,6 +703,16 @@ constant constexpr uint kSelectThreads = BLOCK_INDEXER_SELECT_THREADS;
 // it to 32,920 bytes.
 constant constexpr uint kCandidates = 1920;
 
+// Once each simdgroup has written its count, read those counts across
+// the lanes and broadcast this simdgroup's exclusive offset. This avoids
+// every lane walking up to 31 preceding counts in each radix pass.
+template <uint Threads>
+inline uint indexer_offset(threadgroup const uint *counts, uint lane, uint sg) {
+  static_assert(Threads <= 1024 && Threads % 32 == 0);
+  const uint n = lane < Threads / 32 ? counts[lane] : 0u;
+  return simd_shuffle(simd_prefix_exclusive_sum(n), ushort(sg));
+}
+
 // A pass's threshold over its histogram: the bin of the `wanted`-th highest
 // value, how many of the bin's values are wanted, whether that is all of
 // them, and how many it holds. The sharded select keeps its first pass's in
@@ -744,8 +754,7 @@ inline void indexer_threshold(threadgroup IndexerSelectScratch &x, uint bins, ui
   const uint inclusive = simd_prefix_inclusive_sum(local);
   if (lane == 31) x.simd_counts[sg] = inclusive;
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  uint above = inclusive - local;
-  for (uint g = 0; g < sg; ++g) above += x.simd_counts[g];
+  uint above = inclusive - local + indexer_offset<Threads>(x.simd_counts, lane, sg);
   if (above < wanted && above + local >= wanted)
     for (uint j = 0; j < kRun; ++j) {
       if (above + run[j] >= wanted) {
@@ -758,6 +767,7 @@ inline void indexer_threshold(threadgroup IndexerSelectScratch &x, uint bins, ui
 }
 
 // The same over at most the threadgroup's threads' bins, a bin a thread.
+template <uint Threads>
 inline void indexer_fast_threshold(threadgroup atomic_uint *hist, threadgroup uint *simd_counts,
                                    threadgroup IndexerThreshold &out, uint bins, uint wanted, uint tid, uint lane,
                                    uint sg) {
@@ -765,8 +775,7 @@ inline void indexer_fast_threshold(threadgroup atomic_uint *hist, threadgroup ui
   const uint inclusive = simd_prefix_inclusive_sum(cnt);
   if (lane == 31) simd_counts[sg] = inclusive;
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  uint above = inclusive - cnt;
-  for (uint g = 0; g < sg; ++g) above += simd_counts[g];
+  const uint above = inclusive - cnt + indexer_offset<Threads>(simd_counts, lane, sg);
   if (above < wanted && above + cnt >= wanted) out = {bins - 1 - tid, wanted - above, cnt == wanted - above, cnt};
   threadgroup_barrier(mem_flags::mem_threadgroup);
 }
@@ -797,7 +806,7 @@ inline void indexer_candidate_passes(Candidates candidates, uint count, int high
         atomic_fetch_add_explicit(&x.histogram[(key >> shift) & (bins - 1)], 1u, memory_order_relaxed);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    indexer_fast_threshold(x.histogram, x.simd_counts, x.threshold, bins, wanted, tid, lane, sg);
+    indexer_fast_threshold<Threads>(x.histogram, x.simd_counts, x.threshold, bins, wanted, tid, lane, sg);
     prefix |= x.threshold.bin << shift;
     prefix_mask |= (bins - 1) << shift;
     wanted = x.threshold.wanted;
@@ -922,7 +931,7 @@ inline void indexer_select_row(device const float *s, uint complete, uint words,
     equal = simd_sum(equal);
     if (lane == 0) x.simd_counts[sg] = equal;
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint g = 0; g < sg; ++g) before += x.simd_counts[g];
+    before = indexer_offset<Threads>(x.simd_counts, lane, sg);
   }
   for (uint w = w0; w < w1; ++w) {
     const uint b = w * 32 + lane;
@@ -1079,8 +1088,7 @@ kernel void block_indexer_select_thresh_tree(device const SplashTreeRow *tree [[
   const uint inclusive = simd_prefix_inclusive_sum(local);
   if (lane == 31) simd_counts[sg] = inclusive;
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  uint above = inclusive - local;
-  for (uint g = 0; g < sg; ++g) above += simd_counts[g];
+  uint above = inclusive - local + indexer_offset<kShardThreads>(simd_counts, lane, sg);
   if (above < p.top_blocks && above + local >= p.top_blocks) {
     for (uint j = 0; j < kRun; ++j) {
       if (above + run[j] >= p.top_blocks) {

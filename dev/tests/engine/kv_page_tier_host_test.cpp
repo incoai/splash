@@ -441,6 +441,8 @@ void teardown(const std::shared_ptr<model::SsdReaders> &readers, kv::Layout layo
 int main() {
   try {
     const auto readers = std::make_shared<model::SsdReaders>(model::kSsdReaders);
+    // The persistent copy of Muse's Q4 base and BF16 window must restore both parts after restart.
+    adoptedCopiesRestore(readers, {52, 2, 128, kv::Format::Q4, 0, false, 2047, 0x7777777777777});
     // Qwen4-35B-A3B's NVFP4 pages, whose slots hold block records too.
     for (const kv::Layout layout : {kv::Layout{10, 2, 256, kv::Format::Nvfp4, 128, true, 0, 0, kv::Reads::SelectedBlocks}}) {
       roundTrips(readers, layout);

@@ -809,9 +809,12 @@ public:
   // whole, and moves a spilled block back to a Full page and restores it
   // whole when no other request holds it and no transfer moves it; else it
   // holds it spilled too.
+  // A lane reading its private window leaves Full pages for its first
+  // work through workEnd, in addition to those held for earlier claims.
   [[nodiscard]] TokenAdmission restoreRequest(uint64_t requestId,
                                               const CacheLookup &lookup,
-                                              std::array<uint32_t, kv::kPageForms> held = {});
+                                              std::array<uint32_t, kv::kPageForms> held = {},
+                                              uint64_t workEnd = 0);
   [[nodiscard]] KvRestoreStatus kvRestoreStatus(uint64_t requestId) const;
 
   // Gives the request pages for its first tokenCount tokens, which the work
@@ -819,7 +822,9 @@ public:
   // otherwise. A new page with a row the work does not write comes cleared:
   // attention weighs the rows past the request's end by zero, and a BF16
   // value is read as stored, so a non-finite one the page's previous holder
-  // left there would reach the request as 0 x NaN. `held[form]`, the free
+  // left there would reach the request as 0 x NaN. A block the work is to
+  // fill whole is not cleared here; where a replan then leaves it short, the
+  // cut that first writes it clears it (cutPageTable). `held[form]`, the free
   // pages of the form waiting claims ranked above the request hold, stay
   // free (KvPool::acquirePages): a request refused the pages waits
   // (Pending) only while those on their way back cover what the free pages
@@ -840,8 +845,12 @@ public:
   // before the next cut stays in the same revision. With a window, the
   // lane first lets go of the units of the blocks its window has passed
   // since it last did (leavePassedUnits), each table entry made absent
-  // before its pages go.
-  [[nodiscard]] PageTableView cutPageTable(uint64_t requestId);
+  // before its pages go. A prefill's first pass gives the range it writes,
+  // `rows` rows from `position`: a replan can shorten a reservation whose
+  // last block came uncleared because the work was to fill it (ensureTokens),
+  // so the block that range ends in is cleared here, with its window pages,
+  // unless an earlier command wrote its beginning.
+  [[nodiscard]] PageTableView cutPageTable(uint64_t requestId, uint64_t position = 0, uint32_t rows = 0);
 
   // Canonicalizes every newly complete Page32 block. A block whose parent,
   // tokens and identity match a cached one swaps the request to that block's
@@ -1117,6 +1126,8 @@ private:
     // The first logical page whose window entries it may hold: those before
     // are absent (cutPageTable).
     uint32_t windowFrom = 0;
+    // End of the last reservation that skipped clearing whole blocks.
+    uint32_t unclearedEnd = 0;
     std::vector<uint64_t> cachedBlocks;
     KvMode mode = KvMode::Resident;
     // The last cut (cutPageTable) and the first page changed since, if any.
@@ -1896,6 +1907,8 @@ private:
     std::shared_ptr<KvDiskSlot> into;
   };
   [[nodiscard]] CopyParts copyParts(uint64_t block, kv::Components want = kAnyParts) const;
+  template <class Predicate>
+  [[nodiscard]] bool anyOnStatePath(uint64_t block, const Predicate &matches) const;
   // A state at the block is history: of the states below it that supersede
   // it, the nearest down each path, there is exactly one, and no running
   // request still resumes from the block (its chain ends before that state,

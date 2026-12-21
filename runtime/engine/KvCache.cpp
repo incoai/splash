@@ -131,6 +131,37 @@ KvCache::find(uint64_t parentBlock, std::span<const uint32_t> tokens,
   return std::nullopt;
 }
 
+KvCache::Block &KvCache::insertBlock(uint64_t id, uint64_t parent, std::span<const uint32_t> tokens,
+                                      BlockIdentity identity, uint32_t page) {
+  const Block *above = parent ? &block(parent) : nullptr;
+  Block entry;
+  entry.id = id;
+  entry.parent = parent;
+  entry.indexHash = indexHash(above ? above->indexHash : 0, tokens, identity);
+  std::copy(tokens.begin(), tokens.end(), entry.tokens.begin());
+  entry.identity = identity;
+  entry.depth = above ? above->depth + 1 : 1;
+  // A new block has no tail holders. The writer keeps its window unit.
+  if (page != noPage) own(page, {});
+  auto [position, unique] = blocks_.emplace(id, std::move(entry));
+  if (!unique)
+    throw std::logic_error("duplicate KV cache block id");
+  index_.emplace(position->second.indexHash, id);
+  return position->second;
+}
+
+void KvCache::linkParent(Block &child) {
+  if (!child.parent) return;
+  Block &parent = block(child.parent);
+  ++parent.children;
+  if (child.page != noPage) ++parent.residentChildren;
+  if (parent.firstChild)
+    block(parent.firstChild).previousSibling = child.id;
+  child.nextSibling = std::exchange(parent.firstChild, child.id);
+  reindex(parent);
+  if (child.page != noPage) historyChanged(child.parent);
+}
+
 KvCache::BlockMatch KvCache::insert(uint64_t parentBlock,
                                     std::span<const uint32_t> tokens,
                                     uint32_t physicalPage,
@@ -188,38 +219,10 @@ KvCache::BlockMatch KvCache::insert(uint64_t parentBlock,
   if (blockOnPage_[physicalPage])
     throw std::logic_error("KV cache page already holds a block");
 
-  Block entry;
-  entry.id = nextBlockId_;
-  entry.parent = parentBlock;
-  entry.indexHash = indexHash(parentBlock ? block(parentBlock).indexHash : 0, tokens, identity);
-  std::copy(tokens.begin(), tokens.end(), entry.tokens.begin());
-  entry.identity = identity;
-  entry.depth = parentBlock ? block(parentBlock).depth + 1 : 1;
-  entry.ramNode = RecencyOrder::allocate();
-  entry.diskNode = RecencyOrder::allocate();
-  entry.unneededNode = RecencyOrder::allocate();
-  entry.unwrittenNode = RecencyOrder::allocate();
-  entry.windowNode = RecencyOrder::allocate();
-  // No state's tail holds a new block yet: the writer keeps its unit.
-  own(physicalPage, {});
-  auto [position, unique] = blocks_.emplace(entry.id, std::move(entry));
-  if (!unique)
-    throw std::logic_error("duplicate KV cache block id");
-  index_.emplace(position->second.indexHash, position->first);
+  Block &placed = insertBlock(nextBlockId_, parentBlock, tokens, identity, physicalPage);
   const uint64_t id = nextBlockId_++;
-  Block &placed = block(id);
   placeOnPage(placed, physicalPage);
-  if (parentBlock) {
-    Block &parent = block(parentBlock);
-    ++parent.children;
-    ++parent.residentChildren;
-    if (parent.firstChild)
-      block(parent.firstChild).previousSibling = id;
-    placed.nextSibling = parent.firstChild;
-    parent.firstChild = id;
-    reindex(parent);
-    historyChanged(parentBlock);
-  }
+  linkParent(placed);
   placed.lastUsed = recency_.next();
   reindex(placed);
   ++generation_;
@@ -238,31 +241,10 @@ bool KvCache::adoptDiskBlock(uint64_t blockId, uint64_t parentBlock,
     return false;
   if (parentBlock && block(parentBlock).children == std::numeric_limits<uint32_t>::max())
     throw std::overflow_error("KV cache child count overflowed");
-  Block entry;
-  entry.id = blockId;
-  entry.parent = parentBlock;
-  entry.indexHash = indexHash(parentBlock ? block(parentBlock).indexHash : 0, tokens, identity);
-  std::copy(tokens.begin(), tokens.end(), entry.tokens.begin());
-  entry.identity = identity;
-  entry.depth = parentBlock ? block(parentBlock).depth + 1 : 1;
-  entry.lastUsed = lastUsed;
-  entry.ramNode = RecencyOrder::allocate();
-  entry.diskNode = RecencyOrder::allocate();
-  entry.unneededNode = RecencyOrder::allocate();
-  entry.unwrittenNode = RecencyOrder::allocate();
-  entry.windowNode = RecencyOrder::allocate();
-  Block &placed = blocks_.emplace(blockId, std::move(entry)).first->second;
-  index_.emplace(placed.indexHash, blockId);
+  Block &placed = insertBlock(blockId, parentBlock, tokens, identity);
+  placed.lastUsed = lastUsed;
   giveDiskCopy(placed, std::move(slot));
-  if (parentBlock) {
-    Block &parent = block(parentBlock);
-    ++parent.children;
-    if (parent.firstChild)
-      block(parent.firstChild).previousSibling = blockId;
-    placed.nextSibling = parent.firstChild;
-    parent.firstChild = blockId;
-    reindex(parent);
-  }
+  linkParent(placed);
   nextBlockId_ = std::max(nextBlockId_, blockId + 1);
   reindex(placed);
   ++generation_;
@@ -1442,7 +1424,6 @@ void KvCache::erase(uint64_t blockId) {
   RecencyOrder::unlink(candidate.ramNode);
   RecencyOrder::unlink(candidate.diskNode);
   RecencyOrder::unlink(candidate.unneededNode);
-  RecencyOrder::unlink(candidate.unwrittenNode);
   RecencyOrder::unlink(candidate.windowNode);
   forget(candidate);
   if (disk)
@@ -1586,11 +1567,10 @@ void KvCache::linkCopyOrders(Block &entry, const Orders &placed) noexcept {
 }
 
 void KvCache::linkUnitOrders(Block &entry, const Orders &placed) noexcept {
-  RecencyOrder::unlink(entry.unwrittenNode);
   RecencyOrder::unlink(entry.windowNode);
   if (placed.unwritten)
-    unwritten_.link(entry.unwrittenNode, entry.lastUsed, entry.id);
-  if (placed.unneededWindow)
+    unwritten_.link(entry.windowNode, entry.lastUsed, entry.id);
+  else if (placed.unneededWindow)
     unneededWindows_.link(entry.windowNode, entry.lastUsed, entry.id);
 }
 

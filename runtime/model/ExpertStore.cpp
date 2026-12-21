@@ -27,6 +27,7 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -34,12 +35,16 @@ namespace splash::model {
 namespace {
 
 constexpr uint32_t kNoSlot = UINT32_MAX;
-// The most bytes one read of a read-ahead reads (Impl::Piece), and the
+// The most bytes one read of a read-ahead reads (Impl::Piece), but in a long
+// prefill chunk's read-ahead of the next block (kPrefillPieceBytes), and the
 // readers that read ahead: what the round that stops a read-ahead waits for
 // is the pieces its readers took. Four readers of such pieces reach nearly
 // the SSD's full bandwidth, and a piece takes about 280 us, a quarter of
 // what it takes on eighteen.
 constexpr uint64_t kAheadPieceBytes = 512 << 10;
+// Between blocks of a long prefill, longer GPU work leaves time to
+// read whole projections up to a MiB before the next load.
+constexpr uint64_t kPrefillPieceBytes = 1 << 20;
 constexpr unsigned kAheadReaders = 4;
 // The rows a load stages its experts for in one round (Impl::cycleLoad),
 // predicting the next block's and keeping the GPU awake as a decode step's
@@ -220,12 +225,16 @@ Places stagingOf(const Geometry &g, ops::MoeShape shape) {
 }
 
 uint64_t fixedBytesOf(const Geometry &g, uint32_t blocks, ops::MoeShape shape) {
-  const uint64_t prediction =
-      uint64_t{kCycleRows} * (shape.routerWidth() + 2ULL * shape.routesPerToken()) * sizeof(float);
-  return stagingOf(g, shape).bytes() + g.metadataBytes +
-         2 * uint64_t{blocks} * shape.experts * sizeof(uint32_t) +
-         uint64_t{shape.experts} * (sizeof(uint32_t) + 3 * g.sourcePlanes * sizeof(uint64_t)) + 4 * sizeof(uint32_t) +
-         prediction;
+  // Charge each shared Metal buffer separately, as allocatedSize does.
+  // A 40 x 256 slot table occupies three host pages.
+  const auto buffer = [](uint64_t bytes) { return bytes <= kHostPageBytes ? bytes : alignUp(bytes); };
+  const uint64_t experts = shape.experts;
+  const uint64_t scores = uint64_t{kCycleRows} * sizeof(float);
+  return buffer(stagingOf(g, shape).bytes() + g.metadataBytes) +
+         2 * buffer(blocks * experts * sizeof(uint32_t)) +
+         buffer(scores * shape.routerWidth()) + 2 * buffer(scores * shape.routesPerToken()) +
+         buffer(experts * sizeof(uint32_t)) + buffer(experts * 3 * g.sourcePlanes * sizeof(uint64_t)) +
+         4 * sizeof(uint32_t);
 }
 
 // The smallest store (ExpertStore::minimumBytes): its fixed bytes and the
@@ -399,10 +408,11 @@ struct ExpertStore::Impl {
     for (uint32_t z = 0; z < 3; ++z)
       for (uint32_t p = 0; p < geometry.sourcePlanes; ++p) at[z * geometry.sourcePlanes + p] = expertAt(group, k, z, p);
   }
-  void readPiece(const Group &group, const Piece &piece) const;
-  void stage(uint32_t block, uint32_t capacity, ExpertStoreStats::Use &use);
+  void readPiece(const Group &group, const Piece &piece, bool cached = false) const;
+  void stage(uint32_t block, uint32_t capacity, ExpertStoreStats::Use &use, bool decode);
   std::span<const uint32_t> predictedExperts(uint32_t rows, const RoutedRows &routed);
-  void planAhead(uint32_t block, std::span<const uint32_t> experts, ExpertStoreStats::Use &use);
+  void planAhead(uint32_t block, std::span<const uint32_t> experts, ExpertStoreStats::Use &use,
+                 uint64_t pieceBytes = kAheadPieceBytes);
   void startAhead();
   // The host step after a long chunk's load for `use`: block `block`'s
   // experts that are not resident read ahead into the whole staging.
@@ -459,6 +469,16 @@ struct ExpertStore::Impl {
   const std::shared_ptr<SsdReaders> readers;
   // What holds the sources open, and their checks (StreamedBlocks).
   std::shared_ptr<const void> files;
+  // The same sources opened for cached reads. A failed or changed reopen
+  // leaves the original descriptor in use. Only the covered runs switch.
+  struct DecodeFiles final {
+    using Planes = std::array<std::array<const WeightSource *, 3>, 3>;
+    std::vector<Planes> planes;
+    std::unordered_map<const WeightSource *, std::shared_ptr<const WeightSource>> sources;
+    std::unique_ptr<CachedSpans> pages;
+  };
+  std::unique_ptr<DecodeFiles> decodeFiles;
+  void openDecodeFiles();
   std::vector<std::function<void()>> checks;
   std::vector<Size> sizes;
   std::vector<Block> blocks;
@@ -495,6 +515,7 @@ struct ExpertStore::Impl {
     uint32_t block = kNoSlot;
     std::vector<uint32_t> experts;
     ExpertStoreStats::Use *use = nullptr;
+    uint64_t pieceBytes = kAheadPieceBytes;
   } plan;
 
   // A load and release(), restore(), releaseAboveFloor() or growTowardCap(),
@@ -649,10 +670,40 @@ const ExpertStore::Impl::Group &ExpertStore::Impl::addGroup(Reads &reads, uint32
   return group;
 }
 
-void ExpertStore::Impl::readPiece(const Group &group, const Piece &piece) const {
+void ExpertStore::Impl::openDecodeFiles() {
+  auto files = std::make_unique<DecodeFiles>();
+  files->planes.resize(blocks.size());
+  std::vector<CachedSpans::Span> spans;
+  for (uint32_t index = 0; index < blocks.size(); ++index) {
+    const Size &size = sizes[blocks[index].size];
+    const ExpertChunkLayout &layout = size.chunkLayout;
+    if (layout.first(layout.floorChunks) == uint64_t{size.blocks} * shape.experts) continue;
+    // Use the same byte ranges as staging, without reading or assigning slots.
+    Reads reads;
+    const Group &all = addGroup(reads, index, 0, shape.experts, 0, places, kLoadStepBytes);
+    for (uint32_t z = 0; z < 3; ++z)
+      for (uint32_t p = 0; p < 3; ++p) {
+        const Run &run = all.runs[z][p];
+        if (!run.file) continue;
+        auto [entry, first] = files->sources.try_emplace(run.file);
+        if (first) entry->second = reopenWeightSource(*run.file, WeightReads::Cached);
+        if (!entry->second) continue;
+        files->planes[index][z][p] = entry->second.get();
+        spans.push_back({entry->second.get(), run.offset, run.bytes});
+      }
+  }
+  if (spans.empty()) return;
+  files->pages = std::make_unique<CachedSpans>(std::move(spans), TableFileCache::On, expertCacheSampler(places.bytes()));
+  decodeFiles = std::move(files);
+}
+
+void ExpertStore::Impl::readPiece(const Group &group, const Piece &piece, bool cached) const {
   const Run &run = group.runs[piece.z][piece.p];
   const std::span<uint8_t> to{static_cast<uint8_t *>(staging.contents()) + run.at + piece.from, piece.to - piece.from};
-  if (run.file) return run.file->readFile(run.offset + piece.from, to);
+  if (run.file) {
+    const WeightSource *alternate = cached ? decodeFiles->planes[group.block][piece.z][piece.p] : nullptr;
+    return (alternate ? alternate : run.file)->readFile(run.offset + piece.from, to);
+  }
   const ProjectionLayout &projection = sizes[blocks[group.block].size].layout[piece.z];
   readRepackRows(blocks[group.block].experts.projections[piece.z],
                  uint64_t{group.expert} * projection.rows + piece.from / projection.rowBytes,
@@ -665,7 +716,7 @@ void ExpertStore::Impl::readPiece(const Group &group, const Piece &piece) const 
 // left, up to `capacity` in all, each projection's runs of consecutive
 // experts in consecutive places in reads of at most kLoadStepBytes. It
 // writes their repack's jobs and grid.
-void ExpertStore::Impl::stage(uint32_t index, uint32_t capacity, ExpertStoreStats::Use &use) {
+void ExpertStore::Impl::stage(uint32_t index, uint32_t capacity, ExpertStoreStats::Use &use, bool decode) {
   std::ranges::fill(taken, uint8_t{0});
   now.groups.clear();
   now.pieces.clear();
@@ -754,10 +805,13 @@ void ExpertStore::Impl::stage(uint32_t index, uint32_t capacity, ExpertStoreStat
     }
     at += count;
   }
+  // Sample once per batch, outside the workers. A read ahead has its own
+  // groups and always uses the original files, even for the same block.
+  const bool cached = decodeFiles && decodeFiles->pages->cached() && decode;
   std::atomic<uint64_t> bytes = 0;
   readers->run(now.pieces.size(), [&](size_t task) {
     const Piece &piece = now.pieces[task];
-    readPiece(now.groups[piece.group], piece);
+    readPiece(now.groups[piece.group], piece, cached);
     bytes += piece.to - piece.from;
   });
   use.readBytes += bytes;
@@ -800,7 +854,9 @@ std::span<const uint32_t> ExpertStore::Impl::predictedExperts(uint32_t rows, con
 
 // Plans a read-ahead of block `index`'s experts `experts` (most likely
 // first), which the step's `then` starts (startAhead).
-void ExpertStore::Impl::planAhead(uint32_t index, std::span<const uint32_t> experts, ExpertStoreStats::Use &use) {
+void ExpertStore::Impl::planAhead(uint32_t index, std::span<const uint32_t> experts, ExpertStoreStats::Use &use,
+                                  uint64_t pieceBytes) {
+  plan.pieceBytes = pieceBytes;
   plan.block = index;
   plan.experts.assign(experts.begin(), experts.end());
   plan.use = &use;
@@ -824,7 +880,7 @@ void ExpertStore::Impl::startAhead() {
       if (place == places.count) break;
       // Expert after expert, so that the experts a round finds read whole
       // are the likeliest; a piece starts on a page and so ends on one.
-      addGroup(ahead.reads, plan.block, expert, 1, place++, places, kAheadPieceBytes);
+      addGroup(ahead.reads, plan.block, expert, 1, place++, places, plan.pieceBytes);
     }
     const uint32_t block = std::exchange(plan.block, kNoSlot);
     if (ahead.reads.groups.empty()) return;
@@ -1171,7 +1227,7 @@ void ExpertStore::Impl::load(uint32_t index, LoadUse loadUse, uint32_t rows, boo
     }
     // The read-ahead halts: its readers take no more pieces.
     if (ahead.batch) readers->halt(*ahead.batch);
-    stage(index, roundPlaces(rows), use);
+    stage(index, roundPlaces(rows), use, loadUse == LoadUse::Decode && cycleLoad(rows));
     // Once the round is staged, what comes next is read ahead while the GPU
     // repacks it: the load's experts still waiting, else the next block's
     // likely experts.
@@ -1187,8 +1243,13 @@ void ExpertStore::Impl::load(uint32_t index, LoadUse loadUse, uint32_t rows, boo
     // last repack (readBlockAhead).
     if (predicted) {
       std::vector<uint32_t> experts;
-      for (const uint32_t expert : predictedExperts(rows, routed))
-        if (blocks[index + 1].slot[expert] == kNoSlot) experts.push_back(expert);
+      for (const uint32_t expert : predictedExperts(rows, routed)) {
+        if (blocks[index + 1].slot[expert] != kNoSlot) continue;
+        experts.push_back(expert);
+        // Further guesses compete with demand reads on decode. A short
+        // prefill can overlap more reads and keeps the full prediction.
+        if (loadUse == LoadUse::Decode) break;
+      }
       planAhead(index + 1, experts, use);
     }
   } catch (const std::exception &error) {
@@ -1208,7 +1269,8 @@ void ExpertStore::Impl::readBlockAhead(uint32_t index, LoadUse use) {
   std::vector<uint32_t> experts;
   for (const uint32_t expert : everyExpert)
     if (blocks[index].slot[expert] == kNoSlot) experts.push_back(expert);
-  planAhead(index, experts, counters.uses[static_cast<size_t>(use)]);
+  planAhead(index, experts, counters.uses[static_cast<size_t>(use)],
+            use == LoadUse::Prefill ? kPrefillPieceBytes : kAheadPieceBytes);
 }
 
 ExpertStore::ExpertStore(metal::MetalBackend &backend, StreamedBlocks streamed, ops::MoeShape shape,
@@ -1342,6 +1404,7 @@ ExpertStore::ExpertStore(metal::MetalBackend &backend, StreamedBlocks streamed, 
     size.ownerExpert.assign(size.slots, kNoSlot);
   }
   impl.places = stagingOf(geometry, shape);
+  if (options.fileCache) impl.openDecodeFiles();
   impl.taken.assign(impl.places.count, 0);
   impl.staging = backend.allocateBuffer(impl.places.bytes() + geometry.metadataBytes,
                                         metal::BufferStorage::Shared, "experts/staging");
