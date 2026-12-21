@@ -7,7 +7,8 @@
 //                             [prefill=R[,R...]|rows=R[,R...]]
 // One segment per format and width, up to three (four for prefill), each a multiple of 64 columns.
 // Fused segments take no epilogue. SPLASH_GLIMMER_INT8_PREFILL=1 takes Muse Glimmer 1.5's walks on the int8 prefill
-// tile (Projection::enableGlimmerFormats) where the weights' formats have one.
+// tile (Projection::enableGlimmerFormats) where the weights' formats have one; GGUF_PROJECTION_Q4K=pairs keeps a Q4_K
+// block's eight scale and minimum pairs.
 // With rows=, it times a decode step's tiles at those row counts alone, up to a step's most rows (512): the matrix tile
 // at each, the staged tile and its row groups up to the device's most (ops::stagedRowGroups), and past 32 rows the bf16
 // prefill tile (prefill) beside them; a gate/up pair takes at most 64 rows. mix and low are a hyper-connection
@@ -300,7 +301,10 @@ int main(int argc, char **argv) {
         if (f == FMT_COUNT || !n || n % GGUF_TILE_COLUMNS || !K || K % 64)
           throw std::invalid_argument("bad segment " + formats[i]);
         auto native = makeNative(f, n, K, rng);
-        if (prefill && f == Q4K) uniformQ4K(native);
+        // Glimmer's own checkpoint repeats one pair a Q4_K block; GGUF_PROJECTION_Q4K=pairs keeps eight, as other
+        // Q4_K files hold them (Glimmer's K-quant walk).
+        const char *q4k = std::getenv("GGUF_PROJECTION_Q4K");
+        if (prefill && f == Q4K && !(q4k && std::string(q4k) == "pairs")) uniformQ4K(native);
         images.push_back({f, n, N, repack(f, native, n, K, nullptr)});
         N += n;
         for (const std::vector<uint8_t> *plane : {&images.back().planes.w0, &images.back().planes.w1,
@@ -358,8 +362,9 @@ int main(int argc, char **argv) {
         if (!logits && ring.front().q4kPrefill() && policy.tile == LinearTile::GgufMatrix)
           cases.push_back({"R" + std::to_string(rows), "matrix", Linear::plan(w, policy, destination), true, {}});
         const bool regular = std::ranges::all_of(images, [](const Image &i) { return quant_prefill_int8_format(i.format); });
-        if (!logits && (regular || ring.front().q4kPrefill())) {
-          const LinearConfig int8{.tile = LinearTile::GgufPrefillInt8};
+        if (!logits && (regular || ring.front().q4kPrefill() || (ring.front().glimmerFormats() & GlimmerKQuant))) {
+          const LinearConfig int8{.tile = LinearTile::GgufPrefillInt8,
+                                  .int8Sixteens = ring.front().glimmerKQuantSixteens()};
           cases.push_back({"R" + std::to_string(rows), "prefill int8", Linear::plan(w, int8, FloatOutput::BFloat16),
                            int8 == policy, {}});
           cases.push_back({"R" + std::to_string(rows), "int8 codes", Linear::plan(w, int8, FloatOutput::BFloat16),
@@ -563,14 +568,14 @@ int main(int argc, char **argv) {
         if (c.codes) {
           CommandGraph prepare;
           addGgufPrefillInt8Quantize(prepare, input, scratch.input, scratch.sums, K, c.plan.workload().rows,
-                                     c.plan.storageRows(), ring.front().packedInt8());
+                                     c.plan.storageRows(), ring.front().int8Order());
           static_cast<void>(backend.submitCommandAsync(prepare.dispatches()).wait());
         }
         const LinearBuffers b{.input = input, .output = output,
                               .residual = epilogue == LinearEpilogue::Residual || epilogue == LinearEpilogue::HyperMix
                                               ? residual : MetalBuffer{},
                               .gateScratch = gate, .scratch = scratch,
-                              .prepared = c.codes ? PreparedInput{input, LinearInput::Int8, ring.front().packedInt8()}
+                              .prepared = c.codes ? PreparedInput{input, LinearInput::Int8, ring.front().int8Order()}
                                           : c.plan.input() == LinearInput::Table16 ? table
                                                                                    : PreparedInput{}};
         const uint32_t step = epilogue == LinearEpilogue::GateUp ? 2 : 1;
