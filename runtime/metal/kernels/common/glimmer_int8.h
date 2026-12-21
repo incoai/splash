@@ -468,10 +468,20 @@ template <class D> inline void glimmer_kq_table(threadgroup uint *table, uint in
   for (uint i = index; i < D::Table; i += threads) table[i] = D::entry(i);
   threadgroup_barrier(mem_flags::mem_threadgroup);
 }
+// Whether glimmer_kq_tile publishes a group's coefficients in the half of the stage of its parity (IQ3_XXS, IQ2_XXS).
+template <class D> struct GlimmerParity {
+  static constant constexpr bool value = false;
+};
+template <> struct GlimmerParity<GlimmerIQ3XXS> {
+  static constant constexpr bool value = true;
+};
+template <> struct GlimmerParity<GlimmerIQ2XXS> {
+  static constant constexpr bool value = true;
+};
 // Stage words a simdgroup: the 32 columns' two block coefficients, and the mins' halves (4 words a column) and
-// factors; Q2_K's d, sc, 16 mins' halves (8 words a column) and factors.
+// factors; GlimmerParity's coefficients twice; Q2_K's d, sc, 16 mins' halves (8 words a column) and factors.
 template <class D> struct GlimmerStage {
-  static constant constexpr uint words = D::Mins ? 224 : 64;
+  static constant constexpr uint words = D::Mins ? 224 : GlimmerParity<D>::value ? 128 : 64;
 };
 template <> struct GlimmerStage<GlimmerQ2K> {
   static constant constexpr uint words = 352;
@@ -544,11 +554,16 @@ inline void glimmer_kq_tile(device const char *codes, device const float2 *scale
   const ulong first = ulong(tile.y) * groups;
   device const uint4 *left = (device const uint4 *)codes + first * 128 + xy.y + 8 * x;
   device const uint4 *scale = (device const uint4 *)scales + first * 16 + xy.y;
-  threadgroup const float4 *runs = (threadgroup const float4 *)stage;
   float sums[2][16] = {};
   for (uint g = 0; g < groups; ++g) {
     const float4 sa = as_type<float4>(scale[ulong(g) * 16]);
     const ulong record = base + ulong(2 * g) * T;
+    // IQ3_XXS and IQ2_XXS publish a group's coefficients in the half of the stage of its parity (GlimmerParity). In
+    // one place for every group, shader validation (64-core M5 Ultra, macOS 27) gave their bf16 kernels' 2,048-row
+    // grids single 32-input blocks of a column with another coefficient, also with threadgroup barriers in place of
+    // the simdgroup ones, in every run; without validation every run was right.
+    threadgroup uint *coefficients = stage + (GlimmerParity<D>::value ? 64 * (g & 1) : 0);
+    threadgroup const float4 *runs = (threadgroup const float4 *)coefficients;
     const GlimmerBlocks own = D::blocks(w0, w1, meta, col + lane, g, k);
     float4 s0a, s0b, s1a, s1b;
 #pragma unroll
@@ -582,8 +597,8 @@ inline void glimmer_kq_tile(device const char *codes, device const float2 *scale
       }
       if (!h) {
         simdgroup_barrier(mem_flags::mem_threadgroup);
-        stage[lane] = as_type<uint>(own.s0);
-        stage[32 + lane] = as_type<uint>(own.s1);
+        coefficients[lane] = as_type<uint>(own.s0);
+        coefficients[32 + lane] = as_type<uint>(own.s1);
         simdgroup_barrier(mem_flags::mem_threadgroup);
         s0a = runs[x]; s0b = runs[x + 4]; s1a = runs[8 + x]; s1b = runs[12 + x];
       }
