@@ -151,7 +151,8 @@ struct BlockIndexer final {
   // and, from them, their bitmaps, in batches of the score scratch's
   // scoreRows rows.
   static void addSelect(metal::CommandGraph &graph, metal::MetalBuffer queries, metal::MetalBuffer scores,
-                        uint32_t scoreRows, metal::MetalBuffer mask, const IndexerSequence &sequence);
+                        uint32_t scoreRows, metal::MetalBuffer mask, const IndexerSequence &sequence,
+                        bool smallSelect = false);
   // A verify step's pool: each of its rows that completes a block pools it
   // from its path into its block key (bf16 rows of BLOCK_INDEXER_DIMENSION,
   // a row per row of the step); none goes into the index.
@@ -189,12 +190,13 @@ struct BlockIndexer final {
   // shards its radix passes across GPU cores.
   static void addTreeSelect(metal::CommandGraph &graph, metal::MetalBuffer queries, metal::MetalBuffer blockKeys,
                             metal::MetalBuffer scores, metal::MetalBuffer mask, metal::MetalBuffer rowMasks,
-                            const IndexerTreeRows &rows, metal::MetalBuffer selectScratch = {});
+                            const IndexerTreeRows &rows, metal::MetalBuffer selectScratch = {},
+                            bool smallSelect = false);
   // The selection passes of addTreeSelect alone, over scores a row already
   // holds: each row's bitmap and row mask, sharded as addTreeSelect's are.
   static void addTreeRank(metal::CommandGraph &graph, metal::MetalBuffer scores, metal::MetalBuffer mask,
                           metal::MetalBuffer rowMasks, const IndexerTreeRows &rows,
-                          metal::MetalBuffer selectScratch = {});
+                          metal::MetalBuffer selectScratch = {}, bool smallSelect = false);
   // A sequence's pending keys of one layer after its first `retained` rows
   // from `firstPosition`, of which `keys` holds the raw keys: those of the
   // block they leave open, from `keys` and `pendingIn`, its pending keys

@@ -1152,8 +1152,11 @@ struct Run final {
 // in parts or, on Apple9, in tiles and without INT8 queries.
 ops::AttentionCalibration rowOf(const metal::MetalBackend &backend, const Case &data, const Run &how) {
   if (how.step == ops::StepKind::Decode) return kApple10On32Cores;
-  ops::AttentionCalibration row = test::onCores(
-      backend.capabilities().gpuClass() == GpuClass::Apple9 ? ops::kApple9Attention : kApple10Row, how.cores);
+  const GpuClass gpuClass = backend.capabilities().gpuClass();
+  ops::AttentionCalibration row = test::onCores(gpuClass == GpuClass::Apple9 || gpuClass == GpuClass::Apple8
+                                                     ? ops::kApple9Attention
+                                                     : kApple10Row,
+                                                 how.cores);
   if (how.passPages) {
     row.chunkPassBytes = *how.passPages * 2 * kv::kPageTokens * data.layout.dataBytesPerTokenHead();
     if (row.int8QueriesFromPages != ops::kNever) row.int8QueriesFromPages = 1;

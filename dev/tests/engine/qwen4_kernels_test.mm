@@ -1082,6 +1082,12 @@ bool preciseRopeKernels(MetalBackend &backend) {
   return backend.capabilities().gpuClass() == splash::GpuClass::Apple8;
 }
 
+// Apple8's pipelines cap the block indexer's select kernels below 1,024
+// threads: its selections run the 512-thread variants (KernelCalibration::blockIndexerSmallSelect).
+bool smallSelectKernels(MetalBackend &backend) {
+  return backend.capabilities().gpuClass() == splash::GpuClass::Apple8;
+}
+
 // Pools a lane's tokens [from, from + rows) as a prefill step of one lane
 // does from the step's keys and the lane's pending keys, which it then
 // replaces with the step's.
@@ -1218,7 +1224,7 @@ void qsaTest(MetalBackend &backend, QsaCase c) {
                                 rowsOfLane(keys, D * 2), lane[l].pending[0]},
                                keyNorm, invFreqBuffer, ropeScale, sequence, preciseRopeKernels(backend));
     ops::BlockIndexer::addSelect(graph, rowsOfLane(queries, H * D * 2), scores, scoreRows,
-                                 rowsOfLane(mask, uint64_t{words} * 4), sequence);
+                                 rowsOfLane(mask, uint64_t{words} * 4), sequence, smallSelectKernels(backend));
   }
   run(backend, graph);
 
@@ -1489,7 +1495,7 @@ QsaTreeResult qsaTreeStep(MetalBackend &backend, std::span<const QsaTreeLane> la
       {blockRecords, counts, kLaneRecords, result.keys, stateTable, kQsaPendingOffset}, result.blockKeys,
       weights.keyNorm, weights.invFreq, 1.0F, treeRowsOf, preciseRopeKernels(backend));
   ops::BlockIndexer::addTreeSelect(graph, result.queries, result.blockKeys, result.scores, result.mask,
-                                   result.rowMasks, treeRowsOf);
+                                   result.rowMasks, treeRowsOf, MetalBuffer{}, smallSelectKernels(backend));
   if (!paths.empty()) {
     for (uint32_t l = 0; l < lanes.size(); ++l)
       result.pendingAfter.push_back(upload(backend, qsaState(std::vector<uint16_t>(kQsaPendingBytes / 2, 0))));
@@ -2354,13 +2360,15 @@ void qsaScratchCoversWindow(MetalBackend &backend) {
       try {
         if (firsts.size() == 1)
           ops::BlockIndexer::addSelect(graph, s.qsaQueries, s.qsaScores, s.scoreRows, s.qsaMask,
-                                       {rows, firsts[0], table, 0, 512, s.maskWords, s.scoreStride});
+                                       {rows, firsts[0], table, 0, 512, s.maskWords, s.scoreStride},
+                                       smallSelectKernels(backend));
         else
           ops::BlockIndexer::addTreeSelect(
               graph, s.qsaQueries, s.qsaBlockKeys, s.qsaScores, s.qsaMask, s.qsaRowMasks,
               {upload(backend, blocks), upload(backend, std::vector<ops::TreeRow>(blocks.size() * rows)),
                static_cast<uint32_t>(blocks.size()) * rows, rows, firsts, {ops::laneTable({tables}), 0}, 512,
-               s.maskWords, s.scoreStride});
+               s.maskWords, s.scoreStride},
+              MetalBuffer{}, smallSelectKernels(backend));
       } catch (const std::invalid_argument &) {
         return false;
       }
@@ -2505,7 +2513,8 @@ void qsaSelectRefusesNarrowScratch(MetalBackend &backend) {
   const auto refused = [&](uint32_t maskWords, uint32_t scoreStride) {
     CommandGraph graph;
     try {
-      ops::BlockIndexer::addSelect(graph, any, any, 8, any, {8, 4092, any, 0, 512, maskWords, scoreStride});
+      ops::BlockIndexer::addSelect(graph, any, any, 8, any, {8, 4092, any, 0, 512, maskWords, scoreStride},
+                                   smallSelectKernels(backend));
     } catch (const std::invalid_argument &error) {
       return std::string(error.what()) == "indexer scores or bitmaps narrower than the rows' history" && graph.empty();
     }
@@ -2567,7 +2576,8 @@ void qsaShardedRank(MetalBackend &backend, const std::string &name, std::span<co
     CommandGraph graph;
     ops::BlockIndexer::addTreeRank(graph, scoreBuffer, mask, rowMasks, treeRows,
                                    sharded ? scratch(backend, uint64_t{rows} * ops::BlockIndexer::selectScratchRowBytes())
-                                           : MetalBuffer{});
+                                           : MetalBuffer{},
+                                   smallSelectKernels(backend));
     const size_t dispatches = graph.dispatches().size();
     run(backend, graph);
     return Ranked{download<uint32_t>(mask, uint64_t{rows} * words), download<uint32_t>(rowMasks, rows), dispatches};

@@ -414,6 +414,9 @@ struct KernelCalibration final {
   // Apple8's fast cos/sin are off by up to 4e-2 at long-context RoPE angles,
   // where the tables must stay within 1e-6: its RoPE takes precise trig.
   bool preciseRope = false;
+  // Apple8's pipelines cap the block indexer's select kernels below the 1,024
+  // threads they ask: its selections run the 512-thread variants.
+  bool blockIndexerSmallSelect = false;
 
   [[nodiscard]] static KernelCalibration of(const DeviceCapabilities &device) noexcept;
 };
@@ -1109,10 +1112,10 @@ inline KernelCalibration KernelCalibration::of(const DeviceCapabilities &device)
             : cores >= kApple10LargeGpuCores ? kApple10LargeProjection
                                               : kApple10Projection,
             kApple10FloatTile, kApple10DenseTile, attention, moe, kApple10Draft, kApple10Gdn, kHyperNorm,
-            kApple10MessageGate, device.memoryBytesPerSecond, false};
+            kApple10MessageGate, device.memoryBytesPerSecond, false, false};
   return {cores, lanes, kApple9Projection, cores <= kApple9SmallGpuCores ? kApple9SmallFloatTile : kApple9FloatTile,
           kApple9DenseTile, attention, moe, kApple10Draft, kApple9Gdn, kHyperNorm, kApple9MessageGate,
-          device.memoryBytesPerSecond, gpu == GpuClass::Apple8};
+          device.memoryBytesPerSecond, gpu == GpuClass::Apple8, gpu == GpuClass::Apple8};
 }
 
 } // namespace splash::ops

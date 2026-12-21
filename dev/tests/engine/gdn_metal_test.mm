@@ -1263,9 +1263,11 @@ void bufferExtents(MetalBackend &backend, const GdnShape &shape, bool float32,
 
 void run(const std::string &metallib) {
   MetalBackend backend(metallib);
-  // Apple9 has no accelerators, whose kernels compute nothing there.
+  // Apple9 and Apple8 have no accelerators, whose kernels compute nothing there.
   std::vector<GdnPrefillPlan> blocks{kAluBlocks};
-  if (backend.capabilities().gpuClass() != splash::GpuClass::Apple9) blocks.push_back(kAcceleratorBlocks);
+  if (backend.capabilities().gpuClass() != splash::GpuClass::Apple9 &&
+      backend.capabilities().gpuClass() != splash::GpuClass::Apple8)
+    blocks.push_back(kAcceleratorBlocks);
   std::vector<GdnPrefillPlan> plans{kTokenScan};
   plans.insert(plans.end(), blocks.begin(), blocks.end());
   for (const GdnShape &shape : splash::test::familyGdnShapes()) {

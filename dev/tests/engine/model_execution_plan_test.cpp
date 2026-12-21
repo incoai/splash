@@ -1414,20 +1414,20 @@ int main() {
     checkLaneScratch(loadedModel<model::MuseGlimmerWeights>());
     // Decode arenas: a layer's transient tensors share one region by phase (TargetArena), and the draft
     // selector's partial ids and values are sized for its most shards (32), two buffers of four lanes' 28 positions.
-    checkArenasHoldTheirLanes("Qwen3.8-27B", loadedModel<model::Qwen3_8Weights>(), {137'478'144, 120'586'240},
+    checkArenasHoldTheirLanes("Qwen3.8-27B", loadedModel<model::Qwen3_8Weights>(), {137'379'840, 120'487'936},
                               {464'830'464, 447'807'488, 447'807'488});
-    checkArenasHoldTheirLanes("Qwen3.6-35B-A3B", loadedModel<model::Qwen3_6MoeWeights>(), {109'101'056, 101'957'632},
+    checkArenasHoldTheirLanes("Qwen3.6-35B-A3B", loadedModel<model::Qwen3_6MoeWeights>(), {109'002'752, 101'859'328},
                               {299'270'144, 230'572'032, 230'572'032});
-    checkArenasHoldTheirLanes("Qwen3.6-35B-A3B of oQh experts", trellisExperts(), {109'068'288, 101'924'864},
+    checkArenasHoldTheirLanes("Qwen3.6-35B-A3B of oQh experts", trellisExperts(), {108'969'984, 101'826'560},
                               {320'536'576, 302'956'544, 302'956'544});
     // PLE and the mixer share their row buffers with the block scores,
     // saving one 40 MiB stream and the 64 MiB + 32 KiB score matrix.
     checkArenasHoldTheirLanes("Qwen3.8-Flash-Next", loadedModel<model::Qwen4ExpWeights>(),
-                              {136'413'184, 127'827'968}, {678'051'840, 560'889'856, 560'889'856});
+                              {136'314'880, 127'729'664}, {678'051'840, 560'889'856, 560'889'856});
     checkArenasHoldTheirLanes("Inkling-2-Mini", loadedModel<model::Inkling2LoopWeights>(),
-                              {148'275'200, 143'900'672}, {470'155'264, 382'812'160, 382'812'160});
+                              {148'176'896, 143'802'368}, {470'155'264, 382'812'160, 382'812'160});
     checkArenasHoldTheirLanes("Muse-Glimmer-1.5-30B", loadedModel<model::MuseGlimmerWeights>(),
-                              {124'043'264, 104'136'704}, {481'427'456, 461'520'896, 461'520'896});
+                              {123'944'960, 104'038'400}, {481'427'456, 461'520'896, 461'520'896});
     checkShardedSelectionScratch();
     checkTargetArenaTransientAliasing("Qwen3.8-27B", loadedModel<model::Qwen3_8Weights>());
     checkTargetArenaTransientAliasing("Qwen3.6-35B-A3B", loadedModel<model::Qwen3_6MoeWeights>());

@@ -133,7 +133,8 @@ void BlockIndexer::addPool(metal::CommandGraph &graph, const IndexerSequenceBloc
 }
 
 void BlockIndexer::addSelect(metal::CommandGraph &graph, metal::MetalBuffer queries, metal::MetalBuffer scores,
-                             uint32_t scoreRows, metal::MetalBuffer mask, const IndexerSequence &sequence) {
+                             uint32_t scoreRows, metal::MetalBuffer mask, const IndexerSequence &sequence,
+                             bool smallSelect) {
   BlockIndexerSequenceParams params = sequenceParams(sequence);
   if (!scoreRows || !sequence.topBlocks || !sequence.maskWords) throw std::invalid_argument("invalid indexer selection");
   const auto blocks = static_cast<uint32_t>(completeBlocks(sequence.firstPosition, sequence.rows));
@@ -160,8 +161,9 @@ void BlockIndexer::addSelect(metal::CommandGraph &graph, metal::MetalBuffer quer
     score("block_indexer_score", params.rows / BLOCK_INDEXER_PREFILL_ROWS);
     score("block_indexer_score_small",
           (params.rows % BLOCK_INDEXER_PREFILL_ROWS + BLOCK_INDEXER_SCORE_ROWS - 1) / BLOCK_INDEXER_SCORE_ROWS);
-    graph.add("block_indexer_select", {scores, mask}, params, {params.rows, 1, 1},
-              {BLOCK_INDEXER_SELECT_THREADS, 1, 1});
+    graph.add(smallSelect ? "block_indexer_select_small" : "block_indexer_select", {scores, mask}, params,
+              {params.rows, 1, 1},
+              {smallSelect ? BLOCK_INDEXER_SELECT_SMALL_THREADS : BLOCK_INDEXER_SELECT_THREADS, 1, 1});
   }
 }
 
@@ -251,7 +253,7 @@ std::pair<uint32_t, uint32_t> treeHistory(const IndexerTreeRows &rows) {
 
 void BlockIndexer::addTreeSelect(metal::CommandGraph &graph, metal::MetalBuffer queries, metal::MetalBuffer blockKeys,
                                  metal::MetalBuffer scores, metal::MetalBuffer mask, metal::MetalBuffer rowMasks,
-                                 const IndexerTreeRows &rows, metal::MetalBuffer selectScratch) {
+                                 const IndexerTreeRows &rows, metal::MetalBuffer selectScratch, bool smallSelect) {
   const BlockIndexerTreeParams params = treeParams(rows);
   const auto [history, blocks] = treeHistory(rows);
   if (rows.scoreStride < blocks) throw std::invalid_argument("indexer scores narrower than the rows' history");
@@ -266,12 +268,13 @@ void BlockIndexer::addTreeSelect(metal::CommandGraph &graph, metal::MetalBuffer 
             {std::move(queries), std::move(blockKeys), rows.tree, rows.laneRows, scores}, params,
             {scoreGroups(params.lanes, historyTiles) + 1, 1, params.lanes}, {BLOCK_INDEXER_SCORE_THREADS, 1, 1});
   graph.addresses(rows.index.tables);
-  addTreeRank(graph, std::move(scores), std::move(mask), std::move(rowMasks), rows, std::move(selectScratch));
+  addTreeRank(graph, std::move(scores), std::move(mask), std::move(rowMasks), rows, std::move(selectScratch),
+              smallSelect);
 }
 
 void BlockIndexer::addTreeRank(metal::CommandGraph &graph, metal::MetalBuffer scores, metal::MetalBuffer mask,
                                metal::MetalBuffer rowMasks, const IndexerTreeRows &rows,
-                               metal::MetalBuffer selectScratch) {
+                               metal::MetalBuffer selectScratch, bool smallSelect) {
   BlockIndexerTreeParams params = treeParams(rows);
   if (!rows.topBlocks || !rows.maskWords) throw std::invalid_argument("invalid indexer selection");
   const auto [history, blocks] = treeHistory(rows);
@@ -296,10 +299,12 @@ void BlockIndexer::addTreeRank(metal::CommandGraph &graph, metal::MetalBuffer sc
     graph.add("block_indexer_select_gather_tree", {scores, rows.tree, rows.laneRows, mask, selectScratch}, params,
               {params.select_shards, rows.laneCap, params.lanes}, {BLOCK_INDEXER_SELECT_SHARD_THREADS, 1, 1});
   }
-  const uint32_t selectThreads =
-      params.select_shards > 1 ? BLOCK_INDEXER_SELECT_SHARD_THREADS : BLOCK_INDEXER_SELECT_THREADS;
+  const bool small = smallSelect && params.select_shards <= 1;
+  const uint32_t selectThreads = params.select_shards > 1 ? BLOCK_INDEXER_SELECT_SHARD_THREADS
+                                   : small               ? BLOCK_INDEXER_SELECT_SMALL_THREADS
+                                                         : BLOCK_INDEXER_SELECT_THREADS;
   metal::MetalBuffer scratchBinding = params.select_shards > 1 ? std::move(selectScratch) : scores;
-  graph.add("block_indexer_select_tree",
+  graph.add(small ? "block_indexer_select_tree_small" : "block_indexer_select_tree",
             {scores, rows.tree, rows.laneRows, std::move(mask), std::move(rowMasks), std::move(scratchBinding)},
             params, {rows.laneCap, params.lanes, 1}, {selectThreads, 1, 1});
 }

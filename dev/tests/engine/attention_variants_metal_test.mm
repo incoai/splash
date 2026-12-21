@@ -254,7 +254,8 @@ Case makeCase(metal::MetalBackend &backend, kv::Format format, bool int8Queries,
             HostKvExtents(backend, layoutOf(format, kLayer + 1), spread.extentPages, spread.extents),
             {}, {}, {}, 0, kFamily.sinks ? zeroed(backend, kQueryHeads * sizeof(float)) : metal::MetalBuffer{}};
   data.layer = data.pool.layer(kLayer);
-  data.parts = backend.capabilities().gpuClass() != GpuClass::Apple9;
+  data.parts = backend.capabilities().gpuClass() != GpuClass::Apple9 &&
+               backend.capabilities().gpuClass() != GpuClass::Apple8;
   for (uint32_t head = 0; kFamily.sinks && head < kQueryHeads; ++head)
     contents<float>(data.sinks)[head] = sinkOf(head);
   const bool quantized = format == kv::Format::Int8;

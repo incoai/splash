@@ -697,6 +697,7 @@ INDEXER_SCORE_TREE_KERNEL(block_indexer_score_tree16, SPLASH_TARGET_VERIFY_ROWS)
 // BLOCK_INDEXER_TILE_SLACK blocks past its own).
 constant constexpr uint kSelectBits = 12;
 constant constexpr uint kSelectThreads = BLOCK_INDEXER_SELECT_THREADS;
+constant constexpr uint kSelectSmallThreads = BLOCK_INDEXER_SELECT_SMALL_THREADS;
 // The most of the first pass's threshold bin's scores the select gathers:
 // as many, in a multiple of 128, as keep its scratch (IndexerSelectScratch)
 // within the 32 KiB of threadgroup memory a threadgroup has; 2,048 would take
@@ -962,6 +963,23 @@ kernel void block_indexer_select(device const float *scores [[buffer(0)]],
                                      min(p.mask_words, (complete + BLOCK_INDEXER_TILE_SLACK) / 32 + 1),
                                      mask + (ulong(p.row_offset) + row) * p.mask_words, p.top_blocks, scratch, tid,
                                      lane, sg);
+}
+
+// block_indexer_select with the threads Apple8's pipelines hold (kSelectSmallThreads).
+kernel void block_indexer_select_small(device const float *scores [[buffer(0)]],
+                                       device uint *mask [[buffer(1)]],
+                                       constant BlockIndexerSequenceParams &p [[buffer(2)]],
+                                       uint row [[threadgroup_position_in_grid]],
+                                       uint tid [[thread_index_in_threadgroup]],
+                                       uint lane [[thread_index_in_simdgroup]],
+                                       uint sg [[simdgroup_index_in_threadgroup]]) {
+  threadgroup IndexerSelectScratch scratch;
+  if (row >= p.rows) return;
+  const uint complete = (p.first_position + p.row_offset + row + 1) / kBlock;
+  indexer_select_row<kSelectSmallThreads>(scores + ulong(row) * p.score_stride, complete,
+                                          min(p.mask_words, (complete + BLOCK_INDEXER_TILE_SLACK) / 32 + 1),
+                                          mask + (ulong(p.row_offset) + row) * p.mask_words, p.top_blocks, scratch,
+                                          tid, lane, sg);
 }
 
 constant constexpr uint kShardThreads = BLOCK_INDEXER_SELECT_SHARD_THREADS;
@@ -1235,6 +1253,71 @@ kernel void block_indexer_select_tree(device const float *scores [[buffer(0)]],
   } else {
     indexer_select_row<kSelectThreads>(scores + ulong(row) * p.score_stride, complete, words, bits, p.top_blocks,
                                        scratch, tid, lane, sg);
+  }
+  threadgroup_barrier(mem_flags::mem_device);
+  if (tid) return;
+  uint attended = 0, depth = 0;
+  for (uint rest = place.ancestors; rest; rest &= rest - 1, ++depth) {
+    const uint block = (anchor + depth) / kBlock;
+    if ((bits[block / 32] >> (block % 32)) & 1u) attended |= 1u << ctz(rest);
+  }
+  row_masks[row] = attended;
+  const uint first = anchor / kBlock;
+  for (uint w = first / 32; w < min(words, (slot + 1) / kBlock / 32 + 1); ++w)
+    bits[w] &= w == first / 32 ? (1u << (first % 32)) - 1u : 0u;
+  for (uint rest = attended; rest; rest &= rest - 1) {
+    const uint block = (anchor + ctz(rest)) / kBlock;
+    bits[block / 32] |= 1u << (block % 32);
+  }
+}
+
+// block_indexer_select_tree with the threads Apple8's pipelines hold
+// (kSelectSmallThreads) in its unsharded path.
+kernel void block_indexer_select_tree_small(device const float *scores [[buffer(0)]],
+                                            device const SplashTreeRow *tree [[buffer(1)]],
+                                            device const SplashLaneRows *lane_rows [[buffer(2)]],
+                                            device uint *mask [[buffer(3)]],
+                                            device uint *row_masks [[buffer(4)]],
+                                            device uchar *select_scratch [[buffer(5)]],
+                                            constant BlockIndexerTreeParams &p [[buffer(6)]],
+                                            uint2 group [[threadgroup_position_in_grid]],
+                                            uint tid [[thread_index_in_threadgroup]],
+                                            uint lane [[thread_index_in_simdgroup]],
+                                            uint sg [[simdgroup_index_in_threadgroup]]) {
+  threadgroup IndexerSelectScratch scratch;
+  const uint batch = group.y;
+  if (!indexer_lane(batch, p.lanes)) return;
+  const SplashLaneRows rows = lane_rows[batch];
+  if (group.x >= rows.rows) return;
+  const uint row = rows.first + group.x, anchor = p.first_position[batch], slot = anchor + group.x;
+  const SplashTreeRow place = tree[row];
+  const uint complete = (anchor + place.depth + 1) / kBlock;
+  const uint words = min(p.mask_words, ((slot + 1) / kBlock + BLOCK_INDEXER_TILE_SLACK) / 32 + 1);
+  device uint *bits = mask + ulong(row) * p.mask_words;
+  if (p.select_shards > 1) {
+    bool done = complete <= p.top_blocks;
+    if (!done) {
+      device uchar *row_scratch = indexer_select_row_scratch(select_scratch, row);
+      const IndexerThreshold threshold =
+          *reinterpret_cast<device const IndexerThreshold *>(row_scratch + BLOCK_INDEXER_SELECT_META_OFFSET);
+      if (threshold.all) {
+        done = true;
+      } else if (threshold.count <= kShardMaxCands) {
+        device atomic_uint *count =
+            reinterpret_cast<device atomic_uint *>(row_scratch + BLOCK_INDEXER_SELECT_COUNT_OFFSET);
+        indexer_select_candidates<kShardThreads>(
+            reinterpret_cast<device const uint2 *>(row_scratch + BLOCK_INDEXER_SELECT_CANDS_OFFSET),
+            atomic_load_explicit(count, memory_order_relaxed), int(kShardShift) - 1, threshold.bin << kShardShift,
+            (kShardBins - 1) << kShardShift, threshold.wanted, bits, scratch, tid, lane, sg);
+        done = true;
+      }
+    }
+    if (!done)
+      indexer_select_row<kShardThreads>(scores + ulong(row) * p.score_stride, complete, words, bits, p.top_blocks,
+                                        scratch, tid, lane, sg);
+  } else {
+    indexer_select_row<kSelectSmallThreads>(scores + ulong(row) * p.score_stride, complete, words, bits, p.top_blocks,
+                                            scratch, tid, lane, sg);
   }
   threadgroup_barrier(mem_flags::mem_device);
   if (tid) return;

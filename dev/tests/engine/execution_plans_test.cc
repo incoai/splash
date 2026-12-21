@@ -225,10 +225,12 @@ void int8ActivationsSetting() {
       // Apple9 scores no INT8 queries at any history; Apple10 takes them
       // from eight pages a split, which a decode lane after 16,384 tokens
       // reads.
-      const std::array sequence{sequenceOf(16384, 8)};
+      const std::array<uint32_t, 1> histories{16384};
+      const auto sequence = lanesAfter(histories);
       const auto shortQueries = [&](const ExecutionPlans &plans) {
-        return int8Queries(plans.attention(sequence, 16, layout, plans.laneAttentionWorkspace(16, layout))
-                               .splitPipeline());
+        return int8Queries(
+            plans.attention(sequence, 16, layout, plans.stepAttentionWorkspace(16, layout, 1), StepKind::Decode)
+                .splitPipeline());
       };
       require(shortQueries(on) == (family == 10) && !shortQueries(off),
               "an Apple9 plan did not keep its BF16 queries");
@@ -444,12 +446,14 @@ void apple8TakesTheApple9Row() {
                   "an Apple8 decode plan took another row than Apple9's");
     }
     if (cores > kApple9SmallGpuCores) {
-      const auto apple8Prefill =
-          apple8.attention(prefill, 16, layout, apple8.sequenceAttentionWorkspace(16, layout));
-      const auto apple9Prefill =
-          apple9.attention(prefill, 16, layout, apple9.sequenceAttentionWorkspace(16, layout));
-      const auto apple8Decode = apple8.attention(decode, 16, layout, apple8.laneAttentionWorkspace(16, layout));
-      const auto apple9Decode = apple9.attention(decode, 16, layout, apple9.laneAttentionWorkspace(16, layout));
+      const auto apple8Prefill = apple8.attention(prefill, 16, layout,
+                                                   apple8.sequenceAttentionWorkspace(16, layout), StepKind::Prefill);
+      const auto apple9Prefill = apple9.attention(prefill, 16, layout,
+                                                  apple9.sequenceAttentionWorkspace(16, layout), StepKind::Prefill);
+      const auto apple8Decode = apple8.attention(
+          decode, 16, layout, apple8.stepAttentionWorkspace(16, layout, 1), StepKind::Decode);
+      const auto apple9Decode = apple9.attention(
+          decode, 16, layout, apple9.stepAttentionWorkspace(16, layout, 1), StepKind::Decode);
       require(apple8Prefill.sequences()[0].splits < apple9Prefill.sequences()[0].splits &&
                   apple8Decode.sequences()[0].splits <= apple9Decode.sequences()[0].splits,
               "an Apple8 attention plan did not take the 128-page splits of its row");
@@ -467,8 +471,10 @@ void apple8TakesTheApple9Row() {
   DeviceCapabilities small{device(8)}, smallM3{device(9)};
   small.gpuCoreCount = smallM3.gpuCoreCount = kApple9SmallGpuCores;
   const ExecutionPlans smallApple8(small, Int8Activations::On), smallApple9(smallM3, Int8Activations::On);
-  const auto small8 = smallApple8.attention(prefill, 16, layout, smallApple8.sequenceAttentionWorkspace(16, layout));
-  const auto small9 = smallApple9.attention(prefill, 16, layout, smallApple9.sequenceAttentionWorkspace(16, layout));
+  const auto small8 = smallApple8.attention(prefill, 16, layout,
+                                            smallApple8.sequenceAttentionWorkspace(16, layout), StepKind::Prefill);
+  const auto small9 = smallApple9.attention(prefill, 16, layout,
+                                            smallApple9.sequenceAttentionWorkspace(16, layout), StepKind::Prefill);
   require(small8.sequences()[0].splits < small9.sequences()[0].splits,
           "an Apple8 prefill plan on a small Apple9 row did not keep its 128-page splits");
   require(small8.splitPipeline().find("q8q") != std::string::npos &&
