@@ -447,8 +447,9 @@ std::vector<Int8Gemm> int8Gemms(const CommandGraph &graph) {
         return d.pipelineName.starts_with("gguf_prefill_int8_" + std::string(kQuantFormats[format].name) + "_");
       };
       // Compacted uniform Q4_K (q4ku) is Q4_K's.
-      uint32_t format = d.pipelineName.starts_with("gguf_prefill_int8_q4ku_") ? GGUF_FMT_Q4K : 0;
-      while (format < GGUF_FMT_COUNT && !named(format)) ++format;
+      const bool compact = d.pipelineName.starts_with("gguf_prefill_int8_q4ku_");
+      uint32_t format = compact ? GGUF_FMT_Q4K : 0;
+      while (!compact && format < GGUF_FMT_COUNT && !named(format)) ++format;
       if (format == GGUF_FMT_COUNT) fail(d.pipelineName + ": no format of the int8 prefill tile");
       const auto &cols = params->segments.cols;
       gemms.push_back({d.pipelineName, cols[0] + cols[1] + cols[2], format, params->walk, params->stack,
@@ -2151,7 +2152,9 @@ void prefillInt8(MetalBackend &backend, const Linear &linear) {
         chunk(eligible({&t}, t.N), {&t}, LinearEpilogue::None, 65, false, "Glimmer Q4_K");
       }
       // The loader's compacted uniform Q4_K (GGUF_FMT_Q4K_UNIFORM): the same tile on its fp32 pairs, the bits of the
-      // 16-byte headers, and never Glimmer's K-quant walk.
+      // 16-byte headers, and never Glimmer's K-quant walk. Its draws leave the generator as they found it, so the
+      // cases after it see the weights and inputs they always did.
+      const std::mt19937 drawn = rng;
       for (uint32_t K : {1024u, 6656u}) {
         const Tensor t = tensor(backend, f, 256, K, true);
         Tensor small = t;
@@ -2190,6 +2193,7 @@ void prefillInt8(MetalBackend &backend, const Linear &linear) {
           }
         chunk(compact, {&t}, LinearEpilogue::Residual, 136, true, "compacted Glimmer Q4_K");
       }
+      rng = drawn;
     }
     if (glimmerWalks && (f == Q80 || f == GGUF_FMT_AF4G64)) {
       impulses(f);
