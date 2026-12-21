@@ -14,7 +14,9 @@
 //    loaded from a Hugging Face safetensors checkpoint (BF16 A_log, per-expert
 //    experts.{e}.{up,down}_proj, F32 e_score_correction_bias) through prefill,
 //    chunked prefill, and multi-step draftless decode against full-model FP64
-//    CPU logits.
+//    CPU logits; and the same model as an MLX mixed-precision conversion
+//    (stacked switch_mlp experts, 4/5/6/8-bit affine g64 modules as oMLX's
+//    oQ4 of Nemotron 3.5 Lightning mixes them).
 
 #include "HostKvExtents.hpp"
 #include "LinearNumerics.hpp"
@@ -811,6 +813,37 @@ std::vector<uint8_t> toF32Bytes(const std::vector<float> &vals) {
   return out;
 }
 
+// An MLX affine quantization of `vals` (rows of `cols`) in `bits` bits and
+// groups of 64, as mlx.core.quantize writes it: each row's codes a
+// little-endian bit string packed into U32 words, and per group a bf16 scale
+// and bias (its minimum), value = code * scale + bias in fp32. `vals` becomes
+// the values the tensors hold, which the CPU reference then multiplies by.
+struct MlxAffine final {
+  std::vector<uint8_t> codes, scales, biases;
+};
+MlxAffine quantizeMlxAffine(std::vector<float> &vals, uint64_t cols, uint32_t bits) {
+  constexpr uint64_t group = 64;
+  const uint64_t rows = vals.size() / cols, groups = cols / group, levels = (uint64_t{1} << bits) - 1;
+  MlxAffine out{std::vector<uint8_t>(rows * cols * bits / 8), {}, {}};
+  for (uint64_t r = 0; r < rows; ++r)
+    for (uint64_t g = 0; g < groups; ++g) {
+      float *v = vals.data() + r * cols + g * group;
+      const auto [lo, hi] = std::minmax_element(v, v + group);
+      const uint16_t scale = floatToBf16(std::max(*hi - *lo, 1e-6F) / float(levels)), bias = floatToBf16(*lo);
+      const float s = bf16ToFloat(scale), z = bf16ToFloat(bias);
+      out.scales.insert(out.scales.end(), {uint8_t(scale), uint8_t(scale >> 8)});
+      out.biases.insert(out.biases.end(), {uint8_t(bias), uint8_t(bias >> 8)});
+      for (uint64_t i = 0; i < group; ++i) {
+        const auto code = uint32_t(std::clamp(std::nearbyint((v[i] - z) / s), 0.0F, float(levels)));
+        v[i] = std::fma(float(code), s, z);
+        const uint64_t at = (r * cols + g * group + i) * bits;
+        for (uint32_t b = 0; b < bits; ++b)
+          if (code >> b & 1u) out.codes[(at + b) / 8] |= uint8_t(1u << ((at + b) % 8));
+      }
+    }
+  return out;
+}
+
 std::vector<double> matvec(const std::vector<float> &w, const std::vector<double> &x, uint32_t rows, uint32_t cols) {
   std::vector<double> y(rows, 0.0);
   for (uint32_t r = 0; r < rows; ++r) {
@@ -831,10 +864,24 @@ std::vector<double> rmsNorm(const std::vector<double> &x, const std::vector<floa
   return out;
 }
 
-void testSyntheticEndToEndRuntime(MetalBackend &backend) {
+// The MLX bits of a mixed-precision conversion's modules, as oMLX's oQ4 of
+// NVIDIA-Nemotron-3.5-Lightning-30B-A3B mixes them (its config.json's
+// quantization: 4-bit affine in groups of 64, routed experts included, with
+// 5-, 6- and 8-bit overrides), so that the fused attention input holds 4-bit
+// queries beside 5-bit keys and values, as its layers 5 and 12 do.
+struct MixedBits final {
+  uint32_t embeddings = 8, inProj = 6, outProj = 5, experts = 4, sharedUp = 8, sharedDown = 6;
+  uint32_t q = 4, k = 5, v = 5, o = 5, head = 8;
+};
+
+void testSyntheticEndToEndRuntime(MetalBackend &backend, std::optional<MixedBits> mlx = std::nullopt) {
   // Small 3-layer ("ME*") Nemotron-H model exercising every mixer type, HF
   // safetensors planning (BF16 A_log, per-expert experts.{e}.{up,down}_proj,
   // F32 e_score_correction_bias), NemotronHTarget, and draftless Runtime!
+  // With `mlx`, an MLX mixed-precision conversion of it instead: stacked
+  // switch_mlp.fc1/fc2 experts, [conv, 4, 1] conv1d, and each projection,
+  // the token table and the head affine-quantized in the bits `mlx` gives,
+  // the experts 1856 inputs wide (29 groups, as the release's are).
   model::NemotronHLayout layout;
   layout.layers = 3;
   layout.layerPattern = "ME*";
@@ -846,7 +893,7 @@ void testSyntheticEndToEndRuntime(MetalBackend &backend) {
   layout.intermediateSize = 256;
   layout.experts = 16;
   layout.expertsPerToken = 6;
-  layout.expertIntermediateSize = 128;
+  layout.expertIntermediateSize = mlx ? 1856 : 128;
   layout.nativeContextTokens = 4096;
   model::requireNemotronHLayout(layout);
 
@@ -869,16 +916,18 @@ void testSyntheticEndToEndRuntime(MetalBackend &backend) {
   };
 
   // Generate all weights (exact BF16 quantized values so CPU & GPU see identical weights).
-  const auto emb = makeBf16Vec(uint64_t{V} * H, 0.3F);
+  // Those an MLX conversion quantizes are not const: they become the values
+  // its tensors hold.
+  auto emb = makeBf16Vec(uint64_t{V} * H, 0.3F);
   const auto norm0 = makePosBf16Vec(H, 0.9F, 0.2F);
-  const auto inProj = makeBf16Vec(uint64_t{packedM} * H, 0.08F);
+  auto inProj = makeBf16Vec(uint64_t{packedM} * H, 0.08F);
   const auto convW = makeBf16Vec(uint64_t{convDim} * 4, 0.2F);
   const auto convB = makeBf16Vec(convDim, 0.1F);
   const auto aLog = makeBf16Vec(mShape.heads, 0.8F);
   const auto dtBias = makePosBf16Vec(mShape.heads, -1.2F, 0.5F);
   const auto dParam = makePosBf16Vec(mShape.heads, 0.6F, 0.2F);
   const auto mNorm = makePosBf16Vec(inner, 0.9F, 0.2F);
-  const auto outProj = makeBf16Vec(uint64_t{H} * inner, 0.04F);
+  auto outProj = makeBf16Vec(uint64_t{H} * inner, 0.04F);
 
   const auto norm1 = makePosBf16Vec(H, 0.9F, 0.2F);
   const auto gateW = makeBf16Vec(uint64_t{E} * H, 0.15F);
@@ -889,52 +938,81 @@ void testSyntheticEndToEndRuntime(MetalBackend &backend) {
     expUp[e] = makeBf16Vec(uint64_t{EI} * H, 0.08F);
     expDown[e] = makeBf16Vec(uint64_t{H} * EI, 0.08F);
   }
-  const auto shUp = makeBf16Vec(uint64_t{SI} * H, 0.08F);
-  const auto shDown = makeBf16Vec(uint64_t{H} * SI, 0.08F);
+  auto shUp = makeBf16Vec(uint64_t{SI} * H, 0.08F);
+  auto shDown = makeBf16Vec(uint64_t{H} * SI, 0.08F);
 
   const auto norm2 = makePosBf16Vec(H, 0.9F, 0.2F);
-  const auto qProj = makeBf16Vec(uint64_t{qDim} * H, 0.08F);
-  const auto kProj = makeBf16Vec(uint64_t{kvDim} * H, 0.08F);
-  const auto vProj = makeBf16Vec(uint64_t{kvDim} * H, 0.08F);
-  const auto oProj = makeBf16Vec(uint64_t{H} * qDim, 0.04F);
+  auto qProj = makeBf16Vec(uint64_t{qDim} * H, 0.08F);
+  auto kProj = makeBf16Vec(uint64_t{kvDim} * H, 0.08F);
+  auto vProj = makeBf16Vec(uint64_t{kvDim} * H, 0.08F);
+  auto oProj = makeBf16Vec(uint64_t{H} * qDim, 0.04F);
 
   const auto normF = makePosBf16Vec(H, 0.95F, 0.15F);
-  const auto lmHead = makeBf16Vec(uint64_t{V} * H, 0.12F);
+  auto lmHead = makeBf16Vec(uint64_t{V} * H, 0.12F);
 
   // Build synthetic HF safetensors checkpoint (matching real Cascade-3 dtypes & names).
   std::vector<test::SyntheticTensor> tensors;
   const auto addBf16 = [&](std::string name, std::vector<uint64_t> shp, const std::vector<float> &vals) {
     tensors.push_back({std::move(name), "BF16", std::move(shp), toBf16Bytes(vals)});
   };
-  addBf16("backbone.embeddings.weight", {V, H}, emb);
+  // A module's weight: BF16, or with `mlx` its affine codes, scales and
+  // biases in `bits`, `vals` becoming the values they hold ([experts,] rows,
+  // cols as MLX shapes them).
+  const auto addModule = [&](const std::string &module, std::vector<uint64_t> shp, std::vector<float> &vals,
+                             uint32_t bits) {
+    if (!mlx) return addBf16(module + ".weight", std::move(shp), vals);
+    const uint64_t cols = shp.back();
+    MlxAffine q = quantizeMlxAffine(vals, cols, bits);
+    std::vector<uint64_t> words = shp, groups = shp;
+    words.back() = cols * bits / 32;
+    groups.back() = cols / 64;
+    tensors.push_back({module + ".weight", "U32", words, std::move(q.codes)});
+    tensors.push_back({module + ".scales", "BF16", groups, std::move(q.scales)});
+    tensors.push_back({module + ".biases", "BF16", groups, std::move(q.biases)});
+  };
+  addModule("backbone.embeddings", {V, H}, emb, mlx ? mlx->embeddings : 0);
   addBf16("backbone.layers.0.norm.weight", {H}, norm0);
-  addBf16("backbone.layers.0.mixer.in_proj.weight", {packedM, H}, inProj);
-  addBf16("backbone.layers.0.mixer.conv1d.weight", {convDim, 1, 4}, convW);
+  addModule("backbone.layers.0.mixer.in_proj", {packedM, H}, inProj, mlx ? mlx->inProj : 0);
+  addBf16("backbone.layers.0.mixer.conv1d.weight",
+          mlx ? std::vector<uint64_t>{convDim, 4, 1} : std::vector<uint64_t>{convDim, 1, 4}, convW);
   addBf16("backbone.layers.0.mixer.conv1d.bias", {convDim}, convB);
   addBf16("backbone.layers.0.mixer.A_log", {mShape.heads}, aLog);
   addBf16("backbone.layers.0.mixer.dt_bias", {mShape.heads}, dtBias);
   addBf16("backbone.layers.0.mixer.D", {mShape.heads}, dParam);
   addBf16("backbone.layers.0.mixer.norm.weight", {inner}, mNorm);
-  addBf16("backbone.layers.0.mixer.out_proj.weight", {H, inner}, outProj);
+  addModule("backbone.layers.0.mixer.out_proj", {H, inner}, outProj, mlx ? mlx->outProj : 0);
 
   addBf16("backbone.layers.1.norm.weight", {H}, norm1);
   addBf16("backbone.layers.1.mixer.gate.weight", {E, H}, gateW);
   tensors.push_back({"backbone.layers.1.mixer.gate.e_score_correction_bias", "F32", {E}, toF32Bytes(gateBias)});
-  for (uint32_t e = 0; e < E; ++e) {
-    addBf16("backbone.layers.1.mixer.experts." + std::to_string(e) + ".up_proj.weight", {EI, H}, expUp[e]);
-    addBf16("backbone.layers.1.mixer.experts." + std::to_string(e) + ".down_proj.weight", {H, EI}, expDown[e]);
+  if (mlx) {
+    // Stacked [E, rows, cols] as switch_mlp.fc1 (up) and fc2 (down), each
+    // expert's values read back from the stack once quantized.
+    for (auto [module, experts, rows, cols] :
+         {std::tuple{"fc1", &expUp, uint64_t{EI}, uint64_t{H}}, std::tuple{"fc2", &expDown, uint64_t{H}, uint64_t{EI}}}) {
+      std::vector<float> stacked;
+      for (const std::vector<float> &expert : *experts) stacked.insert(stacked.end(), expert.begin(), expert.end());
+      addModule(std::string("backbone.layers.1.mixer.switch_mlp.") + module, {E, rows, cols}, stacked, mlx->experts);
+      for (uint32_t e = 0; e < E; ++e)
+        std::copy_n(stacked.begin() + int64_t(e * rows * cols), rows * cols, (*experts)[e].begin());
+    }
+  } else {
+    for (uint32_t e = 0; e < E; ++e) {
+      addBf16("backbone.layers.1.mixer.experts." + std::to_string(e) + ".up_proj.weight", {EI, H}, expUp[e]);
+      addBf16("backbone.layers.1.mixer.experts." + std::to_string(e) + ".down_proj.weight", {H, EI}, expDown[e]);
+    }
   }
-  addBf16("backbone.layers.1.mixer.shared_experts.up_proj.weight", {SI, H}, shUp);
-  addBf16("backbone.layers.1.mixer.shared_experts.down_proj.weight", {H, SI}, shDown);
+  addModule("backbone.layers.1.mixer.shared_experts.up_proj", {SI, H}, shUp, mlx ? mlx->sharedUp : 0);
+  addModule("backbone.layers.1.mixer.shared_experts.down_proj", {H, SI}, shDown, mlx ? mlx->sharedDown : 0);
 
   addBf16("backbone.layers.2.norm.weight", {H}, norm2);
-  addBf16("backbone.layers.2.mixer.q_proj.weight", {qDim, H}, qProj);
-  addBf16("backbone.layers.2.mixer.k_proj.weight", {kvDim, H}, kProj);
-  addBf16("backbone.layers.2.mixer.v_proj.weight", {kvDim, H}, vProj);
-  addBf16("backbone.layers.2.mixer.o_proj.weight", {H, qDim}, oProj);
+  addModule("backbone.layers.2.mixer.q_proj", {qDim, H}, qProj, mlx ? mlx->q : 0);
+  addModule("backbone.layers.2.mixer.k_proj", {kvDim, H}, kProj, mlx ? mlx->k : 0);
+  addModule("backbone.layers.2.mixer.v_proj", {kvDim, H}, vProj, mlx ? mlx->v : 0);
+  addModule("backbone.layers.2.mixer.o_proj", {H, qDim}, oProj, mlx ? mlx->o : 0);
 
   addBf16("backbone.norm_f.weight", {H}, normF);
-  addBf16("lm_head.weight", {V, H}, lmHead);
+  addModule("lm_head", {V, H}, lmHead, mlx ? mlx->head : 0);
 
   const test::TemporaryDirectory tmp("splash-nemotron-e2e");
   test::writeSyntheticShard(tmp.path() / "target" / "model.safetensors", tensors);
@@ -1174,7 +1252,8 @@ void testSyntheticEndToEndRuntime(MetalBackend &backend) {
   const auto restoredWarmup = runtime.warmupCompositeStateRestore();
   require(!restoredWarmup.detail.empty(), "draftless warmupCompositeStateRestore returned empty detail");
 
-  std::cout << "PASS synthetic 3-layer (ME*) NemotronHTarget + draftless Runtime (prefill, chunked, 3x decode, restore)\n";
+  std::cout << "PASS synthetic 3-layer (ME*) NemotronHTarget + draftless Runtime (prefill, chunked, 3x decode, restore)"
+            << (mlx ? ", MLX mixed 4/5/6/8-bit affine g64" : ", HF BF16") << '\n';
 }
 
 } // namespace
@@ -1192,6 +1271,7 @@ int main(int argc, char **argv) {
       testUngatedRelu2Moe(backend);
       testNopeAttentionAndE5Norm(backend);
       testSyntheticEndToEndRuntime(backend);
+      testSyntheticEndToEndRuntime(backend, MixedBits{});
       return EXIT_SUCCESS;
     } catch (const std::exception &error) {
       std::cerr << "FAIL nemotron-h-metal: " << error.what() << '\n';
