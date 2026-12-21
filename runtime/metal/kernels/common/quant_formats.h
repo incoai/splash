@@ -66,8 +66,9 @@ struct QuantCoef {
 // coefficients cover G elements (32 * MetaGroups where the groups of a meta
 // unit share one) and, with InChunk, whose scales are in every chunk of a
 // group.
-#define QUANT_FORMAT(F, K, Z, G, InChunk)                                                                        \
-  enum : uint { Id = F, P0 = kQuantFormats[F].plane0_bytes, P1 = kQuantFormats[F].plane1_bytes, MetaBytes = kQuantFormats[F].meta_bytes }; \
+#define QUANT_FORMAT(F, K, Z, G, InChunk) QUANT_FORMAT_META(F, K, Z, G, InChunk, kQuantFormats[F].meta_bytes)
+#define QUANT_FORMAT_META(F, K, Z, G, InChunk, Bytes)                                                                        \
+  enum : uint { Id = F, P0 = kQuantFormats[F].plane0_bytes, P1 = kQuantFormats[F].plane1_bytes, MetaBytes = Bytes }; \
   enum : ushort { MetaGroups = kQuantFormats[F].meta_groups, Zero = Z, Group = G };                              \
   static constexpr constant QuantKind Kind = K;                                                                  \
   static constexpr constant bool ScaleInChunk = InChunk
@@ -127,17 +128,24 @@ inline uint quant_scale_pair(packed_uint4 bytes, ushort j) {
   return word >> (16u * (j & 1));
 }
 
-// Q4_K: plane0 4-bit codes; meta the 16-byte block header.
-struct FmtQ4K {
-  QUANT_FORMAT(GGUF_FMT_Q4K, QuantLinear, 0, 32, false);
-  struct Payload { uint4 a; }; typedef uint Chunk; typedef uint4 Meta;
+// Q4_K: plane0 4-bit codes. The standard header holds eight pairs of
+// coefficients. When they are identical, a projection may store just
+// the one fp32 pair. Keep Q4_K's per-32 accumulation order in either case.
+template <class Header> struct QuantQ4K {
+  QUANT_FORMAT_META(GGUF_FMT_Q4K, QuantLinear, 0, 32, false, sizeof(Header));
+  struct Payload { uint4 a; }; typedef uint Chunk; typedef Header Meta;
   static Payload load(device uchar *p0, device uchar *) { return {*((device uint4 *)p0)}; }
-  static Meta loadMeta(device uchar *m) { return *((device uint4 *)m); }
+  static Meta loadMeta(device uchar *m) { return *((device Meta *)m); }
   static Chunk chunk(Payload w, ushort c) { return w.a[c]; }
   static Chunk loadChunk(device uchar *p0, device uchar *, ushort c) { return *((device uint *)(p0 + 4 * c)); }
   static uint4 codes(Chunk q) { return quant_nibble_pairs(q); }
-  static QuantCoef coef(Meta hdr, ushort j) { return quant_k4_coef(hdr, j); }
+  static QuantCoef coef(Meta hdr, ushort j) {
+    if constexpr (metal::is_same<Meta, float2>::value) return {float2(hdr.x), float2(hdr.y)};
+    else return quant_k4_coef(hdr, j);
+  }
 };
+using FmtQ4K = QuantQ4K<uint4>;
+using FmtQ4KUniform = QuantQ4K<float2>;
 // Q5_K: plane0 low 4 bits, plane1 the fifth bits (byte c = chunk c); meta as Q4_K.
 struct FmtQ5K {
   QUANT_FORMAT(GGUF_FMT_Q5K, QuantLinear, 0, 32, false);
@@ -628,6 +636,7 @@ QUANT_ZERO_POINT_GROUPS(4) QUANT_ZERO_POINT_GROUPS(8)
 #undef QUANT_ZERO_POINT_GROUPS
 
 #undef QUANT_FORMAT
+#undef QUANT_FORMAT_META
 
 // Every format as X(format type, kernel name token), the token being its kQuantFormats name: the formats of the
 // Apple9 register tile (quant_register_format), then the others.
@@ -660,6 +669,7 @@ inline void quant_format_switch(uint format, Body body) {
   switch (format) {
   default:
     QUANT_FORMATS(QUANT_FORMAT_CASE)
+  case GGUF_FMT_Q4K_UNIFORM: body(FmtQ4KUniform()); break;
   }
 }
 template <class Body>
@@ -667,6 +677,7 @@ inline void quant_register_format_switch(uint format, Body body) {
   switch (format) {
   default:
     QUANT_REGISTER_FORMATS(QUANT_FORMAT_CASE)
+  case GGUF_FMT_Q4K_UNIFORM: body(FmtQ4KUniform()); break;
   }
 }
 #undef QUANT_FORMAT_CASE

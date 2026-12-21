@@ -533,6 +533,18 @@ void testWindowedKvCostsItsFloorWhole() {
   flint.commandPages = 256;
   require(test::requireMemoryPlan(device(), flint).breakdown().kvWindowFloorPages == unit * 273,
           "a streamed group's pages did not make the floor's command");
+
+  // Each window page is the size of Muse's Q4 base page and holds four BF16 layers.
+  // Keep ten pages per block for the 64-block window, one chunk and one extra.
+  ModelMemoryProfile muse = model();
+  muse.targetKvLayout = {52, 2, 128, kv::Format::Q4, 0, false, 2047, 0x7777777777777};
+  const EngineMemoryBreakdown mixed = test::requireMemoryPlan(device(), muse).breakdown();
+  muse.targetKvLayout.format = kv::Format::Int8;
+  const EngineMemoryBreakdown uniform = test::requireMemoryPlan(device(), muse).breakdown();
+  require(mixed.kvPageBytes == 133'120 && mixed.kvWindowFloorPages == 10 * 129 &&
+              mixed.kvCapacityTokens == uint64_t{mixed.kvCapacityPages - mixed.kvWindowFloorPages} * 32 &&
+              mixed.kvCapacityTokens > uniform.kvCapacityTokens,
+          "the mixed KV plan did not charge BF16 windows and Q4 history separately");
 }
 
 // The pool's extents leave the fewest of the budget's pages unused, the size

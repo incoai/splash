@@ -20,6 +20,7 @@ MuseGlimmerWeights loadMuseGlimmerWeights(metal::MetalBackend &backend, MuseGlim
                                           const QwenTargetFiles &files) {
   return loadQwenTarget<MuseGlimmerWeights>(
       backend, layout, files, [&](auto &loader, const BlockTargetFormat &format, const MoeExperts &) {
+        loader.tryUniformQ4K();
         const uint32_t hidden = layout.hiddenSize;
         MuseGlimmerWeights result;
         result.layout = layout;
