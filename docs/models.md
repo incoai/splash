@@ -244,11 +244,13 @@ any other.
 
 ### oQh v2
 
-Splash reads Qwen4-35B-A3B checkpoints that declare `omlx_oqh` version 2.
-Use the Hugging Face repository directly, without converting the weights.
+Splash reads Qwen4-35B-A3B and Qwen3.8-Flash-Next checkpoints that declare
+`omlx_oqh` version 2. Use the Hugging Face repository directly, without
+converting the weights.
 
 ```sh
 splash serve --model Jundot/Qwen4-35B-A3B-oQ3h-mtp
+splash serve --model Jundot/Qwen3.8-Flash-Next-oQ4h-mtp
 ```
 
 Splash uses its usual DFlash2 draft. Its Metal kernels read the packed
