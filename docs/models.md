@@ -494,7 +494,11 @@ transformers 4.57 writes it, a `layers_block_type` list (`mamba`, `moe`,
 `attention`), which the engine reads as it reads `hybrid_override_pattern`;
 the MTP layers its release describes (`mtp_layers_block_type`) are not part
 of the backbone, and a checkpoint stating `num_nextn_predict_layers` 0 holds
-none. Its MLX mixed-precision conversions, such as oMLX's oQ4 (affine 4 bits
+none. Where a safetensors checkpoint holds them (`mtp.layers.0`, an attention
+block with the fusion before it, and `mtp.layers.1`, a MoE block), they load
+as the target's MTP head (`NemotronHMtpHead`), and a head with a tensor
+missing, of another shape or unknown is refused with its name;
+`--mtp-depth off` leaves them unread. Its MLX mixed-precision conversions, such as oMLX's oQ4 (affine 4 bits
 in groups of 64 with per-module 5-, 6- and 8-bit overrides in its
 `quantization` object), load as any MLX checkpoint does: each module's format
 is read from its tensors, and a fused attention input whose queries and
@@ -965,7 +969,10 @@ implement, and Q2_0 keeps a Q2_0 token table the rotation cannot gather.
 
 Most families decode with a DFlash2 draft; a family whose `draft_repo` is empty
 (`Nemotron-Cascade-3-30B-A3B`, `Nemotron-3.5-Lightning-30B-A3B`) decodes directly from the target, one token per
-step, unless `--draft-model` names a compatible draft. Each drafted family names the repository
+step past its lookup chains, unless `--draft-model` names a compatible draft or its checkpoint holds
+an MTP head: the head then drafts `--mtp-depth` tokens a cycle where no lookup
+chain matches, from its own K/V over the latest 1008 positions, which every
+lane's and cached state's cell keeps (1.1 MiB). Each drafted family names the repository
 of the DFlash2 checkpoint trained for it (`families.FAMILIES`), which holds
 it as the release publishes it: `config.json` and BF16 `model.safetensors`
 (or the shards its index names), and `mask_embedding.safetensors` when the

@@ -96,6 +96,10 @@ struct NativeArguments final {
   // --verify-rows auto|all: the rows of the draft's block a decode
   // cycle verifies (RuntimeResourcesConfig::verifyRows).
   model::VerifyRows verifyRows = model::VerifyRows::Auto;
+  // --mtp-depth DEPTH: the tokens a chain of the target's own MTP head
+  // drafts, where its checkpoint holds one, 0 loading none; `model` is the
+  // model with it (model::withMtpHead).
+  uint32_t mtpDepth = model::kDefaultMtpDepth;
   // --max-concurrent-requests REQUESTS: the lanes the runtime runs, 1 to
   // ExecutionLimits::maximumBatchWidth (RuntimeResourcesConfig::lanes).
   uint32_t lanes = model::ExecutionLimits::defaultLanes;

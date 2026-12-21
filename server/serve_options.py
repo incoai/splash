@@ -35,6 +35,10 @@ DEFAULT_CACHE_HISTORY_SPACING = 8192
 MIN_CACHE_HISTORY_SPACING = 4096
 DEFAULT_MAX_REQUEST_BYTES = 128 * 1024 * 1024
 DEFAULT_QUEUE_SIZE = 32
+# The tokens a chain of a target's own MTP head drafts unless --mtp-depth says
+# otherwise (model::kDefaultMtpDepth), and the most (model::kMaximumMtpDepth).
+DEFAULT_MTP_DEPTH = 2
+MAX_MTP_DEPTH = 15
 # The requests the engine decodes at once unless --max-concurrent-requests
 # says otherwise (ExecutionLimits::defaultLanes), and the most it can
 # (SPLASH_MAXIMUM_BATCH_WIDTH).
@@ -370,6 +374,21 @@ def parse_concurrent_requests(value):
     return requests
 
 
+def parse_mtp_depth(value):
+    """off or 0, or the tokens a chain of the target's MTP head drafts."""
+    if value.strip().lower() == "off":
+        return 0
+    try:
+        depth = int(value)
+    except ValueError:
+        depth = -1
+    if not 0 <= depth <= MAX_MTP_DEPTH:
+        raise argparse.ArgumentTypeError(
+            f"must be off or a number of tokens from 0 to {MAX_MTP_DEPTH}"
+        )
+    return depth
+
+
 def parse_decode_share(value):
     try:
         share = float(value)
@@ -572,7 +591,7 @@ class ServeOption:
     # What a model's family must have for the option to act on it, one of
     # the facts install/families.py reports: a fact of its layout, as the
     # engine gives it (experts, recurrent_state, ple_table, sparse_kv,
-    # dense_ffn), or of its release (vision; reasoning_switch, its chat
+    # dense_ffn, mtp_drafter), or of its release (vision; reasoning_switch, its chat
     # format's effort reaching the model; prompt_switches_reasoning, the
     # effort turning its reasoning on and off; and thinking_budget, whether
     # the prompt or the model opens the reasoning a budget caps). None:
@@ -1197,6 +1216,22 @@ SERVE_OPTIONS = (
             "which is faster but lets those outputs differ from run to run)",
         ),
         engine=EngineArgument("--verify-rows"),
+    ),
+    ServeOption(
+        "--mtp-depth",
+        "requests",
+        dict(
+            type=parse_mtp_depth,
+            default=DEFAULT_MTP_DEPTH,
+            metavar="TOKENS",
+            help="tokens each chain of the checkpoint's own MTP head drafts, 1 "
+            f"to {MAX_MTP_DEPTH}, for the model to verify, where the "
+            "checkpoint holds one (mtp.* tensors); off (0) loads no head "
+            f"(default: {DEFAULT_MTP_DEPTH})",
+        ),
+        text=lambda depth: "off" if depth == 0 else str(depth),
+        engine=EngineArgument("--mtp-depth"),
+        needs="mtp_drafter",
     ),
     ServeOption(
         "--allow-idle-sleep",
