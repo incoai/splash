@@ -16,7 +16,8 @@
 #define ANE_FFN_ROTATION_UNIT 128u
 #define ANE_FFN_INPUT_BLOCK 128u
 #define ANE_FFN_INTERMEDIATE_BLOCK 512u
-// ane_ffn_rotate: ANE_FFN_ROTATE_THREADS threads per row, each simdgroup
+// ane_ffn_rotate: ANE_FFN_ROTATE_THREADS threads per row, or more simdgroups
+// for a row of other blocks (ops::AneFfn::rotateThreads), each simdgroup
 // rotating at most ANE_FFN_ROTATE_BLOCKS input blocks of the row.
 #define ANE_FFN_ROTATE_THREADS 256u
 #define ANE_FFN_ROTATE_BLOCKS 8u

@@ -94,7 +94,7 @@ HTTP_SMOKE_ARGS ?=
 
 .PHONY: agent-preflight architecture-check check check-source \
 	check-native-engine check-native-cpu check-native-metal check-native-build \
-	check-python \
+	check-python kernel-memory-check \
 	install-development _install-development release-check test \
 	test-agent-real test-http-real test-performance-real test-pressure-real test-release-real \
 	test-python test-real verify-models \
@@ -121,11 +121,18 @@ check-native-cpu: platform-check $(TARGET) test-engine-cpu
 check-native-metal: platform-check $(TARGET) test-engine-metal test-sanitizers-metal
 
 # Build every native test, benchmark and tool, the outputs TEST_CONFIG_TARGETS,
-# TEST_KERNEL_CONFIG_TARGETS and PRODUCTION_FLAG_TOOLS name, and run none:
+# TEST_KERNEL_CONFIG_TARGETS and PRODUCTION_FLAG_TOOLS name, and run none but
+# kernel-memory-check, which reads the compiled kernels and needs no GPU:
 # hosted CI has no GPU the Metal tests support and no model for the real-model
 # tests and profiles, and builds them so that none breaks unnoticed.
 check-native-build: platform-check $(TARGET) $(TEST_CONFIG_TARGETS) \
-	$(TEST_KERNEL_CONFIG_TARGETS) $(PRODUCTION_FLAG_TOOLS)
+	$(TEST_KERNEL_CONFIG_TARGETS) $(PRODUCTION_FLAG_TOOLS) kernel-memory-check
+
+# Reads the compiled kernels: memory that one threadgroup of a dispatch writes
+# and another reads takes coherent(device) on both sides, which no test can tell
+# on a GPU of one die.
+kernel-memory-check: platform-check install-environment $(PRODUCTION_AIRS)
+	$(PYTHON) dev/tools/check_kernel_memory.py $(PRODUCTION_AIRS)
 
 # Every Python test, each in the directory of what it tests (dev/tests/server,
 # install or tools). Discovering dev/tests keeps this gate complete as tests

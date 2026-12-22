@@ -148,10 +148,10 @@ class CachedTest(unittest.TestCase):
         app = (self.root / "app").resolve()
         build = assembly.build
 
-        def older(models_root, record, files):
+        def older(models_root, record, files, **options):
             for key in upstream.OPTION_KEYS:
                 del record[key]
-            return build(models_root, record, files)
+            return build(models_root, record, files, **options)
 
         chosen = [selection(app, language_only=False)]
         chosen.append(selection(app, "owner/other", language_only=False))

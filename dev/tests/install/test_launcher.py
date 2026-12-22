@@ -655,11 +655,9 @@ class LauncherTests(unittest.TestCase):
 
     def test_the_apps_launch_options_are_the_serve_options(self):
         # The desktop app offers every option of splash serve but those of one
-        # model, those it sets itself, the effort of every request and the
-        # PLE table's file cache, off until its memory gate is proven, which
-        # it leaves to the command line, from one table (LaunchOption.all,
-        # docs/package.md): a flag it keeps that serve no longer takes would
-        # fail every start, and a new option would never show.
+        # model, those it sets itself and the effort of every request.
+        # Check the app's table (LaunchOption.all, docs/package.md) both ways.
+        # A removed flag would fail every start, and a new one would never show.
         with (
             mock.patch("sys.stdout", io.StringIO()) as output,
             self.assertRaises(SystemExit),
@@ -677,7 +675,6 @@ class LauncherTests(unittest.TestCase):
             "--lora",
             "--chat-template-file",
             "--reasoning-effort",
-            "--ple-file-cache",
         }
         self.assertIn("--max-memory", flags)
         table = Path(launcher.__file__).resolve().parents[1] / (
@@ -802,6 +799,7 @@ class LauncherTests(unittest.TestCase):
 
     def test_clients_discover_and_connect_to_selected_http_port(self):
         requests = []
+        reasoning = {"thinks": True, "efforts": ["low", "xhigh"], "default": "xhigh"}
 
         class Handler(BaseHTTPRequestHandler):
             def do_GET(self):
@@ -813,6 +811,7 @@ class LauncherTests(unittest.TestCase):
                             "owned_by": "splash",
                             "context_length": 102400,
                             "input_modalities": ["text", "image", "pdf"],
+                            "reasoning": reasoning,
                         }
                     ]
                 }
@@ -872,6 +871,9 @@ class LauncherTests(unittest.TestCase):
                                 )
                                 self.assertEqual(
                                     command.call_args.kwargs["client_args"], []
+                                )
+                                self.assertEqual(
+                                    command.call_args.kwargs["reasoning"], reasoning
                                 )
                     self.assertEqual(
                         execute.call_count, 2 * len(launcher.clients.INSTALL_URLS)

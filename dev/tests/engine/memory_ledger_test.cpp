@@ -111,9 +111,13 @@ public:
     landing.clear();
   }
 
+  // What each call asked written (VictimQuery::lackingBytes).
+  void writeAhead(const VictimQuery &query) override { wroteAhead.push_back(query.lackingBytes); }
+
   std::vector<Victim> units;
   std::vector<uint64_t> taken;
   std::vector<Victim> landing;
+  std::vector<uint64_t> wroteAhead;
   uint64_t unsizedBytes = 0;
   bool landsIntoExtents = false;
   // What the take allocates as it frees, as a release refills the Index runway.
@@ -1037,6 +1041,58 @@ void testUnitsHeldForHigherRanksMakeAWait() {
           "an Immediate claim waited behind the room held above it");
 }
 
+// Within one priority a decoding lane's KV growth holds room ahead of prefill and starts, whatever arrived first. A
+// cold prompt sent first that has waited for memory leads every later lane by its arrival (ClaimRank::queued), yet
+// its waiting prefill holds nothing against a later stream's growth, which takes the cache's unit rather than wait
+// out the whole prefill (the 48 GB Mac's soak at 26 GB: three streams stalled 17-20 s); a start or a prefill that
+// arrived first waits instead for the room a stream's waiting growth holds. A higher priority still comes first.
+void testDecodeGrowthHoldsRoomAheadOfPrefillAndStarts() {
+  const auto decoding = [](uint64_t id, RequestPriority priority) {
+    ClaimSpec spec = growth(id, priority);
+    spec.rank.decoding = true;
+    return spec;
+  };
+  // Sent before every lane here, and waited for memory.
+  const auto queued = [](ClaimSpec spec) {
+    spec.rank.queued = spec.rank.earliness;
+    return spec;
+  };
+  {
+    MemoryLedger ledger;
+    TestSource cache("cache");
+    cache.units = {unit(1, kGiB)};
+    ledger.addSource(cache);
+    const ClaimId prompt = ledger.open(queued(growth(1, RequestPriority::Normal)));
+    waitForItsCopies(ledger, prompt, {.bytes = 4 * kGiB});
+    const ClaimId stream = ledger.open(decoding(2, RequestPriority::Normal));
+    require(ledger.free(stream, {.bytes = 512 * kMiB}, 0, MemoryPressure::Normal).outcome == FreeOutcome::Met &&
+                cache.taken == std::vector<uint64_t>{1},
+            "a decoding lane's growth waited for the room a prompt sent before it holds");
+    // A stream of a lower priority still waits for it.
+    cache.units = {unit(2, kGiB)};
+    const ClaimId background = ledger.open(decoding(3, RequestPriority::Background));
+    require(ledger.free(background, {.bytes = 512 * kMiB}, 0, MemoryPressure::Normal).outcome == FreeOutcome::Pending &&
+                cache.taken == std::vector<uint64_t>{1},
+            "a lower priority's stream took room a higher priority's prompt waits for");
+  }
+  MemoryLedger ledger;
+  TestSource cache("cache");
+  ledger.addSource(cache);
+  const ClaimId stream = ledger.open(decoding(2, RequestPriority::Normal));
+  waitForItsCopies(ledger, stream, {.bytes = kGiB});
+  for (const ClaimClass cls : {ClaimClass::Start, ClaimClass::InService}) {
+    const ClaimId first = ledger.open(queued(request(1, RequestPriority::Normal, cls)));
+    require(ledger.free(first, {.bytes = 512 * kMiB}, kGiB, MemoryPressure::Normal).outcome == FreeOutcome::Pending &&
+                ledger.heldBytes(first) == kGiB,
+            "a start or a prefill sent first took the room a stream's waiting growth holds");
+    ledger.close(first);
+  }
+  const ClaimId foreground = ledger.open(request(4, RequestPriority::Foreground, ClaimClass::Start));
+  require(ledger.free(foreground, {.bytes = 512 * kMiB}, kGiB, MemoryPressure::Normal).outcome == FreeOutcome::Met &&
+              ledger.heldBytes(foreground) == 0,
+          "a higher priority's start waited for a stream's growth");
+}
+
 // Landings count first, then victims in the fixed order, then owed copies: a claim takes a victim before it waits
 // for another lane's write-through.
 void testLandingThenVictimsThenOwed() {
@@ -1460,6 +1516,37 @@ void testAStartExchangePaysForOneRetryBesideTheLanes() {
     require(!f.allocate(start, 1), "a later scope spent a previous exchange");
     f.ledger().close(start);
   }
+}
+
+// An exchange the cache that frees at once cannot pay takes nothing of it. What would pay once written is
+// written; the start is short meanwhile, as any refused start, and the exchange is paid whole once the writes
+// have landed.
+void testAStartExchangeHasTheCacheItLacksWrittenAndTakesNothing() {
+  Fixture f(host(2 * kGiB, MemoryPressure::Warning), 160);
+  TestSource cache("cache", &f.memory);
+  cache.units = {unit(1, 96), unit(2, 64, true)};
+  f.memory.hold("cache", 160);
+  f.ledger().addSource(cache);
+  const ClaimId start = f.ledger().open(request(2, RequestPriority::Normal, ClaimClass::Start));
+  const auto admit = [&](uint64_t bytes) { return f.memory.allocate(f.governor->allocationAdmission(), "lane", bytes); };
+  const StartExchange exchange{.projected = {.bytes = 64 + 32, .afterStart = true}, .prepayBytes = 32};
+  {
+    const MemoryGovernor::Scope scope(*f.governor, start);
+    require(admit(64).failure == metal::AllocationFailure::HostPressure, "the host did not refuse the lane");
+    const Need need = f.governor->need(start, Need{.unheldStateBuffer = true});
+    const FreeResult fellShort = f.governor->free(start, need, &exchange);
+    require(fellShort.outcome == FreeOutcome::Short && cache.taken.empty() &&
+                cache.wroteAhead == std::vector<uint64_t>{64} && !admit(64),
+            "an exchange short of its cache did not have what it lacked written, or spent the cache");
+    // The write has landed: the unit frees at once, and the exchange takes
+    // the start's share, the lanes' projected growth left in the cache.
+    cache.units[1].write = cache.units[1].later = false;
+    const FreeResult met = f.governor->free(start, need, &exchange);
+    require(met.outcome == FreeOutcome::Met && cache.taken == std::vector<uint64_t>{1} && cache.wroteAhead.size() == 1 &&
+                admit(64) && !admit(1),
+            "the exchange was not paid once the cache it lacked was written");
+  }
+  f.ledger().close(start);
 }
 
 // What a lane needs (ClaimSpec::laneNeeds), refused by the host, is met in place by any unit its class may take
@@ -2746,6 +2833,8 @@ void testStartGrowthFollowsThePressureNow() {
 std::span<const test::TestCase> ledgerTests() {
   static constexpr test::TestCase kTests[] = {
       {"testAStartExchangePaysForOneRetryBesideTheLanes", testAStartExchangePaysForOneRetryBesideTheLanes},
+      {"testAStartExchangeHasTheCacheItLacksWrittenAndTakesNothing",
+       testAStartExchangeHasTheCacheItLacksWrittenAndTakesNothing},
       {"testAccountsSumToCharged", testAccountsSumToCharged},
       {"testSnapshotRendersEveryAccount", testSnapshotRendersEveryAccount},
       {"testWaitingClaimHoldsRoomForItsRank", testWaitingClaimHoldsRoomForItsRank},
@@ -2774,6 +2863,7 @@ std::span<const test::TestCase> ledgerTests() {
       {"testAHostRefusedNeedTakesOnlyWhatFreesNow", testAHostRefusedNeedTakesOnlyWhatFreesNow},
       {"testRoomHeldForHigherRanksMakesAWait", testRoomHeldForHigherRanksMakesAWait},
       {"testUnitsHeldForHigherRanksMakeAWait", testUnitsHeldForHigherRanksMakeAWait},
+      {"testDecodeGrowthHoldsRoomAheadOfPrefillAndStarts", testDecodeGrowthHoldsRoomAheadOfPrefillAndStarts},
       {"testLandingThenVictimsThenOwed", testLandingThenVictimsThenOwed},
       {"testImmediateSkipsLandings", testImmediateSkipsLandings},
       {"testImmediateTakesAWriteThatFreesNowAfterRebuiltPools", testImmediateTakesAWriteThatFreesNowAfterRebuiltPools},

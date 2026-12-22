@@ -484,10 +484,10 @@ class StructuredToolGrammarTest(unittest.TestCase):
 
     def test_none_keeps_the_tools_but_lets_no_call_start(self):
         # The prompt renders the tools as for any choice; only output changes.
-        tools, none = tool_schema.normalize_tools(TOOLS, "none", True)
+        lists, none = tool_schema.normalize_tools(TOOLS, "none", True)
         self.assertEqual(
-            (tools, none.schemas, none.required, none.strict, none.constrained),
-            (TOOLS, {}, False, frozenset(), True),
+            (lists, none.schemas, none.required, none.strict, none.constrained),
+            ([TOOLS], {}, False, frozenset(), True),
         )
         self.assert_complete(ANSWER, choice="none")
         for text in (CALL, ANSWER + CALL, "plain answer"):

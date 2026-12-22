@@ -20,12 +20,14 @@ from server import backend as backend_api
 from server import chat_messages
 from server import output as model_output
 from server.chat_format import (
+    INKLING2_JSON,
     QWEN,
     QWEN_XML,
     THINK_END,
     TOOL_CALL_CLOSE,
     TOOL_CALL_OPEN,
 )
+from server.dialects import responses
 from server.tool_schema import (
     MAX_NAME_LENGTH,
     ToolPolicy,
@@ -69,19 +71,20 @@ def weather_policy():
 
 
 def character_tokenizer(text):
-    """A tokenizer with one token per character of `text`, and the token of
-    each character."""
+    """A tokenizer with one token per character of `text`, or per piece of a
+    list of them, and the token of each."""
     tokenizer = FakeTokenizer()
     tokenizer.fragments = dict(enumerate(dict.fromkeys(text), 1))
     tokenizer.backend_tokenizer = byte_backend(tokenizer.fragments)
     return tokenizer, {value: key for key, value in tokenizer.fragments.items()}
 
 
-def character_harness(text, reason="stop"):
-    """A server whose model writes `text`, one character per token."""
-    tokenizer, token_ids = character_tokenizer(text)
+def character_harness(text, reason="stop", size=1):
+    """A server whose model writes `text`, `size` characters per token."""
+    pieces = [text[at : at + size] for at in range(0, len(text), size)]
+    tokenizer, token_ids = character_tokenizer(pieces)
     return Harness(
-        FakeRuntime(Plan([[token_ids[char]] for char in text], reason=reason)),
+        FakeRuntime(Plan([[token_ids[piece]] for piece in pieces], reason=reason)),
         tokenizer=tokenizer,
         max_context=8192,
     )
@@ -108,10 +111,10 @@ def weather_request(path, stream, thinking):
     return body | {"reasoning_effort": effort, "tools": [TOOL]}
 
 
-def respond(path, text, stream, thinking, reason="stop"):
+def respond(path, text, stream, thinking, reason="stop", size=1):
     """The status and body of the response to a weather request whose model
-    writes `text`, one character per token."""
-    harness = character_harness(text, reason)
+    writes `text`, `size` characters per token."""
+    harness = character_harness(text, reason, size)
     try:
         status, _, payload = harness.request(
             "POST", path, weather_request(path, stream, thinking)
@@ -230,6 +233,241 @@ def visible_outside_calls(text):
     return re.sub(r"\s", "", "".join(parts))
 
 
+# An opening that names no function, as its name holds a line break.
+NO_CALL = "<tool_call>\n<function=a\nb>\n</function>\n</tool_call>"
+
+
+class ReasoningAroundCallsTests(unittest.TestCase):
+    """A model may call a tool in its think block without closing it: the
+    text after the call is reasoning until the block closes."""
+
+    # Outputs that start in the reasoning, and the runs each reads as, a call
+    # by its city.
+    OUTPUTS = (
+        # Two calls in one block, then its close, an answer and a call.
+        (
+            f"Plan.\n{PARIS}\nNow Rome.\n{ROME}\n</think>\n\nMild.\n{PARIS}",
+            [
+                ("reasoning", "Plan.\n"),
+                ("call", "Paris"),
+                ("reasoning", "\nNow Rome."),
+                ("call", "Rome"),
+                ("text", "Mild.\n"),
+                ("call", "Paris"),
+            ],
+        ),
+        # A block that never closes keeps its text, as reasoning, beside its
+        # calls; it has none where only whitespace surrounds them.
+        (
+            f"Plan.{PARIS}\nNow Rome.\n{ROME}Both <mild>.</thi",
+            [
+                ("reasoning", "Plan."),
+                ("call", "Paris"),
+                ("reasoning", "\nNow Rome."),
+                ("call", "Rome"),
+                ("reasoning", "\nBoth <mild>.</thi"),
+            ],
+        ),
+        (
+            f"Plan.{PARIS}\n{ROME}\n",
+            [("reasoning", "Plan."), ("call", "Paris"), ("call", "Rome")],
+        ),
+        # A call that starts the output, and a close right after one. The
+        # newlines after the close go, but for those after another call.
+        (
+            f"{PARIS}</think>\n\nMild.",
+            [("call", "Paris"), ("text", "Mild.")],
+        ),
+        (
+            f"{PARIS}</think>\n\n{ROME}\nMild.",
+            [("call", "Paris"), ("call", "Rome"), ("text", "\nMild.")],
+        ),
+        # After a block closed before its call, text is the answer's, and a
+        # later close is dropped, as ever.
+        (
+            f"Plan.</think>\n\nFirst Paris.{PARIS}\nNow Rome.</think>{ROME}",
+            [
+                ("reasoning", "Plan."),
+                ("text", "First Paris."),
+                ("call", "Paris"),
+                ("text", "\nNow Rome."),
+                ("call", "Rome"),
+            ],
+        ),
+        # An opening that names no function is no call: an output without a
+        # call keeps its answer as text though its block never closes.
+        (f"Plan.{NO_CALL}Mild.", [("reasoning", "Plan."), ("text", NO_CALL + "Mild.")]),
+        (
+            f"Plan.{PARIS}Now Rome.{NO_CALL}Mild.</think>",
+            [
+                ("reasoning", "Plan."),
+                ("call", "Paris"),
+                ("reasoning", "Now Rome."),
+                ("text", NO_CALL + "Mild."),
+            ],
+        ),
+    )
+
+    @staticmethod
+    def read(text, cuts, incomplete=False):
+        """The runs `text` reads as, arriving in pieces that end at `cuts`."""
+        splitter = model_output.ReasoningSplitter(True, True, QWEN)
+        projector = model_output.StreamingToolCallProjector(
+            weather_policy(), "test", syntax=QWEN_XML, streaming=True
+        )
+        runs = []
+
+        def take(read):
+            for kind, value in read:
+                if kind != "tool":
+                    append_run(
+                        runs, "text" if kind == "content" else "reasoning", value
+                    )
+                elif "name" in value["function"]:
+                    runs.append(("call", ""))
+                else:
+                    append_run(runs, "call", value["function"]["arguments"])
+
+        for start, end in zip([0, *cuts], [*cuts, len(text)]):
+            for field, piece in splitter.put(text[start:end]):
+                take(
+                    projector.put(piece, splitter.interrupted)
+                    if field == "content"
+                    else [(field, piece)]
+                )
+        content, calls, owed = projector.finish(incomplete)
+        take(owed)
+        return runs, content, len(calls)
+
+    @staticmethod
+    def cities(runs):
+        return [
+            (kind, json.loads(value)["city"] if kind == "call" else value)
+            for kind, value in runs
+        ]
+
+    def test_the_parser_reads_it_however_the_text_is_cut(self):
+        for text, expected in self.OUTPUTS:
+            cuts = [
+                *([at] for at in range(1, len(text))),
+                *(range(size, len(text), size) for size in range(1, len(text) + 1)),
+            ]
+            for cut in cuts:
+                with self.subTest(text=text, cut=cut):
+                    runs, content, calls = self.read(text, cut)
+                    self.assertEqual(self.cities(runs), expected)
+                    self.assertEqual(
+                        content, "".join(v for k, v in expected if k == "text")
+                    )
+                    self.assertEqual(calls, sum(k == "call" for k, _ in expected))
+
+    def test_every_protocol_returns_it_streamed_or_not(self):
+        for path, parse, done in (
+            ("/v1/chat/completions", chat_output, "tool_calls"),
+            ("/v1/responses", responses_output, "completed"),
+            ("/v1/messages", messages_output, "tool_use"),
+        ):
+            for text, expected in self.OUTPUTS:
+                for stream in (False, True):
+                    for size in (1, 7, len(text)):
+                        with self.subTest(
+                            path=path, text=text, stream=stream, size=size
+                        ):
+                            status, payload = respond(
+                                path, text, stream, True, size=size
+                            )
+                            self.assertEqual(status, 200, payload)
+                            runs, finish = parse(payload, stream)
+                            whole = expected
+                            if path == "/v1/chat/completions" and not stream:
+                                # One message: its reasoning, its text, its
+                                # calls.
+                                whole = [
+                                    (kind, value)
+                                    for kind in ("reasoning", "text")
+                                    if (
+                                        value := "".join(
+                                            v for k, v in expected if k == kind
+                                        )
+                                    )
+                                ] + [run for run in expected if run[0] == "call"]
+                            self.assertEqual(self.cities(runs), whole)
+                            if any(kind == "call" for kind, _ in expected):
+                                self.assertEqual(finish, done)
+
+    def test_a_cut_in_the_reasoning_after_a_call_ends_it_there(self):
+        text = f"Plan.{PARIS}\nNow Rome.</thi"
+        expected = [
+            ("reasoning", "Plan."),
+            ("call", "Paris"),
+            ("reasoning", "\nNow Rome."),
+        ]
+        runs, content, calls = self.read(text, range(1, len(text)), incomplete=True)
+        self.assertEqual((self.cities(runs), content, calls), (expected, "", 1))
+        for path, parse, done in (
+            ("/v1/chat/completions", chat_output, "length"),
+            ("/v1/responses", responses_output, "incomplete"),
+            ("/v1/messages", messages_output, "max_tokens"),
+        ):
+            with self.subTest(path=path):
+                status, payload = respond(path, text, True, True, reason="length")
+                self.assertEqual(status, 200, payload)
+                runs, finish = parse(payload, True)
+                self.assertEqual((self.cities(runs), finish), (expected, done))
+                if path == "/v1/responses":
+                    output = events(payload)[-1]["response"]["output"]
+                    self.assertEqual(
+                        [item["status"] for item in output],
+                        ["completed", "completed", "incomplete"],
+                    )
+
+    def test_a_call_that_is_not_returned_ends_the_reasoning(self):
+        # A held call whose arguments are no JSON object is the text the
+        # model wrote: with it and all after it the answer begins, as after
+        # an opening that names no function. No format whose model calls in
+        # its reasoning writes its arguments as JSON, so the projector alone
+        # reads one here.
+        rejected = (
+            "<|message_model|>weather<|content_invoke_tool_json|>[1]<|end_message|>"
+        )
+        projector = model_output.StreamingToolCallProjector(
+            weather_policy(), "test", syntax=INKLING2_JSON
+        )
+        events = projector.put(rejected, True) + projector.put("Mild.")
+        content, calls, owed = projector.finish(False)
+        self.assertEqual(streamed_text(events + owed), rejected + "Mild.")
+        self.assertEqual((content, calls), (rejected + "Mild.", []))
+        self.assertFalse(projector.reasoning)
+
+    def test_whitespace_after_a_call_is_held_in_pieces(self):
+        # Whitespace held until text follows it would be copied by every put
+        # if each joined it, quadratic in its length.
+        projector = model_output.StreamingToolCallProjector(
+            weather_policy(), "test", syntax=QWEN_XML
+        )
+        projector.put(PARIS, True)
+        for _ in range(64):
+            self.assertEqual(projector.put("\n"), [])
+        self.assertEqual(projector.reasoning_space, ["\n"] * 64)
+        self.assertEqual(
+            projector.put("Rome."), [("reasoning_content", "\n" * 64 + "Rome.")]
+        )
+
+    def test_the_next_turn_renders_it_in_its_think_block(self):
+        # The items of the response, sent back, are one assistant turn whose
+        # reasoning holds all of its block and whose text the answer alone.
+        text, _ = self.OUTPUTS[0]
+        _, payload = respond("/v1/responses", text, False, True)
+        messages, _ = responses.normalize_input(
+            None, [{"role": "user", "content": "Paris"}, *json.loads(payload)["output"]]
+        )
+        self.assertEqual(len(messages), 2)
+        turn = messages[1]
+        self.assertEqual(turn["reasoning_content"], "Plan.\n\nNow Rome.")
+        self.assertEqual(turn["content"], "Mild.\n")
+        self.assertEqual(len(turn["tool_calls"]), 3)
+
+
 class SeededRandomChunkStreamer(PassthroughStreamer):
     def __init__(self, tokenizer, callback, *args):
         super().__init__(tokenizer, callback)
@@ -244,6 +482,13 @@ class SeededRandomChunkStreamer(PassthroughStreamer):
 
 
 class PartialToolOutputTests(unittest.TestCase):
+    def test_only_the_longest_unfinished_marker_stays_pending(self):
+        hold = model_output.hold_partial
+        self.assertEqual(hold("ok<<<", "<<a", "<<<b"), ("ok", "<<<"))
+        self.assertEqual(hold("ok<<", "<<", "<<a"), ("ok", "<<"))
+        self.assertEqual(hold("ok<<a", "<<", "<<a"), ("ok<<a", ""))
+        self.assertEqual(hold("ok<", "<"), ("ok<", ""))
+
     def harness(self, *plans):
         value = Harness(FakeRuntime(*plans))
         self.addCleanup(value.close)
@@ -422,9 +667,10 @@ class PartialToolOutputTests(unittest.TestCase):
                     ["why\n", "Hi\n\nyou"],
                 )
 
-    def test_a_call_ends_the_reasoning_where_a_call_may_follow(self):
-        # A call's tag ends the reasoning too, and the call begins the
-        # answer. Where no call may follow, the tag is reasoning text.
+    def test_a_call_interrupts_the_reasoning_where_a_call_may_follow(self):
+        # The splitter hands a call in the reasoning, and all after it, to
+        # the projector as the answer's. Where no call may follow, the tag is
+        # reasoning text.
         text = "why<tool_call>\n<function=weather>\n</function>\n</tool_call>"
         for tool_calls, expected in ((True, ["why", text[3:]]), (False, [text, ""])):
             for size in range(1, len(text) + 1):
@@ -541,9 +787,8 @@ class PartialToolOutputTests(unittest.TestCase):
                             harness.close()
 
     def test_a_think_end_after_a_call_is_dropped_in_any_protocol(self):
-        # A call's tag ends the reasoning where a call may follow; a later
-        # </think> outside the call is dropped, and one inside its arguments
-        # stays.
+        # A </think> after the reasoning's is dropped outside a call, and
+        # stays inside its arguments.
         text = "why</think>Sure.</think>" + weather_call("Par</think>is") + "</think>"
         for path, parse in (
             ("/v1/chat/completions", chat_output),

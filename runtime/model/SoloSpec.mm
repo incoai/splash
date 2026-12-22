@@ -1,6 +1,6 @@
 #include "model/SoloSpec.hpp"
 
-#include "model/Bfloat16.hpp"
+#include "Bfloat16.hpp"
 #include "model/WeightStore.hpp"
 #include "model/WeightSource.hpp"
 
