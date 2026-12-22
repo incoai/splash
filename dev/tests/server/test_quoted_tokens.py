@@ -470,7 +470,7 @@ class QuotedTokenTests(unittest.TestCase):
                         },
                         deadline=fixtures.FOREVER,
                     )
-                    return job.prompt_tokens
+                    return list(job.prompt_tokens)
 
                 def controls(ids):
                     return [i for i in ids if i < tokenizer.tok.num_special_tokens]
