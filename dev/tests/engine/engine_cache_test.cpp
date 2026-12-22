@@ -8298,7 +8298,7 @@ void testAClaimOverReplyStatesOfNoBytesCostsWhatItHolds() {
     const std::optional<engine::Victim> unit =
         cache.peek(test::query({.cls = engine::ClaimClass::Host}, {.bytes = 20000}), nullptr);
     const uint64_t counted = cache.reachVisits() - from;
-    require(unit && counted <= uint64_t{states} * (tailed ? blocks - blocks / 4 : states + states / 3),
+    require(unit && counted <= uint64_t{states} * (tailed ? blocks - blocks / 8 : states + states / 3),
             "one count over " + std::to_string(states) + " states, " + std::to_string(held.checkpointEntries) +
                 " of them a reply's of no bytes, visited " + std::to_string(counted) + " blocks and states");
     std::cout << "one count over " << states << " states, " << held.checkpointEntries

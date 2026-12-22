@@ -675,7 +675,6 @@ class LauncherTests(unittest.TestCase):
             "--lora",
             "--chat-template-file",
             "--reasoning-effort",
-            "--ple-file-cache",
             "--mtp-depth",
             "--mtp-precision",
             "--mtp-keep-list",
