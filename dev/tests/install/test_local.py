@@ -38,7 +38,7 @@ from dev.tests.installer_fixtures import (
     write_gguf,
     write_target,
 )
-from install import assembly, families, hub, local, models, upstream
+from install import assembly, families, hub, launcher, local, models, paths, upstream
 
 GGUF_REPO = "unsloth/Qwen3.6-35B-A3B-GGUF"
 
@@ -137,6 +137,16 @@ class LocalModelTest(unittest.TestCase):
                 values,
                 tensors[number::count],
             )
+
+    def test_list_includes_local_models(self):
+        target = self.gguf(self.root / "my model.gguf")
+        self.prepare(target, draft_dir(self.root / "draft", MOE))
+        with (
+            mock.patch.object(paths, "MODELS", self.models),
+            contextlib.redirect_stdout(io.StringIO()) as output,
+        ):
+            self.assertEqual(launcher.main(["list"]), 0)
+        self.assertEqual(output.getvalue(), f"{target} local\n")
 
     def test_a_gguf_and_its_draft_are_prepared_as_the_engine_loads_them(self):
         target = self.gguf(self.root / "downloads" / "model-Q4_K_M.gguf")

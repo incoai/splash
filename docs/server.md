@@ -1560,6 +1560,12 @@ or why long requests keep their KV in memory.
 
 ## Model storage
 
+`splash list` prints each installed model ID (including its GGUF variant)
+and target commit or `local` once, sorted by ID and revision. It checks
+the recorded files in this installation's models directory without starting
+a server or contacting the Hub. It skips broken installations and does not
+scan the Hugging Face cache for other downloads.
+
 Allow space for the target and BF16 draft downloads: up to about 21 GB for the
 Qwen3.8-27B 4-bit examples, 24 GB for Qwen3.6-35B-A3B, and 37 GB for
 `unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M`, the desktop app's recommended model
