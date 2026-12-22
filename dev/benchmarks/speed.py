@@ -437,6 +437,8 @@ def parse_args(argv=None):
         help="the JSON of the run (default: speed-DATE-TIME.json)",
     )
     args = parser.parse_args(argv)
+    if not isinstance(args.extra_body, dict):
+        parser.error("--extra-body takes a JSON object")
     if any(not 2 <= len(spec) <= 4 for spec in args.engine):
         parser.error("--engine takes LABEL URL [MODEL [API_KEY]]")
     if len({spec[0] for spec in args.engine}) != len(args.engine):

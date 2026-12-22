@@ -106,6 +106,19 @@ class ArgumentTests(unittest.TestCase):
             ):
                 speed.parse_args(["--engine", "e", "http://unused", *extra])
 
+    def test_extra_body_requires_a_json_object(self):
+        for value in ("null", '[["temperature", 1]]'):
+            with self.subTest(value=value):
+                with (
+                    contextlib.redirect_stderr(io.StringIO()) as printed,
+                    self.assertRaises(SystemExit) as error,
+                ):
+                    speed.parse_args(
+                        ["--engine", "e", "http://test", "--extra-body", value]
+                    )
+                self.assertEqual(error.exception.code, 2)
+                self.assertIn("--extra-body takes a JSON object", printed.getvalue())
+
     def test_a_concurrency_below_1_is_refused_before_any_request(self):
         for concurrency in ("0", "1,0", "-2"):
             with self.subTest(concurrency=concurrency):
