@@ -2565,20 +2565,22 @@ inline void latent_grid_rows(thread device const bfloat *const *x, LatentPlanes<
 #pragma unroll
   for (uint r = 0; r < Live; ++r) sum[r] = 0.0f;
   for (uint u = lane; u < inputs / 8u; u += 32u) {
-    float4 a0, b0, a1, b1;
+    half4 a0, b0, a1, b1;
     float s0, s1;
     w0.unit(u, a0, b0, s0);
     w1.unit(u, a1, b1, s1);
 #pragma unroll
     for (uint r = 0; r < Live; ++r) {
       const uint4 bits = reinterpret_cast<device const uint4 *>(x[r])[u];
-      const float4 xa = float4(as_type<bfloat4>(bits.xy)), xb = float4(as_type<bfloat4>(bits.zw));
-      sum[r] += float2(s0 * (dot(xa, a0) + dot(xb, b0)), s1 * (dot(xa, a1) + dot(xb, b1)));
+      // Eight products in half, whose sum a sixteenth of the inputs keeps far
+      // from its range (the inputs are at most a few hundred).
+      const half4 xa = half4(float4(as_type<bfloat4>(bits.xy)) * 0.0625f), xb = half4(float4(as_type<bfloat4>(bits.zw)) * 0.0625f);
+      sum[r] += float2(s0 * float(dot(xa, a0) + dot(xb, b0)), s1 * float(dot(xa, a1) + dot(xb, b1)));
     }
   }
 #pragma unroll
   for (uint r = 0; r < Live; ++r) {
-    const float2 v = simd_sum(sum[r]);
+    const float2 v = 16.0f * simd_sum(sum[r]);
     if (lane) continue;
     device bfloat *y = out + ulong(dst[r]) * outputs + col0;
     y[0] = Up ? bfloat(clamped_square(float(bfloat(v.x)))) : bfloat(v.x);
@@ -2658,11 +2660,11 @@ __attribute__((noinline)) void latent_grid_batch_m(device bfloat *rows_x, Latent
   for (uint group = 0; group < inputs / K; ++group) {
 #pragma unroll
     for (uint l = 0; l < 4u; ++l) {
-      float4 lo, hi;
+      half4 lo, hi;
       float s;
       w.unit(group * 4u + l, lo, hi, s);
-      dst[2u * l] = bfloat4(lo * s);
-      dst[2u * l + 1u] = bfloat4(hi * s);
+      dst[2u * l] = bfloat4(float4(lo) * s);
+      dst[2u * l + 1u] = bfloat4(float4(hi) * s);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     auto as = a.template slice<K, M>(int(group * K), 0);
