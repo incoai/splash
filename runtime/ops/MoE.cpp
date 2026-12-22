@@ -392,9 +392,9 @@ void addTrellisExperts(metal::CommandGraph &graph, const MoeBuffers &buffers, co
 // them) quantized by the same rule, a row per route; and down over those into
 // expertOutput, which the combine reads. Each pass runs the live tiles alone,
 // times its experts' scales (BlockMoeWeights::expertScales), and is named by
-// its projections' format, which the gate, the up and their shared experts
-// share where the plan has the passes (moeInt8Experts): the gate/up pass
-// decodes both in it.
+// its projections' routed format and, where it differs, their shared one,
+// which the gate and the up share where the plan has the passes
+// (moeInt8Experts): the gate/up pass decodes both in them.
 void addInt8Experts(metal::CommandGraph &graph, const MoeBuffers &buffers, const BlockMoeWeights &weights,
                     const MoePlan &plan, const MoeGroupParams &group) {
   const MoeShape shape = plan.shape();
@@ -403,13 +403,19 @@ void addInt8Experts(metal::CommandGraph &graph, const MoeBuffers &buffers, const
   const uint32_t tiles = plan.maximumTiles(), floorSlots = weights.chunks.floorSlots(),
                  chunkSlots = weights.chunks.chunkSlots();
   const BlockExpertProjection &gate = weights.gate, &up = weights.up, &down = weights.down;
-  if (gate.routed.formatId != up.routed.formatId || gate.shared.formatId != gate.routed.formatId ||
-      up.shared.formatId != up.routed.formatId || down.shared.formatId != down.routed.formatId)
-    throw std::invalid_argument("the int8 expert passes decode a pass's routed and shared experts, and gate and up, "
-                                "in one format");
+  if (gate.routed.formatId != up.routed.formatId || gate.shared.formatId != up.shared.formatId ||
+      !quant_moe_int8_formats(gate.routed.formatId, gate.shared.formatId) ||
+      !quant_moe_int8_formats(down.routed.formatId, down.shared.formatId))
+    throw std::invalid_argument("the int8 expert passes decode gate and up in the same formats, and each pass's "
+                                "routed and shared experts in ones quant_moe_int8_formats takes");
+  const auto kernel = [](const BlockExpertProjection &p) {
+    std::string name = std::string("moe_expert_int8_") + p.routed.name();
+    if (p.shared.formatId != p.routed.formatId) name += std::string("_") + p.shared.name();
+    return name;
+  };
   const std::string slices(compiledRouting(shape).slicesSuffix);
   addGgufPrefillInt8Quantize(graph, buffers.input, scratch.inputCodes, scratch.inputScales, hidden, rows, rows);
-  graph.add(std::string("moe_expert_int8_") + gate.routed.name() + "_gate_up" + slices,
+  graph.add(kernel(gate) + "_gate_up" + slices,
             {scratch.inputCodes, scratch.inputScales, scratch.tileDescriptors, scratch.tileCount,
              gate.shared.plane0, gate.shared.plane1Slot(), gate.shared.meta,
              up.shared.plane0, up.shared.plane1Slot(), up.shared.meta,
@@ -422,7 +428,7 @@ void addInt8Experts(metal::CommandGraph &graph, const MoeBuffers &buffers, const
             metal::IndirectGrid{scratch.tileCount, offsetof(MoeTileCount, gate_up_grid)},
             {2 * GGUF_PREFILL_INT8_THREADS, 1, 1});
   graph.addresses(weights.chunks.planes());
-  graph.add(std::string("moe_expert_int8_") + down.routed.name() + "_down" + slices,
+  graph.add(kernel(down) + "_down" + slices,
             {scratch.intermediateCodes, scratch.intermediateScales, scratch.tileDescriptors, scratch.tileCount,
              down.shared.plane0, down.shared.plane1Slot(), down.shared.meta, scratch.expertOutput, weights.slotTable,
              weights.expertScales},

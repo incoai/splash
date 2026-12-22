@@ -449,7 +449,8 @@ struct MoeConfig final {
   // (selectFloatPlan).
   FloatPlan router{};
   // A resident block's prefill passes on int8 activations where its expert
-  // projections are af4g64 or af5g64 (MoE::addRouted, moe_int8.metal).
+  // projections are in formats quant_moe_int8_formats takes (MoE::addRouted,
+  // moe_int8.metal).
   bool int8Passes = false;
   // A resident block's gate/up and down passes over all its tiles in one
   // dispatch, on staged tiles of 8 or 32 rows (moe_expert_gguf_m<rows>_chained)

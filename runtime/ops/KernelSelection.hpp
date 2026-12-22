@@ -156,8 +156,8 @@ struct SplitChoice final {
 [[nodiscard]] uint32_t moeRouterFormat(std::span<const BlockMoeWeights *const> blocks) noexcept;
 // Whether the int8 expert passes take the blocks of `shape`: a routing they
 // compile (one or two shared slices, SiLU's activation), and each
-// projection's routed and shared experts, in every block, in one format they
-// take (quant_moe_int8_format), the gate's and the up's the same one: what the
+// projection's routed and shared experts, in every block, in formats they
+// take (quant_moe_int8_formats), the gate's and the up's the same: what the
 // weights' files say, before and after they load. Whether the experts stream is the start's choice
 // (RuntimeGeometry::from takes it); MoeShape::int8Experts is both.
 [[nodiscard]] bool moeInt8Experts(const MoeShape &shape, std::span<const BlockMoeWeights *const> blocks) noexcept;
