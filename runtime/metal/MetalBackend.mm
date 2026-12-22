@@ -330,6 +330,14 @@ id<MTLLibrary> loadLibrary(id<MTLDevice> device, const std::string &metallibPath
     return library;
 }
 
+std::string pipelineConstants(std::span<const uint32_t> constants) {
+    std::string values;
+    for (const uint32_t value : constants)
+        values += (values.empty() ? "(" : ",") + std::to_string(value);
+    if (!values.empty()) values += ')';
+    return values;
+}
+
 // The pipeline of function `name` of `source` at these function constants,
 // and with `stagedExpertTiles` (an instrumented backend's,
 // BackendInstrumentation::stageExpertTiles) kMoeStagedOnly true where the
@@ -357,14 +365,14 @@ id<MTLComputePipelineState> createPipeline(id<MTLDevice> device, id<MTLLibrary> 
     }
     if (!function) {
         throw MetalBackendError(
-            "missing Metal function: " + std::string(name) +
+            "missing Metal function: " + std::string(name) + pipelineConstants(constants) +
             (error ? ": " + errorDescription(error) : ""));
     }
     id<MTLComputePipelineState> result =
         [device newComputePipelineStateWithFunction:function error:&error];
     if (!result) {
         throw MetalBackendError(
-            "unable to create Metal pipeline " + std::string(name) +
+            "unable to create Metal pipeline " + std::string(name) + pipelineConstants(constants) +
             ": " + errorDescription(error));
     }
     return result;
@@ -1621,10 +1629,7 @@ struct MetalBackend::Impl {
     void noteCreated(std::string_view name, std::span<const uint32_t> constants, double milliseconds) {
         if (!serving.load(std::memory_order_relaxed)) return;
         pipelinesWhileServing.fetch_add(1, std::memory_order_relaxed);
-        std::string values;
-        for (const uint32_t value : constants)
-            values += (values.empty() ? "(" : ",") + std::to_string(value);
-        if (!values.empty()) values += ')';
+        const std::string values = pipelineConstants(constants);
         // Its request waited for it: a warning where that is a wait to
         // notice, as a cold pipeline of every format's seconds were; a
         // notice otherwise, as an image's first kernels.

@@ -886,6 +886,10 @@ void preparedPipelinesCompileAhead(const std::string &metallibPath) {
     rejects([&] { backend.preparePipelines({&missing, 1}); },
             "missing Metal function: does_not_exist",
             "a dispatch of a missing function was prepared");
+    missing.constants = {3, 0, 7};
+    rejects([&] { backend.preparePipelines({&missing, 1}); },
+            "missing Metal function: does_not_exist(3,0,7)",
+            "a failed specialization did not identify its function constants");
     require(backend.healthy() &&
                 BackendInstrumentation::submittedCommands(backend) == 1,
             "a rejected preparation poisoned the backend or submitted work");
