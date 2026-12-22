@@ -333,14 +333,16 @@ inline constexpr bool quant_register_format(uint32_t format) {
 // q - 1, exact in int8, with one d per 128-input block.
 inline constexpr bool quant_decode_int8_format(uint32_t format) { return format == GGUF_FMT_PQ20; }
 // The formats the int8 prefill tile decodes, as X(format id, kernel name
-// token): codes of 4, 5 or 8 bits in Q4_K's, Q5_K's or Q8_0's planes, int8
+// token): codes of 2, 3, 4, 5 or 8 bits in the planes of their width, int8
 // exactly (8-bit affine codes less 128), under an affine s and z per 64
-// inputs (MLX in groups of 64) or a d per 32 (Q8_0). The tile's kernels
+// or 128 inputs or a d per 32 (Q8_0). The tile's kernels
 // (kernels/prefill/gguf_prefill_int8.metal gguf_prefill_int8_<token>_*) are
 // this list's, and so is quant_prefill_int8_format: a format the tile
 // decodes is one every unit of it takes the tile for.
 #define QUANT_PREFILL_INT8_FORMATS(X)                                                                               \
-  X(GGUF_FMT_AF4G64, af4g64) X(GGUF_FMT_AF5G64, af5g64) X(GGUF_FMT_AF8G64, af8g64) X(GGUF_FMT_Q80, q80)
+  X(GGUF_FMT_AF3G64, af3g64) X(GGUF_FMT_AF4G64, af4g64) X(GGUF_FMT_AF5G64, af5g64) X(GGUF_FMT_AF8G64, af8g64)     \
+  X(GGUF_FMT_AF2G64, af2g64) X(GGUF_FMT_AF2G128, af2g128) X(GGUF_FMT_AF3G128, af3g128) X(GGUF_FMT_AF4G128, af4g128) \
+  X(GGUF_FMT_Q80, q80)
 // Whether the int8 prefill tile takes a format (QUANT_PREFILL_INT8_FORMATS).
 inline constexpr bool quant_prefill_int8_format(uint32_t format) {
 #define QUANT_PREFILL_INT8_IS(F, f) || format == (F)

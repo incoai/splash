@@ -113,8 +113,8 @@ enum class LinearEpilogue : uint8_t { None, Residual, GateUp, UpWithGate, HyperL
 // (Apple9), over an activation table, all the plan's rows in one threadgroup,
 // up to kMaximumRegisterRows, optional K splits.
 // GgufPrefillInt8: a prefill chunk's plans past one row group of weights in
-// the formats it decodes (quant_prefill_int8_format: MLX affine 4-, 5- and
-// 8-bit g64 and Q8_0) in int8 activations, quantized per row
+// the formats it decodes (quant_prefill_int8_format: MLX affine 2-, 3-, 4-, 5- and
+// 8-bit g64, 2-, 3- and 4-bit g128 and Q8_0) in int8 activations, quantized per row
 // and 64-input group into the scratch table, against the weights' exact codes
 // (kernels/prefill/gguf_prefill_int8.metal); not exact, unsplit, the prefill
 // tile's storage rows, no gate/up pair: it has no gate pass.

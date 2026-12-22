@@ -1238,7 +1238,8 @@ SERVE_OPTIONS = (
             choices=("auto", "bf16"),
             help="on M5 and later, auto rounds activations to 8 bits where the "
             "GPU multiplies them twice as fast and leaves the others bf16: long "
-            "prompts through MLX 4-, 5- and 8-bit weights in groups of 64 and "
+            "prompts through MLX 2-, 3-, 4-, 5- and 8-bit weights in groups of 64, "
+            "2-, 3- and 4-bit weights in groups of 128 and "
             "Q8_0 ones, rotated PQ2_0 decode and attention over the INT8 KV "
             "cache; bf16 keeps every activation "
             "bf16, for evaluations and bf16 parity (default: the model's: bf16 "
