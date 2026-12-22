@@ -102,11 +102,12 @@ FrameType write(Writer &out, const RequestFrame &request) {
   out.u64(request.cacheSalt.lo);
   out.u64(request.cacheSalt.hi);
   const ThinkingBudget thinking =
-      request.thinkingBudget.value_or(ThinkingBudget{.tokens = kNoThinkingBudget});
+      request.thinkingBudget.value_or(ThinkingBudget{kNoThinkingBudget, {}, 0});
   out.u32(thinking.tokens);
   out.u32(static_cast<uint32_t>(thinking.end.size()));
   out.u32(thinking.alsoEnds);
   out.u32(request.headTokens);
+  out.u32(static_cast<uint32_t>(thinking.start.size()));
   out.words(request.promptTokens);
   for (const ImageSpan &span : request.imageSpans) {
     out.u32(span.offset);
@@ -118,9 +119,11 @@ FrameType write(Writer &out, const RequestFrame &request) {
     out.u64(span.digestLo);
     out.u64(span.digestHi);
   }
-  out.raw(request.imagePixels);
   out.words(request.scoreTokens);
   out.words(thinking.end);
+  out.words(thinking.start);
+  if (request.flags & kSpanFramesFlag)
+    for (const ImageSpan &span : request.imageSpans) out.u32(span.frames);
   return FrameType::Request;
 }
 
@@ -152,6 +155,19 @@ FrameType write(Writer &out, const ReleaseRequestFrame &request) {
 FrameType write(Writer &out, const StopFrame &stop) {
   out.u64(stop.requestId);
   return FrameType::Stop;
+}
+
+FrameType write(Writer &out, const GpuShareFrame &share) {
+  out.u64(share.correlationId);
+  out.u32(share.percent);
+  return FrameType::GpuShare;
+}
+
+FrameType write(Writer &out, const ImagePixelsFrame &pixels) {
+  out.u64(pixels.requestId);
+  out.u32(pixels.span);
+  out.raw(pixels.pixels);
+  return FrameType::ImagePixels;
 }
 
 struct Header {
@@ -217,6 +233,12 @@ EngineEvent decodeEvent(FrameType type, Reader &in) {
     const uint32_t count = in.u32();
     event.simulationTokens = in.words(count);
     event.parents = in.words(count);
+    return event;
+  }
+  case FrameType::PixelsRequest: {
+    PixelsRequestEvent event;
+    event.requestId = in.u64();
+    event.spans = in.words(in.u32());
     return event;
   }
   case FrameType::Done: {

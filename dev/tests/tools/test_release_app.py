@@ -6,6 +6,7 @@ import plistlib
 import re
 import shlex
 import subprocess
+import tarfile
 import tempfile
 import unittest
 from contextlib import contextmanager, redirect_stderr, redirect_stdout
@@ -159,6 +160,12 @@ class ReleaseAppTests(unittest.TestCase):
                 release_app.checkout_problems("1.5.0"),
                 ["the checkout has changes: README.md, notes.md"],
             )
+            # Whatever the checkout's git configuration hides of them.
+            git("config", "status.showUntrackedFiles", "no")
+            self.assertEqual(
+                release_app.checkout_problems("1.5.0"),
+                ["the checkout has changes: README.md, notes.md"],
+            )
             git("add", "README.md", "notes.md")
             git("commit", "-q", "-m", "Second")
             self.assertEqual(
@@ -250,18 +257,51 @@ class ReleaseAppTests(unittest.TestCase):
         self.assertEqual((name, team), (release_app.UNSET_IDENTITY, "TEAMID"))
         self.assertIn("SIGN_IDENTITY", problem)
 
-    def command_line(self, formula=True):
+    def head(self):
+        """The commit self.root is a checkout of, made the first time."""
+
+        def git(*arguments):
+            return subprocess.run(
+                ["git", "-c", "user.name=Test", "-c", "user.email=test@example.com"]
+                + list(arguments),
+                cwd=self.root,
+                env={
+                    **os.environ,
+                    "GIT_CONFIG_GLOBAL": os.devnull,
+                    "GIT_CONFIG_NOSYSTEM": "1",
+                },
+                check=True,
+                capture_output=True,
+                text=True,
+            ).stdout.strip()
+
+        if not (self.root / ".git").exists():
+            git("init", "-q")
+            git("commit", "-q", "--allow-empty", "-m", "First")
+        return git("rev-parse", "HEAD")
+
+    def command_line(self, formula=True, built=None):
         """Leave the command line's files of release 1.5.0 in self.root/dist,
-        the formula naming them unless formula is false; return them."""
+        the archive's release.json recording built, by default a clean
+        checkout of self.root's HEAD, and the formula naming the archive and
+        the bottle unless formula is false; return them."""
         dist = self.root / "dist"
         dist.mkdir(exist_ok=True)
         files = [dist / ARCHIVE, dist / f"{ARCHIVE}.sha256", dist / BOTTLE]
-        for path in files:
-            path.write_text(f"{path.name}\n")
-        digests = [package.digest(dist / ARCHIVE), package.digest(dist / BOTTLE)]
-        (dist / "splash.rb").write_text(
-            "".join(f'sha256 "{digest}"\n' for digest in digests[: 2 if formula else 1])
-        )
+        if built is None:
+            built = {"commit": self.head(), "clean": True}
+        record = json.dumps({"version": "1.5.0", **built}).encode()
+        member = tarfile.TarInfo(f"{ARCHIVE.removesuffix('.tar.gz')}/release.json")
+        member.size = len(record)
+        with tarfile.open(files[0], "w:gz") as archive:
+            archive.addfile(member, io.BytesIO(record))
+        archive, checksum, bottle = files
+        checksum.write_text(package.digest(archive) + "\n")
+        bottle.write_text("bottle\n")
+        text = f'  sha256 "{package.digest(archive)}"\n'
+        if formula:
+            text += f'  bottle do\n    sha256 arm64_tahoe: "{package.digest(bottle)}"\n  end\n'
+        (dist / "splash.rb").write_text(text)
         return files
 
     def test_a_release_carries_the_command_lines_files_of_its_version(self):
@@ -284,6 +324,78 @@ class ReleaseAppTests(unittest.TestCase):
                 release_app.command_line("1.5.0", "26.4")[2],
                 f"^dist/splash.rb is not the formula of {re.escape(ARCHIVE)}",
             )
+            # An archive built from another commit, as one made before the
+            # release's last commit was, from HEAD with a change since
+            # stashed, or by a package.py that recorded neither.
+            for built in (
+                {"commit": "0" * 40, "clean": True},
+                {"commit": self.head(), "clean": False},
+                {},
+            ):
+                with self.subTest(built=built):
+                    self.command_line(built=built)
+                    self.assertEqual(
+                        release_app.command_line("1.5.0", "26.4")[2],
+                        f"{ARCHIVE} is not built from a clean checkout of HEAD: "
+                        "remove dist/'s files of 1.5.0, then make package and "
+                        "make package-bottle",
+                    )
+
+            # Nor is one that records no checkout: an archive whose
+            # release.json is missing, a folder, not JSON or no object, or no
+            # archive at all, as one copied in by hand or damaged.
+            def entry(name, content=b"", kind=tarfile.REGTYPE):
+                member = tarfile.TarInfo(name)
+                member.type, member.size = kind, len(content)
+                return member, content
+
+            record = f"{ARCHIVE.removesuffix('.tar.gz')}/release.json"
+            for kind, members in (
+                ("missing", [entry("other.json", b"{}")]),
+                ("folder", [entry(record, kind=tarfile.DIRTYPE)]),
+                ("not JSON", [entry(record, b"{")]),
+                ("no object", [entry(record, b"[]")]),
+                ("no archive", None),
+            ):
+                with self.subTest(archive=kind):
+                    self.command_line()
+                    path = self.root / "dist" / ARCHIVE
+                    if members is None:
+                        path.write_bytes(b"not an archive")
+                    else:
+                        with tarfile.open(path, "w:gz") as made:
+                            for member, content in members:
+                                made.addfile(member, io.BytesIO(content))
+                    self.assertRegex(
+                        release_app.command_line("1.5.0", "26.4")[2],
+                        f"^{re.escape(ARCHIVE)} is not built from a clean checkout",
+                    )
+
+    def test_release_checks_version_and_digests(self):
+        with mock.patch.object(release_app, "ROOT", self.root):
+
+            def problem():
+                return release_app.command_line("1.5.0", "26.4")[2]
+
+            for wrong in ({"version": "1.4.0"}, {"clean": 1}):
+                with self.subTest(wrong=wrong):
+                    self.command_line(
+                        built={"commit": self.head(), "clean": True, **wrong}
+                    )
+                    self.assertIsNotNone(problem())
+            archive, checksum, _ = self.command_line()
+            checksum.write_text("0" * 64 + "\n")
+            self.assertIsNotNone(problem())
+            checksum.write_text(package.digest(archive) + "\n")
+            formula = self.root / "dist/splash.rb"
+            valid = formula.read_text()
+            for before, after in (
+                ("sha256", "# sha256"),
+                ("arm64_tahoe:", "arm64_sequoia:"),
+            ):
+                with self.subTest(after=after):
+                    formula.write_text(valid.replace(before, after))
+                    self.assertIsNotNone(problem())
 
     def precheck(self, *findings, stdout=None):
         """precheck an app whose notary checks find findings, pairs of a level
@@ -690,12 +802,19 @@ end
         self.assertFalse(any("brew" in line for line in candidate))
 
     def release(
-        self, version, *arguments, problems=(), keychain=IDENTITY, checked=None
+        self,
+        version,
+        *arguments,
+        problems=(),
+        keychain=IDENTITY,
+        release_key=True,
+        checked=None,
     ):
         """Run main for version, everything but its own steps mocked, in a
         checkout at self.root whose keychains hold keychain, or nothing for
-        None, the appcast's check raising checked; return the release folder,
-        what was printed and the steps taken, in order."""
+        None, and the release key unless release_key is false, the appcast's
+        check raising checked; return the release folder, what was printed
+        and the steps taken, in order."""
         steps = []
         (self.root / "dist").mkdir(exist_ok=True)
 
@@ -758,6 +877,7 @@ end
             mock.patch.object(release_app, "verify", side_effect=verify),
             mock.patch.object(appcast, "generate", side_effect=generate),
             mock.patch.object(appcast, "check", side_effect=check),
+            mock.patch.object(appcast, "keychain_holds_key", return_value=release_key),
             mock.patch.object(package_app, "build_number", return_value="1700"),
             mock.patch.object(
                 release_app, "previous_release", side_effect=previous_release
@@ -868,6 +988,37 @@ end
             self.assertIn(line, lines)
         self.assertFalse(any(".1.5.0-dry-run-" in line for line in lines))
 
+    def test_a_dry_run_without_the_release_key_leaves_the_appcast_out(self):
+        # And lists it at its start and its end, as a release would stop
+        # there; a key file stands in for the keychain's.
+        self.command_line()
+        stop = (
+            "A release would stop here: there is no release key: no keychain "
+            "holds one for ai.inco.splash, and SPARKLE_KEY_FILE is not set."
+        )
+        key_file = self.root / "release-key"
+        key_file.write_text("throwaway\n")
+        with mock.patch.object(package_app, "SPARKLE_PUBLIC_KEY", KEY):
+            release, printed, steps = self.release(
+                "1.5.0", "--dry-run", release_key=False
+            )
+            folder = release.with_name("1.5.0-dry-run")
+            self.assertNotIn("appcast.xml", self.files(folder))
+            self.assertEqual(
+                [step for step in steps if step[0] in ("appcast", "check")], []
+            )
+            lines = printed.splitlines()
+            self.assertEqual(lines.count(stop), 2)
+            self.assertIn("Skipped appcast.xml: there is no release key.", lines)
+            _, printed, steps = self.release(
+                "1.5.0",
+                *("--dry-run", "--sparkle-key-file", str(key_file)),
+                release_key=False,
+            )
+        self.assertIn(("appcast", b"disk image", key_file), steps)
+        self.assertNotIn(stop, printed)
+        self.assertIn("appcast.xml", self.files(folder))
+
     def test_a_release_staples_the_app_before_its_disk_image_is_built(self):
         # And the appcast signs the disk image as stapled, which is what the
         # checksums and the cask describe too. A release carries the command
@@ -973,6 +1124,23 @@ end
             ],
         )
         self.assertFalse((self.root / "dist/release").exists())
+        # Nor one without the release key, which signs the appcast only once
+        # both notarizations are done.
+        self.command_line()
+        with (
+            mock.patch.object(package_app, "SPARKLE_PUBLIC_KEY", KEY),
+            self.assertRaisesRegex(
+                SystemExit,
+                "^error: there is no release key: no keychain holds one for "
+                "ai.inco.splash, and SPARKLE_KEY_FILE is not set$",
+            ),
+        ):
+            self.release(
+                "1.5.0",
+                *("--sign", IDENTITY, "--notary-profile", "splash"),
+                release_key=False,
+            )
+        self.assertFalse((self.root / "dist/release").exists())
         # One already made is not made again.
         (self.root / "dist/release/1.5.0").mkdir(parents=True)
         self.command_line()
@@ -981,6 +1149,75 @@ end
             self.assertRaisesRegex(SystemExit, "^error: .*/dist/release/1.5.0 exists$"),
         ):
             self.release("1.5.0", "--sign", IDENTITY, "--notary-profile", "splash")
+
+    def test_rebuilding_the_archive_does_not_change_the_release_checksum(self):
+        archive, checksum, _ = self.command_line()
+        expected = package.digest(archive)
+        with mock.patch.object(package_app, "SPARKLE_PUBLIC_KEY", KEY):
+            folder, _, _ = self.release(
+                "1.5.0", "--sign", IDENTITY, "--notary-profile", "splash"
+            )
+        archive.unlink()
+        archive.write_bytes(b"a later build")
+        checksum.write_text(package.digest(archive) + "\n")
+        self.assertEqual((folder / checksum.name).read_text(), expected + "\n")
+        self.assertEqual(package.digest(folder / archive.name), expected)
+
+    def test_replacing_an_artifact_after_preflight_stops_the_release(self):
+        # A concurrent rebuild can replace any of the checked names before
+        # the release takes its own links and copies.
+        command_line = release_app.command_line
+
+        def replace(*args):
+            checked = command_line(*args)
+            self.assertIsNone(checked[2])
+            new = path.with_suffix(".new")
+            new.write_bytes(b"another build")
+            new.replace(path)
+            return checked
+
+        for name in (ARCHIVE, ARCHIVE + ".sha256", BOTTLE, "splash.rb"):
+            self.command_line()
+            path = self.root / "dist" / name
+            with (
+                self.subTest(name=name),
+                mock.patch.object(package_app, "SPARKLE_PUBLIC_KEY", KEY),
+                mock.patch.object(release_app, "command_line", replace),
+                redirect_stderr(io.StringIO()),
+                self.assertRaisesRegex(RuntimeError, "staged command line"),
+            ):
+                self.release("1.5.0", "--sign", IDENTITY, "--notary-profile", "splash")
+            self.assertFalse((self.root / "dist/release/1.5.0").exists())
+
+    def test_a_release_that_appeared_during_the_build_stays(self):
+        self.command_line()
+        destination = self.root / "dist/release/1.5.0"
+        make = release_app.make
+
+        def another_release(*args):
+            make(*args)
+            destination.mkdir()
+            if filled:
+                (destination / "notes.md").write_text("Other build")
+            return None
+
+        for filled in (False, True):
+            with (
+                self.subTest(filled=filled),
+                mock.patch.object(package_app, "SPARKLE_PUBLIC_KEY", KEY),
+                mock.patch.object(release_app, "make", another_release),
+                redirect_stderr(io.StringIO()),
+            ):
+                with self.assertRaises(FileExistsError):
+                    self.release(
+                        "1.5.0", "--sign", IDENTITY, "--notary-profile", "splash"
+                    )
+                if filled:
+                    self.assertEqual(
+                        (destination / "notes.md").read_text(), "Other build"
+                    )
+                    (destination / "notes.md").unlink()
+                destination.rmdir()
 
     def test_a_release_that_stops_keeps_what_it_made(self):
         # Its notary logs among it, which a second run would not bring back.
@@ -1002,6 +1239,19 @@ end
         self.assertTrue(kept.name.startswith(".1.5.0-"))
         self.assertIn("notary/Splash-1.5.0.dmg.json", self.files(kept))
         self.assertEqual(stderr.getvalue(), f"Stopped; what it made is in {kept}.\n")
+        # A dry run that stops keeps the earlier one, which only a whole one
+        # replaces.
+        earlier = self.root / "dist/release/1.5.0-dry-run"
+        earlier.mkdir()
+        (earlier / "notes.md").write_text("Earlier notes\n")
+        with (
+            mock.patch.object(package_app, "SPARKLE_PUBLIC_KEY", KEY),
+            redirect_stderr(io.StringIO()),
+            self.assertRaisesRegex(RuntimeError, "not signed"),
+        ):
+            self.release("1.5.0", "--dry-run", checked=RuntimeError("not signed"))
+        self.assertEqual(self.files(earlier), ["notes.md"])
+        self.assertEqual((earlier / "notes.md").read_text(), "Earlier notes\n")
 
     def test_the_release_script_takes_the_arguments_make_passes(self):
         variables = (

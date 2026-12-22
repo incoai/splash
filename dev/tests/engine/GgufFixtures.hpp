@@ -146,10 +146,12 @@ inline void checkGolden(const Goldens &hashes, const std::string &name, std::spa
 
 // Every byte random and every half scale a random finite half: either sign,
 // zero and subnormal included; an MLX affine format's bf16 scales and biases
-// random finite bf16s; NVFP4's and FP8's blocks as makeNative draws them.
+// random finite bf16s; NVFP4's, FP8's and the zero-point formats' blocks as
+// makeNative draws them.
 inline std::vector<uint8_t> fixture(Fmt f, uint32_t rows, uint32_t K, uint32_t seed) {
   std::mt19937 rng(seed);
-  if (gguf_reference::nvfp4(f) || f == gguf_reference::FP8) return gguf_reference::makeNative(f, rows, K, rng);
+  if (gguf_reference::nvfp4(f) || f == gguf_reference::FP8 || gguf_reference::zeroPoint(f))
+    return gguf_reference::makeNative(f, rows, K, rng);
   if (gguf_reference::affine(f)) {
     std::vector<uint8_t> native((size_t)rows * gguf_reference::rowBytes(f, K));
     for (auto &b : native) b = (uint8_t)rng();
@@ -582,7 +584,7 @@ inline std::vector<test_gguf::Key> metadata(const model::QwenTargetDimensions &g
   key("attention.value_length", g.attentionHeadDimension);
   if (hybrid) key("rope.dimension_count", 2 * g.rotaryPairs);
   keys.push_back(test_gguf::float32Key(arch + ".rope.freq_base", g.rotaryTheta));
-  keys.push_back(test_gguf::float32Key(arch + ".attention.layer_norm_rms_epsilon", 1e-6F));
+  keys.push_back(test_gguf::float32Key(arch + ".attention.layer_norm_rms_epsilon", float(g.rmsEpsilon)));
   if (hybrid) {
     key("full_attention_interval", g.fullAttentionPeriod);
     key("ssm.conv_kernel", model::kGdnConvolutionTaps);

@@ -11,9 +11,11 @@ namespace splash::ops {
 
 class Embedding final {
 public:
+  // The table's rows of `rows` tokens into `output`'s rows of `element`: bf16,
+  // or fp32 for a residual stream held in fp32, each value its decode as is.
   static void add(metal::CommandGraph &graph, metal::MetalBuffer tokens,
                   const EmbeddingWeights &table, metal::MetalBuffer output,
-                  uint32_t rows);
+                  uint32_t rows, FloatOutput element = FloatOutput::BFloat16);
   // Each of `lanes` lanes' mask rows of its SPLASH_DRAFT_QUERY_ROWS draft
   // input rows of `width` values, all but row 0, its anchor's, set to the bf16
   // row `mask`.

@@ -56,6 +56,23 @@ class WeightBytesTests(unittest.TestCase):
             weights.compare({"x": A, "y": B}, {"x": A})["failures"],
         )
 
+    def test_invalid_or_repeated_images_cannot_compare_equal(self):
+        image = {"component": "target/layer-0.bin", "bytes": 8, "sha256": A}
+        for images in (
+            [],
+            [{**image, "sha256": B}, image],
+            [{**image, "bytes": 0}],
+            [{**image, "sha256": "invalid"}],
+        ):
+            with self.subTest(images=images), TemporaryDirectory() as directory:
+                build = Path(directory)
+                tool = build / weights.WEIGHT_DIGESTS
+                tool.parent.mkdir()
+                tool.write_text(f"#!/bin/sh\necho '{json.dumps(images)}'\n")
+                tool.chmod(0o755)
+                with self.assertRaises(ValueError):
+                    weights.digests(build, MODEL_ROOT)
+
     def test_digests_runs_the_build_tool(self):
         with TemporaryDirectory() as directory:
             build = Path(directory)

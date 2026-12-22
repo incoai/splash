@@ -70,6 +70,23 @@ class SuggestedModelsTests(unittest.TestCase):
         self.assertTrue(models)
         self.assertEqual([model for model in models if model not in suggested], [])
 
+    def test_the_app_suggests_qwen4_as_a_gguf_on_every_mac(self):
+        # mlx-community/Qwen4-35B-A3B-4bit, every linear layer 4-bit affine,
+        # ran out of tokens with its thinking open in 72 of 108 runs where
+        # unsloth's UD-Q4_K_M did in 49, and looped verbatim 7 times against
+        # none (#1050). The app offers, per name, the variant meant for the
+        # most memory a Mac has, the first listed among equals (Catalog.swift):
+        # on every Mac that is a GGUF, while the MLX row keeps an installed
+        # copy named and described as Qwen4-35B-A3B.
+        qwen4 = [row for row in suggested_rows() if row[1] == "Qwen4-35B-A3B"]
+        self.assertTrue(qwen4)
+        for memory in sorted({int(row[2]) for row in qwen4}):
+            with self.subTest(memory=memory):
+                fitting = [row for row in qwen4 if int(row[2]) <= memory]
+                most = max(int(row[2]) for row in fitting)
+                offered = next(row[0] for row in fitting if int(row[2]) == most)
+                self.assertIsNotNone(serve_options.split_model_id(offered)[1])
+
     def test_the_unsupported_model_error_names_each_model_the_readme_lists(self):
         # A user who read a model's name in the README finds it in the
         # engine's refusal of a model it does not serve.
@@ -80,8 +97,16 @@ class SuggestedModelsTests(unittest.TestCase):
                 upstream.check_model("mlx-affine", "none", config)
         supported = str(refused.exception).partition("; supported: ")[2]
         self.assertTrue(supported, refused.exception)
-        names = set(re.findall(r"[^,() ][^,()]*[^,() ]", supported))
-        self.assertEqual([row[0] for row in readme_table() if row[0] not in names], [])
+        # Each name the refusal or a README row gives, such as a family and
+        # its fine-tune in "Qwen3.5-122B-A10B (including Ornith-1.5-122B)".
+        name = re.compile(r"[^,() ][^,()]*[^,() ]")
+        names = set(name.findall(supported))
+        listed = [
+            each
+            for row in readme_table()
+            for each in name.findall(row[0].replace("including ", ""))
+        ]
+        self.assertEqual([each for each in listed if each not in names], [])
 
 
 if __name__ == "__main__":

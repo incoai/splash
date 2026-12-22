@@ -9,10 +9,14 @@ from dataclasses import replace
 from server import protocol as wire
 
 _HEADER = struct.Struct("<4sHHQ")
-_REQUEST = struct.Struct("<QBBQQIIIffIffffQIIIQQIIII")
+_REQUEST = struct.Struct("<QBBQQIIIffIffffQIIIQQIIIII")
 _IMAGE_SPAN = struct.Struct("<IIIIIIQQ")
 _MASK_RESPONSE = struct.Struct("<QQII")
 _ID = struct.Struct("<Q")
+# Correlation id, percent.
+_GPU_SHARE = struct.Struct("<QI")
+# Request id, span index; the pixels follow.
+_IMAGE_PIXELS = struct.Struct("<QI")
 
 
 def request_frame(**overrides) -> wire.RequestFrame:
@@ -24,12 +28,11 @@ def request_frame(**overrides) -> wire.RequestFrame:
         absolute_deadline_unix_micros=1,
         remaining_deadline_micros=1,
         logical_max_output_tokens=1,
-        prompt_tokens=(1,),
+        prompt_tokens=array.array("I", (1,)),
         sampling=wire.SamplingParameters(),
         seed=0,
         constraint=wire.ConstraintMode.NONE,
         image_spans=(),
-        image_pixels=b"",
         score_tokens=(),
         generation_prompt_tokens=0,
         flags=wire.RequestFlag(0),
@@ -120,6 +123,13 @@ def _event_payload(event: wire.EngineEvent) -> tuple[wire.FrameType, bytes]:
                 *event.simulation_tokens,
                 *event.parents,
             )
+        case wire.PixelsRequestEvent():
+            return wire.FrameType.PIXELS_REQUEST, struct.pack(
+                f"<QI{len(event.spans)}I",
+                event.request_id,
+                len(event.spans),
+                *event.spans,
+            )
         case wire.DoneEvent():
             return wire.FrameType.DONE, struct.pack(
                 f"<QBBIIQQQIIIII{len(event.option_logits)}f",
@@ -172,6 +182,13 @@ def _words(payload: bytes, offset: int, count: int) -> tuple[int, ...]:
     return struct.unpack_from(f"<{count}I", payload, offset)
 
 
+# The request flag whose frame ends with its spans' frame counts
+# (server/protocol.py _SPAN_FRAMES); a span of two frames is a video's group,
+# pooled 2x2 by the one tower that takes them, Muse Glimmer's.
+_SPAN_FRAMES = 1 << 5
+_VIDEO_POOL = 2
+
+
 def _decode_request(payload: bytes, patch: int) -> wire.RequestFrame:
     (
         request_id,
@@ -193,9 +210,10 @@ def _decode_request(payload: bytes, patch: int) -> wire.RequestFrame:
         thinking_end_count,
         thinking_also_ends,
         head_tokens,
+        thinking_start_count,
     ) = _REQUEST.unpack_from(payload)
     offset = _REQUEST.size
-    prompt = _words(payload, offset, prompt_count)
+    prompt = array.array("I", payload[offset : offset + 4 * prompt_count])
     offset += 4 * prompt_count
     spans = []
     for index in range(span_count):
@@ -224,11 +242,24 @@ def _decode_request(payload: bytes, patch: int) -> wire.RequestFrame:
         )
     spans = tuple(spans)
     offset += _IMAGE_SPAN.size * span_count
-    pixel_bytes = sum(span.pixel_bytes for span in spans)
-    pixels = bytes(payload[offset : offset + pixel_bytes])
-    offset += pixel_bytes
     scores = _words(payload, offset, score_count)
     thinking_end = _words(payload, offset + 4 * score_count, thinking_end_count)
+    thinking_start = _words(
+        payload,
+        offset + 4 * (score_count + thinking_end_count),
+        thinking_start_count,
+    )
+    if flags & _SPAN_FRAMES:
+        counts = _words(
+            payload,
+            offset + 4 * (score_count + thinking_end_count + thinking_start_count),
+            span_count,
+        )
+        spans = tuple(
+            replace(span, frames=count, pool=_VIDEO_POOL if count > 1 else 1)
+            for span, count in zip(spans, counts, strict=True)
+        )
+        flags &= ~_SPAN_FRAMES
     return wire.RequestFrame(
         request_id,
         wire.RequestPriority(priority),
@@ -240,14 +271,15 @@ def _decode_request(payload: bytes, patch: int) -> wire.RequestFrame:
         seed,
         wire.ConstraintMode(constraint),
         spans,
-        pixels,
         scores,
         generation_prompt_tokens,
         wire.RequestFlag(flags),
         salt_lo | salt_hi << 64,
         None
         if thinking_tokens == 0xFFFFFFFF
-        else wire.ThinkingBudget(thinking_tokens, thinking_end, thinking_also_ends),
+        else wire.ThinkingBudget(
+            thinking_tokens, thinking_end, thinking_also_ends, thinking_start
+        ),
         head_tokens,
     )
 
@@ -282,6 +314,13 @@ def decode_client_frame(
             return wire.ReleaseRequestFrame(*_ID.unpack(payload))
         case wire.FrameType.STOP:
             return wire.StopFrame(*_ID.unpack(payload))
+        case wire.FrameType.GPU_SHARE:
+            return wire.GpuShareFrame(*_GPU_SHARE.unpack(payload))
+        case wire.FrameType.IMAGE_PIXELS:
+            request_id, span = _IMAGE_PIXELS.unpack_from(payload)
+            return wire.ImagePixelsFrame(
+                request_id, span, bytes(payload[_IMAGE_PIXELS.size :])
+            )
     raise ValueError(f"frame type {frame_type:#06x} is not a client frame")
 
 

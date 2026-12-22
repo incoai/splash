@@ -3,7 +3,7 @@
 #include "metal/kernels/common/draft_context_window.h"
 
 // A grid of (row, KV head) tasks of a draft of KVHeads KV heads.
-template <uint KVHeads>
+template <uint KVHeads, class Epsilon>
 inline void prefill_draft_context_kv_body(
     device const bfloat *context_kv, device const bfloat *k_norm,
     device const float *rope_cos, device const float *rope_sin,
@@ -15,7 +15,7 @@ inline void prefill_draft_context_kv_body(
   const uint row = task / KVHeads;
   if (row >= params.tokens)
     return;
-  draft_context_kv_phase<KVHeads>(
+  draft_context_kv_phase<KVHeads, Epsilon>(
       context_kv + ulong(row) * RowWidth, k_norm,
       rope_cos + ulong(row) * SPLASH_DRAFT_ROPE_PAIRS,
       rope_sin + ulong(row) * SPLASH_DRAFT_ROPE_PAIRS, keys, values,
@@ -23,7 +23,7 @@ inline void prefill_draft_context_kv_body(
       simd_group, reductions, normalized);
 }
 
-#define SPLASH_PREFILL_DRAFT_CONTEXT_KV(NAME, KV_HEADS)                        \
+#define SPLASH_PREFILL_DRAFT_CONTEXT_KV(NAME, KV_HEADS, EPSILON)               \
   kernel void NAME(device const bfloat *context_kv [[buffer(0)]],              \
                    device const bfloat *k_norm [[buffer(1)]],                  \
                    device const float *rope_cos [[buffer(2)]],                 \
@@ -37,15 +37,18 @@ inline void prefill_draft_context_kv_body(
                    uint simd_group [[simdgroup_index_in_threadgroup]]) {       \
     threadgroup float reductions[8];                                           \
     threadgroup bfloat normalized[SPLASH_DRAFT_HEAD_DIMENSION];                \
-    prefill_draft_context_kv_body<KV_HEADS>(                                   \
+    prefill_draft_context_kv_body<KV_HEADS, EPSILON>(                          \
         context_kv, k_norm, rope_cos, rope_sin, keys, values, params, task,    \
         thread_index, lane, simd_group, reductions, normalized);               \
   }
 
+// Each pair's, and the first pair's for the key norm of epsilon 1e-5 as well
+// (_e5, metal/abi/DraftAttention.h).
 #define SPLASH_PREFILL_DRAFT_CONTEXT_KV_PAIR(q, kv, suffix, kv_suffix)        \
-  SPLASH_PREFILL_DRAFT_CONTEXT_KV(prefill_draft_context_kv##kv_suffix, kv)
+  SPLASH_PREFILL_DRAFT_CONTEXT_KV(prefill_draft_context_kv##kv_suffix, kv, RmsEpsilon)
 SPLASH_DRAFT_HEAD_PAIRS(SPLASH_PREFILL_DRAFT_CONTEXT_KV_PAIR)
 #undef SPLASH_PREFILL_DRAFT_CONTEXT_KV_PAIR
+SPLASH_PREFILL_DRAFT_CONTEXT_KV(prefill_draft_context_kv_e5, SPLASH_DRAFT_KV_HEADS, RmsEpsilonE5)
 
 kernel void
 prefill_draft_context_store(device const bfloat *context [[buffer(0)]],

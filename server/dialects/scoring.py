@@ -38,6 +38,7 @@ import json
 import math
 import string
 import weakref
+from array import array
 from dataclasses import dataclass
 
 from .. import request_fields
@@ -194,13 +195,14 @@ def encode_prompt(
 ):
     """Render messages with chat_template without thinking, as a request
     with effort none renders, and verify single-token answer slots. A model
-    that opens its reasoning itself (chat_format.think_start_ids), which
+    that opens its reasoning itself (chat_format.opens_own_reasoning), which
     effort none may leave reasoning, gets an empty reasoning block at the
     prompt's end, and one whose format frames its answer's text the frame's
-    opening (chat_format.text_frames), after which it answers. The
-    prompt is the rendered text as every prompt is tokenized, each surrogate
-    code point as U+FFFD: the one text its tokens, the slot checks and its
-    digest read.
+    opening (chat_format.text_frames), after which it answers; what the
+    generation prompt wrote of the first of them (chat_format.prompt_opens)
+    is not written again. The prompt is the rendered text as every prompt is
+    tokenized, each surrogate code point as U+FFFD: the one text its tokens,
+    the slot checks and its digest read.
 
     As SemIf's semif_phase1.direct.encode_prompt: each slot label must be
     one exact round-trip token, and appending it to the rendered prompt must
@@ -218,7 +220,7 @@ def encode_prompt(
     the model reads, without them.
     """
     tokenizer = prompt_tokenizer.tokenizer
-    rendered = render_chat_template(
+    rendered, _ = render_chat_template(
         tokenizer,
         prompt_tokenizer.quote(messages),
         {
@@ -232,13 +234,15 @@ def encode_prompt(
             ),
         },
     )
-    if chat_format.think_start_ids:
-        rendered += chat_format.think_open + chat_format.think_close
+    answer = ""
+    if chat_format.opens_own_reasoning:
+        answer += chat_format.think_open + chat_format.think_close
     if chat_format.text_frames:
-        rendered += chat_format.text_frames[0]
+        answer += chat_format.text_frames[0]
+    rendered += answer.removeprefix(chat_format.prompt_opens)
     head, tail = prompt_tokenizer.split(tokenizable(rendered))
     tail_ids = prompt_tokenizer.tokens(tail)
-    ids = head + tail_ids
+    ids = array("I", head + tail_ids)
     if not ids:
         raise ScoringUnsupported("the tokenizer produced an empty prompt")
     slots = []

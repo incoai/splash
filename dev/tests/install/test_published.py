@@ -19,6 +19,7 @@ REPO = Path(__file__).resolve().parents[3]
 GENERATION_CONFIGS = {
     "Qwen3.8-27B": ("Qwen/Qwen3.8-27B", "nvidia/Qwen3.8-27B-NVFP4"),
     "Qwen3.6-35B-A3B": ("Qwen/Qwen3.6-35B-A3B", "mlx-community/Qwen3.6-35B-A3B-4bit"),
+    "Qwen3.5-122B-A10B": ("Qwen/Qwen3.5-122B-A10B", "ornith-ai/Ornith-1.5-122B"),
     "Qwen3.8-Flash-Next": (
         "Qwen/Qwen3.8-Flash-Next",
         "nvidia/Qwen3.8-Flash-Next-NVFP4",
@@ -29,6 +30,7 @@ GENERATION_CONFIGS = {
         "thinkingmachines/Inkling-2-Mini",
         "mlx-community/Inkling-2-Mini-4bit",
     ),
+    "Muse-Glimmer-1.5-30B": ("meta-models/Muse-Glimmer-1.5-30B",),
 }
 # A GGUF repository of each family, and a repository holding the
 # publisher's tokenizer.json: at its root, or in tokenizer-compat/ beside
@@ -40,13 +42,15 @@ TOKENIZERS = (
     ("unsloth/Qwen4-35B-A3B-GGUF", "Qwen/Qwen4-35B-A3B"),
     ("unsloth/flint-GGUF", "mlx-community/flint-mixed-3-4bit"),
     ("unsloth/Inkling-2-Mini-GGUF", "mlx-community/Inkling-2-Mini-4bit"),
+    ("meta-models/Muse-Glimmer-1.5-30B-GGUF", "meta-models/Muse-Glimmer-1.5-30B"),
 )
 
 
 def cached_file(repo_id, *patterns):
     """A file of repo_id's snapshots in the Hub cache that matches one of
-    patterns, not a GGUF projector, MTP head or importance matrix, from the
-    newest snapshot that holds one; None when the cache holds none."""
+    patterns, not a GGUF projector, MTP head, draft or importance matrix,
+    from the newest snapshot that holds one; None when the cache holds
+    none."""
     for commit in hub.cached_snapshots(repo_id):
         for pattern in patterns:
             for path in sorted(hub.snapshot(repo_id, commit).glob(pattern)):

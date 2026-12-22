@@ -111,6 +111,9 @@ static_assert(std::size(kStreamedUses) == model::kSparseRowUses);
 constexpr std::string_view kGapCauseNames[] = {"prefill_unit", "claim_wait",   "ssd_read",
                                                "pool_release", "replan", "other"};
 static_assert(std::size(kGapCauseNames) == kGapCauses);
+// What sized a prefill unit, by UnitCause.
+constexpr std::string_view kUnitCauseNames[] = {"uncontended", "cut", "floor", "rest", "group_pass"};
+static_assert(std::size(kUnitCauseNames) == kUnitCauses);
 
 // A latency histogram (model::LatencyStats) in milliseconds, as ttft_ms is:
 // its quantiles, maximum and total, and its samples.
@@ -126,8 +129,9 @@ void writeLatency(json::Writer &w, const model::LatencyStats &latency) {
 }
 
 // A streamed table's store (--ple-memory), or null: its memory, its cache,
-// per use (prefill, decode) its stages, rows and stage latencies, its reads
-// and prefetches, and whether a failure poisoned it.
+// per use (prefill, decode) its stages, rows and stage latencies and those
+// read through the file cache, its reads and prefetches, its file cache
+// (--ple-file-cache on or auto, else null), and whether a failure poisoned it.
 void writeStreamedTable(json::Writer &w, const std::optional<model::SparseRowStats> &table) {
   if (!table) {
     w.null();
@@ -149,7 +153,9 @@ void writeStreamedTable(json::Writer &w, const std::optional<model::SparseRowSta
             .field("hit_rows", counters.hitRows)
             .field("read_rows", counters.readRows)
             .field("hit_rate",
-                   counters.uniqueRows ? double(counters.hitRows) / double(counters.uniqueRows) : 0.0);
+                   counters.uniqueRows ? double(counters.hitRows) / double(counters.uniqueRows) : 0.0)
+            .field("read_stages", counters.readStages).field("cached_stages", counters.cachedStages)
+            .field("cached_read_rows", counters.cachedReadRows);
         w.key("stage_ms");
         writeLatency(w, counters.stage);
       });
@@ -162,8 +168,15 @@ void writeStreamedTable(json::Writer &w, const std::optional<model::SparseRowSta
     w.field("prefetch_requested_rows", table->prefetchRequestedRows)
         .field("prefetch_read_rows", table->prefetchReadRows)
         .field("prefetch_dropped_rows", table->prefetchDroppedRows)
-        .field("poisoned", table->poisoned)
-        .field("failure", table->failure);
+        .key("file_cache");
+    if (const std::optional<model::CachedSpansStats> &spans = table->fileCache)
+      w.object([&] {
+        w.field("bytes", spans->bytes).field("cached", spans->cached);
+        w.field("samples", spans->samples).field("drops", spans->drops);
+      });
+    else
+      w.null();
+    w.field("poisoned", table->poisoned).field("failure", table->failure);
   });
 }
 
@@ -417,6 +430,7 @@ void writeMemoryGovernor(json::Writer &w, const MemoryGovernorSnapshot &governor
 
 void writeIdentity(json::Writer &w, const engine::RuntimeCacheIdentity &cacheIdentity) {
   const kv::Format kvFormat = cacheIdentity.kvLayout.format;
+  const kv::FormatFacts *facts = kv::formatFacts(kvFormat);
   w.object([&] {
     w.object("cache", [&] {
       w.field("loaded_model_layout_sha256", cacheIdentity.modelLayoutSha256)
@@ -431,8 +445,8 @@ void writeIdentity(json::Writer &w, const engine::RuntimeCacheIdentity &cacheIde
     w.object("kv", [&] {
       w.field("target_model_sha256", cacheIdentity.targetModelSha256)
           .field("format", kv::formatName(kvFormat))
-          .field("quantization", kvFormat == kv::Format::Int8 ? "symmetric_int8" : "none")
-          .field("scale_type", kvFormat == kv::Format::Int8 ? "float32" : "none")
+          .field("quantization", facts ? facts->quantization : "none")
+          .field("scale_type", facts ? facts->scaleType : "none")
           .field("key_layout", "token_major")
           .field("value_layout", cacheIdentity.kvLayout.valuesTokenMajor ? "token_major" : "dimension_major");
     });
@@ -663,6 +677,17 @@ void writeScheduler(json::Writer &w, const engine::EngineSnapshot &core, uint32_
         .field("bound_cuts", scheduler.boundCuts)
         .field("index_page_conflicts", scheduler.indexPageConflicts)
         .field("replans", core.replans);
+    w.object("prefill_unit_causes", [&] {
+      for (size_t cause = 0; cause < kUnitCauses; ++cause) {
+        const SchedulerSnapshot::Units &units = scheduler.units[cause];
+        w.object(kUnitCauseNames[cause], [&] {
+          w.key("ms");
+          writeLatency(w, units.milliseconds);
+          w.field("rows", units.rows).field("lanes", units.lanes).field("overdue_leaders", units.overdueLeaders)
+              .field("long_prompt_ms", units.longPromptMilliseconds);
+        });
+      }
+    });
   });
 }
 
@@ -733,7 +758,7 @@ void writeMetrics(json::Writer &w, const RuntimeMetricsSnapshot &metrics, const 
   });
 }
 
-// Each warmup step, whether it ran, and the steps memory kept from running.
+// Each warmup step, whether it ran, and those memory limited or prepared.
 void writeWarmup(json::Writer &w, const WarmupReport &warmup, uint32_t lanes) {
   std::vector<std::pair<std::string, WarmupStepStatus>> steps{
       {"prefill_" + std::to_string(model::ExecutionLimits::prefillTokenBudget), warmup.maximumPrefill},
@@ -744,11 +769,13 @@ void writeWarmup(json::Writer &w, const WarmupReport &warmup, uint32_t lanes) {
   w.object([&] {
     for (const auto &[name, status] : steps)
       w.key(name).value(status == WarmupStepStatus::Complete);
-    w.array("memory_limited_steps", [&] {
-      for (const auto &[name, status] : steps)
-        if (status == WarmupStepStatus::MemoryLimited)
-          w.value(name);
-    });
+    for (const auto &[key, listed] : {std::pair{json::Key("memory_limited_steps"), WarmupStepStatus::MemoryLimited},
+                                      std::pair{json::Key("prepared_steps"), WarmupStepStatus::Prepared}})
+      w.array(key, [&] {
+        for (const auto &[name, status] : steps)
+          if (status == listed)
+            w.value(name);
+      });
     w.field("detail", warmup.maximumPrefillDetail);
   });
 }
@@ -799,6 +826,11 @@ std::string runtimeStatusJson(const StatusStart &start, const StatusSample &samp
           .key("tick_host_ms");
       writeLatency(w, core.tickHostMilliseconds);
     });
+    // The share of the time the loop keeps the GPU at work, which trades
+    // speed for heat, and the time its pauses held commands back.
+    w.object("gpu_share", [&] {
+      w.field("percent", core.gpuSharePercent).field("paused_ms", core.pausedMilliseconds);
+    });
     w.key("identity");
     writeIdentity(w, start.cacheIdentity);
     w.key("memory_plan");
@@ -844,6 +876,16 @@ std::string runtimeStatusJson(const StatusStart &start, const StatusSample &samp
     // budget chooses them, all where they are every row of a draft's block a
     // lane up to each lane's retention limit.
     w.field("verify_rows", executorTelemetry.verifyBudget ? "auto" : "all");
+    // Each measured lane count's residual, null before its first cycle.
+    w.object("step_residual_ms", [&] {
+      for (const uint32_t lanes : model::ExecutionLimits::measuredLanes(plan.breakdown().maximumBatchWidth)) {
+        w.key("b" + std::to_string(lanes));
+        if (const std::optional<double> residual = executorTelemetry.stepResidualMilliseconds[lanes - 1])
+          w.value(*residual);
+        else
+          w.null();
+      }
+    });
     w.key("model_timing");
     writeModelTiming(w, executorTelemetry);
     w.object("constraint_masks", [&] {
@@ -855,7 +897,8 @@ std::string runtimeStatusJson(const StatusStart &start, const StatusSample &samp
           .field("total_residual_wait_ms", executorTelemetry.totalConstrainedMaskWaitSeconds * 1000.0);
     });
     w.object("images", [&] {
-      w.field("encodes", executorTelemetry.imageEncodes)
+      w.field("pixels_requested", core.pixelsRequested)
+          .field("encodes", executorTelemetry.imageEncodes)
           .field("embedding_reuses", executorTelemetry.imageEmbeddingReuses)
           .field("embedding_evictions", executorTelemetry.imageEmbeddingEvictions)
           .field("arena_bytes", executorTelemetry.visionArenaBytes)
