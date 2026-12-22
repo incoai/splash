@@ -1,4 +1,5 @@
 #include "engine/NativeArguments.hpp"
+#include "Supervision.hpp"
 
 #include <charconv>
 #include <cmath>
@@ -74,6 +75,17 @@ double parseDecodeShare(std::string_view value) {
   return result;
 }
 
+// G in whole milliseconds from 1 to the loop-stall budget
+// (supervision::kLoopStall), past which the server takes a silent engine for
+// hung.
+double parseDecodeGap(std::string_view value) {
+  uint32_t milliseconds = 0;
+  if (!parsePositive(value, milliseconds) || milliseconds > supervision::kLoopStall.count())
+    throw UsageError("--decode-gap requires whole milliseconds in [1, " +
+                     std::to_string(supervision::kLoopStall.count()) + "]");
+  return milliseconds;
+}
+
 // BYTES|auto|off, as the server writes the memory of a store of streamed
 // weights (--expert-memory, --ple-memory).
 StreamedSetting parseStreamedSetting(std::string_view option, std::string_view value) {
@@ -133,6 +145,10 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv) {
   for (; next < argc; next += 2) {
     const std::string_view option(argv[next]);
     const std::string_view value(next + 1 < argc ? argv[next + 1] : "");
+    const auto enabled = [&] {
+      if (value != "on" && value != "off") throw UsageError(std::string(option) + " requires on or off");
+      return value == "on";
+    };
     if (option == "--kv-format") {
       const std::optional<kv::Format> format = kv::parseFormat(value);
       if (!format) throw UsageError("--kv-format requires " + kv::formatChoices());
@@ -148,12 +164,15 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv) {
       result.exactCachedStates = value == "exact";
     } else if (option == "--decode-share") {
       result.decodeShare = parseDecodeShare(value);
+    } else if (option == "--decode-gap") {
+      result.decodeGapMilliseconds = parseDecodeGap(value);
     } else if (option == "--max-image-patches") {
       result.maxImagePatches = parseMaxImagePatches(value);
+    } else if (option == "--max-video-bytes") {
+      if (!parsePositive(value, result.maxVideoBytes))
+        throw UsageError("--max-video-bytes requires a positive integer byte count");
     } else if (option == "--persistent-cache") {
-      if (value != "on" && value != "off")
-        throw UsageError("--persistent-cache requires on or off");
-      result.persistentCache = value == "on";
+      result.persistentCache = enabled();
     } else if (option == "--max-cache-disk-writes") {
       if (value != "0" && !parsePositive(value, result.maxCacheDiskWritesBytes))
         throw UsageError("--max-cache-disk-writes requires a nonnegative integer byte count");
@@ -182,6 +201,8 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv) {
                                               : model::TableFileCache::Off;
     } else if (option == "--expert-memory") {
       result.expertMemory = parseStreamedSetting(option, value);
+    } else if (option == "--expert-file-cache") {
+      result.expertFileCache = enabled();
     } else if (option == "--sparse-kv-memory") {
       uint64_t bytes = 0;
       if (value != "auto" && !parsePositive(value, bytes))
@@ -192,9 +213,7 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv) {
         throw UsageError("--kv-spill requires always");
       result.kvSpillAlways = true;
     } else if (option == "--ane") {
-      if (value != "on" && value != "off")
-        throw UsageError("--ane requires on or off");
-      result.neuralEngine = value == "on";
+      result.neuralEngine = enabled();
     } else if (option == "--ane-calibration") {
       if (value != "again")
         throw UsageError("--ane-calibration requires again");

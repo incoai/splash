@@ -1,6 +1,6 @@
 // Per-kernel GPU time attribution for the production executor.
 //
-//   decode-profile METALLIB MODEL_ROOT [--prompt-tokens N] [--cycles K] [--kv-format int8|bf16|nvfp4]
+//   decode-profile METALLIB MODEL_ROOT [--prompt-tokens N] [--cycles K] [--kv-format int8|bf16|nvfp4|q4_gs32_zpf16]
 //                  [--state-format fp32|bf16] [--weights original|auto] [--expert-memory auto|off|SIZE]
 //                  [--ple-memory auto|off|SIZE]
 //                  [--dispatch-list FILE] [--verify-rows auto|all] [--step-rows T] [--attribute on|off]
@@ -19,12 +19,12 @@
 // whose answer ends begins it again between cycles, untimed. --prompt FILE[,FILE...] takes each lane's prompt
 // from a file of token ids, lane i the (i mod n)th of n files, as a served
 // width's lanes read different text; --widths N profiles B1 through BN.
-// --step-rows has every decode step take T
-// rows (at most 16 and at least one a lane: RuntimeInstrumentation::
-// forceStepRows), for the cost of a step by its rows; --lane-rows R has
-// every width's steps take R rows a lane; --attribute off times
-// the fused cycles alone and the prompt's fused prefill. --answer-tokens
-// takes at least two tokens and sizes each lane's pages too. --census on adds each width's fused census:
+// --step-rows has every decode step take T rows (at most 16 and at least one
+// a lane, within a step's rows: RuntimeInstrumentation::forceStepRows), for
+// the cost of a step by its rows; --lane-rows R has every width's steps take
+// R rows a lane; --attribute off times the fused cycles alone and the
+// prompt's fused prefill. --answer-tokens takes at least two tokens and
+// sizes each lane's pages too. --census on adds each width's fused census:
 // --census-cycles N (8) cycles are captured, with their routed experts, and
 // each pipeline's dispatches of a cycle, in order and nothing else, run as
 // one command (3 times, the median), cycle by cycle: what that pipeline's
@@ -44,10 +44,11 @@
 // --warmups on) begins serving after the start's warmups, as a start that is
 // Ready does (MetalBackend::beginServing), then runs a cycle of every step's
 // rows of every width up to --widths, a row a lane to a verify block a lane,
-// and prints each step that created pipelines while serving (the backend
-// logs each with its creation time): the kernels a cycle runs that the
-// start's warmups did not create, any of which fails the check (exit 1). --warmup-widths N warms widths 1 to N
-// alone, as a start whose memory affords N widths does (Bootstrap), and
+// up to a step's most rows (ExecutionLimits::stepRows), and prints each step
+// that created pipelines while serving (the backend logs each with its
+// creation time): the kernels a cycle runs that the start's warmups did not
+// create, any of which fails the check (exit 1). --warmup-widths N warms the widths up to N
+// a start measures alone, as a start whose memory affords N widths does (Bootstrap), and
 // creates the rest's pipelines with no step run, as that start does
 // (Runtime::prepareDecodeBatch), the rest joining while serving. --block-plans on has a streamed-expert
 // target's cycles plan a draft's block a lane at their floor
@@ -652,7 +653,7 @@ int main(int argc, char **argv) {
     try {
       if (argc < 3) {
         std::cerr << "usage: decode-profile METALLIB MODEL_ROOT "
-                     "[--prompt-tokens N] [--cycles K] [--kv-format int8|bf16|nvfp4] "
+                     "[--prompt-tokens N] [--cycles K] [--kv-format int8|bf16|nvfp4|q4_gs32_zpf16] "
                      "[--state-format fp32|bf16] [--weights original|auto] [--expert-memory auto|off|SIZE] "
                      "[--ple-memory auto|off|SIZE] "
                      "[--dispatch-list FILE] [--verify-rows auto|all] [--step-rows T] [--lane-rows R] [--activations auto|bf16] [--attribute on|off] [--census on|off] [--census-cycles N] [--plain R] [--experts on|off] "
@@ -922,21 +923,23 @@ int main(int argc, char **argv) {
                     executor.prefillRowClasses().size(),
                     std::chrono::duration<double>(std::chrono::steady_clock::now() - classesStarted).count(),
                     mostPipelines, BackendInstrumentation::cachedPipelines(backend));
-        for (uint32_t width = 1; width <= std::min(context.lanes, warmupWidths.value_or(context.lanes)); ++width) {
-          // A start's decode warmup of the lane count, which measures its
-          // classes' costs, and the costs it measured.
+        const std::vector<uint32_t> measured = model::ExecutionLimits::measuredLanes(context.lanes);
+        for (uint32_t width = 1; width <= context.lanes; ++width) {
           const auto started = std::chrono::steady_clock::now();
-          static_cast<void>(executor.warmupDecodeBatch(width));
-          std::printf("B%u decode warmup: %.2f s\n", width,
-                      std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count());
-          for (const model::StepCosts::Point &point : model::RuntimeInstrumentation::stepPoints(executor, width))
-            std::printf("B%u step class %u-%u rows, lane cap %u: %.2f ms\n", width, point.first, point.last,
-                        point.cap, point.milliseconds);
-        }
-        // The widths a start's memory does not afford to warm: their cycles'
-        // pipelines, no step run (Bootstrap, Runtime::prepareDecodeBatch).
-        for (uint32_t width = warmupWidths.value_or(context.lanes) + 1; width <= context.lanes; ++width) {
-          const auto started = std::chrono::steady_clock::now();
+          if (width <= warmupWidths.value_or(context.lanes) && std::ranges::binary_search(measured, width)) {
+            // A start's decode warmup of the lane count, which measures its
+            // classes' costs, and the costs it measured.
+            static_cast<void>(executor.warmupDecodeBatch(width));
+            std::printf("B%u decode warmup: %.2f s\n", width,
+                        std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count());
+            for (const model::StepCosts::Point &point : model::RuntimeInstrumentation::stepPoints(executor, width))
+              std::printf("B%u step class %u-%u rows, lane cap %u: %.2f ms\n", width, point.first, point.last,
+                          point.cap, point.milliseconds);
+            continue;
+          }
+          // A width the start's memory does not afford to warm, or one it
+          // does not measure: its cycles' pipelines, no step run (Bootstrap,
+          // Runtime::prepareDecodeBatch).
           static_cast<void>(executor.prepareDecodeBatch(width));
           std::printf("B%u decode pipelines prepared, no warmup step: %.2f s\n", width,
                       std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count());
@@ -999,7 +1002,7 @@ int main(int argc, char **argv) {
         for (uint32_t width = 1; width <= widths; ++width) {
           prefill(executor, lanes[width - 1], promptOf(width - 1), answer);
           const std::span<Lane> active(lanes.data(), width);
-          for (uint32_t rows = width; rows <= width * model::ExecutionLimits::targetVerifyRows; ++rows) {
+          for (uint32_t rows = width; rows <= model::ExecutionLimits::stepRows(width); ++rows) {
             model::RuntimeInstrumentation::forceStepRows(executor, rows);
             const uint64_t before = backend.pipelinesCreatedWhileServing();
             const CycleTiming timing = decodeCycle(backend, executor, active);

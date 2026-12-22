@@ -122,6 +122,7 @@ protocol::ProtocolLimits protocolLimitsFor(
   limits.maxMaskWords = model::maskWordsPerToken(capabilities.vocabularySize) *
                         (model::ExecutionLimits::targetVerifyRows + 1);
   limits.imagePatchPixels = capabilities.imagePatchPixels;
+  limits.videoPool = capabilities.videoPool;
   return limits;
 }
 
@@ -323,27 +324,29 @@ RuntimeBootstrapReport ServingRuntime::requireWarmup(
     // keeps the others from their warmup. This is not a serving concurrency
     // limit: the engine still admits lanes dynamically.
     const EngineMemoryPlan::Warmup fits = memoryPlan.warmup(kvPool.runwayPages());
+    const std::vector<uint32_t> measured = model::ExecutionLimits::measuredLanes(budget.maximumBatchWidth);
     for (uint32_t width = 1; width <= budget.maximumBatchWidth; ++width) {
       WarmupStepStatus &status = report.warmup.decodeBatches[width - 1];
       if (width > fits.decodeWidth ||
           (width > 1 && report.warmup.decodeBatches[width - 2] ==
-                            WarmupStepStatus::MemoryLimited)) {
+                            WarmupStepStatus::MemoryLimited))
         status = WarmupStepStatus::MemoryLimited;
-        ended();
-      } else {
+      if (status == WarmupStepStatus::Pending && std::ranges::binary_search(measured, width))
         run(RuntimeBootstrapStage::DecodeWarmup, status,
             [&] { return modelRuntime.warmupDecodeBatch(width); }, width > 1);
-      }
-      // The engine still admits a width memory kept from its warmup, whose
-      // first cycle would create its kernels while its requests waited (a
-      // cold 48- or 64-row tile took 0.9-1.6 s on a 24 GB M6): its cycles'
-      // pipelines are created here, with no step run and no lane of its own
-      // (RuntimeModel::prepareDecodeBatch). Where that fails the width
-      // creates them as it serves, as it did without it.
-      if (status != WarmupStepStatus::MemoryLimited)
+      else
+        ended();
+      // A width memory keeps from its warmup, or one not measured, would
+      // create its kernels in its first cycle while its requests waited:
+      // they are created here, with no step run and no lane of its own
+      // (RuntimeModel::prepareDecodeBatch), one not measured then Prepared.
+      // Where that fails the width creates them as it serves.
+      if (status == WarmupStepStatus::Complete)
         continue;
       try {
         static_cast<void>(modelRuntime.prepareDecodeBatch(width));
+        if (status == WarmupStepStatus::Pending)
+          status = WarmupStepStatus::Prepared;
       } catch (const std::exception &error) {
         logWarning("The decode pipelines of ", width, " lanes were not created at the start: ", error.what());
       }
@@ -463,12 +466,16 @@ std::unique_ptr<ServingRuntime> ServingRuntime::start(
       config.resources.model.hasVision() ? config.resources.maximumImagePatches
                                          : 0;
   config.nativeLoop.engine.imagePatchPixels = config.resources.model.capabilities.imagePatchPixels;
-  // An image start whose vision memory and prompt cannot fit together spills,
-  // or else is refused before it takes any (Engine::imagesFit).
-  if (config.nativeLoop.engine.maxImagePatches)
+  if (config.nativeLoop.engine.maxImagePatches) {
+    // A tower that takes video stages a whole one (pixelStagingFor).
+    config.nativeLoop.engine.pixelStagingBytes =
+        pixelStagingFor(config.resources.model.capabilities.videoPool, config.resources.maximumVideoBytes);
+    // An image start whose vision memory and prompt cannot fit together
+    // spills, or else is refused before it takes any (Engine::imagesFit).
     config.nativeLoop.engine.residentTokensBeside = [plan = resources->memoryPlan()](uint64_t bytes) {
       return plan.residentTokensBeside(bytes, true);
     };
+  }
 
   std::unique_ptr<model::RuntimeModel> modelRuntime;
   try {
@@ -523,6 +530,7 @@ std::unique_ptr<ServingRuntime> ServingRuntime::start(
       ledger.addPool(*pool);
     ledger.setDecisionLog([](std::string_view line) { logLine(line); });
     config.nativeLoop.engine.spill = resources->spillConfig();
+    resources->releasableMemory().addStepScratch(modelRuntime->stepScratch());
     config.nativeLoop.engine.weights = WeightResidencyConfig{
         .weights = &resources->releasableMemory(),
         .admit = resources->memoryGovernor().allocationAdmission(),
@@ -563,8 +571,7 @@ std::unique_ptr<ServingRuntime> ServingRuntime::start(
             modelPointer->actualRuntimeMemory());
         // Keep what the first request starts from: one lane's state buffers
         // and one empty KV extent. No cache data is evicted.
-        while (modelPointer->releaseIdleBuffer(true)) {
-        }
+        static_cast<void>(modelPointer->releaseIdleBuffers(true));
         static_cast<void>(resourcesPointer->cache().releaseEmptyExtents(true));
         // The last check of the host's reserve before Ready weighs what the
         // engine serves with, not the lanes the optional warmups left idle.
