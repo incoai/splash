@@ -679,7 +679,8 @@ Which calls are returned, in every dialect:
   stream one, once its arguments begin as an object: at once in Qwen's,
   Flint's and Muse Glimmer's tags, whose arguments the server writes (Muse
   Glimmer's message to a tool the request declares at its name, one to another
-  name once its block opens), and at the first non-space
+  name once its block opens and past its invoke tag, adopting a declared name
+  there), and at the first non-space
   character, `{`, where the model writes its arguments as JSON (Inkling);
   arguments that begin otherwise make the call its text;
 - not streaming, a call is returned once it closes, if its arguments read as a
@@ -721,8 +722,8 @@ otherwise the text it holds, its header with it. A value ends at
 `</atem:invoke>`, with or without `</atem:function_calls>` after it; the names
 in its tags are attribute values, read with `&amp;`, `&quot;`, `&#39;`, `&lt;`
 and `&gt;` undone, and the name the block writes again in
-`<atem:invoke name="...">` is not read (on the served model it was the
-recipient's in 40 calls of 40). A tool named `self`, `user` or `commentary`,
+`<atem:invoke name="...">` is read only when the recipient is not a declared
+tool, adopting it if it names one. A tool named `self`, `user` or `commentary`,
 whose call would open as the model's reasoning or text, cannot be offered to
 it: a request that declares one returns 400. Its template names a tool's
 result by the call it answers, so a Chat `tool` message without a

@@ -89,8 +89,9 @@ class ToolCallSyntax:
     json_arguments_key: str | None = None
     # The tags around the function's name where a "tags" call names it again
     # after name_close, as a "json" call's object does; empty where it names
-    # it once. Reading takes the name before name_close, and drops this one
-    # with the other text before the first argument.
+    # it once. On block-framed calls (block_open), reading takes the name
+    # before name_close when it is declared, and falls back to a declared name
+    # here when the header's is not.
     invoke_open: str = ""
     invoke_close: str = ""
     # Whether the names inside its tags, the function's between invoke_open
@@ -285,12 +286,13 @@ INKLING2_JSON = ToolCallSyntax(
 # <atem:parameter name="KEY">VALUE</atem:parameter> for each and the two
 # closes, a line each, the names attribute values and a value as it is, its
 # space kept. A message holds one call, and <|eom|> closes it where another
-# message follows. The call's name is the message's recipient, whose two
-# tokens make the message a call's where the block opens it: a message to
-# any other recipient with other text is text. The publisher's parser takes
-# the invoke's name, an invoke in any text, a value up to its first
-# </atem:parameter> and a call up to </atem:invoke>; reading here ends a
-# call there too, with or without the line breaks and the block's close.
+# message follows. A declared recipient names the call directly; an undeclared
+# recipient becomes a call only where the block opens it, and a declared name
+# in <atem:invoke name="..."> replaces it. A message to any other recipient
+# with other text is text. The publisher's parser takes the invoke's name, an
+# invoke in any text, a value up to its first </atem:parameter> and a call up
+# to </atem:invoke>; reading here ends a call there too, with or without the
+# line breaks and the block's close.
 MUSE_ATEM = ToolCallSyntax(
     name_open="assistant to=",
     name_close="<|message|>",

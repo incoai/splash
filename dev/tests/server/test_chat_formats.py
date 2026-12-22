@@ -2869,9 +2869,12 @@ class TextFrameTests(unittest.TestCase):
             streaming=True,
         )
         # Not at the name of a tool the request does not declare, which a
-        # message of text may bear too.
+        # message of text may bear too; wait past the invoke tag so a declared
+        # invoke name can still replace it.
         self.assertEqual(projector.put("<|open|>bot for=timer<|body|><fn"), [])
-        events = projector.put("s>")
+        self.assertEqual(projector.put("s>"), [])
+        self.assertEqual(projector.put('<fn name="tim'), [])
+        events = projector.put('er">')
         self.assertEqual([kind for kind, _ in events][:1], ["tool"])
         self.assertEqual(events[0][1]["function"]["name"], "timer")
         # A declared tool's streams at its name.
@@ -2889,6 +2892,12 @@ class TextFrameTests(unittest.TestCase):
                 self.assertEqual(
                     self.read(cut, 4, streaming=True, incomplete=True)[1:], ["", [], []]
                 )
+        # An undeclared header adopts a declared invoke name.
+        fallback = ' for=clock.clock<|body|><fns><fn name="clock"><arg name="zone">UTC</arg></fn></fns>'
+        self.assertEqual(
+            self.read(fallback, 4, streaming=True)[2],
+            [("clock", '{"zone":"UTC"}')],
+        )
 
     def test_a_call_ends_at_its_arguments_close_with_or_without_its_block_s(self):
         call = ' for=clock<|body|><fns><fn name="clock"><arg name="zone">UTC</arg></fn>'
@@ -3663,9 +3672,12 @@ class MuseCallReadingTests(unittest.TestCase):
         )
         header = START + "assistant to=lookup" + MESSAGE
         # Not at the name of a tool the request does not declare, which a
-        # message of text may bear too.
+        # message of text may bear too; wait past the invoke tag so a declared
+        # invoke name can still replace it.
         self.assertEqual(projector.put(header + "<atem:function_call"), [])
-        events = projector.put("s>\n")
+        self.assertEqual(projector.put("s>\n"), [])
+        self.assertEqual(projector.put('<atem:invoke name="look'), [])
+        events = projector.put('up">\n')
         self.assertEqual([kind for kind, _ in events][:1], ["tool"])
         self.assertEqual(events[0][1]["function"]["name"], "lookup")
         # A declared tool's streams at its name.
@@ -3676,6 +3688,141 @@ class MuseCallReadingTests(unittest.TestCase):
             value["function"].get("name") for kind, value in events if kind == "tool"
         ]
         self.assertIn("weather", names)
+
+    def test_an_undeclared_recipient_uses_a_declared_invoke_name(self):
+        # When the message header repeats or misspells a tool name, a declared
+        # name in <atem:invoke name="..."> replaces it across chunk sizes and
+        # streaming modes, including parallel calls in the same turn.
+        call = message("weather.weather", atem("weather", {"city": "Paris", "days": 3}))
+        text = written(call + call)
+        for streaming in (False, True):
+            for size in (1, 3, 8, len(text)):
+                with self.subTest(streaming=streaming, size=size):
+                    _, content, calls, events = self.read(
+                        text, size, streaming=streaming
+                    )
+                    self.assertEqual(content, "")
+                    self.assertEqual(
+                        [
+                            (c["function"]["name"], c["function"]["arguments"])
+                            for c in calls
+                        ],
+                        [
+                            ("weather", '{"city":"Paris","days":3}'),
+                            ("weather", '{"city":"Paris","days":3}'),
+                        ],
+                    )
+                    names = [
+                        v["function"]["name"]
+                        for k, v in events
+                        if k == "tool" and "name" in v["function"]
+                    ]
+                    self.assertEqual(names, ["weather", "weather"])
+        # Case-insensitive and attribute-escaped invoke names also resolve.
+        for header, invoke_raw, expected in (
+            ("weather.weather", "WEATHER", "weather"),
+            ("foo", "we&quot;ather&amp;co&#39;s", "we\"ather&co's"),
+            ("foo", "bar", "foo"),
+        ):
+            with self.subTest(header=header, invoke_raw=invoke_raw):
+                policy = tool_schema.ToolPolicy(
+                    schemas={"weather": {}, "we\"ather&co's": {}},
+                    required=False,
+                    parallel=True,
+                    strict=frozenset(),
+                    constrained=False,
+                )
+                splitter = model_output.ReasoningSplitter(False, True, MUSE_GLIMMER)
+                projector = model_output.StreamingToolCallProjector(
+                    policy, "r", syntax=MUSE_ATEM, think_close=EOM, streaming=True
+                )
+                payload = written(
+                    message(
+                        header,
+                        f'<atem:function_calls>\n<atem:invoke name="{invoke_raw}">\n</atem:invoke>\n',
+                    )
+                )
+                for kind, value in splitter.put(payload) + splitter.finish():
+                    if kind == "content":
+                        projector.put(value)
+                _, calls, _ = projector.finish(incomplete=False)
+                self.assertEqual([c["function"]["name"] for c in calls], [expected])
+        # Without an invoke tag, or with a malformed invoke tag, the header
+        # recipient stands and parameters, later text, and parallel calls are
+        # preserved.
+        cases = (
+            (
+                message(
+                    "lookup",
+                    '<atem:function_calls>\n<atem:parameter name="city">Paris</atem:parameter>\n</atem:invoke>\n',
+                ),
+                "",
+                [("lookup", '{"city":"Paris"}')],
+            ),
+            (
+                message(
+                    "weather.weather",
+                    '<atem:function_calls>\n<atem:invoke name="weather>\n'
+                    '<atem:parameter name="city">Paris</atem:parameter>\n</atem:invoke>\n',
+                ),
+                "",
+                [("weather.weather", '{"city":"Paris"}')],
+            ),
+            (
+                message(
+                    "weather.weather",
+                    '<atem:function_calls>\n<atem:invoke name="weather" >\n</atem:invoke>\n'
+                    "</atem:function_calls>",
+                )
+                + message("user", "Here is the answer.", ""),
+                "Here is the answer.",
+                [("weather.weather", "{}")],
+            ),
+            (
+                message(
+                    "weather.weather",
+                    '<atem:function_calls>\n<atem:invoke name="weather" >\n</atem:invoke>\n'
+                    "</atem:function_calls>",
+                )
+                + message("time", atem("time", {"tz": "UTC"})),
+                "",
+                [("weather.weather", "{}"), ("time", '{"tz":"UTC"}')],
+            ),
+        )
+        for raw, expected_content, expected_calls in cases:
+            with self.subTest(raw=raw):
+                _, content, calls, _ = self.read(written(raw), 4, streaming=True)
+                self.assertEqual(content, expected_content)
+                self.assertEqual(
+                    [
+                        (c["function"]["name"], c["function"]["arguments"])
+                        for c in calls
+                    ],
+                    expected_calls,
+                )
+        # Cut output inside invoke / invoke_name drops the call cleanly; a
+        # complete end keeps the header name with empty arguments.
+        for tail in (
+            "<atem:function_calls>\n",
+            '<atem:function_calls>\n<atem:invoke name="wea',
+        ):
+            with self.subTest(tail=tail):
+                raw = written(message("weather.weather", tail, ""))
+                _, content, cut_calls, cut_events = self.read(
+                    raw, 4, streaming=True, incomplete=True
+                )
+                self.assertEqual((content, cut_calls, cut_events), ("", [], []))
+                _, content, done_calls, _ = self.read(
+                    raw, 4, streaming=True, incomplete=False
+                )
+                self.assertEqual(content, "")
+                self.assertEqual(
+                    [
+                        (c["function"]["name"], c["function"]["arguments"])
+                        for c in done_calls
+                    ],
+                    [("weather.weather", "{}")],
+                )
 
     def test_a_call_ends_at_its_invoke_s_close(self):
         # As the template writes it, and with the block's close or a line

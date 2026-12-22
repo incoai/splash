@@ -553,7 +553,9 @@ class StreamingToolCallProjector:
     arguments some other way is the call without them; a message to any
     other name is a call only where the block opens after it
     (header_close): one that goes on otherwise is text, its header with it,
-    and its header streams only once its block has opened. A call in a
+    and its header streams once its block has opened (and past its invoke
+    tag when syntax.invoke_open is set, adopting a declared invoke name). A
+    call in a
     block ends at its arguments' close, with or without the block's. A
     value ends at its close, and also at it without the layout's space
     after it where the syntax's model may leave that out
@@ -996,11 +998,59 @@ class StreamingToolCallProjector:
                 close = syntax.header_close
                 if self.pending.startswith(close):
                     self.pending = self.pending[len(close) :]
-                    self._open_arguments(events)
+                    if syntax.invoke_open:
+                        self.state = "invoke"
+                    else:
+                        self._open_arguments(events)
                 elif close.startswith(self.pending):
                     break
                 else:
                     self._not_a_call(self.header_name, events)
+                continue
+            if self.state == "invoke":
+                # An undeclared header name may still match a declared tool in
+                # the call's invoke tag.
+                rest = self.pending.lstrip(NAME_SPACE)
+                if not rest:
+                    self.pending = ""
+                    break
+                invoke_open = syntax.invoke_open.lstrip(NAME_SPACE)
+                if rest.startswith(invoke_open):
+                    self.pending = rest[len(invoke_open) :]
+                    self.state = "invoke_name"
+                elif invoke_open.startswith(rest):
+                    self.pending = rest
+                    break
+                else:
+                    self._open_arguments(events)
+                continue
+            if self.state == "invoke_name":
+                # Bound the scan by the call's argument and close tags so a
+                # malformed invoke tag cannot swallow parameters or later text.
+                close = syntax.invoke_close.rstrip()
+                tags = (close, *syntax.argument_tags)
+                limit = (
+                    6 * MAX_NAME_LENGTH if syntax.attribute_names else MAX_NAME_LENGTH
+                ) + len(close)
+                start, tag = self._next_tag(*tags)
+                if tag is None:
+                    if len(self.pending) < limit:
+                        break
+                    self._open_arguments(events)
+                    continue
+                if tag == close and start <= limit - len(close):
+                    invoked = syntax.read_name(self.pending[:start].strip(NAME_SPACE))
+                    self.pending = self.pending[start + len(close) :]
+                    if (
+                        invoked
+                        and (declared := self.policy.declared_name(invoked)) is not None
+                    ):
+                        self.written_name = invoked
+                        self.function_name = declared
+                        self.parameter_types, self.other_types = self.tool_types.of(
+                            declared
+                        )
+                self._open_arguments(events)
                 continue
             if self.state == "body_open":
                 # The name's close, which the name left in the text. A header
@@ -1132,6 +1182,8 @@ class StreamingToolCallProjector:
         return self.state in (
             "name",
             "header",
+            "invoke",
+            "invoke_name",
             "arguments",
             "parameter",
             "value",
@@ -1187,6 +1239,8 @@ class StreamingToolCallProjector:
             if self.state == "header":
                 # Output that ends before the call's block opens holds none.
                 self._not_a_call(self.header_name, events)
+            if self.state in ("invoke", "invoke_name"):
+                self._open_arguments(events)
             if self.state == "value":
                 self.pending = ""
                 self._end_parameter("", events)
