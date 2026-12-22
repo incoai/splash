@@ -4,6 +4,7 @@ import SwiftUI
 /// button at its end opens and the window opens on, as the app starts models.
 struct MainView: View {
     @Environment(AppState.self) private var state
+    @Environment(Updates.self) private var updates
 
     var body: some View {
         // The window works out its least size from its content: the frame's minimum alone, without
@@ -43,6 +44,14 @@ struct MainView: View {
                     }
                     ToolbarItem { ServerButton() }
                         .sharedBackgroundVisibility(.hidden)
+                    // The check the Splash menu's Check for Updates… runs, from the toolbar too.
+                    ToolbarItem {
+                        Button { updates.check() } label: {
+                            Text("Check for Updates")
+                        }
+                        .help("Check for Updates")
+                        .disabled(!updates.canCheck)
+                    }
                 }
             }
             .onChange(of: state.announcement) { _, announcement in
