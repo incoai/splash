@@ -27,7 +27,7 @@
 //   production plans in int8 activations up to a decode step's most rows, and a non-finite input's row alone not
 //   finite;
 // - int8 activations: the quantizer's codes at their bytes and its scales bit for bit by the int8-activation rule;
-// - int8 prefill (af4g64, af5g64 and Q8_0, where the family runs it): the products of the inputs rounded per row and
+// - int8 prefill (QUANT_PREFILL_INT8_FORMATS, where the family runs it): the products of the inputs rounded per row and
 //   64-input group, also with an outlier input per row, within a bound of the bf16 tile's error, a chunk's last rows at
 //   their own height, a view of leading inputs and fused segments of one format in one dispatch bitwise, a
 //   non-finite input's row alone not finite, and a gate/up plan on the tile, which has no gate pass, refused where it
@@ -1788,7 +1788,7 @@ void int8Activations(MetalBackend &backend) {
 }
 
 // ---------------------------------------------------------------- int8 prefill
-// LinearTile::GgufPrefillInt8 over every format it decodes (af4g64, af5g64, af8g64 and Q8_0), where the device's
+// LinearTile::GgufPrefillInt8 over every format it decodes (QUANT_PREFILL_INT8_FORMATS), where the device's
 // family runs it. Its outputs are the
 // products of the inputs rounded to int8 per row and 64-input group (scaled by the group's largest magnitude), within
 // the error of the bf16 tile's on the exact inputs, on dense inputs and on dense inputs with one input of 1000 per row
@@ -2141,7 +2141,8 @@ void prefillInt8(MetalBackend &backend, const Linear &linear) {
   for (const uint32_t walk : {4u, 8u, 16u})
     if (!walked[walk] && std::getenv("SPLASH_TEST_FORMATS") == nullptr)
       fail("int8 prefill: no chunk walked " + std::to_string(walk) + " row tiles");
-  section("int8 prefill: af4g64, af5g64, af8g64, q80, af4g64 fused with af5g64, af8g64 and q80, K 1024 and 5120 (q80 "
+  section("int8 prefill: " + coveredCount(tileFormats(LinearTile::GgufPrefillInt8)) +
+          " formats, af4g64 fused with af5g64, af8g64 and q80, K 1024 and 5120 (q80 "
           "320 too), "
           "plain/residual/up-with-gate over 224-, 168-, 136- and 65-row chunks with and without outliers, 600, 260 and "
           "128 rows, 640 at K 12288 and the " +

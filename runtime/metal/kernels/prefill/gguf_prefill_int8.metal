@@ -1,5 +1,5 @@
-// Int8-activation prefill GEMMs for the formats the tile decodes (QUANT_PREFILL_INT8_FORMATS): MLX affine 4-, 5- and
-// 8-bit weights in groups of 64 (af4g64, af5g64, af8g64) and Q8_0 (ops::LinearTile::GgufPrefillInt8). Each 64-input
+// Int8-activation prefill GEMMs for the formats the tile decodes (QUANT_PREFILL_INT8_FORMATS): MLX affine 2-, 3-, 4-, 5- and
+// 8-bit weights in groups of 64, 2-, 3- and 4-bit in groups of 128, and Q8_0 (ops::LinearTile::GgufPrefillInt8). Each 64-input
 // group g of a chunk row is quantized to int8 codes qa with its own scale sa_g, and with w = s * q + z per affine
 // weight group:
 //

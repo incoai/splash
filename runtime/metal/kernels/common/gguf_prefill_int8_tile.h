@@ -1,6 +1,6 @@
 #pragma once
-// The int8-activation tile for the formats it decodes (QUANT_PREFILL_INT8_FORMATS: MLX affine 4-, 5- and 8-bit weights
-// in groups of 64 and Q8_0), which the dense prefill GEMMs (kernels/prefill/gguf_prefill_int8.metal) and the MoE
+// The int8-activation tile for the formats it decodes (QUANT_PREFILL_INT8_FORMATS: MLX affine in groups of
+// 64 or 128 and Q8_0), which the dense prefill GEMMs (kernels/prefill/gguf_prefill_int8.metal) and the MoE
 // experts' prefill passes (kernels/shared/moe_int8.metal) run, walking K in int8_group_sums: see
 // gguf_prefill_int8.metal for its arithmetic and fragment schedules.
 #include "metal/abi/Gguf.h"
@@ -21,6 +21,13 @@ struct PrefillInt8Shape {
 constant constexpr int kInt8FragN = 32, kInt8FragK = 16, kInt8RowFrags = 2, kInt8Elements = 16;
 // The runs of four columns a row of a fragment's sums holds in a lane (MatmulLaneQuads).
 constant constexpr ushort kInt8Runs = kInt8FragN / MatmulLaneQuads::Stride;
+
+// Eight affine 3-bit codes in the nibble order of the 4-bit tile, from one chunk of each plane.
+inline uint prefill_int8_threes(uint lo, uint hi) {
+  uint b = (hi | (hi << 4)) & 0x0f0fu;
+  b |= b << 2;
+  return (lo & 0x3333u) | ((lo & 0xccccu) << 14) | (((b << 2) | (b << 17)) & 0x44444444u);
+}
 
 // The fifth bits of eight 5-bit codes, chunk byte `b` twice, four places apart, as prefill_int8_fifth takes them.
 inline uint prefill_int8_fifths(uint b) { return b | (b << 4); }
@@ -93,16 +100,19 @@ __attribute__((always_inline)) inline void int8_group_sums(device const uchar *w
 
   // The lane's weight column n_lane + 8 (q & 1) + 16 (q >> 1) for right-operand run q, all in one plane tile (a
   // 64-column tile never straddles one), its record record0 of 32-group 0, a 32-group T records further on. MLX
-  // affine: plane0 records of 16 bytes, plane1 of 4; the lane reads bytes 8 (x & 1) .. +7 of 32-group 2g + (x >> 1).
+  // affine: each lane reads half of each plane record in 32-group 2g + (x >> 1).
   const uint n_lane = column0 + coord.y;
   const ulong record0 = ulong(n_lane / T) * plane_groups32 * T + n_lane % T;
   const ulong record = record0 + ulong(cx >> 1) * T;
-  device const uchar *wl0 = w0 + record * 16 + 8 * (cx & 1);
+  constexpr uint LowBytes = BITS <= 3 ? 8 : 16;
+  device const uchar *wl0 = w0 + record * LowBytes + (LowBytes / 2) * (cx & 1);
   device const uchar *wl1 = w1 + record * 4 + 2 * (cx & 1);
   // Meta (s, z as bf16 in one uint) of the lane's destination columns n_run + 16h + j: 4 consecutive records (an
   // affine format's; Q8_0's d are halves).
   const uint n_run = column0 + coord.x;
-  device const uint *ml = (device const uint *)(meta) + ulong(n_run / T) * plane_units * T + n_run % T;
+  // A 128-input weight group shares its coefficients between two independent 64-input activation groups.
+  constexpr uint Groups = kAffine && kQuantFormats[F].block_elements == 128 ? 2 : 1;
+  device const uint *ml = (device const uint *)(meta) + ulong(n_run / T) * (plane_units / Groups) * T + n_run % T;
   const uint m_base = row0 + coord.y;
   // A step of fragment f on the right operand, the lane's codes from input `at` of their rows on: those of its two
   // rows into the left operand, then the matmul, which sets the fragment's sums where `first`.
@@ -127,8 +137,8 @@ __attribute__((always_inline)) inline void int8_group_sums(device const uchar *w
   };
   const auto coefficients = [&](uint g, thread Coefficients &c) __attribute__((always_inline)) {
     if constexpr (kAffine) {
-      c.sz0 = *((device const uint4 *)(ml + ulong(g) * T));
-      c.sz1 = *((device const uint4 *)(ml + ulong(g) * T + 16));
+      c.sz0 = *((device const uint4 *)(ml + ulong(g / Groups) * T));
+      c.sz1 = *((device const uint4 *)(ml + ulong(g / Groups) * T + 16));
     }
 #pragma unroll
     for (int f = 0; f < Fragments; ++f)
@@ -212,7 +222,14 @@ __attribute__((always_inline)) inline void int8_group_sums(device const uchar *w
 #pragma unroll
       for (int q = 0; q < 4; ++q) {
         const int off = (q & 1) * 8 + (q >> 1) * 16;
-        wv[q] = *((device const uint2 *)(wl0 + (g32 + off) * 16));
+        device const uchar *low = wl0 + (g32 + off) * LowBytes;
+        if constexpr (BITS <= 3) {
+          const uint l = *((device const uint *)low);
+          const uint h = BITS == 3 ? *((device const ushort *)(wl1 + (g32 + off) * 4)) : 0u;
+          wv[q] = uint2(prefill_int8_threes(l, h & 0xffu), prefill_int8_threes(l >> 16, h >> 8));
+        } else {
+          wv[q] = *((device const uint2 *)low);
+        }
         if (BITS == 5) {
           const ushort b = *((device const ushort *)(wl1 + (g32 + off) * 4));
           hb[q] = uint2(prefill_int8_fifths(b & 0xFF), prefill_int8_fifths(b >> 8));

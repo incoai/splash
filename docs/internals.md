@@ -1811,14 +1811,15 @@ int8 tile decodes runs `LinearTile::GgufPrefillInt8` (`kernels/prefill/gguf_pref
 instead of the bf16 tile (`ProjectionCalibration::prefillInt8`; Apple9, whose int8 matmul runs at
 0.9x its bf16 rate, never), with int8 activations on. Those formats are one list,
 `QUANT_PREFILL_INT8_FORMATS`, which compiles the tile's kernels and is the planner's rule
-(`quant_prefill_int8_format`): MLX affine 4-, 5- and 8-bit in groups of 64 (`af4g64`, `af5g64`,
-`af8g64`) and Q8_0. With int8 activations off (`--activations bf16`) every chunk runs the bf16 tiles,
+(`quant_prefill_int8_format`): MLX affine 2-, 3-, 4-, 5- and 8-bit in groups of 64 (`af2g64`,
+`af3g64`, `af4g64`, `af5g64`, `af8g64`), 2-, 3- and 4-bit in groups of 128 (`af2g128`, `af3g128`,
+`af4g128`) and Q8_0. With int8 activations off (`--activations bf16`) every chunk runs the bf16 tiles,
 bit for bit, and the prefill arena holds no codes. `gguf_prefill_int8_quantize` writes each 64-input
 group of each row as int8 codes with its own scale, by the int8-activation rule (`Int8Rows`,
 `kernels/common/int8_activations.h`), which a SwiGLU's up takes from its gate's plan
 (`LinearInput::Int8`) rather than quantizing the same rows again; the GEMM
 (`gguf_prefill_int8_<format>_<e>`, at every epilogue one dispatch per format over its segments)
-feeds the weights' 4- or 5-bit codes straight from the planes into int8 `matmul2d` fragments and
+feeds the weights' 2- to 5-bit codes straight from the planes into int8 `matmul2d` fragments and
 folds each group's affine correction, `(sa s) sum(qa q) + z (sa sum(qa))`, once in fp32. Q8_0's
 codes are int8 already: its tile runs a 64-input group as two pairs of fragment steps, each pair one
 32-input group of the weights, and folds `(sa d) sum(qa q)` per 32-group with that group's `d`.
