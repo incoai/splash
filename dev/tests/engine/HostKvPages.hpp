@@ -59,13 +59,15 @@ public:
     return result;
   }
   [[nodiscard]] std::vector<std::span<std::byte>> blockSpans(std::span<const uint32_t> pages) const {
+    // A shared slot once (kv::Layout::packedBase).
+    std::vector<uint32_t> regionLayers(layout_.blockRegions());
+    for (uint32_t layer = 0; layer < layout_.attentionLayers; ++layer)
+      regionLayers[layout_.region(layer)] = layer;
     std::vector<std::span<std::byte>> result;
-    // Each region in its order, a shared slot once (kv::Layout::packedBase);
-    // a block without its window unit is its base page alone.
-    for (uint32_t region = 0; region < layout_.blockRegions(); ++region)
-      if (region / layout_.pageSlots() < pages.size())
-        for (const std::span<std::byte> tensor :
-             slotSpans(pages[region / layout_.pageSlots()], region % layout_.pageSlots()))
+    // A block without its window unit is its base page alone.
+    for (const uint32_t layer : regionLayers)
+      if (layout_.blockPage(layer) < pages.size())
+        for (const std::span<std::byte> tensor : layerSpans(pages[layout_.blockPage(layer)], layer))
           if (!tensor.empty()) result.push_back(tensor);
     const std::vector<std::span<std::byte>> index = indexSpans(pages.front());
     result.insert(result.end(), index.begin(), index.end());

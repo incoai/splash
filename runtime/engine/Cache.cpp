@@ -4402,14 +4402,14 @@ Cache::DiskChoice Cache::nextDiskReplacement(bool inUse, bool active, bool ahead
     consider(DiskVictim::StateCopy, states_.diskCandidate(true));
     consider(DiskVictim::KvCopy, kv_.diskCandidate(true));
   }
-  // A copy ahead takes one thing of rank 2: the point idle since idleSince_,
-  // whose conversation has most likely ended, for a point used later.
+  // A copy ahead takes one thing of rank 2: the end of a conversation that is
+  // not live, else the point idle since idleSince_, for a point used later.
+  // The end goes first: the oldest idle point may be a head others share.
+  if (!next && ahead)
+    next = idleEnd(worth.lastUse);
   const bool idle = point && point->lastUsed <= idleSince_ && point->lastUsed < worth.lastUse;
   if (ahead && !next && idle)
     return {pick(DiskVictim::StateOnly, point)};
-  // Else, while the engine is busy, the end of a conversation that is not live.
-  if (!next && ahead)
-    next = idleEnd(worth.lastUse);
   if (next || ahead)
     return {next};
   if (forHistory)
