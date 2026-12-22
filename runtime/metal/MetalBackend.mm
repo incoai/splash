@@ -303,6 +303,14 @@ id<MTLLibrary> loadLibrary(id<MTLDevice> device, const std::string &metallibPath
     return library;
 }
 
+std::string pipelineConstants(std::span<const uint32_t> constants) {
+    std::string values;
+    for (const uint32_t value : constants)
+        values += (values.empty() ? "(" : ",") + std::to_string(value);
+    if (!values.empty()) values += ')';
+    return values;
+}
+
 // Any thread may call this: it touches no backend state, and Metal's device and library are thread-safe.
 id<MTLComputePipelineState> createPipeline(id<MTLDevice> device, id<MTLLibrary> source,
                                            std::string_view name, std::span<const uint32_t> constants,
@@ -326,14 +334,14 @@ id<MTLComputePipelineState> createPipeline(id<MTLDevice> device, id<MTLLibrary> 
     }
     if (!function) {
         throw MetalBackendError(
-            "missing Metal function: " + std::string(name) +
+            "missing Metal function: " + std::string(name) + pipelineConstants(constants) +
             (error ? ": " + errorDescription(error) : ""));
     }
     id<MTLComputePipelineState> result =
         [device newComputePipelineStateWithFunction:function error:&error];
     if (!result) {
         throw MetalBackendError(
-            "unable to create Metal pipeline " + std::string(name) +
+            "unable to create Metal pipeline " + std::string(name) + pipelineConstants(constants) +
             ": " + errorDescription(error));
     }
     return result;
@@ -1410,10 +1418,7 @@ struct MetalBackend::Impl {
     void noteCreated(std::string_view name, std::span<const uint32_t> constants, double milliseconds) {
         if (!serving.load(std::memory_order_relaxed)) return;
         pipelinesWhileServing.fetch_add(1, std::memory_order_relaxed);
-        std::string values;
-        for (const uint32_t value : constants)
-            values += (values.empty() ? "(" : ",") + std::to_string(value);
-        if (!values.empty()) values += ')';
+        const std::string values = pipelineConstants(constants);
         if (milliseconds >= kNoticedPipelineMs)
             logWarning("Metal created pipeline ", name, values, " while serving, in ", milliseconds,
                        " ms: no warmup of the start created it");
