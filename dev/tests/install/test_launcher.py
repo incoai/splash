@@ -797,6 +797,70 @@ class LauncherTests(unittest.TestCase):
                         process.kill()
                     process.communicate(timeout=10)
 
+    def test_tokenize_preserves_utf8_and_line_endings_and_counts_only_tokens(self):
+        requests = []
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                requests.append((self.path, self.headers.get("Authorization"), body))
+                tokens = [3, 18] if body["content"] else []
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(json.dumps({"tokens": tokens}).encode())
+
+            def log_message(self, *args):
+                pass
+
+        text = "café\r\n終\n"
+        source = launcher.RUNTIME_DIR / "input"
+        source.write_bytes(text.encode())
+        os.environ["SPLASH_API_KEY"] = "test-key"
+        with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+            port = str(server.server_port)
+            worker = threading.Thread(target=server.serve_forever)
+            worker.start()
+            try:
+                with contextlib.redirect_stdout(io.StringIO()) as output:
+                    self.assertEqual(
+                        launcher.main(["tokenize", "--port", port, "--", str(source)]),
+                        0,
+                    )
+                    os.environ["SPLASH_PORT"] = port
+                    with mock.patch.object(
+                        sys, "stdin", io.TextIOWrapper(io.BytesIO())
+                    ):
+                        self.assertEqual(launcher.main(["tokenize"]), 0)
+                self.assertEqual(output.getvalue(), "2\n0\n")
+            finally:
+                server.shutdown()
+                worker.join()
+        self.assertEqual(
+            requests,
+            [
+                ("/tokenize", "Bearer test-key", {"content": value})
+                for value in [text, ""]
+            ],
+        )
+
+    def test_tokenize_rejects_invalid_input_and_response_without_a_count(self):
+        source = launcher.RUNTIME_DIR / "input"
+        for data, message in [(b"\xff", "UTF-8"), (b"hello", "/tokenize")]:
+            source.write_bytes(data)
+            with (
+                mock.patch.object(
+                    launcher, "_request_json", return_value={"tokens": "oops"}
+                ) as request,
+                contextlib.redirect_stdout(io.StringIO()) as output,
+                contextlib.redirect_stderr(io.StringIO()) as error,
+            ):
+                self.assertEqual(launcher.main(["tokenize", str(source)]), 1)
+                console_written()
+                self.assertIn(message, error.getvalue())
+                self.assertEqual(output.getvalue(), "")
+                if message == "UTF-8":
+                    request.assert_not_called()
+
     def test_clients_discover_and_connect_to_selected_http_port(self):
         requests = []
         reasoning = {"thinks": True, "efforts": ["low", "xhigh"], "default": "xhigh"}

@@ -143,8 +143,11 @@ _DIRECT = urllib.request.build_opener(
 )
 
 
-def _request_json(path, timeout=2, *, port=serve_options.DEFAULT_PORT):
+def _request_json(path, timeout=2, *, port=serve_options.DEFAULT_PORT, body=None):
     request = urllib.request.Request(_base_url(port) + path)
+    if body is not None:
+        request.data = json.dumps(body, ensure_ascii=False).encode()
+        request.add_header("Content-Type", "application/json")
     if key := os.environ.get("SPLASH_API_KEY"):
         request.add_header("Authorization", f"Bearer {key}")
     try:
@@ -155,6 +158,8 @@ def _request_json(path, timeout=2, *, port=serve_options.DEFAULT_PORT):
             raise LauncherError(
                 "Splash authentication failed; set SPLASH_API_KEY to the server's key"
             ) from None
+        if body is not None:
+            raise LauncherError(f"{path} refused (HTTP {error.code})") from None
         return None
     except (
         OSError,
@@ -164,6 +169,32 @@ def _request_json(path, timeout=2, *, port=serve_options.DEFAULT_PORT):
         http.client.HTTPException,
     ):
         return None
+
+
+def tokenize(args):
+    source = (
+        contextlib.nullcontext(sys.stdin.buffer)
+        if args.file == "-"
+        else Path(args.file).open("rb")
+    )
+    with source as stream:
+        data = stream.read(serve_options.DEFAULT_MAX_REQUEST_BYTES + 1)
+    if len(data) > serve_options.DEFAULT_MAX_REQUEST_BYTES:
+        raise LauncherError("input exceeds the default server request size limit")
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        raise LauncherError("expected UTF-8 text") from None
+    response = _request_json(
+        "/tokenize", timeout=30, port=args.port, body={"content": text}
+    )
+    tokens = response.get("tokens") if isinstance(response, dict) else None
+    if not isinstance(tokens, list) or not all(type(t) is int for t in tokens):
+        raise LauncherError(
+            f"no valid /tokenize response from {_base_url(args.port)}; is Splash running?"
+        )
+    print(len(tokens))
+    return 0
 
 
 def _offline_pip():
@@ -804,7 +835,7 @@ def parse_args(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
     client_args = []
     is_client = bool(argv and argv[0] in clients.INSTALL_URLS)
-    if not is_client and "--" in argv:
+    if argv[:1] == ["serve"] and "--" in argv:
         boundary = argv.index("--")
         argv, client_args = argv[:boundary], argv[boundary + 1 :]
     parser = _Parser(
@@ -906,6 +937,17 @@ def parse_args(argv=None):
         f"HTTP port (default: SPLASH_PORT or {serve_options.DEFAULT_PORT})",
     )
     serve_options.add_serve_arguments(server, groups)
+    tokenize = commands.add_parser(
+        "tokenize",
+        help="count raw text tokens with the running server",
+        allow_abbrev=False,
+    )
+    tokenize.add_argument(
+        "file", nargs="?", default="-", help="UTF-8 file (default: stdin)"
+    )
+    _add_port(
+        tokenize, f"server port (default: SPLASH_PORT or {serve_options.DEFAULT_PORT})"
+    )
     for name in clients.INSTALL_URLS:
         client = commands.add_parser(
             name,
@@ -998,6 +1040,8 @@ def main(argv=None):
             )
         raise
     try:
+        if args.command == "tokenize":
+            return tokenize(args)
         return serve(args) if args.command == "serve" else coding_client(args)
     except LauncherError as error:
         if not error.said:
