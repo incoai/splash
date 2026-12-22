@@ -18,6 +18,7 @@
 //    (stacked switch_mlp experts, 4/5/6/8-bit affine g64 modules as oMLX's
 //    oQ4 of Nemotron 3.5 Lightning mixes them).
 
+#include "Bfloat16.hpp"
 #include "HostKvExtents.hpp"
 #include "LinearNumerics.hpp"
 #include "MoeFixture.hpp"
@@ -31,7 +32,6 @@
 #include "metal/MetalBackend.hpp"
 #include "metal/abi/ExecutionGeometry.h"
 #include "metal/abi/Mamba2.h"
-#include "model/Bfloat16.hpp"
 #include "model/ModelDescriptor.hpp"
 #include "model/ModelFactory.hpp"
 #include "model/NemotronH.hpp"
@@ -391,18 +391,21 @@ void testMamba2DecodeAndFold(MetalBackend &backend) {
                                .recurrentRows = shape.headDimension,
                                .recurrentColumns = shape.stateDimension,
                                .format = ops::GdnStateFormat::Float32,
-                               .cachedCodes = false};
+                               .cachedCodes = false,
+                               .mamba2 = true};
   const ops::GdnStateStrides strides = layout.strides();
   const uint64_t cellBytes = layout.cellBytes();
-  const uint64_t layerTapeBytes = ops::mamba2TapeLayerBytes(shape);
-  const uint64_t slotTapeBytes = uint64_t{layers} * layerTapeBytes;
+  require(layout.tapeLayerBytes() == ops::mamba2TapeLayerBytes(shape),
+          "a Mamba-2 cell's tape is not its layers' tapes");
 
-  // Per-lane ping-pong cells (parity 0 -> parity 1 -> parity 0) + tape (2 slots per lane).
-  std::array<MetalBuffer, lanes> cellA, cellB;
+  // Per-lane ping-pong cells (parity 0 -> parity 1 -> parity 0), each with its tape.
+  std::array<MetalBuffer, lanes> cellA, cellB, tapeA, tapeB;
   std::array<std::array<CpuMamba2State, layers>, lanes> cpuCommitted;
   for (uint32_t l = 0; l < lanes; ++l) {
     cellA[l] = zeroBuf(backend, cellBytes, "m2-cellA");
     cellB[l] = zeroBuf(backend, cellBytes, "m2-cellB");
+    tapeA[l] = zeroBuf(backend, layout.tapeBytes(), "m2-tapeA");
+    tapeB[l] = zeroBuf(backend, layout.tapeBytes(), "m2-tapeB");
     auto *base = static_cast<uint8_t *>(cellA[l].contents());
     for (uint32_t ly = 0; ly < layers; ++ly) {
       cpuCommitted[l][ly].conv.resize(3ULL * convDim);
@@ -420,7 +423,6 @@ void testMamba2DecodeAndFold(MetalBackend &backend) {
       }
     }
   }
-  MetalBuffer tape = zeroBuf(backend, uint64_t{lanes} * 2 * slotTapeBytes, "m2-tape");
 
   // Step 1: lane rows = {1, 2, 4}, totalRows = 7, pendingPath = {0, 0, 0}.
   const std::array<SplashLaneRows, lanes> laneRows1{{{0, 1}, {1, 2}, {3, 4}}};
@@ -449,14 +451,9 @@ void testMamba2DecodeAndFold(MetalBackend &backend) {
   for (uint32_t ly = 0; ly < layers; ++ly) {
     MetalBuffer gpuPacked = uploadVec(backend, packed1[ly], "m2-d1-packed");
     MetalBuffer gpuY = zeroBuf(backend, uint64_t{totalRows1} * inner * 4, "m2-d1-y");
-    std::array<uint64_t, lanes> pendTape{}, stepTape{};
-    std::array<uint32_t, lanes> pendPath{0, 0, 0};
-    for (uint32_t l = 0; l < lanes; ++l) {
-      pendTape[l] = (uint64_t{l} * 2 + 1) * slotTapeBytes;
-      stepTape[l] = (uint64_t{l} * 2 + 0) * slotTapeBytes;
-    }
+    const std::array<uint32_t, lanes> pendPath{0, 0, 0};
     CommandGraph g;
-    ops::Mamba2::addDecode(g, gpuPacked, gpuW[ly], cellA, cellB, tape, pendTape, stepTape, pendPath, gpuY,
+    ops::Mamba2::addDecode(g, gpuPacked, gpuW[ly], ops::laneTable({cellA, cellB, tapeA, tapeB}), pendPath, gpuY,
                            gpuLaneRows1, totalRows1, ly, strides, shape);
     runGraph(backend, g);
     const auto *gotY = static_cast<const float *>(gpuY.contents());
@@ -475,8 +472,7 @@ void testMamba2DecodeAndFold(MetalBackend &backend) {
   for (const uint32_t foldRows : {1U, 2U, 3U}) {
     MetalBuffer folded = zeroBuf(backend, cellBytes, "m2-folded");
     CommandGraph g;
-    ops::Mamba2::addFold(g, cellB[2], tape, folded, (uint64_t{2} * 2 + 0) * slotTapeBytes, foldRows, layers, strides,
-                         shape);
+    ops::Mamba2::addFold(g, cellB[2], tapeB[2], folded, foldRows, layers, strides, shape);
     runGraph(backend, g);
     const auto *fBase = static_cast<const uint8_t *>(folded.contents());
     for (uint32_t ly = 0; ly < layers; ++ly) {
@@ -519,13 +515,8 @@ void testMamba2DecodeAndFold(MetalBackend &backend) {
 
     MetalBuffer gpuPacked = uploadVec(backend, packed2, "m2-d2-packed");
     MetalBuffer gpuY = zeroBuf(backend, uint64_t{totalRows2} * inner * 4, "m2-d2-y");
-    std::array<uint64_t, lanes> pendTape{}, stepTape{};
-    for (uint32_t l = 0; l < lanes; ++l) {
-      pendTape[l] = (uint64_t{l} * 2 + 0) * slotTapeBytes;
-      stepTape[l] = (uint64_t{l} * 2 + 1) * slotTapeBytes;
-    }
     CommandGraph g;
-    ops::Mamba2::addDecode(g, gpuPacked, gpuW[ly], cellB, cellA, tape, pendTape, stepTape, pendPath2, gpuY,
+    ops::Mamba2::addDecode(g, gpuPacked, gpuW[ly], ops::laneTable({cellB, cellA, tapeB, tapeA}), pendPath2, gpuY,
                            gpuLaneRows2, totalRows2, ly, strides, shape);
     runGraph(backend, g);
 
@@ -568,11 +559,14 @@ void testUngatedRelu2Moe(MetalBackend &backend) {
                             .ungatedRelu2 = true};
   require(shape.valid(), "ungated ReLU^2 MoE shape must be valid");
 
-  moe_fixture::Tensor router = moe_fixture::floating(backend, shape.experts, shape.hiddenSize, 0.25F);
-  moe_fixture::Tensor up = moe_fixture::quantized(backend, gguf_reference::Fmt(GGUF_FMT_Q80),
-                                                  shape.experts * shape.expertIntermediateSize, shape.hiddenSize);
-  moe_fixture::Tensor down = moe_fixture::quantized(backend, gguf_reference::Fmt(GGUF_FMT_Q80),
-                                                    shape.experts * shape.hiddenSize, shape.expertIntermediateSize);
+  std::mt19937 fixtureRng(20260718);
+  moe_fixture::Tensor router = moe_fixture::floating(backend, shape.experts, shape.hiddenSize, 0.25F, fixtureRng);
+  moe_fixture::Tensor up =
+      moe_fixture::quantized(backend, gguf_reference::Fmt(GGUF_FMT_Q80), shape.experts * shape.expertIntermediateSize,
+                             shape.hiddenSize, fixtureRng);
+  moe_fixture::Tensor down =
+      moe_fixture::quantized(backend, gguf_reference::Fmt(GGUF_FMT_Q80), shape.experts * shape.hiddenSize,
+                             shape.expertIntermediateSize, fixtureRng);
   std::vector<float> bias(shape.experts);
   Random rng(0x30E128ULL);
   for (float &b : bias) b = rng.scaled(0.3F);
@@ -594,8 +588,8 @@ void testUngatedRelu2Moe(MetalBackend &backend) {
   for (const auto &[stepKind, rows] : {std::pair{ops::StepKind::Decode, 1U}, std::pair{ops::StepKind::Decode, 4U},
                                        std::pair{ops::StepKind::Prefill, 9U}}) {
     const ops::MoePlan plan = plans.moe(shape, ops::QuantizedSegment::kFloat32, rows, stepKind);
-    const std::vector<float> inputVals = moe_fixture::activations(uint64_t{rows} * shape.hiddenSize);
-    const std::vector<float> residualVals = moe_fixture::activations(uint64_t{rows} * shape.hiddenSize);
+    const std::vector<float> inputVals = moe_fixture::activations(uint64_t{rows} * shape.hiddenSize, fixtureRng);
+    const std::vector<float> residualVals = moe_fixture::activations(uint64_t{rows} * shape.hiddenSize, fixtureRng);
 
     // Exact FP64 CPU reference matching NemotronHTopkRouter + NemotronHMOE.
     std::vector<double> cpuOut(uint64_t{rows} * shape.hiddenSize, 0.0);
@@ -691,7 +685,7 @@ void testNopeAttentionAndE5Norm(MetalBackend &backend) {
   const uint32_t width = 2688;
   std::vector<float> normW(width);
   for (float &v : normW) v = 0.7F + rng.scaled(0.3F);
-  ops::NormWeights gpuNormW{uploadVec(backend, normW, "norm-e5-w"), true};
+  ops::NormWeights gpuNormW{uploadVec(backend, normW, "norm-e5-w"), true, SPLASH_RMS_EPSILON_E5};
 
   for (const uint32_t rows : {1U, 17U}) {
     // Small magnitude (~2e-3) so 1e-5 vs 1e-6 changes inverse RMS by >1.7x.
@@ -700,8 +694,7 @@ void testNopeAttentionAndE5Norm(MetalBackend &backend) {
     MetalBuffer gpuIn = uploadVec(backend, in, "norm-e5-in");
     MetalBuffer gpuOut = zeroBuf(backend, in.size() * 2, "norm-e5-out");
     CommandGraph g;
-    ops::Normalization::addRms(g, gpuIn, gpuNormW, gpuOut, width, rows, {}, ops::LinearInput::Plain,
-                               SPLASH_RMS_EPSILON_E5);
+    ops::Normalization::addRms(g, gpuIn, gpuNormW, gpuOut, width, rows);
     runGraph(backend, g);
     const auto *got = static_cast<const uint16_t *>(gpuOut.contents());
     for (uint32_t r = 0; r < rows; ++r) {
@@ -724,7 +717,7 @@ void testNopeAttentionAndE5Norm(MetalBackend &backend) {
   constexpr uint32_t qHeads = 32, kvHeads = 2, headDim = 128, group = qHeads / kvHeads;
   constexpr uint32_t packedStride = (qHeads + 2 * kvHeads) * headDim;
   constexpr uint32_t tokens = 19;
-  const ops::AttentionVariant variant{.rotated = false, .windowTokens = 0};
+  const ops::AttentionVariant variant{.rotated = false, .windowTokens = 0, .qkNorm = false};
   const ops::ExecutionPlans plans(backend.capabilities(), ops::Int8Activations::Off);
 
   for (const kv::Format fmt : {kv::Format::BFloat16, kv::Format::Int8}) {
@@ -749,16 +742,17 @@ void testNopeAttentionAndE5Norm(MetalBackend &backend) {
 
     const kv::ChunkedPrefillParams chunk = ops::PagedAttention::chunkParams(0, tokens, chunkStride, pagesPerSeq);
     const ops::AttentionRows rows{gpuLayout, tokens};
-    const ops::AttentionHistory history{extents.layer(0), gpuPageTable};
+    const ops::AttentionHistory history{extents.layer(0)};
+    const ops::LaneTable pageTables = ops::laneTable({std::array{gpuPageTable}});
     const ops::AttentionWorkspace ws = ops::PagedAttention::workspace(ops::kAttentionSequenceSplits, qHeads, layout);
-    const ops::AttentionPlan plan = plans.attention({&chunk, 1}, qHeads, layout, ws, variant);
+    const ops::AttentionPlan plan = plans.attention({&chunk, 1}, qHeads, layout, ws, ops::StepKind::Prefill, variant);
     MetalBuffer partials = zeroBuf(backend, ws.partialsBytes, "attn-partials");
     MetalBuffer stats = zeroBuf(backend, ws.statisticsBytes, "attn-stats");
 
     CommandGraph g;
-    ops::PagedAttention::addProjection(g, gpuPacked, {}, {}, {}, {}, gpuQueries, extents.layer(0), {&gpuPageTable, 1},
+    ops::PagedAttention::addProjection(g, gpuPacked, {}, {}, {}, {}, gpuQueries, extents.layer(0), pageTables,
                                        {&chunk, 1}, rows, qHeads, layout, variant);
-    ops::PagedAttention::addAttention(g, plan, gpuQueries, partials, stats, {&chunk, 1}, {&history, 1}, rows,
+    ops::PagedAttention::addAttention(g, plan, gpuQueries, partials, stats, {&chunk, 1}, pageTables, {&history, 1}, rows,
                                       {.packed = gpuPacked, .hidden = gpuOut});
     runGraph(backend, g);
 

@@ -163,8 +163,8 @@ def target_tokens(model_root: Path, flash: dict) -> int:
     where the config states it, else its target's, the target text config's
     unpadded_vocab_size or, where every head row is a token, its vocab_size, as
     the engine takes them (ModelDescriptor.mm, readDraftLayout)."""
-    if "valid_vocab_size" in flash:
-        return int(flash["valid_vocab_size"])
+    if (size := flash.get("valid_vocab_size")) is not None:
+        return int(size)
     config = json.loads((model_root / "config.json").read_text())
     text = config.get("text_config", config)
     return int(
@@ -190,7 +190,8 @@ def main() -> int:
     flash = json.loads((args.model_root / "draft" / "config.json").read_text())[
         "dflash_config"
     ]
-    cap = float(flash.get("final_logit_softcapping", 0.0))
+    configured_cap = flash.get("final_logit_softcapping")
+    cap = 0.0 if configured_cap is None else float(configured_cap)
     vocabulary = target_tokens(args.model_root, flash)
     manifest = json.loads((args.golden / "manifest.json").read_text())
     args.work.mkdir(parents=True, exist_ok=True)
@@ -206,8 +207,12 @@ def main() -> int:
             for key, value in golden.items()
             if key.startswith(prefix)
         }
+        anchors = golden["block_anchor_position"].tolist()
+        if anchors and prefix and not ref:
+            print(f"FAIL {name}: no reference tensors for set {args.set!r}")
+            return 1
         ref = {**golden, **ref} if prefix else golden
-        for block, anchor in enumerate(golden["block_anchor_position"].tolist()):
+        for block, anchor in enumerate(anchors):
             blocks += 1
             rows_file = args.work / f"{name}-{anchor}.rows.f32"
             golden["captures"][:anchor].astype("<f4").tofile(rows_file)

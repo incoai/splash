@@ -103,13 +103,13 @@ struct NemotronHLayout final : QwenHybridLayout {
                           .gdnValueHeads = 64,
                           .gdnHeadDimension = 64,
                           .mamba2StateDimension = 128,
-                          .normEpsilon = SPLASH_RMS_EPSILON_E5,
                           .attentionWidth = 4096,
                           .attentionQueryHeads = 32,
                           .attentionKvHeads = 2,
                           .attentionHeadDimension = 128,
                           .attentionGate = false,
                           .attentionSinks = false,
+                          .attentionQkNorm = false,
                           .float32NormsOnly = true,
                           .attentionNormMean = 0.7734F,
                           .rotaryPairs = 0,
@@ -118,6 +118,7 @@ struct NemotronHLayout final : QwenHybridLayout {
                           .fullAttentionPeriod = 0,
                           .attentionLayerMask = kNemotronCascade3AttentionMask,
                           .recurrentLayerMask = kNemotronCascade3MambaMask,
+                          .rmsEpsilon = SPLASH_RMS_EPSILON_E5,
                           .stopTokens = {2, 11},
                           .ffnKind = QwenFfnKind::SparseMoe,
                           .intermediateSize = 3712,
@@ -130,7 +131,8 @@ struct NemotronHLayout final : QwenHybridLayout {
                           .expertSelectionBias = true,
                           .expertRoutedScale = 2.5F,
                           .expertUngatedRelu2 = true,
-                          .leadingDenseLayers = 0},
+                          .leadingDenseLayers = 0,
+                          .loraAdapters = false},
                          "Nemotron-Cascade-3-30B-A3B"} {}
   // A family of the architecture.
   constexpr explicit NemotronHLayout(const QwenHybridLayout &family) : QwenHybridLayout(family) {}

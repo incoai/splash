@@ -27,12 +27,12 @@ ops::MoePlan draftPlan(const NemotronHWeights &weights, const ops::ExecutionPlan
 
 } // namespace
 
-uint64_t NemotronHMtpHead::scratchBytes(const NemotronHLayout &layout) noexcept {
+uint64_t NemotronHMtpHead::scratchBytes(const NemotronHLayout &layout, uint32_t stepRows) noexcept {
   const uint64_t row = layout.hiddenSize * kBf16, queries = layout.attentionWidth * kBf16,
-                 keyValue = layout.mtpKvWidth() * kBf16;
+                 keyValue = layout.mtpKvWidth() * kBf16, rows = contextRows(stepRows);
   uint64_t bytes = 0;
   for (const uint64_t size :
-       {kRows * 2 * row, kRows * row, kRows * row, kRows * row, kRows * row, kRows * keyValue, kStepRows * keyValue,
+       {rows * 2 * row, rows * row, rows * row, rows * row, rows * row, rows * keyValue, kStepRows * keyValue,
         kStepRows * queries, kStepRows * queries, kStepRows * row, kStepRows * layout.intermediateSize * kBf16,
         kStepRows * row, kStepRows * row, kStepRows * layout.vocabularySize * uint64_t{sizeof(float)},
         ops::MtpHead::kArgmaxGroups * uint64_t{sizeof(float)}, ops::MtpHead::kArgmaxGroups * uint64_t{sizeof(uint32_t)}})
@@ -45,32 +45,32 @@ NemotronHMtpHead::NemotronHMtpHead(metal::MetalBackend &backend, const NemotronH
     : backend_(backend), weights_(weights), head_(*weights.mtp), operators_(operators),
       moe_(draftPlan(weights, operators)), width_(weights.layout.hiddenSize) {
   // Every plan's storage rows lie in the buffers below.
-  const uint32_t stepRows = geometry.stepRows();
+  const uint32_t stepRows = geometry.stepRows(), rows = contextRows(stepRows);
   for (const ops::Projection *projection : {&head_.fusion, &head_.keyValue})
-    if (stepRows > kRows || operators.linear().storageRows(kRows, projection->shape()) > kRows ||
-        operators.decodeLinear().storageRows(stepRows, projection->shape()) > kRows)
+    if (operators.linear().storageRows(kRows, projection->shape()) > rows ||
+        operators.decodeLinear().storageRows(stepRows, projection->shape()) > rows)
       throw std::invalid_argument("an MTP head's context rows do not fit its scratch");
   for (const ops::Projection *projection : {&head_.fusion, &head_.keyValue, &head_.query, &head_.output,
                                             &head_.moe.sharedUp, &head_.moe.sharedDown, &weights.logitsProjection})
     if (operators.decodeLinear().storageRows(1, projection->shape()) > kStepRows)
       throw std::invalid_argument("an MTP head's draft row does not fit its scratch");
   const NemotronHLayout &layout = weights.layout;
-  const uint64_t bytes = scratchBytes(layout);
-  const metal::MetalBuffer base = backend.allocateBuffer(bytes, metal::BufferStorage::Shared, "nemotron-mtp-head");
-  std::memset(base.contents(), 0, base.sizeBytes());
+  const uint64_t bytes = scratchBytes(layout, stepRows);
+  scratch_ = backend.allocateBuffer(bytes, metal::BufferStorage::Shared, "nemotron-mtp-head");
+  clearScratch();
   uint64_t cursor = 0;
   const auto take = [&](uint64_t size) {
-    const metal::MetalBuffer buffer = backend.view(base, cursor, size);
+    const metal::MetalBuffer buffer = backend.view(scratch_, cursor, size);
     cursor += alignUp(size);
     return buffer;
   };
   const uint64_t row = width_ * kBf16, queries = layout.attentionWidth * kBf16, keyValue = layout.mtpKvWidth() * kBf16;
-  input_ = take(kRows * 2 * row);
-  embedding_ = take(kRows * row);
-  hidden_ = take(kRows * row);
-  normalized_ = take(kRows * row);
-  fused_ = take(kRows * row);
-  keyValue_ = take(kRows * keyValue);
+  input_ = take(rows * 2 * row);
+  embedding_ = take(rows * row);
+  hidden_ = take(rows * row);
+  normalized_ = take(rows * row);
+  fused_ = take(rows * row);
+  keyValue_ = take(rows * keyValue);
   chain_ = take(kStepRows * keyValue);
   queries_ = take(kStepRows * queries);
   attention_ = take(kStepRows * queries);
@@ -83,6 +83,8 @@ NemotronHMtpHead::NemotronHMtpHead(metal::MetalBackend &backend, const NemotronH
   groupIndices_ = take(ops::MtpHead::kArgmaxGroups * uint64_t{sizeof(uint32_t)});
   if (cursor != bytes) throw std::logic_error("an MTP head's scratch is not what its plan counts");
 }
+
+void NemotronHMtpHead::clearScratch() const { std::memset(scratch_.contents(), 0, scratch_.sizeBytes()); }
 
 metal::MetalBuffer NemotronHMtpHead::rowsOf(const metal::MetalBuffer &buffer, uint32_t row, uint32_t rows) const {
   return backend_.view(buffer, uint64_t{row} * width_ * kBf16, uint64_t{rows} * width_ * kBf16);
@@ -100,8 +102,7 @@ void NemotronHMtpHead::takeHidden(metal::CommandGraph &graph, const metal::Metal
 
 void NemotronHMtpHead::addNorm(metal::CommandGraph &graph, const metal::MetalBuffer &input,
                                const ops::NormWeights &norm, const metal::MetalBuffer &output, uint32_t rows) const {
-  ops::Normalization::addRms(graph, input, norm, output, width_, rows, {}, ops::LinearInput::Plain,
-                             weights_.layout.normEpsilon);
+  ops::Normalization::addRms(graph, input, norm, output, width_, rows);
 }
 
 void NemotronHMtpHead::addFusion(metal::CommandGraph &graph, const ops::Linear &linear,
@@ -200,7 +201,8 @@ void NemotronHMtpHead::addPromptRows(metal::CommandGraph &graph, const QwenTarge
 
 void NemotronHMtpHead::addCommit(metal::CommandGraph &graph, const QwenTargetCommitBuffers &buffers,
                                  const ops::StepRows &step) const {
-  if (!step.rows || step.rows > kRows) throw std::invalid_argument("invalid MTP head commit");
+  if (!step.rows || step.rows * width_ * kBf16 > hidden_.sizeBytes() || buffers.positions.size() != step.lanes)
+    throw std::invalid_argument("invalid MTP head commit");
   const auto *lanes = static_cast<const ops::LaneRows *>(buffers.laneRows.contents());
   // Each row's hidden row is its parent's, the row before it in its lane's
   // chain; its anchor's is the lane's last.

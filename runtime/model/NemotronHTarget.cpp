@@ -53,7 +53,15 @@ void NemotronHTarget::addHeadDraft(metal::CommandGraph &graph, const QwenHeadDra
 }
 
 QwenTargetScratchBytes NemotronHTarget::allocatedScratchBytes() const noexcept {
-  return {.decode = mtp_ ? NemotronHMtpHead::scratchBytes(weights_.layout) : 0};
+  return {.decode = mtp_ ? NemotronHMtpHead::scratchBytes(weights_.layout, geometry_.stepRows()) : 0};
+}
+
+std::vector<metal::MetalBuffer> NemotronHTarget::scratchBuffers() const {
+  return mtp_ ? std::vector{mtp_->scratch()} : std::vector<metal::MetalBuffer>{};
+}
+
+void NemotronHTarget::writeScratchConstants() {
+  if (mtp_) mtp_->clearScratch();
 }
 
 void NemotronHTarget::addHeadBatch(metal::CommandGraph &graph, metal::MetalBuffer hidden,
@@ -67,7 +75,7 @@ void NemotronHTarget::addStateFold(metal::CommandGraph &graph, QwenTargetFoldBuf
                                    const ops::StepRows &) const {
   if (mtp_) mtp_->addStateCopy(graph, buffers.auxiliaryOut, buffers.foldAuxiliary);
   if (!geometry_.stateLayout.layers) return;
-  ops::Mamba2::addFold(graph, buffers.state, buffers.gdnTape, buffers.fold, buffers.stepSlot, rows,
+  ops::Mamba2::addFold(graph, buffers.state, buffers.gdnTape, buffers.fold, rows,
                        geometry_.stateLayout.layers, geometry_.stateLayout.strides(), geometry_.mamba2Shape());
 }
 
@@ -112,26 +120,14 @@ void NemotronHTarget::addMamba2Layer(PrefillStep &step, const NemotronHMamba2Wei
 
   const ops::LinearPlan inPlan = linear.plan(mixer.inputProjection, step.rows);
   const ops::PreparedInput normalized = ops::Normalization::addRms(
-      step.graph, input, norm, b.normalized, geometry_.hiddenSize, step.rows, b.linearScratch, inPlan.input(),
-      geometry_.normEpsilon);
+      step.graph, input, norm, b.normalized, geometry_.hiddenSize, step.rows, b.linearScratch, inPlan.input());
   linear.add(step.graph,
              {.input = b.normalized, .output = b.gdnPacked, .scratch = b.linearScratch, .prepared = normalized},
              mixer.inputProjection, inPlan);
 
   if (const QwenTargetDecodeBuffers *d = step.decode) {
-    const uint32_t lanes = d->step.lanes;
-    std::array<uint64_t, ExecutionLimits::maximumBatchWidth> pendingTape{}, stepTape{};
-    std::array<uint32_t, ExecutionLimits::maximumBatchWidth> pendingPath{};
-    for (uint32_t l = 0; l < lanes; ++l) {
-      pendingTape[l] = d->gdnTapeLanes[l].pendingSlot;
-      stepTape[l] = d->gdnTapeLanes[l].stepSlot;
-      pendingPath[l] = d->gdnTapeLanes[l].pendingPath;
-    }
-    ops::Mamba2::addDecode(step.graph, b.gdnPacked, mixer.mamba, std::span(d->currentGdnStates).first(lanes),
-                           std::span(d->nextGdnStates).first(lanes), d->gdnTape,
-                           std::span(pendingTape).first(lanes), std::span(stepTape).first(lanes),
-                           std::span(pendingPath).first(lanes), b.recurrent, b.laneRows, step.rows, layer,
-                           geometry_.stateLayout.strides(), shape);
+    ops::Mamba2::addDecode(step.graph, b.gdnPacked, mixer.mamba, d->gdnStates, d->gdnPendingPaths, b.recurrent,
+                           b.laneRows, step.rows, layer, geometry_.stateLayout.strides(), shape);
   } else {
     const uint32_t convDim = shape.convolutionDimension();
     const uint32_t recRows = shape.heads * shape.headDimension;
@@ -182,8 +178,8 @@ void NemotronHTarget::addMamba2Layer(PrefillStep &step, const NemotronHMamba2Wei
     }
   }
 
-  ops::Mamba2::addGroupNorm(step.graph, b.recurrent, mixer.mamba.norm, b.gdnHidden, step.rows, geometry_.normEpsilon,
-                            shape);
+  ops::Mamba2::addGroupNorm(step.graph, b.recurrent, mixer.mamba.norm, b.gdnHidden, step.rows,
+                            static_cast<float>(geometry_.rmsEpsilon), shape);
   const ops::LinearPlan outPlan = linear.plan(mixer.outputProjection, step.rows, ops::LinearEpilogue::Residual);
   linear.add(step.graph,
              {.input = b.gdnHidden, .output = output, .residual = input, .scratch = b.linearScratch},
@@ -195,8 +191,7 @@ void NemotronHTarget::addMoeLayerRouting(PrefillStep &step, const NemotronHMoeWe
                                          const metal::MetalBuffer &output) const {
   const QwenTargetPrefillBuffers &b = step.buffers;
   const ops::Linear &linear = this->linear(step);
-  ops::Normalization::addRms(step.graph, input, norm, b.normalized, geometry_.hiddenSize, step.rows, {},
-                             ops::LinearInput::Plain, geometry_.normEpsilon);
+  ops::Normalization::addRms(step.graph, input, norm, b.normalized, geometry_.hiddenSize, step.rows);
 
   // Dense ReLU^2 shared expert -> b.gdnOutput = input + sharedDown(relu2(sharedUp(normalized))).
   // b.gdnOutput is TargetPhase::Carried so it persists across prefill group chunks until MoE::addRouted.
@@ -221,13 +216,13 @@ void NemotronHTarget::addAttentionLayer(PrefillStep &step, const QwenAttentionWe
   const QwenTargetPrefillBuffers &b = step.buffers;
   const ops::PreparedInput normalized = ops::Normalization::addRms(
       step.graph, input, norm, b.normalized, geometry_.hiddenSize, step.rows, b.linearScratch,
-      linear(step).plan(attn.inputProjection, step.rows).input(), geometry_.normEpsilon);
+      linear(step).plan(attn.inputProjection, step.rows).input());
   addPrefillMixer(step, attn, normalized, {output, input});
 }
 
-QwenTargetScratchBytes qwenTargetScratchBytes(const NemotronHLayout &layout, const QwenTargetGeometry &, uint32_t,
-                                              uint64_t) {
-  return {.decode = layout.mtpDepth ? NemotronHMtpHead::scratchBytes(layout) : 0};
+QwenTargetScratchBytes qwenTargetScratchBytes(const NemotronHLayout &layout, const QwenTargetGeometry &geometry,
+                                              uint32_t, uint64_t) {
+  return {.decode = layout.mtpDepth ? NemotronHMtpHead::scratchBytes(layout, geometry.stepRows()) : 0};
 }
 
 std::unique_ptr<QwenTarget> makeQwenTarget(const NemotronHWeights &weights, const QwenTargetGeometry &geometry,

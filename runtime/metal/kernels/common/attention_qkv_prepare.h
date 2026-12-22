@@ -3,30 +3,30 @@
 #include "metal/abi/KernelABI.h"
 #include "metal/kernels/common/attention_sequence.h"
 #include "metal/kernels/common/attention_store.h"
-#include "metal/kernels/common/lane_bindings.h"
 #include "metal/kernels/common/rms_inverse.h"
 
 // A threadgroup of HeadDim threads normalizes one head of one row of the
 // packed projection: each query head's queries (and, Gated, its output gate
-// after them), then the K heads, whose threadgroups also take the V head of
+// after them, or with GatesAfterQueries every head's gate after every head's
+// queries), then the K heads, whose threadgroups also take the V head of
 // their index; group (head, row, sequence) takes row `row` of the dispatch's
 // sequence (SplashAttentionParams), read from its packed row (the sequence's
 // layout entry, attention_sequence.h), and a row past the sequence's rows
 // returns. q_norm and k_norm are read in their stored type W: bfloat for an
-// MLX target's, float for a GGUF's F32 norms. The pairs of dimensions
+// MLX target's, float for a GGUF's F32 norms; their epsilon is Epsilon
+// (rms_inverse.h). The pairs of dimensions
 // (i, i + RotaryPairs) then rotate by the packed row's RoPE table row of
 // RotaryPairs pairs, the half split of the first 2 x RotaryPairs dimensions:
 // Qwen3.5's first 64, or with HeadDim / 2 pairs the whole head (NeoX's).
 // With no pairs (NoPE) the head is kept as normalized, and no table is read.
 // A query head is staged at the sequence's staging rows for the attention; a
 // K head's key and its V head's value go to the row's page slot through the
-// sequence's page table (`page_table`, its binding, SPLASH_LANE_BINDING), as
+// sequence's page table (`page_table`, splash_attention_page_table), as
 // the layer's pages store them (splash_store_kv_slot), before any tile of
-// the attention reads them.
-// With Normed=false (a geometry without q/k norms, such as Nemotron-H), each
-// head is kept as projected and no norm buffers are read.
+// the attention reads them. With Normed false (a geometry without q/k norms,
+// Nemotron-H's) each head is kept as projected and no norm is read.
 template <uint QHeads, uint KHeads, uint HeadDim, uint RotaryPairs, bool Gated, class W, typename CacheElement,
-          bool ValuesTokenMajor, bool Normed = true>
+          bool ValuesTokenMajor, class Epsilon = RmsEpsilon, bool GatesAfterQueries = false, bool Normed = true>
 inline void full_qkv_storage_phase(
     device const bfloat *qkv, device const W *q_norm,
     device const W *k_norm, device const float *rope_cos,
@@ -36,9 +36,12 @@ inline void full_qkv_storage_phase(
     threadgroup float *maxima, uint3 group, uint thread_index, uint lane, uint simd_group) {
   static_assert(QHeads % KHeads == 0);
   static_assert(2 * RotaryPairs <= HeadDim, "the rotated pairs are dimensions of the head");
-  constexpr uint QStride = Gated ? 2 * HeadDim : HeadDim;
-  constexpr uint PackedStride = QHeads * QStride + 2 * KHeads * HeadDim;
-  constexpr uint QWidth = QHeads * QStride, KWidth = KHeads * HeadDim;
+  static_assert(Gated || !GatesAfterQueries, "an ungated projection holds no gates");
+  // A query head's queries are QStride apart, and the K heads start past every
+  // query head's queries and gates (QWidth).
+  constexpr uint QStride = Gated && !GatesAfterQueries ? 2 * HeadDim : HeadDim;
+  constexpr uint QWidth = (Gated ? 2 : 1) * QHeads * HeadDim, KWidth = KHeads * HeadDim;
+  constexpr uint PackedStride = QWidth + 2 * KWidth;
   const uint sequence_row = group.y;
   constant SplashAttentionSequence &sequence = params.sequence[group.z];
   const bool query = group.x < QHeads;
@@ -61,9 +64,9 @@ inline void full_qkv_storage_phase(
   if constexpr (Normed) {
     device const W *weight = query ? q_norm : k_norm;
     float element = float(source[thread_index]);
-    const float inverse = rms_inverse_of_sums<HeadDim / 32>(element * element, HeadDim,
-                                                            reductions, thread_index, lane,
-                                                            simd_group);
+    const float inverse = rms_inverse_of_sums<HeadDim / 32, Epsilon>(element * element, HeadDim,
+                                                                     reductions, thread_index, lane,
+                                                                     simd_group);
     normalized[thread_index] =
         bfloat(element * inverse * float(weight[thread_index]));
   } else {

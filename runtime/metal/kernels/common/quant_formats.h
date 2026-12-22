@@ -66,8 +66,9 @@ struct QuantCoef {
 // coefficients cover G elements (32 * MetaGroups where the groups of a meta
 // unit share one) and, with InChunk, whose scales are in every chunk of a
 // group.
-#define QUANT_FORMAT(F, K, Z, G, InChunk)                                                                        \
-  enum : uint { Id = F, P0 = kQuantFormats[F].plane0_bytes, P1 = kQuantFormats[F].plane1_bytes, MetaBytes = kQuantFormats[F].meta_bytes }; \
+#define QUANT_FORMAT(F, K, Z, G, InChunk) QUANT_FORMAT_META(F, K, Z, G, InChunk, kQuantFormats[F].meta_bytes)
+#define QUANT_FORMAT_META(F, K, Z, G, InChunk, Bytes)                                                                        \
+  enum : uint { Id = F, P0 = kQuantFormats[F].plane0_bytes, P1 = kQuantFormats[F].plane1_bytes, MetaBytes = Bytes }; \
   enum : ushort { MetaGroups = kQuantFormats[F].meta_groups, Zero = Z, Group = G };                              \
   static constexpr constant QuantKind Kind = K;                                                                  \
   static constexpr constant bool ScaleInChunk = InChunk
@@ -127,17 +128,24 @@ inline uint quant_scale_pair(packed_uint4 bytes, ushort j) {
   return word >> (16u * (j & 1));
 }
 
-// Q4_K: plane0 4-bit codes; meta the 16-byte block header.
-struct FmtQ4K {
-  QUANT_FORMAT(GGUF_FMT_Q4K, QuantLinear, 0, 32, false);
-  struct Payload { uint4 a; }; typedef uint Chunk; typedef uint4 Meta;
+// Q4_K: plane0 4-bit codes. The standard header holds eight pairs of
+// coefficients. When they are identical, a projection may store just
+// the one fp32 pair. Keep Q4_K's per-32 accumulation order in either case.
+template <class Header> struct QuantQ4K {
+  QUANT_FORMAT_META(GGUF_FMT_Q4K, QuantLinear, 0, 32, false, sizeof(Header));
+  struct Payload { uint4 a; }; typedef uint Chunk; typedef Header Meta;
   static Payload load(device uchar *p0, device uchar *) { return {*((device uint4 *)p0)}; }
-  static Meta loadMeta(device uchar *m) { return *((device uint4 *)m); }
+  static Meta loadMeta(device uchar *m) { return *((device Meta *)m); }
   static Chunk chunk(Payload w, ushort c) { return w.a[c]; }
   static Chunk loadChunk(device uchar *p0, device uchar *, ushort c) { return *((device uint *)(p0 + 4 * c)); }
   static uint4 codes(Chunk q) { return quant_nibble_pairs(q); }
-  static QuantCoef coef(Meta hdr, ushort j) { return quant_k4_coef(hdr, j); }
+  static QuantCoef coef(Meta hdr, ushort j) {
+    if constexpr (metal::is_same<Meta, float2>::value) return {float2(hdr.x), float2(hdr.y)};
+    else return quant_k4_coef(hdr, j);
+  }
 };
+using FmtQ4K = QuantQ4K<uint4>;
+using FmtQ4KUniform = QuantQ4K<float2>;
 // Q5_K: plane0 low 4 bits, plane1 the fifth bits (byte c = chunk c); meta as Q4_K.
 struct FmtQ5K {
   QUANT_FORMAT(GGUF_FMT_Q5K, QuantLinear, 0, 32, false);
@@ -628,6 +636,7 @@ QUANT_ZERO_POINT_GROUPS(4) QUANT_ZERO_POINT_GROUPS(8)
 #undef QUANT_ZERO_POINT_GROUPS
 
 #undef QUANT_FORMAT
+#undef QUANT_FORMAT_META
 
 // Every format as X(format type, kernel name token), the token being its kQuantFormats name: the formats of the
 // Apple9 register tile (quant_register_format), then the others.
@@ -643,6 +652,11 @@ QUANT_ZERO_POINT_GROUPS(4) QUANT_ZERO_POINT_GROUPS(8)
   X(FmtBF1664, bf1664) X(FmtFP8128, fp8128) X(FmtZP4G32, zp4g32) X(FmtZP4G64, zp4g64) X(FmtZP4G128, zp4g128)   \
   X(FmtZP8G32, zp8g32) X(FmtZP8G64, zp8g64) X(FmtZP8G128, zp8g128)
 #define QUANT_FORMATS(X) QUANT_REGISTER_FORMATS(X) X(FmtF16, f16) X(FmtF1664, f1664)
+// Those of 8 bits a weight and more (quant_wide_format).
+#define QUANT_WIDE_FORMATS(X)                                                                                       \
+  X(FmtQ80, q80) X(FmtAF8G32, af8g32) X(FmtAF8G64, af8g64) X(FmtAF8G128, af8g128) X(FmtFP8, fp8) X(FmtMXFP8, mxfp8) \
+  X(FmtFP8128, fp8128) X(FmtZP8G32, zp8g32) X(FmtZP8G64, zp8g64) X(FmtZP8G128, zp8g128) X(FmtBF16, bf16)         \
+  X(FmtBF1664, bf1664) X(FmtF16, f16) X(FmtF1664, f1664)
 
 // Runs body(F()) with the format type of run-time format id `format` (GGUF_FMT_*), for kernels whose tiles pick
 // their tensor, and so its format, at run time: any format (quant_format_switch), or one of the register tile's
@@ -655,6 +669,7 @@ inline void quant_format_switch(uint format, Body body) {
   switch (format) {
   default:
     QUANT_FORMATS(QUANT_FORMAT_CASE)
+  case GGUF_FMT_Q4K_UNIFORM: body(FmtQ4KUniform()); break;
   }
 }
 template <class Body>
@@ -662,18 +677,37 @@ inline void quant_register_format_switch(uint format, Body body) {
   switch (format) {
   default:
     QUANT_REGISTER_FORMATS(QUANT_FORMAT_CASE)
+  case GGUF_FMT_Q4K_UNIFORM: body(FmtQ4KUniform()); break;
   }
 }
 #undef QUANT_FORMAT_CASE
+// The two switches as types, for the tiles that pick a format: staged_accumulate_any calls one as an object (its
+// Formats), fused_constants as a type (run).
+struct any_quant_format {
+  template <class Body> void operator()(uint format, Body body) const { quant_format_switch(format, body); }
+  template <class Body> __attribute__((always_inline)) static void run(uint format, Body body) {
+    quant_format_switch(format, body);
+  }
+};
+struct register_quant_format {
+  template <class Body> __attribute__((always_inline)) static void run(uint format, Body body) {
+    quant_register_format_switch(format, body);
+  }
+};
 
 // QUANT_FORMATS lists every format, by its kQuantFormats name, and so does the switch above; QUANT_REGISTER_FORMATS
-// lists exactly those of quant_register_format.
+// lists exactly those of quant_register_format, and QUANT_WIDE_FORMATS those of quant_wide_format.
 #define QUANT_FORMAT_ONE(F, f) +1
 #define QUANT_REGISTER_ONE(F, f) +quant_register_format(F::Id)
+#define QUANT_WIDE_ONE(F, f) +quant_wide_format(F::Id)
 static_assert(0 QUANT_FORMATS(QUANT_FORMAT_ONE) == GGUF_FMT_COUNT, "QUANT_FORMATS lists every format");
 static_assert(0 QUANT_REGISTER_FORMATS(QUANT_REGISTER_ONE) == 0 QUANT_REGISTER_FORMATS(QUANT_FORMAT_ONE) &&
                   0 QUANT_FORMATS(QUANT_REGISTER_ONE) == 0 QUANT_REGISTER_FORMATS(QUANT_FORMAT_ONE),
               "QUANT_REGISTER_FORMATS lists the register tile's formats");
+static_assert(0 QUANT_WIDE_FORMATS(QUANT_WIDE_ONE) == 0 QUANT_WIDE_FORMATS(QUANT_FORMAT_ONE) &&
+                  0 QUANT_FORMATS(QUANT_WIDE_ONE) == 0 QUANT_WIDE_FORMATS(QUANT_FORMAT_ONE),
+              "QUANT_WIDE_FORMATS lists the formats of 8 bits a weight and more");
+#undef QUANT_WIDE_ONE
 #undef QUANT_REGISTER_ONE
 #undef QUANT_FORMAT_ONE
 template <uint N> constexpr bool quant_format_named(uint id, const constant char (&token)[N]) {

@@ -5,7 +5,7 @@
 // grouped RMSNorm (norm_before_gate = False). Tape/fold conventions follow
 // Splash's GDN decode state layout (adapted from PR #771's Mamba-2 design).
 #include "metal/abi/KernelABI.h"
-#include "metal/kernels/common/lane_bindings.h"
+#include "metal/kernels/common/lane_table.h"
 
 namespace {
 
@@ -231,15 +231,17 @@ inline void mamba2_prefill_scan_impl(device const bfloat *packed, device const f
                                                    shared, s);
 }
 
-// Batched decode step: folds each lane's pending accepted path from
-// `pending_tape` into its committed cell (`state_out`), then runs the lane's
-// active verify rows (chain of 1..SPLASH_TARGET_VERIFY_ROWS rows from
-// `lane_rows[lane]`), recording them onto `step_tape` and writing gated FP32
-// outputs to `y`. Grid: {Heads, lanes, 1}, threads: {128, 1, 1}.
+// Batched decode step: folds each lane's pending accepted path from the tape
+// of the cell before the step (`pending_tape`, every layer's) into the cell
+// after it (`cell_out`), then runs the lane's active verify rows (chain of
+// 1..SPLASH_TARGET_VERIFY_ROWS rows from `lane_rows[lane]`), recording them on
+// the cell after's tape (`step_tape`) and writing gated FP32 outputs to `y`.
+// Grid: {Heads, lanes, 1}, threads: {128, 1, 1}.
 template <uint Groups, uint Heads, uint P, uint N, uint ConvDim, uint PackedWidth, uint ZOffset, uint XbcOffset,
           uint DtOffset>
 inline void mamba2_decode_impl(device const bfloat *packed, device const float *conv_w, device const float *conv_b,
-                               device const uchar *cell_in, device uchar *cell_out, device uchar *tape,
+                               device const uchar *cell_in, device uchar *cell_out,
+                               device const uchar *pending_tape, device uchar *step_tape,
                                device const float *a, device const float *dt_bias, device const float *d,
                                device float *y, device const SplashLaneRows *lane_rows,
                                constant GDNDecodeBatchParams &params, uint head, uint lane_idx, uint lane, uint sg,
@@ -266,9 +268,9 @@ inline void mamba2_decode_impl(device const bfloat *packed, device const float *
   mamba2_load_state<Groups, Heads, P, N, ConvDim>(conv_in, state_in, head, group_idx, tid, sg, lane, shared, s);
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
+  const ulong tape_layer = ulong(params.layer) * mamba2_tape_layer_bytes(ConvDim, BxWidth, Heads);
   uint ring_pos = mamba2_fold_pending<Groups, Heads, P, N, ConvDim>(
-      tape + params.pending_tape[lane_idx], params.pending_path[lane_idx], head, group_idx, tid, sg, lane, 0u, shared,
-      s);
+      pending_tape + tape_layer, params.pending_path[lane_idx], head, group_idx, tid, sg, lane, 0u, shared, s);
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
   // Commit the state after folding the accepted pending path.
@@ -280,7 +282,7 @@ inline void mamba2_decode_impl(device const bfloat *packed, device const float *
   const float dt_b = dt_bias[head];
   const float d_val = d[head];
 
-  device uchar *step_tape = tape + params.step_tape[lane_idx];
+  step_tape += tape_layer;
   device bfloat *tape_conv = reinterpret_cast<device bfloat *>(step_tape);
   device float *tape_bx = reinterpret_cast<device float *>(step_tape + mamba2_tape_bx_offset(ConvDim));
   device float *tape_decay =
@@ -362,7 +364,7 @@ inline void mamba2_fold_impl(device const uchar *cell_in, device const uchar *ta
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
   const uint mask = params.rows >= 32u ? 0xFFFFFFFFu : ((1u << params.rows) - 1u);
-  const ulong layer_tape = params.step_tape + ulong(layer) * mamba2_tape_layer_bytes(ConvDim, BxWidth, Heads);
+  const ulong layer_tape = ulong(layer) * mamba2_tape_layer_bytes(ConvDim, BxWidth, Heads);
   const uint ring_pos = mamba2_fold_pending<Groups, Heads, P, N, ConvDim>(
       tape + layer_tape, mask, head, group_idx, tid, sg, lane, 0u, shared, s);
   threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -419,28 +421,17 @@ inline void mamba2_group_norm_impl(device const float *y, device const float *we
   }                                                                                                                    \
   kernel void decode_mamba2_##Suffix(                                                                                  \
       device const bfloat *packed [[buffer(0)]], device const float *conv_w [[buffer(1)]],                             \
-      device const float *conv_b [[buffer(2)]], device const uchar *cell_in0 [[buffer(3)]],                            \
-      device const uchar *cell_in1 [[buffer(4)]], device const uchar *cell_in2 [[buffer(5)]],                          \
-      device const uchar *cell_in3 [[buffer(6)]], device const uchar *cell_in4 [[buffer(7)]],                          \
-      device const uchar *cell_in5 [[buffer(8)]], device const uchar *cell_in6 [[buffer(9)]],                          \
-      device const uchar *cell_in7 [[buffer(10)]], device uchar *cell_out0 [[buffer(11)]],                             \
-      device uchar *cell_out1 [[buffer(12)]], device uchar *cell_out2 [[buffer(13)]],                                  \
-      device uchar *cell_out3 [[buffer(14)]], device uchar *cell_out4 [[buffer(15)]],                                  \
-      device uchar *cell_out5 [[buffer(16)]], device uchar *cell_out6 [[buffer(17)]],                                  \
-      device uchar *cell_out7 [[buffer(18)]], device uchar *tape [[buffer(19)]],                                       \
-      device const float *a [[buffer(20)]], device const float *dt_bias [[buffer(21)]],                                \
-      device const float *d [[buffer(22)]], device float *y [[buffer(23)]],                                            \
-      device const SplashLaneRows *lane_rows [[buffer(24)]], constant GDNDecodeBatchParams &params [[buffer(25)]],     \
-      uint2 group [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]],                           \
-      uint sg [[simdgroup_index_in_threadgroup]]) {                                                                    \
+      device const float *conv_b [[buffer(2)]], device const float *a [[buffer(3)]],                                   \
+      device const float *dt_bias [[buffer(4)]], device const float *d [[buffer(5)]], device float *y [[buffer(6)]],   \
+      device const SplashLaneRows *lane_rows [[buffer(7)]], constant GDNDecodeBatchParams &params [[buffer(8)]],       \
+      constant ulong *lanes [[buffer(9)]], uint2 group [[threadgroup_position_in_grid]],                               \
+      uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {                           \
     threadgroup Mamba2HeadShared<P, N> shared;                                                                         \
-    device const uchar *cin = SPLASH_LANE_BINDING(group.y, cell_in0, cell_in1, cell_in2, cell_in3, cell_in4, cell_in5, \
-                                                  cell_in6, cell_in7);                                                 \
-    device uchar *cout = SPLASH_LANE_BINDING(group.y, cell_out0, cell_out1, cell_out2, cell_out3, cell_out4,           \
-                                             cell_out5, cell_out6, cell_out7);                                         \
     mamba2_decode_impl<Groups, Heads, P, N, ConvDim, PackedWidth, ZOffset, XbcOffset, DtOffset>(                       \
-        packed, conv_w, conv_b, cin, cout, tape, a, dt_bias, d, y, lane_rows, params, group.x, group.y, lane, sg,      \
-        shared);                                                                                                       \
+        packed, conv_w, conv_b, splash_lane_buffer<const uchar>(lanes, group.y, 4, 0),                                 \
+        splash_lane_buffer<uchar>(lanes, group.y, 4, 1), splash_lane_buffer<const uchar>(lanes, group.y, 4, 2),        \
+        splash_lane_buffer<uchar>(lanes, group.y, 4, 3), a, dt_bias, d, y, lane_rows, params, group.x, group.y, lane,  \
+        sg, shared);                                                                                                   \
   }                                                                                                                    \
   kernel void fold_mamba2_##Suffix(                                                                                    \
       device const uchar *cell_in [[buffer(0)]], device const uchar *tape [[buffer(1)]],                               \

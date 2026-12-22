@@ -13,7 +13,9 @@
 #include "model/NemotronH.hpp"
 #include "model/QwenTarget.hpp"
 
+#include <algorithm>
 #include <cstdint>
+#include <span>
 
 namespace splash::model {
 
@@ -22,8 +24,13 @@ public:
   NemotronHMtpHead(metal::MetalBackend &backend, const NemotronHWeights &weights, const QwenTargetGeometry &geometry,
                    const ops::ExecutionPlans &operators);
 
-  // The bytes of the head's own scratch, for a target of `layout`.
-  [[nodiscard]] static uint64_t scratchBytes(const NemotronHLayout &layout) noexcept;
+  // The bytes of the head's own scratch, for a target of `layout` whose decode
+  // steps hold at most `stepRows` rows.
+  [[nodiscard]] static uint64_t scratchBytes(const NemotronHLayout &layout, uint32_t stepRows) noexcept;
+  // That scratch whole, zero at construction, and zeroed again once its
+  // memory came back (QwenTarget::scratchBuffers).
+  [[nodiscard]] metal::MetalBuffer scratch() const { return scratch_; }
+  void clearScratch() const;
 
   // Each of a prompt chunk's sequences' state after its rows, and at each
   // state it captures inside them, from its state before them and `hidden`,
@@ -47,8 +54,12 @@ public:
 
 private:
   // The rows a pass of the fusion takes at most: a prompt's rows run in
-  // passes of these, a decode step's in one.
+  // passes of these, a decode step's in one, whose rows past sixteen lanes
+  // are more, which the buffers of a pass's rows then hold (contextRows).
   static constexpr uint32_t kRows = 256;
+  [[nodiscard]] static constexpr uint32_t contextRows(uint32_t stepRows) noexcept {
+    return std::max(kRows, stepStorageRows(stepRows));
+  }
   // The rows a buffer of one row holds: the most a tile stores one in, and a
   // narrow MoE step's in-place matmul reads.
   static constexpr uint32_t kStepRows = 16;
@@ -81,6 +92,7 @@ private:
   const ops::ExecutionPlans &operators_;
   ops::MoePlan moe_;
   uint32_t width_ = 0;
+  metal::MetalBuffer scratch_;
   metal::MetalBuffer input_, embedding_, hidden_, normalized_, fused_, keyValue_;
   metal::MetalBuffer chain_, queries_, attention_, attended_, shared_, dense_, output_, logits_, groupValues_,
       groupIndices_;

@@ -62,22 +62,21 @@ public:
                          const Mamba2PrefillStates &states, const metal::MetalBuffer &y, uint32_t rowBegin,
                          uint32_t tokens, const Mamba2Shape &shape);
 
-  // Batched decode step over `lanes` lanes: folds each lane's pending accepted
-  // path from its `pendingTape` into `stateOut`, runs the lane's active rows
-  // in `laneRows`, records them into `stepTape`, and writes gated FP32 outputs
-  // to `y`.
+  // Batched decode step over the lanes of `pendingPaths`: `states` holds each
+  // lane's cells and tapes as a GDN's does (GdnDecodeBuffers::states). Folds
+  // each lane's pending accepted path from the cell before's tape into the
+  // cell after, runs the lane's active rows in `laneRows`, records them on the
+  // cell after's tape, and writes gated FP32 outputs to `y`.
   static void addDecode(metal::CommandGraph &graph, const metal::MetalBuffer &packed, const Mamba2Weights &weights,
-                        std::span<const metal::MetalBuffer> stateIn, std::span<const metal::MetalBuffer> stateOut,
-                        const metal::MetalBuffer &tape, std::span<const uint64_t> pendingTape,
-                        std::span<const uint64_t> stepTape, std::span<const uint32_t> pendingPath,
-                        const metal::MetalBuffer &y, const metal::MetalBuffer &laneRows, uint32_t totalRows,
-                        uint32_t layer, const GdnStateStrides &strides, const Mamba2Shape &shape);
+                        const LaneTable &states, std::span<const uint32_t> pendingPaths, const metal::MetalBuffer &y,
+                        const metal::MetalBuffer &laneRows, uint32_t totalRows, uint32_t layer,
+                        const GdnStateStrides &strides, const Mamba2Shape &shape);
 
-  // Folds the first `rows` rows of a lane's step tape across `layers` Mamba-2
-  // layers from `stateIn` into `stateOut` (cached cell, exact FP32).
+  // Folds the first `rows` rows of a lane's step, on the tape of the cell it
+  // wrote, across `layers` Mamba-2 layers from that cell's `stateIn` into
+  // `stateOut` (cached cell, exact FP32).
   static void addFold(metal::CommandGraph &graph, const metal::MetalBuffer &stateIn, const metal::MetalBuffer &tape,
-                      const metal::MetalBuffer &stateOut, uint64_t stepTape, uint32_t rows, uint32_t layers,
-                      const GdnStateStrides &strides, const Mamba2Shape &shape);
+                      const metal::MetalBuffer &stateOut, uint32_t rows, uint32_t layers, const GdnStateStrides &strides, const Mamba2Shape &shape);
 
   // Grouped RMSNorm over `rows` gated FP32 rows of `y` into bf16 `hidden`.
   static void addGroupNorm(metal::CommandGraph &graph, const metal::MetalBuffer &y, const metal::MetalBuffer &norm,

@@ -120,7 +120,7 @@ class NemotronChatFormatTests(unittest.TestCase):
         self.assertEqual(NEMOTRON.think_start_ids, ())
         self.assertEqual(NEMOTRON.call_open_id, 14)
         self.assertTrue(NEMOTRON.reasoning_switch)
-        self.assertTrue(NEMOTRON.calls_end_reasoning)
+        self.assertTrue(NEMOTRON.calls_in_reasoning)
         self.assertIsNone(NEMOTRON.image_pad)
         self.assertEqual(
             [self.tokenizer.convert_tokens_to_ids(t) for t in NEMOTRON.stop_tokens],

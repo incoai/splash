@@ -50,6 +50,9 @@ BlockIdentity blockImageIdentity(uint64_t blockBegin, uint32_t blockTokens,
     // The image's own size, where its grid pads past it, as the model's image cache keys it.
     if (const uint64_t content = (uint64_t{span.contentHeight} << 32) | span.contentWidth)
       lo = mix(lo, content), hi = mix(hi, ~content);
+    // A video's group's frames and pool, where they are not an image's.
+    if (span.frames != 1)
+      lo = mix(lo, (uint64_t{span.frames} << 32) | span.pool), hi = mix(hi, ~((uint64_t{span.frames} << 32) | span.pool));
     identity = {lo, hi};
   }
   return identity;
@@ -128,6 +131,37 @@ KvCache::find(uint64_t parentBlock, std::span<const uint32_t> tokens,
   return std::nullopt;
 }
 
+KvCache::Block &KvCache::insertBlock(uint64_t id, uint64_t parent, std::span<const uint32_t> tokens,
+                                      BlockIdentity identity, uint32_t page) {
+  const Block *above = parent ? &block(parent) : nullptr;
+  Block entry;
+  entry.id = id;
+  entry.parent = parent;
+  entry.indexHash = indexHash(above ? above->indexHash : 0, tokens, identity);
+  std::copy(tokens.begin(), tokens.end(), entry.tokens.begin());
+  entry.identity = identity;
+  entry.depth = above ? above->depth + 1 : 1;
+  // A new block has no tail holders. The writer keeps its window unit.
+  if (page != noPage) own(page, {});
+  auto [position, unique] = blocks_.emplace(id, std::move(entry));
+  if (!unique)
+    throw std::logic_error("duplicate KV cache block id");
+  index_.emplace(position->second.indexHash, id);
+  return position->second;
+}
+
+void KvCache::linkParent(Block &child) {
+  if (!child.parent) return;
+  Block &parent = block(child.parent);
+  ++parent.children;
+  if (child.page != noPage) ++parent.residentChildren;
+  if (parent.firstChild)
+    block(parent.firstChild).previousSibling = child.id;
+  child.nextSibling = std::exchange(parent.firstChild, child.id);
+  reindex(parent);
+  if (child.page != noPage) historyChanged(child.parent);
+}
+
 KvCache::BlockMatch KvCache::insert(uint64_t parentBlock,
                                     std::span<const uint32_t> tokens,
                                     uint32_t physicalPage,
@@ -185,38 +219,10 @@ KvCache::BlockMatch KvCache::insert(uint64_t parentBlock,
   if (blockOnPage_[physicalPage])
     throw std::logic_error("KV cache page already holds a block");
 
-  Block entry;
-  entry.id = nextBlockId_;
-  entry.parent = parentBlock;
-  entry.indexHash = indexHash(parentBlock ? block(parentBlock).indexHash : 0, tokens, identity);
-  std::copy(tokens.begin(), tokens.end(), entry.tokens.begin());
-  entry.identity = identity;
-  entry.depth = parentBlock ? block(parentBlock).depth + 1 : 1;
-  entry.ramNode = RecencyOrder::allocate();
-  entry.diskNode = RecencyOrder::allocate();
-  entry.unneededNode = RecencyOrder::allocate();
-  entry.unwrittenNode = RecencyOrder::allocate();
-  entry.windowNode = RecencyOrder::allocate();
-  // No state's tail holds a new block yet: the writer keeps its unit.
-  own(physicalPage, {});
-  auto [position, unique] = blocks_.emplace(entry.id, std::move(entry));
-  if (!unique)
-    throw std::logic_error("duplicate KV cache block id");
-  index_.emplace(position->second.indexHash, position->first);
+  Block &placed = insertBlock(nextBlockId_, parentBlock, tokens, identity, physicalPage);
   const uint64_t id = nextBlockId_++;
-  Block &placed = block(id);
   placeOnPage(placed, physicalPage);
-  if (parentBlock) {
-    Block &parent = block(parentBlock);
-    ++parent.children;
-    ++parent.residentChildren;
-    if (parent.firstChild)
-      block(parent.firstChild).previousSibling = id;
-    placed.nextSibling = parent.firstChild;
-    parent.firstChild = id;
-    reindex(parent);
-    historyChanged(parentBlock);
-  }
+  linkParent(placed);
   placed.lastUsed = recency_.next();
   reindex(placed);
   ++generation_;
@@ -235,31 +241,10 @@ bool KvCache::adoptDiskBlock(uint64_t blockId, uint64_t parentBlock,
     return false;
   if (parentBlock && block(parentBlock).children == std::numeric_limits<uint32_t>::max())
     throw std::overflow_error("KV cache child count overflowed");
-  Block entry;
-  entry.id = blockId;
-  entry.parent = parentBlock;
-  entry.indexHash = indexHash(parentBlock ? block(parentBlock).indexHash : 0, tokens, identity);
-  std::copy(tokens.begin(), tokens.end(), entry.tokens.begin());
-  entry.identity = identity;
-  entry.depth = parentBlock ? block(parentBlock).depth + 1 : 1;
-  entry.lastUsed = lastUsed;
-  entry.ramNode = RecencyOrder::allocate();
-  entry.diskNode = RecencyOrder::allocate();
-  entry.unneededNode = RecencyOrder::allocate();
-  entry.unwrittenNode = RecencyOrder::allocate();
-  entry.windowNode = RecencyOrder::allocate();
-  Block &placed = blocks_.emplace(blockId, std::move(entry)).first->second;
-  index_.emplace(placed.indexHash, blockId);
+  Block &placed = insertBlock(blockId, parentBlock, tokens, identity);
+  placed.lastUsed = lastUsed;
   giveDiskCopy(placed, std::move(slot));
-  if (parentBlock) {
-    Block &parent = block(parentBlock);
-    ++parent.children;
-    if (parent.firstChild)
-      block(parent.firstChild).previousSibling = blockId;
-    placed.nextSibling = parent.firstChild;
-    parent.firstChild = blockId;
-    reindex(parent);
-  }
+  linkParent(placed);
   nextBlockId_ = std::max(nextBlockId_, blockId + 1);
   reindex(placed);
   ++generation_;
@@ -395,12 +380,60 @@ void KvCache::countAbove(uint64_t blockId, const Count &count) noexcept {
   }
 }
 
-void KvCache::countState(uint64_t blockId, bool added, bool inUse) noexcept {
+uint64_t KvCache::previousState(uint64_t id, uint32_t limit) const {
+  const Block &point = block(id);
+  if (point.searched != publications_ || (point.previous && !block(point.previous).statesHere)) {
+    uint64_t at = point.parent;
+    while (at && !block(at).statesHere) {
+      if (point.depth - block(at).depth >= limit)
+        return 0;
+      ++reachVisits_;
+      at = block(at).parent;
+    }
+    point.previous = at;
+    point.searched = publications_;
+  }
+  return point.previous && point.depth - block(point.previous).depth <= limit ? point.previous : 0;
+}
+
+void KvCache::countState(uint64_t blockId, bool added, bool inUse) {
   const auto found = blocks_.find(blockId);
   if (found == blocks_.end())
     std::terminate();
-  added ? ++found->second.statesHere : --found->second.statesHere;
-  reindex(found->second);
+  // Reserve before publishing any link. Removal never allocates.
+  Block &point = found->second;
+  if (added && unitPages_) {
+    uint64_t id = blockId;
+    for (uint32_t i = 0; id && i < windowPages_; ++i) {
+      Block &unit = block(id);
+      if (unit.owners.size() == unit.owners.capacity())
+        unit.owners.reserve(2 * unit.owners.size() + 1);
+      id = unit.parent;
+    }
+  }
+  if (unitPages_) {
+    uint64_t id = blockId;
+    for (uint32_t i = 0; id && i < windowPages_; ++i) {
+      Block &unit = block(id);
+      if (added) {
+        unit.owners.push_back(blockId);
+        point.tailUnits += unit.countedUnit;
+        point.behindUnits += unit.countedBehind;
+      } else {
+        auto at = std::ranges::find(unit.owners, blockId);
+        if (at == unit.owners.end())
+          std::terminate();
+        *at = unit.owners.back();
+        unit.owners.pop_back();
+        point.tailUnits -= unit.countedUnit;
+        point.behindUnits -= unit.countedBehind;
+      }
+      id = unit.parent;
+    }
+  }
+  publications_ += added;
+  added ? ++point.statesHere : --point.statesHere;
+  reindex(point);
   countAbove(blockId, [&](Block &entry) {
     added ? ++entry.statesBelow : --entry.statesBelow;
     // The first state below a leaf, or in use below it, or the last, changes
@@ -499,7 +532,6 @@ void KvCache::takeUnit(Block &entry, std::span<const uint32_t> window, bool rein
   }
   entry.window.assign(window.begin(), window.end());
   ++windowUnits_;
-  historyChanged(entry.id, Change::Unit);
   // Whether its copy holds its pages changes with what it holds.
   if (reindexAfter)
     reindex(entry);
@@ -509,7 +541,6 @@ void KvCache::giveUnitUp(Block &entry, bool reindexAfter) noexcept {
   const std::vector<uint32_t> window = std::move(entry.window);
   entry.window.clear();
   --windowUnits_;
-  historyChanged(entry.id, Change::Unit);
   // Its pages go free unless a lane holds them, which lanes hold together.
   unitsFreed_ += !pool_.pageActive(window.front());
   for (const uint32_t each : window) {
@@ -525,11 +556,12 @@ void KvCache::giveUnitUp(Block &entry, bool reindexAfter) noexcept {
 }
 
 template <typename Visit>
-void KvCache::freedWalk(uint64_t stateBlock, Gone &gone, PinRelease release, Visit &&visit) const {
+void KvCache::freedWalk(uint64_t stateBlock, Gone *gone, PinRelease release, Visit &&visit) const {
   uint64_t id = stateBlock;
   for (uint32_t index = 0; id && index < windowPages_; ++index) {
     const Block &entry = block(id);
-    auto &[memory, disk] = gone[id];
+    Gone::mapped_type local{};
+    auto &[memory, disk] = gone ? (*gone)[id] : local;
     const auto needs = [&](uint32_t memoryGone, int32_t diskAdded) {
       return entry.windowPins > memoryGone ||
              (static_cast<int64_t>(entry.copyPins) + diskAdded > 0 && !windowCopied(entry));
@@ -554,15 +586,15 @@ void KvCache::freedWalk(uint64_t stateBlock, Gone &gone, PinRelease release, Vis
 
 KvCache::Freed KvCache::freedBy(uint64_t stateBlock, Gone &gone, PinRelease release) const {
   Freed freed;
-  freedWalk(stateBlock, gone, release, [&](uint64_t id, int which) {
+  freedWalk(stateBlock, &gone, release, [&](uint64_t id, int which) {
     (which == 0 ? freed.now : which == 1 ? freed.written : freed.landing).push_back(id);
   });
   return freed;
 }
 
-KvCache::FreedCounts KvCache::freedCounts(uint64_t stateBlock, Gone &gone, PinRelease release) const {
+KvCache::FreedCounts KvCache::freedCounts(uint64_t stateBlock, PinRelease release) const {
   FreedCounts counts;
-  freedWalk(stateBlock, gone, release, [&](uint64_t, int which) {
+  freedWalk(stateBlock, nullptr, release, [&](uint64_t, int which) {
     (which == 0 ? counts.now : which == 1 ? counts.written : counts.landing)++;
   });
   return counts;
@@ -1164,8 +1196,6 @@ void KvCache::placeOnPage(Block &entry, uint32_t page, std::span<const uint32_t>
   windowUnits_ += window.empty() ? 0 : 1;
   if (entry.page != page)
     historyChanged(entry.id);
-  if (entry.window.empty() != window.empty())
-    historyChanged(entry.id, Change::Unit);
   entry.page = page;
   entry.window.assign(window.begin(), window.end());
   entry.form = kv::PageForm::Full;
@@ -1394,7 +1424,6 @@ void KvCache::erase(uint64_t blockId) {
   RecencyOrder::unlink(candidate.ramNode);
   RecencyOrder::unlink(candidate.diskNode);
   RecencyOrder::unlink(candidate.unneededNode);
-  RecencyOrder::unlink(candidate.unwrittenNode);
   RecencyOrder::unlink(candidate.windowNode);
   forget(candidate);
   if (disk)
@@ -1538,15 +1567,25 @@ void KvCache::linkCopyOrders(Block &entry, const Orders &placed) noexcept {
 }
 
 void KvCache::linkUnitOrders(Block &entry, const Orders &placed) noexcept {
-  RecencyOrder::unlink(entry.unwrittenNode);
   RecencyOrder::unlink(entry.windowNode);
   if (placed.unwritten)
-    unwritten_.link(entry.unwrittenNode, entry.lastUsed, entry.id);
-  if (placed.unneededWindow)
+    unwritten_.link(entry.windowNode, entry.lastUsed, entry.id);
+  else if (placed.unneededWindow)
     unneededWindows_.link(entry.windowNode, entry.lastUsed, entry.id);
 }
 
 void KvCache::reindex(Block &entry) noexcept {
+  const bool unit = !entry.window.empty();
+  const bool behind = unit && pool_.pageActive(entry.page);
+  if (unit != entry.countedUnit || behind != entry.countedBehind) {
+    for (const uint64_t id : entry.owners) {
+      Block &point = block(id);
+      point.tailUnits += int(unit) - int(entry.countedUnit);
+      point.behindUnits += int(behind) - int(entry.countedBehind);
+    }
+    entry.countedUnit = unit;
+    entry.countedBehind = behind;
+  }
   // One placement computation serves every order: placeLeaf used to compute
   // orders() a second time for the leaf alone.
   const Orders placed = orders(entry, slotView(entry));

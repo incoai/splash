@@ -43,6 +43,8 @@ public:
   }
   void addHeadDraft(metal::CommandGraph &graph, const QwenHeadDraftLane &lane) const override;
   [[nodiscard]] QwenTargetScratchBytes allocatedScratchBytes() const noexcept override;
+  [[nodiscard]] std::vector<metal::MetalBuffer> scratchBuffers() const override;
+  void writeScratchConstants() override;
   // The MTP head, for tests; null without one.
   [[nodiscard]] const NemotronHMtpHead *mtpHead() const noexcept { return mtp_ ? &*mtp_ : nullptr; }
 

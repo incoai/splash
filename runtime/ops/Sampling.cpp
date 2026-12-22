@@ -4,6 +4,8 @@
 #include "ops/BufferExtent.hpp"
 
 #include <algorithm>
+#include <array>
+#include <cstring>
 #include <limits>
 #include <optional>
 #include <stdexcept>
@@ -31,10 +33,12 @@ void requireVocabulary(std::span<const uint32_t> tokens, size_t vocabulary) {
 }
 
 // The thinking cutoffs of a selection of up to `laneCap` rows a lane, their
-// masks from mask row `maskRow` on, and the lanes up to the last one it cuts,
+// masks from mask row `maskRow` on, each lane's end tokens
+// (SamplingBuffers::cutoffTokens), and the lanes up to the last one it cuts,
 // 0 where it cuts none.
 struct ThinkingCutoffs final {
   ThinkingCutoffParams params{};
+  std::array<uint32_t, kMaximumLanes * SPLASH_TARGET_VERIFY_ROWS> tokens{};
   uint32_t cutLanes = 0;
 };
 
@@ -60,17 +64,35 @@ ThinkingCutoffs thinkingCutoffs(std::span<const SamplingPolicy> policies, uint32
         throw std::invalid_argument("an unconstrained lane's thinking end waits for a mask");
       if (cutoff->end.front() >= vocabulary)
         throw std::invalid_argument("a thinking end that waits for a mask starts outside the vocabulary");
-      params.waiting_mask |= uint32_t{1} << lane;
+      params.waits[lane] = 1;
     }
     // The rows from the cutoff's on take as many of its end as a lane's rows
     // hold.
     params.count[lane] = static_cast<uint32_t>(std::min<size_t>(cutoff->end.size(), laneCap - cutoff->row));
-    std::copy_n(cutoff->end.begin(), params.count[lane], params.tokens[lane]);
+    std::copy_n(cutoff->end.begin(), params.count[lane], &cutoffs.tokens[lane * SPLASH_TARGET_VERIFY_ROWS]);
     params.close[lane] = cutoff->end.back();
     params.also_ends[lane] = cutoff->alsoEnds;
     cutoffs.cutLanes = lane + 1;
   }
   return cutoffs;
+}
+
+// Each lane's excluded token and the tokens before it that its rows'
+// contexts must end with (ExcludedAfterParams), none for a lane that
+// excludes it in every row. Every context ends with the empty start (bit 0).
+ExcludedAfterParams exclusionsAfter(std::span<const SamplingPolicy> policies, uint32_t vocabulary) {
+  ExcludedAfterParams params{};
+  params.vocabulary = vocabulary;
+  for (uint32_t lane = 0; lane < policies.size(); ++lane) {
+    const SamplingPolicy &policy = policies[lane];
+    if (policy.excludedAfter.size() > SPLASH_EXCLUSION_CONTEXT_TOKENS)
+      throw std::invalid_argument("an excluded token follows more tokens than its limit");
+    params.token[lane] = policy.excludedToken;
+    params.length[lane] = static_cast<uint32_t>(policy.excludedAfter.size());
+    params.read[lane] = policy.excludedAfterRead | 1U;
+    std::ranges::copy(policy.excludedAfter, params.after[lane]);
+  }
+  return params;
 }
 
 } // namespace
@@ -229,6 +251,7 @@ TargetSamplingParams Sampling::selection(std::span<const SamplingPolicy> policie
   // workspace() of the selection's rows where a lane of its kind selects, a
   // constrained lane's mask rows, and a sampled lane's uniform of each row.
   const uint32_t lanes = static_cast<uint32_t>(policies.size());
+  uint32_t sampledLanes = 0;
   uint64_t maskEnd = 0, uniformEnd = 0;
   for (uint32_t lane = 0; lane < lanes; ++lane) {
     const SamplingPolicy &policy = policies[lane];
@@ -237,25 +260,25 @@ TargetSamplingParams Sampling::selection(std::span<const SamplingPolicy> policie
       params.temperature[lane] = policy.temperature;
       params.top_p[lane] = policy.topP;
       params.min_p[lane] = policy.minP;
-      params.sampling_mask |= uint32_t{1} << lane;
+      params.flags[lane] |= SPLASH_LANE_SAMPLES;
+      ++sampledLanes;
       // A verify row's child tests follow the lane's draw uniforms.
       uniformEnd = uint64_t{lane} * SPLASH_SAMPLING_UNIFORMS +
                    (rows.trees ? SPLASH_TARGET_VERIFY_ROWS + uint64_t{rows.laneCap} * SPLASH_TREE_CHILDREN
                                : rows.laneCap);
     }
     if (policy.constrained) {
-      params.constrained_mask |= uint32_t{1} << lane;
+      params.flags[lane] |= SPLASH_LANE_CONSTRAINED;
       const uint64_t maskRows = uint64_t{lane} * (SPLASH_TARGET_VERIFY_ROWS + 1) + rows.maskRow + rows.laneCap;
       maskEnd = maskRows * maskWords_;
     }
     if (policy.excludesStopTokens)
-      params.exclude_stop_mask |= uint32_t{1} << lane;
+      params.flags[lane] |= SPLASH_LANE_EXCLUDES_STOP;
   }
   const uint64_t end = rows.end;
-  const uint32_t all = (uint32_t{1} << lanes) - 1;
   const SamplingWorkspace none{}, every = workspace(static_cast<uint32_t>(end));
-  const SamplingWorkspace &greedy = params.sampling_mask == all ? none : every;
-  const SamplingWorkspace &sampled = params.sampling_mask ? every : none;
+  const SamplingWorkspace &greedy = sampledLanes == lanes ? none : every;
+  const SamplingWorkspace &sampled = sampledLanes ? every : none;
   requireBytes(buffers.logits, end * vocabulary_ * sizeof(float), "sampling logits");
   requireBytes(buffers.constraintMasks, maskEnd * sizeof(uint32_t), "constraint mask");
   requireBytes(buffers.outputTokens, end * sizeof(uint32_t), "sampled token");
@@ -267,7 +290,7 @@ TargetSamplingParams Sampling::selection(std::span<const SamplingPolicy> policie
   requireBytes(buffers.vocabularyRanges, sampled.vocabularyRangesBytes, "sampling vocabulary range");
   requireBytes(buffers.vocabularyArrivals, sampled.vocabularyArrivalsBytes, "sampling arrival");
   requireBytes(buffers.uniforms, uniformEnd * sizeof(float), "sampling uniform");
-  if (params.trees && params.sampling_mask) {
+  if (params.trees && sampledLanes) {
     const uint64_t treeRows = uint64_t{lanes} * SPLASH_TARGET_VERIFY_ROWS;
     requireBytes(buffers.treeRows, end * sizeof(TreeRow), "verify tree row");
     requireBytes(buffers.verifySources, end * sizeof(uint32_t), "verify source");
@@ -285,21 +308,34 @@ void Sampling::addSelection(metal::CommandGraph &graph, const TargetSamplingPara
                             const TargetRows &rows) const {
   const uint32_t lanes = static_cast<uint32_t>(policies.size());
   // Only a selection with a lane that excludes a token dispatches its
-  // exclusion, before any kernel selects.
+  // exclusion, before any kernel selects; one with a lane that excludes its
+  // token only after the tokens before it (SamplingPolicy::excludedAfter)
+  // dispatches the exclusion that reads its rows' paths, for every lane.
   ExcludedTokenParams excluded{};
   excluded.vocabulary = vocabulary_;
-  bool excludes = false;
+  bool excludes = false, after = false;
   for (uint32_t lane = 0; lane < lanes; ++lane) {
     excluded.token[lane] = policies[lane].excludedToken;
     excludes = excludes || excluded.token[lane] != SPLASH_NO_TOKEN;
+    after = after || (excluded.token[lane] != SPLASH_NO_TOKEN && !policies[lane].excludedAfter.empty());
   }
-  if (excludes)
+  if (after) {
+    // A lane's rows read their tree rows, and its rows after its first their
+    // draft tokens.
+    if (rows.laneCap > 1)
+      requireBytes(buffers.inputTokens, rows.end * sizeof(uint32_t), "verify input token");
+    requireBytes(buffers.treeRows, rows.end * sizeof(TreeRow), "verify tree row");
+    graph.add("decode_sample_exclude_after",
+              {buffers.logits, buffers.laneRows, buffers.inputTokens, buffers.treeRows},
+              exclusionsAfter(policies, vocabulary_), {lanes, 1, 1}, {1, 1, 1});
+  } else if (excludes)
     graph.add("decode_sample_exclude", {buffers.logits, buffers.laneRows}, excluded, {lanes, 1, 1}, {1, 1, 1});
   // Greedy and sampled lanes run their own kernels, each over a grid of a
   // lane's rows by lanes; the groups of the other kind's lanes, and those
   // past a lane's rows, return at once.
   const uint32_t most = rows.laneCap;
-  if (params.sampling_mask != (uint32_t{1} << lanes) - 1) {
+  const auto sampledLanes = static_cast<uint32_t>(std::ranges::count_if(policies, &SamplingPolicy::samples));
+  if (sampledLanes != lanes) {
     graph.add("decode_sample_argmax_sharded",
               {buffers.logits, buffers.constraintMasks, buffers.argmaxValues, buffers.argmaxIndices,
                buffers.laneRows},
@@ -308,7 +344,7 @@ void Sampling::addSelection(metal::CommandGraph &graph, const TargetSamplingPara
               {buffers.argmaxValues, buffers.argmaxIndices, buffers.outputTokens, buffers.laneRows}, params,
               {most, lanes, 1}, {32, 1, 1});
   }
-  if (params.sampling_mask) {
+  if (sampledLanes) {
     graph.add("decode_sample_mass_sharded",
               {buffers.logits, buffers.constraintMasks, buffers.partialMasses, buffers.laneRows}, params,
               {most * kTargetShards, lanes, 1});
@@ -328,13 +364,21 @@ void Sampling::addSelection(metal::CommandGraph &graph, const TargetSamplingPara
     return;
   // A cut lane's rows after its first read their tokens and tree rows; a lane
   // whose end waits for its mask, a constrained one, reads its mask rows,
-  // which selection() checked.
+  // which selection() checked. Every lane reads its end tokens, which the
+  // host writes now.
   if (rows.laneCap > 1) {
     requireBytes(buffers.inputTokens, rows.end * sizeof(uint32_t), "verify input token");
     requireBytes(buffers.treeRows, rows.end * sizeof(TreeRow), "verify tree row");
   }
+  const uint64_t endBytes = uint64_t{lanes} * SPLASH_TARGET_VERIFY_ROWS * sizeof(uint32_t);
+  requireBytes(buffers.cutoffTokens, endBytes, "thinking cutoff token");
+  void *ends = buffers.cutoffTokens.contents();
+  if (!ends)
+    throw std::invalid_argument("thinking cutoff tokens are not visible to the host");
+  std::memcpy(ends, cutoffs.tokens.data(), endBytes);
   graph.add("decode_sample_thinking_cutoff",
-            {buffers.inputTokens, buffers.constraintMasks, buffers.treeRows, buffers.outputTokens, buffers.laneRows},
+            {buffers.inputTokens, buffers.constraintMasks, buffers.treeRows, buffers.outputTokens, buffers.laneRows,
+             buffers.cutoffTokens},
             cutoffs.params, {lanes, 1, 1}, {1, 1, 1});
 }
 

@@ -35,7 +35,7 @@ void requireMetadata(const GgufFile &file, const NemotronHLayout &layout) {
   });
   check.expect("attention.key_length", layout.attentionHeadDimension);
   check.expect("attention.value_length", layout.attentionHeadDimension);
-  check.expectFloat("attention.layer_norm_rms_epsilon", layout.normEpsilon);
+  check.expectFloat("attention.layer_norm_rms_epsilon", layout.rmsEpsilon);
   check.expect("ssm.conv_kernel", kGdnConvolutionTaps);
   check.expect("ssm.inner_size", mamba.innerSize());
   check.expect("ssm.state_size", mamba.stateDimension);

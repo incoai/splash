@@ -31,13 +31,17 @@ FLASH_NEXT = families.named("Qwen3.8-Flash-Next")
 QWEN4 = families.named("Qwen4-35B-A3B")
 FLINT = families.named("Flint")
 INKLING = families.named("Inkling-2-Mini")
-# The families whose config.json fixture is the one the installer derives
-# from their GGUF, or the release's where it holds the keys of that one
-# (Inkling 2's); an MLX config.json of one is mlx-config.json.
-GGUF_CONFIGS = (FLASH_NEXT, QWEN4, FLINT, INKLING)
+MUSE_GLIMMER = families.named("Muse-Glimmer-1.5-30B")
+# The families of a fixture of the config the installer derives from their
+# GGUF (gguf_config): their gguf-config.json, beside the release's
+# config.json (Muse Glimmer's), or else their config.json, that config or the
+# release's where it holds the keys of that one (Inkling 2's); an MLX
+# config.json of one is mlx-config.json.
+GGUF_CONFIGS = (FLASH_NEXT, QWEN4, FLINT, INKLING, MUSE_GLIMMER)
 MODEL = "mlx-community/Qwen3.8-27B-4bit"
 # An MLX config.json (of a GGUF_CONFIGS family, the one the installer derives
-# from its GGUF, beside its MLX mlx-config.json), a DFlash2 draft config and,
+# from its GGUF, beside its MLX mlx-config.json, or the release's, beside the
+# derived gguf-config.json), a DFlash2 draft config and,
 # of Qwen3.6-35B-A3B and the GGUF_CONFIGS families, a GGUF header's
 # architecture metadata built like the
 # family's (gguf-metadata.json) and a real GGUF's tensor table
@@ -75,12 +79,13 @@ def safetensors_tensors(family):
     (38740b847e4c), Qwen3.5-122B-A10B's ornith-ai/Ornith-1.5-122B-MLX-4bit
     (06a57aba4fba), Qwen3.8-Flash-Next's mlx-community/Qwen3.8-Flash-Next-4bit
     (07b5dc6c5460), Qwen4-35B-A3B's mlx-community/Qwen4-35B-A3B-4bit
-    (8f55c0174eea), Flint's mlx-community/flint-mixed-3-4bit (b1c305855ae7) and
+    (8f55c0174eea), Flint's mlx-community/flint-mixed-3-4bit (b1c305855ae7),
+    and the checkpoints whose config.json the family's fixture is:
     Inkling-2-Mini's release, thinkingmachines/Inkling-2-Mini (fcd43a4241eb),
-    whose config.json the family's fixture is, and
-    Nemotron-3.5-Lightning-30B-A3B's TensorFold's oQ4 conversion,
+    Muse-Glimmer-1.5-30B's, meta-models/Muse-Glimmer-1.5-30B (4bc2b4050e6e),
+    and Nemotron-3.5-Lightning-30B-A3B's oQ4 conversion,
     TensorFold/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-oQ4 (e66379203bff; mixed
-    4/5/6/8-bit affine), whose config.json its fixture is too."""
+    4/5/6/8-bit affine)."""
     tensors = {}
     for name, dtype, shape, *runs in family_config(family, "mlx-tensors.json"):
         layers = [n for run in runs[0] for n in range(*run)] if runs else [None]
@@ -93,6 +98,14 @@ def mlx_config(family):
     """family's MLX config.json: its mlx-config.json where it keeps one."""
     mlx = CONFIGS / family.name.lower() / "mlx-config.json"
     return family_config(family, mlx.name if mlx.exists() else "config.json")
+
+
+def gguf_config(family):
+    """The path of a GGUF_CONFIGS family's fixture of the config the
+    installer derives from its GGUF: its gguf-config.json where it keeps one,
+    else its config.json."""
+    derived = CONFIGS / family.name.lower() / "gguf-config.json"
+    return derived if derived.exists() else derived.with_name("config.json")
 
 
 def qwen_tower(family, prefix, quantized=None):
@@ -269,6 +282,7 @@ NORMAL, UNKNOWN, CONTROL, USER_DEFINED, UNUSED, BYTE = 1, 2, 3, 4, 5, 6
 GGML = {
     "F32": 0,
     "F16": 1,
+    "Q4_1": 3,
     "Q5_0": 6,
     "Q5_1": 7,
     "Q8_0": 8,

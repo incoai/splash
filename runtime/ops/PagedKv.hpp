@@ -20,15 +20,15 @@ namespace splash::kv {
 // Selected once for a runtime and its entire page pool. Weight storage is
 // independent of the KV format; requests never change it while serving. Its
 // numeric value is never stored: caches, status and logs name it (FormatFacts).
-enum class Format : uint32_t { Int8 = 1, BFloat16 = 2, Nvfp4 = 3 };
+enum class Format : uint32_t { Int8 = 1, BFloat16 = 2, Nvfp4 = 3, Q4 = 4 };
 
 // What a format is, its row of kFormatFacts: the name its options, status
 // and caches give it; its kernels' name prefix (ops::kernelFormat); the bits
 // a value of keys or values takes in their planes; its scales, one fp32 per
-// (KV head, token) of each tensor (tokenScaleBytes) or one byte per
-// scaleBlock dimensions of it, or none; whether it stores values token-major
-// alone; the quantization and scale type /status reports and the storage its
-// cache identity names, with values token-major and dimension-major.
+// (KV head, token) of each tensor (tokenScaleBytes) or blockScaleBytes per
+// scaleBlock dimensions, or none. The two storage names identify its
+// cache with token-major and dimension-major values. An empty name rules
+// out that order.
 // Every format fact is read here, never by comparing formats, so that a
 // format is a row (the kernels' side: kv_paging.h SplashKvFormat).
 //
@@ -46,20 +46,24 @@ struct FormatFacts final {
   uint32_t dataBits;
   uint32_t tokenScaleBytes;
   uint32_t scaleBlock;
-  bool tokenMajorValuesOnly;
   std::string_view quantization;
   std::string_view scaleType;
   std::string_view storageTokenMajor;
   std::string_view storageDimensionMajor;
+  uint32_t blockScaleBytes = 0;
+  // A format trained on the full layers alone can leave windowed layers unquantized.
+  std::optional<Format> windowFormat = std::nullopt;
 };
 inline constexpr std::array kFormatFacts{
-    FormatFacts{Format::Int8, "int8", "q8", 8, sizeof(float), 0, false, "symmetric_int8", "float32",
+    FormatFacts{Format::Int8, "int8", "q8", 8, sizeof(float), 0, "symmetric_int8", "float32",
                 "q8s8_f32_scale_per_token_head_k_token_major_v_token_major",
                 "q8s8_f32_scale_per_token_head_k_token_major_v_dimension_major"},
-    FormatFacts{Format::BFloat16, "bf16", "bf16", 16, 0, 0, false, "none", "none", "bf16_k_token_major_v_token_major",
+    FormatFacts{Format::BFloat16, "bf16", "bf16", 16, 0, 0, "none", "none", "bf16_k_token_major_v_token_major",
                 "bf16_k_token_major_v_dimension_major"},
-    FormatFacts{Format::Nvfp4, "nvfp4", "nvfp4", 4, 0, 16, true, "e2m1_block16", "float8_e4m3",
-                "e2m1_e4m3_scale_per_16_k_token_major_v_token_major", ""},
+    FormatFacts{Format::Nvfp4, "nvfp4", "nvfp4", 4, 0, 16, "e2m1_block16", "float8_e4m3",
+                "e2m1_e4m3_scale_per_16_k_token_major_v_token_major", "", 1},
+    FormatFacts{Format::Q4, "q4_gs32_zpf16", "q4", 4, 0, 32, "affine_int4_group32", "float16", "",
+                "q4_gs32_zpf16_k_token_major_v_dimension_major_window_bf16", 4, Format::BFloat16},
 };
 
 // A format's facts; nullptr for a value that names none.
@@ -112,8 +116,9 @@ inline constexpr Formats kAllFormats = [] {
 
 [[nodiscard]] constexpr std::string_view storageFormatName(Format format, bool valuesTokenMajor) noexcept {
   const FormatFacts *facts = formatFacts(format);
-  if (!facts || (!valuesTokenMajor && facts->tokenMajorValuesOnly)) return "invalid";
-  return valuesTokenMajor ? facts->storageTokenMajor : facts->storageDimensionMajor;
+  if (!facts) return "invalid";
+  const auto name = valuesTokenMajor ? facts->storageTokenMajor : facts->storageDimensionMajor;
+  return name.empty() ? "invalid" : name;
 }
 
 // What a pool page holds. A Full page holds K/V in its slots
@@ -195,7 +200,7 @@ inline constexpr uint32_t kMaximumPhysicalTokens =
     SPLASH_MAXIMUM_PHYSICAL_KV_TOKENS;
 inline constexpr int32_t kQuantizedMinimum = -127;
 inline constexpr int32_t kQuantizedMaximum = 127;
-// Every tensor region of an extent starts on this boundary. The attention
+// In uniform layouts each tensor region starts on this boundary. The attention
 // kernels were tuned on it, and regions aligned to less cost Apple10's 35B
 // verify kernel a fixed ~25 µs per dispatch.
 inline constexpr uint64_t kExtentRegionAlignmentBytes = 64 * 1024;
@@ -271,13 +276,15 @@ struct Layout final {
   // A window bounds some layers but not all, and a block index lives in a
   // block's one page, so a windowed layout has none.
   [[nodiscard]] constexpr bool valid() const noexcept {
-    return attentionLayers && kvHeads && headDimension && validFormat(format) &&
-           (!formatFacts(format)->tokenMajorValuesOnly || valuesTokenMajor) &&
-           (!formatFacts(format)->scaleBlock || headDimension % formatFacts(format)->scaleBlock == 0) &&
+    const FormatFacts *facts = formatFacts(format);
+    return attentionLayers && kvHeads && headDimension && facts &&
+           !(valuesTokenMajor ? facts->storageTokenMajor : facts->storageDimensionMajor).empty() &&
+           (!facts->scaleBlock || headDimension % facts->scaleBlock == 0) &&
            !windowTokens == !windowedLayers &&
            (attentionLayers >= 64 || !(windowedLayers >> attentionLayers)) &&
            static_cast<uint32_t>(std::popcount(windowedLayers)) < attentionLayers &&
-           (!windowedLayers || !indexDimension) && (reads != Reads::SelectedBlocks || valuesTokenMajor) &&
+           (!windowedLayers || (!indexDimension && windowSlots())) &&
+           (reads != Reads::SelectedBlocks || valuesTokenMajor) &&
            (!indexDimension || reads == Reads::SelectedBlocks);
   }
   [[nodiscard]] constexpr bool windowed(uint32_t layer) const noexcept {
@@ -292,7 +299,7 @@ struct Layout final {
     const auto windowedBelow = static_cast<uint32_t>(std::popcount(below));
     return windowed(layer) ? pageSlots() + windowedBelow : layer - windowedBelow;
   }
-  // A page holds one region of each of this many layers, its slots: the
+  // A base page holds one region of each of this many layers, its slots: the
   // layers no window bounds, every layer without a window. A block's K/V is
   // its base unit, one page of those layers, and with a window its window
   // unit, windowUnitPages() pages that hold the windowed layers in their
@@ -303,9 +310,28 @@ struct Layout final {
   [[nodiscard]] constexpr uint32_t pageSlots() const noexcept {
     return attentionLayers - static_cast<uint32_t>(std::popcount(windowedLayers));
   }
+  // Mixed blocks keep the same physical page size and pool for either component.
+  // The layer format changes only the number of window slots that fit on one page.
+  [[nodiscard]] constexpr bool mixed() const noexcept {
+    return windowedLayers && validFormat(format) && formatFacts(format)->windowFormat.has_value();
+  }
+  [[nodiscard]] constexpr Layout forPage(uint32_t page) const noexcept {
+    Layout result = *this;
+    if (page && mixed()) result.format = *formatFacts(format)->windowFormat;
+    return result;
+  }
+  [[nodiscard]] constexpr Layout forLayer(uint32_t layer) const noexcept {
+    return forPage(windowed(layer));
+  }
+  [[nodiscard]] constexpr uint32_t windowSlots() const noexcept {
+    if (!mixed()) return pageSlots();
+    const uint64_t slotBytes = forPage(1).bytesPerLayerPage();
+    return slotBytes ? static_cast<uint32_t>(bytesPerModelPage() / slotBytes) : 0;
+  }
   [[nodiscard]] constexpr uint32_t windowUnitPages() const noexcept {
-    const auto windowedCount = static_cast<uint32_t>(std::popcount(windowedLayers));
-    return windowedCount && pageSlots() ? (windowedCount + pageSlots() - 1) / pageSlots() : 0;
+    const uint32_t count = std::popcount(windowedLayers);
+    const uint32_t slots = windowSlots();
+    return count && slots ? (count + slots - 1) / slots : 0;
   }
   [[nodiscard]] constexpr uint32_t blockPages() const noexcept { return 1 + windowUnitPages(); }
   // The components of a block's K/V (Component): the base, and the window
@@ -315,12 +341,16 @@ struct Layout final {
   }
   // The page of a block that holds a layer, 0 its base unit's and j its
   // window unit's j-th, and the layer's slot there.
-  [[nodiscard]] constexpr uint32_t blockPage(uint32_t layer) const noexcept { return region(layer) / pageSlots(); }
-  [[nodiscard]] constexpr uint32_t slot(uint32_t layer) const noexcept { return region(layer) % pageSlots(); }
-  // The slots page `page` of a block holds a layer in.
+  [[nodiscard]] constexpr uint32_t blockPage(uint32_t layer) const noexcept {
+    return windowed(layer) ? 1 + (region(layer) - pageSlots()) / windowSlots() : 0;
+  }
+  [[nodiscard]] constexpr uint32_t slot(uint32_t layer) const noexcept {
+    return windowed(layer) ? (region(layer) - pageSlots()) % windowSlots() : region(layer);
+  }
   [[nodiscard]] constexpr uint32_t usedSlots(uint32_t page) const noexcept {
-    const uint32_t first = page * pageSlots();
-    return first < attentionLayers ? std::min(pageSlots(), attentionLayers - first) : 0;
+    if (!page) return pageSlots();
+    const uint32_t first = (page - 1) * windowSlots(), count = std::popcount(windowedLayers);
+    return first < count ? std::min(windowSlots(), count - first) : 0;
   }
   // The slot regions a page of the form holds: all of them, or none (Index).
   [[nodiscard]] constexpr uint32_t regions(PageForm form) const noexcept {
@@ -332,7 +362,7 @@ struct Layout final {
     return (windowTokens + kPageTokens - 1) / kPageTokens;
   }
   // The values of a (KV head, token) each scale covers: a head's for INT8,
-  // a block's for NVFP4, none for BF16.
+  // a block's for NVFP4 or Q4, none for BF16.
   [[nodiscard]] constexpr uint32_t elementsPerScale() const noexcept {
     const FormatFacts *facts = formatFacts(format);
     return !facts ? 0 : facts->tokenScaleBytes ? headDimension : facts->scaleBlock;
@@ -351,7 +381,7 @@ struct Layout final {
   [[nodiscard]] constexpr uint32_t scaleBytesPerTokenHead() const noexcept {
     const FormatFacts *facts = formatFacts(format);
     return !facts ? 0 : facts->tokenScaleBytes ? facts->tokenScaleBytes
-                    : facts->scaleBlock        ? headDimension / facts->scaleBlock
+                    : facts->scaleBlock        ? headDimension / facts->scaleBlock * facts->blockScaleBytes
                                                : 0;
   }
   // Keys and values share one data and one scale geometry per layer page.
@@ -370,7 +400,8 @@ struct Layout final {
   }
   // A block's K/V in every layer, what its tier slot holds beside its index.
   [[nodiscard]] constexpr uint64_t kvBytesPerModelPage() const noexcept {
-    return uint64_t{attentionLayers} * bytesPerLayerPage();
+    return uint64_t{pageSlots()} * bytesPerLayerPage() +
+           uint64_t{attentionLayers - pageSlots()} * forPage(1).bytesPerLayerPage();
   }
   [[nodiscard]] constexpr uint64_t indexBytesPerModelPage() const noexcept {
     return uint64_t{attentionLayers} * indexBytesPerLayerPage();
@@ -391,8 +422,9 @@ struct Layout final {
     return reads == Reads::SelectedBlocks && indexDimension &&
            kPageTokens == SPLASH_ATTENTION_BLOCK_TOKENS << SPLASH_ATTENTION_LOCATION_BLOCK_BITS;
   }
-  // An extent holds a whole number of these pages, so that every tensor
-  // region starts 64 KiB-aligned. The INT8 scales are the tightest
+  // An extent holds a whole number of these pages. In uniform layouts this
+  // aligns each tensor region to 64 KiB. Mixed layouts keep tensors within
+  // one page (PageStorage::layerExtentPages). The INT8 scales are the tightest
   // constraint: 4 heads require 128 pages and 2 heads require 256. BF16
   // needs only 1 or 2 pages, or 32 with a 128-wide index; NVFP4's scales of 2
   // heads of 256, 64. This is allocation geometry only; prefix matching
@@ -427,14 +459,27 @@ struct Layout final {
                     minimumExtentPages());
   }
 
+  // Whether a pool may take extents of `extent` pages: whole alignment units
+  // between the smallest and the largest size, and no multiple of a smaller
+  // such size, which leaves no fewer pages over at any budget and holds fewer
+  // beside other memory (the 35B's 512 pages, which took over its 256 on a
+  // tie and held 8,192 tokens fewer beside an image).
+  [[nodiscard]] constexpr bool extentSize(uint64_t extent) const noexcept {
+    const uint32_t step = extentAlignmentPages();
+    const uint64_t smallest = minimumExtentPages();
+    if (!smallest || extent < smallest || extent > maximumExtentPages() || extent % step)
+      return false;
+    for (uint64_t times = 2; extent / times >= smallest; ++times)
+      if (extent % times == 0 && extent / times % step == 0)
+        return false;
+    return true;
+  }
+
   // The extent size of a pool that holds `pages` pages: all of a pool's
   // extents hold the same number of pages, because kernels find a layer's
-  // region from that number. Of the sizes above that fit the pool, the one
-  // that leaves the fewest pages over, and the one nearest the target on a
-  // tie; never a multiple of a smaller size, which leaves no fewer over at
-  // any budget and holds fewer beside other memory (the 35B's 512 pages,
-  // which took over its 256 on a tie and held 8,192 tokens fewer beside an
-  // image). Zero when the pool holds fewer pages than the smallest size.
+  // region from that number. Of the sizes a pool may take that fit it, the
+  // one that leaves the fewest pages over, and the one nearest the target on
+  // a tie. Zero when the pool holds fewer pages than the smallest size.
   [[nodiscard]] constexpr uint32_t extentPagesFor(uint64_t pages) const noexcept {
     const uint32_t step = extentAlignmentPages();
     const uint64_t smallest = minimumExtentPages();
@@ -443,15 +488,12 @@ struct Layout final {
     const uint64_t largest = std::min<uint64_t>(maximumExtentPages(), pages);
     uint64_t best = 0, bestLeft = 0, bestDistance = 0;
     for (uint64_t extent = smallest; extent <= largest; extent += step) {
-      bool multiple = false;
-      for (uint64_t times = 2; extent / times >= smallest; ++times)
-        multiple = multiple || (extent % times == 0 && extent / times % step == 0);
       const uint64_t bytes = extent * bytesPerModelPage();
       const uint64_t distance = bytes > kAllocationExtentTargetBytes
                                     ? bytes - kAllocationExtentTargetBytes
                                     : kAllocationExtentTargetBytes - bytes;
-      if (!multiple && (!best || pages % extent < bestLeft ||
-                        (pages % extent == bestLeft && distance < bestDistance))) {
+      if (extentSize(extent) && (!best || pages % extent < bestLeft ||
+                                 (pages % extent == bestLeft && distance < bestDistance))) {
         best = extent;
         bestLeft = pages % extent;
         bestDistance = distance;
@@ -459,26 +501,24 @@ struct Layout final {
     }
     return static_cast<uint32_t>(best);
   }
-  // The pages of `pages` that whole extents hold: of `extentPages` pages, or
-  // of the size a pool of `pages` takes (zero extentPages, extentPagesFor).
-  // The memory plan counts one request's KV by it, and the hot block cache
-  // its target.
-  [[nodiscard]] constexpr uint64_t capacityPages(uint64_t pages, uint32_t extentPages = 0) const noexcept {
-    if (!extentPages)
-      extentPages = extentPagesFor(pages);
+  // The pages of `pages` that whole extents of `extentPages` pages hold. The
+  // memory plan counts one request's KV by it, and the hot block cache its
+  // target.
+  [[nodiscard]] constexpr uint64_t capacityPages(uint64_t pages, uint32_t extentPages) const noexcept {
     return extentPages ? pages - pages % extentPages : 0;
   }
-  // The most `bytes(extentPages)` gives over every extent size above, for
-  // memory sized before a pool's extent is known: allocated at that most, or
-  // within it in the pool's extents, it holds whichever the pool takes. In
-  // Qwen3.8-Flash-Next's BF16 extents, 1,024 pages take 1,152 in extents of
-  // 192 and 1,120 in the largest, of 224.
+  // The most `bytes(extentPages)` gives over every size a pool may take
+  // (extentSize), for memory sized before a pool's extent is known:
+  // allocated at that most, or within it in the pool's extents, it holds
+  // whichever the pool takes. In Qwen3.8-Flash-Next's BF16 extents, 1,024
+  // pages take 1,120 in extents of 160 or of 224, the most.
   template <class Bytes>
   [[nodiscard]] constexpr uint64_t mostOverExtents(const Bytes &bytes) const {
     uint64_t most = 0;
     const uint32_t step = extentAlignmentPages();
     for (uint64_t extent = minimumExtentPages(); step && extent && extent <= maximumExtentPages(); extent += step)
-      most = std::max<uint64_t>(most, bytes(static_cast<uint32_t>(extent)));
+      if (extentSize(extent))
+        most = std::max<uint64_t>(most, bytes(static_cast<uint32_t>(extent)));
     return most;
   }
 

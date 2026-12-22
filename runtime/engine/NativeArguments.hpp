@@ -58,11 +58,18 @@ struct NativeArguments final {
   ops::GdnStateFormat stateFormat = ops::GdnStateFormat::Float32;
   // --cached-states exact: cached states keep stateFormat, not codes.
   bool exactCachedStates = false;
-  double decodeShare = EngineConfig{}.decodeShare;
+  double decodeShare = SchedulerConfig{}.decodeShare;
+  // --decode-gap MS: G (SchedulerConfig::decodeGapMilliseconds), whole
+  // milliseconds up to the loop-stall budget (supervision::kLoopStall).
+  double decodeGapMilliseconds = kDefaultDecodeGapMilliseconds;
   // --gpu-share PERCENT: the share of the time the engine keeps the GPU at
   // work from Ready on (NativeLoopConfig::gpuSharePercent).
   uint32_t gpuSharePercent = 100;
   uint32_t maxImagePatches = ops::kMaximumImagePatches;
+  // --max-video-bytes BYTES: the RGB bytes of the largest video a request
+  // carries, its server's video format's most, which a tower that takes
+  // video stages beside its images (pixelStagingFor); 0 without one.
+  uint64_t maxVideoBytes = 0;
   // --idle-release SECONDS|off, infinite for off.
   double idleReleaseSeconds = RuntimeResourcesConfig{}.idleReleaseSeconds;
   // --idle-sleep prevent|allow: whether the engine keeps the Mac from sleeping
@@ -82,8 +89,9 @@ struct NativeArguments final {
   // stream the rest from the SSD, as the memory planner decides (auto,
   // without the option) or loaded whole (off)
   // (RuntimeResourcesConfig::pleMemory, expertMemory).
-  StreamedSetting pleMemory;
-  StreamedSetting expertMemory;
+  StreamedSetting pleMemory, expertMemory;
+  // --expert-file-cache on|off (RuntimeResourcesConfig::expertFileCache).
+  bool expertFileCache = false;
   // --ple-file-cache on|off|auto (RuntimeResourcesConfig::pleFileCache).
   model::TableFileCache pleFileCache = model::TableFileCache::Auto;
   // --sparse-kv-memory BYTES|auto: the target of a block-sparse target's hot
