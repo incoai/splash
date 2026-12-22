@@ -77,6 +77,23 @@ public:
                        const metal::MetalBuffer &routes, const metal::MetalBuffer &tileDescs,
                        const std::function<void()> &beside = {}, bool groupContinue = false, uint32_t groupRows = 0,
                        const metal::MetalBuffer &nextRoutes = {}) const = 0;
+  // A decode step's load in two host steps. The first finds the resident
+  // experts and starts the reads of the others, while the GPU runs `mixer`;
+  // the second waits for the reads, while it runs `resident`, the experts of
+  // presentTable. Those of lateTable are left to run after it, in the grids of
+  // lateGrid (expand at 0, contract at 16), which are empty when none was
+  // absent. False, with nothing added, where the store loads in one step only.
+  [[nodiscard]] virtual bool addSplitLoad(metal::CommandGraph &, uint32_t /*layer*/, uint32_t /*rows*/,
+                                          const metal::MetalBuffer & /*routes*/,
+                                          const metal::MetalBuffer & /*tileDescs*/,
+                                          const metal::MetalBuffer & /*nextRoutes*/,
+                                          const std::function<void()> & /*mixer*/,
+                                          const std::function<void()> & /*resident*/) const {
+    return false;
+  }
+  [[nodiscard]] virtual metal::MetalBuffer presentTable(uint32_t) const { return {}; }
+  [[nodiscard]] virtual metal::MetalBuffer lateTable(uint32_t) const { return {}; }
+  [[nodiscard]] virtual metal::MetalBuffer lateGrid(uint32_t) const { return {}; }
   [[nodiscard]] virtual metal::MetalBuffer slotTable(uint32_t layer) const = 0;
   [[nodiscard]] virtual const LatentExpertSlots &expertSlots(uint32_t layer) const = 0;
   [[nodiscard]] virtual std::shared_ptr<const std::vector<metal::MetalBuffer>> liveChunks() const = 0;
@@ -154,6 +171,7 @@ public:
                      uint32_t rows) const;
   void dense(metal::CommandGraph &graph, const TextMatrix &up, const TextMatrix &down, uint32_t rows) const;
   void routedPrepare(metal::CommandGraph &graph, const LatentWeights &weights, uint32_t rows) const;
+  void routedCombine(metal::CommandGraph &graph, const LatentWeights &w, uint32_t rows) const;
   void routedExecute(metal::CommandGraph &graph, const LatentWeights &weights, uint32_t rows) const;
   void routed(metal::CommandGraph &graph, const LatentWeights &weights, uint32_t rows, bool isPrefill = false) const;
   [[nodiscard]] const metal::MetalBuffer &routesBuffer() const noexcept { return routes_; }
@@ -161,6 +179,11 @@ public:
   // now, a layer early: a guess its store reads ahead on, which changes no
   // result. Up to kForeseenRows rows.
   static constexpr uint32_t kForeseenRows = 8;
+  // The routed experts of one decode step of up to kForeseenRows rows, loaded
+  // in two steps around `mixer` (LatentExpertStream::addSplitLoad); false
+  // where the store does not.
+  [[nodiscard]] bool routedSplit(metal::CommandGraph &graph, const LatentWeights &w, uint32_t rows,
+                                 const metal::MetalBuffer &nextRoutes, const std::function<void()> &mixer) const;
   void foresee(metal::CommandGraph &graph, const WideReader &reader, const LatentWeights &next, uint32_t rows) const;
   [[nodiscard]] const metal::MetalBuffer &foreseenRoutes() const noexcept { return foreseenRoutes_; }
   [[nodiscard]] const metal::MetalBuffer &tileDescsBuffer() const noexcept { return tileDescs_; }
