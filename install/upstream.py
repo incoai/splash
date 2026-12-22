@@ -685,7 +685,7 @@ def inspect_target(repo, variant, language_only, scratch):
         if (
             variant is None
             and checkpoints
-            and not any(n.endswith(".safetensors") for n in repo.files)
+            and not any("/" not in n and n.endswith(".safetensors") for n in repo.files)
             and not root_targets(repo.files)
         ):
             return fitq_target(repo, checkpoints, into)
@@ -1523,6 +1523,7 @@ def _lacks_tower(selection, installed):
     return bool(
         family
         and family.vision
+        and installed["target_format"] != "fitq"
         and not selection.language_only
         and installed["vision_format"] == "none"
         and ("vision_unavailable" not in installed or legacy)

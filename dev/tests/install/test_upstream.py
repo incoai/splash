@@ -114,6 +114,17 @@ class UpstreamTest(unittest.TestCase):
             upstream.prepare(chosen)
         return output.getvalue(), warnings.getvalue()
 
+    def test_text_only_fitq_install_does_not_retry_vision_on_restart(self):
+        installed = {
+            "family": QWEN4.name,
+            "target_format": "fitq",
+            "vision_format": "none",
+        }
+        selection = mock.Mock(language_only=False)
+        self.assertFalse(upstream._lacks_tower(selection, installed))
+        installed["target_format"] = "mlx-affine"
+        self.assertTrue(upstream._lacks_tower(selection, installed))
+
     def test_fitq_selection_passes_only_the_header_to_the_text_target_check(self):
         directory = self.root / "fitq"
         directory.mkdir()
@@ -121,6 +132,8 @@ class UpstreamTest(unittest.TestCase):
         (directory / "tokenizer.json").write_text("{}")
         (directory / "tokenizer_config.json").write_text("{}")
         name = "model.fitq"
+        (directory / "draft").mkdir()
+        (directory / "draft" / "model.safetensors").write_bytes(b"draft")
         prefix = b"FITQ\x01\x00\x00\x00" + (48).to_bytes(8, "little")
         header = prefix + b"{}" + b" " * 46
         (directory / name).write_bytes(header + b"payload")
