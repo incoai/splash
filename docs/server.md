@@ -32,8 +32,11 @@ releases, are no longer loaded ([Splash packages](models.md#splash-packages)). P
 repositories need no login; private or gated ones need `HF_TOKEN` or `hf auth login`, and a gated
 one its terms accepted on its Hub page. A model's files download one at a time
 over Xet, Hugging Face's storage, which fetches each over many connections; a
-Xet download that fails, as when Hugging Face answers 429 Too Many Requests,
-starts again over HTTPS from the files it finished. Ctrl+C
+Xet download that fails or spends 30 seconds transferring and reconstructing
+less than 1 MB/s retries over HTTPS, four files at a time, when the files
+fit the Hub's HTTPS limit. The retry counts complete files already cached.
+It restarts the unfinished file because the Hub writes each attempt to a
+different temporary file. Ctrl+C
 stops serving, and a second Ctrl+C stops the engine at once; stop before
 upgrading.
 

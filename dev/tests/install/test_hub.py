@@ -114,6 +114,7 @@ class DownloadTest(unittest.TestCase):
             total=0,
             unit="B",
         )
+        network.total = sum(len(FILES[name]) for name in allow_patterns)
         done = 0
         for name in allow_patterns:
             target = self.blobs / blob(name)
@@ -397,6 +398,56 @@ class DownloadTest(unittest.TestCase):
         with mock.patch.object(constants, "HF_HUB_DISABLE_XET", True):
             self.download()
         self.assertEqual(self.workers, [1, 4])
+
+    def test_xet_progress_can_come_from_reconstruction_or_the_network(self):
+        counted = hub._network_counter()
+        transfer = counted(name=hub.NETWORK_BAR, total=200_000_000)
+        disk = counted(name="huggingface_hub.snapshot_download", total=transfer.total)
+        watch = hub._XetWatch(counted)
+        with (
+            mock.patch("install.hub.time.monotonic", side_effect=[0, 30, 60, 90, 120]),
+            mock.patch("huggingface_hub.utils._xet.abort_xet_session") as abort,
+        ):
+            watch()
+            transfer.update(40_000_000)
+            watch()
+            disk.update(40_000_000)
+            watch()
+            transfer.total += 100_000_000
+            watch()
+            abort.assert_not_called()
+            watch()
+            abort.assert_called_once_with()
+
+    def test_a_stalled_xet_file_retries_after_the_writer_stops(self):
+        from huggingface_hub import constants
+
+        stopped = threading.Event()
+        self.xet = True
+
+        def stall(done):
+            if not self.xet or done <= 300:
+                return
+            self.wait_for_report(done)
+            self.assertTrue(stopped.wait(3))
+            self.xet = False
+            raise RuntimeError("download cancelled")
+
+        self.after_chunk = stall
+        with (
+            mock.patch.object(hub, "XET_WINDOW", 0.02),
+            mock.patch.object(hub, "INTERRUPT_INTERVAL", 0.005),
+            mock.patch("huggingface_hub.utils._xet.abort_xet_session", stopped.set),
+        ):
+            self.download()
+        self.assertTrue(constants.HF_HUB_DISABLE_XET)
+        self.assertEqual(self.workers, [1, 4])
+        self.assertIn("slow", self.stdout.getvalue())
+        done = [event["done"] for event in self.events()]
+        self.assertIn(300, done[done.index(400) + 1 :])
+        self.assertEqual(done[-1], 500)
+        for name in WEIGHTS:
+            self.assertEqual((self.snapshot / name).read_bytes(), FILES[name])
 
     def test_a_failed_xet_download_starts_again_over_https(self):
         from huggingface_hub import constants

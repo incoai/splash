@@ -106,6 +106,8 @@ def _no_proxy_entry(entry):
 
 # Seconds between two measurements of a download's progress.
 PROGRESS_INTERVAL = 0.25
+XET_WINDOW = 30.0
+XET_BYTES_PER_SECOND = 1_000_000
 # Seconds after which a log gets a download's progress line even short of
 # its next tenth (_ConsoleProgress).
 LOG_PROGRESS_SECONDS = 30
@@ -996,8 +998,7 @@ class Repository:
                 f"from {self.name}@{self.revision[:12]}; cached files are reused.",
                 flush=True,
             )
-        with _download_progress(self.name, blobs, self.stored(names), fetch) as counted:
-            path = Path(_fetch(self.name, self.revision, sorted(names), counted, blobs))
+        path = Path(_fetch(self, sorted(names), fetch, blobs))
         if self.default_branch:
             _record_default_branch(self.name, self.revision)
         return {name: path / name for name in names}
@@ -1273,42 +1274,77 @@ def _remove_partial_files(blobs):
             pass  # a live download holds it
 
 
-def _fetch(repo_id, revision, names, counted, blobs):
-    """snapshot_download of names into the blobs folder, counted by the tqdm
-    class counted: under Xet one file at a time, as hf_xet fetches each file
-    over many connections of its own, and four files at once can make
-    Hugging Face's storage refuse every request with 429 Too Many Requests;
-    over HTTPS four at a time. A Xet download that fails, which hf_xet raises
-    as a RuntimeError, starts again over HTTPS, which huggingface_hub retries
-    on 429, from the files it finished, and the rest of the process downloads
-    over HTTPS too (HF_HUB_DISABLE_XET)."""
+class _XetWatch:
+    """Stop a slow transfer only when a file is already being fetched.
+    A snapshot's two aggregate bars count different work: bytes on the
+    wire and bytes reconstructed, including chunks the cache supplied."""
+
+    def __init__(self, counted):
+        self.counted = counted
+        self.total = 0
+        self.slow = False
+
+    def __call__(self):
+        bar = self.counted.transfer
+        if bar is None or not bar.total:
+            return
+        now = time.monotonic()
+        received = self.counted.received
+        written = self.counted.reconstructed
+        if self.total == bar.total:
+            elapsed = now - self.start
+            if elapsed < XET_WINDOW:
+                return
+            growth = max(received - self.received, written - self.written)
+            if growth < XET_BYTES_PER_SECOND * elapsed:
+                from huggingface_hub.utils._xet import abort_xet_session
+
+                self.slow = True
+                abort_xet_session()
+        self.total = bar.total
+        self.start, self.received, self.written = now, received, written
+
+
+def _fetch(repo, names, fetch, blobs):
+    """Use one Xet file at a time (each opens many connections), four
+    over HTTPS. Retry only once the first writer has stopped. Each attempt
+    starts its count with the complete blobs now in the cache."""
     from huggingface_hub import constants, snapshot_download
 
-    def download(workers):
-        return _interruptible(
-            snapshot_download,
-            repo_id,
-            revision=revision,
-            allow_patterns=names,
-            max_workers=workers,
-            tqdm_class=counted,
-        )
+    files = repo.stored(names)
+    watch = None
 
+    def download(workers, missing):
+        nonlocal watch
+        with _download_progress(repo.name, blobs, files, missing) as counted:
+            watch = (
+                _XetWatch(counted) if workers == 1 and counted and can_retry else None
+            )
+            return _interruptible(
+                snapshot_download,
+                repo.name,
+                revision=repo.revision,
+                allow_patterns=names,
+                max_workers=workers,
+                tqdm_class=counted,
+                poll=watch,
+            )
+
+    can_retry = all(size <= constants.MAX_HTTP_DOWNLOAD_SIZE for size, _ in fetch)
     if constants.HF_HUB_DISABLE_XET or not importlib.util.find_spec("hf_xet"):
-        return download(4)
+        return download(4, fetch)
     try:
-        return download(1)
+        return download(1, fetch)
     except RuntimeError as error:
+        if not can_retry:
+            raise
+        why = "was slow" if watch and watch.slow else f"failed ({reason(error)})"
         print(
-            f"Xet download from {repo_id} failed ({reason(error)}); "
-            "downloading over HTTPS.",
-            flush=True,
+            f"Xet download from {repo.name} {why}; downloading over HTTPS.", flush=True
         )
     constants.HF_HUB_DISABLE_XET = True
     _remove_partial_files(blobs)
-    if counted is not None:
-        counted.received = 0
-    return download(4)
+    return download(4, repo.missing(names))
 
 
 def read_range(repo_id, revision, name, start, length):
@@ -1353,7 +1389,7 @@ def read_range(repo_id, revision, name, start, length):
         return bytes(data)
 
 
-def _interruptible(call, *args, **kwargs):
+def _interruptible(call, *args, poll=None, **kwargs):
     """call(*args, **kwargs) on a thread of its own: its result returned
     here, or its exception raised. This thread joins it every
     INTERRUPT_INTERVAL, so Ctrl+C raises KeyboardInterrupt here at once;
@@ -1374,6 +1410,8 @@ def _interruptible(call, *args, **kwargs):
     thread.start()
     while thread.is_alive():
         thread.join(INTERRUPT_INTERVAL)
+        if poll and thread.is_alive():
+            poll()
     if "error" in outcome:
         raise outcome["error"]
     return outcome["result"]
@@ -1481,17 +1519,22 @@ def _network_counter():
     lock = threading.Lock()
 
     class Counted(tqdm):
-        received = 0
+        received = reconstructed = 0
+        transfer = None
 
         def __init__(self, *args, **kwargs):
-            self.network = kwargs.get("name") == NETWORK_BAR
+            self.bar = kwargs.get("name")
             kwargs["disable"] = True
             super().__init__(*args, **kwargs)
+            if self.bar == NETWORK_BAR:
+                Counted.transfer = self
 
         def update(self, n=1):
-            if self.network and n:
-                with lock:
-                    Counted.received += n
+            with lock:
+                if self.bar == NETWORK_BAR:
+                    Counted.received += n or 0
+                elif self.bar == "huggingface_hub.snapshot_download":
+                    Counted.reconstructed += n or 0
             return super().update(n)
 
     return Counted
