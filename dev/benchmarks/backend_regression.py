@@ -95,7 +95,7 @@ MEMORY_PLAN = (
 # The line a start logs of its split (engine::logOutcome), after its time and
 # any warning's mark.
 SPLIT_LINE = re.compile(
-    r"^(?:\d\d:\d\d:\d\d )?(?:Warning · )?"
+    r"^(?:(?:\d{4}-\d\d-\d\dT)?\d\d:\d\d:\d\d(?:[+-]\d{4})? )?(?:Warning · )?"
     r"((?:Neural Engine FFN split (?:at|off|unavailable)|The GPU runs the prefill "
     r"FFN alone).*)"
 )

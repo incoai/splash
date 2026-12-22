@@ -47,9 +47,9 @@ template <typename... Parts> void logLine(const Parts &...parts) noexcept {
     const std::string message = text.str();
     const std::time_t now = std::time(nullptr);
     std::tm local{};
-    char timestamp[9] = "--:--:--";
+    char timestamp[32] = "--:--:--";
     if (localtime_r(&now, &local))
-      std::strftime(timestamp, sizeof(timestamp), "%H:%M:%S", &local);
+      std::strftime(timestamp, sizeof(timestamp), "%Y-%m-%dT%H:%M:%S%z", &local);
     std::ostringstream line;
     line << timestamp << ' ';
     for (unsigned char character : std::string_view(message).substr(0, 768))

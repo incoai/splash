@@ -180,10 +180,14 @@ class _Console:
                 self._changed.notify_all()
 
 
+def _timestamp():
+    return time.strftime("%Y-%m-%dT%H:%M:%S%z")
+
+
 def _dropped_warning(count):
     lines = "line" if count == 1 else "lines"
     return (
-        f"{time.strftime('%H:%M:%S')} Warning · {count:,} console {lines} "
+        f"{_timestamp()} Warning · {count:,} console {lines} "
         "dropped while the output stopped draining\n"
     )
 
@@ -303,7 +307,7 @@ def print_line(line, *, error=False):
 
 def print_status(message, *, error=False):
     # Timed when it is printed, not when it is written.
-    print_line(f"{time.strftime('%H:%M:%S')} {message}", error=error)
+    print_line(f"{_timestamp()} {message}", error=error)
 
 
 def _reasoning_parts(reasoning):

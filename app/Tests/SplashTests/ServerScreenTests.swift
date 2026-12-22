@@ -288,6 +288,12 @@ extension ServerScreenTests {
         try await waitFor(state.server.settings["--gpu-share"] == "50" && !state.optionsChanged, "Power Saver taken")
     }
 
+    @Test func datedRequestKeepsItsLocalTime() throws {
+        let entry = try #require(RequestEntry("2026-11-21T23:59:59+0530 Done · request 7 · output 12"))
+        #expect(entry.time == "23:59:59")
+        #expect(entry.request == 7 && entry.output == 12)
+    }
+
     /// The server's line for its own failure of a request the engine took names the request, as
     /// the backend's lines do: it ends that request's row, which stays the one row.
     @Test func aFailureLineThatNamesARequestEndsItsRow() throws {

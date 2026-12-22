@@ -1151,7 +1151,8 @@ void testNoticesCarryTheTime() {
             " s (first line\nsecond line)");
   });
   require(std::regex_match(notice,
-                           std::regex("[0-9]{2}:[0-9]{2}:[0-9]{2} Weights restored in "
+                           std::regex("[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}"
+                                      "[+-][0-9]{4} Weights restored in "
                                       "1\\.50 s \\(first line second line\\)\n")),
           "a notice did not carry the time on one line: " + notice);
 }

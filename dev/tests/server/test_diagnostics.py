@@ -12,6 +12,7 @@ from pathlib import Path
 from unittest import mock
 
 from dev.tests.server_fixtures import (
+    LOG_TIME,
     FakeRuntime,
     HarnessTestCase,
     Plan,
@@ -35,7 +36,7 @@ def printed(record):
 def dropped_warning(count):
     """The console's warning that `count` lines were dropped, as a pattern."""
     return (
-        r"\d{2}:\d{2}:\d{2} Warning · "
+        rf"{LOG_TIME} Warning · "
         f"{count:,} console lines dropped while the output stopped draining"
     )
 
@@ -208,11 +209,11 @@ class DiagnosticsTests(HarnessTestCase):
         for logged, pattern in (
             (
                 started,
-                r"^\d{2}:\d{2}:\d{2} Started · request (\d+) · input \d+ · cached \d+"
+                rf"^{LOG_TIME} Started · request (\d+) · input \d+ · cached \d+"
                 r" · reuse ended: prompt parts from the cache at \d+"
                 r" · effort none · thinking off\n$",
             ),
-            (record, r"^\d{2}:\d{2}:\d{2} Done · request (\d+) · input [^\n]*\n$"),
+            (record, rf"^{LOG_TIME} Done · request (\d+) · input [^\n]*\n$"),
         ):
             with mock.patch("sys.stdout", new_callable=io.StringIO) as output:
                 printed(logged)
@@ -557,7 +558,7 @@ class DiagnosticsTests(HarnessTestCase):
             )
         self.assertRegex(
             errors.getvalue(),
-            r"^\d{2}:\d{2}:\d{2} Error · request 123 · context_length_exceeded\n$",
+            rf"^{LOG_TIME} Error · request 123 · context_length_exceeded\n$",
         )
         self.assertEqual(output.getvalue(), "")
 
@@ -577,7 +578,7 @@ class DiagnosticsTests(HarnessTestCase):
             )
         self.assertRegex(
             errors.getvalue(),
-            r"^\d{2}:\d{2}:\d{2} Error · capacity_exhausted · " + reason + "\n$",
+            rf"^{LOG_TIME} Error · capacity_exhausted · " + reason + "\n$",
         )
 
     def test_console_error_gives_a_capacity_failure_its_clients_advice(self):
@@ -596,7 +597,7 @@ class DiagnosticsTests(HarnessTestCase):
             )
         self.assertRegex(
             errors.getvalue(),
-            rf"^\d{{2}}:\d{{2}}:\d{{2}} Error · capacity_exhausted · {reason} · {remedy}\n$",
+            rf"^{LOG_TIME} Error · capacity_exhausted · {reason} · {remedy}\n$",
         )
 
     def test_concurrent_console_lines_stay_whole(self):
@@ -635,7 +636,7 @@ class DiagnosticsTests(HarnessTestCase):
             lines = log.read().decode().splitlines()
         self.assertEqual(len(lines), 8 * 100)
         for line in lines:
-            self.assertRegex(line, r"^\d{2}:\d{2}:\d{2} worker \d line \d+$")
+            self.assertRegex(line, rf"^{LOG_TIME} worker \d line \d+$")
 
     def test_a_full_log_disk_leaves_the_caller_and_the_console_running(self):
         class FullDisk(io.StringIO):
@@ -651,7 +652,7 @@ class DiagnosticsTests(HarnessTestCase):
         with mock.patch("sys.stdout", new_callable=io.StringIO) as output:
             diagnostics.print_status("Ready")
             console_written()
-        self.assertRegex(output.getvalue(), r"^\d{2}:\d{2}:\d{2} Ready\n$")
+        self.assertRegex(output.getvalue(), rf"^{LOG_TIME} Ready\n$")
 
     def test_a_console_that_stops_draining_holds_up_no_caller(self):
         # With a line being written, the next 1024 wait and the 100 after them
@@ -709,7 +710,7 @@ class DiagnosticsTests(HarnessTestCase):
             timeout=10,
         )
         self.assertEqual(result.returncode, 69, result.stderr)
-        self.assertRegex(result.stdout, r"^\d{2}:\d{2}:\d{2} Stopping\n$")
+        self.assertRegex(result.stdout, rf"^{LOG_TIME} Stopping\n$")
         self.assertEqual(result.stderr, "Stopped\n")
 
     def test_an_exit_on_a_console_that_stopped_draining_takes_its_second(self):

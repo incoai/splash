@@ -21,6 +21,7 @@ from unittest import mock
 
 from dev.tests import native_peer
 from dev.tests.server_fixtures import (
+    LOG_TIME,
     READY,
     FakeFactory,
     FakeProcess,
@@ -2648,7 +2649,7 @@ class RuntimeTests(unittest.TestCase):
                 lines = result.stderr.splitlines()
                 self.assertEqual(len(lines), 2, result.stderr)
                 self.assertEqual(lines[0], line)
-                self.assertRegex(lines[1], r"^\d{2}:\d{2}:\d{2} Engine failed$")
+                self.assertRegex(lines[1], rf"^{LOG_TIME} Engine failed$")
 
     def test_a_hung_engines_failure_waits_for_nothing_and_its_report_1_s(self):
         # The server fails an engine whose loop hangs: it sends bytes that
@@ -2728,7 +2729,7 @@ class RuntimeTests(unittest.TestCase):
         lines = result.stderr.splitlines()
         self.assertEqual(len(lines), 2, result.stderr)
         self.assertEqual(lines[0], cause)
-        self.assertRegex(lines[1], r"^\d{2}:\d{2}:\d{2} Engine failed$")
+        self.assertRegex(lines[1], rf"^{LOG_TIME} Engine failed$")
 
     def test_the_failure_listener_hears_which_requests_had_started(self):
         """The fingerprints of the started requests reach the listener with
