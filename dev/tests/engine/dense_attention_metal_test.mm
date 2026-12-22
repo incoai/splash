@@ -1,8 +1,9 @@
 // ops::DenseAttention (kernels/shared/dense_attention.metal) against an fp64
 // reference, row by row, in the vision towers' layout: per-head planes of
-// Qwen3.5's heads of 72 (queries and keys padded to 80) or Inkling 2's of 64
-// (unpadded), every patch attending the whole image, the output in per-head
-// planes or, as the towers write it, in rows of every head. Token counts fall below,
+// Qwen3.5's heads of 72 (queries and keys padded to 80), Inkling 2's of 64 or
+// Muse Glimmer 1.5's of 96 (unpadded), every patch attending the whole image,
+// the output in per-head planes or, as the towers write it, in rows of every
+// head. Token counts fall below,
 // on and past the 32-row query tile and 128-key tile, up to 4,100 (33 key
 // tiles, the last of four keys), and each runs three kinds of input: random
 // queries, keys and values; keys whose scores rise tile by tile, so every
@@ -13,6 +14,15 @@
 // loads and stores past a binding, but a NaN read reaches its row and a
 // write past the output changes its tail. Keys and values past the rows hold
 // large finite values, which the masks must hide.
+//
+// Muse Glimmer 1.5's tower holds every tensor in rows of every head and
+// attends a window of its rows at a time (runWindow): the queries and the
+// keys in one tensor of rows of both, the values and the output in rows of
+// their own, each dispatch on views that start at the window's first row,
+// rows into their buffers. The rows before a view are NaN, which no read may
+// reach, and the rows after the window's, which its last key tile reaches,
+// are another window's in the tower: finite and not zero, they change no bit
+// of the output.
 //
 //   dense-attention METALLIB
 #include "LinearNumerics.hpp"
@@ -28,6 +38,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <future>
 #include <iostream>
 #include <random>
@@ -298,6 +309,90 @@ void runCase(MetalBackend &backend, const Case &c, Kind kind, uint32_t rows) {
               worstHead, worstRow);
 }
 
+// A window of `rows` rows that starts `first` rows into its tensors, each in
+// rows of every head: a row of the queries and keys holds each head's query
+// and, kHeads heads after it, its key (row stride 2 * kHeads * D); a row of
+// the values and of the output each head's (row stride kHeads * D). Every
+// view starts at the window's first row and ends where the operator's
+// extent does; before it lies NaN and, after the keys' and the values' last
+// tile and the output's rows, NaN again. Checked head by head against the
+// fp64 attention of the window's rows alone, and then run again with other
+// finite values in the rows past the window's: the same bits.
+void runWindow(MetalBackend &backend, const Case &c, Kind kind, uint32_t first, uint32_t rows) {
+  const uint32_t d = c.dimensions, width = kHeads * d, padded = DenseAttention::paddedKeys(rows);
+  require(paddedDimensions(c) == d, "rows of every head hold heads of whole 16 dimensions");
+  const uint64_t tail = uint64_t{kKeyTile} * width;
+  const Tensor both(backend, uint64_t{first + padded} * 2 * width, tail);
+  const Tensor values(backend, uint64_t{first + padded} * width, tail);
+  const Tensor output(backend, uint64_t{first + rows} * width, tail);
+  // A view of `tensor` from `start` elements on, of the elements the operator
+  // reaches over `extentRows` rows of `stride`.
+  const auto view = [&](const Tensor &tensor, uint64_t start, uint32_t extentRows, uint32_t stride) {
+    return backend.view(tensor.allocation, start * 2,
+                        (uint64_t{kHeads - 1} * d + uint64_t{extentRows - 1} * stride + d) * 2);
+  };
+  const uint64_t firstBoth = uint64_t{first} * 2 * width, firstRow = uint64_t{first} * width;
+  Inputs in;
+  in.tensors = {{view(both, firstBoth, DenseAttention::paddedQueries(rows), 2 * width), d, 2 * width},
+                {view(both, firstBoth + width, padded, 2 * width), d, 2 * width},
+                {view(values, firstRow, padded, width), d, width},
+                {view(output, firstRow, rows, width), d, width}};
+  in.queries = both.data() + firstBoth;
+  in.keys = both.data() + firstBoth + width;
+  in.values = values.data() + firstRow;
+  in.output = output.data() + firstRow;
+  fill(c, kind, rows, padded, in);
+  const float scale = 1.0F / std::sqrt(static_cast<float>(d));
+  const auto run = [&] {
+    CommandGraph graph;
+    DenseAttention::add(graph, in.tensors, kHeads, d, rows, scale);
+    static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
+  };
+  run();
+
+  const std::string label = std::string(c.name) + " " + kindName(kind) + " rows " + std::to_string(rows) + " from row " +
+                            std::to_string(first);
+  const auto intact = [&] {
+    for (const Tensor *tensor : {&both, &values, &output})
+      require(tensor->tailIntact(), label + ": a write reached past a tensor's extent");
+    require(std::all_of(output.data(), in.output, [](uint16_t value) { return value == kNan; }),
+            label + ": a write reached the rows before the output's view");
+  };
+  intact();
+  std::vector<std::future<HeadCheck>> checks;
+  for (uint32_t head = 0; head < kHeads; ++head)
+    checks.push_back(std::async(std::launch::async, checkHead, std::cref(c), kind, rows, scale, head, std::cref(in)));
+  double worst = 0.0;
+  uint64_t steadyTiles = 0;
+  for (uint32_t head = 0; head < kHeads; ++head) {
+    const HeadCheck check = checks[head].get();
+    require(check.failure.empty(), label + " head " + std::to_string(head) + " " + check.failure);
+    worst = std::max(worst, check.worst);
+    steadyTiles += check.steadyTiles;
+  }
+  require(kind != Kind::Rising || !steadyTiles,
+          label + ": " + std::to_string(steadyTiles) + " row tiles of rising keys kept their maximum");
+  // Other rows past the window's, as another window's are: no bit changes.
+  const std::vector<uint16_t> written(in.output, in.output + uint64_t{rows} * width);
+  std::fill_n(in.output, uint64_t{rows} * width, kNan);
+  std::mt19937 random(0x96 + rows);
+  std::normal_distribution<float> normal(0.0F, 3.0F);
+  const auto other = [&] {
+    const uint16_t value = floatToBf16(normal(random));
+    return (value & 0x7FFF) ? value : floatToBf16(0.5F);
+  };
+  for (uint32_t token = rows; token < padded; ++token) {
+    std::generate_n(in.queries + uint64_t{token} * 2 * width, 2 * width, other);
+    std::generate_n(in.values + uint64_t{token} * width, width, other);
+  }
+  run();
+  intact();
+  require(!std::memcmp(written.data(), in.output, written.size() * 2),
+          label + ": the rows past the window's changed its output");
+  std::printf("dense attention %s: worst error %.3f of its bound, the same bits under other rows past it\n",
+              label.c_str(), worst);
+}
+
 // The operator's checks of what it reads: each tensor at its extent, the
 // output in rows of every head, refused one element short.
 void requireExtents(MetalBackend &backend) {
@@ -336,11 +431,22 @@ int main(int argc, char **argv) {
       require(argc == 2, "usage: dense-attention METALLIB");
       MetalBackend backend(argv[1]);
       requireExtents(backend);
-      const Case cases[] = {{"output planes", 72, false}, {"output rows", 72, true}, {"heads of 64", 64, true}};
+      const Case cases[] = {{"output planes", 72, false},
+                            {"output rows", 72, true},
+                            {"heads of 64", 64, true},
+                            {"heads of 96", 96, true}};
       for (const Case &c : cases)
         for (const uint32_t rows : {4U, 24U, 36U, 124U, 128U, 132U, 144U, 260U, 4100U})
           for (const Kind kind : {Kind::Random, Kind::Rising, Kind::Wide})
             runCase(backend, c, kind, rows);
+      // Windows of the tower's rows, up to its 32 x 32 patches, from rows
+      // that are no whole tile of queries or of keys into their buffers.
+      const Case rows96{"rows of heads of 96", 96, true};
+      for (const auto &[first, rows] : {std::pair{37U, 4U}, std::pair{37U, 36U}, std::pair{1U, 124U},
+                                        std::pair{1061U, 128U}, std::pair{130U, 132U}, std::pair{37U, 260U},
+                                        std::pair{1061U, 1024U}})
+        for (const Kind kind : {Kind::Random, Kind::Rising, Kind::Wide})
+          runWindow(backend, rows96, kind, first, rows);
       std::cout << "dense_attention_metal_test: PASS\n";
       return 0;
     } catch (const std::exception &error) {

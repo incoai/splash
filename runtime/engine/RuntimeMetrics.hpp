@@ -61,8 +61,9 @@ struct RuntimeMetricsSnapshot {
   uint64_t decodeOutputTokens = 0;
   double decodeWallMilliseconds = 0.0;
   // The engine's time for its decode commands, each from the previous
-  // command's retirement (or its plan after idleness) to its own: the GPU
-  // command plus the host work around it.
+  // command's retirement, or the end of the pause after it (Engine::
+  // setGpuShare), or its plan after idleness, to its own: the GPU command
+  // plus the host work around it.
   double decodeCycleMilliseconds = 0.0;
   uint64_t draftedTokens = 0;
   uint64_t acceptedDraftTokens = 0;

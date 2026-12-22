@@ -412,7 +412,11 @@ extension ChatScreenTests {
         }
         pump(0.3)
         #expect(try await still() == middle.minY && mark().pixels > 20, "the line again, the composer in the middle")
-        #expect(frames.contains { $0.short > 50 && $0.mark.pixels > 20 }, "the composer travels with the line: \(frames)")
+        if Motion.reduced {
+            #expect(frames.allSatisfy { $0.short == 0 && $0.mark.pixels > 20 }, "the composer and line return at once: \(frames)")
+        } else {
+            #expect(frames.contains { $0.short > 50 && $0.mark.pixels > 20 }, "the composer travels with the line: \(frames)")
+        }
         #expect(frames.allSatisfy { $0.mark.pixels == 0 || abs($0.mark.over - resting.over) <= 1 },
                 "the mark's pixels, how far over the text, \(resting.over) once still, and how far the composer is short of the middle, per frame: \(frames)")
     }
@@ -485,15 +489,17 @@ extension ChatScreenTests {
             return g - r > 0.3 && b > 0.4
         }
         guard let first = teal.first, let last = teal.last else { return nil }
-        // The hairline, a gray between the card's ground and ink, past the end of its row of controls:
-        // its ink in this row and the next, as a card moving between whole pixels draws it half in
-        // each (a 1x display: 0.953 in two rows where it is 0.92 in one, on the Mac mini M6).
-        func ink(_ y: Int) -> Double {
+        // Sample the separator across the empty margin beyond the button. At 1x a single
+        // column on a rounded corner can lose the stroke to antialiasing between rows.
+        let margin = Int((cardEnd.width - 15) * scale)..<Int((cardEnd.width - 10) * scale)
+        func ink(_ x: Int, _ y: Int) -> Double {
             guard rows.contains(y) else { return 0 }
-            let (r, g, b) = color(Int((cardEnd.width - 10) * scale), y)
+            let (r, g, b) = color(x, y)
             return max(r, g, b) - min(r, g, b) < 0.04 && (r + g + b) / 3 > 0.5 ? 1 - (r + g + b) / 3 : 0
         }
-        func hairline(_ y: Int) -> Bool { ink(y) + ink(y + 1) > 0.06 }
+        func hairline(_ y: Int) -> Bool {
+            margin.count { ink($0, y) + ink($0, y + 1) > 0.06 } >= 2
+        }
         guard let top = rows.prefix(first).last(where: hairline), let bottom = rows.suffix(from: last).first(where: hairline)
         else { return nil }
         return (CGFloat(bottom - top) / scale, cardEnd.minY + CGFloat(first + last) / 2 / scale)
@@ -569,7 +575,9 @@ extension ChatScreenTests {
             frame.cacheDisplay(in: area, to: bitmap)
             return bitmap
         }
-        func parts() throws -> Parts { Parts(held: try picture(held), toolbar: try picture(toolbar), card: try picture(cardEnd)) }
+        // The field ends 16 points inside the card. Anchor the crop to the actual layout.
+        let end = cardEnd.offsetBy(dx: (field.maxX + 16 - cardEnd.maxX).rounded(), dy: 0)
+        func parts() throws -> Parts { Parts(held: try picture(held), toolbar: try picture(toolbar), card: try picture(end)) }
         var opening = Opening(before: try parts(), field: field, still: try parts(), foot: field.minY)
         state.sendDraft()
         // The server takes the message in a turn of the app's own on the main actor; the window
@@ -798,7 +806,11 @@ extension ChatScreenTests {
         let returning = try frames()
         pump(0.5)
         let foot = try Self.field(in: window).minY
-        #expect(returning.contains { $0.composer > foot + 50 }, "the composer moves to the foot: \(returning)")
+        if Motion.reduced {
+            #expect(returning.allSatisfy { $0.composer == foot && $0.shown == 1 }, "the conversation returns at once: \(returning)")
+        } else {
+            #expect(returning.contains { $0.composer > foot + 50 }, "the composer moves to the foot: \(returning)")
+        }
         // Within the few points the end of its animation takes.
         #expect(returning.allSatisfy { $0.shown == 0 || abs($0.composer - foot) < 5 },
                 "the transcript before the composer is at the foot: \(returning)")

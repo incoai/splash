@@ -127,8 +127,23 @@ void testRowsPastTheCommandsBreakTheRowRule() {
 
 void testTwoLanesPastAChunkBreakTheChunkRule() {
   requireBreaks(prefill({3000, 2000}), "run past", "two lanes past a chunk broke no rule");
-  requireBreaks(prefill({kChunk - 1, 2, kChunk}), "run past",
-                "a lane of two rows across a chunk's end and one past the next broke no rule");
+  requireBreaks(prefill({kChunk - 8, 16, kChunk}), "run past",
+                "a lane of two tiles across a chunk's end and one past the next broke no rule");
+}
+
+// A chunk ends after the whole attention tiles of a lane's rows that run past
+// it (model::chunkPartRows), and the rows it leaves empty count against the
+// command's: behind 25 rows the rest of four chunks' rows hold 7 rows too
+// many, behind 24 they fit; a lane of a tile behind 2044 rows starts the next
+// chunk and runs past none.
+void testAChunkEndsAfterALanesWholeTiles() {
+  require(model::chunkPartRows(kChunk - 25, 7000) == kChunk - 32 && model::chunkPartRows(4, 8) == 0 &&
+              model::chunkPartRows(100, 100) == 100,
+          "a chunk did not hold a lane's whole tiles, or all its rows where they fit");
+  requireBreaks(prefill({25, 4 * kChunk - 25}), "rows exceed",
+                "a chunk's empty rows past a command's broke no rule");
+  requireKeeps(prefill({24, 4 * kChunk - 24}), "a command's rows on tiles broke a rule");
+  requireKeeps(prefill({kChunk - 4, 8, kChunk}), "a lane of a tile behind 2044 rows ran past the first chunk");
 }
 
 // A model without GDN state lets every lane's rows run past a chunk.
@@ -299,6 +314,7 @@ int main() {
     testTheMostPassesBoundPassesNotLayers();
     testRowsPastTheCommandsBreakTheRowRule();
     testTwoLanesPastAChunkBreakTheChunkRule();
+    testAChunkEndsAfterALanesWholeTiles();
     testLanesPastAChunkAreTheModels();
     testALaneEndingAtAChunkDoesNotRunPastIt();
     testStreamingLanesPastTheModelsBreakTheIndexRule();

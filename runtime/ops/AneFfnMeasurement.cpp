@@ -76,8 +76,7 @@ double Measurement::layer(std::span<const SwiGluProjections> layers, uint32_t co
     if (split) {
       static_cast<void>(split->commit(graph, {}).wait());
       if (!split->completed())
-        throw std::runtime_error("ANE FFN split of " + std::to_string(rows) + " rows failed (" + split->reason() +
-                                 ")");
+        throw ane::Refused("ANE FFN split of " + std::to_string(rows) + " rows failed (" + split->reason() + ")");
     } else {
       static_cast<void>(backend_.submitCommandAsync(graph.command()).wait());
     }
@@ -137,7 +136,8 @@ Readers Measurement::readers(std::span<const SwiGluProjections> layers, std::uni
 Timings Measurement::time() {
   const std::vector<SwiGluProjections> layers = sampled();
   std::unique_ptr<AneFfn> split;
-  return ane_ffn::time(AneFfn::units(layers_), AneFfn::kMaximumRows, readers(layers, split));
+  const uint32_t units = AneFfn::units(layers_);
+  return ane_ffn::time(units, AneFfn::kMaximumRows, readers(layers, split), AneFfn::limitedUnits(units));
 }
 
 Timing Measurement::time(uint32_t aneUnits) {

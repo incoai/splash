@@ -25,6 +25,7 @@
 // row sums (kernels/common/gguf_sgmatrix.h).
 #pragma clang fp reassociate(off)
 #include "metal/abi/Gguf.h"
+#include "metal/kernels/common/gguf_segments.h"
 #include "metal/kernels/common/gguf_sgmatrix.h"
 #include "metal/kernels/common/gguf_tile.h"
 #include "metal/kernels/common/quant_formats.h"
@@ -151,12 +152,13 @@ template <class F> inline Coef<F> coefficient(CoefSource<F> src, uint u, uint j)
 }
 
 // One threadgroup: 4 simdgroups x GGUF_REGISTER_COLUMNS = GGUF_TILE_COLUMNS columns of one segment,
-// L request lanes of eight rows, one K partition (tg.y) of `splits`, into a destination of type Out.
-template <class F, uint L, GgufEpilogue Ep, class Out>
+// L request lanes of eight rows, one K partition (tg.y) of `splits`, into bf16 rows or, for the epilogue
+// GGUF_DECODE_FLOAT32, fp32 ones (gguf_decode_store).
+template <class F, uint L>
 inline void decode(device const bfloat *table, device const float *sums, device uchar *w0,
-                   device uchar *w1, device uchar *meta, device Out *out,
+                   device uchar *w1, device uchar *meta, device bfloat *out,
                    device coherent(device) float *partials, device atomic_uint *counters,
-                   device const bfloat *aux, const GgufDecodeParams p, uint2 tg, uint tid, uint sg,
+                   device const bfloat *aux, const GgufDecodeParams p, uint epilogue, uint2 tg, uint tid, uint sg,
                    uint lane, threadgroup const bfloat2 *lut, threadgroup Coef<F> *coefs,
                    threadgroup uint *arrival) {
   typedef Shape<F> S;
@@ -320,7 +322,7 @@ inline void decode(device const bfloat *table, device const float *sums, device 
 #pragma unroll
       for (uint i = 0; i < 2; ++i) {
         const ulong at = ulong(r * 8 + fn + i) * p.out_stride + column;
-        out[at] = gguf_epilogue<Ep, Out>(acc[r][nf][i], aux, at);
+        gguf_decode_store(out, acc[r][nf][i], aux, at, epilogue);
       }
     }
 }
@@ -341,41 +343,39 @@ kernel void decode_linear_gguf_prepare(device const bfloat *input [[buffer(0)]],
                      span, row, lane, input[row * width + k], input[row * width + k + 1]);
 }
 
-#define GGUF_SG_KERNEL(Name, F, L, EP, Out)                                                                   \
-  kernel void Name(device const bfloat *table [[buffer(0)]], device const float *sums [[buffer(1)]],       \
-                   device uchar *w0 [[buffer(2)]], device uchar *w1 [[buffer(3)]],                          \
-                   device uchar *meta [[buffer(4)]], device Out *out [[buffer(5)]],                         \
-                   device coherent(device) float *partials [[buffer(6)]],                                   \
-                   device atomic_uint *counters [[buffer(7)]], device const bfloat *aux [[buffer(8)]],      \
-                   constant GgufDecodeParams &p [[buffer(9)]], uint2 tg [[threadgroup_position_in_grid]],       \
-                   uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]],    \
-                   uint lane [[thread_index_in_simdgroup]]) {                                               \
-    threadgroup bfloat2 lut[F::Kind == QuantCodebook ? kQuantPairTableEntries : 1];                         \
-    threadgroup gguf_sg::Coef<F> coefs[gguf_sg::kCoefs<F>];                                                 \
-    threadgroup uint arrival;                                                                               \
-    quant_pair_table<F>(lut, tid, GGUF_REGISTER_THREADS);                                                                              \
-    gguf_sg::decode<F, L, EP>(table, sums, w0, w1, meta, out, partials, counters, aux, p, tg, tid, sg, lane, \
-                              lut, coefs, &arrival);                                                        \
+// One tensor's tile, whose pipeline takes its epilogue as a constant (GGUF_CONSTANT_DECODE_EPILOGUE).
+constant uint kDecodeEpilogue [[function_constant(GGUF_CONSTANT_DECODE_EPILOGUE)]];
+#define GGUF_SG_KERNEL(F, f, L)                                                                                \
+  kernel void gguf_decode_sg_##f##_l##L(                                                                       \
+      device const bfloat *table [[buffer(0)]], device const float *sums [[buffer(1)]],                        \
+      device uchar *w0 [[buffer(2)]], device uchar *w1 [[buffer(3)]], device uchar *meta [[buffer(4)]],        \
+      device bfloat *out [[buffer(5)]], device coherent(device) float *partials [[buffer(6)]],                 \
+      device atomic_uint *counters [[buffer(7)]], device const bfloat *aux [[buffer(8)]],                      \
+      constant GgufDecodeParams &p [[buffer(9)]], uint2 tg [[threadgroup_position_in_grid]],                   \
+      uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]],                    \
+      uint lane [[thread_index_in_simdgroup]]) {                                                               \
+    threadgroup bfloat2 lut[F::Kind == QuantCodebook ? kQuantPairTableEntries : 1];                            \
+    threadgroup gguf_sg::Coef<F> coefs[gguf_sg::kCoefs<F>];                                                    \
+    threadgroup uint arrival;                                                                                  \
+    quant_pair_table<F>(lut, tid, GGUF_REGISTER_THREADS);                                                      \
+    gguf_sg::decode<F, L>(table, sums, w0, w1, meta, out, partials, counters, aux, p, kDecodeEpilogue, tg, tid, sg, \
+                          lane, lut, coefs, &arrival);                                                         \
   }
-// Each epilogue into bf16, and the plain one also into fp32 (_a_f32: the logits, ops::Projection::destination).
-#define GGUF_SG_EPILOGUES(F, f, L)                                                                            \
-  GGUF_SG_KERNEL(gguf_decode_sg_##f##_l##L##_a, F, L, EpNone, bfloat)                                \
-  GGUF_SG_KERNEL(gguf_decode_sg_##f##_l##L##_a_f32, F, L, EpNone, float)                             \
-  GGUF_SG_KERNEL(gguf_decode_sg_##f##_l##L##_r, F, L, EpResidual, bfloat)                            \
-  GGUF_SG_KERNEL(gguf_decode_sg_##f##_l##L##_g, F, L, EpUpWithGate, bfloat)
 #define GGUF_SG_FORMAT(F, f) \
-  GGUF_SG_EPILOGUES(F, f, 1) GGUF_SG_EPILOGUES(F, f, 2) GGUF_SG_EPILOGUES(F, f, 3) GGUF_SG_EPILOGUES(F, f, 4)
+  GGUF_SG_KERNEL(F, f, 1) GGUF_SG_KERNEL(F, f, 2) GGUF_SG_KERNEL(F, f, 3) GGUF_SG_KERNEL(F, f, 4)
 QUANT_REGISTER_FORMATS(GGUF_SG_FORMAT)
+GGUF_SG_FORMAT(FmtQ4KUniform, q4ku)
 #undef GGUF_SG_FORMAT
-#undef GGUF_SG_EPILOGUES
 #undef GGUF_SG_KERNEL
 
 // Fused projections (qkv|z|ab, q|k|v): up to three column segments of any
 // formats in one dispatch, so the small segments do not run as dispatches of
 // their own. The threadgroup's tile picks its segment, and the segment's
-// format picks the decode; every segment takes the same K splits.
-#define GGUF_SG_SEGMENT(i, w0, w1, m) \
-  device uchar *w0 [[buffer(i)]], device uchar *w1 [[buffer(i + 1)]], device uchar *m [[buffer(i + 2)]]
+// format picks the decode among those the pipeline holds, its dispatch's alone
+// (fused_register_formats): with all 53 of them the four pipelines made a first
+// start of the 27B or the 35B 4.3 s longer on a 10-core M4, and the one of four
+// table tiles spilled 784 bytes a thread, where it spills 32 in Q4_K alone.
+// Every segment takes the same K splits.
 template <uint L>
 inline void gguf_sg_fused(device const bfloat *table, device const float *sums, device uchar *w0a, device uchar *w1a,
                           device uchar *ma, device uchar *w0b, device uchar *w1b, device uchar *mb, device uchar *w0c,
@@ -389,18 +389,17 @@ inline void gguf_sg_fused(device const bfloat *table, device const float *sums, 
   device uchar *meta = s == 0 ? ma : s == 1 ? mb : mc;
   const GgufDecodeParams q{p.input_size, p.splits, p.out_stride, p.offset[s], 0};
   const uint2 local(tg.x - (s == 0 ? 0 : s == 1 ? t0 : t1), tg.y);
-  quant_register_format_switch(p.fmt[s], [&](auto format) {
+  fused_register_formats()(p.fmt[s], [&](auto format) {
     typedef decltype(format) F;
     quant_pair_table<F>(lut, tid, GGUF_REGISTER_THREADS);
-    gguf_sg::decode<F, L, EpNone>(table, sums, w0, w1, meta, out, partials, counters, out, q, local,
-                                              tid, sg, lane, lut,
-                                              reinterpret_cast<threadgroup gguf_sg::Coef<F> *>(coefs), &arrival);
+    gguf_sg::decode<F, L>(table, sums, w0, w1, meta, out, partials, counters, nullptr, q, GGUF_DECODE_PLAIN, local, tid,
+                          sg, lane, lut, reinterpret_cast<threadgroup gguf_sg::Coef<F> *>(coefs), &arrival);
   });
 }
 #define GGUF_SG_FUSED(L)                                                                                          \
   kernel void gguf_decode_sg_fused_l##L(                                                                   \
       device const bfloat *table [[buffer(0)]], device const float *sums [[buffer(1)]],                          \
-      GGUF_SG_SEGMENT(2, w0a, w1a, ma), GGUF_SG_SEGMENT(5, w0b, w1b, mb), GGUF_SG_SEGMENT(8, w0c, w1c, mc),       \
+      GGUF_SEGMENT(2, w0a, w1a, ma), GGUF_SEGMENT(5, w0b, w1b, mb), GGUF_SEGMENT(8, w0c, w1c, mc),                \
       device bfloat *out [[buffer(11)]], device coherent(device) float *partials [[buffer(12)]],                  \
       device atomic_uint *counters [[buffer(13)]], constant GgufDecodeFusedParams &p [[buffer(14)]],                  \
       uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],                       \
@@ -416,4 +415,3 @@ GGUF_SG_FUSED(2)
 GGUF_SG_FUSED(3)
 GGUF_SG_FUSED(4)
 #undef GGUF_SG_FUSED
-#undef GGUF_SG_SEGMENT

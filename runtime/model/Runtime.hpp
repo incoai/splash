@@ -26,6 +26,7 @@ public:
   [[nodiscard]] CommandWork prefillWork(std::span<const PrefillLane> lanes, uint32_t first,
                                         uint32_t passesLeft) const override;
   [[nodiscard]] std::span<ElasticPool *const> pools() noexcept override;
+  [[nodiscard]] WeightMemory *stepScratch() noexcept override;
 
   Runtime(const Runtime &) = delete;
   Runtime &operator=(const Runtime &) = delete;
@@ -53,6 +54,10 @@ public:
   [[nodiscard]] std::shared_ptr<StateReservation>
   reserveState(uint64_t requestId, uint32_t tokens, metal::AllocationFailure &refusal) override;
   [[nodiscard]] bool capturesInDecode() const noexcept override;
+  [[nodiscard]] std::shared_ptr<StateReservation> borrowReply(uint64_t requestId) override;
+  [[nodiscard]] uint32_t stagedReply(uint64_t requestId) const noexcept override;
+  [[nodiscard]] std::shared_ptr<const CompositeState>
+  finishReply(uint64_t requestId, const std::function<void(uint64_t)> &fund) override;
   [[nodiscard]] std::shared_ptr<const CompositeState>
   snapshot(uint64_t requestId) override;
   [[nodiscard]] bool canSnapshotToDisk() const noexcept override;
@@ -89,6 +94,12 @@ private:
   [[nodiscard]] uint32_t residentLane(uint64_t requestId) const;
   void finishRestore(uint64_t requestId, uint32_t boundary, bool restoreDraft);
   void prepareWarmupDecode(uint64_t requestId, uint32_t anchor);
+  // A decode warmup's or a step measurement's lanes, cold, each one of
+  // `items`, a prefill item of its request id and pages: lane k on state lane
+  // lanes - 1 - k, its prompt the token k, its answer and flags `request`'s;
+  // their prompts in one prefill command, then each anchor forced
+  // (prepareWarmupDecode).
+  void beginWarmupLanes(ModelRequest request, std::span<const ModelBatchItem> items);
   // The step costs of `width` lanes on this machine (StepCosts::measure),
   // from passes of a cycle of each of their points.
   void measureDecodeSteps(uint32_t width);

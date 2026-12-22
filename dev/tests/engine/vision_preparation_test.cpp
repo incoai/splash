@@ -1,12 +1,13 @@
 // Writes the tiny vision source run_vision_preparation.py writes (depth 2,
-// width 8, 2x2 patches; Inkling's of width 32) and prints its image's
-// SHA-256.
+// width 8, 2x2 patches; Inkling's of width 32, Muse Glimmer's of width 64)
+// and prints its image's SHA-256.
 //
-//   vision-preparation [inkling-]safetensors|[inkling-]gguf DIRECTORY EXPECTED
+//   vision-preparation [inkling-|muse-](safetensors|gguf) DIRECTORY EXPECTED
 //   vision-preparation padding DIRECTORY
 //
 // EXPECTED is an independently serialized file the image must equal; the
-// installer's check of the source
+// installer's check of the source's headers (SourceContents::Headers) binds
+// it as a start does, and its check of the source
 // (VisionLoader::check) refuses what the image's writer refuses, and nothing
 // else. padding writes a padded section after an unpadded one and checks its
 // padding is zero.
@@ -66,10 +67,11 @@ int main(int argc, char **argv) {
     }
     if (argc != 4)
       throw std::runtime_error(
-          "usage: vision-preparation [inkling-]safetensors|[inkling-]gguf DIRECTORY EXPECTED | padding DIRECTORY");
+          "usage: vision-preparation [inkling-|muse-](safetensors|gguf) DIRECTORY EXPECTED | padding DIRECTORY");
     std::string_view format = argv[1];
-    const bool inkling = format.starts_with("inkling-");
+    const bool inkling = format.starts_with("inkling-"), muse = format.starts_with("muse-");
     if (inkling) format.remove_prefix(std::string_view("inkling-").size());
+    if (muse) format.remove_prefix(std::string_view("muse-").size());
     if (format != "safetensors" && format != "gguf")
       throw std::runtime_error("invalid vision-preparation arguments");
     const auto source = format == "safetensors" ? model::VisionSource::Safetensors
@@ -104,7 +106,33 @@ int main(int argc, char **argv) {
                 .positionGridSide = 2,
                 .patchSize = 2,
                 .spatialMerge = 2};
+    // Muse Glimmer's tower of width 64, so its q, k and MLP rows are whole
+    // 64-row plane tiles: two frames of 2x2 patches (24 values, stored 32
+    // wide), and a projector of 64 between its three matrices.
+    if (muse)
+      layout = {.tower = ops::VisionTower::MuseGlimmer,
+                .depth = 2,
+                .hiddenSize = 64,
+                .patchDimension = 24,
+                .paddedPatchDimension = 32,
+                .intermediateSize = 128,
+                .paddedIntermediateSize = 128,
+                .mergedHiddenSize = 256,
+                .outputHiddenSize = 64,
+                .heads = 2,
+                .headDimension = 32,
+                .positionGridSide = 2,
+                .patchSize = 2,
+                .spatialMerge = 2,
+                .projectorHiddenSize = 64};
+    // The installer's check of the tower's headers, before any download,
+    // binds it as a start does: it refuses the same names, types and shapes,
+    // in the same words, and plans the same image of what only its values
+    // refuse.
+    const model::VisionLoader headers(argv[2], source, layout, model::SourceContents::Headers);
     const model::VisionLoader loader(argv[2], source, layout);
+    if (headers.image().bytes != loader.image().bytes || headers.image().formats != loader.image().formats)
+      throw std::runtime_error("the tower bound to its headers plans another image");
     // The installer's check (VisionLoader::check) prepares the image as a
     // start does: it refuses what the writer refuses, in the writer's words,
     // and nothing the writer writes.

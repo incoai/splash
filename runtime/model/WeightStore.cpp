@@ -119,8 +119,8 @@ const WeightFileRecord &WeightFile::record() const noexcept {
 }
 
 ops::NormWeights readNorm(WeightFile &file, uint32_t width, bool float32,
-                          std::string_view label) {
-    ops::NormWeights norm{{}, float32};
+                          std::string_view label, double epsilon) {
+    ops::NormWeights norm{{}, float32, epsilon};
     norm.buffer = file.section(norm.bytes(width), label);
     return norm;
 }
@@ -155,10 +155,23 @@ ops::QuantizedSegment readFloatRows(WeightFile &file, const GgufTensorDescriptor
                                std::to_string(d.inputSize) + " values: " + std::string(label));
     return ops::QuantizedSegment::rows(format, d.outputSize, d.inputSize, readRows(file, d, rowBytes, label));
 }
+
+ops::QuantizedSegment readTrellis(WeightFile &file, const GgufTensorDescriptor &d, uint32_t experts,
+                                  std::string_view label) {
+    const auto expected = oqhDescriptor(d.p0, d.outputSize, d.inputSize, experts, d.metaBytes, d.metaGroups);
+    if (!expected || expected->encode() != d.encode())
+        throw WeightStoreError("inconsistent oQh descriptor: " + std::string(label));
+    auto words = file.section(d.plane0Bytes, std::string(label) + "-words");
+    auto signs = file.section(d.plane1Bytes, std::string(label) + "-signs");
+    auto scales = file.section(d.metaTotalBytes, std::string(label) + "-scales");
+    return ops::QuantizedSegment::trellis(d.p0, d.metaBytes, d.metaGroups, d.outputSize, d.inputSize,
+                                          std::move(words), std::move(signs), std::move(scales));
+}
 } // namespace
 
-ops::QuantizedSegment readQuantizedSegment(WeightFile &file, std::string_view label) {
+ops::QuantizedSegment readQuantizedSegment(WeightFile &file, std::string_view label, uint32_t experts) {
     const GgufTensorDescriptor d = readGgufDescriptor(file, label);
+    if (d.type == kOqhImageType) return readTrellis(file, d, experts, label);
     // F32 or BF16 values as stored, which no meta unit describes (a GGUF's F32
     // alpha/beta, its QSA indexer); a repacked BF16 tensor has planes.
     if (d.type == ggml::kF32 || (d.type == ggml::kBF16 && !d.metaGroups)) return readFloatRows(file, d, label);
@@ -178,12 +191,15 @@ ops::QuantizedSegment readQuantizedSegment(WeightFile &file, std::string_view la
     metal::MetalBuffer plane1 =
         d.plane1Bytes ? file.section(d.plane1Bytes, std::string(label) + "-plane1") : metal::MetalBuffer{};
     metal::MetalBuffer meta = file.section(d.metaTotalBytes, std::string(label) + "-meta");
-    return ops::QuantizedSegment::planes(format, d.outputSize, d.inputSize, std::move(plane0),
-                                         std::move(plane1), std::move(meta));
+    auto result = ops::QuantizedSegment::planes(format, d.outputSize, d.inputSize, std::move(plane0),
+                                                std::move(plane1), std::move(meta));
+    result.uniformQ4K = file.uniformQ4K && format == GGUF_FMT_Q4K;
+    return result;
 }
 
 ops::QuantizedSegment readFloatSegment(WeightFile &file, std::string_view label) {
     const GgufTensorDescriptor d = readGgufDescriptor(file, label);
+    if (d.type == kOqhImageType) return readTrellis(file, d, 1, label);
     return readFloatRows(file, d, label);
 }
 

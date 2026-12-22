@@ -486,8 +486,8 @@ void testMarksFollowTheLastEnd() {
 
 // Cleanup removes a namespace nobody opened or wrote for the stale period,
 // by its known files, unless its lock is held, by this process too, or it
-// holds something else, and returns the idle ones it kept. A missing root
-// has nothing to remove.
+// holds something else, and keeps the other idle ones. A missing root has
+// nothing to remove.
 void testStaleNamespacesGo() {
   Root root;
   const std::string a = cacheNamespace('a'), b = cacheNamespace('b'), c = cacheNamespace('c'),
@@ -511,15 +511,15 @@ void testStaleNamespacesGo() {
   age(e, {"lock"});
   auto held = root.open(c);
   age(c, {"lock"});
-  const std::vector<CacheDirectory::Idle> kept =
-      CacheDirectory::removeStale(CacheDirectory::idle(root.path()), std::chrono::hours(24 * 14));
+  CacheDirectory::removeStale(CacheDirectory::idle(root.path()), std::chrono::hours(24 * 14));
+  const std::vector<CacheDirectory::Idle> kept = CacheDirectory::idle(root.path());
   const auto keptNamed = [&](const std::string &cacheNamespace) {
     return std::any_of(kept.begin(), kept.end(), [&](const CacheDirectory::Idle &cache) {
       return cache.path == root.path() / cacheNamespace;
     });
   };
   require(kept.size() == 2 && keptNamed(b) && keptNamed(e),
-          "cleanup did not return the idle namespaces it kept");
+          "cleanup did not keep the idle namespaces in use within the stale period");
   require(!std::filesystem::exists(root.path() / a) &&
               std::filesystem::exists(root.path() / b / "kv.slots") &&
               std::filesystem::exists(root.path() / c / "kv.slots") &&
@@ -527,10 +527,7 @@ void testStaleNamespacesGo() {
               !std::filesystem::exists(root.path() / d / "kv.slots") &&
               std::filesystem::exists(root.path() / e / "kv.slots"),
           "stale namespaces were not removed exactly by their known files");
-  require(CacheDirectory::removeStale(CacheDirectory::idle(root.path() / "missing"),
-                                      std::chrono::hours(24 * 14))
-              .empty(),
-          "a missing root had caches");
+  require(CacheDirectory::idle(root.path() / "missing").empty(), "a missing root had caches");
 }
 
 // The namespaces nobody holds are listed oldest first, with the blocks of
@@ -567,6 +564,27 @@ void testIdleNamespacesGoOldestFirst() {
           "a held namespace was removed");
 }
 
+// Looking at a namespace takes its lock shared: one another process looks at
+// meanwhile is still listed, and is removed only once it stops looking; one a
+// server holds stays unlisted.
+void testLookingSharesTheLock() {
+  Root root;
+  const std::string a = cacheNamespace('a'), b = cacheNamespace('b');
+  static_cast<void>(root.open(a));
+  auto held = root.open(b);
+  const std::filesystem::path lock = root.path() / a / "lock";
+  const int looking = ::open(lock.c_str(), O_RDWR | O_CLOEXEC);
+  require(looking >= 0 && ::flock(looking, LOCK_SH) == 0, "a namespace's lock could not be taken shared");
+  const std::vector<CacheDirectory::Idle> idle = CacheDirectory::idle(root.path());
+  require(idle.size() == 1 && idle[0].path == root.path() / a,
+          "a namespace another process looks at was not listed, or one a server holds was");
+  require(!CacheDirectory::remove(idle[0]) && std::filesystem::exists(lock),
+          "a namespace another process looks at was removed");
+  ::close(looking);
+  require(CacheDirectory::remove(idle[0]) && !std::filesystem::exists(root.path() / a),
+          "a namespace nobody looks at any more was not removed");
+}
+
 // Only a directory named as a namespace is, 32 lowercase hex digits, is a
 // cache. A root that is a directory of the user's (--cache-dir) may hold
 // others of hex names, with a lock and the cache's files in them: cleanup
@@ -592,8 +610,8 @@ void testOnlyNamespacesAreCaches() {
   const std::vector<CacheDirectory::Idle> idle = CacheDirectory::idle(root.path());
   require(idle.size() == 1 && idle[0].path == root.path() / stale,
           "a directory not named as a namespace was listed as a cache");
-  require(CacheDirectory::removeStale(idle, std::chrono::hours(24 * 14)).empty() &&
-              !std::filesystem::exists(root.path() / stale),
+  CacheDirectory::removeStale(idle, std::chrono::hours(24 * 14));
+  require(!std::filesystem::exists(root.path() / stale),
           "the stale namespace beside the others was not removed");
   for (const std::string &name : others)
     for (const char *file : {"lock", "kv.slots", "state.slots"})
@@ -663,6 +681,7 @@ int main() {
     testMarksFollowTheLastEnd();
     testStaleNamespacesGo();
     testIdleNamespacesGoOldestFirst();
+    testLookingSharesTheLock();
     testOnlyNamespacesAreCaches();
     testRemovedLockGivesNoOwnership();
     testForeignDirectoriesAreRefused();
