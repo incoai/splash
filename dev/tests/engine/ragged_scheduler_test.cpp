@@ -1432,6 +1432,44 @@ void testJoinersStayWithinACutUnit() {
               " lanes");
 }
 
+// Four prompts arrive beside four decoders. A command takes 100 ms plus
+// 0.4 ms a row: each prompt needs two units alone, but the end of one can
+// take enough of the next that the rest fits G in one.
+void testFinishingUnitsSpareTheNextPromptACut() {
+  DenseSim sim(kDecodeShare, 8);
+  sim.lane(1, 0, 1000);
+  completePrefill(sim, sim.plan(), {.wallMilliseconds = kGap});
+  for (uint64_t id = 2; id <= 4; ++id)
+    sim.decoder(id);
+  std::vector<PrefillAdmission> waiting;
+  for (uint64_t id = 5; id <= 8; ++id) {
+    sim.scheduler.submit(request(id, 1200));
+    waiting.push_back({id, 0});
+  }
+  uint32_t units = 0;
+  while (sim.scheduler.phase(8) != Phase::Decode && sim.now < 6000) {
+    for (uint64_t id : sim.scheduler.prefillAdmissionOrder(waiting, sim.in())) {
+      sim.scheduler.resourcesReady(id, 0);
+      std::erase_if(waiting, [id](const PrefillAdmission &start) { return start.requestId == id; });
+    }
+    const BatchPlan plan = sim.plan();
+    if (plan.kind == WorkKind::Decode) {
+      completeDecode(sim);
+      sim.now += 50.0;
+    } else {
+      const double time = 100.0 + 0.4 * rowsOf(plan);
+      require(time <= kGap, "a join took the unit past the decode gap");
+      completePrefill(sim, plan, {.wallMilliseconds = time});
+      sim.now += time;
+      ++units;
+    }
+  }
+  for (uint64_t id = 5; id <= 8; ++id)
+    require(sim.scheduler.phase(id) == Phase::Decode, "a later prompt did not finish");
+  require(units <= 6 && sim.now < 4000, "four prompts used " + std::to_string(units) + " units over " +
+                                          std::to_string(sim.now) + " ms");
+}
+
 // A lower priority's decode does not bound a prefill; one of its priority
 // does.
 void testALowerPrioritysDecodeDoesNotBoundAPrefill() {
@@ -3355,6 +3393,7 @@ constexpr test::TestCase kTests[] = {
     {"testUnitsCountByWhatSizedThem", testUnitsCountByWhatSizedThem},
     {"testADeeperGroupRunsMorePasses", testADeeperGroupRunsMorePasses},
     {"testAGroupRunsItsTimeOverGPasses", testAGroupRunsItsTimeOverGPasses},
+    {"testFinishingUnitsSpareTheNextPromptACut", testFinishingUnitsSpareTheNextPromptACut},
     {"testJoinersStayWithinACutUnit", testJoinersStayWithinACutUnit},
     {"testALowerPrioritysDecodeDoesNotBoundAPrefill", testALowerPrioritysDecodeDoesNotBoundAPrefill},
     {"testWaitingOrPrefillingPeersDoNotBoundAPrefill", testWaitingOrPrefillingPeersDoNotBoundAPrefill},

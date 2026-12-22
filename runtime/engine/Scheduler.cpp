@@ -639,7 +639,6 @@ uint32_t Scheduler::rowsWithin(model::PrefillLane lane, double milliseconds, uin
 }
 
 std::pair<uint32_t, UnitCause> Scheduler::cutRows(const Lane &leader, uint32_t most) const {
-  // The cut as its declaration states it: floor, unit, then the rest's cases.
   const uint32_t least = limits_.minimumUnitRows, floor = std::max(kFloorRows, tilesUp(least));
   const double gap = config_.decodeGapMilliseconds;
   const uint32_t fits = rowsWithin({leader.processed, 0, leader.shape.indexPages}, gap, most);
@@ -674,14 +673,10 @@ std::optional<Scheduler::Planned> Scheduler::planPrefill(std::vector<Lane> ready
   std::sort(ready.begin(), ready.end(), leadsBefore);
   const Lane &leader = ready.front();
   const RequestPriority tier = leader.request->spec.priority;
-  // A group command runs in passes, contended or not; any other runs whole,
-  // cut while a lane of its priority or a higher one decodes.
   const bool group = groups(leader);
   const bool cut = !group && contended(tier);
-  // An overdue long prompt takes the unit from the long-prompt share where it
-  // leads another lane only as it is overdue: a ready lane, or a start left
-  // waiting with a lane free for it or a lower priority's to take. Alone, or
-  // beside starts that wait for a lane to end, as at one lane, it takes none.
+  // Charge the long-prompt share only when being overdue let the leader
+  // pass a ready lane or a waiting start with room to run.
   Lane plain = leader;
   plain.overdue = false;
   const auto passed = [&](const Lane &other) { return leadsBefore(other, plain) && !leadsBefore(other, leader); };
@@ -695,9 +690,7 @@ std::optional<Scheduler::Planned> Scheduler::planPrefill(std::vector<Lane> ready
   // A layer's attention pairs bound the rows, which passes never lower.
   while (lanes.front().rows > kMinimumPrefillRows && !withinPairs(lanes))
     lanes.front().rows = tilesDown(lanes.front().rows / 2, leader.remaining());
-  // Joiners never take a unit past its rows, those its chunks end with empty
-  // included: a group's or a chunk, a promotion's while a request of a higher
-  // own priority waits behind it; nor a cut one past G or its leader's time.
+  // Chunk padding counts toward the bound, including a promotion's one chunk.
   const uint32_t unitRows = bounded(*leader.request) ? kChunk : groupRows(leader);
   uint32_t rows = std::min(unitRows, lanes.front().rows);
   if (cut)
@@ -706,42 +699,49 @@ std::optional<Scheduler::Planned> Scheduler::planPrefill(std::vector<Lane> ready
   lanes.front().rows = rows;
   const double budget = cut ? std::max(config_.decodeGapMilliseconds, predicted(lanes)) : 0.0;
   uint32_t passes = passesFor(lanes, group);
-  const auto indexPageLanes = [&](const std::vector<model::PrefillLane> &with, std::span<const Lane> of,
-                                  uint32_t passes) {
-    uint32_t count = 0;
-    for (size_t index = 0; index < with.size(); ++index)
-      count += with[index].indexPages || (passes > 1 && of[index].shape.gainsIndexPages);
-    return count;
-  };
   std::vector<Lane> members{leader};
   for (auto view = ready.begin() + 1; view != ready.end(); ++view) {
     if (view->request->spec.priority != tier || lanes.size() == limits_.lanes)
       break;
-    // A lane that runs in passes joins only a command that does.
     if (groups(*view) && !group)
       continue;
-    // The fewest rows that spare it one of its own commands, each of up to
-    // groupRows rows or its row cap this tick: those past its whole commands,
-    // not past ownRows' even split of them (8492 rows alone run as 6144 and
-    // 2348; 300 of them spare one), up to whole tiles (851 join as 856).
+    // Offer the tail past whole commands at the row cap, rounded to tiles.
+    // Of 8492 rows, 300 spare a command even where ownRows starts with 6144.
     const uint32_t rows = std::min(
         view->remaining(), tilesUp((view->remaining() - 1) % std::min(groupRows(*view), view->shape.rowCap) + 1));
-    // A first token waits for every lane in the command. If the leader
-    // finishes its prompt here, take multiple chunks from a joiner only
-    // when they finish its prompt too. A bounded promotion never brings
-    // multiple chunks into another lane's command.
+    // The leader's first token waits for multiple chunks only if both finish.
     if (rows > kChunk &&
         (bounded(*view->request) || (lanes.front().rows == leader.remaining() && rows < view->remaining())))
       continue;
     std::vector<model::PrefillLane> with = lanes;
     with.push_back({view->processed, rows, view->shape.indexPages});
-    const model::ChunkFill fill = chunkFill(with);
-    if (fill.rows > unitRows || fill.lanesPastChunk > limits_.lanesPastChunk || !withinPairs(with) ||
-        (cut && predicted(with) > budget))
-      continue;
+    const auto fits = [&] {
+      const model::ChunkFill fill = chunkFill(with);
+      return fill.rows <= unitRows && fill.lanesPastChunk <= limits_.lanesPastChunk && withinPairs(with) &&
+             (!cut || predicted(with) <= budget);
+    };
+    if (!fits()) {
+      // As one prompt ends, take enough of the next to spare it a cut.
+      // Its last unit must fit G at the advanced position.
+      if (!cut || lanes.front().rows != leader.remaining() || rows != view->remaining() ||
+          cutRows(*view, rows).first == rows)
+        continue;
+      const double gap = config_.decodeGapMilliseconds;
+      const uint32_t capacity = rowsWithin(with.back(), gap, rows);
+      const uint32_t prefix = tilesUp(rows - capacity);
+      if (!prefix || prefix >= rows || rows - prefix < limits_.minimumUnitRows)
+        continue;
+      const model::PrefillLane rest{view->processed + prefix, rows - prefix, view->shape.indexPages};
+      with.back().rows = prefix;
+      if (!fits() || predicted({&rest, 1}) > gap || !withinPairs({&rest, 1}))
+        continue;
+    }
     const uint32_t joined = passesFor(with, group);
     members.push_back(*view);
-    if (indexPageLanes(with, members, joined) > limits_.indexPageLanes) {
+    const auto indexed = [&](const Lane &lane) {
+      return lane.shape.indexPages || (joined > 1 && lane.shape.gainsIndexPages);
+    };
+    if (std::ranges::count_if(members, indexed) > limits_.indexPageLanes) {
       members.pop_back();
       ++result.indexPageConflicts;
       continue;
