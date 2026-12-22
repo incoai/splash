@@ -8,6 +8,7 @@
 
 #include "metal/MetalBackend.hpp"
 #include "metal/abi/LatentExperts.h"
+#include "metal/abi/QuantFormat.h"
 #include "model/ElasticPool.hpp"
 #include "model/ExpertChunkLayout.hpp"
 #include "model/ExpertStoreStats.hpp"
@@ -39,7 +40,21 @@ struct LatentExpertSource final {
   const SourceTensor *w2Scales = nullptr;
   GgufExpertSlice ggufW1{};
   GgufExpertSlice ggufW2{};
+  // The formats of the GGUF slices (GGUF_FMT_*), the same for a whole layer:
+  // MXFP4, or a grid format latentGridFormat() takes.
+  uint32_t w1Format = GGUF_FMT_MXFP4;
+  uint32_t w2Format = GGUF_FMT_MXFP4;
 };
+
+// Whether the streamed kernels read experts of `format`
+// (metal/kernels/common/latent_quant.h).
+[[nodiscard]] bool latentGridFormat(uint32_t format) noexcept;
+// Bytes of one expert matrix (768 x 4096 weights) as a GGUF stores it.
+[[nodiscard]] uint64_t latentExpertMatrixBytes(uint32_t format) noexcept;
+// One expert matrix's native blocks split into the planes at `at` of `slot`:
+// the blocks [first, first + count).
+void unpackLatentBlocks(uint32_t format, const uint8_t *src, uint8_t *slot, const LatentSlotParams &at,
+                        uint64_t first, uint64_t count) noexcept;
 
 // Unpack `blockCount` contiguous GGML block_mxfp4 blocks (17 B each: [e8m0,
 // split-half qs[16]]) into Splash's split layout (adjacent-pair codes[16] and
@@ -87,6 +102,7 @@ public:
                const std::function<void()> &beside = {}, bool groupContinue = false,
                uint32_t groupRows = 0) const override;
   [[nodiscard]] metal::MetalBuffer slotTable(uint32_t layer) const override;
+  [[nodiscard]] const ops::LatentExpertSlots &expertSlots(uint32_t layer) const override;
   [[nodiscard]] std::shared_ptr<const std::vector<metal::MetalBuffer>> liveChunks() const override;
 
   // WeightMemory

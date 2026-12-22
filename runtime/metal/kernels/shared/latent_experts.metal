@@ -1,4 +1,5 @@
 #include "metal/abi/LatentExperts.h"
+#include "metal/kernels/common/latent_quant.h"
 
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
 using namespace metal;
@@ -1765,15 +1766,14 @@ inline bfloat4 decode_mxfp4_4(uint bits, float scale) {
                         e2m1_signed[(bits >> 8) & 15u], e2m1_signed[(bits >> 12) & 15u]) * scale);
 }
 
-template<bool Up>
-inline void latent_streamed_ptrs(device const uint *slot_table, constant ulong *chunk_addrs, uint expert,
-                                 thread device const uchar *&packed, thread device const uchar *&scales) {
+// The slot of a streamed expert, or null when it has none: a failed host load
+// still releases the GPU work queued behind it, which must not follow an
+// unpublished entry.
+inline device const uchar *latent_slot(device const uint *slot_table, constant ulong *chunk_addrs, uint expert,
+                                       constant LatentSlotParams &at) {
   const uint entry = slot_table[expert];
-  const uint chunk = entry >> 24;
-  const uint local = entry & 0xFFFFFFu;
-  const ulong base = chunk_addrs[chunk] + ulong(local) * LATENT_EXPERT_SLOT_STRIDE;
-  packed = reinterpret_cast<device const uchar *>(base + (Up ? 0ul : ulong(LATENT_W2_CODES_OFF)));
-  scales = reinterpret_cast<device const uchar *>(base + (Up ? ulong(LATENT_W1_SCALES_OFF) : ulong(LATENT_W2_SCALES_OFF)));
+  if (entry == LATENT_EXPERT_NO_SLOT) return nullptr;
+  return reinterpret_cast<device const uchar *>(chunk_addrs[entry >> 24] + ulong(entry & 0xFFFFFFu) * at.stride);
 }
 
 // Dual-column MXFP4 GEMV for single-row decode: uses 32-bit chunks for Up
@@ -1866,11 +1866,12 @@ LATENT_PROJECT(latent_contract, false)
 #define LATENT_PROJECT_STREAMED(name, up) \
 kernel void name(device const bfloat *x [[buffer(0)]], device const uint *slot_table [[buffer(1)]], \
                  device const uint *route [[buffer(2)]], device bfloat *y [[buffer(3)]], \
-                 constant ulong *chunk_addrs [[buffer(4)]], uint2 g [[threadgroup_position_in_grid]], \
+                 constant LatentSlotParams &at [[buffer(4)]], constant ulong *chunk_addrs [[buffer(5)]], \
+                 uint2 g [[threadgroup_position_in_grid]], \
                  uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) { \
-  device const uchar *ep, *es; \
-  latent_streamed_ptrs<up>(slot_table, chunk_addrs, route[g.y], ep, es); \
-  latent_project<up>(x, ep, es, y, g, lane, sg); }
+  device const uchar *slot = latent_slot(slot_table, chunk_addrs, route[g.y], at); \
+  if (!slot) return; \
+  latent_project<up>(x, slot + at.plane0, slot + at.meta, y, g, lane, sg); }
 LATENT_PROJECT_STREAMED(latent_expand_streamed, true)
 LATENT_PROJECT_STREAMED(latent_contract_streamed, false)
 
@@ -2049,14 +2050,16 @@ LATENT_DEDUP(latent_contract_dedup, false)
 #define LATENT_DEDUP_STREAMED(name, up) \
 kernel void name(device const bfloat *x [[buffer(0)]], device const uint *slot_table [[buffer(1)]], \
                  device const uint *grouped_routes [[buffer(2)]], device const uint4 *tile_descs [[buffer(3)]], \
-                 device bfloat *y [[buffer(4)]], constant ulong *chunk_addrs [[buffer(5)]], \
+                 device bfloat *y [[buffer(4)]], constant LatentSlotParams &at [[buffer(5)]], \
+                 constant ulong *chunk_addrs [[buffer(6)]], \
                  uint2 g [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]], \
                  uint sg [[simdgroup_index_in_threadgroup]]) { \
   if (g.y >= tile_descs[0].y) return; \
   const uint4 desc = tile_descs[2 + g.y]; \
   const uint col0 = (g.x * 8u + sg) * 2u; \
-  device const uchar *ep, *es; \
-  latent_streamed_ptrs<up>(slot_table, chunk_addrs, desc.x, ep, es); \
+  device const uchar *slot = latent_slot(slot_table, chunk_addrs, desc.x, at); \
+  if (!slot) return; \
+  device const uchar *ep = slot + at.plane0, *es = slot + at.meta; \
   if (desc.z == 1u) latent_dedup_impl<up, 1>(x, ep, es, grouped_routes, desc.y, col0, y, lane); \
   else if (desc.z == 2u) latent_dedup_impl<up, 2>(x, ep, es, grouped_routes, desc.y, col0, y, lane); \
   else if (desc.z == 3u) latent_dedup_impl<up, 3>(x, ep, es, grouped_routes, desc.y, col0, y, lane); \
@@ -2343,14 +2346,16 @@ LATENT_BATCH(latent_contract_batch, false)
 #define LATENT_BATCH_STREAMED(name, up) \
 kernel void name(device bfloat *x [[buffer(0)]], device const uint *slot_table [[buffer(1)]], \
                  device const uint *grouped_routes [[buffer(2)]], device const uint4 *tile_descs [[buffer(3)]], \
-                 device bfloat *y [[buffer(4)]], constant ulong *chunk_addrs [[buffer(5)]], \
+                 device bfloat *y [[buffer(4)]], constant LatentSlotParams &at [[buffer(5)]], \
+                 constant ulong *chunk_addrs [[buffer(6)]], \
                  uint2 g [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) { \
   threadgroup LatentBatchStage<up> stage; \
   if (g.y >= tile_descs[0].y) return; \
   const uint4 desc = tile_descs[2 + g.y]; \
   constexpr uint inputs = up ? LATENT_WIDTH : LATENT_HIDDEN; \
-  device const uchar *ep, *es; \
-  latent_streamed_ptrs<up>(slot_table, chunk_addrs, desc.x, ep, es); \
+  device const uchar *slot = latent_slot(slot_table, chunk_addrs, desc.x, at); \
+  if (!slot) return; \
+  device const uchar *ep = slot + at.plane0, *es = slot + at.meta; \
   device bfloat *rx = x + ulong(desc.y) * inputs; \
   const uint col0 = g.x * LatentBatchStage<up>::columns(); \
   if (desc.z <= 8u)       latent_batch_m<up, 8>(rx, ep, es, grouped_routes, col0, desc.y, desc.z, stage, tid, y); \
@@ -2361,6 +2366,180 @@ kernel void name(device bfloat *x [[buffer(0)]], device const uint *slot_table [
 }
 LATENT_BATCH_STREAMED(latent_expand_batch_streamed, true)
 LATENT_BATCH_STREAMED(latent_contract_batch_streamed, false)
+
+// The same three tiles over experts in a GGUF grid format F
+// (common/latent_quant.h), streamed only: one row, 2..127 rows grouped by
+// expert, and 128 rows and more.
+template <class F, bool Up, uint Live>
+inline void latent_grid_rows(thread device const bfloat *const *x, LatentPlanes<F> planes, thread const uint *dst,
+                             uint col0, device bfloat *out, uint lane) {
+  constexpr uint inputs = Up ? LATENT_WIDTH : LATENT_HIDDEN;
+  constexpr uint outputs = Up ? LATENT_HIDDEN : LATENT_WIDTH;
+  const LatentPlanes<F> w0(planes, col0, inputs), w1(planes, col0 + 1u, inputs);
+  float2 sum[Live];
+#pragma unroll
+  for (uint r = 0; r < Live; ++r) sum[r] = 0.0f;
+  for (uint u = lane; u < inputs / 8u; u += 32u) {
+    float4 a0, b0, a1, b1;
+    float s0, s1;
+    w0.unit(u, a0, b0, s0);
+    w1.unit(u, a1, b1, s1);
+#pragma unroll
+    for (uint r = 0; r < Live; ++r) {
+      const uint4 bits = reinterpret_cast<device const uint4 *>(x[r])[u];
+      const float4 xa = float4(as_type<bfloat4>(bits.xy)), xb = float4(as_type<bfloat4>(bits.zw));
+      sum[r] += float2(s0 * (dot(xa, a0) + dot(xb, b0)), s1 * (dot(xa, a1) + dot(xb, b1)));
+    }
+  }
+#pragma unroll
+  for (uint r = 0; r < Live; ++r) {
+    const float2 v = simd_sum(sum[r]);
+    if (lane) continue;
+    device bfloat *y = out + ulong(dst[r]) * outputs + col0;
+    y[0] = Up ? bfloat(clamped_square(float(bfloat(v.x)))) : bfloat(v.x);
+    y[1] = Up ? bfloat(clamped_square(float(bfloat(v.y)))) : bfloat(v.y);
+  }
+}
+
+template <class F, bool Up>
+kernel void latent_grid_project(device const bfloat *x [[buffer(0)]], device const uint *slot_table [[buffer(1)]],
+                                device const uint *route [[buffer(2)]], device bfloat *y [[buffer(3)]],
+                                constant LatentSlotParams &at [[buffer(4)]],
+                                constant ulong *chunk_addrs [[buffer(5)]], uint2 g [[threadgroup_position_in_grid]],
+                                uint lane [[thread_index_in_simdgroup]],
+                                uint sg [[simdgroup_index_in_threadgroup]]) {
+  device const uchar *slot = latent_slot(slot_table, chunk_addrs, route[g.y], at);
+  if (!slot) return;
+  device const bfloat *rows[1] = {x + ulong(Up ? g.y / LATENT_ROUTES : g.y) * (Up ? LATENT_WIDTH : LATENT_HIDDEN)};
+  const uint dst[1] = {g.y};
+  latent_grid_rows<F, Up, 1>(rows, LatentPlanes<F>(slot, at), dst, (g.x * 8u + sg) * 2u, y, lane);
+}
+
+template <class F, bool Up, uint Live>
+inline void latent_grid_tile(device const bfloat *x, LatentPlanes<F> planes, device const uint *routes, uint col0,
+                             device bfloat *y, uint lane) {
+  device const bfloat *rows[Live];
+  uint dst[Live];
+#pragma unroll
+  for (uint r = 0; r < Live; ++r) {
+    dst[r] = routes[r];
+    rows[r] = x + ulong(Up ? dst[r] / LATENT_ROUTES : dst[r]) * (Up ? LATENT_WIDTH : LATENT_HIDDEN);
+  }
+  latent_grid_rows<F, Up, Live>(rows, planes, dst, col0, y, lane);
+}
+
+template <class F, bool Up>
+kernel void latent_grid_dedup(device const bfloat *x [[buffer(0)]], device const uint *slot_table [[buffer(1)]],
+                              device const uint *grouped_routes [[buffer(2)]],
+                              device const uint4 *tile_descs [[buffer(3)]], device bfloat *y [[buffer(4)]],
+                              constant LatentSlotParams &at [[buffer(5)]], constant ulong *chunk_addrs [[buffer(6)]],
+                              uint2 g [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]],
+                              uint sg [[simdgroup_index_in_threadgroup]]) {
+  if (g.y >= tile_descs[0].y) return;
+  const uint4 desc = tile_descs[2 + g.y];
+  device const uchar *slot = latent_slot(slot_table, chunk_addrs, desc.x, at);
+  if (!slot) return;
+  const LatentPlanes<F> planes(slot, at);
+  device const uint *routes = grouped_routes + desc.y;
+  const uint col0 = (g.x * 8u + sg) * 2u;
+  if (desc.z == 1u) latent_grid_tile<F, Up, 1>(x, planes, routes, col0, y, lane);
+  else if (desc.z == 2u) latent_grid_tile<F, Up, 2>(x, planes, routes, col0, y, lane);
+  else if (desc.z == 3u) latent_grid_tile<F, Up, 3>(x, planes, routes, col0, y, lane);
+  else latent_grid_tile<F, Up, 4>(x, planes, routes, col0, y, lane);
+}
+
+// latent_batch_m with each column's 32 weights decoded from F.
+template <class F, bool Up, ushort M>
+__attribute__((noinline)) void latent_grid_batch_m(device bfloat *rows_x, LatentPlanes<F> planes,
+                                                   device const uint *grouped_routes, uint col0, uint start,
+                                                   uint row_count, threadgroup LatentBatchStage<Up> &stage, uint tid,
+                                                   device bfloat *out) {
+  constexpr uint inputs = Up ? LATENT_WIDTH : LATENT_HIDDEN;
+  constexpr uint outputs = Up ? LATENT_HIDDEN : LATENT_WIDTH;
+  constexpr ushort N = LatentBatchStage<Up>::columns(), K = 32;
+  auto a = tensor(rows_x, dextents<int, 2>{int(inputs), int(M)}, array<int, 2>{1, int(inputs)});
+  tensor<threadgroup bfloat, dextents<int, 2>, tensor_inline> bt(
+      stage.w, dextents<int, 2>{int(K), int(N)}, array<int, 2>{1, int(K)});
+  auto b = bt.template slice<K, N>(0, 0);
+  constexpr auto descriptor = matmul2d_descriptor(M, N, K, false, true, false,
+                                                   matmul2d_descriptor::mode::multiply_accumulate);
+  matmul2d<descriptor, execution_simdgroups<N / 32>> operation;
+  auto accum = operation.template get_destination_cooperative_tensor<decltype(a.template slice<K, M>(0, 0)), decltype(b), float>();
+#pragma unroll
+  for (ushort i = 0; i < accum.get_capacity(); ++i) accum[i] = 0.0f;
+
+  const LatentPlanes<F> w(planes, col0 + tid, inputs);
+  threadgroup bfloat4 *dst = reinterpret_cast<threadgroup bfloat4 *>(stage.w + tid * K);
+  for (uint group = 0; group < inputs / K; ++group) {
+#pragma unroll
+    for (uint l = 0; l < 4u; ++l) {
+      float4 lo, hi;
+      float s;
+      w.unit(group * 4u + l, lo, hi, s);
+      dst[2u * l] = bfloat4(lo * s);
+      dst[2u * l + 1u] = bfloat4(hi * s);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    auto as = a.template slice<K, M>(int(group * K), 0);
+    operation.run(as, b, accum);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+  if constexpr (!Up) {
+    if (tid < row_count) stage.tile_routes[tid] = grouped_routes[start + tid];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+#pragma unroll
+  for (ushort i = 0; i < accum.get_capacity(); ++i) {
+    if (!accum.is_valid_element(i)) continue;
+    const auto index = accum.get_multidimensional_index(i);
+    const uint r = index[1];
+    if (r >= row_count) continue;
+    const bfloat value = bfloat(accum[i]);
+    const uint col = col0 + index[0];
+    if constexpr (Up) {
+      out[ulong(start + r) * outputs + col] = bfloat(clamped_square(float(value)));
+    } else {
+      out[ulong(stage.tile_routes[r]) * outputs + col] = value;
+    }
+  }
+}
+
+template <class F, bool Up>
+kernel void latent_grid_batch(device bfloat *x [[buffer(0)]], device const uint *slot_table [[buffer(1)]],
+                              device const uint *grouped_routes [[buffer(2)]],
+                              device const uint4 *tile_descs [[buffer(3)]], device bfloat *y [[buffer(4)]],
+                              constant LatentSlotParams &at [[buffer(5)]], constant ulong *chunk_addrs [[buffer(6)]],
+                              uint2 g [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+  threadgroup LatentBatchStage<Up> stage;
+  if (g.y >= tile_descs[0].y) return;
+  const uint4 desc = tile_descs[2 + g.y];
+  device const uchar *slot = latent_slot(slot_table, chunk_addrs, desc.x, at);
+  if (!slot) return;
+  const LatentPlanes<F> w(slot, at);
+  device bfloat *rx = x + ulong(desc.y) * (Up ? LATENT_WIDTH : LATENT_HIDDEN);
+  const uint col0 = g.x * LatentBatchStage<Up>::columns();
+  if (desc.z <= 8u)       latent_grid_batch_m<F, Up, 8>(rx, w, grouped_routes, col0, desc.y, desc.z, stage, tid, y);
+  else if (desc.z <= 16u) latent_grid_batch_m<F, Up, 16>(rx, w, grouped_routes, col0, desc.y, desc.z, stage, tid, y);
+  else if (desc.z <= 32u) latent_grid_batch_m<F, Up, 32>(rx, w, grouped_routes, col0, desc.y, desc.z, stage, tid, y);
+  else if (desc.z <= 48u) latent_grid_batch_m<F, Up, 48>(rx, w, grouped_routes, col0, desc.y, desc.z, stage, tid, y);
+  else                    latent_grid_batch_m<F, Up, 64>(rx, w, grouped_routes, col0, desc.y, desc.z, stage, tid, y);
+}
+
+#define LATENT_GRID_ONE(F, f, up, way)                                                                    \
+  template [[host_name("latent_" way "_streamed_" f)]] kernel decltype(latent_grid_project<F, up>)        \
+      latent_grid_project<F, up>;                                                                         \
+  template [[host_name("latent_" way "_dedup_streamed_" f)]] kernel decltype(latent_grid_dedup<F, up>)    \
+      latent_grid_dedup<F, up>;                                                                           \
+  template [[host_name("latent_" way "_batch_streamed_" f)]] kernel decltype(latent_grid_batch<F, up>)    \
+      latent_grid_batch<F, up>;
+#define LATENT_GRID(F, f) LATENT_GRID_ONE(F, f, true, "expand") LATENT_GRID_ONE(F, f, false, "contract")
+LATENT_GRID(LatentIQ2XXS, "iq2xxs")
+LATENT_GRID(LatentIQ2XS, "iq2xs")
+LATENT_GRID(LatentIQ3XXS, "iq3xxs")
+LATENT_GRID(LatentIQ1S, "iq1s")
+LATENT_GRID(LatentIQ1M, "iq1m")
+#undef LATENT_GRID
+#undef LATENT_GRID_ONE
 
 // Prediction pairs the next embedding with the preceding target readout.
 // Both halves have their own RMS scale.

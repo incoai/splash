@@ -451,31 +451,37 @@ void HybridText::routedExecute(CommandGraph &graph, const LatentWeights &w, uint
   if (rows >= 128)
     graph.add("latent_gather_x", {latent_, grouped_, groupedLatent_}, {count, 1, 1}, {128, 1, 1});
   if (w.stream) {
-    auto slots = w.stream->slotTable(w.streamLayer);
-    auto chunks = w.stream->liveChunks();
+    const auto slots = w.stream->slotTable(w.streamLayer);
+    const auto chunks = w.stream->liveChunks();
+    const auto &formats = w.stream->expertSlots(w.streamLayer);
     if (rows >= 128) {
       const uint32_t tiles = count / 64 + LATENT_EXPERTS;
-      graph.add("latent_expand_batch_streamed", {groupedLatent_, slots, grouped_, tileDescs_, expertHidden_},
+      graph.add("latent_expand_batch_streamed" + formats.expand.suffix,
+                {groupedLatent_, slots, grouped_, tileDescs_, expertHidden_}, formats.expand.at,
                 {LATENT_HIDDEN / LATENT_EXPAND_TILE, tiles, 1}, metal::IndirectGrid{tileDescs_, 0},
                 {LATENT_EXPAND_TILE, 1, 1});
       graph.addresses(chunks);
-      graph.add("latent_contract_batch_streamed", {expertHidden_, std::move(slots), grouped_, tileDescs_, expertOut_},
+      graph.add("latent_contract_batch_streamed" + formats.contract.suffix,
+                {expertHidden_, slots, grouped_, tileDescs_, expertOut_}, formats.contract.at,
                 {LATENT_WIDTH / LATENT_CONTRACT_TILE, tiles, 1}, metal::IndirectGrid{tileDescs_, 16},
                 {LATENT_CONTRACT_TILE, 1, 1});
-      graph.addresses(std::move(chunks));
+      graph.addresses(chunks);
     } else if (rows >= 2) {
-      graph.add("latent_expand_dedup_streamed", {latent_, slots, grouped_, tileDescs_, expertHidden_},
-                {LATENT_HIDDEN / 16, count, 1}, metal::IndirectGrid{tileDescs_, 0});
+      graph.add("latent_expand_dedup_streamed" + formats.expand.suffix,
+                {latent_, slots, grouped_, tileDescs_, expertHidden_}, formats.expand.at,
+                {LATENT_HIDDEN / 16, count, 1}, metal::IndirectGrid{tileDescs_, 0}, {256, 1, 1});
       graph.addresses(chunks);
-      graph.add("latent_contract_dedup_streamed", {expertHidden_, std::move(slots), grouped_, tileDescs_, expertOut_},
-                {LATENT_WIDTH / 16, count, 1}, metal::IndirectGrid{tileDescs_, 16});
-      graph.addresses(std::move(chunks));
+      graph.add("latent_contract_dedup_streamed" + formats.contract.suffix,
+                {expertHidden_, slots, grouped_, tileDescs_, expertOut_}, formats.contract.at,
+                {LATENT_WIDTH / 16, count, 1}, metal::IndirectGrid{tileDescs_, 16}, {256, 1, 1});
+      graph.addresses(chunks);
     } else {
-      graph.add("latent_expand_streamed", {latent_, slots, routes_, expertHidden_}, {LATENT_HIDDEN / 16, count, 1});
+      graph.add("latent_expand_streamed" + formats.expand.suffix, {latent_, slots, routes_, expertHidden_},
+                formats.expand.at, {LATENT_HIDDEN / 16, count, 1});
       graph.addresses(chunks);
-      graph.add("latent_contract_streamed", {expertHidden_, std::move(slots), routes_, expertOut_},
-                {LATENT_WIDTH / 16, count, 1});
-      graph.addresses(std::move(chunks));
+      graph.add("latent_contract_streamed" + formats.contract.suffix, {expertHidden_, slots, routes_, expertOut_},
+                formats.contract.at, {LATENT_WIDTH / 16, count, 1});
+      graph.addresses(chunks);
     }
   } else {
     constexpr uint64_t elements = uint64_t{LATENT_EXPERTS} * LATENT_HIDDEN * LATENT_WIDTH;

@@ -30,6 +30,22 @@
 #define LATENT_EXPERT_SLOT_STRIDE (LATENT_EXPERT_SLOT_BYTES + 16384u)
 #define LATENT_EXPERT_MAX_CHUNKS 64u
 
+// The slot table entry of an expert without a slot. A failed host load leaves
+// it, and the commands queued behind the load still run: they skip the expert.
+#define LATENT_EXPERT_NO_SLOT 0xFFFFFFFFu
+
+// Where one matrix of a streamed expert lies in its slot, and how far apart
+// the slots of its pool are. GGUF grid formats keep three planes per matrix,
+// row after row: plane0 and plane1 per group of 32 weights and the scales per
+// block of 256 (metal/abi/QuantFormat.h); MXFP4 keeps its codes in plane0 and
+// its exponents in meta.
+struct LatentSlotParams {
+  uint32_t stride;
+  uint32_t plane0;
+  uint32_t plane1;
+  uint32_t meta;
+};
+
 #define TEXT_ALLOW_END 1u
 #define TEXT_ALLOW_END_THINK 2u
 #define TEXT_ALLOW_CALL 4u

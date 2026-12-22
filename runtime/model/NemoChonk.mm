@@ -8,6 +8,7 @@
 #include "model/GgufFile.hpp"
 #include "model/GgufPreparation.hpp"
 #include "model/GgufTarget.hpp"
+#include "metal/abi/QuantTables.h"
 #include "model/LatentExpertStore.hpp"
 #include "model/Model.hpp"
 #include "model/SafetensorsCheckpoint.hpp"
@@ -599,7 +600,76 @@ void readGgufRaw(const GgufFile &file, const GgufTensor &t, std::span<uint8_t> d
   src.checkUnchanged();
 }
 
+constexpr uint32_t kGgmlQ4K = 12, kGgmlQ5K = 13, kGgmlQ6K = 14, kGgmlIQ2XXS = 16;
+
+// One block of 256 weights of ggml's Q4_K, Q5_K, Q6_K or IQ2_XXS.
+void dequantGgmlBlock(uint32_t type, const uint8_t *b, float *out) {
+  auto half = [](const uint8_t *p) {
+    uint16_t v;
+    std::memcpy(&v, p, 2);
+    return fp16ToFloat(v);
+  };
+  if (type == kGgmlQ4K || type == kGgmlQ5K) {
+    const float d = half(b), dmin = half(b + 2);
+    const uint8_t *sc = b + 4, *high = b + 16, *q = type == kGgmlQ5K ? b + 48 : b + 16;
+    for (uint32_t j = 0; j < 8; ++j) {
+      const uint32_t scale = j < 4 ? sc[j] & 63u : (sc[j + 4] & 15u) | (sc[j - 4] >> 6) << 4;
+      const uint32_t least = j < 4 ? sc[j + 4] & 63u : (sc[j + 4] >> 4) | (sc[j] >> 6) << 4;
+      const uint8_t *codes = q + (j >> 1) * 32u;
+      for (uint32_t i = 0; i < 32; ++i) {
+        uint32_t code = (codes[i] >> (4u * (j & 1u))) & 15u;
+        if (type == kGgmlQ5K) code |= ((high[i] >> j) & 1u) << 4;
+        out[j * 32u + i] = d * float(scale) * float(code) - dmin * float(least);
+      }
+    }
+  } else if (type == kGgmlQ6K) {
+    const float d = half(b + 208);
+    const auto *sc = reinterpret_cast<const int8_t *>(b + 192);
+    for (uint32_t i = 0; i < 256; ++i) {
+      const uint32_t part = i / 128u, at = i % 128u;
+      const uint32_t low = (b[part * 64u + at % 64u] >> (at < 64u ? 0u : 4u)) & 15u;
+      const uint32_t top = (b[128u + part * 32u + at % 32u] >> (2u * (at / 32u))) & 3u;
+      out[i] = d * float(sc[i / 16u]) * float(int(low | top << 4) - 32);
+    }
+  } else {
+    const float d = half(b);
+    for (uint32_t g = 0; g < 8; ++g) {
+      uint32_t index, signs;
+      std::memcpy(&index, b + 2 + g * 8u, 4);
+      std::memcpy(&signs, b + 6 + g * 8u, 4);
+      const float scale = d * float(1u + 2u * (signs >> 28)) * 0.125f;
+      for (uint32_t l = 0; l < 4; ++l) {
+        const uint64_t grid = kIQ2XXSGrid[(index >> (8u * l)) & 255u];
+        uint32_t sign = (signs >> (7u * l)) & 127u;
+        sign |= (uint32_t(__builtin_popcount(sign)) & 1u) << 7;
+        for (uint32_t i = 0; i < 8; ++i) {
+          const float v = scale * float((grid >> (8u * i)) & 255u);
+          out[g * 32u + l * 8u + i] = (sign >> i) & 1u ? -v : v;
+        }
+      }
+    }
+  }
+}
+
 void convertRawToBf16(uint32_t type, const uint8_t *raw, uint16_t *dst, uint64_t rows, uint32_t cols) {
+  if (type == kGgmlQ4K || type == kGgmlQ5K || type == kGgmlQ6K || type == kGgmlIQ2XXS) {
+    const uint64_t blockBytes = type == kGgmlQ4K ? 144u : type == kGgmlQ5K ? 176u : type == kGgmlQ6K ? 210u : 66u;
+    const uint64_t blocks = rows * (cols / 256u);
+    const uint64_t workers = blocks >= 4096 ? 8u : 1u, chunk = (blocks + workers - 1u) / workers;
+    auto run = [&](uint64_t begin, uint64_t end) {
+      std::array<float, 256> values;
+      for (uint64_t k = begin; k < end; ++k) {
+        dequantGgmlBlock(type, raw + k * blockBytes, values.data());
+        for (uint32_t i = 0; i < 256; ++i) dst[k * 256u + i] = floatToBf16(values[i]);
+      }
+    };
+    std::vector<std::thread> threads;
+    for (uint64_t w = 1; w < workers; ++w)
+      if (w * chunk < blocks) threads.emplace_back(run, w * chunk, std::min(blocks, (w + 1u) * chunk));
+    run(0, std::min(blocks, chunk));
+    for (auto &th : threads) th.join();
+    return;
+  }
   const uint64_t elems = rows * cols;
   if (type == ggml::kBF16) {
     std::memcpy(dst, raw, elems * 2u);
@@ -858,8 +928,8 @@ private:
 
   MetalBuffer hcLogits(const GgufFile &file, const std::string &name, HcTransform kind) {
     const GgufTensor &t = (kind == HcTransform::MixDiag)
-                              ? requireTensor(file, name, {3, 3}, {ggml::kF32, ggml::kBF16})
-                              : requireTensor(file, name, {3}, {ggml::kF32, ggml::kBF16});
+                              ? requireTensor(file, name, {3, 3}, {ggml::kF32, ggml::kBF16, ggml::kF16})
+                              : requireTensor(file, name, {3}, {ggml::kF32, ggml::kBF16, ggml::kF16});
     countFixed(6u);
     if (!storage_) return {};
     return storage_->loadBuffer(name + ".logit", 6u, [&file, t, kind](std::span<uint8_t> dst, const MetalBuffer &) {
@@ -871,7 +941,7 @@ private:
         std::memcpy(vals.data(), raw.data(), n * sizeof(float));
       } else {
         const auto *bf = reinterpret_cast<const uint16_t *>(raw.data());
-        for (size_t i = 0; i < n; ++i) vals[i] = bf16ToFloat(bf[i]);
+        for (size_t i = 0; i < n; ++i) vals[i] = t.type == ggml::kF16 ? fp16ToFloat(bf[i]) : bf16ToFloat(bf[i]);
       }
       auto *out = reinterpret_cast<uint16_t *>(dst.data());
       for (size_t i = 0; i < 3u; ++i) {
@@ -1007,17 +1077,19 @@ private:
   }
 
   TextMatrix embeddingMatrix(const GgufFile &file, const std::string &name, uint32_t out, uint32_t in) {
-    const GgufTensor &t = requireTensor(file, name, {in, out}, {ggml::kBF16, ggml::kQ8_0});
-    countTrunk(t.type, out, in);
+    const GgufTensor &t =
+        requireTensor(file, name, {in, out}, {ggml::kBF16, ggml::kQ8_0, kGgmlQ4K, kGgmlQ5K, kGgmlQ6K});
+    countTrunk(t.type == ggml::kBF16 ? ggml::kBF16 : ggml::kQ8_0, out, in);
     if (t.type == ggml::kQ8_0) return packQ8Parts(file, name + ".q8", {{t, out, 0u}}, out, in, true);
-    if (quantizeTrunk_) return packQ8Parts(file, name + ".q8", {{t, out, 0u}}, out, in, false);
+    if (quantizeTrunk_ || t.type != ggml::kBF16) return packQ8Parts(file, name + ".q8", {{t, out, 0u}}, out, in, false);
     return {packBf16Parts(file, name, {{t, out, 0u}}, out, in), out, in};
   }
 
   TextMatrix trunkMatrix(const GgufFile &file, const std::string &name, uint32_t out, uint32_t in) {
-    const GgufTensor &t = requireTensor(file, name, {in, out}, {ggml::kBF16, ggml::kQ8_0});
-    countTrunk(t.type, out, in);
-    const bool useQ8 = quantizeTrunk_ || t.type == ggml::kQ8_0;
+    const GgufTensor &t =
+        requireTensor(file, name, {in, out}, {ggml::kBF16, ggml::kQ8_0, kGgmlQ4K, kGgmlQ5K, kGgmlQ6K});
+    countTrunk(t.type == ggml::kBF16 ? ggml::kBF16 : ggml::kQ8_0, out, in);
+    const bool useQ8 = quantizeTrunk_ || t.type != ggml::kBF16;
     if (useQ8) return packQ8Parts(file, name + ".q8", {{t, out, 0u}}, out, in);
     return {packBf16Parts(file, name, {{t, out, 0u}}, out, in), out, in};
   }
@@ -1118,7 +1190,8 @@ private:
     const auto &tik =
         requireTensor(file, p + "indexer.attn_k.weight", {WIDE_WIDTH, SPARSE_INDEX_WIDTH}, {ggml::kBF16, ggml::kQ8_0});
     const auto &th =
-        requireTensor(file, p + "indexer.proj.weight", {WIDE_WIDTH, SPARSE_INDEX_HEADS}, {ggml::kF32, ggml::kBF16});
+        requireTensor(file, p + "indexer.proj.weight", {WIDE_WIDTH, SPARSE_INDEX_HEADS},
+                      {ggml::kF32, ggml::kBF16, ggml::kF16, kGgmlIQ2XXS});
     const bool kvikQ8 = quantizeTrunk_ || tk.type == ggml::kQ8_0 || tv.type == ggml::kQ8_0 || tik.type == ggml::kQ8_0;
     const bool qQ8 = quantizeTrunk_ || tq.type == ggml::kQ8_0;
     countTrunk((tk.type == ggml::kQ8_0 || tv.type == ggml::kQ8_0 || tik.type == ggml::kQ8_0) ? ggml::kQ8_0 : ggml::kBF16,
@@ -1183,6 +1256,14 @@ private:
   }
 
   ops::ExpertMatrix expertsResident(const GgufFile &file, const std::string &name, uint32_t out, uint32_t in) {
+    // Grid formats have streamed kernels only: planning takes them, and a
+    // resident load refuses them.
+    if (const GgufTensor &stored = file.require(name); !storage_ && stored.type != ggml::kMXFP4) {
+      if (!ggufShapeMatches(stored.dims, {in, out, LATENT_EXPERTS}))
+        throw WeightStoreError("unexpected GGUF shape for " + name);
+      countFixed(uint64_t{LATENT_EXPERTS} * latentExpertMatrixBytes(expertFormat(stored)));
+      return {};
+    }
     const GgufTensor &t = requireTensor(file, name, {in, out, LATENT_EXPERTS}, {ggml::kMXFP4});
     const uint64_t codesPerExp = uint64_t{out} * (in / 2u);
     const uint64_t scalesPerExp = uint64_t{out} * (in / 32u);
@@ -1230,21 +1311,32 @@ private:
     return {backend_->view(combined, 0, totalCodes), backend_->view(combined, totalCodes, totalScales)};
   }
 
+  // The streamed kernels' format of routed experts of a GGUF type.
+  static uint32_t expertFormat(const GgufTensor &t) {
+    for (uint32_t format : {GGUF_FMT_MXFP4, GGUF_FMT_IQ2XXS, GGUF_FMT_IQ2XS, GGUF_FMT_IQ3XXS, GGUF_FMT_IQ1S, GGUF_FMT_IQ1M})
+      if (kQuantFormats[format].ggml_type == t.type) return format;
+    throw WeightStoreError("unsupported GGUF type " + ggmlTypeName(t.type) + " for streamed experts " + t.name);
+  }
+
   uint32_t collectStreamedExperts(const GgufFile &file, const std::string &p) {
-    const GgufTensor &tw1 =
-        requireTensor(file, p + "ffn_up_exps.weight", {LATENT_WIDTH, LATENT_HIDDEN, LATENT_EXPERTS}, {ggml::kMXFP4});
-    const GgufTensor &tw2 =
-        requireTensor(file, p + "ffn_down_exps.weight", {LATENT_HIDDEN, LATENT_WIDTH, LATENT_EXPERTS}, {ggml::kMXFP4});
-    constexpr uint64_t kPerExpBytes = uint64_t{LATENT_W1_SCALES_BYTES} * 17u;
-    countFixed(uint64_t{LATENT_EXPERTS} * LATENT_EXPERT_SLOT_BYTES);
+    const GgufTensor &tw1 = file.require(p + "ffn_up_exps.weight");
+    const GgufTensor &tw2 = file.require(p + "ffn_down_exps.weight");
+    if (!ggufShapeMatches(tw1.dims, {LATENT_WIDTH, LATENT_HIDDEN, LATENT_EXPERTS}) ||
+        !ggufShapeMatches(tw2.dims, {LATENT_HIDDEN, LATENT_WIDTH, LATENT_EXPERTS}))
+      throw WeightStoreError("unexpected GGUF shape of routed experts in " + p);
+    const uint32_t format1 = expertFormat(tw1), format2 = expertFormat(tw2);
+    const uint64_t bytes1 = latentExpertMatrixBytes(format1), bytes2 = latentExpertMatrixBytes(format2);
+    countFixed(uint64_t{LATENT_EXPERTS} * (bytes1 + bytes2));
     const WeightSource &src1 = file.source(tw1.file);
     const WeightSource &src2 = file.source(tw2.file);
     std::vector<LatentExpertSource> layerSources;
     layerSources.reserve(LATENT_EXPERTS);
     for (uint32_t e = 0; e < LATENT_EXPERTS; ++e) {
       LatentExpertSource entry{};
-      entry.ggufW1 = {&src1, tw1.offset + uint64_t{e} * kPerExpBytes, kPerExpBytes};
-      entry.ggufW2 = {&src2, tw2.offset + uint64_t{e} * kPerExpBytes, kPerExpBytes};
+      entry.ggufW1 = {&src1, tw1.offset + uint64_t{e} * bytes1, bytes1};
+      entry.ggufW2 = {&src2, tw2.offset + uint64_t{e} * bytes2, bytes2};
+      entry.w1Format = format1;
+      entry.w2Format = format2;
       layerSources.push_back(entry);
     }
     const uint32_t index = static_cast<uint32_t>(streamSources_->size());
@@ -1931,6 +2023,12 @@ struct NemoChonk::Impl final {
           gguf::Repack repack = headBuilder.planes(GGUF_FMT_Q80, vocabulary, WIDE_WIDTH, "output");
           repack.sources.push_back(
               {"output", ggml::kQ8_0, t.offset, vocabulary, ggufRowBytes(fmt, WIDE_WIDTH), {}, &src});
+          headBuilder.repack(std::move(repack));
+        } else if (t.type == kGgmlQ6K || t.type == kGgmlQ5K || t.type == kGgmlQ4K) {
+          const uint32_t format = t.type == kGgmlQ6K ? GGUF_FMT_Q6K : t.type == kGgmlQ5K ? GGUF_FMT_Q5K : GGUF_FMT_Q4K;
+          gguf::Repack repack = headBuilder.planes(format, vocabulary, WIDE_WIDTH, "output");
+          repack.sources.push_back(
+              {"output", t.type, t.offset, vocabulary, ggufRowBytes(kQuantFormats[format], WIDE_WIDTH), {}, &src});
           headBuilder.repack(std::move(repack));
         } else if (t.type == ggml::kF16) {
           const QuantFormat &fmt = kQuantFormats[GGUF_FMT_Q80];
