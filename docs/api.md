@@ -1132,6 +1132,18 @@ answer without inference. Other domains use deterministic, distinct single-token
 slots selected from the tokenizer. All questions are validated before any inference.
 A request holds at most 64 questions and 1M total prepared prompt tokens;
 larger batches are rejected before any inference.
+An optional `images` array holds ordered base64 image data URLs shared by all
+questions, for example `"images": ["data:image/png;base64,..."]`. The images
+precede the existing JSON evidence/options in each question's user message.
+Absent or empty `images` preserves the text-only prompt. Image formats, pixel
+and count limits are the same as Chat; remote URLs and video/PDF inputs are
+not accepted here. Image input requires the served model's vision capability,
+and is validated even when every question is a singleton. Expanded image tokens
+count toward each question's context and the batch's prepared-token budget.
+Scoring reads answer-slot logits after the complete image/text prompt and still
+generates zero tokens; unlike generation, its prompt may fill the context.
+`/v1/judgments` retains its existing text-only SemIf contract.
+
 Questions run sequentially within a request under one shared deadline, allowing
 prefix reuse without filling the admission queue; independent HTTP requests still
 share the scheduler. Disconnects and timeouts cancel the current question.

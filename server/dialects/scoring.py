@@ -40,8 +40,10 @@ import string
 import weakref
 from array import array
 from dataclasses import dataclass
+from functools import partial
 
 from .. import request_fields
+from ..chat_messages import media_part, normalize_messages, template_messages
 from ..chat_templates import render_chat_template, template_options
 from ..errors import (
     APIError,
@@ -51,7 +53,7 @@ from ..errors import (
     field_error,
     remaining_request_time,
 )
-from ..protocol import MAX_SCORE_TOKENS
+from ..protocol import MAX_IMAGE_SPANS, MAX_SCORE_TOKENS
 from ..tokenization import tokenizable, unquoted
 
 LETTERS = "ABCDEFGHIJKLMNOP"
@@ -192,6 +194,7 @@ def encode_prompt(
     chat_format,
     admit,
     checkpoint,
+    prepare_tokens=None,
 ):
     """Render messages with chat_template without thinking, as a request
     with effort none renders, and verify single-token answer slots. A model
@@ -255,6 +258,8 @@ def encode_prompt(
         slots.append(encoded[0])
     if len(slots) != len(set(slots)):
         raise ScoringUnsupported("answer-slot tokens collide")
+    if prepare_tokens is not None:
+        ids = prepare_tokens(ids)
     admit(len(ids))
     for label, token in zip(labels, slots):
         checkpoint()
@@ -560,6 +565,15 @@ def post_systemone(exchange, body, deadline):
         deadline=deadline,
         disconnected=exchange.client_disconnected,
     )
+    # Every question shares one pixel provider; its charge survives until
+    # the last question or in-flight decode releases that provider.
+    owner = next((job for _, _, job in entries if job and job.pixel_provider), None)
+    if owner is not None:
+        # The synchronous handler keeps the body through every question.
+        # Its image URLs also belong to the shared provider: charge once.
+        owner.retained_input = [body]
+        owner.retained_image_bytes = owner.image_source_bytes
+        exchange.retain_inputs(owner)
     for qid, spec, job in entries:
         if job is None:
             answers[qid] = deterministic_answer(spec)
@@ -599,7 +613,9 @@ def _preparation_checkpoint(deadline, disconnected):
     return checkpoint
 
 
-def _encode_score_prompt(app, messages, labels, admit, checkpoint, what):
+def _encode_score_prompt(
+    app, messages, labels, admit, checkpoint, what, prepare_tokens=None
+):
     """The tokens, answer-slot token ids and text of a scoring prompt. The
     request's input drives the render, so a failure is its error."""
     try:
@@ -611,6 +627,7 @@ def _encode_score_prompt(app, messages, labels, admit, checkpoint, what):
             chat_format=app.chat_format,
             admit=admit,
             checkpoint=checkpoint,
+            prepare_tokens=prepare_tokens,
         )
     except ScoringUnsupported as error:
         raise APIError(500, str(error), "scoring_unsupported") from error
@@ -678,6 +695,18 @@ def prepare_systemone(app, body, *, deadline, disconnected):
             field_error(["model"], f"model {model} is not served by this endpoint")
         )
     state, specs, question_details = validate_systemone(body)
+    urls = body.get("images", [])
+    if not isinstance(urls, list) or any(not isinstance(url, str) for url in urls):
+        details.append(
+            field_error(["images"], "images must be an array of image data URLs")
+        )
+        urls = []
+    elif len(urls) > MAX_IMAGE_SPANS:
+        details.append(
+            field_error(
+                ["images"], f"images must contain at most {MAX_IMAGE_SPANS} entries"
+            )
+        )
     details.extend(question_details)
     try:
         priority = request_fields.priority(body)
@@ -693,6 +722,22 @@ def prepare_systemone(app, body, *, deadline, disconnected):
     total_tokens = 0
     checkpoint = _preparation_checkpoint(deadline, disconnected)
     with app.preparation(deadline):
+        images = []
+        provider = None
+        if urls:
+            # Use the same vision validation and source preparation as Chat,
+            # even when all questions have deterministic singleton answers.
+            image_messages = normalize_messages(
+                [
+                    {
+                        "role": "user",
+                        "content": [media_part(url, "image_url") for url in urls],
+                    }
+                ],
+                vision=app.vision,
+            )
+            images = app._prepare_images(image_messages, deadline, check_context=False)
+            provider = partial(app._image_pixels, urls)
         for qid, spec in specs:
             if spec.deterministic:
                 jobs.append((qid, spec, None))
@@ -726,13 +771,47 @@ def prepare_systemone(app, body, *, deadline, disconnected):
                         ]
                     )
 
+            messages = systemone_messages(state, spec, labels)
+            spans = ()
+
+            def prepare_tokens(tokens):
+                nonlocal spans
+                pad = app.tokenizer.convert_tokens_to_ids(app.chat_format.image_pad)
+                positions = [
+                    index for index, token in enumerate(tokens) if token == pad
+                ]
+                if len(positions) != len(images):
+                    raise APIError(
+                        400,
+                        "the chat template did not preserve one placeholder per image",
+                    )
+                tokens, spans, _ = app._expand_image_pads(
+                    tokens, images, positions, output_reserve=0
+                )
+                return tokens
+
+            if images:
+                messages[-1]["content"] = [
+                    *(media_part(url, "image_url") for url in urls),
+                    {"type": "text", "text": messages[-1]["content"]},
+                ]
+                messages = template_messages(
+                    normalize_messages(
+                        messages,
+                        vision=app.vision,
+                        frames_text_parts=app.chat_templates.select(
+                            None
+                        ).frames_text_parts,
+                    )
+                )
             tokens, slot_ids, _ = _encode_score_prompt(
                 app,
-                systemone_messages(state, spec, labels),
+                messages,
                 labels,
                 admit,
                 checkpoint,
                 "question",
+                prepare_tokens=prepare_tokens if images else None,
             )
             checkpoint()
             total_tokens += len(tokens)
@@ -740,7 +819,16 @@ def prepare_systemone(app, body, *, deadline, disconnected):
                 (
                     qid,
                     spec,
-                    app.score_job(tokens, slot_ids, deadline, priority, cache_salt),
+                    app.score_job(
+                        tokens,
+                        slot_ids,
+                        deadline,
+                        priority,
+                        cache_salt,
+                        image_spans=spans,
+                        pixel_provider=provider,
+                        image_source_bytes=sum(map(len, urls)),
+                    ),
                 )
             )
     return jobs
