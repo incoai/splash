@@ -1,10 +1,10 @@
 #pragma once
 
 #include "engine/Cache.hpp"
+#include "engine/CacheRecency.hpp"
 
 #include <cstdint>
 #include <deque>
-#include <functional>
 #include <limits>
 #include <optional>
 #include <unordered_set>
@@ -50,6 +50,14 @@ struct WriteBehindSnapshot final {
 // a publication drops those that are not (Cache::newestPoint), so demand
 // finds no backlog of superseded points.
 //
+// On a full quota a persistent tier's copies ahead take the room of a
+// conversation memory has let go once no request has used it for
+// RecencyTimeline::kIdleMilliseconds (Cache::freeDiskSpace): run() follows
+// the cache's recency order by the engine's clock and tells the cache how far
+// back that lies. One memory still holds keeps its copies: conversations that
+// fit in memory and not in the quota would else take each other's room at
+// each return and write their chains again.
+//
 // Points are copied one at a time, in publication order, skipping those
 // that wait, and none while a claim waits for memory on its way back: what
 // it waits for (a demotion, a restore, the state write) comes first, and a
@@ -66,9 +74,8 @@ public:
   WriteBehind &operator=(const WriteBehind &) = delete;
 
   // A point published or reused at this block, `tokens` deep. Nothing while
-  // the disk tier takes no writes. Whether copies wait for demand is asked
-  // now (copying), of the demand the last step was asked with, which a
-  // claim since changes at the next step. A `head`, the state at a prompt's
+  // the disk tier takes no writes. A temporary tier uses the demand
+  // of the last run. A `head`, the state at a prompt's
   // head (Engine::headBoundary), is copied by a persistent tier while it
   // stays an ordinary state, as new conversations start from it whether or
   // not its own went on.
@@ -115,33 +122,22 @@ private:
   // Counts a step that settled its point; false while it is in progress.
   bool settle(uint64_t block, PersistStatus status);
   static constexpr double kNever = std::numeric_limits<double>::infinity();
-  // Steps the due points not in use, while copies are made (copying_) and
-  // `copies` says the next one is.
-  [[nodiscard]] bool step(double now, bool claimWaiting, const std::function<bool()> &copies);
-  // Copies are made now: always in a persistent tier; in a temporary one
-  // on the demand last asked with.
-  [[nodiscard]] bool copying() const noexcept;
-  // What the cache's units that go at once, waiting for no write to land
-  // (the state the idle staging buffer writes among them), free at most
-  // (Cache::peek), plus what the copies ahead in flight free once they
-  // land, is less than `demandBytes`.
-  [[nodiscard]] bool demanded(uint64_t demandBytes) const;
   // A temporary tier's point whose request has not ended.
   [[nodiscard]] bool inUse(uint64_t block) const noexcept;
 
   Cache &cache_;
   std::deque<Point> waiting_;
   std::unordered_set<uint64_t> queued_;
+  // The cache's recency order by the engine's clock, which run() follows.
+  RecencyTimeline uses_;
   // Why the last step stopped before the points due: a claim waits, the
   // demand was covered, or the first point due and not in use waits for
   // writes or restores to land, its own or the tier's, or for the write
   // budget.
   enum class Stop : uint8_t { None, ClaimWaiting, Covered, Stalled };
   Stop stopped_ = Stop::None;
-  // Copies are made, as last asked (copying).
+  // Always true on a persistent tier, else whether the last run had demand.
   bool copying_;
-  // The demand the last step was asked with.
-  uint64_t demandBytes_ = 0;
   WriteBehindSnapshot counters_;
 };
 

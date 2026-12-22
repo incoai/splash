@@ -6,21 +6,42 @@
 //
 // A lane count's steps fall into classes (ops::ExecutionPlans::
 // decodeRowClasses, split at the lane cap's eight rows a lane): inside one
-// the kernels a step runs do not change. A dense target's class is flat
-// (Qwen3.8-27B on a 48 GB M5 Pro, four lanes: 24 rows to 32 cost 3.5% more,
-// while 16 to 24, crossing 17, cost 26%), so it costs what a step of its last
-// rows does, its point, and a step fills the class it takes. A class whose
-// cost rises with its rows, a MoE target's, since its routed experts grow
-// with them (Qwen3.8-Flash-Next's one lane routes 17 experts a layer at two
-// rows and 43 at eight; Qwen3.6-35B-A3B's row costs 0.86 ms at 4 rows and
-// 0.41 at 32), is measured at its first and last rows, and a step inside it
-// costs the line between them: at its last rows' cost alone, five certain
-// rows of Flash-Next's thinking end lost to two (measured while the table
-// priced its streamed store too; such a store's cycles now take CostLine).
-// The
-// points are measured before the runtime serves, by forced steps of lanes of
-// its own (Runtime::warmupDecodeBatch), each the median of its replays, and
-// stay as measured.
+// the kernels a step runs do not change. A dense target's class costs what a
+// step of its last rows does, its point, and a step fills the class it takes:
+// it is flat where the projections compute whole tiles (Qwen3.8-27B on a 48 GB
+// M5 Pro, four lanes: 24 rows to 32 cost 3.5% more, while 16 to 24, crossing
+// 17, cost 26%), and where the matrix tile's cost steps inside it, at every 16
+// rows past 64, those steps change hardly a cycle's choice
+// (ops::ExecutionPlans::decodeRowClasses). A class whose cost rises with its
+// rows, a MoE target's, since its routed experts grow with them
+// (Qwen3.8-Flash-Next's one lane routes 17 experts a layer at two rows and 43
+// at eight; Qwen3.6-35B-A3B's row costs 0.86 ms at 4 rows and 0.41 at 32), is
+// measured at its first and last rows, and a step inside it costs the line
+// between them: at its last rows' cost alone, five certain rows of
+// Flash-Next's thinking end lost to two (measured while the table priced its
+// streamed store too; such a store's cycles now take CostLine). A class
+// between two of one tile at other heights, Apple9's staged row groups
+// (ops::ExecutionPlans::betweenRowClasses), costs what the line between their
+// points does and takes no step of the start's. The other points are measured
+// before the runtime serves, by forced steps of lanes of its own
+// (Runtime::warmupDecodeBatch), each the median of its replays, and stay as
+// measured.
+//
+// A start measures the tables of the widths it warms
+// (ExecutionLimits::measuredLanes): each lane count up to eight, then 16, 32
+// and its own. A step of a lane count between two measured ones costs its
+// rows' price at the smaller of them while its table holds the step's rows at
+// the step's lane cap, else at the larger, and what the lanes between add at
+// the slope of the two counts' costs of one step, the smaller's draft's block
+// a lane at the narrow cap: a lane adds its draft, its attention and its
+// recurrent state whatever the step's rows, so no less than none. A lane
+// count past the widest measured one, whose wider widths memory kept from
+// their warmups (Bootstrap), costs its rows' price at the widest and what its
+// lanes add at the slope of the widest two, its steps of no more rows than
+// the widest's last, while those hold more than its anchors; past that it is
+// not priced. Where a kernel picks by a step's lanes as well as its rows, a
+// width between is priced off by what that choice adds, which costs
+// throughput, never an output.
 //
 // A step's lane cap follows its rows: the wide cap where the lanes' chances
 // give a lane more than a draft's block of them, priced at what the wide cap
@@ -33,11 +54,14 @@
 // cycle's draws, and from the table: no row is admitted by its own draws, so
 // a sampled lane stays exact.
 
+#include "DecayedSums.hpp"
 #include "metal/abi/ExecutionGeometry.h"
 #include "ops/LaneRows.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
+#include <limits>
 #include <optional>
 #include <span>
 #include <string>
@@ -49,7 +73,6 @@ namespace splash::model {
 
 class StepCosts final {
 public:
-  static constexpr uint32_t kLanes = SPLASH_MAXIMUM_BATCH_WIDTH;
   // The narrow lane cap, a draft's block, and the wide one, a verify block.
   static constexpr uint32_t kNarrowCap = ops::kNarrowLaneRows;
   static constexpr uint32_t kWideCap = SPLASH_TARGET_VERIFY_ROWS;
@@ -87,17 +110,18 @@ public:
   // lane count would price 4 passes as 2. k, one for the model, from none at
   // the start and kept in the process alone, is the least-squares slope
   // through the origin of eligible cycles' wall less their price on their
-  // passes over history, each cycle's weight decaying by a 64th a cycle, the
-  // acceptance fit's refit period (VerifyBudget::kRefitCycles), a half-life of
-  // 44 cycles, a second or two of decode; a cycle of more than twice its
-  // predicted cost, a stall, counts at twice it, so that k grows to a cost
-  // of passes the table lacks however far it is from none. At short
-  // histories k is no pass's cost but what serving's cycles cost over the
-  // start's table, over a small regressor (Qwen3.6-35B-A3B at 512-token
-  // prompts: 0.49-1.43 on a 24 GB M6 and 0.56-5.16 on a 16 GB M4, against the
-  // 0.07-0.12 of a pass over 30K above), which does little harm: there a
-  // step of one pass a lane is priced within 0.3 ms of its wall and a lane's
-  // second pass 3-6% over, and one sample at a long history brings k back.
+  // passes over history, cycles of measured tables alone, each cycle's
+  // weight decaying by a 64th a cycle, the acceptance fit's refit period
+  // (VerifyBudget::kRefitCycles), a half-life of 44 cycles, a second or two
+  // of decode; a cycle of more than twice its predicted cost, a stall,
+  // counts at twice it, so that k grows to a cost of passes the table lacks
+  // however far it is from none. At short histories k is no pass's cost but
+  // what serving's cycles cost over the start's table, over a small
+  // regressor (Qwen3.6-35B-A3B at 512-token prompts: 0.49-1.43 on a 24 GB M6
+  // and 0.56-5.16 on a 16 GB M4, against the 0.07-0.12 of a pass over 30K
+  // above), which does little harm: there a step of one pass a lane is
+  // priced within 0.3 ms of its wall and a lane's second pass 3-6% over, and
+  // one sample at a long history brings k back.
   // The 64th is a choice, not a measured optimum: replayed through fits of a
   // 32nd, a 64th and a 128th, Qwen3.6-35B-A3B's logged cycles are priced
   // 1.21, 1.22 and 1.24 ms off their walls at a steady 31K on an M5 Max (4%
@@ -109,15 +133,17 @@ public:
   // a stall away, and neither differs from the 64th by a millisecond a cycle.
   static constexpr double kContextDecay = 1.0 - 1.0 / 64.0;
 
-  // A lane count's steps over its classes, classes[lanes - 1], the fewest
-  // rows of each class of a decode step's kernels of that many lanes
-  // (ops::ExecutionPlans::decodeRowClasses), of up to `mostRows` rows, the
-  // rows a step runs in one pass, a verify block a lane (a streamed-expert
-  // store's cycles take no table: CostLine); `rising` where a class's cost
-  // rises with its rows (a MoE target's). The second form gives every lane
-  // count the same classes.
-  StepCosts(std::span<const std::vector<uint32_t>, kLanes> classes, uint32_t mostRows, bool rising);
-  StepCosts(std::span<const uint32_t> classes, uint32_t mostRows, bool rising);
+  // The steps of a runtime of `lanes` lanes: a table at each width it
+  // measures (ExecutionLimits::measuredLanes), over `classes` up to the
+  // width's most rows. `classes` are the fewest rows of each class of a
+  // decode step's kernels (ops::ExecutionPlans::decodeRowClasses), the same
+  // at every width; `mostRows` the rows a step runs in one pass, a step's
+  // most (ExecutionLimits::stepRows; a streamed-expert store's cycles take no
+  // table: CostLine); `rising` where a class's cost rises with its rows (a
+  // MoE target's); `between` the fewest rows of the classes whose points are
+  // derived.
+  StepCosts(uint32_t lanes, std::span<const uint32_t> classes, uint32_t mostRows, bool rising,
+            std::span<const uint32_t> between = {});
 
   // A class of a lane count's steps, or of a rising class the rows past its
   // first: its rows from `first` to `last`, at the lane cap `cap` its last
@@ -125,36 +151,50 @@ public:
   // last rows (none until measured). Where it `rises`, a step inside it costs
   // the line from the point before it, its class's first rows, to its own.
   // From two lanes, one more point is the wide cap's at a draft's block a
-  // lane.
+  // lane. A point that is `derived` costs the line between the measured ones
+  // about it of its cap and kind, a class's first rows (`opens`) or its last:
+  // the first and last of each are measured.
   struct Point final {
     uint32_t first = 0;
     uint32_t last = 0;
     uint32_t cap = 0;
     double milliseconds = 0.0;
     bool rises = false;
+    bool opens = false;
+    bool derived = false;
+    [[nodiscard]] bool alike(const Point &other) const noexcept { return cap == other.cap && opens == other.opens; }
   };
-  // A lane count's points, in rising rows and, at equal rows, rising caps.
+  // A measured width's points, in rising rows and, at equal rows, rising
+  // caps.
   [[nodiscard]] std::span<const Point> points(uint32_t lanes) const;
-  // The steps that measure a lane count's points, in the points' order.
+  // The steps that measure a measured width's points, but the derived ones, in
+  // the points' order.
   [[nodiscard]] std::vector<ops::StepRows> steps(uint32_t lanes) const;
-  // The KV pages of a lane of a measurement of `points` points
-  // (Runtime::measureDecodeSteps), or of a level check's kReplays steps:
-  // its prompt's token, a verify block a point and one more.
-  static uint32_t lanePages(size_t points);
-  // Throws where the measurement of a lane count up to `lanes`, its lanes laid
-  // from page `first`, runs past the `runway` pages it is measured on.
-  void requireRunway(uint32_t first, uint32_t runway, uint32_t lanes) const;
-  // A lane count's points' costs from its steps' replays: `replays[r][p]`
-  // the wall milliseconds of replay r of point p's step.
+  // The steps of a measured width's level check (Runtime::warmupDecodeBatch):
+  // its largest step, kReplays times.
+  [[nodiscard]] std::vector<ops::StepRows> levelSteps(uint32_t lanes) const;
+  // The KV blocks, of SPLASH_TARGET_KV_BLOCK_TOKENS tokens, of a lane of a
+  // measurement of `steps` (Runtime::measureDecodeSteps) or of a level
+  // check's (levelSteps): its prompt's token, the rows each step writes and
+  // keeps of it at the most, its lane cap's, and a verify block more.
+  static uint32_t laneBlocks(std::span<const ops::StepRows> steps);
+  // Throws where the measurement or the level check of a measured width, its
+  // lanes laid from block `firstBlock`, runs past the `runwayBlocks` blocks
+  // it runs on. A level check's lane takes at most three blocks, its prompt's
+  // token and four verify blocks' rows, and a runway gives each lane 16
+  // (ExecutionLimits::runwayPages), so only a measurement can run past it.
+  void requireRunway(uint32_t firstBlock, uint32_t runwayBlocks) const;
+  // A lane count's points' costs from its steps' replays: `replays[r][s]`
+  // the wall milliseconds of replay r of step s (steps).
   void measure(uint32_t lanes, std::span<const std::vector<double>> replays);
   // A measured lane count's level: the cost of its largest step,
   // steps(lanes).back(), over the median of `replays`, that step's wall
   // milliseconds now. A table of a level more than kStale past 1 is stale.
   [[nodiscard]] double level(uint32_t lanes, std::span<const double> replays) const;
   [[nodiscard]] static bool stale(double level) noexcept { return level > 1.0 + kStale; }
-  // Every lane count unmeasured, as before a first start.
+  // Every width unmeasured, as before a first start.
   void forget();
-  // Whether a lane count's points are measured.
+  // Whether a measured width's points are measured.
   [[nodiscard]] bool measured(uint32_t lanes) const;
   // A measured lane count's points as a line of text, each point's last
   // rows, lane cap and cost, which recall() takes back.
@@ -165,7 +205,7 @@ public:
   void recall(uint32_t lanes, std::string_view line);
 
   // A cycle's step and what the choice weighed: the step's expected accepted
-  // tokens and its cost (none before the lane count is measured, and none
+  // tokens and its cost (none before the lane count is priced, and none
   // where a floor sizes the cycle); and its floor, the estimate below which
   // its lanes take no row of the step past their anchors (VerifyRowsParams;
   // none but a streamed-expert target's, CostLine).
@@ -177,23 +217,33 @@ public:
   };
   // The step of a cycle of `chances.size()` lanes, each lane's chances best
   // first (VerifyBudget::laneChances): of the steps that fill a class as far
-  // as the lanes' chances go, the one with the most expected accepted tokens
-  // per cost, and among equals the fewest rows; before its lane count is
-  // measured, a draft's block a lane at the narrow cap, --verify-rows all's
-  // step, as far as the lanes' chances fill it. `contexts`, each lane's
-  // history in tokens, where given, adds each step's passes over history at
-  // k (contextCost).
+  // as the lanes' chances go, and cost no more than `cycleBoundMilliseconds`,
+  // the one with the most expected accepted tokens per cost, and among equals
+  // the fewest rows, or the anchors alone where no step past them costs so
+  // little; before its lane count is priced, by its own table or by two
+  // measured ones, a draft's block a lane at the narrow cap, --verify-rows
+  // all's step, as far as the lanes' chances fill it. `contexts`, each lane's
+  // history in tokens, where given, adds each step's passes over history at k
+  // (contextCost).
   [[nodiscard]] Choice choose(std::span<const std::span<const float>> chances,
-                              std::span<const uint64_t> contexts = {}) const;
+                              std::span<const uint64_t> contexts = {},
+                              double cycleBoundMilliseconds = std::numeric_limits<double>::infinity()) const;
   // A cycle of `step` that could give a sample, in `milliseconds` from its
   // plan to its results, its lanes' rows `laneRows` and histories `contexts`:
-  // where its lane count is measured, its wall, at most twice its predicted
-  // cost, less the table's price on its passes over history teaches k.
+  // where its lane count is priced, its wall, at most twice its predicted
+  // cost, less that cost is a sample of its lane count's residual where the
+  // start measures that count; where its lane count's own table is measured,
+  // its wall less the table's price on its passes over history teaches k.
   void observeContext(const ops::StepRows &step, std::span<const uint32_t> laneRows,
                       std::span<const uint64_t> contexts, double milliseconds);
   // k: milliseconds a pass over a thousand tokens of history (none before a
   // cycle observed one).
   [[nodiscard]] double contextCost() const noexcept { return perPass_; }
+  // A lane count's residual, where the start measures that count: the mean
+  // of its cycles' walls less their predicted costs, each cycle's weight
+  // decaying by kContextDecay as k's sums do; none before such a cycle, and
+  // for another count.
+  [[nodiscard]] std::optional<double> residual(uint32_t lanes) const noexcept;
   // A cycle's step under --verify-rows all: a draft's block a lane, no more
   // than each lane holds (`holds`, its anchor and the rows past it it may
   // verify), at the narrow cap, so that its outputs repeat.
@@ -205,15 +255,43 @@ public:
   [[nodiscard]] static ops::StepRows forced(uint32_t lanes, uint32_t rows, std::optional<uint32_t> laneCap);
 
 private:
-  [[nodiscard]] std::vector<Point> &table(uint32_t lanes);
-  [[nodiscard]] const std::vector<Point> &table(uint32_t lanes) const;
+  // A measured width's points, and the decayed sums of its cycles' walls
+  // less their predicted costs and of their weights (observeContext).
+  struct Table final {
+    uint32_t lanes = 0;
+    std::vector<Point> points;
+    double residual = 0.0;
+    double cycles = 0.0;
+  };
+  [[nodiscard]] Table &table(uint32_t lanes);
+  [[nodiscard]] const Table &table(uint32_t lanes) const;
+  [[nodiscard]] static bool measured(const Table &table);
+  // The tables a step of `lanes` lanes is priced from: its own twice, the
+  // measured widths about it, or past the widest measured that one twice;
+  // and what a lane adds, at the slope of the two about it or of the widest
+  // two.
+  struct Basis final {
+    uint32_t lanes = 0;
+    const Table *below = nullptr;
+    const Table *above = nullptr;
+    double perLane = 0.0;
+  };
+  // None before the widths it is priced from are measured, or where the
+  // wider holds no more than its anchors.
+  [[nodiscard]] std::optional<Basis> priced(uint32_t lanes) const;
+  // The most rows of a step of `lanes` lanes.
+  [[nodiscard]] uint32_t stepRows(uint32_t lanes) const { return std::min(lanes * kWideCap, mostRows_); }
 
-  std::array<std::vector<Point>, kLanes> tables_;
-  // The table's price of a step of `rows` rows at `cap` over `lanes` lanes,
-  // as choose weighs it: its class's point, or a rising class's line, plus
-  // what the wide cap adds at a draft's block a lane where a narrow class's
-  // step takes it.
-  [[nodiscard]] double price(uint32_t lanes, uint32_t rows, uint32_t cap) const;
+  std::vector<Table> tables_;
+  uint32_t mostRows_ = 0;
+  // The price of a step of `rows` rows at `cap`, as choose weighs it: a
+  // measured width's table's, its class's point, or a rising class's line,
+  // plus what the wide cap adds at a draft's block a lane where a narrow
+  // class's step takes it, less that where a wide class's step of more lanes
+  // than the table's keeps the narrow cap; from a basis, its nearer table's
+  // and what the lanes between add.
+  [[nodiscard]] static double price(const Table &table, uint32_t rows, uint32_t cap);
+  [[nodiscard]] static double price(const Basis &basis, uint32_t rows, uint32_t cap);
   // The decayed sums of passes over history times wall less price, and of
   // its square, and their slope k.
   double passesTimesExcess_ = 0.0;
@@ -297,27 +375,20 @@ private:
 // whole blocks.
 class CostLine final {
 public:
-  static constexpr uint32_t kLanes = SPLASH_MAXIMUM_BATCH_WIDTH;
   static constexpr uint32_t kBlockRows = StepCosts::kNarrowCap;
   // Every kExploreCycles-th cycle of a lane count verifies every row, which
   // keeps the rows of the cost fit spread.
   static constexpr uint32_t kExploreCycles = 32;
-  // Each cycle weighs kDecay times the next (about the last 33 cycles), as
-  // what a row costs follows the requests served.
-  static constexpr double kDecay = 0.97;
-  // The slope shrinks toward the seed's as much as kPriorCycles spread
-  // cycles would pull it.
-  static constexpr double kPriorCycles = 5.0;
 
-  // Over `classes`, the fewest rows of each class of a decode step's kernels
-  // (ops::ExecutionPlans::decodeRowClasses), up to the store's round
-  // (ExpertStore::cycleRows), which bounds every step the line chooses
-  // (Runtime::Impl::chooseStep): at eight lanes of Qwen3.6-35B-A3B on a
-  // 10-core M4, a step past it, which loads its experts in two rounds, took
-  // 11.05 ms a token where steps within it took 8.15.
-  explicit CostLine(std::span<const std::vector<uint32_t>, kLanes> classes);
-  // Every lane count over the same classes.
-  explicit CostLine(std::span<const uint32_t> classes);
+  // The lines of a runtime of `lanes` lanes, each lane count's over
+  // `classes`, the fewest rows of each class of a decode step's kernels
+  // (ops::ExecutionPlans::decodeRowClasses), the same at every lane count,
+  // up to the store's fewest whole rounds (ExpertStore::cycleRows) that hold
+  // an anchor a lane and a draft's block, which bound every step the line
+  // chooses (Runtime::Impl::chooseStep): at eight lanes of Qwen3.6-35B-A3B
+  // on a 10-core M4, a step past a round, which loads its experts in two,
+  // took 11.05 ms a token where steps within one took 8.15.
+  CostLine(uint32_t lanes, std::span<const uint32_t> classes);
 
   // The shape of a cycle's cost by its rows (a cycle of every row costs 1),
   // whose slope the line's shrinks toward.
@@ -350,25 +421,21 @@ public:
   void observe(uint32_t lanes, bool constrained, uint32_t rows, uint32_t tokens, double milliseconds);
 
 private:
-  // The weighted sums of the latest cycles' rows R, times t and tokens.
-  struct Cost final {
-    double weight = 0.0;
-    double rows = 0.0;
-    double rowsSquared = 0.0;
-    double time = 0.0;
-    double rowsTime = 0.0;
-    double tokens = 0.0;
-  };
+  // The decayed sums of the latest cycles' 1, rows R, RR, times t, Rt and
+  // tokens, whose line slopes toward the seed's as much as
+  // kPriorSamples cycles spread by a row a lane would pull it.
+  using Cost = DecayedSums<6>;
 
   // The seed's slope: what a row adds to a cycle's cost, from a row a lane
   // to a draft's block a lane.
   [[nodiscard]] static double seedSlope(uint32_t lanes);
   [[nodiscard]] const Cost &table(uint32_t lanes, bool constrained) const;
 
-  // Each lane count's classes.
-  std::array<std::vector<uint32_t>, kLanes> classes_;
-  std::array<std::array<Cost, kLanes>, 2> tables_{};
-  std::array<std::array<uint64_t, kLanes>, 2> cycles_{};
+  // The classes, and each lane count's lines and cycles, unconstrained and
+  // constrained.
+  std::vector<uint32_t> classes_;
+  std::array<std::vector<Cost>, 2> tables_;
+  std::array<std::vector<uint64_t>, 2> cycles_;
 };
 
 } // namespace splash::model

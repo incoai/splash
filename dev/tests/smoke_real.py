@@ -193,6 +193,15 @@ def kv_identity(identity: dict) -> dict:
     return identity.get("kv", {})
 
 
+# The quantization and scale type /status reports for each KV format.
+KV_FORMATS = {
+    "int8": ("symmetric_int8", "float32"),
+    "bf16": ("none", "none"),
+    "nvfp4": ("e2m1_block16", "float8_e4m3"),
+    "q4_gs32_zpf16": ("affine_int4_group32", "float16"),
+}
+
+
 def validate_status(status: dict, kv_format: str | None = None) -> None:
     require(status.get("ready") is True, "runtime is not ready")
     require(status.get("metal", {}).get("healthy") is True, "Metal is unhealthy")
@@ -207,12 +216,10 @@ def validate_status(status: dict, kv_format: str | None = None) -> None:
     identity = status.get("identity", {})
     kv = kv_identity(identity)
     actual = kv.get("format")
-    require(actual in ("int8", "bf16"), "unknown KV format")
+    require(actual in KV_FORMATS, "unknown KV format")
     if kv_format is not None:
         require(actual == kv_format, "runtime KV format differs from requested format")
-    quantization, scale_type = (
-        ("symmetric_int8", "float32") if actual == "int8" else ("none", "none")
-    )
+    quantization, scale_type = KV_FORMATS[actual]
     require(kv.get("quantization") == quantization, "wrong KV quantization")
     require(kv.get("scale_type") == scale_type, "wrong KV scale type")
 
@@ -858,7 +865,8 @@ def run(port: int, model: str) -> None:
     if switch:
         run_thinking_budget_under_grammar(port, model, schema)
     else:
-        # A budget caps only thinking the generation prompt opened.
+        # The check needs reasoning at every budget, which a model that
+        # opens its reasoning itself may leave out.
         print(
             "thinking budget under a grammar: skipped, the model opens its "
             "reasoning itself",
@@ -1654,11 +1662,9 @@ def run_judgments(port: int, model: str, nonce: str) -> None:
     print(f"judgments timeout recovery: PASS (504 after {elapsed:.2f}s)", flush=True)
 
 
-# What a persistent cache keeps under its --cache-dir, one directory per
-# namespace (runtime/engine/CacheDirectory.cpp): the tier's files, and of a
-# model with sliding-window layers (Inkling-2-Mini, Flint) the KV pages'
-# window parts in a pair of their own, the lock, and while a process serves
-# or a start is on probation, a mark of that.
+# A persistent cache has one directory per namespace (runtime/engine/CacheDirectory.cpp).
+# Each holds the tier's files, a separate pair for windowed layers where present,
+# a lock, and a mark while serving or on probation.
 CACHE_NAMESPACE = re.compile(r"[0-9a-f]{1,64}")
 CACHE_FILES = {"kv.slots", "kv.records", "state.slots", "state.records"}
 WINDOW_FILES = {"kv-window.slots", "kv-window.records"}
@@ -1827,7 +1833,7 @@ def add_server_arguments(parser):
         "--max-concurrent-requests)",
     )
     parser.add_argument("--max-image-pixels", type=int)
-    parser.add_argument("--kv-format", choices=("int8", "bf16"), default="int8")
+    parser.add_argument("--kv-format", choices=KV_FORMATS, default="int8")
     parser.add_argument(
         "--cached-states",
         choices=("int8", "exact"),

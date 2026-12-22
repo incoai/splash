@@ -42,7 +42,9 @@ final class Server {
     /// model's weights into memory, then runs the model once at full size so that its first answer
     /// comes quickly; a model's first start on this install, new or updated, also prepares the GPU's
     /// programs and measures the model's decode steps then, which can take a couple of minutes.
+    /// A start with Loop gets its adapter first, before the server, which starts offline.
     enum Step: String {
+        case adapter = "Getting the Loop adapter"
         case starting = "Starting"
         case loading = "Loading weights"
         case warming = "Warming up"
@@ -50,7 +52,11 @@ final class Server {
         /// Why the step can take long, which the window says while it runs; nil for a step that
         /// doesn't.
         var note: String? {
-            self == .warming ? "A model's first start after an install or an update prepares the GPU and can take a couple of minutes." : nil
+            switch self {
+            case .adapter: "The first start with Loop downloads its adapter from Hugging Face, 24 MB."
+            case .warming: "A model's first start after an install or an update prepares the GPU and can take a couple of minutes."
+            case .starting, .loading: nil
+            }
         }
 
         /// The step of a start at `phase`; nil once the start has ended.
@@ -83,11 +89,23 @@ final class Server {
     /// While warming: how far the engine's warm-up is, as the serve record last gave it; nil until
     /// it says.
     private(set) var warmup: ServeRecord.Warmup?
-    /// While starting: its step as the window words it, with how far the warm-up is once it says.
+    /// While getting the Loop adapter: its download, once one reports how far it is.
+    private(set) var adapterDownload: Installer.Progress?
+    /// While starting: its step as the window words it, with how far the adapter's download or the
+    /// warm-up is once it says.
     var stepPhrase: String {
+        if step == .adapter, let adapterDownload {
+            return "\(Self.downloadingAdapter) · \(adapterDownload.fraction.formatted(.percent.precision(.fractionLength(0))))"
+        }
         guard step == .warming, let warmup else { return "\(step.rawValue)…" }
         return "\(step.rawValue) · \(warmup.steps_done) of \(warmup.steps)"
     }
+    /// `stepPhrase` as VoiceOver announces it, at each change: the adapter's download once, not at
+    /// each percent of it, which on a slow network would be a hundred announcements.
+    var announcedStep: String {
+        step == .adapter && adapterDownload != nil ? Self.downloadingAdapter : stepPhrase
+    }
+    private static let downloadingAdapter = "Downloading the Loop adapter"
     /// The model starting, served or last failed.
     private(set) var model: String?
     /// The start to make once the model stopping has stopped.
@@ -99,7 +117,18 @@ final class Server {
     /// Once ready: whether the engine has given the weights back while idle.
     private(set) var asleep = false
     /// Once ready: whether the engine failed and the server is starting it again.
-    private(set) var recovering = false
+    private(set) var recovering = false {
+        didSet {
+            if oldValue, !recovering {
+                recoveries += 1
+                recovered()
+            }
+        }
+    }
+    @ObservationIgnored private var recoveries = 0
+    /// Reconcile GPU use when recovery ends, or when a refusal that overlapped it
+    /// puts the old value back in `settings` (`share`).
+    @ObservationIgnored var recovered: () -> Void = {}
     /// Once ready: the tokens the model's context holds, as the option set it or Auto fitted it.
     private(set) var context: Int?
     /// Once ready: why the SSD cache the options asked for is off, in the engine's words, as on a
@@ -108,14 +137,17 @@ final class Server {
     private(set) var cacheOff: String?
     /// What the server running pays in context for its concurrency limit, where it pays any.
     private(set) var lanesCost: LanesCost?
+    /// How many requests the server running's memory runs at once at typical contexts, where
+    /// that is fewer than its concurrency limit.
+    private(set) var concurrency: Concurrency?
     /// Once ready: whether the model takes images and PDFs, which come together (`input_modalities`).
     private(set) var acceptsImages = false
     /// Once ready: what a request to it may carry, as `/v1/models` says.
     private(set) var limits: Limits?
 
     /// What a request may carry (`/v1/models`' `limits`): its bytes, its images, a PDF's pages
-    /// counted among them, an image's bytes, and a PDF's bytes, which a request's PDFs share, and
-    /// pages.
+    /// counted among them, an image's bytes, and a PDF's bytes and pages, which a request's PDFs
+    /// share.
     struct Limits: Decodable, Equatable, Sendable {
         let request_bytes: Int
         let images: Int
@@ -185,6 +217,7 @@ final class Server {
     /// stop of the engine takes.
     nonisolated static let killAfter = Supervision.stop * 2
 
+    @ObservationIgnored var families: [String: ModelFamily] = [:]
     private let runtime: Runtime
     /// Its log: each start goes on under the starts before it, from a line that names it, for the
     /// one that failed to be read after the next one begins (`beginLog`).
@@ -199,6 +232,11 @@ final class Server {
     let record: ChildRecord
     private var stopRequested = false
     private var watch: Task<Void, Never>?
+    /// The latest change of GPU use sent (`share`), which the next one waits for.
+    private var sharing: Task<Void, Never>?
+    /// The GPU use the server runs with as far as it has said: the one it started with, then each
+    /// change it took (`share`).
+    private var sharedGpu: String?
 
     init(runtime: Runtime, log: URL, defaults: UserDefaults, killAfter: Duration = Server.killAfter) {
         self.runtime = runtime
@@ -207,7 +245,7 @@ final class Server {
         record = ChildRecord(defaults: defaults, key: Preference.serverPID, stop: SIGTERM, killAfter: killAfter)
     }
 
-    var running: Bool { child != nil }
+    var running: Bool { child != nil || watch != nil }
 
     /// Whether neither the window nor the menu bar's panel shows the server's status: it is asked
     /// every 10 s rather than every 2 s then, for the menu bar's icon alone.
@@ -222,6 +260,8 @@ final class Server {
             stop()
             queued = (model, settings)
         } else {
+            watch?.cancel()
+            watch = nil
             launch(model, settings: settings)
         }
     }
@@ -230,10 +270,12 @@ final class Server {
     /// server stops its engine, its flush included (`ChildProcess.stop`).
     func stop() {
         queued = nil
-        guard let child, phase != .stopping else { return }
+        guard running, phase != .stopping else { return }
+        watch?.cancel()
+        watch = nil
+        guard let child else { phase = .stopped; return }
         stopRequested = true
         phase = .stopping
-        watch?.cancel()
         child.stop(SIGINT, killAfter: killAfter)
     }
 
@@ -261,13 +303,17 @@ final class Server {
     }
 
     private func launch(_ model: String, settings: ServeSettings) {
+        sharing?.cancel()
+        sharing = nil
         self.model = model
         self.settings = settings
+        sharedGpu = settings["--gpu-share"]
         asleep = false
         recovering = false
         context = nil
         cacheOff = nil
         lanesCost = nil
+        concurrency = nil
         activity = Activity()
         requests = []
         acceptsImages = false
@@ -283,7 +329,91 @@ final class Server {
         step = .starting
         stepSince = .now
         warmup = nil
+        adapterDownload = nil
+        adapterFailure = nil
         phase = .starting
+        guard model.hasPrefix("/") else { return fetchAdapter(model, from: start) }
+        readLocal(model) { server, prepared in
+            if prepared == nil && settings.needsLocalPreparation(server.families.values) {
+                return server.prepareLocal(model, from: start)
+            }
+            server.useLocal(prepared)
+            server.fetchAdapter(model, from: start)
+        }
+    }
+
+    /// Resolving a local selection can touch every shard on an external volume.
+    /// While no child is running, a stop or switch discards this lookup instead.
+    private func readLocal(_ model: String, then: @escaping (Server, InstalledModel?) -> Void) {
+        watch = Task { [weak self, runtime, settings] in
+            guard !Task.isCancelled else { return }
+            let prepared = await Task.detached { runtime.preparedLocal(model, settings: settings) }.value
+            guard let self, !Task.isCancelled else { return }
+            self.watch = nil
+            then(self, prepared)
+        }
+    }
+
+    /// Only prepare a new selection ahead of serve when an option needs its record. The
+    /// helper uses local files and the offline cache, including for a missing draft.
+    private func prepareLocal(_ model: String, from start: UInt64) {
+        var failure: ServeRecord.Failure?
+        do {
+            child = try record.start(
+                runtime.localCommand(model, settings: settings),
+                environment: runtime.environment, log: log, from: start,
+                line: { failure = try? JSONDecoder().decode(ServeRecord.Failure.self, from: Data($0.utf8)) },
+                exited: { [weak self] status in
+                    guard let self, self.finishedChild() else { return }
+                    if status != 0, let failure {
+                        self.phase = .failed(Self.problem(failure, port: self.settings.port))
+                        self.remedy = Self.remedy(for: failure, settings: self.settings, memory: Catalog.memory, local: true)
+                        return
+                    }
+                    // A source checkout may still need its environment built. Let serve
+                    // diagnose that case, without attempting an unverified adapter.
+                    if status == 0 {
+                        return self.readLocal(model) { server, prepared in
+                            server.useLocal(prepared)
+                            server.fetchAdapter(model, from: start)
+                        }
+                    }
+                    self.useLocal(nil)
+                    self.fetchAdapter(model, from: start)
+                })
+        } catch {
+            refuse("Splash couldn’t prepare the model: \(error.localizedDescription)")
+        }
+    }
+
+    private func useLocal(_ prepared: InstalledModel?) {
+        let known = prepared?.family.flatMap { families[$0] }
+        let family = (known ?? .unknown).weights(quantizable: prepared?.quantizableWeights).thinking(settings.chatTemplate == nil ? prepared?.reasoning : nil)
+        settings = settings.usable(by: family)
+        settings.takesWeights = family.uses("--weights")
+    }
+
+    private func fetchAdapter(_ model: String, from start: UInt64) {
+        guard let adapter = settings["--loop-adapter"] else { return serve(model, from: start) }
+        // The server starts offline, as every start of the app's does (`--offline`): the adapter
+        // is fetched into the Hugging Face cache first, at once where it is there already.
+        step = .adapter
+        do {
+            child = try record.start(
+                runtime.loopAdapterCommand(adapter),
+                environment: runtime.environment,
+                log: log,
+                from: start,
+                line: { [weak self] in self?.fetching($0) },
+                exited: { [weak self] in self?.fetched($0, model: model, from: start) }
+            )
+        } catch {
+            phase = .failed("Splash couldn’t get the Loop adapter: \(error.localizedDescription)")
+        }
+    }
+
+    /// Runs the server of the start under way, its run in the log from `start`.
+    private func serve(_ model: String, from start: UInt64) {
         do {
             // It stops as SIGTERM stops it once this app has ended, a crash too, giving its memory
             // back then rather than at the app's next launch.
@@ -305,6 +435,45 @@ final class Server {
         watch = Task { [weak self] in await self?.follow(pid) }
     }
 
+    /// What the fetch of the Loop adapter reported as it ended, which a failure is worded by.
+    private var adapterFailure: Installer.Failure?
+
+    private func fetching(_ line: String) {
+        if let failure = Installer.Failure(line: line) {
+            adapterFailure = failure
+        } else if let progress = Installer.Progress(line: line) {
+            adapterDownload = progress
+        }
+    }
+
+    /// After any child exits, a switch or stop takes precedence over continuing this start.
+    private func finishedChild() -> Bool {
+        child = nil
+        if let queued {
+            self.queued = nil
+            launch(queued.model, settings: queued.settings)
+        } else if stopRequested {
+            phase = .stopped
+        } else {
+            return true
+        }
+        return false
+    }
+
+    /// The fetch of the Loop adapter ended: the server starts, unless a stop or a switch came
+    /// meanwhile, or the fetch failed, which the start then did, saying why.
+    private func fetched(_ status: Int32, model: String, from start: UInt64) {
+        guard finishedChild() else { return }
+        if status != 0 {
+            let reason = adapterFailure.map { Installer.problem($0, model: settings["--loop-adapter"] ?? "") }
+            phase = .failed("Splash couldn’t get the Loop adapter. " + (reason ?? "The log has the details."))
+        } else {
+            step = .starting
+            stepSince = .now
+            serve(model, from: start)
+        }
+    }
+
     /// Fails a start before it runs anything, saying why in the log too.
     private func refuse(_ message: String) {
         appendLog(log, message)
@@ -318,34 +487,41 @@ final class Server {
     }
 
     private func exited(_ status: Int32) {
-        child = nil
         watch?.cancel()
-        if let queued {
-            self.queued = nil
-            launch(queued.model, settings: queued.settings)
-        } else if stopRequested {
-            phase = .stopped
-        } else {
-            let record = runtime.serveRecord(port: settings.port)
-            phase = .failed(Self.exitProblem(record: record, pid: pid, port: settings.port,
-                                             holder: runtime.serveLockHolder(port: settings.port)))
-            // A failure that a change of the launch options would let start offers it.
-            remedy = record.flatMap { $0.pid == pid ? $0.failure : nil }
-                .flatMap { Self.remedy(for: $0, settings: settings, memory: Catalog.memory, local: model?.hasPrefix("/") == true) }
+        watch = nil
+        guard finishedChild() else { return }
+        let record = runtime.serveRecord(port: settings.port)
+        // A first start can have written its record before failing the device budget.
+        if let model, model.hasPrefix("/"), record?.failure?.bound == "device_memory" {
+            return readLocal(model) { server, prepared in
+                server.settings.takesWeights = prepared?.quantizableWeights == true
+                server.reportExit(record)
+            }
         }
+        reportExit(record)
+    }
+
+    private func reportExit(_ record: ServeRecord?) {
+        phase = .failed(Self.exitProblem(record: record, pid: pid, port: settings.port,
+                                         holder: runtime.serveLockHolder(port: settings.port),
+                                         autoWeights: settings.takesWeights && settings["--weights"] != "auto"))
+        // A failure that a change of the launch options would let start offers it.
+        remedy = record.flatMap { $0.pid == pid ? $0.failure : nil }
+            .flatMap { Self.remedy(for: $0, settings: settings, memory: Catalog.memory, local: model?.hasPrefix("/") == true) }
     }
 
     /// Why process `pid` serving `port` ended unasked, as its serve record says: the failure it
-    /// recorded, at its start or once ready; that another Splash server serves the
-    /// port, where `holder`, the process holding the port's lock, is not this one: the launcher
-    /// refuses it and leaves that server's record; else that it stopped, where it recorded
-    /// nothing: it crashed or was killed.
-    nonisolated static func exitProblem(record: ServeRecord?, pid: pid_t, port: Int, holder: pid_t?) -> String {
+    /// recorded, at its start or once ready (`problem`, with `autoWeights`); that another Splash
+    /// server serves the port, where `holder`, the process holding the port's lock, is not this
+    /// one: the launcher refuses it and leaves that server's record; else that it stopped, where
+    /// it recorded nothing: it crashed or was killed.
+    nonisolated static func exitProblem(record: ServeRecord?, pid: pid_t, port: Int, holder: pid_t?,
+                                        autoWeights: Bool = false) -> String {
         if let record, record.pid == pid, let failure = record.failure {
-            return problem(failure, port: port)
+            return problem(failure, port: port, autoWeights: autoWeights)
         }
         if let holder, holder != pid {
-            return "Another Splash server is using port \(port). Stop it, or choose another port in Launch Options › Advanced."
+            return "Another Splash server is using port \(port). Stop it, or choose another port in Launch Options › Advanced › Network and Access."
         }
         return "It stopped unexpectedly. The log has the details."
     }
@@ -360,6 +536,9 @@ final class Server {
                                    local: Bool = false) -> Remedy? {
         switch (failure.kind, failure.bound) {
         case (let kind, _) where local && (kind == "model" || kind == "install"):
+            // A bad adapter or template can also cause a model error. Do not offer to
+            // discard unrelated files or remove the model in that case.
+            guard settings.lora == nil && settings.chatTemplate == nil else { return nil }
             let projector = settings.passedProjector != nil, draft = settings.draft != nil
             return projector || draft ? .without(projector: projector, draft: draft) : .removeFromList
         case ("memory_budget", "max_memory"):
@@ -375,23 +554,27 @@ final class Server {
 
     /// That another app holds `port`.
     nonisolated static func portTaken(_ port: Int) -> String {
-        "Port \(port) is in use by another app. Quit that app, or choose another port in Launch Options › Advanced."
+        "Port \(port) is in use by another app. Quit that app, or choose another port in Launch Options › Advanced › Network and Access."
     }
 
     /// A failure on `port` in the words of the launch options: the model, with its reserves,
-    /// needs more memory than the limit set or this Mac gives; the context length set is more than
-    /// the memory left, or the SSD cache, holds; other apps hold the memory, GPU memory or port it
-    /// needs; an update holds Splash; its files could not be prepared, or Splash cannot serve them;
-    /// a failure of no class, which the log tells more of; a launch option's value the launcher
-    /// refused, by the option's title; else the failure's own message.
-    nonisolated static func problem(_ failure: ServeRecord.Failure, port: Int) -> String {
+    /// needs more memory than the limit set or this Mac gives, where, with `autoWeights`, for a
+    /// model started with its 16-bit weights as stored, Weights: Auto is an option; the context
+    /// length set is more than the memory left, or the SSD cache, holds; other apps hold the
+    /// memory, GPU memory or port it needs; an update holds Splash; its files could not be
+    /// prepared, or Splash cannot serve them; a failure of no class, which the log tells more of;
+    /// a launch option's value the launcher refused, by the option's title; else the failure's
+    /// own message.
+    nonisolated static func problem(_ failure: ServeRecord.Failure, port: Int, autoWeights: Bool = false) -> String {
         switch (failure.kind, failure.bound) {
         case ("memory_budget", "max_memory"):
             return "It needs \(Format.memory(failure.required_bytes ?? 0)) of memory but the memory limit is "
                 + "\(Format.memory(failure.budget_bytes ?? 0)). Raise the memory limit in Launch Options."
         case ("memory_budget", "device_memory"):
             return "It needs \(Format.memory(failure.required_bytes ?? 0)) of memory but this Mac can give it "
-                + "\(Format.memory(failure.budget_bytes ?? 0)). Choose a smaller model."
+                + "\(Format.memory(failure.budget_bytes ?? 0)). "
+                + (autoWeights ? "Set Weights to Auto in Launch Options › Advanced › Memory to load 16-bit weights in 8 bits, "
+                    + "or choose a smaller model." : "Choose a smaller model.")
         case ("context_budget", let bound?):
             let tokens = ContextLength.figure(failure.plan_context_tokens ?? 0)
             switch bound {
@@ -472,6 +655,66 @@ final class Server {
         }
     }
 
+    /// Sets how much of the time the model running keeps the GPU busy (`--gpu-share`; nil for all of
+    /// it), at once, one change after another. Its settings take the value as it is sent, so that it
+    /// asks no restart. The server takes it with a 200, or a 202 where its engine takes it once the
+    /// command it runs ends; one busy (503) or out of reach is asked again while the value is still
+    /// the one wanted. Where the server refuses it, as an earlier version's does, or never takes it, the
+    /// settings go back to the share it last took, and a restart then applies the value.
+    func share(_ percent: String?, send: @escaping @MainActor (URLRequest) async -> Int? = Server.sendShare) {
+        guard phase == .ready, let serving = child else { return }
+        settings["--gpu-share"] = percent
+        let previous = sharing
+        sharing = Task { [weak self] in
+            await previous?.value
+            guard let self else { return }
+            var taken = false
+            var missedRecovery = false
+            for attempt in 0..<Server.shareAttempts {
+                if attempt > 0 { try? await Task.sleep(for: Server.shareRetry) }
+                // A switch cancels the tail of the queue. An earlier POST may still be in flight,
+                // even across a restart of the same model on the same port.
+                guard !Task.isCancelled, child === serving, phase == .ready,
+                      settings["--gpu-share"] == percent else { break }
+                let sentAt = recoveries
+                let status = await send(shareRequest(percent))
+                if status == 200 || status == 202 {
+                    taken = true
+                    break
+                }
+                if status == 400 || status == 404 { break }
+                // The recovery callback saw the requested value while this POST was in flight.
+                // Another attempt already covers a recovery before the last one.
+                if attempt == Server.shareAttempts - 1 { missedRecovery = recoveries != sentAt }
+            }
+            guard !Task.isCancelled, child === serving, phase == .ready else { return }
+            if taken {
+                sharedGpu = percent
+            } else if settings["--gpu-share"] == percent {
+                settings["--gpu-share"] = sharedGpu
+                if missedRecovery, !recovering { recovered() }
+            }
+        }
+    }
+
+    /// How often `share` asks a busy server, and how long it waits between.
+    static let shareAttempts = 3
+    static let shareRetry: Duration = .seconds(1)
+
+    /// A change of GPU use, nil for 100.
+    private func shareRequest(_ percent: String?) -> URLRequest {
+        var request = settings.request("v1/gpu-share")
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try? JSONEncoder().encode(["percent": percent.flatMap(Int.init) ?? 100])
+        return request
+    }
+
+    private static func sendShare(_ request: URLRequest) async -> Int? {
+        let answer = try? await URLSession.shared.data(for: request)
+        return (answer?.1 as? HTTPURLResponse)?.statusCode
+    }
+
     /// Asks the server's status and takes what it reports.
     private func askStatus() async {
         guard let report = await status(), phase == .ready else { return }
@@ -483,6 +726,7 @@ final class Server {
         if let served = report.context { context = served }
         cacheOff = report.cacheOff
         lanesCost = report.lanesCost
+        concurrency = report.concurrency
     }
 
     /// The requests a server answers at once past the default's, the context it serves with them
@@ -491,6 +735,18 @@ final class Server {
         var lanes: Int
         var context: Int
         var defaultContext: Int
+    }
+
+    /// The requests a server's memory runs at once where each holds a typical context, of its
+    /// concurrency limit (`memory_plan.budget.typical_requests`).
+    struct Concurrency: Equatable {
+        struct Typical: Equatable {
+            var context: Int
+            var requests: Int
+        }
+
+        var lanes: Int
+        var typical: [Typical]
     }
 
     /// What the server's status says: the work it has done, whether it has given the weights back
@@ -505,6 +761,8 @@ final class Server {
         var cacheOff: String?
         /// What its concurrency limit costs in context, where it costs any.
         var lanesCost: LanesCost?
+        /// What its memory runs at once at typical contexts, where fewer than its limit.
+        var concurrency: Concurrency?
         /// The requests the engine works on, as they were at `taken`.
         var live: [LiveRequest] = []
         /// When the engine's requests were as `live` has them, at the earliest: as the status was
@@ -539,6 +797,12 @@ final class Server {
                 guard let lanes = budget.maximum_batch_width, let more = budget.default_lanes_context_tokens,
                       more > 0, let context = status.capabilities?.max_context_tokens else { return nil }
                 return LanesCost(lanes: lanes, context: context, defaultContext: more)
+            },
+            concurrency: status.memory_plan?.budget.flatMap { budget in
+                guard let lanes = budget.maximum_batch_width, let typical = budget.typical_requests,
+                      typical.contains(where: { $0.requests < lanes }) else { return nil }
+                return Concurrency(lanes: lanes,
+                                   typical: typical.map { Concurrency.Typical(context: $0.context_tokens, requests: $0.requests) })
             },
             // A request without the engine's id has none: no line or later status could be told
             // from it.
@@ -585,8 +849,14 @@ final class Server {
         struct Disk: Decodable { let off_reason: String? }
         struct MemoryPlan: Decodable {
             struct Budget: Decodable {
+                struct Typical: Decodable {
+                    let context_tokens: Int
+                    let requests: Int
+                }
+
                 let maximum_batch_width: Int?
                 let default_lanes_context_tokens: Int?
+                let typical_requests: [Typical]?
             }
             let budget: Budget?
         }
@@ -622,7 +892,9 @@ final class Server {
         let asked = Date.now
         var request = settings.request("status")
         request.timeoutInterval = 2
-        guard let (data, _) = try? await URLSession.shared.data(for: request) else { return nil }
+        // A refusal has no status fields. Keep the last report until the server answers again.
+        guard let (data, response) = try? await URLSession.shared.data(for: request),
+              (response as? HTTPURLResponse)?.statusCode == 200 else { return nil }
         return Self.report(data, at: asked)
     }
 }

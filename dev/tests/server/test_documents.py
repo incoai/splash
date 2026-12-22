@@ -204,15 +204,24 @@ class DocumentTests(unittest.TestCase):
         self.assertTrue(results[1][1]["image_url"]["url"].startswith("data:image/png"))
         self.assertIn("ALPHA 42", render_pdf()[0]["text"])
 
-    def test_small_pdf_uses_native_page_limit_instead_of_twenty_pages(self):
+    def test_a_request_renders_64_pdf_pages_of_the_images_it_carries(self):
+        # A request's PDFs render 64 pages together, past twenty and short of
+        # the images a request carries: the 65th is refused before rendering.
+        import pypdfium2 as pdfium
+
         from server.protocol import MAX_IMAGE_SPANS
 
-        self.assertEqual(documents.MAX_PAGES, MAX_IMAGE_SPANS)
-        for pages in (21, documents.MAX_PAGES):
+        self.assertEqual(documents.MAX_PAGES, 64)
+        self.assertLess(documents.MAX_PAGES, MAX_IMAGE_SPANS)
+        for pages in (21, 64):
             with self.subTest(pages=pages):
                 parts = render_pdf(pdf_bytes(pages=pages, width=64, height=64))
                 self.assertEqual(len(parts), pages * 2)
                 self.assertIn(f"PDF page {pages}:", parts[-2]["text"])
+        with mock.patch.object(pdfium.PdfPage, "render") as render:
+            with self.assertRaisesRegex(APIError, "pages"):
+                render_pdf(pdf_bytes(pages=65, width=64, height=64))
+            render.assert_not_called()
 
     def test_source_larger_than_ten_mib_within_conversion_budget(self):
         payload = pdf_bytes(padding_bytes=11 * 1024 * 1024)

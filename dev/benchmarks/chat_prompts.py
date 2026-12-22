@@ -115,7 +115,7 @@ def render_text(tokenizer, text: str) -> str:
                 add_generation_prompt=True,
             ),
         },
-    )
+    )[0]
 
 
 def encode(tokenizer, text: str) -> list[int]:
@@ -152,11 +152,9 @@ def profile_tokens(tokenizer) -> list[list[int]]:
 def model_tokenizer(model_root: Path):
     """The tokenizer and chat template a server of the model at model_root
     loads."""
-    from transformers import AutoTokenizer
+    from server.tokenization import load_tokenizer
 
-    return AutoTokenizer.from_pretrained(
-        model_root / "tokenizer", local_files_only=True, trust_remote_code=False
-    )
+    return load_tokenizer(model_root / "tokenizer")
 
 
 def model_prompts(model_root: Path) -> list[list[int]]:

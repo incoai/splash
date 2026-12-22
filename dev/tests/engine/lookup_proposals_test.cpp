@@ -3,7 +3,10 @@
 // what a direct search of the tokens finds: the earlier occurrence of the
 // longest suffix, its length counted up to kLongestMatch, the most recent of
 // the longest, none shorter than kMinimumMatch; on runs of one token, short
-// periods and random tokens alike. Tokens appended at once match as those
+// periods and random tokens alike, and on hundreds of continuations of one
+// suffix revisited in reverse, which give a node more than its two inline
+// branches and split them, with a match that ends at the first three tokens
+// and tokens whose bit 31 is set. Tokens appended at once match as those
 // appended one at a time; matches and proposals reach across the prompt's
 // end; and on two traced requests (the fixture), the proposals at every
 // cycle are the offline replay's lookup chains. The estimate is the fitted
@@ -126,6 +129,18 @@ void searchedSequences() {
       matchesTheSearch(tokens, std::to_string(alphabet) + " tokens, round " + std::to_string(round));
     }
   }
+}
+
+// Many continuations of the same suffix, then revisit them in reverse
+// order and split their longer matches too. Include a match that ends at
+// the first three tokens and one with the largest possible token id.
+void revisitsEarlierBranches() {
+  std::vector<uint32_t> tokens = {7, 8, 9};
+  for (uint32_t i = 0; i < 512; ++i)
+    tokens.insert(tokens.end(), {1, UINT32_MAX - i, 7, 8, 9});
+  for (uint32_t i = 512; i > 0; --i)
+    tokens.insert(tokens.end(), {2, UINT32_MAX - (i - 1), 7, 8, 9});
+  matchesTheSearch(tokens, "revisited branches");
 }
 
 void longestThenMostRecent() {
@@ -455,6 +470,7 @@ int main(int argc, char **argv) {
     if (argc != 2)
       throw std::runtime_error("usage: lookup-proposals FIXTURE");
     searchedSequences();
+    revisitsEarlierBranches();
     longestThenMostRecent();
     countedUpToTheLongest();
     acrossThePromptsEnd();

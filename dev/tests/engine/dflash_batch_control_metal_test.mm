@@ -1,6 +1,7 @@
 #include "ChainRows.hpp"
 #include "TestBuffers.hpp"
 #include "TestChecks.hpp"
+#include "TestLanes.hpp"
 #include "metal/CommandGraph.hpp"
 #include "metal/MetalBackend.hpp"
 #include "metal/abi/Sampling.h"
@@ -48,13 +49,15 @@ template <class T> T *contents(const MetalBuffer &buffer) {
   return static_cast<T *>(buffer.contents());
 }
 
+using splash::test::checkedLanes;
 using splash::test::rejects;
 using splash::test::require;
 using splash::test::requireExtent;
+using splash::test::tiled;
 
 // A lane's block in runWidth: its anchor and its draft's proposals.
 constexpr uint32_t kBlock = kProposals + 1;
-constexpr std::array<uint32_t, kLanes> kAllRows{kBlock, kBlock, kBlock, kBlock, kBlock, kBlock, kBlock, kBlock};
+const std::vector<uint32_t> kAllRows(kLanes, kBlock);
 // The stop token runWidth places, in the last place the kernel compares.
 constexpr uint32_t kStopToken = 248044;
 constexpr StopTokens kFourStops{248046, 150001, 150003, kStopToken};
@@ -83,10 +86,10 @@ MetalBuffer laneRows(MetalBackend &backend, std::span<const splash::ops::LaneRow
 // which it walks: its retained tokens are its first rows' selections, its
 // retained rows their mask, and its accepted count the proposals among them.
 void runWidth(MetalBackend &backend, uint32_t width,
-              const std::array<uint32_t, kLanes> &acceptedReference,
-              const std::array<uint32_t, kLanes> &remainingReference,
+              const std::vector<uint32_t> &acceptedReference,
+              const std::vector<uint32_t> &remainingReference,
               uint32_t stopLane = kLanes, uint32_t stopRow = 0,
-              const std::array<uint32_t, kLanes> &rowsReference = kAllRows,
+              const std::vector<uint32_t> &rowsReference = kAllRows,
               uint32_t stopToken = kStopToken, const StopTokens &stops = kFourStops) {
   require(width >= 1 && width <= kLanes, "invalid test width");
   std::array<splash::ops::LaneRows, kLanes> blocks{};
@@ -223,25 +226,24 @@ void testRowCopy(MetalBackend &backend) {
                 });
 }
 
-// Lanes of chains packed one after another as packedLanes takes them: each
-// lane's rows, accepted proposals and remaining tokens, the step's rows (two
-// of no lane past the lanes') and its lane cap.
+// Lanes of chains packed one after another as packedLanes takes them: the
+// rows, accepted proposals and remaining tokens of each of eight lanes, which
+// the lanes past them repeat (test::tiled), and the step's lane cap.
 struct PackedChains {
-  std::array<splash::ops::LaneRows, kLanes> packed;
-  std::array<uint32_t, kLanes> accepted, remaining;
-  uint32_t rows, cap;
+  std::array<uint32_t, 8> rows, accepted, remaining;
+  uint32_t cap;
 };
 
-// Lanes of different row counts, packed one after another, and two rows of no
-// lane after them, accept their chains as each lane does alone in a block
-// from row 0: the same retained and accepted counts and retained rows. Lane
-// l's target selects its first accepted[l] proposals and then other tokens;
-// it walks its rows, which check one proposal fewer, and retains at most
-// remaining[l] tokens.
+// A full batch of lanes of different row counts, packed one after another,
+// and two rows of no lane after them, accept their chains as each lane does
+// alone in a block from row 0: the same retained and accepted counts and
+// retained rows. Lane l's target selects its first accepted[l] proposals and
+// then other tokens; it walks its rows, which check one proposal fewer, and
+// retains at most remaining[l] tokens.
 void packedLanes(MetalBackend &backend, const PackedChains &chains) {
   using splash::ops::LaneRows;
-  const std::array<LaneRows, kLanes> &packed = chains.packed;
-  const std::array<uint32_t, kLanes> &accepted = chains.accepted, &remaining = chains.remaining;
+  const std::vector<LaneRows> packed = splash::test::packedRows(tiled(chains.rows, kLanes));
+  const std::vector<uint32_t> accepted = tiled(chains.accepted, kLanes), remaining = tiled(chains.remaining, kLanes);
   const splash::ops::Sampling sampling(248320);
   // A run of `lanes` lanes' buffers: verify input, target tokens, retained
   // and accepted counts, and retained rows.
@@ -276,7 +278,7 @@ void packedLanes(MetalBackend &backend, const PackedChains &chains) {
           index < accepted[lane] ? 1000 + lane * 100 + index : 9000 + lane * 100 + index;
     }
   };
-  const Run all = makeRun(kLanes, chains.rows);
+  const Run all = makeRun(kLanes, static_cast<uint32_t>(splash::test::rowsEnd(packed)) + 2);
   for (uint32_t lane = 0; lane < kLanes; ++lane) fill(all, lane, packed[lane].first);
   encode(all, packed, remaining);
   for (uint32_t lane = 0; lane < kLanes; ++lane) {
@@ -426,10 +428,10 @@ int main(int argc, char **argv) {
     if (argc != 2)
       throw std::invalid_argument("usage: dflash-batch-control METALLIB");
     MetalBackend backend(argv[1]);
-    constexpr std::array<uint32_t, kLanes> lowerAccepted{0, 1, 2, 3, 0, 1, 2, 3};
-    constexpr std::array<uint32_t, kLanes> upperAccepted{4, 5, 6, 7, 4, 5, 6, 7};
-    constexpr std::array<uint32_t, kLanes> fullRemaining{8, 8, 8, 8, 8, 8, 8, 8};
-    for (uint32_t width = 1; width <= kLanes; ++width) {
+    const std::vector<uint32_t> lowerAccepted = tiled(std::array<uint32_t, 8>{0, 1, 2, 3, 0, 1, 2, 3}, kLanes);
+    const std::vector<uint32_t> upperAccepted = tiled(std::array<uint32_t, 8>{4, 5, 6, 7, 4, 5, 6, 7}, kLanes);
+    const std::vector<uint32_t> fullRemaining(kLanes, 8);
+    for (const uint32_t width : checkedLanes(kLanes)) {
       runWidth(backend, width, lowerAccepted, fullRemaining);
       runWidth(backend, width, upperAccepted, fullRemaining);
     }
@@ -437,8 +439,8 @@ int main(int argc, char **argv) {
     // Output limits and stop tokens shorten the committed prefix without
     // changing the physical eight-row graph: a lane whose limit or stop token
     // cuts its seven accepted proposals counts those it retains.
-    constexpr std::array<uint32_t, kLanes> allAccepted{7, 7, 7, 7, 7, 7, 7, 7};
-    constexpr std::array<uint32_t, kLanes> shortRemaining{1, 2, 3, 8, 4, 5, 6, 7};
+    const std::vector<uint32_t> allAccepted(kLanes, 7);
+    const std::vector<uint32_t> shortRemaining = tiled(std::array<uint32_t, 8>{1, 2, 3, 8, 4, 5, 6, 7}, kLanes);
     runWidth(backend, kLanes, allAccepted, shortRemaining, 3, 3);
     // SPLASH_NO_TOKEN, which pads a list of two stop tokens, is no stop token
     // where acceptance retains it: a row with no selectable logit selects it,
@@ -448,22 +450,17 @@ int main(int argc, char **argv) {
              StopTokens{248044, 248046});
     // A lane walks only its rows, where the rows past them to the next lane's
     // are of no lane, below its budget or above it.
-    constexpr std::array<uint32_t, kLanes> fewRows{2, 3, 5, 1, 4, 8, 6, 7};
+    const std::vector<uint32_t> fewRows = tiled(std::array<uint32_t, 8>{2, 3, 5, 1, 4, 8, 6, 7}, kLanes);
     runWidth(backend, kLanes, allAccepted, fullRemaining, kLanes, 0, fewRows);
     runWidth(backend, kLanes, lowerAccepted, shortRemaining, kLanes, 0, fewRows);
     testRowCopy(backend);
     // Lanes of 5, 6, 1 and 6 rows from rows 0, 5, 11 and 12 at the narrow
     // cap, and of 16, 5, 9 and 12 from rows 0, 16, 21 and 30 at a verify
     // block's.
-    packedLanes(backend, {{{{0, 5}, {5, 6}, {11, 1}, {12, 6}, {18, 3}, {21, 8}, {29, 2}, {31, 4}}},
-                          {3, 7, 0, 5, 2, 6, 1, 3},
-                          {5, 8, 1, 4, 3, 8, 2, 4},
-                          37,
-                          kRows});
-    packedLanes(backend, {{{{0, 16}, {16, 5}, {21, 9}, {30, 12}, {42, 3}, {45, 7}, {52, 1}, {53, 8}}},
+    packedLanes(backend, {{5, 6, 1, 6, 3, 8, 2, 4}, {3, 7, 0, 5, 2, 6, 1, 3}, {5, 8, 1, 4, 3, 8, 2, 4}, kRows});
+    packedLanes(backend, {{16, 5, 9, 12, 3, 7, 1, 8},
                           {14, 3, 0, 9, 2, 6, 0, 7},
                           {16, 5, 9, 7, 3, 7, 1, 8},
-                          63,
                           SPLASH_TARGET_VERIFY_ROWS});
     for (const uint32_t rows : {kRows, SPLASH_TARGET_VERIFY_ROWS})
       treeAcceptance(backend, rows);

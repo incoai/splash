@@ -1,7 +1,8 @@
 // Per-kernel GPU time attribution for the production executor.
 //
-//   decode-profile METALLIB MODEL_ROOT [--prompt-tokens N] [--cycles K] [--kv-format int8|bf16]
-//                  [--state-format fp32|bf16] [--weights original|auto] [--expert-memory SIZE] [--ple-memory SIZE]
+//   decode-profile METALLIB MODEL_ROOT [--prompt-tokens N] [--cycles K] [--kv-format int8|bf16|nvfp4|q4_gs32_zpf16]
+//                  [--state-format fp32|bf16] [--weights original|auto] [--expert-memory auto|off|SIZE]
+//                  [--ple-memory auto|off|SIZE]
 //                  [--dispatch-list FILE] [--verify-rows auto|all] [--step-rows T] [--attribute on|off]
 //                  [--census on|off] [--census-cycles N] [--plain R] [--experts on|off] [--chat-tokens FILE]
 //                  [--warmups on|off] [--warmup-widths N] [--serving-check on|off]
@@ -18,11 +19,11 @@
 // whose answer ends begins it again between cycles, untimed. --prompt FILE[,FILE...] takes each lane's prompt
 // from a file of token ids, lane i the (i mod n)th of n files, as a served
 // width's lanes read different text; --widths N profiles B1 through BN.
-// --step-rows has every decode step take T
-// rows (at most 16 and at least one a lane: RuntimeInstrumentation::
-// forceStepRows), for the cost of a step by its rows; --lane-rows R has
-// every width's steps take R rows a lane; --attribute off times
-// the fused cycles alone and the prompt's fused prefill. --answer-tokens
+// --step-rows has every decode step take T rows (at most 16 and at least one
+// a lane, within a step's rows: RuntimeInstrumentation::forceStepRows), for
+// the cost of a step by its rows; --lane-rows R has every width's steps take
+// R rows a lane; --attribute off times the fused cycles alone and the
+// prompt's fused prefill. --answer-tokens takes at least two tokens and
 // sizes each lane's pages too. --census on adds each width's fused census:
 // --census-cycles N (8) cycles are captured, with their routed experts, and
 // each pipeline's dispatches of a cycle, in order and nothing else, run as
@@ -43,15 +44,19 @@
 // --warmups on) begins serving after the start's warmups, as a start that is
 // Ready does (MetalBackend::beginServing), then runs a cycle of every step's
 // rows of every width up to --widths, a row a lane to a verify block a lane,
-// and prints each step that created pipelines while serving (the backend
-// logs each with its creation time): the kernels a cycle runs that the
-// start's warmups did not create, any of which fails the check (exit 1). --warmup-widths N warms widths 1 to N
-// alone, as a start whose memory affords N widths does (Bootstrap), and
+// up to a step's most rows (ExecutionLimits::stepRows), and prints each step
+// that created pipelines while serving (the backend logs each with its
+// creation time): the kernels a cycle runs that the start's warmups did not
+// create, any of which fails the check (exit 1). --warmup-widths N warms the widths up to N
+// a start measures alone, as a start whose memory affords N widths does (Bootstrap), and
 // creates the rest's pipelines with no step run, as that start does
 // (Runtime::prepareDecodeBatch), the rest joining while serving. --block-plans on has a streamed-expert
 // target's cycles plan a draft's block a lane at their floor
 // (RuntimeInstrumentation::planBlocks), for what the larger class's kernels
-// cost a cycle.
+// cost a cycle. --expert-memory and --ple-memory hold a MoE target's routed
+// experts and a PLE table as splash serve's do (tools/LoadOptions.hpp):
+// auto, the default, as serve's memory plan holds them on this Mac
+// (tools::planStreamedParts), off whole, a SIZE through a store of SIZE.
 // Its chat and counting requests are built in in the Qwen families' tokens and Flint's; --chat-tokens FILE gives
 // them in a model's own, as `python -m dev.benchmarks.chat_prompts decode-profile MODEL_ROOT FILE` renders them
 // with its tokenizer and chat template (make benchmark-decode-profile passes it where they are not the built-in
@@ -61,6 +66,7 @@
 // model's vision role: K encodes of a synthetic image per patch grid (height
 // x width in patches), fused and then attributed.
 
+#include "benchmarks/ExpertRouting.hpp"
 #include "engine/Types.hpp"
 #include "model/Runtime.hpp"
 #include "model/RuntimeInstrumentation.hpp"
@@ -101,6 +107,8 @@
 
 using namespace splash;
 using namespace splash::engine;
+using benchmark::Routing;
+using benchmark::routingOf;
 using metal::BackendInstrumentation;
 
 namespace {
@@ -144,50 +152,6 @@ void print(const std::string &title, const Table &table, double divisor,
                 entry.dispatches / divisor, entry.gpuSeconds * 1e3 / divisor,
                 entry.gpuSeconds / total * 100.0);
   }
-}
-
-// A cycle's routed experts, from a copy of each MoE visit's selection
-// (moe_route_select's ids, `top_k` a row of its `rows` rows, MoeRouteParams
-// first in its parameters): its visits, their rows and routes a row, the
-// mean distinct experts a visit, and the mean experts a visit by the routes
-// each takes, 1, 2-4, 5-8, 9-16 and more (past 8, an 8-route tile's second
-// pass).
-constexpr std::array<uint32_t, 4> kRouteBins{1, 4, 8, 16};
-struct Routing final {
-  size_t visits = 0;
-  uint32_t rows = 0, topK = 0;
-  double distinct = 0.0;
-  std::array<double, kRouteBins.size() + 1> byRoutes{};
-};
-Routing routingOf(const std::vector<metal::DispatchSnapshot> &snapshots) {
-  Routing routing;
-  double distinct = 0.0;
-  for (const metal::DispatchSnapshot &snapshot : snapshots) {
-    uint32_t params[4] = {};
-    if (snapshot.parameters.size() < sizeof(params)) throw std::runtime_error("short MoE routing parameters");
-    std::memcpy(params, snapshot.parameters.data(), sizeof(params));
-    routing.rows = params[0];
-    routing.topK = params[3];
-    const uint64_t ids = uint64_t{routing.rows} * routing.topK;
-    if (snapshot.buffer.size() < ids * sizeof(uint32_t)) throw std::runtime_error("short MoE selection");
-    std::vector<uint32_t> selected(ids);
-    std::memcpy(selected.data(), snapshot.buffer.data(), ids * sizeof(uint32_t));
-    std::sort(selected.begin(), selected.end());
-    for (size_t first = 0; first < selected.size();) {
-      size_t last = first;
-      while (last < selected.size() && selected[last] == selected[first]) ++last;
-      const auto routes = static_cast<uint32_t>(last - first);
-      routing.byRoutes[std::ranges::lower_bound(kRouteBins, routes) - kRouteBins.begin()] += 1.0;
-      distinct += 1.0;
-      first = last;
-    }
-  }
-  routing.visits = snapshots.size();
-  if (routing.visits) {
-    routing.distinct = distinct / double(routing.visits);
-    for (double &bin : routing.byRoutes) bin /= double(routing.visits);
-  }
-  return routing;
 }
 
 // "e1 e2-4 e5-8 e9-16 e17+": a routing's mean experts a visit by their routes.
@@ -275,11 +239,10 @@ void printCensus(metal::MetalBackend &backend, const std::string &title,
               title.c_str(), cycles.size(), dispatches, fusedGpuSeconds * 1e3, whole.median * 1e3, whole.least * 1e3,
               whole.most * 1e3, sum.median * 1e3);
   if (!routing.empty() && routing.front().visits) {
-    std::printf("routed experts a visit, cycle by cycle (%zu visits of %u rows, %u a row), distinct and by their "
-                "routes 1/2-4/5-8/9-16/17+:",
-                routing.front().visits, routing.front().rows, routing.front().topK);
-    for (const Routing &cycle : routing) std::printf(" %.2f (%s)", cycle.distinct, routesHistogram(cycle).c_str());
-    std::printf("\n");
+    std::printf("routed experts a visit, cycle by cycle, distinct and by their routes 1/2-4/5-8/9-16/17+:\n");
+    for (const Routing &cycle : routing)
+      std::printf("  %zu visits of %u rows, %u a row: %.2f (%s)\n", cycle.visits, cycle.rows, cycle.topK,
+                  cycle.distinct, routesHistogram(cycle).c_str());
   }
   std::vector<std::pair<std::string, Spread>> order;
   for (const auto &[name, line] : lines)
@@ -690,8 +653,9 @@ int main(int argc, char **argv) {
     try {
       if (argc < 3) {
         std::cerr << "usage: decode-profile METALLIB MODEL_ROOT "
-                     "[--prompt-tokens N] [--cycles K] [--kv-format int8|bf16] "
-                     "[--state-format fp32|bf16] [--weights original|auto] [--expert-memory SIZE] [--ple-memory SIZE] "
+                     "[--prompt-tokens N] [--cycles K] [--kv-format int8|bf16|nvfp4|q4_gs32_zpf16] "
+                     "[--state-format fp32|bf16] [--weights original|auto] [--expert-memory auto|off|SIZE] "
+                     "[--ple-memory auto|off|SIZE] "
                      "[--dispatch-list FILE] [--verify-rows auto|all] [--step-rows T] [--lane-rows R] [--activations auto|bf16] [--attribute on|off] [--census on|off] [--census-cycles N] [--plain R] [--experts on|off] "
                      "[--widths N] "
                      "[--warmups on|off] [--warmup-widths N] [--serving-check on|off] "
@@ -712,6 +676,7 @@ int main(int argc, char **argv) {
       std::vector<ops::ImageGrid> grids;
       // Streamed routed experts and PLE table (tools/LoadOptions.hpp).
       model::ModelLoadOptions loadOptions;
+      tools::StreamedSettings streamed;
       bool textOptions = false;
       std::string dispatchList;
       model::VerifyRows verifyRows = model::VerifyRows::Auto;
@@ -761,9 +726,9 @@ int main(int argc, char **argv) {
         }
         else if (option == "--kv-format") {
           const std::string_view value(argv[index + 1]);
-          if (value != "int8" && value != "bf16")
-            throw std::invalid_argument("--kv-format takes int8 or bf16");
-          format = value == "int8" ? kv::Format::Int8 : kv::Format::BFloat16;
+          const std::optional<kv::Format> parsed = kv::parseFormat(value);
+          if (!parsed) throw std::invalid_argument("--kv-format takes " + kv::formatChoices());
+          format = *parsed;
           textOptions = true;
         } else if (option == "--state-format") {
           const std::string_view value(argv[index + 1]);
@@ -771,7 +736,7 @@ int main(int argc, char **argv) {
             throw std::invalid_argument("--state-format takes fp32 or bf16");
           stateFormat = value == "fp32" ? ops::GdnStateFormat::Float32 : ops::GdnStateFormat::BFloat16;
           textOptions = true;
-        } else if (tools::takeLoadOption(option, argv[index + 1], loadOptions)) {
+        } else if (tools::takeLoadOption(option, argv[index + 1], loadOptions, &streamed)) {
           textOptions = true;
         } else if (option == "--verify-rows") {
           const std::string_view value(argv[index + 1]);
@@ -814,6 +779,8 @@ int main(int argc, char **argv) {
           textOptions = true;
         } else if (option == "--answer-tokens") {
           answer.tokens = parseCount(argv[index + 1], "--answer-tokens");
+          if (answer.tokens < 2)
+            throw std::invalid_argument("--answer-tokens must be at least 2 to profile decoding");
           textOptions = true;
         } else if (option == "--thinking-budget") {
           thinkingTokens = parseCount(argv[index + 1], "--thinking-budget");
@@ -888,14 +855,25 @@ int main(int argc, char **argv) {
       }
       // The model's record and its prompts, refused before Metal opens where they do not fit it.
       const model::ModelDescriptor descriptor = model::inspectModelRoot(root);
+      if (const std::optional<std::string> refusal = model::kvFormatRefusal(descriptor, format))
+        throw std::invalid_argument(*refusal);
       std::vector<std::vector<uint32_t>> prompts =
           profilePrompts(descriptor, chatTokens, counting, promptTokens, promptFiles);
       metal::MetalBackend backend(argv[1]);
       // Streamed weights read on a pool of SSD readers, as the engine's do.
       loadOptions.readers = std::make_shared<model::SsdReaders>(model::kSsdReaders);
+      ops::ExecutionPlans operators(backend.capabilities(), int8Activations.value_or(descriptor.activations()));
+      // The lanes a start runs that profiles its widths: the default's, or
+      // more as --max-concurrent-requests asks.
+      const uint32_t runtimeLanes = std::max(widths, model::ExecutionLimits::defaultLanes);
+      // The routed experts and the PLE table as splash serve's plan holds
+      // them, unless --expert-memory or --ple-memory says otherwise.
+      tools::planStreamedParts(backend, root, descriptor, operators, format, stateFormat, runtimeLanes, 0, streamed,
+                               loadOptions);
       model::LoadedModel model =
           model::loadModel(backend, root, descriptor, loadOptions);
-      ops::ExecutionPlans operators(backend.capabilities(), int8Activations.value_or(descriptor.activations()));
+      const uint32_t routesPerToken =
+          std::visit([](const auto &layout) { return layout.moeBlockShape().routesPerToken(); }, descriptor.target);
 
       // Enough Page32 pages for each width's lanes of prompt plus generated rows.
       const uint32_t pagesPerLane =
@@ -903,11 +881,16 @@ int main(int argc, char **argv) {
               kv::kPageTokens +
           2;
       // Whole extents of the largest size the pool rule picks, as a large
-      // pool's would be.
+      // pool's would be, and at least the startup runway of the runtime's
+      // lanes, as the engine's KV pool holds it: a start's warmups
+      // (--warmups on) run on its pages from page 0, a block's base page and
+      // its window unit's (ExecutionLimits::runwayPages), more than a short
+      // prompt's lanes take of a windowed layout's.
       const kv::Layout kvLayout = model.targetKvLayout(format);
       const uint32_t extentPages = kvLayout.maximumExtentPages();
       const uint32_t pageCount =
-          (pagesPerLane * kvLayout.blockPages() * widths + extentPages - 1) / extentPages * extentPages;
+          std::max((pagesPerLane * kvLayout.blockPages() * widths + extentPages - 1) / extentPages * extentPages,
+                   model::ExecutionLimits::runwayPages(extentPages, runtimeLanes, kvLayout.blockPages()));
       MemoryGovernor governor(
           backend, backend.capabilities().recommendedMaxWorkingSetBytes, 1, 1,
           queryHostMemory, 0);
@@ -925,9 +908,7 @@ int main(int argc, char **argv) {
                                       model.stateLayout(stateFormat), nullptr);
       model::RuntimeContext context{backend, model, pages, states, operators};
       context.verifyRows = verifyRows;
-      // The lanes a start runs that profiles its widths: the default's, or
-      // more as --max-concurrent-requests asks.
-      context.lanes = std::max(widths, model::ExecutionLimits::defaultLanes);
+      context.lanes = runtimeLanes;
       model::Runtime executor(context);
       if (warmups) {
         // A start's prefill warmups (Bootstrap): the prefill of the most rows,
@@ -942,21 +923,23 @@ int main(int argc, char **argv) {
                     executor.prefillRowClasses().size(),
                     std::chrono::duration<double>(std::chrono::steady_clock::now() - classesStarted).count(),
                     mostPipelines, BackendInstrumentation::cachedPipelines(backend));
-        for (uint32_t width = 1; width <= std::min(context.lanes, warmupWidths.value_or(context.lanes)); ++width) {
-          // A start's decode warmup of the lane count, which measures its
-          // classes' costs, and the costs it measured.
+        const std::vector<uint32_t> measured = model::ExecutionLimits::measuredLanes(context.lanes);
+        for (uint32_t width = 1; width <= context.lanes; ++width) {
           const auto started = std::chrono::steady_clock::now();
-          static_cast<void>(executor.warmupDecodeBatch(width));
-          std::printf("B%u decode warmup: %.2f s\n", width,
-                      std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count());
-          for (const model::StepCosts::Point &point : model::RuntimeInstrumentation::stepPoints(executor, width))
-            std::printf("B%u step class %u-%u rows, lane cap %u: %.2f ms\n", width, point.first, point.last,
-                        point.cap, point.milliseconds);
-        }
-        // The widths a start's memory does not afford to warm: their cycles'
-        // pipelines, no step run (Bootstrap, Runtime::prepareDecodeBatch).
-        for (uint32_t width = warmupWidths.value_or(context.lanes) + 1; width <= context.lanes; ++width) {
-          const auto started = std::chrono::steady_clock::now();
+          if (width <= warmupWidths.value_or(context.lanes) && std::ranges::binary_search(measured, width)) {
+            // A start's decode warmup of the lane count, which measures its
+            // classes' costs, and the costs it measured.
+            static_cast<void>(executor.warmupDecodeBatch(width));
+            std::printf("B%u decode warmup: %.2f s\n", width,
+                        std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count());
+            for (const model::StepCosts::Point &point : model::RuntimeInstrumentation::stepPoints(executor, width))
+              std::printf("B%u step class %u-%u rows, lane cap %u: %.2f ms\n", width, point.first, point.last,
+                          point.cap, point.milliseconds);
+            continue;
+          }
+          // A width the start's memory does not afford to warm, or one it
+          // does not measure: its cycles' pipelines, no step run (Bootstrap,
+          // Runtime::prepareDecodeBatch).
           static_cast<void>(executor.prepareDecodeBatch(width));
           std::printf("B%u decode pipelines prepared, no warmup step: %.2f s\n", width,
                       std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count());
@@ -1001,6 +984,16 @@ int main(int argc, char **argv) {
         answer.thinking = ThinkingBudget{*thinkingTokens, {kBlankLines, kThinkEnd}, kThinkEnd};
       }
 
+      // Restart finished lanes outside decode timing, dispatch profiling and capture.
+      const auto refill = [&](std::span<Lane> active) {
+        for (Lane &lane : active)
+          if (lane.finished) {
+            executor.end(lane.id);
+            prefill(executor, lane, promptOf(lane.stateLane), answer);
+            lane.finished = false;
+          }
+      };
+
       if (servingCheck) {
         // As a start that is Ready: every pipeline from here on is one a
         // request waits for. Lane w joins before width w's steps.
@@ -1009,7 +1002,7 @@ int main(int argc, char **argv) {
         for (uint32_t width = 1; width <= widths; ++width) {
           prefill(executor, lanes[width - 1], promptOf(width - 1), answer);
           const std::span<Lane> active(lanes.data(), width);
-          for (uint32_t rows = width; rows <= width * model::ExecutionLimits::targetVerifyRows; ++rows) {
+          for (uint32_t rows = width; rows <= model::ExecutionLimits::stepRows(width); ++rows) {
             model::RuntimeInstrumentation::forceStepRows(executor, rows);
             const uint64_t before = backend.pipelinesCreatedWhileServing();
             const CycleTiming timing = decodeCycle(backend, executor, active);
@@ -1018,12 +1011,7 @@ int main(int argc, char **argv) {
               std::printf("serving check B%u %u rows: %llu pipelines created while serving, the cycle %.2f ms\n",
                           width, rows, static_cast<unsigned long long>(made), timing.wallSeconds * 1e3);
             created += made;
-            for (Lane &lane : active)
-              if (lane.finished) {
-                executor.end(lane.id);
-                prefill(executor, lane, promptOf(lane.stateLane), answer);
-                lane.finished = false;
-              }
+            refill(active);
           }
         }
         std::printf("serving check: %llu pipelines created while serving over B1-B%u, every step's rows%s\n",
@@ -1057,18 +1045,7 @@ int main(int argc, char **argv) {
         std::printf("== prefill %zu rows: %.2f ms fused ==\n", prompt.size(), prefillFused * 1e3);
       }
 
-      // A cycle of the active lanes, then, untimed, the prompt again of each
-      // lane whose answer it ended.
-      const auto cycleOf = [&](std::span<Lane> active) {
-        const CycleTiming timing = decodeCycle(backend, executor, active);
-        for (Lane &lane : active)
-          if (lane.finished) {
-            executor.end(lane.id);
-            prefill(executor, lane, promptOf(lane.stateLane), answer);
-            lane.finished = false;
-          }
-        return timing;
-      };
+      const model::ExpertStore *experts = model.expertStore();
       auto profileWidth = [&](const char *title, std::span<Lane> active) {
         if (laneRows)
           model::RuntimeInstrumentation::forceStepRows(executor, *laneRows * static_cast<uint32_t>(active.size()));
@@ -1076,8 +1053,13 @@ int main(int argc, char **argv) {
         static_cast<void>(model::RuntimeInstrumentation::takeStepChoices(executor));
         answerCycles.clear();
         outputDigest = 0xcbf29ce484222325ULL;
-        for (uint32_t cycle = 0; cycle < cycles; ++cycle)
-          fused.push_back(cycleOf(active));
+        for (uint32_t cycle = 0; cycle < cycles; ++cycle) {
+          fused.push_back(decodeCycle(backend, executor, active));
+          refill(active);
+        }
+        // Attribute only the timed cycles. Replays, --experts and --census
+        // run more cycles and would inflate the per-cycle counts below.
+        const auto measured = experts ? experts->stats() : model::ExpertStoreStats{};
         std::printf("%s output digest %016llx\n", title, static_cast<unsigned long long>(outputDigest));
         if (stepLog)
           for (const AnswerCycle &answer : answerCycles)
@@ -1119,10 +1101,12 @@ int main(int argc, char **argv) {
                     wall * 1e3 / tokens);
         Table replayed;
         if (attribute) {
-          BackendInstrumentation::setDispatchProfiling(backend, true);
-          for (uint32_t cycle = 0; cycle < cycles; ++cycle)
-            static_cast<void>(cycleOf(active));
-          BackendInstrumentation::setDispatchProfiling(backend, false);
+          for (uint32_t cycle = 0; cycle < cycles; ++cycle) {
+            BackendInstrumentation::setDispatchProfiling(backend, true);
+            static_cast<void>(decodeCycle(backend, executor, active));
+            BackendInstrumentation::setDispatchProfiling(backend, false);
+            refill(active);
+          }
           const std::vector<metal::DispatchTiming> timings =
               BackendInstrumentation::takeDispatchProfile(backend);
           if (!dispatchList.empty()) {
@@ -1138,12 +1122,20 @@ int main(int argc, char **argv) {
           accumulate(replayed, timings);
           print(title, replayed, cycles, median.gpuSeconds);
         }
-        if (routedExperts) {
-          // The routed experts of one more cycle, from each visit's selection.
-          BackendInstrumentation::snapshotEvery(backend, "moe_route_select", 1);
-          static_cast<void>(cycleOf(active));
+        // Binding 0 of the verified grouping is the selected ids, seven
+        // before the last (lane rows). Prefetch predictions don't dispatch a verified grouping.
+        const auto routedCycle = [&] {
+          BackendInstrumentation::snapshotEvery(backend, "moe_group_routes_verified", 7);
+          static_cast<void>(decodeCycle(backend, executor, active));
           BackendInstrumentation::snapshotEvery(backend, {}, 0);
-          printExperts(title, routingOf(BackendInstrumentation::takeSnapshots(backend)));
+          uint32_t verifiedRows = 0;
+          for (uint32_t lane = 0; lane < active.size(); ++lane)
+            verifiedRows += model::RuntimeInstrumentation::lastVerifyRows(executor, lane);
+          return routingOf(BackendInstrumentation::takeSnapshots(backend), routesPerToken, verifiedRows);
+        };
+        if (routedExperts) {
+          printExperts(title, routedCycle());
+          refill(active);
         }
         if (census) {
           // Each captured cycle runs as usual, its MoE selections copied.
@@ -1151,15 +1143,14 @@ int main(int argc, char **argv) {
           std::vector<Routing> routing;
           for (uint32_t cycle = 0; cycle < censusCycles; ++cycle) {
             BackendInstrumentation::captureCommands(backend, true);
-            BackendInstrumentation::snapshotEvery(backend, "moe_route_select", 1);
-            static_cast<void>(cycleOf(active));
-            BackendInstrumentation::snapshotEvery(backend, {}, 0);
+            routing.push_back(routedCycle());
             BackendInstrumentation::captureCommands(backend, false);
             captured.push_back(BackendInstrumentation::takeCapturedCommands(backend));
-            routing.push_back(routingOf(BackendInstrumentation::takeSnapshots(backend)));
+            refill(active);
           }
           printCensus(backend, title, captured, routing, replayed, attribute ? cycles : 0, median.gpuSeconds);
         }
+        return measured;
       };
       // The streamed experts each width's cycles read (--expert-memory): per
       // cycle, the routed experts, those not resident and of them those read
@@ -1169,13 +1160,14 @@ int main(int argc, char **argv) {
       // end to the GPU's work after it), which tell what a cycle waits for
       // the SSD and for the round trips, and what of its read-ahead no load
       // took.
-      const model::ExpertStore *experts = model.expertStore();
       const auto profileExperts = [&](const std::string &width, std::span<Lane> active) {
         const model::ExpertStoreStats before = experts ? experts->stats() : model::ExpertStoreStats{};
-        profileWidth((width + " decode cycle").c_str(), active);
+        const auto after = profileWidth((width + " decode cycle").c_str(), active);
         if (!experts) return;
-        const model::ExpertStoreStats after = experts->stats();
-        const model::ExpertStoreStats::Use &u = after.uses[1], &b = before.uses[1];
+        // Latencies don't split by cycle: report the run's so far, this
+        // width's extra cycles included like the earlier widths'.
+        const model::ExpertStoreStats run = experts->stats();
+        const model::ExpertStoreStats::Use &u = after.uses[1], &b = before.uses[1], &r = run.uses[1];
         const double perCycle = 1.0 / cycles;
         const auto mean = [](const model::LatencyStats &stats) {
           return stats.count ? stats.totalMilliseconds / stats.count : 0.0;
@@ -1187,8 +1179,8 @@ int main(int argc, char **argv) {
                     (unsigned long long)(after.capBytes >> 20), (u.loads - b.loads) * perCycle,
                     (u.routed - b.routed) * perCycle, (u.read - b.read) * perCycle,
                     (u.prefetched - b.prefetched) * perCycle, (u.readAhead - b.readAhead) * perCycle,
-                    (u.readBytes - b.readBytes) * perCycle / (1 << 20), mean(u.work), u.work.p50Milliseconds,
-                    u.work.p95Milliseconds, mean(u.pickup), mean(u.resume));
+                    (u.readBytes - b.readBytes) * perCycle / (1 << 20), mean(r.work), r.work.p50Milliseconds,
+                    r.work.p95Milliseconds, mean(r.pickup), mean(r.resume));
       };
       profileExperts("B1", std::span<Lane>(&lanes[0], 1));
       // Add one lane at a time so M16 and M24 paths are measured too.
@@ -1198,23 +1190,35 @@ int main(int argc, char **argv) {
       }
 
       // A streamed table's stages and reads over the whole run (--ple-memory),
-      // which tell what reading its rows from its source costs.
+      // which tell what reading its rows from its source costs, and how many
+      // of the stages that read rows read them through the file cache
+      // (--ple-file-cache on or auto).
       if (const model::SparseRowStore *store = model.streamedTable()) {
         const model::SparseRowStats stats = store->stats();
         for (uint32_t use = 0; use < model::kSparseRowUses; ++use) {
           const model::SparseRowStats::Use &u = stats.uses[use];
           std::printf("table %s %s: %llu stages, %llu ids, %llu distinct, %llu hit, %llu read; stage mean %.3f "
-                      "p50 %.3f p95 %.3f p99 %.3f max %.3f ms\n",
+                      "p50 %.3f p95 %.3f p99 %.3f max %.3f ms; %llu of %llu reading stages (%.1f%%) and %llu rows "
+                      "read through the file cache\n",
                       stats.table.c_str(), use == 0 ? "prefill" : "decode", (unsigned long long)u.stages,
                       (unsigned long long)u.requestedRows, (unsigned long long)u.uniqueRows,
                       (unsigned long long)u.hitRows, (unsigned long long)u.readRows,
                       u.stage.count ? u.stage.totalMilliseconds / u.stage.count : 0.0, u.stage.p50Milliseconds,
-                      u.stage.p95Milliseconds, u.stage.p99Milliseconds, u.stage.maximumMilliseconds);
+                      u.stage.p95Milliseconds, u.stage.p99Milliseconds, u.stage.maximumMilliseconds,
+                      (unsigned long long)u.cachedStages, (unsigned long long)u.readStages,
+                      u.readStages ? 100.0 * double(u.cachedStages) / double(u.readStages) : 0.0,
+                      (unsigned long long)u.cachedReadRows);
         }
         std::printf("table %s reads: %llu bytes, %llu prefetched rows; a row's read p50 %.3f p95 %.3f p99 %.3f ms\n",
                     stats.table.c_str(), (unsigned long long)stats.readBytes,
                     (unsigned long long)stats.prefetchReadRows, stats.read.p50Milliseconds, stats.read.p95Milliseconds,
                     stats.read.p99Milliseconds);
+        if (const std::optional<model::CachedSpansStats> &spans = stats.fileCache)
+          std::printf("table %s file cache: %.1f MiB of its files, %s now; %llu samples of the host, "
+                      "%llu drops\n",
+                      stats.table.c_str(), double(spans->bytes) / double(1 << 20),
+                      spans->cached ? "cached" : "uncached", (unsigned long long)spans->samples,
+                      (unsigned long long)spans->drops);
       }
       for (uint32_t index = 0; index < widths; ++index)
         executor.end(lanes[index].id);

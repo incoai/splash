@@ -34,3 +34,6 @@ the API, the models Splash loads, its internals and the test suite.
   (`runtime/ops/`: operators and their kernel selection), and kernels
   (`runtime/metal/`, `*.metal`: Metal shaders and their ABI) follow.
 - `make architecture-check` enforces these; its exception lists only shrink.
+- What one threadgroup of a dispatch hands to another goes through
+  `coherent(device)` pointers on both sides, between the fences of
+  `kernels/common/split_reduce.h`; `make kernel-memory-check` enforces it.

@@ -12,6 +12,7 @@
 #include "LinearNumerics.hpp"
 #include "TestBuffers.hpp"
 #include "TestChecks.hpp"
+#include "TestLanes.hpp"
 #include "metal/MetalBackend.hpp"
 #include "metal/abi/DraftAttention.h"
 #include "metal/abi/ExecutionGeometry.h"
@@ -23,6 +24,7 @@
 #include <array>
 #include <bit>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <iostream>
@@ -80,7 +82,8 @@ constexpr float kScale = 0.08838834765F;
 // Qwen3.5-122B-A10B (32 query heads over 8 KV heads, the block seen whole):
 // one convolution kernel takes every hidden width. Then RadixArk's
 // Qwen4-35B-A3B draft (16 over 2, causal), and the other two pairings of
-// heads and causality, so every attention core instantiation runs.
+// heads and causality, so every attention core instantiation runs; and Muse
+// Glimmer's draft, 32 over 8 at 6656, whose q/k norms are of epsilon 1e-5.
 constexpr std::array kShapes{
     DraftAttentionShape{5120, 1280, 6144, 4096, 32, 8, 128},
     DraftAttentionShape{2560, 640, 6144, 4096, 32, 8, 128},
@@ -88,7 +91,8 @@ constexpr std::array kShapes{
     DraftAttentionShape{3072, 768, 6144, 4096, 32, 8, 128},
     DraftAttentionShape{2048, 512, 2560, 2048, 16, 2, 128, true},
     DraftAttentionShape{2048, 512, 2560, 2048, 16, 2, 128, false},
-    DraftAttentionShape{2048, 512, 6144, 4096, 32, 8, 128, true}};
+    DraftAttentionShape{2048, 512, 6144, 4096, 32, 8, 128, true},
+    DraftAttentionShape{6656, 1664, 6144, 4096, 32, 8, 128, false, SPLASH_RMS_EPSILON_E5}};
 
 // A shape's query groups, and the KV head whose keys and values group
 // `group`'s four query heads read.
@@ -101,8 +105,11 @@ constexpr uint64_t ringElementsOf(DraftAttentionShape shape) {
   return uint64_t{shape.kvHeads} * 2048 * kHeadDim;
 }
 
+using splash::test::checkedLanes;
+using splash::test::packedRows;
 using splash::test::rejects;
 using splash::test::require;
+using splash::test::tiled;
 
 class Random final {
 public:
@@ -125,6 +132,17 @@ MetalBuffer randomBfloat(MetalBackend &backend, uint64_t count, Random &random,
   for (uint64_t index = 0; index < count; ++index)
     values[index] = floatToBf16(random.unit());
   return buffer;
+}
+
+// Scales every `every`-th row of `width` values, from row `first` on, by
+// 2^-10: a head of such a row has a mean square of about 3e-7, below every
+// epsilon a norm is compiled for, so that its norm is the epsilon's and a
+// kernel that computed another's is off by half or more.
+void shrinkRows(const MetalBuffer &buffer, uint64_t width, uint64_t first, uint64_t every) {
+  auto *values = static_cast<uint16_t *>(buffer.contents());
+  for (uint64_t row = first; (row + 1) * width * 2 <= buffer.sizeBytes(); row += every)
+    for (uint64_t index = row * width; index < (row + 1) * width; ++index)
+      values[index] = floatToBf16(bf16ToFloat(values[index]) * 0x1p-10F);
 }
 
 // Reference for one lane and query group: every row attends to the ring
@@ -199,7 +217,7 @@ constexpr uint64_t attentionOffset(DraftAttentionShape shape, uint32_t group, ui
 }
 
 void runCase(MetalBackend &backend, uint32_t lanes, DraftAttentionShape shape,
-             const std::array<uint32_t, kLanes> &cacheLengths, uint32_t splits) {
+             const std::vector<uint32_t> &cacheLengths, uint32_t splits) {
   Random random(0x5eed0000ULL + cacheLengths[0]);
   const uint64_t ringElements = ringElementsOf(shape);
   // The grouped-queries tensor is sized by the plan so the split partials
@@ -214,7 +232,7 @@ void runCase(MetalBackend &backend, uint32_t lanes, DraftAttentionShape shape,
   // past the ring, but a masked NaN value still reaches its row as
   // 0 x NaN, which the finiteness check below rejects.
   const uint64_t tailElements = uint64_t{128} * kHeadDim;
-  for (uint32_t lane = 0; lane < kLanes; ++lane) {
+  for (uint32_t lane = 0; lane < lanes; ++lane) {
     keys.push_back(randomBfloat(backend, ringElements + tailElements, random,
                                 "draft keys"));
     values.push_back(randomBfloat(backend, ringElements + tailElements, random,
@@ -234,10 +252,11 @@ void runCase(MetalBackend &backend, uint32_t lanes, DraftAttentionShape shape,
       static_cast<const uint16_t *>(queries.contents()) +
           uint64_t{lanes} * kRows * shape.attentionSize);
 
+  const DraftAttentionPlan plan = DraftAttention::plan(shape, lanes, splits);
+  MetalBuffer lengths = backend.allocateBuffer(sizeof(DraftAttentionBatchParams), BufferStorage::Shared, "lengths");
+  DraftAttention::writeLengths(lengths, std::span(cacheLengths).first(lanes), plan);
   CommandGraph graph;
-  DraftAttention::addDecode(graph,
-      {queries, keys, values, queryKeys, queryValues},
-      std::span(cacheLengths).first(lanes), DraftAttention::plan(shape, lanes, splits));
+  DraftAttention::addDecode(graph, {queries, laneTable({keys, values}), queryKeys, queryValues}, lengths, plan);
   const auto dispatches = graph.dispatches();
   require(dispatches.size() == 2 &&
               dispatches[0].threadgroups.x == groupsOf(shape) &&
@@ -247,18 +266,15 @@ void runCase(MetalBackend &backend, uint32_t lanes, DraftAttentionShape shape,
               dispatches[1].threadgroups.y == lanes &&
               dispatches[1].threadgroups.z == 1,
           "draft attention core dispatch changed");
+  // The split reaches each lane's key ring, then its value ring, through a
+  // table it reads after the attention's parameters.
+  const auto &rings = dispatches[0].addresses;
+  require(!rings.writes && rings.index == dispatches[0].buffers.size() && rings.buffers->size() == 2 * lanes,
+          "draft attention does not read a table of its lanes' rings after its parameters");
+  for (uint32_t lane = 0; lane < lanes; ++lane)
+    require((*rings.buffers)[2 * lane].sameView(keys[lane]) && (*rings.buffers)[2 * lane + 1].sameView(values[lane]),
+            "draft attention's table does not hold each lane's key ring, then its value ring");
   static_cast<void>(backend.submitCommandAsync(dispatches).wait());
-  // A cache length for each of the plan's lanes, no fewer.
-  CommandGraph mismatched;
-  rejects(
-      [&] {
-        DraftAttention::addDecode(mismatched,
-            {queries, keys, values, queryKeys, queryValues},
-            std::span(cacheLengths).first(lanes - 1),
-            DraftAttention::plan(shape, lanes, splits));
-      },
-      "invalid draft attention geometry", "fewer cache lengths than lanes were accepted");
-  require(mismatched.empty(), "mismatched cache lengths encoded a graph");
 
   const auto *output = static_cast<const uint16_t *>(queries.contents());
   std::vector<float> reference(uint64_t{kGroupRows} * kHeadDim);
@@ -302,9 +318,142 @@ void runCase(MetalBackend &backend, uint32_t lanes, DraftAttentionShape shape,
   }
 }
 
+// The draft's inputs of the step after a verify (DraftAttention::addAhead):
+// each lane's verify block's positions from its start plus the rows it
+// retained, its draft block's tokens its anchor, the last token it retained
+// by its lane rows, then the mask token (the mask token alone for a lane that
+// retained none), and the attention's parameters with each lane's cache
+// length, byte for byte those the host writes (DraftAttention::writeLengths),
+// the lanes past the step's untouched; and the attention over the lengths the
+// GPU wrote, bitwise the one over the host's.
+void aheadCase(MetalBackend &backend, uint32_t lanes, DraftAttentionShape shape,
+               const std::vector<uint32_t> &starts, const std::vector<uint32_t> &retained, uint32_t splits) {
+  constexpr uint32_t kMaskToken = 248077;
+  Random random(0xa11ead00ULL + starts[0] + retained[0]);
+  const DraftAttentionPlan plan = DraftAttention::plan(shape, lanes, splits);
+  // Every lane's rows of a step, an unaligned first row each.
+  std::vector<LaneRows> layout;
+  for (uint32_t lane = 0; lane < lanes; ++lane)
+    layout.push_back({lane * kRopeRows + lane % 3, kRopeRows - lane % 3});
+  MetalBuffer laneRows = laneRowsBuffer(backend, layout);
+  const uint32_t outputRows = kLanes * kRopeRows + 8;
+  MetalBuffer outputTokens = backend.allocateBuffer(outputRows * sizeof(uint32_t), BufferStorage::Shared, "outputs");
+  auto *output = static_cast<uint32_t *>(outputTokens.contents());
+  for (uint32_t row = 0; row < outputRows; ++row) output[row] = static_cast<uint32_t>((random.unit() + 1.0F) * 120000.0F);
+  MetalBuffer counts = backend.allocateBuffer(lanes * sizeof(uint32_t), BufferStorage::Shared, "retained");
+  std::copy_n(retained.begin(), lanes, static_cast<uint32_t *>(counts.contents()));
+  MetalBuffer tokens = backend.allocateBuffer(lanes * kRows * sizeof(uint32_t), BufferStorage::Shared, "tokens");
+  MetalBuffer positions =
+      backend.allocateBuffer(lanes * kRopeRows * sizeof(uint32_t), BufferStorage::Shared, "positions");
+  MetalBuffer lengths =
+      backend.allocateBuffer(sizeof(DraftAttentionBatchParams), BufferStorage::Shared, "lengths");
+  for (const MetalBuffer *stale : {&tokens, &positions, &lengths})
+    std::memset(stale->contents(), 0xa5, stale->sizeBytes());
+
+  // Two copies of the same attention inputs: one over the lengths the GPU
+  // writes, one over the lengths the host writes.
+  const uint64_t ringElements = ringElementsOf(shape);
+  std::vector<MetalBuffer> keys, values;
+  for (uint32_t lane = 0; lane < lanes; ++lane) {
+    keys.push_back(randomBfloat(backend, ringElements, random, "draft keys"));
+    values.push_back(randomBfloat(backend, ringElements, random, "draft values"));
+  }
+  const LaneTable rings = laneTable({keys, values});
+  MetalBuffer queryKeys = randomBfloat(backend, uint64_t{lanes} * shape.kvHeads * kRows * kHeadDim, random, "qk");
+  MetalBuffer queryValues = randomBfloat(backend, uint64_t{lanes} * shape.kvHeads * kHeadDim * kRows, random, "qv");
+  const uint64_t queryBytes = plan.workspace().groupedQueriesBytes;
+  MetalBuffer ahead = randomBfloat(backend, queryBytes / 2, random, "draft queries");
+  MetalBuffer given = backend.allocateBuffer(queryBytes, BufferStorage::Shared, "draft queries given");
+  std::memcpy(given.contents(), ahead.contents(), queryBytes);
+
+  CommandGraph graph;
+  DraftAttention::addAhead(graph, counts, laneRows, outputTokens, tokens, positions, lengths,
+                           std::span(starts).first(lanes), kMaskToken, plan);
+  DraftAttention::addDecode(graph, {ahead, rings, queryKeys, queryValues}, lengths, plan);
+  std::array<uint32_t, kLanes> cacheLengths{};
+  for (uint32_t lane = 0; lane < lanes; ++lane) cacheLengths[lane] = starts[lane] + retained[lane];
+  MetalBuffer hostLengths =
+      backend.allocateBuffer(sizeof(DraftAttentionBatchParams), BufferStorage::Shared, "host lengths");
+  std::memset(hostLengths.contents(), 0xa5, hostLengths.sizeBytes());
+  DraftAttention::writeLengths(hostLengths, std::span(cacheLengths).first(lanes), plan);
+  DraftAttention::addDecode(graph, {given, rings, queryKeys, queryValues}, hostLengths, plan);
+  static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
+
+  const auto *written = static_cast<const uint32_t *>(tokens.contents());
+  const auto *rows = static_cast<const uint32_t *>(positions.contents());
+  const auto *params = static_cast<const DraftAttentionBatchParams *>(lengths.contents());
+  require(params->value_stride == kWindow && params->lanes == lanes && params->splits == splits,
+          "a draft step ahead wrote other attention parameters");
+  for (uint32_t lane = 0; lane < kLanes; ++lane) {
+    if (lane >= lanes) {
+      require(params->cache_length[lane] == 0xa5a5a5a5u, "a draft step ahead wrote a lane past its own");
+      continue;
+    }
+    const uint32_t start = starts[lane] + retained[lane];
+    require(params->cache_length[lane] == start, "a draft step ahead wrote the wrong cache length");
+    for (uint32_t row = 0; row < kRopeRows; ++row)
+      require(rows[lane * kRopeRows + row] == start + row, "a draft step ahead wrote the wrong positions");
+    const uint32_t anchor =
+        retained[lane] ? output[layout[lane].first + retained[lane] - 1] : kMaskToken;
+    require(written[lane * kRows] == anchor, "a draft step ahead wrote the wrong anchor");
+    for (uint32_t row = 1; row < kRows; ++row)
+      require(written[lane * kRows + row] == kMaskToken, "a draft step ahead wrote the wrong block token");
+  }
+  require(std::memcmp(params, hostLengths.contents(),
+                      offsetof(DraftAttentionBatchParams, cache_length) + lanes * sizeof(uint32_t)) == 0,
+          "a draft step ahead wrote other attention parameters than the host writes");
+  require(std::memcmp(ahead.contents(), given.contents(), uint64_t{lanes} * kRows * shape.attentionSize * 2) == 0,
+          "the draft attention over lengths the GPU wrote differs from the one over the host's");
+}
+
+// The attention's parameters the host writes (DraftAttention::writeLengths)
+// over stale bytes: the window, the plan's lanes and splits, and each lane's
+// cache length. A count of lengths other than the plan's lanes, a length past
+// the context limit and a buffer short of the parameters are refused before a
+// byte is written, and a buffer the host cannot see is refused.
+void hostLengths(MetalBackend &backend, DraftAttentionShape shape) {
+  MetalBuffer lengths = backend.allocateBuffer(sizeof(DraftAttentionBatchParams), BufferStorage::Shared, "lengths");
+  const std::vector<uint32_t> cacheLengths =
+      tiled(std::array<uint32_t, 8>{SPLASH_MAXIMUM_CONTEXT_TOKENS, 0, 2047, 2048, 6000, 1, 8191, 300}, kLanes);
+  const auto *params = static_cast<const DraftAttentionBatchParams *>(lengths.contents());
+  for (const uint32_t lanes : checkedLanes(kLanes))
+    for (const uint32_t splits : kSplitCounts) {
+      std::memset(lengths.contents(), 0xa5, lengths.sizeBytes());
+      DraftAttention::writeLengths(lengths, std::span(cacheLengths).first(lanes),
+                                   DraftAttention::plan(shape, lanes, splits));
+      require(params->value_stride == kWindow && params->lanes == lanes && params->splits == splits,
+              "the host wrote other attention parameters");
+      for (uint32_t lane = 0; lane < lanes; ++lane)
+        require(params->cache_length[lane] == cacheLengths[lane], "the host wrote the wrong cache lengths");
+    }
+  const DraftAttentionPlan plan = DraftAttention::plan(shape, 3, kSplits);
+  std::memset(lengths.contents(), 0xa5, lengths.sizeBytes());
+  const std::vector<uint8_t> stale(static_cast<const uint8_t *>(lengths.contents()),
+                                   static_cast<const uint8_t *>(lengths.contents()) + lengths.sizeBytes());
+  rejects([&] { DraftAttention::writeLengths(lengths, std::span(cacheLengths).first(2), plan); },
+          "invalid draft attention geometry", "fewer cache lengths than lanes were accepted");
+  rejects([&] { DraftAttention::writeLengths(lengths, std::span(cacheLengths).first(4), plan); },
+          "invalid draft attention geometry", "more cache lengths than lanes were accepted");
+  const std::array<uint32_t, 3> past{0, SPLASH_MAXIMUM_CONTEXT_TOKENS + 1, 0};
+  rejects([&] { DraftAttention::writeLengths(lengths, past, plan); }, "draft attention cache length exceeds limit",
+          "a cache length past the context limit was accepted");
+  rejects(
+      [&] {
+        DraftAttention::writeLengths(backend.view(lengths, 0, sizeof(DraftAttentionBatchParams) - 4),
+                                     std::span(cacheLengths).first(3), plan);
+      },
+      "draft attention lengths buffer holds", "a lengths buffer one element short was accepted");
+  require(std::memcmp(lengths.contents(), stale.data(), stale.size()) == 0,
+          "a refused write of the attention's parameters wrote some");
+  const MetalBuffer device =
+      backend.allocateBuffer(sizeof(DraftAttentionBatchParams), BufferStorage::Private, "device lengths");
+  rejects([&] { DraftAttention::writeLengths(device, std::span(cacheLengths).first(3), plan); },
+          "draft attention lengths are not visible to the host", "a private lengths buffer was written");
+}
+
 void planGeometry() {
   for (const auto shape : kShapes) {
-    for (uint32_t lanes = 1; lanes <= kLanes; ++lanes) {
+    for (const uint32_t lanes : checkedLanes(kLanes)) {
       const uint64_t rows = uint64_t{lanes} * kRows;
       for (const uint32_t splits : kSplitCounts) {
       const auto plan = DraftAttention::plan(shape, lanes, splits);
@@ -333,6 +482,16 @@ void planGeometry() {
   rejects([&] { (void)DraftAttention::plan(unsupported, 1, kSplits); },
           "unsupported compiled draft attention shape",
           "a draft shape without a compiled kernel was accepted");
+  // The q/k norms' epsilon is one their kernels are compiled for: 1e-5 for
+  // the first pair of heads alone, and no other but SPLASH_RMS_EPSILON.
+  for (const auto &[shape, epsilon] :
+       {std::pair{kShapes[4], SPLASH_RMS_EPSILON_E5}, std::pair{kShapes[0], SPLASH_RMS_EPSILON_E8},
+        std::pair{kShapes[0], 1e-7}}) {
+    auto other = shape;
+    other.epsilon = epsilon;
+    rejects([&] { (void)DraftAttention::plan(other, 1, kSplits); }, "unsupported compiled draft attention shape",
+            "a draft whose q/k norms no kernel computes was accepted");
+  }
   // Head pairs the kernels are not built for, with widths that agree with
   // their heads: 16 over 8, 32 over 2 and 8 over 2.
   for (const auto &[query, kv] : std::array<std::pair<uint32_t, uint32_t>, 3>{{{16, 8}, {32, 2}, {8, 2}}}) {
@@ -381,6 +540,8 @@ void surroundingPhases(MetalBackend &backend, DraftAttentionShape shape,
 
   Random random(0x5eed1234 + shape.hiddenSize + lanes);
   const auto qkv = randomBfloat(backend, workspace.qkvBytes / 2, random, "QKV");
+  // Each lane's last row is tiny, where the epsilon makes its heads' norms.
+  shrinkRows(qkv, shape.qkvSize, kRows - 1, kRows);
   const auto queries = allocate(workspace.groupedQueriesBytes);
   const auto queryKeys = allocate(workspace.queryKeysBytes);
   const auto queryValues = allocate(workspace.queryValuesBytes);
@@ -446,8 +607,13 @@ void surroundingPhases(MetalBackend &backend, DraftAttentionShape shape,
   require(std::equal(originalQkv.begin(), originalQkv.end(),
                      static_cast<const uint16_t *>(qkv.contents())),
           "draft prepare wrote its QKV input");
-  // Every query and key head RMS-normalized (unit norm weights), rounded to
-  // bf16 and rotated, and every value head copied. A rotated value is within
+  require(graph.dispatches()[0].pipelineName ==
+              std::string("draft_attention_qkv") + (shape.queryHeads == 16 ? "_q16kv2" : "") +
+                  (shape.epsilon == SPLASH_RMS_EPSILON ? "" : "_e5"),
+          "draft prepare runs another head pair's kernel, or another epsilon's");
+  // Every query and key head RMS-normalized by the shape's epsilon (unit norm
+  // weights), rounded to bf16 and rotated, and every value head copied. A
+  // rotated value is within
   // an ulp of the fp64 rotation of the bf16-rounded norms plus an ulp of the
   // larger input, which covers fp32 rounding a norm to its other neighbour.
   const uint32_t kPacked = shape.qkvSize, kAttention = shape.attentionSize, kKvHeads = shape.kvHeads;
@@ -466,7 +632,7 @@ void surroundingPhases(MetalBackend &backend, DraftAttentionShape shape,
         double squares = 0;
         for (uint32_t d = 0; d < kHeadDim; ++d)
           squares += double(bf16ToFloat(source[d])) * bf16ToFloat(source[d]);
-        const double inverse = 1 / std::sqrt(squares / kHeadDim + SPLASH_RMS_EPSILON);
+        const double inverse = 1 / std::sqrt(squares / kHeadDim + shape.epsilon);
         for (uint32_t d = 0; d < kPairs; ++d) {
           const double first = bf16ToFloat(
               floatToBf16(float(bf16ToFloat(source[d]) * inverse)));
@@ -505,12 +671,12 @@ void surroundingPhases(MetalBackend &backend, DraftAttentionShape shape,
   const auto ring = allocate(ringBytes);
   auto *const empty = static_cast<uint16_t *>(ring.contents());
   std::fill_n(empty, ringBytes / 2, uint16_t{0x7FC0});
-  std::array<MetalBuffer, kLanes> rings;
-  rings.fill(ring);
-  const std::array<uint32_t, kLanes> lengths{};
+  const std::vector<MetalBuffer> rings(lanes, ring);
+  const std::array<uint32_t, kLanes> cacheLengths{};
+  const auto lengths = allocate(sizeof(DraftAttentionBatchParams));
+  DraftAttention::writeLengths(lengths, std::span(cacheLengths).first(lanes), plan);
   CommandGraph attention;
-  DraftAttention::addDecode(attention, {queries, rings, rings, queryKeys, queryValues},
-                            std::span(lengths).first(lanes), plan);
+  DraftAttention::addDecode(attention, {queries, laneTable({rings, rings}), queryKeys, queryValues}, lengths, plan);
   static_cast<void>(backend.submitCommandAsync(attention.dispatches()).wait());
   require(preparedKeys == snapshot(queryKeys, workspace.queryKeysBytes) &&
               preparedValues == snapshot(queryValues, workspace.queryValuesBytes),
@@ -533,12 +699,13 @@ void surroundingPhases(MetalBackend &backend, DraftAttentionShape shape,
     }
 }
 
-// The context writers against a CPU ring: a row's key is RMS-normalized,
-// scaled by the key norm and rotated, its value copied, into slot
-// position % 2048 of each KV head's ring (keys [head][slot][dim], values
-// [head][dim][slot]); every other slot keeps its bits. The prefill writes
-// its rows from a start position, the commit each lane's retained verify
-// rows (at most eight). The buffers hold exactly what the writers read.
+// The context writers against a CPU ring: a row's key is RMS-normalized by
+// the shape's epsilon, scaled by the key norm and rotated, its value copied,
+// into slot position % 2048 of each KV head's ring (keys [head][slot][dim],
+// values [head][dim][slot]); every other slot keeps its bits. The prefill
+// writes its rows from a start position, the commit each lane's retained
+// verify rows (at most eight). Every third row is tiny, where the epsilon
+// makes its keys' norms. The buffers hold exactly what the writers read.
 void contextWriters(MetalBackend &backend, DraftAttentionShape shape) {
   // A context row holds its keys, then its values.
   const uint32_t kKvHeads = shape.kvHeads, kRowWidth = shape.qkvSize - shape.attentionSize, kKeyColumn = 0,
@@ -583,7 +750,7 @@ void contextWriters(MetalBackend &backend, DraftAttentionShape shape) {
         for (uint32_t d = 0; d < kHeadDim; ++d)
           square += bf16ToFloat(key[d]) * bf16ToFloat(key[d]);
         const float inverse =
-            1.0F / std::sqrt(square / kHeadDim + float(SPLASH_RMS_EPSILON));
+            1.0F / std::sqrt(square / kHeadDim + float(shape.epsilon));
         std::array<float, kHeadDim> normalized;
         for (uint32_t d = 0; d < kHeadDim; ++d)
           normalized[d] = bf16ToFloat(
@@ -620,6 +787,7 @@ void contextWriters(MetalBackend &backend, DraftAttentionShape shape) {
   constexpr uint32_t kTokens = 37, kStart = 6130;
   const MetalBuffer kv = randomBfloat(backend, uint64_t{kTokens} * kRowWidth,
                                       random, "draft context kv");
+  shrinkRows(kv, kRowWidth, 1, 3);
   const MetalBuffer ropeCos = table(kTokens, false),
                     ropeSin = table(kTokens, true);
   const MetalBuffer keys = ring(), values = ring();
@@ -640,22 +808,30 @@ void contextWriters(MetalBackend &backend, DraftAttentionShape shape) {
   const MetalBuffer laneKv =
       randomBfloat(backend, uint64_t{kCommitLanes} * kRows * kRowWidth, random,
                    "draft lane kv");
+  shrinkRows(laneKv, kRowWidth, 1, 3);
   const MetalBuffer laneCos = table(kCommitLanes * kRopeRows, false),
                     laneSin = table(kCommitLanes * kRopeRows, true);
   MetalBuffer retainedRows = backend.allocateBuffer(
       sizeof(retainedMasks), BufferStorage::Shared, "draft retained rows");
   std::memcpy(retainedRows.contents(), retainedMasks, sizeof(retainedMasks));
-  std::array<MetalBuffer, kLanes> laneKeys, laneValues;
-  for (uint32_t lane = 0; lane < kLanes; ++lane) {
-    laneKeys[lane] = lane < kCommitLanes ? ring() : laneKeys[0];
-    laneValues[lane] = lane < kCommitLanes ? ring() : laneValues[0];
+  std::vector<MetalBuffer> laneKeys, laneValues;
+  for (uint32_t lane = 0; lane < kCommitLanes; ++lane) {
+    laneKeys.push_back(ring());
+    laneValues.push_back(ring());
   }
+  const LaneTable laneRings = laneTable({laneKeys, laneValues});
   const std::array<LaneRows, kCommitLanes> blocks{{{0, kRows}, {kRows, kRows}, {2 * kRows, kRows}}};
   const MetalBuffer laneRows = laneRowsBuffer(backend, blocks);
   CommandGraph commit;
   DraftAttention::addContextCommit(commit, laneKv, keyNorm, laneCos, laneSin,
-                                   laneKeys, laneValues, retainedRows, laneRows,
-                                   starts, stepOf(blocks), shape);
+                                   laneRings, retainedRows, laneRows, starts,
+                                   stepOf(blocks), shape);
+  // The commit reaches each lane's rings through a table it writes after its
+  // parameters.
+  const auto &written = commit.dispatches().back().addresses;
+  require(written.writes && written.index == commit.dispatches().back().buffers.size() + 1 &&
+              written.buffers == laneRings,
+          "the context commit does not write its lanes' rings through a table after its parameters");
   static_cast<void>(backend.submitCommandAsync(commit.dispatches()).wait());
   for (uint32_t lane = 0; lane < kCommitLanes; ++lane)
     check(laneKeys[lane], laneValues[lane],
@@ -676,9 +852,9 @@ void contextWriters(MetalBackend &backend, DraftAttentionShape shape) {
     rejects(
         [&] {
           DraftAttention::addContextCommit(invalid, laneKv, keyNorm, laneCos,
-                                           laneSin, laneKeys, laneValues,
-                                           retainedRows, laneRows, positions,
-                                           stepOf(blocks), shape);
+                                           laneSin, laneRings, retainedRows,
+                                           laneRows, positions, stepOf(blocks),
+                                           shape);
         },
         "invalid draft batch width",
         "a context commit of no lanes or more than a batch was accepted");
@@ -688,20 +864,21 @@ void contextWriters(MetalBackend &backend, DraftAttentionShape shape) {
 
 // Lanes whose rows of a step hold different row counts, packed one after
 // another among the context rows (5, 8, 1 and 6 rows from rows 0, 5, 13 and
-// 14), commit their retained rows (the first 4, all 8, the 1, and 9 clamped
-// to 6) as each lane does alone from row 0: the same rings, bit for bit. A
-// lane's RoPE rows are its verify block's, SPLASH_TARGET_VERIFY_ROWS a lane,
-// whichever rows it holds.
+// 14, then 3, 2, 7 and 4, in turn), commit their retained rows (the first 4,
+// all 8, the 1, and 9 clamped to 6) as each lane does alone from row 0: the
+// same rings, bit for bit. A lane's RoPE rows are its verify block's,
+// SPLASH_TARGET_VERIFY_ROWS a lane, whichever rows it holds.
 void packedContextCommit(MetalBackend &backend, DraftAttentionShape shape) {
   const uint32_t kRowWidth = shape.qkvSize - shape.attentionSize;
   constexpr uint16_t kUntouched = 0xC2C2;
   const uint64_t ringElements = ringElementsOf(shape);
   Random random(0x7061636bULL + shape.hiddenSize + shape.qkvSize);
-  const std::array<LaneRows, kLanes> packed{{{0, 5}, {5, 8}, {13, 1}, {14, 6}, {20, 3}, {23, 2}, {25, 7}, {32, 4}}};
-  const std::array<uint32_t, kLanes> starts{2044, 0, 4101, 300, 6140, 17, 1023, 8190},
-      retained{0xF, 0xFF, 0x1, 0x1FF, 0x7, 0x3, 0x7F, 0xF};
+  const std::vector<LaneRows> packed = packedRows(tiled(std::array<uint32_t, 8>{5, 8, 1, 6, 3, 2, 7, 4}, kLanes));
+  const std::vector<uint32_t> starts = tiled(std::array<uint32_t, 8>{2044, 0, 4101, 300, 6140, 17, 1023, 8190}, kLanes);
+  const std::vector<uint32_t> retained =
+      tiled(std::array<uint32_t, 8>{0xF, 0xFF, 0x1, 0x1FF, 0x7, 0x3, 0x7F, 0xF}, kLanes);
   const MetalBuffer keyNorm = randomBfloat(backend, kHeadDim, random, "draft key norm");
-  const MetalBuffer kv = randomBfloat(backend, uint64_t{36} * kRowWidth, random, "draft packed kv");
+  const MetalBuffer kv = randomBfloat(backend, rowsEnd(packed) * kRowWidth, random, "draft packed kv");
   const auto table = [&](bool sine) {
     const uint64_t count = uint64_t{kLanes} * kRopeRows * kHeadDim / 2;
     MetalBuffer result = backend.allocateBuffer(count * sizeof(float), BufferStorage::Shared, "draft rope");
@@ -719,21 +896,21 @@ void packedContextCommit(MetalBackend &backend, DraftAttentionShape shape) {
     return result;
   };
   const auto rings = [&](uint32_t count) {
-    std::array<MetalBuffer, kLanes> result;
-    for (uint32_t lane = 0; lane < kLanes; ++lane)
-      result[lane] = lane < count ? buffer(ringElements * 2, nullptr) : result[0];
+    std::vector<MetalBuffer> result;
+    for (uint32_t lane = 0; lane < count; ++lane) result.push_back(buffer(ringElements * 2, nullptr));
     return result;
   };
-  const std::array<MetalBuffer, kLanes> keys = rings(kLanes), values = rings(kLanes);
+  const std::vector<MetalBuffer> keys = rings(kLanes), values = rings(kLanes);
   CommandGraph commit;
-  DraftAttention::addContextCommit(commit, kv, keyNorm, ropeCos, ropeSin, keys, values,
-                                   buffer(sizeof(retained), retained.data()), laneRowsBuffer(backend, packed), starts,
+  DraftAttention::addContextCommit(commit, kv, keyNorm, ropeCos, ropeSin, laneTable({keys, values}),
+                                   buffer(retained.size() * sizeof(uint32_t), retained.data()),
+                                   laneRowsBuffer(backend, packed), starts,
                                    stepOf(packed), shape);
   static_cast<void>(backend.submitCommandAsync(commit.dispatches()).wait());
   const uint64_t ropeLaneBytes = uint64_t{kRopeRows} * kHeadDim / 2 * sizeof(float);
   for (uint32_t lane = 0; lane < kLanes; ++lane) {
     const LaneRows block = packed[lane];
-    const std::array<MetalBuffer, kLanes> laneKeys = rings(1), laneValues = rings(1);
+    const std::vector<MetalBuffer> laneKeys = rings(1), laneValues = rings(1);
     const std::array<LaneRows, 1> own{{{0, block.rows}}};
     CommandGraph alone;
     DraftAttention::addContextCommit(
@@ -741,8 +918,8 @@ void packedContextCommit(MetalBackend &backend, DraftAttentionShape shape) {
         buffer(uint64_t{block.rows} * kRowWidth * 2,
                static_cast<const uint16_t *>(kv.contents()) + uint64_t{block.first} * kRowWidth),
         keyNorm, buffer(ropeLaneBytes, static_cast<const uint8_t *>(ropeCos.contents()) + lane * ropeLaneBytes),
-        buffer(ropeLaneBytes, static_cast<const uint8_t *>(ropeSin.contents()) + lane * ropeLaneBytes), laneKeys,
-        laneValues, buffer(sizeof(uint32_t), &retained[lane]), laneRowsBuffer(backend, own),
+        buffer(ropeLaneBytes, static_cast<const uint8_t *>(ropeSin.contents()) + lane * ropeLaneBytes),
+        laneTable({laneKeys, laneValues}), buffer(sizeof(uint32_t), &retained[lane]), laneRowsBuffer(backend, own),
         std::span(starts).subspan(lane, 1), stepOf(own), shape);
     static_cast<void>(backend.submitCommandAsync(alone.dispatches()).wait());
     require(std::memcmp(keys[lane].contents(), laneKeys[0].contents(), ringElements * 2) == 0 &&
@@ -766,9 +943,9 @@ void packedContextCommit(MetalBackend &backend, DraftAttentionShape shape) {
   constexpr std::array<uint32_t, 4> path{0, 2, 5, 6};
   const std::array<uint32_t, 2> pathMasks{0b1, 0b1100101};
   const std::array<LaneRows, 2> tree{{{0, 3}, {3, 8}}};
-  const std::array<MetalBuffer, kLanes> pathKeys = rings(2), pathValues = rings(2);
+  const std::vector<MetalBuffer> pathKeys = rings(2), pathValues = rings(2);
   CommandGraph followed;
-  DraftAttention::addContextCommit(followed, kv, keyNorm, ropeCos, ropeSin, pathKeys, pathValues,
+  DraftAttention::addContextCommit(followed, kv, keyNorm, ropeCos, ropeSin, laneTable({pathKeys, pathValues}),
                                    buffer(sizeof(pathMasks), pathMasks.data()), laneRowsBuffer(backend, tree),
                                    std::span(starts).first(2), stepOf(tree), shape);
   static_cast<void>(backend.submitCommandAsync(followed.dispatches()).wait());
@@ -778,15 +955,15 @@ void packedContextCommit(MetalBackend &backend, DraftAttentionShape shape) {
                 static_cast<const uint16_t *>(kv.contents()) + uint64_t{tree[1].first + path[i]} * kRowWidth,
                 kRowWidth * 2);
   const uint32_t prefix = (1u << path.size()) - 1;
-  const std::array<MetalBuffer, kLanes> chainKeys = rings(1), chainValues = rings(1);
+  const std::vector<MetalBuffer> chainKeys = rings(1), chainValues = rings(1);
   const std::array<LaneRows, 1> contiguous{{{0, uint32_t(path.size())}}};
   CommandGraph chain;
   DraftAttention::addContextCommit(
       chain, buffer(gathered.size() * 2, gathered.data()), keyNorm,
       buffer(ropeLaneBytes, static_cast<const uint8_t *>(ropeCos.contents()) + ropeLaneBytes),
-      buffer(ropeLaneBytes, static_cast<const uint8_t *>(ropeSin.contents()) + ropeLaneBytes), chainKeys, chainValues,
-      buffer(sizeof(prefix), &prefix), laneRowsBuffer(backend, contiguous), std::span(starts).subspan(1, 1),
-      stepOf(contiguous), shape);
+      buffer(ropeLaneBytes, static_cast<const uint8_t *>(ropeSin.contents()) + ropeLaneBytes),
+      laneTable({chainKeys, chainValues}), buffer(sizeof(prefix), &prefix), laneRowsBuffer(backend, contiguous),
+      std::span(starts).subspan(1, 1), stepOf(contiguous), shape);
   static_cast<void>(backend.submitCommandAsync(chain.dispatches()).wait());
   require(std::memcmp(pathKeys[1].contents(), chainKeys[0].contents(), ringElements * 2) == 0 &&
               std::memcmp(pathValues[1].contents(), chainValues[0].contents(), ringElements * 2) == 0 &&
@@ -1058,12 +1235,10 @@ void bufferExtents(MetalBackend &backend, DraftAttentionShape shape) {
                                  DraftAttention::addPrepare(graph, {b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]},
                                                             plan);
                                });
-  // Every lane's rings follow the query rows and current keys and values; a
-  // batch binds a ring for each of its lanes, those past the plan's unread.
+  // Every lane's key rings, then its value rings, follow the query rows and
+  // current keys and values: a table of the plan's lanes.
   const auto rings = [](const Buffers &b, size_t first) {
-    std::array<MetalBuffer, kLanes> result;
-    for (uint32_t lane = 0; lane < kLanes; ++lane) result[lane] = b[first + std::min(lane, lanes - 1)];
-    return result;
+    return laneTable({std::span(b).subspan(first, lanes), std::span(b).subspan(first + lanes, lanes)});
   };
   std::vector<splash::test::BufferExtent> extents{
       {0, queryRows + uint64_t{lanes} * groupsOf(shape) * kSplits * kPartialBytes, 4, "draft grouped queries"},
@@ -1073,9 +1248,9 @@ void bufferExtents(MetalBackend &backend, DraftAttentionShape shape) {
     extents.push_back({3 + lane, ring, 2, "draft key ring"});
     extents.push_back({3 + lanes + lane, ring, 2, "draft value ring"});
   }
-  const std::array<uint32_t, lanes> lengths{0, 2047, 6000};
+  extents.push_back({3 + 2 * lanes, sizeof(DraftAttentionBatchParams), 4, "draft attention lengths"});
   splash::test::requireExtents(backend, extents, [&](CommandGraph &graph, const Buffers &b) {
-    DraftAttention::addDecode(graph, {b[0], rings(b, 3), rings(b, 3 + lanes), b[1], b[2]}, lengths, plan);
+    DraftAttention::addDecode(graph, {b[0], rings(b, 3), b[1], b[2]}, b[3 + 2 * lanes], plan);
   });
   splash::test::requireExtents(backend,
                                Extents{{0, contextTokens * contextRow, 2, "draft context K/V"},
@@ -1100,8 +1275,8 @@ void bufferExtents(MetalBackend &backend, DraftAttentionShape shape) {
   }
   const std::array<uint32_t, lanes> starts{2044, 0, 4101};
   splash::test::requireExtents(backend, extents, [&](CommandGraph &graph, const Buffers &b) {
-    DraftAttention::addContextCommit(graph, b[0], b[1], b[2], b[3], rings(b, 6), rings(b, 6 + lanes), b[4], b[5],
-                                     starts, {lanes, lanes * kRows, kRows}, shape);
+    DraftAttention::addContextCommit(graph, b[0], b[1], b[2], b[3], rings(b, 6), b[4], b[5], starts,
+                                     {lanes, lanes * kRows, kRows}, shape);
   });
   const uint64_t windowBytes = DraftAttention::contextWindowBytes(shape.hiddenSize);
   const uint64_t contextRows = uint64_t{contextTokens} * shape.hiddenSize * 2;
@@ -1139,8 +1314,9 @@ int main(int argc, char **argv) {
     planGeometry();
     MetalBackend backend(argv[1]);
     for (const auto shape : kShapes) {
+      hostLengths(backend, shape);
       bufferExtents(backend, shape);
-      for (uint32_t lanes = 1; lanes <= kLanes; ++lanes)
+      for (const uint32_t lanes : checkedLanes(kLanes))
         surroundingPhases(backend, shape, lanes);
       contextWriters(backend, shape);
       packedContextCommit(backend, shape);
@@ -1148,14 +1324,21 @@ int main(int argc, char **argv) {
       contextWindowCapturedInside(backend, shape.hiddenSize);
       contextWindowCommit(backend, shape.hiddenSize);
       for (const uint32_t splits : kSplitCounts) {
-        runCase(backend, 1, shape, {0, 0, 0, 0}, splits);
-        runCase(backend, 2, shape, {2048, 2047, 0, 0}, splits);
-        runCase(backend, 3, shape, {2100, 4094, 6143, 0}, splits);
+        runCase(backend, 1, shape, {0}, splits);
+        runCase(backend, 2, shape, {2048, 2047}, splits);
+        runCase(backend, 3, shape, {2100, 4094, 6143}, splits);
         runCase(backend, 4, shape, {262137, 4094, 500, 6143}, splits);
         runCase(backend, 4, shape, {512, 513, 1024, 1536}, splits);
         runCase(backend, 4, shape, {2046, 2049, 4095, 4096}, splits);
-        runCase(backend, 2, shape, {8191, 262144, 0, 0}, splits);
-        runCase(backend, kLanes, shape, {262137, 4094, 500, 6143, 512, 2049, 0, 8191}, splits);
+        runCase(backend, 2, shape, {8191, 262144}, splits);
+        runCase(backend, kLanes, shape,
+                tiled(std::array<uint32_t, 8>{262137, 4094, 500, 6143, 512, 2049, 0, 8191}, kLanes), splits);
+        aheadCase(backend, 1, shape, {0}, {1}, splits);
+        aheadCase(backend, 2, shape, {2040, 4090}, {16, 7}, splits);
+        aheadCase(backend, 3, shape, {262120, 2047, 9}, {3, 0, 16}, splits);
+        aheadCase(backend, kLanes, shape,
+                  tiled(std::array<uint32_t, 8>{5000, 0, 2047, 2048, 4094, 300, 8190, 1}, kLanes),
+                  tiled(std::array<uint32_t, 8>{1, 2, 3, 4, 5, 6, 7, 16}, kLanes), splits);
       }
     }
     std::cout << "draft_attention_metal_test: PASS\n";

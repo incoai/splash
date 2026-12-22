@@ -36,6 +36,10 @@ public:
   // draft's context plan captured
   // them (a cold prompt's first command: its rows).
   [[nodiscard]] static std::span<const uint16_t> lastCapturedRows(const Runtime &runtime, uint32_t chunk);
+  // The target's RoPE positions of the last prefill command's rows in chunk
+  // `chunk`, until the next prefill: three (t, h, w) a row, in its rows'
+  // order, as the command wrote them (Runtime's ropePosition).
+  [[nodiscard]] static std::span<const uint32_t> lastTargetPositions(const Runtime &runtime, uint32_t chunk);
   // Has every later prefill command's draft read `rows`, the captured rows of
   // positions 0 .. their count - 1 (capturedHiddenSize bf16 values each), in
   // place of those its target captures at those positions, so that a
@@ -65,8 +69,13 @@ public:
   // a bit a row of its rows from its first (metal/abi/VerifyTree.h): a chain
   // of r rows is its first r bits; until the next command that selects.
   [[nodiscard]] static uint32_t lastRetainedRows(const Runtime &runtime, uint32_t lane);
+  // The most rows a decode step of the runtime runs in one pass
+  // (Runtime::Impl::mostStepRows), within which every step --verify-rows
+  // auto chooses and every decode warmup's stays.
+  [[nodiscard]] static uint32_t mostStepRows(const Runtime &runtime);
   // Every later decode step of a runtime takes `rows` rows, at most a verify
-  // block's a lane and at least a row a lane, each of them verified but
+  // block's a lane and at least a row a lane, within a step's rows (it
+  // throws past QwenTargetGeometry::stepRows), each of them verified but
   // those past an anchor estimated below `floor` (VerifyRowsParams), in
   // place of its cycles' choice (StepCosts::choose), which such steps do
   // not teach; none gives the choice back. For measuring steps' costs by
@@ -100,10 +109,11 @@ public:
   // greedy lane's most likely candidates. Its verify selects by its own
   // policy and uniforms. For checking what a cycle's own draft decides.
   static void redrawTree(Runtime &runtime, uint64_t requestId, float temperature, uint64_t noise);
-  // Whether a streamed-expert target's later cycles each plan a draft's
-  // block a lane within its store's round, at their floor, whatever class
-  // their floor passes the lanes' last chances into (CostLine::choose): for
-  // measuring what the larger class's kernels cost a cycle.
+  // Whether a streamed-expert target's later cycles each plan a draft's block
+  // a lane within the store's fewest whole rounds that hold an anchor a lane
+  // and a draft's block, at their floor, whatever class their floor passes
+  // the lanes' last chances into (CostLine::choose): for measuring what the
+  // larger class's kernels cost a cycle.
   static void planBlocks(Runtime &runtime, bool enabled);
   // A decode cycle's choice of its step (StepCosts::choose) and what it
   // weighed: its rows and lane cap, the chances its lanes' curves held
@@ -167,12 +177,6 @@ public:
     std::span<const SplashKvPage> index;
   };
   [[nodiscard]] static LaneTables laneTables(const Runtime &runtime, uint64_t requestId);
-  // The rows resident request `requestId`'s latest decode step accepted,
-  // which its GDN cell holds only once its next step folds them in
-  // (QwenLaneMetadata::pendingPath): every GDN layer's tape rows
-  // (metal/abi/GDN.h) of that path in its order, field by field, layer by
-  // layer.
-  [[nodiscard]] static std::vector<uint8_t> pendingGdnRows(const Runtime &runtime, uint64_t requestId);
   // The entries of the registry through which the placements of an image
   // share its rows: an entry for each image whose rows something holds, and
   // for each whose rows went since the last start with images.
