@@ -981,6 +981,10 @@ MoeRun runPlan(MetalBackend &backend, const Model &m, Buffers &b, const MoePlan 
   std::memset(b.moe.output.contents(), 0, b.moe.output.sizeBytes());
   for (const MetalBuffer *buffer : {&b.moe.scratch.groupedRoutes, &b.moe.scratch.groupedInput})
     std::memset(buffer->contents(), kCanary, buffer->sizeBytes());
+  // Start the down projection with bf16 NaNs so an untouched element
+  // cannot pass for a zero written by the kernel.
+  const auto &expertOutput = b.moe.scratch.expertOutput;
+  std::memset(expertOutput.contents(), 0xff, expertOutput.sizeBytes());
   // Counters the grouping must zero for chained passes.
   std::memset(b.moe.scratch.tileCount.contents(), 0xff, b.moe.scratch.tileCount.sizeBytes());
   CommandGraph graph;
@@ -1033,6 +1037,13 @@ MoeRun runPlan(MetalBackend &backend, const Model &m, Buffers &b, const MoePlan 
   const uint32_t routes = rows * kRoutes;
   const auto *codes = static_cast<const int8_t *>(b.moe.scratch.intermediateCodes.contents());
   const auto *scales = static_cast<const float *>(b.moe.scratch.intermediateScales.contents());
+  const auto *bits = static_cast<const uint16_t *>(expertOutput.contents());
+  const auto end = bits + uint64_t{routes} * kHidden;
+  const auto first = std::find(bits, end, uint16_t{0xffff});
+  if (first != end)
+    fail(label + ": " + std::to_string(std::count(first, end, uint16_t{0xffff})) +
+         " down elements hold the NaN sentinel, first at grouped row " + std::to_string((first - bits) / kHidden) +
+         " column " + std::to_string((first - bits) % kHidden));
   const auto coded = [&](uint32_t grouped, uint32_t n) {
     const uint32_t k = n % GGUF_PREFILL_INT8_GROUP, g = n - k;
     return codes[uint64_t{grouped} * kIntermediate + g + gguf_int8_rows_position(k)];
@@ -1403,8 +1414,8 @@ int int8Experts(MetalBackend &backend) {
         // One chunk's down threadgroups run several column tiles each: its rows too are the widest chunk's.
         if (config.int8Passes && rows == 33) config.downColumnTiles = splash::ops::kMoeDownColumnTiles;
         const MoePlan plan = MoE::plan(kShape, rows, config);
-        const std::string label = std::string(fmtName(f)) + (on ? " int8" : " staged") + " prefill rows=" +
-                                  std::to_string(rows);
+        const std::string label = std::string(fmtName(f)) + (config.int8Passes ? " int8" : " staged") +
+                                  " prefill rows=" + std::to_string(rows);
         allocate(backend, b, plan);
         CommandGraph graph;
         splash::test::addMoeStep(graph, b.moe, m.weights, plan);
