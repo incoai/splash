@@ -704,8 +704,61 @@ struct LatentExpertStore::Impl final {
     scanned = false;
   }
 
+  // A decode step's foreseen reads that ended by the time their layer loads
+  // are its own; those no reader took yet are left out, and read on demand
+  // if the layer routes them after all.
+  void takeForeseenLocked(ExpertMask &mask) {
+    auto batch = std::move(activeAhead.batch);
+    const auto items = std::move(activeAhead.items);
+    activeAhead = {};
+    readers->stop(*batch);
+    const size_t taken = batch->taken();
+    std::vector<PendingRead> read, left;
+    for (size_t i = 0; i < items.size(); ++i) {
+      bool whole = true;
+      for (size_t part = i * kPartsPerExpert; whole && part < (i + 1) * kPartsPerExpert; ++part)
+        whole = part < taken && batch->ended(part) && !batch->failed(part);
+      (whole ? read : left).push_back(items[i]);
+    }
+    for (const auto &it : left) abandonLocked(it);
+    if (!read.empty()) validateBatchLocked(read);
+    for (const auto &it : read) {
+      writeSlotTableLocked(it.layer, it.expert, encodedSlotLocked(pool(it.layer), it.slot));
+      mask[it.expert >> 6] |= uint64_t{1} << (it.expert & 63u);
+    }
+    const uint64_t moved = aheadReadBytes[1].exchange(0, std::memory_order_relaxed);
+    const std::lock_guard sl(statsMutex);
+    uses[1].readAhead += read.size();
+    uses[1].readBytes += moved;
+  }
+
+  // Plans the reads of the experts the next layer is expected to route.
+  void foreseeLocked(uint32_t nextLayer, uint32_t rows, const uint32_t *routes, uint64_t thisLoad) {
+    Pool &there = pool(nextLayer);
+    std::vector<PendingRead> plan;
+    ExpertMask seen{};
+    for (uint32_t j = 0; j < LATENT_ROUTES; ++j)
+      for (uint32_t r = 0; r < rows; ++r) {
+        const uint32_t e = routes[r * LATENT_ROUTES + j];
+        if (e >= LATENT_EXPERTS || seen[e >> 6] & (uint64_t{1} << (e & 63u))) continue;
+        seen[e >> 6] |= uint64_t{1} << (e & 63u);
+        if (const auto slot = there.recycler.find(expertKey(nextLayer, e))) there.recycler.touch(*slot, thisLoad, true);
+        else plan.push_back({nextLayer, e, 0u});
+      }
+    for (auto &it : plan) {
+      it.slot = there.recycler.claim(expertKey(nextLayer, it.expert), thisLoad, true);
+      clearOwnerLocked(there, it.slot);
+      setOwnerLocked(it.slot, nextLayer, it.expert);
+    }
+    if (plan.empty()) return;
+    pendingAhead.layer = nextLayer;
+    pendingAhead.items = std::move(plan);
+    pendingAhead.usePrefill = false;
+  }
+
   void load(uint32_t layer, uint32_t rows, bool isPrefill, const metal::MetalBuffer &routesBuf,
-            const metal::MetalBuffer &tileDescsBuf, bool groupContinue = false, uint32_t groupRows = 0) {
+            const metal::MetalBuffer &tileDescsBuf, bool groupContinue = false, uint32_t groupRows = 0,
+            const metal::MetalBuffer &nextRoutesBuf = {}) {
     const std::lock_guard lock(mutex);
     if (failed) throw std::runtime_error("latent expert store failed: " + failure);
     if (released) throw std::logic_error("latent expert load while store is released");
@@ -725,7 +778,10 @@ struct LatentExpertStore::Impl final {
       if (matchingAhead) {
         for (const auto &it : activeAhead.items) prefetchedMask[it.expert >> 6] |= (uint64_t{1} << (it.expert & 63u));
       }
-      retireAheadBatchLocked(matchingAhead);
+      if (activeAhead.batch && !activeAhead.usePrefill && !isPrefill && activeAhead.layer == layer)
+        takeForeseenLocked(prefetchedMask);
+      else
+        retireAheadBatchLocked(matchingAhead);
     }
 
     const uint32_t effectiveRows = groupRows ? groupRows : rows;
@@ -879,6 +935,9 @@ struct LatentExpertStore::Impl final {
       }
     }
 
+    if (!isPrefill && nextRoutesBuf && layer + 1u < prefillLayers)
+      foreseeLocked(layer + 1u, rows, static_cast<const uint32_t *>(nextRoutesBuf.contents()), thisLoad);
+
     // Plan next-layer background prefetch during long diverse prefill chunks when enough unpinned slots exist.
     const uint32_t nextLayer = layer + 1u;
     const bool ahead =
@@ -944,6 +1003,19 @@ struct LatentExpertStore::Impl final {
     for (const PendingRead &req : activeAhead.items)
       targets.push_back({&layers[req.layer][req.expert], &layouts[req.layer],
                          slotPointerLocked(pool(req.layer), req.slot)});
+    if (!activeAhead.usePrefill) {
+      activeAhead.batch = readers->start(
+          count * kPartsPerExpert,
+          [this, targets = std::move(targets)](size_t idx) {
+            const Target &t = targets[idx / kPartsPerExpert];
+            const uint64_t bytes = readGgufPartIntoSlot(*t.source, *t.layout, static_cast<uint32_t>(idx % kPartsPerExpert),
+                                                        t.slot, false);
+            totalReadBytes.fetch_add(bytes, std::memory_order_relaxed);
+            aheadReadBytes[1].fetch_add(bytes, std::memory_order_relaxed);
+          },
+          readers->readers());
+      return;
+    }
     activeAhead.batch = readers->start(
         count,
         [this, targets = std::move(targets), useIdx](size_t idx) {
@@ -1146,7 +1218,8 @@ LatentExpertStore::~LatentExpertStore() = default;
 
 void LatentExpertStore::addLoad(metal::CommandGraph &graph, uint32_t layer, uint32_t rows, bool isPrefill,
                                 const metal::MetalBuffer &routes, const metal::MetalBuffer &tileDescs,
-                                const std::function<void()> &beside, bool groupContinue, uint32_t groupRows) const {
+                                const std::function<void()> &beside, bool groupContinue, uint32_t groupRows,
+                                const metal::MetalBuffer &nextRoutes) const {
   if (layer >= impl_->numLayers) throw std::out_of_range("latent expert store layer out of range");
   const size_t useIdx = isPrefill ? 0 : 1;
   const uint32_t effectiveRows = groupRows ? groupRows : rows;
@@ -1169,8 +1242,8 @@ void LatentExpertStore::addLoad(metal::CommandGraph &graph, uint32_t layer, uint
     writes.insert(writes.end(), impl_->liveChunkList->begin(), impl_->liveChunkList->end());
   }
   graph.host(
-      [impl = impl_, layer, rows, isPrefill, routes, tileDescs, groupContinue, groupRows] {
-        impl->load(layer, rows, isPrefill, routes, tileDescs, groupContinue, groupRows);
+      [impl = impl_, layer, rows, isPrefill, routes, tileDescs, groupContinue, groupRows, nextRoutes] {
+        impl->load(layer, rows, isPrefill, routes, tileDescs, groupContinue, groupRows, nextRoutes);
       },
       std::move(timed), gpu, std::move(then), beside, std::move(writes));
 }

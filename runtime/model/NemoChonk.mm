@@ -3555,17 +3555,27 @@ struct NemoChonk::Impl final {
         // Shortcut MoE reads the pre-mixer residual, so routing runs first and
         // SSD expert loads overlap with this layer's mixer and shared FFN.
         text.routedPrepare(graph, rw, totalRows);
-        rw.stream->addLoad(graph, rw.streamLayer, totalRows, isPrefillStep, text.routesBuffer(), text.tileDescsBuffer(),
-                           [&] {
-                             if (layer.mixer) {
-                               const auto &m = *layer.mixer;
-                               if (!inputReady) emitRead(m.reader, text.input);
-                               inputReady = false;
-                               runMixer(m);
-                             }
-                             if (!inputReady) emitRead(ffn.reader, text.input);
-                             text.dense(graph, ffn.up, ffn.down, totalRows);
-                           });
+        // The next expert layer's routes, guessed from the residual this
+        // layer starts from, give its reads a whole layer's time.
+        const Layer *next = nullptr;
+        static const bool foresees = !std::getenv("NANO_NO_FORESEE");
+        if (foresees && ggufTarget && !isPrefillStep && totalRows <= ops::HybridText::kForeseenRows)
+          for (size_t n = layerIdx + 1; n < weights.layers.size() && !next; ++n)
+            if (weights.layers[n].ffn && weights.layers[n].ffn->shortcut) next = &weights.layers[n];
+        if (next) text.foresee(graph, next->ffn->shortcut->reader, next->ffn->shortcut->weights, totalRows);
+        rw.stream->addLoad(
+            graph, rw.streamLayer, totalRows, isPrefillStep, text.routesBuffer(), text.tileDescsBuffer(),
+            [&] {
+              if (layer.mixer) {
+                const auto &m = *layer.mixer;
+                if (!inputReady) emitRead(m.reader, text.input);
+                inputReady = false;
+                runMixer(m);
+              }
+              if (!inputReady) emitRead(ffn.reader, text.input);
+              text.dense(graph, ffn.up, ffn.down, totalRows);
+            },
+            false, 0, next ? text.foreseenRoutes() : MetalBuffer{});
         text.routedExecute(graph, rw, totalRows);
         pendingWriter = &ffn.writer;
         continue;

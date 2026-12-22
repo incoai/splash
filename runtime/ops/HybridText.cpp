@@ -61,6 +61,10 @@ HybridText::HybridText(metal::MetalBackend &backend, uint32_t rows, uint32_t con
   latent_ = matrix(LATENT_WIDTH);
   logits_ = bytes(rows * LATENT_EXPERTS * 4);
   routes_ = bytes(rows * LATENT_ROUTES * 4);
+  foreseenInput_ = bytes(uint64_t{kForeseenRows} * WIDE_WIDTH * 2);
+  foreseenLogits_ = bytes(uint64_t{kForeseenRows} * LATENT_EXPERTS * 4);
+  foreseenRoutes_ = bytes(uint64_t{kForeseenRows} * LATENT_ROUTES * 4);
+  foreseenScales_ = bytes(uint64_t{kForeseenRows} * LATENT_ROUTES * 4);
   grouped_ = bytes(uint64_t{rows} * LATENT_ROUTES * 4);
   tileDescs_ = bytes((2 + uint64_t{rows} * LATENT_ROUTES / 4 + LATENT_EXPERTS) * 16);
   groupedLatent_ = backend.view(packed, packedBytes - routeBytes, routeBytes + guard);
@@ -473,6 +477,14 @@ void HybridText::routedPrepare(CommandGraph &graph, const LatentWeights &w, uint
     graph.add("latent_group", {routes_, grouped_, tileDescs_},
               GroupParams{count, 4u, LATENT_HIDDEN / 16u, LATENT_WIDTH / 16u}, {1, 1, 1}, {LATENT_EXPERTS, 1, 1});
   }
+}
+
+void HybridText::foresee(CommandGraph &graph, const WideReader &reader, const LatentWeights &next,
+                         uint32_t rows) const {
+  if (!rows || rows > kForeseenRows) throw std::invalid_argument("invalid foreseen rows");
+  read(graph, reader, foreseenInput_, rows);
+  project(graph, next.gate, foreseenInput_, foreseenLogits_, rows, true);
+  graph.add("latent_routes", {foreseenLogits_, next.bias, foreseenRoutes_, foreseenScales_}, {rows, 1, 1}, {32, 1, 1});
 }
 
 void HybridText::routedExecute(CommandGraph &graph, const LatentWeights &w, uint32_t rows) const {

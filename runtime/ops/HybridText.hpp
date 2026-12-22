@@ -75,8 +75,8 @@ public:
   virtual ~LatentExpertStream() = default;
   virtual void addLoad(metal::CommandGraph &graph, uint32_t layer, uint32_t rows, bool isPrefill,
                        const metal::MetalBuffer &routes, const metal::MetalBuffer &tileDescs,
-                       const std::function<void()> &beside = {}, bool groupContinue = false,
-                       uint32_t groupRows = 0) const = 0;
+                       const std::function<void()> &beside = {}, bool groupContinue = false, uint32_t groupRows = 0,
+                       const metal::MetalBuffer &nextRoutes = {}) const = 0;
   [[nodiscard]] virtual metal::MetalBuffer slotTable(uint32_t layer) const = 0;
   [[nodiscard]] virtual const LatentExpertSlots &expertSlots(uint32_t layer) const = 0;
   [[nodiscard]] virtual std::shared_ptr<const std::vector<metal::MetalBuffer>> liveChunks() const = 0;
@@ -157,6 +157,12 @@ public:
   void routedExecute(metal::CommandGraph &graph, const LatentWeights &weights, uint32_t rows) const;
   void routed(metal::CommandGraph &graph, const LatentWeights &weights, uint32_t rows, bool isPrefill = false) const;
   [[nodiscard]] const metal::MetalBuffer &routesBuffer() const noexcept { return routes_; }
+  // The routes the next expert layer would take from the residual as it is
+  // now, a layer early: a guess its store reads ahead on, which changes no
+  // result. Up to kForeseenRows rows.
+  static constexpr uint32_t kForeseenRows = 8;
+  void foresee(metal::CommandGraph &graph, const WideReader &reader, const LatentWeights &next, uint32_t rows) const;
+  [[nodiscard]] const metal::MetalBuffer &foreseenRoutes() const noexcept { return foreseenRoutes_; }
   [[nodiscard]] const metal::MetalBuffer &tileDescsBuffer() const noexcept { return tileDescs_; }
   void attention(metal::CommandGraph &graph, const SparseWeights &weights, const SparseHistory &cache,
                  uint32_t offset, uint32_t rows, SparsePass pass = SparsePass::Target) const;
@@ -216,6 +222,7 @@ private:
   uint32_t capacity_, context_;
   metal::MetalBuffer zeros_, expanded_, latent_, logits_, routes_, grouped_, tileDescs_, groupedLatent_, scales_,
       expertHidden_, expertOut_, routedOut_, unpacked_;
+  metal::MetalBuffer foreseenInput_, foreseenLogits_, foreseenRoutes_, foreseenScales_;
   metal::MetalBuffer queries_, keys_, values_, indexQ_, indexK_, indexHeads_, scores_, positions_;
   metal::MetalBuffer selectScratch_, mqaPartials_, mqaMeta_;
   metal::MetalBuffer proxyXHalf_, proxyXBias_, proxyCandVal_, proxyCandRow_;

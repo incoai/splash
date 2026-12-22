@@ -99,8 +99,8 @@ public:
   // ops::LatentExpertStream
   void addLoad(metal::CommandGraph &graph, uint32_t layer, uint32_t rows, bool isPrefill,
                const metal::MetalBuffer &routes, const metal::MetalBuffer &tileDescs,
-               const std::function<void()> &beside = {}, bool groupContinue = false,
-               uint32_t groupRows = 0) const override;
+               const std::function<void()> &beside = {}, bool groupContinue = false, uint32_t groupRows = 0,
+               const metal::MetalBuffer &nextRoutes = {}) const override;
   [[nodiscard]] metal::MetalBuffer slotTable(uint32_t layer) const override;
   [[nodiscard]] const ops::LatentExpertSlots &expertSlots(uint32_t layer) const override;
   [[nodiscard]] std::shared_ptr<const std::vector<metal::MetalBuffer>> liveChunks() const override;
