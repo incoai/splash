@@ -6,6 +6,7 @@ import PackageDescription
 
 let package = Package(
     name: "Splash",
+    defaultLocalization: "en",
     platforms: [.macOS("26.4")],
     dependencies: [
         // Updates the app from the appcast of the GitHub releases (docs/package.md, Updates).

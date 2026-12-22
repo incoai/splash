@@ -75,7 +75,7 @@ struct Runtime: Sendable {
     var dataProblem: String? {
         guard let value = environment["SPLASH_DATA_DIR"], !value.isEmpty, Self.dataDirectory(value) == nil
         else { return nil }
-        return "SPLASH_DATA_DIR must be an absolute path, not “\(value)”. Set it to one, or leave it out, and open Splash again."
+        return L("SPLASH_DATA_DIR must be an absolute path, not “%@”. Set it to one, or leave it out, and open Splash again.", value)
     }
 
     /// The command line of `splash ARGUMENTS`.

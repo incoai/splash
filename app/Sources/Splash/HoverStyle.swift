@@ -70,8 +70,8 @@ struct RowMenuButton<Actions: View>: View {
         .menuIndicator(.hidden)
         .fixedSize()
         .padding(.trailing, trailing)
-        .help("More")
-        .accessibilityLabel("More")
+        .help(L("More"))
+        .accessibilityLabel(L("More"))
     }
 }
 
@@ -152,7 +152,7 @@ struct DisclosureRow: View {
                 }
                 Spacer()
                 if count > 0 {
-                    Text("\(count) modified")
+                    Text(L("%d modified", count))
                         .font(.callout).monospacedDigit()
                         .foregroundStyle(.tint)
                         .contentTransition(.identity)
@@ -165,6 +165,6 @@ struct DisclosureRow: View {
         }
         .buttonStyle(.hoverRow)
         .hoverRowAligned()
-        .accessibilityValue(open ? "Expanded" : "Collapsed")
+        .accessibilityValue(L(open ? "Expanded" : "Collapsed"))
     }
 }
