@@ -2427,12 +2427,26 @@ void testLoraAdapter(const std::filesystem::path &fixtures) {
           },
           "the LoRA adapter sets alora_invocation_tokens, which Splash does not apply",
           "an adapter with alora_invocation_tokens was accepted");
-  // The modules are the Qwen layers': a family of other layers takes none.
+  // Inkling-2-Mini accepts the same PEFT LoRA rules (including transformers'
+  // string regex target_modules and .linear pattern keys, as in
+  // harness-hub/Inkling-2-Mini-pi-adapted), and refuses unsupported variants.
   const SourceModel inkling{
       R"({"version":1,"model":"community/fine-tune","target_format":"gguf","vision_format":"none"})",
       text(fixtures / "inkling-2-mini" / "config.json"), text(fixtures / "inkling-2-mini" / "draft" / "config.json")};
-  rejects([&] { static_cast<void>(inspect(inkling, plain)); }, "Splash applies no LoRA adapter to Inkling-2-Mini",
-          "an Inkling-2-Mini adapter was accepted");
+  require(inspect(inkling, plain).lora == model::LoraAdapterLayout{32, 2.0f},
+          "Inkling-2-Mini did not accept a plain PEFT LoRA adapter");
+  model::LoraAdapterLayout inklingPatterned(32, 2.0f);
+  inklingPatterned.rankPattern = {{"q_proj.linear", 16}};
+  inklingPatterned.alphaPattern = {{"q_proj.linear", 32}};
+  require(inspect(inkling,
+                  with(R"("rank_pattern":{},"alpha_pattern":{},"modules_to_save":null,"target_modules":["q_proj","v_proj"])",
+                       R"("rank_pattern":{"q_proj.linear":16},"alpha_pattern":{"q_proj.linear":32},"modules_to_save":null,)"
+                       R"("target_modules":".*language_model.*self_attn\\.(q_proj|k_proj|v_proj|o_proj)\\.linear")"))
+                  .lora == inklingPatterned,
+          "Inkling-2-Mini did not accept a transformers .linear LoRA adapter config");
+  rejects([&] { static_cast<void>(inspect(inkling, with(R"("use_dora":false)", R"("use_dora":true)"))); },
+          "the LoRA adapter sets use_dora, which Splash does not apply",
+          "Inkling-2-Mini accepted an unsupported DoRA adapter");
   // Muse Glimmer's own layers hold those projections: an adapter of its
   // attention's modules, its gates' among them, or of its FFN's describes as
   // a Qwen family's does.

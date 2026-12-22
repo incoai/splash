@@ -21,17 +21,19 @@ namespace splash::model {
 namespace {
 
 // The modules, in the order the attention's packed input holds q, its gates
-// where they are a module of their own, k and v. That module is the
-// attention's gate_proj and Gate the FFN's: their paths tell them apart.
+// where they are a module of their own, k and v (or Inkling 2's q, gate and
+// relative scores). AttentionGate is the attention's gate_proj and Gate the
+// FFN's: their paths tell them apart.
 enum class Module : uint32_t { Query, AttentionGate, Key, Value, AttentionOutput, Gate, Up, Down, GdnQkv, GdnZ,
-                               GdnOut, SharedGate, SharedUp, SharedDown, GdnBeta, GdnAlpha, LmHead };
+                               GdnOut, SharedGate, SharedUp, SharedDown, GdnBeta, GdnAlpha, AttentionRelative, LmHead };
 constexpr std::string_view kModuleNames[] = {"self_attn.q_proj",       "self_attn.gate_proj",     "self_attn.k_proj",
                                              "self_attn.v_proj",       "self_attn.o_proj",        "mlp.gate_proj",
                                              "mlp.up_proj",            "mlp.down_proj",
                                              "linear_attn.in_proj_qkv", "linear_attn.in_proj_z",
                                              "linear_attn.out_proj",   "mlp.shared_expert.gate_proj",
                                              "mlp.shared_expert.up_proj", "mlp.shared_expert.down_proj",
-                                             "linear_attn.in_proj_b",  "linear_attn.in_proj_a"};
+                                             "linear_attn.in_proj_b",  "linear_attn.in_proj_a",
+                                             "self_attn.r_proj"};
 constexpr uint32_t kModuleCount = sizeof(kModuleNames) / sizeof(kModuleNames[0]);
 static_assert(kModuleCount == uint32_t(Module::LmHead));
 constexpr std::string_view kA = ".lora_A.weight", kB = ".lora_B.weight";
@@ -102,10 +104,42 @@ std::optional<Value> patternValue(const std::map<std::string, Value> &pattern, c
 }
 
 // The modules Splash applies, as a refusal names them.
-std::string appliedModules() {
+std::string appliedModules(bool inkling) {
+  if (inkling)
+    return "lm_head, language_model.lm_head, model.llm.unembed, self_attn.q_proj[.linear], self_attn.k_proj[.linear], "
+           "self_attn.v_proj[.linear], self_attn.o_proj[.linear], self_attn.gate_proj[.linear], "
+           "self_attn.r_proj[.linear], attn.wq_du, attn.wk_dv, attn.wv_dv, attn.wo_ud, attn.o_proj, attn.gate_attn, "
+           "attn.wr_du";
   std::string text = "lm_head";
-  for (const std::string_view module : kModuleNames) text += ", " + std::string(module);
+  for (uint32_t i = 0; i < kModuleCount; ++i) {
+    const Module module = static_cast<Module>(i);
+    if (module == Module::AttentionRelative) continue;
+    text += ", " + std::string(kModuleNames[i]);
+  }
   return text;
+}
+
+std::optional<Module> matchModule(std::string_view tail, bool inkling) {
+  if (inkling) {
+    if (tail.starts_with("self_attn.") && tail.ends_with(".linear")) tail.remove_suffix(sizeof(".linear") - 1);
+    constexpr std::pair<std::string_view, Module> kInklingModules[] = {
+        {"self_attn.q_proj", Module::Query},         {"self_attn.k_proj", Module::Key},
+        {"self_attn.v_proj", Module::Value},         {"self_attn.o_proj", Module::AttentionOutput},
+        {"self_attn.gate_proj", Module::AttentionGate}, {"self_attn.r_proj", Module::AttentionRelative},
+        {"attn.wq_du", Module::Query},               {"attn.wk_dv", Module::Key},
+        {"attn.wv_dv", Module::Value},               {"attn.wo_ud", Module::AttentionOutput},
+        {"attn.o_proj", Module::AttentionOutput},    {"attn.gate_attn", Module::AttentionGate},
+        {"attn.wr_du", Module::AttentionRelative},
+    };
+    for (const auto &[alias, module] : kInklingModules)
+      if (tail == alias) return module;
+    return std::nullopt;
+  }
+  const auto found = std::find(std::begin(kModuleNames), std::end(kModuleNames), tail);
+  if (found == std::end(kModuleNames)) return std::nullopt;
+  const Module module = static_cast<Module>(found - kModuleNames);
+  if (module == Module::AttentionRelative) return std::nullopt;
+  return module;
 }
 
 // Tensors' names as a refusal lists them: each decoder layer's of one name
@@ -121,7 +155,8 @@ std::string strayNames(const std::vector<std::string> &names) {
     const char *digits = layers == std::string::npos ? nullptr : name.data() + layers + 7;
     const auto parsed = digits ? std::from_chars(digits, name.data() + name.size(), layer)
                                : std::from_chars_result{nullptr, std::errc::invalid_argument};
-    if (digits && (layers == 0 || std::string_view(name).substr(0, layers).ends_with("model.")) &&
+    const std::string_view prefix = digits ? std::string_view(name).substr(0, layers) : std::string_view{};
+    if (digits && (layers == 0 || prefix.ends_with("model.") || prefix.ends_with("llm.")) &&
         parsed.ec == std::errc{} && parsed.ptr != digits && *parsed.ptr == '.') {
       std::vector<uint32_t> &of = grouped[name.substr(0, layers + 7) + "N" + std::string(parsed.ptr)];
       if (std::find(of.begin(), of.end(), layer) == of.end()) of.push_back(layer);
@@ -150,7 +185,7 @@ std::string strayNames(const std::vector<std::string> &names) {
 // layer, or of the lm_head (incoai/splash#996), of the module's rank (the
 // adapter's, or its rank_pattern's), and each module has both. Tensors of no
 // such module refuse the adapter, which names each of them.
-Modules indexModules(const SafetensorsCheckpoint &checkpoint, const LoraAdapterLayout &layout) {
+Modules indexModules(const SafetensorsCheckpoint &checkpoint, const LoraAdapterLayout &layout, bool inkling) {
   Modules modules;
   std::vector<std::string> strays;
   for (const std::string &text : checkpoint.names("")) {
@@ -164,19 +199,23 @@ Modules indexModules(const SafetensorsCheckpoint &checkpoint, const LoraAdapterL
     // PEFT wraps the model once. Match complete decoder paths, so neither a
     // vision tower nor a prediction head can supply the text model's weights.
     const std::string peftName(stem.starts_with(kPeftPrefix) ? stem.substr(kPeftPrefix.size()) : stem);
-    const bool lmHead = peftName == "lm_head";
+    const bool lmHead = peftName == "lm_head" ||
+                        (inkling && (peftName == "language_model.lm_head" || peftName == "model.llm.unembed"));
     std::string_view path = peftName;
     if (path.starts_with("model.language_model.")) path.remove_prefix(sizeof("model.language_model.") - 1);
+    else if (inkling && path.starts_with("language_model.model."))
+      path.remove_prefix(sizeof("language_model.model.") - 1);
+    else if (inkling && path.starts_with("model.llm.")) path.remove_prefix(sizeof("model.llm.") - 1);
     else if (path.starts_with("model.")) path.remove_prefix(sizeof("model.") - 1);
     const size_t dot = path.starts_with("layers.") ? path.find('.', 7) : std::string_view::npos;
     uint32_t layer = 0;
     Module module = Module::LmHead;
     bool named = lmHead;
     if (!lmHead && dot != std::string_view::npos) {
-      const auto found = std::find(std::begin(kModuleNames), std::end(kModuleNames), path.substr(dot + 1));
+      const std::optional<Module> matched = matchModule(path.substr(dot + 1), inkling);
       const auto parsed = std::from_chars(path.data() + 7, path.data() + dot, layer);
-      if (found != std::end(kModuleNames) && parsed.ec == std::errc{} && parsed.ptr == path.data() + dot) {
-        module = static_cast<Module>(found - kModuleNames);
+      if (matched && parsed.ec == std::errc{} && parsed.ptr == path.data() + dot) {
+        module = *matched;
         named = true;
       }
     }
@@ -214,7 +253,7 @@ Modules indexModules(const SafetensorsCheckpoint &checkpoint, const LoraAdapterL
   }
   if (!strays.empty())
     throw WeightStoreError("LoRA adapter holds " + std::to_string(strays.size()) +
-                           " tensors that are no A or B of a module Splash applies (" + appliedModules() +
+                           " tensors that are no A or B of a module Splash applies (" + appliedModules(inkling) +
                            ", each of a decoder layer but lm_head): " + strayNames(strays));
   for (const auto &[key, tensors] : modules)
     if (!tensors.a || !tensors.b)
@@ -231,27 +270,34 @@ bool sharedModule(uint32_t module) {
 }
 
 // The projections of a layer a module updates, each one ops::ProjectionLora.
-enum class Target : uint32_t { AttentionInput, AttentionOutput, Gate, Up, Down, GdnInput, GdnOutput, SharedGate,
-                               SharedUp, SharedDown, Head };
+enum class Target : uint32_t { AttentionInput, AttentionKey, AttentionValue, AttentionOutput, Gate, Up, Down, GdnInput,
+                               GdnOutput, SharedGate, SharedUp, SharedDown, Head };
 // A module's projection, the slot of its update there, the slots in the order
 // of the projection's rows they update, and the segment of `shapes` it
 // updates. Modules of one slot share it, one's rows after another's in the
 // modules' order and their ranks together: a GDN's b and then its a, and an
 // attention's queries and then its gates where those are a module of their
-// own.
+// own (Muse Glimmer); on Inkling 2 query, gate and relative occupy slots 0-2
+// beside separate key and value projections.
 struct Place final {
   Target target;
   size_t slot = 0;
   LoraSegment LoraTargetShapes::Layer::*shape = nullptr;
 };
-Place place(Module module) {
+Place place(Module module, bool separateAttentionKv) {
   using L = LoraTargetShapes::Layer;
   switch (module) {
   case Module::Query: return {Target::AttentionInput, 0, &L::query};
-  case Module::AttentionGate: return {Target::AttentionInput, 0, &L::attentionGate};
-  case Module::Key: return {Target::AttentionInput, 1, &L::key};
-  case Module::Value: return {Target::AttentionInput, 2, &L::value};
+  case Module::AttentionGate:
+    return {Target::AttentionInput, separateAttentionKv ? size_t{1} : size_t{0}, &L::attentionGate};
+  case Module::Key:
+    return separateAttentionKv ? Place{Target::AttentionKey, 0, &L::key}
+                               : Place{Target::AttentionInput, 1, &L::key};
+  case Module::Value:
+    return separateAttentionKv ? Place{Target::AttentionValue, 0, &L::value}
+                               : Place{Target::AttentionInput, 2, &L::value};
   case Module::AttentionOutput: return {Target::AttentionOutput, 0, &L::attentionOutput};
+  case Module::AttentionRelative: return {Target::AttentionInput, 2, &L::attentionRelative};
   case Module::Gate: return {Target::Gate, 0, &L::gate};
   case Module::Up: return {Target::Up, 0, &L::up};
   case Module::Down: return {Target::Down, 0, &L::down};
@@ -316,7 +362,7 @@ std::vector<UpdatePlan> planUpdates(const Modules &modules, const LoraTargetShap
     const auto [layer, moduleId] = key;
     const Module module = static_cast<Module>(moduleId);
     const std::string where = label(layer, module);
-    const Place at = place(module);
+    const Place at = place(module, shapes.separateAttentionKv);
     LoraSegment segment = shapes.head;
     // Where the module's rows lie in its projection: its slot's first row,
     // after the rows of the slots before it; its own first row there, after
@@ -329,7 +375,7 @@ std::vector<UpdatePlan> planUpdates(const Modules &modules, const LoraTargetShap
       segment = layer < shapes.layers.size() ? shapes.layers[layer].*at.shape : LoraSegment{};
       sharedRows = 0;
       for (uint32_t id = 0; segment.rows && id < kModuleCount; ++id) {
-        const Place other = place(static_cast<Module>(id));
+        const Place other = place(static_cast<Module>(id), shapes.separateAttentionKv);
         if (other.target != at.target || other.slot > at.slot) continue;
         const uint32_t rows = (shapes.layers[layer].*other.shape).rows;
         (other.slot < at.slot ? firstRow : sharedRows) += rows;
@@ -454,6 +500,22 @@ LoraTargetShapes loraTargetShapes(const QwenTargetDimensions &g, bool sharedExpe
   return shapes;
 }
 
+LoraTargetShapes loraTargetShapes(const Inkling2LoopLayout &g) {
+  LoraTargetShapes shapes;
+  shapes.separateAttentionKv = true;
+  shapes.layers.resize(g.weightLayers);
+  const uint32_t hidden = g.hiddenSize, kv = g.kvWidth();
+  for (LoraTargetShapes::Layer &layer : shapes.layers) {
+    layer.query = {g.attentionWidth, hidden};
+    layer.attentionGate = {g.attentionWidth, hidden};
+    layer.attentionRelative = {g.relativeWidth(), hidden};
+    layer.key = layer.value = {kv, hidden};
+    layer.attentionOutput = {hidden, g.attentionWidth};
+  }
+  shapes.head = {g.vocabularySize, hidden};
+  return shapes;
+}
+
 LoraTargetShapes loraTargetShapes(std::span<const LoraLayerTargets> layers, const ops::Projection &head,
                                   bool sharedExpert, LoraGdnHeads gdnHeads) {
   const auto of = [](const ops::Projection *projection, size_t segment) {
@@ -476,7 +538,14 @@ LoraTargetShapes loraTargetShapes(std::span<const LoraLayerTargets> layers, cons
   LoraTargetShapes shapes;
   for (const LoraLayerTargets &targets : layers) {
     LoraTargetShapes::Layer &layer = shapes.layers.emplace_back();
-    if (const uint32_t gates = targets.attentionInput ? targets.attentionGateRows : 0) {
+    if (targets.attentionKey || targets.attentionValue) {
+      shapes.separateAttentionKv = true;
+      layer.query = of(targets.attentionInput, 0);
+      layer.attentionGate = of(targets.attentionInput, 1);
+      layer.attentionRelative = of(targets.attentionInput, 2);
+      layer.key = of(targets.attentionKey, 0);
+      layer.value = of(targets.attentionValue, 0);
+    } else if (const uint32_t gates = targets.attentionInput ? targets.attentionGateRows : 0) {
       // Its gates are a module of their own, a row a query row: the packed
       // input holds the queries' rows and then the gates', in one segment or
       // in two as their image holds them, before its keys' segment and its
@@ -522,7 +591,7 @@ LoraTargetShapes loraTargetShapes(std::span<const LoraLayerTargets> layers, cons
 uint64_t loraAdapterBytes(const std::filesystem::path &directory, const LoraAdapterLayout &layout,
                           const LoraTargetShapes &shapes) {
   const SafetensorsCheckpoint checkpoint(directory);
-  return adapterBytes(planUpdates(indexModules(checkpoint, layout), shapes));
+  return adapterBytes(planUpdates(indexModules(checkpoint, layout, shapes.separateAttentionKv), shapes));
 }
 
 void attachLoraAdapter(metal::MetalBackend &backend, std::span<const LoraLayerTargets> layers,
@@ -532,8 +601,9 @@ void attachLoraAdapter(metal::MetalBackend &backend, std::span<const LoraLayerTa
   const SafetensorsCheckpoint checkpoint(directory);
   // The checks loraAdapterBytes made before the weights loaded, against the
   // projections they loaded as.
-  const std::vector<UpdatePlan> plans = planUpdates(
-      indexModules(checkpoint, layout), loraTargetShapes(layers, weights.logitsProjection, sharedExpert, gdnHeads));
+  const LoraTargetShapes shapes = loraTargetShapes(layers, weights.logitsProjection, sharedExpert, gdnHeads);
+  const std::vector<UpdatePlan> plans =
+      planUpdates(indexModules(checkpoint, layout, shapes.separateAttentionKv), shapes);
   // A GGUF's GDN writes its output, out_proj's input, in llama.cpp's tiled
   // value-head order (QwenGdnWeights::outputHeadOrder).
   for (const UpdatePlan &plan : plans)
@@ -556,6 +626,8 @@ void attachLoraAdapter(metal::MetalBackend &backend, std::span<const LoraLayerTa
     const LoraLayerTargets &layer = layers[plan.layer];
     switch (plan.target) {
     case Target::AttentionInput: return *layer.attentionInput;
+    case Target::AttentionKey: return *layer.attentionKey;
+    case Target::AttentionValue: return *layer.attentionValue;
     case Target::AttentionOutput: return *layer.attentionOutput;
     case Target::Gate: return *layer.gate;
     case Target::Up: return *layer.up;

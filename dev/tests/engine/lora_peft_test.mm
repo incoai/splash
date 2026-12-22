@@ -35,8 +35,9 @@
 //   every start runs.
 // The section "negative" checks the checks, with references gone wrong that they must refuse.
 //
-//   lora-peft METALLIB [formats] [zero] [layers] [shared] [muse] [refusals] [plan] [negative] [NAME of a format...]
+//   lora-peft METALLIB [formats] [zero] [layers] [shared] [muse] [inkling2] [refusals] [plan] [negative] [NAME of a format...]
 #include "GgufFormatReference.hpp"
+#include "Inkling2Fixtures.hpp"
 #include "LinearNumerics.hpp"
 #include "SyntheticModels.hpp"
 #include "TestBuffers.hpp"
@@ -1758,6 +1759,10 @@ void refusals(MetalBackend &backend) {
   named("model.visual.blocks.0.attn.qkv", kHidden, 3 * kHidden, "visual", "a vision tower's block");
   named("model.language_model.mtp.layers.0.mlp.gate_proj", kHidden, kFfn, "mtp.layers.0", "a VL model's MTP layer");
   named("model.layers.0.self_attn.q_proj.base_layer", kHidden, kQuery, "base_layer", "a module path past the module");
+  named("model.language_model.layers.0.self_attn.q_proj.linear", kHidden, kQuery, "q_proj.linear",
+        "Inkling .linear suffix on a Qwen target");
+  named("model.llm.layers.0.attn.wq_du", kHidden, kQuery, "wq_du", "Inkling release naming on a Qwen target");
+  named("model.llm.unembed", kHidden, kVocabulary, "unembed", "Inkling release unembed on a Qwen target");
   named("model.layers.x.self_attn.q_proj", kHidden, kQuery, "layers.x", "a layer that is not a number");
   // A DoRA magnitude, an embedding's lora_embedding_A and an I8 tensor beside a plain module.
   const auto raw = [&](RawTensor tensor, const std::string &name, const std::string &what) {
@@ -1916,6 +1921,238 @@ void refusals(MetalBackend &backend) {
     rejects(dir, layout, layerShapes(), "q_proj", "same rank and scale but different A and B paths");
   }
   section("refusals by name and shape");
+}
+
+// Inkling-2-Mini attention and head LoRA: 4-segment packed inputProjection
+// (q | gate | relative | 24-column BF16 float sinks, padded to 64-column tiles),
+// separate key and value projections (sideBySide returns nullopt when updated),
+// outputProjection and fp32 head. Checks both HF/transformers (.linear) and
+// release/vLLM (model.llm.layers.N.attn.w* / model.llm.unembed) spellings
+// against fp64, zero-adapter bit-exactness, and Inkling 2 refusals.
+void inkling2(MetalBackend &backend) {
+  constexpr uint32_t kInkQ = 512, kInkRel = 128, kInkSinks = 24, kInkKv = 256;
+  constexpr uint32_t kInkLive = 2 * kInkQ + kInkRel + kInkSinks;
+  constexpr uint32_t kInkPacked = (kInkLive + QUANT_TILE_ROWS - 1) / QUANT_TILE_ROWS * QUANT_TILE_ROWS;
+  static_assert(kInkLive == 1176 && kInkPacked == 1216, "padding past 24 float sinks matches Inkling-2-Mini's layout");
+
+  struct InklingLayer {
+    Tensor q, gate, rel, sinks, k, v, o, head;
+    Projection input, key, value, output;
+    model::QwenTargetWeightsBase weights;
+  };
+  const auto makeInkling = [&](uint32_t f) {
+    auto l = std::make_unique<InklingLayer>();
+    l->q = tensor(backend, f, kInkQ, kHidden);
+    l->gate = tensor(backend, f, kInkQ, kHidden);
+    l->rel = tensor(backend, f, kInkRel, kHidden);
+    l->sinks = tensor(backend, FMT_COUNT, kInkSinks, kHidden);
+    l->k = tensor(backend, f, kInkKv, kHidden);
+    l->v = tensor(backend, f, kInkKv, kHidden);
+    l->o = tensor(backend, f, kHidden, kInkQ);
+    l->head = tensor(backend, f, kVocabulary, kHidden);
+    BlockWeights packed;
+    uint32_t offset = 0;
+    for (const Tensor *part : {&l->q, &l->gate, &l->rel, &l->sinks}) {
+      packed.segments.push_back(part->segment);
+      packed.segments.back().columnOffset = offset;
+      offset += part->N;
+    }
+    l->input = Projection(kInkPacked, kHidden, std::move(packed));
+    l->key = projection({&l->k});
+    l->value = projection({&l->v});
+    l->output = projection({&l->o});
+    l->weights.logitsProjection = projection({&l->head});
+    l->weights.logitsProjection.destination = FloatOutput::Float32;
+    return l;
+  };
+  const auto inklingTargets = [](InklingLayer &l) {
+    std::vector<model::LoraLayerTargets> t(1);
+    t[0].attentionInput = &l.input;
+    t[0].attentionKey = &l.key;
+    t[0].attentionValue = &l.value;
+    t[0].attentionOutput = &l.output;
+    return t;
+  };
+  const auto inklingShapes = [] {
+    model::LoraTargetShapes s;
+    s.separateAttentionKv = true;
+    s.layers.resize(1);
+    s.layers[0].query = {kInkQ, kHidden};
+    s.layers[0].attentionGate = {kInkQ, kHidden};
+    s.layers[0].attentionRelative = {kInkRel, kHidden};
+    s.layers[0].key = s.layers[0].value = {kInkKv, kHidden};
+    s.layers[0].attentionOutput = {kHidden, kInkQ};
+    s.head = {kVocabulary, kHidden};
+    return s;
+  };
+
+  const test::TemporaryDirectory root("splash-lora-inkling2");
+  const Linear decode(backend.capabilities(), Int8Activations::Off, StepKind::Decode);
+  const Linear prefill(backend.capabilities(), Int8Activations::Off, StepKind::Prefill);
+  uint32_t case_ = 0;
+
+  // Test both HF/transformers (.linear, all 6 attention modules + language_model.lm_head,
+  // with rank_pattern) and release/vLLM (model.llm.layers.0.attn.w* + model.llm.unembed,
+  // leaving gate/relative unadapted beside adapted q and float sinks).
+  for (const uint32_t f : {uint32_t(Q4K), uint32_t(GGUF_FMT_AF4G64), uint32_t(MXFP8)}) {
+    for (const bool releaseNames : {false, true}) {
+      auto l = makeInkling(f);
+      const std::array<const Projection *, 2> kvPair{&l->key, &l->value};
+      if (!Projection::sideBySide(kvPair)) fail("unadapted Inkling 2 key/value did not fuse sideBySide");
+      const Projection baseInput = l->input, baseKey = l->key, baseValue = l->value, baseOutput = l->output,
+                       baseHead = l->weights.logitsProjection;
+
+      const double scale = 2.0;
+      const uint32_t rank = 32, kRank = releaseNames ? 32 : 16;
+      const double kScale = 64.0 / kRank;
+      const std::string p = releaseNames ? "model.llm.layers.0.attn." : "model.language_model.layers.0.self_attn.";
+      const std::string suf = releaseNames ? "" : ".linear";
+      Module q = randomModule(p + (releaseNames ? "wq_du" : "q_proj") + suf, kHidden, kInkQ, rank, scale, 0.5, Dtype::F32);
+      Module k = randomModule(p + (releaseNames ? "wk_dv" : "k_proj") + suf, kHidden, kInkKv, kRank, kScale, 0.5, Dtype::F32);
+      Module v = randomModule(p + (releaseNames ? "wv_dv" : "v_proj") + suf, kHidden, kInkKv, rank, scale, 0.5, Dtype::F32);
+      Module o = randomModule(p + (releaseNames ? "wo_ud" : "o_proj") + suf, kInkQ, kHidden, rank, scale, 0.5, Dtype::F32);
+      Module head = randomModule(releaseNames ? "model.llm.unembed" : "language_model.lm_head", kHidden, kVocabulary,
+                                 rank, scale, 0.5, Dtype::F32);
+      std::vector<Module> modules{q, k, v, o, head};
+      std::optional<Module> gateM, relM;
+      if (!releaseNames) {
+        gateM = randomModule(p + "gate_proj" + suf, kHidden, kInkQ, rank, scale, 0.5, Dtype::F32);
+        relM = randomModule(p + "r_proj" + suf, kHidden, kInkRel, rank, scale, 0.5, Dtype::F32);
+        modules.push_back(*gateM);
+        modules.push_back(*relM);
+      }
+      const fs::path dir = root.path() / std::to_string(case_++);
+      const std::string rankPat = releaseNames ? "{}" : R"({"k_proj.linear": 16})";
+      writeAdapter(dir, modules, Dtype::F32, adapterConfig(rank, 64, false, "", rankPat));
+      model::LoraAdapterLayout layout(rank, float(scale));
+      layout.alpha = 64.0;
+      if (!releaseNames) layout.rankPattern = {{"k_proj.linear", kRank}};
+
+      const uint64_t planned = model::loraAdapterBytes(dir, layout, inklingShapes());
+      const uint64_t before = backend.memoryStats().allocatedBytes;
+      const auto t = inklingTargets(*l);
+      model::attachLoraAdapter(backend, t, dir, layout, l->weights, false, {});
+      const uint64_t allocated = backend.memoryStats().allocatedBytes - before;
+      if (!planned || allocated < planned || allocated > planned + 16384 || l->weights.actualAllocatedBytes != allocated)
+        fail("Inkling 2 adapter bytes mismatch: planned " + std::to_string(planned) + " allocated " +
+             std::to_string(allocated));
+      // Adapted key/value must NOT silently drop LoRA in Projection::sideBySide.
+      if (Projection::sideBySide(kvPair)) fail("Projection::sideBySide fused LoRA-adapted Inkling 2 key/value");
+
+      const std::string tag = formatName(f) + (releaseNames ? " inkling2-vllm" : " inkling2-hf");
+      Tally tally;
+      for (const uint32_t rows : {1u, 8u, 16u, 25u, 200u}) {
+        const Linear &lin = rows <= 64 ? decode : prefill;
+        const std::vector<float> x = randomRows(rows, kHidden), xo = randomRows(rows, kInkQ);
+        const std::vector<uint32_t> none;
+        // 4-segment inputProjection: compare live columns [0, kInkLive) including untouched 24 float sinks.
+        {
+          const Run base = run(backend, lin, Kind::Plain, baseInput, x, {}, rows);
+          const Run adapted = run(backend, lin, Kind::Plain, l->input, x, {}, rows);
+          if (!base.intact || !adapted.intact || adapted.allocated) fail(tag + " inputProjection guard/alloc");
+          const std::vector<double> ref = matmul({&l->q, &l->gate, &l->rel, &l->sinks}, x, rows);
+          std::vector<double> delta(uint64_t{rows} * kInkLive, 0.0), mag(uint64_t{rows} * kInkLive, 0.0);
+          update(q, scale, x, rows, kHidden, none, 0, kInkLive, delta, mag);
+          if (gateM) update(*gateM, scale, x, rows, kHidden, none, kInkQ, kInkLive, delta, mag);
+          if (relM) update(*relM, scale, x, rows, kHidden, none, 2 * kInkQ, kInkLive, delta, mag);
+          Run baseLive = base, adaptedLive = adapted;
+          baseLive.y.resize(uint64_t{rows} * kInkLive);
+          adaptedLive.y.resize(uint64_t{rows} * kInkLive);
+          for (uint32_t r = 0; r < rows; ++r) {
+            std::copy_n(base.y.begin() + uint64_t{r} * kInkPacked, kInkLive, baseLive.y.begin() + uint64_t{r} * kInkLive);
+            std::copy_n(adapted.y.begin() + uint64_t{r} * kInkPacked, kInkLive,
+                        adaptedLive.y.begin() + uint64_t{r} * kInkLive);
+          }
+          tally.add(compare(adaptedLive, baseLive, ref, delta, mag, false,
+                            tag + " input r" + std::to_string(rows)));
+        }
+        // Separate key, value, output, and fp32 head.
+        const auto checkOne = [&](const char *name, Kind kind, const Projection &bp, const Projection &ap,
+                                  const Tensor &wt, const Module &mod, double sc, const std::vector<float> &in) {
+          const Run base = run(backend, lin, kind, bp, in, {}, rows);
+          const Run adapted = run(backend, lin, kind, ap, in, {}, rows);
+          if (!base.intact || !adapted.intact || adapted.allocated) fail(tag + " " + name + " guard/alloc");
+          const std::vector<double> ref = matmul({&wt}, in, rows);
+          std::vector<double> delta(uint64_t{rows} * wt.N, 0.0), mag(uint64_t{rows} * wt.N, 0.0);
+          update(mod, sc, in, rows, wt.K, none, 0, wt.N, delta, mag);
+          tally.add(compare(adapted, base, ref, delta, mag, kind == Kind::Head,
+                            tag + " " + name + " r" + std::to_string(rows)));
+        };
+        checkOne("key", Kind::Plain, baseKey, l->key, l->k, k, kScale, x);
+        checkOne("value", Kind::Plain, baseValue, l->value, l->v, v, scale, x);
+        checkOne("output", Kind::Plain, baseOutput, l->output, l->o, o, scale, xo);
+        if (rows <= 25) checkOne("head", Kind::Head, baseHead, l->weights.logitsProjection, l->head, head, scale, x);
+      }
+      if (tally.outside || !tally.deltaWithin())
+        fail(tag + ": " + std::to_string(tally.outside) + "/" + std::to_string(tally.values) + " outside, delta rms " +
+             fixed(tally.deltaRelative()) + " (" + tally.first + ")");
+    }
+  }
+
+  // Zero-B Inkling 2 adapter: zero allocation, sideBySide stays fused, outputs bit-identical, fingerprint changes.
+  {
+    auto l = makeInkling(Q4K);
+    const std::string baseFp = l->weights.manifestFingerprintSha256;
+    const Projection baseInput = l->input, baseKey = l->key;
+    const fs::path dir = root.path() / std::to_string(case_++);
+    const Module zq = zeroModule(randomModule("model.language_model.layers.0.self_attn.q_proj.linear", kHidden, kInkQ,
+                                              32, 2.0, 0.5, Dtype::F32));
+    const Module zk = zeroModule(randomModule("model.language_model.layers.0.self_attn.k_proj.linear", kHidden, kInkKv,
+                                              32, 2.0, 0.5, Dtype::F32));
+    writeAdapter(dir, {zq, zk}, Dtype::F32, adapterConfig(32, 64, false));
+    const model::LoraAdapterLayout layout(32, 2.0f);
+    const uint64_t before = backend.memoryStats().allocatedBytes;
+    const auto t = inklingTargets(*l);
+    model::attachLoraAdapter(backend, t, dir, layout, l->weights, false, {});
+    if (backend.memoryStats().allocatedBytes != before || l->input.lora || l->key.lora)
+      fail("zero Inkling 2 adapter retained buffers or updates");
+    if (!Projection::sideBySide(std::array<const Projection *, 2>{&l->key, &l->value}))
+      fail("zero Inkling 2 adapter broke key/value sideBySide");
+    if (l->weights.manifestFingerprintSha256 == baseFp) fail("zero Inkling 2 adapter did not change fingerprint");
+    const std::vector<float> x = randomRows(8, kHidden);
+    const Run base = run(backend, decode, Kind::Plain, baseInput, x, {}, 8);
+    const Run zeroRun = run(backend, decode, Kind::Plain, l->input, x, {}, 8);
+    if (base.y.size() != zeroRun.y.size() ||
+        std::memcmp(base.y.data(), zeroRun.y.data(), base.y.size() * sizeof(float)) != 0 ||
+        base.pipelines != zeroRun.pipelines)
+      fail("zero Inkling 2 adapter differed from base");
+  }
+
+  // Additional Inkling 2 prefixes (language_model.model.layers.0.*, model.layers.0.attn.o_proj) accepted.
+  {
+    const fs::path dir = root.path() / std::to_string(case_++);
+    writeAdapter(dir,
+                 {randomModule("language_model.model.layers.0.self_attn.q_proj", kHidden, kInkQ, 16, 2.0, 0.5, Dtype::F32),
+                  randomModule("model.layers.0.attn.o_proj", kInkQ, kHidden, 16, 2.0, 0.5, Dtype::F32),
+                  randomModule("model.llm.layers.0.attn.gate_attn", kHidden, kInkQ, 16, 2.0, 0.5, Dtype::F32),
+                  randomModule("model.llm.layers.0.attn.wr_du", kHidden, kInkRel, 16, 2.0, 0.5, Dtype::F32)},
+                 Dtype::F32, adapterConfig(16, 32, false));
+    if (!model::loraAdapterBytes(dir, {16, 2.0f}, inklingShapes()))
+      fail("Inkling 2 mlx-lm / oMLX / gate_attn / wr_du names were not sized");
+  }
+
+  // Inkling 2 refusals: layer >= weightLayers, sinks, routed experts, Qwen-only modules, duplicate spellings.
+  const model::LoraTargetShapes fullInkling = model::loraTargetShapes(model::Inkling2LoopLayout{});
+  const model::LoraAdapterLayout layout32(32, 2.0f);
+  const auto rejectInk = [&](std::vector<Module> mods, const std::string &expect, const std::string &what) {
+    const fs::path dir = root.path() / std::to_string(case_++);
+    writeAdapter(dir, std::move(mods), Dtype::F32, adapterConfig(32, 64, false));
+    rejects(dir, layout32, fullInkling, expect, what);
+  };
+  rejectInk({randomModule("model.language_model.layers.24.self_attn.q_proj.linear", 2304, 3072, 32, 2.0, 0.5, Dtype::F32)},
+            "layer 24", "Inkling 2 layer past its 24 weight layers");
+  rejectInk({randomModule("model.language_model.layers.0.self_attn.sink_proj.linear", 2304, 24, 32, 2.0, 0.5, Dtype::F32)},
+            "sink_proj", "Inkling 2 sink projection");
+  rejectInk({randomModule("model.llm.layers.0.mlp.experts.w13", 2304, 2304, 32, 2.0, 0.5, Dtype::F32)},
+            "model.llm.layers.N.mlp.experts.w13.lora_A|B.weight (layers 0)", "Inkling 2 routed experts");
+  rejectInk({randomModule("model.layers.0.linear_attn.out_proj", 2304, 2304, 32, 2.0, 0.5, Dtype::F32)},
+            "linear_attn.out_proj", "Qwen GDN module on Inkling 2");
+  rejectInk({randomModule("model.layers.0.mlp.gate_proj", 2304, 2304, 32, 2.0, 0.5, Dtype::F32)},
+            "mlp.gate_proj", "Qwen dense FFN module on Inkling 2");
+  rejectInk({randomModule("model.language_model.layers.0.self_attn.q_proj.linear", 2304, 3072, 32, 2.0, 0.5, Dtype::F32),
+             randomModule("model.llm.layers.0.attn.wq_du", 2304, 3072, 32, 2.0, 0.5, Dtype::F32)},
+            "duplicate", "duplicate Inkling 2 q_proj under two spellings");
+  section("Inkling-2-Mini attention and head updates, sideBySide fallback, zero adapter and refusals");
 }
 
 // The memory plan of a start with an adapter (model::loraAdapterBytes in ModelSizing, the updates' scratch in the
@@ -2119,6 +2356,105 @@ void plan(const char *metallib) {
       fail(std::string("a looped Qwen4 with an adapter: ") + e.what());
     }
   }
+  // Inkling-2-Mini (gguf_fixtures::inkling2EngineLayout: 12 weight layers looped 3x = 24 applications):
+  // full ServingRuntime start and memory audit with a pi-adapted-style .linear LoRA + lm_head, plus
+  // refusal of a layer index at weightLayers (12) before loading weights.
+  {
+    const auto startInkling = [&](bool lora) {
+      const test::TemporaryDirectory root(lora ? "splash-lora-inkling-plan" : "splash-inkling-plan");
+      model::Inkling2LoopLayout t = gguf_fixtures::inkling2EngineLayout();
+      t.stopTokens = {311, 312};
+      fs::create_directories(root.path() / "target");
+      gguf_fixtures::writeInkling2Gguf(root.path() / "target" / "inkling2-lora.gguf", t, 2611);
+      const std::array<uint32_t, 2> capture{1, 2};
+      const model::DFlashDraftLayout draft =
+          model::draftLayout(t.hiddenSize, t.vocabularySize, 1, 256, 10'000.0F, capture, {}, t.rmsEpsilon);
+      test::writeSyntheticShard(root.path() / "draft" / "model.safetensors", test::draftTensors(draft));
+      engine::RuntimeResourcesConfig config;
+      config.metallibPath = metallib;
+      config.modelRoot = root.path();
+      config.model = model::makeModelDescriptor(lora ? "inkling-lora-plan" : "inkling-plan", t, draft,
+                                                ops::visionLayout(t.visionTower, t.hiddenSize),
+                                                model::TargetSource::Gguf, model::VisionSource::None);
+      config.model.sourceIdentity = "synthetic-inkling";
+      config.buildId = config.model.name;
+      config.hostMemory = [] {
+        return std::optional<engine::HostMemory>(engine::HostMemory{64 * engine::kGiB, 64 * engine::kGiB});
+      };
+      Start result;
+      if (lora) {
+        const uint32_t h = t.hiddenSize, q = t.attentionWidth, kv = t.kvWidth();
+        std::vector<Module> modules;
+        const auto add = [&](const std::string &name, uint32_t in, uint32_t out) {
+          modules.push_back(randomModule(name, in, out, 32, 2.0, 0.01, Dtype::F32));
+        };
+        for (uint32_t layer = 0; layer < t.weightLayers; ++layer) {
+          const std::string at = "model.language_model.layers." + std::to_string(layer) + ".self_attn.";
+          add(at + "q_proj.linear", h, q);
+          add(at + "k_proj.linear", h, kv);
+          add(at + "v_proj.linear", h, kv);
+          add(at + "o_proj.linear", q, h);
+        }
+        add("lm_head", h, t.vocabularySize);
+        writeAdapter(root.path() / "lora", modules, Dtype::F32, adapterConfig(32, 64, false));
+        config.model.lora = model::LoraAdapterLayout{32, 2.0f};
+        result.planned =
+            model::loraAdapterBytes(root.path() / "lora", *config.model.lora, model::loraTargetShapes(t));
+        // Sizing must refuse a module at weightLayers (12), even though applications == 24.
+        const fs::path badRoot = root.path() / "bad-layer";
+        fs::create_directories(badRoot);
+        fs::create_directory_symlink(root.path() / "target", badRoot / "target");
+        fs::create_directory_symlink(root.path() / "draft", badRoot / "draft");
+        writeAdapter(badRoot / "lora",
+                     {randomModule("model.language_model.layers." + std::to_string(t.weightLayers) +
+                                       ".self_attn.q_proj.linear",
+                                   h, q, 32, 2.0, 0.01, Dtype::F32)},
+                     Dtype::F32, adapterConfig(32, 64, false));
+        try {
+          static_cast<void>(model::streamableWeights(badRoot, config.model, {}));
+          fail("Inkling 2 sizing accepted a module at weightLayers");
+        } catch (const std::exception &e) {
+          if (std::string(e.what()).find("layer " + std::to_string(t.weightLayers)) == std::string::npos)
+            fail(std::string("Inkling 2 sizing refused layer past weightLayers without naming it: ") + e.what());
+        }
+      }
+      engine::RuntimeBootstrapConfig bootstrap;
+      bootstrap.resources = config;
+      std::unique_ptr<engine::ServingRuntime> runtime;
+      static_cast<void>(test::capturedStderr([&] {
+        runtime = engine::ServingRuntime::start(bootstrap, [](std::span<const uint8_t>) {}, [] { return 0.0; });
+        runtime->announceReady();
+      }));
+      engine::RuntimeResources &resources = runtime->resources();
+      result.budget = resources.memoryPlan().breakdown();
+      result.audit = engine::auditActualMemory(
+          resources.memoryPlan(), resources.actualMemoryReport(runtime->modelRuntime().actualRuntimeMemory()));
+      return result;
+    };
+    try {
+      const Start without = startInkling(false), with = startInkling(true);
+      note("Inkling 2 without an adapter: target weights " + std::to_string(without.budget.targetWeightsBytes) +
+           ", prefill " + std::to_string(without.budget.sharedPrefillBytes) + ", decode " +
+           std::to_string(without.budget.sharedDecodeBytes) + ", unclassified " +
+           std::to_string(without.audit.backendUnclassifiedBytes) + " bytes");
+      note("Inkling 2 with one: target weights " + std::to_string(with.budget.targetWeightsBytes) + " (adapter " +
+           std::to_string(with.planned) + "), prefill " + std::to_string(with.budget.sharedPrefillBytes) +
+           ", decode " + std::to_string(with.budget.sharedDecodeBytes) + ", unclassified " +
+           std::to_string(with.audit.backendUnclassifiedBytes) + " bytes; " + with.audit.describe());
+      if (with.budget.targetWeightsBytes < without.budget.targetWeightsBytes + with.planned ||
+          with.budget.targetWeightsBytes > without.budget.targetWeightsBytes + with.planned + 16384)
+        fail("Inkling 2 plan target weights delta " +
+             std::to_string(with.budget.targetWeightsBytes - without.budget.targetWeightsBytes) + " vs adapter " +
+             std::to_string(with.planned));
+      if (with.budget.sharedPrefillBytes <= without.budget.sharedPrefillBytes ||
+          with.budget.sharedDecodeBytes <= without.budget.sharedDecodeBytes)
+        fail("Inkling 2 arenas planned no scratch for the LoRA updates");
+      if (!with.audit.valid || with.audit.backendUnclassifiedBytes != without.audit.backendUnclassifiedBytes)
+        fail("Inkling 2 start with LoRA held unclassified bytes: " + with.audit.describe());
+    } catch (const std::exception &e) {
+      fail(std::string("Inkling 2 start with LoRA: ") + e.what());
+    }
+  }
   section("the memory plan counts the adapter and its scratch; a misfit refuses the start before the weights load");
 }
 
@@ -2127,7 +2463,7 @@ void plan(const char *metallib) {
 int main(int argc, char **argv) {
   @autoreleasepool {
     if (argc < 2) {
-      std::cerr << "usage: lora-peft METALLIB [formats] [zero] [layers] [shared] [muse] [refusals] [plan] "
+      std::cerr << "usage: lora-peft METALLIB [formats] [zero] [layers] [shared] [muse] [inkling2] [refusals] [plan] "
                    "[NAME of a format...]\n";
       return 2;
     }
@@ -2141,7 +2477,7 @@ int main(int argc, char **argv) {
       for (uint32_t f = 0; f <= FMT_COUNT; ++f)
         if (formatName(f) == s) only.push_back(f);
       if (only.size() == named && s != "formats" && s != "zero" && s != "layers" && s != "shared" && s != "muse" &&
-          s != "refusals" && s != "plan" && s != "negative") {
+          s != "inkling2" && s != "refusals" && s != "plan" && s != "negative") {
         std::cerr << "lora-peft: " << s << " is no section and no format\n";
         return 2;
       }
@@ -2162,6 +2498,7 @@ int main(int argc, char **argv) {
       if (wants("layers")) layers(backend);
       if (wants("shared")) shared(backend);
       if (wants("muse")) muse(backend);
+      if (wants("inkling2")) inkling2(backend);
       if (wants("refusals")) refusals(backend);
       if (wants("plan")) plan(argv[1]);
     } catch (const std::exception &e) {

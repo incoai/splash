@@ -1823,7 +1823,7 @@ ModelDescriptor inspectModelRoot(const std::filesystem::path &root) {
       if (!result.oqh.empty())
         throw std::invalid_argument("LoRA adapters are not supported with oQh models. Remove the adapter or "
                                     "choose a different base model.");
-      // The modules are the projections of the Qwen layers' mixers and FFNs
+      // The modules are the projections of the target layers' mixers and FFNs
       // (model/LoraAdapter.hpp): a family whose layers hold others takes
       // none (QwenTargetDimensions::loraAdapters).
       if (!std::visit([](const auto &layout) { return layout.loraAdapters; }, result.target))
