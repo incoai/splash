@@ -21,6 +21,15 @@ public:
   // layer's unit direction, `width` fp32 values.
   static void add(metal::CommandGraph &graph, metal::MetalBuffer streams, metal::MetalBuffer direction,
                   float alpha, uint32_t rows, uint32_t width);
+
+  // The layer's hyper-connection combine (streams += weight * branch, `rows`
+  // rows of `streams` streams of `hidden` values; `branch` is `rows` rows of
+  // `hidden` bf16 values, `weights` `rows` rows of `streams` fp32) and the
+  // projection above, in one dispatch (metal kernel glp_combine): the same
+  // arithmetic, one dispatch fewer and one pass over the streams fewer.
+  static void addWithCombine(metal::CommandGraph &graph, metal::MetalBuffer streams, metal::MetalBuffer branch,
+                             metal::MetalBuffer weights, metal::MetalBuffer direction, float alpha, uint32_t rows,
+                             uint32_t streamsCount, uint32_t hidden);
 };
 
 } // namespace splash::ops

@@ -445,12 +445,16 @@ void Qwen4ExpTarget::addPrefillExperts(PrefillStep &step, uint32_t index) const 
     ops::lora::replaceSharedOutput(step.graph, step.ffn, *step.moe);
   }
   ops::MoE::addCombine(step.graph, step.ffn, *step.moe);
-  if (!defersCombine(step, index))
-    ops::HyperConnection::addCombine(step.graph, h.streams, h.branch, h.weights, hyperShape(geometry_), step.rows);
-  // GLP: the layer's writes are all in its streams; take the layer's
-  // direction out of them (ops/GlpProject).
-  if (index < glp_.size() && glp_[index])
-    ops::GlpProject::add(step.graph, h.streams, *glp_[index], glpAlpha_, step.rows, geometry_.streamWidth());
+  const ops::HyperShape hyper = hyperShape(geometry_);
+  if (index < glp_.size() && glp_[index]) {
+    // GLP: the layer's writes are all in its streams and the layer's direction
+    // is taken out of them (ops/GlpProject): the combine and the projection
+    // in one dispatch, where the projection follows the combine.
+    ops::GlpProject::addWithCombine(step.graph, h.streams, h.branch, h.weights, *glp_[index], glpAlpha_, step.rows,
+                                    hyper.streams, hyper.hidden);
+  } else if (!defersCombine(step, index)) {
+    ops::HyperConnection::addCombine(step.graph, h.streams, h.branch, h.weights, hyper, step.rows);
+  }
   // The draft reads a decode step's every row of the layers it captures: the
   // mean of their streams, unless it reads the next layer's mix
   // (addPrefillLayer).
