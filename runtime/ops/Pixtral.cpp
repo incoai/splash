@@ -13,6 +13,13 @@ namespace splash::ops {
 using metal::CommandGraph;
 using metal::MetalBuffer;
 
+uint64_t Pixtral::plannedArenaBytes(uint32_t maximumPatches) noexcept {
+  const uint32_t patches = std::min(maximumPatches, maxSide * maxSide);
+  if (patches < 4) return 0;
+  const uint64_t padded = DenseAttention::paddedKeys(patches);
+  return (uint64_t{5} * hidden * padded + uint64_t{2} * intermediate * padded + intermediate) * 2ULL;
+}
+
 Pixtral::Pixtral(metal::MetalBackend &backend, PixtralWeights weights, uint32_t maximumPatches)
     : linear_(backend.capabilities()), weights_(std::move(weights)), patches_(std::min(maximumPatches, maxSide * maxSide)) {
   if (patches_ < 4) throw std::invalid_argument("Pixtral requires a complete 2x2 grid");
@@ -23,7 +30,7 @@ Pixtral::Pixtral(metal::MetalBackend &backend, PixtralWeights weights, uint32_t 
   };
   const auto padded = DenseAttention::paddedKeys(patches_);
   zeros_ = buffer(intermediate);
-  std::fill_n(static_cast<uint16_t *>(zeros_.contents()), intermediate, 0);
+  initializeConstants();
   residual_ = buffer(padded * hidden);
   norm_ = buffer(padded * hidden);
   q_ = buffer(padded * hidden);
@@ -31,6 +38,14 @@ Pixtral::Pixtral(metal::MetalBackend &backend, PixtralWeights weights, uint32_t 
   v_ = buffer(padded * hidden);
   gate_ = buffer(padded * intermediate);
   up_ = buffer(padded * intermediate);
+}
+
+std::array<MetalBuffer, 8> Pixtral::scratchBuffers() const noexcept {
+  return {zeros_, residual_, norm_, q_, k_, v_, gate_, up_};
+}
+
+void Pixtral::initializeConstants() const noexcept {
+  std::fill_n(static_cast<uint16_t *>(zeros_.contents()), intermediate, uint16_t{0});
 }
 
 void Pixtral::encode(CommandGraph &graph, ImageGrid grid, const MetalBuffer &pixels,

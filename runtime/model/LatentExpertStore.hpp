@@ -59,6 +59,9 @@ struct LatentExpertStoreOptions final {
   // Minimum prefill row count and distinct routed experts before reading all missing experts of layer + 1 ahead.
   uint32_t prefillAheadMinRows = 1024u;
   uint32_t prefillAheadMinDistinct = 416u;
+  // Retain demand reads for small decode steps as reclaimable system file
+  // pages outside memoryBytes. No speculative reads or prefill populate it.
+  bool fileCache = false;
   std::shared_ptr<SsdReaders> readers;
   std::function<void()> checkSources;
 };
@@ -97,6 +100,7 @@ public:
 
   [[nodiscard]] ExpertStoreStats stats() const;
   [[nodiscard]] uint64_t readBytes() const noexcept;
+  [[nodiscard]] bool fileCacheEnabled() const noexcept;
 
 private:
   struct Impl;

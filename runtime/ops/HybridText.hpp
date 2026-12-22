@@ -104,6 +104,8 @@ struct SparseHistory final {
 class HybridText final {
 public:
   HybridText(metal::MetalBackend &backend, uint32_t rows, uint32_t context);
+  [[nodiscard]] std::span<const metal::MetalBuffer> scratchBuffers() const noexcept { return scratch_; }
+  void initializeConstants() const noexcept;
   void embed(metal::CommandGraph &graph, const metal::MetalBuffer &tokens, const metal::MetalBuffer &table,
              uint32_t rows) const;
   void embed(metal::CommandGraph &graph, const metal::MetalBuffer &tokens, const TextMatrix &table,
@@ -199,6 +201,7 @@ private:
   metal::MetalBuffer queries_, keys_, values_, indexQ_, indexK_, indexHeads_, scores_, positions_;
   metal::MetalBuffer selectScratch_, mqaPartials_, mqaMeta_;
   metal::MetalBuffer proxyXHalf_, proxyXBias_, proxyCandVal_, proxyCandRow_;
+  std::vector<metal::MetalBuffer> scratch_;
 };
 
 } // namespace splash::ops

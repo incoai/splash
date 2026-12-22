@@ -478,8 +478,8 @@ struct ResidentDecoder::Sequence final {
 };
 
 uint64_t ResidentDecoder::requiredBytes(uint32_t context, uint32_t lanes, bool quantizeTrunk,
-                                        uint64_t expertMemoryBytes, bool externalDraft, bool vision) {
-  return NemoChonk::requiredBytes(context, lanes, quantizeTrunk, expertMemoryBytes, externalDraft, vision);
+                                        uint64_t expertMemoryBytes, bool externalDraft, uint32_t imagePatches) {
+  return NemoChonk::requiredBytes(context, lanes, quantizeTrunk, expertMemoryBytes, externalDraft, imagePatches);
 }
 
 ResidentDecoder::ResidentDecoder(metal::MetalBackend &backend, const std::filesystem::path &directory, uint32_t context,

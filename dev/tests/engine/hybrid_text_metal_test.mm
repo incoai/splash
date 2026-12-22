@@ -6,8 +6,10 @@
 #include "model/LatentExpertStore.hpp"
 #include "model/NemoChonk.hpp"
 #include "model/ResidentDecoder.hpp"
+#include "model/StepScratch.hpp"
 #include "model/WeightSource.hpp"
 #include "ops/HybridText.hpp"
+#include "ops/Pixtral.hpp"
 #include "ops/SparseSelect.hpp"
 
 #include <algorithm>
@@ -1445,7 +1447,15 @@ void streamedExperts(MetalBackend &backend) {
   opts.prefillAheadMinDistinct = 1u;
   opts.checkSources = [owner] { owner->file->checkUnchanged(); };
   opts.readers = std::make_shared<splash::model::SsdReaders>(8);
+  {
+    auto cachedOpts = opts;
+    cachedOpts.memoryBytes = floorBytes;
+    cachedOpts.fileCache = true;
+    splash::model::LatentExpertStore cachedStore(backend, layerSources, owner, std::move(cachedOpts));
+    require(cachedStore.fileCacheEnabled(), "opt-in fileCache should enable decode file caching");
+  }
   splash::model::LatentExpertStore store(backend, std::move(layerSources), owner, std::move(opts));
+  require(!store.fileCacheEnabled(), "LatentExpertStore fileCache must default to off");
 
   auto runStreamed = [&](uint32_t layer, uint32_t rows, bool isPrefill, const MetalBuffer &biasBuf,
                          const std::vector<uint16_t> &expected, const char *label) {
@@ -2218,6 +2228,56 @@ void proxyDraftHeadAndFusedRoutes(MetalBackend &backend) {
   }
 }
 
+void sizingAndStepScratch(MetalBackend &backend) {
+  using splash::model::NemoChonk;
+  using splash::ops::Pixtral;
+  // Vision sizing must account for both Pixtral weights (~3.2 GiB) and patch arena.
+  const uint64_t noVision = NemoChonk::nonExpertBytes(400000u, 2u, true, false, 0u);
+  const uint64_t smallVision = NemoChonk::nonExpertBytes(400000u, 2u, true, false, 4096u);
+  const uint64_t fullVision = NemoChonk::nonExpertBytes(400000u, 2u, true, false, 12100u);
+  require(smallVision - noVision == (3200ULL << 20) + Pixtral::plannedArenaBytes(4096u),
+          "nonExpertBytes small-vision delta mismatch");
+  require(fullVision - noVision == (3200ULL << 20) + Pixtral::plannedArenaBytes(12100u),
+          "nonExpertBytes full-vision delta mismatch");
+  require(fullVision > smallVision && fullVision - noVision > (3700ULL << 20),
+          "nonExpertBytes vision budget undercounts Pixtral weights or arena");
+  // Resident requiredBytes must use the same nonExpertBytes formula (including long-context scratch).
+  require(NemoChonk::requiredBytes(1048576u, 1u, false, 0u, false, 12100u) ==
+              NemoChonk::nonExpertBytes(1048576u, 1u, false, false, 12100u) + NemoChonk::totalExpertMemoryBytes(),
+          "resident requiredBytes diverged from nonExpertBytes + totalExpertMemoryBytes");
+
+  // HybridText scratch buffers must release cleanly via StepScratch and restore constants intact.
+  const uint64_t before = backend.memoryStats().allocatedBytes;
+  splash::ops::HybridText ht(backend, 64u, 4096u);
+  const uint64_t withHt = backend.memoryStats().allocatedBytes;
+  require(withHt > before, "HybridText allocated no scratch buffers");
+  std::vector<MetalBuffer> scratch(ht.scratchBuffers().begin(), ht.scratchBuffers().end());
+  uint64_t sumScratch = 0;
+  for (const MetalBuffer &b : scratch) sumScratch += b.allocatedBytes();
+  require(sumScratch == withHt - before, "HybridText::scratchBuffers missed an allocation");
+  splash::model::StepScratch releasable(backend, std::move(scratch), [&] { ht.initializeConstants(); });
+  releasable.release();
+  require(releasable.released(), "StepScratch did not report released");
+  require(backend.memoryStats().allocatedBytes == before, "StepScratch release did not free all HybridText scratch");
+  require(releasable.restore(splash::metal::admittedWithin), "StepScratch restore returned false");
+  require(!releasable.released() && backend.memoryStats().allocatedBytes == withHt,
+          "StepScratch restore did not recover HybridText allocation size");
+  const auto *pages = static_cast<const uint32_t *>(ht.pages.contents());
+  for (uint32_t i = 0; i < 4096u / SPLASH_TARGET_KV_BLOCK_TOKENS; ++i)
+    require(pages[i] == i, "HybridText pages identity table not restored");
+  // Confirm a real projection executes cleanly after StepScratch restore.
+  const auto wBuf = sharedBuffer(backend, uint64_t{64u} * 64u * 2u);
+  std::fill_n(bits(wBuf), 64u * 64u, roundBfloat16(0.0f));
+  for (uint32_t i = 0; i < 64u; ++i) bits(wBuf)[i * 64u + i] = roundBfloat16(1.0f);
+  std::fill_n(bits(ht.input), 64u * 64u, roundBfloat16(0.0f));
+  for (uint32_t i = 0; i < 64u; ++i) bits(ht.input)[i] = roundBfloat16(float(i + 1));
+  CommandGraph g;
+  ht.project(g, splash::ops::TextMatrix{wBuf, 64u, 64u}, ht.input, ht.update, 1u);
+  static_cast<void>(backend.submitCommandAsync(g.dispatches()).wait());
+  for (uint32_t i = 0; i < 64u; ++i)
+    require(bits(ht.update)[i] == roundBfloat16(float(i + 1)), "HybridText projection failed after StepScratch restore");
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -2242,6 +2302,7 @@ int main(int argc, char **argv) {
     multiRequestKernels(backend);
     attentionSplitBoundaryParity(backend);
     proxyDraftHeadAndFusedRoutes(backend);
+    sizingAndStepScratch(backend);
     if (argc == 5) {
       verifyExternalDFlash(backend, argv[2], argv[4]);
     } else if (argc >= 3) {

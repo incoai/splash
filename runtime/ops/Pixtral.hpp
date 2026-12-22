@@ -19,9 +19,12 @@ struct PixtralWeights final {
 class Pixtral final : public ImageEncoder {
 public:
   static constexpr uint32_t patch = 14, maxSide = 110, hidden = 2048, intermediate = 6144, output = 3072;
+  static uint64_t plannedArenaBytes(uint32_t maximumPatches) noexcept;
   Pixtral(metal::MetalBackend &backend, PixtralWeights weights, uint32_t maximumPatches);
   uint32_t maximumPatches() const noexcept override { return patches_; }
   uint64_t arenaBytes() const noexcept override { return bytes_; }
+  [[nodiscard]] std::array<metal::MetalBuffer, 8> scratchBuffers() const noexcept;
+  void initializeConstants() const noexcept;
   void encode(metal::CommandGraph &graph, ImageGrid grid, const metal::MetalBuffer &pixels,
               const metal::MetalBuffer &embeddings) const override;
   static void inject(metal::CommandGraph &graph, const metal::MetalBuffer &rows, const metal::MetalBuffer &streams,

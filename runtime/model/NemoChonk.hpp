@@ -50,6 +50,8 @@ struct NemoExpertStreaming final {
   uint64_t memoryBytes = 0;
   // Minimum floor retained under pressure (0 -> automatic 85% floorShare).
   uint64_t floorBytes = 0;
+  // Retain demand decode reads in OS file cache outside memoryBytes (--expert-file-cache).
+  bool fileCache = false;
 };
 
 struct NemoLaneSubmit final {
@@ -88,14 +90,15 @@ public:
   static uint64_t minimumExpertMemoryBytes() noexcept;
   static uint64_t totalExpertMemoryBytes() noexcept;
   static uint64_t nonExpertBytes(uint32_t context, uint32_t lanes = 1, bool quantizeTrunk = false,
-                                 bool externalDraft = false, bool vision = false);
+                                 bool externalDraft = false, uint32_t imagePatches = 0);
   static uint64_t requiredBytes(uint32_t context, uint32_t lanes = 1, bool quantizeTrunk = false,
-                                uint64_t expertMemoryBytes = 0, bool externalDraft = false, bool vision = false);
+                                uint64_t expertMemoryBytes = 0, bool externalDraft = false, uint32_t imagePatches = 0);
   NemoChonk(metal::MetalBackend &backend, const std::filesystem::path &directory, uint32_t context, uint32_t chunk,
             uint32_t imagePatches = 0, uint32_t lanes = 1, bool quantizeTrunk = false,
             NemoExpertStreaming expertStreaming = {},
             std::optional<std::filesystem::path> draftDirectory = std::nullopt);
   ~NemoChonk();
+  void preparePipelines();
   WeightMemory &weightMemory() noexcept;
   [[nodiscard]] std::span<ElasticPool *const> pools() noexcept;
   [[nodiscard]] std::optional<ExpertStoreStats> expertStoreStats() const;
@@ -103,7 +106,6 @@ public:
   [[nodiscard]] bool hasPredictor() const noexcept;
   [[nodiscard]] bool hasExternalDraft() const noexcept;
   [[nodiscard]] uint32_t maxProposals() const noexcept;
-  [[nodiscard]] metal::AllocationResult growExpertChunk(const metal::AllocationAdmission &admit);
   uint64_t visionArenaBytes() const noexcept;
   [[nodiscard]] uint32_t lanes() const noexcept;
   [[nodiscard]] uint32_t context() const noexcept;

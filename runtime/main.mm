@@ -335,7 +335,8 @@ int serveResident(engine::RuntimeBootstrapConfig config, engine::FdTransport &tr
   const auto limit = EngineMemoryPolicy::hardBudgetBytes(device.recommendedMaxWorkingSetBytes,
                                                          resources.maximumMemoryBytes, physical);
   MemoryGovernor governor(backend, limit, EngineMemoryPolicy::hostAvailableReserveBytes(physical),
-                          EngineMemoryPolicy::hostSpareReserveBytes(physical), resources.hostMemory, 0);
+                          EngineMemoryPolicy::hostSpareReserveBytes(physical), resources.hostMemory,
+                          model::kPipelineReserveBytes + model::kRuntimeOverheadReserveBytes);
   governor.setPressure(resources.memoryPressure());
   auto admit = governor.allocationAdmission();
   std::unique_ptr<ResidentModel> target;
@@ -345,9 +346,9 @@ int serveResident(engine::RuntimeBootstrapConfig config, engine::FdTransport &tr
   const std::optional<std::filesystem::path> draftDir =
       std::filesystem::is_directory(draftPath) ? std::optional{draftPath} : std::nullopt;
   const bool externalDraft = draftDir.has_value();
-  const bool hasVision = core.maxImagePatches != 0;
   ResidentModel::ExpertStreaming expertStreaming{};
-  const uint64_t residentBytes = ResidentModel::requiredBytes(context, lanes, q8Trunk, 0, externalDraft, hasVision);
+  const uint64_t residentBytes =
+      ResidentModel::requiredBytes(context, lanes, q8Trunk, 0, externalDraft, core.maxImagePatches);
   const uint64_t minExperts = ResidentModel::minimumExpertMemoryBytes();
   const uint64_t allExperts = ResidentModel::totalExpertMemoryBytes();
   const uint64_t charged = governor.snapshot().chargedBytes;
@@ -361,15 +362,20 @@ int serveResident(engine::RuntimeBootstrapConfig config, engine::FdTransport &tr
         throw UsageError("--expert-memory needs at least " + std::to_string((minExperts + (1ULL << 20) - 1) >> 20) +
                          " MiB for " + std::string(ResidentModel::family));
       if (resources.expertMemory.bytes < allExperts)
-        expertStreaming = {.memoryBytes = resources.expertMemory.bytes, .floorBytes = resources.expertMemory.bytes};
+        expertStreaming = {.memoryBytes = resources.expertMemory.bytes,
+                           .floorBytes = resources.expertMemory.bytes,
+                           .fileCache = resources.expertFileCache};
       break;
     case StreamedSetting::Mode::Auto:
       if (residentBytes > budget) {
-        const uint64_t nonExpert = ResidentModel::nonExpertBytes(context, lanes, q8Trunk, externalDraft, hasVision);
+        const uint64_t nonExpert =
+            ResidentModel::nonExpertBytes(context, lanes, q8Trunk, externalDraft, core.maxImagePatches);
         if (budget < nonExpert + minExperts)
           throw UsageError("resident target needs at least " + std::to_string((nonExpert + minExperts) >> 20) +
                            " MiB with streamed experts (budget " + std::to_string(budget >> 20) + " MiB)");
-        expertStreaming = {.memoryBytes = std::min(budget - nonExpert, allExperts), .floorBytes = 0};
+        expertStreaming = {.memoryBytes = std::min(budget - nonExpert, allExperts),
+                           .floorBytes = 0,
+                           .fileCache = resources.expertFileCache};
       }
       break;
   }
@@ -384,7 +390,7 @@ int serveResident(engine::RuntimeBootstrapConfig config, engine::FdTransport &tr
                                 minExperts, expertStreaming.memoryBytes))
             : 0;
     const auto bytes =
-        ResidentModel::requiredBytes(context, lanes, q8Trunk, startupExpertBytes, externalDraft, hasVision);
+        ResidentModel::requiredBytes(context, lanes, q8Trunk, startupExpertBytes, externalDraft, core.maxImagePatches);
     const auto result = admit(bytes, [&] {
       target = std::make_unique<ResidentModel>(backend, resources.modelRoot / "target", context, core.maxImagePatches,
                                                lanes, quantizeTrunk, expertStreaming, draftDir);
@@ -392,10 +398,6 @@ int serveResident(engine::RuntimeBootstrapConfig config, engine::FdTransport &tr
     if (!result)
       throw UsageError("resident target needs " + std::to_string(bytes >> 20) + " MiB: " +
                        metal::allocationFailureName(result.failure));
-    while (const auto stats = target->expertStoreStats()) {
-      if (!stats->growUnitBytes) break;
-      if (!target->growExpertChunk(admit)) break;
-    }
   }
   governor.ledger().close(claim);
   for (model::ElasticPool *elastic : target->pools()) governor.ledger().addPool(*elastic);
@@ -427,6 +429,8 @@ int serveResident(engine::RuntimeBootstrapConfig config, engine::FdTransport &tr
                               .loopMaxTickMilliseconds = transport.maxTickMilliseconds(),
                               .streamedExperts = target->expertStoreStats()});
   });
+  target->preparePipelines();
+  governor.growToTargets(loop.monotonicMilliseconds(), resources.memoryPressure());
   backend.beginServing();
   transport.setControlHandler([&] { return control.run(resources.memoryPressure()); });
   loop.announceReady({.maxConcurrentRequests = lanes, .maxContextTokens = context, .vision = core.maxImagePatches != 0,

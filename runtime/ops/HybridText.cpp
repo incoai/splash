@@ -30,20 +30,20 @@ HybridText::HybridText(metal::MetalBackend &backend, uint32_t rows, uint32_t con
   if (!rows || rows > 8192 || !context || context > 1048576)
     throw std::invalid_argument("invalid hybrid workspace");
   const auto bytes = [&](uint64_t size) {
-    return backend.allocateBuffer(size, metal::BufferStorage::Shared, "hybrid text scratch");
+    auto buffer = backend.allocateBuffer(size, metal::BufferStorage::Shared, "hybrid text scratch");
+    scratch_.push_back(buffer);
+    return buffer;
   };
   auto matrix = [&](uint64_t width) { return bytes(width * DenseLinear::paddedRows(rows) * 2); };
   constexpr uint32_t page = SPLASH_TARGET_KV_BLOCK_TOKENS;
   const uint32_t count = (context + page - 1) / page;
   pages = bytes(count * 4);
-  for (uint32_t i = 0; i < count; ++i) static_cast<uint32_t *>(pages.contents())[i] = i;
   streams = bytes(uint64_t{rows} * 3 * WIDE_WIDTH * 4);
   input = matrix(WIDE_WIDTH);
   prediction = matrix(WIDE_WIDTH);
   shortcut = matrix(WIDE_WIDTH);
   update = matrix(WIDE_WIDTH);
   zeros_ = bytes(GDP_PACKED_WIDTH * 2);
-  std::fill_n(static_cast<uint16_t *>(zeros_.contents()), GDP_PACKED_WIDTH, uint16_t{});
   // Mixer, shared FFN and expert projections execute in sequence. Routing
   // can overlap the mixer, but only touches its own logits, IDs and latent.
   // Once the mixer and shared FFN finish, these rows can hold the
@@ -90,10 +90,7 @@ HybridText::HybridText(metal::MetalBackend &backend, uint32_t rows, uint32_t con
   };
   const uint64_t deltaOutputStart = offset;
   delta.output = temporary(padded * GDP_OUTPUT * 2);
-  std::fill_n(static_cast<uint16_t *>(groupedLatent_.contents()) + uint64_t{rows} * LATENT_ROUTES * LATENT_WIDTH,
-              uint64_t{64} * LATENT_WIDTH, uint16_t{});
-  std::fill_n(static_cast<uint16_t *>(expertHidden_.contents()) + uint64_t{rows} * LATENT_ROUTES * LATENT_HIDDEN,
-              uint64_t{64} * LATENT_HIDDEN, uint16_t{});
+  initializeConstants();
   // A mixer runs either delta or sparse attention. Each finishes before
   // expert expansion, including when a host step runs alongside the mixer.
   offset = 0;
@@ -117,6 +114,18 @@ HybridText::HybridText(metal::MetalBackend &backend, uint32_t rows, uint32_t con
   proxyXBias_ = bytes(uint64_t{8} * TEXT_PROXY_BLOCKS * 4);
   proxyCandVal_ = bytes(uint64_t{8} * TEXT_PROXY_TILES * 4 * 4);
   proxyCandRow_ = bytes(uint64_t{8} * TEXT_PROXY_TILES * 4 * 4);
+}
+
+void HybridText::initializeConstants() const noexcept {
+  constexpr uint32_t page = SPLASH_TARGET_KV_BLOCK_TOKENS;
+  const uint32_t count = (context_ + page - 1) / page;
+  auto *pagePtr = static_cast<uint32_t *>(pages.contents());
+  for (uint32_t i = 0; i < count; ++i) pagePtr[i] = i;
+  std::fill_n(static_cast<uint16_t *>(zeros_.contents()), GDP_PACKED_WIDTH, uint16_t{});
+  std::fill_n(static_cast<uint16_t *>(groupedLatent_.contents()) + uint64_t{capacity_} * LATENT_ROUTES * LATENT_WIDTH,
+              uint64_t{64} * LATENT_WIDTH, uint16_t{});
+  std::fill_n(static_cast<uint16_t *>(expertHidden_.contents()) + uint64_t{capacity_} * LATENT_ROUTES * LATENT_HIDDEN,
+              uint64_t{64} * LATENT_HIDDEN, uint16_t{});
 }
 
 void HybridText::project(CommandGraph &graph, const TextMatrix &m, const MetalBuffer &x, const MetalBuffer &out,

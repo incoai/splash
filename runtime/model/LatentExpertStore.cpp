@@ -7,8 +7,6 @@
 #include <arm_neon.h>
 #endif
 
-#include <sys/sysctl.h>
-
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -44,12 +42,9 @@ static_assert(kGgufExpertBlocks % kPartsPerMatrix == 0u &&
               LATENT_W1_SCALES_BYTES == LATENT_W2_SCALES_BYTES &&
               LATENT_W1_CODES_BYTES == kGgufExpertBlocks * 16u &&
               LATENT_W2_CODES_BYTES == kGgufExpertBlocks * 16u);
-
-uint64_t hostPhysicalMemoryBytes() noexcept {
-  uint64_t bytes = 0;
-  size_t size = sizeof(bytes);
-  return sysctlbyname("hw.memsize", &bytes, &size, nullptr, 0) == 0 && size == sizeof(bytes) ? bytes : 0;
-}
+// Headroom demanded above the OS file-cache floor before opt-in decode reads
+// use cached file handles (one worst-case 8-lane decode round).
+constexpr uint64_t kDecodeFileCacheHeadroomBytes = uint64_t{LATENT_ROUTES} * 8u * LATENT_EXPERT_SLOT_STRIDE;
 
 uint64_t slotTableBytesFor(uint32_t numLayers) noexcept {
   return uint64_t{numLayers} * LATENT_EXPERTS * sizeof(uint32_t);
@@ -332,46 +327,44 @@ struct LatentExpertStore::Impl final {
   Impl(metal::MetalBackend &b, std::vector<std::vector<PlannedSource>> plannedLayers,
        std::shared_ptr<const void> owner, std::shared_ptr<SsdReaders> ssdReaders,
        std::function<void()> sourceCheck, uint32_t prefillLayerCount, uint32_t aheadMinRows,
-       uint32_t aheadMinDistinct, ChunkPlan p)
+       uint32_t aheadMinDistinct, bool fileCache, ChunkPlan p)
       : backend(b), sourcesOwner(std::move(owner)), readers(std::move(ssdReaders)),
         checkSources(std::move(sourceCheck)), layers(std::move(plannedLayers)),
         numLayers(static_cast<uint32_t>(layers.size())), prefillLayers(prefillLayerCount),
         prefillAheadMinRows(aheadMinRows), prefillAheadMinDistinct(aheadMinDistinct), plan(std::move(p)),
         recycler(plan.floorSlots), owners(plan.floorSlots) {
     resetPredictions();
-    // On 48+ GiB Macs, reopen underlying weight files with OS page cache enabled
-    // for decode misses, gated by Splash's CachedSpans pressure/room policy so
-    // smaller Macs (24/36 GiB) or memory-pressured hosts stay on F_NOCACHE and
-    // invalidate cached pages cleanly without triggering RAM compression.
-    const TableFileCache decodeCacheMode =
-        tableFileCacheOf(TableFileCache::Auto, /*planes=*/true, hostPhysicalMemoryBytes());
-    std::map<const WeightSource *, const WeightSource *> reopened;
-    std::vector<CachedSpans::Span> spans;
-    auto cachedFor = [&](const WeightSource *file) -> const WeightSource * {
-      if (!file || decodeCacheMode == TableFileCache::Off) return nullptr;
-      const auto [it, inserted] = reopened.try_emplace(file, nullptr);
-      if (inserted) {
-        if (auto dup = reopenWeightSource(*file, WeightReads::Cached)) {
-          const WeightSource *ptr = cachedSources.emplace_back(std::move(dup)).get();
-          it->second = ptr;
-          if (ptr->bytes() > ptr->dataOffset())
-            spans.push_back({ptr, ptr->dataOffset(), ptr->bytes() - ptr->dataOffset()});
+    if (fileCache) {
+      std::map<const WeightSource *, const WeightSource *> reopened;
+      std::vector<CachedSpans::Span> spans;
+      auto cachedFor = [&](const WeightSource *file) -> const WeightSource * {
+        if (!file) return nullptr;
+        const auto [it, inserted] = reopened.try_emplace(file, nullptr);
+        if (inserted) {
+          if (auto dup = reopenWeightSource(*file, WeightReads::Cached)) {
+            const WeightSource *ptr = cachedSources.emplace_back(std::move(dup)).get();
+            it->second = ptr;
+            if (ptr->bytes() > ptr->dataOffset())
+              spans.push_back({ptr, ptr->dataOffset(), ptr->bytes() - ptr->dataOffset()});
+          }
+        }
+        return it->second;
+      };
+      for (auto &layer : layers) {
+        for (auto &src : layer) {
+          if (src.isGguf) {
+            src.ggufW1.cachedFile = cachedFor(src.ggufW1.file);
+            src.ggufW2.cachedFile = cachedFor(src.ggufW2.file);
+            for (auto &part : src.ggufParts) part.cachedFile = cachedFor(part.file);
+          } else if (src.contiguous) {
+            src.cachedContiguousFile = cachedFor(src.raw.w1Codes->file);
+          }
         }
       }
-      return it->second;
-    };
-    for (auto &layer : layers) {
-      for (auto &src : layer) {
-        if (src.isGguf) {
-          src.ggufW1.cachedFile = cachedFor(src.ggufW1.file);
-          src.ggufW2.cachedFile = cachedFor(src.ggufW2.file);
-          for (auto &part : src.ggufParts) part.cachedFile = cachedFor(part.file);
-        } else if (src.contiguous) {
-          src.cachedContiguousFile = cachedFor(src.raw.w1Codes->file);
-        }
-      }
+      if (!spans.empty())
+        cachedSpans = std::make_unique<CachedSpans>(std::move(spans), TableFileCache::On,
+                                                    expertCacheSampler(kDecodeFileCacheHeadroomBytes));
     }
-    if (!spans.empty()) cachedSpans = std::make_unique<CachedSpans>(std::move(spans), decodeCacheMode);
     scratchMissing.reserve(LATENT_EXPERTS);
     scratchReads.reserve(LATENT_EXPERTS);
     slotTables.reserve(numLayers);
@@ -891,7 +884,7 @@ LatentExpertStore::LatentExpertStore(metal::MetalBackend &backend,
       buildChunkPlan(static_cast<uint32_t>(planned.size()), options, backend.capabilities().maxBufferLengthBytes);
   impl_ = std::make_shared<Impl>(backend, std::move(planned), std::move(sourcesOwner), std::move(readers),
                                  std::move(options.checkSources), prefillLayers, aheadMinRows, aheadMinDistinct,
-                                 std::move(plan));
+                                 options.fileCache, std::move(plan));
 }
 
 LatentExpertStore::~LatentExpertStore() = default;
@@ -1018,5 +1011,7 @@ ExpertStoreStats LatentExpertStore::stats() const {
 uint64_t LatentExpertStore::readBytes() const noexcept {
   return impl_->totalReadBytes.load(std::memory_order_relaxed);
 }
+
+bool LatentExpertStore::fileCacheEnabled() const noexcept { return impl_->cachedSpans != nullptr; }
 
 } // namespace splash::model
