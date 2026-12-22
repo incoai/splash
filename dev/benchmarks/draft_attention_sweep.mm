@@ -72,8 +72,7 @@ MetalBuffer bfloatBuffer(MetalBackend &backend, uint64_t count, uint32_t seed, c
 
 struct Layer final {
   MetalBuffer queries;
-  std::vector<MetalBuffer> keys;
-  std::vector<MetalBuffer> values;
+  LaneTable rings;
   MetalBuffer queryKeys;
   MetalBuffer queryValues;
 };
@@ -134,17 +133,13 @@ int main(int argc, char **argv) {
       for (uint32_t layer = 0; layer < layers; ++layer) {
         Layer &l = stream[layer];
         l.queries = bfloatBuffer(backend, queryBytes / 2, layer * 31 + lanes, "draft queries");
-        for (uint32_t lane = 0; lane < kLanes; ++lane) {
-          // Lanes past the step's bind its last lane's rings, as the cycle's do.
-          if (lane < lanes) {
-            l.keys.push_back(bfloatBuffer(backend, ringElements + tailElements, layer * 977 + lane * 7 + 1, "draft keys"));
-            l.values.push_back(
-                bfloatBuffer(backend, ringElements + tailElements, layer * 977 + lane * 7 + 2, "draft values"));
-          } else {
-            l.keys.push_back(l.keys[lanes - 1]);
-            l.values.push_back(l.values[lanes - 1]);
-          }
+        std::vector<MetalBuffer> keys, values;
+        for (uint32_t lane = 0; lane < lanes; ++lane) {
+          keys.push_back(bfloatBuffer(backend, ringElements + tailElements, layer * 977 + lane * 7 + 1, "draft keys"));
+          values.push_back(
+              bfloatBuffer(backend, ringElements + tailElements, layer * 977 + lane * 7 + 2, "draft values"));
         }
+        l.rings = laneTable({keys, values});
         l.queryKeys = bfloatBuffer(backend, uint64_t{lanes} * SPLASH_DRAFT_KV_HEADS * kRows * SPLASH_DRAFT_HEAD_DIMENSION,
                                    layer * 13 + 3, "draft query keys");
         l.queryValues = bfloatBuffer(backend, uint64_t{lanes} * SPLASH_DRAFT_KV_HEADS * SPLASH_DRAFT_HEAD_DIMENSION * kRows,
@@ -154,10 +149,12 @@ int main(int argc, char **argv) {
       std::vector<CommandGraph> graphs;
       for (const uint32_t splits : splitCounts) {
         const DraftAttentionPlan plan = DraftAttention::plan(shape, lanes, splits);
+        const MetalBuffer lengths =
+            backend.allocateBuffer(sizeof(DraftAttentionBatchParams), BufferStorage::Shared, "draft attention lengths");
+        DraftAttention::writeLengths(lengths, cacheLengths, plan);
         CommandGraph graph;
         for (const Layer &l : stream)
-          DraftAttention::addDecode(graph, {l.queries, l.keys, l.values, l.queryKeys, l.queryValues}, cacheLengths,
-                                    plan);
+          DraftAttention::addDecode(graph, {l.queries, l.rings, l.queryKeys, l.queryValues}, lengths, plan);
         graphs.push_back(std::move(graph));
       }
       // Every split count each round, after a warm-up of at least half a

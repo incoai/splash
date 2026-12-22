@@ -57,15 +57,17 @@ void writeGgufImage(metal::MetalBackend &backend, const metal::MetalBuffer &imag
 // restore. Its record declares the image's resident bytes
 // (gguf::Image::residentBytes) and its formats (gguf::imageFormats).
 [[nodiscard]] WeightFile loadImage(metal::MetalBackend &backend, WeightImages &images, std::string_view prefix,
-                                   std::shared_ptr<const gguf::Image> plan, std::function<void()> checkUnchanged);
+                                   std::shared_ptr<const gguf::Image> plan, std::function<void()> checkUnchanged,
+                                   bool tryUniformQ4K = false);
 // The record loadImage gives `plan`, for an image whose rows stream instead.
 [[nodiscard]] WeightFileRecord imageRecord(const WeightImages &images, std::string_view prefix,
                                            const gguf::Image &plan);
 
 // Whether every 32 values of a tensor of `values` BF16 or F16 values (ggml
 // type `type`) at data offset `offset` of `file`, a GGUF's or a checkpoint's,
-// are exactly an MXFP8 block's (gguf::mxfp8Block), read on a thread per core
-// the first time a process asks: a start's gguf::PlanOptions::exactlyMxfp8.
+// are exactly an MXFP8 block's (gguf::mxfp8Block) with a finite kernel
+// coefficient. A start's gguf::PlanOptions::exactlyMxfp8 reads them on a
+// thread per core the first time a process asks.
 [[nodiscard]] bool exactlyMxfp8(const WeightSource &file, uint64_t offset, uint64_t values, uint32_t type);
 // Whether every one of `values` F32 values at data offset `offset` of `file`
 // is a BF16 value (exactBfloat16), read as exactlyMxfp8 reads: a start's
@@ -81,10 +83,21 @@ void writeGgufImage(metal::MetalBackend &backend, const metal::MetalBuffer &imag
 }
 
 // Rows [first, first + count) of a repack (its sources' rows in order), whole
-// and back to back into `to`, count * ggufRowBytes(format, columns) bytes:
-// the native rows the GPU repacks into those rows' planes. A streamed
-// expert's rows are read with it (model/ExpertStore.hpp), from any thread.
-void readRepackRows(const gguf::Repack &repack, uint64_t first, uint64_t count, uint8_t *to);
+// and back to back into `to`, count * quant_stored_row_bytes(format, columns)
+// bytes: the native rows the GPU repacks into those rows' planes, or a
+// streamed table's rows as stored (BF16's or F16's of any width). A streamed
+// expert's rows are read with it (model/ExpertStore.hpp), from any thread,
+// and a streamed table's a row at a time, each piece of a row as the aligned
+// blocks it lies in (SourceRead::Blocks: an MLX table's codes, scales and
+// biases, an FP8 table's values, whose scale the plan holds).
+void readRepackRows(const gguf::Repack &repack, uint64_t first, uint64_t count, uint8_t *to,
+                    SourceRead read = SourceRead::Plain);
+
+// Whether reading any rows of a repack's source reads all of its codes: an
+// integer tensor's stored along its weight's columns (GPTQ's, AWQ's), read as
+// whole rows of its tensor (readRepackRows), so that its rows are read best a
+// whole source at a time; a piece of a source's rows reads its codes again.
+[[nodiscard]] bool readsWholeSources(const gguf::Repack &repack);
 
 // Where rows [first, first + count) of a repack are in a file, when one of
 // its sources stores them as they are and in order, so that they are read
@@ -105,11 +118,16 @@ struct PlaneRows final {
   uint64_t offset = 0;
   uint64_t rowBytes = 0;
 };
-// The planes of a repack whose one source is an MLX affine, mxfp4 or mxfp8
-// tensor of all its rows in order, from which the GPU builds the native
-// blocks it repacks (moe_expert_load): an affine tensor's codes, scales and
-// biases, an mxfp4 or mxfp8 tensor's codes and scales. None for any other
-// repack, whose native rows readRepackRows builds.
+// The planes of a repack whose one source is an MLX affine tensor of bf16
+// scales and biases, or an mxfp4 or mxfp8 tensor, of all its rows in order,
+// from which the GPU builds the native blocks it repacks (moe_expert_load):
+// an affine tensor's codes, scales and biases, an mxfp4 or mxfp8 tensor's
+// codes and scales. None for any other repack, an affine tensor's of F16
+// scales and biases among them, whose native rows readRepackRows builds.
 [[nodiscard]] std::optional<std::array<PlaneRows, 3>> storedPlanes(const gguf::Repack &repack);
+
+// A streamed expert's stored MXFP8 planes bypass the row reader. Check
+// their exponents once at store creation, before the GPU can use them.
+void validateStoredPlanes(const gguf::Repack &repack);
 
 } // namespace splash::model

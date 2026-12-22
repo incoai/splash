@@ -39,6 +39,8 @@ constexpr uint32_t kBlockTokens = SPLASH_ATTENTION_BLOCK_TOKENS;
 // values and a 128-wide index.
 constexpr kv::Layout kFlashNext{12, 2, 256, kv::Format::Int8, 128, true, 0, 0, kv::Reads::SelectedBlocks};
 constexpr kv::Layout kFlashNextBf16{12, 2, 256, kv::Format::BFloat16, 128, true, 0, 0, kv::Reads::SelectedBlocks};
+// Qwen4-35B-A3B's pages in NVFP4 (kv::Format::Nvfp4).
+constexpr kv::Layout kQwen4Nvfp4{10, 2, 256, kv::Format::Nvfp4, 128, true, 0, 0, kv::Reads::SelectedBlocks};
 
 // Block b's pages, base page first: from b x kv::Layout::blockPages on.
 std::vector<uint32_t> blockOf(const kv::Layout &layout, uint32_t block) {
@@ -57,21 +59,19 @@ std::vector<std::byte> gather(const SlotFormat &format, const test::HostKvPages 
 }
 
 // Record (layer, block) as the kernels address its tokens: per tensor, each
-// head's tokens of the block, keys and token-major values by
-// splash_kv_key_element, scales by splash_kv_scale_element.
+// head's tokens of the block, keys, token-major values and scales each a row
+// of the format's bytes a (KV head, token) (SplashKvAddressing).
 std::vector<std::byte> expectedRecord(const kv::Layout &layout, const test::HostKvPages &pages, uint32_t page,
                                       uint32_t layer, uint32_t block) {
   const SlotFormat::LayerSpans tensors = pages.layerSpans(page, layer);
-  const uint64_t element = layout.format == kv::Format::Int8 ? 1 : 2;
   std::vector<std::byte> record;
   for (uint32_t tensor = SPLASH_KV_KEYS; tensor <= SPLASH_KV_VALUE_SCALES; ++tensor) {
-    const bool scales = tensor % 2;
-    if (scales && layout.format != kv::Format::Int8) continue;
+    const uint64_t width = tensor % 2 ? layout.scaleBytesPerTokenHead() : layout.dataBytesPerTokenHead();
+    if (!width) continue;
     for (uint32_t head = 0; head < layout.kvHeads; ++head) {
       const uint32_t token = block * kBlockTokens;
-      const uint64_t first = scales ? splash_kv_scale_element(head, token) * sizeof(float)
-                                    : splash_kv_key_element(head, token, 0) * element;
-      const uint64_t bytes = kBlockTokens * (scales ? sizeof(float) : SPLASH_KV_HEAD_DIMENSION * element);
+      const uint64_t first = (uint64_t{head} * kv::kPageTokens + token) * width;
+      const uint64_t bytes = kBlockTokens * width;
       const auto run = tensors[tensor].subspan(first, bytes);
       record.insert(record.end(), run.begin(), run.end());
     }
@@ -97,6 +97,9 @@ const std::vector<kv::Layout> &spillableLayouts() {
       {3, 2, 256, kv::Format::Int8, 128, true, 0, 0, kv::Reads::SelectedBlocks},
       {5, 1, 256, kv::Format::Int8, 128, true, 0, 0, kv::Reads::SelectedBlocks},
       {4, 3, 256, kv::Format::Int8, 64, true, 0, 0, kv::Reads::SelectedBlocks},
+      kQwen4Nvfp4,
+      {12, 2, 256, kv::Format::Nvfp4, 128, true, 0, 0, kv::Reads::SelectedBlocks},
+      {3, 2, 256, kv::Format::Nvfp4, 64, true, 0, 0, kv::Reads::SelectedBlocks},
   };
   return layouts;
 }
@@ -126,6 +129,22 @@ void testFlashNextSlots() {
   require(bf16.recordBytes() == 8192 && bf16.recordPitch() == 8192 && bf16.payloadBytes() == 811008 &&
               bf16.recordRange(11, 7) == SlotRange{24576 + 95 * 8192, 8192},
           "Flash-Next BF16 slots are not 8 KiB records after a 24 KiB index");
+}
+
+// Qwen4-35B-A3B's NVFP4 numbers: 2,304 B records of its blocks' codes and
+// scales, at a pitch of 4,096 so that two fill an aligned 8 KiB read, after
+// its 20 KiB index: about int8's slot (353,280 B) in half its bytes a record.
+void testQwen4Nvfp4Slots() {
+  const SlotFormat format(kQwen4Nvfp4);
+  require(format.recordBytes() == 2304 && format.recordPitch() == 4096 &&
+              format.indexRange() == SlotRange{0, 20480} && format.payloadBytes() == 346368,
+          "Qwen4-35B-A3B NVFP4 slots are not 2,304 B records at a 4,096 B pitch after a 20 KiB index");
+  for (uint32_t layer = 0; layer < kQwen4Nvfp4.attentionLayers; ++layer)
+    for (uint32_t block = 0; block < kBlocks; ++block) {
+      const SlotRange record = format.recordRange(layer, block);
+      require(record.offset / kUnit == (record.offset + record.bytes - 1) / kUnit,
+              "a Qwen4-35B-A3B NVFP4 record is not within one aligned read");
+    }
 }
 
 // The pitch rule: records follow the index from its aligned end, each within
@@ -179,9 +198,16 @@ void testUnspillableLayouts() {
   for (const kv::Layout &layout : {kv::Layout{16, 4, 256}, kv::Layout{10, 2, 256, kv::Format::BFloat16},
                                    kv::Layout{12, 2, 256, kv::Format::Int8, 0, true},
                                    kv::Layout{6, 4, 128, kv::Format::Int8, 0, false, 512, 0b011010},
-                                   kv::Layout{7, 4, 128, kv::Format::BFloat16, 0, false, 512, 0b1110110}}) {
+                                   kv::Layout{7, 4, 128, kv::Format::BFloat16, 0, false, 512, 0b1110110},
+                                   // Muse Glimmer's 39 windowed layers take three pages with uniform
+                                   // storage and ten when the 13 full layers use Q4 and the windows BF16.
+                                   kv::Layout{52, 2, 128, kv::Format::Q4, 0, false, 2047, 0x7777777777777},
+                                   kv::Layout{52, 2, 128, kv::Format::Int8, 0, false, 2047, 0x7777777777777},
+                                   kv::Layout{52, 2, 128, kv::Format::BFloat16, 0, false, 2047, 0x7777777777777}}) {
     const SlotFormat format(layout);
-    const uint64_t block = uint64_t{layout.attentionLayers} * layout.bytesPerLayerPage();
+    uint64_t block = 0;
+    for (uint32_t layer = 0; layer < layout.attentionLayers; ++layer)
+      block += layout.forLayer(layer).bytesPerLayerPage();
     const bool windowed = layout.components() != kv::componentBit(kv::Component::Base);
     const uint64_t base = windowed ? uint64_t{layout.pageSlots()} * layout.bytesPerLayerPage() : block;
     require(format.version() == 0 && format.payloadBytes() == base &&
@@ -217,10 +243,11 @@ void testUnspillableLayouts() {
       require(gather(format, pages, 1, part) == gather(format, pages, 0, part),
               "a whole restore did not put a part's spans back in order");
     }
-    for (const uint32_t page : blockOf(layout, 1))
-      for (uint32_t slot = layout.usedSlots(page - layout.blockPages()); slot < layout.pageSlots(); ++slot)
-        for (const std::span<std::byte> tensor : pages.slotSpans(page, slot))
-          require(zero(tensor), "a whole restore wrote a window unit's padding");
+    for (const uint32_t page : blockOf(layout, 1)) {
+      const uint32_t part = page - layout.blockPages();
+      const uint64_t used = layout.usedSlots(part) * layout.forPage(part).bytesPerLayerPage();
+      require(zero(pages.page(page).subspan(used)), "a whole restore wrote a window unit's padding");
+    }
     rejects([&] { static_cast<void>(format.indexRange()); }, "has no block records",
             "a layout that cannot spill has an index range");
     rejects([&] { static_cast<void>(format.recordRange(0, 0)); }, "has no block records",
@@ -228,7 +255,9 @@ void testUnspillableLayouts() {
     rejects([&] { format.scatterRecord({}, pages.layerSpans(0, 0), 0); }, "has no block records",
             "a layout that cannot spill scattered a record");
   }
-  for (const kv::Layout &layout : {kv::Layout{}, kv::Layout{12, 2, 256, kv::Format::Int8, 128, false}})
+  for (const kv::Layout &layout : {kv::Layout{}, kv::Layout{12, 2, 256, kv::Format::Int8, 128, false},
+                                   // Three Q4 layers leave a page too small for one BF16 window layer.
+                                   kv::Layout{4, 2, 128, kv::Format::Q4, 0, false, 2047, 0b1}})
     rejects([&] { static_cast<void>(SlotFormat(layout)); }, "layout is invalid", "an invalid layout has a slot format");
 }
 
@@ -337,6 +366,7 @@ void testRejections() {
 int main() {
   try {
     testFlashNextSlots();
+    testQwen4Nvfp4Slots();
     testPitchRule();
     testUnspillableLayouts();
     testTransfersAndScatters();

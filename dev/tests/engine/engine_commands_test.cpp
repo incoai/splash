@@ -1,3 +1,4 @@
+#include "EngineHarness.hpp"
 #include "EngineTestSupport.hpp"
 #include "MemoryPasses.hpp"
 #include "TestChecks.hpp"
@@ -5,11 +6,13 @@
 #include "TestExecutor.hpp"
 #include "TestKvPool.hpp"
 #include "TestRegistry.hpp"
+#include "TimingProfile.hpp"
 #include "engine/Engine.hpp"
 #include "engine/PassCommand.hpp"
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <functional>
 #include <limits>
 #include <memory>
@@ -42,6 +45,8 @@ using splash::test::require;
 class PassesOfTwo final {
 public:
   PassesOfTwo() {
+    for (const uint64_t id : {1, 2})
+      scheduler.submit({.id = id, .prefillTokens = 1});
     BatchPlan first{.kind = WorkKind::Prefill, .items = {{.requestId = 1}, {.requestId = 2}}};
     first.passes = 3;
     std::vector<ModelBatchItem> items(2);
@@ -59,7 +64,7 @@ public:
       return {};
     }
   } work;
-  Scheduler scheduler{{.limits = {.commandRows = 2048, .layers = 3, .maximumPasses = 3}}, work};
+  Scheduler scheduler{{}, {.commandRows = 2048, .layers = 3, .maximumPasses = 3}, work};
   std::set<uint64_t> ended;
   PassCommand command{scheduler, [this](uint64_t id) { return ended.contains(id); }};
 };
@@ -199,7 +204,7 @@ void testPrefillPassesInterleaveDecodeAndEndAtACancel() {
                                            : test::CommandTimes{500.0, 300.0};
     };
     Events events;
-    engine::Engine engine(test::engineConfig({.decodeShare = 0.5}), cache, model, events);
+    engine::Engine engine(test::engineConfig({.scheduling = {.decodeShare = 0.5}}), cache, model, events);
     guardReleases(storage, engine);
     model.time(test::passingTarget());
     EngineRequest decoding = request(1, std::vector<uint32_t>(100, 3));
@@ -264,8 +269,9 @@ struct PassingEngine {
     std::vector<size_t> captures;
   };
   explicit PassingEngine(bool governed = false)
-      : engine(governed ? host.connect({.decodeShare = 0.5}) : test::engineConfig({.decodeShare = 0.5}), cache,
-               model, events) {
+      : engine(governed ? host.connect({.scheduling = {.decodeShare = 0.5}})
+                        : test::engineConfig({.scheduling = {.decodeShare = 0.5}}),
+               cache, model, events) {
     model.decodeFinishes = false;
     model.commandTimes = [this](const BatchPlan &plan, std::span<const ModelBatchItem> items) {
       Command command{plan.kind, {}, plan.pass, plan.passes, {}};
@@ -1040,10 +1046,47 @@ void testAnEndedLaneLeavesAStartResident() {
           "a start counted a lane that had ended between its command's passes");
 }
 
+// Short turns arrive while a long streamed prompt's first group is in
+// flight. They should finish together at the next command, without waiting
+// for the long lane's nearly full group. The long lane keeps its groups.
+void testShortTurnsBetweenStreamedGroups() {
+  constexpr uint32_t group = 4 * model::ExecutionLimits::prefillTokenBudget;
+  const auto &profile = test::kM6FlashNextQ2;
+  test::EngineHarness harness({.pages = 2048,
+                               .engine = {.maxContext = 131072},
+                               .timing = &profile,
+                               .shape = test::commandShape(group, profile.layers, true)});
+  harness.model.firstTokens = true;
+  auto submit = [&](uint64_t id, uint32_t rows) {
+    auto prompt = harness.request(id, std::vector<uint32_t>(rows, id));
+    prompt.deadlineMilliseconds = 120'000;
+    harness.engine.submit(std::move(prompt));
+  };
+  submit(1, 3 * group - 512);
+  harness.runUntil([&] { return !harness.commands().empty(); }, "no first group");
+  submit(2, 64);
+  submit(3, 300);
+  submit(4, 24);
+  harness.runUntilIdle();
+  const auto &events = harness.events;
+  require(events.completedCount == 4 && harness.model.prefillRows == 3 * group - 512 + 64 + 300 + 24,
+          "the mixed prompts did not finish with each row run once");
+  const auto &times = events.tokenTimes;
+  require(times.at(4).front() == times.at(2).front() && times.at(2).front() == times.at(3).front() &&
+              times.at(3).front() < times.at(1).front(),
+          "the turns did not answer together before the long prompt");
+  std::vector<std::vector<uint32_t>> groups;
+  for (const auto &command : harness.commands())
+    if (command.kind == WorkKind::Prefill && !command.pass)
+      groups.push_back(command.rows);
+  require(groups == std::vector<std::vector<uint32_t>>{{group}, {24, 64, 300}, {group}, {group - 512}},
+          "a group of the long prompt delayed the short turns or was split");
+}
+
 // A lane joins a command with the rows that spare it a command of its own,
 // never to fill the leader's chunk, which delays the leader and advances no
-// one's completion: beside a prompt of 30 rows, one of 2060 takes 12, and its
-// other 2048 run as a chunk of their own.
+// one's completion: beside a prompt of 30 rows, one of 2060 takes 12, up to
+// an attention tile's end (16), and its other 2044 run as a chunk of their own.
 void testALaneJoinsWithTheRowsThatSpareItACommand() {
   test::TestKvStorage storage(512, 4096, 4);
   KvPool pool(storage, 0);
@@ -1067,8 +1110,138 @@ void testALaneJoinsWithTheRowsThatSpareItACommand() {
   engine.submit(request(2, std::vector<uint32_t>(30, 8)));
   runUntilIdle(engine);
   require(events.completedCount == 2 &&
-              commands == std::vector<std::vector<uint32_t>>{{12, 30}, {2048, 0}},
+              commands == std::vector<std::vector<uint32_t>>{{16, 30}, {2044, 0}},
           "a lane joined a command with more rows than spare it a command of its own");
+}
+
+// The engine holds overdue long prompts to its long-prompt share of prefill
+// time, as it counts it (long_prompt_ms): two prompts of three chunks beside
+// two clients' 1,500-token prompts, each sent as the client's last one
+// answers, on the M6's dense 27B at a share of a fifth, lead together at most
+// a fifth of the prefill time to their first tokens and a command, the older
+// first.
+void testOverdueLongPromptsLeadTheEnginesShare() {
+  constexpr double kShare = 0.2;
+  test::EngineHarness harness(
+      {.pages = 2048, .engine = {.scheduling = {.longPromptShare = kShare}}, .timing = &test::kDense27B});
+  harness.model.firstTokens = true;
+  const auto submit = [&](uint64_t id, uint32_t tokens) {
+    EngineRequest value = harness.request(id, std::vector<uint32_t>(tokens, static_cast<uint32_t>(id)));
+    value.deadlineMilliseconds = 3'600'000.0;
+    harness.engine.submit(std::move(value));
+  };
+  submit(1, 3 * model::ExecutionLimits::prefillTokenBudget);
+  submit(2, 3 * model::ExecutionLimits::prefillTokenBudget);
+  std::array<uint64_t, 2> clients{100, 200};
+  for (const uint64_t id : clients)
+    submit(id, 1500);
+  const auto answered = [&](uint64_t id) { return harness.events.tokenTimes.contains(id); };
+  harness.runUntil(
+      [&] {
+        for (uint64_t &id : clients)
+          if (answered(id))
+            submit(++id, 1500);
+        return answered(1) && answered(2);
+      },
+      "the long prompts did not answer");
+  double prefill = 0.0, longest = 0.0, led = 0.0;
+  for (const test::EngineHarness::Command &command : harness.commands())
+    if (command.kind == WorkKind::Prefill) {
+      prefill += command.wallMilliseconds;
+      longest = std::max(longest, command.wallMilliseconds);
+    }
+  const SchedulerSnapshot scheduler = harness.engine.snapshot().scheduler;
+  for (const SchedulerSnapshot::Units &units : scheduler.units)
+    led += units.longPromptMilliseconds;
+  require(led > 0.0 && led <= kShare * prefill + longest &&
+              harness.events.tokenTimes.at(1).front() < harness.events.tokenTimes.at(2).front(),
+          "the long prompts led " + std::to_string(led) + " ms of " + std::to_string(prefill) +
+              " ms of prefill, or the younger answered first");
+}
+
+// A start that would take a lower priority's lane is passed over as one with
+// a lane free for it is: a prompt of three chunks that later prompts of a few
+// rows fewer passed over for three times its own prefill, some 57 s, starts in
+// the last free lane, and with every lane resident, a Background decoder short
+// of its promotion among them, leads its first unit ahead of a 300-token start,
+// which takes that unit from the long-prompt share; the start leads the next
+// prefill command in the Background lane it suspends, though the long prompt's
+// wait has it overdue still.
+void testAnOverdueLongPromptTakesTheShareFromAPreemptingStart() {
+  test::EngineHarness harness({.pages = 2048, .timing = &test::kDense27B});
+  harness.model.firstTokens = true;
+  harness.model.decodeFinishes = false;
+  const auto submit = [&](uint64_t id, uint32_t tokens, RequestPriority priority, uint32_t output = 4096) {
+    EngineRequest value = harness.request(id, std::vector<uint32_t>(tokens, static_cast<uint32_t>(id)));
+    value.priority = priority;
+    value.maxNewTokens = output;
+    value.deadlineMilliseconds = 3'600'000.0;
+    harness.engine.submit(std::move(value));
+  };
+  submit(1, 300, RequestPriority::Background);
+  harness.runUntil([&] { return harness.events.outputs.contains(1); }, "the Background lane did not decode");
+  submit(2, 3 * model::ExecutionLimits::prefillTokenBudget, RequestPriority::Normal);
+  submit(3, 400, RequestPriority::Normal);
+  // One at a time in the third lane, each answered by a token.
+  for (const uint64_t id : {10u, 11u, 12u, 13u})
+    submit(id, 6000, RequestPriority::Normal, 1);
+  harness.runUntil([&] { return std::ranges::count(harness.events.startIds, 2u) != 0; },
+                   "the long prompt did not start");
+  const size_t before = harness.commands().size();
+  submit(5, 300, RequestPriority::Normal);
+  std::vector<test::EngineHarness::Command> prefills;
+  harness.runUntil(
+      [&] {
+        prefills.clear();
+        for (size_t index = before; index < harness.commands().size(); ++index)
+          if (harness.commands()[index].kind == WorkKind::Prefill)
+            prefills.push_back(harness.commands()[index]);
+        return prefills.size() == 2;
+      },
+      "the start did not lead a prefill command");
+  double led = 0.0;
+  for (const SchedulerSnapshot::Units &units : harness.engine.snapshot().scheduler.units)
+    led += units.longPromptMilliseconds;
+  require(prefills[0].lanes == std::vector<uint64_t>{2} && std::abs(led - prefills[0].wallMilliseconds) < 1e-6 &&
+              prefills[1].lanes.front() == 5 && harness.engine.snapshot().prioritySuspensions == 1 &&
+              !harness.model.requests.at(1).resident,
+          "the long prompt's unit ahead of the preempting start took " + std::to_string(led) + " ms of its " +
+              std::to_string(prefills[0].wallMilliseconds) + " from the long-prompt share, or request " +
+              std::to_string(prefills[1].lanes.front()) + " led the next prefill command, or the Background " +
+              "lane was not suspended for the start");
+}
+
+// At one lane, where a prompt holds the only lane, prompts start in arrival
+// order: a long prompt alone, beside the starts that wait for its lane, takes
+// nothing from the long-prompt share, nor does a long one that starts as the
+// lane frees beside the later ones, and long and short prompts that waited
+// start as they arrived. Counted against those starts, the share their units
+// took started the short ones first.
+void testOneLaneStartsPromptsInArrivalOrder() {
+  test::EngineHarness harness(
+      {.pages = 2048, .timing = &test::kDense27B, .shape = [](test::Executor &model) {
+         model.lanes = model.maximumLanes = 1;
+       }});
+  harness.model.firstTokens = true;
+  const auto submit = [&](uint64_t id, uint32_t tokens) {
+    EngineRequest value = harness.request(id, std::vector<uint32_t>(tokens, static_cast<uint32_t>(id)));
+    value.deadlineMilliseconds = 3'600'000.0;
+    harness.engine.submit(std::move(value));
+  };
+  constexpr uint32_t kChunk = model::ExecutionLimits::prefillTokenBudget;
+  submit(1, 4 * kChunk + 100);
+  harness.runUntil([&] { return !harness.events.startIds.empty(); }, "the first prompt did not start");
+  submit(2, 2 * kChunk + 100);
+  submit(3, 300);
+  submit(4, 3 * kChunk);
+  submit(5, 300);
+  harness.runUntil([&] { return harness.events.tokenTimes.contains(5); }, "the waiting prompts did not answer");
+  require(harness.events.startIds == std::vector<uint64_t>{1, 2, 3, 4, 5},
+          "at one lane the prompts did not start in arrival order");
+  double led = 0.0;
+  for (const SchedulerSnapshot::Units &units : harness.engine.snapshot().scheduler.units)
+    led += units.longPromptMilliseconds;
+  require(led == 0.0, "at one lane the long prompts took " + std::to_string(led) + " ms from the long-prompt share");
 }
 
 // A prefill command of each lane's rows as the model ran it.
@@ -1088,6 +1261,42 @@ void recordPrefills(Executor &model, RanRows &commands) {
     }
     return test::CommandTimes{};
   };
+}
+
+void testOptionalGrowthKeepsRecoveryThroughCancellation() {
+  test::EngineHarness h({.pages = 2048,
+                         .extentPages = 256,
+                         .memory = test::FakeMemory::Config{},
+                         .timing = &test::kM635B,
+                         .shape = test::commandShape(8192, 1, true)});
+  auto submit = [&](uint64_t id, uint32_t rows, uint32_t token) {
+    auto r = h.request(id, std::vector<uint32_t>(rows, token));
+    r.deadlineMilliseconds = 1e9;
+    h.engine.submit(std::move(r));
+  };
+  submit(1, 2017, 7);
+  h.runUntilIdle();
+  const auto start = h.commands().size();
+  // Budget two extents and three snapshots. A different warm prefix
+  // forces reclaim when the second command asks for its optional tail.
+  h.model.reservationObserver = [&] {
+    if (h.memory->held("limit"))
+      return;
+    const auto need = 512 * 4096 - h.storage.allocatedBytes() + 3 * 64 + 32;
+    h.memory->hold("limit", h.governor->snapshot().headroomBytes - need);
+  };
+  submit(2, 15968, 1);
+  h.runUntil([&] { return h.commands().size() == start + 2 && h.engine.commandInFlight(); },
+             "the second command did not launch");
+  require(h.commands().back().rows.front() == 7776, "the second command was cut");
+  h.engine.cancel(2, h.now());
+  h.runUntilIdle();
+  h.model.reservationObserver = nullptr;
+  h.memory->release("limit", h.memory->held("limit"));
+  submit(3, 15968, 1);
+  h.runUntilIdle();
+  require(h.events.starts.back() == 8192 && h.events.failedCount == 0,
+          "optional growth evicted the last recoverable checkpoint before cancellation");
 }
 
 // A capture refused at a boundary inside a lane's command cuts the command there
@@ -1353,6 +1562,208 @@ void testSpillPromptsTriedTogetherPrefillApart() {
           "two Spill prompts tried together prefilled together, the later one behind");
 }
 
+// An engine on the harness's clock whose prefill commands take
+// kPacedPrefillMilliseconds and decode ones kPacedDecodeMilliseconds, at a GPU
+// share of `percent` where given, serving a request that decodes on and, once
+// it decodes, a second one beside it.
+constexpr double kPacedPrefillMilliseconds = 40.0, kPacedDecodeMilliseconds = 10.0;
+// Engine.cpp's kGpuSharePauseMilliseconds: the least pause.
+constexpr double kPacedLeastPauseMilliseconds = 50.0;
+struct PacedHarness final {
+  explicit PacedHarness(std::optional<uint32_t> percent) {
+    harness.model.decodeFinishes = false;
+    harness.model.commandTimes = [](const BatchPlan &plan, std::span<const ModelBatchItem>) {
+      return test::CommandTimes{.wallMilliseconds = plan.kind == WorkKind::Prefill ? kPacedPrefillMilliseconds
+                                                                                    : kPacedDecodeMilliseconds};
+    };
+    if (percent)
+      harness.engine.setGpuShare(*percent, harness.now());
+    submit(1);
+    harness.runUntil([&] { return harness.commands().size() >= 4; }, "the first request did not decode");
+    submit(2);
+    harness.runUntil([&] { return harness.commands().size() >= 16; }, "the requests did not decode together");
+  }
+  void submit(uint64_t id) {
+    EngineRequest decoder = harness.request(id, std::vector<uint32_t>(40, uint32_t(id)));
+    decoder.maxNewTokens = 4000;
+    decoder.deadlineMilliseconds = 1e9;
+    harness.engine.submit(std::move(decoder));
+  }
+  // The time between the end of command `index - 1` and the start of command `index`.
+  [[nodiscard]] double gapBefore(size_t index) const {
+    const auto &before = harness.commands()[index - 1];
+    return harness.commands()[index].startMilliseconds - (before.startMilliseconds + before.wallMilliseconds);
+  }
+  // Runs until a command retired and the pause after it holds the next.
+  void runUntilPaused() {
+    harness.runUntil(
+        [&] {
+          const std::optional<double> wakeup = harness.engine.nextWakeupMilliseconds();
+          return !harness.engine.commandInFlight() && wakeup && *wakeup > harness.now() && *wakeup < 1e8;
+        },
+        "no pause held a command back");
+  }
+
+  test::EngineHarness harness{{.pages = 1024, .timing = &test::kM6FlashNextQ2}};
+};
+
+// Below a whole share each command, prefill or decode, of one lane or two,
+// owes a pause of its own time times 100 / share - 1: its own time at 50%, the
+// least share. The commands run back to back until they owe the least pause,
+// and then the next waits for all they owe, however long the pause before them
+// was, so that the pauses do not compound and the GPU works 50% of the time. The model's
+// commands start at the pauses' ends, so that its cost samples, from each
+// submission to its results, hold no pause; the engine's own time for each
+// command (batchCompleted's cycle) holds none either, and the pauses' sum is
+// reported apart.
+void testAGpuShareOwesEachCommandsOwnTime() {
+  PacedHarness paced(50);
+  const auto &commands = paced.harness.commands();
+  require(std::ranges::any_of(commands, [](const auto &command) { return command.lanes.size() == 2; }) &&
+              std::ranges::count_if(commands, [](const auto &command) { return command.kind == WorkKind::Prefill; }) ==
+                  2,
+          "the requests did not prefill apart and decode together");
+  double busy = 0.0, paused = 0.0, owed = 0.0, busyToLastPause = 0.0;
+  size_t pauses = 0;
+  for (size_t index = 1; index < commands.size(); ++index) {
+    busy += commands[index - 1].wallMilliseconds;
+    owed += commands[index - 1].wallMilliseconds;
+    const double gap = paced.gapBefore(index);
+    if (owed < kPacedLeastPauseMilliseconds) {
+      require(gap == 0.0, "command " + std::to_string(index) + " waited " + std::to_string(gap) +
+                              " ms, its commands owing less than the least pause");
+      continue;
+    }
+    require(std::abs(gap - owed) < 1e-9, "command " + std::to_string(index) + " waited " + std::to_string(gap) +
+                                             " ms where the commands before it owed " + std::to_string(owed));
+    paused += gap;
+    owed = 0.0;
+    busyToLastPause = busy;
+    ++pauses;
+  }
+  require(pauses >= 4 && std::abs(busyToLastPause / (busyToLastPause + paused) - 0.5) < 1e-9,
+          "the GPU did not work 50% of the time");
+  require(std::abs(paced.harness.engine.snapshot().pausedMilliseconds - paused) < 1e-9 &&
+              paced.harness.engine.snapshot().gpuSharePercent == 50,
+          "the pauses' time or the share was reported otherwise");
+  const std::vector<std::pair<WorkKind, double>> &cycles = paced.harness.events.cycles;
+  for (size_t index = 0; index < cycles.size(); ++index)
+    require(cycles[index].second == commands[index].wallMilliseconds,
+            "the engine's time for command " + std::to_string(index) + " held its pause");
+}
+
+// A pause the loop ends late leaves its lateness to the commands after it, at
+// most a whole least pause: the next pause is that much shorter, so that the
+// GPU still works the share of the time.
+void testALatePauseLeavesItsLatenessAsCredit() {
+  for (const double late : {7.0, 400.0}) {
+    PacedHarness paced(50);
+    test::EngineHarness &harness = paced.harness;
+    paced.runUntilPaused();
+    harness.advanceTo(*harness.engine.nextWakeupMilliseconds() + late);
+    const size_t resumed = harness.commands().size();
+    paced.runUntilPaused();
+    const auto &commands = harness.commands();
+    double owed = 0.0;
+    for (size_t index = resumed; index < commands.size(); ++index)
+      owed += commands[index].wallMilliseconds;
+    const double credit = std::min(late, kPacedLeastPauseMilliseconds);
+    require(std::abs(*harness.engine.nextWakeupMilliseconds() - harness.now() - (owed - credit)) < 1e-9,
+            "a pause " + std::to_string(late) + " ms late was not followed by one " + std::to_string(credit) +
+                " ms shorter");
+  }
+}
+
+// An engine with nothing to do pays what its commands owed as it idles: a
+// request that comes at once waits for the rest, one that comes later waits
+// for nothing, and idleness earns no credit, so that the pause after a
+// request is all its commands owe. At 75% a one-token request's two commands
+// of 40 ms owe 26.7 ms, less than the least pause.
+void testAnIdleEnginePaysWhatItsCommandsOwed() {
+  test::EngineHarness harness{{.pages = 1024, .timing = &test::kM6FlashNextQ2}};
+  harness.model.commandTimes = [](const BatchPlan &, std::span<const ModelBatchItem>) {
+    return test::CommandTimes{.wallMilliseconds = kPacedPrefillMilliseconds};
+  };
+  harness.engine.setGpuShare(75, harness.now());
+  const auto &commands = harness.commands();
+  // Serves request `id`, ticks once with nothing to do, as the native loop
+  // does before the next request comes, and returns its first command's
+  // index.
+  const auto serve = [&](uint64_t id) {
+    const size_t first = commands.size();
+    harness.engine.submit(harness.request(id, std::vector<uint32_t>(40, uint32_t(id))));
+    harness.runUntil(
+        [&] { return harness.events.completedCount == id && !harness.engine.commandInFlight(); },
+        "the request did not complete");
+    require(!harness.tick(), "an engine with nothing to do made progress");
+    double owed = 0.0;
+    for (size_t index = first; index < commands.size(); ++index)
+      owed += commands[index].wallMilliseconds / 3.0;
+    require(owed < kPacedLeastPauseMilliseconds && commands.size() > first,
+            "a one-token request's commands owed a whole pause");
+    return first;
+  };
+  const auto retiredBefore = [&](size_t index) {
+    return commands[index - 1].startMilliseconds + commands[index - 1].wallMilliseconds;
+  };
+  const auto owedBefore = [&](size_t from, size_t to) {
+    double owed = 0.0;
+    for (size_t index = from; index < to; ++index)
+      owed += commands[index].wallMilliseconds / 3.0;
+    return owed;
+  };
+  const size_t first = serve(1);
+  const size_t second = serve(2);
+  require(std::abs(commands[second].startMilliseconds - (retiredBefore(second) + owedBefore(first, second))) < 1e-9,
+          "a request that came as the engine idled did not wait for what its commands owed");
+  harness.advanceTo(harness.now() + 500.0);
+  const double later = harness.now();
+  const size_t third = serve(3);
+  require(commands[third].startMilliseconds == later, "a request that came after the debt was paid waited");
+  const std::optional<double> wakeup = harness.engine.nextWakeupMilliseconds();
+  require(wakeup && std::abs(*wakeup - harness.now() - owedBefore(third, commands.size())) < 1e-9,
+          "idleness left credit: the pause after the third request was not all its commands owed");
+}
+
+// At a whole share, as before any is set, nothing waits: each command starts
+// as the one before it ends, and no pause is counted.
+void testAWholeGpuShareNeverWaits() {
+  for (const std::optional<uint32_t> percent : {std::optional<uint32_t>(), std::optional<uint32_t>(100)}) {
+    PacedHarness paced(percent);
+    for (size_t index = 1; index < paced.harness.commands().size(); ++index)
+      require(paced.gapBefore(index) == 0.0, "a command waited at a whole share");
+    require(paced.harness.engine.snapshot().pausedMilliseconds == 0.0 &&
+                paced.harness.engine.snapshot().gpuSharePercent == 100,
+            "a pause was counted at a whole share");
+  }
+}
+
+// A change of the share ends the pause in effect, which the share before set,
+// and counts the time it held: the next command starts at once at a whole
+// share. The share in effect set again changes nothing. A share outside 50 to
+// 100 percent is refused.
+void testAGpuShareChangeEndsThePause() {
+  PacedHarness paced(50);
+  test::EngineHarness &harness = paced.harness;
+  paced.runUntilPaused();
+  const size_t retired = harness.commands().size();
+  const double until = *harness.engine.nextWakeupMilliseconds();
+  harness.engine.setGpuShare(50, harness.now());
+  require(harness.engine.nextWakeupMilliseconds() == until && !harness.tick() && harness.commands().size() == retired,
+          "the share in effect set again ended its pause");
+  const double paused = harness.engine.snapshot().pausedMilliseconds;
+  harness.advanceTo(harness.now() + 3.0);
+  harness.engine.setGpuShare(100, harness.now());
+  require(harness.engine.snapshot().pausedMilliseconds == paused + 3.0,
+          "the pause a change ended was not counted until the change");
+  require(harness.tick() && harness.commands().size() == retired + 1 &&
+              harness.commands().back().startMilliseconds == harness.now(),
+          "the next command waited out the pause a share before the change set");
+  for (const uint32_t percent : {49U, 10U, 101U, 0U})
+    test::rejects([&] { harness.engine.setGpuShare(percent, harness.now()); },
+                  "the GPU share must be from 50 to 100 percent", "a GPU share outside 50 to 100 percent was taken");
+}
+
 } // namespace
 
 std::span<const test::TestCase> commandsTests() {
@@ -1388,7 +1799,13 @@ std::span<const test::TestCase> commandsTests() {
       {"testASupersedingPromptTakesACommandsMemoryBeforeSpilling",
        testASupersedingPromptTakesACommandsMemoryBeforeSpilling},
       {"testAnEndedLaneLeavesAStartResident", testAnEndedLaneLeavesAStartResident},
+      {"testShortTurnsBetweenStreamedGroups", testShortTurnsBetweenStreamedGroups},
       {"testALaneJoinsWithTheRowsThatSpareItACommand", testALaneJoinsWithTheRowsThatSpareItACommand},
+      {"testOverdueLongPromptsLeadTheEnginesShare", testOverdueLongPromptsLeadTheEnginesShare},
+      {"testAnOverdueLongPromptTakesTheShareFromAPreemptingStart",
+       testAnOverdueLongPromptTakesTheShareFromAPreemptingStart},
+      {"testOneLaneStartsPromptsInArrivalOrder", testOneLaneStartsPromptsInArrivalOrder},
+      {"testOptionalGrowthKeepsRecoveryThroughCancellation", testOptionalGrowthKeepsRecoveryThroughCancellation},
       {"testACaptureCutReplansWithARowCap", testACaptureCutReplansWithARowCap},
       {"testARowCapEndsWithItsTick", testARowCapEndsWithItsTick},
       {"testAPartialAdmissionReplansWithoutTheDeniedLane", testAPartialAdmissionReplansWithoutTheDeniedLane},
@@ -1396,6 +1813,11 @@ std::span<const test::TestCase> commandsTests() {
       {"testAPreemptingStartWaitsUntilItLeads", testAPreemptingStartWaitsUntilItLeads},
       {"testPreemptingStartsAreJudgedTogether", testPreemptingStartsAreJudgedTogether},
       {"testSpillPromptsTriedTogetherPrefillApart", testSpillPromptsTriedTogetherPrefillApart},
+      {"testAGpuShareOwesEachCommandsOwnTime", testAGpuShareOwesEachCommandsOwnTime},
+      {"testALatePauseLeavesItsLatenessAsCredit", testALatePauseLeavesItsLatenessAsCredit},
+      {"testAnIdleEnginePaysWhatItsCommandsOwed", testAnIdleEnginePaysWhatItsCommandsOwed},
+      {"testAWholeGpuShareNeverWaits", testAWholeGpuShareNeverWaits},
+      {"testAGpuShareChangeEndsThePause", testAGpuShareChangeEndsThePause},
   };
   return kTests;
 }

@@ -42,4 +42,18 @@ printf '1 2 3\n4\n5\n6\n7\n8\n' >"$work/prompts"
 refuses_prompts '--prompts takes 7 lines of tokens: the decode prompt and the 6 transcript requests'
 printf '1 2 3\n4\n5\n6\n7\n8\n248320 9\n' >"$work/prompts"
 refuses_prompts "--prompts token 248320 lies outside the model's vocabulary of 248320 tokens"
+# The output must not overwrite the reference dump being rescored.
+mkdir "$work/reference"
+ln -s "$work/reference" "$work/alias"
+for output in "$work/reference" "$work/alias"; do
+    status=0
+    "$binary" "$work/missing.metallib" "$model" --scenario logits \
+        --logits-from "$work/reference" --logits "$output" >"$work/out" 2>"$work/err" || status=$?
+    if [ "$status" -ne 1 ] || ! grep -Fqx 'backend-benchmark: --logits and --logits-from must name different directories' "$work/err"; then
+        echo 'backend-benchmark did not refuse to overwrite the reference logits' >&2
+        cat "$work/err" >&2
+        exit 1
+    fi
+    test ! -s "$work/out"
+done
 echo 'backend-benchmark CLI validation: PASS'

@@ -39,6 +39,7 @@
 // check and its target (model/Inkling2LoopTarget.hpp) read. Its weights load
 // from a GGUF.
 
+#include "LayerLoop.hpp"
 #include "QwenHybridLayout.hpp"
 #include "QwenTarget.hpp"
 #include "QwenTargetFiles.hpp"
@@ -138,27 +139,19 @@ struct Inkling2LoopSchedule final {
            applications() <= 64 && s.convolutionTaps > 1 && s.hiddenSize && s.kvWidth;
   }
 
-  [[nodiscard]] constexpr uint32_t loopLayers() const noexcept { return shape.loopEndLayer - shape.loopFirstLayer; }
-  [[nodiscard]] constexpr bool isLoopLayer(uint32_t layer) const noexcept {
-    return layer >= shape.loopFirstLayer && layer < shape.loopEndLayer;
+  // Its applications (model/LayerLoop.hpp); the layers a step runs, one per
+  // application, are the family's shared QwenTargetDimensions::layers
+  // (Inkling2LoopLayout).
+  [[nodiscard]] constexpr LayerLoop loop() const noexcept {
+    return {shape.weightLayers, shape.loopFirstLayer, shape.loopEndLayer, shape.loopPasses};
   }
-  // The layers a step runs, one per application: the family's shared
-  // QwenTargetDimensions::layers (Inkling2LoopLayout).
-  [[nodiscard]] constexpr uint32_t applications() const noexcept {
-    return shape.weightLayers + (shape.loopPasses - 1) * loopLayers();
-  }
+  [[nodiscard]] constexpr uint32_t loopLayers() const noexcept { return loop().loopLayers(); }
+  [[nodiscard]] constexpr bool isLoopLayer(uint32_t layer) const noexcept { return loop().isLoopLayer(layer); }
+  [[nodiscard]] constexpr uint32_t applications() const noexcept { return loop().applications(); }
   [[nodiscard]] constexpr uint32_t weightLayer(uint32_t application) const noexcept {
-    if (application < shape.loopFirstLayer) return application;
-    const uint32_t looped = application - shape.loopFirstLayer;
-    if (looped < shape.loopPasses * loopLayers()) return shape.loopFirstLayer + looped % loopLayers();
-    return application - (shape.loopPasses - 1) * loopLayers();
+    return loop().weightLayer(application);
   }
-  // Its pass of the loop from 0; 0 outside the loop.
-  [[nodiscard]] constexpr uint32_t pass(uint32_t application) const noexcept {
-    if (application < shape.loopFirstLayer) return 0;
-    const uint32_t pass = (application - shape.loopFirstLayer) / loopLayers();
-    return pass < shape.loopPasses ? pass : 0;
-  }
+  [[nodiscard]] constexpr uint32_t pass(uint32_t application) const noexcept { return loop().pass(application); }
   // Whether the application pushes its input rows onto the block stack
   // (is_block_boundary): its mixer's output is then the residual alone.
   [[nodiscard]] constexpr bool boundary(uint32_t application) const noexcept {
@@ -283,19 +276,18 @@ struct Inkling2LoopLayout final : QwenHybridLayout {
   // (Inkling2LoopTarget::planRelativeAttention), and the start warms the
   // kernels of both (QwenHybridLayout::relativeAttention).
   [[nodiscard]] constexpr ops::RelativeAttentionVariant fullAttention() const noexcept {
-    return {.windowTokens = 0, .positionScaled = true};
+    return {.windowTokens = 0};
   }
   [[nodiscard]] constexpr ops::RelativeAttentionVariant slidingAttention() const noexcept {
-    return {.windowTokens = kvLayout().windowTokens, .positionScaled = false};
+    return {.windowTokens = kvLayout().windowTokens};
   }
   [[nodiscard]] constexpr std::array<ops::RelativeAttentionVariant, 2> relativeAttention() const noexcept {
     return {fullAttention(), slidingAttention()};
   }
-  // A later pass's layers' inputs pass through message gates, and every
-  // layer's mix its block residual (below), whose decode kernels follow a
-  // step's rows (ops::ExecutionPlans::decodeRowClasses).
+  // A later pass's layers' inputs pass through message gates (below), whose
+  // decode kernels follow a step's rows
+  // (ops::ExecutionPlans::decodeRowClasses).
   [[nodiscard]] constexpr bool messageGates() const noexcept { return loopPasses > 1; }
-  [[nodiscard]] constexpr bool blockResidualMixes() const noexcept { return true; }
 
   // Its weight layers, and the loop: weight layers loopFirstLayer to
   // loopEndLayer - 1 run loopPasses times a token, with their weights shared;
@@ -406,6 +398,7 @@ struct Inkling2LoopLayout final : QwenHybridLayout {
     // An application slides as its weight layer does; none rotates.
     slidingLayers = schedule().slidingApplications();
     unrotatedLayers = (uint64_t{1} << layers) - 1;
+    loraAdapters = false;
   }
 
   // Its loop's shape and schedule (the order of its applications and what
@@ -498,7 +491,7 @@ static_assert([] {
 // [loopGateRank, 2 hiddenSize] of the unweighted norms of the input and of
 // the message side by side, forget and gain [hiddenSize, loopGateRank] of
 // that; F32 or BF16 rows as stored (a quantized gate's F32 values), which the
-// fused gate kernels read (ops::MessageGate).
+// gates' kernels read (ops::MessageGate).
 struct Inkling2LoopGateWeights final {
   ops::Projection down;
   ops::Projection forget;
@@ -513,7 +506,7 @@ struct Inkling2LoopMessageWeights final {
   std::array<Inkling2LoopGateWeights, 4> gates;
 };
 
-// A call of fused message gates (ops::MessageGate), gates [first, end) of a
+// A call of message gates (ops::MessageGate), gates [first, end) of a
 // loop layer's (Inkling2LoopMessageWeights::gates): the kernels take a call's
 // weights in one format, so a source that stores them in two is planned with
 // the call's BF16 rows widened to F32.
@@ -654,7 +647,7 @@ void includeFamilyProjections(QwenTargetGeometry &geometry, const Inkling2LoopWe
                                                             const QwenTargetGeometry &geometry,
                                                             uint32_t prefillChunks, uint64_t tableRowBytes);
 // The workspace its own attention takes, a prompt chunk's sequence's or a
-// decode lane's (StepKind::Prefill, Decode), sized by its operator
+// decode step's (StepKind::Prefill, Decode), sized by its operator
 // (model/Inkling2LoopTarget.cpp) rather than the shared attention's.
 [[nodiscard]] ops::AttentionWorkspace qwenTargetAttentionWorkspace(const Inkling2LoopLayout &layout,
                                                                    const ops::ExecutionPlans &operators,

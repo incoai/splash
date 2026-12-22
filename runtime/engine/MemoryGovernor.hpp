@@ -193,8 +193,8 @@ public:
   // only this transactional callback, so allocation stays governed without
   // a reverse dependency on engine policy. Every allocation runs inside its
   // claim's Scope; one outside any is a defect (std::logic_error). It
-  // reserves the bytes under the limit, beside the room claims ranked above
-  // it hold, while the allocation runs, if the host's rule admits them for
+  // reserves the bytes under the limit, beside the room claims ahead of it
+  // hold, while the allocation runs, if the host's rule admits them for
   // the claim (its class's, or a lane's growth's for what the lane needs).
   // Bytes the scope's work released already pass all three (fund).
   // Otherwise it refuses with the cause: HostPressure when the host refuses,
@@ -222,7 +222,7 @@ public:
   [[nodiscard]] MemoryLedger &ledger() noexcept { return ledger_; }
   [[nodiscard]] const MemoryLedger &ledger() const noexcept { return ledger_; }
   // While one lives, admissions are for `claim`, under the host's rule for
-  // its class and the room claims ranked above it hold
+  // its class and the room claims ahead of it hold
   // (MemoryLedger::heldBytes), past both for what its work released (fund).
   // It restores the scope it replaced.
   class Scope final {
@@ -235,12 +235,12 @@ public:
   private:
     MemoryGovernor &governor_;
     ClaimId previousClaim_;
-    uint64_t previousFunded_ = 0;
+    uint64_t previousFunded_ = 0, previousExchange_ = 0;
   };
   // The scope's work released `bytes`, which its allocations take back
   // while the scope lives (an allocation's attempts share one,
   // Engine::allocate): one of no more than is left passes the engine's
-  // limit, the room claims ranked above it hold and the host's rule
+  // limit, the room claims ahead of it hold and the host's rule
   // (allocationAdmission), since the scope's net change never raises the
   // charge, and only one that succeeds takes it back. A spill's moves pay
   // for the Index extents they move into with the Full extents they empty
@@ -250,6 +250,10 @@ public:
   // host nothing, and so still waits out critical pressure and a deficit
   // (growthHost). std::logic_error outside any scope.
   void fund(uint64_t bytes);
+  // A successful reply exchanges one cell of the lane it is ending.
+  // Invoke the returned callback once, with the cell's actual release,
+  // before reserving the cached cell in this same scope.
+  [[nodiscard]] std::function<void(uint64_t)> returningLane();
   // The need its scope's refusals recorded, with the caller's in-place part.
   [[nodiscard]] Need need(ClaimId claim, const std::optional<Need> &inPlace = {}) const;
   // MemoryLedger::heldPages beside the room admission grants in-service
@@ -262,8 +266,19 @@ public:
   // refused is met in place first, from the pages and state buffers already
   // allocated; failing that, the retries of an InService claim, or
   // of an Optional one its lane needs (ClaimSpec::laneNeeds), pass the host,
-  // and another claim falls short.
-  [[nodiscard]] FreeResult free(ClaimId claim, const Need &need);
+  // and another claim falls short unless an immediate exchange covers it.
+  [[nodiscard]] FreeResult free(ClaimId claim, const Need &need, const StartExchange *exchange = nullptr);
+  // Whether the cache that frees at once pays for the start's projection and
+  // `bytes`: a start wholly from the pool makes no reservation, so under
+  // pressure this counts what its prompt will require before the lane is
+  // admitted. Where the cache would pay only once written, it starts those
+  // writes (MemoryLedger::writeAhead) and takes nothing: the start is short
+  // meanwhile, counted in the host's deficit as any refused start, and
+  // retries as they land. Never where the exchange is not the cache's to
+  // pay: critical pressure, no measure of the host, or a deficit, which the
+  // host's pass meets first.
+  [[nodiscard]] bool exchangeFitsElseWritesAhead(const ClaimSpec &spec, const StartExchange &exchange,
+                                                 uint64_t bytes = 0, ClaimId claim = {});
   // What free() would find for such a claim, up to `enough`, taking nothing
   // and leaving the chains `kept` (VictimQuery::kept).
   [[nodiscard]] uint64_t available(const ClaimSpec &spec, const Need &need, const RestoredChains *kept = nullptr) const;
@@ -275,6 +290,9 @@ public:
   // Whether a claim waits for memory on its way back, which copies ahead
   // would hold up.
   [[nodiscard]] bool claimWaiting() const noexcept;
+  // Whether the host still has as much spare room as the alternative
+  // continuation would give back. Missing telemetry grants no preference.
+  [[nodiscard]] bool canKeepIdleReply(uint64_t bytes) const noexcept;
   // The control pass, between commands, once the host has settled from the
   // last pass. Under macOS's critical pressure: one Immediate host claim of
   // the margin plus what host-refused claims wait for, once per settle time,
@@ -388,6 +406,9 @@ private:
   // allocations have not taken back (fund).
   ClaimId scope_;
   uint64_t fundedBytes_ = 0;
+  // Ceiling on total charge after one retry paid for from cache. Unlike
+  // fund(), never covers a critical host or bypasses the hard budget.
+  uint64_t exchangeLimit_ = 0;
   HostRule hostRule_;
   // The largest unit a pool grows by, as the last pass or evaluation found:
   // how far past the margin the band reaches. Kept, so that an admission a

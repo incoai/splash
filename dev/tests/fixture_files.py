@@ -46,6 +46,44 @@ def write_safetensors(path, tensors):
     path.write_bytes(safetensors_bytes(header, payload))
 
 
+# The bytes of a value of each safetensors dtype a checkpoint's header names.
+SAFETENSORS_DTYPE_BYTES = {
+    "BOOL": 1,
+    "U8": 1,
+    "I8": 1,
+    "F8_E4M3": 1,
+    "BF16": 2,
+    "F16": 2,
+    "I16": 2,
+    "U16": 2,
+    "F32": 4,
+    "I32": 4,
+    "U32": 4,
+    "F64": 8,
+    "I64": 8,
+    "U64": 8,
+}
+
+
+def write_safetensors_header(path, tensors):
+    """Writes a safetensors header of tensors, name: (dtype, shape), in
+    order, without their data, as the installer copies a shard's header
+    before any download."""
+    header, offset = {}, 0
+    for name, (dtype, shape) in tensors.items():
+        size = SAFETENSORS_DTYPE_BYTES[dtype]
+        for extent in shape:
+            size *= extent
+        header[name] = {
+            "dtype": dtype,
+            "shape": shape,
+            "data_offsets": [offset, offset + size],
+        }
+        offset += size
+    path.write_bytes(safetensors_bytes(header, b""))
+    return path
+
+
 def _gguf_string(text):
     data = text.encode()
     return struct.pack("<Q", len(data)) + data
