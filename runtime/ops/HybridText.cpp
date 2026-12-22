@@ -136,6 +136,36 @@ void HybridText::project(CommandGraph &graph, const TextMatrix &m, const MetalBu
     throw std::invalid_argument("fused text epilogue requires bf16 rows <= 8");
   requireBytes(x, uint64_t{rows} * m.inputs * 2, "text input");
   requireBytes(out, uint64_t{rows} * m.outputs * (floatOutput ? 4 : 2), "text output");
+  if (m.trunkFormat) {
+    if (m.inputs % 256 != 0) throw std::invalid_argument("GGUF text matrix requires whole blocks");
+    requireBytes(m.values, m.trunkRowBytes() * m.outputs, "GGUF text rows");
+    const std::string name = std::string("text_project_") + m.trunkFormat;
+    const TextProjectionParams p{m.inputs, m.outputs, rows};
+    const uint64_t elements = uint64_t{m.inputs} * m.outputs;
+    const bool tiled = !floatOutput && m.outputs % 64 == 0;
+    if (rows <= 8) {
+      const char *kind = floatOutput ? "_f32_r" : epilogue == TextEpilogue::Relu2 ? "_relu2_r"
+                                              : epilogue == TextEpilogue::Add     ? "_add_r"
+                                                                                  : "_r";
+      const uint32_t columns = rows <= 4 ? 8u : 4u;
+      graph.add(name + kind + std::to_string(rows), {x, m.values, out}, p, {(m.outputs + columns - 1u) / columns, 1, 1},
+                {128, 1, 1});
+    } else if (rows >= 2048 && tiled && backend_.capabilities().gpuClass() != GpuClass::Apple9 &&
+               m.outputs % 128 == 0 && m.outputs <= zeros_.sizeBytes() / 2 && elements * 2 <= unpacked_.sizeBytes()) {
+      graph.add(std::string("text_unpack_") + m.trunkFormat, {m.values, unpacked_}, {elements / 1024, 1, 1}, {256, 1, 1});
+      graph.add("dense_linear_m64n128s4_striped", {x, unpacked_, zeros_, out},
+                DenseLinearParams{rows, m.outputs, m.inputs, 0},
+                {m.outputs / 128u * 16u, (rows + 1023u) / 1024u, 1}, {128, 1, 1});
+    } else if (const uint32_t tile = rows >= 32 ? 64u : 16u;
+               tiled && x.sizeBytes() >= uint64_t{(rows + tile - 1u) / tile * tile} * m.inputs * 2) {
+      graph.add(name + (tile == 64u ? "_m64" : "_m16"), {x, m.values, out}, p,
+                {m.outputs / 64u, (rows + tile - 1u) / tile, 1}, {128, 1, 1});
+    } else {
+      graph.add(name + (floatOutput ? "_f32" : "_bf16"), {x, m.values, out}, p,
+                {(m.outputs + 7u) / 8u, (rows + 7u) / 8u, 1});
+    }
+    return;
+  }
   if (m.isQ8()) {
     if (m.inputs % 32 != 0) throw std::invalid_argument("Q8 text matrix requires inputs % 32 == 0");
     requireBytes(m.values, uint64_t{m.inputs} * m.outputs, "Q8 text codes");

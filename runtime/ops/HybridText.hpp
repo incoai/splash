@@ -27,7 +27,12 @@ struct TextMatrix final {
   // Scales are BF16 by default, or native GGML FP16 when `fp16Scales` is set.
   metal::MetalBuffer scales{};
   bool fp16Scales = false;
+  // "q4k" or "q5k" when `values` holds a GGUF's native rows of that type.
+  const char *trunkFormat = nullptr;
   [[nodiscard]] bool isQ8() const noexcept { return static_cast<bool>(scales); }
+  [[nodiscard]] uint64_t trunkRowBytes() const noexcept {
+    return uint64_t{inputs / 256u} * (trunkFormat[1] == '4' ? 144u : 176u);
+  }
 };
 
 struct DraftHeadMatrix final {

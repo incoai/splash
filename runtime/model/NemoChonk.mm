@@ -28,6 +28,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstring>
 #include <optional>
@@ -1076,6 +1077,36 @@ private:
             keepFp16Scales};
   }
 
+  static bool keepsRows(uint32_t type) noexcept { return type == kGgmlQ4K || type == kGgmlQ5K; }
+
+  // Parts of one GGUF type as they are stored, row after row.
+  TextMatrix packRows(const GgufFile &file, const std::string &label, std::vector<MatrixPart> parts, uint32_t totalRows,
+                      uint32_t in) {
+    TextMatrix m{{}, totalRows, in};
+    m.trunkFormat = parts.front().tensor.type == kGgmlQ4K ? "q4k" : "q5k";
+    const uint64_t rowBytes = m.trunkRowBytes();
+    countFixed(rowBytes * totalRows);
+    if (!storage_) return m;
+    m.values = storage_->loadBuffer(
+        label, rowBytes * totalRows,
+        [&file, parts = std::move(parts), rowBytes](std::span<uint8_t> dst, const MetalBuffer &) {
+          uint64_t at = 0;
+          for (const auto &part : parts) {
+            auto to = dst.subspan(at, part.rows * rowBytes);
+            if (part.gdpPermuteDim) {
+              std::vector<uint8_t> raw(to.size());
+              readGgufRaw(file, part.tensor, raw);
+              permuteGdpRows(raw.data(), to.data(), part.gdpPermuteDim, rowBytes);
+            } else {
+              readGgufRaw(file, part.tensor, to);
+            }
+            at += to.size();
+          }
+          std::memset(dst.data() + at, 0, dst.size() - at);
+        });
+    return m;
+  }
+
   TextMatrix embeddingMatrix(const GgufFile &file, const std::string &name, uint32_t out, uint32_t in) {
     const GgufTensor &t =
         requireTensor(file, name, {in, out}, {ggml::kBF16, ggml::kQ8_0, kGgmlQ4K, kGgmlQ5K, kGgmlQ6K});
@@ -1088,6 +1119,7 @@ private:
   TextMatrix trunkMatrix(const GgufFile &file, const std::string &name, uint32_t out, uint32_t in) {
     const GgufTensor &t =
         requireTensor(file, name, {in, out}, {ggml::kBF16, ggml::kQ8_0, kGgmlQ4K, kGgmlQ5K, kGgmlQ6K});
+    if (keepsRows(t.type)) return packRows(file, name + ".rows", {{t, out, 0u}}, out, in);
     countTrunk(t.type == ggml::kBF16 ? ggml::kBF16 : ggml::kQ8_0, out, in);
     const bool useQ8 = quantizeTrunk_ || t.type != ggml::kBF16;
     if (useQ8) return packQ8Parts(file, name + ".q8", {{t, out, 0u}}, out, in);
@@ -1097,18 +1129,20 @@ private:
   Delta delta(const GgufFile &file, const std::string &p) {
     Delta result;
     const auto &tq = requireTensor(file, p + "attn_q.weight", {WIDE_WIDTH, ops::DeltaProduct::widths[0]},
-                                   {ggml::kBF16, ggml::kQ8_0});
+                                   {ggml::kBF16, ggml::kQ8_0, kGgmlQ4K, kGgmlQ5K});
     const auto &tk = requireTensor(file, p + "attn_k.weight", {WIDE_WIDTH, ops::DeltaProduct::widths[1]},
-                                   {ggml::kBF16, ggml::kQ8_0});
+                                   {ggml::kBF16, ggml::kQ8_0, kGgmlQ4K, kGgmlQ5K});
     const auto &tv = requireTensor(file, p + "attn_v.weight", {WIDE_WIDTH, ops::DeltaProduct::widths[2]},
-                                   {ggml::kBF16, ggml::kQ8_0});
-    const auto &tg = requireTensor(file, p + "attn_gate.weight", {WIDE_WIDTH, GDP_OUTPUT}, {ggml::kBF16, ggml::kQ8_0});
+                                   {ggml::kBF16, ggml::kQ8_0, kGgmlQ4K, kGgmlQ5K});
+    const auto &tg = requireTensor(file, p + "attn_gate.weight", {WIDE_WIDTH, GDP_OUTPUT}, {ggml::kBF16, ggml::kQ8_0, kGgmlQ4K, kGgmlQ5K});
     const auto &tb =
-        requireTensor(file, p + "ssm_beta.weight", {WIDE_WIDTH, GDP_HEADS * GDP_STEPS}, {ggml::kBF16, ggml::kQ8_0});
-    const auto &ta = requireTensor(file, p + "ssm_alpha.weight", {WIDE_WIDTH, GDP_HEADS}, {ggml::kBF16, ggml::kQ8_0});
-    const bool anyQ8 = tq.type == ggml::kQ8_0 || tk.type == ggml::kQ8_0 || tv.type == ggml::kQ8_0 ||
+        requireTensor(file, p + "ssm_beta.weight", {WIDE_WIDTH, GDP_HEADS * GDP_STEPS}, {ggml::kBF16, ggml::kQ8_0, kGgmlQ4K, kGgmlQ5K});
+    const auto &ta = requireTensor(file, p + "ssm_alpha.weight", {WIDE_WIDTH, GDP_HEADS}, {ggml::kBF16, ggml::kQ8_0, kGgmlQ4K, kGgmlQ5K});
+    const bool rowsKept = keepsRows(tq.type) && tk.type == tq.type && tv.type == tq.type && tg.type == tq.type &&
+                          tb.type == tq.type && ta.type == tq.type;
+    const bool anyQ8 = tq.type != ggml::kBF16 || tk.type == ggml::kQ8_0 || tv.type == ggml::kQ8_0 ||
                        tg.type == ggml::kQ8_0 || tb.type == ggml::kQ8_0 || ta.type == ggml::kQ8_0;
-    countTrunk(anyQ8 ? ggml::kQ8_0 : ggml::kBF16, GDP_PACKED_WIDTH, WIDE_WIDTH);
+    if (!rowsKept) countTrunk(anyQ8 ? ggml::kQ8_0 : ggml::kBF16, GDP_PACKED_WIDTH, WIDE_WIDTH);
     std::vector<MatrixPart> parts{
         {tq, ops::DeltaProduct::widths[0], 0u},
         {tk, ops::DeltaProduct::widths[1], GDP_KEY},
@@ -1117,7 +1151,9 @@ private:
         {tb, GDP_HEADS * GDP_STEPS, 1u},
         {ta, GDP_HEADS, 0u},
     };
-    if (quantizeTrunk_ || anyQ8) {
+    if (rowsKept) {
+      result.input = packRows(file, p + "in_proj.rows", std::move(parts), GDP_PACKED_WIDTH, WIDE_WIDTH);
+    } else if (quantizeTrunk_ || anyQ8) {
       result.input = packQ8Parts(file, p + "in_proj.q8", std::move(parts), GDP_PACKED_WIDTH, WIDE_WIDTH);
     } else {
       result.input = {packBf16Parts(file, p + "in_proj.weight", std::move(parts), GDP_PACKED_WIDTH, WIDE_WIDTH),
@@ -1184,7 +1220,7 @@ private:
   ops::SparseWeights sparse(const GgufFile &file, const std::string &p) {
     constexpr uint32_t query = SPARSE_QUERY_HEADS * SPARSE_MQA_WIDTH;
     constexpr uint32_t kvikOut = SPARSE_MQA_WIDTH * 2u + SPARSE_INDEX_WIDTH;
-    const auto &tq = requireTensor(file, p + "attn_q.weight", {WIDE_WIDTH, query}, {ggml::kBF16, ggml::kQ8_0});
+    const auto &tq = requireTensor(file, p + "attn_q.weight", {WIDE_WIDTH, query}, {ggml::kBF16, ggml::kQ8_0, kGgmlQ4K, kGgmlQ5K});
     const auto &tk = requireTensor(file, p + "attn_k.weight", {WIDE_WIDTH, SPARSE_MQA_WIDTH}, {ggml::kBF16, ggml::kQ8_0});
     const auto &tv = requireTensor(file, p + "attn_v.weight", {WIDE_WIDTH, SPARSE_MQA_WIDTH}, {ggml::kBF16, ggml::kQ8_0});
     const auto &tik =
@@ -1193,10 +1229,11 @@ private:
         requireTensor(file, p + "indexer.proj.weight", {WIDE_WIDTH, SPARSE_INDEX_HEADS},
                       {ggml::kF32, ggml::kBF16, ggml::kF16, kGgmlIQ2XXS});
     const bool kvikQ8 = quantizeTrunk_ || tk.type == ggml::kQ8_0 || tv.type == ggml::kQ8_0 || tik.type == ggml::kQ8_0;
-    const bool qQ8 = quantizeTrunk_ || tq.type == ggml::kQ8_0;
+    const bool qRows = keepsRows(tq.type);
+    const bool qQ8 = quantizeTrunk_ || qRows || tq.type == ggml::kQ8_0;
     countTrunk((tk.type == ggml::kQ8_0 || tv.type == ggml::kQ8_0 || tik.type == ggml::kQ8_0) ? ggml::kQ8_0 : ggml::kBF16,
                kvikOut, WIDE_WIDTH);
-    countTrunk(tq.type, query, WIDE_WIDTH);
+    if (!qRows) countTrunk(tq.type, query, WIDE_WIDTH);
     countFixed(uint64_t{SPARSE_INDEX_HEADS} * WIDE_WIDTH * 2u);
 
     auto viewOrEmpty = [&](const MetalBuffer &buf, uint64_t off, uint64_t len) {
@@ -1226,7 +1263,8 @@ private:
 
     TextMatrix qMat, headsMat, qHeadsMat{};
     if (qQ8) {
-      qMat = packQ8Parts(file, p + "attn_q.q8", {{tq, query, 0u}}, query, WIDE_WIDTH);
+      qMat = qRows ? packRows(file, p + "attn_q.rows", {{tq, query, 0u}}, query, WIDE_WIDTH)
+                   : packQ8Parts(file, p + "attn_q.q8", {{tq, query, 0u}}, query, WIDE_WIDTH);
       headsMat = {packBf16Parts(file, p + "indexer.proj.bf16", {{th, SPARSE_INDEX_HEADS, 0u}}, SPARSE_INDEX_HEADS,
                                 WIDE_WIDTH),
                   SPARSE_INDEX_HEADS, WIDE_WIDTH};
@@ -1356,19 +1394,22 @@ private:
     const auto &tg =
         requireTensor(file, p + "ffn_gate_inp.weight", {WIDE_WIDTH, LATENT_EXPERTS}, {ggml::kF32, ggml::kBF16});
     const auto &td =
-        requireTensor(file, p + "ffn_latent_down.weight", {WIDE_WIDTH, LATENT_WIDTH}, {ggml::kBF16, ggml::kQ8_0});
+        requireTensor(file, p + "ffn_latent_down.weight", {WIDE_WIDTH, LATENT_WIDTH},
+                      {ggml::kBF16, ggml::kQ8_0, kGgmlQ4K, kGgmlQ5K});
     countFixed(uint64_t{LATENT_EXPERTS} * WIDE_WIDTH * 2u);
-    countTrunk(td.type, LATENT_WIDTH, WIDE_WIDTH);
+    if (!keepsRows(td.type)) countTrunk(td.type, LATENT_WIDTH, WIDE_WIDTH);
 
     auto viewOrEmpty = [&](const MetalBuffer &buf, uint64_t off, uint64_t len) {
       return buf ? backend_->view(buf, off, len) : MetalBuffer{};
     };
-    const bool downQ8 = quantizeTrunk_ || td.type == ggml::kQ8_0;
+    const bool downQ8 = quantizeTrunk_ || td.type != ggml::kBF16;
     TextMatrix gateMat, downMat, gateDownMat{};
     if (downQ8) {
       gateMat = {packBf16Parts(file, p + "ffn_gate_inp.bf16", {{tg, LATENT_EXPERTS, 0u}}, LATENT_EXPERTS, WIDE_WIDTH),
                  LATENT_EXPERTS, WIDE_WIDTH};
-      downMat = packQ8Parts(file, p + "ffn_latent_down.q8", {{td, LATENT_WIDTH, 0u}}, LATENT_WIDTH, WIDE_WIDTH);
+      downMat = keepsRows(td.type)
+                    ? packRows(file, p + "ffn_latent_down.rows", {{td, LATENT_WIDTH, 0u}}, LATENT_WIDTH, WIDE_WIDTH)
+                    : packQ8Parts(file, p + "ffn_latent_down.q8", {{td, LATENT_WIDTH, 0u}}, LATENT_WIDTH, WIDE_WIDTH);
     } else {
       auto gdBuf = packBf16Parts(file, p + "gate_down.weight", {{tg, LATENT_EXPERTS, 0u}, {td, LATENT_WIDTH, 0u}},
                                  LATENT_EXPERTS + LATENT_WIDTH, WIDE_WIDTH);
@@ -1677,13 +1718,24 @@ bool NemoChonk::isResidentRoot(const std::filesystem::path &root) {
   }
 }
 
+static std::atomic<uint64_t> trunkSavedBytes{0};
+
 bool NemoChonk::trunkIsQ8(const std::filesystem::path &directory) {
   std::error_code error;
   if (std::filesystem::is_regular_file(directory / "params.json", error)) return false;
   try {
     const OpenGguf headers(findTargetGgufs(directory), SourceContents::Headers);
     const GgufTensor *t = headers.file().find("blk.0.ffn_up.weight");
-    return t != nullptr && t->type == ggml::kQ8_0;
+    if (!t || t->type == ggml::kBF16) return false;
+    // What this trunk's rows take less than the Q8_0 ones nonExpertBytes
+    // counts, whose 34 bytes hold 32 weights.
+    uint64_t saved = 0;
+    for (const auto &tensor : headers.file().tensors())
+      if (tensor.name != "token_embd.weight" && tensor.name.find("_exps.") == std::string::npos &&
+          (tensor.type == kGgmlQ4K || tensor.type == kGgmlQ5K))
+        saved += tensor.elements() / 32u * 34u - tensor.bytes;
+    trunkSavedBytes = saved;
+    return true;
   } catch (...) {
     return false;
   }
@@ -1731,7 +1783,8 @@ uint64_t NemoChonk::nonExpertBytes(uint32_t context, uint32_t lanes, bool quanti
     throw std::invalid_argument("invalid NemoChonk lane count");
   const uint64_t visionBytes =
       imagePatches ? ((3200ULL << 20) + ops::Pixtral::plannedArenaBytes(imagePatches)) : 0ULL;
-  const uint64_t base = (quantizeTrunk ? (6272ULL << 20) : (11520ULL << 20)) + visionBytes;
+  const uint64_t base =
+      (quantizeTrunk ? (6272ULL << 20) - trunkSavedBytes.load() : (11520ULL << 20)) + visionBytes;
   const uint64_t scoresBytes = uint64_t{64} * context * 4;
   // HybridText falls back to a standalone scores_ allocation when scores_ cannot
   // fit past the sparse attention views inside expertHidden_ (~150 MiB at 4096 rows).
@@ -3597,7 +3650,7 @@ struct NemoChonk::Impl final {
         headIn = draftHidden;
       }
 
-      if (allLastGpuArgmax && totalVerifyRows <= 8) {
+      if (allLastGpuArgmax && totalVerifyRows <= 8 && !weights.output.trunkFormat) {
         if (sameAllowMask) {
           text.projectArgmax(graph, weights.output, headIn, batchGreedyIds, totalVerifyRows, commonAllowMask);
         } else {
@@ -3631,7 +3684,7 @@ struct NemoChonk::Impl final {
                               : TextLogitsFilterRow{TEXT_ALLOW_ALL, 0.0f, 0.0f, 0u};
           }
         }
-        if (anyGpuArgmax)
+        if (anyGpuArgmax || allLastGpuArgmax)
           text.logitsArgmax(graph, batchLogits, verifyRowMasks, batchGreedyIds, totalVerifyRows, vocabulary);
         if (anyGpuFilter)
           text.filterLogits(graph, batchLogits, filterRowParams, filterSummaries, filterTgSums, filterCandidates,

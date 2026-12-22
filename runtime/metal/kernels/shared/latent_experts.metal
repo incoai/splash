@@ -589,6 +589,191 @@ kernel void text_project_q8_f32(device const bfloat *x [[buffer(0)]], device con
   text_project_q8_generic_impl(x, codes, scales, y, p, g, lane, sg);
 }
 
+// ============================================================================
+// Trunk projections over native GGUF Q4_K and Q5_K rows (4.5 and 5.5 bits a
+// weight). A block of 256 weights is its header (d, dmin and eight 6-bit
+// scales and minimums), Q5_K's fifth bits, then the low nibbles, whose bytes
+// hold one group of 32 in their low halves and the next in their high ones: a
+// group unpacks as Q8_0's int8 codes do.
+// ============================================================================
+struct TrunkQ4K {
+  enum : uint { Bytes = 144 };
+  static void codes(device const uint4 *b, uint k, thread uint4 &lo, thread uint4 &hi) {
+    const uint at = 1u + 2u * (k >> 1), shift = 4u * (k & 1u);
+    lo = (b[at] >> shift) & 0x0F0F0F0Fu;
+    hi = (b[at + 1u] >> shift) & 0x0F0F0F0Fu;
+  }
+};
+struct TrunkQ5K {
+  enum : uint { Bytes = 176 };
+  static void codes(device const uint4 *b, uint k, thread uint4 &lo, thread uint4 &hi) {
+    const uint at = 3u + 2u * (k >> 1), shift = 4u * (k & 1u);
+    lo = ((b[at] >> shift) & 0x0F0F0F0Fu) | ((b[1] >> k) & 0x01010101u) << 4;
+    hi = ((b[at + 1u] >> shift) & 0x0F0F0F0Fu) | ((b[2] >> k) & 0x01010101u) << 4;
+  }
+};
+
+// The 32 weights of group j of a row, elements 4i..4i+3 in w[i].
+template <class F> inline void trunk_group(device const uchar *row, uint j, thread float4 *w) {
+  device const uint4 *b = reinterpret_cast<device const uint4 *>(row + (j >> 3) * F::Bytes);
+  const QuantCoef c = quant_k4_coef(b[0], ushort(j & 7u));
+  uint4 lo, hi;
+  F::codes(b, j & 7u, lo, hi);
+#pragma unroll
+  for (uint i = 0; i < 4u; ++i) {
+    w[i] = fma(float4(as_type<uchar4>(lo[i])), c.s.x, c.m.x);
+    w[4u + i] = fma(float4(as_type<uchar4>(hi[i])), c.s.x, c.m.x);
+  }
+}
+
+// `Cols` output columns a simdgroup over `Rows` inputs, each weight group and
+// each input loaded once.
+template <class F, uint Rows, uint Cols, class Store>
+inline void text_project_k_fn(device const bfloat *x, device const uchar *weight, uint inputs, uint outputs,
+                              uint col0, uint lane, Store store) {
+  if (col0 >= outputs) return;
+  const uint groups = inputs / 32u;
+  const ulong stride = ulong(inputs / 256u) * F::Bytes;
+  device const uint4 *xq = reinterpret_cast<device const uint4 *>(x);
+  float sum[Cols][Rows];
+#pragma unroll
+  for (uint c = 0; c < Cols; ++c)
+#pragma unroll
+    for (uint r = 0; r < Rows; ++r) sum[c][r] = 0.0f;
+  for (uint j = lane; j < groups; j += 32u) {
+    float4 w[Cols][8];
+#pragma unroll
+    for (uint c = 0; c < Cols; ++c) trunk_group<F>(weight + ulong(min(col0 + c, outputs - 1u)) * stride, j, w[c]);
+#pragma unroll
+    for (uint r = 0; r < Rows; ++r) {
+      device const uint4 *xr = xq + (ulong(r) * groups + j) * 4u;
+#pragma unroll
+      for (uint q = 0; q < 4u; ++q) {
+        const uint4 bits = xr[q];
+        const float4 xa = float4(as_type<bfloat4>(bits.xy)), xb = float4(as_type<bfloat4>(bits.zw));
+#pragma unroll
+        for (uint c = 0; c < Cols; ++c) sum[c][r] += dot(xa, w[c][2u * q]) + dot(xb, w[c][2u * q + 1u]);
+      }
+    }
+  }
+#pragma unroll
+  for (uint c = 0; c < Cols; ++c)
+#pragma unroll
+    for (uint r = 0; r < Rows; ++r) {
+      const float v = simd_sum(sum[c][r]);
+      if (!lane && col0 + c < outputs) store(r, col0 + c, v);
+    }
+}
+
+template <class F, uint Rows, class OutT, uint Ep>
+kernel void text_project_k(device const bfloat *x [[buffer(0)]], device const uchar *weight [[buffer(1)]],
+                           device OutT *y [[buffer(2)]], constant TextProjectionParams &p [[buffer(3)]],
+                           uint g [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]],
+                           uint sg [[simdgroup_index_in_threadgroup]]) {
+  constexpr uint Cols = Rows <= 4u ? 2u : 1u;
+  text_project_k_fn<F, Rows, Cols>(x, weight, p.inputs, p.outputs, (g * 4u + sg) * Cols, lane,
+                                   [&](uint r, uint c, float v) {
+                                     text_store_ep<OutT, Ep>(y + ulong(r) * p.outputs + c, v);
+                                   });
+}
+
+// Rows 9 and more without a tile of their own (an output count that is not a
+// whole tile, or fp32 results), eight at a time.
+template <class F, class OutT>
+kernel void text_project_k_any(device const bfloat *x [[buffer(0)]], device const uchar *weight [[buffer(1)]],
+                               device OutT *y [[buffer(2)]], constant TextProjectionParams &p [[buffer(3)]],
+                               uint2 g [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]],
+                               uint sg [[simdgroup_index_in_threadgroup]]) {
+  const uint row0 = g.y * 8u;
+  if (row0 >= p.rows) return;
+  auto run = [&](auto one) {
+    for (uint r = row0; r < min(p.rows, row0 + 8u); ++r) one(r);
+  };
+  run([&](uint r) {
+    text_project_k_fn<F, 1, 1>(x + ulong(r) * p.inputs, weight, p.inputs, p.outputs, g.x * 8u + sg, lane,
+                               [&](uint, uint c, float v) { y[ulong(r) * p.outputs + c] = OutT(v); });
+  });
+}
+
+// The unpacked matrix of text_unpack_q8, four weights a thread.
+template <class F>
+kernel void text_unpack_k(device const uchar *weight [[buffer(0)]], device bfloat4 *out [[buffer(1)]],
+                          uint i [[thread_position_in_grid]]) {
+  const uint j = i / 8u, at = i % 8u;
+  device const uint4 *b = reinterpret_cast<device const uint4 *>(weight + ulong(j >> 3) * F::Bytes);
+  const QuantCoef c = quant_k4_coef(b[0], ushort(j & 7u));
+  uint4 lo, hi;
+  F::codes(b, j & 7u, lo, hi);
+  out[i] = bfloat4(fma(float4(as_type<uchar4>(at < 4u ? lo[at] : hi[at - 4u])), c.s.x, c.m.x));
+}
+
+// text_project_q8_tile_impl over F's rows.
+template <class F, ushort M>
+kernel void text_project_k_tile(device bfloat *x [[buffer(0)]], device const uchar *weight [[buffer(1)]],
+                                device bfloat *y [[buffer(2)]], constant TextProjectionParams &p [[buffer(3)]],
+                                uint2 g [[threadgroup_position_in_grid]],
+                                uint tid [[thread_index_in_threadgroup]]) {
+  constexpr ushort N = 64;
+  alignas(16) threadgroup bfloat stage[64 * 64];
+  const uint c0 = g.x * uint(N), r0 = g.y * M;
+  if (r0 >= p.rows || c0 >= p.outputs) return;
+  auto a = tensor(x + ulong(r0) * p.inputs, dextents<int, 2>{int(p.inputs), int(M)}, array<int, 2>{1, int(p.inputs)});
+  tensor<threadgroup bfloat, dextents<int, 2>, tensor_inline> bt(stage, dextents<int, 2>{64, int(N)}, array<int, 2>{1, 64});
+  auto b = bt.template slice<64, N>(0, 0);
+  constexpr auto desc = matmul2d_descriptor(M, N, 64, false, true, false,
+                                            matmul2d_descriptor::mode::multiply_accumulate);
+  matmul2d<desc, execution_simdgroups<4>> op;
+  auto acc = op.template get_destination_cooperative_tensor<decltype(a.template slice<64, M>(0, 0)), decltype(b), float>();
+#pragma unroll
+  for (ushort i = 0; i < acc.get_capacity(); ++i) acc[i] = 0.0f;
+  const uint col = tid >> 1, half_k = tid & 1u;
+  device const uchar *row = weight + ulong(c0 + col) * (p.inputs / 256u) * F::Bytes;
+  threadgroup bfloat4 *dst = reinterpret_cast<threadgroup bfloat4 *>(stage + col * 64u + half_k * 32u);
+  for (uint s = 0; s < p.inputs / 64u; ++s) {
+    float4 w[8];
+    trunk_group<F>(row, s * 2u + half_k, w);
+#pragma unroll
+    for (uint i = 0; i < 8u; ++i) dst[i] = bfloat4(w[i]);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    auto as = a.template slice<64, M>(int(s * 64u), 0);
+    op.run(as, b, acc);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+#pragma unroll
+  for (ushort i = 0; i < acc.get_capacity(); ++i) {
+    if (!acc.is_valid_element(i)) continue;
+    const auto idx = acc.get_multidimensional_index(i);
+    const uint r = r0 + uint(idx[1]);
+    if (r < p.rows) y[ulong(r) * p.outputs + c0 + uint(idx[0])] = bfloat(acc[i]);
+  }
+}
+
+#define TEXT_K_ROWS(F, f, R)                                                                                        \
+  template [[host_name("text_project_" f "_r" #R)]] kernel decltype(text_project_k<F, R, bfloat, 0>)                \
+      text_project_k<F, R, bfloat, 0>;                                                                              \
+  template [[host_name("text_project_" f "_f32_r" #R)]] kernel decltype(text_project_k<F, R, float, 0>)             \
+      text_project_k<F, R, float, 0>;                                                                               \
+  template [[host_name("text_project_" f "_relu2_r" #R)]] kernel decltype(text_project_k<F, R, bfloat, 1>)          \
+      text_project_k<F, R, bfloat, 1>;                                                                              \
+  template [[host_name("text_project_" f "_add_r" #R)]] kernel decltype(text_project_k<F, R, bfloat, 2>)            \
+      text_project_k<F, R, bfloat, 2>;
+#define TEXT_K(F, f)                                                                                                \
+  TEXT_K_ROWS(F, f, 1) TEXT_K_ROWS(F, f, 2) TEXT_K_ROWS(F, f, 3) TEXT_K_ROWS(F, f, 4)                               \
+  TEXT_K_ROWS(F, f, 5) TEXT_K_ROWS(F, f, 6) TEXT_K_ROWS(F, f, 7) TEXT_K_ROWS(F, f, 8)                               \
+  template [[host_name("text_project_" f "_bf16")]] kernel decltype(text_project_k_any<F, bfloat>)                  \
+      text_project_k_any<F, bfloat>;                                                                                \
+  template [[host_name("text_project_" f "_f32")]] kernel decltype(text_project_k_any<F, float>)                    \
+      text_project_k_any<F, float>;                                                                                 \
+  template [[host_name("text_unpack_" f)]] kernel decltype(text_unpack_k<F>) text_unpack_k<F>;                      \
+  template [[host_name("text_project_" f "_m16")]] kernel decltype(text_project_k_tile<F, 16>)                      \
+      text_project_k_tile<F, 16>;                                                                                   \
+  template [[host_name("text_project_" f "_m64")]] kernel decltype(text_project_k_tile<F, 64>)                      \
+      text_project_k_tile<F, 64>;
+TEXT_K(TrunkQ4K, "q4k")
+TEXT_K(TrunkQ5K, "q5k")
+#undef TEXT_K
+#undef TEXT_K_ROWS
+
 // MPP 8x64x128 tile for rows 5..15 (438 GB/s, single weight pass per 8 rows).
 kernel void text_project_bf16_mpp8(device bfloat *x [[buffer(0)]], device bfloat *weight [[buffer(1)]],
                                    device bfloat *y [[buffer(2)]], constant TextProjectionParams &p [[buffer(3)]],
