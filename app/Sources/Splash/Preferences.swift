@@ -208,7 +208,7 @@ struct ServeSettings: Equatable {
 /// and how its value is chosen. `all` holds every option `splash serve` takes but those the app
 /// sets itself (`--model`, `--model-dir`, `--offline`), those of one model rather than every
 /// start (`--revision`, `--draft-model`, `--draft-revision`, `--mmproj`, `--lora`, `--chat-template-file`)
-/// and `--reasoning-effort`, left to the command line. `--loop-adapter`
+/// and `--reasoning-effort` and `--mtp-depth`, left to the command line. `--loop-adapter`
 /// takes the adapters of Looped-Qwen4-35B-A3B's repository, which only Qwen4-35B-A3B runs and a
 /// start fetches before the server starts offline (`Server`).
 struct LaunchOption: Identifiable, Sendable {
