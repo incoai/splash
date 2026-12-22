@@ -166,7 +166,8 @@
 #define GGUF_FMT_ZP8G32 52u
 #define GGUF_FMT_ZP8G64 53u
 #define GGUF_FMT_ZP8G128 54u
-#define GGUF_FMT_COUNT 55u
+#define GGUF_FMT_TQ10 55u
+#define GGUF_FMT_COUNT 56u
 // Dispatch only. Q4_K whose eight subgroups all have the same coefficients.
 #define GGUF_FMT_Q4K_UNIFORM 0x100u
 
@@ -271,6 +272,7 @@ QUANT_CONSTANT QuantFormat kQuantFormats[GGUF_FMT_COUNT] = {
     {QUANT_ZERO_POINT_TYPE(8, 32), 32, 36, 32, 0, 4, 1, "zp8g32"},
     {QUANT_ZERO_POINT_TYPE(8, 64), 64, 68, 32, 0, 4, 2, "zp8g64"},
     {QUANT_ZERO_POINT_TYPE(8, 128), 128, 132, 32, 0, 4, 4, "zp8g128"},
+    {34, 256, 54, 8, 0, 2, 8, "tq10"},  // GGUF's block_tq1_0; meta: d
 };
 
 // The format that stores a GGUF tensor type (or a loader's);

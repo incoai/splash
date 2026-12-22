@@ -324,13 +324,16 @@ std::optional<GgufRotation> GgufFile::readRotation() const {
       throw GgufError("unsupported rotation metadata: " + key);
   const auto key = [](std::string_view name) { return std::string(kRotationPrefix) + std::string(name); };
   if (metadata_.unsignedValue(key("version")) != 1) throw GgufError("unsupported prism.hadamard.version");
+  const std::optional<std::string> signMode = metadata_.stringValue(key("sign_mode"));
   if (metadata_.unsignedValue(key("block_size")) != GGUF_ROTATION_BLOCK ||
       metadata_.stringValue(key("transform")) != "normalized-sylvester-walsh-hadamard" ||
       metadata_.stringValue(key("axis")) != "input-last-dimension" ||
-      metadata_.stringValue(key("sign_mode")) != "explicit")
-    throw GgufError("unsupported rotation: the kernels run explicit signs and normalized Sylvester "
-                    "Walsh-Hadamard blocks of " + std::to_string(GGUF_ROTATION_BLOCK) + " inputs");
+      (signMode != "explicit" && signMode != "explicit-post"))
+    throw GgufError("unsupported rotation: the kernels run explicit signs, before or after the butterflies, and "
+                    "normalized Sylvester Walsh-Hadamard blocks of " +
+                    std::to_string(GGUF_ROTATION_BLOCK) + " inputs");
   GgufRotation rotation;
+  rotation.explicitPost = signMode == "explicit-post";
   rotation.valueHeadsGrouped = metadata_.unsignedValue(key("gdn_v_grouped")).value_or(0) != 0;
   const auto widths = numericArray(key("sign_widths")), values = numericArray(key("sign_values"));
   if (!widths || !values || widths->empty()) throw GgufError("rotation signs are missing");

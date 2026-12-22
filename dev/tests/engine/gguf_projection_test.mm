@@ -1726,6 +1726,88 @@ void decodeInt8(MetalBackend &backend, const Linear &linear) {
           "non-finite input leaves its row alone not finite");
 }
 
+// ---------------------------------------------------------------- explicit-post rotation
+// A TQ1_0 projection stored for the explicit-post form (sign_mode "explicit-post"): its quantized segments read
+// D (H x) (gguf_rotate_post) in bf16 activations on the staged and register tiles, alone and as a gate/up pair,
+// every output within fp64 of the products of the post-rotated bf16 rows, at one and several lanes and both K
+// splits the tiles take. Skipped where the tq10 format is not run (SPLASH_TEST_FORMATS).
+void explicitPost(MetalBackend &backend, const Linear &linear) {
+  if (!testedFormat(TQ10)) {
+    section("explicit-post rotation: skipped, tq10 not run");
+    return;
+  }
+  constexpr uint32_t N = 512, K = 3072, columns = N + kPadding;
+  std::vector<int8_t> signs(K);
+  for (int8_t &s : signs) s = rng() & 1 ? 1 : -1;
+  const MetalBuffer signBuffer = test::sharedBuffer(backend, K);
+  std::memcpy(signBuffer.contents(), signs.data(), K);
+  const Tensor t = tensor(backend, TQ10, N, K), g = tensor(backend, TQ10, N, K);
+  Projection p = projection({&t}, columns), gate = projection({&g}, columns);
+  p.rotation.signs = signBuffer;
+  p.rotation.explicitPost = true;
+  gate.rotation = p.rotation;
+  const std::vector<float> x = activations(Inputs::Dense, kMaximumRows, K);
+  // The bf16 rows D (H x) / 32 the projection reads (gguf_rotate_post's, which gguf-rotation checks).
+  std::vector<float> rotated(x.size());
+  for (uint32_t r = 0; r < kMaximumRows; ++r)
+    for (uint32_t b = 0; b < K; b += GGUF_ROTATION_BLOCK) {
+      float *v = rotated.data() + uint64_t{r} * K + b;
+      for (uint32_t i = 0; i < GGUF_ROTATION_BLOCK; ++i) v[i] = x[uint64_t{r} * K + b + i];
+      rotationButterflies(v);
+      for (uint32_t i = 0; i < GGUF_ROTATION_BLOCK; ++i)
+        v[i] = bf16(v[i] * kRotationScale * float(signs[b + i]));
+    }
+  const std::vector<Dot> dots = products({&t}, columns, rotated, kMaximumRows);
+  const std::vector<Dot> gateDots = products({&g}, columns, rotated, kMaximumRows);
+  for (const LinearTile tile : {LinearTile::GgufStaged, LinearTile::GgufRegister}) {
+    const bool staged = tile == LinearTile::GgufStaged;
+    for (const uint32_t splits : {1u, 2u}) {
+      if (!takesSplits(tile, TQ10, K, splits)) continue;
+      for (const auto &[lanes, epilogue] : std::array<std::pair<uint32_t, LinearEpilogue>, 4>{
+               {{1, LinearEpilogue::None}, {kMaximumLanes, LinearEpilogue::None},
+                {1, LinearEpilogue::GateUp}, {kMaximumLanes, LinearEpilogue::GateUp}}}) {
+        const LinearWorkload wl = decode({columns, K}, lanes, epilogue);
+        const LinearPlan plan = Linear::plan(wl, config(linear, tile, splits), FloatOutput::BFloat16);
+        const uint32_t storage = plan.storageRows();
+        const std::string label = "explicit-post tq10 " + std::string(tileName(tile)) + " S=" +
+                                  std::to_string(splits) + " L=" + std::to_string(lanes) + " " + epilogueName(epilogue);
+        const Outcome out = run(backend, linear, plan, p, epilogue == LinearEpilogue::GateUp ? &gate : nullptr,
+                                storageRows(x, K, wl.rows, storage),
+                                storageRows(residuals(wl.rows, columns), columns, wl.rows, storage), kPoisonFinite, N,
+                                label);
+        checkValues(out, within(dots, staged), within(gateDots, staged),
+                    storageRows(residuals(wl.rows, columns), columns, wl.rows, storage), wl, wl.rows, N, label);
+        if (std::none_of(out.pipelines.begin(), out.pipelines.end(),
+                         [](const std::string &name) { return name == "gguf_rotate_post"; }))
+          fail(label + ": runs no gguf_rotate_post");
+      }
+    }
+  }
+  // Gate and up share one rotated input. Reject a missing rotation on
+  // either projection, different signs, or different sign orders before
+  // recording any dispatch, including when the up projection is plain.
+  const Projection plain = projection({&t}, columns);
+  Projection pre = p;
+  pre.rotation.explicitPost = false;
+  Projection otherSigns = p;
+  otherSigns.rotation.signs = test::sharedBuffer(backend, K);
+  std::memcpy(otherSigns.rotation.signs.contents(), signs.data(), K);
+  static_cast<int8_t *>(otherSigns.rotation.signs.contents())[0] *= -1;
+  const LinearWorkload wl = decode({columns, K}, 1, LinearEpilogue::GateUp);
+  const LinearPlan plan = Linear::plan(wl, config(linear, LinearTile::GgufStaged, 1), FloatOutput::BFloat16);
+  const Scratch scratch(backend, scratchSize(linear, plan, p));
+  const Operands operands(backend, plan, storageRows(x, K, wl.rows, plan.storageRows()), {});
+  for (const auto &[up, gate] : std::array<std::pair<const Projection *, const Projection *>, 6>{
+           {{&plain, &p}, {&p, &plain}, {&pre, &p}, {&p, &pre}, {&otherSigns, &p}, {&p, &otherSigns}}}) {
+    CommandGraph graph;
+    test::rejects([&] { static_cast<void>(linear.add(graph, operands.bindings(plan, scratch), *up, plan, gate)); },
+                  "a rotated gate/up pair takes one rotation", "gate/up accepts different input rotations");
+    if (!graph.dispatches().empty()) fail("a rejected gate/up pair records a dispatch");
+  }
+  section("explicit-post rotation: tq1_0 D (H x) on the staged and register tiles within fp64 of the "
+          "post-rotated products, through gguf_rotate_post; mismatched gate/up rotations refused");
+}
+
 // ---------------------------------------------------------------- int8 activations
 // The int8 activations (LinearInput::Int8) as the quantizer writes them (Int8Rows): each input's code by the
 // int8-activation rule (test::int8Block) at its byte (gguf_int8_rows_position), each 64-input group's scale and scale
@@ -2849,7 +2931,7 @@ void uniformQ4K(MetalBackend &backend, const Linear &linear) {
 }
 
 // GGUF_PROJECTION_ONLY=name[,name...] runs the sections of those names alone (register, staged, matrix, spread,
-// column, side-by-side, four-segments, one-pass, prefill, int8, leading, row-views, split-visibility, narrow, float16,
+// column, side-by-side, four-segments, one-pass, prefill, int8, explicit-post, leading, row-views, split-visibility, narrow, float16,
 // groups128, gather, uniform): a long suite in calls of its own.
 bool wants(const char *name) {
   const char *only = std::getenv("GGUF_PROJECTION_ONLY");
@@ -2903,6 +2985,7 @@ int main(int argc, char **argv) {
         prefillInt8(backend, linear);
         prefillInt8Edges(backend, linear);
       }
+      if (wants("explicit-post")) explicitPost(backend, linear);
       if (wants("leading")) leadingInputs(backend, linear);
       if (wants("row-views")) rowViews(backend, linear);
       if (wants("split-visibility")) {

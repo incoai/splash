@@ -1,5 +1,6 @@
-// Prism ML's input rotation (kernels/shared/gguf_rotation.metal): gguf_rotate's H (D x) and the rotated PQ2_0
-// token gather's D (H r) are bitwise the bf16 rounding of the fp32 butterflies in source order, which lie within
+// Prism ML's input rotation (kernels/shared/gguf_rotation.metal): gguf_rotate's H (D x), gguf_rotate_post's
+// D (H x) and the rotated PQ2_0 token gather's D (H r) are bitwise the bf16 rounding of the fp32 butterflies in
+// source order, which lie within
 // one bf16 step of the fp64 transform. gguf_rotate_int8 writes those bf16 values' codes by the int8-activation rule
 // (kernels/common/int8_activations.h; LinearNumerics.hpp's int8Block), each at its stage position
 // (gguf_decode_int8_position), and each block's scale, bit for bit, the NaN bits 0x7fc00000 where a block holds a
@@ -112,6 +113,34 @@ int main(int argc, char **argv) {
         failures += check("gguf_rotate H (D x)", static_cast<const uint16_t *>(out.contents()), fp32, fp64);
       }
 
+      {  // gguf_rotate_post: the explicit-post form D (H x), rows of three blocks.
+        constexpr uint32_t rows = 5, width = 3 * kBlock;
+        std::normal_distribution<float> normal(0.0f, 1.0f);
+        std::vector<uint16_t> input(rows * width);
+        for (uint16_t &x : input) x = floatToBf16(normal(rng));
+        std::vector<float> fp32(input.size());
+        std::vector<double> fp64(input.size());
+        for (uint32_t r = 0; r < rows; ++r)
+          for (uint32_t b = 0; b < width; b += kBlock) {
+            float *f = fp32.data() + r * width + b;
+            double *d = fp64.data() + r * width + b;
+            for (uint32_t i = 0; i < kBlock; ++i) {
+              f[i] = bf16ToFloat(input[r * width + b + i]);
+              d[i] = f[i];
+            }
+            rotationButterflies(f);
+            rotationButterflies(d);
+            for (uint32_t i = 0; i < kBlock; ++i)
+              f[i] = f[i] * kRotationScale * float(signs[b + i]), d[i] = d[i] * kRotationScale * signs[b + i];
+          }
+        const MetalBuffer in = upload(backend, input), out = sharedBuffer(backend, input.size() * 2);
+        CommandGraph graph;
+        graph.add("gguf_rotate_post", {in, signBuffer, out}, GgufRotationParams{width}, {width / kBlock, rows, 1},
+                  {GGUF_ROTATION_THREADS, 1, 1});
+        static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
+        failures += check("gguf_rotate_post D (H x)", static_cast<const uint16_t *>(out.contents()), fp32, fp64);
+      }
+
       {  // gguf_embed_rotated_pq20: PQ2_0 rows of two blocks, gathered as D (H r).
         constexpr uint32_t vocabulary = 7, hidden = 2 * kBlock;
         std::vector<uint8_t> table = makeNative(PQ20, vocabulary, hidden, rng);
@@ -221,6 +250,70 @@ int main(int argc, char **argv) {
         std::cout << "gguf_rotate_int8: " << wrongCodes << " codes and " << wrongScales << " of " << rows * blocks
                   << " scales differ from the int8-activation rule's (NaN bits where a NaN or an infinity is), "
                   << "halves " << (tied ? "rounded to even" : "not rounded to even") << ", "
+                  << (kept ? "no write" : "a write") << " past its rows " << (ok ? "ok" : "FAIL") << '\n';
+        failures += ok ? 0 : 1;
+      }
+
+      {  // gguf_rotate_int8_post: D (H x)'s bf16 values by the same rule, the signs at the transformed indices,
+         // over scaled blocks with a NaN and an infinity.
+        constexpr uint32_t rows = 5, storage = 8, width = 3 * kBlock, blocks = width / kBlock;
+        constexpr uint32_t kNaNRow = 1, kNaNBlock = 1, kInfiniteRow = 3, kInfiniteBlock = 2;
+        constexpr uint8_t kFill = 0xA5;
+        constexpr uint64_t kGuard = 256;
+        std::normal_distribution<float> normal(0.0f, 1.0f);
+        std::vector<uint16_t> input(rows * width);
+        for (uint32_t r = 0; r < rows; ++r)
+          for (uint32_t k = 0; k < width; ++k)
+            input[r * width + k] = floatToBf16(std::ldexp(normal(rng), int((r + 3 * (k / kBlock)) % 7) - 3));
+        input[kNaNRow * width + kNaNBlock * kBlock + 5] = 0x7FC0;
+        input[kInfiniteRow * width + kInfiniteBlock * kBlock + 700] = 0x7F80;
+        const MetalBuffer in = upload(backend, input);
+        const uint64_t bytes = gguf_rotation_int8_bytes(width, storage);
+        const MetalBuffer out = sharedBuffer(backend, bytes + kGuard);
+        std::memset(out.contents(), kFill, bytes + kGuard);
+        CommandGraph graph;
+        graph.add("gguf_rotate_int8_post", {in, signBuffer, backend.view(out, 0, bytes)},
+                  GgufRotationInt8Params{width, storage}, {blocks, rows, 1}, {GGUF_ROTATION_THREADS, 1, 1});
+        graph.specialize({{GGUF_CONSTANT_INT8_ROW_GROUPS, 1}});
+        static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
+        const uint8_t *written = static_cast<const uint8_t *>(out.contents());
+        const auto codeOf = [&](uint32_t r, uint32_t k) {
+          return int8_t(written[uint64_t{r} * width + (k & ~31u) + gguf_decode_int8_position(k & 31u)]);
+        };
+        const auto scaleOf = [&](uint32_t r, uint32_t b) {
+          uint32_t bits;
+          std::memcpy(&bits, written + uint64_t{storage} * width + (r * blocks + b) * sizeof(float), sizeof bits);
+          return bits;
+        };
+        std::vector<float> rotated(kBlock);
+        size_t wrongCodes = 0, wrongScales = 0;
+        for (uint32_t r = 0; r < rows; ++r)
+          for (uint32_t b = 0; b < blocks; ++b) {
+            if ((r == kNaNRow && b == kNaNBlock) || (r == kInfiniteRow && b == kInfiniteBlock)) {
+              wrongScales += scaleOf(r, b) != 0x7fc00000u;
+              continue;
+            }
+            for (uint32_t i = 0; i < kBlock; ++i)
+              rotated[i] = bf16ToFloat(input[r * width + b * kBlock + i]);
+            rotationButterflies(rotated.data());
+            float largest = 0.0f;
+            for (uint32_t i = 0; i < kBlock; ++i) {
+              rotated[i] = bf16ToFloat(floatToBf16(rotated[i] * kRotationScale)) * float(signs[b * kBlock + i]);
+              largest = std::max(largest, std::fabs(rotated[i]));
+            }
+            const Int8Block block = int8Block(largest);
+            wrongScales += scaleOf(r, b) != std::bit_cast<uint32_t>(block.scale);
+            for (uint32_t i = 0; i < kBlock; ++i)
+              wrongCodes += codeOf(r, b * kBlock + i) != int8Code(rotated[i], block);
+          }
+        const auto unwritten = [&](uint64_t from, uint64_t to) {
+          return std::all_of(written + from, written + to, [&](uint8_t v) { return v == kFill; });
+        };
+        const bool kept = unwritten(uint64_t{rows} * width, uint64_t{storage} * width) &&
+                          unwritten(uint64_t{storage} * width + uint64_t{rows} * blocks * 4, bytes + kGuard);
+        const bool ok = !wrongCodes && !wrongScales && kept;
+        std::cout << "gguf_rotate_int8_post: " << wrongCodes << " codes and " << wrongScales << " of " << rows * blocks
+                  << " scales differ from the int8-activation rule's (NaN bits where a NaN or an infinity is), "
                   << (kept ? "no write" : "a write") << " past its rows " << (ok ? "ok" : "FAIL") << '\n';
         failures += ok ? 0 : 1;
       }

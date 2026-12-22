@@ -573,6 +573,9 @@ template <uint F> struct FmtTwoBit {
 };
 typedef FmtTwoBit<GGUF_FMT_PQ20> FmtPQ20;
 typedef FmtTwoBit<GGUF_FMT_Q20> FmtQ20;
+// TQ1_0 (GGUF type 34): ternary trits repacked as 2-bit codes xi of FmtTwoBit's
+// form, one half d per 256 elements; value = d * (xi - 1).
+typedef FmtTwoBit<GGUF_FMT_TQ10> FmtTQ10;
 
 // The GGUF format whose planes hold Bits-bit linear codes, which an MLX affine format keeps as it does
 // (metal/abi/QuantFormat.h).
@@ -650,7 +653,7 @@ QUANT_ZERO_POINT_GROUPS(4) QUANT_ZERO_POINT_GROUPS(8)
   X(FmtAF8G32, af8g32) X(FmtAF8G64, af8g64) X(FmtAF8G128, af8g128) X(FmtNVFP4, nvfp4) X(FmtFP8, fp8)            \
   X(FmtQ50, q50) X(FmtQ51, q51) X(FmtBF16, bf16) X(FmtQ20, q20) X(FmtNVFP464, nvfp464) X(FmtMXFP8, mxfp8)      \
   X(FmtBF1664, bf1664) X(FmtFP8128, fp8128) X(FmtZP4G32, zp4g32) X(FmtZP4G64, zp4g64) X(FmtZP4G128, zp4g128)   \
-  X(FmtZP8G32, zp8g32) X(FmtZP8G64, zp8g64) X(FmtZP8G128, zp8g128)
+  X(FmtZP8G32, zp8g32) X(FmtZP8G64, zp8g64) X(FmtZP8G128, zp8g128) X(FmtTQ10, tq10)
 #define QUANT_FORMATS(X) QUANT_REGISTER_FORMATS(X) X(FmtF16, f16) X(FmtF1664, f1664)
 // Those of 8 bits a weight and more (quant_wide_format).
 #define QUANT_WIDE_FORMATS(X)                                                                                       \

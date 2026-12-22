@@ -36,6 +36,8 @@ void Embedding::add(metal::CommandGraph &graph, metal::MetalBuffer tokens,
   if (table.rotation) {
     // One threadgroup per rotation block of a row, which gathers the block
     // and inverts its rotation in fp32 (kernels/shared/gguf_rotation.metal).
+    if (table.rotation.explicitPost)
+      throw std::invalid_argument("an explicit-post rotation has no rotated token table");
     if (stored.formatId != GGUF_FMT_PQ20 || table.inputSize % GGUF_ROTATION_BLOCK)
       throw std::invalid_argument("a rotated token table takes PQ2_0 rows of whole rotation blocks");
     // No target of an fp32 residual stream has a rotated table (Qwen3.8's
