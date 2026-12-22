@@ -47,9 +47,12 @@ VisionTowerWeights loadVisionWeights(metal::MetalBackend &backend, WeightImages 
 
 namespace {
 
-TargetWeights readTarget(metal::MetalBackend &backend, const Qwen3_8Layout &layout,
-                         const QwenTargetFiles &files) {
-  return loadQwen3_8Weights(backend, layout, files);
+TargetWeights readTarget(metal::MetalBackend &backend, WeightImages &images, const ModelDescriptor &descriptor,
+                         const Qwen3_8Layout &layout, const QwenTargetFiles &files) {
+  auto weights = loadQwen3_8Weights(backend, layout, files);
+  if (descriptor.loraAdapter)
+    MlxLoraFiles(backend, images, *descriptor.loraAdapter, layout).apply(weights);
+  return weights;
 }
 
 TargetWeights readTarget(metal::MetalBackend &backend, const Qwen3_6MoeLayout &layout,
@@ -61,9 +64,12 @@ TargetWeights readTarget(metal::MetalBackend &backend, const FlintLayout &layout
   return loadFlintWeights(backend, layout, files);
 }
 
-TargetWeights readTarget(metal::MetalBackend &backend, const Inkling2LoopLayout &layout,
-                         const QwenTargetFiles &files) {
-  return loadInkling2LoopWeights(backend, layout, files);
+TargetWeights readTarget(metal::MetalBackend &backend, WeightImages &images, const ModelDescriptor &descriptor,
+                         const Inkling2LoopLayout &layout, const QwenTargetFiles &files) {
+  auto weights = loadInkling2LoopWeights(backend, layout, files);
+  if (descriptor.loraAdapter)
+    MlxLoraFiles(backend, images, *descriptor.loraAdapter, layout).apply(weights);
+  return weights;
 }
 
 // A family's target, and a looped Qwen4's with its adapter.
@@ -76,7 +82,12 @@ TargetWeights readTarget(metal::MetalBackend &backend, WeightImages &images, con
                          const Qwen4ExpLayout &layout, const QwenTargetFiles &files) {
   std::optional<Qwen4LoopFiles> adapter;
   if (descriptor.loopAdapter) adapter.emplace(backend, images, *descriptor.loopAdapter, layout);
-  return loadQwen4ExpWeights(backend, layout, files, adapter ? &*adapter : nullptr);
+  auto weights = loadQwen4ExpWeights(backend, layout, files, adapter ? &*adapter : nullptr);
+  if (descriptor.loraAdapter) {
+    MlxLoraFiles lora(backend, images, *descriptor.loraAdapter, layout);
+    lora.apply(weights);
+  }
+  return weights;
 }
 
 } // namespace

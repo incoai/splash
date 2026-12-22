@@ -4,9 +4,11 @@
 #include "metal/abi/QuantFormat.h"
 
 #include <compare>
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <initializer_list>
+#include <memory>
 #include <optional>
 #include <span>
 #include <stdexcept>
@@ -88,6 +90,7 @@ struct ProjectionShape final {
   uint32_t loraValues = 0;
   // The vocabulary head can receive an update in place in its FP32 output.
   bool float32Output = false;
+  uint32_t lowRankRank = 0;
   auto operator<=>(const ProjectionShape &) const = default;
 };
 
@@ -168,6 +171,24 @@ struct BlockWeights final {
   std::vector<QuantizedSegment> segments;
 };
 
+// Exact F32 factors: down is [rank,input], up is [output,rank]. Each part
+// updates outputOffset + column * outputStride of the original projection.
+struct LowRankPart final {
+  metal::MetalBuffer down, up;
+  uint32_t rank = 0, outputSize = 0, outputOffset = 0, outputStride = 1;
+  float scale = 1.0F;
+};
+
+struct LowRankUpdate final {
+  std::vector<LowRankPart> parts;
+  [[nodiscard]] uint32_t rank() const noexcept {
+    uint32_t maximum = 0;
+    for (const auto &part : parts)
+      maximum = std::max(maximum, part.rank);
+    return maximum;
+  }
+};
+
 // A LoRA adapter's update of a projection: a segment's output columns add
 // B (A x) of the projection's input x, with the module's scale folded
 // into the packed factors. `a` holds consecutive bf16 rows of shape
@@ -235,7 +256,8 @@ public:
             weights && decodeInt8Formats,
             planOutputs_,
             lora.values(),
-            destination == FloatOutput::Float32};
+            destination == FloatOutput::Float32,
+            lowRank ? lowRank->rank() : 0};
   }
 
   // Two or three projections of one input, each one unrotated tensor of one
@@ -297,6 +319,7 @@ public:
   // projection; a loader attaches it (one ProjectionLora::Segment per
   // segment).
   ProjectionLora lora;
+  std::shared_ptr<const LowRankUpdate> lowRank;
 
 private:
   BlockWeights weights_;

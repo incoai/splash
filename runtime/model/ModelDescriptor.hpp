@@ -5,6 +5,7 @@
 #include "GgufImage.hpp"
 #include "Inkling2Loop.hpp"
 #include "Model.hpp"
+#include "MlxLora.hpp"
 #include "Qwen3_6Moe.hpp"
 #include "Qwen3_8.hpp"
 #include "Qwen4Exp.hpp"
@@ -99,6 +100,7 @@ struct ModelDescriptor final {
   std::optional<std::filesystem::path> loopAdapter;
   // The target's LoRA adapter, if its root holds one.
   std::optional<LoraAdapterLayout> lora;
+  std::optional<LoraAdapterInfo> loraAdapter;
 
   // A model installed with --language-only has no vision tower: it loads no
   // vision weights and serves no image requests.
@@ -155,6 +157,9 @@ inspectModelRoot(const std::filesystem::path &root);
 // too. std::invalid_argument for a target other than a Qwen4 one, or a
 // manifest whose loop or steps Splash does not run.
 [[nodiscard]] ModelDescriptor withLoopAdapter(ModelDescriptor model, const std::filesystem::path &adapter);
+// Ordinary MLX Linear LoRA on a safetensors Qwen3.8-27B or unlooped Qwen4 target. Factors
+// remain separate F32 weights; their hashes join every model/cache identity.
+[[nodiscard]] ModelDescriptor withLoraAdapter(ModelDescriptor model, const std::filesystem::path &adapter);
 
 // What a family's layout gives the options a start takes, which the
 // installer reports to the app (the engine's families command): whether its

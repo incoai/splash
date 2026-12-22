@@ -192,6 +192,9 @@ $(BUILD):
 $(METAL_BUILD): | $(BUILD)
 	mkdir -p $@
 
+# Match the original MLX adapter kernel's safe floating-point arithmetic.
+$(METAL_BUILD)/shared/mlx_lora.air: PROD_METALFLAGS += -fno-fast-math
+
 $(METAL_BUILD)/%.air: runtime/metal/kernels/%.metal $(KERNEL_HEADERS) \
 		| $(METAL_BUILD)
 	@mkdir -p $(dir $@)
@@ -269,6 +272,7 @@ ENGINE_CPP_SOURCES := \
 	runtime/ops/Linear.cpp \
 	runtime/ops/LinearGguf.cpp \
 	runtime/ops/Lora.cpp \
+	runtime/ops/MlxLora.cpp \
 	runtime/ops/KernelSelection.cpp \
 	runtime/ops/MoE.cpp \
 	runtime/ops/Normalization.cpp \
@@ -353,6 +357,7 @@ ENGINE_CPP_SOURCES := \
 	runtime/model/DFlashDraft.cpp \
 	runtime/model/ModelFactory.cpp \
 	runtime/model/LoraAdapter.cpp \
+	runtime/model/MlxLora.cpp \
 	runtime/model/ModelSizing.cpp \
 	runtime/model/SlotFile.cpp \
 	runtime/model/KvCopyRead.cpp \

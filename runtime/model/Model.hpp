@@ -925,6 +925,11 @@ struct ModelTelemetry final {
   // budget's acceptance (--verify-rows auto): the rows of the steps they
   // choose, rather than every row of a draft's block a lane.
   bool verifyBudget = false;
+  bool loraApplied = false;
+  uint32_t loraModules = 0, loraRank = 0;
+  float loraScale = 0.0F;
+  uint64_t loraBytes = 0;
+  std::string loraPath, loraWeightsDigest;
   double lastConstrainedTargetForwardGpuSeconds = 0.0;
   double totalConstrainedTargetForwardGpuSeconds = 0.0;
   double lastConstrainedMaskWaitSeconds = 0.0;

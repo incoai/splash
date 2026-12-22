@@ -475,6 +475,11 @@ def _installed_base(model, **options):
 def _prepare_start(args, locks):
     """The model directory to serve, once the port is free and the model
     prepared."""
+    if getattr(args, "lora_adapter", None) is not None:
+        if args.model_dir is None:
+            raise LauncherError("--lora-adapter requires a local --model-dir")
+        if getattr(args, "lora", None) is not None:
+            raise LauncherError("--lora-adapter and --lora cannot be combined")
     # Fail before downloads/builds if another service owns the selected port.
     # The HTTP server also binds before loading weights, closing the race.
     try:
