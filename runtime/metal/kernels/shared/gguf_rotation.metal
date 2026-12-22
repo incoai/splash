@@ -58,9 +58,10 @@ kernel void gguf_rotate(device const bfloat *input [[buffer(0)]], device const c
 // each rotation block of a row quantized by the int8-activation rule (kernels/common/int8_activations.h), in the
 // tiles' stage order (gguf_decode_int8_position), each row group's p.rows rows (ops::int8RowGroups) their codes then
 // their scales. Grid (width / GGUF_ROTATION_BLOCK, rows of a group, row groups), as the int8 tiles' row groups, which
-// function constant 0 gives (the host sets it on every dispatch): a pipeline of one group takes no group offsets (on a
-// 20-core M5 Pro they took a Ternary-Bonsai 16-row cycle's rotations 1.73 ms against 1.7.0's 1.58-1.69).
-constant uint kInt8RowGroups [[function_constant(0)]];
+// function constant GGUF_CONSTANT_INT8_ROW_GROUPS gives (the host sets it on every dispatch): a pipeline of one group
+// takes no group offsets (on a 20-core M5 Pro they took a Ternary-Bonsai 16-row cycle's rotations 1.73 ms against
+// 1.7.0's 1.58-1.69).
+constant uint kInt8RowGroups [[function_constant(GGUF_CONSTANT_INT8_ROW_GROUPS)]];
 kernel void gguf_rotate_int8(device const bfloat *input [[buffer(0)]], device const char *signs [[buffer(1)]],
                              device uchar *output [[buffer(2)]], constant GgufRotationInt8Params &p [[buffer(3)]],
                              uint3 group [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],

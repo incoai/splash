@@ -269,6 +269,8 @@ class EngineClient:
                 process.kill()
                 with contextlib.suppress(subprocess.TimeoutExpired):
                     process.wait(timeout=2)
+        with contextlib.suppress(OSError):
+            process.stdout.close()
 
 
 def _is_chinese_or_japanese_char(char):

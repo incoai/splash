@@ -89,6 +89,14 @@ struct SamplingPolicy final {
   // a thinking budget whose model opens its thinking itself has run out, the
   // opening's last token, so that the model opens no other block.
   uint32_t excludedToken = SPLASH_NO_TOKEN;
+  // Where not empty, only the rows whose context, the lane's tokens and then
+  // its path's draft tokens, ends with these exclude excludedToken: where the
+  // opening is a header (Model.hpp RequestThinkingHeader), the header's
+  // tokens before its recipient, which is the excluded token. Bit j of
+  // excludedAfterRead is set where the lane's tokens through its anchor end
+  // with their first j.
+  std::span<const uint32_t> excludedAfter{};
+  uint32_t excludedAfterRead = 0;
 
   // A lane samples unless it keeps only its most likely token, at a
   // temperature of 0, a minP of 1 or a topK of 1: such a lane selects
@@ -151,6 +159,12 @@ struct SamplingBuffers final {
   metal::MetalBuffer candidates;
   metal::MetalBuffer treeDraws;
   metal::MetalBuffer treeNext;
+  // Each lane's thinking cutoff end tokens (metal/abi/Sampling.h
+  // ThinkingCutoffParams), in host-visible memory: a selection that cuts
+  // writes every lane's as it is encoded, which must follow the completion
+  // of every command that read them, as a runtime's selections each follow
+  // the last one's results.
+  metal::MetalBuffer cutoffTokens;
 };
 
 struct AcceptanceBuffers final {

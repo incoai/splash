@@ -10,6 +10,7 @@ from dev.tests.server_fixtures import (
     FakeRuntime,
     PassThroughConstraintFactory,
     interface_drift,
+    request,
 )
 from server import constraints
 from server import runtime as engine_runtime
@@ -22,7 +23,7 @@ class FakeInterfaceTests(unittest.TestCase):
         self.addCleanup(process.kill)
         for fake, real in (
             (runtime, engine_runtime.MultiplexedRuntime),
-            (runtime.submit(None), engine_runtime.RuntimeCall),
+            (runtime.submit(request(1)), engine_runtime.RuntimeCall),
             (process, engine_runtime.ProcessLike),
             (FakeConstraintFactory(), constraints.ConstraintFactory),
             (PassThroughConstraintFactory(), constraints.ConstraintFactory),

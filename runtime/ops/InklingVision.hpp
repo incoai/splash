@@ -58,13 +58,12 @@ private:
   };
 
   [[nodiscard]] const metal::MetalBuffer &scratch(Scratch tensor) const noexcept {
-    return scratch_[static_cast<uint32_t>(tensor)];
+    return arena_[static_cast<uint32_t>(tensor)];
   }
   const VisionWeights &model_;
   uint32_t maximumPatches_ = 0;
   DenseLinear dense_;
-  metal::MetalBuffer arena_;
-  metal::MetalBuffer scratch_[static_cast<uint32_t>(Scratch::Count)];
+  ScratchArena arena_;
 };
 
 } // namespace splash::ops

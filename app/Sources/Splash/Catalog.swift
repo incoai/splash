@@ -45,6 +45,10 @@ struct Catalog {
     /// The least memory any suggested model is meant for.
     var minimumMemory: Int? { variants.map(\.memory).min() }
 
+    /// Whether any suggested model is meant for this Mac's memory: where none is, the app offers a
+    /// model by its ID or one on this Mac instead.
+    var suggestsForThisMac: Bool { !suggestions(memory: Catalog.memory).isEmpty }
+
     /// The name to show for model `id`: its suggested name, or else its repository's, without the
     /// variant and the format the repository's name ends in.
     func name(of id: String) -> String {

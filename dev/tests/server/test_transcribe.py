@@ -743,3 +743,4 @@ while True:
                 np.testing.assert_allclose(row["boundary_logits"][0], [10.0, 20.0])
             finally:
                 client.close()
+            self.assertTrue(client._process.stdout.closed)

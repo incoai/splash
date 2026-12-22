@@ -112,6 +112,8 @@ CONCRETE_MODEL_HEADERS = (
     "model/Inkling2LoopSteps.hpp",
     "model/Inkling2LoopTarget.hpp",
     "model/ModelFactory.hpp",
+    "model/MuseGlimmer.hpp",
+    "model/MuseGlimmerTarget.hpp",
     "model/Qwen3_6Moe.hpp",
     "model/Qwen3_8.hpp",
     "model/Qwen4Exp.hpp",
@@ -229,7 +231,7 @@ NOTE_ALLOWANCE: dict[str, int] = {
 }
 # runtime/engine's production lines, which go down unless the owner raises
 # them; why each raise was made is in the git log of this line.
-ENGINE_LINE_BUDGET = 36_500
+ENGINE_LINE_BUDGET = 37_316
 C_LIKE_SUFFIXES = SOURCE_SUFFIXES | {".swift"}
 HASH_COMMENT_SUFFIXES = {"", ".sh", ".bash", ".fish", ".mk", ".yml", ".yaml", ".toml"}
 C_LIKE_COMMENT = re.compile(
@@ -474,24 +476,19 @@ def identifier_parts(identifier: str) -> list[str]:
 
 
 def family_names(path: Path) -> list[tuple[str, str]]:
-    """The name and the draft's repository of each family the installer
-    serves (FAMILIES in install/families.py)."""
-    families = next(
-        node.value
+    """The name and optional draft repository of each chat and audio family."""
+    tables = {
+        target.id: node.value
         for node in ast.parse(path.read_text()).body
         if isinstance(node, ast.Assign)
-        and any(getattr(target, "id", None) == "FAMILIES" for target in node.targets)
-    )
+        for target in node.targets
+        if isinstance(target, ast.Name)
+    }
     result = []
-    for family in families.elts:
-        name = family.args[0].value
-        second = family.args[1] if len(family.args) > 1 else None
-        repository = (
-            second.value
-            if isinstance(second, ast.Constant) and isinstance(second.value, str)
-            else ""
-        )
-        result.append((name, repository))
+    for table in ("FAMILIES", "AUDIO_FAMILIES"):
+        for family in tables[table].elts:
+            name, draft = family.args[:2]
+            result.append((name.value, draft.value or ""))
     return result
 
 

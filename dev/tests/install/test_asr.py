@@ -163,6 +163,35 @@ class CohereAsrInstallerTests(unittest.TestCase):
         family = families.named("Cohere-Transcribe-2.0")
         self.assertEqual(upstream._changes(installed, family, None), [])
 
+    def test_audio_update_without_a_draft_reports_whether_it_kept_the_old_install(self):
+        selection = mock.Mock(repo_id="example/audio", model="example/audio")
+        target = upstream.hub.Repository(selection.repo_id, "b" * 40, ["config.json"])
+        installed = {
+            "sources": {"target": {"revision": "a" * 40}},
+            "vision_format": "none",
+        }
+        for error, expected in (
+            (None, upstream.UPDATED),
+            (OSError("offline"), upstream.KEPT),
+        ):
+            with (
+                self.subTest(expected=expected),
+                mock.patch.object(
+                    upstream, "_install", return_value=None, side_effect=error
+                ),
+                mock.patch.object(assembly, "source", return_value=target),
+                mock.patch.object(upstream, "_retain_installed", return_value=None),
+            ):
+                self.assertEqual(
+                    upstream._install_commit(selection, target, installed), expected
+                )
+                self.assertEqual(
+                    upstream._start_as_installed(
+                        selection, installed, None, ["metadata"], True
+                    ),
+                    expected,
+                )
+
     def test_engine_model_check_accepts_config_and_refuses_unsupported(self):
         with tempfile.TemporaryDirectory() as scratch:
             path = Path(scratch) / "config.json"

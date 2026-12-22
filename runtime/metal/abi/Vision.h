@@ -14,6 +14,11 @@
 // The base of Inkling 2's axial RoPE, transformers' default, which a
 // config states only as rope_parameters.rope_theta.
 #define SPLASH_INKLING_VISION_ROPE_THETA 10000.0
+// Muse Glimmer 1.5's LayerNorms' epsilon, which its mmproj states, and its
+// axial RoPE's base, which its projector type fixes and its config states as
+// rope_parameters.rope_theta.
+#define SPLASH_MUSE_GLIMMER_VISION_NORM_EPSILON 1e-5
+#define SPLASH_MUSE_GLIMMER_VISION_ROPE_THETA 10000.0
 
 struct VisionGridParams {
   uint32_t grid_height;
@@ -22,6 +27,20 @@ struct VisionGridParams {
 
 static_assert(sizeof(VisionGridParams) == 8,
               "Vision grid parameters are 8 bytes on both sides");
+
+// Muse Glimmer's patchify and merge: its grid in patches, the frames its
+// pixels hold (an image's one, which fills both temporal slots of a patch,
+// or a video group's two, one a slot) and the pool of a video's group (1 for
+// an image), averaging pool x pool patches before the merge.
+struct MuseGlimmerGridParams {
+  uint32_t grid_height;
+  uint32_t grid_width;
+  uint32_t frames;
+  uint32_t pool;
+};
+
+static_assert(sizeof(MuseGlimmerGridParams) == 16,
+              "Muse Glimmer grid parameters are 16 bytes on both sides");
 
 // Inkling 2's patchify: its grid in patches and the image's own pixels at its
 // top left; the rest is its padding, which the encoder takes as the reference

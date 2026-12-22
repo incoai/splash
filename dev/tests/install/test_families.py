@@ -17,6 +17,7 @@ ROOT = Path(__file__).resolve().parents[3]
 UNUSABLE = {
     "Qwen3.8-27B": {
         "--expert-memory",
+        "--expert-file-cache",
         "--ple-memory",
         "--ple-file-cache",
         "--sparse-kv-memory",
@@ -77,16 +78,32 @@ UNUSABLE = {
         if option.flag not in families.AUDIO_SERVE_OPTIONS
     }
     | {"--language-only"},
+    # Its effort reaches its template, which tells the model, but the model
+    # opens its reasoning itself, in a message to itself, which a thinking
+    # budget caps from its header; it has no recurrent state.
+    "Muse-Glimmer-1.5-30B": {
+        "--expert-memory",
+        "--expert-file-cache",
+        "--state-format",
+        "--cached-states",
+        "--ple-memory",
+        "--ple-file-cache",
+        "--sparse-kv-memory",
+        "--strict-thinking",
+        "--loop-adapter",
+    },
 }
 # The context each family's models serve: their native window, and the most
 # past it, with YaRN, which stretches only the Qwen families'. Inkling 2's own
 # window, 1048576 tokens, is served up to the 1010000 it was validated at;
-# Qwen4-35B-A3B's native window is the runtime's KV ceiling, without YaRN.
+# Qwen4-35B-A3B's and Muse Glimmer's native windows are the runtime's KV
+# ceiling, without YaRN.
 CONTEXT = {
     "Cohere-Transcribe-2.0": (0, 0),
     "Flint": (262144, 262144),
     "Inkling-2-Mini": (1010000, 1010000),
     "Qwen4-35B-A3B": (1048576, 1048576),
+    "Muse-Glimmer-1.5-30B": (1048576, 1048576),
 }
 
 
@@ -123,24 +140,25 @@ class OptionReportTests(unittest.TestCase):
             {name: family["activations"] for name, family in report.items()},
             {
                 name: "bf16"
-                if name in {"Inkling-2-Mini", "Qwen4-35B-A3B", "Cohere-Transcribe-2.0"}
+                if name
+                in {
+                    "Inkling-2-Mini",
+                    "Qwen4-35B-A3B",
+                    "Muse-Glimmer-1.5-30B",
+                    "Cohere-Transcribe-2.0",
+                }
                 else "auto"
                 for name in UNUSABLE
             },
         )
-        # The --kv-format values each family's models take, which the app's
-        # menu offers: NVFP4 only for the family trained with it, and none for
-        # a transcription family's chat-free engine.
+        # The app offers each 4-bit KV format only to its own family.
+        formats = {name: ["int8", "bf16"] for name in UNUSABLE}
+        formats["Qwen4-35B-A3B"].append("nvfp4")
+        formats["Muse-Glimmer-1.5-30B"].append("q4_gs32_zpf16")
+        formats["Cohere-Transcribe-2.0"] = []
         self.assertEqual(
             {name: family["kv_formats"] for name, family in report.items()},
-            {
-                name: ["int8", "bf16", "nvfp4"]
-                if name == "Qwen4-35B-A3B"
-                else []
-                if name == "Cohere-Transcribe-2.0"
-                else ["int8", "bf16"]
-                for name in UNUSABLE
-            },
+            formats,
         )
         # The audio family the app lists and serves with its transcription screen.
         self.assertEqual(
