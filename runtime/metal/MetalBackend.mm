@@ -330,6 +330,106 @@ id<MTLLibrary> loadLibrary(id<MTLDevice> device, const std::string &metallibPath
     return library;
 }
 
+// The one shader the shipped metallib does not carry (glp_project, from
+// op source text). Compiled by the Metal framework once, on the first
+// pipeline that names a function the shipped metallib lacks (createPipeline);
+// nil if it does not compile, so the missing function is reported as before.
+id<MTLLibrary> glpSourceLibrary(id<MTLDevice> device) {
+    static std::once_flag once;
+    static id<MTLLibrary> library = nil;
+    static std::string failure;
+    std::call_once(once, [&]() {
+        static const char *const source = R"METAL(
+#include <metal_stdlib>
+using namespace metal;
+
+struct GlpParams {
+  uint32_t rows;
+  uint32_t width;
+  float alpha;
+  uint32_t pad;
+};
+
+// ops::GlpProject: row <- row - alpha (row . direction) direction, fp32.
+kernel void glp_project(device float *streams [[buffer(0)]],
+                            device const float *direction [[buffer(1)]],
+                            constant GlpParams &p [[buffer(2)]],
+                            uint group [[threadgroup_position_in_grid]],
+                            uint tid [[thread_index_in_threadgroup]],
+                            uint tg [[threads_per_threadgroup]]) {
+  if (group >= p.rows) return;
+  device float *row = streams + ulong(group) * p.width;
+  float part = 0.0f;
+  for (uint i = tid; i < p.width; i += tg) part += row[i] * direction[i];
+  threadgroup float lanes[256];
+  lanes[tid] = part;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  for (uint s = tg / 2; s > 0; s >>= 1) {
+    if (tid < s) lanes[tid] += lanes[tid + s];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+  const float scale = p.alpha * lanes[0];
+  for (uint i = tid; i < p.width; i += tg) row[i] -= scale * direction[i];
+}
+
+struct GlpCombineParams {
+  uint32_t rows;
+  uint32_t width;
+  uint32_t hidden;
+  uint32_t streams;
+  float alpha;
+  uint32_t pad;
+};
+
+// ops::GlpProject::addWithCombine: the hyper-connection combine (streams[s]
+// += weight[s] * branch) followed by the GLP projection, in one dispatch:
+// h <- h - alpha (h . d) d over each row's width = streams * hidden fp32.
+kernel void glp_combine(device float *streams [[buffer(0)]],
+                        device const float *direction [[buffer(1)]],
+                        device const bfloat *branch [[buffer(2)]],
+                        device const float *weights [[buffer(3)]],
+                        constant GlpCombineParams &p [[buffer(4)]],
+                        uint group [[threadgroup_position_in_grid]],
+                        uint tid [[thread_index_in_threadgroup]],
+                        uint tg [[threads_per_threadgroup]]) {
+  if (group >= p.rows) return;
+  device float *row = streams + ulong(group) * p.width;
+  device const bfloat *brow = branch + ulong(group) * p.hidden;
+  device const float *wrow = weights + ulong(group) * p.streams;
+  float part = 0.0f;
+  for (uint s = 0; s < p.streams; ++s) {
+    device float *xs = row + s * p.hidden;
+    device const float *ds = direction + s * p.hidden;
+    const float w = wrow[s];
+    for (uint d = tid; d < p.hidden; d += tg) {
+      const float h = xs[d] + float(brow[d]) * w;
+      xs[d] = h;
+      part += h * ds[d];
+    }
+  }
+  threadgroup float lanes[256];
+  lanes[tid] = part;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  for (uint s = tg / 2; s > 0; s >>= 1) {
+    if (tid < s) lanes[tid] += lanes[tid + s];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+  const float scale = p.alpha * lanes[0];
+  for (uint i = tid; i < p.width; i += tg) row[i] -= scale * direction[i];
+}
+)METAL";
+        NSError *error = nil;
+        library = [device newLibraryWithSource:[NSString stringWithUTF8String:source]
+                                       options:nil
+                                         error:&error];
+        if (!library) {
+            failure = error ? errorDescription(error) : "unknown error";
+            logWarning("GLP: the runtime-compiled shader library did not compile: ", failure);
+        }
+    });
+    return library;
+}
+
 // The pipeline of function `name` of `source` at these function constants,
 // and with `stagedExpertTiles` (an instrumented backend's,
 // BackendInstrumentation::stageExpertTiles) kMoeStagedOnly true where the
@@ -354,6 +454,11 @@ id<MTLComputePipelineState> createPipeline(id<MTLDevice> device, id<MTLLibrary> 
         }
 #endif
         function = [source newFunctionWithName:key constantValues:values error:&error];
+    }
+    if (!function && constants.empty()) {
+        // GLP: the functions of the runtime-compiled library
+        // (glpSourceLibrary), which the shipped metallib does not carry.
+        if (id<MTLLibrary> glp = glpSourceLibrary(device)) function = [glp newFunctionWithName:key];
     }
     if (!function) {
         throw MetalBackendError(

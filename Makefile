@@ -265,6 +265,7 @@ ENGINE_CPP_SOURCES := \
 	runtime/ops/DraftSelector.cpp \
 	runtime/ops/Embedding.cpp \
 	runtime/ops/ExecutionPlans.cpp \
+	runtime/ops/GlpProject.cpp \
 	runtime/ops/GDN.cpp \
 	runtime/ops/InklingVision.cpp \
 	runtime/ops/MuseGlimmerVision.cpp \
