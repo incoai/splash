@@ -12,6 +12,8 @@
 #include "model/QwenTarget.hpp"
 
 #include <cstdint>
+#include <filesystem>
+#include <optional>
 #include <span>
 #include <vector>
 
@@ -147,6 +149,15 @@ private:
   // bf16 `input`, through the step's mix rows.
   void addLoopProjection(PrefillStep &step, metal::MetalBuffer input, const ops::Projection &down,
                          const ops::Projection &up) const;
+
+  // GLP: the per-layer direction the GLP control vector file SPLASH_GLP
+  // names arms (ops/GlpProject): after a decoder layer's writes are all in
+  // its streams, the row loses alpha times its component along that layer's
+  // unit direction. Loaded once at construction; empty (off) without the
+  // variable.
+  void loadGlp(const std::filesystem::path &path, metal::MetalBackend &backend);
+  std::vector<std::optional<metal::MetalBuffer>> glp_;
+  float glpAlpha_ = 1.0f;
 
   const Qwen4ExpWeights &weights_;
   // Each layer application's weight layer (Qwen4ExpLayout::loop), every layer

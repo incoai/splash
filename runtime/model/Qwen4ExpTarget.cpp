@@ -1,12 +1,15 @@
 #include "model/Qwen4ExpTarget.hpp"
 
+#include "StderrLine.hpp"
 #include "metal/abi/BlockIndexer.h"
+#include "model/GgufFile.hpp"
 #include "model/Qwen4Exp.hpp"
 #include "model/RuntimeArenas.hpp"
 #include "model/SparseRowStore.hpp"
 #include "ops/AneFfn.hpp"
 #include "ops/BlockIndexer.hpp"
 #include "ops/Embedding.hpp"
+#include "ops/GlpProject.hpp"
 #include "ops/HyperConnection.hpp"
 #include "ops/Lora.hpp"
 #include "ops/NgramEmbedding.hpp"
@@ -14,6 +17,9 @@
 #include "ops/RowCopy.hpp"
 
 #include <algorithm>
+#include <cstdlib>
+#include <cstring>
+#include <limits>
 #include <stdexcept>
 #include <utility>
 #include <variant>
@@ -115,6 +121,57 @@ Qwen4ExpTarget::Qwen4ExpTarget(const Qwen4ExpWeights &weights, const QwenTargetG
                 })));
   requireSharedAttention();
   requireDraftRows(false, false);
+  // GLP: the vector file the environment names arms the per-layer
+  // post-residual projection (ops/GlpProject).
+  if (const char *glp = std::getenv("SPLASH_GLP"); glp && *glp) loadGlp(glp, backend);
+}
+
+void Qwen4ExpTarget::loadGlp(const std::filesystem::path &path, metal::MetalBackend &backend) {
+  // A GLP control vector: a GGUF (glp.mode project, glp.hook_point
+  // residual_stream_post_layer, glp.rank 1) holding one F32 tensor
+  // direction.<layer> per steered layer, the layer zero-based and the row
+  // geometry_.streamWidth() wide.
+  OpenGguf gguf({path});
+  const GgufFile &file = gguf.file();
+  const GgufMetadata &metadata = file.metadata();
+  if (metadata.stringValue("glp.mode") != "project" ||
+      metadata.stringValue("glp.hook_point") != "residual_stream_post_layer")
+    throw std::runtime_error("GLP: " + path.string() + " is not a project control vector at residual_stream_post_layer");
+  if (metadata.unsignedValue("glp.rank").value_or(1) != 1)
+    throw std::runtime_error("GLP: " + path.string() + " is not a rank-1 control vector");
+  glp_.assign(applications_.size(), std::nullopt);
+  uint32_t directions = 0;
+  for (const GgufTensor &tensor : file.tensors()) {
+    if (!tensor.name.starts_with("direction.")) continue;
+    const std::string digits = tensor.name.substr(std::string("direction.").size());
+    size_t used = 0;
+    unsigned long parsed = 0;
+    try {
+      parsed = std::stoul(digits, &used);
+    } catch (const std::exception &) {
+      used = 0;
+    }
+    if (used != digits.size() || parsed > std::numeric_limits<uint32_t>::max())
+      throw std::runtime_error("GLP: " + tensor.name + " is not direction.<layer>");
+    const uint32_t layer = static_cast<uint32_t>(parsed);
+    if (layer >= applications_.size())
+      throw std::runtime_error("GLP: direction layer " + std::to_string(layer) + " is not a layer of this model");
+    if (tensor.type != ggml::kF32 || tensor.dims.size() != 1 || tensor.dims[0] != geometry_.streamWidth())
+      throw std::runtime_error("GLP: " + tensor.name + " is not one row of " +
+                               std::to_string(geometry_.streamWidth()) + " F32 values");
+    std::vector<uint8_t> bytes(size_t(tensor.dims[0]) * sizeof(float));
+    file.source(tensor.file).readData(tensor.offset, bytes);
+    metal::MetalBuffer direction =
+        backend.allocateBuffer(bytes.size(), metal::BufferStorage::Shared, "glp-direction");
+    std::memcpy(direction.contents(), bytes.data(), bytes.size());
+    glp_[layer] = std::move(direction);
+    ++directions;
+  }
+  if (!directions) throw std::runtime_error("GLP: " + path.string() + " holds no direction.<layer> tensor");
+  float alpha = float(metadata.floatValue("glp.alpha_default").value_or(1.0));
+  if (const char *text = std::getenv("SPLASH_GLP_ALPHA"); text && *text) alpha = std::stof(text);
+  glpAlpha_ = alpha;
+  logLine("GLP: ", directions, " directions of width ", geometry_.streamWidth(), " armed, alpha ", alpha);
 }
 
 QwenTargetScratchBytes Qwen4ExpTarget::allocatedScratchBytes() const noexcept { return steps_.allocatedBytes(); }
@@ -235,6 +292,9 @@ bool Qwen4ExpTarget::attends(uint32_t index) const {
 }
 
 bool Qwen4ExpTarget::defersCombine(const PrefillStep &step, uint32_t index) const {
+  // GLP: every layer's writes combine explicitly, where the projection
+  // follows them (addPrefillExperts).
+  if (!glp_.empty()) return false;
   if (!step.decode && (!step.singleStep || index < step.rangeFirst ||
                        (index + 1 >= step.rangeEnd && step.rangeEnd != applications_.size())))
     return false;
@@ -387,6 +447,10 @@ void Qwen4ExpTarget::addPrefillExperts(PrefillStep &step, uint32_t index) const 
   ops::MoE::addCombine(step.graph, step.ffn, *step.moe);
   if (!defersCombine(step, index))
     ops::HyperConnection::addCombine(step.graph, h.streams, h.branch, h.weights, hyperShape(geometry_), step.rows);
+  // GLP: the layer's writes are all in its streams; take the layer's
+  // direction out of them (ops/GlpProject).
+  if (index < glp_.size() && glp_[index])
+    ops::GlpProject::add(step.graph, h.streams, *glp_[index], glpAlpha_, step.rows, geometry_.streamWidth());
   // The draft reads a decode step's every row of the layers it captures: the
   // mean of their streams, unless it reads the next layer's mix
   // (addPrefillLayer).
