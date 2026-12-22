@@ -245,6 +245,17 @@ struct GlimmerMins {
   float factor;
 };
 
+// The power of two that keeps a row's input sums of a superblock in half's range, and its inverse: a 32-input block's
+// sum is at most 4064 s, over half's 65504 from s = 16.1 (a mean input of 2047). `largest` is the row's largest s in
+// the superblock. Below 16 both are 1 and the products keep their bits; from there largest falls to [8, 16).
+struct GlimmerSumRange {
+  float down, up;
+};
+inline GlimmerSumRange glimmer_sum_range(float largest) {
+  const uint e = max((as_type<uint>(largest) >> 23) & 0xFFu, 130u);
+  return {as_type<float>((257u - e) << 23), as_type<float>((e - 3u) << 23)};
+}
+
 struct GlimmerQ4K {
   static constant constexpr bool Mins = true;
   static constant constexpr uint Table = 0;
@@ -510,6 +521,12 @@ inline void glimmer_kq_mins(device const uint4 *scale, ushort2 xy, uint superblo
   const uint g0 = 4 * superblock + 2 * (x & 1);
   const float4 sa0 = as_type<float4>(scale[ulong(g0) * 16]), sa1 = as_type<float4>(scale[ulong(g0 + 1) * 16]);
   const uint4 sums0 = scale[ulong(g0) * 16 + 8], sums1 = scale[ulong(g0 + 1) * 16 + 8];
+  // A lane's rows here are its rows of the product too, so each lane scales its sums back itself.
+  const uint other = 4 * superblock + 2 * (1 - (x & 1));
+  const float4 largest = max(max(sa0, sa1), max(as_type<float4>(scale[ulong(other) * 16]),
+                                                as_type<float4>(scale[ulong(other + 1) * 16])));
+  const GlimmerSumRange range[4] = {glimmer_sum_range(largest.x), glimmer_sum_range(largest.y),
+                                    glimmer_sum_range(largest.z), glimmer_sum_range(largest.w)};
 #pragma unroll
   for (int f = 0; f < 2; ++f) {
 #pragma unroll
@@ -517,7 +534,8 @@ inline void glimmer_kq_mins(device const uint4 *scale, ushort2 xy, uint superblo
       const int q = 2 * f + r;
       const float4 t = float4(sa0[q] * float(as_type<short2>(sums0[q]).x), sa0[q] * float(as_type<short2>(sums0[q]).y),
                               sa1[q] * float(as_type<short2>(sums1[q]).x), sa1[q] * float(as_type<short2>(sums1[q]).y));
-      const half4 high = half4(t), v = x < 2 ? high : half4(t - float4(high));
+      const float4 scaled = range[q].down * t;
+      const half4 high = half4(scaled), v = x < 2 ? high : half4(scaled - float4(high));
 #pragma unroll
       for (int i = 0; i < 4; ++i) a[4 * r + i] = v[i];
     }
@@ -528,8 +546,8 @@ inline void glimmer_kq_mins(device const uint4 *scale, ushort2 xy, uint superblo
 #pragma unroll
   for (int e = 0; e < 16; ++e) {
     const float c = e < 8 ? lo[e & 3] : hi[e & 3];
-    sums[0][e] = fma(c, h0[e], sums[0][e]);
-    sums[1][e] = fma(c, h1[e], sums[1][e]);
+    sums[0][e] = fma(c * range[e / 4 % 2].up, h0[e], sums[0][e]);
+    sums[1][e] = fma(c * range[2 + e / 4 % 2].up, h1[e], sums[1][e]);
   }
 }
 
@@ -836,6 +854,11 @@ inline void glimmer_q2k_tile(device const char *codes, device const float2 *scal
         sums[f][e] = fma(sa[2 * f + (e / 4 % 2)] * s, float(f ? acc1[e] : acc0[e]), sums[f][e]);
     }
     if (g % 4 == 3) {
+      float4 largest = sa;
+#pragma unroll
+      for (uint i = 1; i < 4; ++i) largest = max(largest, as_type<float4>(scale[ulong(g - i) * 16]));
+      const GlimmerSumRange range[4] = {glimmer_sum_range(largest.x), glimmer_sum_range(largest.y),
+                                        glimmer_sum_range(largest.z), glimmer_sum_range(largest.w)};
       // Lane x supplies k = 4x .. 4x + 3 of each K16 product: sub-blocks 8 pass + 4 (x & 1) + i, those of group
       // 4 superblock + 2 pass + (x & 1), the high half of sa S where x < 2 and the low half where x >= 2.
 #pragma unroll
@@ -855,7 +878,7 @@ inline void glimmer_q2k_tile(device const char *codes, device const float2 *scal
           for (int r = 0; r < 2; ++r) {
             const int q = 2 * f + r;
             const short2 s01 = as_type<short2>(low16[q]), s23 = as_type<short2>(high16[q]);
-            const float4 t = sg[q] * float4(float(s01.x), float(s01.y), float(s23.x), float(s23.y));
+            const float4 t = range[q].down * sg[q] * float4(float(s01.x), float(s01.y), float(s23.x), float(s23.y));
             const half4 high = half4(t), v = x < 2 ? high : half4(t - float4(high));
 #pragma unroll
             for (int i = 0; i < 4; ++i) ha[4 * r + i] = v[i];
@@ -871,8 +894,8 @@ inline void glimmer_q2k_tile(device const char *codes, device const float2 *scal
 #pragma unroll
       for (int e = 0; e < 16; ++e) {
         const float c = e < 8 ? lo[e & 3] : hi[e & 3];
-        sums[0][e] = fma(c, h0[e], sums[0][e]);
-        sums[1][e] = fma(c, h1[e], sums[1][e]);
+        sums[0][e] = fma(c * range[e / 4 % 2].up, h0[e], sums[0][e]);
+        sums[1][e] = fma(c * range[2 + e / 4 % 2].up, h1[e], sums[1][e]);
       }
     }
   }

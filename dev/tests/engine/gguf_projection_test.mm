@@ -2008,7 +2008,7 @@ void prefillInt8(MetalBackend &backend, const Linear &linear) {
     }
   };
   const auto chunk = [&](const Projection &p, const std::vector<const Tensor *> &parts, LinearEpilogue epilogue,
-                         uint32_t rows, bool outliers, const std::string &what) {
+                         uint32_t rows, bool outliers, const std::string &what, float level = 0) {
     const uint32_t K = p.inputSize, columns = p.outputSize, covered = segmentColumns(parts);
     const LinearWorkload w{{columns, K}, rows, epilogue};
     const LinearConfig int8 = int8For(p);
@@ -2017,6 +2017,9 @@ void prefillInt8(MetalBackend &backend, const Linear &linear) {
     std::vector<float> x = activations(Inputs::Dense, storage, K);
     if (outliers)
       for (uint32_t r = 0; r < storage; ++r) x[uint64_t{r} * K + (r * 97 + 13) % K] = r % 2 ? -kOutlier : kOutlier;
+    // Inputs of one sign about `level`, whose sums a block (a K-quant's mins take them) pass half's 65504.
+    if (level > 0)
+      for (float &v : x) v = bf16ToFloat(floatToBf16(level * (1 + std::fabs(v))));
     const std::vector<float> auxiliary = epilogue == LinearEpilogue::Residual
         ? residuals(storage, columns) : activations(Inputs::Dense, storage, columns);
     const std::vector<uint16_t> aux = storageRows(auxiliary, columns, storage, storage);
@@ -2420,6 +2423,8 @@ void prefillInt8(MetalBackend &backend, const Linear &linear) {
       for (const LinearEpilogue e : {LinearEpilogue::None, LinearEpilogue::Residual, LinearEpilogue::UpWithGate})
         for (const uint32_t rows : {224u, 136u, 65u})
           for (const bool outliers : {false, true}) chunk(p, {&t}, e, rows, outliers, label);
+      for (const float level : {1000.0f, 5000.0f, 1e6f})
+        chunk(p, {&t}, LinearEpilogue::None, 65, false, label + " level " + std::to_string(int(level)), level);
       for (const uint32_t K : {4096u, 6656u, 19968u}) {
         const Tensor deep = tensor(backend, f, 128, K);
         chunk(eligible({&deep}, deep.N), {&deep}, LinearEpilogue::Residual, 136, false, label);
