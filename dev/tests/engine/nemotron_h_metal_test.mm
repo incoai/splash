@@ -1998,7 +1998,10 @@ MtpErrors mtpErrors(const MtpFixture &fixture, const std::vector<uint32_t> &prom
     const auto drafted = std::span(cycle.laid).subspan(1);
     const auto chain = reference.chain(std::span(context).first(cycle.at - 1), tokens[cycle.at],
                                        target.hidden[cycle.at - 1], steps, drafted);
-    if (std::ranges::any_of(chain, [](const auto &step) { return step.margin < kMtpRoutingTie; })) {
+    // A tie of the target's own at the hidden row the chain starts from gives
+    // it another row too.
+    if (target.margins[cycle.at - 1] < kMtpRoutingTie ||
+        std::ranges::any_of(chain, [](const auto &step) { return step.margin < kMtpRoutingTie; })) {
       ++out.ties;
       continue;
     }
