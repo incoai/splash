@@ -795,7 +795,9 @@ verify-build-identity: $(TARGET) $(BUILD_ID_HEADER) $(BUILD_ID_STAMP)
 # The kernels that validation compiles to other values than they give without
 # it run again without it: gguf-projection's af8g32 prefill, which only
 # Apple9's compiles otherwise but every GPU runs again, as make tells no
-# family apart, and the bitwise sections of the tests that have them.
+# family apart, Muse Glimmer's 2048-row int8 grids (int8-glimmer and
+# int8-lossy, which run whole again), and the bitwise sections of the tests
+# that have them.
 # relative-attention runs again whole: its splits hand their partials and sums
 # to the last of them through coherent memory and fences, which validation's
 # instrumented code may order otherwise; without it they run as production
@@ -889,6 +891,7 @@ test-engine-metal: $(TEST_METAL_TARGETS)
 	$(METAL_TEST_ENV) $(TEST_GGUF_ROTATION) $(LIB)
 	$(METAL_TEST_ENV) $(TEST_GGUF_PROJECTION) $(TEST_PRODUCTION_LIB)
 	GGUF_PROJECTION_ONLY=prefill SPLASH_TEST_FORMATS=af8g32 $(TEST_GGUF_PROJECTION) $(TEST_PRODUCTION_LIB)
+	GGUF_PROJECTION_ONLY=int8-glimmer,int8-lossy $(TEST_GGUF_PROJECTION) $(TEST_PRODUCTION_LIB)
 	$(METAL_TEST_ENV) $(TEST_TRELLIS) $(LIB)
 	$(METAL_TEST_ENV) $(TEST_TRELLIS_LINEAR) $(LIB)
 	$(METAL_TEST_ENV) $(TEST_TRELLIS_MOE) $(LIB)
