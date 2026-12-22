@@ -25,31 +25,12 @@
 
 namespace splash::engine {
 
-// Moves KV blocks between their pages' extents and slot files, each part of
-// a block (kv::Component) in a file of its own, laid out in its slot as
-// kv::SlotFormat says, so the tier holds no memory of its own beyond what
-// reads land in. Each file's IO worker writes a part straight from its
-// extent (SlotFormat::transferSpans). The tier bounds the writes in flight,
-// counted by block: a block's write of its parts is one write, whatever
-// parts it writes, its parts' IO on their files' workers at once. Reclaim
-// may use all of them, copies ahead of need a quarter and write-through
-// half, so that one kind never starves another and reclaim always keeps a
-// quarter. A part's slot holds its K/V and, for the base, its index
-// (kv::SlotFormat::payloadBytes), and takes that much of the quota
-// (model::SlotFile::quotaBytesFor). Reads go to the SSD readers beside the
-// workers (model::readKvCopy): a restore is a task of a background batch
-// that reads what its parts hold, of the base what its page's form holds,
-// the index alone or all of it, into memory of its own and scatters it into
-// the pages. The restores asked for since the last submitRestores() go out
-// together, the index restores as one batch on every reader and the whole
-// restores as another on at most kWholeRestoreReaders, whose reads are a
-// part's slot each. A base part's slot is read the same way by whoever holds
-// it (copy()).
-//
-// The tier reaches its pages as SlotFormat's page functions do, with their
-// layout() and each page's form(page): Pages is kv::PageStorage for the
-// pool's extents (KvPageTier), and host memory where tests run the tier
-// under the sanitizers.
+// Each KV component occupies a separate slot file. A block writes its
+// parts concurrently straight from their extents. Reclaim may use the
+// full write limit, persist a quarter and spill half, reserving at least
+// a quarter for reclaim. The quota covers the payload including the index.
+// SSD readers scatter parts into pages, reading only the index for an
+// Index page. Pages is kv::PageStorage or host memory under sanitizers.
 template <class Pages> class BasicKvPageTier final : public KvTier {
 public:
   // A part's slot, which is also the copy reads of spilled K/V reach
@@ -93,13 +74,8 @@ public:
   // (kv::Layout::components), base first.
   BasicKvPageTier(Pages &pages, kv::SlotFormat format, std::vector<std::shared_ptr<model::SlotFile>> files,
                   std::shared_ptr<model::SsdReaders> readers, uint32_t writes = kWrites);
-  // How the tier lays a block out in its slots, as a persistent cache's
-  // namespace names it (persistentCacheNamespace's kv line): empty for a
-  // layout with one component whose slots hold the order of its spans
-  // (kv::SlotFormat version 0), so that it keeps its namespace; the block
-  // records' version for a spillable layout; and the parts of a windowed
-  // layout, each in its own file. Whatever changes what the tier writes
-  // changes this with it, so that no process adopts a slot of another layout.
+  // Include the slot format in the persistent namespace so an incompatible
+  // layout cannot adopt a copy. Preserve the empty token for version 0.
   [[nodiscard]] static std::string_view slotFormatToken(const kv::Layout &layout) noexcept;
   ~BasicKvPageTier() override;
   BasicKvPageTier(const BasicKvPageTier &) = delete;
@@ -170,14 +146,12 @@ private:
   struct RestoreBatch final {
     std::shared_ptr<std::vector<Restore>> restores;
     std::shared_ptr<model::SsdReaders::Batch> batch;
-    // A byte per restore, not vector<bool>'s bit-packed proxies: poll()
-    // reads these every tick for every live batch.
+    // poll() scans byte flags on every tick.
     std::vector<uint8_t> retired;
     size_t left = 0;
-    // Whole restores (a slot each, few readers) as opposed to index ones.
+    // Whole restores count against a shared reader limit.
     bool whole = false;
-    // Every restore before this watermark has retired. The scan still
-    // visits every later restore, so out-of-order endings retire promptly.
+    // First restore that may still be running.
     size_t scanFrom = 0;
   };
   [[nodiscard]] static std::shared_ptr<DiskSlot> diskSlot(const std::shared_ptr<KvDiskSlot> &slot);
@@ -201,10 +175,7 @@ private:
   std::vector<Restore> queued_;
   std::vector<RestoreBatch> batches_;
   uint32_t restores_ = 0;
-  // Whole restores submitted and not yet retired, across all live batches:
-  // the kWholeRestoreReaders cap is over this total, not per batch, so
-  // overlapping batches cannot oversubscribe the readers (and each whole
-  // task's slot-sized read memory) past the cap's intent.
+  // Whole restores submitted across all batches and not yet retired.
   uint32_t wholeRunning_ = 0;
 };
 
@@ -228,11 +199,7 @@ BasicKvPageTier<Pages>::BasicKvPageTier(Pages &pages, kv::SlotFormat format,
   writes_.reserve(writeLimit_);
 }
 
-// A transfer in flight reads or writes its pages in place, and the cache
-// that held the pages for it is gone before the tier is: the workers and the
-// readers must be done with every page first. Nothing will read the slots a
-// cancelled write leaves behind, nor the pages an unread restore leaves,
-// because the tier that maps pages to them is going away too.
+// Drain all IO before releasing the pages it accesses in place.
 template <class Pages> BasicKvPageTier<Pages>::~BasicKvPageTier() {
   for (const Write &write : writes_)
     for (const auto &io : write.io)
@@ -415,21 +382,15 @@ void BasicKvPageTier<Pages>::giveUp(const std::shared_ptr<KvDiskSlot> &copy, kv:
 }
 
 template <class Pages> void BasicKvPageTier<Pages>::submitRestores() {
-  // Index restores read a few KiB each, on every reader; a whole restore
-  // reads a slot, so fewer of them run at once and their memory stays
-  // within kWholeRestoreReaders slots -- counted across live batches
-  // (wholeRunning_), not per batch, so overlapping submissions cannot
-  // each claim the cap. Whole restores past the cap stay queued for the
-  // next call (poll() runs submitRestores every tick).
+  // Index tasks share reader buffers. Each whole restore needs a slot
+  // of its own, so queue excess work until a later poll frees capacity.
   for (const bool index : {true, false}) {
     const auto first = std::stable_partition(queued_.begin(), queued_.end(), [&](const Restore &restore) {
       return (restore.form == kv::PageForm::Index) != index;
     });
     size_t count = static_cast<size_t>(queued_.end() - first);
-    if (!index) {
-      const size_t room = wholeRunning_ < kWholeRestoreReaders ? kWholeRestoreReaders - wholeRunning_ : 0;
-      count = std::min(count, room);
-    }
+    if (!index)
+      count = std::min<size_t>(count, kWholeRestoreReaders - wholeRunning_);
     if (!count)
       continue;
     const auto last = first + static_cast<std::ptrdiff_t>(count);
@@ -462,15 +423,10 @@ template <class Pages> void BasicKvPageTier<Pages>::submitRestores() {
 }
 
 template <class Pages> void BasicKvPageTier<Pages>::read(const Restore &restore) const {
-  // The extents of the pages a restore fills stay while it is in flight,
-  // and their memory is found beside the engine thread's changes to other
-  // extents. A window part's read also finds the spans of its block's base
-  // page, which it leaves, and that page's extent may go meanwhile: the
-  // pages find them under the lock their extents' changes take
-  // (kv::PageStorage::blockSpans), and the read fails if it went.
-  // An index, a few KiB that a restored spilled chain reads by the
-  // thousand, goes through the reader's own buffer; a whole part brings its
-  // own, so that no reader keeps a slot's worth of memory.
+  // The destination extents stay pinned. A window read also looks up
+  // the base page, whose extent can disappear. blockSpans takes the
+  // extents lock and fails the read if the base went away.
+  // Only index reads use reader-local storage to avoid retaining whole slots.
   const bool index = restore.form == kv::PageForm::Index;
   model::KvReadBuffer buffer;
   for (const kv::Component part : kv::kAllComponents) {
@@ -517,10 +473,7 @@ template <class Pages> void BasicKvPageTier<Pages>::poll() {
     write.outcome->ready = true;
     writes_.erase(writes_.begin() + static_cast<std::ptrdiff_t>(index));
   }
-  // A restore that ended lets its copy go: the cache may give the copy up
-  // once the restore has landed. Skip the retired prefix, but scan past
-  // unfinished restores: a later completion can release a whole-restore
-  // slot immediately, so a slow read never holds the other readers idle.
+  // Retire out of order so a slow read cannot hold other readers idle.
   for (auto batch = batches_.begin(); batch != batches_.end();) {
     size_t blocked = batch->retired.size();
     for (size_t index = batch->scanFrom; index < batch->retired.size(); ++index) {

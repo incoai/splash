@@ -2,11 +2,12 @@
 its answers, a message or its server-sent events, and its error shape."""
 
 from functools import partial
+from itertools import islice
 
 from .. import json_codec, request_fields
-from ..chat_messages import field_value, image_part, media_content
+from ..chat_messages import field_value, media_content, media_part
 from ..documents import document_parts
-from ..errors import APIError, ContextLengthError, ErrorDialect
+from ..errors import APIError, ContextLengthError, ErrorDialect, oldest_image_named
 from ..metrics import timings_dict
 from ..output import BlockSequencer
 from ..protocol import MAX_IMAGE_SPANS
@@ -17,13 +18,15 @@ def post_messages(exchange, body, deadline):
     app = exchange.app
     streamed, flags = request_fields.generation(body)
     chat, omitted = to_chat_body(body, thinking_resolver=app.thinking_codec.decode)
-    job = app.prepare(
-        chat,
-        deadline=deadline,
-        flags=flags,
-        output_field="max_tokens",
-        stop_field="stop_sequences",
-    )
+    # Explicit images were counted in _chat. PDF pages now count too.
+    with oldest_image_named(_image_paths(body["messages"])):
+        job = app.prepare(
+            chat,
+            deadline=deadline,
+            flags=flags,
+            output_field="max_tokens",
+            stop_field="stop_sequences",
+        )
     respond = stream if streamed else complete
     return job, partial(respond, exchange, omitted=omitted)
 
@@ -31,12 +34,14 @@ def post_messages(exchange, body, deadline):
 def post_count_tokens(exchange, body, deadline):
     app = exchange.app
     prompt = to_chat_prompt(body, thinking_resolver=app.thinking_codec.decode)
-    tokens = app.count_tokens(prompt, deadline=deadline)
+    with oldest_image_named(_image_paths(body["messages"])):
+        tokens = app.count_tokens(prompt, deadline=deadline)
     exchange.send_json(200, {"input_tokens": tokens})
 
 
-def _system_text(value, label):
-    """System text without billing-header blocks; None when nothing remains."""
+def _system_content(value, label):
+    """System content without billing-header blocks, as text parts kept
+    apart (media_content); None when no text remains."""
     if isinstance(value, str):
         value = [{"type": "text", "text": value}]
     if not isinstance(value, list):
@@ -51,14 +56,17 @@ def _system_text(value, label):
             raise APIError(400, f"{label} contains unsupported content")
         # Claude Code prepends a billing-header text block; it is not user text.
         if not part["text"].startswith("x-anthropic-billing-header"):
-            parts.append(part["text"])
-    return "".join(parts) or None
+            parts.append({"type": "text", "text": part["text"]})
+    if not any(part["text"] for part in parts):
+        return None
+    return media_content(parts, apart=True)
 
 
 def _content(value, label):
     """Text for plain Anthropic content; canonical parts in document order when
-    its blocks carry images or documents. User messages and tool results share
-    it, so the template places each image where the author put it."""
+    its blocks carry images or documents, or are several text blocks, kept
+    apart (media_content). User messages and tool results share it, so the
+    template places each image where the author put it."""
     if isinstance(value, str):
         return value
     if not isinstance(value, list):
@@ -78,13 +86,15 @@ def _content(value, label):
             ):
                 raise APIError(400, "Anthropic image blocks must be base64 sources")
             parts.append(
-                image_part(f"data:{source['media_type']};base64,{source['data']}")
+                media_part(
+                    f"data:{source['media_type']};base64,{source['data']}", "image_url"
+                )
             )
         elif kind == "document":
             parts.extend(document_parts(block))
         else:
             raise APIError(400, f"{label} contains unsupported content")
-    return media_content(parts)
+    return media_content(parts, apart=True)
 
 
 def to_chat_body(body, *, thinking_resolver):
@@ -230,20 +240,20 @@ def _chat(body, thinking_resolver):
     # Anthropic's API names a block it refuses. Claude Code replaces the block
     # named with a note and sends the request again; the count alone ended
     # its session, as every later request holds the same images.
-    images = _image_paths(messages)
+    images = list(islice(_image_paths(messages), MAX_IMAGE_SPANS + 1))
     if len(images) > MAX_IMAGE_SPANS:
         raise APIError(
             400, f"{images[0]}: requests support at most {MAX_IMAGE_SPANS} images"
         )
     system = body.get("system")
-    system_text = None if system is None else _system_text(system, "system")
+    system_content = None if system is None else _system_content(system, "system")
     translated = [
         translation
         for message in messages
         for translation in _message(message, thinking_resolver)
     ]
-    if system_text:
-        translated.insert(0, {"role": "system", "content": system_text})
+    if system_content:
+        translated.insert(0, {"role": "system", "content": system_content})
     reasoning_effort, omitted = _thinking(body.get("thinking"), effort)
     chat = {
         "model": body["model"],
@@ -265,20 +275,18 @@ def _image_paths(messages):
     """Where each image block of messages lies, in their order, as Anthropic's
     API names a block in an error: messages.I.content.J.image, or in a tool
     result's content, messages.I.content.J.tool_result.content.K.image."""
-    paths = []
     for i, message in enumerate(messages):
         content = message.get("content") if isinstance(message, dict) else None
         for j, block in enumerate(content if isinstance(content, list) else ()):
             kind = block.get("type") if isinstance(block, dict) else None
             if kind == "image":
-                paths.append(f"messages.{i}.content.{j}.image")
+                yield f"messages.{i}.content.{j}.image"
             elif kind == "tool_result" and isinstance(block.get("content"), list):
-                paths += [
+                yield from (
                     f"messages.{i}.content.{j}.tool_result.content.{k}.image"
                     for k, inner in enumerate(block["content"])
                     if isinstance(inner, dict) and inner.get("type") == "image"
-                ]
-    return paths
+                )
 
 
 def _response_format(body, output_config):
@@ -318,8 +326,8 @@ def _message(message, thinking_resolver):
         if isinstance(content, list):
             # Its tool changes apply to the request's tools.
             content = [block for block in content if not _is_tool_change(block)]
-        text = _system_text(content, "system message")
-        return [{"role": "system", "content": text}] if text else []
+        content = _system_content(content, "system message")
+        return [{"role": "system", "content": content}] if content else []
     if isinstance(content, str):
         return [{"role": role, "content": content}]
     if not isinstance(content, list):
@@ -334,7 +342,7 @@ def _message(message, thinking_resolver):
             raise APIError(400, "Anthropic content blocks must be objects")
         kind = block.get("type")
         if kind == "text" and isinstance(block.get("text"), str):
-            text_parts.append(block["text"])
+            text_parts.append({"type": "text", "text": block["text"]})
             user_blocks.append(block)
         elif role == "user" and kind in ("image", "document"):
             user_blocks.append(block)
@@ -384,7 +392,7 @@ def _message(message, thinking_resolver):
         else:
             raise APIError(400, f"unsupported Anthropic content block: {kind}")
     if role == "assistant":
-        item = {"role": role, "content": "".join(text_parts)}
+        item = {"role": role, "content": media_content(text_parts, apart=True)}
         if reasoning_parts:
             item["reasoning_content"] = "".join(reasoning_parts)
         if tool_calls:
@@ -564,7 +572,7 @@ def _tool_choice(choice):
 
 def complete(exchange, job, *, omitted):
     app = exchange.app
-    sequencer = BlockSequencer()
+    sequencer = BlockSequencer(chat_format=job.chat_format)
     collected = exchange.collect(
         job,
         on_text=sequencer.text,
@@ -572,11 +580,6 @@ def complete(exchange, job, *, omitted):
     )
     result = collected.result
     blocks = sequencer.finish(collected.cut, collected.reasoning_open)
-    signature = (
-        app.thinking_codec.encode(collected.reasoning)
-        if collected.reasoning and omitted
-        else ""
-    )
     exchange.send_json(
         200,
         message_response(
@@ -586,7 +589,7 @@ def complete(exchange, job, *, omitted):
             result,
             collected.called,
             omitted,
-            signature,
+            app.thinking_codec.encode,
         ),
     )
 
@@ -658,7 +661,7 @@ def stream(exchange, job, *, omitted):
             )
         send("content_block_stop", {"index": index})
 
-    sequencer = BlockSequencer(open_block, block_delta, close_block)
+    sequencer = BlockSequencer(open_block, block_delta, close_block, job.chat_format)
 
     def run():
         collected = exchange.collect(
@@ -730,16 +733,21 @@ def message_usage(prompt_tokens, output_tokens, cache, thinking_tokens=None):
     return usage
 
 
-def content_block(block, omitted, signature=""):
+def content_block(block, omitted, sign=None):
     """The Messages content block of `block` as a complete response shows it
     or, while it is in progress, as a stream starts it, before its text or
-    input. Reasoning whose display is `omitted` shows only `signature`. A
-    complete response's call has closed with arguments that read as a JSON
-    object, as the projector returns one there; a stream starts each call
-    in progress, and one that streamed ends with the input it sent."""
+    input. Reasoning whose display is `omitted` shows no text, only its
+    signature, `sign` of its own text: each block's, streamed or not, as a
+    stream's signature_delta closes it, so that history sent back restores
+    each block's reasoning once. A stream starts it with none. A complete
+    response's call has closed with arguments that read as a JSON object, as
+    the projector returns one there; a stream starts each call in progress,
+    and one that streamed ends with the input it sent."""
     if block.kind == "reasoning":
-        thinking = "" if omitted else block.text
-        return {"type": "thinking", "thinking": thinking, "signature": signature}
+        if not omitted:
+            return {"type": "thinking", "thinking": block.text, "signature": ""}
+        signature = sign(block.text) if sign else ""
+        return {"type": "thinking", "thinking": "", "signature": signature}
     if block.kind == "text":
         return {"type": "text", "text": block.text}
     return {
@@ -750,8 +758,8 @@ def content_block(block, omitted, signature=""):
     }
 
 
-def message_response(model, job, blocks, result, called, omitted, thinking_signature):
-    content = [content_block(block, omitted, thinking_signature) for block in blocks]
+def message_response(model, job, blocks, result, called, omitted, sign):
+    content = [content_block(block, omitted, sign) for block in blocks]
     if all(item["type"] == "thinking" for item in content):
         content.append({"type": "text", "text": ""})
     return {

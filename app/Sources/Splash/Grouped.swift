@@ -62,7 +62,7 @@ struct GroupedSection<Content: View, Header: View, Footer: View>: View {
             Group(subviews: header) { headers in
                 Group(subviews: footer) { footers in
                     // Its parts come and go as its rows do (`Motion.comingAndGoing`): a card that
-                    // came with its first row, as a download's under the first run's welcome, faded
+                    // came with its first row, as a download's on the first run's page, faded
                     // in with it over the rows still moving down to make room for it, and a footer
                     // that went faded out over the rows moving up into its place.
                     if !rows.isEmpty || !headers.isEmpty || !footers.isEmpty {

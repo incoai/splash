@@ -1741,6 +1741,59 @@ void testAStartThatCannotSpillStartsResidentWhereMemoryHoldsIt() {
     }
 }
 
+// An image start whose images do not fit beside its prompt's KV in what the memory plan holds a lone
+// request spills, and is served, where memory holds its projection: placed in memory, it was refused at
+// its start, though a longer prompt, which memory did not hold, spilled and was served. A second beside
+// it, short of the quota the first holds, waits for that quota: in memory it would be refused. Where the
+// SSD cache cannot take it, the tier closed, it goes in memory, under --kv-spill always too, and is
+// refused there before it begins. The same prompt without its image starts as its KV alone places it.
+void testAnImageThatCannotFitBesideItsKvSpills() {
+  // The plan's lone request holds the KV of 1,000 tokens beside the images' 600 KiB, 3,200 beside nothing.
+  const auto beside = [](uint64_t bytes) { return bytes ? uint64_t{1'000} : uint64_t{3'200}; };
+  // A prompt of 40 pages and a token, its 8 tokens of output projecting 41 pages, which memory holds.
+  const auto prompt = [](uint64_t id, bool image) {
+    EngineRequest value = Spilling::prompt(id, static_cast<uint32_t>(id), 40, 8);
+    if (image) {
+      value.images = {{0, 16, 8, 8, id, id}};
+      value.imagePixels.assign(value.images.front().pixelBytes(ops::kImagePatchPixels), 1);
+    }
+    return value;
+  };
+  for (const bool closed : {false, true})
+    for (const bool always : {false, true}) {
+      // Memory holds 200 pages, the resident context 100, and the quota 60: one start's 40, not two.
+      Spilling spill(60, always, 100 * 100, 0, {4}, {}, {.limitBytes = 200 * 100}, false, {},
+                     kResourceWaitTimeoutMilliseconds, beside);
+      spill.tier.writableFile = !closed;
+      spill.model.imageBytes = 600 * 1024;
+      const std::string when = std::string(always ? " under --kv-spill always" : "") +
+                               (closed ? " while the tier took no writes" : "");
+      spill.engine.submit(prompt(1, true));
+      if (!closed) {
+        spill.engine.submit(prompt(3, true));
+        spill.runUntil([&] { return spill.engine.resourceWaitSnapshot(spill.now).diskQuota == 1; },
+                       "an image start short of the quota did not wait for it");
+      }
+      spill.runUntilIdle();
+      if (closed)
+        require(spill.events.failures == std::vector<std::string>{"capacity_exhausted"} &&
+                    spill.events.capacities.front() == CapacityShortfall{CapacityLimit::ImageMemory, 999} &&
+                    !spill.model.requests.contains(1),
+                "an image start in memory whose images do not fit beside its KV was not refused before it began" +
+                    when + failureDetail(spill.events));
+      else
+        require(spill.events.completedCount == 2 && spill.events.failures.empty() &&
+                    spill.engine.snapshot().spill.spill == 2,
+                "image starts whose images do not fit beside their KV in memory did not spill and complete" + when +
+                    failureDetail(spill.events));
+      spill.engine.submit(prompt(2, false));
+      spill.runUntilIdle();
+      const SpillRequestsSnapshot counts = spill.engine.snapshot().spill;
+      require(spill.events.usage.contains(2) && counts.resident == (always && !closed ? 0 : 1),
+              "the prompt without its image did not start as its KV alone places it" + when);
+    }
+}
+
 // A Spill start the write budget cannot cover is refused (kv_write_budget) with a Retry-After of
 // when the budget will cover it.
 void testWriteBudgetRefusalSaysWhenToRetry() {
@@ -2341,9 +2394,9 @@ void testARefusedDecodeTakesThePrefillLanesMemory() {
       const auto prompt = spill.model.requests.find(2);
       return id != 3 || prompt == spill.model.requests.end() || !prompt->second.resident;
     };
-    // Prefill takes 4 ms a row: beside a decoding lane, a command is cut to
+    // Prefill takes 3 ms a row: beside a decoding lane, a command is cut to
     // the floor of 512 rows.
-    spill.model.time(test::fourMillisecondRows());
+    spill.model.time(test::threeMillisecondRows());
     // With writes in flight, the tier lands every transfer but the writes of
     // the pages the prompt's lane holds, which stay in flight. No restore
     // runs: its writes and transfers pair up in order.
@@ -2363,8 +2416,8 @@ void testARefusedDecodeTakesThePrefillLanesMemory() {
     };
     spill.engine.submit(Spilling::prompt(1, 1, 5, 200));
     run([&] { return spill.events.outputs.contains(1); }, "the decoding lane did not start");
-    // The prompt runs two commands, of 512 and 768 rows; the next request
-    // arrives between them, while the prompt's lane holds its pages.
+    // The prompt runs in commands of 512 rows; the next request arrives
+    // after its first, while the prompt's lane holds its pages.
     spill.engine.submit(Spilling::prompt(2, 2, 40, 1));
     run([&] { return spill.model.prefillChunks[2] >= 1; }, "the prompt did not run");
     spill.engine.submit(Spilling::prompt(3, 3, 5, 8));
@@ -2719,19 +2772,19 @@ void testAHeldLaneEndsItsCommandAtItsCapacity() {
     static_cast<void>(spill.engine.tick(spill.now += 50));
   require(spill.events.outputs.contains(2) && !spill.cache.holdsIndexPages(2),
           "the Spill lane did not decode before its pages spilled");
-  // A prompt starts Resident: its first command runs 498 rows, inside the
-  // page that ends at its replay point, 512.
+  // A prompt starts Resident: its first command runs its 498 rows down to an
+  // attention tile's end, 496, inside the page that ends at its replay point, 512.
   spill.tier.writableFile = false;
   spill.engine.submit(prompt(4, 4, 524));
   for (uint32_t step = 0; step < 100 && processed(4) == 0; ++step)
     static_cast<void>(spill.engine.tick(spill.now += 50));
   spill.tier.writableFile = true;
-  require(processed(4) == 498 && spill.cache.pageTable(4).pages.size() == 16,
+  require(processed(4) == 496 && spill.cache.pageTable(4).pages.size() == 16,
           "the long prompt's first command did not end inside its replay point's page");
   // The Spill lane's pages spill; from its next decode command it waits for
   // its floor while a cached leaf's write, which does not land, is in flight.
   spill.tier.complete();
-  for (uint32_t step = 0; step < 100 && processed(4) == 498; ++step) {
+  for (uint32_t step = 0; step < 100 && processed(4) == 496; ++step) {
     static_cast<void>(spill.engine.tick(spill.now += 50));
     for (const auto &transfer : spill.tier.transfers)
       if (transfer->submitted && transfer->write != WriteClass::Reclaim)
@@ -2855,8 +2908,8 @@ void testAWaitThatNeverLandsHoldsLanesUpToItsLimit() {
   spill.model.stateTier = std::make_shared<OffloadControl>();
   spill.model.stateTier->ready = true;
   spill.model.restoreControl->ready = true;
-  // Prefill takes 4 ms a row: beside a decoding lane, a command is cut.
-  spill.model.time(test::fourMillisecondRows());
+  // Prefill takes 3 ms a row: beside a decoding lane, a command is cut.
+  spill.model.time(test::threeMillisecondRows());
   // No request reaches its deadline here.
   const auto prompt = [](uint64_t id, uint32_t token, uint32_t pages, uint32_t output) {
     EngineRequest result = Spilling::prompt(id, token, pages, output);
@@ -2868,7 +2921,11 @@ void testAWaitThatNeverLandsHoldsLanesUpToItsLimit() {
   spill.runUntilIdle();
   spill.engine.submit(prompt(4, 4, 24, 100'000));
   spill.runUntil([&] { return spill.events.outputs.contains(4); }, "the decoding lane did not start");
-  spill.engine.submit(prompt(3, 3, 120, 4096));
+  // The prompt joins the Spill lane's commands with the rows that spare it
+  // one of its own, 1,288 beside the 128 a unit at the floor leaves that
+  // lane's prompt, and is long enough to have pages to take still once that
+  // lane is refused.
+  spill.engine.submit(prompt(3, 3, 184, 4096));
   spill.runUntil([&] { return spill.model.prefillChunks[3] != 0; }, "the prompt did not run");
   spill.tier.writableFile = true;
   // From the Spill lane's second decode command on, its floor, six extents'
@@ -4563,6 +4620,65 @@ void testPlacementCountsIdleStateBuffers() {
           "a prompt the room held beside the idle state buffers spilled");
 }
 
+// Where requests may spill, the conversations between two turns rest as a
+// Resident engine's do: their states on the SSD, their KV in memory with no
+// copy, too short for the copy ahead. Under macOS's warning the Resident
+// starts the host refuses have that KV written and wait for the writes: the
+// lanes decode together, every conversation's next turn finds its whole
+// prefix, and no start spills or converts. Until 1.9.0 such an engine's
+// exchange neither dropped that KV nor wrote it, and the starts waited for
+// the first lane to end.
+void testAnExchangeWritesTheKvOfConversationsBetweenTurnsWhereRequestsMaySpill() {
+  Spilling spill{4'096, false, 0, 32'000, Spilling::Extent{16}, {}, {.limitBytes = Spilling::kGovernedLimitBytes},
+                 true, {.count = 512}};
+  spill.model.restoreControl->ready = true;
+  // The twelve conversations' KV, 19,200 bytes, pays for three lanes, their prompts and the first lane's growth.
+  spill.model.laneFootprintBytes = 3'200;
+  spill.model.statesLacked = [] { return std::nullopt; };
+  spill.model.offloadTier = std::make_shared<OffloadControl>();
+  spill.model.offloadTier->ready = true;
+  std::vector<EngineRequest> old;
+  for (uint32_t id = 10; id < 22; ++id) {
+    old.push_back(Spilling::prompt(id, id, 16, 1));
+    spill.engine.submit(old.back());
+    spill.runUntilIdle();
+  }
+  // Their states leave RAM through their writes, as other lanes' reply
+  // captures take them; their KV stays, with no copy.
+  for (int step = 0; step < 64 && spill.cache.snapshot().stateCache.bytes; ++step) {
+    static_cast<void>(test::stateStep(spill.cache));
+    static_cast<void>(spill.cache.pollTransfers());
+  }
+  const auto found = [&] {
+    return std::ranges::all_of(old, [&](const EngineRequest &each) {
+      return spill.cache.probe(each.prompt, {}).cachedTokens() == 16 * KvCache::pageTokens;
+    });
+  };
+  require(!spill.cache.snapshot().stateCache.bytes && found() && spill.tier.writes.empty(),
+          "the conversations did not rest with their states on the SSD and their KV in memory alone");
+  spill.engine.submit(Spilling::prompt(1, 1, 1, 600));
+  spill.runUntil([&] { return spill.events.outputs.contains(1); }, "the first lane did not decode");
+  spill.host.setPressure(MemoryPressure::Warning);
+  for (uint32_t id = 2; id <= 4; ++id)
+    spill.engine.submit(Spilling::prompt(id, id, 1, 200));
+  const auto together = [&] { return spill.engine.snapshot().scheduler.decodeBatchesByWidth[3] > 0; };
+  for (int tick = 0; tick < 1'000 && !together(); ++tick) {
+    static_cast<void>(spill.engine.tick(spill.now++));
+    spill.tier.complete();
+  }
+  const SpillRequestsSnapshot placed = spill.engine.snapshot().spill;
+  require(together(), "the four lanes never decoded together: " +
+                          std::to_string(spill.events.startIds.size() - old.size()) + " of 4 started, with " +
+                          std::to_string(spill.tier.writes.size()) + " KV writes");
+  require(placed.spill == 0 && placed.converted == 0, "a start spilled or converted where its exchange could pay");
+  require(found(), "a start's exchange dropped the KV of a conversation between two turns");
+  require(!spill.tier.writes.empty(), "the starts were paid without a write of the conversations' KV");
+  spill.host.setPressure(MemoryPressure::Normal);
+  spill.runUntilIdle();
+  require(spill.events.failedCount == 0 && spill.events.completedCount == 16 && found(),
+          "a request failed, or a conversation lost its prefix after the warning");
+}
+
 // Placement counts what the lane's claims take, its KV in whole extents
 // and its lane's states, each of which alone decides a case of its own in a
 // room of 15.5 Flash-Next extents: a prompt either passes the room spills
@@ -4764,6 +4880,8 @@ std::span<const test::TestCase> spillTests() {
       {"testAnAdmissionPlacesTheNextCandidateAgain", testAnAdmissionPlacesTheNextCandidateAgain},
       {"testPlacementCountsIdleStateBuffers", testPlacementCountsIdleStateBuffers},
       {"testPlacementCountsTheChainItRestoresInMemory", testPlacementCountsTheChainItRestoresInMemory},
+      {"testAnExchangeWritesTheKvOfConversationsBetweenTurnsWhereRequestsMaySpill",
+       testAnExchangeWritesTheKvOfConversationsBetweenTurnsWhereRequestsMaySpill},
       {"testPlacementCountsWholeExtentsAndTheLanesStates", testPlacementCountsWholeExtentsAndTheLanesStates},
       {"testPlacementCountsTheLanesGrowthInTheSameExtents", testPlacementCountsTheLanesGrowthInTheSameExtents},
       {"testPlacementCountsTheLanesBuffersAStartTakesFromThePool", testPlacementCountsTheLanesBuffersAStartTakesFromThePool},
@@ -4821,6 +4939,7 @@ std::span<const test::TestCase> spillTests() {
       {"testASpillStartCountsTheCopiesItRestores", testASpillStartCountsTheCopiesItRestores},
       {"testAStartThatCannotSpillStartsResidentWhereMemoryHoldsIt",
        testAStartThatCannotSpillStartsResidentWhereMemoryHoldsIt},
+      {"testAnImageThatCannotFitBesideItsKvSpills", testAnImageThatCannotFitBesideItsKvSpills},
       {"testWriteBudgetRefusalSaysWhenToRetry", testWriteBudgetRefusalSaysWhenToRetry},
       {"testPrefillGroupsFollowIndexPages", testPrefillGroupsFollowIndexPages},
       {"testALaneThatTakesSpilledBlocksAsItPrefillsRunsPrefillGroups",

@@ -12,11 +12,11 @@
 // stage() copies every distinct row a command reads once into the command's
 // staging and, for each id, the index of its row there. It returns only once
 // every row is in place, so the staging needs no protocol with the GPU: the
-// caller stages before it submits the command that reads them, and no reader
-// writes into it after stage() returned. The calling thread reads rows too,
-// so a stage can finish while readers are blocked on unrelated rows; a stage
-// runs ahead of every read in the background, a prefetch's or a streamed
-// expert's read-ahead.
+// caller stages in a host step of the command, before the work that reads
+// them (metal::EventStep), and no reader writes into it after stage()
+// returned. The calling thread reads rows too, so a stage can finish while
+// readers are blocked on unrelated rows; a stage runs ahead of every read in
+// the background, a prefetch's or a streamed expert's read-ahead.
 //
 // A row enters the cache only after the source file was checked unchanged
 // after it was read. A read is tried once more when it fails (SsdReaders).
@@ -28,16 +28,16 @@
 
 #include "model/LatencyHistogram.hpp"
 #include "model/SsdReaders.hpp"
+#include "model/WeightSource.hpp"
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <span>
 #include <stdexcept>
 #include <string>
 
 namespace splash::model {
-
-class WeightSource;
 
 class SparseRowError final : public std::runtime_error {
 public:
@@ -57,6 +57,12 @@ struct SparseRowTable final {
 
 // The widest row a store takes.
 inline constexpr uint32_t kSparseRowMaximumBytes = 64 << 10;
+// The threads that read a store's rows, each holding a buffer it reads them
+// into as blocks (WeightSource::readFile): the engine's readers, and the one
+// that stages, which reads beside them (SsdReaders::run): the backend's
+// thread that runs host steps in order (metal::EventStep), a prefill's and a
+// verify's stage among them (Qwen4Steps).
+inline constexpr uint32_t kSparseRowReadingThreads = kSsdReaders + 1;
 
 // How a store reads its source. Production stores read a WeightSource
 // (openRowReader); tests inject failures and delays.
@@ -64,18 +70,26 @@ class RowReader {
 public:
   virtual ~RowReader() = default;
   // Reads bytes.size() bytes at `offset` of the file; throws on failure.
-  // Called from several threads at once.
-  virtual void read(uint64_t offset, std::span<uint8_t> bytes) = 0;
+  // Called from several threads at once. Cached when pieces of the rows read
+  // through the file cache (cachedSpans()), which the store counts.
+  virtual WeightReads read(uint64_t offset, std::span<uint8_t> bytes) = 0;
   // Throws SparseRowError once the file was written since it was opened.
   virtual void checkUnchanged() = 0;
   // The file's size when it was opened.
   [[nodiscard]] virtual uint64_t size() const = 0;
+  // The spans of its files it reads through the file cache as the host
+  // allows, if any (--ple-file-cache on or auto).
+  [[nodiscard]] virtual CachedSpans *cachedSpans() noexcept { return nullptr; }
 };
 
-// A reader of the source the table's metadata was parsed from, uncached, as
-// it was opened: a new file at its path changes nothing, and a write to the
-// open file since it was opened is a change. It holds the source.
-[[nodiscard]] std::unique_ptr<RowReader> openRowReader(std::shared_ptr<const WeightSource> source);
+// A reader of the source the table's metadata was parsed from, as it was
+// opened: a new file at its path changes nothing, and a write to the open
+// file since it was opened is a change. It holds the source. Uncached, or
+// with `fileCache` on or auto `table`'s rows read through the file cache on
+// the source opened again (CachedSpans, reopenWeightSource).
+[[nodiscard]] std::unique_ptr<RowReader> openRowReader(std::shared_ptr<const WeightSource> source,
+                                                       TableFileCache fileCache = TableFileCache::Off,
+                                                       const SparseRowTable &table = {});
 
 struct SparseRowStoreOptions final {
   // The cache and working-memory reservation (committedBytes): workingBytes
@@ -91,6 +105,11 @@ struct SparseRowStoreOptions final {
   // The ids of a stage whose scratch the working memory holds; a larger
   // stage grows its scratch past that.
   uint32_t stageRows = 0;
+  // --ple-file-cache as asked: the table's reader, a GGUF's (openRowReader)
+  // or a checkpoint's (SafetensorsTarget's TableReader), reads its rows as
+  // it takes on this Mac (tableFileCacheOf); off, every read is uncached.
+  // The store itself reads as its reader does.
+  TableFileCache fileCache = TableFileCache::Off;
 };
 
 // What a stage or prefetch was for, which its statistics are kept by.
@@ -101,6 +120,7 @@ struct SparseRowStageResult final {
   uint32_t uniqueRows = 0; // rows staged: distinct ids
   uint32_t hitRows = 0;    // of them, read from the cache
   uint32_t readRows = 0;   // of them, read from the source
+  uint32_t cachedRows = 0; // of those, read through the file cache
   uint64_t nanoseconds = 0;
 };
 
@@ -111,7 +131,8 @@ struct SparseRowStats final {
   uint64_t cacheCapacityRows = 0;
   uint64_t cachedRows = 0;
   // Per SparseRowUse: stages, row ids they took, distinct rows, cache hits
-  // and rows read.
+  // and rows read; and the stages that read rows, those of them that read
+  // any through the file cache, and the rows read so.
   struct Use final {
     uint64_t stages = 0;
     uint64_t requestedRows = 0;
@@ -119,6 +140,9 @@ struct SparseRowStats final {
     uint64_t hitRows = 0;
     uint64_t readRows = 0;
     LatencyStats stage;
+    uint64_t readStages = 0;
+    uint64_t cachedStages = 0;
+    uint64_t cachedReadRows = 0;
   };
   Use uses[kSparseRowUses];
   uint64_t readBytes = 0;
@@ -130,6 +154,8 @@ struct SparseRowStats final {
   uint64_t prefetchReadRows = 0;
   uint64_t prefetchDroppedRows = 0;
   LatencyStats read; // one row's read, any thread
+  // The reader's spans read through the file cache (RowReader::cachedSpans).
+  std::optional<CachedSpansStats> fileCache;
   bool poisoned = false;
   std::string failure;
 };
@@ -143,10 +169,12 @@ public:
   // The committed bytes of a cache of `rows` rows.
   [[nodiscard]] static uint64_t cacheBytesFor(uint64_t rows, uint32_t rowBytes) noexcept;
   // The working memory reserved beside the cache: the payloads of
-  // prefetchRows prefetched rows of rowBytes each, and stage scratch for
-  // stageRows ids (SparseRowStoreOptions). This does not count prefetch
-  // dedupe scratch, the scratch of a larger stage, excess vector capacity,
-  // job/queue metadata, allocator overhead or reader thread stacks.
+  // prefetchRows prefetched rows of rowBytes each, stage scratch for
+  // stageRows ids (SparseRowStoreOptions), and the buffers its reading
+  // threads read a row's pieces into as blocks (blockReadBufferBytes). This
+  // does not count prefetch dedupe scratch, the scratch of a larger stage,
+  // excess vector capacity, job/queue metadata, allocator overhead or reader
+  // thread stacks.
   [[nodiscard]] static uint64_t workingBytes(uint32_t rowBytes, uint32_t prefetchRows, uint32_t stageRows) noexcept;
 
   // Allocates the cache now. Throws std::invalid_argument when the table is

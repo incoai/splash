@@ -2,14 +2,20 @@
 // parity checks against another engine fed the same token ids.
 //
 //   teacher-logits METALLIB MODEL_ROOT TOKENS OUTPUT --window END:ROWS [--window END:ROWS...]
-//                  [--kv-format int8|bf16] [--state-format fp32|bf16] [--activations auto|bf16]
-//                  [--weights original|auto] [--expert-memory SIZE] [--ple-memory SIZE] [--captures yes]
+//                  [--kv-format int8|bf16|nvfp4|q4_gs32_zpf16] [--state-format fp32|bf16] [--activations auto|bf16]
+//                  [--weights original|auto] [--expert-memory auto|off|SIZE] [--ple-memory auto|off|SIZE]
+//                  [--captures yes]
 //                  [--draft yes] [--captured-rows FILE]
 //
 // TOKENS holds little-endian uint32 token ids, read as they are: no BOS, no
-// chat template. For each window a cold request prefills ids [0, END - ROWS)
-// and then decodes ROWS positions teacher-forced through the production
-// verify: a thinking budget of no tokens whose end is the true continuation
+// chat template. --expert-memory and --ple-memory hold a MoE target's
+// routed experts and a PLE table as splash serve's do
+// (tools/LoadOptions.hpp): auto, the default, as serve's memory plan holds
+// them on this Mac (tools::planStreamedParts), off whole, a SIZE through a
+// store of SIZE. For each window a cold
+// request prefills ids [0, END - ROWS) and then decodes ROWS positions
+// teacher-forced through the production verify: a thinking budget of no
+// tokens whose end is the true continuation
 // makes each verify row select the next true id and replaces the draft's
 // proposals with them, so every cycle retains all its rows (the runtime's
 // thinking cutoff); a sentinel id that is not in the window closes the end.
@@ -39,10 +45,10 @@
 // --captures yes writes them, each value a bf16, such as a reference's
 // captured rows, so that Splash's draft and the reference's read the same.
 
+#include "Bfloat16.hpp"
 #include "engine/MemoryGovernor.hpp"
 #include "engine/Types.hpp"
 #include "metal/MetalBackend.hpp"
-#include "model/Bfloat16.hpp"
 #include "model/ModelFactory.hpp"
 #include "model/QwenState.hpp"
 #include "model/Runtime.hpp"
@@ -66,6 +72,7 @@
 #include <iostream>
 #include <iterator>
 #include <optional>
+#include <set>
 #include <span>
 #include <string>
 #include <string_view>
@@ -218,7 +225,7 @@ void runWindow(model::Runtime &executor, std::span<const uint32_t> tokens, Windo
     const std::span<const uint16_t> captured = model::RuntimeInstrumentation::lastCapturedRows(executor, 0);
     require(captured.size() >= uint64_t{start} * captureWidth, "the prefill captured fewer rows than its prompt");
     std::vector<float> rows(uint64_t{start} * captureWidth);
-    std::ranges::transform(captured.first(rows.size()), rows.begin(), model::widenBfloat16);
+    std::ranges::transform(captured.first(rows.size()), rows.begin(), widenBfloat16);
     const std::string path = output + "-" + std::to_string(window.end) + ".captures.f32";
     std::ofstream file(path, std::ios::binary);
     file.write(reinterpret_cast<const char *>(rows.data()), static_cast<std::streamsize>(rows.size() * sizeof(float)));
@@ -268,19 +275,21 @@ int main(int argc, char **argv) {
     try {
       if (argc < 5) {
         std::cerr << "usage: teacher-logits METALLIB MODEL_ROOT TOKENS OUTPUT --window END:ROWS "
-                     "[--window END:ROWS...] [--kv-format int8|bf16] [--state-format fp32|bf16] "
-                     "[--activations auto|bf16] [--weights original|auto] [--expert-memory SIZE] [--ple-memory SIZE] "
+                     "[--window END:ROWS...] [--kv-format int8|bf16|nvfp4|q4_gs32_zpf16] [--state-format fp32|bf16] "
+                     "[--activations auto|bf16] [--weights original|auto] [--expert-memory auto|off|SIZE] "
+                     "[--ple-memory auto|off|SIZE] "
                      "[--captures yes] "
                      "[--draft yes] [--captured-rows FILE]\n";
         return 2;
       }
       std::vector<Window> windows;
       bool captures = false, draft = false;
-      std::string capturedRows;
+      std::optional<std::string> capturedRows;
       std::optional<ops::Int8Activations> int8Activations;
       kv::Format format = kv::Format::Int8;
       ops::GdnStateFormat stateFormat = ops::GdnStateFormat::Float32;
       model::ModelLoadOptions loadOptions;
+      tools::StreamedSettings streamed;
       for (int index = 5; index < argc; index += 2) {
         const std::string_view option(argv[index]);
         if (index + 1 >= argc)
@@ -296,9 +305,9 @@ int main(int argc, char **argv) {
           (option == "--captures" ? captures : draft) = true;
         }
         else if (option == "--kv-format") {
-          if (value != "int8" && value != "bf16")
-            throw std::invalid_argument("--kv-format takes int8 or bf16");
-          format = value == "int8" ? kv::Format::Int8 : kv::Format::BFloat16;
+          const std::optional<kv::Format> parsed = kv::parseFormat(value);
+          if (!parsed) throw std::invalid_argument("--kv-format takes " + kv::formatChoices());
+          format = *parsed;
         } else if (option == "--state-format") {
           if (value != "fp32" && value != "bf16")
             throw std::invalid_argument("--state-format takes fp32 or bf16");
@@ -307,15 +316,24 @@ int main(int argc, char **argv) {
           if (value != "auto" && value != "bf16")
             throw std::invalid_argument("--activations requires auto or bf16");
           int8Activations = value == "auto" ? ops::Int8Activations::On : ops::Int8Activations::Off;
-        } else if (!tools::takeLoadOption(option, value, loadOptions))
+        } else if (!tools::takeLoadOption(option, value, loadOptions, &streamed))
           throw std::invalid_argument("unknown option " + std::string(option));
       }
       if (windows.empty())
         throw std::invalid_argument("no --window given");
-      const std::vector<uint32_t> tokens = readTokens(argv[3]);
-      uint32_t lastEnd = 0;
+      std::set<uint32_t> ends;
       for (const Window &window : windows)
-        lastEnd = std::max(lastEnd, window.end);
+        if (!ends.insert(window.end).second)
+          throw std::invalid_argument("--window arguments must have distinct END values (repeated " +
+                                      std::to_string(window.end) + ")");
+      const uint32_t lastEnd = *ends.rbegin();
+      std::ifstream captureFile;
+      if (capturedRows) {
+        captureFile.open(*capturedRows, std::ios::binary | std::ios::ate);
+        require(captureFile.is_open(), "cannot read " + *capturedRows);
+        require(captureFile.tellg() > 0, "--captured-rows requires a nonempty file");
+      }
+      const std::vector<uint32_t> tokens = readTokens(argv[3]);
       // The last window's last row predicts id END.
       require(lastEnd < tokens.size(), "TOKENS holds no id " + std::to_string(lastEnd));
 
@@ -324,8 +342,14 @@ int main(int argc, char **argv) {
       // Streamed weights read on a pool of SSD readers, as the engine's do.
       loadOptions.readers = std::make_shared<model::SsdReaders>(model::kSsdReaders);
       const model::ModelDescriptor descriptor = model::inspectModelRoot(root);
-      model::LoadedModel model = model::loadModel(backend, root, descriptor, loadOptions);
+      if (const std::optional<std::string> refusal = model::kvFormatRefusal(descriptor, format))
+        throw std::invalid_argument(*refusal);
       ops::ExecutionPlans operators(backend.capabilities(), int8Activations.value_or(descriptor.activations()));
+      // The routed experts and the PLE table as splash serve's plan holds
+      // them, unless --expert-memory or --ple-memory says otherwise.
+      tools::planStreamedParts(backend, root, descriptor, operators, format, stateFormat,
+                               model::ExecutionLimits::defaultLanes, 0, streamed, loadOptions);
+      model::LoadedModel model = model::loadModel(backend, root, descriptor, loadOptions);
       const uint32_t vocabulary =
           std::visit([](const auto &layout) { return layout.vocabularySize; }, model.descriptor.target);
       for (const uint32_t token : tokens)
@@ -362,23 +386,22 @@ int main(int argc, char **argv) {
         for (uint32_t page = 0; page < lanePages; ++page)
           windowTables[table].push_back(page + (table + 1) * lanePages);
       std::printf("device %s, %s KV, %s state, %zu ids\n", backend.capabilities().deviceName.c_str(),
-                  format == kv::Format::Int8 ? "int8" : "bf16", std::string(ops::formatName(stateFormat)).c_str(),
+                  std::string(kv::formatName(format)).c_str(), std::string(ops::formatName(stateFormat)).c_str(),
                   tokens.size());
       // The rows its draft reads in place of its target's, as bf16.
       const uint32_t rowWidth = model.draft.layout.targetHiddenSize();
       std::vector<uint16_t> replacedRows;
-      if (!capturedRows.empty()) {
-        std::ifstream file(capturedRows, std::ios::binary | std::ios::ate);
-        const auto bytes = static_cast<uint64_t>(file.tellg());
-        require(file && bytes % (uint64_t{rowWidth} * sizeof(float)) == 0,
+      if (capturedRows) {
+        const auto bytes = static_cast<uint64_t>(captureFile.tellg());
+        require(bytes % (uint64_t{rowWidth} * sizeof(float)) == 0,
                 "--captured-rows is not whole rows of " + std::to_string(rowWidth) + " fp32 values");
         std::vector<float> values(bytes / sizeof(float));
-        file.seekg(0);
-        file.read(reinterpret_cast<char *>(values.data()), static_cast<std::streamsize>(bytes));
-        require(static_cast<bool>(file), "cannot read " + capturedRows);
+        captureFile.seekg(0);
+        captureFile.read(reinterpret_cast<char *>(values.data()), static_cast<std::streamsize>(bytes));
+        require(static_cast<bool>(captureFile), "cannot read " + *capturedRows);
         replacedRows.resize(values.size());
         for (size_t index = 0; index < values.size(); ++index) {
-          const std::optional<uint16_t> bits = model::exactBfloat16(values[index]);
+          const std::optional<uint16_t> bits = exactBfloat16(values[index]);
           require(bits.has_value(), "--captured-rows holds a value that is not a bf16");
           replacedRows[index] = *bits;
         }

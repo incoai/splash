@@ -18,7 +18,12 @@ from pathlib import Path
 from . import images, origins, request_fields, unix_socket
 from .chat_format import REASONING_EFFORTS, named_effort
 from .http_security import validate_api_key
-from .protocol import MAX_THINKING_END_TOKENS, SAMPLING_FIELDS
+from .protocol import (
+    LEAST_GPU_SHARE_PERCENT,
+    MAX_THINKING_END_TOKENS,
+    SAMPLING_FIELDS,
+    SUPERVISION,
+)
 
 # The most context --max-context takes: the most any family serves
 # (QwenTargetDimensions::maximumContextTokens(), its native window or YaRN's,
@@ -34,12 +39,15 @@ _CONTEXT_UNITS = {"K": 1024, "M": 1000000}
 DEFAULT_CACHE_HISTORY_SPACING = 8192
 MIN_CACHE_HISTORY_SPACING = 4096
 DEFAULT_MAX_REQUEST_BYTES = 128 * 1024 * 1024
+# The requests admitted at once unless --queue-size says otherwise: twice the
+# requests the engine runs, so that as many wait as run, and at least these.
 DEFAULT_QUEUE_SIZE = 32
 # The requests the engine decodes at once unless --max-concurrent-requests
-# says otherwise (ExecutionLimits::defaultLanes), and the most it can
-# (SPLASH_MAXIMUM_BATCH_WIDTH).
+# says otherwise (SPLASH_DEFAULT_LANES), and the most it can
+# (SPLASH_MAXIMUM_BATCH_WIDTH; dev/tests/server/test_serve_options.py holds
+# both to the engine's).
 DEFAULT_CONCURRENT_REQUESTS = 4
-MAX_CONCURRENT_REQUESTS = 8
+MAX_CONCURRENT_REQUESTS = 64
 # The port both commands serve on unless --port names another, or for the
 # launcher SPLASH_PORT does.
 DEFAULT_PORT = 8000
@@ -226,13 +234,41 @@ def parse_cache_dir(value):
     return Path(value).expanduser().absolute()
 
 
+# A loop adapter's files, as Looped-Qwen4-35B-A3B ships each of its adapters
+# in a folder of its own (mlx/default_t2, mlx/default_t3).
+LOOP_ADAPTER_FILES = ("loop_adapter_mlx.json", "loop_adapter_mlx.safetensors")
+
+
+@dataclass(frozen=True)
+class HubLoopAdapter:
+    """A loop adapter's folder in a Hub repository, OWNER/REPO:FOLDER, which
+    the server serves from the Hub cache, fetching it there unless it starts
+    offline (install/hub.py loop_adapter_folder)."""
+
+    repo: str
+    folder: str
+
+    def __str__(self):
+        return f"{self.repo}:{self.folder}"
+
+
 def parse_loop_adapter(value):
     path = Path(value).expanduser().absolute()
-    if not value.strip() or not (path / "loop_adapter_mlx.json").is_file():
-        raise argparse.ArgumentTypeError(
-            "must name a folder holding loop_adapter_mlx.json"
-        )
-    return path
+    if value.strip() and (path / LOOP_ADAPTER_FILES[0]).is_file():
+        return path
+    repo, colon, folder = value.partition(":")
+    folder = folder.strip("/")
+    if (
+        colon
+        and re.fullmatch(r"[A-Za-z0-9][\w.-]*/[\w.-]+", repo)
+        and folder
+        and ".." not in folder.split("/")
+    ):
+        return HubLoopAdapter(repo, folder)
+    raise argparse.ArgumentTypeError(
+        "must name a folder holding loop_adapter_mlx.json, or one of a Hub "
+        "repository as OWNER/REPO:FOLDER"
+    )
 
 
 def parse_chat_template_file(value):
@@ -319,15 +355,28 @@ def idle_release_text(seconds):
 
 
 def parse_queue_size(value):
+    """'auto' (None), or a positive number of requests."""
+    if value.strip().lower() == "auto":
+        return None
     try:
         size = int(value)
     except ValueError:
         size = 0
     if size <= 0:
         raise argparse.ArgumentTypeError(
-            "must be a positive number of requests such as 32"
+            "must be 'auto' or a positive number of requests such as 32"
         )
     return size
+
+
+def queue_size(args):
+    """The requests admitted at once: --queue-size, raised to
+    --max-concurrent-requests where it is set below them, as lanes the queue
+    could not fill would never all run, or for auto twice
+    --max-concurrent-requests, at least DEFAULT_QUEUE_SIZE."""
+    if args.queue_size is not None:
+        return max(args.queue_size, args.max_concurrent_requests)
+    return max(DEFAULT_QUEUE_SIZE, 2 * args.max_concurrent_requests)
 
 
 def parse_concurrent_requests(value):
@@ -350,6 +399,40 @@ def parse_decode_share(value):
     if not math.isfinite(share) or share < 0:
         raise argparse.ArgumentTypeError("must be a nonnegative number such as 0.5")
     return share
+
+
+# The G --decode-gap takes unless set, in milliseconds: the engine's own
+# (kDefaultDecodeGapMilliseconds), which dev/tests/server/test_serve_options.py
+# holds it to, as the app's tests hold the app's to it.
+DEFAULT_DECODE_GAP_MS = 500
+# The longest G --decode-gap takes, in milliseconds, as the engine takes it:
+# its loop-stall budget, past which the server takes a silent engine for hung,
+# as a client would a stream held silent as long.
+MAX_DECODE_GAP_MS = SUPERVISION.loop_stall_ms
+
+
+def parse_decode_gap(value):
+    try:
+        milliseconds = int(value)
+    except ValueError:
+        milliseconds = 0
+    if not 1 <= milliseconds <= MAX_DECODE_GAP_MS:
+        raise argparse.ArgumentTypeError(
+            f"must be whole milliseconds from 1 to {MAX_DECODE_GAP_MS}"
+        )
+    return milliseconds
+
+
+def parse_gpu_share(value):
+    try:
+        percent = int(value)
+    except ValueError:
+        percent = 0
+    if not LEAST_GPU_SHARE_PERCENT <= percent <= 100:
+        raise argparse.ArgumentTypeError(
+            f"must be a whole percent from {LEAST_GPU_SHARE_PERCENT} to 100"
+        )
+    return percent
 
 
 def parse_max_image_pixels(value):
@@ -418,6 +501,24 @@ def parse_reasoning_effort(value):
             f"must be one of {', '.join(REASONING_EFFORTS)}"
         )
     return effort
+
+
+# Which requests --strict-thinking holds to their close of thinking: auto,
+# those that may call a tool; on, every one; off, none.
+STRICT_THINKING_MODES = ("auto", "on", "off")
+
+
+def parse_strict_thinking(value):
+    """A --strict-thinking mode; 1 and true spell on, 0 and false off, as
+    SPLASH_STRICT_THINKING may."""
+    mode = {"1": "on", "true": "on", "0": "off", "false": "off"}.get(
+        value.strip().lower(), value.strip().lower()
+    )
+    if mode not in STRICT_THINKING_MODES:
+        raise argparse.ArgumentTypeError(
+            "must be auto, on (or 1, true) or off (or 0, false)"
+        )
+    return mode
 
 
 def parse_sampling_default(value):
@@ -502,7 +603,8 @@ class ServeOption:
     group: str
     # add_argument's keywords, help included.
     options: dict
-    # The environment variable that gives the default.
+    # The environment variable that gives the default, in place of the
+    # options' own.
     environment: str | None = None
     # A secret reaches the server in its environment variable, never on its
     # command line, where other processes can read it.
@@ -514,8 +616,10 @@ class ServeOption:
     # the facts install/families.py reports: a fact of its layout, as the
     # engine gives it (experts, recurrent_state, ple_table, sparse_kv,
     # dense_ffn), or of its release (vision; reasoning_switch, its chat
-    # format's effort reaching the model, and prompt_switches_reasoning, the
-    # effort turning its reasoning on and off). None: every model.
+    # format's effort reaching the model; prompt_switches_reasoning, the
+    # effort turning its reasoning on and off; and thinking_budget, whether
+    # a thinking budget caps its reasoning, ChatFormat.takes_thinking_budget).
+    # None: every model.
     needs: str | None = None
 
     @property
@@ -524,7 +628,7 @@ class ServeOption:
 
     def default(self):
         if self.environment is not None:
-            return os.environ.get(self.environment)
+            return os.environ.get(self.environment, self.options.get("default"))
         return self.options.get("default")
 
 
@@ -608,7 +712,9 @@ SERVE_OPTIONS = (
             "native window a model with YaRN turns it on, which is static and "
             "changes answers at every length, so pass more than the native "
             "window only when a request needs it (default: auto, the native "
-            "window when memory holds it)",
+            "window or the most memory holds; a MoE model's experts come "
+            "before any context past 64K tokens, so a longer TOKENS than auto "
+            "serves reads more of them from the SSD)",
         ),
         engine=EngineArgument(0, text=_auto_text, required=True),
     ),
@@ -627,6 +733,26 @@ SERVE_OPTIONS = (
             "rows of a 128K-token prompt, less where memory is short)",
         ),
         engine=EngineArgument("--ple-memory"),
+        needs="ple_table",
+    ),
+    ServeOption(
+        "--ple-file-cache",
+        "memory",
+        dict(
+            choices=("on", "off", "auto"),
+            default="auto",
+            help="read the streamed PLE table's rows through the macOS file "
+            "cache, so that rows read before, by this server or an earlier "
+            "one, are copies of their kept pages instead of SSD reads (three "
+            "a row of an MLX checkpoint, one of a GGUF): on while macOS "
+            "reports normal memory pressure; auto only an MLX checkpoint's "
+            "table on a Mac of 48 GB or more, while its file cache is also "
+            "above its floor, and as off otherwise; off reads every row "
+            "uncached; the pages are outside --max-memory, macOS takes them "
+            "back as other file pages, and they are dropped under memory "
+            "pressure (default: auto)",
+        ),
+        engine=EngineArgument("--ple-file-cache"),
         needs="ple_table",
     ),
     ServeOption(
@@ -649,6 +775,22 @@ SERVE_OPTIONS = (
         needs="experts",
     ),
     ServeOption(
+        "--expert-file-cache",
+        "memory",
+        dict(
+            choices=("off", "on"),
+            default="off",
+            help="whether the reads of streamed experts a decode step waits "
+            "for go through the macOS file cache while memory pressure is "
+            "normal (default: off): on keeps them as reclaimable file pages "
+            "outside --max-memory, up to about the size of the expert files, "
+            "so an expert read before is no SSD read, and a read that finds "
+            "no page can take longer; see streamed experts",
+        ),
+        engine=EngineArgument("--expert-file-cache"),
+        needs="experts",
+    ),
+    ServeOption(
         "--sparse-kv-memory",
         "memory",
         dict(
@@ -657,7 +799,8 @@ SERVE_OPTIONS = (
             metavar="SIZE",
             help="RAM cache of the KV blocks a block-sparse model (Qwen3.8-"
             "Flash-Next, Qwen4-35B-A3B) reads of requests whose KV is on the SSD, e.g. "
-            "1200M; never below its floor (default: auto, its floor)",
+            "1200M; never below its floor (default: auto, the memory the plan "
+            "sets aside to read their history)",
         ),
         engine=EngineArgument("--sparse-kv-memory"),
         needs="sparse_kv",
@@ -681,9 +824,13 @@ SERVE_OPTIONS = (
         "--kv-format",
         "memory",
         dict(
-            choices=("int8", "bf16"),
+            choices=("int8", "bf16", "nvfp4", "q4_gs32_zpf16"),
             default="int8",
-            help="target KV cache storage (default: int8); bf16 uses more memory",
+            help="target KV cache storage (default: int8); bf16 uses about "
+            "twice the memory; nvfp4, for Qwen4-35B-A3B alone, and "
+            "q4_gs32_zpf16, for Muse Glimmer alone, store the 4-bit KV the "
+            "model was trained with, Muse Glimmer's sliding windows staying "
+            "bf16",
         ),
         engine=EngineArgument("--kv-format"),
     ),
@@ -694,7 +841,8 @@ SERVE_OPTIONS = (
             choices=("fp32", "bf16"),
             default="fp32",
             help="recurrent state storage of running requests (default: fp32); "
-            "bf16 halves each one's state, and cached states store int8 codes "
+            "bf16 halves it, so that memory runs more requests at once, and "
+            "rounds it each time it is stored; cached states store int8 codes "
             "in either format unless --cached-states exact",
         ),
         engine=EngineArgument("--state-format"),
@@ -709,7 +857,10 @@ SERVE_OPTIONS = (
             help="recurrent state storage of cached states (default: int8): int8 "
             "codes take about a quarter of an fp32 state, and a restored state "
             "can differ at near ties; exact keeps --state-format's, so a "
-            "restore is exact",
+            "restore gives back the state it cached, but the rows after it are "
+            "computed again in chunks of their own and the draft's context comes "
+            "back from 4-bit codes, so a request the cache serves need not "
+            "repeat a cold one's output",
         ),
         engine=EngineArgument("--cached-states"),
         needs="recurrent_state",
@@ -722,9 +873,9 @@ SERVE_OPTIONS = (
             default=None,
             metavar="DURATION",
             help="time without a request before the engine unwires its memory and "
-            "frees the weights: seconds, or with an s, m or h suffix, e.g. 30m "
-            "(default: 10m); off keeps both, though POST /v1/memory/release "
-            "still frees the weights",
+            "frees the weights, its steps' scratch and the cache's memory: "
+            "seconds, or with an s, m or h suffix, e.g. 30m (default: 10m); off "
+            "keeps them, though POST /v1/memory/release still frees them",
         ),
         text=idle_release_text,
         engine=EngineArgument("--idle-release", text=idle_release_text),
@@ -867,11 +1018,31 @@ SERVE_OPTIONS = (
         dict(
             type=parse_thinking_token_budget,
             metavar="N",
-            help="thinking tokens of a thinking request that sets no "
+            help="thinking tokens of a request that sets no "
             "thinking_token_budget, after which its thinking closes (default: "
             "SPLASH_THINKING_TOKEN_BUDGET, else no cap)",
         ),
         environment="SPLASH_THINKING_TOKEN_BUDGET",
+        needs="thinking_budget",
+    ),
+    ServeOption(
+        "--strict-thinking",
+        "api",
+        dict(
+            type=parse_strict_thinking,
+            nargs="?",
+            const="on",
+            default="off",
+            metavar="auto|on|off",
+            help="while a request's thinking is open, never end its output on "
+            "a stop token: some reasoning models end a turn inside their "
+            "thinking, which leaves an answer of reasoning alone. auto holds "
+            "only the requests that offer tools, an agent's turns; on every "
+            "thinking request; off none. A request generated under a grammar "
+            "ends no thinking on a stop token either way; the flag alone is on "
+            "(default: SPLASH_STRICT_THINKING, else off)",
+        ),
+        environment="SPLASH_STRICT_THINKING",
         needs="prompt_switches_reasoning",
     ),
     ServeOption(
@@ -881,12 +1052,13 @@ SERVE_OPTIONS = (
             metavar="TEXT",
             help="text that ends thinking where a thinking budget runs out, such "
             "as a sentence that turns to the answer, then </think> as its last "
-            f"token; at most {MAX_THINKING_END_TOKENS} tokens (default: "
+            "token, which stands for the model's own close of thinking (Inkling "
+            f"2's <|end_message|>); at most {MAX_THINKING_END_TOKENS} tokens (default: "
             "SPLASH_THINKING_END_TEXT, else the close the chat template writes "
             "after a reasoning)",
         ),
         environment="SPLASH_THINKING_END_TEXT",
-        needs="prompt_switches_reasoning",
+        needs="thinking_budget",
     ),
     ServeOption(
         "--chat-template-file",
@@ -953,16 +1125,18 @@ SERVE_OPTIONS = (
             f"{MAX_SHUTDOWN_TIMEOUT:g}; 0 or off ends them at once (default: "
             f"{DEFAULT_SHUTDOWN_TIMEOUT:g})",
         ),
+        text=lambda seconds: "off" if seconds == 0 else str(seconds),
     ),
     ServeOption(
         "--queue-size",
         "requests",
         dict(
             type=parse_queue_size,
-            default=DEFAULT_QUEUE_SIZE,
+            default=None,
             metavar="REQUESTS",
-            help="requests admitted at once, running or waiting; more get 503 "
-            f"(default: {DEFAULT_QUEUE_SIZE})",
+            help="requests admitted at once, running or waiting, at least "
+            "--max-concurrent-requests; more get 503 (default: auto, twice "
+            f"--max-concurrent-requests and at least {DEFAULT_QUEUE_SIZE})",
         ),
     ),
     ServeOption(
@@ -974,10 +1148,11 @@ SERVE_OPTIONS = (
             metavar="REQUESTS",
             help="requests the engine runs at once, 1 to "
             f"{MAX_CONCURRENT_REQUESTS}; more let more clients be answered "
-            "together, each a little slower, and take memory for their "
-            "states and arenas: where that streams more of the weights or "
-            "leaves less context than four would, the start logs both, and "
-            "/status reports four's context (default: "
+            "together, each slower, and take memory for their states and "
+            "arenas: where that streams more of the weights or leaves less "
+            "context than four would, the start logs both, and /status "
+            "reports four's context; for 32 or more, --state-format bf16 "
+            "lets memory run more of them (default: "
             f"{DEFAULT_CONCURRENT_REQUESTS})",
         ),
         engine=EngineArgument("--max-concurrent-requests"),
@@ -990,9 +1165,47 @@ SERVE_OPTIONS = (
             default=None,
             metavar="SHARE",
             help="decode time owed per unit of prefill time while other requests "
-            "decode (default: 0.5; 0 alternates one command each)",
+            "decode: higher keeps their output faster beside a long prompt and "
+            "slows that prompt (default: 0.5; 0 alternates one command each)",
         ),
         engine=EngineArgument("--decode-share"),
+    ),
+    ServeOption(
+        "--decode-gap",
+        "requests",
+        dict(
+            type=parse_decode_gap,
+            default=DEFAULT_DECODE_GAP_MS,
+            metavar="MS",
+            help="the longest a prompt's prefill runs at once while other "
+            f"requests decode, in milliseconds from 1 to {MAX_DECODE_GAP_MS}: "
+            "their wait between tokens stays within about it and one decode "
+            "cycle, which it bounds too while that prompt waits; lower keeps "
+            "their output smoother, slows that prompt and verifies fewer "
+            "draft rows a cycle beside it, and shortens its prefill down to "
+            "512 rows at once (the Neural Engine split's least rows where "
+            "the split is on) or one layer of a pass, so where those already "
+            "take longer it changes only the decode cycle's bound "
+            f"(default: {DEFAULT_DECODE_GAP_MS})",
+        ),
+        engine=EngineArgument("--decode-gap"),
+    ),
+    ServeOption(
+        "--gpu-share",
+        "requests",
+        dict(
+            type=parse_gpu_share,
+            default=100,
+            metavar="PERCENT",
+            help="the share of the time the engine keeps the GPU at work, "
+            f"{LEAST_GPU_SHARE_PERCENT} to 100: below 100 each command, prefill "
+            "or decode, owes a pause of its time times 100 / PERCENT - 1, which "
+            "the engine waits once 50 ms is owed, so that the GPU draws less "
+            "power and the fans may slow down while answers come about that "
+            "much slower; POST /v1/gpu-share changes it while the server runs "
+            "(default: 100, no pauses)",
+        ),
+        engine=EngineArgument("--gpu-share"),
     ),
     ServeOption(
         "--disable-ane",
@@ -1023,13 +1236,13 @@ SERVE_OPTIONS = (
         "requests",
         dict(
             choices=("auto", "bf16"),
-            help="auto rounds activations to 8 bits where the GPU multiplies "
-            "them twice as fast (M5 and later) and leaves the others bf16: "
-            "long prompts through MLX 4- and 5-bit weights (about a quarter "
-            "less time to the first token) and Q8_0 ones, rotated PQ2_0 decode "
-            "and attention over the INT8 KV cache; bf16 keeps every activation "
+            help="on M5 and later, auto rounds activations to 8 bits where the "
+            "GPU multiplies them twice as fast and leaves the others bf16: long "
+            "prompts through MLX 4-, 5- and 8-bit weights in groups of 64 and "
+            "Q8_0 ones, rotated PQ2_0 decode and attention over the INT8 KV "
+            "cache; bf16 keeps every activation "
             "bf16, for evaluations and bf16 parity (default: the model's: bf16 "
-            "for Inkling-2, whose prompts gain little from auto, and auto for "
+            "for Inkling-2, Qwen4-35B-A3B and Muse Glimmer, and auto for "
             "every other model)",
         ),
         engine=EngineArgument("--activations"),
@@ -1040,14 +1253,17 @@ SERVE_OPTIONS = (
         dict(
             type=parse_loop_adapter,
             default=None,
-            metavar="DIRECTORY",
+            metavar="FOLDER",
             help="a looped Qwen4 adapter's folder (loop_adapter_mlx.json and "
-            ".safetensors, as Looped-Qwen4-35B-A3B ships them), which runs "
+            ".safetensors, as Looped-Qwen4-35B-A3B ships them), local or of a "
+            "Hub repository as OWNER/REPO:FOLDER, such as "
+            "sliderforthewin/Looped-Qwen4-35B-A3B:mlx/default_t2, which runs "
             "the loop it names over a Qwen4-35B-A3B target: its middle layers "
             "two or three times a token, with the KV and state of each pass "
             "(default: none)",
         ),
         engine=EngineArgument("--loop-adapter"),
+        needs="loops",
     ),
     ServeOption(
         "--verify-rows",
@@ -1055,8 +1271,11 @@ SERVE_OPTIONS = (
         dict(
             choices=("auto", "all"),
             default="auto",
-            help="rows each decode cycle verifies: all verifies every row of "
-            "a draft's block a lane, so greedy and seeded outputs repeat "
+            help="rows each decode cycle verifies: all verifies every eligible row of "
+            "each lane's draft block. To repeat greedy or seeded output, run one "
+            "request at a time with the same cached prefixes and memory to spare: "
+            "a repeat the prefix cache serves can differ, so compare cold runs, "
+            "each with a fresh cache_salt "
             "(default: auto, where each cycle takes the step of the most "
             "expected accepted tokens per cost, by the costs the Mac measured "
             "at a start and the cost of a long history and the acceptance "

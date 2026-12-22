@@ -8,6 +8,7 @@
 #include "metal/CommandGraph.hpp"
 #include "metal/abi/BlockIndexer.h"
 #include "ops/LaneRows.hpp"
+#include "ops/LaneTable.hpp"
 #include "ops/Normalization.hpp"
 
 #include <cstdint>
@@ -16,13 +17,13 @@
 namespace splash::ops {
 
 // Where a layer's block index sits for a dispatch's lanes: lane l's pooled
-// keys through index table tables[l], an entry per logical page
-// (SplashKvPage), `offset` bytes into the index plane each entry names
-// (metal/abi/BlockIndexer.h). Every KV page keeps its index in its extent's
-// index plane, whatever its form, so an index table has entries of its own
-// (kv::PageStorage::writeIndexEntries and indexOffset).
+// keys through its index table, entry l of `tables` (laneTable), an entry per
+// logical page (SplashKvPage), `offset` bytes into the index plane each entry
+// names (metal/abi/BlockIndexer.h). Every KV page keeps its index in its
+// extent's index plane, whatever its form, so an index table has entries of
+// its own (kv::PageStorage::writeIndexEntries and indexOffset).
 struct BlockIndex final {
-  std::span<const metal::MetalBuffer> tables;
+  LaneTable tables;
   uint32_t offset = 0;
 };
 
@@ -58,13 +59,16 @@ struct IndexerSequenceBlocks final {
 // pools: lane l's counts[l] BlockIndexerBlock records from record
 // l * laneRecords of `records`, of the blocks from its anchor's on that a
 // path of its most rows may complete, from the rows' raw keys (`keys`) and
-// the tokens before lane l's anchor from pending[l], its pending keys.
+// the tokens before lane l's anchor from its pending keys, pendingOffset
+// bytes into its state, entry l of `states` (laneTable): one table serves
+// every layer of a step.
 struct IndexerBlocks final {
   metal::MetalBuffer records;
   std::span<const uint32_t> counts;
   uint32_t laneRecords = 0;
   metal::MetalBuffer keys;
-  std::span<const metal::MetalBuffer> pending;
+  LaneTable states;
+  uint32_t pendingOffset = 0;
 };
 
 // The indexer's rows of a verify step, whose lanes are blocks of rows from
@@ -92,11 +96,11 @@ struct IndexerTreeRows final {
 // (`blockKeys`, BlockIndexer::addTreePool's) are layerRows rows apart from
 // the step's row 0; each lane's accepted path (`paths`, a row mask of its
 // rows a lane, metal/abi/VerifyTree.h), its rows on the device
-// (`laneRows`), its anchor and its pending keys of every layer before and
-// after the step; and each lane's index table, the index of attention layer
-// a a * indexLayerBytes into every entry's plane
-// (kv::PageStorage::indexLayerBytes). A fold (BlockIndexer::addFold) names
-// one lane and no index table.
+// (`laneRows`), its anchor and its states before and after the step, whose
+// pending keys of every layer lie pendingOffset bytes in; and each lane's
+// index table, the index of attention layer a a * indexLayerBytes into every
+// entry's plane (kv::PageStorage::indexLayerBytes). A fold
+// (BlockIndexer::addFold) names one lane and no index table.
 struct IndexerCommit final {
   metal::MetalBuffer keys;
   metal::MetalBuffer blockKeys;
@@ -105,8 +109,9 @@ struct IndexerCommit final {
   metal::MetalBuffer paths;
   metal::MetalBuffer laneRows;
   std::span<const uint32_t> anchors;
-  std::span<const metal::MetalBuffer> pendingIn;
-  std::span<const metal::MetalBuffer> pendingOut;
+  std::span<const metal::MetalBuffer> statesIn;
+  std::span<const metal::MetalBuffer> statesOut;
+  uint32_t pendingOffset = 0;
   std::span<const metal::MetalBuffer> indexTables;
   uint32_t indexLayerBytes = 0;
 };
@@ -132,6 +137,9 @@ struct BlockIndexer final {
                          const NormWeights &queryNorm, metal::MetalBuffer ropeCos, metal::MetalBuffer ropeSin,
                          metal::MetalBuffer queries, metal::MetalBuffer keys, metal::MetalBuffer layout,
                          const LayoutRows &rows);
+  // Raw keys alone (fp32 to bf16), for dense steps that skip query projection.
+  static void addProjectKeys(metal::CommandGraph &graph, metal::MetalBuffer key, metal::MetalBuffer keys,
+                             metal::MetalBuffer layout, const LayoutRows &rows);
   // The pooled keys of the blocks a prompt sequence's rows complete, into its
   // index, rotated by the target's RoPE of `inverseFrequencies` scaled by
   // ropeScale, as the queries' tables are: YaRN's attention factor, 1
@@ -149,14 +157,43 @@ struct BlockIndexer final {
   static void addTreePool(metal::CommandGraph &graph, const IndexerBlocks &blocks, metal::MetalBuffer blockKeys,
                           const NormWeights &keyNorm, metal::MetalBuffer inverseFrequencies, float ropeScale,
                           const IndexerTreeRows &rows);
+  // A verify step's projection (addProject's, its layout the rows') and pool
+  // (addTreePool's, its keys the projection's `blocks.keys`) in one dispatch:
+  // the pool reads the rows' fp32 raw keys as the bf16 the projection writes.
+  static void addTreeProjectPool(metal::CommandGraph &graph, metal::MetalBuffer query, metal::MetalBuffer key,
+                                 const NormWeights &queryNorm, metal::MetalBuffer ropeCos, metal::MetalBuffer ropeSin,
+                                 metal::MetalBuffer queries, const IndexerBlocks &blocks, metal::MetalBuffer blockKeys,
+                                 const NormWeights &keyNorm, metal::MetalBuffer inverseFrequencies, float ropeScale,
+                                 const IndexerTreeRows &rows);
+  // Tree selection shards its radix passes across GPU cores once the largest
+  // lane's anchor has more than this many complete blocks (128K tokens), with
+  // selectScratchRowBytes() of scratch a row of the step.
+  static constexpr uint32_t kShardedSelectBlocks = 32768;
+  [[nodiscard]] static constexpr uint64_t selectScratchRowBytes() noexcept {
+    return BLOCK_INDEXER_SELECT_SCRATCH_ROW_BYTES;
+  }
+  // Whether a lane's anchor, at most `contextTokens` in, can reach sharded
+  // selection: the verify rows past it count in no history, so a context of
+  // 128K tokens cannot, and a runtime of such a context reserves no
+  // selection scratch.
+  [[nodiscard]] static constexpr bool shardsSelection(uint64_t contextTokens) noexcept {
+    return contextTokens / BLOCK_INDEXER_BLOCK > kShardedSelectBlocks;
+  }
   // A verify step's scores and bitmaps: each row's of the blocks complete
   // before its anchor from the index and of those its path completes from
   // the step's block keys (addTreePool's), and its bitmap of the blocks of
   // K/V slots it reads with its row mask (a word per row of the step) of
-  // its block's rows it attends (ops::AttentionBlocks::rowMasks).
+  // its block's rows it attends (ops::AttentionBlocks::rowMasks). With
+  // `selectScratch` (rows * selectScratchRowBytes()), long-context selection
+  // shards its radix passes across GPU cores.
   static void addTreeSelect(metal::CommandGraph &graph, metal::MetalBuffer queries, metal::MetalBuffer blockKeys,
                             metal::MetalBuffer scores, metal::MetalBuffer mask, metal::MetalBuffer rowMasks,
-                            const IndexerTreeRows &rows);
+                            const IndexerTreeRows &rows, metal::MetalBuffer selectScratch = {});
+  // The selection passes of addTreeSelect alone, over scores a row already
+  // holds: each row's bitmap and row mask, sharded as addTreeSelect's are.
+  static void addTreeRank(metal::CommandGraph &graph, metal::MetalBuffer scores, metal::MetalBuffer mask,
+                          metal::MetalBuffer rowMasks, const IndexerTreeRows &rows,
+                          metal::MetalBuffer selectScratch = {});
   // A sequence's pending keys of one layer after its first `retained` rows
   // from `firstPosition`, of which `keys` holds the raw keys: those of the
   // block they leave open, from `keys` and `pendingIn`, its pending keys
@@ -169,8 +206,9 @@ struct BlockIndexer final {
   static void addCommit(metal::CommandGraph &graph, const IndexerCommit &commit);
   // A decode capture's fold of `fold`'s one lane: its pending keys of each
   // layer after its path's first `pathRows` rows, from its pending keys
-  // before the step into fold.pendingOut, bit for bit those addCommit
-  // writes where the lane retained exactly those rows, by the same kernel.
+  // before the step into its state in fold.statesOut, pendingOffset bytes in,
+  // bit for bit those addCommit writes where the lane retained exactly those
+  // rows, by the same kernel.
   // The index is the lane's commit's to write. A path of fewer rows leaves
   // the fold as it was.
   static void addFold(metal::CommandGraph &graph, const IndexerCommit &fold, uint32_t pathRows);

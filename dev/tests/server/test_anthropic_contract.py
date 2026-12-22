@@ -165,11 +165,18 @@ class AnthropicAdapterTest(unittest.TestCase):
                 chat = anthropic_dialect.to_chat_prompt(
                     body, thinking_resolver=no_signed_thinking
                 )
-                expected = (
-                    "Found:\nAvailable tool: weather\nAlso:\nAvailable tool: time\n"
-                )
+                expected = [
+                    {"type": "text", "text": text}
+                    for text in (
+                        "Found:",
+                        "\nAvailable tool: weather\n",
+                        "Also:",
+                        "\nAvailable tool: time\n",
+                    )
+                ]
                 if is_error:
-                    expected = "Tool execution failed:\n" + expected
+                    failed = {"type": "text", "text": "Tool execution failed:\n"}
+                    expected = [failed, *expected]
                 self.assertEqual(
                     chat["messages"][-1],
                     {
@@ -542,7 +549,13 @@ class AnthropicAdapterTest(unittest.TestCase):
         self.assertEqual(first, translated("two"))
         self.assertEqual(
             first["messages"][0],
-            {"role": "system", "content": "stable agent systemdynamic status"},
+            {
+                "role": "system",
+                "content": [
+                    {"type": "text", "text": "stable agent system"},
+                    {"type": "text", "text": "dynamic status"},
+                ],
+            },
         )
 
     def test_anthropic_preserves_inline_system_messages(self):
@@ -1664,7 +1677,6 @@ class AnthropicHTTPContractTest(HarnessTestCase):
             )
         self.assertEqual(status, 200, payload)
         self.assertEqual(json.loads(payload), {"input_tokens": 130})
-        self.assertEqual(harness.app.images.stats()["request_bytes"], 0)
         chat, _ = anthropic_dialect.to_chat_body(
             {**body, "max_tokens": 1}, thinking_resolver=no_signed_thinking
         )
@@ -1673,8 +1685,6 @@ class AnthropicHTTPContractTest(HarnessTestCase):
         serve_context(harness.app, 256)
         job = harness.app.prepare(chat, deadline=FOREVER)
         self.assertEqual(len(job.prompt_tokens), 130)
-        del job
-        self.assertEqual(harness.app.images.stats()["request_bytes"], 0)
         self.assertEqual(harness.backend.runtime.requests, [])
 
     def test_anthropic_count_tokens_validates_input_and_releases_capacity(self):

@@ -47,6 +47,7 @@ struct PopupList: View {
     let items: [PopupItem]
     let chosen: String?
     @Binding var highlighted: String?
+    @FocusState private var focused: String?
     /// The height its items scroll in, where they take more room than the panel has; nil where they
     /// all show.
     var height: CGFloat?
@@ -59,7 +60,7 @@ struct PopupList: View {
                 ScrollViewReader { proxy in
                     ScrollView { rows }
                         .frame(height: height)
-                        .onChange(of: highlighted) { _, item in if let item { proxy.scrollTo(item) } }
+                        .onChange(of: highlighted, initial: true) { _, item in if let item { proxy.scrollTo(item) } }
                 }
             } else {
                 rows
@@ -70,6 +71,10 @@ struct PopupList: View {
         .fixedSize()
         .background(Self.ground, in: .rect(cornerRadius: 12))
         .overlay { RoundedRectangle(cornerRadius: 12).strokeBorder(.separator) }
+        .onChange(of: highlighted, initial: true) { _, id in focused = id }
+        // Focus moved by anything else, VoiceOver's cursor for one, takes the highlight along, which
+        // Return picks.
+        .onChange(of: focused) { _, id in if let id { highlighted = id } }
     }
 
     private var rows: some View {
@@ -87,6 +92,9 @@ struct PopupList: View {
                     Divider().padding(.horizontal, 8).padding(.vertical, 4)
                 }
                 PopupRow(item: item, chosen: item.id == chosen, highlighted: $highlighted) { choose(item.id) }
+                    .focusable(!item.disabled)
+                    .focused($focused, equals: item.id)
+                    .focusEffectDisabled()
                     .id(item.id)
             }
         }
@@ -143,13 +151,23 @@ private struct PopupRow: View {
     }
 }
 
+/// A borderless window must opt in to receiving keyboard focus. Without an initial first responder,
+/// it gives the first row no focus as it shows: the highlight places the focus.
+private final class PopupPanel: NSPanel {
+    override var canBecomeKey: Bool { true }
+    override var initialFirstResponder: NSView? {
+        get { nil }
+        set {}
+    }
+}
+
 /// The open panel of a `PopupMenu`: a borderless child window of the control's, at its trailing
 /// edge, under it or over it as asked where the screen has room, else the other way. One is open at
 /// a time.
 @MainActor @Observable
 final class Popup {
     @ObservationIgnored weak var anchor: NSView?
-    /// The item the pointer or the arrow keys are on.
+    /// The item the pointer, the arrow keys or the keyboard focus are on.
     var highlighted: String?
     private(set) var isOpen = false
     @ObservationIgnored private var panel: NSPanel?
@@ -165,7 +183,9 @@ final class Popup {
         if panel != nil { return close() }
         Self.open?.close()
         guard let anchor, let window = anchor.window else { return }
-        (self.items, self.chosen, self.choose, highlighted) = (items, chosen, choose, nil)
+        (self.items, self.chosen, self.choose) = (items, chosen, choose)
+        // Only a choice opens highlighted: with none, Return and Space close the menu, picking nothing.
+        highlighted = items.first { !$0.disabled && $0.id == chosen }?.id
         var list = PopupList(header: header, items: items, chosen: chosen,
                              highlighted: Binding { self.highlighted } set: { self.highlighted = $0 }) { [weak self] in self?.pick($0) }
         var host = NSHostingView(rootView: list)
@@ -188,14 +208,15 @@ final class Popup {
         let x = control.midX < window.frame.midX ? control.minX : control.maxX - size.width
         let origin = NSPoint(x: min(max(x, screen.minX + 8), screen.maxX - size.width - 8),
                              y: min(max(y, screen.minY + 8), screen.maxY - size.height - 8))
-        let panel = NSPanel(contentRect: NSRect(origin: origin, size: size), styleMask: [.borderless, .nonactivatingPanel],
-                            backing: .buffered, defer: false)
+        let panel = PopupPanel(contentRect: NSRect(origin: origin, size: size), styleMask: .borderless,
+                               backing: .buffered, defer: false)
         panel.isOpaque = false
         panel.backgroundColor = .clear
         // A hairline sets it off, no shadow.
         panel.hasShadow = false
         panel.contentView = host
         window.addChildWindow(panel, ordered: .above)
+        if window.isKeyWindow { panel.makeKey() }
         self.panel = panel
         isOpen = true
         Self.open = self
@@ -207,6 +228,13 @@ final class Popup {
             },
             NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
                 guard let self else { return event }
+                // A sheet or another window can take the keyboard without a click.
+                // Arrow and keypad events can carry .function and .numericPad.
+                guard event.window === panel,
+                      event.modifierFlags.isDisjoint(with: [.command, .control, .option, .shift]) else {
+                    close()
+                    return event
+                }
                 switch event.keyCode {
                 case 125: move(1)
                 case 126: move(-1)
@@ -237,6 +265,7 @@ final class Popup {
         self.panel = nil
         isOpen = false
         panel.ignoresMouseEvents = true
+        if panel.isKeyWindow { panel.parent?.makeKey() }
         Task {
             await NSAnimationContext.runAnimationGroup { context in
                 context.duration = 0.12
@@ -250,6 +279,7 @@ final class Popup {
 
     /// Takes the choice at once, under the panel fading out with it highlighted.
     private func pick(_ id: String) {
+        guard panel != nil else { return } // Ignore a button action delivered during the fade.
         highlighted = id
         let choose = choose
         close()
@@ -290,82 +320,82 @@ struct ViewAnchor: NSViewRepresentable {
     }
 }
 
-/// A view to scroll the scroll view it lies in to, brought to the top while what is under it
-/// unfolds, as far as SwiftUI has drawn the unfolding. `pushed` is a view SwiftUI moves down with
-/// the unfolding's end, frame by frame; `top`, a view that stays, and `height` under it are where
-/// the layout puts that end. At each display frame the scroll has gone the share of its way that
-/// `pushed` has gone of its own. What is under the unfolded rows moves down with `pushed`, by their
-/// whole height, more than the way to the top from the page's end, so it is never drawn above
-/// where it was, whenever a frame comes.
-///
-/// The display link ends as `pushed` reaches the layout's place for it; as `pushed` has stood still
-/// for as long as an unfolding takes (`Motion.settleSpring`), wherever it stopped; as the reader
-/// scrolls; as the views go; and as what unfolds folds again (`stop`).
+/// Reveal the rows a disclosure adds, keeping its heading visible. SwiftUI gives the card's
+/// new layout height at once, but moves its bottom marker (pushed) frame by frame. Move the
+/// same fraction of the way so the scroll never runs ahead of the unfolding.
 @MainActor
 final class ScrollTarget: NSObject {
     weak var view: NSView?
+    private weak var target: NSView?
     weak var pushed: NSView?
     weak var top: NSView?
-    /// How tall the layout makes what unfolds, from `top` to `pushed`, which SwiftUI's geometry gives
-    /// at once while the views move toward it frame by frame. The document takes its new height at
-    /// once too, before the change's `onChange` runs: its growth can't tell how far it has got.
     var height: CGFloat = 0
     private(set) var link: CADisplayLink?
-    /// Where the content and `pushed` were as the unfolding began.
-    private var start: (y: CGFloat, pushed: CGFloat)?
+    private var start: (y: CGFloat, pushed: CGFloat, height: CGFloat)?
     /// Where it put the content last, to tell the reader's scrolling, and where `pushed` was then.
     private var placed: (y: CGFloat, pushed: CGFloat)?
     /// How long `pushed` has stood still, in the frames the link has called `step` for: a main
     /// thread too busy to draw holds SwiftUI's frames and these alike, and its wait counts as one.
     private var still: TimeInterval = 0
 
-    /// Puts the view at the top of its scroll view, as far as the content goes, as what is under it
-    /// unfolds.
-    func scrollToTop() {
-        guard let pushed, let scrollView = pushed.enclosingScrollView, let document = scrollView.documentView else { return }
+    /// Measure before the click changes the layout, even when Reduce Motion skips the animation.
+    func disclosure(_ open: Binding<Bool>, at heading: @escaping () -> NSView?) -> Binding<Bool> {
+        Binding(get: { open.wrappedValue }, set: { show in
+            self.stop()
+            if show, let anchor = heading() { self.reveal(anchor) }
+            open.wrappedValue = show
+        })
+    }
+
+    private func reveal(_ anchor: NSView) {
+        guard let pushed, let scroll = pushed.enclosingScrollView, let document = scroll.documentView else { return }
+        target = anchor
         let at = pushed.convert(pushed.bounds, to: document).maxY
-        start = (scrollView.contentView.bounds.minY, at)
-        // As if placed there: the reader's scrolling from the click on, as momentum still running,
-        // takes over before the scroll's first frame too.
-        placed = start
+        let y = scroll.contentView.bounds.minY
+        start = (y, at, height)
+        placed = (y, at)
         still = 0
-        link?.invalidate()
         link = pushed.displayLink(target: self, selector: #selector(step))
         link?.add(to: .main, forMode: .common)
     }
 
     /// Leaves the content where it is.
-    func stop() {
+    private func stop() {
         link?.invalidate()
         link = nil
     }
 
     @objc private func step(_ link: CADisplayLink) {
-        guard let view, let pushed, let top, let start, let scrollView = view.enclosingScrollView, let document = scrollView.documentView
+        guard let target, let pushed, let top, let start, let scrollView = target.enclosingScrollView, let document = scrollView.documentView
         else { return stop() }
         let clip = scrollView.contentView
         let y = clip.bounds.minY
         // Moved by someone else since: the reader scrolls.
         if let placed, abs(y - placed.y) > 0.5 { return stop() }
-        let at = pushed.convert(pushed.bounds, to: document).maxY, foot = top.convert(top.bounds, to: document).minY + height
-        // Not moved yet, or not since the last frame: SwiftUI draws the unfolding's frames on its
-        // own, the first some frames after the click on a busy main thread.
-        guard at != start.pushed, at != placed?.pushed, foot > start.pushed else {
+        let at = pushed.convert(pushed.bounds, to: document).maxY
+        let foot = top.convert(top.bounds, to: document).minY + height
+        let growth = height - start.height
+        // The layout and first drawn frame can arrive on different turns of the run loop.
+        guard growth > 0, at == foot || at != placed?.pushed else {
             still += link.targetTimestamp - link.timestamp
             if still >= Motion.settleSpring.settlingDuration { stop() }
             return
         }
         still = 0
-        // 12 points below the toolbar the content scrolls under, as far as its inset goes, in the
-        // document's flipped coordinates (SwiftUI's), as `at` and `foot` are.
-        let frame = view.convert(view.bounds, to: document), inset = scrollView.contentInsets.top
-        let goal = frame.minY - 12 - inset
-        let lowest = -inset
-        let reach = min(max(goal, lowest), max(document.frame.height - clip.bounds.height + scrollView.contentInsets.bottom, lowest))
-        let share = min(max((at - start.pushed) / (foot - start.pushed), 0), 1)
-        clip.setBoundsOrigin(NSPoint(x: clip.bounds.minX, y: start.y + (reach - start.y) * share))
-        scrollView.reflectScrolledClipView(clip)
+        let row = target.convert(target.bounds, to: document).insetBy(dx: 0, dy: -Grouped.rowPadding)
+        let visible = clip.bounds.height - scrollView.contentInsets.bottom
+        let heading = row.minY - scrollView.contentInsets.top
+        let bottom = min(row.maxY + growth, document.frame.height) - visible
+        // A preceding group may still be expanding or closing, moving this heading either way.
+        let goal = max(start.y, min(heading, bottom))
+        let distance = foot - start.pushed
+        let share = distance == 0 ? 1 : min(1, max(0, (at - start.pushed) / distance))
+        let next = start.y + (goal - start.y) * share
+        if next != y {
+            clip.setBoundsOrigin(NSPoint(x: clip.bounds.minX, y: next))
+            scrollView.reflectScrolledClipView(clip)
+        }
         placed = (clip.bounds.minY, at)
-        if at >= foot { stop() }
+        if share == 1 { stop() }
     }
 }

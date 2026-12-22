@@ -159,7 +159,27 @@ public:
     case 16: releaseExtents(); break;
     case 17: checkTake(); break;
     }
+    if (idles_)
+      cache_.idleSince(cache_.recency() - std::min<uint64_t>(cache_.recency(), 64));
     cache_.checkInvariants();
+  }
+
+  // Seed 3 reaches a shared window while the state writer is busy.
+  // A waiting owner must not hide a release by a later owner of the
+  // same block. checkTails compares every candidate with the subtree.
+  void runWithByteClaims() {
+    constexpr std::array classes{ClaimClass::Host, ClaimClass::InService, ClaimClass::Start, ClaimClass::Growth};
+    constexpr std::array levels{MemoryPressure::Normal, MemoryPressure::Warning, MemoryPressure::Critical};
+    idles_ = true;
+    for (uint32_t i = 1; i <= 600; ++i) {
+      step();
+      if ((i - 1) % 11 == 0) {
+        const ClaimSpec spec{.cls = classes[i % classes.size()], .takesReuse = i % 3 == 0};
+        static_cast<void>(test::freeFromCache(cache_, spec, {.bytes = (i % 9 + 1) * 400ULL}, levels[i % levels.size()]));
+        cache_.checkInvariants();
+      }
+    }
+    drain();
   }
 
   uint64_t steps = 0;
@@ -184,6 +204,9 @@ public:
   // with.
   bool inPlaceNeeds_ = false;
   uint64_t inPlaceClaims = 0;
+  // What is not among the last 64 uses is idle (Cache::idleSince), but for
+  // the pinned seeds, which keep the order they were found with.
+  bool idles_ = false;
   // Releases of whole extents for bytes (releaseExtents): those taken, those whose last extent the free Full pages
   // beside completed, those beside transfers in flight, and those that freed less than their count where the runway
   // held less than an extent before, or where the runway's refill was refused and moved fewer pages.
@@ -967,6 +990,7 @@ void testRandomRuns(const Seeds &seeds) {
   // history at the cache's spacing.
   const auto check = [&](uint32_t seed, Kind kind, bool promotes = true) {
     Run run(seed, kind.windowed, false, false, kind.tight, kind.forked, promotes, promotes);
+    run.idles_ = promotes;
     try {
       for (int step = 0; step < 600; ++step)
         run.step();
@@ -993,6 +1017,7 @@ void testRandomRuns(const Seeds &seeds) {
               << ", " << promotions << " promotions whose copies reclaimed\n";
     return;
   }
+  Run(3, true, false, false, false, false, true).runWithByteClaims();
   check(9454, {.windowed = true}, false);
   check(173965, {.windowed = true, .tight = true}, false);
   require(refusedGrowths > 0, "no tight run's budget refused a growth");
@@ -1021,12 +1046,14 @@ void testTakeNeverExceedsPeek(const Seeds &seeds) {
   // The pinned seeds run as they were found, sparse history at the cache's
   // spacing.
   bool sparse = true;
+  bool idles = true;
   const auto check = [&](uint32_t seed, Kind kind, bool usedStates) {
     // take or take-used alone leaves the other's seeds, the pinned ones too.
     if (seeds.usedStates.value_or(usedStates) != usedStates)
       return;
     Run run(seed, kind.windowed, true, usedStates, kind.tight, kind.forked, false, sparse);
     run.inPlaceNeeds_ = inPlaceNeeds;
+    run.idles_ = idles;
     try {
       for (int step = 0; step < 600; ++step)
         run.step();
@@ -1059,6 +1086,7 @@ void testTakeNeverExceedsPeek(const Seeds &seeds) {
   }
   inPlaceNeeds = false;
   sparse = false;
+  idles = false;
   check(3965, {.windowed = true}, false);
   check(380, {}, true);
   check(16561, {}, false);

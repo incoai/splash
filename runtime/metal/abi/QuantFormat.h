@@ -60,13 +60,31 @@
 // MXFP4's indices and the values as Q8_0's. An NVFP4 tensor whose rows are not
 // whole 256-element blocks (llama.cpp's blocks are 64 elements) takes NVFP4's
 // form of 64-element blocks, NVFP4_64 (its 4 E4M3 scales, g at QUANT_NVFP464_G,
-// its codes from QUANT_NVFP464_CODES), whose meta unit spans two groups.
+// its codes from QUANT_NVFP464_CODES), whose meta unit spans two groups. FP8's
+// form of 128-element blocks, FP8_128 (g, then from QUANT_FP8_VALUES the 128
+// E4M3 bytes), whose meta unit spans four groups, holds a g per 128 elements
+// of a row: a block-scaled FP8 tensor's (transformers' fine-grained FP8, Qwen's
+// FP8 releases, of a scale per 128 x 128 block, row r's block b taking the
+// scale of block (r / 128, b)), and a tensor's of a g per tensor or row whose
+// rows are not whole 256-element blocks.
 //
 // MXFP8 (the OCP microscaling format: MLX's mode "mxfp8", Inkling 2's
 // release) holds E4M3 values with an E8M0 exponent e per 32 elements: value =
 // 2^(e - 127) * e4m3. Its planes hold the values as FP8's do and its meta
 // unit, one group's, is e, as MXFP4's is. The loader writes each 32 elements
 // of a row as the native block the repack reads: e, then the 32 E4M3 bytes.
+//
+// The zero-point formats (GPTQ's, AWQ's, AutoRound's and compressed-tensors'
+// pack-quantized integers) hold b-bit codes q, b of 4 or 8, in groups of 32,
+// 64 or 128 elements with a scale s and an integer zero point z each: value =
+// s * (q - z). s is the checkpoint's fp16 or bf16 scale, which an FP32 holds
+// exactly with its low 13 (fp16) or 16 (bf16) bits zero, and the meta unit is
+// that FP32 with z, 0 to 256 (GPTQ's zeros, stored 1 below z, reach 256 at 8
+// bits), in its low bits (QUANT_ZERO_POINT_BITS). Their planes hold the codes
+// as the MLX affine formats of that width do, and the loader writes each group
+// as the native block the repack reads, as it writes an affine group: the meta
+// unit, then the group's codes as a little-endian bit string. The affine
+// meta's bf16 s and bias -s z hold neither an fp16 s nor most products s z.
 //
 // BF16 and F16 hold 16-bit float values x with an FP32 scale g per 256
 // elements, as FP8 holds g: value = g * x. A GGUF tensor of either type has
@@ -140,22 +158,40 @@
 #define GGUF_FMT_MXFP8 45u
 #define GGUF_FMT_BF1664 46u
 #define GGUF_FMT_F1664 47u
-#define GGUF_FMT_COUNT 48u
+#define GGUF_FMT_FP8128 48u
+// Integer codes of b bits under a zero point, in groups of g (GGUF_FMT_ZP<b>G<g>).
+#define GGUF_FMT_ZP4G32 49u
+#define GGUF_FMT_ZP4G64 50u
+#define GGUF_FMT_ZP4G128 51u
+#define GGUF_FMT_ZP8G32 52u
+#define GGUF_FMT_ZP8G64 53u
+#define GGUF_FMT_ZP8G128 54u
+#define GGUF_FMT_COUNT 55u
+// Dispatch only. Q4_K whose eight subgroups all have the same coefficients.
+#define GGUF_FMT_Q4K_UNIFORM 0x100u
 
 // The tensor type an image descriptor names for an MLX affine format: no GGUF
 // type is of this form.
 #define QUANT_AFFINE_TYPE(bits, group) (0x4D4C0000u | ((bits) << 8) | (group))
-// The tensor types of NVFP4's, FP8's and MXFP8's native blocks, which the
-// loader writes ("NVF4", "FP8E", "MXF8"): no GGUF type is any of them.
+// The tensor type an image descriptor names for a zero-point format ("ZP").
+#define QUANT_ZERO_POINT_TYPE(bits, group) (0x5A500000u | ((bits) << 8) | (group))
+// The low bits of a zero-point format's meta unit that hold its zero point z;
+// the others are its scale s, an FP32 in which they are zero.
+#define QUANT_ZERO_POINT_BITS 0x1FFu
+// The tensor types of the native blocks of NVFP4 and FP8 (of both block
+// sizes) and MXFP8, which the loader writes ("NVF4", "FP8E", "NV64", "MXF8",
+// "FP8B"): no GGUF type is any of them.
 #define QUANT_NVFP4_TYPE 0x4E564634u
 #define QUANT_FP8_TYPE 0x46503845u
 #define QUANT_NVFP464_TYPE 0x4E563634u
 #define QUANT_MXFP8_TYPE 0x4D584638u
+#define QUANT_FP8128_TYPE 0x46503842u
 // The tensor types of BF16's and F16's forms of 64-element blocks ("BF64",
 // "F164"), whose native blocks are 64 of a GGUF tensor's 16-bit values.
 #define QUANT_BF1664_TYPE 0x42463634u
 #define QUANT_F1664_TYPE 0x46313634u
-// Byte offsets in NVFP4's native block (its scales at 0) and FP8's (its g at 0).
+// Byte offsets in NVFP4's native block (its scales at 0) and FP8's (its g at 0,
+// as FP8_128's).
 #define QUANT_NVFP4_G 16u
 #define QUANT_NVFP4_CODES 20u
 #define QUANT_FP8_VALUES 4u
@@ -227,6 +263,14 @@ QUANT_CONSTANT QuantFormat kQuantFormats[GGUF_FMT_COUNT] = {
     // BF16's and F16's forms of 64-element blocks; meta: g, which the repack writes.
     {QUANT_BF1664_TYPE, 64, 128, 64, 0, 4, 2, "bf1664"},
     {QUANT_F1664_TYPE, 64, 128, 64, 0, 4, 2, "f1664"},
+    {QUANT_FP8128_TYPE, 128, 132, 32, 0, 4, 4, "fp8128"},   // FP8's form of 128-element blocks; meta: g
+    // Zero-point integers: the loader's native block meta | codes; meta: s with z in its low bits.
+    {QUANT_ZERO_POINT_TYPE(4, 32), 32, 20, 16, 0, 4, 1, "zp4g32"},
+    {QUANT_ZERO_POINT_TYPE(4, 64), 64, 36, 16, 0, 4, 2, "zp4g64"},
+    {QUANT_ZERO_POINT_TYPE(4, 128), 128, 68, 16, 0, 4, 4, "zp4g128"},
+    {QUANT_ZERO_POINT_TYPE(8, 32), 32, 36, 32, 0, 4, 1, "zp8g32"},
+    {QUANT_ZERO_POINT_TYPE(8, 64), 64, 68, 32, 0, 4, 2, "zp8g64"},
+    {QUANT_ZERO_POINT_TYPE(8, 128), 128, 132, 32, 0, 4, 4, "zp8g128"},
 };
 
 // The format that stores a GGUF tensor type (or a loader's);
@@ -247,18 +291,28 @@ inline constexpr uint64_t quant_stored_row_bytes(uint32_t format, uint64_t colum
   return columns / kQuantFormats[format].block_elements * kQuantFormats[format].block_bytes;
 }
 
-// Whether a format is MLX affine, and its code bits.
+// Whether a format is MLX affine, whether it is a zero-point format, and the
+// code bits of either (QUANT_AFFINE_TYPE and QUANT_ZERO_POINT_TYPE hold them
+// alike).
 inline constexpr bool quant_affine_format(uint32_t format) {
   return format >= GGUF_FMT_AF2G32 && format <= GGUF_FMT_AF8G128;
 }
+inline constexpr bool quant_zero_point_format(uint32_t format) {
+  return format >= GGUF_FMT_ZP4G32 && format <= GGUF_FMT_ZP8G128;
+}
 inline constexpr uint32_t quant_affine_bits(uint32_t format) { return (kQuantFormats[format].ggml_type >> 8) & 0xFF; }
 // Whether a format's native block is the loader's rather than a GGUF type's:
-// the MLX affine formats, NVFP4 (of both block sizes), FP8, MXFP8 and the
-// 16-bit floats' forms of 64-element blocks.
+// the MLX affine formats, NVFP4 and FP8 (of both block sizes), MXFP8, the
+// 16-bit floats' forms of 64-element blocks and the zero-point formats.
 inline constexpr bool quant_loader_format(uint32_t format) {
   return quant_affine_format(format) || format == GGUF_FMT_NVFP4 || format == GGUF_FMT_NVFP464 ||
-         format == GGUF_FMT_FP8 || format == GGUF_FMT_MXFP8 || format == GGUF_FMT_BF1664 ||
-         format == GGUF_FMT_F1664;
+         format == GGUF_FMT_FP8 || format == GGUF_FMT_FP8128 || format == GGUF_FMT_MXFP8 ||
+         format == GGUF_FMT_BF1664 || format == GGUF_FMT_F1664 || quant_zero_point_format(format);
+}
+// Whether a format is FP8 of either block size: E4M3 values under an FP32 g
+// per native block.
+inline constexpr bool quant_fp8_format(uint32_t format) {
+  return format == GGUF_FMT_FP8 || format == GGUF_FMT_FP8128;
 }
 // The format of a 16-bit float tensor's planes (GGUF_FMT_BF16 or
 // GGUF_FMT_F16) of `columns` inputs: its own, or its form of 64-element
@@ -293,18 +347,29 @@ inline constexpr bool quant_prefill_int8_format(uint32_t format) {
   return false QUANT_PREFILL_INT8_FORMATS(QUANT_PREFILL_INT8_IS);
 #undef QUANT_PREFILL_INT8_IS
 }
-// Whether the MoE experts' int8 prefill passes (kernels/shared/moe_int8.metal
-// moe_expert_int8_*) take a format: MLX affine 4 and 5 bits in groups of 64.
-// Not Q8_0 or af8g64, which the dense tile takes: no real model has run 8-bit
-// experts on these passes, and their six routes an expert (ops::selectMoe)
-// were measured on af4g64.
+// The formats the MoE experts' int8 prefill passes take, as
+// QUANT_PREFILL_INT8_FORMATS lists the dense tile's: MLX affine 4 and 5 bits
+// in groups of 64. Not Q8_0 or af8g64, which the dense tile takes: no real
+// model has run 8-bit experts on these passes, and their six routes an expert
+// (ops::selectMoe) were measured on af4g64. The passes' kernels
+// (kernels/shared/moe_int8.metal moe_expert_int8_<token>_*) are this list's,
+// and so is quant_moe_int8_format.
+#define QUANT_MOE_INT8_FORMATS(X) X(GGUF_FMT_AF4G64, af4g64) X(GGUF_FMT_AF5G64, af5g64)
+// Whether the MoE experts' int8 prefill passes take a format
+// (QUANT_MOE_INT8_FORMATS).
 inline constexpr bool quant_moe_int8_format(uint32_t format) {
-  return format == GGUF_FMT_AF4G64 || format == GGUF_FMT_AF5G64;
+#define QUANT_MOE_INT8_IS(F, f) || format == (F)
+  return false QUANT_MOE_INT8_FORMATS(QUANT_MOE_INT8_IS);
+#undef QUANT_MOE_INT8_IS
 }
 // The MLX affine format of b bits in groups of g; GGUF_FMT_COUNT when none
 // (QUANT_AFFINE_TYPE holds b and g in a byte each).
 inline constexpr uint32_t quant_affine_format_of(uint32_t bits, uint32_t group) {
   return bits <= 0xFF && group <= 0xFF ? gguf_format_of(QUANT_AFFINE_TYPE(bits, group)) : GGUF_FMT_COUNT;
+}
+// The zero-point format of b bits in groups of g; GGUF_FMT_COUNT when none.
+inline constexpr uint32_t quant_zero_point_format_of(uint32_t bits, uint32_t group) {
+  return bits <= 0xFF && group <= 0xFF ? gguf_format_of(QUANT_ZERO_POINT_TYPE(bits, group)) : GGUF_FMT_COUNT;
 }
 
 // The chunk order slot of element e (0..31) of a group.
@@ -344,6 +409,14 @@ inline constexpr uint32_t quant_register_unit(uint32_t format) {
   return kQuantFormats[format].meta_groups == 1 ? 64 : format == GGUF_FMT_Q2K ? 128 : 256;
 }
 
+// The bytes of a row's group of 32 weights in a format's planes, and whether
+// they are eight bits a weight or more (QUANT_WIDE_FORMATS, kernels/common/
+// quant_formats.h), whose kernels the bf16 prefill tile also has on a shared
+// stage.
+inline constexpr uint32_t quant_plane_bytes(uint32_t format) {
+  return kQuantFormats[format].plane0_bytes + kQuantFormats[format].plane1_bytes;
+}
+inline constexpr bool quant_wide_format(uint32_t format) { return quant_plane_bytes(format) >= 32u; }
 // Whether a format stores at least four bits per weight.
 inline constexpr bool quant_four_bits(uint32_t format) {
   return 2 * kQuantFormats[format].block_bytes >= kQuantFormats[format].block_elements;

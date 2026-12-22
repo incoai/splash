@@ -94,10 +94,26 @@ def present(link):
     )
 
 
+def spellings(model, files):
+    """The model IDs that select from files what model does: model, and where
+    its :VARIANT's split GGUF takes a shared n-gram table as its last part
+    (upstream.shared_table), :VARIANT-ngram-TYPE, which names that table
+    (upstream.table_choice), as an installation may have been asked for."""
+    from . import upstream
+
+    variant = models.split_model_id(model)[1]
+    with contextlib.suppress(models.ModelError):
+        last = variant and upstream.select_gguf(files, variant)[0][-1]
+        if last and last.startswith(upstream.SHARED_TABLES):
+            return [model, model + upstream.table_ending(last)]
+    return [model]
+
+
 def install_cached(models_root):
     """Install each model the Hub cache holds whole whose installation in
-    models_root is not on this Mac (present), without the Hub: one whose
-    files are gone installs again from the files the cache holds now."""
+    models_root is not on this Mac (present) by any of its IDs (spellings),
+    without the Hub: one whose files are gone installs again from the files
+    the cache holds now."""
     from . import hub, upstream
 
     suggested_models = suggested()
@@ -109,7 +125,10 @@ def install_cached(models_root):
         for model in candidates(name, repository.files, suggested_models):
             try:
                 selection = models.Selection.of(models_root, model)
-                if present(selection.link):
+                if any(
+                    present(models.Selection.of(models_root, spelling).link)
+                    for spelling in spellings(model, repository.files)
+                ):
                     continue
                 with contextlib.redirect_stdout(io.StringIO()):
                     upstream.prepare(selection)

@@ -14,6 +14,8 @@
 #import <Foundation/Foundation.h>
 
 #include <algorithm>
+#include <charconv>
+#include <cctype>
 #include <cmath>
 #include <cstdint>
 #include <initializer_list>
@@ -350,7 +352,7 @@ void validateTextConfig(NSDictionary *text, const QwenHybridLayout &target, Targ
                   {"linear_value_head_dim", target.gdnHeadDimension},
                   {"linear_conv_kernel_dim", kGdnConvolutionTaps},
                   {"full_attention_interval", target.fullAttentionPeriod},
-                  {"rms_norm_eps", SPLASH_RMS_EPSILON}});
+                  {"rms_norm_eps", target.rmsEpsilon}});
   if (target.ffnKind == QwenFfnKind::SparseMoe)
     requireNumbers(text, name, "text config",
                    {{"num_experts", target.experts},
@@ -480,7 +482,7 @@ void validateTextConfig(NSDictionary *text, const FlintLayout &target, TargetSou
     requireEqual(requireString(text, @"softmax_type", "text config softmax_type"), "learnable", name,
                  "text config softmax_type");
   if (text[@"rope_theta"]) requireNumbers(text, name, "text config", {{"rope_theta", target.rotaryTheta}});
-  if (text[@"rms_norm_eps"]) requireNumbers(text, name, "text config", {{"rms_norm_eps", SPLASH_RMS_EPSILON}});
+  if (text[@"rms_norm_eps"]) requireNumbers(text, name, "text config", {{"rms_norm_eps", target.rmsEpsilon}});
   if (text[@"hidden_act"])
     requireEqual(requireString(text, @"hidden_act", "text config hidden_act"), "silu", name, "text config hidden_act");
   for (const char *key : {"attention_bias", "tie_word_embeddings"})
@@ -535,7 +537,7 @@ void validateTextConfig(NSDictionary *text, const Inkling2LoopLayout &target, Ta
                                        ExpectedNumber{"route_scale", target.expertRoutedScale},
                                        ExpectedNumber{"n_shared_experts", target.sharedExpertSlices},
                                        ExpectedNumber{"eos_token_id", target.stopTokens.ids[0]},
-                                       ExpectedNumber{"rms_norm_eps", SPLASH_RMS_EPSILON}})
+                                       ExpectedNumber{"rms_norm_eps", target.rmsEpsilon}})
     if (text[@(stated.key)]) requireNumbers(text, name, "text config", {stated});
   for (const auto &[key, expected] : {std::pair{"qk_l2_clip_threshold", target.queryClip},
                                       std::pair{"log_scaling_alpha", target.logScalingAlpha}}) {
@@ -551,6 +553,68 @@ void validateTextConfig(NSDictionary *text, const Inkling2LoopLayout &target, Ta
                                       std::pair{"use_gate_bias", true}, std::pair{"q_bias", false},
                                       std::pair{"o_bias", false}})
     if (text[@(key)]) requireBooleans(text, "text config", {{key, expected}});
+}
+
+// Muse Glimmer's text configuration, in its config.json's text_config (its
+// release's or its Model Optimizer checkpoint's, which its safetensors plan
+// reads, MuseGlimmerSafetensors.cpp, or the one the installer derives from its
+// GGUF, whose metadata its plan checks, MuseGlimmerGguf.cpp): the sizes
+// (sizeDifference), then the rest as the layout's values make them: its FFN's
+// width, its window, the layers that slide (layer_types) and its stop tokens
+// (eos_token_id: both, as its generation config and a derived config state
+// them, or one of them, as its release's config.json states the first
+// alone). Where a config states them (its release's and its Model Optimizer
+// checkpoint's state all), each layer's RoPE base, none (0) on its full
+// layers, its norms' and post norms' epsilons, its queries' scale and its
+// logits' multiplier, each held as its F32 value: a GGUF's header holds such
+// a value as an F32, which a config derived from it states widened or as its
+// shortest decimal; its softcap, its activation, bias-free attention and
+// untied head.
+void validateTextConfig(NSDictionary *text, const MuseGlimmerLayout &target, TargetSource source) {
+  const std::string_view name = sourceName(source);
+  if (const auto difference = sizeDifference(text, target, source)) throw unsupportedModel(difference->difference);
+  requireNumbers(text, name, "text config",
+                 {{"intermediate_size", target.intermediateSize}, {"sliding_window", target.slidingWindow}});
+  requireLayerTypes(requireArray(text, @"layer_types", "text config layer_types"), target, name,
+                    "text config layer_types");
+  NSArray *stops = [text[@"eos_token_id"] isKindOfClass:[NSArray class]] ? text[@"eos_token_id"] : nil;
+  if (stops || !target.stopTokens.contains(requireWhole(text[@"eos_token_id"], "text config eos_token_id")))
+    requireWholes(stops ?: @[ text[@"eos_token_id"] ], target.stopTokens.tokens(), name, "text config eos_token_id");
+  if (text[@"layer_rope_theta"]) {
+    NSArray *bases = requireArray(text, @"layer_rope_theta", "text config layer_rope_theta");
+    if (bases.count != target.layers)
+      throw std::invalid_argument("text config layer_rope_theta count mismatch: " + std::string(name) + " " +
+                                  std::to_string(bases.count) + ", runtime " + std::to_string(target.layers));
+    for (uint32_t layer = 0; layer < target.layers; ++layer)
+      requireNumber(bases[layer], target.unrotatedLayers >> layer & 1 ? 0.0 : target.rotaryTheta, name,
+                    "text config layer_rope_theta " + std::to_string(layer));
+  }
+  if (text[@"rope_parameters"]) {
+    NSDictionary *rope = requireObject(text, @"rope_parameters", "text config rope_parameters");
+    if (rope[@"rope_theta"])
+      requireNumbers(rope, name, "text config rope_parameters", {{"rope_theta", target.rotaryTheta}});
+    if (rope[@"rope_type"])
+      requireEqual(requireString(rope, @"rope_type", "text config rope_parameters rope_type"), "default", name,
+                   "text config rope_parameters rope_type");
+  }
+  for (const auto &[key, expected] : {std::pair{"rms_norm_eps", static_cast<float>(target.rmsEpsilon)},
+                                      std::pair{"post_norm_eps", static_cast<float>(target.postNormEpsilon)},
+                                      std::pair{"qk_scale_factor", MuseGlimmerLayout::queryScale},
+                                      std::pair{"output_multiplier", static_cast<float>(target.logitMultiplier)}}) {
+    if (!text[@(key)]) continue;
+    const std::string label = std::string("text config ") + key;
+    NSNumber *number = requireNumber(text[@(key)], label);
+    if (number.floatValue != expected)
+      throw std::invalid_argument(label + " mismatch: " + std::string(name) + " " + number.description.UTF8String +
+                                  ", runtime " + @(expected).description.UTF8String);
+  }
+  if (text[@"final_logit_softcapping"])
+    requireNumbers(text, name, "text config", {{"final_logit_softcapping", target.logitSoftcap}});
+  if (text[@"hidden_activation"])
+    requireEqual(requireString(text, @"hidden_activation", "text config hidden_activation"), "silu", name,
+                 "text config hidden_activation");
+  for (const char *key : {"attention_bias", "tie_word_embeddings"})
+    if (text[@(key)]) requireBooleans(text, "text config", {{key, false}});
 }
 
 // The mask token a DFlash2 draft of a family whose drafts choose theirs
@@ -629,25 +693,48 @@ void requireMlxQuantization(NSDictionary *quantization) {
       require(quantization[module], "quantization " + std::string(module.UTF8String ?: ""), true);
 }
 
+// The rows and columns of the blocks of a block-scaled FP8 checkpoint the
+// images load (FP8_128, metal/abi/QuantFormat.h).
+constexpr uint32_t kFp8BlockSize = 128;
+
 // A Model Optimizer target's quantization, its config.json's
 // quantization_config of quant_method "modelopt": each layer it quantizes, by
 // its quantized_layers or else by its quant_algo, holds NVFP4 in groups of 16
-// (NVFP4, W4A16_NVFP4) or FP8 with a scale per tensor (FP8), which the block
-// kernels read weights-only; a projection it leaves unquantized loads as Q8_0
-// or as stored, as --weights says (model/SafetensorsImage.hpp). Its activation and KV cache quantization play
-// no part: the kernels read activations in bf16 and keep Splash's own KV
+// (NVFP4, W4A16_NVFP4), FP8 with a scale per tensor (FP8), FP8 with a scale
+// per 128 x 128 block (FP8_PB_WO, its group_size the block's, 128 unless
+// stated; FP8_BLOCK_SCALES, the name early Qwen3.8-Flash-Next checkpoints
+// give it, as vLLM's and SGLang's modelopt configs read) or MXFP8 in groups
+// of 32 (MXFP8), which the block kernels read weights-only, its scales as
+// Model Optimizer writes them by default (no weight_scale_encoding); a
+// projection it leaves unquantized loads as Q8_0 or as stored, as --weights
+// says (model/SafetensorsImage.hpp). Its activation and KV cache quantization
+// play no part: the kernels read activations in bf16 and keep Splash's own KV
 // formats.
-void requireModelOptimizerQuantization(NSDictionary *quantization) {
+void requireModelOptimizerQuantization(NSDictionary *quantization, std::vector<gguf::IntegerScheme> &) {
   const auto requireAlgorithm = [](NSDictionary *entry, const std::string &label) {
     const std::string algorithm = requireString(entry, @"quant_algo", label + " quant_algo");
+    if (stated(entry, @"weight_scale_encoding"))
+      throw std::invalid_argument(label + " encodes its scales as " +
+                                  requireString(entry, @"weight_scale_encoding", label + " weight_scale_encoding") +
+                                  "; Model Optimizer weights load with the scales it writes by default");
     if (algorithm == "FP8") return;
-    if (algorithm != "NVFP4" && algorithm != "W4A16_NVFP4")
+    if (algorithm == "FP8_PB_WO" || algorithm == "FP8_BLOCK_SCALES") {
+      if (entry[@"group_size"] && requireWhole(entry[@"group_size"], label + " group_size") != kFp8BlockSize)
+        throw std::invalid_argument(label + " is " + algorithm + " in blocks of " +
+                                    std::to_string(requireWhole(entry[@"group_size"], label + " group_size")) +
+                                    "; Model Optimizer block FP8 loads in blocks of 128");
+      return;
+    }
+    const bool mxfp8 = algorithm == "MXFP8";
+    if (algorithm != "NVFP4" && algorithm != "W4A16_NVFP4" && !mxfp8)
       throw std::invalid_argument(label + " is " + algorithm +
-                                  "; Model Optimizer weights load as NVFP4, W4A16_NVFP4 or FP8");
-    if (entry[@"group_size"] && requireWhole(entry[@"group_size"], label + " group_size") != 16)
-      throw std::invalid_argument(label + " is NVFP4 in groups of " +
+                                  "; Model Optimizer weights load as NVFP4, W4A16_NVFP4, FP8, FP8_PB_WO or MXFP8");
+    const uint32_t group = mxfp8 ? 32 : 16;
+    if (entry[@"group_size"] && requireWhole(entry[@"group_size"], label + " group_size") != group)
+      throw std::invalid_argument(label + " is " + algorithm + " in groups of " +
                                   std::to_string(requireWhole(entry[@"group_size"], label + " group_size")) +
-                                  "; Model Optimizer NVFP4 loads in groups of 16");
+                                  "; Model Optimizer " + (mxfp8 ? "MXFP8" : "NVFP4") + " loads in groups of " +
+                                  std::to_string(group));
   };
   NSDictionary *layers = quantization[@"quantized_layers"];
   if (![layers isKindOfClass:[NSDictionary class]]) return requireAlgorithm(quantization, "quantization_config");
@@ -658,15 +745,67 @@ void requireModelOptimizerQuantization(NSDictionary *quantization) {
   }
 }
 
+// The integer weights of a GPTQ, AWQ, AutoRound or compressed-tensors
+// checkpoint, `label`'s code bits and group size, which a zero-point format
+// holds (metal/abi/QuantFormat.h): 4 or 8 bits in groups of a multiple of 32
+// elements, or of a whole row (a group size of -1). Keep the declaration
+// for the image planner: 512 columns in groups of 128 or 160 both store four scales.
+gguf::IntegerScheme requireIntegerWeights(gguf::IntegerLayout layout, id bits, id groupSize, const std::string &label) {
+  const uint32_t codeBits = requireWhole(bits, label + " bits");
+  const bool channel = requireNumber(groupSize, label + " group_size").doubleValue == -1;
+  const uint32_t group = channel ? 0 : requireWhole(groupSize, label + " group_size");
+  if ((codeBits != 4 && codeBits != 8) || (!channel && (!group || group % 32)))
+    throw std::invalid_argument(label + " is " + std::to_string(codeBits) + "-bit integers in groups of " +
+                                (channel ? "-1" : std::to_string(group)) +
+                                "; integer weights load as 4 or 8 bits in groups of a multiple of 32 elements "
+                                "or of whole rows (-1)");
+  return {layout, codeBits, group, true};
+}
+
 // A compressed-tensors target's quantization, its config.json's
 // quantization_config of quant_method "compressed-tensors" (llm-compressor's,
 // as unsloth's NVFP4 releases are): each config group's weights are NVFP4
-// (nvfp4-pack-quantized: float 4-bit by tensor_group in groups of 16) or FP8
-// (float-quantized: float 8-bit by channel or tensor), symmetric and in their
-// stored column order; a projection no group quantizes loads as Q8_0 or as
-// stored, as --weights says (model/SafetensorsImage.hpp). Its activation and KV cache schemes play no
-// part.
-void requireCompressedTensorsQuantization(NSDictionary *quantization) {
+// (nvfp4-pack-quantized: float 4-bit by tensor_group in groups of 16), FP8
+// (float-quantized: float 8-bit by channel, tensor or block, the block's
+// block_structure [128, 128]), MXFP4 (mxfp4-pack-quantized: float 4-bit by
+// group in groups of 32), MXFP8 (mxfp8-quantized: float 8-bit by group in
+// groups of 32) or integers (pack-quantized: int 4 or 8 bits by group or
+// channel, symmetric or not, requireIntegerWeights), each the one its scheme
+// names in a mixed-precision checkpoint, whose groups state none (a group's
+// null format is the checkpoint's, as AutoRound's writes it); all in their
+// stored column order (no actorder "group", or its alias "dynamic", whose
+// columns' groups are permuted); a projection no group quantizes loads as
+// Q8_0 or as stored, as --weights says (model/SafetensorsImage.hpp). Its activation and KV cache schemes play no
+// part. Its transforms (transform_config: QuIP's and SpinQuant's rotations) are each at a weight's input or output,
+// which the values stored hold; one at a module's input or output, or at attention's queries or keys, runs at
+// inference, as vLLM applies it, and is refused.
+void requireCompressedTensorsQuantization(NSDictionary *quantization, std::vector<gguf::IntegerScheme> &schemes) {
+  if (id transform = stated(quantization, @"transform_config")) {
+    if (![transform isKindOfClass:[NSDictionary class]])
+      throw std::invalid_argument("quantization_config transform_config must be an object");
+    NSDictionary *schemes = stated(transform, @"config_groups");
+    if (schemes && ![schemes isKindOfClass:[NSDictionary class]])
+      throw std::invalid_argument("quantization_config transform_config config_groups must be an object");
+    for (NSString *name in schemes) {
+      const std::string label =
+          "quantization_config transform_config config_groups " + std::string(name.UTF8String ?: "");
+      NSDictionary *scheme = schemes[name];
+      NSArray *apply = [scheme isKindOfClass:[NSDictionary class]] ? stated(scheme, @"apply") : nil;
+      if (![apply isKindOfClass:[NSArray class]]) throw std::invalid_argument(label + " apply must be a list");
+      for (NSDictionary *entry in apply) {
+        if (![entry isKindOfClass:[NSDictionary class]])
+          throw std::invalid_argument(label + " apply must be a list of objects");
+        const std::string location = requireString(entry, @"location", label + " apply location");
+        if (location != "weight_input" && location != "weight_output")
+          throw std::invalid_argument(label + " is a " +
+                                      (stated(scheme, @"type") ? requireString(scheme, @"type", label + " type")
+                                                               : std::string("rotation")) +
+                                      " transform at " + location +
+                                      "; Splash loads transforms at a weight's input or output (weight_input, "
+                                      "weight_output), which its stored values hold");
+      }
+    }
+  }
   NSDictionary *groups = quantization[@"config_groups"];
   if (![groups isKindOfClass:[NSDictionary class]] || !groups.count)
     throw std::invalid_argument("quantization_config config_groups must be a non-empty object");
@@ -678,60 +817,332 @@ void requireCompressedTensorsQuantization(NSDictionary *quantization) {
     if ([group isKindOfClass:[NSDictionary class]]) weights = group[@"weights"];
     if (![weights isKindOfClass:[NSDictionary class]])
       throw std::invalid_argument(label + " weights must be an object");
-    const std::string groupFormat = group[@"format"] ? requireString(group, @"format", label + " format") : format;
+    const std::string groupFormat =
+        stated(group, @"format") ? requireString(group, @"format", label + " format") : format;
+    const bool mixed = groupFormat == "mixed-precision";
+    const auto is = [&](std::string_view named) { return mixed || groupFormat == named; };
     const std::string type = requireString(weights, @"type", label + " weights type");
     const std::string strategy = requireString(weights, @"strategy", label + " weights strategy");
     const uint64_t bits = requireWhole(weights[@"num_bits"], label + " weights num_bits");
     const uint64_t groupSize = weights[@"group_size"] && weights[@"group_size"] != [NSNull null]
                                    ? requireWhole(weights[@"group_size"], label + " weights group_size")
                                    : 0;
-    const bool nvfp4 = groupFormat == "nvfp4-pack-quantized" && type == "float" && bits == 4 &&
-                       strategy == "tensor_group" && groupSize == 16;
-    const bool fp8 = groupFormat == "float-quantized" && type == "float" && bits == 8 &&
-                     (strategy == "channel" || strategy == "tensor");
-    if (!nvfp4 && !fp8)
+    const bool nvfp4 = is("nvfp4-pack-quantized") && type == "float" && bits == 4 && strategy == "tensor_group" &&
+                       groupSize == 16;
+    NSArray *blockStructure = stated(weights, @"block_structure");
+    const bool blocks128 = [blockStructure isKindOfClass:[NSArray class]] && blockStructure.count == 2 &&
+                           requireWhole(blockStructure[0], label + " weights block_structure") == kFp8BlockSize &&
+                           requireWhole(blockStructure[1], label + " weights block_structure") == kFp8BlockSize;
+    const bool fp8 = is("float-quantized") && type == "float" && bits == 8 &&
+                     (strategy == "channel" || strategy == "tensor" || (strategy == "block" && blocks128));
+    const bool mxfp4 = is("mxfp4-pack-quantized") && type == "float" && bits == 4 && strategy == "group" &&
+                       groupSize == 32;
+    const bool mxfp8 = is("mxfp8-quantized") && type == "float" && bits == 8 && strategy == "group" &&
+                       groupSize == 32;
+    const bool integer = is("pack-quantized") && type == "int" && (strategy == "group" || strategy == "channel");
+    if (!nvfp4 && !fp8 && !mxfp4 && !mxfp8 && !integer)
       throw std::invalid_argument(label + " is " + groupFormat + ": " + type + " " + std::to_string(bits) + "-bit by " +
                                   strategy + (groupSize ? " in groups of " + std::to_string(groupSize) : "") +
                                   "; compressed-tensors weights load as NVFP4 (nvfp4-pack-quantized: float 4-bit by "
-                                  "tensor_group in groups of 16) or FP8 (float-quantized: float 8-bit by channel or "
-                                  "tensor)");
-    if ([weights[@"symmetric"] isEqual:@NO] || [weights[@"actorder"] isEqual:@"group"] ||
-        [weights[@"actorder"] isEqual:@YES])
-      throw std::invalid_argument(label + " is asymmetric or ordered by activation groups; Splash loads symmetric "
-                                  "compressed-tensors weights in their stored column order");
+                                  "tensor_group in groups of 16), FP8 (float-quantized: float 8-bit by channel, "
+                                  "tensor or block of [128, 128]), MXFP4 or MXFP8 (mxfp4-pack-quantized, "
+                                  "mxfp8-quantized: float 4- or 8-bit by group in groups of 32) or integers "
+                                  "(pack-quantized: int 4- or 8-bit by group or channel)");
+    if (integer) {
+      auto scheme = requireIntegerWeights(gguf::IntegerLayout::Rows, weights[@"num_bits"],
+                                          strategy == "channel" ? @(-1) : weights[@"group_size"], label + " weights");
+      scheme.zeroPoints = !requireBoolean(weights, @"symmetric", label + " weights symmetric");
+      // Literal names select their own scheme. For classes and patterns
+      // the packing and tensor geometry must identify the scheme.
+      NSArray *targets = stated(group, @"targets") ? requireArray(group, @"targets", label + " targets") : @[];
+      bool general = !targets.count;
+      for (NSString *target in targets) {
+        if (![target isKindOfClass:[NSString class]] || !target.length)
+          throw std::invalid_argument(label + " targets must name modules");
+        if ([target hasPrefix:@"re:"] || [target isEqual:@"Linear"] || [target isEqual:@"Embedding"]) {
+          general = true;
+        } else {
+          scheme.module = target.UTF8String;
+          schemes.push_back(scheme);
+        }
+      }
+      if (general) {
+        scheme.module.clear();
+        schemes.push_back(scheme);
+      }
+    }
+    if ((!integer && [weights[@"symmetric"] isEqual:@NO]) || [weights[@"actorder"] isEqual:@"group"] ||
+        [weights[@"actorder"] isEqual:@"dynamic"] || [weights[@"actorder"] isEqual:@YES])
+      throw std::invalid_argument(label + " is asymmetric or ordered by activation groups; Splash loads "
+                                  "compressed-tensors weights in their stored column order, asymmetric ones as "
+                                  "integers");
   }
 }
 
-// A safetensors target's quantization: MLX's "quantization" object, or the
-// quantization_config of Model Optimizer or compressed-tensors. A checkpoint
-// with none of them holds BF16 weights, or another method's that a
-// transformers quantization_config states (GPTQ, AWQ, ...).
-void requireQuantization(NSDictionary *config) {
+// A GPTQ target's quantization, its config.json's quantization_config of
+// quant_method "gptq" (AutoGPTQ's, GPTQModel's): integer weights
+// (requireIntegerWeights) in GPTQ's v1 format, its checkpoint_format "gptq"
+// or none, whose asymmetric zeros are stored 1 below (model/GgufImage.hpp
+// IntegerLayout::Gptq), each group's columns consecutive: an act-order
+// checkpoint (desc_act) groups its columns by activation unless its groups
+// are static (static_groups) or whole rows. A dynamic entry (GPTQModel's
+// override of the modules its name matches) states its own bits, group size
+// and act order, each the checkpoint's where it states none, or leaves them
+// unquantized ("-:" names).
+void requireGptqQuantization(NSDictionary *quantization, std::vector<gguf::IntegerScheme> &schemes) {
+  for (NSString *key in @[ @"checkpoint_format", @"format" ])
+    if (stated(quantization, key)) {
+      const std::string label = "quantization_config " + std::string(key.UTF8String);
+      const std::string format = requireString(quantization, key, label);
+      if (format != "gptq")
+        throw std::invalid_argument(label + " is " + format + "; GPTQ weights load in its v1 format (gptq)");
+    }
+  // The bits, group size and act order of `entry`, the checkpoint's own or a
+  // dynamic entry's (`label`), its keys the checkpoint's where it states none.
+  const auto require = [&](NSDictionary *entry, const std::string &label) {
+    schemes.push_back(requireIntegerWeights(gguf::IntegerLayout::Gptq, entry[@"bits"] ?: quantization[@"bits"],
+                                             entry[@"group_size"] ?: quantization[@"group_size"], label));
+    const auto flag = [&](NSString *key) {
+      NSDictionary *from = stated(entry, key) ? entry : quantization;
+      return stated(from, key) &&
+             requireBoolean(from, key, (from == entry ? label : "quantization_config") + " " + key.UTF8String);
+    };
+    schemes.back().symmetric = flag(@"sym");
+    if (flag(@"desc_act") && !flag(@"static_groups") && schemes.back().group)
+      throw std::invalid_argument(label + " desc_act: GPTQ ordered by activation groups its columns out of order; "
+                                          "Splash loads GPTQ whose groups' columns are consecutive (desc_act false, "
+                                          "or static_groups)");
+  };
+  require(quantization, "quantization_config");
+  NSDictionary *dynamic = stated(quantization, @"dynamic");
+  if (dynamic && ![dynamic isKindOfClass:[NSDictionary class]])
+    throw std::invalid_argument("quantization_config dynamic must be an object");
+  for (NSString *pattern in dynamic) {
+    NSDictionary *entry = dynamic[pattern];
+    const std::string label = "quantization_config dynamic " + std::string(pattern.UTF8String ?: "");
+    if (![entry isKindOfClass:[NSDictionary class]]) throw std::invalid_argument(label + " must be an object");
+    if (![pattern hasPrefix:@"-:"]) require(entry, label);
+  }
+}
+
+// An AWQ target's quantization, its config.json's quantization_config of
+// quant_method "awq" (AutoAWQ's): 4-bit integers in its GEMM packing
+// (version "gemm", of either case) with zero points (zero_point true), in
+// groups of a multiple of 32 elements (requireIntegerWeights).
+void requireAwqQuantization(NSDictionary *quantization, std::vector<gguf::IntegerScheme> &schemes) {
+  const std::string version = requireString(quantization, @"version", "quantization_config version");
+  if ([@(version.c_str()) caseInsensitiveCompare:@"gemm"] != NSOrderedSame)
+    throw std::invalid_argument("quantization_config version is " + version +
+                                "; AWQ weights load in its GEMM packing (gemm)");
+  if (!requireBoolean(quantization, @"zero_point", "quantization_config zero_point"))
+    throw std::invalid_argument("quantization_config zero_point is false; AWQ weights load with zero points");
+  schemes.push_back(requireIntegerWeights(gguf::IntegerLayout::Awq, quantization[@"bits"], quantization[@"group_size"],
+                                           "quantization_config"));
+  if (schemes.back().bits != 4)
+    throw std::invalid_argument("quantization_config is 8-bit AWQ; AWQ weights load as 4 bits");
+}
+
+// An AutoRound target's quantization, its config.json's quantization_config
+// of quant_method "auto-round" (Intel's): integer weights (data_type "int",
+// requireIntegerWeights) packed as GPTQ's (packing_format
+// "auto_round:auto_gptq", its default, model/GgufImage.hpp
+// IntegerLayout::Gptq) or AWQ's ("auto_round:auto_awq"). An extra_config
+// entry states a module's own bits, group size and data type, 16 bits or
+// more leaving it unquantized.
+void requireAutoRoundQuantization(NSDictionary *quantization, std::vector<gguf::IntegerScheme> &schemes) {
+  const std::string packing = stated(quantization, @"packing_format")
+                                  ? requireString(quantization, @"packing_format", "quantization_config packing_format")
+                                  : "auto_round:auto_gptq";
+  if (packing != "auto_round:auto_gptq" && packing != "auto_round:auto_awq")
+    throw std::invalid_argument("quantization_config packing_format is " + packing +
+                                "; AutoRound weights load packed as GPTQ's or AWQ's (auto_round:auto_gptq, "
+                                "auto_round:auto_awq)");
+  const auto layout = packing == "auto_round:auto_awq" ? gguf::IntegerLayout::Awq : gguf::IntegerLayout::Gptq;
+  const auto require = [&](NSDictionary *entry, const std::string &label, const std::string &module) {
+    id bits = entry[@"bits"] ?: quantization[@"bits"];
+    const uint32_t width = requireWhole(bits, label + " bits");
+    if (width >= 16) {
+      if (!module.empty()) schemes.push_back({layout, width, 0, false, module});
+      return;
+    }
+    const std::string type = stated(entry, @"data_type") ? requireString(entry, @"data_type", label + " data_type")
+                             : stated(quantization, @"data_type")
+                                 ? requireString(quantization, @"data_type", "quantization_config data_type")
+                                 : "int";
+    if (type != "int")
+      throw std::invalid_argument(label + " is " + type + "; AutoRound weights load as integers (int)");
+    auto scheme = requireIntegerWeights(layout, bits, entry[@"group_size"] ?: quantization[@"group_size"], label);
+    if (layout == gguf::IntegerLayout::Awq && scheme.bits != 4)
+      throw std::invalid_argument(label + " is 8-bit AWQ; AWQ weights load as 4 bits");
+    scheme.module = module;
+    schemes.push_back(std::move(scheme));
+  };
+  require(quantization, "quantization_config", {});
+  NSDictionary *extra = stated(quantization, @"extra_config");
+  if (extra && ![extra isKindOfClass:[NSDictionary class]])
+    throw std::invalid_argument("quantization_config extra_config must be an object");
+  for (NSString *module in extra) {
+    const std::string name = module.UTF8String;
+    const std::string label = "quantization_config extra_config " + name;
+    if (![extra[module] isKindOfClass:[NSDictionary class]]) throw std::invalid_argument(label + " must be an object");
+    // AutoRound exports literal paths and patterns together. Its regex
+    // markers exclude the dots separating module names. As for GPTQ dynamic,
+    // let tensor geometry and g_idx distinguish the candidate packings.
+    const bool pattern = name.find_first_of("*{}^$|()[]?+\\") != std::string::npos;
+    require(extra[module], label, pattern ? std::string{} : name);
+  }
+}
+
+// A transformers fine-grained FP8 target's quantization, its config.json's
+// quantization_config of quant_method "fp8" (Qwen's FP8 releases): E4M3
+// weights (fmt e4m3, where stated) times a scale per 128 x 128 block
+// (weight_block_size, [128, 128] unless stated; null scales each tensor as a
+// whole), which the images load as FP8_128 and the block kernels read
+// weights-only (model/SafetensorsImage.hpp); the F32 or BF16 multipliers of
+// either scale_fmt, float or ue8m0 (powers of two), are those values. A
+// projection it leaves unquantized (modules_to_not_convert) loads as Q8_0 or
+// as stored, as --weights says. Its activation scheme plays no part.
+void requireFineGrainedFp8Quantization(NSDictionary *quantization, std::vector<gguf::IntegerScheme> &) {
+  if (NSArray *block = stated(quantization, @"weight_block_size")) {
+    if (![block isKindOfClass:[NSArray class]] || block.count != 2 ||
+        requireWhole(block[0], "quantization_config weight_block_size") != kFp8BlockSize ||
+        requireWhole(block[1], "quantization_config weight_block_size") != kFp8BlockSize)
+      throw std::invalid_argument("quantization_config weight_block_size must be [128, 128]; fine-grained FP8 loads "
+                                  "in blocks of 128 x 128");
+  }
+  if (stated(quantization, @"fmt")) {
+    const std::string values = requireString(quantization, @"fmt", "quantization_config fmt");
+    if (values != "e4m3")
+      throw std::invalid_argument("quantization_config fmt is " + values + "; fine-grained FP8 loads E4M3 weights");
+  }
+  if (stated(quantization, @"scale_fmt")) {
+    const std::string scales = requireString(quantization, @"scale_fmt", "quantization_config scale_fmt");
+    if (scales != "float" && scales != "ue8m0")
+      throw std::invalid_argument("quantization_config scale_fmt is " + scales +
+                                  "; fine-grained FP8 loads scales of float or ue8m0");
+  }
+}
+
+// Meta's packed INT4 target's quantization, its config.json's
+// quantization_config of quant_method "fractional_q4"
+// (meta-models/Muse-Glimmer-1.5-30B-INT4): 4-bit codes, two a byte, in
+// groups of a block_q4_K's 256 values with an F16 scale and an F16
+// fractional zero point each (format "packed", where stated), which the
+// images load as the Q4_K its GGUF's converter writes of them, a block a
+// group (model/SafetensorsImage.cpp fractionalQuantized). Its vision
+// encoder's and its activations' schemes play no part in the text model's
+// weights.
+void requireFractionalQ4Quantization(NSDictionary *quantization, std::vector<gguf::IntegerScheme> &) {
+  const uint32_t group = kQuantFormats[GGUF_FMT_Q4K].block_elements;
+  if (requireWhole(quantization[@"bits"], "quantization_config bits") != 4 ||
+      requireWhole(quantization[@"group_size"], "quantization_config group_size") != group)
+    throw std::invalid_argument("quantization_config of fractional_q4 must be 4 bits in groups of " +
+                                std::to_string(group));
+  if (stated(quantization, @"format") &&
+      requireString(quantization, @"format", "quantization_config format") != "packed")
+    throw std::invalid_argument("quantization_config format of fractional_q4 must be packed");
+}
+
+// The quantization methods of a transformers quantization_config whose
+// weights the images load, each with the check of its configuration: the one
+// list both the check and its refusal of any other method read.
+struct QuantizationMethod final {
+  std::string_view name;
+  void (*check)(NSDictionary *, std::vector<gguf::IntegerScheme> &);
+};
+constexpr QuantizationMethod kQuantizationMethods[]{
+    {"modelopt", requireModelOptimizerQuantization},
+    {"compressed-tensors", requireCompressedTensorsQuantization},
+    {"fp8", requireFineGrainedFp8Quantization},
+    {"gptq", requireGptqQuantization},
+    {"awq", requireAwqQuantization},
+    {"auto-round", requireAutoRoundQuantization},
+    {"fractional_q4", requireFractionalQ4Quantization},
+};
+
+// The oQh manifest covers only the converted projections. The rest still
+// use the ordinary MLX declaration, even when its default is affine.
+bool oqhModule(std::string_view path, const Qwen4ExpLayout &layout) {
+  if (path.starts_with("language_model.")) path.remove_prefix(sizeof("language_model.") - 1);
+  if (!path.starts_with("model.layers.")) return false;
+  path.remove_prefix(sizeof("model.layers.") - 1);
+  uint32_t layer = 0;
+  const auto [end, error] = std::from_chars(path.data(), path.data() + path.size(), layer);
+  if (error != std::errc{} || layer >= layout.layers || (end - path.data() > 1 && path.front() == '0')) return false;
+  path.remove_prefix(end - path.data());
+  if (path == ".mlp.switch_mlp.gate_up_proj" || path == ".mlp.switch_mlp.down_proj" ||
+      path == ".mlp.shared_expert.gate_up_proj" || path == ".mlp.shared_expert.down_proj")
+    return true;
+  if (layer == layout.pleLayer && (path == ".ple.key_proj" || path == ".ple.value_proj")) return true;
+  if (layout.isFullAttentionLayer(layer))
+    return path == ".self_attn.q_proj" || path == ".self_attn.k_proj" || path == ".self_attn.v_proj" ||
+           path == ".self_attn.o_proj" || path == ".self_attn.indexer.index_qk_proj";
+  return path == ".linear_attn.in_proj_qkv" || path == ".linear_attn.in_proj_z" || path == ".linear_attn.out_proj";
+}
+
+OqhManifest readOqh(NSDictionary *config, const TargetLayout &target) {
+  if (!config[@"omlx_oqh"]) return {};
+  NSDictionary *block = requireObject(config, @"omlx_oqh", "omlx_oqh");
+  if (requireWhole(block[@"version"], "omlx_oqh version") != 2)
+    throw std::invalid_argument("unsupported oQh version; Splash reads omlx_oqh version 2");
+  const auto *layout = std::get_if<Qwen4ExpLayout>(&target);
+  if (!layout || *layout != kQwen4_35BLayout)
+    throw std::invalid_argument("oQh version 2 requires Qwen4-35B-A3B");
+  NSDictionary *tensors = requireObject(block, @"tensors", "omlx_oqh tensors");
+  if (!tensors.count) throw std::invalid_argument("omlx_oqh tensors must not be empty");
+  OqhManifest result;
+  for (NSString *key in tensors) {
+    const std::string path = key.UTF8String;
+    if (path.size() != [key lengthOfBytesUsingEncoding:NSUTF8StringEncoding] || !oqhModule(path, *layout))
+      throw std::invalid_argument("unsupported oQh module: " + path);
+    NSDictionary *entry = requireObject(tensors, key, path);
+    const auto code = requireString(entry, @"code", path + " oQh code");
+    if (code.size() != [entry[@"code"] lengthOfBytesUsingEncoding:NSUTF8StringEncoding])
+      throw std::invalid_argument("invalid oQh code: " + path);
+    result.emplace(path, oqhCode(code));
+  }
+  return result;
+}
+
+// A safetensors target's quantization: MLX's "quantization" object, or a
+// transformers quantization_config of a method the images load
+// (kQuantizationMethods). A checkpoint that states neither (or states null,
+// as a config saved from Python may) holds its weights unquantized, as the
+// releases of every family do: the images load them as 16-bit weights and
+// refuse a tensor of another type by name, which its dtype keys do not tell
+// (Qwen's releases state theirs in text_config, Flint's as torch_dtype).
+void requireQuantization(NSDictionary *config, std::vector<gguf::IntegerScheme> &schemes) {
   NSDictionary *mlxQuantization = config[@"quantization"];
   if ([mlxQuantization isKindOfClass:[NSDictionary class]]) return requireMlxQuantization(mlxQuantization);
-  NSDictionary *quantization = config[@"quantization_config"];
-  if ([quantization isKindOfClass:[NSDictionary class]]) {
-    if ([quantization[@"quant_method"] isEqual:@"modelopt"]) return requireModelOptimizerQuantization(quantization);
-    if ([quantization[@"quant_method"] isEqual:@"compressed-tensors"])
-      return requireCompressedTensorsQuantization(quantization);
-  }
-  throw std::invalid_argument("this model requires an MLX checkpoint (" + std::string(safetensors::kMlxAffineFormats) +
-                              ", " + std::string(safetensors::kMlxFloatFormats) +
-                              "), an NVFP4 or FP8 checkpoint of Model Optimizer or compressed-tensors, or a supported "
-                              "GGUF");
+  id quantization = stated(config, @"quantization_config");
+  if (!quantization) return;
+  if (![quantization isKindOfClass:[NSDictionary class]])
+    throw std::invalid_argument("quantization_config must be an object");
+  const std::string method = requireString(quantization, @"quant_method", "quantization_config quant_method");
+  for (const QuantizationMethod &known : kQuantizationMethods)
+    if (method == known.name) return known.check(quantization, schemes);
+  std::string methods;
+  for (const QuantizationMethod &known : kQuantizationMethods)
+    methods += (methods.empty() ? "" : &known == std::end(kQuantizationMethods) - 1 ? " or " : ", ") +
+               std::string(known.name);
+  throw std::invalid_argument("quantization_config quant_method " + method +
+                              " is no method Splash loads: it loads checkpoints of quant_method " + methods +
+                              ", MLX checkpoints (" + std::string(safetensors::kMlxAffineFormats) + ", " +
+                              std::string(safetensors::kMlxFloatFormats) +
+                              "), unquantized BF16 or F16 checkpoints and supported GGUFs");
 }
 
 // A DFlash2 checkpoint's config: the draft's layout. Its attention heads
 // (one of their pairs, causal or not), window, convolutions and selector must
 // be those the draft kernels are built for, and its block at least their
-// rows; its hidden size, vocabulary, mask
-// token, the finish of its logits and how it reads its target the target's;
-// and the target layers it reads (target_layer_ids) some of the target's,
-// ascending. Its layers, intermediate size and rotary base are its own. The
-// target's values that say how it reads its target (num_target_layers,
-// target_hidden_reduction, embedding_normalization, capture_final_norm) and
-// the target's tokens (valid_vocab_size) it states or leaves to its target,
-// as Inkling-2-Mini-DFlash2's release leaves three of them to its serving
+// rows; its hidden size, vocabulary, mask token, RMS epsilon, the finish of
+// its logits and how it reads its target the target's; and the target layers
+// it reads (target_layer_ids) some of the target's, ascending. Its layers,
+// intermediate size and rotary base are its own. The target's values that
+// say how it reads its target (num_target_layers, target_hidden_reduction,
+// embedding_normalization, capture_final_norm) and the target's tokens
+// (valid_vocab_size) it states or leaves to its target, as
+// Inkling-2-Mini-DFlash2's release leaves three of them to its serving
 // adapter: a config without one takes its target's, and one that states
 // another is refused.
 DFlashDraftLayout readDraftLayout(NSDictionary *draft, const QwenTargetDimensions &target) {
@@ -745,10 +1156,10 @@ DFlashDraftLayout readDraftLayout(NSDictionary *draft, const QwenTargetDimension
                   {"vocab_size", target.vocabularySize},
                   {"head_dim", SPLASH_DRAFT_HEAD_DIMENSION},
                   {"sliding_window", ExecutionLimits::draftContextTokens},
-                  {"rms_norm_eps", SPLASH_RMS_EPSILON}});
+                  {"rms_norm_eps", target.rmsEpsilon}});
   // Its attention heads, a pair the kernels are built for (draftLayout
   // refuses another), and whether its block rows attend causally
-  // (is_causal): RadixArk's Qwen4-35B-A3B draft's do, the incoai drafts'
+  // (is_causal): Qwen4-35B-A3B's drafts' do, the other families' drafts'
   // see the whole block.
   const DraftAttentionHeads heads{
       .query = requireWhole(draft[@"num_attention_heads"], "draft config num_attention_heads"),
@@ -849,8 +1260,16 @@ DFlashDraftLayout readDraftLayout(NSDictionary *draft, const QwenTargetDimension
   // vocabularyTokens): the softcap, which its selector's scores take after
   // their edges (selector_softcap_mode after_correction, the one placement
   // the selector runs), stated where its target has one; and its tokens
-  // (valid_vocab_size).
-  if (target.logitSoftcap != 0.0F || stated(flash, @"final_logit_softcapping")) {
+  // (valid_vocab_size). The drafts of a target whose drafts take no softcap
+  // (QwenTargetDimensions::draftSoftcap) state none, or 0, and no placement
+  // of one.
+  if (!target.draftSoftcap) {
+    if (stated(flash, @"final_logit_softcapping"))
+      requireNumbers(flash, "checkpoint", "draft config dflash_config", {{"final_logit_softcapping", 0}});
+    if (stated(flash, @"selector_softcap_mode"))
+      throw std::invalid_argument("draft config dflash_config selector_softcap_mode places a softcap, and the "
+                                  "target's drafts take none");
+  } else if (target.logitSoftcap != 0.0F || stated(flash, @"final_logit_softcapping")) {
     requireNumbers(flash, "checkpoint", "draft config dflash_config",
                    {{"final_logit_softcapping", target.logitSoftcap}});
     requireEqual(requireString(flash, @"selector_softcap_mode", "draft config selector_softcap_mode"),
@@ -881,13 +1300,49 @@ DFlashDraftLayout readDraftLayout(NSDictionary *draft, const QwenTargetDimension
                   requireWhole(draft[@"num_hidden_layers"], "draft config num_hidden_layers"),
                   requireWhole(draft[@"intermediate_size"], "draft config intermediate_size"),
                   requireNumber(rope[@"rope_theta"], "draft config rope_parameters rope_theta").floatValue,
-                  targetLayers, heads);
+                  targetLayers, heads, target.rmsEpsilon);
   // Every layer slides (layer_types), as the draft kernels attend each
   // layer's window (sliding_window) alone: a full layer read as sliding
   // drafts from keys it was not trained on, and decodes slower.
   requireLayerTypes(requireArray(draft, @"layer_types", "draft config layer_types"), layout.layers,
                     [](uint32_t) { return @"sliding_attention"; }, "checkpoint", "draft config layer_types");
   return layout;
+}
+
+// Muse Glimmer 1.5's vision config (muse_glimmer_vision), as its release's
+// config.json and the installer's derivation from its mmproj state it: the
+// tower the layout describes, of a video group's temporal frames, its exact
+// GELU, its windows and full layers (ops::museGlimmerAttendsWhole), its
+// RoPE's base, and the 1.5 tower's position sampling and video compression,
+// the patches its pool averages (a config of another is another tower,
+// whatever the tower serves of it).
+void validateMuseGlimmerVisionConfig(NSDictionary *vision, const ops::VisionLayout &layout, TargetSource source) {
+  requireEqual(requireString(vision, @"model_type", "vision config model_type"), "muse_glimmer_vision",
+               sourceName(source), "vision config model_type");
+  requireNumbers(vision, sourceName(source), "vision config",
+                 {{"num_hidden_layers", layout.depth},
+                  {"hidden_size", layout.hiddenSize},
+                  {"num_attention_heads", layout.heads},
+                  {"intermediate_size", layout.intermediateSize},
+                  {"patch_size", layout.patchSize},
+                  {"merge_size", layout.spatialMerge},
+                  {"patch_temporal", ops::kVideoGroupFrames},
+                  {"pos_emb_height", layout.positionGridSide},
+                  {"pos_emb_width", layout.positionGridSide},
+                  {"layer_norm_eps", SPLASH_MUSE_GLIMMER_VISION_NORM_EPSILON},
+                  {"video_compression_ratio", layout.videoPool * layout.videoPool}});
+  requireEqual(requireString(vision, @"hidden_act", "vision config hidden_act"), "gelu", sourceName(source),
+               "vision config hidden_act");
+  requireBooleans(vision, "vision config", {{"use_ij_pos_encoding", true}});
+  requireLayerTypes(
+      requireArray(vision, @"layer_types", "vision config layer_types"), layout.depth,
+      [&](uint32_t layer) {
+        return ops::museGlimmerAttendsWhole(layer, layout.depth) ? @"full_attention" : @"window_attention";
+      },
+      sourceName(source), "vision config layer_types");
+  if (vision[@"rope_parameters"])
+    requireNumbers(requireObject(vision, @"rope_parameters", "vision config rope_parameters"), sourceName(source),
+                   "vision config rope_parameters", {{"rope_theta", SPLASH_MUSE_GLIMMER_VISION_ROPE_THETA}});
 }
 
 // The vision tower's config, config.json's vision_config, which the
@@ -900,6 +1355,10 @@ DFlashDraftLayout readDraftLayout(NSDictionary *draft, const QwenTargetDimension
 // without biases, of the exact GELU transformers' default activation is.
 void validateVisionConfig(NSDictionary *vision, const ops::VisionLayout &layout,
                           TargetSource source) {
+  if (layout.tower == ops::VisionTower::MuseGlimmer) {
+    validateMuseGlimmerVisionConfig(vision, layout, source);
+    return;
+  }
   if (layout.tower == ops::VisionTower::Inkling) {
     // Its model type and the width it projects into, its text model's, where
     // it states them: a vision config that names neither is its checkpoint's
@@ -990,6 +1449,17 @@ ModelDescriptor describeSourceModel(std::string name, std::string_view targetFor
   // install/gguf.py names a GGUF's checkpoint by the same rule).
   const std::string type = text[@"model_type"] ? requireString(text, @"model_type", "text model type")
                                                : requireString(config, @"model_type", "model type") + "_text";
+  // The rest of the text model's keys: text_config's, and where it states
+  // none, the config's own, where transformers' composite configs keep the
+  // keys their model reads beside its text model (its head's
+  // tie_word_embeddings, its generation's eos_token_id): the releases of
+  // Qwen3.5-122B-A10B state tie_word_embeddings, and Inkling 2's
+  // eos_token_id, at their top level alone.
+  if (!flat) {
+    NSMutableDictionary *keys = [config mutableCopy];
+    [keys addEntriesFromDictionary:text];
+    text = keys;
+  }
   TargetSource targetSource;
   // "mlx-affine" names every safetensors target, as installations record it.
   if (targetFormat == "mlx-affine") targetSource = TargetSource::Safetensors;
@@ -1016,19 +1486,32 @@ ModelDescriptor describeSourceModel(std::string name, std::string_view targetFor
   // (inspectSourceConfiguration), and is not valid; a model root always
   // holds its draft's.
   DFlashDraftLayout dflashLayout;
+  std::vector<gguf::IntegerScheme> schemes;
   std::visit([&](auto &layout) {
     validateTextConfig(text, layout, targetSource);
-    if (targetSource == TargetSource::Safetensors) requireQuantization(config);
+    if (targetSource == TargetSource::Safetensors) requireQuantization(config, schemes);
     if (targetSource == TargetSource::Gguf && layout.ffnKind == QwenFfnKind::SparseMoe)
       layout.experts = ggufRoutedExperts(text, layout);
     if (draft && layout.draftChoosesMaskToken()) layout.maskToken = draftMaskToken(draft, layout);
     if (draft) dflashLayout = readDraftLayout(draft, layout);
   }, *target);
+  if (draft && stated(draft, @"quantization_config")) {
+    NSDictionary *quantization = requireObject(draft, @"quantization_config", "draft quantization_config");
+    if (!std::holds_alternative<MuseGlimmerLayout>(*target) ||
+        ![quantization[@"quant_method"] isEqual:@"fractional_q4"])
+      throw std::invalid_argument("only Muse Glimmer's fractional_q4 draft loads quantized weights");
+    requireFractionalQ4Quantization(quantization, schemes);
+    dflashLayout.fractionalQ4 = true;
+  }
   // The family's tower, projecting into its text model's width.
   const ops::VisionLayout vision = std::visit(
       [](const auto &layout) { return ops::visionLayout(layout.visionTower, layout.hiddenSize); }, *target);
   ModelDescriptor result =
       makeModelDescriptor(std::move(name), *target, dflashLayout, vision, targetSource, visionSource);
+  // An AutoRound export can have thousands of per-module overrides.
+  std::ranges::sort(schemes, {}, &gguf::IntegerScheme::module);
+  result.integerSchemes = std::move(schemes);
+  if (targetSource == TargetSource::Safetensors) result.oqh = readOqh(config, *target);
   if (result.hasVision())
     validateVisionConfig(requireObject(config, @"vision_config", "vision config"), result.vision,
                          result.targetSource);
@@ -1063,8 +1546,8 @@ ModelDescriptor makeModelDescriptor(std::string name, TargetLayout target,
   result.visionSource = visionSource;
   std::visit(
       [&](const auto &layout) {
-        result.capabilities = {layout.vocabularySize,
-                               layout.nativeContextTokens, sparseKvShape(layout), vision.patchSize};
+        result.capabilities = {layout.vocabularySize, layout.nativeContextTokens, sparseKvShape(layout),
+                               vision.patchSize, vision.videoPool};
         result.targetKvLayout = layout.kvLayout();
         result.stateLayout = {layout.gdnStateLayout(), draft.stateLayout()};
       },
@@ -1097,7 +1580,7 @@ bool ModelDescriptor::valid() const noexcept {
                capabilities.sparseKv == sparseKvShape(layout) &&
                (!capabilities.sparseKv || capabilities.sparseKv->blockTokens == SPLASH_ATTENTION_BLOCK_TOKENS) &&
                vision.tower == layout.visionTower && vision.outputHiddenSize == layout.hiddenSize &&
-               capabilities.imagePatchPixels == vision.patchSize &&
+               capabilities.imagePatchPixels == vision.patchSize && capabilities.videoPool == vision.videoPool &&
                layout.hiddenSize == draft.hiddenSize &&
                draft.targetLayerCount && draft.targetLayerCount <= ExecutionLimits::maximumDraftTargetLayers &&
                draft.targetLayers[draft.targetLayerCount - 1] < layout.draftReadableLayers() &&
@@ -1191,10 +1674,132 @@ std::vector<FamilyFacts> familyFacts() {
                      .denseFfn = layout.ffnKind == QwenFfnKind::Dense,
                      .contextTokens = layout.nativeContextTokens,
                      .maximumContextTokens = layout.maximumContextTokens(),
-                     .activations = layout.activations == ops::Int8Activations::On ? "auto" : "bf16"});
+                     .activations = layout.activations == ops::Int8Activations::On ? "auto" : "bf16",
+                     .kvFormats = layout.kvFormats});
   });
   return facts;
 }
+
+std::optional<std::string> kvFormatRefusal(const ModelDescriptor &model, kv::Format format) {
+  if (model.kvFormats() & kv::formatBit(format)) return std::nullopt;
+  // The families trained with it, beside the formats every family takes.
+  std::string trained;
+  forEachFamily([&](const auto &family) {
+    if (family.kvFormats & ~kv::kElementFormats & kv::formatBit(format))
+      trained += (trained.empty() ? "" : " and ") + std::string(family.family);
+  });
+  return "--kv-format " + std::string(kv::formatName(format)) +
+         (trained.empty() ? " is no KV format Splash serves" : " is the KV format " + trained + " was trained with") +
+         "; " + std::string(model.family()) + " takes " + kv::formatChoices(model.kvFormats());
+}
+
+namespace {
+
+// A PEFT LoRA adapter's configuration, of the plain kind Splash applies: a
+// rank and alpha for every module, or a module's own from rank_pattern and
+// alpha_pattern, B (A x) alone. A variant that changes what a module
+// computes (DoRA, a bias) or what the adapter holds beside its modules is
+// refused rather than applied as if it were plain.
+LoraAdapterLayout describeLoraAdapter(NSDictionary *config) {
+  const std::string label = "LoRA adapter config";
+  if (requireString(config, @"peft_type", label + " peft_type") != "LORA")
+    throw std::invalid_argument("the LoRA adapter is not a PEFT LoRA (peft_type)");
+  // PEFT initializes a layer before loading A and B. Only initializers
+  // that leave the base weight intact preserve the saved additive update.
+  if (id init = stated(config, @"init_lora_weights")) {
+    if (![init isKindOfClass:[NSString class]]) {
+      requireBoolean(config, @"init_lora_weights", label + " init_lora_weights");
+    } else if (![@[@"gaussian", @"eva", @"orthogonal", @"mica", @"nora"] containsObject:[init lowercaseString]]) {
+      throw std::invalid_argument("unsupported LoRA init_lora_weights: export a standard PEFT LoRA adapter "
+                                  "for the original base model before loading it in Splash");
+    }
+  }
+  const auto set = [&](NSString *key) {
+    id value = config[key];
+    if (!value || value == [NSNull null]) return false;
+    // An empty KaSA config enables default base truncation and a learned diagonal.
+    if ([key isEqualToString:@"kasa_config"]) return true;
+    if ([value isKindOfClass:[NSNumber class]]) return static_cast<bool>([value boolValue]);
+    if ([value isKindOfClass:[NSString class]]) return ![value isEqualToString:@"none"];
+    if ([value respondsToSelector:@selector(count)]) return [value count] != 0;
+    return true;
+  };
+  // Every such key the adapter sets, named at once; PEFT's target_parameters
+  // are the routed experts' fused weights (a MoE's mlp.experts), on which
+  // Splash runs no update. layers_to_transform and layers_pattern are none:
+  // they choose the layers PEFT trains, whose modules alone the adapter's
+  // file holds, and the file's modules are what Splash applies.
+  std::string variants;
+  for (NSString *key in @[@"use_dora", @"bias", @"lora_bias", @"fan_in_fan_out",
+                         @"modules_to_save", @"use_qalora", @"trainable_token_indices",
+                         @"layer_replication", @"alora_invocation_tokens", @"target_parameters", @"arrow_config",
+                         @"use_bdlora", @"megatron_config", @"kasa_config"])
+    if (set(key)) {
+      std::string named = key.UTF8String;
+      if ([key isEqualToString:@"target_parameters"]) {
+        id parameters = config[key];
+        std::string list;
+        if ([parameters isKindOfClass:[NSArray class]])
+          for (id parameter in (NSArray *)parameters)
+            if ([parameter isKindOfClass:[NSString class]]) list += (list.empty() ? "" : ", ") + std::string([parameter UTF8String]);
+        named += " (" + (list.empty() ? std::string("parameters") : list) +
+                 ": LoRA of routed experts, which Splash runs none of; it applies lm_head and the decoder layers' "
+                 "self_attn q_proj, k_proj, v_proj, o_proj and gate_proj, linear_attn in_proj_qkv, in_proj_z, "
+                 "in_proj_b, in_proj_a and out_proj, mlp gate_proj, up_proj and down_proj, and mlp.shared_expert's)";
+      }
+      variants += (variants.empty() ? "" : ", ") + named;
+    }
+  if (!variants.empty())
+    throw std::invalid_argument("the LoRA adapter sets " + variants + ", which Splash does not apply");
+  const double rank = requireNumber(config[@"r"], label + " r").doubleValue;
+  const double alpha = requireNumber(config[@"lora_alpha"], label + " lora_alpha").doubleValue;
+  if (rank < 1 || rank > LoraAdapterLayout::kMaximumRank || rank != std::floor(rank) || !std::isfinite(alpha) ||
+      alpha <= 0)
+    throw std::invalid_argument("the LoRA adapter's rank is not in [1, " +
+                                std::to_string(LoraAdapterLayout::kMaximumRank) + "] or its alpha is not positive");
+  const bool useRslora = stated(config, @"use_rslora") && requireBoolean(config, @"use_rslora", label + " use_rslora");
+  // rsLoRA scales by alpha over the rank's root.
+  const double scale = alpha / (useRslora ? std::sqrt(rank) : rank);
+  const float scaleFloat = static_cast<float>(scale);
+  if (!std::isfinite(scaleFloat) || scaleFloat <= 0.0f)
+    throw std::invalid_argument("the LoRA adapter's scale is not a positive finite float");
+  LoraAdapterLayout layout;
+  layout.rank = static_cast<uint32_t>(rank);
+  layout.scale = scaleFloat;
+  layout.alpha = alpha;
+  layout.rsLora = useRslora;
+  // Each pattern's keys: module names or their trailing parts, of the
+  // characters PEFT's re and std::regex read alike, as PEFT matches them.
+  const auto pattern = [&](NSString *key, const auto &take) {
+    id value = config[key];
+    if (!value || value == [NSNull null]) return;
+    if (![value isKindOfClass:[NSDictionary class]])
+      throw std::invalid_argument("the LoRA adapter's " + std::string(key.UTF8String) + " is not an object");
+    for (id name in (NSDictionary *)value) {
+      const std::string text = [name isKindOfClass:[NSString class]] ? std::string([name UTF8String]) : "";
+      if (text.empty() || !std::all_of(text.begin(), text.end(), [](char c) {
+            return std::isalnum(static_cast<unsigned char>(c)) || c == '_' || c == '.';
+          }))
+        throw std::invalid_argument("the LoRA adapter's " + std::string(key.UTF8String) + " key \"" + text +
+                                    "\" is not a module name Splash matches");
+      take(text, requireNumber(((NSDictionary *)value)[name], label + " " + key.UTF8String + " " + text).doubleValue);
+    }
+  };
+  pattern(@"rank_pattern", [&](const std::string &name, double value) {
+    if (value < 1 || value > LoraAdapterLayout::kMaximumRank || value != std::floor(value))
+      throw std::invalid_argument("the LoRA adapter's rank_pattern rank of " + name + " is not in [1, " +
+                                  std::to_string(LoraAdapterLayout::kMaximumRank) + "]");
+    layout.rankPattern[name] = static_cast<uint32_t>(value);
+  });
+  pattern(@"alpha_pattern", [&](const std::string &name, double value) {
+    if (!std::isfinite(value) || value <= 0)
+      throw std::invalid_argument("the LoRA adapter's alpha_pattern alpha of " + name + " is not positive");
+    layout.alphaPattern[name] = value;
+  });
+  return layout;
+}
+
+} // namespace
 
 ModelDescriptor inspectModelRoot(const std::filesystem::path &root) {
   @autoreleasepool {
@@ -1212,7 +1817,26 @@ ModelDescriptor inspectModelRoot(const std::filesystem::path &root) {
     ModelDescriptor result = describeSourceModel(std::move(name), targetFormat, visionFormat, config, draft);
     result.sourceIdentity = std::move(sourceIdentity);
     if (!result.valid()) throw std::invalid_argument("incompatible target and draft model");
+    if (std::filesystem::exists(root / "lora")) {
+      // An adapted shared expert needs the dense SwiGLU path, which
+      // cannot run trellis projections.
+      if (!result.oqh.empty())
+        throw std::invalid_argument("LoRA adapters are not supported with oQh models. Remove the adapter or "
+                                    "choose a different base model.");
+      // The modules are the projections of the Qwen layers' mixers and FFNs
+      // (model/LoraAdapter.hpp): a family whose layers hold others takes
+      // none (QwenTargetDimensions::loraAdapters).
+      if (!std::visit([](const auto &layout) { return layout.loraAdapters; }, result.target))
+        throw std::invalid_argument("Splash applies no LoRA adapter to " + std::string(result.family()));
+      result.lora = loraAdapterLayout(root / "lora");
+    }
     return result;
+  }
+}
+
+LoraAdapterLayout loraAdapterLayout(const std::filesystem::path &directory) {
+  @autoreleasepool {
+    return describeLoraAdapter(readObject(directory / "adapter_config.json", "LoRA adapter config"));
   }
 }
 
@@ -1220,7 +1844,7 @@ std::string_view inspectSourceConfiguration(std::string_view targetFormat, std::
                                             const std::filesystem::path &config,
                                             const std::optional<std::filesystem::path> &targetHeaders,
                                             const std::optional<std::filesystem::path> &draft,
-                                            std::optional<bool> *quantizableWeights) {
+                                            std::optional<gguf::WeightModes> *weights) {
   @autoreleasepool {
     NSDictionary *target = readObject(config, "upstream model config");
     NSDictionary *checkpoint = draft ? readObject(*draft, "draft config") : nil;
@@ -1228,29 +1852,30 @@ std::string_view inspectSourceConfiguration(std::string_view targetFormat, std::
     const ModelDescriptor descriptor = describeSourceModel({}, targetFormat, visionFormat, target, checkpoint);
     if (descriptor.targetSource == TargetSource::Gguf) {
       if (!targetHeaders) throw std::invalid_argument("a GGUF target is checked with its headers");
-      const OpenGguf headers(findTargetGgufs(*targetHeaders), GgufContents::Headers);
-      std::visit(
+      const OpenGguf headers(findTargetGgufs(*targetHeaders), SourceContents::Headers);
+      const gguf::WeightModes modes = std::visit(
           [&](const auto &layout) {
-            const auto formats = [&](gguf::Float16Weights weights) {
-              std::vector<std::string> result;
-              for (const gguf::Image &image : ggufTargetPlan(layout).images(headers.file(), {.weights = weights}))
-                result.push_back(gguf::imageFormats(image));
-              return result;
-            };
-            const bool differ = formats(gguf::Float16Weights::Q8_0) != formats(gguf::Float16Weights::Published);
-            if (quantizableWeights) *quantizableWeights = differ;
+            const GgufTargetPlan plan = ggufTargetPlan(layout);
+            return gguf::weightModes(
+                [&](const gguf::PlanOptions &options) { return plan.images(headers.file(), options); },
+                plan.layerImages + 2);
           },
           descriptor.target);
-    } else if (targetHeaders && quantizableWeights) {
-      // A checkpoint whose headers do not plan is refused when it loads, not
-      // here: what --weights auto does to it stays unsaid.
+      if (weights) *weights = modes;
+    } else if (targetHeaders) {
+      // The checkpoint planned from its shards' headers as every start plans
+      // it, which refuses it where a start would: a tensor missing, or of a
+      // type or shape the images do not read.
       try {
-        const SafetensorsCheckpoint checkpoint(*targetHeaders);
-        *quantizableWeights = std::visit(
-            [&](const auto &layout) { return weightsAutoChanges(safetensorsTargetPlan(layout), checkpoint); },
+        const SafetensorsCheckpoint checkpoint(*targetHeaders, SourceContents::Headers, &descriptor.oqh);
+        const gguf::WeightModes modes = std::visit(
+            [&](const auto &layout) {
+              return weightModes(safetensorsTargetPlan(layout, descriptor.integerSchemes), checkpoint);
+            },
             descriptor.target);
-      } catch (const std::exception &) {
-        quantizableWeights->reset();
+        if (weights) *weights = modes;
+      } catch (const WeightStoreError &error) {
+        throw WeightStoreError(std::string("safetensors weights this build cannot load: ") + error.what());
       }
     }
     return descriptor.family();
@@ -1258,14 +1883,18 @@ std::string_view inspectSourceConfiguration(std::string_view targetFormat, std::
 }
 
 void checkVisionSource(std::string_view targetFormat, std::string_view visionFormat,
-                       const std::filesystem::path &config, const std::filesystem::path &root) {
+                       const std::filesystem::path &config, const std::filesystem::path &root,
+                       SourceContents contents) {
   @autoreleasepool {
     const ModelDescriptor descriptor =
         describeSourceModel({}, targetFormat, visionFormat, readObject(config, "upstream model config"), nil);
     if (descriptor.visionSource != VisionSource::Safetensors && descriptor.visionSource != VisionSource::Gguf)
       throw std::invalid_argument("a vision check needs a vision source");
-    VisionLoader(root / "vision", descriptor.visionSource, descriptor.vision).check();
+    const VisionLoader tower(root / "vision", descriptor.visionSource, descriptor.vision, contents);
+    if (contents == SourceContents::Files) tower.check();
   }
 }
+
+std::span<const std::string_view> visionTensorPrefixes() noexcept { return vision::kCheckpointPrefixes; }
 
 } // namespace splash::model

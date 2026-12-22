@@ -27,7 +27,9 @@ grew with load: 3.8× at four concurrent 32K requests on the 35B. The
 [launch post](https://inco.ai/blog/splash/) has the method and the full
 comparison against oMLX, Lily, uzu, and Ollama.
 
-For repeatable measurements on your Mac, see [local benchmarks](validate.md#local-benchmarks).
+For repeatable measurements on your Mac, see [local benchmarks](validate.md#local-benchmarks);
+to time other engines on it the same way, see
+[speed against other engines](validate.md#speed-against-other-engines).
 
 ## GGUF against llama.cpp
 
@@ -128,3 +130,40 @@ keeps to memory until the budget refills.
 See [the low-bit GGUF measurements](https://github.com/incoai/splash/pull/160)
 for the workloads, memory pressure, SSD settings and limitations, and
 [the Bonsai measurements](https://github.com/incoai/splash/pull/166) for PQ2_0.
+
+## Smaller GGUFs on 16 GB Macs
+
+Measured on a 16 GB M4 Mac mini (10-core GPU), each model started as the
+desktop app starts it, with four requests, its vision projector and its
+DFlash2 draft, and with the desktop app and other apps closed. Its Metal
+budget is 10.84 GiB, so the routed experts a model does not hold stream from
+the SSD:
+
+| Unsloth GGUF | Experts held | Chat first token | Decode | Advertised context limit |
+| --- | ---: | ---: | ---: | ---: |
+| `Qwen4-35B-A3B-GGUF:UD-Q2_K_XL` | 14% | 1.8 s | 17–18 tok/s | 1,048,576 tokens |
+| `Qwen3.6-35B-A3B-GGUF:UD-Q2_K_XL` | 45% | 0.9 s | 47–48 tok/s | 73,713 tokens |
+| `Inkling-2-Mini-GGUF:UD-Q2_K_XL` | 52% | 1.5–2.0 s | 24–32 tok/s | 66,385 tokens |
+
+Inkling-2-Mini's expert store grows from there toward its cap, 61% of the
+experts, as memory allows: to 55% during a first start's requests, and to 60%
+within a second of the next starts, which decoded at 28 to 32 tokens a second
+against the first start's 24. A prompt of about 4,000 tokens had its first
+token after 6.8 s on Qwen3.6-35B-A3B and 13 to 14 s on Inkling-2-Mini. Of two
+requests at once, Qwen3.6-35B-A3B's second waited 11 s for memory macOS had to
+spare and ran after the first, while Inkling-2-Mini's ran together at about 15
+tokens a second each. Inkling-2-Mini's UD-IQ3_XXS holds 37% of its experts
+there and decoded at 16 tokens a second, so the desktop app suggests
+UD-Q2_K_XL on 16 GB Macs and UD-IQ3_XXS from 24 GB, below the 36 GB from which
+it suggests UD-Q4_K_M.
+
+Qwen4-35B-A3B also streams its per-layer embedding table, of which 10.7 GiB
+stays on the SSD, and serves its whole window, a request's KV past 253,937
+tokens spilling to the SSD. A prompt of about 4,000 tokens had its first token
+after 8.4 s and then decoded at 15 tokens a second, and two requests at once
+ran together at 8 to 10 tokens a second each. Planning its expert store beside
+the whole window's floors rather than 64K tokens' costs it about 30% of its
+decode on 16 GB Macs: on an earlier build that sized the store for 64K tokens
+it held 23% of its experts and decoded at 25 tokens a second. On that build
+UD-Q4_K_M held 12% and decoded at 11 to 12 tokens a second, so the desktop app
+suggests UD-Q2_K_XL on 16 GB Macs and UD-Q4_K_M from 24 GB.

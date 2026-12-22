@@ -126,9 +126,21 @@ def _base_url(port):
 _LOOPBACK_HOSTS = ("127.0.0.1", "localhost", "0.0.0.0")
 
 
+class _RefuseRedirects(urllib.request.HTTPRedirectHandler):
+    """A redirect is the error it reports, not followed: the server never
+    redirects, and a request that followed one would take the server's key
+    to wherever it pointed."""
+
+    def redirect_request(self, request, response, code, message, headers, url):
+        return None
+
+
 # The server is on this Mac's loopback: requests to it connect directly, so
-# no proxy, the environment's or the system's, receives the server's key.
-_DIRECT = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+# no proxy, the environment's or the system's, receives the server's key, nor
+# any address a redirect names.
+_DIRECT = urllib.request.build_opener(
+    urllib.request.ProxyHandler({}), _RefuseRedirects()
+)
 
 
 def _request_json(path, timeout=2, *, port=serve_options.DEFAULT_PORT):
@@ -154,6 +166,31 @@ def _request_json(path, timeout=2, *, port=serve_options.DEFAULT_PORT):
         return None
 
 
+def _offline_pip():
+    """Allow installed packages and local wheel directories only. --no-index
+    alone still follows find-links URLs and additional requirements from
+    the environment or pip configuration files."""
+    links = []
+    for value in os.environ.get("PIP_FIND_LINKS", "").split():
+        if value.startswith("file:///"):
+            value = urllib.request.url2pathname(value[7:])
+        elif "://" in value:
+            continue
+        path = ROOT / value
+        if path.is_dir():
+            links.append(path.resolve().as_uri())
+    for key in list(os.environ):
+        if key.startswith("PIP_"):
+            del os.environ[key]
+    os.environ["PIP_CONFIG_FILE"] = os.devnull
+    os.environ["PIP_NO_INDEX"] = "1"
+    # The checkout pins every dependency and checks them with pip check.
+    # Do not follow direct URLs in a wheel's dependency metadata.
+    os.environ["PIP_NO_DEPS"] = "1"
+    if links:
+        os.environ["PIP_FIND_LINKS"] = " ".join(links)
+
+
 def _ensure_runtime():
     if not paths.PACKAGED:
         # Serialize builds across ports; make keeps the lock if the launcher exits.
@@ -163,13 +200,26 @@ def _ensure_runtime():
             except BlockingIOError:
                 diagnostics.print_line("Another Splash build is running; waiting...")
                 fcntl.flock(lock, fcntl.LOCK_EX)
+            # Each its own make, so that a failure of the environment's alone,
+            # not a Mac without Xcode's Metal tools, says how --offline
+            # installs what it lacks.
             for command in (
-                ["make", "platform-check", "install-environment"],
+                ["make", "platform-check"],
+                ["make", "install-environment"],
                 ["make", "-j4", "all"],
             ):
                 if subprocess.run(
                     command, cwd=ROOT, pass_fds=(lock.fileno(),)
                 ).returncode:
+                    if command[1] == "install-environment" and os.environ.get(
+                        "PIP_NO_INDEX"
+                    ):
+                        # pip said which package it found no index for.
+                        raise LauncherError(
+                            "source build failed: under --offline the "
+                            "environment installs no package it lacks; start "
+                            "it once without --offline"
+                        )
                     raise LauncherError("source build failed")
     # The engine refuses an unsupported Mac only once the model is prepared;
     # its own check refuses it before tens of GB are downloaded.
@@ -224,8 +274,7 @@ def _ensure_installed(selection):
         raise LauncherError(failure, serve_record.INSTALL, said=True)
 
 
-def _prepare_local_model(args):
-    _ensure_runtime()
+def _prepare_local_model(args, locks, *, installed=None):
     # Preparation needs Splash's dependencies, which the launcher's Python
     # need not have. The helper prints only the public interface's result,
     # or its refusal as a serve record failure; progress goes to the
@@ -238,17 +287,33 @@ def _prepare_local_model(args):
         "--models",
         str(paths.MODELS),
     ]
-    for flag, value in (("--draft-model", args.draft_model), ("--mmproj", args.mmproj)):
+    draft = args.draft_model
+    pass_fds = ()
+    if installed is not None:
+        receiver, sender = socket.socketpair()
+        locks.enter_context(receiver)
+        locks.enter_context(sender)
+        pass_fds = (sender.fileno(),)
+        command += ["--installed", args.model, "--handoff", str(sender.fileno())]
+        # A Hub draft, if requested, is already part of this selection.
+        if not model_artifacts.local_draft(draft):
+            draft = None
+    for flag, value in (
+        ("--draft-model", draft),
+        ("--mmproj", args.mmproj),
+        ("--lora", args.lora),
+    ):
         if value is not None:
             command = [*command, flag, value]
     if args.language_only:
         command = [*command, "--language-only"]
-    command = [*command, "--", args.model_dir]
+    command += ["--", str(installed or args.model_dir)]
     with tempfile.TemporaryFile(mode="w+") as result:
         failed = _run_held(
             command,
             cwd=ROOT,
             stdout=result,
+            pass_fds=pass_fds,
             env=dict(os.environ, PYTHONPATH=str(ROOT)),
         )
         result.seek(0)
@@ -260,10 +325,23 @@ def _prepare_local_model(args):
             message, kind = refusal["message"], refusal["kind"]
         except (ValueError, TypeError, KeyError):
             raise LauncherError("local model preparation failed") from None
-        raise LauncherError(message, kind, subject=f"cannot prepare {args.model_dir}")
+        raise LauncherError(
+            message, kind, subject=f"cannot prepare {args.model_dir or args.model}"
+        )
     prepared = Path(output)
     if not prepared.is_absolute():
         raise LauncherError("local model preparation returned no absolute directory")
+    if installed is not None:
+        # The helper sent a shared lock on model.json while the installation
+        # lock still protected the selection. The socket owns it until we
+        # receive it. Keep it across exec, like the serving and port locks.
+        sender.close()
+        _, descriptors, _, _ = socket.recv_fds(receiver, 1, 1)
+        if not descriptors:
+            raise LauncherError("model preparation returned no assembly lock")
+        (descriptor,) = descriptors
+        locks.callback(os.close, descriptor)
+        os.set_inheritable(descriptor, True)
     return prepared
 
 
@@ -362,7 +440,39 @@ def _check_port(host, port):
             raise OSError(errno.EADDRINUSE, os.strerror(errno.EADDRINUSE))
 
 
-def _prepare_start(args):
+def _installed_base(model, **options):
+    """Find the installed Hub selection for an offline component override."""
+    link = model_artifacts.selection_link(paths.MODELS, model, **options)
+    if model_artifacts.installation_kind(link) == model_artifacts.ASSEMBLY:
+        return link
+    if link.parent != paths.MODELS / ".selections" or link.is_symlink():
+        return None
+
+    # Options put the model's original spelling in the selection hash. On
+    # a miss, try that spelling with every other option kept exactly as given.
+    from . import assembly
+
+    found = None
+    for other in link.parent.glob("*"):
+        if not model_artifacts.is_hex_digest(other.name, 64) or not other.is_symlink():
+            continue
+        record = assembly.recorded(other)
+        if not record or not assembly.matches_hub_model(record, model):
+            continue
+        if other != model_artifacts.selection_link(
+            paths.MODELS, record["model"], **options
+        ):
+            continue
+        if found is not None:
+            raise LauncherError(
+                f"multiple installations match {model}, use the exact model ID",
+                serve_record.MODEL,
+            )
+        found = other
+    return found
+
+
+def _prepare_start(args, locks):
     """The model directory to serve, once the port is free and the model
     prepared."""
     # Fail before downloads/builds if another service owns the selected port.
@@ -380,7 +490,8 @@ def _prepare_start(args):
             f"cannot bind {address}: {error}", serve_record.PORT
         ) from None
     if args.model_dir is not None:
-        return _prepare_local_model(args)
+        _ensure_runtime()
+        return _prepare_local_model(args, locks)
     selection = model_artifacts.Selection.of(
         paths.MODELS,
         args.model,
@@ -389,7 +500,31 @@ def _prepare_start(args):
         draft_model=args.draft_model,
         draft_revision=args.draft_revision,
     )
+    local_draft = model_artifacts.local_draft(args.draft_model)
+    offline = args.offline or os.environ.get("HF_HUB_OFFLINE", "").upper() in {
+        "1",
+        "ON",
+        "YES",
+        "TRUE",
+    }
+    if offline and (local_draft or args.lora):
+        # Reuse the installed target even if the Hub cache's branch moved,
+        # or its default draft is no longer available for download. A full
+        # installation may also serve text only, never the reverse.
+        for text_only in [True, False] if args.language_only else [False]:
+            base = _installed_base(
+                args.model,
+                revision=args.revision,
+                language_only=text_only,
+                draft_model=None if local_draft else args.draft_model,
+                draft_revision=args.draft_revision,
+            )
+            if base is not None:
+                _ensure_runtime()
+                return _prepare_local_model(args, locks, installed=base)
     _ensure_installed(selection)
+    if args.lora:
+        return _prepare_local_model(args, locks, installed=selection.link)
     return selection.link
 
 
@@ -459,8 +594,9 @@ def serve(args):
     # the installer takes them.
     model_artifacts.take_stop_signals()
     if args.offline:
-        # The installer and the server both read it.
         os.environ["HF_HUB_OFFLINE"] = "1"
+        if not paths.PACKAGED:
+            _offline_pip()
     if sys.dont_write_bytecode:
         # A child inherits the environment, not -B: every Python program
         # serve starts writes no bytecode either (the server's PDF workers,
@@ -483,6 +619,7 @@ def serve(args):
     with (
         _serve_lock(args.port).open("a+") as lock,
         (RUNTIME_DIR / "serve.lock").open("a+") as installation,
+        contextlib.ExitStack() as locks,
     ):
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -522,7 +659,7 @@ def serve(args):
                     "Splash is being upgraded; wait for the upgrade to finish",
                     serve_record.UPGRADE,
                 ) from None
-            command, environment = _server(args, _prepare_start(args), record)
+            command, environment = _server(args, _prepare_start(args, locks), record)
             os.set_inheritable(installation.fileno(), True)
             os.set_inheritable(lock.fileno(), True)
             _flush_console()
@@ -615,6 +752,7 @@ def coding_client(args):
         client_args=args.client_args,
         client_version=client_version,
         later_system=args.command == "pi" and _renders_later_system(args.port),
+        reasoning=models[0].get("reasoning"),
     )
     diagnostics.print_line(
         f"Starting {args.command}: {model} · {context:,} context tokens"
@@ -730,6 +868,13 @@ def parse_args(argv=None):
         help="local GGUF vision projector (requires --model-dir)",
     )
     model.add_argument(
+        "--lora",
+        type=_local_path,
+        metavar="DIR",
+        help="local PEFT LoRA adapter directory for a Hub or local model, "
+        "applied at runtime without changing its weights",
+    )
+    model.add_argument(
         "--revision",
         metavar="REVISION",
         help="model branch, tag or commit (default: the repository's default branch)",
@@ -738,8 +883,8 @@ def parse_args(argv=None):
         "--draft-model",
         type=model_artifacts.parse_draft_model,
         metavar="DRAFT",
-        help="DFlash2 draft repository or local directory to use instead of the "
-        "automatically selected one (a local directory with --model-dir)",
+        help="override the family's default DFlash2 draft with a repository or local "
+        "directory containing compatible draft weights (a local directory with --model-dir)",
     )
     model.add_argument(
         "--draft-revision",

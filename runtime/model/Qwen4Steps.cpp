@@ -5,6 +5,8 @@
 #include "metal/abi/NgramEmbedding.h"
 #include "model/Qwen4Exp.hpp"
 #include "model/SparseRowStore.hpp"
+#include "ops/BlockIndexer.hpp"
+#include "ops/HyperConnection.hpp"
 #include "ops/NgramEmbedding.hpp"
 
 #include <algorithm>
@@ -59,24 +61,17 @@ uint32_t maskWords(const QwenTargetGeometry &g) { return maskWords(g.contextToke
 uint32_t scoreStride(const QwenTargetGeometry &g) { return maskWords(g) * 32; }
 // The rows of a prefill chunk a batch of the selection scores: those whose
 // scores take the native window's kPrefillScoreRows rows' scratch, in whole
-// tiles of the score kernel, fewer at a window YaRN stretches.
+// 8-row tiles (BLOCK_INDEXER_SCORE_ROWS), fewer at a window YaRN stretches.
 uint32_t prefillScoreRows(const QwenTargetGeometry &g) {
   const uint64_t nativeScores = uint64_t{kPrefillScoreRows} * maskWords(g.nativeContextTokens) * 32;
   return static_cast<uint32_t>(nativeScores / scoreStride(g) / BLOCK_INDEXER_SCORE_ROWS * BLOCK_INDEXER_SCORE_ROWS);
 }
 
-// The attention's tiles of rows, whose block masks become a block list each
-// (ops::PagedAttention::addBlockLists). A prompt row attends at most its top
-// blocks and the block of its tail; a verify row its top blocks before its
-// lane's anchor's block and, from it on, blocks of its lane's K/V slots,
-// which a verify block's rows span (kSlotBlocks, five at 16 rows): no more of
-// those than a tile has rows, so a tile's list holds at most this many
-// entries, though a tree row alone may list more than its top blocks and one
-// (512 and three slot blocks at depth 4 on Qwen3.8-Flash-Next).
-constexpr uint32_t kTileRows = SPLASH_ATTENTION_TILE_ROWS;
-constexpr uint32_t kSlotBlocks = (SPLASH_TARGET_VERIFY_ROWS + 2 * BLOCK_INDEXER_BLOCK - 2) / BLOCK_INDEXER_BLOCK;
-static_assert(kSlotBlocks <= kTileRows, "a tile's list holds its lane's slot blocks beside its rows' top blocks");
-uint32_t listStride(const QwenTargetGeometry &g) { return kTileRows * (g.indexerTopBlocks + 1); }
+// The attention's parts of tiles of rows, whose block masks become a block
+// list each (ops::PagedAttention::addBlockLists), of kv::attentionListStride
+// entries.
+constexpr uint32_t kListRows = SPLASH_ATTENTION_LIST_ROWS;
+uint32_t listStride(const QwenTargetGeometry &g) { return kv::attentionListStride(g.indexerTopBlocks); }
 
 // The tokens before a lane's verify rows that its rows' n-grams reach.
 uint32_t priorCount(const QwenTargetGeometry &g) { return g.pleNgram - 1; }
@@ -107,43 +102,63 @@ uint64_t keyFixedBytes(const QwenTargetGeometry &g, bool decode) {
 // come last, so that the others sit where they do without a loop.
 std::vector<Tensor> tensors(const QwenTargetGeometry &g, uint64_t pleRowBytes, bool decode, bool looped) {
   const uint32_t scoreRows = decode ? g.stepRows() : prefillScoreRows(g);
+  const uint64_t stream = bytesFor<uint16_t>(g.streamWidth());
+  const uint64_t scores = bytesFor<float>(uint64_t{scoreRows} * scoreStride(g));
   std::vector<Tensor> result{
       {&Qwen4Scratch::streams, bytesFor<float>(g.streamWidth()), 0, true},
-      {&Qwen4Scratch::normalized, bytesFor<uint16_t>(g.streamWidth()), 0, false},
       {&Qwen4Scratch::low, bytesFor<uint16_t>(g.hyperRank), 0, false},
-      {&Qwen4Scratch::gate, bytesFor<uint16_t>(g.streamWidth()), 0, false},
       {&Qwen4Scratch::weights, bytesFor<float>(g.hyperConnections), 0, true},
+      {&Qwen4Scratch::normPartials, 0, ops::HyperNormScratch::kPartialsBytes, false},
+      {&Qwen4Scratch::normCounters, 0, ops::HyperNormScratch::kCountersBytes, false},
       {&Qwen4Scratch::branch, bytesFor<uint16_t>(g.hiddenSize), 0, false},
       {&Qwen4Scratch::zeros, bytesFor<uint16_t>(g.hiddenSize), 0, false},
       {&Qwen4Scratch::pleIndices, bytesFor<uint32_t>(g.pleHeads()), 0, true},
       {&Qwen4Scratch::pleRows, bytesFor<uint16_t>(g.pleWidth()), 0, false},
       {&Qwen4Scratch::pleValue, bytesFor<uint16_t>(g.hiddenSize), 0, false},
-      {&Qwen4Scratch::pleGated, bytesFor<float>(g.streamWidth()), 0, false},
-      {&Qwen4Scratch::pleConvolution, bytesFor<uint16_t>(g.streamWidth()), 0, false},
       {&Qwen4Scratch::indexerQuery, bytesFor<float>(kIndexWidth), 0, false},
       {&Qwen4Scratch::indexerKey, bytesFor<float>(BLOCK_INDEXER_DIMENSION), 0, false},
       {&Qwen4Scratch::qsaQueries, bytesFor<uint16_t>(kIndexWidth), 0, false},
       {&Qwen4Scratch::qsaKeys, keyRowBytes(decode), keyFixedBytes(g, decode), false},
-      {&Qwen4Scratch::qsaScores, 0, bytesFor<float>(uint64_t{scoreRows} * scoreStride(g)), false},
+      // A prefill overlays the scores with two bf16 streams and an fp32
+      // stream while the layer mixes or gathers its PLE (prefillScratch).
+      {&Qwen4Scratch::qsaScores, 0, decode ? scores : std::max(scores, 4 * stream * kChunkRows), false},
       {&Qwen4Scratch::qsaMask, bytesFor<uint32_t>(maskWords(g)), 0, false},
-      // A list of listStride entries per tile of rows, and a word per row
-      // for the lists' counts: a step's rows fill whole tiles but the last of
-      // each of its sequences (at most one a lane), which may hold fewer.
-      {&Qwen4Scratch::qsaLists, bytesFor<uint32_t>(listStride(g) / kTileRows),
-       bytesFor<uint32_t>(uint64_t{g.lanes} * listStride(g)), false},
+      // A list of listStride entries per part of a tile of rows, and a word
+      // per row for the lists' counts: a step's rows fill whole tiles but
+      // the last of each of its sequences (at most one a lane), which may
+      // hold fewer.
+      {&Qwen4Scratch::qsaLists, bytesFor<uint32_t>((listStride(g) + kListRows - 1) / kListRows),
+       bytesFor<uint32_t>(uint64_t{g.lanes} * SPLASH_SPARSE_PARTS * listStride(g)), false},
       {&Qwen4Scratch::qsaListCounts, bytesFor<uint32_t>(1), bytesFor<uint32_t>(g.lanes), false},
   };
   // A decode step's block keys of every attention layer and each row's mask
   // of its lane's rows it attends (ops::BlockIndexer::addTreeSelect).
   if (decode) {
+    result.push_back({&Qwen4Scratch::normalized, stream, 0, false});
+    result.push_back({&Qwen4Scratch::gate, stream, 0, false});
+    result.push_back({&Qwen4Scratch::pleGated, bytesFor<float>(g.streamWidth()), 0, false});
+    result.push_back({&Qwen4Scratch::pleConvolution, stream, 0, false});
     result.push_back({&Qwen4Scratch::qsaBlockKeys, 0, keyFixedBytes(g, true), false});
     result.push_back({&Qwen4Scratch::qsaRowMasks, bytesFor<uint32_t>(1), 0, false});
+    // Sharded selection's scratch, only where the context the runtime
+    // serves reaches it.
+    if (g.shardedSelection && ops::BlockIndexer::shardsSelection(g.contextTokens()))
+      result.push_back({&Qwen4Scratch::qsaSelectScratch, ops::BlockIndexer::selectScratchRowBytes(), 0, false});
   }
   // A streamed table's step stages up to every row id's row, each distinct
-  // one once, and each id's slot.
+  // one once, and each id's slot, one for all of a prefill command's chunks,
+  // which stage in turn: a chunk's stage runs once the work before it, the
+  // gather of the chunk before it included, completed (addPrefillStage).
   if (pleRowBytes) {
-    result.push_back({&Qwen4Scratch::pleSlots, bytesFor<uint32_t>(g.pleHeads()), 0, true});
-    result.push_back({&Qwen4Scratch::pleStaging, uint64_t{g.pleHeads()} * pleRowBytes, 0, true});
+    result.push_back({&Qwen4Scratch::pleSlots, bytesFor<uint32_t>(g.pleHeads()), 0, false});
+    result.push_back({&Qwen4Scratch::pleStaging, uint64_t{g.pleHeads()} * pleRowBytes, 0, false});
+  }
+  // A runtime LoRA adapter's shared-expert FFN beside the MoE passes
+  // (QwenTargetGeometry::sharedExpertLora), of a target that is not looped.
+  if (g.sharedExpertLora) {
+    const uint64_t width = uint64_t{g.sharedExpertSlices} * g.expertIntermediateSize;
+    result.push_back({&Qwen4Scratch::sharedGate, bytesFor<uint16_t>(width), 0, false});
+    result.push_back({&Qwen4Scratch::sharedInter, bytesFor<uint16_t>(width), 0, false});
   }
   if (looped) {
     result.push_back({&Qwen4Scratch::loopAnchor, bytesFor<float>(g.streamWidth()), 0, true});
@@ -170,7 +185,8 @@ Layout layout(const QwenTargetGeometry &g, uint64_t pleRowBytes, uint32_t chunks
   for (const Tensor &tensor : tensors(g, pleRowBytes, false, looped))
     result.prefillBlocks += alignUp(bytesOf(tensor, kChunkRows)) * (tensor.carried ? chunks : 1);
   result.prefillBytes = result.prefillBlocks + alignUp(chunkBlockBytes(g)) * chunks;
-  for (const Tensor &tensor : tensors(g, pleRowBytes, true, looped)) result.decodeBlocks += alignUp(bytesOf(tensor, decodeStorageRows(g.lanes)));
+  for (const Tensor &tensor : tensors(g, pleRowBytes, true, looped))
+    result.decodeBlocks += alignUp(bytesOf(tensor, g.stepStorageRows()));
   result.decodePrior = result.decodeBlocks + alignUp(g.lanes * kLaneBlockBytes);
   result.decodeBytes = result.decodePrior + alignUp(bytesFor<uint32_t>(g.lanes * priorCount(g)));
   return result;
@@ -221,12 +237,18 @@ Qwen4Steps::Qwen4Steps(const Qwen4ExpWeights &weights, const QwenTargetGeometry 
   cursor = 0;
   for (const Tensor &tensor : tensors(geometry_, pleRowBytes_, true, looped_)) {
     decodeTensors_.push_back({tensor.field, tensor.rowBytes, tensor.fixedBytes, tensor.carried, cursor});
-    cursor += alignUp(bytesOf(tensor, decodeStorageRows(geometry_.lanes)));
+    cursor += alignUp(bytesOf(tensor, geometry_.stepStorageRows()));
   }
-  // The rows the MoE adds a block's output to.
-  for (const metal::MetalBuffer &zeros :
-       {prefillScratch(0).zeros, verifyScratch(decodeStorageRows(geometry_.lanes)).zeros})
-    std::memset(zeros.contents(), 0, zeros.sizeBytes());
+  writeConstants();
+}
+
+std::vector<metal::MetalBuffer> Qwen4Steps::buffers() const { return {prefill_, decode_}; }
+
+void Qwen4Steps::writeConstants() const {
+  // The rows the MoE adds a block's output to, and the mix norms' counters.
+  for (const Qwen4Scratch &scratch : {prefillScratch(0), verifyScratch(geometry_.stepStorageRows())})
+    for (const metal::MetalBuffer &zeros : {scratch.zeros, scratch.normCounters})
+      std::memset(zeros.contents(), 0, zeros.sizeBytes());
 }
 
 QwenTargetScratchBytes Qwen4Steps::scratchBytes(const QwenTargetGeometry &geometry, uint64_t tableRowBytes,
@@ -250,6 +272,18 @@ Qwen4Scratch Qwen4Steps::prefillScratch(uint32_t index) const {
     scratch.*tensor.field =
         backend_.view(prefill_, tensor.offset + (tensor.carried ? index * alignUp(bytes) : 0), bytes);
   }
+  // A prompt chunk's normalized, gate, PLE convolution and gated rows lie
+  // over its QSA scores, by the order in which
+  // Qwen4ExpTarget::addPrefillLayer uses them, which notes it there. PLE
+  // reads gate and writes the convolution and gated rows. Once its
+  // histories are captured the mix can overwrite the convolution. QSA
+  // scores only between mixes, after both normalized and gate are dead.
+  // Verify keeps the convolution until commit and uses separate buffers.
+  const uint64_t bytes = bytesFor<uint16_t>(uint64_t{kChunkRows} * geometry_.streamWidth());
+  scratch.normalized = backend_.view(scratch.qsaScores, 0, bytes);
+  scratch.gate = backend_.view(scratch.qsaScores, bytes, bytes);
+  scratch.pleConvolution = scratch.normalized;
+  scratch.pleGated = backend_.view(scratch.qsaScores, 2 * bytes, 2 * bytes);
   return scratch;
 }
 
@@ -284,14 +318,29 @@ std::vector<Qwen4Blocks> Qwen4Steps::preparePrefill(uint32_t index, const QwenTa
     if (blocks[at].count)
       writeBlocks(position, sequence.rows, sequence.request, contents<BlockIndexerBlock>(blocks[at].records));
   }
-  // A chunk's rows at once, so that its lanes share their rows.
-  if (weights_.streamedTable)
-    stage(*weights_.streamedTable, pleRowBytes_, scratch, chunk.rows * geometry_.pleHeads(), true);
   return blocks;
 }
 
-void Qwen4Steps::readAhead(std::span<const QwenTargetPrefillChunk> chunks) {
+void Qwen4Steps::addPrefillStage(metal::CommandGraph &graph, const Qwen4Scratch &scratch, uint32_t count,
+                                 std::vector<uint32_t> ahead) const {
   if (!weights_.streamedTable) return;
+  // A chunk's rows at once, so that its lanes share their rows. The step is
+  // as long as its reads, so the GPU does not spin through it
+  // (metal::HostStepGpu::Idle); the work added after it runs beside it, up
+  // to the chunk's gather at the latest, which joins the step before it
+  // reads the slots (Qwen4ExpTarget::addPleGather), and the next chunk's
+  // step, which writes the same staging, comes after that gather. The
+  // read-ahead starts once the work after the step went, of ids the step
+  // holds: it may run after its command was given up (metal::EventStep).
+  graph.hostBeside([store = weights_.streamedTable, rowBytes = pleRowBytes_, scratch,
+                    count] { stage(*store, rowBytes, scratch, count, true); },
+                   metal::HostStepGpu::Idle, {scratch.pleSlots, scratch.pleStaging},
+                   [store = weights_.streamedTable, ahead = std::move(ahead)] { store->prefetch(ahead); });
+}
+
+std::vector<uint32_t> Qwen4Steps::readAhead(std::span<const QwenTargetPrefillChunk> chunks) const {
+  std::vector<uint32_t> ahead;
+  if (!weights_.streamedTable) return ahead;
   // Each lane's last sequence of the command, which ends its rows there.
   std::array<const QwenTargetPrefillSequence *, kLanes> last{};
   for (const QwenTargetPrefillChunk &chunk : chunks)
@@ -300,7 +349,6 @@ void Qwen4Steps::readAhead(std::span<const QwenTargetPrefillChunk> chunks) {
       last[sequence.lane] = &sequence;
     }
   const uint32_t heads = geometry_.pleHeads();
-  ahead_.clear();
   // The next command's rows: a command's chunks of rows at most.
   uint64_t budget = uint64_t{prefillChunks_} * kChunkRows;
   for (const QwenTargetPrefillSequence *sequence : last) {
@@ -309,17 +357,17 @@ void Qwen4Steps::readAhead(std::span<const QwenTargetPrefillChunk> chunks) {
     const uint64_t from = sequence->chunk.committed_tokens + sequence->rows;
     const uint64_t end = std::min<uint64_t>(prompt.size(), from + budget);
     if (from >= end) continue;
-    const size_t base = ahead_.size();
-    ahead_.resize(base + (end - from) * heads);
-    qwen4PleRows(weights_, from, prompt.subspan(from, end - from), prompt, ahead_.data() + base);
+    const size_t base = ahead.size();
+    ahead.resize(base + (end - from) * heads);
+    qwen4PleRows(weights_, from, prompt.subspan(from, end - from), prompt, ahead.data() + base);
     budget -= end - from;
     if (!budget) break;
   }
-  if (!ahead_.empty()) weights_.streamedTable->prefetch(ahead_);
+  return ahead;
 }
 
 Qwen4Scratch Qwen4Steps::verifyScratch(uint32_t rows) const {
-  if (!rows || rows > decodeStorageRows(geometry_.lanes)) throw std::out_of_range("Qwen4 verify rows");
+  if (!rows || rows > geometry_.stepStorageRows()) throw std::out_of_range("Qwen4 verify rows");
   Qwen4Scratch scratch{.scoreRows = geometry_.stepRows(),
                        .scoreStride = scoreStride(geometry_),
                        .maskWords = maskWords(geometry_),
@@ -330,10 +378,20 @@ Qwen4Scratch Qwen4Steps::verifyScratch(uint32_t rows) const {
   return scratch;
 }
 
-void Qwen4Steps::prepareVerifyLane(uint32_t lane, uint64_t position, const QwenTargetRequest &request) {
+void Qwen4Steps::prepareVerifyLane(uint32_t lane, uint64_t position, const QwenTargetRequest &request,
+                                   std::span<const uint32_t> path) {
   if (lane >= geometry_.lanes) throw std::invalid_argument("invalid Qwen4 verify lane");
   if (request.tokens.size() < position)
     throw std::logic_error("Qwen4 verify history is shorter than its position");
+  // The path's rows, as the step's hash computes them for the rows it
+  // verifies of it (ngram_embedding_hash: a row's token, then its parents'
+  // up to the anchor, then the history), after the lanes before it.
+  if (!lane) pathRows_.clear();
+  if (!path.empty() && weights_.streamedTable) {
+    const size_t at = pathRows_.size();
+    pathRows_.resize(at + path.size() * geometry_.pleHeads());
+    qwen4PleRows(weights_, position, path, request.tokens, pathRows_.data() + at);
+  }
   const uint32_t prior = priorCount(geometry_);
   uint32_t *before = contents<uint32_t>(priorTokens()) + lane * prior;
   // None before the sequence's start.
@@ -344,6 +402,14 @@ void Qwen4Steps::prepareVerifyLane(uint32_t lane, uint64_t position, const QwenT
     writeBlocks(position, kBlockRows, request,
                 contents<BlockIndexerBlock>(backend_.view(decode_, decodeBlocksOffset_ + lane * kLaneBlockBytes,
                                                           kLaneBlockBytes)));
+}
+
+// The step's stage, after the draft, finds the rows in the cache: the draft's
+// GPU work, about 1 ms, outlasts their reads. A read ahead is a hint, and its
+// rows the same bytes.
+void Qwen4Steps::startVerifyReads() {
+  if (!pathRows_.empty() && weights_.streamedTable) weights_.streamedTable->prefetch(pathRows_);
+  pathRows_.clear();
 }
 
 Qwen4LaneBlocks Qwen4Steps::verifyBlocks(std::span<const uint32_t> positions) const {
@@ -367,11 +433,15 @@ std::array<uint32_t, ExecutionLimits::maximumBatchWidth> Qwen4Steps::verifyPosit
   return positions;
 }
 
-metal::MetalBuffer Qwen4Steps::qsaPending(const metal::MetalBuffer &auxiliary, uint32_t layer, uint32_t layers) const {
-  const uint64_t layerBytes = geometry_.indexerPendingBytes() / geometry_.attentionLayerCount();
-  if (!layers || layer + layers > geometry_.attentionLayerCount())
+metal::MetalBuffer Qwen4Steps::qsaPending(const metal::MetalBuffer &auxiliary, uint32_t layer) const {
+  if (layer >= geometry_.attentionLayerCount())
     throw std::out_of_range("Qwen4 QSA pending layers");
-  return backend_.view(auxiliary, geometry_.pleHistoryBytes() + layer * layerBytes, layers * layerBytes);
+  return backend_.view(auxiliary, qsaPendingOffset(layer), qsaPendingOffset(layer + 1) - qsaPendingOffset(layer));
+}
+
+uint32_t Qwen4Steps::qsaPendingOffset(uint32_t layer) const {
+  const uint64_t layerBytes = geometry_.indexerPendingBytes() / geometry_.attentionLayerCount();
+  return static_cast<uint32_t>(geometry_.pleHistoryBytes() + layer * layerBytes);
 }
 
 metal::MetalBuffer Qwen4Steps::priorTokens() const {
@@ -446,12 +516,11 @@ void qwen4PleRows(const Qwen4ExpWeights &weights, uint64_t position, std::span<c
   }
 }
 
-// The command that reads the staged rows waits for the stage: a prefill's is
-// submitted after it returns, a verify's continues past its host step. No
-// other command reading the scratch is in flight: the engine runs one command
-// at a time. A row that cannot be read throws, before a prefill's command is
-// submitted or as its host step's failure, which stops the engine. A
-// prefill's stage takes the rows its command's read-ahead brought in.
+// The command that reads the staged rows continues past the stage's host
+// step. No other command reading the scratch is in flight: the engine runs
+// one command at a time. A row that cannot be read throws, the host step's
+// failure, which stops the engine. A prefill's stage takes the rows the
+// prefill command before it read ahead.
 void Qwen4Steps::stage(SparseRowStore &store, uint64_t rowBytes, const Qwen4Scratch &scratch, uint32_t count,
                        bool prefill) {
   if (scratch.pleIndices.sizeBytes() < bytesFor<uint32_t>(count) ||
