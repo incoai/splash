@@ -2,10 +2,9 @@
 
 #include "model/QwenTargetLoader.hpp"
 #include "model/SparseRowStore.hpp"
+#include "ops/Int8Prefill.hpp"
 
 #include <algorithm>
-#include <cstdlib>
-#include <string_view>
 
 namespace splash::model {
 
@@ -28,12 +27,9 @@ MuseGlimmerWeights loadMuseGlimmerWeights(metal::MetalBackend &backend, MuseGlim
         // (ProjectionCalibration::q4kInt8FromTiles); unset, every plan is the stock one.
         // The same switch takes INT8 page products in attention (PagedAttention::glimmerInt8PV), and Q8_0 and affine
         // projections onto Glimmer's own int8 walks (Projection::enableGlimmerFormats).
-        const char *opt = std::getenv("SPLASH_GLIMMER_INT8_PREFILL");
-        const bool enabled = opt && std::string_view(opt) == "1";
+        const auto [enabled, lossy] = ops::Int8Prefill::fromEnvironment(true);
         // With it, the formats with no exact int8 walk run on weights rounded to 8 bits a 64-input group
-        // (GlimmerLossy); SPLASH_GLIMMER_INT8_LOSSY=0 keeps them on the stock plans, the exact walks only.
-        const char *lossyOpt = std::getenv("SPLASH_GLIMMER_INT8_LOSSY");
-        const bool lossy = !(lossyOpt && std::string_view(lossyOpt) == "0");
+        // (GlimmerLossy), or stay on the stock plans if opted out (ops::Int8Prefill).
         MuseGlimmerWeights result;
         result.layout = layout;
         result.layers.reserve(layout.layers);

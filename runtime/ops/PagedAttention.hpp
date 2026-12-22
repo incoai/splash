@@ -363,7 +363,7 @@ struct BlockListRows final {
 class PagedAttention final {
 public:
   // Glimmer's INT8 page products, opted into with its int8 projections
-  // (SPLASH_GLIMMER_INT8_PREFILL=1), whose cache namespace they take even
+  // (Int8Prefill), whose cache namespace they take even
   // where no projection runs the int8 tile.
   [[nodiscard]] static bool glimmerInt8PV(kv::Layout layout) noexcept;
 

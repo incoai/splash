@@ -79,11 +79,12 @@ bool uniformQ4KHeaders(std::span<const uint8_t> headers) noexcept {
   return true;
 }
 
-void Projection::enableGlimmerFormats(bool lossy) noexcept {
+void Projection::enableGlimmerFormats(bool lossy, bool mixed) noexcept {
   glimmerFormats_ = 0;
   if (rotation || !inputSize || inputSize % GGUF_PREFILL_INT8_GROUP || weights_.segments.empty()) return;
   bool q8 = false, affine = false, kquant = false, rounded = false;
   for (const auto &s : weights_.segments) {
+    if (mixed && s.isFloat()) continue;
     if (s.layout != QuantizedSegment::Layout::Planes || s.inputSize != inputSize) return;
     if (s.formatId == GGUF_FMT_Q80) q8 = true;
     else if (s.formatId == GGUF_FMT_AF4G64 || s.formatId == GGUF_FMT_AF5G64) affine = true;
@@ -99,7 +100,11 @@ void Projection::enableGlimmerFormats(bool lossy) noexcept {
     return;
   }
   // The K-quant walk reads whole 256-input superblocks.
-  if (kquant && (q8 || affine || inputSize % 256)) return;
+  if (kquant && ((q8 && !mixed) || affine || inputSize % 256)) return;
+  if (kquant && q8) {
+    glimmerFormats_ = GlimmerKQuant | GlimmerQ80;
+    return;
+  }
   glimmerFormats_ = kquant ? GlimmerKQuant : q8 != affine ? (q8 ? GlimmerQ80 : GlimmerAffine) : 0;
 }
 
@@ -158,6 +163,12 @@ std::optional<Projection> Projection::sideBySide(std::span<const Projection *con
   Projection result(columns, first.inputSize, std::move(weights));
   result.destination = first.destination;
   result.planOutputs_ = first.outputSize;
+  // Every tensor is of the first one's format, and so of its walks where each has them.
+  if (std::ranges::all_of(projections, [&](const Projection *p) {
+        return p->glimmerFormats_ == first.glimmerFormats_ && p->uniformQ4K_ == first.uniformQ4K_ &&
+               p->q4kCandidate_ == first.q4kCandidate_;
+      }))
+    result.takeInt8Walks(first);
   return result;
 }
 

@@ -2,10 +2,10 @@
 
 #include "ops/AttentionPlanning.hpp"
 #include "ops/BufferExtent.hpp"
+#include "ops/Int8Prefill.hpp"
 
 #include <algorithm>
 #include <array>
-#include <cstdlib>
 #include <limits>
 #include <stdexcept>
 #include <string>
@@ -343,10 +343,9 @@ metal::DispatchSize AttentionPlan::reduceGroups(const Dispatch &dispatch) const 
 }
 
 bool PagedAttention::glimmerInt8PV(kv::Layout layout) noexcept {
-  static const bool enabled = [] {
-    const char *value = std::getenv("SPLASH_GLIMMER_INT8_PREFILL");
-    return value && std::string_view(value) == "1";
-  }();
+  // Of the families' targets only Muse Glimmer's KV has this layout and gates after its queries
+  // (dev/tests/fixtures/model-configs), so SPLASH_INT8_PREFILL=1 takes it there alone.
+  static const bool enabled = Int8Prefill::fromEnvironment(true).enabled;
   return enabled && layout.format == kv::Format::Int8 && layout.reads == kv::Reads::EveryPage &&
          layout.kvHeads == 2 && layout.headDimension == 128 && !layout.valuesTokenMajor;
 }

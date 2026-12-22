@@ -277,7 +277,7 @@ struct ProjectionLora final {
 // registers (kernels/common/glimmer_int8.h), and Q3_K, Q4_0, Q4_1, Q5_0 and IQ2_XXS likewise.
 // GlimmerLossy: the formats of glimmerLossyFormat on the int8 tile through a decode pass a chunk that rounds their
 // weights to 8 bits a 64-input group (kernels/common/glimmer_lossy.h), alone or beside Q8_0 and the K-quant walk's
-// formats in a mixed projection; the loader takes it unless SPLASH_GLIMMER_INT8_LOSSY=0.
+// formats in a mixed projection; the loaders take it unless opted out (Int8Prefill).
 enum GlimmerFormat : uint32_t { GlimmerQ80 = 1, GlimmerAffine = 2, GlimmerKQuant = 4, GlimmerLossy = 8 };
 // The order of the int8 codes in a projection's scratch (ops::LinearInput::Int8): the stock tiles', the packed
 // tiles of Glimmer's Q8_0 and K-quant walks (gguf_prefill_int8_quantize_packed), the nibble-order tiles
@@ -343,10 +343,18 @@ public:
   // Only the Glimmer loader opts in. Planning reserves the codes and scales
   // by format. Execution additionally requires verification of every header.
   void enableQ4KPrefill() noexcept;
-  // Only the Glimmer loader opts in: a projection of Q8_0 alone, of af4g64 and af5g64 alone, or of the K-quant
+  // The loaders opt in (Int8Prefill): a projection of Q8_0 alone, of af4g64 and af5g64 alone, or of the K-quant
   // walk's formats alone (GlimmerFormat, glimmerKQuantFormat); with `lossy`, also glimmerLossyFormat's formats over
-  // whole 256-input superblocks, alone or beside Q8_0 and the K-quant walk's.
-  void enableGlimmerFormats(bool lossy = false) noexcept;
+  // whole 256-input superblocks, alone or beside Q8_0 and the K-quant walk's. With `mixed`, also Q8_0 beside the
+  // K-quant walk's formats alone, and either beside float segments, which run apart: Qwen3.8's GDN input projection,
+  // whose alpha and beta are Q8_0 beside Q4_K or floats, and Inkling-2's query projection with its sinks.
+  void enableGlimmerFormats(bool lossy = false, bool mixed = false) noexcept;
+  // Takes the walks of `other`, which holds these segments and maybe float ones beside them.
+  void takeInt8Walks(const Projection &other) noexcept {
+    glimmerFormats_ = other.glimmerFormats_;
+    q4kCandidate_ = other.q4kCandidate_;
+    uniformQ4K_ = other.uniformQ4K_;
+  }
   [[nodiscard]] uint32_t glimmerFormats() const noexcept { return rotation ? 0 : glimmerFormats_; }
   [[nodiscard]] bool packedInt8() const noexcept { return glimmerFormats() & GlimmerQ80; }
   // Whether the int8 prefill tile runs this projection's segments of `kernelFormat` (QuantizedSegment::kernelFormat)

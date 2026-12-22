@@ -431,6 +431,7 @@ void Linear::addGguf(metal::CommandGraph &graph, const LinearBuffers &b,
     if (!weights.segments.empty()) {
       Projection quantized(p.outputSize, p.inputSize, std::move(weights));
       quantized.rotation = p.rotation;
+      quantized.takeInt8Walks(p);
       addGguf(graph, b, quantized, plan, gate);
     }
     return;

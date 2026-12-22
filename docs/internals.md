@@ -1997,7 +1997,23 @@ at 448, but for Q6_K's up 1% more at 432 rows; below 14 row tiles gate and up to
 At the model, cold TTFT fell 8-9% on UD-Q6_K_XL and 14-16% on NVFP4 at 8K to 128K tokens against
 the exact walks, and 1-2% on UD-Q3_K_XL and UD-Q2_K_XL; mean KL against bf16 activations rose by
 1e-4 to 6e-4 and top-1 agreement stayed at 97-99%. af6g64 keeps the stock plans. Decode and bf16
-activations keep the stock plans too, and no other model opts in.
+activations keep the stock plans too.
+
+`SPLASH_INT8_PREFILL=1` takes the same walks on every other target too (`enableInt8Prefill`,
+`ModelFactory.cpp`), and all of the above on Glimmer; `SPLASH_INT8_LOSSY=0` keeps the exact walks alone
+(`ops::Int8Prefill`). They run the attention's and the GDN's projections, Qwen3.8's and Flint's dense
+FFN, and Flash-Next's hyper-connections and per-layer embeddings; af4g64 and af5g64 projections keep
+the stock int8 tile, rotated and trellis ones the bf16 tile, and the experts their own passes. There a
+projection may also hold Q8_0 beside the K-quant walk's formats, and either beside float segments,
+which run apart (`enableGlimmerFormats`' `mixed`): the GDN's input projection, whose alpha and beta
+are Q8_0 or floats beside a K-quant. A file gains by the share of such projections in its prefill
+that hold K-quants, the IQ formats or NVFP4: on the 64-core M5 Ultra cold TTFT fell 14-16% at 2K to
+32K tokens and 11% at 128K on Qwen3.8-27B UD-Q4_K_XL, and 6-7% at 2K to 128K on Flash-Next GSQ IQ3_S,
+and by about 1% and by nothing with the exact walks alone. Q8_0 projections gain from the packed walk,
+whose bits are the stock int8 tile's: 6% on Qwen4-35B-A3B UD-Q4_K_XL and 2-3% on Inkling-2-Mini
+UD-Q4_K_M at 2K to 128K. On four texts mean KL against bf16
+activations rose from 4e-4 to 1.3e-3 on Qwen3.8-27B; on Flash-Next it was 1.4e-2, where BF16 KV in
+place of INT8 moves the stock logits by 1.2e-2.
 
 A MoE target's experts run on the same tile in such a chunk where every block's experts are
 resident, its routing is one the passes compile (one or two shared slices and SiLU's activation:

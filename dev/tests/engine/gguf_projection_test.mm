@@ -1933,11 +1933,11 @@ void prefillInt8(MetalBackend &backend, const Linear &linear) {
     config.int8Lossy = p.glimmerLossySegments();
     return config;
   };
-  const auto eligible = [&](const std::vector<const Tensor *> &parts, uint32_t columns) {
+  const auto eligible = [&](const std::vector<const Tensor *> &parts, uint32_t columns, bool mixes = false) {
     const Projection stock = projection(parts, columns);
     Projection p = stock;
     p.enableQ4KPrefill();
-    if (glimmerWalks) p.enableGlimmerFormats(lossyWalks);
+    if (glimmerWalks) p.enableGlimmerFormats(lossyWalks, mixes);
     // A lossy chunk runs the tile from glimmerLossyFromRowTiles row tiles, else the stock plan.
     const bool fills =
         !p.glimmerLossySegments() || glimmerLossyFills(linear.calibration(), {{p.outputSize, p.inputSize}, 2048});
@@ -2467,6 +2467,28 @@ void prefillInt8(MetalBackend &backend, const Linear &linear) {
     if (!p.glimmerFormats()) fail("mixed Glimmer QKV missed its walk");
     chunk(p, parts, LinearEpilogue::None, 65, false, "mixed Glimmer QKV");
   };
+  // Qwen3.8-27B's GDN input projection: QKV | Z | alpha and beta, the last Q8_0 and narrow beside K-quants (the
+  // walks' `mixed`), at its 5,120 inputs, on a whole and a partial row tile.
+  const auto gdn = [&](Fmt qkv, Fmt z) {
+    constexpr uint32_t K = 5120;
+    const Tensor a = tensor(backend, qkv, 1024, K), b = tensor(backend, z, 512, K), c = tensor(backend, Q80, 128, K);
+    const std::vector<const Tensor *> parts{&a, &b, &c};
+    const Projection p = eligible(parts, segmentColumns(parts), true);
+    if (!(p.glimmerFormats() & GlimmerQ80) || !(p.glimmerFormats() & (GlimmerKQuant | GlimmerLossy)))
+      fail("a Qwen GDN input projection missed its walks");
+    for (const uint32_t rows : {65u, 168u, 512u})
+      for (const bool outliers : {false, true})
+        chunk(p, parts, LinearEpilogue::None, rows, outliers,
+              std::string("Qwen GDN ") + fmtName(qkv) + "+" + fmtName(z) + "+q80");
+  };
+  if (lossyWalks) {
+    gdn(Q5K, Fmt(GGUF_FMT_IQ4XS));
+    gdn(Q4K, Q5K);
+    gdn(Q6K, Q6K);
+  } else if (glimmerWalks) {
+    gdn(Q4K, Q4K);
+    gdn(IQ3S, Q4K);
+  }
   if (lossyWalks) {
     // UD-Q6_K_XL's Q8_0 queries and gates beside Q6_K keys and values, UD-Q3_K_XL's Q4_K and IQ3_XXS beside Q6_K, and
     // two lossy formats in one projection, each its own decode pass into the same partials.

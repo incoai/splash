@@ -403,6 +403,54 @@ void glimmerLossyPlans() {
   }
 }
 
+// Qwen3.8-27B's projections on the same walks (enableGlimmerFormats with `mixed`): its GDN input projection holds a
+// narrow Q8_0 alpha and beta beside K-quants, which Glimmer's rule keeps on the stock plans; `mixed` changes no other
+// projection's walk.
+void qwenInt8Plans() {
+  const auto weights = [](uint32_t k, std::initializer_list<std::pair<uint32_t, uint32_t>> parts) {
+    BlockWeights blocks;
+    uint32_t n = 0;
+    for (auto [f, cols] : parts) {
+      auto segment = QuantizedSegment::planes(f, cols, k, {}, {}, {});
+      segment.columnOffset = n;
+      blocks.segments.push_back(segment);
+      n += cols;
+    }
+    return Projection(n, k, std::move(blocks));
+  };
+  using Parts = std::initializer_list<std::pair<uint32_t, uint32_t>>;
+  const Linear on(device(10), Int8Activations::On, StepKind::Prefill);
+  const auto check = [&](uint32_t k, Parts parts, bool lossy, uint32_t walk) {
+    const Projection stock = weights(k, parts);
+    Projection p = stock;
+    p.enableGlimmerFormats(lossy, true);
+    require(p.glimmerFormats() == walk, "a Qwen projection took another walk");
+    const auto bound = on.scratchSize(p.shape(), 2048);
+    for (uint32_t rows : {65u, 512u, 1024u, 2048u}) {
+      const auto plan = on.plan(p, rows);
+      if (walk && rows >= 512)
+        require(plan.configuration().tile == LinearTile::GgufPrefillInt8, "a Qwen chunk left the int8 tile");
+      if (!walk)
+        require(plan.configuration() == on.plan(stock, rows).configuration(), "a refused Qwen mix changed its plan");
+      const auto need = plan.scratchSize();
+      require(need.input <= bound.input && need.sums <= bound.sums && need.partials <= bound.partials,
+              "a Qwen chunk outgrew the reserved arena");
+    }
+  };
+  check(5120, {{GGUF_FMT_Q4K, 10240}, {GGUF_FMT_Q4K, 6144}, {GGUF_FMT_Q80, 128}}, false, GlimmerKQuant | GlimmerQ80);
+  check(5120, {{GGUF_FMT_Q5K, 10240}, {GGUF_FMT_IQ4XS, 6144}, {GGUF_FMT_Q80, 128}}, true, GlimmerLossy | GlimmerQ80);
+  check(5120, {{GGUF_FMT_Q5K, 10240}, {GGUF_FMT_Q4K, 6144}, {GGUF_FMT_Q80, 128}}, true,
+        GlimmerLossy | GlimmerKQuant | GlimmerQ80);
+  check(5120, {{GGUF_FMT_Q5K, 10240}, {GGUF_FMT_Q4K, 6144}, {GGUF_FMT_Q80, 128}}, false, 0);
+  for (auto [n, k] : {LinearMatrix{17408, 5120}, {5120, 17408}, {5120, 6144}}) {
+    check(k, {{GGUF_FMT_Q4K, n}}, true, GlimmerKQuant);
+    check(k, {{GGUF_FMT_IQ4XS, n}}, true, GlimmerLossy);
+    check(k, {{GGUF_FMT_IQ4XS, n}}, false, 0);
+    check(k, {{GGUF_FMT_Q80, n}}, true, GlimmerQ80);
+  }
+  check(5120, {{GGUF_FMT_Q80, 4096}, {GGUF_FMT_AF4G64, 4096}}, true, 0);
+}
+
 // Exercise all 4096 pairs, including corrupt high bits in the second block.
 void q4kPrefillPlans() {
   std::array<uint8_t, 32> headers{};
@@ -1094,6 +1142,7 @@ int main() {
     q4kPrefillPlans();
     glimmerFormatPlans();
     glimmerLossyPlans();
+    qwenInt8Plans();
     precisionLineNamesWhatThePlansSelect();
     draftPlans();
     ggufMoePlans();

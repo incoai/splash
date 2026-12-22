@@ -8,7 +8,10 @@
 #include "model/SafetensorsTarget.hpp"
 #include "model/SparseRowStore.hpp"
 #include "model/VisionLoader.hpp"
+#include "ops/Int8Prefill.hpp"
 
+#include <algorithm>
+#include <type_traits>
 #include <sys/sysctl.h>
 
 #include <array>
@@ -99,6 +102,55 @@ StreamedParts StreamedParts::loaded(const LoadedModel &model, bool kv) noexcept 
 
 namespace {
 
+// Takes the int8 prefill walks (ops::Int8Prefill) on the unrotated GGUF and NVFP4 projections outside the experts, of every
+// family but Muse Glimmer, whose loader does so itself. The MoE blocks' experts keep their own passes (ops::MoE).
+void enableInt8Prefill(TargetWeights &target) {
+  const auto int8 = ops::Int8Prefill::fromEnvironment(false);
+  if (!int8.enabled) return;
+  const auto enable = [&](ops::Projection &projection) {
+    // The stock int8 tile keeps the affine formats.
+    const auto &segments = projection.blocks().segments;
+    if (projection.rotation || projection.isTrellis() ||
+        std::ranges::any_of(segments, [](const ops::QuantizedSegment &s) {
+          return !s.isFloat() && (s.formatId == GGUF_FMT_AF4G64 || s.formatId == GGUF_FMT_AF5G64);
+        }))
+      return;
+    projection.enableQ4KPrefill();
+    projection.enableGlimmerFormats(int8.lossy, true);
+  };
+  std::visit(
+      [&](auto &weights) {
+        using Weights = std::remove_cvref_t<decltype(weights)>;
+        if constexpr (!std::is_same_v<Weights, MuseGlimmerWeights>) {
+          for (auto &layer : weights.layers) {
+            if constexpr (std::is_same_v<Weights, Inkling2LoopWeights>) {
+              for (ops::Projection *p : {&layer.mixer.inputProjection, &layer.mixer.key, &layer.mixer.value,
+                                         &layer.mixer.outputProjection})
+                enable(*p);
+            } else {
+              std::visit([&](auto &mixer) {
+                enable(mixer.inputProjection);
+                enable(mixer.outputProjection);
+              }, layer.mixer);
+            }
+            if constexpr (std::is_same_v<Weights, Qwen3_8Weights>) {
+              for (ops::Projection *p : {&layer.gateProjection, &layer.upProjection, &layer.downProjection}) enable(*p);
+            } else if constexpr (std::is_same_v<Weights, FlintWeights>) {
+              if (auto *dense = std::get_if<FlintDenseFfnWeights>(&layer.ffn))
+                for (ops::Projection *p : {&dense->gate, &dense->up, &dense->down}) enable(*p);
+            } else if constexpr (std::is_same_v<Weights, Qwen4ExpWeights>) {
+              for (ops::Projection *p : {&layer.mixerHyper.down, &layer.mixerHyper.up, &layer.ffnHyper.down,
+                                         &layer.ffnHyper.up})
+                enable(*p);
+              if (layer.ple)
+                for (ops::Projection *p : {&layer.ple->key, &layer.ple->value}) enable(*p);
+            }
+          }
+        }
+      },
+      target);
+}
+
 // The target of `descriptor` in `root`, its images loaded into `images` as
 // `options` says.
 TargetWeights loadTarget(metal::MetalBackend &backend, WeightImages &images, const std::filesystem::path &root,
@@ -134,6 +186,7 @@ TargetWeights loadTarget(metal::MetalBackend &backend, WeightImages &images, con
         throw std::invalid_argument("unknown target source");
       },
       descriptor.target);
+  enableInt8Prefill(target);
   // The root's LoRA adapter updates the projections it names (model/LoraAdapter.hpp).
   if (descriptor.lora)
     std::visit([&](auto &weights) { attachLoraAdapter(backend, weights, root / "lora", *descriptor.lora); }, target);
