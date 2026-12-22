@@ -257,6 +257,7 @@ static_assert([] {
 // The name errors give an upstream target's source: its format, safetensors
 // for MLX, Model Optimizer and compressed-tensors checkpoints alike.
 std::string_view sourceName(TargetSource source) {
+  if (source == TargetSource::Fitq) return "FITQ";
   return source == TargetSource::Safetensors ? "safetensors" : "GGUF";
 }
 
@@ -1464,6 +1465,7 @@ ModelDescriptor describeSourceModel(std::string name, std::string_view targetFor
   // "mlx-affine" names every safetensors target, as installations record it.
   if (targetFormat == "mlx-affine") targetSource = TargetSource::Safetensors;
   else if (targetFormat == "gguf") targetSource = TargetSource::Gguf;
+  else if (targetFormat == "fitq") targetSource = TargetSource::Fitq;
   else throw std::invalid_argument("unsupported target source format: " + std::string(targetFormat));
   // The family of the model type whose sizes the config holds, as
   // Qwen3.6-35B-A3B's and Qwen3.5-122B-A10B's tell those two apart; of none,
@@ -1485,6 +1487,9 @@ ModelDescriptor describeSourceModel(std::string name, std::string_view targetFor
   // Without a draft config the descriptor names the family but has no draft
   // (inspectSourceConfiguration), and is not valid; a model root always
   // holds its draft's.
+  if (targetSource == TargetSource::Fitq && (visionSource != VisionSource::None ||
+      !std::holds_alternative<Qwen4ExpLayout>(*target) || std::get<Qwen4ExpLayout>(*target) != kQwen4_35BLayout))
+    throw std::invalid_argument("FITQ serves text for Qwen4-35B-A3B");
   DFlashDraftLayout dflashLayout;
   std::vector<gguf::IntegerScheme> schemes;
   std::visit([&](auto &layout) {
@@ -1820,6 +1825,8 @@ ModelDescriptor inspectModelRoot(const std::filesystem::path &root) {
     if (std::filesystem::exists(root / "lora")) {
       // An adapted shared expert needs the dense SwiGLU path, which
       // cannot run trellis projections.
+      if (result.targetSource == TargetSource::Fitq)
+        throw std::invalid_argument("LoRA adapters are not supported with FITQ models");
       if (!result.oqh.empty())
         throw std::invalid_argument("LoRA adapters are not supported with oQh models. Remove the adapter or "
                                     "choose a different base model.");
@@ -1867,7 +1874,9 @@ std::string_view inspectSourceConfiguration(std::string_view targetFormat, std::
       // it, which refuses it where a start would: a tensor missing, or of a
       // type or shape the images do not read.
       try {
-        const SafetensorsCheckpoint checkpoint(*targetHeaders, SourceContents::Headers, &descriptor.oqh);
+        const SafetensorsCheckpoint checkpoint(*targetHeaders, SourceContents::Headers, &descriptor.oqh,
+                                                descriptor.targetSource == TargetSource::Fitq);
+        if (const auto *fitq = checkpoint.fitq()) fitq->verifyConfig(config);
         const gguf::WeightModes modes = std::visit(
             [&](const auto &layout) {
               return weightModes(safetensorsTargetPlan(layout, descriptor.integerSchemes), checkpoint);
@@ -1875,7 +1884,8 @@ std::string_view inspectSourceConfiguration(std::string_view targetFormat, std::
             descriptor.target);
         if (weights) *weights = modes;
       } catch (const WeightStoreError &error) {
-        throw WeightStoreError(std::string("safetensors weights this build cannot load: ") + error.what());
+        throw WeightStoreError(std::string(sourceName(descriptor.targetSource)) + " weights this build cannot load: " +
+                               error.what());
       }
     }
     return descriptor.family();

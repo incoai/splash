@@ -73,7 +73,7 @@ UPDATED, UP_TO_DATE, UNREACHABLE, KEPT = "updated", "up_to_date", "unreachable",
 class Target:
     """What the target repository supplies, known before any weight download."""
 
-    # The record's target_format: "mlx-affine" or "gguf".
+    # The record's target_format: "mlx-affine", "gguf" or "fitq".
     format: str
     # The record's vision_format: "none", "safetensors" or "gguf".
     vision_format: str
@@ -681,6 +681,14 @@ def inspect_target(repo, variant, language_only, scratch):
     def inspect(text_only):
         # Each inspection writes into a scratch directory of its own.
         into = Path(tempfile.mkdtemp(dir=scratch))
+        checkpoints = fitq_files(repo.files)
+        if (
+            variant is None
+            and checkpoints
+            and not any(n.endswith(".safetensors") for n in repo.files)
+            and not root_targets(repo.files)
+        ):
+            return fitq_target(repo, checkpoints, into)
         if variant is not None or not any(
             n.endswith(".safetensors") for n in repo.files
         ):
@@ -839,7 +847,17 @@ def gguf_target(repo, names, scratch, *, projector=None):
     return Target("gguf", vision_format, config, target, family, files)
 
 
-def mlx_target(repo, language_only, scratch):
+def fitq_files(files):
+    return sorted(n for n in files if "/" not in n and n.endswith(".fitq"))
+
+
+def fitq_target(repo, names, scratch):
+    if len(names) != 1:
+        raise models.ModelError("expected a single FITQ checkpoint at the model root")
+    return mlx_target(repo, True, scratch, fitq=names[0])
+
+
+def mlx_target(repo, language_only, scratch, *, fitq=None):
     """The MLX target in repo, which serves images unless language_only or
     its family has no vision tower (family.vision), as _gguf_target's. Its
     tokenizer files are all its root's or, where only TOKENIZER_COMPAT holds
@@ -879,7 +897,8 @@ def mlx_target(repo, language_only, scratch):
             missing.append(" or ".join(PROCESSOR_FILES))
         refuse(models.ModelError, missing)
     config = repo.file("config.json")
-    checked = _model_check("mlx-affine", "none", config, None, None)
+    target_format = "fitq" if fitq else "mlx-affine"
+    checked = _model_check(target_format, "none", config, None, None)
     family = families.named(checked["family"])
     if tiktoken and family.tokenizer_release is None:
         raise models.ModelError(
@@ -891,10 +910,14 @@ def mlx_target(repo, language_only, scratch):
     # the engine names a tower's (vision_prefixes). A tower in a shard of its
     # own is not the target's (an OptiQ checkpoint keeps it in a
     # subdirectory).
-    tower = tuple(checked["vision_prefixes"])
-    shards = _weight_files(repo, exclude=tower)
-    headers = safetensors_headers(repo, shards, scratch)
-    check_headers("mlx-affine", config, headers)
+    tower = () if fitq else tuple(checked["vision_prefixes"])
+    shards = [fitq] if fitq else _weight_files(repo, exclude=tower)
+    headers = (
+        fitq_headers(repo, fitq, scratch)
+        if fitq
+        else safetensors_headers(repo, shards, scratch)
+    )
+    check_headers(target_format, config, headers)
     # Serving text only drops the processor requirement and no other; so does
     # a family without a vision tower, which serves text only.
     vision = not language_only and family.vision
@@ -928,7 +951,7 @@ def mlx_target(repo, language_only, scratch):
             raise models.VisionError(str(error)) from None
         files |= {"vision/" + n: n for n in shards}
     target = Target(
-        "mlx-affine",
+        target_format,
         vision_format,
         config,
         headers,
@@ -1062,6 +1085,24 @@ def _weight_files(repo, prefix="", exclude=None):
             "checkpoint has missing or unsupported shards: " + ", ".join(unusable)
         )
     return names
+
+
+def fitq_headers(repo, name, scratch):
+    directory = Path(tempfile.mkdtemp(prefix="headers-", dir=scratch))
+    with repo.open(name, block_size=1 << 16) as stream:
+        prefix = stream.read(16)
+        size = int.from_bytes(prefix[8:], "little")
+        if (
+            len(prefix) != 16
+            or prefix[:8] != b"FITQ\x01\x00\x00\x00"
+            or not (0 < size <= 100_000_000 and (size + 16) % 64 == 0)
+        ):
+            raise models.ModelError(f"invalid FITQ header in {name}")
+        header = stream.read(size)
+        if len(header) != size:
+            raise models.ModelError(f"truncated FITQ header in {name}")
+    (directory / name).write_bytes(prefix + header)
+    return directory
 
 
 def _safetensors_header(repo, name):

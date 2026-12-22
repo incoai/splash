@@ -1,5 +1,6 @@
 #include "model/SafetensorsCheckpoint.hpp"
 #include "Checked.hpp"
+#include "model/FitqCheckpoint.hpp"
 #include "model/WeightStore.hpp"
 
 #import <Foundation/Foundation.h>
@@ -179,12 +180,24 @@ struct SafetensorsCheckpoint::Impl {
   TensorIndex tensors;
   std::map<std::string, OqhProjection, std::less<>> projections;
   SourceContents contents = SourceContents::Files;
+  std::unique_ptr<FitqCheckpoint> fitq;
 };
 
 SafetensorsCheckpoint::SafetensorsCheckpoint(const std::filesystem::path &directory, SourceContents contents,
-                                             const OqhManifest *manifest)
+                                             const OqhManifest *manifest, bool fitq)
     : impl_(std::make_unique<Impl>()) {
   impl_->contents = contents;
+  if (fitq) {
+    std::filesystem::path path;
+    for (const auto &entry : std::filesystem::directory_iterator(directory)) {
+      if (entry.path().extension() != ".fitq") continue;
+      if (!path.empty()) throw WeightStoreError("expected one FITQ checkpoint in " + directory.string());
+      path = entry.path();
+    }
+    if (path.empty()) throw WeightStoreError("no FITQ checkpoint in " + directory.string());
+    impl_->fitq = std::make_unique<FitqCheckpoint>(path, contents);
+    return;
+  }
   @autoreleasepool {
     uint64_t metadataBytes = 0;
     for (const auto &path : shardPaths(directory)) {
@@ -245,7 +258,10 @@ SafetensorsCheckpoint::~SafetensorsCheckpoint() = default;
 
 bool SafetensorsCheckpoint::holdsValues() const noexcept { return impl_->contents == SourceContents::Files; }
 
+const FitqCheckpoint *SafetensorsCheckpoint::fitq() const noexcept { return impl_->fitq.get(); }
+
 const SourceTensor *SafetensorsCheckpoint::find(std::string_view name) const noexcept {
+  if (impl_->fitq) return impl_->fitq->find(name);
   const auto found = impl_->tensors.find(name);
   return found == impl_->tensors.end() ? nullptr : &found->second;
 }
@@ -259,11 +275,15 @@ const OqhProjection *SafetensorsCheckpoint::oqh(std::string_view module) const n
   return found == impl_->projections.end() ? nullptr : &found->second;
 }
 std::vector<std::string> SafetensorsCheckpoint::names(std::string_view prefix) const {
+  if (impl_->fitq) return impl_->fitq->names(prefix);
   std::vector<std::string> result;
   for (auto it = impl_->tensors.lower_bound(prefix); it != impl_->tensors.end() && it->first.starts_with(prefix); ++it)
     result.push_back(it->first);
   return result;
 }
-void SafetensorsCheckpoint::checkUnchanged() const { for (const auto &source : impl_->files) source->checkUnchanged(); }
+void SafetensorsCheckpoint::checkUnchanged() const {
+  if (impl_->fitq) impl_->fitq->checkUnchanged();
+  for (const auto &source : impl_->files) source->checkUnchanged();
+}
 
 } // namespace splash::model

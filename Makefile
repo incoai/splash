@@ -331,6 +331,8 @@ ENGINE_CPP_SOURCES := \
 	runtime/model/WeightImages.cpp \
 	runtime/model/GgufPreparation.cpp \
 	runtime/model/OqhImage.cpp \
+	runtime/model/FitqImage.cpp \
+	runtime/model/FitqRows.cpp \
 	runtime/model/SlotRecycler.cpp \
 	runtime/model/ExpertStore.cpp \
 	runtime/model/StepCosts.cpp \
@@ -375,6 +377,7 @@ ENGINE_MM_SOURCES := \
 	runtime/ane/Handoff.mm \
 	runtime/ane/Program.mm \
 	runtime/model/SafetensorsCheckpoint.mm \
+	runtime/model/FitqCheckpoint.mm \
 	runtime/model/ModelDescriptor.mm \
 	runtime/engine/ThermalState.mm \
 	runtime/engine/RuntimeResources.mm \

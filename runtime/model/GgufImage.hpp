@@ -11,6 +11,7 @@
 #include <bit>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string>
@@ -19,6 +20,7 @@
 #include <vector>
 
 #include "Bfloat16.hpp"
+#include "model/FitqCheckpoint.hpp"
 #include "model/GgufFile.hpp"
 #include "model/GgufImageLayout.hpp"
 #include "model/OqhImage.hpp"
@@ -191,6 +193,7 @@ struct TensorRows {
   uint64_t first = 0; // the source row of image row 0
   uint32_t windows = 1;
   uint32_t window = 0;
+  std::shared_ptr<const FitqMatrix> fitq{};
 
   [[nodiscard]] uint64_t imageRowBytes() const noexcept { return rowBytes / windows; }
 };
@@ -269,6 +272,13 @@ struct StreamedRows final {
   uint32_t format = 0; // its GGUF_FMT_*
   uint64_t columns = 0;
 };
+struct FitqExpertSection final {
+  std::string name;
+  std::vector<FitqMatrix> matrices;
+  FitqExpertImage layout;
+  uint64_t words, signs, scales;
+};
+
 struct Image {
   std::string name; // layer-N.bin, head.bin, embedding.bin, a family's table's (ple.bin)
   std::string magic; // kGgufImageMagic
@@ -279,6 +289,7 @@ struct Image {
   std::vector<Copy> copies;
   std::vector<Repack> repacks;
   std::vector<OqhSection> trellis;
+  std::vector<FitqExpertSection> fitqExperts;
   // A MoE layer's routed experts, when they stream: then not in the image.
   std::optional<StreamedExperts> experts;
   // Its bytes with its routed experts in it, which its record declares
@@ -481,6 +492,7 @@ public:
   // The same rows of each expert, in 16 x 16 FITQ tiles, without a GGUF repack.
   void trellis(const std::string &name, const OqhProjection &source, uint32_t first, uint32_t rows,
                bool routed = false);
+  void fitqExperts(const std::string &name, std::span<const FitqMatrix> matrices, uint32_t first, uint32_t rows);
   // A layer's routed experts' projection of experts * N rows, gate, up and
   // down in this order: as planes() and repack() lay out a tensor, or, when
   // the builder streams experts, a repack of no image section, which

@@ -269,6 +269,7 @@ inline void moe_gguf_gate_up_tile(device bfloat *input, device const MoeTileDesc
   const uint t = moe_first_tile(tile_count, p.tiles) + group.y;
   if (t >= moe_end_tile(tile_count, p.tiles)) return;
   const MoeTileDescriptor tile = tiles[t];
+  if (!moe_expert_in_range(p.tiles, tile.expert, p.experts)) return;
   const bool up = simd_group == 1;
   const MoeGateUpWeights w = moe_gate_up_weights<Tables, Shared>(tile, gsw0, gsw1, gsmeta, usw0, usw1, usmeta, slots,
                                                                  expert_scales, p, chunks, simd_lane, simd_group, tl);

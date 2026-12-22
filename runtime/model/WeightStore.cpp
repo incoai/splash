@@ -172,6 +172,15 @@ ops::QuantizedSegment readTrellis(WeightFile &file, const GgufTensorDescriptor &
 ops::QuantizedSegment readQuantizedSegment(WeightFile &file, std::string_view label, uint32_t experts) {
     const GgufTensorDescriptor d = readGgufDescriptor(file, label);
     if (d.type == kOqhImageType) return readTrellis(file, d, experts, label);
+    if (d.type == kFitqExpertImageType) {
+        if (!validFitqExpertDescriptor(d, experts))
+            throw WeightStoreError("inconsistent FITQ expert descriptor: " + std::string(label));
+        auto words = file.section(d.plane0Bytes, std::string(label) + "-words");
+        auto signs = file.section(d.plane1Bytes, std::string(label) + "-signs");
+        auto scales = file.section(d.metaTotalBytes, std::string(label) + "-scales");
+        return ops::QuantizedSegment::trellis(d.p0, d.metaBytes, d.metaGroups, d.outputSize, d.inputSize,
+                                              std::move(words), std::move(signs), std::move(scales), experts);
+    }
     // F32 or BF16 values as stored, which no meta unit describes (a GGUF's F32
     // alpha/beta, its QSA indexer); a repacked BF16 tensor has planes.
     if (d.type == ggml::kF32 || (d.type == ggml::kBF16 && !d.metaGroups)) return readFloatRows(file, d, label);

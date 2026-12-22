@@ -51,10 +51,15 @@ void validate(const BlockMoeWeights &weights, MoeShape shape) {
   if (weights.stream)
     requireBytes(weights.loadSlotTable, uint64_t{shape.experts} * sizeof(uint32_t), "MoE load slot table");
   const bool trellis = weights.gate.routed.isTrellis();
+  if (weights.stream && trellis &&
+      (!weights.gate.routed.trellisCode || !weights.up.routed.trellisCode || !weights.down.routed.trellisCode))
+    throw std::invalid_argument("Mixed-code trellis experts require resident weights");
   if (trellis && (weights.slots < shape.experts || shape.sharedSlices != 1 ||
                   shape.router != MoeRouter::Softmax || !shape.sharedGate || shape.gateSoftcap || shape.upSoftcap))
     throw std::invalid_argument("Trellis MoE requires slots for a full layer and one gated shared expert");
   const Layout layout = trellis ? Layout::Trellis : Layout::Planes;
+  const bool trellisShared = trellis && weights.gate.shared.isTrellis();
+  const Layout sharedLayout = trellisShared ? Layout::Trellis : Layout::Planes;
   for (const auto &[projection, expertName, sharedName, output, input] :
        {std::tuple{&weights.gate, "MoE expert gate", "MoE shared gate", intermediate, hidden},
         std::tuple{&weights.up, "MoE expert up", "MoE shared up", intermediate, hidden},
@@ -62,8 +67,8 @@ void validate(const BlockMoeWeights &weights, MoeShape shape) {
     const auto &[routed, shared] = *projection;
     requireShape(routed, uint64_t{weights.slots} * output, input, layout, expertName);
     if (!shape.sharedSlices) continue;
-    requireShape(shared, uint64_t{shape.sharedSlices} * output, input, layout, sharedName);
-    if (trellis) {
+    requireShape(shared, uint64_t{shape.sharedSlices} * output, input, sharedLayout, sharedName);
+    if (trellisShared) {
       requireTrellis(shared, shape.sharedSlices, sharedName);
     } else {
       requireSegmentPlanes(shared, sharedName);
@@ -79,7 +84,7 @@ void validate(const BlockMoeWeights &weights, MoeShape shape) {
         gate.shared.rotIn != up.shared.rotIn)
       throw std::invalid_argument("Trellis MoE gate and up take one input rotation and code an expert");
     // (requireTrellis checks each tensor's block.)
-    if (gate.routed.rotIn != gate.shared.rotIn || down.routed.rotIn != down.shared.rotIn)
+    if (trellisShared && (gate.routed.rotIn != gate.shared.rotIn || down.routed.rotIn != down.shared.rotIn))
       throw std::invalid_argument("Trellis MoE routed and shared experts take one rotation block a pass");
     if (hidden % TRELLIS_OUTPUT_BLOCK || intermediate % TRELLIS_OUTPUT_BLOCK)
       throw std::invalid_argument("Trellis MoE experts take whole output blocks");
@@ -187,14 +192,16 @@ void addExperts(metal::CommandGraph &graph, const MoeBuffers &buffers, const Blo
   const size_t downOffset = range == MOE_TILES_LOADED     ? offsetof(MoeTileCount, loaded_down_grid)
                             : range == MOE_TILES_RESIDENT ? offsetof(MoeTileCount, resident_down_grid)
                                                           : offsetof(MoeTileCount, down_grid);
-  const metal::IndirectGrid gateUpGrid{scratch.tileCount, gateUpOffset};
-  const metal::IndirectGrid downGrid{scratch.tileCount, downOffset};
+  const bool sharedOnly = range == MOE_TILES_SHARED;
+  const metal::IndirectGrid gateUpGrid = sharedOnly ? metal::IndirectGrid{} : metal::IndirectGrid{scratch.tileCount, gateUpOffset};
+  const metal::IndirectGrid downGrid = sharedOnly ? metal::IndirectGrid{} : metal::IndirectGrid{scratch.tileCount, downOffset};
   const uint32_t floorSlots = weights.chunks.floorSlots(), chunkSlots = weights.chunks.chunkSlots();
   const uint32_t hidden = shape.hiddenSize;
   const uint32_t intermediate = shape.expertIntermediateSize;
   // A block without a shared expert binds its slot table in the shared
   // planes' slots and decodes its routed formats alone.
   const auto sharedOf = [&](const BlockExpertProjection &p) {
+    if (sharedOnly) return BlockExpertProjection{p.shared, p.shared};
     if (shape.sharedSlices) return p;
     return BlockExpertProjection{p.routed, QuantizedSegment::planes(p.routed.formatId, 0, p.routed.inputSize, slots,
                                                                     slots, slots)};
@@ -342,15 +349,16 @@ void addTrellisExperts(metal::CommandGraph &graph, const MoeBuffers &buffers, co
   const uint32_t tiles = plan.maximumTiles(), tileRows = plan.tileRows();
   const uint32_t floorSlots = weights.chunks.floorSlots(), chunkSlots = weights.chunks.chunkSlots();
   const uint64_t rows = trellisGroupedRows(shape, plan.rows(), tileRows);
+  const uint32_t range = weights.gate.shared.isTrellis() ? MOE_TILES_ALL : MOE_TILES_ROUTED;
   const auto sumsOffset = [&](uint32_t k) { return static_cast<uint32_t>((rows * k * 2 + 15) / 16 * 16); };
   const auto rotate = [&](const metal::MetalBuffer &input, const BlockExpertProjection &p, uint32_t projection,
                           uint32_t source) {
     const uint32_t k = p.routed.inputSize, block = p.routed.rotIn;
     graph.add("moe_trellis_rotate_b" + std::to_string(block),
-              {input, scratch.tileDescriptors, scratch.tileCount, scratch.groupedRoutes, slots, p.shared.plane1,
+              {input, scratch.tileDescriptors, scratch.tileCount, scratch.groupedRoutes, slots, p.shared.plane1Slot(),
                scratch.groupedInput},
               MoeTrellisRotateParams{k, p.shared.outputSize, shape.experts, floorSlots, chunkSlots, projection,
-                                     MOE_TILES_ALL, shape.routesPerToken(), source, sumsOffset(k)},
+                                     range, shape.routesPerToken(), source, sumsOffset(k)},
               {k / block, tiles, tileRows}, {trellis_rotation_threads(block), 1, 1});
     graph.addresses(weights.chunks.planes());
   };
@@ -365,15 +373,15 @@ void addTrellisExperts(metal::CommandGraph &graph, const MoeBuffers &buffers, co
     const uint32_t n = p.shared.outputSize, tensors = projection == 0 ? 2 : 1;
     graph.add(kernel,
               {scratch.groupedInput, scratch.tileDescriptors, scratch.tileCount, slots, weights.expertScales,
-               p.shared.plane0, p.shared.plane1, p.shared.meta, second.shared.plane0, second.shared.plane1,
+               p.shared.plane0, p.shared.plane1Slot(), p.shared.meta, second.shared.plane0, second.shared.plane1Slot(),
                second.shared.meta, output},
               MoeTrellisPassParams{p.routed.inputSize, n, shape.experts, p.routed.trellisCode, p.shared.trellisCode,
-                                   floorSlots, chunkSlots, MOE_TILES_ALL, p.routed.rotIn,
+                                   floorSlots, chunkSlots, range, p.routed.rotIn,
                                    sumsOffset(p.routed.inputSize), projection},
               {uint64_t{tensors} * n / TRELLIS_OUTPUT_BLOCK, tiles, 1}, metal::IndirectGrid{scratch.tileCount, grid},
               {wide ? MOE_TRELLIS_WIDE_THREADS : moe_trellis_threads(tileRows, staged), 1, 1});
-    const std::array<uint32_t, 3> codes =
-        passFormats<3>({p.routed.trellisCode, p.shared.trellisCode, p.shared.trellisCode});
+    const uint32_t shared = range == MOE_TILES_ALL ? p.shared.trellisCode : p.routed.trellisCode;
+    const auto codes = passFormats<3>({p.routed.trellisCode, shared, shared});
     graph.specialize(
         {{GGUF_CONSTANT_FORMAT0, codes[0]}, {GGUF_CONSTANT_FORMAT1, codes[1]}, {GGUF_CONSTANT_FORMAT2, codes[2]}});
     graph.addresses(weights.chunks.planes());
@@ -527,6 +535,15 @@ void MoE::addExpertOutputs(metal::CommandGraph &graph, const MoeBuffers &buffers
   const MoeGroupParams group = groupParams(plan, weights, buffers);
   if (weights.gate.routed.isTrellis()) {
     addTrellisExperts(graph, buffers, weights, plan);
+    if (!weights.gate.shared.isTrellis()) {
+      // The shared expert's original-basis pass reuses the scratch after
+      // the routed trellis down pass has consumed its rotated rows.
+      addGather(graph, buffers, plan);
+      MoeGroupParams shared = group;
+      shared.gate_up_columns = plan.shape().expertIntermediateSize / GGUF_STAGED_COLUMNS;
+      shared.down_columns = plan.shape().hiddenSize / GGUF_TILE_COLUMNS;
+      addExperts(graph, buffers, weights, weights.slotTable, plan, shared, MOE_TILES_SHARED);
+    }
   } else if (weights.stream) {
     addExperts(graph, buffers, weights, weights.loadSlotTable, plan, group, MOE_TILES_LOADED);
   } else if (plan.configuration().int8Passes) {
@@ -658,6 +675,8 @@ ExpertChunks ExpertChunks::of(std::vector<metal::MetalBuffer> planes, uint32_t f
   uint32_t z = 0;
   for (const auto &[routed, name] : {std::tuple{&gate, "gate"}, std::tuple{&up, "up"}, std::tuple{&down, "down"}}) {
     if (routed->isTrellis()) {
+      if (!routed->trellisCode && count != 1)
+        throw std::invalid_argument("Mixed-code trellis experts require a single resident chunk");
       if (!routed->outputSize || routed->outputSize % slots)
         throw std::invalid_argument("Trellis expert rows do not fill whole slots");
       for (uint64_t chunk = 0; chunk < count && held(chunk); ++chunk) {
