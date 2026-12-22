@@ -33,6 +33,11 @@ inline constexpr uint32_t gguf_fragment_simdgroups(uint32_t rows) {
 #define GGUF_DECODE_RESIDUAL 1u
 #define GGUF_DECODE_UP_WITH_GATE 2u
 #define GGUF_DECODE_FLOAT32 3u
+#define GGUF_DECODE_HYPER_MIX 4u
+#define GGUF_DECODE_HYPER_LOW_TABLE 5u
+// The hyper-connection mix's register tile: a stream's columns a threadgroup, in two simdgroups a stream.
+#define GGUF_REGISTER_MIX_COLUMNS 32u
+#define GGUF_REGISTER_MIX_THREADS 256u
 // Whether the int8 prefill tile of looked-up codes loads the next 32 inputs' activations beside its products.
 #define GGUF_CONSTANT_PREFILL_INT8_AHEAD 5
 // The simdgroups that share a tile, each a part of its inputs, or two its gate and its up, and whether a last tile of
@@ -252,8 +257,9 @@ struct GgufDecodeParams {
   uint32_t splits;      // K partitions; 1 = no cross-threadgroup reduction
   uint32_t out_stride;  // columns of a destination row
   uint32_t out_offset;  // first destination column of the tensor
+  uint32_t next_table;  // the hyper-connection mix (_u): 1 = it also writes the next plan's table
 };
-static_assert(sizeof(GgufDecodeParams) == 16, "GGUF decode parameters are 16 bytes on both sides");
+static_assert(sizeof(GgufDecodeParams) == 20, "GGUF decode parameters are 20 bytes on both sides");
 
 // Up to three column segments of any formats in one dispatch, tiles in segment order.
 struct GgufDecodeFusedParams {

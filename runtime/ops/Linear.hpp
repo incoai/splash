@@ -329,6 +329,10 @@ struct LinearBuffers final {
   metal::MetalBuffer residual;
   metal::MetalBuffer gateScratch;
   LinearScratch scratch{};
+  // The table and sums that a register plan's HyperLow or HyperMix epilogue writes for the next plan, apart from the
+  // scratch table that the plan reads.
+  metal::MetalBuffer nextTable{};
+  metal::MetalBuffer nextSums{};
   // A plan that reads a table prepares one unless this describes its input.
   PreparedInput prepared{};
 };
@@ -384,11 +388,16 @@ public:
                                        FloatOutput destination);
   [[nodiscard]] static LinearPlan plan(LinearWorkload workload, LinearConfig config, const Projection &projection);
   // Whether a plain plan can take the HyperLow epilogue, which is planned like it and so keeps the bits of its sums.
-  [[nodiscard]] static bool takesHyperLow(const LinearPlan &plan, const Projection &projection) noexcept;
+  // The register tile takes it of one segment, where the up projection reads a table (`next`), and writes that alone.
+  [[nodiscard]] static bool takesHyperLow(const LinearPlan &plan, const Projection &projection,
+                                          LinearInput next = LinearInput::Plain) noexcept;
   // The same for HyperMix, which also needs one quantized segment of whole rows and whole 64-column tiles a stream.
-  [[nodiscard]] static bool takesHyperMix(const LinearPlan &plan, const Projection &projection) noexcept;
+  // The register tile also writes the table of the plan that reads the mix, where that takes one (`next`).
+  [[nodiscard]] static bool takesHyperMix(const LinearPlan &plan, const Projection &projection,
+                                          LinearInput next = LinearInput::Plain) noexcept;
   // Empty where no tile takes the fused epilogue, so that the mix needs a dispatch of its own.
-  [[nodiscard]] std::optional<LinearPlan> hyperMixPlan(const Projection &up, uint32_t rows) const;
+  [[nodiscard]] std::optional<LinearPlan> hyperMixPlan(const Projection &up, uint32_t rows,
+                                                       LinearInput next = LinearInput::Plain) const;
   // Returns what the scratch table holds afterwards. A LoRA update is added to the base plan's fp32 sums before the
   // epilogue, so the result rounds once. Only a gate/up plan takes `gate`.
   PreparedInput add(metal::CommandGraph &graph, LinearBuffers buffers,
