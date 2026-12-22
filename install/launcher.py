@@ -870,8 +870,8 @@ def parse_args(argv=None):
     model.add_argument(
         "--lora",
         type=_local_path,
-        metavar="DIR",
-        help="local PEFT LoRA adapter directory for a Hub or local model, "
+        metavar="PATH",
+        help="local GGUF LoRA file or PEFT LoRA adapter directory for a Hub or local model, "
         "applied at runtime without changing its weights",
     )
     model.add_argument(

@@ -1,4 +1,5 @@
 #include "ops/MoE.hpp"
+#include "metal/abi/Lora.h"
 
 #include "metal/abi/ExecutionGeometry.h"
 #include "metal/abi/Gguf.h"
@@ -534,6 +535,15 @@ void MoE::addExpertOutputs(metal::CommandGraph &graph, const MoeBuffers &buffers
   } else {
     addGather(graph, buffers, plan);
     addExperts(graph, buffers, weights, weights.slotTable, plan, group, MOE_TILES_ALL);
+  }
+  if (weights.routedDownLora) {
+    const IndexedLora &lora = weights.routedDownLora;
+    const MoeShape shape = plan.shape();
+    const MoeScratch &scratch = buffers.scratch;
+    graph.add("lora_expert_down", {scratch.expertIntermediate, scratch.tileDescriptors, scratch.tileCount,
+                                   lora.a, lora.b, weights.expertScales, scratch.expertOutput},
+              LoraExpertParams{shape.experts, shape.expertIntermediateSize, shape.hiddenSize, lora.rank, lora.scale},
+              {plan.tileRows(), plan.maximumTiles(), 1}, {256, 1, 1});
   }
 }
 

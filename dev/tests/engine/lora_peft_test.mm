@@ -41,12 +41,14 @@
 #include "SyntheticModels.hpp"
 #include "TestBuffers.hpp"
 #include "TestFiles.hpp"
+#include "TestGguf.hpp"
 #include "TestStderr.hpp"
 #include "engine/Bootstrap.hpp"
 #include "engine/MemoryAudit.hpp"
 #include "engine/MemoryPlan.hpp"
 #include "engine/RuntimeResources.hpp"
 #include "metal/CommandGraph.hpp"
+#include "metal/abi/Lora.h"
 #include "metal/MetalBackend.hpp"
 #include "model/LoraAdapter.hpp"
 #include "model/ModelFactory.hpp"
@@ -56,6 +58,7 @@
 #include "model/QwenTarget.hpp"
 #include "model/WeightStore.hpp"
 #include "ops/Linear.hpp"
+#include "ops/Embedding.hpp"
 #include "ops/MoE.hpp"
 
 #include <dispatch/dispatch.h>
@@ -1059,6 +1062,192 @@ void formats(MetalBackend &backend, const std::vector<uint32_t> &only) {
   section("PEFT's y = W x + s B (A x), every format, decode and prefill rows");
 }
 
+// A llama.cpp GGUF adapter uses the base tensor names and the converted
+// GDN head order. Exercise the same numerical oracle as the PEFT loader.
+void ggufAdapter(MetalBackend &backend) {
+  namespace g = test::gguf;
+  const test::TemporaryDirectory root("splash-lora-gguf");
+  auto layer = makeLayer(backend, Q4K, false);
+  Adapter adapter = randomAdapter(*layer, 32, 64, false, Dtype::BF16, 0.7);
+  adapter.beta.scale = adapter.alpha / adapter.betaRank;
+  const Updated base = withoutUpdates(*layer);
+  const std::vector<Module> modules = adapter.modules();
+  const std::vector<std::string> names = {"blk.0.attn_q", "blk.0.attn_v", "blk.0.attn_output", "blk.0.ffn_gate",
+      "blk.0.ffn_up", "blk.0.ffn_down", "blk.1.attn_qkv", "blk.1.attn_gate", "blk.1.ssm_beta",
+      "blk.1.ssm_alpha", "blk.1.ssm_out", "blk.2.ssm_out", "output"};
+  std::vector<g::Tensor> tensors;
+  for (size_t i = 0; i < modules.size(); ++i) {
+    const Module &m = modules[i];
+    const uint32_t rank = static_cast<uint32_t>(m.a.size() / m.in);
+    std::vector<float> a = m.a, b = m.b;
+    // Emulate the GGUF converter: V heads within each group are tiled by
+    // value index first, then key head. Q and K rows remain unchanged.
+    if (i >= 6 && i <= 11) {
+      const uint32_t perKey = kGdnHeads.valueHeads / kGdnHeads.keyHeads;
+      const uint32_t head = i == 8 || i == 9 ? 1 : kGdnHeads.headDimension;
+      const uint32_t first = i == 6 ? m.out - kGdnHeads.valueHeads * head : 0;
+      for (uint32_t key = 0; key < kGdnHeads.keyHeads; ++key) {
+        for (uint32_t value = 0; value < perKey; ++value) {
+          for (uint32_t j = 0; j < head; ++j) {
+            const uint32_t from = (key * perKey + value) * head + j;
+            const uint32_t to = (value * kGdnHeads.keyHeads + key) * head + j;
+            if (i == 10 || i == 11) {
+              for (uint32_t row = 0; row < rank; ++row) a[row * m.in + to] = m.a[row * m.in + from];
+            } else {
+              std::copy_n(m.b.begin() + uint64_t{first + from} * rank, rank,
+                          b.begin() + uint64_t{first + to} * rank);
+            }
+          }
+        }
+      }
+    }
+    const Dtype dtype = i == 0 ? Dtype::F16 : i % 2 ? Dtype::BF16 : Dtype::F32;
+    const uint32_t type = dtype == Dtype::BF16 ? model::ggml::kBF16 : dtype == Dtype::F16 ? model::ggml::kF16 : model::ggml::kF32;
+    g::Tensor ta{names[i] + ".weight.lora_a", {m.in, rank}, type, {}},
+        tb{names[i] + ".weight.lora_b", {rank, m.out}, type, {}};
+    if (i == 0) {
+      ta.type = model::ggml::kQ8_0;
+      constexpr float scale = 1.0f / 512;
+      for (size_t first = 0; first < a.size(); first += 32) {
+        g::append(ta.data, f2h(scale));
+        for (size_t j = first; j < first + 32; ++j) {
+          const int8_t code = static_cast<int8_t>(std::clamp(std::round(a[j] / scale), -127.f, 127.f));
+          g::append(ta.data, code);
+          adapter.q.a[j] = scale * code;
+        }
+      }
+    } else {
+      for (float v : a) appendValue(ta.data, dtype, v);
+    }
+    for (size_t j = 0; j < b.size(); ++j) {
+      appendValue(tb.data, dtype, b[j]);
+      if (i == 0) adapter.q.b[j] = rounded(dtype, b[j]);
+    }
+    tensors.push_back(std::move(ta));
+    tensors.push_back(std::move(tb));
+  }
+  const std::vector<g::Key> metadata = {g::stringKey("general.type", "adapter"),
+      g::stringKey("general.architecture", "qwen35"), g::stringKey("adapter.type", "lora"),
+      g::float32Key("adapter.lora.alpha", float(adapter.alpha))};
+  const fs::path path = root.path() / "adapter.gguf";
+  test::writeFile(path, g::file(metadata, tensors));
+  const model::LoraAdapterLayout layout = model::loraAdapterLayout(root.path());
+  const uint64_t planned = model::loraAdapterBytes(root.path(), layout, layerShapes());
+  const uint64_t before = backend.memoryStats().allocatedBytes;
+  model::attachLoraAdapter(backend, targets(*layer), root.path(), layout, layer->weights, false, kGdnHeads);
+  const uint64_t allocated = backend.memoryStats().allocatedBytes - before;
+  if (!planned || allocated < planned || allocated > planned + 16384 || layer->weights.actualAllocatedBytes != allocated)
+    fail("GGUF LoRA memory sizing");
+  const Updated updated = copies(*layer);
+  std::map<std::string, Tally> total;
+  std::vector<std::string> paths;
+  checkRows(backend, Linear(backend.capabilities(), Int8Activations::On, StepKind::Decode),
+            *layer, updated, base, adapter, 3, 0, "GGUF LoRA decode", total, paths);
+  checkRows(backend, Linear(backend.capabilities(), Int8Activations::On, StepKind::Prefill),
+            *layer, updated, base, adapter, 37, 0, "GGUF LoRA prefill", total, paths);
+  tensors.pop_back();
+  test::writeFile(path, g::file(metadata, tensors));
+  try {
+    static_cast<void>(model::loraAdapterBytes(root.path(), layout, layerShapes()));
+    fail("GGUF LoRA accepted a missing B matrix");
+  } catch (const model::WeightStoreError &) {
+  }
+  section("GGUF LoRA adapter loading, head order and inference");
+}
+
+// GGUF expert factors are batched by expert; token A is transposed for
+// gathering. Verify both use the adapter's own rank and legacy alpha key.
+void ggufIndexedAdapter(MetalBackend &backend) {
+  namespace g = test::gguf;
+  constexpr uint32_t hidden = 64, inputs = 32, experts = 2, rank = 2, vocabulary = 4;
+  const test::TemporaryDirectory root("splash-gguf-lora-indexed");
+  const std::vector<g::Key> metadata{g::stringKey("general.type", "adapter"),
+      g::stringKey("general.architecture", "qwen4exp"), g::stringKey("adapter.type", "lora"),
+      g::float32Key("adapter.lora_alpha", 4.0f)};
+  std::vector<g::Tensor> tensors;
+  const auto add = [&](std::string name, std::vector<uint64_t> dims, const std::vector<float> &data) {
+    g::Tensor tensor{std::move(name), std::move(dims), model::ggml::kF32, {}};
+    for (float value : data) g::append(tensor.data, value);
+    tensors.push_back(std::move(tensor));
+  };
+  std::vector<float> a(experts * rank * inputs), b(experts * hidden * rank);
+  a[0] = 1; a[inputs + 1] = 2;
+  a[rank * inputs] = 2; a[(rank + 1) * inputs + 1] = 3;
+  b[0] = b[1] = b[hidden * rank] = b[hidden * rank + 1] = 1;
+  add("blk.0.ffn_down_exps.weight.lora_a", {inputs, rank, experts}, a);
+  add("blk.0.ffn_down_exps.weight.lora_b", {rank, hidden, experts}, b);
+  add("token_embd.weight.lora_a", {rank, vocabulary}, {0, 0, 1, 2, 3, 4, 5, 6});
+  add("token_embd.weight.lora_b", {rank, hidden}, std::vector<float>(b.begin(), b.begin() + hidden * rank));
+  add("blk.0.ple_value.weight.lora_a", {inputs, rank}, std::vector<float>(a.begin(), a.begin() + rank * inputs));
+  add("blk.0.ple_value.weight.lora_b", {rank, hidden}, std::vector<float>(b.begin(), b.begin() + hidden * rank));
+  test::writeFile(root.path() / "adapter.gguf", g::file(metadata, tensors));
+
+  model::QwenTargetWeightsBase weights;
+  const std::vector<uint16_t> base(vocabulary * hidden, floatToBf16(1.f));
+  weights.tokenEmbedding = EmbeddingWeights{vocabulary, hidden, StoredRows{upload(backend, base.data(), base.size() * 2),
+                                                                         GGUF_FMT_BF16}};
+  Tensor pleWeights = tensor(backend, FMT_COUNT, hidden, inputs);
+  Projection ple{hidden, inputs, BlockWeights{{pleWeights.segment}}};
+  BlockMoeWeights moe;
+  moe.slots = experts;
+  moe.router.outputSize = experts;
+  moe.down.routed.outputSize = experts * hidden;
+  moe.down.routed.inputSize = inputs;
+  std::array<model::LoraLayerTargets, 1> layers{};
+  layers[0].moe = &moe;
+  layers[0].pleValue = &ple;
+  const auto layout = model::loraAdapterLayout(root.path());
+  const auto shapes = model::loraTargetShapes(layers, weights.logitsProjection, false, {}, &weights.tokenEmbedding);
+  const uint64_t planned = model::loraAdapterBytes(root.path(), layout, shapes);
+  model::attachLoraAdapter(backend, layers, root.path(), layout, weights, false, {});
+  if (layout.alpha != 4.0 || !ple.lora || !moe.routedDownLora || !weights.tokenEmbedding.lora ||
+      weights.actualAllocatedBytes < planned || weights.actualAllocatedBytes > planned + 16384) {
+    fail("GGUF indexed adapter layout or allocation");
+    return;
+  }
+
+  const std::array<uint32_t, 2> tokenIds{1, 3};
+  MetalBuffer tokens = upload(backend, tokenIds.data(), sizeof(tokenIds));
+  for (const auto element : {FloatOutput::BFloat16, FloatOutput::Float32}) {
+    MetalBuffer result = test::sharedBuffer(backend, tokenIds.size() * hidden * elementBytes(element));
+    CommandGraph graph;
+    Embedding::add(graph, tokens, weights.tokenEmbedding, result, tokenIds.size(), element);
+    static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
+    for (uint32_t row = 0; row < tokenIds.size(); ++row)
+      for (uint32_t channel = 0; channel < hidden; ++channel) {
+        const uint32_t index = row * hidden + channel;
+        const float actual = element == FloatOutput::Float32 ? static_cast<float *>(result.contents())[index]
+                            : bf16ToFloat(static_cast<uint16_t *>(result.contents())[index]);
+        const float expected = channel == 0 ? (row == 0 ? 7.f : 23.f) : 1.f;
+        if (actual != expected) fail("GGUF embedding LoRA");
+      }
+  }
+  std::vector<uint16_t> x(3 * inputs, 0), y(3 * hidden, floatToBf16(1.f));
+  for (uint32_t row = 0; row < 3; ++row) {
+    x[row * inputs] = floatToBf16(3.f);
+    x[row * inputs + 1] = floatToBf16(4.f);
+  }
+  const std::array<MoeTileDescriptor, 3> tiles{{{1, 1, 0}, {0, 1, 1}, {experts, 1, 2}}};
+  MoeTileCount count{};
+  count.tiles = tiles.size();
+  const std::array<float, 3 * experts> scales{1, 1, 1, 1, 1, 0.5f};
+  const IndexedLora &update = moe.routedDownLora;
+  MetalBuffer result = upload(backend, y.data(), y.size() * 2);
+  CommandGraph graph;
+  graph.add("lora_expert_down", {upload(backend, x.data(), x.size() * 2), upload(backend, tiles.data(), sizeof(tiles)),
+                                 upload(backend, &count, sizeof(count)), update.a, update.b,
+                                 upload(backend, scales.data(), sizeof(scales)), result},
+            LoraExpertParams{experts, inputs, hidden, update.rank, update.scale}, {2, 4, 1}, {256, 1, 1});
+  static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
+  for (uint32_t row = 0; row < 3; ++row)
+    for (uint32_t channel = 0; channel < hidden; ++channel) {
+      const float expected = channel == 0 && row < 2 ? (row == 0 ? 19.f : 23.f) : 1.f;
+      if (bf16ToFloat(static_cast<uint16_t *>(result.contents())[row * hidden + channel]) != expected)
+        fail("GGUF routed expert LoRA");
+    }
+  section("GGUF expert and embedding updates, PLE attachment and memory sizing");
+}
+
 // A zero adapter must take the same plans as the original model, including the paired SwiGLU path.
 void zero(MetalBackend &backend) {
   const Linear decode(backend.capabilities(), Int8Activations::On, StepKind::Decode);
@@ -1727,6 +1916,48 @@ void muse(MetalBackend &backend) {
   section("Muse Glimmer: every module of a small one, its gates a module of their own, decode and prefill rows");
 }
 
+void ggufMuseAdapter(MetalBackend &backend) {
+  namespace g = test::gguf;
+  const test::TemporaryDirectory root("splash-gguf-lora-muse");
+  auto m = makeMuse(backend, root.path(), true);
+  const MuseProjections base = museProjections(*m, 0, false);
+  const MuseAdapter a = randomMuseAdapter(*m, {0}, 16, 32, Dtype::BF16, 0.7,
+                                          {"self_attn.q_proj", "self_attn.k_proj", "self_attn.gate_proj"});
+  std::vector<g::Tensor> tensors;
+  for (const auto &[module, stem] : std::array<std::pair<std::string, std::string>, 3>{{
+      {"self_attn.q_proj", "attn_q"}, {"self_attn.k_proj", "attn_k"}, {"self_attn.gate_proj", "attn_gate"}}}) {
+    const Module &weights = *a.module(museModule(0, module));
+    const uint32_t rank = static_cast<uint32_t>(weights.a.size() / weights.in);
+    const uint32_t head = m->layout.attentionHeadDimension;
+    g::Tensor ta{"blk.0." + stem + ".weight.lora_a", {weights.in, rank}, model::ggml::kBF16, {}},
+        tb{"blk.0." + stem + ".weight.lora_b", {rank, weights.out}, model::ggml::kBF16, {}};
+    for (float v : weights.a) appendValue(ta.data, a.dtype, v);
+    for (uint32_t row = 0; row < weights.out; ++row) {
+      const uint32_t inHead = row % head;
+      const uint32_t from = stem == "attn_gate" ? row : row - inHead + inHead / 2 + (inHead % 2) * (head / 2);
+      for (uint32_t j = 0; j < rank; ++j) appendValue(tb.data, a.dtype, weights.b[from * rank + j]);
+    }
+    tensors.push_back(std::move(ta));
+    tensors.push_back(std::move(tb));
+  }
+  const fs::path dir = root.path() / "lora";
+  fs::create_directory(dir);
+  test::writeFile(dir / "adapter.gguf", g::file({g::stringKey("general.type", "adapter"),
+      g::stringKey("general.architecture", "muse-glimmer"), g::stringKey("adapter.type", "lora"),
+      g::float32Key("adapter.lora.alpha", float(a.alpha))}, tensors));
+  model::LoraAdapterLayout layout = model::loraAdapterLayout(dir);
+  layout.attentionHeadDimension = m->layout.attentionHeadDimension;
+  model::attachLoraAdapter(backend, m->weights(), dir, layout);
+  const MuseProjections updated = museProjections(*m, 0, true);
+  std::map<std::string, Tally> total;
+  std::vector<std::string> paths;
+  checkMuseRows(backend, Linear(backend.capabilities(), Int8Activations::On, StepKind::Decode), *m, a, 0,
+                updated, base, 3, 0, "GGUF Muse decode", total, paths, true);
+  checkMuseRows(backend, Linear(backend.capabilities(), Int8Activations::On, StepKind::Prefill), *m, a, 0,
+                updated, base, 37, 0, "GGUF Muse prefill", total, paths, true);
+  section("GGUF LoRA Muse Glimmer paired query and key rows");
+}
+
 // Tensors and shapes no module of the target takes, each refused whole before the weights load
 // (loraAdapterBytes over the target's shapes) and again at attach, naming what it refuses.
 void refusals(MetalBackend &backend) {
@@ -2127,7 +2358,7 @@ void plan(const char *metallib) {
 int main(int argc, char **argv) {
   @autoreleasepool {
     if (argc < 2) {
-      std::cerr << "usage: lora-peft METALLIB [formats] [zero] [layers] [shared] [muse] [refusals] [plan] "
+      std::cerr << "usage: lora-peft METALLIB [formats] [gguf] [zero] [layers] [shared] [muse] [refusals] [plan] "
                    "[NAME of a format...]\n";
       return 2;
     }
@@ -2140,7 +2371,7 @@ int main(int argc, char **argv) {
       const size_t named = only.size();
       for (uint32_t f = 0; f <= FMT_COUNT; ++f)
         if (formatName(f) == s) only.push_back(f);
-      if (only.size() == named && s != "formats" && s != "zero" && s != "layers" && s != "shared" && s != "muse" &&
+      if (only.size() == named && s != "formats" && s != "gguf" && s != "zero" && s != "layers" && s != "shared" && s != "muse" &&
           s != "refusals" && s != "plan" && s != "negative") {
         std::cerr << "lora-peft: " << s << " is no section and no format\n";
         return 2;
@@ -2158,6 +2389,11 @@ int main(int argc, char **argv) {
         return failures ? 0 : 1;
       }
       if (wants("formats") || !only.empty()) formats(backend, only);
+      if (wants("gguf")) {
+        ggufAdapter(backend);
+        ggufMuseAdapter(backend);
+        ggufIndexedAdapter(backend);
+      }
       if (wants("zero")) zero(backend);
       if (wants("layers")) layers(backend);
       if (wants("shared")) shared(backend);

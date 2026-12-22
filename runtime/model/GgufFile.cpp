@@ -248,6 +248,7 @@ void GgufFile::parse(WeightSource &source, uint32_t file, SourceContents content
     default: skipValue(reader, type, 0); break;
     }
   }
+  if (first) metadataKeys_ = std::move(keys);
   // A power of two of 8 or more, as the GGUF spec requires: the GPU repack
   // reads blocks as words (kernels/shared/gguf_repack.metal).
   const uint64_t alignment = metadata_.unsignedValue("general.alignment").value_or(32);

@@ -71,6 +71,59 @@ kernel void lora_shared_output(device const uint4 *rows [[buffer(0)]], device co
                                device uint4 *grouped [[buffer(2)]], constant MoeCombineParams &p [[buffer(3)]],
                                uint2 pos [[thread_position_in_grid]]) {
   const uint dst = route_rows[(pos.y + 1) * p.routes_per_row - 1];
+  if (dst == ~0u) return;
   const uint stride = p.hidden_size / 8;
   grouped[ulong(dst) * stride + pos.x] = rows[ulong(pos.y) * stride + pos.x];
+}
+
+// Add the embedding's low-rank row to the base gather. GGUF transposes A
+// for token lookup, storing adjacent rank values for each token.
+template <class Out>
+kernel void lora_embedding(device const uint *tokens [[buffer(0)]], device const float *a [[buffer(1)]],
+                            device const float *b [[buffer(2)]], device Out *output [[buffer(3)]],
+                            constant LoraEmbeddingParams &p [[buffer(4)]], uint index [[thread_position_in_grid]]) {
+  const uint row = index / p.hidden, channel = index % p.hidden;
+  if (row >= p.rows || tokens[row] >= p.vocabulary) return;
+  const ulong ai = ulong(tokens[row]) * p.rank, bi = ulong(channel) * p.rank;
+  float delta = 0;
+  for (uint r = 0; r < p.rank; ++r) delta = fma(a[ai + r], b[bi + r], delta);
+  output[index] = Out(float(output[index]) + p.scale * delta);
+}
+template [[host_name("lora_embedding")]] kernel void lora_embedding<bfloat>(
+    device const uint *, device const float *, device const float *, device bfloat *, constant LoraEmbeddingParams &, uint);
+template [[host_name("lora_embedding_f32")]] kernel void lora_embedding<float>(
+    device const uint *, device const float *, device const float *, device float *, constant LoraEmbeddingParams &, uint);
+
+// One threadgroup per live grouped route. All expert passes have produced
+// the grouped intermediate and output, irrespective of the expert's slot.
+kernel void lora_expert_down(device const bfloat *input [[buffer(0)]],
+                             device const MoeTileDescriptor *tiles [[buffer(1)]],
+                             device const MoeTileCount *count [[buffer(2)]],
+                             device const float *a [[buffer(3)]], device const float *b [[buffer(4)]],
+                             device const float *scales [[buffer(5)]], device bfloat *output [[buffer(6)]],
+                             constant LoraExpertParams &p [[buffer(7)]],
+                             uint2 group [[threadgroup_position_in_grid]],
+                             uint lane [[thread_index_in_simdgroup]], uint simd [[simdgroup_index_in_threadgroup]],
+                             uint localThread [[thread_index_in_threadgroup]]) {
+  if (group.y >= count->tiles) return;
+  const MoeTileDescriptor tile = tiles[group.y];
+  if (group.x >= tile.rows || tile.expert >= p.experts) return;
+  const uint row = tile.first_row + group.x, expert = tile.expert;
+  const ulong ai = ulong(expert) * p.rank * p.inputs, bi = ulong(expert) * p.outputs * p.rank;
+  threadgroup float reduced[256];
+  for (uint r = simd; r < p.rank; r += 8) {
+    float sum = 0;
+    for (uint k = lane; k < p.inputs; k += 32)
+      sum = fma(float(input[ulong(row) * p.inputs + k]), a[ai + ulong(r) * p.inputs + k], sum);
+    sum = simd_sum(sum);
+    if (!lane) reduced[r] = sum;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const float scale = p.scale * scales[2 * p.experts + expert];
+  for (uint channel = localThread; channel < p.outputs; channel += 256) {
+    float delta = 0;
+    for (uint r = 0; r < p.rank; ++r) delta = fma(b[bi + ulong(channel) * p.rank + r], reduced[r], delta);
+    const ulong index = ulong(row) * p.outputs + channel;
+    output[index] = bfloat(float(output[index]) + delta * scale);
+  }
 }

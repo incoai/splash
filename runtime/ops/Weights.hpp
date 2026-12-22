@@ -414,6 +414,15 @@ struct StoredRows final {
   [[nodiscard]] const QuantFormat &format() const noexcept;
 };
 
+// GGUF low-rank factors with an unpadded rank. The expert variant stores
+// one pair per expert; the embedding variant stores A by token id.
+struct IndexedLora final {
+  metal::MetalBuffer a, b;
+  uint32_t rank = 0;
+  float scale = 0.0f;
+  [[nodiscard]] explicit operator bool() const noexcept { return rank != 0; }
+};
+
 // A token table of outputSize rows of inputSize values, which Embedding
 // gathers. It is intentionally a separate type: no table may be bound as a
 // projection.
@@ -429,6 +438,7 @@ public:
   uint32_t inputSize = 0;
   // Rows stored rotated, gathered as D (H r) (InputRotation).
   InputRotation rotation;
+  IndexedLora lora;
 
 private:
   StoredRows rows_;

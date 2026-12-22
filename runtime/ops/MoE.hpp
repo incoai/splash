@@ -276,6 +276,7 @@ struct BlockMoeWeights final {
   // Views of the shared expert for a layer whose adapter updates it.
   Projection sharedGateProjection = {}, sharedUpProjection = {}, sharedDownProjection = {};
   bool sharedLora = false;
+  IndexedLora routedDownLora;
   // Both halves of an oQh gate_up_proj share the input transform.
   bool fusedTrellisGateUp = false;
 };

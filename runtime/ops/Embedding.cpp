@@ -2,6 +2,7 @@
 
 #include "metal/abi/Embedding.h"
 #include "metal/abi/ExecutionGeometry.h"
+#include "metal/abi/Lora.h"
 #include "metal/abi/Gguf.h"
 #include "ops/BufferExtent.hpp"
 
@@ -43,12 +44,20 @@ void Embedding::add(metal::CommandGraph &graph, metal::MetalBuffer tokens,
     if (element == FloatOutput::Float32)
       throw std::invalid_argument("a rotated token table gathers bf16 rows alone");
     requireBytes(table.rotation.signs, table.inputSize, "embedding rotation sign");
-    graph.add("gguf_embed_rotated_pq20", {std::move(tokens), stored.rows, table.rotation.signs, std::move(output)},
+    graph.add("gguf_embed_rotated_pq20", {tokens, stored.rows, table.rotation.signs, output},
               params, {table.inputSize / GGUF_ROTATION_BLOCK, rows, 1}, {GGUF_ROTATION_THREADS, 1, 1});
-    return;
+  } else {
+    graph.add("gguf_embed" + f32 + "_" + format.name, {tokens, stored.rows, output}, params,
+              {(uint64_t{rows} * table.inputSize + 255) / 256, 1, 1}, {256, 1, 1});
   }
-  graph.add("gguf_embed" + f32 + "_" + format.name, {std::move(tokens), stored.rows, std::move(output)}, params,
-            {(uint64_t{rows} * table.inputSize + 255) / 256, 1, 1}, {256, 1, 1});
+  if (table.lora) {
+    const IndexedLora &lora = table.lora;
+    requireBytes(lora.a, uint64_t{table.outputSize} * lora.rank * sizeof(float), "embedding LoRA A");
+    requireBytes(lora.b, uint64_t{table.inputSize} * lora.rank * sizeof(float), "embedding LoRA B");
+    graph.add("lora_embedding" + f32, {tokens, lora.a, lora.b, output},
+              LoraEmbeddingParams{rows, table.outputSize, table.inputSize, lora.rank, lora.scale},
+              {(uint64_t{rows} * table.inputSize + 255) / 256, 1, 1}, {256, 1, 1});
+  }
 }
 
 void Embedding::addDraftMaskRows(metal::CommandGraph &graph, metal::MetalBuffer mask, metal::MetalBuffer rows,

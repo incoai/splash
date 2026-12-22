@@ -10,6 +10,21 @@ import Testing
 @MainActor
 @Suite(.serialized)
 struct ServerScreenTests {
+    @Test func localAdapterCheckReportsTheInstallersRefusal() async throws {
+        let fake = try FakeRuntime("splash-adapters", launcher: "stepped_server")
+        defer { try? FileManager.default.removeItem(at: fake.root) }
+        try """
+        import json, sys
+        assert sys.argv[1:3] == ['--check-lora', '--']
+        if sys.argv[3].endswith('model.gguf'):
+            print(json.dumps({'kind': 'model', 'message': 'not a GGUF LoRA adapter'}))
+            sys.exit(1)
+        """.write(to: fake.root.appending(path: "install/local.py"), atomically: true, encoding: .utf8)
+        let runtime = Runtime(root: fake.root)
+        #expect(await runtime.localLoraProblem("/cache/my adapter.gguf") == nil)
+        #expect(await runtime.localLoraProblem("/cache/model.gguf") == "not a GGUF LoRA adapter")
+    }
+
     /// A start that failed leaves nothing running, nothing to stop, and the failure what would let
     /// it start; the bar's Try Again starts the model again. Dismissing the failure clears it with
     /// what it offered.

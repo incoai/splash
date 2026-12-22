@@ -101,6 +101,19 @@ struct Runtime: Sendable {
                       + sourceFlags(settings.textOnly) + ["--", path])
     }
 
+    /// Check a local adapter's format before saving the selection. No model is prepared.
+    @MainActor
+    func localLoraProblem(_ path: String) async -> String? {
+        let output = FileManager.default.temporaryDirectory.appending(path: "splash-lora-check-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: output) }
+        let command = scriptCommand("install/local.py", ["--check-lora", "--", path])
+        let status = await ChildProcess.run(command, environment: environment, log: output, timeout: .seconds(30))
+        if status == 0 { return nil }
+        let lines = (try? String(contentsOf: output, encoding: .utf8))?.split(whereSeparator: \.isNewline) ?? []
+        let failure = lines.compactMap { try? JSONDecoder().decode(ServeRecord.Failure.self, from: Data($0.utf8)) }.last
+        return failure?.message ?? "Splash couldn’t check this LoRA adapter."
+    }
+
     /// The command line that fetches the loop adapter `adapter`, `OWNER/REPO:FOLDER`, into the
     /// Hugging Face cache for a start to serve it offline, reporting download progress as JSON
     /// lines; one the cache holds is taken without asking Hugging Face.

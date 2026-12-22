@@ -1,6 +1,7 @@
 #include "ModelDescriptor.hpp"
 #include "GgufImage.hpp"
 #include "GgufTarget.hpp"
+#include "LoraAdapter.hpp"
 #include "SafetensorsImage.hpp"
 #include "SafetensorsTarget.hpp"
 #include "VisionLoader.hpp"
@@ -1829,6 +1830,14 @@ ModelDescriptor inspectModelRoot(const std::filesystem::path &root) {
       if (!std::visit([](const auto &layout) { return layout.loraAdapters; }, result.target))
         throw std::invalid_argument("Splash applies no LoRA adapter to " + std::string(result.family()));
       result.lora = loraAdapterLayout(root / "lora");
+      if (!result.lora->ggufArchitecture.empty()) {
+        std::visit([&](const auto &layout) {
+          if (result.lora->ggufArchitecture != layout.ggufArchitecture)
+            throw std::invalid_argument("GGUF LoRA adapter architecture does not match the target: " +
+                                        result.lora->ggufArchitecture);
+          result.lora->attentionHeadDimension = layout.attentionHeadDimension;
+        }, result.target);
+      }
     }
     return result;
   }
@@ -1836,6 +1845,10 @@ ModelDescriptor inspectModelRoot(const std::filesystem::path &root) {
 
 LoraAdapterLayout loraAdapterLayout(const std::filesystem::path &directory) {
   @autoreleasepool {
+    if (std::filesystem::exists(directory / "adapter.gguf")) {
+      const OpenGguf checkpoint({directory / "adapter.gguf"});
+      return ggufLoraAdapterLayout(checkpoint.file());
+    }
     return describeLoraAdapter(readObject(directory / "adapter_config.json", "LoRA adapter config"));
   }
 }
