@@ -4153,8 +4153,11 @@ command holds at most `CommandLimits::indexPageLanes` lanes whose history
 may hold Index pages (`scheduler.index_page_conflicts` counts the plans that
 left one out for it). When the leader will finish its prompt in this
 command, a joining lane can take more than one chunk only if it will
-finish too. This lets short turns share the weight reads of a finishing
-prompt without waiting for several chunks of an unfinished one. The rule
+finish too. Beside decoders, if the next prompt needs two units and
+cannot join whole, it may join with just enough rows to leave one unit
+within G at its new position. This lets short turns share the weight reads
+of a finishing prompt without waiting for several chunks of an unfinished
+one. The rule
 applies when planning the next command. It never interrupts a pass.
 A command cuts a prompt only after whole attention tiles of eight rows
 (`SPLASH_ATTENTION_TILE_ROWS`) or at the prompt's end: a cut and a joiner's
