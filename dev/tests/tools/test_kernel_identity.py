@@ -156,6 +156,27 @@ class KernelIdentityTests(unittest.TestCase):
         status, lines = self.run_main(baseline, relaid)
         self.assertEqual((status, lines[0]), (1, "different: gguf_decode"))
 
+    def test_class_and_union_names_are_compared_in_order(self):
+        # A library class and an anonymous union, which the library's linker
+        # numbers across the library: a change anywhere renumbers them in a
+        # kernel it did not touch.
+        module = (
+            'source_filename = "relative_attention"\n\n'
+            '%"class.metal::cooperative_tensor{0}" = type {{ [{2} x float] }}\n'
+            "%union.anon{1} = type {{ i32 }}\n\n"
+            "define void @relative_attention("
+            '%"class.metal::cooperative_tensor{0}"* %0, %union.anon{1}* %1) {{\n'
+            "  ret void\n}}\n"
+        )
+        baseline = {"relative_attention": module.format("", ".80", 8)}
+        renamed = {"relative_attention": module.format(".84", ".96", 8)}
+        status, lines = self.run_main(baseline, renamed)
+        self.assertEqual((status, lines[0]), (0, "identical: relative_attention"))
+        # Another layout is another function.
+        relaid = {"relative_attention": module.format("", ".80", 16)}
+        status, lines = self.run_main(baseline, relaid)
+        self.assertEqual((status, lines[0]), (1, "different: relative_attention"))
+
     def test_by_default_kernels_named_for_other_paths_are_left_out(self):
         baseline = {
             name: MODULE.format(name)

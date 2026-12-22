@@ -5,6 +5,7 @@ from unittest import mock
 
 from llguidance import LLMatcher
 
+from dev.tests.server import test_partial_tool_output as partial
 from dev.tests.server_fixtures import (
     FakeConstraintFactory,
     FakeRuntime,
@@ -296,6 +297,75 @@ class ToolSchemaCompositionTests(HarnessTestCase):
                 [json.loads(made["function"]["arguments"]) for made in calls],
                 [{"n": 123}, {"n": "123"}, {"n": "123"}, {"n": 123}],
             )
+
+    def test_references_chained_past_the_stack_declare_no_types(self):
+        # A chain of local references nests what framing and the type reader
+        # follow deeper than the schema's text, which the depth check does
+        # not see, and one 600 links long ran past the interpreter's stack.
+        # A tool that is not strict is read when a call first names it, and
+        # its RecursionError failed that call with a 500, or an error in its
+        # stream. Its schema declares no types now, as one that cannot be
+        # framed does, so its values stay text; a strict tool's grammar,
+        # built before generation, refuses the request. A chain the stack
+        # can follow keeps its types.
+        def chain(length, link, end):
+            links = {f"d{i}": link(f"#/$defs/d{i + 1}") for i in range(length)}
+            return {"$defs": {**links, f"d{length}": end}}
+
+        def all_of(ref):
+            return {"allOf": [{"$ref": ref}]}
+
+        def reference(ref):
+            return {"$ref": ref}
+
+        city = {"properties": {"city": {"type": "integer"}}}
+        deep = (
+            {"$ref": "#/$defs/d0", **chain(600, all_of, city)},
+            {"$ref": "#/$defs/d0", **chain(1100, reference, city)},
+            {
+                "properties": {"city": {"$ref": "#/$defs/d0"}},
+                **chain(1100, reference, {"type": "integer"}),
+            },
+        )
+        call = (
+            "<tool_call>\n<function=t0>\n<parameter=city>\n3\n</parameter>\n"
+            "</function>\n</tool_call>"
+        )
+        for index, schema in enumerate(deep):
+            with self.subTest(index=index):
+                _, calls, _ = project(call, tool_policy({"t0": schema}))
+                self.assertEqual(calls[0]["function"]["arguments"], '{"city":"3"}')
+                with self.assertRaises(APIError) as caught:
+                    tool_schema.tool_grammar(
+                        strict_policy(schema), False, chat_format=QWEN
+                    )
+                self.assertEqual(caught.exception.status, 400)
+        shallow = {"$ref": "#/$defs/d0", **chain(100, all_of, city)}
+        _, calls, _ = project(call, tool_policy({"t0": shallow}))
+        self.assertEqual(calls[0]["function"]["arguments"], '{"city":3}')
+        tool = {"function": {"name": "weather", "parameters": deep[0]}}
+        for stream in (False, True):
+            with self.subTest(stream=stream):
+                harness = partial.character_harness(partial.PARIS)
+                self.addCleanup(harness.close)
+                status, _, payload = harness.request(
+                    "POST",
+                    "/v1/chat/completions",
+                    chat_body(tools=[tool], stream=stream),
+                )
+                self.assertEqual(status, 200, payload)
+                items, _ = partial.chat_output(payload, stream)
+                self.assertEqual(items, [("call", '{"city":"Paris"}')])
+
+    def test_a_strict_tool_framed_when_a_call_names_it_never_fails_the_call(self):
+        # Inkling's grammar generates a strict tool's arguments as JSON from
+        # its schema, unframed, so the tool is first framed when a call names
+        # it, during generation. A schema framing refuses, here for its direct
+        # reference to itself, which llguidance compiles, declares no types
+        # there, where the refusal failed the call with a 400.
+        city = {"type": "object", "properties": {"city": {"type": "integer"}}}
+        policy = strict_policy({"anyOf": [{"$ref": "#"}, city]})
+        self.assertEqual(tool_schema.ParameterTypes(policy).of("t0"), ({}, None))
 
     def test_framing_reads_keywords_of_any_kind(self):
         # A reference can reach data that is not a schema, an older dialect

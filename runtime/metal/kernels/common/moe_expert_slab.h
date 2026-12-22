@@ -11,9 +11,13 @@
 // (metal/abi/MoE.h) and stores the live rows alone: the rows it reads past
 // them, the next tile's or rows of no tile, which the scratch holds up to
 // tile_rows - 1 past the routes' (ops::MoeScratch), give results it discards.
+// Chained down bounds the input itself to the live rows (moe_tile_input_rows):
+// only they are ready when the tile runs.
 // A narrow step's gate/up pass reads its input rows in place, all of them in
 // the matmul of moe_matmul_rows(its rows, MOE_NARROW_ROWS) rows. The staged
-// passes' column tiles (moe_column_tile) read their live rows alone.
+// passes' column tiles (moe_column_tile) read their live rows alone, and so
+// does the matrix tile (moe_matrix_sums), which gives the staged tile's bits
+// but in the grid lookup formats (quant_entries.h).
 // The staged expert passes run an expert's only tile of at most
 // GGUF_COLUMN_ROWS live rows on the column tile (moe_column_tile in
 // abi/MoE.h). The two tiles sum a row's products in different orders, so a
@@ -30,6 +34,7 @@
 // run(integral_constant<ushort, R>{}) for R = moe_matmul_rows(rows, Max).
 template <ushort Max, typename Run>
 inline void moe_live_rows(uint rows, Run run) {
+  static_assert(Max <= 32, "expert tiles hold up to 32 rows");
   const uint matmul = moe_matmul_rows(rows, Max);
   if constexpr (8 < Max) {
     if (matmul == 8)
@@ -38,10 +43,6 @@ inline void moe_live_rows(uint rows, Run run) {
   if constexpr (16 < Max) {
     if (matmul == 16)
       return run(integral_constant<ushort, 16>{});
-  }
-  if constexpr (32 < Max) {
-    if (matmul == 32)
-      return run(integral_constant<ushort, 32>{});
   }
   run(integral_constant<ushort, Max>{});
 }
@@ -91,6 +92,22 @@ inline MoeGgufSegment moe_gguf_segment(uint expert, uint experts, uint input_siz
   constant QuantFormat &f = kQuantFormats[routed_format];
   const MoeExpertChunk c = moe_expert_chunk(chunks, floor_slots, chunk_slots, slots[expert], projection);
   return moe_gguf_planes(f, routed_format, c.w0, c.w1, c.meta, ulong(c.local) * output_size, input_size / 32);
+}
+
+// The gate's (projection 0) or, where `up`, the up's (1) weights of `expert` in a gate/up pass (metal/abi/MoE.h
+// MoeGgufGateUpParams), as moe_gguf_segment reaches them.
+template <uint Shared>
+inline MoeGgufSegment moe_gate_up_segment(bool up, uint expert, constant MoeGgufGateUpParams &p,
+                                          device const uint *slots, constant ulong *chunks, device uchar *gsw0,
+                                          device uchar *gsw1, device uchar *gsmeta, device uchar *usw0,
+                                          device uchar *usw1, device uchar *usmeta) {
+  if (up)
+    return moe_gguf_segment<Shared>(expert, p.experts, p.input_size, p.output_size, p.up_routed_format,
+                                    p.up_shared_format, slots, chunks, p.floor_slots, p.chunk_slots, 1, usw0, usw1,
+                                    usmeta);
+  return moe_gguf_segment<Shared>(expert, p.experts, p.input_size, p.output_size, p.gate_routed_format,
+                                  p.gate_shared_format, slots, chunks, p.floor_slots, p.chunk_slots, 0, gsw0, gsw1,
+                                  gsmeta);
 }
 
 // The scale an expert pass multiplies the fp32 sums of projection `projection` (0 gate, 1 up, 2 down) by, before it

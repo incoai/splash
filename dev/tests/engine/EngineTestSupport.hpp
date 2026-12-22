@@ -54,6 +54,9 @@ public:
   void maskRequested(const ModelMaskRequest &request) override {
     maskRequests.emplace_back(request.requestId, request.simulationTokens);
   }
+  void pixelsRequested(uint64_t id, std::span<const uint32_t> spans) override {
+    pixelRequests.emplace_back(id, std::vector<uint32_t>(spans.begin(), spans.end()));
+  }
   void completed(uint64_t id, engine::EngineFinishReason reason, bool bounded, uint32_t prompt,
                  uint32_t completion, uint32_t deduplicated,
                  std::span<const float>, const engine::SpeculativeCounts &speculation) override {
@@ -106,6 +109,8 @@ public:
   uint32_t failedCount = 0;
   uint32_t capacityExhaustedCount = 0;
   std::vector<std::pair<uint64_t, std::vector<uint32_t>>> maskRequests;
+  // Each request's asks for its images' pixels, by span index.
+  std::vector<std::pair<uint64_t, std::vector<uint32_t>>> pixelRequests;
   // Each completed command's kind and engine cycle.
   std::vector<std::pair<WorkKind, double>> cycles;
   // The draft tokens of every completed command, as /status sums them.
@@ -116,7 +121,8 @@ public:
 // Every submitted request has ended and no command is in flight.
 inline bool idle(const engine::Engine &engine) {
   const engine::EngineSnapshot counts = engine.snapshot();
-  return counts.submitted == counts.completed + counts.cancelled + counts.timedOut + counts.failed &&
+  return counts.submitted ==
+             counts.completed + counts.cancelled + counts.timedOut + counts.failed &&
          !engine.commandInFlight();
 }
 
@@ -221,11 +227,14 @@ struct Spilling {
   using Pages = SpillPages;
   // `shape` sets what one of the model's prefill commands may hold
   // (Executor::groupRows, passes), which the engine takes as it is built;
-  // `resourceWait` is the engine's resource wait limit.
+  // `resourceWait` is the engine's resource wait limit, and
+  // `residentTokensBeside` the KV the memory plan holds a lone request beside
+  // its images (EngineConfig::residentTokensBeside), none checking none.
   explicit Spilling(uint32_t slots, bool always = true, uint64_t residentKvBytes = 100'000,
                     uint32_t residentTokens = 0, Extent extent = {4}, const std::function<void(Executor &)> &shape = {},
                     const GovernorLimits &limits = {}, bool governed = false, Pages pages = {},
-                    double resourceWait = engine::kResourceWaitTimeoutMilliseconds)
+                    double resourceWait = engine::kResourceWaitTimeoutMilliseconds,
+                    std::function<uint64_t(uint64_t)> residentTokensBeside = {})
       : storage(pages.count, pages.fullBytes, extent.pages, pages.indexBytes),
         budget(std::make_shared<model::DiskBudget>(uint64_t{slots} * 100, [this] { return now; })),
         cache(pool, &tier, budget, engine::CacheSpillPolicy{1, 1, always}),
@@ -234,7 +243,7 @@ struct Spilling {
                 config(always,
                        residentTokens ? residentTokens
                                       : static_cast<uint32_t>(residentKvBytes / 100 * engine::KvCache::pageTokens),
-                       host, pages, resourceWait)),
+                       host, pages, resourceWait, std::move(residentTokensBeside))),
                cache, model, events) {
     tier.budget = budget;
     tier.transferLimit = 1024;
@@ -259,12 +268,14 @@ struct Spilling {
   static constexpr uint64_t kGovernedLimitBytes = 1ULL << 20;
 
   static engine::EngineConfig config(bool always, uint32_t residentTokens, GovernedHost &host, Pages pages = {},
-                                     double resourceWait = engine::kResourceWaitTimeoutMilliseconds) {
+                                     double resourceWait = engine::kResourceWaitTimeoutMilliseconds,
+                                     std::function<uint64_t(uint64_t)> residentTokensBeside = {}) {
     engine::EngineConfig result = host.connect({.resourceWaitTimeoutMilliseconds = resourceWait});
     result.spill = {.capable = true,
                     .always = always,
                     .denseTokens = engine::KvCache::pageTokens,
                     .geometry = geometry(residentTokens, pages)};
+    result.residentTokensBeside = std::move(residentTokensBeside);
     return result;
   }
   static engine::SpillGeometry geometry(uint32_t residentTokens, Pages pages = {}) {

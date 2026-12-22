@@ -20,9 +20,11 @@
 // is a draft's block a lane; a table's line recalls its costs, and a line of
 // another table's points none.
 #include "TestChecks.hpp"
+#include "TestLanes.hpp"
 #include "model/Model.hpp"
 #include "model/StepCosts.hpp"
 #include "model/VerifyBudget.hpp"
+#include "ops/Linear.hpp"
 
 #include <algorithm>
 #include <array>
@@ -30,6 +32,7 @@
 #include <cstdint>
 #include <functional>
 #include <iostream>
+#include <limits>
 #include <map>
 #include <optional>
 #include <random>
@@ -41,6 +44,7 @@
 #include <vector>
 
 using splash::model::CostLine;
+using splash::model::ExecutionLimits;
 using splash::model::StepCosts;
 using splash::model::VerifyBudget;
 using splash::test::rejects;
@@ -50,6 +54,11 @@ namespace {
 
 constexpr uint32_t kPositions = VerifyBudget::kPositions;
 constexpr uint32_t kParameters = 1 + kPositions;
+// The lanes of the tables and cost lines below, a runtime of eight lanes, a
+// draft's block each in their 64 rows: their classes and most rows are eight
+// lanes' at any ceiling. measuredWidths and pricesBetweenMeasuredWidths take
+// the widths past them.
+constexpr uint32_t kLanes = 8;
 using Parameters = std::array<double, kParameters>;
 
 double logitOf(double p) {
@@ -233,9 +242,10 @@ void fitsTheLabels() {
   Generator generator;
   generator.truth = {0.85, 0.8, 0.6, 0.4, 0.4, 0.3, 0.3, 0.2};
   VerifyBudget budget;
+  const std::vector<uint32_t> counts = splash::test::checkedLanes(VerifyBudget::kLanes);
   // Enough cycles that the window drops the oldest labels; the last refits.
   for (uint32_t cycle = 0; cycle < 40 * VerifyBudget::kRefitCycles; ++cycle) {
-    std::vector<VerifyBudget::Lane> lanes(1 + cycle % VerifyBudget::kLanes);
+    std::vector<VerifyBudget::Lane> lanes(counts[cycle % counts.size()]);
     for (auto &lane : lanes)
       lane = generator.lane();
     budget.observe(lanes);
@@ -363,12 +373,13 @@ std::vector<std::span<const float>> spansOf(const std::vector<std::vector<float>
   return {curves.begin(), curves.end()};
 }
 
-// A table measured at every lane count, its classes rising where `rising`,
-// each point at `cost(lanes, point)` milliseconds in each of its replays.
+// A table measured at each width it measures, its classes rising where
+// `rising`, each point at `cost(lanes, point)` milliseconds in each of its
+// replays.
 template <class Cost>
 StepCosts measuredTable(std::span<const uint32_t> classes, uint32_t mostRows, bool rising, const Cost &cost) {
-  StepCosts costs(classes, mostRows, rising);
-  for (uint32_t lanes = 1; lanes <= StepCosts::kLanes; ++lanes) {
+  StepCosts costs(kLanes, classes, mostRows, rising);
+  for (const uint32_t lanes : ExecutionLimits::measuredLanes(kLanes)) {
     std::vector<double> replay;
     for (const StepCosts::Point &point : costs.points(lanes))
       replay.push_back(cost(lanes, point));
@@ -395,7 +406,7 @@ void risingPoints() {
                                      {26, 32, 16, true}},
       dense{{3, 8, 8, false}, {9, 16, 8, false}, {16, 16, 16, false}, {17, 24, 16, false}, {25, 32, 16, false}};
   for (const auto &[rises, expected] : {std::pair{true, rising}, std::pair{false, dense}}) {
-    const StepCosts costs(kClasses, 64, rises);
+    const StepCosts costs(kLanes, kClasses, 64, rises);
     const std::span<const StepCosts::Point> points = costs.points(2);
     bool same = points.size() == expected.size();
     for (size_t i = 0; same && i < points.size(); ++i)
@@ -403,6 +414,95 @@ void risingPoints() {
              points[i].cap == expected[i].cap && points[i].rises == expected[i].rises;
     require(same, std::string(rises ? "a rising" : "a dense") + " table of two lanes holds other points");
   }
+}
+
+// The classes of Apple9's staged tile past the register tile's rows, whole 8 of
+// them, and the ones between two of one tile at other heights
+// (ExecutionPlans::decodeRowClasses and betweenRowClasses), and the classes of
+// the heights of 16 rows before them.
+constexpr uint32_t kFineClasses[] = {1,  3,  9,  17, 25,  33,  41,  49,  57,  65, 73,
+                                     81, 97, 113, 121, 129, 145, 161, 169, 193, 257, 385},
+                   kBetween[] = {41, 65, 73, 81, 97, 113, 121, 129, 145, 161},
+                   kCoarseClasses[] = {1, 3, 9, 17, 25, 33, 49, 65, 97, 129, 145, 161, 193, 257, 385};
+
+// A class between two of one tile takes no step of the start's: its points cost
+// the line between the measured ones about them, of the same lane cap and kind
+// (a class's first rows or its last), and the first and last of those are
+// measured, whatever their class: where the cap changes inside the tile's
+// rows, and where a width's rows end inside them. So the steps a start runs
+// over the finer classes compute a twentieth more rows at the most than those
+// over the coarser ones, where measuring every class would add half as many again.
+void betweenPoints() {
+  struct Expected final {
+    uint32_t lanes;
+    bool rising;
+    std::vector<uint32_t> rows;   // of the steps measured, the wide cap's at a draft's block a lane among them
+  };
+  for (const Expected &e : std::initializer_list<Expected>{
+           {3, false, {8, 16, 24, 24, 32, 40, 48}},
+           {6, false, {8, 16, 24, 32, 40, 48, 48, 56, 64, 96}},
+           {8, false, {16, 24, 32, 40, 56, 64, 64, 128}},
+           {8, true, {9, 16, 17, 24, 25, 32, 33, 40, 49, 56, 57, 64, 64, 65, 121, 128}},
+           {16, false, {24, 32, 40, 56, 64, 128, 128, 192, 256}}}) {
+    StepCosts costs(e.lanes, kFineClasses, ExecutionLimits::stepRows(e.lanes), e.rising, kBetween);
+    std::vector<uint32_t> rows;
+    for (const splash::ops::StepRows &step : costs.steps(e.lanes)) rows.push_back(step.rows);
+    const std::string label = std::to_string(e.lanes) + (e.rising ? " lanes, rising: " : " lanes: ");
+    require(rows == e.rows, label + "a start measures other steps");
+    // A cost that bends in the rows, apart for the wide cap and a class's first rows, so that the line between two
+    // points of a kind meets it at those two alone: a derived point costs the line between the measured points of
+    // its kind with the most rows below its own and the fewest above, which no other two give.
+    const auto cost = [](const StepCosts::Point &p) {
+      return 7.0 + 1.5 * p.last + 0.01 * p.last * p.last + (p.cap == StepCosts::kWideCap ? 2.0 : 0.0) +
+             (p.opens ? 5.0 : 0.0);
+    };
+    std::vector<double> replay;
+    for (const StepCosts::Point &point : costs.points(e.lanes))
+      if (!point.derived) replay.push_back(cost(point));
+    costs.measure(e.lanes, std::vector<std::vector<double>>(StepCosts::kReplays, replay));
+    require(costs.measured(e.lanes) && replay.size() == rows.size(), label + "a derived point has no cost");
+    const std::span<const StepCosts::Point> points = costs.points(e.lanes);
+    for (const StepCosts::Point &point : points) {
+      double expected = cost(point);
+      if (point.derived) {
+        const StepCosts::Point *below = nullptr, *above = nullptr;
+        for (const StepCosts::Point &other : points)
+          if (!other.derived && other.alike(point)) {
+            if (other.last < point.last && (!below || other.last > below->last)) below = &other;
+            if (other.last > point.last && (!above || other.last < above->last)) above = &other;
+          }
+        require(below && above, label + std::to_string(point.last) + " rows derived without points about them");
+        expected = cost(*below) + (cost(*above) - cost(*below)) * (double(point.last) - below->last) /
+                                      (above->last - below->last);
+      }
+      require(std::abs(point.milliseconds - expected) < 1e-9,
+              label + std::to_string(point.last) + " rows cost other than the line between the points about them");
+    }
+    // A start that recalls the table takes every point's cost back, the derived ones' too.
+    StepCosts recalled(e.lanes, kFineClasses, ExecutionLimits::stepRows(e.lanes), e.rising, kBetween);
+    recalled.recall(e.lanes, costs.text(e.lanes));
+    require(recalled.measured(e.lanes) && recalled.text(e.lanes) == costs.text(e.lanes),
+            label + "a recalled table lost its derived points");
+  }
+  for (const uint32_t lanes : {8U, ExecutionLimits::maximumBatchWidth})
+    for (const bool rising : {false, true}) {
+      const uint32_t most = ExecutionLimits::stepRows(lanes);
+      const StepCosts coarse(lanes, kCoarseClasses, most, rising);
+      const StepCosts fine(lanes, kFineClasses, most, rising, kBetween);
+      // The rows its steps' projections compute, where the two tiles' heights differ (stagedTileRows).
+      const auto rows = [&](const StepCosts &costs, bool whole8) {
+        uint64_t sum = 0;
+        for (const uint32_t width : ExecutionLimits::measuredLanes(lanes))
+          for (const splash::ops::StepRows &step : costs.steps(width))
+            sum += step.rows <= splash::ops::kMaximumRegisterRows || step.rows > splash::ops::kMaximumStagedRows
+                       ? step.rows
+                       : splash::ops::stagedTileRows(step.rows, whole8);
+        return sum;
+      };
+      require(20 * rows(fine, true) <= 21 * rows(coarse, false),
+              "a start of " + std::to_string(lanes) + " lanes measures " + std::to_string(rows(fine, true)) +
+                  " rows, against " + std::to_string(rows(coarse, false)) + " over the coarser classes");
+    }
 }
 
 // A point's cost is the median of its replays: a replay five times as slow
@@ -413,8 +513,8 @@ void risingPoints() {
 // where it costs that or less (now slower: other work only slows a step);
 // forgetting leaves every lane count unmeasured.
 void replaysMedian() {
-  StepCosts costs(kClasses, 64, false);
-  for (uint32_t lanes = 1; lanes <= StepCosts::kLanes; ++lanes) {
+  StepCosts costs(kLanes, kClasses, 64, false);
+  for (const uint32_t lanes : ExecutionLimits::measuredLanes(kLanes)) {
     require(!costs.measured(lanes), "a table measured nothing and was measured");
     const size_t points = costs.points(lanes).size();
     std::vector<std::vector<double>> replays(StepCosts::kReplays, std::vector<double>(points));
@@ -440,7 +540,7 @@ void replaysMedian() {
     require(costs.points(lanes).front().milliseconds == 5.0, "two replays' median is not their mean");
   }
   costs.forget();
-  for (uint32_t lanes = 1; lanes <= StepCosts::kLanes; ++lanes)
+  for (const uint32_t lanes : ExecutionLimits::measuredLanes(kLanes))
     require(!costs.measured(lanes), "a forgotten table stayed measured");
   rejects([&] { static_cast<void>(costs.level(1, std::array<double, 1>{1.0})); }, "invalid level check",
           "an unmeasured table's level was checked");
@@ -463,7 +563,7 @@ void choiceOverTheTable() {
   std::mt19937_64 random(0x57e9a1);
   std::uniform_real_distribution<double> unit(0.0, 1.0);
   for (uint32_t trial = 0; trial < 400; ++trial) {
-    const uint32_t lanes = 1 + trial % StepCosts::kLanes, mostRows = trial % 5 == 4 ? 32 : 64;
+    const uint32_t lanes = 1 + trial % kLanes, mostRows = trial % 5 == 4 ? 32 : 64;
     // Every third trial's classes rise with their rows, as a MoE target's.
     const bool rising = trial % 3 == 1;
     std::vector<std::vector<float>> curves(lanes);
@@ -623,15 +723,15 @@ void recallsTheTable() {
   const StepCosts measured = measuredTable(kClasses, 64, false, [](uint32_t lanes, const StepCosts::Point &p) {
     return 10.0 + lanes + 0.25 * p.last + (p.cap == StepCosts::kWideCap ? 0.125 : 0.0);
   });
-  StepCosts recalled(kClasses, 64, false);
-  for (uint32_t lanes = 1; lanes <= StepCosts::kLanes; ++lanes) {
+  StepCosts recalled(kLanes, kClasses, 64, false);
+  for (const uint32_t lanes : ExecutionLimits::measuredLanes(kLanes)) {
     recalled.recall(lanes, measured.text(lanes));
     require(recalled.measured(lanes), "a measured line did not recall its costs");
     for (size_t point = 0; point < measured.points(lanes).size(); ++point)
       require(recalled.points(lanes)[point].milliseconds == measured.points(lanes)[point].milliseconds,
               "a recalled line gave other costs than its measurement's");
   }
-  StepCosts other(kClasses, 64, false);
+  StepCosts other(kLanes, kClasses, 64, false);
   const std::string line = measured.text(2);
   const std::string shifted = "2:8:5" + line.substr(line.find(' '));
   for (const std::string &bad : {std::string(), std::string("8:8:x"), shifted, line + " 64:16:9",
@@ -753,7 +853,7 @@ void contextPerPass() {
   for (uint32_t cycle = 0; cycle < 300; ++cycle)
     costs.observeContext({1, 8, StepCosts::kNarrowCap}, eight, history, 9.0);
   require(costs.contextCost() == 0.0, "a slope below none was taken");
-  StepCosts unmeasured(kClasses, 64, false);
+  StepCosts unmeasured(kLanes, kClasses, 64, false);
   unmeasured.observeContext({1, 8, StepCosts::kNarrowCap}, eight, history, 40.0);
   require(unmeasured.contextCost() == 0.0, "an unmeasured lane count's cycle taught k");
   rejects([&] { costs.observeContext({1, 8, StepCosts::kNarrowCap}, eight, history, -1.0); }, "invalid step sample",
@@ -762,13 +862,79 @@ void contextPerPass() {
           "a sample of other lanes than its step's was taken");
 }
 
+// A cycle takes no step its costs price past its time: of the steps within
+// it, the one of the most expected tokens per cost, and its anchors where no
+// step past them is within it, whatever they cost. Four lanes certain of a
+// verify block each, whose classes cost 10 ms and their last rows: the step
+// of every row, 74 ms, where the time holds it; 48 rows at 58 short of it;
+// 32 at 42 below that; eight rows at a time of their 18, and the anchors at
+// 18 below it. Passes over history count toward the time: at 10K a lane
+// and a k of 0.1, 64 rows cost 82 and 48 rows 66, within 74. A lane count no
+// table prices takes a draft's block a lane whatever its time. Over random
+// chances and costs, a cycle's step whose cost is within the time is the
+// one it takes, and a step past it is none it takes but the anchors.
+void cycleWithinItsTime() {
+  StepCosts costs =
+      measuredTable(kClasses, 64, false, [](uint32_t, const StepCosts::Point &p) { return 10.0 + p.last; });
+  const std::vector<std::vector<float>> sure(4, std::vector<float>(StepCosts::kWideCap - 1, 1.0F));
+  for (const auto &[time, rows, milliseconds] : std::initializer_list<std::tuple<double, uint32_t, double>>{
+           {std::numeric_limits<double>::infinity(), 64, 74.0},
+           {74.0, 64, 74.0},
+           {73.9, 48, 58.0},
+           {57.0, 32, 42.0},
+           {18.0, 8, 18.0},
+           {17.0, 4, 18.0}}) {
+    const StepCosts::Choice choice = costs.choose(spansOf(sure), {}, time);
+    require(choice.step.rows == rows && choice.milliseconds == milliseconds,
+            "a cycle of " + std::to_string(time) + " ms took " + std::to_string(choice.step.rows) + " rows at " +
+                std::to_string(choice.milliseconds) + " ms");
+  }
+  costs.observeContext({1, 8, StepCosts::kNarrowCap}, std::vector<uint32_t>{8}, std::vector<uint64_t>{30000},
+                       18.0 + 3.0);
+  const StepCosts::Choice deep = costs.choose(spansOf(sure), std::vector<uint64_t>(4, 10000), 74.0);
+  require(std::fabs(costs.contextCost() - 0.1) < 1e-12 && deep.step.rows == 48 &&
+              std::fabs(deep.milliseconds - 66.0) < 1e-9,
+          "a cycle's passes over history did not count toward its time: " + std::to_string(deep.step.rows) +
+              " rows at " + std::to_string(deep.milliseconds) + " ms");
+  const StepCosts unmeasured(kLanes, kClasses, 64, false);
+  const StepCosts::Choice block = unmeasured.choose(spansOf(sure), {}, 1.0);
+  require(block.step.rows == 32 && block.step.laneCap == StepCosts::kNarrowCap,
+          "a lane count no table prices did not take a draft's block a lane");
+  std::mt19937_64 random(0xc7c1e);
+  std::uniform_real_distribution<double> unit(0.0, 1.0);
+  for (uint32_t trial = 0; trial < 400; ++trial) {
+    const uint32_t lanes = 1 + trial % kLanes;
+    const StepCosts table = measuredTable(kClasses, 64, trial % 3 == 1, [&](uint32_t, const StepCosts::Point &p) {
+      return 5.0 + p.last * (0.25 + unit(random));
+    });
+    std::vector<std::vector<float>> curves(lanes);
+    for (std::vector<float> &curve : curves) {
+      curve.resize(random() % StepCosts::kWideCap);
+      for (float &chance : curve)
+        chance = static_cast<float>(unit(random));
+      std::ranges::sort(curve, std::greater<>());
+    }
+    const StepCosts::Choice free = table.choose(spansOf(curves));
+    const double time = free.milliseconds * 1.25 * unit(random);
+    const StepCosts::Choice bounded = table.choose(spansOf(curves), {}, time);
+    require(free.milliseconds <= time
+                ? bounded.step.rows == free.step.rows && bounded.step.laneCap == free.step.laneCap &&
+                      bounded.milliseconds == free.milliseconds && bounded.expected == free.expected
+                : (bounded.milliseconds <= time || bounded.step.rows == lanes) &&
+                      bounded.expected / bounded.milliseconds <= free.expected / free.milliseconds,
+            "trial " + std::to_string(trial) + ": a cycle of " + std::to_string(time) + " ms took " +
+                std::to_string(bounded.step.rows) + " rows at " + std::to_string(bounded.milliseconds) +
+                " ms, unbounded " + std::to_string(free.step.rows) + " at " + std::to_string(free.milliseconds));
+  }
+}
+
 // Before its lane count is measured, a cycle takes a draft's block a lane at
 // the narrow cap, no more than the lanes' chances fill nor the table's rows;
 // lanes without a chance past their anchors take their anchors, measured or
 // not; a table holds no step of more rows than it runs in one pass.
 void unmeasuredAndBounds() {
-  const StepCosts unmeasured(kClasses, 32, false);
-  for (uint32_t lanes = 1; lanes <= StepCosts::kLanes; ++lanes) {
+  const StepCosts unmeasured(kLanes, kClasses, 32, false);
+  for (const uint32_t lanes : ExecutionLimits::measuredLanes(kLanes)) {
     const std::vector<std::vector<float>> sure(lanes, std::vector<float>(StepCosts::kWideCap - 1, 1.0F)),
         three(lanes, std::vector<float>(3, 0.5F)), none(lanes);
     const StepCosts::Choice block = unmeasured.choose(spansOf(sure));
@@ -784,7 +950,7 @@ void unmeasuredAndBounds() {
   const StepCosts measured = measuredTable(kClasses, 64, false, [](uint32_t, const StepCosts::Point &p) {
     return 10.0 + p.last;
   });
-  for (uint32_t lanes = 1; lanes <= StepCosts::kLanes; ++lanes)
+  for (const uint32_t lanes : ExecutionLimits::measuredLanes(kLanes))
     require(measured.choose(spansOf(std::vector<std::vector<float>>(lanes))).step.rows == lanes,
             "measured lanes of no chance took more than their anchors");
 }
@@ -852,7 +1018,7 @@ constexpr uint32_t kStreamedClasses[] = {1, 2, 3, 4, 9, 16, 17, 25};
 // 1.6.2's cost line, as a streamed-expert target's cycles fit it: a lane
 // count's decayed sums of the rows its cycles' lanes verified and of their
 // times, the least-squares line through them with its slope shrunk toward
-// the seed's (kPriorCycles cycles spread a row a lane), recomputed here from
+// the seed's (kPriorSamples cycles spread a row a lane), recomputed here from
 // the samples alone; the seed's shape (1.6.2's table). Its floor is the
 // line's slope times the tokens per ms of the same cycles, their decayed
 // tokens over their decayed times, which follows the latest cycles (the
@@ -867,8 +1033,8 @@ void costLineFitsTheSamples() {
               std::fabs(CostLine::seed(2, 6) - 0.66) < 1e-12 &&
               std::fabs(CostLine::seed(4, 12) - 0.57) < 1e-12,
           "the cost line's seed is not 1.6.2's");
-  for (uint32_t lanes = 1; lanes <= CostLine::kLanes; ++lanes) {
-    CostLine costs(kStreamedClasses);
+  for (uint32_t lanes = 1; lanes <= kLanes; ++lanes) {
+    CostLine costs(kLanes, kStreamedClasses);
     // The seed's floor: 0.4 / 4.2, 0.5 / 3.5, 0.55 / 3.15 and 0.6 / 2.8 at
     // one to four lanes, and four lanes' 0.6 / 2.8 past them (their seed).
     const double seedSlope = (1.0 - CostLine::seed(lanes, lanes)) / (7.0 * lanes);
@@ -904,7 +1070,7 @@ void costLineFitsTheSamples() {
     // line's slope puts its intercept below nothing, and the floor is the
     // cycles' tokens a row, 1, which a row the target is certain to accept
     // passes.
-    CostLine cold(kStreamedClasses);
+    CostLine cold(kLanes, kStreamedClasses);
     LineSamples start;
     for (uint32_t cycle = 0; cycle < 6; ++cycle) {
       const uint32_t rows = cycle ? lanes : lanes * CostLine::kBlockRows;
@@ -938,7 +1104,7 @@ void costLineChoosesItsSteps() {
   // The last rows of the class of a step of `rows` rows.
   const auto classEnd = [](uint32_t rows) {
     const auto next = std::upper_bound(std::begin(kStreamedClasses), std::end(kStreamedClasses), rows);
-    return next == std::end(kStreamedClasses) ? CostLine::kLanes * kNarrow : *next - 1;
+    return next == std::end(kStreamedClasses) ? kLanes * kNarrow : *next - 1;
   };
   // The step of `chances` at `floor`, for lanes holding `holds`.
   const auto stepOf = [&](const std::vector<std::vector<float>> &chances, const std::vector<uint32_t> &holds,
@@ -952,7 +1118,7 @@ void costLineChoosesItsSteps() {
     }
     return std::min(classEnd(std::max(passed, kNarrow)), StepCosts::block(holds).rows);
   };
-  for (uint32_t lanes = 1; lanes <= CostLine::kLanes; ++lanes) {
+  for (uint32_t lanes = 1; lanes <= kLanes; ++lanes) {
     const std::string label = std::to_string(lanes) + " lanes: ";
     std::vector<uint32_t> holds(lanes, StepCosts::kWideCap);
     holds.back() = lanes > 1 ? 3 : StepCosts::kWideCap;
@@ -965,7 +1131,7 @@ void costLineChoosesItsSteps() {
     };
     const splash::ops::StepRows block = StepCosts::block(holds);
     const std::vector<std::vector<float>> none(lanes);
-    CostLine costs(kStreamedClasses);
+    CostLine costs(kLanes, kStreamedClasses);
     // Before a sample, at the seed's floor: certain chances take a draft's
     // block a lane, and chances of 0.05 or none a draft's block of rows.
     const auto seedFloor = static_cast<float>(costs.floor(lanes, false));
@@ -1104,27 +1270,29 @@ void stepsOfNoCost() {
 void invalidSteps() {
   for (const std::vector<uint32_t> &classes :
        {std::vector<uint32_t>{}, std::vector<uint32_t>{3, 9}, std::vector<uint32_t>{1, 9, 3}})
-    rejects([&] { StepCosts costs(classes, 64, false); }, "invalid step classes", "impossible classes made a table");
-  rejects([&] { StepCosts costs(kClasses, 0, false); }, "invalid step classes", "a table of no rows was made");
-  // Four lanes of four rows hold their anchors alone.
-  rejects([&] { StepCosts costs(kClasses, StepCosts::kLanes, false); }, "hold nothing past its lanes' anchors",
+    rejects([&] { StepCosts costs(kLanes, classes, 64, false); }, "invalid step classes",
+            "impossible classes made a table");
+  rejects([&] { StepCosts costs(kLanes, kClasses, 0, false); }, "invalid step classes", "a table of no rows was made");
+  rejects([&] { StepCosts costs(0, kClasses, 64, false); }, "invalid step classes", "a table of no lanes was made");
+  // Eight lanes of eight rows hold their anchors alone.
+  rejects([&] { StepCosts costs(kLanes, kClasses, kLanes, false); }, "hold nothing past its lanes' anchors",
           "a table of the anchors alone was made");
   // The startup runway of a runtime's lanes holds each lane count's
-  // measurement from page 5 (ExecutionLimits::runwayPages): four lanes' 64
-  // pages hold four lanes of 14 points, a MoE target's most today, eight
-  // lanes' 128 eight lanes of 14 at 128 rows a step; a table of a class every
-  // row makes runs past eight lanes' and is refused.
-  using splash::model::ExecutionLimits;
+  // measurement from block 5 (ExecutionLimits::runwayPages, of single-page
+  // blocks here): four lanes' 64 blocks hold four lanes of 14 points, a MoE
+  // target's most today, eight lanes' 128 eight lanes of 14 at 128 rows a
+  // step; a table of a class every row makes runs past eight lanes' and is
+  // refused.
   static_assert(ExecutionLimits::runwayPages(32, 1, 1) == 64 && ExecutionLimits::runwayPages(32, 4, 1) == 64 &&
                 ExecutionLimits::runwayPages(32, 8, 1) == 128 && ExecutionLimits::runwayPages(128, 5, 1) == 128);
   std::vector<uint32_t> everyRow;
   for (uint32_t row = 1; row <= 128; ++row) everyRow.push_back(row);
-  const StepCosts every(everyRow, 128, false), moe(kClasses, 128, true), four(kClasses, 64, true);
-  rejects([&] { every.requireRunway(5, ExecutionLimits::runwayPages(128, 8, 1), 8); }, "startup runway",
+  const StepCosts every(8, everyRow, 128, false), moe(8, kClasses, 128, true), four(4, kClasses, 64, true);
+  rejects([&] { every.requireRunway(5, ExecutionLimits::runwayPages(128, 8, 1)); }, "startup runway",
           "a table whose measurement runs past the startup runway was taken");
-  moe.requireRunway(5, ExecutionLimits::runwayPages(32, 8, 1), 8);
-  four.requireRunway(5, ExecutionLimits::runwayPages(32, 4, 1), 4);
-  StepCosts costs(kClasses, 64, false);
+  moe.requireRunway(5, ExecutionLimits::runwayPages(32, 8, 1));
+  four.requireRunway(5, ExecutionLimits::runwayPages(32, 4, 1));
+  StepCosts costs(kLanes, kClasses, 64, false);
   const size_t points = costs.points(2).size();
   for (const std::vector<std::vector<double>> &replays :
        {std::vector<std::vector<double>>{}, {std::vector<double>(points - 1, 1.0)},
@@ -1132,7 +1300,7 @@ void invalidSteps() {
         {std::vector<double>(points, NAN)}})
     rejects([&] { costs.measure(2, replays); }, "invalid step replays", "impossible replays were measured");
   require(!costs.measured(2), "refused replays measured a lane count");
-  for (const uint32_t lanes : {0U, StepCosts::kLanes + 1}) {
+  for (const uint32_t lanes : {0U, kLanes + 1}) {
     rejects([&] { static_cast<void>(costs.points(lanes)); }, "invalid step lane count",
             "points of an impossible lane count were given");
     rejects([&] { costs.measure(lanes, std::vector<std::vector<double>>{std::vector<double>(points, 1.0)}); },
@@ -1148,8 +1316,9 @@ void invalidSteps() {
   // lane counts outside a batch.
   for (const std::vector<uint32_t> &classes :
        {std::vector<uint32_t>{}, std::vector<uint32_t>{3, 9}, std::vector<uint32_t>{1, 9, 3}})
-    rejects([&] { CostLine line(classes); }, "invalid step classes", "impossible classes made a cost line");
-  CostLine line(kStreamedClasses);
+    rejects([&] { CostLine line(kLanes, classes); }, "invalid step classes", "impossible classes made a cost line");
+  rejects([&] { CostLine line(0, kStreamedClasses); }, "invalid step classes", "a cost line of no lanes was made");
+  CostLine line(kLanes, kStreamedClasses);
   for (const auto &[rows, tokens, milliseconds] :
        {std::tuple{1U, 2U, 10.0}, std::tuple{17U, 2U, 10.0}, std::tuple{4U, 1U, 10.0}, std::tuple{4U, 5U, 10.0},
         std::tuple{4U, 2U, 0.0}, std::tuple{4U, 2U, double(NAN)}})
@@ -1159,12 +1328,232 @@ void invalidSteps() {
   const std::vector<std::vector<float>> two(2);
   rejects([&] { static_cast<void>(line.choose(spansOf(two), std::vector<uint32_t>{8}, false)); },
           "a step's lanes hold no rows of their own", "lanes that hold no rows of their own took a step");
-  for (const uint32_t lanes : {0U, StepCosts::kLanes + 1}) {
+  for (const uint32_t lanes : {0U, kLanes + 1}) {
     rejects([&] { static_cast<void>(line.floor(lanes, false)); }, "invalid cost line lane count",
             "an impossible lane count had a floor");
     rejects([&] { line.observe(lanes, false, 4, 4, 10.0); }, "invalid cost line lane count",
             "an impossible lane count's cycle was a sample");
   }
+}
+
+// The widths a start measures: each up to eight, then 16 and 32 below its
+// lanes, and its lanes. A runtime's tables are those widths' and no others',
+// each the table of a runtime of the most lanes at that width (so up to
+// eight lanes 1.8.2's: risingPoints), its last point the width's most
+// rows; a MoE target's tables over classes past 128 rows, from the prefill
+// tile's 129, 257 and 385 and the accelerator float tile's 193, 321 and 449
+// (ExecutionPlans::decodeRowClasses on an Apple10 GPU), fit the startup
+// runway at 32 and 64 lanes.
+void measuredWidths() {
+  const auto widths = [](std::initializer_list<uint32_t> each) { return std::vector<uint32_t>(each); };
+  require(ExecutionLimits::measuredLanes(1) == widths({1}) && ExecutionLimits::measuredLanes(5) == widths({1, 2, 3, 4, 5}) &&
+              ExecutionLimits::measuredLanes(8) == widths({1, 2, 3, 4, 5, 6, 7, 8}) &&
+              ExecutionLimits::measuredLanes(9) == widths({1, 2, 3, 4, 5, 6, 7, 8, 9}) &&
+              ExecutionLimits::measuredLanes(16) == widths({1, 2, 3, 4, 5, 6, 7, 8, 16}) &&
+              ExecutionLimits::measuredLanes(17) == widths({1, 2, 3, 4, 5, 6, 7, 8, 16, 17}) &&
+              ExecutionLimits::measuredLanes(33) == widths({1, 2, 3, 4, 5, 6, 7, 8, 16, 32, 33}) &&
+              ExecutionLimits::measuredLanes(64) == widths({1, 2, 3, 4, 5, 6, 7, 8, 16, 32, 64}),
+          "a start measures other widths than each up to eight, 16 and 32 below its lanes, and its lanes");
+  constexpr uint32_t kWide[] = {1, 3, 9, 17, 25, 33, 49, 65, 129, 193, 257, 321, 385, 449};
+  constexpr uint32_t kMost = ExecutionLimits::maximumBatchWidth;
+  const StepCosts most(kMost, kWide, ExecutionLimits::stepRows(kMost), true);
+  for (const uint32_t lanes : {1U, 4U, 5U, 8U, 32U, 64U}) {
+    const std::vector<uint32_t> measured = ExecutionLimits::measuredLanes(lanes);
+    const StepCosts costs(lanes, kWide, ExecutionLimits::stepRows(lanes), true);
+    costs.requireRunway(5, ExecutionLimits::runwayPages(128, lanes, 1));
+    for (uint32_t width = 1; width <= lanes; ++width) {
+      const std::string label = std::to_string(width) + " of " + std::to_string(lanes) + " lanes: ";
+      if (!std::ranges::binary_search(measured, width)) {
+        rejects([&] { static_cast<void>(costs.points(width)); }, "invalid step lane count",
+                label + "a width the start does not measure has a table");
+        continue;
+      }
+      const std::span<const StepCosts::Point> points = costs.points(width);
+      require(points.back().last == ExecutionLimits::stepRows(width), label + "a table ends short of its rows");
+      if (width > kMost)
+        continue;
+      const std::span<const StepCosts::Point> those = most.points(width);
+      bool same = points.size() == those.size();
+      for (size_t i = 0; same && i < points.size(); ++i)
+        same = points[i].first == those[i].first && points[i].last == those[i].last &&
+               points[i].cap == those[i].cap && points[i].rises == those[i].rises;
+      require(same, label + "a table differs from the most lanes' of its width");
+    }
+  }
+}
+
+// A width between two measured ones is priced from both, its rows at the
+// smaller while its table holds them at the step's lane cap, else at the
+// larger, and its lanes at the slope between them; a width past the widest
+// measured one from that one, at the slope of the widest two. On costs that
+// add a class's price, half a millisecond a lane and an eighth at the wide
+// cap, it takes the step its own measured table would, at the same cost,
+// over random chances and over lanes each certain of a draft's block,
+// whether the classes rise or not, with every width a start of 64 lanes
+// measures measured and with 16 and 64 not. Between measured widths such
+// lanes take no point of the smaller's wide cap: where it costs more past a
+// draft's block a lane than at it, their step is still their own table's. A
+// width with no measured one below it, or past the only one, is not priced:
+// it takes a draft's block a lane, as an unmeasured one. Nor is one whose
+// anchors the widest measured one's steps hold no more than (widths 1 and 2
+// measured, whose 32 rows hold 31 lanes' anchors and a row: from 32 lanes to
+// 64); below that its lanes certain of a draft's block take the most rows of
+// the widest's steps, and a lane adds no less than none where the widest
+// costs less than the one before it, so that its anchors cost more than none.
+void pricesBetweenMeasuredWidths() {
+  constexpr uint32_t kWide[] = {1, 3, 9, 17, 25, 33, 49, 65, 129, 257, 385};
+  // `past` more at the wide cap past a draft's block a lane.
+  const auto cost = [&](uint32_t lanes, const StepCosts::Point &p, double past) {
+    return 8.0 + 2.0 * double(std::ranges::upper_bound(kWide, p.last) - std::begin(kWide)) + 0.5 * lanes +
+           (p.cap == StepCosts::kWideCap ? 0.125 + (p.last > lanes * StepCosts::kNarrowCap ? past : 0.0) : 0.0);
+  };
+  const auto measuredAt = [&](uint32_t lanes, bool rising, const std::vector<uint32_t> &widths, double past = 0.0) {
+    StepCosts costs(lanes, kWide, ExecutionLimits::stepRows(lanes), rising);
+    for (const uint32_t width : widths) {
+      std::vector<double> replay;
+      for (const StepCosts::Point &point : costs.points(width))
+        replay.push_back(cost(width, point, past));
+      costs.measure(width, std::vector<std::vector<double>>(StepCosts::kReplays, replay));
+    }
+    return costs;
+  };
+  std::mt19937_64 random(0x1a9e5);
+  std::uniform_real_distribution<double> unit(0.0, 1.0);
+  const auto curvesOf = [&](uint32_t lanes, uint32_t trial) {
+    // The last trial's lanes are each certain of a draft's block.
+    if (trial == 20)
+      return std::vector<std::vector<float>>(lanes, std::vector<float>(StepCosts::kNarrowCap - 1, 1.0F));
+    std::vector<std::vector<float>> curves(lanes);
+    for (std::vector<float> &curve : curves) {
+      curve.resize(random() % StepCosts::kWideCap);
+      for (float &chance : curve)
+        chance = static_cast<float>(unit(random));
+      std::ranges::sort(curve, std::greater<>());
+    }
+    return curves;
+  };
+  for (const bool rising : {false, true}) {
+    const StepCosts every = measuredAt(64, rising, ExecutionLimits::measuredLanes(64)),
+                    partly = measuredAt(64, rising, {1, 2, 3, 4, 5, 6, 7, 8, 32}),
+                    steep = measuredAt(64, rising, ExecutionLimits::measuredLanes(64), 1.0);
+    // Widths at no class's last rows, whose anchors alone no table prices.
+    for (const uint32_t lanes : {9U, 12U, 15U, 17U, 20U, 31U, 33U, 40U, 47U, 63U}) {
+      const StepCosts own = measuredAt(lanes, rising, ExecutionLimits::measuredLanes(lanes));
+      for (uint32_t trial = 0; trial <= 20; ++trial) {
+        const std::vector<std::vector<float>> curves = curvesOf(lanes, trial);
+        const StepCosts::Choice measured = own.choose(spansOf(curves));
+        for (const StepCosts *costs : {&every, &partly}) {
+          const StepCosts::Choice priced = costs->choose(spansOf(curves));
+          require(priced.step.rows == measured.step.rows && priced.step.laneCap == measured.step.laneCap &&
+                      priced.milliseconds == measured.milliseconds && priced.expected == measured.expected &&
+                      measured.milliseconds > 0.0,
+                  std::to_string(lanes) + " lanes priced from other widths chose " +
+                      std::to_string(priced.step.rows) + " rows at " + std::to_string(priced.milliseconds) +
+                      " ms where their own table chose " + std::to_string(measured.step.rows) + " at " +
+                      std::to_string(measured.milliseconds));
+        }
+      }
+      const std::vector<std::vector<float>> sure = curvesOf(lanes, 20);
+      const StepCosts::Choice steeper = steep.choose(spansOf(sure)), measured = own.choose(spansOf(sure));
+      require(steeper.step.rows == measured.step.rows && steeper.milliseconds == measured.milliseconds,
+              std::to_string(lanes) + " lanes of a draft's block each were priced at a wide cap's point");
+    }
+  }
+  const StepCosts lone = measuredAt(64, false, {8});
+  for (const uint32_t lanes : {4U, 8U, 12U}) {
+    const std::vector<std::vector<float>> sure(lanes, std::vector<float>(StepCosts::kWideCap - 1, 1.0F));
+    const StepCosts::Choice choice = lone.choose(spansOf(sure));
+    require(lanes == 8 ? choice.milliseconds > 0.0
+                       : choice.milliseconds == 0.0 && choice.step.rows == 8 * lanes &&
+                             choice.step.laneCap == StepCosts::kNarrowCap,
+            std::to_string(lanes) + " lanes beside a lone measured width were priced, or its own not");
+  }
+  // Eight lanes 10 ms cheaper than seven, as noise can make them.
+  StepCosts cheaper(64, kWide, ExecutionLimits::stepRows(64), true);
+  for (uint32_t width = 1; width <= 8; ++width) {
+    std::vector<double> replay;
+    for (const StepCosts::Point &point : cheaper.points(width))
+      replay.push_back(cost(width, point, 0.0) - (width == 8 ? 10.0 : 0.0));
+    cheaper.measure(width, std::vector<std::vector<double>>(StepCosts::kReplays, replay));
+  }
+  const auto pastTheWidest = [](const StepCosts &costs, uint32_t widest, uint32_t lanes) {
+    const std::vector<std::vector<float>> sure(lanes, std::vector<float>(StepCosts::kWideCap - 1, 1.0F)),
+        none(lanes);
+    const StepCosts::Choice taken = costs.choose(spansOf(sure)), anchors = costs.choose(spansOf(none));
+    const uint32_t last = costs.points(widest).back().last;
+    const std::string label = std::to_string(lanes) + " lanes past " + std::to_string(widest) + ": ";
+    require(lanes >= last ? taken.milliseconds == 0.0 && taken.step.rows == StepCosts::kNarrowCap * lanes &&
+                                taken.step.laneCap == StepCosts::kNarrowCap
+                          : taken.step.rows == last && anchors.milliseconds > 0.0,
+            label + "were priced past the widest's steps, took other rows than its most, or their anchors at no "
+                    "cost");
+  };
+  for (const uint32_t lanes : {3U, 4U, 5U, 31U, 32U, 33U, 40U, 64U})
+    pastTheWidest(measuredAt(64, true, {1, 2}), 2, lanes);
+  for (const uint32_t lanes : {9U, 12U, 16U, 17U, 40U, 64U})
+    pastTheWidest(cheaper, 8, lanes);
+}
+
+// A lane count's residual, where a start measures that count: the decayed
+// mean of its cycles' walls, at most twice their predicted costs, less those
+// costs, none before such a cycle. A count memory kept from its measurement
+// has one, of its cycles priced past the widest measured count; one the start
+// does not measure has none, and its cycles leave the others' as they were.
+// k learns from the cycles of measured widths alone: neither a count between
+// two measured ones nor one past the widest teaches it.
+void stepResiduals() {
+  using splash::model::ExecutionLimits;
+  constexpr uint32_t kWide[] = {1, 3, 9, 17, 25, 33, 49, 65, 129, 257, 385};
+  // Up to 16 of 64 lanes measured, each step of a width at 10 ms and 1 more
+  // a lane: 8 lanes' steps up to 64 rows cost 18, 16 lanes' 26.
+  StepCosts costs(64, kWide, ExecutionLimits::stepRows(64), false);
+  for (const uint32_t width : {1U, 2U, 3U, 4U, 5U, 6U, 7U, 8U, 16U})
+    costs.measure(width, std::vector<std::vector<double>>(
+                             StepCosts::kReplays, std::vector<double>(costs.points(width).size(), 10.0 + width)));
+  const auto cycle = [&](uint32_t lanes, double milliseconds) {
+    costs.observeContext({lanes, 2 * lanes, StepCosts::kNarrowCap}, std::vector<uint32_t>(lanes, 2),
+                         std::vector<uint64_t>(lanes, 0), milliseconds);
+  };
+  require(!costs.residual(8) && !costs.residual(64), "a lane count had a residual before its cycles");
+  cycle(8, 20.0);
+  require(costs.residual(8) == 2.0, "a cycle 2 ms over its price is not its lane count's residual");
+  // 12 lanes, priced at 8 lanes' 18 and 4 more: a count the start does not
+  // measure.
+  cycle(12, 40.0);
+  require(!costs.residual(12) && costs.residual(8) == 2.0, "a count the start does not measure kept a residual");
+  // A stall of 100 ms counts at twice its predicted 18.
+  cycle(8, 100.0);
+  const double decay = StepCosts::kContextDecay;
+  require(std::fabs(*costs.residual(8) - (2.0 * decay + 18.0) / (decay + 1.0)) < 1e-12,
+          "a lane count's residual is not its cycles' decayed mean, a stall at twice its price");
+  // 64 lanes' 128 rows, priced at 16 lanes' 26 and 48 more.
+  cycle(64, 80.0);
+  require(costs.residual(64) == 6.0, "a count memory kept from its measurement had no residual of its cycles");
+  // At 30K tokens of history a lane: cycles of 12 and 64 lanes leave k none,
+  // and one of 16 lanes, 24 ms past its price over 480 passes, makes it 0.05.
+  const auto historied = [&](uint32_t lanes, double milliseconds) {
+    costs.observeContext({lanes, 2 * lanes, StepCosts::kNarrowCap}, std::vector<uint32_t>(lanes, 2),
+                         std::vector<uint64_t>(lanes, 30000), milliseconds);
+  };
+  historied(12, 60.0);
+  historied(64, 120.0);
+  require(costs.contextCost() == 0.0, "a cycle of a count priced from other counts' tables taught k");
+  historied(16, 50.0);
+  require(std::fabs(costs.contextCost() - 0.05) < 1e-12, "a measured count's cycle did not teach k");
+}
+
+// Past four lanes a cost line's seed is four lanes' shape at as many rows a
+// lane, at 64 lanes too, and a line of 64 lanes floors and takes its cycles
+// as one of fewer.
+void costLinePastEightLanes() {
+  for (const uint32_t lanes : {9U, 33U, 64U})
+    for (const uint32_t perLane : {1U, 2U, 3U, 8U})
+      require(CostLine::seed(lanes, perLane * lanes) == CostLine::seed(4, perLane * 4),
+              "the seed of " + std::to_string(lanes) + " lanes is not four lanes' shape");
+  CostLine line(64, kStreamedClasses);
+  require(std::fabs(line.floor(64, false) - 0.6 / 2.8) <= 1e-12, "64 lanes' seed floor is not four lanes'");
+  line.observe(64, false, 128, 100, 40.0);
+  require(line.line(64, false).has_value(), "a cycle of 64 lanes was no sample");
 }
 
 } // namespace
@@ -1178,15 +1567,21 @@ int main() {
     invalidInputs();
     replaysMedian();
     risingPoints();
+  betweenPoints();
     choiceOverTheTable();
     unmeasuredAndBounds();
     laneChancesBound();
     recallsTheTable();
     contextPerPass();
+    cycleWithinItsTime();
     costLineFitsTheSamples();
     costLineChoosesItsSteps();
     stepsOfNoCost();
     invalidSteps();
+    measuredWidths();
+    pricesBetweenMeasuredWidths();
+    stepResiduals();
+    costLinePastEightLanes();
   } catch (const std::exception &error) {
     std::cerr << "verify_budget_test: FAIL: " << error.what() << '\n';
     return 1;

@@ -16,10 +16,11 @@ namespace splash::ops::ane_ffn {
 // device, the GPU's part through `linear`, with chunks in `ffn` and the
 // residual and output of alternate layers in `hidden`, all of which it
 // overwrites, through the split's path: begin(), its layers as add() encodes
-// them, commit() and its completion check (layer() in
-// AneFfnMeasurement.cpp). A program it compiles waits for the ANE's service
-// until `interrupted` returns true. Each duration passes usable() where it is
-// measured.
+// them, commit() and its completion check, whose failure throws ane::Refused
+// as AneFfn::verify's does, which a start counts as the Neural Engine's
+// refusal (layer() in AneFfnMeasurement.cpp, engine::finishAneFfn). A program
+// it compiles waits for the ANE's service until `interrupted` returns true.
+// Each duration passes usable() where it is measured.
 class Measurement final {
 public:
   Measurement(metal::MetalBackend &backend, const Linear &linear, std::span<const SwiGluProjections> layers,
@@ -27,7 +28,8 @@ public:
               std::function<bool()> interrupted);
 
   // The split's GPU part alone and its split layer of full chunks with the
-  // ANE taking the channel units nearest two shares, at the higher one also
+  // ANE taking the channel units nearest two shares, within the most every
+  // Mac compiles (ane_ffn::time, AneFfn::limitedUnits), at the higher one also
   // of a step of half a full chunk's rows, and the GPU's FFN alone, on the
   // same four layers spread over the model, whose formats can differ with
   // depth: a program of one function of a full chunk's rows, and of a half's

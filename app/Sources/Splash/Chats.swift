@@ -769,11 +769,15 @@ enum ChatClient {
     }
 
     /// What the error in a response's body to `messages` says: a prompt too long for the model's
-    /// context, in the app's words; any other, in the server's.
+    /// context, in the app's words; any other, in the server's. The server answers a request that
+    /// does not fit in its memory, or in its SSD cache's quota, with `context_length_exceeded`
+    /// too, and a message that says why and what helps; only a prompt over the context has one
+    /// that begins "prompt exceeds the context window" (docs/api.md, Errors).
     static func message(of data: Data, for messages: [ChatMessage], server: ChatTarget) -> String? {
         struct Body: Decodable { struct Problem: Decodable { let message: String; let code: String? }; let error: Problem }
         guard let problem = try? JSONDecoder().decode(Body.self, from: data).error else { return nil }
-        guard problem.code == "context_length_exceeded" else { return problem.message }
+        guard problem.code == "context_length_exceeded", problem.message.hasPrefix("prompt exceeds the context window")
+        else { return problem.message }
         let context = server.context.map { "the model’s \(ContextLength.figure($0))-token context" } ?? "the model’s context"
         // A new chat leaves the earlier messages behind; a first message has none to leave.
         return messages.count == 1 ? "This message is longer than \(context)."

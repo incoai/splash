@@ -18,6 +18,7 @@
 #include <fstream>
 #include <iostream>
 #include <iterator>
+#include <optional>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -47,6 +48,8 @@ model::DFlashDraftLayout draftOf(std::string_view family) {
     return test::flintDraft();
   if (family == model::Inkling2LoopLayout{}.family)
     return test::inkling2Draft();
+  if (family == model::MuseGlimmerLayout{}.family)
+    return test::museGlimmerDraft();
   throw std::logic_error(std::string(family) + " has no draft to take its values with");
 }
 
@@ -82,9 +85,26 @@ std::string familyValues() {
     if (kv.windowedLayers)
       out << " window " << kv.windowTokens << " layers 0x" << std::hex << kv.windowedLayers << std::dec;
     out << '\n';
-    for (const kv::Format format : {kv::Format::Int8, kv::Format::BFloat16}) {
+    // Each KV format the family takes (FamilyFacts::kvFormats); a start of
+    // any other stops before anything is planned of it, naming the family
+    // trained with it (model::kvFormatRefusal).
+    std::vector<kv::Format> formats;
+    for (const kv::FormatFacts &facts : kv::kFormatFacts) {
+      const std::optional<std::string> refusal = model::kvFormatRefusal(model, facts.format);
+      if (own.kvFormats & kv::formatBit(facts.format)) {
+        require(!refusal, std::string(family.family) + " refused a KV format it takes");
+        formats.push_back(facts.format);
+        continue;
+      }
+      const std::string trained = facts.format == kv::Format::Q4 ? "Muse-Glimmer-1.5-30B" : "Qwen4-35B-A3B";
+      require(refusal == "--kv-format " + std::string(facts.name) + " is the KV format " + trained +
+                             " was trained with; " + std::string(family.family) + " takes " + kv::formatChoices(own.kvFormats),
+              std::string(family.family) + "'s refusal of " + std::string(facts.name) + " is " + refusal.value_or("none"));
+    }
+    for (const kv::Format format : formats) {
       kv::Layout layout = kv;
       layout.format = format;
+      require(layout.valid(), std::string(family.family) + " takes a KV format its layout cannot hold");
       out << "kv " << kv::formatName(format) << " page " << layout.bytesPerModelPage(kv::PageForm::Full)
           << " index-page " << layout.bytesPerModelPage(kv::PageForm::Index)
           << " alignment " << layout.extentAlignmentPages() << " extents " << layout.minimumExtentPages() << ".."
@@ -100,7 +120,7 @@ std::string familyValues() {
       out << "state " << (format == ops::GdnStateFormat::Float32 ? "fp32" : "bf16") << " cell "
           << states.target.cellBytes() << " lane " << states.laneBytes() << " cached " << states.cachedBytes()
           << '\n';
-      for (const kv::Format kvFormat : {kv::Format::Int8, kv::Format::BFloat16}) {
+      for (const kv::Format kvFormat : formats) {
         kv::Layout layout = kv;
         layout.format = kvFormat;
         const engine::RuntimeCacheIdentity identity = engine::makeRuntimeCacheIdentity(
@@ -109,8 +129,8 @@ std::string familyValues() {
             << (format == ops::GdnStateFormat::Float32 ? "fp32" : "bf16") << ' '
             << engine::persistentCacheNamespace(identity, states) << '\n';
         // bf16 activations (--activations bf16) compute other pages and
-        // states than auto's: a namespace of their own, while auto's, the
-        // golden's, stays the one 1.7.3 wrote.
+        // states than auto's: a namespace of their own, while auto's is the
+        // golden's.
         engine::RuntimeCacheIdentity bf16 = identity;
         bf16.activations = ops::Int8Activations::Off;
         require(engine::persistentCacheNamespace(bf16, states) != engine::persistentCacheNamespace(identity, states),

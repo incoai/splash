@@ -6,9 +6,10 @@
 // (message_gate_test_prepare), the down projection and the forget and gain
 // projections through the float tile (ops::addGgufFloat), and the gated row
 // (1 - tanh(forget g)) x + tanh(gain g) m in fp32 through the weighted RMS
-// norm into bf16 (message_gate_test_norm). It rounds where the fused kernels
-// do (metal/abi/MessageGate.h), its sums in other orders: the engine's path
-// until the fused kernels took every call, which the tests check them with.
+// norm into bf16 (message_gate_test_norm). It rounds where the engine's
+// kernels do (metal/abi/MessageGate.h), its sums in other orders: the engine's
+// path until kernels of the gates' own took every call, which the tests check
+// them with.
 // One threadgroup of MESSAGE_GATE_REFERENCE_THREADS threads a row.
 #ifdef __METAL_VERSION__
 #include <metal_stdlib>

@@ -7,6 +7,8 @@
 #include "model/QwenState.hpp"
 #include "tests/engine/StateCodecReference.hpp"
 #include "tests/engine/TestChecks.hpp"
+#include "tests/engine/TestMethodReplacement.hpp"
+#include "ops/RowCopy.hpp"
 
 #include <unistd.h>
 
@@ -220,6 +222,12 @@ void testLayoutFormulas() {
           "GDN recurrent layer formula is wrong");
   require(kTargetState.recurrentBytes() == 150'994'944,
           "GDN recurrent parity formula is wrong");
+  // A layer's decode tape holds 16 rows of 10,240 convolution inputs and
+  // 8,192 k and v values in bf16, 48 fp32 decays and 48 bf16 betas; a lane's
+  // cell holds every layer's after its state, in whole host pages.
+  require(kTargetState.tapeLayerBytes() == 594'432 && kTargetState.tapeBytes() == 28'540'928 &&
+              kTargetState.runningCellBytes() == kTargetState.cellBytes() + 28'540'928,
+          "GDN decode tape formula is wrong");
   require(kDraftState.tensorBytes() == 4'194'304,
           "draft tensor formula is wrong");
   require(kDraftState.ringBytes() == 41'943'040,
@@ -227,9 +235,9 @@ void testLayoutFormulas() {
   // 2048 rows of 5120 4-bit codes and 80 fp16 scale-minimum pairs.
   require(kDraftState.windowBytes() == 5'898'240,
           "context window formula is wrong");
-  require(kStateLayout.laneBytes() == 356'122'624,
+  require(kStateLayout.laneBytes() == 413'204'480,
           "per-lane byte formula is wrong");
-  require(uint64_t{4} * kStateLayout.laneBytes() == 1'424'490'496,
+  require(uint64_t{4} * kStateLayout.laneBytes() == 1'652'817'920,
           "four-lane byte formula is wrong");
   // A cached state's recurrent layer: a byte of code per value and a bf16
   // scale per 32 of them.
@@ -238,14 +246,19 @@ void testLayoutFormulas() {
           "cached recurrent layer formula is wrong");
   require(kStateLayout.cachedBytes() == 49'152'000,
           "prefix byte formula is wrong");
-  // A bf16 recurrent state takes half the bytes; the convolution rows keep
-  // theirs, and a cached state its codes.
+  // A bf16 recurrent state takes half the bytes; the convolution rows and
+  // the tape keep theirs, and a cached state its codes.
   model::CompositeStateLayout bfloat = kStateLayout;
   bfloat.target.format = ops::GdnStateFormat::BFloat16;
   require(bfloat.target.recurrentLayerBytes() == 1'572'864 &&
-              bfloat.target.convolutionBytes() == 3'145'728 &&
-              bfloat.laneBytes() == 205'127'680 && bfloat.cachedBytes() == 49'152'000,
+              bfloat.target.convolutionBytes() == 3'145'728 && bfloat.target.tapeBytes() == 28'540'928 &&
+              bfloat.laneBytes() == 262'209'536 && bfloat.cachedBytes() == 49'152'000,
           "bf16 state byte formula is wrong");
+  // A target without GDN layers holds no tape, its auxiliary state alone.
+  constexpr model::GdnStateLayout auxiliaryOnly{.auxiliaryBytes = 1'916'928};
+  static_assert(auxiliaryOnly.valid() && !auxiliaryOnly.tapeLayerBytes() && !auxiliaryOnly.tapeBytes() &&
+                auxiliaryOnly.runningCellBytes() == auxiliaryOnly.cellBytes() &&
+                auxiliaryOnly.cellBytes() == 1'916'928);
 }
 
 void testOffloadAllocationFailure(metal::MetalBackend &backend) {
@@ -331,6 +344,9 @@ void testDiskRestore(metal::MetalBackend &backend) {
   const auto images = restoredImage(storage, 0);
   storage.updateLengths(0, published(4096));
   auto source = storage.snapshot(0);
+  // The lane goes on from the state as cached, its codes decoded, as a
+  // restore from it does.
+  require(stateImage(storage, 0) == images, "a snapshot left the lane's state apart from its codes");
   auto write = source->offload({});
   require(write != nullptr, "disk offload not admitted");
   auto disk = write->state();
@@ -344,8 +360,13 @@ void testDiskRestore(metal::MetalBackend &backend) {
   write.reset();
   const auto beforeRestore = storage.actualAllocatedBytes();
   word(gdn.stateBase) = 0;
-  // The rings are the runtime's to compute from the window again.
+  // The rings are the runtime's to compute from the window again, and the
+  // cells' tapes hold no part of a state.
   word(keys) = 0x5a5a5a5a;
+  const uint64_t tapeTail = kTargetState.tapeBytes() - sizeof(uint32_t);
+  word(storage.current(0).tape) = 0x6b6b6b6b;
+  word(storage.next(0).tape) = 0x7c7c7c7c;
+  word(storage.next(0).tape, tapeTail) = 0x8d8d8d8d;
   storage.updateLengths(0, {});
   bool committed = false;
   auto read = storage.beginRestore(0, *disk, true, {}, [&] { committed = true; });
@@ -359,6 +380,9 @@ void testDiskRestore(metal::MetalBackend &backend) {
           "disk state changed target values or metadata");
   require(word(window) == 0x0c0c0c0c && word(keys) == 0x5a5a5a5a,
           "disk state changed the window, or a restore wrote the rings");
+  require(word(storage.current(0).tape) == 0x6b6b6b6b && word(storage.next(0).tape) == 0x7c7c7c7c &&
+              word(storage.next(0).tape, tapeTail) == 0x8d8d8d8d,
+          "a disk restore, which lands in the next cell's state, wrote a cell's tape");
   read = storage.beginRestore(0, *disk, false, {}, [] {});
   require(finishWhenReady(*read) && storage.metadata(0).lengths.draftLength == 0 &&
               storage.metadata(0).lengths.draftBase == 4096 &&
@@ -458,6 +482,7 @@ void testDirectDiskSnapshot(metal::MetalBackend &backend) {
   const uint64_t before = storage.actualAllocatedBytes();
   auto write = storage.snapshotToDisk(0, {});
   require(write != nullptr, "direct disk snapshot was not admitted");
+  require(stateImage(storage, 0) == images, "a disk snapshot left the lane's state apart from its codes");
   require(storage.actualAllocatedBytes() == before && storage.idleCells() == 0 &&
               storage.idleWindows() == 0,
           "direct disk snapshot took a cache slot");
@@ -968,6 +993,58 @@ void testAttentionOnlyTarget(metal::MetalBackend &backend) {
           "an attention-only storage's buffers outlived it");
 }
 
+// A lane's cells hold their decode tapes after their states
+// (GdnStateLayout::runningCellBytes), in views of their own, and the pool
+// keeps, counts and releases a cell with its tape. A lane taken from the pool
+// holds no pending rows, so no step reads a row of a tape its own steps did
+// not write: an activation and a cold start leave the tapes as they were. A
+// reply's state releases a pooled lane's cell, its tape with it, to fund its
+// cached cell.
+void testTapesRideWithTheirCells(metal::MetalBackend &backend) {
+  MemoryGovernor governor(backend, backend.capabilities().recommendedMaxWorkingSetBytes, 1, 1,
+                          queryHostMemory, 0);
+  const test::ClaimScope start(governor, ClaimClass::Floor);
+  model::QwenStateStorage storage(backend, governor.allocationAdmission(), kStateLayout, nullptr);
+  require(storage.startBytes() == kStateLayout.laneBytes(), "a lane's start does not count its cells' tapes");
+  require(static_cast<bool>(storage.tryActivateLane(0, 1)) &&
+              storage.actualAllocatedBytes() >= kStateLayout.laneBytes(),
+          "a lane did not allocate its cells with their tapes");
+  for (const model::GdnParityBuffers *cell : {&storage.current(0), &storage.next(0)})
+    require(cell->stateBase.sizeBytes() == kTargetState.cellBytes() &&
+                cell->tape.sizeBytes() == kTargetState.tapeBytes() &&
+                cell->tape.contents() ==
+                    static_cast<const uint8_t *>(cell->stateBase.contents()) + kTargetState.cellBytes(),
+            "a lane cell's state and tape are not its allocation's two views");
+  const uint64_t tapeTail = kTargetState.tapeBytes() - sizeof(uint32_t);
+  word(storage.current(0).tape) = 0x11111111;
+  word(storage.next(0).tape, tapeTail) = 0x22222222;
+  storage.swapDecodeParity(0, test::chainPath(3));
+  storage.releaseLane(0, 1);
+  require(storage.idleCells() == 2 && storage.idleBytes(0, false, false) == kStateLayout.laneBytes() &&
+              storage.startBytes() == 0,
+          "the pool does not count its cells' tapes");
+  // Cell 0 is the reactivated lane's current one, as before.
+  require(static_cast<bool>(storage.tryActivateLane(0, 2)) && storage.metadata(0).pendingPath == 0 &&
+              word(storage.current(0).tape) == 0x11111111 && word(storage.next(0).tape, tapeTail) == 0x22222222,
+          "an activation left rows pending or wrote a pooled cell's tape");
+  storage.clearForColdStart(0);
+  require(word(storage.current(0).stateBase) == 0 && word(storage.current(0).tape) == 0x11111111,
+          "a cold start did not clear the state alone");
+  storage.releaseLane(0, 2);
+
+  // A reply's cached cell and window, as a borrowed reply holds them.
+  const metal::MetalBuffer cell = backend.allocateBuffer(kTargetState.cachedCellBytes(), metal::BufferStorage::Shared,
+                                                         "reply cell"),
+                           window = backend.allocateBuffer(kDraftState.windowBytes(), metal::BufferStorage::Shared,
+                                                           "reply window");
+  fill(cell, 41);
+  uint64_t funded = 0;
+  const auto reply = storage.saveReply(cell, window, published(4096), [&](uint64_t bytes) { funded += bytes; });
+  require(reply && reply->bytes() == kStateLayout.cachedBytes() && funded >= kTargetState.runningCellBytes() &&
+              storage.idleCells() == 1,
+          "a reply did not exchange a pooled cell and its tape for its cached cell");
+}
+
 // A lane's start allocates startBytes, the lane's buffers the pool lacks,
 // and the states its claims then evict leave idleBytes after the start to
 // release: they refill the lane's buffers the start took from the pool
@@ -1150,6 +1227,51 @@ void testAccountingAcrossCapturesAndRestores(metal::MetalBackend &backend) {
   }
 }
 
+// Let the command end, holding its tail behind an event until the host
+// tries to clear a failed lane. The tail must still read the old ring.
+id<MTLSharedEvent> ringGate = nil;
+IMP makeRingBuffer = nullptr;
+id holdRingRead(id queue, SEL selector) {
+  id<MTLCommandBuffer> command = reinterpret_cast<id (*)(id, SEL)>(makeRingBuffer)(queue, selector);
+  [command encodeWaitForEvent:ringGate value:1];
+  return command;
+}
+
+void clearAfterTail(metal::MetalBackend &backend, model::QwenStateStorage &storage) {
+  const auto &ring = storage.draft(0).front();
+  const auto destination = storage.current(0).stateBase;
+  const uint32_t before = word(ring.keys);
+  metal::CommandGraph part, tail;
+  ops::RowCopy::add(part, ring.values, {0, 2}, destination, {0, 2}, 1, 2);
+  ops::RowCopy::add(tail, ring.keys, {0, 2}, destination, {0, 2}, 1, 2);
+  id<MTLDevice> device = MTLCreateSystemDefaultDevice();
+  id<MTLCommandQueue> queue = [device newCommandQueue];
+  ringGate = [device newSharedEvent];
+  {
+    std::optional<test::MethodReplacement> gate;
+    (void)backend.submitCommandPartsAsync(part.command(), [&] { return part.command(); }, {}, [&] {
+      // The event precedes the copy, even if the GPU starts immediately.
+      gate.emplace(queue, @selector(commandBuffer), reinterpret_cast<IMP>(holdRingRead));
+      makeRingBuffer = gate->original;
+      return tail.command();
+    }).wait();
+  }
+  require(backend.tailFollows() != 0, "no draft tail to read the ring");
+  auto open = std::async(std::launch::async, [] {
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    ringGate.signaledValue = 1;
+  });
+  storage.clearDraftRings(0);
+  const bool settled = backend.tailFollows() == 0 && ringGate.signaledValue == 1;
+  open.get();
+  backend.settleTail();
+  ringGate = nil;
+  require(settled && word(destination) == before,
+          "the host cleared a ring before its tail read it: read " + std::to_string(word(destination)) +
+              ", expected " + std::to_string(before));
+  word(destination) = 0;
+}
+
 void run(const std::string &metallib) {
   using model::QwenCompositeState;
   using model::QwenLogicalLengths;
@@ -1168,6 +1290,7 @@ void run(const std::string &metallib) {
   testPersistKeepsTheRamCopy(backend);
   testReservations(backend);
   testAttentionOnlyTarget(backend);
+  testTapesRideWithTheirCells(backend);
   testKeptLaneBesideALaneInService(backend);
   testAccountingAcrossCapturesAndRestores(backend);
   testStartBytes(backend);
@@ -1234,6 +1357,9 @@ void run(const std::string &metallib) {
             "GDN layer view offset is wrong");
     require(storage.current(0).stateBase.sizeBytes() ==
                     kTargetState.cellBytes() &&
+                storage.current(0).tape.contents() ==
+                    static_cast<uint8_t *>(stableGdnBase) + kTargetState.cellBytes() &&
+                storage.current(0).tape.sizeBytes() == kTargetState.tapeBytes() &&
                 storage.draft(0).size() == kDraftState.layers &&
                 storage.draft(0)[0].keys.sizeBytes() == kDraftState.tensorBytes() &&
                 storage.window(0).sizeBytes() == kDraftState.windowBytes(),
@@ -1387,7 +1513,7 @@ void run(const std::string &metallib) {
     word(storage.draft(0)[0].values) = 0xe2e2e2e2;
     word(lastRing.keys) = 0xe3e3e3e3;
     word(lastRing.values, ringTail) = 0xe4e4e4e4;
-    storage.clearDraftRings(0);
+    clearAfterTail(backend, storage);
     require(word(storage.draft(0)[0].keys) == 0 && word(storage.draft(0)[0].values) == 0 &&
                 word(lastRing.keys) == 0 && word(lastRing.values, ringTail) == 0,
             "the lane's draft rings were not cleared");
