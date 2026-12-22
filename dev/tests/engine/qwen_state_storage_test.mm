@@ -265,7 +265,7 @@ void testOffloadAllocationFailure(metal::MetalBackend &backend) {
   MemoryGovernor governor(backend, backend.capabilities().recommendedMaxWorkingSetBytes, 1, 1,
                           queryHostMemory, 0);
   // What a case's storage allocates through the governor is a start's, in
-  // its Floor claim (design/M.md L7).
+  // its Floor claim.
   const test::ClaimScope start(governor, ClaimClass::Floor);
   constexpr model::CompositeStateLayout layout{{1, 3, 128, 1, 128, 128},
                                                {1, 1, 4, 128}};

@@ -426,9 +426,9 @@ void run(const std::string &metallib) {
         128ULL * 1024 * 1024, 128ULL * 1024 * 1024, [&elasticHostAvailable] {
           return std::optional<HostMemory>(HostMemory{*elasticHostAvailable, *elasticHostAvailable});
         }, 0);
-    // What a case's storage allocates through a governor is a claim's
-    // (design/M.md L7): here a lane's KV growth, which the host gates, and
-    // below a start's, in its Floor claim.
+    // What a case's storage allocates through a governor belongs to a claim:
+    // here a lane's KV growth, which the host gates, and below a start's, in
+    // its Floor claim.
     const test::ClaimScope growth(hostGated, ClaimClass::InService);
     kv::PageStorage hostGatedStorage(
         backend, hostGated.allocationAdmission(), kvLayout, 256, 128);

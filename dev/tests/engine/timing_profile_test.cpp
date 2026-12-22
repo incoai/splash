@@ -222,12 +222,11 @@ void testThePassesSplitTheLayersAndTheirWork() {
           "Flint's full and windowed layers are not counted at their reach");
 }
 
-// Every pass of a command reports the pairs of the target's heaviest
-// attention layer, the whole command's (amend/I.md B1): a pass does not
-// split a layer, and the bound on a layer's pairs holds rows to it whatever
-// the pass. That includes a pass that runs no attention layer (Flash-Next's
-// first of 48, its layer 0) or no full-attention one (Flint's second of 49,
-// a windowed layer).
+// Every pass of a command reports the pairs of the target's heaviest attention
+// layer, the whole command's: a pass does not split a layer, and the bound on
+// a layer's pairs holds rows to it whatever the pass. That includes a pass
+// that runs no attention layer (Flash-Next's first of 48, its layer 0) or no
+// full-attention one (Flint's second of 49, a windowed layer).
 void testEveryPassReportsTheTargetsHeaviestLayer() {
   const model::PrefillLane lanes[] = {{.position = 70'000, .rows = 6000}, {.rows = 2000}};
   for (const TimingProfile *profile : {&test::kM6FlashNextQ2, &test::kFlint}) {

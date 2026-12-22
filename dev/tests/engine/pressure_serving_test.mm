@@ -1,10 +1,9 @@
-// The memory books under a scripted host on Metal (DESIGN §7.11, V.md §4.2,
-// amend/V.md binding 9): a synthetic MoE target whose experts stream, started
-// by ServingRuntime::start as serve starts it, its host a script the test
-// moves, request frames into its native loop and the production control pass
-// between commands. Bytes and counts only, so shader validation and the
-// machine's speed do not change the verdicts. Minutes on the Studio or the M5
-// Pro, under the machine's GPU lock.
+// The memory books under a scripted host on Metal: a synthetic MoE target
+// whose experts stream, started by ServingRuntime::start as serve starts it,
+// its host a script the test moves, request frames into its native loop and
+// the production control pass between commands. Bytes and counts only, so
+// shader validation and the machine's speed do not change the verdicts.
+// Minutes on the Studio or the M5 Pro, under the machine's GPU lock.
 //
 // The target is the synthetic Qwen3.6-35B-A3B geometry (SyntheticModels.hpp
 // moeConfig, 128 routed experts a layer; HiSparse off): its automatic store
@@ -232,10 +231,10 @@ void testEpisodesKeepTheBooks() {
   require(!served.loop().connectionMustClose(), "the engine failed under the host's episodes");
 }
 
-// A start short of host memory (amend/V.md A109): the host leaves less than
-// the store's cap at start, the store starts below it; once the host frees,
-// free room grows every unit it admits in one pass: the store is at its cap
-// within two settled control passes and the host's settling.
+// A start short of host memory: the host leaves less than the store's cap at
+// start, so the store starts below it; once the host frees, free room grows
+// every unit it admits in one pass: the store is at its cap within two settled
+// control passes and the host's settling.
 void testShortStartRegrowsWhenTheHostFrees() {
   const test::TemporaryDirectory root("splash-pressure-short-start");
   auto host = std::make_shared<Host>();

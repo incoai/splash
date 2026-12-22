@@ -865,10 +865,7 @@ class ArchitectureTests(unittest.TestCase):
             # An ignored file is not the repository's.
             (root / ".gitignore").write_text("scratch.md\n")
             (root / "scratch.md").write_text(f"{amendment}V.md\n")
-            with (
-                mock.patch.object(check_architecture, "ROOT", root),
-                mock.patch.object(check_architecture, "NOTE_ALLOWANCE", {}),
-            ):
+            with mock.patch.object(check_architecture, "ROOT", root):
                 self.assertEqual(
                     check_architecture.check_note_references(),
                     [
@@ -913,50 +910,6 @@ class ArchitectureTests(unittest.TestCase):
                                 "runtime/engine/Cache.cpp: names a missing "
                                 f"repository file ({path})"
                             ],
-                        )
-
-    def test_note_allowance_only_shrinks(self):
-        note = "# " + "am" + "end/V.md\n"
-        allowed = {"dev/benchmarks/run.py": 2}
-        with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary)
-            subprocess.run(["git", "init", "-q", str(root)], check=True)
-            source = root / "dev/benchmarks/run.py"
-            source.parent.mkdir(parents=True)
-            with mock.patch.object(check_architecture, "ROOT", root):
-                for count, allowance, errors in (
-                    (2, allowed, []),
-                    (
-                        1,
-                        allowed,
-                        [
-                            "dev/benchmarks/run.py: holds 1 references to notes "
-                            "outside the repository, its allowance 2: lower it"
-                        ],
-                    ),
-                    (
-                        2,
-                        allowed | {"dev/gone.py": 1},
-                        [
-                            "dev/gone.py: has a note allowance but is not in the repository"
-                        ],
-                    ),
-                    # Above its allowance, a file's references are each reported.
-                    (3, allowed, ["dev/benchmarks/run.py: refers to a note"] * 3),
-                ):
-                    with (
-                        self.subTest(count=count, allowance=allowance),
-                        mock.patch.object(
-                            check_architecture, "NOTE_ALLOWANCE", allowance
-                        ),
-                    ):
-                        source.write_text(note * count)
-                        self.assertEqual(
-                            [
-                                error.partition(" outside the repository (")[0]
-                                for error in check_architecture.check_note_references()
-                            ],
-                            errors,
                         )
 
     def test_engine_size_stays_within_its_budget(self):
