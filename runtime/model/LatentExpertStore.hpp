@@ -107,7 +107,7 @@ public:
                                   const std::function<void()> &resident) const override;
   [[nodiscard]] metal::MetalBuffer presentTable(uint32_t layer) const override;
   [[nodiscard]] metal::MetalBuffer lateTable(uint32_t layer) const override;
-  [[nodiscard]] metal::MetalBuffer lateGrid(uint32_t layer) const override;
+  [[nodiscard]] metal::MetalBuffer lateTiles(uint32_t layer) const override;
   [[nodiscard]] metal::MetalBuffer slotTable(uint32_t layer) const override;
   [[nodiscard]] const ops::LatentExpertSlots &expertSlots(uint32_t layer) const override;
   [[nodiscard]] std::shared_ptr<const std::vector<metal::MetalBuffer>> liveChunks() const override;

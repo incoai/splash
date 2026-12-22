@@ -80,9 +80,10 @@ public:
   // A decode step's load in two host steps. The first finds the resident
   // experts and starts the reads of the others, while the GPU runs `mixer`;
   // the second waits for the reads, while it runs `resident`, the experts of
-  // presentTable. Those of lateTable are left to run after it, in the grids of
-  // lateGrid (expand at 0, contract at 16), which are empty when none was
-  // absent. False, with nothing added, where the store loads in one step only.
+  // presentTable. Those of lateTable are left to run after it: lateTiles holds
+  // their tiles alone, as latent_group writes a step's, and none when no expert
+  // was absent. A step of one row has tiles of one row, its route's place.
+  // False, with nothing added, where the store loads in one step only.
   [[nodiscard]] virtual bool addSplitLoad(metal::CommandGraph &, uint32_t /*layer*/, uint32_t /*rows*/,
                                           const metal::MetalBuffer & /*routes*/,
                                           const metal::MetalBuffer & /*tileDescs*/,
@@ -93,7 +94,7 @@ public:
   }
   [[nodiscard]] virtual metal::MetalBuffer presentTable(uint32_t) const { return {}; }
   [[nodiscard]] virtual metal::MetalBuffer lateTable(uint32_t) const { return {}; }
-  [[nodiscard]] virtual metal::MetalBuffer lateGrid(uint32_t) const { return {}; }
+  [[nodiscard]] virtual metal::MetalBuffer lateTiles(uint32_t) const { return {}; }
   [[nodiscard]] virtual metal::MetalBuffer slotTable(uint32_t layer) const = 0;
   [[nodiscard]] virtual const LatentExpertSlots &expertSlots(uint32_t layer) const = 0;
   [[nodiscard]] virtual std::shared_ptr<const std::vector<metal::MetalBuffer>> liveChunks() const = 0;
@@ -246,6 +247,8 @@ private:
   metal::MetalBuffer zeros_, expanded_, latent_, logits_, routes_, grouped_, tileDescs_, groupedLatent_, scales_,
       expertHidden_, expertOut_, routedOut_, unpacked_;
   metal::MetalBuffer foreseenInput_, foreseenLogits_, foreseenRoutes_, foreseenScales_;
+  // 0, 1, 2...: the grouped routes of a step of one row.
+  metal::MetalBuffer oneRowRoutes_;
   metal::MetalBuffer queries_, keys_, values_, indexQ_, indexK_, indexHeads_, scores_, positions_;
   metal::MetalBuffer selectScratch_, mqaPartials_, mqaMeta_;
   metal::MetalBuffer proxyXHalf_, proxyXBias_, proxyCandVal_, proxyCandRow_;

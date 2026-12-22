@@ -425,7 +425,7 @@ struct LatentExpertStore::Impl final {
 
   // A decode load under way between its two steps (addSplitLoad): the reads
   // of the experts its layer routes and lacked. The tables a layer's two
-  // expert passes read, each expert in one of them at most, and the grids of
+  // expert passes read, each expert in one of them at most, and the tiles of
   // the second.
   struct Split final {
     uint32_t layer = UINT32_MAX;
@@ -434,7 +434,9 @@ struct LatentExpertStore::Impl final {
     std::shared_ptr<std::atomic<uint64_t>> bytes;
   };
   Split split;
-  std::vector<metal::MetalBuffer> presentTables, lateTables, lateGrids;
+  std::vector<metal::MetalBuffer> presentTables, lateTables, lateTiles;
+  // A step's tiles at most: its rows' routes, after the two grids.
+  static constexpr uint32_t kLateTiles = ops::HybridText::kForeseenRows * LATENT_ROUTES;
 
   // Prepared by load() and launched on `then` once the next GPU buffer is committed.
   AheadState pendingAhead;
@@ -520,7 +522,7 @@ struct LatentExpertStore::Impl final {
         std::fill_n(static_cast<uint32_t *>(tables->back().contents()), LATENT_EXPERTS, kInvalidSlot);
       }
     for (uint32_t l = 0; l < numLayers; ++l)
-      lateGrids.push_back(backend.allocateBuffer(128, metal::BufferStorage::Shared, "latent late grid"));
+      lateTiles.push_back(backend.allocateBuffer(uint64_t{2u + kLateTiles} * 16u, metal::BufferStorage::Shared, "latent late tiles"));
     chunks.resize(pools.back().firstChunk + pools.back().plan.slotsPerChunk.size());
     for (Pool &p : pools) {
       for (uint32_t c = 0; c < p.plan.floorChunks; ++c)
@@ -789,13 +791,14 @@ struct LatentExpertStore::Impl final {
 
   // The second step of a split load: the late experts are read, and in the
   // table of the pass that follows.
-  void finishSplit(uint32_t layer, uint32_t rows, const metal::MetalBuffer &tileDescsBuf) {
+  void finishSplit(uint32_t layer, uint32_t rows, const metal::MetalBuffer &routesBuf,
+                   const metal::MetalBuffer &tileDescsBuf) {
     const std::lock_guard lock(mutex);
     if (failed) throw std::runtime_error("latent expert store failed: " + failure);
     auto *table = static_cast<uint32_t *>(lateTables[layer].contents());
-    auto *grid = static_cast<uint32_t *>(lateGrids[layer].contents());
+    auto *tiles = static_cast<uint32_t *>(lateTiles[layer].contents());
     std::fill_n(table, LATENT_EXPERTS, kInvalidSlot);
-    std::fill_n(grid, 8, 0u);
+    std::fill_n(tiles, 8, 0u);
     if (!split.batch || split.layer != layer) return;
     const auto batch = std::move(split.batch);
     const auto items = std::move(split.items);
@@ -808,10 +811,22 @@ struct LatentExpertStore::Impl final {
       writeSlotTableLocked(layer, it.expert, encoded);
       table[it.expert] = encoded;
     }
-    const uint32_t tiles = rows == 1 ? LATENT_ROUTES : static_cast<const uint32_t *>(tileDescsBuf.contents())[1];
+    uint32_t count = 0;
+    auto add = [&](uint32_t expert, uint32_t start, uint32_t n) {
+      if (expert >= LATENT_EXPERTS || table[expert] == kInvalidSlot || count == kLateTiles) return;
+      const uint32_t tile[4] = {expert, start, n, 0u};
+      std::copy_n(tile, 4, tiles + (2u + count++) * 4u);
+    };
+    if (rows == 1) {
+      const auto *routes = static_cast<const uint32_t *>(routesBuf.contents());
+      for (uint32_t i = 0; i < LATENT_ROUTES; ++i) add(routes[i], i, 1u);
+    } else {
+      const auto *all = static_cast<const uint32_t *>(tileDescsBuf.contents());
+      for (uint32_t t = 0; t < all[1]; ++t) add(all[(2u + t) * 4u], all[(2u + t) * 4u + 1u], all[(2u + t) * 4u + 2u]);
+    }
     const uint32_t expandColumns = slotViews[layer].expand.suffix.empty() ? 16u : 32u;
-    const uint32_t grids[8] = {LATENT_HIDDEN / expandColumns, tiles, 1u, 0u, LATENT_WIDTH / 16u, tiles, 1u, 0u};
-    std::copy_n(grids, 8, grid);
+    const uint32_t grids[8] = {LATENT_HIDDEN / expandColumns, count, 1u, count, LATENT_WIDTH / 16u, count, 1u, count};
+    std::copy_n(grids, 8, tiles);
     totalReadBytes.fetch_add(moved, std::memory_order_relaxed);
     const std::lock_guard sl(statsMutex);
     uses[1].readBytes += moved;
@@ -1364,14 +1379,14 @@ bool LatentExpertStore::addSplitLoad(metal::CommandGraph &graph, uint32_t layer,
       {impl_->slotTables[layer], impl_->presentTables[layer]});
   // The reads write slots no expert of `resident` lies in, whose lines the
   // GPU so leaves alone until the step returned: the chunks are not named.
-  graph.host([impl = impl_, layer, rows, tileDescs] { impl->finishSplit(layer, rows, tileDescs); }, std::move(timed),
-             metal::HostStepGpu::Awake, {}, resident, {impl_->lateTables[layer], impl_->lateGrids[layer]});
+  graph.host([impl = impl_, layer, rows, routes, tileDescs] { impl->finishSplit(layer, rows, routes, tileDescs); }, std::move(timed),
+             metal::HostStepGpu::Awake, {}, resident, {impl_->lateTables[layer], impl_->lateTiles[layer]});
   return true;
 }
 
 metal::MetalBuffer LatentExpertStore::presentTable(uint32_t layer) const { return impl_->presentTables.at(layer); }
 metal::MetalBuffer LatentExpertStore::lateTable(uint32_t layer) const { return impl_->lateTables.at(layer); }
-metal::MetalBuffer LatentExpertStore::lateGrid(uint32_t layer) const { return impl_->lateGrids.at(layer); }
+metal::MetalBuffer LatentExpertStore::lateTiles(uint32_t layer) const { return impl_->lateTiles.at(layer); }
 
 metal::MetalBuffer LatentExpertStore::slotTable(uint32_t layer) const {
   if (layer >= impl_->numLayers) throw std::out_of_range("latent expert store layer out of range");

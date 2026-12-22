@@ -61,6 +61,8 @@ HybridText::HybridText(metal::MetalBackend &backend, uint32_t rows, uint32_t con
   latent_ = matrix(LATENT_WIDTH);
   logits_ = bytes(rows * LATENT_EXPERTS * 4);
   routes_ = bytes(rows * LATENT_ROUTES * 4);
+  oneRowRoutes_ = bytes(LATENT_ROUTES * 4);
+  for (uint32_t i = 0; i < LATENT_ROUTES; ++i) static_cast<uint32_t *>(oneRowRoutes_.contents())[i] = i;
   foreseenInput_ = bytes(uint64_t{kForeseenRows} * WIDE_WIDTH * 2);
   foreseenLogits_ = bytes(uint64_t{kForeseenRows} * LATENT_EXPERTS * 4);
   foreseenRoutes_ = bytes(uint64_t{kForeseenRows} * LATENT_ROUTES * 4);
@@ -578,15 +580,15 @@ bool HybridText::routedSplit(CommandGraph &graph, const LatentWeights &w, uint32
   const auto &formats = w.stream->expertSlots(w.streamLayer);
   const uint32_t count = rows * LATENT_ROUTES;
   const uint32_t expandColumns = formats.expand.suffix.empty() ? 16u : 32u;
-  auto experts = [&](const MetalBuffer &table, const MetalBuffer &grid) {
+  auto experts = [&](const MetalBuffer &table, const MetalBuffer &late) {
     const metal::DispatchSize expand{LATENT_HIDDEN / expandColumns, count, 1}, contract{LATENT_WIDTH / 16, count, 1};
     auto add = [&](const char *way, const LatentMatrixSlot &m, const MetalBuffer &x, const MetalBuffer &y,
                    const metal::DispatchSize &size, uint64_t at) {
-      const std::string name = std::string("latent_") + way + (rows == 1 ? "_streamed" : "_dedup_streamed") + m.suffix;
-      const MetalBuffer &indirect = grid ? grid : tileDescs_;
-      if (rows == 1 && !grid) graph.add(name, {x, table, routes_, y}, m.at, size);
-      else if (rows == 1) graph.add(name, {x, table, routes_, y}, m.at, size, metal::IndirectGrid{indirect, at}, {256, 1, 1});
-      else graph.add(name, {x, table, grouped_, tileDescs_, y}, m.at, size, metal::IndirectGrid{indirect, at}, {256, 1, 1});
+      const bool whole = rows == 1 && !late;
+      const std::string name = std::string("latent_") + way + (whole ? "_streamed" : "_dedup_streamed") + m.suffix;
+      const MetalBuffer &tiles = late ? late : tileDescs_;
+      if (whole) graph.add(name, {x, table, routes_, y}, m.at, size);
+      else graph.add(name, {x, table, rows == 1 ? oneRowRoutes_ : grouped_, tiles, y}, m.at, size, metal::IndirectGrid{tiles, at}, {256, 1, 1});
       graph.addresses(chunks);
     };
     add("expand", formats.expand, latent_, expertHidden_, expand, 0);
@@ -595,7 +597,7 @@ bool HybridText::routedSplit(CommandGraph &graph, const LatentWeights &w, uint32
   if (!w.stream->addSplitLoad(graph, w.streamLayer, rows, routes_, tileDescs_, nextRoutes, mixer,
                               [&] { experts(w.stream->presentTable(w.streamLayer), {}); }))
     return false;
-  experts(w.stream->lateTable(w.streamLayer), w.stream->lateGrid(w.streamLayer));
+  experts(w.stream->lateTable(w.streamLayer), w.stream->lateTiles(w.streamLayer));
   routedCombine(graph, w, rows);
   return true;
 }
