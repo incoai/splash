@@ -114,6 +114,54 @@ class UpstreamTest(unittest.TestCase):
             upstream.prepare(chosen)
         return output.getvalue(), warnings.getvalue()
 
+    def test_text_only_fitq_install_does_not_retry_vision_on_restart(self):
+        installed = {
+            "family": QWEN4.name,
+            "target_format": "fitq",
+            "vision_format": "none",
+        }
+        selection = mock.Mock(language_only=False)
+        self.assertFalse(upstream._lacks_tower(selection, installed))
+        installed["target_format"] = "mlx-affine"
+        self.assertTrue(upstream._lacks_tower(selection, installed))
+
+    def test_fitq_selection_passes_only_the_header_to_the_text_target_check(self):
+        directory = self.root / "fitq"
+        directory.mkdir()
+        (directory / "config.json").write_text("{}")
+        (directory / "tokenizer.json").write_text("{}")
+        (directory / "tokenizer_config.json").write_text("{}")
+        name = "model.fitq"
+        (directory / "draft").mkdir()
+        (directory / "draft" / "model.safetensors").write_bytes(b"draft")
+        prefix = b"FITQ\x01\x00\x00\x00" + (48).to_bytes(8, "little")
+        header = prefix + b"{}" + b" " * 46
+        (directory / name).write_bytes(header + b"payload")
+        repo = hub.Repository.local_directory(directory)
+
+        def check(target_format, config, headers):
+            self.assertEqual(target_format, "fitq")
+            self.assertEqual(config, directory / "config.json")
+            self.assertEqual((headers / name).read_bytes(), header)
+
+        with (
+            mock.patch.object(
+                upstream, "_model_check", return_value={"family": QWEN4.name}
+            ),
+            mock.patch.object(upstream, "check_headers", side_effect=check) as checked,
+        ):
+            selected = upstream.inspect_target(repo, None, False, self.root)
+            checked.assert_called_once()
+        self.assertEqual(selected.format, "fitq")
+        self.assertEqual(selected.vision_format, "none")
+        self.assertEqual(selected.files[f"target/{name}"], name)
+
+        (directory / "second.fitq").write_bytes(header)
+        with self.assertRaisesRegex(models.ModelError, "single FITQ checkpoint"):
+            upstream.inspect_target(
+                hub.Repository.local_directory(directory), None, False, self.root
+            )
+
     def test_every_family_names_its_own_draft_repository(self):
         repos = [family.draft_repo for family in families.FAMILIES]
         # The drafts a family named before are no family's now.

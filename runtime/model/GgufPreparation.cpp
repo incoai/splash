@@ -71,9 +71,10 @@ void requireRange(uint64_t offset, uint64_t bytes, uint64_t available) {
 // GGUF's or a checkpoint's (into Q8_0, or exactly into MXFP8), or from E4M3
 // values and their tensor scale (into BF16 rows as stored).
 enum class RowReader : uint8_t {
-  Stored, Safetensors, Integer, Fractional, GgufNvfp4, QuantizedBfloat16, QuantizedFloat16, ScaledFloat8
+  Stored, Safetensors, Integer, Fractional, GgufNvfp4, QuantizedBfloat16, QuantizedFloat16, ScaledFloat8, Fitq
 };
 RowReader rowReader(const gguf::TensorRows &rows) {
+  if (rows.fitq) return RowReader::Fitq;
   if (rows.safetensors.offsets) return RowReader::Fractional;
   if (rows.safetensors.codes)
     return quant_zero_point_format(gguf_format_of(rows.type)) ? RowReader::Integer : RowReader::Safetensors;
@@ -686,6 +687,7 @@ void readSourceRows(const gguf::TensorRows &rows, uint64_t start, uint64_t run, 
   case RowReader::QuantizedBfloat16: quantizeRows(rows, start, run, column, span, out); break;
   case RowReader::QuantizedFloat16: quantizeFloat16Rows(rows, start, run, column, span, out); break;
   case RowReader::ScaledFloat8: scaleFloat8Rows(rows, start, run, column, span, out, read); break;
+  case RowReader::Fitq: readFitqRows(*rows.fitq, start, run, column, span, out, read); break;
   }
 }
 
@@ -846,7 +848,8 @@ void addCopyTasks(uint8_t *image, const gguf::Copy &copy, std::vector<std::funct
   }
   const RowReader reader = rowReader(rows);
   const uint64_t unit =
-      reader == RowReader::Stored || reader == RowReader::ScaledFloat8 ? 4 : nativeFormat(rows).block_bytes;
+      reader == RowReader::Stored || reader == RowReader::ScaledFloat8 || reader == RowReader::Fitq
+          ? 4 : nativeFormat(rows).block_bytes;
   const uint64_t span = std::min<uint64_t>(rows.rowBytes, kLoadStepBytes / unit * unit);
   const uint64_t batch = span == rows.rowBytes ? kLoadStepBytes / rows.rowBytes : 1;
   for (uint64_t first = 0; first < rows.rows; first += batch) {
@@ -1268,6 +1271,11 @@ void writeGgufImage(metal::MetalBackend &backend, const metal::MetalBuffer &imag
     extents.emplace_back(part.signs, part.descriptor.plane1Bytes);
     extents.emplace_back(part.scales, part.descriptor.metaTotalBytes);
   }
+  for (const auto &part : plan.fitqExperts) {
+    extents.emplace_back(part.words, part.layout.wordBytes);
+    extents.emplace_back(part.signs, part.layout.signBytes);
+    extents.emplace_back(part.scales, part.layout.scaleBytes);
+  }
   zeroUnwritten(destination, std::move(extents));
   for (const gguf::Fill &fill : plan.fills)
     std::memcpy(destination.data() + fill.offset, fill.bytes.data(), fill.bytes.size());
@@ -1277,6 +1285,12 @@ void writeGgufImage(metal::MetalBackend &backend, const metal::MetalBuffer &imag
   for (const gguf::Copy &copy : plan.copies)
     if (copy.conversion != gguf::Conversion::DequantizeToFloat32) addCopyTasks(destination.data(), copy, tasks);
   for (const OqhSection &part : plan.trellis) addOqhTasks(destination.data(), part, tasks);
+  for (const auto &part : plan.fitqExperts)
+    tasks.emplace_back([destination, &part] {
+      writeFitqExperts(part.matrices, part.layout, destination.subspan(part.words, part.layout.wordBytes),
+                       destination.subspan(part.signs, part.layout.signBytes),
+                       destination.subspan(part.scales, part.layout.scaleBytes));
+    });
   parallelFor(tasks.size(), [&](size_t index, unsigned) { tasks[index](); });
   if (plan.repacks.empty() && decoded.empty()) return;
   metal::MetalBuffer rowIds;

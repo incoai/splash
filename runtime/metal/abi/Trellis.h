@@ -33,6 +33,18 @@ inline constexpr uint32_t trellis_words(uint32_t code) {
   }
 }
 
+// A resident mixed-code expert stack begins with one entry per slot in its tile plane.
+// Offsets are in words from the start of that plane and align the tile data to 16 bytes.
+struct TrellisExpertSlot {
+  uint32_t wordOffset;
+  uint32_t code;
+};
+static_assert(sizeof(TrellisExpertSlot) == 8, "Trellis expert slots are 8 bytes on both sides");
+
+inline constexpr uint64_t trellis_expert_table_bytes(uint32_t experts) {
+  return (uint64_t{experts} * sizeof(TrellisExpertSlot) + 15) & ~uint64_t{15};
+}
+
 // A 64-input matrix step reads the same word of four adjacent 16x16
 // tiles. Store those words together: K is a multiple of 64.
 #define TRELLIS_TILE_STRIDE 4u

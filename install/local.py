@@ -301,8 +301,19 @@ def _inspect(target, mmproj, language_only, scratch):
                     f"{target} serves text only: {inspected.vision_note}.", flush=True
                 )
             return repo, inspected
+        if (names := upstream.fitq_files(repo.files)) and not upstream.root_targets(
+            repo.files
+        ):
+            if mmproj:
+                raise ModelError("FITQ serves text only")
+            return repo, upstream.fitq_target(repo, names, scratch)
         directory, names = target, _gguf_in(repo.files)
     elif target.is_file():
+        if target.suffix == ".fitq":
+            if mmproj:
+                raise ModelError("FITQ serves text only")
+            repo = hub.Repository.local_directory(target.parent)
+            return repo, upstream.fitq_target(repo, [target.name], scratch)
         if not target.name.endswith(".gguf"):
             raise ModelError(
                 "it is not a GGUF file; a target is a GGUF file or a model directory"

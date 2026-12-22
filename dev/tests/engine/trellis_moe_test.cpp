@@ -1,7 +1,11 @@
+#include "FitqFixture.hpp"
 #include "LinearNumerics.hpp"
 #include "MoeStep.hpp"
 #include "OqhFixture.hpp"
 #include "TestBuffers.hpp"
+#include "TestFiles.hpp"
+#include "model/FitqCheckpoint.hpp"
+#include "model/GgufPreparation.hpp"
 #include "metal/abi/TrellisMoe.h"
 #include "ops/ExecutionPlans.hpp"
 #include "ops/KernelSelection.hpp"
@@ -18,6 +22,7 @@
 #include <optional>
 #include <iostream>
 #include <random>
+#include <set>
 #include <span>
 #include <string>
 #include <utility>
@@ -62,13 +67,20 @@ constexpr double kEpsilon = std::numeric_limits<float>::epsilon();
 // The n x K values of the tensors' slots by the reference's decode (test::fitqTile), each slot decoded once.
 using Decoded = std::map<std::pair<const void *, uint32_t>, std::vector<uint8_t>>;
 
+TrellisExpertSlot slotOf(const QuantizedSegment &weights, uint32_t slot, uint32_t rows) {
+  if (weights.trellisCode)
+    return {slot * (weights.inputSize / 16) * (rows / 16) * weights.trellisCode, weights.trellisCode};
+  return static_cast<const TrellisExpertSlot *>(weights.plane0.contents())[slot];
+}
+
 // The values of slot `slot` of `w`, n rows: its tiles' words gathered out of the image's groups of four adjacent
 // tiles (K a multiple of 64) into FITQ tiles.
 const std::vector<uint8_t> &valuesOf(Decoded &decoded, const QuantizedSegment &w, uint32_t slot, uint32_t n) {
   const auto [at, added] = decoded.try_emplace({w.plane0.contents(), slot});
   if (!added) return at->second;
-  const uint32_t k = w.inputSize, code = w.trellisCode;
-  const auto *words = static_cast<const uint32_t *>(w.plane0.contents()) + slot * (k / 16) * (n / 16) * code;
+  const auto [offset, code] = slotOf(w, slot, n);
+  const uint32_t k = w.inputSize;
+  const auto *words = static_cast<const uint32_t *>(w.plane0.contents()) + offset;
   at->second.resize(size_t{n} * k);
   for (uint32_t i = 0; i < n; i += 16)
     for (uint32_t j = 0; j < k; j += 16) {
@@ -112,7 +124,7 @@ std::vector<double> project(Decoded &decoded, const QuantizedSegment &w, uint32_
   const uint32_t *signs = signsOf(w, slot, n);
   const auto *scales = static_cast<const float *>(w.meta.contents()) + slot * n;
   const std::vector<uint8_t> &values = valuesOf(decoded, w, slot, n);
-  const float centre = test::fitqCode(w.trellisCode).centre;
+  const float centre = test::fitqCode(slotOf(w, slot, n).code).centre;
   std::vector<double> y(n), squares(n);
   for (uint32_t i = 0; i < n; ++i) {
     for (uint32_t j = 0; j < k; ++j) {
@@ -163,6 +175,7 @@ struct Block {
   MoeShape shape;
   BlockMoeWeights weights;
   mutable Decoded decoded{};
+  mutable std::set<uint32_t> routedCodes{};
   mutable double worst = 0;
 };
 
@@ -283,6 +296,7 @@ void checkStages(const Block &block, const MoeBuffers &b, const MoePlan &plan, c
     const bool shared = tile.expert == shape.experts;
     require(shared || tile.expert < shape.experts, label + ": invalid expert of a tile");
     const uint32_t slot = shared ? 0 : slots[tile.expert];
+    if (!shared) block.routedCodes.insert(slotOf(w.gate.routed, slot, width).code);
     const auto tensor = [&](const BlockExpertProjection &p) -> const QuantizedSegment & {
       return shared ? p.shared : p.routed;
     };
@@ -567,6 +581,179 @@ uint64_t checkLoad(metal::MetalBackend &backend) {
   return compared;
 }
 
+// The published checkpoint's shared expert uses original-basis BF16 weights.
+// Its outputs follow a scalar reference, while the routed outputs keep the
+// same bits as the mixed-code block without the BF16 shared pass.
+void checkFitqShared(metal::MetalBackend &backend, const Block &block) {
+  const MoeShape shape = block.shape;
+  const uint32_t hidden = shape.hiddenSize, width = shape.expertIntermediateSize;
+  constexpr float coefficient = 1.0f / 32;
+  const auto shared = [&](uint32_t n, uint32_t k) {
+    const auto size = model::ggufPlaneBytes(kQuantFormats[GGUF_FMT_BF16], n, k);
+    auto plane = test::sharedBuffer(backend, size.plane0);
+    std::fill_n(static_cast<uint16_t *>(plane.contents()), size.plane0 / 2, test::floatToBf16(coefficient));
+    auto meta = test::sharedBuffer(backend, size.meta);
+    std::fill_n(static_cast<float *>(meta.contents()), size.meta / sizeof(float), 1.0f);
+    return QuantizedSegment::planes(GGUF_FMT_BF16, n, k, std::move(plane), {}, std::move(meta));
+  };
+  BlockMoeWeights weights = block.weights;
+  weights.gate.shared = shared(width, hidden);
+  weights.up.shared = shared(width, hidden);
+  weights.down.shared = shared(hidden, width);
+  const auto calibration = KernelCalibration::of(backend.capabilities());
+  for (const uint32_t rows : {1u, 65u}) {
+    const StepKind step = rows > 1 ? StepKind::Prefill : StepKind::Decode;
+    const auto config = selectMoe(calibration, Int8Activations::On, step, shape, weights.router.formatId, rows);
+    const MoePlan plan = MoE::plan(shape, rows, config);
+    const auto run = [&](const BlockMoeWeights &variant) {
+      MoeBuffers buffers = buffersFor(backend, plan, 0);
+      metal::CommandGraph graph;
+      test::addMoeStep(graph, buffers, variant, plan);
+      static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
+      return buffers;
+    };
+    const auto baseline = run(block.weights), candidate = run(weights);
+    const auto *routes = static_cast<const uint32_t *>(candidate.scratch.routeRows.contents());
+    const auto *oldRoutes = static_cast<const uint32_t *>(baseline.scratch.routeRows.contents());
+    const auto *old = static_cast<const uint16_t *>(baseline.scratch.expertOutput.contents());
+    const auto *actual = static_cast<const uint16_t *>(candidate.scratch.expertOutput.contents());
+    const auto *input = static_cast<const uint16_t *>(candidate.input.contents());
+    const uint32_t stride = shape.routesPerToken();
+    for (uint32_t row = 0; row < rows; ++row) {
+      for (uint32_t expert = 0; expert < shape.expertsPerToken; ++expert) {
+        const uint32_t route = row * stride + expert;
+        require(std::ranges::equal(std::span(old + size_t{oldRoutes[route]} * hidden, hidden),
+                                   std::span(actual + size_t{routes[route]} * hidden, hidden)),
+                "the shared pass changed routed expert outputs");
+      }
+      float a = 0;
+      for (const uint16_t value : std::span(input + size_t{row} * hidden, hidden))
+        a += test::bf16ToFloat(value) * coefficient;
+      a = test::bf16ToFloat(test::floatToBf16(a));
+      const float activation = test::bf16ToFloat(test::floatToBf16(a / (1 + std::exp(-a)) * a));
+      const float want = test::bf16ToFloat(test::floatToBf16(activation * float(width) * coefficient));
+      for (const uint16_t value : std::span(actual + size_t{routes[row * stride + stride - 1]} * hidden, hidden))
+        require(std::abs(test::bf16ToFloat(value) - want) <= test::ulpBf16(want),
+                "BF16 shared expert differs from its scalar reference");
+    }
+  }
+}
+
+void checkFitqRows(const model::FitqCheckpoint &checkpoint, const test::FitqFixture &fixture) {
+  const auto lookup = checkpoint.matrix("lookup");
+  require(lookup.has_value(), "FITQ lookup table is missing");
+  const uint64_t stride = model::fitqRowBytes(*lookup);
+  const auto &format = kQuantFormats[GGUF_FMT_Q80];
+  std::vector<uint8_t> values(2 * stride);
+  model::readFitqRows(*lookup, 0, 2, 0, stride, values.data(), model::SourceRead::Blocks);
+  for (uint32_t row = 0; row < 2; ++row)
+    for (uint32_t col = 0; col < 128; ++col) {
+      const uint8_t *block = values.data() + row * stride + (col / 32) * format.block_bytes;
+      _Float16 scale;
+      std::memcpy(&scale, block, sizeof(scale));
+      const auto code = std::bit_cast<int8_t>(block[2 + col % 32]);
+      require(scale == fixture.lookupScales[row] && code == int(fixture.lookup[row * 128 + col]) - 128,
+              "FITQ lookup row differs from its unsigned codes and fp16 scale");
+    }
+  const auto plain = checkpoint.matrix("plain");
+  require(plain.has_value(), "FITQ plain8 projection is missing");
+  const uint32_t columns = fixture.columns;
+  std::vector<std::vector<double>> reference(plain->rows, std::vector<double>(columns));
+  for (uint32_t row = 0; row < plain->rows; ++row) {
+    for (uint32_t col = 0; col < columns; ++col)
+      reference[row][col] = (int(fixture.plain[row * columns + col]) - 128) * double(fixture.plainScales[row]);
+    hadamard(reference[row], columns);
+  }
+  for (uint32_t col = 0; col < columns; ++col) {
+    std::vector<double> output(plain->rows);
+    for (uint32_t row = 0; row < plain->rows; ++row) output[row] = reference[row][col];
+    hadamard(output, plain->rows);
+    for (uint32_t row = 0; row < plain->rows; ++row)
+      reference[row][col] = output[row] * signOf(fixture.inputSigns.data(), col) * signOf(&fixture.plainSigns, row);
+  }
+  constexpr uint32_t first = 3, count = 4, startColumn = 8, columnCount = 84;
+  std::vector<uint16_t> restored(count * columnCount);
+  model::readFitqRows(*plain, first, count, startColumn * 2, columnCount * 2,
+                      reinterpret_cast<uint8_t *>(restored.data()), model::SourceRead::Plain);
+  for (uint32_t row = 0; row < count; ++row)
+    for (uint32_t col = 0; col < columnCount; ++col)
+      require(restored[row * columnCount + col] == test::floatToBf16(float(reference[first + row][startColumn + col])),
+              "FITQ plain8 inverse rotations differ from the scalar reference");
+}
+
+// Load two different codes from one FITQ checkpoint and send both slots through the regular MoE step.
+void checkFitqExperts(metal::MetalBackend &backend) {
+  test::TemporaryDirectory directory("fitq-experts");
+  const auto path = directory.path() / "model.fitq";
+  const test::FitqFixture fixture(path);
+  const model::FitqCheckpoint checkpoint(path);
+  checkpoint.verifyPayload();
+  checkFitqRows(checkpoint, fixture);
+  const std::array source{checkpoint.packed(fixture.names[0]), checkpoint.packed(fixture.names[1])};
+  constexpr uint32_t experts = 8, top = 2;
+  const uint32_t width = fixture.rows / 2, hidden = fixture.columns;
+  std::vector<model::FitqMatrix> matrices;
+  for (uint32_t slot = 0; slot < experts; ++slot) matrices.push_back(source[slot % source.size()]);
+  Block block = makeBlock(backend, hidden, experts, top, TrellisT3, TrellisT4, 24);
+  // Tied router scores visit the first two experts, which name slots of different codes.
+  std::memset(block.weights.router.plane0.contents(), 0, block.weights.router.plane0.sizeBytes());
+  const auto image = [&](uint32_t first) {
+    model::gguf::ImageBuilder builder("fitq-layer.bin", 0, 0, false);
+    builder.fitqExperts("routed-experts", matrices, first, width);
+    const auto plan = builder.finish();
+    auto buffer = test::sharedBuffer(backend, plan.bytes);
+    model::writeGgufImage(backend, buffer, plan);
+    model::WeightFile file(backend, std::move(buffer), plan.name, plan.magic, plan.layer, plan.type, plan.bytes, {});
+    auto result = model::readQuantizedSegment(file, "routed-experts", experts);
+    file.finish();
+    for (uint32_t slot = 0; slot < experts; ++slot) {
+      const auto [offset, code] = slotOf(result, slot, width);
+      const size_t expert = slot % source.size();
+      require(code == fixture.codes[expert], "wrong code in the FITQ expert slot");
+      const uint64_t perRow = hidden / 256 * code;
+      const auto sourceWords = std::span(fixture.streams[expert]).subspan(first * perRow, width * perRow);
+      const auto packed = test::imageWords(sourceWords, code);
+      const auto *tile = static_cast<const uint32_t *>(result.plane0.contents()) + offset;
+      require(std::ranges::equal(packed, std::span(tile, packed.size())), "FITQ tiles changed during repack");
+      const auto *sign = signsOf(result, slot, width);
+      require(std::ranges::equal(fixture.inputSigns, std::span(sign, hidden / 32)) &&
+                  std::ranges::equal(std::span(fixture.outputSigns[expert]).subspan(first / 32, width / 32),
+                                     std::span(sign + hidden / 32, width / 32)),
+              "FITQ expert signs changed during repack");
+      const auto *scale = static_cast<const float *>(result.meta.contents()) + slot * width;
+      for (uint32_t row = 0; row < width; ++row)
+        require(scale[row] == float(fixture.rowScales[expert][first + row]) * fixture.units[expert],
+                "FITQ code unit was not applied to its row scale");
+    }
+    return result;
+  };
+  block.weights.gate.routed = image(0);
+  block.weights.up.routed = image(width);
+  block.weights.chunks = residentExpertChunks(block.weights);
+  for (const uint32_t rows : {1u, 65u}) static_cast<void>(check(backend, block, rows, false));
+  static_cast<void>(check(backend, block, 17, false, true));
+  if (KernelCalibration::of(backend.capabilities()).matmulLanes == MatmulLanes::Quads)
+    static_cast<void>(check(backend, block, 129, false, false, MoeExpertTile::M32, true));
+
+  require(block.routedCodes == std::set<uint32_t>(fixture.codes.begin(), fixture.codes.end()),
+          "the Metal step did not route both FITQ codes");
+  checkFitqShared(backend, block);
+
+  // Change the input-sign bytes before reopening. The expert needs those bytes,
+  // and the reader must reject them before a command can consume them.
+  std::fstream changed(path, std::ios::in | std::ios::out | std::ios::binary);
+  changed.seekg(fixture.firstPayloadByte);
+  const auto byte = changed.get();
+  require(byte != EOF, "read fixture payload byte");
+  changed.seekp(fixture.firstPayloadByte);
+  changed.put(static_cast<char>(byte ^ 1));
+  changed.close();
+  const model::FitqCheckpoint corrupted(path);
+  test::rejects([&] { static_cast<void>(corrupted.packed(fixture.names[0])); }, "input digest",
+                "FITQ accepted corrupted signs");
+  std::cout << "fitq-experts: two codes through decode, prefill and staged passes PASS\n";
+}
+
 // What the passes refuse: a gate and up that are not one gate_up_proj, and routed and shared experts of other
 // rotation blocks in a pass.
 void checkRefusals(metal::MetalBackend &backend) {
@@ -592,8 +779,11 @@ void checkRefusals(metal::MetalBackend &backend) {
 
 int main(int argc, char **argv) {
   try {
-    require(argc == 2, "usage: trellis-moe METALLIB");
+    require(argc == 2 || (argc == 3 && std::string_view(argv[2]) == "--fitq-only"),
+            "usage: trellis-moe METALLIB [--fitq-only]");
     metal::MetalBackend backend(argv[1]);
+    checkFitqExperts(backend);
+    if (argc == 3) return 0;
     checkArena(backend);
     checkRefusals(backend);
     const uint64_t loaded = checkLoad(backend);

@@ -13,6 +13,8 @@
 namespace splash::model {
 
 // oMLX oQh v2 declares trellis modules separately from its MLX affine ones.
+class FitqCheckpoint;
+
 using OqhManifest = std::map<std::string, TrellisCode, std::less<>>;
 [[nodiscard]] TrellisCode oqhCode(std::string_view name);
 
@@ -38,12 +40,13 @@ public:
   // readers (e.g. the vision tower in the same shards) need only the index.
   explicit SafetensorsCheckpoint(const std::filesystem::path &directory,
                                  SourceContents contents = SourceContents::Files,
-                                 const OqhManifest *manifest = nullptr);
+                                 const OqhManifest *manifest = nullptr, bool fitq = false);
   ~SafetensorsCheckpoint();
   // Whether its files hold its tensors' values: the plan of a checkpoint of
   // headers alone takes what their values decide as a start would without
   // them, and the start that loads it reads them.
   [[nodiscard]] bool holdsValues() const noexcept;
+  [[nodiscard]] const FitqCheckpoint *fitq() const noexcept;
   [[nodiscard]] const SourceTensor *find(std::string_view name) const noexcept;
   [[nodiscard]] const SourceTensor &require(std::string_view name) const;
   // Module names omit the tensor suffix, e.g. ".tq_words".

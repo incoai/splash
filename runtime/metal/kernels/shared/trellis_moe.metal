@@ -65,9 +65,16 @@ inline TrellisExpertTensor trellis_expert(uint expert, uint z, constant MoeTrell
             reinterpret_cast<device const float *>(scales), p.shared_code};
   const MoeExpertChunk c = moe_expert_chunk(chunks, p.floor_slots, p.chunk_slots, slots[expert], z);
   const ulong row = ulong(c.local) * p.output_size;
-  return {reinterpret_cast<device const uint *>(c.w0) + row / 16 * (p.input_size / 16) * trellis_words(p.routed_code),
+  uint code = p.routed_code;
+  ulong word = row / 16 * (p.input_size / 16) * trellis_words(code);
+  if (kFusedFormat0 == 0) {
+    const TrellisExpertSlot slot = reinterpret_cast<device const TrellisExpertSlot *>(c.w0)[c.local];
+    code = slot.code;
+    word = slot.wordOffset;
+  }
+  return {reinterpret_cast<device const uint *>(c.w0) + word,
           reinterpret_cast<device const uint *>(c.w1) + ulong(c.local) * ((p.input_size + p.output_size) / 32),
-          reinterpret_cast<device const float *>(c.meta) + row, p.routed_code};
+          reinterpret_cast<device const float *>(c.meta) + row, code};
 }
 
 // Each grouped row of the pass's tiles: H (D x) / sqrt(Block) of its input (MoeTrellisRotateParams: its route's row of
@@ -85,7 +92,7 @@ kernel void moe_trellis_rotate(device const bfloat *input [[buffer(0)]],
   const uint t = moe_first_tile(tile_count, p.tiles) + group.y;
   if (t >= moe_end_tile(tile_count, p.tiles)) return;
   const MoeTileDescriptor tile = tiles[t];
-  if (group.z >= tile.rows) return;
+  if (group.z >= tile.rows || !moe_expert_in_range(p.tiles, tile.expert, p.experts)) return;
   const uint row = tile.first_row + group.z;
   device const uint *signs = shared_signs;
   if (tile.expert < p.experts) {
@@ -324,6 +331,7 @@ kernel void moe_trellis_pass(device const bfloat *input [[buffer(0)]], device co
   using Shared = TrellisPassShared<moe_trellis_parts(TileRows, Staged), Staged>;
   threadgroup conditional_t<Wide, TrellisWideSums, Shared> shared;
   const MoeTileDescriptor tile = tiles[t];
+  if (!moe_expert_in_range(p.tiles, tile.expert, p.experts)) return;
   const uint K = p.input_size, N = p.output_size, blocks = N / TRELLIS_OUTPUT_BLOCK;
   const uint tensor = group.x / blocks, local0 = group.x % blocks * TRELLIS_OUTPUT_BLOCK, z = p.projection + tensor;
   const uint stride = (p.projection == 0 ? 2 : 1) * N, rotation_blocks = K / p.block;
@@ -332,7 +340,7 @@ kernel void moe_trellis_pass(device const bfloat *input [[buffer(0)]], device co
   device const float *sums =
       reinterpret_cast<device const float *>(reinterpret_cast<device const uchar *>(input) + p.sums_offset);
   const float scale = moe_expert_scale(expert_scales, tile.expert, p.experts, z);
-  trellis_codes()(w.code, [&](uint code) {
+  const auto project = [&](uint code) {
     const uint strip_words = K / 16 * trellis_words(code);
     bool column = false;
     if constexpr (Staged) column = moe_column_tile(tiles, t);
@@ -350,7 +358,9 @@ kernel void moe_trellis_pass(device const bfloat *input [[buffer(0)]], device co
 #pragma unroll
           for (uint j = 0; j < 4; ++j) output[ulong(row) * stride + tensor * N + local0 + j * 32 + lane] = bfloat(v[j]);
         });
-  });
+  };
+  if (kFusedFormat0 == 0) project(w.code);
+  else trellis_codes()(w.code, project);
 }
 
 #define MOE_TRELLIS_PASS(Name, R, Staged, Wide)                                                                        \

@@ -164,10 +164,11 @@ struct QuantizedSegment final {
   enum class Layout : uint8_t { Planes, Rows, Trellis };
 
   // FITQ tiles stay packed. Each matrix has its own input and output signs
-  // and a scale per output row. Expert matrices are concatenated by plane.
+  // and a scale per output row. A zero code denotes a mixed-code expert stack with a slot table in the tile plane.
   [[nodiscard]] static QuantizedSegment trellis(uint32_t code, uint32_t rotIn, uint32_t rotOut,
                                                 uint32_t outputSize, uint32_t inputSize, metal::MetalBuffer words,
-                                                metal::MetalBuffer signs, metal::MetalBuffer scales);
+                                                metal::MetalBuffer signs, metal::MetalBuffer scales,
+                                                uint32_t experts = 1);
 
   [[nodiscard]] static QuantizedSegment planes(uint32_t formatId, uint32_t outputSize, uint32_t inputSize,
                                                metal::MetalBuffer plane0, metal::MetalBuffer plane1,

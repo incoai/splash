@@ -85,6 +85,8 @@ StreamableWeights targetWeights(const Layout &layout, const Plan &plan, gguf::Pl
 
 StreamableWeights streamableWeights(const std::filesystem::path &root, const ModelDescriptor &descriptor,
                                     gguf::PlanOptions streams) {
+  const bool fitq = descriptor.targetSource == TargetSource::Fitq;
+  if (fitq) streams.streamExperts = false;
   StreamableWeights result = std::visit(
       [&](const auto &layout) {
         const std::filesystem::path directory = root / "target";
@@ -96,7 +98,7 @@ StreamableWeights streamableWeights(const std::filesystem::path &root, const Mod
               [&](gguf::PlanOptions options) { return plan.images(target.file(), readingValues(options)); },
               streams, plan.layerImages, plan.firstMoeLayer);
         }
-        const SafetensorsCheckpoint checkpoint(directory, SourceContents::Files, &descriptor.oqh);
+        const SafetensorsCheckpoint checkpoint(directory, SourceContents::Files, &descriptor.oqh, fitq);
         const SafetensorsTargetPlan plan = safetensorsTargetPlan(layout, descriptor.integerSchemes);
         return targetWeights(
             layout,

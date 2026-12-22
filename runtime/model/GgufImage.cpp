@@ -1063,6 +1063,13 @@ std::string imageFormats(const Image &image) {
                     std::to_string(source.rotOut));
   };
   for (const OqhSection &part : image.trellis) trellis(part);
+  for (const FitqExpertSection &section : image.fitqExperts) {
+    const auto &layout = section.layout;
+    lines.push_back(section.name + " fitq1-experts " + std::to_string(layout.first) + "+" +
+                    std::to_string(layout.rows) + "x" + std::to_string(layout.columns) + "x" +
+                    std::to_string(layout.experts) + " rot=" + std::to_string(layout.rotIn) + "/" +
+                    std::to_string(layout.rotOut));
+  }
   if (image.experts) {
     if (image.experts->trellis.front().source)
       for (const auto &part : image.experts->trellis) trellis(part);
@@ -1259,6 +1266,16 @@ void ImageBuilder::trellis(const std::string &name, const OqhProjection &source,
   image_.fills.push_back({section(bytes.size()), {bytes.begin(), bytes.end()}});
   image_.trellis.push_back({name, &source, first, rows, *d,
                             section(d->plane0Bytes), section(d->plane1Bytes), section(d->metaTotalBytes)});
+}
+
+void ImageBuilder::fitqExperts(const std::string &name, std::span<const FitqMatrix> matrices, uint32_t first,
+                                uint32_t rows) {
+  if (streamExperts_ && matrices.size() > 1) throw GgufError("FITQ experts require resident weights: " + name);
+  const FitqExpertImage layout = planFitqExperts(matrices, first, rows);
+  const auto bytes = layout.descriptor().encode();
+  image_.fills.push_back({section(bytes.size()), {bytes.begin(), bytes.end()}});
+  image_.fitqExperts.push_back({name, {matrices.begin(), matrices.end()}, layout,
+                               section(layout.wordBytes), section(layout.signBytes), section(layout.scaleBytes)});
 }
 
 Repack ImageBuilder::expertPlanes(uint32_t format, uint64_t rows, uint64_t columns, const std::string &name) {
