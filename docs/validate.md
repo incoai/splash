@@ -518,6 +518,14 @@ left in the server's prefix cache; a second run against the same server finds
 them there, which `--nonce SEED` avoids by starting each tag with SEED, the
 same text for every engine given the same SEED.
 
+Where a server returns `metrics.speculation`, the last columns show draft
+tokens verified per cycle, the fraction accepted, and tokens per cycle
+(1 plus accepted tokens per cycle), from the summed counts. Compare
+`long` and `long replay` at several lengths with the same draft and output
+limit. A lower yield can come from verifying fewer proposals or accepting
+a smaller fraction. Repeat with `--verify-rows all` to hold the draft block
+size fixed. Slower cycles alone reduce throughput without changing yield.
+
 To compare engines, run them on one Mac, plugged in and otherwise idle, one
 engine loaded at a time, on the same model file with the same options: serve
 one, run the script, stop the server, serve the next. Then print the runs as
