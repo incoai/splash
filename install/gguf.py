@@ -211,6 +211,14 @@ INKLING2_PATTERN = (
     r"(?i:'s|'t|'re|'ve|'m|'ll|'d)?"
     r"|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+"
 )
+# Tekken (Nemotron-H's): no normalizer, single digits, and BPE that takes a
+# piece already in the vocabulary whole (ignore_merges), as Cascade-3's
+# tokenizer.json states. GGUF converters name it tekken or pixtral.
+TEKKEN_PATTERN = (
+    r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+"
+    r"|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*"
+    r"|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+"
+)
 # Each GGUF tokenizer profile (tokenizer.ggml.pre) Splash derives a tokenizer
 # for: the patterns that split text, each isolating its matches, in order;
 # whether text is NFC-normalized before them; and whether its BPE takes a
@@ -227,6 +235,8 @@ TOKENIZER_PROFILES = {
     "flint": (FLINT_PATTERNS, False, False),
     "inkling2": ((INKLING2_PATTERN,), False, True),
     "llama4": ((INKLING2_PATTERN,), False, False),
+    "tekken": ((TEKKEN_PATTERN,), False, True),
+    "pixtral": ((TEKKEN_PATTERN,), False, True),
 }
 # The GGUF token types (llama_token_type) a byte-level BPE vocabulary uses:
 # control tokens are special added tokens, user-defined ones added tokens
@@ -261,19 +271,15 @@ def tokenizer_files(metadata):
     )
     from tokenizers import models as token_models
 
+    pre = metadata.require("tokenizer.ggml.pre", str)
     if (
         metadata.require("tokenizer.ggml.model", str) != "gpt2"
-        or (
-            profile := TOKENIZER_PROFILES.get(
-                metadata.require("tokenizer.ggml.pre", str)
-            )
-        )
-        is None
+        or (profile := TOKENIZER_PROFILES.get(pre)) is None
         # llama4 names no family's tokenizer (TOKENIZER_PROFILES) and is taken
         # from Muse Glimmer's GGUFs alone: another family's would lose its own
         # profile under it, as Inkling 2's would its ignore_merges.
         or (
-            metadata.values["tokenizer.ggml.pre"] == "llama4"
+            pre == "llama4"
             and metadata.values.get("general.architecture") != "muse-glimmer"
         )
     ):
@@ -344,9 +350,12 @@ def tokenizer_files(metadata):
         # prompt without the tokenizer's special tokens, so a chat begins
         # with the BOS only where the chat template writes it: one that does
         # not name bos_token is refused. The BOS's text in a template is no
-        # sign of it: Flint's holds its own to strip it from a message.
+        # sign of it: Flint's holds its own to strip it from a message. A
+        # Tekken header (Nemotron-H's) is taken without it: its converter
+        # states the BOS from tokenizer.json's post-processor, and the
+        # release's own chats begin without one.
         bos = special_token(metadata, "bos")
-        if "bos_token" not in template:
+        if "bos_token" not in template and pre not in ("tekken", "pixtral"):
             raise ModelError(
                 "GGUF header inserts its BOS (tokenizer.ggml.add_bos_token) and "
                 "its chat template does not name bos_token"
@@ -445,6 +454,10 @@ def model_config(metadata, vision=None):
         "num_key_value_heads": "attention.head_count_kv",
         "head_dim": "attention.key_length",
     }
+    if architecture.single_blocks:
+        # Per-layer arrays hold 0 on non-attention layers; text_config derives
+        # the attention layers' KV heads and hybrid_override_pattern.
+        del fields["num_key_value_heads"]
     if architecture.moe:
         # The routed experts, which a pruned release keeps fewer of than its
         # family; the engine plans, sizes and loads them by this count.
@@ -737,6 +750,74 @@ def inkling2_text_config(metadata, arch):
     }
 
 
+def nemotron_h_text_config(metadata, arch):
+    """What Nemotron-H's flat config.json states beyond the shared sizes, from
+    a nemotron_h_moe GGUF header: each layer's block type reconstructed into
+    hybrid_override_pattern ('*' where attention.head_count_kv > 0, 'E' where
+    feed_forward_length > 0, else 'M'), the attention layers' KV heads, Mamba-2
+    dimensions, MoE routing and shared expert sizes, RMS norm epsilon, and EOS."""
+
+    def key(name):
+        return f"{arch}.{name}"
+
+    layers = loaded_layers(metadata, arch)
+    kv_heads_per_layer = metadata.require(key("attention.head_count_kv"), list)
+    ffn_per_layer = metadata.require(key("feed_forward_length"), list)
+    if (
+        len(kv_heads_per_layer) != layers
+        or len(ffn_per_layer) != layers
+        or any(type(v) is not int or v < 0 for v in kv_heads_per_layer)
+        or any(type(v) is not int or v < 0 for v in ffn_per_layer)
+    ):
+        raise ModelError("invalid GGUF metadata: per-layer Nemotron-H block arrays")
+    attn_layers = [i for i, v in enumerate(kv_heads_per_layer) if v > 0]
+    if not attn_layers:
+        raise ModelError("invalid GGUF metadata: " + key("attention.head_count_kv"))
+    kv_heads = layer_size(metadata, arch, "attention.head_count_kv", attn_layers)
+    pattern = []
+    for i in range(layers):
+        is_attn = kv_heads_per_layer[i] > 0
+        is_ffn = ffn_per_layer[i] > 0
+        if is_attn and is_ffn:
+            raise ModelError(
+                f"invalid GGUF Nemotron-H layer {i}: both attention and FFN"
+            )
+        pattern.append("*" if is_attn else ("E" if is_ffn else "M"))
+    inner = metadata.positive(key("ssm.inner_size"))
+    mamba_heads = metadata.positive(key("ssm.time_step_rank"))
+    if inner % mamba_heads != 0:
+        raise ModelError("invalid GGUF metadata: " + key("ssm.inner_size"))
+    result = {
+        "hybrid_override_pattern": "".join(pattern),
+        "num_key_value_heads": kv_heads,
+        "layer_norm_epsilon": real(metadata, key("attention.layer_norm_rms_epsilon")),
+        "mamba_num_heads": mamba_heads,
+        "mamba_head_dim": inner // mamba_heads,
+        "ssm_state_size": metadata.positive(key("ssm.state_size")),
+        "n_groups": metadata.positive(key("ssm.group_count")),
+        "conv_kernel": metadata.positive(key("ssm.conv_kernel")),
+        "n_routed_experts": metadata.positive(key("expert_count")),
+        "num_experts_per_tok": metadata.positive(key("expert_used_count")),
+        "moe_intermediate_size": metadata.positive(key("expert_feed_forward_length")),
+        "n_shared_experts": metadata.positive(key("expert_shared_count")),
+        "moe_shared_expert_intermediate_size": metadata.positive(
+            key("expert_shared_feed_forward_length")
+        ),
+        "norm_topk_prob": metadata.require(key("expert_weights_norm"), bool),
+        "routed_scaling_factor": real(metadata, key("expert_weights_scale")),
+        "n_group": metadata.positive(key("expert_group_count")),
+        "topk_group": metadata.positive(key("expert_group_used_count")),
+        "mlp_hidden_act": "relu2",
+        "mamba_hidden_act": "silu",
+        "use_conv_bias": True,
+        "attention_bias": False,
+        "mlp_bias": False,
+        "use_bias": False,
+        "eos_token_id": metadata.require("tokenizer.ggml.eos_token_id", int),
+    }
+    return result
+
+
 def muse_glimmer_text_config(metadata, arch):
     """What Muse Glimmer's text_config states beyond the sizes every
     architecture's does, from its header: its FFN's width, its RMS epsilon,
@@ -1015,6 +1096,9 @@ class Architecture:
     # Flint's is; otherwise under text_config, as Qwen's, Inkling 2's and
     # Muse Glimmer's are.
     flat: bool = False
+    # Whether each layer holds a single block type (Nemotron-H: Mamba-2, MoE or
+    # attention), so attention.head_count_kv has zeros on non-attention layers.
+    single_blocks: bool = False
 
 
 # The GGUF text architectures Splash serves, by general.architecture.
@@ -1037,5 +1121,12 @@ ARCHITECTURES = {
     ),
     "muse-glimmer": Architecture(
         "muse_glimmer_text", moe=False, text_config=muse_glimmer_text_config
+    ),
+    "nemotron_h_moe": Architecture(
+        "nemotron_h",
+        moe=True,
+        text_config=nemotron_h_text_config,
+        flat=True,
+        single_blocks=True,
     ),
 }

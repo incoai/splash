@@ -633,7 +633,8 @@ void precisionLineNamesWhatThePlansSelect() {
       std::vector<AttentionVariant> paged;
       for (uint32_t a = 0; relative.empty() && a < model.kvLayout().attentionLayers; ++a) {
         const AttentionVariant v{.rotated = a >= 64 || !(model.unrotatedLayers >> a & 1),
-                                 .windowTokens = model.kvLayout().windowed(a) ? model.kvLayout().windowTokens : 0};
+                                 .windowTokens = model.kvLayout().windowed(a) ? model.kvLayout().windowTokens : 0,
+                                 .qkNorm = model.attentionQkNorm};
         if (std::find(paged.begin(), paged.end(), v) == paged.end()) paged.push_back(v);
       }
       for (const kv::FormatFacts &facts : kv::kFormatFacts) {

@@ -149,13 +149,18 @@ enum class NormStorage : uint8_t { Multipliers, BelowMultipliers };
 // (gguf::Conversion::CenteredNorm). A source of a `value` holds no tensor: a
 // Norm section of it holds that value for every weight, which a checkpoint
 // leaves to its model's code (Muse Glimmer's q and k norms, whose GGUFs hold
-// the queries' scale and 1s).
+// the queries' scale and 1s). A Values section of a `decay` source, a decay's
+// logarithm (Nemotron-H's A_log), holds what the kernels take of it
+// (gguf::Conversion::Decay). A routed experts' source of an `expertSuffix`
+// names each expert's own module, `name`, its number and the suffix; one of
+// no name stands for a gate the experts do not have.
 struct SectionSource final {
   std::string name;
   uint64_t first = 0, rows = 0;
   uint32_t windows = 1, window = 0;
-  bool transposed = false, reversed = false, widened = false, centered = false;
+  bool transposed = false, reversed = false, widened = false, centered = false, decay = false;
   std::optional<float> value{};
+  std::string expertSuffix{};
 };
 // A family's names for the sections of its images: the sources of a section,
 // one but for the routed experts' three (gate, up and down) and a Values or a

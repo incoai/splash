@@ -273,7 +273,9 @@ ENGINE_CPP_SOURCES := \
 	runtime/ops/Trellis.cpp \
 	runtime/ops/Lora.cpp \
 	runtime/ops/KernelSelection.cpp \
+	runtime/ops/Mamba2.cpp \
 	runtime/ops/MoE.cpp \
+	runtime/ops/MtpHead.cpp \
 	runtime/ops/Normalization.cpp \
 	runtime/ops/HyperConnection.cpp \
 	runtime/ops/NgramEmbedding.cpp \
@@ -352,6 +354,11 @@ ENGINE_CPP_SOURCES := \
 	runtime/model/MuseGlimmerGguf.cpp \
 	runtime/model/MuseGlimmerSafetensors.cpp \
 	runtime/model/MuseGlimmerTarget.cpp \
+	runtime/model/NemotronH.cpp \
+	runtime/model/NemotronHGguf.cpp \
+	runtime/model/NemotronHMtp.cpp \
+	runtime/model/NemotronHSafetensors.cpp \
+	runtime/model/NemotronHTarget.cpp \
 	runtime/model/InklingVision.cpp \
 	runtime/model/MuseGlimmerVision.cpp \
 	runtime/model/QwenVision.cpp \

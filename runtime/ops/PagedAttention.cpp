@@ -79,7 +79,9 @@ uint32_t listedSlots(uint32_t workspaceSlots) { return std::min(workspaceSlots, 
 // state (normEpsilon): SPLASH_RMS_EPSILON, or for Muse Glimmer's
 // (_kv2_g16_d128), whose GGUFs' norms are F32, 1e-5 alone. Its kernels are
 // compiled for the page formats `formats` holds: INT8 and BF16 for every
-// geometry, NVFP4 for Qwen4-35B-A3B and Q4 for Muse Glimmer's full layers.
+// geometry, NVFP4 for Qwen4-35B-A3B and Q4 for Muse Glimmer's full layers. A
+// geometry without q/k norms (qkNorm false: Nemotron-H's, which has no RoPE
+// either) binds none, and only an AttentionVariant without them names it.
 struct CompiledAttention final {
   uint32_t queryHeads;
   uint32_t kvHeads;
@@ -95,6 +97,7 @@ struct CompiledAttention final {
   kv::Formats formats = kv::kElementFormats;
   bool gatesAfterQueries = false;
   double normEpsilon = SPLASH_RMS_EPSILON;
+  bool qkNorm = true;
 };
 constexpr std::array kCompiledAttention{
     CompiledAttention{24, 4, 256, kv::Reads::EveryPage, true, false, 32, false, 0, "", ""},
@@ -106,6 +109,9 @@ constexpr std::array kCompiledAttention{
     CompiledAttention{32, 4, 128, kv::Reads::EveryPage, false, true, 64, true, 512, "_kv4_g8_d128", "_kv4_d128"},
     CompiledAttention{32, 2, 128, kv::Reads::EveryPage, true, false, 64, true, 2047, "_kv2_g16_d128", "_kv2_d128",
                       kv::kElementFormats | kv::formatBit(kv::Format::Q4), true, SPLASH_RMS_EPSILON_E5},
+    CompiledAttention{.queryHeads = 32, .kvHeads = 2, .headDimension = 128, .reads = kv::Reads::EveryPage,
+                      .gated = false, .sinks = false, .rotaryPairs = 0, .unrotated = true, .windowTokens = 0,
+                      .suffix = "_kv2_g16_d128_ungated", .commitSuffix = "_kv2_d128", .qkNorm = false},
 };
 
 // Whether a compiled geometry's pages are a layout's: its KV heads, head
@@ -132,7 +138,8 @@ const CompiledAttention &compiledAttention(uint32_t queryHeads, kv::Layout layou
                                            AttentionVariant variant = {}) {
   static_cast<void>(commitSuffix(layout));
   for (const CompiledAttention &compiled : kCompiledAttention) {
-    if (compiled.queryHeads != queryHeads || compiled.reads != layout.reads || !storesLayout(compiled, layout))
+    if (compiled.queryHeads != queryHeads || compiled.reads != layout.reads || !storesLayout(compiled, layout) ||
+        compiled.qkNorm != variant.qkNorm)
       continue;
     if (variant.windowTokens && kv::formatFacts(layout.format)->windowFormat && !layout.windowedLayers)
       throw std::invalid_argument("no windowed attention for this KV layout");
@@ -220,7 +227,8 @@ metal::BufferList projectionBindings(const CompiledAttention &compiled, Attentio
                                      const NormWeights &queryNorm, const NormWeights &keyNorm,
                                      metal::MetalBuffer ropeCos, metal::MetalBuffer ropeSin,
                                      metal::MetalBuffer queries) {
-  metal::BufferList bindings{std::move(packed), queryNorm.buffer, keyNorm.buffer};
+  metal::BufferList bindings{std::move(packed)};
+  if (compiled.qkNorm) bindings.insert(bindings.end(), {queryNorm.buffer, keyNorm.buffer});
   if (variant.rotated) {
     const uint64_t bytes = rows * compiled.rotaryPairs * sizeof(float);
     requireBytes(ropeCos, bytes, "attention RoPE cosine");
@@ -364,7 +372,7 @@ AttentionPlan PagedAttention::plan(std::span<const kv::ChunkedPrefillParams> seq
                                           : attentionWorkspace(slotRows(queryHeads), layout.headDimension);
   const uint64_t slots = std::min(capacity.partialsBytes / slot.partialsBytes,
                                   capacity.statisticsBytes / slot.statisticsBytes);
-  AttentionPlan plan(layout, queryHeads, sparse, inParts, kernel.sinks,
+  AttentionPlan plan(layout, queryHeads, sparse, inParts, kernel.sinks, kernel.qkNorm,
                      static_cast<uint32_t>(std::min<uint64_t>(slots, std::numeric_limits<uint32_t>::max())));
   if (inParts && !sparse && !variant.windowTokens) {
     // Whole steps of a page a simdgroup (chunk_attention_tile.h).
@@ -561,8 +569,8 @@ AttentionWorkspace PagedAttention::workspace(uint32_t slots, uint32_t queryHeads
 }
 
 bool PagedAttention::compiles(uint32_t queryHeads, kv::Layout layout, bool gated, uint32_t rotaryPairs,
-                              bool gatesAfterQueries) {
-  const CompiledAttention &compiled = compiledAttention(queryHeads, layout);
+                              bool gatesAfterQueries, bool qkNorm) {
+  const CompiledAttention &compiled = compiledAttention(queryHeads, layout, {.qkNorm = qkNorm});
   return compiled.gated == gated && compiled.rotaryPairs == rotaryPairs &&
          compiled.gatesAfterQueries == gatesAfterQueries;
 }
@@ -586,6 +594,8 @@ void PagedAttention::addProjection(metal::CommandGraph &graph, metal::MetalBuffe
                                    std::span<const kv::ChunkedPrefillParams> sequences, const AttentionRows &rows,
                                    uint32_t queryHeads, kv::Layout layout, AttentionVariant variant) {
   const CompiledAttention &kernel = compiledAttention(queryHeads, layout, variant);
+  if (variant.rotated && !kernel.rotaryPairs)
+    throw std::invalid_argument("the attention geometry has no rotary kernel");
   if (variant.windowTokens) layout = layout.forPage(1);
   if (layout.format == kv::Format::Q4 && variant.rotated)
     throw std::invalid_argument("Q4 KV requires unrotated full attention");
@@ -598,9 +608,9 @@ void PagedAttention::addProjection(metal::CommandGraph &graph, metal::MetalBuffe
       kernel, variant, rows.rows, std::move(packed), queryNorm, keyNorm, std::move(ropeCos), std::move(ropeSin),
       std::move(queries));
   bindings.push_back(rows.layout);
-  graph.add(qkNormKernel(kernelName(kernelFormat(layout) + "_qkv",
-                                    std::string(kernel.suffix) + (variant.rotated ? "" : "_nope")),
-                         kernel, queryNorm, keyNorm, layout.headDimension),
+  const std::string name =
+      kernelName(kernelFormat(layout) + "_qkv", std::string(kernel.suffix) + (variant.rotated ? "" : "_nope"));
+  graph.add(kernel.qkNorm ? qkNormKernel(name, kernel, queryNorm, keyNorm, layout.headDimension) : name,
             std::move(bindings), everyRow(sequences, command, rows, layer),
             rowGroups(queryHeads + layout.kvHeads, command, sequences.size()), {layout.headDimension, 1, 1});
   graph.addresses(pageTables);
@@ -667,7 +677,7 @@ PreparedInput PagedAttention::addAttention(metal::CommandGraph &graph, const Att
   for (const AttentionPlan::Sequence &sequence : planned)
     if (plan.chunk ? last != plan.lastRows() : last && sequence.firstTile + 1 != sequence.tiles())
       throw std::invalid_argument("an attention of each sequence's last row takes the plan of its last tiles");
-  const CompiledAttention &kernel = compiledAttention(plan.queryHeads, plan.layout);
+  const CompiledAttention &kernel = compiledAttention(plan.queryHeads, plan.layout, {.qkNorm = plan.qkNorm});
   const uint32_t width = plan.queryHeads * plan.layout.headDimension;
   const uint32_t outputRows = last ? static_cast<uint32_t>(sequences.size()) : rows.rows;
   if (kernel.gated) requireBytes(output.packed, gateBytes(rows.rows, kernel), "attention gate");

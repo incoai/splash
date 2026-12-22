@@ -4,6 +4,7 @@
 #include "metal/abi/DraftAttention.h"
 #include "metal/abi/ExecutionGeometry.h"
 #include "metal/abi/GDN.h"
+#include "metal/abi/Mamba2.h"
 #include "ops/GDN.hpp"
 #include "ops/StateCodec.hpp"
 
@@ -41,6 +42,9 @@ struct GdnStateLayout final {
   // Whether a cached state holds the recurrent layers as codes; false keeps
   // them in `format` (--cached-states exact).
   bool cachedCodes = true;
+  // Whether the layers are Mamba-2's, whose decode tape holds other rows
+  // (metal/abi/Mamba2.h).
+  bool mamba2 = false;
 
   // Every GDN dimension is set with GDN layers and zero without.
   [[nodiscard]] constexpr bool valid() const noexcept {
@@ -70,12 +74,14 @@ struct GdnStateLayout final {
   }
   // A decode tape's k and v rows' width: half the convolution's channels and
   // the values together, since q is as wide as k (requireQwenLayout), and
-  // the values are recurrentGroups x recurrentRows wide.
+  // the values are recurrentGroups x recurrentRows wide; a Mamba-2 tape's B
+  // and x rows' likewise, as C is as wide as B (ops::Mamba2Shape::bxWidth).
   [[nodiscard]] constexpr uint32_t tapeKvWidth() const noexcept {
     return (convolutionChannels + recurrentGroups * recurrentRows) / 2;
   }
-  // One layer's decode tape (ops::gdnTapeLayerBytes).
+  // One layer's decode tape (ops::gdnTapeLayerBytes, mamba2TapeLayerBytes).
   [[nodiscard]] constexpr uint64_t tapeLayerBytes() const noexcept {
+    if (mamba2) return layers ? mamba2_tape_layer_bytes(convolutionChannels, tapeKvWidth(), recurrentGroups) : 0;
     return gdn_tape_layer_bytes(convolutionChannels, tapeKvWidth(), recurrentGroups);
   }
   [[nodiscard]] constexpr uint64_t tapeBytes() const noexcept { return alignUp(uint64_t{layers} * tapeLayerBytes()); }
@@ -127,6 +133,7 @@ struct DraftStateLayout final {
   uint32_t headDimension = 0;
   uint32_t contextWidth = 0;
 
+  [[nodiscard]] constexpr bool present() const noexcept { return layers != 0; }
   [[nodiscard]] constexpr bool valid() const noexcept {
     return layers && kvHeads && headDimension && contextWidth &&
            contextWidth % SPLASH_DRAFT_CONTEXT_GROUP == 0;
@@ -139,7 +146,7 @@ struct DraftStateLayout final {
     return uint64_t{layers} * 2 * tensorBytes();
   }
   [[nodiscard]] constexpr uint64_t windowBytes() const noexcept {
-    return draft_context_window_bytes(contextWidth);
+    return present() ? draft_context_window_bytes(contextWidth) : 0;
   }
 
   bool operator==(const DraftStateLayout &) const = default;
@@ -158,7 +165,7 @@ struct CompositeStateLayout final {
   DraftStateLayout draft;
 
   [[nodiscard]] constexpr bool valid() const noexcept {
-    return target.valid() && draft.valid();
+    return target.valid() && (draft == DraftStateLayout{} || draft.valid());
   }
   [[nodiscard]] constexpr uint64_t laneBytes() const noexcept {
     return kLaneGdnCells * target.runningCellBytes() + draft.ringBytes() +

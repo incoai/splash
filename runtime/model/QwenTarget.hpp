@@ -10,6 +10,7 @@
 #include "ops/ExecutionPlans.hpp"
 #include "ops/LaneRows.hpp"
 #include "ops/Linear.hpp"
+#include "ops/Mamba2.hpp"
 #include "ops/MoE.hpp"
 #include "ops/Normalization.hpp"
 #include "ops/PagedAttention.hpp"
@@ -194,7 +195,8 @@ struct QwenTargetGeometry final : QwenTargetDimensions {
   // the window of kvLayout where that names it.
   [[nodiscard]] constexpr ops::AttentionVariant attentionVariant(uint32_t attention) const noexcept {
     return {.rotated = attention >= 64 || !(unrotatedLayers >> attention & 1),
-            .windowTokens = kvLayout.windowed(attention) ? kvLayout.windowTokens : 0};
+            .windowTokens = kvLayout.windowed(attention) ? kvLayout.windowTokens : 0,
+            .qkNorm = attentionQkNorm};
   }
   [[nodiscard]] constexpr std::span<const uint32_t>
   captureLayers() const noexcept {
@@ -216,11 +218,14 @@ struct QwenTargetGeometry final : QwenTargetDimensions {
     return {gdnKeyHeads, gdnValueHeads, gdnHeadDimension,
             convolutionDimension, packedGdnWidth, gdnSigmoidGate};
   }
+  [[nodiscard]] constexpr ops::Mamba2Shape mamba2Shape() const noexcept {
+    return {gdnKeyHeads, gdnValueHeads, gdnHeadDimension, mamba2StateDimension};
+  }
   // The layout itself was checked by requireQwenLayout when the target
-  // loaded. The draft reads 1 to ExecutionLimits::maximumDraftTargetLayers
-  // of its layers, ascending, or its head's rows past them where it reads
-  // layer inputs (draftReadableLayers). A target without GDN layers has no
-  // GDN shape.
+  // loaded. The draft reads 0 (draftless) or 1 to
+  // ExecutionLimits::maximumDraftTargetLayers of its layers, ascending, or its
+  // head's rows past them where it reads layer inputs (draftReadableLayers).
+  // A target without GDN or Mamba-2 layers has no recurrent shape.
   // The projection lists hold every projection the weights dispatch, which
   // each have sizes; a target with dense FFNs, a MoE target's leading layers
   // too, holds their gate and up projections.
@@ -231,14 +236,19 @@ struct QwenTargetGeometry final : QwenTargetDimensions {
       });
     };
     const auto captured = [&] {
-      if (!captureLayerCount || captureLayerCount > ExecutionLimits::maximumDraftTargetLayers) return false;
+      if (!captureLayerCount) return true;
+      if (captureLayerCount > ExecutionLimits::maximumDraftTargetLayers) return false;
       const auto ids = captureLayers();
       return std::ranges::adjacent_find(ids, std::ranges::greater_equal{}) == ids.end() &&
              ids.back() < draftReadableLayers() && (!draftReadsNextMix || hyperConnected());
     };
     const bool dense = intermediateSize && sized(gateUpProjections);
-    return captured() && stateLayout.layers + kvLayout.attentionLayers == layers &&
-           (!stateLayout.layers || gdnShape().valid()) &&
+    const bool layerPartition = mamba2StateDimension
+                                    ? stateLayout.layers + kvLayout.attentionLayers <= layers &&
+                                          !mamba2Shape().compiledSuffix().empty()
+                                    : stateLayout.layers + kvLayout.attentionLayers == layers &&
+                                          (!stateLayout.layers || gdnShape().valid());
+    return captured() && layerPartition &&
            kvLayout.kvHeads == attentionKvHeads &&
            kvLayout.headDimension == attentionHeadDimension &&
            sized(prefillProjections) && sized(decodeProjections) &&
@@ -352,6 +362,9 @@ struct QwenTargetPrefillBuffers final {
   // Each sequence's rows of the chunk (SplashLaneRows), as the host writes
   // them, which the attention layers read (ops::AttentionRows).
   metal::MetalBuffer laneRows;
+  // The chunk's rows' tokens, of which hidden[0] first held the embeddings;
+  // none for a decode step.
+  metal::MetalBuffer inputTokens;
   ops::MoeScratch moe;
 
   // The dense FFN's buffers among these.
@@ -430,6 +443,26 @@ struct QwenTargetCommitBuffers final {
   std::vector<metal::MetalBuffer> auxiliaryOut;
   std::vector<metal::MetalBuffer> indexTables;
   uint32_t indexLayerBytes = 0;
+  // What an MTP head's state takes of the step: its rows' tokens and
+  // final-normed hidden rows, each lane's position before the step, its
+  // anchor's, and the linear scratch of a decode step's plans.
+  metal::MetalBuffer inputTokens;
+  metal::MetalBuffer finalHidden;
+  std::vector<uint64_t> positions;
+  ops::LinearScratch linearScratch{};
+};
+
+// A lane's chain of drafts by its target's own head (QwenTarget::
+// addHeadDraft): `tokens` holds its pending token, of position `position`,
+// and takes the `steps` tokens drafted after it, from the lane's auxiliary
+// state before the cycle, through a decode step's scratch.
+struct QwenHeadDraftLane final {
+  uint64_t position = 0;
+  metal::MetalBuffer auxiliary;
+  metal::MetalBuffer tokens;
+  uint32_t steps = 0;
+  ops::LinearScratch linearScratch{};
+  ops::MoeScratch moe{};
 };
 
 // The state after the first rows of the path a lane accepted of its verify,
@@ -439,15 +472,17 @@ struct QwenTargetCommitBuffers final {
 // state of the cell the verify wrote, which holds the state before its rows,
 // and that cell's tape, where its rows are; for a family's auxiliary state,
 // the lane's before the step, which its commit reads
-// (QwenTargetCommitBuffers::auxiliaryIn), and the lane's position before
-// the step, its anchor's; and the cached cell, which takes the GDN state's
-// codes, and its auxiliary state.
+// (QwenTargetCommitBuffers::auxiliaryIn), and after it, as its commit wrote
+// it (auxiliaryOut), and the lane's position before the step, its anchor's;
+// and the cached cell, which takes the GDN state's codes, and its auxiliary
+// state.
 struct QwenTargetFoldBuffers final {
   metal::MetalBuffer retainedRows;
   metal::MetalBuffer laneRows;
   metal::MetalBuffer state;
   metal::MetalBuffer gdnTape;
   metal::MetalBuffer auxiliaryIn;
+  metal::MetalBuffer auxiliaryOut;
   uint32_t position = 0;
   metal::MetalBuffer fold;
   metal::MetalBuffer foldAuxiliary;
@@ -597,6 +632,11 @@ public:
   virtual void addHeadBatch(metal::CommandGraph &graph, metal::MetalBuffer hidden,
                             metal::MetalBuffer finalHidden, metal::MetalBuffer logits,
                             uint32_t rows, ops::LinearScratch scratch) const = 0;
+  // The tokens a chain of the target's own head drafts at most (Nemotron-H's
+  // MTP head), 0 for a target that runs none; and a lane's chain, which the
+  // cycle's verify takes as any host chain.
+  [[nodiscard]] virtual uint32_t headDraftDepth() const noexcept { return 0; }
+  virtual void addHeadDraft(metal::CommandGraph &graph, const QwenHeadDraftLane &lane) const;
   // The inputs the target makes itself of a step's verify input, which the
   // draft's selector writes and addEmbedding gathers: none, but a family's
   // that reads them itself.
@@ -764,7 +804,14 @@ protected:
     if (!range.first)
       for (Step &step : steps) layers.addPrefillBegin(step);
     for (uint32_t index = 0; index < range.first; ++index)
-      for (Step &step : steps) ++(layers.attends(index) ? step.attentionLayer : step.gdnLayer);
+      for (Step &step : steps) {
+        if constexpr (requires { layers.isRecurrent(index); }) {
+          if (layers.attends(index)) ++step.attentionLayer;
+          else if (layers.isRecurrent(index)) ++step.gdnLayer;
+        } else {
+          ++(layers.attends(index) ? step.attentionLayer : step.gdnLayer);
+        }
+      }
     std::vector<ops::MoeLoadPart> parts;
     if (geometry_.ffnKind == QwenFfnKind::SparseMoe)
       for (const Step &step : steps) parts.push_back({&step.ffn, &*step.moe});

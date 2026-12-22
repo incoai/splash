@@ -43,7 +43,8 @@ static_assert(SPLASH_ATTENTION_TILE_ROWS == 8, "a tile's parts divide its eight 
 // output gate, which a projection row holds after the head's queries, GATED,
 // or after every query head's queries, in the heads' order,
 // GATES_AFTER_QUERIES (Muse Glimmer's), or adds the layer's learned sink of
-// each query head, SINKS, a reduce whose name then ends in _sinks.
+// each query head, SINKS, a reduce whose name then ends in _sinks, or writes
+// the rows as they are, UNGATED (Nemotron-H's).
 #define SPLASH_ATTENTION_DENSE_GEOMETRIES(X)               \
   X(, 4, 6, 256, 0, GATED)                                 \
   X(_kv2_g8, 2, 8, 256, 0, GATED)                          \
@@ -51,7 +52,8 @@ static_assert(SPLASH_ATTENTION_TILE_ROWS == 8, "a tile's parts divide its eight 
   X(_kv4_g8_d128, 4, 8, 128, 0, SINKS)                     \
   X(_kv4_g8_d128_w512, 4, 8, 128, 512, SINKS)              \
   X(_kv2_g16_d128, 2, 16, 128, 0, GATES_AFTER_QUERIES)     \
-  X(_kv2_g16_d128_w2047, 2, 16, 128, 2047, GATES_AFTER_QUERIES)
+  X(_kv2_g16_d128_w2047, 2, 16, 128, 2047, GATES_AFTER_QUERIES) \
+  X(_kv2_g16_d128_ungated, 2, 16, 128, 0, UNGATED)
 
 // A prompt chunk's attention over every page of its history
 // (kernels/common/chunk_attention_tile.h): a sequence's fused rows, a row of

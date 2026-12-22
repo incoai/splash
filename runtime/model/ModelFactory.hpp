@@ -34,7 +34,7 @@ class SsdReaders;
 class VisionLoader;
 
 using TargetWeights = std::variant<Qwen3_8Weights, Qwen3_6MoeWeights, Qwen4ExpWeights, FlintWeights,
-                                   Inkling2LoopWeights, MuseGlimmerWeights>;
+                                   Inkling2LoopWeights, MuseGlimmerWeights, NemotronHWeights>;
 
 // How a model loads beside its descriptor: with streamedTableBytes, the rows
 // of a table the target's GGUF holds (model/ModelSizing.hpp) stream from its
@@ -81,7 +81,7 @@ struct LoadedModel final {
   [[nodiscard]] CompositeStateLayout stateLayout(ops::GdnStateFormat format, bool cachedCodes = true) const noexcept {
     auto layout = descriptor.stateLayout;
     layout.target.format = format;
-    layout.target.cachedCodes = cachedCodes;
+    layout.target.cachedCodes = layout.target.cachedCodes && cachedCodes;
     return layout;
   }
   [[nodiscard]] uint32_t maximumContextTokens() const noexcept {

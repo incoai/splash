@@ -324,6 +324,14 @@ public:
   void routedExperts(const std::string &prefix, uint64_t experts, uint64_t width, uint64_t hidden) {
     const std::string fusedName = prefix + "ffn_gate_up_exps.weight", gateName = prefix + "ffn_gate_exps.weight",
                       upName = prefix + "ffn_up_exps.weight", downName = prefix + "ffn_down_exps.weight";
+    if (geometry_.expertUngatedRelu2) {
+      image_.expertRepack(Repack{});
+      expertTensor(upName, experts * width, hidden);
+      expertTensor(downName, experts * hidden, width);
+      image_.expertScales(
+          experts, {std::vector<float>(experts, 1.0F), expertScale(upName, experts), expertScale(downName, experts)});
+      return;
+    }
     const bool unfused = !file_.find(fusedName);
     if (unfused) {
       expertTensor(gateName, experts * width, hidden);
@@ -997,10 +1005,9 @@ void requireRotation(const GgufFile &file, const QwenTargetDimensions &g, const 
 
 std::vector<StreamedExperts> streamedExperts(std::span<const Image> layers) {
   std::vector<StreamedExperts> result;
-  for (const Image &layer : layers) {
-    if (!layer.experts) throw GgufError("a target layer's experts do not stream");
-    result.push_back(*layer.experts);
-  }
+  for (const Image &layer : layers)
+    if (layer.experts) result.push_back(*layer.experts);
+  if (result.empty()) throw GgufError("a target layer's experts do not stream");
   return result;
 }
 
@@ -1067,7 +1074,8 @@ std::string imageFormats(const Image &image) {
     if (image.experts->trellis.front().source)
       for (const auto &part : image.experts->trellis) trellis(part);
     else
-      for (const Repack &r : image.experts->projections) repack(r);
+      for (const Repack &r : image.experts->projections)
+        if (r.rows) repack(r);
   }
   for (const Copy &copy : image.copies) {
     const std::string written = copy.conversion == Conversion::None              ? typeName(copy.source.type)
@@ -1273,7 +1281,10 @@ Repack ImageBuilder::expertPlanes(uint32_t format, uint64_t rows, uint64_t colum
 }
 
 void ImageBuilder::expertRepack(Repack repack) {
-  if (!streamExperts_) return this->repack(std::move(repack));
+  if (!streamExperts_) {
+    if (repack.rows) this->repack(std::move(repack));
+    return;
+  }
   if (!image_.experts) image_.experts.emplace();
   auto &projections = image_.experts->projections;
   if (expertProjections_ == projections.size())

@@ -127,8 +127,9 @@ PAGED_ATTENTION_SPLIT(attention_q4_split_kv2_g16_d128, 2, 16, 128, 0, SplashKvQ4
 // parameters and the splits; a reduce that adds learned sinks binds the
 // layer's, an F32 per query head, before them. Each is compiled plain and,
 // _table16, writing the out-projection's Table16 input too. A SINKS
-// geometry's reduce has no output gate (Flint's layers have none).
-#define PAGED_ATTENTION_REDUCE_KERNEL(Name, Heads, Group, HeadDim, Window, Table, GatesAfterQueries)          \
+// geometry's reduce has no output gate (Flint's layers have none), nor has an
+// UNGATED one's.
+#define PAGED_ATTENTION_REDUCE_KERNEL(Name, Heads, Group, HeadDim, Window, Gated, Table, GatesAfterQueries)   \
   kernel void Name(                                                                                           \
       device const float *partials [[buffer(0)]],                                                             \
       device const float *statistics [[buffer(1)]],                                                           \
@@ -144,7 +145,7 @@ PAGED_ATTENTION_SPLIT(attention_q4_split_kv2_g16_d128, 2, 16, 128, 0, SplashKvQ4
     threadgroup float2 weights[SplashAttentionMaximumSplits];                                                 \
     threadgroup float group_values[HeadDim / 32];                                                             \
     threadgroup bfloat pairs[HeadDim];                                                                        \
-    splash_attention_reduce_phase<Heads, Group, HeadDim, Window, true, Table, GatesAfterQueries>(             \
+    splash_attention_reduce_phase<Heads, Group, HeadDim, Window, Gated, Table, GatesAfterQueries>(            \
         partials, statistics, packed_qkv, hidden, table, sums, layout, params, splits, group, thread_index,   \
         weights, group_values, pairs);                                                                        \
   }
@@ -170,11 +171,14 @@ PAGED_ATTENTION_SPLIT(attention_q4_split_kv2_g16_d128, 2, 16, 128, 0, SplashKvQ4
         weights, group_values, pairs, sinks);                                                                 \
   }
 #define PAGED_ATTENTION_REDUCE_GATED(Suffix, Heads, Group, HeadDim, Window)                                   \
-  PAGED_ATTENTION_REDUCE_KERNEL(attention_reduce##Suffix, Heads, Group, HeadDim, Window, false, false)        \
-  PAGED_ATTENTION_REDUCE_KERNEL(attention_reduce##Suffix##_table16, Heads, Group, HeadDim, Window, true, false)
+  PAGED_ATTENTION_REDUCE_KERNEL(attention_reduce##Suffix, Heads, Group, HeadDim, Window, true, false, false)  \
+  PAGED_ATTENTION_REDUCE_KERNEL(attention_reduce##Suffix##_table16, Heads, Group, HeadDim, Window, true, true, false)
 #define PAGED_ATTENTION_REDUCE_GATES_AFTER_QUERIES(Suffix, Heads, Group, HeadDim, Window)                     \
-  PAGED_ATTENTION_REDUCE_KERNEL(attention_reduce##Suffix, Heads, Group, HeadDim, Window, false, true)         \
-  PAGED_ATTENTION_REDUCE_KERNEL(attention_reduce##Suffix##_table16, Heads, Group, HeadDim, Window, true, true)
+  PAGED_ATTENTION_REDUCE_KERNEL(attention_reduce##Suffix, Heads, Group, HeadDim, Window, true, false, true)   \
+  PAGED_ATTENTION_REDUCE_KERNEL(attention_reduce##Suffix##_table16, Heads, Group, HeadDim, Window, true, true, true)
+#define PAGED_ATTENTION_REDUCE_UNGATED(Suffix, Heads, Group, HeadDim, Window)                                 \
+  PAGED_ATTENTION_REDUCE_KERNEL(attention_reduce##Suffix, Heads, Group, HeadDim, Window, false, false, false) \
+  PAGED_ATTENTION_REDUCE_KERNEL(attention_reduce##Suffix##_table16, Heads, Group, HeadDim, Window, false, true, false)
 #define PAGED_ATTENTION_REDUCE_SINKS(Suffix, Heads, Group, HeadDim, Window)                                   \
   PAGED_ATTENTION_SINK_REDUCE_KERNEL(attention_reduce##Suffix##_sinks, Heads, Group, HeadDim, Window, false)  \
   PAGED_ATTENTION_SINK_REDUCE_KERNEL(attention_reduce##Suffix##_sinks_table16, Heads, Group, HeadDim, Window, true)
@@ -183,6 +187,7 @@ PAGED_ATTENTION_SPLIT(attention_q4_split_kv2_g16_d128, 2, 16, 128, 0, SplashKvQ4
 SPLASH_ATTENTION_DENSE_GEOMETRIES(PAGED_ATTENTION_REDUCES)
 #undef PAGED_ATTENTION_REDUCES
 #undef PAGED_ATTENTION_REDUCE_SINKS
+#undef PAGED_ATTENTION_REDUCE_UNGATED
 #undef PAGED_ATTENTION_REDUCE_GATES_AFTER_QUERIES
 #undef PAGED_ATTENTION_REDUCE_GATED
 #undef PAGED_ATTENTION_SINK_REDUCE_KERNEL

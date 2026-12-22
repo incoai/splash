@@ -1070,6 +1070,7 @@ def main_args(**overrides):
             "activations": None,
             "loop_adapter": None,
             "verify_rows": "auto",
+            "mtp_depth": serve_options.DEFAULT_MTP_DEPTH,
             "max_image_pixels": images.MAX_PIXELS,
             "request_timeout": None,
             "shutdown_timeout": serve_options.DEFAULT_SHUTDOWN_TIMEOUT,

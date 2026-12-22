@@ -761,8 +761,10 @@ MoeConfig selectMoe(const KernelCalibration &calibration, Int8Activations int8Ac
   config.int8Passes = shape.int8Experts && int8PrefillPaths(calibration, int8Activations, step) &&
                       rows > kMaximumDecodeTileRows && routes >= uint64_t{kInt8PassRoutesPerExpert} * shape.experts;
   // The int8 passes and the matrix tile's: 32-row tiles that read the step's
-  // rows in place.
-  if (config.int8Passes || (calibration.matmulLanes == MatmulLanes::Quads && !shape.trellisExperts)) {
+  // rows in place. Ungated ReLU^2 experts have neither: their up and down
+  // passes run the staged tiles below, apart, over gathered rows.
+  if (config.int8Passes ||
+      (calibration.matmulLanes == MatmulLanes::Quads && !shape.trellisExperts && !shape.ungatedRelu2)) {
     config.expertTile = MoeExpertTile::M32;
     config.matrixTile = !config.int8Passes;
     const uint32_t downColumns = shape.hiddenSize / GGUF_TILE_COLUMNS;
@@ -795,6 +797,7 @@ MoeConfig selectMoe(const KernelCalibration &calibration, Int8Activations int8Ac
   // passes chained took 0.19-0.97 ms more a cycle at 48 rows on a 12-core M6 and
   // a 16-core M5 Pro, which then ran them; Apple9 is unmeasured there.
   config.chainedPasses = chaining == MoeChaining::On && step == StepKind::Decode && rows <= kMaximumDecodeTileRows &&
+                         !shape.ungatedRelu2 &&
                          (config.expertTile == MoeExpertTile::M32 || rows <= uint32_t(MoeExpertTile::M32)) &&
                          shape.hiddenSize / GGUF_TILE_COLUMNS <= MOE_CHAINED_MAX_DOWN_COLUMNS;
   // A trellis block's passes (ops/MoE.cpp addTrellisExperts) gather every step, apart, on the tiles of whole 16-row

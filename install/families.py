@@ -26,7 +26,14 @@ if __name__ == "__main__" and not __package__:
     __package__ = "install"
 
 from server import serve_options
-from server.chat_format import FLINT, INKLING2, MUSE_GLIMMER, QWEN, ChatFormat
+from server.chat_format import (
+    FLINT,
+    INKLING2,
+    MUSE_GLIMMER,
+    NEMOTRON,
+    QWEN,
+    ChatFormat,
+)
 from server.images import INKLING_IMAGES, MUSE_IMAGES, QWEN_IMAGES, ImageFormat
 from server.videos import MUSE_VIDEO, VideoFormat
 
@@ -57,6 +64,9 @@ FLINT_SAMPLING = SamplingDefaults(temperature=1.0, top_p=0.95, top_k=20)
 # What Inkling 2's GGUF release states (general.sampling.temp, top_p, top_k):
 # temperature 1.0 over every token.
 INKLING2_SAMPLING = SamplingDefaults(temperature=1.0, top_p=1.0, top_k=0)
+# What Nemotron-Labs Cascade-3 recommends (README.md): temperature 1.0,
+# top_p 0.95, top_k disabled (0).
+NEMOTRON_SAMPLING = SamplingDefaults(temperature=1.0, top_p=0.95, top_k=0)
 # What Muse Glimmer's release publishes (generation_config.json), and its GGUF
 # release states (general.sampling.temp, top_p, top_k).
 MUSE_GLIMMER_SAMPLING = SamplingDefaults(temperature=1.0, top_p=0.95, top_k=64)
@@ -119,11 +129,12 @@ QWEN4_TOKENIZER = TokenizerRelease(
 class ModelFamily:
     # The family's name, as the engine names it (each target layout's family,
     # runtime/model/Qwen3_8.hpp, Qwen3_6Moe.hpp, Qwen4Exp.hpp, Flint.hpp,
-    # Inkling2Loop.hpp and MuseGlimmer.hpp).
+    # Inkling2Loop.hpp, MuseGlimmer.hpp and NemotronH.hpp).
     name: str
     # The repository of the DFlash2 draft released for the family, as its
-    # release publishes it (config.json and BF16 safetensors). Installations
-    # follow its default branch as they follow the target's.
+    # release publishes it (config.json and BF16 safetensors), or "" for a
+    # family served without a default draft. Installations follow its default
+    # branch as they follow the target's.
     draft_repo: str
     # How the family's model reasons and calls tools, and the tokens it
     # shares with the engine (server/chat_format.py).
@@ -236,6 +247,26 @@ FAMILIES = (
         projector_type=gguf.MUSE_GLIMMER_PROJECTOR,
         text_fallback=True,
         video_format=MUSE_VIDEO,
+    ),
+    # Nemotron-Labs Cascade-3 30B-A3B (nvidia/Nemotron-Labs-Cascade-3-30B-A3B):
+    # text-only Nemotron-H hybrid (Mamba-2, ReLU^2 MoE, NoPE attention) served
+    # without a default draft.
+    ModelFamily(
+        "Nemotron-Cascade-3-30B-A3B",
+        "",
+        NEMOTRON,
+        NEMOTRON_SAMPLING,
+        vision=False,
+    ),
+    # NVIDIA-Nemotron-3.5-Lightning-30B-A3B: Cascade-3's architecture with a
+    # 262,144-token window, its tokens and tool calls, and the same sampling
+    # recommended (temperature 1.0, top_p 0.95).
+    ModelFamily(
+        "Nemotron-3.5-Lightning-30B-A3B",
+        "",
+        NEMOTRON,
+        NEMOTRON_SAMPLING,
+        vision=False,
     ),
 )
 

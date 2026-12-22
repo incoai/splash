@@ -164,6 +164,27 @@ void LookupAcceptance::observe(bool samples, uint32_t length, std::span<const Lo
   }
 }
 
+float HeadAcceptance::rate(bool samples, uint32_t depth) const {
+  const Count &count = counts_[samples][LookupAcceptance::depthBucket(depth)];
+  return static_cast<float>((count.accepted + LookupAcceptance::kPriorLabels * kPrior) /
+                            (count.labels + LookupAcceptance::kPriorLabels));
+}
+
+void HeadAcceptance::observe(bool samples, uint32_t verified, uint32_t accepted) {
+  if (accepted > verified)
+    throw std::invalid_argument("invalid head outcome");
+  const double decay = std::exp2(-static_cast<double>(verified) / LookupAcceptance::kHalfLife);
+  for (Count &count : counts_[samples]) {
+    count.accepted *= decay;
+    count.labels *= decay;
+  }
+  for (uint32_t depth = 0; depth < verified; ++depth) {
+    Count &count = counts_[samples][LookupAcceptance::depthBucket(depth)];
+    count.accepted += depth < accepted ? 1.0 : 0.0;
+    count.labels += 1.0;
+  }
+}
+
 LookupAgreement lookupAgreement(uint32_t token, uint32_t depth, std::span<const uint32_t> candidates) {
   constexpr uint32_t kCandidates = SPLASH_DRAFT_CANDIDATES;
   if ((uint64_t{depth} + 1) * kCandidates > candidates.size())

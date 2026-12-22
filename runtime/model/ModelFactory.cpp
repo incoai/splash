@@ -25,8 +25,8 @@ void requireCompatibleModel(const LoadedModel &model) {
       !std::visit(
           [&](const auto &target) {
             return model.descriptor.target == TargetLayout{target.layout} &&
-                   target.layout.vocabularySize ==
-                       model.draft.layout.vocabularySize;
+                   (!model.draft.layout.present() ||
+                    target.layout.vocabularySize == model.draft.layout.vocabularySize);
           },
           model.target)) {
     throw std::invalid_argument(
@@ -64,6 +64,11 @@ TargetWeights readTarget(metal::MetalBackend &backend, const FlintLayout &layout
 TargetWeights readTarget(metal::MetalBackend &backend, const Inkling2LoopLayout &layout,
                          const QwenTargetFiles &files) {
   return loadInkling2LoopWeights(backend, layout, files);
+}
+
+TargetWeights readTarget(metal::MetalBackend &backend, const NemotronHLayout &layout,
+                         const QwenTargetFiles &files) {
+  return loadNemotronHWeights(backend, layout, files);
 }
 
 TargetWeights readTarget(metal::MetalBackend &backend, const MuseGlimmerLayout &layout,
@@ -170,13 +175,14 @@ LoadedModel loadModel(metal::MetalBackend &backend,
   // the vision tower's, the draft's and the LoRA adapter's here, the target's
   // by its loader.
   const auto vision = planVisionLoader(root, result.descriptor);
-  DraftCheckpointLoader draft(backend, images, root / "draft", result.descriptor.draft);
+  std::optional<DraftCheckpointLoader> draft;
+  if (result.descriptor.draft.present()) draft.emplace(backend, images, root / "draft", result.descriptor.draft);
   if (result.descriptor.lora)
     static_cast<void>(loraAdapterBytes(root / "lora", *result.descriptor.lora,
                                        std::visit([](const auto &layout) { return loraTargetShapes(layout); },
                                                   result.descriptor.target)));
   result.target = loadTarget(backend, images, root, result.descriptor, options);
-  result.draft = loadDFlashDraftWeights(backend, draft, result.descriptor.draft);
+  if (draft) result.draft = loadDFlashDraftWeights(backend, *draft, result.descriptor.draft);
   result.vision = loadVisionWeights(backend, images, vision.get());
 
   std::vector<WeightFileRecord> records(result.targetFiles().begin(),

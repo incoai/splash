@@ -655,7 +655,8 @@ class LauncherTests(unittest.TestCase):
 
     def test_the_apps_launch_options_are_the_serve_options(self):
         # The desktop app offers every option of splash serve but those of one
-        # model, those it sets itself and the effort of every request.
+        # model, those it sets itself, the effort of every request and the
+        # depth of a checkpoint's own MTP head.
         # Check the app's table (LaunchOption.all, docs/package.md) both ways.
         # A removed flag would fail every start, and a new one would never show.
         with (
@@ -675,6 +676,7 @@ class LauncherTests(unittest.TestCase):
             "--lora",
             "--chat-template-file",
             "--reasoning-effort",
+            "--mtp-depth",
         }
         self.assertIn("--max-memory", flags)
         table = Path(launcher.__file__).resolve().parents[1] / (

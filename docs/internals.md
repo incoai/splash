@@ -3820,7 +3820,12 @@ scratch; its fold is the commit's own dispatches over the path's first rows
 (`ops::NgramEmbedding::addFold`, `ops::BlockIndexer::addFold`), bit for bit
 what the commit writes where the lane retained exactly those rows, and leaves
 the indexer's blocks to the lane's commit; a page ends an indexer block, so a
-state's pending keys are zeros. Each published state is a rolling
+state's pending keys are zeros. Nemotron-H's, with an MTP head, is the head's
+K/V rows and the target's last hidden rows, each at its position's slot
+(`kNemotronMtpRing`): its commit writes the rows of every row the verify laid,
+retained or not, and its fold is a copy of what the commit wrote, as a lane's
+position alone tells which slots its head reads, and none it reads can hold a
+row past that position. Each published state is a rolling
 checkpoint of the reply that retires the one before it, which a preempted lane
 resumes from once its KV holds a token past it, and the last, once the request
 ends, is the reply's state: the point a next request whose prompt renders the

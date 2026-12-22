@@ -993,6 +993,99 @@ void testAttentionOnlyTarget(metal::MetalBackend &backend) {
           "an attention-only storage's buffers outlived it");
 }
 
+// A draftless target (e.g. Nemotron-H) holds no draft rings or context windows:
+// its lanes and cached states share the empty ring/window sentinels, never pool
+// zero-byte draft buffers, and reserve/snapshot/restore cleanly even when
+// pooled cached cells are reused with an empty window pool.
+void testDraftlessTarget(metal::MetalBackend &backend) {
+  model::GdnStateLayout target = kTargetState;
+  target.cachedCodes = false;
+  const model::CompositeStateLayout layout{target, {}};
+  require(layout.valid() && !layout.draft.present() &&
+              layout.laneBytes() == uint64_t{model::CompositeStateLayout::kLaneGdnCells} * target.runningCellBytes() &&
+              layout.cachedBytes() == target.cachedCellBytes(),
+          "draftless layout declared draft bytes");
+  MemoryGovernor governor(backend, backend.capabilities().recommendedMaxWorkingSetBytes, 1, 1,
+                          queryHostMemory, 0);
+  const test::ClaimScope start(governor, ClaimClass::Floor);
+  uint32_t admissions = 0;
+  const metal::AllocationAdmission admit = [admit = governor.allocationAdmission(), &admissions](
+                                               uint64_t bytes, const std::function<void()> &allocate) {
+    ++admissions;
+    return admit(bytes, allocate);
+  };
+  const uint64_t slotBytes = model::SlotFile::slotBytesFor(layout.cachedBytes());
+  const uint64_t beforeStorage = backend.memoryStats().allocatedBytes;
+  {
+    model::QwenStateStorage storage(
+        backend, admit, layout,
+        std::make_shared<model::SlotFile>(slotBytes, std::make_shared<model::DiskBudget>(slotBytes)));
+    require(storage.actualAllocatedBytes() == 0 && storage.stagingBytes() == layout.cachedBytes(),
+            "a draftless storage allocated a lane or staged draft bytes");
+    require(static_cast<bool>(storage.tryActivateLane(0, 1)) && admissions == 1 &&
+                storage.draft(0).empty() && !storage.window(0),
+            "a draftless lane did not use the empty draft sentinels");
+    fill(storage.current(0).stateBase, 41);
+    const std::vector<uint8_t> cell = bytesOf(storage.current(0).stateBase);
+    const model::QwenLogicalLengths at64{.targetTokens = 64};
+    storage.updateLengths(0, at64);
+
+    auto state = storage.snapshot(0);
+    require(state && state->bytes() == layout.cachedBytes() && admissions == 2,
+            "a draftless snapshot did not take a cached cell alone");
+    // Dropping the cached state returns its cached cell while keeping the
+    // window pool empty. Re-reserving must reuse the pooled cell and attach
+    // the empty window sentinel without throwing "state reservation buffers are empty".
+    state.reset();
+    require(storage.idleCachedCells() == 1 && storage.idleRings() == 0 && storage.idleWindows() == 0,
+            "a dropped draftless state pooled a zero-byte window");
+    for (uint32_t lane = 1; lane < 4; ++lane)
+      require(static_cast<bool>(storage.tryActivateLane(lane, lane + 1)),
+              "concurrent draftless lane activation failed");
+    const uint32_t admitted = admissions;
+    metal::AllocationFailure refusal;
+    auto reservation = storage.reserve(refusal);
+    require(reservation && admissions == admitted && storage.idleCachedCells() == 0 &&
+                !reservation->buffers().window->buffer(),
+            "draftless reserve with pooled cached cell failed or allocated unexpectedly");
+    storage.storeState(0, *reservation);
+    state = storage.seal(*reservation, at64);
+    reservation.reset();
+
+    fill(storage.current(1).stateBase, 42);
+    bool committed = false;
+    require(!storage.beginRestore(1, *state, true, {}, [&] { committed = true; }) && committed &&
+                sameBytes(storage.current(1).stateBase, cell) && storage.metadata(1).lengths == at64,
+            "draftless RAM restore did not reproduce cell bytes");
+
+    auto write = state->offload({});
+    require(write && finishWhenReady(*write) && write->state()->bytes() == layout.cachedBytes(),
+            "draftless disk offload failed");
+    fill(storage.current(2).stateBase, 43);
+    auto read = storage.beginRestore(2, *write->state(), true, {}, [] {});
+    require(read && finishWhenReady(*read) && sameBytes(storage.current(2).stateBase, cell),
+            "draftless disk restore did not reproduce cell bytes");
+    read.reset();
+    write.reset();
+    state.reset();
+
+    // saveReply must also work without pooled draft windows.
+    auto reply = storage.saveReply(storage.current(0).stateBase, storage.window(0), at64, [](uint64_t) {});
+    require(reply && reply->bytes() == layout.cachedBytes(), "draftless saveReply failed");
+    reply.reset();
+
+    for (uint32_t lane = 0; lane < 4; ++lane) storage.releaseLane(lane, lane + 1);
+    require(storage.idleCells() == 8 && storage.idleCachedCells() == 1 && storage.idleRings() == 0 &&
+                storage.idleWindows() == 0 && storage.statesToActivate() == 0,
+            "released draftless lanes pooled draft buffers or miscounted statesToActivate");
+    const uint64_t idle = storage.idleBytes(0, false, false);
+    require(idle > 0 && releaseAllIdle(storage, false) == idle && storage.actualAllocatedBytes() == 0,
+            "draftless pool did not reclaim cleanly");
+  }
+  require(backend.memoryStats().allocatedBytes == beforeStorage,
+          "a draftless storage's buffers outlived it");
+}
+
 // A lane's cells hold their decode tapes after their states
 // (GdnStateLayout::runningCellBytes), in views of their own, and the pool
 // keeps, counts and releases a cell with its tape. A lane taken from the pool
@@ -1290,6 +1383,7 @@ void run(const std::string &metallib) {
   testPersistKeepsTheRamCopy(backend);
   testReservations(backend);
   testAttentionOnlyTarget(backend);
+  testDraftlessTarget(backend);
   testTapesRideWithTheirCells(backend);
   testKeptLaneBesideALaneInService(backend);
   testAccountingAcrossCapturesAndRestores(backend);

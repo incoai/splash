@@ -51,8 +51,8 @@ Ornith-1.5-122B, is its family; so are Qwen3.8-Flash-Next and Qwen4-35B-A3B, of
 one architecture (GGUF `qwen4exp`; `qwen4_exp_text` and `qwen4_moe_text`
 checkpoints). A layout type
 (`Qwen3_8.hpp`, `Qwen3_6Moe.hpp`, `Qwen4Exp.hpp`, `Flint.hpp`,
-`Inkling2Loop.hpp`, `MuseGlimmer.hpp` in `runtime/model/`) is an
-architecture, whose code its
+`Inkling2Loop.hpp`, `MuseGlimmer.hpp`, `NemotronH.hpp` in `runtime/model/`) is
+an architecture, whose code its
 families share, and each family is a value of it in one list,
 `model::kFamilies` (`ModelDescriptor.hpp`):
 another size of an architecture is one more value there, built by the
@@ -96,6 +96,19 @@ the relative bias, clips, softcaps, routing and the rest where it states
 them), its clip and log-scaling alpha as F32 values. Its vocabulary keeps
 no mask token: its draft reads its last unused special token,
 `<|unused_200056|>` ([Drafts](#drafts)).
+Nemotron-Cascade-3-30B-A3B (`nemotron_h`, GGUF `nemotron_h_moe`, `NemotronH.hpp`)
+uses a flat configuration held key by key to its 52 single-block layers
+(`hybrid_override_pattern`: 23 Mamba-2 SSM layers, 23 ungated ReLU² MoE layers
+of 128 routed experts taking 6 per token plus 1 dense ReLU² shared expert, and 6
+NoPE attention layers of 32 query and 2 KV heads of 128). Its Mamba-2 state is
+kept in exact FP32 (so `--cached-states` never quantizes its SSM state), it
+serves up to 1,010,000 tokens of its 1,048,576-token window, and it decodes
+draftlessly until a compatible draft is supplied, each step verifying the chain
+its lookup copies from earlier repeats of the context at the rows the measured
+step costs choose; a rejected row's Mamba-2 state is never folded into the
+lane's ([Nemotron-Cascade-3
+checkpoints](#nemotron-cascade-3-checkpoints)). NVIDIA-Nemotron-3.5-Lightning-30B-A3B
+is the same architecture with a 262,144-token window, served whole.
 Muse Glimmer 1.5 (model type `muse_glimmer_text`, GGUF `muse-glimmer`) is an
 architecture of its own, as Inkling 2 is: its layout, weights and loader in
 `MuseGlimmer.hpp`, its GGUF plan in `MuseGlimmerGguf.cpp`, its checkpoints'
@@ -498,6 +511,65 @@ gate's down projection BF16 and its forget and gain F32, of the release's
 BF16 values, so all of them load as BF16. A checkpoint's MTP head is not loaded;
 its vision tower is ([Vision](#vision)). Where a checkpoint and a GGUF hold
 the same values, the images are the same bytes (`gguf-preparation`).
+
+## Nemotron-Cascade-3 checkpoints
+
+Nemotron-Cascade-3-30B-A3B loads from three formats into the same runtime images
+(`NemotronHSafetensors.cpp`, `NemotronHGguf.cpp`):
+
+- Hugging Face BF16 safetensors (`nvidia/Nemotron-Labs-Cascade-3-30B-A3B`,
+  `backbone.*`): per-expert `mixer.experts.{e}.{up,down}_proj.weight`, dense
+  `shared_experts`, BF16 Mamba-2 `A_log` (converted on load to `-exp(A_log)`),
+  `D`, `dt_bias`, `norm.weight` and `[6144, 1, 4]` `conv1d.weight`, and F32
+  router bias `mixer.gate.e_score_correction_bias`. Unquantized projections load
+  as BF16 by default and as Q8_0 under `--weights auto` ([16-bit
+  weights](#16-bit-weights)).
+- MLX safetensors conversions (such as 8-bit affine checkpoints): stacked
+  `mixer.switch_mlp.fc1` / `fc2` experts and `[6144, 4, 1]` `conv1d.weight`
+  (same flat memory layout as `[6144, 1, 4]`).
+- GGUF (`nemotron_h_moe`): `gguf.nemotron_text_config` reconstructs the flat
+  `nemotron_h` configuration and `hybrid_override_pattern` from the header's
+  per-layer `attention.head_count_kv` and `feed_forward_length` arrays, and
+  `gguf.tokenizer_files` derives its Tekken tokenizer (`gpt2/tekken` and
+  `gpt2/pixtral` profiles, `ignore_merges: true`, optional `add_bos_token`).
+
+NVIDIA-Nemotron-3.5-Lightning-30B-A3B is a second family of the architecture
+(`kNemotronLightningLayout`): Cascade-3's sizes, layer schedule, tokens and
+tool calls, with a 262,144-token window. Its configs state the schedule as
+transformers 4.57 writes it, a `layers_block_type` list (`mamba`, `moe`,
+`attention`), which the engine reads as it reads `hybrid_override_pattern`;
+the MTP layers its release describes (`mtp_layers_block_type`) are not part
+of the backbone, and a checkpoint stating `num_nextn_predict_layers` 0 holds
+none ([MTP head](#nemotron-hs-mtp-head)). Its MLX mixed-precision conversions, such as oMLX's oQ4 (affine 4 bits
+in groups of 64 with per-module 5-, 6- and 8-bit overrides in its
+`quantization` object), load as any MLX checkpoint does: each module's format
+is read from its tensors, and a fused attention input whose queries and
+keys differ in bits keeps a segment for each. It serves with its own
+`chat_template.jinja`, whose generation prompt opens `<think>` and a line
+break and which renders tool results as user turns.
+
+### Nemotron-H's MTP head
+
+A safetensors checkpoint of either family may hold the MTP head its release
+trained, beside the layers' tensors and in a shard its index names. A start
+then loads it with the target (`withMtpHead`) and drafts with it
+([Drafts](#drafts)); `--mtp-depth off` leaves its tensors unread. The head is
+every tensor under `mtp.`:
+
+| Tensors | What |
+|---|---|
+| `mtp.layers.0.enorm`, `hnorm`, `eh_proj` | the norms of a token's embedding and of the target's final-normed hidden row before it, and the projection of the two side by side, embedding first, `[2688, 5376]` |
+| `mtp.layers.0.norm`, `mixer.{q,k,v,o}_proj` | an attention block of the layers' shape, without positions |
+| `mtp.layers.1.norm`, `mixer.gate`, `mixer.gate.e_score_correction_bias`, `mixer.shared_experts.{up,down}_proj` | a MoE block of the layers' shape |
+| `mtp.layers.1.mixer.switch_mlp.fc1`, `fc2`, or `mixer.experts.{e}.{up,down}_proj` | its routed experts, stacked or each a module of its own |
+| `mtp.layers.1.final_layernorm` | the norm the target's `lm_head` reads its rows through |
+
+Each module loads in the format its tensors hold, as the layers' do, the gate
+quantized or not. A head with a tensor missing, of another shape, or one not
+above is refused with that tensor's name. A checkpoint without `mtp.` tensors,
+as a conversion that drops them or keeps them in a file its index does not
+name, serves without a head, and so does a GGUF. A target whose experts stream
+from the SSD loads its head but drafts nothing with it.
 
 ## Muse Glimmer's checkpoints
 
@@ -1099,7 +1171,12 @@ implement, and Q2_0 keeps a Q2_0 token table the rotation cannot gather.
 
 ## Drafts
 
-Every model decodes with a DFlash2 draft. Each family names the repository
+Most families decode with a DFlash2 draft; a family whose `draft_repo` is empty
+(`Nemotron-Cascade-3-30B-A3B`, `Nemotron-3.5-Lightning-30B-A3B`) decodes directly from the target, one token per
+step past its lookup chains, unless `--draft-model` names a compatible draft or its checkpoint holds
+[an MTP head](#nemotron-hs-mtp-head): the head then drafts up to `--mtp-depth`
+tokens a cycle where no lookup chain matches, from its own K/V over the latest
+1008 positions, which every lane's and cached state's cell keeps (1.1 MiB). Each drafted family names the repository
 of the DFlash2 checkpoint trained for it (`families.FAMILIES`), which holds
 it as the release publishes it: `config.json` and `model.safetensors`
 (or the shards its index names), and `mask_embedding.safetensors` when the
@@ -2034,6 +2111,14 @@ format of the family its installation found, which the assembly records:
   `<tool_call>NAME<arg_key>K</arg_key><arg_value>V</arg_value></tool_call>`,
   each tag a token; `<|end_of_text|>`, `<|user|>`, `<|observation|>` and
   `<|developer|>` stop.
+- Nemotron's (`NEMOTRON`, `Nemotron-Cascade-3-30B-A3B` and
+  `Nemotron-3.5-Lightning-30B-A3B`, whose template adds a line break after
+  `<think>` and renders tool results as user turns): the generation prompt
+  opens `<think>` when thinking is enabled and closes it (`<think></think>`)
+  when disabled; `</think>` (token 13) closes reasoning, calls are Qwen3-Coder's
+  XML (`QWEN_XML`, `<tool_call>` token 14, which also closes reasoning if
+  emitted without `</think>`), and `</s>` (token 2) and `<|im_end|>` (token 11)
+  stop.
 - Inkling 2's (`INKLING2`): the template appends no generation prompt, and the
   model opens each of its messages itself, `<|message_model|>`, a content kind
   and its text, closed by `<|end_message|>`; it may name a message before its

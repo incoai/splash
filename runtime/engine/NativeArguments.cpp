@@ -105,20 +105,18 @@ std::filesystem::path requireModelRoot(std::string_view argument) {
       std::filesystem::canonical(std::filesystem::path(argument), error);
   if (error || !std::filesystem::is_directory(root, error))
     throw ModelRootError("MODEL_DIRECTORY must name an existing directory");
-  for (const char *role : {"target", "draft"}) {
-    if (!std::filesystem::is_directory(root / role, error))
-      throw ModelRootError(
-          "MODEL_DIRECTORY must hold the model's target/ and draft/ directories");
-  }
+  if (!std::filesystem::is_directory(root / "target", error))
+    throw ModelRootError("MODEL_DIRECTORY must hold the model's target/ directory");
   return root;
 }
 
 // The model `root` holds (model::inspectModelRoot), with its loop adapter
-// (model::withLoopAdapter), whose refusal is the root's.
+// (model::withLoopAdapter) and its own MTP head (model::withMtpHead), whose
+// refusals are the root's.
 model::ModelDescriptor inspectModel(const std::filesystem::path &root,
-                                    const std::optional<std::filesystem::path> &loopAdapter) {
+                                    const std::optional<std::filesystem::path> &loopAdapter, uint32_t mtpDepth) {
   try {
-    model::ModelDescriptor model = model::inspectModelRoot(root);
+    model::ModelDescriptor model = model::withMtpHead(model::inspectModelRoot(root), root, mtpDepth);
     return loopAdapter ? model::withLoopAdapter(std::move(model), *loopAdapter) : model;
   } catch (const std::exception &error) {
     throw ModelRootError(error.what());
@@ -230,6 +228,11 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv) {
       if (value != "auto" && value != "all")
         throw UsageError("--verify-rows requires auto or all");
       result.verifyRows = value == "all" ? model::VerifyRows::All : model::VerifyRows::Auto;
+    } else if (option == "--mtp-depth") {
+      uint32_t depth = 0;
+      if ((value != "0" && !parsePositive(value, depth)) || depth > model::kMaximumMtpDepth)
+        throw UsageError("--mtp-depth requires an integer in [0, " + std::to_string(model::kMaximumMtpDepth) + "]");
+      result.mtpDepth = depth;
     } else if (option == "--gpu-share") {
       if (!parsePositive(value, result.gpuSharePercent) || result.gpuSharePercent < kLeastGpuSharePercent ||
           result.gpuSharePercent > 100)
@@ -256,7 +259,7 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv) {
   if (!result.cacheRoot.empty() && !result.persistentCache)
     throw UsageError("--cache-dir requires --persistent-cache on");
   result.modelRoot = requireModelRoot(argv[2]);
-  model::ModelDescriptor inspected = inspectModel(result.modelRoot, loopAdapter);
+  model::ModelDescriptor inspected = inspectModel(result.modelRoot, loopAdapter, result.mtpDepth);
   result.maxContext = parseMaxContext(argv[3]);
   try {
     result.model = model::servedFor(std::move(inspected), result.maxContext);

@@ -26,15 +26,21 @@ std::array<uint64_t, targetTensorCount> targetTensorBytes(const QwenTargetGeomet
   put(TargetTensor::Hidden0, rows * target.hiddenSize * ops::elementBytes(target.residualElement()));
   put(TargetTensor::Hidden1, bytesFor<uint16_t>(rows * target.hiddenSize));
   put(TargetTensor::Normalized, bytesFor<uint16_t>(rows * target.hiddenSize));
-  // The GDN layers' scratch, which a target without them has none of.
+  // The GDN / Mamba-2 layers' scratch, which a target without them has none of.
   const uint64_t gdnRows = target.stateLayout.layers ? rows : 0;
+  const bool mamba2 = target.mamba2StateDimension != 0;
   put(TargetTensor::GdnPacked, bytesFor<uint16_t>(gdnRows * target.packedGdnWidth));
-  put(TargetTensor::GdnKeyRows, bytesFor<uint16_t>(gdnRows * target.gdnKeyRowsWidth()));
-  put(TargetTensor::GdnValues, bytesFor<uint16_t>(gdnRows * target.attentionWidth));
-  put(TargetTensor::GdnDecay, bytesFor<float>(gdnRows * target.gdnValueHeads));
-  put(TargetTensor::GdnBeta, bytesFor<uint16_t>(gdnRows * target.gdnValueHeads));
-  put(TargetTensor::Recurrent, bytesFor<uint16_t>(gdnRows * target.attentionWidth));
-  put(TargetTensor::GdnHidden, bytesFor<uint16_t>(gdnRows * target.attentionWidth));
+  if (mamba2) {
+    put(TargetTensor::Recurrent, bytesFor<float>(gdnRows * target.mamba2Shape().innerSize()));
+    put(TargetTensor::GdnHidden, bytesFor<uint16_t>(gdnRows * target.mamba2Shape().innerSize()));
+  } else {
+    put(TargetTensor::GdnKeyRows, bytesFor<uint16_t>(gdnRows * target.gdnKeyRowsWidth()));
+    put(TargetTensor::GdnValues, bytesFor<uint16_t>(gdnRows * target.attentionWidth));
+    put(TargetTensor::GdnDecay, bytesFor<float>(gdnRows * target.gdnValueHeads));
+    put(TargetTensor::GdnBeta, bytesFor<uint16_t>(gdnRows * target.gdnValueHeads));
+    put(TargetTensor::Recurrent, bytesFor<uint16_t>(gdnRows * target.attentionWidth));
+    put(TargetTensor::GdnHidden, bytesFor<uint16_t>(gdnRows * target.attentionWidth));
+  }
   put(TargetTensor::Intermediate, bytesFor<uint16_t>(rows * target.intermediateSize));
   put(TargetTensor::FullPacked, bytesFor<uint16_t>(rows * target.packedFullWidth));
   put(TargetTensor::FullQueries,
@@ -164,9 +170,10 @@ std::array<uint64_t, prefillTensorCount> prefillTensorBytes(const RuntimeGeometr
   for (const auto &projection : geometry.target.prefillProjections)
     linear.include(operators.linear().scratchSize(projection, rows));
   const auto &draft = geometry.draft;
-  for (const ops::ProjectionShape projection :
-       {ops::ProjectionShape{draft.hiddenSize, draft.targetHiddenSize()}, {draft.contextKvSize(), draft.hiddenSize}})
-    linear.include(operators.draftLinear().scratchSize(projection, rows));
+  if (draft.present())
+    for (const ops::ProjectionShape projection :
+         {ops::ProjectionShape{draft.hiddenSize, draft.targetHiddenSize()}, {draft.contextKvSize(), draft.hiddenSize}})
+      linear.include(operators.draftLinear().scratchSize(projection, rows));
   put(PrefillTensor::LinearPartials, linear.partials);
   put(PrefillTensor::LinearCounters, linear.counters);
   put(PrefillTensor::LinearTable, linear.input);
@@ -225,8 +232,9 @@ std::array<uint64_t, decodeTensorCount>
 decodeTensorBytes(const RuntimeGeometry &geometry,
                   const ops::ExecutionPlans &operators) {
   std::array<uint64_t, decodeTensorCount> result{};
-  const auto draftWorkspace =
-      operators.draftAttentionWorkspacePerLane(geometry.draft.attentionShape());
+  const ops::DraftAttentionWorkspace draftWorkspace =
+      geometry.draft.present() ? operators.draftAttentionWorkspacePerLane(geometry.draft.attentionShape())
+                               : ops::DraftAttentionWorkspace{};
   const auto samplingWorkspace = ops::Sampling::workspace(kDecodeRows);
   const auto selectorWorkspace = ops::DraftSelector::workspace(kDraftProposalTokens);
   auto put = [&](DecodeTensor tensor, uint64_t bytes) {
@@ -350,6 +358,7 @@ ops::ProjectionShape draftShape(uint32_t outputSize, uint32_t inputSize, bool fr
 
 uint32_t draftStepLanes(const RuntimeGeometry &geometry, const ops::ExecutionPlans &operators, uint32_t lanes) {
   const auto &d = geometry.draft;
+  if (!d.present()) return lanes;
   const auto &t = geometry.target;
   const uint32_t rows = lanes * kDraftRows;
   uint32_t storage = operators.draftLinear().storageRows(rows, draftShape(d.dynamicSize, d.hiddenSize));
@@ -402,15 +411,17 @@ ops::LinearScratchSize DecodeArena::linearScratchSize(
   // the draft among them, and the draft's context projections.
   for (const auto &p : geometry.target.decodeProjections)
     result.include(operators.decodeLinear().scratchSize(p, geometry.target.stepRows()));
-  for (const ops::ProjectionShape shape :
-       {ops::ProjectionShape{d.hiddenSize, d.targetHiddenSize()}, {d.contextKvSize(), d.hiddenSize}})
-    result.include(operators.draftDecodeLinear().scratchSize(shape, geometry.target.stepRows()));
-  // The draft's own block, kDraftRows a lane.
-  for (const ops::ProjectionShape shape : {ops::ProjectionShape{d.dynamicSize, d.hiddenSize},
-       {d.qkvSize, d.hiddenSize}, {d.hiddenSize, d.attentionSize},
-       {d.intermediateSize, d.hiddenSize}, {d.hiddenSize, d.intermediateSize},
-       {d.selectorRank, d.hiddenSize}})
-    result.include(operators.draftLinear().scratchSize(shape, geometry.target.lanes * kDraftRows));
+  if (d.present()) {
+    for (const ops::ProjectionShape shape :
+         {ops::ProjectionShape{d.hiddenSize, d.targetHiddenSize()}, {d.contextKvSize(), d.hiddenSize}})
+      result.include(operators.draftDecodeLinear().scratchSize(shape, geometry.target.stepRows()));
+    // The draft's own block, kDraftRows a lane.
+    for (const ops::ProjectionShape shape : {ops::ProjectionShape{d.dynamicSize, d.hiddenSize},
+         {d.qkvSize, d.hiddenSize}, {d.hiddenSize, d.attentionSize},
+         {d.intermediateSize, d.hiddenSize}, {d.hiddenSize, d.intermediateSize},
+         {d.selectorRank, d.hiddenSize}})
+      result.include(operators.draftLinear().scratchSize(shape, geometry.target.lanes * kDraftRows));
+  }
   return result;
 }
 

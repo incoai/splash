@@ -47,7 +47,8 @@ std::vector<std::span<std::byte>> stateSpans(const MetalBuffer &cell, uint64_t c
   std::vector<std::span<std::byte>> spans;
   if (cellBytes)
     spans.emplace_back(static_cast<std::byte *>(writableContents(cell, "state IO")), cellBytes);
-  spans.emplace_back(static_cast<std::byte *>(writableContents(window, "state IO")), window.sizeBytes());
+  if (window)
+    spans.emplace_back(static_cast<std::byte *>(writableContents(window, "state IO")), window.sizeBytes());
   return spans;
 }
 
@@ -337,6 +338,12 @@ QwenStateStorage::QwenStateStorage(metal::MetalBackend &backend,
   if (!layout_.target.cellBytes())
     emptyCell_ = std::shared_ptr<QwenGdnCell>(
         new QwenGdnCell(backend_, allocations_, layout_.target, GdnCellKind::Running, "qwen-state-empty-gdn"));
+  if (!layout_.draft.present()) {
+    emptyRing_ = std::shared_ptr<DFlashDraftRing>(
+        new DFlashDraftRing(backend_, allocations_, layout_.draft, "qwen-state-empty-draft"));
+    emptyWindow_ = std::shared_ptr<DFlashContextWindow>(
+        new DFlashContextWindow(backend_, allocations_, layout_.draft, "qwen-state-empty-window"));
+  }
 }
 
 QwenStateStorage::~QwenStateStorage() {
@@ -438,8 +445,8 @@ void QwenStateStorage::releaseLane(uint32_t index, uint64_t requestId) {
     --parity;
     QwenBufferPool::giveCell(pool_->cells, std::move(current.cells.gdn[parity]));
   }
-  pool_->rings.push_back(std::move(current.cells.draft));
-  pool_->windows.push_back(std::move(current.cells.window));
+  QwenBufferPool::giveRing(pool_->rings, std::move(current.cells.draft));
+  QwenBufferPool::giveWindow(pool_->windows, std::move(current.cells.window));
   current.metadata = {};
 }
 
@@ -534,10 +541,10 @@ uint64_t QwenStateStorage::bytes(BufferCounts buffers) const noexcept {
 
 std::optional<uint32_t> QwenStateStorage::statesToActivate() const noexcept {
   const BufferCounts lacked = beyond(kLaneBuffers, idle());
-  // A lane takes no cell of the pool's when its cells have no bytes.
-  if (lacked.rings || (lacked.cells && !emptyCell_))
+  // A lane takes no cell, ring, or window of the pool's when it has no bytes.
+  if ((lacked.rings && !emptyRing_) || (lacked.cells && !emptyCell_))
     return std::nullopt;
-  return lacked.windows;
+  return emptyWindow_ ? 0 : lacked.windows;
 }
 
 uint64_t QwenStateStorage::idleBytes(uint32_t evictedStates, bool afterStart, bool keepLane) const noexcept {
@@ -609,7 +616,7 @@ QwenStateStorage::reserve(metal::AllocationFailure &refusal) {
 std::shared_ptr<const QwenCompositeState>
 QwenStateStorage::saveReply(const MetalBuffer &cell, const MetalBuffer &window, QwenLogicalLengths lengths,
                             const std::function<void(uint64_t)> &fund) {
-  if (!idleWindows())
+  if (!idleWindows() && !emptyWindow_)
     return {};
   if (!idleCachedCells() && !emptyCell_) {
     if (!idleCells() || layout_.target.cachedCellBytes() > layout_.target.runningCellBytes())
@@ -719,8 +726,9 @@ QwenStateStorage::snapshotToDisk(uint32_t index, std::function<void()> completio
         code(true, current(index), cached);
         roundToCodes(current(index), cached);
         const MetalBuffer &from = window(index);
-        std::memcpy(staged.data() + layout_.target.cachedCellBytes(), writableContents(from, "context window"),
-                    from.sizeBytes());
+        if (from)
+          std::memcpy(staged.data() + layout_.target.cachedCellBytes(), writableContents(from, "context window"),
+                      from.sizeBytes());
       },
       layout_, source.metadata.lengths, std::move(completion));
 }
@@ -730,9 +738,10 @@ QwenStateStorage::acquire(BufferCounts counts, std::string_view label, Buffers &
                           const std::function<void()> &allocateExtra) {
   uint32_t cells = counts.cells;
   bool cached = counts.cachedCells != 0;
-  const bool rings = counts.rings != 0;
-  // Cells of no bytes are all the empty cell, which neither an admission nor
-  // the pool sees.
+  bool rings = counts.rings != 0;
+  bool window = counts.windows != 0;
+  // Cells, rings, and windows of no bytes are shared empty sentinels, which
+  // neither an admission nor the pool sees.
   if (emptyCell_) {
     std::fill_n(buffers.gdn.begin(), cells, emptyCell_);
     if (cached)
@@ -740,6 +749,18 @@ QwenStateStorage::acquire(BufferCounts counts, std::string_view label, Buffers &
     cells = 0;
     cached = false;
     counts.cells = counts.cachedCells = 0;
+  }
+  if (emptyRing_) {
+    if (rings)
+      buffers.draft = emptyRing_;
+    rings = false;
+    counts.rings = 0;
+  }
+  if (emptyWindow_) {
+    if (window)
+      buffers.window = emptyWindow_;
+    window = false;
+    counts.windows = 0;
   }
   const uint32_t pooledCells =
       std::min(cells, static_cast<uint32_t>(pool_->cells.size()));
@@ -765,7 +786,7 @@ QwenStateStorage::acquire(BufferCounts counts, std::string_view label, Buffers &
             backend_, allocations_, layout_.draft,
             std::string(label) + "-draft"));
       }
-      if (!pooledWindow) {
+      if (window && !pooledWindow) {
         fresh.window = std::shared_ptr<DFlashContextWindow>(new DFlashContextWindow(
             backend_, allocations_, layout_.draft, std::string(label) + "-window"));
       }
@@ -791,7 +812,8 @@ QwenStateStorage::acquire(BufferCounts counts, std::string_view label, Buffers &
     buffers.cached = take(pool_->cachedCells, fresh.cached, pooledCached);
   if (rings)
     buffers.draft = take(pool_->rings, fresh.draft, pooledRings);
-  buffers.window = take(pool_->windows, fresh.window, pooledWindow);
+  if (window)
+    buffers.window = take(pool_->windows, fresh.window, pooledWindow);
   return {};
 }
 
@@ -897,14 +919,14 @@ void QwenStateStorage::validateLengths(const QwenLogicalLengths &lengths,
   }
   if (cacheSnapshot &&
       (!lengths.targetTokens ||
-       !lengths.hasCompleteDraftWindow(ExecutionLimits::draftContextTokens) ||
+       (layout_.draft.present() && !lengths.hasCompleteDraftWindow(ExecutionLimits::draftContextTokens)) ||
        lengths.targetTokens % kv::kPageTokens)) {
     throw std::invalid_argument(
         "composite snapshot requires equal page-aligned committed lengths");
   }
   // Prefill keeps the window with the rings, and so does decode where it
   // captures states.
-  if (cacheSnapshot && !lengths.hasCurrentContextWindow())
+  if (cacheSnapshot && layout_.draft.present() && !lengths.hasCurrentContextWindow())
     throw std::logic_error("a composite snapshot needs the context window of its draft rings");
 }
 

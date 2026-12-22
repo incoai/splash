@@ -3,14 +3,38 @@
 #include "model/ModelFactory.hpp"
 #include "model/VerifyBudget.hpp"
 
+#include <array>
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <string>
 #include <vector>
 
 namespace splash::model {
 
 class RuntimeInstrumentation;
+
+// What a target's own head (QwenTarget::headDraftDepth) drafted, of one
+// request or of the requests a runtime ended: its chains; the tokens at each
+// depth, from 1, that it drafted, that a cycle which committed verified, and
+// that the target accepted; and the cycles it drafted none, by cause: a
+// lookup chain's match, a step that laid the chain no row, a constrained
+// request, or a grammar's forced chain or thinking end.
+struct HeadDraftCounts final {
+  enum Skip : uint32_t { Lookup, NoRows, Constrained, Forced, kSkips };
+  static constexpr uint32_t kDepths = 15;
+  uint64_t requests = 0;
+  uint64_t chains = 0;
+  std::array<uint64_t, kDepths> drafted{}, verified{}, accepted{};
+  std::array<uint64_t, kSkips> skipped{};
+
+  void add(const HeadDraftCounts &other);
+  // Whether any cycle drafted or skipped a chain.
+  [[nodiscard]] bool any() const noexcept;
+  // As a log line's parts, " · chains 40 · drafted 40/31 · ...", the counts
+  // of depths 1 to `depth`.
+  [[nodiscard]] std::string describe(uint32_t depth) const;
+};
 
 class Runtime final : public RuntimeModel {
 public:

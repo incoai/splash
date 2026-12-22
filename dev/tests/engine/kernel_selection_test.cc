@@ -816,7 +816,7 @@ void int8ExpertRoutings() {
       block.up = {segment(format, slots * n, h), segment(format, n, h)};
       block.down = {segment(format, slots * h, n), segment(format, h, n)};
       const BlockMoeWeights *blocks[] = {&block};
-      const bool takes = format == GGUF_FMT_AF4G64 && name != "Inkling-2-Mini";
+      const bool takes = format == GGUF_FMT_AF4G64 && name != "Inkling-2-Mini" && !shape.ungatedRelu2;
       test::require(moeInt8Experts(shape, blocks) == takes, name + "'s " + formatName(format) + " experts " +
                                                                (takes ? "miss" : "take") + " the int8 passes");
     }
@@ -826,7 +826,7 @@ void int8ExpertRoutings() {
 // On Apple9 a MoE step of at most MOE_NARROW_ROWS (8) rows reads them in place
 // (MoePlan::narrow), and one of 9 to 16 rows, a verify block or a short prefill
 // chunk, gathers them onto 8-row tiles, as its rows route at most once per
-// expert.
+// expert. Ungated ReLU^2 experts gather every step.
 void narrowMoeSteps() {
   for (const auto [family, cores] : kDevices) {
     if (family != 9) continue;
@@ -837,7 +837,7 @@ void narrowMoeSteps() {
       for (uint32_t rows = 1; rows <= SPLASH_TARGET_VERIFY_ROWS; ++rows)
         for (const StepKind step : {StepKind::Decode, StepKind::Prefill}) {
           const MoePlan plan = plans.moe(shape, QuantizedSegment::kFloat32, rows, step);
-          test::require(plan.narrow() == (rows <= MOE_NARROW_ROWS) && plan.tileRows() == 8,
+          test::require(plan.narrow() == (rows <= MOE_NARROW_ROWS && !shape.ungatedRelu2) && plan.tileRows() == 8,
                         std::to_string(family) + "," + std::to_string(cores) + " " + std::string(f.family) + ": a " +
                             (step == StepKind::Decode ? "decode step" : "prefill chunk") + " of " +
                             std::to_string(rows) + " rows runs " + std::to_string(plan.tileRows()) + "-row tiles, " +
@@ -851,7 +851,8 @@ void narrowMoeSteps() {
 // (MoeConfig::chainedPasses): on Apple9 a decode step of up to the decode
 // tiles' 64 rows, on 32-row tiles and on 8-row ones up to 32 rows; on Apple10
 // and Apple11 any step of up to MoeCalibration::matrixChainedRows rows, of grid
-// lookup experts up to gridChainedRows. Other steps run them apart.
+// lookup experts up to gridChainedRows. Other steps run them apart, and
+// ungated ReLU^2 experts' every step.
 void chainedMoeSteps() {
   for (const auto [family, cores] : kDevices) {
     const ExecutionPlans plans(device(family, cores), Int8Activations::On);
@@ -866,7 +867,7 @@ void chainedMoeSteps() {
           for (uint32_t rows = 1; rows <= 2 * most; ++rows) {
             const MoeConfig c = plans.moe(shape, QuantizedSegment::kFloat32, rows, step).configuration();
             const bool chains =
-                rows <= most && (family >= 10 || (step == StepKind::Decode &&
+                !shape.ungatedRelu2 && rows <= most && (family >= 10 || (step == StepKind::Decode &&
                                                   (c.expertTile == MoeExpertTile::M32 || rows <= 32)));
             test::require(c.chainedPasses == chains,
                           std::to_string(family) + "," + std::to_string(cores) + " " + std::string(f.family) + ": a " +
@@ -884,7 +885,8 @@ void chainedMoeSteps() {
 // (MoeConfig::matrixTile), which it reads in place, a prefill chunk on a decode
 // step's plan of its rows. Not on Apple9, nor in a target of oQh experts, whose
 // passes rotate each expert's rows (of the one routing such experts have, a
-// softmax router with one shared slice: ops/MoE.cpp, validate).
+// softmax router with one shared slice: ops/MoE.cpp, validate), nor of ungated
+// ReLU^2 experts, whose up pass the staged tile alone has.
 void matrixMoeSteps() {
   for (const auto [family, cores] : kDevices) {
     const ExecutionPlans plans(device(family, cores), Int8Activations::On);
@@ -894,7 +896,7 @@ void matrixMoeSteps() {
         MoeShape shape = f.moeBlockShape();
         if (oqh && (shape.router != MoeRouter::Softmax || shape.sharedSlices != 1)) continue;
         shape.trellisExperts = oqh;
-        const bool matrix = family >= 10 && !oqh;
+        const bool matrix = family >= 10 && !oqh && !shape.ungatedRelu2;
         for (uint32_t rows = 1; rows <= SPLASH_PREFILL_TOKEN_BUDGET; rows += rows < 128 ? 1 : 64) {
           const MoePlan decode = plans.moe(shape, QuantizedSegment::kFloat32, rows, StepKind::Decode),
                         prefill = plans.moe(shape, QuantizedSegment::kFloat32, rows, StepKind::Prefill);
@@ -1107,7 +1109,8 @@ template <class Family> std::vector<AttentionVariant> attentionVariants(const Fa
   const kv::Layout base = family.kvLayout();
   for (uint32_t a = 0; a < base.attentionLayers; ++a) {
     const AttentionVariant v{.rotated = a >= 64 || !(family.unrotatedLayers >> a & 1),
-                             .windowTokens = base.windowed(a) ? base.windowTokens : 0};
+                             .windowTokens = base.windowed(a) ? base.windowTokens : 0,
+                             .qkNorm = family.attentionQkNorm};
     if (std::find(variants.begin(), variants.end(), v) == variants.end()) variants.push_back(v);
   }
   return variants;

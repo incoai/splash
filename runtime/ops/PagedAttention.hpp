@@ -131,6 +131,10 @@ struct AttentionVariant final {
   // full history); caps a sparse decode tile's split grid to the splits its
   // selected list can use instead of full committed history.
   uint32_t selectedBlocks = 0;
+  // Whether the geometry norms its queries and keys, which tells apart two of
+  // the same heads: Muse Glimmer's, and Nemotron-H's, which has neither q/k
+  // norms nor an output gate.
+  bool qkNorm = true;
   bool operator==(const AttentionVariant &) const = default;
 };
 
@@ -275,6 +279,8 @@ public:
   // Whether the reduce adds the layer's learned sinks, which addAttention
   // then takes: its geometry's (kCompiledAttention).
   const bool sinks;
+  // Its geometry's (AttentionVariant::qkNorm).
+  const bool qkNorm;
   // The tile splits the workspace holds, or a chunk's code slots, which each
   // dispatch's fit.
   const uint32_t workspaceSlots;
@@ -322,8 +328,9 @@ public:
 
 private:
   friend class PagedAttention;
-  AttentionPlan(kv::Layout layout, uint32_t queryHeads, bool sparse, bool chunk, bool sinks, uint32_t workspaceSlots)
-      : layout(layout), queryHeads(queryHeads), sparse(sparse), chunk(chunk), sinks(sinks),
+  AttentionPlan(kv::Layout layout, uint32_t queryHeads, bool sparse, bool chunk, bool sinks, bool qkNorm,
+                uint32_t workspaceSlots)
+      : layout(layout), queryHeads(queryHeads), sparse(sparse), chunk(chunk), sinks(sinks), qkNorm(qkNorm),
         workspaceSlots(workspaceSlots) {}
   std::array<Sequence, SPLASH_MAXIMUM_BATCH_WIDTH> sequences_{};
   uint32_t sequenceCount_ = 0;
@@ -411,9 +418,10 @@ public:
   // Whether the compiled geometry of `queryHeads` over a layout's KV heads
   // (kCompiledAttention) computes attention as a target's layout states it:
   // gated or not, its gates after every query head's queries or not, rotating
-  // `rotaryPairs` pairs. Throws for a geometry with no kernels.
+  // `rotaryPairs` pairs, with q/k norms or without. Throws for a geometry with
+  // no kernels.
   [[nodiscard]] static bool compiles(uint32_t queryHeads, kv::Layout layout, bool gated,
-                                     uint32_t rotaryPairs, bool gatesAfterQueries = false);
+                                     uint32_t rotaryPairs, bool gatesAfterQueries = false, bool qkNorm = true);
 
   // A sequence's chunk: `chunkTokens` rows after `logicalPosition`, staged
   // `chunkStride` rows per KV head, its page table `pageTableEntries` long.

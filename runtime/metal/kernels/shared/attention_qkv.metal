@@ -97,6 +97,31 @@ ATTENTION_QKV_NOPE(attention_bf16_qkv_kv2_g16_d128_nope_e5_f32, 32, 2, 128, true
                    RmsEpsilonE5, true)
 ATTENTION_QKV_NOPE(attention_q4_qkv_kv2_g16_d128_nope_e5_f32, 32, 2, 128, true, float, SplashKvQ4, false,
                    RmsEpsilonE5, true)
+// Two KV heads of 128 dimensions without RoPE, an output gate or q/k norms
+// (Nemotron-H's), which binds neither tables nor norms.
+#define ATTENTION_QKV_NOPE_UNNORMED(Name, QHeads, KHeads, HeadDim, CacheElement)                               \
+  kernel void Name(                                                                                          \
+      device const bfloat *qkv [[buffer(0)]],                                                                \
+      device bfloat *queries [[buffer(1)]],                                                                  \
+      device const SplashLaneRows *layout [[buffer(2)]],                                                     \
+      constant SplashAttentionParams &params [[buffer(3)]],                                                  \
+      constant ulong *page_tables [[buffer(4)]],                                                             \
+      uint3 group [[threadgroup_position_in_grid]],                                                          \
+      uint thread_index [[thread_index_in_threadgroup]],                                                     \
+      uint lane [[thread_index_in_simdgroup]],                                                               \
+      uint simd_group [[simdgroup_index_in_threadgroup]]) {                                                  \
+    threadgroup float reductions[HeadDim / 32];                                                              \
+    threadgroup bfloat normalized[HeadDim];                                                                  \
+    SPLASH_STORE_MAXIMA_##CacheElement(HeadDim)                                                              \
+    full_qkv_storage_phase<QHeads, KHeads, HeadDim, 0, false, float, CacheElement, false, RmsEpsilon, false, \
+                           false>(                                                                           \
+        qkv, nullptr, nullptr, nullptr, nullptr, queries,                                                    \
+        splash_attention_page_table(page_tables, params, group.z), layout, params,                           \
+        reductions, normalized, maxima, group, thread_index, lane, simd_group);                              \
+  }
+ATTENTION_QKV_NOPE_UNNORMED(attention_q8_qkv_kv2_g16_d128_ungated_nope, 32, 2, 128, int8_t)
+ATTENTION_QKV_NOPE_UNNORMED(attention_bf16_qkv_kv2_g16_d128_ungated_nope, 32, 2, 128, bfloat)
+#undef ATTENTION_QKV_NOPE_UNNORMED
 #undef ATTENTION_QKV_FORMATS
 #undef ATTENTION_QKV_NOPE
 #undef ATTENTION_QKV

@@ -91,7 +91,8 @@ QwenTarget::QwenTarget(const QwenTargetWeightsBase &weights, const QwenTargetGeo
 
 void QwenTarget::requireSharedAttention() const {
   if (!ops::PagedAttention::compiles(geometry_.attentionQueryHeads, geometry_.kvLayout, geometry_.attentionGate,
-                                     geometry_.rotaryPairs, geometry_.attentionGatesAfterQueries))
+                                     geometry_.rotaryPairs, geometry_.attentionGatesAfterQueries,
+                                     geometry_.attentionQkNorm))
     throw std::invalid_argument("no attention kernel for the target's output gate and RoPE");
 }
 
@@ -121,6 +122,10 @@ void QwenTarget::startVerifyReads() {}
 std::vector<uint32_t> QwenTarget::verifyTableRows(const ops::LaneRows &) const { return {}; }
 
 void QwenTarget::addVerifyInput(metal::CommandGraph &, const QwenVerifyInput &) const {}
+
+void QwenTarget::addHeadDraft(metal::CommandGraph &, const QwenHeadDraftLane &) const {
+  throw std::logic_error("a target without a head of its own drafts no chain");
+}
 
 void QwenTarget::addEmbedding(metal::CommandGraph &graph,
                               metal::MetalBuffer tokens,
@@ -235,11 +240,13 @@ void QwenTarget::planAttention(PrefillStep &step) const {
   const ops::StepKind kind = step.decode ? ops::StepKind::Decode : ops::StepKind::Prefill;
   step.attention.emplace(operators_.attention(step.attentionSequences(), geometry_.attentionQueryHeads,
                                               geometry_.kvLayout, workspace, kind,
-                                              {.selectedBlocks = geometry_.indexerTopBlocks}));
+                                              {.selectedBlocks = geometry_.indexerTopBlocks,
+                                               .qkNorm = geometry_.attentionQkNorm}));
   if (const uint32_t window = geometry_.kvLayout.windowTokens)
     step.windowedAttention.emplace(operators_.attention(step.attentionSequences(), geometry_.attentionQueryHeads,
                                                         geometry_.kvLayout, workspace, kind,
-                                                        {.windowTokens = window}));
+                                                        {.windowTokens = window,
+                                                         .qkNorm = geometry_.attentionQkNorm}));
   for (const auto *plan : {&step.attention, &step.windowedAttention})
     if (*plan && (*plan)->stepSplits())
       ops::PagedAttention::addStepSplits(step.graph, **plan, step.attentionRows(plan == &step.windowedAttention));

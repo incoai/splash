@@ -7,12 +7,15 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <span>
 #include <utility>
 #include <vector>
 
 namespace splash::model {
+
+class QwenTarget;
 
 // What tests impose on a Runtime beyond its serving API. Only the
 // instrumented build of Runtime.cpp (SPLASH_RUNTIME_INSTRUMENTATION) defines
@@ -69,6 +72,18 @@ public:
   // a bit a row of its rows from its first (metal/abi/VerifyTree.h): a chain
   // of r rows is its first r bits; until the next command that selects.
   [[nodiscard]] static uint32_t lastRetainedRows(const Runtime &runtime, uint32_t lane);
+  // Those rows' tokens: the anchor's, then of a chain its tokens in order, a
+  // chain the target's own head drafted among them.
+  [[nodiscard]] static std::span<const uint32_t> lastVerifyTokens(const Runtime &runtime, uint32_t lane);
+  // The target the runtime drives, for what a family's own target tells of
+  // its last command (NemotronHTarget::mtpHead).
+  [[nodiscard]] static const QwenTarget &target(const Runtime &runtime);
+  // Resident request `requestId`'s auxiliary state after its last command
+  // (GdnStateLayout::auxiliaryBytes), which its next command reads: a test
+  // may write it between the two.
+  [[nodiscard]] static metal::MetalBuffer auxiliaryState(const Runtime &runtime, uint64_t requestId);
+  // What the target's own head drafted for the requests that ended.
+  [[nodiscard]] static HeadDraftCounts headTotals(const Runtime &runtime);
   // The most rows a decode step of the runtime runs in one pass
   // (Runtime::Impl::mostStepRows), within which every step --verify-rows
   // auto chooses and every decode warmup's stays.
@@ -79,8 +94,20 @@ public:
   // those past an anchor estimated below `floor` (VerifyRowsParams), in
   // place of its cycles' choice (StepCosts::choose), which such steps do
   // not teach; none gives the choice back. For measuring steps' costs by
-  // their rows, and for steps whose lanes take fewer rows than they hold.
+  // their rows, and for steps whose lanes take fewer rows than they hold. A
+  // model loaded without a draft given a row a lane runs its anchors alone:
+  // its cycles as they are without their lookup chains.
   static void forceStepRows(Runtime &runtime, std::optional<uint32_t> rows, float floor = 0.0F);
+  // Whether each lane's next decode step folds into its recurrent state every
+  // row its last step laid, rejected rows too, in place of the path it
+  // accepted: a broken rollback, for tests that must catch one.
+  static void foldRejectedRows(Runtime &runtime, bool fold);
+  // Each later cycle of an unconstrained lane proposes the chain `chains`
+  // gives for its request in place of its lookup index's (estimated as a
+  // shortest match's), none its index's again: chains of known tokens, for
+  // tests that must see rows accepted and rejected whatever the context
+  // repeats.
+  static void proposeLookupChains(Runtime &runtime, std::function<std::vector<uint32_t>(uint64_t requestId)> chains);
   // With `laneRows` R, every later decode cycle is a plain step: no draft
   // dispatch runs, and each lane verifies a chain of R rows that all hold its
   // anchor (R = 1: the anchor alone; more: the copied rows of another

@@ -555,6 +555,67 @@ void validateTextConfig(NSDictionary *text, const Inkling2LoopLayout &target, Ta
     if (text[@(key)]) requireBooleans(text, "text config", {{key, expected}});
 }
 
+// A Nemotron-H config's layer schedule, a character a layer ('M' Mamba-2,
+// 'E' MoE, '*' attention, '-' MLP): its hybrid_override_pattern, or as
+// transformers 4.57's configs state it instead, its layers_block_type list
+// ("mamba", "moe", "attention", "mlp"). The MTP layers some releases describe
+// beside it (mtp_layers_block_type) are not the backbone's, and a checkpoint
+// without them states num_nextn_predict_layers 0: the target loads none.
+std::string nemotronLayerPattern(NSDictionary *text) {
+  if (text[@"hybrid_override_pattern"] || !text[@"layers_block_type"])
+    return requireString(text, @"hybrid_override_pattern", "text config hybrid_override_pattern");
+  std::string pattern;
+  for (id kind in requireArray(text, @"layers_block_type", "text config layers_block_type")) {
+    const std::string name = [kind isKindOfClass:[NSString class]] ? [kind UTF8String] : "";
+    if (name == "mamba") pattern += 'M';
+    else if (name == "moe") pattern += 'E';
+    else if (name == "attention") pattern += '*';
+    else if (name == "mlp") pattern += '-';
+    else throw std::invalid_argument("text config layers_block_type names an unknown layer kind: " + name);
+  }
+  return pattern;
+}
+
+void validateTextConfig(NSDictionary *text, const NemotronHLayout &target, TargetSource source) {
+  const std::string_view name = sourceName(source);
+  if (const auto difference = sizeDifference(text, target, source)) throw unsupportedModel(difference->difference);
+  requireEqual(nemotronLayerPattern(text), target.layerPattern, name, "text config layer pattern");
+  const ops::Mamba2Shape mamba = target.mamba2Shape();
+  requireNumbers(text, name, "text config",
+                 {{"mamba_num_heads", mamba.heads},
+                  {"mamba_head_dim", mamba.headDimension},
+                  {"ssm_state_size", mamba.stateDimension},
+                  {"n_groups", mamba.groups},
+                  {"conv_kernel", kGdnConvolutionTaps},
+                  {"num_experts_per_tok", target.expertsPerToken},
+                  {"moe_intermediate_size", target.expertIntermediateSize},
+                  {"n_shared_experts", 1},
+                  {"moe_shared_expert_intermediate_size", target.intermediateSize},
+                  {"routed_scaling_factor", target.expertRoutedScale},
+                  {"n_group", 1},
+                  {"topk_group", 1}});
+  if (text[@"n_routed_experts"] && source == TargetSource::Safetensors)
+    requireNumbers(text, name, "text config", {{"n_routed_experts", target.experts}});
+  if (text[@"layer_norm_epsilon"]) {
+    const std::string label = "text config layer_norm_epsilon";
+    NSNumber *eps = requireNumber(text[@"layer_norm_epsilon"], label);
+    if (eps.floatValue != static_cast<float>(target.rmsEpsilon))
+      throw std::invalid_argument(label + " mismatch: " + std::string(name) + " " + eps.description.UTF8String +
+                                  ", runtime " + @(target.rmsEpsilon).description.UTF8String);
+  }
+  requireBooleans(text, "text config", {{"norm_topk_prob", true}});
+  if (text[@"mlp_hidden_act"])
+    requireEqual(requireString(text, @"mlp_hidden_act", "text config mlp_hidden_act"), "relu2", name,
+                 "text config mlp_hidden_act");
+  if (text[@"mamba_hidden_act"])
+    requireEqual(requireString(text, @"mamba_hidden_act", "text config mamba_hidden_act"), "silu", name,
+                 "text config mamba_hidden_act");
+  for (const auto &[key, expected] : {std::pair{"use_conv_bias", true}, std::pair{"attention_bias", false},
+                                      std::pair{"mlp_bias", false}, std::pair{"use_bias", false},
+                                      std::pair{"tie_word_embeddings", false}})
+    if (text[@(key)]) requireBooleans(text, "text config", {{key, expected}});
+}
+
 // Muse Glimmer's text configuration, in its config.json's text_config (its
 // release's or its Model Optimizer checkpoint's, which its safetensors plan
 // reads, MuseGlimmerSafetensors.cpp, or the one the installer derives from its
@@ -1563,12 +1624,20 @@ bool ModelDescriptor::valid() const noexcept {
       !capabilities.vocabularySize ||
       !capabilities.maximumContextTokens ||
       !targetKvLayout.valid() || !stateLayout.valid() ||
-      stateLayout.draft != draft.stateLayout() ||
-      vision.outputHiddenSize != draft.hiddenSize) {
+      stateLayout.draft != draft.stateLayout()) {
     return false;
   }
   return std::visit(
       [&](const auto &layout) {
+        const bool draftMatches =
+            draft.present() == layout.hasDraft &&
+            (!draft.present() ||
+             (layout.hiddenSize == draft.hiddenSize &&
+              draft.targetLayerCount && draft.targetLayerCount <= ExecutionLimits::maximumDraftTargetLayers &&
+              draft.targetLayers[draft.targetLayerCount - 1] < layout.draftReadableLayers() &&
+              // A family whose drafts choose the mask token holds its draft's.
+              (!layout.draftChoosesMaskToken() ||
+               (layout.maskToken >= layout.firstDraftMaskToken && layout.maskToken <= layout.lastDraftMaskToken))));
         return layout.vocabularySize == capabilities.vocabularySize &&
                layout.servedContextTokens(ropeScaling) ==
                    capabilities.maximumContextTokens &&
@@ -1581,12 +1650,7 @@ bool ModelDescriptor::valid() const noexcept {
                (!capabilities.sparseKv || capabilities.sparseKv->blockTokens == SPLASH_ATTENTION_BLOCK_TOKENS) &&
                vision.tower == layout.visionTower && vision.outputHiddenSize == layout.hiddenSize &&
                capabilities.imagePatchPixels == vision.patchSize && capabilities.videoPool == vision.videoPool &&
-               layout.hiddenSize == draft.hiddenSize &&
-               draft.targetLayerCount && draft.targetLayerCount <= ExecutionLimits::maximumDraftTargetLayers &&
-               draft.targetLayers[draft.targetLayerCount - 1] < layout.draftReadableLayers() &&
-               // A family whose drafts choose the mask token holds its draft's.
-               (!layout.draftChoosesMaskToken() ||
-                (layout.maskToken >= layout.firstDraftMaskToken && layout.maskToken <= layout.lastDraftMaskToken)) &&
+               draftMatches &&
                layout.kvLayout() == targetKvLayout &&
                layout.gdnStateLayout() == stateLayout.target;
       },
@@ -1663,6 +1727,18 @@ ModelDescriptor withLoopAdapter(ModelDescriptor model, const std::filesystem::pa
   }
 }
 
+ModelDescriptor withMtpHead(ModelDescriptor model, const std::filesystem::path &root, uint32_t depth) {
+  auto *target = std::get_if<NemotronHLayout>(&model.target);
+  if (!depth || !target || model.targetSource != TargetSource::Safetensors ||
+      !holdsMtpHead(SafetensorsCheckpoint(root / "target", SourceContents::Headers)))
+    return model;
+  if (depth > kMaximumMtpDepth)
+    throw std::invalid_argument("an MTP head drafts at most " + std::to_string(kMaximumMtpDepth) + " tokens a chain");
+  target->mtpDepth = depth;
+  model.stateLayout.target = target->gdnStateLayout();
+  return model;
+}
+
 std::vector<FamilyFacts> familyFacts() {
   std::vector<FamilyFacts> facts;
   forEachFamily([&](const auto &layout) {
@@ -1674,6 +1750,7 @@ std::vector<FamilyFacts> familyFacts() {
                      .denseFfn = layout.ffnKind == QwenFfnKind::Dense,
                      .contextTokens = layout.nativeContextTokens,
                      .maximumContextTokens = layout.maximumContextTokens(),
+                     .mtpDrafter = layout.targetDrafter,
                      .activations = layout.activations == ops::Int8Activations::On ? "auto" : "bf16",
                      .kvFormats = layout.kvFormats});
   });
@@ -1810,11 +1887,11 @@ ModelDescriptor inspectModelRoot(const std::filesystem::path &root) {
     const std::string targetFormat = requireString(record, @"target_format", "target format");
     const std::string visionFormat = requireString(record, @"vision_format", "vision format");
     NSDictionary *config = readObject(root / "config.json", "upstream model config");
-    // Every family decodes with its DFlash2 draft, in draft/.
-    if (!std::filesystem::exists(root / "draft"))
-      throw std::invalid_argument("the model's root holds no draft/ for its DFlash2 draft");
-    NSDictionary *draft = readObject(root / "draft" / "config.json", "draft config");
+    const bool hasDraftDir = std::filesystem::exists(root / "draft");
+    NSDictionary *draft = hasDraftDir ? readObject(root / "draft" / "config.json", "draft config") : nil;
     ModelDescriptor result = describeSourceModel(std::move(name), targetFormat, visionFormat, config, draft);
+    if (!hasDraftDir && std::visit([](const auto &layout) { return layout.hasDraft; }, result.target))
+      throw std::invalid_argument("the model's root holds no draft/ for its DFlash2 draft");
     result.sourceIdentity = std::move(sourceIdentity);
     if (!result.valid()) throw std::invalid_argument("incompatible target and draft model");
     if (std::filesystem::exists(root / "lora")) {
@@ -1849,7 +1926,7 @@ std::string_view inspectSourceConfiguration(std::string_view targetFormat, std::
     NSDictionary *target = readObject(config, "upstream model config");
     NSDictionary *checkpoint = draft ? readObject(*draft, "draft config") : nil;
     // Unnamed: the record names an installation, which this precedes.
-    const ModelDescriptor descriptor = describeSourceModel({}, targetFormat, visionFormat, target, checkpoint);
+    ModelDescriptor descriptor = describeSourceModel({}, targetFormat, visionFormat, target, checkpoint);
     if (descriptor.targetSource == TargetSource::Gguf) {
       if (!targetHeaders) throw std::invalid_argument("a GGUF target is checked with its headers");
       const OpenGguf headers(findTargetGgufs(*targetHeaders), SourceContents::Headers);
@@ -1868,6 +1945,9 @@ std::string_view inspectSourceConfiguration(std::string_view targetFormat, std::
       // type or shape the images do not read.
       try {
         const SafetensorsCheckpoint checkpoint(*targetHeaders, SourceContents::Headers, &descriptor.oqh);
+        // With the MTP head a start loads by default (withMtpHead).
+        if (auto *nemotron = std::get_if<NemotronHLayout>(&descriptor.target); nemotron && holdsMtpHead(checkpoint))
+          nemotron->mtpDepth = kDefaultMtpDepth;
         const gguf::WeightModes modes = std::visit(
             [&](const auto &layout) {
               return weightModes(safetensorsTargetPlan(layout, descriptor.integerSchemes), checkpoint);

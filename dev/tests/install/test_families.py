@@ -70,6 +70,26 @@ UNUSABLE = {
         "--strict-thinking",
         "--loop-adapter",
     },
+    "Nemotron-Cascade-3-30B-A3B": {
+        "--language-only",
+        "--ple-memory",
+        "--ple-file-cache",
+        "--sparse-kv-memory",
+        "--disable-ane",
+        "--recalibrate-ane",
+        "--max-image-pixels",
+        "--loop-adapter",
+    },
+    "Nemotron-3.5-Lightning-30B-A3B": {
+        "--language-only",
+        "--ple-memory",
+        "--ple-file-cache",
+        "--sparse-kv-memory",
+        "--disable-ane",
+        "--recalibrate-ane",
+        "--max-image-pixels",
+        "--loop-adapter",
+    },
     # Its effort reaches its template, which tells the model, but the model
     # opens its reasoning itself, in a message to itself, which a thinking
     # budget caps from its header; it has no recurrent state.
@@ -85,6 +105,10 @@ UNUSABLE = {
         "--loop-adapter",
     },
 }
+# The MTP head's option acts on the Nemotron-H families alone (mtp_drafter).
+for name, flags in UNUSABLE.items():
+    if not name.startswith("Nemotron"):
+        flags.add("--mtp-depth")
 # The context each family's models serve: their native window, and the most
 # past it, with YaRN, which stretches only the Qwen families'. Inkling 2's own
 # window, 1048576 tokens, is served up to the 1010000 it was validated at;
@@ -95,6 +119,8 @@ CONTEXT = {
     "Inkling-2-Mini": (1010000, 1010000),
     "Qwen4-35B-A3B": (1048576, 1048576),
     "Muse-Glimmer-1.5-30B": (1048576, 1048576),
+    "Nemotron-Cascade-3-30B-A3B": (1048576, 1048576),
+    "Nemotron-3.5-Lightning-30B-A3B": (262144, 262144),
 }
 
 
@@ -158,6 +184,11 @@ class OptionReportTests(unittest.TestCase):
             report["Qwen3.5-122B-A10B"]["sampling"],
             {"temperature": 0.6, "top_p": 0.95, "top_k": 20},
         )
+        for nemotron in ("Nemotron-Cascade-3-30B-A3B", "Nemotron-3.5-Lightning-30B-A3B"):
+            self.assertEqual(
+                report[nemotron]["sampling"],
+                {"temperature": 1.0, "top_p": 0.95, "top_k": 0},
+            )
         # --max-context takes at most the most context any family serves.
         self.assertEqual(
             serve_options.MAX_CONTEXT_TOKENS,

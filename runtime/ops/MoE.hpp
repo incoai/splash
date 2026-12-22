@@ -48,6 +48,7 @@ struct CompiledMoeRouting final {
   uint32_t gateSoftcap = 0;
   uint32_t upSoftcap = 0;
   std::string_view activationSuffix = "";
+  bool ungatedRelu2 = false;
 };
 inline constexpr std::array kCompiledMoeRoutings{
     CompiledMoeRouting{MoeRouter::Softmax, 1, true, SPLASH_MOE_WIDE_EXPERT_SLOTS, "", ""},
@@ -58,6 +59,10 @@ inline constexpr std::array kCompiledMoeRoutings{
     // expert, and SwiGLU softcapped at 4 (gate) and 25 (up).
     CompiledMoeRouting{MoeRouter::SigmoidNormalized, 0, false, SPLASH_MOE_EXPERT_SLOTS, "_sigmoid_biased_s0", "_s0",
                        true, 4, 25, "_softcap4_25"},
+    // Biased sigmoid router with ungated ReLU^2 routed experts (no gate projection,
+    // shared expert runs densely outside the routed MoE pass).
+    CompiledMoeRouting{MoeRouter::SigmoidNormalized, 0, false, SPLASH_MOE_EXPERT_SLOTS, "_sigmoid_biased_s0", "_s0",
+                       true, 0, 0, "_relu2", true},
 };
 
 // A biased selection is the sigmoid router's, of a block without a shared
@@ -104,11 +109,13 @@ struct MoeShape final {
   uint32_t upSoftcap = 0;
   // At least one layer uses trellis experts (ops/MoE.cpp addTrellisExperts).
   bool trellisExperts = false;
+  // Ungated ReLU^2 routed experts (up + down only; no gate projection).
+  bool ungatedRelu2 = false;
 
   [[nodiscard]] constexpr bool valid() const noexcept {
     // Experts of an intermediate width that fills 64-column tiles, and a
     // routing compiled for the router, shared slices, gate and experts.
-    return hiddenSize && hiddenSize % 256 == 0 && experts && expertsPerToken && expertsPerToken <= experts &&
+    return hiddenSize && hiddenSize % 64 == 0 && experts && expertsPerToken && expertsPerToken <= experts &&
            expertIntermediateSize && expertIntermediateSize % 64 == 0 && compiledRouting() &&
            (selectionBias || routedScale == 1.0f);
   }
@@ -118,7 +125,8 @@ struct MoeShape final {
     for (const CompiledMoeRouting &compiled : kCompiledMoeRoutings)
       if (compiled.router == router && compiled.sharedSlices == sharedSlices && compiled.sharedGate == sharedGate &&
           compiled.selectionBias == selectionBias && compiled.gateSoftcap == gateSoftcap &&
-          compiled.upSoftcap == upSoftcap && experts <= compiled.maximumExperts)
+          compiled.upSoftcap == upSoftcap && compiled.ungatedRelu2 == ungatedRelu2 &&
+          experts <= compiled.maximumExperts)
         return &compiled;
     return nullptr;
   }
@@ -484,8 +492,9 @@ public:
   }
   [[nodiscard]] uint32_t maximumTiles() const noexcept { return maximumTiles_; }
   // Whether the step is narrow, of at most MOE_NARROW_ROWS rows on the GGUF
-  // staged passes (not the matrix tile's, the int8 ones or a trellis block's,
-  // which read every step in place or gather it): its gate/up pass reads its
+  // staged passes (not the matrix tile's, the int8 ones, a trellis block's or
+  // ungated ReLU^2 experts', which read every step in place or gather it): its
+  // gate/up pass reads its
   // input rows in place, a column tile each route's row through the grouped
   // routes, a staged tile all of the step's rows in one 8-row matmul
   // (inputRows) whose routes' rows it stores, the bits of the gathered rows'
@@ -493,7 +502,8 @@ public:
   // no gather: one dependent dispatch and the copy of its routed rows fewer
   // (MoE::addRouted).
   [[nodiscard]] bool narrow() const noexcept {
-    return rows_ <= MOE_NARROW_ROWS && !config_.matrixTile && !config_.int8Passes && !shape_.trellisExperts;
+    return rows_ <= MOE_NARROW_ROWS && !config_.matrixTile && !config_.int8Passes && !shape_.trellisExperts &&
+           !shape_.ungatedRelu2;
   }
   // Whether the gate/up pass reads the step's rows in place, through the
   // grouped routes, and the step runs no gather: a narrow step's, and one on
@@ -616,6 +626,8 @@ struct MoE final {
                             const ExpertChunks &chunks, const metal::MetalBuffer &slots,
                             const metal::MetalBuffer &sources, const MoeExpertLoadParams &params, uint32_t jobs,
                             const metal::IndirectGrid &grid);
+  // Elementwise ReLU^2 activation in place on BF16 values.
+  static void addReluSquared(metal::CommandGraph &graph, const metal::MetalBuffer &values, uint64_t count);
   // The threadgroups that repack one job's largest projection.
   [[nodiscard]] static uint32_t expertLoadGroups(const MoeExpertLoadParams &params) noexcept;
 };

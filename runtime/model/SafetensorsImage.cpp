@@ -612,13 +612,14 @@ private:
       values += parts.back().rows * parts.back().imageRowBytes() / valueBytes(parts.back());
     }
     const bool transposed = first.transposed, bfloat16 = parts.front().type == ggml::kBF16;
-    if (values != section.rows || (transposed && sources.size() > 1) ||
+    if (values != section.rows || ((transposed || first.decay) && sources.size() > 1) ||
         std::ranges::any_of(parts, [&](const TensorRows &part) { return part.type != parts.front().type; }) ||
         std::ranges::any_of(sources, [&](const SectionSource &part) { return !transposed && part.windows != 1; }))
       throw WeightStoreError("source tensor type or shape does not match: " + first.name);
     image_.gather(parts,
-                  transposed ? Conversion::TransposeToFloat32
-                  : !bfloat16 ? Conversion::None
+                  first.decay ? Conversion::Decay
+                  : transposed ? Conversion::TransposeToFloat32
+                  : !bfloat16 ?Conversion::None
                   : norm      ? norms_
                               : Conversion::WidenToFloat32);
   }
@@ -690,14 +691,36 @@ private:
   // A RoutedExperts section of `experts` experts `width` wide: the planes of
   // its sources' gate, up and down rows of their modules' experts
   // (projectionRows), each of a source's column window of its rows (the
-  // window of a row pair Inkling 2's release interleaves gate and up in), and
-  // their expert scales (expertScaleValues).
+  // window of a row pair Inkling 2's release interleaves gate and up in), or
+  // of its modules an expert, all of one format, and their expert scales
+  // (expertScaleValues), 1 for those modules and for a gate of no source.
   void sectionExperts(const std::vector<SectionSource> &sources, uint64_t experts, uint64_t width) {
     const uint64_t hidden = geometry_.hiddenSize;
     std::array<gguf::ImageBuilder::ExpertScales, 3> scales;
     for (size_t projection = 0; projection < sources.size(); ++projection) {
       const SectionSource &source = sources[projection];
+      if (source.name.empty()) {
+        image_.expertRepack(gguf::Repack{});
+        scales[projection] = std::vector<float>(experts, 1.0F);
+        continue;
+      }
       const uint64_t rows = projection == 2 ? hidden : width, columns = projection == 2 ? width : hidden;
+      if (!source.expertSuffix.empty()) {
+        std::vector<TensorRows> parts;
+        parts.reserve(experts);
+        for (uint64_t expert = 0; expert < experts; ++expert) {
+          const std::string module = source.name + std::to_string(expert) + source.expertSuffix;
+          parts.push_back(projectionRows(module, rows, columns, 1, 0, true));
+          if (parts.back().type != parts.front().type)
+            throw WeightStoreError(parts.back().name + " is in another format than its layer's first expert");
+        }
+        gguf::Repack repack =
+            image_.expertPlanes(gguf_format_of(parts.front().type), experts * rows, columns, source.name);
+        repack.sources = std::move(parts);
+        image_.expertRepack(std::move(repack));
+        scales[projection] = std::vector<float>(experts, 1.0F);
+        continue;
+      }
       TensorRows part = projectionRows(source.name, source.windows * rows, columns, experts, 0, true);
       if (part.scale.rowsPerValue % source.windows || !source.windows || source.window >= source.windows)
         throw WeightStoreError("source tensor type or shape does not match: " + source.name);

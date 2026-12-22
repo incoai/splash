@@ -82,12 +82,13 @@ ops::BlockMoeWeights readMoeBlock(WeightFile &file, const QwenTargetDimensions &
   ops::BlockMoeWeights ffn;
   ffn.router = readFloatSegment(file, "router");
   if (!experts.store) {
-    ffn.gate.routed = readQuantizedSegment(file, "experts-gate", experts.experts);
+    if (!target.expertUngatedRelu2)
+      ffn.gate.routed = readQuantizedSegment(file, "experts-gate", experts.experts);
     ffn.up.routed = readQuantizedSegment(file, "experts-up", experts.experts);
     ffn.down.routed = readQuantizedSegment(file, "experts-down", experts.experts);
     ffn.slotTable = experts.resident;
     ffn.slots = experts.experts;
-    const bool trellis = ffn.gate.routed.isTrellis();
+    const bool trellis = !target.expertUngatedRelu2 && ffn.gate.routed.isTrellis();
     if (trellis != ffn.up.routed.isTrellis() || trellis != ffn.down.routed.isTrellis())
       throw WeightStoreError("mixed trellis and GGUF routed experts");
     ffn.chunks = ops::residentExpertChunks(ffn);

@@ -154,7 +154,8 @@ def _prepare(target, draft, mmproj, lora, language_only, models_root):
                 source, inspected.tokenizer, lambda: _release(inspected.tokenizer)
             )
         repo = _draft(inspected.family, draft)
-        files |= upstream.draft_files(repo, inspected)
+        if repo is not None:
+            files |= upstream.draft_files(repo, inspected)
     files |= {path: source.paths[name] for path, name in inspected.files.items()}
     files |= adapter
     record = upstream.assembly_record(
@@ -427,6 +428,8 @@ def _draft(family, draft):
     with no request to the Hub (hub.Repository.resolve)."""
     if draft:
         return hub.Repository.local_directory(draft)
+    if not family.draft_repo:
+        return None
     # Splash ships no hf command: Hugging Face's own package installs it.
     download = (
         f"run 'hf download {family.draft_repo}' "

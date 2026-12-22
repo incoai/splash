@@ -47,6 +47,7 @@ using splash::test::require;
 // Qwen hybrid's.
 template <class Layout> void requireLayout(const Layout &layout) { model::requireQwenLayout(layout); }
 void requireLayout(const model::Inkling2LoopLayout &layout) { model::requireInkling2Layout(layout); }
+void requireLayout(const model::NemotronHLayout &layout) { model::requireNemotronHLayout(layout); }
 
 template <class Weights>
 model::DFlashDraftLayout draftOf() {
@@ -1119,10 +1120,16 @@ void checkGdnWidths() {
           "packed GDN rows without the gates reached arena sizing");
   // Every family's layout, the 122B's among them, passes its architecture's
   // layout check, and its state layout sizes a layer's decode tape as the
-  // GDN decode reads it; a layout without GDN layers holds no tape.
+  // GDN decode reads it, or the Mamba-2 decode a Mamba-2 family's; a layout
+  // without recurrent layers holds no tape.
   model::forEachFamily([](const auto &family) {
     requireLayout(family);
     const model::GdnStateLayout state = family.gdnStateLayout();
+    if constexpr (requires { family.mamba2Shape(); }) {
+      require(state.tapeLayerBytes() == ops::mamba2TapeLayerBytes(family.mamba2Shape()),
+              "a family's state layout does not size its decode tape as the Mamba-2 decode reads it");
+      return;
+    }
     require(family.gdnLayerCount() ? state.tapeLayerBytes() == ops::gdnTapeLayerBytes(test::gdnShape(family))
                                    : !state.tapeBytes(),
             "a family's state layout does not size its decode tape as the GDN decode reads it");

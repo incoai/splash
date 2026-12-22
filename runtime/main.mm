@@ -160,7 +160,7 @@ void printUsage(std::string_view executable) {
       " [--activations auto|bf16] [--weights original|auto] [--relaunch-context TOKENS]"
       " [--ple-memory BYTES|auto|off] [--ple-file-cache on|off|auto]"
       " [--expert-memory BYTES|auto|off] [--expert-file-cache on|off] [--sparse-kv-memory BYTES|auto]"
-      " [--kv-spill always] [--verify-rows auto|all]"
+      " [--kv-spill always] [--verify-rows auto|all] [--mtp-depth DEPTH]"
       " [--max-concurrent-requests REQUESTS]");
   writeStderrLine("       " + command + " model-check mlx-affine none|safetensors CONFIG [SHARDS] [DRAFT_CONFIG]");
   writeStderrLine("       " + command + " model-check gguf none|gguf CONFIG GGUF_HEADERS [DRAFT_CONFIG]");
@@ -514,6 +514,7 @@ int printFamilies(int argc) {
             .field("dense_ffn", facts.denseFfn)
             .field("context_tokens", facts.contextTokens)
             .field("max_context_tokens", facts.maximumContextTokens)
+            .field("mtp_drafter", facts.mtpDrafter)
             .field("activations", facts.activations)
             .array("kv_formats", [&] {
               for (const kv::FormatFacts &format : kv::kFormatFacts)

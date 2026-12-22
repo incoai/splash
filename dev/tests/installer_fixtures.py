@@ -80,9 +80,12 @@ def safetensors_tensors(family):
     (06a57aba4fba), Qwen3.8-Flash-Next's mlx-community/Qwen3.8-Flash-Next-4bit
     (07b5dc6c5460), Qwen4-35B-A3B's mlx-community/Qwen4-35B-A3B-4bit
     (8f55c0174eea), Flint's mlx-community/flint-mixed-3-4bit (b1c305855ae7),
-    and the releases whose config.json the family's fixture is:
-    Inkling-2-Mini's, thinkingmachines/Inkling-2-Mini (fcd43a4241eb), and
-    Muse-Glimmer-1.5-30B's, meta-models/Muse-Glimmer-1.5-30B (4bc2b4050e6e)."""
+    and the checkpoints whose config.json the family's fixture is:
+    Inkling-2-Mini's release, thinkingmachines/Inkling-2-Mini (fcd43a4241eb),
+    Muse-Glimmer-1.5-30B's, meta-models/Muse-Glimmer-1.5-30B (4bc2b4050e6e),
+    and Nemotron-3.5-Lightning-30B-A3B's oQ4 conversion,
+    TensorFold/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-oQ4 (e66379203bff; mixed
+    4/5/6/8-bit affine)."""
     tensors = {}
     for name, dtype, shape, *runs in family_config(family, "mlx-tensors.json"):
         layers = [n for run in runs[0] for n in range(*run)] if runs else [None]
@@ -563,7 +566,10 @@ def fake_hub(test, cache, *, target=DENSE, commit="a" * 40):
     fake = FakeHub(test, cache)
     fake.publish(MODEL, commit, lambda p: mlx_target(p, target))
     for family in families.FAMILIES:
-        fake.publish(family.draft_repo, DRAFT_COMMIT, lambda p: draft_dir(p, family))
+        if family.draft_repo:
+            fake.publish(
+                family.draft_repo, DRAFT_COMMIT, lambda p: draft_dir(p, family)
+            )
     return fake
 
 

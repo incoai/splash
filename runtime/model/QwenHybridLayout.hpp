@@ -12,6 +12,7 @@
 #include "ops/Vision.hpp"
 
 #include <array>
+#include <bit>
 #include <cmath>
 #include <cstdint>
 #include <string_view>
@@ -58,6 +59,9 @@ struct QwenTargetDimensions {
   uint32_t gdnKeyHeads = 0;
   uint32_t gdnValueHeads = 0;
   uint32_t gdnHeadDimension = 0;
+  // Mamba-2 SSM state dimension (non-zero for Mamba-2 targets; 0 for GDN or
+  // attention-only targets).
+  uint32_t mamba2StateDimension = 0;
   // Whether the GDN output gate is sigmoid(z) (the Qwen4 families') rather
   // than silu(z).
   bool gdnSigmoidGate = false;
@@ -77,6 +81,9 @@ struct QwenTargetDimensions {
   // Whether each attention layer holds a learned sink per query head, which
   // its reduce adds (Flint's).
   bool attentionSinks = false;
+  // Whether each attention layer norms its queries and keys, as every
+  // family's but Nemotron-H's do (ops::AttentionVariant::qkNorm).
+  bool attentionQkNorm = true;
   // Whether the norm kernels of its geometry are compiled for F32 norms alone
   // (ops::CompiledAttention, ops::CompiledGdn: Flint's and the Qwen4
   // families'), so that its images widen norms a checkpoint stores
@@ -102,6 +109,9 @@ struct QwenTargetDimensions {
   uint64_t slidingLayers = 0;
   uint64_t unrotatedLayers = 0;
   uint32_t fullAttentionPeriod = 0;
+  // Explicit per-layer masks for non-periodic hybrid schedules (up to 64 layers).
+  uint64_t attentionLayerMask = 0;
+  uint64_t recurrentLayerMask = 0;
   // The epsilon of its RMS norms, x * rsqrt(mean(x^2) + epsilon) * w (a
   // config's rms_norm_eps, a GGUF's attention.layer_norm_rms_epsilon), which
   // its DFlash2 drafts' norms share (DFlashDraftLayout::rmsEpsilon): a
@@ -192,6 +202,8 @@ struct QwenTargetDimensions {
   float expertRoutedScale = 1.0F;
   uint32_t expertGateSoftcap = 0;
   uint32_t expertUpSoftcap = 0;
+  // Ungated ReLU^2 routed experts (up + down only; no gate projection).
+  bool expertUngatedRelu2 = false;
   // The first layers of a sparse MoE target, which run a dense FFN of
   // intermediateSize instead (a config's mlp_only_layers); its MoE blocks
   // are those of the layers after them, in layer order.
@@ -234,12 +246,17 @@ struct QwenTargetDimensions {
 
   [[nodiscard]] constexpr bool
   isFullAttentionLayer(uint32_t layer) const noexcept {
+    if (attentionLayerMask) return layer < 64 && (attentionLayerMask >> layer & 1);
     return fullAttentionPeriod && (layer + 1) % fullAttentionPeriod == 0;
   }
   [[nodiscard]] constexpr uint32_t attentionLayerCount() const noexcept {
+    if (attentionLayerMask) return static_cast<uint32_t>(std::popcount(attentionLayerMask));
     return fullAttentionPeriod ? layers / fullAttentionPeriod : 0;
   }
-  [[nodiscard]] constexpr uint32_t gdnLayerCount() const noexcept { return layers - attentionLayerCount(); }
+  [[nodiscard]] constexpr uint32_t gdnLayerCount() const noexcept {
+    if (recurrentLayerMask) return static_cast<uint32_t>(std::popcount(recurrentLayerMask));
+    return layers - attentionLayerCount();
+  }
   // Whether its drafts choose their mask token (firstDraftMaskToken).
   [[nodiscard]] constexpr bool draftChoosesMaskToken() const noexcept { return lastDraftMaskToken != 0; }
   // The tokens of its head's rows: vocabularyTokens, or every row.
@@ -281,7 +298,8 @@ struct QwenTargetDimensions {
             .selectionBias = expertSelectionBias,
             .routedScale = expertRoutedScale,
             .gateSoftcap = expertGateSoftcap,
-            .upSoftcap = expertUpSoftcap};
+            .upSoftcap = expertUpSoftcap,
+            .ungatedRelu2 = expertUngatedRelu2};
   }
   // The window the target serves with `scaling`: the native one, or YaRN's,
   // the native one times its factor, rounded to the nearest token so that a
@@ -354,6 +372,10 @@ struct QwenTargetDimensions {
 // the families' attention kernels from it.
 struct QwenHybridLayout : QwenTargetDimensions {
   static constexpr bool flatConfig = false;
+  static constexpr bool hasDraft = true;
+  // Whether its checkpoints may hold a drafter of the target's own, an MTP
+  // head (withMtpHead).
+  static constexpr bool targetDrafter = false;
   // The text model types its checkpoints name beside modelType, which a
   // layout type whose families' checkpoints name others states (the Qwen4
   // families: qwen4_exp_text and qwen4_moe_text).
@@ -402,8 +424,10 @@ struct QwenHybridLayout : QwenTargetDimensions {
             .convolutionChannels = convolutionDimension,
             .recurrentGroups = gdnValueHeads,
             .recurrentRows = gdnHeadDimension,
-            .recurrentColumns = gdnHeadDimension,
-            .auxiliaryBytes = pleHistoryBytes() + indexerPendingBytes()};
+            .recurrentColumns = mamba2StateDimension ? mamba2StateDimension : gdnHeadDimension,
+            .auxiliaryBytes = pleHistoryBytes() + indexerPendingBytes(),
+            .cachedCodes = !mamba2StateDimension,
+            .mamba2 = mamba2StateDimension != 0};
   }
   bool operator==(const QwenHybridLayout &) const = default;
 };

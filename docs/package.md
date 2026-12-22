@@ -109,7 +109,8 @@ coding agents with `splash AGENT --port PORT`, typed into a new terminal of the
 window's drawer in the folder the agents work in, the last one chosen, whose
 environment holds the running server's API key. The app keeps the launch options in
 \`LaunchOption.all\`. It sets the model and offline mode itself. The command
-line also offers `--revision`, `--draft-revision` and `--reasoning-effort`.
+line also offers `--revision`, `--draft-revision`, `--reasoning-effort` and
+`--mtp-depth`.
 
 On supported models, **Launch Options → Advanced → Memory** offers separate
 file caches for [streamed experts](server.md#streamed-experts) (default **Off**)

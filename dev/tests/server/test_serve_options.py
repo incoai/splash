@@ -171,6 +171,11 @@ OPTIONS = {
         {"auto": "auto", "all": "all"},
         ("", "budget", "every", "ALL"),
     ),
+    "--mtp-depth": values(
+        "--mtp-depth",
+        {"off": 0, "OFF": 0, "0": 0, "1": 1, "2": 2, "15": 15},
+        ("", "16", "-1", "two"),
+    ),
     "--ple-memory": values(
         "--ple-memory",
         {

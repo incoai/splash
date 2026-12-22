@@ -130,6 +130,7 @@ inline void norm_rms_row(device const In *input, device const W *weight,
 NORM_RMS(norm_rms, bfloat, bfloat, bfloat)
 NORM_RMS(norm_rms_f32, bfloat, bfloat, float)
 NORM_RMS(norm_rms_e5, bfloat, bfloat, bfloat, RmsEpsilonE5)
+NORM_RMS(norm_rms_e5_f32, bfloat, bfloat, float, RmsEpsilonE5)
 NORM_RMS(norm_rms_f32_input_e5_f32, float, bfloat, float, RmsEpsilonE5)
 NORM_RMS(norm_rms_f32_rows_e5_f32, float, float, float, RmsEpsilonE5)
 #undef NORM_RMS
@@ -452,5 +453,6 @@ inline void norm_rms_table(device const In *input, device const W *weight,
 NORM_RMS_TABLE(norm_rms_table16_decode, gguf_sg::Table16, bfloat, bfloat)
 NORM_RMS_TABLE(norm_rms_table16_decode_f32, gguf_sg::Table16, bfloat, float)
 NORM_RMS_TABLE(norm_rms_table16_decode_e5, gguf_sg::Table16, bfloat, bfloat, RmsEpsilonE5)
+NORM_RMS_TABLE(norm_rms_table16_decode_e5_f32, gguf_sg::Table16, bfloat, float, RmsEpsilonE5)
 NORM_RMS_TABLE(norm_rms_table16_decode_f32_input_e5_f32, gguf_sg::Table16, float, float, RmsEpsilonE5)
 #undef NORM_RMS_TABLE
