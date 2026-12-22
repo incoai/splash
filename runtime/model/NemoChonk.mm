@@ -1405,8 +1405,9 @@ private:
     const bool downQ8 = quantizeTrunk_ || td.type != ggml::kBF16;
     TextMatrix gateMat, downMat, gateDownMat{};
     if (downQ8) {
-      gateMat = {packBf16Parts(file, p + "ffn_gate_inp.bf16", {{tg, LATENT_EXPERTS, 0u}}, LATENT_EXPERTS, WIDE_WIDTH),
-                 LATENT_EXPERTS, WIDE_WIDTH};
+      // A trunk of 8 bits and fewer takes its routers in Q8_0 too: their rows
+      // are read at every pass, and once more to foresee the next layer's.
+      gateMat = packQ8Parts(file, p + "ffn_gate_inp.q8", {{tg, LATENT_EXPERTS, 0u}}, LATENT_EXPERTS, WIDE_WIDTH);
       downMat = keepsRows(td.type)
                     ? packRows(file, p + "ffn_latent_down.rows", {{td, LATENT_WIDTH, 0u}}, LATENT_WIDTH, WIDE_WIDTH)
                     : packQ8Parts(file, p + "ffn_latent_down.q8", {{td, LATENT_WIDTH, 0u}}, LATENT_WIDTH, WIDE_WIDTH);

@@ -462,9 +462,12 @@ void HybridText::routedPrepare(CommandGraph &graph, const LatentWeights &w, uint
     uint32_t expandGridX;
     uint32_t contractGridX;
   };
+  // Columns of the expansion a threadgroup takes: twice as many in a grid
+  // format, whose lanes hold four columns.
+  const uint32_t expandColumns = w.stream && !w.stream->expertSlots(w.streamLayer).expand.suffix.empty() ? 32u : 16u;
   if (rows >= 2 && rows <= 16) {
     graph.add("latent_routes_group", {logits_, w.bias, routes_, scales_, grouped_, tileDescs_},
-              GroupParams{rows, 4u, LATENT_HIDDEN / 16u, LATENT_WIDTH / 16u}, {1, 1, 1}, {LATENT_EXPERTS, 1, 1});
+              GroupParams{rows, 4u, LATENT_HIDDEN / expandColumns, LATENT_WIDTH / 16u}, {1, 1, 1}, {LATENT_EXPERTS, 1, 1});
     return;
   }
   graph.add("latent_routes", {logits_, w.bias, routes_, scales_}, {rows, 1, 1}, {32, 1, 1});
@@ -475,7 +478,7 @@ void HybridText::routedPrepare(CommandGraph &graph, const LatentWeights &w, uint
               {1, 1, 1}, {LATENT_EXPERTS, 1, 1});
   } else if (rows >= 2) {
     graph.add("latent_group", {routes_, grouped_, tileDescs_},
-              GroupParams{count, 4u, LATENT_HIDDEN / 16u, LATENT_WIDTH / 16u}, {1, 1, 1}, {LATENT_EXPERTS, 1, 1});
+              GroupParams{count, 4u, LATENT_HIDDEN / expandColumns, LATENT_WIDTH / 16u}, {1, 1, 1}, {LATENT_EXPERTS, 1, 1});
   }
 }
 
@@ -519,7 +522,7 @@ void HybridText::routedExecute(CommandGraph &graph, const LatentWeights &w, uint
       graph.addresses(chunks);
     } else {
       graph.add("latent_expand_streamed" + formats.expand.suffix, {latent_, slots, routes_, expertHidden_},
-                formats.expand.at, {LATENT_HIDDEN / 16, count, 1});
+                formats.expand.at, {LATENT_HIDDEN / (formats.expand.suffix.empty() ? 16u : 32u), count, 1});
       graph.addresses(chunks);
       graph.add("latent_contract_streamed" + formats.contract.suffix, {expertHidden_, slots, routes_, expertOut_},
                 formats.contract.at, {LATENT_WIDTH / 16, count, 1});

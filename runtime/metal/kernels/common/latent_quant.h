@@ -23,6 +23,18 @@ struct LatentIQ2XXS {
     b = latent_signed4(grid.y, sg >> 4);
     s = float(as_type<half>(reinterpret_cast<device const ushort *>(m)[u >> 5])) * float(1u + 2u * (q.y >> 28)) * 0.125f;
   }
+  static void group(device const uchar *p0, device const uchar *, device const uchar *m, uint g,
+                    thread half4 *a, thread half4 *b, thread float2 &s) {
+    const uint2 q = reinterpret_cast<device const uint2 *>(p0)[g];
+#pragma unroll
+    for (uint l = 0; l < 4u; ++l) {
+      const uint2 grid = as_type<uint2>(kIQ2XXSGrid[(q.x >> (8u * l)) & 0xFFu]);
+      const uint sg = quant_signs7((q.y >> (7u * l)) & 127u);
+      a[l] = latent_signed4(grid.x, sg);
+      b[l] = latent_signed4(grid.y, sg >> 4);
+    }
+    s = float(as_type<half>(reinterpret_cast<device const ushort *>(m)[g >> 3])) * float(1u + 2u * (q.y >> 28)) * 0.125f;
+  }
 };
 
 struct LatentIQ2XS {
@@ -37,6 +49,20 @@ struct LatentIQ2XS {
     const uint scale = (uint(p1[u >> 2]) >> (2u * (u & 2u))) & 0xFu;
     s = float(as_type<half>(reinterpret_cast<device const ushort *>(m)[u >> 5])) * float(1u + 2u * scale) * 0.125f;
   }
+  static void group(device const uchar *p0, device const uchar *p1, device const uchar *m, uint g,
+                    thread half4 *a, thread half4 *b, thread float2 &s) {
+    const ushort4 q = reinterpret_cast<device const ushort4 *>(p0)[g];
+#pragma unroll
+    for (uint l = 0; l < 4u; ++l) {
+      const uint2 grid = as_type<uint2>(kIQ2XSGrid[q[l] & 511u]);
+      const uint sg = quant_signs7(uint(q[l]) >> 9);
+      a[l] = latent_signed4(grid.x, sg);
+      b[l] = latent_signed4(grid.y, sg >> 4);
+    }
+    const uint scales = p1[g];
+    s = float(as_type<half>(reinterpret_cast<device const ushort *>(m)[g >> 3])) * 0.125f *
+        float2(float(1u + 2u * (scales & 15u)), float(1u + 2u * (scales >> 4)));
+  }
 };
 
 struct LatentIQ3XXS {
@@ -49,6 +75,19 @@ struct LatentIQ3XXS {
     a = latent_signed4(kIQ3XXSGrid[q & 0xFFu], sg);
     b = latent_signed4(kIQ3XXSGrid[q >> 8], sg >> 4);
     s = float(as_type<half>(reinterpret_cast<device const ushort *>(m)[u >> 5])) * float(1u + 2u * (w >> 28)) * 0.25f;
+  }
+  static void group(device const uchar *p0, device const uchar *p1, device const uchar *m, uint g,
+                    thread half4 *a, thread half4 *b, thread float2 &s) {
+    const uint2 q = reinterpret_cast<device const uint2 *>(p0)[g];
+    const uint w = reinterpret_cast<device const uint *>(p1)[g];
+#pragma unroll
+    for (uint l = 0; l < 4u; ++l) {
+      const uint at = 16u * (l & 1u), pair = (l < 2u ? q.x : q.y) >> at;
+      const uint sg = quant_signs7((w >> (7u * l)) & 127u);
+      a[l] = latent_signed4(kIQ3XXSGrid[pair & 0xFFu], sg);
+      b[l] = latent_signed4(kIQ3XXSGrid[(pair >> 8) & 0xFFu], sg >> 4);
+    }
+    s = float(as_type<half>(reinterpret_cast<device const ushort *>(m)[g >> 3])) * float(1u + 2u * (w >> 28)) * 0.25f;
   }
 };
 
@@ -69,6 +108,14 @@ struct LatentIQ1S {
     latent_iq1_unit(uint(p0[u]) | ((qh >> (3u * (u & 3u))) & 7u) << 8, (qh >> 15) != 0u, a, b);
     s = float(as_type<half>(reinterpret_cast<device const ushort *>(m)[u >> 5])) * float(1u + 2u * ((qh >> 12) & 7u));
   }
+  static void group(device const uchar *p0, device const uchar *p1, device const uchar *m, uint g,
+                    thread half4 *a, thread half4 *b, thread float2 &s) {
+    const uint q = reinterpret_cast<device const uint *>(p0)[g], qh = reinterpret_cast<device const ushort *>(p1)[g];
+#pragma unroll
+    for (uint l = 0; l < 4u; ++l)
+      latent_iq1_unit(((q >> (8u * l)) & 0xFFu) | ((qh >> (3u * l)) & 7u) << 8, (qh >> 15) != 0u, a[l], b[l]);
+    s = float(as_type<half>(reinterpret_cast<device const ushort *>(m)[g >> 3])) * float(1u + 2u * ((qh >> 12) & 7u));
+  }
 };
 
 struct LatentIQ1M {
@@ -84,6 +131,19 @@ struct LatentIQ1M {
     const uint k = (u >> 1) & 15u;
     s = float(as_type<half>(d)) * float(1u + 2u * ((uint(sc[k >> 2]) >> (3u * (k & 3u))) & 7u));
   }
+  static void group(device const uchar *p0, device const uchar *p1, device const uchar *m, uint g,
+                    thread half4 *a, thread half4 *b, thread float2 &s) {
+    const uint q = reinterpret_cast<device const uint *>(p0)[g], qh = reinterpret_cast<device const ushort *>(p1)[g];
+#pragma unroll
+    for (uint l = 0; l < 4u; ++l) {
+      const uint h = qh >> (4u * l);
+      latent_iq1_unit(((q >> (8u * l)) & 0xFFu) | (h & 7u) << 8, (h & 8u) != 0u, a[l], b[l]);
+    }
+    const uint2 sc = reinterpret_cast<device const uint2 *>(m)[g >> 3];
+    const uint d = ((sc.x >> 12) & 0xFu) | ((sc.x >> 24) & 0xF0u) | ((sc.y >> 4) & 0xF00u) | ((sc.y >> 16) & 0xF000u);
+    const uint k = g & 7u, scales = ((k < 4u ? sc.x : sc.y) >> (16u * ((k >> 1) & 1u) + 6u * (k & 1u)));
+    s = float(as_type<half>(ushort(d))) * float2(float(1u + 2u * (scales & 7u)), float(1u + 2u * ((scales >> 3) & 7u)));
+  }
 };
 
 template <class F> struct LatentPlanes {
@@ -95,4 +155,7 @@ template <class F> struct LatentPlanes {
       : p0(base.p0 + ulong(row) * (inputs / 32u) * F::P0), p1(base.p1 + ulong(row) * (inputs / 32u) * F::P1),
         m(base.m + ulong(row) * (inputs / 256u) * F::Meta) {}
   void unit(uint u, thread half4 &a, thread half4 &b, thread float &s) const { F::unit(p0, p1, m, u, a, b, s); }
+  // A whole group of 32 weights, its entries as unit()'s and the scales of its
+  // first and last 16.
+  void group(uint g, thread half4 *a, thread half4 *b, thread float2 &s) const { F::group(p0, p1, m, g, a, b, s); }
 };

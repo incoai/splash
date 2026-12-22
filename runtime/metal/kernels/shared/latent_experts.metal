@@ -2555,36 +2555,50 @@ LATENT_BATCH_STREAMED(latent_contract_batch_streamed, false)
 // The same three tiles over experts in a GGUF grid format F
 // (common/latent_quant.h), streamed only: one row, 2..127 rows grouped by
 // expert, and 128 rows and more.
+// Each lane takes whole groups of 32 weights, so a group's header is read
+// once. A column of the contraction has 128 groups, four a lane. One of the
+// expansion has 24, fewer than the lanes: four columns lie end to end over
+// the lanes, three groups each, and a lane adds to the sum of its own.
+template <bool Up> constexpr uint latent_grid_columns() { return Up ? 4u : 2u; }
+
 template <class F, bool Up, uint Live>
 inline void latent_grid_rows(thread device const bfloat *const *x, LatentPlanes<F> planes, thread const uint *dst,
                              uint col0, device bfloat *out, uint lane) {
-  constexpr uint inputs = Up ? LATENT_WIDTH : LATENT_HIDDEN;
-  constexpr uint outputs = Up ? LATENT_HIDDEN : LATENT_WIDTH;
-  const LatentPlanes<F> w0(planes, col0, inputs), w1(planes, col0 + 1u, inputs);
-  float2 sum[Live];
+  constexpr uint inputs = Up ? LATENT_WIDTH : LATENT_HIDDEN, outputs = Up ? LATENT_HIDDEN : LATENT_WIDTH;
+  constexpr uint groups = inputs / 32u, Cols = latent_grid_columns<Up>();
+  float4 sum[Live];
 #pragma unroll
   for (uint r = 0; r < Live; ++r) sum[r] = 0.0f;
-  for (uint u = lane; u < inputs / 8u; u += 32u) {
-    half4 a0, b0, a1, b1;
-    float s0, s1;
-    w0.unit(u, a0, b0, s0);
-    w1.unit(u, a1, b1, s1);
+  // The rows of a matrix follow each other in every plane, so a group counts
+  // on from the first column's.
+  const LatentPlanes<F> w(planes, col0, inputs);
+  for (uint at = lane; at < groups * Cols; at += 32u) {
+    const uint column = at / groups, g = at % groups;
+    half4 a[4], b[4];
+    float2 s;
+    LatentPlanes<F>(w, column, inputs).group(g, a, b, s);
 #pragma unroll
     for (uint r = 0; r < Live; ++r) {
-      const uint4 bits = reinterpret_cast<device const uint4 *>(x[r])[u];
-      // Eight products in half, whose sum a sixteenth of the inputs keeps far
-      // from its range (the inputs are at most a few hundred).
-      const half4 xa = half4(float4(as_type<bfloat4>(bits.xy)) * 0.0625f), xb = half4(float4(as_type<bfloat4>(bits.zw)) * 0.0625f);
-      sum[r] += float2(s0 * float(dot(xa, a0) + dot(xb, b0)), s1 * float(dot(xa, a1) + dot(xb, b1)));
+      device const uint4 *xq = reinterpret_cast<device const uint4 *>(x[r]) + g * 4u;
+      half part[4];
+#pragma unroll
+      for (uint l = 0; l < 4u; ++l) {
+        // Eight products in half, whose sum a sixteenth of the inputs keeps
+        // far from its range (the inputs are at most a few hundred).
+        const uint4 bits = xq[l];
+        const half4 xa = half4(float4(as_type<bfloat4>(bits.xy)) * 0.0625f), xb = half4(float4(as_type<bfloat4>(bits.zw)) * 0.0625f);
+        part[l] = dot(xa, a[l]) + dot(xb, b[l]);
+      }
+      sum[r][column] += s.x * (float(part[0]) + float(part[1])) + s.y * (float(part[2]) + float(part[3]));
     }
   }
 #pragma unroll
   for (uint r = 0; r < Live; ++r) {
-    const float2 v = 16.0f * simd_sum(sum[r]);
+    const float4 v = 16.0f * simd_sum(sum[r]);
     if (lane) continue;
     device bfloat *y = out + ulong(dst[r]) * outputs + col0;
-    y[0] = Up ? bfloat(clamped_square(float(bfloat(v.x)))) : bfloat(v.x);
-    y[1] = Up ? bfloat(clamped_square(float(bfloat(v.y)))) : bfloat(v.y);
+#pragma unroll
+    for (uint c = 0; c < Cols; ++c) y[c] = Up ? bfloat(clamped_square(float(bfloat(v[c])))) : bfloat(v[c]);
   }
 }
 
@@ -2599,7 +2613,7 @@ kernel void latent_grid_project(device const bfloat *x [[buffer(0)]], device con
   if (!slot) return;
   device const bfloat *rows[1] = {x + ulong(Up ? g.y / LATENT_ROUTES : g.y) * (Up ? LATENT_WIDTH : LATENT_HIDDEN)};
   const uint dst[1] = {g.y};
-  latent_grid_rows<F, Up, 1>(rows, LatentPlanes<F>(slot, at), dst, (g.x * 8u + sg) * 2u, y, lane);
+  latent_grid_rows<F, Up, 1>(rows, LatentPlanes<F>(slot, at), dst, (g.x * 8u + sg) * latent_grid_columns<Up>(), y, lane);
 }
 
 template <class F, bool Up, uint Live>
@@ -2628,7 +2642,7 @@ kernel void latent_grid_dedup(device const bfloat *x [[buffer(0)]], device const
   if (!slot) return;
   const LatentPlanes<F> planes(slot, at);
   device const uint *routes = grouped_routes + desc.y;
-  const uint col0 = (g.x * 8u + sg) * 2u;
+  const uint col0 = (g.x * 8u + sg) * latent_grid_columns<Up>();
   if (desc.z == 1u) latent_grid_tile<F, Up, 1>(x, planes, routes, col0, y, lane);
   else if (desc.z == 2u) latent_grid_tile<F, Up, 2>(x, planes, routes, col0, y, lane);
   else if (desc.z == 3u) latent_grid_tile<F, Up, 3>(x, planes, routes, col0, y, lane);
