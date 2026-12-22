@@ -1,5 +1,7 @@
 #include "ops/GlpProject.hpp"
 
+#include "ops/BufferExtent.hpp"
+
 #include <stdexcept>
 #include <utility>
 
@@ -22,6 +24,8 @@ constexpr uint32_t kThreads = metal::CommandGraph::kDefaultThreads;
 void GlpProject::add(metal::CommandGraph &graph, metal::MetalBuffer streams, metal::MetalBuffer direction,
                      float alpha, uint32_t rows, uint32_t width) {
   if (!rows || !width) throw std::invalid_argument("invalid GLP projection");
+  requireBytes(streams, uint64_t{rows} * width * sizeof(float), "GLP projection streams");
+  requireBytes(direction, uint64_t{width} * sizeof(float), "GLP projection direction");
   const GlpProjectParams params{rows, width, alpha, 0};
   graph.add("glp_project", {std::move(streams), std::move(direction)}, params, {rows, 1, 1},
             {kThreads, 1, 1});
