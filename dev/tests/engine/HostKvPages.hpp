@@ -17,7 +17,7 @@ namespace splash::test {
 // of its block that holds it, and a block's spans in its layers' regions'
 // order (blockSpans). Every page is Full until a test gives it another form:
 // the index form, which a tier reads its index alone into
-// (engine::BasicKvPageTier).
+// (model::BasicKvPageTier).
 class HostKvPages final {
 public:
   HostKvPages(kv::Layout layout, uint32_t pages)

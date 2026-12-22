@@ -10,7 +10,7 @@
 #include <span>
 #include <vector>
 
-namespace splash::engine {
+namespace splash::model {
 
 // A block's copy on the disk tier: a part for each component of its K/V
 // (kv::Component), each a slot of its component's file with its own bytes
@@ -127,4 +127,4 @@ public:
   virtual void poll() = 0;
 };
 
-} // namespace splash::engine
+} // namespace splash::model

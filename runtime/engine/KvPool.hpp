@@ -242,11 +242,12 @@ private:
   static constexpr uint32_t noIndex = std::numeric_limits<uint32_t>::max();
 
   // The extent of the form compactExtent() empties among these: of those
-  // that hold pages and no page of `fixed`, the one that holds the fewest,
+  // that hold pages and no fixed page (stamped by compactExtent() into
+  // extentFixedStamp_ before calling), the one that holds the fewest,
   // ties to the lowest index, once the free pages of the other extents of
   // its form that hold pages cover it; none otherwise.
-  [[nodiscard]] std::optional<uint32_t> compactable(std::span<const ExtentCounts> extents, kv::PageForm form,
-                                                    std::span<const uint32_t> fixed) const noexcept;
+  [[nodiscard]] std::optional<uint32_t> compactable(std::span<const ExtentCounts> extents,
+                                                    kv::PageForm form) const noexcept;
 
   struct PageRecord {
     uint32_t activeReferences = 0;
@@ -345,6 +346,11 @@ private:
   void releaseExtent(uint32_t extent);
 
   kv::ExtentStorage &storage_;
+  // compactExtent()'s fixed extents stamped by generation (extent index ->
+  // generation of the compactExtent call that fixed it), so deciding among
+  // extents is O(extents + fixed) instead of O(extents * fixed) divisions.
+  std::vector<uint32_t> extentFixedStamp_;
+  uint32_t extentFixedGeneration_ = 0;
   uint32_t extentPages_ = 0;
   // The runway's pages, from page 0 (RunwayHold).
   uint32_t runwayPages_ = 0;
