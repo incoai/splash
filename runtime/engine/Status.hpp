@@ -41,6 +41,7 @@ struct WarmupReport {
 struct StatusStart final {
   const EngineMemoryPlan &plan;
   const RuntimeCacheIdentity &cacheIdentity;
+  model::ModelArchitecture architecture;
   const WarmupReport &warmup;
   const MemoryAuditResult &memoryAudit;
 };

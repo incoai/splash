@@ -831,39 +831,37 @@ std::string runtimeStatusJson(const StatusStart &start, const StatusSample &samp
     w.object("gpu_share", [&] {
       w.field("percent", core.gpuSharePercent).field("paused_ms", core.pausedMilliseconds);
     });
-    w.key("identity");
-    writeIdentity(w, start.cacheIdentity);
-    w.key("memory_plan");
-    writeJson(w, plan);
+    writeIdentity(w.key("identity"), start.cacheIdentity);
+    w.object("architecture", [&] {
+      const auto &target = start.architecture;
+      w.field("family", target.family)
+          .field("gguf_architecture", target.ggufArchitecture)
+          .field("layers", target.layers)
+          .field("hidden_size", target.hiddenSize)
+          .field("attention_heads", target.attentionQueryHeads)
+          .field("kv_heads", target.attentionKvHeads)
+          .field("experts", target.experts)
+          .field("experts_per_token", target.expertsPerToken);
+    });
+    writeJson(w.key("memory_plan"), plan);
     w.object("memory_actual", [&] {
       w.field("allocated_bytes", metalMemory.allocatedBytes)
           .field("current_bytes", currentBytes)
           .field("peak_bytes", peakBytes);
     });
-    w.key("memory_governor");
-    writeMemoryGovernor(w, memoryGovernor);
-    w.key("memory_audit");
-    writeJson(w, start.memoryAudit);
-    w.key("weights");
-    writeWeights(w, sample.weights);
-    w.key("streamed_table");
-    writeStreamedTable(w, sample.streamedTable);
-    w.key("streamed_experts");
-    writeStreamedExperts(w, sample.streamedExperts);
+    writeMemoryGovernor(w.key("memory_governor"), memoryGovernor);
+    writeJson(w.key("memory_audit"), start.memoryAudit);
+    writeWeights(w.key("weights"), sample.weights);
+    writeStreamedTable(w.key("streamed_table"), sample.streamedTable);
+    writeStreamedExperts(w.key("streamed_experts"), sample.streamedExperts);
     if (sample.kvSpill) {
-      w.key("kv_spill");
-      writeKvSpill(w, *sample.kvSpill, plan.breakdown().kvIndexPageBytes, core, resourceWait);
+      writeKvSpill(w.key("kv_spill"), *sample.kvSpill, plan.breakdown().kvIndexPageBytes, core, resourceWait);
     }
-    w.key("ane_ffn");
-    writeAneFfn(w, sample.aneFfn, executorTelemetry.aneFfnReruns);
-    w.key("kv");
-    writeKv(w, core.resources);
-    w.key("state");
-    writeState(w, core.resources, executorTelemetry);
-    w.key("disk");
-    writeDisk(w, core, sample);
-    w.key("cache");
-    writeCache(w, core);
+    writeAneFfn(w.key("ane_ffn"), sample.aneFfn, executorTelemetry.aneFfnReruns);
+    writeKv(w.key("kv"), core.resources);
+    writeState(w.key("state"), core.resources, executorTelemetry);
+    writeDisk(w.key("disk"), core, sample);
+    writeCache(w.key("cache"), core);
     w.object("draft_context", [&] {
       w.field("target_prefill_rows", executorTelemetry.targetPrefillRows)
           .field("prompt_end_rows", executorTelemetry.draftContextRowsActive)
@@ -886,8 +884,7 @@ std::string runtimeStatusJson(const StatusStart &start, const StatusSample &samp
           w.null();
       }
     });
-    w.key("model_timing");
-    writeModelTiming(w, executorTelemetry);
+    writeModelTiming(w.key("model_timing"), executorTelemetry);
     w.object("constraint_masks", [&] {
       w.field("overlap_batches", executorTelemetry.constrainedMaskOverlapBatches)
           .field("overlap_requests", executorTelemetry.constrainedMaskOverlapRequests)
@@ -906,10 +903,8 @@ std::string runtimeStatusJson(const StatusStart &start, const StatusSample &samp
           .field("state_held_bytes", executorTelemetry.stateHeldImageBytes)
           .field("rows_bytes", executorTelemetry.imageRowsBytes);
     });
-    w.key("scheduler");
-    writeScheduler(w, core, plan.breakdown().maximumBatchWidth);
-    w.key("active_requests");
-    writeActiveRequests(w, core, sample.kvSpill.has_value());
+    writeScheduler(w.key("scheduler"), core, plan.breakdown().maximumBatchWidth);
+    writeActiveRequests(w.key("active_requests"), core, sample.kvSpill.has_value());
     w.object("requests", [&] {
       w.field("submitted", core.submitted)
           .field("completed", core.completed)
@@ -917,10 +912,8 @@ std::string runtimeStatusJson(const StatusStart &start, const StatusSample &samp
           .field("timed_out", core.timedOut)
           .field("failed", core.failed);
     });
-    w.key("metrics");
-    writeMetrics(w, sample.metrics, core);
-    w.key("warmup");
-    writeWarmup(w, start.warmup, plan.breakdown().maximumBatchWidth);
+    writeMetrics(w.key("metrics"), sample.metrics, core);
+    writeWarmup(w.key("warmup"), start.warmup, plan.breakdown().maximumBatchWidth);
     w.object("metal", [&] {
       w.field("healthy", sample.metalHealthy)
           .field("failure_reason", sample.metalFailureReason)

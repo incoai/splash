@@ -70,9 +70,12 @@ MemoryAuditResult audit(const EngineMemoryPlan &memoryPlan) {
 // The document of `sample` under `memoryPlan`, with an empty cache identity
 // unless one is given.
 std::string statusOf(const EngineMemoryPlan &memoryPlan, const StatusSample &sample, const WarmupReport &warmup = {},
-                     const MemoryAuditResult &memoryAudit = {}, const engine::RuntimeCacheIdentity &identity = {}) {
+                     const MemoryAuditResult &memoryAudit = {}, const engine::RuntimeCacheIdentity &identity = {},
+                     const model::TargetLayout &target = model::Qwen3_8Layout{}) {
   return runtimeStatusJson(
-      {.plan = memoryPlan, .cacheIdentity = identity, .warmup = warmup, .memoryAudit = memoryAudit}, sample);
+      {.plan = memoryPlan, .cacheIdentity = identity, .architecture = model::architectureOf(target),
+       .warmup = warmup, .memoryAudit = memoryAudit},
+      sample);
 }
 
 // What one status document is written from: what the start fixed, and a
@@ -82,9 +85,10 @@ struct StatusInputs {
   engine::RuntimeCacheIdentity identity;
   WarmupReport warmup;
   MemoryAuditResult memoryAudit;
+  model::TargetLayout target = model::kQwen4_35BLayout;
   StatusSample sample;
 
-  [[nodiscard]] std::string json() const { return statusOf(memoryPlan, sample, warmup, memoryAudit, identity); }
+  [[nodiscard]] std::string json() const { return statusOf(memoryPlan, sample, warmup, memoryAudit, identity, target); }
 };
 
 // A representative status document, every section of it set.
@@ -526,6 +530,7 @@ std::vector<std::pair<const char *, StatusInputs>> statusVariants() {
     return layers;
   }();
   StatusInputs resident = representative;
+  resident.target = model::Qwen3_8Layout{};
   resident.memoryPlan = plan(kv::Layout{49, 4, 128, kv::Format::Int8, 0, false, 512, windowedLayers});
   resident.memoryAudit = audit(resident.memoryPlan);
   resident.sample.kvSpill.reset();

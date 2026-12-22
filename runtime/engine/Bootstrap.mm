@@ -238,6 +238,7 @@ std::string ServingRuntime::statusJson() {
                                            .historyStream = resources_->kvHistoryStreamStats()};
   return runtimeStatusJson({.plan = resources_->memoryPlan(),
                             .cacheIdentity = resources_->cacheIdentity(),
+                            .architecture = resources_->architecture(),
                             .warmup = report_.warmup,
                             .memoryAudit = report_.memoryAudit},
                            sample);

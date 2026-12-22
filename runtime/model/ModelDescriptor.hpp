@@ -29,6 +29,15 @@ namespace splash::model {
 using TargetLayout = std::variant<Qwen3_8Layout, Qwen3_6MoeLayout, Qwen4ExpLayout, FlintLayout, Inkling2LoopLayout,
                                   MuseGlimmerLayout>;
 
+[[nodiscard]] inline ModelArchitecture architectureOf(const TargetLayout &target) {
+  return std::visit(
+      [](const auto &layout) -> ModelArchitecture {
+        return {layout.family, layout.ggufArchitecture, layout.layers, layout.hiddenSize,
+                layout.attentionQueryHeads, layout.attentionKvHeads, layout.experts, layout.expertsPerToken};
+      },
+      target);
+}
+
 // The families Splash serves, values of the layout types TargetLayout holds,
 // one type for each architecture's code. A family of an architecture is one
 // more value here. Refusals name them in this order, and a config's model type
