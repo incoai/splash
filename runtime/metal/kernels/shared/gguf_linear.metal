@@ -12,6 +12,7 @@
 #include "metal/kernels/common/dense_epilogue.h"
 #include "metal/kernels/common/gguf_segments.h"
 #include "metal/kernels/common/gguf_staged_tile.h"
+#include "metal/kernels/common/row_walk.h"
 #include "metal/kernels/common/split_reduce.h"
 
 // A tile's sums over every K partition, handed to store(row, column, sum). One partition stores its own; more publish
@@ -22,6 +23,9 @@ template <ushort Rows, class Acc, class Store>
 inline void gguf_store_sums(thread Acc &acc, uint splits, uint split, device coherent(device) float *partials,
                             device atomic_uint *counter, uint stride, uint column0, uint thread_index,
                             threadgroup uint *arrival, Store store) {
+  // Past the tile's products, of its threadgroup's stages, a barrier before the lanes go on, as the prompt attention's
+  // steps (splash_attention_chunk_split). Every simdgroup of a tile stores its sums.
+  threadgroup_barrier(mem_flags::mem_threadgroup);
   if (splits == 1) { gguf_elements(acc, store); return; }
   const auto at = [&](uint s, uint row, uint column) { return (ulong(s) * Rows + row) * stride + column0 + column; };
   gguf_elements(acc, [&](uint row, uint column, float v) { partials[at(split, row, column)] = v; });
@@ -40,6 +44,8 @@ inline void gguf_store_gate_up(thread Acc &gate, thread Acc &up, uint splits, ui
                                uint column0, uint lane, threadgroup uint *arrival, device bfloat *output) {
   const auto value = [](float g, float u) { return bfloat(float(bfloat(u)) * splash_silu(float(bfloat(g)))); };
   const auto out = [&](uint row, uint column) { return ulong(row) * stride + column0 + column; };
+  // As gguf_store_sums': past the products a barrier, before the lanes go on.
+  threadgroup_barrier(mem_flags::mem_threadgroup);
   if (splits == 1) {
 #pragma unroll
     for (ushort i = 0; i < gate.get_capacity(); ++i) {
@@ -73,60 +79,70 @@ inline void gguf_store_gate_up(thread Acc &gate, thread Acc &up, uint splits, ui
   split_release(counter, lane);
 }
 
-// ---------------- prefill tiles: a shared B stage (TileN x KS, all threads dequantize), each simdgroup owns RowsPerSG
-// rows. `rows` counts the chunk's rows from the tile's first: simdgroups past them (the last tile of a chunk that is
-// not a multiple of the tile) skip their matmuls and stores, so a chunk costs its rows rounded up to RowsPerSG rather
-// than to the tile (a 33-row chunk: 1.7x faster than a 128-row tile). Full tiles run this loop too; a branch-free copy
-// for them is no faster.
-// gguf_prefill_sums hands store(row, column, sum) each sum of the simdgroups' rows, padding rows past `rows` in a
-// simdgroup that owns some among them, the row from the tile's first and the column from output_origin's tile's
-// first of the segment; gguf_prefill_tile stores them into bf16 rows through the GGUF epilogue.
-template <class F, ushort RowsPerSG, ushort Simdgroups, ushort TileN, ushort KS, class Store>
-inline void gguf_prefill_sums(device bfloat *input, device uchar *w0, device uchar *w1, device uchar *meta,
-                              uint input_size, uint output_origin, uint rows, threadgroup half *stage,
-                              threadgroup half2 *tl, uint simd_lane, uint simd_group, Store store) {
-  const bool owns_rows = simd_group * RowsPerSG < rows;   // uniform per simdgroup
-  device bfloat *rows_input = input + ulong(simd_group) * RowsPerSG * input_size;
-  auto acc = staged_accumulator<RowsPerSG, TileN, KS>(rows_input, input_size, stage);
+// ---------------- prefill tile: the decode tile below, unsplit, over the row groups of a plan of any rows
+// (metal/abi/Gguf.h). Until they store their sums, its simdgroups wait for nothing but their own matmuls: the tile before
+// it, four simdgroups of 32 rows behind one stage of 64 columns that all their threads dequantized, met them at a barrier
+// a step, held twice a simdgroup's sums and computed whole tiles of 128 rows. A row is the same bits on either, and on any
+// group.
+// gguf_prefill_group hands store(row, column, sum) each sum of a simdgroup's columns, the row from the group's first and
+// the column from the tile's.
+template <class F, ushort Rows, class Store>
+inline void gguf_prefill_rows(device bfloat *input, device uchar *w0, device uchar *w1, device uchar *meta,
+                              uint input_size, uint origin, threadgroup half *stage, threadgroup half2 *tl,
+                              uint simd_lane, uint simd_group, Store store) {
+  constexpr ushort Cols = GGUF_STAGED_COLUMNS;
+  static_assert(Rows * Cols * sizeof(float) <= kStagedStages * sizeof(half), "the stages hold a simdgroup's sums");
+  const uint column0 = simd_group * Cols;
+  threadgroup half *my = stage + simd_group * kStagedSimdgroupStage;
+  auto acc = staged_accumulator<Rows, Cols, GGUF_STAGED_STEP>(input, input_size, my);
   gguf_zero(acc);
-  gguf_staged_steps<F, RowsPerSG, TileN, KS, Simdgroups * 32>(rows_input, w0, w1, meta, input_size, output_origin, stage, tl,
-                                                              simd_group * 32 + simd_lane, 0, input_size / KS, 0, owns_rows,
-                                                              acc);
-  if (!owns_rows) return;
+  staged_accumulate<F, Rows, Cols, GGUF_STAGED_STEP>(input, w0, w1, meta, input_size, origin + column0, my, tl, simd_lane, 0,
+                                                     input_size / GGUF_STAGED_STEP, 0, acc);
+  // The simdgroups take turns on all of the stages: each gathers its sums there and stores them a row a lane. With every
+  // lane storing its own sums from the registers that held them, shader validation on a 12-core M6 lost sums of 48-row
+  // groups, stored as zero, in up to 48 of 100 runs of a [4096 x 256] projection of 200 rows, in other formats with each
+  // change of the code, and none of 118,800 runs lost any without validation. So, 57,200 validated runs of that projection
+  // at 48 to 200 rows, in all 55 formats, lost none, for at most 1% more time from 4096 inputs on a 32-core M5 Max. A lane
+  // reads its sums at one place: with a second it keeps them in thread memory, for 5-70% more time there.
+  threadgroup float *sums = reinterpret_cast<threadgroup float *>(stage);
+  for (uint turn = 0; turn < GGUF_TILE_COLUMNS / Cols; ++turn) {
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (turn != simd_group) continue;
+    gguf_elements(acc, [&](uint row, uint column, float v) { sums[row * Cols + column] = v; });
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint row = simd_lane; row < Rows; row += 32)
 #pragma unroll
-  for (ushort i = 0; i < acc.get_capacity(); ++i) {
-    if (!acc.is_valid_element(i)) continue;
-    auto index = acc.get_multidimensional_index(i);
-    store(simd_group * RowsPerSG + index[1], output_origin + index[0], acc[i]);
+      for (ushort column = 0; column < Cols; ++column) store(row, column0 + column, sums[row * Cols + column]);
   }
 }
-template <class F, ushort RowsPerSG, ushort Simdgroups, ushort TileN, ushort KS, GgufEpilogue Ep = EpNone>
-inline void gguf_prefill_tile(device bfloat *input, device uchar *w0, device uchar *w1, device uchar *meta, device bfloat *output,
-                    uint input_size, uint output_origin, uint rows, threadgroup half *stage, threadgroup half2 *tl,
-                    uint simd_lane, uint simd_group, uint out_stride, uint out_offset, device bfloat *aux = nullptr) {
-  gguf_prefill_sums<F, RowsPerSG, Simdgroups, TileN, KS>(input, w0, w1, meta, input_size, output_origin, rows, stage, tl,
-                                                         simd_lane, simd_group, [&](uint row, uint column, float v) {
-    const ulong o = ulong(row) * out_stride + out_offset + column;
-    output[o] = gguf_epilogue<Ep>(v, aux, o);
-  });
+// The group's rows from its first: one of two loops, whose matmuls hold a whole group's GGUF_PREFILL_GROUP_ROWS or a
+// short one's GGUF_PREFILL_SHORT_ROWS rows. `origin` is the first column of its tile in the planes.
+template <class F, class Store>
+inline void gguf_prefill_group(bool whole, device bfloat *input, device uchar *w0, device uchar *w1,
+                               device uchar *meta, uint input_size, uint origin, threadgroup half *stage,
+                               threadgroup half2 *tl, uint simd_lane, uint simd_group, Store store) {
+  if (whole)
+    gguf_prefill_rows<F, GGUF_PREFILL_GROUP_ROWS>(input, w0, w1, meta, input_size, origin, stage, tl, simd_lane,
+                                                  simd_group, store);
+  else
+    gguf_prefill_rows<F, GGUF_PREFILL_SHORT_ROWS>(input, w0, w1, meta, input_size, origin, stage, tl, simd_lane,
+                                                  simd_group, store);
 }
-
-// The two stages of a prefill tile.
-constant constexpr uint kPrefillStages = 2 * GGUF_TILE_COLUMNS * GGUF_PREFILL_STEP;
 
 // ---------------- decode dispatches over (64-column tiles, K partitions): two simdgroups of 32 columns per
 // threadgroup, every row of the plan in its tile, `splits` partitions of K (grid.y; kernels/common/split_reduce.h).
-// MPP computes 16-row fragments, so a tile holds 8, 16, 32, 48 or 64 rows, the fewest that hold the plan's (these
-// kernels and the fused ones): 24 rows run the 32-row tile, 33 to 48 the 48-row tile, 49 to 64 the 64-row tile, and a
-// plan of at most 8 may run the 16-row tile (LinearPlan::storageRows); the padding rows are computed and discarded.
+// A tile holds whole 8 rows up to 64, the fewest of its device's heights that hold the plan's (these kernels and the
+// fused ones, ops::stagedGroupRows): Apple10 and Apple11 compute 16-row fragments, so there 24 rows run the 32-row tile,
+// 33 to 48 the 48-row tile and 49 to 64 the 64-row tile, where Apple9 computes 8-row ones as fast a row; a plan of at
+// most 8 may run the 16-row tile (LinearPlan::storageRows). The padding rows are computed and discarded.
 // Rows are independent, so every active row is the bits of any other tile height (gguf-projection checks it); the
 // 32-row tile at 24 rows costs what it costs at 32, 3-15% less than a 16-row plus an 8-row matmul per stage.
-// Gate/up runs as a gate pass (a) into the gate scratch and an up pass (g) whose epilogue applies silu(gate) to the bf16
-// up value, as the Apple9 register kernels do. The destination's type Out is bf16, or fp32 for the plain epilogue's
-// logits (a_f32, ops::Projection::destination). Each column tile walks its partition from the step staged_first_step
+// Gate/up runs as a gate pass into the gate scratch and an up pass whose epilogue applies silu(gate) to the bf16 up
+// value, as the Apple9 register kernels do. Each column tile walks its partition from the step staged_first_step
 // gives it (kernels/common/gguf_staged_tile.h): in lockstep, or spread when p.spread is set.
-template <class F, ushort Rows, GgufEpilogue Ep, class Out>
-inline void gguf_decode_tile(device bfloat *input, device uchar *w0, device uchar *w1, device uchar *meta, device Out *output,
+constant uint kDecodeEpilogue [[function_constant(GGUF_CONSTANT_DECODE_EPILOGUE)]];
+template <class F, ushort Rows>
+inline void gguf_decode_tile(device bfloat *input, device uchar *w0, device uchar *w1, device uchar *meta, device bfloat *output,
                              device coherent(device) float *partials, device atomic_uint *counters, device bfloat *aux,
                              constant GgufDecodeParams &p, uint2 group, uint simd_lane, uint simd_group,
                              threadgroup half *stage, threadgroup half2 *tl, threadgroup uint *arrival) {
@@ -139,21 +155,20 @@ inline void gguf_decode_tile(device bfloat *input, device uchar *w0, device ucha
                                           staged_first_step(group.x, sb, se, p.spread), acc);
   gguf_store_sums<Rows>(acc, p.splits, group.y, partials, counters + p.out_offset / GGUF_TILE_COLUMNS + group.x, p.out_stride, column0,
                         simd_group * 32 + simd_lane, arrival, [&](uint row, uint column, float v) {
-    const ulong o = ulong(row) * p.out_stride + column0 + column;
-    output[o] = gguf_epilogue<Ep, Out>(v, aux, o);
+    gguf_decode_store(output, v, aux, ulong(row) * p.out_stride + column0 + column, kDecodeEpilogue);
   });
 }
 // The staged decode kernels: grid (column tiles, K partitions, row groups), two simdgroups. A plan of more rows than
-// a tile holds runs two row groups of the tile of half its rows in one dispatch (ops::stagedRowGroups): row group z
+// a tile holds runs row groups of one height in one dispatch (ops::stagedRowGroups): row group z
 // computes rows [z Rows, (z + 1) Rows) with its own split partials (after the groups before it, splits x Rows rows
 // each) and counters (one per 64 destination columns each), so a row is the bits of its row on any other tile
 // height. On a 12-core M6, the 27B's [16640 x 5120] af4g64 projection took 0.80 ms at 65-96 rows on two groups of
-// 48 rows and 1.12 at 97-128 on two of 64, against 1.07 and 1.32 on the 128-row prefill tile and 0.90-0.96 and
+// 48 rows and 1.12 at 97-128 on two of 64, against 1.07 and 1.32 on the prefill tile then, of 128 rows, and 0.90-0.96 and
 // 1.04-1.19 as two dispatches of the decode tiles (64 rows and the rest), in one run. The groups of a
 // column tile in one threadgroup, whose simdgroups then wait on each other, were no faster.
-template <class F, ushort Rows, GgufEpilogue Ep, class Out>
+template <class F, ushort Rows>
 kernel void gguf_decode(device bfloat *input [[buffer(0)]], device uchar *w0 [[buffer(1)]], device uchar *w1 [[buffer(2)]],
-                        device uchar *meta [[buffer(3)]], device Out *output [[buffer(4)]],
+                        device uchar *meta [[buffer(3)]], device bfloat *output [[buffer(4)]],
                         device coherent(device) float *partials [[buffer(5)]], device atomic_uint *counters [[buffer(6)]],
                         device bfloat *aux [[buffer(7)]], constant GgufDecodeParams &p [[buffer(8)]],
                         uint3 group [[threadgroup_position_in_grid]], uint simd_lane [[thread_index_in_simdgroup]],
@@ -169,37 +184,34 @@ kernel void gguf_decode(device bfloat *input [[buffer(0)]], device uchar *w0 [[b
   if (group.z != 0) {
     const ulong rows = ulong(group.z) * Rows;
     input += rows * p.input_size;
-    output += rows * p.out_stride;
+    output += rows * p.out_stride * (kDecodeEpilogue == GGUF_DECODE_FLOAT32 ? sizeof(float) / sizeof(bfloat) : 1);
     partials += rows * p.splits * p.out_stride;
     counters += group.z * (p.out_stride / GGUF_TILE_COLUMNS);
     aux += rows * p.out_stride;
   }
-  gguf_decode_tile<F, Rows, Ep>(input, w0, w1, meta, output, partials, counters, aux, p, group.xy, simd_lane, simd_group,
+  gguf_decode_tile<F, Rows>(input, w0, w1, meta, output, partials, counters, aux, p, group.xy, simd_lane, simd_group,
                                 stage, tl, &arrival);
 }
-template <class Out>
-using GgufDecodeKernel = void(device bfloat *, device uchar *, device uchar *, device uchar *, device Out *,
+using GgufDecodeKernel = void(device bfloat *, device uchar *, device uchar *, device uchar *, device bfloat *,
                               device coherent(device) float *, device atomic_uint *, device bfloat *,
                               constant GgufDecodeParams &, uint3, uint, uint);
-#define GGUF_DECODE(F, f, R, ep, Ep, Out) \
-  template [[host_name("gguf_decode_" #f "_m" #R "_" #ep)]] kernel GgufDecodeKernel<Out> gguf_decode<F, R, Ep, Out>;
-#define GGUF_DECODE_ROWS(F, f, ep, Ep, Out)                                                                     \
-  GGUF_DECODE(F, f, 8, ep, Ep, Out) GGUF_DECODE(F, f, 16, ep, Ep, Out) GGUF_DECODE(F, f, 32, ep, Ep, Out)       \
-  GGUF_DECODE(F, f, 48, ep, Ep, Out) GGUF_DECODE(F, f, 64, ep, Ep, Out)
+#define GGUF_DECODE(F, f, R) \
+  template [[host_name("gguf_decode_" #f "_m" #R)]] kernel GgufDecodeKernel gguf_decode<F, R>;
 #define GGUF_DECODE_FORMAT(F, f)                                                                                  \
-  GGUF_DECODE_ROWS(F, f, a, EpNone, bfloat) GGUF_DECODE_ROWS(F, f, a_f32, EpNone, float)                          \
-  GGUF_DECODE_ROWS(F, f, r, EpResidual, bfloat) GGUF_DECODE_ROWS(F, f, g, EpUpWithGate, bfloat)
+  GGUF_DECODE(F, f, 8) GGUF_DECODE(F, f, 16) GGUF_DECODE(F, f, 24) GGUF_DECODE(F, f, 32) GGUF_DECODE(F, f, 40)    \
+  GGUF_DECODE(F, f, 48) GGUF_DECODE(F, f, 56) GGUF_DECODE(F, f, 64)
 QUANT_FORMATS(GGUF_DECODE_FORMAT)
+GGUF_DECODE_FORMAT(FmtQ4KUniform, q4ku)
 #undef GGUF_DECODE_FORMAT
-#undef GGUF_DECODE_ROWS
 #undef GGUF_DECODE
 
-// Gate/up in one dispatch, where gate and up share their format (ops::Linear, LinearConfig::oneGateUpPass): grid
-// (32-column tiles, K partitions), threadgroups of one simdgroup that stages the gate's and the up's same 32 columns
-// (gguf_staged_pair_steps), so the per-step latency of a tile's chain serves both tensors. Its simdgroup holds both
-// tensors' sums of every row, so the pair holds up to 32 rows (kMaximumPairRows); 64 run two passes. Each walks from the step its
-// 64-column tile walks from in the two passes, so at the same K split gate and up are the bits of the gate pass's and
-// of the up pass's sums, and the output is bf16(up) * silu(bf16(gate)) as the up pass writes it (gguf_store_gate_up).
+// Gate/up in one dispatch (ops::Linear, LinearConfig::oneGateUpPass), where gate and up share their format: PQ2_0 alone,
+// whose rotated pairs stay on the staged tile on every GPU. Grid (32-column tiles, K partitions), threadgroups of one
+// simdgroup that stages the gate's and the up's same 32 columns (gguf_staged_pair_steps), so the per-step latency of a
+// tile's chain serves both tensors. Its simdgroup holds both tensors' sums of every row, so the pair holds up to 32 rows
+// (kMaximumPairRows); 64 run two passes. Each walks from the step its 64-column tile walks from in the two passes, so at
+// the same K split gate and up are the bits of the gate pass's and of the up pass's sums, and the output is bf16(up) *
+// silu(bf16(gate)) as the up pass writes it (gguf_store_gate_up).
 template <class F, ushort Rows>
 kernel void gguf_decode_gate_up(device bfloat *input [[buffer(0)]], device uchar *gw0 [[buffer(1)]],
                                 device uchar *gw1 [[buffer(2)]], device uchar *gmeta [[buffer(3)]],
@@ -227,12 +239,9 @@ kernel void gguf_decode_gate_up(device bfloat *input [[buffer(0)]], device uchar
 using GgufDecodeGateUpKernel = void(device bfloat *, device uchar *, device uchar *, device uchar *, device uchar *,
                                     device uchar *, device uchar *, device bfloat *, device coherent(device) float *,
                                     device atomic_uint *, constant GgufDecodeParams &, uint2, uint);
-#define GGUF_DECODE_GATE_UP(F, f, R) \
-  template [[host_name("gguf_decode_" #f "_m" #R "_gate_up")]] kernel GgufDecodeGateUpKernel gguf_decode_gate_up<F, R>;
-#define GGUF_DECODE_GATE_UP_FORMAT(F, f) GGUF_DECODE_GATE_UP(F, f, 8) GGUF_DECODE_GATE_UP(F, f, 16) GGUF_DECODE_GATE_UP(F, f, 32)
-QUANT_FORMATS(GGUF_DECODE_GATE_UP_FORMAT)
-#undef GGUF_DECODE_GATE_UP_FORMAT
-#undef GGUF_DECODE_GATE_UP
+template [[host_name("gguf_decode_pq20_m8_gate_up")]] kernel GgufDecodeGateUpKernel gguf_decode_gate_up<FmtPQ20, 8>;
+template [[host_name("gguf_decode_pq20_m16_gate_up")]] kernel GgufDecodeGateUpKernel gguf_decode_gate_up<FmtPQ20, 16>;
+template [[host_name("gguf_decode_pq20_m32_gate_up")]] kernel GgufDecodeGateUpKernel gguf_decode_gate_up<FmtPQ20, 32>;
 
 // Fused projections (kernels/common/gguf_segments.h) on the staged tile: the threadgroup's column tile picks its
 // segment, and the segment's format picks the decode; every segment takes the same K splits, and its tiles walk as its
@@ -266,57 +275,211 @@ QUANT_FORMATS(GGUF_DECODE_GATE_UP_FORMAT)
                        p.out_stride, column0, simd_group * 32 + simd_lane, &arrival,                              \
                        [&](uint row, uint column, float v) { output[ulong(row) * p.out_stride + column0 + column] = bfloat(v); }); \
   }
-GGUF_DECODE_FUSED(8) GGUF_DECODE_FUSED(16) GGUF_DECODE_FUSED(32) GGUF_DECODE_FUSED(48) GGUF_DECODE_FUSED(64)
+GGUF_DECODE_FUSED(8) GGUF_DECODE_FUSED(16) GGUF_DECODE_FUSED(24) GGUF_DECODE_FUSED(32)
+GGUF_DECODE_FUSED(40) GGUF_DECODE_FUSED(48) GGUF_DECODE_FUSED(56) GGUF_DECODE_FUSED(64)
 #undef GGUF_DECODE_FUSED
 
-// The prefill kernels: grid (GGUF_PREFILL_ROWS-row tiles of the chunk, column tiles), four simdgroups; the residual
-// and gate kernels run one tensor and read aux at buffer 5.
-#define GGUF_PREFILL_BUFFERS                                                                                       \
-  device bfloat *input [[buffer(0)]], device uchar *w0 [[buffer(1)]], device uchar *w1 [[buffer(2)]],             \
-      device uchar *meta [[buffer(3)]], device bfloat *output [[buffer(4)]]
+// The prefill kernels, one a format and epilogue: grid (the column tiles of up to three segments of the format, each by
+// the plan's row groups (row_group_walk, ops::prefillWalk)), so that the segments of a fused projection that share a format
+// run as one dispatch. Bindings: input, the segments' planes (GGUF_SEGMENTS), output, aux (the residual or the gate,
+// the output for the plain epilogue, which reads none), then GgufPrefillParams. A group's rows are offset past the first
+// group alone, as gguf_decode's are (#807, #844): with the offsets computed in every threadgroup, shader validation on a
+// 40-core M4 Max read row 0 of a q6k|iq3s|iq3xxs prefill of 8 to 168 rows as zero (#981). The plain kernel's _f32
+// instance writes the fp32 sums of a projection whose LoRA update a kernel after it adds (ops::Linear::add, lora_tile).
+// The residual kernel also takes a view of the leading inputs of wider weight rows, the Neural Engine FFN split's down
+// projection: gguf_leading_planes advances its planes past the groups and meta units the view leaves unread in the rows
+// of the plane tiles before its column tile, which the tile then addresses as rows of input_size inputs.
+template <class F>
+inline void gguf_leading_planes(thread device uchar *&w0, thread device uchar *&w1, thread device uchar *&meta, uint origin,
+                                uint input_size, uint plane_input_size) {
+  const uint groups = input_size / 32, plane_groups = plane_input_size / 32;
+  const ulong before = ulong(origin / QUANT_TILE_ROWS) * QUANT_TILE_ROWS, unread = before * (plane_groups - groups);
+  w0 += unread * F::P0;
+  w1 += unread * F::P1;
+  meta += before * (plane_groups / F::MetaGroups - groups / F::MetaGroups) * F::MetaBytes;
+}
 #define GGUF_PREFILL_THREAD                                                                                        \
-  uint2 group [[threadgroup_position_in_grid]], uint simd_lane [[thread_index_in_simdgroup]],                      \
-      uint simd_group [[simdgroup_index_in_threadgroup]]
+  uint3 group [[threadgroup_position_in_grid]], uint3 grid [[threadgroups_per_grid]],                              \
+      uint simd_lane [[thread_index_in_simdgroup]], uint simd_group [[simdgroup_index_in_threadgroup]]
 #define GGUF_PREFILL_TABLES(F)                                                                                     \
   threadgroup half2 tl[F::Kind == QuantCodebook ? kQuantPairTableEntries : 1];                                     \
-  quant_pair_table<F>(tl, simd_group * 32 + simd_lane, GGUF_PREFILL_THREADS);                                      \
-  threadgroup half stage[kPrefillStages]
-// The plain kernel takes up to three segments of its format (GgufPrefillSegmentsParams), so the segments of a fused
-// projection that share a format run as one dispatch, grid.y over their column tiles in segment order.
-#define GGUF_PREFILL(F, f)                                                                                         \
-  kernel void gguf_prefill_##f##_a(device bfloat *input [[buffer(0)]], GGUF_SEGMENTS,                            \
-                                   device bfloat *output [[buffer(10)]],                                          \
-                                   constant GgufPrefillSegmentsParams &p [[buffer(11)]], GGUF_PREFILL_THREAD) {    \
+  quant_pair_table<F>(tl, simd_group * 32 + simd_lane, GGUF_STAGED_THREADS);                                       \
+  alignas(float) threadgroup half stage[kStagedStages]
+#define GGUF_PREFILL(F, f, ep, Ep, Out)                                                                            \
+  kernel void gguf_prefill_##f##_##ep(device bfloat *input [[buffer(0)]], GGUF_SEGMENTS,                         \
+                                      device Out *output [[buffer(10)]], device bfloat *aux [[buffer(11)]],        \
+                                      constant GgufPrefillParams &params [[buffer(12)]], GGUF_PREFILL_THREAD) {    \
     GGUF_PREFILL_TABLES(F);                                                                                        \
-    GGUF_SEGMENT_OF(group.y, p.cols, GGUF_TILE_COLUMNS);                                                           \
-    const uint first = group.x * GGUF_PREFILL_ROWS, rows = p.rows > first ? p.rows - first : 0;                    \
-    gguf_prefill_tile<F, GGUF_PREFILL_SIMDGROUP_ROWS, GGUF_PREFILL_SIMDGROUPS, GGUF_TILE_COLUMNS, GGUF_PREFILL_STEP>(input + ulong(first) * p.input_size, w0, w1, meta,                        \
-                                         output + ulong(first) * p.out_stride, p.input_size,                       \
-                                         local * GGUF_TILE_COLUMNS, rows, stage, tl, simd_lane, simd_group,        \
-                                         p.out_stride, p.offset[s]);                                               \
+    constant GgufPrefillSegmentsParams &p = params.segments;                                                       \
+    const uint whole_groups = params.whole_groups;                                                                 \
+    const uint2 at = row_group_walk(group.x, grid.x, gguf_prefill_groups(p.rows, whole_groups), params.walk);      \
+    GGUF_SEGMENT_OF(at.x, p.cols, GGUF_TILE_COLUMNS);                                                              \
+    const uint origin = local * GGUF_TILE_COLUMNS, column0 = p.offset[s] + origin;                                 \
+    if (at.y != 0) {                                                                                               \
+      const ulong first = gguf_prefill_group_row(at.y, whole_groups);                                              \
+      input += first * p.input_size;                                                                               \
+      output += first * p.out_stride;                                                                              \
+      aux += first * p.out_stride;                                                                                 \
+    }                                                                                                              \
+    if (Ep == EpResidual) gguf_leading_planes<F>(w0, w1, meta, origin, p.input_size, params.plane_input_size);     \
+    gguf_prefill_group<F>(at.y < whole_groups, input, w0, w1, meta, p.input_size, origin, stage, tl, simd_lane,    \
+                          simd_group, [&](uint row, uint column, float v) {                                        \
+                            const ulong o = ulong(row) * p.out_stride + column0 + column;                          \
+                            output[o] = gguf_epilogue<Ep, Out>(v, aux, o);                                         \
+                          });                                                                                      \
   }
-#define GGUF_PREFILL_EPILOGUE(F, f, ep, Ep)                                                                        \
-  kernel void gguf_prefill_##f##_##ep(GGUF_PREFILL_BUFFERS, device bfloat *aux [[buffer(5)]],                    \
-                                      constant GgufPrefillParams &p [[buffer(6)]], GGUF_PREFILL_THREAD) {          \
-    GGUF_PREFILL_TABLES(F);                                                                                        \
-    const uint first = group.x * GGUF_PREFILL_ROWS, rows = p.rows > first ? p.rows - first : 0;                    \
-    gguf_prefill_tile<F, GGUF_PREFILL_SIMDGROUP_ROWS, GGUF_PREFILL_SIMDGROUPS, GGUF_TILE_COLUMNS, GGUF_PREFILL_STEP, Ep>(input + ulong(first) * p.input_size, w0, w1, meta,                    \
-                                             output + ulong(first) * p.out_stride, p.input_size,                   \
-                                             group.y * GGUF_TILE_COLUMNS, rows, stage, tl, simd_lane, simd_group,  \
-                                             p.out_stride, p.out_offset, aux + ulong(first) * p.out_stride);       \
-  }
-#define GGUF_PREFILL_FORMAT(F, f) \
-  GGUF_PREFILL(F, f) GGUF_PREFILL_EPILOGUE(F, f, r, EpResidual) GGUF_PREFILL_EPILOGUE(F, f, g, EpUpWithGate)
+#define GGUF_PREFILL_FORMAT(F, f)                                                                                  \
+  GGUF_PREFILL(F, f, a, EpNone, bfloat) GGUF_PREFILL(F, f, a_f32, EpNone, float)                                   \
+  GGUF_PREFILL(F, f, r, EpResidual, bfloat) GGUF_PREFILL(F, f, g, EpUpWithGate, bfloat)
 QUANT_FORMATS(GGUF_PREFILL_FORMAT)
+GGUF_PREFILL_FORMAT(FmtQ4KUniform, q4ku)
 #undef GGUF_PREFILL_FORMAT
+#undef GGUF_PREFILL
 
-// The dense instances (ops::DenseLinear), of a vision image's quantized format, Q8_0: each sum through the dense
+// The plain tile over the segments of a fused projection that hold several formats, in one dispatch: the column tile picks
+// its segment, and the segment's format the decode (fused_formats), as in gguf_decode_fused_m*.
+kernel void gguf_prefill_fused(device bfloat *input [[buffer(0)]], GGUF_SEGMENTS, device bfloat *output [[buffer(10)]],
+                               constant GgufPrefillFusedParams &p [[buffer(11)]], GGUF_PREFILL_THREAD) {
+  threadgroup half2 tl[kQuantPairTableEntries];
+  alignas(float) threadgroup half stage[kStagedStages];
+  const uint whole_groups = p.whole_groups;
+  const uint2 at = row_group_walk(group.x, grid.x, gguf_prefill_groups(p.rows, whole_groups), p.walk);
+  GGUF_SEGMENT_OF(at.x, p.cols, GGUF_TILE_COLUMNS);
+  const uint origin = local * GGUF_TILE_COLUMNS, column0 = p.offset[s] + origin;
+  if (at.y != 0) {
+    const ulong first = gguf_prefill_group_row(at.y, whole_groups);
+    input += first * p.input_size;
+    output += first * p.out_stride;
+  }
+  fused_formats()(p.fmt[s], [&](auto f) {
+    typedef decltype(f) F;
+    quant_pair_table<F>(tl, simd_group * 32 + simd_lane, GGUF_STAGED_THREADS);
+    gguf_prefill_group<F>(at.y < whole_groups, input, w0, w1, meta, p.input_size, origin, stage, tl, simd_lane, simd_group,
+                          [&](uint row, uint column, float v) {
+                            output[ulong(row) * p.out_stride + column0 + column] = bfloat(v);
+                          });
+  });
+}
+
+// The same kernels of formats of 8 bits and more on the shared stage (ops::prefillSharesStage), with the same bindings:
+// grid (the plan's tiles of GGUF_PREFILL_SHARED_ROWS rows, the segments' column tiles). The tile's simdgroups each own
+// GGUF_PREFILL_SHARED_SIMDGROUP_ROWS of its rows, dequantize each step of its 64 columns together and meet at a barrier
+// before its matmuls, so that 128 rows read a weight once; simdgroups past the plan's rows fill the stage and skip their
+// matmuls and stores. A row is the bits of its row on the tile above.
+#define GGUF_PREFILL_SHARED(F, f, ep, Ep, Out)                                                                     \
+  kernel void gguf_prefill_shared_##f##_##ep(device bfloat *input [[buffer(0)]], GGUF_SEGMENTS,                  \
+                                             device Out *output [[buffer(10)]], device bfloat *aux [[buffer(11)]], \
+                                             constant GgufPrefillParams &params [[buffer(12)]],                    \
+                                             uint2 group [[threadgroup_position_in_grid]],                         \
+                                             uint simd_lane [[thread_index_in_simdgroup]],                         \
+                                             uint simd_group [[simdgroup_index_in_threadgroup]]) {                 \
+    constexpr ushort Rows = GGUF_PREFILL_SHARED_SIMDGROUP_ROWS, Cols = GGUF_TILE_COLUMNS,                          \
+                     KS = GGUF_PREFILL_SHARED_STEP;                                                                \
+    static_assert(F::Kind != QuantCodebook, "a format of 8 bits and more reads no pair table");                    \
+    threadgroup half2 tl[1];                                                                                       \
+    threadgroup half stage[2 * Cols * KS];                                                                         \
+    constant GgufPrefillSegmentsParams &p = params.segments;                                                       \
+    GGUF_SEGMENT_OF(group.y, p.cols, GGUF_TILE_COLUMNS);                                                           \
+    const uint origin = local * GGUF_TILE_COLUMNS, column0 = p.offset[s] + origin,                                 \
+               first = group.x * GGUF_PREFILL_SHARED_ROWS + simd_group * Rows;                                     \
+    const bool owns_rows = first < p.rows;                                                                         \
+    if (first != 0) {                                                                                              \
+      input += ulong(first) * p.input_size;                                                                        \
+      output += ulong(first) * p.out_stride;                                                                       \
+      aux += ulong(first) * p.out_stride;                                                                          \
+    }                                                                                                              \
+    if (Ep == EpResidual) gguf_leading_planes<F>(w0, w1, meta, origin, p.input_size, params.plane_input_size);     \
+    auto acc = staged_accumulator<Rows, Cols, KS>(input, p.input_size, stage);                                     \
+    gguf_zero(acc);                                                                                                \
+    gguf_staged_steps<F, Rows, Cols, KS, GGUF_PREFILL_SHARED_THREADS>(                                             \
+        input, w0, w1, meta, p.input_size, origin, stage, tl, simd_group * 32 + simd_lane, 0, p.input_size / KS, 0, \
+        owns_rows, acc);                                                                                           \
+    if (!owns_rows) return;                                                                                        \
+    gguf_elements(acc, [&](uint row, uint column, float v) {                                                       \
+      const ulong o = ulong(row) * p.out_stride + column0 + column;                                                \
+      output[o] = gguf_epilogue<Ep, Out>(v, aux, o);                                                               \
+    });                                                                                                            \
+  }
+#define GGUF_PREFILL_SHARED_FORMAT(F, f)                                                                           \
+  GGUF_PREFILL_SHARED(F, f, a, EpNone, bfloat) GGUF_PREFILL_SHARED(F, f, a_f32, EpNone, float)                     \
+  GGUF_PREFILL_SHARED(F, f, r, EpResidual, bfloat) GGUF_PREFILL_SHARED(F, f, g, EpUpWithGate, bfloat)
+QUANT_WIDE_FORMATS(GGUF_PREFILL_SHARED_FORMAT)
+#undef GGUF_PREFILL_SHARED_FORMAT
+#undef GGUF_PREFILL_SHARED
+
+// A hyper-connection mix's up projection with the mix as its epilogue (ops::LinearEpilogue::HyperMix) on the prefill
+// tile: a simdgroup's GGUF_STAGED_COLUMNS columns are kMixColumns hidden columns from column0 of each stream, s *
+// hidden + column0 on (gguf_staged_group_steps), summed as gguf_prefill_rows sums any columns. Each sum, rounded to the
+// bf16 gate the plain tile would store, goes to the simdgroup's stages after its last matmul, and its lanes fold each
+// row's and hidden column's gates with the normalized streams [rows][width] in stream order as hyper_connection_mix
+// does (hyper_mix_accum), into `output` [rows][hidden]: no gate rows in memory.
+constant constexpr ushort kMixColumns = GGUF_STAGED_COLUMNS / HYPER_CONNECTION_MAXIMUM_STREAMS;
+template <class F, ushort Rows>
+inline void gguf_prefill_mix_rows(device bfloat *input, device uchar *w0, device uchar *w1, device uchar *meta,
+                                  device const bfloat *normalized, device bfloat *output, uint input_size, uint width,
+                                  uint column0, uint rows, threadgroup half *stage, threadgroup half2 *tl, uint lane) {
+  constexpr ushort Cols = GGUF_STAGED_COLUMNS, KS = GGUF_STAGED_STEP;
+  static_assert(Rows * Cols <= kStagedSimdgroupStage, "a group's gates fit in its simdgroup's stages");
+  const uint hidden = width / HYPER_CONNECTION_MAXIMUM_STREAMS;
+  auto acc = staged_accumulator<Rows, Cols, KS>(input, input_size, stage);
+  gguf_zero(acc);
+  gguf_staged_group_steps<F, Rows, Cols, KS, 32, kMixColumns>(input, w0, w1, meta, input_size, column0, stage, tl, lane, 0,
+                                                              input_size / KS, 0, true, acc, hidden);
+  threadgroup bfloat *gates = reinterpret_cast<threadgroup bfloat *>(stage);
+  // Past the products, of the stages the gates take, a threadgroup barrier before the lanes go on, as the prompt
+  // attention's steps (splash_attention_chunk_split): both simdgroups of a tile mix, in its one format and row group.
+  // Qwen4-35B-A3B's prompt chunks run this tile twice a layer on Apple10, where macOS 26.5's driver got those steps
+  // wrong. The barrier past the gates stays a simdgroup's: its own lanes alone read them.
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  gguf_elements(acc, [&](uint row, uint column, float v) { gates[row * Cols + column] = bfloat(v); });
+  simdgroup_barrier(mem_flags::mem_threadgroup);
+  for (uint i = lane; i < rows * kMixColumns; i += 32) {
+    const uint row = i / kMixColumns, column = i % kMixColumns;
+    device const bfloat *streams = normalized + ulong(row) * width + column0 + column;
+    float sum = 0.0f;
+    for (uint s = 0; s < HYPER_CONNECTION_MAXIMUM_STREAMS; ++s)
+      sum = hyper_mix_accum(sum, float(streams[s * hidden]), float(gates[row * Cols + s * kMixColumns + column]));
+    output[ulong(row) * hidden + column0 + column] = hyper_mix_finish(sum);
+  }
+}
+// Grid (hidden columns / (2 kMixColumns), each by the plan's row groups), the prefill tile's threads, in the format its
+// tensor holds at run time (fused_formats), as the column and matrix tiles' instances. Bindings: the low rows, the
+// planes, the mix rows, the normalized streams; p.out_stride is the projection's width, the streams'.
+kernel void gguf_prefill_u(device bfloat *input [[buffer(0)]], device uchar *w0 [[buffer(1)]],
+                           device uchar *w1 [[buffer(2)]], device uchar *meta [[buffer(3)]],
+                           device bfloat *output [[buffer(4)]], device const bfloat *normalized [[buffer(5)]],
+                           constant GgufPrefillMixParams &params [[buffer(6)]], GGUF_PREFILL_THREAD) {
+  threadgroup half2 tl[kQuantPairTableEntries];
+  threadgroup half stage[kStagedStages];
+  constant GgufColumnParams &p = params.column;
+  const uint whole_groups = params.whole_groups;
+  const uint2 at = row_group_walk(group.x, grid.x, gguf_prefill_groups(p.rows, whole_groups), params.walk);
+  const uint first = gguf_prefill_group_row(at.y, whole_groups), column0 = (2 * at.x + simd_group) * kMixColumns,
+             hidden = p.out_stride / HYPER_CONNECTION_MAXIMUM_STREAMS;
+  threadgroup half *my = stage + simd_group * kStagedSimdgroupStage;
+  fused_formats()(p.format, [&](auto f) {
+    typedef decltype(f) F;
+    quant_pair_table<F>(tl, simd_group * 32 + simd_lane, GGUF_STAGED_THREADS);
+    device bfloat *rows_input = input + ulong(first) * p.input_size, *rows_output = output + ulong(first) * hidden;
+    device const bfloat *rows_normalized = normalized + ulong(first) * p.out_stride;
+    if (at.y < whole_groups)
+      gguf_prefill_mix_rows<F, GGUF_PREFILL_GROUP_ROWS>(rows_input, w0, w1, meta, rows_normalized, rows_output,
+                                                        p.input_size, p.out_stride, column0,
+                                                        min(p.rows - first, GGUF_PREFILL_GROUP_ROWS), my, tl, simd_lane);
+    else
+      gguf_prefill_mix_rows<F, GGUF_PREFILL_SHORT_ROWS>(rows_input, w0, w1, meta, rows_normalized, rows_output,
+                                                        p.input_size, p.out_stride, column0,
+                                                        min(p.rows - first, GGUF_PREFILL_SHORT_ROWS), my, tl, simd_lane);
+  });
+}
+
+// The dense instances (ops::DenseLinear), of a vision image's quantized formats, Q8_0 and Q4_1: each sum through the dense
 // epilogue (kernels/common/dense_epilogue.h) with the output's bias, and LayerScale for the scaled residual (buffer
 // 6, bias for the rest, which read none), into bf16 rows or the fp32 residual rows of p.output_size columns, for
-// rows p.first_row <= r < p.rows. The plain instances store every row of each simdgroup that owns one, so their
-// rows end on a simdgroup's 32; the _bounded ones store the rows below p.rows alone, testing each: run over all
-// the rows of a Q8_0 [3072 x 1024] projection of 2048 rows, they took 721 us against 550 (20-core M5 Pro), so
-// ops::DenseLinear runs them on the rows past the last whole 32 alone.
+// rows p.first_row <= r < p.rows. The plain instances store every row of their groups; the _bounded ones store the rows
+// below p.rows alone, testing each: run over all the rows of a Q8_0 [3072 x 1024] projection of 2048 rows, they took
+// 721 us against 550 (20-core M5 Pro), so ops::DenseLinear runs them on the rows past the last whole
+// GGUF_PREFILL_SHORT_ROWS alone.
 #define GGUF_PREFILL_DENSE(F, f, ep, Epilogue, Output, bounded, Bounded)                                           \
   kernel void gguf_prefill_##f##_dense##ep##bounded(                                                              \
       device bfloat *input [[buffer(0)]], device uchar *w0 [[buffer(1)]], device uchar *w1 [[buffer(2)]],         \
@@ -324,14 +487,16 @@ QUANT_FORMATS(GGUF_PREFILL_FORMAT)
       device const bfloat *bias [[buffer(5)]], device const bfloat *scale [[buffer(6)]],                          \
       constant DenseQuantizedParams &p [[buffer(7)]], GGUF_PREFILL_THREAD) {                                       \
     GGUF_PREFILL_TABLES(F);                                                                                        \
-    const uint first = p.first_row + group.x * GGUF_PREFILL_ROWS, rows = p.rows > first ? p.rows - first : 0;      \
-    device Output *out = output + ulong(first) * p.output_size;                                                    \
-    gguf_prefill_sums<F, GGUF_PREFILL_SIMDGROUP_ROWS, GGUF_PREFILL_SIMDGROUPS, GGUF_TILE_COLUMNS, GGUF_PREFILL_STEP>( \
-        input + ulong(first) * p.input_size, w0, w1, meta, p.input_size, group.y * GGUF_TILE_COLUMNS, rows, stage,  \
-        tl, simd_lane, simd_group, [&](uint row, uint column, float v) {                                           \
-          if (!Bounded || row < rows)                                                                              \
-            dense_epilogue_store<Epilogue>(v, bias, scale, out + ulong(row) * p.output_size + column, column);     \
-        });                                                                                                        \
+    const uint plan = p.rows - p.first_row, whole_groups = gguf_prefill_most_whole_groups(plan);                   \
+    const uint2 at = row_group_walk(group.x, grid.x, gguf_prefill_groups(plan, whole_groups), 2);                  \
+    const uint first = p.first_row + gguf_prefill_group_row(at.y, whole_groups), origin = at.x * GGUF_TILE_COLUMNS; \
+    device Output *out = output + ulong(first) * p.output_size + origin;                                           \
+    gguf_prefill_group<F>(at.y < whole_groups, input + ulong(first) * p.input_size, w0, w1, meta, p.input_size,    \
+                          origin, stage, tl, simd_lane, simd_group, [&](uint row, uint column, float v) {          \
+                            if (!Bounded || first + row < p.rows)                                                  \
+                              dense_epilogue_store<Epilogue>(v, bias, scale, out + ulong(row) * p.output_size + column, \
+                                                             origin + column);                                     \
+                          });                                                                                      \
   }
 #define GGUF_PREFILL_DENSE_EPILOGUE(F, f, ep, Epilogue, Output)                                                    \
   GGUF_PREFILL_DENSE(F, f, ep, Epilogue, Output, , false) GGUF_PREFILL_DENSE(F, f, ep, Epilogue, Output, _bounded, true)
@@ -342,38 +507,12 @@ QUANT_FORMATS(GGUF_PREFILL_FORMAT)
   GGUF_PREFILL_DENSE_EPILOGUE(F, f, _residual, DenseResidual, float)                                               \
   GGUF_PREFILL_DENSE_EPILOGUE(F, f, _scaled_residual, DenseScaledResidual, float)
 GGUF_PREFILL_DENSE_FORMAT(FmtQ80, q80)
+GGUF_PREFILL_DENSE_FORMAT(FmtQ41, q41)
 #undef GGUF_PREFILL_DENSE_FORMAT
 #undef GGUF_PREFILL_DENSE_EPILOGUE
 #undef GGUF_PREFILL_DENSE
-
-// The residual kernels over a view of the leading inputs of wider weight rows, for the Neural Engine FFN split's down
-// projection, one per format. Each runs the tile of its residual kernel on the planes advanced past the groups and
-// meta units the view leaves unread in the rows of the plane tiles before its column tile, which the tile then
-// addresses as rows of input_size inputs.
-#define GGUF_PREFILL_LEADING_INPUTS(F, f)                                                                          \
-  kernel void gguf_prefill_##f##_r_leading_inputs(GGUF_PREFILL_BUFFERS, device bfloat *aux [[buffer(5)]],          \
-                                                  constant GgufPrefillLeadingParams &leading [[buffer(6)]],        \
-                                                  GGUF_PREFILL_THREAD) {                                           \
-    GGUF_PREFILL_TABLES(F);                                                                                        \
-    constant GgufPrefillParams &p = leading.prefill;                                                               \
-    const uint first = group.x * GGUF_PREFILL_ROWS, rows = p.rows > first ? p.rows - first : 0;                    \
-    const ulong before = ulong(group.y * GGUF_TILE_COLUMNS / QUANT_TILE_ROWS) * QUANT_TILE_ROWS;                   \
-    const uint groups = p.input_size / 32, plane_groups = leading.plane_input_size / 32;                           \
-    const ulong unread = before * (plane_groups - groups),                                                         \
-                unread_units = before * (plane_groups / F::MetaGroups - groups / F::MetaGroups);                   \
-    gguf_prefill_tile<F, GGUF_PREFILL_SIMDGROUP_ROWS, GGUF_PREFILL_SIMDGROUPS, GGUF_TILE_COLUMNS, GGUF_PREFILL_STEP, \
-                      EpResidual>(input + ulong(first) * p.input_size, w0 + unread * F::P0, w1 + unread * F::P1,   \
-                                  meta + unread_units * F::MetaBytes, output + ulong(first) * p.out_stride,        \
-                                  p.input_size, group.y * GGUF_TILE_COLUMNS, rows, stage, tl, simd_lane,           \
-                                  simd_group, p.out_stride, p.out_offset, aux + ulong(first) * p.out_stride);      \
-  }
-QUANT_FORMATS(GGUF_PREFILL_LEADING_INPUTS)
-#undef GGUF_PREFILL_LEADING_INPUTS
-#undef GGUF_PREFILL_EPILOGUE
-#undef GGUF_PREFILL
 #undef GGUF_PREFILL_TABLES
 #undef GGUF_PREFILL_THREAD
-#undef GGUF_PREFILL_BUFFERS
 
 // ---------------- int8-activation decode of rotated projections (ops::Linear, LinearConfig::decodeInt8) in a format
 // whose codes are int8 exactly (quant_decode_int8_format: PQ2_0). gguf_rotate_int8 writes the rotated input as int8
@@ -474,13 +613,13 @@ inline void gguf_int8_accumulate(device char *input, device uchar *w0, device uc
   };
   gguf_staged_tile_walk(step_begin, step_end, step_first, run_step);
 }
-// The int8 decode kernels, as gguf_decode's: grid (column tiles, K partitions, row groups), two simdgroups. Their
-// stores take the parameters they need by value: gguf_store_sums is not inlined into them, and under shader validation
-// a load through the constant parameters' address that its closure held read as 0 in 1 run of 30 (a fused plan's
-// p.out_stride).
-template <class F, ushort Rows, GgufEpilogue Ep, class Out>
+// The int8 decode kernels, as gguf_decode's: grid (column tiles, K partitions, row groups), two simdgroups, which store
+// their sums with the epilogue their pipeline's constant names (gguf_decode_store). Their stores take the parameters
+// they need by value: gguf_store_sums is not inlined into them, and under shader validation a load through the constant
+// parameters' address that its closure held read as 0 in 1 run of 30 (a fused plan's p.out_stride).
+template <class F, ushort Rows>
 kernel void gguf_decode_int8(device char *input [[buffer(0)]], device uchar *w0 [[buffer(1)]], device uchar *w1 [[buffer(2)]],
-                             device uchar *meta [[buffer(3)]], device Out *output [[buffer(4)]],
+                             device uchar *meta [[buffer(3)]], device bfloat *output [[buffer(4)]],
                              device coherent(device) float *partials [[buffer(5)]], device atomic_uint *counters [[buffer(6)]],
                              device bfloat *aux [[buffer(7)]], constant GgufDecodeParams &p [[buffer(8)]],
                              uint3 group [[threadgroup_position_in_grid]], uint simd_lane [[thread_index_in_simdgroup]],
@@ -491,7 +630,7 @@ kernel void gguf_decode_int8(device char *input [[buffer(0)]], device uchar *w0 
   // Row group z (gguf_decode): its int8 rows and scales (gguf_rotate_int8), outputs, partials and counters.
   const ulong group_rows = ulong(group.z) * Rows;
   input += group.z * gguf_rotation_int8_bytes(p.input_size, Rows);
-  output += group_rows * p.out_stride;
+  output += group_rows * p.out_stride * (kDecodeEpilogue == GGUF_DECODE_FLOAT32 ? sizeof(float) / sizeof(bfloat) : 1);
   aux += group_rows * p.out_stride;
   partials += group_rows * p.splits * p.out_stride;
   counters += group.z * (p.out_stride / GGUF_TILE_COLUMNS);
@@ -504,14 +643,13 @@ kernel void gguf_decode_int8(device char *input [[buffer(0)]], device uchar *w0 
   const uint stride = p.out_stride;
   gguf_store_sums<Rows>(sums, p.splits, group.y, partials, counters + p.out_offset / GGUF_TILE_COLUMNS + group.x,
                         stride, column0, simd_group * 32 + simd_lane, &arrival, [=](uint row, uint column, float v) {
-    const ulong o = ulong(row) * stride + column0 + column;
-    output[o] = gguf_epilogue<Ep, Out>(v, aux, o);
+    gguf_decode_store(output, v, aux, ulong(row) * stride + column0 + column, kDecodeEpilogue);
   });
 }
-// The int8 fused tile's row groups (ops::int8RowGroups), function constant 3, which the host sets on every dispatch: a
-// pipeline of one group takes no group offsets (on a 20-core M5 Pro they took the tile 6.50 ms of a Ternary-Bonsai
-// 16-row cycle against 1.7.0's 6.11).
-constant uint kInt8RowGroups [[function_constant(3)]];
+// The int8 fused tile's row groups (ops::int8RowGroups), function constant GGUF_CONSTANT_INT8_ROW_GROUPS, which the
+// host sets on every dispatch: a pipeline of one group takes no group offsets (on a 20-core M5 Pro they took the tile
+// 6.50 ms of a Ternary-Bonsai 16-row cycle against 1.7.0's 6.11).
+constant uint kInt8RowGroups [[function_constant(GGUF_CONSTANT_INT8_ROW_GROUPS)]];
 // A fused projection's segments in one dispatch, as gguf_decode_fused_m<rows> runs them, each of the kernel's format:
 // the threadgroup's tile picks its segment, whose tiles walk as its projection alone would.
 template <class F, ushort Rows>
@@ -598,6 +736,9 @@ kernel void gguf_decode_int8_gate_up(device char *input [[buffer(0)]], device uc
       op.run(a, g0, gate);
       op.run(a, u0, up);
     }
+    // Past the products a barrier, before the lanes go on, as the prompt attention's steps
+    // (splash_attention_chunk_split): the threadgroup is this simdgroup alone.
+    threadgroup_barrier(mem_flags::mem_threadgroup);
     if (step % F::MetaGroups == F::MetaGroups - 1) {
       const uint blocks = p.input_size / GGUF_ROTATION_BLOCK, block = step * GGUF_STAGED_STEP / GGUF_ROTATION_BLOCK;
       gguf_int8_fold(gate, gateSums, d[0], scales, blocks, block);
@@ -609,8 +750,7 @@ kernel void gguf_decode_int8_gate_up(device char *input [[buffer(0)]], device uc
                            counters + p.out_offset / GGUF_STAGED_COLUMNS + group.x, p.out_stride, column0, lane,
                            &arrival, output);
 }
-template <class Out>
-using GgufDecodeInt8Kernel = void(device char *, device uchar *, device uchar *, device uchar *, device Out *,
+using GgufDecodeInt8Kernel = void(device char *, device uchar *, device uchar *, device uchar *, device bfloat *,
                                   device coherent(device) float *, device atomic_uint *, device bfloat *,
                                   constant GgufDecodeParams &, uint3, uint, uint);
 using GgufDecodeInt8GateUpKernel = void(device char *, device uchar *, device uchar *, device uchar *, device uchar *,
@@ -620,12 +760,8 @@ using GgufDecodeInt8FusedKernel = void(device char *, device uchar *, device uch
                                        device uchar *, device uchar *, device uchar *, device uchar *, device uchar *,
                                        device bfloat *, device coherent(device) float *, device atomic_uint *,
                                        constant GgufDecodeFusedParams &, uint3, uint, uint);
-#define GGUF_DECODE_INT8(F, f, R, ep, Ep, Out)                                                                     \
-  template [[host_name("gguf_decode_int8_" #f "_m" #R "_" #ep)]] kernel GgufDecodeInt8Kernel<Out>                  \
-      gguf_decode_int8<F, R, Ep, Out>;
 #define GGUF_DECODE_INT8_ROWS(F, f, R)                                                                             \
-  GGUF_DECODE_INT8(F, f, R, a, EpNone, bfloat) GGUF_DECODE_INT8(F, f, R, r, EpResidual, bfloat)                    \
-  GGUF_DECODE_INT8(F, f, R, g, EpUpWithGate, bfloat) GGUF_DECODE_INT8(F, f, R, a_f32, EpNone, float)               \
+  template [[host_name("gguf_decode_int8_" #f "_m" #R)]] kernel GgufDecodeInt8Kernel gguf_decode_int8<F, R>;       \
   template [[host_name("gguf_decode_int8_" #f "_m" #R "_gate_up")]] kernel GgufDecodeInt8GateUpKernel              \
       gguf_decode_int8_gate_up<F, R>;                                                                              \
   template [[host_name("gguf_decode_int8_" #f "_fused_m" #R)]] kernel GgufDecodeInt8FusedKernel                    \
@@ -635,7 +771,6 @@ using GgufDecodeInt8FusedKernel = void(device char *, device uchar *, device uch
 GGUF_DECODE_INT8_FORMAT(FmtPQ20, pq20)
 #undef GGUF_DECODE_INT8_FORMAT
 #undef GGUF_DECODE_INT8_ROWS
-#undef GGUF_DECODE_INT8
 #undef GGUF_SEGMENT_OF
 #undef GGUF_SEGMENT_PLANE
 #undef GGUF_SEGMENT_INDEX

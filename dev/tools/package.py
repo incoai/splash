@@ -25,7 +25,9 @@ INSTALL_FILES = (
     "clients.py",
     "paths.py",
     "models.py",
+    "components.py",
     "hub.py",
+    "delta.py",
     "families.py",
     "assembly.py",
     "upstream.py",
@@ -65,6 +67,8 @@ SERVER_FILES = (
     "images.py",
     "documents.py",
     "document_worker.py",
+    "videos.py",
+    "video_worker.py",
     "http_security.py",
     "connections.py",
     "origins.py",
@@ -151,9 +155,10 @@ def python_distribution():
     return cached
 
 
-def stage_runtime(destination, version):
+def stage_runtime(destination, version, checkout=None):
     """Copy the allowlisted files Splash ships into destination and write its
-    release.json."""
+    release.json: version and, for the command line's archive, checkout, the
+    commit and state of the checkout it is built from (main)."""
     for folder, names in (*SOURCE_FOLDERS, ("engine", ENGINE_FILES)):
         (destination / folder).mkdir()
         source = ROOT / ("build" if folder == "engine" else folder)
@@ -165,25 +170,29 @@ def stage_runtime(destination, version):
     for name in LICENSE_FILES:
         shutil.copy2(ROOT / name, destination / name)
     (destination / "release.json").write_text(
-        json.dumps({"version": version}, indent=2) + "\n"
+        json.dumps({"version": version, **(checkout or {})}, indent=2) + "\n"
     )
 
 
-def build_runtime(destination, version):
+def build_runtime(destination, version, checkout=None):
     """Build the complete runtime in destination, an empty directory: the
-    files stage_runtime copies and the standalone Python with
+    files stage_runtime copies, with checkout, and the standalone Python with
     install/requirements.txt, smoke-tested in place, and its bytecode. The
     release archive and Splash.app (package_app.py) ship this tree as it is:
     it holds no console script, and the runtime, which runs with
     PYTHONDONTWRITEBYTECODE=1, writes nothing into it."""
     distribution = python_distribution()
-    stage_runtime(destination, version)
+    stage_runtime(destination, version, checkout)
     with tarfile.open(distribution) as python:
         python.extractall(destination, filter="data")
     python = destination / "python/bin/python3"
+    # Without the build Mac's user site-packages, which the standalone Python
+    # reads: pip would take a pinned version it found there for installed and
+    # leave it out of the stage.
     subprocess.run(
         [
             str(python),
+            "-s",
             "-m",
             "pip",
             "install",
@@ -201,17 +210,20 @@ def build_runtime(destination, version):
     subprocess.run(
         [str(python), "-I", "-B", "-c", SMOKE_IMPORTS], cwd=destination, check=True
     )
-    # The server's entry point as the launcher starts it, which the
-    # import above does not run. Not isolated: -I would ignore PYTHONPATH.
+    # The server's entry point as the launcher starts it, which the import
+    # above does not run, and the launcher as the commands start it. -s
+    # keeps the build Mac's user site-packages from standing in for the
+    # stage's pins, as PYTHONNOUSERSITE=1 and -s do when Splash runs them.
+    # Not isolated: -I would ignore PYTHONPATH.
     subprocess.run(
-        [str(python), "-B", "-P", "-m", "server.server", "--help"],
+        [str(python), "-B", "-s", "-P", "-m", "server.server", "--help"],
         cwd=destination,
         env={**os.environ, "PYTHONPATH": str(destination)},
         check=True,
         stdout=subprocess.DEVNULL,
     )
     subprocess.run(
-        [str(python), "-B", str(destination / "install/launcher.py"), "--help"],
+        [str(python), "-B", "-s", str(destination / "install/launcher.py"), "--help"],
         cwd=destination,
         check=True,
     )
@@ -264,6 +276,9 @@ def formula(version, url, checksum, macos_min):
         escaped = text.replace("\\", "\\\\").replace('"', '\\"').replace("#{", "\\#{")
         return '"' + escaped + '"'
 
+    # The command runs the launcher as install.sh's does, with -s: the
+    # bundled Python reads the user's site-packages ahead of its own
+    # (launcher.serve).
     return f"""class SplashMacOSRequirement < Requirement
   fatal true
   satisfy(build_env: false) {{ OS.mac? && MacOS.full_version >= {quote(macos_min)} }}
@@ -289,7 +304,7 @@ class Splash < Formula
     (bin/"splash").write <<~SH
       #!/bin/sh
       export PYTHONDONTWRITEBYTECODE=1
-      exec "#{{opt_libexec}}/python/bin/python3" -u "#{{opt_libexec}}/install/launcher.py" "$@"
+      exec "#{{opt_libexec}}/python/bin/python3" -s -u "#{{opt_libexec}}/install/launcher.py" "$@"
     SH
     chmod 0755, bin/"splash"
     zsh_completion.install_symlink libexec/"install/completions/_splash"
@@ -328,16 +343,35 @@ def main(argv=None):
     archive = dist / f"{name}.tar.gz"
     if archive.exists():
         parser.error(f"release already exists: {archive}")
+
+    def git(*arguments):
+        return subprocess.run(
+            ["git", *arguments], cwd=ROOT, check=True, capture_output=True, text=True
+        ).stdout.strip()
+
+    # The commit the archive is built from and whether its checkout was clean,
+    # untracked files included, which the Makefile's wildcards build, whatever
+    # status.showUntrackedFiles says: make release-app carries only an archive
+    # built from a clean checkout of the commit it makes the app of
+    # (release_app.command_line).
+    checkout = {
+        "commit": git("rev-parse", "HEAD"),
+        "clean": not git("status", "--porcelain", "--untracked-files=normal"),
+    }
     with tempfile.TemporaryDirectory(prefix=".package-", dir=dist) as temporary:
         stage = Path(temporary) / name
         stage.mkdir()
-        build_runtime(stage, args.version)
+        build_runtime(stage, args.version, checkout)
         temporary_archive = Path(temporary) / archive.name
         with tarfile.open(temporary_archive, "w:gz") as release:
             release.add(stage, arcname=name)
+        # An earlier release may still have a hard link to the checksum.
+        # Replace both files by name so that its copies keep their bytes.
+        checksum = digest(temporary_archive)
+        sidecar = Path(temporary) / f"{archive.name}.sha256"
+        sidecar.write_text(checksum + "\n")
         temporary_archive.replace(archive)
-    checksum = digest(archive)
-    archive.with_suffix(archive.suffix + ".sha256").write_text(checksum + "\n")
+        sidecar.replace(dist / sidecar.name)
     url = (
         args.url
         or f"https://github.com/{REPOSITORY}/releases/download/{args.version}/{archive.name}"

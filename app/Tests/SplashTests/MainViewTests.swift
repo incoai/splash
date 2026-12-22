@@ -75,6 +75,7 @@ struct MainViewTests {
         #expect(state.serverTitle == name)
         #expect(state.server.warmup == ServeRecord.Warmup(steps_done: 3, steps: 10))
         #expect(state.status == "\(state.displayName(of: model)) · Warming up · 3 of 10")
+        #expect(state.announcement == state.status)
         #expect(state.serverStatus.note == Server.Step.warming.note)
         server.signal("warm")
         try await waitFor(state.server.phase == .ready)

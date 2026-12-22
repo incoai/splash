@@ -4,6 +4,7 @@
 // would a real installation's, and the volumes their SSD caches find.
 
 #include "GgufFixtures.hpp"
+#include "MuseGlimmerFixtures.hpp"
 #include "TestCheckpoint.hpp"
 #include "TestFiles.hpp"
 #include "TestGguf.hpp"
@@ -38,7 +39,7 @@ struct PlannedModel final {
   ops::VisionLayout vision;
 };
 
-// Its draft's attention heads are `draftHeads`, the incoai drafts' by default.
+// Its draft's attention heads are `draftHeads`, 32 over 8 by default.
 inline PlannedModel plannedModel(model::DraftAttentionHeads draftHeads = {}) {
   PlannedModel result;
   model::Qwen3_8Layout &target = result.target;
@@ -48,10 +49,12 @@ inline PlannedModel plannedModel(model::DraftAttentionHeads draftHeads = {}) {
   target.stopTokens = {1022, 1023};
   // Not the Qwen tokenizer's 248,320 tokens: its draft proposes from all of them.
   target.draftVocabulary = {};
+  target.narrowDraftVocabulary = {};
   target.intermediateSize = 1024;
   constexpr std::array<uint32_t, 2> draftReads{1, 3};
   result.draft =
-      model::draftLayout(target.hiddenSize, target.vocabularySize, 2, 1024, 10'000'000.0F, draftReads, draftHeads);
+      model::draftLayout(target.hiddenSize, target.vocabularySize, 2, 1024, 10'000'000.0F, draftReads, draftHeads,
+                         target.rmsEpsilon);
   ops::VisionLayout &vision = result.vision;
   vision.depth = 2;
   vision.hiddenSize = 128;
@@ -67,13 +70,14 @@ inline PlannedModel plannedModel(model::DraftAttentionHeads draftHeads = {}) {
 }
 
 // A model under root whose weights load, which nothing but the host
-// refuses: `name` names its descriptor and build, and its draft's attention
-// heads are `draftHeads`.
+// refuses: `name` names its descriptor and build, its draft's attention heads
+// are `draftHeads` and its weights `fill`.
 inline engine::RuntimeResourcesConfig loadableConfig(const char *metallibPath, const std::filesystem::path &root,
                                                      const std::string &name,
-                                                     model::DraftAttentionHeads draftHeads = {}) {
+                                                     model::DraftAttentionHeads draftHeads = {},
+                                                     SyntheticFill fill = SyntheticFill::Zeros) {
   const PlannedModel planned = plannedModel(draftHeads);
-  static_cast<void>(test::writeSyntheticModel(root, planned.target, planned.draft, planned.vision));
+  static_cast<void>(test::writeSyntheticModel(root, planned.target, planned.draft, planned.vision, fill));
   engine::RuntimeResourcesConfig config;
   config.metallibPath = metallibPath;
   config.modelRoot = root;
@@ -115,16 +119,18 @@ inline constexpr uint32_t kMoeLayers = 8;
 // vision tower beside kMoeLayers layers of Qwen3.6-35B-A3B's geometry, each
 // with kMoeExperts routed experts, eight a token. Its experts above their
 // smallest store, a layer's, take more than the arenas of its prefill groups
-// and the first 64K tokens of its KV.
-inline engine::RuntimeResourcesConfig moeConfig(const char *metallibPath, const std::filesystem::path &root) {
+// and the first 64K tokens of its KV. Its weights are `fill`.
+inline engine::RuntimeResourcesConfig moeConfig(const char *metallibPath, const std::filesystem::path &root,
+                                                SyntheticFill fill = SyntheticFill::Zeros) {
   const PlannedModel planned = plannedModel();
   model::Qwen3_6MoeLayout target;
   target.layers = kMoeLayers;
   target.vocabularySize = planned.target.vocabularySize;
   target.stopTokens = planned.target.stopTokens;
   target.draftVocabulary = planned.target.draftVocabulary;
+  target.narrowDraftVocabulary = planned.target.narrowDraftVocabulary;
   target.experts = kMoeExperts;
-  static_cast<void>(test::writeSyntheticModel(root, target, planned.draft, planned.vision));
+  static_cast<void>(test::writeSyntheticModel(root, target, planned.draft, planned.vision, fill));
   engine::RuntimeResourcesConfig config;
   config.metallibPath = metallibPath;
   config.modelRoot = root;
@@ -156,6 +162,7 @@ inline engine::RuntimeResourcesConfig flashNextConfig(const char *metallibPath, 
   target.stopTokens = {250, 251};
   // Not the Qwen tokenizer's 248,320 tokens: its draft proposes from all of them.
   target.draftVocabulary = {};
+  target.narrowDraftVocabulary = {};
   target.pleEosToken = 250;
   target.pleImageToken = 253;
   target.experts = 4;
@@ -184,7 +191,8 @@ inline engine::RuntimeResourcesConfig flashNextConfig(const char *metallibPath, 
                   test::gguf::file(keys, gguf_fixtures::targetTensors(target, types, pleRows)));
   constexpr std::array<uint32_t, 4> draftReads{1, 3, 5, 7};
   const model::DFlashDraftLayout draft =
-      model::draftLayout(target.hiddenSize, target.vocabularySize, 1, 512, 1'000'000.0F, draftReads);
+      model::draftLayout(target.hiddenSize, target.vocabularySize, 1, 512, 1'000'000.0F, draftReads, {},
+                         target.rmsEpsilon);
   test::writeSyntheticShard(root / "draft" / "model.safetensors", test::draftTensors(draft));
   engine::RuntimeResourcesConfig config;
   config.metallibPath = metallibPath;
@@ -194,6 +202,44 @@ inline engine::RuntimeResourcesConfig flashNextConfig(const char *metallibPath, 
                                             model::VisionSource::None);
   config.model.sourceIdentity = "synthetic";
   config.buildId = "flash-next-test";
+  config.hostMemory = [] {
+    return std::optional<engine::HostMemory>(engine::HostMemory{64 * engine::kGiB, 64 * engine::kGiB});
+  };
+  return config;
+}
+
+// A Muse Glimmer model under root whose weights load: a GGUF of its family's
+// tensors (gguf_fixtures::museGlimmerTensors) with its attention's heads and
+// window, which its kernels are compiled for, but the planned model's hidden
+// state of 2048 values, which a compiled draft attention takes, a vocabulary
+// of 1024 tokens and four layers, the last of them its full attention
+// without RoPE, and a draft of two layers that reads two of them; no vision
+// tower. Its weights are `fill`: zeros, or for Hashed the GGUF's random
+// values of bounded scales (gguf_fixtures::museGlimmerRandomTensors) and the
+// draft's hashed ones.
+inline engine::RuntimeResourcesConfig museGlimmerConfig(const char *metallibPath, const std::filesystem::path &root,
+                                                        SyntheticFill fill = SyntheticFill::Zeros) {
+  const model::MuseGlimmerLayout target = gguf_fixtures::museGlimmerLayout(2048, 1024, 1024);
+  std::filesystem::create_directories(root / "target");
+  const gguf_fixtures::TensorTypes types = gguf_fixtures::museGlimmerTypes();
+  gguf_fixtures::writeMuseGlimmerGguf(root / "target" / "model.gguf",
+                                      fill == SyntheticFill::Hashed
+                                          ? gguf_fixtures::museGlimmerRandomTensors(target, types, 2400)
+                                          : gguf_fixtures::museGlimmerTensors(target, types),
+                                      target);
+  constexpr std::array<uint32_t, 2> draftReads{1, 3};
+  const model::DFlashDraftLayout draft =
+      model::draftLayout(target.hiddenSize, target.vocabularySize, 2, 1024, target.rotaryTheta, draftReads, {},
+                         target.rmsEpsilon);
+  test::writeSyntheticShard(root / "draft" / "model.safetensors", test::draftTensors(draft), fill);
+  engine::RuntimeResourcesConfig config;
+  config.metallibPath = metallibPath;
+  config.modelRoot = root;
+  config.model = model::makeModelDescriptor("muse-glimmer-test", target, draft,
+                                            ops::visionLayout(target.visionTower, target.hiddenSize),
+                                            model::TargetSource::Gguf, model::VisionSource::None);
+  config.model.sourceIdentity = "synthetic";
+  config.buildId = "muse-glimmer-test";
   config.hostMemory = [] {
     return std::optional<engine::HostMemory>(engine::HostMemory{64 * engine::kGiB, 64 * engine::kGiB});
   };

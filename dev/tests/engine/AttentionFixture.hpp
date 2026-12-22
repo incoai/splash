@@ -2,10 +2,13 @@
 
 #include "HostKvExtents.hpp"
 #include "LinearNumerics.hpp"
+#include "Nvfp4PageFormatReference.hpp"
+#include "Q4PageFormatReference.hpp"
 #include "metal/CommandGraph.hpp"
 #include "metal/MetalBackend.hpp"
 #include "metal/abi/KvExtent.h"
 #include "ops/ExecutionPlans.hpp"
+#include "ops/LaneTable.hpp"
 #include "ops/PagedAttention.hpp"
 
 #include <algorithm>
@@ -60,18 +63,19 @@ struct AttentionFixtureGeometry final {
 };
 
 // The sizes of one fixture: `lanes` lanes of `rows` rows after their
-// histories, the pool that holds their pages, and the one 16 KiB-aligned
-// shared allocation that holds the pool's extents and, after them, the
-// tensors.
+// histories, of which the command's layout gives lane l laneRows[l], as a
+// decode step's selector gives a lane the rows it earns of the step's cap;
+// the pool that holds their pages, and the one 16 KiB-aligned shared
+// allocation that holds the pool's extents and, after them, the tensors.
 struct AttentionFixturePlan final {
   static constexpr uint32_t kMaximumLanes = SPLASH_MAXIMUM_BATCH_WIDTH;
   static constexpr uint64_t kAlignment = 16 * 1024;
   // Sinks: an F32 per query head, which a geometry with learned sinks adds.
   // Layout: each lane's rows of the command (SplashLaneRows,
-  // ops::AttentionRows). Table0 is lane 0's page table; every other lane's
-  // follows it.
+  // ops::AttentionRows), and Splits a decode step's splits as the device lists
+  // them. Table0 is lane 0's page table; every other lane's follows it.
   enum class Tensor : uint32_t {
-    Queries, Packed, Output, Partials, Statistics, Sinks, Layout,
+    Queries, Packed, Output, Partials, Statistics, Sinks, Layout, Splits,
     Table0, Count = Table0 + kMaximumLanes
   };
   using Histories = std::array<uint32_t, kMaximumLanes>;
@@ -80,6 +84,7 @@ struct AttentionFixturePlan final {
   AttentionFixtureGeometry geometry;
   uint32_t lanes = 0;
   uint32_t rows = 0;
+  std::array<uint32_t, kMaximumLanes> laneRows{};
   // A lane's staged query rows: whole pages.
   uint32_t stride = 0;
   Histories histories{};
@@ -122,11 +127,13 @@ struct AttentionFixturePlan final {
   }
 
   // Scratch is the caller's: the largest workspace of the attention plans
-  // it encodes.
+  // it encodes. The lanes hold the rows of `laneRows`, over again past its
+  // end, or with none given all of `rows`.
   [[nodiscard]] static AttentionFixturePlan make(AttentionShape shape, uint32_t lanes,
                                                  uint32_t rows, const Histories &histories,
                                                  ops::AttentionWorkspace scratch,
-                                                 AttentionFixtureGeometry geometry) {
+                                                 AttentionFixtureGeometry geometry,
+                                                 std::span<const uint32_t> laneRows = {}) {
     AttentionFixturePlan plan;
     plan.shape = shape;
     plan.geometry = geometry;
@@ -134,6 +141,11 @@ struct AttentionFixturePlan final {
     plan.rows = rows;
     plan.histories = histories;
     plan.pages = pagesOf(lanes, rows, histories);
+    for (uint32_t lane = 0; lane < lanes; ++lane) {
+      plan.laneRows[lane] = laneRows.empty() ? rows : laneRows[lane % laneRows.size()];
+      if (!plan.laneRows[lane] || plan.laneRows[lane] > rows)
+        throw std::invalid_argument("an attention fixture's lane holds no row, or more than its rows");
+    }
     plan.poolPages = poolPagesFor(plan.pages);
     const kv::Layout pool = plan.poolLayout();
     if (!pool.valid() ||
@@ -161,6 +173,7 @@ struct AttentionFixturePlan final {
     plan.size(Tensor::Statistics, scratch.statisticsBytes);
     plan.size(Tensor::Sinks, uint64_t{shape.queryHeads} * sizeof(float));
     plan.size(Tensor::Layout, uint64_t{kMaximumLanes} * sizeof(SplashLaneRows));
+    plan.size(Tensor::Splits, sizeof(SplashAttentionSplits));
     plan.bytes = aligned(plan.poolBytes);
     for (uint64_t size : plan.sizes) {
       const uint64_t allocation = aligned(size);
@@ -200,8 +213,8 @@ private:
 // A fixture's extents start its one allocation and its tensors are views of
 // the rest; kernels reach the extents only through the lanes' page tables, so
 // the allocation is addressed (metal::BufferReach), and each table names it
-// (HostKvExtents::reachThrough). Lanes past the plan's lanes bind lane 0's page table, as the
-// runtime's padded lanes do.
+// (HostKvExtents::reachThrough). The attention reaches the plan's lanes'
+// page tables through one lane table.
 class AttentionFixture final {
 public:
   using Tensor = AttentionFixturePlan::Tensor;
@@ -221,14 +234,14 @@ public:
       offset += AttentionFixturePlan::aligned(plan_.sizes[index]);
     }
     uint32_t firstPage = 0;
+    std::vector<metal::MetalBuffer> tables;
     for (uint32_t lane = 0; lane < plan_.lanes; ++lane) {
       for (uint32_t page = 0; page < plan_.pages[lane]; ++page)
         pageIds_[lane].push_back((2 * (firstPage + page) + 1) % plan_.poolPages);
       firstPage += plan_.pages[lane];
-      tables_[lane] = buffer(AttentionFixturePlan::table(lane));
+      tables.push_back(buffer(AttentionFixturePlan::table(lane)));
     }
-    for (uint32_t lane = plan_.lanes; lane < AttentionFixturePlan::kMaximumLanes; ++lane)
-      tables_[lane] = tables_[0];
+    tables_ = ops::laneTable({tables});
   }
 
   // Zeroes the allocation, then writes the page tables, the lanes' layout,
@@ -239,11 +252,12 @@ public:
   bool fill(const std::function<bool()> &stop = {}) {
     std::memset(base_.contents(), 0, plan_.bytes);
     auto *layout = data<SplashLaneRows>(Tensor::Layout);
-    for (uint32_t lane = 0; lane < plan_.lanes; ++lane) layout[lane] = {lane * plan_.rows, plan_.rows};
+    for (uint32_t lane = 0, first = 0; lane < plan_.lanes; first += plan_.laneRows[lane++])
+      layout[lane] = {first, plan_.laneRows[lane]};
     auto *queries = data<uint16_t>(Tensor::Queries);
     const uint32_t dimensions = plan_.shape.headDimension;
     for (uint32_t lane = 0; lane < plan_.lanes; ++lane) {
-      pages_.writeTable(pageIds_[lane], tables_[lane]);
+      pages_.writeTable(pageIds_[lane], (*tables_)[lane]);
       for (uint32_t token = 0; token < plan_.histories[lane] + plan_.rows; ++token) {
         if (token % 256 == 0 && stop && stop()) return false;
         for (uint32_t head = 0; head < plan_.shape.kvHeads; ++head) {
@@ -255,7 +269,8 @@ public:
             return int((uint64_t{token} * 53 + head * 79 + d * 29 +
                         uint64_t{token} * d * 5 + lane * 19) % 255) - 127;
           };
-          if (plan_.shape.format == kv::Format::Int8) {
+          switch (plan_.shape.format) {
+          case kv::Format::Int8: {
             *scale(lane, SPLASH_KV_KEY_SCALES, head, token) = 0.006f;
             *scale(lane, SPLASH_KV_VALUE_SCALES, head, token) = 0.007f;
             auto *keys = keyRow<int8_t>(lane, head, token);
@@ -263,12 +278,44 @@ public:
               keys[d] = key(d);
               *valueOf<int8_t>(lane, head, token, d) = value(d);
             }
-          } else {
+            break;
+          }
+          case kv::Format::BFloat16: {
             auto *keys = keyRow<uint16_t>(lane, head, token);
             for (uint32_t d = 0; d < dimensions; ++d) {
               keys[d] = floatToBf16(key(d) * 0.006f);
               *valueOf<uint16_t>(lane, head, token, d) = floatToBf16(value(d) * 0.007f);
             }
+            break;
+          }
+          case kv::Format::Q4: {
+            std::array<float, q4::kWidth> keys, values;
+            for (uint32_t d = 0; d < q4::kWidth; ++d) {
+              keys[d] = bf16ToFloat(floatToBf16(key(d) * 0.006f));
+              values[d] = bf16ToFloat(floatToBf16(value(d) * 0.007f));
+            }
+            const auto row = [&](uint32_t tensor) {
+              return q4::row(pages_, plan_.geometry.layer, tensor, page(lane, token), head, token % kv::kPageTokens);
+            };
+            q4::Encoded(keys).store(row(SPLASH_KV_KEYS));
+            q4::Encoded(values).store(row(SPLASH_KV_VALUES));
+            break;
+          }
+          case kv::Format::Nvfp4: {
+            // BF16's values, as their pages' blocks store them.
+            std::vector<float> keys(dimensions), values(dimensions);
+            for (uint32_t d = 0; d < dimensions; ++d) {
+              keys[d] = bf16ToFloat(floatToBf16(key(d) * 0.006f));
+              values[d] = bf16ToFloat(floatToBf16(value(d) * 0.007f));
+            }
+            const auto row = [&](uint32_t tensor) {
+              return pages_.row<uint8_t>(plan_.geometry.layer, tensor, page(lane, token), head,
+                                         token % kv::kPageTokens);
+            };
+            nvfp4::storeRow(keys, row(SPLASH_KV_KEYS), row(SPLASH_KV_KEY_SCALES));
+            nvfp4::storeRow(values, row(SPLASH_KV_VALUES), row(SPLASH_KV_VALUE_SCALES));
+            break;
+          }
           }
         }
       }
@@ -295,41 +342,60 @@ public:
                                                       plan_.pages[lane]);
     return chunks;
   }
-  // The command's rows: each lane's rows after the lanes before it.
+  // The command's rows, at most: each lane's after the lanes' before it.
   [[nodiscard]] ops::AttentionRows rows() const {
-    return {buffer(Tensor::Layout), plan_.lanes * plan_.rows};
+    return {buffer(Tensor::Layout), plan_.lanes * plan_.rows, {}, buffer(Tensor::Splits)};
   }
   // The workspace the fixture holds, which a plan's dispatches must fit.
   [[nodiscard]] ops::AttentionWorkspace workspace() const noexcept {
     return {plan_.sizes[static_cast<size_t>(Tensor::Partials)], plan_.sizes[static_cast<size_t>(Tensor::Statistics)]};
   }
-  // The plan of every lane's rows on `plans`' device.
-  [[nodiscard]] ops::AttentionPlan attentionPlan(const ops::ExecutionPlans &plans) const {
+  // The plan of every lane's rows on `plans`' device: a decode step's lanes,
+  // or a prompt chunk's sequences.
+  [[nodiscard]] ops::AttentionPlan attentionPlan(const ops::ExecutionPlans &plans, ops::StepKind step) const {
     const auto chunks = sequences();
     return plans.attention(std::span(chunks).first(plan_.lanes), plan_.shape.queryHeads, plan_.layout(), workspace(),
-                           plan_.shape.variant);
+                           step, plan_.shape.variant);
+  }
+
+  // The device's list of the splits of a plan that leaves them to it, which
+  // every layer that runs the plan reads: before the first one's attention.
+  void addStepSplits(metal::CommandGraph &graph, const ops::AttentionPlan &attention) const {
+    if (attention.stepSplits()) ops::PagedAttention::addStepSplits(graph, attention, rows());
+  }
+  // The splits of each tile, or part of one, of every lane as `attention`
+  // plans them, or as the device listed them last.
+  [[nodiscard]] std::vector<uint32_t> laneSplits(const ops::AttentionPlan &attention) const {
+    std::vector<uint32_t> splits;
+    for (uint32_t lane = 0; lane < plan_.lanes; ++lane)
+      splits.push_back(attention.stepSplits() ? data<SplashAttentionSplits>(Tensor::Splits)->split_count[lane]
+                                              : attention.sequences()[lane].splits);
+    return splits;
   }
 
   // The attention of every lane's rows, encoded as the runtime encodes a
   // command's sequences after their q/k projection, through block lists
   // (sparse plans) when `blocks` has them: lane l's tiles from list
-  // blocks.list + l x laneLists on, by default the lists of its tiles.
+  // blocks.list + l x laneLists on, by default the lists of its rows' tiles'
+  // parts (kv::attentionLists).
   void addGraph(metal::CommandGraph &graph, const ops::AttentionPlan &attention,
                 const ops::AttentionBlocks &blocks = {}, uint32_t laneLists = 0) const {
     const auto chunks = sequences();
     const std::span<const kv::ChunkedPrefillParams> lanes = std::span(chunks).first(plan_.lanes);
     std::array<ops::AttentionHistory, AttentionFixturePlan::kMaximumLanes> histories{};
     for (uint32_t lane = 0; lane < plan_.lanes; ++lane) {
-      histories[lane] = {layer_, tables_[lane], blocks};
-      if (blocks.stride) histories[lane].blocks.list += lane * (laneLists ? laneLists : kv::attentionTiles(plan_.rows));
+      histories[lane] = {layer_, blocks};
+      if (blocks.stride) histories[lane].blocks.list += lane * (laneLists ? laneLists : kv::attentionLists(plan_.rows));
     }
     (void)ops::PagedAttention::addAttention(graph, attention, buffer(Tensor::Queries), buffer(Tensor::Partials),
-                                            buffer(Tensor::Statistics), lanes, std::span(histories).first(plan_.lanes),
-                                            rows(), {buffer(Tensor::Packed), buffer(Tensor::Output)},
-                                            sinks(attention.sinks));
+                                            buffer(Tensor::Statistics), lanes, tables_,
+                                            std::span(histories).first(plan_.lanes), rows(),
+                                            {buffer(Tensor::Packed), buffer(Tensor::Output)}, sinks(attention.sinks));
   }
 
   [[nodiscard]] const AttentionFixturePlan &plan() const noexcept { return plan_; }
+  // The plan's lanes' page tables, a lane table.
+  [[nodiscard]] const ops::LaneTable &pageTables() const noexcept { return tables_; }
   [[nodiscard]] metal::MetalBuffer buffer(Tensor tensor) const {
     return buffers_[static_cast<size_t>(tensor)];
   }
@@ -376,11 +442,11 @@ private:
   SplashKvLayer layer_;
   std::array<metal::MetalBuffer, static_cast<size_t>(Tensor::Count)> buffers_{};
   std::array<std::vector<uint32_t>, AttentionFixturePlan::kMaximumLanes> pageIds_;
-  std::array<metal::MetalBuffer, AttentionFixturePlan::kMaximumLanes> tables_{};
+  ops::LaneTable tables_;
 };
 
 // Moves one block of SPLASH_ATTENTION_BLOCK_TOKENS tokens of layer `layer`,
-// every KV head's keys, values and, for INT8, their scales, from place
+// every KV head's keys, values and their scales, where its format has them, from place
 // fromPlace of page fromPage of `from` to place toPlace of page toPage of
 // `to`: extents of `layout`, whose values are token-major, so that a head's
 // block is one run of each tensor. As a page whose blocks a spilled request
@@ -392,23 +458,16 @@ inline void moveBlock(kv::Layout layout, uint32_t layer, const HostKvExtents &fr
   if (!layout.valuesTokenMajor)
     throw std::invalid_argument("a block of values in dimension order is not one run");
   constexpr uint32_t tokens = SPLASH_ATTENTION_BLOCK_TOKENS;
-  const uint64_t elementBytes = layout.format == kv::Format::Int8 ? 1 : 2;
-  const auto move = [&](uint32_t tensor, uint64_t source, uint64_t target, uint64_t bytes) {
-    std::byte *moved = from.slab<std::byte>(layer, tensor, fromPage) + source;
-    std::copy_n(moved, bytes, to.slab<std::byte>(layer, tensor, toPage) + target);
-    std::for_each_n(moved, bytes, [](std::byte &byte) { byte = ~byte; });
-  };
-  for (uint32_t head = 0; head < layout.kvHeads; ++head) {
-    // Token-major values sit where keys do (HostKvExtents::valueElement).
-    for (const uint32_t tensor : {SPLASH_KV_KEYS, SPLASH_KV_VALUES})
-      move(tensor, splash_kv_key_element(head, fromPlace * tokens, 0, layout.headDimension) * elementBytes,
-           splash_kv_key_element(head, toPlace * tokens, 0, layout.headDimension) * elementBytes,
-           uint64_t{tokens} * layout.headDimension * elementBytes);
-    if (layout.format == kv::Format::Int8)
-      for (const uint32_t tensor : {SPLASH_KV_KEY_SCALES, SPLASH_KV_VALUE_SCALES})
-        move(tensor, splash_kv_scale_element(head, fromPlace * tokens) * sizeof(float),
-             splash_kv_scale_element(head, toPlace * tokens) * sizeof(float), tokens * sizeof(float));
-  }
+  // A block's tokens are a run of their rows in every tensor
+  // (HostKvExtents::row).
+  for (uint32_t head = 0; head < layout.kvHeads; ++head)
+    for (uint32_t tensor = SPLASH_KV_KEYS; tensor <= SPLASH_KV_VALUE_SCALES; ++tensor) {
+      const uint64_t bytes = uint64_t{tokens} * (tensor % 2 ? layout.scaleBytesPerTokenHead() : layout.dataBytesPerTokenHead());
+      if (!bytes) continue;
+      std::byte *moved = from.row<std::byte>(layer, tensor, fromPage, head, fromPlace * tokens);
+      std::copy_n(moved, bytes, to.row<std::byte>(layer, tensor, toPage, head, toPlace * tokens));
+      std::for_each_n(moved, bytes, [](std::byte &byte) { byte = ~byte; });
+    }
 }
 
 } // namespace splash::test

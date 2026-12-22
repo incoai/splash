@@ -238,7 +238,7 @@ final class Draft {
     }
 
     /// Takes `chat`'s draft into the new chat, without what the composer said of it there, as a
-    /// draft its chat's context cannot hold goes with a new chat (`AppState.newChat`). A new chat
+    /// draft the composer says to start a new chat for goes with one (`AppState.newChat`). A new chat
     /// that holds a draft of its own keeps it, and `chat` its own: neither is lost or joined.
     func carry(from chat: UUID?) {
         guard let chat, var draft = drafts[chat], drafts[nil].map(\.isEmpty) ?? true else { return }

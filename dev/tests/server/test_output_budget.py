@@ -1,5 +1,6 @@
 import json
 import unittest
+from array import array
 from unittest import mock
 
 from dev.tests.server_fixtures import (
@@ -49,7 +50,7 @@ class OutputBudgetTests(HarnessTestCase):
                 status, _, payload = harness.request("POST", path, body)
                 self.assertEqual(status, 200, payload)
                 request = runtime.requests[-1].frame
-                self.assertEqual(request.prompt_tokens, (101, 102))
+                self.assertEqual(request.prompt_tokens, array("I", (101, 102)))
                 self.assertEqual(request.logical_max_output_tokens, 8)
 
     def test_a_response_the_window_ends_finishes_as_at_its_limit(self):
@@ -160,7 +161,9 @@ class OutputBudgetTests(HarnessTestCase):
                 self.assertEqual(
                     runtime.requests[-1].frame.logical_max_output_tokens, 8
                 )
-                self.assertEqual(runtime.requests[-1].frame.prompt_tokens, (101, 102))
+                self.assertEqual(
+                    runtime.requests[-1].frame.prompt_tokens, array("I", (101, 102))
+                )
 
         # The window, not a server default, bounds a request that names no
         # limit; one that names a limit inside the window gets it as is.

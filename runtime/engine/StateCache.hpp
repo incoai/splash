@@ -61,6 +61,7 @@ public:
   StateUse(StateUse &&other) noexcept;
   StateUse &operator=(StateUse &&other) noexcept;
   ~StateUse() noexcept;
+  [[nodiscard]] uint64_t block() const noexcept { return kvBlock_; }
 
   void reset() noexcept;
 
@@ -213,6 +214,13 @@ public:
   [[nodiscard]] uint64_t bytes(uint64_t kvBlock) const noexcept;
   // A RAM copy exists.
   [[nodiscard]] bool stateResident(uint64_t kvBlock) const noexcept;
+  // The valid RAM publication while it has no landed state copy. A pin alone can outlive invalidation.
+  [[nodiscard]] uint64_t idlePublication(uint64_t block) const noexcept {
+    const auto found = entries_.find(block);
+    if (found == entries_.end() || found->second.invalid || !found->second.ram)
+      return 0;
+    return found->second.disk && !writing(block) ? 0 : found->second.publication;
+  }
   // A disk copy exists, written or being written.
   [[nodiscard]] bool onDisk(uint64_t kvBlock) const noexcept;
   // Writes a disk copy of a RAM copy from the RAM copy's own buffers, which
@@ -267,6 +275,11 @@ public:
   // A lease holds the state at this block (acquireDeepest), and with it the
   // block.
   [[nodiscard]] bool pinned(uint64_t kvBlock) const noexcept;
+  // The blocks unfinished requests resume from (inUse), and those of the
+  // states a lease holds (pinned), a pass over the states only while one
+  // does.
+  [[nodiscard]] std::vector<uint64_t> blocksInUse() const;
+  [[nodiscard]] std::vector<uint64_t> pinnedBlocks() const;
   // When the state at this block was last used; 0 without one.
   [[nodiscard]] uint64_t lastUsed(uint64_t kvBlock) const noexcept;
   // A reclaim of the state at this block writes it: it has no disk copy, is
@@ -336,6 +349,7 @@ public:
   void promote(uint64_t kvBlock, const CompositeState *source,
                std::shared_ptr<const CompositeState> state, const KvCache::TailUnits &units = {});
   void promotionSkipped() noexcept { ++promotionsSkipped_; }
+  [[nodiscard]] uint64_t writingBlock() const noexcept { return pending_ ? pending_->kvBlock : 0; }
   // The one state write is in flight; its RAM or quota returns when it lands.
   [[nodiscard]] bool writing() const noexcept { return pending_.has_value(); }
   // It writes this block's state: its disk copy has not landed.
@@ -393,6 +407,7 @@ private:
     return entry.ram ? entry.ram : entry.disk;
   }
   [[nodiscard]] Entry &entry(uint64_t kvBlock);
+  [[nodiscard]] uint64_t nextPublication();
   // The block's entry, made when it has none.
   [[nodiscard]] Entry &entryFor(uint64_t kvBlock);
   // The entry a new copy takes over, made when the block has none; a
@@ -472,6 +487,8 @@ private:
   uint64_t diskBytes_ = 0;
   uint32_t pinnedEntries_ = 0;
   uint64_t publications_ = 0;
+  // Adopted disk entries need identities too, but do not count as publications.
+  uint64_t publicationSerial_ = 0;
   mutable uint64_t reclaimVisits_ = 0;
   uint64_t evictions_ = 0;
   uint64_t checkpointEntries_ = 0;

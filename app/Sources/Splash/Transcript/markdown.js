@@ -82,8 +82,15 @@ const markdown = (() => {
       const marks = mathMarks.find(([open]) => markAt(state.src, state.pos, open));
       if (!marks) return false;
       const [open, close] = marks;
-      const end = state.src.indexOf(close, state.pos + open.length);
-      if (end <= state.pos + open.length || end + close.length > state.posMax) return false;
+      const from = state.pos + open.length;
+      // An open mark after the text's last close mark has none. Where that is, kept on the text's
+      // inline state, makes a paragraph of open marks that never close cost one search, not one
+      // through the rest of it from each.
+      const last = state.mathLast ??= {};
+      last[close] ??= state.src.lastIndexOf(close);
+      if (from > last[close]) return false;
+      const end = state.src.indexOf(close, from);
+      if (end <= from || end + close.length > state.posMax) return false;
       if (!markAt(state.src, end, close)) return false;
       if (!silent) state.push('math_inline', 'code', 0).content = state.src.slice(state.pos, end + close.length);
       state.pos = end + close.length;

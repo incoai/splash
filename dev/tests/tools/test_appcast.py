@@ -170,6 +170,22 @@ class AppcastTests(unittest.TestCase):
             [f"{tool}/generate_appcast", "--ed-key-file", "/keys/release", *options],
         )
 
+    def test_the_keychains_release_key_is_found_without_reading_it(self):
+        # By the item generate_appcast reads, and with neither -g nor -w,
+        # which would read the key.
+        for status, held in ((0, True), (44, False)):
+            with mock.patch.object(
+                appcast.subprocess,
+                "run",
+                return_value=subprocess.CompletedProcess([], status),
+            ) as run:
+                self.assertEqual(appcast.keychain_holds_key(), held)
+            self.assertEqual(
+                run.call_args.args[0],
+                ["security", "find-generic-password"]
+                + ["-s", "https://sparkle-project.org", "-a", "ai.inco.splash"],
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

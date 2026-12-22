@@ -88,14 +88,17 @@ final class ChildProcess: @unchecked Sendable {
 
     /// Stops the program as a terminal stops a job: `signal` to its process group, once, as a
     /// second one could cut what the first lets it finish; SIGKILL to the group if the program
-    /// still runs `killAfter` later.
+    /// still runs `killAfter` later. That delay is counted while the Mac is awake, as the server
+    /// and the engine count the stops it is to hold (runtime/AwakeClock.hpp): counted across a
+    /// sleep that outlasts the rest of it, it would run out as the Mac wakes and cut a stop they
+    /// still had time for.
     @MainActor
     func stop(_ signal: Int32, killAfter: Duration) {
         guard !stopping, !ended else { return }
         stopping = true
         killpg(pid, signal)
         Task { @MainActor [self] in
-            try? await Task.sleep(for: killAfter)
+            try? await Task.sleep(for: killAfter, clock: .suspending)
             if !ended { killpg(pid, SIGKILL) }
         }
     }
@@ -313,13 +316,14 @@ func processArguments(_ pid: pid_t) -> [String]? {
 
 /// Stops the process group `pid` leads, as `ChildProcess.stop` does, when this app no longer
 /// holds it: `signal`, then SIGKILL if it still runs `killAfter` later; returns once its leader
-/// has ended, or 10 s after the SIGKILL.
+/// has ended, or 10 s after the SIGKILL. Both are counted while the Mac is awake, as there.
 func stopProcessGroup(_ pid: pid_t, with signal: Int32, killAfter: Duration) async {
     killpg(pid, signal)
-    let killAt = ContinuousClock.now + killAfter
+    let clock = SuspendingClock()
+    let killAt = clock.now + killAfter
     var killed = false
-    while kill(pid, 0) == 0, ContinuousClock.now < killAt + .seconds(10) {
-        if !killed, ContinuousClock.now >= killAt {
+    while kill(pid, 0) == 0, clock.now < killAt + .seconds(10) {
+        if !killed, clock.now >= killAt {
             killpg(pid, SIGKILL)
             killed = true
         }
