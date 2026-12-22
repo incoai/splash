@@ -1,8 +1,8 @@
 #include "model/GgufPreparation.hpp"
 
+#include "Bfloat16.hpp"
 #include "metal/abi/Gguf.h"
 #include "metal/abi/GgufRepack.h"
-#include "model/Bfloat16.hpp"
 #include "model/GgufImageLayout.hpp"
 #include "model/WeightImages.hpp"
 
@@ -34,6 +34,13 @@ static_assert(kGgufRepackStagingBytes <= std::numeric_limits<uint32_t>::max());
 uint64_t sourceRow(const gguf::TensorRows &rows, uint64_t row) {
   const gguf::RowOrder &order = rows.order;
   if (order.reversed) return rows.first + rows.rows - 1 - row;
+  // A head's first rows are its pairs' firsts, the source's even rows, and
+  // the rest their seconds, its odd ones.
+  if (const uint64_t head = order.pairedHeadRows) {
+    if (head % 2 || rows.rows % head) throw GgufError("invalid weight row permutation");
+    const uint64_t at = row % head, half = head / 2;
+    return rows.first + row - at + (at < half ? 2 * at : 2 * (at - half) + 1);
+  }
   if (row < order.from) return rows.first + row;
   if (!order.headRows || !order.keyHeads || !order.valueHeadsPerKey)
     throw GgufError("invalid weight row permutation");
@@ -58,15 +65,16 @@ void requireRange(uint64_t offset, uint64_t bytes, uint64_t available) {
 
 // How readRows reads a tensor's rows: as stored, or as its format's native
 // rows, which it builds from a quantized safetensors tensor's tensors (an
-// integer one's, into a zero-point format, as its layout stores them), from
-// a GGUF's NVFP4 rows, by quantizing a draft's BF16 weight (into af4g64),
-// from a tensor of BF16 or F16 values, a GGUF's or a checkpoint's (into
-// Q8_0, or exactly into MXFP8), or from E4M3 values and their tensor scale
-// (into BF16 rows as stored).
+// integer one's, into a zero-point format, as its layout stores them; a
+// fractional_q4 one's, into Q4_K), from a GGUF's NVFP4 rows, by quantizing a
+// draft's BF16 weight (into af4g64), from a tensor of BF16 or F16 values, a
+// GGUF's or a checkpoint's (into Q8_0, or exactly into MXFP8), or from E4M3
+// values and their tensor scale (into BF16 rows as stored).
 enum class RowReader : uint8_t {
-  Stored, Safetensors, Integer, GgufNvfp4, QuantizedBfloat16, QuantizedFloat16, ScaledFloat8
+  Stored, Safetensors, Integer, Fractional, GgufNvfp4, QuantizedBfloat16, QuantizedFloat16, ScaledFloat8
 };
 RowReader rowReader(const gguf::TensorRows &rows) {
+  if (rows.safetensors.offsets) return RowReader::Fractional;
   if (rows.safetensors.codes)
     return quant_zero_point_format(gguf_format_of(rows.type)) ? RowReader::Integer : RowReader::Safetensors;
   if (rows.ggufNvfp4RowBytes) return RowReader::GgufNvfp4;
@@ -84,10 +92,12 @@ bool readsCodeColumns(const gguf::TensorRows &rows) {
   return rowReader(rows) == RowReader::Integer && rows.safetensors.layout != gguf::IntegerLayout::Rows;
 }
 
-// The format of the native rows a reader builds (rowReader).
+// The format of the native rows a reader builds (rowReader): Q4_K's of a
+// fractional_q4 tensor.
 const QuantFormat &nativeFormat(const gguf::TensorRows &rows) {
   const uint32_t format = gguf_format_of(rows.type);
-  if (!gguf::safetensorsFormat(format)) throw GgufError("not a format the loader builds: " + rows.name);
+  if (rowReader(rows) == RowReader::Fractional ? format != GGUF_FMT_Q4K : !gguf::safetensorsFormat(format))
+    throw GgufError("not a format the loader builds: " + rows.name);
   return kQuantFormats[format];
 }
 
@@ -144,6 +154,24 @@ void requireMxfp8Scales(std::span<const uint8_t> scales, const std::string &name
   if (largest > kMaxMxfp8Exponent) throw GgufError("non-finite MXFP8 coefficient of " + name);
 }
 
+// An MLX affine tensor's F16 scales or biases, which MLX writes where it
+// quantized F16 weights, rounded in place to the nearest bf16s (ties to
+// even), the type its native blocks hold: the values of the checkpoint with
+// them cast to BF16. F16's range lies within bf16's, so each moves by less
+// than 2^-8 of itself. A bias, its group's edge weight (quantizeGroup), is
+// exact where the F16 weights were cast from BF16 ones; a scale, that weight
+// over an integer of at least 2^(bits - 1), where the integer is a power of
+// two, mostly 2^(bits - 1) itself, and otherwise where the quotient happens
+// to be a bf16.
+void roundToBfloat16(std::span<uint8_t> values) {
+  for (uint64_t at = 0; at < values.size(); at += 2) {
+    uint16_t bits;
+    std::memcpy(&bits, values.data() + at, 2);
+    bits = roundBfloat16(widenFloat16(bits, true));
+    std::memcpy(values.data() + at, &bits, 2);
+  }
+}
+
 // Native bytes [column, column + span) of `count` source rows of a quantized
 // safetensors tensor from source row `start` on, back to back, read from its
 // tensors: per native block an affine tensor's scale, bias and codes; an
@@ -153,12 +181,13 @@ void requireMxfp8Scales(std::span<const uint8_t> scales, const std::string &name
 // (NVFP4_64's 4), its row's tensor scale and its codes as stored; an fp8
 // tensor's tensor scale of the block (its row's, or with scale.blocks the
 // block's own) and its E4M3 values; an mxfp8 tensor's exponent and its E4M3
-// values (metal/abi/QuantFormat.h). Each read as `read` reads.
+// values (metal/abi/QuantFormat.h). An affine tensor's F16 scales and biases
+// are rounded to bf16 (roundToBfloat16). Each read as `read` reads.
 void readSafetensorsRows(const gguf::TensorRows &rows, uint64_t start, uint64_t count, uint64_t column, uint64_t span,
                  uint8_t *to, SourceRead read) {
   const QuantFormat &format = nativeFormat(rows);
   const uint32_t id = gguf_format_of(rows.type);
-  const bool affine = quant_affine_format(id);
+  const bool affine = quant_affine_format(id), float16 = rows.safetensors.scalesFloat16;
   const uint64_t block = format.block_bytes, groups = rows.rowBytes / block;
   const auto [codes, scaleBytes] = storedBlock(id, format);
   if (column % block || span % block)
@@ -180,6 +209,10 @@ void readSafetensorsRows(const gguf::TensorRows &rows, uint64_t start, uint64_t 
     if (scaleBytes) rows.safetensors.scales->read(at * scaleBytes, scales, read);
     if (id == GGUF_FMT_MXFP8) requireMxfp8Scales(scales, rows.name);
     if (affine) rows.safetensors.biases->read(at * 2, biases, read);
+    if (float16) {
+      roundToBfloat16(scales);
+      roundToBfloat16(biases);
+    }
     for (uint64_t b = 0; b < perRead * spanBlocks; ++b) {
       uint8_t *out = to + row * span + b * block;
       const uint8_t *in = codeBytes.data() + b * codes;
@@ -274,11 +307,6 @@ void quantizeRows(const gguf::TensorRows &rows, uint64_t start, uint64_t count, 
 
 // The values of a block_q8_0.
 constexpr uint32_t kQ8_0BlockValues = kQuantFormats[GGUF_FMT_Q80].block_elements;
-
-// The float the bits of a BF16 or, with float16, an F16 value hold.
-float widenFloat16(uint16_t bits, bool float16) {
-  return float16 ? static_cast<float>(std::bit_cast<__fp16>(bits)) : widenBfloat16(bits);
-}
 
 // AWQ's order of a word's eight 4-bit codes: row 8 w + i of word w is at
 // bits 4 kAwqOrder[i] (AutoAWQ packs row order_map[j], order_map {0, 2, 4,
@@ -415,6 +443,89 @@ void readIntegerRows(const gguf::TensorRows &rows, uint64_t start, uint64_t coun
       const uint32_t meta = std::bit_cast<uint32_t>(scale) | zero;
       std::memcpy(to + r * span + g * block, &meta, 4);
     }
+  }
+}
+
+// The bytes of a block_q4_K and of a fractional_q4 group's codes, two a
+// byte, each a block_q4_K's 256 values.
+constexpr uint64_t kQ4KBlockBytes = kQuantFormats[GGUF_FMT_Q4K].block_bytes,
+                   kFractionalCodeBytes = kQuantFormats[GGUF_FMT_Q4K].block_elements / 2;
+
+// The block_q4_K of 256 values (code + o) s of a fractional_q4 group, its
+// codes two a byte (element 2 i in the low nibble of byte i, element 2 i + 1
+// in its high one) and its F16 scale s and fractional zero point o, as its
+// GGUF's converter writes it (meta-models/Muse-Glimmer-1.5-30B-GGUF's Q4_K
+// of its -INT4 checkpoint, block for block). A sub-block's values are
+// d sc q - dmin mn: here d = s, every sub-block's 6-bit scale sc 1 and its
+// 6-bit min mn one m, the m of 1 to 63 whose dmin, the F16 nearest -s o / m,
+// makes dmin m nearest -s o (the least such m); the codes as Q4_K orders
+// them, element j of each 64 in the low nibble of byte j when j < 32, else
+// in the high nibble of byte j - 32. Its codes and scale are the
+// checkpoint's exactly; its min term s o, of up to 22 significant bits,
+// rounds to the 17 of dmin m.
+void fractionalBlock(const uint8_t *codes, uint16_t scale, uint16_t offset, uint8_t *block, const std::string &name) {
+  const double minimum = -(double{widenFloat16(scale, true)} * widenFloat16(offset, true));
+  auto dmin = static_cast<__fp16>(minimum);
+  uint8_t m = 1;
+  double nearest = std::numeric_limits<double>::infinity();
+  // For an even m, doubling its rounded F16 dmin gives the same product
+  // at m/2. Rounding directly at m/2 is at least as good and wins ties.
+  // Keep every candidate when that doubling could overflow binary16.
+  const uint8_t step = std::abs(minimum) <= 65504.0 ? 2 : 1;
+  for (uint8_t candidate = 1; candidate < 64; candidate += step) {
+    const auto value = static_cast<__fp16>(minimum / candidate);
+    if (const double error = std::fabs(double{value} * candidate - minimum); error < nearest) {
+      nearest = error;
+      dmin = value;
+      m = candidate;
+    }
+  }
+  if (!std::isfinite(nearest) || !std::isfinite(widenFloat16(scale, true)))
+    throw GgufError(name + " holds a scale or zero point Q4_K cannot hold");
+  std::memcpy(block, &scale, 2);
+  std::memcpy(block + 2, &dmin, 2);
+  // The 12 scale bytes as get_scale_min_k4 reads sub-block j's scale and
+  // min: bytes j and j + 4 their low 6 bits for j < 4; for j >= 4 their low
+  // 4 bits in byte j + 4 and their high 2 bits in bits 6-7 of bytes j - 4
+  // and j.
+  for (uint64_t j = 0; j < 4; ++j) {
+    block[4 + j] = 1;
+    block[8 + j] = uint8_t(m | (m >> 4) << 6);
+    block[12 + j] = uint8_t(1 | (m & 15) << 4);
+  }
+  // Transpose the nibbles of each pair of bytes into two adjacent Q4_K bytes.
+  for (size_t chunk = 0; chunk < 4; ++chunk)
+    for (size_t at = 0; at < 16; ++at) {
+      const uint8_t lo = codes[32 * chunk + at], hi = codes[32 * chunk + at + 16];
+      block[16 + 32 * chunk + 2 * at] = (lo & 15) | ((hi & 15) << 4);
+      block[17 + 32 * chunk + 2 * at] = (lo >> 4) | (hi & 0xf0);
+    }
+}
+
+// Native Q4_K bytes [column, column + span) of `count` rows of a
+// fractional_q4 tensor (Meta's packed INT4: U8 codes [rows, columns / 2], F16
+// scales and fractional zero points [rows, columns / 256]) from source row
+// `start` on, back to back, a block_q4_K a group (fractionalBlock). One read
+// of each tensor per run of rows when they are read whole, else per row.
+void readFractionalRows(const gguf::TensorRows &rows, uint64_t start, uint64_t count, uint64_t column, uint64_t span,
+                        uint8_t *to, SourceRead read) {
+  if (column % kQ4KBlockBytes || span % kQ4KBlockBytes)
+    throw GgufError("fractional_q4 rows are read by whole groups: " + rows.name);
+  const uint64_t groups = rows.rowBytes / kQ4KBlockBytes, spanGroups = span / kQ4KBlockBytes;
+  const uint64_t perRead = span == rows.rowBytes ? count : 1;
+  std::vector<uint8_t> codes(perRead * spanGroups * kFractionalCodeBytes);
+  std::vector<uint16_t> scales(perRead * spanGroups), offsets(perRead * spanGroups);
+  const auto bytes = [](std::vector<uint16_t> &values) {
+    return std::span(reinterpret_cast<uint8_t *>(values.data()), values.size() * 2);
+  };
+  for (uint64_t row = 0; row < count; row += perRead) {
+    const uint64_t at = (start + row) * groups + column / kQ4KBlockBytes;
+    rows.safetensors.codes->read(at * kFractionalCodeBytes, codes, read);
+    rows.safetensors.scales->read(at * 2, bytes(scales), read);
+    rows.safetensors.offsets->read(at * 2, bytes(offsets), read);
+    for (uint64_t g = 0; g < perRead * spanGroups; ++g)
+      fractionalBlock(codes.data() + g * kFractionalCodeBytes, scales[g], offsets[g],
+                      to + row * span + g * kQ4KBlockBytes, rows.name);
   }
 }
 
@@ -570,11 +681,23 @@ void readSourceRows(const gguf::TensorRows &rows, uint64_t start, uint64_t run, 
     break;
   case RowReader::Safetensors: readSafetensorsRows(rows, start, run, column, span, out, read); break;
   case RowReader::Integer: readIntegerRows(rows, start, run, column, span, out, read); break;
+  case RowReader::Fractional: readFractionalRows(rows, start, run, column, span, out, read); break;
   case RowReader::GgufNvfp4: readGgufNvfp4Rows(rows, start, run, column, span, out); break;
   case RowReader::QuantizedBfloat16: quantizeRows(rows, start, run, column, span, out); break;
   case RowReader::QuantizedFloat16: quantizeFloat16Rows(rows, start, run, column, span, out); break;
   case RowReader::ScaledFloat8: scaleFloat8Rows(rows, start, run, column, span, out, read); break;
   }
+}
+
+// Split a head's adjacent RoPE pairs into even rows then odd rows, in
+// place. Each half already split, rotate the first half's odd rows past
+// the second's even ones. The halves need not have the same pair count.
+void splitPairs(uint8_t *data, uint64_t pairs, uint64_t rowBytes) {
+  if (pairs < 2) return;
+  const uint64_t left = pairs / 2;
+  splitPairs(data, left, rowBytes);
+  splitPairs(data + 2 * left * rowBytes, pairs - left, rowBytes);
+  std::rotate(data + left * rowBytes, data + 2 * left * rowBytes, data + (pairs + left) * rowBytes);
 }
 
 // Image rows [first, first + count) of `rows`, bytes [column, column + span)
@@ -592,6 +715,16 @@ void readRows(const gguf::TensorRows &rows, uint64_t first, uint64_t count, uint
     throw GgufError("prepared weight rows are out of bounds");
   const bool wholeWindows = span == rows.imageRowBytes();
   column += rows.window * rows.imageRowBytes();
+  // Whole paired heads are contiguous on disk. Read them together, not a
+  // read per row. Partial heads and column windows use sourceRow below.
+  const uint64_t head = rows.order.pairedHeadRows;
+  if (head && count && !rows.order.reversed && first % head == 0 && count % head == 0 &&
+      span == rows.rowBytes && rowReader(rows) == RowReader::Stored) {
+    readSourceRows(rows, sourceRow(rows, first), count, 0, span, to, read);
+    for (uint64_t row = 0; row < count; row += head)
+      splitPairs(to + row * span, head / 2, span);
+    return;
+  }
   std::vector<uint8_t> wholeRows;
   for (uint64_t row = 0; row < count;) {
     const uint64_t start = sourceRow(rows, first + row);
@@ -672,6 +805,15 @@ void centeredNorm(const uint8_t *values, uint64_t count, uint32_t type, uint8_t 
   }
 }
 
+// Writes the F32 w * factor of `count` BF16, F16 or F32 RMSNorm weights w of
+// `type`, each product rounded once.
+void scaledNorm(const uint8_t *values, uint64_t count, uint32_t type, double factor, uint8_t *to) {
+  for (uint64_t i = 0; i < count; ++i) {
+    const auto value = static_cast<float>(double{floatValue(values, i, type)} * factor);
+    std::memcpy(to + 4 * i, &value, 4);
+  }
+}
+
 uint64_t copiedBytes(const gguf::Copy &copy, uint64_t sourceBytes) {
   return gguf::convertedBytes(copy.source, copy.conversion, sourceBytes);
 }
@@ -729,6 +871,9 @@ void addCopyTasks(uint8_t *image, const gguf::Copy &copy, std::vector<std::funct
           break;
         case gguf::Conversion::CenteredNorm:
           centeredNorm(staging.data(), count * width / floatBytes(rows.type), rows.type, to);
+          break;
+        case gguf::Conversion::ScaledNorm:
+          scaledNorm(staging.data(), count * width / floatBytes(rows.type), rows.type, copy.factor, to);
           break;
         case gguf::Conversion::Decay: {
           // An F16 A_log's F32 values, which the decay takes as an F32 one's.
@@ -879,7 +1024,10 @@ void addRepackChunks(metal::MetalBackend &backend, const metal::MetalBuffer &ima
         uint64_t start = 0;
         for (const gguf::TensorRows &tensor : repack.sources) {
           const uint64_t begin = std::max(firstRow, start), end = std::min(firstRow + rows, start + tensor.rows);
-          const uint64_t perRead = readsCodeColumns(tensor) ? rows : batch;
+          uint64_t perRead = readsCodeColumns(tensor) ? rows : batch;
+          // Keep whole heads together without exceeding the read budget.
+          const uint32_t head = tensor.order.pairedHeadRows;
+          if (head && head <= batch && rowReader(tensor) == RowReader::Stored) perRead = batch / head * head;
           for (uint64_t row = begin; row < end; row += perRead)
             reads.push_back(
                 {&tensor, row - start, std::min(perRead, end - row), host + (row - firstRow) * chunkRowBytes});
@@ -1033,7 +1181,8 @@ std::optional<FileRows> storedRepackRows(const gguf::Repack &repack, uint64_t fi
       const uint64_t row = first - start;
       // A permutation (RowOrder) leaves single rows where they are.
       if (count > tensor.rows - row || rowReader(tensor) != RowReader::Stored || tensor.rowBytes != rowBytes ||
-          !tensor.file || (count > 1 && (tensor.order.from < row + count || tensor.order.reversed)))
+          !tensor.file ||
+          (count > 1 && (tensor.order.from < row + count || tensor.order.reversed || tensor.order.pairedHeadRows)))
         return std::nullopt;
       return FileRows{tensor.file, tensor.file->dataOffset() + tensor.offset + sourceRow(tensor, row) * rowBytes};
     }
@@ -1047,9 +1196,9 @@ std::optional<std::array<PlaneRows, 3>> storedPlanes(const gguf::Repack &repack)
   const gguf::TensorRows &rows = repack.sources.front();
   const uint32_t id = gguf_format_of(rows.type);
   if (rowReader(rows) != RowReader::Safetensors ||
-      !(quant_affine_format(id) || id == GGUF_FMT_MXFP4 || id == GGUF_FMT_MXFP8) ||
-      rows.order.from != UINT64_MAX ||
-      rows.windows != 1 || rows.rows != repack.rows ||
+      !((quant_affine_format(id) && !rows.safetensors.scalesFloat16) || id == GGUF_FMT_MXFP4 ||
+        id == GGUF_FMT_MXFP8) ||
+      !rows.order.asStored() || rows.windows != 1 || rows.rows != repack.rows ||
       rows.rowBytes != ggufRowBytes(kQuantFormats[repack.format], repack.columns))
     return std::nullopt;
   const QuantFormat &format = nativeFormat(rows);
@@ -1086,16 +1235,18 @@ void writeGgufImage(metal::MetalBackend &backend, const metal::MetalBuffer &imag
   if (destination.size() != plan.bytes) throw GgufError("GGUF image size differs from its plan");
   std::vector<std::pair<uint64_t, uint64_t>> extents;
   for (const gguf::Fill &fill : plan.fills) extents.emplace_back(fill.offset, fill.bytes.size());
-  // Copies the CPU converts read whole 4-byte values; the GPU decodes the
-  // others from their rows as stored. Only a transposed copy reads a column
-  // window of its rows.
+  // Copies the CPU converts read rows of whole values of their type (a norm's
+  // weights read in an order are a value a row); the GPU decodes the others
+  // from their rows as stored. Only a transposed copy reads a column window
+  // of its rows.
   std::vector<const gguf::Copy *> decoded;
   uint64_t staging = 0, ids = 0;
   for (const gguf::Copy &copy : plan.copies) {
     const bool decodes = copy.conversion == gguf::Conversion::DequantizeToFloat32;
     if (!copy.source.rows || !copy.source.rowBytes || !validWindow(copy.source) ||
         (copy.source.windows != 1 && copy.conversion != gguf::Conversion::TransposeToFloat32) ||
-        (copy.conversion != gguf::Conversion::None && !decodes && copy.source.rowBytes % 4))
+        (copy.conversion != gguf::Conversion::None && !decodes &&
+         copy.source.rowBytes % floatBytes(copy.source.type)))
       throw GgufError("invalid prepared weight copy");
     extents.emplace_back(copy.destination, copyBytes(copy));
     if (!decodes) continue;
@@ -1162,17 +1313,81 @@ void writeGgufImage(metal::MetalBackend &backend, const metal::MetalBuffer &imag
       });
 }
 
+// Muse's INT4 and its Q4_K GGUF both reach this point as repacked Q4_K.
+// Inspect the metadata plane, not the source file. Use one layout per
+// image so a gate and its up projection always agree.
+static bool uniformQ4KBlock(const uint8_t *block) {
+  // Scale and minimum of subgroups 0..3 occupy six bits each. The
+  // upper two bits and the last word encode subgroups 4..7.
+  uint32_t h[4];
+  std::memcpy(h, block, sizeof(h));
+  const uint32_t s = h[1] & 63u, m = h[2] & 63u;
+  const auto repeated = [](uint32_t v) { return v * 0x01010101u; };
+  return (h[0] & 0x7c00u) != 0x7c00u && (h[0] & 0x7c000000u) != 0x7c000000u &&
+         h[1] == repeated(s | ((s >> 4) << 6)) && h[2] == repeated(m | ((m >> 4) << 6)) &&
+         h[3] == repeated((s & 15) | ((m & 15) << 4));
+}
+
+static bool compactUniformQ4K(std::span<uint8_t> bytes, const gguf::Image &plan) {
+  // Each worker owns a whole plane. ImageBuilder appends them in order.
+  // Reject an ordinary Q4_K image before scheduling the remaining blocks.
+  std::vector<std::span<uint8_t>> planes;
+  uint64_t end = 0;
+  for (const auto &r : plan.repacks) {
+    if (r.format != GGUF_FMT_Q4K) continue;
+    const auto meta = bytes.subspan(r.meta, ggufPlaneBytes(kQuantFormats[r.format], r.rows, r.columns).meta);
+    if (r.meta < end || !uniformQ4KBlock(meta.data())) return false;
+    end = r.meta + meta.size();
+    planes.push_back(meta);
+  }
+  std::atomic<bool> valid{true};
+  parallelFor(planes.size(), [&](size_t index, unsigned) {
+    const auto meta = planes[index];
+    for (size_t i = 16; i < meta.size(); i += 16)
+      if (!uniformQ4KBlock(meta.data() + i)) {
+        valid.store(false, std::memory_order_relaxed);
+        return;
+      }
+  });
+  if (!valid.load(std::memory_order_relaxed)) return false;
+  parallelFor(planes.size(), [&](size_t index, unsigned) {
+    const auto meta = planes[index];
+    for (size_t i = 0; i < meta.size(); i += 16) {
+      uint16_t d[2];
+      std::memcpy(d, meta.data() + i, sizeof(d));
+      // These products are exact in F32, including negative scales.
+      const float pair[] = {widenFloat16(d[0], true) * (meta[i + 4] & 63),
+                            -widenFloat16(d[1], true) * (meta[i + 8] & 63)};
+      std::memcpy(meta.data() + i / 2, pair, sizeof(pair));
+    }
+    std::memset(meta.data() + meta.size() / 2, 0, meta.size() / 2);
+  });
+  return true;
+}
+
 WeightFile loadImage(metal::MetalBackend &backend, WeightImages &images, std::string_view prefix,
-                     std::shared_ptr<const gguf::Image> plan, std::function<void()> checkUnchanged) {
+                     std::shared_ptr<const gguf::Image> plan, std::function<void()> checkUnchanged, bool tryUniformQ4K) {
+  // A file loaded while released has no bytes to check and retains Q4_K.
+  const auto q4k = [](const auto &r) { return r.format == GGUF_FMT_Q4K; };
+  const auto uniform = tryUniformQ4K && !images.released() && std::ranges::any_of(plan->repacks, q4k)
+                           ? std::make_shared<std::optional<bool>>() : nullptr;
   ImagePlan image{std::string(prefix) + plan->name, plan->magic, plan->layer, plan->type, plan->bytes,
-                  [&backend, plan, checkUnchanged = std::move(checkUnchanged)](std::span<uint8_t>,
-                                                                               const metal::MetalBuffer &buffer) {
+                  [&backend, plan, uniform, checkUnchanged = std::move(checkUnchanged)](
+                      std::span<uint8_t> bytes, const metal::MetalBuffer &buffer) {
                     writeGgufImage(backend, buffer, *plan);
                     checkUnchanged();
+                    if (uniform) {
+                      const bool compact = compactUniformQ4K(bytes, *plan);
+                      if (uniform->has_value() && uniform->value() != compact)
+                        throw GgufError("Q4_K coefficients changed on restore");
+                      *uniform = compact;
+                    }
                   },
                   plan->residentBytes, std::shared_ptr<const std::vector<gguf::Fill>>(plan, &plan->fills),
                   gguf::imageFormats(*plan)};
-  return images.load(std::move(image));
+  WeightFile file = images.load(std::move(image));
+  file.uniformQ4K = uniform && uniform->value();
+  return file;
 }
 
 WeightFileRecord imageRecord(const WeightImages &images, std::string_view prefix, const gguf::Image &plan) {

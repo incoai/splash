@@ -89,6 +89,10 @@ struct MoeShape final {
   // its prefill plans then run the int8 passes and size their scratch
   // (MoeConfig::int8Passes).
   bool int8Experts = false;
+  // Whether most of the blocks' routed expert tensors decode by grid lookups
+  // (moeGridLookupExperts), whose steps stop chaining their passes at fewer
+  // rows (MoeCalibration::gridChainedRows).
+  bool gridLookupExperts = false;
   // A biased selection ranks the experts by sigmoid(score) plus each one's
   // bias (BlockMoeWeights::selectionBias) and scales its weights by
   // routedScale, which is 1 for every other selection.
@@ -343,8 +347,8 @@ struct MoeWorkspace final {
   uint64_t expertOutputBytes = 0;
   uint64_t inputCodesBytes = 0;
   uint64_t inputScalesBytes = 0;
-  uint64_t groupedCodesBytes = 0;
-  uint64_t groupedScalesBytes = 0;
+  uint64_t intermediateCodesBytes = 0;
+  uint64_t intermediateScalesBytes = 0;
   bool operator==(const MoeWorkspace &) const = default;
 };
 
@@ -359,11 +363,13 @@ struct MoeScratch final {
   // the route at each grouped row, each route's grouped row, and the grouped
   // rows' inputs, intermediates and outputs, whatever the tile; the inputs
   // and intermediates hold tileRows - 1 rows more, which a last tile's matmul
-  // may read past its live rows (moe_expert_slab.h). An oQh block's passes
-  // rotate each pass's grouped rows into the grouped input, which holds them
-  // with their block sums (trellisGroupedBytes).
+  // may read past its live rows (moe_expert_slab.h); a step whose passes read
+  // its rows in place (MoePlan::readsInPlace) has no grouped inputs, and one on
+  // int8 activations no bf16 intermediates (intermediateCodes). An oQh
+  // block's passes rotate each pass's grouped rows into the grouped input,
+  // which holds them with their block sums (trellisGroupedBytes).
   // The router parks its fp32 scores in groupedInput until the gather
-  // claims it. A narrow step stores only scores and reads inputs in place.
+  // claims it. A step that reads its rows in place stores only the scores.
   metal::MetalBuffer tileDescriptors;
   metal::MetalBuffer tileCount;
   metal::MetalBuffer groupedRoutes;
@@ -375,12 +381,12 @@ struct MoeScratch final {
   metal::MetalBuffer expertIntermediate;
   metal::MetalBuffer expertOutput;
   // The int8 passes' (MoeConfig::int8Passes): the chunk's input rows as int8
-  // codes and their scales per 64 inputs, and the grouped rows' (the input's,
-  // then the intermediate's), a row per route. Empty for plans without them.
+  // codes and their scales per 64 inputs, and the grouped rows' intermediates,
+  // a row per route. Empty for plans without them.
   metal::MetalBuffer inputCodes;
   metal::MetalBuffer inputScales;
-  metal::MetalBuffer groupedCodes;
-  metal::MetalBuffer groupedScales;
+  metal::MetalBuffer intermediateCodes;
+  metal::MetalBuffer intermediateScales;
 };
 
 // Each scratch buffer with the workspace field that sizes it, in field order.
@@ -402,8 +408,8 @@ inline constexpr std::array<MoeScratchField, 14> kMoeScratchFields{{
     {&MoeScratch::expertOutput, &MoeWorkspace::expertOutputBytes, "MoE expert output"},
     {&MoeScratch::inputCodes, &MoeWorkspace::inputCodesBytes, "MoE input codes"},
     {&MoeScratch::inputScales, &MoeWorkspace::inputScalesBytes, "MoE input scales"},
-    {&MoeScratch::groupedCodes, &MoeWorkspace::groupedCodesBytes, "MoE grouped codes"},
-    {&MoeScratch::groupedScales, &MoeWorkspace::groupedScalesBytes, "MoE grouped scales"},
+    {&MoeScratch::intermediateCodes, &MoeWorkspace::intermediateCodesBytes, "MoE intermediate codes"},
+    {&MoeScratch::intermediateScales, &MoeWorkspace::intermediateScalesBytes, "MoE intermediate scales"},
 }};
 static_assert(sizeof(MoeWorkspace) == kMoeScratchFields.size() * sizeof(uint64_t) &&
               sizeof(MoeScratch) == kMoeScratchFields.size() * sizeof(metal::MetalBuffer),
@@ -415,44 +421,55 @@ inline constexpr auto kMoeWorkspaceFields = [] {
   return fields;
 }();
 
-// The tile applies to grouping, gather and the expert passes together;
-// changing it never changes the physical rows in a command. Plans run their
-// passes on M8 tiles, on M32 tiles where their routes average more than a row
-// per expert, and on M64 tiles where a prefill chunk's average the device's
-// MoeCalibration::wideTileRoutes (selectMoe), whose passes a routing of one
-// shared slice or none compiles: a plan of two slices (Flint's, whose chunks
-// average at most 48 routes an expert) on M64 tiles throws. A row's bits are
-// the same on every tile: the tiles' 8-, 16-, 32- and 64-row matmuls sum its
-// products in one order (moe_live_rows).
-enum class MoeExpertTile : uint8_t { M8 = 8, M16 = 16, M32 = 32, M64 = 64 };
+// The tile applies to grouping, gather and the expert passes together; changing
+// it never changes the physical rows in a command, nor does running M32 tiles
+// on the matrix tile (MoeConfig::matrixTile), as every plan on it does. Staged
+// plans run their passes on M8 tiles and on M32 tiles where their routes
+// average more than a row per expert (selectMoe). In a target of oQh experts
+// M16 tiles take the M8 ones' place, compiled for its routing of one shared
+// slice alone: a plan of another on them throws. A row's bits are the same on
+// every tile: the staged tiles' 8-, 16- and 32-row matmuls (moe_live_rows) and
+// the matrix tile's 16-row fragments sum its products in one order, but for the
+// grid lookup formats, which the matrix tile reads by entry
+// (kernels/common/quant_entries.h) and sums in an order of its own.
+enum class MoeExpertTile : uint8_t { M8 = 8, M16 = 16, M32 = 32 };
+
+// The column tiles a down threadgroup on the matrix tile runs in turn on a
+// wide grid (selectMoe): a divisor of every hidden size's, a multiple of 256
+// (MoeShape::valid).
+inline constexpr uint8_t kMoeDownColumnTiles = 4;
+static_assert(256 / GGUF_TILE_COLUMNS % kMoeDownColumnTiles == 0, "whole threadgroups span the hidden size");
 
 // The device's policy for a MoE plan, which the execution plans derive.
 struct MoeConfig final {
   // A plan's by its routes per expert (selectMoe).
   MoeExpertTile expertTile = MoeExpertTile::M8;
-  // The router's float tile; the execution plans derive it from the device,
-  // the plan's rows and the router's format (selectFloatTile).
-  FloatTile ggufRouterTile = FloatTile::Simdgroup;
+  // How the router's float projection runs; the execution plans derive it
+  // from the device, the plan's rows and the router's format
+  // (selectFloatPlan).
+  FloatPlan router{};
   // A resident block's prefill passes on int8 activations where its expert
   // projections are af4g64 or af5g64 (MoE::addRouted, moe_int8.metal).
   bool int8Passes = false;
-  // The K partitions of the 8-row gate/up and down passes
-  // (moe_gguf_expert_tile): 1, or 2, a threadgroup of twice the simdgroups,
-  // each summing half of K (selectMoe).
-  uint8_t gateUpPartitions = 1;
-  uint8_t downPartitions = 1;
-  // The most rows of a narrow step (MoePlan::narrow), the device's
-  // (MoeCalibration::narrowRows; selectMoe), at most MOE_NARROW_ROWS, the
-  // rows its in-place matmul is compiled for.
-  uint32_t narrowRows = MOE_NARROW_ROWS;
   // A resident block's gate/up and down passes over all its tiles in one
-  // dispatch (moe_expert_gguf_m<rows>_chained), on 8-, 16- or 32-row tiles of
-  // one K partition count for both passes and at most
+  // dispatch, on staged tiles of 8 or 32 rows (moe_expert_gguf_m<rows>_chained)
+  // or the matrix tile (moe_expert_gguf_matrix_chained) and at most
   // MOE_CHAINED_MAX_DOWN_COLUMNS down column tiles (selectMoe).
   bool chainedPasses = false;
   // A trellis block's passes stage their decoded weights in threadgroup
   // memory (kernels/shared/trellis_moe.metal's `s` instances, ops::trellisStaged).
   bool trellisStaged = false;
+  // A trellis block's 32-row tiles run strips of 32 columns whose lanes load
+  // the rotated rows themselves (moe_trellis_pass_w32; selectMoe).
+  bool trellisWide = false;
+  // The gate/up and down passes of 32-row tiles on the matrix tile
+  // (moe_expert_gguf_matrix_*), which read the step's rows in place
+  // (MoePlan::readsInPlace; selectMoe).
+  bool matrixTile = false;
+  // The column tiles of GGUF_TILE_COLUMNS columns a down threadgroup on the
+  // matrix tile or the int8 passes runs in turn, a divisor of the hidden
+  // size's; one where the passes chain (selectMoe).
+  uint8_t downColumnTiles = 1;
   bool operator==(const MoeConfig &) const = default;
 };
 
@@ -466,15 +483,23 @@ public:
     return static_cast<uint32_t>(config_.expertTile);
   }
   [[nodiscard]] uint32_t maximumTiles() const noexcept { return maximumTiles_; }
-  // Whether the step is narrow, of at most MoeConfig::narrowRows rows (a
-  // verify block on Apple10 and Apple11): its gate/up pass reads its input
-  // rows in place, a column tile each route's row through the grouped routes,
-  // a staged tile all of the step's rows in one 8- or 16-row matmul
+  // Whether the step is narrow, of at most MOE_NARROW_ROWS rows on the GGUF
+  // staged passes (not the matrix tile's, the int8 ones or a trellis block's,
+  // which read every step in place or gather it): its gate/up pass reads its
+  // input rows in place, a column tile each route's row through the grouped
+  // routes, a staged tile all of the step's rows in one 8-row matmul
   // (inputRows) whose routes' rows it stores, the bits of the gathered rows'
   // (a row's sums are the same bits on every tile's matmul), so the step runs
   // no gather: one dependent dispatch and the copy of its routed rows fewer
   // (MoE::addRouted).
-  [[nodiscard]] bool narrow() const noexcept { return rows_ <= config_.narrowRows; }
+  [[nodiscard]] bool narrow() const noexcept {
+    return rows_ <= MOE_NARROW_ROWS && !config_.matrixTile && !config_.int8Passes && !shape_.trellisExperts;
+  }
+  // Whether the gate/up pass reads the step's rows in place, through the
+  // grouped routes, and the step runs no gather: a narrow step's, and one on
+  // the matrix tile (MoeConfig::matrixTile) or the int8 passes, whose lanes
+  // load each live row where it lies.
+  [[nodiscard]] bool readsInPlace() const noexcept { return narrow() || config_.matrixTile || config_.int8Passes; }
   // The rows of the input the plan reads: its rows, or the rows of a narrow
   // step's in-place matmul (moe_matmul_rows), past its rows those of no
   // route, whose sums it discards.
@@ -503,10 +528,11 @@ struct MoeBuffers final {
   MoeScratch scratch;
   // A decode step's `lanes` lanes: each lane's rows of the step, a
   // SplashLaneRows a lane, as the draft selector lays them out on the device
-  // (ops::DraftSelector::addVerifyRows). Its routing routes its lanes' rows
-  // alone, no row of no lane (moe_group_routes_verified*), and a streamed
-  // load predicts the next MoE block's experts from the rows it routes. A
-  // prompt chunk has no lanes: every row routes.
+  // (ops::DraftSelector::addVerifyRows), packed from row 0. Its routing
+  // routes its lanes' rows alone, no row of no lane
+  // (moe_group_routes_verified*), and a streamed load predicts the next MoE
+  // block's experts from the rows it routes. A prompt chunk has no lanes:
+  // every row routes.
   uint32_t lanes = 0;
   metal::MetalBuffer laneRows;
 };
@@ -522,32 +548,14 @@ struct MoeCombine final {
   MoeCombineParams params{};
 };
 
-// A verify step's short convolution of its combined rows, which its combine
-// runs in its own dispatch (MoE::addCombineConvolution): of static taps
-// along the lanes' trees (`layout`, `rows`, `tree`; each lane's state
-// stateIn[l]), onto buffers.residual, fp32, rounded into buffers.output
-// (ShortConvOutput::RoundedSum), each row's combined input into the tape at
-// the state's columns. The bits the combine into MoeBuffers::output and that
-// convolution of it write, which is then unwritten.
-struct MoeCombineConvolution final {
-  ShortConvBuffers buffers;
-  ShortConvShape shape;
-  std::span<const metal::MetalBuffer> stateIn;
-  ShortConvState state;
-  metal::MetalBuffer layout;
-  LayoutRows rows;
-  metal::MetalBuffer tree;
-  metal::MetalBuffer tape;
-};
-
 // Routes and executes grouped experts from immutable weight views.
 struct MoE final {
   // The plan of a step of 1 to SPLASH_PREFILL_TOKEN_BUDGET rows.
   [[nodiscard]] static MoePlan plan(MoeShape shape, uint32_t rows, MoeConfig config);
   // A step's routing (addRouting: the router, the selection and the
   // grouping into tiles), the load of its streamed experts, and its routed
-  // work (the gather but a narrow step's, MoePlan::narrow, the expert passes
-  // and the combine). A streamed block's runs the gather and the passes over
+  // work (the gather unless the passes read the step's rows in place,
+  // MoePlan::readsInPlace, the expert passes and the combine). A streamed block's runs the gather and the passes over
   // the tiles of experts resident before the load beside it (addResident, as
   // MoeExpertStream::addLoad's `beside`), the rest after it (addRouted); a
   // resident block's runs all of it after the routing (addRouted). Steps
@@ -556,19 +564,21 @@ struct MoE final {
   // beside the first step's resident work, then each step's work through its
   // combine before the next step's: they share the scratch their gathers and
   // passes write, all but their routing. With `convolution` (a verify step's)
-  // the combine runs it on its rows (MoeCombineConvolution).
+  // the combine runs it on its rows (addCombineConvolution).
+  // A single prompt whose last row alone is read can omit whole experts
+  // that row did not select. Its routing still counts all rows.
   static void addRouting(metal::CommandGraph &graph, const MoeBuffers &buffers,
-                         const BlockMoeWeights &weights, const MoePlan &plan);
+                         const BlockMoeWeights &weights, const MoePlan &plan, bool lastOnly = false);
   static void addResident(metal::CommandGraph &graph, const MoeBuffers &buffers,
                           const BlockMoeWeights &weights, const MoePlan &plan);
   // Separate steps for callers that supply a computed expert result before combining.
   static void addExpertOutputs(metal::CommandGraph &graph, const MoeBuffers &buffers,
                                const BlockMoeWeights &weights, const MoePlan &plan);
   static void addCombine(metal::CommandGraph &graph, const MoeBuffers &buffers, const MoePlan &plan,
-                         const MoeCombineConvolution *convolution = nullptr);
+                         const ShortConvVerify *convolution = nullptr);
   static void addRouted(metal::CommandGraph &graph, const MoeBuffers &buffers,
                         const BlockMoeWeights &weights, const MoePlan &plan,
-                        const MoeCombineConvolution *convolution = nullptr);
+                        const ShortConvVerify *convolution = nullptr);
   // A combine (`combine`, its rows the step's) running a verify step's
   // convolution of its rows (`convolution`, ShortConvolution::verifyParams'),
   // in one dispatch (moe_combine_convolution): the bits the combine into
@@ -580,7 +590,7 @@ struct MoE final {
   // the tape's. The channels are the combine's hidden size, a multiple of
   // MOE_COMBINE_CONVOLUTION_CHANNELS.
   static void addCombineConvolution(metal::CommandGraph &graph, const MoeCombine &combine,
-                                    const MoeCombineConvolution &convolution);
+                                    const ShortConvVerify &convolution);
   // The routing of `rows` rows of `input` by a block's `router`,
   // `sharedScalarGate` (unread without shape.sharedGate) and `selectionBias`
   // (unread without shape.selectionBias): the router's fp32
@@ -591,7 +601,7 @@ struct MoE final {
                         const QuantizedSegment &sharedScalarGate, const metal::MetalBuffer &selectionBias,
                         const metal::MetalBuffer &scores,
                         const metal::MetalBuffer &selected, const metal::MetalBuffer &routingWeights, uint32_t rows,
-                        MoeShape shape, FloatTile routerTile);
+                        MoeShape shape, FloatPlan routerPlan);
   // A streamed experts' load (MoeExpertStream::addLoad): the gate, up and
   // down projections of up to `jobs` experts, job j's projection z staged in
   // `staging` as native rows or as the planes its checkpoint stores, plane s

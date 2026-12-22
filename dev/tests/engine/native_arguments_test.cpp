@@ -131,6 +131,7 @@ void testServerCommandLines(const char *path) {
        }},
       {"bf16", [](NativeArguments &read) { read.kvFormat = kv::Format::BFloat16; }},
       {"nvfp4", [](NativeArguments &read) { read.kvFormat = kv::Format::Nvfp4; }},
+      {"q4_gs32_zpf16", [](NativeArguments &read) { read.kvFormat = kv::Format::Q4; }},
       {"disk_bf16",
        [](NativeArguments &read) {
          read.maxCacheDisk = {.bytes = 5 * kGiB};
@@ -148,6 +149,9 @@ void testServerCommandLines(const char *path) {
          read.maxCacheDisk = {.bytes = 5 * kGiB};
          read.decodeShare = 0.0;
        }},
+      {"decode_gap", [](NativeArguments &read) { read.decodeGapMilliseconds = 250.0; }},
+      {"decode_gap_most", [](NativeArguments &read) { read.decodeGapMilliseconds = 30000.0; }},
+      {"decode_gap_default", [](NativeArguments &read) { read.decodeGapMilliseconds = 500.0; }},
       {"gpu_share", [](NativeArguments &read) { read.gpuSharePercent = 60; }},
       {"gpu_share_default", [](NativeArguments &read) { read.gpuSharePercent = 100; }},
       {"image_patches", [](NativeArguments &read) { read.maxImagePatches = 4096; }},
@@ -157,6 +161,9 @@ void testServerCommandLines(const char *path) {
       // 4194304 / (16 x 16) patches, so the server leaves it out.
       {"image_patches_default",
        [](NativeArguments &read) { read.maxImagePatches = 16384; }},
+      // A family whose server takes video states its video format's most:
+      // Muse Glimmer's 600 frames of 256 tokens of 56 x 56 RGB pixels.
+      {"video_muse_glimmer", [](NativeArguments &read) { read.maxVideoBytes = 1'445'068'800; }},
       {"idle_sleep", [](NativeArguments &read) { read.preventIdleSleep = false; }},
       {"disable_ane", [](NativeArguments &read) { read.neuralEngine = false; }},
       {"recalibrate_ane", [](NativeArguments &read) { read.recalibrateAne = true; }},
@@ -166,7 +173,7 @@ void testServerCommandLines(const char *path) {
       // names the value, so a change of the engine's default fails it.
       {"verify_rows_auto", [](NativeArguments &read) { read.verifyRows = model::VerifyRows::Auto; }},
       {"activations_auto", [](NativeArguments &read) { read.int8Activations = ops::Int8Activations::On; }},
-      {"max_concurrent_requests", [](NativeArguments &read) { read.lanes = 8; }},
+      {"max_concurrent_requests", [](NativeArguments &read) { read.lanes = 64; }},
       {"max_concurrent_requests_default", [](NativeArguments &read) { read.lanes = 4; }},
       {"kv_format_default", [](NativeArguments &read) { read.kvFormat = kv::Format::Int8; }},
       {"state_format_default",
@@ -207,6 +214,8 @@ void testServerCommandLines(const char *path) {
       {"expert_memory_off", [](NativeArguments &read) { read.expertMemory = {StreamedSetting::Mode::Off, 0}; }},
       // Auto is the engine's default, which the server leaves out.
       {"expert_memory_auto", [](NativeArguments &) {}},
+      {"expert_file_cache", [](NativeArguments &read) { read.expertFileCache = true; }},
+      {"expert_file_cache_off", [](NativeArguments &) {}},
       {"sparse_kv_memory", [](NativeArguments &read) { read.sparseKvMemory = 1200 * (kGiB >> 10); }},
   };
   // Every field but the model inspected from the directory, whose RoPE
@@ -223,8 +232,9 @@ void testServerCommandLines(const char *path) {
            read.persistentCache == meant.persistentCache && read.cacheRoot == meant.cacheRoot &&
            read.kvFormat == meant.kvFormat && read.stateFormat == meant.stateFormat &&
            read.exactCachedStates == meant.exactCachedStates &&
-           read.decodeShare == meant.decodeShare && read.gpuSharePercent == meant.gpuSharePercent &&
-           read.maxImagePatches == meant.maxImagePatches &&
+           read.decodeShare == meant.decodeShare && read.decodeGapMilliseconds == meant.decodeGapMilliseconds &&
+           read.gpuSharePercent == meant.gpuSharePercent &&
+           read.maxImagePatches == meant.maxImagePatches && read.maxVideoBytes == meant.maxVideoBytes &&
            read.idleReleaseSeconds == meant.idleReleaseSeconds &&
            read.preventIdleSleep == meant.preventIdleSleep &&
            read.neuralEngine == meant.neuralEngine && read.recalibrateAne == meant.recalibrateAne &&
@@ -285,6 +295,10 @@ void testPleFileCacheDefault() {
   const ModelDirectory model;
   constexpr uint64_t kGiB = uint64_t{1} << 30;
   using enum model::TableFileCache;
+  require(!parse(model, {"auto", "auto"}).expertFileCache &&
+              !parse(model, {"auto", "auto", "--expert-file-cache", "off"}).expertFileCache &&
+              !engine::RuntimeResourcesConfig{}.expertFileCache && !model::ModelLoadOptions{}.expertFileCache,
+          "--expert-file-cache must default to off");
   const model::TableFileCache asked = parse(model, {"auto", "auto"}).pleFileCache;
   require(asked == Auto && engine::RuntimeResourcesConfig{}.pleFileCache == Auto &&
               model::ModelLoadOptions{}.tableFileCache == Auto,
@@ -322,9 +336,9 @@ void testRefusals() {
             "the engine read a command line it must refuse");
   };
   refuses({"auto", "auto", "--kv-format", "fp16"},
-          "--kv-format requires int8, bf16 or nvfp4");
+          "--kv-format requires int8, bf16, nvfp4 or q4_gs32_zpf16");
   // An option's missing value fails its check.
-  refuses({"auto", "auto", "--kv-format"}, "--kv-format requires int8, bf16 or nvfp4");
+  refuses({"auto", "auto", "--kv-format"}, "--kv-format requires int8, bf16, nvfp4 or q4_gs32_zpf16");
   refuses({"auto", "auto", "--state-format", "fp16"},
           "--state-format requires fp32 or bf16");
   refuses({"auto", "auto", "--state-format"}, "--state-format requires fp32 or bf16");
@@ -332,6 +346,8 @@ void testRefusals() {
   for (const char *share : {"-1", "nan", "inf", "half"})
     refuses({"auto", "auto", "--decode-share", share},
             "--decode-share requires a nonnegative number");
+  for (const char *gap : {"0", "-250", "nan", "inf", "soon", "", "37.5", "30001", "1e300", "1e-300", "5e-324"})
+    refuses({"auto", "auto", "--decode-gap", gap}, "--decode-gap requires whole milliseconds in [1, 30000]");
   for (const char *percent : {"49", "10", "9", "101", "0", "60.5", "-60", ""})
     refuses({"auto", "auto", "--gpu-share", percent}, "--gpu-share requires a percent in [50, 100]");
   for (const uint32_t percent : {50U, 75U, 100U})
@@ -340,6 +356,8 @@ void testRefusals() {
   for (const char *patches : {"0", "6", "16388"})
     refuses({"auto", "auto", "--max-image-patches", patches},
             "--max-image-patches requires a positive multiple of 4");
+  for (const char *bytes : {"0", "-1", "1.5G", ""})
+    refuses({"auto", "auto", "--max-video-bytes", bytes}, "--max-video-bytes requires a positive integer byte count");
   // The server passes seconds: a duration's unit is its to resolve.
   for (const char *release : {"0", "-1", "30m", "inf"})
     refuses({"auto", "auto", "--idle-release", release},
@@ -352,9 +370,9 @@ void testRefusals() {
     refuses({"auto", "auto", "--activations", value}, "--activations requires auto or bf16");
   for (const char *value : {"q8", "published", "16", "AUTO", "bf16", ""})
     refuses({"auto", "auto", "--weights", value}, "--weights requires original or auto");
-  for (const char *requests : {"0", "9", "-1", "eight", ""})
+  for (const char *requests : {"0", "65", "-1", "eight", ""})
     refuses({"auto", "auto", "--max-concurrent-requests", requests},
-            "--max-concurrent-requests requires an integer in [1, 8]");
+            "--max-concurrent-requests requires an integer in [1, 64]");
   for (const char *rows : {"budget", "every", "ALL", ""})
     refuses({"auto", "auto", "--verify-rows", rows}, "--verify-rows requires auto or all");
   // The server passes bytes, auto or off.
@@ -362,6 +380,8 @@ void testRefusals() {
     refuses({"auto", "auto", "--ple-memory", size}, "--ple-memory requires a positive byte count, auto or off");
   for (const char *value : {"AUTO", "ON", "1", ""})
     refuses({"auto", "auto", "--ple-file-cache", value}, "--ple-file-cache requires on, off or auto");
+  for (const char *value : {"auto", "ON", "true", ""})
+    refuses({"auto", "auto", "--expert-file-cache", value}, "--expert-file-cache requires on or off");
   for (const char *size : {"0", "16G", "Auto", ""})
     refuses({"auto", "auto", "--expert-memory", size},
             "--expert-memory requires a positive byte count, auto or off");

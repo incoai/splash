@@ -848,6 +848,18 @@ uint32_t parseMaxContext(std::string_view value) {
   return tokens;
 }
 
+// The lanes a start runs, as serve's --max-concurrent-requests: 1 to the
+// batch width.
+uint32_t parseLanes(std::string_view value) {
+  uint32_t lanes = 0;
+  const auto [end, error] = std::from_chars(value.data(), value.data() + value.size(), lanes);
+  if (error != std::errc{} || end != value.data() + value.size() || !lanes ||
+      lanes > model::ExecutionLimits::maximumBatchWidth)
+    throw std::invalid_argument("--lanes takes an integer in [1, " +
+                                std::to_string(model::ExecutionLimits::maximumBatchWidth) + "]");
+  return lanes;
+}
+
 // --activations, as serve's: whether activations may round to int8
 // where an int8-activation path takes them.
 ops::Int8Activations parseInt8Activations(std::string_view value) {
@@ -1048,7 +1060,7 @@ int main(int argc, char **argv) {
                    "[--samples COUNT] [--progress PATH] "
                    "[--scenario NAME[,NAME...]] [--ane-ffn-share SHARE "
                    "[--ane-ffn-minimum-rows ROWS]] [--ane-calibration again] [--max-context TOKENS] "
-                   "[--activations auto|bf16] [--weights original|auto] [--verify-rows all|auto] "
+                   "[--activations auto|bf16] [--weights original|auto] [--verify-rows all|auto] [--lanes LANES] "
                    "[--logits DIR [--logits-from DIR] [--logits-width LANES] [--logits-cache evict|keep]] "
                    "[--context-lengths TOKENS[,TOKENS...]] [--short-idle SECONDS] [--prompts PATH]\n"
                    "  NAME: decode, partial, short, transcripts, context, exact, logits or resume "
@@ -1067,6 +1079,8 @@ int main(int argc, char **argv) {
                    "  --verify-rows: as serve's (default: all, so that the times measure the "
                    "backend and outputs repeat, where the verify budget's rows follow the "
                    "cycles before them)\n"
+                   "  --lanes: the lanes the start runs, as serve's --max-concurrent-requests "
+                   "(default: " << model::ExecutionLimits::defaultLanes << ")\n"
                    "  DIR: the logits scenario's dump, and the earlier dump whose "
                    "prefixes it scores (default: its own greedy transcripts')\n"
                    "  LANES: the score requests the logits scenario runs at once "
@@ -1098,6 +1112,7 @@ int main(int argc, char **argv) {
     model::VerifyRows verifyRows = model::VerifyRows::All;
     std::optional<std::filesystem::path> logitsDirectory, logitsFrom, promptsPath;
     uint32_t logitsWidth = 1;
+    uint32_t startLanes = model::ExecutionLimits::defaultLanes;
     bool logitsKeepCache = false;
     bool logitsOptions = false;
     for (int index = 3; index < argc; index += 2) {
@@ -1129,6 +1144,8 @@ int main(int argc, char **argv) {
         if (value != "all" && value != "auto")
           throw std::invalid_argument("--verify-rows takes all or auto");
         verifyRows = value == "all" ? model::VerifyRows::All : model::VerifyRows::Auto;
+      } else if (option == "--lanes") {
+        startLanes = parseLanes(argv[index + 1]);
       } else if (option == "--context-lengths") {
         contextLengths = parseContextLengths(argv[index + 1]);
       } else if (option == "--short-idle") {
@@ -1177,6 +1194,7 @@ int main(int argc, char **argv) {
     config.int8Activations = int8Activations;
     config.weights = weights;
     config.verifyRows = verifyRows;
+    config.lanes = startLanes;
     bootstrapConfig.nativeLoop.engine.maxContext = maxContext;
     const std::string modelRoot = config.modelRoot.string();
     const auto &capabilities = config.model.capabilities;
@@ -1273,14 +1291,19 @@ int main(int argc, char **argv) {
                          prefillWarmup.wallSeconds * 1000.0,
                          prefillWarmupGpuMilliseconds, 0.0);
     }
-    std::vector<double> decodeWarmupWall(lanes);
-    std::vector<double> decodeWarmupGpu(lanes);
+    // As a start's: the widths whose step costs it measures warm, and the
+    // others' cycles' pipelines are created with no step run (Bootstrap).
+    const std::vector<uint32_t> warmedWidths = model::ExecutionLimits::measuredLanes(lanes);
+    std::vector<double> decodeWarmupWall;
+    std::vector<double> decodeWarmupGpu;
     std::vector<std::string> performanceFailures;
-    for (uint32_t width = 1; width <= decodeWarmupWall.size(); ++width) {
-      decodeWarmupWall[width - 1] =
-          executor->warmupDecodeBatch(width).wallSeconds * 1000.0;
-      decodeWarmupGpu[width - 1] =
-          executor->telemetry().lastDecodeGpuSeconds * 1000.0;
+    for (uint32_t width = 1; width <= lanes; ++width) {
+      if (!std::ranges::binary_search(warmedWidths, width)) {
+        static_cast<void>(executor->prepareDecodeBatch(width));
+        continue;
+      }
+      decodeWarmupWall.push_back(executor->warmupDecodeBatch(width).wallSeconds * 1000.0);
+      decodeWarmupGpu.push_back(executor->telemetry().lastDecodeGpuSeconds * 1000.0);
     }
     runway.reset();
     warmupScope.reset();
@@ -1806,7 +1829,10 @@ int main(int argc, char **argv) {
               << prefillWarmup.wallSeconds * 1000.0
               << ",\"prefill_2048_gpu_ms\":"
               << prefillWarmupGpuMilliseconds
-              << ",\"decode_wall_ms\":[";
+              << ",\"decode_widths\":[";
+    for (size_t index = 0; index < warmedWidths.size(); ++index)
+      std::cout << (index ? "," : "") << warmedWidths[index];
+    std::cout << "],\"decode_wall_ms\":[";
     for (size_t index = 0; index < decodeWarmupWall.size(); ++index) {
       if (index)
         std::cout << ',';

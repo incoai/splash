@@ -4,6 +4,7 @@ import threading
 import time
 import unittest
 import weakref
+from array import array
 from types import SimpleNamespace
 from unittest import mock
 
@@ -38,7 +39,7 @@ class RequestLifetimeTests(unittest.TestCase):
         span = wire.ImageSpan(0, 1, 2, 2, 1, 2)
         job = backend_api.Job(
             request_id=1,
-            prompt_tokens=[101, 102],
+            prompt_tokens=array("I", [101, 102]),
             max_new_tokens=16,
             seed=0,
             sampling=wire.SamplingParameters(top_k=1),

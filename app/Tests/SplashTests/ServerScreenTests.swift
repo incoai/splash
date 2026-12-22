@@ -599,7 +599,7 @@ extension ServerScreenTests {
         let flint = ServeSettingsTests.flint.unusable.sorted().map { "\"\($0)\"" }.joined(separator: ", ")
         let moe = ServeSettingsTests.moe.unusable.sorted().map { "\"\($0)\"" }.joined(separator: ", ")
         let qwen = #""context_tokens": 262144, "max_context_tokens": 1010000"#
-        return #"{"Qwen3.8-27B": {"unusable": ["--disable-ane", "--expert-memory", "--ple-memory", "--recalibrate-ane", "--sparse-kv-memory"], \#(qwen)}, "#
+        return #"{"Qwen3.8-27B": {"unusable": ["--disable-ane", "--expert-file-cache", "--expert-memory", "--ple-file-cache", "--ple-memory", "--recalibrate-ane", "--sparse-kv-memory"], \#(qwen)}, "#
             + #""Qwen3.6-35B-A3B": {"unusable": [\#(moe)], \#(qwen)}, "#
             + #""Flint": {"unusable": [\#(flint)], "context_tokens": 262144, "max_context_tokens": 262144}}"#
     }()
@@ -871,7 +871,7 @@ extension ServerScreenTests {
 
     /// A section's card that comes with its first row comes as a row does, once what makes room
     /// for it has moved: it faded in at once over the rows still moving down, as the download's
-    /// under the first run's welcome.
+    /// on the first run's page.
     @Test func aSectionsCardComesOnceThereIsRoom() async throws {
         let sample = GroupedSample()
         let (window, folder) = await Self.groupedSample(sample)

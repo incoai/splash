@@ -15,13 +15,27 @@ inline half2 staged_linear(uint pair, float s, float m) {
   if constexpr (F::Zero) return half2(code * s);
   else return half2(fma(code, float2(s), float2(m)));
 }
+// A pair of unsigned codes is already two half subnormals, each code times 2^-24.
+// The caller scales k.s by 2^24 and includes any zero point in k.m.
+template <class F>
+inline void dequant_linear_chunk(typename F::Chunk q, QuantCoef k, thread half4 &lo, thread half4 &hi) {
+  const uint4 codes = F::codes(q);
+  lo = half4(fma(float4(as_type<half4>(codes.xy)), float4(k.s.x), float4(k.m.x)));
+  hi = half4(fma(float4(as_type<half4>(codes.zw)), float4(k.s.y), float4(k.m.y)));
+}
 // One chunk of a group, its coefficients `k` (F::coef of the group's meta and, where its scale is in every chunk, of
 // any of its chunks): lo its pairs 0, 1 (elements 4c..4c+3 of a chunk c), hi its pairs 2, 3 (elements 16+4c..16+4c+3),
 // each value rounded once to half. The matrix tile decodes the chunk a lane's fragment elements hold alone.
 template <class F, bool WideDirect = false>
 inline void dequant_chunk(typename F::Chunk q, QuantCoef k, threadgroup half2 *tl, thread half4 &lo, thread half4 &hi) {
   if constexpr (F::Kind == QuantLinear) {
-    if constexpr (WideDirect && QuantWideCodes<F>::value) {
+    if constexpr (WideDirect && F::Id == GGUF_FMT_Q4K) {
+      // Its scales are products of an F16 and a six-bit integer, so the shift is exact. Q5_K's are too, but it
+      // keeps staged_linear here: decoded so, its prefill tile's sums left the fp64 bound under Metal shader
+      // validation on Apple9 (an M4), at 136 to 200 rows with the gated epilogue, where Q4_K's hold.
+      k.s *= 0x1p24f;
+      dequant_linear_chunk<F>(q, k, lo, hi);
+    } else if constexpr (WideDirect && QuantWideCodes<F>::value) {
       // 8-bit unsigned affine codes convert directly from uchar4 to float4,
       // matching staged_linear's 1024 + code - 1024 bit for bit without pair unpacking.
       lo = half4(fma(float4(as_type<uchar4>(q.x)), float4(k.s.x), float4(k.m.x)));
@@ -82,3 +96,11 @@ inline void dequant32(typename F::Payload w, typename F::Meta meta, ushort j, th
 // the chained MoE passes' intermediate (kernels/shared/moe_gguf.metal). The column and staged tiles then load the rows
 // through coherent(device) pointers alone, never as an MPP tensor, whose sources exclude coherent(device).
 template <class Input> constant constexpr bool kCoherentInput = is_same_v<Input, device coherent(device) bfloat *>;
+// `rows` as rows of T, coherent(device) where `rows` is. The compiler refuses to convert a coherent pointer to a plain
+// one, but a cast that names a plain type drops the qualifier silently, and a GPU of two dies then reads stale values.
+template <class T, class S> inline device const T *input_cast(device const S *rows) {
+  return reinterpret_cast<device const T *>(rows);
+}
+template <class T, class S> inline device coherent(device) const T *input_cast(device coherent(device) const S *rows) {
+  return reinterpret_cast<device coherent(device) const T *>(rows);
+}

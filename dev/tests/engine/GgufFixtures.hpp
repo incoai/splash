@@ -584,7 +584,7 @@ inline std::vector<test_gguf::Key> metadata(const model::QwenTargetDimensions &g
   key("attention.value_length", g.attentionHeadDimension);
   if (hybrid) key("rope.dimension_count", 2 * g.rotaryPairs);
   keys.push_back(test_gguf::float32Key(arch + ".rope.freq_base", g.rotaryTheta));
-  keys.push_back(test_gguf::float32Key(arch + ".attention.layer_norm_rms_epsilon", 1e-6F));
+  keys.push_back(test_gguf::float32Key(arch + ".attention.layer_norm_rms_epsilon", float(g.rmsEpsilon)));
   if (hybrid) {
     key("full_attention_interval", g.fullAttentionPeriod);
     key("ssm.conv_kernel", model::kGdnConvolutionTaps);

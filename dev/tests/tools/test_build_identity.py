@@ -367,14 +367,17 @@ class CompileConfigurationTests(unittest.TestCase):
             root = Path(directory)
             self.build_files(root)
             kernel_root = Path("runtime/metal/kernels")
-            # The Q8 tests' kernels: the attention, the path commit and the
-            # sparse ones, beside the tests' own K/V store.
+            # The Q8 tests' kernels: the attention, a prompt chunk's, the list
+            # of a step's splits, the path commit and the sparse ones, beside
+            # the tests' own K/V store.
             q8_sources = [
-                kernel_root / "shared" / name
+                kernel_root / name
                 for name in (
-                    "paged_attention.metal",
-                    "kv_path_commit.metal",
-                    "sparse_attention.metal",
+                    "shared/paged_attention.metal",
+                    "prefill/chunk_attention.metal",
+                    "shared/attention_splits.metal",
+                    "shared/kv_path_commit.metal",
+                    "shared/sparse_attention.metal",
                 )
             ]
             # Every test library a MetalBackend loads links the kernel that

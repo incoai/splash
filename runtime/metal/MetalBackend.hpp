@@ -68,6 +68,13 @@ public:
   // Allocation identity and exact view range, including Private storage.
   // This compares metadata only; it never maps or reads device contents.
   [[nodiscard]] bool sameView(const MetalBuffer &other) const noexcept;
+  // Whether the first `bytes` bytes of this view and of `other` (its first
+  // `otherBytes`) hold a byte in common: views of one allocation whose ranges
+  // intersect, at whatever offsets. Metadata only, as sameView.
+  [[nodiscard]] bool overlaps(const MetalBuffer &other, uint64_t bytes) const noexcept {
+    return overlaps(other, bytes, bytes);
+  }
+  [[nodiscard]] bool overlaps(const MetalBuffer &other, uint64_t bytes, uint64_t otherBytes) const noexcept;
 
 private:
   struct Impl;
@@ -138,13 +145,16 @@ struct IndirectGrid {
 };
 
 // Dispatches up to these binding counts keep their bindings inline, so
-// encoding one allocates nothing; a dispatch past them moves to the heap. 28
-// buffers covers the widest production dispatches of eight lanes: the batched
-// GDN decode (two inputs, a current and a next state per lane, its tensors and
-// scratch), the short convolution and the block indexer commit.
-inline constexpr size_t kInlineBufferBindings = 28;
-// Production dispatches bind at most one parameter struct.
-inline constexpr size_t kInlineBytesBindings = 1;
+// encoding one allocates nothing; a dispatch past them moves to the heap. 20
+// buffers covers the widest production dispatch, the message gates' tiled
+// kernel (three gates' weights, norms, scratch and outputs).
+inline constexpr size_t kInlineBufferBindings = 20;
+// Production dispatches bind at most two structs: their parameters, and a
+// dense attention's splits as its host lists them (SplashAttentionSplits).
+inline constexpr size_t kInlineBytesBindings = 2;
+// The most bytes setBytes passes, which bounds a dispatch's parameter struct
+// (CommandGraph::add) and its address table, to 512 addresses (AddressTable).
+inline constexpr uint64_t kBytesArgumentLimit = 4096;
 // Buffers a dispatch reaches through their GPU addresses: the backend writes
 // each one's address at encode time, in order, as a constant ulong table at
 // `index` (setBytes, so at most 512 of them), and makes their memory resident
@@ -355,9 +365,13 @@ struct MetalMemoryStats {
   // (MetalBackend::restartPeaks).
   uint64_t peakAllocatedBytes = 0;
 
-  // Most recently sampled Metal device-wide process counter. Allocation and
-  // command lifecycle boundaries refresh it; status reads never synchronize
-  // with an in-flight GPU command.
+  // Metal's count of the process's memory (device.currentAllocatedSize),
+  // which status reads without synchronizing with an in-flight GPU command:
+  // allocatedBytes as it is now, and the memory outside the backend's
+  // buffers as the last sample found it. Allocation and command lifecycle
+  // boundaries sample it, and refreshMemoryStats() reports the count it
+  // samples; a buffer freed by destruction, which samples nothing, leaves it
+  // at once.
   uint64_t deviceCurrentAllocatedBytes = 0;
   // Highest sampled device.currentAllocatedSize since then. Sampled after
   // allocations and pipeline creation, on host-side retirement and whenever
@@ -466,6 +480,12 @@ public:
   // contents undefined until written.
   void releaseMemory(const MetalBuffer &buffer);
   void restoreMemory(const MetalBuffer &buffer);
+  // Restores `buffers` in one admission of their bytes, all of them or none:
+  // a buffer the driver refuses leaves every one released and throws, and a
+  // refused admission throws MetalAllocationError with the cause, naming
+  // `what`.
+  void restoreMemory(std::span<const MetalBuffer> buffers, const AllocationAdmission &admit,
+                     std::string_view what);
   // Names the Addressed buffers whose GPU addresses the bytes of `table`, a
   // view of a Shared buffer, hold: each encoder that uses the table makes
   // them resident (useResources, for reading and writing) as the command is

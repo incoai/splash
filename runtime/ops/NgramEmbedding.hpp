@@ -12,6 +12,7 @@
 #include "metal/abi/NgramEmbedding.h"
 #include "metal/abi/VerifyTree.h"
 #include "ops/LaneRows.hpp"
+#include "ops/LaneTable.hpp"
 #include "ops/Normalization.hpp"
 
 #include <cstdint>
@@ -51,16 +52,17 @@ struct NgramEmbedding final {
   // The convolution of a command's sequences' rows (a prompt chunk's
   // sequences, or a verify step's lanes) as its layout holds them (`layout`,
   // a SplashLaneRows a sequence, of `rows`), in one dispatch whose grid spans
-  // the sequences' bound: sequence s's taps before its first row read
-  // historyIn[s], and with historyOut its history after its rows goes to
-  // historyOut[s]. With `tree`, the rows' places (a SplashTreeRow a row) of
-  // verify blocks of at most 32 rows, whose taps follow each row's path; the
-  // commit then writes their history (addCommit).
+  // the sequences' bound, through `histories`, a table (laneTable) of each
+  // sequence's history before its rows and, for a prompt's, after them
+  // (another buffer): sequence s's taps before its first row read the
+  // first, and a prompt sequence's history after its rows goes to the
+  // second. With `tree`, the rows' places (a SplashTreeRow a row) of verify
+  // blocks of at most 32 rows, whose taps follow each row's path; the commit
+  // then writes their history (addCommit).
   static void addConvolution(metal::CommandGraph &graph, metal::MetalBuffer convolutionInput,
-                             std::span<const metal::MetalBuffer> historyIn,
-                             std::span<const metal::MetalBuffer> historyOut, metal::MetalBuffer taps,
-                             metal::MetalBuffer gated, metal::MetalBuffer streams, NgramShape shape,
-                             metal::MetalBuffer layout, const LayoutRows &rows, metal::MetalBuffer tree = {});
+                             const LaneTable &histories, metal::MetalBuffer taps, metal::MetalBuffer gated,
+                             metal::MetalBuffer streams, NgramShape shape, metal::MetalBuffer layout,
+                             const LayoutRows &rows, metal::MetalBuffer tree = {});
   // The history after the first `rows` rows of one sequence's prefill (a
   // state captured inside its command).
   static void addHistory(metal::CommandGraph &graph, metal::MetalBuffer convolutionInput,

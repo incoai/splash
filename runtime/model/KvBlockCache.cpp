@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <array>
+#include <limits>
 #include <mutex>
 #include <numeric>
 #include <optional>
@@ -62,8 +63,9 @@ struct KvBlockCache::Impl {
     const KvPageSource *source = nullptr;
     uint32_t place = 0;
     uint32_t slot = 0;
-    uint32_t lanes = 0;
+    uint64_t lanes = 0;
   };
+  static_assert(kLanes <= std::numeric_limits<decltype(Read::lanes)>::digits, "a read has a bit for each lane");
   // One read of a page's blocks a resolve misses in its layer, the reads
   // [first, end) of its blocks, in place order: from the first block's
   // record to the last's, the records between too.
@@ -266,14 +268,14 @@ void KvBlockCache::Impl::resolve(uint32_t layer, const Resolve &resolve, KvReadS
   for (const Miss &miss : misses) {
     // A block an earlier lane of the resolve missed is read once.
     if (const std::optional<uint32_t> slot = slots.find(miss.key)) {
-      reads[readOf[*slot]].lanes |= 1u << miss.lane;
+      reads[readOf[*slot]].lanes |= uint64_t{1} << miss.lane;
       *miss.location = *slot;
       ++stats.hits;
       continue;
     }
     const uint32_t slot = slots.claim(miss.key, load, false);
     readOf[slot] = static_cast<uint32_t>(reads.size());
-    reads.push_back({miss.source, miss.place, slot, 1u << miss.lane});
+    reads.push_back({miss.source, miss.place, slot, uint64_t{1} << miss.lane});
     *miss.location = slot;
   }
   stats.misses += reads.size();

@@ -127,6 +127,18 @@ from pathlib import Path
 import gguf
 import numpy as np
 
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT))
+
+from dev.tools.reference_common import (  # noqa: E402
+    read_tokens,
+    record_prefixes,
+    rms_norm,
+    sigmoid,
+    softcap,
+    unweighted_norm,
+)
+
 ARCHITECTURE = "inkling2_loop"
 # Inkling2LoopL2Clip's guard in the norm it divides by.
 CLIP_EPSILON = 1e-6
@@ -316,23 +328,6 @@ def bf16(x: np.ndarray) -> np.ndarray:
 # --rows: fp32 throughout, or the bf16 model's rows, rounded where the source
 # rounds (see application()).
 ROUNDINGS = {"fp32": exact, "bf16": bf16}
-
-
-def unweighted_norm(x: np.ndarray, eps: float) -> np.ndarray:
-    return x * (1.0 / np.sqrt(np.mean(x * x, axis=-1, keepdims=True) + eps))
-
-
-def rms_norm(x: np.ndarray, weight: np.ndarray, eps: float) -> np.ndarray:
-    return unweighted_norm(x, eps) * weight
-
-
-def sigmoid(x: np.ndarray) -> np.ndarray:
-    with np.errstate(over="ignore"):
-        return 1.0 / (1.0 + np.exp(-x))
-
-
-def softcap(x: np.ndarray, cap: float) -> np.ndarray:
-    return np.tanh(x / cap) * cap
 
 
 def l2_clip(x: np.ndarray, threshold: float) -> np.ndarray:
@@ -843,21 +838,6 @@ def forward(
         trace.values,
         final[:, 0],
     )
-
-
-def record_prefixes(count: int, records: int) -> list[int]:
-    """Up to records prefix lengths spread evenly over 1 to count - 1, the
-    longest included: the proper prefixes a logits dump scores."""
-    if count < 2 or records < 1:
-        return []
-    spread = np.linspace(1, count - 1, min(records, count - 1))
-    return sorted({int(length) for length in spread.round()})
-
-
-def read_tokens(path: Path) -> np.ndarray:
-    if path.suffix == ".npy":
-        return np.load(path).astype(np.int64).reshape(-1)
-    return np.array(path.read_text().split(), dtype=np.int64)
 
 
 def write_reference(
