@@ -74,7 +74,7 @@ from dev.tests.installer_fixtures import (
     tokenizer_release,
     write_target,
 )
-from install import assembly, families, hub, models, paths, upstream
+from install import assembly, families, hub, launcher, models, paths, upstream
 
 CHECK_VISION = upstream.check_vision  # the engine's, which tests stand in for
 # The engine's refusal of a model of no family Splash serves, naming what
@@ -114,6 +114,30 @@ class UpstreamTest(unittest.TestCase):
         ):
             upstream.prepare(chosen)
         return output.getvalue(), warnings.getvalue()
+
+    def test_list_reports_installed_variants_and_skips_broken_links(self):
+        def listing():
+            with (
+                mock.patch.object(paths, "MODELS", self.root / "models"),
+                mock.patch.dict(os.environ, SPLASH_PORT="invalid"),
+                contextlib.redirect_stdout(io.StringIO()) as output,
+            ):
+                self.assertEqual(launcher.main(["list"]), 0)
+            return output.getvalue().splitlines()
+
+        self.assertEqual(listing(), ["No installed models."])
+        fake = FakeHub(self, self.cache)
+        commit = "a" * 40
+        fake.publish("owner/model", commit, gguf_variants)
+        fake.publish(MOE.draft_repo, DRAFT_COMMIT, lambda p: draft_dir(p, MOE))
+        first = selection(self.root, "owner/model:Q4_K_M")
+        second = selection(self.root, "owner/model:Q8_0")
+        self.prepare(second)
+        self.prepare(first)
+        self.assertEqual(listing(), [f"{s.model} {commit}" for s in (first, second)])
+        second.link.unlink()
+        second.link.symlink_to(self.root / "gone")
+        self.assertEqual(listing(), [f"{first.model} {commit}"])
 
     def test_every_family_names_its_own_draft_repository(self):
         repos = [family.draft_repo for family in families.FAMILIES]

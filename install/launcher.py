@@ -707,7 +707,7 @@ def parse_args(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
     client_args = []
     is_client = bool(argv and argv[0] in clients.INSTALL_URLS)
-    if not is_client and "--" in argv:
+    if argv[:1] == ["serve"] and "--" in argv:
         boundary = argv.index("--")
         argv, client_args = argv[:boundary], argv[boundary + 1 :]
     parser = _Parser(
@@ -727,6 +727,7 @@ def parse_args(argv=None):
     )
     parser.add_argument("--version", action="version", version=_version())
     commands = parser.add_subparsers(dest="command", required=True)
+    commands.add_parser("list", help="list installed models and their target revisions")
     server = commands.add_parser(
         "serve",
         help="run the local server; Ctrl+C stops it",
@@ -825,6 +826,8 @@ def parse_args(argv=None):
             client_args = client_args[1:]
     else:
         args = parser.parse_args(argv)
+    if args.command == "list":
+        return args
     args.explicit_port = args.port is not None
     if not args.explicit_port:
         try:
@@ -882,6 +885,24 @@ def _serve_port(argv):
         return None
 
 
+def list_models():
+    from . import assembly
+
+    installed = set()
+    for link in model_artifacts.selection_links(paths.MODELS):
+        with contextlib.suppress(model_artifacts.ModelError, OSError):
+            record = assembly.verify(link)
+            revision = record["sources"]["target"]["revision"]
+            if revision is not None:
+                model_artifacts.split_model_id(record["model"])
+            installed.add((record["model"], revision or "local"))
+    if not installed:
+        print("No installed models.")
+    for model, revision in sorted(installed):
+        print(model, revision)
+    return 0
+
+
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
     try:
@@ -893,6 +914,8 @@ def main(argv=None):
             )
         raise
     try:
+        if args.command == "list":
+            return list_models()
         return serve(args) if args.command == "serve" else coding_client(args)
     except LauncherError as error:
         if not error.said:
