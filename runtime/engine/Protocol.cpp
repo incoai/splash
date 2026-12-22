@@ -1032,24 +1032,15 @@ ProtocolResult<ClientMessage> decodeImagePixels(std::vector<uint8_t> &&payload) 
   return success(ClientMessage{std::move(pixels)});
 }
 
-ProtocolResult<ClientMessage> decodeStatusRequest(const Frame &frame) {
+// Status and Release carry only a correlation id. Zero is valid.
+template <typename Request>
+ProtocolResult<ClientMessage> decodeControl(const Frame &frame, const char *name) {
   Reader reader(frame.payload);
-  StatusRequestFrame request;
+  Request request;
   if (!reader.u64(request.correlationId) || reader.remaining()) {
     return failure<ClientMessage>(
         makeIssue(FailureClass::ProtocolFatal, IssueCode::InvalidPayloadLength,
-                  0, "status request payload has an invalid length"));
-  }
-  return success(ClientMessage{request});
-}
-
-ProtocolResult<ClientMessage> decodeReleaseRequest(const Frame &frame) {
-  Reader reader(frame.payload);
-  ReleaseRequestFrame request;
-  if (!reader.u64(request.correlationId) || reader.remaining()) {
-    return failure<ClientMessage>(
-        makeIssue(FailureClass::ProtocolFatal, IssueCode::InvalidPayloadLength,
-                  0, "release request payload has an invalid length"));
+                  0, std::string(name) + " request payload has an invalid length"));
   }
   return success(ClientMessage{request});
 }
@@ -1224,9 +1215,9 @@ ProtocolResult<ClientMessage> decodeFrame(Frame &&frame,
     case FrameType::MaskResponse:
       return decodeMaskResponse(frame, limits);
     case FrameType::StatusRequest:
-      return decodeStatusRequest(frame);
+      return decodeControl<StatusRequestFrame>(frame, "status");
     case FrameType::ReleaseRequest:
-      return decodeReleaseRequest(frame);
+      return decodeControl<ReleaseRequestFrame>(frame, "release");
     case FrameType::Stop:
       return decodeRequestEnd<StopFrame>(frame);
     case FrameType::GpuShare:

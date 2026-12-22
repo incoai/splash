@@ -1496,6 +1496,14 @@ ModelDescriptor describeSourceModel(std::string name, std::string_view targetFor
     if (draft && layout.draftChoosesMaskToken()) layout.maskToken = draftMaskToken(draft, layout);
     if (draft) dflashLayout = readDraftLayout(draft, layout);
   }, *target);
+  if (draft && stated(draft, @"quantization_config")) {
+    NSDictionary *quantization = requireObject(draft, @"quantization_config", "draft quantization_config");
+    if (!std::holds_alternative<MuseGlimmerLayout>(*target) ||
+        ![quantization[@"quant_method"] isEqual:@"fractional_q4"])
+      throw std::invalid_argument("only Muse Glimmer's fractional_q4 draft loads quantized weights");
+    requireFractionalQ4Quantization(quantization, schemes);
+    dflashLayout.fractionalQ4 = true;
+  }
   // The family's tower, projecting into its text model's width.
   const ops::VisionLayout vision = std::visit(
       [](const auto &layout) { return ops::visionLayout(layout.visionTower, layout.hiddenSize); }, *target);

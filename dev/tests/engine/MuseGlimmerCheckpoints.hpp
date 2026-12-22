@@ -11,6 +11,7 @@
 #include "MuseGlimmerFixtures.hpp"
 #include "TestCheckpoint.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -18,6 +19,7 @@
 #include <random>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace gguf_fixtures {
@@ -102,6 +104,13 @@ inline std::vector<SyntheticTensor> museGlimmerCheckpoint(const model::MuseGlimm
   return tensors;
 }
 
+// An affine head at the root with the language trunk still under language_model.model.
+inline std::vector<SyntheticTensor> rootHead(std::vector<SyntheticTensor> tensors) {
+  for (SyntheticTensor &tensor : tensors)
+    if (tensor.name.starts_with("language_model.lm_head.")) tensor.name = tensor.name.substr(15);
+  return tensors;
+}
+
 // A checkpoint's tensors by transformers' names (model.language_model.*,
 // lm_head) where it names them as mlx-vlm does (language_model.model.*,
 // language_model.lm_head), values and all.
@@ -109,8 +118,18 @@ inline std::vector<SyntheticTensor> transformersNamed(std::vector<SyntheticTenso
   for (SyntheticTensor &tensor : tensors)
     if (tensor.name.starts_with("language_model.model."))
       tensor.name = "model.language_model." + tensor.name.substr(21);
-    else if (tensor.name.starts_with("language_model.lm_head."))
-      tensor.name = tensor.name.substr(15);
+  return rootHead(std::move(tensors));
+}
+
+// Locals converts the text checkpoint to MLX affine groups of 128 and
+// stores its scales, biases and norm vectors as F16.
+inline std::vector<SyntheticTensor> museGlimmerMlx128(const model::MuseGlimmerLayout &layout) {
+  auto tensors = transformersNamed(museGlimmerCheckpoint(layout, MuseGlimmerForm::Mlx));
+  std::erase_if(tensors, [](const auto &tensor) { return tensor.name.starts_with("vision_"); });
+  for (SyntheticTensor &tensor : tensors) {
+    if (tensor.dtype == "BF16") tensor.dtype = "F16";
+    if (tensor.name.ends_with(".scales") || tensor.name.ends_with(".biases")) tensor.shape.back() /= 2;
+  }
   return tensors;
 }
 

@@ -463,8 +463,8 @@ FFN are those `--captures yes` writes at the draft's ids 1, 13, 25, 37 and
 after `--records` prefixes, which `dev/benchmarks/logit_compare.py` compares
 with the engine's (`backend-benchmark --logits-from` scores the same
 prefixes). With `--draft DIR --draft-anchors POSITIONS` it runs the model's
-DFlash2 draft too, from its release's `config.json` and BF16
-`model.safetensors`, after the target, and writes `draft.json`: at each anchor
+DFlash2 draft too, from its release's `config.json` and BF16 or packed INT4
+weights, after the target, and writes `draft.json`: at each anchor
 the candidates, unary scores, edges and greedy chain, in the layout
 `teacher-logits --draft yes` writes the engine's lattice in. The draft reads
 the reference target's own rows, so the two references chain with no engine

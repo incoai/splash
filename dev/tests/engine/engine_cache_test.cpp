@@ -6,6 +6,7 @@
 #include "TestKvTier.hpp"
 #include "TestWriteBudget.hpp"
 #include "engine/Cache.hpp"
+#include "model/Model.hpp"
 #include "model/SlotFile.hpp"
 
 #include <algorithm>
@@ -370,6 +371,8 @@ void testProbeRefreshFollowsTheGraph() {
     require(cache.pollTransfers() && tier.restores == 2 &&
                 cache.kvRestoreStatus(2) == KvRestoreStatus::Failed,
             "the failed read was not reported");
+    require(probe.restoredChain().size() == 2,
+            "a live tip hid its poisoned ancestor from the waiting start");
     const uint64_t before = cache.snapshot().lookup.probeHashedBlocks;
     cache.refresh(probe, fixture.prompt, {});
     require(probe.cachedTokens() == 0 &&
@@ -617,6 +620,88 @@ void testNewPagesTheWorkDoesNotFillComeCleared() {
           "a page the replay does not write in full was not cleared, or one it does was");
   cache.endRequest(2);
   cache.endRequest(1);
+}
+
+// A new tail block needs its base and every window page cleared, even
+// where the reservation ends on a block boundary but the replay stops early.
+void testWindowedTailPagesComeCleared() {
+  for (const auto format : {kv::Format::Int8, kv::Format::BFloat16, kv::Format::Q4}) {
+    const kv::Layout layout{52, 2, 128, format, 0, false, 2047, 0x7777777777777};
+    const uint32_t unit = layout.windowUnitPages();
+    test::TestKvStorage storage{64, layout.bytesPerModelPage(), 4};
+    KvPool pool(storage, 0);
+    engine::Cache cache(pool, nullptr, nullptr, std::nullopt, CacheWindowPolicy{layout.windowPages(), unit});
+    std::ranges::fill(storage.content, 7);
+    cache.beginRequest(1);
+    cache.beginRequest(2);
+    require(cache.ensureTokens(1, 32).granted() && storage.cleared.empty(), "a full block was cleared");
+    require(cache.ensureTokens(1, 48).granted() && cache.ensureTokens(2, 64, 48).granted(),
+            "a windowed tail was not admitted");
+    require(storage.cleared.size() == 2 * (1 + unit), "a tail was not cleared once per page");
+    for (const uint64_t id : {1u, 2u}) {
+      const auto table = cache.pageTable(id);
+      const auto check = [&](std::span<const uint32_t> pages) {
+        require(pages.size() == 2 && storage.content.at(pages[0]) == 7 && storage.content.at(pages[1]) == 0,
+                "a full page was cleared or a tail page was left stale");
+      };
+      check(table.pages);
+      require(table.windows.size() == unit, "a tail block lost a window page");
+      for (const auto &window : table.windows) check(window);
+      cache.endRequest(id);
+    }
+    // A reservation for two whole blocks can run as several short commands.
+    // Clear each newly short block once, preserving every committed prefix.
+    storage.cleared.clear();
+    cache.beginRequest(3);
+    require(cache.ensureTokens(3, 64).granted() && storage.cleared.empty(), "a full reservation was cleared");
+    const auto table = cache.cutPageTable(3, 0, 8);
+    require(storage.cleared.size() == 1 + unit, "a shortened first block was not cleared");
+    storage.content[table.pages.front()] = 9;
+    static_cast<void>(cache.cutPageTable(3, 8, 8));
+    require(storage.cleared.size() == 1 + unit, "a partially written block was cleared again");
+    static_cast<void>(cache.cutPageTable(3, 16, 24));
+    require(storage.cleared.size() == 2 * (1 + unit) && storage.content[table.pages.front()] == 9,
+            "a later cut lost its prefix or left a stale tail");
+    cache.endRequest(3);
+  }
+}
+
+// Before the next chunk fills a block, the first chunk's attention reads
+// the whole block. An attention tile is smaller than a page, and the ANE
+// can cut a lane even inside a tile.
+void testPrefillSplitClearsOnlyTheNewPartialBlock() {
+  for (const uint32_t unit : {0u, 1u, 10u}) {
+    test::TestKvStorage storage{64, 4096, 4};
+    KvPool pool(storage, 0);
+    std::optional<CacheWindowPolicy> window;
+    if (unit) window = CacheWindowPolicy{64, unit};
+    engine::Cache cache(pool, nullptr, nullptr, std::nullopt, window);
+    cache.beginRequest(1);
+    require(cache.ensureTokens(1, 96).granted(), "split prefill was not admitted");
+    const auto table = cache.cutPageTable(1, 0, 96);
+    for (const uint32_t split : {model::chunkPartRows(45, 96), 39u}) {
+      std::ranges::fill(storage.content, 7);
+      storage.cleared.clear();
+      ModelBatchItem part{.tokenCount = split, .pageTable = table.pages, .windowTables = table.windows};
+      part.clearSplitTail(storage, 96);
+      const auto check = [&](std::span<const uint32_t> pages) {
+        require(storage.content[pages[0]] == 7 && !storage.content[pages[1]] && storage.content[pages[2]] == 7,
+                "a split prefill cleared the wrong block");
+      };
+      check(table.pages);
+      for (const auto &pages : table.windows) check(pages);
+      part.logicalPosition = split;
+      part.tokenCount = 8;
+      part.clearSplitTail(storage, 96);  // continues a block already written
+      part.logicalPosition = 0;
+      part.tokenCount = 64;
+      part.clearSplitTail(storage, 96);  // ends on a page boundary
+      part.tokenCount = split;
+      part.clearSplitTail(storage, 48);  // the command's own partial block
+      require(storage.cleared.size() == 1 + unit, "a split prefill cleared a block again");
+    }
+    cache.endRequest(1);
+  }
 }
 
 void testCacheLookupAndOneTokenReplay() {
@@ -5873,6 +5958,28 @@ void testWritersKeepTheirPages() {
   cache.checkInvariants();
 }
 
+// Leave the start one page short for the restore and its first work.
+// A retry must not read the same tail into fresh pages over and over.
+void checkWindowReadAdmission(Windowed &windowed, const test::TestKvTier &tier,
+                              uint64_t id, const CacheLookup &lookup, uint32_t restorePages) {
+  auto &cache = windowed.cache;
+  const uint32_t limit = 16;
+  const auto budget = std::exchange(windowed.storage.budgetPages, limit);
+  const uint32_t free = limit - cache.snapshot().pool.pagesPrefix;
+  const uint32_t before = tier.restores;
+  for (uint32_t rows : {1u, KvCache::pageTokens, KvCache::pageTokens + 1}) {
+    const uint32_t workPages = (rows > KvCache::pageTokens ? 2u : 1u) * Windowed::kBlockPages;
+    const uint32_t held = free - restorePages - workPages + 1;
+    const auto denied = cache.restoreRequest(id, lookup, {held, 0}, lookup.resumeBoundary() + rows);
+    require(!denied.granted() && denied.additionalPages == restorePages + workPages &&
+                denied.keptPages[0] == held + restorePages + workPages && tier.restores == before &&
+                cache.kvRestoreStatus(id) == KvRestoreStatus::None && cache.pageTable(id).pages.empty(),
+            "a refused start launched a window read or lost its first work's page claim");
+    cache.checkInvariants();
+  }
+  windowed.storage.budgetPages = budget;
+}
+
 // A windowed block's window unit lives while a state's tail holds it: a request's growth takes a base page and a
 // window unit a block, its tables name them by logical page, a published block owns its base page, and its unit
 // only within a state's tail; a request that resumes holds the units of the tail alone; a demotion writes the parts
@@ -5951,6 +6058,7 @@ void testWindowUnitsGoWithTheirBlocks() {
   tier.blocks.clear();
   cache.beginRequest(2);
   CacheLookup lookup = cache.lookup(prompt, {});
+  checkWindowReadAdmission(windowed, tier, 2, lookup, 3 + 2 * Windowed::kUnitPages);
   require(lookup.state && lookup.resumeBoundary() == 3 * KvCache::pageTokens && admitRestore(cache, 2, lookup).granted(),
           "the chain did not restore");
   const PageTableState restored = cache.pageTable(2);
@@ -7394,6 +7502,7 @@ void testAPointOnTheSsdHoldsItsWindowAsPartsOrUnits() {
     // The resume reads the state and the tail's window parts alone.
     cache.beginRequest(2);
     CacheLookup resume = cache.lookup(prompt, {});
+    checkWindowReadAdmission(windowed, tier, 2, resume, 2 * Windowed::kUnitPages);
     require(resume.state && resume.resumeBoundary() == 4 * KvCache::pageTokens &&
                 admitRestore(cache, 2, resume).granted(),
             how + "the demoted point did not resume");
@@ -8207,7 +8316,7 @@ void testHostReclaimOfOverlappingWindows() {
                                    held.window->windowUnits, held.kvTier.demotions, boundaries};
     return std::pair{result, visits};
   };
-  for (const auto &[window, unit] : {std::pair{16u, 3u}, {32u, 5u}, {64u, 3u}}) {
+  for (const auto &[window, unit] : {std::pair{16u, 3u}, {32u, 5u}, {64u, 3u}, {64u, 10u}}) {
     const auto [actual, visits] = run(32, window, unit, false);
     const auto [reference, full] = run(32, window, unit, true);
     require(actual == reference, "a fast head changed a host claim or a later turn's prefix");
@@ -10838,6 +10947,8 @@ int main() {
     testProbeCannotCrossCaches();
     testPageTableReportsWhatChanged();
     testNewPagesTheWorkDoesNotFillComeCleared();
+    testWindowedTailPagesComeCleared();
+    testPrefillSplitClearsOnlyTheNewPartialBlock();
     testCacheLookupAndOneTokenReplay();
     testLazyJunctionMaterialization();
     testLazyJunctionOnlyAtABranchPoint();

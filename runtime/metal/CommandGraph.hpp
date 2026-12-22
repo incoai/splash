@@ -200,10 +200,11 @@ public:
   }
   // A host step as host() adds one, whose beside dispatches are those added
   // after it up to joinHost() or the next event step, whoever encodes them:
-  // a decode step stages its PLE rows beside its target's work up to their
-  // gather (model/Qwen4Steps.cpp).
-  void hostBeside(std::function<void()> work, HostStepGpu gpu, std::vector<MetalBuffer> writes) {
-    host(std::move(work), {}, gpu, {}, {}, std::move(writes));
+  // stage PLE rows beside the target's work up to their gather, then start
+  // the next command's reads (model/Qwen4Steps.cpp).
+  void hostBeside(std::function<void()> work, HostStepGpu gpu, std::vector<MetalBuffer> writes,
+                  std::function<void()> then = {}) {
+    host(std::move(work), {}, gpu, std::move(then), {}, std::move(writes));
     openHost_ = events_.size() - 1;
   }
   // Ends the beside dispatches of the step hostBeside() added, if they are

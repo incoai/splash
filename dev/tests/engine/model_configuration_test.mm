@@ -119,10 +119,20 @@ void checkFractionalBlocks(const std::filesystem::path &fixtures) {
     hex(group[@"offset"], offsets);
     hex(group[@"q4k"], blocks);
   }
-  const uint64_t rows = groups.count;
-  require(rows == 32 && codes.size() == rows * 128 && scales.size() == rows * 2 && offsets.size() == rows * 2 &&
-              blocks.size() == rows * 144,
+  const uint64_t golden = groups.count;
+  require(golden == 32 && codes.size() == golden * 128 && scales.size() == golden * 2 &&
+              offsets.size() == golden * 2 && blocks.size() == golden * 144,
           "int4-q4k-groups.json is not 32 groups of codes, scales, zero points and blocks");
+  // Check the full 63-way reference at a subnormal tie and at the F16
+  // limit. 32768 * 2 needs an even multiplier to represent it exactly.
+  for (const auto &[scale, offset] : {std::pair{0x0001u, 0x3800u}, {0x7bffu, 0xbc00u}, {0x7800u, 0xc000u}}) {
+    for (uint8_t at = 0; at < 128; ++at) codes.push_back(at);
+    scales.insert(scales.end(), {uint8_t(scale), uint8_t(scale >> 8)});
+    offsets.insert(offsets.end(), {uint8_t(offset), uint8_t(offset >> 8)});
+    const auto block = gguf_fixtures::fractionalQ4K(codes.data() + codes.size() - 128, scale, offset);
+    blocks.insert(blocks.end(), block.begin(), block.end());
+  }
+  const uint64_t rows = blocks.size() / 144;
   const test::TemporaryDirectory directory("splash-fractional-q4");
   test::writeSyntheticShard(directory.path() / "model.safetensors", {{"m.weight_packed", "U8", {rows, 128}, codes},
                                                                      {"m.weight_scale", "F16", {rows, 1}, scales},
@@ -1897,9 +1907,9 @@ void testInkling2(const std::filesystem::path &fixtures) {
 // INT4 one's, int4-tensors.json, and museGlimmerCheckpoint's NVFP4 one), the
 // BF16 one's otherwise under --weights auto, and so is an MLX conversion of
 // it by mlx-vlm's names (mlx-4bit-config.json, mlx-4bit-tensors.json);
-// headers that lack a projection are refused, naming it, and so are a
-// fractional_q4 of other bits, groups or packing and an MLX conversion's head
-// named lm_head, before any download. Its released draft
+// headers that lack a projection are refused, naming it, and so is a
+// fractional_q4 of other bits, groups or packing, before any download.
+// Its released draft
 // reads the rows its layers 1, 13, 25, 37 and 49 write, at its target's RMS
 // epsilon, 1e-5, with mask token 201818 and no softcap, which a draft of it
 // states as 0 or not at all, beside its release's config and its GGUF
@@ -2022,8 +2032,7 @@ void testMuseGlimmer(const std::filesystem::path &fixtures) {
   // and its text shards' headers (mlx-4bit-tensors.json), which
   // museGlimmerCheckpoint's MLX one names and shapes alike, load the same
   // under either --weights; the release's tensors by those names load as
-  // the release's. A conversion whose head is named lm_head is refused,
-  // naming the head it lacks.
+  // the release's. Some conversions keep the head at the root.
   SourceModel mlx = checkpoint;
   mlx.config = text(fixtures / "muse-glimmer-1.5-30b" / "mlx-4bit-config.json");
   const std::vector<test::SyntheticTensor> mlxReleased =
@@ -2042,12 +2051,8 @@ void testMuseGlimmer(const std::filesystem::path &fixtures) {
                                                       : "language_model.model." + tensor.name.substr(21);
   require(checked(checkpoint, mlxNames) == layout.family && weights && weights->differ,
           "Muse Glimmer's release by MLX's names did not load as the release");
-  std::vector<test::SyntheticTensor> topHead = mlxReleased;
-  for (test::SyntheticTensor &tensor : topHead)
-    if (tensor.name.starts_with("language_model.lm_head.")) tensor.name = tensor.name.substr(15);
-  rejects([&] { static_cast<void>(checked(mlx, topHead)); },
-          "safetensors weights this build cannot load: missing source tensor: language_model.lm_head.weight",
-          "a Muse Glimmer MLX conversion whose head is named lm_head was accepted");
+  require(checked(mlx, gguf_fixtures::rootHead(mlxReleased)) == layout.family && weights && !weights->differ,
+          "Muse Glimmer's MLX conversion with a root lm_head did not load as the same model");
   // Its packed INT4 checkpoint (int4-config.json, quant_method
   // fractional_q4; int4-tensors.json, its text shards' headers, which
   // museGlimmerCheckpoint's INT4 one names and shapes alike): its
@@ -2105,6 +2110,15 @@ void testMuseGlimmer(const std::filesystem::path &fixtures) {
                                R"("block_size": 16, "final_logit_softcapping": 0.0,)"))
                   .draft == descriptor.draft,
           "a Muse Glimmer draft that states its softcap as none made another draft");
+  // The optional packed assistant changes only the projections it loads.
+  const SourceModel packedDraft = release.with(
+      &SourceModel::draft, R"("use_cache": false)",
+      R"("quantization_config":{"quant_method":"fractional_q4","bits":4,"group_size":256,"format":"packed"})");
+  auto expected = descriptor.draft;
+  expected.fractionalQ4 = true;
+  require(inspect(packedDraft).draft == expected, "the packed assistant changed Muse Glimmer's draft geometry");
+  refuses(packedDraft.with(&SourceModel::draft, R"("group_size":256)", R"("group_size":128)"),
+          "quantization_config of fractional_q4 must be 4 bits in groups of 256", "an INT4 draft of group 128 loaded");
   // With its vision tower, its release's vision_config, which the installer
   // derives from its mmproj too (install/gguf.py), names Muse Glimmer 1.5's
   // tower; one of another tower is refused naming the key.

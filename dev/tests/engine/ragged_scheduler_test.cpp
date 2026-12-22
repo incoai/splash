@@ -1152,6 +1152,40 @@ void measure(Sim &sim) {
   }
 }
 
+// A paused split leaves even a full chunk on the GPU. The two prices
+// survive the pause, including its last GPU command before a probe.
+void testSplitPauseUsesGpuPrice() {
+  test::TimingProfile profile = test::k48G27B;
+  profile.splitRows = 1024;
+  profile.turnaroundMilliseconds = profile.megapairMilliseconds = 0;
+  profile.splitRowMilliseconds = 0.4;
+  profile.rowMilliseconds = 1;
+  Sim sim(profile);
+  measure(sim);
+  sim.decoder(1);
+  const auto nextRows = [&] {
+    sim.lane(2, 0, 4096);
+    while (sim.plan().kind == WorkKind::Decode)
+      completeDecode(sim);
+    return rowsOf(sim.plan());
+  };
+  const auto remove = [&] {
+    sim.scheduler.cancel(2);
+    sim.scheduler.remove(2);
+  };
+  const uint32_t before = nextRows();
+  require(before >= profile.splitRows, "the split's price did not fit its minimum");
+  remove();
+  auto paused = sim.commandLimits;
+  paused.minimumUnitRows = 1;
+  sim.scheduler.setLimits(paused);
+  require(nextRows() == Scheduler::kFloorRows, "a paused split still sized GPU work at the split's price");
+  sim.step();
+  remove();
+  sim.scheduler.setLimits(sim.commandLimits);
+  require(nextRows() == before, "the pause's GPU command changed the split's price");
+}
+
 // A contended rest the line puts within a tenth past the unit's time, G or
 // where longer the floor's rows', runs whole, one past that which two units
 // within G hold in two even halves of whole tiles, neither below the floor: on
@@ -3333,6 +3367,7 @@ constexpr test::TestCase kTests[] = {
     {"testA48GUnitsHoldTheFloorWithoutItsSplit", testA48GUnitsHoldTheFloorWithoutItsSplit},
     {"testA48GUnitsTakeTheSplit", testA48GUnitsTakeTheSplit},
     {"testADeepPromptsUnitsTakeAboutG", testADeepPromptsUnitsTakeAboutG},
+    {"testSplitPauseUsesGpuPrice", testSplitPauseUsesGpuPrice},
     {"testARestRunsInTwoEvenHalves", testARestRunsInTwoEvenHalves},
     {"testAGapSizesUnitsDownToTheFloor", testAGapSizesUnitsDownToTheFloor},
     {"testARestIsJudgedByItsUnitsTime", testARestIsJudgedByItsUnitsTime},

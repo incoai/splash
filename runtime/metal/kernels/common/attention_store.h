@@ -3,6 +3,7 @@
 #include "metal/abi/PagedAttention.h"
 #include "metal/kernels/common/kv_extent.h"
 #include "metal/kernels/common/kv_nvfp4.h"
+#include "metal/kernels/common/kv_q4.h"
 #include "metal/kernels/common/kv_paging.h"
 #include <metal_stdlib>
 
@@ -19,18 +20,19 @@ using namespace metal;
 // position overwrites them. INT8 pages take a scale per row and head, the
 // largest magnitude of the head's values over 127, and codes of the values
 // over it rounded to nearest within +-127 (all zero for a zero row); BF16
-// pages take the values' bits; NVFP4 pages each block of 16 dimensions'
-// codes and scale (kv_nvfp4.h), a block the 16 lanes of half a simdgroup,
-// whose early return is the threadgroup's, so every lane takes part. Slots
+// pages take the values' bits. NVFP4 and Q4 quantize a block of 16 or 32
+// dimensions within a simdgroup. All lanes take part, each even lane
+// storing a pair of codes and the block's first storing its scale. Slots
 // are addressed inside the head's slab of the page: the page index functions
 // at page zero and head zero, or a token's row of the format's bytes.
 
 // The scratch of a row's scale reductions, by CacheElement: a maximum per
 // simdgroup of the HeadDim threads for the keys and then the values, for
-// INT8; BF16 has none, and NVFP4's reduce within a simdgroup.
+// INT8; BF16 has none, and the 4-bit formats reduce within a simdgroup.
 #define SPLASH_STORE_MAXIMA_int8_t(HeadDim) threadgroup float maxima[2 * ((HeadDim) / 32)];
 #define SPLASH_STORE_MAXIMA_bfloat(HeadDim) threadgroup float *maxima = nullptr;
 #define SPLASH_STORE_MAXIMA_SplashKvNvfp4(HeadDim) threadgroup float *maxima = nullptr;
+#define SPLASH_STORE_MAXIMA_SplashKvQ4(HeadDim) threadgroup float *maxima = nullptr;
 
 // The largest magnitude of each of the threadgroup's two values, keys' first
 // in `maxima`, values' after them: every thread's, through a maximum per
@@ -72,23 +74,28 @@ __attribute__((always_inline)) inline void splash_store_kv_slot(
   const SplashKvPageTensors<CacheElement> slab =
       SplashKvAddressing<KVHeads, HeadDim, CacheElement>(kv, head).page(page);
   const uint page_token = (sequence.committed_tokens + row) % SplashKvPageTokens;
-  if constexpr (is_same<CacheElement, SplashKvNvfp4>::value) {
-    static_assert(ValuesTokenMajor, "NVFP4 pages hold token-major values");
-    using Bytes = SplashKvPageBytes<KVHeads, HeadDim, CacheElement>;
-    const SplashNvfp4Lane key_code = splash_nvfp4_quantize_lane(key);
-    const SplashNvfp4Lane value_code = splash_nvfp4_quantize_lane(value);
-    const uint key_pair = simd_shuffle_xor(key_code.code, 1), value_pair = simd_shuffle_xor(value_code.code, 1);
-    const ulong data = ulong(page_token) * Bytes::TokenData + dimension / 2;
+  using Format = SplashKvFormat<CacheElement>;
+  if constexpr (Format::ScaleBlock) {
+    static_assert(Format::DataBits == 4, "a byte holds a pair of codes");
+    static_assert(ValuesTokenMajor == is_same<CacheElement, SplashKvNvfp4>::value, "packed value order");
+    const auto quantize = [](bfloat x) {
+      if constexpr (is_same<CacheElement, SplashKvQ4>::value) return splash_q4_quantize_lane(x);
+      else return splash_nvfp4_quantize_lane(x);
+    };
+    const auto k = quantize(key), v = quantize(value);
+    const uint key_pair = simd_shuffle_xor(k.code, 1), value_pair = simd_shuffle_xor(v.code, 1);
     if (dimension % 2 == 0) {
-      slab.keys[data] = uchar(key_code.code | key_pair << 4);
-      slab.values[data] = uchar(value_code.code | value_pair << 4);
+      const ulong ki = splash_kv_key_index<KVHeads, HeadDim / 2>(0, 0, page_token, dimension / 2);
+      const ulong vi = splash_kv_value_index<KVHeads, HeadDim / 2, ValuesTokenMajor>(0, 0, page_token, dimension / 2);
+      slab.keys[ki] = uchar(k.code | key_pair << 4);
+      slab.values[vi] = uchar(v.code | value_pair << 4);
     }
-    if (dimension % SplashKvFormat<CacheElement>::ScaleBlock == 0) {
-      const ulong scale = ulong(page_token) * Bytes::TokenScale + dimension / SplashKvFormat<CacheElement>::ScaleBlock;
-      slab.key_scales[scale] = uchar(key_code.scale);
-      slab.value_scales[scale] = uchar(value_code.scale);
+    if (dimension % Format::ScaleBlock == 0) {
+      const uint scale = page_token * (HeadDim / Format::ScaleBlock) + dimension / Format::ScaleBlock;
+      using Scale = typename Format::Scale;
+      slab.key_scales[scale] = Scale(k.scale);
+      slab.value_scales[scale] = Scale(v.scale);
     }
-    return;
   } else {
     static_assert(splash_kv_element_per_dimension<CacheElement>(), "a format of one element a dimension");
     const ulong key_index = splash_kv_key_index<KVHeads, HeadDim>(0, 0, page_token, dimension);

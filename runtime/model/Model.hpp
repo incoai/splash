@@ -509,6 +509,19 @@ struct ModelBatchItem final {
   // by logical page, the j-th page of each block's window unit. Empty
   // without a window.
   std::span<const std::vector<uint32_t>> windowTables{};
+
+  // A physical chunk attends before the next chunk fills the rest of
+  // its page. Even a masked BF16 value there can contribute 0 x NaN.
+  // Clear only a block this chunk starts and the command will fill.
+  void clearSplitTail(kv::ExtentStorage &storage, uint64_t commandEnd) const {
+    const uint64_t end = logicalPosition + tokenCount;
+    const uint64_t block = end / kv::kPageTokens, tail = end % kv::kPageTokens;
+    if (!tail || tail > tokenCount || block >= commandEnd / kv::kPageTokens)
+      return;
+    storage.clearPages(pageTable.subspan(block, 1));
+    for (const auto &window : windowTables)
+      storage.clearPages(std::span(window).subspan(block, 1));
+  }
 };
 
 struct ModelStepResult final {

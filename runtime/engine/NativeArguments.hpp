@@ -90,8 +90,9 @@ struct NativeArguments final {
   // stream the rest from the SSD, as the memory planner decides (auto,
   // without the option) or loaded whole (off)
   // (RuntimeResourcesConfig::pleMemory, expertMemory).
-  StreamedSetting pleMemory;
-  StreamedSetting expertMemory;
+  StreamedSetting pleMemory, expertMemory;
+  // --expert-file-cache on|off (RuntimeResourcesConfig::expertFileCache).
+  bool expertFileCache = false;
   // --ple-file-cache on|off|auto (RuntimeResourcesConfig::pleFileCache).
   model::TableFileCache pleFileCache = model::TableFileCache::Auto;
   // --sparse-kv-memory BYTES|auto: the target of a block-sparse target's hot

@@ -420,7 +420,7 @@ AneFfnFinished finishAneFfn(const AneFfnModel &model, const AneFfnStart &start, 
       return noGain("no Neural Engine split beats its " + fixed(timings.gpuAlone) + layer + " by enough");
     // One step's units name the program, two steps' where one step's fit
     // chooses none: its one-step functions then serve where their chunks gain.
-    const uint32_t units = first.value_or(*two);
+    const uint32_t units = first ? *first : *two;
     // One program serves both kinds of command (ops::AneFfn::programRows),
     // its one-step functions timed on it before its split is made.
     const auto sharesAt = [&](uint32_t aneUnits) {

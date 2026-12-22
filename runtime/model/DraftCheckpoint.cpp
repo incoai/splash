@@ -2,6 +2,7 @@
 #include "metal/abi/DraftAttention.h"
 #include "model/DFlashDraft.hpp"
 #include "model/GgufPreparation.hpp"
+#include "model/SafetensorsImage.hpp"
 
 #include <initializer_list>
 #include <string>
@@ -17,7 +18,7 @@ bool quantizedStorage(const std::string &dtype) {
   return dtype.starts_with('U') || dtype.starts_with('I') || dtype.starts_with("F8");
 }
 
-// Plans one image from the checkpoint's BF16 tensors, which must have the
+// Plans one image from the checkpoint's tensors, which must have the
 // shapes the draft reads.
 class Builder {
 public:
@@ -31,18 +32,32 @@ public:
     image_.copy({name, ggml::kBF16, tensor.offset, 1, tensor.bytes, {}, tensor.file});
   }
 
-  // A projection of `columns` inputs: its parts' rows in order, af4g64 planes.
-  void projection(std::initializer_list<std::pair<std::string, uint64_t>> parts, uint64_t columns) {
-    const QuantFormat &format = kQuantFormats[GGUF_FMT_AF4G64];
+  // A projection of `columns` inputs: its parts' rows in order, af4g64
+  // planes of BF16 tensors, or with `fractionalQ4` Q4_K planes of packed INT4
+  // modules (safetensors::fractionalQuantized); a part stored the other way
+  // is refused.
+  void projection(std::initializer_list<std::pair<std::string, uint64_t>> parts, uint64_t columns,
+                  bool fractionalQ4 = false) {
+    const uint32_t id = fractionalQ4 ? GGUF_FMT_Q4K : GGUF_FMT_AF4G64;
+    const QuantFormat &format = kQuantFormats[id];
     std::vector<gguf::TensorRows> sources;
     uint64_t rows = 0;
     for (const auto &[name, count] : parts) {
-      const SourceTensor &tensor = require(name + ".weight", {count, columns});
-      sources.push_back({name, format.ggml_type, 0, count, ggufRowBytes(format, columns), {}, tensor.file,
-                         {.bfloat16 = &tensor}});
+      if (fractionalQ4) {
+        if (checkpoint_.find(name + ".weight"))
+          throw WeightStoreError("expected a packed INT4 draft projection: " + name);
+        sources.push_back(safetensors::fractionalQuantized(checkpoint_, name, count, columns));
+      } else {
+        if (checkpoint_.find(name + ".weight_packed") || checkpoint_.find(name + ".weight_scale") ||
+            checkpoint_.find(name + ".weight_offset"))
+          throw WeightStoreError("expected a BF16 draft projection: " + name);
+        const SourceTensor &tensor = require(name + ".weight", {count, columns});
+        sources.push_back({name, format.ggml_type, 0, count, ggufRowBytes(format, columns), {}, tensor.file,
+                           {.bfloat16 = &tensor}});
+      }
       rows += count;
     }
-    gguf::Repack repack = image_.planes(GGUF_FMT_AF4G64, rows, columns, parts.begin()->first);
+    gguf::Repack repack = image_.planes(id, rows, columns, parts.begin()->first);
     repack.sources = std::move(sources);
     image_.repack(std::move(repack));
   }
@@ -50,7 +65,7 @@ public:
   [[nodiscard]] gguf::Image finish() { return image_.finish(); }
 
 private:
-  // A draft loads from its release's BF16 tensors, which it quantizes itself.
+  // Outside the packed projections the draft requires BF16 tensors.
   // Another dtype is refused by name; a quantization's (quantizedStorage) is
   // a draft quantized before, as an MLX 4-bit conversion of the release
   // stores its projections (U32 codes beside scales and biases), and holds no
@@ -58,8 +73,7 @@ private:
   const SourceTensor &require(const std::string &name, const std::vector<uint64_t> &shape) const {
     const SourceTensor &tensor = checkpoint_.require(name);
     if (tensor.dtype != "BF16")
-      throw WeightStoreError("a DFlash2 draft loads from its release's BF16 tensors, which Splash quantizes itself: " +
-                             name + " is " + tensor.dtype +
+      throw WeightStoreError("expected a BF16 draft tensor, but " + name + " is " + tensor.dtype +
                              (quantizedStorage(tensor.dtype) ? ", as a draft quantized before stores it" : ""));
     if (tensor.shape != shape) throw WeightStoreError("source tensor shape does not match: " + name);
     return tensor;
@@ -81,15 +95,15 @@ gguf::Image layerImage(const SafetensorsCheckpoint &checkpoint, const DFlashDraf
   b.stored(prefix + "input_layernorm.weight", {hidden});
   convolution(prefix + "attention_conv");
   b.projection({{attention + "q_proj", layout.attentionSize}, {attention + "k_proj", kv}, {attention + "v_proj", kv}},
-               hidden);
+               hidden, layout.fractionalQ4);
   b.stored(attention + "q_norm.weight", {layout.attentionHeadDimension});
   b.stored(attention + "k_norm.weight", {layout.attentionHeadDimension});
-  b.projection({{attention + "o_proj", hidden}}, layout.attentionSize);
+  b.projection({{attention + "o_proj", hidden}}, layout.attentionSize, layout.fractionalQ4);
   b.stored(prefix + "post_attention_layernorm.weight", {hidden});
   convolution(prefix + "mlp_conv");
-  b.projection({{prefix + "mlp.gate_proj", layout.intermediateSize}}, hidden);
-  b.projection({{prefix + "mlp.up_proj", layout.intermediateSize}}, hidden);
-  b.projection({{prefix + "mlp.down_proj", hidden}}, layout.intermediateSize);
+  b.projection({{prefix + "mlp.gate_proj", layout.intermediateSize}}, hidden, layout.fractionalQ4);
+  b.projection({{prefix + "mlp.up_proj", layout.intermediateSize}}, hidden, layout.fractionalQ4);
+  b.projection({{prefix + "mlp.down_proj", hidden}}, layout.intermediateSize, layout.fractionalQ4);
   return b.finish();
 }
 
@@ -97,7 +111,7 @@ gguf::Image modelImage(const SafetensorsCheckpoint &checkpoint, const DFlashDraf
   Builder b(checkpoint, "model.bin", layout.layers, 1);
   const std::string selector = "candidate_selector.";
   const uint64_t hidden = layout.hiddenSize;
-  b.projection({{"fc", hidden}}, layout.targetHiddenSize());
+  b.projection({{"fc", hidden}}, layout.targetHiddenSize(), layout.fractionalQ4);
   b.stored("hidden_norm.weight", {hidden});
   b.stored("norm.weight", {hidden});
   b.projection({{selector + "hidden_projection", layout.selectorRank}}, hidden);

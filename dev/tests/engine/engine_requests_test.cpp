@@ -306,6 +306,26 @@ void testSharedPrefillProducerFailureReleasesWaiters() {
   }
 }
 
+// Two waiters share more with one another than with the first producer.
+// Its cancellation leaves one to publish the longer prefix for the other.
+void testSharedPrefillWaiterChangesProducer() {
+  test::EngineHarness h({.pages = 1024,
+                         .engine = {.prefillCheckpointTokens = 32768},
+                         .shape = test::commandShape(2048)});
+  std::vector<uint32_t> prompt(8193, 7);
+  h.engine.submit(request(1, prompt));
+  std::fill(prompt.begin() + 4096, prompt.end(), 8);
+  h.engine.submit(request(2, prompt));
+  std::fill(prompt.begin() + 7168, prompt.end(), 9);
+  h.engine.submit(request(3, prompt));
+  h.runUntil([&] { return h.engine.snapshot().scheduler.waitingPrefix == 2; },
+             "the siblings did not wait for the first producer");
+  h.engine.cancel(1, h.now());
+  h.runUntilIdle();
+  require(h.engine.snapshot().completed == 2 && h.engine.snapshot().cancelled == 1 && h.model.restored == 7168,
+          "the surviving waiter did not follow the replacement producer's longer prefix");
+}
+
 void testSharedPrefillWaiterCancellationAndDeadline() {
   for (bool cancelled : {false, true}) {
     test::EngineHarness h({.pages = 64});
@@ -395,6 +415,30 @@ void testSharedPrefillHonorsPriorityAndLateArrival() {
     if (!foreground)
       require(model.prefillRows == 5010 && model.restored == 4992,
               "late arrival missed the producer's planned replay point");
+  }
+}
+
+// The first 2048 rows are already in flight when the sibling arrives.
+// A 4272-token prompt has no intermediate checkpoint. A shared boundary
+// can still be captured if its whole draft window lies ahead.
+void testLateSharedPrefixBeforeFirstCheckpoint() {
+  const std::array<std::pair<uint32_t, bool>, 4> cases{
+      {{4064, false}, {4096, false}, {4224, false}, {4224, true}}};
+  for (const auto &[shared, denied] : cases) {
+    test::EngineHarness h({.pages = 4096, .window = CacheWindowPolicy{64, 10}});
+    if (denied)
+      h.model.denyReservationAt = shared;
+    std::vector<uint32_t> prompt(4272, 7);
+    h.engine.submit(request(1, prompt));
+    require(h.tick() && h.engine.commandInFlight() && h.model.prefillRows == 2048,
+            "the producer's first chunk did not start");
+    std::fill(prompt.begin() + shared, prompt.end(), 8);
+    h.engine.submit(request(2, prompt));
+    h.runUntilIdle();
+    const uint32_t reused = shared >= 4096 && !denied ? shared : 0;
+    require(h.events.completedCount == 2 && h.events.failedCount == 0 &&
+                h.model.restored == reused && h.model.prefillRows == 2 * prompt.size() - reused,
+            "a late sibling recomputed an available prefix or restored an incomplete draft window");
   }
 }
 
@@ -3840,10 +3884,12 @@ std::span<const test::TestCase> requestsTests() {
        testSharedPrefillReleasesDifferentJunctionsIndependently},
       {"testSharedPrefillEvictedPublicationFallsBack", testSharedPrefillEvictedPublicationFallsBack},
       {"testSharedPrefillProducerFailureReleasesWaiters", testSharedPrefillProducerFailureReleasesWaiters},
+      {"testSharedPrefillWaiterChangesProducer", testSharedPrefillWaiterChangesProducer},
       {"testSharedPrefillWaiterCancellationAndDeadline", testSharedPrefillWaiterCancellationAndDeadline},
       {"testSharedPrefillFailedPublicationFallsBack", testSharedPrefillFailedPublicationFallsBack},
       {"testSharedPrefillDoesNotBlockUnrelatedWork", testSharedPrefillDoesNotBlockUnrelatedWork},
       {"testSharedPrefillHonorsPriorityAndLateArrival", testSharedPrefillHonorsPriorityAndLateArrival},
+      {"testLateSharedPrefixBeforeFirstCheckpoint", testLateSharedPrefixBeforeFirstCheckpoint},
       {"testLateSharedPrefillExtendsTheProducerPlan", testLateSharedPrefillExtendsTheProducerPlan},
       {"testLateSiblingBoundaryNeedsAWholeDraftWindow", testLateSiblingBoundaryNeedsAWholeDraftWindow},
       {"testLateSiblingJunctionAtOrPastAPlannedCheckpoint", testLateSiblingJunctionAtOrPastAPlannedCheckpoint},

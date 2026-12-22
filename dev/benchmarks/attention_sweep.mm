@@ -14,9 +14,9 @@
 // print the same digests, whatever their storage.
 //
 // usage: attention-sweep METALLIB [--histories 0,2048,...] [--rows 2048,...]
-//                        [--shapes 27b,35b,122b,fn,q4,flint-window,flint-full,inkling-window,inkling-full]
+//                        [--shapes 27b,35b,122b,fn,q4,flint-window,flint-full,inkling-window,inkling-full,muse-full]
 //                        [--lanes 1,4] [--verify-rows 8,16] [--lane-rows 16,6,5,5] [--repeat N]
-//                        [--phases both|verify|prefill] [--compare-metallib PATH] [--kv-format int8|bf16|nvfp4]
+//                        [--phases both|verify|prefill] [--compare-metallib PATH] [--kv-format int8|bf16|nvfp4|q4_gs32_zpf16]
 //                        [--extent-pages N] [--qsa shared|independent|overlapping|pages|indexer]
 //                        [--located]
 //
@@ -32,6 +32,10 @@
 // over 4 KV heads of 128 dimensions with a learned sink per query head, 35
 // that attend a window of the 512 keys before each row and 14 that attend
 // the whole history (ops::AttentionVariant).
+//
+// muse-full is one of Muse Glimmer's 13 full-attention layers, with
+// unrotated keys, BF16 activations and a choice of INT8, BF16 or
+// q4_gs32_zpf16 KV. The windowed layers keep BF16 KV in the last case.
 //
 // inkling-window and inkling-full are Inkling-2-Mini's relative attention
 // (ops::RelativeAttention): 24 query heads over 8 KV heads of 128
@@ -126,10 +130,9 @@ constexpr uint32_t kPrefillRows = SPLASH_PREFILL_TOKEN_BUDGET;
 
 // The swept attention layer is the second of the extents' two.
 constexpr uint32_t kLayer = 1;
-// The memory plan's extents of the full models: 16, 10, 12, 12 and 49
-// attention layers.
+// Layer counts for sizing extents. Muse Glimmer's base page holds the 13 full layers.
 constexpr uint32_t kModelLayers27b = 16, kModelLayers35b = 10, kModelLayers122b = 12, kModelLayersFn = 12, kModelLayersQ4 = 10,
-                   kModelLayersFlint = 49, kModelLayersInkling = 48;
+                   kModelLayersFlint = 49, kModelLayersInkling = 48, kModelLayersMuseFull = 13;
 // Qwen3.8-Flash-Next's QSA: the indexer's top_k of 2048 tokens in blocks of 4.
 constexpr uint32_t kQsaTopBlocks = 512, kQsaBlockTokens = SPLASH_ATTENTION_BLOCK_TOKENS;
 // --qsa overlapping: the blocks a tile's rows choose theirs from, three times
@@ -154,6 +157,7 @@ AttentionShape shapeOf(const std::string &shape, kv::Format format) {
                           format};
   if (shape == "flint-window") return AttentionShape{32, 4, 128, format, false, {.rotated = true, .windowTokens = 512}};
   if (shape == "flint-full") return AttentionShape{32, 4, 128, format, false, {.rotated = false, .windowTokens = 0}};
+  if (shape == "muse-full") return AttentionShape{32, 2, 128, format, false, {.rotated = false}};
   if (shape == "fn") return AttentionShape{24, 2, 256, format, true};
   if (shape == "q4") return AttentionShape{16, 2, 256, format, true};
   if (shape == "122b") return AttentionShape{32, 2, 256, format};
@@ -165,6 +169,7 @@ uint32_t modelLayers(const std::string &shape) {
   return shape == "27b"    ? kModelLayers27b
          : shape == "35b"  ? kModelLayers35b
          : shape == "122b" ? kModelLayers122b
+         : shape == "muse-full" ? kModelLayersMuseFull
          : isFlint(shape)  ? kModelLayersFlint
          : isInkling(shape) ? kModelLayersInkling
          : shape == "q4"   ? kModelLayersQ4
@@ -175,7 +180,7 @@ std::string modelName(const std::string &shape) {
   return shape == "27b"    ? "qwen3.8-27b"
          : shape == "35b"  ? "qwen3.6-35b-a3b"
          : shape == "122b" ? "qwen3.5-122b-a10b"
-         : isFlint(shape) || isInkling(shape) ? shape
+         : isFlint(shape) || isInkling(shape) || shape == "muse-full" ? shape
          : shape == "q4"   ? "qwen4-35b-a3b"
                            : "qwen3.8-flash-next";
 }
@@ -508,8 +513,8 @@ metal::CommandGraph caseGraph(const AttentionFixture &fixture, const QsaBlocks &
   return graph;
 }
 
-// Both cache payloads of every lane's history and rows, including scales
-// only for INT8: what the page loop reads, of which a sparse selection reads
+// Both cache payloads of every lane's history and rows, including any
+// scales: what the page loop reads, of which a sparse selection reads
 // its blocks only.
 uint64_t historyBytes(const AttentionFixturePlan &plan) {
   uint64_t tokens = 0;
@@ -772,9 +777,9 @@ int main(int argc, const char *argv[]) {
   try {
     if (argc < 2) {
       std::cerr << "usage: attention-sweep METALLIB [--histories LIST] [--rows LIST] "
-                   "[--shapes 27b,35b,122b,fn,q4,flint-window,flint-full,inkling-window,inkling-full] "
+                   "[--shapes 27b,35b,122b,fn,q4,flint-window,flint-full,inkling-window,inkling-full,muse-full] "
                    "[--lanes LIST] [--verify-rows LIST] [--lane-rows LIST] [--repeat N] [--phases both|verify|prefill] "
-                   "[--compare-metallib PATH] [--kv-format int8|bf16|nvfp4] "
+                   "[--compare-metallib PATH] [--kv-format int8|bf16|nvfp4|q4_gs32_zpf16] "
                    "[--extent-pages N] [--qsa shared|independent|overlapping|pages|indexer] "
                    "[--located]\n";
       return 64;
@@ -837,9 +842,9 @@ int main(int argc, const char *argv[]) {
           const std::string shape =
               value.substr(start, comma == std::string::npos ? std::string::npos : comma - start);
           if (shape != "27b" && shape != "35b" && shape != "122b" && !isSparse(shape) && !isFlint(shape) &&
-              !isInkling(shape))
+              !isInkling(shape) && shape != "muse-full")
             throw std::invalid_argument(
-                "--shapes takes 27b, 35b, 122b, fn, q4, flint-window, flint-full, inkling-window or inkling-full");
+                "--shapes takes 27b, 35b, 122b, fn, q4, flint-window, flint-full, inkling-window, inkling-full or muse-full");
           shapes.push_back(shape);
           if (comma == std::string::npos) break;
           start = comma + 1;
@@ -854,15 +859,16 @@ int main(int argc, const char *argv[]) {
     if (!laneRows.empty() && (!qsa.empty() || std::ranges::any_of(shapes, isInkling)))
       throw std::invalid_argument("--lane-rows takes neither --qsa nor an inkling shape");
     for (const std::string &shape : shapes) {
-      const AttentionShape geometry = shapeOf(shape, format);
-      if (extentPages % kv::Layout{1, geometry.kvHeads, geometry.headDimension, format}
-                            .extentAlignmentPages())
+      const kv::Layout layout = test::attentionLayout(shapeOf(shape, format));
+      if (!layout.valid() || (format == kv::Format::Q4 && shape != "muse-full") ||
+          (format == kv::Format::Nvfp4 && shape != "q4"))
+        throw std::invalid_argument(shape + " does not take --kv-format " + std::string(kv::formatName(format)));
+      if (extentPages % layout.extentAlignmentPages())
         throw std::invalid_argument("--extent-pages " + std::to_string(extentPages) +
                                     " does not hold whole alignment units of " + shape +
                                     " " + std::string(kv::formatName(format)));
     }
     metal::MetalBackend backend(argv[1]);
-    const ExecutionPlans plans(backend.capabilities(), Int8Activations::On);
     std::unique_ptr<metal::MetalBackend> comparison;
     std::vector<metal::MetalBackend *> backends{&backend};
     if (!comparisonLibrary.empty()) {
@@ -877,11 +883,9 @@ int main(int argc, const char *argv[]) {
     for (const std::string &shape : shapes) {
       const AttentionShape geometry = shapeOf(shape, format);
       const std::string name = modelName(shape);
+      const ExecutionPlans plans(backend.capabilities(), shape == "muse-full" ? Int8Activations::Off : Int8Activations::On);
       const uint32_t shapeExtentPages =
-          extentPages ? extentPages
-                      : kv::Layout{modelLayers(shape), geometry.kvHeads,
-                                   geometry.headDimension, format}
-                            .maximumExtentPages();
+          extentPages ? extentPages : test::attentionLayout(geometry, modelLayers(shape)).maximumExtentPages();
       // Only the sparse shapes' kernels attend through lists.
       const std::string shapeQsa = isSparse(shape) ? qsa : std::string();
       std::cerr << "\n" << name << "  (" << geometry.queryHeads << " query heads, "
