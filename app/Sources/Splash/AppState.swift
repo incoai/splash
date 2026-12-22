@@ -191,21 +191,21 @@ final class AppState {
     var serverStatus: ServerStatus {
         switch server.phase {
         case .stopped:
-            return ServerStatus(look: .off, phrase: "Not running")
+            return ServerStatus(look: .off, phrase: L("Not running"))
         case .starting:
-            return ServerStatus(look: .loading, phrase: server.stepPhrase, note: server.step.note)
+            return ServerStatus(look: .loading, phrase: server.stepPhrase, note: server.step.note.map { L($0) })
         case .stopping:
-            guard let next = server.next else { return ServerStatus(look: .off, phrase: "Stopping…") }
-            return ServerStatus(look: .off, phrase: next == server.model ? "Restarting…" : "Switching to \(displayName(of: next))…")
+            guard let next = server.next else { return ServerStatus(look: .off, phrase: L("Stopping…")) }
+            return ServerStatus(look: .off, phrase: next == server.model ? L("Restarting…") : L("Switching to %@…", displayName(of: next)))
         case .ready:
             let look: MarkLook = switch server.serving {
             case .running: .on
             case .sleeping: .asleep
             case .recovering: .loading
             }
-            return ServerStatus(look: look, phrase: server.serving.rawValue)
+            return ServerStatus(look: look, phrase: L(server.serving.rawValue))
         case .failed:
-            return ServerStatus(look: .failed, phrase: "Ran into a problem")
+            return ServerStatus(look: .failed, phrase: L("Ran into a problem"))
         }
     }
 
@@ -219,16 +219,16 @@ final class AppState {
     }
 
     private func sentence(_ phrase: String) -> String {
-        guard server.phase != .stopped, let model = server.model else { return "No model running" }
-        return "\(displayName(of: model)) · \(phrase)"
+        guard server.phase != .stopped, let model = server.model else { return L("No model running") }
+        return L("%@ · %@", displayName(of: model), phrase)
     }
 
     /// What the installer does, a download, a check or a deletion, in the words the menus use.
     var downloadStatus: String? {
         guard let model = installer.model else { return nil }
         let name = displayName(of: model)
-        guard let progress = installer.progress else { return "\(installer.work.phrase(name, downloading: false))…" }
-        return "\(installer.work.phrase(name, downloading: true)) · \(progress.fraction.formatted(.percent.precision(.fractionLength(0))))"
+        guard let progress = installer.progress else { return L("%@…", installer.work.phrase(name, downloading: false)) }
+        return L("%@ · %@", installer.work.phrase(name, downloading: true), progress.fraction.formatted(.percent.precision(.fractionLength(0))))
     }
 
     /// The model picked on the Server screen: the last one picked while it is listed, else the
@@ -280,18 +280,18 @@ final class AppState {
         // The shell's Hugging Face settings, read beside the checks, for all the app runs after them.
         let shellSettings = Task { await Runtime.readShellSettings(drawer.shell()) }
         if let reason = await runtime.unsupportedReason() {
-            blocker = Blocker(title: "This Mac Can’t Run Splash", symbol: "exclamationmark.triangle", message: reason)
+            blocker = Blocker(title: L("This Mac Can’t Run Splash"), symbol: "exclamationmark.triangle", message: reason)
             return
         }
         if Self.mustMoveToApplications(Bundle.main.bundleURL) {
-            blocker = Blocker(title: "Move Splash to Applications", symbol: "externaldrive",
-                              message: "Splash can’t run from the disk image. Drag it to your Applications folder, then open it from there.")
+            blocker = Blocker(title: L("Move Splash to Applications"), symbol: "externaldrive",
+                              message: L("Splash can’t run from the disk image. Drag it to your Applications folder, then open it from there."))
             return
         }
         runtime.shellSettings.set(await shellSettings.value)
         // Every program of the runtime refuses a data folder it can't keep its data in.
         if let problem = runtime.dataProblem {
-            blocker = Blocker(title: "Splash Can’t Use Its Data Folder", symbol: "folder.badge.questionmark", message: problem)
+            blocker = Blocker(title: L("Splash Can’t Use Its Data Folder"), symbol: "folder.badge.questionmark", message: problem)
             return
         }
         // The drafts of chats gone since, deleted by another copy of the app, go, unless a chat
@@ -303,8 +303,8 @@ final class AppState {
         let served = Task { await runtime.families() }
         refresh()
         await listed()
-        await installer.stopLeftover { self.launchWait = "Stopping the download Splash left running…" }
-        await server.stopLeftover { self.launchWait = "Stopping the model Splash left running…" }
+        await installer.stopLeftover { self.launchWait = L("Stopping the download Splash left running…") }
+        await server.stopLeftover { self.launchWait = L("Stopping the model Splash left running…") }
         families = await served.value
         server.families = families
         launchWait = nil
@@ -438,13 +438,17 @@ final class AppState {
         var message: String? {
             var lines: [String] = []
             if requests > 0, let model {
-                lines.append("\(model) is answering \(requests == 1 ? "a request" : "\(requests) requests").")
+                lines.append(requests == 1
+                    ? L("%@ is answering a request.", model)
+                    : L("%@ is answering %d requests.", model, requests))
             }
             if let download {
-                lines.append("\(download) is still downloading. If you quit, it stops. Download it again later to go on: the files it finished are kept.")
+                lines.append(L("%@ is still downloading. If you quit, it stops. Download it again later to go on: the files it finished are kept.", download))
             }
             if programs > 0 {
-                lines.append(programs == 1 ? "A terminal is running a program." : "\(programs) terminals are running programs.")
+                lines.append(programs == 1
+                    ? L("A terminal is running a program.")
+                    : L("%d terminals are running programs.", programs))
             }
             return lines.isEmpty ? nil : lines.joined(separator: "\n\n")
         }
@@ -514,20 +518,20 @@ final class AppState {
                                               limits: Server.Limits?) -> String? {
         guard !attachments.isEmpty else { return nil }
         let pdfs = attachments.filter { $0.kind == .pdf }
-        guard vision else { return pdfs.isEmpty ? "This model can’t see images" : "This model can’t read PDFs" }
+        guard vision else { return pdfs.isEmpty ? L("This model can’t see images") : L("This model can’t read PDFs") }
         guard let limits else { return nil }
         if let pdf = pdfs.first(where: { $0.bytes > limits.pdf_bytes }) {
-            return "\(pdf.name ?? "This PDF") is larger than the model’s \(Format.size(Int64(limits.pdf_bytes))) limit"
+            return L("%@ is larger than the model’s %@ limit", pdf.name ?? L("This PDF"), Format.size(Int64(limits.pdf_bytes)))
         }
         if let pdf = pdfs.first(where: { ($0.pages ?? 0) > limits.pdf_pages }) {
-            return "\(pdf.name ?? "This PDF") has more than the model’s \(limits.pdf_pages) pages"
+            return L("%@ has more than the model’s %d pages", pdf.name ?? L("This PDF"), limits.pdf_pages)
         }
         if attachments.contains(where: { $0.kind == .image && $0.bytes > limits.image_bytes }) {
-            return "An image is larger than the model’s \(Format.size(Int64(limits.image_bytes))) limit"
+            return L("An image is larger than the model’s %@ limit", Format.size(Int64(limits.image_bytes)))
         }
         // A new chat leaves the earlier ones behind.
-        return problem(together: attachments, "These", limits)
-            ?? problem(together: earlier + attachments, "This chat’s", limits).map { $0 + ". Start a new chat to attach more." }
+        return problem(together: attachments, L("These"), limits)
+            ?? problem(together: earlier + attachments, L("This chat’s"), limits).map { $0 + L(". Start a new chat to attach more.") }
     }
 
     /// Why one request can't take `all`, named by `whose`; a PDF's pages count among its images, and base64 makes all a third larger.
@@ -535,14 +539,14 @@ final class AppState {
         let pdfs = all.filter { $0.kind == .pdf }
         let pages = pdfs.reduce(0) { $0 + ($1.pages ?? 1) }
         if pdfs.reduce(0, { $0 + $1.bytes }) > limits.pdf_bytes {
-            return "\(whose) PDFs are larger together than the model’s \(Format.size(Int64(limits.pdf_bytes))) limit"
+            return L("%@ PDFs are larger together than the model’s %@ limit", whose, Format.size(Int64(limits.pdf_bytes)))
         }
         if all.count - pdfs.count + pages > limits.images {
-            return "\(whose) images and PDF pages are more than the model’s \(limits.images)"
+            return L("%@ images and PDF pages are more than the model’s %d", whose, limits.images)
         }
-        if pages > limits.pdf_pages { return "\(whose) PDFs have more pages together than the model’s \(limits.pdf_pages)" }
+        if pages > limits.pdf_pages { return L("%@ PDFs have more pages together than the model’s %d", whose, limits.pdf_pages) }
         if (all.reduce(0) { $0 + $1.bytes } + 2) / 3 * 4 > limits.request_bytes {
-            return "\(whose) attachments are larger than one message to the model takes"
+            return L("%@ attachments are larger than one message to the model takes", whose)
         }
         return nil
     }
@@ -625,9 +629,9 @@ final class AppState {
         let panel = NSOpenPanel()
         panel.canChooseDirectories = true
         panel.canChooseFiles = false
-        panel.prompt = "Choose"
-        let gone = missing ? agentFolder.map { "“\($0.lastPathComponent)” can’t be found. " } ?? "" : ""
-        panel.message = gone + "Choose the project folder the coding agents work in."
+        panel.prompt = L("Choose")
+        let gone = missing ? agentFolder.map { L("“%@” can’t be found. ", $0.lastPathComponent) } ?? "" : ""
+        panel.message = gone + L("Choose the project folder the coding agents work in.")
         panel.directoryURL = agentFolder
         NSApp.activate()
         guard panel.runModal() == .OK, let folder = panel.url else { return false }

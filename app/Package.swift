@@ -5,6 +5,7 @@ import PackageDescription
 
 let package = Package(
     name: "Splash",
+    defaultLocalization: "en",
     platforms: [.macOS("26.4")],
     dependencies: [
         // Pinned: its tools sign the appcast the app checks.
