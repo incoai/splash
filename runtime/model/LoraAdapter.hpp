@@ -12,10 +12,15 @@
 
 namespace splash::model {
 
+class GgufFile;
+
+[[nodiscard]] LoraAdapterLayout ggufLoraAdapterLayout(const GgufFile &file);
+
 // A LoRA adapter beside a target: the PEFT checkpoint in lora/ of the model's
 // root (adapter_config.json, which inspectModelRoot checks into a
 // LoraAdapterLayout, and its safetensors weights), applied as loaded instead
-// of merged into the quantized weights. Each module, "...layers.<n>.<module>
+// of merged into the quantized weights, or a GGUF adapter in lora/adapter.gguf.
+// Each PEFT module, "...layers.<n>.<module>
 // .lora_A.weight" of [rank][in] and ".lora_B.weight" of [out][rank], updates
 // the projection of that name: y = W x + scale B (A x)
 // (ops::ProjectionLora). The modules are those of the Qwen layers' attention
@@ -45,6 +50,7 @@ struct LoraLayerTargets final {
   // projections that carry its updates (see BlockMoeWeights::sharedLora);
   // null without one.
   ops::BlockMoeWeights *moe = nullptr;
+  ops::Projection *pleValue = nullptr;
   // The rows of the attention's packed input its gates take as a module of
   // their own (self_attn.gate_proj), a row a query row, after its queries'
   // and before its keys', in the queries' segment or in one of their own
@@ -70,7 +76,7 @@ template <class Layout> [[nodiscard]] constexpr bool loraSharedExpert(const Layo
 // The rows and inputs of the projection segment a module updates: none where
 // rows is 0.
 struct LoraSegment final {
-  uint32_t rows = 0, inputs = 0;
+  uint32_t rows = 0, inputs = 0, planes = 1;
   bool operator==(const LoraSegment &) const = default;
 };
 // What a target gives each module, as rows by inputs of the segment it
@@ -85,11 +91,11 @@ struct LoraSegment final {
 struct LoraTargetShapes final {
   struct Layer final {
     LoraSegment query, attentionGate, key, value, attentionOutput, gate, up, down, gdnQkv, gdnZ, gdnBeta, gdnAlpha,
-        gdnOutput, sharedGate, sharedUp, sharedDown;
+        gdnOutput, sharedGate, sharedUp, sharedDown, routedDown, pleValue;
     bool operator==(const Layer &) const = default;
   };
   std::vector<Layer> layers;
-  LoraSegment head;
+  LoraSegment head, embedding;
   bool operator==(const LoraTargetShapes &) const = default;
 };
 // A target's, from its layout before its weights load: the projections the
@@ -108,7 +114,8 @@ template <class Layout> [[nodiscard]] LoraTargetShapes loraTargetShapes(const La
 // A target's, from the projections of its loaded layers and its head, the
 // shared expert's where `sharedExpert`, a GDN's b and a of `gdnHeads`.
 [[nodiscard]] LoraTargetShapes loraTargetShapes(std::span<const LoraLayerTargets> layers, const ops::Projection &head,
-                                                bool sharedExpert, LoraGdnHeads gdnHeads);
+                                                bool sharedExpert, LoraGdnHeads gdnHeads,
+                                                const ops::EmbeddingWeights *embedding = nullptr);
 
 // The bytes attachLoraAdapter allocates for the adapter in `directory`. Read
 // before the target's weights load (ModelSizing), it refuses there the
@@ -147,6 +154,8 @@ template <class Layer> [[nodiscard]] LoraLayerTargets loraLayerTargets(Layer &la
     }
   };
   if constexpr (requires { std::visit(gdn, layer.mixer); }) std::visit(gdn, layer.mixer);
+  if constexpr (requires { layer.ple; })
+    if (layer.ple) targets.pleValue = &layer.ple->value;
   const auto dense = [&](auto &ffn) {
     if constexpr (requires { ffn.gate.outputSize; ffn.up.outputSize; ffn.down.outputSize; }) {
       targets.gate = &ffn.gate;
@@ -154,7 +163,7 @@ template <class Layer> [[nodiscard]] LoraLayerTargets loraLayerTargets(Layer &la
       targets.down = &ffn.down;
     }
     if constexpr (requires { ffn.sharedScalarGate; })
-      if (ffn.gate.shared.outputSize) targets.moe = &ffn;
+      targets.moe = &ffn;
   };
   if constexpr (requires { layer.gateProjection; }) {
     targets.gate = &layer.gateProjection;
@@ -164,7 +173,7 @@ template <class Layer> [[nodiscard]] LoraLayerTargets loraLayerTargets(Layer &la
     std::visit(dense, layer.ffn);
   }
   if constexpr (requires { layer.ffn.sharedScalarGate; })
-    if (layer.ffn.gate.shared.outputSize) targets.moe = &layer.ffn;
+    targets.moe = &layer.ffn;
   return targets;
 }
 

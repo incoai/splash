@@ -43,7 +43,7 @@ if __name__ == "__main__" and not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     __package__ = "install"
 
-from . import assembly, families, hub, models, paths, upstream
+from . import assembly, families, gguf, hub, models, paths, upstream
 from .models import ModelError
 
 __all__ = ["ModelError", "prepare_local_model"]
@@ -80,8 +80,8 @@ def prepare_local_model(
     vision tower is in its checkpoint, and it serves images unless
     language_only, or unless the engine refuses its tower and its family
     serves text instead (Inkling-2-Mini), which a printed line says.
-    lora: the directory of a PEFT LoRA adapter trained for the target
-    (adapter_config.json and adapter_model.safetensors), which the engine
+    lora: a GGUF LoRA file or the directory of a PEFT LoRA adapter trained
+    for the target (adapter_config.json and adapter_model.safetensors), which the engine
     applies to the target's projections as it runs, the quantized weights
     unchanged. For the modules it accepts and their ranks and scales, see
     docs/models.md, LoRA adapters.
@@ -187,8 +187,20 @@ def _prepared_tower(target, mmproj, source, inspected, scratch):
 
 
 def _lora_files(lora):
-    """The assembly's files of the PEFT LoRA adapter in the directory lora
-    (assembly.LORA_FILES), which the engine checks as it loads them."""
+    """The assembly's LoRA files, which the engine checks as it loads them."""
+    if not lora.is_dir():
+        if not lora.is_file():
+            raise ModelError(f"lora {lora} is not a GGUF file or PEFT adapter directory")
+        try:
+            metadata = gguf.Metadata(lora).values
+        except ModelError as error:
+            raise ModelError(f"lora {lora} is not a GGUF LoRA adapter: {error}") from None
+        if metadata.get("general.type") != "adapter" or metadata.get("adapter.type") != "lora":
+            raise ModelError(
+                f"lora {lora} is not a GGUF LoRA adapter "
+                "(expected general.type=adapter and adapter.type=lora)"
+            )
+        return {"lora/adapter.gguf": lora}
     files = {"lora/" + name: lora / name for name in assembly.LORA_FILES}
     missing = [path.name for path in files.values() if not path.is_file()]
     if missing:
@@ -465,10 +477,14 @@ def _main(argv=None):
     parser.add_argument("--draft-model")
     parser.add_argument("--mmproj")
     parser.add_argument("--lora")
+    parser.add_argument("--check-lora", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--language-only", action="store_true")
     args = parser.parse_args(argv)
     try:
         models.take_stop_signals()
+        if args.check_lora:
+            _lora_files(_path(args.target))
+            return 0
         with redirect_stdout(sys.stderr):
             if args.installed:
                 prepared = _from_installation(args)

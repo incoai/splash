@@ -67,6 +67,9 @@ struct LoraAdapterLayout final {
   float scale = 0.0f;
   double alpha = 0.0;
   bool rsLora = false;
+  // GGUF adapters store alpha globally and the rank in each A/B pair.
+  std::string ggufArchitecture;
+  uint32_t attentionHeadDimension = 0;
   std::map<std::string, uint32_t> rankPattern;
   std::map<std::string, double> alphaPattern;
   // The most rank a module may have.
@@ -142,8 +145,8 @@ struct ModelDescriptor final {
                                                   VisionSource visionSource);
 [[nodiscard]] ModelDescriptor
 inspectModelRoot(const std::filesystem::path &root);
-// The layout of the PEFT LoRA adapter in `directory` (a root's lora/, which
-// inspectModelRoot reads with it), from its adapter_config.json;
+// The layout of the LoRA adapter in `directory` (a root's lora/, which
+// inspectModelRoot reads with it), from its GGUF header or PEFT adapter_config.json;
 // std::invalid_argument naming every key of a variant Splash does not apply.
 [[nodiscard]] LoraAdapterLayout loraAdapterLayout(const std::filesystem::path &directory);
 // `model` served for a context of `contextTokens`, zero for auto: as it is

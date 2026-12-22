@@ -2200,7 +2200,7 @@ Glimmer). Without
 one, a GGUF serves text only. An MLX target uses its own vision tower unless
 `--language-only` is set. `--revision` and `--draft-revision` cannot be
 combined with `--model-dir`, and `--mmproj` requires `--model-dir` and cannot be combined with
-`--language-only`. `--lora` names the directory of a
+`--language-only`. `--lora` names a GGUF file or a PEFT directory of a
 [LoRA adapter](#lora-adapters) for a local or Hub target.
 Files are linked, and each start prepares them again under
 the same validation, publication and lifetime rules described below.
@@ -2282,10 +2282,11 @@ every start.
 
 ## LoRA adapters
 
-`splash serve --lora DIR` applies one PEFT adapter to a Hub or local target.
-Pass a local directory containing `adapter_config.json` and
-`adapter_model.safetensors`. The [desktop app](package.md) can also fetch
-these files from Hugging Face. Use an adapter trained for the selected target.
+`splash serve --lora PATH` applies one LoRA adapter to a Hub or local target.
+Pass a GGUF LoRA file or a local PEFT directory containing `adapter_config.json`
+and `adapter_model.safetensors`. The [desktop app](package.md) can choose a local
+GGUF file or fetch a PEFT adapter from Hugging Face. Use an adapter trained for
+the selected target.
 
 The app keeps a record of each downloaded adapter or draft by Hub commit.
 A complete download works offline. If a file goes missing or fails validation,
@@ -2302,14 +2303,29 @@ splash serve --model mlx-community/Qwen3.8-27B-4bit --offline \
 splash serve --model local/qwen-coder \
   --model-dir /models/Qwen3.8-27B-4bit \
   --lora /models/my-adapter
+
+splash serve --model local/qwen-coder \
+  --model-dir /models/Qwen3.8-27B-Q4_K_M.gguf \
+  --lora /models/my-adapter.gguf
 ```
 
 Splash leaves the base weights intact. For each adapted projection it
-computes `W x + scale × B (A x)`, keeping the adapter matrices in BF16.
+computes `W x + scale × B (A x)`, keeping the dense adapter matrices in BF16
+and GGUF routed-down and embedding adapter matrices in F32.
 This preserves small corrections that could disappear if merged into
 quantized weights. The prepared model records the adapter's digest, so a
 retrained adapter gets separate SSD cache entries. Restart the server to
 switch adapters. Omit `--lora` to serve the original model.
+
+GGUF adapters must declare `general.type=adapter`, `adapter.type=lora`, and
+the target's `general.architecture`. Their `.weight.lora_a` and
+`.weight.lora_b` matrices may use F32, F16, BF16 or Q8_0. The rank is taken
+from each matrix pair and the scale is `adapter.lora.alpha / rank` (1 where
+alpha is zero or absent). Splash also reads the legacy `adapter.lora_alpha`
+key. GGUF input and output ordering is converted to the engine's layout.
+In addition to the projections below, GGUF adapters can update the routed
+experts' `blk.N.ffn_down_exps.weight` (one A/B pair per expert), the PLE
+value projection `blk.N.ple_value.weight`, and `token_embd.weight`.
 
 Each module has one `.lora_A.weight` and one `.lora_B.weight`, F32, F16 or
 BF16, of the shapes its projection and rank require. After the optional
@@ -2348,7 +2364,7 @@ Shared expert updates require Qwen4-35B-A3B or Qwen3.8-Flash-Next with
 looping off. An adapted shared expert runs separately on the GPU, which
 can increase the time per token.
 
-Routed experts (`target_parameters`), other families' shared experts,
+PEFT routed experts (`target_parameters`), other families' shared experts,
 Inkling 2's layers, vision towers and multi-token prediction heads take no
 updates. Splash checks the configuration before the tensors. It refuses
 the whole adapter for settings such as DoRA, a bias, `modules_to_save` or

@@ -27,3 +27,18 @@ struct LoraTileParams {
   struct GgufLora lora;
 };
 static_assert(sizeof(LoraTileParams) == 48, "LoRA tile parameters are 48 bytes on both sides");
+
+// GGUF's embedding A contains one row per token; B contains one row per
+// hidden channel. Both store their original rank, without tile padding.
+struct LoraEmbeddingParams {
+  uint32_t rows, vocabulary, hidden, rank;
+  float scale;
+};
+static_assert(sizeof(LoraEmbeddingParams) == 20);
+
+// Each routed expert has its own pair of matrices.
+struct LoraExpertParams {
+  uint32_t experts, inputs, outputs, rank;
+  float scale;
+};
+static_assert(sizeof(LoraExpertParams) == 20);

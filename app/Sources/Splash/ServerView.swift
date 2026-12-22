@@ -665,6 +665,7 @@ private struct ModelRow: View {
     @State private var hovering = false
     /// Whether the question to delete the model asks.
     @State private var deleting = false
+    @State private var checkingLora = false
 
     var body: some View {
         let selected = state.selection == model.id
@@ -755,7 +756,7 @@ private struct ModelRow: View {
         }
     }
 
-    /// Keep the current folder in the menu even when it came from this Mac, outside the Hub cache.
+    /// Keep the current path in the menu even when it came from this Mac, outside the Hub cache.
     private func componentMenu(_ kind: ModelComponent) -> some View {
         let selection = Binding(get: { state.componentPath(kind, for: model.id) },
                                 set: { state.setComponent(kind, path: $0, for: model.id) })
@@ -783,12 +784,17 @@ private struct ModelRow: View {
             Button("Choose Local Folder…") {
                 let message = kind == .draft ? "Choose the folder of a DFlash2 draft for this model."
                     : "Choose a PEFT folder containing adapter_config.json and adapter_model.safetensors."
-                choose(selection, directory: true, message: message)
+                choose(selection, directory: true, lora: kind == .lora, message: message)
+            }
+            if kind == .lora {
+                Button("Choose GGUF File…") {
+                    choose(selection, lora: true, message: "Choose a GGUF LoRA adapter file for this model.")
+                }
             }
             Button("Download from Hugging Face…") { download(kind) }
                 .disabled(state.installer.running || !state.ready)
         }
-        .disabled(changing || state.removing(model.id))
+        .disabled(changing || state.removing(model.id) || (kind == .lora && checkingLora))
     }
 
     /// A projector or template only needs a submenu once there is a file to change or clear.
@@ -807,12 +813,18 @@ private struct ModelRow: View {
         }
     }
 
-    private func choose(_ file: Binding<String?>, directory: Bool = false, projector: Bool = false, message: String) {
+    private func choose(_ file: Binding<String?>, directory: Bool = false, projector: Bool = false,
+                        lora: Bool = false, message: String) {
         let panel = NSOpenPanel()
         panel.canChooseFiles = !directory
         panel.canChooseDirectories = directory
         if projector {
             panel.allowedContentTypes = UTType(filenameExtension: "gguf").map { [$0] } ?? []
+        }
+        if lora {
+            // Hub snapshots contain symlinks to blobs whose names have no extension.
+            // Validate the selected adapter's contents instead of its macOS file type.
+            panel.resolvesAliases = false
         }
         if let path = file.wrappedValue {
             panel.directoryURL = URL(filePath: path).deletingLastPathComponent()
@@ -823,7 +835,22 @@ private struct ModelRow: View {
         panel.prompt = "Choose"
         panel.message = message
         guard panel.runModal() == .OK, let url = panel.url else { return }
-        file.wrappedValue = url.path
+        if lora {
+            checkingLora = true
+            Task {
+                defer { checkingLora = false }
+                if let problem = await state.runtime.localLoraProblem(url.path) {
+                    let alert = NSAlert()
+                    alert.messageText = "Cannot Use LoRA Adapter"
+                    alert.informativeText = problem
+                    alert.runModal()
+                } else {
+                    file.wrappedValue = url.path
+                }
+            }
+        } else {
+            file.wrappedValue = url.path
+        }
     }
 
     /// What the server does with this model, if anything.

@@ -42,7 +42,8 @@ void requirePrefillStates(const QwenTargetGeometry &geometry, const QwenTargetPr
 void QwenTargetGeometry::finish(std::span<const ops::BlockMoeWeights *const> moeBlocks,
                                 const ops::Projection &logits) {
   moeRouterFormat = ops::moeRouterFormat(moeBlocks);
-  moeInt8Experts = ops::moeInt8Experts(moeBlockShape(), moeBlocks);
+  moeInt8Experts = ops::moeInt8Experts(moeBlockShape(), moeBlocks) &&
+                   std::ranges::none_of(moeBlocks, [](const auto *block) { return bool(block->routedDownLora); });
   moeGridLookupExperts = ops::moeGridLookupExperts(moeBlocks);
   // A single workspace serves every layer. Ordinary experts use their own
   // gather and weight kernels with the same grouping.

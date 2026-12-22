@@ -2323,6 +2323,25 @@ void testLoopAdapter(const std::filesystem::path &fixtures) {
 void testLoraAdapter(const std::filesystem::path &fixtures) {
   const SourceModel dense = mlxModel(fixtures, "qwen3.8-27b");
   require(!inspect(dense).lora, "a root without an adapter describes one");
+  const auto inspectGguf = [&](std::string_view architecture) {
+    const test::TemporaryDirectory root("splash-gguf-adapter-model");
+    std::filesystem::create_directory(root.path() / "draft");
+    std::filesystem::create_directory(root.path() / "lora");
+    test::writeFile(root.path() / "model.json", dense.record);
+    test::writeFile(root.path() / "config.json", dense.config);
+    test::writeFile(root.path() / "draft/config.json", dense.draft);
+    test::writeFile(root.path() / "lora/adapter.gguf", test_gguf::file({
+        test_gguf::stringKey("general.type", "adapter"),
+        test_gguf::stringKey("general.architecture", architecture),
+        test_gguf::stringKey("adapter.type", "lora"),
+        test_gguf::float32Key("adapter.lora.alpha", 64)}, {}));
+    return model::inspectModelRoot(root.path());
+  };
+  const model::ModelDescriptor gguf = inspectGguf("qwen35");
+  require(gguf.lora && gguf.lora->ggufArchitecture == "qwen35" && gguf.lora->alpha == 64,
+          "GGUF LoRA adapter metadata was not loaded");
+  rejects([&] { static_cast<void>(inspectGguf("qwen35moe")); }, "architecture does not match",
+          "an adapter of another GGUF architecture was accepted");
   // As peft saves a plain adapter: the keys of its variants present, and off.
   const std::string plain =
       R"({"peft_type":"LORA","r":32,"lora_alpha":64,"use_dora":false,"use_rslora":false,"bias":"none",)"

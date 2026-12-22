@@ -37,6 +37,7 @@ The paths an assembly links, and what reads each:
                          a PEFT LoRA adapter the engine applies to the
                          target as it runs (ModelDescriptor.mm,
                          LoraAdapter.cpp)
+  lora/adapter.gguf      a GGUF LoRA adapter, instead of the PEFT files
 """
 
 from __future__ import annotations

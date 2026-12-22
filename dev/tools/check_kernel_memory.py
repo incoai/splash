@@ -51,7 +51,8 @@ from pathlib import Path
 # which starts to hand over, or stops, leaves its entry.
 OWN: tuple[tuple[str, str, str], ...] = (
     (
-        "dense_linear_*_residual gguf_prefill_q80_dense_*residual* gguf_prefill_q41_dense_*residual* ane_ffn_join",
+        "dense_linear_*_residual gguf_prefill_q80_dense_*residual* gguf_prefill_q41_dense_*residual* ane_ffn_join"
+        " lora_embedding* lora_expert_down",
         "output",
         "each thread adds to its own elements",
     ),

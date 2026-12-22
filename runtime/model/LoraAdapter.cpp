@@ -2,6 +2,7 @@
 
 #include "Bfloat16.hpp"
 #include "metal/abi/Gguf.h"
+#include "model/GgufFile.hpp"
 #include "model/GgufImage.hpp"
 #include "model/SafetensorsCheckpoint.hpp"
 #include "model/WeightStore.hpp"
@@ -18,23 +19,119 @@
 #include <string_view>
 
 namespace splash::model {
+
+LoraAdapterLayout ggufLoraAdapterLayout(const GgufFile &file) {
+  const GgufMetadata &metadata = file.metadata();
+  if (metadata.stringValue("general.type") != "adapter" || metadata.stringValue("adapter.type") != "lora")
+    throw WeightStoreError("GGUF file is not a LoRA adapter");
+  LoraAdapterLayout layout;
+  layout.ggufArchitecture = metadata.architecture();
+  const auto alpha = metadata.floatValue("adapter.lora.alpha");
+  const auto legacyAlpha = metadata.floatValue("adapter.lora_alpha");
+  layout.alpha = alpha.value_or(legacyAlpha.value_or(0.0));
+  if (layout.ggufArchitecture.empty() || !std::isfinite(layout.alpha) ||
+      (file.hasMetadata("adapter.lora.alpha") && !alpha) ||
+      (file.hasMetadata("adapter.lora_alpha") && !legacyAlpha) ||
+      (alpha && legacyAlpha && *alpha != *legacyAlpha))
+    throw WeightStoreError("invalid GGUF LoRA adapter architecture or alpha");
+  if (file.hasMetadata("adapter.alora.invocation_tokens") || file.rotation())
+    throw WeightStoreError("unsupported GGUF LoRA adapter activation or rotation");
+  return layout;
+}
+
 namespace {
 
 // The modules, in the order the attention's packed input holds q, its gates
 // where they are a module of their own, k and v. That module is the
 // attention's gate_proj and Gate the FFN's: their paths tell them apart.
 enum class Module : uint32_t { Query, AttentionGate, Key, Value, AttentionOutput, Gate, Up, Down, GdnQkv, GdnZ,
-                               GdnOut, SharedGate, SharedUp, SharedDown, GdnBeta, GdnAlpha, LmHead };
+                               GdnOut, SharedGate, SharedUp, SharedDown, GdnBeta, GdnAlpha, RoutedDown, PleValue, LmHead, Embedding };
 constexpr std::string_view kModuleNames[] = {"self_attn.q_proj",       "self_attn.gate_proj",     "self_attn.k_proj",
                                              "self_attn.v_proj",       "self_attn.o_proj",        "mlp.gate_proj",
                                              "mlp.up_proj",            "mlp.down_proj",
                                              "linear_attn.in_proj_qkv", "linear_attn.in_proj_z",
                                              "linear_attn.out_proj",   "mlp.shared_expert.gate_proj",
                                              "mlp.shared_expert.up_proj", "mlp.shared_expert.down_proj",
-                                             "linear_attn.in_proj_b",  "linear_attn.in_proj_a"};
+                                             "linear_attn.in_proj_b",  "linear_attn.in_proj_a", "mlp.experts.down_proj", "ple.value"};
 constexpr uint32_t kModuleCount = sizeof(kModuleNames) / sizeof(kModuleNames[0]);
 static_assert(kModuleCount == uint32_t(Module::LmHead));
 constexpr std::string_view kA = ".lora_A.weight", kB = ".lora_B.weight";
+
+// GGUF uses the base model's tensor names followed by .lora_a or .lora_b.
+// Map those names to the same modules as a PEFT checkpoint.
+constexpr std::string_view kGgufModuleNames[] = {"attn_q", "attn_gate", "attn_k", "attn_v", "attn_output",
+    "ffn_gate", "ffn_up", "ffn_down", "attn_qkv", "attn_gate", "ssm_out", "ffn_gate_shexp", "ffn_up_shexp",
+    "ffn_down_shexp", "ssm_beta", "ssm_alpha", "ffn_down_exps", "ple_value"};
+static_assert(std::size(kGgufModuleNames) == kModuleCount);
+
+std::string ggufModuleName(std::string_view name, std::string_view architecture) {
+  const bool isA = name.ends_with(".weight.lora_a");
+  if (!isA && !name.ends_with(".weight.lora_b"))
+    throw WeightStoreError("unsupported GGUF LoRA adapter tensor: " + std::string(name));
+  const std::string_view suffix = isA ? kA : kB;
+  name.remove_suffix(sizeof(".weight.lora_a") - 1);
+  if (name == "output") return "lm_head" + std::string(suffix);
+  if (name == "token_embd") return "token_embd" + std::string(suffix);
+  if (name.starts_with("blk.")) {
+    const size_t dot = name.find('.', 4);
+    if (dot != std::string_view::npos) {
+      const auto stem = name.substr(dot + 1);
+      for (uint32_t id = 0; id < kModuleCount; ++id) {
+        if (stem != kGgufModuleNames[id]) continue;
+        if (id == uint32_t(Module::AttentionGate) && architecture != "muse-glimmer") continue;
+        if (id == uint32_t(Module::GdnZ) && architecture == "muse-glimmer") continue;
+        return "layers." + std::string(name.substr(4, dot - 4)) + "." + std::string(kModuleNames[id]) +
+               std::string(suffix);
+      }
+    }
+  }
+  throw WeightStoreError("unsupported GGUF LoRA adapter module: " + std::string(name));
+}
+
+// Both formats expose the same row-major A and B matrices to the planner.
+class AdapterCheckpoint final {
+public:
+  AdapterCheckpoint(const std::filesystem::path &directory, const LoraAdapterLayout &layout) {
+    if (layout.ggufArchitecture.empty()) {
+      peft_ = std::make_unique<SafetensorsCheckpoint>(directory);
+      return;
+    }
+    gguf_ = std::make_unique<OpenGguf>(std::vector{directory / "adapter.gguf"});
+    const GgufFile &file = gguf_->file();
+    const LoraAdapterLayout current = ggufLoraAdapterLayout(file);
+    if (current.ggufArchitecture != layout.ggufArchitecture || current.alpha != layout.alpha)
+      throw WeightStoreError("GGUF LoRA adapter metadata changed while loading");
+    for (const GgufTensor &tensor : file.tensors()) {
+      const std::string name = ggufModuleName(tensor.name, layout.ggufArchitecture);
+      if ((tensor.dims.size() != 2 && tensor.dims.size() != 3) || (tensor.type != ggml::kF32 && tensor.type != ggml::kF16 &&
+                                     tensor.type != ggml::kBF16 && tensor.type != ggml::kQ8_0))
+        throw WeightStoreError("unsupported GGUF LoRA adapter tensor shape or type: " + tensor.name);
+      std::vector<uint64_t> shape(tensor.dims.rbegin(), tensor.dims.rend());
+      if (!tensors_.emplace(name, SourceTensor{&file.source(tensor.file), ggmlTypeName(tensor.type),
+              std::move(shape), tensor.offset, tensor.bytes}).second)
+        throw WeightStoreError("duplicate GGUF LoRA adapter tensor: " + tensor.name);
+    }
+  }
+
+  [[nodiscard]] std::vector<std::string> names() const {
+    if (peft_) return peft_->names("");
+    std::vector<std::string> names;
+    for (const auto &[name, tensor] : tensors_) names.push_back(name);
+    return names;
+  }
+  [[nodiscard]] const SourceTensor &require(const std::string &name) const {
+    return peft_ ? peft_->require(name) : tensors_.at(name);
+  }
+  void checkUnchanged() const {
+    if (peft_) peft_->checkUnchanged();
+    else gguf_->checkUnchanged();
+  }
+
+private:
+  std::unique_ptr<SafetensorsCheckpoint> peft_;
+  std::unique_ptr<OpenGguf> gguf_;
+  std::map<std::string, SourceTensor> tensors_;
+};
 // PEFT saves a module of the model's name "<name>" as "base_model.model.<name>".
 constexpr std::string_view kPeftPrefix = "base_model.model.";
 // Each buffer view starts on a cache line.
@@ -59,7 +156,7 @@ uint64_t aligned(uint64_t bytes) { return (bytes + kAlignment - 1) / kAlignment 
 
 std::string_view moduleName(Module module) {
   const uint32_t index = static_cast<uint32_t>(module);
-  return kModuleCount > index ? kModuleNames[index] : "lm_head";
+  return kModuleCount > index ? kModuleNames[index] : module == Module::Embedding ? "token_embd" : "lm_head";
 }
 
 // Keep the original expert weights and attach the update to a dense view.
@@ -150,10 +247,11 @@ std::string strayNames(const std::vector<std::string> &names) {
 // layer, or of the lm_head (incoai/splash#996), of the module's rank (the
 // adapter's, or its rank_pattern's), and each module has both. Tensors of no
 // such module refuse the adapter, which names each of them.
-Modules indexModules(const SafetensorsCheckpoint &checkpoint, const LoraAdapterLayout &layout) {
+Modules indexModules(const AdapterCheckpoint &checkpoint, const LoraAdapterLayout &layout) {
   Modules modules;
   std::vector<std::string> strays;
-  for (const std::string &text : checkpoint.names("")) {
+  const bool gguf = !layout.ggufArchitecture.empty();
+  for (const std::string &text : checkpoint.names()) {
     const std::string_view name = text;
     const bool isA = name.ends_with(kA);
     if (!isA && !name.ends_with(kB)) {
@@ -165,14 +263,15 @@ Modules indexModules(const SafetensorsCheckpoint &checkpoint, const LoraAdapterL
     // vision tower nor a prediction head can supply the text model's weights.
     const std::string peftName(stem.starts_with(kPeftPrefix) ? stem.substr(kPeftPrefix.size()) : stem);
     const bool lmHead = peftName == "lm_head";
+    const bool embedding = gguf && peftName == "token_embd";
     std::string_view path = peftName;
     if (path.starts_with("model.language_model.")) path.remove_prefix(sizeof("model.language_model.") - 1);
     else if (path.starts_with("model.")) path.remove_prefix(sizeof("model.") - 1);
     const size_t dot = path.starts_with("layers.") ? path.find('.', 7) : std::string_view::npos;
     uint32_t layer = 0;
-    Module module = Module::LmHead;
-    bool named = lmHead;
-    if (!lmHead && dot != std::string_view::npos) {
+    Module module = embedding ? Module::Embedding : Module::LmHead;
+    bool named = lmHead || embedding;
+    if (!named && dot != std::string_view::npos) {
       const auto found = std::find(std::begin(kModuleNames), std::end(kModuleNames), path.substr(dot + 1));
       const auto parsed = std::from_chars(path.data() + 7, path.data() + dot, layer);
       if (found != std::end(kModuleNames) && parsed.ec == std::errc{} && parsed.ptr == path.data() + dot) {
@@ -180,23 +279,31 @@ Modules indexModules(const SafetensorsCheckpoint &checkpoint, const LoraAdapterL
         named = true;
       }
     }
-    if (!named) {
+    if (!named || (!gguf && (module == Module::RoutedDown || module == Module::PleValue))) {
       strays.push_back(text);
       continue;
     }
     // The module's rank and alpha, by the name PEFT matched its patterns
     // against: the model's own, past the prefix PEFT saves it under.
-    const uint32_t rank = patternValue(layout.rankPattern, peftName, "rank_pattern").value_or(layout.rank);
+    const SourceTensor &tensor = checkpoint.require(text);
+    const size_t dimensions = module == Module::RoutedDown ? 3 : 2;
+    const size_t rankAxis = module == Module::Embedding ? 1 : dimensions - (isA ? 2 : 1);
+    const uint64_t tensorRank = tensor.shape.size() == dimensions ? tensor.shape[rankAxis] : 0;
+    if (gguf && (!tensorRank || tensorRank > LoraAdapterLayout::kMaximumRank))
+      throw WeightStoreError("invalid GGUF LoRA adapter rank: " + text);
+    const uint32_t rank = gguf ? static_cast<uint32_t>(tensorRank)
+                               : patternValue(layout.rankPattern, peftName, "rank_pattern").value_or(layout.rank);
     const std::optional<double> alpha = patternValue(layout.alphaPattern, peftName, "alpha_pattern");
-    const float scale = rank == layout.rank && !alpha
+    const float scale = gguf ? (layout.alpha == 0.0 ? 1.0f : static_cast<float>(layout.alpha / rank))
+                        : rank == layout.rank && !alpha
                             ? layout.scale
                             : static_cast<float>(alpha.value_or(layout.alpha) /
                                                  (layout.rsLora ? std::sqrt(double(rank)) : double(rank)));
-    if (!std::isfinite(scale) || scale <= 0.0f)
-      throw WeightStoreError("LoRA adapter module's scale is not a positive finite float: " + std::string(name));
-    const SourceTensor &tensor = checkpoint.require(name);
-    if (tensor.shape.size() != 2 || tensor.shape[isA ? 0 : 1] != rank ||
-        (tensor.dtype != "F32" && tensor.dtype != "F16" && tensor.dtype != "BF16"))
+    if (!std::isfinite(scale) || (gguf ? scale == 0.0f : scale <= 0.0f))
+      throw WeightStoreError(std::string("LoRA adapter module's scale is not a ") +
+                             (gguf ? "nonzero finite float: " : "positive finite float: ") + std::string(name));
+    if (tensor.shape.size() != dimensions || tensor.shape[rankAxis] != rank ||
+        (tensor.dtype != "F32" && tensor.dtype != "F16" && tensor.dtype != "BF16" && !(gguf && tensor.dtype == "Q8_0")))
       throw WeightStoreError("LoRA adapter tensor is not a float matrix of its module's rank " + std::to_string(rank) +
                              ": " + std::string(name));
     ModuleTensors &tensors = modules[{layer, static_cast<uint32_t>(module)}];
@@ -207,6 +314,8 @@ Modules indexModules(const SafetensorsCheckpoint &checkpoint, const LoraAdapterL
     // Both tensors must match the same PEFT name, hence the same rank and alpha patterns.
     if (!tensors.name.empty() && tensors.name != peftName)
       throw WeightStoreError("LoRA adapter A and B name different modules: " + tensors.name + " and " + peftName);
+    if (gguf && tensors.rank && tensors.rank != rank)
+      throw WeightStoreError("GGUF LoRA adapter A and B have different ranks: " + text);
     tensors.name = peftName;
     slot = &tensor;
     tensors.rank = rank;
@@ -232,7 +341,7 @@ bool sharedModule(uint32_t module) {
 
 // The projections of a layer a module updates, each one ops::ProjectionLora.
 enum class Target : uint32_t { AttentionInput, AttentionOutput, Gate, Up, Down, GdnInput, GdnOutput, SharedGate,
-                               SharedUp, SharedDown, Head };
+                               SharedUp, SharedDown, Head, RoutedDown, PleValue, Embedding };
 // A module's projection, the slot of its update there, the slots in the order
 // of the projection's rows they update, and the segment of `shapes` it
 // updates. Modules of one slot share it, one's rows after another's in the
@@ -263,6 +372,9 @@ Place place(Module module) {
   case Module::SharedGate: return {Target::SharedGate, 0, &L::sharedGate};
   case Module::SharedUp: return {Target::SharedUp, 0, &L::sharedUp};
   case Module::SharedDown: return {Target::SharedDown, 0, &L::sharedDown};
+  case Module::RoutedDown: return {Target::RoutedDown, 0, &L::routedDown};
+  case Module::PleValue: return {Target::PleValue, 0, &L::pleValue};
+  case Module::Embedding: return {Target::Embedding, 0, nullptr};
   case Module::LmHead: return {Target::Head, 0, nullptr};
   }
   return {Target::Head, 0, nullptr};
@@ -302,7 +414,7 @@ struct UpdatePlan final {
 };
 
 std::string label(uint32_t layer, Module module) {
-  return module == Module::LmHead ? std::string("lm_head")
+  return module == Module::LmHead || module == Module::Embedding ? std::string(moduleName(module))
                                   : "layer " + std::to_string(layer) + " " + std::string(moduleName(module));
 }
 
@@ -317,13 +429,13 @@ std::vector<UpdatePlan> planUpdates(const Modules &modules, const LoraTargetShap
     const Module module = static_cast<Module>(moduleId);
     const std::string where = label(layer, module);
     const Place at = place(module);
-    LoraSegment segment = shapes.head;
+    LoraSegment segment = module == Module::Embedding ? shapes.embedding : shapes.head;
     // Where the module's rows lie in its projection: its slot's first row,
     // after the rows of the slots before it; its own first row there, after
     // the slot's modules before it; and the rows of the slot's modules
     // together.
     uint32_t firstRow = 0, rowOffset = 0, sharedRows = segment.rows;
-    if (module != Module::LmHead) {
+    if (module != Module::LmHead && module != Module::Embedding) {
       if (sharedModule(moduleId) && (layer >= shapes.layers.size() || !(shapes.layers[layer].*at.shape).rows))
         throw WeightStoreError("LoRA adapter module updates a shared expert the model takes no update of: " + where);
       segment = layer < shapes.layers.size() ? shapes.layers[layer].*at.shape : LoraSegment{};
@@ -343,11 +455,17 @@ std::vector<UpdatePlan> planUpdates(const Modules &modules, const LoraTargetShap
     // are whole tiles, a segment's of their own or with their slot's others.
     const bool half = module == Module::GdnBeta || module == Module::GdnAlpha;
     const uint32_t slotRows = half ? static_cast<uint32_t>(gguf::tiledRows(sharedRows)) : sharedRows;
-    if (tensors.a->shape[1] != segment.inputs || tensors.b->shape[0] != segment.rows ||
-        (half ? sharedRows : segment.rows) % GGUF_STAGED_COLUMNS || segment.inputs % 32)
+    const bool routed = module == Module::RoutedDown;
+    const bool embedding = module == Module::Embedding;
+    const bool matches = routed ? tensors.a->shape[0] == segment.planes && tensors.b->shape[0] == segment.planes &&
+                                      tensors.a->shape[2] == segment.inputs && tensors.b->shape[1] == segment.rows
+                         : embedding ? tensors.a->shape[0] == segment.rows && tensors.b->shape[0] == segment.inputs
+                                     : tensors.a->shape[1] == segment.inputs && tensors.b->shape[0] == segment.rows;
+    if (!matches || (!routed && !embedding && ((half ? sharedRows : segment.rows) % GGUF_STAGED_COLUMNS ||
+                                               segment.inputs % 32)))
       throw WeightStoreError("LoRA adapter module does not match its projection of " + std::to_string(segment.rows) +
                              " x " + std::to_string(segment.inputs) + ": " + where);
-    const uint32_t planLayer = module == Module::LmHead ? 0 : layer;
+    const uint32_t planLayer = module == Module::LmHead || embedding ? 0 : layer;
     auto of = std::find_if(plans.begin(), plans.end(),
                            [&](const UpdatePlan &p) { return p.layer == planLayer && p.target == at.target; });
     if (of == plans.end()) of = plans.insert(plans.end(), {planLayer, at.target, segment.inputs, {}});
@@ -363,6 +481,15 @@ std::vector<UpdatePlan> planUpdates(const Modules &modules, const LoraTargetShap
 uint64_t adapterBytes(const std::vector<UpdatePlan> &plans) {
   uint64_t bytes = 0;
   for (const UpdatePlan &plan : plans) {
+    if (plan.target == Target::RoutedDown || plan.target == Target::Embedding) {
+      const ModuleTensors &tensors = plan.slots.front().parts.front().tensors;
+      for (const SourceTensor *tensor : {tensors.a, tensors.b}) {
+        uint64_t count = 1;
+        for (const uint64_t dimension : tensor->shape) count *= dimension;
+        bytes += aligned(count * sizeof(float));
+      }
+      continue;
+    }
     const uint32_t rank = plan.rank();
     bytes += aligned(plan.slots.size() * uint64_t{rank} * plan.inputs * sizeof(uint16_t));
     for (const SlotPlan &slot : plan.slots) bytes += aligned(uint64_t{slot.rows} * rank * sizeof(uint16_t));
@@ -374,10 +501,21 @@ uint64_t adapterBytes(const std::vector<UpdatePlan> &plans) {
 std::vector<float> values(const SourceTensor &tensor) {
   std::vector<uint8_t> bytes(tensor.bytes);
   tensor.read(0, bytes);
-  const uint64_t count = tensor.shape[0] * tensor.shape[1];
+  uint64_t count = 1;
+  for (const uint64_t dimension : tensor.shape) count *= dimension;
   std::vector<float> result(count);
   if (tensor.dtype == "F32") {
     std::memcpy(result.data(), bytes.data(), bytes.size());
+  } else if (tensor.dtype == "Q8_0") {
+    // Each GGML Q8_0 block stores an F16 scale then 32 signed codes.
+    for (uint64_t i = 0; i < count / 32; ++i) {
+      const uint8_t *block = bytes.data() + i * 34;
+      uint16_t scaleBits;
+      std::memcpy(&scaleBits, block, sizeof(scaleBits));
+      const float scale = widenFloat16(scaleBits, true);
+      for (uint64_t j = 0; j < 32; ++j)
+        result[i * 32 + j] = scale * std::bit_cast<int8_t>(block[2 + j]);
+    }
   } else {
     const bool half = tensor.dtype == "F16";
     for (uint64_t i = 0; i < count; ++i) {
@@ -418,6 +556,51 @@ std::vector<float> tiledColumns(const std::vector<float> &a, uint32_t rank, Lora
   return result;
 }
 
+// GGUF's Qwen converters tile V heads. The engine's input projections use
+// grouped rows regardless of source; its output projection can use either
+// order. GGUF Muse Glimmer query/key rows are paired for interleaved RoPE.
+void reorderGgufUpdate(std::vector<float> &a, std::vector<float> &b, const Part &part,
+                       const LoraAdapterLayout &layout, LoraGdnHeads heads, ops::GdnHeadOrder outputOrder) {
+  const uint32_t rank = part.tensors.rank;
+  if (layout.ggufArchitecture == "muse-glimmer" && (part.module == Module::Query || part.module == Module::Key)) {
+    const uint32_t head = layout.attentionHeadDimension;
+    if (!head || head % 2 || b.size() % (uint64_t{rank} * head))
+      throw WeightStoreError("invalid GGUF LoRA attention head dimensions");
+    std::vector<float> paired = b;
+    for (size_t row = 0; row < b.size() / rank; ++row) {
+      const size_t at = row % head, half = head / 2;
+      const size_t source = row - at + (at < half ? 2 * at : 2 * (at - half) + 1);
+      std::copy_n(paired.begin() + source * rank, rank, b.begin() + row * rank);
+    }
+  }
+  const bool output = part.module == Module::GdnOut;
+  const bool matrixRows = part.module == Module::GdnQkv || part.module == Module::GdnZ;
+  const bool scalarRows = part.module == Module::GdnBeta || part.module == Module::GdnAlpha;
+  if (!output && !matrixRows && !scalarRows) return;
+  if (!heads.keyHeads || !heads.valueHeads || heads.valueHeads % heads.keyHeads || !heads.headDimension)
+    throw WeightStoreError("invalid GGUF LoRA GDN head dimensions");
+  const uint32_t perKey = heads.valueHeads / heads.keyHeads;
+  if (output) {
+    if (a.size() != uint64_t{rank} * heads.valueHeads * heads.headDimension)
+      throw WeightStoreError("invalid GGUF LoRA GDN output dimensions");
+    if (outputOrder == ops::GdnHeadOrder::Grouped)
+      a = tiledColumns(a, rank, {perKey, heads.valueHeads, heads.headDimension});
+    return;
+  }
+  const uint32_t headRows = scalarRows ? 1 : heads.headDimension;
+  const size_t rowCount = b.size() / rank;
+  const size_t valueRows = uint64_t{heads.valueHeads} * headRows;
+  if (rowCount < valueRows || (part.module != Module::GdnQkv && rowCount != valueRows))
+    throw WeightStoreError("invalid GGUF LoRA GDN value rows");
+  const size_t first = rowCount - valueRows;
+  std::vector<float> tiled = b;
+  for (uint32_t h = 0; h < heads.valueHeads; ++h) {
+    const uint32_t from = (h % perKey) * heads.keyHeads + h / perKey;
+    std::copy_n(tiled.begin() + (first + uint64_t{from} * headRows) * rank, uint64_t{headRows} * rank,
+                b.begin() + (first + uint64_t{h} * headRows) * rank);
+  }
+}
+
 } // namespace
 
 LoraTargetShapes loraTargetShapes(const QwenTargetDimensions &g, bool sharedExpert) {
@@ -445,17 +628,22 @@ LoraTargetShapes loraTargetShapes(const QwenTargetDimensions &g, bool sharedExpe
     if (!g.isMoeLayer(index)) {
       layer.gate = layer.up = {g.intermediateSize, hidden};
       layer.down = {hidden, g.intermediateSize};
-    } else if (sharedExpert) {
+    } else {
+      layer.routedDown = {hidden, g.expertIntermediateSize, g.experts};
+    }
+    if (g.isMoeLayer(index) && sharedExpert) {
       layer.sharedGate = layer.sharedUp = {g.expertIntermediateSize, hidden};
       layer.sharedDown = {hidden, g.expertIntermediateSize};
     }
+    if (g.pleNgram && index == g.pleLayer) layer.pleValue = {hidden, g.pleWidth()};
   }
   shapes.head = {g.vocabularySize, hidden};
+  shapes.embedding = shapes.head;
   return shapes;
 }
 
 LoraTargetShapes loraTargetShapes(std::span<const LoraLayerTargets> layers, const ops::Projection &head,
-                                  bool sharedExpert, LoraGdnHeads gdnHeads) {
+                                  bool sharedExpert, LoraGdnHeads gdnHeads, const ops::EmbeddingWeights *embedding) {
   const auto of = [](const ops::Projection *projection, size_t segment) {
     if (!projection || segment >= projection->blocks().segments.size()) return LoraSegment{};
     return LoraSegment{projection->blocks().segments[segment].outputSize, projection->inputSize};
@@ -508,6 +696,12 @@ LoraTargetShapes loraTargetShapes(std::span<const LoraLayerTargets> layers, cons
     if (heads && ab.rows >= 2 * heads && ab.rows <= gguf::tiledRows(2 * heads) && ab.rows % GGUF_STAGED_COLUMNS == 0)
       layer.gdnBeta = layer.gdnAlpha = {heads, ab.inputs};
     layer.gdnOutput = of(targets.gdnOutput, 0);
+    layer.pleValue = of(targets.pleValue, 0);
+    if (targets.moe) {
+      const ops::BlockMoeWeights &moe = *targets.moe;
+      if (moe.slots && moe.down.routed.outputSize % moe.slots == 0)
+        layer.routedDown = {moe.down.routed.outputSize / moe.slots, moe.down.routed.inputSize, moe.router.outputSize};
+    }
     if (targets.moe && sharedExpert) {
       const ops::BlockMoeWeights &moe = *targets.moe;
       layer.sharedGate = {moe.gate.shared.outputSize, moe.gate.shared.inputSize};
@@ -516,12 +710,13 @@ LoraTargetShapes loraTargetShapes(std::span<const LoraLayerTargets> layers, cons
     }
   }
   shapes.head = of(&head, 0);
+  if (embedding) shapes.embedding = {embedding->outputSize, embedding->inputSize};
   return shapes;
 }
 
 uint64_t loraAdapterBytes(const std::filesystem::path &directory, const LoraAdapterLayout &layout,
                           const LoraTargetShapes &shapes) {
-  const SafetensorsCheckpoint checkpoint(directory);
+  const AdapterCheckpoint checkpoint(directory, layout);
   return adapterBytes(planUpdates(indexModules(checkpoint, layout), shapes));
 }
 
@@ -529,11 +724,11 @@ void attachLoraAdapter(metal::MetalBackend &backend, std::span<const LoraLayerTa
                        const std::filesystem::path &directory, const LoraAdapterLayout &layout,
                        QwenTargetWeightsBase &weights, bool sharedExpert, LoraGdnHeads gdnHeads) {
   const uint64_t allocationBaseline = backend.memoryStats().allocatedBytes;
-  const SafetensorsCheckpoint checkpoint(directory);
+  const AdapterCheckpoint checkpoint(directory, layout);
   // The checks loraAdapterBytes made before the weights loaded, against the
   // projections they loaded as.
   const std::vector<UpdatePlan> plans = planUpdates(
-      indexModules(checkpoint, layout), loraTargetShapes(layers, weights.logitsProjection, sharedExpert, gdnHeads));
+      indexModules(checkpoint, layout), loraTargetShapes(layers, weights.logitsProjection, sharedExpert, gdnHeads, &weights.tokenEmbedding));
   // A GGUF's GDN writes its output, out_proj's input, in llama.cpp's tiled
   // value-head order (QwenGdnWeights::outputHeadOrder).
   for (const UpdatePlan &plan : plans)
@@ -562,6 +757,7 @@ void attachLoraAdapter(metal::MetalBackend &backend, std::span<const LoraLayerTa
     case Target::Down: return *layer.down;
     case Target::GdnInput: return *layer.gdnInput;
     case Target::GdnOutput: return *layer.gdnOutput;
+    case Target::PleValue: return *layer.pleValue;
     default: break;
     }
     ops::BlockMoeWeights &moe = *layer.moe;
@@ -582,6 +778,24 @@ void attachLoraAdapter(metal::MetalBackend &backend, std::span<const LoraLayerTa
     return view;
   };
   for (const UpdatePlan &plan : plans) {
+    if (plan.target == Target::RoutedDown || plan.target == Target::Embedding) {
+      const Part &part = plan.slots.front().parts.front();
+      const ModuleTensors &tensors = part.tensors;
+      const auto store = [&](const SourceTensor &tensor) {
+        const std::vector<float> data = values(tensor);
+        const auto view = take(data.size() * sizeof(float));
+        std::memcpy(view.contents(), data.data(), data.size() * sizeof(float));
+        return view;
+      };
+      ops::IndexedLora update{store(*tensors.a), store(*tensors.b), tensors.rank, tensors.scale};
+      modules += label(part.layer, part.module) + ":" + std::to_string(tensors.rank) + ":" +
+                 std::to_string(std::bit_cast<uint32_t>(tensors.scale)) + ";";
+      if (plan.target == Target::Embedding)
+        weights.tokenEmbedding.lora = std::move(update);
+      else
+        layers[plan.layer].moe->routedDownLora = std::move(update);
+      continue;
+    }
     const uint32_t inputSize = plan.inputs, slots = static_cast<uint32_t>(plan.slots.size()), rank = plan.rank();
     ops::Projection *projection = nullptr;
     ops::ProjectionLora update;
@@ -614,7 +828,10 @@ void attachLoraAdapter(metal::MetalBackend &backend, std::span<const LoraLayerTa
           continue;
         }
         active = true;
-        if (part.module == Module::GdnOut && layers[part.layer].gdnOutputOrder == ops::GdnHeadOrder::Tiled)
+          if (!layout.ggufArchitecture.empty()) {
+            const auto order = plan.target == Target::Head ? ops::GdnHeadOrder::Grouped : layers[part.layer].gdnOutputOrder;
+            reorderGgufUpdate(a, b, part, layout, gdnHeads, order);
+          } else if (part.module == Module::GdnOut && layers[part.layer].gdnOutputOrder == ops::GdnHeadOrder::Tiled)
           a = tiledColumns(a, moduleRank, gdnHeads);
         // Split the scale using a power of two to keep B normalized.
         // Compute in double and bound the exponent for extreme scales.
@@ -653,6 +870,7 @@ void attachLoraAdapter(metal::MetalBackend &backend, std::span<const LoraLayerTa
                                            backend.view(buffer, aOffset, slots * aBytes));
     projection->lora = std::move(update);
   }
+  checkpoint.checkUnchanged();
   weights.manifestFingerprintSha256 =
       weightDigest(weights.manifestFingerprintSha256 + " lora " + weightDigest(modules) + " " +
                    weightDigest(std::span(static_cast<const uint8_t *>(base), buffer.sizeBytes())));

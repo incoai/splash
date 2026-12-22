@@ -120,6 +120,7 @@ public:
   [[nodiscard]] const WeightSource &source() const noexcept { return *sources_.front(); }
   [[nodiscard]] const WeightSource &source(uint32_t file) const { return *sources_.at(file); }
   [[nodiscard]] const GgufMetadata &metadata() const noexcept { return metadata_; }
+  [[nodiscard]] bool hasMetadata(std::string_view key) const { return metadataKeys_.contains(key); }
   [[nodiscard]] std::optional<std::span<const double>> numericArray(std::string_view key) const;
   // The rotation the metadata declares, if any.
   [[nodiscard]] const std::optional<GgufRotation> &rotation() const noexcept { return rotation_; }
@@ -132,6 +133,8 @@ private:
   void parse(WeightSource &source, uint32_t file, SourceContents contents);
   std::vector<WeightSource *> sources_;
   GgufMetadata metadata_;
+  // Includes the metadata arrays the parser skips to bound allocations.
+  std::set<std::string, std::less<>> metadataKeys_;
   std::map<std::string, std::vector<double>, std::less<>> arrays_;
   // The string arrays of the rotation keys, the only ones kept.
   std::map<std::string, std::vector<std::string>, std::less<>> names_;

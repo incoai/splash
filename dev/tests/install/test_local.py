@@ -231,6 +231,38 @@ class LocalModelTest(unittest.TestCase):
         ):
             self.prepare(target, draft, lora=adapter)
 
+    def test_a_gguf_lora_file_is_linked_and_identifies_its_assembly(self):
+        target = self.gguf(self.root / "model" / "model-Q4_K_M.gguf")
+        draft = draft_dir(self.root / "draft", MOE)
+        blob = self.root / "cache-blob"
+        adapter = self.root / "my adapter.gguf"
+        metadata = {"general.type": "adapter", "adapter.type": "lora"}
+        write_gguf(blob, metadata)
+        adapter.symlink_to(blob)
+        without = self.prepare(target, draft)
+        prepared = self.prepare(target, draft, lora=adapter)
+        record = assembly.verify(prepared, full=True)
+        self.assertEqual(
+            [name for name in record["files"] if name.startswith("lora/")],
+            ["lora/adapter.gguf"],
+        )
+        self.assertEqual((prepared / "lora/adapter.gguf").readlink(), adapter)
+        self.assertNotEqual(without, prepared)
+        # Open panels may return either the named link or its extensionless blob.
+        self.assertEqual(local._lora_files(blob), {"lora/adapter.gguf": blob})
+        write_gguf(blob, metadata | {"adapter.lora.alpha": 16.0})
+        self.assertNotEqual(self.prepare(target, draft, lora=adapter), prepared)
+        for invalid in ({"general.type": "model"}, {"general.type": "adapter", "adapter.type": "other"}):
+            write_gguf(blob, invalid)
+            with self.assertRaisesRegex(local.ModelError, "expected general.type=adapter and adapter.type=lora"):
+                local._lora_files(adapter)
+        blob.write_bytes(b"not a GGUF")
+        with self.assertRaisesRegex(local.ModelError, "is not a GGUF LoRA adapter"):
+            local._lora_files(adapter)
+        adapter.unlink()
+        with self.assertRaisesRegex(local.ModelError, "is not a GGUF file"):
+            self.prepare(target, draft, lora=adapter)
+
     def test_a_gguf_projector_is_loaded_when_mmproj_names_it(self):
         target = self.gguf(self.root / "model" / "model-Q4_K_M.gguf")
         draft = draft_dir(self.root / "draft", MOE)

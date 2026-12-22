@@ -118,8 +118,11 @@ uses memory outside **Memory limit** that macOS can reclaim. Choosing **All**
 for **Expert cache** or **PLE table** disables its file cache.
 
 On the Server screen, open a model’s **…** menu or right-click the row.
-For both downloaded and local models, **LoRA Adapter** and **Draft Model**
-each offer **Choose Local Folder…** and **Download from Hugging Face…**.
+For both downloaded and local models, **LoRA Adapter** offers **Choose Local
+Folder…** for a PEFT adapter and **Choose GGUF File…** for a GGUF LoRA adapter.
+Splash checks the selected adapter's format before selecting it. **Draft
+Model → Choose Local Folder…** selects a draft folder. Both offer **Download
+from Hugging Face…**.
 Enter `owner/repo` or paste the Hugging Face repository URL for a
 [PEFT adapter](models.md#lora-adapters) or a
 [compatible DFlash2 draft](models.md#drafts). For an adapter in a subfolder,
