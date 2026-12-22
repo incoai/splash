@@ -463,12 +463,9 @@ private:
   struct Request final {
     struct StateBoundary final {
       uint32_t tokens = 0;
-      // A rolling checkpoint, the lane's own progress, retired once the next
-      // one or a junction is published, which takes its buffers, if it needs
-      // them, only after its command has completed; the prompt's replay point
-      // and the head's state leave the last one before them cached when their
-      // own state fits beside it (keepsCheckpoint). Otherwise a state a later
-      // request resumes from.
+      // A rolling checkpoint retires after the next point is published,
+      // unless that point keeps it (keepsCheckpoint). Only after the command
+      // completes may a replacement take its buffers.
       bool disposable = false;
     };
 
@@ -597,6 +594,8 @@ private:
     size_t stateBoundaryCursor = 0;
     uint64_t peersThrough = 0;  // submissions considered for shared boundaries
     StateCheckpoint latestCheckpoint;
+    // A predicted chat suffix checkpoint, or an observed fork in the restored suffix.
+    uint32_t suffixBoundary = 0;
     // The page its reply's capture claim was refused at (reserveReplyCapture).
     uint32_t captureRefusedAt = 0;
     // Its prompt rendered an earlier reply back (CacheLookup::rendersReply):
@@ -873,12 +872,8 @@ private:
   // Where the lane keeps its head's state: the last whole page of the
   // prompt's head (EngineRequest::headTokens), zero without one.
   [[nodiscard]] static uint32_t headBoundary(const Request &request) noexcept;
-  // The states whose publication keeps the lane's checkpoint cached, as
-  // disposable as any, rather than retiring it: the prompt's replay point
-  // and the head's. A later request that shares the prompt up to the
-  // checkpoint but not up to such a state resumes there: a conversation's
-  // head often ends in text of its own, as an agent's environment block,
-  // inside the head's last page.
+  // The head, the replay point and a suffix boundary keep the previous
+  // recovery point disposable in the cache, for a request that branches earlier.
   [[nodiscard]] static bool keepsCheckpoint(const Request &request,
                                             Request::StateBoundary boundary) noexcept;
   [[nodiscard]] static uint32_t sharedPrefillBoundary(const Request &left,

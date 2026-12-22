@@ -1185,6 +1185,42 @@ void testSecondConversationResumesFromTheLastCheckpoint() {
           "the third conversation did not resume from the junction");
 }
 
+void testWindowedChatResumesNearAnEditedSuffix() {
+  constexpr uint32_t page = KvCache::pageTokens;
+  constexpr uint32_t interval = kPrefillCheckpointTokens;
+  constexpr uint32_t replay = 2 * interval + 8 * page;
+  constexpr uint32_t suffix = replay - 4 * page;
+  constexpr uint32_t shared = replay - 2 * page;
+  // A short command can end exactly where an optional state is refused.
+  for (uint32_t refused : {0u, suffix, shared}) {
+    test::EngineHarness h({.pages = 2048, .shape = test::commandShape(4 * page),
+                           .window = CacheWindowPolicy{64, 3}});
+    h.model.kv = &h.storage;
+    h.model.denyReservationAt = refused;
+    std::vector<uint32_t> prompt(replay + 13, 1);
+    const auto ask = [&](uint32_t id, uint32_t prefix) {
+      std::fill(prompt.begin() + prefix, prompt.end(), id);
+      EngineRequest chat = h.request(id, prompt);
+      chat.generationPromptTokens = 2;
+      h.engine.submit(std::move(chat));
+      h.runUntilIdle();
+      require(!h.events.failedCount && h.events.completedCount == id, "windowed chat failed");
+      return h.events.starts.back();
+    };
+    require(ask(1, shared) == 0 && h.cache.probe(prompt, {}).cachedTokens() == replay,
+            "a suffix checkpoint displaced the full replay point");
+    require(h.cache.probe(std::vector<uint32_t>(interval + page, 1), {}).cachedTokens() == interval,
+            "a suffix reservation displaced the recovery point for a larger edit");
+    require(ask(2, shared) == (refused == suffix ? interval : suffix),
+            "a short edit lost the last available checkpoint");
+    require(ask(3, shared) == (refused == shared ? suffix : shared),
+            "a follow-up lost its shared page or its fallback after refusal");
+    if (!refused)
+      require(ask(4, interval + page) == interval && ask(5, interval) == interval,
+              "a short fork displaced the earlier recovery point");
+  }
+}
+
 // A prompt that shares less than one checkpoint interval with a cached one
 // finds no checkpoint below where they part, and one shorter than an
 // interval plans none: such a request starts from the start and keeps no
@@ -1709,6 +1745,7 @@ std::span<const test::TestCase> checkpointsTests() {
       {"testRefusedStateTakesTheCheckpointAfterItsCommand", testRefusedStateTakesTheCheckpointAfterItsCommand},
       {"testJunctionRetiresEarlierProgressPoint", testJunctionRetiresEarlierProgressPoint},
       {"testSecondConversationResumesFromTheLastCheckpoint", testSecondConversationResumesFromTheLastCheckpoint},
+      {"testWindowedChatResumesNearAnEditedSuffix", testWindowedChatResumesNearAnEditedSuffix},
       {"testShortSharedPrefixFindsAndKeepsNoCheckpoint", testShortSharedPrefixFindsAndKeepsNoCheckpoint},
       {"testKeptCheckpointGoesFirstUnderPressure", testKeptCheckpointGoesFirstUnderPressure},
       {"testSharedCheckpointSurvivesPeerReplayPoint", testSharedCheckpointSurvivesPeerReplayPoint},

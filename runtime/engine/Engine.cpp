@@ -21,9 +21,10 @@ constexpr double kHealthCheckIntervalMilliseconds = 1000.0;
 // A mask request the server leaves unanswered for supervision::kMaskWait
 // fails its request; the batch's command slot is not held longer.
 constexpr double kMaskWaitMilliseconds = double(supervision::kMaskWait.count());
-// A junction costs a cached state, its capture and up to a draft window of
-// draft-context rows; a later request must save at least that much prefill.
+// A new junction normally costs up to a draft window of extra prefill.
 constexpr uint32_t kMinimumJunctionGain = model::ExecutionLimits::draftContextTokens;
+// Four pages leave room for a changed question while overlapping most of the replay window.
+constexpr uint32_t kPromptSuffixTokens = 4 * KvCache::pageTokens;
 // Below a whole GPU share the commands run back to back until the pause they
 // owe reaches this much, and then the GPU idles for all of it (setGpuShare):
 // a GPU that idles after every command starts each of them slower.
@@ -987,8 +988,9 @@ uint32_t Engine::headBoundary(const Request &active) noexcept {
 }
 
 bool Engine::keepsCheckpoint(const Request &active, Request::StateBoundary boundary) noexcept {
-  return !boundary.disposable &&
-         (boundary.tokens == promptReplayBoundary(active) || boundary.tokens == headBoundary(active));
+  return boundary.tokens == active.suffixBoundary ||
+         (!boundary.disposable &&
+          (boundary.tokens == promptReplayBoundary(active) || boundary.tokens == headBoundary(active)));
 }
 
 uint32_t Engine::sharedPrefillBoundary(const Request &left,
@@ -1415,25 +1417,34 @@ DraftContextPlan Engine::configureDraftStatePlan(Request &active,
     throw std::logic_error("request already has a composite-state plan");
   }
   const uint32_t latestReplayBoundary = replayStateBoundary(active);
-  // Plan draft windows before prefill; arbitrary chunk ends do not carry a
-  // complete draft state, the point the lane resumes from does. Progress
-  // points remain disposable after restoration.
-  for (const uint32_t checkpoint : plannedCheckpoints(
-           stateBoundary, latestReplayBoundary, config_.prefillCheckpointTokens)) {
+  const uint32_t prompt = promptReplayBoundary(active);
+  const uint32_t head = headBoundary(active);
+  const uint32_t interval = config_.prefillCheckpointTokens;
+  for (uint32_t checkpoint : plannedCheckpoints(stateBoundary, latestReplayBoundary, interval))
     addStateBoundary(active, stateBoundary, checkpoint, true, true);
+  // An edit just before the replay point can otherwise cost an entire checkpoint interval.
+  active.suffixBoundary = 0;
+  if (interval && prompt >= interval && cache_.windowPolicy() && active.request.generationPromptTokens &&
+      latestReplayBoundary == prompt) {
+    // Keep an observed fork as a junction, and a predicted one as a disposable checkpoint.
+    const bool fork = stateBoundary && junctionBoundary > stateBoundary && junctionBoundary < prompt &&
+                      junctionBoundary - stateBoundary <= kPromptSuffixTokens &&
+                      cache_.checkpointState(cache_.blockAt(active.request.id, stateBoundary));
+    const uint64_t known = std::max({stateBoundary, head, junctionBoundary});
+    if (fork)
+      active.suffixBoundary = junctionBoundary;
+    else if (known + interval + kPromptSuffixTokens <= prompt)
+      active.suffixBoundary = prompt - kPromptSuffixTokens;
+    if (active.suffixBoundary)
+      addStateBoundary(active, stateBoundary, active.suffixBoundary, !fork, true);
   }
   if (junctionBoundary >= stateBoundary + kMinimumJunctionGain)
     addStateBoundary(active, stateBoundary, junctionBoundary, false, true);
-  // The head's end, so that the next conversation sharing the head resumes there on first use. An ordinary state,
-  // which a reclaim writes to the SSD as any other; it keeps the lane's last checkpoint cached (keepsCheckpoint) for
-  // a head differing inside its last page. Its gain is the whole head, so a head under the 2048-token window keeps one.
-  if (const uint32_t head = headBoundary(active); head > stateBoundary)
+  // The shared head and the next turn's replay point each keep their preceding checkpoint.
+  if (head > stateBoundary)
     addStateBoundary(active, stateBoundary, head, false, true);
-  addStateBoundary(active, stateBoundary, latestReplayBoundary,
-                   latestReplayBoundary != promptReplayBoundary(active), true);
-  // A resumed lane below its prompt's replay point lost that state; it
-  // rebuilds the one its conversation's next turn resumes from on the way.
-  addStateBoundary(active, stateBoundary, promptReplayBoundary(active), false, true);
+  addStateBoundary(active, stateBoundary, latestReplayBoundary, latestReplayBoundary != prompt, true);
+  addStateBoundary(active, stateBoundary, prompt, false, true);
 
   static_cast<void>(addSharedPrefillBoundaries(active, stateBoundary, true));
   return pendingDraftStatePlan(active, stateBoundary);
@@ -1452,6 +1463,8 @@ bool Engine::addStateBoundary(Request &active, uint32_t after, uint32_t tokens,
         return point.tokens < value;
       });
   if (found != active.stateBoundaries.end() && found->tokens == tokens) {
+    if (!disposable && active.suffixBoundary == tokens)
+      active.suffixBoundary = 0;  // A peer or a head needs this point.
     found->disposable = found->disposable && disposable;
     return false;
   }
@@ -1573,10 +1586,10 @@ void Engine::publishReachedStateBoundaries(
       ++captured;
       if (objective.tokens != promptProcessed)
         ++counters_.stateCaptures;
+    } else if (objective.tokens == active.suffixBoundary) {
+      continue;  // Its optional reservation was refused, even at a command end.
     } else if (objective.tokens != promptProcessed) {
-      // A checkpoint the command did not capture: a later state of it
-      // retires the checkpoint once published, or a state that keeps it
-      // (keepsCheckpoint) took its buffers.
+      // A later state retires this checkpoint or took its buffers.
       if (!objective.disposable)
         throw std::logic_error("prefill passed a state boundary it did not capture");
       continue;
@@ -1611,7 +1624,6 @@ bool Engine::publishStateBoundary(Request &active, Request::StateBoundary object
   // rebuilt replay point counts as a replay-state publication, not a
   // junction.
   const bool replay = !checkpoint && objective.tokens == promptReplayBoundary(active);
-  // It and the head's state keep the lane's checkpoint cached.
   const bool keeps = keepsCheckpoint(active, objective);
   uint64_t &failures = checkpoint ? counters_.checkpointPublicationFailures
                        : replay   ? counters_.replayStatePublicationFailures
@@ -1699,14 +1711,8 @@ bool Engine::publishStateBoundary(Request &active, Request::StateBoundary object
       return false;
     }
   }
-  // The previous recovery point, if the lane still holds one, retires now,
-  // except at the prompt's replay point and the head's state: there it
-  // stays cached, as disposable as any checkpoint, for a later request that
-  // shares the prompt up to it but not up to that state, as a conversation
-  // whose head ends in text of its own does not share the head's last
-  // page. The lane holds it until this state is published; a refused
-  // publication leaves it the lane's recovery point, unless it retired
-  // above to give this state its buffers.
+  // Retire only after publication. Keep the preceding checkpoint disposable
+  // beside the head, the prompt or a suffix point for a larger edit.
   if (!keeps)
     static_cast<void>(retireCheckpoint(active));
   active.latestCheckpoint = checkpoint ? cache_.checkpointState(block)
