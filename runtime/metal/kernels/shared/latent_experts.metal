@@ -2649,6 +2649,108 @@ kernel void latent_grid_dedup(device const bfloat *x [[buffer(0)]], device const
   else latent_grid_tile<F, Up, 4>(x, planes, routes, col0, y, lane);
 }
 
+// The one row and 2..127 row passes where both matrices of the layer are in
+// grid formats: the inputs reach the products as halves of a sixteenth of
+// their value, converted once. The expansion stages its few inputs in
+// threadgroup memory, and leaves its own outputs in that form for the
+// contraction: they are at most 256, so a half holds them, finer than bf16.
+template <class F, bool Up, uint Live, class X>
+inline void latent_half_rows(X x, LatentPlanes<F> planes, thread const uint *dst, uint col0, device ushort *out,
+                             uint lane) {
+  constexpr uint inputs = Up ? LATENT_WIDTH : LATENT_HIDDEN, outputs = Up ? LATENT_HIDDEN : LATENT_WIDTH;
+  constexpr uint groups = inputs / 32u, Cols = latent_grid_columns<Up>();
+  float4 sum[Live];
+#pragma unroll
+  for (uint r = 0; r < Live; ++r) sum[r] = 0.0f;
+  const LatentPlanes<F> w(planes, col0, inputs);
+  for (uint at = lane; at < groups * Cols; at += 32u) {
+    const uint column = at / groups, g = at % groups;
+    half4 a[4], b[4];
+    float2 s;
+    LatentPlanes<F>(w, column, inputs).group(g, a, b, s);
+#pragma unroll
+    for (uint r = 0; r < Live; ++r) {
+      half part[4];
+#pragma unroll
+      for (uint l = 0; l < 4u; ++l) part[l] = dot(x(r, g * 8u + 2u * l), a[l]) + dot(x(r, g * 8u + 2u * l + 1u), b[l]);
+      sum[r][column] += s.x * (float(part[0]) + float(part[1])) + s.y * (float(part[2]) + float(part[3]));
+    }
+  }
+#pragma unroll
+  for (uint r = 0; r < Live; ++r) {
+    const float4 v = 16.0f * simd_sum(sum[r]);
+    if (lane) continue;
+    device ushort *y = out + ulong(dst[r]) * outputs + col0;
+#pragma unroll
+    for (uint c = 0; c < Cols; ++c)
+      y[c] = Up ? as_type<ushort>(half(clamped_square(v[c]) * 0.0625f)) : as_type<ushort>(bfloat(v[c]));
+  }
+}
+
+struct LatentStagedRows {
+  threadgroup const half4 *rows;
+  half4 operator()(uint r, uint i) const { return rows[r * (LATENT_WIDTH / 4u) + i]; }
+};
+struct LatentHalfRows {
+  device const half4 *base;
+  thread const uint *routes;
+  half4 operator()(uint r, uint i) const { return base[ulong(routes[r]) * (LATENT_HIDDEN / 4u) + i]; }
+};
+
+template <class F, bool Up, uint Live>
+inline void latent_half_tile(device const bfloat4 *x, threadgroup half4 *stage, LatentPlanes<F> planes,
+                             device const uint *routes, uint first, uint col0, device ushort *y, uint lane, uint tid) {
+  uint dst[Live];
+#pragma unroll
+  for (uint r = 0; r < Live; ++r) dst[r] = routes ? routes[r] : first;
+  if constexpr (Up) {
+    for (uint i = tid; i < Live * (LATENT_WIDTH / 4u); i += 256u) {
+      const uint r = i / (LATENT_WIDTH / 4u);
+      stage[i] = half4(float4(x[ulong(dst[r] / LATENT_ROUTES) * (LATENT_WIDTH / 4u) + i % (LATENT_WIDTH / 4u)]) * 0.0625f);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    latent_half_rows<F, true, Live>(LatentStagedRows{stage}, planes, dst, col0, y, lane);
+  } else {
+    latent_half_rows<F, false, Live>(LatentHalfRows{reinterpret_cast<device const half4 *>(x), dst}, planes, dst, col0,
+                                     y, lane);
+  }
+}
+
+template <class F, bool Up>
+kernel void latent_half_project(device const bfloat4 *x [[buffer(0)]], device const uint *slot_table [[buffer(1)]],
+                                device const uint *route [[buffer(2)]], device ushort *y [[buffer(3)]],
+                                constant LatentSlotParams &at [[buffer(4)]],
+                                constant ulong *chunk_addrs [[buffer(5)]], uint2 g [[threadgroup_position_in_grid]],
+                                uint tid [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
+                                uint sg [[simdgroup_index_in_threadgroup]]) {
+  threadgroup half4 stage[Up ? LATENT_WIDTH / 4u : 1u];
+  device const uchar *slot = latent_slot(slot_table, chunk_addrs, route[g.y], at);
+  if (!slot) return;
+  latent_half_tile<F, Up, 1>(x, stage, LatentPlanes<F>(slot, at), nullptr, g.y,
+                             (g.x * 8u + sg) * latent_grid_columns<Up>(), y, lane, tid);
+}
+
+template <class F, bool Up>
+kernel void latent_half_dedup(device const bfloat4 *x [[buffer(0)]], device const uint *slot_table [[buffer(1)]],
+                              device const uint *grouped_routes [[buffer(2)]],
+                              device const uint4 *tile_descs [[buffer(3)]], device ushort *y [[buffer(4)]],
+                              constant LatentSlotParams &at [[buffer(5)]], constant ulong *chunk_addrs [[buffer(6)]],
+                              uint2 g [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+                              uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
+  threadgroup half4 stage[Up ? LATENT_WIDTH : 1u];
+  if (g.y >= tile_descs[0].y) return;
+  const uint4 desc = tile_descs[2 + g.y];
+  device const uchar *slot = latent_slot(slot_table, chunk_addrs, desc.x, at);
+  if (!slot) return;
+  const LatentPlanes<F> planes(slot, at);
+  device const uint *routes = grouped_routes + desc.y;
+  const uint col0 = (g.x * 8u + sg) * latent_grid_columns<Up>();
+  if (desc.z == 1u) latent_half_tile<F, Up, 1>(x, stage, planes, routes, 0u, col0, y, lane, tid);
+  else if (desc.z == 2u) latent_half_tile<F, Up, 2>(x, stage, planes, routes, 0u, col0, y, lane, tid);
+  else if (desc.z == 3u) latent_half_tile<F, Up, 3>(x, stage, planes, routes, 0u, col0, y, lane, tid);
+  else latent_half_tile<F, Up, 4>(x, stage, planes, routes, 0u, col0, y, lane, tid);
+}
+
 // latent_batch_m with each column's 32 weights decoded from F.
 template <class F, bool Up, ushort M>
 __attribute__((noinline)) void latent_grid_batch_m(device bfloat *rows_x, LatentPlanes<F> planes,
@@ -2731,6 +2833,10 @@ kernel void latent_grid_batch(device bfloat *x [[buffer(0)]], device const uint 
       latent_grid_project<F, up>;                                                                         \
   template [[host_name("latent_" way "_dedup_streamed_" f)]] kernel decltype(latent_grid_dedup<F, up>)    \
       latent_grid_dedup<F, up>;                                                                           \
+  template [[host_name("latent_" way "_half_streamed_" f)]] kernel decltype(latent_half_project<F, up>)   \
+      latent_half_project<F, up>;                                                                         \
+  template [[host_name("latent_" way "_half_dedup_streamed_" f)]] kernel decltype(latent_half_dedup<F, up>) \
+      latent_half_dedup<F, up>;                                                                           \
   template [[host_name("latent_" way "_batch_streamed_" f)]] kernel decltype(latent_grid_batch<F, up>)    \
       latent_grid_batch<F, up>;
 #define LATENT_GRID(F, f) LATENT_GRID_ONE(F, f, true, "expand") LATENT_GRID_ONE(F, f, false, "contract")

@@ -580,12 +580,17 @@ bool HybridText::routedSplit(CommandGraph &graph, const LatentWeights &w, uint32
   const auto &formats = w.stream->expertSlots(w.streamLayer);
   const uint32_t count = rows * LATENT_ROUTES;
   const uint32_t expandColumns = formats.expand.suffix.empty() ? 16u : 32u;
+  // Both passes hand the expansion's outputs over as halves, which only the
+  // grid formats' kernels write and read.
+  static const bool allowed = !std::getenv("NANO_NO_HALF");
+  const bool halves = allowed && !formats.expand.suffix.empty() && !formats.contract.suffix.empty();
   auto experts = [&](const MetalBuffer &table, const MetalBuffer &late) {
     const metal::DispatchSize expand{LATENT_HIDDEN / expandColumns, count, 1}, contract{LATENT_WIDTH / 16, count, 1};
     auto add = [&](const char *way, const LatentMatrixSlot &m, const MetalBuffer &x, const MetalBuffer &y,
                    const metal::DispatchSize &size, uint64_t at) {
       const bool whole = rows == 1 && !late;
-      const std::string name = std::string("latent_") + way + (whole ? "_streamed" : "_dedup_streamed") + m.suffix;
+      const std::string name =
+          std::string("latent_") + way + (halves ? "_half" : "") + (whole ? "_streamed" : "_dedup_streamed") + m.suffix;
       const MetalBuffer &tiles = late ? late : tileDescs_;
       if (whole) graph.add(name, {x, table, routes_, y}, m.at, size);
       else graph.add(name, {x, table, rows == 1 ? oneRowRoutes_ : grouped_, tiles, y}, m.at, size, metal::IndirectGrid{tiles, at}, {256, 1, 1});
