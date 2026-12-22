@@ -2649,11 +2649,10 @@ std::vector<ModelStepResult> prefillInPasses(model::Runtime &runtime, uint64_t i
 // layer's pairs over the layers its pass runs, the heaviest layer's whatever
 // the pass.
 // Loading read its weights from the SSD, and its pools are the vision arena
-// and the embedding cache of a model that serves vision, units that cost
-// only their rebuild, which a start may take (model::PoolState::rebuildOnly,
-// amend/M.md B2 as the owner amended it 11-03; their value once an image's
-// start built the arena is the runtime oracle's, whose model's tower the
-// vision kernels run).
+// and the embedding cache of a model that serves vision, units that cost only
+// their rebuild, which a start may take (model::PoolState::rebuildOnly; their
+// value once an image's start built the arena is the runtime oracle's, whose
+// model's tower the vision kernels run).
 void testDenseRuntimeBoundary(const char *metallibPath) {
   const test::TemporaryDirectory root("splash-boundary-dense");
   const RuntimeResourcesConfig config = loadableConfig(metallibPath, root.path(), "boundary-test");

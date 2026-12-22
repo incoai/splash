@@ -217,18 +217,6 @@ PROSE_PATH = re.compile(
     r"(?:md|py|hpp|h|cpp|cc|c|mm|m|metal|swift|json|jsonl|txt|sh|mk|yml|toml"
     r"|js|css|html|jinja|tsv))(?![\w/])"
 )
-# The files that hold such references today, and how many: the list only
-# shrinks, a file above or below its count is an error, and the check is
-# strict once the list is empty.
-NOTE_ALLOWANCE: dict[str, int] = {
-    "dev/tests/engine/TimingProfile.cpp": 6,
-    "dev/tests/engine/native_loop_memory_test.cpp": 1,
-    "dev/tests/engine/pressure_serving_test.mm": 3,
-    "dev/tests/engine/q8_page_storage_test.mm": 1,
-    "dev/tests/engine/qwen_state_storage_test.mm": 1,
-    "dev/tests/engine/runtime_resources_test.mm": 1,
-    "dev/tests/engine/timing_profile_test.cpp": 1,
-}
 # runtime/engine's production lines, which go down unless the owner raises
 # them; why each raise was made is in the git log of this line.
 ENGINE_LINE_BUDGET = 37_316
@@ -416,8 +404,8 @@ def note_references(
 
 
 def check_note_references() -> list[str]:
-    """Every file's references to notes outside the repository beyond its
-    allowance, and allowances above what their files hold."""
+    """References to notes outside the repository and missing repository
+    paths in repository files."""
     files = repository_files()
     known = set(files)
     directories = {
@@ -433,18 +421,7 @@ def check_note_references() -> list[str]:
         except UnicodeDecodeError:
             continue
         found = note_references(name, text, known, directories)
-        allowance = NOTE_ALLOWANCE.get(name, 0)
-        if len(found) > allowance:
-            errors += [f"{name}: {reference}" for reference in found]
-        elif len(found) < allowance:
-            errors.append(
-                f"{name}: holds {len(found)} references to notes outside the "
-                f"repository, its allowance {allowance}: lower it"
-            )
-    errors += [
-        f"{name}: has a note allowance but is not in the repository"
-        for name in sorted(set(NOTE_ALLOWANCE) - set(files))
-    ]
+        errors += [f"{name}: {reference}" for reference in found]
     return errors
 
 

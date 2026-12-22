@@ -22,8 +22,7 @@
 //   (1.5.0); Studio default memory 11,768-13,216.
 // - Studio 18G: of the expert store's read value (r150, 6681 slots, against
 //   main, 5672: decode 68.3 against 77.6 MB a token, prefill hit 0.318 against
-//   0.295 of about 4.2 TB routed a run), prefill reads are about 40 % (M6: 11 %,
-//   amend/V.md §0.3).
+//   0.295 of about 4.2 TB routed a run), prefill reads are about 40 % (M6: 11 %).
 
 #include "TimingProfile.hpp"
 
@@ -55,10 +54,10 @@ constexpr TimingProfile kFlashNext{
 constexpr double kTokensPerLaneCommand = 7.94;
 
 // The Studio (M5 Max, 32 GPU cores) with Flash-Next at --max-memory 18G:
-// the four commands' walls (DATA.md, kStudio18GFlashNextQ2Commands); no host
-// wait of them was recorded, and the host floor of the 48 host steps is the
-// M6's (their per-command host waits from the churn windows, 1040-1780 ms,
-// weigh 0.05). Worst 8.3 %, mean 4.3 %.
+// the four commands' walls (kStudio18GFlashNextQ2Commands); no host wait of
+// them was recorded, and the host floor of the 48 host steps is the M6's
+// (their per-command host waits from the churn windows, 1040-1780 ms, weigh
+// 0.05). Worst 8.3 %, mean 4.3 %.
 constexpr TimingProfile studio(TimingProfile profile) {
   profile.chunkMilliseconds = 0.0;
   profile.rowMilliseconds = 0.3272;
@@ -93,9 +92,9 @@ const TimingProfile kM6FlashNextQ2 = [] {
   // Width 1 at 4856 slots (mMNa, mMNa2, mMNb: median 177.3 ms) against 5722:
   // 27.8 ms for 26.2 MB a token more.
   profile.decodeWeightBytesPerMillisecond = 7.49e6;
-  // amend/M.md D3: a Spill lane's decode, median +1.0 ms a token.
+  // A Spill lane's decode: median +1.0 ms a token.
   profile.spillDecodeMilliseconds = 1.0 * kTokensPerLaneCommand;
-  // amend/V.md §0.3: main at the floor against r150's fixed store.
+  // Measured on main at the floor against 1.5.0's fixed store.
   profile.curve = {.decodeBytesPerToken = {{{4856, 125.7e6}, {5722, 99.5e6}}},
                    .prefillHit = {{{4856, 0.255}, {5722, 0.288}}}};
   profile.measuredResidentShare = 5721.0 / 24576;
@@ -108,7 +107,7 @@ const TimingProfile kStudio18GFlashNextQ2 = [] {
   // Widths 1 and 3 the medians of sMNa, sMNa2, sMNb, sB (5672 slots), width 2
   // sB's (the only run with more than one), width 4 one more step of 2 to 3.
   profile.decodeMilliseconds = {117.0, 229.7, 292.4, 355.1};
-  // amend/M.md D3: Studio 18G, median +1.9 ms a token.
+  // Studio 18G Spill decode: median +1.9 ms a token.
   profile.spillDecodeMilliseconds = 1.9 * kTokensPerLaneCommand;
   // main (sMNa, sMNb) and 1.5.0 (s150a).
   profile.curve = {.decodeBytesPerToken = {{{5672, 77.6e6}, {6681, 68.3e6}}},
@@ -126,7 +125,7 @@ const TimingProfile kStudio36FlashNextQ2 = [] {
   profile.name = "studio-36g-flash-next-q2";
   // Width 1 sA's median; widths 2-4 by the 18G profile's ratios to width 1.
   profile.decodeMilliseconds = {45.6, 89.5, 114.0, 138.4};
-  // amend/M.md D3: Studio default memory, median +1.7 ms a token.
+  // Studio default-memory Spill decode: median +1.7 ms a token.
   profile.spillDecodeMilliseconds = 1.7 * kTokensPerLaneCommand;
   // sFFa (11,768 slots) and sA (13,216).
   profile.curve = {.decodeBytesPerToken = {{{11768, 30.6e6}, {13216, 22.5e6}}},
@@ -347,8 +346,8 @@ const TimingProfile k35BStudio18G = [] {
   };
   // At 5643 slots the pooled runs (m35M, m35L2, st35): 8.77 MB a token, prefill
   // hit 0.712. The runs nearer the cap (fx35, m35L) do not resolve its value
-  // from run-to-run noise, so the cap's point follows the uniform marginal
-  // (amend/M.md B8): misses scale with the share not resident.
+  // from run-to-run noise, so the cap's point follows the uniform marginal:
+  // misses scale with the share not resident.
   profile.curve = {.decodeBytesPerToken = {{{5643, 8.77e6}, {6640, 6.87e6}}},
                    .prefillHit = {{{5643, 0.712}, {6640, 0.774}}}};
   return profile;
@@ -370,7 +369,7 @@ const std::array<MeasuredCommand, 11> kM6FlashNextQ2Commands{{{2048, 3213, 724, 
                                                               {336, 2892, 1620, false},
                                                               {724, 3588, 1628, false}}};
 
-// Flash-Next Q2_0 on the Studio at 18G (DATA.md): walls only.
+// Flash-Next Q2_0 on the Studio at 18G: walls only.
 const std::array<MeasuredCommand, 4> kStudio18GFlashNextQ2Commands{
     {{1024, 2230, 0, false}, {2048, 2970, 0, false}, {4096, 3680, 0, false}, {8192, 4970, 0, false}}};
 

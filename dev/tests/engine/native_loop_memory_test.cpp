@@ -104,13 +104,12 @@ void testStoreRetakesFreeRoomAfterCriticalPressure() {
           "the store did not take the free room back once the pressure was over");
 }
 
-// Borrowed 3(d): host readings that show a release only 0.5-1 s late cause
-// no second release. Other applications leave the idle engine's host half
-// its margin short; the control pass, every 100 ms, gives back a unit of a
-// pool that costs only its rebuild (the host's claim takes none of the
-// expert store's short of critical pressure, owner 11-03 17:30), which
-// covers that, and the passes while the host's readings still show the
-// shortfall take nothing more, nor take the unit back.
+// Host readings that show a release only 0.5-1 s late cause no second release.
+// Other applications leave the idle engine's host half its margin short; the
+// control pass, every 100 ms, gives back a unit of a pool that costs only its
+// rebuild (the host's claim takes none of the expert store's short of critical
+// pressure), which covers that, and the passes while the host's readings still
+// show the shortfall take nothing more, nor take the unit back.
 void testLaggingHostReadingsCauseNoSecondRelease() {
   constexpr uint64_t kGiB = 1ULL << 30;
   for (const double lag : {500.0, 1000.0}) {
