@@ -347,18 +347,22 @@ inline constexpr bool quant_prefill_int8_format(uint32_t format) {
   return false QUANT_PREFILL_INT8_FORMATS(QUANT_PREFILL_INT8_IS);
 #undef QUANT_PREFILL_INT8_IS
 }
-// The formats the MoE experts' int8 prefill passes take, as
-// QUANT_PREFILL_INT8_FORMATS lists the dense tile's: MLX affine 4 and 5 bits
-// in groups of 64. Not Q8_0 or af8g64, which the dense tile takes: no real
-// model has run 8-bit experts on these passes, and their six routes an expert
-// (ops::selectMoe) were measured on af4g64. The passes' kernels
-// (kernels/shared/moe_int8.metal moe_expert_int8_<token>_*) are this list's,
-// and so is quant_moe_int8_format.
-#define QUANT_MOE_INT8_FORMATS(X) X(GGUF_FMT_AF4G64, af4g64) X(GGUF_FMT_AF5G64, af5g64)
-// Whether the MoE experts' int8 prefill passes take a format
-// (QUANT_MOE_INT8_FORMATS).
-inline constexpr bool quant_moe_int8_format(uint32_t format) {
-#define QUANT_MOE_INT8_IS(F, f) || format == (F)
+// The formats the MoE experts' int8 prefill passes take, as X(routed format
+// id, shared format id, kernel name token): MLX affine routed experts of 4 and
+// 5 bits in groups of 64 beside shared ones in the same format, and of 4 bits
+// beside 8-bit shared ones in groups of 64 or 128, as mixed-bit MLX sets hold
+// them. No Q8_0 or 8-bit routed experts: no real model has run them on these
+// passes, and their six routes an expert (ops::selectMoe) were measured on
+// af4g64. The passes' kernels (kernels/shared/moe_int8.metal
+// moe_expert_int8_<token>_*) are this list's, and so is
+// quant_moe_int8_formats.
+#define QUANT_MOE_INT8_FORMATS(X)                                                                                   \
+  X(GGUF_FMT_AF4G64, GGUF_FMT_AF4G64, af4g64) X(GGUF_FMT_AF5G64, GGUF_FMT_AF5G64, af5g64)                           \
+  X(GGUF_FMT_AF4G64, GGUF_FMT_AF8G64, af4g64_af8g64) X(GGUF_FMT_AF4G64, GGUF_FMT_AF8G128, af4g64_af8g128)
+// Whether the MoE experts' int8 prefill passes take a projection's routed and
+// shared experts in these formats (QUANT_MOE_INT8_FORMATS).
+inline constexpr bool quant_moe_int8_formats(uint32_t routed, uint32_t shared) {
+#define QUANT_MOE_INT8_IS(F, SharedF, f) || (routed == (F) && shared == (SharedF))
   return false QUANT_MOE_INT8_FORMATS(QUANT_MOE_INT8_IS);
 #undef QUANT_MOE_INT8_IS
 }

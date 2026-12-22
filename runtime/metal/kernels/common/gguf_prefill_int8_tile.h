@@ -51,12 +51,13 @@ struct Int8DeviceRows {
 // column column0 + x from MatmulLaneQuads::offset(e, kInt8Runs) on. The lane's codes and scales come through `rows`
 // (Int8DeviceRows' quad and scale). Each group's int32 sums
 // (each Q8_0 32-group's) fold into fp32 once, with its coefficients: an affine group's s and z, a Q8_0 one's d, and the
-// rows' scales. An affine format's load with the group's codes where Early, else at the fold: after the matmuls, so a
-// second round trip to memory every group, but holding no registers over them. The bits are the same. Q8_0's scales
-// load with the codes and its d at the fold. Loaded with them too, the d took the 35B's projections 2-11% less time at
-// most row counts and 10% more at 384 (32-core M5 Max), but failed gguf-projection's int8 section on the M6 under Metal
-// shader validation, which loses stores to a thread's own arrays on macOS 27.0, in 6 of 6 runs, against none of 6 at
-// the fold. To be measured again once a macOS release no longer loses them.
+// rows' scales. Two 64-input groups share the s and z of an affine group of 128. An affine format's load with the
+// group's codes where Early, else at the fold: after the matmuls, so a second round trip to memory every group, but
+// holding no registers over them. The bits are the same. Q8_0's scales load with the codes and its d at the fold.
+// Loaded with them too, the d took the 35B's projections 2-11% less time at most row counts and 10% more at 384
+// (32-core M5 Max), but failed gguf-projection's int8 section on the M6 under Metal shader validation, which loses
+// stores to a thread's own arrays on macOS 27.0, in 6 of 6 runs, against none of 6 at the fold. To be measured again
+// once a macOS release no longer loses them.
 template <uint F, bool Early, ushort Fragments, class Rows>
 __attribute__((always_inline)) inline void int8_group_sums(device const uchar *w0, device const uchar *w1,
                                                            device const uchar *meta, uint plane_input_size,
@@ -65,11 +66,15 @@ __attribute__((always_inline)) inline void int8_group_sums(device const uchar *w
                                                            thread float (&sums)[Fragments][kInt8Elements]) {
   using namespace mpp::tensor_ops;
   static_assert(Fragments <= 2, "a fragment's int32 sums are acc0 or acc1");
-  // The codes' width; an affine format's group of 64 holds one s and z, Q8_0's 32-groups a d each.
+  // The codes' width; an affine format's group holds one s and z, Q8_0's 32-groups a d each.
   constexpr bool kAffine = quant_affine_format(F);
   constexpr int BITS = kAffine ? int(quant_affine_bits(F)) : 8;
+  // The 64-input groups an affine format's s and z span.
+  constexpr uint kMetaSpan = kAffine ? kQuantFormats[F].block_elements / GGUF_PREFILL_INT8_GROUP : 1;
+  static_assert(kMetaSpan >= 1, "an affine group holds whole 64-input groups");
   constexpr uint T = QUANT_TILE_ROWS;
-  const uint plane_groups32 = plane_input_size / 32, plane_units = plane_input_size / GGUF_PREFILL_INT8_GROUP;
+  const uint plane_groups32 = plane_input_size / 32;
+  const uint plane_units = plane_input_size / (GGUF_PREFILL_INT8_GROUP * kMetaSpan);
   // The lane's place, which its folds read the scales of: taking the destination's from get_multidimensional_index
   // instead loads each element's scales alone, up to 25% more time (16-core M5 Pro, measured).
   const ushort2 coord = MatmulLaneQuads::at(lane);
@@ -127,8 +132,9 @@ __attribute__((always_inline)) inline void int8_group_sums(device const uchar *w
   };
   const auto coefficients = [&](uint g, thread Coefficients &c) __attribute__((always_inline)) {
     if constexpr (kAffine) {
-      c.sz0 = *((device const uint4 *)(ml + ulong(g) * T));
-      c.sz1 = *((device const uint4 *)(ml + ulong(g) * T + 16));
+      const ulong unit = ulong(g / kMetaSpan) * T;
+      c.sz0 = *((device const uint4 *)(ml + unit));
+      c.sz1 = *((device const uint4 *)(ml + unit + 16));
     }
 #pragma unroll
     for (int f = 0; f < Fragments; ++f)

@@ -1107,7 +1107,8 @@ The rules:
    [int8-activation tile](#int8-activation-prefill) runs its experts on int8
    passes too where every block's experts are resident, its routing is one
    the passes compile (one or two shared slices, SiLU) and each projection's
-   routed and shared experts share af4g64 or af5g64 (`ops::moeInt8Experts`;
+   routed and shared experts share af4g64 or af5g64, or are af4g64 routed
+   beside af8g64 or af8g128 shared (`ops::moeInt8Experts`;
    not Q8_0, which the tile takes for dense projections alone), once its
    routes average six or more an expert
    (`ops::selectMoe`, `MoeConfig::int8Passes`): from 192 rows on
@@ -1903,17 +1904,18 @@ gate's codes are bitwise their own runs; `gguf-projection-benchmark` times it as
 A MoE target's experts run on the same tile in such a chunk where every block's experts are
 resident, its routing is one the passes compile (one or two shared slices and SiLU's activation:
 not Inkling-2-Mini's softcapped one without a shared expert) and each projection's routed and
-shared experts share af4g64 or af5g64 (`ops::moeInt8Experts`, `quant_moe_int8_format`;
-Qwen3.6-35B-A3B MLX 4-bit, not Flint's af3g64 nor a set with Q8_0 shared experts beside routed
+shared experts share af4g64 or af5g64, or are af4g64 routed beside af8g64 or af8g128 shared
+(`ops::moeInt8Experts`, `quant_moe_int8_formats`; Qwen3.6-35B-A3B MLX 4-bit and Qwen4-35B-A3B oQ4e,
+not Flint's af3g64 nor a set with Q8_0 shared experts beside routed
 experts of another format, as the unsloth GGUFs hold them). Q8_0 experts keep bf16 activations,
 though the tile takes Q8_0 dense projections: no real model has run them on these passes, whose
 rule of six routes an expert below was measured on af4g64. `gguf_prefill_int8_quantize` rounds the
 chunk's MoE input rows once for all the experts that read them, and
-`moe_expert_int8_<format>_gate_up` (`kernels/shared/moe_int8.metal`) runs the tile's walk of K over
+`moe_expert_int8_<routed>[_<shared>]_gate_up` (`kernels/shared/moe_int8.metal`) runs the tile's walk of K over
 each where it lies, through its route, as the matrix tile takes bf16 rows: no gather copies them. A
 threadgroup computes an expert's gate and up on the 64 columns of one group of the down pass's
 inputs, so it rounds their product by the same rule itself, into the grouped rows that
-`moe_expert_int8_<format>_down` reads, whose threadgroups run one column tile or on a wide grid four
+`moe_expert_int8_<routed>[_<shared>]_down` reads, whose threadgroups run one column tile or on a wide grid four
 (`MoeConfig::downColumnTiles`). An expert's tile of up to 16 live rows runs one 16-row fragment, a
 fuller one two. A chunk takes these passes once its routes average six or more an expert
 (`ops::selectMoe`, `kInt8PassRoutesPerExpert`): from 192 rows on Qwen3.6-35B-A3B and
