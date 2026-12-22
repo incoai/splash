@@ -378,7 +378,8 @@ CacheLookup Cache::lookup(std::span<const uint32_t> prompt,
   if (probe && probe->owner_ == this && probe->kvGeneration_ == kv_.generation()) {
     blocks = probe->blocks_;
   } else {
-    extendMatch(fallback, prompt, identity);
+    // A fallback hashes from the root just like a fresh probe.
+    lookup_.probeHashedBlocks += extendMatch(fallback, prompt, identity);
     blocks = fallback;
   }
   if (!blocks.empty()) {
@@ -846,8 +847,10 @@ uint64_t Cache::growthPages(uint64_t bytes) const {
 }
 
 bool Cache::freesOnLanding(uint64_t block, const std::unordered_set<uint64_t> &freeing) const {
+  // Include the child scans repeated for every in-flight write.
   return kv_.leafOnceChildrenLeave(block) && !states_.stateResident(block) && !pool_.pageActive(kv_.page(block)) &&
          (kv_.residentLeaf(block) || std::ranges::all_of(kv_.children(block), [&](uint64_t child) {
+            ++searchVisits_;
             return kv_.page(child) == KvCache::noPage || freeing.contains(child);
           }));
 }
