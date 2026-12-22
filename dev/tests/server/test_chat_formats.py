@@ -1901,6 +1901,30 @@ class InklingPromptTests(unittest.TestCase):
             **options,
         )
 
+    def test_continuation_cannot_bypass_a_thinking_budget(self):
+        body = fixtures.chat_body(continue_final_message=True)
+        final = {"role": "assistant", "content": "", "reasoning_content": "still"}
+        body["messages"].append(final)
+        app = self.frontend(default_thinking_token_budget=3)
+        for extra in ({}, {"thinking_token_budget": 0}):
+            for operation in (app.prepare, app.apply_template, app.count_tokens):
+                with self.assertRaisesRegex(APIError, "cannot resume reasoning"):
+                    operation({**body, **extra}, deadline=fixtures.FOREVER)
+        with self.assertRaisesRegex(APIError, "cannot resume reasoning"):
+            self.frontend(strict_thinking="on").prepare(body, deadline=fixtures.FOREVER)
+        uncapped = app.prepare(
+            {**body, "thinking_token_budget": -1}, deadline=fixtures.FOREVER
+        )
+        self.assertTrue(uncapped.thinking)
+        self.assertIsNone(uncapped.thinking_token_budget)
+        final["content"] = "answer"
+        answer = app.prepare(
+            {**body, "thinking_token_budget": 0}, deadline=fixtures.FOREVER
+        )
+        self.assertTrue(answer.answering)
+        self.assertFalse(answer.thinking)
+        self.assertEqual(answer.thinking_token_budget, 0)
+
     def test_the_probe_takes_the_empty_generation_prompt_of_its_format(self):
         tokenizer = inkling2_tokenizer()
         template = ChatTemplates(tokenizer, opens_own_message=True).select(None)

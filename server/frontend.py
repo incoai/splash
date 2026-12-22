@@ -121,6 +121,7 @@ class Prompt:
     # request states it, for a template that reads one
     # (ChatTemplate.reads_response_format); None for text.
     response_format: dict | None = None
+    continuation: str | None = None
 
     @property
     def constrained(self):
@@ -954,6 +955,41 @@ class Frontend:
         response_schema, response_validator = normalize_response_format(
             body.get("response_format")
         )
+        continuing = body.get("continue_final_message", False)
+        if not isinstance(continuing, bool):
+            raise APIError(400, "continue_final_message must be a boolean")
+        continuation = None
+        if continuing:
+            if body.get("add_generation_prompt", False) is not False:
+                raise APIError(
+                    400, "continue_final_message requires add_generation_prompt false"
+                )
+            final = messages[-1]
+            continuation = "content" if final.get("content") else "reasoning_content"
+            if (
+                final["role"] != "assistant"
+                or final.get("tool_calls")
+                or not isinstance(final.get(continuation), str)
+                or not final[continuation]
+            ):
+                raise APIError(
+                    400,
+                    "continue_final_message requires final assistant text without tool calls",
+                )
+            # A budget with opening tokens starts closed in the engine.
+            # A resumed block has already spent its opening in the prompt.
+            if (
+                continuation == "reasoning_content"
+                and self.chat_format.budget_start_ids
+                and (
+                    self._thinking_token_budget(body) is not None
+                    or self._strict_thinking(tool_policy)
+                )
+            ):
+                raise APIError(
+                    400,
+                    "this model cannot resume reasoning with a thinking budget or strict thinking",
+                )
         # PDFs render only once the whole request is checked: a render holds
         # the one PDF worker for up to 30 s.
         messages = template_messages(
@@ -976,6 +1012,7 @@ class Frontend:
             and self.chat_templates.select(tools).reads_effort
             else None,
             body.get("response_format") if response_schema is not None else None,
+            continuation,
         )
 
     def _tokenize(self, text, *, add_special_tokens=False):
@@ -1084,6 +1121,19 @@ class Frontend:
             else:
                 tools = prompt.head_tools
                 source = chat_template.declaring_source
+        field = prompt.continuation
+        if field:
+            if prompt.constrained or reasoning_off is ReasoningOff.CALL_OR_ANSWER:
+                raise APIError(
+                    400, "continue_final_message cannot resume constrained output"
+                )
+            add_generation_prompt = False
+            # Render a unique placeholder in the final field. This locates
+            # its opening even for repeated text and templates that trim
+            # whitespace. The prefix itself is quoted exactly once below.
+            marker = secrets.token_hex(16)
+            prefix = messages[-1][field]
+            messages = [*messages[:-1], {**messages[-1], field: marker}]
         options = template_options(
             reasoning_effort=prompt.reasoning_effort,
             preserve_thinking=prompt.preserve_thinking,
@@ -1127,6 +1177,20 @@ class Frontend:
                     raise
                 del options["enable_thinking"]
                 rendered, alias = self._apply_chat_template(messages, source, options)
+            if field:
+                rendered, found, tail = rendered.partition(marker)
+                inside = rendered.rfind(self.chat_format.think_open) > rendered.rfind(
+                    self.chat_format.think_close
+                )
+                if (
+                    not found
+                    or marker in tail
+                    or inside != (field == "reasoning_content")
+                ):
+                    raise APIError(
+                        400, "chat template cannot continue this assistant message"
+                    )
+                rendered += self.prompt_tokenizer.quote(prefix)
             with self.latencies.measure("tokenization"):
                 tokens = self.prompt_tokenizer.encode(rendered, cache_salt)
         except APIError:
@@ -1181,7 +1245,7 @@ class Frontend:
             if len(video_positions) != len(video_urls):
                 raise APIError(400, "video count does not match the rendered template")
         remaining_request_time(deadline)
-        thinking, generation_prompt_tokens = False, 0
+        thinking, generation_prompt_tokens = field == "reasoning_content", 0
         if add_generation_prompt:
             thinking, generation_prompt_tokens = _generation_prompt(
                 chat_template.generation_prompt(options),
@@ -1219,7 +1283,7 @@ class Frontend:
             # Its videos and their data URLs agree: none, for its text alone.
             video_urls if decode_videos else [],
             video_positions if decode_videos else [],
-            answering,
+            answering or field == "content",
         )
 
     def _reasoning_off(self, prompt, body):
@@ -1407,10 +1471,7 @@ class Frontend:
             and self.chat_format.takes_thinking_budget
             and constraint is None
             and not options.ignore_eos
-            and (
-                self.strict_thinking == "on"
-                or (self.strict_thinking == "auto" and offers_calls(tool_policy))
-            )
+            and self._strict_thinking(tool_policy)
         ):
             flags |= wire.RequestFlag.STRICT_THINKING
         return self._generation_job(
@@ -1549,6 +1610,11 @@ class Frontend:
             request_fields.priority(body),
             request_fields.cache_salt(body),
             self._thinking_token_budget(body),
+        )
+
+    def _strict_thinking(self, tool_policy):
+        return self.strict_thinking == "on" or (
+            self.strict_thinking == "auto" and offers_calls(tool_policy)
         )
 
     def _thinking_token_budget(self, body):

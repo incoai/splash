@@ -612,7 +612,11 @@ class CallbackStreamer:
             return count, inside
         if thinking:
             start = 0
-        elif opening and tuple(self.token_ids[: len(opening)]) == opening:
+        elif (
+            not answering
+            and opening
+            and tuple(self.token_ids[: len(opening)]) == opening
+        ):
             start = len(opening)
         else:
             return 0, False

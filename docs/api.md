@@ -127,6 +127,20 @@ an assistant message back with its `reasoning_content` (or `reasoning`
 text): the templates of Qwen3.8 and Qwen4 render a think block for
 every earlier turn, an empty one where the reasoning is missing, and over a
 history of empty blocks the model often stops reasoning and plans in its answer.
+
+To resume a cut-off reply, end the conversation with an assistant message
+and set `continue_final_message: true`. Omit `add_generation_prompt` or set
+it to `false`. The prompt ends at the last character of the assistant's
+`content`, including trailing whitespace. With empty or absent content,
+Splash continues the assistant's `reasoning_content` inside its open thinking
+block. Only newly generated text comes back. The same option applies to
+Chat token counts and `/apply-template`. The final message needs nonempty
+text and no tool calls. A template that drops the requested field or a
+grammar that requires a complete response cannot resume it. On models
+that open their own reasoning blocks, resuming inside a block requires
+uncapped thinking and no strict thinking. You can still resume an answer
+with a thinking budget.
+
 Message content may hold Responses' `input_text`, `output_text` and
 `input_image` parts too, and a `refusal` part, an assistant's refusal, is text.
 What a request sends is text to the model, never one of its control tokens: a

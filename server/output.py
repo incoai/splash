@@ -243,6 +243,7 @@ class ReasoningSplitter:
         # opens it wherever its answer holds think_open (content_tags).
         self.opening = (
             not thinking
+            and not answering
             and chat_format is not None
             and bool(chat_format.think_start_ids)
             and not chat_format.reasoning_returns
@@ -302,7 +303,7 @@ class ReasoningSplitter:
                 # answer's whole frame where it opened the answer.
                 self.pending = (
                     chat_format.text_frames[0]
-                    if answering
+                    if answering and chat_format.text_frames
                     else chat_format.prompt_opens
                 )
 
