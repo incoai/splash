@@ -196,11 +196,12 @@ public:
   }
   // A kernel a plan names alone, as a dense projection's (ops::DenseLinear).
   void kernel(const std::string &where, const std::string &name) { names_.try_emplace(name, where); }
-  // An attention plan's split and reduce kernels; the reduce also writes the
+  // An attention plan's codes, split and reduce kernels; the reduce also writes the
   // out-projection's register-tile table wherever that plan reads one, but for a
   // chunk's in parts, of whose rows the projection prepares its own.
   void attention(const std::string &where, const AttentionPlan &plan) {
-    for (const std::string &name : {plan.splitPipeline(), plan.splitPipeline(true), plan.reducePipeline()})
+    for (const std::string &name :
+         {plan.codesPipeline(), plan.splitPipeline(), plan.splitPipeline(true), plan.reducePipeline()})
       if (!name.empty()) names_.try_emplace(name, where);
     if (!plan.chunk) names_.try_emplace(plan.reducePipeline() + tableSuffix(LinearInput::Table16), where);
     if (plan.stepSplits()) names_.try_emplace("attention_step_splits", where);

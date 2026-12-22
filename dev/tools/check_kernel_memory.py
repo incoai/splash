@@ -128,9 +128,10 @@ OWN: tuple[tuple[str, str, str], ...] = (
         " reduce, a dispatch later, reads the partials and writes over the queries",
     ),
     (
-        "attention_q8q_split*",
-        "partials",
-        "a split's query codes lie in its own slot, which its partials then take",
+        "attention_q8q_codes*",
+        "queries",
+        "each threadgroup reads its own tile part before the device-memory"
+        " barrier and replaces only that part with codes and scales",
     ),
     (
         "attention_*_chunk*",

@@ -457,6 +457,8 @@ AttentionPlan PagedAttention::plan(std::span<const kv::ChunkedPrefillParams> seq
   plan.splitPipeline_ = kernelName((int8Queries ? "q8q" : kernelFormat(layout)) +
                                        (sparse ? "_sparse" : inParts ? "" : "_split") + (inParts ? "_chunk" : ""),
                                    suffix);
+  if (int8Queries && !inParts)
+    plan.codesPipeline_ = kernelName("q8q_codes", suffix);
   if (sparse)
     plan.locatedSplitPipeline_ = kernelName(kernelFormat(layout) + "_sparse_located", kernel.suffix);
   plan.reducePipeline_ = kernelName(std::string(sparse ? "sparse_" : "") + (inParts ? "chunk_reduce" : "reduce"),
@@ -746,6 +748,11 @@ PreparedInput PagedAttention::addAttention(metal::CommandGraph &graph, const Att
       reduce.push_back(counts);
     }
     if (plan.sinks) reduce.push_back(sinks);
+    if (plan.int8Queries()) {
+      const uint32_t parts = denseTileParts(plan.queryHeads, plan.layout);
+      graph.add(plan.codesPipeline(), metal::BufferList{queries, rows.layout}, params,
+                {uint64_t{plan.layout.kvHeads} * parts, dispatch.tiles, 1});
+    }
     const std::string splitPipeline = plan.splitPipeline(static_cast<bool>(blocks.locations));
     const metal::DispatchSize threads{metal::CommandGraph::kDefaultThreads, 1, 1};
     if (plan.stepSplits()) {

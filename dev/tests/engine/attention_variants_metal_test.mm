@@ -681,7 +681,7 @@ void checkPlan(const Case &data, const Staging &staging, const ops::AttentionPla
           "the plan names another variant's kernels");
   const bool listed = step == ops::StepKind::Decode && data.lanes > 1;
   const auto &dispatches = graph.dispatches();
-  const size_t split = listed ? 2 : 1, reduce = split + 1;
+  const size_t codes = listed ? 2 : 1, split = codes + plan.int8Queries(), reduce = split + 1;
   require(plan.stepSplits().has_value() == listed && dispatches.size() == reduce + 1 &&
               dispatches[0].pipelineName == "test_staged_kv_store_" + format + std::string(kFamily.stores) &&
               dispatches[0].threadsPerThreadgroup.x == kHeadDimension &&
@@ -689,6 +689,9 @@ void checkPlan(const Case &data, const Staging &staging, const ops::AttentionPla
               writes(dispatches[reduce], 2, 3) &&
               dispatches[reduce].buffers.size() == 7U + (kFamily.sinks ? 1 : 0) + (listed ? 1 : 0),
           "the store and reduce run a thread per dimension, the reduce with the geometry's gates or sinks");
+  if (plan.int8Queries())
+    require(dispatches[codes].pipelineName == plan.codesPipeline() && dispatches[codes].threadgroups.z == 1,
+            "INT8 queries were not quantized once before their splits");
   require(listed ? dispatches[1].pipelineName == "attention_step_splits" &&
                        dispatches[split].indirectThreadgroups.buffer.sameView(staging.splits) &&
                        dispatches[split].buffers.back().buffer.sameView(staging.splits) &&
@@ -706,13 +709,26 @@ void checkPlan(const Case &data, const Staging &staging, const ops::AttentionPla
   }
 }
 
+// Attention consumes quantized queries in place; preserve the current run's
+// bf16 inputs for further runs and the non-finite-input checks.
+void submitAttention(metal::MetalBackend &backend, const Staging &staging, const metal::CommandGraph &graph,
+                     bool int8Queries) {
+  std::vector<uint16_t> queries;
+  if (int8Queries) {
+    const auto *begin = contents<uint16_t>(staging.queries);
+    queries.assign(begin, begin + staging.queries.sizeBytes() / sizeof(uint16_t));
+  }
+  static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
+  if (!queries.empty()) std::memcpy(staging.queries.contents(), queries.data(), staging.queries.sizeBytes());
+}
+
 void run(metal::MetalBackend &backend, const Case &data, const Staging &staging, const ops::AttentionPlan &plan,
          const metal::MetalBuffer &tree = {}, ops::StepKind step = ops::StepKind::Prefill) {
   const metal::MetalBuffer partials = poisoned(backend, plan.workspace().partialsBytes);
   const metal::MetalBuffer statistics = poisoned(backend, plan.workspace().statisticsBytes);
   const metal::CommandGraph graph = encode(data, staging, plan, partials, statistics, tree).first;
   checkPlan(data, staging, plan, graph, step);
-  static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
+  submitAttention(backend, staging, graph, plan.int8Queries());
 }
 
 // A case's KV format, and its queries where they are INT8.
@@ -990,6 +1006,8 @@ void checkSplitCounts(metal::MetalBackend &backend, kv::Format format, bool int8
       const SplashAttentionSplits listed = ops::listSplits(params, kKvHeads, kParts);
       metal::CommandGraph graph;
       // Without tree rows the split binds another buffer in their place.
+      if (plan.int8Queries())
+        graph.add(plan.codesPipeline(), {staging.queries, staging.layout}, params, {kKvHeads * kParts, data.lanes, 1});
       graph.add(plan.splitPipeline(), {staging.queries, partials, statistics, partials, staging.layout}, params,
                 {kKvHeads, uint64_t{data.lanes} * splits * kParts, 1});
       graph.alsoBind(listed);
@@ -1003,7 +1021,7 @@ void checkSplitCounts(metal::MetalBackend &backend, kv::Format format, bool int8
       graph.add(plan.reducePipeline(), std::move(reduce), params, {kKvHeads, kLaneRows * kGroup, data.lanes},
                 {kHeadDimension, 1, 1});
       graph.alsoBind(listed);
-      static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
+      submitAttention(backend, staging, graph, plan.int8Queries());
       checkOutput(data, staging, describe(data, "lanes") + " of " + std::to_string(splits) + " splits");
     }
   };

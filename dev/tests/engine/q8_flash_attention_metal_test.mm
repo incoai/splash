@@ -68,6 +68,7 @@ struct Shape {
   }
   // The split and reduce entries, as the plans name them.
   std::string split() const { return plan().splitPipeline(); }
+  std::string codes() const { return plan().codesPipeline(); }
   std::string reduce() const { return plan().reducePipeline(); }
 
 private:
@@ -540,6 +541,7 @@ std::vector<BFloat16Bits> cpuReference(const Case &data, bool quantized) {
 // The split of one geometry and its reduction.
 struct Pipelines {
   std::string splitName;
+  id<MTLComputePipelineState> codes = nil;
   id<MTLComputePipelineState> split;
   id<MTLComputePipelineState> reduce;
 };
@@ -548,6 +550,7 @@ Pipelines makePipelines(id<MTLDevice> device, id<MTLLibrary> library,
                         Shape shape) {
   Pipelines result;
   result.splitName = shape.split();
+  if (shape.int8Queries) result.codes = makePipeline(device, library, shape.codes());
   result.split = makePipeline(device, library, result.splitName);
   result.reduce = makePipeline(device, library, shape.reduce());
   // Shader validation (how make test-engine runs this test) instruments every
@@ -595,8 +598,7 @@ struct DispatchLane {
 // take into ones no plan gives.
 using Invalidate = std::function<void(SplashAttentionParams &, SplashAttentionSplits &)>;
 Dispatch dispatch(id<MTLDevice> device, id<MTLCommandQueue> queue,
-                  id<MTLComputePipelineState> split,
-                  id<MTLComputePipelineState> reduce, const Case &data,
+                  const Pipelines &pipelines, const Case &data,
                   std::span<const DispatchLane> lanes, const Invalidate &invalidate = {}) {
   const Shape shape = data.shape;
   const auto width = uint32_t(lanes.size());
@@ -670,7 +672,15 @@ Dispatch dispatch(id<MTLDevice> device, id<MTLCommandQueue> queue,
   if (invalidate) invalidate(params, listed);
   id<MTLCommandBuffer> command = [queue commandBuffer];
   id<MTLComputeCommandEncoder> encoder = [command computeCommandEncoder];
-  [encoder setComputePipelineState:split];
+  if (pipelines.codes) {
+    [encoder setComputePipelineState:pipelines.codes];
+    [encoder setBuffer:queries offset:0 atIndex:0];
+    [encoder setBuffer:layout offset:0 atIndex:1];
+    [encoder setBytes:&params length:sizeof(params) atIndex:2];
+    [encoder dispatchThreadgroups:MTLSizeMake(shape.kvHeads * shape.parts(), width * laneTiles, 1)
+            threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+  }
+  [encoder setComputePipelineState:pipelines.split];
   [encoder setBuffer:queries offset:0 atIndex:0];
   [encoder setBuffer:partials offset:0 atIndex:1];
   [encoder setBuffer:statistics offset:0 atIndex:2];
@@ -704,7 +714,7 @@ Dispatch dispatch(id<MTLDevice> device, id<MTLCommandQueue> queue,
           threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
   // The plain reduce writes no table: the output rows take the table's and
   // its sums' bindings.
-  [encoder setComputePipelineState:reduce];
+  [encoder setComputePipelineState:pipelines.reduce];
   [encoder setBuffer:partials offset:0 atIndex:0];
   [encoder setBuffer:statistics offset:0 atIndex:1];
   [encoder setBuffer:packed offset:0 atIndex:2];
@@ -724,11 +734,10 @@ Dispatch dispatch(id<MTLDevice> device, id<MTLCommandQueue> queue,
 }
 
 // A dispatch of `width` lanes, each the case's rows and tree.
-Dispatch dispatch(id<MTLDevice> device, id<MTLCommandQueue> queue, id<MTLComputePipelineState> split,
-                  id<MTLComputePipelineState> reduce, const Case &data, uint32_t width,
+Dispatch dispatch(id<MTLDevice> device, id<MTLCommandQueue> queue, const Pipelines &pipelines, const Case &data, uint32_t width,
                   const Invalidate &invalidate = {}) {
   const std::vector<DispatchLane> lanes(width, DispatchLane{data.params.row_bound, data.tree});
-  return dispatch(device, queue, split, reduce, data, lanes, invalidate);
+  return dispatch(device, queue, pipelines, data, lanes, invalidate);
 }
 
 // A tile's split and reduce write nothing, neither scratch nor output, for a
@@ -741,7 +750,7 @@ void invalidParams(id<MTLDevice> device, id<MTLCommandQueue> queue, const Pipeli
   Case data = makeCase(device, shape, 33, kRows, 32);
   fill(data);
   const auto check = [&](const std::string &what, const Invalidate &invalidate) {
-    const Dispatch run = dispatch(device, queue, pipelines.split, pipelines.reduce, data, 2, invalidate);
+    const Dispatch run = dispatch(device, queue, pipelines, data, 2, invalidate);
     for (const std::vector<uint8_t> *bytes : {&run.output, &run.partials, &run.statistics})
       require(std::ranges::all_of(*bytes, [](uint8_t byte) { return byte == 0xa5; }),
               pipelines.splitName + ": " + what + " wrote scratch or output");
@@ -968,7 +977,7 @@ void treeAgainstChains(id<MTLDevice> device, id<MTLCommandQueue> queue, const Pi
   for (uint32_t row = 0; row < kRows; ++row) own[row] = row;
   setMasks(whole, own);
   fill(whole);
-  const Dispatch treeRun = dispatch(device, queue, pipelines.split, pipelines.reduce, whole, 1);
+  const Dispatch treeRun = dispatch(device, queue, pipelines, whole, 1);
   checkOutput(whole, 1, cpuReference(whole, true), cpuReference(whole, false), treeRun.output, qualityGate, name);
   const auto *treeOut = reinterpret_cast<const BFloat16Bits *>(treeRun.output.data());
   uint64_t compared = 0, differing = 0;
@@ -987,7 +996,7 @@ void treeAgainstChains(id<MTLDevice> device, id<MTLCommandQueue> queue, const Pi
     chain.queryRows = path;
     setMasks(chain, path);
     fill(chain);
-    const Dispatch chainRun = dispatch(device, queue, pipelines.split, pipelines.reduce, chain, 1);
+    const Dispatch chainRun = dispatch(device, queue, pipelines, chain, 1);
     checkOutput(chain, 1, cpuReference(chain, true), cpuReference(chain, false), chainRun.output, qualityGate,
                 name + "_leaf" + std::to_string(leaf));
     const auto *chainOut = reinterpret_cast<const BFloat16Bits *>(chainRun.output.data());
@@ -1039,12 +1048,12 @@ void raggedTrees(id<MTLDevice> device, id<MTLCommandQueue> queue, const Pipeline
   Case data = makeCase(device, shape, committed, kBound, splits);
   fill(data);
   const std::string name = pipelines.splitName + "_ragged_trees";
-  const Dispatch packed = dispatch(device, queue, pipelines.split, pipelines.reduce, data, lanes);
+  const Dispatch packed = dispatch(device, queue, pipelines, data, lanes);
   const uint64_t rowBytes = uint64_t{shape.queryHeads()} * kHeadDimension * sizeof(BFloat16Bits);
   uint64_t first = 0;
   for (uint32_t lane = 0; lane < lanes.size(); ++lane) {
     const Dispatch alone =
-        dispatch(device, queue, pipelines.split, pipelines.reduce, data, std::span(lanes).subspan(lane, 1));
+        dispatch(device, queue, pipelines, data, std::span(lanes).subspan(lane, 1));
     Case reference = makeCase(device, shape, committed, lanes[lane].rows, splits);
     reference.tree = lanes[lane].tree;
     fill(reference);
@@ -1106,7 +1115,7 @@ void runCase(id<MTLDevice> device, id<MTLCommandQueue> queue,
   const std::vector<BFloat16Bits> expectedQ8 = cpuReference(data, true);
   const std::vector<BFloat16Bits> expectedBf16 = cpuReference(data, false);
   const std::string name = pipelines.splitName + (qsa ? "_qsa" : "") + (tree ? "_tree" : "");
-  const auto run = [&](const Case &c) { return dispatch(device, queue, pipelines.split, pipelines.reduce, c, width); };
+  const auto run = [&](const Case &c) { return dispatch(device, queue, pipelines, c, width); };
   const Dispatch first = run(data);
   checkOutput(data, width, expectedQ8, expectedBf16, first.output, qualityGate, name);
   const Dispatch repeat = run(data);

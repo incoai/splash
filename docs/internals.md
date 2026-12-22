@@ -1777,9 +1777,11 @@ another, so that each reads the state the one before it wrote. A layer of the 27
 2,048 rows after 128K tokens on a 32-core M5 Max, where tiles of 8 rows took 189. Apple9's matmul2d
 leaves a simdgroup's lanes other elements of a product, so its chunks attend in the tiles.
 Over INT8 pages each dense split kernel (`…q8_split…`, a chunk's `…q8_chunk…`) also has a
-`…q8q_split…` entry (`…q8q_chunk…`), `q8q` for INT8 queries: it quantizes its tile's queries once
-(absmax / 127 per row, by the int8-activation rule) and scores them against the INT8 keys (kernel
-selection, rule 5). A geometry with learned sinks (`reduce…_sinks`) binds the layer's, an F32 per
+`…q8q_split…` entry (`…q8q_chunk…`) for INT8 queries scored against the INT8 keys (kernel
+selection, rule 5). For the tiled split, `attention_q8q_codes…` quantizes each tile part once
+(absmax / 127 per row). It replaces the BF16 query staging with codes and scales before the
+splits read them. Replaying these dispatches requires fresh BF16 queries. The chunk kernels
+quantize their own queries. A geometry with learned sinks (`reduce…_sinks`) binds the layer's, an F32 per
 query head, to the reduce (and to a chunk's split), which adds each to its row's softmax after the
 splits, in their order, as a key with no value. Each reduce, and a chunk's split, writes its rows as
 the out-projection's input (`ops::AttentionOutputRows`, `splash_attention_output_row`): each row of

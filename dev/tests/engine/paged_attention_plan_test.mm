@@ -1145,12 +1145,18 @@ struct Run final {
   ops::LinearScratch scratch{};
   std::function<void(ops::AttentionBlocks &)> locate{};
   std::function<AttendedKv(metal::CommandGraph &)> stage{};
+  bool forceCodes = false;
 };
 
 // The attention row of a run's plan: a decode step's lanes share
 // kApple10On32Cores, and a dense chunk runs the kernels of the GPU's own row,
 // in parts or, on Apple9, in tiles and without INT8 queries.
 ops::AttentionCalibration rowOf(const metal::MetalBackend &backend, const Case &data, const Run &how) {
+  if (how.forceCodes) {
+    auto row = kTileRow;
+    row.int8QueriesFromPages = 1;
+    return row;
+  }
   if (how.step == ops::StepKind::Decode) return kApple10On32Cores;
   ops::AttentionCalibration row = test::onCores(
       backend.capabilities().gpuClass() == GpuClass::Apple9 ? ops::kApple9Attention : kApple10Row, how.cores);
@@ -1342,9 +1348,9 @@ std::vector<uint16_t> run(metal::MetalBackend &backend, Case &data, const Run &h
                                      std::string_view pipeline) {
         require(dispatch.pipelineName == pipeline && dispatch.threadgroups.x == groups.x &&
                     dispatch.threadgroups.y == groups.y && dispatch.threadgroups.z == groups.z &&
-                    dispatch.bytes.size() == (plan.sparse || listed ? 1 : 2) &&
+                    dispatch.bytes.size() == (plan.sparse || listed || pipeline == plan.codesPipeline() ? 1 : 2) &&
                     dispatch.bytes[0].sizeBytes == sizeof(kv::AttentionParams) &&
-                    (!listed || dispatch.buffers.back().buffer.sameView(command.splits)),
+                    (!listed || pipeline == plan.codesPipeline() || dispatch.buffers.back().buffer.sameView(command.splits)),
                 "production attention dispatch departed from its plan");
         kv::AttentionParams params;
         std::memcpy(&params, dispatch.bytes[0].data, sizeof(params));
@@ -1374,7 +1380,7 @@ std::vector<uint16_t> run(metal::MetalBackend &backend, Case &data, const Run &h
           tile += tiles;
           next += tiles * data.layout.kvHeads * sequence.split_count;
         }
-        if (plan.sparse || listed) return next;
+        if (plan.sparse || listed || pipeline == plan.codesPipeline()) return next;
         // A host lists the splits of its dense dispatch's tiles, each once for
         // each of their parts: every part's first, then the second of those
         // that take two, and so on.
@@ -1401,6 +1407,13 @@ std::vector<uint16_t> run(metal::MetalBackend &backend, Case &data, const Run &h
                   "a dense dispatch's list places a sequence's splits elsewhere");
         return next;
       };
+      // Quantize each tile part once, regardless of the number of history splits.
+      if (plan.int8Queries()) {
+        require(dispatches.size() > encoded, "missing query codes dispatch");
+        const uint32_t parts = denseTileParts(data.queryHeads, data.layout);
+        checkDispatch(dispatches[encoded], {uint64_t{data.layout.kvHeads} * parts, run.tiles, 1}, plan.codesPipeline());
+        ++encoded;
+      }
       require(dispatches.size() >= encoded + 2, "production attention encoded fewer dispatches than its runs");
       const uint32_t next = checkDispatch(dispatches[encoded], plan.splitGroups(run),
                                           plan.splitPipeline(static_cast<bool>(blocks.locations)));
@@ -1418,7 +1431,16 @@ std::vector<uint16_t> run(metal::MetalBackend &backend, Case &data, const Run &h
   require(dispatches.size() == encoded, "production attention encoded other dispatches than its runs'");
   const auto expected =
       data.layout.format == kv::Format::BFloat16 ? expectedBf16Store(data) : std::vector<std::vector<std::byte>>{};
+  // Restore this run's inputs after in-place quantization, so the oracle,
+  // a replay, and callers that change the next run's inputs see bf16 data.
+  std::vector<uint16_t> stagedQueries;
+  if (plan.int8Queries()) {
+    const auto *begin = static_cast<const uint16_t *>(data.queries.contents());
+    stagedQueries.assign(begin, begin + data.queries.sizeBytes() / sizeof(uint16_t));
+  }
   (void)backend.submitCommandAsync(graph.dispatches()).wait();
+  if (!stagedQueries.empty())
+    std::memcpy(data.queries.contents(), stagedQueries.data(), data.queries.sizeBytes());
   if (data.layout.format == kv::Format::BFloat16) checkBf16Store(data, expected);
   for (size_t i = 0; i < sizes.size(); ++i) {
     const auto *bytes = static_cast<const uint8_t *>(backing[i].contents());
@@ -1428,6 +1450,29 @@ std::vector<uint16_t> run(metal::MetalBackend &backend, Case &data, const Run &h
   }
   const auto *values = static_cast<const uint16_t *>(output.contents());
   return {values, values + output.sizeBytes() / 2};
+}
+
+// Exercise the codes path on every GPU without changing production calibration,
+// including partial tiles, split tile parts, replay and changed bf16 inputs.
+void checkQuantizedQueries(metal::MetalBackend &backend) {
+  for (const Geometry geometry : kGeometries) {
+    const kv::Layout layout = geometry.layout(kv::Format::Int8);
+    if (selectsBlocks(layout)) continue;
+    auto data = makeCase(backend, geometry.queryHeads, layout, std::array{Lane{13, 33, 0}, Lane{3, 7, 0}});
+    const Run how{.testBounds = true, .forceCodes = true};
+    require(planOf(data.sequences(), how.step, geometry.queryHeads, layout, kInt8, how.slots, rowOf(backend, data, how)).int8Queries(),
+            "forced calibration did not select INT8 query codes");
+    const auto first = run(backend, data, how);
+    checkReference(data, first);
+    require(run(backend, data, how) == first, "replaying quantized queries changed attention output");
+    auto *queries = static_cast<uint16_t *>(data.queries.contents());
+    for (uint64_t i = 0; i < data.queries.sizeBytes() / sizeof(uint16_t); ++i)
+      queries[i] = floatToBf16(-bf16ToFloat(queries[i]));
+    const auto changed = run(backend, data, how);
+    checkReference(data, changed);
+    require(changed != first, "quantized attention ignored changed query inputs");
+    std::cout << "INT8 query codes q=" << geometry.queryHeads << " replay and changed inputs PASS\n";
+  }
 }
 
 void checkPrefill(metal::MetalBackend &backend, uint32_t heads, kv::Layout layout, uint32_t history, uint32_t rows) {
@@ -3612,7 +3657,10 @@ int main(int argc, char **argv) {
       ran = ran || chosen;
       return chosen;
     };
-    if (runs("kernels")) checkKernels(backend);
+    if (runs("kernels")) {
+      checkQuantizedQueries(backend);
+      checkKernels(backend);
+    }
     if (argc == 3 && std::string_view(argv[2]) == "--long") {
       for (const Geometry geometry : kGeometries)
         for (const kv::Format format : test::familyKvFormats(geometry))

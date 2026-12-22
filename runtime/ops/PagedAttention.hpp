@@ -295,6 +295,10 @@ public:
   [[nodiscard]] const std::string &splitPipeline(bool located = false) const noexcept {
     return located ? locatedSplitPipeline_ : splitPipeline_;
   }
+  // Whether its splits require staged INT8 query codes (quantized once per tile by
+  // codesPipeline() before them, not per split), and that kernel's name.
+  [[nodiscard]] bool int8Queries() const noexcept { return !codesPipeline_.empty(); }
+  [[nodiscard]] const std::string &codesPipeline() const noexcept { return codesPipeline_; }
   [[nodiscard]] const std::string &reducePipeline() const noexcept { return reducePipeline_; }
   [[nodiscard]] metal::DispatchSize splitGroups(const Dispatch &dispatch) const noexcept;
   [[nodiscard]] metal::DispatchSize reduceGroups(const Dispatch &dispatch) const noexcept;
@@ -333,6 +337,7 @@ private:
   std::string splitPipeline_;
   std::string locatedSplitPipeline_;
   std::string reducePipeline_;
+  std::string codesPipeline_;
   uint32_t passPages_ = 0;
   bool lastRows_ = false;
 };
@@ -457,6 +462,8 @@ public:
   // tree, each sequence is a decode lane's block of at most 32 rows whose rows
   // attend their paths (SplashAttentionParams::trees). An output of each
   // sequence's last row takes the plan of its last tiles (lastTiles).
+  // An INT8-query plan consumes queries in place. Refill their bf16 staging
+  // before another attention execution, including a replay of the graph.
   static PreparedInput addAttention(metal::CommandGraph &graph, const AttentionPlan &plan,
                                     metal::MetalBuffer queries, const metal::MetalBuffer &partials,
                                     const metal::MetalBuffer &statistics,
