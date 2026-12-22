@@ -198,7 +198,7 @@ std::vector<SectionSource> layerSources(const SafetensorsCheckpoint &checkpoint,
   // down projection rows of its loop_down and its gain and forget the column
   // windows of its rows of loop_gain_forget; the others' tensors, by the
   // release's names (which mlx-lm's earlier conversions keep) or mlx-vlm's
-  // and mlx-lm's. The fused kernels take a call's gates in one format
+  // and mlx-lm's. The gates' kernels take a call's gates in one format
   // (ops::MessageGate): the mixer's q, k and v gates, or the FFN's
   // (kInkling2LoopGateCalls). A call whose projections mix BF16 and F32, an
   // F32 one holding BF16's values counting as BF16 (it loads as BF16 rows:

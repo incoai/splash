@@ -1,4 +1,5 @@
 #include "metal/abi/KernelABI.h"
+#include "metal/kernels/common/hadamard.h"
 #include "metal/kernels/common/quant_formats.h"
 
 // The GPU side of a dense FFN split with the ANE (ops/AneFfn.cpp). The ANE
@@ -16,18 +17,8 @@ template <uint K>
 inline void ane_ffn_rotate_block(thread float (&value)[K][4], uint lane, device const float *sign) {
   for (uint k = 0; k < K; ++k) {
     thread float (&v)[4] = value[k];
-    for (uint half_span = 1; half_span < 4; half_span <<= 1)
-      for (uint e = 0; e < 4; ++e)
-        if (!(e & half_span)) {
-          const float a = v[e], b = v[e + half_span];
-          v[e] = a + b;
-          v[e + half_span] = a - b;
-        }
-    for (uint mask = 1; mask < 32; mask <<= 1)
-      for (uint e = 0; e < 4; ++e) {
-        const float other = simd_shuffle_xor(v[e], mask);
-        v[e] = (lane & mask) ? other - v[e] : v[e] + other;
-      }
+    const float4 block = hadamard32(hadamard4(float4(v[0], v[1], v[2], v[3])), lane);
+    for (uint e = 0; e < 4; ++e) v[e] = block[e];
   }
   for (uint half_span = 1; half_span < K; half_span <<= 1)
     for (uint k = 0; k < K; ++k)
@@ -42,10 +33,10 @@ inline void ane_ffn_rotate_block(thread float (&value)[K][4], uint lane, device 
     for (uint e = 0; e < 4; ++e) value[k][e] *= sign[k * ANE_FFN_ROTATION_UNIT + lane * 4 + e] * norm;
 }
 
-// One threadgroup of ANE_FFN_ROTATE_THREADS per token, each simdgroup
-// rotating at most ANE_FFN_ROTATE_BLOCKS of its input blocks: the rotated row
-// scaled to +-ANE_FFN_INT8_PEAK, and the scale back times the ANE's
-// ANE_FFN_INT8_UNIT.
+// One threadgroup per token, of the simdgroups ops::AneFfn::rotateThreads
+// gives, each rotating a run of at most ANE_FFN_ROTATE_BLOCKS of its input
+// blocks: the rotated row scaled to +-ANE_FFN_INT8_PEAK, and the scale back
+// times the ANE's ANE_FFN_INT8_UNIT.
 static_assert(ANE_FFN_INPUT_BLOCK == ANE_FFN_ROTATION_UNIT, "ane_ffn_rotate rotates an input block per unit");
 kernel void ane_ffn_rotate(device const bfloat *input [[buffer(0)]],
                            device const float *sign [[buffer(1)]],

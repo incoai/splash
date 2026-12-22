@@ -36,36 +36,59 @@ struct RopeScaling final {
   bool operator==(const RopeScaling &) const = default;
 };
 
-// The inverse frequencies of `pairs` rotated pairs of base `theta`, each
-// theta^(-i / pairs), as YaRN scales them where `scaling` asks for it.
+// The inverse frequencies of `pairs` rotated pairs of base `theta`, as YaRN
+// scales them where `scaling` asks for it, each as the reference
+// implementation computes it in fp32: pair i's exponent 2i / 2pairs (i /
+// pairs, the same rational, rounded once), the power theta^exponent
+// correctly rounded, and its fp32 reciprocal. Every target and draft table
+// is made here. Their angles are the fp32 products of these with fp32
+// positions (target_rope_pair), as the reference's are, so they must be
+// the reference's to the bit: one ulp off turns a pair by up to 2^-4 rad
+// near position 1M. The platform's fp32 pow is not correctly rounded
+// (500000^(6/64) is one it misses); the power in double, rounded once to
+// fp32, is for every base and pair count a family takes, which
+// model-configuration pins against exact arithmetic.
 inline void rotaryInverseFrequencies(float theta, uint32_t pairs, const RopeScaling &scaling,
                                      std::span<float> frequencies) {
   if (!pairs || frequencies.size() < pairs)
     throw std::invalid_argument("invalid rotary inverse frequency table");
-  for (uint32_t pair = 0; pair < pairs; ++pair)
-    frequencies[pair] = std::pow(theta, -static_cast<float>(pair) / pairs);
-  if (!scaling.yarn())
-    return;
-  if (!(scaling.factor > 1.0) || !scaling.originalContextTokens)
+  if (scaling.yarn() && (!(scaling.factor > 1.0) || !scaling.originalContextTokens))
     throw std::invalid_argument("invalid YaRN scaling");
-  // The correction range over the rotated dimensions, from the rotations
-  // the native window holds at each wavelength, and the linear ramp across
-  // it over the pairs.
+  // YaRN's correction range over the rotated dimensions, from the rotations
+  // the native window holds at each wavelength, in double as the reference
+  // computes it; the linear ramp across it over the pairs.
   const double dimensions = 2.0 * pairs;
   const auto correction = [&](double rotations) {
     return dimensions *
            std::log(scaling.originalContextTokens / (rotations * 2.0 * std::numbers::pi)) /
            (2.0 * std::log(double{theta}));
   };
-  const double low = std::max(std::floor(correction(32.0)), 0.0);
-  double high = std::min(std::ceil(correction(1.0)), dimensions - 1.0);
-  if (low == high)
-    high += 0.001;
+  double low = 0.0, high = 0.0;
+  if (scaling.yarn()) {
+    low = std::max(std::floor(correction(32.0)), 0.0);
+    high = std::min(std::ceil(correction(1.0)), dimensions - 1.0);
+    if (low == high)
+      high += 0.001;
+  }
+  const float factor = static_cast<float>(scaling.factor);
   for (uint32_t pair = 0; pair < pairs; ++pair) {
-    const float ramp = std::clamp(static_cast<float>((static_cast<double>(pair) - low) / (high - low)), 0.0F, 1.0F);
-    const float extrapolation = frequencies[pair];
-    const float interpolation = extrapolation / static_cast<float>(scaling.factor);
-    frequencies[pair] = interpolation * ramp + extrapolation * (1.0F - ramp);
+    const float exponent = static_cast<float>(pair) / static_cast<float>(pairs);
+    const float power = static_cast<float>(std::pow(double{theta}, double{exponent}));
+    const float extrapolation = 1.0F / power;
+    if (!scaling.yarn()) {
+      frequencies[pair] = extrapolation;
+      continue;
+    }
+    // The reference's fp32 steps, each rounded on its own: the interpolated
+    // frequency 1 / (factor * power), the ramp, the extrapolated frequency's
+    // share 1 - ramp, and the blend of the two by their shares.
+    const float interpolation = 1.0F / (factor * power);
+    const float ramp = std::clamp((static_cast<float>(pair) - static_cast<float>(low)) / static_cast<float>(high - low),
+                                  0.0F, 1.0F);
+    const float kept = 1.0F - ramp;
+    const float interpolated = interpolation * (1.0F - kept);
+    const float extrapolated = extrapolation * kept;
+    frequencies[pair] = interpolated + extrapolated;
   }
 }
 

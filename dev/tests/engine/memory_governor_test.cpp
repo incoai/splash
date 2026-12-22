@@ -314,6 +314,75 @@ void testAnAllocationOutsideAClaimThrows() {
           "an allocation outside a claim ran, or one inside a claim was refused");
 }
 
+void testPooledStartUsesTheCurrentHostSample() {
+  test::metalStatistics() = {};
+  metal::MetalBackend backend("unused");
+  std::optional<HostMemory> host = hostMemory(2 * kGiB);
+  MemoryGovernor governor(backend, 4 * kGiB, kGiB, kGiB, [&] { return host; }, 0);
+  const ClaimSpec spec{.cls = ClaimClass::Start};
+  const StartExchange fits{.projected = {.bytes = 256}, .pooled = StartExchange::Reuse::FullProjection};
+  const StartExchange restore{.projected = {.bytes = 256}, .pooled = StartExchange::Reuse::RestoredPrompt};
+  governor.setPressure(MemoryPressure::Warning);
+  require(governor.exchangeFitsElseWritesAhead(spec, fits) && governor.exchangeFitsElseWritesAhead(spec, restore),
+          "a warning with no host deficit blocked reuse");
+  host = hostMemory(2 * kGiB - 1);
+  require(governor.exchangeFitsElseWritesAhead(spec, fits) && !governor.exchangeFitsElseWritesAhead(spec, restore) &&
+              !governor.exchangeFitsElseWritesAhead(spec, fits, 1),
+          "an existing host deficit left room for additional growth");
+  governor.setPressure(MemoryPressure::Critical);
+  require(!governor.exchangeFitsElseWritesAhead(spec, fits) && !governor.exchangeFitsElseWritesAhead(spec, restore),
+          "critical pressure let a pooled start through");
+  governor.setPressure(MemoryPressure::Normal);
+  host.reset();
+  require(!governor.exchangeFitsElseWritesAhead(spec, fits), "a pooled start assumed the host still had room");
+  host = hostMemory(2 * kGiB);
+  require(governor.exchangeFitsElseWritesAhead(spec, fits), "a missed host sample kept the lane blocked");
+}
+
+// Paying for a copy out of the ending lane is bounded by both the cell's
+// release and the backend's actual charge reduction. A pending driver
+// release or stale telemetry is not payment.
+void testReplyTakesOnlyTheChargeItsLaneReturned() {
+  enum class Case { Paid, Stale, Short, Critical, Missing, Held, Over };
+  for (const Case c : {Case::Paid, Case::Stale, Case::Short, Case::Critical, Case::Missing, Case::Held, Case::Over}) {
+    test::metalStatistics() = {};
+    metal::MetalBackend backend("unused");
+    constexpr uint64_t limit = 4 * kGiB, cell = 4 * kMiB;
+    auto host = hostMemory(8 * kGiB);
+    MemoryGovernor governor(backend, limit, kGiB, kGiB, [&] { return host; }, 0);
+    host = c == Case::Missing ? std::nullopt : hostMemory(kGiB);
+    governor.setPressure(MemoryPressure::Warning);
+    auto &ledger = governor.ledger();
+    const ClaimId claim = ledger.open({.cls = ClaimClass::Optional, .finishingLane = true,
+                                       .timing = NeedTiming::Immediate});
+    allocate(limit + (c == Case::Over ? 1 : 0));
+    if (c == Case::Held) {
+      const ClaimId start = ledger.open({.cls = ClaimClass::Start, .requestId = 1, .rank = {.priority = 2}});
+      ledger.setReturning([] { return Returning{}; },
+                          [](std::span<const uint64_t>) { return Returning{.owedBytes = cell}; });
+      require(governor.free(start, {.bytes = cell}).outcome == FreeOutcome::Pending, "the start held no room");
+    }
+    const auto attempt = [&] { return bool(governor.allocationAdmission()(cell, [&] { allocate(cell); })); };
+    {
+      const MemoryGovernor::Scope scope(governor, claim);
+      auto returned = governor.returningLane();
+      test::metalStatistics().allocatedBytes -= cell;
+      if (c != Case::Stale)
+        test::metalStatistics().deviceCurrentAllocatedBytes -= cell;
+      returned(c == Case::Short ? cell - 1 : cell);
+      if (c == Case::Critical)
+        governor.setPressure(MemoryPressure::Critical);
+      {
+        const MemoryGovernor::Scope nested(governor, claim);
+        require(!attempt(), "a nested scope reused the returning lane's budget");
+      }
+      require(attempt() == (c == Case::Paid), "reply paid past its release, hard limit, hold or host rule");
+      require(!attempt(), "a reply spent its payment twice");
+    }
+    ledger.close(claim);
+  }
+}
+
 // What a scope's work released (fund) pays for that scope's allocations past the host's rule, under critical
 // pressure too, as far as its bytes left go; a nested or later scope, of the same claim too, starts with none, and a
 // release outside any scope is a defect.
@@ -441,6 +510,8 @@ int main() {
     testHostRefusalComesBeforeTheEngineLimit();
     testAnAllocationOutsideAClaimThrows();
     testReleasedBytesPayOnlyForTheirScope();
+    testPooledStartUsesTheCurrentHostSample();
+    testReplyTakesOnlyTheChargeItsLaneReturned();
     testReleasedBytesPayPastTheLimitAndTheHeldRoom();
     testHostTelemetryReadsTheTaskAndTheHost();
     std::cout << "memory governor tests passed\n";

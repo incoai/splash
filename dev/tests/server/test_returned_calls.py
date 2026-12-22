@@ -349,6 +349,78 @@ class RejectedCallTests(unittest.TestCase):
                     self.assertEqual(called_names(path, payload, stream), ["weather"])
                     self.assertIn(end, ("tool_calls", "tool_use", "completed"))
 
+    def test_inkling_s_named_message_is_the_block_its_kind_opens(self):
+        # The model may name its message before the kind, as its template
+        # names a tool's: named reasoning and text are reasoning and text, as
+        # the vendor's response_template reads them, not a call whose
+        # arguments are no object, returned as its tags and counted.
+        written = (
+            MODEL
+            + "weather"
+            + THINKING
+            + "Look it up."
+            + END
+            + MODEL
+            + " "
+            + TEXT
+            + "Sunny."
+            + END
+            + MODEL
+            + "weather"
+            + JSON_CALL
+            + '{"name":"weather","args":{"city":"Paris"}}'
+            + END
+        )
+        for path in PATHS:
+            for stream in (False, True):
+                with self.subTest(path=path, stream=stream):
+                    harness = InklingHarness(self, written)
+                    status, _, payload = harness.request(path, stream)
+                    self.assertEqual(status, 200, payload)
+                    items, _ = output(path, payload, stream)
+                    self.assertEqual(
+                        items,
+                        [
+                            ("reasoning", "Look it up."),
+                            ("text", "Sunny."),
+                            ("call", '{"city":"Paris"}'),
+                        ],
+                    )
+                    status = harness.harness.app.status()
+                    self.assertEqual(
+                        status["tool_calls"]["rejected"]["invalid_arguments"], 0
+                    )
+                    if path == PATHS[0] and not stream:
+                        usage = json.loads(payload)["usage"]
+                        self.assertEqual(
+                            usage["completion_tokens_details"]["reasoning_tokens"],
+                            len("Look it up."),
+                        )
+
+    def test_inkling_s_output_cut_at_a_message_s_opening_ends_before_it(self):
+        # Inkling opens its every message with <|message_model|>, so
+        # max_tokens 1 cuts its answer there, as a limit may after any
+        # block: the answer holds no tag, and no call is counted cut, with
+        # tools or without.
+        cases = list(product(PATHS, (False, True), (True, False)))
+        for written, text in (
+            (MODEL, ""),
+            (MODEL + TEXT + "Sunny." + END + MODEL, "Sunny."),
+        ):
+            harness = InklingHarness(self, *[written] * len(cases), reason="length")
+            for path, stream, tools in cases:
+                with self.subTest(
+                    written=written, path=path, stream=stream, tools=tools
+                ):
+                    status, _, payload = harness.request(
+                        path, stream, **({} if tools else {"tools": []})
+                    )
+                    self.assertEqual(status, 200, payload)
+                    items, _ = output(path, payload, stream)
+                    self.assertEqual((text_of(items), calls_of(items)), (text, []))
+            status = harness.harness.app.status()
+            self.assertEqual(status["tool_calls"]["rejected"]["cut"], 0)
+
     def test_a_call_named_as_no_tool_could_be_is_its_text_in_every_dialect(self):
         # A name a tool could not be declared under is no name, whether a
         # header or Inkling's object gives it: its call is the text the model
@@ -575,7 +647,8 @@ class CutCallTests(unittest.TestCase):
 
     def test_a_call_a_stop_sequence_cuts_ends_as_each_mode_ends_one(self):
         # Dropped from a complete response; a stream, which sent the call,
-        # ends it incomplete. The finish reason is the stop in both.
+        # ends it incomplete. The finish reason is the stop in both, and
+        # Responses' end_turn holds: no call counts as made.
         # The probe: stop ["Paris"] inside the call returned finish "stop"
         # with arguments {"city":".
         text = "Checking.\n" + partial.PARIS
@@ -603,6 +676,13 @@ class CutCallTests(unittest.TestCase):
                     self.assertEqual(calls_of(items), ['{"city":"'] if stream else [])
                     self.assertEqual(text_of(items), "Checking.\n")
                     self.assertEqual(end, ENDS["stop"][path])
+                    if path == "/v1/responses":
+                        response = (
+                            partial.events(payload)[-1]["response"]
+                            if stream
+                            else json.loads(payload)
+                        )
+                        self.assertTrue(response["end_turn"])
                     self.assertEqual(
                         harness.app.status()["tool_calls"]["rejected"]["cut"], 1
                     )

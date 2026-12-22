@@ -3,6 +3,7 @@
 #include "metal/CommandGraph.hpp"
 #include "metal/abi/ExecutionGeometry.h"
 #include "ops/LaneRows.hpp"
+#include "ops/LaneTable.hpp"
 
 #include <cstdint>
 #include <span>
@@ -12,7 +13,9 @@ namespace splash::ops {
 // A draft's attention: its widths, its heads (one of the pairs the kernels
 // are compiled for, metal/abi/DraftAttention.h) and whether a block row sees
 // only the block rows up to its own (causal) or all of them; every row sees
-// the ring window it reaches either way.
+// the ring window it reaches either way. `epsilon` is that of its q/k norms,
+// whose weights are bf16: one its prepare and its context writers are
+// compiled for, SPLASH_RMS_EPSILON unless the draft's family states another.
 struct DraftAttentionShape final {
   uint32_t hiddenSize = 0;
   uint32_t dynamicSize = 0;
@@ -22,6 +25,7 @@ struct DraftAttentionShape final {
   uint32_t kvHeads = 0;
   uint32_t headDimension = 0;
   bool causal = false;
+  double epsilon = SPLASH_RMS_EPSILON;
 
   bool operator==(const DraftAttentionShape &) const = default;
 };
@@ -83,8 +87,9 @@ struct DraftDecodeAttentionBuffers final {
   // behind them. The attention leaves its rows in the query rows' place, in
   // [row][query head][dimension] order, the output projection's input.
   metal::MetalBuffer groupedQueries;
-  std::span<const metal::MetalBuffer> persistentKeys;
-  std::span<const metal::MetalBuffer> persistentValues;
+  // Each lane's key and value rings of the layer, a table of those two sets
+  // (laneTable).
+  LaneTable rings;
   metal::MetalBuffer queryKeys;
   metal::MetalBuffer queryValues;
 };
@@ -102,10 +107,31 @@ public:
   static void addPrepare(metal::CommandGraph &graph,
                          DraftPrepareBuffers buffers,
                          const DraftAttentionPlan &plan);
+  // The attention over each lane's history up to its cache length in
+  // `lengths`, a DraftAttentionBatchParams of this plan's, which the host
+  // (writeLengths) or the GPU (addAhead) writes before the step runs.
   static void addDecode(metal::CommandGraph &graph,
                         DraftDecodeAttentionBuffers buffers,
-                        std::span<const uint32_t> cacheLengths,
+                        const metal::MetalBuffer &lengths,
                         const DraftAttentionPlan &plan);
+  // Writes the attention's parameters of `plan` to `lengths` from the host,
+  // each lane's cache length of `cacheLengths`, as addAhead writes them; no
+  // command that reads them may be in flight.
+  static void writeLengths(const metal::MetalBuffer &lengths,
+                           std::span<const uint32_t> cacheLengths,
+                           const DraftAttentionPlan &plan);
+  // The inputs of the draft step of `plan` that follows a verify, from what
+  // it left (metal/abi/DraftAttention.h DraftAheadParams): each lane's
+  // positions of its verify block in `positions` (a lane's kRopeRows, from
+  // `starts[lane]`, its position before the verify, plus the rows it
+  // retained, `retained`, a count a lane), its draft block's tokens in
+  // `tokens` (its anchor, the last of `outputTokens` it retained by its lane
+  // rows `laneRows`, then `maskToken`), and in `lengths` the attention's
+  // parameters with each lane's cache length, its first position.
+  static void addAhead(metal::CommandGraph &graph, metal::MetalBuffer retained, metal::MetalBuffer laneRows,
+                       metal::MetalBuffer outputTokens, metal::MetalBuffer tokens, metal::MetalBuffer positions,
+                       metal::MetalBuffer lengths, std::span<const uint32_t> starts, uint32_t maskToken,
+                       const DraftAttentionPlan &plan);
   // The context writers. A row of contextKv holds its keys, then its values
   // (kvHeads * headDimension each); its normalized, rotated keys and its
   // values go to its position's slot of the ring.
@@ -120,13 +146,12 @@ public:
   // which the step's proposer writes): the path's context rows among the
   // lane's of contextKv, its i-th at the lane's start position plus i,
   // rotated by the lane's RoPE row i (a lane's RoPE rows hold its verify
-  // block's positions, SPLASH_TARGET_VERIFY_ROWS a lane).
+  // block's positions, SPLASH_TARGET_VERIFY_ROWS a lane), into the lane's
+  // key and value rings, a table of those two sets (laneTable).
   static void addContextCommit(
       metal::CommandGraph &graph, metal::MetalBuffer contextKv,
       metal::MetalBuffer keyNorm, metal::MetalBuffer ropeCos,
-      metal::MetalBuffer ropeSin,
-      std::span<const metal::MetalBuffer> persistentKeys,
-      std::span<const metal::MetalBuffer> persistentValues,
+      metal::MetalBuffer ropeSin, const LaneTable &rings,
       metal::MetalBuffer retainedRows, metal::MetalBuffer laneRows,
       std::span<const uint32_t> startPositions, const StepRows &step,
       DraftAttentionShape shape);
