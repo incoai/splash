@@ -386,6 +386,11 @@ struct ModelFamily: Decodable, Equatable, Sendable {
     /// The `--kv-format` values its models take: int8 and bf16, and a format the family was trained
     /// with; nil for a family not known, whose models take int8 and bf16.
     var kvFormats: [String]?
+    /// Whether its models transcribe audio rather than chat, as `install/families.py` says of its
+    /// audio families; nil for a chat family or a family not known.
+    var audio: Bool?
+    /// Whether its models transcribe audio rather than chat.
+    var isAudio: Bool { audio == true }
 
     // Offer the Loop download and file caches only after identifying a compatible family.
     static let unknown = ModelFamily(unusable: ["--loop-adapter", "--expert-file-cache", "--ple-file-cache"])
@@ -393,7 +398,7 @@ struct ModelFamily: Decodable, Equatable, Sendable {
     enum CodingKeys: String, CodingKey {
         case formerDrafts = "former_drafts"
         case unusable, contextTokens = "context_tokens", maxContextTokens = "max_context_tokens", activations, sampling
-        case kvFormats = "kv_formats"
+        case kvFormats = "kv_formats", audio
     }
 
     /// The model picked's reasoning, where its record says it (`thinking`); nil for a family alone.

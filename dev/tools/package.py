@@ -79,6 +79,8 @@ SERVER_FILES = (
     "crash_trace.py",
     "supervision.py",
     "serve_record.py",
+    "transcribe.py",
+    "alignment.py",
     "chat.html",
     "favicon.svg",
 )

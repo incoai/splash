@@ -21,8 +21,12 @@ or compressed-tensors ([Integer targets](models.md#integer-targets)) such as
 repository and variant, `OWNER/REPO:VARIANT`, such as
 `unsloth/Qwen3.8-27B-GGUF:UD-Q4_K_M`.
 Splash identifies the model from its own metadata and pairs the DFlash2 draft
-trained for it. The first serve sets up Python dependencies and downloads the
-model and its draft; each start loads the weights into memory
+trained for it. Cohere Transcribe 2 speech-recognition models install without
+a draft and serve `/v1/audio/transcriptions` instead of chat
+([audio transcription](api.md#audio-transcription)); their start launches the
+transcription runtime rather than the token engine. The first serve sets up
+Python dependencies and downloads the model and its draft; each start loads
+the weights into memory
 ([Weight loading](internals.md#weight-loading)), follows the model's revision
 ([Revisions](#revisions)) and warms up, the console counting the steps
 (`Warming up · 3 of 11 steps`): the first start after an update also prepares

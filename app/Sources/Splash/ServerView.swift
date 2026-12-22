@@ -52,7 +52,7 @@ private struct ServerSections: View {
         let failed = if case .failed = state.server.phase { true } else { false }
         let warming = state.server.phase == .starting && state.server.step == .warming
         Group {
-            if state.server.phase == .ready {
+            if state.server.phase == .ready && !state.audioMode {
                 ActivitySection(advanced: advanced)
             }
             // A model its check for updates is giving its tower or draft says so in the download's row.
@@ -310,14 +310,15 @@ private struct ControlBar: View {
                     .buttonStyle(.borderedProminent)
                     .disabled(!state.canStart(selection))
             } else {
-                AgentsPopup()
+                if !state.audioMode { AgentsPopup() }
                 Button("Stop") { state.stop() }
                 if state.optionsChanged, let model = server.model {
                     Button("Restart to Apply") { state.start(model) }
                         .buttonStyle(.borderedProminent)
                         .disabled(!state.canStart(model))
                 } else {
-                    Button("Open Chat") { state.section = .chat }.buttonStyle(.borderedProminent)
+                    Button(state.audioMode ? "Open Transcription" : "Open Chat") { state.section = .chat }
+                        .buttonStyle(.borderedProminent)
                 }
             }
         }

@@ -3,6 +3,7 @@ handler; each API's handlers, request conversion and answers live in its
 module in dialects/."""
 
 import argparse
+import contextlib
 import errno
 import ipaddress
 import json
@@ -1600,6 +1601,21 @@ def main():
                 f"{args.model} is not prepared as a model of a family this "
                 "release serves: prepare it again"
             )
+        if family.audio:
+            # Transcription is its own runtime and HTTP surface
+            # (server/transcribe.py); release the chat server's bound socket
+            # so the transcription server takes the port.
+            if server is not None:
+                with contextlib.suppress(Exception):
+                    server.server_close()
+                server = None
+            from . import transcribe
+
+            try:
+                transcribe.serve(args, model_root, family)
+            except OSError as error:
+                raise ListenError(f"unable to start HTTP server: {error}") from None
+            return
         # Its vocabulary, which the grammars' table covers (ConstraintFactory).
         vocabulary = assembly.vocabulary(model_root)
         if args.loop_adapter is not None:

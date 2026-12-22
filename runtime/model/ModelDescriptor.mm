@@ -1,4 +1,5 @@
 #include "ModelDescriptor.hpp"
+#include "CohereAsr.hpp"
 #include "GgufImage.hpp"
 #include "GgufTarget.hpp"
 #include "SafetensorsImage.hpp"
@@ -1677,6 +1678,11 @@ std::vector<FamilyFacts> familyFacts() {
                      .activations = layout.activations == ops::Int8Activations::On ? "auto" : "bf16",
                      .kvFormats = layout.kvFormats});
   });
+  facts.push_back({.family = kCohereAsrFamily,
+                   .contextTokens = 0,
+                   .maximumContextTokens = 0,
+                   .activations = "bf16",
+                   .kvFormats = {}});
   return facts;
 }
 
@@ -1848,6 +1854,40 @@ std::string_view inspectSourceConfiguration(std::string_view targetFormat, std::
   @autoreleasepool {
     NSDictionary *target = readObject(config, "upstream model config");
     NSDictionary *checkpoint = draft ? readObject(*draft, "draft config") : nil;
+    if ([target[@"model_type"] isEqualToString:@"cohere_asr_v2"]) {
+      if (targetFormat != "mlx-affine")
+        throw std::invalid_argument("Cohere Transcribe 2 is an MLX safetensors checkpoint");
+      if (visionFormat != "none")
+        throw std::invalid_argument("Cohere Transcribe 2 has no vision tower");
+      if (draft)
+        throw std::invalid_argument("Cohere Transcribe 2 has no draft checkpoint");
+      const CohereAsrConfig asr = cohereAsrConfigFromDictionary(target);
+      if (targetHeaders) {
+        try {
+          const SafetensorsCheckpoint checkpointFiles(*targetHeaders, SourceContents::Headers);
+          uint64_t totalBytes = 0;
+          for (const CohereAsrTensorSpec &spec : cohereAsrTensorSpecs(asr)) {
+            const SourceTensor *tensor = checkpointFiles.find(spec.name);
+            if (!tensor)
+              throw WeightStoreError("missing source tensor: " + spec.name);
+            if (tensor->dtype != spec.dtype || tensor->shape != spec.shape)
+              throw WeightStoreError("source tensor type or shape does not match: " + spec.name);
+            totalBytes += tensor->bytes;
+          }
+          if (weights) {
+            gguf::WeightModes modes;
+            modes.originalBytes = totalBytes;
+            modes.autoBytes = totalBytes;
+            modes.differ = false;
+            *weights = modes;
+          }
+        } catch (const WeightStoreError &error) {
+          throw WeightStoreError(std::string("safetensors weights this build cannot load: ") +
+                                 error.what());
+        }
+      }
+      return kCohereAsrFamily;
+    }
     // Unnamed: the record names an installation, which this precedes.
     const ModelDescriptor descriptor = describeSourceModel({}, targetFormat, visionFormat, target, checkpoint);
     if (descriptor.targetSource == TargetSource::Gguf) {

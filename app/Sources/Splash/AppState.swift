@@ -40,6 +40,8 @@ final class AppState {
     let chatContext = ChatContext()
     /// The message being written in each chat, kept while the window shows something else.
     let draft: Draft
+    /// The audio file, options and transcript of the Transcription screen.
+    let transcription = TranscriptionStore()
     /// The open conversation's page, kept while the window shows something else, so that the Chat
     /// shows again at once.
     let transcript: Transcript
@@ -389,6 +391,7 @@ final class AppState {
         guard canStart(model) else { return }
         selection = model
         chats.stop()
+        transcription.cancel()
         // A local file can have changed since the last listing. Filter the original choices
         // against the preparation actually used for the start.
         server.start(model, settings: model.hasPrefix("/") ? requestedSettings(for: model) : settings(for: model))
@@ -396,8 +399,20 @@ final class AppState {
 
     func stop() {
         chats.stop()
+        transcription.cancel()
         server.stop()
     }
+
+    /// The model the window serves, or the one picked before a start, when its family transcribes
+    /// audio rather than chat; nil for a chat model or no model.
+    var audioModel: String? {
+        let model = server.running ? server.model : selection
+        return model.flatMap { family(of: $0).isAudio ? $0 : nil }
+    }
+
+    /// Whether the window serves (or picked) an audio transcription model, which the Chat switch
+    /// shows as the Transcription screen.
+    var audioMode: Bool { audioModel != nil }
 
     /// Starts `model` again with the launch options its failure asks for, or without the projector
     /// or draft chosen for it, or takes it off the list (`Server.remedy`).
@@ -557,39 +572,42 @@ final class AppState {
         let pdfPages = { (all: [Attachment]) in all.reduce(0) { $0 + ($1.kind == .pdf ? $1.pages ?? 1 : 0) } }
         let images = { (all: [Attachment]) in all.reduce(0) { $0 + ($1.kind == .pdf ? $1.pages ?? 1 : 1) } }
         let encoded = { (all: [Attachment]) in (all.reduce(0) { $0 + $1.bytes } + 2) / 3 * 4 }
-        if let pdf = pdfs.first(where: { $0.bytes > limits.pdf_bytes }) {
-            return "\(pdf.name ?? "This PDF") is larger than the model’s \(Format.size(Int64(limits.pdf_bytes))) limit"
+        guard let pdfBytesLimit = limits.pdf_bytes, let pdfPagesLimit = limits.pdf_pages,
+              let imageBytesLimit = limits.image_bytes, let imagesLimit = limits.images,
+              let requestBytesLimit = limits.request_bytes else { return nil }
+        if let pdf = pdfs.first(where: { $0.bytes > pdfBytesLimit }) {
+            return "\(pdf.name ?? "This PDF") is larger than the model’s \(Format.size(Int64(pdfBytesLimit))) limit"
         }
-        if let pdf = pdfs.first(where: { ($0.pages ?? 0) > limits.pdf_pages }) {
-            return "\(pdf.name ?? "This PDF") has more than the model’s \(limits.pdf_pages) pages"
+        if let pdf = pdfs.first(where: { ($0.pages ?? 0) > pdfPagesLimit }) {
+            return "\(pdf.name ?? "This PDF") has more than the model’s \(pdfPagesLimit) pages"
         }
-        if pdfBytes(attachments) > limits.pdf_bytes {
-            return "These PDFs are larger together than the model’s \(Format.size(Int64(limits.pdf_bytes))) limit"
+        if pdfBytes(attachments) > pdfBytesLimit {
+            return "These PDFs are larger together than the model’s \(Format.size(Int64(pdfBytesLimit))) limit"
         }
-        if attachments.contains(where: { $0.kind == .image && $0.bytes > limits.image_bytes }) {
-            return "An image is larger than the model’s \(Format.size(Int64(limits.image_bytes))) limit"
+        if attachments.contains(where: { $0.kind == .image && $0.bytes > imageBytesLimit }) {
+            return "An image is larger than the model’s \(Format.size(Int64(imageBytesLimit))) limit"
         }
-        if images(attachments) > limits.images {
-            return "The images and PDF pages are more than the model’s \(limits.images)"
+        if images(attachments) > imagesLimit {
+            return "The images and PDF pages are more than the model’s \(imagesLimit)"
         }
-        if pdfPages(attachments) > limits.pdf_pages {
-            return "These PDFs have more pages together than the model’s \(limits.pdf_pages)"
+        if pdfPages(attachments) > pdfPagesLimit {
+            return "These PDFs have more pages together than the model’s \(pdfPagesLimit)"
         }
-        if encoded(attachments) > limits.request_bytes {
+        if encoded(attachments) > requestBytesLimit {
             return "The attachments are larger than one message to the model takes"
         }
         // With the chat's earlier ones, which a new chat leaves behind.
         let carried = earlier + attachments
-        if pdfBytes(carried) > limits.pdf_bytes {
-            return "This chat’s PDFs are larger together than the model’s \(Format.size(Int64(limits.pdf_bytes))) limit. Start a new chat to attach more."
+        if pdfBytes(carried) > pdfBytesLimit {
+            return "This chat’s PDFs are larger together than the model’s \(Format.size(Int64(pdfBytesLimit))) limit. Start a new chat to attach more."
         }
-        if images(carried) > limits.images {
-            return "This chat’s images and PDF pages are more than the model’s \(limits.images). Start a new chat to attach more."
+        if images(carried) > imagesLimit {
+            return "This chat’s images and PDF pages are more than the model’s \(imagesLimit). Start a new chat to attach more."
         }
-        if pdfPages(carried) > limits.pdf_pages {
-            return "This chat’s PDFs have more pages together than the model’s \(limits.pdf_pages). Start a new chat to attach more."
+        if pdfPages(carried) > pdfPagesLimit {
+            return "This chat’s PDFs have more pages together than the model’s \(pdfPagesLimit). Start a new chat to attach more."
         }
-        if encoded(carried) > limits.request_bytes {
+        if encoded(carried) > requestBytesLimit {
             return "This chat’s attachments are larger than one message to the model takes. Start a new chat to attach more."
         }
         return nil

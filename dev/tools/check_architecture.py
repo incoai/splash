@@ -476,15 +476,20 @@ def identifier_parts(identifier: str) -> list[str]:
 
 
 def family_names(path: Path) -> list[tuple[str, str]]:
-    """The name and the draft's repository of each family the installer
-    serves (FAMILIES in install/families.py)."""
-    families = next(
-        node.value
+    """The name and optional draft repository of each chat and audio family."""
+    tables = {
+        target.id: node.value
         for node in ast.parse(path.read_text()).body
         if isinstance(node, ast.Assign)
-        and any(getattr(target, "id", None) == "FAMILIES" for target in node.targets)
-    )
-    return [(family.args[0].value, family.args[1].value) for family in families.elts]
+        for target in node.targets
+        if isinstance(target, ast.Name)
+    }
+    result = []
+    for table in ("FAMILIES", "AUDIO_FAMILIES"):
+        for family in tables[table].elts:
+            name, draft = family.args[:2]
+            result.append((name.value, draft.value or ""))
+    return result
 
 
 def family_words(

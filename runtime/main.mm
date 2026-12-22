@@ -4,6 +4,7 @@
 #include "Supervision.hpp"
 #include "VideoFrames.hpp"
 #include "engine/FdTransport.hpp"
+#include "AsrServing.hpp"
 #include "engine/Bootstrap.hpp"
 #include "engine/Json.hpp"
 #include "engine/MemoryPlan.hpp"
@@ -165,6 +166,7 @@ void printUsage(std::string_view executable) {
   writeStderrLine("       " + command + " model-check mlx-affine none|safetensors CONFIG [SHARDS] [DRAFT_CONFIG]");
   writeStderrLine("       " + command + " model-check gguf none|gguf CONFIG GGUF_HEADERS [DRAFT_CONFIG]");
   writeStderrLine("       " + command + " vision-check mlx-affine|gguf safetensors|gguf CONFIG ROOT [headers]");
+  writeStderrLine("       " + command + " asr-native MODEL_DIRECTORY");
   writeStderrLine("       " + command + " device-check");
   writeStderrLine("       " + command + " families");
   writeStderrLine("       " + command + " video-frames VIDEO_FILE");
@@ -601,6 +603,13 @@ int main(int argc, char **argv) {
         return splash::printFamilies(argc);
       if (command == "serve-native")
         return splash::serveNative(argc, argv);
+      if (command == "asr-native") {
+        if (argc != 3)
+          throw splash::engine::UsageError("asr-native takes MODEL_DIRECTORY");
+        if (!std::filesystem::is_directory(argv[2]))
+          throw splash::engine::ModelRootError(std::string("model root is not a directory: ") + argv[2]);
+        return splash::engine::serveAsrNative(argc, argv, splash::executablePath().parent_path() / "splash.metallib");
+      }
       if (command == "video-frames")
         return splash::videoFrames(argc, argv);
       throw splash::engine::UsageError(command.empty() ? std::string("expected a command")
