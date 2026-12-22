@@ -16,6 +16,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <limits>
 #include <memory>
 #include <numeric>
@@ -2353,15 +2354,22 @@ void testARefusedStartHoldsOnlyWhatItLeads() {
           "the held request lost work or started ahead of the refused one");
 }
 
-// Younger, shorter prompts that lead a refused start overtake it by at most the aging bound: once
-// defaultLanes - 1 commands in a row served them and not it, it leads them and holds them back until it starts.
+// Younger, shorter prompts that lead a refused start overtake it up to the aging bound: once turns that served
+// them and not it, each a prompt's command and the decode cycle of the one before, took defaultLanes - 1 units of G
+// and the half of each they owe decode, here G of three commands of a millisecond, it leads them and holds them back
+// until it starts.
 void testAgingBoundsHowFarShorterArrivalsPassARefusedStart() {
   test::TestKvStorage storage(2048, 4096, 4);
   KvPool pool(storage, 0);
   engine::Cache resources(pool, nullptr, nullptr);
   Executor executor;
   Events events;
-  engine::Engine engine(test::engineConfig(), resources, executor, events);
+  constexpr double kGapMilliseconds = 3.0, kCommandMilliseconds = 1.0;
+  executor.commandTimes = [](const BatchPlan &, std::span<const ModelBatchItem>) {
+    return test::CommandTimes{.wallMilliseconds = kCommandMilliseconds};
+  };
+  engine::Engine engine(test::engineConfig({.scheduling = {.decodeGapMilliseconds = kGapMilliseconds}}), resources,
+                        executor, events);
   guardReleases(storage, engine);
   bool refused = true;
   executor.beginAllocationFailure = metal::AllocationFailure::HostPressure;
@@ -2382,11 +2390,14 @@ void testAgingBoundsHowFarShorterArrivalsPassARefusedStart() {
     static_cast<void>(engine.tick(now++));
   }
   const auto overtaken = static_cast<uint32_t>(std::ranges::count_if(events.startIds, [](uint64_t id) { return id >= 100; }));
-  const uint32_t bound = model::ExecutionLimits::defaultLanes - 1;
-  require(overtaken != 0 && overtaken <= bound && !executor.requests.contains(latest) &&
+  // The first turn has no decode cycle before it.
+  const double wait = (model::ExecutionLimits::defaultLanes - 1) * kGapMilliseconds *
+                      (1.0 + SchedulerConfig{}.decodeShare) / kCommandMilliseconds;
+  const auto bound = static_cast<uint32_t>(1 + std::ceil((wait - 1) / 2));
+  require(overtaken == bound && !executor.requests.contains(latest) &&
               engine.resourceWaitSnapshot(now).heldBehindRefusal == 1,
           "shorter prompts overtook the refused start " + std::to_string(overtaken) +
-              " times, not within the aging bound of " + std::to_string(bound));
+              " times, not up to the aging bound of " + std::to_string(bound));
   refused = false;
   now += 100;
   tickUntil(engine, now, [&] { return idle(engine); }, "engine did not reach idle");

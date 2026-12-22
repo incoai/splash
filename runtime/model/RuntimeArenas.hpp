@@ -132,7 +132,7 @@ struct RuntimeGeometry final {
     result.target.ropeScaling = descriptor.ropeScaling;
     if (parts.kv) result.spilledKv = descriptor.capabilities.sparseKv;
     result.streamedExperts = parts.experts;
-    // Streamed experts run the staged passes on the slots their load fills
+    // Streamed experts run the bf16 passes on the slots their load fills
     // (MoE::addRouted), so a start that streams them takes no int8 passes:
     // the plan from the files and the model as it loaded decide it alike.
     if (parts.experts) result.target.moeInt8Experts = false;
@@ -171,8 +171,8 @@ struct RuntimeGeometry final {
 // What one prefill command of a runtime of `geometry` may hold: its chunks'
 // rows; passes over the target's layers, at most one a layer, or with the
 // Neural Engine's FFN split one, as the split takes a chunk's layers whole
-// (QwenTarget::requirePrefill), and at the rate of its larger commands from
-// the least rows of a chunk the split takes (`aneFfnRows`,
+// (QwenTarget::requirePrefill), and the least rows of a chunk the split
+// takes, from which a command costs the split's rate (`aneFfnRows`,
 // ops::AneFfn::minimumRows; 0 without the split); one lane whose rows run
 // past a chunk, as a prefill group passes each lane's state between its
 // parts through its one scratch cell (PrefillArena::groupCell); the history
@@ -250,8 +250,7 @@ enum class TargetTensor : uint32_t {
   Hidden1,
   Normalized,
   GdnPacked,
-  GdnQueries,
-  GdnKeys,
+  GdnKeyRows,
   GdnValues,
   GdnDecay,
   GdnBeta,
@@ -263,6 +262,11 @@ enum class TargetTensor : uint32_t {
   FullQueries,
   AttentionPartials,
   AttentionStatistics,
+  // The splits of a decode step's lanes as the device lists them once a step
+  // (ops::AttentionRows::splits), for the layers of the whole history and those
+  // of a sliding window (QwenTarget::planAttention).
+  AttentionSplits,
+  WindowedAttentionSplits,
   AttentionHidden,
   AttentionOutput,
   RopeCos,
@@ -293,6 +297,9 @@ struct TargetRows final {
   uint32_t lanes = ExecutionLimits::defaultLanes;
   ops::AttentionWorkspace attention{};
   ops::MoeWorkspace moe{};
+  // Whether its commands are decode steps of several dense lanes, whose splits
+  // the device lists (TargetTensor::AttentionSplits).
+  bool stepSplits = false;
 };
 
 // Whether a target tensor's rows outlive a layer of a prefill group, which
@@ -300,7 +307,8 @@ struct TargetRows final {
 // RoPE), those of the FFN its routed experts read after the layer's load
 // (input, the mixer's output they add to, the MoE's routing and its copy of
 // the slot table). The chunks share the rest of the MoE scratch, which each
-// chunk's expert passes use from its gather through its combine, one chunk's
+// chunk's routed work uses from its gather, or its first expert pass where
+// those read the chunk's rows in place, through its combine, one chunk's
 // after another's (QwenTarget::addPrefillLayers).
 [[nodiscard]] constexpr bool targetGroupTensor(TargetTensor tensor) noexcept {
   switch (tensor) {
@@ -329,20 +337,21 @@ struct TargetRows final {
 // attention mixer, then a dense FFN (whose GPU channels complete before AneFfn
 // returns) or a MoE block (its routing scores and expert passes). The phases'
 // tensors share one page-aligned region past the carried ones, each phase's
-// from its start (214.6 MiB less prefill scratch on Qwen3.6-35B-A3B), so a
-// later phase writes over an earlier one's tensors. A tensor read after its
+// from its start (214.6 MiB less prefill scratch on Qwen3.6-35B-A3B, 193.3
+// where its expert passes read a chunk's rows in place), so a later phase
+// writes over an earlier one's tensors. A tensor read after its
 // phase, by a later one or, in a prefill group, by its chunk's expert passes
 // once the other chunks' mixers ran, must not be overlaid: it is Carried, a
 // group tensor (targetGroupTensor). Each tensor names its phase, a MoE scratch
-// field by name, and a tensor that names none does not compile.
+// field by name, and a tensor that names none does not compile. The lists of a
+// decode step's splits, written before its first layer, are Carried too.
 enum class TargetPhase : uint8_t { Carried, Gdn, Attention, DenseFfn, MoeFfn, Count };
 
 [[nodiscard]] constexpr TargetPhase targetTensorPhase(TargetTensor tensor) {
   if (targetGroupTensor(tensor)) return TargetPhase::Carried;
   switch (tensor) {
   case TargetTensor::GdnPacked:
-  case TargetTensor::GdnQueries:
-  case TargetTensor::GdnKeys:
+  case TargetTensor::GdnKeyRows:
   case TargetTensor::GdnValues:
   case TargetTensor::GdnDecay:
   case TargetTensor::GdnBeta:
@@ -355,6 +364,9 @@ enum class TargetPhase : uint8_t { Carried, Gdn, Attention, DenseFfn, MoeFfn, Co
   case TargetTensor::AttentionStatistics:
   case TargetTensor::AttentionHidden:
     return TargetPhase::Attention;
+  case TargetTensor::AttentionSplits:
+  case TargetTensor::WindowedAttentionSplits:
+    return TargetPhase::Carried;
   case TargetTensor::Intermediate:
     return TargetPhase::DenseFfn;
   // Carried above, or a MoE scratch field of the expert passes below.
@@ -372,8 +384,8 @@ enum class TargetPhase : uint8_t { Carried, Gdn, Attention, DenseFfn, MoeFfn, Co
   }
   for (const auto pass : {&ops::MoeScratch::groupedInput, &ops::MoeScratch::expertIntermediate,
                           &ops::MoeScratch::expertOutput, &ops::MoeScratch::inputCodes,
-                          &ops::MoeScratch::inputScales, &ops::MoeScratch::groupedCodes,
-                          &ops::MoeScratch::groupedScales})
+                          &ops::MoeScratch::inputScales, &ops::MoeScratch::intermediateCodes,
+                          &ops::MoeScratch::intermediateScales})
     for (size_t field = 0; field < ops::kMoeScratchFields.size(); ++field)
       if (ops::kMoeScratchFields[field].buffer == pass && tensor == moeScratchTensor<TargetTensor>(field))
         return TargetPhase::MoeFfn;
@@ -407,7 +419,18 @@ struct TargetArenaLayout final {
   layout.sizes = targetTensorBytes(target, shape);
   uint64_t carried = 0;
   for (uint32_t index = 0; index < targetTensorCount; ++index) {
-    if (targetTensorPhase(static_cast<TargetTensor>(index)) != TargetPhase::Carried) continue;
+    const auto tensor = static_cast<TargetTensor>(index);
+    if (targetTensorPhase(tensor) != TargetPhase::Carried) continue;
+    // Qwen4ExpTarget initializes the streams from Hidden0 before any mix
+    // (addPrefillBegin). Its mixers and experts then use Normalized
+    // (addPrefillLayer, addPrefillExperts), and only the final mix writes
+    // Hidden1 (addPrefillEnd). A group can share those bf16 rows within each
+    // chunk, by that order, which addPrefillBegin and addPrefillEnd note.
+    if (shape.chunks > 1 && target.hyperConnected() &&
+        (tensor == TargetTensor::Hidden1 || tensor == TargetTensor::Normalized)) {
+      layout.offsets[index] = layout.offsets[static_cast<uint32_t>(TargetTensor::Hidden0)];
+      continue;
+    }
     layout.offsets[index] = carried;
     carried = checkedAdd(carried, alignUp(layout.sizes[index]), "target arena");
   }
@@ -549,46 +572,76 @@ constexpr uint32_t prefillTensorCount =
   }
 }
 
+// Whether a prefill tensor is one of the draft's context tables, which lie
+// over the target's transient layer workspace past its carried tensors
+// (TargetArenaLayout): a restored lane's draft rebuild fills and reads them
+// before a pass's first target layer, and the draft's context prefill after
+// its last, so no target layer's transient tensor is live with them. The
+// carried tensors, the final hidden rows a prompt's completion reads among
+// them, precede the tables, and every other prefill tensor follows the
+// workspace: each is live while a target layer runs, beside the tables, or
+// from one prompt to the next.
+[[nodiscard]] constexpr bool prefillContextTensor(PrefillTensor tensor) noexcept {
+  return tensor == PrefillTensor::ContextProjected || tensor == PrefillTensor::ContextHidden ||
+         tensor == PrefillTensor::ContextKv;
+}
+
 // The target step tensors' shape of a runtime's prompt commands: its
 // prefill group's chunks of kPrefillRows rows.
 [[nodiscard]] TargetRows prefillTargetRows(const RuntimeGeometry &geometry, const ops::ExecutionPlans &operators);
 // Sizes depend on the geometry and the device's operator plans: the
-// prefill-only tensors', beside the target step tensors (prefillTargetRows).
+// prefill-only tensors', which prefillArenaLayout places.
 [[nodiscard]] std::array<uint64_t, prefillTensorCount>
 prefillTensorBytes(const RuntimeGeometry &geometry,
                    const ops::ExecutionPlans &operators);
-[[nodiscard]] uint64_t prefillArenaBytes(const RuntimeGeometry &geometry,
-                                         const ops::ExecutionPlans &operators);
+// A prefill arena's tensors: the target step tensors (prefillTargetRows) from
+// its start, the draft's context tables (prefillContextTensor) from the end
+// of the target's carried tensors, and the other prefill-only tensors one
+// after another past both. The tables' sharing the target's transient
+// workspace takes 48 MiB off Qwen3.8-27B's arena and 24 MiB off
+// Qwen3.6-35B-A3B's.
+struct PrefillArenaLayout final {
+  TargetArenaLayout target;
+  std::array<uint64_t, prefillTensorCount> sizes{};
+  std::array<uint64_t, prefillTensorCount> offsets{};
+  uint64_t bytes = 0;
+};
+[[nodiscard]] PrefillArenaLayout prefillArenaLayout(const RuntimeGeometry &geometry,
+                                                    const ops::ExecutionPlans &operators);
 // The arena's and the target's own prefill scratch (qwenTargetScratchBytes).
 [[nodiscard]] uint64_t plannedPrefillBytes(const RuntimeGeometry &geometry,
                                            const ops::ExecutionPlans &operators);
 
 // The target step tensors (target(), prefillTargetRows) and the prompt's
-// own. A group's tensors (prefillGroupTensor) hold chunk c's rows from c
-// times a chunk's (aligned) bytes on, which get(tensor, c) views.
+// own, where prefillArenaLayout places them. A group's tensors
+// (prefillGroupTensor) hold chunk c's rows from c times a chunk's (aligned)
+// bytes on, which get(tensor, c) views.
 class PrefillArena final {
 public:
   PrefillArena(metal::MetalBackend &backend, const RuntimeGeometry &geometry,
                 const ops::ExecutionPlans &operators)
-      : bytes_(prefillArenaBytes(geometry, operators)), chunks_(geometry.prefillChunks),
-        base_(backend.allocateBuffer(bytes_, metal::BufferStorage::Shared, "qwen-shared-prefill")),
+      : layout_(prefillArenaLayout(geometry, operators)), chunks_(geometry.prefillChunks),
+        base_(backend.allocateBuffer(layout_.bytes, metal::BufferStorage::Shared, "qwen-shared-prefill")),
         target_(backend, base_, 0, geometry.target, prefillTargetRows(geometry, operators)) {
-    const auto sizes = prefillTensorBytes(geometry, operators);
-    const auto layout = targetArenaLayout(geometry.target, target_.shape());
-    transientBegin_ = layout.carriedBytes;
-    transientBytes_ = layout.bytes - layout.carriedBytes;
-    uint64_t cursor = layout.bytes;
-    for (uint32_t index = 0; index < sizes.size(); ++index) {
-      if (sizes[index]) {
-        tensors_[index] = backend.view(base_, cursor, sizes[index]);
+    for (uint32_t index = 0; index < prefillTensorCount; ++index) {
+      const uint64_t offset = layout_.offsets[index], size = layout_.sizes[index];
+      if (size) {
+        tensors_[index] = backend.view(base_, offset, size);
         if (chunks_ > 1 && prefillGroupTensor(static_cast<PrefillTensor>(index)))
-          chunkViews_[index] = TargetArena::groupViews(backend, base_, cursor, sizes[index], chunks_);
+          chunkViews_[index] = TargetArena::groupViews(backend, base_, offset, size, chunks_);
       }
-      cursor += alignUp(sizes[index]);
     }
     if (chunks_ > 1) groupCell_ = groupCellBuffers(backend, get(PrefillTensor::GroupCell), geometry.target.stateLayout);
-    if (cursor != bytes_)
-      throw std::logic_error("prefill arena mismatch");
+    writeConstants(geometry);
+  }
+
+  // The arena's whole buffer, which the runtime's step scratch gives back
+  // and takes again (StepScratch).
+  [[nodiscard]] metal::MetalBuffer buffer() const noexcept { return base_; }
+  // What a prompt's steps find in the arena before any writes there, from
+  // the geometry it was built for: at construction, and again once its memory
+  // came back (StepScratch).
+  void writeConstants(const RuntimeGeometry &geometry) const {
     // A target without RoPE has no table of its pairs; its draft's rotates.
     auto *target = static_cast<float *>(
         get(PrefillTensor::TargetInverseFrequencies).contents());
@@ -599,10 +652,8 @@ public:
     if (geometry.target.rotaryPairs)
       rotaryInverseFrequencies(geometry.target.rotaryTheta, geometry.target.rotaryPairs,
                                geometry.target.ropeScaling, {target, geometry.target.rotaryPairs});
-    for (uint32_t dim = 0; dim < geometry.draftRotaryPairs(); ++dim) {
-      draft[dim] = std::pow(geometry.draft.rotaryTheta,
-                            -static_cast<float>(dim) / geometry.draftRotaryPairs());
-    }
+    rotaryInverseFrequencies(geometry.draft.rotaryTheta, geometry.draftRotaryPairs(), {},
+                             {draft, geometry.draftRotaryPairs()});
     // Split projections return their counters to zero; they start there.
     if (const metal::MetalBuffer counters = get(PrefillTensor::LinearCounters))
       std::memset(counters.contents(), 0, counters.sizeBytes());
@@ -621,13 +672,16 @@ public:
     if (!chunkViews_[index].empty()) throw std::logic_error("a prefill group's tensor is bound by its chunk");
     return tensors_[index];
   }
-  // Only the transient layer workspace can be loaned to decode. The
+  // Only the target's transient layer workspace can be loaned to decode. The
   // carried tensors precede it and the persistent RoPE tables and linear
-  // counters follow it. Both slots must fit without changing the arena.
+  // counters follow it. A prompt's target layers and the draft's context
+  // tables (prefillContextTensor) write it, so a prompt drops any loan
+  // (Runtime::prefillAsync). Both slots must fit without changing the arena.
   [[nodiscard]] metal::MetalBuffer borrowTarget(metal::MetalBackend &backend, uint64_t bytes, uint32_t slot) const {
-    if (!bytes || bytes > transientBytes_ / 2 || slot > 1)
+    const TargetArenaLayout &target = layout_.target;
+    if (!bytes || bytes > (target.bytes - target.carriedBytes) / 2 || slot > 1)
       return {};
-    return backend.view(base_, transientBegin_ + slot * bytes, bytes);
+    return backend.view(base_, target.carriedBytes + slot * bytes, bytes);
   }
   [[nodiscard]] uint32_t chunks() const noexcept { return chunks_; }
   // A group's scratch cell (PrefillTensor::GroupCell), whose views are empty
@@ -640,12 +694,11 @@ public:
     return groupCell_ ? &*groupCell_ : nullptr;
   }
   [[nodiscard]] const TargetArena &target() const noexcept { return target_; }
-  [[nodiscard]] uint64_t bytes() const noexcept { return bytes_; }
+  [[nodiscard]] uint64_t bytes() const noexcept { return layout_.bytes; }
 
 private:
-  uint64_t bytes_ = 0;
+  PrefillArenaLayout layout_;
   uint32_t chunks_ = 1;
-  uint64_t transientBegin_ = 0, transientBytes_ = 0;
   metal::MetalBuffer base_;
   TargetArena target_;
   std::array<metal::MetalBuffer, prefillTensorCount> tensors_{};
@@ -731,6 +784,9 @@ enum class DecodeTensor : uint32_t {
   // (DraftTreeParams in metal/abi/Sampling.h), which the host writes.
   ChainTokens,
   ChainRates,
+  // Each lane's thinking cutoff end tokens (ops::SamplingBuffers::
+  // cutoffTokens), which the host writes as it encodes a selection.
+  CutoffTokens,
   // Indexed by state lane: the lane's page tables, one of
   // kMaximumPageTableEntries entries per page of a block
   // (kv::Layout::blockPages), one after another.
@@ -749,9 +805,6 @@ enum class DecodeTensor : uint32_t {
   // Indexed by state lane, like PageTable: a penalized request's penalty
   // words (ops::Sampling::rebuildPenaltyWords).
   PenaltyState,
-  // Indexed by state lane, like PageTable: the lane's two decode tape slots
-  // (ops::GdnTapeLane), one per state parity (gdnTapeSlot).
-  GdnTape,
   Count,
 };
 
@@ -762,11 +815,10 @@ constexpr uint32_t decodeTensorCount =
 // lie in lane order, each lane's from its first row (DecodeTensor::
 // LaneLayout): the target's inputs and outputs, its selection's workspace
 // (indexed by logits row, ops::Sampling::workspace) and the draft's context
-// projections. Each takes kDecodeRows rows a lane, and a step's plans' storage
-// rows past them (decodeStorageRows), so a step finds all of its rows in
-// them. The others are a lane's own,
-// the draft's block of kDraftRows among them, indexed by batch lane, or by
-// state lane where they say so.
+// projections. Each holds the storage rows of a step's most rows
+// (stepStorageRows), in shares of kDecodeRows, so a step finds all of its
+// rows in them. The others are a lane's own, the draft's block of kDraftRows
+// among them, indexed by batch lane, or by state lane where they say so.
 [[nodiscard]] constexpr bool decodeRowTensor(DecodeTensor tensor) noexcept {
   switch (tensor) {
   case DecodeTensor::InputTokens:
@@ -789,30 +841,58 @@ constexpr uint32_t decodeTensorCount =
     return false;
   }
 }
-// The lanes' shares a decode tensor holds for steps of up to `lanes` lanes: a
-// row tensor's storage rows (decodeStorageRows) in shares of kDecodeRows, and
-// each lane's of the others.
-[[nodiscard]] constexpr uint32_t decodeTensorLanes(DecodeTensor tensor, uint32_t lanes) noexcept {
-  return decodeRowTensor(tensor) ? decodeStorageRows(lanes) / kDecodeRows : lanes;
+// Whether a decode tensor holds the draft's rows its own projections run
+// over, a draft's block a lane (kDraftRows), which a draft step binds in the
+// lanes its plans store (draftStepLanes).
+[[nodiscard]] constexpr bool draftRowTensor(DecodeTensor tensor) noexcept {
+  switch (tensor) {
+  case DecodeTensor::DraftHidden0:
+  case DecodeTensor::DraftHidden1:
+  case DecodeTensor::DraftNormalized:
+  case DecodeTensor::DraftDynamic:
+  case DecodeTensor::DraftConvolved:
+  case DecodeTensor::DraftProposalQkv:
+  case DecodeTensor::DraftAttention:
+  case DecodeTensor::DraftProjected:
+  case DecodeTensor::DraftResidual:
+  case DecodeTensor::DraftIntermediate:
+  case DecodeTensor::DraftFinalHidden:
+  case DecodeTensor::SelectorHidden:
+    return true;
+  default:
+    return false;
+  }
 }
-// The lanes of the decode tensors a draft step of `lanes` lanes binds: its
-// rows, a draft's block a lane, as its own projections and the target's
-// vocabulary head store them, in whole tiles (ops::Linear::storageRows): on
-// some plans one lane's 8 rows take a 16-row tile, three lanes' 24 a 32-row
-// one and five to seven lanes' a 64-row one, two, four and eight lanes.
+// The lanes decode tensor `tensor` holds in an arena of `lanes` lanes whose
+// draft row tensors hold `draftLanes` (draftArenaLanes): a draft row
+// tensor's those, any other's the arena's.
+[[nodiscard]] constexpr uint32_t decodeTensorArenaLanes(DecodeTensor tensor, uint32_t lanes,
+                                                        uint32_t draftLanes) noexcept {
+  return draftRowTensor(tensor) ? draftLanes : lanes;
+}
+// The shares a decode tensor's slice of `lanes` lanes holds: a row tensor's
+// the storage rows of a step of that many lanes (stepStorageRows), in shares
+// of kDecodeRows rows that no lane owns, and any other's a share a lane, the
+// lane's own.
+[[nodiscard]] constexpr uint32_t decodeTensorShares(DecodeTensor tensor, uint32_t lanes) noexcept {
+  return decodeRowTensor(tensor) ? stepStorageRows(ExecutionLimits::stepRows(lanes)) / kDecodeRows : lanes;
+}
+// The lanes of the draft's row tensors a draft step of `lanes` lanes binds:
+// its rows, a draft's block a lane, as its own projections and the target's
+// vocabulary head store them, in whole tiles (ops::Linear::storageRows, and
+// over the head's passes ops::Linear::headStorageRows): on some plans one
+// lane's 8 rows take a 16-row tile, three lanes' 24 a 32-row one and five to
+// seven lanes' a 64-row one, two, four and eight lanes.
 // Padding rows read stale activations and write results no row reads.
 [[nodiscard]] uint32_t draftStepLanes(const RuntimeGeometry &geometry, const ops::ExecutionPlans &operators,
                                       uint32_t lanes);
-// The lanes the decode tensors of a runtime of `geometry` hold: the most a
-// draft step of up to its lanes binds (draftStepLanes), its lanes at least.
-[[nodiscard]] uint32_t decodeArenaLanes(const RuntimeGeometry &geometry, const ops::ExecutionPlans &operators);
+// The lanes the draft's row tensors of a runtime of `geometry` hold: the
+// most a draft step of up to its lanes binds (draftStepLanes), its lanes at
+// least. Every other decode tensor holds its lanes.
+[[nodiscard]] uint32_t draftArenaLanes(const RuntimeGeometry &geometry, const ops::ExecutionPlans &operators);
 // The target step tensors' shape of a runtime's decode steps: every lane's
 // rows, one chunk.
 [[nodiscard]] TargetRows decodeTargetRows(const RuntimeGeometry &geometry, const ops::ExecutionPlans &operators);
-
-// One slot of a state lane's decode tape (DecodeTensor::GdnTape): one step of
-// every GDN layer (ops::GdnTapeLane). A lane holds two, one per state parity.
-[[nodiscard]] uint64_t gdnTapeSlotBytes(const RuntimeGeometry &geometry) noexcept;
 
 [[nodiscard]] std::array<uint64_t, decodeTensorCount>
 decodeTensorBytes(const RuntimeGeometry &geometry,
@@ -836,8 +916,7 @@ decodeTensorBytes(const RuntimeGeometry &geometry,
                                           const ops::ExecutionPlans &operators);
 // The bytes the arena's PageTable tensor takes with `pages` tables a lane
 // (DecodeTensor::PageTable: one a page of a block), in whole host pages.
-[[nodiscard]] uint64_t decodePageTableBytes(const RuntimeGeometry &geometry, const ops::ExecutionPlans &operators,
-                                            uint32_t pages);
+[[nodiscard]] uint64_t decodePageTableBytes(const RuntimeGeometry &geometry, uint32_t pages);
 
 class DecodeArena final {
 public:
@@ -847,39 +926,35 @@ public:
         base_(backend_.allocateBuffer(decodeArenaBaseBytes(geometry_, operators), metal::BufferStorage::Shared,
                                       "qwen-shared-decode")),
         target_(backend_, base_, 0, geometry_.target, decodeTargetRows(geometry_, operators)),
-        held_(decodeArenaLanes(geometry_, operators)) {
-    if (held_ > kLaneCount)
-      throw std::logic_error("decode arena holds more lanes than its slices");
+        draftLanes_(draftArenaLanes(geometry_, operators)), buffers_{base_} {
     auto sizes = decodeTensorBytes(geometry_, operators);
     uint64_t cursor = TargetArena::bytes(geometry_.target, target_.shape());
-    for (uint32_t tensor = 0; tensor < sizes.size(); ++tensor) {
-      uint64_t stride = sizes[tensor];
-      offsets_[tensor] = cursor;
-      sizes_[tensor] = sizes[tensor];
-      const uint32_t shares = decodeTensorLanes(static_cast<DecodeTensor>(tensor), held_);
-      if (sizes[tensor]) {
-        for (uint32_t lane = 0; lane < shares; ++lane) {
-          tensors_[lane][tensor] = backend_.view(
-              base_, cursor + uint64_t{lane} * stride, sizes[tensor]);
-        }
-        for (uint32_t lanes = 1; lanes <= held_; ++lanes) {
-          slices_[lanes - 1][tensor] = backend_.view(
-              base_, cursor, uint64_t{decodeTensorLanes(static_cast<DecodeTensor>(tensor), lanes)} * stride);
-        }
-      }
+    for (uint32_t index = 0; index < sizes.size(); ++index) {
+      const auto tensor = static_cast<DecodeTensor>(index);
+      const uint64_t stride = sizes[index];
+      const uint32_t shares = decodeTensorShares(tensor, lanes(tensor));
+      offsets_[index] = cursor;
+      sizes_[index] = stride;
+      // An unused tensor's views are empty.
+      const auto view = [&](uint64_t offset, uint64_t bytes) {
+        return stride ? backend_.view(base_, offset, bytes) : metal::MetalBuffer{};
+      };
+      // A lane's own share of a tensor that is not a row tensor (get); a row
+      // tensor's rows are a step's (rows).
+      if (!decodeRowTensor(tensor))
+        for (uint32_t lane = 0; lane < shares; ++lane)
+          laneViews_[index].push_back(view(cursor + uint64_t{lane} * stride, stride));
+      for (uint32_t width = 1; width <= lanes(tensor); ++width)
+        slices_[index].push_back(view(cursor, uint64_t{decodeTensorShares(tensor, width)} * stride));
       cursor += alignUp(checkedMultiply(stride, shares, "decode tensor"));
     }
     if (cursor != decodeArenaBaseBytes(geometry_, operators))
       throw std::logic_error("decode arena mismatch");
-    // Sampled rows' draws return their arrival counts to zero; they start
-    // there.
-    const metal::MetalBuffer arrivals =
-        all(DecodeTensor::TargetVocabularyArrivals);
-    std::memset(arrivals.contents(), 0, arrivals.sizeBytes());
-
-    // Each scratch buffer takes whole host pages (decodeArenaBytes).
+    // Each scratch buffer takes whole host pages (decodeArenaBytes) and joins
+    // the arena's buffers.
     const auto allocate = [&](uint64_t bytes, metal::BufferStorage storage, const char *label) {
-      return bytes ? backend_.allocateBuffer(alignUp(bytes), storage, label) : metal::MetalBuffer{};
+      return bytes ? buffers_.emplace_back(backend_.allocateBuffer(alignUp(bytes), storage, label))
+                   : metal::MetalBuffer{};
     };
     gateScratch_ = allocate(gateScratchBytes(geometry_, operators), metal::BufferStorage::Private,
                             "qwen-gate-scratch");
@@ -895,32 +970,58 @@ public:
     linearScratch_.rotated = allocate(linearSize.rotated, metal::BufferStorage::Private, "linear-rotated");
     linearScratch_.loraDown = allocate(linearSize.loraDown, metal::BufferStorage::Private, "linear-lora-down");
     linearScratch_.loraRows = allocate(linearSize.loraRows, metal::BufferStorage::Private, "linear-lora-rows");
-    if (linearSize.counters)
-      std::memset(linearScratch_.counters.contents(), 0, linearSize.counters);
     bytes_ = decodeArenaBytes(geometry_, operators);
+    writeConstants();
+  }
+
+  // The arena's whole buffers, which the runtime's step scratch gives back
+  // and takes again (StepScratch): its base and every scratch buffer it
+  // allocated.
+  [[nodiscard]] const std::vector<metal::MetalBuffer> &buffers() const noexcept { return buffers_; }
+  // What a decode step finds in the arena before any writes there: at
+  // construction, and again once its memory came back (StepScratch).
+  void writeConstants() const {
+    // Sampled rows' draws return their arrival counts to zero; they start
+    // there.
+    const metal::MetalBuffer arrivals =
+        all(DecodeTensor::TargetVocabularyArrivals);
+    std::memset(arrivals.contents(), 0, arrivals.sizeBytes());
+    // Split projections return their counters to zero; they start there.
+    if (linearScratch_.counters)
+      std::memset(linearScratch_.counters.contents(), 0, linearScratch_.counters.sizeBytes());
   }
 
   // The lanes the arena holds (QwenTargetGeometry::lanes).
   [[nodiscard]] uint32_t lanes() const noexcept { return geometry_.target.lanes; }
+  // The lanes `tensor` holds, its slices' most (decodeTensorArenaLanes).
+  [[nodiscard]] uint32_t lanes(DecodeTensor tensor) const noexcept {
+    return decodeTensorArenaLanes(tensor, lanes(), draftLanes_);
+  }
 
+  // Lane `lane`'s own share of `tensor`, which is no row tensor
+  // (decodeRowTensor: a step's rows, which rows() gives).
   [[nodiscard]] metal::MetalBuffer get(uint32_t lane, DecodeTensor tensor) const {
-    if (lane >= geometry_.target.lanes)
+    if (decodeRowTensor(tensor))
+      throw std::invalid_argument("a decode row tensor holds no lane's own share");
+    const std::vector<metal::MetalBuffer> &views = laneViews_[static_cast<uint32_t>(tensor)];
+    if (lane >= views.size())
       throw std::out_of_range("invalid decode lane");
-    return tensors_[lane][static_cast<uint32_t>(tensor)];
+    return views[lane];
   }
 
   // The first `lanes` lanes of `tensor`, a view built with the arena: a
   // decode step binds dozens of these, so none allocates.
   [[nodiscard]] const metal::MetalBuffer &batchSlice(DecodeTensor tensor, uint32_t lanes) const {
-    if (!lanes || lanes > held_)
+    const std::vector<metal::MetalBuffer> &slices = slices_[static_cast<uint32_t>(tensor)];
+    if (!lanes || lanes > slices.size())
       throw std::out_of_range("invalid decode batch width");
     // Model-specific scratch is represented by an empty buffer.  The
     // selected target graph consumes either dense-FFN or MoE tensors, never
     // both, so no dummy allocation is needed for the inactive operator.
-    return slices_[lanes - 1][static_cast<uint32_t>(tensor)];
+    return slices[lanes - 1];
   }
-  // A tensor's slice of every lane the arena holds.
-  [[nodiscard]] metal::MetalBuffer all(DecodeTensor tensor) const { return batchSlice(tensor, geometry_.target.lanes); }
+  // A tensor's slice of every lane it holds.
+  [[nodiscard]] metal::MetalBuffer all(DecodeTensor tensor) const { return batchSlice(tensor, lanes(tensor)); }
 
   // The target step tensors of the lanes' rows.
   [[nodiscard]] const TargetArena &target() const noexcept { return target_; }
@@ -959,20 +1060,12 @@ public:
     // present), over a step's rows, and the always-dense DFlash draft, over
     // its block's. Sparse target FFNs use their own route-major arena tensors,
     // but must not remove the draft's scratch.
-    const uint64_t draft = operators.gateUpWorkspace({geometry.draft.intermediateSize, geometry.draft.hiddenSize},
-                                                     geometry.target.lanes * kDraftRows);
+    const uint64_t draft = operators.draftLinear().gateUpWorkspace(
+        {geometry.draft.intermediateSize, geometry.draft.hiddenSize}, geometry.target.lanes * kDraftRows);
     uint64_t target = 0;
     for (const auto &p : geometry.target.gateUpProjections)
-      target = std::max(target, operators.gateUpWorkspace(p, geometry.target.stepRows()));
+      target = std::max(target, operators.decodeLinear().gateUpWorkspace(p, geometry.target.stepRows()));
     return std::max(target, draft);
-  }
-
-  // The offset in all(DecodeTensor::GdnTape) of state
-  // lane `stateLane`'s tape slot of parity `parity`.
-  [[nodiscard]] uint64_t gdnTapeSlot(uint32_t stateLane, uint32_t parity) const {
-    if (stateLane >= geometry_.target.lanes || parity > 1)
-      throw std::out_of_range("invalid GDN tape slot");
-    return (uint64_t{stateLane} * 2 + parity) * gdnTapeSlotBytes(geometry_);
   }
 
   [[nodiscard]] uint64_t bytes() const noexcept { return bytes_; }
@@ -992,14 +1085,15 @@ private:
   RuntimeGeometry geometry_;
   metal::MetalBuffer base_;
   TargetArena target_;
-  // The lanes its tensors hold (decodeArenaLanes).
-  uint32_t held_ = 0;
-  std::array<std::array<metal::MetalBuffer, decodeTensorCount>, kLaneCount> tensors_{};
-  // slices_[lanes - 1][tensor]: batchSlice's views, empty for an unused
-  // tensor.
-  std::array<std::array<metal::MetalBuffer, decodeTensorCount>, kLaneCount> slices_{};
+  // The lanes the draft's row tensors hold (draftArenaLanes).
+  uint32_t draftLanes_ = 0;
+  // laneViews_[tensor][lane]: get's views, none of a row tensor;
+  // slices_[tensor][lanes - 1]: batchSlice's views.
+  std::array<std::vector<metal::MetalBuffer>, decodeTensorCount> laneViews_{};
+  std::array<std::vector<metal::MetalBuffer>, decodeTensorCount> slices_{};
   std::array<uint64_t, decodeTensorCount> offsets_{};
   std::array<uint64_t, decodeTensorCount> sizes_{};
+  std::vector<metal::MetalBuffer> buffers_;
   metal::MetalBuffer gateScratch_;
   ops::LinearScratch linearScratch_;
   uint64_t bytes_ = 0;

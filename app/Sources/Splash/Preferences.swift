@@ -187,13 +187,28 @@ struct ServeSettings: Equatable {
     static func memoryLimits(memory: Int) -> [Int] {
         [8, 12, 16, 24, 32, 48, 64, 96, 128, 192, 256, 384].filter { $0 < memory }
     }
+
+    /// The concurrency limits the menu offers on a Mac with `memory` GB besides the default's 4:
+    /// 32 and 64 only past 36 GB, as every lane takes memory. A start holds each lane's share of the
+    /// decode arena whether it runs a request or not (its logits, masks and tables), and a running
+    /// request its lane's state, its cells' recurrent-state tapes among it. A model running says
+    /// how many its memory runs at typical contexts (`Server.Concurrency`).
+    static func concurrencyLimits(memory: Int) -> [Int] {
+        [1, 2, 8, 16, 32, 64].filter { $0 <= 16 || memory > 36 }
+    }
+
+    /// The requests `splash serve` runs at once by default and at the most
+    /// (`--max-concurrent-requests`), and the fewest its automatic `--queue-size` admits.
+    static let defaultConcurrentRequests = 4
+    static let mostConcurrentRequests = 64
+    static let leastQueueSize = 32
 }
 
 /// A `splash serve` option the Server screen offers: its flag, its words, its part of the screen,
 /// and how its value is chosen. `all` holds every option `splash serve` takes but those the app
 /// sets itself (`--model`, `--model-dir`, `--offline`), those of one model rather than every
 /// start (`--revision`, `--draft-model`, `--draft-revision`, `--mmproj`, `--lora`, `--chat-template-file`)
-/// and `--reasoning-effort` and `--ple-file-cache`, left to the command line. `--loop-adapter`
+/// and `--reasoning-effort`, left to the command line. `--loop-adapter`
 /// takes the adapters of Looped-Qwen4-35B-A3B's repository, which only Qwen4-35B-A3B runs and a
 /// start fetches before the server starts offline (`Server`).
 struct LaunchOption: Identifiable, Sendable {
@@ -282,12 +297,15 @@ struct LaunchOption: Identifiable, Sendable {
     /// What `splash serve` takes for `value`: the option, its value, or nothing.
     func arguments(_ value: String?) -> [String] {
         guard let value else { return [] }
+        let items: [String]
         switch kind {
         case .toggle: return value == "true" ? [flag] : []
-        case .text(_, list: true): return Self.items(value).flatMap { [flag, $0] }
-        case .choice, .text, .folder: return [flag, value]
+        case .text(_, list: true): items = Self.items(value)
+        case .choice, .text, .folder: items = [value]
         case .secret: return []
         }
+        // argparse reads a separate value starting with a dash as another option.
+        return items.flatMap { $0.hasPrefix("-") ? ["\(flag)=\($0)"] : [flag, $0] }
     }
 
     /// The choices its menu offers for a model of `family`: those its models take, but the one
@@ -369,8 +387,8 @@ struct ModelFamily: Decodable, Equatable, Sendable {
     /// with; nil for a family not known, whose models take int8 and bf16.
     var kvFormats: [String]?
 
-    // Loop can trigger a download. Offer it only after identifying a compatible family.
-    static let unknown = ModelFamily(unusable: ["--loop-adapter"])
+    // Offer the Loop download and file caches only after identifying a compatible family.
+    static let unknown = ModelFamily(unusable: ["--loop-adapter", "--expert-file-cache", "--ple-file-cache"])
 
     enum CodingKeys: String, CodingKey {
         case formerDrafts = "former_drafts"
@@ -478,7 +496,7 @@ extension LaunchOption {
                                         title: { Int($0).map(ContextLength.title) ?? $0 }))),
         LaunchOption(
             flag: "--max-memory", title: "Memory limit",
-            help: "The most memory the model may use, to leave room for other apps. Auto gives it what this Mac can.",
+            help: "Limits Metal memory for weights, the KV cache and computation. Auto sets a budget for this Mac. The server, media processing and macOS file caches can use additional memory.",
             section: .main,
             kind: .choice(standard: "Auto", choices: ServeSettings.memoryLimits(memory: Catalog.memory).map { ("\($0)G", "\($0) GB") },
                           custom: Value(prompt: "40", message: "Gigabytes, a whole number. This Mac has \(Catalog.memory) GB.",
@@ -488,7 +506,10 @@ extension LaunchOption {
             flag: "--max-concurrent-requests", title: "Max concurrent requests",
             help: "How many requests can run at once. Higher limits use more memory and can leave less room for context.",
             section: .main,
-            kind: .choice(standard: "4", choices: [1, 2, 3, 5, 6, 7, 8].map { (String($0), String($0)) }, custom: nil)),
+            kind: .choice(standard: String(ServeSettings.defaultConcurrentRequests),
+                          choices: ServeSettings.concurrencyLimits(memory: Catalog.memory).map { (String($0), String($0)) },
+                          custom: Value(prompt: "12", message: "A whole number, 1 to \(ServeSettings.mostConcurrentRequests).",
+                                        parse: whole(upTo: ServeSettings.mostConcurrentRequests)))),
         LaunchOption(
             flag: "--gpu-share", title: "Energy Mode",
             help: "Balanced and Power Saver use less GPU time to save power, but replies take longer. Changes apply immediately.",
@@ -517,12 +538,13 @@ extension LaunchOption {
             section: .memory, kind: .choice(standard: "Original", choices: [("auto", "Auto")], custom: nil)),
         LaunchOption(
             flag: "--kv-format", title: "KV cache",
-            help: "How the model keeps what it has read in memory. 16-bit takes twice the memory. 4-bit is for Qwen4-35B-A3B, which was trained with it, and takes a little over half.",
+            help: "How the model keeps what it has read in memory. 16-bit takes twice the memory. Where available, 4-bit saves memory on long conversations. Muse Glimmer keeps its sliding windows in 16 bits.",
             section: .memory,
-            kind: .choice(standard: "8-bit", choices: [("bf16", "16-bit"), ("nvfp4", "4-bit")], custom: nil)),
+            kind: .choice(standard: "8-bit", choices: [("bf16", "16-bit"), ("nvfp4", "4-bit"), ("q4_gs32_zpf16", "4-bit")],
+                          custom: nil)),
         LaunchOption(
             flag: "--state-format", title: "Active state precision",
-            help: "Precision of recurrent states for requests in progress. Using 16 bits halves their memory use.",
+            help: "Precision of recurrent states for requests in progress. Using 16 bits halves their memory use, so more requests can run at once.",
             section: .memory, kind: .choice(standard: "32-bit", choices: [("bf16", "16-bit")], custom: nil)),
         LaunchOption(
             flag: "--cached-states", title: "Cached state precision",
@@ -530,12 +552,22 @@ extension LaunchOption {
             section: .memory, kind: .choice(standard: "8-bit", choices: [("exact", "Exact")], custom: nil)),
         LaunchOption(
             flag: "--expert-memory", title: "Expert cache",
-            help: "MoE expert weights kept in memory; the others are read from the SSD as needed. Auto gives them what the context leaves. All keeps every expert in memory.",
+            help: "Sets how much of the memory budget holds MoE experts. Auto uses what’s left after context. All keeps every expert in memory.",
             section: .memory, kind: .choice(standard: "Auto", choices: [("off", "All")], custom: size(example: "16G"))),
+        LaunchOption(
+            flag: "--expert-file-cache", title: "Expert file cache",
+            help: "Caching expert weights during generation can speed up repeated SSD reads. \(fileCacheMemory)",
+            section: .memory, kind: .choice(standard: "Off", choices: [("on", "On")], custom: nil),
+            requires: [Requirement("Choose Auto or a size for “Expert cache”.") { $0["--expert-memory"] != "off" }]),
         LaunchOption(
             flag: "--ple-memory", title: "PLE table",
             help: "Memory for the per-layer n-gram embedding table of Qwen3.8-Flash-Next and Qwen4-35B-A3B; the rest is read from the SSD. All loads the whole table: 11.5 GB for Qwen4-35B-A3B's 4-bit GGUF, 28.8 GB for Flash-Next's.",
             section: .memory, kind: .choice(standard: "Auto", choices: [("off", "All")], custom: size(example: "2G"))),
+        LaunchOption(
+            flag: "--ple-file-cache", title: "PLE file cache",
+            help: "Caching PLE rows can speed up repeated SSD reads. Auto uses it for eligible MLX models on Macs with at least 48 GB when memory allows. \(fileCacheMemory)",
+            section: .memory, kind: .choice(standard: "Auto", choices: [("on", "On"), ("off", "Off")], custom: nil),
+            requires: [Requirement("Choose Auto or a size for “PLE table”.") { $0["--ple-memory"] != "off" }]),
         LaunchOption(
             flag: "--sparse-kv-memory", title: "Sparse KV cache",
             help: "Memory for the sparse-attention KV blocks Qwen3.8-Flash-Next and Qwen4-35B-A3B read back from the SSD; never below its floor.",
@@ -659,7 +691,7 @@ extension LaunchOption {
             help: "Limit how many tokens the model can spend thinking unless the request specifies its own limit.",
             section: .api,
             kind: .choice(standard: "No Limit", choices: [], custom: Value(prompt: "4096", message: "Tokens, a whole number.",
-                                                                          parse: whole))),
+                                                                          parse: whole()))),
         LaunchOption(
             flag: "--thinking-end-text", title: "Thinking cutoff text",
             help: "Text inserted at the thinking token limit. End with </think> and include no other special tokens.",
@@ -710,7 +742,9 @@ extension LaunchOption {
             flag: "--queue-size", title: "Max total requests",
             help: "Counts both running and waiting requests. Additional requests are rejected.",
             section: .requests,
-            kind: .choice(standard: "32", choices: [], custom: Value(prompt: "64", message: "A whole number.", parse: whole))),
+            kind: .choice(standard: "Auto", choices: [],
+                          custom: Value(prompt: "64", message: "A whole number; the server raises one below Max concurrent requests to them. Auto is twice those, at least \(ServeSettings.leastQueueSize).",
+                                        parse: whole()))),
         LaunchOption(
             flag: "--max-request-size", title: "Request size",
             help: "The largest request body, images and PDFs included.",
@@ -720,7 +754,7 @@ extension LaunchOption {
             help: "The most pixels an image is resized to, 65,536 to 4,194,304.",
             section: .requests,
             kind: .choice(standard: "4,194,304", choices: [], custom: Value(prompt: "1048576", message: "Pixels, 65,536 to 4,194,304.",
-                                                                           parse: whole)),
+                                                                           parse: whole())),
             requires: [Requirement("Turn off “Text only” to enable vision.") { !$0.textOnly }]),
         LaunchOption(
             flag: "--decode-share", title: "Decode-to-prefill time ratio",
@@ -729,10 +763,18 @@ extension LaunchOption {
             kind: .choice(standard: "0.5", choices: [], custom: Value(prompt: "1", message: "A number, 0 or more.",
                                                                      parse: { Double($0).flatMap { $0 >= 0 ? String($0) : nil } }))),
         LaunchOption(
+            flag: "--decode-gap", title: "Prompt step time",
+            help: "How long each step of a new prompt takes while other answers generate, and the longest each generation step between them may take. Their output pauses for about one of each, longer on a slow model or deep in a long conversation, where the smallest prompt step takes more: 512 tokens, or the Neural Engine’s smallest step where that is larger. Lower keeps output smoother, slows long prompts and generates fewer tokens a step beside them.",
+            section: .requests,
+            kind: .choice(standard: "\(DecodeGap.standard) ms", choices: [], custom: Value(prompt: "250", message: "Milliseconds, 1 to \(DecodeGap.most.formatted()).",
+                                                                        parse: whole(upTo: DecodeGap.most), title: { "\($0) ms" }))),
+        LaunchOption(
             flag: "--allow-idle-sleep", title: "Keep Mac awake while answering",
             help: "The Mac doesn’t sleep in the middle of an answer; the display still may.",
             section: .requests, kind: .toggle(on: false)),
     ]
+
+    private static let fileCacheMemory = "macOS uses reclaimable memory outside “Memory limit” for this cache, which can leave less for other apps."
 
     /// What the options of the SSD cache need: the cache itself.
     private static let ssdCache = Requirement("Turn on the SSD cache by choosing a size.") { $0["--max-cache-disk"] != "0" }
@@ -772,7 +814,10 @@ extension LaunchOption {
         return !pairs.isEmpty && valid ? pairs.joined(separator: ", ") : nil
     }
 
-    private static let whole: @Sendable (String) -> String? = { Int($0.trimmingCharacters(in: .whitespaces)).flatMap { $0 > 0 ? String($0) : nil } }
+    /// A whole number typed in, from 1 to `most`.
+    private static func whole(upTo most: Int = .max) -> @Sendable (String) -> String? {
+        { Int($0.trimmingCharacters(in: .whitespaces)).flatMap { (1...most).contains($0) ? String($0) : nil } }
+    }
 }
 
 /// The sampling settings of `--sampling-default`, which the Server page shows a field each: what a
@@ -862,6 +907,14 @@ enum GpuShare {
 enum HistorySpacing {
     static let standard = 8192
     static let floor = 4096
+}
+
+/// The decode gap targets `--decode-gap` takes, in milliseconds: `splash serve`'s default,
+/// serve_options.py's DEFAULT_DECODE_GAP_MS, and the longest, the engine's loop-stall budget,
+/// server/protocol.py's SUPERVISION.loop_stall_ms, which a test holds these to.
+enum DecodeGap {
+    static let standard = 500
+    static let most = 30_000
 }
 
 /// How long a model's context may grow, in tokens, as `--max-context` takes it; the server fits
