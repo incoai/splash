@@ -246,7 +246,8 @@ closed, the app then running from the menu bar's item alone, the icon coming
 back with the window, as the panel's Open rows bring it forward; **Start
 Server on Startup**, off by default, starts the server with the model picked as
 the app opens; and **Hide Window on Startup**, off by default, opens the app
-without its window, which the menu bar's panel opens. Its
+without its window, which the menu bar's panel opens, the panel hiding where
+a row chose, as a menu hides. Its
 icon is `app/AppIcon.icon`, an Icon Composer document
 `actool` compiles, which needs the full Xcode; its mark, three arcs of water
 springing from a rippled surface, is the menu bar's too (`SplashMark`), and the
