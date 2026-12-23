@@ -22,9 +22,7 @@ uint32_t tilesUp(uint32_t rows) noexcept { return (rows + kTileRows - 1) / kTile
 uint32_t tilesDown(uint32_t rows, uint32_t remaining) noexcept {
   return rows < remaining ? rows / kTileRows * kTileRows : rows;
 }
-// How long a request waits behind a higher priority before it moves up one; each move costs that work a command.
-constexpr double kStarvationMilliseconds = 10'000.0;
-
+// A command excludes at most the lanes of a full batch: a linear search.
 bool listed(std::span<const uint64_t> ids, uint64_t id) noexcept {
   return std::find(ids.begin(), ids.end(), id) != ids.end();
 }
@@ -53,6 +51,8 @@ Scheduler::Scheduler(SchedulerConfig config, const model::CommandLimits &limits,
     throw std::invalid_argument("decode share must be nonnegative and finite");
   if (!std::isfinite(config_.decodeGapMilliseconds) || config_.decodeGapMilliseconds <= 0.0)
     throw std::invalid_argument("the decode gap target must be positive and finite");
+  if (!std::isfinite(config_.starvationMilliseconds) || config_.starvationMilliseconds <= 0.0)
+    throw std::invalid_argument("the starvation interval must be positive and finite");
   if (!(config_.longPromptShare > 0.0 && config_.longPromptShare <= 1.0))
     throw std::invalid_argument("the long-prompt share must be above none and at most all");
   if (!limits_.commandRows || !limits_.layers)
@@ -89,7 +89,7 @@ void Scheduler::promoteStarved(double now, const PassProgress *passes) {
       continue;
     const bool below = served && *served < request.spec.priority;
     request.starved = request.starved ? *request.starved + (below ? elapsed : 0.0) : 0.0;
-    if (*request.starved < kStarvationMilliseconds)
+    if (*request.starved < config_.starvationMilliseconds)
       continue;
     if (passes && itemOf(passes->plan.items, id))
       promoteCommand = true;
