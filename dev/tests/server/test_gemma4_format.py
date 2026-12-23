@@ -185,15 +185,91 @@ class GemmaCallTests(unittest.TestCase):
             [{"city": "Paris", "days": 3}, {"code": "print(1)\n"}, {}],
         )
 
-    def test_an_undeclared_call_is_returned_and_an_unreadable_one_is_text(self):
+    def test_an_undeclared_call_is_returned_and_an_unreadable_one_has_no_arguments(self):
         # A call of a tool the request did not declare is returned, as in
-        # every dialect (test_returned_calls).
+        # every dialect (test_returned_calls). Arguments that do not read are
+        # {}, which the client refuses and the model corrects: text in the
+        # call's place would end the agent's turn.
         content, calls, _ = project("x <|tool_call>call:nope{a:1}<tool_call|> y", 4)
         self.assertEqual([call["function"]["name"] for call in calls], ["nope"])
         text = "<|tool_call>call:weather{city:Paris}<tool_call|>"
         content, calls, _ = project("x " + text + " y", 4)
-        self.assertEqual(calls, [])
-        self.assertEqual(content, "x " + text + " y")
+        self.assertEqual(content, "x  y")
+        self.assertEqual(
+            [(c["function"]["name"], c["function"]["arguments"]) for c in calls],
+            [("weather", "{}")],
+        )
+
+    def test_near_calls_gemma_writes_are_recovered(self):
+        # Shapes Gemma 4 26B-A4B wrote in agent loops (2026-12-11..15), each
+        # of which a loop got back as text, ending its turn.
+        cases = (
+            # JSON's quotes and escapes around a string.
+            ('run{code: "say \\"hi\\""}', "run", {"code": 'say "hi"'}),
+            ('run{"code":"x"}', "run", {"code": "x"}),
+            # Arguments wrapped in parentheses.
+            ('run({code: "x"})', "run", {"code": "x"}),
+            # A string closed by a backtick instead of the quote token.
+            (f'run{{code:{Q}tool set a="b c"`}}', "run", {"code": 'tool set a="b c"'}),
+            (f"run{{code:{Q}tool --grep `a|b`}}", "run", {"code": "tool --grep `a|b`"}),
+            (f'run{{code:{Q}tool r4 "x"`\n', "run", {"code": 'tool r4 "x"'}),
+            # A command line written as the call's name.
+            (f'tool search "a b" -n 10{Q}}}', "tool", {}),
+            ("tool search 'a' -n 5\n", "tool", {}),
+            ("tool.py show X1", "tool.py", {}),
+            # Arguments that are no object at all.
+            ("run{code:<code>x</code>}", "run", {}),
+            (f"run:code:{Q}x{Q}}}", "run", {}),
+        )
+        for body, name, arguments in cases:
+            for size in (None, 3):
+                with self.subTest(body=body, size=size):
+                    text = "<|tool_call>call:" + body + "<tool_call|>"
+                    content, calls, _ = project("Go." + text, size)
+                    self.assertEqual(content, "Go.")
+                    self.assertEqual(
+                        [
+                            (c["function"]["name"], json.loads(c["function"]["arguments"]))
+                            for c in calls
+                        ],
+                        [(name, arguments)],
+                    )
+
+    def test_a_call_the_output_ends_without_its_close_is_read(self):
+        content, calls, _ = project(f'<|tool_call>call:tool search "a" -n 10\n{Q}', 4)
+        self.assertEqual((content, [c["function"]["name"] for c in calls]), ("", ["tool"]))
+        content, calls, _ = project(f"<|tool_call>call:run{{code:{Q}x{Q}}}", 4)
+        self.assertEqual(json.loads(calls[0]["function"]["arguments"]), {"code": "x"})
+
+    def test_a_corrected_call_after_a_broken_one_is_its_own(self):
+        # Gemma 4 opens a call again, inside the first, when it corrects one.
+        text = (
+            '<|tool_call>call:tool search "a" -n 10\n<channel|>'
+            f"<|tool_call>call:run{{code:{Q}tool search a{Q}}}<tool_call|>"
+        )
+        for size in (None, 1, 5):
+            with self.subTest(size=size):
+                content, calls, _ = project(text, size, streaming=True)
+                self.assertEqual(content, "")
+                self.assertEqual(
+                    [
+                        (c["function"]["name"], json.loads(c["function"]["arguments"]))
+                        for c in calls
+                    ],
+                    [("tool", {}), ("run", {"code": "tool search a"})],
+                )
+
+    def test_a_call_tag_inside_a_valid_call_s_string_stays_in_it(self):
+        text = f"<|tool_call>call:run{{code:{Q}a <|tool_call>call:b{Q}}}<tool_call|>"
+        content, calls, _ = project(text, 4)
+        self.assertEqual(
+            json.loads(calls[0]["function"]["arguments"]),
+            {"code": "a <|tool_call>call:b"},
+        )
+
+    def test_a_call_opening_with_no_name_is_text(self):
+        text = "x <|tool_call>call:{a:1}<tool_call|>"
+        self.assertEqual(project(text, 4)[:2], (text, []))
 
     def test_a_cut_call_is_not_a_call(self):
         content, calls, _ = project("Hi" + self.CALL[:30], 3, incomplete=True)
