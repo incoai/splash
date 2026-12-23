@@ -494,12 +494,16 @@ template <> struct GlimmerParity<GlimmerIQ2XXS> {
   static constant constexpr bool value = true;
 };
 // Stage words a simdgroup: the 32 columns' two block coefficients, and the mins' halves (4 words a column) and
-// factors; GlimmerParity's coefficients twice; Q2_K's d, sc, 16 mins' halves (8 words a column) and factors.
+// factors; GlimmerParity's coefficients twice; Q3_K's -d and 16 sc (4 words) a column; Q2_K's d, four raw scale words
+// (sc low nibbles, mn high) and -dmin a column.
 template <class D> struct GlimmerStage {
   static constant constexpr uint words = D::Mins ? 224 : GlimmerParity<D>::value ? 128 : 64;
 };
+template <> struct GlimmerStage<GlimmerQ3K> {
+  static constant constexpr uint words = 160;
+};
 template <> struct GlimmerStage<GlimmerQ2K> {
-  static constant constexpr uint words = 352;
+  static constant constexpr uint words = 192;
 };
 #define GLIMMER_KQ_STAGE_WORDS(D) GlimmerStage<D>::words
 
@@ -655,8 +659,12 @@ inline void glimmer_kq_tile(device const char *codes, device const float2 *scale
     }
 }
 
-// Q3_K's walk (GlimmerQ3K): each lane stages its column's -d and the four sc of the group's sub-blocks in `stage`
-// (64 words), the 64-input group's two K32 products chain and fold once.
+// Q3_K's walk (GlimmerQ3K): each lane stages its column's -d and the 16 sc of its superblock in `stage` (160 words)
+// once a superblock, from the header it loaded in the last step of the superblock before, beside its matmuls; the
+// 64-input group's two K32 products chain and fold once, with the rows' scales loaded in the group's last step too.
+// Against staging the group's -d and four sc each group from a header loaded there, 3.1% less time at 2048 rows and
+// 2.9% at 512 (64-core M5 Ultra); staged once a superblock from a header loaded where it is staged, 13% more, and the
+// header loaded a step or a group earlier gained less. The same products in the same order, so the same bits.
 template <GgufEpilogue Ep, class Out>
 inline void glimmer_q3k_tile(device const char *codes, device const float2 *scales, device const uchar *w0,
                              device const uchar *w1, device const uchar *meta, device Out *output,
@@ -680,19 +688,21 @@ inline void glimmer_q3k_tile(device const char *codes, device const float2 *scal
   device const uint4 *left = (device const uint4 *)codes + rows * 128 + xy.y + 8 * x;
   device const uint4 *scale = (device const uint4 *)scales + rows * 16 + xy.y;
   device const ushort *low = (device const ushort *)w0;
+  device const uint4 *headers = (device const uint4 *)meta;
   threadgroup const float4 *fold = (threadgroup const float4 *)stage;
-  threadgroup const uint *subscales = stage + 32;
+  uint4 header = groups ? headers[glimmer_record(col + lane, 0, k / 256)] : uint4(0);
   float sums[2][16] = {};
   for (uint g = 0; g < groups; ++g) {
-    const float4 sa = as_type<float4>(scale[ulong(g) * 16]);
     const ulong record = base + ulong(2 * g) * T;
-    {
-      const uint4 header = ((device const uint4 *)meta)[glimmer_record(col + lane, g / 4, k / 256)];
+    if (g % 4 == 0) {
       simdgroup_barrier(mem_flags::mem_threadgroup);
       stage[lane] = as_type<uint>(-float(as_type<half>(ushort(header.x))));
-      stage[32 + lane] = glimmer_q3_scales(header, g % 4);
+#pragma unroll
+      for (uint c = 0; c < 4; ++c) stage[32 + 32 * c + lane] = glimmer_q3_scales(header, c);
       simdgroup_barrier(mem_flags::mem_threadgroup);
     }
+    threadgroup const uint *subscales = stage + 32 + 32 * (g % 4);
+    float4 sa;
 #pragma unroll
     for (int h = 0; h < 2; ++h) {
       const ulong rec = record + h * T + xy.y;
@@ -714,6 +724,10 @@ inline void glimmer_q3k_tile(device const char *codes, device const float2 *scal
 #pragma unroll
           for (int i = 0; i < 4; ++i) b[16 * u + 4 * j + i] = v[i];
         }
+      }
+      if (h) {
+        sa = as_type<float4>(scale[ulong(g) * 16]);
+        if (g % 4 == 3 && g + 1 < groups) header = headers[glimmer_record(col + lane, (g + 1) / 4, k / 256)];
       }
 #pragma unroll
       for (int f = 0; f < 2; ++f) {
@@ -753,8 +767,12 @@ inline void glimmer_q3k_tile(device const char *codes, device const float2 *scal
     }
 }
 
-// Q2_K's walk (GlimmerQ2K): each lane stages its column's d and the group's four sc (and at a superblock's last group
-// its 16 mn as halves and -dmin) in `stage` (352 words); `sixteens` the rows' 16-input code sums.
+// Q2_K's walk (GlimmerQ2K): each lane stages its column's d, its superblock's four scale words as they are (sc the low
+// nibbles, mn the high) and -dmin in `stage` (192 words) once a superblock, and the lanes take the sc and mn they need
+// from those words; `sixteens` the rows' 16-input code sums. Against staging d and the group's sc each group and the
+// mn as halves at a superblock's last group, 1.0% less time at 2048 rows and 0.9% at 512 (64-core M5 Ultra); loaded
+// a superblock ahead the same, the rows' scales or the mins' sums loaded in the last step 2-10% more. The same
+// products in the same order, so the same bits.
 template <GgufEpilogue Ep, class Out>
 inline void glimmer_q2k_tile(device const char *codes, device const float2 *scales, device const uint *sixteens,
                              device const uchar *w0, device const uchar *meta, device Out *output,
@@ -790,35 +808,33 @@ inline void glimmer_q2k_tile(device const char *codes, device const float2 *scal
   device const ushort *low = (device const ushort *)w0;
   device const uint *m = (device const uint *)meta;
   threadgroup const float4 *fold = (threadgroup const float4 *)stage;
-  threadgroup uint *subscales = stage + 32, *mins = stage + 64;
-  threadgroup const float4 *factors = (threadgroup const float4 *)(stage + 320);
+  threadgroup const uint *raw = stage + 32;
+  threadgroup const float4 *factors = (threadgroup const float4 *)(stage + 160);
   float sums[2][16] = {};
   for (uint g = 0; g < groups; ++g) {
     const float4 sa = as_type<float4>(scale[ulong(g) * 16]);
-    const ulong record = base + ulong(2 * g) * T, unit = glimmer_record(col + lane, g / 4, k / 256) * 5;
-    {
+    const ulong record = base + ulong(2 * g) * T;
+    if (g % 4 == 0) {
+      const ulong unit = glimmer_record(col + lane, g / 4, k / 256) * 5;
       const uint dm = m[unit];
+      uint own[4];
+#pragma unroll
+      for (uint w = 0; w < 4; ++w) own[w] = m[unit + 1 + w];
       simdgroup_barrier(mem_flags::mem_threadgroup);
       stage[lane] = as_type<uint>(float(as_type<half>(ushort(dm))));
-      subscales[lane] = m[unit + 1 + g % 4] & 0x0F0F0F0Fu;
-      if (g % 4 == 3) {
 #pragma unroll
-        for (uint w = 0; w < 4; ++w) {
-          const uint mn = (m[unit + 1 + w] >> 4) & 0x0F0F0F0Fu;
-          mins[lane * 8 + 2 * w] = as_type<uint>(half2(half(mn & 0xFF), half((mn >> 8) & 0xFF)));
-          mins[lane * 8 + 2 * w + 1] = as_type<uint>(half2(half((mn >> 16) & 0xFF), half(mn >> 24)));
-        }
-        stage[320 + lane] = as_type<uint>(-float(as_type<half>(ushort(dm >> 16))));
-      }
+      for (uint w = 0; w < 4; ++w) stage[32 + 32 * w + lane] = own[w];
+      stage[160 + lane] = as_type<uint>(-float(as_type<half>(ushort(dm >> 16))));
       simdgroup_barrier(mem_flags::mem_threadgroup);
     }
+    threadgroup const uint *subscales = raw + 32 * (g % 4);
 #pragma unroll
     for (int h = 0; h < 2; ++h) {
       const ulong rec = record + h * T + xy.y;
       uint2 weights[4];
 #pragma unroll
       for (int j = 0; j < 4; ++j) {
-        const uint bits = low[(rec + 8 * j) * 4 + x], sc = subscales[xy.y + 8 * j] >> (16 * h);
+        const uint bits = low[(rec + 8 * j) * 4 + x], sc = (subscales[xy.y + 8 * j] & 0x0F0F0F0Fu) >> (16 * h);
         weights[j] = uint2(glimmer_q3_bytes(bits & 0xFF, 0) * (sc & 0xFF), glimmer_q3_bytes(bits >> 8, 0) * ((sc >> 8) & 0xFF));
       }
       uint4 words[2];
@@ -869,7 +885,8 @@ inline void glimmer_q2k_tile(device const char *codes, device const float2 *scal
       for (int pass = 0; pass < 2; ++pass) {
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
-          const half4 v = as_type<half4>(((threadgroup const uint2 *)mins)[(xy.y + 8 * j) * 4 + 2 * pass + (x & 1)]);
+          const uint mn = (raw[32 * (2 * pass + (x & 1)) + xy.y + 8 * j] >> 4) & 0x0F0F0F0Fu;
+          const half4 v = half4(half(mn & 0xFF), half((mn >> 8) & 0xFF), half((mn >> 16) & 0xFF), half(mn >> 24));
 #pragma unroll
           for (int i = 0; i < 4; ++i) hb[4 * j + i] = v[i];
         }
