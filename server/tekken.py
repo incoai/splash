@@ -23,7 +23,7 @@ from tokenizers import Tokenizer, decoders, models
 from .chat_format import TEKKEN
 from .chat_messages import media_urls
 from .errors import APIError, remaining_request_time
-from .frontend import RenderedPrompt, _head_tokens
+from .frontend import Prompt, RenderedPrompt, _head_tokens
 
 
 def _placeholder(_chunk):
@@ -170,6 +170,12 @@ class Tekken:
 
     def status(self):
         return {"name": self.describe()}
+
+    def render_unthinking(self, messages, deadline):
+        """The prompt of a chat request with these text messages alone and
+        effort none."""
+        prompt = Prompt(messages, None, None, None, "none")
+        return self.render(prompt, deadline, self._turn_openings, True, [])
 
     def render(self, prompt, deadline, turn_openings, add_generation_prompt, images):
         effort = prompt.template_effort or prompt.reasoning_effort or "none"

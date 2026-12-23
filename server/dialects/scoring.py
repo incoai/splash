@@ -40,8 +40,10 @@ import string
 import weakref
 from array import array
 from dataclasses import dataclass
+from functools import partial
 
 from .. import request_fields
+from ..chat_format import TEKKEN
 from ..chat_templates import render_chat_template, template_options
 from ..errors import (
     APIError,
@@ -204,15 +206,10 @@ def encode_prompt(
     tokenized, each surrogate code point as U+FFFD: the one text its tokens,
     the slot checks and its digest read.
 
-    As SemIf's semif_phase1.direct.encode_prompt: each slot label must be
-    one exact round-trip token, and appending it to the rendered prompt must
-    extend the token ids by exactly that token. A label can change only the
-    tokens after the prompt's last message boundary, which encodes on its
-    own (PromptTokenizer.split), so only that end is encoded with each
-    label, the whole prompt where the tokenizer has no such boundary.
-    `admit` receives the prompt token count before that pass and
-    `checkpoint` runs once per slot inside it; either may raise to abandon
-    preparation.
+    A label can change only the tokens after the prompt's last message
+    boundary, which encodes on its own (PromptTokenizer.split), so only that
+    end is encoded with each label (_verified_slots), the whole prompt where
+    the tokenizer has no such boundary.
 
     The messages hold what the request sent, so the template renders them
     quoted and the prompt encodes by its marks (PromptTokenizer): evidence
@@ -241,7 +238,41 @@ def encode_prompt(
         answer += chat_format.text_frames[0]
     rendered += answer.removeprefix(chat_format.prompt_opens)
     head, tail = prompt_tokenizer.split(tokenizable(rendered))
-    tail_ids = prompt_tokenizer.tokens(tail)
+    ids, slots = _verified_slots(
+        tokenizer, prompt_tokenizer.tokens, head, tail, labels, admit, checkpoint
+    )
+    return ids, slots, unquoted(tokenizable(rendered))
+
+
+def encode_tekken_prompt(tokenizer, messages, labels, *, deadline, admit, checkpoint):
+    """encode_prompt for a Mistral model, whose own encoder renders messages
+    to tokens (Tekken.render_unthinking): what a message spells is text
+    there, and the generation prompt is control tokens alone, after which a
+    label encodes on its own."""
+    rendered = tokenizer.render_unthinking(messages, deadline)
+    end = len(rendered.tokens) - rendered.generation_prompt_tokens
+    ids, slots = _verified_slots(
+        tokenizer,
+        partial(tokenizer.encode, add_special_tokens=False),
+        list(rendered.tokens[:end]),
+        tokenizer.decode(list(rendered.tokens[end:])),
+        labels,
+        admit,
+        checkpoint,
+    )
+    return ids, slots, rendered.text
+
+
+def _verified_slots(tokenizer, encode, head, tail, labels, admit, checkpoint):
+    """The tokens of a prompt, `head` and those `encode` gives its end
+    `tail`, and of its answer slots.
+
+    As SemIf's semif_phase1.direct.encode_prompt: each slot label must be
+    one exact round-trip token, and appending it to the rendered prompt must
+    extend the token ids by exactly that token. `admit` receives the prompt
+    token count before that pass and `checkpoint` runs once per slot inside
+    it; either may raise to abandon preparation."""
+    tail_ids = encode(tail)
     ids = array("I", head + tail_ids)
     if not ids:
         raise ScoringUnsupported("the tokenizer produced an empty prompt")
@@ -258,11 +289,11 @@ def encode_prompt(
     admit(len(ids))
     for label, token in zip(labels, slots):
         checkpoint()
-        if prompt_tokenizer.tokens(tail + label) != tail_ids + [token]:
+        if encode(tail + label) != tail_ids + [token]:
             raise ScoringUnsupported(
                 f"answer boundary changes tokenization for slot {label!r}"
             )
-    return ids, slots, unquoted(tokenizable(rendered))
+    return ids, slots
 
 
 def judgment_response(model, row, job, result, prompt_sha256):
@@ -599,10 +630,19 @@ def _preparation_checkpoint(deadline, disconnected):
     return checkpoint
 
 
-def _encode_score_prompt(app, messages, labels, admit, checkpoint, what):
+def _encode_score_prompt(app, messages, labels, deadline, admit, checkpoint, what):
     """The tokens, answer-slot token ids and text of a scoring prompt. The
     request's input drives the render, so a failure is its error."""
     try:
+        if app.chat_format == TEKKEN:
+            return encode_tekken_prompt(
+                app.tokenizer,
+                messages,
+                labels,
+                deadline=deadline,
+                admit=admit,
+                checkpoint=checkpoint,
+            )
         return encode_prompt(
             app.prompt_tokenizer,
             app.chat_templates.select(None).source,
@@ -657,6 +697,7 @@ def prepare_judgment(app, body, *, deadline, disconnected):
             app,
             judgment_messages(body),
             LETTERS[: len(body["options"])],
+            deadline,
             admit,
             checkpoint,
             "judgment",
@@ -730,6 +771,7 @@ def prepare_systemone(app, body, *, deadline, disconnected):
                 app,
                 systemone_messages(state, spec, labels),
                 labels,
+                deadline,
                 admit,
                 checkpoint,
                 "question",
