@@ -1969,8 +1969,10 @@ weights rounded to 8 bits (`GlimmerLossy`, `kernels/common/glimmer_lossy.h`). Be
 GEMM a decode pass writes every 64-input group of a weight column as 64 int8 codes
 `rint(w * (127 / amax))`, half to even, and one fp32 scale `amax / 127`, `w` the format's fp32
 values as its decoder computes them; the tile reads those codes as the packed Q8_0 walk does,
-chains a group's two K32 products in int32 and folds once. The codes and scales live in the
-prefill arena's linear partials (`LinearConfig::int8Lossy`, `glimmerLossyBytes`: at most 134.7 MB,
+chains a group's two K32 products in int32 and folds once, each lane reading its eight columns'
+scales straight from the scratch in the group's second step (with no stage or barrier: the pass
+took 15% less at 2,048 rows, 14% at 512). The codes and scales live in the prefill arena's
+linear partials (`LinearConfig::int8Lossy`, `glimmerLossyBytes`: at most 134.7 MB,
 gate's 19968 x 6656), which every projection of a chunk reuses; no copy of the weights persists.
 The rounding adds 0.3-0.7% relative RMS to the weights, so the outputs are no longer the format's
 own: such runs take a persistent cache namespace (`activations q4k-int8 lossy`,

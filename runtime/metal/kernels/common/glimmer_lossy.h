@@ -101,12 +101,17 @@ inline void glimmer_lossy_decode(device uchar *w0, device uchar *w1, device ucha
 
 // The tile on the scratch (Projection::glimmerLossy): the packed codes as Glimmer's Q8_0 walk takes them, each lane
 // chunk x of its four columns' records, but a 64-input group's two K32 products chain in int32 and fold once with the
-// rows' scales times the column's fp32 scale, which the column's lane stages (32 words a simdgroup). `q` and `f` the
-// segment's codes and scales in the scratch.
+// rows' scales times the column's fp32 scale. A group's scales of a tile's 32 columns lie consecutive in the scratch
+// (glimmer_record, 32 | QUANT_TILE_ROWS), so each lane reads its two runs of four (columns 4x and 16 + 4x on) straight
+// from memory (16-byte aligned: the scratch's scales start at C * K bytes, a segment's at a multiple of 64 columns),
+// with no stage and no barrier, in the group's last step beside its products: the quantization and tile took 16% less
+// than with the staged scales, the whole pass with its decode 15% less at 2048 rows and 14% at 512 (64-core M5
+// Ultra); loaded before the steps, after the first step or at the fold, 3-8% less. The same products in the same
+// order, so the same bits. `q` and `f` the segment's codes and scales in the scratch.
 template <GgufEpilogue Ep, class Out>
 inline void glimmer_lossy_tile(device const char *codes, device const float2 *scales, device const uchar *q,
                                device const float *f, device Out *output, device const bfloat *aux,
-                               PrefillInt8Shape p, uint2 tile, ushort lane, threadgroup uint *stage) {
+                               PrefillInt8Shape p, uint2 tile, ushort lane) {
   using namespace mpp::tensor_ops;
   constexpr auto set = matmul2d_descriptor(16, 32, 32, false, true, false, matmul2d_descriptor::mode::multiply);
   constexpr auto add =
@@ -124,17 +129,14 @@ inline void glimmer_lossy_tile(device const char *codes, device const float2 *sc
   const ulong rows = ulong(tile.y) * groups;
   device const uint4 *left = (device const uint4 *)codes + rows * 128 + xy.y + 8 * x;
   device const uint4 *scale = (device const uint4 *)scales + rows * 16 + xy.y;
-  threadgroup const float4 *fold = (threadgroup const float4 *)stage;
+  // Column col + 4x of group 0: glimmer_record(col + 4x, g, groups) is run + g T.
+  device const float *run = f + ulong(col / T) * groups * T + col % T + 4 * x;
   float sums[2][16] = {};
   for (uint g = 0; g < groups; ++g) {
     const float4 sa = as_type<float4>(scale[ulong(g) * 16]);
     const ulong record = base + ulong(2 * g) * T;
-    {
-      const float s = f[glimmer_record(col + lane, g, groups)];
-      simdgroup_barrier(mem_flags::mem_threadgroup);
-      stage[lane] = as_type<uint>(s);
-      simdgroup_barrier(mem_flags::mem_threadgroup);
-    }
+    device const float *runs = run + ulong(g) * T;
+    float4 s0, s1;
 #pragma unroll
     for (int h = 0; h < 2; ++h) {
       const ulong rec = record + h * T + xy.y;
@@ -162,6 +164,10 @@ inline void glimmer_lossy_tile(device const char *codes, device const float2 *sc
 #pragma unroll
             for (int i = 0; i < 4; ++i) a[8 * u + 4 * r + i] = v[i];
           }
+        if (h && !fr) {
+          s0 = *((device const float4 *)runs);
+          s1 = *((device const float4 *)(runs + 16));
+        }
         if (h) {
           if (fr) then.run(a, b, acc1); else then.run(a, b, acc0);
         } else {
@@ -169,7 +175,6 @@ inline void glimmer_lossy_tile(device const char *codes, device const float2 *sc
         }
       }
     }
-    const float4 s0 = fold[x], s1 = fold[x + 4];
 #pragma unroll
     for (int e = 0; e < 16; ++e) {
       const float s = e < 8 ? s0[e & 3] : s1[e & 3];

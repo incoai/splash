@@ -233,9 +233,8 @@ GLIMMER_LOSSY_DECODE(FmtIQ1S, iq1s)
     const uint columns = p.cols[0] + p.cols[1] + p.cols[2],                                                            \
                first = s == 0 ? 0 : s == 1 ? p.cols[0] : p.cols[0] + p.cols[1];                                        \
     device const float *f = (device const float *)(w0a + ulong(columns) * p.input_size);                              \
-    threadgroup uint stage[GGUF_PREFILL_INT8_MOST_SIMDGROUPS * 32];                                                    \
     glimmer_lossy_tile<Ep>(codes, scales, w0a + ulong(first) * p.input_size, f + ulong(first) * (p.input_size / 64),  \
-                           output, aux, shape, tile, lane, stage + simd_group * 32);                                   \
+                           output, aux, shape, tile, lane);                                                            \
   }
 GLIMMER_LOSSY_KERNEL(a, EpNone, bfloat)
 GLIMMER_LOSSY_KERNEL(a_f32, EpNone, float)
