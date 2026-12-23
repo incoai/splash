@@ -44,6 +44,19 @@ inline void splash_attention_split_phase(
           part % Parts, split_count);
   if (!tile.active || split >= tile.splits)
     return;
+  // A verify step of 4n + 1 rows leaves its last part one row, a quarter of
+  // the part's work where the rows' scores and values are most of it.
+  if constexpr (HeadDim == 512 && LiveRows == 4 && !Int8Queries) {
+    if (tile.active_rows == 1) {
+      splash_paged_attention_tile<KVHeads, QueryHeadsPerKVHead, 1, HeadDim, Window, CacheElement, Int8Queries,
+                                  ScoreScaleBits, PageKVHeads, PageHeadDim, SPLASH_ATTENTION_TILE_ROWS / Parts>(
+          queries + tile.offset, splash_attention_page_table(page_tables, params, s),
+          params.kv, kv_head, tile.first_position, tile.active_rows, tile.splits, split, partials, statistics,
+          tile.first_slot + split, scores, probabilities, row_max, row_sum, previous_scale, rescale,
+          splash_attention_tree(params, sequence, rows, tree, tile.first_position), thread_index, stage);
+      return;
+    }
+  }
   splash_paged_attention_tile<KVHeads, QueryHeadsPerKVHead, LiveRows, HeadDim, Window, CacheElement, Int8Queries,
                               ScoreScaleBits, PageKVHeads, PageHeadDim, SPLASH_ATTENTION_TILE_ROWS / Parts>(
       queries + tile.offset, splash_attention_page_table(page_tables, params, s),
