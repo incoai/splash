@@ -3135,6 +3135,22 @@ void checkKernels(metal::MetalBackend &backend) {
       }
 }
 
+// Three steps of a split whose key scales grow from zero. In most heads the second step's weights overflow fp32 while
+// its value scales are all zero, and must still raise the reference.
+void checkZeroValueScales(metal::MetalBackend &backend, uint32_t heads, kv::Layout layout) {
+  constexpr uint32_t kStepPages = 8;
+  auto data = makeCase(backend, heads, layout, std::array{Lane{1, 3 * kStepPages * kv::kPageTokens, 0}});
+  std::fill_n(static_cast<uint16_t *>(data.queries.contents()), data.queries.sizeBytes() / 2, floatToBf16(1.0f));
+  const uint32_t scales = layout.kvHeads * kv::kPageTokens;
+  for (uint32_t page = 0; page < 3 * kStepPages; ++page) {
+    const uint32_t id = data.pages[0][page], step = page / kStepPages;
+    std::fill_n(data.pool.slab<float>(kLayer, SPLASH_KV_KEY_SCALES, id), scales, float(step));
+    if (step == 1) std::fill_n(data.pool.slab<float>(kLayer, SPLASH_KV_VALUE_SCALES, id), scales, 0.0f);
+  }
+  for (const ops::Int8Activations int8 : {kInt8, kBf16})
+    checkReference(data, run(backend, data, {.int8 = int8, .whole = true, .passPages = 0}), true);
+}
+
 void checkGeometry(metal::MetalBackend &backend, const Geometry &geometry, kv::Format format) {
   const uint32_t heads = geometry.queryHeads;
   const kv::Layout layout = geometry.layout(format);
@@ -3145,6 +3161,7 @@ void checkGeometry(metal::MetalBackend &backend, const Geometry &geometry, kv::F
   if (!selectsBlocks(layout))
     for (const ops::Int8Activations int8 : {kInt8, kBf16})
       if (int8 == kBf16 || format == kv::Format::Int8) checkPasses(backend, heads, layout, int8);
+  if (!selectsBlocks(layout) && format == kv::Format::Int8) checkZeroValueScales(backend, heads, layout);
   for (const std::vector<Lane> &lanesOfTails :
        {std::vector<Lane>{{1, 0, 0}}, std::vector<Lane>{{17, 255, 0}}, std::vector<Lane>{{1057, 4093, 0}},
         std::vector<Lane>{{256, 16383, 0}}, std::vector<Lane>{{2048, 6145, 0}},

@@ -332,7 +332,7 @@ RELATIVE_INLINE inline void relative_attention_pages(
 #pragma unroll
     for (ushort r = 0; r < OwnRows; ++r) {
       added[r] = 0.0f;
-      largest_scale[r] = Quantized ? 0.0f : 1.0f;
+      largest_scale[r] = Quantized ? SplashChunkLeastValueScale : 1.0f;
     }
 #pragma unroll
     for (ushort j = 0; j < Runs; ++j) {
