@@ -508,9 +508,9 @@ inline void gdn_decode_transform(threadgroup GdnDecodeShared<HeadDim, Rows> &sha
 // Gated RMSNorm of one row's recurrent output for this value head, one
 // simdgroup per row with dimensions 32g + lane: the lane assignment and the
 // channel-order sum of the four simd_sum partials reproduce the prefill gate,
-// gdn_gate_phase, whose four simdgroups add their partials in that order.
+// gdn_gate_token (prefill/gdn.metal), which adds them in that order.
 // Reassociation is off and the operations are written in the order the
-// compiler emits for gdn_gate_phase, so the rows are bitwise the same: with
+// compiler emits for gdn_gate_token, so the rows are bitwise the same: with
 // fast-math reassociation this shape rounded about one output in 10^5
 // differently. Leaves the gated row in shared.rows for the out-projection
 // table.

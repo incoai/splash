@@ -1107,7 +1107,7 @@ void bufferExtents(MetalBackend &backend, const GdnShape &shape, LinearInput lay
 }
 
 // The decode gate (gdn_decode_gate, decode/gdn.metal) reproduces the prefill
-// gate (gdn_gate_phase, common/gdn_primitives.h) bit for bit from the same
+// gate (gdn_gate_token, prefill/gdn.metal) bit for bit from the same
 // recurrent rows. Both recurrences produce those rows exactly here: a_scale 0
 // makes every decay one, convolution weights only on the query channels'
 // current input make the keys and values zero, and at token t every key

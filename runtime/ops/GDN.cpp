@@ -249,7 +249,7 @@ void GDN::addPrefill(metal::CommandGraph &graph, const metal::MetalBackend &back
               {rows(buffers.packed, shape.packedWidth, packedValues(shape), 2), buffers.convolutionWeights,
                convolution, convolutionOut, queries, keys, values, buffers.decayWeights, buffers.timeBias, decay,
                beta},
-              params, {uint64_t{end - begin} * shape.keyHeads, 1, 1}, {shape.headDimension, 1, 1});
+              params, {end - begin, 1, 1}, {shape.headDimension, 1, 1});
     const metal::MetalBuffer recurrentRows = rows(buffers.recurrentRows, valueWidth(shape), valueWidth(shape), 2);
     // Either scan's threadgroup loads the rows it carries before it stores
     // them, and no other one reads or writes those rows, so a run continues
@@ -279,7 +279,7 @@ void GDN::addPrefill(metal::CommandGraph &graph, const metal::MetalBackend &back
     begin = end;
   }
   graph.add(gate, {buffers.recurrentRows, buffers.packed, buffers.mixerNorm.buffer, buffers.hidden},
-            GDNGatePrefillParams{headFlags(shape, order)}, {uint64_t{tokens} * shape.valueHeads, 1, 1},
+            GDNGatePrefillParams{headFlags(shape, order)}, {tokens, 1, 1},
             {128, 1, 1});
 }
 
