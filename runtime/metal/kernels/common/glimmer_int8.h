@@ -137,11 +137,12 @@ inline void glimmer_q80_tile(device const char *codes, device const float2 *scal
 // records into eight int8 weight codes in registers: exact, from the image
 // the loader writes, with no second copy. Each 32-input block's int32 sums
 // fold into fp32 with the rows' scales times the column's exact block
-// coefficient s, which the column's lane computes and publishes in the
-// simdgroup's stage (glimmer_kq_tile; Q3_K and Q2_K chain a 64-input group
-// and fold once, glimmer_q3k_tile and glimmer_q2k_tile). IQ3_S, IQ3_XXS,
-// IQ2_XXS, Q3_K and Q2_K take the packed codes
-// (gguf_prefill_int8_quantize_packed): word u of chunk x is slots
+// coefficient s, which each lane reads for its columns from meta (Q4_0,
+// Q5_0, Q4_1: GlimmerDirect) or the column's lane computes and publishes in
+// the simdgroup's stage, Q4_K's once a superblock (glimmer_kq_tile; Q3_K
+// and Q2_K chain a 64-input group and fold once, glimmer_q3k_tile and
+// glimmer_q2k_tile). IQ3_S, IQ3_XXS, IQ2_XXS, Q3_K and Q2_K take the packed
+// codes (gguf_prefill_int8_quantize_packed): word u of chunk x is slots
 // 4u .. 4u + 3, their grid entries' order; the IQ formats' grids and 7-bit
 // signs come from tables in threadgroup memory (glimmer_kq_table). Q4_K,
 // Q4_0, Q4_1 and Q5_0 take the nibble order of their planes, word u of chunk
@@ -274,7 +275,9 @@ struct GlimmerQ4K {
     return {quant_k4_coef(header, ushort(2 * (g % 4))).s.x, quant_k4_coef(header, ushort(2 * (g % 4) + 1)).s.x};
   }
   static GlimmerMins mins(device const uchar *meta, uint n, uint superblock, uint k) {
-    const uint4 h = ((device const uint4 *)meta)[glimmer_record(n, superblock, k / 256)];
+    return mins(((device const uint4 *)meta)[glimmer_record(n, superblock, k / 256)]);
+  }
+  static GlimmerMins mins(uint4 h) {
     uint4 halves;
 #pragma unroll
     for (uint w = 0; w < 4; ++w) {
@@ -300,11 +303,21 @@ inline uint2 glimmer_fifths(uint b) {
   const uint f = b | (b << 4);
   return uint2(((f << 4) | (f << 19)) & 0x10101010u, ((f << 2) | (f << 17)) & 0x10101010u);
 }
+// Block coefficients a lane reads straight from meta (GlimmerDirect): those of 32-input block `block` of its columns
+// n0 .. n0 + 3 (lo) and n0 + 16 .. n0 + 19 (hi). n0 is a multiple of 4 in a 32-column tile, and a meta unit's records
+// of consecutive columns lie next to each other, so each run is one vector load.
+struct GlimmerRuns {
+  float4 lo, hi;
+};
 // A column's fp16 d of 32-input blocks 2g and 2g + 1 of a format of one meta half a block (Q4_0, Q5_0).
 inline GlimmerBlocks glimmer_block_d(device const uchar *meta, uint n, uint g, uint k) {
   device const ushort *m = (device const ushort *)meta;
   return {float(as_type<half>(m[glimmer_record(n, 2 * g, k / 32)])),
           float(as_type<half>(m[glimmer_record(n, 2 * g + 1, k / 32)]))};
+}
+inline GlimmerRuns glimmer_runs_d(device const uchar *meta, uint n0, uint block, uint k) {
+  device const ushort4 *m = (device const ushort4 *)((device const ushort *)meta + glimmer_record(n0, block, k / 32));
+  return {float4(as_type<half4>(m[0])), float4(as_type<half4>(m[4]))};
 }
 
 // Q4_0: d (q - 8).
@@ -312,13 +325,18 @@ struct GlimmerQ40 {
   static constant constexpr bool Mins = false;
   static constant constexpr uint Table = 0;
   static uint entry(uint) { return 0; }
+  // q + 0x78 stays below 0x88 in its byte (no carry), and flipping bit 7 gives the int8 q - 8: two operations a word
+  // fewer than recentring and extending the sign, the same codes. With GlimmerDirect's runs Q4_0's walk took 6.4% and
+  // 7.0% less at 2,048 and 512 rows, Q5_0's 5.4% and 6.4% (Q5_0's recentring alone 2.3% and 3.0%; 64-core M5 Ultra).
   static uint2 codes(device const uchar *w0, device const uchar *, ulong record, uint x, threadgroup const uint *) {
-    const uint2 v = glimmer_nibbles(w0, record, x) ^ 0x08080808u;
-    return v | (v & 0x08080808u) * 0x1Eu;
+    return (glimmer_nibbles(w0, record, x) + 0x78787878u) ^ 0x80808080u;
   }
   static GlimmerBlocks blocks(device const uchar *, device const uchar *, device const uchar *meta, uint n, uint g,
                               uint k) {
     return glimmer_block_d(meta, n, g, k);
+  }
+  static GlimmerRuns runs(device const uchar *meta, uint n0, uint block, uint k) {
+    return glimmer_runs_d(meta, n0, block, k);
   }
 };
 // Q5_0: d (q - 16), the fifth bits a byte a chunk in plane1.
@@ -326,13 +344,16 @@ struct GlimmerQ50 {
   static constant constexpr bool Mins = false;
   static constant constexpr uint Table = 0;
   static uint entry(uint) { return 0; }
+  // q + 0x70 stays below 0x90 (no carry), and flipping bit 7 gives the int8 q - 16.
   static uint2 codes(device const uchar *w0, device const uchar *w1, ulong record, uint x, threadgroup const uint *) {
-    const uint2 v = (glimmer_nibbles(w0, record, x) | glimmer_fifths(w1[record * 4 + x])) ^ 0x10101010u;
-    return v | (v & 0x10101010u) * 0x0Eu;
+    return ((glimmer_nibbles(w0, record, x) | glimmer_fifths(w1[record * 4 + x])) + 0x70707070u) ^ 0x80808080u;
   }
   static GlimmerBlocks blocks(device const uchar *, device const uchar *, device const uchar *meta, uint n, uint g,
                               uint k) {
     return glimmer_block_d(meta, n, g, k);
+  }
+  static GlimmerRuns runs(device const uchar *meta, uint n0, uint block, uint k) {
+    return glimmer_runs_d(meta, n0, block, k);
   }
 };
 // Q4_1: d q + m, a block's meta word {d, m} as halves; its mins enter the half product as they are (factor 1).
@@ -348,6 +369,14 @@ struct GlimmerQ41 {
     device const uint *m = (device const uint *)meta;
     return {float(as_type<half>(ushort(m[glimmer_record(n, 2 * g, k / 32)]))),
             float(as_type<half>(ushort(m[glimmer_record(n, 2 * g + 1, k / 32)])))};
+  }
+  static GlimmerRuns runs(device const uchar *meta, uint n0, uint block, uint k) {
+    device const uint4 *m = (device const uint4 *)((device const uint *)meta + glimmer_record(n0, block, k / 32));
+    const uint4 a = m[0], b = m[4];
+    return {float4(as_type<half>(ushort(a.x)), as_type<half>(ushort(a.y)), as_type<half>(ushort(a.z)),
+                   as_type<half>(ushort(a.w))),
+            float4(as_type<half>(ushort(b.x)), as_type<half>(ushort(b.y)), as_type<half>(ushort(b.z)),
+                   as_type<half>(ushort(b.w)))};
   }
   static GlimmerMins mins(device const uchar *meta, uint n, uint superblock, uint k) {
     device const uint *m = (device const uint *)meta;
@@ -493,11 +522,34 @@ template <> struct GlimmerParity<GlimmerIQ3XXS> {
 template <> struct GlimmerParity<GlimmerIQ2XXS> {
   static constant constexpr bool value = true;
 };
+// Whether glimmer_kq_tile's lanes read their runs' block coefficients straight from meta (Q4_0, Q5_0, Q4_1: an fp16
+// d a block, column-contiguous), with no stage and no barrier, and whether at the start of each 32-input half (Q4_0)
+// or once its codes are in b, beside its matmuls (Q5_0, Q4_1). On Glimmer's shapes at 2,048 and 512 rows (64-core
+// M5 Ultra) Q4_0 took 4.0% and 4.2% less this way, 3.5% and 3.9% beside the matmuls; Q5_0 3.3% and 4.3% less, 2.6%
+// and 3.1% at the half's start. The header-decoded formats lose: each lane decoding its eight columns' Q4_K headers
+// took 53% more, the IQ formats' scales 9-28% more. Q4_1 took 2.2% and 2.5% less (its minimums stay staged).
+template <class D> struct GlimmerDirect {
+  static constant constexpr bool value = false, early = false;
+};
+template <> struct GlimmerDirect<GlimmerQ40> {
+  static constant constexpr bool value = true, early = true;
+};
+template <> struct GlimmerDirect<GlimmerQ50> {
+  static constant constexpr bool value = true, early = false;
+};
+template <> struct GlimmerDirect<GlimmerQ41> {
+  static constant constexpr bool value = true, early = false;
+};
 // Stage words a simdgroup: the 32 columns' two block coefficients, and the mins' halves (4 words a column) and
-// factors; GlimmerParity's coefficients twice; Q3_K's -d and 16 sc (4 words) a column; Q2_K's d, four raw scale words
-// (sc low nibbles, mn high) and -dmin a column.
+// factors; GlimmerParity's coefficients twice; Q4_K a superblock's eight block coefficients (256 words), then its
+// mins' halves and factors; GlimmerDirect's walks stage nothing but Q4_1's mins (Q4_0 and Q5_0 one unused word);
+// Q3_K's -d and 16 sc (4 words) a column; Q2_K's d, four raw scale words (sc low nibbles, mn high) and -dmin a column.
 template <class D> struct GlimmerStage {
-  static constant constexpr uint words = D::Mins ? 224 : GlimmerParity<D>::value ? 128 : 64;
+  static constant constexpr uint words = is_same_v<D, GlimmerQ4K> ? 416
+                                         : D::Mins                ? 224
+                                         : GlimmerDirect<D>::value ? 1
+                                         : GlimmerParity<D>::value ? 128
+                                                                   : 64;
 };
 template <> struct GlimmerStage<GlimmerQ3K> {
   static constant constexpr uint words = 160;
@@ -580,6 +632,7 @@ inline void glimmer_kq_tile(device const char *codes, device const float2 *scale
   const ulong first = ulong(tile.y) * groups;
   device const uint4 *left = (device const uint4 *)codes + first * 128 + xy.y + 8 * x;
   device const uint4 *scale = (device const uint4 *)scales + first * 16 + xy.y;
+  constexpr bool Direct = GlimmerDirect<D>::value, Superblock = is_same_v<D, GlimmerQ4K>;
   float sums[2][16] = {};
   for (uint g = 0; g < groups; ++g) {
     const float4 sa = as_type<float4>(scale[ulong(g) * 16]);
@@ -590,10 +643,15 @@ inline void glimmer_kq_tile(device const char *codes, device const float2 *scale
     // the simdgroup ones, in every run; without validation every run was right.
     threadgroup uint *coefficients = stage + (GlimmerParity<D>::value ? 64 * (g & 1) : 0);
     threadgroup const float4 *runs = (threadgroup const float4 *)coefficients;
-    const GlimmerBlocks own = D::blocks(w0, w1, meta, col + lane, g, k);
+    GlimmerBlocks own{};
+    if constexpr (!Direct && !Superblock) own = D::blocks(w0, w1, meta, col + lane, g, k);
     float4 s0a, s0b, s1a, s1b;
 #pragma unroll
     for (int h = 0; h < 2; ++h) {
+      if constexpr (Direct && GlimmerDirect<D>::early) {
+        const GlimmerRuns r = D::runs(meta, col + xy.x, 2 * g + h, k);
+        if (h) { s1a = r.lo; s1b = r.hi; } else { s0a = r.lo; s0b = r.hi; }
+      }
       const ulong rec = record + h * T + xy.y;
       uint2 weights[4];
 #pragma unroll
@@ -609,6 +667,10 @@ inline void glimmer_kq_tile(device const char *codes, device const float2 *scale
           for (int i = 0; i < 4; ++i) b[16 * u + 4 * j + i] = v[i];
         }
       }
+      if constexpr (Direct && !GlimmerDirect<D>::early) {
+        const GlimmerRuns r = D::runs(meta, col + xy.x, 2 * g + h, k);
+        if (h) { s1a = r.lo; s1b = r.hi; } else { s0a = r.lo; s0b = r.hi; }
+      }
 #pragma unroll
       for (int f = 0; f < 2; ++f) {
 #pragma unroll
@@ -621,12 +683,35 @@ inline void glimmer_kq_tile(device const char *codes, device const float2 *scale
           }
         if (f) mul.run(a, b, acc1); else mul.run(a, b, acc0);
       }
-      if (!h) {
-        simdgroup_barrier(mem_flags::mem_threadgroup);
-        coefficients[lane] = as_type<uint>(own.s0);
-        coefficients[32 + lane] = as_type<uint>(own.s1);
-        simdgroup_barrier(mem_flags::mem_threadgroup);
-        s0a = runs[x]; s0b = runs[x + 4]; s1a = runs[8 + x]; s1b = runs[12 + x];
+      if constexpr (Superblock) {
+        // Q4_K: once a superblock, after its first group's first products, each lane loads its column's header and
+        // stages the eight block coefficients (words 32j + lane) and the minimums' halves and factor, which the four
+        // groups and their fold read with no barrier of their own: one header load and two barriers a superblock in
+        // place of five and ten, 2.6% and 2.5% less time on Glimmer's shapes at 2,048 and 512 rows (64-core M5
+        // Ultra). Double-buffered with one barrier a superblock it saved 2.2% and 1.1%, also loaded at the
+        // superblock's start 1.9% and 0.3%; a stage half a group by parity with one barrier saved nothing.
+        if (!h) {
+          if (g % 4 == 0) {
+            const uint4 header = ((device const uint4 *)meta)[glimmer_record(col + lane, g / 4, k / 256)];
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+#pragma unroll
+            for (ushort j = 0; j < 8; ++j) stage[32 * j + lane] = as_type<uint>(quant_k4_coef(header, j).s.x);
+            const GlimmerMins m = GlimmerQ4K::mins(header);
+            ((threadgroup uint4 *)(stage + 256))[lane] = m.halves;
+            stage[256 + 128 + lane] = as_type<uint>(m.factor);
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+          }
+          threadgroup const float4 *blocks = (threadgroup const float4 *)(stage + 64 * (g % 4));
+          s0a = blocks[x]; s0b = blocks[x + 4]; s1a = blocks[8 + x]; s1b = blocks[12 + x];
+        }
+      } else if constexpr (!Direct) {
+        if (!h) {
+          simdgroup_barrier(mem_flags::mem_threadgroup);
+          coefficients[lane] = as_type<uint>(own.s0);
+          coefficients[32 + lane] = as_type<uint>(own.s1);
+          simdgroup_barrier(mem_flags::mem_threadgroup);
+          s0a = runs[x]; s0b = runs[x + 4]; s1a = runs[8 + x]; s1b = runs[12 + x];
+        }
       }
 #pragma unroll
       for (int e = 0; e < 16; ++e) {
@@ -638,12 +723,18 @@ inline void glimmer_kq_tile(device const char *codes, device const float2 *scale
     }
     if constexpr (D::Mins) {
       if (g % 4 == 3) {
-        const GlimmerMins m = D::mins(meta, col + lane, g / 4, k);
-        simdgroup_barrier(mem_flags::mem_threadgroup);
-        ((threadgroup uint4 *)(stage + 64))[lane] = m.halves;
-        stage[64 + 128 + lane] = as_type<uint>(m.factor);
-        simdgroup_barrier(mem_flags::mem_threadgroup);
-        glimmer_kq_mins(scale, xy, g / 4, stage + 64, sums);
+        if constexpr (Superblock) {
+          glimmer_kq_mins(scale, xy, g / 4, stage + 256, sums);
+        } else {
+          // Q4_1's lanes each stage their column's halves: read straight into the K16 operand, shader validation
+          // (macOS 27) lost them and the sums came out wrong, though every run without it kept the same bits.
+          const GlimmerMins m = D::mins(meta, col + lane, g / 4, k);
+          simdgroup_barrier(mem_flags::mem_threadgroup);
+          ((threadgroup uint4 *)(stage + 64))[lane] = m.halves;
+          stage[64 + 128 + lane] = as_type<uint>(m.factor);
+          simdgroup_barrier(mem_flags::mem_threadgroup);
+          glimmer_kq_mins(scale, xy, g / 4, stage + 64, sums);
+        }
       }
     }
   }

@@ -1949,6 +1949,14 @@ into int8 weight codes in registers, exactly, from the image the loader writes a
 second copy, and runs one K32 product a 32-input block. IQ3_S and IQ3_XXS look their grids up,
 and IQ3_XXS and IQ2_XXS their 7-bit sign indices, in a table in threadgroup memory. Each
 block's int32 sums fold into FP32 with the rows' scales times the column's block coefficient.
+Where it is an fp16 meta word a block, column-contiguous (Q4_0, Q5_0, Q4_1), each lane reads its
+two runs of four columns' coefficients straight from memory, with no stage and no barrier; Q4_K's
+lanes each decode their column's header once a superblock and stage its eight coefficients and
+minimums together; the IQ formats' lanes each decode their own column's and share them through
+a stage a group, which reading eight columns' each took 9-28% more. Q4_0 and Q5_0 recentre their
+codes with an add and a flip of bit 7. Same bits; on the 64-core M5 Ultra at 2,048 and 512 rows
+Q4_0's walk took 6.4% and 7.0% less for it, Q5_0's 5.4% and 6.4%, Q4_1's 2.2% and 2.5%, and
+Q4_K's 2.6% and 2.5%.
 Q3_K's code `-(sc - 32)(q - 4)` and Q2_K's `sc q` hold a 16-input sub-block's scale and fit
 int8, so a 64-input group chains in int32 and folds once. A minimum (Q4_K's `-dmin mn`, Q4_1's
 `m`, Q2_K's per 16 inputs) enters once a superblock as a half x half -> float product of the
