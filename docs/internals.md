@@ -8,9 +8,13 @@
 - `runtime/engine/`: scheduling, memory admission and reusable request state.
 - `runtime/model/`: target/draft execution and vision.
 - `runtime/ops/` and `runtime/metal/`: operators and Metal kernels.
+- `runtime/diffusion/`: [image and video generation](#image-and-video-generation),
+  beside the engine and without it.
 - `runtime/ane/`: the Neural Engine client, on the private AppleNeuralEngine
   framework, and the handoff of a Metal command's work to it.
 - `install/`: launcher, client configuration and model installation.
+- `comfyui/`: [the nodes for ComfyUI](comfyui.md), which run in ComfyUI's own Python and
+  reach the engine by the messages of [`splash steps`](steps.md) alone.
 - `dev/`: maintained tests, benchmarks and build/release tools.
 
 Within `server/`, `server.py` owns HTTP and startup: one route table that
@@ -21,7 +25,10 @@ handlers, how its requests convert to Chat, its complete and streamed
 answers, its error shape and its state (`openai.py` for Chat and text
 completions, `anthropic.py` for Messages, `responses.py` for Responses and
 the responses it stores, `scoring.py` for /v1/judgments and /v1/systemone
-and their finite-choice prompts). `request_fields.py` reads the fields every
+and their finite-choice prompts, `generation.py` for images and videos, which other
+processes make ([Image and video generation](#image-and-video-generation))).
+`create.py` is a server of its own, of the page that `splash create` opens, and
+answers that API with the same module. `request_fields.py` reads the fields every
 API reads alike, `chat_messages.py` normalizes the Chat messages every API's
 request reaches, and `frontend.py` prepares a Chat body or a text completion
 as a job. `connections.py` holds the HTTP ingress bounds and `errors.py` the
@@ -89,12 +96,16 @@ assembly layout, its build, verification and garbage collection, and the
 metadata derived from a GGUF; `families.py` each family's draft repository;
 `local.py` the assembly of local files ([Local model files](models.md#local-model-files)),
 which inspects them and publishes them as `upstream.py` does a repository's;
-and `models.py` model IDs, selections, the
-installation lock, the command line (`install/models.py --model ID
-prepare|verify|link|remove`, where `link` prints the selection link) and
-running the engine's checks. Since the installer checks a model with the engine, a source
-checkout builds the engine before it installs, as `make install` and the first
-`./splash serve` do, and a packaged install ships it. The assembly's
+`generation_models.py` the models of [`splash generate`](generate.md), each a
+fixed set of files, and `diffusion.py` their installation; `comfyui.py` which
+ComfyUI `splash comfyui` opens and with what;
+`comfyui_models.py` the files that a workflow lacks, and where those lie that are
+here; and `models.py` model IDs, selections, the installation lock, the
+command line (`install/models.py --model ID prepare|verify|link|remove`, where
+`link` prints the selection link) and running the engine's checks. Since the
+installer checks a model with the engine, a source checkout builds the engine
+before it installs, as `make install` and the first `./splash serve` do, and a
+packaged install ships it. The assembly's
 `model.json` records the resolved sources and selected formats. The native
 loader reads it, and the server holds it while it runs, as `test-http-real`
 does across the servers it starts, so a
@@ -132,11 +143,14 @@ beyond the JSON metadata the installer reads.
 
 `remove` takes an installation away under the installation lock, refusing one
 a server holds; the model named alone takes every selection of it, Text only's
-and a start's own draft's included. Its selection link and pins go, then its
+and a start's own draft's included. `remove --with MODEL` takes another with it, or
+neither where one is refused, as the app deletes MiniMax-H3 with what makes videos
+from references. Its selection link and pins go, then its
 assembly, which garbage collection finds unlinked and unheld, then the entries
 its record names in Hub snapshots that no remaining assembly links, the blobs
 those named once no snapshot names them, the references to a snapshot that
-went, and a repository folder left empty of all but the Hub's own. A snapshot
+went and the Hub's listing of it, and a repository folder left empty of all but
+the Hub's own. A snapshot
 pinned by an installation of another models root, which this root's records
 don't describe, keeps all its files, unless that installation went: its
 recorded selection link is not there, on a volume that is (the nearest folder
@@ -166,9 +180,24 @@ until a link is gone, and a failure to free files after that is a warning.
 `{"event": "prepared", "outcome": OUTCOME}`, `updated`, `up_to_date`,
 `unreachable` or `kept`.
 
+An installation under way claims the files it is to link, in the Hub cache
+already or not, in a staging entry of `.resolved` it holds as a server holds its
+assembly. A removal or an update meanwhile of a model that shares some, in its
+models root or in another this account knows, leaves those.
+
+A blob of the Hub cache keeps its name, which huggingface_hub and a record take
+for its digest, whatever a crash or an interrupted copy of the cache makes of its
+content. So one of another size than the Hub lists is removed before the file is
+read or downloaded, and before a model that does not verify is installed again
+so is each file that is no longer the one its record names; one whose
+modification time alone changed is read to tell. Without the Hub the model is
+then refused.
+
 `hub.Repository.download` first removes the partial files
 (`<blob>.<random>.incomplete`) killed downloads left in the repository's blobs
-folder, of any blob, each under huggingface_hub's lock on its blob, and
+folder, of any blob, each under huggingface_hub's lock on its blob.
+`install/diffusion.py`, whose models are of several repositories, removes those of
+every repository ahead of the first, which asks for the room of all, and
 `install/cached.py`, which the desktop app runs as it launches, removes them in
 every repository's: the app's Cancel and Quit kill a download, of a model that
 may never download again, whose finished files stay for its next download to
@@ -250,7 +279,31 @@ cache holds whole that Splash serves, leaving out what the installer refuses,
 for the desktop app to offer: a GGUF by the ID `install/suggested-models.tsv`
 gives it, or else by its folder or by its name past the model's,
 `MODEL-VARIANT.gguf` as `OWNER/MODEL-GGUF:VARIANT`, an ID that selects it from
-the Hub's listing too. The installer never rewrites upstream files.
+the Hub's listing too; and a model that generates images or videos once every
+file `install/generation_models.py` names for it is there. The installer never rewrites
+upstream files.
+
+### Image and video models
+
+`install/generation_models.py` names the models of [`splash generate`](generate.md): the
+files of each, the repositories they come from at a commit, and the noise levels it was
+distilled for. What else sets the models of one maker apart for the frontend is their
+`Family` there: the text around a prompt, how images to edit are read, and what is said
+of the license. `dev/tools/write_generation_models.py` writes
+`install/generation-models.json` out of it, which the app reads: run it after any change
+there. The table has the bytes of each file too, so that the app and `wanting` say what a
+download would take without asking the Hub.
+
+`install/diffusion.py` installs them. An installation is an assembly like a language
+model's, in the same directory and pinned in the Hub cache alike, but it follows no
+branch: a model starts without the Hub until a release of Splash names other files. An
+adapter that a model's files leave out is no part of it until its steps are first asked
+for, by `splash generate --steps` or `prepare --steps`, which download it and no more. A
+model without it is whole, and makes its other steps without a connection.
+
+MiniMax's texts for `--rewrite`, at most 56 KB, are installed with the model and not part
+of Splash: their license is the model's. Ideogram's, 54 KB in `server/ideogram-prompts/`,
+are under Splash's own license, Apache 2.0.
 
 ## Weight loading
 
@@ -2555,6 +2608,670 @@ runtime has prefilled a full chunk on the GPU alone, which must not be
 unavailable, and whose automatic context must be what the plan holds with the
 split it runs.
 
+## Image and video generation
+
+[`splash generate`](generate.md) runs without the server and the engine's
+scheduler, caches and protocol. `server/generate.py` makes every choice of a
+generation: it installs the model, turns the prompt into tokens and the
+pictures into pixels, and picks the noise levels of its steps. (`--rewrite`,
+which makes nothing, is a client of a running server's HTTP API,
+`server/rewriting.py`.) A server with `--generation` runs the same command for
+each request, a process at a time (`server/generation_jobs.py`): it reads the
+request's fields and files (`server/dialects/generation.py`), has the command's
+parser check them, and follows the command's `--json` events. The process the
+command starts, `build/splash generate MODEL_DIR`, makes that one output
+(`runtime/diffusion/Command.hpp`, `Generator.hpp`): it reads the request
+(`Request.hpp`), a line of JSON and then the pixels and the sound samples of
+what it is given, from stdin, and writes one JSON event a line to stdout.
+`runtime/diffusion/` uses the operators, the Metal backend and the SSD readers,
+and nothing in `runtime/engine/`; `make architecture-check` holds it to that.
+
+A request passes through four parts, each of which holds memory only while it
+runs. Only the denoiser loads before the others, without its blocks, so that a
+request that takes too much memory, or an adapter that does not fit the model, is
+refused before the prompt is read: about 1 GB for the default model, most of it
+the adapter.
+
+| Part | Computes |
+| --- | --- |
+| `TextEncoder` | The states of a Qwen3-VL for the prompt, its pictures, or a video's frames two by two, through the vision tower of `ops/Vision.hpp`, or of a Qwen3 for a prompt of text alone: those after the last layer that its file holds, the 50th of the 64 of MiniMax-H3's, the 36th and last of Qwen-Image's, or after the layers that the denoiser reads (`Denoiser::textLayers`), the 35th of the 36 of Z-Image's and 13 of the 36 for Ideogram's. Also those of rows that another program gives with their places and with what the vision tower adds to them, with LoRAs of the layers, and what the tower alone makes of a picture for such rows. |
+| `Denoiser` | A latent from the seed's noise, in the request's steps. |
+| `PixelDecoder`, `PixelEncoder` | A latent's pixels, in fp32, and the latent of a picture or a video, such as a video's first or last frame. |
+| `Autoencoder` | The same of any of the files, and of the sound's, with the axes, statistics and ranges that ComfyUI's model of the file has. |
+| `AudioDecoder`, `MediaWriter` | The sound's samples, and the file, which has its name only once it is whole. |
+
+Beside them a request may have a [`Preview`](#previews) after each step.
+
+### The denoisers
+
+`Denoiser::load` makes the model that a checkpoint
+holds, and nothing else asks which it is. `Sampling` takes the latent from noise
+through the steps, whatever model predicts its velocity at each of them.
+`MiniMaxDenoiser` is MiniMax-H3's and MiniMax-H3-Image's, and `MiniMaxSequence`
+what it computes on the CPU around its blocks: the rows of the text, of what is
+given and of the output, their places, and what a step's time makes of the
+blocks' modulation and the output heads. Another program may give each of the
+output's rows a level of its own, as ComfyUI's masks do, in 256 steps: then each
+level that occurs has a modulation and an output map. What a level makes of a
+denoiser that only scales and gates its rows, as the other families do, is in
+`LevelModulation`.
+`QwenImageDenoiser` and `QwenImageSequence` are Qwen-Image-2.1's. Its prompt,
+with the pictures to edit where the text names them, is at noise level 0 at
+every step and attends nothing of the output, so it comes out the same each
+time. The first step alone runs it, in each block ahead of the output's rows,
+and the block keeps its keys and values for them ([`KeyCodes`](#diffusion-kernels)), which
+takes 80 MB for a text of 300 tokens and 1.1 GB more for each picture, and
+nearly twice as much where every block attends in bf16, as on an M3 or M4. A row
+is one place of the latent, where MiniMax's is 2 x 2, so a picture has four
+times as many rows. After the first step the latent is about 2% off an fp32
+reference's. The later steps widen that by as much as the prompt leaves open:
+finished latents were 2 to 11% off at 512x512, and 26% at 1024x1024 where a head
+was held another way, in a picture as good. From the very noise a picture was
+made from, the model edits it oversharpened and oversaturated, by the release's
+own code too
+([diffusers#14824](https://github.com/huggingface/diffusers/issues/14824)), so
+the frontend makes the seed of an edit's noise from the one given and the
+pictures (`noise_seed`).
+`ZImageDenoiser` and `ZImageSequence` are Z-Image's. The prompt and the output are
+one sequence, each filled up to a multiple of 32 rows by copies of a row that the
+model learnt, and all of it is at the step's noise level, so that the prompt's
+rows run at every step. Before that two blocks refine the prompt's rows alone,
+once (`refineText`, which MiniMax's text goes through too), and at every step two
+more the output's, ahead of the 30 over the whole sequence and in one `BlockStack`
+with them. Each block of a step has a map of its own from the level to its scales
+and gates. All of these would take half a gigabyte in fp32, so each is loaded once,
+makes the tables of all steps, and goes. At the first step's level, pure noise, the
+last four blocks widen what those before them have rounded about ten times: the
+velocity was 0.7% off an fp32 reference's after 26 blocks and 3 to 7% after all 34,
+as that of a reference was that rounds to int8 and bf16 alike, in three samples at
+512x512. The steps go along the velocity, by Euler's rule, as the release's own code
+does. ComfyUI's template takes a rule of the second order (`res_multistep`), whose
+picture of the same noise differed in small details alone.
+
+`IdeogramDenoiser` and `IdeogramSequence` are Ideogram 4.6's. The text, the
+pictures to edit and the output are one sequence, in which all rows attend each
+other at every step under one modulation, so nothing can be kept from a step to the
+next. A row of the output is one place of the latent, and one of a picture 2 x 2.
+The text encoder reads the prompt alone, never the pictures. Its states after 13
+layers go side by side, 53,248 values a token, through one layer, whose weights
+take 1 GB in fp32: the CPU reads and multiplies them 512 outputs at a time.
+The latents have statistics other than the autoencoder's
+(`kIdeogramLatentScales`), and the denoiser goes between the two. On the released
+weights one step from noise is off ComfyUI's own code in fp32 by 2.2 to 2.3% at
+512x512, by 2.5% at 2048x2048 and by 1.8% with a picture to edit; at 512x512 by 2.2 to
+2.8% beside the Neural Engine, and by 1.4 to 1.5% where every block attends in bf16.
+The steps in which the composition is still open widen what rounding leaves: of one
+prompt at 512x512 the finished latents were 61% off, and 27% in bf16, in the same
+poster as good, whose edges lay elsewhere.
+
+### Edits that keep the rest
+
+An edit by Ideogram's model (`Snapback`) is made at
+its first picture's size cut to whole 32s, brought back to that size, and takes
+from the picture all pixels but those near a change, on the CPU. This is what the
+release does (its [`diff_snapback`](https://github.com/ideogram-oss/ideogram4.6/blob/main/src/ideogram4/snapback.py)) in the form that ComfyUI has it: on the same
+bytes the two differ by 1 of 255 in 2 values of 100,000.
+
+### The transformer block
+
+The text encoder, a denoiser's text refiner, the denoisers and
+MiniMax's pixel decoders are the same transformer block in different shapes: an
+RMSNorm or a LayerNorm, heads that may rotate, attention over all rows or over
+those before an end each row has, SwiGLU, and an update that a table shifts,
+scales and gates by the class of a row. `Block` encodes it for all of them. A
+model without modulation has a table of zeros and ones, and a LayerScale is a
+gate. Z-Image's and Ideogram's blocks have one more RMSNorm on what each half
+adds, ahead of its gate (`BlockShape::updateNorms`). A row's size is known only
+once all its tiles are there, so the update waits in bf16, over the rows that it
+was made of, which nothing reads any more, and a pass of its own adds it. The
+Neural Engine's sums are whole rows already, and the pass that adds them takes
+the norm along. On a 16-core M5 Pro the norms of both halves take the GPU 2% more
+of a block of 4,096 rows.
+
+### Weights in int8
+
+Projections are int8, as Comfy-Org publishes them, or
+floating point, which becomes bf16. int8 weights have a scale an output, and
+each group of 256 inputs is rotated by a regular Hadamard matrix, which spreads an
+outlier over its group ([ConvRot](https://arxiv.org/abs/2512.03673)). The activations are rotated alike and take one scale a
+row, so a projection is a matrix product of int8 by int8, summed in int32:
+exactly with matrix units (M5 on), to fp32's precision without. A text
+encoder's embeddings may be stored so too: the CPU rotates back the few rows
+that a prompt reads. `BlockStack` reads the blocks from the SSD ahead of the
+GPU, into two slots that come around, and keeps in memory only as many as the
+drive does not keep up with at half its rate (`ReadPace`), which it learns from what
+a block's reads take of the time until the GPU needs it: none of a video's on a
+Mac's own SSD, some of a small picture's, whose blocks run faster than they are
+read. A drive has bad moments, its own or by another program: while blocks stayed
+only once the GPU had waited, a step of Qwen-Image-2.1 at 1024x1024 on an M6 of 24 GB
+took 3.1 s then in place of 1.8. Of its 32 blocks, 0.22 GB each, 15 come to stay
+there within a picture of 8 steps and 18 within four, and on an M5 Pro none, but 14 at
+768x768 and 22 at 512x512. `splash generate` refuses a request whose need the GPU's
+working set does not hold. `splash steps` refuses none for that, as ComfyUI would then
+load the whole model in its place.
+
+The text encoder's reads alone go through macOS's file cache, where that has room
+for the file and a quarter more (`fileCacheHolds`): each prompt reads all its layers
+once, and the next one, of a later `splash generate` too, finds them there. On an M5
+Pro of 48 GB a prompt took Qwen's encoder of 9.4 GB 0.2 s so in place of 0.6, on an M6
+of 24 GB 0.3 s in place of 1.2, and MiniMax-H3's of 27 GB on the first 0.7 in place of
+1.9. The first prompt pays for it: 0.70 s in place of 0.68 with Qwen's on the M5 Pro,
+2.2 in place of 2.0 with MiniMax-H3's, and on the M6 1.35 in place of 1.2 with Qwen's.
+They are clean file pages, no memory of the process: macOS drops them for whatever
+asks for memory. The denoiser reads around the cache, as every step reads its blocks.
+
+### Steps for another program
+
+[`splash steps`](steps.md) lets a program such as
+ComfyUI take a latent through the steps itself. `Denoiser::denoise` is a loop over
+the same calls: `hold` computes what a sequence of rows has in common at every noise
+level, `expect` makes the modulation of the levels to come, and `Held::velocity` runs
+a step. So a latent of `splash generate` is, bit for bit, one that another program gets
+in steps of its own from the same rows, which the tests of each family check through
+the pipe. The blocks stay with the denoiser from step to step and from request to
+request (`BlockStack`), and sets of LoRAs over one file run the same ones. A tensor
+that the other program has in place of the file's comes from a checkpoint laid over the
+file's (`SafetensorsCheckpoint`), so that no loader asks where one is from; its blocks
+are not read ahead of a run, as the program gives tensors only while one waits.
+
+### ControlNets
+
+A ControlNet of the Fun kind is blocks of the denoiser's own kind in a file of
+their own, over rows of their own, which start from the denoiser's as they enter its
+blocks and from a picture or video to go by. After each block a layer makes of them what
+is added to the denoiser's rows (`ControlNet.hpp`). So such a block is one more entry of
+the denoiser's `BlockStack`, which holds blocks of several files, and a step runs an order
+over them (`ControlOrder`): the two slots, the blocks read ahead, those that stay and the
+Neural Engine's share are the same as without. A slot has room for the widest block of them
+all, and a block that stays takes its own size: a ControlNet of 16-bit weights has blocks more
+than twice as large as those of the int8 model beside it. The layer before the first block and the
+input layer ahead of it make one map of a few inputs, which the CPU applies as a step
+begins, but for Z-Image's second one, which takes rows that the GPU has just made. What
+the layer after a block adds goes through the epilogue of a gated residual, the strength
+its gate, and rows that get nothing, MiniMax-H3's sound, are of a class whose gate is 0.
+Qwen-Image-2.1's prompt goes by nothing and stays the same from step to step beside a
+ControlNet too, so both keep its keys, which are others than without it. No file marks a
+ControlNet's attention for int8, so it is in bf16 unless a request asks otherwise. The
+Neural Engine's search leaves these blocks' times out, as they do more, and has them take
+the share that it found, but for Z-Image's, which run over the output's rows alone, on the
+GPU as its refiners do. Beside a model with LoRAs, whose program has functions for their
+updates alone, a second program takes them, that of the model without LoRAs, which macOS
+mostly has already. Those of 16-bit weights run on the GPU alone. On a 48 GB M5 Pro a step
+of Qwen-Image-2.1 at 1024x1024 takes 1.34 s, and with a ControlNet's 16 blocks 2.13 s, of
+which the GPU works 2.10 s: 48 ms for a block of the net, which has one layer more and
+attends in bf16, and 41 for one of the model. On a 24 GB M6 it is 1.78 s and 2.86 s, 65 ms
+and 55. Z-Image's are published in 16 bits alone, and a block of them takes 77 ms where one
+of the model's in int8 takes 39, on the M6 113 and 51.
+
+### The text encoder's rows
+
+A text encoder's rows stay bf16 (`BlockShape::bf16Rows`), rotated as its
+int8 weights are, and the sums are fp32. ComfyUI, whose files these are, rounds
+the activations of a denoiser and of MiniMax's pixel decoders to int8, but turns
+a text encoder's weights back into floating point and rounds nothing, on every
+device. In int8 the states of four prompts came out 3.9 to 4.5% off those that
+the same weights of Qwen-Image's give in fp32, and the first token's 17%; in
+bf16 they are 0.9 to 1.1% off, and the first token's 2%. What that costs is paid
+once a prompt. On a 16-core M5 Pro Qwen-Image's encoder takes 0.2 s for 51
+tokens either way, most of it for reading the weights, and 0.4 s in place of
+0.24 for 500; MiniMax's, which reads for longer than it computes, 2.1 s for 500
+either way, and 2.6 in place of 2.5 with two pictures among them. On a 10-core
+M4, whose GPU has no matrix units, the layers run faster than on int8 rows, 0.28
+s for 51 tokens in place of 0.33. The vision tower's weights are floating point,
+and so are its rows.
+
+### 16-bit weights
+
+A checkpoint says by its tensors which weights it holds, a
+projection at a time, and nothing else asks: the models in 16 bits
+(`_in_16_bits` in `install/generation_models.py`) differ from those in int8 in their
+files alone. Such a projection takes the rows in bf16, whose every value has an
+exponent of its own, so nothing is rotated, and sums in fp32, and an adapter's
+matrices are bf16 with it. F16 weights, an autoencoder's, lose three bits as
+bf16: 0.17% of a row in the 97 matrices of MiniMax-H3-Image's decoder, where int8
+costs 0.8%. `BlockStack` counts bytes: of twice as many a block, the two slots and
+the blocks that stay take twice the memory. So do an adapter's matrices: with the
+one for 6 steps MiniMax-H3's denoiser holds 1.4 GB before the prompt is read, and
+0.7 GB in int8. The Neural Engine takes no part of a denoiser in 16 bits.
+A projection that adds to the residual takes wide rows in parts, a dispatch each,
+of 8,192 inputs, and of 2,048 on an M6 or newer (`partInputs`), where the wider ones
+of bf16 take more than twice as long. A block of 4,096 rows of Qwen-Image's takes a
+12-core M6 128 ms so in place of 160, and one of MiniMax-H3's of 4,300 rows 312 to
+339 in place of 435. With a norm of the update each part rounds its sums to bf16,
+which put rows at most a twentieth further from an fp64 reference's in six samples.
+
+### Packed weights
+
+The denoisers and text encoders that others publish as GGUF, or in
+fp8 or fp4 (NVFP4), run on the same kernels. `openCheckpoint` gives their tensors the
+names that ComfyUI's model has, with the types of the file. A projection whose outputs
+are in such a type, or some of them, is packed (`StoredProjection::packed`): `BlockStack`
+reads its rows as the file has them into the slot, and at the start of the block's
+command the GPU writes them out (`diffusion_written_rows`), into memory that all blocks
+share, as only one runs at a time. So a slot, a block that stays and what the drive reads
+have the file's size, types may differ within a projection, as those of a GGUF's gates
+and of what they multiply do, and nothing after that knows of a format. The decoders of
+the types are those that gather a language model's token rows
+(`common/gguf_embedding_formats.h`); fp8 and NVFP4 take the form of blocks that they have
+there as the CPU reads them. The scales that AWQ gives a projection's inputs go into the
+weights in the same pass. The layers that the CPU computes with come through the token
+gather itself (`SafetensorsCheckpoint::decode`).
+
+They are written as bf16 rows, which round a value to 8 bits of precision, as ComfyUI
+does, and the GPU computes as with 16-bit weights. Or, asked for
+(`AskedArithmetic::packed`), as int8 ones, rotated and with a scale an output as
+Comfy-Org's are, and all is as with those. That rounds each weight once more, by about
+0.9% of the size of a row's. On a 12-core M6 the 177 million weights of a block of
+Z-Image take 3.0 to 3.7 ms to write as bf16, which is what its memory gives, and 1.7 to
+3.5 as int8, 2.6 of Q4_K. The block then takes 104 ms in bf16 and 55 in int8, at 4,128
+rows.
+
+The Neural Engine multiplies int8 alone. As their file has rounded these weights already,
+it takes its share of them all the same, unlike of 16-bit ones: `AneBlock` has memory for
+one block's int8 weights, which the GPU makes of its bf16 rows at the start of each stage
+that has a run, and an int8 copy of the matrices of LoRAs (`int8Adapters`). So with the
+default some of a step's rows are rounded once more, and Z-Image's step takes 2.62 s in
+place of 3.70 (Q8_0, 1024x1024, on that M6).
+
+### The pixel decoders
+
+Which one a video gets follows from the autoencoder the
+request names, as a language model's formats follow from its files:
+`PixelDecoder::load` finds the released one or, for `--fast-decoder`, NVIDIA's
+Sol-H3-VAE, distilled from it to 24 blocks in place of 36 and to do without tiles.
+Both run on `PixelTransformer`: rows made of the latent's places and of a few
+registers go through the blocks and come out as patches of pixels. They differ
+in which rows attend which, what an `AttentionPlan` says. In the released one,
+`TiledDecoder`, of videos and of pictures, the rows of a tile of a clip attend
+each other, and tiles and clips overlap. In `WindowedDecoder` a place attends its
+window of 5 latent frames by 16 x 16 places, which every other block shifts.
+The decoder orders the rows so that a window is a few runs of them in every
+block and none ever moves. A block computes 5 latent frames at a time and keeps
+the queries, keys and values of those that a window can reach, so that beside
+the rows themselves 5 seconds at 1344x768 take 1.2 GB of working memory in place
+of 4.6 GB. The latent's last frame fills up the last 5, without which a video's
+last frames come out damaged.
+
+### Diffusion kernels
+
+A generation computes on thousands of rows
+at once, so its kernels (`kernels/diffusion/`) are bound by the GPU's matrix units rather than by
+memory, and are cut for them: `projection.metal` holds a tile of 64 rows and
+128 outputs in the registers of four simdgroups and writes it through one of
+four epilogues (a gated residual, heads normalized and rotated, a SwiGLU, or
+the sums alone, in fp32 or bf16), so nothing between a product and its use goes
+through memory. `attention_int8.metal` computes scores, probabilities and sums in
+int8. Keys and values are taken from their mean, which changes no probability,
+queries and keys are rotated like activations, and a row's probabilities are
+cut to their codes from a running total, so that its many small ones count by
+their sum. Over more than 131,000 keys the codes end below 254, at 110 over
+300,000, so that no sum passes an int however a row attends. The denoiser's
+blocks alone run it, and of them those that [attend in int8](#what-a-block-attends-in): the text
+encoder and the refiner attend over fewer rows, through `ops/DenseAttention.hpp`
+in bf16, whose heads may share keys. Rows that come out the same at every step,
+as a prompt's do where nothing in it depends on the noise, need to run only once:
+`KeyCodes` keeps their keys and values, at 256 bytes a row and head, for the rows
+after them to attend. These are a dispatch of their own, with a mean, scales and
+a greatest score of their own, so that a key among them that takes nearly all of
+a row leaves the rows' own keys their codes; in one dispatch the kernel took
+1.6 times as long. 4,096 rows of 32 heads take 6.7 ms on a 16-core M5 Pro, and
+14.3 ms with 4,396 keys before them. The queries and keys of MiniMax's pixel
+decoders have a mean square of 1, which bounds their scores, so that
+`unit_attention.metal` needs no row's greatest score: it takes their
+exponentials, in fp16, from one matrix product to the next without leaving the
+registers. Two tables, of runs of queries and of the runs of keys each attends,
+tell it which rows attend which. These kernels, the projections and the codecs'
+convolutions rely on how the GPU lays out a tile in registers, one way with
+matrix units (M5 on) and another without (`kernels/diffusion/tiles.h`); each
+kernel is compiled for its GPU's, which `diffusion_layout` checks before a
+generation.
+
+Ideogram's heads have 256 dimensions, and all these tiles 128. Such a head lies as
+two planes of 128, each in the place of a head (`headPlanes`). A row's scores by a
+key are the sum of what the planes give, so an attention kernel runs its tile over
+the keys of one plane and of the other, makes one set of probabilities of both, and
+runs it over the values of each: as many products as two heads of 128 take, and
+half as many probabilities. All else of int8 attention, the scales, means and
+rotations, takes a plane for a head. The projection leaves the planes of queries
+and keys as they are, since a head's size is known only once both are there, and
+`diffusion_wide_heads` normalizes and rotates them, dimension i with 128 + i.
+
+`attention_bf16.metal` attends in bf16 what is not to round to int8: queries,
+keys and values as the heads hold them, over both runs of keys in one dispatch.
+Scores and sums are fp32, and a row's probabilities fp16, relative to a power of
+two that rises with the row's greatest score, so that no sum over the 37,000 keys
+of a long video loses more than the bf16 of the output does: against fp64 a row
+is off by what the nearest bf16 is off. The matrix units make half as many
+products of bf16 a second as of int8, 26 T on a 32-core M5 Max. With a video's
+14,865 rows the kernel reaches 95% of that, since exponentials and totals are done
+while the matrix units are at other rows' products, and what remains is waiting
+for keys and values: four simdgroups go through them side by side, each finding in
+the core's cache what another has read. 56 heads of these rows take 127 ms there,
+against 73 in int8, and 4,096 rows of 32 heads 5.6 ms, against 3.4.
+
+### What a block attends in
+
+What a block attends in is its own (`BlockSource::attentionArithmetic`).
+Comfy-Org's files mark the blocks to attend in int8 with a tensor of JSON,
+`.comfy_attention.config` of the module that holds a block's queries, that names
+the method `comfy_kitchen_int8`: all of MiniMax-H3-Image's, none of MiniMax-H3's,
+all but the first of Qwen-Image-2.1 Turbo's, and of Ideogram 4.6's 34 all but the
+23rd to 25th and the last four, whose tensor holds an empty list.
+`chooseAttention` reads the marks. A block without one attends in bf16, and so does
+one whose mark names another method. `--attention-activations bf16` has none attend in
+int8, and `int8` those that are marked, or all of a file that marks none. `SelfAttention` is of either
+arithmetic, the keys kept for a block's later rows are of the block's own, and a
+workspace that blocks of both share has room for both. The Neural Engine's share
+is timed on the blocks that attend as most do, and kept apart for each arithmetic
+of those, as it is another beside a slower GPU. A generation says on stderr how
+many blocks attend in which.
+
+A GPU without matrix units (M3 and M4) multiplies int8 no faster than bf16, both
+on the pipe that computes in fp32, so there every block attends in bf16.
+`attention_alu.metal` attends queries, keys and values as they are, over both runs
+of keys in one dispatch, and keeps the pipe for fp16 at work as well: one
+simdgroup computes scores and probabilities while another adds up the values by
+those of the tile before. 4,096 rows of 32 heads over 4,156 keys take a 10-core M4
+71 ms so, and took 94 in int8, and come out closer to the reference.
+
+In bf16 `KeyCodes` keeps 512 bytes a row and head, and a block's hidden rows take
+the memory of its attention's output and not that of its heads, which the rows
+beside the Neural Engine's next run have yet to attend.
+
+### Sparse attention of videos
+
+The attention of a video's rows over each other grows with
+the square of their number: of a block of 5 seconds at 1344x768 it is about
+three quarters of the time in bf16. With `--sparse-attention` the steps after
+the first fifth run it as Spark-Attn does
+([Spark-H3](https://arxiv.org/abs/2611.24256)), without any training: a block of
+64 queries attends row by row a fifth of the video's keys, the blocks of 32 that
+hold the most of its mean query's attention, and each other block by a summary,
+whose key, value and weight are exact for the head's mean query. The text, the
+sound and what the video is made from are attended whole, and attend all.
+Spark-Attn also attends the first block of the model whole, which brought two
+videos no closer to those of dense attention.
+
+What a block is made of decides how much a fifth holds. Spark-Attn sorts the
+rows by their keys, on the CPU, 100 ms a block; `SparseAttention` gives each head
+the better of two fixed orders, the video's own and one through time, place after
+place, as heads look either along the frames or at one place of them
+([Sparse VideoGen](https://arxiv.org/abs/2502.01776)). A sample of the head's
+queries tells which holds more, at every block and step anew. On 44 heads of
+seven blocks, recorded from real videos, the output was off by 0.067 of its size
+on the mean, in Spark-Attn's order by 0.087, and by 0.125 with the blocks, means
+and threshold of [Sol-Attn](https://arxiv.org/abs/2607.24027). Another order for
+the queries than for the keys, summaries that the block's own mean query weighs
+([GlanceAttn](https://arxiv.org/abs/2612.08952)) and a threshold in place of a
+fixed share gave a tenth or less, for more time.
+
+It computes in what the block attends in. Rows that a head takes one after another
+have to lie so: in int8 the codes are made at the places of the head's order, and in
+bf16 `diffusion_sparse_places` moves the queries, keys and values there, each tensor
+to where the one before it lay, through memory that the attention's output and the
+hidden rows need anyway. From there `diffusion_sparse_attention_bf16` goes through its
+tiles of keys as `attention_bf16.metal` does (`kernels/diffusion/bf16.h`), on a GPU
+without matrix units too. In bf16 a row comes out within the rounding of its output of
+what the method defines in fp64.
+
+Over the 37,774 rows of 5 seconds at 1344x768 the attention takes a 16-core M5
+Pro 500 ms in place of 1,700, and a whole block 1.1 s in place of 2.3; over the
+14,865 rows of 832x480 94 ms in place of 270, and a block 330 in place of 510.
+In int8 it takes 310 in place of 970 over the 37,774 rows; there the codes end below
+254 over more than 66,000 keys, which may all push a sum one way. A video of more
+than 131,072 rows (`SparseAttention::takes`) is attended densely, and a generation
+says so on stderr, or how many of its steps attend sparsely. As the attention of all
+rows is there before the first of them go on, the Neural Engine's share is found anew
+for such steps.
+
+### The Neural Engine's share
+
+`AneBlock` has the Neural Engine compute a part
+of each of the denoiser's blocks while the GPU computes the rest: int8
+projections, a run of up to 1,024 rows at a time, through the block's heads, its
+attention's output or its whole feed-forward half. Attention, of which every row
+needs every other, and all outside the denoiser stay on the GPU. The GPU makes
+the int8 rows of a run as it makes its own, and raises a shared event
+(`ane::Handoff`). The Neural Engine multiplies them, adds the update of an
+adapter, and raises the event in turn, while the GPU is at other rows; the GPU
+then puts the sums where its own go, through the same epilogues. `AneProgram`
+writes the functions as text, a stage each, and macOS compiles them once. A
+function works through its run 256 rows at a time, each from the rows to the
+sums, which go to a surface of their own: that takes the Neural Engine of an M4
+or an M5 an eighth less time than all rows at once, or less still. The functions
+take the weights as inputs, in the memory that `BlockStack` reads them into, so
+nothing is copied, no block needs a program of its own, and the engine's memory
+grows by the runs' rows and sums alone, about 0.2 GB; macOS holds 0.05 to 0.3 GB
+more for the program. A block binds its weights once for all of its runs: macOS 26
+holds 512 surfaces of the evaluations that wait for the GPU, and refuses the next
+one. The sums are fp16. On a synthetic block with the Neural
+Engine's share the updates are off an fp32 reference's by 0.026 at most, and by
+0.023 on the GPU alone. In rows as small as Ideogram's, or those of Z-Image's later
+blocks, two things would spoil its feed-forward half. The Neural Engine's own SiLU is off by
+about 0.005 whatever the gate, so a gate is g/2 (1 + tanh(g/2)), as in a
+language model's program (`ops/AneFfn.cpp`). And the products of gates and
+values fall below what fp16 holds, so neither has its row's scale, which goes
+with the row to the GPU instead. The 26th block's was 2.4% off with that SiLU,
+and is 1.1% off without it, which is what int8 alone costs.
+
+The GPU's rows beside a run, and a prompt's before the first, may take it longer
+than the 5 s that Metal gives a wait ([Host steps](#host-steps)): on a 10-core
+M4 the first block of an edit of five images at 2048x2048 failed so. So a host
+step comes before the wait, which is then committed once its run has begun, and
+the GPU computes its rows beside that step. An M4's Neural Engine, on macOS 26,
+gives a run's rows 10 s of its own, after which the run fails; an M5 Pro's, on
+macOS 27, gave them 12 s.
+
+How much it takes (`AneShare`) is what makes a block fastest, by the clock:
+nothing here knows a chip or its rates. The first time that a Mac makes a size,
+the blocks find it out (`ShareSearch`). Every other block runs with a share to
+time, and those between with the fastest so far, as a block is encoded before the
+time of the one ahead of it is known. Nothing runs twice for it. A block gets
+faster with each run that the Neural Engine takes, up to where the GPU waits for
+it, so the best of 21 counts is found in seven timings: first of the feed-forward
+halves, then whether with the attention's output, and then of the heads. Counts
+far apart are compared first, as the clock's noise blurs a small difference. Other
+work on the Mac blurs a great one too, so the blocks time them all anew, beginning
+with the share they found, until the one they began with takes no more than a tenth
+longer than the fastest. A Neural Engine that has worked for half a minute slows
+down, on an M5 Pro by up to a third: where blocks come to take a tenth longer than
+when their share was found, they find another. The first step of Qwen-Image-2.1
+computes the prompt as well, so the second starts over with the share found by
+then. The blocks that refine Z-Image's output have fewer rows than those after
+them: the GPU runs them alone, and their times count for no share.
+
+As the generation ends the Mac keeps the share, for the program and macOS and for
+as many runs of rows, unless the search has yet to finish. Where the GPU by itself
+came to take longer on the way, as a hot one does, that is the share from before.
+Later generations take it as it is, so that a seed then gives the same output each
+time. A share that was found while the GPU had other work is too large without
+that. So the Mac keeps with it the time that a block took on the GPU alone, and one
+block of a later generation, the first that computes no prompt, runs there alone
+too: where it takes a tenth less than was kept, the blocks find the share anew. So
+they do where a new Splash has faster kernels. That block costs a thousandth of a
+generation on an M5 Pro, and about a hundredth on a 10-core M4.
+
+macOS compiles the program in 2 to 5 seconds: for a new Splash or macOS, for other
+adapters, and where it has let go of it since. With LoRAs whose ranks differ from
+block to block it takes longer, about 8 for those of Qwen-Image-2.1 in 4 steps. The
+GPU runs the blocks alone until then, so what a seed gives differs in detail from
+what it gives with the program at hand. One that macOS has compiled before is there
+20 ms after a sequence of its size is held, and the first step waits up to a quarter
+of a second for that. Where a generation ends before, macOS
+compiles on. One that starts meanwhile waits for that program, as asking for it
+again would have macOS compile it twice: a file beside its source tells of the
+compilation (`ane::Program`).
+
+A run has 1,024 rows, 512 or 256: as many as are at most a third of the block's, and
+never fewer than 256 (`AneBlock::runRows`). A larger one takes the Neural Engine less
+time a row, but where it is as good as half a small picture the GPU would wait for it,
+and the search left all to the GPU. Each size has a program and memory of its own,
+made as the first blocks of that size come. On a 16-core M5 Pro a step of
+Qwen-Image-2.1 takes 0.31 s so in place of 0.35 at 512x512, 0.54 in place of 0.60 at
+640x640 and 0.77 in place of 0.87 at 768x768, and MiniMax-H3-Image's picture of
+1024x1024, whose patches are twice as wide, 4 to 10% less. An M6, whose Neural Engine
+is slower beside its GPU at these sizes, takes as long as before.
+
+What is gained is less for a larger output: attention, which stays on the GPU,
+grows with the square of the rows. On a 16-core M5 Pro a block of a video at
+832x480 takes 14% less time, and one at 1344x768 5% less. Beside a larger GPU it
+is less too: with the 32 cores of an M5 Max a block of 16,384 rows takes 7% less
+time, and one of 4,096 is fastest on the GPU alone. All these are of blocks that
+attend in int8. In bf16, a video's default, attention is more of a block.
+
+An M3's Neural Engine compiles no dimension past 16,384
+([Neural Engine prefill](#neural-engine-prefill)). Where it refuses the heads of
+MiniMax's blocks, 21,504 wide, the program is compiled without them; the Mac keeps
+how often in a row, and after the second refusal they are not asked for again. A
+run that fails, or a sum that is not finite, which the epilogues look for, leaves
+the step's output unused: the step runs again on the GPU alone, and so do those
+after it, with a warning. `--disable-ane` leaves the Neural Engine out from the
+start.
+
+### The pixel encoder
+
+The pixel encoder of MiniMax's models (`TiledEncoder`, which
+`PixelEncoder::load` tells from the file, as the decoders are told apart) is
+convolutions of 3 x 3 x 3 taps over a picture, or over a video in clips of 17
+frames. A frame sees the two before it in its clip and
+zeros before the first, so that no clip needs another, a picture is a clip of
+one frame, and a video's last clip is encoded with the frames it has.
+`convolution.metal` makes four lines of an image at once by Winograd's F(4, 3):
+6 matrix products, over sums of the lines the four see, in place of the 12 of
+three taps a line. The sums are fp16, as the values would be, and are chosen to
+keep their rounding small: a latent differs from an fp32 reference's by 0.03 to
+0.15% of its size, and by up to 0.6% for a white picture, where fp16 without
+Winograd costs 0.5%. The four lines stay in the registers of the threadgroup
+that multiplies them until it has added them to the residual and summed them for
+the next group norm. A clip of a tile of 256 x 256 pixels, 4.2 T products
+without Winograd, takes 0.25 s on a 16-core M5 Pro, 5 s of 832 x 480 pixels 21
+s, and a picture of that size 0.12 s. The latent is drawn from the distribution
+that the encoder gives, as the release draws it: once the tiles are blended, and
+with the noise of one seed for every input.
+
+### Codecs for ComfyUI
+
+`Autoencoder` takes one latent and gives its pixels,
+or the other way round, in fp32 and never by way of bytes, for programs that
+have both as ComfyUI does. The codecs are those of a generation. Where ComfyUI
+normalizes a latent outside its autoencoder, Qwen-Image's and FLUX.1's, this one
+takes and gives it as the autoencoder has it, and FLUX.1's in the autoencoder's
+own places of 8 x 8 pixels, whose sides may be odd. A latent of MiniMax's video
+model is then the mean and not drawn, and only one of its picture model is drawn;
+a video that does not have 17 n + 5 frames is cut or repeats its last one; and a
+video of one latent frame decodes as the first of five. Sol-H3-VAE's last segment
+is filled up here as in a generation, where ComfyUI's attends fewer places, so
+the last frames of a video are others than ComfyUI's: by 0.015 of 1 (RMS) in a
+small one, where the first ones are 0.002 off.
+
+### Transparent pictures
+
+The autoencoder of Qwen-Image-2.1 (`RgbaCodec`) has an
+alpha beside the three colors, and is convolutions both ways, on the same
+kernels: five levels of residual blocks, of up to 1152 channels, each with half
+or twice the lines and columns of the one before. It surrounds an image with
+zeros and normalizes each pixel by its own size, so that nothing sees the whole
+picture but the attention of the smallest level's places (`ImageAttention`). The
+decoder's three largest levels therefore run in bands of lines. Each has as many
+lines more as its convolutions get wrong at a cut edge, and what is left is what
+the whole picture would give. On a 16-core M5 Pro a picture of 1024 x 1024
+pixels takes 0.7 s to decode and up to 2.4 GB, with the weights read, and one of
+2048 x 2048 3.3 s and 3.2 GB. The encoder runs whole: the frontend brings every
+given picture to about 1024 x 1024 pixels, which take it 0.2 s and 2 GB. A value
+of an opaque picture is off an fp32 reference's by more than 1 of 255 once in a
+million, and one of a transparent picture, mostly where it is not seen, twice in
+a thousand. Where a picture is transparent the values inside the decoder reach 4
+million, which fp16 does not hold, so the sums of lines that nothing normalizes
+are made of a 1024th of them. An opaque picture comes out with an alpha of 252
+to 255, and is written without one.
+
+### FLUX's autoencoders
+
+FLUX's autoencoders (`FluxCodec`), FLUX.1's, which Z-Image uses, and
+FLUX.2's, which Ideogram does, are convolutions both ways too, in four levels of
+128 to 512 channels. A file names their modules as released or as diffusers does,
+and FLUX.2's maps between the codecs and the latent by themselves or within the
+codec. The loader tells which, and refuses a file with a tensor that no part
+reads. The autoencoder's own latent has 16 or 32
+channels for 8 x 8 pixels; the engine takes 2 x 2 places of it as one of 64 or
+128 channels, so that a place stands for 16 x 16 pixels in every model. What
+normalizes a latent is one mean and one deviation for FLUX.1, and in the file for
+FLUX.2; Ideogram's denoiser has statistics of its own, which turn into those
+(`LatentStatistics.hpp`).
+
+Groups of channels are normalized by their mean and deviation over the whole
+image, so bands or tiles of a picture would each come out in another tone. Each
+convolution runs over the whole image before the next instead, a range of lines
+at a time, as many as 256 MB of points hold, and adds up what normalizes its
+output as it goes. However many ranges there are, the picture is the same but for
+rounding, by 1 of 255 at most. The images of the three larger levels are fp16, a
+1024th of their values. They take 512 bytes a pixel of the picture in all, which
+is what its last blocks need, though a level starts from twice the channels it
+makes and from the images of the level before: these lie at the end of the
+memory, and a range of lines is written only over lines that are read no more. A
+picture of 1024 x 1024 pixels takes 1.3 GB to decode, one of 2048 x 2048 3.0 GB
+and one of 4096 x 4096 10 GB. On a 16-core M5 Pro the first takes 0.4 s and the
+second 1.9 s, and to encode them 0.24 s and 1.2 s. The places of the smallest
+level attend one another, 1,024 at a time (`ImageAttention`), each part a command
+of its own.
+
+### Sound
+
+Sound takes the CPU alone, in fp32, so that it can run beside the GPU's
+work. `AudioDecoder` makes the samples of a latent and `AudioEncoder` the
+latent of samples; `AudioConvolution` holds what both are made of, convolutions
+over time with a snake activation before them, as matrix products that the
+cores compute side by side.
+
+### Previews
+
+With `--preview`, `Preview` shows after each step the finished latent
+that the step's velocity leads to. A tiny decoder, Kijai's [`taeh3`](https://huggingface.co/Kijai/MiniMax-H3-TAE) for videos
+and `taeh3_image` for pictures, makes RGB of it, normalized as it is, and
+`MediaWriter` a file of that. The decoder is a
+[TAESD](https://github.com/madebyollin/taesd): 3 x 3 convolutions of 64 or 96
+channels in stages, each at twice the size of the one before. It knows no time,
+and of the four frames that a latent frame holds it shows the last. A preview is
+at most 512 pixels a side: the enlargements that would make it larger are left
+out, and the convolutions after them folded to give the means over 2 x 2 pixels
+of what they gave, as close to the output as the means of a whole picture
+(within 0.3 dB on five videos) for 0.6 of the work. Past an image's edges a
+folded convolution reads the edges once more: the decoder was trained with zeros
+there and makes up for them, but only at its own size, and a folded one that read
+them gave the preview a dark rim. It runs on the CPU, with BLAS, beside the next
+step: about 0.1 s for a picture of 416x240 on an M5 Pro, during which the GPU's
+blocks take up to 4% longer, less than 1% of a step. On the GPU, with the pixel
+encoder's convolutions, it would hold the next step back by 2%.
+
+### Adapters
+
+Adapters are updates of the same form as the weights they update, `down`
+then `up`, each a projection. `loadAdapters` lays the ranks of every file side
+by side, so a stack of adapters costs what one of their total rank does, and
+the kernel of a projection adds the update to its sums before the epilogue. A
+file's `.alpha` tensors scale it here; an alpha that diffusers states in the
+metadata is part of the strength that the frontend asks for. In int8, what
+`down` makes of a row has one scale, and so has a row of `up`, for the ranks of
+all files. So the loader moves a file's scale between its two matrices until
+both have the same RMS. Without that a LoRA of a small alpha, whose `.lora_B` is
+large, is lost beside another file's and adds noise to that one's. The ranks that a
+part of the outputs reads lie side by side, and zeros after them where another
+block has more. The Neural Engine's program has a function for each layout, so the
+updates of a stage come in two sizes at most. Qwen-Image-2.1's in 4 steps would
+have 13 layouts, which take macOS 19 seconds to compile, and have 6, which take 8.
+The zeros add 0.2% to the products of all blocks, and 1.5% to one block's at most;
+with one size, blocks of fewer ranks took 2 to 4% longer. What the CPU
+computes with in fp32, the layers around the blocks and in MiniMax's models and
+Z-Image their modulation, takes its updates once, as they load, and so do the
+blocks' norms, of which an adapter holds differences. An adapter can also go at
+a strength of -1: Qwen-Image-2.1's for 4 steps was made for the base model,
+which the Turbo is less the LoRA that made it so (`DISTILLATION`). A projection
+may be several modules, one after another, or a file's modules parts of the
+checkpoint's one, as in Qwen-Image-2.1's blocks. A file that updates anything
+else is refused, by name.
+An update at a strength of 0 is left out: a kernel that adds zeros rounds its sums
+otherwise than one that adds nothing, and the output would be another.
+
 ## Host steps
 
 A command can run CPU work between its GPU work. A host step
@@ -2606,7 +3323,9 @@ room to spare. A prefill command's image encodes, seconds of GPU work on a
 small GPU, run first as a command of their own, and the prefill command is
 submitted once they have completed, so that the scheduler counts their time
 apart from its rows' and Metal does not count it against its first Neural
-Engine wait ([Vision](models.md#vision)).
+Engine wait ([Vision](models.md#vision)). A denoiser's block may take longer
+between two, and has host steps before them ([Image and video
+generation](#image-and-video-generation)).
 
 A step about as short as the GPU's wake-up can keep the GPU awake: one GPU
 thread spins through it, from the end of the work before it until the CPU

@@ -25,6 +25,8 @@ Messages requires it.
 | `GET /v1/models`, `/v1/models/{id}` | The served model and its aliases, with the context limit, the input it takes (`input_modalities`), what a request may carry (`limits`: `request_bytes`, `images`, `image_bytes`, `image_source_pixels`, `image_jpeg_source_pixels`, `image_aspect`, `pdf_bytes`, `pdf_pages`, as [images and PDFs](#images-and-pdfs) has them) and what reasoning efforts do ([default reasoning effort](server.md#default-reasoning-effort)) |
 | `POST /tokenize`, `/apply-template` | A text's tokens, or a conversation's rendered prompt, without inference |
 | `POST /v1/judgments`, `/v1/systemone` | Scores over fixed answers ([judgment contracts](#judgment-contracts)) |
+| `POST /v1/images/generations`, `/v1/images/edits` | OpenAI Images, with `--generation` ([images and videos](#images-and-videos)) |
+| `GET`, `POST /v1/videos`, `GET`, `DELETE /v1/videos/{id}`, `GET /v1/videos/{id}/content` | OpenAI Videos, with `--generation` ([images and videos](#images-and-videos)) |
 | `POST /v1/memory/release` | Gives the weights and the steps' scratch back now, as the idle release does, when no request is in service, and the prefix cache's memory as it writes the cache to the SSD cache (dropped where that cache takes no writes); the next request restores the weights and the scratch and reads back, or prefills again, what it reuses ([explicit release](internals.md#explicit-weights-release)). It takes no body (or `{}`); `200` with `{"released": true, "weights": …}`, `409 engine_busy` while the engine serves a request or restores its weights, `503 engine_busy` when the engine does not answer within 5 s, `503 engine_recovering` or `server_shutdown` while the engine restarts or the server stops, and `500 engine_failed` once the engine has stopped for good, before the server exits |
 | `POST /v1/gpu-share` | Sets the share of the time the engine keeps the GPU at work, as `--gpu-share` does at the start, from the engine's next command on, and for every engine a restart starts after it ([GPU share](internals.md#gpu-share)). The body is `{"percent": P}`, a whole percent from 50 to 100; `200` with `{"gpu_share": …}`, the status's section; `202` with `{"gpu_share": {"percent": P}}` when the engine, in a long command, has the share but has not answered within 5 s: it takes it once that command ends, and a restart starts with it; `400` for another body, a percent below 50 too, `401` without the API key the server takes, `415` for a body not sent as JSON, `503 engine_busy` when the share could not reach the engine within 5 s, `503 engine_recovering` or `server_shutdown` while the engine restarts or the server stops, `503 runtime_unavailable` when the engine fails as it is asked, before a restart begins, `503 frontend_overloaded` while as many requests are in flight as the server takes |
 | `GET /status`, `/metrics` | JSON status and Prometheus metrics ([status](#status-readiness-and-metrics)) |
@@ -1038,6 +1040,119 @@ GGUF served without a projector, or an Inkling 2 or Muse Glimmer installation
 that serves text because its source has no tower Splash serves or it has not
 taken its tower in yet ([vision](models.md#vision)).
 
+## Images and videos
+
+A server started with `--generation` also makes images and videos, with the
+models of [`splash generate`](generate.md) that are installed. A request never
+downloads one: `splash generate` installs a model with its first use, or the app
+on its Server page, and the server takes it from then on. So it is with what a
+number of [steps](generate.md#steps) needs beside its model. `/v1/models` lists
+them after the chat model, with `output_modalities` `["image"]` or `["video"]`, and
+with what a request may ask of each in `generation`, a field of Splash's own:
+
+| In `generation` | |
+| --- | --- |
+| `title`, `weights` | What the model is called, and `INT8` or `BF16` |
+| `steps` | The numbers of steps, the default first, each with whether what it needs is `installed`; empty of a model whose file alone says how many |
+| `size`, `max_pixels` | The default size, and the most pixels it makes |
+| `picture` | The `field` that takes a picture, and whether it is `required`; `null` of a model that takes none |
+| `license` | Its `url`, a `notice` of what it allows, and whether it `limits_use` |
+
+```python
+client = OpenAI(base_url="http://127.0.0.1:8000/v1", api_key="none")
+image = client.images.generate(prompt="a red fox in snow", size="1024x1024")
+video = client.videos.create_and_poll(
+    prompt="She turns and laughs.",
+    input_reference=Path("photo.heic"),
+    size="480x832",
+    seconds="5",
+    extra_body={"seed": 7},
+)
+client.videos.download_content(video.id).write_to_file("laugh.mp4")
+```
+
+The server runs `splash generate` for each, so its [options](generate.md#options)
+say what a field takes and what it is when left out, and its limits hold here:
+
+| Field | Of | Meaning |
+| --- | --- | --- |
+| `prompt` | all | Required, at most 32,000 characters |
+| `model` | all | An installed model that makes what the path makes. Left out, the first in the [table](generate.md) that is installed and takes what is given, and one [in 16 bits](generate.md#16-bit-weights) only where none in int8 does |
+| `size` | all | `WIDTHxHEIGHT`; `auto` is the default size |
+| `seed` | all | The answer names the one used |
+| `adapter` | all | A LoRA by its file's name in the folder of `--generation-adapters`, `NAME` or `NAME=STRENGTH`, or a list of them |
+| `image` | edits | The images to edit, one or several, required. In JSON also `images`, as OpenAI has it |
+| `input_reference`, `first_frame` | videos | The image the video starts from |
+| `last_frame` | videos | The image it ends on |
+| `reference` | videos | Images, videos and sounds to make it from, one or several ([references](generate.md#references)) |
+| `seconds` | videos | How long it lasts |
+| `steps` | all | In how many [steps](generate.md#steps) to make it, of those its model has |
+| `fast_decoder` | videos | `true` for the [fast decoder](generate.md#the-fast-decoder) |
+| `no_snapback` | edits | `true` to keep all pixels of an edit by Ideogram as the model made them ([Edits by Ideogram](generate.md#edits-by-ideogram)) |
+| `attention_activations` | all | `int8` or `bf16`, in place of [what the model attends in](generate.md#what-attention-computes-in) |
+| `sparse_attention` | videos | `true` for [sparse attention](generate.md#sparse-attention) |
+| `disable_ane` | all | `true` to compute on the GPU alone, with which [the same seed](generate.md#the-same-seed) always gives the same output |
+
+The body is JSON, or a form (`multipart/form-data`), which holds files as they
+are, and a field of several once for each, as `image` or `image[]`. A form has at
+most 64 parts in all, and a field in JSON at most 64 values. In JSON a file is a
+base64 `data:` URL, or an object with that as its `image_url`. A path or another
+URL is refused. A video and a sound are decoded in a process of the engine binary
+of their own, sandboxed as a chat's video is, with the system's sound decoders for
+a sound, and with at most 2 GiB.
+
+Of OpenAI's other fields, `n`, `quality`, `output_format`, `response_format` and
+`partial_images` may only ask for what there is: one PNG, whole, as `b64_json`.
+`background` may only be `auto`, as the prompt is what asks for a
+[transparent](generate.md#transparent-images) one. `user`, `safety_identifier`
+and `moderation` have no effect, and any other field is refused.
+
+By its license Ideogram's model may serve others through this server only without
+commerce, and on the conditions of the license's section 3. A commercial service that
+gives others the model, as this API would, takes an agreement with Ideogram.
+
+An image's request is answered once it is made, with its `model`, `size` and
+`seed` beside `data`. A client that leaves, or a `timeout` that passes, cancels
+it. With `stream` true it is answered with server-sent events: OpenAI's
+`image_generation.completed`, or `image_edit.completed` of an edit, with the image as
+`b64_json` beside its `model`, `size` and `seed` and the seconds it was `made_in`,
+without the wait for others, or an `error`; and before that
+`image_generation.progress`, or `image_edit.progress`, which are Splash's own. One
+comes as soon as anything in it changes, and at least every 2 seconds:
+
+```
+event: image_generation.progress
+data: {"type":"image_generation.progress","status":"in_progress","progress":31,"stage":"denoise","step":3,"steps":8}
+```
+
+`status` is `queued` or `in_progress`, `progress` a percentage, and `stage` `read`,
+`text`, `denoise`, `decode` or `write`, as `splash generate --json` names them, or
+`null` before the first. `step` is the one of the `steps` that is being computed, and
+`null` in any other stage; both are `null` of a model whose file alone says how many
+there are.
+
+`POST /v1/videos` answers at once with a job, whose `status` goes from
+`queued` through `in_progress`, with a `progress` in percent and with the `stage`,
+`step` and `steps` of an image's events, to `completed`, with the seconds it was
+`made_in`, or `failed`, with an `error`. With `stream` true, which OpenAI has not here,
+it answers with events that each hold the job as it then is, `video.progress` and at
+the end `video.completed` or an `error`, and the job ends with its request, as an
+image's does: a client that leaves before cancels it. The video is at `/v1/videos/{id}/content`, and before
+that is there the path answers 409 `video_not_ready`. A `DELETE` stops the job
+or removes the video. The list has the newest first, 20 a page unless `limit`
+says otherwise.
+
+One is made at a time, in the order they were asked for, and at most 16 wait;
+further ones get 503 `generation_overloaded`. The last 32 videos that ended
+stay, until the server stops: they are in a temporary folder that goes with it,
+so download the ones to keep. A stop ends what waits or is made at once, not
+after `--shutdown-timeout`.
+
+Before each, the chat model gives its memory back as with
+`POST /v1/memory/release`, unless it is answering, and the next request to it
+loads it again: Qwen4-35B-A3B in 4 bits in 3.6 seconds on an M5 Pro. Both can
+run at once and share the GPU, which slows them both.
+
 ## Responses state
 
 With `store` true, the default, a completed or incomplete response is kept with
@@ -1228,6 +1343,7 @@ fields; additional fields may be added:
 | `transport.status_stale`, `transport.restarts` | Whether the engine snapshot is stale, and the number of engine restarts since the server started |
 | `transport.recovering`, `transport.stopped`, `transport.error` | Recovery is pending (including a wait for the old process to exit), or Splash stopped restarting the engine after a failure a restart would meet again, or after 6 failures in a row, and the server is exiting ([engine restarts](server.md#engine-restarts-and-sleep)); `error` names its failure, the last failed restart, or why restarts stopped |
 | `capabilities.max_context_tokens` | The context the server serves now: the latest engine's, which a restart whose plan holds less may lower until a later one regains it |
+| `generation` | With `--generation`, the [images and videos](#images-and-videos) `running`, `waiting` and `kept`, with the most that wait (`waiting_capacity`) and stay (`kept_capacity`); `null` otherwise. `http.media` has how many requests for them are being answered |
 | `console.dropped_lines` | The console lines, the server's and its engine's, dropped since the server started because stdout or stderr stopped draining with 1024 lines waiting; the log marks each gap with a `Warning · N console lines dropped …` line ([console](server.md#console)) |
 
 The HTTP listener opens after the first engine is ready. `GET /health`
@@ -1273,7 +1389,8 @@ counts must read them from the responses' usage
 
 `/metrics` also exports fixed latency histograms in seconds, with a bounded
 set of stages in `/status.latency`. HTTP duration includes body upload and
-response writing for admitted API requests. Preparation, queue, template,
+response writing for admitted API requests, without those for images and videos,
+which say themselves how long each was `made_in`. Preparation, queue, template,
 tokenization, output grammar preparation and image preparation are measured
 separately; preparation includes its nested stages. Tokenization covers the
 encoding call, including reuse when available. Histogram buckets are cumulative
@@ -1348,13 +1465,15 @@ its path, `/v1/systemone`'s included: OpenAI's `server_error` with code
 | 400 | `limit_exceeded` | The [images and videos](#images-and-pdfs) past the restored prefix need more RGB than the engine stages: 256 MiB, and one video at its format's most beside it for a model that takes video. Send fewer or smaller images or videos. |
 | 400 | `context_length_exceeded` | The prompt exceeds the context limit, or leaves no room in it for output; the message names both counts (`prompt exceeds the context window: N tokens > M maximum input tokens`, in Messages Anthropic's `prompt is too long: ...`). Also a request that cannot fit even alone, in memory or in the SSD cache's quota (`--max-cache-disk`), one included that memory has no room for beside the cached prefix it reuses and whose images do not fit without that prefix: its message names its tokens and, where the engine can say it and its prompt is what does not fit, the prompt tokens memory or the quota holds it now (`prompt does not fit in this server's memory: N tokens > M tokens it holds for this request now`, in Messages `prompt is too long: N tokens > M maximum input tokens ...`), and what helps (a shorter conversation or a larger `--max-memory`, `--max-cache-disk` for the quota, for a request with images a smaller image, `--max-memory` or `--max-image-pixels`); retrying it unchanged fails the same way, so agents compact as for an overlong prompt. The console line keeps the engine's code (`capacity_exhausted`, `kv_disk_quota`) and its sentence, with the same advice. |
 | 400 | `request_quarantined` | The engine had started this request at each of two engine failures in a row, a failure while it ran only re-runs not counted; Splash refuses it for an hour after the second failure, or until the server restarts, and retrying within that hour fails the same way ([engine restarts](server.md#engine-restarts-and-sleep)). |
+| 400 | `generation_failed` | An [image or video](#images-and-videos) could not be made of what was asked, and the message says why; 500 where the engine ended without an answer, and a retry may succeed. |
 | 401 | `authentication_error` | The API key is missing or wrong. |
 | 403 | `forbidden` | A Host or Origin the server does not serve; the message names the flag that admits it. |
-| 404 | `model_not_found` | `model` is neither the served ID nor an alias. |
+| 404 | `model_not_found` | `model` is neither the served ID nor an alias, or no installed model makes the [image or video](#images-and-videos) asked for. |
 | 404 | `previous_response_not_found` | The store no longer holds a Responses `previous_response_id`. |
 | 408 | `request_timeout` | The upload stalled or ran past its time. |
+| 409 | `video_not_ready` | The [video](#images-and-videos) is not made yet, or failed. |
 | 413 | `request_too_large` | The body exceeds `--max-request-size`. |
-| 415 | `invalid_request_error` | The body is not `application/json`, or is compressed. |
+| 415 | `invalid_request_error` | The body is not `application/json`, or for an [image or video](#images-and-videos) a form, or is compressed. |
 | 500 | `engine_failed` | The engine failed in a way a restart would meet again, or failed 6 times in a row, and Splash stopped restarting it; the server exits with status 69 ([engine restarts](server.md#engine-restarts-and-sleep)). |
 | 500 | `model_result_invalid` | The model produced a non-finite result for this request; others continue ([failures](internals.md#failures-and-crash-traces)). |
 | 500 | `internal_server_error` | A fault in the server, not in the request; the console names the error's type and the server line it arose at. |
@@ -1362,6 +1481,7 @@ its path, `/v1/systemone`'s included: OpenAI's `server_error` with code
 | 503 | `engine_recovering`, `runtime_unavailable` | The engine is recovering. Splash can retry once before output begins, unless the old process is overdue to exit ([engine restarts](server.md#engine-restarts-and-sleep)). `engine_recovering` refuses a new request (`engine is recovering; retry shortly (last failure: …)`), and `runtime_unavailable` ends one whose engine stopped under it (`the inference engine stopped unexpectedly. Retry the request`). While the old process is overdue to exit, both say instead that `engine recovery is blocked because the previous engine has not exited. Check /health and retry when /ready returns 200`. |
 | 503 | `server_shutdown` | The server is stopping: requests that arrive or are still running get it. |
 | 503 | `frontend_overloaded` | The server holds `--queue-size` requests, every connection slot holds a request ([request limits](#request-limits-and-timeouts)), or a shared input budget, the [video frames'](#images-and-pdfs) 16 GiB or request preparation is full; retry. |
+| 503 | `generation_overloaded`, `generation_unavailable` | 16 [images and videos](#images-and-videos) wait already, or the disk could not hold the files of the request; retry. |
 | 503 | `image_staging_busy` | Other requests hold the space needed to receive the [images](#images-and-pdfs). Retry after the indicated delay. |
 | 503 | `resource_timeout` | The request waited for memory, or for the SSD cache's room for its KV, and got none in time; retry, or free memory. |
 | 503 | `mask_timeout` | The server left the request's token mask unanswered for 5 s; retry. |

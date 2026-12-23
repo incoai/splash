@@ -49,7 +49,9 @@ would otherwise compile what it imports (a one-shot `splash --version` starts
 in 47 ms instead of 170, the server's imports take 0.53 s instead of 1.14); it
 is checked by no time stamp, as the signed runtime's sources never change, and
 each build writes the same bytes. User model links survive upgrades; downloads
-remain in the Hugging Face cache.
+remain in the Hugging Face cache. The nodes for ComfyUI (`comfyui/`) ship as
+source: ComfyUI's own Python loads them, and an empty file named `__pycache__`
+beside them keeps it from writing bytecode into the signed runtime.
 
 ## Desktop app
 
@@ -107,15 +109,55 @@ which every program of the runtime refuses. The app offers
 memory with its download size and a few words about the model, and starts
 coding agents with `splash AGENT --port PORT`, typed into a new terminal of the
 window's drawer in the folder the agents work in, the last one chosen, whose
-environment holds the running server's API key. The app keeps the launch options in
+environment holds the running server's API key. The Server has a tab for the
+language models and one for the image and video models, whose bar opens what makes
+images and videos with the one picked: **Generate in Browser** runs
+[`splash create`](generate.md#on-a-page) and **Open ComfyUI**
+[`splash comfyui`](generate.md#comfyui), on the one of the model's workflows
+that its menu has picked, both out of sight, by the user's login
+shell, until **Stop** or the app's end. Each has a log in the drawer. Where no
+ComfyUI is found the app asks for its folder. The app keeps the launch options in
 \`LaunchOption.all\`. It sets the model and offline mode itself. The command
-line also offers `--revision`, `--draft-revision` and `--reasoning-effort`.
+line also offers `--revision`, `--draft-revision`, `--reasoning-effort`,
+`--generation` and `--generation-adapters`.
 
 On supported models, **Launch Options → Advanced → Memory** offers separate
 file caches for [streamed experts](server.md#streamed-experts) (default **Off**)
 and the [PLE table](server.md#ple-table-streaming) (default **Auto**). Each
 uses memory outside **Memory limit** that macOS can reclaim. Choosing **All**
 for **Expert cache** or **PLE table** disables its file cache.
+
+The app runs the language models. Of the image and video models of [`splash
+generate`](generate.md) it has the downloads alone: the Server screen lists
+those on this Mac apart from the chat models, each variant, in int8 or [in 16
+bits](generate.md#16-bit-weights), in a row of its own, MiniMax-H3 with or
+without its part for references, and says what deleting one frees, as models
+share files. Of a model of which neither variant is installed it offers the one
+in int8; **Download Another Model…** takes the ID of the other. What a model
+lacks is in the menu of its row until it is there: what a number of
+[steps](generate.md#steps) needs beside it, as Qwen-Image-2.1's 4 do
+(**Download Files for 4 Steps**), and MiniMax-H3's part for references
+(**Download Video from Pictures**). A download's size is that of the files the
+Hugging Face cache lacks (`GenerationCache`), whichever model, tool or stopped
+download it has the others from, and one the disk has no room for is off, with
+how much is missing. The app looks at the cache and the disk as it lists the
+models: at launch, as the Server screen opens or the app comes back to it, and
+once a download ends.
+
+Some repositories are read only by accounts that accepted a license, those of
+chat models too: a download refused for that leads to the license's page and to
+signing in, and says whose token was refused. **Sign In to Hugging Face…**
+under the models does so at any time. It takes a token of the user's account,
+asks huggingface.co whose it is (`/api/whoami-v2`), and keeps it in the login
+Keychain with the account's name, one item (`Splash`, `Hugging Face token`) for
+every Splash app of this Mac. The programs that download get it as `HF_TOKEN`,
+before one of the user's shell or of `hf auth login`, and no other does. Where
+the Keychain does not give it, a download goes on without it, and a refusal
+says so. A Hub that the shell's `HF_ENDPOINT` names, as a mirror, never gets
+it: models that need no account come from there, and of one that does the
+refusal names `HF_ENDPOINT`. Once an account is signed in, the same link says
+whose it is, and its sheet has **Sign Out**, which removes the token from the
+Keychain, as deleting the item in Keychain Access does.
 
 On the Server screen, open a model’s **…** menu or right-click the row.
 For both downloaded and local models, **LoRA Adapter** and **Draft Model**
@@ -245,7 +287,9 @@ springing from a rippled surface, is the menu bar's too (`SplashMark`), and the
 chat page's (`server/favicon.svg`). `make check-app` runs its tests, one at a
 time; with `SPLASH_RUNTIME` naming a packaged runtime and `SPLASH_APP_MODELS`
 installed models, they also drive the app end to end and, with
-`SPLASH_APP_SNAPSHOTS`, render its windows to that folder.
+`SPLASH_APP_SNAPSHOTS`, render its windows to that folder. Their Keychain is in
+memory: only with `SPLASH_APP_KEYCHAIN=1`, as in CI, does one test keep an item
+of its own in the login Keychain, and remove it.
 
 ### Updates
 
