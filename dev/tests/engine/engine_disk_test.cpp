@@ -1696,7 +1696,8 @@ void testDiskHitWithNoActiveMemory() {
           "disk hit bypassed admission or deadlocked on its own pin");
 }
 
-// A prefix hit on disk again and again is promoted to memory: the disk is read once.
+// A prefix hit on disk again and again is promoted to memory, after which no hit reads the disk. A request that only
+// reads the cache promotes nothing.
 void testRepeatedDiskHitPromotesToMemory() {
   test::TestKvStorage storage(128, 4096, 4);
   KvPool pool(storage, 0);
@@ -1708,17 +1709,21 @@ void testRepeatedDiskHitPromotesToMemory() {
   std::vector<uint32_t> prompt(65, 17);
   publishDiskState(cache, prompt);
   executor.restoreControl->ready = true;
-  for (uint64_t id = 1; id <= 4; ++id) {
-    engine.submit(request(id, prompt));
+  // The first only reads the cache, the second promotes the state.
+  for (uint64_t id = 1; id <= 5; ++id) {
+    EngineRequest value = request(id, prompt);
+    value.readsCacheOnly = id == 1;
+    engine.submit(std::move(value));
     runUntilIdle(engine);
   }
-  require(executor.diskReads == 1 && cache.snapshot().stateCache.promotions == 1 &&
-              cache.snapshot().lookup.stateDiskHits == 1 && events.failedCount == 0,
+  require(executor.diskReads == 2 && cache.snapshot().stateCache.promotions == 1 &&
+              cache.snapshot().lookup.stateDiskHits == 2 && events.failedCount == 0,
           "hot restored prefix continued to read from disk");
-  // Each start says where its state was: the first one's on disk, the later ones' in RAM, each as
+  // Each start says where its state was: the first two's on disk, the later ones' in RAM, each as
   // deep as the prompt's KV it matched.
-  require(events.startsFound.size() == 4 && events.startsFound[0].stateSource == engine::StateSource::Disk &&
-              std::ranges::all_of(events.startsFound | std::views::drop(1),
+  require(events.startsFound.size() == 5 && events.startsFound[0].stateSource == engine::StateSource::Disk &&
+              events.startsFound[1].stateSource == engine::StateSource::Disk &&
+              std::ranges::all_of(events.startsFound | std::views::drop(2),
                                   [](const engine::StartFound &found) {
                                     return found.stateSource == engine::StateSource::Memory;
                                   }) &&

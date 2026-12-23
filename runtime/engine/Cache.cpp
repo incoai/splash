@@ -371,7 +371,8 @@ void Cache::refresh(CacheProbe &probe, std::span<const uint32_t> prompt,
 
 CacheLookup Cache::lookup(std::span<const uint32_t> prompt,
                           PromptIdentity identity,
-                          const CacheProbe *probe) {
+                          const CacheProbe *probe,
+                          bool uses) {
   CacheLookup result;
   std::vector<uint64_t> fallback;
   std::span<const uint64_t> blocks;
@@ -392,7 +393,7 @@ CacheLookup Cache::lookup(std::span<const uint32_t> prompt,
     if (resident != blocks.rbegin() && resident != blocks.rend())
       kv_.touch(*resident);
     result.kvBoundary = static_cast<uint32_t>(blocks.size() * KvCache::pageTokens);
-    result.state = states_.acquireDeepest(blocks);
+    result.state = states_.acquireDeepest(blocks, uses);
     if (result.kvBoundary > result.resumeBoundary() && kv_.stateBelow(blocks.back()))
       result.junctionBoundary = result.kvBoundary;
   }
@@ -499,6 +500,11 @@ model::KvPageSource Cache::sourceOf(uint32_t page) const {
 
 void Cache::pagesChanged(Request &active, uint32_t first) noexcept {
   active.dirtyFrom = std::min(active.dirtyFrom.value_or(first), first);
+}
+
+void Cache::passCommittedBlocks(uint64_t requestId, uint32_t committedTokens) {
+  Request &active = request(requestId);
+  active.passedBlocks = std::max(active.passedBlocks, committedTokens / KvCache::pageTokens);
 }
 
 uint32_t Cache::publishCommittedBlocks(uint64_t requestId,
@@ -711,8 +717,8 @@ void Cache::windowAtInto(const Request &active, uint32_t index, std::vector<uint
 }
 
 uint32_t Cache::windowStart(const Request &active) const noexcept {
-  const auto published = static_cast<uint32_t>(active.cachedBlocks.size());
-  return published - std::min(published, window_->windowPages);
+  const uint32_t committed = std::max(static_cast<uint32_t>(active.cachedBlocks.size()), active.passedBlocks);
+  return committed - std::min(committed, window_->windowPages);
 }
 
 void Cache::holdBlock(Request &active, uint32_t index, uint64_t block) {

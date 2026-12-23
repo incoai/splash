@@ -83,6 +83,7 @@ class RequestContractTests(HarnessTestCase):
                             "response_format",
                             "chat_template_kwargs",
                             "cache_salt",
+                            "cache_write",
                         )
                     ),
                 },

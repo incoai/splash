@@ -959,6 +959,226 @@ void testHostPressureStillRecyclesLruStateForRefusedBuffers() {
           "recycling under host pressure grew state or drained KV cache");
 }
 
+engine::EngineRequest readsOnly(engine::EngineRequest value) {
+  value.readsCacheOnly = true;
+  return value;
+}
+
+// Under macOS's warning a short request beside a conversation that waits for its next turn takes that conversation's
+// one state. One that only reads the cache takes nothing of it, publishes nothing and gives back what it held, and
+// the next turn resumes.
+void testAReadOnlyRequestKeepsTheNextTurnsState() {
+  for (const bool readOnly : {false, true}) {
+    test::EngineHarness harness({.pages = 256, .memory = test::FakeMemory::Config{}});
+    harness.model.laneFootprintBytes = 2 * State().bytes();
+    harness.model.decodeFinishes = false;
+    double pass = harness.now();
+    const auto run = [&](EngineRequest value) {
+      harness.engine.submit(std::move(value));
+      while (!idle(harness.engine) || harness.now() < pass) {
+        if (!harness.engine.commandInFlight() && harness.now() >= pass) {
+          static_cast<void>(harness.governor->controlPass(harness.now()));
+          pass = harness.now() + 500.0;
+        }
+        if (!harness.tick())
+          harness.advanceTo(harness.now() + 1.0);
+      }
+    };
+    // Other applications leave the host no room at all.
+    test::FakeMemory &memory = *harness.memory;
+    memory.setHost(memory.hostBytes() - test::GovernorLimits{}.hostSpareReserveBytes, MemoryPressure::Warning);
+    harness.governor->setPressure(MemoryPressure::Warning);
+    std::vector<uint32_t> conversation(1025, 7);
+    run(harness.request(1, conversation));
+    const auto before = harness.cache.snapshot();
+    require(before.stateCache.entries == 1, "the conversation did not keep one state under the warning");
+
+    EngineRequest review = harness.request(2, std::vector<uint32_t>(341, 9));
+    review.maxNewTokens = 40;
+    run(readOnly ? readsOnly(std::move(review)) : std::move(review));
+    require(harness.events.outputs.at(2).size() == 40, "the short request did not finish");
+    const auto after = harness.cache.snapshot();
+    if (readOnly)
+      require(after.stateCache.entries == 1 && after.stateCache.publications == before.stateCache.publications &&
+                  after.stateCache.evictions == before.stateCache.evictions &&
+                  after.pool.pagesPrefix == before.pool.pagesPrefix && !after.pool.pagesActive,
+              "a request that only reads the cache changed it");
+
+    conversation.push_back(8);
+    run(harness.request(3, conversation));
+    require(harness.events.starts.back() == (readOnly ? 1024u : 0u),
+            std::string(readOnly ? "a read-only" : "an ordinary") + " request left the next turn " +
+                std::to_string(harness.events.starts.back()) + " tokens");
+  }
+}
+
+// It resumes from a cached prefix, and its output's work is any request's: the same rows, the same captures inside
+// them. What it computed past the prefix nothing finds.
+void testAReadOnlyRequestReadsThePrefixAndKeepsNothing() {
+  std::vector<uint32_t> prompt(65, 5);
+  prompt.resize(6000, 6);
+  std::array<std::vector<std::pair<uint32_t, uint64_t>>, 2> captured;
+  std::array<std::vector<uint32_t>, 2> outputs;
+  for (const bool readOnly : {false, true}) {
+    test::EngineHarness harness({.pages = 512});
+    harness.engine.submit(harness.request(1, std::vector<uint32_t>(65, 5)));
+    harness.runUntilIdle();
+    const auto before = harness.cache.snapshot();
+    const uint64_t capturesBefore = harness.engine.snapshot().stateCaptures;
+    EngineRequest value = harness.request(2, prompt);
+    harness.engine.submit(readOnly ? readsOnly(std::move(value)) : std::move(value));
+    harness.runUntilIdle();
+    require(harness.events.starts == std::vector<uint32_t>{0, 64}, "the prefix was not restored");
+    captured[readOnly] = capturedStates(harness.model, 2);
+    // The states captured inside a command, as the engine counts them.
+    require(harness.engine.snapshot().stateCaptures - capturesBefore ==
+                static_cast<uint64_t>(std::ranges::count_if(
+                    captured[readOnly], [](const auto &capture) { return capture.first != capture.second; })),
+            "the request's captures were not counted");
+    outputs[readOnly] = harness.events.outputs.at(2);
+    const auto after = harness.cache.snapshot();
+    const bool unchanged = after.stateCache.entries == before.stateCache.entries &&
+                           after.pool.pagesPrefix == before.pool.pagesPrefix && !after.pool.pagesActive;
+    require(unchanged == readOnly, "the prompt's KV and states were kept or dropped wrongly");
+    require(harness.cache.probe(prompt, {}).cachedTokens() == (readOnly ? 64u : 5984u),
+            "a later request finds the wrong prefix");
+  }
+  require(!captured[0].empty() && captured[0] == captured[1] && !outputs[0].empty() && outputs[0] == outputs[1],
+          "a request that only reads the cache ran other work than any request");
+}
+
+// Its windowed lane, which publishes no block for its window to pass, recycles its units as any lane does.
+void testAReadOnlyWindowedLaneRecyclesItsUnits() {
+  std::array<uint32_t, 2> most{};
+  for (const bool readOnly : {false, true}) {
+    test::EngineHarness harness({.pages = 1024, .shape = test::commandShape(128), .window = CacheWindowPolicy{4, 5}});
+    EngineRequest value = harness.request(1, std::vector<uint32_t>(3000, 1));
+    harness.engine.submit(readOnly ? readsOnly(std::move(value)) : std::move(value));
+    harness.runUntil([&] {
+      most[readOnly] = std::max(most[readOnly], harness.cache.snapshot().pool.pagesActive);
+      harness.cache.checkInvariants();
+      return idle(harness.engine);
+    }, "the windowed request did not finish");
+    require(harness.events.completedCount == 1 && !harness.events.failedCount && harness.events.outputs.contains(1) &&
+                !harness.cache.snapshot().pool.pagesActive,
+            "the windowed request failed or kept its units");
+  }
+  require(most[1] && most[1] <= most[0], "a windowed lane that publishes nothing held " + std::to_string(most[1]) +
+                                             " pages at most, any lane " + std::to_string(most[0]));
+}
+
+// Suspended for a request above it, it replays from the prefix it restored and finishes.
+void testAReadOnlyRequestResumes() {
+  test::EngineHarness harness({.pages = 512, .shape = [](Executor &shape) { shape.lanes = shape.maximumLanes = 1; }});
+  harness.model.decodeFinishes = false;
+  harness.engine.submit(harness.request(1, std::vector<uint32_t>(65, 5)));
+  harness.runUntilIdle();
+  const uint64_t published = harness.cache.snapshot().stateCache.publications;
+  EngineRequest value = harness.request(2, std::vector<uint32_t>(500, 5));
+  value.maxNewTokens = 200;
+  value.priority = RequestPriority::Background;
+  harness.engine.submit(readsOnly(std::move(value)));
+  harness.runUntil([&] { return harness.events.outputs[2].size() >= 40; }, "the read-only request did not decode");
+  EngineRequest urgent = harness.request(3, {3});
+  urgent.priority = RequestPriority::Foreground;
+  harness.engine.submit(std::move(urgent));
+  harness.runUntilIdle();
+  require(harness.model.suspensions == 1 && harness.model.lastRestoredTokens == 64 &&
+              harness.events.outputs.at(2).size() == 200 && !harness.events.failedCount &&
+              harness.cache.snapshot().stateCache.publications == published,
+          "a suspended read-only request did not resume, finish and publish nothing: suspensions " +
+              std::to_string(harness.model.suspensions) + ", tokens " +
+              std::to_string(harness.events.outputs.at(2).size()) + ", failed " +
+              std::to_string(harness.events.failedCount) + ", states published " +
+              std::to_string(harness.cache.snapshot().stateCache.publications - published));
+}
+
+// A request of its prompt that waits beside it starts when one of any other prompt does: it waits for no state, which
+// this one would not publish.
+void testAReadOnlyRequestHoldsNoOneBack() {
+  const std::vector<uint32_t> prompt(12'000, 5);
+  std::array<uint32_t, 2> reached{};
+  for (const bool shares : {false, true}) {
+    test::EngineHarness harness({.pages = 1024});
+    EngineRequest first = readsOnly(harness.request(1, prompt));
+    first.returnProgress = true;
+    harness.engine.submit(std::move(first));
+    require(harness.tick(), "the read-only request did not start");
+    harness.engine.submit(harness.request(2, std::vector<uint32_t>(12'000, shares ? 5 : 6)));
+    harness.runUntil([&] { return harness.events.startIds.size() == 2; }, "the second request did not start");
+    const std::vector<uint32_t> &progress = harness.events.progress[1];
+    reached[shares] = progress.empty() ? 0 : progress.back();
+    harness.runUntilIdle();
+    require(harness.events.starts.back() == 0, "the second request found a prefix no request published");
+  }
+  require(reached[0] == reached[1],
+          "beside a read-only prompt, one that shares it started after " + std::to_string(reached[1]) +
+              " of its tokens, any other after " + std::to_string(reached[0]));
+
+  // Its prefill still captures the state where a sibling's prompt parts from its own, as any request's does, and the
+  // sibling does not wait for it.
+  test::EngineHarness siblings({.pages = 4096});
+  std::vector<uint32_t> parting(4272, 7);
+  siblings.engine.submit(readsOnly(siblings.request(1, parting)));
+  require(siblings.tick() && siblings.engine.commandInFlight(), "the read-only prompt did not start");
+  std::fill(parting.begin() + 4224, parting.end(), 8);
+  siblings.engine.submit(siblings.request(2, parting));
+  bool waited = false;
+  siblings.runUntil([&] {
+    waited = waited || siblings.engine.snapshot().scheduler.waitingPrefix != 0;
+    return idle(siblings.engine);
+  }, "the siblings did not finish");
+  const auto captured = capturedStates(siblings.model, 1);
+  require(std::ranges::find(captured, 4224u, &std::pair<uint32_t, uint64_t>::first) != captured.end() &&
+              !waited && siblings.events.starts == std::vector<uint32_t>{0, 0},
+          "a read-only prompt did not capture the state where its sibling parts from it, or the sibling waited for it");
+}
+
+// It resumes from a checkpoint another request left, at the point its own prompt's state would take, and leaves it a
+// checkpoint: any other request makes that its prompt's state.
+void testAReadOnlyRequestLeavesACheckpointAsItIs() {
+  for (const bool readOnly : {false, true}) {
+    test::EngineHarness harness({.pages = 1024});
+    const std::vector<uint32_t> prompt(12'000, 5);
+    harness.engine.submit(harness.request(1, prompt));
+    harness.runUntil([&] { return harness.cache.snapshot().stateCache.checkpointEntries == 1; },
+                     "the prompt left no checkpoint");
+    harness.engine.cancel(1, harness.now());
+    harness.runUntilIdle();
+    const uint32_t point = harness.cache.probe(prompt, {}).cachedTokens();
+    EngineRequest reader = harness.request(2, std::vector<uint32_t>(prompt.begin(), prompt.begin() + point + 1));
+    harness.engine.submit(readOnly ? readsOnly(std::move(reader)) : std::move(reader));
+    harness.runUntilIdle();
+    require(point && harness.events.starts.back() == point &&
+                harness.cache.snapshot().stateCache.checkpointEntries == (readOnly ? 1u : 0u) &&
+                harness.cache.probe(prompt, {}).cachedTokens() == point,
+            std::string(readOnly ? "a read-only" : "an ordinary") + " request left the checkpoint at " +
+                std::to_string(point) + " in the wrong class");
+  }
+}
+
+// Two conversations are cached, and a request reads the older one's prefix. The next claim for memory still takes the
+// older one: the reader does not count as its use, so the newer one's next turn resumes.
+void testAReadOnlyRequestLeavesTheCachesOrder() {
+  for (const bool readOnly : {false, true}) {
+    test::EngineHarness harness({.pages = 72});
+    std::vector<uint32_t> older(1025, 5), newer(1025, 6);
+    harness.engine.submit(harness.request(1, older));
+    harness.runUntilIdle();
+    harness.engine.submit(harness.request(2, newer));
+    harness.runUntilIdle();
+    older.push_back(9);
+    EngineRequest reader = harness.request(3, older);
+    harness.engine.submit(readOnly ? readsOnly(std::move(reader)) : std::move(reader));
+    harness.runUntilIdle();
+    harness.engine.submit(harness.request(4, std::vector<uint32_t>(400, 7)));
+    harness.runUntilIdle();
+    require(harness.cache.probe(readOnly ? newer : older, {}).cachedTokens() == 1024 &&
+                harness.cache.probe(readOnly ? older : newer, {}).cachedTokens() < 1024,
+            std::string(readOnly ? "a read-only" : "an ordinary") + " request left the caches in the wrong order");
+  }
+}
+
 // The governor's host pause as the engine meets it: other applications leave
 // the host short of the governor's margin (GovernedHost::pause), and the
 // governor refuses KV growth and a lane's state for the host unless they are
@@ -6964,6 +7184,13 @@ std::span<const test::TestCase> memoryTests() {
       {"testConcurrencyLimitDoesNotEvictCache", testConcurrencyLimitDoesNotEvictCache},
       {"testHostPressureStillRecyclesLruStateForRefusedBuffers",
        testHostPressureStillRecyclesLruStateForRefusedBuffers},
+      {"testAReadOnlyRequestLeavesACheckpointAsItIs", testAReadOnlyRequestLeavesACheckpointAsItIs},
+      {"testAReadOnlyRequestLeavesTheCachesOrder", testAReadOnlyRequestLeavesTheCachesOrder},
+      {"testAReadOnlyRequestKeepsTheNextTurnsState", testAReadOnlyRequestKeepsTheNextTurnsState},
+      {"testAReadOnlyRequestReadsThePrefixAndKeepsNothing", testAReadOnlyRequestReadsThePrefixAndKeepsNothing},
+      {"testAReadOnlyWindowedLaneRecyclesItsUnits", testAReadOnlyWindowedLaneRecyclesItsUnits},
+      {"testAReadOnlyRequestResumes", testAReadOnlyRequestResumes},
+      {"testAReadOnlyRequestHoldsNoOneBack", testAReadOnlyRequestHoldsNoOneBack},
       {"testRequestInServiceGrowsThroughTheHostPause", testRequestInServiceGrowsThroughTheHostPause},
       {"testAHostRefusedGrowthTakesOnlyWhatFreesNow", testAHostRefusedGrowthTakesOnlyWhatFreesNow},
       {"testFirstRequestStartsThroughTheHostPause", testFirstRequestStartsThroughTheHostPause},

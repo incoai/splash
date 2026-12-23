@@ -215,6 +215,7 @@ class SamplingTests(HarnessTestCase):
             "seed": 7,
             "priority": "background",
             "cache_salt": "salt",
+            "cache_write": False,
         }
         self.assertEqual(set(fields), set(request_fields.CHAT_GENERATION_FIELDS))
         # A value of each field that Chat refuses.
@@ -230,6 +231,7 @@ class SamplingTests(HarnessTestCase):
                 "priority must be foreground, normal, or background",
             ),
             "cache_salt": ("", "cache_salt must be a non-empty string"),
+            "cache_write": (0, "cache_write must be a boolean"),
             "presence_penalty": (3, "presence_penalty must be a number in [-2, 2]"),
             "frequency_penalty": (-3, "frequency_penalty must be a number in [-2, 2]"),
             "repetition_penalty": (0, "repetition_penalty must be a positive number"),
@@ -245,8 +247,10 @@ class SamplingTests(HarnessTestCase):
                 self.assertEqual(
                     frame.sampling, native_wire.SamplingParameters(**sampling)
                 )
-                self.assertTrue(
-                    frame.flags & native_wire.RequestFlag.IGNORE_END_OF_SEQUENCE
+                self.assertEqual(
+                    frame.flags,
+                    native_wire.RequestFlag.IGNORE_END_OF_SEQUENCE
+                    | native_wire.RequestFlag.READS_CACHE_ONLY,
                 )
                 self.assertEqual(
                     (frame.seed, frame.priority, frame.cache_salt),

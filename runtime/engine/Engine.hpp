@@ -777,10 +777,10 @@ private:
   // mode that restores the chain ending at `chainEnd`, `spec` the claim its
   // admission makes. A fresh start needs a tier that takes writes and a
   // write budget for what Spill requests committed (Cache::spillGate);
-  // refused either, it goes on in memory where memory allows (inMemory), and
-  // is refused otherwise. Then the SSD cache's quota of active KV
-  // (Cache::spillRoom) must hold the pages it publishes up to its
-  // projection. Short of that, unless every request spills or its images
+  // refused either, or only reading the cache, it goes on in memory where
+  // memory allows (inMemory), and is refused otherwise. Then the SSD cache's
+  // quota of active KV (Cache::spillRoom) must hold the pages it publishes up
+  // to its projection. Short of that, unless every request spills or its images
   // would refuse it in memory (imagesFit), a start goes on in memory where
   // memory allows; otherwise the quota bounds its output to
   // what it holds, if that leaves a token of it past what the request holds,

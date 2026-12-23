@@ -118,15 +118,17 @@ TakeRights takeRights(const ClaimSpec &spec, const Need &need, MemoryPressure pr
   return {.units = true,
           .waitsForWrites = waits,
           .waitsForLandings = waits && !host,
-          .inUse = (inService && waits && spec.reach == ReclaimClass::InUse) || hostCritical,
-          .certainReuse = spec.cls == ClaimClass::Growth || (host && !critical && !spec.takesReuse) ? Reuse::None
+          .inUse = (inService && waits && spec.reach == ReclaimClass::InUse && !spec.sparesReuse) || hostCritical,
+          .certainReuse = spec.cls == ClaimClass::Growth || spec.sparesReuse ||
+                                  (host && !critical && !spec.takesReuse)
+                              ? Reuse::None
                           : spec.cls == ClaimClass::Optional || exchange ? Reuse::ResumePoint
                                                                          : Reuse::All,
           .reserves = critical || inService || spec.cls == ClaimClass::Start ? Reserves::NextExtent : Reserves::None,
           .rebuiltPools = !belowALane && spec.cls != ClaimClass::Growth,
           .storeAboveFloor = !belowALane && ((inService && waits) || hostCritical),
           .passCommand = inService && waits && spec.supersedes,
-          .convertLane = inService && waits && spec.kvGrowth ? spec.requestId : 0,
+          .convertLane = inService && waits && spec.kvGrowth && !spec.sparesReuse ? spec.requestId : 0,
           .lanes = need.hostRefused || spec.laneNeeds                      ? Lanes::Own
                    : host && pressure != MemoryPressure::Normal            ? Lanes::All
                    : waits && (inService || spec.cls == ClaimClass::Start) ? Lanes::AtOrBelow
@@ -330,8 +332,16 @@ bool MemoryLedger::holdsGrowth() const noexcept {
 uint64_t MemoryLedger::hostRefusedWaitingBytes(ClaimId except) const noexcept {
   uint64_t bytes = 0;
   for (const auto &[id, state] : claims_)
-    if (id != except.value && (state.waiting || state.hostRefusedWaiting) && state.refusal.hostRefused)
-      bytes = saturatingAdd(bytes, state.refusal.bytes);
+    if (id != except.value)
+      bytes = saturatingAdd(bytes, state.hostRefusedWaitingBytes());
+  return bytes;
+}
+
+uint64_t MemoryLedger::hostRefusedReuseBytes() const noexcept {
+  uint64_t bytes = 0;
+  for (const auto &[id, state] : claims_)
+    if (!state.spec.sparesReuse)
+      bytes = saturatingAdd(bytes, state.hostRefusedWaitingBytes());
   return bytes;
 }
 

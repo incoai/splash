@@ -785,11 +785,14 @@ public:
   // Pin the usable prefix before potentially evicting for active allocations.
   // Accounting is separate: failed admission retries are not extra samples.
   // A probe of the prompt that has seen the KV graph as it is supplies the
-  // matched chain; otherwise the prompt is matched again.
+  // matched chain; otherwise the prompt is matched again. The state it
+  // pins keeps its place in the recency order unless the lookup `uses` it
+  // (StateCache::acquireDeepest).
   [[nodiscard]] CacheLookup lookup(
       std::span<const uint32_t> prompt,
       PromptIdentity identity,
-      const CacheProbe *probe = nullptr);
+      const CacheProbe *probe = nullptr,
+      bool uses = true);
   void recordLookup(const CacheLookup &lookup);
   // Gives a state the lookup restored from disk the RAM copy `copy` takes
   // (StateRestore::snapshot, in a claim of the request), asked only while
@@ -863,6 +866,9 @@ public:
                                   std::span<const uint32_t> exactTokens,
                                   uint32_t committedTokens,
                                   PromptIdentity identity);
+  // The same tokens of a request that publishes no block: the window moves
+  // past them as it does past published ones (windowStart).
+  void passCommittedBlocks(uint64_t requestId, uint32_t committedTokens);
   [[nodiscard]] uint64_t blockAt(uint64_t requestId, uint32_t boundary) const;
   [[nodiscard]] bool reuseCompositeState(uint64_t kvBlock, bool checkpoint);
   // Reuses the state at this block in either tier, as reuseCompositeState()
@@ -1129,6 +1135,8 @@ private:
     // End of the last reservation that skipped clearing whole blocks.
     uint32_t unclearedEnd = 0;
     std::vector<uint64_t> cachedBlocks;
+    // Its committed blocks, where it publishes none (passCommittedBlocks).
+    uint32_t passedBlocks = 0;
     KvMode mode = KvMode::Resident;
     // The last cut (cutPageTable) and the first page changed since, if any.
     uint64_t revision = 0;
@@ -1167,8 +1175,8 @@ private:
   // refills one buffer per block instead of allocating per block.
   static void windowAtInto(const Request &active, uint32_t index, std::vector<uint32_t> &window);
   // The first logical page a command of the request reads its window from:
-  // windowPages pages before its published blocks end, as its rows lie at
-  // or past them.
+  // windowPages pages before its published blocks end, or its committed ones
+  // where it publishes none, as its rows lie at or past them.
   [[nodiscard]] uint32_t windowStart(const Request &active) const noexcept;
   // The units of the blocks the request's window passed leave it (windowStart).
   void leavePassedUnits(Request &active);

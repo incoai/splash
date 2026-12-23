@@ -411,15 +411,23 @@ Engine::SpillAdmission Engine::admitSpill(Request &active, bool resuming, uint64
     return memory.room ? promptTokensHeld(memory.room->heldTokens) : 0;
   };
   // A resume goes on spilling whatever the tier and the write budget: its
-  // writes are in use, and pages a closed tier does not take stay Full.
+  // writes are in use, and pages a closed tier does not take stay Full. A
+  // request that only reads the cache never spills: a Spill lane's writes
+  // publish its blocks.
   if (!resuming) {
-    if (const SpillGate gate = cache_.spillGate(); gate != SpillGate::Open) {
+    const bool readsOnly = active.request.readsCacheOnly;
+    if (const SpillGate gate = cache_.spillGate(); readsOnly || gate != SpillGate::Open) {
       const InMemory memory = inMemory(active, spec);
       if (memory.admission)
         return goInMemory(memory);
       const std::string reason = "requests past " + std::to_string(geometry.residentTokens) +
                                  " tokens keep their KV on the SSD cache, ";
-      if (gate == SpillGate::WriteBudget) {
+      if (readsOnly) {
+        settle(active, {.outcome = LaneOutcome::CapacityExhausted,
+                        .message = "a request with cache_write false keeps its KV in memory, which holds at most " +
+                                   std::to_string(geometry.residentTokens) + " tokens of one" + shortfall(memory),
+                        .capacity = {CapacityLimit::Memory, memoryFits(memory)}});
+      } else if (gate == SpillGate::WriteBudget) {
         ++counters_.spill.refusedWriteBudget;
         // It refills over hours: a retry may succeed once it covers again
         // what Spill requests committed, or sooner as they end.
@@ -511,7 +519,7 @@ void Engine::waitForResources(Request &active, double now, const Denial &denial)
 bool Engine::competesForQuota(const Request &active) const {
   if (active.lane)
     return cache_.holdsActiveKvQuota(active.request.id);
-  return (active.placement && *active.placement == KvMode::Spill) ||
+  return (active.placement == KvMode::Spill && !active.request.readsCacheOnly) ||
          (active.admissionProbe && cache_.restoreTakesQuota(active.admissionProbe->restoredChain()));
 }
 
@@ -844,6 +852,10 @@ uint32_t Engine::reserveCaptures(Request &active, const BatchItem &item,
     // An optional extension may give up the page, not the recovery point
     // the lane needs if the command is cancelled. Pin it only for reclaim.
     std::optional<CompositeStateLease> pin;
+    ClaimSpec spec = claimFor(active, ClaimClass::Optional);
+    spec.timing = NeedTiming::Immediate;
+    spec.supersedes = supersedes;
+    spec.laneNeeds = true;
     const auto kv = allocate(
         [&] {
           auto admission = cache_.ensureTokens(active.request.id, next, std::numeric_limits<uint64_t>::max(),
@@ -852,14 +864,7 @@ uint32_t Engine::reserveCaptures(Request &active, const BatchItem &item,
             pin = cache_.pinState(active.latestCheckpoint.kvBlock);
           return admission;
         },
-        {.cls = ClaimClass::Optional,
-         .requestId = active.request.id,
-         .rank = rankOf(active),
-         .timing = NeedTiming::Immediate,
-         .supersedes = supersedes,
-         .priority = active.request.priority,
-         .laneNeeds = true},
-        Refusal::Settled);
+        spec, Refusal::Settled);
     if (!kv.admission.granted()) {
       if (passed)
         static_cast<void>(reserve(index));
@@ -871,7 +876,7 @@ uint32_t Engine::reserveCaptures(Request &active, const BatchItem &item,
 
 void Engine::reserveReplyCapture(Request &active, std::vector<StateCapture> &states,
                                  std::vector<LaneCapture> &captures, bool supersedes) {
-  if (!model_.capturesInDecode())
+  if (!model_.capturesInDecode() || active.request.readsCacheOnly)
     return;
   // A cycle retains rows from the tokens the lane holds on, a verify block's
   // most at most and none past its output limit: one reserved for a page they
@@ -1003,6 +1008,7 @@ void Engine::noteMemoryWait(Request &active) {
 
 ClaimSpec Engine::claimFor(const Request &active, ClaimClass cls) const {
   return {.cls = cls,
+          .sparesReuse = active.request.readsCacheOnly,
           .requestId = active.request.id,
           .rank = rankOf(active),
           .reach = cls == ClaimClass::InService ? growthClass(active) : ReclaimClass::Ordinary,

@@ -3042,12 +3042,14 @@ The resume point is the newest ordinary state in RAM (`StateCache::resumePoint`)
 the one a conversation's next turn most likely resumes from; the chains queued
 requests will restore are of certain reuse too. Only the KV of the lanes in
 service is never taken: every other claim takes certain reuse in its recency
-order, starts and the host's pass among them, but a pool's growth, which takes
-none, and optional work and immediate exchanges, which take the resume
+order, starts and the host's pass among them, but a pool's growth and a request
+that only reads the cache ([below](#requests-that-only-read-the-cache)), which
+take none, and optional work and immediate exchanges, which take the resume
 point alone. Kept from starts
 and the host's pass, queued chains made sessions arriving together take turns
 (#758). The host's own pass takes certain reuse only while a start it refused
-waits, or at critical pressure: a pass for its margin alone, which other
+waits, other than one that only reads the cache, or at critical pressure: a pass
+for its margin alone, which other
 applications' growth asks for, keeps it with the SSD cache or without, so an
 idle conversation's next turn finds it in RAM. An engine whose weights are
 released, by the idle release or `POST /v1/memory/release`, keeps nothing for
@@ -3119,8 +3121,10 @@ buffers its lane takes that the pool lacks and the lanes' projected growth
 (`Engine::residentRoom`), as the memory plan counts one request
 (`ContextBounds::resident`), not the states its prefill captures, which take
 buffers only where memory has them; else Spill. A Spill start the SSD cache
-cannot take (closed, its write budget spent, or its room short of the
-projection) goes on in memory only where its projection fits one request's
+cannot take (closed, its write budget spent, its room short of the
+projection, or the request [only reading the
+cache](#requests-that-only-read-the-cache))
+goes on in memory only where its projection fits one request's
 resident context (`Engine::inMemory`). There it starts Resident where the claim its admission makes covers its Resident
 KV now, as placement prices it. Beside another lane in service that claim
 is a `Start`'s, whose test placed it Spill unless every request spills;
@@ -3132,11 +3136,13 @@ lane's growth is, which takes the pooled buffers the next lane starts from
 too, and short of the projection the KV it covers bounds the output, as the
 quota bounds a Spill start's, where it holds the prompt and a token past it
 with the 7 rows past that its decode step verifies (`Cache::growthPages`).
-Otherwise one the tier refuses is refused, and one whose room is short takes
+Otherwise one that the tier refuses or that only reads the cache is refused, and
+one whose room is short takes
 the SSD cache's bound on its output or waits for its quota as a Spill start
 does, and is otherwise refused at its start rather than fail partway through
-its prefill. The refusal names what the SSD cache has for it and, within the
-resident context, what memory has for its least start
+its prefill. The refusal names what the SSD cache has for it, unless it only
+reads the cache, and, within the resident context, what memory has for its
+least start
 (`Engine::memoryShortfall`, as `capacity_exhausted` names memory). The lanes' projected growth (`Engine::laneDemand`) is each lane's
 KV up to its projection and what the lanes that hold Index pages still lack
 to read it: their hot block floors, and in prefill their history's staging
@@ -3522,6 +3528,32 @@ finds that cache free to go. A store a burst shrank so comes back a chunk per
 30 s once requests stop going short, even when the burst's KV, cached, fills
 the room. `memory_governor.growth_allowed` is false while the host refuses
 growth into free room.
+
+### Requests that only read the cache
+
+A request with `"cache_write": false` (`EngineRequest::readsCacheOnly`) resumes
+from the deepest cached state as any other does. Under macOS's memory warning a
+hybrid model may keep one state, and a one-shot request can cost the
+conversation beside it that state in two ways: its claims take it, or its own
+replay point becomes the resume point in its place. So a request that only reads
+the cache:
+
+- publishes no KV and no state. Its lane passes its committed blocks
+  (`Cache::passCommittedBlocks`), and the buffers of the states it captures
+  return to the model's pool. Its prefill captures at the boundaries any
+  request's does, since a capture changes the last bits of the rows past it ([state
+  precision](server.md#state-precision)). No peer waits for a prefix it
+  computes.
+- leaves the state it reads its place in RAM's recency order, so that a shared
+  prefix's state does not become the resume point.
+- takes neither certain reuse nor anything in use, for its start, its growth and
+  its optional work (`ClaimSpec::sparesReuse`). Short of critical pressure, the
+  host's pass takes certain reuse only for what the host refused other claims
+  (`MemoryLedger::hostRefusedReuseBytes`), and then frees for the rest without
+  it.
+- never spills, since a Spill lane's writes publish its blocks: placed Spill, it
+  goes on as a start the SSD cache cannot take ([Placement](#memory-rules)), and
+  its lane never converts.
 
 ### Replay points and checkpoints
 
@@ -5023,8 +5055,9 @@ counters include:
 
 ## Native protocol
 
-The engine receives `ignore_eos` as bit 0 of the request frame's flags word and
-`return_progress` as bit 1; the word rejects undefined bits.
+The engine receives `ignore_eos` as bit 0 of the request frame's flags word,
+`return_progress` as bit 1 and `cache_write` `false` as bit 6; the word rejects
+undefined bits.
 
 A request whose thinking a budget caps may carry a thinking budget: its tokens,
 the end tokens the engine selects where it runs out, the last of which closes

@@ -599,6 +599,47 @@ void testAHostRefusedStartBesideALaneTakesAQueuedChain() {
   }
 }
 
+// Beside a lane in service, the host refuses a start that only its passes taking an idle conversation's state could
+// meet. For one that only reads the cache they leave that state, and it starts once the host has room; for any other
+// they take it.
+void testAHostRefusedReadOnlyStartKeepsTheResumePoint() {
+  for (const bool readOnly : {false, true}) {
+    test::EngineHarness harness({.pages = 256, .memory = test::FakeMemory::Config{}});
+    harness.model.laneFootprintBytes = 64 * 1024;
+    std::vector<uint32_t> conversation(1025, 5);
+    harness.engine.submit(harness.request(1, conversation));
+    harness.runUntilIdle();
+    harness.engine.submit(maskedForeground(2, std::vector<uint32_t>(64, 2)));
+    harness.runUntil([&] { return harness.events.maskRequests.size() == 1; }, "the lane did not wait for its mask");
+    test::FakeMemory &memory = *harness.memory;
+    const uint64_t other = memory.hostBytes() - memory.total() - test::GovernorLimits{}.hostSpareReserveBytes;
+    memory.setHost(other - kHostMarginBytes - 48 * 1024, MemoryPressure::Normal);
+    EngineRequest start = harness.request(3, std::vector<uint32_t>(129, 3));
+    start.readsCacheOnly = readOnly;
+    harness.engine.submit(std::move(start));
+    bool refused = false;
+    double pass = harness.now();
+    for (const double end = harness.now() + 3000.0; harness.now() < end && !harness.events.outputs.contains(3);) {
+      if (harness.now() >= pass) {
+        static_cast<void>(harness.governor->controlPass(harness.now()));
+        pass = harness.now() + 500.0;
+      }
+      if (!harness.tick())
+        harness.advanceTo(harness.now() + 1.0);
+      refused = refused || harness.governor->ledger().hostRefusedWaitingBytes() != 0;
+    }
+    conversation.push_back(6);
+    const uint32_t kept = harness.cache.probe(conversation, {}).cachedTokens();
+    require(refused && harness.events.outputs.contains(3) == !readOnly && kept == (readOnly ? 1024u : 0u),
+            std::string("the host's passes for ") + (readOnly ? "a read-only" : "an ordinary") + " start left " +
+                std::to_string(kept) + " tokens of the conversation");
+    memory.setHost(other - 4 * kHostMarginBytes, MemoryPressure::Normal);
+    harness.engine.cancel(2, harness.now());
+    harness.runUntilIdle();
+    require(harness.events.outputs.contains(3) && !harness.events.failedCount, "the start did not run");
+  }
+}
+
 // The host's pass for its margin alone, as other applications grow, with no start it refused waiting, keeps certain
 // reuse, here a queued request's chain, with the SSD cache or without: the queued request finds it in RAM. Only a
 // waiting start the host refused, or critical pressure, lets the pass take it.
@@ -2837,6 +2878,7 @@ std::span<const test::TestCase> rulesTests() {
       {"testAHostRefusedStartIsFreedForByThePass", testAHostRefusedStartIsFreedForByThePass},
       {"testAStartTakesAQueuedChainItsRequestRestoresLater", testAStartTakesAQueuedChainItsRequestRestoresLater},
       {"testAHostRefusedStartBesideALaneTakesAQueuedChain", testAHostRefusedStartBesideALaneTakesAQueuedChain},
+      {"testAHostRefusedReadOnlyStartKeepsTheResumePoint", testAHostRefusedReadOnlyStartKeepsTheResumePoint},
       {"testAHostPassForItsMarginAloneKeepsCertainReuse", testAHostPassForItsMarginAloneKeepsCertainReuse},
       {"testAReleasedEngineGivesBackItsCache", testAReleasedEngineGivesBackItsCache},
       {"testAStartRanksByTheWorkItHolds", testAStartRanksByTheWorkItHolds},

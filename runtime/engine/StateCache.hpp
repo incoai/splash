@@ -42,12 +42,13 @@ public:
 private:
   friend class StateCache;
   CompositeStateLease(StateCache &owner, uint64_t kvBlock, uint32_t boundary,
-                      std::shared_ptr<const CompositeState> state) noexcept;
+                      std::shared_ptr<const CompositeState> state, bool uses) noexcept;
   void reset() noexcept;
 
   StateCache *owner_ = nullptr;
   uint64_t kvBlock_ = 0;
   uint32_t boundary_ = 0;
+  bool uses_ = true;
   std::shared_ptr<const CompositeState> state_;
 };
 
@@ -153,8 +154,10 @@ public:
     completion_ = std::move(notifier);
   }
 
+  // The lease's end counts as a use of its state in the recency order, which
+  // the resume point follows, unless `uses` is false.
   [[nodiscard]] std::optional<CompositeStateLease>
-  acquireDeepest(std::span<const uint64_t> kvChain);
+  acquireDeepest(std::span<const uint64_t> kvChain, bool uses = true);
 
   // Reuses a RAM copy without a restore pin. A normal boundary upgrades a
   // checkpoint; a checkpoint cannot downgrade an ordinary state. False for a
@@ -433,10 +436,10 @@ private:
   // class and recency.
   void labelDisk(uint64_t kvBlock, const Entry &entry) const;
   [[nodiscard]] StateEviction erase(uint64_t kvBlock, bool retirement) noexcept;
-  void release(uint64_t kvBlock) noexcept;
+  void release(uint64_t kvBlock, bool uses) noexcept;
   void unuse(uint64_t kvBlock) noexcept;
   [[nodiscard]] std::optional<CompositeStateLease>
-  acquireBlock(uint64_t kvBlock);
+  acquireBlock(uint64_t kvBlock, bool uses);
   // Places the entry in the orders its copies call for, and names what it
   // asks of its KV (marks), whether it has a RAM copy and the resume point to
   // the KV cache.

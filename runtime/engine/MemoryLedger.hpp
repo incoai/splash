@@ -84,6 +84,10 @@ struct ClaimSpec final {
   // idle state goes for its lane's checkpoint (Cache::cheaperIdlePoint), as a
   // request just queued may restore from it before the wanted chains name it.
   bool contended = false;
+  // A claim of a request that only reads the cache
+  // (EngineRequest::readsCacheOnly): it leaves certain reuse and what is in
+  // use to the requests beside it, and never converts its lane.
+  bool sparesReuse = false;
   uint64_t requestId = 0;                       // 0: the engine's own, a pool's growth, the host
   ClaimRank rank;
   // A Host claim's reach and timing follow macOS's pressure (takeRights),
@@ -279,7 +283,8 @@ struct TakeRights final {
 // every lane while macOS's pressure is above normal, for its deficit under
 // its warning as for its margin under its critical pressure; no other claim.
 // Certain reuse, a queued request's chain or the resume point, goes to every
-// claim but a pool's growth, which takes none of it, optional work, which
+// claim but a pool's growth and one that spares it (ClaimSpec::sparesReuse),
+// which take none of it, optional work, which
 // takes the resume point alone, and the host's pass short of critical
 // pressure with no start it refused waiting, which takes none: the KV of the
 // lanes in service is the only cache no claim takes outside them, and a start
@@ -449,6 +454,10 @@ struct ClaimState final {
   // the wait ends. It holds no room, since the host, not the engine's
   // limit, refused it.
   bool hostRefusedWaiting = false;
+  // The bytes the host refused it while it, or its request, waits.
+  [[nodiscard]] uint64_t hostRefusedWaitingBytes() const noexcept {
+    return (waiting || hostRefusedWaiting) && refusal.hostRefused ? refusal.bytes : 0;
+  }
   // Its request waits for memory, by any refusal (Engine::syncClaims), since
   // then: what /status counts as a waiting claim, held room or not.
   std::optional<double> memoryWaitSinceSeconds;
@@ -565,6 +574,9 @@ public:
   // or whose requests wait to retry.
   [[nodiscard]] bool claimWaiting() const noexcept;
   [[nodiscard]] uint64_t hostRefusedWaitingBytes(ClaimId except = {}) const noexcept;
+  // Of those, the bytes of the claims that may take certain reuse, for which
+  // the host's pass takes it too (ClaimSpec::takesReuse).
+  [[nodiscard]] uint64_t hostRefusedReuseBytes() const noexcept;
   // The units the pools gave back since the engine started.
   [[nodiscard]] uint64_t poolReleases() const noexcept;
   // How free()'s takes kept to its counts since the engine started, which

@@ -580,8 +580,14 @@ bool MemoryGovernor::controlPass(double nowMilliseconds) {
       // order, the store down to its floor at most.
       pass = hostPass(kHostMarginBytes + refused, refused != 0);
       nextHostPassMilliseconds_ = nowMilliseconds + kHostSettleMilliseconds;
-    } else if (const uint64_t deficit = hostRule_.deficitBytes(refused, ledger_.returning().landingBytes)) {
-      pass = hostPass(std::min(kHostMarginBytes, deficit), refused != 0);
+    } else {
+      // Certain reuse goes only for what the host refused the claims that may
+      // take it. The pass frees that first, then the rest without it.
+      const uint64_t landing = ledger_.returning().landingBytes;
+      const uint64_t reuse = ledger_.hostRefusedReuseBytes();
+      const uint64_t first = reuse ? hostRule_.deficitBytes(reuse, landing) : 0;
+      if (const uint64_t deficit = first ? first : hostRule_.deficitBytes(refused, landing))
+        pass = hostPass(std::min(kHostMarginBytes, deficit), first != 0);
     }
   }
   // A released engine keeps nothing for a next turn, which waits for its weights longer than an SSD cache restore

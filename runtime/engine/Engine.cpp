@@ -1044,6 +1044,8 @@ bool Engine::pendingSharedPrefill(Request &active,
 
 uint32_t Engine::awaitedSharedBoundary(Request &waiter, uint32_t resumeBoundary,
                                        const Request &producer) {
+  if (producer.request.readsCacheOnly)
+    return 0;
   const auto remaining =
       std::span(producer.stateBoundaries).subspan(producer.stateBoundaryCursor);
   if (remaining.empty() || remaining.back().tokens <= resumeBoundary)
@@ -1083,8 +1085,10 @@ bool Engine::admit(Request &active, double now) {
   const bool resuming = scheduler_.suspended(active.request.id);
   ModelRequest modelRequest = active.request.modelView();
   modelRequest.prompt = active.exactTokens;
-  CacheLookup lookup = cache_.lookup(modelRequest.prompt, promptIdentity(active.request),
-                                     active.admissionProbe ? &*active.admissionProbe : nullptr);
+  const auto find = [&](const CacheProbe *probe) {
+    return cache_.lookup(modelRequest.prompt, promptIdentity(active.request), probe, !active.request.readsCacheOnly);
+  };
+  CacheLookup lookup = find(active.admissionProbe ? &*active.admissionProbe : nullptr);
   // A start earlier in this pass may have reclaimed a probed state.
   // Count only the chain this lookup still restores when pricing the lane.
   if (active.admissionProbe && active.admissionProbe->cachedTokens() != lookup.resumeBoundary())
@@ -1190,7 +1194,7 @@ bool Engine::admit(Request &active, double now) {
   active.lane = *state.admission.lane;
   active.admission = ++admissions_;
   if (droppedLease)
-    lookup = cache_.lookup(modelRequest.prompt, promptIdentity(active.request));
+    lookup = find(nullptr);
   // The commitment covers the chain it restores too, once the lookup is
   // final, beside the copies on it the quota counts once the start holds
   // them. Writes a reclaim started may have taken the quota admitSpill
@@ -1288,8 +1292,11 @@ void Engine::completeAdmission(Request &active, CacheLookup &lookup,
   // suspended lane's resume, through its own reply, shows nothing.
   if (!resuming)
     active.rendersReplies = lookup.rendersReply;
-  if (lookup.state) {
+  if (lookup.state)
     active.unprovenState = lookup.state->kvBlock();
+  // One that only reads the cache adopts no point, since it would retire a
+  // checkpoint or make it its prompt's state.
+  if (lookup.state && !active.request.readsCacheOnly) {
     active.latestCheckpoint = cache_.checkpointState(lookup.state->kvBlock());
     // A restored replay point of the prompt already has the ordinary state
     // the lane needs, in whichever tier holds it: a promotion that found no
@@ -1372,7 +1379,7 @@ bool Engine::pollRestores() {
     }
     const bool stateRestored = !restore.ticket || restore.ticket->finish();
     if (stateRestored && kv == KvRestoreStatus::None) {
-      if (restore.ticket)
+      if (restore.ticket && !active.request.readsCacheOnly)
         cache_.promoteState(restore.lookup, [&] { return promotedCopy(active, *restore.ticket); }, id);
       completeAdmission(active, restore.lookup, std::move(restore.draft));
       continue;
@@ -1526,6 +1533,10 @@ bool Engine::retireCheckpoint(Request &active) {
 }
 
 void Engine::publishCommittedBlocks(Request &active, uint32_t committedTokens) {
+  if (active.request.readsCacheOnly) {
+    cache_.passCommittedBlocks(active.request.id, committedTokens);
+    return;
+  }
   // A replay owns only the complete pages published before suspension.
   const uint32_t replayed = std::min(committedTokens, active.publishedTokens);
   cache_.publishCommittedBlocks(active.request.id, active.exactTokens, replayed,
@@ -1583,7 +1594,11 @@ void Engine::publishReachedStateBoundaries(
     }
     checkPeers = true;
     endedAtBoundary = objective.tokens == promptProcessed;
-    publishStateBoundary(active, objective, std::move(state), recycled, fromLane, now);
+    // The prefill of one that only reads the cache captures the states any
+    // request's does, since a capture changes the last bits of the rows past
+    // it (docs/server.md, State precision), and gives their buffers back here.
+    if (!active.request.readsCacheOnly)
+      publishStateBoundary(active, objective, std::move(state), recycled, fromLane, now);
   }
   if (captured != captures.size())
     throw std::logic_error("prefill captured a state boundary it did not reach");

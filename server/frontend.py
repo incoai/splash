@@ -234,6 +234,7 @@ class GenerationOptions:
     seed: int
     priority: wire.RequestPriority
     cache_salt: int
+    cache_flags: wire.RequestFlag
     # The thinking tokens of a request that thinks, after which its thinking
     # closes; None for no cap.
     thinking_token_budget: int | None
@@ -770,7 +771,7 @@ class Frontend:
             remaining_request_time(deadline)
             return tokens
 
-    def score_job(self, prompt_tokens, slot_ids, deadline, priority, cache_salt):
+    def score_job(self, prompt_tokens, slot_ids, deadline, priority, cache_salt, flags):
         """A job that reads the logits of `slot_ids` where the prompt ends and
         generates nothing: what a scoring API submits."""
         return Job(
@@ -784,6 +785,7 @@ class Frontend:
             score_tokens=tuple(slot_ids),
             public_id=secrets.token_hex(16),
             cache_salt=cache_salt,
+            flags=flags,
         )
 
     def apply_template(self, body, *, deadline):
@@ -1548,6 +1550,7 @@ class Frontend:
             seed,
             request_fields.priority(body),
             request_fields.cache_salt(body),
+            request_fields.cache_flags(body),
             self._thinking_token_budget(body),
         )
 
@@ -1582,6 +1585,7 @@ class Frontend:
         """The job for a prepared prompt, with the endpoint's own fields: its
         flags are the request's own (request_fields.generation) and those its
         generation options set."""
+        flags |= options.cache_flags
         if options.ignore_eos:
             flags |= wire.RequestFlag.IGNORE_END_OF_SEQUENCE
         return Job(

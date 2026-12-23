@@ -50,14 +50,18 @@ public:
   [[nodiscard]] std::string_view name() const noexcept override { return name_; }
   // Only the units the query's rights take (VictimSource): units in use,
   // the pass command, the buffers a lane starts from, a conversion of the
-  // claimant's own lane (its key) and a release of a lane (its key) of the
-  // claimant's priority only for a claim whose rights take them.
+  // claimant's own lane (its key), a release of a lane (its key) of the
+  // claimant's priority and certain reuse (reused) only for a claim whose
+  // rights take them.
   [[nodiscard]] std::optional<Victim> peek(const VictimQuery &query, const Victim *after) const override {
     ++peeks;
     peeked.push_back(after ? after->key : 0);
     const auto takes = [&](const Victim &unit) {
       switch (unit.kind) {
-      case VictimKind::Memory: return unit.cls != ReclaimClass::InUse || query.rights.inUse;
+      case VictimKind::Memory:
+        return (unit.cls != ReclaimClass::InUse || query.rights.inUse) &&
+               (query.rights.certainReuse != TakeRights::CertainReuse::None ||
+                std::ranges::find(reused, unit.key) == reused.end());
       case VictimKind::Conversion: return unit.key == query.rights.convertLane;
       case VictimKind::Release: return query.reaches(unit.key, query.priority);
       case VictimKind::PassCommand: return query.rights.passCommand;
@@ -116,6 +120,8 @@ public:
 
   std::vector<Victim> units;
   std::vector<uint64_t> taken;
+  // The keys of the units of certain reuse.
+  std::vector<uint64_t> reused;
   std::vector<Victim> landing;
   std::vector<uint64_t> wroteAhead;
   uint64_t unsizedBytes = 0;
@@ -754,6 +760,33 @@ void testGrowthLeavesTheHostWhatAStartItRefusedWaitsFor() {
   }
 }
 
+// The host's pass takes certain reuse only for the start it refused that may take it. What it refused one that spares
+// reuse beside that start, the next pass frees from the rest of the cache, though the first start has not run yet.
+void testTheHostsPassSparesReuseForAClaimThatSparesIt() {
+  Fixture fixture(host(kHostMarginBytes + 1 * kGiB));
+  TestSource cache("cache", &fixture.memory);
+  for (uint64_t key = 1; key <= 8; ++key)
+    cache.units.push_back(unit(key, 128 * kMiB));
+  cache.reused = {1, 2};
+  fixture.memory.hold("cache", 1 * kGiB);
+  fixture.ledger().addSource(cache);
+  const ClaimId start = fixture.ledger().open(request(1, RequestPriority::Normal, ClaimClass::Start));
+  ClaimSpec sparing = request(2, RequestPriority::Normal, ClaimClass::Start);
+  sparing.sparesReuse = true;
+  const ClaimId reader = fixture.ledger().open(sparing);
+  for (const auto &[claim, bytes] : {std::pair{start, 100 * kMiB}, std::pair{reader, 300 * kMiB}}) {
+    fixture.ledger().setHostRefusedWaiting(claim, true);
+    require(fixture.allocate(claim, bytes).failure == metal::AllocationFailure::HostPressure,
+            "a start was not refused by the host");
+  }
+  static_cast<void>(fixture.pass(1.0));
+  require(cache.taken == std::vector<uint64_t>{1}, "the pass did not take one unit for the start that may take reuse");
+  static_cast<void>(fixture.pass(2.5));
+  require(cache.taken == std::vector<uint64_t>{1, 3, 4, 5},
+          "the next pass did not free for the start that spares reuse from the rest of the cache");
+  require(fixture.allocate(start, 100 * kMiB) && fixture.allocate(reader, 300 * kMiB), "a start was not admitted");
+}
+
 // Inside a source its own order holds: a unit behind another waits for it.
 void testSourceOrderIsKeptWithinASource() {
   MemoryLedger ledger;
@@ -832,6 +865,10 @@ void testTakeRightsTable() {
   laneNeeds.laneNeeds = true;
   ClaimSpec below = everything;
   below.priority = RequestPriority::Background;
+  ClaimSpec spares = everything;
+  spares.sparesReuse = true;
+  ClaimSpec optionalSpares = laneNeeds;
+  optionalSpares.sparesReuse = true;
   struct Row final {
     std::string name;
     TakeRights actual;
@@ -862,6 +899,14 @@ void testTakeRightsTable() {
        {.units = true, .waitsForWrites = false, .waitsForLandings = false, .inUse = false, .certainReuse = Reuse::All,
         .reserves = Reserves::NextExtent, .rebuiltPools = true, .storeAboveFloor = false, .passCommand = false,
         .convertLane = 0}},
+      {"in service, for a request that only reads the cache", rights(spares),
+       {.units = true, .waitsForWrites = true, .waitsForLandings = true, .inUse = false, .certainReuse = Reuse::None,
+        .reserves = Reserves::NextExtent, .rebuiltPools = true, .storeAboveFloor = true, .passCommand = true,
+        .convertLane = 0, .lanes = Lanes::AtOrBelow}},
+      {"the KV that request's lane takes anyway", rights(optionalSpares, {.bytes = kMiB, .kv = true}),
+       {.units = true, .waitsForWrites = false, .waitsForLandings = false, .inUse = false, .certainReuse = Reuse::None,
+        .reserves = Reserves::None, .rebuiltPools = true, .storeAboveFloor = false, .passCommand = false,
+        .convertLane = 0, .lanes = Lanes::Own}},
       {"start", rights(start, {.bytes = kMiB, .kv = true}),
        {.units = true, .waitsForWrites = true, .waitsForLandings = true, .inUse = false, .certainReuse = Reuse::All,
         .reserves = Reserves::NextExtent, .rebuiltPools = true, .storeAboveFloor = false, .passCommand = false,
@@ -2855,6 +2900,7 @@ std::span<const test::TestCase> ledgerTests() {
       {"testDeficitCountsHostRefusedClaimsNotAnIdleMargin", testDeficitCountsHostRefusedClaimsNotAnIdleMargin},
       {"testAHostRefusedStartIsAdmittedWithinTwoPasses", testAHostRefusedStartIsAdmittedWithinTwoPasses},
       {"testGrowthLeavesTheHostWhatAStartItRefusedWaitsFor", testGrowthLeavesTheHostWhatAStartItRefusedWaitsFor},
+      {"testTheHostsPassSparesReuseForAClaimThatSparesIt", testTheHostsPassSparesReuseForAClaimThatSparesIt},
       {"testSourceOrderIsKeptWithinASource", testSourceOrderIsKeptWithinASource},
       {"testUnitsKeyedByTheirPlaceAreTakenAsChosen", testUnitsKeyedByTheirPlaceAreTakenAsChosen},
       {"testThePoolsAndWritesEachClaimTakes", testThePoolsAndWritesEachClaimTakes},

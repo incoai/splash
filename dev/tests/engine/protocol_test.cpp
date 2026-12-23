@@ -248,6 +248,12 @@ RequestFrame exampleProgressRequest() {
   return request;
 }
 
+RequestFrame exampleReadsCacheRequest() {
+  RequestFrame request = exampleRequest();
+  request.flags = kReadsCacheOnlyFlag;
+  return request;
+}
+
 // An image, then a video's two groups of two frames, 4x8 patches pooled into
 // two tokens each, as test_protocol_python.py's; the frame counts follow the
 // thinking tokens (kSpanFramesFlag).
@@ -280,6 +286,7 @@ const std::vector<std::pair<std::string, ClientMessage>> &clientMessages() {
       {"request_score", exampleScoreRequest()},
       {"request_ignore_eos", exampleIgnoreEosRequest()},
       {"request_progress", exampleProgressRequest()},
+      {"request_reads_cache", exampleReadsCacheRequest()},
       {"request_video", exampleVideoRequest()},
       {"cancel", CancelFrame{91}},
       // Mask row 1 forces two tokens after its path, row 2 one.
@@ -1124,7 +1131,12 @@ void testRequestFlags() {
   RequestFrame header = request;
   header.flags = RequestThinkingReturns | RequestThinkingHeader;
   CHECK(test, roundTrip(header) == header);
-  for (const uint32_t flags : {1U << 6, 1U << 31, 0xffffffffU}) {
+  // Any request, a score one too, may ask to only read the cache.
+  for (RequestFrame reads : {request, exampleScoreRequest()}) {
+    reads.flags |= kReadsCacheOnlyFlag;
+    CHECK(test, roundTrip(reads) == reads);
+  }
+  for (const uint32_t flags : {1U << 7, 1U << 31, 0xffffffffU}) {
     RequestFrame undefined = request;
     undefined.flags = flags;
     expectRequestIssue(test, undefined, IssueCode::InvalidEnumValue);

@@ -2150,6 +2150,46 @@ void testAdoptedCheckpointReplacedUnderALookup() {
           "the adopted checkpoint retired its replacement");
 }
 
+// A lease's end makes its state the resume point, unless its reader uses nothing.
+void testAReaderThatUsesNothingLeavesTheResumePoint() {
+  test::TestKvStorage storage(4, 100, 1);
+  KvPool pool(storage, 4);
+  CacheRecency recency;
+  KvCache kv(pool, recency);
+  StateCache states(kv, recency, {}, false);
+  std::array<uint64_t, 2> blocks{};
+  for (uint32_t each = 0; each < blocks.size(); ++each) {
+    auto pages = pool.acquirePages(1);
+    require(pages.granted(), "fixture KV was refused");
+    std::array<uint32_t, KvCache::pageTokens> tokens{};
+    tokens.fill(each);
+    blocks[each] = kv.insert(0, tokens, pages.pages.front(), {}).id;
+    pool.releasePage(pages.pages.front(), false);
+    states.publishCompositeState(blocks[each], std::make_shared<TestState>(100), false);
+  }
+  require(states.resumePoint() == blocks[1], "the newest state is not the resume point");
+  {
+    auto reader = states.acquireDeepest(std::span(&blocks[0], 1), false);
+    const std::optional<CompositeStateLease> moved = std::move(reader);
+    require(moved && moved->kvBlock() == blocks[0], "the reader did not get the older state");
+  }
+  require(states.resumePoint() == blocks[1], "a reader that uses nothing moved the resume point");
+  // One that uses its state beside it makes it the resume point, whichever of the two ends last.
+  for (const uint32_t at : {0u, 1u}) {
+    std::array readers{states.acquireDeepest(std::span(&blocks[at], 1), !at),
+                       states.acquireDeepest(std::span(&blocks[at], 1), at == 1)};
+    readers[0].reset();
+    readers[1].reset();
+    require(states.resumePoint() == blocks[at], "a state's use was lost beside a reader that uses nothing");
+  }
+  // So does a reuse of the state while such a reader holds it.
+  {
+    const auto reader = states.acquireDeepest(std::span(&blocks[0], 1), false);
+    require(states.reuseCompositeState(blocks[0], false), "the state was not reused");
+  }
+  require(states.resumePoint() == blocks[0], "a state's reuse was lost under a reader that uses nothing");
+}
+
 // A failed write is counted even when its entry left before it landed: a retired checkpoint,
 // or a condemned state a new publication replaced.
 void testFailedWriteIsCountedAfterItsEntryLeft() {
@@ -10910,6 +10950,7 @@ int main() {
     testInvalidatedStateUnderALookup();
     testCheckpointReplacedUnderALookup();
     testAdoptedCheckpointReplacedUnderALookup();
+    testAReaderThatUsesNothingLeavesTheResumePoint();
     testFailedWriteIsCountedAfterItsEntryLeft();
     testDiskPublicationMakesRoom();
     testRollingCheckpointsUseTheTier();
