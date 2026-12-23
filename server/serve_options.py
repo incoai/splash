@@ -424,6 +424,16 @@ def parse_mtp_keep_list(value):
     return Path(value).expanduser().absolute()
 
 
+def parse_organ(value):
+    if not value.strip() or "," in value:
+        raise argparse.ArgumentTypeError("must name an organ file without a comma")
+    return Path(value).expanduser().absolute()
+
+
+def _organs_text(paths):
+    return ",".join(str(path) for path in paths)
+
+
 def parse_ane_dense_ffn(value):
     try:
         rows = int(value)
@@ -1434,6 +1444,35 @@ SERVE_OPTIONS = (
             "token of the chat format (default: every token)",
         ),
         engine=EngineArgument("--output-keep-list"),
+    ),
+    ServeOption(
+        "--organ",
+        "requests",
+        dict(
+            action="append",
+            default=[],
+            type=parse_organ,
+            metavar="FILE",
+            help="LOSSY: a CORTEX organ file (organ.safetensors: A, b, B, "
+            "optional mu, sd) a Gemma 4 MLX checkpoint's final-normed rows "
+            "pass before its head: h + relu(A r(h) + b) B where it fires; "
+            "rows it does not fire in are unchanged; /status 'organs' counts "
+            "its fires (repeatable, at most 8 with --organ-observe)",
+        ),
+        engine=EngineArgument("--organs", text=_organs_text),
+    ),
+    ServeOption(
+        "--organ-observe",
+        "requests",
+        dict(
+            action="append",
+            default=[],
+            type=parse_organ,
+            metavar="FILE",
+            help="an organ file as --organ's that only counts where it "
+            "fires (/status 'organs') and changes no output (repeatable)",
+        ),
+        engine=EngineArgument("--organs-observe", text=_organs_text),
     ),
     ServeOption(
         "--experts-per-token",

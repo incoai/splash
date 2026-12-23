@@ -28,7 +28,9 @@ using namespace splash::protocol;
 using splash::ConstraintMode;
 using splash::ImageSpan;
 using splash::kNoMaskParent;
+using splash::kMaximumMtpDumpPathBytes;
 using splash::RequestIgnoreEndOfSequence;
+using splash::RequestMtpDump;
 using splash::RequestStrictThinking;
 using splash::RequestThinkingHeader;
 using splash::RequestThinkingReturns;
@@ -1137,11 +1139,46 @@ void testRequestFlags() {
   RequestFrame header = request;
   header.flags = RequestThinkingReturns | RequestThinkingHeader;
   CHECK(test, roundTrip(header) == header);
-  for (const uint32_t flags : {1U << 6, 1U << 31, 0xffffffffU}) {
+  for (const uint32_t flags : {1U << 7, 1U << 31, 0xffffffffU}) {
     RequestFrame undefined = request;
     undefined.flags = flags;
     expectRequestIssue(test, undefined, IssueCode::InvalidEnumValue);
   }
+  // An ec_dump request carries its shard's absolute path after its words,
+  // and only a text generation request does.
+  RequestFrame dump = request;
+  dump.flags = RequestMtpDump;
+  dump.mtpDumpPath = "/tmp/a shard.mtpd";
+  CHECK(test, roundTrip(dump) == dump);
+  for (const std::string &path : {std::string(), std::string("relative.mtpd"),
+                                  "/" + std::string(kMaximumMtpDumpPathBytes, 'x')}) {
+    RequestFrame bad = dump;
+    bad.mtpDumpPath = path;
+    expectRequestIssue(test, bad, IssueCode::InvalidCount);
+  }
+  // A zero byte ends the path and starts the hidden-only positions: bytes after it that are not whole u32 words
+  // are refused.
+  RequestFrame stray = dump;
+  stray.mtpDumpPath = std::string("/a\0b", 4);
+  expectRequestIssue(test, stray, IssueCode::InvalidPayloadLength);
+  RequestFrame unflagged = request;
+  unflagged.mtpDumpPath = dump.mtpDumpPath;
+  expectRequestIssue(test, unflagged, IssueCode::InvalidPayloadLength);
+  // Its hidden-only mode lists ascending prompt positions after the path.
+  RequestFrame listed = dump;
+  listed.mtpDumpPositions = {0, 1, static_cast<uint32_t>(request.promptTokens.size() - 1)};
+  CHECK(test, roundTrip(listed) == listed);
+  for (const std::vector<uint32_t> &at :
+       {std::vector<uint32_t>{1, 1}, std::vector<uint32_t>{1, 0},
+        std::vector<uint32_t>{static_cast<uint32_t>(request.promptTokens.size())}}) {
+    RequestFrame bad = listed;
+    bad.mtpDumpPositions = at;
+    expectRequestIssue(test, bad, IssueCode::InvalidCount);
+  }
+  RequestFrame scoreDump = exampleScoreRequest();
+  scoreDump.flags = RequestMtpDump;
+  scoreDump.mtpDumpPath = dump.mtpDumpPath;
+  expectRequestIssue(test, scoreDump, IssueCode::InvalidCount);
   for (const uint32_t flag : {uint32_t{RequestIgnoreEndOfSequence}, uint32_t{RequestStrictThinking}}) {
     RequestFrame constrained = exampleRequest();
     constrained.flags = flag;

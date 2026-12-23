@@ -198,6 +198,8 @@ struct RuntimeResourcesConfig {
   uint32_t mtpDepth = 4;
   bool mtpBfloat16 = false;
   std::filesystem::path mtpKeepList, outputKeepList;
+  // --organs and --organs-observe (model::ModelLoadOptions::organs, observedOrgans).
+  std::vector<std::filesystem::path> organs, observedOrgans;
   // The prefill FFN's Neural Engine split (startAneFfn): off with
   // --disable-ane, and a benchmark round runs the split of the first so that
   // rounds repeat one another.

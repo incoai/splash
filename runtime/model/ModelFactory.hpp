@@ -74,6 +74,10 @@ struct ModelLoadOptions final {
   // holds (readGemma4OutputKeepList), so the only ones a reply writes; empty
   // for every token.
   std::filesystem::path outputKeepList;
+  // --organ FILE...: organ.safetensors files whose organs a Gemma 4 target's final-normed rows pass
+  // (ops::OrganSet); none by default. --organs-observe FILE...: organs that count where they fire and write
+  // nothing, so the target's logits stay those without them.
+  std::vector<std::filesystem::path> organs, observedOrgans;
 };
 
 struct LoadedModel final {
@@ -172,6 +176,8 @@ struct RuntimeContext final {
   // Whether its context may reach sharded selection, as its start's plan
   // holds it (QwenTargetGeometry::shardedSelection).
   bool shardedSelection = true;
+  // The engine build, which an ec_dump shard names (model/MtpDump.hpp).
+  std::string buildId{};
 };
 
 // What the step costs a start's decode warmups measure follow
@@ -209,6 +215,14 @@ void requireCompatibleModel(const LoadedModel &model);
 // vision (no loader).
 [[nodiscard]] VisionTowerWeights loadVisionWeights(metal::MetalBackend &backend, WeightImages &images,
                                                    const VisionLoader *loader);
+
+// The organs of the files `applied` and, observing alone, `observed` (ops/Organ.hpp), for a target `width` wide;
+// each file's directory holds it as its one safetensors file. Logs each organ it loads; throws WeightStoreError
+// for a file it refuses.
+[[nodiscard]] std::shared_ptr<const ops::OrganSet> loadOrgans(metal::MetalBackend &backend,
+                                                              const std::vector<std::filesystem::path> &applied,
+                                                              const std::vector<std::filesystem::path> &observed,
+                                                              uint32_t width);
 
 // Production loading is selected by the validated descriptor. There
 // is one shared engine and DFlash controller; only model execution differs.

@@ -11,6 +11,7 @@
 #include "model/KvHistoryStream.hpp"
 #include "model/LookupProposals.hpp"
 #include "model/ModelPools.hpp"
+#include "model/MtpDump.hpp"
 #include "model/QwenState.hpp"
 #include "model/QwenTarget.hpp"
 #include "model/RuntimeArenas.hpp"
@@ -25,6 +26,7 @@
 #include "ops/AneFfn.hpp"
 #include "ops/BlockIndexer.hpp"
 #include "ops/Linear.hpp"
+#include "ops/Organ.hpp"
 #include "ops/PagedAttention.hpp"
 #include "ops/PagedKv.hpp"
 #include "ops/RoPE.hpp"
@@ -324,6 +326,14 @@ QwenTargetPrefillBuffers prefillBuffers(const PrefillArena &arena, uint32_t chun
   return buffers;
 }
 
+int64_t unixMilliseconds() {
+  return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch())
+      .count();
+}
+
+// The latest ended requests the status lists (OrganTelemetry::recent).
+constexpr size_t kRecentOrganRequests = 32;
+
 } // namespace
 
 struct Runtime::Impl {
@@ -462,12 +472,21 @@ struct Runtime::Impl {
     // from, which a target's proposal head drafts from (encodeHeadChains);
     // none until a selection leaves one.
     std::vector<uint16_t> headHidden;
+    // An ec_dump request's shard (model/MtpDump.hpp), which its prompt's
+    // prefill writes (encodeMtpDumps); none for any other request. Shared
+    // with the host steps that write it.
+    std::shared_ptr<MtpDumpShard> mtpDump;
     // Whether its current cycle verifies a proposal head's chain (Gemma 4's
     // MTP head, or RuntimeInstrumentation::proposeHead's in tests), which it
     // does where no lookup chain matches (proposeChain), and its head's
     // counts, which its end reports.
     enum class HeadUse : uint8_t { None, Verified } headUse = HeadUse::None;
     HeadDraftCounts headCounts;
+    // The organs' counts when it began (ops::OrganSet::counts), the begin's number, and whether another request
+    // ran then; none without organs.
+    std::vector<uint64_t> organStart;
+    uint64_t organBegin = 0;
+    bool organOverlapped = false;
     // A start's warmup request (prepareWarmupDecode), whose end reports none.
     bool warmup = false;
     // The estimates of the rows draft steps made or joined past its anchor
@@ -580,6 +599,16 @@ struct Runtime::Impl {
   // Every state lane's penalty words, bound whole: a batch lane reads the row
   // of its request's state lane, which need not be its own.
   MetalBuffer penaltyTable;
+  // The engine build (RuntimeContext::buildId), which an ec_dump shard names.
+  std::string buildId;
+  // An ec_dump's own head rows (encodeMtpDumps): the final-normed rows and the
+  // logits of up to kMtpDumpRows rows, in buffers of their plans' storage
+  // rows, which the first ec_dump request allocates.
+  // ponytail: 64 MiB of logits outside the memory plan, held once allocated;
+  // plan them with the arenas if ec_dump runs beside a tight budget.
+  static constexpr uint32_t kMtpDumpRows = 32;
+  static constexpr uint32_t kMtpDumpStorageRows = 64;
+  MetalBuffer mtpDumpHidden, mtpDumpLogits;
   std::unordered_map<uint64_t, Request> requests;
   // Allocated for images that need an encode, sized for the largest one the
   // start that built it staged, and reclaimable once no image waits for one
@@ -833,6 +862,12 @@ struct Runtime::Impl {
   // The proposal head's counts of the requests that ended, which its
   // destruction reports.
   HeadDraftCounts headTotals;
+  // The target's organs (--organs), none without; the ended requests' counts of them, and the requests begun.
+  const ops::OrganSet *organs = nullptr;
+  // Each lane's final prompt token where an organ has a token gate; none else.
+  MetalBuffer organPromptTokens;
+  OrganTelemetry organTotals;
+  uint64_t organBegins = 0;
 #ifdef SPLASH_RUNTIME_INSTRUMENTATION
   // Whether a streamed-expert target's cycles plan a draft's block a lane
   // (RuntimeInstrumentation::planBlocks).
@@ -892,8 +927,25 @@ struct Runtime::Impl {
       throw std::invalid_argument(
           "model runtime resources do not match the loaded model");
     }
+    buildId = value.buildId;
     prefillArena = std::make_unique<PrefillArena>(backend, geometry, operators);
     decodeArena = std::make_unique<DecodeArena>(backend, geometry, operators);
+    if ((organs = targetModel->organs())) {
+      organTotals.sinceUnixMs = unixMilliseconds();
+      for (const ops::OrganSet::Info &organ : organs->info())
+        organTotals.organs.push_back({.path = organ.path,
+                                      .run = organ.run,
+                                      .rank = organ.rank,
+                                      .parameters = organ.parameters,
+                                      .standardized = organ.standardized,
+                                      .observe = organ.observe,
+                                      .tokenGate = organ.tokenGate});
+      // The input token of each lane's final prompt row, which a token gate reads at its first selection
+      // (finishPrompt, encodeInitialSelections).
+      if (organs->tokenGated())
+        organPromptTokens = backend.allocateBuffer(bytesFor<uint32_t>(kLaneCount), metal::BufferStorage::Shared,
+                                                   "organ prompt tokens");
+    }
     std::vector<MetalBuffer> scratchBuffers = targetModel->scratchBuffers();
     std::ranges::copy(decodeArena->buffers(), std::back_inserter(scratchBuffers));
     scratchBuffers.push_back(prefillArena->buffer());
@@ -1635,6 +1687,39 @@ struct Runtime::Impl {
     return uint64_t{geometry.target.hiddenSize} * ops::elementBytes(geometry.target.residualElement());
   }
 
+  // A request's organ counts, the rows computed while it ran, into the totals and the log.
+  void endOrganRequest(uint64_t id, const Request &entry) {
+    const std::vector<uint64_t> now = organs->counts();
+    const auto delta = [&](size_t at) { return now[at] - entry.organStart[at]; };
+    const bool overlapped = entry.organOverlapped || organBegins != entry.organBegin;
+    OrganTelemetry &totals = organTotals;
+    ++totals.requests;
+    totals.requestsWithFire += delta(1) != 0;
+    totals.requestsOverlapped += overlapped;
+    totals.requestPositions += delta(0);
+    totals.requestFired += delta(1);
+    std::string each;
+    for (size_t at = 0; at < totals.organs.size(); ++at) {
+      totals.organs[at].requestsWithFire += delta(2 + at) != 0;
+      each += (at ? ", " : "") + totals.organs[at].run + (totals.organs[at].observe ? " observe " : " apply ") +
+              std::to_string(delta(2 + at));
+    }
+    if (totals.recent.size() == kRecentOrganRequests) totals.recent.erase(totals.recent.begin());
+    totals.recent.push_back({id, unixMilliseconds(), delta(0), delta(1), overlapped});
+    logLine("Organs · request ", id, " · positions ", delta(0), " · fired ", delta(1), " (", each, ")",
+            overlapped ? " · overlapped" : "");
+  }
+
+  // The status's organs: the totals of the ended requests and the counts since the load.
+  [[nodiscard]] std::shared_ptr<const OrganTelemetry> organTelemetry() const {
+    auto result = std::make_shared<OrganTelemetry>(organTotals);
+    const std::vector<uint64_t> now = organs->counts();
+    result->positionsSeen = now[0];
+    result->positionsFired = now[1];
+    for (size_t at = 0; at < result->organs.size(); ++at) result->organs[at].positionsFired = now[2 + at];
+    return result;
+  }
+
   // The final-normed hidden row `row` of the last head (DecodeTensor::FinalHidden), which selected the lane's
   // pending token, for its proposal head's next chain.
   void captureHeadHidden(Request &entry, uint32_t row) const {
@@ -1643,6 +1728,151 @@ struct Runtime::Impl {
         contents<uint16_t>(decodeArena->all(DecodeTensor::FinalHidden), "final hidden") + uint64_t{row} *
                                                                                             geometry.target.hiddenSize;
     entry.headHidden.assign(source, source + geometry.target.hiddenSize);
+  }
+
+  // An ec_dump request's shard (ModelRequest::mtpDumpPath, model/MtpDump.hpp) for a target whose proposal head
+  // reads the K/V of its last sliding and its last full attention layer (Gemma 4's MTP drafter): the KV layout's
+  // last windowed layer and its last other one. A shard that cannot be made leaves the request without one, logged;
+  // the request runs on as any other.
+  void openMtpDump(Request &entry, const ModelRequest &request) const {
+    if (!(request.flags & RequestMtpDump) || request.mtpDumpPath.empty())
+      return;
+    const kv::Layout &layout = kvPages.layout();
+    const MtpDumpIdentity identity{.model = model.name() + " sha256:" + model.manifestFingerprintSha256,
+                                   .engine = buildId,
+                                   .kvFormat = std::string(kv::formatName(layout.format))};
+    // Listed positions: their final-normed hidden rows alone, of any target whose head reads a final RMS norm.
+    if (!request.mtpDumpPositions.empty()) {
+      if (!targetModel->finalNorm()) {
+        logLine("ec_dump · request ", request.id, " · no shard: the target's head reads no final RMS norm");
+        return;
+      }
+      try {
+        entry.mtpDump = std::make_shared<MtpDumpShard>(
+            std::filesystem::path(std::string(request.mtpDumpPath)),
+            MtpDumpShape{.hidden = geometry.target.hiddenSize, .hiddenOnly = true}, request.prompt, identity,
+            request.mtpDumpPositions);
+      } catch (const std::exception &error) {
+        logLine("ec_dump · request ", request.id, " · no shard: ", error.what());
+      }
+      return;
+    }
+    uint32_t sliding = ~0u, full = ~0u;
+    for (uint32_t layer = 0; layer < layout.attentionLayers; ++layer)
+      (layout.windowed(layer) ? sliding : full) = layer;
+    if (!targetModel->headDraftDepth() || sliding == ~0u || full == ~0u) {
+      logLine("ec_dump · request ", request.id, " · no shard: the target has no MTP drafter over sliding and full layers");
+      return;
+    }
+    const kv::Layout s = layout.layerLayout(sliding), f = layout.layerLayout(full);
+    try {
+      entry.mtpDump = std::make_shared<MtpDumpShard>(
+          std::filesystem::path(std::string(request.mtpDumpPath)),
+          MtpDumpShape{.hidden = geometry.target.hiddenSize,
+                       .slidingLayer = sliding,
+                       .slidingHeads = s.kvHeads,
+                       .slidingDimension = s.headDimension,
+                       .fullLayer = full,
+                       .fullHeads = f.kvHeads,
+                       .fullDimension = f.headDimension},
+          request.prompt, identity);
+    } catch (const std::exception &error) {
+      logLine("ec_dump · request ", request.id, " · no shard: ", error.what());
+    }
+  }
+
+  // An ec_dump request's records of the command's chunks (Request::mtpDump): of each batch of up to kMtpDumpRows
+  // of its rows, the target's head over the chunk's last-layer rows (every row of its chunks: everyRow) into the
+  // dump's own buffers, then a host step that writes each row's record from them and from the K/V pages the
+  // command's layers wrote. A record of a position past the prompt (a resumed lane's replay) is not written.
+  // ponytail: the host steps hold the command, and with it any lane prefilling beside the dump, for the top-32
+  // selection and the file writes (about 18 KB a row); a writer thread off the command if that share shows.
+  struct PrefillChunk;
+  void encodeMtpDumps(CommandGraph &graph, std::span<const PrefillChunk> chunks,
+                      std::span<const MetalBuffer> finalHidden) {
+    const uint32_t hidden = geometry.target.hiddenSize, vocabulary = geometry.target.vocabularySize;
+    for (uint32_t c = 0; c < chunks.size(); ++c)
+      for (const PrefillSequence &sequence : chunks[c].sequences) {
+        const std::shared_ptr<MtpDumpShard> shard = sequence.entry->mtpDump;
+        if (!shard || shard->finished())
+          continue;
+        if (!mtpDumpHidden)
+          mtpDumpHidden = backend.allocateBuffer(bytesFor<uint16_t>(uint64_t{kMtpDumpStorageRows} * hidden),
+                                                 metal::BufferStorage::Shared, "ec_dump final hidden");
+        const ModelBatchItem &part = sequence.part;
+        const uint64_t requestId = sequence.entry->id;
+        const auto finishWhenWhole = [shard, requestId] {
+          if (shard->written() == shard->records()) {
+            shard->finish();
+            logLine("ec_dump · request ", requestId, " · ", shard->records(), " positions written");
+          }
+        };
+        const auto stopAt = [shard, requestId](uint32_t position, const std::exception &error) {
+          logLine("ec_dump · request ", requestId, " · stopped at position ", position, ": ", error.what());
+          try {
+            shard->finish();
+          } catch (const std::exception &) {
+          }
+        };
+        // Hidden only: the final norm alone (no head, no organ) over the batches that hold a listed position, a
+        // storage buffer's rows at a time, and a host step that writes the listed rows.
+        if (shard->shape().hiddenOnly) {
+          for (uint32_t first = 0; first < part.tokenCount; first += kMtpDumpStorageRows) {
+            const uint32_t rows = std::min(kMtpDumpStorageRows, part.tokenCount - first);
+            const auto position = static_cast<uint32_t>(part.logicalPosition + first);
+            if (!shard->wants(position, rows))
+              continue;
+            ops::Normalization::addRms(graph, prefillOutputRows(finalHidden[c], sequence.rowBegin + first, rows),
+                                       *targetModel->finalNorm(), mtpDumpHidden, hidden, rows);
+            graph.host([this, shard, rows, position, finishWhenWhole, stopAt] {
+              if (shard->finished())
+                return;
+              try {
+                writeMtpDumpHidden(*shard, position, rows, contents<uint16_t>(mtpDumpHidden, "ec_dump final hidden"));
+                finishWhenWhole();
+              } catch (const std::exception &error) {
+                stopAt(position, error);
+              }
+            });
+          }
+          continue;
+        }
+        if (!mtpDumpLogits)
+          mtpDumpLogits = backend.allocateBuffer(bytesFor<float>(uint64_t{kMtpDumpStorageRows} * vocabulary),
+                                                 metal::BufferStorage::Shared, "ec_dump logits");
+        const kv::Layout &layout = kvPages.layout();
+        const auto table = [&](uint32_t layer) {
+          const uint32_t page = layout.blockPage(layer);
+          const std::span<const uint32_t> pages = page ? std::span<const uint32_t>(part.windowTables[page - 1])
+                                                       : part.pageTable;
+          return std::vector<uint32_t>(pages.begin(), pages.end());
+        };
+        const auto tables = std::make_shared<const MtpDumpPages>(
+            MtpDumpPages{.sliding = table(shard->shape().slidingLayer), .full = table(shard->shape().fullLayer)});
+        for (uint32_t first = 0; first < part.tokenCount; first += kMtpDumpRows) {
+          const uint32_t rows = std::min(kMtpDumpRows, part.tokenCount - first);
+          if (part.logicalPosition + first >= shard->positions())
+            break;
+          targetModel->addHeadBatch(graph, prefillOutputRows(finalHidden[c], sequence.rowBegin + first, rows),
+                                    mtpDumpHidden, mtpDumpLogits, rows, decodeArena->linearScratch(),
+                                    backend.view(prefillArena->get(PrefillTensor::InputTokens, c),
+                                                 bytesFor<uint32_t>(sequence.rowBegin + first),
+                                                 bytesFor<uint32_t>(rows)));
+          graph.host([this, shard, tables, rows, vocabulary, finishWhenWhole, stopAt,
+                      position = static_cast<uint32_t>(part.logicalPosition + first)] {
+            if (shard->finished())
+              return;
+            try {
+              writeMtpDumpRows(*shard, kvPages, kvPages.layout(), *tables, position, rows,
+                               contents<uint16_t>(mtpDumpHidden, "ec_dump final hidden"),
+                               contents<float>(mtpDumpLogits, "ec_dump logits"), vocabulary);
+              finishWhenWhole();
+            } catch (const std::exception &error) {
+              stopAt(position, error);
+            }
+          });
+        }
+      }
   }
 
   // Whether the target's proposal head may draft a lane's chain this cycle: from the hidden row that selected its
@@ -1978,7 +2208,7 @@ struct Runtime::Impl {
     targetModel->addHeadBatch(graph, decodeArena->lanesRows(TargetTensor::Hidden0, decodeArena->lanes()),
                              decodeArena->all(DecodeTensor::FinalHidden),
                              decodeArena->all(DecodeTensor::Logits), width,
-                             decodeArena->linearScratch());
+                             decodeArena->linearScratch(), organPromptTokens);
     if (std::ranges::none_of(lanes, &InitialSelection::select))
       return;
     std::array<ops::SamplingPolicy, kLaneCount> policies{};
@@ -2023,6 +2253,8 @@ struct Runtime::Impl {
       std::ranges::copy(entry.finalTargetHidden,
                         contents<uint8_t>(decodeArena->rows(TargetTensor::Hidden0, {lane, 1}),
                                           "final prompt hidden"));
+      if (organPromptTokens)
+        contents<uint32_t>(organPromptTokens, "organ prompt tokens")[lane] = entry.tokens[entry.promptTokens - 1];
       if (samplingEnabled(entry))
         uploadInitialUniform(entry, lane);
       uploadConstraintMasks(lane, entry.maskWords);
@@ -2720,6 +2952,7 @@ struct Runtime::Impl {
         destination.auxiliaryIn = in.auxiliary;
         destination.auxiliaryOut = out.auxiliary;
         destination.imageRows = imageRows;
+        destination.everyRow = sequence.entry->mtpDump != nullptr;
         // A state at the part's end takes the codes of the state the part
         // writes, and the convolution rows and auxiliary state of the cell
         // it writes them to (above, or sealStates).
@@ -2741,6 +2974,8 @@ struct Runtime::Impl {
     const std::vector<MetalBuffer> finalHidden =
         targetModel->addPrefill(graph, modelChunks, kvPages, reads, layers, aneFfn);
     for (uint32_t c = 0; ends && c < chunks.size(); ++c) addDraftContext(graph, chunks, c);
+    if (ends)
+      encodeMtpDumps(graph, chunks, finalHidden);
 
     std::vector<PrefillOutput> outputs(lanes);
     std::array<InitialSelection, kLaneCount> selections{};
@@ -2753,6 +2988,11 @@ struct Runtime::Impl {
         const PrefillSequence &last = chunks[c].sequences[s];
         const MetalBuffer lastRow =
             prefillOutputRows(finalHidden[c], last.rowBegin + last.part.tokenCount - 1, 1);
+        // Its last row's input token (uint32: two bf16 values), which a token-gated organ reads at the first
+        // selection.
+        if (organPromptTokens)
+          ops::RowCopy::add(graph, prefillArena->get(PrefillTensor::InputTokens, c),
+                            {last.rowBegin + last.part.tokenCount - 1, 2, 0}, organPromptTokens, {lane, 2, 0}, 1, 2);
         if (const auto selection = finishPrompt(graph, *entries[lane], items[lane], lastRow, lane))
           selections[selectionCount++] = *selection;
         outputs[lane].lastRow = lastRow;
@@ -3485,6 +3725,7 @@ struct Runtime::Impl {
     decode.capturedTargetHidden = decodeArena->all(DecodeTensor::CapturedTargetHidden);
     decode.finalHidden = decodeArena->all(DecodeTensor::FinalHidden);
     decode.logits = decodeArena->all(DecodeTensor::Logits);
+    decode.inputTokens = decodeArena->batchSlice(DecodeTensor::InputTokens, lanes);
     const QwenTargetPrefillChunk chunk{buffers, sequences, step.rows, &decode};
     static_cast<void>(
         targetModel->addPrefill(graph, std::span(&chunk, 1), kvPages, reads, {0, geometry.target.layers}, nullptr));
@@ -4366,11 +4607,17 @@ StateAdmission Runtime::beginAt(const ModelRequest &request, uint32_t stateLane)
   const StateAdmission admission = impl_->activate(request, stateLane, images);
   if (!admission.granted())
     return admission;
+  impl_->openMtpDump(entry, request);
   entry.stateLane = stateLane;
   entry.resident = true;
   entry.images = std::move(images);
   entry.restoredTokens = request.restoredTokens;
   impl_->bindPenalties(entry, request.prompt);
+  if (impl_->organs) {
+    entry.organStart = impl_->organs->counts();
+    entry.organBegin = ++impl_->organBegins;
+    entry.organOverlapped = !impl_->requests.empty();
+  }
   auto [_, inserted] = impl_->requests.emplace(request.id, std::move(entry));
   if (!inserted) {
     throw std::logic_error("request insertion lost uniqueness");
@@ -5175,6 +5422,8 @@ void Runtime::end(uint64_t requestId) {
     impl_->headTotals.add(counts);
     logLine("MTP · request ", requestId, counts.describe(impl_->targetModel->headDraftDepth()));
   }
+  if (const Impl::Request &entry = found->second; impl_->organs && !entry.warmup && !entry.organStart.empty())
+    impl_->endOrganRequest(requestId, entry);
   impl_->releaseImages(found->second);
   if (found->second.resident)
     impl_->releaseLane(found->second);
@@ -5773,6 +6022,13 @@ ModelTelemetry Runtime::telemetry() const noexcept {
   result.visionArenaBytes = impl_->vision ? impl_->vision->arenaBytes() : 0;
   result.embeddingCacheBytes = impl_->embeddingCacheBytes;
   result.verifyBudget = impl_->verifyBudget.has_value();
+  if (impl_->organs) {
+    try {
+      result.organs = impl_->organTelemetry();
+    } catch (...) {
+      // A status without its organs, rather than none.
+    }
+  }
   for (uint32_t lanes = 1; impl_->stepCosts && lanes <= impl_->geometry.target.lanes; ++lanes)
     result.stepResidualMilliseconds[lanes - 1] = impl_->stepCosts->residual(lanes);
   result.stateHeldImageBytes = impl_->heldRowsBytes(false);

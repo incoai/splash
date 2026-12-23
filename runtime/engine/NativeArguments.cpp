@@ -1,6 +1,7 @@
 #include "engine/NativeArguments.hpp"
 #include "Supervision.hpp"
 
+#include <algorithm>
 #include <charconv>
 #include <cmath>
 #include <limits>
@@ -249,6 +250,13 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv) {
       if (value.empty())
         throw UsageError(std::string(option) + " requires a file");
       (mtp ? result.mtpKeepList : result.outputKeepList) = std::filesystem::absolute(std::filesystem::path(value));
+    } else if (const bool observe = option == "--organs-observe"; observe || option == "--organs") {
+      for (size_t start = 0, end = 0; start <= value.size(); start = end + 1) {
+        end = std::min(value.find(',', start), value.size());
+        if (end == start) throw UsageError(std::string(option) + " requires files separated by commas");
+        (observe ? result.observedOrgans : result.organs)
+            .push_back(std::filesystem::absolute(std::filesystem::path(value.substr(start, end - start))));
+      }
     } else if (option == "--max-concurrent-requests") {
       if (!parsePositive(value, result.lanes) || result.lanes > model::ExecutionLimits::maximumBatchWidth)
         throw UsageError("--max-concurrent-requests requires an integer in [1, " +

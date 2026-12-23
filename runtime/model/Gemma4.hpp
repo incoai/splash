@@ -218,6 +218,8 @@ struct Gemma4Weights final : QwenTargetWeightsBase {
   metal::MetalBuffer ropeFactors;
   // Its MTP drafter, where its checkpoint holds one and a start loads it.
   std::optional<Gemma4MtpWeights> mtp;
+  // The organs its final-normed rows pass before the head (--organ); none without.
+  std::shared_ptr<const ops::OrganSet> organs;
 };
 
 // Reads Gemma 4's images (planned by gguf::planImages for gemma4): each

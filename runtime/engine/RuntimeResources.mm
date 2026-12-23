@@ -994,7 +994,8 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
                                    .weights = config.weights,
                                    .mtpDepth = config.mtpDepth,
                                    .mtpBfloat16 = config.mtpBfloat16,
-                                   .mtpKeepList = config.mtpKeepList, .outputKeepList = config.outputKeepList};
+                                   .mtpKeepList = config.mtpKeepList, .outputKeepList = config.outputKeepList,
+                                   .organs = config.organs, .observedOrgans = config.observedOrgans};
   };
   model::ModelLoadOptions loadOptions;
   // The room the stores' plan leaves cached states beside the K/V.
@@ -1635,7 +1636,8 @@ model::RuntimeContext RuntimeResources::modelContext() {
           historyStream_.get(), verifyRows_, [key](uint32_t lanes) { return ane::recall(key + std::to_string(lanes)); },
           [key](uint32_t lanes, std::string_view line) { ane::remember(key + std::to_string(lanes), line); },
           [key](uint32_t lanes) { ane::forget(key + std::to_string(lanes)); },
-          memoryPlan_.breakdown().maximumBatchWidth, memoryPlan_.model().footprint.runtime.shardedSelection};
+          memoryPlan_.breakdown().maximumBatchWidth, memoryPlan_.model().footprint.runtime.shardedSelection,
+          cacheIdentity_.buildId};
 }
 
 EngineSpillConfig RuntimeResources::spillConfig() const noexcept {

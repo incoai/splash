@@ -184,6 +184,18 @@ OPTIONS = {
         },
         ("", " "),
     ),
+    "--organ": values(
+        "--organ",
+        {"/srv/cortex-a/organ.safetensors": Path("/srv/cortex-a/organ.safetensors")},
+        ("", " ", "/srv/a,b.safetensors"),
+        repeatable=True,
+    ),
+    "--organ-observe": values(
+        "--organ-observe",
+        {"/srv/cortex-a/organ.safetensors": Path("/srv/cortex-a/organ.safetensors")},
+        ("", "/srv/a,b.safetensors"),
+        repeatable=True,
+    ),
     "--output-keep-list": values(
         "--output-keep-list",
         {

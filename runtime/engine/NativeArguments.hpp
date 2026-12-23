@@ -124,6 +124,9 @@ struct NativeArguments final {
   // --mtp-keep-list FILE and --output-keep-list FILE: the tokens the drafter's
   // head alone drafts and the target's alone writes; empty for all.
   std::filesystem::path mtpKeepList, outputKeepList;
+  // --organs FILE[,FILE...] and --organs-observe FILE[,FILE...]: the organ files a Gemma 4 target's head rows
+  // pass, writing and observing alone (ModelLoadOptions::organs, observedOrgans).
+  std::vector<std::filesystem::path> organs, observedOrgans;
 };
 
 // Reads `serve-native MODEL_DIRECTORY MAX_CONTEXT|auto MAX_MEMORY_BYTES|auto

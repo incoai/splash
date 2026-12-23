@@ -161,7 +161,7 @@ void printUsage(std::string_view executable) {
       " [--ple-memory BYTES|auto|off] [--ple-file-cache on|off|auto]"
       " [--expert-memory BYTES|auto|off] [--expert-file-cache on|off] [--sparse-kv-memory BYTES|auto]"
       " [--kv-spill always] [--verify-rows auto|all] [--mtp-depth DEPTH] [--mtp-precision 4bit|bf16]"
-      " [--mtp-keep-list FILE] [--output-keep-list FILE] [--log-reuse-divergence on|off]"
+      " [--mtp-keep-list FILE] [--output-keep-list FILE] [--organs FILE[,FILE...]] [--organs-observe FILE[,FILE...]] [--log-reuse-divergence on|off]"
       " [--experts-per-token N] [--expert-weight-scale raw|mass]"
       " [--ane-dense-ffn ROWS] [--ane-dense-ffn-precision w8a8|fp16]"
       " [--max-concurrent-requests REQUESTS]");
@@ -340,6 +340,8 @@ bootstrapConfig(const engine::NativeArguments &arguments) {
   config.resources.mtpBfloat16 = arguments.mtpBfloat16;
   config.resources.mtpKeepList = arguments.mtpKeepList;
   config.resources.outputKeepList = arguments.outputKeepList;
+  config.resources.organs = arguments.organs;
+  config.resources.observedOrgans = arguments.observedOrgans;
   config.nativeLoop.engine.maxContext = arguments.maxContext;
   config.nativeLoop.engine.scheduling.decodeShare = arguments.decodeShare;
   config.nativeLoop.engine.scheduling.decodeGapMilliseconds = arguments.decodeGapMilliseconds;

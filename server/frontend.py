@@ -248,6 +248,12 @@ class GenerationOptions:
     # The thinking tokens of a request that thinks, after which its thinking
     # closes; None for no cap.
     thinking_token_budget: int | None
+    # An ec_dump request's shard path (request_fields.mtp_dump_path); empty
+    # without one.
+    mtp_dump_path: str = ""
+    # Its hidden-only positions (request_fields.mtp_dump_positions); empty
+    # for a whole dump.
+    mtp_dump_positions: tuple[int, ...] = ()
 
 
 class Frontend:
@@ -1619,6 +1625,8 @@ class Frontend:
             request_fields.priority(body),
             request_fields.cache_salt(body),
             self._thinking_token_budget(body),
+            request_fields.mtp_dump_path(body),
+            request_fields.mtp_dump_positions(body),
         )
 
     def _thinking_token_budget(self, body):
@@ -1654,6 +1662,13 @@ class Frontend:
         generation options set."""
         if options.ignore_eos:
             flags |= wire.RequestFlag.IGNORE_END_OF_SEQUENCE
+        if options.mtp_dump_path:
+            flags |= wire.RequestFlag.MTP_DUMP
+            fields["mtp_dump_path"] = options.mtp_dump_path
+        if options.mtp_dump_positions:
+            if options.mtp_dump_positions[-1] >= len(prompt_tokens):
+                raise APIError(400, "ec_dump's positions must lie inside the prompt")
+            fields["mtp_dump_positions"] = options.mtp_dump_positions
         return Job(
             request_id=next(self.ids),
             prompt_tokens=prompt_tokens,

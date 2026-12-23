@@ -30,6 +30,7 @@
 #include "ops/Gemma4Ffn.hpp"
 #include "ops/MoE.hpp"
 #include "ops/Normalization.hpp"
+#include "ops/Organ.hpp"
 #include "ops/PageStorage.hpp"
 #include "ops/RowCopy.hpp"
 
@@ -172,6 +173,7 @@ public:
   }
 
   [[nodiscard]] uint32_t headDraftDepth() const noexcept override { return mtp_ ? weights_.mtp->depth : 0; }
+  [[nodiscard]] const ops::OrganSet *organs() const noexcept override { return weights_.organs.get(); }
   bool addHeadDraft(metal::CommandGraph &graph, const kv::PageStorage &kv,
                     const QwenHeadDraftLane &lane) const override {
     if (!mtp_) return QwenTarget::addHeadDraft(graph, kv, lane);
@@ -189,10 +191,13 @@ public:
   }
 
   void addHeadBatch(metal::CommandGraph &graph, metal::MetalBuffer hidden, metal::MetalBuffer finalHidden,
-                    metal::MetalBuffer logits, uint32_t rows, ops::LinearScratch scratch) const override {
-    addNormalizedHead(graph, operators_.linear(), weights_.finalNorm, std::move(hidden), std::move(finalHidden),
-                      std::move(logits), rows, scratch);
+                    metal::MetalBuffer logits, uint32_t rows, ops::LinearScratch scratch,
+                    metal::MetalBuffer tokens) const override {
+    addOrganHead(graph, operators_.linear(), std::move(hidden), std::move(finalHidden), std::move(logits), rows,
+                 scratch, std::move(tokens));
   }
+
+  [[nodiscard]] const ops::NormWeights *finalNorm() const noexcept override { return &weights_.finalNorm; }
 
 private:
   friend class QwenTarget;
@@ -300,9 +305,28 @@ private:
   [[nodiscard]] metal::MetalBuffer addPrefillEnd(PrefillStep &step) const {
     const metal::MetalBuffer hidden = step.buffers.hidden[geometry_.layers & 1];
     if (const QwenTargetDecodeBuffers *d = step.decode)
-      addNormalizedHead(step.graph, linear(step), weights_.finalNorm, hidden, d->finalHidden, d->logits, step.rows,
-                        step.buffers.linearScratch);
+      addOrganHead(step.graph, linear(step), hidden, d->finalHidden, d->logits, step.rows,
+                   step.buffers.linearScratch, d->inputTokens);
     return hidden;
+  }
+
+  // The head over the final norm, and without writing organs as every target's (addNormalizedHead); observing
+  // organs read its rows beside it. With writing organs the norm writes plain rows, the organs rewrite them in
+  // place, and the head prepares its own input from them; the MTP drafter reads the rows so rewritten (Runtime
+  // captureHeadHidden), so its drafts follow what the target says. A token gate reads each row's input token in
+  // `tokens`.
+  void addOrganHead(metal::CommandGraph &graph, const ops::Linear &linear, metal::MetalBuffer hidden,
+                    metal::MetalBuffer finalHidden, metal::MetalBuffer logits, uint32_t rows,
+                    ops::LinearScratch scratch, metal::MetalBuffer tokens) const {
+    if (!weights_.organs || !weights_.organs->writes()) {
+      addNormalizedHead(graph, linear, weights_.finalNorm, std::move(hidden), finalHidden, std::move(logits), rows,
+                        scratch);
+      if (weights_.organs) weights_.organs->add(graph, std::move(finalHidden), rows, std::move(tokens));
+      return;
+    }
+    ops::Normalization::addRms(graph, std::move(hidden), weights_.finalNorm, finalHidden, geometry_.hiddenSize, rows);
+    weights_.organs->add(graph, finalHidden, rows, std::move(tokens));
+    addHead(graph, linear, std::move(finalHidden), std::move(logits), rows, scratch, {});
   }
 
   const Gemma4Weights &weights_;

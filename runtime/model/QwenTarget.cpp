@@ -307,7 +307,8 @@ void QwenTarget::planOutputRows(PrefillStep &step, uint32_t index) const {
   step.readRows.clear();
   // A decode step reads every row's logits.
   if (step.decode || index + 1 != geometry_.layers || !geometry_.isFullAttentionLayer(index) ||
-      geometry_.captureSlot(index) || step.sequences.size() == step.rows)
+      geometry_.captureSlot(index) || step.sequences.size() == step.rows ||
+      std::ranges::any_of(step.sequences, &QwenTargetPrefillSequence::everyRow))
     return;
   for (const QwenTargetPrefillSequence &sequence : step.sequences)
     step.readRows.push_back(sequence.rowBegin + sequence.rows - 1);
@@ -642,7 +643,8 @@ public:
   }
 
   void addHeadBatch(metal::CommandGraph &graph, metal::MetalBuffer hidden, metal::MetalBuffer finalHidden,
-                    metal::MetalBuffer logits, uint32_t rows, ops::LinearScratch scratch) const override {
+                    metal::MetalBuffer logits, uint32_t rows, ops::LinearScratch scratch,
+                    metal::MetalBuffer) const override {
     addNormalizedHead(graph, operators_.linear(), weights_.finalNorm, std::move(hidden), std::move(finalHidden),
                       std::move(logits), rows, scratch);
   }

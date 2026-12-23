@@ -871,6 +871,13 @@ private:
   // there is a checkpoint.
   [[nodiscard]] static uint32_t
   replayStateBoundary(const Request &request) noexcept;
+  // A request the cache neither serves nor keeps (an ec_dump request,
+  // RequestMtpDump): it looks nothing up, publishes no block and no state,
+  // shares no prefill, and its KV stays in memory. Its replay boundary is 0,
+  // so it plans no state.
+  [[nodiscard]] static bool uncached(const Request &request) noexcept {
+    return request.request.flags & RequestMtpDump;
+  }
   // replayStateBoundary while the lane replays only its prompt.
   [[nodiscard]] static uint32_t
   promptReplayBoundary(const Request &request) noexcept;

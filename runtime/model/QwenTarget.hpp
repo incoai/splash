@@ -28,6 +28,7 @@
 
 namespace splash::ops {
 class AneFfn;
+class OrganSet;
 } // namespace splash::ops
 
 namespace splash::kv {
@@ -326,6 +327,10 @@ struct QwenTargetPrefillSequence final {
   metal::MetalBuffer auxiliaryIn;
   metal::MetalBuffer auxiliaryOut;
   std::span<const QwenTargetImageRows> imageRows;
+  // Its every row's last-layer output is read, not its last row's alone (an
+  // ec_dump request's: Runtime's encodeMtpDumps): its chunk computes every
+  // row of the last layer (planOutputRows).
+  bool everyRow = false;
 };
 
 struct QwenTargetPrefillBuffers final {
@@ -394,6 +399,8 @@ struct QwenTargetDecodeBuffers final {
   metal::MetalBuffer capturedTargetHidden;
   metal::MetalBuffer finalHidden;
   metal::MetalBuffer logits;
+  // The step's rows' input tokens, as its embedding read them (a token-gated organ's).
+  metal::MetalBuffer inputTokens;
 };
 
 // A chunk of a prefill command: `rows` rows of its lanes' sequences, packed
@@ -631,15 +638,22 @@ public:
   // The head over `rows` rows of the last layer's output: one sweep of the
   // vocabulary projection, over the rows of the first tokens after prompts
   // (Runtime's initial selections), not a decode step's, whose forward ends
-  // in a head of its own (addPrefill with a decode chunk).
+  // in a head of its own (addPrefill with a decode chunk). `tokens`, each
+  // row's input token (uint32), which a token-gated organ reads (organs()).
   virtual void addHeadBatch(metal::CommandGraph &graph, metal::MetalBuffer hidden,
                             metal::MetalBuffer finalHidden, metal::MetalBuffer logits,
-                            uint32_t rows, ops::LinearScratch scratch) const = 0;
+                            uint32_t rows, ops::LinearScratch scratch,
+                            metal::MetalBuffer tokens) const = 0;
   // A proposal head's chain of drafts (Gemma 4's MTP drafter): the tokens it
   // drafts, none for a target without one; and its steps for `lane` into
   // `graph`, which write its tokens into the lane's buffer, and whether they
   // draft over a keep-list's narrowed head.
   [[nodiscard]] virtual uint32_t headDraftDepth() const noexcept { return 0; }
+  // The organs its head's rows pass (--organ, ops::OrganSet); none for most targets.
+  [[nodiscard]] virtual const ops::OrganSet *organs() const noexcept { return nullptr; }
+  // The final RMS norm its head reads the last layer's rows through, which an ec_dump's hidden-only rows take alone
+  // (Runtime encodeMtpDumps); none where the family has not named it.
+  [[nodiscard]] virtual const ops::NormWeights *finalNorm() const noexcept { return nullptr; }
   virtual bool addHeadDraft(metal::CommandGraph &graph, const kv::PageStorage &kv,
                             const QwenHeadDraftLane &lane) const;
   // The inputs the target makes itself of a step's verify input, which the

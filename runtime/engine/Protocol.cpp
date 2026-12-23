@@ -5,6 +5,7 @@
 #include <bit>
 #include <cmath>
 #include <cstring>
+#include <functional>
 #include <initializer_list>
 #include <limits>
 #include <new>
@@ -288,6 +289,13 @@ public:
 
   [[nodiscard]] size_t remaining() const { return bytes_.size() - offset_; }
 
+  // The bytes left, as text.
+  std::string rest() {
+    std::string text(reinterpret_cast<const char *>(bytes_.data() + offset_), remaining());
+    offset_ = bytes_.size();
+    return text;
+  }
+
 private:
   std::span<const uint8_t> bytes_;
   size_t offset_ = 0;
@@ -380,6 +388,24 @@ std::optional<ProtocolIssue> validateRequest(const RequestFrame &request,
   }
   if (auto error = request.sampling.validationError()) {
     return invalid(IssueCode::InvalidSampling, std::string(*error));
+  }
+  if ((request.flags & RequestMtpDump) || !request.mtpDumpPath.empty()) {
+    const std::string &path = request.mtpDumpPath;
+    if (!(request.flags & RequestMtpDump) || path.empty() || path.size() > kMaximumMtpDumpPathBytes ||
+        path.front() != '/' || path.find('\0') != std::string::npos)
+      return invalid(IssueCode::InvalidCount,
+                     "an ec_dump request carries an absolute path of 1 to " +
+                         std::to_string(kMaximumMtpDumpPathBytes) + " bytes");
+    if (scoring || !request.imageSpans.empty())
+      return invalid(IssueCode::InvalidCount, "an ec_dump request is a text generation request");
+  }
+  if (const std::vector<uint32_t> &at = request.mtpDumpPositions; !at.empty()) {
+    if (!(request.flags & RequestMtpDump) || at.size() > kMaximumMtpDumpPositions ||
+        std::adjacent_find(at.begin(), at.end(), std::greater_equal<>()) != at.end() ||
+        at.back() >= request.promptTokens.size())
+      return invalid(IssueCode::InvalidCount,
+                     "an ec_dump request lists 1 to " + std::to_string(kMaximumMtpDumpPositions) +
+                         " ascending prompt positions");
   }
   if (scoring) {
     if (request.constraint != ConstraintMode::None) {
@@ -941,7 +967,9 @@ ProtocolResult<ClientMessage> decodeRequest(std::vector<uint8_t> &&payload,
   const uint64_t wordBytes =
       (uint64_t{scoreCount} + thinkingEndCount + thinkingStartCount + (spanFrames ? imageSpanCount : 0)) *
       sizeof(uint32_t);
-  if (reader.remaining() != wordBytes ||
+  // An ec_dump request's path is what follows the words.
+  const bool dumps = request.flags & RequestMtpDump;
+  if ((dumps ? reader.remaining() < wordBytes : reader.remaining() != wordBytes) ||
       !reader.words(scoreCount, request.scoreTokens) ||
       !reader.words(thinkingEndCount, thinking.end) ||
       !reader.words(thinkingStartCount, thinking.start)) {
@@ -959,6 +987,20 @@ ProtocolResult<ClientMessage> decodeRequest(std::vector<uint8_t> &&payload,
   }
   if (thinking.tokens != kNoThinkingBudget)
     request.thinkingBudget = std::move(thinking);
+  if (dumps) {
+    request.mtpDumpPath = reader.rest();
+    // A hidden-only dump's positions follow its path after a zero byte, as u32 words.
+    if (const size_t zero = request.mtpDumpPath.find('\0'); zero != std::string::npos) {
+      const auto *tail = reinterpret_cast<const uint8_t *>(request.mtpDumpPath.data()) + zero + 1;
+      const size_t bytes = request.mtpDumpPath.size() - zero - 1;
+      Reader positions(std::span(tail, bytes));
+      if (!bytes || bytes % sizeof(uint32_t) ||
+          !positions.words(static_cast<uint32_t>(bytes / sizeof(uint32_t)), request.mtpDumpPositions))
+        return failure<ClientMessage>(requestIssue(IssueCode::InvalidPayloadLength, request.requestId,
+                                                   "an ec_dump request's positions are not whole u32 words"));
+      request.mtpDumpPath.resize(zero);
+    }
+  }
   if (auto issue = validateRequest(request, limits)) {
     return failure<ClientMessage>(std::move(*issue));
   }

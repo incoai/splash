@@ -224,6 +224,11 @@ void testServerCommandLines(const char *path) {
       {"mtp_precision_default", [](NativeArguments &read) { read.mtpBfloat16 = false; }},
       {"mtp_keep_list", [](NativeArguments &read) { read.mtpKeepList = "/srv/keep.txt"; }},
       {"output_keep_list", [](NativeArguments &read) { read.outputKeepList = "/srv/keep.txt"; }},
+      {"organs",
+       [](NativeArguments &read) {
+         read.organs = {"/srv/a/organ.safetensors", "/srv/b/organ.safetensors"};
+         read.observedOrgans = {"/srv/c/organ.safetensors"};
+       }},
       {"log_reuse_divergence", [](NativeArguments &read) { read.logReuseDivergence = true; }},
       {"log_reuse_divergence_default", [](NativeArguments &read) { read.logReuseDivergence = false; }},
   };
@@ -253,7 +258,8 @@ void testServerCommandLines(const char *path) {
            read.verifyRows == meant.verifyRows && read.int8Activations == meant.int8Activations &&
            read.weights == meant.weights && read.lanes == meant.lanes && read.mtpDepth == meant.mtpDepth &&
            read.mtpBfloat16 == meant.mtpBfloat16 && read.mtpKeepList == meant.mtpKeepList &&
-           read.outputKeepList == meant.outputKeepList && read.logReuseDivergence == meant.logReuseDivergence;
+           read.outputKeepList == meant.outputKeepList && read.organs == meant.organs &&
+           read.observedOrgans == meant.observedOrgans && read.logReuseDivergence == meant.logReuseDivergence;
   };
   const auto golden = readGolden(path);
   require(golden.size() == changes.size(),
@@ -392,6 +398,9 @@ void testRefusals() {
     refuses({"auto", "auto", "--mtp-precision", precision}, "--mtp-precision requires 4bit or bf16");
   refuses({"auto", "auto", "--mtp-keep-list", ""}, "--mtp-keep-list requires a file");
   refuses({"auto", "auto", "--output-keep-list", ""}, "--output-keep-list requires a file");
+  for (const char *files : {"", ",", "/a,", ",/a", "/a,,/b"})
+    for (const char *option : {"--organs", "--organs-observe"})
+      refuses({"auto", "auto", option, files}, std::string(option) + " requires files separated by commas");
   // The server passes bytes, auto or off.
   for (const char *size : {"0", "2G", "OFF", ""})
     refuses({"auto", "auto", "--ple-memory", size}, "--ple-memory requires a positive byte count, auto or off");

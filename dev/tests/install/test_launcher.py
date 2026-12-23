@@ -686,6 +686,9 @@ class LauncherTests(unittest.TestCase):
             "--image-soft-tokens",
             "--ane-dense-ffn",
             "--ane-dense-ffn-precision",
+            # Files of one model's training runs, left to the command line.
+            "--organ",
+            "--organ-observe",
         }
         self.assertIn("--max-memory", flags)
         table = Path(launcher.__file__).resolve().parents[1] / (

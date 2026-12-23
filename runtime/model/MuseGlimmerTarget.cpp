@@ -40,7 +40,7 @@ std::vector<metal::MetalBuffer> MuseGlimmerTarget::addPrefill(metal::CommandGrap
 
 void MuseGlimmerTarget::addHeadBatch(metal::CommandGraph &graph, metal::MetalBuffer hidden,
                                      metal::MetalBuffer finalHidden, metal::MetalBuffer logits, uint32_t rows,
-                                     ops::LinearScratch scratch) const {
+                                     ops::LinearScratch scratch, metal::MetalBuffer) const {
   addNormalizedHead(graph, operators_.linear(), weights_.finalNorm, std::move(hidden), std::move(finalHidden),
                     std::move(logits), rows, scratch);
 }

@@ -762,6 +762,8 @@ bool Engine::admitQueued(double now, std::vector<PrefillAdmission> &waiting) {
   // The tokens a request's start would reuse, from its probe brought up to
   // date, or as its last probe found for a start this pass does not try.
   const auto cachedTokens = [&](Request &active, bool refresh) -> uint32_t {
+    if (uncached(active))
+      return 0;
     if (!active.admissionProbe)
       active.admissionProbe = cache_.probe(active.exactTokens, promptIdentity(active.request));
     else if (refresh)
@@ -971,6 +973,8 @@ bool Engine::admitQueued(double now, std::vector<PrefillAdmission> &waiting) {
 }
 
 uint32_t Engine::replayStateBoundary(const Request &active) noexcept {
+  if (uncached(active))
+    return 0;
   // A later request may not share the generation prompt; generated history
   // that a resumed lane replays is its own: the state there is a checkpoint.
   if (active.replayTokens == active.promptTokens)
@@ -994,8 +998,9 @@ bool Engine::keepsCheckpoint(const Request &active, Request::StateBoundary bound
 
 uint32_t Engine::sharedPrefillBoundary(const Request &left,
                                        const Request &right) {
-  // Requests of different cache salts share no block.
-  if (left.request.cacheSalt != right.request.cacheSalt)
+  // Requests of different cache salts share no block, nor does one the cache
+  // keeps out.
+  if (left.request.cacheSalt != right.request.cacheSalt || uncached(left) || uncached(right))
     return 0;
   const auto a = std::span<const uint32_t>(left.exactTokens).first(left.promptTokens);
   const auto b = std::span<const uint32_t>(right.exactTokens).first(right.promptTokens);
@@ -1084,8 +1089,9 @@ bool Engine::admit(Request &active, double now) {
   const bool resuming = scheduler_.suspended(active.request.id);
   ModelRequest modelRequest = active.request.modelView();
   modelRequest.prompt = active.exactTokens;
-  CacheLookup lookup = cache_.lookup(modelRequest.prompt, promptIdentity(active.request),
-                                     active.admissionProbe ? &*active.admissionProbe : nullptr);
+  CacheLookup lookup = uncached(active) ? CacheLookup{}
+                                        : cache_.lookup(modelRequest.prompt, promptIdentity(active.request),
+                                                        active.admissionProbe ? &*active.admissionProbe : nullptr);
   // A start earlier in this pass may have reclaimed a probed state.
   // Count only the chain this lookup still restores when pricing the lane.
   if (active.admissionProbe && active.admissionProbe->cachedTokens() != lookup.resumeBoundary())
@@ -1190,7 +1196,7 @@ bool Engine::admit(Request &active, double now) {
   cache_.beginRequest(requestId, active.kvMode);
   active.lane = *state.admission.lane;
   active.admission = ++admissions_;
-  if (droppedLease)
+  if (droppedLease && !uncached(active))
     lookup = cache_.lookup(modelRequest.prompt, promptIdentity(active.request));
   // The commitment covers the chain it restores too, once the lookup is
   // final, beside the copies on it the quota counts once the start holds
@@ -1327,7 +1333,8 @@ void Engine::completeAdmission(Request &active, CacheLookup &lookup,
     return;
   }
   scheduler_.resourcesReady(active.request.id, resumeBoundary);
-  cache_.recordLookup(lookup);
+  if (!uncached(active))
+    cache_.recordLookup(lookup);
   // A state no RAM holds is the SSD cache's copy (Cache::recordLookup).
   const StateSource source = !lookup.state ? StateSource::None
                              : lookup.state->state()->resident() ? StateSource::Memory
@@ -1336,7 +1343,7 @@ void Engine::completeAdmission(Request &active, CacheLookup &lookup,
   events_.started(active.request.id,
                   {resumeBoundary, lookup.kvBoundary, source, lookup.lostState, reuseEnd, reuseEndTokens},
                   *active.lane);
-  if (config_.logReuseDivergence)
+  if (config_.logReuseDivergence && !uncached(active))
     if (const auto parted = cache_.divergence(active.exactTokens, promptIdentity(active.request))) {
       const auto ids = [](std::span<const uint32_t> tokens) {
         std::string text;
@@ -1561,6 +1568,8 @@ void Engine::retireTailState(size_t index) {
 }
 
 void Engine::publishCommittedBlocks(Request &active, uint32_t committedTokens) {
+  if (uncached(active))
+    return;
   // A replay owns only the complete pages published before suspension.
   const uint32_t replayed = std::min(committedTokens, active.publishedTokens);
   cache_.publishCommittedBlocks(active.request.id, active.exactTokens, replayed,
@@ -1768,6 +1777,8 @@ bool Engine::publishStateBoundary(Request &active, Request::StateBoundary object
 
 bool Engine::publishReply(Request &active, uint32_t tokens, std::shared_ptr<const CompositeState> state,
                           bool recycled, double now) {
+  if (uncached(active))
+    return false;
   // A peer or an identical earlier turn can already hold a checkpoint here.
   const bool fresh = !cache_.checkpointState(cache_.blockAt(active.request.id, tokens));
   if (!publishStateBoundary(active, {.tokens = tokens, .disposable = true}, std::move(state), recycled, false, now) ||
