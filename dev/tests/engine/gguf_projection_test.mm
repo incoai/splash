@@ -590,7 +590,8 @@ std::string coveredCount(const std::vector<Fmt> &formats) {
 // (quant_register_unit), the staged tile into whole pairs of 32-input groups (stagedTakesSplits).
 bool takesSplits(LinearTile tile, Fmt format, uint32_t K, uint32_t splits) {
   if (tile == LinearTile::GgufMatrix) return K / 32 >= splits * GGUF_COLUMN_SPLITS;
-  return tile == LinearTile::GgufRegister ? K / quant_register_unit(format) >= splits : stagedTakesSplits(K, splits);
+  return tile == LinearTile::GgufRegister ? K / 64 >= splits && quant_register_units(format, K) >= splits
+                                          : stagedTakesSplits(K, splits);
 }
 // The tile and its walk in labels.
 std::string walkName(LinearTile tile, bool spread) { return std::string(tileName(tile)) + (spread ? " spread" : ""); }
@@ -2974,11 +2975,12 @@ int main(int argc, char **argv) {
       }
       if (wants("register-parts")) {
         // Rows that end inside the register tile's 256-input coefficient unit, one to three spans into it: the MLX
-        // affine groups of 64 at Gemma 4's 2112 inputs (its dense down projection) and at 320, 384 and 448, the
-        // groups of 128 at 384, 640 and 896, and the 64-element forms of BF16 and NVFP4 at 1152.
+        // affine groups of 64 at Gemma 4's 2112 inputs (its dense down projection), at 320, 384 and 448, and at 64
+        // and 128, less than one unit; the groups of 128 at 384, 640 and 896, and the 64-element forms of BF16 and
+        // NVFP4 at 1152.
         std::vector<Fmt> affine128 = groups128;
         affine128.pop_back();  // PQ2_0 runs rotated, never on this tile
-        for (const uint32_t K : {320u, 384u, 448u, 2112u})
+        for (const uint32_t K : {64u, 128u, 320u, 384u, 448u, 2112u})
           decodeTile(backend, linear, LinearTile::GgufRegister, false, K,
                      {fmtNamed("af3g64"), fmtNamed("af4g64"), fmtNamed("af6g64"), fmtNamed("af8g64")});
         for (const uint32_t K : {384u, 640u, 896u})

@@ -408,6 +408,11 @@ inline constexpr bool quant_register_tensor(uint32_t format, uint64_t columns) {
 inline constexpr uint32_t quant_register_unit(uint32_t format) {
   return kQuantFormats[format].meta_groups == 1 ? 64 : format == GGUF_FMT_Q2K ? 128 : 256;
 }
+// The coefficient units of a row of `columns` inputs, the last one perhaps a
+// part: the most K partitions the register tile splits it into.
+inline constexpr uint32_t quant_register_units(uint32_t format, uint32_t columns) {
+  return (columns + quant_register_unit(format) - 1) / quant_register_unit(format);
+}
 
 // The bytes of a row's group of 32 weights in a format's planes, and whether
 // they are eight bits a weight or more (QUANT_WIDE_FORMATS, kernels/common/

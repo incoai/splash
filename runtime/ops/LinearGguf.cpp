@@ -738,7 +738,7 @@ void Linear::addGgufRegister(metal::CommandGraph &graph, const LinearBuffers &b,
           throw std::invalid_argument(std::string("the register tile does not take ") + s.name() + " weights of " +
                                       std::to_string(s.inputSize) + " inputs");
         // Each K partition takes whole coefficient units of the segment's format.
-        if (s.inputSize / quant_register_unit(s.formatId) < config.splits)
+        if (quant_register_units(s.formatId, s.inputSize) < config.splits)
           throw std::invalid_argument(std::string("the register tile takes a coefficient unit per split: ") +
                                       std::to_string(config.splits) + " splits of " + s.name() + " weights of " +
                                       std::to_string(s.inputSize) + " inputs");

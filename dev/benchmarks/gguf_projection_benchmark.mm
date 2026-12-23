@@ -444,7 +444,7 @@ int main(int argc, char **argv) {
             if (registerTile && (rows > kMaximumRegisterRows || !std::all_of(images.begin(), images.end(),
                                                                              [&](const Image &i) {
                                                                                return quant_register_tensor(i.format, K) &&
-                                                                                      K / quant_register_unit(i.format) >=
+                                                                                      quant_register_units(i.format, K) >=
                                                                                           splits;
                                                                              })))
               continue;
