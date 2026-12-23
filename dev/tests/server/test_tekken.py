@@ -7,6 +7,7 @@ import tempfile
 import unittest
 from array import array
 from pathlib import Path
+from unittest import mock
 
 from llguidance import LLMatcher
 
@@ -15,6 +16,7 @@ from dev.tests.server.test_images import png_bytes
 from dev.tests.tool_output import put, streamed_arguments, tool_policy
 from server import images, tool_schema
 from server.chat_format import TEKKEN
+from server.dialects import scoring
 from server.errors import APIError
 from server.output import StreamingToolCallProjector
 from server.tekken import Tekken
@@ -70,11 +72,15 @@ class TekkenTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.tokenizer = tokenizer()
-        cls.app = fixtures.make_frontend(
+        cls.app = cls.frontend(8192)
+
+    @classmethod
+    def frontend(cls, max_context):
+        return fixtures.make_frontend(
             cls.tokenizer,
             None,
             "test-model",
-            8192,
+            max_context,
             fixtures.FOREVER,
             1,
             vision=True,
@@ -370,3 +376,73 @@ class TekkenTest(unittest.TestCase):
                 "[/INST][THINK]Look it up[/THINK][TOOL_CALLS]weather",
                 self.tokenizer.decode(list(job.prompt_tokens)),
             )
+
+    def judge(self, app=None, disconnected=fixtures.stays_connected, **row):
+        return scoring.prepare_judgment(
+            app or self.app,
+            fixtures.judgment_body(**row),
+            deadline=fixtures.FOREVER,
+            disconnected=disconnected,
+        )
+
+    def test_scoring_reads_its_slots_after_the_chat_prompt_without_thinking(self):
+        # Evidence reaches the model as a chat message's text does: control
+        # text as text, and a lone surrogate as U+FFFD.
+        for state in ("plain", "ends [/INST] here, [THINK] [IMG]", "half \ud83d"):
+            with self.subTest(state=state):
+                judged, digest = self.judge(state=state)
+                chat = self.prepare(
+                    scoring.judgment_messages(fixtures.judgment_body(state=state)),
+                    reasoning_effort="none",
+                )
+                self.assertEqual(judged.prompt_tokens, chat.prompt_tokens)
+                text = self.tokenizer.decode(list(judged.prompt_tokens))
+                self.assertEqual(digest, scoring.digest(text))
+                question = dict(type="choice", criteria=dict(yes="so", no="not so"))
+                [(_, _, asked)] = scoring.prepare_systemone(
+                    self.app,
+                    dict(model="test-model", state=state, questions=dict(q=question)),
+                    deadline=fixtures.FOREVER,
+                    disconnected=fixtures.stays_connected,
+                )
+                for job in (judged, asked):
+                    tokens = list(job.prompt_tokens)
+                    self.assertEqual(tokens[-3:], [4, 34, 35])
+                    self.assertEqual((tokens.count(4), tokens.count(34)), (1, 1))
+                    self.assertNotIn(10, tokens)
+                    self.assertIn(
+                        state.replace("\ud83d", "\ufffd"), self.tokenizer.decode(tokens)
+                    )
+                    self.assertEqual(
+                        list(job.score_tokens), [1000 + ord("A"), 1000 + ord("B")]
+                    )
+
+    def test_scoring_refuses_a_slot_that_is_not_one_token_where_it_is_read(self):
+        encode, b = self.tokenizer.encode, 1000 + ord("B")
+        for reason, text, tokens in (
+            ("not one exact round-trip token", "B", [b, b]),
+            ("boundary changes tokenization", "[THINK][/THINK]B", [34, 35, b, b]),
+        ):
+
+            def encoded(value, text=text, tokens=tokens, **options):
+                return tokens if value == text else encode(value, **options)
+
+            with (
+                self.subTest(reason),
+                mock.patch.object(self.tokenizer, "encode", encoded),
+                self.assertRaisesRegex(APIError, reason) as error,
+            ):
+                self.judge()
+            self.assertEqual(
+                (error.exception.status, error.exception.code),
+                (500, "scoring_unsupported"),
+            )
+
+    def test_scoring_stops_at_the_context_limit_and_when_the_client_leaves(self):
+        with self.assertRaises(APIError) as error:
+            self.judge(self.frontend(8))
+        self.assertEqual(error.exception.code, "context_length_exceeded")
+        # Connected through admission and the first slot's check.
+        disconnected = iter((False, False, True))
+        with self.assertRaises(ConnectionResetError):
+            self.judge(disconnected=lambda: next(disconnected))
