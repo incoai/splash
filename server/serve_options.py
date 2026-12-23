@@ -307,6 +307,26 @@ def parse_decode_gap(value):
     return _whole(value, 1, MAX_DECODE_GAP_MS, wanted)
 
 
+# The starvation interval --starvation-ms takes unless set, in milliseconds:
+# the engine's own (kDefaultStarvationMilliseconds), which
+# dev/tests/server/test_serve_options.py holds it to.
+DEFAULT_STARVATION_MS = 10000
+
+
+def parse_starvation_ms(value):
+    # The most is the parser's own width, a whole number of uint32
+    # milliseconds, some 49.7 days; there is no policy ceiling above it.
+    try:
+        milliseconds = int(value)
+    except ValueError:
+        milliseconds = 0
+    if not 1 <= milliseconds <= 4294967295:
+        raise argparse.ArgumentTypeError(
+            "must be whole milliseconds from 1 to 4294967295"
+        )
+    return milliseconds
+
+
 def parse_gpu_share(value):
     wanted = f"must be a whole percent from {LEAST_GPU_SHARE_PERCENT} to 100"
     return _whole(value, LEAST_GPU_SHARE_PERCENT, 100, wanted)
@@ -1025,6 +1045,25 @@ SERVE_OPTIONS = (
             f"(default: {DEFAULT_DECODE_GAP_MS})",
         ),
         engine=EngineArgument("--decode-gap"),
+    ),
+    ServeOption(
+        "--starvation-ms",
+        "requests",
+        dict(
+            type=parse_starvation_ms,
+            default=DEFAULT_STARVATION_MS,
+            metavar="MS",
+            help="how long a request waits behind work of a higher priority "
+            "before it is scheduled one priority up, in whole milliseconds "
+            f"from 1 to 4294967295: at the default a normal request commits "
+            "prompt rows or a token at least every 10 s and a background one "
+            "every 20 s beside steady foreground work; lower moves them "
+            "sooner under steady foreground traffic, but each promotion costs "
+            "that traffic the decode of a command (0.4%%-17%% measured), so "
+            "small intervals can slow the foreground work they help "
+            f"(default: {DEFAULT_STARVATION_MS})",
+        ),
+        engine=EngineArgument("--starvation-ms"),
     ),
     ServeOption(
         "--gpu-share",
