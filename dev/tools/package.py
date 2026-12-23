@@ -87,11 +87,13 @@ SERVER_FILES = (
     "loopback.py",
     "generate.py",
     "generation_jobs.py",
+    "create.py",
     "multipart.py",
     "denoising.py",
     "references.py",
     "rewriting.py",
     "chat.html",
+    "create.html",
     "favicon.svg",
 )
 # How each API dialect answers (server/dialects).

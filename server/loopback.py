@@ -7,6 +7,7 @@ Standard library only: the launcher makes them before .venv exists.
 import http.client
 import json
 import os
+import urllib.parse
 import urllib.request
 
 
@@ -39,6 +40,12 @@ _PORTS = 20
 
 def base_url(port):
     return f"http://127.0.0.1:{port}"
+
+
+def page_url(port, model=None):
+    """The address of the page of `splash create`, which begins with `model`."""
+    asked = f"/#{urllib.parse.urlencode({'model': model})}" if model else ""
+    return base_url(port) + asked
 
 
 def free_port(named, first, taken):

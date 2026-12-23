@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Serve in the foreground, make videos and pictures, connect an
-installed agent to the local server, or open ComfyUI with Splash in it."""
+"""Serve in the foreground, make videos and pictures, by a command or on a page, connect
+an installed agent to the local server, or open ComfyUI with Splash in it."""
 
 import argparse
 import contextlib
@@ -14,6 +14,7 @@ import subprocess
 import sys
 import tempfile
 import urllib.request
+import webbrowser
 from pathlib import Path
 
 if __name__ == "__main__" and not __package__:
@@ -49,6 +50,8 @@ STOP_SIGNALS = (signal.SIGINT, signal.SIGTERM)
 # an installer removing its scratch folder does (within 0.1 s here), before
 # it is killed.
 HELD_STOP_SECONDS = 2
+# The first port that `splash create` tries.
+CREATE_PORT = 8100
 
 
 class LauncherError(RuntimeError):
@@ -776,6 +779,43 @@ def _comfyui_models():
     return json.loads(said[-1])
 
 
+def open_create(args):
+    """Become the server of the page that makes images and videos (server/create.py)."""
+    _begin()
+    with _only_one("create") as (write, running):
+        if running is not None:
+            _show_create(running.get("port"), args)
+            return 0
+        port = loopback.free_port(args.port, CREATE_PORT, _taken)
+        _ensure_runtime()
+        write(port=port)
+        diagnostics.print_line(f"{_version()} in {paths.ROOT}")
+        command = [str(paths.PYTHON), "-u", "-P", "-m", "server.create"]
+        command.append(f"--port={port}")
+        if args.model:
+            command.append(f"--model={args.model}")
+        if args.no_browser:
+            command.append("--no-browser")
+        _become(command, dict(os.environ, PYTHONPATH=str(ROOT)))
+
+
+def _show_create(port, args):
+    """Open the page that another `splash create` serves, once it is up at a port."""
+    if port is None or _request_json("/v1/models", port=port) is None:
+        raise LauncherError("Splash is opening this page already, in another terminal")
+    diagnostics.print_line(f"The page is open already, at {loopback.base_url(port)}")
+    if not args.no_browser:
+        webbrowser.open(loopback.page_url(port, args.model))
+
+
+def _taken(port):
+    try:
+        _check_port("127.0.0.1", port)
+    except OSError:
+        return True
+    return False
+
+
 def _renders_later_system(port):
     """Whether every chat template of the server renders a later system
     message in place; a server that does not say renders none."""
@@ -936,6 +976,7 @@ def parse_args(argv=None):
             "  splash serve --model unsloth/Qwen3.8-27B-GGUF:UD-Q4_K_M\n"
             "  splash opencode  # in another terminal, after Ready\n"
             "  splash generate 'waves at dusk'  # a video, without a server\n"
+            "  splash create  # images and videos on a page in your browser\n"
             "  splash comfyui  # your ComfyUI, with Splash's models and nodes\n\n"
             "Use splash serve --help for server settings. An agent command takes\n"
             "--port PORT for a server on another port and passes every other\n"
@@ -1037,6 +1078,24 @@ def parse_args(argv=None):
     )
     if "generate" in argv:
         _add_generation(generation)
+    create = commands.add_parser(
+        "create",
+        help="make images and videos on a page in your browser; Ctrl+C ends it",
+        description="Make images and videos on a page in your browser, with the models "
+        "that are\ninstalled. It needs no other server, and what it made goes with it: "
+        "download\nwhat you want to keep.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        allow_abbrev=False,
+    )
+    _add_port(create, f"its port (default: {CREATE_PORT}, or the next free one)")
+    create.add_argument(
+        "--model", metavar="ID", help="the model that the page begins with"
+    )
+    create.add_argument(
+        "--no-browser",
+        action="store_true",
+        help="say where the page is, and open no browser",
+    )
     commands.add_parser(
         "steps",
         help="compute a denoiser's steps for another program, such as ComfyUI",
@@ -1083,7 +1142,7 @@ def parse_args(argv=None):
         generate.check_arguments(generation, args)
         args.argv = argv[1:]
         return args
-    if args.command == "steps":
+    if args.command in ("create", "steps"):
         return args
     if args.command == "comfyui":
         args.client_args = client_args
@@ -1201,6 +1260,7 @@ def main(argv=None):
         commands = {
             "serve": serve,
             "generate": generate_output,
+            "create": open_create,
             "steps": compute_steps,
             "comfyui": open_comfyui,
         }
