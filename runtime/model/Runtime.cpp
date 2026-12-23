@@ -701,6 +701,9 @@ struct Runtime::Impl {
   LookupAcceptance lookupAcceptance;
   // A proposal head's chains' acceptance, which they teach alike.
   HeadAcceptance headAcceptance;
+  // The shortest match whose lookup chain takes a cycle the head could draft (kHeadLookupMatch, or
+  // SPLASH_MTP_LOOKUP_FROM; LookupIndex::kMinimumMatch for every match).
+  const uint32_t headLookupMatch = headLookupMatchRequested();
   ops::AneFfn *aneFfn;
   // The readers of spilled K/V, when the target's K/V spills.
   KvBlockCache *blockCache;
@@ -3471,8 +3474,9 @@ struct Runtime::Impl {
   // forces after its anchor, where it forces any, or its lookup chain, or,
   // for a model loaded without a draft, where no lookup chain matches, its
   // head chain (proposeHead). A lookup chain takes the cycle wherever it
-  // matches, so the head drafts none there: 52% of the chains of a day of
-  // loop traffic drafted beside one were dropped, 6% of its decode time.
+  // matches kHeadLookupMatch tokens, so the head drafts none there: 52% of
+  // the chains of a day of loop traffic drafted beside one were dropped, 6%
+  // of its decode time.
   LaneProposals proposeChain(Request &entry, const ModelBatchItem &item, uint32_t lane,
                              const ops::SamplingPolicy &policy, uint32_t depth) {
     entry.lookupChain.clear();
@@ -3486,6 +3490,10 @@ struct Runtime::Impl {
       return proposeForcedChain(lane, entry.grammarChain, depth);
     }
     LaneProposals lookup = proposeLookup(entry, lane, depth);
+    if (lookup.chain && entry.lookupLength < headLookupMatch && headDrafts(entry, item)) {
+      entry.lookupChain.clear();
+      lookup = {};
+    }
     if (lookup.chain || !noDraft) {
       skipHead(entry, item, HeadDraftCounts::Lookup);
       return lookup;

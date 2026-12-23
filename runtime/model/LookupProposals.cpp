@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <bit>
 #include <cmath>
+#include <cstdlib>
 #include <stdexcept>
 
 namespace splash::model {
@@ -183,6 +184,12 @@ void HeadAcceptance::observe(bool samples, uint32_t verified, uint32_t accepted)
     count.accepted += depth < accepted ? 1.0 : 0.0;
     count.labels += 1.0;
   }
+}
+
+uint32_t headLookupMatchRequested() noexcept {
+  const char *value = std::getenv("SPLASH_MTP_LOOKUP_FROM");
+  const int length = value ? std::atoi(value) : 0;
+  return length > 0 ? static_cast<uint32_t>(length) : kHeadLookupMatch;
 }
 
 LookupAgreement lookupAgreement(uint32_t token, uint32_t depth, std::span<const uint32_t> candidates) {

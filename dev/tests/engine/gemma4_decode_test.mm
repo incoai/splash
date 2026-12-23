@@ -1037,6 +1037,31 @@ int runMtp(const char *metallib) {
   };
   const model::HeadDraftCounts fullCounts = model::RuntimeInstrumentation::headTotals(*runtime);
   counted(fullCounts, decoded, "the bigram decode");
+  // The shortest match whose lookup chain takes a cycle (kHeadLookupMatch):
+  // from every match (3) more cycles are a lookup chain's than by default,
+  // and from none (a match longer than the text) the drafter drafts them all;
+  // the tokens are the plain decode's whichever drafts, up to a near tie.
+  {
+    const auto from = [&](const char *length) {
+      if (length) setenv("SPLASH_MTP_LOOKUP_FROM", length, 1);
+      const std::unique_ptr<model::Runtime> own = drafted->runtime();
+      unsetenv("SPLASH_MTP_LOOKUP_FROM");
+      const Decoded run = drafted->decode(*own, request, Rows::Chosen);
+      const model::HeadDraftCounts counts = model::RuntimeInstrumentation::headTotals(*own);
+      counted(counts, run, std::string("lookups from ") + (length ? length : "the default"));
+      const auto same = static_cast<size_t>(std::ranges::mismatch(expected.tokens, run.tokens).in1 - expected.tokens.begin());
+      if (same < expected.tokens.size() &&
+          !(same < run.tokens.size() && expected.logits[same][expected.tokens[same]] -
+                                                expected.logits[same][run.tokens[same]] <= kNearTie))
+        fail("lookups from another match moved the decoded tokens");
+      return counts.skipped[model::HeadDraftCounts::Lookup];
+    };
+    const uint64_t every = from("3"), byDefault = from(nullptr), none = from("100000");
+    std::printf("MTP lookup cycles from a match of 3: %llu, by default: %llu, from none: %llu\n",
+                static_cast<unsigned long long>(every), static_cast<unsigned long long>(byDefault),
+                static_cast<unsigned long long>(none));
+    if (!every || byDefault > every || none) fail("the shortest lookup match does not choose who drafts a cycle");
+  }
   // A constrained request takes only the tokens its parity grammar admits,
   // the plain decode's.
   Request parity{novel(40, vocabulary, 22)};

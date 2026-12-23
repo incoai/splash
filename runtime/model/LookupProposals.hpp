@@ -236,6 +236,14 @@ private:
   std::array<std::array<Count, LookupAcceptance::kDepthBuckets>, 2> counts_{};
 };
 
+// The shortest match whose lookup chain a proposal head yields a cycle to. On
+// 240 turns of two tool-calling agent loops (Gemma 4 26B-A4B and its MTP head,
+// an 18-core M3 Pro), with a coin between the two at each match, the head made
+// a token in 0.88 of a lookup chain's time at matches of 3 (95%: 0.81 to 0.95),
+// 1.11 at 4 and 5 (1.04 to 1.18) and 1.31 at 6 to 8.
+inline constexpr uint32_t kHeadLookupMatch = 4;
+[[nodiscard]] uint32_t headLookupMatchRequested() noexcept;
+
 // A lookup token's agreement with the draft's candidates at its depth: the
 // lane's candidates at each proposal position, SPLASH_DRAFT_CANDIDATES a
 // position, most likely first (ops::DraftSelectorBuffers::candidates).
