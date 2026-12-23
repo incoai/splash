@@ -52,6 +52,7 @@ static_assert(kApple9Projection.prefillDecodeTileRows >= kMaximumDecodeTileRows 
                   kApple11Projection.prefillDecodeTileRows <= kMaximumStagedRows,
               "a prefill chunk's decode tiles hold one row group's rows at least and their row groups' at most");
 static_assert(registerBoundsHold(kApple9Projection.decodeRegister) &&
+                  registerBoundsHold(kApple9M4ProMaxProjection.decodeRegister) &&
                   registerBoundsHold(kApple10Projection.decodeRegister) &&
                   registerBoundsHold(kApple11Projection.decodeRegister),
               "a class registers a grid FourBitsOrMore stages, or a mixed pair stages where its tensors register");

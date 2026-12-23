@@ -1039,8 +1039,9 @@ The rules:
    Other plans of Apple9, and of the units the matrix tile does not take (rule
    1), run the register tile where it takes every quantized segment and the
    unit's `FormatClass` (`GridLookup`: IQ3_XXS, the
-   IQ2 formats and IQ1; `GridLookupOrQ2K`; `UnderFourBits`; `FourBitsOrMore`)
-   is below its `RegisterBoundary`: 4 x column tiles x table tiles <
+   IQ2 formats and IQ1; `GridLookupOrQ2K`; `UnderFourBits`; `FourBitsOrMore`;
+   `Q3K` and `Q6K`, units of that format alone, which Apple10 and Apple11 bound as
+   before) is below its `RegisterBoundary`: 4 x column tiles x table tiles <
    belowQuarters x cores, a one-pass-eligible gate/up pair's column tiles
    counting both tensors'. It splits by `registerSplits`. Otherwise the staged
    tile runs at the fewest of 8, 16, 32, 48 or 64 rows (on Apple9 whole 8 up to
@@ -1362,8 +1363,17 @@ chains at three and four lanes in Q6_K, Q3_K and IQ1_M but up to 3.5% more at on
 one lane). They read their activations as the Table16 table (`kernels/common/gguf_sgmatrix.h`) that
 the input's producer writes, or `decode_linear_gguf_prepare` when none did. The formats whose
 operands those kernels build from grid lookups, IQ3_XXS, the IQ2 formats and IQ1
-(`FormatClass::GridLookup`), decode faster on the staged tile there, which takes a projection all of
-whose segments are in them, and past eight rows one with Q2_K among them. F16, whose 11-bit
+(`FormatClass::GridLookup`), decode faster on the staged tile there on the 10-core M4 and the M3
+Max, which take a projection all of whose segments are in them, and past eight rows one with Q2_K
+among them. On the M4 Pro and Max (11- to 40-core Apple9 GPUs on a CPU with SME,
+`DeviceCapabilities::cpuHasSme`, the `hw.optional.arm.FEAT_SME` sysctl; the M3 Pro and Max keep the
+rows above, unmeasured on these kernels), on the current kernels (`kApple9M4ProMaxDecodeRegister`,
+a 40-core M4 Max and a 20-core M4 Pro) the register tile takes 0.89 and 0.98 times the staged tile's
+time in them over 8 to 32 rows and registers all but the widest grids, while it takes 1.9 and 2.1
+times as long in Q6_K, Q3_K and Q2_K, which register only on grids under half a threadgroup a core
+(a quarter for Q6_K and Q3_K): the vocabulary head of the Qwen3.8-27B UD-Q4_K_M, Q6_K, took 3.2 ms
+at 8 rows on the staged tile against 6.4 on the register tile, and 8.9 against 21.2 at 32. F16,
+whose 11-bit
 significands bf16 does not hold, has no register kernels (`quant_register_format`), and they read a
 tensor in rows of whole coefficient units (`quant_register_tensor`: 256 inputs for a format of
 several groups per meta unit, else 64), each K partition whole units (`quant_register_unit`): a
@@ -1430,7 +1440,12 @@ The register tile and Apple9's staged tile, whose matrix operations share the FP
 in registers without a residency step in their time, split by tiers (`TierLaw`: threadgroups per
 core, inputs per partition and partitions, measured on a 40-core M3 Max, Apple9's staged tile taking
 the register tile's of eight partitions, each of whole pairs of its 32-input steps,
-`ops::stagedTakesSplits`); past 56 rows Apple9's staged tile splits as a grid of as many times its
+`ops::stagedTakesSplits`); the M4 Pro and Max (11- to 40-core Apple9 GPUs on a CPU with SME, which
+the M3 Pro and Max lack) take two tiers of
+their own, four partitions of 512 inputs below eight threadgroups per core and up to eight of 1024
+below 64 (`kApple9M4ProMaxStagedTiers`), which came within 0.8% (40-core M4 Max) and 0.6% (20-core M4
+Pro) of each case's fastest split on average over 486 staged cases each, where the register tile's
+took 3.9% and 2.8% more. Past 56 rows Apple9's staged tile splits as a grid of as many times its
 columns as it has row groups. Apple10 and Apple11 split the register tile below one wave only to two
 threadgroups per core, not four. Partitions stop at eight, but the register tile splits a grid that
 eight leave below three threadgroups per core into sixteen while partitions keep 512 inputs

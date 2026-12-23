@@ -35,6 +35,7 @@
 #include <utility>
 
 #include <pthread.h>
+#include <sys/sysctl.h>
 #include <unistd.h>
 
 namespace splash::metal {
@@ -121,6 +122,9 @@ void readDeviceCapabilities(id<MTLDevice> device,
          [device supportsFamily:static_cast<MTLGPUFamily>(1000 + next)]; ++next)
         family = next;
     capabilities.appleGpuFamily = family;
+    uint32_t sme = 0;
+    size_t smeSize = sizeof sme;
+    capabilities.cpuHasSme = sysctlbyname("hw.optional.arm.FEAT_SME", &sme, &smeSize, nullptr, 0) == 0 && sme == 1;
     capabilities.memoryBytesPerSecond =
         DeviceCapabilities::classMemoryBytesPerSecond(capabilities.gpuClass(), capabilities.gpuCoreCount);
     capabilities.physicalMemoryBytes = NSProcessInfo.processInfo.physicalMemory;

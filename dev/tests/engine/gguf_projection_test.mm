@@ -2493,23 +2493,26 @@ SplitOperand splitOperand(MetalBackend &backend, Fmt f, LinearMatrix matrix, Lin
 // a format of four groups per meta unit (quant_register_tensor); every split of the staged tile it picks ends on whole
 // groups.
 void policyStagesGroups128(const std::vector<Fmt> &formats) {
-  for (const uint32_t cores : {10u, 20u, 40u}) {
-    DeviceCapabilities device;
-    device.appleGpuFamily = 9;
-    device.gpuCoreCount = cores;
-    const Linear policy(device, Int8Activations::On, StepKind::Decode);
-    for (const Fmt f : formats)
-      for (const uint32_t K : {384u, 640u, 896u})
-        for (const uint32_t rows : {8u, 16u, 32u}) {
-          const Projection p(2560, K, BlockWeights{{QuantizedSegment::planes(f, 2560, K, {}, {}, {})}});
-          const LinearConfig c = policy.plan({{2560, K}, rows, LinearEpilogue::None}, p).configuration();
-          const std::string label = std::string("Apple9 ") + std::to_string(cores) + " cores " + fmtName(f) +
-                                    " K=" + std::to_string(K) + " rows=" + std::to_string(rows);
-          if (K % 256 && c.tile == LinearTile::GgufRegister) fail(label + ": the policy runs the register tile");
-          if (c.tile == LinearTile::GgufStaged && !stagedTakesSplits(K, c.splits))
-            fail(label + ": a partition starts on an odd step");
-        }
-  }
+  for (const uint32_t cores : {10u, 20u, 40u})
+    for (const bool sme : {false, true}) {
+      DeviceCapabilities device;
+      device.appleGpuFamily = 9;
+      device.gpuCoreCount = cores;
+      device.cpuHasSme = sme;
+      const Linear policy(device, Int8Activations::On, StepKind::Decode);
+      for (const Fmt f : formats)
+        for (const uint32_t K : {384u, 640u, 896u})
+          for (const uint32_t rows : {8u, 16u, 32u}) {
+            const Projection p(2560, K, BlockWeights{{QuantizedSegment::planes(f, 2560, K, {}, {}, {})}});
+            const LinearConfig c = policy.plan({{2560, K}, rows, LinearEpilogue::None}, p).configuration();
+            const std::string label = std::string("Apple9 ") + std::to_string(cores) +
+                                      (sme ? " cores with SME " : " cores ") + fmtName(f) +
+                                      " K=" + std::to_string(K) + " rows=" + std::to_string(rows);
+            if (K % 256 && c.tile == LinearTile::GgufRegister) fail(label + ": the policy runs the register tile");
+            if (c.tile == LinearTile::GgufStaged && !stagedTakesSplits(K, c.splits))
+              fail(label + ": a partition starts on an odd step");
+          }
+    }
   section("Apple9 policy: groups of 128 at K 384, 640 and 896 never on the register tile");
 }
 
