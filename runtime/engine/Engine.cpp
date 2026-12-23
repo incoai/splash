@@ -1605,7 +1605,7 @@ bool Engine::publishStateBoundary(Request &active, Request::StateBoundary object
   // rebuilt replay point counts as a replay-state publication, not a
   // junction.
   const bool replay = !checkpoint && objective.tokens == promptReplayBoundary(active);
-  // It, the head's state and a reply's past a step (publishReply) keep the lane's checkpoint cached.
+  // It, the head's state and a reply's past its first call (publishReply) keep the lane's checkpoint cached.
   const bool keeps = objective.keepsPrevious || keepsCheckpoint(active, objective);
   uint64_t &failures = checkpoint ? counters_.checkpointPublicationFailures
                        : replay   ? counters_.replayStatePublicationFailures
@@ -1708,21 +1708,17 @@ bool Engine::publishReply(Request &active, uint32_t tokens, std::shared_ptr<cons
                           bool recycled, double now) {
   // A peer or an identical earlier turn can already hold a checkpoint here.
   const bool fresh = !cache_.checkpointState(cache_.blockAt(active.request.id, tokens));
-  // A chat template may write a reply's end otherwise than the model did, as the think close it adds before a call:
-  // the next prompt then leaves the reply's KV before its last state. So the last state of each step stays, until
-  // the next step's lies kReplyTail tokens back.
-  auto &steps = active.replySteps;
-  const StateCheckpoint previous = active.latestCheckpoint;
-  const uint32_t held = cache_.checkpointState(previous.kvBlock) ? cache_.stateDepth(previous.kvBlock) : 0;
-  const bool step = held >= active.promptTokens + KvCache::pageTokens && held / kReplyStep != tokens / kReplyStep;
-  if (!publishStateBoundary(active, {tokens, true, step}, std::move(state), recycled, false, now))
+  // A chat template may drop a blank line the model wrote right before a call, or add the think close it left out. The
+  // next prompt then leaves the reply's KV there, so its last state before that stays, if the call is written by now.
+  const uint64_t previous = active.latestCheckpoint.kvBlock;
+  const uint32_t held = cache_.checkpointState(previous) ? cache_.stateDepth(previous) : 0;
+  const auto from = active.exactTokens.begin() + held;
+  const auto to = active.exactTokens.begin() + std::min<size_t>(tokens + 1, active.exactTokens.size());
+  const bool calls = !active.callStateKept && held >= active.promptTokens + KvCache::pageTokens &&
+                     std::find(from, to, active.request.callToken) != to;
+  if (!publishStateBoundary(active, {tokens, true, calls}, std::move(state), recycled, false, now))
     return false;
-  if (step)
-    steps.emplace_back(previous, held);
-  if (steps.size() > 1 && steps[1].second + kReplyTail <= tokens) {
-    static_cast<void>(cache_.retireCheckpointState(steps.front().first));
-    steps.erase(steps.begin());
-  }
+  active.callStateKept |= calls;
   if (!fresh)
     return false;
   cache_.markReply(active.latestCheckpoint);

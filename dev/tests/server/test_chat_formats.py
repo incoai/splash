@@ -2306,6 +2306,13 @@ class InklingServingTests(fixtures.HarnessTestCase):
             [wire.ThinkingBudget(3, (53,), 53, (50, 51))] * 3
             + [wire.ThinkingBudget(5, (53,), 53, (50, 51))],
         )
+        # Only a request that may call a tool names the token that opens a call.
+        call = harness.backend.runtime.requests[1].frame.call_token
+        self.assertNotEqual(call, wire.NO_CALL_TOKEN)
+        self.assertEqual(
+            [request.frame.call_token for request in harness.backend.runtime.requests],
+            [wire.NO_CALL_TOKEN, call, wire.NO_CALL_TOKEN, wire.NO_CALL_TOKEN],
+        )
         self.assertTrue(
             all(
                 request.frame.flags & wire.RequestFlag.THINKING_RETURNS

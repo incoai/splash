@@ -45,9 +45,6 @@ inline constexpr double kResourceRetryBackoffMilliseconds = 100.0;
 // published point waits to be copied (WriteBehind::kDelayMilliseconds), past
 // which the cache takes its conversation as paused.
 inline constexpr double kIdleTrimMilliseconds = WriteBehind::kDelayMilliseconds;
-// How far apart a reply's kept states lie, and how far behind its newest state
-// the newest kept one must be before the one before it goes (publishReply).
-inline constexpr uint32_t kReplyStep = 1024, kReplyTail = 256;
 // The output a request's KV is projected to hold at admission, at most: the
 // tokens it may still generate, clipped to this many. A request that
 // outgrows it converts to Spill when memory refuses its growth
@@ -602,8 +599,8 @@ private:
     size_t stateBoundaryCursor = 0;
     uint64_t peersThrough = 0;  // submissions considered for shared boundaries
     StateCheckpoint latestCheckpoint;
-    // Its reply's states that stay behind the latest, and their tokens (publishReply).
-    std::vector<std::pair<StateCheckpoint, uint32_t>> replySteps;
+    // Its reply's last state before its first call stays cached (publishReply).
+    bool callStateKept = false;
     // The page its reply's capture claim was refused at (reserveReplyCapture).
     uint32_t captureRefusedAt = 0;
     // Its prompt rendered an earlier reply back (CacheLookup::rendersReply):

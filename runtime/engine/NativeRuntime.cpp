@@ -236,6 +236,7 @@ bool NativeRuntime::handleRequest(protocol::RequestFrame &request) {
     engineRequest.prompt = std::move(request.promptTokens);
     engineRequest.generationPromptTokens = request.generationPromptTokens;
     engineRequest.headTokens = request.headTokens;
+    engineRequest.callToken = request.callToken;
     engineRequest.images = std::move(request.imageSpans);
     engineRequest.maxNewTokens = request.logicalMaxOutputTokens;
     engineRequest.scoreTokens = std::move(request.scoreTokens);

@@ -16,7 +16,7 @@ from dataclasses import dataclass, fields
 from enum import IntEnum, IntFlag
 from typing import TypeAlias
 
-PROTOCOL_VERSION = 20
+PROTOCOL_VERSION = 21
 # A frame is its header, the magic, the protocol version, the frame type and
 # the payload length, then the payload.
 FRAME_HEADER_BYTES = 16
@@ -61,7 +61,7 @@ _MAGIC = b"SPLH"
 _HEADER = struct.Struct("<4sHHQ")
 # Replay can update the integer deadlines without decoding sampling floats.
 _REQUEST_HEAD = struct.Struct("<QBBQQ")
-_REQUEST = struct.Struct(_REQUEST_HEAD.format + "IIIffIffffQIIIQQIIIII")
+_REQUEST = struct.Struct(_REQUEST_HEAD.format + "IIIffIffffQIIIQQIIIIII")
 _IMAGE_SPAN = struct.Struct("<IIIIIIQQ")
 # Cancel and Stop: one request id.
 _REQUEST_END = struct.Struct("<Q")
@@ -99,7 +99,7 @@ assert (
     and sys.byteorder == "little"
 )
 assert _HEADER.size == FRAME_HEADER_BYTES
-assert _REQUEST.size == 122
+assert _REQUEST.size == 126
 assert _IMAGE_SPAN.size == 40
 assert _READY.size == 21
 assert _START.size == 27
@@ -361,6 +361,9 @@ class ThinkingBudget:
 # The request frame's thinking budget tokens without one.
 _NO_THINKING_BUDGET = 0xFFFFFFFF
 
+# The request frame's call token where the request may write no tool call.
+NO_CALL_TOKEN = 0xFFFFFFFF
+
 
 @dataclass(slots=True, frozen=True)
 class RequestFrame:
@@ -397,6 +400,10 @@ class RequestFrame:
     # Where the prompt's head (its system prompt and tools) ends; zero
     # without one. It must leave at least one prompt token.
     head_tokens: int = 0
+    # The token that opens a tool call: the engine keeps the reply's last
+    # state before its first call, where a chat template may write the reply
+    # otherwise than the model did.
+    call_token: int = NO_CALL_TOKEN
 
 
 @dataclass(slots=True, frozen=True)
@@ -1199,6 +1206,7 @@ def _request_frame(request: RequestFrame) -> bytearray:
         ),
         request.head_tokens,
         len(start),
+        request.call_token,
     )
     for index, span in enumerate(request.image_spans):
         _IMAGE_SPAN.pack_into(

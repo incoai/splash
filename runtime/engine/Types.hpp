@@ -65,6 +65,8 @@ struct CacheSalt final {
   bool operator==(const CacheSalt &) const = default;
 };
 
+inline constexpr uint32_t kNoCallToken = 0xFFFFFFFFU;
+
 struct EngineRequest final {
   uint64_t id = 0;
   RequestPriority priority = RequestPriority::Normal;
@@ -77,6 +79,8 @@ struct EngineRequest final {
   // Where the prompt's head ends, its system prompt and tools before any other message, which other conversations may
   // share: a state is kept there on first use (Engine::configureDraftStatePlan). Zero when there is none.
   uint32_t headTokens = 0;
+  // The token that opens a tool call (Engine::publishReply); kNoCallToken where the request may write none.
+  uint32_t callToken = kNoCallToken;
   std::vector<ImageSpan> images;
   // The pixels of the images it holds (those not ImageSpan::pixelsOmitted),
   // concatenated in span order, until a start stages them. A request from the

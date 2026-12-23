@@ -238,27 +238,42 @@ void testFirstReplyPageLeavesRoomForPromptEdits() {
   }
 }
 
-// A next prompt that writes a reply's end otherwise than the model did, as a
-// chat template that closes the thinking before a call does, resumes inside
-// the reply, at most a step before the change.
-void testAChangedReplyEndResumesInsideTheReply() {
-  // The reply ends well past a step, and just past one.
-  for (const uint32_t output : {2900u, 3040u}) {
+// A next prompt that writes the token before a reply's call otherwise than the
+// model did, as a chat template that drops a blank line there does, resumes
+// from the page before it. A reply that names no call token keeps no state there.
+void testAReplyChangedBeforeItsCallResumesThere() {
+  constexpr uint32_t kCall = 77, kPrompt = 65;
+  const auto resumed = [&](uint32_t call, uint32_t callToken) {
     test::EngineHarness h({.pages = 512});
     h.model.decodeFinishes = false;
     h.model.firstTokens = true;
-    std::vector<uint32_t> prompt(65, 9);
+    std::vector<uint32_t> prompt(kPrompt, 9);
     auto turn = h.request(1, prompt);
-    turn.maxNewTokens = output;
+    turn.maxNewTokens = call + 140;
+    turn.callToken = callToken;
     h.engine.submit(std::move(turn));
+    h.runUntil([&] { return h.events.outputs[1].size() == call; }, "the reply never reached its call");
+    h.model.poisonRequest = 1;
+    h.model.poisonToken = kCall;
+    h.runUntil([&] { return h.events.outputs[1].size() > call; }, "the reply never wrote its call");
+    h.model.poisonToken.reset();
     h.runUntilIdle();
-    prompt.insert(prompt.end(), output, 42);
-    const auto end = static_cast<uint32_t>(prompt.size());
-    std::fill(prompt.end() - 140, prompt.end(), 11);
+    const std::vector<uint32_t> &reply = h.events.outputs.at(1);
+    require(reply.size() == call + 140 && std::ranges::count(reply, kCall) == 1 && reply[call] == kCall,
+            "the reply does not hold one call");
+    prompt.insert(prompt.end(), reply.begin(), reply.end());
+    prompt.erase(prompt.begin() + kPrompt + call - 1);
     h.engine.submit(h.request(2, prompt));
     h.runUntilIdle();
-    require(h.events.starts.back() + 140 + kReplyStep + KvCache::pageTokens >= end && h.events.starts.back() <= end - 140,
-            "a reply whose end changed was read again: resumed at " + std::to_string(h.events.starts.back()));
+    return h.events.starts.back();
+  };
+  // Calls within a page, at its end and after its first token, in short and long replies. A call at a page's
+  // very start is written only after the state before it went, unless one cycle wrote both.
+  for (const uint32_t call : {100u, 126u, 128u, 2000u, 3006u, 3008u}) {
+    const uint32_t changed = kPrompt + call - 1, start = resumed(call, kCall);
+    require(start == changed / KvCache::pageTokens * KvCache::pageTokens,
+            "a reply changed at " + std::to_string(changed) + " resumed at " + std::to_string(start));
+    require(resumed(call, kNoCallToken) <= kPrompt, "a reply without a call token kept a state inside it");
   }
 }
 
@@ -1715,7 +1730,7 @@ std::span<const test::TestCase> checkpointsTests() {
       {"testIdleReplyYieldsToTheNextRequestAndToReclaim", testIdleReplyYieldsToTheNextRequestAndToReclaim},
       {"testBorrowedReplyHandoff", testBorrowedReplyHandoff},
       {"testFirstReplyPageLeavesRoomForPromptEdits", testFirstReplyPageLeavesRoomForPromptEdits},
-      {"testAChangedReplyEndResumesInsideTheReply", testAChangedReplyEndResumesInsideTheReply},
+      {"testAReplyChangedBeforeItsCallResumesThere", testAReplyChangedBeforeItsCallResumesThere},
       {"testReplyCaptureUnderPressure", testReplyCaptureUnderPressure},
       {"testConcurrentProgressRetainsAtMostOnePointPerLane", testConcurrentProgressRetainsAtMostOnePointPerLane},
       {"testSharedCheckpointSurvivesPeerRollingReplacement", testSharedCheckpointSurvivesPeerRollingReplacement},

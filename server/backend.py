@@ -1434,6 +1434,11 @@ class NativeBackend:
             cache_salt=job.cache_salt,
             thinking_budget=budget,
             head_tokens=job.head_tokens,
+            call_token=(
+                job.chat_format.call_open_id
+                if job.may_call_tools
+                else wire.NO_CALL_TOKEN
+            ),
         )
         return engine_runtime.GenerationRequest(
             frame,
