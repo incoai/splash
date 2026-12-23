@@ -1156,7 +1156,11 @@ The rules:
    parts of them that do where a tile runs in two (`ops::DecodeTileCosts`),
    which fill the tile's threadgroups the GPU keeps resident, three a core on
    Apple10 and Apple11, once or a few whole times and leave no last wave of a
-   few. A lane so sums its rows in a partition that follows its step's lanes.
+   few. This adaptive partition follows the other lanes under `--verify-rows auto`.
+   With `--verify-rows all`, each dense lane keeps the history partition it
+   takes alone. The host groups whole lanes into as many dispatches as the
+   existing workspace requires. This trades some throughput for a stable
+   softmax reduction order; it does not make every kernel batch-invariant.
    A dense split runs a list of splits and no others (`SplashAttentionSplits`),
    the device's, whose grid it writes too, or a host's where it knows the rows
    (`ops::listSplits`), so that a short history, or a tile of no rows, leaves
