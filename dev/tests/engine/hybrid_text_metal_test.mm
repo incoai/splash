@@ -8,6 +8,7 @@
 #include "model/ResidentDecoder.hpp"
 #include "model/StepScratch.hpp"
 #include "model/WeightSource.hpp"
+#include "ops/ExecutionPlans.hpp"
 #include "ops/HybridText.hpp"
 #include "ops/Pixtral.hpp"
 #include "ops/SparseSelect.hpp"
@@ -21,6 +22,7 @@
 #include <iostream>
 #include <numeric>
 #include <random>
+#include <set>
 #include <unistd.h>
 
 namespace {
@@ -2293,6 +2295,63 @@ void sizingAndStepScratch(MetalBackend &backend) {
     const float expected = widenBfloat16(roundBfloat16(v * v));
     require(std::isfinite(got) && std::abs(got - expected) <= 1.0f,
             "clamped_square returned non-finite or wrong value on large activation outlier");
+  }
+
+  // DFlash2 context prefill warmup must cover every Linear pipeline selected for
+  // any row count 1..2048 across Apple9 (M4), Apple10 (M5), and Apple11 (M6),
+  // including register-tile l4 (e.g. 29 uncached tail tokens -> gguf_decode_sg_af4g64_l4).
+  {
+    const auto dummy = sharedBuffer(backend, 96ULL << 20);
+    const splash::ops::LinearScratch scratch{dummy, dummy, dummy, dummy};
+    auto af4Projection = [&](uint32_t outSize, uint32_t inSize) {
+      return splash::ops::Projection(
+          outSize, inSize,
+          splash::ops::BlockWeights{
+              {splash::ops::QuantizedSegment::planes(GGUF_FMT_AF4G64, outSize, inSize, dummy, {}, dummy)}});
+    };
+    const std::array<splash::ops::Projection, 3> projections{
+        af4Projection(4096u, 20480u), af4Projection(2048u, 4096u), af4Projection(1024u, 4096u)};
+    auto dispatchKey = [](const ComputeDispatch &d) {
+      std::string key = d.pipelineName;
+      for (const uint32_t c : d.constants) key += " " + std::to_string(c);
+      return key;
+    };
+    for (const auto &[family, cores] : std::array<std::pair<uint32_t, uint32_t>, 5>{
+             {{9u, 10u}, {9u, 40u}, {10u, 16u}, {10u, 32u}, {11u, 12u}}}) {
+      splash::DeviceCapabilities dev;
+      dev.appleGpuFamily = family;
+      dev.gpuCoreCount = cores;
+      dev.memoryBytesPerSecond = splash::DeviceCapabilities::classMemoryBytesPerSecond(dev.gpuClass(), cores);
+      const splash::ops::ExecutionPlans plans(dev, splash::ops::Int8Activations::Off);
+      const uint32_t maxRows = splash::model::ExecutionLimits::draftContextTokens;
+      std::set<std::string> warmed;
+      for (const uint32_t rows : NemoChonk::dflashPrefillWarmupRows(dev, maxRows)) {
+        CommandGraph g;
+        g.prepareAlternates();
+        for (const auto &p : projections) plans.draftLinear().addProjection(g, dummy, p, dummy, rows, scratch);
+        for (const auto &d : g.dispatches()) warmed.insert(dispatchKey(d));
+      }
+      if (family == 9u && cores == 10u)
+        require(warmed.contains("gguf_decode_sg_af4g64_l4 0 0 0 0 0"),
+                "Apple9 M4 DFlash2 warmup missed gguf_decode_sg_af4g64_l4");
+      for (uint32_t rows = 1u; rows <= maxRows; ++rows) {
+        CommandGraph g;
+        for (const auto &p : projections) plans.draftLinear().addProjection(g, dummy, p, dummy, rows, scratch);
+        for (const auto &d : g.dispatches()) {
+          const std::string key = dispatchKey(d);
+          if (!warmed.contains(key))
+            throw std::runtime_error("DFlash2 prefill warmup missed pipeline '" + key + "' at rows=" +
+                                     std::to_string(rows) + " on Apple" + std::to_string(family) + " (" +
+                                     std::to_string(cores) + " cores)");
+        }
+      }
+    }
+    const splash::ops::ExecutionPlans hostPlans(backend.capabilities(), splash::ops::Int8Activations::Off);
+    CommandGraph hostWarm;
+    hostWarm.prepareAlternates();
+    for (const uint32_t rows : NemoChonk::dflashPrefillWarmupRows(backend.capabilities(), 2048u))
+      for (const auto &p : projections) hostPlans.draftLinear().addProjection(hostWarm, dummy, p, dummy, rows, scratch);
+    backend.preparePipelines(hostWarm.dispatches());
   }
 }
 

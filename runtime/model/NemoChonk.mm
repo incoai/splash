@@ -2583,8 +2583,7 @@ struct NemoChonk::Impl final {
       }
       const uint32_t prefillMax =
           std::min({capacity, ExecutionLimits::draftContextTokens, ExecutionLimits::prefillTokenBudget});
-      for (const uint32_t rows : {1u, prefillMax}) {
-        if (!rows) continue;
+      for (const uint32_t rows : dflashPrefillWarmupRows(backend.capabilities(), prefillMax)) {
         DFlashPrefillBuffers preBufs = dflashPrefill;
         preBufs.capturedTargetHidden = capturedHiddenBuf;
         const DFlashPrefillSpan span{0u, rows, 0u, lanes[0].draftRing->layers(), lanes[0].draftWindow->buffer()};
@@ -3098,6 +3097,13 @@ NemoChonk::NemoChonk(MetalBackend &backend, const std::filesystem::path &directo
                                    expertStreaming, std::move(draftDirectory))) {}
 
 NemoChonk::~NemoChonk() = default;
+std::vector<uint32_t> NemoChonk::dflashPrefillWarmupRows(const DeviceCapabilities &device, uint32_t maxRows) {
+  if (!maxRows) return {};
+  std::vector<uint32_t> rows = ops::ExecutionPlans(device, ops::Int8Activations::Off).prefillRowClasses(std::nullopt);
+  std::erase_if(rows, [&](uint32_t r) { return !r || r > maxRows; });
+  if (std::ranges::find(rows, maxRows) == rows.end()) rows.push_back(maxRows);
+  return rows;
+}
 void NemoChonk::preparePipelines() { impl_->preparePipelines(); }
 WeightMemory &NemoChonk::weightMemory() noexcept { return *impl_->weightMem; }
 std::span<ElasticPool *const> NemoChonk::pools() noexcept { return impl_->elasticPools; }
