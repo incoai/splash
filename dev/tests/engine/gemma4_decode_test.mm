@@ -1377,6 +1377,21 @@ int runMtp(const char *metallib) {
         counts.accepted != fullCounts.accepted || counts.drafted != fullCounts.drafted || !counts.drafted ||
         counts.narrow != counts.drafted)
       fail("a keep-list of the drafted tokens decodes otherwise than the full head, or not over its narrow head");
+    // And with the drafter as the judge of lookup chains: its step over the narrow head judges as over the full one.
+    const auto judged = [&](Harness &harness) {
+      setenv("SPLASH_MTP_JUDGE", "1", 1);
+      const std::unique_ptr<model::Runtime> judging = harness.runtime();
+      unsetenv("SPLASH_MTP_JUDGE");
+      const Decoded run = harness.decode(*judging, request, Rows::Chosen);
+      return std::pair{run, model::RuntimeInstrumentation::headTotals(*judging)};
+    };
+    const auto [wide, wideCounts] = judged(*drafted);
+    const auto [slim, slimCounts] = judged(listed);
+    counted(slimCounts, slim, "the judged keep-list decode");
+    if (slim.tokens != wide.tokens || slim.cycles != wide.cycles || slim.accepted != wide.accepted ||
+        slimCounts.judged != wideCounts.judged || slimCounts.overruled != wideCounts.overruled || !slimCounts.judged ||
+        slimCounts.drafted != wideCounts.drafted || slimCounts.narrow != slimCounts.drafted)
+      fail("a judge over a keep-list's narrow head decides otherwise than over the full head");
   }
   // A list of none of them: each lane's context leaves it, so its chains fall
   // back to the full head and decode as it does.
