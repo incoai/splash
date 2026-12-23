@@ -336,9 +336,33 @@ void criticalBusyWhileABatchRunsNow() {
     require(!probe(), "a background batch held writes back");
     std::atomic<int> seen = 0;
     pool.run(8, [&](size_t) { seen += probe(); });
+    pool.run(1, [&](size_t) { seen += probe(); });
     static_cast<void>(pool.runBatch(8, [&](size_t) { seen += probe(); }));
-    require(seen.load() == 16 && !probe(),
+    require(seen.load() == 17 && !probe(),
             "a batch run now did not hold writes back exactly while it ran");
+    // Single-task run preserves retry and tally semantics without allocating a Batch.
+    {
+      SsdReaders::Tally zeroTally{99, 99};
+      pool.run(0, [](size_t) { throw std::logic_error("empty run executed"); }, &zeroTally);
+      require(zeroTally.retries == 0 && zeroTally.failures == 0, "empty run did not zero tally");
+      int tries = 0;
+      SsdReaders::Tally retryTally{};
+      pool.run(1, [&](size_t index) {
+        require(index == 0, "single-task run passed nonzero index");
+        if (++tries == 1) throw std::runtime_error("transient");
+      }, &retryTally);
+      require(tries == 2 && retryTally.retries == 1 && retryTally.failures == 0,
+              "single-task run did not retry once on transient failure");
+      SsdReaders::Tally failTally{};
+      bool threw = false;
+      try {
+        pool.run(1, [](size_t) { throw std::runtime_error("permanent"); }, &failTally);
+      } catch (const std::runtime_error &err) {
+        threw = std::string(err.what()) == "permanent";
+      }
+      require(threw && failTally.retries == 1 && failTally.failures == 1,
+              "single-task run did not rethrow permanent failure with tally");
+    }
     gate.open();
     pool.stop(*ahead);
   }
