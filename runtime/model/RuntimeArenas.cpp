@@ -368,7 +368,8 @@ uint32_t draftStepLanes(const RuntimeGeometry &geometry, const ops::ExecutionPla
   const auto &d = geometry.draft;
   const auto &t = geometry.target;
   const uint32_t rows = lanes * kDraftRows;
-  uint32_t storage = operators.draftLinear().storageRows(rows, draftShape(d.dynamicSize, d.hiddenSize));
+  uint32_t storage =
+      d.absent() ? 0 : operators.draftLinear().storageRows(rows, draftShape(d.dynamicSize, d.hiddenSize));
   for (const auto &[output, input] : {std::pair{d.qkvSize, d.hiddenSize},
                                       {d.hiddenSize, d.attentionSize}, {d.intermediateSize, d.hiddenSize},
                                       {d.hiddenSize, d.intermediateSize}, {d.hiddenSize, d.targetHiddenSize()},
