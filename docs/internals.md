@@ -3876,12 +3876,11 @@ net falls depends on the workload. Where the model leaves capacity beside
 the foreground work, the promoted work adds output without taking much from
 it; where the foreground already takes the machine, each promotion's command
 cuts into it, and at very small intervals the promotions' commands can
-outweigh the movement the shorter span buys. The interval bounds only how
-long a request waits before its promotion, not first-token time or any other
-service level: with lanes free and steady foreground traffic a Normal
-request commits within its span plus the promotions' commands and a
-Background one within twice the span, but skipping ticks past the interval
-is not a broken promise so much as the shape of the mechanism.
+outweigh the movement the shorter span buys. The span is the threshold of
+accumulated waiting a promotion runs on, weighed at the scheduler's ticks:
+it is no bound on first-token time or any other service level, and a
+request's progress after its promotion depends on free lanes, memory, other
+requests and command duration.
 Under sustained load a request can still wait for a free lane, and a
 foreground request can wait through several passes of a slower command.
 Where memory does not hold the requests together, a promoted lane, or a

@@ -1054,16 +1054,17 @@ SERVE_OPTIONS = (
             metavar="MS",
             help="how long a request waits behind work of a higher priority "
             "before it is scheduled one priority up, in whole milliseconds "
-            f"from 1 to 4294967295: at the default a normal request commits "
-            "prompt rows or a token at least every 10 s and a background one "
-            "every 20 s beside steady foreground work; lower moves them "
-            "sooner under steady foreground traffic, but each promotion "
-            "spends the decode of a command on the starved request out of "
-            "the resources that traffic runs on, so where the foreground "
-            "already takes the machine very small intervals can slow the "
-            "foreground work they help, while where capacity is spare the "
-            "promoted work adds output beside it; the interval bounds how "
-            "soon starved work moves, not first-token time "
+            f"from 1 to 4294967295: with steady foreground work a normal "
+            "request is eligible for promotion after 10 s of accumulated "
+            "starvation at the default and a background one after 20 s, "
+            "weighed only at scheduler ticks; its progress then depends on "
+            "free lanes, memory, other requests and command duration, so "
+            "this is no wall-clock service or first-token bound. Lower "
+            "moves them sooner, but each promotion spends the decode of a "
+            "command on the starved request out of the resources the "
+            "foreground work runs on: where capacity is spare the promoted "
+            "work adds output beside it, where the foreground already takes "
+            "the machine very small intervals can slow the work they help "
             f"(default: {DEFAULT_STARVATION_MS})",
         ),
         engine=EngineArgument("--starvation-ms"),
