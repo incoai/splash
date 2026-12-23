@@ -66,12 +66,15 @@ class UpdateTest(unittest.TestCase):
         # changes: its installation serves it until the new one is published.
         self.earlier = {}
         self.ranges, self.downloads = [], []
+        # Whether the Mac was kept awake for each range.
+        self.is_awake, self.held = False, []
         self.stdout = io.StringIO()
         # What a range read raises, given its start, or None.
         self.failure = lambda start: None
         for name, replacement in (
             ("huggingface_hub.constants.HF_HUB_CACHE", str(self.cache)),
             ("huggingface_hub.snapshot_download", self.snapshot_download),
+            ("install.hub._awake", self.awake),
             ("huggingface_hub.HfFileSystem", lambda: self),
             ("huggingface_hub.try_to_load_from_cache", lambda *a, **k: None),
             ("install.hub.read_range", self.read_range),
@@ -83,6 +86,12 @@ class UpdateTest(unittest.TestCase):
             patch = mock.patch(name, replacement, create=True)
             patch.start()
             self.addCleanup(patch.stop)
+
+    @contextlib.contextmanager
+    def awake(self):
+        self.is_awake = True
+        yield
+        self.is_awake = False
 
     def cached(self, name, content, commit=EARLIER):
         """name at commit in the Hub cache, a link to its blob."""
@@ -109,6 +118,7 @@ class UpdateTest(unittest.TestCase):
         if failure := self.failure(start):
             raise failure
         self.ranges.append((name, start, length))
+        self.held.append(self.is_awake)
         return self.remote[name][start : start + length]
 
     def snapshot_download(
@@ -169,6 +179,9 @@ class UpdateTest(unittest.TestCase):
         changed = content.index(CHANGED["blk.5.ffn.weight"])
         header = content.index(CHANGED["blk.0.ffn.weight"])
         self.assertEqual(read, header + len(content) - changed + 6 * delta.WINDOW)
+        # The header and the windows are looked at before the download begins.
+        self.assertIn(True, self.held)
+        self.assertFalse(self.is_awake)
         self.assertIn(
             f"Updating {GGUF} from {EARLIER[:12]}'s copy: 0.00 GB of its "
             "0.00 GB changed.",

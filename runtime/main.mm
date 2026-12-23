@@ -395,7 +395,7 @@ int serveNative(int argc, char **argv) {
 // The engine's device rule, which the launcher runs before any download:
 // serve-native applies it only once the model is prepared. With `generate`,
 // also what that command expects of the GPU, which the installer checks before
-// it downloads a model for it.
+// it downloads a model for it (install/diffusion.py).
 int checkDevice(int argc, char **argv) {
   const bool generate = argc == 3 && std::string_view(argv[2]) == "generate";
   if (argc != 2 && !generate)
@@ -570,7 +570,7 @@ int videoFrames(int argc, char **argv) {
   return 0;
 }
 
-// The sound of a file `splash generate` is given: one
+// The sound of a file `splash generate` is given (server/references.py): one
 // JSON line of how many samples were read, at RATE a second, which `counted` is
 // all it has, then the first COUNT of them, left and right in turn, in fp32
 // (media::sound). A file it cannot read ends it with EX_DATAERR and the reason

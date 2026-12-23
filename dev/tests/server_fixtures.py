@@ -14,6 +14,7 @@ import math
 import os
 import signal
 import subprocess
+import sys
 import threading
 import time
 import unittest
@@ -669,13 +670,14 @@ class FakeRuntime:
 
 
 def wait_until(predicate, what="the test's condition did not hold", timeout=5.0):
-    """Returns once predicate() is true, read every 5 ms; fails the test,
+    """What predicate() gives, once it is true, read every 5 ms; fails the test,
     saying `what`, where it is not true within `timeout` seconds."""
     deadline = time.monotonic() + timeout
-    while not predicate():
+    while not (value := predicate()):
         if time.monotonic() >= deadline:
             raise AssertionError(f"{what} within {timeout:g} s")
         time.sleep(0.005)
+    return value
 
 
 def console_written():
@@ -1053,6 +1055,8 @@ def main_args(**overrides):
             "thinking_end_text": None,
             "strict_thinking": "off",
             "chat_template_file": None,
+            "generation": False,
+            "generation_adapters": None,
             "max_context": None,
             "max_memory": None,
             "idle_release": None,
@@ -1628,6 +1632,23 @@ def keep_stop_signals(test):
         signal.SIG_SETMASK,
         signal.pthread_sigmask(signal.SIG_BLOCK, ()),
     )
+
+
+def with_stop_held(command, number):
+    """The command, started with a stop signal already sent and held, as the
+    launcher holds one sent while it starts a program."""
+    # A test run as a background job inherits SIGINT ignored, which would
+    # discard the signal instead of holding it.
+    return [
+        sys.executable,
+        "-c",
+        "import os, signal, sys; "
+        f"signal.signal({int(number)}, signal.SIG_DFL); "
+        f"signal.pthread_sigmask(signal.SIG_BLOCK, ({int(number)},)); "
+        f"os.kill(os.getpid(), {int(number)}); "
+        "os.execv(sys.argv[1], sys.argv[1:])",
+        *command,
+    ]
 
 
 def server_arguments(argv):

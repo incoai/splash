@@ -39,6 +39,11 @@ def write_source(root):
 
 
 class PackageTests(unittest.TestCase):
+    def test_no_file_is_listed_twice(self):
+        for folder, names in package.SOURCE_FOLDERS:
+            with self.subTest(folder=folder):
+                self.assertCountEqual(names, set(names))
+
     def test_build_needs_no_hub_access_and_never_ships_credentials(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -183,6 +188,7 @@ class PackageTests(unittest.TestCase):
                 ("server", package.SERVER_FILES),
                 ("server/dialects", package.DIALECT_FILES),
                 ("server/chat-assets", package.CHAT_ASSET_FILES),
+                ("server/ideogram-prompts", package.IDEOGRAM_PROMPT_FILES),
                 ("build", (*package.ENGINE_FILES, *package.OPTIONAL_ENGINE_FILES)),
             ):
                 (root / folder).mkdir(parents=True)
@@ -233,7 +239,12 @@ class PackageTests(unittest.TestCase):
                 )
             self.assertEqual(
                 {p.name for p in (stage / "server").iterdir()},
-                {*package.SERVER_FILES, "dialects", "chat-assets"},
+                {
+                    *package.SERVER_FILES,
+                    "dialects",
+                    "chat-assets",
+                    "ideogram-prompts",
+                },
             )
             self.assertEqual(
                 {p.name for p in (stage / "server/dialects").iterdir()},
@@ -354,6 +365,18 @@ class PackageTests(unittest.TestCase):
                 self.assertIn("-B", command)
                 self.assertTrue({"-I", "-s"} & set(command), command)
 
+    def test_the_smoke_imports_load_the_libraries_that_generation_needs(self):
+        program = f"{package.SMOKE_IMPORTS}; print(*sys.modules)"
+        run = subprocess.run(
+            [sys.executable, "-I", "-B", "-c", program],
+            cwd=package.ROOT,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(run.returncode, 0, run.stderr)
+        for library in ("safetensors._safetensors_rust", "PIL._imagingcms"):
+            self.assertIn(library, run.stdout.split())
+
     def test_every_installer_and_server_module_and_the_suggested_models_ship(self):
         # The packaged launcher, installer and server import these by module
         # name, some only on the path that needs them, and the app and shell
@@ -361,7 +384,7 @@ class PackageTests(unittest.TestCase):
         self.assertTrue((package.ROOT / "install/suggested-models.tsv").exists())
         shipped = dict(package.SOURCE_FOLDERS)
         for top in ("install", "server"):
-            for pattern in ("*.py", "*.tsv"):
+            for pattern in ("*.py", "*.tsv", "*.json"):
                 for path in (package.ROOT / top).rglob(pattern):
                     folder = path.parent.relative_to(package.ROOT).as_posix()
                     with self.subTest(path=f"{folder}/{path.name}"):

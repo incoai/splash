@@ -4,20 +4,21 @@
 typeset -g _splash_completion_source=${${(%):-%x}:a}
 
 _splash() {
-    local word helper
+    local word helper files
     local -a models
     if (( CURRENT == 2 )); then
-        compadd -- serve claude codex opencode hermes pi
+        compadd -- serve generate claude codex opencode hermes pi
         return
     fi
-    [[ $words[2] == serve ]] || return 0
+    [[ $words[2] == (serve|generate) ]] || return 0
     for word in "${words[@]:2:$(( CURRENT - 3 ))}"; do
         [[ $word == -- ]] && return 0
     done
-    if [[ $words[CURRENT-1] == (--model-dir|--draft-model|--mmproj|--lora|--chat-template-file) ]]; then
+    files='--(model-dir|draft-model|mmproj|lora|chat-template-file|cache-dir|loop-adapter|generation-adapters|output|first-frame|last-frame|keyframe|reference|adapter)'
+    if [[ $words[CURRENT-1] == $~files ]]; then
         _files
         return
-    elif [[ $words[CURRENT] == (--model-dir|--draft-model|--mmproj|--lora|--chat-template-file)=* ]]; then
+    elif [[ $words[CURRENT] == $~files=* ]]; then
         compset -P '*='
         _files
         return
@@ -31,7 +32,7 @@ _splash() {
     fi
     helper="${_splash_completion_source:A:h}/models"
     [[ -x $helper ]] || return 0
-    models=(${(f)"$("$helper" "$PREFIX")"})
+    models=(${(f)"$("$helper" "$PREFIX" "$words[2]")"})
     (( ${#models} )) && compadd -- "${models[@]}"
     return 0
 }

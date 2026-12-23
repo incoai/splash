@@ -21,29 +21,13 @@ from dev.tests.server_fixtures import (
     console_written,
     keep_stop_signals,
     server_arguments,
+    with_stop_held,
 )
-from install import launcher
+from install import generation_models, launcher
 from server import serve_options, serve_record
 from server import server as api
 
 MODEL_ID = "community/custom-splash"
-
-
-def with_stop_held(command, number):
-    """The command, started with a stop signal already sent and held, as the
-    launcher holds one sent while it starts a program."""
-    # A test run as a background job inherits SIGINT ignored, which would
-    # discard the signal instead of holding it.
-    return [
-        sys.executable,
-        "-c",
-        "import os, signal, sys; "
-        f"signal.signal({int(number)}, signal.SIG_DFL); "
-        f"signal.pthread_sigmask(signal.SIG_BLOCK, ({int(number)},)); "
-        f"os.kill(os.getpid(), {int(number)}); "
-        "os.execv(sys.argv[1], sys.argv[1:])",
-        *command,
-    ]
 
 
 def selection(models_root, **options):
@@ -653,9 +637,28 @@ class LauncherTests(unittest.TestCase):
                 launcher.parse_args(["serve", "--help"])
         self.assertIn("SPLASH_PORT or 8123", " ".join(output.getvalue().split()))
 
+    def test_generate_help_says_which_models_edit_images(self):
+        with (
+            mock.patch("sys.stdout", io.StringIO()) as output,
+            self.assertRaises(SystemExit),
+        ):
+            launcher.parse_args(["generate", "--help"])
+        for model in generation_models.MODELS:
+            if not model.quantized:
+                # After the others, which say what it makes.
+                self.assertIn(f"\n  {model.name}\n", output.getvalue())
+            if model.video or not model.quantized:
+                continue
+            [line] = re.findall(
+                rf"(?m)^  {re.escape(model.name)} .*", output.getvalue()
+            )
+            self.assertIn("images", line)
+            self.assertEqual("edits" in line, model.references, line)
+
     def test_the_apps_launch_options_are_the_serve_options(self):
         # The desktop app offers every option of splash serve but those of one
-        # model, those it sets itself and the effort of every request.
+        # model, those it sets itself, the effort of every request, and those of
+        # images and videos, which it leaves to `splash create` and ComfyUI.
         # Check the app's table (LaunchOption.all, docs/package.md) both ways.
         # A removed flag would fail every start, and a new one would never show.
         with (
@@ -675,6 +678,8 @@ class LauncherTests(unittest.TestCase):
             "--lora",
             "--chat-template-file",
             "--reasoning-effort",
+            "--generation",
+            "--generation-adapters",
         }
         self.assertIn("--max-memory", flags)
         table = Path(launcher.__file__).resolve().parents[1] / (
@@ -1196,16 +1201,12 @@ class LauncherTests(unittest.TestCase):
             try:
                 port = server.server_port
                 self.assertIsNone(launcher._request_json("/v1/models", port=port))
-                with self.assertRaises(launcher.urllib.error.HTTPError) as refused:
-                    launcher._DIRECT.open(f"http://127.0.0.1:{port}/v1/models")
-                refused.exception.close()
             finally:
                 for listener in (server, elsewhere):
                     listener.shutdown()
                 for worker in workers:
                     worker.join(timeout=5)
-        self.assertEqual(refused.exception.code, 302)
-        self.assertEqual(requests, [(port, "Bearer test-key"), (port, None)])
+        self.assertEqual(requests, [(port, "Bearer test-key")])
 
     def test_server_probe_never_goes_through_a_proxy(self):
         """The server is on loopback: the launcher reaches it directly, and a
@@ -1420,14 +1421,17 @@ class LauncherTests(unittest.TestCase):
                         return_value=subprocess.CompletedProcess([], 0),
                     ) as run,
                     mock.patch.object(launcher, "_run_held", return_value=0),
-                    mock.patch("sys.stdout", Output()) as output,
+                    mock.patch("sys.stderr", Output()) as output,
                 ):
                     launcher._ensure_installed(selection(runtime))
             console_written()
             self.assertEqual(
                 output.getvalue(), "Another Splash build is running; waiting...\n"
             )
-            self.assertEqual(run.call_args_list[0].args[0][0], "make")
+            make = run.call_args_list[0]
+            self.assertEqual(make.args[0][0], "make")
+            # Nor does make print where a command's result goes.
+            self.assertEqual(make.kwargs["stdout"], sys.__stderr__.fileno())
 
     def test_source_selection_reaches_installation_and_served_root(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -2015,6 +2019,137 @@ class LauncherTests(unittest.TestCase):
                 self.assertEqual(seen, {"installer": expected})
                 self.assertEqual(environment.get("PYTHONDONTWRITEBYTECODE"), expected)
                 self.assertNotIn("-B", argv)
+
+    def generate(self, runtime, *arguments):
+        """The launcher's status for `splash generate`, and the exec it
+        made, stubbed, before which it made sure of its programs."""
+        with (
+            mock.patch.object(launcher, "RUNTIME_DIR", runtime),
+            mock.patch.object(launcher, "_ensure_runtime") as ensure,
+            mock.patch.object(launcher.os, "execve") as execute,
+        ):
+            execute.side_effect = lambda *_: ensure.assert_called_once_with()
+            return launcher.main(["generate", *arguments]), execute
+
+    def test_generate_becomes_its_program_with_the_arguments_as_given(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            for arguments in (
+                ["a cat", "--json", "--size", "64x64"],
+                ["--seconds", "4", "--", "-a cat"],
+                ["a cat", "--rewrite", "--port", "8001"],
+            ):
+                os.environ.pop("PYTHONDONTWRITEBYTECODE", None)
+                with (
+                    self.subTest(arguments=arguments),
+                    mock.patch.object(launcher.sys, "dont_write_bytecode", True),
+                ):
+                    _, execute = self.generate(Path(temporary), *arguments)
+                    program, argv, environment = execute.call_args.args
+                    self.assertEqual(program, str(launcher.paths.PYTHON))
+                    self.assertEqual(
+                        argv[argv.index("-m") + 1 :], ["server.generate", *arguments]
+                    )
+                    self.assertEqual(environment["PYTHONPATH"], str(launcher.ROOT))
+                    # Prepared for programs of its own as serve is.
+                    self.assertEqual(environment["PYTHONDONTWRITEBYTECODE"], "1")
+
+    def test_generate_holds_splashs_files_across_its_exec(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            runtime = Path(temporary)
+            with (runtime / "serve.lock").open("a+") as upgrade:
+                fcntl.flock(upgrade, fcntl.LOCK_EX)
+                with mock.patch("sys.stderr", io.StringIO()) as said:
+                    status, execute = self.generate(runtime, "a cat")
+                    console_written()
+                self.assertEqual(status, 1)
+                self.assertIn("Splash is being upgraded", said.getvalue())
+                execute.assert_not_called()
+                fcntl.flock(upgrade, fcntl.LOCK_UN)
+
+                def become(*_):
+                    with self.assertRaises(BlockingIOError):
+                        fcntl.flock(upgrade, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+                with mock.patch.object(launcher, "_become", side_effect=become) as ran:
+                    self.generate(runtime, "a cat")
+                ran.assert_called_once()
+
+    def test_steps_becomes_the_engine_and_holds_splashs_files(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            runtime = Path(temporary)
+            with (runtime / "serve.lock").open("a+") as upgrade:
+
+                def become(*_):
+                    with self.assertRaises(BlockingIOError):
+                        fcntl.flock(upgrade, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+                with (
+                    mock.patch.object(launcher, "RUNTIME_DIR", runtime),
+                    mock.patch.object(launcher, "_ensure_runtime") as ensure,
+                    mock.patch.object(launcher.os, "execv", side_effect=become) as ran,
+                ):
+                    launcher.main(["steps"])
+                binary = launcher.paths.BINARY
+                ran.assert_called_once_with(binary, [str(binary), "steps"])
+                ensure.assert_not_called()
+
+    def test_only_generate_loads_what_it_needs_and_that_without_the_venv(self):
+        # -S leaves the environment's packages out, as before it exists.
+        program = (
+            "import sys\n"
+            "from install import launcher\n"
+            "def loaded():\n"
+            "    return {'server.generate', 'install.generation_models'} & set(sys.modules)\n"
+            "launcher.parse_args(['claude'])\n"
+            "assert not loaded(), loaded()\n"
+            "launcher.parse_args(['generate', 'a cat'])\n"
+            "assert len(loaded()) == 2, loaded()\n"
+        )
+        ran = subprocess.run(
+            [sys.executable, "-S", "-c", program],
+            cwd=launcher.ROOT,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(ran.returncode, 0, ran.stderr)
+
+    def test_generate_and_serve_refuse_what_is_the_others(self):
+        for arguments, said in (
+            (["generate", "a cat", "--model", MODEL_ID], "is not one of Comfy-Org/"),
+            (["generate"], "PROMPT"),
+            (
+                ["generate", "a", "red", "fox", "--seed", "1"],
+                "red is one argument too many: a prompt or a file's name with spaces "
+                "goes in quotes",
+            ),
+            (
+                ["generate", "a cat", "--reference", __file__, "b.png"],
+                "b.png is one argument too many: ",
+            ),
+            (
+                ["generate", "--reference", __file__, __file__],
+                f"the prompt is missing: {__file__} is a file",
+            ),
+            (["generate", "a cat", "--sede", "1"], "unrecognized arguments: --sede 1"),
+            (
+                ["serve", "--model", "comfy-org/minimax-h3"],
+                "splash generate --model Comfy-Org/MiniMax-H3",
+            ),
+        ):
+            with (
+                self.subTest(arguments=arguments),
+                mock.patch("sys.stderr", io.StringIO()) as error,
+                self.assertRaises(SystemExit) as refused,
+            ):
+                launcher.parse_args(arguments)
+            self.assertEqual(refused.exception.code, 2)
+            self.assertIn(said, error.getvalue())
+        # No file's name is as long as a prompt may be.
+        launcher.parse_args(["generate", "a cat " * 1000])
+        # With --model-dir an ID only names what is served.
+        launcher.parse_args(
+            ["serve", "--model", "Comfy-Org/MiniMax-H3", "--model-dir", "/models/x"]
+        )
 
     def test_a_packaged_runtimes_programs_read_no_user_site_packages(self):
         # The bundled Python reads them ahead of the runtime's pinned

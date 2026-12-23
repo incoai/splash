@@ -250,8 +250,9 @@ class InstallerTest(unittest.TestCase):
                 {
                     "event": "error",
                     "kind": kind,
-                    "message": f"cannot fetch {other}: could not reach the Hub "
-                    f"({why}), and the Hub cache lacks it",
+                    "message": f"could not reach the Hub ({why}), and the Hub "
+                    f"cache lacks {other.folder}/loop_adapter_mlx.json of "
+                    f"{other.repo}",
                 },
             )
         self.assertEqual(fake.requests, [(adapter.repo, None)])
@@ -583,6 +584,77 @@ class InstallerTest(unittest.TestCase):
                     "hf auth login" in hub.reason(http_error(status)),
                     status in (401, 403),
                 )
+
+    def test_a_refusal_of_a_listing_says_what_the_app_words_it_by(self):
+        """A token that the Hub no longer knows is refused as the repository is
+        looked up, before any file: with the status and the account, as a refused
+        file is. So is what is then missing of the snapshot that stands in."""
+        snapshot = self.snapshot_fixture()
+        cache = snapshot.parents[2]
+        details = {"status": 401, "signed_in": True}
+        self.api.return_value.model_info.side_effect = http_error(401)
+        with (
+            mock.patch.dict(os.environ, {"HF_TOKEN": "hf_of_no_one"}),
+            mock.patch("huggingface_hub.constants.HF_HUB_CACHE", str(cache)),
+        ):
+            with self.assertRaises(installer.ModelError) as caught:
+                hub.Repository.resolve("owner/other")
+            self.assertEqual(caught.exception.kind, "auth")
+            self.assertEqual(caught.exception.details, details)
+            repository = hub.Repository.resolve(self.MODEL_ID, self.REVISION)
+            with self.assertRaises(installer.ModelError) as caught:
+                repository.file("model.safetensors")
+            self.assertEqual(caught.exception.details, details)
+
+    def test_a_token_goes_to_no_other_computer_in_the_clear(self):
+        from huggingface_hub import constants
+        from huggingface_hub.utils import build_hf_headers
+
+        sent = []
+
+        def refuse(*_, **__):
+            sent.append(build_hf_headers().get("authorization"))
+            raise http_error(401)
+
+        self.api.return_value.model_info.side_effect = refuse
+        for endpoint, goes in (
+            (None, True),
+            ("https://hub.example", True),
+            ("http://127.0.0.1:8000", True),
+            ("http://localhost", True),
+            ("http://hub.example", False),
+            ("HTTP://hub.example/huggingface", False),
+            ("http://127.0.0.1.hub.example", False),
+        ):
+            given = {"HF_ENDPOINT": endpoint} if endpoint else {}
+            with (
+                self.subTest(endpoint=endpoint),
+                mock.patch.dict(os.environ, {"HF_TOKEN": "hf_of_no_one", **given}),
+                mock.patch(
+                    "huggingface_hub.utils._headers.get_token",
+                    return_value="hf_of_no_one",
+                ),
+                mock.patch.object(constants, "HF_HUB_DISABLE_IMPLICIT_TOKEN", False),
+                self.assertRaises(installer.ModelError) as caught,
+            ):
+                hub.Repository.resolve(self.MODEL_ID)
+            self.assertEqual(sent.pop(), "Bearer hf_of_no_one" if goes else None)
+            self.assertIs(caught.exception.details["signed_in"], goes)
+            told = f"HF_ENDPOINT, {endpoint}, is not https" in str(caught.exception)
+            self.assertIs(told, not goes)
+
+    def test_the_engine_gets_no_token(self):
+        engine = self.root / "engine"
+        engine.write_text("#!/bin/sh\n/usr/bin/env\n")
+        engine.chmod(0o755)
+        tokens = {"HF_TOKEN": "hf_of_no_one", "HUGGING_FACE_HUB_TOKEN": "hf_older"}
+        with (
+            mock.patch.dict(os.environ, {**tokens, "KEPT": "1"}),
+            mock.patch.object(installer.paths, "BINARY", engine),
+        ):
+            environment = installer.run_engine([], "check")
+        self.assertIn("KEPT=1", environment)
+        self.assertNotIn("TOKEN", environment)
 
     def test_installation_lock_is_exclusive(self):
         with mock.patch.object(installer.fcntl, "flock") as flock:

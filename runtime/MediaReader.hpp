@@ -4,7 +4,7 @@
 // AVFoundation decodes them: what a vision tower that takes video reads, which
 // the server samples (server/videos.py) and the engine binary decodes for it in
 // a sandbox of its own (main.mm, video-frames), and what a generation takes a
-// reference from (main.mm, sound-samples too). Only a file's first video track and its first sound track
+// reference from (server/references.py; main.mm, sound-samples too). Only a file's first video track and its first sound track
 // are read.
 
 #include <cstdint>

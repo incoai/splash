@@ -434,9 +434,67 @@ class PrepareTest(unittest.TestCase):
                 prepared = images.prepare(buffer.getvalue(), images.MAX_PIXELS)
                 self.assertEqual(prepared.pixels, expected)
 
+    def test_16_bit_grey_is_the_same_grey_in_8_bits(self):
+        import numpy as np
+        from PIL import Image
+
+        ramp = np.tile(np.arange(256, dtype=np.uint8), (256, 1))
+        for prepare in (images.prepare, images.prepare_inkling, images.prepare_muse):
+            with self.subTest(prepare=prepare.__name__):
+                prepared = []
+                for grey in (ramp, ramp * np.uint16(257)):
+                    buffer = io.BytesIO()
+                    Image.fromarray(grey).save(buffer, format="PNG")
+                    prepared.append(prepare(buffer.getvalue(), images.MAX_PIXELS))
+                self.assertEqual(*prepared)
+
     def test_small_image_preparation_obeys_cap_after_upscale(self):
         prepared = images.prepare(png_bytes(1, 100), images.MIN_PIXELS)
         self.assertLessEqual(len(prepared.pixels), 3 * images.MIN_PIXELS)
+
+
+class UprightTest(unittest.TestCase):
+    """What a generation reads of a picture (server/references.py)."""
+
+    def test_the_transparent_grey_of_16_bits_is_that_one_alone(self):
+        import numpy as np
+        from PIL import Image
+
+        greys = np.arange(1 << 16, dtype=np.uint16).reshape(256, 256)
+        for clear in (0, 300, 65535):
+            with self.subTest(clear=clear):
+                buffer = io.BytesIO()
+                Image.fromarray(greys).save(buffer, "PNG", transparency=clear)
+                read = np.asarray(images.upright(buffer.getvalue(), 32))
+                opaque = np.where(greys == clear, 0, 255)
+                np.testing.assert_array_equal(read[:, :, 3], opaque)
+
+    def test_a_pictures_colours_are_srgbs(self):
+        from PIL import Image, ImageCms
+
+        p3 = Path("/System/Library/ColorSync/Profiles/Display P3.icc").read_bytes()
+        # Orange, red and skin, a square each, half transparent.
+        colors = ((250, 140, 20, 128), (224, 49, 34, 128), (230, 180, 150, 128))
+        srgb = Image.new("RGBA", (96, 32))
+        for index, color in enumerate(colors):
+            srgb.paste(color, (32 * index, 0, 32 * index + 32, 32))
+        stored = ImageCms.profileToProfile(
+            srgb, ImageCms.createProfile("sRGB"), io.BytesIO(p3)
+        )
+        self.assertEqual(stored.getpixel((16, 16)), (235, 145, 58, 128))
+        for image, profile, off in (
+            (stored, p3, 2),
+            (srgb, None, 0),
+            # One that says nothing of the colours.
+            (srgb, b"damaged", 0),
+        ):
+            buffer = io.BytesIO()
+            image.save(buffer, "PNG", icc_profile=profile)
+            read = images.upright(buffer.getvalue(), 32)
+            for index, color in enumerate(colors):
+                pixel = read.getpixel((32 * index + 16, 16))
+                for value, expected in zip(pixel, color, strict=True):
+                    self.assertAlmostEqual(value, expected, delta=off)
 
 
 class DataUrlTest(unittest.TestCase):

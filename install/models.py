@@ -27,7 +27,7 @@ import signal
 import subprocess
 import sys
 import tempfile
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
@@ -69,8 +69,8 @@ class ModelError(RuntimeError):
     """A refusal or failure the installers report without a traceback;
     `kind` classes a Hub or network failure for the app
     (hub.failure_kind), or a disk without room ("disk"), None for any other;
-    `details` are the numbers the app words that class by, which the error
-    event carries beside it."""
+    `details` are what the app words that class by, as the bytes a disk lacks,
+    which the error event carries beside it."""
 
     def __init__(self, message, kind=None, details=None):
         super().__init__(message)
@@ -115,7 +115,10 @@ def run_engine(arguments, check):
     replace = "reinstall Splash" if paths.PACKAGED else "rebuild it with make"
     try:
         result = subprocess.run(
-            [str(engine), *arguments], capture_output=True, text=True
+            [str(engine), *arguments],
+            capture_output=True,
+            text=True,
+            env=paths.engine_environment(),
         )
     except OSError as error:
         raise ModelError(
@@ -430,6 +433,19 @@ def take_stop_signals():
     signal.pthread_sigmask(signal.SIG_UNBLOCK, (signal.SIGINT, signal.SIGTERM))
 
 
+def leave(status):
+    """End an installer's process with status. Interrupted, a download goes on
+    in huggingface_hub's threads, which the interpreter would wait for at exit
+    (hub._interruptible): a stop's status ends the process at once, its output
+    written, unless the reader of that has gone."""
+    if status in (128 + signal.SIGINT, 128 + signal.SIGTERM):
+        with suppress(BrokenPipeError):
+            sys.stdout.flush()
+        sys.stderr.flush()
+        os._exit(status)
+    raise SystemExit(status)
+
+
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description="Install Splash runtime weights")
     parser.add_argument("--models", type=Path, default=MODELS)
@@ -475,11 +491,25 @@ def parse_args(argv=None):
         "(--offline) to serve; one the cache holds is taken as it is, without "
         "the Hub, and a local folder as it is",
     )
+    prepare.add_argument(
+        "--steps",
+        type=int,
+        help="also install what a model of splash generate needs for so many steps",
+    )
     commands.add_parser("verify").add_argument("--full", action="store_true")
     commands.add_parser("link", help="print the selection link")
-    commands.add_parser(
+    remove = commands.add_parser(
         "remove",
         help="remove the model's installations and the Hub cache files no other uses",
+    )
+    remove.add_argument(
+        "--with",
+        dest="parts",
+        type=serve_options.parse_model_id,
+        action="append",
+        default=[],
+        metavar="MODEL",
+        help="also remove this model's, or neither where one is in use; may be repeated",
     )
     args = parser.parse_args(argv)
     if args.command == "component":
@@ -487,23 +517,37 @@ def parse_args(argv=None):
             parser.error("component takes --repo, not --model")
     elif args.model is None and getattr(args, "loop_adapter", None) is None:
         parser.error("the following arguments are required: --model")
-    if args.model is None:
-        # A component or loop adapter alone takes no target options.
-        given = [
-            option
-            for option, value in (
-                ("--revision", args.revision),
-                ("--draft-model", args.draft_model),
-                ("--draft-revision", args.draft_revision),
-                ("--language-only", args.language_only),
-            )
-            if value
-        ]
-        if given:
+    given = [
+        option
+        for option, value in (
+            ("--revision", args.revision),
+            ("--draft-model", args.draft_model),
+            ("--draft-revision", args.draft_revision),
+            ("--language-only", args.language_only),
+        )
+        if value
+    ]
+    if given:
+        # A component or loop adapter alone takes no target options, nor does a
+        # model of `splash generate`.
+        from . import generation_models
+
+        if args.model is None:
             need = "needs" if len(given) == 1 else "need"
             parser.error(f"{' and '.join(given)} {need} --model")
+        if model := generation_models.named(args.model):
+            parser.error(
+                f"{model.name} is a fixed set of files, and takes no "
+                f"{' or '.join(given)}"
+            )
     if args.draft_revision is not None and local_draft(args.draft_model):
         parser.error(DRAFT_REVISION_OF_A_DIRECTORY)
+    if (steps := getattr(args, "steps", None)) is not None:
+        from . import generation_models
+
+        model = generation_models.named(args.model or "")
+        if model is None or steps not in model.steps:
+            parser.error(f"argument --steps: {args.model} makes nothing in {steps}")
     return args
 
 
@@ -517,6 +561,25 @@ def local_draft(draft_model) -> bool:
     """Whether --draft-model names a local directory (parse_draft_model makes
     one absolute), not a Hub repository."""
     return draft_model is not None and Path(draft_model).is_absolute()
+
+
+def failed(error):
+    """Report why an installer's work failed, beside any progress and messages: the
+    app, the launcher and the plugin for ComfyUI word it by the event's kind. The
+    program's status."""
+    from . import hub
+
+    # An OSError of the installer's own, as a disk that fills while the model is
+    # put together, by the kind a download's has.
+    kind, details = (
+        (error.kind, error.details)
+        if isinstance(error, ModelError)
+        else (hub.failure_kind(error), {})
+    )
+    event = {"event": "error", "kind": kind, **details, "message": str(error)}
+    print(json.dumps(event), flush=True)
+    print(f"error: {error}", file=sys.stderr)
+    return 1
 
 
 def main(argv=None):
@@ -536,7 +599,7 @@ def main(argv=None):
         print(selection.link)
         return 0
     # The installers import this module, so it imports them once it exists.
-    from . import assembly, hub, upstream
+    from . import assembly, diffusion, generation_models, hub, upstream
 
     try:
         take_stop_signals()
@@ -560,14 +623,18 @@ def main(argv=None):
             if args.json_progress:
                 hub.report_json_progress()
             if selection is not None:
-                outcome = upstream.prepare(selection)
+                if generation_models.named(args.model):
+                    outcome = diffusion.prepare(selection, steps=args.steps)
+                else:
+                    outcome = upstream.prepare(selection)
             if args.loop_adapter is not None:
                 hub.loop_adapter_folder(args.loop_adapter, cached=True)
             if args.json_progress and selection is not None:
                 # What it did, last, which the app words.
                 print(json.dumps({"event": "prepared", "outcome": outcome}), flush=True)
         elif args.command == "remove":
-            freed = upstream.remove(selection)
+            parts = [Selection.of(args.models, part) for part in args.parts]
+            freed = upstream.remove(selection, *parts)
             print(json.dumps({"event": "removed", "bytes": freed}), flush=True)
         else:
             kind = installation_kind(selection.link)
@@ -586,21 +653,7 @@ def main(argv=None):
             )
     except (ModelError, OSError) as error:
         if args.command in ("prepare", "remove", "component"):
-            # The app and the launcher word the failure by it, beside any
-            # progress and messages.
-            # An OSError of the installer's own, as a disk that fills while
-            # the model is put together, by the kind a download's has.
-            kind, details = (
-                (error.kind, error.details)
-                if isinstance(error, ModelError)
-                else (hub.failure_kind(error), {})
-            )
-            print(
-                json.dumps(
-                    {"event": "error", "kind": kind, **details, "message": str(error)}
-                ),
-                flush=True,
-            )
+            return failed(error)
         print(f"error: {error}", file=sys.stderr)
         return 1
     except Stopped as stop:
@@ -617,12 +670,4 @@ if __name__ == "__main__":
     import importlib
 
     installer = importlib.import_module("install.models")
-    status = installer.main()
-    if status in (128 + signal.SIGINT, 128 + signal.SIGTERM):
-        # Interrupted, a download goes on in huggingface_hub's threads, which
-        # the interpreter would wait for at exit (hub._interruptible): end
-        # the process at once, its output written.
-        sys.stdout.flush()
-        sys.stderr.flush()
-        os._exit(status)
-    raise SystemExit(status)
+    leave(installer.main())

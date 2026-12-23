@@ -1182,6 +1182,7 @@ def prepare(selection):
             installed = assembly.verify(selection.link)
         except (models.ModelError, OSError) as error:
             print(f"Reinstalling {selection.model}: {error}", flush=True)
+            assembly.remove_damaged(selection.link)
     installed_commit = installed and installed["sources"]["target"]["revision"]
     target = hub.Repository.resolve(
         selection.repo_id,
@@ -1232,6 +1233,7 @@ def _cached_holding(selection, target):
                 commit,
                 unreachable_reason=target.unreachable_reason,
                 unreachable_kind=target.unreachable_kind,
+                unreachable_details=target.unreachable_details,
             )
         )
         with (
@@ -1269,6 +1271,7 @@ def _cached_holding(selection, target):
         f"holds :{selection.variant} whole (looked at "
         f"{', '.join(commit[:12] for commit in commits)})",
         kind=target.unreachable_kind,
+        details=target.unreachable_details,
     )
 
 
@@ -1293,26 +1296,31 @@ def _unlink(link):
             hub.unpin(ref)
 
 
-def remove(selection):
+def remove(selection, *parts):
     """Remove selection's installation, and what of its sources nothing else
     uses, and return the bytes freed in the Hub cache: its selection link,
     then its pins, and its assembly, which nothing links or holds any more,
     with the files of its Hub snapshots no remaining installation links
     (assembly.collect_garbage). The model alone takes every selection of it
-    (_selections_of). An installation a server holds is refused: it is
-    stopped first. Once a link is gone the model is removed, and what follows
-    only frees space: a failure is a warning, and the rest goes on."""
+    (_selections_of). An installation a server or a generation holds is
+    refused: that is stopped first. The selections parts go with it, or where
+    one is refused, none. Once a link is gone the model is removed, and what
+    follows only frees space: a failure is a warning, and the rest goes on."""
     root = selection.models_root
     with models.installation_lock(root):
-        if models.installation_kind(selection.link) != models.ASSEMBLY:
-            raise models.ModelError(f"{selection.model} is not installed in {root}")
-        links = _selections_of(selection)
+        links = []
+        for chosen in (*parts, selection):
+            if models.installation_kind(chosen.link) != models.ASSEMBLY:
+                raise models.ModelError(f"{chosen.model} is not installed in {root}")
+            own = _selections_of(chosen)
+            if any(assembly.is_held(link.resolve()) for link in own):
+                raise models.ModelError(
+                    f"{chosen.model} is in use: stop the server or the generation "
+                    "that runs it, then remove it"
+                )
+            links += own
         # The assemblies they name, which go as a deletion asks.
         removed = {link.resolve() for link in links}
-        if any(assembly.is_held(path) for path in removed):
-            raise models.ModelError(
-                f"{selection.model} is being served: stop it, then remove it"
-            )
         for link in links:
             # A record that cannot be read names no pins: its snapshots then
             # keep their files, as another models root's do. Its pins are
@@ -1563,6 +1571,7 @@ def _install(
     with (
         hub.as_model_errors(f"cannot install {selection.model}"),
         tempfile.TemporaryDirectory(prefix="splash-target-") as scratch,
+        contextlib.ExitStack() as claims,
     ):
         if language_only is None:
             language_only = selection.language_only
@@ -1579,6 +1588,16 @@ def _install(
         # both first. A file the assembly links at two paths, such as a shard
         # holding the tower and text tensors, downloads once.
         names = set(target.files.values())
+        claims.enter_context(
+            assembly.claim(
+                selection.models_root,
+                [
+                    *repo.cached_paths(names),
+                    *draft.cached_paths(draft.files),
+                    *borrowed.values(),
+                ],
+            )
+        )
         following = sum(size for size, _ in repo.missing(names))
         draft, files = _draft(target, installed, draft, following)
         files |= borrowed
@@ -1608,14 +1627,14 @@ def _install(
                 flush=True,
             )
             target = checked
-    files |= {path: downloaded[name] for path, name in target.files.items()}
-    publish(
-        selection.models_root,
-        selection.link,
-        assembly_record(selection.model, target, repo, draft, installed, tokenizer),
-        files,
-        keep_tower=keep_tower,
-    )
+        files |= {path: downloaded[name] for path, name in target.files.items()}
+        publish(
+            selection.models_root,
+            selection.link,
+            assembly_record(selection.model, target, repo, draft, installed, tokenizer),
+            files,
+            keep_tower=keep_tower,
+        )
     return draft
 
 
@@ -1644,6 +1663,7 @@ def _tokenizer(release, repo, installed, selection):
                 installation=selection.link,
                 unreachable=repo.unreachable_reason,
                 unreachable_kind=repo.unreachable_kind,
+                unreachable_details=repo.unreachable_details,
             ),
         )
 
@@ -1748,23 +1768,25 @@ OPTION_KEYS = {"quantizable_weights", "reasoning"}
 
 
 def bring_records_current(models_root, first=None):
-    """Give each installation under models_root whose record lacks what the
-    app offers its options by (OPTION_KEYS: one made before 1.7.4) that
-    record, without the Hub or a start: its assembly published again as it
-    is, its record saying besides what the engine and the tokenizer say
-    (_weights_auto_changes, _reasoning). The installations of the model
-    first, if any, come first; each answer is asked for outside the
-    installation lock, and its record is written under it. One whose
-    record has them, or whose files are gone or changed, is left as it is,
-    and so is one another installation replaced meanwhile. The desktop app
-    runs it as it launches (cached.py); a start does as much for the model
-    it starts (_changes)."""
+    """Give each language model's installation under models_root whose record
+    lacks what the app offers its options by (OPTION_KEYS: one made before
+    1.7.4) that record, without the Hub or a start: its assembly published
+    again as it is, its record saying besides what the engine and the
+    tokenizer say (_weights_auto_changes, _reasoning). The installations of
+    the model first, if any, come first; each answer is asked for outside the
+    installation lock, and its record is written under it. One whose record
+    has them, or whose files are gone or changed, is left as it is, and so is
+    one another installation replaced meanwhile. The desktop app runs it as it
+    launches (cached.py); a start does as much for the model it starts
+    (_changes)."""
     models_root = Path(models_root).resolve()
     stale = []
     for link in models.selection_links(models_root):
         with suppress(models.ModelError, OSError):
             installed = assembly.verify(link)
-            if not OPTION_KEYS <= installed.keys():
+            if assembly.language_model(installed) and (
+                not OPTION_KEYS <= installed.keys()
+            ):
                 stale.append((link, installed))
     stale.sort(key=lambda found: found[1]["model"] != first)
 
@@ -1829,16 +1851,17 @@ def publish(
                 raise models.ModelError(
                     "the installed model changed during preparation; retry"
                 )
-        if record["target_format"] == "gguf":
+        if record.get("target_format") == "gguf":
             record["metadata"], derived = assembly.derived_metadata(
                 models_root, files, records
             )
             files = files | derived
             records |= _file_records(previous, derived.values())
-        record["quantizable_weights"] = _weights_auto_changes(
-            record["target_format"], files
-        )
-        record["reasoning"] = _reasoning(record["family"], files)
+        if assembly.language_model(record):
+            record["quantizable_weights"] = _weights_auto_changes(
+                record["target_format"], files
+            )
+            record["reasoning"] = _reasoning(record["family"], files)
         record["files"] = {name: records[path] for name, path in sorted(files.items())}
         # A new installation requires its pins before it is published; once
         # it is, whose they are is recorded (hub.record_owner), and its older
@@ -1867,7 +1890,7 @@ def publish(
         if pins:
             hub.record_owner(link)
         # Published: what follows only frees space; its failures are
-        # warnings. The assembly replaced goes once no server holds it, with
+        # warnings. The assembly replaced goes once nothing holds it, with
         # the files of its snapshots the new one does not link, where nothing
         # says another tool shares them.
         hub.retire_other_pins(
@@ -1955,6 +1978,7 @@ def _resolve_draft(family, selection, installed, target):
             if asked
             else target.unreachable_reason or "the Hub did not list the target",
             unreachable_kind=target.unreachable_kind,
+            unreachable_details=target.unreachable_details,
         )
 
     if not (recorded or selection.draft_model or selection.draft_revision):

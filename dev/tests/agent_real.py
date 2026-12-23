@@ -34,7 +34,7 @@ from server import serve_options  # noqa: E402
 
 CLIENTS = tuple(clients.INSTALL_URLS)
 # The server this harness starts or finds, on the default port.
-BASE_URL = launcher._base_url(serve_options.DEFAULT_PORT)
+BASE_URL = launcher.loopback.base_url(serve_options.DEFAULT_PORT)
 # The project's tests: the prompts give their command with python3, and the
 # harness reruns them with its own Python.
 TEST_ARGUMENTS = ("-m", "unittest", "-v")

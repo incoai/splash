@@ -2233,14 +2233,12 @@ class RuntimeTests(unittest.TestCase):
             f"sys.stdout.buffer.write(n.serialize_event({READY_SOURCE})); "
             "sys.stdout.buffer.flush(); "
         )
+        # As a shell: macOS opens a dialog for a Python that crashes.
+        crash = "os.execv('/bin/sh', ['sh', '-c', 'kill -SEGV $$'])"
         killed = "the engine was killed by SIGKILL, likely because memory ran out"
         for start, end, message in (
             (ready, "os.kill(os.getpid(), signal.SIGKILL)", killed),
-            (
-                ready,
-                "os.kill(os.getpid(), signal.SIGSEGV)",
-                "the engine crashed with SIGSEGV",
-            ),
+            (ready, crash, "the engine crashed with SIGSEGV"),
             (ready, "os._exit(3)", "the engine exited with status 3"),
             ("", "os.kill(os.getpid(), signal.SIGKILL)", killed),
         ):

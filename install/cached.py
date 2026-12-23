@@ -9,7 +9,9 @@ options it has:
     python install/cached.py [--models DIR] [--records [--first MODEL]]
 
 A repository it cannot serve installs nothing: a model of no family Splash
-serves, one missing files, or no model at all, such as a draft.
+serves, one missing files, or no model at all, such as a draft. A model that
+generates images or videos is made of files of several repositories, and
+installs once the cache holds them all (generation_models.MODELS).
 
 Before it installs, it removes the partial files killed downloads left in
 the cache (hub.remove_abandoned_downloads), as the app's Cancel and Quit
@@ -114,8 +116,18 @@ def install_cached(models_root):
     models_root is not on this Mac (present) by any of its IDs (spellings),
     without the Hub: one whose files are gone installs again from the files
     the cache holds now."""
-    from . import hub, upstream
+    from . import diffusion, generation_models, hub, upstream
 
+    for model in generation_models.MODELS:
+        selection = models.Selection.of(models_root, model.name)
+        if not present(selection.link):
+            with (
+                contextlib.suppress(models.ModelError, OSError),
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                # First: prepare starts the engine to ask whether this Mac can run it.
+                if not diffusion.lacking(selection):
+                    diffusion.prepare(selection)
     suggested_models = suggested()
     for name in hub.cached_repositories():
         try:

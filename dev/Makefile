@@ -96,7 +96,7 @@ HTTP_SMOKE_ARGS ?=
 	check-native-engine check-native-cpu check-native-metal check-native-build \
 	check-python kernel-memory-check \
 	install-development _install-development release-check test \
-	test-agent-real test-http-real test-performance-real test-pressure-real test-release-real \
+	test-agent-real test-generate-real test-http-real test-performance-real test-pressure-real test-release-real \
 	test-python test-real verify-models \
 	test-engine test-engine-cpu test-engine-metal test-sanitizers
 
@@ -172,6 +172,9 @@ test: test-engine test-python
 test-http-real: preflight $(TARGET) verify-build-identity
 	TRANSFORMERS_VERBOSITY=error $(PYTHON) dev/tests/smoke_real.py \
 		--model "$(MODEL)" --model-root "$(MODEL_ROOT)" $(HTTP_SMOKE_ARGS)
+
+test-generate-real: install-environment verify-build-identity
+	$(PYTHON) -m unittest dev.tests.generate_real
 
 # Finds the selected clients and runs test_clients.py's tests of the installed
 # OpenCode, Codex and Pi among them, which need no model.

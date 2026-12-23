@@ -160,6 +160,24 @@ class HttpTransportTests(HarnessTestCase):
         self.assertLess(time.monotonic() - started, 1)
         connection.close()
 
+    def test_an_answer_takes_as_long_as_its_client_reads_it(self):
+        """The timeout is for a client that has stopped reading."""
+        data = os.urandom(16 << 20)
+        harness = self.harness(io_timeout=0.5)
+        with mock.patch.object(api, "FAVICON_SVG", data):
+            connection = socket.create_connection(
+                harness.server.server_address, timeout=2
+            )
+            self.addCleanup(connection.close)
+            connection.sendall(b"GET /favicon.ico HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            slow_until = time.monotonic() + 1.5
+            answer = bytearray()
+            while chunk := connection.recv(65536):
+                answer += chunk
+                if time.monotonic() < slow_until:
+                    time.sleep(0.02)
+        self.assertTrue(answer.endswith(data), len(answer))
+
     def test_control_plane_survives_a_full_client_connection_burst(self):
         harness = self.harness(FakeRuntime())
 

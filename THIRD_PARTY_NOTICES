@@ -47,6 +47,20 @@ Copyright 2025 oMLX contributors
 Licensed under the Apache License, Version 2.0, the license of Splash itself
 (LICENSE).
 
+Ideogram 4.6 (https://github.com/ideogram-oss/ideogram4.6)
+
+The requests in server/ideogram-prompts, by which a chat model writes an image's
+prompt out for Ideogram's model (splash generate --rewrite), are its files
+src/ideogram4/magic_prompt_system_prompts/text_to_image_v1.txt and
+image_to_image_v1.txt, unchanged. runtime/diffusion/Snapback.cpp, which gives an
+edited image the original's pixels where the edit changed nothing, follows
+diff_snapback of its src/ideogram4/snapback.py, with the same threshold, blur,
+fade and match of colors. The model is not a part of Splash and has a license of
+its own.
+
+Licensed under the Apache License, Version 2.0, the license of Splash itself
+(LICENSE).
+
 Looped Qwen (https://github.com/jasontitus/loopedqwen-next)
 
 The loop adapter's entry and mixers in

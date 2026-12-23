@@ -355,6 +355,29 @@ class ServerMainTests(unittest.TestCase):
                     " · http://127.0.0.1:8000"
                 )
 
+    def test_main_makes_pictures_and_videos_only_if_asked(self):
+        for asked in (False, True):
+            args = main_args(generation=asked, generation_adapters=Path("loras"))
+            server = mock.Mock(server_port=8000, generation_jobs=None)
+            with (
+                self.subTest(asked=asked),
+                mock.patch.object(api.generation_jobs, "GenerationJobs") as made,
+                mock.patch.object(api.dialects.generation, "models", return_value=[]),
+            ):
+                printed, _, _ = self.main_started(args, server=server)
+                line = "Generation · no model: splash generate installs one"
+                self.assertEqual(mock.call(line) in printed, asked)
+                self.assertEqual(made.call_count, int(asked))
+                if asked:
+                    self.assertEqual(made.call_args.args[1], Path("loras"))
+                    self.assertIs(server.generation_jobs, made.return_value)
+                    # What it makes ends before the engine does, and its files
+                    # go once nobody reads them.
+                    self.assertEqual(
+                        made.return_value.mock_calls,
+                        [mock.call.stop(), mock.call.close()],
+                    )
+
     def test_main_checks_the_tokenizer_against_the_engines_ready(self):
         """Once the engine is Ready, a tokenizer whose stop texts are not its
         stop tokens fails the start as the model's, naming both."""

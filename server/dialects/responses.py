@@ -35,15 +35,13 @@ def post(exchange, body, deadline):
 def get(exchange, response_id):
     stored = exchange.app.response_store.get(response_id)
     if stored is None:
-        exchange.safe_error(APIError(404, "response not found", "not_found_error"))
-    else:
-        exchange.send_json(200, stored.response)
+        raise APIError(404, "response not found", "not_found_error")
+    exchange.send_json(200, stored.response)
 
 
 def delete(exchange, response_id):
     if not exchange.app.response_store.delete(response_id):
-        exchange.safe_error(APIError(404, "response not found", "not_found_error"))
-        return
+        raise APIError(404, "response not found", "not_found_error")
     exchange.send_json(
         200,
         {"id": response_id, "object": "response", "deleted": True},

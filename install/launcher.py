@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Serve in the foreground, or connect an installed agent to the local server."""
+"""Serve in the foreground, make videos and pictures, or connect an installed agent to
+the local server."""
 
 import argparse
 import contextlib
 import errno
 import fcntl
-import http.client
 import json
 import os
 import signal
@@ -13,7 +13,6 @@ import socket
 import subprocess
 import sys
 import tempfile
-import urllib.error
 import urllib.request
 from pathlib import Path
 
@@ -24,9 +23,16 @@ if __name__ == "__main__" and not __package__:
     __package__ = "install"
 
 # The options, the record and the console serve shares with the server, in
-# modules of the standard library alone: the launcher runs before .venv
-# exists.
-from server import diagnostics, serve_options, serve_record, unix_socket
+# modules of the standard library alone: the launcher runs before .venv exists.
+# generate's are too, but imported where they are used: most commands need none
+# of them, and their import would lengthen every start by half.
+from server import (
+    diagnostics,
+    loopback,
+    serve_options,
+    serve_record,
+    unix_socket,
+)
 
 from . import clients, paths
 from . import models as model_artifacts
@@ -117,52 +123,18 @@ def _flush_console():
     diagnostics.flush_console(diagnostics.LAST_LINES_SECONDS)
 
 
-def _base_url(port):
-    return f"http://127.0.0.1:{port}"
-
-
-# The --host values under which a server listens at _base_url's address: the
-# default, its name, and every IPv4 address.
+# The --host values under which a server listens at loopback.base_url's
+# address: the default, its name, and every IPv4 address.
 _LOOPBACK_HOSTS = ("127.0.0.1", "localhost", "0.0.0.0")
 
 
-class _RefuseRedirects(urllib.request.HTTPRedirectHandler):
-    """A redirect is the error it reports, not followed: the server never
-    redirects, and a request that followed one would take the server's key
-    to wherever it pointed."""
-
-    def redirect_request(self, request, response, code, message, headers, url):
-        return None
-
-
-# The server is on this Mac's loopback: requests to it connect directly, so
-# no proxy, the environment's or the system's, receives the server's key, nor
-# any address a redirect names.
-_DIRECT = urllib.request.build_opener(
-    urllib.request.ProxyHandler({}), _RefuseRedirects()
-)
-
-
 def _request_json(path, timeout=2, *, port=serve_options.DEFAULT_PORT):
-    request = urllib.request.Request(_base_url(port) + path)
-    if key := os.environ.get("SPLASH_API_KEY"):
-        request.add_header("Authorization", f"Bearer {key}")
+    """The server's answer, or None where none is ready to give one."""
     try:
-        with _DIRECT.open(request, timeout=timeout) as response:
-            return json.loads(response.read())
-    except urllib.error.HTTPError as error:
-        if error.code == 401:
-            raise LauncherError(
-                "Splash authentication failed; set SPLASH_API_KEY to the server's key"
-            ) from None
-        return None
-    except (
-        OSError,
-        UnicodeDecodeError,
-        ValueError,
-        urllib.error.URLError,
-        http.client.HTTPException,
-    ):
+        return loopback.request_json(port, path, timeout=timeout)
+    except loopback.Refusal as refusal:
+        if refusal.status == 401:
+            raise LauncherError(str(refusal)) from None
         return None
 
 
@@ -192,13 +164,17 @@ def _offline_pip():
 
 
 def _ensure_runtime():
+    """Build Splash, in a checkout, and check that it runs on this Mac. What
+    is said meanwhile goes to stderr: a command's stdout may be its result."""
     if not paths.PACKAGED:
         # Serialize builds across ports; make keeps the lock if the launcher exits.
         with (RUNTIME_DIR / "build.lock").open("a+") as lock:
             try:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
-                diagnostics.print_line("Another Splash build is running; waiting...")
+                diagnostics.print_line(
+                    "Another Splash build is running; waiting...", error=True
+                )
                 fcntl.flock(lock, fcntl.LOCK_EX)
             # Each its own make, so that a failure of the environment's alone,
             # not a Mac without Xcode's Metal tools, says how --offline
@@ -209,7 +185,7 @@ def _ensure_runtime():
                 ["make", "-j4", "all"],
             ):
                 if subprocess.run(
-                    command, cwd=ROOT, pass_fds=(lock.fileno(),)
+                    command, cwd=ROOT, pass_fds=(lock.fileno(),), stdout=2
                 ).returncode:
                     if command[1] == "install-environment" and os.environ.get(
                         "PIP_NO_INDEX"
@@ -588,18 +564,15 @@ def _record_refusal(port, failure):
         serve_record.failed(_serve_record(port), failure)
 
 
-def serve(args):
+def _begin():
+    """What a command does before it starts another program."""
     # Started in the background from a non-interactive shell, the launcher
     # inherits SIGINT as ignored; take both stop signals from the start, as
     # the installer takes them.
     model_artifacts.take_stop_signals()
-    if args.offline:
-        os.environ["HF_HUB_OFFLINE"] = "1"
-        if not paths.PACKAGED:
-            _offline_pip()
     if sys.dont_write_bytecode:
         # A child inherits the environment, not -B: every Python program
-        # serve starts writes no bytecode either (the server's PDF workers,
+        # they start writes no bytecode either (the server's PDF workers,
         # started with no environment, have -B of their own), so a runtime
         # inside a signed app gains no bytecode beside what it ships, which
         # would break its signature.
@@ -613,8 +586,38 @@ def serve(args):
         # variable reaches the installer and the server but not the agents
         # the launcher starts, nor their Python tools.
         os.environ["PYTHONNOUSERSITE"] = "1"
-    # Keep both locks across exec until the foreground server exits.
     RUNTIME_DIR.mkdir(parents=True, exist_ok=True)
+
+
+def _share_installation(lock):
+    """Hold Splash's files as they are, across exec, by a shared lock on the
+    file every server holds: an upgrade requires exclusive access."""
+    try:
+        fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+    except BlockingIOError:
+        raise LauncherError(
+            "Splash is being upgraded; wait for the upgrade to finish",
+            serve_record.UPGRADE,
+        ) from None
+    os.set_inheritable(lock.fileno(), True)
+
+
+def _become(command, environment):
+    """Run the program command names in this process's place. The exec resets
+    the handlers of the stop signals; the program unblocks them once its own
+    are in place, past its imports."""
+    _flush_console()
+    signal.pthread_sigmask(signal.SIG_BLOCK, STOP_SIGNALS)
+    os.execve(command[0], command, environment)
+
+
+def serve(args):
+    _begin()
+    if args.offline:
+        os.environ["HF_HUB_OFFLINE"] = "1"
+        if not paths.PACKAGED:
+            _offline_pip()
+    # Keep both locks across exec until the foreground server exits.
     record = _serve_record(args.port)
     with (
         _serve_lock(args.port).open("a+") as lock,
@@ -650,23 +653,10 @@ def serve(args):
         # (serve_record).
         serve_record.starting(record)
         try:
-            # Servers share the installation; upgrades require exclusive
-            # access.
-            try:
-                fcntl.flock(installation, fcntl.LOCK_SH | fcntl.LOCK_NB)
-            except BlockingIOError:
-                raise LauncherError(
-                    "Splash is being upgraded; wait for the upgrade to finish",
-                    serve_record.UPGRADE,
-                ) from None
+            _share_installation(installation)
             command, environment = _server(args, _prepare_start(args, locks), record)
-            os.set_inheritable(installation.fileno(), True)
             os.set_inheritable(lock.fileno(), True)
-            _flush_console()
-            # The exec resets the handlers; the server unblocks the signals
-            # once its own are in place, past its imports.
-            signal.pthread_sigmask(signal.SIG_BLOCK, STOP_SIGNALS)
-            os.execve(command[0], command, environment)
+            _become(command, environment)
         except LauncherError as error:
             serve_record.failed(record, serve_record.failure(error.kind, str(error)))
             raise
@@ -675,6 +665,25 @@ def serve(args):
                 record, serve_record.failure(serve_record.INTERNAL, str(error))
             )
             raise
+
+
+def generate_output(args):
+    """Run server/generate.py, which installs the model too."""
+    _begin()
+    with (RUNTIME_DIR / "serve.lock").open("a+") as installation:
+        _share_installation(installation)
+        _ensure_runtime()
+        command = [str(paths.PYTHON), "-u", "-P", "-m", "server.generate"]
+        _become([*command, *args.argv], dict(os.environ, PYTHONPATH=str(ROOT)))
+
+
+def compute_steps(args):
+    """Become the engine's command for another program, whose messages it reads
+    (docs/steps.md). It needs nothing of Python's."""
+    _begin()
+    with (RUNTIME_DIR / "serve.lock").open("a+") as installation:
+        _share_installation(installation)
+        os.execv(paths.BINARY, [str(paths.BINARY), "steps"])
 
 
 def _renders_later_system(port):
@@ -694,7 +703,7 @@ def coding_client(args):
         holder = _port_holder(args.port)
         if holder is None:
             message = (
-                f"No ready Splash server at {_base_url(args.port)}. "
+                f"No ready Splash server at {loopback.base_url(args.port)}. "
                 "Run 'splash serve --model <HF_REPO_ID>' in another terminal first."
             )
         elif holder.get("phase") == "ready" and (
@@ -707,7 +716,7 @@ def coding_client(args):
             # port, its record still ready, until its engine has stopped.
             message = (
                 f"Splash is serving{_words(holder)} but does not answer at "
-                f"{_base_url(args.port)}: it may be stopping"
+                f"{loopback.base_url(args.port)}: it may be stopping"
                 + ("." if "host" in holder else ", or listen on another address.")
             )
         else:
@@ -715,7 +724,7 @@ def coding_client(args):
             # address or a UNIX socket, or is not ready yet; a second one
             # would be refused the port.
             message = (
-                f"No ready Splash server at {_base_url(args.port)}, but Splash "
+                f"No ready Splash server at {loopback.base_url(args.port)}, but Splash "
                 f"is serving{_words(holder)}. Agent commands connect over TCP "
                 "on loopback to a server that is ready."
             )
@@ -745,7 +754,7 @@ def coding_client(args):
     command, environment = clients.command(
         args.command,
         path,
-        _base_url(args.port),
+        loopback.base_url(args.port),
         model,
         context,
         input_modalities=models[0].get("input_modalities"),
@@ -771,18 +780,6 @@ def coding_client(args):
     os.execvpe(path, command, environment)
 
 
-def _parse_port(value):
-    try:
-        port = int(value)
-    except ValueError:
-        raise argparse.ArgumentTypeError(
-            "port must be an integer from 1 to 65535"
-        ) from None
-    if not 1 <= port <= 65535:
-        raise argparse.ArgumentTypeError("port must be between 1 and 65535")
-    return port
-
-
 def _version():
     if not paths.PACKAGED:
         return "Splash (source checkout)"
@@ -800,11 +797,44 @@ def _local_path(value):
     return str(path.parent.resolve() / path.name)
 
 
+def _made_by(model):
+    """What a model of `splash generate` makes, as its help lists it."""
+    if not model.video:
+        return "images" + (", and edits of those given" if model.references else "")
+    source = "references" if model.references else "a prompt"
+    return f"videos with sound of {source}"
+
+
+def _add_generation(parser):
+    """The arguments of `splash generate`, and the end of its help."""
+    from server import generate
+
+    from . import generation_models
+
+    parser.epilog = (
+        "Models:\n"
+        + "".join(
+            f"  {m.name:30}  {_made_by(m)}\n"
+            for m in generation_models.MODELS
+            if m.quantized
+        )
+        + "\nThe same in 16-bit weights, a larger download:\n"
+        + "".join(f"  {m.name}\n" for m in generation_models.MODELS if not m.quantized)
+        + "\nExamples:\n"
+        "  splash generate 'waves at dusk' --output waves.mp4\n"
+        "  splash generate 'a red fox' --model Comfy-Org/MiniMax-H3-Image\n"
+        "  splash generate '<Picture 1> trots through snow' --reference fox.png\n"
+        "  splash generate 'waves at dusk' --rewrite  # with splash serve running\n\n"
+        "A prompt that starts with a dash goes after --."
+    )
+    generate.add_arguments(parser)
+
+
 def parse_args(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
     client_args = []
     is_client = bool(argv and argv[0] in clients.INSTALL_URLS)
-    if not is_client and "--" in argv:
+    if argv[:1] == ["serve"] and "--" in argv:
         boundary = argv.index("--")
         argv, client_args = argv[:boundary], argv[boundary + 1 :]
     parser = _Parser(
@@ -814,7 +844,8 @@ def parse_args(argv=None):
         epilog=(
             "Quick start:\n"
             "  splash serve --model unsloth/Qwen3.8-27B-GGUF:UD-Q4_K_M\n"
-            "  splash opencode  # in another terminal, after Ready\n\n"
+            "  splash opencode  # in another terminal, after Ready\n"
+            "  splash generate 'waves at dusk'  # a video, without a server\n\n"
             "Use splash serve --help for server settings. An agent command takes\n"
             "--port PORT for a server on another port and passes every other\n"
             "argument, including --help, to the installed agent. To pass the\n"
@@ -906,6 +937,22 @@ def parse_args(argv=None):
         f"HTTP port (default: SPLASH_PORT or {serve_options.DEFAULT_PORT})",
     )
     serve_options.add_serve_arguments(server, groups)
+    generation = commands.add_parser(
+        "generate",
+        help="make a video with sound, or an image, of a prompt",
+        description="Make a video with sound, or an image, of a prompt.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        allow_abbrev=False,
+    )
+    if "generate" in argv:
+        _add_generation(generation)
+    commands.add_parser(
+        "steps",
+        help="compute a denoiser's steps for another program, such as ComfyUI",
+        description="Compute a denoiser's steps, a text encoder's states and pixels for "
+        "another program, such as ComfyUI, whose messages it reads until they end.",
+        allow_abbrev=False,
+    )
     for name in clients.INSTALL_URLS:
         client = commands.add_parser(
             name,
@@ -917,22 +964,39 @@ def parse_args(argv=None):
             client,
             f"server port (default: SPLASH_PORT or {serve_options.DEFAULT_PORT})",
         )
+    args, others = parser.parse_known_args(argv)
     if is_client:
         # Only --port belongs to Splash; preserve the agent's other arguments,
         # including --help, and stop interpreting options at its separator.
-        args, client_args = parser.parse_known_args(argv)
-        if client_args[:1] == ["--"]:
-            client_args = client_args[1:]
-    else:
-        args = parser.parse_args(argv)
-    # An explicit --port wins; SPLASH_PORT is read only without one.
+        client_args = others[1:] if others[:1] == ["--"] else others
+    elif others:
+        if args.command == "generate" and not others[0].startswith("-"):
+            generation.error(
+                f"{others[0]} is one argument too many: a prompt or a file's name "
+                "with spaces goes in quotes, and each file takes an option of its "
+                "own: --reference a.png --reference b.png"
+            )
+        parser.error("unrecognized arguments: " + " ".join(others))
+    if args.command == "generate":
+        from server import generate
+
+        # Not in check_arguments, by which an API's client would learn which files
+        # there are; and not Path's own, which raises for a name as long as a prompt.
+        if os.path.isfile(args.prompt):
+            generation.error(
+                f"the prompt is missing: {args.prompt} is a file, and each file takes "
+                "an option of its own: --reference a.png --reference b.png"
+            )
+        generate.check_arguments(generation, args)
+        args.argv = argv[1:]
+        return args
+    if args.command == "steps":
+        return args
     args.explicit_port = args.port is not None
-    if not args.explicit_port:
-        try:
-            args.port = _environment_port()
-        except argparse.ArgumentTypeError as error:
-            parser.error(f"SPLASH_PORT: {error}")
+    args.port = serve_options.chosen_port(parser, args.port)
     if args.command == "serve":
+        from . import generation_models
+
         if args.model_dir is not None:
             for flag, value in (
                 ("--revision", args.revision),
@@ -944,6 +1008,8 @@ def parse_args(argv=None):
                 parser.error(
                     "--draft-model must be a local DFlash2 draft directory with --model-dir"
                 )
+        elif made := generation_models.named(args.model):
+            parser.error(f"{made.name} is run by splash generate --model {made.name}")
         elif args.mmproj is not None:
             parser.error("--mmproj requires --model-dir")
         elif args.draft_revision is not None and model_artifacts.local_draft(
@@ -962,11 +1028,7 @@ def parse_args(argv=None):
 def _add_port(parser, help_text=None):
     """The --port option, which serve, the agent commands and a refused serve
     command line (_serve_port) read alike."""
-    parser.add_argument("--port", type=_parse_port, help=help_text)
-
-
-def _environment_port():
-    return _parse_port(os.environ.get("SPLASH_PORT", str(serve_options.DEFAULT_PORT)))
+    parser.add_argument("--port", type=serve_options.parse_port, help=help_text)
 
 
 def _serve_port(argv):
@@ -982,7 +1044,7 @@ def _serve_port(argv):
     _add_port(probe)
     try:
         port = probe.parse_known_args(argv[1:])[0].port
-        return _environment_port() if port is None else port
+        return serve_options.environment_port() if port is None else port
     except (argparse.ArgumentError, argparse.ArgumentTypeError):
         return None
 
@@ -998,13 +1060,22 @@ def main(argv=None):
             )
         raise
     try:
-        return serve(args) if args.command == "serve" else coding_client(args)
+        commands = {
+            "serve": serve,
+            "generate": generate_output,
+            "steps": compute_steps,
+        }
+        return commands.get(args.command, coding_client)(args)
     except LauncherError as error:
         if not error.said:
             subject = f"{error.subject}: " if error.subject else ""
             diagnostics.print_line(f"error: {subject}{error}", error=True)
         return 1
-    except (clients.ClientError, OSError, serve_record.NotRecorded) as error:
+    except (
+        clients.ClientError,
+        OSError,
+        serve_record.NotRecorded,
+    ) as error:
         diagnostics.print_line(f"error: {error}", error=True)
         return 1
     except model_artifacts.Stopped as stop:

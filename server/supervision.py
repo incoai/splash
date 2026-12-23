@@ -157,6 +157,16 @@ def request_caused(code: str, returncode: int | None) -> bool:
     return code in REQUEST_FAILURE_CODES
 
 
+def exit_reason(status: int) -> str:
+    """How an engine ended that exited with `status`: a SIGKILL is likely macOS
+    reclaiming memory, and any other signal a crash."""
+    if status >= 0:
+        return f"the engine exited with status {status}"
+    if status == -signal.SIGKILL:
+        return "the engine was killed by SIGKILL, likely because memory ran out"
+    return f"the engine crashed with {signal.Signals(-status).name}"
+
+
 def permanent(failure: EngineFailure) -> bool:
     """Whether every relaunch would meet `failure` again: the engine's
     executable is missing, or a start failure in PERMANENT_START_FAILURES."""

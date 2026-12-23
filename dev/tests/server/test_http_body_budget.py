@@ -107,7 +107,7 @@ class HttpBodyBudgetTests(unittest.TestCase):
             handler.connection = SimpleNamespace(settimeout=lambda _: None)
             handler.rfile = io.BytesIO(payload)
             try:
-                return handler._read_json_body(time.monotonic() + 1)
+                return handler._read_body(time.monotonic() + 1)
             finally:
                 handler._body_reservation.release()
                 self.assertEqual(handler.server.request_bodies.active, 0)
@@ -592,7 +592,7 @@ class HttpBodyBudgetTests(unittest.TestCase):
                         ),
                         self.assertRaises(TimeoutError),
                     ):
-                        handler._read_json_body(request_seconds)
+                        handler._read_body(request_seconds)
                     self.assertAlmostEqual(now, expected)
                 finally:
                     handler._body_reservation.release()

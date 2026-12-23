@@ -328,7 +328,7 @@ class ServerAccessTests(unittest.TestCase):
         ):
             with (
                 self.subTest(path=path),
-                mock.patch.object(server.FrontendHandler, "_read_json_body") as read,
+                mock.patch.object(server.FrontendHandler, "_read_body") as read,
             ):
                 status, _, data = harness.request("POST", path)
                 self.assertEqual(status, 401)

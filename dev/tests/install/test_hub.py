@@ -14,10 +14,14 @@ import tempfile
 import threading
 import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest import mock
 
-from install import hub
+import httpx
+
+from dev.tests.server_fixtures import keep_stop_signals
+from install import hub, models
 from server import serve_options
 
 REPO = "owner/model"
@@ -70,8 +74,11 @@ class DownloadTest(unittest.TestCase):
         self.snapshot = repository / "snapshots" / COMMIT
         self.stdout = Stdout()
         self.downloads = []
-        # The max_workers of each snapshot_download.
+        # How many files each start of a download fetches at a time.
         self.workers = []
+        self.done = 0
+        # What keeps the Mac awake.
+        self.awake = mock.MagicMock()
         # Called with the bytes downloaded so far after each chunk.
         self.after_chunk = lambda done: None
         # Whether files come as Xet brings them: chunks counted on the network
@@ -89,11 +96,18 @@ class DownloadTest(unittest.TestCase):
             # Downloads use Xet, and one that fails turns it off.
             ("huggingface_hub.constants.HF_HUB_DISABLE_XET", False),
             ("huggingface_hub.snapshot_download", self.snapshot_download),
+            ("install.hub.ThreadPoolExecutor", self.pool),
+            ("install.hub.subprocess.Popen", self.awake),
             ("install.hub.PROGRESS_INTERVAL", 0.001),
         ):
             patch = mock.patch(name, replacement)
             patch.start()
             self.addCleanup(patch.stop)
+
+    def pool(self, workers):
+        self.workers.append(workers)
+        self.done = 0
+        return ThreadPoolExecutor(workers)
 
     def snapshot_download(
         self, repo_id, *, revision, allow_patterns, max_workers, tqdm_class=None
@@ -104,8 +118,10 @@ class DownloadTest(unittest.TestCase):
         from huggingface_hub.utils import tqdm
         from huggingface_hub.utils.tqdm import _create_progress_bar
 
-        self.downloads.append(sorted(allow_patterns))
-        self.workers.append(max_workers)
+        self.assertEqual(max_workers, 1)
+        # Without a class of ours it draws bars of its own, one for each call.
+        self.assertIsNotNone(tqdm_class)
+        self.downloads += allow_patterns
         # As huggingface_hub makes it, with the caller's class.
         network = _create_progress_bar(
             cls=tqdm_class or tqdm,
@@ -114,7 +130,6 @@ class DownloadTest(unittest.TestCase):
             total=0,
             unit="B",
         )
-        done = 0
         for name in allow_patterns:
             target = self.blobs / blob(name)
             if not target.exists():
@@ -126,8 +141,8 @@ class DownloadTest(unittest.TestCase):
                         else:
                             file.write(FILES[name][start : start + CHUNK])
                             file.flush()
-                        done += CHUNK
-                        self.after_chunk(done)
+                        self.done += CHUNK
+                        self.after_chunk(self.done)
                     if self.xet:
                         file.write(FILES[name])
                 partial.rename(target)
@@ -151,12 +166,12 @@ class DownloadTest(unittest.TestCase):
             },
         )
 
-    def download(self, names=WEIGHTS, *, json_progress=True, listed=None):
+    def download(self, names=WEIGHTS, *, json_progress=True, listed=None, within=None):
         with (
             mock.patch.object(hub, "json_progress", json_progress),
             contextlib.redirect_stdout(self.stdout),
         ):
-            return self.repository(listed).download(names)
+            return self.repository(listed).download(names, within=within)
 
     def events(self):
         return [
@@ -290,6 +305,21 @@ class DownloadTest(unittest.TestCase):
                     )
                     self.assertLessEqual(len(lines), 11)
 
+    def test_a_part_of_a_larger_download_is_reported_as_part_of_it(self):
+        # On top of the bytes its other parts have.
+        self.download(within=("owner/whole", 1000, 2000))
+        events = self.events()
+        self.assertEqual({event["repo"] for event in events}, {"owner/whole"})
+        self.assertEqual({event["total"] for event in events}, {2000})
+        self.assertEqual((events[0]["done"], events[-1]["done"]), (1000, 1500))
+
+    def test_each_part_of_a_download_ends_the_terminals_line(self):
+        self.stdout.isatty = lambda: True
+        self.download(json_progress=False, within=("owner/whole", 0, 2000))
+        written = self.stdout.getvalue().partition("reused.\n")[2]
+        self.assertTrue(written.endswith("(25%)\x1b[K\n"), written)
+        self.assertEqual(written.count("\n"), 1, written)
+
     def test_a_failed_download_ends_the_terminals_line(self):
         self.stdout.isatty = lambda: True
         self.after_chunk = lambda done: (_ for _ in ()).throw(OSError("cut"))
@@ -326,7 +356,7 @@ class DownloadTest(unittest.TestCase):
     def test_a_download_of_cached_blobs_reports_nothing(self):
         self.download({"config.json"})
         self.assertEqual(self.stdout.getvalue(), "")
-        self.assertEqual(self.downloads, [["config.json"]])
+        self.assertEqual(self.downloads, ["config.json"])
 
     def test_a_download_the_cache_volume_has_no_room_for_is_refused(self):
         """Measured on the Hub cache's own volume, before anything is
@@ -355,7 +385,37 @@ class DownloadTest(unittest.TestCase):
         self.assertEqual(self.downloads, [])
         with mock.patch.object(hub, "_available_bytes", lambda path: 500):
             self.download()
-        self.assertEqual(self.downloads, [sorted(WEIGHTS)])
+        self.assertEqual(self.downloads, sorted(WEIGHTS))
+
+    def test_what_another_process_has_of_a_file_takes_no_more_room(self):
+        """It is downloading that file, which this one waits for."""
+        held = blob("model-1.safetensors")
+        partial = self.blobs / f"{held}.feedface.incomplete"
+        partial.write_bytes(b"1" * 200)
+        self.locks.mkdir(parents=True)
+        lock = os.open(self.locks / f"{held}.lock", os.O_CREAT)
+        self.addCleanup(os.close, lock)
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        # Of the 300 bytes of the one, and the 200 of the other.
+        with (
+            mock.patch.object(hub, "_available_bytes", lambda path: 299),
+            self.assertRaises(models.ModelError) as refused,
+        ):
+            self.download()
+        self.assertEqual(refused.exception.details, {"needed": 300, "available": 299})
+        with mock.patch.object(hub, "_available_bytes", lambda path: 300):
+            self.download()
+        # A killed download's is removed, and its room needed again.
+        fcntl.flock(lock, fcntl.LOCK_UN)
+        for name in WEIGHTS:
+            (self.blobs / blob(name)).unlink()
+            (self.snapshot / name).unlink()
+        with (
+            mock.patch.object(hub, "_available_bytes", lambda path: 499),
+            self.assertRaises(models.ModelError) as refused,
+        ):
+            self.download()
+        self.assertEqual(refused.exception.details["needed"], 500)
 
     def test_a_failed_download_reports_no_completion(self):
         def fail(done):
@@ -406,7 +466,7 @@ class DownloadTest(unittest.TestCase):
         again = []
 
         def refuse(done):
-            if len(self.downloads) == 2:
+            if len(self.workers) == 2:
                 again.append(left.exists())
             elif done > len(FILES["model-1.safetensors"]):
                 left.write_bytes(b"2" * CHUNK)
@@ -431,6 +491,30 @@ class DownloadTest(unittest.TestCase):
             self.stdout.getvalue(),
         )
         self.assertEqual(self.events()[-1]["done"], self.events()[-1]["total"])
+
+    def test_the_mac_stays_awake_for_a_download_alone(self):
+        self.download()
+        command = ["/usr/bin/caffeinate", "-i", "-w", str(os.getpid())]
+        self.awake.assert_called_once()
+        self.assertEqual(self.awake.call_args.args, (command,))
+        self.awake.return_value.__enter__.return_value.terminate.assert_called_once()
+        self.awake.reset_mock()
+        self.download()  # all of it is here
+        self.awake.assert_not_called()
+
+    def test_what_fails_one_file_is_told_before_the_others_are_fetched(self):
+        """As where the network goes: of several files in one call, huggingface_hub
+        fetches the next one whole first."""
+        from huggingface_hub import constants
+
+        def refuse(done):
+            raise httpx.ConnectError("no route")
+
+        self.after_chunk = refuse
+        with self.assertRaises(httpx.ConnectError):
+            self.download()
+        self.assertEqual(self.downloads, sorted(WEIGHTS)[:1])
+        self.assertFalse(constants.HF_HUB_DISABLE_XET)
 
     def test_a_failed_https_download_is_not_started_again(self):
         from huggingface_hub import constants
@@ -480,10 +564,46 @@ class DownloadTest(unittest.TestCase):
         interrupter.join()
         # Only the download goes on: the measuring thread is stopped, and the
         # download reports no completion.
-        self.assertEqual(set(threading.enumerate()) - threads, set(downloading))
+        self.assertLessEqual(set(downloading), set(threading.enumerate()) - threads)
         self.assertEqual([event["done"] for event in self.events()], [0])
         release.set()
         downloading[0].join()
+
+    def test_a_reader_that_has_gone_ends_the_download(self):
+        """Not only its reports, for the rest of 50 GB."""
+        keep_stop_signals(self)
+        models.take_stop_signals()
+        reader, writer = os.pipe()
+        output = io.TextIOWrapper(open(writer, "wb", 0), write_through=True)
+        self.addCleanup(output.close)
+        stopped, ended, chunks = threading.Event(), threading.Event(), []
+
+        def snapshot_download(*arguments, **options):
+            try:
+                return self.snapshot_download(*arguments, **options)
+            finally:
+                ended.set()
+
+        def after_chunk(done):
+            chunks.append(done)
+            if done == CHUNK:
+                os.close(reader)
+            stopped.wait(10)
+
+        self.after_chunk = after_chunk
+        with (
+            mock.patch("huggingface_hub.snapshot_download", snapshot_download),
+            mock.patch.object(hub, "json_output", output),
+            self.assertRaises(models.Stopped),
+        ):
+            self.download()
+        self.assertEqual(chunks, [CHUNK])
+        # The download writes on, in the folder removed after the test. Its
+        # thread is not joined: before Python 3.13 a join the signal's
+        # exception interrupts takes the thread for ended.
+        stopped.set()
+        self.assertTrue(ended.wait(10))
+        self.assertEqual(len(self.downloads), 1)  # and no other file is begun
 
     def test_partial_files_a_killed_download_left_are_removed(self):
         killed = self.blobs / f"{blob('model-1.safetensors')}.deadbeef.incomplete"
@@ -593,8 +713,8 @@ class FailureKindTest(unittest.TestCase):
         for error, kind in (
             (refused(401, RepositoryNotFoundError), "not_found"),
             (refused(404, RepositoryNotFoundError), "not_found"),
-            (refused(401, GatedRepoError), "auth"),
-            (refused(403, GatedRepoError), "auth"),
+            (refused(401, GatedRepoError), "gated"),
+            (refused(403, GatedRepoError), "gated"),
             (refused(404, RevisionNotFoundError), None),
             (refused(404, RemoteEntryNotFoundError), None),
             (refused(404), None),
@@ -615,6 +735,34 @@ class FailureKindTest(unittest.TestCase):
                         raise error
                 self.assertEqual(caught.exception.kind, kind)
                 self.assertTrue(str(caught.exception).startswith("cannot install"))
+
+    def test_a_refusal_says_whether_an_account_was_signed_in(self):
+        import httpx
+        from huggingface_hub.errors import GatedRepoError, HfHubHTTPError
+
+        url = f"https://huggingface.co/{REPO}/resolve/main/model.safetensors"
+        page = {"page": f"https://huggingface.co/{REPO}"}
+        for kind, status, given, details in (
+            (GatedRepoError, 401, None, {"signed_in": False, **page}),
+            (GatedRepoError, 403, "token", {"signed_in": True, **page}),
+            (HfHubHTTPError, 401, "token", {"signed_in": True}),
+            (HfHubHTTPError, 500, "token", None),
+        ):
+            response = httpx.Response(status, request=httpx.Request("HEAD", url))
+            with (
+                self.subTest(kind=kind, status=status),
+                mock.patch.object(hub, "token", lambda given=given: given),
+                self.assertRaises(hub.models.ModelError) as caught,
+                hub.as_model_errors(f"cannot install {REPO}"),
+            ):
+                raise kind("refused", response=response)
+            expected = {"status": status, **details} if details else {}
+            self.assertEqual(caught.exception.details, expected)
+            self.assertNotIn("token", str(caught.exception.details.values()))
+        # The license is accepted on Hugging Face, whatever refused it.
+        mirror = httpx.Request("HEAD", url.replace("huggingface.co", "hub.example"))
+        refused = GatedRepoError("", response=httpx.Response(401, request=mirror))
+        self.assertEqual(hub.failure_details(refused)["page"], page["page"])
 
 
 class LoopAdapterTest(unittest.TestCase):

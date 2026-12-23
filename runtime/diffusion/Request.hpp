@@ -52,7 +52,7 @@ struct Step final {
 
 // What one generation makes, each choice made for it: the frontend picks the
 // steps of the installed model and adapter, tokenizes the prompt and fits
-// the pictures.
+// the pictures (server/generate.py).
 struct Request final {
   // The prompt's tokens. A run of kPictureToken stands for a picture of
   // `pictures`, or a pair of a video's frames, in order, one token a merged
