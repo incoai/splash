@@ -253,6 +253,10 @@ class Job:
     # Trailing prompt tokens of the chat template's generation prompt; zero
     # when unknown.
     generation_prompt_tokens: int = 0
+    # Keeps a chat reply's tokens as the model wrote them, for the prompt of
+    # the conversation's next turn (PromptTokenizer.keep_reply); None for a
+    # request whose reply is not kept.
+    keep_reply: Callable[[list], None] | None = None
     # Where the prompt's head (a system prompt and tools) ends; zero without
     # one (frontend._head_tokens).
     head_tokens: int = 0
@@ -1832,6 +1836,12 @@ class NativeBackend:
                 # check, and its last mask may still be computing.
                 job.constraint.finish()
             state.streamer.end()
+            if (
+                job.keep_reply is not None
+                and done.reason != wire.FinishReason.CANCELLED
+                and state.streamer.stop_sequence is None
+            ):
+                job.keep_reply(state.streamer.token_ids)
             job.reasoning_tokens = state.streamer.count_reasoning_tokens(
                 job.chat_format, job.thinking, job.may_call_tools, job.answering
             )

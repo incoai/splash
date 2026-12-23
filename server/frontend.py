@@ -221,6 +221,8 @@ class RenderedPrompt:
     # Whether the generation prompt opened the model's answer
     # (ChatFormat.answer_opening).
     answering: bool = False
+    # The text with its quote marks, as PromptTokenizer.encode read it.
+    marked: str = ""
 
 
 @dataclass(frozen=True)
@@ -1160,7 +1162,7 @@ class Frontend:
                 effort, alias, reasoning_off if effort == "none" else None
             )
         # The text the model reads; the marks said how it encodes.
-        rendered = unquoted(rendered)
+        marked, rendered = rendered, unquoted(rendered)
         # Text a client sent encodes as no added token, so each pad among the
         # tokens is one the template wrote for an image.
         positions = []
@@ -1202,6 +1204,7 @@ class Frontend:
             # the answer, and it writes no reasoning before it.
             opening = self.chat_format.answer_opening
             rendered += opening
+            marked += opening
             added = self._tokenize(opening)
             tokens.extend(added)
             if generation_prompt_tokens:
@@ -1220,6 +1223,7 @@ class Frontend:
             video_urls if decode_videos else [],
             video_positions if decode_videos else [],
             answering,
+            marked,
         )
 
     def _reasoning_off(self, prompt, body):
@@ -1462,6 +1466,18 @@ class Frontend:
             image_source_bytes=sum(map(len, rendered.image_urls + rendered.video_urls)),
             tools_signature=tools_signature,
             generation_prompt_tokens=rendered.generation_prompt_tokens,
+            # A picture's placeholder is many tokens of a prompt and one of
+            # its text, so only a prompt of text alone keeps its reply.
+            keep_reply=(
+                None
+                if image_spans
+                else partial(
+                    self.prompt_tokenizer.keep_reply,
+                    rendered.marked,
+                    rendered.tokens,
+                    salt=options.cache_salt,
+                )
+            ),
             head_tokens=rendered.head_tokens,
             requested_max_new_tokens=requested,
         )

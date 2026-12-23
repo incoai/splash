@@ -329,8 +329,10 @@ class PassthroughStreamer:
         self.tokenizer = tokenizer
         self.callback = callback
         self.stop_sequence = None
+        self.token_ids = []
 
     def put_tokens(self, token_ids):
+        self.token_ids.extend(token_ids)
         text = self.tokenizer.decode(token_ids)
         if text:
             self.callback(text)

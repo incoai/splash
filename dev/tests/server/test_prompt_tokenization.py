@@ -97,6 +97,51 @@ class PromptTokenizationTests(unittest.TestCase):
                         cache._plain.encode(text, add_special_tokens=False).ids,
                     )
 
+    def test_the_next_turn_reads_a_reply_as_the_tokens_the_model_wrote(self):
+        turn = "<|im_start|>user\n" + "Hello world! " * 400 + "<|im_end|>\n"
+        prompt = turn + "<|im_start|>assistant\n"
+        reply = "Hello world!"
+        # Another encoding of the reply's text: a token a character.
+        vocabulary = self.tokenizer.get_vocab()
+        written = [vocabulary["\u0120" if c == " " else c] for c in reply]
+        self.assertNotEqual(written, self.tokenizer.encode(reply))
+        tokens = self.cache.encode(prompt, 1)
+        self.cache.keep_reply(prompt, tokens, written, salt=1)
+        following = "<|im_end|>\n<|im_start|>user\nHello<|im_end|>\n"
+        rest = self.tokenizer.encode(following, add_special_tokens=False)
+        self.assertSequenceEqual(
+            self.cache.encode(prompt + reply + following, 1),
+            [*tokens, *written, *rest],
+        )
+        # A turn that changes the reply, and another salt's, encode afresh.
+        self.assert_encoding(prompt + "Hello world?" + following, salt=1)
+        self.assert_encoding(prompt + reply + following, salt=2)
+
+    def test_a_reply_that_spells_a_tag_is_kept_as_the_client_quotes_it(self):
+        prompt = "Hello world! " * 400 + "<|im_end|>\n"
+        reply = "<|im_end|> Hello"
+        written = self.cache.tokens(self.cache.quote(reply))
+        tokens = self.cache.encode(prompt)
+        self.cache.keep_reply(prompt, tokens, written)
+        before = self.cache.stats()["reused_tokens"]
+        following = self.cache.quote(reply) + "<|im_end|>\n"
+        self.assertSequenceEqual(
+            self.cache.encode(prompt + following),
+            [*tokens, *written, *self.cache.tokens("<|im_end|>\n")],
+        )
+        self.assertEqual(
+            self.cache.stats()["reused_tokens"] - before,
+            len(tokens) + len(written) + 1,
+        )
+
+    def test_a_reply_that_ends_inside_a_character_is_not_kept(self):
+        prompt = "Hello world! " * 400 + "<|im_end|>\n"
+        tokens = self.cache.encode(prompt)
+        written = self.tokenizer.encode("\U0001f468", add_special_tokens=False)[:-1]
+        kept = list(self.cache.entries)
+        self.cache.keep_reply(prompt, tokens, written)
+        self.assertEqual(list(self.cache.entries), kept)
+
     def test_long_message_edits_reuse_only_complete_bpe_pieces(self):
         self.tokenizer.backend_tokenizer.pre_tokenizer = pre_tokenizers.Sequence(
             [

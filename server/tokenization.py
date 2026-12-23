@@ -534,6 +534,68 @@ class PromptTokenizer:
         tokens.extend(self.tokens(text[boundary:]))
         return tokens
 
+    def keep_reply(self, text, tokens, reply, salt=0):
+        """Keep the reply the model wrote to the rendered prompt `text`, whose
+        tokens are `tokens`, as the tokens `reply` it wrote, so the prompt of
+        the conversation's next turn reuses them as it reuses any prompt it
+        extends (encode). The same text often has another encoding: a model
+        may write " be" and "ach" where the tokenizer gives " beach". The
+        engine finds cached KV by its tokens, so a prompt that encodes the
+        reply afresh loses the KV from the first such word on, and the reply's
+        saved state with it: Qwen4 35B read 5 of 42 replies of about 1,700
+        tokens again. Nothing is kept of a reply that holds part of a
+        character, whose text is not its tokens' alone."""
+        if not self.enabled:
+            return
+        reply = list(reply)
+        if reply and reply[-1] == self.marker_id:
+            reply.pop()
+        if not reply or self.marker_id in reply:
+            return
+        spelled = {token: content for content, token in self.added.items()}
+        parts, run = [], []
+        for token in reply:
+            if token in spelled:
+                parts += [self._written(run), spelled[token]]
+                run = []
+            else:
+                run.append(token)
+        written = "".join([*parts, self._written(run)])
+        if "\ufffd" in written:
+            return
+        boundary = text.rfind(self.marker) + len(self.marker)
+        prefix = text + written + self.marker
+        if boundary < len(self.marker) or len(prefix) < self.MIN_PREFIX_CHARS:
+            return
+        kept = array("I", tokens)
+        kept.extend(reply)
+        kept.append(self.marker_id)
+        with self.lock:
+            # The prompt's own message ends, where it is still cached.
+            _, char_ends, token_ends = self.entries.get((salt, text[:boundary])) or (
+                None,
+                array("Q"),
+                array("Q"),
+            )
+            entry = (
+                kept,
+                char_ends + array("Q", [len(prefix)]),
+                token_ends + array("Q", [len(kept)]),
+            )
+            size = sys.getsizeof(prefix) + sys.getsizeof(entry)
+            size += sum(map(sys.getsizeof, entry))
+            if size <= self.entries.budget_bytes:
+                self.entries.pop((salt, text[:boundary]))
+                self.entries.put((salt, prefix), entry, size)
+
+    def _written(self, run):
+        """The text of a run of ordinary tokens as a client sends it back."""
+        return self.quote(
+            self.tokenizer.decode(
+                run, skip_special_tokens=False, clean_up_tokenization_spaces=False
+            )
+        )
+
     def split(self, text):
         """`text` cut just past its last marker where the tokenizer splits it
         there: the tokens before the cut, and the text after it, which
