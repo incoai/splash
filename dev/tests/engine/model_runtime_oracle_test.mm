@@ -5982,7 +5982,7 @@ void requireBudgetedCyclesAreWellFormed(model::Runtime &executor, kv::PageStorag
     begin(lane);
   }
   // A target whose experts stream measures no table: its rows are cut at the floor of a cost line, fed here as the
-  // runtime feeds its own.
+  // runtime feeds its own. Another routed target's are cut at its costs' floor (StepCosts::floored).
   const std::array<uint32_t, 1> anyClasses{1};
   model::CostLine line(executor.commandLimits().lanes, anyClasses);
   uint32_t floored = 0, short_ = 0;
@@ -5991,8 +5991,9 @@ void requireBudgetedCyclesAreWellFormed(model::Runtime &executor, kv::PageStorag
         model::RuntimeInstrumentation::takeStepChoices(executor);
     for (const model::RuntimeInstrumentation::StepChoice &choice : choices) {
       if (!streamed) {
-        require(choice.floor == 0.0 && choice.sampleMilliseconds == 0.0,
-                "a target whose experts do not stream took a cycle's rows at a floor");
+        require(choice.sampleMilliseconds == 0.0 && choice.verified <= choice.rows,
+                "a target whose experts do not stream gave a cost line a sample, or verified past its step");
+        require(routed ? choice.floor >= 0.0 : choice.floor == 0.0, "a dense target took a cycle's rows at a floor");
         continue;
       }
       require(choice.rows >= choice.lanes && choice.rows <= choice.lanes * choice.laneCap && choice.cost == 0.0 &&

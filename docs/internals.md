@@ -787,7 +787,9 @@ from the line between the classes about it (Apple9's staged rows,
 measures each class of 32 rows past 64, whose halves of the prefill tile those
 compute), plus, for
 each of the step's passes over a thousand tokens of a lane's history, the
-cost k its cycles fit (`model::StepCosts::observeContext`), and, while a
+cost k its cycles fit (`model::StepCosts::observeContext`), a MoE target's
+filled to its class's last row at a floor that the device applies after the
+draft (`model::StepCosts::floored`), and, while a
 prefill of the cycle's priority waits, among the T whose cost
 is within G, the decode gap target (`SchedulerConfig::decodeGapMilliseconds`,
 `BatchPlan::cycleBoundMilliseconds`), or a row a lane where no more rows are;
