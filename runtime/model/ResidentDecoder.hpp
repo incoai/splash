@@ -24,8 +24,9 @@ public:
   static uint64_t minimumExpertMemoryBytes() noexcept { return NemoChonk::minimumExpertMemoryBytes(); }
   static uint64_t totalExpertMemoryBytes() noexcept { return NemoChonk::totalExpertMemoryBytes(); }
   static uint64_t nonExpertBytes(uint32_t context, uint32_t lanes = 1, bool quantizeTrunk = false,
-                                 bool externalDraft = false, uint32_t imagePatches = 0) {
-    return NemoChonk::nonExpertBytes(context, lanes, quantizeTrunk, externalDraft, imagePatches);
+                                 bool externalDraft = false, uint32_t imagePatches = 0,
+                                 bool streamedExperts = false) {
+    return NemoChonk::nonExpertBytes(context, lanes, quantizeTrunk, externalDraft, imagePatches, streamedExperts);
   }
   static uint64_t requiredBytes(uint32_t context, uint32_t lanes = 1, bool quantizeTrunk = false,
                                 uint64_t expertMemoryBytes = 0, bool externalDraft = false, uint32_t imagePatches = 0);

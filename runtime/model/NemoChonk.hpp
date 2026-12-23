@@ -81,6 +81,7 @@ public:
   static constexpr bool imageRowSeparators = true;
   static constexpr uint32_t imagePatchPixels = 14;
   static constexpr uint32_t expertLayers = 29;
+  static constexpr uint32_t streamedPrefillGroupChunks = 4;
   static bool isResidentRoot(const std::filesystem::path &root);
   static bool trunkIsQ8(const std::filesystem::path &directory);
   static void inspect(const std::filesystem::path &directory, bool vision);
@@ -91,14 +92,15 @@ public:
   static uint64_t minimumExpertMemoryBytes() noexcept;
   static uint64_t totalExpertMemoryBytes() noexcept;
   static uint64_t nonExpertBytes(uint32_t context, uint32_t lanes = 1, bool quantizeTrunk = false,
-                                 bool externalDraft = false, uint32_t imagePatches = 0);
+                                 bool externalDraft = false, uint32_t imagePatches = 0,
+                                 bool streamedExperts = false);
   static uint64_t requiredBytes(uint32_t context, uint32_t lanes = 1, bool quantizeTrunk = false,
                                 uint64_t expertMemoryBytes = 0, bool externalDraft = false, uint32_t imagePatches = 0);
   static std::vector<uint32_t> dflashPrefillWarmupRows(const DeviceCapabilities &device, uint32_t maxRows);
   NemoChonk(metal::MetalBackend &backend, const std::filesystem::path &directory, uint32_t context, uint32_t chunk,
             uint32_t imagePatches = 0, uint32_t lanes = 1, bool quantizeTrunk = false,
             NemoExpertStreaming expertStreaming = {},
-            std::optional<std::filesystem::path> draftDirectory = std::nullopt);
+            std::optional<std::filesystem::path> draftDirectory = std::nullopt, uint32_t prefillChunks = 1);
   ~NemoChonk();
   void preparePipelines();
   WeightMemory &weightMemory() noexcept;

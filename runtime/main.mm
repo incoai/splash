@@ -369,7 +369,7 @@ int serveResident(engine::RuntimeBootstrapConfig config, engine::FdTransport &tr
     case StreamedSetting::Mode::Auto:
       if (residentBytes > budget) {
         const uint64_t nonExpert =
-            ResidentModel::nonExpertBytes(context, lanes, q8Trunk, externalDraft, core.maxImagePatches);
+            ResidentModel::nonExpertBytes(context, lanes, q8Trunk, externalDraft, core.maxImagePatches, true);
         if (budget < nonExpert + minExperts)
           throw UsageError("resident target needs at least " + std::to_string((nonExpert + minExperts) >> 20) +
                            " MiB with streamed experts (budget " + std::to_string(budget >> 20) + " MiB)");

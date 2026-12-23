@@ -59,7 +59,8 @@ public:
   virtual ~LatentExpertStream() = default;
   virtual void addLoad(metal::CommandGraph &graph, uint32_t layer, uint32_t rows, bool isPrefill,
                        const metal::MetalBuffer &routes, const metal::MetalBuffer &tileDescs,
-                       const std::function<void()> &beside = {}) const = 0;
+                       const std::function<void()> &beside = {}, bool groupContinue = false,
+                       uint32_t groupRows = 0) const = 0;
   [[nodiscard]] virtual metal::MetalBuffer slotTable(uint32_t layer) const = 0;
   [[nodiscard]] virtual std::shared_ptr<const std::vector<metal::MetalBuffer>> liveChunks() const = 0;
 };

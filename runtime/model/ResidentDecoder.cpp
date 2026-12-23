@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <deque>
 #include <numeric>
 #include <random>
 
@@ -18,12 +19,78 @@ constexpr uint32_t kStreamedRows = 4096;
 constexpr uint32_t kEnd = 2, kTools = 5, kCall = 9, kArgs = 32, kThink = 34, kEndThink = 35;
 constexpr uint32_t kText = NemoChonk::firstTextToken;
 
+uint32_t prefillChunkRows(uint32_t context, bool streamedExperts) noexcept {
+  return std::clamp(context, 32u, streamedExperts ? kStreamedRows : kRows);
+}
+
+uint32_t prefillGroupChunks(uint32_t context, bool streamedExperts) noexcept {
+  if (!streamedExperts) return 1u;
+  const uint32_t chunk = prefillChunkRows(context, true);
+  return std::max<uint32_t>(
+      1u, std::min<uint32_t>(NemoChonk::streamedPrefillGroupChunks, (context + chunk - 1u) / chunk));
+}
+
+uint32_t prefillCommandRows(uint32_t context, bool streamedExperts) noexcept {
+  const uint32_t chunk = prefillChunkRows(context, streamedExperts);
+  const uint32_t groups = prefillGroupChunks(context, streamedExperts);
+  return std::max(chunk, std::min<uint32_t>(context, chunk * groups));
+}
+
 class Step final : public ModelBatchTicket {
 public:
-  explicit Step(size_t count, ModelTelemetry &metrics) : telemetry(metrics), results(count) {}
-  bool ready() const noexcept override { return !command || command->ready(); }
+  struct Stage final {
+    std::function<metal::CommandTicket(metal::CommandCompletion)> start;
+    std::function<void(std::vector<ModelStepResult> &)> complete;
+  };
+
+  explicit Step(size_t count, ModelTelemetry &metrics, std::function<void()> completion = {})
+      : telemetry(metrics), results(count), wake(std::move(completion)) {}
+
+  void startNextStage() {
+    if (stages.empty()) return;
+    Stage next = std::move(stages.front());
+    stages.pop_front();
+    activeComplete = std::move(next.complete);
+    auto notifier = stages.empty() ? std::move(wake) : wake;
+    command = next.start(std::move(notifier));
+  }
+
+  void advance() override {
+    while (command && command->ready() && !stages.empty()) {
+      extraGpuSeconds += command->wait().gpuSeconds;
+      command.reset();
+      if (activeComplete) {
+        auto fn = std::move(activeComplete);
+        activeComplete = {};
+        fn(results);
+      }
+      startNextStage();
+    }
+  }
+
+  bool ready() const noexcept override { return stages.empty() && (!command || command->ready()); }
+
   std::vector<ModelStepResult> wait() override {
+    while (!stages.empty()) {
+      if (command) {
+        extraGpuSeconds += command->wait().gpuSeconds;
+        command.reset();
+      }
+      if (activeComplete) {
+        auto fn = std::move(activeComplete);
+        activeComplete = {};
+        fn(results);
+      }
+      startNextStage();
+    }
+    const bool hadCommand = hadAnyCommand || command.has_value();
     const double gpu = extraGpuSeconds + (command ? command->wait().gpuSeconds : 0);
+    command.reset();
+    if (activeComplete) {
+      auto fn = std::move(activeComplete);
+      activeComplete = {};
+      fn(results);
+    }
     if (finish) finish(results);
     timing.wallMilliseconds = awakeMilliseconds() - started;
     uint64_t consumed = 0;
@@ -32,7 +99,7 @@ public:
       telemetry.targetPrefillRows += consumed;
       telemetry.totalPrefillGpuSeconds += telemetry.lastPrefillGpuSeconds = gpu;
       telemetry.totalPrefillWallSeconds += telemetry.lastPrefillWallSeconds = timing.wallMilliseconds / 1000;
-    } else if (command) {
+    } else if (hadCommand) {
       telemetry.totalDecodeGpuSeconds += telemetry.lastDecodeGpuSeconds = gpu;
       telemetry.totalDecodeWallSeconds += telemetry.lastDecodeWallSeconds = timing.wallMilliseconds / 1000;
     }
@@ -43,10 +110,16 @@ public:
   ModelTelemetry &telemetry;
   double started = awakeMilliseconds();
   double extraGpuSeconds = 0;
+  bool hadAnyCommand = false;
   CommandSample timing;
-  std::optional<metal::CommandTicket> command;
   std::vector<ModelStepResult> results;
+  std::function<void()> wake;
+  std::deque<Stage> stages;
+  std::function<void(std::vector<ModelStepResult> &)> activeComplete;
   std::function<void(std::vector<ModelStepResult> &)> finish;
+  // Declared last so dropping an unconsumed ticket waits for Metal before
+  // releasing stage closures, captured slots, or results.
+  std::optional<metal::CommandTicket> command;
 };
 
 struct NemoStateSlot final {
@@ -487,12 +560,13 @@ ResidentDecoder::ResidentDecoder(metal::MetalBackend &backend, const std::filesy
                                  NemoExpertStreaming expertStreaming,
                                  std::optional<std::filesystem::path> draftDirectory)
     : lanes_(lanes),
-      commandRows_(std::clamp(context, 32u, expertStreaming.memoryBytes ? kStreamedRows : kRows)),
+      commandRows_(prefillCommandRows(context, expertStreaming.memoryBytes != 0)),
       pages_(NemoChonk::poolPageCount(context, lanes)),
       maxCachedStates_(std::max<uint32_t>(8u, lanes * 2u)),
       liveStates_(std::make_shared<std::atomic<uint32_t>>(0)),
-      model_(backend, directory, context, commandRows_, imagePatches, lanes, quantizeTrunk, expertStreaming,
-             std::move(draftDirectory)),
+      model_(backend, directory, context, prefillChunkRows(context, expertStreaming.memoryBytes != 0), imagePatches,
+             lanes, quantizeTrunk, expertStreaming, std::move(draftDirectory),
+             prefillGroupChunks(context, expertStreaming.memoryBytes != 0)),
       laneOwner_(lanes) {
   telemetry_.visionArenaBytes = model_.visionArenaBytes();
 }
@@ -638,38 +712,72 @@ std::unique_ptr<ModelBatchTicket> ResidentDecoder::submit(const BatchPlan &plan,
       throw std::logic_error("unexpected target sequence position");
     seenLanes |= 1u << *it->second->lane;
   }
-  auto step = std::make_unique<Step>(items.size(), telemetry_);
+  auto step = std::make_unique<Step>(items.size(), telemetry_, completion);
   for (size_t i = 0; i < items.size(); ++i) step->results[i].requestId = items[i].requestId;
 
   if (plan.kind == WorkKind::Prefill) {
-    struct PrefillEntry {
+    struct StageLane {
       size_t resultIndex;
       uint64_t requestId;
       uint32_t lane;
+      std::vector<uint32_t> tokens;
+      std::vector<uint32_t> pages;
       bool last;
-      std::vector<std::shared_ptr<const CompositeState>> captured;
-      std::shared_ptr<NemoStateSlot> endSlot;
+      std::shared_ptr<NemoStateSlot> captureSlot;
     };
     std::vector<PrefillLane> workLanes;
     workLanes.reserve(items.size());
     std::vector<uint32_t> cursor(items.size(), 0);
     std::vector<size_t> capIdx(items.size(), 0);
-    std::vector<std::vector<std::shared_ptr<const CompositeState>>> captured(items.size());
     for (size_t i = 0; i < items.size(); ++i) {
       const auto &item = items[i];
       auto &s = *sequences_.at(item.requestId);
       const uint32_t lane = *s.lane;
       step->results[i].consumedPromptTokens = item.tokenCount;
+      step->results[i].capturedStates.reserve(item.stateCaptures.size());
       workLanes.push_back({model_.length(lane), item.tokenCount, 0});
-      captured[i].reserve(item.stateCaptures.size());
     }
     step->timing.work = prefillWork(workLanes, 0, 1);
 
-    // Flush any mid-chunk state capture boundaries synchronously before
-    // submitting the final tail asynchronously.
+    auto enqueueStage = [&](std::vector<StageLane> lanesInStage, bool finalStage) {
+      auto sharedLanes = std::make_shared<std::vector<StageLane>>(std::move(lanesInStage));
+      step->stages.push_back(Step::Stage{
+          .start =
+              [this, sharedLanes](metal::CommandCompletion stageCompletion) {
+                std::vector<NemoChonk::LaneSubmit> batch;
+                batch.reserve(sharedLanes->size());
+                for (const auto &entry : *sharedLanes) {
+                  batch.push_back({entry.lane, entry.tokens, entry.last, entry.pages, 0u, {}});
+                }
+                return model_.submitBatch(batch, std::move(stageCompletion), NemoChonk::Phase::Prefill);
+              },
+          .complete =
+              [this, sharedLanes, finalStage](std::vector<ModelStepResult> &results) {
+                for (auto &entry : *sharedLanes) {
+                  model_.finishStep(entry.lane);
+                  auto &r = results[entry.resultIndex];
+                  if (entry.captureSlot) {
+                    model_.captureState(entry.lane, entry.captureSlot->bytes);
+                    r.capturedStates.push_back(std::make_shared<NemoCompositeState>(std::move(entry.captureSlot)));
+                  }
+                  if (finalStage && entry.last) {
+                    auto &s = *sequences_.at(entry.requestId);
+                    if (!s.scoreTokens.empty()) {
+                      const auto rowLogits = model_.logits(entry.lane);
+                      for (auto token : s.scoreTokens) r.scoreLogits.push_back(rowLogits[token]);
+                      r.finished = true;
+                    }
+                  }
+                }
+              },
+      });
+    };
+
+    // Enqueue any mid-command state capture boundaries as async stages so the
+    // native event loop stays responsive to status probes throughout long
+    // streamed prefill commands.
     for (;;) {
-      std::vector<NemoChonk::LaneSubmit> subBatch;
-      std::vector<std::pair<size_t, std::shared_ptr<NemoStateSlot>>> subCaps;
+      std::vector<StageLane> subLanes;
       for (size_t i = 0; i < items.size(); ++i) {
         const auto &item = items[i];
         const uint32_t endPos = item.logicalPosition + item.tokenCount;
@@ -680,33 +788,24 @@ std::unique_ptr<ModelBatchTicket> ResidentDecoder::submit(const BatchPlan &plan,
         const auto *res = dynamic_cast<const NemoStateReservation *>(cap.reservation.get());
         if (!res) throw std::logic_error("invalid resident state reservation");
         const uint32_t lane = *sequences_.at(item.requestId)->lane;
-        subBatch.push_back(
-            {lane, item.inputTokens.subspan(cursor[i], targetOff - cursor[i]), false, item.pageTable, 0u, {}});
-        subCaps.emplace_back(i, res->slot);
+        const auto slice = item.inputTokens.subspan(cursor[i], targetOff - cursor[i]);
+        subLanes.push_back({i, item.requestId, lane, std::vector<uint32_t>(slice.begin(), slice.end()),
+                            std::vector<uint32_t>(item.pageTable.begin(), item.pageTable.end()), false, res->slot});
         cursor[i] = targetOff;
         ++capIdx[i];
       }
-      if (subBatch.empty()) break;
-      const auto done = model_.submitBatch(subBatch, {}, NemoChonk::Phase::Prefill).wait();
-      step->extraGpuSeconds += done.gpuSeconds;
-      for (const auto &[idx, slot] : subCaps) {
-        const uint32_t lane = *sequences_.at(items[idx].requestId)->lane;
-        model_.finishStep(lane);
-        model_.captureState(lane, slot->bytes);
-        captured[idx].push_back(std::make_shared<NemoCompositeState>(slot));
-      }
+      if (subLanes.empty()) break;
+      enqueueStage(std::move(subLanes), false);
     }
 
-    std::vector<NemoChonk::LaneSubmit> batch;
-    std::vector<PrefillEntry> entries;
-    batch.reserve(items.size());
-    entries.reserve(items.size());
+    std::vector<StageLane> finalLanes;
+    finalLanes.reserve(items.size());
     for (size_t i = 0; i < items.size(); ++i) {
       const auto &item = items[i];
       auto &s = *sequences_.at(item.requestId);
       const uint32_t lane = *s.lane;
       const uint32_t remaining = item.tokenCount - cursor[i];
-      const bool last = model_.length(lane) + remaining == s.prefill;
+      const bool last = item.logicalPosition + item.tokenCount == s.prefill;
       std::shared_ptr<NemoStateSlot> endSlot;
       if (capIdx[i] < item.stateCaptures.size()) {
         const auto &cap = item.stateCaptures[capIdx[i]];
@@ -716,29 +815,16 @@ std::unique_ptr<ModelBatchTicket> ResidentDecoder::submit(const BatchPlan &plan,
         if (!res) throw std::logic_error("invalid resident state reservation");
         endSlot = res->slot;
       }
-      batch.push_back({lane, item.inputTokens.subspan(cursor[i], remaining), last, item.pageTable, 0u, {}});
-      entries.push_back({i, item.requestId, lane, last, std::move(captured[i]), std::move(endSlot)});
+      const auto slice = item.inputTokens.subspan(cursor[i], remaining);
+      finalLanes.push_back({i, item.requestId, lane, std::vector<uint32_t>(slice.begin(), slice.end()),
+                            std::vector<uint32_t>(item.pageTable.begin(), item.pageTable.end()), last,
+                            std::move(endSlot)});
       if (last && s.scoreTokens.empty() && s.constrained && s.mask.empty())
         step->results[i].nextDecodeStage = DecodeStage::ApplyInitialMask;
     }
-    step->command = model_.submitBatch(batch, std::move(completion), NemoChonk::Phase::Prefill);
-    step->finish = [this, entries = std::move(entries)](std::vector<ModelStepResult> &results) mutable {
-      for (auto &e : entries) {
-        model_.finishStep(e.lane);
-        if (e.endSlot) {
-          model_.captureState(e.lane, e.endSlot->bytes);
-          e.captured.push_back(std::make_shared<NemoCompositeState>(std::move(e.endSlot)));
-        }
-        auto &r = results[e.resultIndex];
-        r.capturedStates = std::move(e.captured);
-        auto &s = *sequences_.at(e.requestId);
-        if (e.last && !s.scoreTokens.empty()) {
-          const auto rowLogits = model_.logits(e.lane);
-          for (auto token : s.scoreTokens) r.scoreLogits.push_back(rowLogits[token]);
-          r.finished = true;
-        }
-      }
-    };
+    enqueueStage(std::move(finalLanes), true);
+    step->hadAnyCommand = true;
+    step->startNextStage();
     return step;
   }
 

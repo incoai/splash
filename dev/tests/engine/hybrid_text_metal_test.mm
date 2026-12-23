@@ -11,9 +11,11 @@
 #include "ops/ExecutionPlans.hpp"
 #include "ops/HybridText.hpp"
 #include "ops/Pixtral.hpp"
+#include "ops/RowCopy.hpp"
 #include "ops/SparseSelect.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstring>
@@ -23,6 +25,7 @@
 #include <numeric>
 #include <random>
 #include <set>
+#include <thread>
 #include <unistd.h>
 
 namespace {
@@ -1390,10 +1393,14 @@ void streamedExperts(MetalBackend &backend) {
   for (uint32_t e = 0; e < LATENT_EXPERTS; ++e) biasRestricted[e] = e < 16u ? (0.05F * float(e)) : -1e4F;
   const auto biasAll = sharedBuffer(backend, LATENT_EXPERTS * 4u);
   std::fill_n(static_cast<float *>(biasAll.contents()), LATENT_EXPERTS, 0.0F);
+  const auto biasExtra = sharedBuffer(backend, LATENT_EXPERTS * 4u);
+  auto *biasExtraPtr = static_cast<float *>(biasExtra.contents());
+  for (uint32_t e = 0; e < LATENT_EXPERTS; ++e) biasExtraPtr[e] = e < 17u ? (0.05F * float(e)) : -1e4F;
 
   std::vector<uint16_t> refL0R1(1u * WIDE_WIDTH);
   std::vector<uint16_t> refL0R4(4u * WIDE_WIDTH);
   std::vector<uint16_t> refL0R131(131u * WIDE_WIDTH);
+  std::vector<uint16_t> refL0R131Extra(131u * WIDE_WIDTH);
   std::vector<uint16_t> refL1R4(4u * WIDE_WIDTH);
   std::vector<uint16_t> refL1R131All(131u * WIDE_WIDTH);
   std::vector<uint16_t> refL1R256(256u * WIDE_WIDTH);
@@ -1432,6 +1439,7 @@ void streamedExperts(MetalBackend &backend) {
     runResident(1, wBase.bias, refL0R1);
     runResident(4, wBase.bias, refL0R4);
     runResident(131, wBase.bias, refL0R131);
+    runResident(131, biasExtra, refL0R131Extra);
     populateLayer(1);
     runResident(4, wBase.bias, refL1R4);
     runResident(131, biasAll, refL1R131All);
@@ -1634,20 +1642,67 @@ void streamedExperts(MetalBackend &backend) {
     runGgufStreamed(1, 4, false, wBase.bias, refL1R4, "GGUF streamed layer-1 differs from resident");
   }
 
-  // G. Repeat a restricted layer with its 16 candidates already resident.
-  // Read-ahead must avoid the other 496 even with room for all of them.
+  // G. Layer-major groupContinue: keep layer+1 read-ahead alive across a
+  // continuation chunk even when that chunk triggers a demand miss, and keep
+  // layer-0/layer-1 outputs bit-exact.
   auto regrow = [&] {
     require(bool(store.growTowardCap(splash::metal::admittedWithin)) &&
                 bool(store.growTowardCap(splash::metal::admittedWithin)),
             "regrow after restore failed");
   };
-  regrow();
+  {
+    store.release();
+    require(store.restore(splash::metal::admittedWithin), "store restore for groupContinue failed");
+    regrow();
+    const auto beforeStats = store.stats();
+    splash::ops::LatentWeights w0 = wBase, w0Extra = wBase, w1 = wBase;
+    w0.stream = w0Extra.stream = w1.stream = &store;
+    w0.streamLayer = w0Extra.streamLayer = 0;
+    w1.streamLayer = 1;
+    w0Extra.bias = biasExtra;
+    const auto savedL0C1 = sharedBuffer(backend, 131u * WIDE_WIDTH * 2u);
+    std::memcpy(ht.shortcut.contents(), inShortcut.contents(), uint64_t{256} * WIDE_WIDTH * 2u);
+    std::memcpy(ht.input.contents(), inDense.contents(), uint64_t{256} * WIDE_WIDTH * 2u);
+    CommandGraph g;
+    // Layer 0 chunk 0 starts layer 1 read-ahead.
+    ht.routedPrepare(g, w0, 256);
+    store.addLoad(g, 0, 256, true, ht.routesBuffer(), ht.tileDescsBuffer(),
+                  [&] { ht.dense(g, denseUp, denseDown, 256); }, false, 387u);
+    ht.routedExecute(g, w0, 256);
+    // Layer 0 chunk 1 (groupContinue=true) adds expert 16 (demand miss) while layer 1 read-ahead stays active.
+    ht.routedPrepare(g, w0Extra, 131);
+    store.addLoad(g, 0, 131, true, ht.routesBuffer(), ht.tileDescsBuffer(),
+                  [&] { ht.dense(g, denseUp, denseDown, 131); }, true, 387u);
+    ht.routedExecute(g, w0Extra, 131);
+    splash::ops::RowCopy::add(g, ht.update, {0u, WIDE_WIDTH, 0u}, savedL0C1, {0u, WIDE_WIDTH, 0u}, 131u, WIDE_WIDTH);
+    // Layer 1 chunk 0 consumes the preserved read-ahead; chunk 1 reuses resident slots.
+    ht.routedPrepare(g, w1, 256);
+    store.addLoad(g, 1, 256, true, ht.routesBuffer(), ht.tileDescsBuffer(),
+                  [&] { ht.dense(g, denseUp, denseDown, 256); }, false, 260u);
+    ht.routedExecute(g, w1, 256);
+    ht.routedPrepare(g, w1, 4);
+    store.addLoad(g, 1, 4, true, ht.routesBuffer(), ht.tileDescsBuffer(),
+                  [&] { ht.dense(g, denseUp, denseDown, 4); }, true, 260u);
+    ht.routedExecute(g, w1, 4);
+    static_cast<void>(backend.submitCommandAsync(g.command()).wait());
+    require(!std::memcmp(refL0R131Extra.data(), savedL0C1.contents(), refL0R131Extra.size() * 2u),
+            "groupContinue layer-0 continuation chunk output differs from resident");
+    require(!std::memcmp(refL1R4.data(), ht.update.contents(), refL1R4.size() * 2u),
+            "groupContinue layer-1 continuation chunk output differs from resident");
+    const auto afterStats = store.stats();
+    require(afterStats.uses[0].readAhead > beforeStats.uses[0].readAhead &&
+                afterStats.uses[0].prefetched > beforeStats.uses[0].prefetched,
+            "layer+1 read-ahead did not survive groupContinue demand miss");
+  }
+
+  // H. Repeat a restricted layer with its 16 candidates already resident.
+  // Read-ahead must avoid the other 496 even with room for all of them.
   runStreamed(1, 256, true, wBase.bias, refL1R256, "warm layer-1 reload failed");
   const auto ahead = store.stats().uses[0].readAhead;
   runPrefetch();
   require(store.stats().uses[0].readAhead == ahead, "read-ahead fetched unused experts for a repeated layer");
 
-  // H. Layer 0 is warm. Layer 1 is served entirely by read-ahead, so
+  // I. Layer 0 is warm. Layer 1 is served entirely by read-ahead, so
   // there is no demand batch to catch a changed backing file.
   store.release();
   require(store.restore(splash::metal::admittedWithin), "second store restore failed");
@@ -1795,6 +1850,110 @@ void verifyMixedBatch(MetalBackend &backend, const std::filesystem::path &direct
     for (size_t i = 0; i < expected.size(); ++i)
       require(actual[i] == expected[i], "prefix KV was corrupted across idle weight release");
   }
+
+  // Layer-major multi-chunk prefill (prefillChunks=3, capacity=16) must match
+  // sequential single-chunk prefill bit-exact on logits, MTP continuation, and
+  // multi-lane chunk splits.
+  {
+    NemoChonk grouped(backend, directory, 256, rows, 0, 2, true, {expertBytes, expertBytes}, std::nullopt, 3u);
+    grouped.preparePipelines();
+    const uint32_t pages0[] = {0, 1, 2};
+    const uint32_t pages1[] = {3, 4, 5};
+    std::vector<uint32_t> prompt40(40u);
+    for (uint32_t i = 0; i < 40u; ++i) prompt40[i] = 1024u + (i * 17u) % 2000u;
+
+    // 1. Reference: sequential single-chunk prefill (16 + 16 + 8) on lane 0.
+    grouped.reset(true, 0);
+    for (uint32_t off = 0; off < 40u; off += rows) {
+      const uint32_t take = std::min(rows, 40u - off);
+      const NemoChonk::LaneSubmit sub{0, std::span(prompt40).subspan(off, take), off + take == 40u, pages0};
+      static_cast<void>(grouped.submitBatch({&sub, 1}, {}, NemoChonk::Phase::Prefill).wait());
+      grouped.finishStep(0, off + take == 40u);
+    }
+    const std::vector<float> refPrefillLogits(grouped.logits(0).begin(), grouped.logits(0).end());
+    NemoChonk::DraftOptions greedyOpts{};
+    greedyOpts.allowMask = TEXT_ALLOW_ALL;
+    const uint32_t contTok[] = {2048u};
+    const NemoChonk::LaneSubmit refDec{0, contTok, true, pages0, NemoChonk::predictionDepth, greedyOpts};
+    static_cast<void>(grouped.submitBatch({&refDec, 1}, {}, NemoChonk::Phase::Decode).wait());
+    std::array<uint32_t, NemoChonk::predictionDepth> refProps{};
+    for (uint32_t j = 0; j < NemoChonk::predictionDepth; ++j) refProps[j] = grouped.proposal(j, 0);
+    const uint32_t refVerified0 = grouped.verifiedArgmax(0, 0);
+    grouped.commit(0, 0, false);
+
+    // 2. Single-lane 3-chunk layer-major prefill (40 tokens in 1 command) on lane 1.
+    grouped.reset(true, 1);
+    const NemoChonk::LaneSubmit grpSub{1, prompt40, true, pages1};
+    static_cast<void>(grouped.submitBatch({&grpSub, 1}, {}, NemoChonk::Phase::Prefill).wait());
+    grouped.finishStep(1, true);
+    const auto grpLogits = grouped.logits(1);
+    for (size_t i = 0; i < refPrefillLogits.size(); ++i)
+      require(grpLogits[i] == refPrefillLogits[i], "layer-major multi-chunk prefill logits diverged from single-chunk");
+    const NemoChonk::LaneSubmit grpDec{1, contTok, true, pages1, NemoChonk::predictionDepth, greedyOpts};
+    static_cast<void>(grouped.submitBatch({&grpDec, 1}, {}, NemoChonk::Phase::Decode).wait());
+    for (uint32_t j = 0; j < NemoChonk::predictionDepth; ++j)
+      require(grouped.proposal(j, 1) == refProps[j], "layer-major multi-chunk MTP proposal diverged");
+    require(grouped.verifiedArgmax(0, 1) == refVerified0, "layer-major multi-chunk decode verified token diverged");
+    grouped.commit(0, 1, false);
+
+    // 3. Multi-lane layer-major prefill (20 + 20 tokens across 2 lanes, splitting chunk 1).
+    // Compare bit-exact against chunk-matched sequential multi-lane prefill (16, 4+12, 8)
+    // and check argmax/numerical agreement against single-lane prefill (16+4).
+    std::vector<uint32_t> prompt20(prompt40.begin(), prompt40.begin() + 20);
+    grouped.reset(true, 0);
+    for (uint32_t off = 0; off < 20u; off += rows) {
+      const uint32_t take = std::min(rows, 20u - off);
+      const NemoChonk::LaneSubmit sub{0, std::span(prompt20).subspan(off, take), off + take == 20u, pages0};
+      static_cast<void>(grouped.submitBatch({&sub, 1}, {}, NemoChonk::Phase::Prefill).wait());
+      grouped.finishStep(0, off + take == 20u);
+    }
+    const std::vector<float> refSingle20(grouped.logits(0).begin(), grouped.logits(0).end());
+    const size_t refSingleArgmax = static_cast<size_t>(
+        std::distance(refSingle20.begin(), std::ranges::max_element(refSingle20)));
+
+    // Sequential multi-lane reference with identical chunk geometry (16, 4+12, 8).
+    grouped.reset(true, 0);
+    grouped.reset(true, 1);
+    {
+      const NemoChonk::LaneSubmit c0{0, std::span(prompt20).subspan(0, 16), false, pages0};
+      static_cast<void>(grouped.submitBatch({&c0, 1}, {}, NemoChonk::Phase::Prefill).wait());
+      grouped.finishStep(0, false);
+      const std::array<NemoChonk::LaneSubmit, 2> c1{{
+          {0, std::span(prompt20).subspan(16, 4), true, pages0},
+          {1, std::span(prompt20).subspan(0, 12), false, pages1},
+      }};
+      static_cast<void>(grouped.submitBatch(c1, {}, NemoChonk::Phase::Prefill).wait());
+      grouped.finishStep(0, true);
+      grouped.finishStep(1, false);
+      const NemoChonk::LaneSubmit c2{1, std::span(prompt20).subspan(12, 8), true, pages1};
+      static_cast<void>(grouped.submitBatch({&c2, 1}, {}, NemoChonk::Phase::Prefill).wait());
+      grouped.finishStep(1, true);
+    }
+    const std::vector<float> refSeq0(grouped.logits(0).begin(), grouped.logits(0).end());
+    const std::vector<float> refSeq1(grouped.logits(1).begin(), grouped.logits(1).end());
+
+    grouped.reset(true, 0);
+    grouped.reset(true, 1);
+    const std::array<NemoChonk::LaneSubmit, 2> twoLane{{
+        {0, prompt20, true, pages0},
+        {1, prompt20, true, pages1},
+    }};
+    static_cast<void>(grouped.submitBatch(twoLane, {}, NemoChonk::Phase::Prefill).wait());
+    grouped.finishStep(0, true);
+    grouped.finishStep(1, true);
+    for (size_t i = 0; i < refSeq0.size(); ++i) {
+      require(grouped.logits(0)[i] == refSeq0[i] && grouped.logits(1)[i] == refSeq1[i],
+              "multi-lane layer-major prefill diverged from chunk-matched sequential prefill");
+    }
+    for (uint32_t lane : {0u, 1u}) {
+      const auto got = grouped.logits(lane);
+      const size_t gotArgmax = static_cast<size_t>(std::distance(got.begin(), std::ranges::max_element(got)));
+      require(gotArgmax == refSingleArgmax, "multi-lane layer-major prefill argmax diverged from single-lane");
+      float maxDiff = 0.0f;
+      for (size_t i = 0; i < got.size(); ++i) maxDiff = std::max(maxDiff, std::abs(got[i] - refSingle20[i]));
+      require(maxDiff < 0.5f, "multi-lane layer-major prefill logits drifted beyond BF16/m16 rounding tolerance");
+    }
+  }
 }
 
 // Lane 0 needs a two-token close while lane 1 can still draft.
@@ -1853,6 +2012,68 @@ void verifyThinkingBudget(MetalBackend &backend, const std::filesystem::path &di
   const auto end = std::ranges::find(output, close);
   require(end != output.end() && end - output.begin() <= budgets[1].tokens, "queued token exceeded thinking budget");
   for (const auto &item : items) decoder.end(item.requestId);
+
+  // Mid-command stateCaptures must advance asynchronously via ticket->advance()
+  // and produce a restorable prefix state matching direct prefill.
+  {
+    std::vector<uint32_t> prompt40(40u);
+    for (uint32_t i = 0; i < 40u; ++i) prompt40[i] = 1024u + (i * 13u) % 2000u;
+    const uint32_t p0[] = {0, 1};
+    const uint32_t p1[] = {2, 3};
+    const uint32_t scoreToks[] = {1024u, 2048u};
+    splash::ModelRequest req{};
+    req.id = 99;
+    req.prompt = prompt40;
+    req.maxNewTokens = 0;
+    req.scoreTokens = scoreToks;
+    require(decoder.begin(req).granted(), "async capture lane not admitted");
+    splash::metal::AllocationFailure refusal = splash::metal::AllocationFailure::None;
+    auto resv = decoder.reserveState(99, 32u, refusal);
+    require(resv != nullptr, "async capture reserveState failed");
+    splash::ModelBatchItem item{};
+    item.requestId = 99;
+    item.pageTable = p0;
+    item.inputTokens = prompt40;
+    item.tokenCount = 40u;
+    item.stateCaptures.push_back({32u, resv});
+    splash::BatchPlan capPlan{};
+    capPlan.kind = splash::WorkKind::Prefill;
+    std::atomic<uint32_t> wakes{0};
+    auto ticket = decoder.submit(capPlan, {&item, 1}, [&] { wakes.fetch_add(1, std::memory_order_relaxed); });
+    while (!ticket->ready()) {
+      ticket->advance();
+      std::this_thread::yield();
+    }
+    const auto capRes = ticket->wait();
+    require(capRes.size() == 1 && capRes[0].capturedStates.size() == 1 && capRes[0].scoreLogits.size() == 2 &&
+                wakes.load(std::memory_order_relaxed) >= 2u,
+            "async mid-command state capture did not run both stages cleanly");
+    const auto fullScores = capRes[0].scoreLogits;
+    const auto savedState = capRes[0].capturedStates[0];
+    decoder.end(99);
+
+    splash::ModelRequest req2{};
+    req2.id = 100;
+    req2.prompt = prompt40;
+    req2.maxNewTokens = 0;
+    req2.scoreTokens = scoreToks;
+    req2.restoredTokens = 32u;
+    require(decoder.begin(req2).granted(), "async capture restore lane not admitted");
+    static_cast<void>(decoder.allocateExtent(0, splash::kv::PageForm::Full));
+    decoder.copyPages(std::array<splash::kv::PageCopy, 1>{{{p0[0], p1[0]}}});
+    static_cast<void>(decoder.beginRestore(100, 32u, savedState, false, {}));
+    splash::ModelBatchItem tail{};
+    tail.requestId = 100;
+    tail.logicalPosition = 32u;
+    tail.pageTable = p1;
+    tail.inputTokens = std::span(prompt40).subspan(32u);
+    tail.tokenCount = 8u;
+    const auto tailRes = decoder.submit(capPlan, {&tail, 1}, {})->wait();
+    require(tailRes.size() == 1 && tailRes[0].scoreLogits == fullScores,
+            "restored mid-command state capture logits diverged from full prefill");
+    decoder.end(100);
+    decoder.releaseExtent(0);
+  }
 }
 
 // Verify external DFlash2 draft model wired into ResidentDecoder:
@@ -2023,6 +2244,54 @@ void verifyExternalDFlash(MetalBackend &backend, const std::filesystem::path &na
     dec.end(21);
     std::cout << "external DFlash2 parity + sampled + 2-lane passed (drafted=" << totalDrafted << ", sampledDrafted="
               << sampledDrafted << ", twoLaneDrafted=" << drafted2 << ")\n";
+  }
+
+  // 3. Layer-major 3-chunk prefill with external DFlash2 must match sequential
+  // single-chunk prefill bit-exact on target logits, DFlash2 proposals, and decode.
+  {
+    constexpr uint32_t kRows = 16;
+    const uint32_t pages0[] = {0, 1, 2, 3};
+    const uint32_t pages1[] = {4, 5, 6, 7};
+    NemoChonk grouped(backend, nanoDir, 256, kRows, 0, 2, true, {floor, floor}, draftDir, 3u);
+    grouped.preparePipelines();
+    std::vector<uint32_t> prompt40(40u);
+    for (uint32_t i = 0; i < 40u; ++i) prompt40[i] = prompt[i % prompt.size()];
+    NemoChonk::DraftOptions greedyOpts{};
+    greedyOpts.allowMask = TEXT_ALLOW_ALL;
+    const uint32_t anchor[] = {2048u};
+
+    grouped.reset(false, 0);
+    for (uint32_t off = 0; off < 40u; off += kRows) {
+      const uint32_t take = std::min(kRows, 40u - off);
+      const NemoChonk::LaneSubmit sub{0, std::span(prompt40).subspan(off, take), off + take == 40u, pages0};
+      static_cast<void>(grouped.submitBatch({&sub, 1}, {}, NemoChonk::Phase::Prefill).wait());
+      grouped.finishStep(0, off + take == 40u);
+    }
+    const std::vector<float> refLogits(grouped.logits(0).begin(), grouped.logits(0).end());
+    const NemoChonk::LaneSubmit refDec{0, anchor, true, pages0, 7u, greedyOpts};
+    static_cast<void>(grouped.submitBatch({&refDec, 1}, {}, NemoChonk::Phase::Decode).wait());
+    const uint32_t refPropCount = grouped.dflashProposalCount(0);
+    require(refPropCount > 0, "dflash sequential reference produced no proposals");
+    std::vector<uint32_t> refProps(refPropCount);
+    for (uint32_t j = 0; j < refPropCount; ++j) refProps[j] = grouped.proposal(j, 0);
+    const uint32_t refVer0 = grouped.verifiedArgmax(0, 0);
+    grouped.commit(0, 0, false);
+
+    grouped.reset(false, 1);
+    const NemoChonk::LaneSubmit grpSub{1, prompt40, true, pages1};
+    static_cast<void>(grouped.submitBatch({&grpSub, 1}, {}, NemoChonk::Phase::Prefill).wait());
+    grouped.finishStep(1, true);
+    const auto grpLogits = grouped.logits(1);
+    for (size_t i = 0; i < refLogits.size(); ++i)
+      require(grpLogits[i] == refLogits[i], "dflash layer-major prefill logits diverged from sequential");
+    const NemoChonk::LaneSubmit grpDec{1, anchor, true, pages1, 7u, greedyOpts};
+    static_cast<void>(grouped.submitBatch({&grpDec, 1}, {}, NemoChonk::Phase::Decode).wait());
+    require(grouped.dflashProposalCount(1) == refPropCount, "dflash layer-major proposal count diverged");
+    for (uint32_t j = 0; j < refPropCount; ++j)
+      require(grouped.proposal(j, 1) == refProps[j], "dflash layer-major proposal token diverged");
+    require(grouped.verifiedArgmax(0, 1) == refVer0, "dflash layer-major decode verified token diverged");
+    grouped.commit(0, 1, false);
+    std::cout << "external DFlash2 layer-major 3-chunk parity passed (proposals=" << refPropCount << ")\n";
   }
 }
 
@@ -2247,6 +2516,22 @@ void sizingAndStepScratch(MetalBackend &backend) {
   require(NemoChonk::requiredBytes(1048576u, 1u, false, 0u, false, 12100u) ==
               NemoChonk::nonExpertBytes(1048576u, 1u, false, false, 12100u) + NemoChonk::totalExpertMemoryBytes(),
           "resident requiredBytes diverged from nonExpertBytes + totalExpertMemoryBytes");
+  // Streamed prefill groups reserve (groupChunks - 1) extra FP32 wide-stream chunks.
+  constexpr uint64_t kStreamChunkBytes = 4096ULL * 3ULL * WIDE_WIDTH * 4ULL;
+  require(NemoChonk::nonExpertBytes(4096u, 1u, true, false, 0u, true) ==
+              NemoChonk::nonExpertBytes(4096u, 1u, true, false, 0u, false),
+          "4K context should reserve no extra streamed prefill chunk");
+  require(NemoChonk::nonExpertBytes(8192u, 1u, true, false, 0u, true) -
+                  NemoChonk::nonExpertBytes(8192u, 1u, true, false, 0u, false) ==
+              kStreamChunkBytes,
+          "8K streamed context extra prefill chunk bytes mismatch");
+  require(NemoChonk::nonExpertBytes(131072u, 1u, true, false, 0u, true) -
+                  NemoChonk::nonExpertBytes(131072u, 1u, true, false, 0u, false) ==
+              3ULL * kStreamChunkBytes,
+          "128K streamed context extra prefill chunk bytes mismatch");
+  require(NemoChonk::requiredBytes(131072u, 1u, true, NemoChonk::minimumExpertMemoryBytes(), false, 0u) ==
+              NemoChonk::nonExpertBytes(131072u, 1u, true, false, 0u, true) + NemoChonk::minimumExpertMemoryBytes(),
+          "streamed requiredBytes diverged from nonExpertBytes(..., streamedExperts=true)");
 
   // HybridText scratch buffers must release cleanly via StepScratch and restore constants intact.
   const uint64_t before = backend.memoryStats().allocatedBytes;
