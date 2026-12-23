@@ -617,6 +617,11 @@ struct LatentExpertStore::Impl final {
       } catch (...) {
         failure = "unknown SSD expert read failure";
       }
+      // The failed command's later passes still reach the GPU: they find no
+      // expert to run rather than the last pass's.
+      for (const auto &table : presentTables) std::fill_n(static_cast<uint32_t *>(table.contents()), LATENT_EXPERTS, kInvalidSlot);
+      for (const auto &table : lateTables) std::fill_n(static_cast<uint32_t *>(table.contents()), LATENT_EXPERTS, kInvalidSlot);
+      for (const auto &tiles : lateTiles) std::fill_n(static_cast<uint32_t *>(tiles.contents()), 8, 0u);
       publishStatsLocked();
       throw;
     }
