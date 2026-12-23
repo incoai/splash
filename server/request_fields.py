@@ -29,6 +29,7 @@ CHAT_GENERATION_FIELDS = (
     "seed",
     "priority",
     "cache_salt",
+    "cache_write",
 )
 
 
@@ -121,3 +122,12 @@ def cache_salt(body):
         salt.encode("utf-8", "surrogatepass"), digest_size=16, person=b"splash-salt"
     ).digest()
     return int.from_bytes(digest, "little")
+
+
+def cache_flags(body):
+    """The request flags its cache_write sets: READS_CACHE_ONLY for false. A
+    request writes the cache unless it says otherwise."""
+    writes = body.get("cache_write", True)
+    if not isinstance(writes, bool):
+        raise APIError(400, "cache_write must be a boolean")
+    return wire.RequestFlag(0) if writes else wire.RequestFlag.READS_CACHE_ONLY

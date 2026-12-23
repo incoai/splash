@@ -533,22 +533,37 @@ struct FlashNextGoverned {
 };
 
 // A lone 64K Resident lane at the engine's limit converts itself, its pages freeing more than the hot
-// block floor, and decodes its whole output.
+// block floor, and decodes its whole output. One that only reads the cache, the pages those of the prompt
+// it restored, fails there: converted, its writes would publish its blocks.
 void testALongDecodingLaneConvertsItselfAtTheWall() {
-  FlashNextGoverned lanes;
-  Spilling &spill = lanes.spill;
-  // 2,047 pages: one page's room left in its eighth extent.
-  spill.engine.submit(Spilling::prompt(1, 1, 2'046, 200));
-  spill.runUntil([&] { return spill.events.outputs.contains(1); }, "the lane did not decode");
-  require(kvMode(spill, 1) == KvMode::Resident, "the lane did not start Resident");
-  lanes.wall();
-  spill.runUntilIdle();
-  const SpillRequestsSnapshot counts = spill.engine.snapshot().spill;
-  require(spill.events.completedCount == 1 && spill.events.failures.empty() &&
-              spill.events.usage.at(1).second == 200,
-          "the lane did not decode its whole output");
-  require(counts.converted == 1 && spill.cache.spillSnapshot().spilledPages > 0,
-          "the lane did not convert itself at the wall");
+  for (const bool readOnly : {false, true}) {
+    FlashNextGoverned lanes;
+    Spilling &spill = lanes.spill;
+    if (readOnly) {
+      spill.engine.submit(Spilling::prompt(2, 1, 2'046, 1));
+      spill.runUntilIdle();
+    }
+    // 2,047 pages: one page's room left in its eighth extent.
+    EngineRequest value = Spilling::prompt(1, 1, 2'046, 200);
+    value.readsCacheOnly = readOnly;
+    spill.engine.submit(std::move(value));
+    spill.runUntil([&] { return spill.events.outputs.contains(1); }, "the lane did not decode");
+    require(kvMode(spill, 1) == KvMode::Resident, "the lane did not start Resident");
+    lanes.wall();
+    spill.runUntilIdle();
+    const SpillRequestsSnapshot counts = spill.engine.snapshot().spill;
+    if (readOnly) {
+      require(spill.events.starts.back() != 0 && !counts.converted && spill.tier.writes.empty() &&
+                  spill.events.failures == std::vector<std::string>{"capacity_exhausted"},
+              "a read-only lane converted itself at the wall, or restored no prompt to convert");
+      continue;
+    }
+    require(spill.events.completedCount == 1 && spill.events.failures.empty() &&
+                spill.events.usage.at(1).second == 200,
+            "the lane did not decode its whole output");
+    require(counts.converted == 1 && spill.cache.spillSnapshot().spilledPages > 0,
+            "the lane did not convert itself at the wall");
+  }
 }
 
 // A lone 64K prompt that starts Resident and meets the engine's limit at 56K tokens, its pages there
@@ -1270,15 +1285,16 @@ void testShortQuotaBoundsWaitsOrRefusesASpillStart() {
 
 // A start waiting for the SSD cache's quota holds back only the starts it leads that compete for
 // the quota (competesForQuota): a later Resident start it leads, whose chain has no unheld copies,
-// starts beside it.
+// starts beside it, and one that only reads the cache, which memory cannot hold, is refused at once.
 void testAQuotaWaitHoldsBackOnlyStartsCompetingForIt() {
   // The room beside the lanes holds 20 pages, so a projection past it spills;
   // one within a page stays Resident, and none fits the resident context
   // alone.
   Spilling spill(10, false, 0, KvCache::pageTokens, {4}, {}, {.limitBytes = 20 * 100});
-  const auto submit = [&](uint64_t id, uint32_t tokens, uint32_t output) {
+  const auto submit = [&](uint64_t id, uint32_t tokens, uint32_t output, bool readOnly = false) {
     EngineRequest value = request(id, std::vector<uint32_t>(tokens, static_cast<uint32_t>(id)));
     value.maxNewTokens = output;
+    value.readsCacheOnly = readOnly;
     spill.engine.submit(std::move(value));
   };
   const auto mode = [&](uint64_t id) {
@@ -1294,11 +1310,12 @@ void testAQuotaWaitHoldsBackOnlyStartsCompetingForIt() {
   submit(2, 8, 4000);
   spill.runUntil([&] { return spill.engine.resourceWaitSnapshot(spill.now).diskQuota == 1; },
                  "the second request did not wait for the quota");
-  // Both led by the second, the third Resident and the fourth Spill.
+  // All led by the second, the third Resident, the fourth Spill and the fifth read-only.
   std::vector<uint64_t> tried;
   spill.model.beginObserver = [&] { tried.push_back(spill.model.lastBeginId); };
   submit(3, 12, 1);
   submit(4, 12, 4000);
+  submit(5, 12, 4000, true);
   for (int step = 0; step < 5; ++step) {
     static_cast<void>(spill.engine.tick(spill.now++));
     spill.tier.complete();
@@ -1307,11 +1324,13 @@ void testAQuotaWaitHoldsBackOnlyStartsCompetingForIt() {
   require(mode(1) == KvMode::Spill && mode(2) == KvMode::Spill && std::ranges::find(tried, 3) != tried.end() &&
               std::ranges::find(tried, 4) == tried.end() && waits.diskQuota == 1 && waits.heldBehindRefusal == 1,
           "a start waiting for the quota held back a Resident start, or let a Spill start be tried");
+  require(spill.events.failures == std::vector<std::string>{"capacity_exhausted"},
+          "a start waiting for the quota held back a read-only one");
   spill.runUntilIdle();
   const auto started = [&](uint64_t id) {
     return std::ranges::find(spill.events.startIds, id) - spill.events.startIds.begin();
   };
-  require(spill.events.completedCount == 4 && spill.events.failedCount == 0 && started(3) < started(2) &&
+  require(spill.events.completedCount == 4 && spill.events.failedCount == 1 && started(3) < started(2) &&
               started(2) < started(4) && spill.committedSlots() == 0,
           "the starts did not run in the order the quota wait allows");
 }
@@ -1739,6 +1758,51 @@ void testAStartThatCannotSpillStartsResidentWhereMemoryHoldsIt() {
                     (closed ? counts.refusedClosed : counts.refusedQuota) == 1 && spill.model.prefillChunks[1] == 0,
                 "a start memory did not hold started" + when);
     }
+}
+
+// One that only reads the cache never spills, as a Spill lane's writes publish its blocks. Where any other spills
+// beside a lane, it waits for that lane and starts Resident; one that memory cannot hold is refused at its start for
+// memory, not for the SSD cache, which would take it.
+void testAReadOnlyRequestNeverSpills() {
+  for (const bool readOnly : {false, true}) {
+    Spilling spill(1024, false, 150 * 100, 0, {4}, {}, {.limitBytes = 200 * 100});
+    spill.engine.submit(Spilling::prompt(1, 1, 8, 32'768));
+    spill.runUntil([&] { return spill.events.outputs.contains(1); }, "the first request did not decode");
+    EngineRequest second = Spilling::prompt(2, 2, 4, 4'096);
+    second.readsCacheOnly = readOnly;
+    spill.engine.submit(std::move(second));
+    if (readOnly) {
+      spill.runUntil([&] { return spill.engine.resourceWaitSnapshot(spill.now).memory == 1; },
+                     "the read-only request did not wait for the lane");
+      spill.engine.cancel(1, 0.0);
+    }
+    spill.runUntil([&] { return spill.events.outputs[2].size() >= 64; }, "the second request did not decode");
+    require(spill.engine.snapshot().spill.spill == (readOnly ? 0u : 1u) && !spill.committedSlots() == readOnly,
+            std::string(readOnly ? "a read-only" : "an ordinary") + " request started in the wrong mode");
+    spill.engine.cancel(1, 0.0);
+    spill.engine.cancel(2, 0.0);
+    spill.runUntilIdle();
+  }
+  // Memory holds the prompt's 40 pages but not the token past them, the resident context 50 and the quota 1,024.
+  for (const bool readOnly : {false, true}) {
+    Spilling spill(1024, false, 0, 50 * KvCache::pageTokens, {4}, {}, {.limitBytes = Spilling::kGovernedLimitBytes},
+                   true);
+    spill.limit(spill.held() + 40 * 100);
+    EngineRequest value = Spilling::prompt(1, 1, 40, 64);
+    value.readsCacheOnly = readOnly;
+    spill.engine.submit(std::move(value));
+    spill.runUntilIdle();
+    const SpillRequestsSnapshot counts = spill.engine.snapshot().spill;
+    if (readOnly)
+      require(spill.events.failures == std::vector<std::string>{"capacity_exhausted"} &&
+                  spill.events.capacities.front().limit == CapacityLimit::Memory && !counts.refusedClosed &&
+                  spill.model.prefillChunks[1] == 0,
+              "a read-only request memory cannot hold was not refused for memory at its start" +
+                  failureDetail(spill.events));
+    else
+      require(spill.events.completedCount == 1 && counts.spill == 1,
+              "the SSD cache did not take the request" + failureDetail(spill.events));
+  }
 }
 
 // An image start whose images do not fit beside its prompt's KV in what the memory plan holds a lone
@@ -4939,6 +5003,7 @@ std::span<const test::TestCase> spillTests() {
       {"testASpillStartCountsTheCopiesItRestores", testASpillStartCountsTheCopiesItRestores},
       {"testAStartThatCannotSpillStartsResidentWhereMemoryHoldsIt",
        testAStartThatCannotSpillStartsResidentWhereMemoryHoldsIt},
+      {"testAReadOnlyRequestNeverSpills", testAReadOnlyRequestNeverSpills},
       {"testAnImageThatCannotFitBesideItsKvSpills", testAnImageThatCannotFitBesideItsKvSpills},
       {"testWriteBudgetRefusalSaysWhenToRetry", testWriteBudgetRefusalSaysWhenToRetry},
       {"testPrefillGroupsFollowIndexPages", testPrefillGroupsFollowIndexPages},

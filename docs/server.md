@@ -1420,7 +1420,8 @@ what memory holds, as a dense target's is.
   prompt's KV in what the memory plan holds one request ([memory and
   context](#memory-and-context)); any other spills. A request whose KV fits
   in the pages a spilling request keeps whole anyway keeps its KV in memory.
-  So does one that cannot spill, the SSD cache closed or its quota short,
+  So does one that cannot spill, the SSD cache closed, its quota short or its
+  `cache_write` `false`,
   where it fits the context memory holds of one request, its prompt's KV fits
   there beside its images, if any, and memory holds its KV now: beside other
   requests in service, with what a start may take, as
@@ -1432,14 +1433,17 @@ what memory holds, as a dense target's is.
   it keeps its KV in memory with its output bounded to what memory holds, as
   the SSD cache bounds a spilling request's, and ends at that bound; where
   memory does not, it takes the SSD cache's bound on its output or waits for
-  its quota as a spilling request does, and is otherwise refused at its
+  its quota as a spilling request does (not with `cache_write` `false`), and is
+  otherwise refused at its
   start rather than fail partway through its prefill. The refusal names what
-  the SSD cache has for it and, as `capacity_exhausted` does, the request's
+  the SSD cache has for it, unless its `cache_write` is `false`, and, as
+  `capacity_exhausted` does, the request's
   lane and tokens and `device_untracked_bytes`, with the memory its prompt
   needs (`memory_needed_bytes`) and what memory has for it
   (`memory_available_bytes`).
 - A request in memory whose KV cannot grow, in decode or in prefill, spills
-  from then on rather than yield its lane or fail, where that covers what it
+  from then on (not with `cache_write` `false`)
+  rather than yield its lane or fail, where that covers what it
   lacks: what spilling the pages only it holds frees, past its first 2,048
   tokens and its last 64 pages, less the hot block cache's floor its
   decode's reads need (585 MiB), which takes a request of about 62K tokens

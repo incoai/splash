@@ -186,10 +186,10 @@ a check's need (any 24 GB Mac), the `--expert-memory` that the spill check
 names as well.
 
 The engine's `--kv-spill always`, which `splash serve` never passes, keeps
-the KV of every request of a block-sparse target on the SSD cache
-([KV on the SSD](server.md#kv-on-the-ssd)), so that a run of `build/splash
-serve-native` with it compares spilled requests' outputs with those of a run
-without it, which must match bit for bit.
+the KV of every request of a block-sparse target, but one with `cache_write`
+`false`, on the SSD cache ([KV on the SSD](server.md#kv-on-the-ssd)), so that a
+run of `build/splash serve-native` with it compares spilled requests' outputs
+with those of a run without it, which must match bit for bit.
 
 Compare performance on the same idle Mac with the same model and workload.
 Keep generated reports, profiles, local paths and experiment notes out of the

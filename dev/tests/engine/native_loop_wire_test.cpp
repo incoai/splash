@@ -138,6 +138,28 @@ void testPromptProgress() {
           "cancelled prefill published further progress");
 }
 
+// The frame's flag reaches the engine: a request that only reads the cache publishes nothing, any other its prompt's
+// state.
+void testReadsCacheOnlyFlag() {
+  LoopFixture fixture;
+  for (const uint64_t id : {1, 2}) {
+    auto input = request(id);
+    input.promptTokens.assign(65, 5);
+    input.flags = id == 1 ? protocol::kReadsCacheOnlyFlag : 0;
+    require(fixture.loop.receive(protocol::peer::serialize(input)), "the request failed");
+    runUntilIdle(fixture.loop);
+    require(std::ranges::any_of(fixture.events(),
+                                [&](const protocol::EngineEvent &event) {
+                                  const auto *done = std::get_if<protocol::DoneEvent>(&event);
+                                  return done && done->requestId == id && done->completionTokens == 1 &&
+                                         done->reason != engine::EngineFinishReason::Cancelled;
+                                }),
+            "the request did not finish with its token");
+    require(fixture.cache.snapshot().stateCache.publications == id - 1,
+            id == 1 ? "a request that only reads the cache published a state" : "a request published no state");
+  }
+}
+
 // /status active_requests: a live request's phase, prompt progress, output
 // budget and age since its arrival, until it finishes.
 void testSnapshotReportsLiveRequests() {
@@ -1478,6 +1500,7 @@ std::span<const test::TestCase> wireTests() {
       {"testRequestFlagsReachTheModel", testRequestFlagsReachTheModel},
       {"testSamplingReachesTheModel", testSamplingReachesTheModel},
       {"testPromptProgress", testPromptProgress},
+      {"testReadsCacheOnlyFlag", testReadsCacheOnlyFlag},
       {"testCapacityFailureHasOneTerminalFrame", testCapacityFailureHasOneTerminalFrame},
       {"testFatalFramingClosesConnection", testFatalFramingClosesConnection},
       {"testInvalidLimitsAreRejectedAtConstruction", testInvalidLimitsAreRejectedAtConstruction},

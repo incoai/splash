@@ -139,6 +139,10 @@ def example_progress_request():
     return replace(example_request(), flags=p.RequestFlag.RETURN_PROGRESS)
 
 
+def example_reads_cache_request():
+    return replace(example_request(), flags=p.RequestFlag.READS_CACHE_ONLY)
+
+
 def example_video_request():
     """An image, then a video's two groups of two frames, 4x8 patches pooled
     into two tokens each, as protocol_test.cpp's: the frame counts follow the
@@ -163,6 +167,7 @@ def client_messages():
         "request_score": example_score_request(),
         "request_ignore_eos": example_ignore_eos_request(),
         "request_progress": example_progress_request(),
+        "request_reads_cache": example_reads_cache_request(),
         "request_video": example_video_request(),
         "cancel": p.CancelFrame(91),
         # Mask row 1 forces two tokens after its path, row 2 one.
@@ -1145,6 +1150,10 @@ class ProtocolPythonTests(unittest.TestCase):
             flags=p.RequestFlag.THINKING_RETURNS | p.RequestFlag.THINKING_HEADER,
         )
         self.assertEqual(decode_client(p.serialize_message(header)), header)
+        # Any request, a score one too, may ask to only read the cache.
+        for base in (request, example_score_request()):
+            reads = replace(base, flags=base.flags | p.RequestFlag.READS_CACHE_ONLY)
+            self.assertEqual(decode_client(p.serialize_message(reads)), reads)
         # An undefined bit (bit 5 among them, which the frame sets itself
         # where a span holds frames), ignoring end-of-sequence where a
         # grammar or scoring decides the output, thinking strictly there or
@@ -1156,7 +1165,7 @@ class ProtocolPythonTests(unittest.TestCase):
                 (replace(request, flags=flags), p.IssueCode.INVALID_ENUM_VALUE)
                 for flags in (
                     1 << 5,
-                    1 << 6,
+                    1 << 7,
                     1 << 31,
                     0xFFFFFFFF,
                     True,

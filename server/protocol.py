@@ -252,6 +252,10 @@ class RequestFlag(IntFlag):
     # request that carries THINKING_RETURNS and whose start holds 2 tokens or
     # more can carry it.
     THINKING_HEADER = 1 << 4
+    # Read the cache and write none of it: the request restores a cached prefix,
+    # but publishes none of the KV and states it computes, and its memory
+    # claims spare the resume point. Bit 5 is _SPAN_FRAMES.
+    READS_CACHE_ONLY = 1 << 6
 
 
 # A request with any other bit set is a request error.
@@ -261,10 +265,12 @@ _REQUEST_FLAG_BITS = int(
     | RequestFlag.STRICT_THINKING
     | RequestFlag.THINKING_RETURNS
     | RequestFlag.THINKING_HEADER
+    | RequestFlag.READS_CACHE_ONLY
 )
 # The flag the request frame sets itself when one of its image spans holds
 # more than one frame: the frame then ends with each span's frame count
-# (runtime/engine/Protocol.hpp kSpanFramesFlag). Bit 4 is left to RequestFlag.
+# (runtime/engine/Protocol.hpp kSpanFramesFlag). Bits 4 and 6 are left to
+# RequestFlag.
 _SPAN_FRAMES = 1 << 5
 
 

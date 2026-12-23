@@ -168,13 +168,15 @@ inline constexpr uint32_t kMaximumThinkingStartTokens = 8;
 // ops::SamplingPolicy::excludedAfter), or a request would throw as it ran.
 static_assert(kMaximumThinkingStartTokens - 2 <= SPLASH_EXCLUSION_CONTEXT_TOKENS);
 
-// The request flags word holds the RequestFlag bits and these two: one asks
-// for PromptProgressEvents while the prompt prefills, the other says that
-// the request ends with its image spans' frame counts. Bit 4 is left to the
-// RequestFlag bits.
+// The request flags word holds the RequestFlag bits and these three: one asks
+// for PromptProgressEvents while the prompt prefills, one says that the
+// request ends with its image spans' frame counts, and one that it only reads
+// the cache (EngineRequest::readsCacheOnly). Bit 4 is left to the RequestFlag
+// bits.
 inline constexpr uint32_t kReturnProgressFlag = 1U << 1;
 inline constexpr uint32_t kSpanFramesFlag = 1U << 5;
-static_assert(!((kReturnProgressFlag | kSpanFramesFlag) & kRequestFlagBits));
+inline constexpr uint32_t kReadsCacheOnlyFlag = 1U << 6;
+static_assert(!((kReturnProgressFlag | kSpanFramesFlag | kReadsCacheOnlyFlag) & kRequestFlagBits));
 
 struct RequestFrame {
   uint64_t requestId = 0;
@@ -205,7 +207,7 @@ struct RequestFrame {
   // Where the prompt's head (a system prompt and tools) ends; zero
   // without one. It must leave at least one prompt token.
   uint32_t headTokens = 0;
-  // RequestFlag bits and kReturnProgressFlag.
+  // RequestFlag bits, kReturnProgressFlag and kReadsCacheOnlyFlag.
   uint32_t flags = 0;
   // The request's cache_salt as the server hashed it; zero without one.
   engine::CacheSalt cacheSalt;

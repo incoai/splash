@@ -102,9 +102,23 @@ Completions, text completions, Responses and Messages share these fields:
   without one only with others without one. A salt no other request uses
   makes it compute its whole prompt itself, except its images' encoded rows,
   which it may take from one cache the runtime keeps for every request, keyed
-  by the image and not the salt. A unique salt still allows cache writes.
-  Splash has no per-request cache opt-out. Sending `"cache_prompt":false`
-  does not disable caching.
+  by the image and not the salt. A unique salt still allows cache writes, which
+  `cache_write` turns off. Sending `"cache_prompt":false` does not disable
+  caching.
+- `cache_write`: a boolean, `true` by default. With `false` the request reads
+  the cached prefix it finds, the KV and states it computes are not cached, and
+  it takes no memory from the resume point, the one state in memory that the
+  latest conversation's next turn most likely resumes from ([memory
+  rules](internals.md#memory-rules)). Other cached prefixes can still go. It is
+  for one-shot requests beside a long conversation: titles, classification, a
+  review of an agent's next action. A request that finds memory only in the
+  resume point waits for other memory or fails ([resource
+  waits](internals.md#resource-waits)). One whose KV would go [to the
+  SSD](server.md#kv-on-the-ssd) keeps it in memory: where memory falls short, its
+  output ends early or it fails. The field covers KV and states alone: the
+  server caches the prompt's tokens and its images' encoded rows and stores a
+  Responses response as without it, so it does not control what the server
+  retains.
 
 Chat Completions also takes `messages`, whose system and developer messages may
 carry `tools` of their own, `tools`, `tool_choice` and `parallel_tool_calls`
@@ -424,7 +438,8 @@ alone on an idle server, as on other engines that batch requests, while sampled
 outputs keep their exact distribution. A request that restores nothing can still read cached KV: once a
 command completes, each block it filled whose prefix, tokens and identity
 (images and cache salt) match a cached block is swapped for that block's page,
-which another command computed, and its later commands read it. A request
+which another command computed, and its later commands read it (with
+`cache_write` `false` it keeps its own page). A request
 suspended for memory or for a higher priority can also resume from a state
 another request cached past the blocks it had computed, and its replay then
 reads the KV of the blocks it restores there. The Done line of the request log
@@ -1117,15 +1132,15 @@ ends after its generation prompt's `<|start|>assistant` with an empty message
 to `self` and the opening of its answer,
 ` to=self<|message|><|eom|><|start|>assistant to=user<|message|>`. Besides the
 row it takes `model`, `timeout`,
-`priority` and `cache_salt` as the generation APIs do ([request
+`priority`, `cache_salt` and `cache_write` as the generation APIs do ([request
 fields](#request-fields)); other generation controls return errors rather than
 silently changing the scoring protocol. A row's text is text to the model, as a
 message's is: evidence that spells `<|im_end|>` ends no turn. SemIf-derived code
 retains its MIT notice in `server/dialects/scoring.py`.
 
 `POST /v1/systemone` requires the served `model`, a string/object/array `state`,
-and a nonempty `questions` map, and takes `cache_salt` as the generation APIs
-do. Instructions may be omitted, null or structured;
+and a nonempty `questions` map, and takes `cache_salt` and `cache_write` as the
+generation APIs do. Instructions may be omitted, null or structured;
 criteria descriptions may also be structured. Noul criteria may be omitted.
 Choice and score domains contain 1–255 entries. Singletons return their sole
 answer without inference. Other domains use deterministic, distinct single-token

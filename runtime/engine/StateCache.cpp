@@ -11,14 +11,14 @@ namespace splash::engine {
 
 CompositeStateLease::CompositeStateLease(
     StateCache &owner, uint64_t kvBlock, uint32_t boundary,
-    std::shared_ptr<const CompositeState> state) noexcept
-    : owner_(&owner), kvBlock_(kvBlock), boundary_(boundary),
+    std::shared_ptr<const CompositeState> state, bool uses) noexcept
+    : owner_(&owner), kvBlock_(kvBlock), boundary_(boundary), uses_(uses),
       state_(std::move(state)) {}
 
 CompositeStateLease::CompositeStateLease(CompositeStateLease &&other) noexcept
     : owner_(std::exchange(other.owner_, nullptr)),
       kvBlock_(std::exchange(other.kvBlock_, 0)),
-      boundary_(std::exchange(other.boundary_, 0)),
+      boundary_(std::exchange(other.boundary_, 0)), uses_(other.uses_),
       state_(std::move(other.state_)) {}
 
 CompositeStateLease &
@@ -29,6 +29,7 @@ CompositeStateLease::operator=(CompositeStateLease &&other) noexcept {
   owner_ = std::exchange(other.owner_, nullptr);
   kvBlock_ = std::exchange(other.kvBlock_, 0);
   boundary_ = std::exchange(other.boundary_, 0);
+  uses_ = other.uses_;
   state_ = std::move(other.state_);
   return *this;
 }
@@ -37,7 +38,7 @@ CompositeStateLease::~CompositeStateLease() noexcept { reset(); }
 
 void CompositeStateLease::reset() noexcept {
   if (owner_)
-    owner_->release(kvBlock_);
+    owner_->release(kvBlock_, uses_);
   owner_ = nullptr;
   kvBlock_ = 0;
   boundary_ = 0;
@@ -67,15 +68,15 @@ void StateUse::reset() noexcept {
 }
 
 std::optional<CompositeStateLease>
-StateCache::acquireDeepest(std::span<const uint64_t> kvChain) {
+StateCache::acquireDeepest(std::span<const uint64_t> kvChain, bool uses) {
   for (auto block = kvChain.rbegin(); block != kvChain.rend(); ++block) {
-    if (auto lease = acquireBlock(*block))
+    if (auto lease = acquireBlock(*block, uses))
       return lease;
   }
   return std::nullopt;
 }
 
-std::optional<CompositeStateLease> StateCache::acquireBlock(uint64_t kvBlock) {
+std::optional<CompositeStateLease> StateCache::acquireBlock(uint64_t kvBlock, bool uses) {
   auto found = entries_.find(kvBlock);
   if (found == entries_.end() || found->second.invalid)
     return std::nullopt;
@@ -95,7 +96,7 @@ std::optional<CompositeStateLease> StateCache::acquireBlock(uint64_t kvBlock) {
   ++entry.pins;
   reindex(kvBlock, entry);
   const uint32_t boundary = kv_.chainLength(kvBlock) * KvCache::pageTokens;
-  return CompositeStateLease(*this, kvBlock, boundary, copy(entry));
+  return CompositeStateLease(*this, kvBlock, boundary, copy(entry), uses);
 }
 
 bool StateCache::reuseCompositeState(uint64_t kvBlock, bool checkpoint) {
@@ -113,8 +114,7 @@ bool StateCache::reuseStoredState(uint64_t kvBlock, bool checkpoint) {
   // A checkpoint's reuse leaves its reply as it was; makeOrdinary clears an ordinary one's.
   if (!checkpoint)
     makeOrdinary(kvBlock, entry);
-  if (!entry.pins)
-    entry.lastUsed = recency_.next();
+  entry.lastUsed = recency_.next();
   reindex(kvBlock, entry);
   return true;
 }
@@ -150,8 +150,7 @@ void StateCache::unuse(uint64_t kvBlock) noexcept {
     kv_.countStateInUse(kvBlock, false);
     // The conversation resumes here next: the point becomes the newest of
     // its class, newer than the finished KV tail endRequest released.
-    if (!entry->second.pins)
-      entry->second.lastUsed = recency_.next();
+    entry->second.lastUsed = recency_.next();
     reindex(kvBlock, entry->second);
   }
 }
@@ -183,8 +182,7 @@ void StateCache::publishCompositeState(uint64_t kvBlock,
   bytes_ += stateBytes;
   if (entry.checkpoint)
     checkpointBytes_ += stateBytes;
-  if (!entry.pins)
-    entry.lastUsed = recency_.next();
+  entry.lastUsed = recency_.next();
   reindex(kvBlock, entry);
   ++publications_;
 }
@@ -205,8 +203,7 @@ bool StateCache::publishStateToDisk(uint64_t kvBlock, const StateWriter &write,
     return false;
   Entry &entry = publicationEntry(kvBlock, checkpoint);
   beginWrite(kvBlock, entry, std::move(transfer), nullptr);
-  if (!entry.pins)
-    entry.lastUsed = recency_.next();
+  entry.lastUsed = recency_.next();
   labelDisk(kvBlock, entry);
   reindex(kvBlock, entry);
   ++publications_;
@@ -721,17 +718,20 @@ StateCacheSnapshot StateCache::snapshot() const noexcept {
   return result;
 }
 
-void StateCache::release(uint64_t kvBlock) noexcept {
+void StateCache::release(uint64_t kvBlock, bool uses) noexcept {
   auto found = entries_.find(kvBlock);
   if (found == entries_.end() || !found->second.pins)
     std::terminate();
   Entry &target = found->second;
+  // Each use counts at its lease's end, though a reader that uses nothing may
+  // hold the state on.
+  if (uses)
+    target.lastUsed = recency_.next();
   --target.pins;
   if (!target.pins) {
     if (!pinnedEntries_)
       std::terminate();
     --pinnedEntries_;
-    target.lastUsed = recency_.next();
     reindex(kvBlock, target);
     if (target.invalid)
       evict(kvBlock);

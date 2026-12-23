@@ -246,6 +246,8 @@ bool NativeRuntime::handleRequest(protocol::RequestFrame &request) {
     engineRequest.cacheSalt = request.cacheSalt;
     engineRequest.returnProgress =
         request.flags & protocol::kReturnProgressFlag;
+    engineRequest.readsCacheOnly =
+        request.flags & protocol::kReadsCacheOnlyFlag;
     engineRequest.deadlineMilliseconds =
         nowMonotonic + double(remaining) / 1000.0;
     core_.submit(std::move(engineRequest));

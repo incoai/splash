@@ -26,6 +26,7 @@ from dev.tests.server_fixtures import (
     make_frontend,
     stays_connected,
 )
+from server import protocol as native_wire
 from server import server as api
 from server.dialects import scoring
 
@@ -152,6 +153,28 @@ class JudgmentTests(HarnessTestCase):
             self.assertEqual(status, 400, payload)
             self.assertIn("cache_salt must be a non-empty string", payload.decode())
         self.assertEqual(len(runtime.requests), 4)
+
+    def test_scoring_sends_cache_write(self):
+        runtime = FakeRuntime(*(Plan(logits=(1.0, 0.0)) for _ in range(6)))
+        harness = self.harness(runtime, tokenizer=CharTokenizer(), max_context=8192)
+        question = {"first": {"type": "noul", "criteria": {}}}
+        systemone = {"model": "test-model", "state": "x", "questions": question}
+        for path, body in (
+            ("/v1/judgments", judgment_body()),
+            ("/v1/systemone", systemone),
+        ):
+            for fields in ({}, {"cache_write": True}, {"cache_write": False}):
+                status, _, payload = harness.request("POST", path, body | fields)
+                self.assertEqual(status, 200, payload)
+            status, _, payload = harness.request(
+                "POST", path, body | {"cache_write": "no"}
+            )
+            self.assertEqual(status, 422 if path.endswith("systemone") else 400)
+            self.assertIn("cache_write must be a boolean", payload.decode())
+        self.assertEqual(
+            [request.frame.flags for request in runtime.requests],
+            [0, 0, native_wire.RequestFlag.READS_CACHE_ONLY] * 2,
+        )
 
     def test_judgments_rejects_invalid_rows_before_inference(self):
         runtime = FakeRuntime()

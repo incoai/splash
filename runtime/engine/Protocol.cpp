@@ -320,7 +320,7 @@ std::optional<ProtocolIssue> validateRequest(const RequestFrame &request,
     return invalid(IssueCode::InvalidEnumValue,
                    "constraint mode is not defined by native protocol");
   }
-  if (request.flags & ~(kRequestFlagBits | kReturnProgressFlag | kSpanFramesFlag)) {
+  if (request.flags & ~(kRequestFlagBits | kReturnProgressFlag | kSpanFramesFlag | kReadsCacheOnlyFlag)) {
     return invalid(IssueCode::InvalidEnumValue,
                    "request flags are not defined by native protocol");
   }
