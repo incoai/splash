@@ -4,6 +4,8 @@
 #include "StderrLine.hpp"
 #include "Supervision.hpp"
 #include "MediaReader.hpp"
+#include "diffusion/Command.hpp"
+#include "diffusion/Steps.hpp"
 #include "engine/FdTransport.hpp"
 #include "engine/Bootstrap.hpp"
 #include "engine/Json.hpp"
@@ -127,10 +129,12 @@ void printUsage(std::string_view executable) {
   writeStderrLine("       " + command + " model-check mlx-affine none|safetensors CONFIG [SHARDS] [DRAFT_CONFIG]");
   writeStderrLine("       " + command + " model-check gguf none|gguf CONFIG GGUF_HEADERS [DRAFT_CONFIG]");
   writeStderrLine("       " + command + " vision-check mlx-affine|gguf safetensors|gguf CONFIG ROOT [headers]");
-  writeStderrLine("       " + command + " device-check");
+  writeStderrLine("       " + command + " device-check [generate]");
   writeStderrLine("       " + command + " families");
   writeStderrLine("       " + command + " video-frames VIDEO_FILE [SECONDS]");
   writeStderrLine("       " + command + " sound-samples FILE RATE COUNT [counted]");
+  writeStderrLine("       " + command + " generate MODEL_DIRECTORY");
+  writeStderrLine("       " + command + " steps");
 }
 
 // Reports the exception in flight on stderr, as every command ends on one,
@@ -389,12 +393,16 @@ int serveNative(int argc, char **argv) {
 }
 
 // The engine's device rule, which the launcher runs before any download:
-// serve-native applies it only once the model is prepared.
-int checkDevice(int argc) {
-  if (argc != 2)
-    throw engine::UsageError("device-check takes no arguments");
+// serve-native applies it only once the model is prepared. With `generate`,
+// also what that command expects of the GPU, which the installer checks before
+// it downloads a model for it.
+int checkDevice(int argc, char **argv) {
+  const bool generate = argc == 3 && std::string_view(argv[2]) == "generate";
+  if (argc != 2 && !generate)
+    throw engine::UsageError("device-check takes no arguments, or generate");
   if (const auto message = metal::probeDeviceCapabilities().validationMessage())
     throw std::runtime_error(*message);
+  if (generate) diffusion::requireGenerateDevice(metallibPath());
   return 0;
 }
 
@@ -583,6 +591,19 @@ int soundSamples(int argc, char **argv) {
   return 0;
 }
 
+// One picture or video (diffusion/Command.hpp).
+int generate(int argc, char **argv) {
+  if (argc != 3)
+    throw engine::UsageError("generate takes a model directory");
+  return diffusion::runGenerateCommand(metallibPath(), argv[2]);
+}
+
+// A denoiser's steps for another program (diffusion/Steps.hpp).
+int steps(int argc) {
+  if (argc != 2) throw engine::UsageError("steps takes no arguments");
+  return diffusion::runStepsCommand(metallibPath(), std::string(SPLASH_BUILD_ID).substr(0, 16));
+}
+
 } // namespace
 } // namespace splash
 
@@ -591,7 +612,7 @@ int main(int argc, char **argv) {
     try {
       const std::string_view command = argc > 1 ? argv[1] : "";
       if (command == "device-check")
-        return splash::checkDevice(argc);
+        return splash::checkDevice(argc, argv);
       if (command == "model-check")
         return splash::checkModel(argc, argv);
       if (command == "vision-check")
@@ -604,6 +625,10 @@ int main(int argc, char **argv) {
         return splash::videoFrames(argc, argv);
       if (command == "sound-samples")
         return splash::soundSamples(argc, argv);
+      if (command == "generate")
+        return splash::generate(argc, argv);
+      if (command == "steps")
+        return splash::steps(argc);
       throw splash::engine::UsageError(command.empty() ? std::string("expected a command")
                                                        : "unknown command " + std::string(command));
     } catch (const std::exception &) {

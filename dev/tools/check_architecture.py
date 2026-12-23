@@ -135,10 +135,21 @@ CONCRETE_MODEL_HEADERS = (
 # assembly, which builds the concrete model and its operators, is the one
 # part of the engine that reaches below the model's interface; the interface
 # exposes no model internals; ANE programs run on Metal's buffers; kernels
-# are the shaders and their ABI headers.
+# are the shaders and their ABI headers. Image and video generation is a
+# layer beside the engine, on the same model files, operators and ANE client:
+# neither reaches the other, and startup runs each as a command.
 LAYERS: tuple[tuple[str, tuple[str, ...], tuple[str, ...]], ...] = (
     ("frontend", ("server/", "splash", "install/", "app/"), ()),
-    ("startup", ("runtime/main.mm",), ("engine assembly", "engine", "shared")),
+    (
+        "startup",
+        ("runtime/main.mm",),
+        ("engine assembly", "engine", "diffusion", "shared"),
+    ),
+    (
+        "diffusion",
+        ("runtime/diffusion/",),
+        ("model interface", "model", "ops", "ane", "metal", "kernels", "shared"),
+    ),
     (
         "engine assembly",
         tuple(sorted(ENGINE_ASSEMBLY)),
