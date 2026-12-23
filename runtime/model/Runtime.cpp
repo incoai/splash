@@ -4375,6 +4375,10 @@ Runtime::prefillAsync(const BatchPlan &plan,
           // decode cycle; the engine sends it to the client now.
           if (!impl->emitTerminalAnchor(entry, result))
             result.firstToken = entry.pendingToken;
+        } else if (Impl::promptOnly(entry)) {
+          // A read's prompt was all of its work: it selects no token and
+          // waits for no mask.
+          result.finished = true;
         } else {
           // The first token waits for the request's first mask. A replay
           // never gets here: it keeps its stage, and a request that holds

@@ -1688,6 +1688,23 @@ void requireStatesCapturedInsideCommands(model::Runtime &executor, const metal::
 // target's experts stream.
 constexpr uint32_t kGroupFixtureRows = 2 * model::ExecutionLimits::prefillTokenBudget + 512;
 
+// A read (RequestReadPrompt, neither output tokens nor score tokens) ends with
+// its prompt: it selects no token and waits for no mask.
+void requireReadEndsWithItsPrompt(model::Runtime &executor, std::span<const uint32_t> chat) {
+  constexpr uint32_t rows = 2 * kv::kPageTokens;
+  std::vector<uint32_t> prompt(rows);
+  for (uint32_t index = 0; index < rows; ++index) prompt[index] = chat[index % chat.size()];
+  EngineRequest read = makeRequest(420, prompt, 0);
+  read.flags = RequestReadPrompt;
+  beginCold(executor, read, 0);
+  executor.setDraftContextPlan(read.id, planDraftContext(0, rows, {}));
+  const ModelStepResult result = prefillChunk(executor, read.id, 0, prompt, pageRange(0, rows / kv::kPageTokens));
+  require(result.failure.empty() && result.finished && result.outputTokens.empty() && !result.firstToken &&
+              !waitsForMask(result.nextDecodeStage),
+          "a read did not end with its prompt");
+  executor.end(read.id);
+}
+
 // A prefill group (a lane's command of more than a chunk's rows, which a
 // target whose experts stream runs layer by layer) leaves what commands of
 // its chunks leave, bit for bit: the same score logits, KV, GDN cell (with
@@ -8008,6 +8025,7 @@ int main(int argc, char **argv) {
     requireCyclesVerifyTheirOutputLeft(executor);
     requireConstrainedFirstTokensKeepTheirLanes(executor);
     requireThinkingEndVerifiesItsTokens(executor, model);
+    requireReadEndsWithItsPrompt(executor, samplingSeedTokens);
     requireStatesCapturedInsideCommands(executor, backend, pages, states, aneFfn.get(), samplingSeedTokens);
     requireCapturesOutliveTheirItems(executor, states, samplingSeedTokens);
     requireDecodeCaptureMatchesTheLane(executor, states, samplingSeedTokens);
