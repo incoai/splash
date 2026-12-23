@@ -59,6 +59,7 @@ from .http_security import (
     OriginRefused,
     RefusedOriginLog,
     authenticate,
+    resolve_api_key,
     socket_hosts,
     validate_headers,
 )
@@ -1315,6 +1316,10 @@ def main():
             _stop_with(int(app))
         _raise_descriptor_limit()
         admitted = serve_options.queue_size(args)
+        try:
+            api_key = resolve_api_key(args.api_key, args.api_key_file)
+        except ValueError as error:
+            raise ListenError(str(error)) from None
         # Before loading, so that a duplicate server fails early; the kernel holds the
         # clients that connect until the server is ready.
         try:
@@ -1323,20 +1328,20 @@ def main():
                 None,
                 request_capacity=admitted,
                 allowed_hosts=args.allowed_host,
-                api_key=args.api_key,
+                api_key=api_key,
                 webui=not args.no_webui,
                 max_request_bytes=args.max_request_size,
                 allowed_origins=args.allowed_origin,
             )
         except OSError as error:
             raise ListenError(f"unable to start HTTP server: {error}") from None
-        if ANY_ORIGIN in args.allowed_origin and args.api_key is None:
+        if ANY_ORIGIN in args.allowed_origin and api_key is None:
             print_status(
                 "Warning · --allowed-origin '*' without --api-key lets every web "
                 "page open in a browser that reaches this server use it",
                 error=True,
             )
-        if args.api_key is None and not server.local_only:
+        if api_key is None and not server.local_only:
             print_status(
                 f"Warning · --host {args.host} without --api-key lets any device "
                 "that can reach this server use it",

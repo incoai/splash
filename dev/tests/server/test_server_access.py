@@ -3,8 +3,10 @@ import http.client
 import io
 import json
 import os
+import tempfile
 import time
 import unittest
+from pathlib import Path
 from unittest import mock
 from xml.etree import ElementTree
 
@@ -464,6 +466,77 @@ class ServerAccessTests(unittest.TestCase):
                 with self.subTest(key=key), mock.patch("sys.stderr", io.StringIO()):
                     with self.assertRaises(SystemExit):
                         parse([*arguments, "--api-key", key])
+
+    def test_api_key_file_validation_and_env_isolation(self):
+        from server.http_security import (
+            MAX_API_KEY_FILE_BYTES,
+            read_api_key_file,
+            resolve_api_key,
+        )
+        from server.serve_options import serve_argv, serve_environment
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            secret = "file-secret-key-123"
+            for name, content in (
+                ("plain", secret.encode("utf-8")),
+                ("lf", (secret + "\n").encode("utf-8")),
+                ("crlf", (secret + "\r\n").encode("utf-8")),
+            ):
+                p = root / name
+                p.write_bytes(content)
+                with self.subTest(name=name):
+                    self.assertEqual(read_api_key_file(p), secret)
+
+            link = root / "link"
+            link.symlink_to(root / "lf")
+            self.assertEqual(read_api_key_file(link), secret)
+
+            for name, content in (
+                ("empty", b""),
+                ("only_nl", b"\n"),
+                ("leading_space", b" " + secret.encode("utf-8")),
+                ("two_lines", (secret + "\nsecond\n").encode("utf-8")),
+                ("non_ascii", "非ASCII".encode("utf-8")),
+                ("bad_utf8", b"\xff\xfe"),
+                ("oversized", b"a" * (MAX_API_KEY_FILE_BYTES + 1)),
+            ):
+                p = root / name
+                p.write_bytes(content)
+                with self.subTest(bad=name):
+                    with self.assertRaises(ValueError) as ctx:
+                        read_api_key_file(p)
+                    self.assertNotIn(secret, str(ctx.exception))
+
+            with self.assertRaises(ValueError):
+                read_api_key_file(root / "missing")
+            with self.assertRaises(ValueError):
+                read_api_key_file(root)
+            fifo = root / "pipe"
+            os.mkfifo(fifo)
+            with self.assertRaises(ValueError):
+                read_api_key_file(fifo)
+
+            key_path = root / "lf"
+            with self.assertRaises(ValueError):
+                resolve_api_key("inline-key", key_path)
+
+            for parse, arguments in PARSERS:
+                clean_env = {k: v for k, v in os.environ.items() if k != "SPLASH_API_KEY"}
+                with mock.patch.dict(os.environ, clean_env, clear=True):
+                    parsed = parse([*arguments, "--api-key-file", str(key_path)])
+                    self.assertIsNone(parsed.api_key)
+                    self.assertEqual(parsed.api_key_file, key_path.expanduser().absolute())
+                    argv = serve_argv(parsed)
+                    env = serve_environment(parsed)
+                    self.assertIn(f"--api-key-file={key_path.expanduser().absolute()}", argv)
+                    self.assertNotIn(secret, " ".join(argv))
+                    self.assertNotIn("SPLASH_API_KEY", env)
+                with mock.patch.dict(os.environ, {"SPLASH_API_KEY": "env-key"}):
+                    with mock.patch("sys.stderr", io.StringIO()), self.assertRaises(SystemExit):
+                        parse([*arguments, "--api-key-file", str(key_path)])
+                with mock.patch("sys.stderr", io.StringIO()), self.assertRaises(SystemExit):
+                    parse([*arguments, "--api-key", "arg-key", "--api-key-file", str(key_path)])
 
     def test_launcher_uses_key_and_reports_auth_failure(self):
         harness = self.harness(api_key="test-server-key")

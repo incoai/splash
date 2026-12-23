@@ -225,6 +225,7 @@ paths for `--model-dir`, `--draft-model`, `--mmproj`, `--lora` and
 | `--allowed-host` | No extra names | Additional HTTP Host name, e.g. `mymac.local`; repeatable. |
 | `--allowed-origin` | No other origin | Origin whose pages may call the API from a browser or webview, e.g. `tauri://localhost`; `'*'` for any; repeatable. |
 | `--api-key` | `SPLASH_API_KEY` or none | Require this key, as a bearer token or `x-api-key`, on every route but the chat page, `/health` and `/ready`. |
+| `--api-key-file` | None | Read the API key from this file on startup instead of passing it on the command line or in `SPLASH_API_KEY`. Cannot be combined with `--api-key` or `SPLASH_API_KEY`. |
 | `--no-webui` | Off | Disable the chat page. |
 | `--max-memory` | Auto | Set the ceiling on Metal allocations in place of the automatic one, e.g. `28G`, up to the GPU's recommended working set less a margin; not combined process RSS. See [memory and context](#memory-and-context). |
 | `--max-context` | Auto | Set the context limit, e.g. `100K` or `1M` (K = 1024 tokens, M = 1,000,000), up to the model's limit; past the 256K native window a model with YaRN turns it on. See [memory and context](#memory-and-context). |
@@ -424,7 +425,10 @@ port to the socket and give them that port, whose `Host: 127.0.0.1:PORT` the
 relay passes on and the check accepts. The desktop app serves on TCP alone.
 
 Set `SPLASH_API_KEY` in the server and agent shells to require authentication;
-`serve --api-key KEY` overrides the server's environment value. Every request
+`serve --api-key KEY` overrides the server's environment value, and
+`serve --api-key-file PATH` reads the key from a regular file on startup without
+placing it in the server's arguments or environment (cannot be combined with
+`--api-key` or `SPLASH_API_KEY`). Every request
 then needs `Authorization: Bearer KEY` or `x-api-key: KEY` (one that sends both
 needs the key in both), `/status` and `/metrics` included; only the chat page,
 `/health`, `/ready` and browsers' `OPTIONS` preflights stay public. The chat

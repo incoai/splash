@@ -1,18 +1,61 @@
 """Validate HTTP authority, browser origin and optional API credentials."""
 
 import hmac
+import os
 import shlex
+import stat
 import threading
 
 from .diagnostics import print_status
 from .errors import APIError
 from .origins import ANY_ORIGIN, DEFAULT_PORTS, parse_authority, parse_origin
 
+MAX_API_KEY_FILE_BYTES = 4096
+
 
 def validate_api_key(value):
     if not value or any(ord(char) <= 32 or ord(char) >= 127 for char in value):
         raise ValueError("API key must contain only visible ASCII characters")
     return value
+
+
+def read_api_key_file(path):
+    """Read an API key from a regular file (following symlinks) without leaking its contents."""
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError as error:
+        raise ValueError(f"cannot read API key file {path}: {error.strerror or error}") from None
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError(f"API key file {path} must be a regular file")
+        with os.fdopen(fd, "rb", closefd=False) as handle:
+            raw = handle.read(MAX_API_KEY_FILE_BYTES + 1)
+    except OSError as error:
+        raise ValueError(f"cannot read API key file {path}: {error.strerror or error}") from None
+    finally:
+        os.close(fd)
+    if len(raw) > MAX_API_KEY_FILE_BYTES:
+        raise ValueError(f"API key file {path} exceeds {MAX_API_KEY_FILE_BYTES} bytes")
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        raise ValueError(f"API key file {path} must contain UTF-8 text") from None
+    if text.endswith("\r\n"):
+        text = text[:-2]
+    elif text.endswith("\n"):
+        text = text[:-1]
+    return validate_api_key(text)
+
+
+def resolve_api_key(api_key, api_key_file):
+    """Return the configured API key from either value or file, refusing both."""
+    if api_key is not None and api_key_file is not None:
+        raise ValueError("--api-key (SPLASH_API_KEY) and --api-key-file cannot both be set")
+    if api_key_file is not None:
+        return read_api_key_file(api_key_file)
+    return api_key
 
 
 def authenticate(headers, key):

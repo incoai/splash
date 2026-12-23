@@ -1062,6 +1062,7 @@ def main_args(**overrides):
             "allowed_host": [],
             "allowed_origin": [],
             "api_key": None,
+            "api_key_file": None,
             "allow_idle_sleep": False,
             "no_webui": False,
             "max_request_size": serve_options.DEFAULT_MAX_REQUEST_BYTES,

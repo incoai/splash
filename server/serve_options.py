@@ -361,6 +361,12 @@ def parse_api_key(value):
         raise argparse.ArgumentTypeError(str(error)) from None
 
 
+def parse_api_key_file(value):
+    if not value.strip():
+        raise argparse.ArgumentTypeError("must name a file")
+    return Path(value).expanduser().absolute()
+
+
 def parse_reasoning_effort(value):
     effort = named_effort(value)
     if effort is None:
@@ -518,6 +524,18 @@ SERVE_OPTIONS = (
         ),
         environment="SPLASH_API_KEY",
         secret=True,
+    ),
+    ServeOption(
+        "--api-key-file",
+        "network",
+        dict(
+            type=parse_api_key_file,
+            default=None,
+            metavar="PATH",
+            help="read the API key from PATH on startup instead of passing it "
+            "on the command line or in SPLASH_API_KEY",
+        ),
+        text=str,
     ),
     ServeOption(
         "--no-webui",
@@ -1167,6 +1185,10 @@ def check_serve_arguments(parser, args):
     if args.recalibrate_ane and args.disable_ane:
         parser.error(
             "--recalibrate-ane needs the Neural Engine --disable-ane turns off"
+        )
+    if args.api_key is not None and args.api_key_file is not None:
+        parser.error(
+            "--api-key (SPLASH_API_KEY) and --api-key-file cannot both be set"
         )
     if args.reasoning_effort is not None and args.default_reasoning_effort is not None:
         parser.error(
