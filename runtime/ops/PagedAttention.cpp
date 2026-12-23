@@ -344,7 +344,7 @@ metal::DispatchSize AttentionPlan::reduceGroups(const Dispatch &dispatch) const 
 AttentionPlan PagedAttention::plan(std::span<const kv::ChunkedPrefillParams> sequences, uint32_t queryHeads,
                                    kv::Layout layout, const AttentionCalibration &calibration,
                                    Int8Activations int8Activations, AttentionWorkspace capacity, StepKind step,
-                                   AttentionVariant variant) {
+                                   AttentionVariant variant, bool independentDecodeSplits) {
   const CompiledAttention &kernel = compiledAttention(queryHeads, layout, variant);
   if (variant.windowTokens) layout = layout.forPage(1);
   static_cast<void>(commandRows(sequences, layout));
@@ -461,7 +461,9 @@ AttentionPlan PagedAttention::plan(std::span<const kv::ChunkedPrefillParams> seq
     plan.locatedSplitPipeline_ = kernelName(kernelFormat(layout) + "_sparse_located", kernel.suffix);
   plan.reducePipeline_ = kernelName(std::string(sparse ? "sparse_" : "") + (inParts ? "chunk_reduce" : "reduce"),
                                     suffix + (kernel.sinks ? "_sinks" : ""));
-  if (step == StepKind::Decode && decodeStepSplits(plan.sequenceCount_, layout.reads)) {
+  // With fixed verification, reuse the single-lane partition and group complete
+  // lanes into dispatches. A neighbor must not change the softmax reduction order.
+  if (step == StepKind::Decode && !independentDecodeSplits && decodeStepSplits(plan.sequenceCount_, layout.reads)) {
     const DecodeTileCosts &tile = calibration.denseDecodeTile;
     if (!calibration.cores || !tile.residentPerFourCores)
       throw std::invalid_argument("a decode step's splits take its tile's costs and a device's cores");

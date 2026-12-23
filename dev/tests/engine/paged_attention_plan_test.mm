@@ -546,6 +546,19 @@ void checkStepSplits(uint32_t queryHeads, kv::Layout layout) {
   const auto most = [&](uint32_t lanes, uint32_t cores) {
     return ops::PagedAttention::stepSlots(queryHeads, layout, lanes, rowOn(cores));
   };
+  if (!sparse) {
+    const std::array lanes{sequenceOf(128, kLaneRows), sequenceOf(200'000, kLaneRows), sequenceOf(128, kLaneRows)};
+    const auto fixed = ops::PagedAttention::plan(
+        lanes, queryHeads, layout, rowOn(kCores), kBf16,
+        ops::PagedAttention::workspace(kv::kAttentionMaximumSplits, queryHeads, layout), ops::StepKind::Decode, {}, true);
+    require(!fixed.stepSplits() && fixed.dispatches().size() > 1,
+            "fixed verification must group lanes without repartitioning their histories");
+    for (size_t i = 0; i < lanes.size(); ++i) {
+      const auto alone = planOf(lanes[i], queryHeads, layout, kBf16, rowOn(kCores));
+      require(fixed.sequences()[i].splits == alone.sequences()[0].splits,
+              "a neighboring history changed fixed verification splits");
+    }
+  }
   for (const uint32_t rows : {1U, kLaneRows, kLaneRows + 1, uint32_t{SPLASH_TARGET_VERIFY_ROWS}})
     for (const uint32_t history : {0U, 2048U, 7161U, 65'536U, 1'000'000U}) {
       const std::array one{sequenceOf(history, rows)};

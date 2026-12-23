@@ -43,7 +43,8 @@ struct DecodeRowKernels final {
 // changes after creation.
 class ExecutionPlans final {
 public:
-  explicit ExecutionPlans(const DeviceCapabilities &device, Int8Activations int8Activations);
+  explicit ExecutionPlans(const DeviceCapabilities &device, Int8Activations int8Activations,
+                          bool independentDecodeSplits = false);
   // A prefill chunk's plans, and a decode step's, which take no int8 prefill
   // path whatever its rows (StepKind).
   [[nodiscard]] const Linear &linear() const noexcept { return linear_; }
@@ -160,6 +161,7 @@ private:
   Linear decodeLinear_;
   Linear draftLinear_;
   Linear draftDecodeLinear_;
+  bool independentDecodeSplits_;
 };
 
 } // namespace splash::ops

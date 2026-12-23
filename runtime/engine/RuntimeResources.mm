@@ -947,7 +947,8 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
   };
   // One plan owner is used both before allocation and during encoding. The
   // engine lends it to model execution without inspecting its plans.
-  ops::ExecutionPlans operators(device, config.int8Activations.value_or(config.model.activations()));
+  ops::ExecutionPlans operators(device, config.int8Activations.value_or(config.model.activations()),
+                                config.verifyRows == model::VerifyRows::All);
   // The arenas by what streams of the model, from the geometry its target's
   // files give: whatever streams, its projections are those of its formats.
   const bool sharded = model::ModelMemoryPlan::plannedWithShardedSelection(requestedContextTokens);

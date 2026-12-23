@@ -16,11 +16,13 @@
 
 namespace splash::ops {
 
-ExecutionPlans::ExecutionPlans(const DeviceCapabilities &device, Int8Activations int8Activations)
+ExecutionPlans::ExecutionPlans(const DeviceCapabilities &device, Int8Activations int8Activations,
+                               bool independentDecodeSplits)
     : taken_(std::make_shared<Int8PathsTaken>()), linear_(device, int8Activations, StepKind::Prefill, taken_),
       decodeLinear_(device, int8Activations, StepKind::Decode, taken_),
       draftLinear_(device, Int8Activations::Off, StepKind::Prefill),
-      draftDecodeLinear_(device, Int8Activations::Off, StepKind::Decode) {}
+      draftDecodeLinear_(device, Int8Activations::Off, StepKind::Decode),
+      independentDecodeSplits_(independentDecodeSplits) {}
 
 std::string ExecutionPlans::activationsDescription(kv::Layout layout, uint32_t queryHeads, uint32_t contextTokens,
                                                    std::span<const AttentionVariant> paged,
@@ -222,7 +224,7 @@ AttentionPlan ExecutionPlans::attention(std::span<const kv::ChunkedPrefillParams
                                         kv::Layout layout, AttentionWorkspace capacity, StepKind step,
                                         AttentionVariant variant) const {
   return PagedAttention::plan(sequences, queryHeads, layout, calibration().attention, linear_.int8Activations(),
-                              capacity, step, variant);
+                              capacity, step, variant, independentDecodeSplits_);
 }
 
 // The draft's ring attention splits each (lane, KV head) four ways, 1.7.4's
