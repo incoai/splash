@@ -47,7 +47,13 @@ Completions, text completions, Responses and Messages share these fields:
   priorities run first. To keep lower priorities moving, Splash temporarily
   raises a request one level for every 10 seconds it spends waiting behind
   higher-priority work, including work waiting for a token mask, until a
-  command commits its prompt rows or a token. Waiting among peers preserves
+  command commits its prompt rows or a token. `--starvation-ms` sets that
+  span, in whole milliseconds from 1 to 4,294,967,295, and the every-10-s and
+  every-20-s guarantees below are its default of 10000: a smaller span moves
+  lower priorities sooner beside steady foreground work, at the cost of more
+  of that work's decode time (see
+  [prefill and decode scheduling](internals.md#prefill-and-decode-scheduling)).
+  Waiting among peers preserves
   the accumulated time without adding to it. Beside steady `foreground` work
   that leaves it a lane and memory, a `normal` request commits prompt rows or
   a token at least every 10 s and a `background` one every 20 s, each plus up

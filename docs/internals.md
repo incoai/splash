@@ -3793,6 +3793,10 @@ decoding or waiting for its token mask. Waiting among peers preserves the
 accumulated wait. Each 10 s of accumulated wait raises the scheduling
 priority by one level, up to Foreground (`Scheduler::promoteStarved`), until
 a command commits the request's prompt rows or a decode step for it. The
+span is `SchedulerConfig::starvationMilliseconds`, which `--starvation-ms`
+sets in whole milliseconds from 1 to 4,294,967,295; its default of 10 s is
+what the guarantees below name, and a smaller span promotes on the same
+mechanism sooner. The
 threshold does not bound first-token time. Strict priority starved Normal and
 Background requests behind steady Foreground traffic for minutes with lanes
 free; beside steady Foreground work that leaves it a lane and memory, a
@@ -3861,7 +3865,10 @@ Foreground prompt every 8 s, a starved Normal and Background request cost
 the Foreground lane 0.4% of its decode on Flint, 1.1% on the Studio's 35B at
 18G, 6% on the Studio's Flash-Next, 10% on the M6's 27B with its Neural
 Engine split off and 17% on the M6's Flash-Next, whose commands in passes
-take seconds (engine-sim).
+take seconds (engine-sim). These costs are per promotion and per command of
+the work above, so a smaller `--starvation-ms` promotes more often and costs
+the foreground work proportionally more: at very small intervals (100-500 ms)
+the interference can outweigh the movement the shorter span buys.
 Under sustained load a request can still wait for a free lane, and a
 foreground request can wait through several passes of a slower command.
 Where memory does not hold the requests together, a promoted lane, or a
