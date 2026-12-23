@@ -588,6 +588,76 @@ void checkRefusals(metal::MetalBackend &backend) {
   small.down.shared.rotIn = 256;
   refuses(small, "one rotation block a pass", "routed and shared downs of other rotation blocks");
 }
+
+// Streamed trellis passes split across addResident (MOE_TILES_RESIDENT, beside
+// the host load) and addExpertOutputs (MOE_TILES_LOADED, after it) match a
+// single MOE_TILES_ALL pass bitwise across full, half, and zero routed
+// residency, on both register and staged plans.
+void checkStreamedSplit(metal::MetalBackend &backend, const Block &small, const Block &wide) {
+  struct DummyStream final : MoeExpertStream {
+    void addLoad(metal::CommandGraph &graph, std::span<const MoeLoadPart>, uint32_t,
+                 const std::function<void()> &beside = {}) const override {
+      if (beside) graph.host([] {}, {}, metal::HostStepGpu::Idle, {}, beside);
+    }
+  } dummy;
+  const auto calibration = KernelCalibration::of(backend.capabilities());
+  const std::array<std::tuple<const Block *, uint32_t, bool>, 4> cases{
+      std::tuple{&small, 1u, false}, std::tuple{&small, 16u, true},
+      std::tuple{&wide, 64u, true}, std::tuple{&wide, 129u, false}};
+  uint32_t checks = 0;
+  for (const bool staged : {false, true}) {
+    for (const auto &[blk, rows, verified] : cases) {
+      const StepKind step = verified || rows <= kMaximumDecodeTileRows ? StepKind::Decode : StepKind::Prefill;
+      MoeConfig config =
+          selectMoe(calibration, Int8Activations::On, step, blk->shape, blk->weights.router.formatId, rows);
+      if (staged) {
+        config.trellisStaged = true;
+        config.trellisWide = false;
+      }
+      const MoePlan plan = MoE::plan(blk->shape, rows, config);
+      MoeBuffers b = buffersFor(backend, plan, verified ? rows / 16 : 0);
+      const auto clearScratch = [&] {
+        for (const MoeScratchField &field : kMoeScratchFields) {
+          const auto &buffer = b.scratch.*field.buffer;
+          if (buffer) std::memset(buffer.contents(), 0xff, buffer.sizeBytes());
+        }
+        std::memset(b.output.contents(), 0xff, b.output.sizeBytes());
+      };
+      clearScratch();
+      {
+        metal::CommandGraph graph;
+        test::addMoeStep(graph, b, blk->weights, plan);
+        static_cast<void>(backend.submitCommandAsync(graph.command()).wait());
+      }
+      const std::vector<uint8_t> want(static_cast<const uint8_t *>(b.output.contents()),
+                                      static_cast<const uint8_t *>(b.output.contents()) + b.output.sizeBytes());
+      const uint32_t experts = blk->shape.experts;
+      const auto *realSlots = static_cast<const uint32_t *>(blk->weights.slotTable.contents());
+      for (const uint32_t mode : {0u, 1u, 2u}) {
+        BlockMoeWeights streamed = blk->weights;
+        streamed.stream = &dummy;
+        streamed.slotTable = test::sharedBuffer(backend, experts * sizeof(uint32_t));
+        streamed.loadSlotTable = test::sharedBuffer(backend, experts * sizeof(uint32_t));
+        auto *st = static_cast<uint32_t *>(streamed.slotTable.contents());
+        auto *lt = static_cast<uint32_t *>(streamed.loadSlotTable.contents());
+        for (uint32_t e = 0; e < experts; ++e) {
+          lt[e] = realSlots[e];
+          const bool absent = mode == 2u || (mode == 1u && (e & 1u));
+          st[e] = absent ? MOE_SLOT_ABSENT : realSlots[e];
+        }
+        clearScratch();
+        metal::CommandGraph graph;
+        test::addMoeStep(graph, b, streamed, plan);
+        static_cast<void>(backend.submitCommandAsync(graph.command()).wait());
+        require(std::memcmp(b.output.contents(), want.data(), want.size()) == 0,
+                "streamed trellis split (staged=" + std::to_string(staged) + ", rows=" + std::to_string(rows) +
+                    ", mode=" + std::to_string(mode) + ") differs bitwise from MOE_TILES_ALL");
+        ++checks;
+      }
+    }
+  }
+  std::cout << "trellis-moe: streamed split (" << checks << " bitwise-exact cases) PASS\n";
+}
 } // namespace
 
 int main(int argc, char **argv) {
@@ -603,6 +673,7 @@ int main(int argc, char **argv) {
     const Block small = makeBlock(backend, 1024, 8, 2, TrellisT3, TrellisT4, 7);
     const Block wide = makeBlock(backend, 2048, 16, 4, TrellisT3p5, TrellisT3, 11);
     const Block coarse = makeBlock(backend, 1024, 8, 2, TrellisT2, TrellisT2p5, 3);
+    checkStreamedSplit(backend, small, wide);
     uint32_t fragments[3] = {};
     for (const auto &[block, rows, verified] :
          {std::tuple{&small, 1u, false}, std::tuple{&small, 2u, false}, std::tuple{&small, 3u, false},

@@ -304,7 +304,7 @@ MoeGroupParams groupParams(const MoePlan &plan, const BlockMoeWeights &weights, 
                        shape.expertIntermediateSize /
                            (plan.configuration().int8Passes ? GGUF_PREFILL_INT8_GROUP : GGUF_STAGED_COLUMNS),
                        shape.hiddenSize / GGUF_TILE_COLUMNS / plan.configuration().downColumnTiles,
-                       weights.stream != nullptr && !trellis, buffers.lanes,
+                       weights.stream != nullptr, buffers.lanes,
                        plan.configuration().chainedPasses && !weights.stream && !trellis};
   // The trellis passes' threadgroups each run an output block of a tile (moe_trellis_pass): the gate's and the
   // up's, then the down's.
@@ -333,16 +333,22 @@ void addGather(metal::CommandGraph &graph, const MoeBuffers &buffers, const MoeP
 // gate and up from there into expertIntermediate ([grouped row][gate, then up]), silu(gate) * up rotated in the
 // experts' down input signs into groupedInput, and the down into expertOutput, which the combine reads; each pass's
 // tensors are its routed and shared experts' (metal/abi/TrellisMoe.h) and its rows' block sums follow its rows
-// (trellisGroupedBytes). The passes run over all of a streamed block's experts after its load, on its load slots.
+// (trellisGroupedBytes). A streamed block runs its resident tiles beside its load (addResident, MOE_TILES_RESIDENT)
+// and its loaded tiles after it (addExpertOutputs, MOE_TILES_LOADED), as addExperts does.
 void addTrellisExperts(metal::CommandGraph &graph, const MoeBuffers &buffers, const BlockMoeWeights &weights,
-                       const MoePlan &plan) {
+                       const metal::MetalBuffer &slots, const MoePlan &plan, uint32_t range) {
   const MoeShape shape = plan.shape();
   const MoeScratch &scratch = buffers.scratch;
-  const auto &slots = weights.stream ? weights.loadSlotTable : weights.slotTable;
   const uint32_t tiles = plan.maximumTiles(), tileRows = plan.tileRows();
   const uint32_t floorSlots = weights.chunks.floorSlots(), chunkSlots = weights.chunks.chunkSlots();
   const uint64_t rows = trellisGroupedRows(shape, plan.rows(), tileRows);
   const auto sumsOffset = [&](uint32_t k) { return static_cast<uint32_t>((rows * k * 2 + 15) / 16 * 16); };
+  const size_t gateUpOffset = range == MOE_TILES_LOADED     ? offsetof(MoeTileCount, loaded_gate_up_grid)
+                              : range == MOE_TILES_RESIDENT ? offsetof(MoeTileCount, resident_gate_up_grid)
+                                                            : offsetof(MoeTileCount, gate_up_grid);
+  const size_t downOffset = range == MOE_TILES_LOADED     ? offsetof(MoeTileCount, loaded_down_grid)
+                            : range == MOE_TILES_RESIDENT ? offsetof(MoeTileCount, resident_down_grid)
+                                                          : offsetof(MoeTileCount, down_grid);
   const auto rotate = [&](const metal::MetalBuffer &input, const BlockExpertProjection &p, uint32_t projection,
                           uint32_t source) {
     const uint32_t k = p.routed.inputSize, block = p.routed.rotIn;
@@ -350,7 +356,7 @@ void addTrellisExperts(metal::CommandGraph &graph, const MoeBuffers &buffers, co
               {input, scratch.tileDescriptors, scratch.tileCount, scratch.groupedRoutes, slots, p.shared.plane1,
                scratch.groupedInput},
               MoeTrellisRotateParams{k, p.shared.outputSize, shape.experts, floorSlots, chunkSlots, projection,
-                                     MOE_TILES_ALL, shape.routesPerToken(), source, sumsOffset(k)},
+                                     range, shape.routesPerToken(), source, sumsOffset(k)},
               {k / block, tiles, tileRows}, {trellis_rotation_threads(block), 1, 1});
     graph.addresses(weights.chunks.planes());
   };
@@ -368,7 +374,7 @@ void addTrellisExperts(metal::CommandGraph &graph, const MoeBuffers &buffers, co
                p.shared.plane0, p.shared.plane1, p.shared.meta, second.shared.plane0, second.shared.plane1,
                second.shared.meta, output},
               MoeTrellisPassParams{p.routed.inputSize, n, shape.experts, p.routed.trellisCode, p.shared.trellisCode,
-                                   floorSlots, chunkSlots, MOE_TILES_ALL, p.routed.rotIn,
+                                   floorSlots, chunkSlots, range, p.routed.rotIn,
                                    sumsOffset(p.routed.inputSize), projection},
               {uint64_t{tensors} * n / TRELLIS_OUTPUT_BLOCK, tiles, 1}, metal::IndirectGrid{scratch.tileCount, grid},
               {wide ? MOE_TRELLIS_WIDE_THREADS : moe_trellis_threads(tileRows, staged), 1, 1});
@@ -379,9 +385,9 @@ void addTrellisExperts(metal::CommandGraph &graph, const MoeBuffers &buffers, co
     graph.addresses(weights.chunks.planes());
   };
   rotate(buffers.input, weights.gate, 0, MOE_TRELLIS_GATHER);
-  pass(weights.gate, weights.up, 0, scratch.expertIntermediate, offsetof(MoeTileCount, gate_up_grid));
+  pass(weights.gate, weights.up, 0, scratch.expertIntermediate, gateUpOffset);
   rotate(scratch.expertIntermediate, weights.down, 2, MOE_TRELLIS_SWIGLU);
-  pass(weights.down, weights.down, 2, scratch.expertOutput, offsetof(MoeTileCount, down_grid));
+  pass(weights.down, weights.down, 2, scratch.expertOutput, downOffset);
 }
 
 // A resident block's passes on int8 activations (MoeConfig::int8Passes):
@@ -513,7 +519,10 @@ void MoE::addRouting(metal::CommandGraph &graph, const MoeBuffers &buffers, cons
 void MoE::addResident(metal::CommandGraph &graph, const MoeBuffers &buffers,
                       const BlockMoeWeights &weights, const MoePlan &plan) {
   if (!weights.stream) throw std::invalid_argument("a resident MoE block's experts run after its routing alone");
-  if (weights.gate.routed.isTrellis()) return;
+  if (weights.gate.routed.isTrellis()) {
+    addTrellisExperts(graph, buffers, weights, buffers.scratch.expertSlots, plan, MOE_TILES_RESIDENT);
+    return;
+  }
   addGather(graph, buffers, plan);
   addExperts(graph, buffers, weights, buffers.scratch.expertSlots, plan, groupParams(plan, weights, buffers),
              MOE_TILES_RESIDENT);
@@ -526,7 +535,8 @@ void MoE::addExpertOutputs(metal::CommandGraph &graph, const MoeBuffers &buffers
                            const BlockMoeWeights &weights, const MoePlan &plan) {
   const MoeGroupParams group = groupParams(plan, weights, buffers);
   if (weights.gate.routed.isTrellis()) {
-    addTrellisExperts(graph, buffers, weights, plan);
+    addTrellisExperts(graph, buffers, weights, weights.stream ? weights.loadSlotTable : weights.slotTable, plan,
+                      weights.stream ? MOE_TILES_LOADED : MOE_TILES_ALL);
   } else if (weights.stream) {
     addExperts(graph, buffers, weights, weights.loadSlotTable, plan, group, MOE_TILES_LOADED);
   } else if (plan.configuration().int8Passes) {
