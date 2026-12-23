@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 
 /// The menu bar item's panel, in Splash's own style: what runs, with its totals while it serves,
@@ -10,6 +11,13 @@ struct MenuBarPanel: View {
     /// The height of the Model rows, all of them, which the panel shows up to its limit.
     @State private var modelRows: CGFloat = 0
     @State private var agents = false
+    /// The AppKit view of the panel's content, held by reference: its window is the panel's own,
+    /// which a choice closes.
+    @State private var anchor = Anchor()
+
+    private final class Anchor {
+        weak var view: NSView?
+    }
 
     var body: some View {
         let server = state.server
@@ -41,8 +49,8 @@ struct MenuBarPanel: View {
                 Text(download).font(.callout).foregroundStyle(.secondary).padding(.horizontal, 10).padding(.bottom, 6)
             }
             Divider().padding(.horizontal, 8).padding(.vertical, 4)
-            PanelRow(title: "Open Server") { show(.server) }
-            PanelRow(title: "Open Chat") { show(.chat) }
+            PanelRow(title: "Open Server") { show(.server); hide() }
+            PanelRow(title: "Open Chat") { show(.chat); hide() }
             Divider().padding(.horizontal, 8).padding(.vertical, 4)
             if !state.installed.isEmpty {
                 // Its rows, as Coding Agents' do, come and go at once, as a menu's items do: the
@@ -60,6 +68,7 @@ struct MenuBarPanel: View {
                             ForEach(state.installed) { model in
                                 PanelRow(title: state.displayName(of: model.id), indent: true, check: model.id == checked) {
                                     state.choose(model.id)
+                                    hide()
                                 }
                                 .disabled(!state.canStart(model.id))
                             }
@@ -71,7 +80,10 @@ struct MenuBarPanel: View {
                 }
             }
             if let stop = state.stopItem {
-                PanelRow(title: "Stop \(state.displayName(of: stop.model))") { state.stop() }
+                PanelRow(title: "Stop \(state.displayName(of: stop.model))") {
+                    state.stop()
+                    hide()
+                }
                     .disabled(!stop.enabled)
             }
             if server.phase == .ready {
@@ -82,12 +94,15 @@ struct MenuBarPanel: View {
                         PanelRow(title: state.agentFolder == nil ? "\(agent.title)…" : agent.title, indent: true) {
                             openWindow(id: "main")
                             state.open(agent)
+                            hide()
                         }
                     }
+                    // The panel hides before the question it asks, which shows on its ground.
                     PanelRow(title: "Choose Folder…", shortcut: state.agentFolder?.lastPathComponent, indent: true) {
+                        hide()
                         state.chooseAgentFolder()
                     }
-                    CopyButton(copy: state.copyAPIAddress) { PanelLabel(title: "Copy API Address", indent: true, check: $0) }
+                    CopyButton(copy: { state.copyAPIAddress(); hide() }) { PanelLabel(title: "Copy API Address", indent: true, check: $0) }
                         .buttonStyle(.hoverFlush)
                 }
             }
@@ -98,6 +113,7 @@ struct MenuBarPanel: View {
         }
         .padding(6)
         .frame(width: 300)
+        .background(ViewAnchor { anchor.view = $0 })
         .onAppear { state.panelShows = true }
         .onDisappear { state.panelShows = false }
     }
@@ -126,7 +142,15 @@ struct MenuBarPanel: View {
     private func show(_ section: AppState.Section) {
         state.section = section
         openWindow(id: "main")
+        // A window the Dock still holds, which `openWindow` leaves there, comes forward.
+        if let window = state.dockIcon.window, window.isMiniaturized { window.deminiaturize(nil) }
         NSApp.activate()
+    }
+
+    /// The panel hides where a row chose, as a menu hides: the system keeps it open to a click
+    /// of its own, and a row that opens rows under it leaves it, for them.
+    private func hide() {
+        anchor.view?.window?.close()
     }
 }
 

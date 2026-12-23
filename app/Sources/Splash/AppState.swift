@@ -48,6 +48,51 @@ final class AppState {
     var showsSidebar: Bool {
         didSet { defaults.set(showsSidebar, forKey: Preference.sidebar) }
     }
+    /// Whether the Dock hides the app's icon while the window is minimized or closed, as the
+    /// Server screen's Launch Options set it, from one launch to the next; `dockIcon` takes it as
+    /// the window does.
+    var hideDockIcon: Bool {
+        didSet {
+            defaults.set(hideDockIcon, forKey: Preference.hideDockIcon)
+            dockIcon.sync()
+        }
+    }
+    /// The app's icon in the Dock, hidden while the window is minimized or closed where the user
+    /// has it (`hideDockIcon`).
+    let dockIcon: DockIcon
+    /// Whether the app starts the server with the model picked as it launches, as the Server
+    /// screen's Launch Options set it, from one launch to the next; `startAtLaunch` takes it once
+    /// `launch` has done its checks.
+    var startServerAtLaunch: Bool {
+        didSet { defaults.set(startServerAtLaunch, forKey: Preference.startServerAtLaunch) }
+    }
+    /// Whether the app opens without its window, running from the menu bar's item alone, as the
+    /// Server screen's Launch Options set it, from one launch to the next; the scene takes it as
+    /// the app launches (`AppDelegate.hidesWindowAtLaunch`), so that a choice changed while the app
+    /// runs holds from the next launch.
+    var hideWindowAtLaunch: Bool {
+        didSet { defaults.set(hideWindowAtLaunch, forKey: Preference.hideWindowAtLaunch) }
+    }
+    /// Whether the app launches at login, in the Mac's login items, as the Server screen's
+    /// Launch Options set it: the app's record of the choice, whose truth is the entry the
+    /// system keeps, which the user manages in the system's settings too and which `launch`
+    /// re-reads.
+    var launchAtLogin: Bool {
+        didSet {
+            guard oldValue != launchAtLogin else { return }
+            defaults.set(launchAtLogin, forKey: Preference.launchAtLogin)
+            // The entry, then the truth of it, back on the actor: a setting the system refuses
+            // takes the state the system keeps instead, which the choice then does.
+            let item = loginItem
+            let wanted = launchAtLogin
+            Task {
+                let kept = await item.set(wanted)
+                if launchAtLogin == wanted, kept != wanted { launchAtLogin = kept }
+            }
+        }
+    }
+    /// The Mac's keeping of the app in its login items (`launchAtLogin`).
+    let loginItem: any LoginItem
     /// The terminals and logs under the window's content, whether they show, as ⌘J has it, and
     /// the height the user dragged them to.
     let drawer: Drawer
@@ -77,8 +122,14 @@ final class AppState {
     private(set) var launchWait: String?
     /// Whether the window is open, and the menu bar's panel; while neither is, the server's status
     /// is asked less often (`Server.unwatched`). The menus' commands of the window open it where
-    /// it is closed (`SplashCommands`).
-    var windowShows = true { didSet { server.unwatched = !windowShows && !panelShows } }
+    /// it is closed (`SplashCommands`); a launch with the window hidden holds it closed
+    /// (`hideWindowAtLaunch`).
+    var windowShows: Bool {
+        didSet {
+            server.unwatched = !windowShows && !panelShows
+            dockIcon.sync()
+        }
+    }
     @ObservationIgnored var panelShows = false { didSet { server.unwatched = !windowShows && !panelShows } }
     var section = Section.server
     /// The launch options the next start uses; their API key reaches the Keychain once typed
@@ -109,19 +160,33 @@ final class AppState {
     @ObservationIgnored private var picking: String?
 
     /// The app on `runtime`, writing in `folders`, its API key in `keychain`, its settings in
-    /// `defaults`, its terminals running `shell`: none has a default, so that the app names the
-    /// user's at its one call site (`AppDelegate`) and no test reaches them by leaving one out.
-    init(runtime: Runtime, folders: Folders, keychain: Keychain, defaults: UserDefaults, shell: @escaping () -> Shell) {
+    /// `defaults`, its terminals running `shell`, its login item in `loginItem`: none has a
+    /// default, so that the app names the user's at its one call site (`AppDelegate`) and no
+    /// test reaches them by leaving one out.
+    init(runtime: Runtime, folders: Folders, keychain: Keychain, defaults: UserDefaults, shell: @escaping () -> Shell, loginItem: any LoginItem) {
         self.runtime = runtime
         self.keychain = keychain
         self.defaults = defaults
         showsSidebar = defaults.object(forKey: Preference.sidebar) as? Bool ?? true
+        hideDockIcon = defaults.bool(forKey: Preference.hideDockIcon)
+        startServerAtLaunch = defaults.bool(forKey: Preference.startServerAtLaunch)
+        let hidesWindowAtLaunch = defaults.bool(forKey: Preference.hideWindowAtLaunch)
+        hideWindowAtLaunch = hidesWindowAtLaunch
+        // The app's own record of the choice, from its last launch: the entry the system keeps
+        // is its truth, which `launch` re-reads, and the record keeps the choice steady while
+        // the service answers.
+        launchAtLogin = defaults.bool(forKey: Preference.launchAtLogin)
+        self.loginItem = loginItem
+        // The scene leaves the window unopened where the app opens hidden, so that it is not shown
+        // from the first, which the Dock's icon reads as closed (`DockIcon`).
+        windowShows = !hidesWindowAtLaunch
         options = ServeSettings.current(defaults)
         modelFiles = Self.keptModelFiles(defaults)
         downloaded = defaults.data(forKey: Preference.components).flatMap {
             try? PropertyListDecoder().decode([InstalledComponent].self, from: $0)
         } ?? []
         drawer = Drawer(shell: shell)
+        dockIcon = DockIcon()
         chats = ChatStore(folder: folders.chats)
         draft = Draft(files: chats.attachments, kept: chats.drafts) { [chats] in chats.selection }
         server = Server(runtime: runtime, log: folders.logs.appending(path: "server.log"), defaults: defaults)
@@ -319,6 +384,12 @@ final class AppState {
         server.families = families
         launchWait = nil
         installCached()
+        // The entry the system keeps is the choice's truth, which the user manages in the
+        // system's settings too: take it, without holding the launch for the service's answer.
+        Task {
+            let kept = await loginItem.enabled()
+            if kept != launchAtLogin { launchAtLogin = kept }
+        }
     }
 
     /// Installs, without downloading, the models other tools or a source checkout of Splash left
@@ -380,6 +451,13 @@ final class AppState {
         } catch {
             keyProblem = error.localizedDescription
         }
+    }
+
+    /// Starts the model picked where the user has the app start the server as it launches, and the
+    /// app and the model can (`canStart`); the delegate asks it once `launch` has done its checks.
+    func startAtLaunch() {
+        guard startServerAtLaunch, let model = selection else { return }
+        start(model)
     }
 
     /// Starts `model` with the launch options, stopping the one that runs first, where it can start

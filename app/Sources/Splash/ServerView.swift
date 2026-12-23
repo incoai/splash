@@ -131,6 +131,50 @@ private struct ServerSections: View {
                     otherModels
                 }
                 LaunchOptions(advanced: advanced, expanded: advanced ? Set(LaunchOption.Section.allCases) : [])
+                GroupedSection {
+                    Toggle(isOn: Binding(get: { state.hideDockIcon }, set: { state.hideDockIcon = $0 })) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Hide Dock Icon")
+                            Text("Splash leaves the Dock while this window is minimized or closed, and runs from the menu bar alone.")
+                                .font(.callout)
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                    .accessibilityHint("The Dock hides Splash while its window is minimized or closed.")
+                    Toggle(isOn: Binding(get: { state.startServerAtLaunch }, set: { state.startServerAtLaunch = $0 })) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Start Server on Startup")
+                            Text("Splash starts the model picked, with the launch options, as it opens.")
+                                .font(.callout)
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                    .accessibilityHint("Splash starts its server as it opens.")
+                    Toggle(isOn: Binding(get: { state.hideWindowAtLaunch }, set: { state.hideWindowAtLaunch = $0 })) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Hide Window on Startup")
+                            Text("Splash opens without its window, showing only its item in the menu bar.")
+                                .font(.callout)
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                    .accessibilityHint("Splash opens without its window.")
+                    Toggle(isOn: Binding(get: { state.launchAtLogin }, set: { state.launchAtLogin = $0 })) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Launch at Login")
+                            Text("The Mac starts Splash as the user logs in, in its login items.")
+                                .font(.callout)
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                    .accessibilityHint("The Mac starts Splash at login.")
+                } header: {
+                    SectionTitle(text: "Splash")
+                }
             }
             GroupedSection {
                 ForEach(available, id: \.id) { variant in

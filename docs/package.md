@@ -191,7 +191,7 @@ takes the family's own ([Drafts](models.md#drafts)). The download's row counts
 the draft's bytes under its bar while the model's own files have not begun,
 all that such an update fetches. While a model runs, the Server shows its context
 limit, from `/v1/models`, and its `/status`, asked every 2 s,
-or every 10 s while neither the window nor the menu bar's panel is open: requests,
+or every 10 s while the window is closed and the menu bar's panel is shut, a launch that opens no window, the app's running from the menu bar, keeping the 2 s: requests,
 answering and prompt speed, time to first token, the tokens generated, read and
 taken from the cache, and the Metal memory it holds, with a row for each
 request, folded: from the server's line that starts it or the status that has it
@@ -239,7 +239,18 @@ SwiftTerm, and the server's and the downloads' logs as they are written.
 Quitting stops what runs. A quit from ⌘Q, the menus or the Dock asks first
 where it would cut off requests the model is answering, a download or a program
 a terminal runs; one from a script, the system as it logs out, a signal or an
-update quits at once. Its icon is `app/AppIcon.icon`, an Icon Composer document
+update quits at once. The Server screen's **Launch Options** is followed by the
+app's own choices, kept from one launch to the next: **Hide Dock Icon**, off by
+default, has the Dock hide the app's icon while the window is minimized or
+closed, the app then running from the menu bar's item alone, the icon coming
+back with the window, as the panel's Open rows bring it forward; **Start
+Server on Startup**, off by default, starts the server with the model picked as
+the app opens; **Hide Window on Startup**, off by default, opens the app
+without its window, which the menu bar's panel opens, the panel hiding where
+a row chose, as a menu hides; and **Launch at Login**, off by default, has the
+Mac launch the app at login, in the login items, which the user manages in the
+system's settings too. Its
+icon is `app/AppIcon.icon`, an Icon Composer document
 `actool` compiles, which needs the full Xcode; its mark, three arcs of water
 springing from a rippled surface, is the menu bar's too (`SplashMark`), and the
 chat page's (`server/favicon.svg`). `make check-app` runs its tests, one at a
