@@ -289,29 +289,23 @@ inline void decode(device const bfloat *table, device const float *sums, device 
     }
   }
   if (splits > 1) {
-    // Partials [lane][split][8 rows][destination columns], one counter per
-    // tile of destination columns: the segments of a projection never share them.
-    const uint stride = p.out_stride;
+    // Partials [lane][row pair][destination columns][split][2 rows], one counter
+    // per tile of destination columns: the segments of a projection never share
+    // them.
     device atomic_uint *counter = counters + (p.out_offset + base) / GGUF_TILE_COLUMNS;
+    const auto at = [&](uint r, uint nf) __attribute__((always_inline)) {
+      return reinterpret_cast<device coherent(device) float2 *>(partials) +
+             (ulong(r * 4 + fn / 2) * p.out_stride + p.out_offset + base + nf * 8 + fm) * splits;
+    };
 #pragma unroll
     for (uint r = 0; r < L; ++r)
 #pragma unroll
-      for (uint nf = 0; nf < 2; ++nf) {
-        device coherent(device) float *slot =
-            partials + ((ulong(r) * splits + tg.y) * 8 + fn) * stride + p.out_offset + base + nf * 8 + fm;
-        slot[0] = acc[r][nf].x;
-        slot[stride] = acc[r][nf].y;
-      }
+      for (uint nf = 0; nf < 2; ++nf) at(r, nf)[tg.y] = acc[r][nf];
     if (!split_arrive_last(counter, splits, tid, arrival)) return;
 #pragma unroll
     for (uint r = 0; r < L; ++r)
 #pragma unroll
-      for (uint nf = 0; nf < 2; ++nf)
-        acc[r][nf] = split_sum(acc[r][nf], tg.y, splits, [&](uint s) {
-          device coherent(device) float *slot =
-              partials + ((ulong(r) * splits + s) * 8 + fn) * stride + p.out_offset + base + nf * 8 + fm;
-          return float2(slot[0], slot[stride]);
-        });
+      for (uint nf = 0; nf < 2; ++nf) acc[r][nf] = split_sum(at(r, nf), splits);
     split_release(counter, tid);
   }
 #pragma unroll

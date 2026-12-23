@@ -233,7 +233,7 @@ inline void project_trellis(device const bfloat *input, device const uint *tiles
   device const uint *output_signs = signs + K / 32;
   const uint blocks = K / p.block;
   const auto correction = [&](uint row) { return trellis_correction(tensor_code, sums + ulong(row) * blocks, blocks); };
-  const auto partial = [&](uint s, uint row, uint column) { return (ulong(s) * p.rows + row) * p.out_stride + column; };
+  const auto partial = [&](uint row, uint column) { return partials + (ulong(row) * p.out_stride + column) * p.splits; };
   trellis_codes()(tensor_code, [&](uint code) {
     const uint strip_words = K / 16 * trellis_words(code);
     // An fp32 destination's rows carry their low parts (trellis_rotate_block Split).
@@ -270,7 +270,7 @@ inline void project_trellis(device const bfloat *input, device const uint *tiles
               const uint r = i / TRELLIS_OUTPUT_BLOCK, c = i % TRELLIS_OUTPUT_BLOCK;
               float total = 0.0f;
               for (uint q = 0; q < kParts; ++q) total += shared.parts[q][r][c];
-              partials[partial(split, first + r, block0 + c)] = total;
+              partial(first + r, block0 + c)[split] = total;
             }
           }
         });
@@ -282,11 +282,7 @@ inline void project_trellis(device const bfloat *input, device const uint *tiles
   for (uint row = sg; row < live; row += kSimdgroups) {
     float4 v;
 #pragma unroll
-    for (uint j = 0; j < 4; ++j) {
-      float total = 0.0f;
-      for (uint s = 0; s < p.splits; ++s) total += partials[partial(s, row, block0 + j * 32 + lane)];
-      v[j] = total;
-    }
+    for (uint j = 0; j < 4; ++j) v[j] = split_sum(partial(row, block0 + j * 32 + lane), p.splits);
     trellis_store_row<Out, Residual>(v, correction(row), scales, output_signs, local0, residual, output,
                                      ulong(row) * p.out_stride + block0, lane);
   }

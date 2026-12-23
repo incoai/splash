@@ -108,7 +108,7 @@ inline void hyper_norm_loaded_row(device float *streams, device const float *nor
 // where the rows outnumber the GPU's cores (HyperConnection::normGroupRows). Each threadgroup combines, sums and
 // normalizes its stream of each row as the loaded kernel's threadgroup does.
 // Injecting, it stores its stream's part of each of its rows' injection dots
-// to `partials` [row][stream][dot] and arrives at its group's counter
+// to `partials` [row][dot][stream] and arrives at its group's counter
 // (kernels/common/split_reduce.h, zero before and after); the group's last to
 // arrive adds the streams' parts in stream order into the weights, after every
 // threadgroup of the group read the weights before the mix. The loaded kernel
@@ -188,10 +188,10 @@ inline void hyper_norm_stream_rows(device float *streams, device const float *no
   if (tid < kRows * kStreams)
     for (uint g = 0; g < kSimdgroups; ++g) own += scratch[(g * kRows + r) * kStreams + j];
   device coherent(device) float *parts = partials + ulong(first_row) * kStreams * kStreams;
-  if (tid < rows * kStreams) parts[(r * kStreams + s) * kStreams + j] = own;
+  if (tid < rows * kStreams) parts[(r * kStreams + j) * kStreams + s] = own;
   if (!split_arrive_last(counters + group, kStreams, tid, arrival)) return;
   if (tid < rows * kStreams) {
-    const float dot = split_sum(own, s, kStreams, [&](uint t) { return parts[(r * kStreams + t) * kStreams + j]; });
+    const float dot = split_sum(parts + (r * kStreams + j) * kStreams, kStreams);
     weights[(first_row + r) * kStreams + j] = 2.0f * splash_sigmoid(dot / kStreams);
   }
   split_release(counters + group, tid);

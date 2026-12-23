@@ -345,7 +345,7 @@ LinearScratchSize LinearPlan::scratchSize() const noexcept {
             .counters = split ? uint64_t{n / TRELLIS_OUTPUT_BLOCK} * sizeof(uint32_t) : 0,
             .rotated = trellisRotatedBytes(storageRows(), k, block_, elementBytes(destination_))};
   }
-  // Column tile: split, [split][row][column] fp32 partials of its rows, a
+  // Column tile: split, [row][column][split] fp32 partials of its rows, a
   // one-pass gate/up's of both tensors, and one counter per column tile.
   // Matrix tile: split, [split][row][column] fp32 partials of its rows and
   // one counter per 32 columns of each row group.
@@ -361,9 +361,9 @@ LinearScratchSize LinearPlan::scratchSize() const noexcept {
                                                   uint64_t{n / GGUF_COLUMN_COLUMNS} * sizeof(uint32_t)}
                               : LinearScratchSize{};
   }
-  // Register tile: the Table16 table and sums, and split, [lane][split][row]
-  // [column] partials and one counter per 64-column tile, which covers every
-  // lane.
+  // Register tile: the Table16 table and sums, and split, [lane][row pair]
+  // [column][split][2 rows] partials and one counter per 64-column tile, which
+  // covers every lane.
   if (config_.tile == LinearTile::GgufRegister) {
     const uint64_t rows = storageRows();
     return {tableBytes(k, rows), tableSumsBytes(LinearInput::Table16, k, rows),

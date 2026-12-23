@@ -74,16 +74,16 @@ inline void project(device const bfloat *input, Planes planes, Planes up, device
     }
   const uint destination = p.out_offset + column;
   if (p.splits > 1) {
-    // Partials [split][row][column], a gate/up's the gate's columns then the up's at out_stride on; the last
+    // Partials [row][column][split], a gate/up's the gate's columns then the up's at out_stride on; the last
     // partition to arrive adds them in split order (kernels/common/split_reduce.h).
     const uint width = Tensors * p.out_stride;
-    const auto at = [&](uint s, uint t, uint r) { return (ulong(s) * p.rows + r) * width + t * p.out_stride + destination; };
+    const auto at = [&](uint t, uint r) { return (ulong(r) * width + t * p.out_stride + destination) * p.splits; };
 #pragma unroll
     for (ushort t = 0; t < Tensors; ++t)
 #pragma unroll
       for (ushort r = 0; r < Rows; ++r) {
         if (r >= p.rows) break;
-        partials[at(split, t, r)] = sums[t][r];
+        partials[at(t, r) + split] = sums[t][r];
       }
     device atomic_uint *counter = counters + p.out_offset / GGUF_COLUMN_COLUMNS + tile;
     if (!split_arrive_last_simdgroup(counter, p.splits, lane)) return;
@@ -92,7 +92,7 @@ inline void project(device const bfloat *input, Planes planes, Planes up, device
 #pragma unroll
       for (ushort r = 0; r < Rows; ++r) {
         if (r >= p.rows) break;
-        sums[t][r] = split_sum(sums[t][r], split, p.splits, [&](uint s) { return partials[at(s, t, r)]; });
+        sums[t][r] = split_sum(partials + at(t, r), p.splits);
       }
     split_release(counter, lane);
   }

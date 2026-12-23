@@ -6,9 +6,9 @@ using namespace metal;
 // kernels. Each of the `splits` threadgroups of one output tile stores its
 // fp32 partials, in its kernel's own layout, through a device
 // coherent(device) pointer and then arrives at the tile's counter. The last
-// one to arrive adds the splits in split order, its own from registers, and
-// returns the counter to zero for the next dispatch. The result does not
-// depend on scheduling, and no threadgroup waits for another.
+// one to arrive adds the splits in split order (split_sum) and returns the
+// counter to zero for the next dispatch. The result does not depend on
+// scheduling, and no threadgroup waits for another.
 
 // True in every thread of the threadgroup that arrives last. A store reaches
 // another threadgroup's load only between two device-scope fences, the
@@ -53,8 +53,42 @@ inline bool split_arrive_last_simdgroup(device atomic_uint *counter, uint splits
   return true;
 }
 
-// The splits' partials added in split order: `own` for split `self`,
-// `partial(s)` for every other split s.
+// One value's partials, [split], or two values' in float2, [split][2], added in
+// split order; `splits` is a power of two from 2 on. They are read 16 bytes at
+// a time: a thread's coherent loads take their latencies one after the other,
+// and one load a split took a third of a [256 x 8192] Q8_0 projection's time at
+// 8 rows in 16 splits and half of it at 16 rows (80-core M3 Ultra).
+inline float split_sum(device const coherent(device) float *partials, uint splits) {
+#pragma clang fp reassociate(off)
+  if (splits == 2) {
+    const float2 v = *reinterpret_cast<device const coherent(device) float2 *>(partials);
+    return v.x + v.y;
+  }
+  float total = 0.0f;
+  for (uint s = 0; s < splits; s += 4) {
+    const float4 v = *reinterpret_cast<device const coherent(device) float4 *>(partials + s);
+    total += v.x;
+    total += v.y;
+    total += v.z;
+    total += v.w;
+  }
+  return total;
+}
+inline float2 split_sum(device const coherent(device) float2 *partials, uint splits) {
+#pragma clang fp reassociate(off)
+  float2 total = float2(0.0f);
+  for (uint s = 0; s < splits; s += 2) {
+    const float4 v = *reinterpret_cast<device const coherent(device) float4 *>(partials + s);
+    total += v.xy;
+    total += v.zw;
+  }
+  return total;
+}
+// The same for partials in [split][row][column], one load each: `own` for
+// split `self`, `partial(s)` for every other split s. The staged tile's stay
+// so: reading them as above changes how shader validation compiles its unsplit
+// plans, and on an 80-core M3 Ultra some formats then summed wrong under it.
+// The matrix tile's do too, unmeasured on the GPUs that plan it.
 template <typename T, typename Partial>
 inline T split_sum(T own, uint self, uint splits, Partial partial) {
 #pragma clang fp reassociate(off)
