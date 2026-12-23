@@ -77,6 +77,9 @@ jobs:
         uses: ./.github/actions/metal-toolchain
       - name: Test the desktop app
         run: make check-app
+        env:
+          # One test keeps a secret in the login Keychain, which no other reaches.
+          SPLASH_APP_KEYCHAIN: 1
 
   sanitizers:
     name: Native sanitizers (${{ matrix.title }})

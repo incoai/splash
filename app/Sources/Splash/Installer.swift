@@ -48,8 +48,8 @@ final class Installer {
     /// A failure the installer reports as it ends: its class, which the app words, and its own
     /// message for the rest, which the log keeps.
     struct Failure: Decodable, Equatable {
-        /// "not_found", "offline", "interrupted", "auth" and "disk" are worded by the app; any
-        /// other shows the message.
+        /// "not_found", "offline", "interrupted", "auth", "gated" and "disk" are worded by the app;
+        /// any other shows the message.
         let kind: String?
         let message: String
         /// For a disk without room before the download, the bytes the model's download still
@@ -57,11 +57,33 @@ final class Installer {
         /// none for one that filled during it.
         var needed: Int64?
         var available: Int64?
+        /// For access refused, the Hub's status, whether a token went with the request, and of a
+        /// model whose license is to be accepted first the page to do so on (`failure_details` in
+        /// `install/hub.py`).
+        var status: Int?
+        var signed_in: Bool?
+        var page: URL?
 
         /// The failure a line of the installer's output reports, if it is an error event.
         init?(line: String) {
             guard let failure: Failure = Installer.event("error", in: line) else { return nil }
             self = failure
+        }
+    }
+
+    /// Access that Hugging Face refused, for the user to accept a license or to sign in
+    /// (`RefusalRow`).
+    struct Refusal: Equatable {
+        /// Where the license is accepted, where that is what it lacks.
+        let page: URL?
+        let status: Int
+        let signedIn: Bool
+        /// Whose token it was asked for with.
+        let access: HubAccess
+
+        init?(_ failure: Failure, with access: HubAccess) {
+            guard let status = failure.status, let signedIn = failure.signed_in else { return nil }
+            (page, self.status, self.signedIn, self.access) = (failure.page, status, signedIn, access)
         }
     }
 
@@ -122,11 +144,11 @@ final class Installer {
         }
     }
 
-    /// A failure installing `model`, in words a user can act on. A disk without room is worded for
-    /// the model asked for, whichever of its repositories was downloading, its draft's first: by its
-    /// figures, where the check before the download found it: what it needs and how much more than
-    /// is free, two figures that read apart however they round; without, where the disk filled
-    /// during it.
+    /// A failure installing `model`, in words a user can act on; access refused has its own
+    /// (`Refusal.remedy`). A disk without room is worded for the model asked for, whichever of its
+    /// repositories was downloading, its draft's first: by its figures, where the check before the
+    /// download found it: what it needs and how much more than is free, two figures that read apart
+    /// however they round; without, where the disk filled during it.
     nonisolated static func problem(_ failure: Failure, model: String) -> String {
         let name = model.split(separator: ":")[0]
         switch failure.kind {
@@ -142,9 +164,6 @@ final class Installer {
             return "Splash couldn’t reach Hugging Face. Check the internet connection, then try again."
         case "interrupted":
             return "The connection to Hugging Face dropped during the download. Check the internet connection, then try again."
-        case "auth":
-            return "Hugging Face refused access to \(name). Sign in with an account that can read it (hf auth login) and, "
-                + "if the model asks, accept its terms at huggingface.co/\(name), then try again."
         default:
             return failure.message
         }
@@ -158,13 +177,16 @@ final class Installer {
     /// The download of the model's draft, which the download's row counts in words while the
     /// model's own has not begun: all a check for updates fetches where it replaces the draft.
     private(set) var draftProgress: Progress?
-    /// The last installation that failed: its model and why.
-    private(set) var failure: (model: String, message: String)?
+    /// The last installation that failed: its model and why, and the refusal of access where it was
+    /// one.
+    private(set) var failure: (model: String, message: String, refusal: Refusal?)?
     /// What the installer does with a model: downloads it, checks an installed one for updates,
     /// which downloads only what has moved on, if anything, or removes an installed one.
     enum Work: Equatable {
-        case download, check, removal
+        /// With what so many `steps` of an image or video model need.
+        case download(steps: Int? = nil)
         case component(ModelComponent, model: String)
+        case check, removal
 
         var isDownload: Bool {
             switch self {
@@ -183,9 +205,19 @@ final class Installer {
             case .removal: "Deleting \(name)"
             }
         }
+
+        /// That it failed at `model`, by the `names` to show for models.
+        func failure(_ model: String, names: (String) -> String) -> String {
+            switch self {
+            case .download: "\(names(model)) couldn’t download"
+            case .component(_, let target): "Couldn’t download \(model) for \(names(target))"
+            case .check: "Splash couldn’t check \(names(model)) for updates"
+            case .removal: "Splash couldn’t delete \(names(model))"
+            }
+        }
     }
     /// What the installation running does, or else what the last one did.
-    private(set) var work = Work.download
+    private(set) var work = Work.download()
     /// The last check for updates or deletion that ended, as the installer reported it: its model,
     /// and what it found or freed.
     private(set) var finished: (model: String, result: Result)?
@@ -194,8 +226,9 @@ final class Installer {
     @ObservationIgnored var installed: (String) -> Void = { _ in }
     /// The requested target model and its downloaded folder, only after a successful exit.
     @ObservationIgnored var componentInstalled: (String, InstalledComponent) -> Void = { _, _ in }
-    /// Called once a check ended or a deletion ran, which may have changed a model's files.
-    /// Pass the model ID only once its removal is confirmed so the app can forget its file choices.
+    /// Called once a check ended or a deletion ran, or a download stopped short, which may have
+    /// changed the files there are. Pass the model ID only once its removal is confirmed so the app
+    /// can forget its file choices.
     @ObservationIgnored var changed: (String?) -> Void = { _ in }
 
     /// The downloads' log, which each download begins again.
@@ -205,6 +238,8 @@ final class Installer {
     /// A leftover download gets Ctrl+C, which removes its temporary files as it ends.
     let record: ChildRecord
     private var cancelled = false
+    /// Whose token the installer running got.
+    private var access = HubAccess()
     private var reported: Failure?
     private var component: InstalledComponent?
     /// What the check running found, or the bytes the deletion running freed, as reported.
@@ -231,17 +266,18 @@ final class Installer {
     }
 
     /// Downloads `model`, or checks it for updates (`Work`).
-    func install(_ model: String, _ work: Work = .download, textOnly: Bool = false) {
+    func install(_ model: String, _ work: Work = .download(), textOnly: Bool = false) {
         run(model, work, textOnly: textOnly)
     }
 
     /// Removes `model`, an installed one, with the files of it that no other installation uses
-    /// (`install/models.py remove`), which a server serving it refuses.
-    func remove(_ model: String, textOnly: Bool = false) {
-        run(model, .removal, textOnly: textOnly)
+    /// (`install/models.py remove`), which a server serving it refuses. The models `parts`, which
+    /// are of use with it alone, go with it, or where one can't, as while it generates, all stay.
+    func remove(_ model: String, with parts: [String] = [], textOnly: Bool = false) {
+        run(model, .removal, textOnly: textOnly, parts: parts)
     }
 
-    private func run(_ model: String, _ work: Work, textOnly: Bool) {
+    private func run(_ model: String, _ work: Work, textOnly: Bool, parts: [String] = []) {
         guard child == nil else { return }
         self.model = model
         self.work = work
@@ -258,20 +294,23 @@ final class Installer {
         resetLog(log)
         do {
             let command = switch work {
-            case .download, .check: runtime.installCommand(model, textOnly: textOnly)
-            case .removal: runtime.removeCommand(model, textOnly: textOnly)
+            case .download(let steps): runtime.installCommand(model, textOnly: textOnly, steps: steps)
+            case .check: runtime.installCommand(model, textOnly: textOnly)
+            case .removal: runtime.removeCommand(model, with: parts, textOnly: textOnly)
             case .component(let kind, _): runtime.componentCommand(kind, repo: model)
             }
             let removed = work == .removal ? runtime.trackRemoval(model, textOnly: textOnly) : nil
+            var environment = runtime.environment
+            if work != .removal { (environment, access) = runtime.hubAccess() }
             child = try record.start(
                 command,
-                environment: runtime.environment,
+                environment: environment,
                 log: log,
                 line: { [weak self] in self?.received($0) },
                 exited: { [weak self] in self?.exited($0, unlinked: removed) }
             )
         } catch {
-            failure = (model, "Splash couldn’t start: \(error.localizedDescription)")
+            failure = (model, "Splash couldn’t start: \(error.localizedDescription)", nil)
             self.model = nil
             return
         }
@@ -354,7 +393,7 @@ final class Installer {
             case .component(let kind, let target):
                 guard !cancelled else { return }
                 guard let component, component.kind == kind, component.repo == model, component.path.hasPrefix("/") else {
-                    failure = (model, "The download did not return a folder for this selection.")
+                    failure = (model, "The download did not return a folder for this selection.", nil)
                     return
                 }
                 componentInstalled(target, component)
@@ -365,7 +404,9 @@ final class Installer {
             }
         } else if !cancelled {
             failure = (model, reported.map { Self.problem($0, model: model) }
-                ?? "It stopped unexpectedly. The log has the details.")
+                ?? "It stopped unexpectedly. The log has the details.", reported.flatMap { Refusal($0, with: access) })
         }
+        // What a download got until it stopped is no longer to download.
+        if status != 0, work != .removal { changed(nil) }
     }
 }

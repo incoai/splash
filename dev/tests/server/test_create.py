@@ -22,7 +22,7 @@ from dev.tests.generation_fixtures import (
     Z_IMAGE,
     GenerationTestCase,
 )
-from install import diffusion, generation_models
+from install import diffusion, generation_models, paths
 from server import create, loopback
 
 NODE = shutil.which("node")
@@ -436,6 +436,19 @@ class PageTest(DownloadsTestCase):
         for own, chats in zip(themes(PAGE), themes(chat), strict=True):
             self.assertTrue(own)
             self.assertLessEqual(own, chats)
+
+    def test_it_words_a_failed_download_as_the_app_and_comfyui_do(self):
+        table = re.search(r"const TROUBLES = \{(.*?)\};", PAGE.read_text(), re.S)[1]
+        sentences = re.findall(r"'(.+)'", table)
+        self.assertEqual(len(sentences), 3)
+        for other in (
+            "app/Sources/Splash/Installer.swift",
+            "comfyui/comfyui-splash/web/downloads.js",
+        ):
+            words = (paths.ROOT / other).read_text()
+            for sentence in sentences:
+                with self.subTest(other=other, sentence=sentence):
+                    self.assertIn(f'"{sentence}"', words)
 
     def test_it_opens_on_the_model_that_it_was_opened_with(self):
         asked, unknown = (

@@ -1,8 +1,7 @@
 import SwiftUI
 
 /// The menu bar item's panel, in Splash's own style: what runs, with its totals while it serves,
-/// any download, then the window's two parts, the models on this Mac to run, stopping the model,
-/// its coding agents, and quitting.
+/// any download, then the window's two parts, the models on this Mac to run, stopping the model, its coding agents, and quitting.
 struct MenuBarPanel: View {
     @Environment(AppState.self) private var state
     @Environment(\.openWindow) private var openWindow

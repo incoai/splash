@@ -4,36 +4,53 @@ import UniformTypeIdentifiers
 /// The width of the Server screen's column.
 private let column: CGFloat = 640
 
-/// The Server screen, where the window opens: the models on this Mac to pick from, how they
-/// start, the suggested ones this Mac can run to download, and, under them all, what runs with
-/// Start, Stop and Switch. Models start and change here, from the menu bar's panel
-/// (`MenuBarPanel`) and from the composer (`EngineSlot`), with the same launch options and by the
-/// same rule (`AppState.canStart`).
+/// The Server screen, where the window opens, in two tabs. The language models: those on this Mac to
+/// pick from, how they start, those to download, and, under them all, what runs with Start, Stop
+/// and Switch. And the image and video models: those on this Mac, those to download, and, under
+/// them, what makes images and videos with the one picked (`GenerationSections`, `GenerationBar`).
+/// Language models start and change here, from the menu bar's panel (`MenuBarPanel`) and from the
+/// composer (`EngineSlot`), with the same launch options and by the same rule
+/// (`AppState.canStart`).
 struct ServerView: View {
     @Environment(AppState.self) private var state
     @State private var download: DownloadTarget?
+    @State private var signIn: SignIn?
     /// For pictures of the screen: the launch options' Advanced group and the request log open.
     var advanced = false
 
     var body: some View {
         GroupedPage(column: column) {
-            ServerSections(advanced: advanced, download: $download)
-        }
-        .safeAreaInset(edge: .bottom, spacing: 0) {
-            if !state.installed.isEmpty || state.server.running {
-                VStack(spacing: 0) {
-                    Divider()
-                    ControlBar()
-                }
-                .background(.bar)
+            Segments(selected: state.modelsTab, height: 28, pick: { state.modelsTab = $0 }, segments: [
+                .init(title: "Language Models", value: .language),
+                .init(title: "Image & Video", value: .media),
+            ])
+            .frame(maxWidth: .infinity)
+            switch state.modelsTab {
+            case .language: ServerSections(advanced: advanced, download: $download, signIn: $signIn)
+            case .media: GenerationSections(download: $download, signIn: $signIn)
             }
         }
-        .onAppear { state.refresh() }
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            switch state.modelsTab {
+            case .language: if !state.installed.isEmpty || state.server.running { ControlBar() }
+            case .media: if let model = state.generationSelection { GenerationBar(model: model) }
+            }
+        }
+        .onAppear(perform: look)
+        // Back from another app, which can have made room, or have signed in to Hugging Face.
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in look() }
         .sheet(item: $download) { DownloadSheet(target: $0) }
+        .sheet(item: $signIn) { SignInSheet(signIn: $0) }
+    }
+
+    /// Looks at the models there are, and at who is signed in to Hugging Face.
+    private func look() {
+        state.refresh()
+        state.account.refresh()
     }
 }
 
-/// The Server screen's sections, in the hierarchy of its page (`GroupedPage`), where they change
+/// The language models' sections, in the hierarchy of its page (`GroupedPage`), where they change
 /// shape as one: rows and sections fade in and out as the models, downloads and options change, the
 /// rows after them moving along; as the server's stage changes too, as the rest of the window does
 /// (`MainView`).
@@ -41,6 +58,7 @@ private struct ServerSections: View {
     @Environment(AppState.self) private var state
     let advanced: Bool
     @Binding var download: DownloadTarget?
+    @Binding var signIn: SignIn?
 
     var body: some View {
         let suggestions = state.catalog.suggestions(memory: Catalog.memory)
@@ -51,6 +69,7 @@ private struct ServerSections: View {
         let first = state.installed.isEmpty
         let failed = if case .failed = state.server.phase { true } else { false }
         let warming = state.server.phase == .starting && state.server.step == .warming
+        let installing = state.installs(in: .language)
         Group {
             if state.server.phase == .ready {
                 ActivitySection(advanced: advanced)
@@ -58,8 +77,7 @@ private struct ServerSections: View {
             // A model its check for updates is giving its tower or draft says so in the download's row.
             let awaitingVision = state.awaitingVision.filter { $0.id != state.installer.model }
             let awaitingDraft = state.awaitingDraft.filter { $0.id != state.installer.model }
-            if first || failed || warming || state.installer.failure != nil || state.installer.finished != nil
-                || state.installer.running || state.keyProblem != nil || !awaitingVision.isEmpty || !awaitingDraft.isEmpty {
+            if first || failed || warming || installing || state.keyProblem != nil || !awaitingVision.isEmpty || !awaitingDraft.isEmpty {
                 GroupedSection {
                     if let problem = state.keyProblem {
                         NoticeRow(title: "Splash can’t use its API key",
@@ -75,31 +93,7 @@ private struct ServerSections: View {
                                   action: state.server.remedy.map { remedy in (remedy.title, { state.retry(model, with: remedy) }) })
                     }
                     if warming { WarmupRow() }
-                    if let failure = state.installer.failure {
-                        let name = state.displayName(of: failure.model)
-                        switch state.installer.work {
-                        case .download:
-                            NoticeRow(title: "\(name) couldn’t download", message: failure.message, log: .downloads,
-                                      dismiss: state.installer.dismissFailure,
-                                      action: ("Download Again", { state.download(failure.model) }))
-                        case .component(let kind, let model):
-                            NoticeRow(title: "Couldn’t download \(failure.model) for \(state.displayName(of: model))",
-                                      message: failure.message, log: .downloads, dismiss: state.installer.dismissFailure,
-                                      action: state.isInstalled(model) ? ("Download Again", {
-                                          state.downloadComponent(kind, repo: failure.model, for: model)
-                                      }) : nil)
-                        case .check:
-                            NoticeRow(title: "Splash couldn’t check \(name) for updates", message: failure.message,
-                                      log: .downloads, dismiss: state.installer.dismissFailure,
-                                      action: ("Check Again", { state.checkForUpdates(failure.model) }))
-                        case .removal:
-                            NoticeRow(title: "Splash couldn’t delete \(name)", message: failure.message, log: .downloads,
-                                      dismiss: state.installer.dismissFailure)
-                        }
-                    }
-                    if let finished = state.installer.finished {
-                        FinishedRow(model: finished.model, result: finished.result)
-                    }
+                    if installing { InstallerNotices(signIn: $signIn) }
                     ForEach(awaitingVision) { model in
                         // One download at a time, and the model that runs is updated once stopped.
                         let serving = state.serving(model.id)
@@ -115,7 +109,7 @@ private struct ServerSections: View {
                                   action: serving || !state.ready || state.installer.running
                                       ? nil : ("Update", { state.checkForUpdates(model.id) }))
                     }
-                    if state.installer.running { DownloadRow() }
+                    if installing && state.installer.running { DownloadRow() }
                 } header: {
                     if first && state.findingCachedModels { findingModels }
                 }
@@ -126,9 +120,9 @@ private struct ServerSections: View {
                         ModelRow(model: model) { download = .component($0, model: model.id) }
                     }
                 } header: {
-                    SectionTitle(text: "Models on This Mac")
+                    SectionTitle(text: "On This Mac")
                 } footer: {
-                    otherModels
+                    OtherModels(local: true, download: $download, signIn: $signIn)
                 }
                 LaunchOptions(advanced: advanced, expanded: advanced ? Set(LaunchOption.Section.allCases) : [])
             }
@@ -141,15 +135,14 @@ private struct ServerSections: View {
                 if !available.isEmpty { SectionTitle(text: "Available to Download") }
             } footer: {
                 if !state.catalog.suggestsForThisMac, let minimum = state.catalog.minimumMemory {
-                    Text("The models Splash suggests need at least \(minimum) GB of memory, and this Mac has \(Catalog.memory) GB. A smaller model may still run here: download one by its Hugging Face ID, or add model files from this Mac.")
+                    Text("The language models Splash suggests need at least \(minimum) GB of memory, and this Mac has \(Catalog.memory) GB. A smaller model may still run here: download one by its Hugging Face ID, or add model files from this Mac.")
                 }
-                if first { otherModels }
+                if first { OtherModels(local: true, download: $download, signIn: $signIn) }
             }
         }
         .transition(Motion.comingAndGoing)
-        .animation(Motion.settle, value: Layout(installed: state.installed.map(\.id), downloading: state.installer.running,
-                                                warming: warming, failure: state.installer.failure?.message,
-                                                finished: state.installer.finished != nil,
+        .animation(Motion.settle, value: Layout(installed: state.installed.map(\.id), installer: installing ? state.installerLayout : nil,
+                                                warming: warming,
                                                 keyProblem: state.keyProblem, finding: state.findingCachedModels,
                                                 options: state.options, family: state.family(of: state.selection)))
         .animation(Motion.settle, value: state.server.stage)
@@ -161,42 +154,12 @@ private struct ServerSections: View {
     /// immediate.
     private struct Layout: Equatable {
         var installed: [String]
-        var downloading: Bool
+        var installer: InstallerLayout?
         var warming: Bool
-        var failure: String?
-        var finished: Bool
         var keyProblem: String?
         var finding: Bool
         var options: ServeSettings
         var family: ModelFamily
-    }
-
-    /// Ways to models the list doesn't offer: one from Hugging Face by its ID, or files on this Mac.
-    private var otherModels: some View {
-        HStack(spacing: 4) {
-            // "Another" only beside the suggested models.
-            Button(state.catalog.suggestsForThisMac ? "Download Another Model…" : "Download a Model…") {
-                download = .model
-            }
-                .disabled(state.installer.running || !state.ready)
-            Button("Add Local Model…", action: addLocal)
-                .disabled(!state.ready)
-        }
-        .buttonStyle(.hover)
-        .foregroundStyle(.tint)
-        .padding(.leading, -6)
-    }
-
-    /// Asks for model files on this Mac: a GGUF file, or the folder of an MLX or GGUF model.
-    private func addLocal() {
-        let panel = NSOpenPanel()
-        panel.canChooseFiles = true
-        panel.canChooseDirectories = true
-        panel.allowedContentTypes = [.folder] + (UTType(filenameExtension: "gguf").map { [$0] } ?? [])
-        panel.prompt = "Add"
-        panel.message = "Choose a GGUF file, or the folder of an MLX or GGUF model."
-        guard panel.runModal() == .OK, let url = panel.url else { return }
-        state.addLocal(url)
     }
 
     /// While the first run looks for the models other tools left on this Mac, before it lists what
@@ -214,7 +177,114 @@ private struct ServerSections: View {
     }
 }
 
-/// Under the screen, in two lines: the model running, or the one picked, and what it does, with
+/// Ways to models a tab's list doesn't offer: one from Hugging Face by its ID, or, for a
+/// language model, files on this Mac; and to the account on Hugging Face that downloads those that need one.
+struct OtherModels: View {
+    @Environment(AppState.self) private var state
+    /// Whether files on this Mac are taken too.
+    let local: Bool
+    @Binding var download: DownloadTarget?
+    @Binding var signIn: SignIn?
+
+    var body: some View {
+        HStack(spacing: 4) {
+            // "Another" only beside the suggested models.
+            Button(!local || state.catalog.suggestsForThisMac ? "Download Another Model…" : "Download a Model…") {
+                download = .model
+            }
+                .disabled(state.installer.running || !state.ready)
+            if local {
+                Button("Add Local Model…", action: addLocal)
+                    .disabled(!state.ready)
+            }
+            Button(state.account.name.map { "Hugging Face: \($0)…" } ?? "Sign In to Hugging Face…") { signIn = SignIn() }
+                .lineLimit(1)
+                .truncationMode(.middle)
+        }
+        .buttonStyle(.hover)
+        .foregroundStyle(.tint)
+        .padding(.leading, -6)
+    }
+
+    /// Asks for model files on this Mac: a GGUF file, or the folder of an MLX or GGUF model.
+    private func addLocal() {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = true
+        panel.allowedContentTypes = [.folder] + (UTType(filenameExtension: "gguf").map { [$0] } ?? [])
+        panel.prompt = "Add"
+        panel.message = "Choose a GGUF file, or the folder of an MLX or GGUF model."
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        state.addLocal(url)
+    }
+}
+
+/// What the installer failed at, or did: a download refused or broken off, a check, a deletion.
+struct InstallerNotices: View {
+    @Environment(AppState.self) private var state
+    @Binding var signIn: SignIn?
+
+    var body: some View {
+        if let failure = state.installer.failure {
+            let title = state.installer.work.failure(failure.model, names: state.displayName)
+            if let refusal = failure.refusal {
+                RefusalRow(title: title, model: failure.model, refusal: refusal, signIn: $signIn)
+            } else {
+                NoticeRow(title: title, message: failure.message, log: .downloads,
+                          dismiss: state.installer.dismissFailure, action: state.installAgain)
+            }
+        }
+        if let finished = state.installer.finished {
+            FinishedRow(model: finished.model, result: finished.result)
+        }
+    }
+}
+
+/// What the installer's rows of a tab show, which animates it.
+struct InstallerLayout: Equatable {
+    var running: Bool
+    var failure: String?
+    var finished: Bool
+}
+
+extension AppState {
+    /// The Server's tab that has `model`.
+    func tab(of model: String) -> ModelsTab { generationCatalog[model] == nil ? .language : .media }
+
+    /// Whether what the installer does, did or failed at is of a model of `tab`.
+    func installs(in tab: ModelsTab) -> Bool {
+        let model = installer.running ? installer.model : installer.failure?.model ?? installer.finished?.model
+        return model.map(self.tab(of:)) == tab
+    }
+
+    var installerLayout: InstallerLayout {
+        InstallerLayout(running: installer.running, failure: installer.failure?.message, finished: installer.finished != nil)
+    }
+
+    /// Shows the language models to pick, start and download, as the Chat asks for one.
+    func showLanguageModels() {
+        modelsTab = .language
+        section = .server
+    }
+}
+
+extension View {
+    /// A bar under the Server's page, its content in the page's column.
+    func pageBar() -> some View {
+        VStack(spacing: 0) {
+            Divider()
+            lineLimit(1)
+                .controlSize(.large)
+                .padding(.horizontal, 10)
+                .frame(maxWidth: column - 40)
+                .padding(.vertical, 12)
+                .frame(maxWidth: .infinity)
+        }
+        .background(.bar)
+    }
+}
+
+/// Under the language models, in two lines: the model running, or the one picked, and what it does, with
 /// what to do next: start it or try again, cancel, stop, switch to the one picked, restart with
 /// changed options, open a coding agent, or chat.
 private struct ControlBar: View {
@@ -237,12 +307,7 @@ private struct ControlBar: View {
             Spacer()
             actions.fixedSize()
         }
-        .lineLimit(1)
-        .controlSize(.large)
-        .padding(.horizontal, 10)
-        .frame(maxWidth: column - 40)
-        .padding(.vertical, 12)
-        .frame(maxWidth: .infinity)
+        .pageBar()
         // Its words and buttons change at once, as a control's title does: cross-faded as the
         // server's stage changed the window (`MainView`), the old ones drew over the new.
         .transaction { $0.animation = nil }
@@ -493,7 +558,7 @@ private func tokens(_ count: Int) -> String {
 }
 
 /// The coding agents to open on the model that runs, in the drawer's terminals, in the folder they
-/// work in, which it names; that folder to choose; and the model's API address to copy.
+/// work in, which it names; the agents' folder to choose; and the model's API address to copy.
 private struct AgentsPopup: View {
     @Environment(AppState.self) private var state
     private static let folder = "folder", copy = "copy"
@@ -536,8 +601,8 @@ struct SectionTitle: View {
 }
 
 /// Something that ended: why it failed, or how it went, in a line or three, with any log and a way
-/// out.
-private struct NoticeRow: View {
+/// out beside it; or with several ways out under it, as what to do then takes the row's width.
+struct NoticeRow: View {
     @Environment(AppState.self) private var state
     /// In place of the warning sign, the quieter symbol of something that only says how it went.
     var quietSymbol: String?
@@ -548,6 +613,8 @@ private struct NoticeRow: View {
     var dismiss: (() -> Void)?
     /// The way out, with its button's title.
     var action: (title: String, run: () -> Void)?
+    /// Several, in its place.
+    var choices: [(title: String, run: () -> Void)] = []
 
     var body: some View {
         HStack(alignment: .firstTextBaseline, spacing: 10) {
@@ -557,32 +624,54 @@ private struct NoticeRow: View {
                 Image(systemName: "exclamationmark.triangle.fill").symbolRenderingMode(.multicolor)
             }
             VStack(alignment: .leading, spacing: 4) {
-                Text(title).font(.headline)
+                HStack(alignment: .firstTextBaseline, spacing: 12) {
+                    Text(title).font(.headline)
+                    if !choices.isEmpty {
+                        Spacer(minLength: 0)
+                        dismissButton
+                    }
+                }
                 Text(message)
                     .font(.callout)
                     .foregroundStyle(.secondary)
                     .textSelection(.enabled)
-                    .lineLimit(3)
+                    .lineLimit(choices.isEmpty ? 3 : nil)
+                    .fixedSize(horizontal: false, vertical: !choices.isEmpty)
                     .help(message)
+                if !choices.isEmpty {
+                    HStack(spacing: 8) {
+                        ForEach(choices, id: \.title) { Button($0.title, action: $0.run) }
+                        logButton.buttonStyle(.link)
+                    }
+                    .padding(.top, 4)
+                }
             }
-            Spacer(minLength: 12)
-            if let log {
-                Button("Show Log") { state.showLog(log) }
-            }
-            if let action { Button(action.title, action: action.run) }
-            if let dismiss {
-                Button(action: dismiss) { Image(systemName: "xmark") }
-                    .buttonStyle(.hover)
-                    .foregroundStyle(.secondary)
-                    .help("Dismiss")
-                    .accessibilityLabel("Dismiss")
+            if choices.isEmpty {
+                Spacer(minLength: 12)
+                logButton
+                if let action { Button(action.title, action: action.run) }
+                dismissButton
             }
         }
         .padding(.vertical, 4)
     }
+
+    @ViewBuilder private var logButton: some View {
+        if let log { Button("Show Log") { state.showLog(log) } }
+    }
+
+    @ViewBuilder private var dismissButton: some View {
+        if let dismiss {
+            Button(action: dismiss) { Image(systemName: "xmark") }
+                .buttonStyle(.hover)
+                .foregroundStyle(.secondary)
+                .help("Dismiss")
+                .accessibilityLabel("Dismiss")
+        }
+    }
 }
 
-private struct DownloadRow: View {
+struct DownloadRow: View {
     @Environment(AppState.self) private var state
 
     var body: some View {
@@ -655,6 +744,45 @@ private struct WarmupRow: View {
     }
 }
 
+/// The two lines of a model's row.
+struct RowLabel: View {
+    let name: String
+    let detail: String
+    /// Whether a long detail takes more lines, or else loses its middle.
+    var wraps = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(name)
+            Text(detail)
+                .font(.callout)
+                .foregroundStyle(.secondary)
+                .lineLimit(wraps ? nil : 1)
+                .truncationMode(.middle)
+        }
+    }
+}
+
+/// Asks, once `asked`, whether to delete `model`, and says by `message` what that removes.
+struct DeleteQuestion: ViewModifier {
+    @Environment(AppState.self) private var state
+    let model: String
+    let message: String
+    @Binding var asked: Bool
+
+    func body(content: Content) -> some View {
+        content
+            // The question goes where its answer no longer could, as a start begun from the menu
+            // bar.
+            .onChange(of: state.canDelete(model)) { _, can in if !can { asked = false } }
+            .confirmationDialog("Delete \(state.displayName(of: model))?", isPresented: $asked) {
+                Button("Delete", role: .destructive) { state.delete(model) }
+            } message: {
+                Text(message)
+            }
+    }
+}
+
 /// A model on this Mac, to pick for Start: its name, and under it its Hugging Face ID, which tells its
 /// variants apart, and its size; what the server does with it and the check of the one picked at
 /// the right.
@@ -677,14 +805,7 @@ private struct ModelRow: View {
             .compactMap { $0 }.joined(separator: " · ")
         Button { state.selection = model.id } label: {
             HStack(spacing: 8) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(state.catalog.name(of: model.id))
-                    Text(detail)
-                        .font(.callout)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                }
+                RowLabel(name: state.catalog.name(of: model.id), detail: detail)
                 Spacer()
                 Text(phase ?? "").foregroundStyle(.secondary)
                 // Room for the menu's button, which shows under the pointer, so that nothing moves.
@@ -719,15 +840,12 @@ private struct ModelRow: View {
         .accessibilityAddTraits(selected ? .isSelected : [])
         .help(state.catalog.about(of: model.id) ?? model.id)
         .contextMenu { actions }
-        // The question goes where its answer no longer could, as a start begun from the menu bar.
-        .onChange(of: state.canDelete(model.id)) { _, can in if !can { deleting = false } }
-        .confirmationDialog("Delete \(state.displayName(of: model.id))?", isPresented: $deleting) {
-            Button("Delete", role: .destructive) { state.delete(model.id) }
-        } message: {
-            Text("This removes the model’s files\(model.bytes.map { " (\(Format.size($0)))" } ?? "") from the Hugging Face cache "
+        .modifier(DeleteQuestion(
+            model: model.id,
+            message: "This removes the model’s files\(model.bytes.map { " (\(Format.size($0)))" } ?? "") from the Hugging Face cache "
                 + "used by the splash command and other apps. Splash keeps files shared with other models "
-                + "and any drafts or LoRA adapters downloaded separately.")
-        }
+                + "and any drafts or LoRA adapters downloaded separately.",
+            asked: $deleting))
     }
 
     /// The row menu and right click offer the same per-model choices.
@@ -850,14 +968,10 @@ private struct SuggestedRow: View {
                 .help(state.downloadStatus.map { "One at a time: \($0)" } ?? "")
                 .prominent(lead)
         } label: {
-            // The anatomy of a model row.
-            VStack(alignment: .leading, spacing: 2) {
-                Text(variant.name)
-                Text(([recommended ? "Recommended" : nil, variant.about, Format.size(Format.gigabytes(variant.size))]
-                    as [String?]).compactMap { $0 }.joined(separator: " · "))
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-            }
+            RowLabel(name: variant.name,
+                     detail: ([recommended ? "Recommended" : nil, variant.about, Format.size(Format.gigabytes(variant.size))]
+                         as [String?]).compactMap { $0 }.joined(separator: " · "),
+                     wraps: true)
         }
         .help(variant.id)
         .contextMenu { CopyModelID(id: variant.id) }
@@ -868,7 +982,7 @@ private struct SuggestedRow: View {
 /// what had moved on, which its next start uses, had it all, couldn't be checked or updated, where
 /// the log says why, or was deleted, freeing the space its files took unless other models or tools
 /// use them.
-private struct FinishedRow: View {
+struct FinishedRow: View {
     @Environment(AppState.self) private var state
     let model: String
     let result: Installer.Result
@@ -880,7 +994,7 @@ private struct FinishedRow: View {
     }
 }
 
-private struct CopyModelID: View {
+struct CopyModelID: View {
     let id: String
 
     var body: some View {
@@ -889,16 +1003,21 @@ private struct CopyModelID: View {
 }
 
 /// Bind a component download to the row that opened the sheet, regardless of which model is selected.
-private enum DownloadTarget: Hashable, Identifiable {
+enum DownloadTarget: Hashable, Identifiable {
     case model
     case component(ModelComponent, model: String)
 
     var id: Self { self }
 }
 
+/// The ID typed in, or that of the page whose address was pasted.
+private func typedID(_ input: String) -> String {
+    String(input.trimmingCharacters(in: .whitespaces).trimmingPrefix("https://huggingface.co/"))
+}
+
 /// A model may specify a variant after the colon, a LoRA a folder within its repository.
 private func repository(_ input: String, acceptingSuffix: (Substring) -> Bool) -> String? {
-    let text = String(input.trimmingCharacters(in: .whitespaces).trimmingPrefix("https://huggingface.co/"))
+    let text = typedID(input)
     let parts = text.split(separator: ":", maxSplits: 1, omittingEmptySubsequences: false)
     guard let id = parts.first,
           id.wholeMatch(of: /[A-Za-z0-9_](?:[A-Za-z0-9._-]*[A-Za-z0-9_])?\/[A-Za-z0-9_](?:[A-Za-z0-9._-]{0,94}[A-Za-z0-9_])?/) != nil,
@@ -943,6 +1062,8 @@ private struct DownloadSheet: View {
                 }
             } footer: {
                 switch target {
+                case .model where generationModel != nil:
+                    generationModel.map(GenerationDetails.init)
                 case .model:
                     Text("Any Hugging Face model Splash runs, such as unsloth/Qwen3.8-27B-GGUF:UD-Q4_K_M.")
                 case .component(_, let model):
@@ -969,8 +1090,14 @@ private struct DownloadSheet: View {
         }
     }
 
+    /// The image or video model typed in.
+    private var generationModel: GenerationModel? {
+        target == .model ? state.generationCatalog[typedID(input)] : nil
+    }
+
     private var id: String? {
         guard state.ready, !state.installer.running else { return nil }
+        if let model = generationModel { return state.shortage(of: model.files) == nil ? model.id : nil }
         switch target {
         case .model:
             return repository(input) { variant in

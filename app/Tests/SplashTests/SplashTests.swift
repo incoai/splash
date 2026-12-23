@@ -756,34 +756,37 @@ struct ServeSettingsTests {
         #expect(origins.warning(ServeSettings(values: ["--allowed-origin": "a.example"])) == nil)
     }
 
-    /// Whether this session can write the login Keychain, which is locked over SSH.
-    static let keychainWritable: Bool = {
-        let keychain = Keychain.forTests()
-        guard (try? keychain.write("probe")) != nil else { return false }
-        try? keychain.write(nil)
-        return true
-    }()
+    /// A secret is kept, replaced with a comment beside it, and removed: in memory, as every test
+    /// has its Keychain, and in the login Keychain, which only a run with SPLASH_APP_KEYCHAIN set
+    /// reaches, as CI's.
+    @Test func aKeychainKeepsASecret() throws { try Self.keeps(.forTests()) }
 
-    @Test(.enabled(if: keychainWritable, "the login Keychain is locked, as over SSH"))
-    func keepsTheKeyInTheKeychain() throws {
-        let keychain = Keychain.forTests()
-        defer { try? keychain.write(nil) }
-        #expect(try keychain.read() == nil)
+    @Test(.enabled(if: ProcessInfo.processInfo.environment["SPLASH_APP_KEYCHAIN"] == "1", "SPLASH_APP_KEYCHAIN is not 1"))
+    func theLoginKeychainKeepsASecret() throws {
+        try Self.keeps(Keychain(store: LoginKeychain(), service: "Splash Tests \(UUID().uuidString)"))
+    }
+
+    private static func keeps(_ keychain: Keychain) throws {
+        let other = keychain.item(of: "another")
+        defer { for item in [keychain, other] { try? item.remove() } }
+        #expect(try keychain.read() == nil && keychain.comment == nil)
         try keychain.write("first")
         try keychain.write("second")
-        #expect(try keychain.read() == "second")
+        try other.write("its own")
+        #expect(try keychain.read() == "second" && keychain.comment == nil)
+        try keychain.replace(with: "third", comment: "fox")
+        #expect(try keychain.item()?.key == "third" && keychain.item()?.comment == "fox" && keychain.comment == "fox")
         try keychain.write("")
-        #expect(try keychain.read() == nil)
+        #expect(try keychain.read() == nil && other.read() == "its own")
         try keychain.write(nil)
+        try keychain.remove()
     }
 }
 
 @MainActor
 struct AppStateTests {
-    @Test(.enabled(if: ServeSettingsTests.keychainWritable, "the login Keychain is locked, as over SSH"))
-    func keepsTheKeyTheOptionsHave() throws {
+    @Test func keepsTheKeyTheOptionsHave() throws {
         let keychain = Keychain.forTests()
-        defer { try? keychain.write(nil) }
         let root = FileManager.default.temporaryDirectory.appending(path: "splash-state-tests-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: root) }
         try keychain.write("first")
@@ -1070,7 +1073,7 @@ struct AppStateTests {
         #expect(state.installer.draftProgress == nil)
         // A download is no check.
         state.download("a/b")
-        #expect(state.installer.work == .download)
+        #expect(state.installer.work == .download())
         try await waitFor(!state.installer.running, "the download")
         #expect(state.installer.finished == nil)
     }
@@ -1684,6 +1687,21 @@ struct ServerTests {
         #expect(server.phase == .failed("Splash couldn’t get the Loop adapter. "
                                         + "Splash couldn’t reach Hugging Face. Check the internet connection, then try again."))
         #expect(!lines.last!.contains("launcher.py"))
+        // One that Hugging Face refuses is worded as a model's refusal is, by whose token it went
+        // with.
+        runtime.shellSettings.set(["HF_TOKEN": "", "HUGGING_FACE_HUB_TOKEN": "", "HF_ENDPOINT": ""])
+        for (details, said) in [
+            (#""kind": "auth", "status": 401, "signed_in": true"#,
+             ". Hugging Face no longer takes the token of the account signed in with hf auth login. Sign in again."),
+            (#""kind": "gated", "status": 401, "signed_in": false, "page": "https://huggingface.co/o/looped""#,
+             ": its license has to be accepted first, on https://huggingface.co/o/looped. "
+                 + "Accept it on its page, then sign in here with the same account."),
+        ] {
+            try python(#"echo '{"event": "error", \#(details), "message": "refused"}'; exit 1"#)
+            server.start("a/b", settings: settings)
+            try await waitFor(!server.running, "the refusal")
+            #expect(server.phase == .failed("Splash couldn’t get the Loop adapter\(said)"))
+        }
 
         go = root.appending(path: "never").path(percentEncoded: false)
         try python("exit 0")
@@ -2551,9 +2569,6 @@ struct OutputTests {
         }
         #expect(try words("not_found") == "Hugging Face has no public model named a/b. Check the name, then try again.")
         #expect(try words("offline") == "Splash couldn’t reach Hugging Face. Check the internet connection, then try again.")
-        #expect(try words("auth")
-            == "Hugging Face refused access to a/b. Sign in with an account that can read it (hf auth login) and, "
-                + "if the model asks, accept its terms at huggingface.co/a/b, then try again.")
         // A disk without room is worded by its numbers, not by the message, which names the
         // repository downloading (the draft, first) and the cache's path for the log: what it
         // needs and how much more than is free, which read apart even where what is free rounds

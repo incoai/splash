@@ -242,11 +242,19 @@ final class TypingTerminalView: LocalProcessTerminalView {
     }
 }
 
-/// A log the drawer shows: the server's and the downloads', which each download begins again.
+/// A log the drawer shows: the server's, and those that each run begins again, the downloads', the
+/// browser page's and ComfyUI's.
 enum LogSource: String, CaseIterable {
-    case server = "Server", downloads = "Downloads"
+    case server = "Server", downloads = "Downloads", page = "Browser Page", comfyUI = "ComfyUI"
 
-    @MainActor func url(in state: AppState) -> URL { self == .server ? state.server.log : state.installer.log }
+    @MainActor func url(in state: AppState) -> URL {
+        switch self {
+        case .server: state.server.log
+        case .downloads: state.installer.log
+        case .page: state.page.log
+        case .comfyUI: state.comfyUI.log
+        }
+    }
 }
 
 /// The content with the drawer under it, its edge dragged to resize it.
