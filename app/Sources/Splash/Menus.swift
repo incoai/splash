@@ -126,6 +126,8 @@ struct MenuBarPanel: View {
     private func show(_ section: AppState.Section) {
         state.section = section
         openWindow(id: "main")
+        // A window the Dock still holds, which `openWindow` leaves there, comes forward.
+        if let window = state.dockIcon.window, window.isMiniaturized { window.deminiaturize(nil) }
         NSApp.activate()
     }
 }

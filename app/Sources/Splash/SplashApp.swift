@@ -173,6 +173,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         termination?.resume()
         updates.start()
+        state.dockIcon.start(state)
         Task { await state.launch() }
     }
 

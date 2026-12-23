@@ -48,6 +48,18 @@ final class AppState {
     var showsSidebar: Bool {
         didSet { defaults.set(showsSidebar, forKey: Preference.sidebar) }
     }
+    /// Whether the Dock hides the app's icon while the window is minimized or closed, as the
+    /// Server screen's Launch Options set it, from one launch to the next; `dockIcon` takes it as
+    /// the window does.
+    var hideDockIcon: Bool {
+        didSet {
+            defaults.set(hideDockIcon, forKey: Preference.hideDockIcon)
+            dockIcon.sync()
+        }
+    }
+    /// The app's icon in the Dock, hidden while the window is minimized or closed where the user
+    /// has it (`hideDockIcon`).
+    let dockIcon: DockIcon
     /// The terminals and logs under the window's content, whether they show, as ⌘J has it, and
     /// the height the user dragged them to.
     let drawer: Drawer
@@ -78,7 +90,12 @@ final class AppState {
     /// Whether the window is open, and the menu bar's panel; while neither is, the server's status
     /// is asked less often (`Server.unwatched`). The menus' commands of the window open it where
     /// it is closed (`SplashCommands`).
-    var windowShows = true { didSet { server.unwatched = !windowShows && !panelShows } }
+    var windowShows = true {
+        didSet {
+            server.unwatched = !windowShows && !panelShows
+            dockIcon.sync()
+        }
+    }
     @ObservationIgnored var panelShows = false { didSet { server.unwatched = !windowShows && !panelShows } }
     var section = Section.server
     /// The launch options the next start uses; their API key reaches the Keychain once typed
@@ -116,12 +133,14 @@ final class AppState {
         self.keychain = keychain
         self.defaults = defaults
         showsSidebar = defaults.object(forKey: Preference.sidebar) as? Bool ?? true
+        hideDockIcon = defaults.bool(forKey: Preference.hideDockIcon)
         options = ServeSettings.current(defaults)
         modelFiles = Self.keptModelFiles(defaults)
         downloaded = defaults.data(forKey: Preference.components).flatMap {
             try? PropertyListDecoder().decode([InstalledComponent].self, from: $0)
         } ?? []
         drawer = Drawer(shell: shell)
+        dockIcon = DockIcon()
         chats = ChatStore(folder: folders.chats)
         draft = Draft(files: chats.attachments, kept: chats.drafts) { [chats] in chats.selection }
         server = Server(runtime: runtime, log: folders.logs.appending(path: "server.log"), defaults: defaults)

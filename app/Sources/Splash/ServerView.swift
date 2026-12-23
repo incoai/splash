@@ -131,6 +131,20 @@ private struct ServerSections: View {
                     otherModels
                 }
                 LaunchOptions(advanced: advanced, expanded: advanced ? Set(LaunchOption.Section.allCases) : [])
+                GroupedSection {
+                    Toggle(isOn: Binding(get: { state.hideDockIcon }, set: { state.hideDockIcon = $0 })) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Hide Dock Icon")
+                            Text("Splash leaves the Dock while this window is minimized or closed, and runs from the menu bar alone.")
+                                .font(.callout)
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                    .accessibilityHint("The Dock hides Splash while its window is minimized or closed.")
+                } header: {
+                    SectionTitle(text: "Splash")
+                }
             }
             GroupedSection {
                 ForEach(available, id: \.id) { variant in

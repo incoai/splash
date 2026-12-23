@@ -239,7 +239,12 @@ SwiftTerm, and the server's and the downloads' logs as they are written.
 Quitting stops what runs. A quit from ⌘Q, the menus or the Dock asks first
 where it would cut off requests the model is answering, a download or a program
 a terminal runs; one from a script, the system as it logs out, a signal or an
-update quits at once. Its icon is `app/AppIcon.icon`, an Icon Composer document
+update quits at once. Under the Server screen's **Launch Options**, **Hide
+Dock Icon** is off by default: where it is set, the Dock hides the app's icon
+while the window is minimized or closed, the app then running from the menu
+bar's item alone, the icon coming back with the window, as the panel's Open
+rows bring it forward, and the choice kept from one launch to the next. Its
+icon is `app/AppIcon.icon`, an Icon Composer document
 `actool` compiles, which needs the full Xcode; its mark, three arcs of water
 springing from a rippled surface, is the menu bar's too (`SplashMark`), and the
 chat page's (`server/favicon.svg`). `make check-app` runs its tests, one at a
