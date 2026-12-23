@@ -294,7 +294,9 @@ OPTIONS = {
     ),
     "--starvation-ms": values(
         "--starvation-ms",
-        {"1": 1, "3000": 3000, "4294967295": 4294967295},
+        # ASCII decimal digits alone, as the native parser's std::from_chars
+        # reads them: no sign, spaces, underscores or other digits.
+        {"1": 1, "3000": 3000, "030": 30, "4294967295": 4294967295},
         (
             "0",
             "-3000",
@@ -306,6 +308,11 @@ OPTIONS = {
             "-inf",
             "1e300",
             "",
+            "+30",
+            " 30",
+            "30 ",
+            "3_0",
+            "３０",
         ),
     ),
     "--gpu-share": values(
