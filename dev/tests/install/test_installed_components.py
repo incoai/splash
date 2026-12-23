@@ -18,6 +18,7 @@ from dev.tests.installer_fixtures import (
     MOE,
     QWEN4,
     blob_bytes,
+    blob_id,
     draft_dir,
     fake_hub,
     mlx_target,
@@ -339,6 +340,17 @@ class InstalledComponentsTests(unittest.TestCase):
         )
         self.assertEqual(base.link.resolve(), original)
 
+    def test_offline_adapter_rechecks_git_ids_when_deriving_an_assembly(self):
+        base = self.install()
+        record = assembly.verify(base.link)
+        for entry in record["files"].values():
+            entry["digest"] = blob_id(Path(entry["path"]))
+        (base.link / "model.json").write_text(json.dumps(record))
+        derived = self.serve(base, lora=self.lora)
+        files = assembly.verify(derived, full=True)["files"]
+        for name, entry in record["files"].items():
+            self.assertEqual(files[name]["digest"], models.sha256(Path(entry["path"])))
+
     def test_retimed_base_is_verified_once_and_cannot_change_during_publication(self):
         base = self.install()
         source = assembly.verify(base.link)["files"]["target/model.safetensors"]
@@ -353,7 +365,7 @@ class InstalledComponentsTests(unittest.TestCase):
             handoff=None,
         )
         with mock.patch.object(
-            assembly, "_digest_of", wraps=assembly._digest_of
+            assembly, "checked_sha256", wraps=assembly.checked_sha256
         ) as check:
             local._from_installation(args)
             check.assert_not_called()
@@ -401,7 +413,14 @@ class InstalledComponentsTests(unittest.TestCase):
         entry = assembly.verify(base.link)["files"]["draft/model.safetensors"]
         draft = Path(entry["path"])
         content = draft.read_bytes()
-        draft.write_bytes(content[:-1] + bytes([content[-1] ^ 1]))
+        changed = content[:-1] + bytes([content[-1] ^ 1])
+        draft.write_bytes(changed)
+        with self.assertRaisesRegex(launcher.LauncherError, "hash mismatch"):
+            self.serve(base, draft=draft.parent)
+        # A local replacement has no Git name to check, but still cannot
+        # vouch for the installed draft at the same path.
+        draft.unlink()
+        draft.write_bytes(changed)
         self.serve(base, draft=draft.parent)
         with self.assertRaisesRegex(launcher.LauncherError, "hash mismatch"):
             self.serve(base, lora=self.lora)

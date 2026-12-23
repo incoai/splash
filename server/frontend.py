@@ -1376,7 +1376,8 @@ class Frontend:
         tools_signature = None
         if tools:
             digest = hashlib.sha1(
-                json.dumps(tools, sort_keys=True, separators=(",", ":")).encode()
+                json.dumps(tools, sort_keys=True, separators=(",", ":")).encode(),
+                usedforsecurity=False,
             ).hexdigest()[:8]
             tools_signature = (len(tools), digest)
         image_spans = sources = ()

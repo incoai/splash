@@ -193,11 +193,13 @@ def parse_draft_model(value: str) -> str:
         ) from None
 
 
-def hash_file(path: Path, digest) -> str:
-    """The hex digest of path's content fed to digest, a hashlib object."""
+def hash_file(path: Path, digest, *also) -> str:
+    """Hash the same bytes into each supplied hash and return the first hex digest."""
     with path.open("rb") as file:
         while chunk := file.read(8 * 1024 * 1024):
             digest.update(chunk)
+            for other in also:
+                other.update(chunk)
     return digest.hexdigest()
 
 

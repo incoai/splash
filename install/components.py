@@ -42,19 +42,14 @@ def pinned_adapter(snapshot, folder):
     return record.keys() == names and all((snapshot / name).is_file() for name in names)
 
 
-def _record(path, old=None):
-    # Use the same timestamp fast path as installed models, without
-    # recording an absolute path in a possibly shared Hub cache.
-    keys = assembly.FILE_RECORD_KEYS - {"path"}
-    previous = None
-    if isinstance(old, dict) and old.keys() == keys:
-        previous = dict(old, path=str(path.absolute()))
-    entry = assembly.file_record(path, previous)
-    del entry["path"]
-    return entry
+def _metadata(path):
+    # A shared Hub cache must not record an absolute path.
+    metadata = assembly.file_metadata(path)
+    del metadata["path"]
+    return metadata
 
 
-def _repair(repo, name):
+def _repair(repo, name, old):
     """Replace only a corrupt file of this exact commit. Never unlink the
     old blob or follow a stray link when writing to the shared cache."""
     from filelock import FileLock
@@ -69,11 +64,14 @@ def _repair(repo, name):
     blob = root / "blobs" / digest
     lock = root.parent / ".locks" / root.name / f"{digest}.lock"
 
+    pinned = old.get("digest") if isinstance(old, dict) else None
+
     def matches(path):
-        return (
-            path.is_file()
-            and path.stat().st_size == size
-            and assembly._digest_of(path, digest) == digest
+        if not path.is_file() or path.stat().st_size != size:
+            return False
+        actual = assembly.checked_sha256(path, digest)
+        return actual is not None and (
+            not models.is_hex_digest(pinned, 64) or actual == pinned
         )
 
     with FileLock(lock, mode=0o664):
@@ -181,13 +179,20 @@ def _check_weights(path, kind, config):
 
 
 def _verified_record(path, old, digest=None):
-    current = _record(path, old)
-    if old and current != old:
-        if not digest and isinstance(old, dict):
-            digest = old.get("digest")
-        if not isinstance(digest, str) or assembly._digest_of(path, digest) != digest:
+    metadata = _metadata(path)
+    if assembly.unchanged(metadata, old):
+        return old
+    previous = old.get("digest") if isinstance(old, dict) else None
+    expected = digest or previous
+    if not old and not expected:
+        actual = models.sha256(path)
+    else:
+        actual = assembly.checked_sha256(path, expected)
+        if actual is None or (
+            models.is_hex_digest(previous, 64) and actual != previous
+        ):
             raise models.ModelError(f"damaged {path.name}")
-    return current
+    return metadata | {"digest": actual}
 
 
 def _names(repo, kind, config, weights):
@@ -204,16 +209,10 @@ def _cached(repo, kind, prefix, record):
         record[filename] = _verified_record(repo.file(filename), old)
     config, weights = _files(repo, kind, prefix)
     for filename in _names(repo, kind, config, weights) - record.keys():
-        # A snapshot from another tool or an older Splash. file_record
-        # hashes ordinary files but takes a Hub blob's digest from its name.
         path = repo.file(filename)
-        entry = _record(path)
-        digest = entry["digest"]
-        if (
-            path.resolve().name == digest
-            and assembly._digest_of(path, digest) != digest
-        ):
-            raise models.ModelError(f"damaged {path.name}")
+        blob = path.resolve()
+        digest = blob.name if blob.parent.name == "blobs" else None
+        entry = _verified_record(path, None, digest)
         if filename in weights:
             _check_weights(path, kind, repo.file(config))
         record[filename] = entry
@@ -263,8 +262,8 @@ def _resolve(name, kind, prefix):
                 path = hub.folder(name) / "blobs" / digest
                 if not os.path.lexists(path):
                     continue
-            if not (old and path.is_file() and _record(path, old) == old):
-                hub._interruptible(_repair, repo, filename)
+            if not (path.is_file() and assembly.unchanged(_metadata(path), old)):
+                hub._interruptible(_repair, repo, filename, old)
 
     try:
         repair({config} if kind == "lora" else {config, INDEX})
@@ -304,16 +303,21 @@ def fetch(kind, source, models_root):
             if not path.is_file():
                 raise models.ModelError(f"missing {filename} in {source}; retry")
             _, digest = repo.sizes.get(filename, (None, None))
-            verified[filename] = _verified_record(path, record.get(filename), digest)
+            old = record.get(filename)
+            if old or models.is_hex_digest(digest, 40):
+                verified[filename] = _verified_record(path, old, digest)
+            else:
+                entry = assembly.file_record(path)
+                del entry["path"]
+                verified[filename] = entry
 
     # Serialize only publication with a model removal. A removal during the
     # download may have taken files of this same snapshot, so check them now.
     models_root.mkdir(parents=True, exist_ok=True)
     with models.installation_lock(models_root):
         for filename, path in files.items():
-            if (
-                not path.is_file()
-                or _record(path, verified[filename]) != verified[filename]
+            if not path.is_file() or not assembly.unchanged(
+                _metadata(path), verified[filename]
             ):
                 raise models.ModelError(
                     f"missing or changed {filename} in {source}; retry"
