@@ -271,7 +271,7 @@ TEST_THINKING := $(ENGINE_TEST_BUILD)/thinking
 TEST_CACHE_DIRECTORY := $(ENGINE_TEST_BUILD)/cache-directory
 TEST_DISK_SPACE := $(ENGINE_TEST_BUILD)/disk-space
 TEST_PERSISTENT_CACHE := $(ENGINE_TEST_BUILD)/persistent-cache
-TEST_VIDEO_FRAMES := $(ENGINE_TEST_BUILD)/video-frames
+TEST_MEDIA_READER := $(ENGINE_TEST_BUILD)/media-reader
 
 TEST_CPU_TARGETS := $(TEST_SLOT_FILE) $(TEST_SPARSE_ROW_STORE) $(TEST_SSD_READERS) $(TEST_SLOT_RECYCLER) \
 	$(TEST_EXPERT_CHUNK_LAYOUT) $(TEST_EXPERT_ROUTING) $(TEST_VERIFY_BUDGET) $(TEST_LOOKUP_PROPOSALS) $(TEST_THINKING) \
@@ -314,7 +314,7 @@ TEST_CPU_TARGETS := $(TEST_SLOT_FILE) $(TEST_SPARSE_ROW_STORE) $(TEST_SSD_READER
 	$(TEST_STATUS_TEST) \
 	$(TEST_JSON_WRITER) \
 	$(TEST_Q8_CPU_TEST) \
-	$(TEST_VIDEO_FRAMES)
+	$(TEST_MEDIA_READER)
 
 TEST_METAL_TARGETS := $(TEST_DRAFT_PREPARATION) \
 	$(TEST_GGUF_PROJECTION) \
@@ -698,9 +698,9 @@ $(TEST_MODEL_CONFIGURATION) $(TEST_DRAFT_PREPARATION) $(TEST_GGUF_PROJECTION) $(
 
 # The video decoder's test and the clip writer: the decoder's source and
 # the frameworks it decodes with, and those the clips are drawn with.
-VIDEO_LINKFLAGS := -framework Foundation -framework AVFoundation -framework CoreMedia \
+VIDEO_LINKFLAGS := -framework Foundation -framework AVFoundation -framework AudioToolbox -framework CoreMedia \
 	-framework CoreVideo -framework CoreGraphics -framework CoreText
-$(TEST_VIDEO_FRAMES): dev/tests/engine/video_frames_test.mm runtime/VideoFrames.mm \
+$(TEST_MEDIA_READER): dev/tests/engine/media_reader_test.mm runtime/MediaReader.mm \
 		dev/tools/TestClip.hpp | $(ENGINE_TEST_BUILD)
 	$(RUN_CONFIGURED) $(CXX) $(ENGINE_TEST_CXXFLAGS) -fobjc-arc $(TEST_INPUTS) \
 		$(VIDEO_LINKFLAGS) -o $@
@@ -829,7 +829,7 @@ test-engine-cpu: $(TEST_CPU_TARGETS) $(TEST_ATTENTION_SWEEP) $(TEST_BACKEND_BENC
 	$(ENGINE_CPU_STEP) $(TEST_CACHE_DIRECTORY)
 	$(ENGINE_CPU_STEP) $(TEST_DISK_SPACE)
 	$(ENGINE_CPU_STEP) $(TEST_LEGACY_WEIGHT_CACHE)
-	$(ENGINE_CPU_STEP) $(TEST_VIDEO_FRAMES)
+	$(ENGINE_CPU_STEP) $(TEST_MEDIA_READER)
 	$(ENGINE_CPU_STEP) $(BUILD_ID_PYTHON) dev/tests/engine/run_vision_preparation.py $(TEST_VISION_PREPARATION) $(WEIGHT_GOLDENS)
 	$(ENGINE_CPU_STEP) $(TEST_SAFETENSORS_CHECKPOINT)
 	$(ENGINE_CPU_STEP) $(TEST_MODEL_CONFIGURATION) $(MODEL_CONFIGS)

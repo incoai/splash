@@ -72,8 +72,8 @@ inline void writeSyntheticShard(const std::filesystem::path &path, const std::ve
   for (const SyntheticTensor &tensor : tensors) {
     uint64_t bytes = tensor.dtype == "I64"                                                ? 8
                      : tensor.dtype == "U32" || tensor.dtype == "I32" || tensor.dtype == "F32" ? 4
-                     : tensor.dtype == "U8" || tensor.dtype == "F8_E4M3" ? 1
-                                                                         : 2;
+                     : tensor.dtype == "U8" || tensor.dtype == "I8" || tensor.dtype == "F8_E4M3" ? 1
+                                                                                                 : 2;
     std::string shape;
     for (uint64_t dimension : tensor.shape) {
       bytes *= dimension;

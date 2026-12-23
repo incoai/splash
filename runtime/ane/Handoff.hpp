@@ -1,8 +1,10 @@
 #pragma once
 
 #include "AwakeClock.hpp"
+#include "Supervision.hpp"
 #include "metal/MetalBackend.hpp"
 
+#include <chrono>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -41,7 +43,18 @@ public:
   using Start = std::function<void(const metal::SharedEvent &event, uint64_t wait, uint64_t signal,
                                    Report report)>;
 
-  Handoff(metal::MetalBackend &backend, AwakeClock::duration bound);
+  // How long a job may run once the GPU has raised its `ready`: one takes 4 to 60
+  // ms, and may wait for others. Metal fails a command buffer whose event wait is
+  // still unmet supervision::kGpuWaitLimit after its queue reached it ("Caused GPU
+  // Timeout Error"), and once two have failed so it ignores the process's later
+  // commands on that queue. The queue reaches each wait once the one before it was
+  // met, so at the release a wait has waited through the GPU's work between two
+  // jobs and at most the bound, a command's first also through the work from the
+  // command's submission.
+  static constexpr auto kBound = std::chrono::seconds(2);
+  static_assert(kBound < supervision::kGpuWaitLimit);
+
+  explicit Handoff(metal::MetalBackend &backend, AwakeClock::duration bound = kBound);
   // Retires the handoff and waits at most one bound for the agent to report
   // the jobs it started. A job it never reports keeps what it references
   // itself: the Neural Engine's requests hold the surfaces they read and
@@ -76,6 +89,11 @@ public:
   // jobs, and waits at most one bound for the agent to report those it
   // started.
   void cancel(std::string reason);
+  // The command will not be committed, and others may follow: has its jobs run at
+  // once, on what their inputs hold, as nobody reads what they write. finish() is to
+  // come next, but after this of every handoff whose jobs the agent has, which may
+  // take them in no order but theirs.
+  void abandon();
   // Retires with `reason` unless already retired.
   void retire(std::string reason);
 

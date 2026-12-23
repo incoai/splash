@@ -56,6 +56,8 @@ struct DeviceCapabilities {
                : appleGpuFamily == 10 ? GpuClass::Apple10
                                       : GpuClass::Apple9;
     }
+    // Whether the GPU has matrix units, which multiply int8 faster than bf16: others do not.
+    [[nodiscard]] constexpr bool hasMatrixUnits() const noexcept { return gpuClass() != GpuClass::Apple9; }
     // A class's memory rate: what five starts of its Mac read on a GPU held alone, at the nearest 1.05^n (the
     // higher of the M5 Max's two): a 10-core M4 109.6 GB/s, a 12-core M6 161.9, a 16- and a 20-core M5 Pro 290.7,
     // a 32-core M5 Max 450.9. A core count its family does not list reads at the rate a core of the count listed

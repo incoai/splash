@@ -23,10 +23,19 @@ inline constexpr uint32_t splash_dense_attention_padded(uint32_t dimensions) {
   return (dimensions + 15u) / 16u * 16u;
 }
 
+// The dimensions of a head's values that a threadgroup sums, of which a wider
+// head takes two: under Metal's shader validation a tile of 128 columns loses
+// values of its last lanes (Apple10, macOS 27.2).
+inline constexpr uint32_t splash_dense_attention_columns(uint32_t dimensions) {
+  return dimensions > 96u ? dimensions / 2u : dimensions;
+}
+
 // The attention of `rows` rows, each over every one of their keys and
+// values, or, `bounded`, over those before its own of the kernel's `ends`,
+// which start at 1 or more and never fall from one row to the next.
+// `queries_per_key` consecutive heads of queries share a head of keys and
 // values. Element (head, row, dimension) of a tensor lies head * its head
-// stride + row * its row stride + dimension elements from its buffer's
-// start.
+// stride + row * its row stride + dimension elements from its buffer's start.
 struct DenseAttentionParams {
   uint32_t rows;
   float scale;
@@ -38,7 +47,9 @@ struct DenseAttentionParams {
   uint32_t key_row_stride;
   uint32_t value_row_stride;
   uint32_t output_row_stride;
+  uint32_t queries_per_key;
+  uint32_t bounded;
 };
 
-static_assert(sizeof(DenseAttentionParams) == 40,
-              "dense attention parameters are 40 bytes on both sides");
+static_assert(sizeof(DenseAttentionParams) == 48,
+              "dense attention parameters are 48 bytes on both sides");

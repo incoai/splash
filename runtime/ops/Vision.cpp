@@ -185,12 +185,18 @@ Vision::Vision(metal::MetalBackend &backend, const VisionWeights &model,
 void Vision::encode(CommandGraph &graph, ImageGrid grid,
                     const MetalBuffer &pixels,
                     const MetalBuffer &embeddings) const {
+  encode(graph, grid, pixels, embeddings, {});
+}
+
+void Vision::encode(CommandGraph &graph, ImageGrid grid,
+                    const MetalBuffer &pixels,
+                    const MetalBuffer &embeddings, const Tap &tap) const {
   const VisionLayout &layout = model_.layout;
   if (!grid.valid() || grid.patches() > maximumPatches_) {
     throw std::invalid_argument("image grid exceeds the vision encoder");
   }
-  if (grid.frames != 1)
-    throw std::invalid_argument("the vision encoder takes images of one frame");
+  if (grid.pool != 1)
+    throw std::invalid_argument("the vision encoder pools no patches");
   const auto tokens = static_cast<uint32_t>(grid.patches());
   requireBytes(pixels, grid.pixelBytes(layout.patchSize), "image pixel");
   requireBytes(embeddings, uint64_t{grid.mergedTokens()} * layout.outputHiddenSize * kBf16Bytes,
@@ -218,8 +224,8 @@ void Vision::encode(CommandGraph &graph, ImageGrid grid,
   const MetalBuffer &qkv = scratch(Scratch::Qkv);
   const MetalBuffer &context = scratch(Scratch::Context);
 
-  graph.add("vision_patchify", {pixels, scratch(Scratch::Patches)}, gridParams,
-            {tokens, 1, 1});
+  graph.add("vision_patchify", {pixels, scratch(Scratch::Patches)},
+            VisionGroupParams{grid.height, grid.width, grid.frames, grid.pool}, {tokens, 1, 1});
   // The positions start the residual stream the patch embedding adds to.
   graph.add("vision_prepare_positions",
             {model_.positionTable, hidden, scratch(Scratch::RopeCos),
@@ -228,7 +234,8 @@ void Vision::encode(CommandGraph &graph, ImageGrid grid,
   dense_.add(graph, model_.patchEmbedding, hiddenSize, layout.patchDimension, scratch(Scratch::Patches),
              hidden, tokens, DenseEpilogue::Residual);
 
-  for (const VisionBlock &block : model_.blocks) {
+  for (uint32_t index = 0; index < layout.depth; ++index) {
+    const VisionBlock &block = model_.blocks[index];
     Normalization::addLayer(graph, hidden, block.norm1, normalized, hiddenSize, tokens, epsilon);
     dense_.add(graph, block.qkv, 3 * hiddenSize, hiddenSize, normalized, qkv, tokens);
     // Padded key tokens are zeroed by the prepare pass so every 128-key tile
@@ -246,6 +253,7 @@ void Vision::encode(CommandGraph &graph, ImageGrid grid,
                scratch(Scratch::Intermediate), tokens, DenseEpilogue::GeluTanh);
     dense_.add(graph, block.downProjection, hiddenSize, layout.paddedIntermediateSize,
                scratch(Scratch::Intermediate), hidden, tokens, DenseEpilogue::Residual);
+    if (tap) tap(index, hidden);
   }
 
   // The merger reads the normalized rows as (merged, 4608): four consecutive

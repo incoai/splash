@@ -1606,11 +1606,11 @@ void testRecalibrate() {
   }
 }
 
-// A Neural Engine whose compiler takes no function of more than AneFfn::kMostAneChannels, 32 of Qwen3.8-27B's units
+// A Neural Engine whose compiler takes no function of more than ane::Program::kWidest, 32 of Qwen3.8-27B's units
 // of 512 channels (an M3 Max's on macOS 27.2.1, #1062): it refuses to time or prepare a split of more, and times or
 // prepares the rest as `fake` does.
 void limitCompiler(Fake &fake) {
-  const auto refuses = [](uint32_t aneUnits) { return aneUnits * 512 > AneFfn::kMostAneChannels; };
+  const auto refuses = [](uint32_t aneUnits) { return aneUnits * 512 > ane::Program::kWidest; };
   fake.prepare = [refuses, prepare = fake.prepare](AneFfn::Shares shares, bool timed) {
     if (refuses(shares.most())) throw ane::Refused("ANE compilation failed: CompilationFailure");
     return prepare(shares, timed);
@@ -1629,7 +1629,7 @@ constexpr std::string_view kLimited =
 // The units the ANE takes within the most channels every Mac's Neural Engine compiles a function of: 32 of
 // Qwen3.8-27B's 34 units of 512 channels, 16,384, and all but one of fewer.
 void testLimitedUnits() {
-  require(AneFfn::limitedUnits(34) == 32 && AneFfn::kMostAneChannels == 32 * 512 && AneFfn::limitedUnits(33) == 32 &&
+  require(AneFfn::limitedUnits(34) == 32 && ane::Program::kWidest == 32 * 512 && AneFfn::limitedUnits(33) == 32 &&
               AneFfn::limitedUnits(32) == 31 && AneFfn::limitedUnits(2) == 1 && AneFfn::limitedUnits(100) == 32,
           "the units within the limit");
 }
@@ -1678,7 +1678,7 @@ void testASplitPastTheLimitTakesTheUnitsWithin() {
           "the start after it did not prepare the remembered units within the limit: " + text(limited.preparations) +
               ran.log);
   for (const Preparation &preparation : {served, limited.preparations.back()})
-    require(std::max(preparation.oneStep, preparation.twoSteps) * 512 <= AneFfn::kMostAneChannels,
+    require(std::max(preparation.oneStep, preparation.twoSteps) * 512 <= ane::Program::kWidest,
             "a split served functions of more channels than every Mac compiles");
   // The split within the limit refused too, and one refused within it from the first.
   for (const bool past : {true, false}) {

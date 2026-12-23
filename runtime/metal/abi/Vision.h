@@ -28,19 +28,20 @@ struct VisionGridParams {
 static_assert(sizeof(VisionGridParams) == 8,
               "Vision grid parameters are 8 bytes on both sides");
 
-// Muse Glimmer's patchify and merge: its grid in patches, the frames its
-// pixels hold (an image's one, which fills both temporal slots of a patch,
-// or a video group's two, one a slot) and the pool of a video's group (1 for
-// an image), averaging pool x pool patches before the merge.
-struct MuseGlimmerGridParams {
+// What a tower takes at once, an image or a video's temporal group: its grid
+// in patches and the frames its pixels hold, an image's one, which fills both
+// temporal slots of a patch, or a group's two, one a slot. Muse Glimmer averages
+// pool x pool patches of a video's group before the merge; pool is 1 for an
+// image, and in the Qwen tower.
+struct VisionGroupParams {
   uint32_t grid_height;
   uint32_t grid_width;
   uint32_t frames;
   uint32_t pool;
 };
 
-static_assert(sizeof(MuseGlimmerGridParams) == 16,
-              "Muse Glimmer grid parameters are 16 bytes on both sides");
+static_assert(sizeof(VisionGroupParams) == 16,
+              "Vision group parameters are 16 bytes on both sides");
 
 // Inkling 2's patchify: its grid in patches and the image's own pixels at its
 // top left; the rest is its padding, which the encoder takes as the reference

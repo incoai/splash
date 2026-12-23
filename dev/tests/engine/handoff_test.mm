@@ -362,6 +362,33 @@ void cancels(MetalBackend &backend) {
   std::cout << "PASS cancel() and the destructor return within the bound\n";
 }
 
+// abandon() has the jobs of a command never committed run out, those of two handoffs too that an agent takes strictly
+// in the order they came in, after which both go on as if the jobs had not been: a command without jobs reports at
+// once, and one with jobs waits for its own.
+void abandons(MetalBackend &backend) {
+  const MetalBuffer markers = zeroed(backend);
+  ane::Handoff handoff(backend, kBound), other(backend, kBound);
+  Agent agent(Behaviour::Succeed, 3 * kLayers, markers);
+  for (uint32_t job = 0; job < kLayers; ++job) {
+    ane::Handoff &each = job % 2 ? other : handoff;
+    const uint64_t ready = each.next(), done = each.next();
+    each.queue(ready, done, agent.start());
+  }
+  const auto start = AwakeClock::now();
+  handoff.abandon();
+  other.abandon();
+  for (ane::Handoff *each : {&handoff, &other})
+    require(each->finish().has_value() && !each->retired() && each->idle(), "abandoned jobs did not run out");
+  require(agent.reported() == kLayers && handoff.finish().has_value() && AwakeClock::now() - start < kBound,
+          "a command without jobs waits for those abandoned before it");
+  std::memset(markers.contents(), 0, markers.sizeBytes());
+  Layers layers(backend, markers);
+  static_cast<void>(layers.run(backend, handoff, agent.start()));
+  require(handoff.finish().has_value() && agent.started() == 2 * kLayers && agent.reported() == 2 * kLayers,
+          "the command after abandoned jobs did not have its own run");
+  std::cout << "PASS abandon() leaves nothing to the commands after it\n";
+}
+
 // A shared event never decreases: the CPU and the GPU signalling below its value leave it there, and a GPU wait on a
 // value it has passed completes at once.
 void eventsNeverDecrease(MetalBackend &backend) {
@@ -404,6 +431,7 @@ int main(int argc, const char *argv[]) {
       }
       times(backend);
       cancels(backend);
+      abandons(backend);
     } catch (const std::exception &error) {
       std::cout << "FAIL " << error.what() << '\n';
       return 1;

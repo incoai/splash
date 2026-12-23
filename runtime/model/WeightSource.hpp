@@ -67,6 +67,11 @@ enum class SourceContents : uint8_t { Files, Headers };
 class WeightSource final {
 public:
   explicit WeightSource(const std::filesystem::path &path, WeightReads reads = WeightReads::Uncached);
+  // Bytes that are in no file: `read` writes those from an offset on, from any
+  // thread, and `name` stands for a path in what is said of them. Their
+  // descriptor is -1, and nothing changes them.
+  using Read = std::function<void(uint64_t offset, std::span<uint8_t> bytes)>;
+  WeightSource(std::string name, uint64_t bytes, Read read);
   ~WeightSource();
   WeightSource(const WeightSource &) = delete;
   WeightSource &operator=(const WeightSource &) = delete;
@@ -80,6 +85,8 @@ public:
   [[nodiscard]] std::array<int64_t, 5> identity() const noexcept;
   void setDataOffset(uint64_t offset);
   [[nodiscard]] uint64_t dataOffset() const noexcept;
+  // How reads reach the file from here on, whichever threads make them.
+  void setReads(WeightReads reads) const;
   // Bytes [offset, offset + size) of the tensor data.
   void readData(uint64_t offset, std::span<uint8_t> bytes, SourceRead read = SourceRead::Plain) const;
   // Bytes [offset, offset + size) of the file, from its start.
@@ -115,6 +122,12 @@ struct FileCacheSample final {
 // so that macOS takes file pages, theirs among them, before it compresses any
 // memory. A table's pages come in a row at a time, as the rows are read.
 [[nodiscard]] bool fileCacheRoom(const FileCacheSample &sample) noexcept;
+// Whether a file of `bytes` that is read whole, and again later, stays in the cache
+// as `sample` finds the host: at normal pressure, where the free and the file pages
+// are a quarter more than it has, as macOS keeps other files' pages that are in use.
+// A file that does not stay pushes its own first pages out before they are read
+// again (27 GB in 33, on a 48 GB Mac: none was found, and in 36 all were).
+[[nodiscard]] bool fileCacheHolds(const FileCacheSample &sample, uint64_t bytes) noexcept;
 
 // How a streamed table's rows reach its files (--ple-file-cache): uncached
 // (Off), or through the file cache while macOS reports normal pressure (On)

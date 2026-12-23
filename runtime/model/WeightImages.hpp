@@ -134,16 +134,6 @@ private:
   std::function<void()> written_;
 };
 
-// The threads that read and convert weights while images are written: one
-// per core.
-[[nodiscard]] unsigned loadThreads() noexcept;
-
-// Runs task(index, thread) for every index below count on up to
-// loadThreads() workers, numbered below that so that each task can stage
-// through its worker's buffers. Rethrows the first exception once every
-// worker has stopped.
-void parallelFor(size_t count, const std::function<void(size_t index, unsigned thread)> &task);
-
 // Writes the F32 GDN decay of `count` BF16 or F32 values A_log at values,
 // each float(-exp(double(A_log))), to `to`; throws on a non-finite decay.
 void writeGdnDecay(const uint8_t *values, uint64_t count, bool bfloat16, uint8_t *to);

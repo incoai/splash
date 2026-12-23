@@ -64,7 +64,7 @@ inline uint muse_glimmer_patch_token(uint row, uint col, uint grid_height, uint 
 kernel void muse_glimmer_vision_patchify(
     device const uchar *pixels [[buffer(0)]],
     device bfloat *patches [[buffer(1)]],
-    constant MuseGlimmerGridParams &params [[buffer(2)]],
+    constant VisionGroupParams &params [[buffer(2)]],
     uint token [[threadgroup_position_in_grid]],
     uint thread_index [[thread_index_in_threadgroup]])
 {
@@ -174,7 +174,7 @@ kernel void muse_glimmer_vision_rope(
 kernel void muse_glimmer_vision_merge(
     device const bfloat *normalized [[buffer(0)]],
     device bfloat *merged [[buffer(1)]],
-    constant MuseGlimmerGridParams &params [[buffer(2)]],
+    constant VisionGroupParams &params [[buffer(2)]],
     uint unit [[threadgroup_position_in_grid]],
     uint thread_index [[thread_index_in_threadgroup]])
 {

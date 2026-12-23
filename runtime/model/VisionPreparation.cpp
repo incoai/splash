@@ -1,6 +1,7 @@
 #include "model/VisionPreparation.hpp"
 #include "Bfloat16.hpp"
 #include "Checked.hpp"
+#include "ParallelFor.hpp"
 #include "model/GgufFile.hpp"
 #include "model/GgufImageLayout.hpp"
 #include "model/SafetensorsCheckpoint.hpp"
@@ -461,7 +462,7 @@ void writeVision(std::span<uint8_t> destination, const Plan &plan) {
     if (s.quantizedPlanes) addPlaneTasks(destination.data(), s, tasks);
     else addSectionTasks(destination.data(), s, plan.patchSize * plan.patchSize, tasks);
   }
-  std::vector<Staging> staging(loadThreads());
+  std::vector<Staging> staging(parallelWorkers());
   parallelFor(tasks.size(), [&](size_t index, unsigned thread) { tasks[index](staging[thread]); });
 }
 

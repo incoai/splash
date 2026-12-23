@@ -2,9 +2,11 @@
 
 // Files of the weight preparation tests: a private temporary directory and
 // whole-file writes and reads that fail with the path they could not use;
-// and of the SSD cache's tests, what a file holds on its volume.
+// of the SSD cache's tests, what a file holds on its volume; and what of a file
+// is in macOS's file cache.
 
 #include <fcntl.h>
+#include <sys/mman.h>
 #include <unistd.h>
 
 #include <cerrno>
@@ -52,6 +54,29 @@ inline void writeFile(const std::filesystem::path &path, std::span<const uint8_t
 
 inline void writeFile(const std::filesystem::path &path, std::string_view text) {
   writeFile(path, {reinterpret_cast<const uint8_t *>(text.data()), text.size()});
+}
+
+// Whether each 16 KiB page of the file at `path` is in the file cache, after
+// its pages were dropped when `drop`.
+inline std::vector<bool> cachedPages(const std::filesystem::path &path, bool drop) {
+  constexpr size_t kPage = 16384;
+  const auto done = [&](bool ok, const char *what) {
+    if (!ok) throw std::system_error(errno, std::generic_category(), std::string(what) + " " + path.string());
+  };
+  const int file = open(path.c_str(), O_RDONLY);
+  done(file >= 0 && !fsync(file), "cannot open");
+  const size_t bytes = std::filesystem::file_size(path);
+  void *mapped = mmap(nullptr, bytes, PROT_READ, MAP_SHARED, file, 0);
+  close(file);
+  done(mapped != MAP_FAILED, "cannot map");
+  if (drop) done(!msync(mapped, bytes, MS_INVALIDATE), "cannot drop the pages of");
+  std::vector<char> resident((bytes + kPage - 1) / kPage);
+  const bool queried = !mincore(mapped, bytes, resident.data());
+  munmap(mapped, bytes);
+  done(queried, "cannot query the pages of");
+  std::vector<bool> result;
+  for (const char page : resident) result.push_back(page & MINCORE_INCORE);
+  return result;
 }
 
 inline std::vector<uint8_t> readFile(const std::filesystem::path &path) {

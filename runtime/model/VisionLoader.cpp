@@ -179,9 +179,18 @@ const TowerImage &towerImage(const ops::VisionLayout &layout) {
 // The source and the plan bound to it, which the image's writer shares.
 struct VisionLoader::Planned {
   ops::VisionLayout layout;
-  std::unique_ptr<SafetensorsCheckpoint> checkpoint;
+  std::shared_ptr<const SafetensorsCheckpoint> checkpoint;
   std::unique_ptr<WeightSource> mmproj;
   Plan plan;
+
+  explicit Planned(const ops::VisionLayout &layout) : layout(layout) {
+    requireVisionLayout(layout);
+    plan = towerImage(layout).plan(layout);
+  }
+  void bind(std::shared_ptr<const SafetensorsCheckpoint> of) {
+    checkpoint = std::move(of);
+    towerImage(layout).bindCheckpoint(*checkpoint, layout, plan);
+  }
   void checkUnchanged() const {
     if (checkpoint) checkpoint->checkUnchanged();
     else mmproj->checkUnchanged();
@@ -190,22 +199,23 @@ struct VisionLoader::Planned {
 
 VisionLoader::VisionLoader(const std::filesystem::path &directory, VisionSource source,
                            const ops::VisionLayout &layout, SourceContents contents) {
-  requireVisionLayout(layout);
-  auto planned = std::make_shared<Planned>();
-  planned->layout = layout;
-  const TowerImage &tower = towerImage(layout);
-  planned->plan = tower.plan(layout);
+  const auto planned = std::make_shared<Planned>(layout);
   if (source == VisionSource::Safetensors) {
-    planned->checkpoint = std::make_unique<SafetensorsCheckpoint>(directory, contents);
-    tower.bindCheckpoint(*planned->checkpoint, layout, planned->plan);
+    planned->bind(std::make_shared<SafetensorsCheckpoint>(directory, contents));
   } else if (source == VisionSource::Gguf) {
     planned->mmproj = std::make_unique<WeightSource>(directory / "mmproj.gguf");
     const GgufFile mmproj(std::array<WeightSource *, 1>{planned->mmproj.get()}, contents);
-    tower.bindMmproj(mmproj, layout, planned->plan);
+    towerImage(layout).bindMmproj(mmproj, layout, planned->plan);
   } else {
     throw WeightStoreError("only MLX and GGUF vision sources are written into images");
   }
-  planned_ = std::move(planned);
+  planned_ = planned;
+}
+
+VisionLoader::VisionLoader(std::shared_ptr<const SafetensorsCheckpoint> checkpoint, const ops::VisionLayout &layout) {
+  const auto planned = std::make_shared<Planned>(layout);
+  planned->bind(std::move(checkpoint));
+  planned_ = planned;
 }
 
 VisionLoader::~VisionLoader() = default;
