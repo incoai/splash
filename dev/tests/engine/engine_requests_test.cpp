@@ -2867,10 +2867,24 @@ void testTerminalAnchorWithoutKvIsNotCached() {
 constexpr double kStarvation = 10'000.0;
 constexpr double kStarvationStep = 400.0;
 
+// A Starving's harness options: `lanes` lanes, and with
+// `starvationMilliseconds` above zero a scheduler that promotes on that
+// interval instead of the engine's default (HarnessOptions.engine).
+test::HarnessOptions starvingHarness(uint32_t lanes, double starvationMilliseconds) {
+  test::HarnessOptions options{
+      .pages = 512,
+      .shape = [lanes](Executor &shape) { shape.maximumLanes = shape.lanes = lanes; }};
+  if (starvationMilliseconds > 0.0)
+    options.engine.scheduling.starvationMilliseconds = starvationMilliseconds;
+  return options;
+}
+
 struct Starving final {
-  // `lanes`: the lanes the engine runs.
-  explicit Starving(uint32_t lanes = model::ExecutionLimits::defaultLanes)
-      : h({.pages = 512, .shape = [lanes](Executor &shape) { shape.maximumLanes = shape.lanes = lanes; }}) {
+  // `lanes`: the lanes the engine runs; `starvationMilliseconds`, above zero,
+  // the interval the config gives the scheduler in place of its default.
+  explicit Starving(uint32_t lanes = model::ExecutionLimits::defaultLanes,
+                    double starvationMilliseconds = 0.0)
+      : h(starvingHarness(lanes, starvationMilliseconds)) {
     h.model.decodeFinishes = false;
     h.model.firstTokens = true;
     h.model.decodeTokens = 2;
@@ -3481,6 +3495,26 @@ void testNonFiniteStepAfterCancellationInvalidatesTheState() {
           "a cancelled request's step that was not finite left the state it computed from");
 }
 
+// The interval the config gives the scheduler is the one that promotes: a
+// Normal request beside a Foreground lane that decodes without end runs once
+// it has starved the configured span, not the engine's default 10 s
+// (SchedulerConfig::starvationMilliseconds, through HarnessOptions.engine).
+void testTheConfiguredStarvationIntervalPromotes() {
+  Starving s(model::ExecutionLimits::defaultLanes, 1'000.0);
+  s.submit(1, RequestPriority::Foreground);
+  s.runFor(1'000.0, [&] { return !s.progress(1).empty(); });
+  const double arrived = s.submit(2, RequestPriority::Normal);
+  s.runFor(5'000.0);
+  const std::vector<double> &progress = s.progress(2);
+  require(!progress.empty(), "the Normal request made no progress in 5 s beside a Foreground lane");
+  require(progress.front() - arrived >= 1'000.0,
+          "the Normal request ran beside the Foreground lane after " +
+              std::to_string((progress.front() - arrived) / 1000.0) +
+              " s, before it had starved the configured 1 s");
+  require(progress.front() - arrived < 10'000.0,
+          "the Normal request ran only after the engine's default 10 s, not the configured 1 s");
+}
+
 // The engine refuses a config the bootstrap has not completed (no context
 // window, vocabulary or governor) or whose decode share is negative or not finite.
 void testInvalidConfigIsRefused() {
@@ -3505,6 +3539,10 @@ void testInvalidConfigIsRefused() {
   for (const double share : {-0.5, std::numeric_limits<double>::infinity(), std::numeric_limits<double>::quiet_NaN()})
     refused([share](EngineConfig &config) { config.scheduling.decodeShare = share; },
             "decode share must be nonnegative and finite");
+  for (const double interval : {0.0, -1'000.0, std::numeric_limits<double>::infinity(),
+                                std::numeric_limits<double>::quiet_NaN()})
+    refused([interval](EngineConfig &config) { config.scheduling.starvationMilliseconds = interval; },
+            "the starvation interval must be positive and finite");
 }
 
 void testSpeculativeCountsStayWithEachConcurrentRequest() {
@@ -3759,6 +3797,7 @@ std::span<const test::TestCase> requestsTests() {
       {"testNormalStarvationUnderForegroundIsBounded", testNormalStarvationUnderForegroundIsBounded},
       {"testAProgressingRequestIsNotPromoted", testAProgressingRequestIsNotPromoted},
       {"testAStarvedBackgroundRequestIsPromoted", testAStarvedBackgroundRequestIsPromoted},
+      {"testTheConfiguredStarvationIntervalPromotes", testTheConfiguredStarvationIntervalPromotes},
       {"testAStarvedRequestYieldsItsLaneAsItsOwnPriority", testAStarvedRequestYieldsItsLaneAsItsOwnPriority},
       {"testAWaitAmongEqualsIsNotStarvation", testAWaitAmongEqualsIsNotStarvation},
       {"testAStarvedRequestCountsTheMaskWaitsAboveIt", testAStarvedRequestCountsTheMaskWaitsAboveIt},
