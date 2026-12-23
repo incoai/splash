@@ -97,6 +97,11 @@ Completions, text completions, Responses and Messages share these fields:
   formats](models.md#chat-formats)).
 - `return_progress`, with `stream` true: prompt progress before the output
   ([output limits and streaming](#output-limits-and-streaming)).
+- `ec_dump`: `{"path": "/absolute/file", "positions": [...]}` writes the
+  prompt's hidden rows to a file on the server's machine, for training an
+  [organ](organs.md); without `positions` it writes every position's record for
+  training an MTP drafter (`dev/tools/mtp_shard.py` reads both). Gemma 4 text
+  requests only. The request neither reads nor writes the prefix cache.
 - `cache_salt`: a nonempty string. A request shares cached prompts, their
   tokens, KV and states, only with requests of the same salt, and a request
   without one only with others without one. A salt no other request uses
