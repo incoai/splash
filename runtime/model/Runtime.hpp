@@ -31,6 +31,9 @@ struct HeadDraftCounts final {
   uint64_t drafted = 0, narrow = 0, verified = 0;
   std::array<uint64_t, kSkips> skipped{};
   std::array<uint64_t, 16> accepted{};
+  // Lookup chains one step of the head judged (kHeadJudgeMatch), and those it
+  // overruled, whose cycles its own chain took.
+  uint64_t judged = 0, overruled = 0;
 
   void add(const HeadDraftCounts &other);
   // As a log line's parts: " · drafted 40 (narrow head 38, full 2) · verified 37 · ...", the accepted

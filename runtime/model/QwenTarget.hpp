@@ -446,6 +446,9 @@ struct QwenHeadDraftLane final {
   metal::MetalBuffer tokens{};
   uint32_t steps = 0;
   std::span<const uint32_t> recent;
+  // The chain's first steps that an earlier command ran, the last to use the
+  // head's buffers: this one goes on past them, their tokens in `tokens`.
+  uint32_t ran = 0;
 };
 
 struct QwenVerifyInput final {

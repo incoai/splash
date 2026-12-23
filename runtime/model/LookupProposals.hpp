@@ -243,6 +243,11 @@ private:
 // 1.11 at 4 and 5 (1.04 to 1.18) and 1.31 at 6 to 8.
 inline constexpr uint32_t kHeadLookupMatch = 4;
 [[nodiscard]] uint32_t headLookupMatchRequested() noexcept;
+// The longest match whose lookup chain one step of a proposal head judges
+// before it takes a cycle: 0, none, unless SPLASH_MTP_JUDGE=1, then
+// SPLASH_MTP_JUDGE_TO, by default kHeadJudgeMatch.
+inline constexpr uint32_t kHeadJudgeMatch = 16;
+[[nodiscard]] uint32_t headJudgeMatchRequested() noexcept;
 
 // A lookup token's agreement with the draft's candidates at its depth: the
 // lane's candidates at each proposal position, SPLASH_DRAFT_CANDIDATES a

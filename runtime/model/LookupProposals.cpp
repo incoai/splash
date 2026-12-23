@@ -192,6 +192,15 @@ uint32_t headLookupMatchRequested() noexcept {
   return length > 0 ? static_cast<uint32_t>(length) : kHeadLookupMatch;
 }
 
+uint32_t headJudgeMatchRequested() noexcept {
+  const char *on = std::getenv("SPLASH_MTP_JUDGE");
+  if (!on || std::atoi(on) != 1)
+    return 0;
+  const char *value = std::getenv("SPLASH_MTP_JUDGE_TO");
+  const int length = value ? std::atoi(value) : 0;
+  return length > 0 ? static_cast<uint32_t>(length) : kHeadJudgeMatch;
+}
+
 LookupAgreement lookupAgreement(uint32_t token, uint32_t depth, std::span<const uint32_t> candidates) {
   constexpr uint32_t kCandidates = SPLASH_DRAFT_CANDIDATES;
   if ((uint64_t{depth} + 1) * kCandidates > candidates.size())

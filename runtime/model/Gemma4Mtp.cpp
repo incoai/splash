@@ -351,7 +351,8 @@ bool Gemma4MtpChain::add(metal::CommandGraph &graph, const ops::EmbeddingWeights
   const uint32_t steps = lane.tokens ? lane.steps : weights_.depth;
   if (lane.hidden.size() != target || lane.chunk.chunk_tokens != 1 ||
       lane.pageTables.size() != geometry_.kvLayout.blockPages() || lane.slot >= slots_.size() || !steps ||
-      steps > weights_.depth || (lane.tokens && lane.tokens.sizeBytes() < uint64_t{steps} * sizeof(uint32_t)))
+      steps > weights_.depth || lane.ran >= steps || (lane.ran && !lane.tokens) ||
+      (lane.tokens && lane.tokens.sizeBytes() < uint64_t{steps} * sizeof(uint32_t)))
     throw std::invalid_argument("invalid MTP drafter lane");
   const Slot &slot = slots_[lane.slot];
   std::memcpy(slot.hidden.contents(), lane.hidden.data(), target * sizeof(uint16_t));
@@ -387,9 +388,15 @@ bool Gemma4MtpChain::add(metal::CommandGraph &graph, const ops::EmbeddingWeights
   const ops::Projection &head = narrowed ? weights_.narrowHead : weights_.head;
   logitRows_ = narrowed ? weights_.narrowRows : weights_.headRows;
   // The slot's hidden row into the input's second half, which each step
-  // after the first overwrites with its own.
-  ops::RowCopy::add(graph, slot.hidden, {0, target, 0}, input_, {0, 2 * target, target}, 1, target);
-  for (uint32_t step = 0; step < steps; ++step) {
+  // after the first overwrites with its own, from what the step before it
+  // left in normalized_.
+  const auto carry = [&] {
+    linear_.addProjection(graph, normalized_, weights_.postProjection, hidden_, 1, scratch_);
+    ops::RowCopy::add(graph, hidden_, {0, target, 0}, input_, {0, 2 * target, target}, 1, target);
+  };
+  if (lane.ran) carry();
+  else ops::RowCopy::add(graph, slot.hidden, {0, target, 0}, input_, {0, 2 * target, target}, 1, target);
+  for (uint32_t step = lane.ran; step < steps; ++step) {
     ops::Gemma4Ffn::addScaledEmbedding(graph, token(step), table, input_, 1, embeddingScale);
     linear_.addProjection(graph, input_, weights_.preProjection, residual_, 1, scratch_);
     for (uint32_t index = 0; index < weights_.layers.size(); ++index) {
@@ -400,9 +407,7 @@ bool Gemma4MtpChain::add(metal::CommandGraph &graph, const ops::EmbeddingWeights
     linear_.addProjection(graph, normalized_, head, logits_, 1, scratch_);
     ops::Gemma4Ffn::addArgmax(graph, logits_, logitRows_, groupValues_, groupIndices_, token(step + 1),
                               narrowed ? weights_.narrowTokens : metal::MetalBuffer{});
-    if (step + 1 == steps) break;
-    linear_.addProjection(graph, normalized_, weights_.postProjection, hidden_, 1, scratch_);
-    ops::RowCopy::add(graph, hidden_, {0, target, 0}, input_, {0, 2 * target, target}, 1, target);
+    if (step + 1 < steps) carry();
   }
   return narrowed;
 }

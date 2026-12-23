@@ -207,6 +207,7 @@ struct Request final {
   // An ec_dump request's shard (RequestMtpDump) and its hidden-only positions.
   std::filesystem::path dump{};
   std::vector<uint32_t> dumpPositions{};
+  SamplingParameters sampling{};
   [[nodiscard]] bool constrained() const noexcept { return parity || admitsAll; }
 };
 
@@ -348,6 +349,7 @@ public:
       request.maxNewTokens = answer;
       request.flags = requests[lane].ignoreStops ? RequestIgnoreEndOfSequence : 0;
       request.thinkingBudget = requests[lane].thinking;
+      request.sampling = requests[lane].sampling;
       if (requests[lane].constrained()) request.constraint = ConstraintMode::TokenMask;
       if (!requests[lane].dump.empty()) {
         request.flags |= RequestMtpDump;
@@ -895,6 +897,31 @@ int runMtp(const char *metallib) {
         if (written[0] != drafted[0] || written[1] != drafted[1])
           fail("a lane's chain behind another's drafts other tokens");
       }
+      // A chain whose first step a command of its own ran, as one that judges
+      // a lookup chain does, goes on to the whole chain's tokens and logits.
+      {
+        static_cast<void>(draft(chain));
+        const std::vector<float> whole(chain.logits().begin(), chain.logits().end());
+        metal::MetalBuffer own = harness.backend().allocateBuffer(16, metal::BufferStorage::Shared, "mtp test tokens");
+        for (const uint32_t ran : {0U, 1U}) {
+          metal::CommandGraph graph;
+          chain.add(graph, gemma.tokenEmbedding, geometry.embeddingScale, harness.pages().layers(),
+                    {.token = token,
+                     .hidden = hidden,
+                     .chunk = ops::PagedAttention::chunkParams(position - 1, 1, kv::kPageTokens, harness.lanePages()),
+                     .pageTables = tables,
+                     .tokens = own,
+                     .steps = ran ? 4U : 1U,
+                     .ran = ran});
+          static_cast<void>(harness.backend().submitCommandAsync(graph.command()).wait());
+        }
+        const auto *written = static_cast<const uint32_t *>(own.contents());
+        const bool same = std::equal(drafted.begin(), drafted.end(), written) &&
+                          std::memcmp(chain.logits().data(), whole.data(), whole.size() * sizeof(float)) == 0;
+        if (!same) fail("a chain that goes on from its first step drafts other tokens or logits");
+        std::printf("MTP chain in two commands at %llu: tokens and logits %s the whole one's\n",
+                    static_cast<unsigned long long>(position), same ? "bit for bit" : "apart from");
+      }
       const std::vector<std::vector<double>> reference =
           referenceChain(harness, seededDrafter, token, hiddenValues, position - 1, drafted, false);
       const std::vector<std::vector<double>> exact =
@@ -969,10 +996,7 @@ int runMtp(const char *metallib) {
   std::unique_ptr<model::Runtime> runtime;
   Decoded decoded;
   Drafter bigram;
-  for (uint32_t round = 0; round < 3 && decoded.tokens != followed; ++round) {
-    if (round) followed = decoded.tokens;
-    std::vector<uint32_t> sequence = request.prompt;
-    sequence.insert(sequence.end(), followed.begin(), followed.end());
+  const auto bigramOf = [&](const std::vector<uint32_t> &sequence) {
     std::vector<std::vector<double>> head(vocabulary, std::vector<double>(kDrafterHidden, 0.0));
     for (size_t index = 0; index + 1 < sequence.size(); ++index) {
       std::vector<double> input(kDrafterHidden);
@@ -984,7 +1008,7 @@ int runMtp(const char *metallib) {
       for (uint32_t column = 0; column < kDrafterHidden; ++column)
         head[sequence[index + 1]][column] += input[column] / std::sqrt(squares / kDrafterHidden) / 16.0;
     }
-    bigram = drafter(
+    return drafter(
         target, 91,
         [&](const std::string &name, uint64_t row, uint64_t column) -> std::optional<double> {
           if (name == drafterName("pre_projection")) return row == column ? 1.0 : 0.0;
@@ -995,6 +1019,12 @@ int runMtp(const char *metallib) {
           return std::nullopt;
         },
         1.0);
+  };
+  for (uint32_t round = 0; round < 3 && decoded.tokens != followed; ++round) {
+    if (round) followed = decoded.tokens;
+    std::vector<uint32_t> sequence = request.prompt;
+    sequence.insert(sequence.end(), followed.begin(), followed.end());
+    bigram = bigramOf(sequence);
     runtime.reset();
     drafted.reset();
     drafted.emplace(metallib, tensors(bigram), false, "-mtp-bigram");
@@ -1061,6 +1091,124 @@ int runMtp(const char *metallib) {
                 static_cast<unsigned long long>(every), static_cast<unsigned long long>(byDefault),
                 static_cast<unsigned long long>(none));
     if (!every || byDefault > every || none) fail("the shortest lookup match does not choose who drafts a cycle");
+  }
+  // One step of the drafter judges a lookup chain (SPLASH_MTP_JUDGE).
+  {
+    struct Judged final {
+      std::vector<Decoded> runs;
+      model::HeadDraftCounts counts;
+    };
+    const auto decodeJudged = [&](Harness &harness, const std::vector<Request> &requests, const char *judge,
+                                  const char *to = nullptr, uint32_t answer = kAnswer) {
+      if (judge) setenv("SPLASH_MTP_JUDGE", judge, 1);
+      else unsetenv("SPLASH_MTP_JUDGE");
+      if (to) setenv("SPLASH_MTP_JUDGE_TO", to, 1);
+      else unsetenv("SPLASH_MTP_JUDGE_TO");
+      const std::unique_ptr<model::Runtime> own = harness.runtime();
+      unsetenv("SPLASH_MTP_JUDGE");
+      unsetenv("SPLASH_MTP_JUDGE_TO");
+      Judged result;
+      result.runs = harness.decode(*own, requests, Rows::Chosen, answer);
+      result.counts = model::RuntimeInstrumentation::headTotals(*own);
+      return result;
+    };
+    const auto plainTokens = [&](const Decoded &wanted, const Decoded &run, const std::string &what) {
+      const auto same = static_cast<size_t>(std::ranges::mismatch(wanted.tokens, run.tokens).in1 - wanted.tokens.begin());
+      if (same < wanted.tokens.size() &&
+          !(same < run.tokens.size() &&
+            wanted.logits[same][wanted.tokens[same]] - wanted.logits[same][run.tokens[same]] <= kNearTie))
+        fail(what + ": token " + std::to_string(same) + " is not the plain decode's");
+    };
+    const auto sameRun = [](const Decoded &a, const Decoded &b) {
+      return a.tokens == b.tokens && a.cycles == b.cycles && a.proposed == b.proposed && a.accepted == b.accepted;
+    };
+    const auto print = [](const char *what, const Judged &off, const Judged &on) {
+      std::printf("MTP judge, %s: %llu judged, %llu overruled, %u cycles (%u without), %u of %u drafts accepted (%u of "
+                  "%u without), tokens %s\n",
+                  what, static_cast<unsigned long long>(on.counts.judged),
+                  static_cast<unsigned long long>(on.counts.overruled), on.runs[0].cycles, off.runs[0].cycles,
+                  on.runs[0].accepted, on.runs[0].proposed, off.runs[0].accepted, off.runs[0].proposed,
+                  on.runs[0].tokens == off.runs[0].tokens ? "as without" : "parted from those without");
+    };
+    // The lookup chains of the bigram decode, whose text the drafter knows:
+    // where the two agree the lookup chain takes the cycle.
+    const Judged off = decodeJudged(*drafted, {request}, nullptr), zero = decodeJudged(*drafted, {request}, "0"),
+                 below = decodeJudged(*drafted, {request}, "1", "3"), on = decodeJudged(*drafted, {request}, "1");
+    print("the bigram decode", off, on);
+    counted(on.counts, on.runs[0], "the judged decode");
+    plainTokens(expected, on.runs[0], "the judged decode");
+    if (off.counts.judged || zero.counts.judged || below.counts.judged || !sameRun(off.runs[0], zero.runs[0]) ||
+        !sameRun(off.runs[0], below.runs[0]) || off.counts.describe(4).find("judged") != std::string::npos)
+      fail("a lookup chain was judged without SPLASH_MTP_JUDGE=1, or past its longest match");
+    if (!on.counts.judged || on.counts.overruled >= on.counts.judged ||
+        on.counts.skipped[model::HeadDraftCounts::Lookup] < on.counts.judged - on.counts.overruled)
+      fail("a lookup chain the drafter agrees with did not take its cycle");
+
+    // A prompt whose lookup chain is wrong at the first cycle and a drafter
+    // that is right: its last three tokens before every token of the
+    // vocabulary, each time followed by one the plain decode does not take.
+    const std::vector<uint32_t> tail = novel(48, vocabulary, 24);
+    Request misled{{}, true};
+    Decoded answer;
+    for (uint32_t wrong = 1; wrong < 8 && (answer.tokens.empty() || answer.tokens[1] == wrong - 1); ++wrong) {
+      misled.prompt.clear();
+      for (uint32_t next = 0; next < vocabulary; ++next) {
+        misled.prompt.insert(misled.prompt.end(), tail.end() - 3, tail.end());
+        misled.prompt.insert(misled.prompt.end(), {next, wrong});
+      }
+      misled.prompt.insert(misled.prompt.end(), tail.begin(), tail.end());
+      answer = base.decode(*plain, misled, Rows::Anchors);
+    }
+    // Its drafter knows the judged decode's own bigrams (as above), of an
+    // answer short enough to repeat few of them.
+    constexpr uint32_t kMisledAnswer = 24;
+    std::vector<uint32_t> known(answer.tokens.begin(), answer.tokens.begin() + kMisledAnswer);
+    Judged trusted, judged;
+    for (uint32_t round = 0; round < 4 && (!round || judged.runs[0].tokens != known); ++round) {
+      if (round) known = judged.runs[0].tokens;
+      Harness right(metallib, tensors(bigramOf(known)), false, "-mtp-judge");
+      trusted = decodeJudged(right, {misled}, nullptr, nullptr, kMisledAnswer);
+      judged = decodeJudged(right, {misled}, "1", nullptr, kMisledAnswer);
+    }
+    print("a misled lookup", trusted, judged);
+    counted(judged.counts, judged.runs[0], "the misled decode");
+    plainTokens(answer, trusted.runs[0], "the misled decode without a judge");
+    plainTokens(answer, judged.runs[0], "the misled decode");
+    if (judged.runs[0].tokens != known) fail("the misled decode's drafter does not know its answer");
+    if (!judged.counts.overruled || judged.runs[0].cycles > trusted.runs[0].cycles)
+      fail("the drafter did not overrule a lookup chain it knows to be wrong, or lost by it");
+
+    // Two lanes are not judged while both run; a constrained lane never is.
+    const Judged pairOff = decodeJudged(*drafted, {request, request}, nullptr, nullptr, 24),
+                 pair = decodeJudged(*drafted, {request, request}, "1", nullptr, 24);
+    print("two lanes", pairOff, pair);
+    for (const Decoded &run : pair.runs) plainTokens(expected, run, "a judged pair's lane");
+    const auto [fewer, more] = std::minmax(pair.runs[0].cycles, pair.runs[1].cycles);
+    if (pair.counts.judged > more - fewer) fail("a cycle of two lanes was judged");
+    Request grammar = request;
+    grammar.admitsAll = true;
+    const Judged grammarOff = decodeJudged(*drafted, {grammar}, nullptr), grammarOn = decodeJudged(*drafted, {grammar}, "1");
+    print("a constrained lane", grammarOff, grammarOn);
+    if (!grammarOn.counts.skipped[model::HeadDraftCounts::Lookup])
+      fail("a constrained decode had no lookup chain to judge");
+    if (grammarOn.counts.judged || !sameRun(grammarOff.runs[0], grammarOn.runs[0]))
+      fail("a constrained lane's lookup chain was judged");
+
+    // A sampled lane is judged too. Its draws part where the steps' rounding
+    // crosses one, as they do from a token a cycle without a judge.
+    Request sampled = request;
+    sampled.sampling = {.temperature = 0.2F, .seed = 7};
+    const Judged sampledOff = decodeJudged(*drafted, {sampled}, nullptr), sampledOn = decodeJudged(*drafted, {sampled}, "1");
+    print("a sampled lane", sampledOff, sampledOn);
+    counted(sampledOn.counts, sampledOn.runs[0], "the sampled judged decode");
+    if (!sampledOn.counts.judged) fail("a sampled lane's lookup chain was not judged");
+    const std::unique_ptr<model::Runtime> anchors = drafted->runtime();
+    const Decoded drawn = drafted->decode(*anchors, sampled, Rows::Anchors);
+    const auto parts = [&](const Decoded &run) {
+      return std::ranges::mismatch(drawn.tokens, run.tokens).in1 - drawn.tokens.begin();
+    };
+    std::printf("MTP judge, a sampled lane parts from a token a cycle at %td without a judge, at %td with one, of %zu\n",
+                parts(sampledOff.runs[0]), parts(sampledOn.runs[0]), drawn.tokens.size());
   }
   // A constrained request takes only the tokens its parity grammar admits,
   // the plain decode's.

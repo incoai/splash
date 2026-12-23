@@ -514,6 +514,11 @@ struct Runtime::Impl {
     bool forced = false;
     std::vector<float> chances;
     bool head = false;
+    // Of a head chain: whether its first token is drafted (judgeLookup), in
+    // the lane's chain rows, and whether over the narrow head. Of either
+    // chain: how long the cycle's plan waited for the head's judgement.
+    bool judged = false, narrow = false;
+    AwakeClock::duration waited{};
   };
 
   // Two disjoint views in idle prefill workspace alternate: a rejected
@@ -704,6 +709,8 @@ struct Runtime::Impl {
   // The shortest match whose lookup chain takes a cycle the head could draft (kHeadLookupMatch, or
   // SPLASH_MTP_LOOKUP_FROM; LookupIndex::kMinimumMatch for every match).
   const uint32_t headLookupMatch = headLookupMatchRequested();
+  // The longest match whose lookup chain the head judges (judgeLookup), or 0.
+  const uint32_t headJudgeMatch = headJudgeMatchRequested();
   ops::AneFfn *aneFfn;
   // The readers of spilled K/V, when the target's K/V spills.
   KvBlockCache *blockCache;
@@ -1918,20 +1925,59 @@ struct Runtime::Impl {
         entry.headUse = Request::HeadUse::None;
         continue;
       }
-      const ModelBatchItem &item = items[lane];
-      entry.headCounts.narrow += targetModel->addHeadDraft(
-          graph, kvPages,
-          {.token = *entry.pendingToken,
-           .hidden = entry.headHidden,
-           .chunk = chunkParams(item.logicalPosition - 1, 1, item.pageTable),
-           .pageTables = synchronizedTables(entry, item).pages,
-           .slot = lane,
-           .tokens = backend.view(decodeArena->all(DecodeTensor::InputTokens),
-                                  (uint64_t{rows.first} + 1) * sizeof(uint32_t), steps * sizeof(uint32_t)),
-           .steps = steps,
-           .recent = entry.tokens});
+      // A chain of its judge's token alone has no step left to run.
+      const uint32_t ran = proposals[lane].judged ? 1 : 0;
+      entry.headCounts.narrow += ran < steps
+                                     ? addHeadChain(graph, entry, items[lane], lane, rows.first + 1, steps, ran)
+                                     : proposals[lane].narrow;
       ++entry.headCounts.drafted;
     }
+  }
+
+  // The head's chain of `steps` tokens for a lane, its first `ran` run already, into the verify's input tokens from
+  // row `row` on; whether over its narrow head (Gemma4MtpChain::narrow).
+  bool addHeadChain(CommandGraph &graph, Request &entry, const ModelBatchItem &item, uint32_t lane, uint32_t row,
+                    uint32_t steps, uint32_t ran) {
+    return targetModel->addHeadDraft(
+        graph, kvPages,
+        {.token = *entry.pendingToken,
+         .hidden = entry.headHidden,
+         .chunk = chunkParams(item.logicalPosition - 1, 1, item.pageTable),
+         .pageTables = synchronizedTables(entry, item).pages,
+         .slot = lane,
+         .tokens = backend.view(decodeArena->all(DecodeTensor::InputTokens), uint64_t{row} * sizeof(uint32_t),
+                                steps * sizeof(uint32_t)),
+         .steps = steps,
+         .recent = entry.tokens,
+         .ran = ran});
+  }
+
+  // One step of the head beside a lone lane's `lookup` chain, in a command of its own that the host waits for: the
+  // cycle's rows follow from which chain takes it. The lookup chain does where the step's token is its first, else
+  // the head's own, which goes on from that step (QwenHeadDraftLane::ran).
+  // ponytail: a waited command a judged cycle; the step as the last cycle's tail would spare the wait.
+  LaneProposals judgeLookup(Request &entry, const ModelBatchItem &item, uint32_t lane, uint32_t depth,
+                            LaneProposals lookup) {
+    const auto start = AwakeClock::now();
+    CommandGraph graph;
+    // The first row past the anchor, which layOutPlainRows writes after this.
+    const bool narrow = addHeadChain(graph, entry, item, lane, 1, 1, 0);
+    const CommandTiming timing = backend.submitCommandAsync(graph.command()).wait();
+    counters.totalDecodeGpuSeconds += timing.gpuSeconds;
+    counters.totalDecodeWallSeconds += timing.wallSeconds;
+    const uint32_t token = contents<uint32_t>(decodeArena->all(DecodeTensor::InputTokens), "verify input tokens")[1];
+    ++entry.headCounts.judged;
+    if (token != entry.lookupChain.front()) {
+      ++entry.headCounts.overruled;
+      entry.lookupChain.clear();
+      entry.headUse = Request::HeadUse::Verified;
+      lookup = proposeHead(lane, {}, depth, samplingEnabled(entry));
+      *contents<uint32_t>(decodeArena->get(lane, DecodeTensor::ChainTokens), "chain tokens") = token;
+      lookup.judged = true;
+      lookup.narrow = narrow;
+    }
+    lookup.waited = AwakeClock::now() - start;
+    return lookup;
   }
 
   static DispatchDraftCapturePlan
@@ -3476,9 +3522,11 @@ struct Runtime::Impl {
   // head chain (proposeHead). A lookup chain takes the cycle wherever it
   // matches kHeadLookupMatch tokens, so the head drafts none there: 52% of
   // the chains of a day of loop traffic drafted beside one were dropped, 6%
-  // of its decode time.
+  // of its decode time. Where `judges`, a cycle of one lane about to run, a
+  // step of the head first judges a chain of a match up to headJudgeMatch
+  // (judgeLookup).
   LaneProposals proposeChain(Request &entry, const ModelBatchItem &item, uint32_t lane,
-                             const ops::SamplingPolicy &policy, uint32_t depth) {
+                             const ops::SamplingPolicy &policy, uint32_t depth, bool judges = false) {
     entry.lookupChain.clear();
     entry.headUse = Request::HeadUse::None;
     if (const uint32_t forced = policy.thinkingCutoff ? policy.thinkingCutoff->replacedProposals() : 0) {
@@ -3493,6 +3541,12 @@ struct Runtime::Impl {
     if (lookup.chain && entry.lookupLength < headLookupMatch && headDrafts(entry, item)) {
       entry.lookupChain.clear();
       lookup = {};
+    }
+    if (judges && lookup.chain && entry.lookupLength <= headJudgeMatch &&
+        entry.constraint != ConstraintMode::TokenMask && headDrafts(entry, item)) {
+      lookup = judgeLookup(entry, item, lane, depth, std::move(lookup));
+      if (lookup.head)
+        return lookup;
     }
     if (lookup.chain || !noDraft) {
       skipHead(entry, item, HeadDraftCounts::Lookup);
@@ -4496,6 +4550,8 @@ void HeadDraftCounts::add(const HeadDraftCounts &other) {
   verified += other.verified;
   for (size_t at = 0; at < skipped.size(); ++at) skipped[at] += other.skipped[at];
   for (size_t at = 0; at < accepted.size(); ++at) accepted[at] += other.accepted[at];
+  judged += other.judged;
+  overruled += other.overruled;
 }
 
 std::string HeadDraftCounts::describe(uint32_t depth) const {
@@ -4512,6 +4568,8 @@ std::string HeadDraftCounts::describe(uint32_t depth) const {
        << " (lookup chain " << skipped[Lookup] << ", no rows " << skipped[NoRows] << ", constrained prefill "
        << skipped[ConstrainedPrefill] << ", first cycle " << skipped[FirstCycle] << ", other " << skipped[Other]
        << ")";
+  if (judged)
+    text << " · judged " << judged << " · overruled " << overruled;
   return text.str();
 }
 
@@ -5009,7 +5067,7 @@ std::unique_ptr<ModelBatchTicket>
 Runtime::decodeAsync(const BatchPlan &plan,
                      std::span<const ModelBatchItem> items,
                      std::function<void()> completion) {
-  const auto planned = AwakeClock::now();
+  auto planned = AwakeClock::now();
   impl_->requireCommand(plan, items);
   validatePlan(plan, items, WorkKind::Decode);
   if (plan.decodeStage != DecodeStage::Regular) {
@@ -5073,7 +5131,9 @@ Runtime::decodeAsync(const BatchPlan &plan,
     const std::optional<ops::ThinkingCutoff> &cutoff = policy.thinkingCutoff;
     const uint32_t left = impl_->verifyBudget ? remaining : kDecodeRows;
     depths[lane] = std::min({left, kDecodeRows, cutoff && cutoff->row ? cutoff->row + 1 : kDecodeRows}) - 1;
-    proposals[lane] = impl_->proposeChain(entry, item, lane, policy, depths[lane]);
+    proposals[lane] = impl_->proposeChain(entry, item, lane, policy, depths[lane], width == 1);
+    // A cycle's sample is of its rows, not of the wait that chose their chain.
+    planned += proposals[lane].waited;
     curves[lane] = impl_->laneCurve(entry, proposals[lane], depths[lane]);
     // The rows the lane holds: its anchor and its tree to its depth, or, for
     // a forced chain, which grows no tree beside it, and for any host chain
@@ -5425,7 +5485,7 @@ void Runtime::end(uint64_t requestId) {
   auto found = impl_->requests.find(requestId);
   if (found == impl_->requests.end())
     return;
-  if (HeadDraftCounts &counts = found->second.headCounts; counts.drafted && !found->second.warmup) {
+  if (HeadDraftCounts &counts = found->second.headCounts; (counts.drafted || counts.judged) && !found->second.warmup) {
     counts.requests = 1;
     impl_->headTotals.add(counts);
     logLine("MTP · request ", requestId, counts.describe(impl_->targetModel->headDraftDepth()));
