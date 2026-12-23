@@ -97,7 +97,9 @@ enum GlimmerWalk { Standard, VectorAffine, PackedQ80 };
     const uint2 tile(group.x * across + simd_group % across, group.y * stack + simd_group / across);                   \
     if constexpr (Walk == VectorAffine) {                                                                              \
       prefill_int8_tile<F, true, Ep, true>(codes, scales, w0, w1, meta, output, aux, shape, tile, lane);               \
-    } else if constexpr (prefill_int8_uniform_q4k(F) || Walk != Standard) {                                                      \
+    } else if constexpr (F == GGUF_FMT_Q4K_UNIFORM) {                                                                  \
+      prefill_int8_tile<F, true, Ep, true>(codes, scales, w0, w1, meta, output, aux, shape, tile, lane);               \
+    } else if constexpr (prefill_int8_uniform_q4k(F) || Walk != Standard) {                                            \
       threadgroup uint stage[GGUF_PREFILL_INT8_MOST_SIMDGROUPS * GGUF_PREFILL_INT8_STAGE_WORDS];                       \
       threadgroup uint *own = stage + simd_group * GGUF_PREFILL_INT8_STAGE_WORDS;                                      \
       if constexpr (Walk == PackedQ80)                                                                                 \

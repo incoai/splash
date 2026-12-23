@@ -178,13 +178,56 @@ __attribute__((always_inline)) inline void int8_group_sums(device const uchar *w
     }
   };
 
-  if constexpr (prefill_int8_uniform_q4k(F)) {
-    // Dense, unsplit only. The loader verified that every superblock repeats
-    // one pair eight times: its 16-byte headers, or the fp32 pairs it
-    // compacted them to (GGUF_FMT_Q4K_UNIFORM, FmtQ4KUniform), the same
-    // products. Each lane reads one column and shares its exact fp32
-    // coefficients across the four af4g64 products of the block.
-    using Q4K = QuantQ4K<conditional_t<F == GGUF_FMT_Q4K_UNIFORM, float2, uint4>>;
+  if constexpr (F == GGUF_FMT_Q4K_UNIFORM) {
+    // Compacted uniform Q4_K (GGUF_FMT_Q4K_UNIFORM, FmtQ4KUniform): meta holds each column's fp32 pair (s, -m) of a
+    // 256-input block, so the lane reads its runs' straight from memory, with no stage and no barrier, on vector rows.
+    // It loads them in the group's last step, once wv's codes are in ct_b, beside that step's matmuls: 8.7% less time
+    // on q4ku than the staged walk (20-core M5 Pro), 6.4% at 2048 rows and 6.9% at 512 (64-core M5 Ultra); loaded a
+    // step earlier, or before the steps, they spilled registers. The same products in the same order, so the same bits.
+    device const float2 *mq =
+        (device const float2 *)meta + ulong(n_run / T) * (plane_input_size / 256) * T + n_run % T;
+    for (uint g = g_begin; g < g_end; g += stride) {
+      const ulong g32 = ulong(2 * g) * T;
+      uint2 wv[4];
+#pragma unroll
+      for (int q = 0; q < 4; ++q) wv[q] = *((device const uint2 *)(wl0 + (g32 + 8 * q) * 16));
+      if constexpr (is_same<Rows, Int8VectorRows>::value) rows.load(m_base, g * 64 + cx * 16);
+      Coefficients c;
+      coefficients(g, c);
+      device const float2 *mb = mq + ulong(g >> 2) * T;
+      float4 p01, p23, q01, q23;
+#pragma unroll
+      for (int t = 0; t < 4; ++t) {
+#pragma unroll
+        for (int q = 0; q < 4; ++q) {
+          const char4 quad = as_type<char4>((wv[q][t >> 1] >> (4 * (t & 1))) & 0x0f0f0f0fu);
+          ct_b[q * 4] = quad.x; ct_b[q * 4 + 1] = quad.y; ct_b[q * 4 + 2] = quad.z; ct_b[q * 4 + 3] = quad.w;
+        }
+        if (t == 3) {
+          p01 = *((device const float4 *)(mb));
+          p23 = *((device const float4 *)(mb + 2));
+          q01 = *((device const float4 *)(mb + 16));
+          q23 = *((device const float4 *)(mb + 18));
+        }
+#pragma unroll
+        for (int f = 0; f < Fragments; ++f) step(f, g * GGUF_PREFILL_INT8_GROUP + cx * 16 + t * 4, t == 0);
+      }
+#pragma unroll
+      for (int e = 0; e < kInt8Elements; ++e) {
+        const int r = (e & 7) >> 2;
+        const float4 pair4 = (e >> 3) ? ((e & 2) ? q23 : q01) : ((e & 2) ? p23 : p01);
+        const float s = (e & 1) ? pair4.z : pair4.x, z = (e & 1) ? pair4.w : pair4.y;
+#pragma unroll
+        for (int f = 0; f < Fragments; ++f)
+          sums[f][e] = fma(c.sa[f][r].x * s, float(f ? acc1[e] : acc0[e]), fma(z, c.sa[f][r].y, sums[f][e]));
+      }
+    }
+  } else if constexpr (prefill_int8_uniform_q4k(F)) {
+    // Dense, unsplit only. The loader verified that every superblock's
+    // 16-byte header repeats one pair eight times (the pairs it compacted
+    // take the walk above). Each lane reads one column and shares its exact
+    // fp32 coefficients across the four af4g64 products of the block.
+    using Q4K = QuantQ4K<uint4>;
     device const typename Q4K::Meta *headers = (device const typename Q4K::Meta *)meta +
         ulong(column0 / T) * (plane_input_size / 256) * T + column0 % T + lane;
     // The block's pairs of the simdgroup's 32 columns lie in its stage, s at words 0-31 and m at 32-63, which each fold

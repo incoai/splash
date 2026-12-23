@@ -1910,7 +1910,7 @@ marks every unrotated layer projection wholly in Q4_K (`Projection::enableQ4KPre
 arena reserves the codes by format; a projection runs the tile only once every one of its headers
 is checked to repeat its pair, else it keeps its plan. Where the loader compacted the image's Q4_K
 to one fp32 pair a block (`QuantizedSegment::uniformQ4K`, `q4ku`), it checked them already, and the
-tile's `q4ku` instance reads those pairs, the same products; an image it left whole is checked here
+tile's `q4ku` instance reads them unstaged, the same products; an image it left whole is checked here
 (`uniformQ4KHeaders`). Glimmer's K-quant walk below never takes `q4ku`. A chunk runs it where
 its grid holds at least `ProjectionCalibration::q4kInt8FromTiles` (16) of its 32 x 32 tiles a GPU
 core (`q4kInt8Fills`), else the plan of bf16 activations, faster there: on the 64-core M5 Ultra
