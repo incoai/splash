@@ -665,8 +665,8 @@ class LauncherTests(unittest.TestCase):
             "--lora",
             "--chat-template-file",
             "--reasoning-effort",
-            # Intentional until LaunchOption follow-up (CON-008): the desktop
-            # app does not offer --starvation-ms yet.
+            # The desktop app does not offer --starvation-ms yet; drop this
+            # exclusion when it gains a LaunchOption.
             "--starvation-ms",
         }
         self.assertIn("--max-memory", flags)
