@@ -193,7 +193,7 @@ class ComponentTest(unittest.TestCase):
             self.hub.fetch(REPO, name, COMMIT)
         hub._record_default_branch(REPO, COMMIT)
         with mock.patch.object(
-            assembly, "_digest_of", wraps=assembly._digest_of
+            assembly, "checked_sha256", wraps=assembly.checked_sha256
         ) as check:
             selected = self.command("lora")
             self.assertCountEqual(
@@ -204,6 +204,20 @@ class ComponentTest(unittest.TestCase):
             self.assertEqual(self.command("lora"), selected)
             check.assert_not_called()
         self.assertEqual(self.hub.requests, [])
+
+    def test_repair_checks_the_pinned_sha256_before_replacing_a_blob(self):
+        adapter(self.repo)
+        self.command("lora")
+        weights = self.snapshot / "adapter_model.safetensors"
+        manifest = components._manifest(self.snapshot, "lora", "")
+        record = models.read_json(manifest)
+        self.assertEqual(record[weights.name]["digest"], models.sha256(weights))
+        record[weights.name]["digest"] = "0" * 64
+        hub._publish(manifest, json.dumps(record))
+        weights.write_bytes(b"bad")
+        with self.assertRaisesRegex(models.ModelError, "hash mismatch"):
+            components.fetch("lora", REPO, self.models)
+        self.assertEqual(weights.read_bytes(), b"bad")
 
     def test_an_earlier_releases_manifest_is_read_without_its_change_times(self):
         # 1.8.2 also recorded each file's change time, which a manifest is
@@ -216,7 +230,7 @@ class ComponentTest(unittest.TestCase):
         former = {name: entry | {"ctime_ns": 1} for name, entry in current.items()}
         hub._publish(manifest, json.dumps(former, sort_keys=True))
         with mock.patch.object(
-            assembly, "_digest_of", side_effect=AssertionError("rehash")
+            assembly, "checked_sha256", side_effect=AssertionError("rehash")
         ):
             self.assertEqual(self.command("lora"), [selected])
         self.assertEqual(models.read_json(manifest), current)
@@ -243,7 +257,7 @@ class ComponentTest(unittest.TestCase):
         with (
             mock.patch("huggingface_hub.constants.HF_HUB_OFFLINE", True),
             mock.patch(
-                "install.assembly._digest_of", side_effect=AssertionError("rehash")
+                "install.assembly.checked_sha256", side_effect=AssertionError("rehash")
             ),
         ):
             self.assertEqual(self.command("lora", source), [selected])
@@ -265,7 +279,7 @@ class ComponentTest(unittest.TestCase):
         with (
             mock.patch("huggingface_hub.constants.HF_HUB_OFFLINE", True),
             mock.patch(
-                "install.assembly._digest_of", side_effect=AssertionError("rehash")
+                "install.assembly.checked_sha256", side_effect=AssertionError("rehash")
             ),
         ):
             self.assertEqual(self.command("lora", source), [selected])

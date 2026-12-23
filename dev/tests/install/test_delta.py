@@ -139,7 +139,7 @@ class UpdateTest(unittest.TestCase):
                     len(content),
                     hashlib.sha256(content).hexdigest()
                     if lfs
-                    else hashlib.sha1(content).hexdigest(),
+                    else hashlib.sha1(content, usedforsecurity=False).hexdigest(),
                 )
                 for name, content in self.remote.items()
             },

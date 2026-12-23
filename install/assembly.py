@@ -138,45 +138,60 @@ def _write_durably(path, data):
         os.fsync(stream.fileno())
 
 
-def file_record(path: Path, recorded=None):
-    """What model.json records of a linked file: its path, size and
-    modification time, which verify compares on every start, as the engine
-    does of a weight file it holds (WeightSource::checkUnchanged), and its
-    content digest, which verify(full=True) recomputes (_digest_of); not its
-    change time, which also moves when only its attributes change (an
-    extended attribute, a permission, another link). recorded, the record an
-    earlier assembly keeps of the file, gives the digest without reading the
-    file while it keeps the path, size and modification time recorded, as
-    verify trusts them to."""
+def file_metadata(path):
     stat = path.stat()
-    record = {
+    return {
         "path": str(path.absolute()),
         "bytes": stat.st_size,
         "mtime_ns": stat.st_mtime_ns,
     }
-    if recorded and all(recorded[key] == value for key, value in record.items()):
-        return record | {"digest": recorded["digest"]}
+
+
+def unchanged(metadata, entry):
+    return (
+        isinstance(entry, dict)
+        and models.is_hex_digest(entry.get("digest"), 64)
+        and metadata | {"digest": entry["digest"]} == entry
+    )
+
+
+def file_record(path: Path, recorded=None):
+    """Reuse the recorded SHA-256 while path, size and modification time
+    match. Attribute changes alone can move the change time. Full verification
+    reads the file again regardless of its timestamps."""
+    record = file_metadata(path)
+    if unchanged(record, recorded):
+        return recorded
     return record | {"digest": _digest(path)}
 
 
 def _digest(path):
-    """A Hub cache file's name in blobs/: the digest the Hub publishes for it,
-    the Git blob SHA-1 of a small file (40 hex digits) or the SHA-256 of an
-    LFS file (64). Any other file's SHA-256."""
+    """LFS blob names already give the SHA-256. Hash other files once."""
     blob = path.resolve()
-    if blob.parent.name == "blobs" and (
-        models.is_hex_digest(blob.name, 40) or models.is_hex_digest(blob.name, 64)
-    ):
-        return blob.name
-    return models.sha256(path)
-
-
-def _digest_of(path, digest):
-    """path's content digest in the scheme of digest (_digest)."""
-    if len(digest) == 64:
+    if blob.parent.name != "blobs":
         return models.sha256(path)
-    size = path.stat().st_size
-    return models.hash_file(path, hashlib.sha1(f"blob {size}\0".encode()))
+    if models.is_hex_digest(blob.name, 64):
+        return blob.name
+    if not models.is_hex_digest(blob.name, 40):
+        return models.sha256(path)
+    digest = checked_sha256(path, blob.name)
+    if digest is None:
+        raise models.ModelError(f"damaged {path.name}: source content hash mismatch")
+    return digest
+
+
+def checked_sha256(path, expected):
+    """The file's SHA-256 if it matches the Hub object ID or recorded SHA-256."""
+    if models.is_hex_digest(expected, 40):
+        # Reproduce the Hub's Git object name while hashing the same bytes
+        # for the local integrity record.
+        header = f"blob {path.stat().st_size}\0".encode()
+        git = hashlib.sha1(header, usedforsecurity=False)
+        digest = models.hash_file(path, hashlib.sha256(), git)
+        return digest if git.hexdigest() == expected else None
+    if models.is_hex_digest(expected, 64) and models.sha256(path) == expected:
+        return expected
+    return None
 
 
 def verify(assembly: Path, *, full=False):
@@ -198,6 +213,9 @@ def verify_files(assembly, files, *, full=False, previous=None):
     the same file and digest. Return the records checked for publication."""
     verified = {}
     for name, entry in files.items():
+        git_blob = len(entry["digest"]) == 40
+        if git_blob and previous is None:
+            raise models.ModelError(f"rebuild required for SHA-256: {name}")
         path = assembly / name
         stat = path.stat()
         current = entry | {"mtime_ns": stat.st_mtime_ns}
@@ -208,9 +226,11 @@ def verify_files(assembly, files, *, full=False, previous=None):
             or (current != entry and previous is None)
         ):
             raise models.ModelError("resolved model file changed: " + name)
-        if full or (current != entry and current != previous.get(name)):
-            if _digest_of(path, entry["digest"]) != entry["digest"]:
+        if git_blob or full or (current != entry and current != previous.get(name)):
+            digest = checked_sha256(path, entry["digest"])
+            if digest is None:
                 raise models.ModelError("source content hash mismatch: " + name)
+            current["digest"] = digest
         verified[name] = current
     return verified
 

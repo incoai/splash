@@ -572,7 +572,9 @@ def blob_id(path):
     it: its Git blob SHA-1, the Hub's blob ID of a file outside LFS. Files of
     the same content share one blob."""
     data = path.read_bytes()
-    return hashlib.sha1(f"blob {len(data)}\0".encode() + data).hexdigest()
+    return hashlib.sha1(
+        f"blob {len(data)}\0".encode() + data, usedforsecurity=False
+    ).hexdigest()
 
 
 def link_blob(entry, blob):

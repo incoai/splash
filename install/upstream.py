@@ -1803,7 +1803,13 @@ def publish(
     starting servers wait for, and its record is taken again under the lock."""
     models_root.mkdir(parents=True, exist_ok=True)
     # One record per linked file, however many assembly paths link it.
-    records = _file_records(assembly.recorded(link), set(files.values()))
+    verified = {}
+    if base is not None:
+        source, resolved, checked = base
+        verified = {files[name]: entry for name, entry in checked.items()}
+    records = _file_records(
+        assembly.recorded(link), set(files.values()) - verified.keys()
+    )
     # Everything written under the models root is written under the lock.
     with models.installation_lock(models_root):
         # The record of the assembly the link names, which this one replaces.
@@ -1822,13 +1828,17 @@ def publish(
             path: assembly.file_record(path, entry) for path, entry in records.items()
         }
         if base is not None:
-            source, resolved, checked = base
+            # config.json and tokenizer/config.json can share a source path.
+            # Both records must agree with the one retained for that path.
             if source.resolve() != resolved or any(
-                records[files[name]] != entry for name, entry in checked.items()
+                verified[files[name]] != entry
+                or not assembly.unchanged(assembly.file_metadata(files[name]), entry)
+                for name, entry in checked.items()
             ):
                 raise models.ModelError(
                     "the installed model changed during preparation; retry"
                 )
+            records.update(verified)
         if record["target_format"] == "gguf":
             record["metadata"], derived = assembly.derived_metadata(
                 models_root, files, records

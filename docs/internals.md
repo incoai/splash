@@ -100,11 +100,14 @@ loader reads it, and the server holds it while it runs, as `test-http-real`
 does across the servers it starts, so a
 concurrent installation cannot collect the assembly they serve. It is local
 installation metadata, not a file model publishers supply. It records each
-file's path, size, modification time and digest: a Hub cache file's is the
-blob's name, any other file's its SHA-256, which an assembly that replaces
-another keeps for each file it still links unchanged in path, size and
-modification time, so only a new or changed file is read for it, before the
-installation lock is taken. A file's change time is not recorded: it also
+file's path, size, modification time and SHA-256. An LFS blob's name gives
+its SHA-256. For a Git blob the installer checks the Hub's object name and
+computes the SHA-256 in one pass. It hashes other files directly. Full
+verification checks the recorded SHA-256. An assembly with Git object IDs
+in place of these digests needs rebuilding on the next preparation.
+A replacement assembly reuses the SHA-256 of each file unchanged in path,
+size and modification time. It reads new or changed files before taking
+the installation lock. A file's change time is not recorded: it also
 moves when only the file's attributes change (an extended attribute, a
 permission, another link). An earlier release's record, which holds it, is
 read without it, so the same files keep the assembly that release built, and

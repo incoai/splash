@@ -45,6 +45,7 @@ from dev.tests.installer_fixtures import (
     TIKTOKEN_FILES,
     FakeHub,
     blob_bytes,
+    blob_id,
     borrowing,
     cached_snapshot,
     draft_dir,
@@ -3856,6 +3857,53 @@ class UpstreamTest(unittest.TestCase):
         assembly.verify(built)
         # The cached snapshot is complete; nothing is downloaded again.
         self.assertNotIn(f"{MODEL}/model.safetensors", fake.downloads)
+
+    def test_git_blob_files_are_verified_by_sha256(self):
+        source = self.root / "config.json"
+        source.write_bytes(b"abcd")
+        blobs = self.root / "blobs"
+        blobs.mkdir()
+        blob = source.rename(blobs / blob_id(source))
+        source.symlink_to(blob)
+        entry = assembly.file_record(source)
+        self.assertEqual(entry["digest"], hashlib.sha256(b"abcd").hexdigest())
+        built = self.root / "assembly"
+        built.mkdir()
+        (built / "config.json").symlink_to(source)
+        files = {"config.json": entry}
+        assembly.verify_files(built, files, full=True)
+
+        blob.write_bytes(b"abce")
+        os.utime(blob, ns=(entry["mtime_ns"], entry["mtime_ns"]))
+        with self.assertRaisesRegex(models.ModelError, "hash mismatch"):
+            assembly.verify_files(built, files, full=True)
+        with self.assertRaisesRegex(models.ModelError, "hash mismatch"):
+            assembly.file_record(source)
+
+    def test_old_git_ids_force_a_rebuild_even_with_unchanged_metadata(self):
+        fake_hub(self, self.cache)
+        chosen = selection(self.root)
+        self.prepare(chosen)
+        built = chosen.link.resolve()
+        record = assembly.verify(built)
+        config = record["files"]["config.json"]
+        path = Path(config["path"])
+        config["digest"] = blob_id(path)
+        (built / "model.json").write_text(json.dumps(record))
+        with self.assertRaisesRegex(models.ModelError, "rebuild required"):
+            assembly.verify(built)
+        with mock.patch("huggingface_hub.constants.HF_HUB_OFFLINE", True):
+            self.prepare(chosen)
+        rebuilt = assembly.verify(chosen.link, full=True)
+        self.assertEqual(rebuilt["files"]["config.json"]["digest"], models.sha256(path))
+        self.assertEqual(rebuilt["sources"], record["sources"])
+
+    def test_large_hub_files_keep_the_published_sha256_without_reading(self):
+        blob = self.root / "blobs" / hashlib.sha256(b"weights").hexdigest()
+        blob.parent.mkdir()
+        blob.write_bytes(b"weights")
+        with mock.patch.object(models, "hash_file", side_effect=AssertionError):
+            self.assertEqual(assembly.file_record(blob)["digest"], blob.name)
 
     def test_verify_checks_full_content_and_rejects_same_size_changes(self):
         source = self.root / "source"

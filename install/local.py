@@ -94,7 +94,7 @@ def prepare_local_model(
     files again returns it again, reading only their metadata, sizes and
     modification times, and a vision tower's weights, which the engine
     prepares each time (under a second); the first preparation reads each
-    file outside the Hugging Face cache once, for its digest. Once a file
+    file except cached LFS blobs once for its SHA-256. Once a file
     changes, or a download moves the draft's default branch, preparing again
     returns another directory: serve that one. The server holds the directory
     it serves until it exits, and takes models_dir's installation lock to hold
