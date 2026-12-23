@@ -13,6 +13,9 @@ struct SplashApp: App {
                 .environment(state)
         }
         .defaultSize(width: 1120, height: 780)
+        // The window the user has the app open without is not opened at launch; the menu bar's
+        // panel opens it, as it opens one closed.
+        .defaultLaunchBehavior(delegate.hidesWindowAtLaunch ? .suppressed : .automatic)
         .commands { SplashCommands(state: state, updates: updates) }
 
         MenuBarExtra {
@@ -130,8 +133,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     init(state: AppState) {
         self.state = state
+        // The launch reads the choice once: changed while the app runs, it holds from the next
+        // launch, when the scene asks whether to open its window.
+        hidesWindowAtLaunch = state.hideWindowAtLaunch
         super.init()
     }
+
+    /// Whether the app opens without its window (`AppState.hideWindowAtLaunch`), as the launch
+    /// found the choice.
+    let hidesWindowAtLaunch: Bool
 
     /// Quits as the Quit command does when the system or `kill` asks the app to end, without
     /// asking first.

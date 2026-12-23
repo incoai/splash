@@ -18,6 +18,8 @@ enum Preference {
     static let hideDockIcon = "hideDockIcon"
     /// Whether the app starts the server with the model picked as it launches.
     static let startServerAtLaunch = "startServerAtLaunch"
+    /// Whether the app opens without its window, running from the menu bar's item alone.
+    static let hideWindowAtLaunch = "hideWindowAtLaunch"
     /// The reasoning effort chosen for each model, by its ID; none for its default.
     static let efforts = "efforts"
     /// The launch options set, by flag (`ServeSettings`).

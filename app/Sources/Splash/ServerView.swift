@@ -152,6 +152,16 @@ private struct ServerSections: View {
                         }
                     }
                     .accessibilityHint("Splash starts its server as it opens.")
+                    Toggle(isOn: Binding(get: { state.hideWindowAtLaunch }, set: { state.hideWindowAtLaunch = $0 })) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Hide Window on Startup")
+                            Text("Splash opens without its window, showing only its item in the menu bar.")
+                                .font(.callout)
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                    .accessibilityHint("Splash opens without its window.")
                 } header: {
                     SectionTitle(text: "Splash")
                 }

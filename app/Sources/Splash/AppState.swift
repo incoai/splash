@@ -66,6 +66,13 @@ final class AppState {
     var startServerAtLaunch: Bool {
         didSet { defaults.set(startServerAtLaunch, forKey: Preference.startServerAtLaunch) }
     }
+    /// Whether the app opens without its window, running from the menu bar's item alone, as the
+    /// Server screen's Launch Options set it, from one launch to the next; the scene takes it as
+    /// the app launches (`AppDelegate.hidesWindowAtLaunch`), so that a choice changed while the app
+    /// runs holds from the next launch.
+    var hideWindowAtLaunch: Bool {
+        didSet { defaults.set(hideWindowAtLaunch, forKey: Preference.hideWindowAtLaunch) }
+    }
     /// The terminals and logs under the window's content, whether they show, as ⌘J has it, and
     /// the height the user dragged them to.
     let drawer: Drawer
@@ -95,8 +102,9 @@ final class AppState {
     private(set) var launchWait: String?
     /// Whether the window is open, and the menu bar's panel; while neither is, the server's status
     /// is asked less often (`Server.unwatched`). The menus' commands of the window open it where
-    /// it is closed (`SplashCommands`).
-    var windowShows = true {
+    /// it is closed (`SplashCommands`); a launch with the window hidden holds it closed
+    /// (`hideWindowAtLaunch`).
+    var windowShows: Bool {
         didSet {
             server.unwatched = !windowShows && !panelShows
             dockIcon.sync()
@@ -141,6 +149,11 @@ final class AppState {
         showsSidebar = defaults.object(forKey: Preference.sidebar) as? Bool ?? true
         hideDockIcon = defaults.bool(forKey: Preference.hideDockIcon)
         startServerAtLaunch = defaults.bool(forKey: Preference.startServerAtLaunch)
+        let hidesWindowAtLaunch = defaults.bool(forKey: Preference.hideWindowAtLaunch)
+        hideWindowAtLaunch = hidesWindowAtLaunch
+        // The scene leaves the window unopened where the app opens hidden, so that it is not shown
+        // from the first, which the Dock's icon reads as closed (`DockIcon`).
+        windowShows = !hidesWindowAtLaunch
         options = ServeSettings.current(defaults)
         modelFiles = Self.keptModelFiles(defaults)
         downloaded = defaults.data(forKey: Preference.components).flatMap {

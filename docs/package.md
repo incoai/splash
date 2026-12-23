@@ -191,7 +191,7 @@ takes the family's own ([Drafts](models.md#drafts)). The download's row counts
 the draft's bytes under its bar while the model's own files have not begun,
 all that such an update fetches. While a model runs, the Server shows its context
 limit, from `/v1/models`, and its `/status`, asked every 2 s,
-or every 10 s while neither the window nor the menu bar's panel is open: requests,
+or every 10 s while the window is closed and the menu bar's panel is shut, a launch that opens no window, the app's running from the menu bar, keeping the 2 s: requests,
 answering and prompt speed, time to first token, the tokens generated, read and
 taken from the cache, and the Metal memory it holds, with a row for each
 request, folded: from the server's line that starts it or the status that has it
@@ -243,9 +243,10 @@ update quits at once. The Server screen's **Launch Options** is followed by the
 app's own choices, kept from one launch to the next: **Hide Dock Icon**, off by
 default, has the Dock hide the app's icon while the window is minimized or
 closed, the app then running from the menu bar's item alone, the icon coming
-back with the window, as the panel's Open rows bring it forward; and **Start
+back with the window, as the panel's Open rows bring it forward; **Start
 Server on Startup**, off by default, starts the server with the model picked as
-the app opens. Its
+the app opens; and **Hide Window on Startup**, off by default, opens the app
+without its window, which the menu bar's panel opens. Its
 icon is `app/AppIcon.icon`, an Icon Composer document
 `actool` compiles, which needs the full Xcode; its mark, three arcs of water
 springing from a rippled surface, is the menu bar's too (`SplashMark`), and the
