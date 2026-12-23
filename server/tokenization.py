@@ -3,6 +3,7 @@ the chat template wrote reads as a token the tokenizer adds, and bounded token
 reuse at literal chat-message and verified BPE boundaries."""
 
 import bisect
+import functools
 import json
 import re
 import secrets
@@ -164,6 +165,11 @@ def _rest_pattern(rests):
 # allocations a long-lived server leaves resident between prompts.
 _SEGMENT_CHARS = 32 * 1024
 _SEGMENT_END = re.compile(r"\w(?= )|\n(?=\w)")
+
+# The least tokens between two cuts of a kept reply (PromptTokenizer.keep_reply):
+# a changed end encodes afresh from at most about this far before the change.
+_REPLY_CUT_TOKENS = 32
+_WORD_END = re.compile(r"\w\Z")
 
 
 def _segmentable(backend, added):
@@ -463,7 +469,7 @@ class PromptTokenizer:
                         # A message ends at the marker even in quoted text.
                         # Interior cuts need the same character on the right.
                         marker = kept.endswith(self.marker, 0, end)
-                        if not marker and not segmented:
+                        if not marker and not self._segmentable:
                             continue
                         if prefix[start:end] != kept[start:end] or (
                             not marker and prefix[end : end + 1] != kept[end : end + 1]
@@ -553,19 +559,31 @@ class PromptTokenizer:
         if not reply or self.marker_id in reply:
             return
         spelled = {token: content for content, token in self.added.items()}
-        parts, run = [], []
-        for token in reply:
-            if token in spelled:
-                parts += [self._written(run), spelled[token]]
-                run = []
-            else:
-                run.append(token)
-        written = "".join([*parts, self._written(run)])
-        if "\ufffd" in written:
-            return
         boundary = text.rfind(self.marker) + len(self.marker)
-        prefix = text + written + self.marker
-        if boundary < len(self.marker) or len(prefix) < self.MIN_PREFIX_CHARS:
+        if boundary < len(self.marker):
+            return
+        # The reply's text, with a cut after each piece of it.
+        written, char_cuts, token_cuts = text, array("Q"), array("Q")
+        count, start = len(tokens), 0
+        for index, token in enumerate([*reply, self.marker_id]):
+            if token not in spelled:
+                continue
+            for piece in self._pieces(reply[start:index]):
+                content = self.tokenizer.decode(
+                    piece, skip_special_tokens=False, clean_up_tokenization_spaces=False
+                )
+                if "\ufffd" in content:
+                    return
+                # No tag straddles a cut, which a space follows.
+                written += self.quote(content)
+                count += len(piece)
+                char_cuts.append(len(written))
+                token_cuts.append(count)
+            written += spelled[token]
+            count, start = count + 1, index + 1
+        char_cuts.append(len(written))
+        token_cuts.append(count)
+        if len(written) < self.MIN_PREFIX_CHARS:
             return
         kept = array("I", tokens)
         kept.extend(reply)
@@ -577,24 +595,32 @@ class PromptTokenizer:
                 array("Q"),
                 array("Q"),
             )
-            entry = (
-                kept,
-                char_ends + array("Q", [len(prefix)]),
-                token_ends + array("Q", [len(kept)]),
-            )
-            size = sys.getsizeof(prefix) + sys.getsizeof(entry)
+            entry = (kept, char_ends + char_cuts, token_ends + token_cuts)
+            size = sys.getsizeof(written) + sys.getsizeof(entry)
             size += sum(map(sys.getsizeof, entry))
             if size <= self.entries.budget_bytes:
                 self.entries.pop((salt, text[:boundary]))
-                self.entries.put((salt, prefix), entry, size)
+                self.entries.put((salt, written), entry, size)
 
-    def _written(self, run):
-        """The text of a run of ordinary tokens as a client sends it back."""
-        return self.quote(
-            self.tokenizer.decode(
-                run, skip_special_tokens=False, clean_up_tokenization_spaces=False
-            )
-        )
+    def _pieces(self, run):
+        """`run`, ordinary tokens a model wrote, in pieces of at least
+        _REPLY_CUT_TOKENS: each ends at a word before a space, where what
+        follows encodes on its own (_segmentable), so a prompt that changes
+        the end of a reply still reads the pieces before the change as they
+        were written. One piece where the tokenizer has no such cuts."""
+        start = 0
+        if self._segmentable:
+            text = functools.partial(self.tokenizer.decode, skip_special_tokens=False)
+            for cut in range(1, len(run)):
+                if (
+                    cut - start >= _REPLY_CUT_TOKENS
+                    and text([run[cut]])[:1] == " "
+                    and _WORD_END.search(text([run[cut - 1]]))
+                ):
+                    yield run[start:cut]
+                    start = cut
+        if start < len(run):
+            yield run[start:]
 
     def split(self, text):
         """`text` cut just past its last marker where the tokenizer splits it

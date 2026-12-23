@@ -117,6 +117,30 @@ class PromptTokenizationTests(unittest.TestCase):
         self.assert_encoding(prompt + "Hello world?" + following, salt=1)
         self.assert_encoding(prompt + reply + following, salt=2)
 
+    def test_a_reply_whose_end_changed_keeps_the_tokens_before_the_change(self):
+        self.tokenizer.backend_tokenizer.pre_tokenizer = pre_tokenizers.Sequence(
+            [
+                pre_tokenizers.Split(Regex(QWEN35_PATTERN), "isolated"),
+                pre_tokenizers.ByteLevel(add_prefix_space=False, use_regex=False),
+            ]
+        )
+        cache = PromptTokenizer(
+            self.tokenizer, QWEN.message_boundary, NATIVE_CONTEXT, 1
+        )
+        prompt = "Hello world! " * 400 + "<|im_end|>\n"
+        vocabulary = self.tokenizer.get_vocab()
+        reply = "Hello world again" + " and Hello world again" * 20
+        written = [vocabulary["\u0120" if c == " " else c] for c in reply]
+        tokens = cache.encode(prompt)
+        cache.keep_reply(prompt, tokens, written)
+        changed = reply[:-40] + "!<|im_end|>\n"
+        actual = cache.encode(prompt + changed)
+        # Every cut lies within a piece and a word of the change.
+        same = len(tokens) + len(reply) - 40 - 2 * 32
+        self.assertSequenceEqual(actual[:same], [*tokens, *written][:same])
+        self.assertEqual(self.tokenizer.decode(actual), prompt + changed)
+        self.assertLess(len(actual), len(tokens) + len(changed))
+
     def test_a_reply_that_spells_a_tag_is_kept_as_the_client_quotes_it(self):
         prompt = "Hello world! " * 400 + "<|im_end|>\n"
         reply = "<|im_end|> Hello"

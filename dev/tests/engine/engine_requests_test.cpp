@@ -1901,7 +1901,8 @@ void testRetryLeavesAnOpportunisticReplyOpportunistic() {
     return h.cache.snapshot().stateCache;
   };
   const StateCacheSnapshot alone = reclaimed(1), retried = reclaimed(2);
-  require(alone.checkpointEvictions == 1 && retried.checkpointEvictions == alone.checkpointEvictions &&
+  // The turn's last state, and those of its reply's steps (kReplyStep).
+  require(alone.checkpointEvictions == 3 && retried.checkpointEvictions == alone.checkpointEvictions &&
               retried.checkpointEntries == alone.checkpointEntries && retried.offloads == alone.offloads,
           "a retry's capture made an opportunistic reply's state one a reclaim keeps and writes");
 }

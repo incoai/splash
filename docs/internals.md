@@ -3874,6 +3874,17 @@ later turn may restore it from the SSD. A turn that leaves out the earlier
 reply leaves its own state opportunistic again. Each conversation is
 judged by its own chain, so clients of both kinds share a server.
 
+A chat template may write a reply's end otherwise than the model did: it adds
+the think close a model left out before a call, or drops the blank lines there.
+The next prompt then leaves the reply's KV a little before its last state, and
+where that was the only one, reads the whole reply again: 7,855 tokens of a
+7,847-token one on Qwen4-35B-A3B, whose match ended 140 tokens before its end.
+So the last state of every `kReplyStep` (1,024) tokens of a reply stays beside
+the newest (`Engine::publishReply`), and goes once the next step's lies
+`kReplyTail` (256) tokens back: a changed end costs about a step, for one more
+state a reply, or two for a quarter of each step, as opportunistic as the
+newest.
+
 When the host refuses a capture short of critical pressure, a lone Resident
 lane with no pass command may borrow two slots in the prefill arena
 (`Runtime::borrowReply`). One holds the last complete page's state while

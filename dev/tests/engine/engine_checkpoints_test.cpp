@@ -238,6 +238,30 @@ void testFirstReplyPageLeavesRoomForPromptEdits() {
   }
 }
 
+// A next prompt that writes a reply's end otherwise than the model did, as a
+// chat template that closes the thinking before a call does, resumes inside
+// the reply, at most a step before the change.
+void testAChangedReplyEndResumesInsideTheReply() {
+  // The reply ends well past a step, and just past one.
+  for (const uint32_t output : {2900u, 3040u}) {
+    test::EngineHarness h({.pages = 512});
+    h.model.decodeFinishes = false;
+    h.model.firstTokens = true;
+    std::vector<uint32_t> prompt(65, 9);
+    auto turn = h.request(1, prompt);
+    turn.maxNewTokens = output;
+    h.engine.submit(std::move(turn));
+    h.runUntilIdle();
+    prompt.insert(prompt.end(), output, 42);
+    const auto end = static_cast<uint32_t>(prompt.size());
+    std::fill(prompt.end() - 140, prompt.end(), 11);
+    h.engine.submit(h.request(2, prompt));
+    h.runUntilIdle();
+    require(h.events.starts.back() + 140 + kReplyStep + KvCache::pageTokens >= end && h.events.starts.back() <= end - 140,
+            "a reply whose end changed was read again: resumed at " + std::to_string(h.events.starts.back()));
+  }
+}
+
 // With or without cold KV, the host can refuse growth from the start
 // or after one token. The reply takes no KV just to create a state. It
 // can borrow prefill space. Without that space the lane still finishes.
@@ -1691,6 +1715,7 @@ std::span<const test::TestCase> checkpointsTests() {
       {"testIdleReplyYieldsToTheNextRequestAndToReclaim", testIdleReplyYieldsToTheNextRequestAndToReclaim},
       {"testBorrowedReplyHandoff", testBorrowedReplyHandoff},
       {"testFirstReplyPageLeavesRoomForPromptEdits", testFirstReplyPageLeavesRoomForPromptEdits},
+      {"testAChangedReplyEndResumesInsideTheReply", testAChangedReplyEndResumesInsideTheReply},
       {"testReplyCaptureUnderPressure", testReplyCaptureUnderPressure},
       {"testConcurrentProgressRetainsAtMostOnePointPerLane", testConcurrentProgressRetainsAtMostOnePointPerLane},
       {"testSharedCheckpointSurvivesPeerRollingReplacement", testSharedCheckpointSurvivesPeerRollingReplacement},
