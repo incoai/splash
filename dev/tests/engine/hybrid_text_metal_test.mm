@@ -2276,6 +2276,24 @@ void sizingAndStepScratch(MetalBackend &backend) {
   static_cast<void>(backend.submitCommandAsync(g.dispatches()).wait());
   for (uint32_t i = 0; i < 64u; ++i)
     require(bits(ht.update)[i] == roundBfloat16(float(i + 1)), "HybridText projection failed after StepScratch restore");
+
+  // Outlier activations past ~700 must stay finite (256.0f) under clamped_square
+  // rather than returning NaN from fast-math tanh overflow.
+  constexpr float outliers[8] = {-1000.0f, 0.0f, 8.0f, 700.0f, 750.0f, 1000.0f, 10000.0f, 65000.0f};
+  std::fill_n(bits(ht.input), 64u * 64u, roundBfloat16(0.0f));
+  for (uint32_t i = 0; i < 64u; ++i) bits(ht.input)[i] = roundBfloat16(outliers[i % 8u]);
+  CommandGraph gRelu;
+  ht.project(gRelu, splash::ops::TextMatrix{wBuf, 64u, 64u}, ht.input, ht.update, 1u, false,
+             splash::ops::TextEpilogue::Relu2);
+  static_cast<void>(backend.submitCommandAsync(gRelu.dispatches()).wait());
+  for (uint32_t i = 0; i < 64u; ++i) {
+    const float got = widenBfloat16(bits(ht.update)[i]);
+    const float x = widenBfloat16(roundBfloat16(outliers[i % 8u]));
+    const float v = 16.0f * std::tanh(std::max(0.0f, x) / 16.0f);
+    const float expected = widenBfloat16(roundBfloat16(v * v));
+    require(std::isfinite(got) && std::abs(got - expected) <= 1.0f,
+            "clamped_square returned non-finite or wrong value on large activation outlier");
+  }
 }
 
 } // namespace

@@ -7,7 +7,7 @@ using namespace mpp::tensor_ops;
 inline float text_sigmoid(float x) { return 1.0f / (1.0f + exp(-x)); }
 
 inline float clamped_square(float x) {
-  const float value = 16.0f * tanh(max(0.0f, x) / 16.0f);
+  const float value = 16.0f * precise::tanh(max(0.0f, x) / 16.0f);
   return value * value;
 }
 
