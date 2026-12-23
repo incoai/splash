@@ -1058,9 +1058,13 @@ SERVE_OPTIONS = (
             f"from 1 to 4294967295: at the default a normal request commits "
             "prompt rows or a token at least every 10 s and a background one "
             "every 20 s beside steady foreground work; lower moves them "
-            "sooner under steady foreground traffic, but each promotion costs "
-            "that traffic the decode of a command (0.4%%-17%% measured), so "
-            "small intervals can slow the foreground work they help "
+            "sooner under steady foreground traffic, but each promotion "
+            "spends the decode of a command on the starved request out of "
+            "the resources that traffic runs on, so where the foreground "
+            "already takes the machine very small intervals can slow the "
+            "foreground work they help, while where capacity is spare the "
+            "promoted work adds output beside it; the interval bounds how "
+            "soon starved work moves, not first-token time "
             f"(default: {DEFAULT_STARVATION_MS})",
         ),
         engine=EngineArgument("--starvation-ms"),
