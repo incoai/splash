@@ -28,6 +28,10 @@ uint32_t tilesUp(uint32_t rows) noexcept { return (rows + kTileRows - 1) / kTile
 uint32_t tilesDown(uint32_t rows, uint32_t remaining) noexcept {
   return rows < remaining ? rows / kTileRows * kTileRows : rows;
 }
+// A lone lane's first command under the isolated bound, before any timing: a
+// 512-row first command aborted here at 220K tokens, where 128 fit. The one
+// after it is sized from its time.
+constexpr uint32_t kIsolatedPrefillFirstRows = 128;
 // How long a request waits unserved behind a higher priority before it is
 // scheduled one priority up (promoteStarved). Each promotion buys one command
 // of the work above, the time it takes: a Normal and a Background request
@@ -82,6 +86,8 @@ Scheduler::Scheduler(SchedulerConfig config, const model::CommandLimits &limits,
     throw std::invalid_argument("the decode gap target must be positive and finite");
   if (!(config_.longPromptShare > 0.0 && config_.longPromptShare <= 1.0))
     throw std::invalid_argument("the long-prompt share must be above none and at most all");
+  if (!(config_.isolatedPrefillMilliseconds > 0.0))
+    throw std::invalid_argument("the isolated prefill bound must be positive");
   if (!limits_.commandRows || !limits_.maximumPasses)
     throw std::invalid_argument("a prefill command must hold a row in at least one pass");
   // The fewest rows of the faster path start the unit's cuts (rowsWithin).
@@ -658,6 +664,17 @@ std::pair<uint32_t, UnitCause> Scheduler::cutRows(const Lane &leader, uint32_t m
   return {unit, unit > fits ? UnitCause::Floor : UnitCause::Cut};
 }
 
+uint32_t Scheduler::isolatedRows(const Lane &leader, uint32_t most) const {
+  if (!measured_) return std::min(most, kIsolatedPrefillFirstRows);
+  const uint32_t floor = std::min(tilesUp(kMinimumPrefillRows), most);
+  const uint32_t fits =
+      rowsWithin({leader.processed, 0, leader.shape.indexPages}, config_.isolatedPrefillMilliseconds, most);
+  const uint32_t rows = std::clamp(fits, floor, std::max(floor, std::min(most, kChunk)));
+  // A rest below the floor runs with the unit, up to a chunk.
+  const uint32_t remaining = leader.remaining();
+  return remaining > rows && remaining - rows < floor ? std::max(rows, std::min(remaining, kChunk)) : rows;
+}
+
 std::vector<Scheduler::Lane> Scheduler::readyLanes(const PlanInputs &in) const {
   std::vector<Lane> ready;
   for (const auto &[id, request] : requests_)
@@ -697,8 +714,14 @@ std::optional<Scheduler::Planned> Scheduler::planPrefill(std::vector<Lane> ready
     lanes.front().rows = tilesDown(lanes.front().rows / 2, leader.remaining());
   // Joiners never take a unit past its rows, those its chunks end with empty
   // included: a group's or a chunk, a promotion's while a request of a higher
-  // own priority waits behind it; nor a cut one past G or its leader's time.
-  const uint32_t unitRows = bounded(*leader.request) ? kChunk : groupRows(leader);
+  // own priority waits behind it; nor a cut one past G or its leader's time,
+  // nor a lone lane's past the time one command may hold the GPU.
+  const uint32_t unitRows =
+      bounded(*leader.request)
+          ? kChunk
+          : group || cut || !std::isfinite(config_.isolatedPrefillMilliseconds)
+                ? groupRows(leader)
+                : std::min(groupRows(leader), isolatedRows(leader, groupRows(leader)));
   uint32_t rows = std::min(unitRows, lanes.front().rows);
   if (cut)
     std::tie(rows, result.unit.cause) = cutRows(leader, rows);

@@ -1561,7 +1561,8 @@ std::string gatePlanName(const ops::MessageGatePlan &plan) {
 std::vector<ops::MessageGatePlan> gatePlans(MetalBackend &backend, bool bfloat16) {
   std::vector<ops::MessageGatePlan> plans{{false, 12, 1}, {false, 12, 3}, {false, 12, 18}, {false, 1, 1}, {false, 1, 4},
                                           {false, 36, 6}, {false, 7, 1},  {false, 17, 3}};
-  if (bfloat16 && backend.capabilities().gpuClass() != splash::GpuClass::Apple9)
+  if (bfloat16 && backend.capabilities().gpuClass() != splash::GpuClass::Apple9 &&
+      backend.capabilities().gpuClass() != splash::GpuClass::Apple8)
     plans.insert(plans.end(), {{true, 1, 1}, {true, 18, 1}, {true, 7, 1}, {true, 17, 1}});
   return plans;
 }
@@ -1716,7 +1717,8 @@ void gatePathsTest(MetalBackend &backend) {
               std::to_string(kPathsSteps) + " steps)");
   };
   compare(rowsOf(backend, weights, rows, {.matrix = false}), "simdgroups");
-  if (backend.capabilities().gpuClass() != splash::GpuClass::Apple9)
+  if (backend.capabilities().gpuClass() != splash::GpuClass::Apple9 &&
+      backend.capabilities().gpuClass() != splash::GpuClass::Apple8)
     compare(rowsOf(backend, weights, rows, {.matrix = true}), "accelerators");
 }
 

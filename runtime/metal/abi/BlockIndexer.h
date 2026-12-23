@@ -59,6 +59,9 @@
 // 16-byte threshold record (META_OFFSET), and up to
 // BLOCK_INDEXER_SELECT_MAX_CANDIDATES (score, block) pairs.
 #define BLOCK_INDEXER_SELECT_THREADS 1024u
+// Apple8's pipelines cap the select kernels below 1024 threads (832 for the
+// tree select): its selections run the same kernels with this many threads.
+#define BLOCK_INDEXER_SELECT_SMALL_THREADS 512u
 #define BLOCK_INDEXER_SELECT_SHARD_THREADS 256u
 #define BLOCK_INDEXER_SELECT_HIST_BINS 2048u
 #define BLOCK_INDEXER_SELECT_MAX_SHARDS 8u
@@ -106,10 +109,12 @@ struct BlockIndexerSequenceParams {
   uint32_t mask_words;   // 32-bit words of a row's block bitmap
   uint32_t score_stride; // scores per row of the score scratch
   uint32_t index_offset; // the layer's index in every index entry's plane, in bytes
+  // Nonzero runs the precise trig Apple8's long-context angles need.
+  uint32_t precise;
   float rope_scale;
 };
 
-static_assert(sizeof(BlockIndexerSequenceParams) == 36,
+static_assert(sizeof(BlockIndexerSequenceParams) == 40,
               "block indexer sequence parameters are the same size on both sides");
 
 // A verify step's dispatch (block_indexer_pool_tree, block_indexer_score_tree,
@@ -132,11 +137,13 @@ struct BlockIndexerTreeParams {
   uint32_t mask_words;
   uint32_t score_stride;
   uint32_t index_offset;
+  // Nonzero runs the precise trig Apple8's long-context angles need.
+  uint32_t precise;
   float rope_scale;
   uint32_t select_shards;
 };
 
-static_assert(sizeof(BlockIndexerTreeParams) == 36 + 8 * SPLASH_MAXIMUM_BATCH_WIDTH,
+static_assert(sizeof(BlockIndexerTreeParams) == 40 + 8 * SPLASH_MAXIMUM_BATCH_WIDTH,
               "block indexer tree parameters are the same size on both sides");
 
 // A verify step's projection and pool in one dispatch

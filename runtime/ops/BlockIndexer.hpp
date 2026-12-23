@@ -145,18 +145,20 @@ struct BlockIndexer final {
   // ropeScale, as the queries' tables are: YaRN's attention factor, 1
   // without YaRN.
   static void addPool(metal::CommandGraph &graph, const IndexerSequenceBlocks &blocks, const NormWeights &keyNorm,
-                      metal::MetalBuffer inverseFrequencies, float ropeScale, const IndexerSequence &sequence);
+                      metal::MetalBuffer inverseFrequencies, float ropeScale, const IndexerSequence &sequence,
+                      bool precise = false);
   // A prompt sequence's rows' scores of their complete blocks' pooled keys
   // and, from them, their bitmaps, in batches of the score scratch's
   // scoreRows rows.
   static void addSelect(metal::CommandGraph &graph, metal::MetalBuffer queries, metal::MetalBuffer scores,
-                        uint32_t scoreRows, metal::MetalBuffer mask, const IndexerSequence &sequence);
+                        uint32_t scoreRows, metal::MetalBuffer mask, const IndexerSequence &sequence,
+                        bool smallSelect = false);
   // A verify step's pool: each of its rows that completes a block pools it
   // from its path into its block key (bf16 rows of BLOCK_INDEXER_DIMENSION,
   // a row per row of the step); none goes into the index.
   static void addTreePool(metal::CommandGraph &graph, const IndexerBlocks &blocks, metal::MetalBuffer blockKeys,
                           const NormWeights &keyNorm, metal::MetalBuffer inverseFrequencies, float ropeScale,
-                          const IndexerTreeRows &rows);
+                          const IndexerTreeRows &rows, bool precise = false);
   // A verify step's projection (addProject's, its layout the rows') and pool
   // (addTreePool's, its keys the projection's `blocks.keys`) in one dispatch:
   // the pool reads the rows' fp32 raw keys as the bf16 the projection writes.
@@ -164,7 +166,7 @@ struct BlockIndexer final {
                                  const NormWeights &queryNorm, metal::MetalBuffer ropeCos, metal::MetalBuffer ropeSin,
                                  metal::MetalBuffer queries, const IndexerBlocks &blocks, metal::MetalBuffer blockKeys,
                                  const NormWeights &keyNorm, metal::MetalBuffer inverseFrequencies, float ropeScale,
-                                 const IndexerTreeRows &rows);
+                                 const IndexerTreeRows &rows, bool precise = false);
   // Tree selection shards its radix passes across GPU cores once the largest
   // lane's anchor has more than this many complete blocks (128K tokens), with
   // selectScratchRowBytes() of scratch a row of the step.
@@ -188,12 +190,13 @@ struct BlockIndexer final {
   // shards its radix passes across GPU cores.
   static void addTreeSelect(metal::CommandGraph &graph, metal::MetalBuffer queries, metal::MetalBuffer blockKeys,
                             metal::MetalBuffer scores, metal::MetalBuffer mask, metal::MetalBuffer rowMasks,
-                            const IndexerTreeRows &rows, metal::MetalBuffer selectScratch = {});
+                            const IndexerTreeRows &rows, metal::MetalBuffer selectScratch = {},
+                            bool smallSelect = false);
   // The selection passes of addTreeSelect alone, over scores a row already
   // holds: each row's bitmap and row mask, sharded as addTreeSelect's are.
   static void addTreeRank(metal::CommandGraph &graph, metal::MetalBuffer scores, metal::MetalBuffer mask,
                           metal::MetalBuffer rowMasks, const IndexerTreeRows &rows,
-                          metal::MetalBuffer selectScratch = {});
+                          metal::MetalBuffer selectScratch = {}, bool smallSelect = false);
   // A sequence's pending keys of one layer after its first `retained` rows
   // from `firstPosition`, of which `keys` holds the raw keys: those of the
   // block they leave open, from `keys` and `pendingIn`, its pending keys

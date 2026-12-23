@@ -1152,8 +1152,11 @@ struct Run final {
 // in parts or, on Apple9, in tiles and without INT8 queries.
 ops::AttentionCalibration rowOf(const metal::MetalBackend &backend, const Case &data, const Run &how) {
   if (how.step == ops::StepKind::Decode) return kApple10On32Cores;
-  ops::AttentionCalibration row = test::onCores(
-      backend.capabilities().gpuClass() == GpuClass::Apple9 ? ops::kApple9Attention : kApple10Row, how.cores);
+  const GpuClass gpuClass = backend.capabilities().gpuClass();
+  ops::AttentionCalibration row = test::onCores(gpuClass == GpuClass::Apple9 || gpuClass == GpuClass::Apple8
+                                                     ? ops::kApple9Attention
+                                                     : kApple10Row,
+                                                 how.cores);
   if (how.passPages) {
     row.chunkPassBytes = *how.passPages * 2 * kv::kPageTokens * data.layout.dataBytesPerTokenHead();
     if (row.int8QueriesFromPages != ops::kNever) row.int8QueriesFromPages = 1;
@@ -2777,6 +2780,7 @@ void blockListsMatchMasks(metal::MetalBackend &backend) {
 // frequencies, and its rows of cosines and sines.
 void ropeExtents(metal::MetalBackend &backend) {
   constexpr RopeTableParams rows{37, 24, 1.0F};
+  const bool precise = ops::KernelCalibration::of(backend.capabilities()).preciseRope;
   test::requireExtents(backend,
                        std::initializer_list<test::BufferExtent>{
                            {0, rows.target_rows * 3 * 4, 4, "target RoPE position"},
@@ -2788,7 +2792,8 @@ void ropeExtents(metal::MetalBackend &backend) {
                            {6, rows.draft_rows * SPLASH_DRAFT_ROPE_PAIRS * 4, 4, "draft RoPE cosine"},
                            {7, rows.draft_rows * SPLASH_DRAFT_ROPE_PAIRS * 4, 4, "draft RoPE sine"}},
                        [&](metal::CommandGraph &graph, const std::vector<metal::MetalBuffer> &b) {
-                         ops::RoPE::addTables(graph, b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], rows, 2048);
+                         ops::RoPE::addTables(graph, b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], rows, 2048,
+                                              precise);
                        });
   test::requireExtents(backend,
                        std::initializer_list<test::BufferExtent>{
@@ -2796,7 +2801,7 @@ void ropeExtents(metal::MetalBackend &backend) {
                            {1, rows.draft_rows * SPLASH_DRAFT_ROPE_PAIRS * 4, 4, "draft RoPE cosine"},
                            {2, rows.draft_rows * SPLASH_DRAFT_ROPE_PAIRS * 4, 4, "draft RoPE sine"}},
                        [&](metal::CommandGraph &graph, const std::vector<metal::MetalBuffer> &b) {
-                         ops::RoPE::addDraftRangeTables(graph, b[0], b[1], b[2], rows.draft_rows, 6130, 2048);
+                         ops::RoPE::addDraftRangeTables(graph, b[0], b[1], b[2], rows.draft_rows, 6130, 2048, precise);
                        });
 }
 
@@ -2806,6 +2811,8 @@ void ropeExtents(metal::MetalBackend &backend) {
 void ropeRangeMatchesPositions(metal::MetalBackend &backend) {
   const auto buffer = [&](uint64_t bytes) { return test::sharedBuffer(backend, bytes); };
   constexpr uint32_t kMaximumRows = 2048;
+  const bool precise = ops::KernelCalibration::of(backend.capabilities()).preciseRope;
+  const bool apple7Or8 = backend.capabilities().appleGpuFamily < 9;
   const metal::MetalBuffer inverse = buffer(SPLASH_DRAFT_ROPE_PAIRS * 4);
   auto *frequencies = static_cast<float *>(inverse.contents());
   for (uint32_t pair = 0; pair < SPLASH_DRAFT_ROPE_PAIRS; ++pair)
@@ -2822,18 +2829,25 @@ void ropeRangeMatchesPositions(metal::MetalBackend &backend) {
     metal::CommandGraph graph;
     ops::RoPE::addTables(graph, targetPositions, draftPositions,
                          buffer(SPLASH_TARGET_ROPE_PAIRS * 4), inverse, targetTable,
-                         buffer(SPLASH_TARGET_ROPE_PAIRS * 4), cosine, sine, {1, rows, 1.0F}, kMaximumRows);
-    ops::RoPE::addDraftRangeTables(graph, inverse, rangeCosine, rangeSine, rows, start, kMaximumRows);
+                         buffer(SPLASH_TARGET_ROPE_PAIRS * 4), cosine, sine, {1, rows, 1.0F}, kMaximumRows, precise);
+    ops::RoPE::addDraftRangeTables(graph, inverse, rangeCosine, rangeSine, rows, start, kMaximumRows, precise);
+    require(graph.dispatches().size() == 2 &&
+                graph.dispatches()[0].pipelineName ==
+                    (apple7Or8 ? "rope_build_tables_precise" : "rope_build_tables") &&
+                graph.dispatches()[1].pipelineName ==
+                    (apple7Or8 ? "rope_build_draft_range_tables_precise" : "rope_build_draft_range_tables"),
+            "draft RoPE capture and restore chose the wrong table pipelines");
     static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
     require(std::memcmp(cosine.contents(), rangeCosine.contents(), tableBytes) == 0 &&
                 std::memcmp(sine.contents(), rangeSine.contents(), tableBytes) == 0,
             "draft RoPE tables of a position range differ from those of its positions");
   }
   metal::CommandGraph invalid;
-  rejects([&] { ops::RoPE::addDraftRangeTables(invalid, inverse, inverse, inverse, 0, 0, kMaximumRows); },
+  rejects([&] { ops::RoPE::addDraftRangeTables(invalid, inverse, inverse, inverse, 0, 0, kMaximumRows, precise); },
           "invalid RoPE table row count", "an empty draft RoPE range was accepted");
   rejects([&] {
-            ops::RoPE::addDraftRangeTables(invalid, inverse, inverse, inverse, kMaximumRows + 1, 0, kMaximumRows);
+            ops::RoPE::addDraftRangeTables(invalid, inverse, inverse, inverse, kMaximumRows + 1, 0, kMaximumRows,
+                                          precise);
           },
           "invalid RoPE table row count", "a draft RoPE range past its rows was accepted");
   require(invalid.empty(), "an invalid draft RoPE range encoded a dispatch");
@@ -2848,6 +2862,7 @@ void ropeTargetScaling(metal::MetalBackend &backend) {
   const auto buffer = [&](uint64_t bytes) { return test::sharedBuffer(backend, bytes); };
   constexpr uint32_t kPairs = SPLASH_TARGET_ROPE_PAIRS, kMaximumRows = 2048;
   constexpr uint32_t kLast = kv::kMaximumLogicalTokens - 1;
+  const bool precise = ops::KernelCalibration::of(backend.capabilities()).preciseRope;
   const std::vector<std::array<uint32_t, 3>> positions{
       {0, 0, 0}, {1, 1, 1}, {4097, 4097, 4097}, {262143, 262143, 262143}, {262144, 262144, 262144},
       {700001, 699990, 699995}, {kLast - 7, kLast - 7, kLast - 7}, {kLast, kLast, kLast}};
@@ -2865,9 +2880,9 @@ void ropeTargetScaling(metal::MetalBackend &backend) {
                                              buffer(tableBytes)};
     metal::CommandGraph graph;
     ops::RoPE::addTables(graph, targetPositions, draft, inverse, draft, tables[0], tables[1], draft, draft,
-                         {rows, 0, 1.0F}, kMaximumRows);
+                         {rows, 0, 1.0F}, kMaximumRows, precise);
     ops::RoPE::addTables(graph, targetPositions, draft, inverse, draft, tables[2], tables[3], draft, draft,
-                         {rows, 0, factor}, kMaximumRows);
+                         {rows, 0, factor}, kMaximumRows, precise);
     static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
     const auto value = [&](uint32_t table, uint32_t element) {
       return static_cast<const float *>(tables[table].contents())[element];
@@ -2888,7 +2903,7 @@ void ropeTargetScaling(metal::MetalBackend &backend) {
   metal::CommandGraph invalid;
   rejects([&] {
             ops::RoPE::addTables(invalid, targetPositions, draft, inverse, draft, inverse, inverse, draft, draft,
-                                 {rows, 0, 0.0F}, kMaximumRows);
+                                 {rows, 0, 0.0F}, kMaximumRows, precise);
           },
           "invalid target RoPE scale", "a target RoPE scale of zero was accepted");
   require(invalid.empty(), "an invalid RoPE table encoded a dispatch");
