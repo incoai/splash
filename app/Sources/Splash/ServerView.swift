@@ -162,6 +162,16 @@ private struct ServerSections: View {
                         }
                     }
                     .accessibilityHint("Splash opens without its window.")
+                    Toggle(isOn: Binding(get: { state.launchAtLogin }, set: { state.launchAtLogin = $0 })) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Launch at Login")
+                            Text("The Mac starts Splash as the user logs in, in its login items.")
+                                .font(.callout)
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                    .accessibilityHint("The Mac starts Splash at login.")
                 } header: {
                     SectionTitle(text: "Splash")
                 }

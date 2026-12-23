@@ -146,6 +146,34 @@ extension Keychain {
     }
 }
 
+/// The Mac's login items, kept as the tests ask: what the app sets them to. The system's
+/// ServiceManagement, which the tests don't reach, would register the process that runs them,
+/// which is the test runner, not the app. The fakes keep their keeping on the main actor, where
+/// the tests read it, so a test's read races none.
+final class FakeLoginItem: LoginItem, @unchecked Sendable {
+    private var kept = false
+    /// Whether the system takes the settings the app makes; a no for a refusal, which keeps what
+    /// it kept.
+    private let obeys: Bool
+    /// The settings the app made, in the order it made them.
+    private(set) var asked = [Bool]()
+
+    init(enabled: Bool = false, obeys: Bool = true) {
+        (kept, self.obeys) = (enabled, obeys)
+    }
+
+    func enabled() async -> Bool {
+        // The hop, with nothing to do, drains the settings the app made before this read.
+        await MainActor.run { }
+        return kept
+    }
+
+    func set(_ on: Bool) async -> Bool {
+        await MainActor.run { asked.append(on); if obeys { kept = on } }
+        return kept
+    }
+}
+
 extension AppState.Folders {
     /// The chats in `folder`, the logs in its Logs: a test's own, apart from the user's.
     init(in folder: URL) {
@@ -167,10 +195,11 @@ extension AppState {
     /// there too, on `runtime`, else on an empty one in the folder; its API key in a Keychain
     /// service of its own (`Keychain.forTests`), and its terminals run `Shell.bare`. Apps made with
     /// one folder's defaults are launches of one app.
-    static func forTests(in folder: URL, runtime: Runtime? = nil, defaults: UserDefaults? = nil) -> AppState {
+    static func forTests(in folder: URL, runtime: Runtime? = nil, defaults: UserDefaults? = nil,
+                         loginItem: any LoginItem = FakeLoginItem()) -> AppState {
         if runtime == nil { Runtime.keepTestsData() }
         return AppState(runtime: runtime ?? Runtime(root: folder.appending(path: "Runtime")), folders: Folders(in: folder),
-                 keychain: .forTests(), defaults: defaults ?? .kept(in: folder), shell: { .bare })
+                 keychain: .forTests(), defaults: defaults ?? .kept(in: folder), shell: { .bare }, loginItem: loginItem)
     }
 
     /// The same in a new temporary folder, with that folder, for the test to remove.

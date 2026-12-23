@@ -788,7 +788,7 @@ struct AppStateTests {
         defer { try? FileManager.default.removeItem(at: root) }
         try keychain.write("first")
         let state = AppState(runtime: Runtime(root: root), folders: .init(in: root.appending(path: "Chats")), keychain: keychain,
-                             defaults: .kept(in: root), shell: { .bare })
+                             defaults: .kept(in: root), shell: { .bare }, loginItem: FakeLoginItem())
         #expect(state.options.apiKey == "first" && state.keyProblem == nil)
         // Kept once typed, not at each key.
         state.options.apiKey = "second"

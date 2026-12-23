@@ -28,6 +28,50 @@ struct LaunchTests {
 }
 
 extension LaunchTests {
+    /// The app takes the entry the Mac's login items keep as its choice at launch, so that one
+    /// the user makes in the system's settings shows in the app.
+    @Test func theEntryIsTheChoice() async throws {
+        let folder = FileManager.default.temporaryDirectory.appending(path: "splash-launch-at-login-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let state = AppState.forTests(in: folder, loginItem: FakeLoginItem(enabled: true))
+        defer { state.quit() }
+        await state.launch()
+        try await waitFor(state.launchAtLogin, "the choice taken from the entry")
+    }
+
+    /// A choice the user makes in the app sets the entry the Mac's login items keep, which the
+    /// system keeps from one login to the next.
+    @Test func theChoiceReachesTheEntry() async throws {
+        let folder = FileManager.default.temporaryDirectory.appending(path: "splash-launch-at-login-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let login = FakeLoginItem()
+        let state = AppState.forTests(in: folder, loginItem: login)
+        defer { state.quit() }
+        #expect(!state.launchAtLogin)
+        state.launchAtLogin = true
+        try await waitFor(login.asked == [true], "the entry set")
+        #expect(state.launchAtLogin)
+        #expect(await login.enabled())
+        state.launchAtLogin = false
+        try await waitFor(login.asked == [true, false], "the entry unset")
+        #expect(!state.launchAtLogin)
+        #expect(await !login.enabled())
+    }
+
+    /// A setting the system refuses takes the state the system keeps: the choice reverts, and
+    /// stays reverted, as the entry the system keeps.
+    @Test func aRefusedSettingTakesTheSystemsState() async throws {
+        let folder = FileManager.default.temporaryDirectory.appending(path: "splash-launch-at-login-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let login = FakeLoginItem(obeys: false)
+        let state = AppState.forTests(in: folder, loginItem: login)
+        defer { state.quit() }
+        state.launchAtLogin = true
+        try await waitFor(login.asked.first == true, "the entry asked")
+        try await waitFor(!state.launchAtLogin, "the choice taking the entry's state")
+        #expect(await !login.enabled())
+    }
+
     /// The window opens showing nothing where the user asks the app to open hidden, which counts
     /// as closed from the first, as the Dock's icon and the server's polling have it; and the
     /// choice holds from one launch to the next.

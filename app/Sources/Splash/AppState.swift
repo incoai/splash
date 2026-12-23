@@ -73,6 +73,26 @@ final class AppState {
     var hideWindowAtLaunch: Bool {
         didSet { defaults.set(hideWindowAtLaunch, forKey: Preference.hideWindowAtLaunch) }
     }
+    /// Whether the app launches at login, in the Mac's login items, as the Server screen's
+    /// Launch Options set it: the app's record of the choice, whose truth is the entry the
+    /// system keeps, which the user manages in the system's settings too and which `launch`
+    /// re-reads.
+    var launchAtLogin: Bool {
+        didSet {
+            guard oldValue != launchAtLogin else { return }
+            defaults.set(launchAtLogin, forKey: Preference.launchAtLogin)
+            // The entry, then the truth of it, back on the actor: a setting the system refuses
+            // takes the state the system keeps instead, which the choice then does.
+            let item = loginItem
+            let wanted = launchAtLogin
+            Task {
+                let kept = await item.set(wanted)
+                if launchAtLogin == wanted, kept != wanted { launchAtLogin = kept }
+            }
+        }
+    }
+    /// The Mac's keeping of the app in its login items (`launchAtLogin`).
+    let loginItem: any LoginItem
     /// The terminals and logs under the window's content, whether they show, as ⌘J has it, and
     /// the height the user dragged them to.
     let drawer: Drawer
@@ -140,9 +160,10 @@ final class AppState {
     @ObservationIgnored private var picking: String?
 
     /// The app on `runtime`, writing in `folders`, its API key in `keychain`, its settings in
-    /// `defaults`, its terminals running `shell`: none has a default, so that the app names the
-    /// user's at its one call site (`AppDelegate`) and no test reaches them by leaving one out.
-    init(runtime: Runtime, folders: Folders, keychain: Keychain, defaults: UserDefaults, shell: @escaping () -> Shell) {
+    /// `defaults`, its terminals running `shell`, its login item in `loginItem`: none has a
+    /// default, so that the app names the user's at its one call site (`AppDelegate`) and no
+    /// test reaches them by leaving one out.
+    init(runtime: Runtime, folders: Folders, keychain: Keychain, defaults: UserDefaults, shell: @escaping () -> Shell, loginItem: any LoginItem) {
         self.runtime = runtime
         self.keychain = keychain
         self.defaults = defaults
@@ -151,6 +172,11 @@ final class AppState {
         startServerAtLaunch = defaults.bool(forKey: Preference.startServerAtLaunch)
         let hidesWindowAtLaunch = defaults.bool(forKey: Preference.hideWindowAtLaunch)
         hideWindowAtLaunch = hidesWindowAtLaunch
+        // The app's own record of the choice, from its last launch: the entry the system keeps
+        // is its truth, which `launch` re-reads, and the record keeps the choice steady while
+        // the service answers.
+        launchAtLogin = defaults.bool(forKey: Preference.launchAtLogin)
+        self.loginItem = loginItem
         // The scene leaves the window unopened where the app opens hidden, so that it is not shown
         // from the first, which the Dock's icon reads as closed (`DockIcon`).
         windowShows = !hidesWindowAtLaunch
@@ -358,6 +384,12 @@ final class AppState {
         server.families = families
         launchWait = nil
         installCached()
+        // The entry the system keeps is the choice's truth, which the user manages in the
+        // system's settings too: take it, without holding the launch for the service's answer.
+        Task {
+            let kept = await loginItem.enabled()
+            if kept != launchAtLogin { launchAtLogin = kept }
+        }
     }
 
     /// Installs, without downloading, the models other tools or a source checkout of Splash left

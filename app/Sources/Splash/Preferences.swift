@@ -20,6 +20,8 @@ enum Preference {
     static let startServerAtLaunch = "startServerAtLaunch"
     /// Whether the app opens without its window, running from the menu bar's item alone.
     static let hideWindowAtLaunch = "hideWindowAtLaunch"
+    /// Whether the app launches at login, in the Mac's login items, from one launch to the next.
+    static let launchAtLogin = "launchAtLogin"
     /// The reasoning effort chosen for each model, by its ID; none for its default.
     static let efforts = "efforts"
     /// The launch options set, by flag (`ServeSettings`).

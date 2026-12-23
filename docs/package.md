@@ -245,9 +245,11 @@ default, has the Dock hide the app's icon while the window is minimized or
 closed, the app then running from the menu bar's item alone, the icon coming
 back with the window, as the panel's Open rows bring it forward; **Start
 Server on Startup**, off by default, starts the server with the model picked as
-the app opens; and **Hide Window on Startup**, off by default, opens the app
+the app opens; **Hide Window on Startup**, off by default, opens the app
 without its window, which the menu bar's panel opens, the panel hiding where
-a row chose, as a menu hides. Its
+a row chose, as a menu hides; and **Launch at Login**, off by default, has the
+Mac launch the app at login, in the login items, which the user manages in the
+system's settings too. Its
 icon is `app/AppIcon.icon`, an Icon Composer document
 `actool` compiles, which needs the full Xcode; its mark, three arcs of water
 springing from a rippled surface, is the menu bar's too (`SplashMark`), and the
