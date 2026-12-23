@@ -42,6 +42,9 @@ REQUEST_FIELDS = (
     "thinking_also_ends",
     "head_tokens",
     "thinking_start_count",
+    "steering_name_bytes",
+    "steering_proj_scale",
+    "steering_add_scale",
 )
 assert len(REQUEST_FIELDS) == len(p._REQUEST.format) - 1
 OFFSET = dict(
@@ -376,6 +379,18 @@ class ProtocolPythonTests(unittest.TestCase):
             code,
             lambda: decode_event(native_peer.serialize_event(event)),
         )
+
+    def test_steering_name_precedes_span_frame_counts(self):
+        video = replace(
+            example_video_request(),
+            steering_vector_name="style",
+            steering_proj_scale=0.25,
+            steering_add_scale=-0.5,
+        )
+        data = p.serialize_message(video)
+        self.assertTrue(data.endswith(b"style" + struct.pack("<III", 1, 2, 2)))
+        ((message, _raw),) = native_peer.ClientFrameReader().feed(data)
+        self.assertEqual(message, video)
 
     def test_a_video_group_is_a_span_of_two_frames(self):
         """A video's group, two frames pooled 2x2, carries its frame count
@@ -732,6 +747,9 @@ class ProtocolPythonTests(unittest.TestCase):
                 request.thinking_budget.also_ends,
                 request.head_tokens,
                 len(request.thinking_budget.start),
+                0,
+                0.0,
+                0.0,
             )
             + struct.pack(f"<{len(request.prompt_tokens)}I", *request.prompt_tokens)
             # The span's wire fields, in their order; its patch side is not one.

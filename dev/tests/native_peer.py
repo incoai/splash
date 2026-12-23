@@ -9,7 +9,7 @@ from dataclasses import replace
 from server import protocol as wire
 
 _HEADER = struct.Struct("<4sHHQ")
-_REQUEST = struct.Struct("<QBBQQIIIffIffffQIIIQQIIIII")
+_REQUEST = struct.Struct("<QBBQQIIIffIffffQIIIQQIIIIIIff")
 _IMAGE_SPAN = struct.Struct("<IIIIIIQQ")
 _MASK_RESPONSE = struct.Struct("<QQII")
 _ID = struct.Struct("<Q")
@@ -211,6 +211,9 @@ def _decode_request(payload: bytes, patch: int) -> wire.RequestFrame:
         thinking_also_ends,
         head_tokens,
         thinking_start_count,
+        steering_name_bytes,
+        steering_proj_scale,
+        steering_add_scale,
     ) = _REQUEST.unpack_from(payload)
     offset = _REQUEST.size
     prompt = array.array("I", payload[offset : offset + 4 * prompt_count])
@@ -249,10 +252,16 @@ def _decode_request(payload: bytes, patch: int) -> wire.RequestFrame:
         offset + 4 * (score_count + thinking_end_count),
         thinking_start_count,
     )
+    steering_offset = offset + 4 * (
+        score_count + thinking_end_count + thinking_start_count
+    )
+    steering_name = bytes(
+        payload[steering_offset : steering_offset + steering_name_bytes]
+    ).decode("utf-8")
     if flags & _SPAN_FRAMES:
         counts = _words(
             payload,
-            offset + 4 * (score_count + thinking_end_count + thinking_start_count),
+            steering_offset + steering_name_bytes,
             span_count,
         )
         spans = tuple(
@@ -281,6 +290,9 @@ def _decode_request(payload: bytes, patch: int) -> wire.RequestFrame:
             thinking_tokens, thinking_end, thinking_also_ends, thinking_start
         ),
         head_tokens,
+        steering_name,
+        steering_proj_scale,
+        steering_add_scale,
     )
 
 

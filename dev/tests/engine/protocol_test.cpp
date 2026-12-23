@@ -87,7 +87,10 @@ constexpr size_t cacheSalt = flags + 4;
 constexpr size_t thinkingBudget = cacheSalt + 16;
 constexpr size_t headTokens = thinkingBudget + 12;
 constexpr size_t thinkingStart = headTokens + 4;
-static_assert(thinkingStart + 4 == kRequestFixedBytes);
+constexpr size_t steeringNameBytes = thinkingStart + 4;
+constexpr size_t steeringProjScale = steeringNameBytes + 4;
+constexpr size_t steeringAddScale = steeringProjScale + 4;
+static_assert(steeringAddScale + 4 == kRequestFixedBytes);
 } // namespace request_offset
 
 uint32_t loadU32(const std::vector<uint8_t> &bytes, size_t offset) {
@@ -433,6 +436,11 @@ void testRequestRoundTrip() {
   RequestFrame progress = exampleProgressRequest();
   CHECK(test, roundTrip(progress) == progress);
   RequestFrame video = exampleVideoRequest();
+  CHECK(test, roundTrip(video, kVideoLimits) == video);
+  // An odd-length steering name leaves the trailing frame counts unaligned.
+  video.steeringVectorName = "style";
+  video.steeringProjScale = 0.25F;
+  video.steeringAddScale = -0.5F;
   CHECK(test, roundTrip(video, kVideoLimits) == video);
   for (uint64_t id : {uint64_t{0}, uint64_t{1} << 32, std::numeric_limits<uint64_t>::max()}) {
     CHECK(test, roundTrip(StatusRequestFrame{id}) == StatusRequestFrame{id});

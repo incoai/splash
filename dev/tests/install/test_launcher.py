@@ -655,7 +655,8 @@ class LauncherTests(unittest.TestCase):
 
     def test_the_apps_launch_options_are_the_serve_options(self):
         # The desktop app offers every option of splash serve but those of one
-        # model, those it sets itself and the effort of every request.
+        # model, those it sets itself, the effort of every request,
+        # and repeatable steering vector and alias lists.
         # Check the app's table (LaunchOption.all, docs/package.md) both ways.
         # A removed flag would fail every start, and a new one would never show.
         with (
@@ -663,7 +664,11 @@ class LauncherTests(unittest.TestCase):
             self.assertRaises(SystemExit),
         ):
             launcher.parse_args(["serve", "--help"])
-        flags = set(re.findall(r"(?m)^  (--[a-z0-9-]+)", output.getvalue())) - {
+        flags = set(re.findall(r"(?m)^  (--[a-z0-9-]+)", output.getvalue()))
+        steering = {"--steering-vec", "--steering-alias"}
+        self.assertTrue(steering <= flags)
+        flags -= steering
+        flags -= {
             "--help",
             "--model",
             "--model-dir",

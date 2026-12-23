@@ -60,6 +60,11 @@ OWN: tuple[tuple[str, str, str], ...] = (
         "streams",
         "each thread rewrites its own elements",
     ),
+    (
+        "steer_bf16_rows steer_f32_rows steer_bf16_lane_rows steer_f32_lane_rows",
+        "activations",
+        "one threadgroup owns a row or a row-stream pair; each thread rewrites only its own columns",
+    ),
     ("hyper_connection_low", "low", "each thread rewrites its own element"),
     (
         "muse_glimmer_vision_rope",

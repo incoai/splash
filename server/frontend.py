@@ -237,6 +237,7 @@ class GenerationOptions:
     # The thinking tokens of a request that thinks, after which its thinking
     # closes; None for no cap.
     thinking_token_budget: int | None
+    steering: tuple[str, float, float] = ("", 0.0, 0.0)
 
 
 class Frontend:
@@ -263,6 +264,7 @@ class Frontend:
         default_thinking_token_budget=None,
         sampling_defaults=None,
         strict_thinking="off",
+        steering_aliases=None,
     ):
         # What the engine serves, from its Ready (backend.runtime.capabilities):
         # the context follows the latest engine (max_context); its lanes are
@@ -301,10 +303,15 @@ class Frontend:
             raise ValueError("announce_served_name needs a served model name")
         # The name generation and scoring responses report.
         self.response_model = names[0] if announce_served_name else model
+        self.steering_aliases = dict(steering_aliases or {})
         # /v1/models order: the name responses report first, so a client
         # configured from data[0] (splash <client>) requests the name it gets
         # back. Every name stays accepted.
-        self.model_names = tuple(dict.fromkeys((self.response_model, model, *names)))
+        self.model_names = tuple(
+            dict.fromkeys(
+                (self.response_model, model, *names, *self.steering_aliases.keys())
+            )
+        )
         # The effort the server gives every chat request in place of whatever
         # the request says of reasoning (--reasoning-effort); None where each
         # request's own, or the default below, decides.
@@ -1541,6 +1548,12 @@ class Frontend:
         # -1 asks for a random seed, and another negative one is taken as
         # its 64 bits.
         seed = secrets.randbits(64) if seed == -1 else seed % 2**64
+        model_name = body.get("model")
+        preset_steering = (
+            self.steering_aliases.get(model_name, ("", 0.0, 0.0))
+            if isinstance(model_name, str)
+            else ("", 0.0, 0.0)
+        )
         return GenerationOptions(
             wire.SamplingParameters(top_k=top_k, **numbers),
             stop_sequences,
@@ -1549,6 +1562,7 @@ class Frontend:
             request_fields.priority(body),
             request_fields.cache_salt(body),
             self._thinking_token_budget(body),
+            request_fields.steering(body, preset_steering),
         )
 
     def _thinking_token_budget(self, body):
@@ -1593,6 +1607,9 @@ class Frontend:
             deadline=deadline,
             priority=options.priority,
             cache_salt=options.cache_salt,
+            steering_vector_name=options.steering[0],
+            steering_proj_scale=options.steering[1],
+            steering_add_scale=options.steering[2],
             stop_sequences=options.stop_sequences,
             flags=flags,
             public_id=secrets.token_hex(16),

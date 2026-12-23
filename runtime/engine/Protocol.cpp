@@ -286,6 +286,14 @@ public:
     return true;
   }
 
+  bool text(uint32_t count, std::string &value) {
+    if (count > remaining())
+      return false;
+    value.assign(reinterpret_cast<const char *>(bytes_.data() + offset_), count);
+    offset_ += count;
+    return true;
+  }
+
   [[nodiscard]] size_t remaining() const { return bytes_.size() - offset_; }
 
 private:
@@ -329,6 +337,15 @@ std::optional<ProtocolIssue> validateRequest(const RequestFrame &request,
                    "absolute and remaining deadlines must be non-zero");
   }
   const bool scoring = !request.scoreTokens.empty();
+  if (!std::isfinite(request.steeringProjScale) ||
+      !std::isfinite(request.steeringAddScale)) {
+    return invalid(IssueCode::InvalidSampling,
+                   "steering scales must be finite");
+  }
+  if (request.steeringVectorName.size() > 256) {
+    return invalid(IssueCode::LimitExceeded,
+                   "steering vector name exceeds its limit");
+  }
   if (scoring) {
     if (request.logicalMaxOutputTokens != 0) {
       return invalid(IssueCode::InvalidCount,
@@ -862,6 +879,7 @@ ProtocolResult<ClientMessage> decodeRequest(std::vector<uint8_t> &&payload,
   uint32_t scoreCount = 0;
   uint32_t thinkingEndCount = 0;
   uint32_t thinkingStartCount = 0;
+  uint32_t steeringNameBytes = 0;
   ThinkingBudget thinking;
   if (!reader.u64(request.requestId) || !reader.u8(priority) ||
       !reader.u8(constraint) ||
@@ -882,7 +900,9 @@ ProtocolResult<ClientMessage> decodeRequest(std::vector<uint8_t> &&payload,
       !reader.u64(request.cacheSalt.hi) || !reader.u32(thinking.tokens) ||
       !reader.u32(thinkingEndCount) || !reader.u32(thinking.alsoEnds) ||
       !reader.u32(request.headTokens) ||
-      !reader.u32(thinkingStartCount)) {
+      !reader.u32(thinkingStartCount) || !reader.u32(steeringNameBytes) ||
+      !reader.f32(request.steeringProjScale) ||
+      !reader.f32(request.steeringAddScale)) {
     return failure<ClientMessage>(
         makeIssue(FailureClass::ProtocolFatal, IssueCode::InvalidPayloadLength,
                   0, "request fixed payload is truncated"));
@@ -919,6 +939,11 @@ ProtocolResult<ClientMessage> decodeRequest(std::vector<uint8_t> &&payload,
         requestIssue(IssueCode::LimitExceeded, request.requestId,
                      "image span count exceeds its limit"));
   }
+  if (steeringNameBytes > 256) {
+    return failure<ClientMessage>(
+        requestIssue(IssueCode::LimitExceeded, request.requestId,
+                     "steering vector name exceeds its limit"));
+  }
   if (!reader.words(promptCount, request.promptTokens)) {
     return failure<ClientMessage>(
         requestIssue(IssueCode::InvalidPayloadLength, request.requestId,
@@ -941,10 +966,11 @@ ProtocolResult<ClientMessage> decodeRequest(std::vector<uint8_t> &&payload,
   const uint64_t wordBytes =
       (uint64_t{scoreCount} + thinkingEndCount + thinkingStartCount + (spanFrames ? imageSpanCount : 0)) *
       sizeof(uint32_t);
-  if (reader.remaining() != wordBytes ||
+  if (reader.remaining() != wordBytes + steeringNameBytes ||
       !reader.words(scoreCount, request.scoreTokens) ||
       !reader.words(thinkingEndCount, thinking.end) ||
-      !reader.words(thinkingStartCount, thinking.start)) {
+      !reader.words(thinkingStartCount, thinking.start) ||
+      !reader.text(steeringNameBytes, request.steeringVectorName)) {
     return failure<ClientMessage>(requestIssue(
         IssueCode::InvalidPayloadLength, request.requestId,
         spanFrames ? "score, thinking or image span frame count payload does not match its counts"

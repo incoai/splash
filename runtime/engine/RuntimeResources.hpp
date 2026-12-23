@@ -213,6 +213,8 @@ struct RuntimeResourcesConfig {
   // boundaries; after Ready the transport control handler keeps it current.
   std::function<MemoryPressure()> memoryPressure;
   std::function<bool()> cancelled;
+  // Optional SVEC0001 steering vector file paths (--steering-vec).
+  std::vector<std::string> steeringVecPaths;
 };
 
 enum class RuntimeResourceFailure {
@@ -380,6 +382,9 @@ public:
   [[nodiscard]] std::optional<model::KvHistoryStreamStats> kvHistoryStreamStats() const;
 
   [[nodiscard]] model::RuntimeContext modelContext();
+  [[nodiscard]] int32_t findSteeringVector(std::string_view name) const noexcept {
+    return model_.findSteeringVector(name);
+  }
   // What the engine gives back while idle (NativeLoopConfig::weights): the
   // weight images, the runtime's step scratch once the bootstrap adds it, any
   // expert store, and the Neural Engine split's program if it runs one.
