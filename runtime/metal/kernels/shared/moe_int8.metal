@@ -45,7 +45,7 @@ inline void moe_int8_sums(device const char *codes, device const float2 *scales,
       x.scales[i] = scales + row;
     }
     float sums[Fragments][kInt8Elements];
-    int8_group_sums<F, false, Fragments>(s.w0, s.w1, s.meta, input_size, column0, x, 0, 0,
+    int8_group_sums<F, Int8AtFold, Fragments>(s.w0, s.w1, s.meta, input_size, column0, x, 0, 0,
                                          input_size / GGUF_PREFILL_INT8_GROUP, 1, lane, sums);
 #pragma unroll
     for (ushort f = 0; f < Fragments; ++f)

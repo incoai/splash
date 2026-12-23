@@ -69,12 +69,7 @@ struct Int8VectorRows {
 // column column0 + x from MatmulLaneQuads::offset(e, kInt8Runs) on. The lane's codes and scales come through `rows`
 // (Int8DeviceRows' quad and scale). Each group's int32 sums
 // (each Q8_0 32-group's) fold into fp32 once, with its coefficients: an affine group's s and z, a Q8_0 one's d, and the
-// rows' scales. An affine format's load with the group's codes where Early, else at the fold: after the matmuls, so a
-// second round trip to memory every group, but holding no registers over them. The bits are the same. Q8_0's scales
-// load with the codes and its d at the fold. Loaded with them too, the d took the 35B's projections 2-11% less time at
-// most row counts and 10% more at 384 (32-core M5 Max), but failed gguf-projection's int8 section on the M6 under Metal
-// shader validation, which loses stores to a thread's own arrays on macOS 27.0, in 6 of 6 runs, against none of 6 at
-// the fold. To be measured again once a macOS release no longer loses them.
+// rows' scales, which load as `Load` says (Int8Load). The bits are the same whenever they load.
 //
 // Muse Glimmer 1.5's uniform Q4_K takes a `stage`, GGUF_PREFILL_INT8_STAGE_WORDS of threadgroup memory of the
 // simdgroup's own, for its superblocks' s and m; every other format none (Int8Unstaged).
@@ -83,7 +78,16 @@ struct Int8Unstaged {};
 inline constexpr bool prefill_int8_uniform_q4k(uint format) {
   return format == GGUF_FMT_Q4K || format == GGUF_FMT_Q4K_UNIFORM;
 }
-template <uint F, bool Early, ushort Fragments, class Rows, class Stage = Int8Unstaged>
+// When int8_group_sums loads a group's coefficients. An affine format's: with the group's codes (Int8Early), beside
+// its last step's matmuls once that step's codes are in the right operand (Int8LastStep), or at the fold, after the
+// matmuls (Int8AtFold): a second round trip to memory every group, but holding no registers over them. Q8_0's rows'
+// scales load with the codes, and each 32-group's d at its fold (Int8Early) or beside its last step (Int8LastStep).
+// Loaded with the codes, the d took the 35B's
+// projections 2-11% less time at most row counts and 10% more at 384 (32-core M5 Max), but failed gguf-projection's
+// int8 section on the M6 under Metal shader validation, which loses stores to a thread's own arrays on macOS 27.0, in 6
+// of 6 runs, against none of 6 at the fold.
+enum Int8Load { Int8AtFold, Int8Early, Int8LastStep };
+template <uint F, Int8Load Load, ushort Fragments, class Rows, class Stage = Int8Unstaged>
 __attribute__((always_inline)) inline void int8_group_sums(device const uchar *w0, device const uchar *w1,
                                                            device const uchar *meta, uint plane_input_size,
                                                            uint column0, Rows rows, uint row0, uint g_begin,
@@ -276,7 +280,8 @@ __attribute__((always_inline)) inline void int8_group_sums(device const uchar *w
       }
     }
   } else if constexpr (BITS == 8) {
-    static_assert(!Early, "an 8-bit format's coefficients load at its fold, and Q8_0's scales before its steps");
+    static_assert(kAffine ? Load == Int8AtFold : Load != Int8AtFold,
+                  "af8g64's coefficients load at its fold, Q8_0's scales before its fold");
     // Q8_0's planes, which af8g64 keeps its codes in: records of 32 codes, chunk c at bytes 8c .. 8c + 7 (slots
     // 8c .. 8c + 7). Steps 2h and 2h + 1 of a 64-input group take its 32-group h alone, lane column x its chunk x,
     // chunk slots {0, 4, 1, 5} in the even step and {2, 6, 3, 7} in the odd one, which the codes' order holds at
@@ -292,6 +297,7 @@ __attribute__((always_inline)) inline void int8_group_sums(device const uchar *w
 #pragma unroll
       for (int h = 0; h < 2; ++h) {
         const ulong g32 = ulong(2 * g + h) * T;
+        half4 d0, d1;
         uint2 wv[4];
 #pragma unroll
         for (int q = 0; q < 4; ++q)
@@ -305,6 +311,10 @@ __attribute__((always_inline)) inline void int8_group_sums(device const uchar *w
             ct_b[base + 0] = t ? lo.z : lo.x; ct_b[base + 1] = t ? hi.z : hi.x;
             ct_b[base + 2] = t ? lo.w : lo.y; ct_b[base + 3] = t ? hi.w : hi.y;
           }
+          // Q8_0's Int8LastStep: each d beside its 32-group's last step.
+          if constexpr (!kAffine && Load == Int8LastStep) {
+            if (t == 1) d0 = *((device const half4 *)(mq + g32)), d1 = *((device const half4 *)(mq + g32 + 16));
+          }
           // A fold's first step sets its sums: each Q8_0 32-group's, an affine group's first.
 #pragma unroll
           for (int f = 0; f < Fragments; ++f)
@@ -312,7 +322,8 @@ __attribute__((always_inline)) inline void int8_group_sums(device const uchar *w
         }
         if constexpr (!kAffine) {
           // The 32-group's d of the lane's two runs of four columns.
-          const half4 d0 = *((device const half4 *)(mq + g32)), d1 = *((device const half4 *)(mq + g32 + 16));
+          if constexpr (Load == Int8Early)
+            d0 = *((device const half4 *)(mq + g32)), d1 = *((device const half4 *)(mq + g32 + 16));
 #pragma unroll
           for (int e = 0; e < kInt8Elements; ++e) {
             const int r = (e & 7) >> 2;
@@ -344,7 +355,7 @@ __attribute__((always_inline)) inline void int8_group_sums(device const uchar *w
       }
       Coefficients c;
       if constexpr (is_same<Rows, Int8VectorRows>::value) rows.load(m_base, g * 64 + cx * 16);
-      if constexpr (Early) coefficients(g, c);
+      if constexpr (Load == Int8Early) coefficients(g, c);
 #pragma unroll
       for (int t = 0; t < 4; ++t) {
 #pragma unroll
@@ -355,30 +366,39 @@ __attribute__((always_inline)) inline void int8_group_sums(device const uchar *w
           const int base = (q >> 1) * 8 + (q & 1) * 4;
           ct_b[base + 0] = quad.x; ct_b[base + 1] = quad.y; ct_b[base + 2] = quad.z; ct_b[base + 3] = quad.w;
         }
+        if constexpr (Load == Int8LastStep) {
+          if (t == 3) coefficients(g, c);
+        }
 #pragma unroll
         for (int f = 0; f < Fragments; ++f) step(f, g * GGUF_PREFILL_INT8_GROUP + cx * 16 + t * 4, t == 0);
       }
-      if constexpr (!Early) coefficients(g, c);
+      if constexpr (Load == Int8AtFold) coefficients(g, c);
       affine_fold(c);
     }
   }
 }
 
-// Whether the dense prefill GEMMs load an affine group's coefficients early (int8_group_sums): af4g64, whose
+// When the dense prefill GEMMs load a group's coefficients (Int8Load). Early, af4g64's, whose
 // projections of the 27B take 10-19% less time so at 512 and 2048 rows and 3-20% less at 96-256 (32-core M5 Max). On
 // the 12-core M6 its gate/up takes 2-14% less, and its down projection (K 17408) up to 17% less from 192 rows, but
 // 7-12% more at 80, 96 and 160, of 3 and 5 row tiles. Stacked whole (ops::int8PrefillStack), as they run there, and at
 // the widths that stand for 14 to 20 cores, those take 22% less to 6% more than the late tile; at 24 cores' width the
-// loss is gone unstacked. Held over the matmuls the coefficients take registers: af5g64, which holds four words of
-// codes more, took up to 30% more time with them, af8g64 3-5%.
-inline constexpr bool prefill_int8_early(uint format) {
-  return quant_affine_format(format) && quant_affine_bits(format) == 4;
+// loss is gone unstacked; at their last step or at the fold they took 5-15% more time at 512 and 2048 rows (64-core M5
+// Ultra). Held over the matmuls the coefficients take registers: af5g64, which holds four words of codes more, took up
+// to 30% more time with them, but loaded at its last step 5% less at 2048 rows and 7% less at 512 than at the fold;
+// af8g64's took 3-5% more early and 40-55% more at its last step. Q8_0's d beside its last step (Int8LastStep): 4-5%
+// less time at 80-192 rows, 2-3% at 256-384, 0-2% at 512 and 2048, 1% more at 1024 (64-core M5 Ultra); its rows'
+// scales loaded beside the group's first step too took 4-7% less at 512 and 2048 and up to 23% less at 128 and 256,
+// but 17-23% more at 160 and 192 (K 19968).
+inline constexpr Int8Load prefill_int8_load(uint format) {
+  if (!quant_affine_format(format)) return Int8LastStep;
+  return quant_affine_bits(format) == 4 ? Int8Early : quant_affine_bits(format) == 5 ? Int8LastStep : Int8AtFold;
 }
 
 // A simdgroup's tile of GGUF_PREFILL_INT8_ROWS rows (two 16-row fragments) by kInt8FragN columns at (column tile, row
 // tile) `tile`, of weights in format F (GGUF_FMT_*, one of QUANT_PREFILL_INT8_FORMATS), into rows of the destination's
 // type, with Q4_K's stage (int8_group_sums).
-template <uint F, bool Early, GgufEpilogue Ep, bool Vector = false, class Out, class Stage = Int8Unstaged>
+template <uint F, Int8Load Load, GgufEpilogue Ep, bool Vector = false, class Out, class Stage = Int8Unstaged>
 inline void prefill_int8_tile(device const char *codes, device const float2 *scales, device const uchar *w0,
                               device const uchar *w1, device const uchar *meta, device Out *output,
                               device const bfloat *aux, PrefillInt8Shape p, uint2 tile, ushort lane,
@@ -390,10 +410,10 @@ inline void prefill_int8_tile(device const char *codes, device const float2 *sca
   float cf[kInt8RowFrags][kInt8Elements];
   const Int8DeviceRows input{codes, scales, p.input_size, p.storage_rows, p.rows - 1};
   if constexpr (Vector)
-    int8_group_sums<F, Early>(w0, w1, meta, p.plane_input_size, col_base, Int8VectorRows{input, {}}, row_base, 0,
+    int8_group_sums<F, Load>(w0, w1, meta, p.plane_input_size, col_base, Int8VectorRows{input, {}}, row_base, 0,
                               p.input_size / GGUF_PREFILL_INT8_GROUP, 1, lane, cf, stage);
   else
-    int8_group_sums<F, Early>(w0, w1, meta, p.plane_input_size, col_base, input, row_base, 0,
+    int8_group_sums<F, Load>(w0, w1, meta, p.plane_input_size, col_base, input, row_base, 0,
                               p.input_size / GGUF_PREFILL_INT8_GROUP, 1, lane, cf, stage);
   const ushort2 coord = MatmulLaneQuads::at(lane);
   const uint m_base = row_base + coord.y, n_run = col_base + coord.x;

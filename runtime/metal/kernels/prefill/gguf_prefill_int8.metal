@@ -96,17 +96,17 @@ enum GlimmerWalk { Standard, VectorAffine, PackedQ80 };
                                  params.plane_input_size};                                                             \
     const uint2 tile(group.x * across + simd_group % across, group.y * stack + simd_group / across);                   \
     if constexpr (Walk == VectorAffine) {                                                                              \
-      prefill_int8_tile<F, true, Ep, true>(codes, scales, w0, w1, meta, output, aux, shape, tile, lane);               \
+      prefill_int8_tile<F, Int8Early, Ep, true>(codes, scales, w0, w1, meta, output, aux, shape, tile, lane);          \
     } else if constexpr (F == GGUF_FMT_Q4K_UNIFORM) {                                                                  \
-      prefill_int8_tile<F, true, Ep, true>(codes, scales, w0, w1, meta, output, aux, shape, tile, lane);               \
+      prefill_int8_tile<F, Int8Early, Ep, true>(codes, scales, w0, w1, meta, output, aux, shape, tile, lane);          \
     } else if constexpr (Walk == PackedQ80) {                                                                          \
       glimmer_q80_tile<Ep>(codes, scales, w0, meta, output, aux, shape, tile, lane);                                   \
     } else if constexpr (prefill_int8_uniform_q4k(F)) {                                                                \
       threadgroup uint stage[GGUF_PREFILL_INT8_MOST_SIMDGROUPS * GGUF_PREFILL_INT8_STAGE_WORDS];                       \
       threadgroup uint *own = stage + simd_group * GGUF_PREFILL_INT8_STAGE_WORDS;                                      \
-      prefill_int8_tile<F, false, Ep>(codes, scales, w0, w1, meta, output, aux, shape, tile, lane, own);               \
+      prefill_int8_tile<F, Int8AtFold, Ep>(codes, scales, w0, w1, meta, output, aux, shape, tile, lane, own);          \
     } else {                                                                                                           \
-      prefill_int8_tile<F, prefill_int8_early(F), Ep>(codes, scales, w0, w1, meta, output, aux, shape, tile, lane);    \
+      prefill_int8_tile<F, prefill_int8_load(F), Ep>(codes, scales, w0, w1, meta, output, aux, shape, tile, lane);     \
     }                                                                                                                  \
   }
 #define GGUF_PREFILL_WALK(F, f, Walk)                                                                                  \
