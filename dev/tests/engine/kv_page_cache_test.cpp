@@ -431,6 +431,53 @@ struct FakeSlot final : engine::KvDiskSlot {
   }
 };
 
+// A window waits for its write, leaves the order during the transfer and,
+// after a successful write and the last pin, becomes a redundant disk copy.
+void testWindowWriteOrders() {
+  struct WindowSlot final : KvDiskSlot {
+    uint64_t bytes() const noexcept override { return 200; }
+    uint64_t bytes(kv::Component part) const noexcept override { return presence(part) == Presence::None ? 0 : 100; }
+    Presence presence(kv::Component part) const noexcept override {
+      return part == kv::Component::Base || part == kv::Component::Window ? Presence::Landed : Presence::None;
+    }
+  };
+  test::TestKvStorage storage(8, 100, 1);
+  KvPool pool(storage, 4);
+  CacheRecency recency;
+  KvCache cache(pool, recency, false, true, 1, 1);
+  const auto pages = pool.acquirePages(2);
+  require(pages.granted(), "test pages were not acquired");
+  const uint64_t id = cache.insert(0, page(42), pages.pages[0], {}).id;
+  cache.setSlot(id, std::make_shared<FakeSlot>());
+  cache.countState(id, true, false);
+  cache.countDiskState(id, true, {{id, {pages.pages[1]}}});
+  for (uint32_t p : pages.pages) pool.releasePage(p, false);
+  bool onDisk = true;
+  const auto check = [&](bool unwritten, bool redundant) {
+    cache.checkInvariants([&](uint64_t block) { return onDisk && block == id; });
+    const auto write = cache.unwrittenUnitCandidate(0);
+    const auto drop = cache.unneededWindowCandidate(0);
+    require(bool(write) == unwritten && (!write || write->id == id) &&
+                bool(drop) == redundant && (!drop || drop->id == id),
+            "the window is in the wrong order");
+  };
+  check(true, false);
+  cache.setTransfer(id, KvCache::Transfer::Draining);
+  check(false, false);
+  cache.setTransfer(id, KvCache::Transfer::None);
+  check(true, false);
+  cache.setTransfer(id, KvCache::Transfer::Draining);
+  cache.setSlot(id, std::make_shared<WindowSlot>());
+  cache.setTransfer(id, KvCache::Transfer::None);
+  check(false, false);
+  cache.countDiskState(id, false);
+  cache.countState(id, false, false);
+  onDisk = false;
+  check(false, true);
+  cache.setSlot(id, std::make_shared<FakeSlot>());
+  check(false, false);
+}
+
 // An active page already holds its prefix. Changes at and below it
 // must survive until its last holder lets go, in either release order.
 void testActivePageRestoresTheLatestReasons() {
@@ -1253,6 +1300,7 @@ int main() {
     testSpilledBlocksTakeTheirPagesForm();
     testStateTailsCountOnBoundedWindows();
     testWindowUnitsLiveWhileATailHoldsThem();
+    testWindowWriteOrders();
     testWritersAndTheContentOfABlock();
     testCopiesLeaveWithTheirBlocks();
     std::cout << "KV page cache tests passed\n";

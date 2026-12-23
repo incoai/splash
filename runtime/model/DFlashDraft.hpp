@@ -97,6 +97,10 @@ struct DFlashDraftLayout final {
   // fullKvSlots slots, bidirectional over the block). Default 0 = all sliding.
   uint64_t fullLayerMask = 0;
   uint32_t fullKvSlots = SPLASH_DRAFT_SLIDING_WINDOW;
+  // Muse Glimmer's packed INT4 assistant stores the context, attention
+  // and MLP projections as fractional_q4. Its convolutions and selector
+  // keep their BF16 sources.
+  bool fractionalQ4 = false;
   // The epsilon of its RMS norms, its target's
   // (QwenTargetDimensions::rmsEpsilon): its layers' and its final norms',
   // which its weights carry to their kernels (ops::NormWeights::epsilon), and

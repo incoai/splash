@@ -58,6 +58,7 @@ struct SplashKvAddressing {
   static_assert(!View || splash_kv_element_per_dimension<CacheElement>(), "a view's format has an element a dimension");
   using Bytes = SplashKvPageBytes<PageKVHeads, PageHeadDim, CacheElement>;
   using Format = SplashKvFormat<CacheElement>;
+  uint index_mask;
   uint layer_offset;
   uint head;
   ulong key_scales_offset;
@@ -67,7 +68,8 @@ struct SplashKvAddressing {
   // A view's head moves by its layer's place (kv::Layout::packedBase):
   // place p's heads follow the KVHeads heads of each place before it.
   SplashKvAddressing(SplashKvLayer kv, uint kv_head)
-      : layer_offset(splash_kv_region(kv)), head(View ? splash_kv_place(kv) * KVHeads + kv_head : kv_head),
+      : index_mask(kv.extent_pages == 1 ? 0u : SPLASH_KV_PAGE_INDEX_MASK),
+        layer_offset(splash_kv_region(kv)), head(View ? splash_kv_place(kv) * KVHeads + kv_head : kv_head),
         key_scales_offset(splash_kv_offset(kv.extent_pages, Bytes::Data, Bytes::Scale,
                                            0, SPLASH_KV_KEY_SCALES, 0)),
         values_offset(splash_kv_offset(kv.extent_pages, Bytes::Data, Bytes::Scale,
@@ -82,7 +84,8 @@ struct SplashKvAddressing {
   SplashKvPageTensors<CacheElement> page(SplashKvPage entry) const {
     using Stored = typename Format::Stored;
     using Scale = typename Format::Scale;
-    const uint index = splash_kv_page_index(entry);
+    // A single-page layout carries the page address itself, including its low bits.
+    const uint index = uint(entry) & index_mask;
     device uchar *region = splash_kv_extent(entry, index) + layer_offset;
     SplashKvPageTensors<CacheElement> tensors{};
     if constexpr (View) {

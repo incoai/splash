@@ -690,11 +690,11 @@ private:
     uint32_t tailUnits = 0, behindUnits = 0;
     bool countedUnit = false, countedBehind = false;
     // While a resident leaf, in the order of its kind (leaves_).
-    RecencyOrder::Node ramNode;
-    RecencyOrder::Node diskNode;
-    RecencyOrder::Node unneededNode;
-    RecencyOrder::Node unwrittenNode;
-    RecencyOrder::Node windowNode;
+    RecencyOrder::Node ramNode = RecencyOrder::allocate();
+    RecencyOrder::Node diskNode = RecencyOrder::allocate();
+    RecencyOrder::Node unneededNode = RecencyOrder::allocate();
+    // A window part cannot be waiting for its write and already on disk.
+    RecencyOrder::Node windowNode = RecencyOrder::allocate();
     // Local state, waiting requests and the resume point feed reasons().
     // Keep child counts current even while a request holds the page so
     // the last release can restore the subtree's reasons without a scan.
@@ -774,6 +774,9 @@ private:
     bool unneededWindow = false;
   };
 
+  [[nodiscard]] Block &insertBlock(uint64_t id, uint64_t parent, std::span<const uint32_t> tokens,
+                                   BlockIdentity identity, uint32_t page = noPage);
+  void linkParent(Block &child);
   [[nodiscard]] Block &block(uint64_t blockId);
   [[nodiscard]] const Block &block(uint64_t blockId) const;
   // The order of the resident leaves of a kind: the dead ones', or one per

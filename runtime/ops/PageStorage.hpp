@@ -61,6 +61,10 @@ public:
   [[nodiscard]] uint32_t extentPages() const noexcept override {
     return extentPages_;
   }
+  // A mixed pool can reuse the same page for different layer sizes. Give
+  // each page its own tensor strides so the two layouts cannot overlap
+  // neighboring pages in an extent.
+  [[nodiscard]] uint32_t layerExtentPages() const noexcept { return layout_.mixed() ? 1 : extentPages_; }
   [[nodiscard]] uint64_t extentBytes(PageForm form = PageForm::Full) const noexcept {
     return uint64_t{extentPages_} * layout_.bytesPerModelPage(form);
   }
@@ -170,7 +174,7 @@ private:
   }
   // The page's spans of its first `regions` slots, then of its index.
   [[nodiscard]] std::vector<std::span<std::byte>> spans(uint32_t page, uint32_t regions) const;
-  [[nodiscard]] std::array<std::span<std::byte>, 4> slotSpans(uint32_t page, uint32_t slot) const;
+  [[nodiscard]] std::array<std::span<std::byte>, 4> slotSpans(uint32_t page, uint32_t slot, Layout layout) const;
   template <class Entry>
   void writeTable(std::span<const uint32_t> pages, uint32_t first, const metal::MetalBuffer &table,
                   Entry entry) const;
@@ -181,6 +185,9 @@ private:
   uint32_t pageCount_ = 0;
   uint32_t extentPages_ = 0;
   std::vector<SplashKvLayer> layers_;
+  // A layer of each region, in region order (Layout::region): the last one of
+  // a slot packed base layers share.
+  std::vector<uint32_t> regionLayers_;
   std::vector<Extent> extents_;
   // Held where an extent's record changes (allocateExtent, releaseExtent)
   // and where a tier's reader finds a block's spans (blockSpans): a window
