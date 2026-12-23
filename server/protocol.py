@@ -1018,8 +1018,6 @@ def _validated_request(
             raise ValueError("generation prompt must leave a prompt token")
         if _u32(request.head_tokens, "head tokens") >= len(prompt):
             raise ValueError("head must leave a prompt token")
-        if scores and request.image_spans:
-            raise ValueError("score requests are text-only")
         if scores and (
             len(scores) < MIN_SCORE_TOKENS
             or len(scores) > MAX_SCORE_TOKENS

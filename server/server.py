@@ -728,11 +728,15 @@ class FrontendHandler(BaseHTTPRequestHandler):
     def _generate(self, job, respond, started_at):
         """Submit a prepared generation and answer with its output. The
         request's input bytes stay reserved only for what the job retains."""
-        self._body_reservation.retain_for(job)
-        self._body_reservation = None
+        self.retain_inputs(job)
         job.latency = RequestLatency(self.app.latencies, started_at)
         self.submit(job)
         respond(job)
+
+    def retain_inputs(self, job):
+        """Transfer the body charge to the inputs this job keeps alive."""
+        self._body_reservation.retain_for(job)
+        self._body_reservation = None
 
     def submit(self, job):
         """Submit `job` unless its deadline has passed or its client has
