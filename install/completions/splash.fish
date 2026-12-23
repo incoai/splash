@@ -27,6 +27,6 @@ function __splash_local_file_value
 end
 
 complete -c splash -f
-complete -c splash -n 'test (count (commandline -opc)) -eq 1' -a 'serve generate claude codex opencode hermes pi'
+complete -c splash -n 'test (count (commandline -opc)) -eq 1' -a 'serve generate comfyui claude codex opencode hermes pi'
 complete -c splash -n __splash_model_value -l model -x -a '(__splash_models)'
 complete -c splash -n __splash_local_file_value -F

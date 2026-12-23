@@ -23,6 +23,8 @@ INSTALL_FILES = (
     "__init__.py",
     "launcher.py",
     "clients.py",
+    "comfyui.py",
+    "comfyui_models.py",
     "paths.py",
     "models.py",
     "components.py",
@@ -109,6 +111,50 @@ CHAT_ASSET_FILES = (
     "github-dark-11.12.0.min.css",
 )
 IDEOGRAM_PROMPT_FILES = ("text_to_image_v1.txt", "image_to_image_v1.txt")
+# The nodes for ComfyUI, their page's script and their workflows.
+PLUGIN = "comfyui/comfyui-splash"
+PLUGIN_FILES = (
+    "__init__.py",
+    "between.py",
+    "controls.py",
+    "downloads.py",
+    "engine.py",
+    "families.py",
+    "gguf.py",
+    "later.py",
+    "link.py",
+    "model.py",
+    "nodes.py",
+    "patcher.py",
+    "pixels.py",
+    "places.py",
+    "prompt.py",
+    "stock.py",
+    "text.py",
+    "weights.py",
+    "words.py",
+)
+WORKFLOW_FILES = (
+    "Ideogram-4.6-Edit.json",
+    "Ideogram-4.6.json",
+    "MiniMax-H3-Image.json",
+    "MiniMax-H3-Video-Fast.json",
+    "MiniMax-H3-Video-from-First-and-Last-Frame.json",
+    "MiniMax-H3-Video-from-Pictures.json",
+    "MiniMax-H3-Video.json",
+    "Qwen-Image-2.1-Turbo-Edit.json",
+    "Qwen-Image-2.1-Turbo.json",
+    "Z-Image-Turbo.json",
+)
+# What the list of templates shows of each.
+CARD_FILES = tuple(name.replace(".json", ".jpg") for name in WORKFLOW_FILES)
+# The languages of ComfyUI's page, which takes a plugin's words for its own language alone,
+# and those that have the texts of the nodes.
+LANGUAGES = (
+    *("en", "zh", "zh-TW", "ja", "ko", "fr", "es", "it", "pt-BR", "ru", "tr", "ar"),
+    *("fa", "he"),
+)
+TRANSLATED = ("zh", "zh-TW")
 # The source folders the release ships, each with the files it ships of it.
 SOURCE_FOLDERS = (
     ("install", INSTALL_FILES),
@@ -117,6 +163,16 @@ SOURCE_FOLDERS = (
     ("server/dialects", DIALECT_FILES),
     ("server/chat-assets", CHAT_ASSET_FILES),
     ("server/ideogram-prompts", IDEOGRAM_PROMPT_FILES),
+    (PLUGIN, PLUGIN_FILES),
+    (f"{PLUGIN}/example_workflows", (*WORKFLOW_FILES, *CARD_FILES)),
+    (f"{PLUGIN}/web", ("downloads.js", "notice.js", "words.js", "workflows.js")),
+    *(
+        (
+            f"{PLUGIN}/locales/{language}",
+            ("main.json", *(("nodeDefs.json",) if language in TRANSLATED else ())),
+        )
+        for language in LANGUAGES
+    ),
 )
 # Splash's license and the notices of the third-party code it ships.
 LICENSE_FILES = ("LICENSE", "THIRD_PARTY_NOTICES")
@@ -262,7 +318,7 @@ def build_runtime(destination, version, checkout=None):
     # writing theirs first, stamped with times: each build writes the same
     # bytes. Transformers' 2,300 model modules stay source: 45 MB of
     # bytecode, of which the server's start imports three. The archive grows
-    # from 80 to 103 MB.
+    # from 80 to 103 MB. The plugin is for ComfyUI's Python, of any version.
     for cache in list(destination.rglob("__pycache__")):
         shutil.rmtree(cache)
     subprocess.run(
@@ -275,13 +331,16 @@ def build_runtime(destination, version, checkout=None):
             "compileall",
             "-q",
             "--invalidation-mode=unchecked-hash",
-            "-x/transformers/models/",
+            f"-x/transformers/models/|/{PLUGIN}/",
             f"-s{destination}",
             str(destination),
         ],
         env={"PYTHONHASHSEED": "0"},
         check=True,
     )
+    # That Python writes bytecode, which would break the runtime's signature. A file
+    # where it would make the folder for it has it load the plugin without.
+    (destination / PLUGIN / "__pycache__").touch()
 
 
 def formula(version, url, checksum, macos_min):

@@ -153,7 +153,7 @@ with path.open("a+") as lock:
     try:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
-        sys.exit("splash install: stop the running Splash server or generation before upgrading; another installer may also hold the lock.")
+        sys.exit("splash install: stop the running Splash server or generation, or the ComfyUI that Splash opened, before upgrading; another installer may also hold the lock.")
     os.set_inheritable(lock.fileno(), True)
     os.execv("/bin/sh", ["/bin/sh", *sys.argv[2:]])
 PYTHON

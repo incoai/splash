@@ -8,6 +8,30 @@ from dev.tools import check_architecture
 
 
 class ArchitectureTests(unittest.TestCase):
+    def test_the_nodes_for_comfyui_import_nothing_of_splashs(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            plugin = root / "comfyui/comfyui-splash"
+            plugin.mkdir(parents=True)
+            with mock.patch.object(check_architecture, "ROOT", root):
+                for statement, module in (
+                    ("from server import PromptServer", None),
+                    ("from . import engine\nimport nodes, comfy.sd", None),
+                    ("from server import protocol", "server.protocol"),
+                    ("import install.paths", "install.paths"),
+                ):
+                    with self.subTest(statement=statement):
+                        (plugin / "words.py").write_text(statement)
+                        self.assertEqual(
+                            check_architecture.check(),
+                            [
+                                f"comfyui/comfyui-splash/words.py: imports {module}, "
+                                "which ComfyUI's Python has not"
+                            ]
+                            if module
+                            else [],
+                        )
+
     def test_serving_modules_depend_on_lower_layers(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

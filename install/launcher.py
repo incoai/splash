@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Serve in the foreground, make videos and pictures, or connect an installed agent to
-the local server."""
+"""Serve in the foreground, make videos and pictures, connect an
+installed agent to the local server, or open ComfyUI with Splash in it."""
 
 import argparse
 import contextlib
@@ -34,7 +34,7 @@ from server import (
     unix_socket,
 )
 
-from . import clients, paths
+from . import clients, comfyui, paths
 from . import models as model_artifacts
 
 ROOT = paths.ROOT
@@ -686,6 +686,96 @@ def compute_steps(args):
         os.execv(paths.BINARY, [str(paths.BINARY), "steps"])
 
 
+@contextlib.contextmanager
+def _only_one(name):
+    """The start of a page that Splash serves once at a time, until the program that takes
+    this process's place ends: gives a function that writes down where the page is, and
+    None. Or None, and what the one that runs already wrote, which is nothing until its
+    page is up."""
+    with (
+        (RUNTIME_DIR / f"{name}.lock").open("a+") as lock,
+        (RUNTIME_DIR / "serve.lock").open("a+") as installation,
+    ):
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            lock.seek(0)
+            yield None, json.loads(lock.read() or "{}")
+            return
+        # Of the one before.
+        lock.truncate(0)
+        _share_installation(installation)
+
+        def write(**page):
+            json.dump(page, lock)
+            lock.flush()
+            os.set_inheritable(lock.fileno(), True)
+
+        yield write, None
+
+
+def open_comfyui(args):
+    """Become the user's ComfyUI with Splash in it (comfyui.py)."""
+    # As it is in the user's shell, without what Splash's own programs get (_begin).
+    environment = dict(os.environ)
+    if paths.PACKAGED:
+        # The splash command's, for the same programs. The plugin's folder keeps
+        # ComfyUI's Python from writing bytecode there (package.py).
+        environment.pop("PYTHONDONTWRITEBYTECODE", None)
+    _begin()
+    preset = args.preset or comfyui.WORKFLOWS.get(args.model)
+    with _only_one("comfyui") as (write, running):
+        if running is not None:
+            comfyui.show(running, args.folder, preset)
+            return 0
+        found = comfyui.choose(args.folder, args.python)
+        own = ["--port", str(args.port)] if args.port else []
+        address = comfyui.free_address([*found.arguments, *own, *args.client_args])
+        _ensure_runtime()
+        installed = _comfyui_models()
+        listed = RUNTIME_DIR / "comfyui.yaml"
+        comfyui.write_paths(listed, installed["folders"])
+        log = RUNTIME_DIR / "comfyui.log"
+        log.unlink(missing_ok=True)
+        command, added = comfyui.command(
+            found, address, listed, log, args.client_args, preset=preset
+        )
+        added["SPLASH_STOCK_LOADERS"] = "0" if args.splash_nodes_only else "1"
+        write(address=address, folder=str(found.folder))
+        for line in (
+            f"{_version()} in {paths.ROOT}",
+            f"ComfyUI {found.version or ''} in {found.folder}",
+            f"Models of Splash's in its lists: {', '.join(installed['models'])}"
+            if installed["models"]
+            else "Splash has no model for images or videos yet: its workflows, under "
+            f"{comfyui.PLUGIN.name} in ComfyUI's templates, offer to download theirs",
+            "Load Diffusion Model, Load CLIP and Load VAE leave these models to Splash"
+            if not args.splash_nodes_only
+            else "Splash computes what its own nodes load",
+            f"ComfyUI's log is {log}",
+            f"{comfyui.url(address)} opens in your browser in a few seconds; Ctrl+C ends it",
+        ):
+            diagnostics.print_line(line)
+        _flush_console()
+        os.chdir(found.directory)
+        os.execve(command[0], command, environment | added)
+
+
+def _comfyui_models():
+    """What comfyui_models.py says of those installed here. It needs Splash's
+    dependencies, which the launcher's Python need not have."""
+    script = ROOT / "install/comfyui_models.py"
+    command = [str(paths.PYTHON), "-P", str(script)]
+    said = []
+    if _run_held(
+        [*command, "--models", str(paths.MODELS), "folders"],
+        cwd=ROOT,
+        relay=said.append,
+    ):
+        raise LauncherError("cannot list Splash's models for ComfyUI", said=bool(said))
+    return json.loads(said[-1])
+
+
 def _renders_later_system(port):
     """Whether every chat template of the server renders a later system
     message in place; a server that does not say renders none."""
@@ -834,7 +924,7 @@ def parse_args(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
     client_args = []
     is_client = bool(argv and argv[0] in clients.INSTALL_URLS)
-    if argv[:1] == ["serve"] and "--" in argv:
+    if argv[:1] in (["serve"], ["comfyui"]) and "--" in argv:
         boundary = argv.index("--")
         argv, client_args = argv[:boundary], argv[boundary + 1 :]
     parser = _Parser(
@@ -845,7 +935,8 @@ def parse_args(argv=None):
             "Quick start:\n"
             "  splash serve --model unsloth/Qwen3.8-27B-GGUF:UD-Q4_K_M\n"
             "  splash opencode  # in another terminal, after Ready\n"
-            "  splash generate 'waves at dusk'  # a video, without a server\n\n"
+            "  splash generate 'waves at dusk'  # a video, without a server\n"
+            "  splash comfyui  # your ComfyUI, with Splash's models and nodes\n\n"
             "Use splash serve --help for server settings. An agent command takes\n"
             "--port PORT for a server on another port and passes every other\n"
             "argument, including --help, to the installed agent. To pass the\n"
@@ -953,6 +1044,7 @@ def parse_args(argv=None):
         "another program, such as ComfyUI, whose messages it reads until they end.",
         allow_abbrev=False,
     )
+    _add_comfyui(commands)
     for name in clients.INSTALL_URLS:
         client = commands.add_parser(
             name,
@@ -976,7 +1068,8 @@ def parse_args(argv=None):
                 "with spaces goes in quotes, and each file takes an option of its "
                 "own: --reference a.png --reference b.png"
             )
-        parser.error("unrecognized arguments: " + " ".join(others))
+        theirs = "; ComfyUI's own go after --" if args.command == "comfyui" else ""
+        parser.error("unrecognized arguments: " + " ".join(others) + theirs)
     if args.command == "generate":
         from server import generate
 
@@ -991,6 +1084,9 @@ def parse_args(argv=None):
         args.argv = argv[1:]
         return args
     if args.command == "steps":
+        return args
+    if args.command == "comfyui":
+        args.client_args = client_args
         return args
     args.explicit_port = args.port is not None
     args.port = serve_options.chosen_port(parser, args.port)
@@ -1020,9 +1116,51 @@ def parse_args(argv=None):
             parser.error("--mmproj cannot be used with --language-only")
         serve_options.check_serve_arguments(parser, args)
     if client_args and args.command == "serve":
-        parser.error("arguments after -- are only supported for coding clients")
+        parser.error("arguments after -- are for the coding clients and ComfyUI")
     args.client_args = client_args
     return args
+
+
+def _add_comfyui(commands):
+    parser = commands.add_parser(
+        "comfyui",
+        help="open your ComfyUI with Splash in it; Ctrl+C ends it",
+        description="Open the ComfyUI that is installed on this Mac with Splash in it: its\n"
+        "nodes, the models it has installed, and its engine behind ComfyUI's own\n"
+        "loaders. Nothing is written into ComfyUI's folder.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="Arguments after -- go to ComfyUI:\n"
+        "  splash comfyui -- --listen --preview-method taesd",
+        allow_abbrev=False,
+    )
+    parser.add_argument(
+        "--folder",
+        metavar="DIR",
+        help="ComfyUI's folder, remembered from then on (default: the one opened last, "
+        "or found in the usual places)",
+    )
+    parser.add_argument(
+        "--python",
+        metavar="FILE",
+        help="the Python it runs with, remembered too (default: that of the "
+        "environment in its folder)",
+    )
+    _add_port(parser, f"ComfyUI's port (default: {comfyui.PORT}, or the next free one)")
+    parser.add_argument(
+        "--preset",
+        choices=comfyui.presets(),
+        metavar="NAME",
+        help="open a workflow of Splash's: %(choices)s",
+    )
+    parser.add_argument(
+        "--model", metavar="ID", help="open Splash's workflow for this model"
+    )
+    parser.add_argument(
+        "--splash-nodes-only",
+        action="store_true",
+        help="have Splash compute what its own nodes load, and leave ComfyUI's Load "
+        "Diffusion Model, Load CLIP and Load VAE as they are",
+    )
 
 
 def _add_port(parser, help_text=None):
@@ -1064,6 +1202,7 @@ def main(argv=None):
             "serve": serve,
             "generate": generate_output,
             "steps": compute_steps,
+            "comfyui": open_comfyui,
         }
         return commands.get(args.command, coding_client)(args)
     except LauncherError as error:
@@ -1073,11 +1212,12 @@ def main(argv=None):
         return 1
     except (
         clients.ClientError,
+        comfyui.ComfyUIError,
         OSError,
         serve_record.NotRecorded,
     ) as error:
         diagnostics.print_line(f"error: {error}", error=True)
-        return 1
+        return comfyui.NOT_FOUND if isinstance(error, comfyui.NotFound) else 1
     except model_artifacts.Stopped as stop:
         # The status a shell gives a program the signal ends: 130 for
         # SIGINT, 143 for SIGTERM.

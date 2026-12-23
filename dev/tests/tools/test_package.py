@@ -189,6 +189,7 @@ class PackageTests(unittest.TestCase):
                 ("server/dialects", package.DIALECT_FILES),
                 ("server/chat-assets", package.CHAT_ASSET_FILES),
                 ("server/ideogram-prompts", package.IDEOGRAM_PROMPT_FILES),
+                *(f for f in package.SOURCE_FOLDERS if f[0].startswith(package.PLUGIN)),
                 ("build", (*package.ENGINE_FILES, *package.OPTIONAL_ENGINE_FILES)),
             ):
                 (root / folder).mkdir(parents=True)
@@ -220,6 +221,7 @@ class PackageTests(unittest.TestCase):
                 {
                     "install",
                     "server",
+                    "comfyui",
                     "engine",
                     "LICENSE",
                     "THIRD_PARTY_NOTICES",
@@ -353,8 +355,22 @@ class PackageTests(unittest.TestCase):
                 {
                     Path(importlib.util.cache_from_source(source)): 0b01
                     for source in stage.rglob("*.py")
+                    if package.PLUGIN not in source.as_posix()
                 },
             )
+            # ComfyUI's Python, which would write its own, loads the plugin without.
+            plugin = stage / package.PLUGIN
+            (plugin / "words.py").write_text("")
+            before = sorted(plugin.rglob("*"))
+            loaded = compile_for_real(
+                [sys.executable, "-c", "import words; print(words.__cached__)"],
+                cwd=plugin,
+                env={"PYTHONPATH": str(plugin)},
+                capture_output=True,
+                text=True,
+            )
+            self.assertIn("__pycache__/words.", loaded.stdout, loaded.stderr)
+            self.assertEqual(sorted(plugin.rglob("*")), before)
             # pip installs every pin into the stage, whatever the build Mac's
             # user site-packages hold, and the smoke tests run the stage as
             # Splash does, without them and writing no bytecode.
@@ -383,8 +399,8 @@ class PackageTests(unittest.TestCase):
         # completion read the suggested models.
         self.assertTrue((package.ROOT / "install/suggested-models.tsv").exists())
         shipped = dict(package.SOURCE_FOLDERS)
-        for top in ("install", "server"):
-            for pattern in ("*.py", "*.tsv", "*.json"):
+        for top in ("install", "server", "comfyui"):
+            for pattern in ("*.py", "*.tsv", "*.js", "*.json"):
                 for path in (package.ROOT / top).rglob(pattern):
                     folder = path.parent.relative_to(package.ROOT).as_posix()
                     with self.subTest(path=f"{folder}/{path.name}"):

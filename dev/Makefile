@@ -96,7 +96,7 @@ HTTP_SMOKE_ARGS ?=
 	check-native-engine check-native-cpu check-native-metal check-native-build \
 	check-python kernel-memory-check \
 	install-development _install-development release-check test \
-	test-agent-real test-generate-real test-http-real test-performance-real test-pressure-real test-release-real \
+	test-agent-real test-comfyui-real test-generate-real test-http-real test-performance-real test-pressure-real test-release-real \
 	test-python test-real verify-models \
 	test-engine test-engine-cpu test-engine-metal test-sanitizers
 
@@ -148,11 +148,11 @@ test-python: install-development $(TARGET)
 		$(PYTHON) -m unittest discover -s dev/tests -t . -p '$(PYTHON_TEST_PATTERN)')
 
 check-python: install-development test-python
-	$(PYTHON) -m compileall -q server install/*.py \
+	$(PYTHON) -m compileall -q server install/*.py comfyui \
 		dev/tools dev/tests dev/benchmarks
-	$(PYTHON) -m ruff check --config dev/ruff.toml server \
+	$(PYTHON) -m ruff check --config dev/ruff.toml server comfyui \
 		install/*.py dev/tools dev/tests dev/benchmarks
-	$(PYTHON) -m ruff format --check --config dev/ruff.toml server \
+	$(PYTHON) -m ruff format --check --config dev/ruff.toml server comfyui \
 		install/*.py dev/tools dev/tests dev/benchmarks
 
 # It parses the server's sources, which need the environment's Python
@@ -175,6 +175,16 @@ test-http-real: preflight $(TARGET) verify-build-identity
 
 test-generate-real: install-environment verify-build-identity
 	$(PYTHON) -m unittest dev.tests.generate_real
+
+# In an installed ComfyUI, COMFYUI its folder, with small random models and a
+# reference in place of the engine: ComfyUI's nodes by Splash's loaders against
+# its own (docs/comfyui.md). It needs no model, and the GPU for four of its tests.
+COMFYUI_PYTHON = "$(COMFYUI)/.venv/bin/python" -B
+test-comfyui-real:
+	@test -n "$(COMFYUI)" || { echo "set COMFYUI=FOLDER of an installed ComfyUI"; exit 1; }
+	$(COMFYUI_PYTHON) dev/tests/comfyui/in_comfyui.py "$(COMFYUI)"
+	$(COMFYUI_PYTHON) dev/tests/comfyui/downloads.py "$(COMFYUI)"
+	$(COMFYUI_PYTHON) dev/tests/comfyui/survey.py "$(COMFYUI)"
 
 # Finds the selected clients and runs test_clients.py's tests of the installed
 # OpenCode, Codex and Pi among them, which need no model.

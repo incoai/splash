@@ -1,0 +1,114 @@
+{
+  "SplashModelLoader": {
+    "display_name": "加载扩散模型（Splash）",
+    "description": "加载由 Splash 引擎计算的扩散模型，在 Mac 上比 ComfyUI 自己计算快得多。用它替换“UNet加载器”即可，工作流的其余部分不变。",
+    "inputs": {
+      "model_name": {
+        "name": "模型名称"
+      }
+    },
+    "outputs": {
+      "0": {
+        "name": "模型"
+      }
+    }
+  },
+  "SplashCLIPLoader": {
+    "display_name": "加载 CLIP（Splash）",
+    "description": "加载由 Splash 引擎计算的文本编码器；在 Mac 上，ComfyUI 用 CPU 计算文本编码器。用它替换“加载CLIP”即可，工作流的其余部分不变。",
+    "inputs": {
+      "clip_name": {
+        "name": "CLIP名称"
+      },
+      "type": {
+        "name": "类型"
+      }
+    }
+  },
+  "SplashVAELoader": {
+    "display_name": "加载 VAE（Splash）",
+    "description": "加载由 Splash 引擎计算的 VAE。用它替换“加载VAE”即可，工作流的其余部分不变。",
+    "inputs": {
+      "vae_name": {
+        "name": "vae名称"
+      }
+    }
+  },
+  "SplashOptions": {
+    "display_name": "Splash 选项",
+    "description": "决定 Splash 引擎如何计算这个模型，无论模型来自哪个加载器。没有这个节点时，按模型文件的要求计算，并使用神经网络引擎。在同一个加载器后接两个这样的节点，可以比较两种计算方式。",
+    "inputs": {
+      "model": {
+        "name": "模型"
+      },
+      "attention_activations": {
+        "name": "注意力精度",
+        "tooltip": "注意力内部的查询、键和值舍入到多少位：默认（Default）按模型文件的要求；8 位（8-bit）更快；16 位（16-bit）更慢，也更精确。"
+      },
+      "neural_engine": {
+        "name": "神经网络引擎",
+        "tooltip": "是否让神经网络引擎（ANE）分担一部分计算。它始终以 8 位计算。"
+      },
+      "sparse_attention": {
+        "name": "稀疏注意力",
+        "tooltip": "更快地生成 MiniMax-H3 视频，视频越长、越大，节省的时间越多，但细节会有所不同：最初几步之后，每个部分只细看视频的五分之一，其余部分只看概要。"
+      },
+      "weights": {
+        "name": "权重精度",
+        "tooltip": "只对 GGUF、fp8 和 fp4 文件、且在 M5 或更新的 Mac 上有用：权重以 16 位相乘（As in the file），保留文件里的精度；或以 8 位相乘（8-bit, faster），速度更快，但会多舍入一次。"
+      }
+    },
+    "outputs": {
+      "0": {
+        "name": "模型"
+      }
+    }
+  },
+  "SplashFullerPrompt": {
+    "display_name": "扩写提示词（Splash）",
+    "description": "让 Splash 中正在运行的聊天模型，按 MiniMax 和 Ideogram 公布的方法把提示词写完整。请先在 Splash 应用里或用 splash serve 启动一个聊天模型。提示词所针对的生成模型也需要已在 Splash 中安装。",
+    "inputs": {
+      "prompt": {
+        "name": "提示词"
+      },
+      "model": {
+        "name": "用于哪个模型"
+      },
+      "width": {
+        "name": "宽度",
+        "tooltip": "要生成的画面的宽度。0：视频用模型的默认尺寸，图片由聊天模型选择合适的比例。"
+      },
+      "height": {
+        "name": "高度"
+      },
+      "seconds": {
+        "name": "秒数",
+        "tooltip": "视频的长度。"
+      },
+      "port": {
+        "name": "端口",
+        "tooltip": "Splash 聊天模型所在的端口。"
+      },
+      "first_frame": {
+        "name": "首帧",
+        "tooltip": "视频的首帧，如果有的话。"
+      },
+      "last_frame": {
+        "name": "尾帧"
+      },
+      "images": {
+        "name": "图片",
+        "tooltip": "要编辑的图片，或用来生成视频的图片，顺序与提示词中的编号一致。"
+      }
+    },
+    "outputs": {
+      "0": {
+        "name": "提示词"
+      },
+      "1": {
+        "name": "比例",
+        "tooltip": "提示词所针对的图片比例，如 3:2。视频则为空。"
+      }
+    }
+  }
+}
