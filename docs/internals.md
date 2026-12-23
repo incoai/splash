@@ -1332,11 +1332,18 @@ Strict priority would starve lower priorities, so a request that has waited 10 s
 behind higher ones rises one level (`Scheduler::promoteStarved`) until a command
 does work for it. The span is `SchedulerConfig::starvationMilliseconds`, which
 `--starvation-ms` sets in whole milliseconds from 1 to 4,294,967,295; its
-default of 10 s is what the guarantees below name, and a smaller span promotes
-on the same mechanism sooner. These costs are per promotion and per command of
-the work above, so a smaller `--starvation-ms` promotes more often and costs
-the foreground work proportionally more: at very small intervals (100-500 ms)
-the interference can outweigh the movement the shorter span buys. A `normal` request beside steady `foreground` work thus
+default of 10 s is what the guarantees name, and a smaller span promotes on
+the same mechanism sooner. Each promotion spends the command's work above on
+the starved request out of the resources the foreground work runs on, so the
+interval trades how soon starved work moves against how much the promotions
+take from the foreground: where the model leaves capacity the promoted work
+adds output without taking much, and at very small intervals the promotions'
+commands can outweigh the movement the shorter span buys (over a 120 s
+engine-sim scenario starved Normal and Background requests took 0.4%-17% of
+the Foreground lane's decode on the models run — whole-scenario,
+model-specific shares, not the price of one promotion). The interval bounds
+only how long a request waits before its promotion, not first-token time or
+any other service level. A `normal` request beside steady `foreground` work thus
 commits prompt rows or a token at least every 10 s plus two commands, and a
 `background` one every 20 s plus two, given a lane and memory. A promotion buys
 one command, and while a request with a higher priority of its own waits to
