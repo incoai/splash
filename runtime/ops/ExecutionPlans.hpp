@@ -106,7 +106,7 @@ public:
                                                        DecodeRowKernels kernels = {}) const;
   // The fewest rows of the classes among them whose projections run the tile
   // of the classes about them at another height alone: on Apple9 those of the
-  // staged tile past the register tile's rows, and of its row groups, but the
+  // register tile's second group, and of the staged tile's row groups, but the
   // first and last of each. Their steps cost about the rows they store, so
   // that a start measures none (model::StepCosts). A target of oQh projections
   // (DecodeRowKernels::trellis) has none of those row groups', whose rows its

@@ -152,8 +152,8 @@ template <class F> inline Coef<F> coefficient(CoefSource<F> src, uint u, uint j)
 }
 
 // One threadgroup: 4 simdgroups x GGUF_REGISTER_COLUMNS = GGUF_TILE_COLUMNS columns of one segment,
-// L request lanes of eight rows, one K partition (tg.y) of `splits`, into bf16 rows or, for the epilogue
-// GGUF_DECODE_FLOAT32, fp32 ones (gguf_decode_store).
+// L request lanes of eight rows from the plan's p.first_lane on, one K partition (tg.y) of `splits`, into bf16
+// rows or, for the epilogue GGUF_DECODE_FLOAT32, fp32 ones (gguf_decode_store).
 template <class F, uint L>
 inline void decode(device const bfloat *table, device const float *sums, device uchar *w0,
                    device uchar *w1, device uchar *meta, device bfloat *out,
@@ -166,6 +166,8 @@ inline void decode(device const bfloat *table, device const float *sums, device 
   constexpr uint FG = 4 / S::CG;  // fragments per chain
   const uint K = p.input_size, spans = K / GGUF_TABLE16_SPAN_INPUTS, groups = K / 32, splits = p.splits;
   const ulong tileSums = table16_sums_per_tile(K);
+  table += ulong(p.first_lane) * K * GGUF_TABLE16_ROWS;
+  sums += ulong(p.first_lane) * tileSums;
   const uint units = spans / S::UnitSpans;
   const uint u0 = tg.y * units / splits, u1 = (tg.y + 1) * units / splits;
   const sgmatrix::Lane l = sgmatrix::lane_map(lane);
@@ -290,9 +292,12 @@ inline void decode(device const bfloat *table, device const float *sums, device 
   }
   if (splits > 1) {
     // Partials [lane][split][8 rows][destination columns], one counter per
-    // tile of destination columns: the segments of a projection never share them.
+    // tile of destination columns and group of lanes: the segments and the
+    // groups of a projection never share them.
     const uint stride = p.out_stride;
-    device atomic_uint *counter = counters + (p.out_offset + base) / GGUF_TILE_COLUMNS;
+    device atomic_uint *counter =
+        counters + (p.first_lane / GGUF_REGISTER_LANES * stride + p.out_offset + base) / GGUF_TILE_COLUMNS;
+    partials += ulong(p.first_lane) * splits * 8 * stride;
 #pragma unroll
     for (uint r = 0; r < L; ++r)
 #pragma unroll
@@ -321,7 +326,7 @@ inline void decode(device const bfloat *table, device const float *sums, device 
       const uint column = p.out_offset + base + nf * 8 + fm;
 #pragma unroll
       for (uint i = 0; i < 2; ++i) {
-        const ulong at = ulong(r * 8 + fn + i) * p.out_stride + column;
+        const ulong at = ulong((p.first_lane + r) * 8 + fn + i) * p.out_stride + column;
         gguf_decode_store(out, acc[r][nf][i], aux, at, epilogue);
       }
     }
@@ -387,7 +392,7 @@ inline void gguf_sg_fused(device const bfloat *table, device const float *sums, 
   device uchar *w0 = s == 0 ? w0a : s == 1 ? w0b : w0c;
   device uchar *w1 = s == 0 ? w1a : s == 1 ? w1b : w1c;
   device uchar *meta = s == 0 ? ma : s == 1 ? mb : mc;
-  const GgufDecodeParams q{p.input_size, p.splits, p.out_stride, p.offset[s], 0};
+  const GgufDecodeParams q{p.input_size, p.splits, p.out_stride, p.offset[s], 0, p.first_lane};
   const uint2 local(tg.x - (s == 0 ? 0 : s == 1 ? t0 : t1), tg.y);
   fused_register_formats()(p.fmt[s], [&](auto format) {
     typedef decltype(format) F;

@@ -110,8 +110,8 @@ enum class LinearEpilogue : uint8_t { None, Residual, GateUp, UpWithGate, HyperL
 // a plan of any rows in row groups of 48 and 32 walked beside its column tiles
 // (prefillWholeGroups).
 // GgufRegister: the exact register tile on bf16 8x8 matrix operations
-// (Apple9), over an activation table, all the plan's rows in one threadgroup,
-// up to kMaximumRegisterRows, optional K splits.
+// (Apple9), over an activation table, up to kRegisterGroupRows of the plan's
+// rows in one threadgroup and kMaximumRegisterRows in a plan, optional K splits.
 // GgufPrefillInt8: a prefill chunk's plans past one row group of weights in
 // the formats it decodes (quant_prefill_int8_format: MLX affine 4-, 5- and
 // 8-bit g64 and Q8_0) in int8 activations, quantized per row
@@ -152,12 +152,17 @@ inline constexpr uint32_t kMaximumStagedRows = GGUF_STAGED_ROWS;
 }
 // The register tile computes its rows in groups of an activation table's tile
 // (Table16, metal/abi/Gguf.h): a plan of r rows stores ⌈r / 8⌉ of them, at
-// most four (its kernels' lanes, kRegisterTableTiles), so it holds plans of
-// up to 32 rows.
+// most eight (kRegisterTableTiles), so it holds plans of up to 64 rows, and
+// runs them four (GGUF_REGISTER_LANES) to a dispatch. A row's bits do not
+// depend on its group.
 [[nodiscard]] constexpr uint32_t tableTiles(uint32_t rows) noexcept {
   return (rows + GGUF_TABLE16_ROWS - 1) / GGUF_TABLE16_ROWS;
 }
 inline constexpr uint32_t kMaximumRegisterRows = kRegisterTableTiles * GGUF_TABLE16_ROWS;
+inline constexpr uint32_t kRegisterGroupRows = GGUF_REGISTER_LANES * GGUF_TABLE16_ROWS;
+[[nodiscard]] constexpr uint32_t registerGroups(uint32_t rows) noexcept {
+  return (rows + kRegisterGroupRows - 1) / kRegisterGroupRows;
+}
 // The matrix tile's row groups of 16-row fragments: a plan of up to 16 rows is
 // one group of one fragment (its pipelines _m16), of up to 32 one of two
 // (_m32), a plan of more groups of two that walk grid.x beside each column

@@ -158,6 +158,9 @@ static_assert(sizeof(GgufMatrixFusedParams) == 56, "GGUF matrix fused parameters
 // A table tile holds GGUF_TABLE16_ROWS rows, the rows the register tile
 // computes together; a plan's rows fill whole tiles, the last padded.
 #define GGUF_TABLE16_ROWS 8u
+// The most table tiles one dispatch of the register tile computes: a plan of
+// more runs them in groups of these, a dispatch each.
+#define GGUF_REGISTER_LANES 4u
 #define GGUF_TABLE16_SPAN_INPUTS 64u
 #define GGUF_TABLE16_SPAN_VALUES 512u
 #define GGUF_TABLE16_SPAN_SEEDS 32u
@@ -267,7 +270,7 @@ inline constexpr uint32_t gguf_int8_rows_position(uint32_t k) {
   return (k & 32u) + 2u * (k & 15u) + ((k >> 4) & 1u);
 }
 
-// Decode tiles: the register tile, of plans of up to 32 rows where the
+// Decode tiles: the register tile, of plans of up to 64 rows where the
 // device's calibration takes it (RegisterBoundary, ops/KernelCalibration.hpp),
 // and the staged tile, of the other plans of up to 64 rows, a decode step's or
 // a prompt chunk's, and of more in row groups (ops::stagedRowGroups). One
@@ -279,8 +282,9 @@ struct GgufDecodeParams {
   uint32_t out_stride;  // columns of a destination row
   uint32_t out_offset;  // first destination column of the tensor
   uint32_t spread;      // staged tile: 1 = each column tile starts its K walk at its own step, 0 = lockstep
+  uint32_t first_lane;  // register tile: the dispatch's first table tile of the plan's
 };
-static_assert(sizeof(GgufDecodeParams) == 20, "GGUF decode parameters are 20 bytes on both sides");
+static_assert(sizeof(GgufDecodeParams) == 24, "GGUF decode parameters are 24 bytes on both sides");
 
 // Decode of a fused projection: up to three column segments of any formats in
 // one dispatch, tiles in segment order.
@@ -292,8 +296,9 @@ struct GgufDecodeFusedParams {
   uint32_t fmt[3];      // GGUF_FMT_* per segment
   uint32_t offset[3];   // first destination column per segment
   uint32_t spread;      // as GgufDecodeParams', each segment's tiles from their index in it
+  uint32_t first_lane;  // as GgufDecodeParams'
 };
-static_assert(sizeof(GgufDecodeFusedParams) == 52, "GGUF fused decode parameters are 52 bytes on both sides");
+static_assert(sizeof(GgufDecodeFusedParams) == 56, "GGUF fused decode parameters are 56 bytes on both sides");
 
 struct GgufEmbedParams {
   uint32_t rows;

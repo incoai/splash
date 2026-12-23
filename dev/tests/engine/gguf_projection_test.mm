@@ -100,11 +100,11 @@ using splash::test::floatToBf16;
 namespace {
 
 constexpr uint32_t kLaneRows = 8, kMaximumLanes = 4, kMaximumRows = kLaneRows * kMaximumLanes;
-// The staged tile's lanes of 8 rows, to the decode tiles' 64 rows; the register tile, the one-pass pair and the int8
-// tiles hold kMaximumLanes (kMaximumRegisterRows, kMaximumPairRows, kMaximumInt8Rows).
-constexpr uint32_t kMaximumStagedLanes = kMaximumDecodeTileRows / kLaneRows;
-static_assert(kMaximumRows == kMaximumRegisterRows && kMaximumRows == kMaximumPairRows &&
-              kMaximumRows == kMaximumInt8Rows);
+// The staged and register tiles' lanes of 8 rows, to the decode tiles' 64 rows, the register tile's in groups of
+// kMaximumLanes; the one-pass pair and the int8 tiles hold kMaximumLanes (kMaximumPairRows, kMaximumInt8Rows).
+constexpr uint32_t kMaximumTileLanes = kMaximumDecodeTileRows / kLaneRows;
+static_assert(kMaximumTileLanes * kLaneRows == kMaximumRegisterRows && kMaximumRows == kRegisterGroupRows &&
+              kMaximumRows == kMaximumPairRows && kMaximumRows == kMaximumInt8Rows);
 // Every K split a plan takes: the powers of two up to the largest.
 constexpr uint32_t kSplits[] = {1, 2, 4, 8, 16};
 static_assert(kSplits[std::size(kSplits) - 1] == LinearConfig::kMaximumSplits);
@@ -604,7 +604,7 @@ LinearWorkload decode(LinearMatrix matrix, uint32_t lanes, LinearEpilogue epilog
 
 // ---------------------------------------------------------------- decode
 // One tile and walk on single tensors [512, K] in each of `formats` (gate in the format three further on of those):
-// at every lane count the tile holds (the register tile's four, the staged tile's eight), K split the tile takes and
+// at every lane count the tile holds (the register and the staged tile's eight), K split the tile takes and
 // epilogue (the matrix tile's hyper-connection low step too), on dense and sparse inputs, every output within fp64 and
 // each lane's rows equal to a one-lane projection of them, on the staged tile's 16-row tile too.
 void decodeTile(MetalBackend &backend, const Linear &linear, LinearTile tile, bool spread, uint32_t K,
@@ -619,7 +619,7 @@ void decodeTile(MetalBackend &backend, const Linear &linear, LinearTile tile, bo
   // matrix tile here a step of eight lanes of 16 in row groups of 32 (matrixWalks runs it past them).
   const bool staged = tile == LinearTile::GgufStaged, matrix = tile == LinearTile::GgufMatrix,
              halfWeights = staged || matrix;
-  const uint32_t mostLanes = matrix ? kMaximumStagedRows / kLaneRows : staged ? kMaximumStagedLanes : kMaximumLanes,
+  const uint32_t mostLanes = matrix ? kMaximumStagedRows / kLaneRows : kMaximumTileLanes,
                  mostRows = mostLanes * kLaneRows;
   uint32_t mostSplits = 1;
   for (size_t i = 0; i < formats.size(); ++i) {
@@ -945,6 +945,8 @@ void fusedDecode(MetalBackend &backend, const Linear &linear, LinearTile tile, b
   const uint32_t K = tile == LinearTile::GgufRegister ? 256 * LinearConfig::kMaximumSplits : decodeInputs(spread);
   const std::vector<Fmt> formats = tileFormats(tile);
   uint32_t mostSplits = 1;
+  // The register tile runs lanes past kMaximumLanes in a second group.
+  const uint32_t mostLanes = tile == LinearTile::GgufRegister ? kMaximumTileLanes : kMaximumLanes;
   for (size_t i = 0; i < formats.size(); ++i) {
     if (!testedFormat(formats[i])) continue;
     const Tensor a = tensor(backend, formats[i], 512, K),
@@ -953,15 +955,15 @@ void fusedDecode(MetalBackend &backend, const Linear &linear, LinearTile tile, b
     const std::vector<const Tensor *> parts{&a, &b, &c};
     const uint32_t covered = segmentColumns(parts), columns = covered + kPadding;
     const Projection fused = projection(parts, columns);
-    const std::vector<float> x = activations(Inputs::Dense, kMaximumRows, K);
-    const std::vector<Dot> dots = products(parts, columns, x, kMaximumRows);
+    const std::vector<float> x = activations(Inputs::Dense, mostLanes * kLaneRows, K);
+    const std::vector<Dot> dots = products(parts, columns, x, mostLanes * kLaneRows);
     const std::string formats = std::string(fmtName(a.format)) + "|" + fmtName(b.format) + "|" + fmtName(c.format);
     for (const uint32_t splits : kSplits) {
       if (!std::all_of(parts.begin(), parts.end(),
                        [&](const Tensor *part) { return takesSplits(tile, part->format, K, splits); }))
         continue;
       mostSplits = std::max(mostSplits, splits);
-      for (uint32_t lanes = 1; lanes <= kMaximumLanes; ++lanes) {
+      for (uint32_t lanes = 1; lanes <= mostLanes; ++lanes) {
         const LinearWorkload wl = decode({columns, K}, lanes, LinearEpilogue::None);
         const LinearPlan plan = Linear::plan(wl, config(linear, tile, splits, spread), FloatOutput::BFloat16);
         const uint32_t storage = plan.storageRows(), rows = wl.rows;
@@ -998,7 +1000,7 @@ void fusedDecode(MetalBackend &backend, const Linear &linear, LinearTile tile, b
     }
   }
   section(walkName(tile, spread) + " fused: three segments in " + coveredCount(formats) +
-          " format triples, K " + std::to_string(K) + ", 1-4 lanes, S 1-" + std::to_string(mostSplits) +
+          " format triples, K " + std::to_string(K) + ", 1-" + std::to_string(mostLanes) + " lanes, S 1-" + std::to_string(mostSplits) +
           " within fp64 and equal to each segment's projection" +
           (tile == LinearTile::GgufStaged ? ", one lane on the 16-row tile equal to the 8-row tile" : ""));
 }

@@ -81,11 +81,11 @@ using SplitLaw = std::variant<TierLaw, WaveLaw>;
 
 // Register tile against the staged tile for a plan of `tiles` table tiles
 // (8 rows each, a decode lane's verify rows where it was measured), one to
-// four (kRegisterTableTiles), the most the register tile holds (Linear.hpp,
+// eight (kRegisterTableTiles), the most the register tile holds (Linear.hpp,
 // kMaximumRegisterRows), by the unit's FormatClass: register where
 // 4 * columnTiles * tiles < belowQuarters * cores (in quarter threadgroups
 // per core); kAlways where it takes the formats whatever the grid, 0 never.
-inline constexpr uint32_t kRegisterTableTiles = 4;
+inline constexpr uint32_t kRegisterTableTiles = 8;
 struct RegisterBoundary final {
   std::array<std::array<uint32_t, kRegisterTableTiles>, kFormatClasses> belowQuarters;
 };
@@ -513,10 +513,10 @@ static_assert(kApple10StagedLaw.tile.resident >= kApple10StagedLaw.tile.saturati
 // less time on a 40-core M3 Max (Q2_K 24-33% at two and four tiles), and at
 // three, 24 rows, 4-5% less (IQ3_XXS) and 12% less (Q2_K) on a 10-core M4.
 inline constexpr RegisterBoundary kApple9DecodeRegister{{{
-    {0, 0, 0, 0},                   // GridLookup
-    {kAlways, 0, 0, 0},             // GridLookupOrQ2K
-    {kAlways, kAlways, kAlways, kAlways},  // UnderFourBits
-    {kAlways, kAlways, kAlways, kAlways},  // FourBitsOrMore
+    {},         // GridLookup
+    {kAlways},  // GridLookupOrQ2K
+    {kAlways, kAlways, kAlways, kAlways, kAlways, kAlways, kAlways, kAlways},  // UnderFourBits
+    {kAlways, kAlways, kAlways, kAlways, kAlways, kAlways, kAlways, kAlways},  // FourBitsOrMore
 }}};
 
 // Apple10 decodes on the register tile where the grid, a threadgroup per 64
@@ -524,7 +524,8 @@ inline constexpr RegisterBoundary kApple9DecodeRegister{{{
 // threadgroups per core, 0.75 under four bits per weight: there the staged
 // tile's 64 threads per column tile issue too few loads. The register tile's
 // time grows with lanes and decode: one lane takes 13-43% less below the
-// bound, up to 20% more at 1.25 under four bits (32-core M5 Max).
+// bound, up to 20% more at 1.25 under four bits (32-core M5 Max). Past four
+// lanes, which it runs in two dispatches, it is unmeasured here and staged.
 inline constexpr RegisterBoundary kApple10DecodeRegister{{{
     {3, 3, 3, 3},  // GridLookup
     {3, 3, 3, 3},  // GridLookupOrQ2K

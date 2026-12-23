@@ -1,5 +1,5 @@
 // GPU time of one GGUF projection through ops::Linear on the decode tiles at the row counts their plans step by: the
-// column tile at one and two rows, and at 8 to 64 rows (R8-R64) the Apple9 register tile where it holds them (up to 32)
+// column tile at one and two rows, and at 8 to 64 rows (R8-R64) the Apple9 register tile where it holds them (up to 64)
 // and the staged tile (on the device policy's walk, a plan of 8 rows on its 8- and 16-row tiles, a gate/up pair in two
 // passes and, a rotated PQ2_0 one where the walks spread and the one-pass tile holds the rows, in one: pair), at every
 // K split, the measurements behind the tile rule and split law of runtime/ops/KernelCalibration.hpp:
@@ -439,7 +439,7 @@ int main(int argc, char **argv) {
         for (const LinearTile tile : {LinearTile::GgufRegister, LinearTile::GgufStaged})
           for (uint32_t splits = 1; splits <= LinearConfig::kMaximumSplits; splits *= 2) {
             const bool registerTile = tile == LinearTile::GgufRegister;
-            // The register tile holds up to four table tiles and takes the weights of quant_register_tensor only, a
+            // The register tile holds up to eight table tiles and takes the weights of quant_register_tensor only, a
             // coefficient unit of each format per split (quant_register_unit); the staged tile stagedTakesSplits.
             if (registerTile && (rows > kMaximumRegisterRows || !std::all_of(images.begin(), images.end(),
                                                                              [&](const Image &i) {

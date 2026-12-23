@@ -1015,8 +1015,9 @@ The rules:
    do not depend on its step's rows on either tile, but the two accumulate in
    different orders, so a lane's projections change bits where its step
    crosses from one to the other, and from the column tile's two rows to three.
-   The register tile holds up to its four table tiles
-   (`kMaximumRegisterRows`, 32 rows), a one-pass gate/up pair up to
+   The register tile holds up to eight table tiles
+   (`kMaximumRegisterRows`, 64 rows), four to a dispatch
+   (`kRegisterGroupRows`), a one-pass gate/up pair up to
    `kMaximumPairRows` (32) and the int8 tiles 16 or 32 rows
    (`kMaximumInt8Rows`, past which they run row groups of them), and a plan
    past the register tile or the pair runs the staged tile, a pair in two
@@ -1315,7 +1316,7 @@ A GGUF projection runs on one of the tiles of `LinearTile` (`runtime/ops/Linear.
 chunk's rows as a decode step's, by the device's calibration row ([kernel
 selection](#kernel-selection), rules 1 and 2). One or two rows run the column tile on every GPU, but
 for a gate/up pair in two formats. Past them Apple10 (M5) and Apple11 (M6) run the matrix tile and
-the prefill tile, and Apple9 (M3, M4) the register tile up to 32 rows, the staged tile up to 192 and
+the prefill tile, and Apple9 (M3, M4) the register tile up to 64 rows, the staged tile up to 192 and
 the prefill tile past them. Two kinds of unit take the register and staged tiles on Apple10 and
 Apple11 too: rotated PQ2_0 ones (Ternary-Bonsai's), whose int8 decode tiles are forms of the staged
 one, and any of fewer than 256 inputs, too few for the matrix tile's eight simdgroups.
@@ -1334,7 +1335,10 @@ plan of it on Apple9.
 The register tile (`LinearTile::GgufRegister`) runs the kernels of
 `runtime/metal/kernels/decode/linear_gguf_sgmatrix.metal`, which feed the codes themselves to bf16
 matrix operations, each chain of 32 inputs (16 for 16-input scales) closed by its fp32 scale, so
-every output is the bf16 rounding of its fp32-accumulated sum. The coefficient group is the inputs
+every output is the bf16 rounding of its fp32-accumulated sum. A dispatch holds up to four lanes, and
+a plan of five to eight runs a second one over the rest, each reading the weights: a dispatch of
+seven lanes took 35% more time than one of four and one of three (Q8_0, 80-core M3 Ultra), and a
+lane's bits do not depend on its group. The coefficient group is the inputs
 one scale covers (a format's `Group`: 16, 32, or the groups of a meta unit that share one, as MLX
 affine's groups of 64 and 128, PQ2_0, Q2_0, FP8 and BF16 do): a simdgroup decodes a column's
 coefficients into threadgroup memory once per group, and a format with a min adds its term, the min
@@ -1378,7 +1382,8 @@ The staged tile (`LinearTile::GgufStaged`) runs the kernels of
 threadgroup memory (`kernels/common/gguf_staged.h`) for MPP `matmul2d`, on bf16 activations. A
 step's weights, and its meta unit when it enters a new one, load while the previous step's matmul
 runs (`gguf_staged_steps`): their DRAM round trips overlap a matmul. Apple9 runs it where the
-register tile does not take a plan, in heights of whole 8 rows up to 56 and in row groups past them.
+register tile does not take a plan (past 64 rows, and the grid lookup formats at fewer), in heights
+of whole 8 rows up to 56 and in row groups past them.
 On Apple10 and Apple11 the two kinds of unit above run it but on a narrow grid, fewer than one and a
 half threadgroups a core (half that in formats of fewer than four bits a weight), where the register
 tile's 128 threads per column tile keep more of the cores' loads in flight than the staged tile's 64
@@ -1647,7 +1652,7 @@ and `gguf_rotate_int8`'s codes at their stage positions and per-block scales bit
 the int8-activation rule, NaN bits where a block holds a NaN or an infinity;
 `gguf-projection`, every GGUF projection through `ops::Linear` with each tile forced, so both
 decode tiles run on every GPU, each in every format it takes (the register tile all but F16), the
-register tile at one to four lanes and the staged one at one to eight, and on Apple10 and Apple11
+register and the staged tile at one to eight lanes, and on Apple10 and Apple11
 the matrix tile at up to 128 rows and its row groups at up to 512, each row bitwise that of a 64-row
 plan, every K split and epilogue, fused segments, every format's gate with the next
 format's up and the prefill tiles, each output inside the fp64 bound of
@@ -1693,7 +1698,7 @@ of at least 384 MiB, however small the tensor). `make benchmark-gguf-projection
 GGUF_PROJECTION_ARGS='q4k 5120 8192'` times one projection (up to three fused formats and widths,
 then `K` and an optional epilogue) at 1, 2, 8 and then every 8 up to 64 rows, or with a trailing
 `rows=R[,R...]` at those alone, up to 512: the column tile at one and two rows, past them the matrix
-tile on Apple10 and Apple11, the register tile up to 32 rows and the staged tile (8 rows also on its
+tile on Apple10 and Apple11, the register tile up to 64 rows and the staged tile (8 rows also on its
 16-row tile, `staged16`; a gate/up pair in two passes, `staged`, and a rotated PQ2_0 one where the
 walks spread also in one, `pair` and `pair16`), and with `rows=` past 32 rows the prefill tile, each
 at every K split. It marks the device policy's pick; widths emulate core counts, since the policy

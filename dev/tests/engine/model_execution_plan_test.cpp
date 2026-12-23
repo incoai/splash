@@ -774,7 +774,9 @@ void checkDecodeArenaPages(const model::LoadedModel &loaded) {
 // (kApple9PrefillDecodeTileRows), against 64 on Apple10 and Apple11: than of up
 // to 128 rows 4.0 MB more on the 35B, 1.0 MB on Flash-Next and 4.7 MB on
 // Inkling-2-Mini, and 2.2 MB less on the 27B, whose largest partials were a tile
-// of 64 rows' and are one of 56's. Flash-Next's decode
+// of 64 rows' and are one of 56's. Apple9's arenas hold the register tile's
+// tables and partials of a step of 64 rows too: 0.7 MB more than of 32 on
+// Inkling-2-Mini to 5.1 MB on Muse Glimmer. Flash-Next's decode
 // arena, whose context reaches sharded block selection (past 128K tokens),
 // holds its selection scratch: 131,104 B a row, 8.4 MB at four lanes' 64 rows;
 // its decode and prefill arenas each hold its mix norms' dot parts and
@@ -1414,20 +1416,20 @@ int main() {
     checkLaneScratch(loadedModel<model::MuseGlimmerWeights>());
     // Decode arenas: a layer's transient tensors share one region by phase (TargetArena), and the draft
     // selector's partial ids and values are sized for its most shards (32), two buffers of four lanes' 28 positions.
-    checkArenasHoldTheirLanes("Qwen3.8-27B", loadedModel<model::Qwen3_8Weights>(), {137'478'144, 120'586'240},
-                              {464'830'464, 447'807'488, 447'807'488});
-    checkArenasHoldTheirLanes("Qwen3.6-35B-A3B", loadedModel<model::Qwen3_6MoeWeights>(), {109'101'056, 101'957'632},
-                              {299'270'144, 230'572'032, 230'572'032});
-    checkArenasHoldTheirLanes("Qwen3.6-35B-A3B of oQh experts", trellisExperts(), {109'068'288, 101'924'864},
-                              {320'536'576, 302'956'544, 302'956'544});
+    checkArenasHoldTheirLanes("Qwen3.8-27B", loadedModel<model::Qwen3_8Weights>(), {141'656'064, 120'586'240},
+                              {469'008'384, 447'807'488, 447'807'488});
+    checkArenasHoldTheirLanes("Qwen3.6-35B-A3B", loadedModel<model::Qwen3_6MoeWeights>(), {110'346'240, 101'957'632},
+                              {300'515'328, 230'572'032, 230'572'032});
+    checkArenasHoldTheirLanes("Qwen3.6-35B-A3B of oQh experts", trellisExperts(), {110'313'472, 101'924'864},
+                              {321'781'760, 302'956'544, 302'956'544});
     // PLE and the mixer share their row buffers with the block scores,
     // saving one 40 MiB stream and the 64 MiB + 32 KiB score matrix.
     checkArenasHoldTheirLanes("Qwen3.8-Flash-Next", loadedModel<model::Qwen4ExpWeights>(),
-                              {136'413'184, 127'827'968}, {678'051'840, 560'889'856, 560'889'856});
+                              {137'183'232, 127'827'968}, {678'821'888, 560'889'856, 560'889'856});
     checkArenasHoldTheirLanes("Inkling-2-Mini", loadedModel<model::Inkling2LoopWeights>(),
-                              {148'275'200, 143'900'672}, {470'155'264, 382'812'160, 382'812'160});
+                              {148'979'712, 143'900'672}, {470'859'776, 382'812'160, 382'812'160});
     checkArenasHoldTheirLanes("Muse-Glimmer-1.5-30B", loadedModel<model::MuseGlimmerWeights>(),
-                              {124'043'264, 104'136'704}, {481'427'456, 461'520'896, 461'520'896});
+                              {129'122'304, 104'136'704}, {486'506'496, 461'520'896, 461'520'896});
     checkShardedSelectionScratch();
     checkTargetArenaTransientAliasing("Qwen3.8-27B", loadedModel<model::Qwen3_8Weights>());
     checkTargetArenaTransientAliasing("Qwen3.6-35B-A3B", loadedModel<model::Qwen3_6MoeWeights>());
