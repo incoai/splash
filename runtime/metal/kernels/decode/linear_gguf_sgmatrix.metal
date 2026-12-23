@@ -54,10 +54,12 @@ template <class F> struct Shape {
     // half of them where a span's coefficients take twice Q4_K's storage (Q2_K's (s, b) per 16 inputs)
     UnitSpans = F::MetaGroups == 1 ? 1 : CG * (HasMin ? 2 : 1) <= 2 ? 4 : 2,
     J = 2 * UnitSpans * CG / CPG,                             // coefficients per column and unit
+    // Whether K may end inside a coefficient unit: a meta unit holds fewer inputs than one (quant_register_tensor)
+    PartUnits = 32 * F::MetaGroups < UnitSpans * GGUF_TABLE16_SPAN_INPUTS,
   };
   // Each coefficient reads its own group's meta unit (coefficient_source), so a unit of two or four groups (MLX
-  // affine's 64 or 128 elements, PQ2_0's 128, Q2_0's 64) splits a coefficient unit of four spans: such a format takes
-  // rows of whole 256 inputs here (quant_register_tensor).
+  // affine's 64 or 128 elements, PQ2_0's 128, Q2_0's 64) splits a coefficient unit of four spans: such a format's
+  // rows may end inside one (PartUnits).
   static_assert(F::MetaGroups == 8 || F::MetaGroups == 4 || F::MetaGroups == 2 || F::MetaGroups == 1,
                 "a meta unit is one, two, four or eight groups");
   static_assert(UnitSpans * GGUF_TABLE16_SPAN_INPUTS == quant_register_unit(F::Id),
@@ -123,7 +125,8 @@ template <class F>
 inline CoefSource<F> coefficient_source(device uchar *w0, device uchar *w1, device uchar *meta, uint plane_tile,
                                         uint groups, uint column, uint u, uint j) {
   typedef Shape<F> S;
-  const uint g = u * 2 * S::UnitSpans + j * S::CPG / S::CG;   // its first chain's 32-input group
+  uint g = u * 2 * S::UnitSpans + j * S::CPG / S::CG;   // its first chain's 32-input group
+  if constexpr (S::PartUnits) g = min(g, groups - 1);  // past a part unit's end: read, never used
   const uint units = groups / F::MetaGroups;
   CoefSource<F> src;
   src.meta = F::loadMeta(meta + ((ulong(plane_tile) * units + g / F::MetaGroups) * QUANT_TILE_ROWS + column) * F::MetaBytes);
@@ -166,8 +169,9 @@ inline void decode(device const bfloat *table, device const float *sums, device 
   constexpr uint FG = 4 / S::CG;  // fragments per chain
   const uint K = p.input_size, spans = K / GGUF_TABLE16_SPAN_INPUTS, groups = K / 32, splits = p.splits;
   const ulong tileSums = table16_sums_per_tile(K);
-  const uint units = spans / S::UnitSpans;
+  const uint units = (spans + S::UnitSpans - 1) / S::UnitSpans;
   const uint u0 = tg.y * units / splits, u1 = (tg.y + 1) * units / splits;
+  const uint end = min(u1 * S::UnitSpans, spans);   // the partition's last span, exclusive
   const sgmatrix::Lane l = sgmatrix::lane_map(lane);
   const uint fm = l.fm, fn = l.fn, c = fn / 2;
   const uint base = tg.x * GGUF_TILE_COLUMNS + sg * GGUF_REGISTER_COLUMNS, plane_tile = base / QUANT_TILE_ROWS,
@@ -223,7 +227,8 @@ inline void decode(device const bfloat *table, device const float *sums, device 
     simdgroup_barrier(mem_flags::mem_threadgroup);
 #pragma unroll
     for (uint us = 0; us < S::UnitSpans; ++us) {
-      const bool more = us + 1 < S::UnitSpans || u + 1 < u1;
+      if (S::PartUnits && u * S::UnitSpans + us >= end) break;
+      const bool more = S::PartUnits ? u * S::UnitSpans + us + 1 < end : us + 1 < S::UnitSpans || u + 1 < u1;
 #pragma unroll
       for (uint nf = 0; nf < 2; ++nf) {
         p0[nf] += 2 * QUANT_TILE_ROWS * F::P0;

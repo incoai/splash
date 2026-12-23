@@ -2489,10 +2489,9 @@ SplitOperand splitOperand(MetalBackend &backend, Fmt f, LinearMatrix matrix, Lin
 }
 
 // Apple9's policy (an Apple9 DeviceCapabilities, whatever this device's family) on a [2560, K] projection in each of
-// `formats` at K of an odd number of 128-input blocks: never the register tile, which takes whole 256-input units of
-// a format of four groups per meta unit (quant_register_tensor); every split of the staged tile it picks ends on whole
-// groups.
-void policyStagesGroups128(const std::vector<Fmt> &formats) {
+// `formats` at K of an odd number of 128-input blocks: every split it picks ends on whole coefficient units of the
+// register tile (quant_register_unit), the last of which may be a part, or on whole groups of the staged tile.
+void policySplitsGroups128(const std::vector<Fmt> &formats) {
   for (const uint32_t cores : {10u, 20u, 40u}) {
     DeviceCapabilities device;
     device.appleGpuFamily = 9;
@@ -2505,12 +2504,10 @@ void policyStagesGroups128(const std::vector<Fmt> &formats) {
           const LinearConfig c = policy.plan({{2560, K}, rows, LinearEpilogue::None}, p).configuration();
           const std::string label = std::string("Apple9 ") + std::to_string(cores) + " cores " + fmtName(f) +
                                     " K=" + std::to_string(K) + " rows=" + std::to_string(rows);
-          if (K % 256 && c.tile == LinearTile::GgufRegister) fail(label + ": the policy runs the register tile");
-          if (c.tile == LinearTile::GgufStaged && !stagedTakesSplits(K, c.splits))
-            fail(label + ": a partition starts on an odd step");
+          if (!takesSplits(c.tile, f, K, c.splits)) fail(label + ": a partition starts on an odd step");
         }
   }
-  section("Apple9 policy: groups of 128 at K 384, 640 and 896 never on the register tile");
+  section("Apple9 policy: groups of 128 at K 384, 640 and 896 split on whole units");
 }
 
 void splitVisibility(MetalBackend &backend, const Linear &linear, LinearTile tile,
@@ -2933,9 +2930,8 @@ int main(int argc, char **argv) {
       // Rows of an odd number of 128-input blocks, no whole 256-input superblock, in formats of four groups per
       // meta unit: the MLX affine and zero-point groups of 128 and PQ2_0, K 384, 640 (Qwen3.8-Flash-Next's MLX
       // shared-expert down projection, af8g128, issue #872) and 896, and on the decode tiles 128, one meta unit, on
-      // the staged tile, its spread walk, the column tile and the prefill tile. The register tile takes whole
-      // 256-input units of such a format (quant_register_tensor), so Apple9's policy stages them, which
-      // policyStagesGroups128 checks.
+      // the staged tile, its spread walk, the column tile and the prefill tile; and on the register tile, whose last
+      // coefficient unit they end inside ("register-parts"). policySplitsGroups128 checks Apple9's policy.
       const std::vector<Fmt> groups128{fmtNamed("af2g128"), fmtNamed("af3g128"), fmtNamed("af4g128"),
                                        fmtNamed("af5g128"), fmtNamed("af6g128"), fmtNamed("af8g128"),
                                        fmtNamed("zp4g128"), fmtNamed("zp8g128"), PQ20};
@@ -2949,8 +2945,7 @@ int main(int argc, char **argv) {
         for (const LinearTile tile : {LinearTile::GgufRegister, LinearTile::GgufStaged})
           decodeTile(backend, linear, tile, false, 192, {Q80});
         // Rows that are not whole 256-element blocks, in NVFP4's form of 64-element blocks: K 1152 (an expert down
-        // projection's), on the staged tile, its spread walk and the prefill tile (the register tile takes whole
-        // 256-input units of a format of several groups a meta unit).
+        // projection's), on the staged tile, its spread walk and the prefill tile.
         for (const bool spread : {false, true})
           decodeTile(backend, linear, LinearTile::GgufStaged, spread, 1152, {NVFP464});
         prefill(backend, linear, 1152, {NVFP464});
@@ -2960,8 +2955,7 @@ int main(int argc, char **argv) {
         // the only widths the loaders give those forms (quant_float16_form): K 192 and 320 (Flash-Next's
         // hyper-connection up projection: five meta units, so K partitions split between them), 640 and 1152 (an
         // expert down projection's), on the staged tile, its spread walk, the column tile and, past 192, the
-        // prefill tile (the register tile takes whole 256-input units of a format of several groups a meta unit,
-        // quant_register_tensor).
+        // prefill tile.
         for (const uint32_t K : {192u, 320u, 640u, 1152u}) {
           for (const bool spread : {false, true})
             decodeTile(backend, linear, LinearTile::GgufStaged, spread, K, {BF1664, F1664});
@@ -2976,7 +2970,20 @@ int main(int argc, char **argv) {
           if (K > 128) prefill(backend, linear, K, groups128);
         }
         columnTile(backend, linear, {128u, 384u, 640u, 896u}, groups128);
-        policyStagesGroups128(groups128);
+        policySplitsGroups128(groups128);
+      }
+      if (wants("register-parts")) {
+        // Rows that end inside the register tile's 256-input coefficient unit, one to three spans into it: the MLX
+        // affine groups of 64 at Gemma 4's 2112 inputs (its dense down projection) and at 320, 384 and 448, the
+        // groups of 128 at 384, 640 and 896, and the 64-element forms of BF16 and NVFP4 at 1152.
+        std::vector<Fmt> affine128 = groups128;
+        affine128.pop_back();  // PQ2_0 runs rotated, never on this tile
+        for (const uint32_t K : {320u, 384u, 448u, 2112u})
+          decodeTile(backend, linear, LinearTile::GgufRegister, false, K,
+                     {fmtNamed("af3g64"), fmtNamed("af4g64"), fmtNamed("af6g64"), fmtNamed("af8g64")});
+        for (const uint32_t K : {384u, 640u, 896u})
+          decodeTile(backend, linear, LinearTile::GgufRegister, false, K, affine128);
+        decodeTile(backend, linear, LinearTile::GgufRegister, false, 1152, {BF1664, NVFP464});
       }
       // The matrix tile at the narrow and odd inputs its plans take (a group for each simdgroup: from 256 inputs):
       // the narrow formats at K 320 and 640, NVFP4's 64-element blocks at 1152, the 16-bit values' 64-element forms
