@@ -16,6 +16,8 @@ enum Preference {
     static let sidebar = "sidebar"
     /// Whether the Dock hides the app's icon while the window is minimized.
     static let hideDockIcon = "hideDockIcon"
+    /// Whether the app starts the server with the model picked as it launches.
+    static let startServerAtLaunch = "startServerAtLaunch"
     /// The reasoning effort chosen for each model, by its ID; none for its default.
     static let efforts = "efforts"
     /// The launch options set, by flag (`ServeSettings`).

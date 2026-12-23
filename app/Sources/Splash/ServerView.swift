@@ -142,6 +142,16 @@ private struct ServerSections: View {
                         }
                     }
                     .accessibilityHint("The Dock hides Splash while its window is minimized or closed.")
+                    Toggle(isOn: Binding(get: { state.startServerAtLaunch }, set: { state.startServerAtLaunch = $0 })) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Start Server on Startup")
+                            Text("Splash starts the model picked, with the launch options, as it opens.")
+                                .font(.callout)
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                    .accessibilityHint("Splash starts its server as it opens.")
                 } header: {
                     SectionTitle(text: "Splash")
                 }

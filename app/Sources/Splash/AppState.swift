@@ -60,6 +60,12 @@ final class AppState {
     /// The app's icon in the Dock, hidden while the window is minimized or closed where the user
     /// has it (`hideDockIcon`).
     let dockIcon: DockIcon
+    /// Whether the app starts the server with the model picked as it launches, as the Server
+    /// screen's Launch Options set it, from one launch to the next; `startAtLaunch` takes it once
+    /// `launch` has done its checks.
+    var startServerAtLaunch: Bool {
+        didSet { defaults.set(startServerAtLaunch, forKey: Preference.startServerAtLaunch) }
+    }
     /// The terminals and logs under the window's content, whether they show, as ⌘J has it, and
     /// the height the user dragged them to.
     let drawer: Drawer
@@ -134,6 +140,7 @@ final class AppState {
         self.defaults = defaults
         showsSidebar = defaults.object(forKey: Preference.sidebar) as? Bool ?? true
         hideDockIcon = defaults.bool(forKey: Preference.hideDockIcon)
+        startServerAtLaunch = defaults.bool(forKey: Preference.startServerAtLaunch)
         options = ServeSettings.current(defaults)
         modelFiles = Self.keptModelFiles(defaults)
         downloaded = defaults.data(forKey: Preference.components).flatMap {
@@ -399,6 +406,13 @@ final class AppState {
         } catch {
             keyProblem = error.localizedDescription
         }
+    }
+
+    /// Starts the model picked where the user has the app start the server as it launches, and the
+    /// app and the model can (`canStart`); the delegate asks it once `launch` has done its checks.
+    func startAtLaunch() {
+        guard startServerAtLaunch, let model = selection else { return }
+        start(model)
     }
 
     /// Starts `model` with the launch options, stopping the one that runs first, where it can start
