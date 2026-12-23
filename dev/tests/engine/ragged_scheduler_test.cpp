@@ -103,9 +103,11 @@ std::string at(const test::TimingProfile &profile) {
 class Sim {
 public:
   explicit Sim(const test::TimingProfile &profile, model::CommandLimits commandLimits = limits(),
-               double decodeShare = kDecodeShare, std::function<double()> residentShare = {}, double gap = kGap)
+               double decodeShare = kDecodeShare, std::function<double()> residentShare = {}, double gap = kGap,
+               double starvation = SchedulerConfig{}.starvationMilliseconds)
       : work(profile, std::move(residentShare)), commandLimits(reported(profile, commandLimits)),
-        scheduler({.decodeShare = decodeShare, .decodeGapMilliseconds = gap}, this->commandLimits, work) {}
+        scheduler({.decodeShare = decodeShare, .decodeGapMilliseconds = gap, .starvationMilliseconds = starvation},
+                  this->commandLimits, work) {}
 
   test::TimedWork work;
   model::CommandLimits commandLimits;
@@ -2358,7 +2360,72 @@ void testAPromotionStartsTheWaitOver() {
           "the promoted prompt led its new priority by the decode it waited out below it");
 }
 
-// A promoted prompt waits out units of G alone among its new priority, whatever its length.
+// The configured starvation interval is the span promotions run on, at its
+// exact bounds (Scheduler::promoteStarved, SchedulerConfig::starvationMilliseconds):
+// beside a Foreground decode a Normal request promotes after N of accumulated
+// wait and a Background one after 2N, one level per span, and the widest legal
+// interval promotes only at its whole span -- one call here stands for the 49.7
+// days it names, not their ticks. A command that commits a lane's work restores
+// the lane's own priority and starts its wait over: the next promotion needs a
+// whole further span.
+void testTheConfiguredStarvationIntervalPromotesAtItsOwnBounds() {
+  for (const double span : {30.0, 1'000.0, 4'294'967'295.0}) {
+    Sim sim(test::kM635B, limits(), kDecodeShare, {}, kGap, span);
+    sim.decoder(1, RequestPriority::Foreground);
+    sim.scheduler.submit(request(2, 100));
+    sim.scheduler.submit(request(3, 100, RequestPriority::Background));
+    // The first tick records the wait's start; a millisecond short of the
+    // span promotes nothing.
+    sim.scheduler.promoteStarved(0.0, nullptr);
+    sim.scheduler.promoteStarved(span - 1.0, nullptr);
+    require(sim.scheduler.priority(2) == RequestPriority::Normal &&
+                sim.scheduler.priority(3) == RequestPriority::Background,
+            "a millisecond short of a " + std::to_string(span) + " ms span promoted a request");
+    // The whole span promotes one level each: the Normal to the Foreground,
+    // the Background one up to the Normal.
+    sim.scheduler.promoteStarved(span, nullptr);
+    require(sim.scheduler.priority(2) == RequestPriority::Foreground,
+            "a " + std::to_string(span) + " ms span did not promote the Normal request");
+    require(sim.scheduler.priority(3) == RequestPriority::Normal,
+            "a " + std::to_string(span) + " ms span promoted the Background request past one level");
+    // The next whole span carries the Background request to the Foreground:
+    // 2N in all, as the docs' N and 2N name.
+    sim.scheduler.promoteStarved(2.0 * span, nullptr);
+    require(sim.scheduler.priority(3) == RequestPriority::Foreground,
+            "2 x " + std::to_string(span) + " ms of waiting did not promote the Background request to the "
+            "Foreground");
+  }
+
+  // A committed command restores the promoted lane's own priority and starts
+  // its wait over: a promotion again needs a whole further span.
+  Sim sim(test::kM635B, limits(), kDecodeShare, {}, kGap, 1'000.0);
+  sim.decoder(1, RequestPriority::Foreground);
+  sim.scheduler.submit(request(2, 100));
+  sim.scheduler.promoteStarved(0.0, nullptr);
+  sim.scheduler.promoteStarved(1'000.0, nullptr);
+  require(sim.scheduler.priority(2) == RequestPriority::Foreground, "the Normal request was not promoted");
+  sim.scheduler.resourcesReady(2, 0);
+  for (uint32_t step = 0; sim.scheduler.phase(2) != Phase::Decode && step < 100; ++step)
+    sim.step();
+  require(sim.scheduler.phase(2) == Phase::Decode, "the promoted request's prefill did not commit");
+  require(sim.scheduler.priority(2) == RequestPriority::Normal,
+          "a committed command did not restore the promoted lane's own priority");
+  sim.scheduler.promoteStarved(1'500.0, nullptr);
+  require(sim.scheduler.priority(2) == RequestPriority::Normal,
+          "the committed request was promoted again before it starved a whole further span");
+  sim.scheduler.promoteStarved(2'000.0, nullptr);
+  require(sim.scheduler.priority(2) == RequestPriority::Foreground,
+          "the committed request was not promoted again after a whole further span");
+}
+
+// A promoted prompt waits out units of G alone among its new priority,
+// whatever its length, as its promotion buys one command and each starts the
+// wait over: a Normal prompt of eight chunks beside Foreground prompts of 300
+// rows, one at a time, the next as the last ends, leads each of its commands
+// within the 10 s that promote it, those units, or where longer the time its
+// last command takes the long-prompt share of, and two commands of theirs. By
+// its own length each would wait up to two minutes of them.
+
 void testAPromotedPromptWaitsOutUnitsOfGAlone() {
   DenseSim sim;
   measureTurns(sim);
@@ -3144,6 +3211,8 @@ constexpr test::TestCase kTests[] = {
     {"testATurnCountsTheDecodeBeforeIt", testATurnCountsTheDecodeBeforeIt},
     {"testATurnCountsItsPrioritysDecodeAlone", testATurnCountsItsPrioritysDecodeAlone},
     {"testAPromotionStartsTheWaitOver", testAPromotionStartsTheWaitOver},
+    {"testTheConfiguredStarvationIntervalPromotesAtItsOwnBounds",
+     testTheConfiguredStarvationIntervalPromotesAtItsOwnBounds},
     {"testAPromotedPromptWaitsOutUnitsOfGAlone", testAPromotedPromptWaitsOutUnitsOfGAlone},
     {"testAJoinPaysBackItsShareOfTheDecodeToo", testAJoinPaysBackItsShareOfTheDecodeToo},
     {"testTimeNoLongPromptTookIsNotKept", testTimeNoLongPromptTookIsNotKept},

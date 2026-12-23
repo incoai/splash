@@ -3497,22 +3497,34 @@ void testNonFiniteStepAfterCancellationInvalidatesTheState() {
 
 // The interval the config gives the scheduler is the one that promotes: a
 // Normal request beside a Foreground lane that decodes without end runs once
-// it has starved the configured span, not the engine's default 10 s
+// it has starved the configured span, not the engine's default 10 s, and it
+// keeps running on that interval while the Foreground lane goes on decoding
 // (SchedulerConfig::starvationMilliseconds, through HarnessOptions.engine).
+// The run lasts past the default 10 s, so "before the default" is a real
+// bound, not one the run's length grants for free.
 void testTheConfiguredStarvationIntervalPromotes() {
   Starving s(model::ExecutionLimits::defaultLanes, 1'000.0);
   s.submit(1, RequestPriority::Foreground);
   s.runFor(1'000.0, [&] { return !s.progress(1).empty(); });
   const double arrived = s.submit(2, RequestPriority::Normal);
-  s.runFor(5'000.0);
+  s.runFor(12'000.0);
   const std::vector<double> &progress = s.progress(2);
-  require(!progress.empty(), "the Normal request made no progress in 5 s beside a Foreground lane");
+  require(!progress.empty(), "the Normal request made no progress in 12 s beside a Foreground lane");
   require(progress.front() - arrived >= 1'000.0,
           "the Normal request ran beside the Foreground lane after " +
               std::to_string((progress.front() - arrived) / 1000.0) +
               " s, before it had starved the configured 1 s");
   require(progress.front() - arrived < 10'000.0,
           "the Normal request ran only after the engine's default 10 s, not the configured 1 s");
+  // It runs again on the configured interval, and the Foreground lane it
+  // runs beside goes on decoding: no degradation, no hang.
+  require(progress.size() >= 4 && s.longestWait(2, arrived) <= 1'000.0 + kStarvationStep,
+          "the Normal request went " + std::to_string(s.longestWait(2, arrived) / 1000.0) +
+              " s without progress beside a Foreground lane, past the configured 1 s and a step, and made "
+              "progress " +
+              std::to_string(progress.size()) + " times in 12 s");
+  require(s.h.longestDecodeGap(1) <= 2 * kStarvationStep,
+          "the Foreground lane waited " + std::to_string(s.h.longestDecodeGap(1)) + " ms for a starved request");
 }
 
 // The engine refuses a config the bootstrap has not completed (no context
