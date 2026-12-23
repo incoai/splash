@@ -184,15 +184,7 @@ class SystemOneImageTests(HarnessTestCase):
         self.assertEqual(status, 504, payload)
         self.assertEqual(len(runtime.requests), 1)
         self.assertEqual(runtime.cancel_count, 1)
-        provider = runtime.requests[0].pixel_provider
-        self.assertGreater(harness.server.request_bodies.stats()["active"], len(url))
-        runtime.requests.clear()
-        runtime.calls.clear()
-        gc.collect()
-        self.assertEqual(harness.server.request_bodies.stats()["active"], len(url))
-        del provider
-        gc.collect()
-        self.assertEqual(harness.server.request_bodies.stats()["active"], 0)
+        self.assert_source_lifetime(harness, runtime, url)
 
     def test_http_image_scores_generate_nothing_and_retain_sources_until_release(self):
         runtime = FakeRuntime(Plan(logits=(2.0, 0.0)), Plan(logits=(0.0, 2.0)))
@@ -209,8 +201,15 @@ class SystemOneImageTests(HarnessTestCase):
         self.assertEqual(len(result["answers"]), 2)
         self.assertGreater(result["answers"]["0"]["probabilities"]["red"], 0.5)
         self.assertGreater(result["answers"]["1"]["probabilities"]["blue"], 0.5)
-        # Fake callbacks still hold the owner job and its body. Dropping them
-        # leaves only the shared source charge with an in-flight provider.
+        self.assert_source_lifetime(harness, runtime, url)
+
+    def assert_source_lifetime(self, harness, runtime, url):
+        # Reading the HTTP response can precede both handler cleanup and the
+        # final runtime callback. Drain both before dropping the recorded calls.
+        self._wait_for_http_active(harness.server.requests, 0)
+        for thread in runtime.threads:
+            thread.join(2)
+            self.assertFalse(thread.is_alive())
         self.assertGreater(harness.server.request_bodies.stats()["active"], len(url))
         provider = runtime.requests[0].pixel_provider
         runtime.requests.clear()
