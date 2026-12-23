@@ -184,6 +184,10 @@ AneShare Block::shareOf(const BlockWeights &weights, const BlockAdapters *adapte
   return ane_ && weights.shared ? ane_->share(rows, adapters) : AneShare{};
 }
 
+ProductPlan Block::planOf(const ProjectionWeights &weights) const {
+  return productPlan(backend_->capabilities().appleGpuFamily, weights.quantized());
+}
+
 ProjectionRows Block::inputOf(const ProjectionWeights &weights) const {
   return {input_.values, weights.quantized() ? input_.scales : MetalBuffer{}};
 }
@@ -224,7 +228,9 @@ void Block::addHeads(metal::CommandGraph &graph, const BlockWeights &weights, co
   const auto onGpu = [&](const BlockRows &run, uint32_t first) {
     const ProjectionRows input = inputOf(weights.heads);
     normalize(run, input);
-    diffusion::addHeads(graph, {weights.heads, input, run.rows, adapters ? &adapters->heads : nullptr, adapterRows_},
+    diffusion::addHeads(graph,
+                        {weights.heads, input, run.rows, adapters ? &adapters->heads : nullptr, adapterRows_,
+                         planOf(weights.heads)},
                         heads(run), headsOf(rows, first));
   };
   const uint32_t runs = shareOf(weights, adapters, rows.rows).heads;
@@ -306,8 +312,7 @@ void Block::addUpdates(metal::CommandGraph &graph, const BlockWeights &weights, 
                           const MetalBuffer &source, const Modulation &half, const MetalBuffer &norm) {
     const ProjectionRows input = inputOf(w), rows = input.quantized() ? input : ProjectionRows{source, {}};
     if (w.quantized()) addPlainRows(graph, source, rows, run.rows, w.inputs);
-    const uint32_t parts = partInputs(backend_->capabilities().appleGpuFamily, w.quantized());
-    addGatedResidual(graph, {w, rows, run.rows, adapter, adapterRows_, parts}, half, run.residual,
+    addGatedResidual(graph, {w, rows, run.rows, adapter, adapterRows_, planOf(w)}, half, run.residual,
                      updateNorm(norm, rows.quantized() ? source : input.values));
   };
   const auto project = [&](const BlockRows &run, const RowRun &at) {
@@ -324,7 +329,9 @@ void Block::addUpdates(metal::CommandGraph &graph, const BlockWeights &weights, 
     project(run, at);
     const ProjectionRows input = inputOf(weights.gate);
     normalize(run, input);
-    addSwiGlu(graph, {weights.gate, input, run.rows, adapters ? &adapters->gate : nullptr, adapterRows_}, hidden);
+    addSwiGlu(graph,
+              {weights.gate, input, run.rows, adapters ? &adapters->gate : nullptr, adapterRows_, planOf(weights.gate)},
+              hidden);
     update(run, weights.feedForward, adapters ? &adapters->feedForward : nullptr, hidden, feedForwardHalf(run),
            feedForwardNorm);
   };
@@ -376,7 +383,7 @@ void Block::addLayer(metal::CommandGraph &graph, const ProjectionWeights &layer,
     throw std::invalid_argument("a layer beside a diffusion block takes its rows and makes such rows");
   const ProjectionRows input = inputOf(layer);
   addResidualRows(graph, from, layer, input, rows);
-  addGatedResidual(graph, {layer, input, rows}, gates, to);
+  addGatedResidual(graph, {layer, input, rows, nullptr, {}, planOf(layer)}, gates, to);
 }
 
 BlockRows blockRows(metal::MetalBackend &backend, const BlockShape &shape, uint64_t count) {

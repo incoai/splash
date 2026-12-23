@@ -8,7 +8,8 @@
 // shared keys, every dimension of a head rotated and bf16 rows for its int8
 // weights, narrow and wider than one simdgroup of the rows' kernel; and a pixel
 // decoder's, of heads of 64 whose projections have biases and whose rows attend by
-// a plan; and narrow ones of few rows, one among them. The reference rotates int8
+// a plan; and narrow ones of few rows, one among them. By every plan that a GPU may
+// have for them (ProductPlan) projections have the same bits. The reference rotates int8
 // weights back by the matrix they are stored under, so a transform or an order of
 // outputs that differs shows as a wrong sum. Then diffusion::SelfAttention over the
 // thousands of rows it is for, up to a request's most, where what a row should come
@@ -578,6 +579,54 @@ void attend(MetalBackend &backend, const Attended &c) {
   for (const Arithmetic arithmetic : arithmetics(backend)) attend(backend, c, arithmetic);
 }
 
+// GPUs before the M6 make each projection in one dispatch, at once.
+static_assert(productPlan(9, false) == ProductPlan{} && productPlan(9, true) == ProductPlan{} &&
+              productPlan(10, false) == ProductPlan{} && productPlan(10, true) == ProductPlan{});
+
+// A projection has the same bits by every plan: gated rows, and what a residual gets,
+// of inputs that are no whole steps, with an adapter whose inputs are less than one.
+void keepsItsBitsByEveryPlan(MetalBackend &backend) {
+  constexpr uint32_t rows = 70, outputs = 512, inputs = 2 * DIFFUSION_STEP_INPUTS + 256;
+  for (const auto &[name, int8Weights, int8Rows] :
+       {std::tuple{"int8", true, true}, {"bf16 rows of int8 weights", true, false}, {"bf16", false, false}}) {
+    Projection p = projection(backend, outputs, inputs, int8Weights, true);
+    adapt(backend, p, 2, !int8Rows);
+    Matrix values = randomBf16(random, uint64_t{paddedRows(rows)} * inputs, 1.0);
+    ProjectionRows input{upload<__bf16>(backend, values), {}};
+    if (int8Rows) {
+      const Int8Rows quantized = quantizeRotated(values, inputs);
+      input = {upload<int8_t>(backend, quantized.codes), upload<float>(backend, quantized.scales)};
+    }
+    const uint64_t made = uint64_t{paddedRows(rows)} * p.adapter.down.outputs;
+    const AdapterRows adapterRows{sharedBuffer(backend, made * sizeof(float)),
+                                  {sharedBuffer(backend, made * 2),
+                                   int8Rows ? sharedBuffer(backend, paddedRows(rows) * sizeof(float)) : MetalBuffer{}}};
+    const Modulation modulation{upload<__bf16>(backend, randomBf16(random, 6 * outputs, 1.0)),
+                                sharedBuffer(backend, rows * sizeof(RowClass)), 0};
+    std::fill_n(static_cast<RowClass *>(modulation.classes.contents()), rows, RowClass{0});
+    const auto madeBy = [&](const ProductPlan &plan) {
+      const MetalBuffer hidden = sharedBuffer(backend, uint64_t{rows} * outputs),
+                        residual = sharedBuffer(backend, uint64_t{rows} * outputs * sizeof(float));
+      std::fill_n(static_cast<float *>(residual.contents()), uint64_t{rows} * outputs, 1.0f);
+      splash::metal::CommandGraph graph;
+      const ProjectionCall call{p.weights, input, rows, &p.adapter, adapterRows, plan};
+      addSwiGlu(graph, call, hidden);
+      addGatedResidual(graph, call, modulation, residual);
+      static_cast<void>(backend.submitCommandAsync(graph.command()).wait());
+      std::vector<std::byte> bytes;
+      for (const MetalBuffer &buffer : {hidden, residual}) {
+        const auto *from = static_cast<const std::byte *>(buffer.contents());
+        bytes.insert(bytes.end(), from, from + buffer.sizeBytes());
+      }
+      return bytes;
+    };
+    const std::vector<std::byte> once = madeBy({});
+    require(madeBy({.steps = true}) == once, std::string(name) + " in steps has other bits than at once");
+    if (!int8Weights)
+      require(madeBy({.steps = true, .gatesApart = true}) == once, "gates apart from their values have other bits");
+  }
+}
+
 } // namespace
 
 // Sequences whose rows fill the kernels' tiles, or go a row past them, or are
@@ -709,6 +758,7 @@ int main(int argc, char **argv) {
       run(backend, {"the same with an adapter", unshared, 150, 1, true, false, true, 0.01, pictureEnds(150, 0, 0)});
       run(backend, {"wide text encoder", wideText, 40, 1, true, false, false, 0.01, pictureEnds(40, 0, 0)});
       runFewRows(backend);
+      keepsItsBitsByEveryPlan(backend);
       takesComputedRows(backend);
       // Runs that fill the kernel's tiles of queries and of keys, and that do
       // not: rows over all, over some, and over others than themselves.

@@ -67,15 +67,20 @@ DiffusionProjectionParams residualParams(const Modulation &modulation) {
   return params;
 }
 
-// The dispatch of a projection through `kernel`, whose epilogue reads and
-// writes the buffers of `epilogue` and its own fields of `params`, after its
-// adapter's first projection. An epilogue that adds to its output takes the
-// inputs in `parts`, a dispatch each, the first with the bias and the update.
-void addProjection(metal::CommandGraph &graph, const ProjectionCall &call, const char *kernel, uint32_t outputs,
-                   DiffusionProjectionParams params, const Heads &heads, std::initializer_list<MetalBuffer> epilogue,
-                   uint32_t parts = 1) {
+// The adapter of a projection, if it has one with an update.
+const ProjectionAdapter *adapterOf(const ProjectionCall &call) {
+  return call.adapter && *call.adapter ? call.adapter : nullptr;
+}
+
+// The dispatch of a projection's product through `kernel`, whose epilogue reads
+// and writes the buffers of `epilogue` and its own fields of `params`, once its
+// adapter's rows are there. An epilogue that adds to its output takes the inputs
+// in `parts`, a dispatch each, the first with the bias and the update.
+void addProduct(metal::CommandGraph &graph, const ProjectionCall &call, const char *kernel, uint32_t outputs,
+                DiffusionProjectionParams params, const Heads &heads, std::initializer_list<MetalBuffer> epilogue,
+                uint32_t parts = 1) {
   const ProjectionWeights &w = call.weights;
-  const ProjectionAdapter *adapter = call.adapter && *call.adapter ? call.adapter : nullptr;
+  const ProjectionAdapter *adapter = adapterOf(call);
   const bool quantized = call.rows.quantized(), mixed = quantized != w.quantized();
   if (!call.count || (w.quantized() && w.inputs % DIFFUSION_ROTATION) || w.outputs % DIFFUSION_TILE_OUTPUTS)
     throw std::invalid_argument("a diffusion projection takes rows, int8 inputs in whole 256 and outputs in whole 128");
@@ -93,16 +98,12 @@ void addProjection(metal::CommandGraph &graph, const ProjectionCall &call, const
   metal::BufferList buffers{call.rows.values, w.values, orUnread(call.rows.scales), orUnread(w.scales),
                             orUnread(w.bias)};
   if (adapter) {
-    const uint32_t values = adapter->down.outputs;
-    const ProjectionRows &own = call.adapterRows.rows, rows{own.values, quantized ? own.scales : MetalBuffer{}};
-    addProjection(graph, {adapter->down, call.rows, call.count}, "diffusion_sums", values, {}, {},
-                  {call.adapterRows.sums});
-    addRows(graph, DIFFUSION_ROWS_SUMS, false, call.adapterRows.sums, {}, {}, rows, call.count, {values, 0, 0.0f, 0});
-    params.adapter_stride = values;
+    const ProjectionRows &rows = call.adapterRows.rows;
+    params.adapter_stride = adapter->down.outputs;
     params.adapter_inputs = adapter->up.inputs;
     std::copy(adapter->parts.begin(), adapter->parts.end(), params.parts);
-    for (const MetalBuffer &buffer :
-         {rows.values, adapter->up.values, orUnread(rows.scales), orUnread(adapter->up.scales)})
+    for (const MetalBuffer &buffer : {rows.values, adapter->up.values, quantized ? rows.scales : unread,
+                                      orUnread(adapter->up.scales)})
       buffers.push_back(buffer);
   } else {
     for (int unused = 0; unused < 4; ++unused) buffers.push_back(unread);
@@ -120,8 +121,29 @@ void addProjection(metal::CommandGraph &graph, const ProjectionCall &call, const
                       {DIFFUSION_CONSTANT_ADAPTED, adapter && !first},
                       {DIFFUSION_CONSTANT_HEAD_SIZE, heads.size},
                       {DIFFUSION_CONSTANT_PARTED, step < w.inputs},
-                      {DIFFUSION_CONSTANT_NEIGHBOURS, heads.neighbours}});
+                      {DIFFUSION_CONSTANT_NEIGHBOURS, heads.neighbours},
+                      {DIFFUSION_CONSTANT_STEPPED, call.plan.steps}});
   }
+}
+
+// Makes the rows that the second projection of a projection's adapter multiplies.
+void addAdapterRows(metal::CommandGraph &graph, const ProjectionCall &call) {
+  const ProjectionAdapter *adapter = adapterOf(call);
+  if (!adapter) return;
+  const uint32_t values = adapter->down.outputs;
+  const auto &[sums, rows] = call.adapterRows;
+  addProduct(graph, {adapter->down, call.rows, call.count, nullptr, {}, call.plan}, "diffusion_sums", values, {}, {},
+             {sums});
+  addRows(graph, DIFFUSION_ROWS_SUMS, false, sums, {}, {},
+          {rows.values, call.rows.quantized() ? rows.scales : MetalBuffer{}}, call.count, {values, 0, 0.0f, 0});
+}
+
+// A projection of one product, after its adapter's rows.
+void addProjection(metal::CommandGraph &graph, const ProjectionCall &call, const char *kernel, uint32_t outputs,
+                   const DiffusionProjectionParams &params, const Heads &heads,
+                   std::initializer_list<MetalBuffer> epilogue, uint32_t parts = 1) {
+  addAdapterRows(graph, call);
+  addProduct(graph, call, kernel, outputs, params, heads, epilogue, parts);
 }
 
 // The parameters of an epilogue of rows that are computed already, a row's
@@ -230,7 +252,7 @@ void addHeads(metal::CommandGraph &graph, const ProjectionCall &call, const Head
 
 void addGatedResidual(metal::CommandGraph &graph, const ProjectionCall &call, const Modulation &modulation,
                       const MetalBuffer &residual, const UpdateNorm &norm) {
-  const uint32_t outputs = call.weights.outputs, parts = tiles(call.weights.inputs, call.partInputs);
+  const uint32_t outputs = call.weights.outputs, parts = tiles(call.weights.inputs, call.plan.partInputs);
   requireBytes(residual, uint64_t{call.count} * outputs * sizeof(float), "residual rows");
   if (!norm)
     return addProjection(graph, call, "diffusion_residual", outputs, residualParams(modulation), {},
@@ -244,7 +266,10 @@ void addGatedResidual(metal::CommandGraph &graph, const ProjectionCall &call, co
 void addSwiGlu(metal::CommandGraph &graph, const ProjectionCall &call, const MetalBuffer &hidden) {
   const uint32_t outputs = call.weights.outputs / 2;
   requireBytes(hidden, uint64_t{call.count} * outputs * 2, "gated values");
-  addProjection(graph, call, "diffusion_swiglu", outputs, {}, {}, {hidden});
+  if (!call.plan.gatesApart) return addProjection(graph, call, "diffusion_swiglu", outputs, {}, {}, {hidden});
+  addAdapterRows(graph, call);
+  addProduct(graph, call, "diffusion_values", outputs, {}, {}, {hidden});
+  addProduct(graph, call, "diffusion_gated", outputs, {}, {}, {hidden});
 }
 
 void addHeads(metal::CommandGraph &graph, const ComputedRows &rows, const Heads &heads, const HeadTensors &output) {

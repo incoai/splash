@@ -39,6 +39,9 @@
 // as a gated residual's does: wider rows go in parts, a dispatch each. The
 // 14336 inputs of a denoiser's took an M6 more than twice as long in one.
 #define DIFFUSION_PART_INPUTS 8192u
+// The inputs of a step, before each of which the simdgroups of a threadgroup wait
+// for each other (DIFFUSION_CONSTANT_STEPPED). From 256 to 2048 made no difference.
+#define DIFFUSION_STEP_INPUTS 1024u
 
 // The rows of a modulation table's class: shift, scale and gate of the
 // attention half of a block, then of its feed-forward half.
@@ -115,6 +118,8 @@ struct DiffusionProjectionParams {
 #define DIFFUSION_CONSTANT_NEIGHBOURS 4
 // Whether an update goes through an RMSNorm before its gate.
 #define DIFFUSION_CONSTANT_NORMED 5
+// Whether a dispatch multiplies its inputs in steps.
+#define DIFFUSION_CONSTANT_STEPPED 6
 
 // The int8 attention (kernels/diffusion/attention_int8.metal) of `rows` rows over
 // a run of keys, their own or those before them: 16 query rows a simdgroup, 32

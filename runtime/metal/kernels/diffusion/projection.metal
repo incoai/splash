@@ -10,6 +10,7 @@
 //             update that has a norm: a row's size is known only once all its
 //             tiles are there
 //   swiglu    silu(gate) value, bf16, W the gate's outputs then the value's
+//   gated     the same of gates that `values` wrote where these go
 //   sums      the sums, fp32
 // of int8 weights and rows (diffusion_rows_int8), whose sums are int32 until
 // one scale a row and one an output end them, or of bf16 rows and weights of
@@ -34,6 +35,7 @@ constant uint kHeadSize [[function_constant(DIFFUSION_CONSTANT_HEAD_SIZE)]];
 constant uint kParted [[function_constant(DIFFUSION_CONSTANT_PARTED)]];
 constant uint kNeighbours [[function_constant(DIFFUSION_CONSTANT_NEIGHBOURS)]];
 constant uint kNormed [[function_constant(DIFFUSION_CONSTANT_NORMED)]];
+constant uint kStepped [[function_constant(DIFFUSION_CONSTANT_STEPPED)]];
 
 constant constexpr int N = DIFFUSION_TILE_OUTPUTS;
 
@@ -60,7 +62,7 @@ struct Product {
   uint inputs, row_stride, weight_stride;
 
   // The sums of the tile {outputs, rows} at `origin`, or, not `run`, a tile of
-  // nothing.
+  // nothing. In steps they have the bits that they have at once.
   Tile sums(uint2 origin, bool run) const thread {
     DiffusionMatrix<Row> left(rows + ulong(origin.y) * row_stride, dextents<int, 2>(inputs, M),
                               array<int, 2>{1, int(row_stride)});
@@ -72,10 +74,30 @@ struct Product {
     if (run) {
 #pragma unroll
       for (ushort i = 0; i < tile.get_capacity(); ++i) tile[i] = 0;
-      DiffusionProject<M> operation;
-      operation.run(a, w, tile);
+      if (kStepped) {
+        add_steps(origin, tile);
+      } else {
+        DiffusionProject<M> operation;
+        operation.run(a, w, tile);
+      }
     }
     return tile;
+  }
+  // Adds the products to a tile a step of inputs at a time, before each of which
+  // the threadgroup's simdgroups wait for each other (diffusion::ProductPlan).
+  void add_steps(uint2 origin, thread Tile &tile) const thread {
+    DiffusionProject<M, DiffusionMode::multiply_accumulate> operation;
+    for (uint first = 0; first < inputs; first += DIFFUSION_STEP_INPUTS) {
+      threadgroup_barrier(mem_flags::mem_none);
+      const int count = min(DIFFUSION_STEP_INPUTS, inputs - first);
+      DiffusionMatrix<Row> left(rows + ulong(origin.y) * row_stride + first, dextents<int, 2>(count, M),
+                                array<int, 2>{1, int(row_stride)});
+      DiffusionMatrix<Weight> right(weights + ulong(origin.x) * weight_stride + first, dextents<int, 2>(count, N),
+                                    array<int, 2>{1, int(weight_stride)});
+      auto a = left.template slice<dynamic_extent, M>(0, 0);
+      auto w = right.template slice<dynamic_extent, N>(0, 0);
+      operation.run(a, w, tile);
+    }
   }
   // A run of a tile's sums, finished.
   float4 finish(thread Tile &tile, ushort i, ushort lane, uint row, uint output) const thread {
@@ -188,6 +210,8 @@ kernel void diffusion_sums(PROJECTION_BUFFERS, device float *sums [[buffer(9)]],
   });
 }
 
+inline float4 swiglu(float4 gate, float4 value) { return gate * value / (1.0f + precise::exp(-gate)); }
+
 template <class Row, class Weight>
 kernel void diffusion_swiglu(PROJECTION_BUFFERS, device bfloat *hidden [[buffer(9)]],
                              constant DiffusionProjectionParams &p [[buffer(10)]],
@@ -203,7 +227,20 @@ kernel void diffusion_swiglu(PROJECTION_BUFFERS, device bfloat *hidden [[buffer(
   projection.each(valued, 1, [&](uint row, uint output, float4 value) {
     if (row >= p.rows) return;
     const float4 gate = load4(gates + (row - valued.y) * N + output - valued.x);
-    store4(hidden + ulong(row) * p.outputs + output - p.outputs, gate * value / (1.0f + precise::exp(-gate)));
+    store4(hidden + ulong(row) * p.outputs + output - p.outputs, swiglu(gate, value));
+  });
+}
+
+template <class Row, class Weight>
+kernel void diffusion_gated(PROJECTION_BUFFERS, device bfloat *hidden [[buffer(9)]],
+                            constant DiffusionProjectionParams &p [[buffer(10)]],
+                            uint index [[threadgroup_position_in_grid]],
+                            ushort lane [[thread_index_in_simdgroup]]) {
+  const Projection<Row, Weight> projection = PROJECTION;
+  projection.each(projection.origin(index, p) + uint2(p.outputs, 0), 1, [&](uint row, uint output, float4 value) {
+    if (row >= p.rows) return;
+    device bfloat *to = hidden + ulong(row) * p.outputs + output - p.outputs;
+    store4(to, swiglu(load4(to), value));
   });
 }
 
@@ -423,5 +460,7 @@ template [[host_name("diffusion_sums_" #name)]] kernel void diffusion_sums<type,
     DIFFUSION_BUFFERS(type, type), device float *, constant DiffusionProjectionParams &, uint, ushort);
 DIFFUSION_PROJECTIONS(int8, int8_t)
 DIFFUSION_PROJECTIONS(bf16, bfloat)
+template [[host_name("diffusion_gated_bf16")]] kernel void diffusion_gated<bfloat, bfloat>(
+    DIFFUSION_BUFFERS(bfloat, bfloat), device bfloat *, constant DiffusionProjectionParams &, uint, ushort);
 // Of a text encoder's blocks.
 DIFFUSION_BLOCK_PROJECTIONS(bf16_int8, bfloat, int8_t)

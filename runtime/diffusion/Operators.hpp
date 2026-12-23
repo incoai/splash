@@ -102,15 +102,31 @@ struct UpdateNorm final {
   [[nodiscard]] explicit operator bool() const noexcept { return static_cast<bool>(weight); }
 };
 
-// The most inputs a dispatch multiplies of a projection that adds to what its
-// output holds, as a gated residual's does: wider rows go in parts, a dispatch
-// each. On an M6 (Apple family 11) 4,096 rows of bf16 took 49 ms for the 12,288
-// inputs of Qwen-Image's in parts of 8,192 and 22 in parts of 2,048, and 129 and 55
-// for the 14,336 of MiniMax-H3's. An M5 Pro is slower in finer parts, 18.9 ms in
-// place of 18.2 and 29.0 in place of 27.8, and other GPUs were not measured. int8
-// weights gained a tenth at most on the M6, and would round otherwise than before.
-[[nodiscard]] constexpr uint32_t partInputs(uint32_t appleGpuFamily, bool int8Weights) noexcept {
-  return appleGpuFamily >= 11 && !int8Weights ? 2048 : DIFFUSION_PART_INPUTS;
+// How a GPU makes a projection's sums. What the threadgroups that run at once read of
+// the weights has to stay cached, which weights of bf16 make harder than those of int8
+// (Apple's Metal Performance Primitives Programming Guide, 2.3.3 and 2.3.4). Of what
+// productPlan chooses only the parts change a bit, as each rounds its sums.
+struct ProductPlan final {
+  // The most inputs a dispatch multiplies of a projection that adds to what its output
+  // holds, as a gated residual's does: wider rows go in parts, a dispatch each.
+  uint32_t partInputs = DIFFUSION_PART_INPUTS;
+  // Whether the simdgroups of a threadgroup wait for each other every
+  // DIFFUSION_STEP_INPUTS: they drift apart along the inputs otherwise.
+  bool steps = false;
+  // Whether a SwiGLU makes its gates in a dispatch of their own. The values' weights lie
+  // half a matrix from the gates': in one dispatch some threadgroups are at these while
+  // others are at those.
+  bool gatesApart = false;
+  bool operator==(const ProductPlan &) const = default;
+};
+// A 12-core M6 (Apple family 11) takes 105 ms so for a block of 4,096 rows of
+// Qwen-Image's in bf16 and 210 for one of 4,300 of MiniMax-H3's, in place of 160 and 435
+// by the plan of the others. The steps take 7 % off MiniMax-H3's in int8, whose parts
+// stay as they are: finer ones gained a tenth at most, and would round otherwise than
+// before. A 16-core M5 Pro takes as long by either plan, or a hundredth longer by this one.
+[[nodiscard]] constexpr ProductPlan productPlan(uint32_t appleGpuFamily, bool int8Weights) noexcept {
+  if (appleGpuFamily < 11) return {};
+  return int8Weights ? ProductPlan{.steps = true} : ProductPlan{.partInputs = 2048, .steps = true, .gatesApart = true};
 }
 
 // Where an adapter's first projection of a call's rows goes: its fp32 sums,
@@ -127,7 +143,7 @@ struct ProjectionCall final {
   uint32_t count = 0;
   const ProjectionAdapter *adapter = nullptr;
   AdapterRows adapterRows{};
-  uint32_t partInputs = DIFFUSION_PART_INPUTS;  // of a gated residual's
+  ProductPlan plan{};
 };
 // The sums themselves, fp32 [row][output].
 void addSums(metal::CommandGraph &graph, const ProjectionCall &call, const metal::MetalBuffer &sums);

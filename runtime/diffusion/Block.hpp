@@ -107,6 +107,7 @@ private:
                                  uint32_t rows) const noexcept;
   // Where the rows go that `weights` multiply, in the type they take them in.
   [[nodiscard]] ProjectionRows inputOf(const ProjectionWeights &weights) const;
+  [[nodiscard]] ProductPlan planOf(const ProjectionWeights &weights) const;
   // A run of a sequence's rows.
   [[nodiscard]] BlockRows runOf(const BlockRows &rows, const RowRun &run) const;
 

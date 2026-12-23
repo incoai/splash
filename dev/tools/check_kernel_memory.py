@@ -72,6 +72,11 @@ OWN: tuple[tuple[str, str, str], ...] = (
         "each thread adds to its own elements",
     ),
     (
+        "diffusion_gated_*",
+        "hidden",
+        "each thread multiplies the gates that the dispatch before left in its own elements",
+    ),
+    (
         "diffusion_wide_heads",
         "queries, keys",
         "a simdgroup rewrites the rows that it read",

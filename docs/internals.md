@@ -2833,12 +2833,29 @@ costs 0.8%. `BlockStack` counts bytes: of twice as many a block, the two slots a
 the blocks that stay take twice the memory. So do an adapter's matrices: with the
 one for 6 steps MiniMax-H3's denoiser holds 1.4 GB before the prompt is read, and
 0.7 GB in int8. The Neural Engine takes no part of a denoiser in 16 bits.
-A projection that adds to the residual takes wide rows in parts, a dispatch each,
-of 8,192 inputs, and of 2,048 on an M6 or newer (`partInputs`), where the wider ones
-of bf16 take more than twice as long. A block of 4,096 rows of Qwen-Image's takes a
-12-core M6 128 ms so in place of 160, and one of MiniMax-H3's of 4,300 rows 312 to
-339 in place of 435. With a norm of the update each part rounds its sums to bf16,
-which put rows at most a twentieth further from an fp64 reference's in six samples.
+
+The threadgroups that run at once read the same weights, and a product is fast while
+what they read stays cached, which weights of twice the bytes make harder. `productPlan`
+says by the GPU how a projection's sums are made. On an M6 or newer:
+
+- One of bf16 that adds to the residual takes wide rows in parts of 2,048 inputs, a
+  dispatch each, in place of 8,192 as elsewhere. With a norm of the update each part
+  rounds its sums to bf16, which put rows at most a twentieth further from an fp64
+  reference's in six samples.
+- The simdgroups of a threadgroup wait for each other before each 1,024 inputs
+  (`DIFFUSION_STEP_INPUTS`), whatever the weights' type. Left alone they drift apart
+  along the inputs and read more of the weights at once.
+- A SwiGLU of bf16 weights makes the gates in a dispatch of their own, where the gated
+  values go, and those in a second one. The two lie half a matrix apart: in one dispatch
+  some threadgroups read the values' weights while others still read the gates'. int8
+  weights, as fast in one, keep to it: in two the GPU's compiler multiplies their scales
+  in another order, which changed some values in a million.
+
+The last two leave every bit as it is. A 12-core M6 takes 92 ms so for a block of 4,128
+rows of Z-Image's in bf16 and 105 for one of 4,096 of Qwen-Image's, where parts alone took
+110 and 134, and for 4,300 rows of MiniMax-H3's 210 in place of 354, and in int8 113 in
+place of 122. A 16-core M5 Pro gained nothing by them and lost up to a hundredth, and GPUs
+without matrix units were not measured: all of these make a projection as they did.
 
 ### Packed weights
 

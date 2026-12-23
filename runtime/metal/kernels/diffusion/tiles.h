@@ -43,11 +43,12 @@ template <class Row> using DiffusionSum = typename DiffusionSumOf<Row>::type;
 
 template <class Row, class Weight>
 constant constexpr int kDiffusionTileRows = is_same_v<Row, Weight> ? DIFFUSION_TILE_ROWS : DIFFUSION_MIXED_TILE_ROWS;
-template <int Rows>
-constexpr constant auto kDiffusionProjection =
-    matmul2d_descriptor(Rows, DIFFUSION_TILE_OUTPUTS, static_cast<int>(dynamic_extent), false, true, false);
-template <int Rows>
-using DiffusionProject = matmul2d<kDiffusionProjection<Rows>, execution_simdgroups<DIFFUSION_TILE_SIMDGROUPS>>;
+using DiffusionMode = matmul2d_descriptor::mode;
+template <int Rows, DiffusionMode Mode>
+constexpr constant auto kDiffusionProjection = matmul2d_descriptor(
+    Rows, DIFFUSION_TILE_OUTPUTS, static_cast<int>(dynamic_extent), false, true, false, Mode);
+template <int Rows, DiffusionMode Mode = DiffusionMode::multiply>
+using DiffusionProject = matmul2d<kDiffusionProjection<Rows, Mode>, execution_simdgroups<DIFFUSION_TILE_SIMDGROUPS>>;
 template <class Row, class Weight, int Rows>
 using DiffusionProjectionTile = decltype(
     declval<thread DiffusionProject<Rows> &>().template get_destination_cooperative_tensor<
