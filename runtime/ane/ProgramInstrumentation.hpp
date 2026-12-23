@@ -2,13 +2,15 @@
 
 #include <chrono>
 #include <cstdint>
+#include <filesystem>
 #include <string>
 #include <utility>
 
 namespace splash::ane {
 
 // Faults tests inject into Programs, to check how their users meet the
-// service's failures. Only the instrumented build of Program.mm
+// service's failures, and what tells them that a user ran on the Neural
+// Engine and what it kept. Only the instrumented build of Program.mm
 // (SPLASH_ANE_INSTRUMENTATION) defines this; production binaries never link
 // it.
 class ProgramInstrumentation final {
@@ -16,8 +18,8 @@ public:
   // A program's faults. Its enqueue() calls count from 1, and an evaluation
   // takes the count of the call that queues it; 0 names none.
   struct Faults final {
-    // Construction throws std::runtime_error from the service's queue, as a
-    // failed compilation does.
+    // Construction throws Refused from the service's queue, as a failed
+    // compilation does.
     bool construction = false;
     // Construction checks the framework again with the expected type encoding
     // of this method, as "-[_ANEClient loadModel:options:qos:error:]", made
@@ -40,8 +42,8 @@ public:
     // on a Neural Engine slower by as much.
     std::chrono::milliseconds lag{0};
     // The evaluation that does not run but, once its event reaches its wait,
-    // writes an fp16 infinity as its output's first value, raises the event
-    // and reports success, as one whose output overflowed would.
+    // writes an fp16 infinity as the first value of each output, raises the
+    // event and reports success, as one whose outputs overflowed would.
     uint64_t poisonedEvaluation = 0;
     // bind() of the function named first binds the procedure of the function
     // named second in its place, as a client that confused the two would.
@@ -50,6 +52,14 @@ public:
   // The faults of the next Program this process constructs, for its life.
   // Programs constructed after it take none until faults are armed again.
   static void arm(Faults faults);
+
+  // The Programs that this process has asked macOS for so far.
+  [[nodiscard]] static uint64_t programs() noexcept;
+  // The evaluations of all Programs that have succeeded so far.
+  [[nodiscard]] static uint64_t evaluations() noexcept;
+  // Has cacheDirectory() name `directory` from now on, or the user's again if
+  // it is empty.
+  static void keepIn(std::filesystem::path directory);
 };
 
 } // namespace splash::ane

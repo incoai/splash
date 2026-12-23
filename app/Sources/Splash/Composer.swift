@@ -513,7 +513,7 @@ private struct EngineSlot: View {
         }
         let mark = StatusMark(look: state.serverStatus.look, since: server.since, size: 12)
         if !state.installed.contains(where: { state.canStart($0.id) }) {
-            Button { state.section = .server } label: {
+            Button { state.showLanguageModels() } label: {
                 HStack(spacing: 6) {
                     mark
                     Text(words).foregroundStyle(.secondary).contentTransition(.identity)
@@ -530,7 +530,7 @@ private struct EngineSlot: View {
             }
             PopupMenu(header: "Model", items: models + [PopupItem(id: "", title: "Manage Models…", separated: true)],
                       chosen: state.checkedModel, above: true) { choice in
-                if choice.isEmpty { state.section = .server } else { state.choose(choice) }
+                if choice.isEmpty { state.showLanguageModels() } else { state.choose(choice) }
             } label: {
                 HStack(spacing: 6) {
                     mark

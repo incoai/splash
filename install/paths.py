@@ -40,3 +40,11 @@ RUNTIME = _SUPPORT / "runtime" if PACKAGED else ROOT / "build/runtime"
 PIN_OWNERS = _SUPPORT / "pin-owners"
 PYTHON = ROOT / ("python/bin/python3" if PACKAGED else ".venv/bin/python")
 BINARY = ROOT / ("engine/splash" if PACKAGED else "build/splash")
+# The variables a token for the Hugging Face Hub is read from.
+TOKENS = ("HF_TOKEN", "HUGGING_FACE_HUB_TOKEN")
+
+
+def engine_environment():
+    """What the installers and `splash generate` run the engine with: it downloads
+    nothing, and gets no token."""
+    return {name: value for name, value in os.environ.items() if name not in TOKENS}

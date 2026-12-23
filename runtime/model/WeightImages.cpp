@@ -2,10 +2,7 @@
 
 #include "Bfloat16.hpp"
 
-#include <dispatch/dispatch.h>
-
 #include <algorithm>
-#include <atomic>
 #include <cmath>
 #include <cstring>
 #include <exception>
@@ -103,35 +100,6 @@ std::vector<WeightImages::Contents> WeightImages::contents() const {
     result.push_back({image.component, {bytes, bytes ? image.buffer.sizeBytes() : 0}});
   }
   return result;
-}
-
-unsigned loadThreads() noexcept { return std::max(1u, std::thread::hardware_concurrency()); }
-
-void parallelFor(size_t count, const std::function<void(size_t index, unsigned thread)> &task) {
-  struct Work {
-    Work(const std::function<void(size_t, unsigned)> &task, size_t count) : task(task), count(count) {}
-    const std::function<void(size_t, unsigned)> &task;
-    const size_t count;
-    std::atomic<size_t> next{0};
-    std::atomic<bool> failed{false};
-    std::mutex failureMutex;
-    std::exception_ptr failure;
-  } work(task, count);
-  // Each worker takes indices until none is left; libdispatch runs the
-  // workers on its own threads.
-  dispatch_apply_f(std::min<size_t>(count, loadThreads()), DISPATCH_APPLY_AUTO, &work, [](void *context, size_t thread) {
-    auto &work = *static_cast<Work *>(context);
-    for (size_t index; !work.failed.load(std::memory_order_relaxed) && (index = work.next++) < work.count;) {
-      try {
-        work.task(index, static_cast<unsigned>(thread));
-      } catch (...) {
-        std::lock_guard lock(work.failureMutex);
-        if (!work.failure) work.failure = std::current_exception();
-        work.failed = true;
-      }
-    }
-  });
-  if (work.failure) std::rethrow_exception(work.failure);
 }
 
 void writeGdnDecay(const uint8_t *values, uint64_t count, bool bfloat16, uint8_t *to) {

@@ -272,10 +272,10 @@ class PreparationTests(HarnessTestCase):
     def test_http_body_time_is_included_before_native_admission(self):
         runtime = FakeRuntime()
         harness = self.harness(runtime)
-        original = api.FrontendHandler._read_json_body
+        original = api.FrontendHandler._read_body
 
-        def read_body(handler, deadline):
-            body = original(handler, deadline)
+        def read_body(handler, *arguments):
+            body = original(handler, *arguments)
             time.sleep(0.05)
             return body
 
@@ -287,7 +287,7 @@ class PreparationTests(HarnessTestCase):
         ):
             with (
                 self.subTest(path=path),
-                mock.patch.object(api.FrontendHandler, "_read_json_body", read_body),
+                mock.patch.object(api.FrontendHandler, "_read_body", read_body),
             ):
                 status, _, payload = harness.request("POST", path, body)
                 self.assertEqual(status, 504, payload)

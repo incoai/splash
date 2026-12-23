@@ -1,0 +1,695 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Splash Create</title>
+<link rel="icon" href="favicon.ico" type="image/svg+xml">
+<style>
+  * { box-sizing: border-box }
+  [hidden] { display: none !important }
+  /* The look is the chat page's (chat.html): its colors, box, buttons, menus and opening line. */
+  :root {
+    color-scheme: light dark;
+    --safe-top: env(safe-area-inset-top);
+    --safe-right: env(safe-area-inset-right);
+    --safe-bottom: env(safe-area-inset-bottom);
+    --safe-left: env(safe-area-inset-left);
+    --bg: #fff;
+    --text: #171717;
+    --muted: #727272;
+    --hover: #ececec;
+    --bubble: #f1f1f1;
+    --composer: #fff;
+    --border: #e5e5e5;
+    --shadow: 0 8px 28px #00000012;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #212121;
+      --text: #ececec;
+      --muted: #9b9b9b;
+      --hover: #2b2b2b;
+      --bubble: #303030;
+      --composer: #2f2f2f;
+      --border: #424242;
+      --shadow: 0 8px 28px #0005;
+    }
+  }
+  body { display: flex; flex-direction: column; align-items: center; gap: 12px; height: 100dvh; margin: 0; padding: calc(12px + var(--safe-top)) calc(14px + var(--safe-right)) calc(18px + var(--safe-bottom)) calc(14px + var(--safe-left)); color: var(--text); background: var(--bg); font: 15px/1.55 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif }
+  button, textarea, select { color: inherit; font: inherit }
+  button { border: 0; background: none; cursor: pointer }
+  button:disabled { cursor: default; opacity: .45 }
+  a { color: inherit }
+  p { margin: 0 }
+  svg { display: block }
+
+  header { display: flex; align-items: center; justify-content: space-between; gap: 12px; width: 100%; padding-right: 4px }
+  .brand { display: flex; align-items: center; gap: 9px; height: 38px; padding: 0 4px; font-size: 17px; font-weight: 650; letter-spacing: -.02em }
+  .brand img { width: 19px; height: 19px }
+
+  main { display: grid; grid-template: minmax(0, 1fr) / minmax(0, 1fr); place-items: center; flex: 1; width: 100%; min-height: 180px }
+  main > * { max-width: 100%; max-height: 100% }
+  #idle { position: fixed; top: calc(50% - 58px); left: 50%; width: max-content; transform: translateX(-50%) }
+  #question { display: grid; gap: 12px; outline: 0; width: min(640px, 100%); overflow-y: auto }
+  h1 { margin: 0; font-size: 25px; font-weight: 600; letter-spacing: -.025em }
+  #busy { display: grid; gap: 12px; width: min(420px, 100%); text-align: center }
+  #progress { appearance: none; width: 100%; height: 6px; border: 0; border-radius: 3px; overflow: hidden; background: var(--hover) }
+  #progress::-webkit-progress-bar { background: var(--hover) }
+  #progress::-webkit-progress-value { background: var(--text) }
+  #progress::-moz-progress-bar { background: var(--text) }
+  .stats { color: var(--muted); font-size: 12px; line-height: 1.5; font-variant-numeric: tabular-nums; text-align: center }
+  .answers { display: flex; gap: 8px }
+  .error { color: #d33 }
+  /* For those who hear the page, whichever view shows. */
+  #said { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap }
+  #failed { max-width: 720px; overflow-y: auto; overflow-wrap: anywhere }
+  #result { display: grid; grid-template: minmax(0, 1fr) auto / minmax(0, 1fr); justify-items: center; gap: 12px; width: 100%; height: 100%; margin: 0 }
+  #result > img, #result > video { place-self: center; max-width: 100%; max-height: 100%; border-radius: 12px }
+  /* What shows through a transparent image. */
+  #image { background: repeating-conic-gradient(var(--hover) 0 25%, transparent 0 50%) 0 0 / 20px 20px }
+  figcaption { display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 5px 12px }
+  .action { padding: 7px 13px; border: 1px solid var(--border); border-radius: 20px; background: var(--composer); font-size: 13px; text-decoration: none }
+  .action:hover { background: var(--hover) }
+
+  #strip { display: flex; flex: none; gap: 8px; max-width: 100%; overflow-x: auto; padding: 3px }
+  #strip:empty { display: none }
+  #strip button { display: grid; place-items: center; width: 58px; height: 58px; flex: none; padding: 0; overflow: hidden; border-radius: 12px; background: var(--bubble) }
+  #strip button[aria-current=true] { outline: 2px solid var(--text); outline-offset: 1px }
+  #strip img, #strip video { display: block; width: 58px; height: 58px; object-fit: cover }
+  .waiting { width: 18px; height: 18px; border: 2px solid var(--border); border-top-color: var(--text); border-radius: 50%; animation: spin .8s linear infinite }
+  @keyframes spin { to { transform: rotate(360deg) } }
+
+  form { flex: none; width: min(720px, 100%); padding: 9px; border: 1px solid var(--border); border-radius: 28px; background: var(--composer); box-shadow: var(--shadow) }
+  form.dragging { border-color: var(--text) }
+  /* As long as nothing shows, the box is in the middle, below the opening line. There a long
+     prompt scrolls before it pushes the button out of the window. */
+  body.empty form { position: fixed; top: 50%; left: 50%; display: flex; flex-direction: column; width: min(720px, calc(100% - 28px)); max-height: calc(50% - 8px - var(--safe-bottom)); transform: translateX(-50%) }
+  .draft { display: flex; flex-direction: column; min-height: 35px; padding: 0 8px }
+  #picture { position: relative; flex: none; width: 58px; height: 58px; margin: 2px 0 8px }
+  #preview { display: block; width: 100%; height: 100%; overflow: hidden; border: 1px solid var(--border); border-radius: 12px; object-fit: cover; font-size: 11px; line-height: 1.2 }
+  #remove { position: absolute; top: -5px; right: -5px; display: grid; place-items: center; width: 20px; height: 20px; padding: 0; border-radius: 50%; color: #fff; background: #333; font-size: 15px; line-height: 1 }
+  textarea { display: block; width: 100%; line-height: 23px; min-height: 35px; max-height: 180px; padding: 6px 0; resize: none; border: 0; outline: 0; background: transparent }
+  textarea::placeholder { color: var(--muted) }
+  .toolbar { display: flex; flex: none; flex-wrap: wrap; align-items: center; gap: 5px; margin-top: 4px }
+  #attach { display: grid; place-items: center; width: 34px; height: 34px; padding: 0; border-radius: 50%; color: var(--muted) }
+  #attach:hover { color: var(--text); background: var(--hover) }
+  .choice { position: relative; padding: 5px 8px; border-radius: 10px; color: var(--muted); font-size: 13px; line-height: 24px }
+  .choice:hover, .choice:focus-within { color: var(--text); background: var(--hover) }
+  .choice svg { position: absolute; top: 50%; right: 10px; width: 12px; height: 12px; transform: translateY(-50%); pointer-events: none }
+  select { display: block; appearance: none; field-sizing: content; padding: 0 18px 0 0; border: 0; outline: 0; background: transparent; cursor: pointer }
+  .main { height: 34px; padding: 0 15px; border-radius: 17px; color: var(--bg); background: var(--text); font-size: 13px; font-weight: 600 }
+  .main:disabled { color: var(--muted); background: var(--hover) }
+  #generate { margin-left: auto }
+  #license { flex: none; padding: 5px 8px 2px; color: var(--muted); font-size: 12px; line-height: 1.5 }
+
+  /* Keep touch fields at 16px in either orientation so iOS does not zoom on focus. */
+  @media (max-width: 720px), (any-pointer: coarse) { textarea, select { font-size: 16px } }
+  @media (max-width: 720px) {
+    body { padding: var(--safe-top) calc(8px + var(--safe-right)) calc(8px + var(--safe-bottom)) calc(8px + var(--safe-left)) }
+    .brand { height: 52px; font-size: 16px }
+    h1 { font-size: 23px }
+    body.empty form { width: calc(100% - 16px) }
+    textarea { max-height: 140px }
+  }
+</style>
+
+<header>
+  <div class="brand"><img src="favicon.ico" alt="">Splash</div>
+  <p class="stats">For workflows, open ComfyUI from Splash.</p>
+</header>
+
+<p id="said" role="status"></p>
+<main>
+  <h1 id="idle" hidden>What would you like to see?</h1>
+  <section id="question" tabindex="-1" hidden>
+    <h1 id="question-title"></h1>
+    <p id="question-text"></p>
+    <p id="gated" hidden>Hugging Face gives this model only to those who have accepted its license. Do that on <a id="gated-page" target="_blank" rel="noopener noreferrer">its page</a>, then run <code>hf auth login</code> with the same account. Or download it in the Splash app, once you are signed in there.</p>
+    <p id="refused" class="error" hidden>Hugging Face has not given it to this Mac yet.</p>
+    <p id="room" class="error" hidden></p>
+    <div class="answers">
+      <button id="fetch-now" class="main" type="button">Download</button>
+      <button id="not-now" class="action" type="button">Not now</button>
+    </div>
+  </section>
+  <section id="busy" hidden>
+    <p id="doing"></p>
+    <progress id="progress" max="100" aria-label="Progress"></progress>
+    <p id="elapsed" class="stats"></p>
+  </section>
+  <p id="failed" class="error" role="alert" hidden></p>
+  <figure id="result" hidden>
+    <img id="image">
+    <video id="video" controls loop playsinline></video>
+    <figcaption>
+      <span id="about" class="stats"></span>
+      <button id="again" class="action" type="button">Again with another seed</button>
+      <a id="download" class="action">Download</a>
+    </figcaption>
+  </figure>
+</main>
+
+<nav id="strip" aria-label="Made since this page was opened"></nav>
+
+<form id="form" hidden>
+  <div class="draft">
+    <div id="picture" hidden>
+      <img id="preview">
+      <button id="remove" type="button" aria-label="Remove the picture">&times;</button>
+    </div>
+    <textarea id="prompt" rows="1" aria-label="Prompt"></textarea>
+  </div>
+  <div class="toolbar">
+    <button id="attach" type="button">
+      <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>
+    </button>
+    <input id="file" type="file" accept="image/*" hidden>
+    <label class="choice"><select id="model" aria-label="Model"></select></label>
+    <label class="choice"><select id="steps" aria-label="Speed"></select></label>
+    <label class="choice"><select id="shape" aria-label="Shape"></select></label>
+    <label class="choice"><select id="size" aria-label="Size"></select></label>
+    <label class="choice"><select id="seconds" aria-label="Length"></select></label>
+    <button id="generate" class="main">Generate</button>
+  </div>
+  <p id="license" hidden><span id="notice"></span> <a id="terms" target="_blank" rel="noopener noreferrer">License</a></p>
+</form>
+
+<script>
+  const $ = id => document.getElementById(id);
+  // The sizes the models' makers recommend, by their pixels and their shape. An upright shape
+  // has its two sides the other way round.
+  const SIZES = {
+    image: {
+      '1 MP': {'1:1': [1024, 1024], '4:3': [1184, 896], '16:9': [1376, 768]},
+      '4 MP': {'1:1': [2048, 2048], '4:3': [2400, 1792], '16:9': [2752, 1536]},
+    },
+    video: {
+      '480p': {'1:1': [640, 640], '4:3': [736, 544], '16:9': [832, 480]},
+      '768p': {'1:1': [768, 768], '4:3': [1024, 768], '16:9': [1344, 768]},
+    },
+  };
+  const SHAPES = ['1:1', '4:3', '3:4', '16:9', '9:16'];
+  const LENGTHS = [3, 5, 10, 15];
+  // Kinds of a download's failure (hub.failure_kind), in the words of the app and of ComfyUI's page.
+  const TROUBLES = {
+    offline: 'Splash couldn’t reach Hugging Face. Check the internet connection, then try again.',
+    interrupted: 'The connection to Hugging Face dropped during the download. Check the internet connection, then try again.',
+    disk: 'The disk is full. Free some space, then try again.',
+  };
+  // What the server says of the models, those that are installed first (create.get_models).
+  let models = [];
+  // What was made since the page was opened, the newest first, with what is being made.
+  let items = [];
+  // What shows: one of these, one that `asks` whether its model may be downloaded before it is
+  // made, a `failure`, or nothing.
+  let shown = null;
+  // The one that is being made, and what stops it.
+  let running = null;
+  let controller = null;
+  // The picture to make the next one from: its File and a URL of it.
+  let picture = null;
+  // The shape that was picked; null for the picture's or the model's own.
+  let shape = null;
+
+  const kind = model => model.output_modalities[0];
+  const picked = () => models.find(model => model.id === $('model').value);
+  const amount = (bytes, digits = 1) => bytes >= 1e9 ? `${(bytes / 1e9).toFixed(digits)} GB` : bytes >= 1e6 ? `${Math.round(bytes / 1e6)} MB` : `${Math.ceil(bytes / 1e3)} KB`;
+
+  // Whether a model is to be installed for so many steps, and the bytes of that, which are none
+  // where another program has downloaded its files.
+  function lacking({model, steps}) {
+    const {generation, installed, download} = models.find(({id}) => id === model) ?? {};
+    if (!generation) return null;
+    const chosen = generation.steps.find(each => String(each.steps) === steps) ?? {installed, ...download};
+    return chosen.installed ? null : chosen;
+  }
+
+  // Its name, with its weights where it is installed in both.
+  function name({id, generation: {title, weights}}) {
+    return models.some(other => other.id !== id && other.generation.title === title) ? `${title} (${weights})` : title;
+  }
+
+  // What the browser keeps for this page, which some do for none.
+  function kept(storage, key, value) {
+    try {
+      if (value !== undefined) storage().setItem(key, value);
+      return storage().getItem(key);
+    } catch {
+      return null;
+    }
+  }
+  // The model used last, and the prompt until the tab is closed, as a page may be reloaded.
+  const used = id => kept(() => localStorage, 'splash-create-model', id);
+  const written = text => kept(() => sessionStorage, 'splash-create-prompt', text);
+
+  // Of some models the one to begin with: the one used last on this Mac, else one that needs no
+  // download, for images before videos, and the one with the least to compute by default, of
+  // which one that does not say its steps comes last.
+  function first(among = models) {
+    const work = ({generation: {size, steps}}) => size.split('x').reduce((width, height) => width * height) * (steps[0]?.steps ?? Infinity);
+    const near = ({installed, download}) => installed ? 0 : download.bytes ? 2 : 1;
+    return among.find(({id, installed}) => id === used() && installed)
+      ?? [...among].sort((one, other) => near(one) - near(other) || kind(one).localeCompare(kind(other)) || work(one) - work(other))[0];
+  }
+
+  function element(tag, properties, ...children) {
+    const made = Object.assign(document.createElement(tag), properties);
+    made.append(...children);
+    return made;
+  }
+
+  // Fills a menu with [value, title] choices, or hides it where there is none.
+  function offer(id, choices, chosen) {
+    $(id).replaceChildren(...choices.map(([value, textContent]) =>
+      element('option', {value, textContent})));
+    $(id).value = choices.some(([value]) => value === chosen) ? chosen : choices[0]?.[0];
+    $(id).parentElement.hidden = !choices.length;
+  }
+
+  // A size of a shape, no larger than the model makes it, each side a multiple of 32.
+  function sides(model, size, shape) {
+    const upright = ['3:4', '9:16'].includes(shape);
+    let [long, short] = SIZES[kind(model)][size][upright ? [...shape.split(':')].reverse().join(':') : shape];
+    while (long * short > model.generation.max_pixels) long -= 32;
+    return upright ? [short, long] : [long, short];
+  }
+
+  // The model that edits a picture where the picked one takes none.
+  const editor = () => first(models.filter(model => model.generation.picture?.field === 'image'));
+
+  // That of the picture once the browser has read it, which it cannot do with every one.
+  function nearestShape() {
+    const {naturalWidth, naturalHeight} = $('preview');
+    if (!naturalWidth) return null;
+    const distance = shape => {
+      const [across, down] = shape.split(':');
+      return Math.abs(Math.log(naturalWidth / naturalHeight * down / across));
+    };
+    return [...SHAPES].sort((one, other) => distance(one) - distance(other))[0];
+  }
+
+  // Shows what the picked model can be asked for: at first its own speed and size, then those
+  // picked for it.
+  function showModel({fresh = false} = {}) {
+    const model = picked();
+    const {installed, download, generation: {steps, size, picture: takes, license}} = model;
+    const video = kind(model) === 'video';
+    if (!takes) setPicture(null);
+    $('attach').title = takes?.required ? 'Add the picture to make it from'
+      : video ? 'Add the picture that the video starts from' : `Add a picture to edit${takes ? '' : `, with ${name(editor())}`}`;
+    $('prompt').placeholder = takes?.required ? 'Describe the video, and call the picture <Picture 1>'
+      : video ? 'Describe the video and its sound' : picture ? 'Say what to change, or describe the whole image' : 'Describe the image';
+    // What these steps take, beyond the size that the name of a model has that is not here.
+    const own = installed ? 0 : download.bytes;
+    offer('steps', steps.map(({steps, bytes}) => [String(steps), `${steps} steps${bytes > own
+      ? ` · ${amount(bytes - own)} ${own ? 'more' : 'to download'}` : ''}`]), fresh ? null : $('steps').value);
+    const sizes = Object.entries(SIZES[kind(model)]);
+    const [, ownShape] = sizes.flatMap(([name, shapes]) => Object.entries(shapes).map(([shape, sides]) => [name, shape, sides.join('x')]))
+      .find(([, , sides]) => sides === size);
+    // Unless a shape is picked, an edit has the shape and the size of its picture, and a video
+    // the shape that is nearest to its first frame's.
+    const edits = picture && !video;
+    offer('shape', [...(edits ? [['', 'As the picture']] : []), ...SHAPES.map(shape => [shape, shape])], shape ?? (edits ? '' : picture ? nearestShape() ?? ownShape : ownShape));
+    // The smallest first, for a first try: the models' own are larger, and take minutes.
+    offer('size', edits && !$('shape').value ? [] : sizes.map(([name], at) => [name, at ? `${name} · slower` : name]), fresh ? null : $('size').value);
+    offer('seconds', video ? LENGTHS.map(length => [String(length), `${length} s`]) : [], $('seconds').value || '3');
+    $('model').title = model.id;
+    $('license').hidden = installed && !license.limits_use;
+    $('notice').textContent = `${license.notice}.`;
+    $('terms').href = license.url;
+    update();
+  }
+
+  async function loadModels() {
+    try {
+      models = (await (await ask('create/models')).json()).data;
+    } catch (error) {
+      // What was made stays in view when the server has ended.
+      if (!models.length) fail(error);
+      return;
+    }
+    const groups = [
+      ['Images', model => model.installed && kind(model) === 'image'],
+      ['Videos', model => model.installed && kind(model) === 'video'],
+      ['To download', model => !model.installed],
+    ].map(([label, belongs]) => element('optgroup', {label}, ...models.filter(belongs).map(model => element('option',
+      {value: model.id, title: model.id, textContent: name(model) + (model.installed || !model.download.bytes ? '' : ` · ${amount(model.download.bytes)}`)}))));
+    // As it is now, which may have been picked while the server answered.
+    const before = $('model').value;
+    $('model').replaceChildren(...groups.filter(group => group.children.length));
+    const fresh = !models.some(({id}) => id === before);
+    // The model that the page was opened with, as the app has it picked.
+    const asked = new URLSearchParams(location.hash.slice(1)).get('model');
+    $('model').value = fresh ? (models.find(({id}) => id === asked) ?? first()).id : before;
+    const opened = $('form').hidden;
+    $('form').hidden = false;
+    showModel({fresh});
+    // The files may have come another way.
+    if (shown?.asks && !lacking(shown.fields)?.bytes) shown = items[0] ?? null;
+    render();
+    if (!opened) return;
+    $('prompt').value = written() ?? '';
+    fit();
+    $('prompt').focus();
+  }
+
+  // Why a request got no answer, or no whole one: a stop, or that the server has ended.
+  function unanswered(error) {
+    throw error.name === 'AbortError' ? error : new Error('Splash does not answer. Start it again with splash create');
+  }
+
+  async function ask(path, options) {
+    const response = await fetch(path, options).catch(unanswered);
+    if (response.ok) return response;
+    if (response.status === 413) throw new Error('The picture is too large. Save it in a smaller size and add that.');
+    const {error} = await response.json().catch(() => null) ?? {};
+    throw Object.assign(new Error(error?.message || response.statusText), {code: error?.code});
+  }
+
+  function look(at) {
+    shown = at ?? null;
+    render();
+  }
+
+  const fail = ({code, message}) => look({failure: TROUBLES[code] ?? message[0].toUpperCase() + message.slice(1)});
+
+  const ready = () => Boolean(picked() && $('prompt').value.trim() && (picture || !picked().generation.picture?.required));
+
+  // Makes what the form asks for, or asks first whether what that lacks may be downloaded.
+  function submit() {
+    if (!ready()) return;
+    const model = picked();
+    // By the names of the API.
+    const fields = {model: model.id, prompt: $('prompt').value.trim()};
+    if ($('steps').value) fields.steps = $('steps').value;
+    if ($('shape').value) fields.size = sides(model, $('size').value, $('shape').value).join('x');
+    if (kind(model) === 'video') fields.seconds = $('seconds').value;
+    if (picture) fields[model.generation.picture.field] = picture.file;
+    const lacks = lacking(fields);
+    if (!lacks?.bytes) return generate({kind: kind(model), fields, lacks});
+    look({kind: kind(model), fields, lacks, asks: true});
+    $('question').focus();
+  }
+
+  function showQuestion({fields, refused}) {
+    const model = models.find(({id}) => id === fields.model);
+    const {room, accept} = model.download;
+    const {bytes} = lacking(fields);
+    $('question-title').textContent = `Download ${amount(bytes)} first?`;
+    $('question-text').textContent = model.installed || !model.download.bytes ? `${name(model)} needs more files to make it in ${fields.steps} steps.`
+      : `${name(model)}, the model that makes it, is not on this Mac yet.`;
+    $('gated').hidden = !accept;
+    if (accept) $('gated-page').href = accept;
+    $('refused').hidden = !refused;
+    $('fetch-now').disabled = bytes > room;
+    $('room').hidden = bytes <= room;
+    $('room').textContent = `The disk has room for ${amount(room)} only. Make room for the rest first.`;
+  }
+
+  // What the form asks for has changed, and with it the question.
+  function withdraw() {
+    if (shown?.asks) look(items[0]);
+  }
+
+  async function generate({kind, fields, lacks}) {
+    used(fields.model);
+    const button = element('button', {type: 'button', title: fields.prompt}, element('span', {className: 'waiting'}));
+    const item = {kind, fields, lacks, button, state: {}, began: Date.now()};
+    button.addEventListener('click', () => look(item));
+    items.unshift(item);
+    running = item;
+    controller = new AbortController();
+    const clock = setInterval(renderProgress, 1000);
+    look(item);
+    const body = new FormData();
+    for (const [name, value] of Object.entries({...fields, stream: 'true'})) body.append(name, value);
+    try {
+      if (lacks) await fetchModel(item, controller.signal);
+      item.lacks = null;
+      const made = await (kind === 'video' ? makeVideo : makeImage)(item, body, controller.signal);
+      const url = URL.createObjectURL(made.blob);
+      Object.assign(item, {url, blob: made.blob, seed: made.seed, size: made.size, took: made.made_in});
+      button.replaceChildren(kind === 'video' ? element('video', {src: url, muted: true}) : element('img', {src: url, alt: ''}));
+      running = null;
+      say(`The ${kind} is ready`);
+    } catch (error) {
+      running = null;
+      items = items.filter(each => each !== item);
+      if (error.code === 'gated') look({kind, fields, lacks, asks: true, refused: true});
+      else if (error.name !== 'AbortError') fail(error);
+      else {
+        say('Stopped');
+        if (shown === item) shown = items[0] ?? null;
+      }
+    } finally {
+      clearInterval(clock);
+      render();
+    }
+  }
+
+  // An image is in the last event of the request that asks for it.
+  async function makeImage(item, body, signal) {
+    const made = await follow(item, `v1/images/${item.fields.image ? 'edits' : 'generations'}`, {body, signal});
+    const bytes = Uint8Array.from(atob(made.b64_json), character => character.charCodeAt(0));
+    return {...made, blob: new Blob([bytes], {type: 'image/png'})};
+  }
+
+  // Has the server download what the model lacks, after which its own time begins.
+  async function fetchModel(item, signal) {
+    const {model, steps} = item.fields;
+    const body = JSON.stringify({model, steps: steps && Number(steps)});
+    try {
+      await follow(item, 'create/fetch', {headers: {'Content-Type': 'application/json'}, body, signal});
+    } finally {
+      // Of a download that ended before, some files are here too.
+      loadModels();
+    }
+    Object.assign(item, {state: {}, began: Date.now()});
+    renderProgress();
+  }
+
+  // A video is a job of the server's, which goes from there once the page has it.
+  async function makeVideo(item, body, signal) {
+    const made = await follow(item, 'v1/videos', {body, signal});
+    const job = `v1/videos/${made.id}`;
+    try {
+      return {...made, blob: await (await ask(`${job}/content`, {signal})).blob()};
+    } finally {
+      fetch(job, {method: 'DELETE', keepalive: true}).catch(() => {});
+    }
+  }
+
+  // Asks for an image, a video or a download and shows how far it is, to the event that says it
+  // is there. The server goes on for as long as this request is open, which ends with the page.
+  async function follow(item, path, options) {
+    const response = await ask(path, {method: 'POST', ...options});
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = '';
+    while (true) {
+      const {value, done} = await reader.read().catch(unanswered);
+      if (done) throw new Error('The server ended before this was done');
+      buffer += decoder.decode(value, {stream: true});
+      const events = buffer.split('\n\n');
+      buffer = events.pop();
+      for (const event of events) {
+        const data = event.split('\n').find(line => line.startsWith('data: '));
+        if (!data) continue;
+        const state = JSON.parse(data.slice(6));
+        if (state.error) throw Object.assign(new Error(state.error.message), {code: state.error.code});
+        if (state.type.endsWith('.completed')) return state;
+        if (state.done !== item.state.done) item.moved = Date.now();
+        if (state.done && !item.from) item.from = {done: state.done, at: Date.now()};
+        item.state = state;
+        renderProgress();
+      }
+    }
+  }
+
+  function doing({began, state: {status, stage, step, steps, total}}) {
+    // Each waits for a moment, until its turn is found to have come.
+    if (status === 'queued' && Date.now() - began > 1500) return 'Waiting for another one to be made';
+    if (step) return `Step ${step} of ${steps}`;
+    if (stage === 'fetch' && !total) return 'Preparing the model';
+    return {fetch: 'Downloading', read: 'Reading the picture', text: 'Reading the prompt', denoise: 'Making it',
+      decode: 'Decoding', write: 'Writing'}[stage] ?? 'Starting';
+  }
+
+  function duration(seconds) {
+    if (seconds < 60) return `${seconds < 10 ? Math.round(seconds * 10) / 10 : Math.round(seconds)} s`;
+    return `${Math.floor(Math.round(seconds) / 60)} min ${Math.round(seconds) % 60} s`;
+  }
+
+  // Each once, though it is found again and again.
+  function say(words) {
+    if ($('said').textContent !== words) $('said').textContent = words;
+  }
+
+  function renderProgress() {
+    if (!running || shown !== running) return;
+    $('doing').textContent = doing(running);
+    $('progress').value = running.state.progress ?? 0;
+    $('elapsed').textContent = running.state.stage === 'fetch' ? fetched(running)
+      : duration(Math.floor((Date.now() - running.began) / 1000));
+    say(doing(running));
+  }
+
+  // How much of a download is here, and how long the rest takes or that nothing comes.
+  function fetched({state: {done, total}, from, moved}) {
+    if (!total) return '';
+    const words = `${amount(done, 2)} of ${amount(total)}`;
+    const still = (Date.now() - moved) / 1000;
+    if (still >= 30) return `${words} · no progress for ${duration(Math.floor(still / 10) * 10)}`;
+    const passed = from ? (Date.now() - from.at) / 1000 : 0;
+    if (passed < 10 || done === from.done) return words;
+    const left = passed * (total - done) / (done - from.done) / 60;
+    return `${words} · about ${left < 1.5 ? '1 min' : left < 90 ? `${Math.round(left)} min` : `${Math.round(left / 6) / 10} h`} left`;
+  }
+
+  function render() {
+    const view = !shown ? 'idle' : shown.failure ? 'failed' : shown.asks ? 'question' : shown === running ? 'busy' : 'result';
+    for (const id of ['idle', 'question', 'busy', 'failed', 'result']) $(id).hidden = id !== view;
+    document.body.classList.toggle('empty', view === 'idle');
+    if (view === 'failed') $('failed').textContent = shown.failure;
+    if (view === 'question') showQuestion(shown);
+    renderProgress();
+    if (view === 'result') showResult(shown);
+    if (view !== 'result' || shown.kind !== 'video') $('video').pause();
+    // Each button stays where it is: a new one would take the place of one that is pressed or has
+    // the keyboard.
+    const strip = $('strip'), listed = items.some(item => item !== shown) ? items : [];
+    for (const button of [...strip.children]) if (!listed.some(item => item.button === button)) button.remove();
+    listed.forEach((item, index) => {
+      if (strip.children[index] !== item.button) strip.insertBefore(item.button, strip.children[index] ?? null);
+      item.button.setAttribute('aria-label', `${item === running ? 'Being made' : 'Show'}: ${item.fields.prompt}`);
+      item.button.setAttribute('aria-current', String(item === shown));
+    });
+    update();
+  }
+
+  function showResult({kind, fields, url, seed, size, took, began}) {
+    for (const id of ['image', 'video']) $(id).hidden = id !== kind;
+    if ($(kind).src !== url) $(kind).src = url;
+    $('image').alt = fields.prompt;
+    $('about').textContent = [size.replace('x', ' × '), fields.seconds && `${fields.seconds} s long`,
+      fields.steps && `${fields.steps} steps`, `made in ${duration(took)}`, `seed ${seed}`].filter(Boolean).join(' · ');
+    const time = new Date(began).toLocaleString('sv').replace(/[-:]/g, '').replace(' ', '-');
+    $('download').href = url;
+    $('download').download = `splash-${time}.${kind === 'video' ? 'mp4' : 'png'}`;
+  }
+
+  function fit() {
+    $('prompt').style.height = 'auto';
+    $('prompt').style.height = `${$('prompt').scrollHeight}px`;
+    update();
+  }
+
+  function update() {
+    $('generate').textContent = running ? 'Stop' : 'Generate';
+    $('generate').disabled = !running && !ready();
+    $('again').disabled = Boolean(running);
+  }
+
+  function setPicture(file) {
+    if (!file && !picture) return;
+    withdraw();
+    if (picture) URL.revokeObjectURL(picture.url);
+    picture = file && {file, url: URL.createObjectURL(file)};
+    $('picture').hidden = !picture;
+    if (picture) Object.assign($('preview'), {src: picture.url, alt: file.name, title: file.name});
+  }
+
+  function addPicture(files) {
+    const file = [...files].find(file => file.type.startsWith('image/'));
+    if (!file || !picked()) return false;
+    const fresh = !picked().generation.picture;
+    if (fresh) $('model').value = editor().id;
+    setPicture(file);
+    shape = null;
+    showModel({fresh});
+    $('prompt').focus();
+    return true;
+  }
+
+  $('form').addEventListener('submit', event => {
+    event.preventDefault();
+    if (running) controller.abort();
+    else submit();
+  });
+  // The second click of a double one is not meant for the Stop that stands there by then.
+  $('generate').addEventListener('click', event => {
+    if (event.detail > 1) event.preventDefault();
+  });
+  $('again').addEventListener('click', () => generate(shown));
+  $('fetch-now').addEventListener('click', () => generate(shown));
+  $('not-now').addEventListener('click', () => {
+    withdraw();
+    $('prompt').focus();
+  });
+  $('form').addEventListener('input', withdraw);
+  $('model').addEventListener('change', () => showModel({fresh: true}));
+  $('shape').addEventListener('change', () => {
+    shape = $('shape').value || null;
+    showModel();
+  });
+  $('attach').addEventListener('click', () => $('file').click());
+  $('file').addEventListener('change', () => {
+    addPicture($('file').files);
+    $('file').value = '';
+  });
+  $('remove').addEventListener('click', () => {
+    setPicture(null);
+    shape = null;
+    showModel();
+    $('prompt').focus();
+  });
+  $('preview').addEventListener('load', () => showModel());
+  $('prompt').addEventListener('input', () => {
+    written($('prompt').value);
+    fit();
+  });
+  $('prompt').addEventListener('keydown', event => {
+    // Safari can end composition before the confirming Enter keydown.
+    if (event.isComposing || event.keyCode === 229 || event.key !== 'Enter' || event.shiftKey) return;
+    event.preventDefault();
+    if (!running) submit();
+  });
+  $('prompt').addEventListener('paste', event => {
+    // What has text too is pasted as that beside it.
+    if (addPicture(event.clipboardData.files) && !event.clipboardData.getData('text/plain')) event.preventDefault();
+  });
+  // An image that was made can be dragged onto the form too. Text goes where the browser puts it.
+  let dragged = null;
+  $('image').addEventListener('dragstart', () => { dragged = shown; });
+  $('image').addEventListener('dragend', () => { dragged = null; });
+  const drags = event => dragged || event.dataTransfer.types.includes('Files');
+  document.addEventListener('dragover', event => {
+    if (!drags(event)) return;
+    event.preventDefault();
+    $('form').classList.add('dragging');
+  });
+  document.addEventListener('dragleave', () => $('form').classList.remove('dragging'));
+  document.addEventListener('drop', event => {
+    if (!drags(event)) return;
+    event.preventDefault();
+    $('form').classList.remove('dragging');
+    const files = dragged ? [new File([dragged.blob], $('download').download, {type: 'image/png'})] : event.dataTransfer.files;
+    const [file] = files;
+    if (!addPicture(files) && file) fail(new Error(`There is no picture in ${file.name}`));
+  });
+  // A model may have been installed meanwhile.
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden && !running) loadModels();
+  });
+  // The browser asks before it leaves a page that makes something.
+  addEventListener('beforeunload', event => {
+    if (running) event.preventDefault();
+  });
+  // A page that is left may come back as it was, with its requests ended.
+  addEventListener('pagehide', () => controller?.abort());
+  for (const choice of document.querySelectorAll('.choice')) {
+    choice.insertAdjacentHTML('beforeend', '<svg viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m3 4.5 3 3 3-3"/></svg>');
+  }
+  loadModels();
+</script>
+</html>

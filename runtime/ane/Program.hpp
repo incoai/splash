@@ -3,6 +3,7 @@
 #include "AwakeClock.hpp"
 #include "metal/MetalBackend.hpp"
 
+#include <chrono>
 #include <cstdint>
 #include <filesystem>
 #include <functional>
@@ -24,6 +25,10 @@ struct Surface final {
 
   [[nodiscard]] static Surface create(metal::MetalBackend &backend, uint32_t rows, uint32_t width,
                                       Element element);
+  // One over the start of a Shared buffer's memory, which holds such rows
+  // already, without a copy. Throws if macOS does not lay it there, as over
+  // memory that does not start a page. It keeps the buffer.
+  [[nodiscard]] static Surface over(const metal::MetalBuffer &memory, uint32_t rows, uint32_t width, Element element);
   // The bytes of a row, and the whole pages such a surface takes.
   [[nodiscard]] static uint32_t rowBytes(uint32_t width, Element element) noexcept;
   [[nodiscard]] static uint64_t bytes(uint32_t rows, uint32_t width, Element element) noexcept;
@@ -46,6 +51,18 @@ struct Surface final {
 // BLOBFILE(path = string("@model_path/weights.bin"), offset = kConstantOffset).
 inline constexpr uint64_t kConstantOffset = 64;
 [[nodiscard]] std::vector<uint8_t> constantBlob(std::span<const _Float16> values);
+
+// Parts of a program's MIL. An fp16 constant is written exactly: MIL rounds it to
+// the nearest one.
+[[nodiscard]] std::string fp16(double value);
+// The dimensions of `rows` rows of `width` values.
+[[nodiscard]] std::string dimensions(uint64_t rows, uint64_t width);
+// `rotation`, the constant tensor: for each block of so many channels a matrix.
+[[nodiscard]] std::string rotationConstant(uint32_t channels, uint32_t block);
+// `to`, the channels of `from` multiplied by it, block by block, both fp16
+// [1, channels, 1, width].
+[[nodiscard]] std::string rotationProduct(const std::string &to, const std::string &from, uint32_t channels,
+                                          uint32_t block, uint32_t width);
 
 // splash-ane in the per-user cache directory, where programs keep their
 // sources and recall() keeps what remember() wrote. Throws if macOS names no
@@ -86,13 +103,31 @@ public:
 // object it does not return and an Objective-C exception it raises.
 class Program final {
 public:
+  // The widest dimension of a function that every Neural Engine compiles: some
+  // compilers refuse one past 16,384. An M3 Max's on macOS 27.2.1 compiles an
+  // int8 [1, 1, N, K] weight dequantized and multiplied at N = 16,384 and
+  // refuses N = 16,385 for K of 128, 512 and 2,560, and refuses every function
+  // of 16,896 channels, which compile once cut to 16,384 (#1062); an M6's on
+  // macOS 27.0 compiles them.
+  static constexpr uint32_t kWidest = 16384;
+  // The most evaluations the client holds in flight for a program (its queue
+  // depth, macOS 26.5 and 27.0). A command that queues more as the GPU starts
+  // it would wait 10 s on its client and fail.
+  static constexpr uint32_t kMostInFlight = 127;
+  // The longest cold compile measured, the M6's of the language models' program
+  // of 13 functions at 26 units, and how long the service may take to compile
+  // and load one: four times that, so that a busy Mac still finishes and only a
+  // service that stopped answering runs out of it.
+  static constexpr auto kLongestCompile = std::chrono::seconds(52), kCompileLimit = std::chrono::seconds(210);
+
   // How long a caller waits for the service to compile, load or unload a
   // program, and what it asks between the slices of that wait: true ends the
   // wait with Interrupted, the limit with "the Neural Engine did not answer
-  // within N s". The service's work for every Program in the process runs in
-  // turn on one queue, so a wait also covers the work queued before it. Work
-  // whose caller stopped waiting runs to its end, and a program whose
-  // constructor gave up on it is unloaded then.
+  // within N s", or while another process has the program compiled with "the
+  // Neural Engine's program was not compiled within N s". The service's work for
+  // every Program in the process runs in turn on one queue, so a wait also covers
+  // the work queued before it. Work whose caller stopped waiting runs to its end,
+  // and a program whose constructor gave up on it is unloaded then.
   struct Limits final {
     AwakeClock::duration limit;
     std::function<bool()> interrupted;
@@ -101,8 +136,9 @@ public:
   // `weights` is the blob file the program's constants name. The source and
   // the blob stay in a directory of `cache` named by their hash, the service's
   // key for the compiled program, so that later processes load it without
-  // compiling it again. Compiles the program unless the service holds it, and
-  // loads it, under `limits`.
+  // compiling it again. Compiles the program unless the service holds it, or still
+  // compiles it for another process, which may have ended, and loads it, under
+  // `limits`.
   Program(std::string_view mil, std::span<const uint8_t> weights, Limits limits,
           const std::filesystem::path &cache = cacheDirectory());
   // Unloads the program as unload() does, without throwing: an unload whose
@@ -113,8 +149,10 @@ public:
 
   // The procedure of the function named `function`.
   [[nodiscard]] uint32_t procedure(std::string_view function) const;
-  // A procedure's input names in the order bind() takes their surfaces.
+  // A procedure's input and output names, each in the order bind() takes their
+  // surfaces.
   [[nodiscard]] const std::vector<std::string> &inputs(uint32_t procedure) const;
+  [[nodiscard]] const std::vector<std::string> &outputs(uint32_t procedure) const;
 
   // A procedure over fixed surfaces as the service takes an evaluation of it:
   // the service's objects for the surfaces and the indices of their symbols.
@@ -126,9 +164,10 @@ public:
     std::shared_ptr<const State> state_;
     friend class Program;
   };
-  // `procedure` over `inputs`, in the order inputs() names them, and `output`.
-  // Throws if their count is not the procedure's.
-  [[nodiscard]] Binding bind(uint32_t procedure, std::span<const Surface> inputs, const Surface &output) const;
+  // `procedure` over `inputs` and `outputs`, in the order inputs() and
+  // outputs() name them. Throws if their counts are not the procedure's.
+  [[nodiscard]] Binding bind(uint32_t procedure, std::span<const Surface> inputs,
+                             std::span<const Surface> outputs) const;
 
   // Queues one evaluation of `binding` that starts once `event` reaches
   // `wait` and raises it to `signal` when done. Throws if this program did

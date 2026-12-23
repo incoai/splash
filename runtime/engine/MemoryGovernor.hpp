@@ -1,5 +1,6 @@
 #pragma once
 
+#include "HostMemory.hpp"
 #include "engine/MemoryLedger.hpp"
 #include "engine/ReclaimClass.hpp"
 #include "metal/MetalBackend.hpp"
@@ -18,36 +19,9 @@ namespace splash::engine {
 struct EngineConfig;
 struct EngineMemoryBreakdown;
 
-struct HostMemoryPages {
-  // Mach's free_count, which includes the speculative pages.
-  uint64_t free = 0;
-  uint64_t speculative = 0;
-  uint64_t fileBacked = 0;
-  uint64_t purgeable = 0;
-  // Anonymous pages outside the compressor, and the compressor's own pages
-  // and the pages it holds, whose ratio is what compressing them saves.
-  uint64_t anonymous = 0;
-  uint64_t compressor = 0;
-  uint64_t compressed = 0;
-};
+using splash::HostMemory;
 
-// What macOS can hand out without swapping, two ways. Both count the free
-// pages and the pageable file-backed and purgeable pages, active or
-// inactive; memory in no VM queue (the firmware carve-out, tag storage) is
-// never counted. With compression, available adds what compressing the
-// anonymous pages frees at the compressor's present ratio, at most 2:1
-// (2:1 also while the compressor holds nothing): what memory a request needs
-// may take, other applications paying with compression. spare adds half of
-// that credit (at most a quarter of the anonymous pages): what memory no
-// request needs, the cache, may take, other applications paying half as much.
-struct HostMemory final {
-  uint64_t available = 0;
-  uint64_t spare = 0;
-};
-[[nodiscard]] HostMemory estimateHostMemory(const HostMemoryPages &pages,
-                                            uint64_t pageSize,
-                                            bool compression) noexcept;
-// The live estimate, counting compression unless macOS reports critical
+// The live estimate of what macOS can hand out, counting compression unless macOS reports critical
 // memory pressure (or none), so a Mac that uses its compressor as designed
 // keeps serving: the credit shrinks as the anonymous pages it counts are
 // compressed, and under critical pressure only the pages macOS can hand out

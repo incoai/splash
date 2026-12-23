@@ -25,11 +25,14 @@ import importlib.util
 import json
 import os
 import shutil
+import signal
 import stat
+import subprocess
 import sys
 import tempfile
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, suppress
 from pathlib import Path
 
@@ -113,35 +116,74 @@ LOG_PROGRESS_SECONDS = 30
 # takes to reach that caller (_interruptible).
 INTERRUPT_INTERVAL = 0.1
 
-# Whether Repository.download reports its progress as JSON lines on stdout,
-# for a front end (report_json_progress).
+# Whether Repository.download reports its progress as JSON lines, for a front
+# end (report_json_progress), and the stream they go to: stdout where None.
 json_progress = False
+json_output = None
 
 
-def report_json_progress():
+def report_json_progress(output=None):
     """Have every download report its progress as JSON lines on stdout
     (_download_progress), as `install/models.py ... prepare --json-progress`
-    asks, and huggingface_hub draw no progress bars: their carriage returns
-    would run into those lines and the installer's own."""
-    global json_progress
+    asks, or on output, as `splash generate --json` has them, whose installer
+    prints to stderr; and huggingface_hub draw no progress bars: their
+    carriage returns would run into those lines and the installer's own."""
+    global json_progress, json_output
     from huggingface_hub.utils import disable_progress_bars
 
     disable_progress_bars()
-    json_progress = True
+    json_progress, json_output = True, output
 
 
 def token():
-    """The token Hub requests carry: HF_TOKEN, else the saved `hf auth login`."""
+    """The token Hub requests carry: HF_TOKEN, else the saved `hf auth login`;
+    None to an endpoint that gets none (insecure_endpoint)."""
     from huggingface_hub import get_token
 
+    if insecure_endpoint():
+        return None
     return os.environ.get("HF_TOKEN") or get_token()
+
+
+def insecure_endpoint() -> str | None:
+    """HF_ENDPOINT where a token sent there could be read on the way: it is on
+    another computer, and not https; None for any other."""
+    from urllib.parse import urlsplit
+
+    endpoint = os.environ.get("HF_ENDPOINT", "")
+    url = urlsplit(endpoint)
+    if not endpoint or url.scheme == "https" or url.hostname in DIRECT_HOSTS:
+        return None
+    return endpoint
+
+
+def withhold_token():
+    """Have huggingface_hub, which adds the token to its requests by itself, add
+    none where HF_ENDPOINT gets none (insecure_endpoint)."""
+    from huggingface_hub import constants
+
+    if insecure_endpoint():
+        constants.HF_HUB_DISABLE_IMPLICIT_TOKEN = True
 
 
 def reason(error) -> str:
     """The Hub's reason for error on one line, with the configured token
-    redacted and, for denied access, how to authenticate."""
-    from huggingface_hub.errors import HfHubHTTPError
+    redacted and, for denied access, how to authenticate; of a gated repository
+    what its reader has to do."""
+    from huggingface_hub.errors import GatedRepoError, HfHubHTTPError
 
+    endpoint = insecure_endpoint()
+    withheld = (
+        f"; HF_ENDPOINT, {endpoint}, is not https, so it gets no token"
+        if endpoint
+        else ""
+    )
+    if isinstance(error, GatedRepoError):
+        return (
+            f"its license has to be accepted first: open {_page(error)}, sign in to Hugging "
+            "Face and accept it there, then run 'hf auth login', or set HF_TOKEN, "
+            f"with a token of the same account that may read gated repositories{withheld}"
+        )
     message = " ".join(str(error).split()) or type(error).__name__
     if secret := token():
         message = message.replace(secret, "[redacted]")
@@ -152,8 +194,33 @@ def reason(error) -> str:
     ):
         message += (
             "; set HF_TOKEN or run 'hf auth login' with access to this repository"
+            + withheld
         )
     return message
+
+
+def _page(error) -> str:
+    """The page of the repository that a GatedRepoError refused: on Hugging Face,
+    where its license is accepted, whichever HF_ENDPOINT refused it."""
+    # /OWNER/NAME/resolve/... or /api/models/OWNER/NAME...
+    path = error.response.url.path.removeprefix("/api/models")
+    return "https://huggingface.co/" + "/".join(path.split("/")[1:3])
+
+
+def failure_details(error) -> dict:
+    """What the app words a refusal of access by beside its kind
+    (models.ModelError.details): the Hub's status, and whether a token went
+    with the request: with none no account is signed in, and with one 401 is a
+    token the Hub does not know; and of a gated repository the page its license
+    is accepted on."""
+    from huggingface_hub.errors import GatedRepoError
+
+    if failure_kind(error) not in ("auth", "gated"):
+        return {}
+    details = {"status": error.response.status_code, "signed_in": bool(token())}
+    if isinstance(error, GatedRepoError):
+        details["page"] = _page(error)
+    return details
 
 
 def failure_kind(error) -> str | None:
@@ -165,9 +232,9 @@ def failure_kind(error) -> str | None:
     _require_room gives, as a disk can fill after that check, which counts
     the purgeable space macOS frees only as it is needed); None for any
     other, which the app shows by its message, such as a revision or file
-    the repository lacks. A gated repository is access denied, though
-    huggingface_hub refuses it as a RepositoryNotFoundError
-    (GatedRepoError)."""
+    the repository lacks. A gated repository, which huggingface_hub refuses
+    as a RepositoryNotFoundError (GatedRepoError), is "gated": the app
+    leads to its page and to signing in (failure_details)."""
     import httpx
     from huggingface_hub.errors import (
         GatedRepoError,
@@ -182,7 +249,7 @@ def failure_kind(error) -> str | None:
         else None
     )
     if isinstance(error, GatedRepoError):
-        return "auth"
+        return "gated"
     if isinstance(error, RepositoryNotFoundError):
         return "not_found"
     if status in (401, 403):
@@ -216,7 +283,9 @@ def as_model_errors(context: str):
         yield
     except network_errors() as error:
         raise models.ModelError(
-            f"{context}: {reason(error)}", kind=failure_kind(error)
+            f"{context}: {reason(error)}",
+            kind=failure_kind(error),
+            details=failure_details(error),
         ) from error
 
 
@@ -532,17 +601,17 @@ def release(entries, kept, owners, *, keep_shared=False) -> int:
     assemblies link, compared as entries, not as the blobs they name; then
     the blobs the entries removed named, once no entry left in any snapshot
     of their repository names them; then the references to a snapshot that
-    went, and what empties: an entry's folders up to its snapshot, and the
-    Hub's folders of a repository whose snapshots and blobs are empty, with
-    the repository's own unless something else lies in it. A snapshot an
-    installation of another models root pins (a pin whose owner is not in
-    owners and did not go: _pinned_elsewhere) keeps every entry. A pin of a
-    component subfolder keeps its entries. The files the installations of
-    the other models roots this account knows link are among kept, pinned
-    or not (assembly.collect_garbage). With keep_shared, as an update asks,
-    so does one another tool has downloaded into (_holds_others), which may
-    use the rest, and nobody asked for them to go as a deletion does.
-    Nothing else is touched: no
+    went and the Hub's listing of it, and what empties: an entry's folders up
+    to its snapshot, and the Hub's folders of a repository whose snapshots and
+    blobs are empty, with the repository's own unless something else lies in
+    it. A snapshot an installation of another models root pins (a pin whose
+    owner is not in owners and did not go: _pinned_elsewhere) keeps every
+    entry. A pin of a component subfolder keeps its entries. The files the
+    installations of the other models roots this account knows link are among
+    kept, pinned or not (assembly.collect_garbage). With keep_shared, as an
+    update asks, so does one another tool has downloaded into (_holds_others),
+    which may use the rest, and nobody asked for them to go as a deletion
+    does. Nothing else is touched: no
     entry or blob the assembly did not link, such as another tool's download
     of the same commit or a download under way, and no partial .incomplete
     file. It only frees space: a failure is a warning (models.freeing), and
@@ -634,16 +703,18 @@ def _holds_others(snapshot, entries, kept):
 def _remove_references(folder, commit):
     """Remove the references that name commit, whose snapshot went: the Hub's
     cache scan refuses a repository with a reference to a missing commit,
-    which would hide the commits it still holds."""
+    which would hide the commits it still holds. And the listing of commit's
+    files huggingface_hub keeps as it downloads a snapshot."""
     for ref in (folder / "refs").rglob("*"):
         if ref.is_file() and ref.read_bytes().strip() == commit.encode():
             ref.unlink()
+    (folder / "trees" / f"{commit}.json").unlink(missing_ok=True)
 
 
 def _remove_repository(folder):
     """Remove the folders the Hub cache keeps of a repository, then its own,
     unless something else, a user's file or another tool's, lies in it."""
-    for name in ("snapshots", "blobs", "refs", ".no_exist"):
+    for name in ("snapshots", "blobs", "refs", "trees", ".no_exist"):
         if (folder / name).exists():
             shutil.rmtree(folder / name)
     with suppress(OSError):
@@ -758,6 +829,7 @@ class Repository:
         sizes=None,
         unreachable_reason=None,
         unreachable_kind=None,
+        unreachable_details=None,
         default_branch=False,
     ):
         self.name, self.revision, self.files = name, revision, files
@@ -769,10 +841,11 @@ class Repository:
         # Hub filename -> (bytes, blob ID), to report what a download fetches.
         self.sizes = sizes or {}
         # Why the Hub did not resolve this source, when its cached snapshot
-        # stands in, and that failure's class (failure_kind); None when no
-        # stand-in was needed.
+        # stands in, that failure's class (failure_kind) and what the app
+        # words it by (failure_details); None when no stand-in was needed.
         self.unreachable_reason = unreachable_reason
         self.unreachable_kind = unreachable_kind
+        self.unreachable_details = unreachable_details
 
     @property
     def listed(self):
@@ -796,7 +869,14 @@ class Repository:
 
     @classmethod
     def cached(
-        cls, name, commit, path=None, *, unreachable_reason=None, unreachable_kind=None
+        cls,
+        name,
+        commit,
+        path=None,
+        *,
+        unreachable_reason=None,
+        unreachable_kind=None,
+        unreachable_details=None,
     ):
         """name at commit from its snapshot folder in a Hub cache, path, by
         default HF_HUB_CACHE's, without the Hub; only the files downloaded
@@ -812,6 +892,7 @@ class Repository:
             paths,
             unreachable_reason=unreachable_reason,
             unreachable_kind=unreachable_kind,
+            unreachable_details=unreachable_details,
         )
 
     @classmethod
@@ -824,6 +905,7 @@ class Repository:
         installed=None,
         unreachable=None,
         unreachable_kind=None,
+        unreachable_details=None,
     ):
         """name at the commit revision names now; this decides whether the
         Hub is asked.
@@ -837,11 +919,13 @@ class Repository:
         revision; a default branch's commit is recorded here where it is
         installed, else once a download of it ends (_record_default_branch).
         When the Hub cannot answer, installed stands in the same way, with
-        unreachable_reason and its class (unreachable_kind, failure_kind);
+        unreachable_reason, its class (unreachable_kind, failure_kind) and
+        what the app words it by (unreachable_details, failure_details);
         without it, a cached snapshot does
-        (_cached_commits); without either, the ModelError carries that class
-        for the app. unreachable and unreachable_kind, from another repository
-        this start, stand for the Hub's answer without a request. A different
+        (_cached_commits); without either, the ModelError carries both for the
+        app. unreachable, unreachable_kind and unreachable_details, from
+        another repository this start, stand for the Hub's answer without a
+        request. A different
         revision is never substituted here; offline, a default branch's GGUF
         variant the recorded snapshot lacks may be taken from another
         (upstream._cached_holding)."""
@@ -854,18 +938,21 @@ class Repository:
             constants.HF_HUB_OFFLINE or models.is_hex_digest(revision, 40)
         ):
             return cls(name, installed, frozenset())
+        details = None
         if constants.HF_HUB_OFFLINE:
             # Not a network failure: the reason, which the app shows as it
             # is, names the setting.
             why, kind = "HF_HUB_OFFLINE is set", None
         elif unreachable:
-            why, kind = unreachable, unreachable_kind
+            why, kind, details = unreachable, unreachable_kind, unreachable_details
         else:
             # Only a request needs the client and the Hub's API: an offline
             # or pinned start of an installed model imports neither (httpx
             # alone took 67 ms of that start's 0.14 s). The clients take the
             # system's proxy from the environment (take_system_proxy).
             take_system_proxy()
+            # Every other request follows this one.
+            withhold_token()
             from huggingface_hub import HfApi
 
             try:
@@ -874,6 +961,7 @@ class Repository:
                 )
             except network_errors() as error:
                 why, kind = reason(error), failure_kind(error)
+                details = failure_details(error)
             else:
                 if not models.is_hex_digest(info.sha, 40):
                     raise models.ModelError(
@@ -902,12 +990,17 @@ class Repository:
                 frozenset(),
                 unreachable_reason=why,
                 unreachable_kind=kind,
+                unreachable_details=details,
             )
         commits = _cached_commits(name, revision, installation)
         for commit in commits:
             if snapshot(name, commit).is_dir():
                 return cls.cached(
-                    name, commit, unreachable_reason=why, unreachable_kind=kind
+                    name,
+                    commit,
+                    unreachable_reason=why,
+                    unreachable_kind=kind,
+                    unreachable_details=details,
                 )
         branch = revision or "the default branch"
         if commits:
@@ -919,10 +1012,19 @@ class Repository:
             )
         else:
             cache = f"the Hub cache records no commit for {branch}"
-        raise models.ModelError(f"cannot resolve {name}: {why}; {cache}", kind=kind)
+        raise models.ModelError(
+            f"cannot resolve {name}: {why}; {cache}", kind=kind, details=details
+        )
 
     def _require(self, name):
         if name not in self.files:
+            if self.unreachable_reason:
+                raise models.ModelError(
+                    f"could not reach the Hub ({self.unreachable_reason}), and "
+                    f"the Hub cache lacks {name} of {self.name}",
+                    kind=self.unreachable_kind,
+                    details=self.unreachable_details,
+                )
             raise models.ModelError(f"missing {name} in {self.name}")
         if not models.is_safe_path(name):
             raise models.ModelError(f"unsupported file name in {self.name}: {name}")
@@ -933,6 +1035,7 @@ class Repository:
             return self.paths[name]
         from huggingface_hub import hf_hub_download
 
+        self._remove_cut([name])
         return Path(hf_hub_download(self.name, name, revision=self.revision))
 
     def open(self, name, *, block_size=8 << 20):
@@ -944,6 +1047,7 @@ class Repository:
             return self.paths[name].open("rb")
         from huggingface_hub import HfFileSystem, try_to_load_from_cache
 
+        self._remove_cut([name])
         cached = try_to_load_from_cache(self.name, name, revision=self.revision)
         if isinstance(cached, str):
             return open(cached, "rb")
@@ -959,44 +1063,74 @@ class Repository:
         return [self.sizes[n] for n in names if n in self.sizes]
 
     def missing(self, names):
-        """(bytes, blob ID) of each of names whose blob the Hub cache lacks:
-        what a download of names fetches."""
+        """(bytes, blob ID) of each of names whose blob the Hub cache lacks,
+        or holds in another size than the Hub lists (_remove_cut): what a
+        download of names fetches. A name it could not get is refused."""
+        for name in names:
+            self._require(name)
         if self.paths is not None:
             return []
         blobs = folder(self.name) / "blobs"
         return [
             (size, blob)
             for size, blob in self.stored(names)
-            if not (blob and (blobs / blob).exists())
+            if not blob or size_of(blobs / blob) != size
         ]
 
-    def download(self, names, *, reserve=0):
+    def _remove_cut(self, names):
+        """Remove the blob of each of names the Hub cache holds in another
+        size than the Hub lists, as a crash or an interrupted copy of the
+        cache cuts one short: huggingface_hub and delta.update take a blob
+        that is there for whole, and an assembly its name for its digest
+        (assembly._digest)."""
+        blobs = folder(self.name) / "blobs"
+        for size, blob in self.stored(names):
+            if blob and size_of(blobs / blob) not in (None, size):
+                (blobs / blob).unlink(missing_ok=True)
+
+    def cached_paths(self, names):
+        """Where the Hub cache has each of names once they are downloaded:
+        its entry in the snapshot and its blob, which another commit's entry
+        may name already (stored)."""
+        if self.paths is not None:
+            return [self.paths[name] for name in names if name in self.paths]
+        blobs = folder(self.name) / "blobs"
+        return [snapshot(self.name, self.revision) / name for name in names] + [
+            blobs / blob for _, blob in self.stored(names) if blob
+        ]
+
+    def download(self, names, *, reserve=0, within=None):
         """Each of names -> its local path, downloading what the cache lacks:
         of a weight file another commit's cached snapshot holds, only the
         tensors that changed (_update). reserve is the bytes of the downloads
         that follow this one into the Hub cache, which its room check counts
         too, so that a disk without room for all of them refuses the first
-        (_require_room). Before a download, the partial files killed ones
-        left in the repository's blobs folder are removed. Ctrl+C stops the
-        wait for it at once (_interruptible)."""
-        for name in names:
-            self._require(name)
+        (_require_room); the bytes another process has of a file it downloads
+        now, which this one waits for, have their room. within, (repository,
+        bytes, bytes in all), reports this download as part of that
+        repository's, on top of the bytes its other parts have. Before a
+        download, the partial files killed ones left in the repository's
+        blobs folder are removed, and names' blobs that were cut short.
+        Ctrl+C stops the wait for it at once (_interruptible)."""
+        fetch = self.missing(names)
         if self.paths is not None:
             return {name: self.paths[name] for name in names}
         blobs = folder(self.name) / "blobs"
-        fetch = self.missing(names)
         if fetch:
             _remove_partial_files(blobs)
+            self._remove_cut(names)
             fetch = self._update(names, reserve)
         total = sum(size for size, _ in fetch)
         if fetch:
-            _require_room(blobs, total + reserve)
+            _require_room(blobs, total - _written(blobs, fetch) + reserve)
             print(
                 f"Fetching {len(fetch)} file(s), {total / 1e9:.2f} GB, "
                 f"from {self.name}@{self.revision[:12]}; cached files are reused.",
                 flush=True,
             )
-        with _download_progress(self.name, blobs, self.stored(names), fetch) as counted:
+        with _download_progress(
+            self.name, blobs, self.stored(names), fetch, within
+        ) as counted:
             path = Path(_fetch(self.name, self.revision, sorted(names), counted, blobs))
         if self.default_branch:
             _record_default_branch(self.name, self.revision)
@@ -1048,12 +1182,6 @@ def loop_adapter_folder(adapter, *, cached=False):
             f"{adapter.folder}/{name}" for name in serve_options.LOOP_ADAPTER_FILES
         ]
         repository = Repository.resolve(adapter.repo)
-        if repository.unreachable_reason and not repository.files.issuperset(names):
-            raise models.ModelError(
-                f"cannot fetch {adapter}: could not reach the Hub "
-                f"({repository.unreachable_reason}), and the Hub cache lacks it",
-                kind=repository.unreachable_kind,
-            )
         return repository.download(names)[names[0]].parent
 
 
@@ -1150,14 +1278,32 @@ def _publish(path, content):
             pending.unlink(missing_ok=True)
 
 
+def room():
+    """The bytes that the Hub cache's volume has for a download: with those of the
+    partial files that one removes first (remove_abandoned_downloads), as much as they
+    take on the disk."""
+    from huggingface_hub import constants
+
+    cache = Path(constants.HF_HUB_CACHE)
+    taken = 0
+    for partial in cache.glob("models--*/blobs/*.*.incomplete"):
+        with suppress(OSError):
+            taken += partial.stat().st_blocks * 512
+    return _available_bytes(_there(cache)) + taken
+
+
+def _there(folder):
+    """folder, or the nearest one over it that is there."""
+    return next(p for p in (folder, *folder.parents) if p.exists())
+
+
 def _require_room(blobs, needed):
     """Refuse a download of needed bytes into the blobs folder that its volume
     has no room for, before it fills the disk: the Hub cache can be on
     another volume (HF_HOME, HF_HUB_CACHE) than the home folder. The refusal
     is of kind "disk", with the bytes needed and available, which the app
     words; its message, with the cache's path, is for the log."""
-    existing = next(p for p in (blobs, *blobs.parents) if p.exists())
-    available = _available_bytes(existing)
+    available = _available_bytes(_there(blobs))
     if needed > available:
         raise models.ModelError(
             f"not enough disk space: the installation needs "
@@ -1281,18 +1427,38 @@ def _fetch(repo_id, revision, names, counted, blobs):
     over HTTPS four at a time. A Xet download that fails, which hf_xet raises
     as a RuntimeError, starts again over HTTPS, which huggingface_hub retries
     on 429, from the files it finished, and the rest of the process downloads
-    over HTTPS too (HF_HUB_DISABLE_XET)."""
+    over HTTPS too (HF_HUB_DISABLE_XET). Each file has a call of its own: of
+    several in one, huggingface_hub has begun the next, of 27 GB perhaps, by
+    the time it sees that one failed, and raises that once the next is whole.
+    Over HTTPS the up to three that are under way are waited for all the same."""
     from huggingface_hub import constants, snapshot_download
 
     def download(workers):
-        return _interruptible(
-            snapshot_download,
-            repo_id,
-            revision=revision,
-            allow_patterns=names,
-            max_workers=workers,
-            tqdm_class=counted,
-        )
+        over = threading.Event()  # a file failed, or the download was stopped
+
+        def one(name):
+            if over.is_set():
+                return None
+            try:
+                return snapshot_download(
+                    repo_id,
+                    revision=revision,
+                    allow_patterns=[name],
+                    max_workers=1,
+                    tqdm_class=counted,
+                )
+            except BaseException:
+                over.set()
+                raise
+
+        def every():
+            with ThreadPoolExecutor(workers) as pool:
+                return list(pool.map(one, names))[0]
+
+        try:
+            return _interruptible(every)
+        finally:
+            over.set()
 
     if constants.HF_HUB_DISABLE_XET or not importlib.util.find_spec("hf_xet"):
         return download(4)
@@ -1306,8 +1472,7 @@ def _fetch(repo_id, revision, names, counted, blobs):
         )
     constants.HF_HUB_DISABLE_XET = True
     _remove_partial_files(blobs)
-    if counted is not None:
-        counted.received = 0
+    counted.received = 0
     return download(4)
 
 
@@ -1380,10 +1545,22 @@ def _interruptible(call, *args, **kwargs):
 
 
 @contextmanager
-def _download_progress(repo_id, blobs, files, fetch):
+def _awake():
+    """Keep the Mac from going to sleep by itself while a download runs, for hours
+    perhaps, whoever asked for it; caffeinate ends with this process at the latest."""
+    command = ["/usr/bin/caffeinate", "-i", "-w", str(os.getpid())]
+    with subprocess.Popen(command, stdin=subprocess.DEVNULL) as awake:
+        try:
+            yield
+        finally:
+            awake.terminate()
+
+
+@contextmanager
+def _download_progress(repo_id, blobs, files, fetch, within=None):
     """Report the download in the block of files, (bytes, blob ID) pairs in
     the blobs folder, of which it fetches those in fetch, in bytes: as JSON
-    lines on stdout with json_progress, else on the console
+    lines with json_progress, else on the console
     (_ConsoleProgress); and yield the tqdm class the block's
     snapshot_download counts with, whose bars draw nothing: huggingface_hub's
     own counts files, 0 of 2 for minutes. Done first the bytes of the files
@@ -1393,41 +1570,50 @@ def _download_progress(repo_id, blobs, files, fetch):
     succeeds. Received is what the network has brought or what the folder
     holds of fetch, whichever is more, and at most the total: under Xet a
     file is written in order from chunks that arrive out of order and wait in
-    memory, so the folder alone can stay at 0 for minutes, then jump."""
+    memory, so the folder alone can stay at 0 for minutes, then jump. within
+    reports the block as a part of a larger download (Repository.download)."""
+    counted = _network_counter()
     if not fetch:
-        yield None
+        yield counted
         return
     total = sum(size for size, _ in files)
     had = total - sum(size for size, _ in fetch)
+    repo_id, before, whole = within or (repo_id, 0, total)
     report = _report_progress if json_progress else _ConsoleProgress()
-    counted = _network_counter()
     stop = threading.Event()
 
     def measure():
         done = had
         while not stop.wait(PROGRESS_INTERVAL):
-            held = _blob_bytes(blobs)
-            written = sum(min(size, held.get(blob, 0)) for size, blob in fetch)
+            written = _written(blobs, fetch)
             now = had + min(max(written, counted.received), total - had)
             # A partial file renamed to its blob between the listing and its
             # size goes uncounted once, so only growth is reported.
             if now > done:
                 done = now
-                report(repo_id, done, total)
+                try:
+                    report(repo_id, before + done, whole)
+                except BrokenPipeError:
+                    # The reader has gone, which ends the download as a stop
+                    # does (models.take_stop_signals).
+                    os.kill(os.getpid(), signal.SIGTERM)
+                    return
 
-    report(repo_id, had, total)
+    report(repo_id, before + had, whole)
     thread = threading.Thread(target=measure)
     thread.start()
     succeeded = False
     try:
-        yield counted
+        with _awake():
+            yield counted
         succeeded = True
     finally:
         stop.set()
         thread.join()
-        if not succeeded and isinstance(report, _ConsoleProgress):
+        if succeeded:
+            report(repo_id, before + total, whole)
+        if isinstance(report, _ConsoleProgress):
             report.close()
-    report(repo_id, total, total)
 
 
 class _ConsoleProgress:
@@ -1461,7 +1647,8 @@ class _ConsoleProgress:
         sys.stdout.flush()
 
     def close(self):
-        """End the terminal's line a download that failed left open."""
+        """End the terminal's line, which a download that failed, or one of
+        several parts, left open."""
         if self.open:
             self.open = False
             sys.stdout.write("\n")
@@ -1481,6 +1668,7 @@ def _network_counter():
     lock = threading.Lock()
 
     class Counted(tqdm):
+        monitor_interval = 0  # no thread to redraw what is not drawn
         received = 0
 
         def __init__(self, *args, **kwargs):
@@ -1495,6 +1683,22 @@ def _network_counter():
             return super().update(n)
 
     return Counted
+
+
+def size_of(path):
+    """The bytes of the file at path; None where none is there, or none that this
+    user may read, as a cache made with sudo has them."""
+    try:
+        return path.stat().st_size
+    except OSError:
+        return None
+
+
+def _written(blobs, fetch):
+    """The bytes the blobs folder holds of fetch, (bytes, blob ID) pairs, in
+    whole or partial files (_blob_bytes)."""
+    held = _blob_bytes(blobs)
+    return sum(min(size, held.get(blob, 0)) for size, blob in fetch)
 
 
 def _blob_bytes(blobs):
@@ -1519,6 +1723,7 @@ def _blob_bytes(blobs):
 def _report_progress(repo_id, done, total):
     # One write per line, newline included, then a flush, so a front end
     # reading stdout, or the log it shares with stderr, sees whole lines.
+    output = json_output or sys.stdout
     event = {"event": "download", "repo": repo_id, "done": done, "total": total}
-    sys.stdout.write(json.dumps(event) + "\n")
-    sys.stdout.flush()
+    output.write(json.dumps(event) + "\n")
+    output.flush()

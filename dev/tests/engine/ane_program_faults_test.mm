@@ -11,6 +11,8 @@
 #include <atomic>
 #include <chrono>
 #include <exception>
+#include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <memory>
 #include <optional>
@@ -56,13 +58,34 @@ void construction(AneSum &sum, const std::filesystem::path &cache) {
   contains(thrown<std::runtime_error>([&] { Program program(sum.mil("changed"), {}, kLimits, cache); }),
            "AppleNeuralEngine changed -[_ANEClient loadModel:options:qos:error:]", "a changed type encoding");
   ProgramInstrumentation::arm({.construction = true});
-  contains(thrown<std::runtime_error>([&] { Program program(sum.mil("failed"), {}, kLimits, cache); }),
+  contains(thrown<ane::Refused>([&] { Program program(sum.mil("failed"), {}, kLimits, cache); }),
            "an injected fault", "a failed construction");
   Program program(sum.mil("clean"), {}, kLimits, cache);
   sum.fill(rng);
   check(sum.evaluate(program, sum.bind(program, "clean"), kTimeout) == true && sum.summed(),
         "a program constructed after the faults evaluates");
   std::cout << "construction: an exception raised and a changed encoding throw std::runtime_error, once\n";
+}
+
+// A program that another process asked for a moment ago is not compiled once more:
+// it is waited for. One asked for long ago, whose compilation came to nothing, is.
+void compilingElsewhere(AneSum &sum, const std::filesystem::path &cache) {
+  ProgramInstrumentation::arm({.raiseAt = "compilation"});
+  contains(thrown<std::runtime_error>([&] { Program program(sum.mil("asked"), {}, kLimits, cache); }),
+           "ANE compilation raised SplashInjectedFault", "an exception raised compiling");
+  const std::filesystem::path asked = std::filesystem::directory_iterator(cache)->path().string() + ".compiling";
+  check(!std::filesystem::exists(asked), "a compilation that failed is said to run");
+  std::ofstream(asked).close();
+  contains(thrown<std::runtime_error>(
+               [&] { Program program(sum.mil("asked"), {}, {std::chrono::seconds(2), {}}, cache); }),
+           "was not compiled within 2 s", "a program that another process has compiled");
+  std::filesystem::last_write_time(asked, std::filesystem::last_write_time(asked) - std::chrono::hours(1));
+  Program program(sum.mil("asked"), {}, kLimits, cache);
+  check(!std::filesystem::exists(asked), "a compilation that ended is said to run");
+  sum.fill(rng);
+  check(sum.evaluate(program, sum.bind(program, "asked"), kTimeout) == true && sum.summed(),
+        "a program compiled after another process's compilation evaluates");
+  std::cout << "compiling elsewhere: waited for while it is new, then compiled\n";
 }
 
 // Faults of enqueue() and of the evaluations it queues.
@@ -112,6 +135,8 @@ int main(int argc, char **argv) {
     AneSum sum(backend);
     const test::TemporaryDirectory cache("splash-ane-faults");
     construction(sum, cache.path());
+    const test::TemporaryDirectory other("splash-ane-faults");
+    compilingElsewhere(sum, other.path());
     evaluations(sum, cache.path());
   } catch (const std::exception &error) {
     std::cout << "FAIL " << error.what() << '\n';

@@ -1,6 +1,7 @@
 #include "model/GgufPreparation.hpp"
 
 #include "Bfloat16.hpp"
+#include "ParallelFor.hpp"
 #include "metal/abi/Gguf.h"
 #include "metal/abi/GgufRepack.h"
 #include "model/GgufImageLayout.hpp"
@@ -591,16 +592,6 @@ void quantizeFloat16Rows(const gguf::TensorRows &rows, uint64_t start, uint64_t 
       (mxfp8 ? quantizeMxfp8Block : quantizeQ8_0Block)(values.data() + b * format.block_elements,
                                                         to + row * span + b * format.block_bytes, rows.name);
   }
-}
-
-// The float an E4M3 byte holds (OCP FP8: no infinities, a NaN only at
-// S.1111.111): 1.mmm * 2^(e - 7), or m * 2^-9 for e 0.
-float widenFloat8(uint8_t bits) {
-  const int exponent = bits >> 3 & 15, mantissa = bits & 7;
-  const float magnitude = exponent == 15 && mantissa == 7 ? std::numeric_limits<float>::quiet_NaN()
-                          : exponent                      ? std::ldexp(float(8 + mantissa), exponent - 10)
-                                                          : std::ldexp(float(mantissa), -9);
-  return bits & 0x80 ? -magnitude : magnitude;
 }
 
 // Native BF16 bytes [column, column + span) of `count` rows of E4M3 values

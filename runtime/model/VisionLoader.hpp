@@ -1,6 +1,7 @@
 #pragma once
 
 #include "model/ModelDescriptor.hpp"
+#include "model/SafetensorsCheckpoint.hpp"
 #include "model/VisionPreparation.hpp"
 #include "model/WeightImages.hpp"
 #include "model/WeightStore.hpp"
@@ -23,6 +24,8 @@ class VisionLoader final {
 public:
   VisionLoader(const std::filesystem::path &directory, VisionSource source, const ops::VisionLayout &layout,
                SourceContents contents = SourceContents::Files);
+  // Of a checkpoint that is open.
+  VisionLoader(std::shared_ptr<const SafetensorsCheckpoint> checkpoint, const ops::VisionLayout &layout);
   ~VisionLoader();
   VisionLoader(const VisionLoader &) = delete;
   VisionLoader &operator=(const VisionLoader &) = delete;

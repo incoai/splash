@@ -1,8 +1,9 @@
-"""The video decoder's worker (server/video_worker.py) under the supervision
-it shares with the document worker (document_worker.Worker): its deadlines,
-memory budget and sandbox, the statuses a decoder ends with and a disk that
-cannot hold its files, run with a stand-in for the engine binary's decoder,
-which test_muse_glimmer_videos runs where the binary is built. FillingDisk
+"""The worker that decodes a video or a sound (server/video_worker.py) under the
+supervision it shares with the document worker (document_worker.Worker): its
+deadlines, memory budget and sandbox, the statuses a decoder ends with and a
+disk that cannot hold its files, run with a stand-in for the engine binary's
+decoder, which test_muse_glimmer_videos and test_references run where the binary
+is built. FillingDisk
 and no_space stand in for a full disk here, in test_document_worker and in
 test_muse_glimmer_videos."""
 
@@ -66,14 +67,35 @@ for index in map(int, sys.stdin.readline().split()):
     sys.stdout.buffer.write(struct.pack("<II", 2, 1) + bytes([index]) * 6)
 sys.stdout.buffer.flush()
 """
+# One of a user's file, as file_frames reads it: the times of 15 seconds at 600
+# frames a second, and then none of its frames. It ends where nothing comes back.
+TIMED = r"""
+import json, signal, sys
+signal.alarm(10)
+times = [index / 600 for index in range(9000)]
+print(json.dumps({"frames": 9000, "fps": 600, "times": times}), flush=True)
+sys.stdin.readline()
+"""
+# One of a sound, as file_sound reads it: five samples of which two are wanted.
+SOUND = r"""
+import sys
+sys.stdout.buffer.write(b'{"samples": 5}\n' + bytes(range(16)))
+"""
 # A decoder that never writes, and one that ends its output but not itself.
 SLEEPING = "import time; time.sleep(10)"
 CLOSED = "import os, time; os.close(1); time.sleep(10)"
+# One whose line is longer than any is read, and which waits for indices.
+OVERLONG = (
+    f"import sys; print(' ' * {video_worker.MAX_LINE_BYTES + 1}, flush=True); "
+    "sys.stdin.readline()"
+)
 # One that refuses the file as a video and says why, as the binary's does.
 UNDECODABLE = (
     "import sys; sys.stderr.write('error: the file is not a video\\n'); "
     f"sys.exit({video_worker.NOT_A_VIDEO})"
 )
+# One that writes without an end.
+ENDLESS = "import os\nwhile True: os.write(1, bytes(1 << 16))"
 
 
 def decode(remaining=60.0):
@@ -137,6 +159,45 @@ class VideoWorkerTests(unittest.TestCase):
         self.assertIsNotNone(children[0].poll())
         self.assertFalse(document_worker._workers)
 
+    def test_a_file_may_be_of_a_high_frame_rate_and_a_large_size(self):
+        tracks = []
+
+        def choose(*track):
+            tracks.append(track)
+            return []
+
+        # It may take more memory than a request's, as one of 8K does.
+        with (
+            self.decoder(TIMED, []),
+            mock.patch.object(
+                document_worker,
+                "_memory_bytes",
+                return_value=video_worker.MAX_MEMORY_BYTES + 1,
+            ),
+        ):
+            video_worker.file_frames(sys.executable, "a.mov", 15, choose, None)
+        self.assertEqual(tracks, [(9000, 600, [index / 600 for index in range(9000)])])
+
+    def test_a_sound_comes_as_the_decoder_writes_it(self):
+        def sound():
+            return video_worker.file_sound(sys.executable, "a.m4a", 32_000, 2, True)
+
+        with self.decoder(SOUND, []):
+            self.assertEqual(sound(), (5, bytes(range(16))))
+        for script, status, message in (
+            (UNDECODABLE, 400, "sound could not be decoded: the file is not a video"),
+            (ENDLESS, 400, "sound processing failed or exceeded its resource limit"),
+            ("print(1)", 500, "sound decoder returned an invalid result"),
+        ):
+            children = []
+            with self.subTest(message=message), self.decoder(script, children):
+                with self.assertRaises(APIError) as caught:
+                    sound()
+                error = caught.exception
+                self.assertEqual((error.status, error.message), (status, message))
+                self.assertIsNotNone(children[0].poll())
+        self.assertFalse(document_worker._workers)
+
     def test_the_request_s_deadline_times_it_out(self):
         # Whether the decoder writes nothing or ends its output and hangs,
         # which its failure waits for under the same supervision; the
@@ -183,6 +244,7 @@ class VideoWorkerTests(unittest.TestCase):
             ),
             # Its output ends before the track's line does.
             ("pass", 500, "video decoder returned an invalid result"),
+            (OVERLONG, 500, "video decoder returned an invalid result"),
         ):
             with self.subTest(message=message):
                 self.assertEqual(self.refusal(script)[:2], (status, message))

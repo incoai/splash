@@ -1,11 +1,12 @@
 // Flash attention of a sequence over its own keys (ops/DenseAttention.hpp):
-// every head its own keys and values, each row every key of the sequence
-// (metal/abi/DenseAttention.h). Grid: {ceil(rows / 32), heads} of 128
-// threads, the query rows and threads of metal/abi/DenseAttention.h.
+// each row every key of the sequence or those before an end of its own
+// (metal/abi/DenseAttention.h). Grid: {ceil(rows / 32), heads, tiles of the
+// D dimensions} of 128 threads, the query rows, columns and threads of
+// metal/abi/DenseAttention.h.
 // Queries and keys hold each head's D dimensions padded with zeros to DQ
 // (splash_dense_attention_padded). A threadgroup reads whole 128-key tiles
-// up to the one that holds the sequence's last key, and masks the keys past
-// it.
+// up to the one that holds the last key its rows attend, and masks the keys
+// a row does not.
 //
 // A threadgroup takes 32 query rows on four simdgroups and 24.25 KiB of
 // threadgroup memory, which keeps several resident per core. Scores, bf16
@@ -15,7 +16,7 @@
 // past the second, and writes its probabilities past its first, which no
 // thread reaches before finishing this tile's PV. PV accumulates into the
 // running output, which each tile first rescales by its rows' maximum
-// change, so one M x D fp32 cooperative tensor is live.
+// change, so one M x C fp32 cooperative tensor is live.
 
 #include "metal/abi/DenseAttention.h"
 #include <metal_stdlib>
@@ -31,13 +32,15 @@ kernel void dense_attention(
     device bfloat *keys [[buffer(1)]],
     device bfloat *values [[buffer(2)]],
     device bfloat *output [[buffer(3)]],
-    constant DenseAttentionParams &params [[buffer(4)]],
-    uint2 group [[threadgroup_position_in_grid]],
+    device const uint *ends [[buffer(4)]],
+    constant DenseAttentionParams &params [[buffer(5)]],
+    uint3 group [[threadgroup_position_in_grid]],
     uint thread_index [[thread_index_in_threadgroup]])
 {
     constexpr ushort M = SPLASH_DENSE_ATTENTION_ROWS,
                      N = SPLASH_DENSE_ATTENTION_KEYS;
     constexpr ushort DQ = splash_dense_attention_padded(D);
+    constexpr ushort C = splash_dense_attention_columns(D);
     constexpr ushort Simdgroups = SPLASH_DENSE_ATTENTION_THREADS / 32;
     // Four lanes own one row, four consecutive keys of every 16, so the row
     // maximum and sum are two xor shuffles and scores and probabilities move
@@ -60,16 +63,20 @@ kernel void dense_attention(
     const uint head = group.y;
     const uint query_start = group.x * M;
     const uint last_row = min(query_start + M, params.rows) - 1;
-    const uint end_tile = (params.rows + N - 1) / N;
+    // The keys a row attends end at `keys_end`.
+    const uint keys_end = params.bounded ? ends[min(query_start + row, last_row)] : params.rows;
+    const uint end_tile = ((params.bounded ? ends[last_row] : params.rows) + N - 1) / N;
+    const uint key_head = head / params.queries_per_key;
+    const uint first_column = group.z * C;
     const int q_stride = int(params.query_row_stride);
     const int k_stride = int(params.key_row_stride);
     const int v_stride = int(params.value_row_stride);
     device bfloat *q = queries + ulong(head) * params.query_head_stride +
         ulong(query_start) * params.query_row_stride;
-    device bfloat *k = keys + ulong(head) * params.key_head_stride;
-    device bfloat *v = values + ulong(head) * params.value_head_stride;
+    device bfloat *k = keys + ulong(key_head) * params.key_head_stride;
+    device bfloat *v = values + ulong(key_head) * params.value_head_stride + first_column;
     device bfloat *out = output + ulong(head) * params.output_head_stride +
-        ulong(query_start) * params.output_row_stride;
+        ulong(query_start) * params.output_row_stride + first_column;
 
     auto qt = tensor(q, dextents<int, 2>{DQ, M}, array<int, 2>{1, q_stride});
     constexpr auto qk_descriptor =
@@ -83,11 +90,11 @@ kernel void dense_attention(
     auto st = tensor(score_storage, dextents<int, 2>{N, M},
                      array<int, 2>{1, N});
     auto s0 = st.template slice<N, M>(0, 0);
-    auto first_v = tensor(v, dextents<int, 2>{D, N},
+    auto first_v = tensor(v, dextents<int, 2>{C, N},
                           array<int, 2>{1, v_stride});
-    auto first_v0 = first_v.template slice<D, N>(0, 0);
+    auto first_v0 = first_v.template slice<C, N>(0, 0);
     constexpr auto pv_descriptor = matmul2d_descriptor(
-        M, D, N, false, false, false,
+        M, C, N, false, false, false,
         matmul2d_descriptor::mode::multiply_accumulate);
     matmul2d<pv_descriptor, execution_simdgroups<Simdgroups>> pv;
     auto running = pv.template get_destination_cooperative_tensor<
@@ -114,8 +121,8 @@ kernel void dense_attention(
         scores.store(s0);
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        // Keys at or past `limit` lie past the sequence and are masked.
-        const int limit = int(params.rows) - int(tile * N);
+        // Keys at or past `limit` are masked.
+        const int limit = int(keys_end) - int(tile * N);
         float logits[Runs * 4];
         float tile_max = -INFINITY;
         for (ushort r = 0; r < Runs; ++r) {
@@ -129,8 +136,8 @@ kernel void dense_attention(
         }
         tile_max = max(tile_max, simd_shuffle_xor(tile_max, 1));
         tile_max = max(tile_max, simd_shuffle_xor(tile_max, 2));
-        // Key 0 of every tile lies below `limit`, so each row's maximum is
-        // finite from the first tile on.
+        // Key 0 of the first tile lies below every row's `limit`, so each
+        // row's maximum is finite from the first tile on.
         const float next_max = max(running_max, tile_max);
         const float scale = fast::exp(running_max - next_max);
         float tile_sum = 0.0f;
@@ -159,9 +166,9 @@ kernel void dense_attention(
             running[i] *= previous_scale[index[1]];
         }
         device bfloat *tile_v = v + ulong(tile) * N * v_stride;
-        auto vt = tensor(tile_v, dextents<int, 2>{D, N},
+        auto vt = tensor(tile_v, dextents<int, 2>{C, N},
                          array<int, 2>{1, v_stride});
-        auto v0 = vt.template slice<D, N>(0, 0);
+        auto v0 = vt.template slice<C, N>(0, 0);
         pv.run(p0, v0, running);
     }
 
@@ -177,7 +184,7 @@ kernel void dense_attention(
         auto index = running.get_multidimensional_index(i);
         converted[i] = bfloat(running[i] / row_sum[index[1]]);
     }
-    auto ot = tensor(out, dextents<int, 2>{D, int(last_row + 1 - query_start)},
+    auto ot = tensor(out, dextents<int, 2>{C, int(last_row + 1 - query_start)},
                      array<int, 2>{1, int(params.output_row_stride)});
     converted.store(ot);
 }
@@ -185,10 +192,12 @@ kernel void dense_attention(
 #define DENSE_ATTENTION_KERNEL(dimensions)                                    \
 template [[host_name("dense_attention_" #dimensions)]] kernel void            \
 dense_attention<dimensions>(device bfloat *, device bfloat *, device bfloat *, \
-                            device bfloat *, constant DenseAttentionParams &, \
-                            uint2, uint);
+                            device bfloat *, device const uint *,             \
+                            constant DenseAttentionParams &, uint3, uint);
 
-// Qwen3.5's vision tower's heads of 72, Inkling 2's of 64, Muse Glimmer 1.5's of 96.
+// Qwen3.5's vision tower's heads of 72, Inkling 2's of 64, Muse Glimmer 1.5's of 96; a diffusion block's of
+// 128 (diffusion/Block.hpp).
 DENSE_ATTENTION_KERNEL(72)
 DENSE_ATTENTION_KERNEL(64)
 DENSE_ATTENTION_KERNEL(96)
+DENSE_ATTENTION_KERNEL(128)

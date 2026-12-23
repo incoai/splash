@@ -1,0 +1,32 @@
+#!/usr/bin/env python3
+"""Runs the engine that LISTENING_TO names, and gives the journal a line for each message that it
+gets, as the reference engine does (REFERENCE_JOURNAL), for survey.py."""
+
+import json
+import os
+import subprocess
+import sys
+
+engine = subprocess.Popen(
+    [os.environ["LISTENING_TO"], *sys.argv[1:]], stdin=subprocess.PIPE
+)
+journal = open(os.environ["REFERENCE_JOURNAL"], "a")
+listed = []  # what the last weights were made of
+while line := sys.stdin.buffer.readline():
+    message = json.loads(line)
+    if message["do"] == "weights":
+        listed = [{"replaced": each["tensors"]} for each in message["replaced"]]
+        listed += [{"lora": each["strength"]} for each in message["updates"]]
+    said = {k: v for k, v in message.items() if k not in ("updates", "replaced")}
+    for entry in [said, *(listed if message["do"] == "weights" else [])]:
+        journal.write(json.dumps(entry) + "\n")
+    journal.flush()
+    engine.stdin.write(line)
+    left = message.get("bytes", 0)
+    while left:
+        part = sys.stdin.buffer.read(min(left, 1 << 20))
+        engine.stdin.write(part)
+        left -= len(part)
+    engine.stdin.flush()
+engine.stdin.close()
+sys.exit(engine.wait())

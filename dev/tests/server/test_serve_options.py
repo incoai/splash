@@ -122,6 +122,24 @@ OPTIONS = {
         },
         ("", " "),
     ),
+    "--generation": ([(["--generation"], True)], []),
+    "--generation-adapters": (
+        [
+            (
+                ["--generation-adapters=~", "--generation"],
+                Path.home(),
+            ),
+            (
+                [f"--generation-adapters={LOOP_ADAPTER}", "--generation"],
+                LOOP_ADAPTER,
+            ),
+        ],
+        [
+            [f"--generation-adapters={LOOP_ADAPTER}"],
+            ["--generation-adapters=", "--generation"],
+            ["--generation-adapters=/no/such/folder", "--generation"],
+        ],
+    ),
     "--loop-adapter": values(
         "--loop-adapter",
         {

@@ -438,7 +438,7 @@ class InstalledComponentsTests(unittest.TestCase):
             self.assertEqual(assembly.verify(first), record)
             self.assertEqual(assembly.verify(base.link), original)
         _, hold = assembly.hold(second)
-        with hold, self.assertRaisesRegex(models.ModelError, "being served"):
+        with hold, self.assertRaisesRegex(models.ModelError, "is in use"):
             upstream.remove(base)
         upstream.remove(base)
         self.assertFalse(models.selection_links(base.models_root))

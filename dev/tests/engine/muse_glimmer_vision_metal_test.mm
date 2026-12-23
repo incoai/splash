@@ -112,7 +112,7 @@ void checkPatchify(MetalBackend &backend, ops::ImageGrid grid) {
   const MetalBuffer patchRows = bf16Buffer(backend, uint64_t{tokens + 1} * kPatchDim);
   CommandGraph graph;
   graph.add("muse_glimmer_vision_patchify", {pixels, patchRows},
-            MuseGlimmerGridParams{grid.height, grid.width, grid.frames, grid.pool}, {tokens, 1, 1});
+            VisionGroupParams{grid.height, grid.width, grid.frames, grid.pool}, {tokens, 1, 1});
   run(backend, graph);
   const auto *pixel = static_cast<const uint8_t *>(pixels.contents());
   const uint64_t frameBytes = ops::imagePixelBytes(grid.height, grid.width, kPatch);
@@ -248,7 +248,7 @@ void checkMerge(MetalBackend &backend, ops::ImageGrid grid) {
   const MetalBuffer rows = bf16Buffer(backend, uint64_t{merged + 1} * 4 * kHidden);
   CommandGraph graph;
   graph.add("muse_glimmer_vision_merge", {normalized, rows},
-            MuseGlimmerGridParams{grid.height, grid.width, grid.frames, grid.pool}, {merged, 1, 1});
+            VisionGroupParams{grid.height, grid.width, grid.frames, grid.pool}, {merged, 1, 1});
   run(backend, graph);
   const uint32_t pool = grid.pool;
   for (uint32_t unit = 0; unit < merged; ++unit) {

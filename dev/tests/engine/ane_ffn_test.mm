@@ -24,10 +24,10 @@
 //   GPU alone pauses the split at its first command, whose results stay usable, and the probe after the pause stops
 //   it; a command whose submission throws starts no evaluation and stops the split; an evaluation that signals the
 //   shared event below its value leaves the value as it is;
-// - the program (runtime/ane/Program.mm): an invalid MIL, a function it lacks and a binding short of an input fail as
-//   std::exceptions; a limit that runs out and an interrupted wait end the wait, after which a program still comes up;
-//   unload() and load() round-trip, and load() does not compile; the cache writes a file of other bytes again and
-//   leaves no partial file when it cannot write one.
+// - the program (runtime/ane/Program.mm): an invalid MIL, a function it lacks and a binding short of an input or an
+//   output fail as std::exceptions; a limit that runs out and an interrupted wait end the wait, after which a program
+//   still comes up; unload() and load() round-trip, and load() does not compile; the cache writes a file of other bytes
+//   again and leaves no partial file when it cannot write one.
 // The kernels round where the CPU may not (fast-math rsqrt and division, fused multiply-adds), so an int8 value may
 // differ by one and a scale by its last bit. The split runs on the Neural Engine, which every Apple Silicon Mac has.
 // Metal's validation layer wraps the shared event that orders the split's GPU and ANE work in one the ANE cannot
@@ -1425,8 +1425,11 @@ void programs(AneSum &sum, const std::filesystem::path &cache) {
   message = thrown<std::invalid_argument>([&] { static_cast<void>(program.procedure("none")); });
   if (message.find("no function none") == std::string::npos) fail("a function the program lacks: " + message);
   message = thrown<std::invalid_argument>(
-      [&] { static_cast<void>(program.bind(program.procedure("sum"), sum.oneInput(), sum.output())); });
+      [&] { static_cast<void>(program.bind(program.procedure("sum"), sum.oneInput(), {&sum.output(), 1})); });
   if (message.find("input count") == std::string::npos) fail("a binding of one input short: " + message);
+  message = thrown<std::invalid_argument>(
+      [&] { static_cast<void>(program.bind(program.procedure("sum"), std::vector(2, sum.output()), {})); });
+  if (message.find("output count") == std::string::npos) fail("a binding without its output: " + message);
   const Program::Binding binding = sum.bind(program, "sum");
   evaluates(sum, program, binding, "an evaluation");
   section("program: an invalid MIL, a function it lacks and a binding of one input short throw; it evaluates");

@@ -135,10 +135,21 @@ CONCRETE_MODEL_HEADERS = (
 # assembly, which builds the concrete model and its operators, is the one
 # part of the engine that reaches below the model's interface; the interface
 # exposes no model internals; ANE programs run on Metal's buffers; kernels
-# are the shaders and their ABI headers.
+# are the shaders and their ABI headers. Image and video generation is a
+# layer beside the engine, on the same model files, operators and ANE client:
+# neither reaches the other, and startup runs each as a command.
 LAYERS: tuple[tuple[str, tuple[str, ...], tuple[str, ...]], ...] = (
-    ("frontend", ("server/", "splash", "install/", "app/"), ()),
-    ("startup", ("runtime/main.mm",), ("engine assembly", "engine", "shared")),
+    ("frontend", ("server/", "splash", "install/", "app/", "comfyui/"), ()),
+    (
+        "startup",
+        ("runtime/main.mm",),
+        ("engine assembly", "engine", "diffusion", "shared"),
+    ),
+    (
+        "diffusion",
+        ("runtime/diffusion/",),
+        ("model interface", "model", "ops", "ane", "metal", "kernels", "shared"),
+    ),
     (
         "engine assembly",
         tuple(sorted(ENGINE_ASSEMBLY)),
@@ -624,7 +635,8 @@ def check_server_dependencies() -> list[str]:
     # read a request and render a generation the handler collects, and reach
     # the engine through nothing else. Each API has one owner: a dialect
     # imports no other dialect, and frontend and chat_messages, which every
-    # dialect reaches, import none.
+    # dialect reaches, import none. The two programs that serve, server and
+    # create, which is server's without a language model, stand above all.
     upper = {"frontend", "chat_messages", "dialects"}
     forbidden = {
         "backend": upper,
@@ -639,9 +651,9 @@ def check_server_dependencies() -> list[str]:
     for path in sorted((ROOT / "server").rglob("*.py")):
         # A module of a subpackage is held to its subpackage's rule.
         layer = path.relative_to(ROOT / "server").with_suffix("").parts[0]
-        if layer == "server":
+        if layer in ("server", "create"):
             continue
-        blocked = {"server", *forbidden.get(layer, ())}
+        blocked = {"server", "create", *forbidden.get(layer, ())}
         package = ".".join(path.relative_to(ROOT).parent.parts)
         modules = imported_modules(ast.parse(path.read_text()), package)
         if layer == "dialects" and path.name != "__init__.py":
@@ -678,6 +690,7 @@ def check_package_imports() -> list[str]:
         "install/models.py",
         "install/local.py",
         "install/cached.py",
+        "install/comfyui_models.py",
         "install/families.py",
     }
     errors = []
@@ -724,6 +737,23 @@ def check_package_imports() -> list[str]:
     return errors
 
 
+def check_plugin_imports() -> list[str]:
+    # The nodes for ComfyUI run in ComfyUI's Python, which finds no package of
+    # Splash's: they reach the engine through its messages alone
+    # (docs/steps.md). `server` is a module of ComfyUI's there, whose
+    # PromptServer they tell the page through.
+    errors = []
+    for path in sorted((ROOT / "comfyui").rglob("*.py")):
+        modules = imported_modules(ast.parse(path.read_text()), path.parent.name)
+        errors += [
+            f"{relative(path)}: imports {module}, which ComfyUI's Python has not"
+            for module in sorted(modules)
+            if module.split(".")[0] in ("install", "dev", "server")
+            and module not in ("server", "server.PromptServer")
+        ]
+    return errors
+
+
 def check_workflows() -> list[str]:
     # CI installs public models alone, which need no token, and a token a
     # workflow passes reaches every program its job runs.
@@ -757,7 +787,8 @@ def check_frontend() -> list[str]:
 
 
 def check() -> list[str]:
-    errors = check_server_dependencies() + check_package_imports() + check_workflows()
+    errors = check_server_dependencies() + check_package_imports()
+    errors += check_plugin_imports() + check_workflows()
     client_names = re.compile(r"\b(?:Claude Code|OpenCode|Codex|Hermes)\b", re.I)
 
     for path in production_sources():

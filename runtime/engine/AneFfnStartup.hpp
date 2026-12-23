@@ -175,7 +175,7 @@ startAneFfn(const AneFfnModel &model, const AneFfnSetting &setting, RequestedCon
 // (AneFfnStartup.cpp), the mixer the rest of that prefill's layer, and a
 // split it finds remembered, no split not: where the Neural Engine refuses a
 // split that gives it more channels than a function takes on every Mac
-// (ops::AneFfn::kMostAneChannels), the calibration takes the units within
+// (ane::Program::kWidest), the calibration takes the units within
 // them before the refusal counts. The split judges itself against the
 // GPU alone as calibrated (ops::ane_ffn::Breaker), and a split that stops for
 // losing keeps the calibration; the Neural Engine's refusals count in a row

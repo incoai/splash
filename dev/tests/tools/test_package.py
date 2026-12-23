@@ -39,6 +39,11 @@ def write_source(root):
 
 
 class PackageTests(unittest.TestCase):
+    def test_no_file_is_listed_twice(self):
+        for folder, names in package.SOURCE_FOLDERS:
+            with self.subTest(folder=folder):
+                self.assertCountEqual(names, set(names))
+
     def test_build_needs_no_hub_access_and_never_ships_credentials(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -183,6 +188,8 @@ class PackageTests(unittest.TestCase):
                 ("server", package.SERVER_FILES),
                 ("server/dialects", package.DIALECT_FILES),
                 ("server/chat-assets", package.CHAT_ASSET_FILES),
+                ("server/ideogram-prompts", package.IDEOGRAM_PROMPT_FILES),
+                *(f for f in package.SOURCE_FOLDERS if f[0].startswith(package.PLUGIN)),
                 ("build", (*package.ENGINE_FILES, *package.OPTIONAL_ENGINE_FILES)),
             ):
                 (root / folder).mkdir(parents=True)
@@ -214,6 +221,7 @@ class PackageTests(unittest.TestCase):
                 {
                     "install",
                     "server",
+                    "comfyui",
                     "engine",
                     "LICENSE",
                     "THIRD_PARTY_NOTICES",
@@ -233,7 +241,12 @@ class PackageTests(unittest.TestCase):
                 )
             self.assertEqual(
                 {p.name for p in (stage / "server").iterdir()},
-                {*package.SERVER_FILES, "dialects", "chat-assets"},
+                {
+                    *package.SERVER_FILES,
+                    "dialects",
+                    "chat-assets",
+                    "ideogram-prompts",
+                },
             )
             self.assertEqual(
                 {p.name for p in (stage / "server/dialects").iterdir()},
@@ -342,8 +355,22 @@ class PackageTests(unittest.TestCase):
                 {
                     Path(importlib.util.cache_from_source(source)): 0b01
                     for source in stage.rglob("*.py")
+                    if package.PLUGIN not in source.as_posix()
                 },
             )
+            # ComfyUI's Python, which would write its own, loads the plugin without.
+            plugin = stage / package.PLUGIN
+            (plugin / "words.py").write_text("")
+            before = sorted(plugin.rglob("*"))
+            loaded = compile_for_real(
+                [sys.executable, "-c", "import words; print(words.__cached__)"],
+                cwd=plugin,
+                env={"PYTHONPATH": str(plugin)},
+                capture_output=True,
+                text=True,
+            )
+            self.assertIn("__pycache__/words.", loaded.stdout, loaded.stderr)
+            self.assertEqual(sorted(plugin.rglob("*")), before)
             # pip installs every pin into the stage, whatever the build Mac's
             # user site-packages hold, and the smoke tests run the stage as
             # Splash does, without them and writing no bytecode.
@@ -354,14 +381,26 @@ class PackageTests(unittest.TestCase):
                 self.assertIn("-B", command)
                 self.assertTrue({"-I", "-s"} & set(command), command)
 
+    def test_the_smoke_imports_load_the_libraries_that_generation_needs(self):
+        program = f"{package.SMOKE_IMPORTS}; print(*sys.modules)"
+        run = subprocess.run(
+            [sys.executable, "-I", "-B", "-c", program],
+            cwd=package.ROOT,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(run.returncode, 0, run.stderr)
+        for library in ("safetensors._safetensors_rust", "PIL._imagingcms"):
+            self.assertIn(library, run.stdout.split())
+
     def test_every_installer_and_server_module_and_the_suggested_models_ship(self):
         # The packaged launcher, installer and server import these by module
         # name, some only on the path that needs them, and the app and shell
         # completion read the suggested models.
         self.assertTrue((package.ROOT / "install/suggested-models.tsv").exists())
         shipped = dict(package.SOURCE_FOLDERS)
-        for top in ("install", "server"):
-            for pattern in ("*.py", "*.tsv"):
+        for top in ("install", "server", "comfyui"):
+            for pattern in ("*.py", "*.tsv", "*.js", "*.json"):
                 for path in (package.ROOT / top).rglob(pattern):
                     folder = path.parent.relative_to(package.ROOT).as_posix()
                     with self.subTest(path=f"{folder}/{path.name}"):

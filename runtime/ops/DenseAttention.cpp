@@ -25,12 +25,15 @@ uint32_t DenseAttention::paddedQueries(uint32_t rows) noexcept { return roundUp(
 uint32_t DenseAttention::paddedKeys(uint32_t rows) noexcept { return roundUp(rows, SPLASH_DENSE_ATTENTION_KEYS); }
 
 void DenseAttention::add(metal::CommandGraph &graph, const DenseAttentionTensors &tensors, uint32_t heads,
-                         uint32_t dimensions, uint32_t rows, float scale) {
-  const uint32_t padded = splash_dense_attention_padded(dimensions);
+                         uint32_t dimensions, uint32_t rows, float scale, DenseAttentionReach reach) {
+  if (!reach.queriesPerKey || heads % reach.queriesPerKey)
+    throw std::invalid_argument("dense attention shares each head of keys among as many heads of queries");
+  const uint32_t padded = splash_dense_attention_padded(dimensions), keyHeads = heads / reach.queriesPerKey;
   requireTensor(tensors.queries, heads, paddedQueries(rows), padded, "dense attention query");
-  requireTensor(tensors.keys, heads, paddedKeys(rows), padded, "dense attention key");
-  requireTensor(tensors.values, heads, paddedKeys(rows), dimensions, "dense attention value");
+  requireTensor(tensors.keys, keyHeads, paddedKeys(rows), padded, "dense attention key");
+  requireTensor(tensors.values, keyHeads, paddedKeys(rows), dimensions, "dense attention value");
   requireTensor(tensors.output, heads, rows, dimensions, "dense attention output");
+  if (reach.ends) requireBytes(reach.ends, uint64_t{rows} * sizeof(uint32_t), "dense attention ends");
   const DenseAttentionParams params{rows,
                                     scale,
                                     tensors.queries.headStride,
@@ -40,10 +43,17 @@ void DenseAttention::add(metal::CommandGraph &graph, const DenseAttentionTensors
                                     tensors.queries.rowStride,
                                     tensors.keys.rowStride,
                                     tensors.values.rowStride,
-                                    tensors.output.rowStride};
+                                    tensors.output.rowStride,
+                                    reach.queriesPerKey,
+                                    static_cast<bool>(reach.ends)};
+  // Without ends the kernel reads none, and the queries bind.
   graph.add("dense_attention_" + std::to_string(dimensions),
-            {tensors.queries.buffer, tensors.keys.buffer, tensors.values.buffer, tensors.output.buffer}, params,
-            {paddedQueries(rows) / SPLASH_DENSE_ATTENTION_ROWS, heads, 1}, {SPLASH_DENSE_ATTENTION_THREADS, 1, 1});
+            {tensors.queries.buffer, tensors.keys.buffer, tensors.values.buffer, tensors.output.buffer,
+             reach.ends ? reach.ends : tensors.queries.buffer},
+            params,
+            {paddedQueries(rows) / SPLASH_DENSE_ATTENTION_ROWS, heads,
+             dimensions / splash_dense_attention_columns(dimensions)},
+            {SPLASH_DENSE_ATTENTION_THREADS, 1, 1});
 }
 
 } // namespace splash::ops

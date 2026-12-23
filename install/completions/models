@@ -1,6 +1,21 @@
 #!/bin/sh
-# Print local completion candidates; the optional prefix is literal text.
+# Print local completion candidates: `models [PREFIX [COMMAND]]`, the prefix
+# literal text, and the command serve unless it is generate.
 set -eu
+
+# The models `splash generate` runs (install/diffusion.py), and serve does not.
+generated='Comfy-Org/MiniMax-H3
+Comfy-Org/MiniMax-H3:Ref2VA
+Comfy-Org/MiniMax-H3-Image
+Comfy-Org/Qwen-Image-2.1:Turbo
+Comfy-Org/Z-Image-Turbo
+ideogram-ai/Ideogram-4.6-dev-Comfy
+Comfy-Org/MiniMax-H3:BF16
+Comfy-Org/MiniMax-H3:Ref2VA-BF16
+Comfy-Org/MiniMax-H3-Image:BF16
+Comfy-Org/Qwen-Image-2.1:Turbo-BF16
+Comfy-Org/Z-Image-Turbo:BF16
+ideogram-ai/Ideogram-4.6-dev-Comfy:BF16'
 
 completion_dir=$(CDPATH= cd -P "$(dirname "$0")" && pwd -P)
 root=$(CDPATH= cd -P "$completion_dir/../.." && pwd -P)
@@ -35,7 +50,7 @@ else
     models_dir="$root/install/models"
 fi
 
-{
+served() {
     # The models Splash suggests, the MODEL field of each row.
     if [ -r "$root/install/suggested-models.tsv" ]; then
         awk -F '\t' '!/^#/ { print $1 }' "$root/install/suggested-models.tsv"
@@ -51,7 +66,13 @@ fi
             printf '%s/%s\n' "${owner_directory##*/}" "$repository"
         done
     fi
-} | SPLASH_COMPLETION_PREFIX=${1-} LC_ALL=C awk '
+}
+
+if [ "${2-}" = generate ]; then
+    printf '%s\n' "$generated"
+else
+    served | grep -vxF "$generated"
+fi | SPLASH_COMPLETION_PREFIX=${1-} LC_ALL=C awk '
     BEGIN {
         prefix = ENVIRON["SPLASH_COMPLETION_PREFIX"]
         component = "^[A-Za-z0-9_]([A-Za-z0-9._-]*[A-Za-z0-9_])?$"

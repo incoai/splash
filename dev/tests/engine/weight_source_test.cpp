@@ -6,7 +6,6 @@
 #include "model/WeightSource.hpp"
 
 #include <fcntl.h>
-#include <sys/mman.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -94,26 +93,6 @@ void readsBlocksAsPlain(const std::filesystem::path &path) {
   require(std::equal(read.begin(), read.end(), bytes.begin() + 4090), "a tensor's read as blocks is not its bytes");
 }
 
-// Whether each 16 KiB page of the file at `path` is in the file cache, after
-// its pages were dropped when `drop`.
-std::vector<bool> cachedPages(const std::filesystem::path &path, bool drop) {
-  constexpr size_t kPage = 16384;
-  const int file = open(path.c_str(), O_RDONLY);
-  require(file >= 0, "open the cache fixture");
-  const size_t bytes = std::filesystem::file_size(path);
-  void *mapped = mmap(nullptr, bytes, PROT_READ, MAP_SHARED, file, 0);
-  close(file);
-  require(mapped != MAP_FAILED, "map the cache fixture");
-  if (drop) require(!msync(mapped, bytes, MS_INVALIDATE), "drop the cache fixture's pages");
-  std::vector<char> resident((bytes + kPage - 1) / kPage);
-  const bool queried = !mincore(mapped, bytes, resident.data());
-  munmap(mapped, bytes);
-  require(queried, "query the cache fixture's pages");
-  std::vector<bool> result;
-  for (const char page : resident) result.push_back(page & MINCORE_INCORE);
-  return result;
-}
-
 // A source opened again to read through the file cache (WeightReads::Cached)
 // reads the same bytes, Plain for Blocks, from threads at once, at its data
 // offset, and keeps the pages it read in the cache, where an uncached
@@ -124,26 +103,29 @@ void readsThroughTheFileCache(const std::filesystem::path &path) {
   std::vector<uint8_t> bytes(8 * 16384);
   for (size_t i = 0; i < bytes.size(); ++i) bytes[i] = static_cast<uint8_t>(i * 151 + i / 509);
   splash::test::writeFile(path, bytes);
-  {
-    const int file = open(path.c_str(), O_RDONLY);
-    require(file >= 0 && !fsync(file), "sync the cache fixture");
-    close(file);
-  }
   WeightSource uncached(path);
   uncached.setDataOffset(100);
   const std::shared_ptr<const WeightSource> cached = reopenWeightSource(uncached, WeightReads::Cached);
   require(cached->dataOffset() == 100 && cached->identity() == uncached.identity(),
           "a source opened again is another file or offset");
 
-  require(std::ranges::none_of(cachedPages(path, true), std::identity{}), "the fixture's pages were not dropped");
+  require(std::ranges::none_of(splash::test::cachedPages(path, true), std::identity{}), "the fixture's pages were not dropped");
   std::array<uint8_t, 4> piece{};
   uncached.readFile(16384 + 4, piece);
   uncached.readFile(2 * 16384 + 4, piece, SourceRead::Blocks);
   cached->readFile(5 * 16384 + 4, piece);
   cached->readFile(6 * 16384 + 4, piece, SourceRead::Blocks);
-  const std::vector<bool> pages = cachedPages(path, false);
+  const std::vector<bool> pages = splash::test::cachedPages(path, false);
   require(!pages[1] && !pages[2], "an uncached read kept its page in the file cache");
   require(pages[5] && pages[6], "a cached read did not keep its page in the file cache");
+
+  // A source may read either way in turn.
+  uncached.setReads(WeightReads::Cached);
+  uncached.readFile(3 * 16384 + 4, piece, SourceRead::Blocks);
+  uncached.setReads(WeightReads::Uncached);
+  uncached.readFile(7 * 16384 + 4, piece);
+  const std::vector<bool> turned = splash::test::cachedPages(path, false);
+  require(turned[3] && !turned[7], "a source does not read as it was last told to");
 
   const std::vector<std::pair<uint64_t, uint64_t>> spans{{0, 4}, {4096 - 2, 4}, {16384 - 30, 72}, {bytes.size() - 104, 4}};
   std::vector<std::thread> threads;
@@ -195,12 +177,18 @@ void readsThroughTheFileCache(const std::filesystem::path &path) {
 }
 
 // The host's room for cached pages: normal pressure, and the file-backed
-// pages at or above the floor.
+// pages at or above the floor; and for a whole file, which fits in the free and
+// the file-backed ones.
 void judgesTheFileCacheRoom() {
   constexpr uint64_t kGiB = 1ull << 30;
   require(fileCacheRoom({true, 4 * kGiB, 4 * kGiB}), "a file cache at its floor had no room");
   require(!fileCacheRoom({true, 4 * kGiB - 1, 4 * kGiB}), "a file cache under its floor had room");
   require(!fileCacheRoom({false, 64 * kGiB, 4 * kGiB}), "pages had room under pressure");
+  using splash::model::fileCacheHolds;
+  require(fileCacheHolds({true, 6 * kGiB, 8 * kGiB, 4 * kGiB}, 8 * kGiB), "a file that fits was not held");
+  require(!fileCacheHolds({true, 6 * kGiB, 8 * kGiB, 4 * kGiB}, 8 * kGiB + 4), "a file that does not fit was held");
+  require(!fileCacheHolds({true, 6 * kGiB, 11 * kGiB, 4 * kGiB}, kGiB), "a host under its floor held a file");
+  require(!fileCacheHolds({false, 64 * kGiB, 4 * kGiB, 64 * kGiB}, kGiB), "a file was held under pressure");
   // A Mac reports its pressure and its file cache's floor; a virtual machine,
   // such as a hosted CI runner, may report no floor, and then spans read
   // uncached (readsAsTheHostAllows).
@@ -263,26 +251,26 @@ void readsAsTheHostAllows(const std::filesystem::path &path) {
   require(on.cached(), "spans on read uncached at normal pressure");
   host.fileBackedBytes = 4 * kPage;
   require(spans.cached(), "auto spans at the file cache's floor read uncached");
-  require(std::ranges::none_of(cachedPages(path, true), std::identity{}), "the fixture's pages were not dropped");
+  require(std::ranges::none_of(splash::test::cachedPages(path, true), std::identity{}), "the fixture's pages were not dropped");
   std::array<uint8_t, 4> piece{};
   for (const uint64_t page : {1, 4, 5, 6}) cached->readFile(page * kPage + 8, piece);
   host.fileBackedBytes = 4 * kPage - 1;
   require(!spans.cached(), "auto spans under the file cache's floor read cached");
-  std::vector<bool> pages = cachedPages(path, false);
+  std::vector<bool> pages = splash::test::cachedPages(path, false);
   require(pages[4] && pages[5] && pages[6], "the spans' pages were dropped at normal pressure");
 
   host.normalPressure = false;
   require(!spans.cached() && !on.cached(), "spans read cached under pressure");
-  pages = cachedPages(path, false);
+  pages = splash::test::cachedPages(path, false);
   require(!pages[4] && !pages[5] && !pages[6], "the spans' pages stayed in the file cache under pressure");
   require(pages[1], "a page outside the spans was dropped");
   cached->readFile(5 * kPage + 8, piece);
   require(!spans.cached(), "spans read cached under pressure");
-  require(cachedPages(path, false)[5], "the spans' pages were dropped again under the same pressure");
+  require(splash::test::cachedPages(path, false)[5], "the spans' pages were dropped again under the same pressure");
   host = {.normalPressure = true, .fileBackedBytes = 8 * kPage, .floorBytes = 4 * kPage};
   require(spans.cached(), "auto spans with room again read uncached");
   host.normalPressure = false;
-  require(!spans.cached() && !cachedPages(path, false)[5], "the spans' pages stayed as pressure started again");
+  require(!spans.cached() && !splash::test::cachedPages(path, false)[5], "the spans' pages stayed as pressure started again");
   const CachedSpansStats stats = spans.stats();
   require(stats.bytes == 2 * kPage && !stats.cached && stats.samples == 7 && stats.drops == 2,
           "the spans' samples and drops are miscounted");

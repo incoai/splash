@@ -83,17 +83,13 @@ public:
   // adds its down projection to rows of zeros, as the prefill tiles read a
   // view of leading inputs only with their residual epilogue (Linear.cpp).
   enum class End : uint8_t { Residual, PostNorm };
-  // The most evaluations the ANE's client holds in flight for a program (its
-  // queue depth, macOS 26.5 and 27.0), which a command queues all of as the
-  // GPU starts it (commit()): one a layer of each step, but a command's
-  // last layer, whose rows are read, runs on the GPU alone. A command of
-  // more would wait 10 s on its client and fail. Qwen3.8-27B's 64 layers
-  // queue 126 in two steps.
-  static constexpr uint32_t kMostInFlight = 127;
   // Whether a command of `steps` over `layers` FFN layers queues no more
-  // evaluations than kMostInFlight.
+  // evaluations than the client holds (ane::Program::kMostInFlight), all of them
+  // as the GPU starts it (commit()): one a layer of each step, but a command's
+  // last layer, whose rows are read, runs on the GPU alone. Qwen3.8-27B's 64
+  // layers queue 126 in two steps.
   [[nodiscard]] static constexpr bool fits(uint32_t layers, Steps steps) noexcept {
-    return layers && uint64_t{layers - 1} * (steps == Steps::Two ? 2 : 1) <= kMostInFlight;
+    return layers && uint64_t{layers - 1} * (steps == Steps::Two ? 2 : 1) <= ane::Program::kMostInFlight;
   }
   // The ANE's units of the units() of intermediate channels in a command of
   // each kind; none where the split takes no command of that kind.
@@ -137,17 +133,10 @@ public:
   // The units the split moves intermediate channels in, of `layers`, which
   // it takes: the ANE takes from one to all but one of them.
   [[nodiscard]] static uint32_t units(std::span<const SwiGluProjections> layers);
-  // The most channels of the ANE's a function takes on the M3 generation's
-  // Neural Engine: they are the only dimension of a function the share sets
-  // (AneFfn.cpp), and some Neural Engine compilers refuse a dimension past
-  // 16,384. An M3 Max's on macOS 27.2.1 compiles an int8 [1, 1, N, K] weight
-  // dequantized and multiplied at N = 16,384 and refuses N = 16,385 for K of
-  // 128, 512 and 2,560, and refuses every function of 16,896 channels, which
-  // compile once cut to 16,384 (#1062); an M6's on macOS 27.0 compiles them,
-  // and serves Qwen3.8-27B's two steps at 33 of its 34 units.
-  static constexpr uint32_t kMostAneChannels = 16384;
-  // The most of `units`, two or more, the ANE takes within
-  // kMostAneChannels: all but one of them at most.
+  // The most of `units`, two or more, the ANE takes with a function's channels
+  // within what every Neural Engine compiles (ane::Program::kWidest), as they are
+  // the only dimension of a function the share sets (AneFfn.cpp): all but one of
+  // them at most.
   [[nodiscard]] static uint32_t limitedUnits(uint32_t units) noexcept;
   // The Metal memory of the split of `layers` with the ANE taking `shares`,
   // whose FFNs end as `end` says.
@@ -248,7 +237,7 @@ public:
   void join(metal::CommandGraph &graph);
   // Submits the command encoded since begin()
   // (MetalBackend::submitCommandAsync), then starts its ANE evaluations, at
-  // most kMostInFlight. A submission that throws starts none and stops the
+  // most ane::Program::kMostInFlight. A submission that throws starts none and stops the
   // split before the exception goes on. Throws std::logic_error for a step
   // not joined.
   [[nodiscard]] metal::CommandTicket commit(const metal::CommandGraph &graph, metal::CommandCompletion completion);

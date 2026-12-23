@@ -35,7 +35,7 @@ uint32_t elementBytes(const std::string &type) {
   throw WeightStoreError("unsupported safetensors dtype: " + type);
 }
 
-using TensorIndex = std::map<std::string, SourceTensor, std::less<>>;
+using TensorIndex = SafetensorsCheckpoint::Tensors;
 
 constexpr std::pair<std::string_view, TrellisCode> kOqhFormats[] = {
     {"t2", TrellisT2}, {"t2p5", TrellisT2p5}, {"t3", TrellisT3}, {"t3p5", TrellisT3p5},
@@ -147,12 +147,13 @@ void indexShard(WeightSource &file, TensorIndex &tensors, uint64_t &metadataByte
     if (ranges[i].first < ranges[i - 1].second) throw WeightStoreError("overlapping source tensors");
 }
 
-// The .safetensors shards of directory, in name order. A directory that is
-// absent or holds none is a part of the model that is not installed, which
-// the weight error names by its path.
+// The .safetensors shards of directory, in name order; of a file, itself. A
+// directory that is absent or holds none is a part of the model that is not
+// installed, which the weight error names by its path.
 std::vector<std::filesystem::path> shardPaths(const std::filesystem::path &directory) {
   const std::string missing = "no safetensors weights in " + directory.string();
   std::error_code unreadable;
+  if (std::filesystem::is_regular_file(directory, unreadable)) return {directory};
   std::filesystem::directory_iterator entries(directory, unreadable);
   if (unreadable) throw WeightStoreError(missing + ": " + unreadable.message());
   std::vector<std::filesystem::path> paths;
@@ -175,10 +176,12 @@ TrellisCode oqhCode(std::string_view name) {
 }
 
 struct SafetensorsCheckpoint::Impl {
-  std::vector<std::unique_ptr<WeightSource>> files;
+  std::vector<std::shared_ptr<const WeightSource>> files;
   TensorIndex tensors;
   std::map<std::string, OqhProjection, std::less<>> projections;
   SourceContents contents = SourceContents::Files;
+  std::shared_ptr<const SafetensorsCheckpoint> under;  // whose files hold some of the tensors
+  Decode decode;
 };
 
 SafetensorsCheckpoint::SafetensorsCheckpoint(const std::filesystem::path &directory, SourceContents contents,
@@ -241,10 +244,49 @@ SafetensorsCheckpoint::SafetensorsCheckpoint(const std::filesystem::path &direct
     }
   }
 }
+SafetensorsCheckpoint::SafetensorsCheckpoint(const std::string &name, std::span<const Tensor> tensors, Read read,
+                                             std::shared_ptr<const SafetensorsCheckpoint> under)
+    : impl_(std::make_unique<Impl>()) {
+  std::vector<uint64_t> starts;
+  uint64_t end = 0;
+  std::vector<SourceTensor> sources;
+  for (const Tensor &tensor : tensors) {
+    uint64_t bytes = elementBytes(tensor.dtype);
+    for (const uint64_t side : tensor.shape) bytes = checkedMultiply<WeightStoreError>(bytes, side, "source tensor size");
+    starts.push_back(end);
+    sources.push_back({.dtype = tensor.dtype, .shape = tensor.shape, .offset = end, .bytes = bytes});
+    end = checkedAdd<WeightStoreError>(end, bytes, "source tensor size");
+  }
+  impl_->files.push_back(std::make_unique<WeightSource>(
+      name, end, [starts, read = std::move(read)](uint64_t offset, std::span<uint8_t> bytes) {
+        // Whoever reads them reads one tensor at a time. The last that begins there has bytes.
+        const auto tensor = static_cast<size_t>(std::ranges::upper_bound(starts, offset) - starts.begin()) - 1;
+        read(tensor, offset - starts[tensor], bytes);
+      }));
+  for (size_t index = 0; index < tensors.size(); ++index) {
+    sources[index].file = impl_->files.front().get();
+    if (!impl_->tensors.emplace(tensors[index].name, std::move(sources[index])).second)
+      throw WeightStoreError("duplicate source tensor: " + tensors[index].name);
+  }
+  if (under) {
+    impl_->tensors.insert(under->impl_->tensors.begin(), under->impl_->tensors.end());
+    impl_->decode = under->impl_->decode;
+  }
+  impl_->under = std::move(under);
+}
+SafetensorsCheckpoint::SafetensorsCheckpoint(Tensors tensors, std::vector<std::shared_ptr<const WeightSource>> files,
+                                             Decode decode, std::shared_ptr<const SafetensorsCheckpoint> under)
+    : impl_(std::make_unique<Impl>()) {
+  impl_->tensors = std::move(tensors);
+  impl_->files = std::move(files);
+  impl_->decode = std::move(decode);
+  impl_->under = std::move(under);
+}
 SafetensorsCheckpoint::~SafetensorsCheckpoint() = default;
 
 bool SafetensorsCheckpoint::holdsValues() const noexcept { return impl_->contents == SourceContents::Files; }
 
+const SafetensorsCheckpoint::Decode &SafetensorsCheckpoint::decode() const noexcept { return impl_->decode; }
 const SourceTensor *SafetensorsCheckpoint::find(std::string_view name) const noexcept {
   const auto found = impl_->tensors.find(name);
   return found == impl_->tensors.end() ? nullptr : &found->second;
@@ -264,6 +306,19 @@ std::vector<std::string> SafetensorsCheckpoint::names(std::string_view prefix) c
     result.push_back(it->first);
   return result;
 }
-void SafetensorsCheckpoint::checkUnchanged() const { for (const auto &source : impl_->files) source->checkUnchanged(); }
+void SafetensorsCheckpoint::checkUnchanged() const {
+  for (const auto &source : impl_->files) source->checkUnchanged();
+  if (impl_->under) impl_->under->checkUnchanged();
+}
+uint64_t SafetensorsCheckpoint::bytes() const noexcept {
+  uint64_t bytes = impl_->under ? impl_->under->bytes() : 0;
+  for (const auto &source : impl_->files)
+    if (source->descriptor() >= 0) bytes += source->bytes();
+  return bytes;
+}
+void SafetensorsCheckpoint::setReads(WeightReads reads) const {
+  for (const auto &source : impl_->files) source->setReads(reads);
+  if (impl_->under) impl_->under->setReads(reads);
+}
 
 } // namespace splash::model

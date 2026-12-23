@@ -67,6 +67,24 @@ Inkling-2-Mini may still reason briefly. In Anthropic Messages, use `thinking`.
 [Tool calls](docs/api.md#tool-calls) ·
 [API details](docs/api.md)
 
+## Make images and videos
+
+On this Mac too, without a server. `splash create` opens
+[a page](docs/generate.md#on-a-page) for it in your browser, and `splash comfyui` your
+[ComfyUI](docs/generate.md#comfyui) with Splash behind its loaders. Or by a command:
+
+```bash
+splash generate 'a red fox in snow' --model Comfy-Org/Z-Image-Turbo --output fox.png
+splash generate 'waves break on black sand at dusk' --output waves.mp4
+```
+
+The first run of a model downloads it: 14.6 GB for this image model, and 58.4 GB for
+videos, which come with sound. Sizes and licenses differ, and some licenses exclude
+countries or commercial use: [the models](docs/generate.md#models). Images can be
+edited too, and videos made from images, videos and sounds of yours:
+[all options](docs/generate.md#options). They build on
+[the work of many others](docs/generate.md#credits).
+
 ## Models
 
 Splash automatically selects a matching DFlash2 draft for each model below.

@@ -6,6 +6,7 @@
 #include "ops/Normalization.hpp"
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <span>
 #include <vector>
@@ -32,8 +33,8 @@ enum class VisionTower : uint8_t { Qwen, Inkling, MuseGlimmer };
 // has three (Muse Glimmer's), 0 for a merger of two. videoPool is the side of
 // the average pool a tower that takes a video applies to each of its
 // temporal groups' patch grids after its last LayerNorm, before the merge
-// (Muse Glimmer's 2: video_compression_ratio 4), 0 for a tower of images
-// alone.
+// (Muse Glimmer's 2: video_compression_ratio 4), 0 for a tower whose text
+// models take images alone (Qwen's, which pools no group).
 struct VisionLayout final {
   VisionTower tower = VisionTower::Qwen;
   uint32_t depth = 27;
@@ -187,9 +188,9 @@ inline constexpr uint32_t kImagePatchPixels = 16;
 inline constexpr uint32_t kImageChannels = 3;
 inline constexpr uint32_t kMaximumImagePatches = 16384;
 // The frames of a video's temporal group, which a tower that takes video
-// embeds into each patch (its configuration's patch_temporal): Muse Glimmer's
-// patch width holds them, from which the loader takes a patch's frames
-// (model::requireVisionLayout).
+// embeds into each patch (its configuration's patch_temporal or
+// temporal_patch_size): Qwen's and Muse Glimmer's patch widths hold them, from
+// which the loader takes a patch's frames (model::requireVisionLayout).
 inline constexpr uint32_t kVideoGroupFrames = 2;
 static_assert(kMuseGlimmerVisionLayout.patchDimension == kImageChannels * kVideoGroupFrames *
                                                              kMuseGlimmerVisionLayout.patchSize *
@@ -203,8 +204,9 @@ static_assert(kMuseGlimmerVisionLayout.patchDimension == kImageChannels * kVideo
 // covers four patches and follows row-major order over the merged grid.
 // A grid of two frames is a video's temporal group, whose tower embeds each
 // patch across both and pools its patch grid `pool` x `pool` before the
-// merge (VisionLayout::videoPool): its sides are multiples of 2 * pool, and
-// each of its tokens covers 4 * pool * pool patches.
+// merge (VisionLayout::videoPool; Qwen's by 1, not at all): its sides are
+// multiples of 2 * pool, and each of its tokens covers 4 * pool * pool
+// patches.
 struct ImageGrid final {
   uint32_t height = 0; // patches
   uint32_t width = 0;
@@ -298,9 +300,9 @@ public:
                       const metal::MetalBuffer &embeddings) const = 0;
 };
 
-// Qwen3.5's tower, from resized pixels. Its projections, LayerNorms and
-// attention are the shared dense operators (ops/DenseLinear.hpp,
-// ops/Normalization.hpp, ops/DenseAttention.hpp).
+// Qwen3.5's tower, from the resized pixels of an image or of a video's group.
+// Its projections, LayerNorms and attention are the shared dense operators
+// (ops/DenseLinear.hpp, ops/Normalization.hpp, ops/DenseAttention.hpp).
 class Vision final : public ImageEncoder {
 public:
   // Scratch footprint before construction, so the caller can reserve it.
@@ -323,6 +325,14 @@ public:
   void encode(metal::CommandGraph &graph, ImageGrid grid,
               const metal::MetalBuffer &pixels,
               const metal::MetalBuffer &embeddings) const override;
+  // encode() that calls `tap` once each block is encoded, with the residual
+  // stream the block leaves, fp32 [patch][hiddenSize] in the merger's order,
+  // for dispatches the caller adds to read it there: Qwen3-VL's DeepStack.
+  // The caller may also submit `graph` there and leave it empty.
+  using Tap = std::function<void(uint32_t block, const metal::MetalBuffer &hidden)>;
+  void encode(metal::CommandGraph &graph, ImageGrid grid,
+              const metal::MetalBuffer &pixels,
+              const metal::MetalBuffer &embeddings, const Tap &tap) const;
 
 private:
   enum class Scratch : uint32_t {

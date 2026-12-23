@@ -14,6 +14,9 @@ enum Preference {
     static let agentFolder = "agentFolder"
     /// Whether the Chat shows its sidebar.
     static let sidebar = "sidebar"
+    /// The Server's tab, and the image or video model picked there.
+    static let modelsTab = "modelsTab"
+    static let generationModel = "generationModel"
     /// The reasoning effort chosen for each model, by its ID; none for its default.
     static let efforts = "efforts"
     /// The launch options set, by flag (`ServeSettings`).
@@ -22,6 +25,9 @@ enum Preference {
     /// them on the next launch should the app quit without stopping them.
     static let serverPID = "serverPID"
     static let installerPID = "installerPID"
+    /// The browser page and ComfyUI, likewise.
+    static let pagePID = "pagePID"
+    static let comfyUIPID = "comfyUIPID"
     /// The port of the server an app before 1.6 kept beside its ID alone (`Server.stopLeftover`).
     static let olderServerPort = "serverPort"
 }
@@ -974,19 +980,32 @@ enum ContextLength {
     }
 }
 
-/// Where the API key is kept: an item of the login Keychain.
+/// Where a secret is kept, as the API key: an item of the login Keychain, or of the one in memory
+/// that the tests have in its place.
 struct Keychain: Sendable {
     /// The app's own.
-    static let app = Keychain(service: "Splash")
+    static let app = Keychain(store: LoginKeychain(), service: "Splash")
 
+    let store: any KeychainStore
     let service: String
     var account = "API key"
 
     /// Why the Keychain didn't read or keep the key.
     struct Failure: LocalizedError {
         let status: OSStatus
-        var errorDescription: String? { SecCopyErrorMessageString(status, nil) as String? ?? "Keychain error \(status)." }
+        /// The account of the item, which tells it from the app's others.
+        let account: String
+        var errorDescription: String? {
+            // macOS deletes an item for no app of another signature than the one that made it.
+            if status == errSecInvalidOwnerEdit {
+                return "Another copy of Splash saved it. In Keychain Access, delete the “Splash” item whose account is “\(account)”."
+            }
+            return SecCopyErrorMessageString(status, nil) as String? ?? "Keychain error \(status)."
+        }
     }
+
+    /// The item that keeps the secret of another `account` beside this one.
+    func item(of account: String) -> Keychain { Keychain(store: store, service: service, account: account) }
 
     private var query: [CFString: Any] {
         [kSecClass: kSecClassGenericPassword, kSecAttrService: service, kSecAttrAccount: account]
@@ -994,25 +1013,71 @@ struct Keychain: Sendable {
 
     /// The key kept, or nil for none; throws when the Keychain doesn't give it, as when access to it
     /// is denied.
-    func read() throws -> String? {
-        var item: CFTypeRef?
-        let status = SecItemCopyMatching(query.merging([kSecReturnData: true, kSecMatchLimit: kSecMatchLimitOne]) { $1 } as CFDictionary, &item)
+    func read() throws -> String? { try item()?.key }
+
+    /// The same with the comment beside it (`replace`).
+    func item() throws -> (key: String, comment: String?)? {
+        let (status, found) = find([kSecReturnData: true, kSecReturnAttributes: true])
         if status == errSecItemNotFound { return nil }
-        guard status == errSecSuccess, let data = item as? Data else { throw Failure(status: status) }
-        return String(decoding: data, as: UTF8.self)
+        guard status == errSecSuccess, let data = found[kSecValueData] as? Data else { throw Failure(status: status, account: account) }
+        return (String(decoding: data, as: UTF8.self), found[kSecAttrComment] as? String)
+    }
+
+    /// The comment beside the key, which the Keychain gives to any app and without asking the user;
+    /// nil for none.
+    var comment: String? { find([kSecReturnAttributes: true]).found[kSecAttrComment] as? String }
+
+    private func find(_ wanted: [CFString: Any]) -> (status: OSStatus, found: [CFString: Any]) {
+        store.find(query.merging(wanted) { $1 })
+    }
+
+    /// Keeps `key` with `comment` beside it as a new item in place of the one kept, which another
+    /// app may have made: this one could then not read what it writes there.
+    func replace(with key: String, comment: String) throws {
+        try remove()
+        let item: [CFString: Any] = [kSecValueData: Data(key.utf8), kSecAttrComment: comment]
+        let status = store.add(query.merging(item) { $1 })
+        guard status == errSecSuccess else { throw Failure(status: status, account: account) }
     }
 
     /// Keeps `key` in place of the one kept; nil or empty removes it.
     func write(_ key: String?) throws {
-        var status: OSStatus
-        if let key, !key.isEmpty {
-            let data: [CFString: Any] = [kSecValueData: Data(key.utf8)]
-            status = SecItemUpdate(query as CFDictionary, data as CFDictionary)
-            if status == errSecItemNotFound { status = SecItemAdd(query.merging(data) { $1 } as CFDictionary, nil) }
-        } else {
-            status = SecItemDelete(query as CFDictionary)
-            if status == errSecItemNotFound { status = errSecSuccess }
-        }
-        guard status == errSecSuccess else { throw Failure(status: status) }
+        guard let key, !key.isEmpty else { return try remove() }
+        let data: [CFString: Any] = [kSecValueData: Data(key.utf8)]
+        var status = store.update(query, with: data)
+        if status == errSecItemNotFound { status = store.add(query.merging(data) { $1 }) }
+        guard status == errSecSuccess else { throw Failure(status: status, account: account) }
     }
+
+    /// Removes the key, if there is one.
+    func remove() throws {
+        let status = store.delete(query)
+        guard status == errSecSuccess || status == errSecItemNotFound else { throw Failure(status: status, account: account) }
+    }
+}
+
+/// The calls a `Keychain` makes of what holds its items, by macOS's own attributes and statuses.
+protocol KeychainStore: Sendable {
+    /// What `query` asks for of the one item it names.
+    func find(_ query: [CFString: Any]) -> (status: OSStatus, found: [CFString: Any])
+    func add(_ item: [CFString: Any]) -> OSStatus
+    func update(_ query: [CFString: Any], with changes: [CFString: Any]) -> OSStatus
+    func delete(_ query: [CFString: Any]) -> OSStatus
+}
+
+/// The user's login Keychain. Nothing else of the app calls macOS's Keychain.
+struct LoginKeychain: KeychainStore {
+    func find(_ query: [CFString: Any]) -> (status: OSStatus, found: [CFString: Any]) {
+        var item: CFTypeRef?
+        let status = SecItemCopyMatching(query.merging([kSecMatchLimit: kSecMatchLimitOne]) { $1 } as CFDictionary, &item)
+        return (status, item as? [CFString: Any] ?? [:])
+    }
+
+    func add(_ item: [CFString: Any]) -> OSStatus { SecItemAdd(item as CFDictionary, nil) }
+
+    func update(_ query: [CFString: Any], with changes: [CFString: Any]) -> OSStatus {
+        SecItemUpdate(query as CFDictionary, changes as CFDictionary)
+    }
+
+    func delete(_ query: [CFString: Any]) -> OSStatus { SecItemDelete(query as CFDictionary) }
 }

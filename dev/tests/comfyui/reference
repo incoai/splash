@@ -1,0 +1,3 @@
+#!/bin/sh
+# The reference engine as a command, for SPLASH_ENGINE.
+exec "${REFERENCE_PYTHON:-python3}" -B "$(dirname "$0")/reference.py" "$@"

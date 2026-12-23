@@ -1,0 +1,348 @@
+[
+ {
+  "id": "Comfy-Org/MiniMax-H3",
+  "title": "MiniMax-H3",
+  "weights": "INT8",
+  "video": true,
+  "references": false,
+  "family": "MiniMax-H3",
+  "notice": "In the European Union, the United Kingdom, South Korea and the United States it takes a separate license from MiniMax",
+  "license": "https://huggingface.co/MiniMaxAI/MiniMax-H3/blob/main/LICENSE",
+  "files": {
+   "Comfy-Org/MiniMax-H3@4b53a35191437de05370da548e59aeabe2a5a09a": {
+    "diffusion_models/minimax_h3_fl2va_pruned_int8_convrot.safetensors": 20970379616,
+    "vae/minimax_h3_video_vae_int8_convrot.safetensors": 2811065184,
+    "vae/minimax_h3_audio_vae_fp32.safetensors": 605254808,
+    "vae/minimax_h3_sol_vae_int8_convrot.safetensors": 1988306504,
+    "loras/pika_h3_flex_fl2va_v1_bf16.safetensors": 1956172304,
+    "text_encoders/qwen3vl_32b_minimax_h3_int8_convrot.safetensors": 27141342152
+   },
+   "Kijai/MiniMax-H3-TAE@bcec7bc2b0e0a277bd0d5c028605590de711bfb6": {
+    "vae_approx/taeh3.safetensors": 9791388
+   },
+   "Kijai/MiniMax-H3_comfy@01187b7590c2b2d9a4317ad35570604b7f3e8267": {
+    "loras/minimax_h3_fl2v_turbo_8step_v1.2_768p_pruned_avg_rank_24_bf16.safetensors": 335604966,
+    "loras/pi-H3/minimax_pi_h3_1_5_2step_fl2va_pruned_rank_64_fp16.safetensors": 582380600
+   },
+   "lightx2v/Minimax-h3-Turbo@ff0edf44b7a96e1b1b4a0c84287dfe9f6a7d133e": {
+    "minimax_h3_fl2v_turbo_4step_v1.3_768p_comfyui_bf16.safetensors": 1956193000
+   },
+   "MiniMaxAI/MiniMax-H3@12253298adb81e36757eabebb81d2ba1c0cc70cc": {
+    "docs/VIDEO_PROMPT_WRITING_GUIDE_base_en.md": 15773,
+    "tokenizer/tokenizer.json": 7032403,
+    "tokenizer/tokenizer_config.json": 11003
+   }
+  },
+  "later": {}
+ },
+ {
+  "id": "Comfy-Org/MiniMax-H3:Ref2VA",
+  "title": "MiniMax-H3 from pictures",
+  "weights": "INT8",
+  "video": true,
+  "references": true,
+  "family": "MiniMax-H3",
+  "notice": "In the European Union, the United Kingdom, South Korea and the United States it takes a separate license from MiniMax",
+  "license": "https://huggingface.co/MiniMaxAI/MiniMax-H3/blob/main/LICENSE",
+  "files": {
+   "Comfy-Org/MiniMax-H3@4b53a35191437de05370da548e59aeabe2a5a09a": {
+    "diffusion_models/minimax_h3_ref2va_pruned_int8_convrot.safetensors": 20970379616,
+    "vae/minimax_h3_video_vae_int8_convrot.safetensors": 2811065184,
+    "vae/minimax_h3_audio_vae_fp32.safetensors": 605254808,
+    "vae/minimax_h3_sol_vae_int8_convrot.safetensors": 1988306504,
+    "loras/pika_h3_flex_ref2va_v1_bf16.safetensors": 1956172304,
+    "text_encoders/qwen3vl_32b_minimax_h3_int8_convrot.safetensors": 27141342152
+   },
+   "Kijai/MiniMax-H3-TAE@bcec7bc2b0e0a277bd0d5c028605590de711bfb6": {
+    "vae_approx/taeh3.safetensors": 9791388
+   },
+   "MiniMaxAI/MiniMax-H3@12253298adb81e36757eabebb81d2ba1c0cc70cc": {
+    "docs/VIDEO_PROMPT_WRITING_GUIDE_base_en.md": 15773,
+    "docs/VIDEO_PROMPT_WRITING_GUIDE_ref_en.md": 23553,
+    "tokenizer/tokenizer.json": 7032403,
+    "tokenizer/tokenizer_config.json": 11003
+   }
+  },
+  "later": {}
+ },
+ {
+  "id": "Comfy-Org/MiniMax-H3-Image",
+  "title": "MiniMax-H3-Image",
+  "weights": "INT8",
+  "video": false,
+  "references": true,
+  "family": "MiniMax-H3",
+  "notice": "In the European Union, the United Kingdom, South Korea and the United States it takes a separate license from MiniMax",
+  "license": "https://huggingface.co/MiniMaxAI/MiniMax-H3-Image/blob/main/LICENSE",
+  "files": {
+   "Comfy-Org/MiniMax-H3-Image@bacff39403ac8e4a4cb6e34d5a130455b3da3bf2": {
+    "diffusion_models/minimax_h3_image_pruned_int8_convrot.safetensors": 20979314802,
+    "vae/minimax_h3_image_vae_fp16.safetensors": 1168505312
+   },
+   "MiniMaxAI/MiniMax-H3-Image-PE@35603d4b63949afa12cb098227fffefedf081afa": {
+    "prompt/t2i/system_prompt.txt": 327,
+    "prompt/t2i/task_prompt.txt": 15821,
+    "prompt/t2i/request_params.json": 1034,
+    "prompt/edit/task_prompt.txt": 38489
+   },
+   "Kijai/MiniMax-H3-TAE@bcec7bc2b0e0a277bd0d5c028605590de711bfb6": {
+    "vae_approx/taeh3_image.safetensors": 4962952
+   },
+   "Comfy-Org/MiniMax-H3@4b53a35191437de05370da548e59aeabe2a5a09a": {
+    "text_encoders/qwen3vl_32b_minimax_h3_int8_convrot.safetensors": 27141342152
+   },
+   "MiniMaxAI/MiniMax-H3@12253298adb81e36757eabebb81d2ba1c0cc70cc": {
+    "tokenizer/tokenizer.json": 7032403,
+    "tokenizer/tokenizer_config.json": 11003
+   }
+  },
+  "later": {}
+ },
+ {
+  "id": "Comfy-Org/Qwen-Image-2.1:Turbo",
+  "title": "Qwen-Image-2.1",
+  "weights": "INT8",
+  "video": false,
+  "references": true,
+  "family": "Qwen-Image-2.1",
+  "notice": "It is licensed for research and evaluation alone, and commercial use takes a separate license from Qwen",
+  "license": "https://huggingface.co/Qwen/Qwen-Image-2.1-Turbo/blob/main/LICENSE",
+  "files": {
+   "Comfy-Org/Qwen-Image-2.1@aacf31a6d48e707f352ecba714cee0680da3479b": {
+    "text_encoders/qwen3vl_8b_int8_convrot.safetensors": 9350798360,
+    "diffusion_models/qwen_image_2.1_turbo_int8_convrot.safetensors": 7256787829,
+    "vae/qwen_image_2.1_vae_bf16.safetensors": 675509688
+   },
+   "Qwen/Qwen-Image-2.1-Turbo@fc13ba1986fcb905854dc8de2f52eee395f49b5b": {
+    "processor/tokenizer.json": 11422650
+   }
+  },
+  "later": {
+   "4": {
+    "lightx2v/Qwen-Image-2.1-Lightning-v2-RL@682b2529ffb5ae9ba39ceb81a31ce99e602da2ee": {
+     "qwen_image_21_lightning_v2_rl_4steps_lora_rank64.safetensors": 688056648
+    },
+    "Comfy-Org/Qwen-Image-2.1@aacf31a6d48e707f352ecba714cee0680da3479b": {
+     "loras/qwen_image_2.1_turbo_lora_avg_rank_178_bf16.safetensors": 913314512
+    }
+   }
+  }
+ },
+ {
+  "id": "Comfy-Org/Z-Image-Turbo",
+  "title": "Z-Image-Turbo",
+  "weights": "INT8",
+  "video": false,
+  "references": false,
+  "family": "Z-Image",
+  "notice": "Its license, Apache 2.0, allows commercial use",
+  "license": "https://github.com/Tongyi-MAI/Z-Image/blob/main/LICENSE",
+  "files": {
+   "Comfy-Org/Z-Image-Turbo@6fc90a3b1b653e935a0d175e260736de25b84df5": {
+    "split_files/text_encoders/qwen_3_4b.safetensors": 8044982048,
+    "split_files/diffusion_models/z_image_turbo_int8_convrot.safetensors": 6201001296,
+    "split_files/vae/ae.safetensors": 335304388
+   },
+   "Tongyi-MAI/Z-Image-Turbo@f332072aa78be7aecdf3ee76d5c247082da564a6": {
+    "tokenizer/tokenizer.json": 11422654
+   }
+  },
+  "later": {}
+ },
+ {
+  "id": "ideogram-ai/Ideogram-4.6-dev-Comfy",
+  "title": "Ideogram-4.6",
+  "weights": "INT8",
+  "video": false,
+  "references": true,
+  "family": "Ideogram-4.6",
+  "notice": "It is licensed for non-commercial use, and for commercial use by those with a revenue below US$1 million a year, but not for a commercial service that gives others the model",
+  "license": "https://huggingface.co/ideogram-ai/Ideogram-4.6-dev-Comfy/blob/main/model_licenses/LICENSE-IDEOGRAM-4-6-NON-COMMERCIAL",
+  "files": {
+   "ideogram-ai/Ideogram-4.6-dev-Comfy@d93b2476272e07ca999f8931ed950b7d8691c2ac": {
+    "diffusion_models/ideogram_4.6_int8_convrot.safetensors": 9588217306,
+    "vae/flux2-vae.safetensors": 336211292
+   },
+   "Comfy-Org/Qwen-Image-2.1@aacf31a6d48e707f352ecba714cee0680da3479b": {
+    "text_encoders/qwen3vl_8b_int8_convrot.safetensors": 9350798360
+   },
+   "Qwen/Qwen-Image-2.1-Turbo@fc13ba1986fcb905854dc8de2f52eee395f49b5b": {
+    "processor/tokenizer.json": 11422650
+   }
+  },
+  "later": {}
+ },
+ {
+  "id": "Comfy-Org/MiniMax-H3:BF16",
+  "title": "MiniMax-H3",
+  "weights": "BF16",
+  "video": true,
+  "references": false,
+  "family": "MiniMax-H3",
+  "notice": "In the European Union, the United Kingdom, South Korea and the United States it takes a separate license from MiniMax",
+  "license": "https://huggingface.co/MiniMaxAI/MiniMax-H3/blob/main/LICENSE",
+  "files": {
+   "Comfy-Org/MiniMax-H3@4b53a35191437de05370da548e59aeabe2a5a09a": {
+    "diffusion_models/minimax_h3_fl2va_pruned_bf16.safetensors": 40225724176,
+    "vae/minimax_h3_video_vae_fp16.safetensors": 5207808496,
+    "vae/minimax_h3_audio_vae_fp32.safetensors": 605254808,
+    "vae/minimax_h3_sol_vae_fp16.safetensors": 3596335728,
+    "loras/pika_h3_flex_fl2va_v1_bf16.safetensors": 1956172304,
+    "text_encoders/qwen3vl_32b_minimax_h3_bf16.safetensors": 51506295256
+   },
+   "Kijai/MiniMax-H3-TAE@bcec7bc2b0e0a277bd0d5c028605590de711bfb6": {
+    "vae_approx/taeh3.safetensors": 9791388
+   },
+   "Kijai/MiniMax-H3_comfy@01187b7590c2b2d9a4317ad35570604b7f3e8267": {
+    "loras/minimax_h3_fl2v_turbo_8step_v1.2_768p_pruned_avg_rank_24_bf16.safetensors": 335604966,
+    "loras/pi-H3/minimax_pi_h3_1_5_2step_fl2va_pruned_rank_64_fp16.safetensors": 582380600
+   },
+   "lightx2v/Minimax-h3-Turbo@ff0edf44b7a96e1b1b4a0c84287dfe9f6a7d133e": {
+    "minimax_h3_fl2v_turbo_4step_v1.3_768p_comfyui_bf16.safetensors": 1956193000
+   },
+   "MiniMaxAI/MiniMax-H3@12253298adb81e36757eabebb81d2ba1c0cc70cc": {
+    "docs/VIDEO_PROMPT_WRITING_GUIDE_base_en.md": 15773,
+    "tokenizer/tokenizer.json": 7032403,
+    "tokenizer/tokenizer_config.json": 11003
+   }
+  },
+  "later": {}
+ },
+ {
+  "id": "Comfy-Org/MiniMax-H3:Ref2VA-BF16",
+  "title": "MiniMax-H3 from pictures",
+  "weights": "BF16",
+  "video": true,
+  "references": true,
+  "family": "MiniMax-H3",
+  "notice": "In the European Union, the United Kingdom, South Korea and the United States it takes a separate license from MiniMax",
+  "license": "https://huggingface.co/MiniMaxAI/MiniMax-H3/blob/main/LICENSE",
+  "files": {
+   "Comfy-Org/MiniMax-H3@4b53a35191437de05370da548e59aeabe2a5a09a": {
+    "diffusion_models/minimax_h3_ref2va_pruned_bf16.safetensors": 40225724176,
+    "vae/minimax_h3_video_vae_fp16.safetensors": 5207808496,
+    "vae/minimax_h3_audio_vae_fp32.safetensors": 605254808,
+    "vae/minimax_h3_sol_vae_fp16.safetensors": 3596335728,
+    "loras/pika_h3_flex_ref2va_v1_bf16.safetensors": 1956172304,
+    "text_encoders/qwen3vl_32b_minimax_h3_bf16.safetensors": 51506295256
+   },
+   "Kijai/MiniMax-H3-TAE@bcec7bc2b0e0a277bd0d5c028605590de711bfb6": {
+    "vae_approx/taeh3.safetensors": 9791388
+   },
+   "MiniMaxAI/MiniMax-H3@12253298adb81e36757eabebb81d2ba1c0cc70cc": {
+    "docs/VIDEO_PROMPT_WRITING_GUIDE_base_en.md": 15773,
+    "docs/VIDEO_PROMPT_WRITING_GUIDE_ref_en.md": 23553,
+    "tokenizer/tokenizer.json": 7032403,
+    "tokenizer/tokenizer_config.json": 11003
+   }
+  },
+  "later": {}
+ },
+ {
+  "id": "Comfy-Org/MiniMax-H3-Image:BF16",
+  "title": "MiniMax-H3-Image",
+  "weights": "BF16",
+  "video": false,
+  "references": true,
+  "family": "MiniMax-H3",
+  "notice": "In the European Union, the United Kingdom, South Korea and the United States it takes a separate license from MiniMax",
+  "license": "https://huggingface.co/MiniMaxAI/MiniMax-H3-Image/blob/main/LICENSE",
+  "files": {
+   "Comfy-Org/MiniMax-H3-Image@bacff39403ac8e4a4cb6e34d5a130455b3da3bf2": {
+    "diffusion_models/minimax_h3_image_pruned_bf16.safetensors": 40234657162,
+    "vae/minimax_h3_image_vae_fp16.safetensors": 1168505312
+   },
+   "MiniMaxAI/MiniMax-H3-Image-PE@35603d4b63949afa12cb098227fffefedf081afa": {
+    "prompt/t2i/system_prompt.txt": 327,
+    "prompt/t2i/task_prompt.txt": 15821,
+    "prompt/t2i/request_params.json": 1034,
+    "prompt/edit/task_prompt.txt": 38489
+   },
+   "Kijai/MiniMax-H3-TAE@bcec7bc2b0e0a277bd0d5c028605590de711bfb6": {
+    "vae_approx/taeh3_image.safetensors": 4962952
+   },
+   "Comfy-Org/MiniMax-H3@4b53a35191437de05370da548e59aeabe2a5a09a": {
+    "text_encoders/qwen3vl_32b_minimax_h3_bf16.safetensors": 51506295256
+   },
+   "MiniMaxAI/MiniMax-H3@12253298adb81e36757eabebb81d2ba1c0cc70cc": {
+    "tokenizer/tokenizer.json": 7032403,
+    "tokenizer/tokenizer_config.json": 11003
+   }
+  },
+  "later": {}
+ },
+ {
+  "id": "Comfy-Org/Qwen-Image-2.1:Turbo-BF16",
+  "title": "Qwen-Image-2.1",
+  "weights": "BF16",
+  "video": false,
+  "references": true,
+  "family": "Qwen-Image-2.1",
+  "notice": "It is licensed for research and evaluation alone, and commercial use takes a separate license from Qwen",
+  "license": "https://huggingface.co/Qwen/Qwen-Image-2.1-Turbo/blob/main/LICENSE",
+  "files": {
+   "Comfy-Org/Qwen-Image-2.1@aacf31a6d48e707f352ecba714cee0680da3479b": {
+    "text_encoders/qwen3vl_8b_bf16.safetensors": 17534334616,
+    "diffusion_models/qwen_image_2.1_turbo_bf16.safetensors": 14230280616,
+    "vae/qwen_image_2.1_vae_bf16.safetensors": 675509688
+   },
+   "Qwen/Qwen-Image-2.1-Turbo@fc13ba1986fcb905854dc8de2f52eee395f49b5b": {
+    "processor/tokenizer.json": 11422650
+   }
+  },
+  "later": {
+   "4": {
+    "lightx2v/Qwen-Image-2.1-Lightning-v2-RL@682b2529ffb5ae9ba39ceb81a31ce99e602da2ee": {
+     "qwen_image_21_lightning_v2_rl_4steps_lora_rank64.safetensors": 688056648
+    },
+    "Comfy-Org/Qwen-Image-2.1@aacf31a6d48e707f352ecba714cee0680da3479b": {
+     "loras/qwen_image_2.1_turbo_lora_avg_rank_178_bf16.safetensors": 913314512
+    }
+   }
+  }
+ },
+ {
+  "id": "Comfy-Org/Z-Image-Turbo:BF16",
+  "title": "Z-Image-Turbo",
+  "weights": "BF16",
+  "video": false,
+  "references": false,
+  "family": "Z-Image",
+  "notice": "Its license, Apache 2.0, allows commercial use",
+  "license": "https://github.com/Tongyi-MAI/Z-Image/blob/main/LICENSE",
+  "files": {
+   "Comfy-Org/Z-Image-Turbo@6fc90a3b1b653e935a0d175e260736de25b84df5": {
+    "split_files/text_encoders/qwen_3_4b.safetensors": 8044982048,
+    "split_files/diffusion_models/z_image_turbo_bf16.safetensors": 12309866400,
+    "split_files/vae/ae.safetensors": 335304388
+   },
+   "Tongyi-MAI/Z-Image-Turbo@f332072aa78be7aecdf3ee76d5c247082da564a6": {
+    "tokenizer/tokenizer.json": 11422654
+   }
+  },
+  "later": {}
+ },
+ {
+  "id": "ideogram-ai/Ideogram-4.6-dev-Comfy:BF16",
+  "title": "Ideogram-4.6",
+  "weights": "BF16",
+  "video": false,
+  "references": true,
+  "family": "Ideogram-4.6",
+  "notice": "It is licensed for non-commercial use, and for commercial use by those with a revenue below US$1 million a year, but not for a commercial service that gives others the model",
+  "license": "https://huggingface.co/ideogram-ai/Ideogram-4.6-dev-Comfy/blob/main/model_licenses/LICENSE-IDEOGRAM-4-6-NON-COMMERCIAL",
+  "files": {
+   "ideogram-ai/Ideogram-4.6-dev-Comfy@d93b2476272e07ca999f8931ed950b7d8691c2ac": {
+    "diffusion_models/ideogram_4.6_bf16.safetensors": 18563372656,
+    "vae/flux2-vae.safetensors": 336211292
+   },
+   "Comfy-Org/Qwen-Image-2.1@aacf31a6d48e707f352ecba714cee0680da3479b": {
+    "text_encoders/qwen3vl_8b_bf16.safetensors": 17534334616
+   },
+   "Qwen/Qwen-Image-2.1-Turbo@fc13ba1986fcb905854dc8de2f52eee395f49b5b": {
+    "processor/tokenizer.json": 11422650
+   }
+  },
+  "later": {}
+ }
+]

@@ -16,6 +16,7 @@
 // is refused before any image loads, naming the options.
 #import <Foundation/Foundation.h>
 
+#include "ParallelFor.hpp"
 #include "engine/MemoryPlan.hpp"
 #include "metal/MetalBackend.hpp"
 #include "model/ModelDescriptor.hpp"
@@ -69,7 +70,7 @@ int main(int argc, char **argv) {
       const model::LoadedModel loaded = model::loadModel(backend, root, descriptor, options);
       const auto images = loaded.images->contents();
       std::vector<std::string> digests(images.size());
-      model::parallelFor(images.size(), [&](size_t index, unsigned) {
+      parallelFor(images.size(), [&](size_t index, unsigned) {
         digests[index] = model::weightDigest(images[index].bytes);
       });
       std::cout << '[';

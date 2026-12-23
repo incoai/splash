@@ -23,6 +23,8 @@ struct Runtime: Sendable {
     /// The settings of the user's login shell the app takes (`takesShellSetting`), once read
     /// (`readShellSettings`).
     let shellSettings = ShellSettings()
+    /// The token the user signed in with (`HubAccount`).
+    let hubToken = HubToken()
 
     static func locate() -> Runtime? {
         let candidates = [
@@ -40,6 +42,7 @@ struct Runtime: Sendable {
     var python: URL { root.appending(path: packaged ? "python/bin/python3" : ".venv/bin/python") }
     var engine: URL { root.appending(path: packaged ? "engine/splash" : "build/splash") }
     var suggestedModels: URL { root.appending(path: "install/suggested-models.tsv") }
+    var generationModels: URL { root.appending(path: "install/generation-models.json") }
     /// The web chat's Markdown, code highlighting and link rules, which the Chat's transcript uses too.
     var markdownScripts: [URL] {
         ["markdown-it-15.0.2.min.js", "highlight-11.12.0.min.js", "markdown-links.js"]
@@ -83,11 +86,18 @@ struct Runtime: Sendable {
         scriptCommand("install/launcher.py", arguments)
     }
 
+    /// The same for a terminal to type, each word quoted for the shell.
+    func commandLine(_ arguments: [String]) -> String {
+        command(arguments).map { "'" + $0.replacing("'", with: #"'\''"#) + "'" }.joined(separator: " ")
+    }
+
     /// The command line that downloads and installs `model`, the installer `splash serve` runs
-    /// before it serves, reporting download progress as JSON lines.
-    func installCommand(_ model: String, textOnly: Bool = false) -> [String] {
+    /// before it serves, reporting download progress as JSON lines; of an image or video model with
+    /// what so many `steps` need.
+    func installCommand(_ model: String, textOnly: Bool = false, steps: Int? = nil) -> [String] {
         scriptCommand("install/models.py",
-                      ["--model", model] + sourceFlags(textOnly) + ["prepare", "--json-progress"])
+                      ["--model", model] + sourceFlags(textOnly) + ["prepare", "--json-progress"]
+                          + (steps.map { ["--steps", String($0)] } ?? []))
     }
 
     func componentCommand(_ kind: ModelComponent, repo: String) -> [String] {
@@ -111,9 +121,10 @@ struct Runtime: Sendable {
     /// The command line of the installer removing `model`, an installed one. Named alone, the model
     /// takes every installation of it, Text only's included (`install/upstream.py` `_selections_of`);
     /// `textOnly` names the one a model installed with Text only alone has (`InstalledModel.textOnly`),
-    /// as the model alone names no installation then.
-    func removeCommand(_ model: String, textOnly: Bool = false) -> [String] {
-        scriptCommand("install/models.py", ["--model", model] + sourceFlags(textOnly) + ["remove"])
+    /// as the model alone names no installation then. The models `parts` go with it, or none does.
+    func removeCommand(_ model: String, with parts: [String] = [], textOnly: Bool = false) -> [String] {
+        scriptCommand("install/models.py",
+                      ["--model", model] + sourceFlags(textOnly) + ["remove"] + parts.flatMap { ["--with", $0] })
     }
 
     /// Removal unlinks the requested selection last. Hold the link itself, not its assembly:
@@ -328,7 +339,10 @@ struct Runtime: Sendable {
             return InstalledModel(id: record.model, bytes: files.values.reduce(0, +), family: record.family,
                                   draft: record.sources?.draft?.repo,
                                   towerless: record.visionFormat == "none" && record.visionUnavailable == nil,
-                                  quantizableWeights: record.quantizableWeights, reasoning: record.reasoning)
+                                  quantizableWeights: record.quantizableWeights, reasoning: record.reasoning,
+                                  steps: Set(record.files.keys.compactMap { path in
+                                      path.wholeMatch(of: /adapter_(\d+)\/.*/).flatMap { Int($0.1) }
+                                  }))
         }
         let owners = (try? manager.contentsOfDirectory(at: models, includingPropertiesForKeys: nil)) ?? []
         let named = owners.filter { !$0.lastPathComponent.hasPrefix(".") }
@@ -565,6 +579,9 @@ struct InstalledModel: Identifiable, Hashable, Sendable {
     /// What its own chat template makes of the reasoning efforts (its record's `reasoning`); nil
     /// where its record doesn't say, as `quantizableWeights` is.
     var reasoning: ModelReasoning?
+    /// The numbers of steps that it has an adapter for, of an image or video model (`SpeedAdapter`
+    /// in `install/generation_models.py`).
+    var steps: Set<Int> = []
 
     /// Whether it is model files on this Mac that are a GGUF file, or a folder holding one besides
     /// a projector, as they were measured; the vision projector they may be given is a GGUF's.

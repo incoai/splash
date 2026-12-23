@@ -217,7 +217,9 @@ enum class HostStepGpu : uint8_t {
 // host step, once the step returned (below), whatever work runs ahead of it,
 // and each later one once the wait before it was met: the work between two
 // waits, with the agent's part, must end within it. Longer work, such as the
-// encodes of a prefill command's images, runs as a command of its own.
+// encodes of a prefill command's images, runs as a command of its own, or
+// beside a host step, which commits the wait after it once the agent has its
+// work (diffusion::AneBlock::finish).
 //
 // A Host step runs `work` on the CPU once all earlier work has completed and
 // holds all later work until it returned: the GPU raises a shared event the

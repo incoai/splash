@@ -1,8 +1,11 @@
 #include "AwakeClock.hpp"
+#include "IdleSleepAssertion.hpp"
 #include "LegacyWeightCache.hpp"
 #include "StderrLine.hpp"
 #include "Supervision.hpp"
-#include "VideoFrames.hpp"
+#include "MediaReader.hpp"
+#include "diffusion/Command.hpp"
+#include "diffusion/Steps.hpp"
 #include "engine/FdTransport.hpp"
 #include "engine/Bootstrap.hpp"
 #include "engine/Json.hpp"
@@ -10,10 +13,8 @@
 #include "engine/NativeArguments.hpp"
 #include "model/ModelDescriptor.hpp"
 
-#include <IOKit/pwr_mgt/IOPMLib.h>
 #include <dispatch/dispatch.h>
 #include <mach-o/dyld.h>
-#include <mach/mach_error.h>
 #include <sysexits.h>
 #include <unistd.h>
 
@@ -109,43 +110,6 @@ private:
   dispatch_source_t timer_;
 };
 
-// Keeps the Mac from sleeping automatically while held, as `caffeinate -i`
-// does: the display may still sleep, and the lid, the Sleep command or a low
-// battery still sleep the Mac; requests continue when it wakes. Without the
-// assertion the engine serves on and says so once.
-class IdleSleepAssertion final {
-public:
-  IdleSleepAssertion() = default;
-  ~IdleSleepAssertion() { hold(false); }
-  IdleSleepAssertion(const IdleSleepAssertion &) = delete;
-  IdleSleepAssertion &operator=(const IdleSleepAssertion &) = delete;
-
-  void hold(bool held) noexcept {
-    if (held == (assertion_ != kIOPMNullAssertionID))
-      return;
-    if (!held) {
-      IOPMAssertionRelease(assertion_);
-      assertion_ = kIOPMNullAssertionID;
-      return;
-    }
-    const IOReturn result = IOPMAssertionCreateWithName(
-        kIOPMAssertPreventUserIdleSystemSleep, kIOPMAssertionLevelOn,
-        CFSTR("Splash is serving a request"), &assertion_);
-    if (result == kIOReturnSuccess)
-      return;
-    assertion_ = kIOPMNullAssertionID;
-    if (reported_)
-      return;
-    reported_ = true;
-    logLine("Splash cannot keep the Mac awake while requests run (",
-            mach_error_string(result), "); it may sleep during one.");
-  }
-
-private:
-  IOPMAssertionID assertion_ = kIOPMNullAssertionID;
-  bool reported_ = false;
-};
-
 void printUsage(std::string_view executable) {
   const std::string command(executable);
   writeStderrLine(
@@ -165,15 +129,18 @@ void printUsage(std::string_view executable) {
   writeStderrLine("       " + command + " model-check mlx-affine none|safetensors CONFIG [SHARDS] [DRAFT_CONFIG]");
   writeStderrLine("       " + command + " model-check gguf none|gguf CONFIG GGUF_HEADERS [DRAFT_CONFIG]");
   writeStderrLine("       " + command + " vision-check mlx-affine|gguf safetensors|gguf CONFIG ROOT [headers]");
-  writeStderrLine("       " + command + " device-check");
+  writeStderrLine("       " + command + " device-check [generate]");
   writeStderrLine("       " + command + " families");
-  writeStderrLine("       " + command + " video-frames VIDEO_FILE");
+  writeStderrLine("       " + command + " video-frames VIDEO_FILE [SECONDS]");
+  writeStderrLine("       " + command + " sound-samples FILE RATE COUNT [counted]");
+  writeStderrLine("       " + command + " generate MODEL_DIRECTORY");
+  writeStderrLine("       " + command + " steps");
 }
 
 // Reports the exception in flight on stderr, as every command ends on one,
 // and returns its exit status from sysexits(3): EX_USAGE, after the usage,
-// for a command line; EX_DATAERR for a model root it cannot serve; EX_IOERR
-// for an I/O failure; else EX_SOFTWARE.
+// for a command line; EX_DATAERR for a model root it cannot serve, or a video or
+// sound it cannot read; EX_IOERR for an I/O failure; else EX_SOFTWARE.
 int reportFailure(std::string_view executable) {
   try {
     throw;
@@ -182,6 +149,9 @@ int reportFailure(std::string_view executable) {
     printUsage(executable);
     return EX_USAGE;
   } catch (const engine::ModelRootError &error) {
+    writeStderrLine(std::string("error: ") + error.what());
+    return EX_DATAERR;
+  } catch (const media::MediaError &error) {
     writeStderrLine(std::string("error: ") + error.what());
     return EX_DATAERR;
   } catch (const std::system_error &error) {
@@ -211,6 +181,8 @@ std::filesystem::path executablePath() {
   return path;
 }
 
+std::filesystem::path metallibPath() { return executablePath().parent_path() / "splash.metallib"; }
+
 // Splash's caches in the home directory; empty without one.
 std::filesystem::path splashCaches() {
   const char *home = std::getenv("HOME");
@@ -221,8 +193,7 @@ std::filesystem::path splashCaches() {
 engine::RuntimeBootstrapConfig
 bootstrapConfig(const engine::NativeArguments &arguments) {
   engine::RuntimeBootstrapConfig config;
-  config.resources.metallibPath =
-      executablePath().parent_path() / "splash.metallib";
+  config.resources.metallibPath = metallibPath();
   config.resources.modelRoot = arguments.modelRoot;
   config.resources.model = arguments.model;
   config.resources.buildId = SPLASH_BUILD_ID;
@@ -422,15 +393,17 @@ int serveNative(int argc, char **argv) {
 }
 
 // The engine's device rule, which the launcher runs before any download:
-// serve-native applies it only once the model is prepared.
-int checkDevice(int argc) {
-  if (argc != 2)
-    throw engine::UsageError("device-check takes no arguments");
-  const auto message = metal::probeDeviceCapabilities().validationMessage();
-  if (!message)
-    return 0;
-  writeStderrLine("error: " + *message);
-  return static_cast<int>(engine::NativeProcessExit::EngineFailure);
+// serve-native applies it only once the model is prepared. With `generate`,
+// also what that command expects of the GPU, which the installer checks before
+// it downloads a model for it (install/diffusion.py).
+int checkDevice(int argc, char **argv) {
+  const bool generate = argc == 3 && std::string_view(argv[2]) == "generate";
+  if (argc != 2 && !generate)
+    throw engine::UsageError("device-check takes no arguments, or generate");
+  if (const auto message = metal::probeDeviceCapabilities().validationMessage())
+    throw std::runtime_error(*message);
+  if (generate) diffusion::requireGenerateDevice(metallibPath());
+  return 0;
 }
 
 // The engine's rules for an upstream model's configuration, which the
@@ -545,43 +518,90 @@ std::vector<uint64_t> frameIndices(std::string_view line, uint64_t frames) {
   return indices;
 }
 
+// A whole number of a command line.
+uint64_t wholeNumber(std::string_view text) {
+  uint64_t number = 0;
+  const auto [stop, error] = std::from_chars(text.data(), text.data() + text.size(), number);
+  if (error != std::errc() || stop != text.data() + text.size())
+    throw engine::UsageError(std::string(text) + " is no whole number");
+  return number;
+}
+
 // The frames of a video file a client sent, which the server runs sandboxed
 // (server/video_worker.py), as it samples them: first one JSON line of the
-// video's frame count and rate (video::probe), then, for the frame indices
-// the line on stdin names (frameIndices), each frame (video::decode) as its
-// upright width and height (two little-endian uint32) and its RGB rows; the
-// server times a frame by its index, as the reference does. Everything goes
-// through stdout's stream, flushed after the line and after each frame,
-// which the server reads as it comes. A file it cannot take as a video ends
-// it with EX_DATAERR and the reason on stderr.
+// video's frame count and rate (media::probe), then, for the frame indices the
+// line on stdin names (frameIndices), each frame (media::decode) as its upright
+// width and height (two little-endian uint32) and its RGB rows; the server times
+// a frame by its index, as the reference does. With SECONDS, for a generation,
+// the line gives the times of the frames that lie before that too (media::Track),
+// and the frames are as macOS shows them. Everything goes through stdout's
+// stream, flushed after the line and after each frame, which the server reads as
+// it comes. A file it cannot take as a video ends it with EX_DATAERR and the
+// reason on stderr.
 int videoFrames(int argc, char **argv) {
-  if (argc != 3)
-    throw engine::UsageError("video-frames takes a video file");
+  if (argc != 3 && argc != 4)
+    throw engine::UsageError("video-frames takes a video file and how much of it to time");
   const std::filesystem::path path(argv[2]);
-  try {
-    const video::Track track = video::probe(path);
-    json::Writer w;
-    w.object([&] {
-      w.field("frames", track.frames);
-      w.key("fps").exact(track.fps);
-    });
-    std::printf("%s\n", w.str().c_str());
-    if (std::fflush(stdout) != 0)
-      throw std::system_error(errno, std::generic_category(), "cannot write the video's track");
-    std::string line;
-    std::getline(std::cin, line);
-    const std::vector<uint64_t> indices = frameIndices(line, track.frames);
-    video::decode(path, indices, [](const video::Frame &frame) {
-      const uint32_t sides[2] = {frame.width, frame.height};
-      if (std::fwrite(sides, sizeof sides, 1, stdout) != 1 ||
-          std::fwrite(frame.rgb.data(), 1, frame.rgb.size(), stdout) != frame.rgb.size() || std::fflush(stdout) != 0)
-        throw std::system_error(errno, std::generic_category(), "cannot write a video frame");
-    });
-    return 0;
-  } catch (const video::VideoError &error) {
-    writeStderrLine(std::string("error: ") + error.what());
-    return EX_DATAERR;
-  }
+  const uint64_t seconds = argc == 4 ? wholeNumber(argv[3]) : 0;
+  const media::Track track = media::probe(path);
+  json::Writer w;
+  w.object([&] {
+    w.field("frames", track.frames);
+    w.key("fps").exact(track.fps);
+    if (seconds)
+      w.array("times", [&] {
+        for (const double time : track.times)
+          if (time < static_cast<double>(seconds))
+            w.exact(time);
+      });
+  });
+  std::printf("%s\n", w.str().c_str());
+  if (std::fflush(stdout) != 0)
+    throw std::system_error(errno, std::generic_category(), "cannot write the video's track");
+  std::string line;
+  std::getline(std::cin, line);
+  const std::vector<uint64_t> indices = frameIndices(line, track.frames);
+  media::decode(path, indices, [](const media::Frame &frame) {
+    const uint32_t sides[2] = {frame.width, frame.height};
+    if (std::fwrite(sides, sizeof sides, 1, stdout) != 1 ||
+        std::fwrite(frame.rgb.data(), 1, frame.rgb.size(), stdout) != frame.rgb.size() || std::fflush(stdout) != 0)
+      throw std::system_error(errno, std::generic_category(), "cannot write a video frame");
+  }, seconds != 0);
+  return 0;
+}
+
+// The sound of a file `splash generate` is given (server/references.py): one
+// JSON line of how many samples were read, at RATE a second, which `counted` is
+// all it has, then the first COUNT of them, left and right in turn, in fp32
+// (media::sound). A file it cannot read ends it with EX_DATAERR and the reason
+// on stderr.
+int soundSamples(int argc, char **argv) {
+  const bool counted = argc == 6 && std::string_view(argv[5]) == "counted";
+  if (argc != 5 && !counted)
+    throw engine::UsageError(
+        "sound-samples takes a file, the samples of a second, how many to give and whether all are counted");
+  const media::Sound sound =
+      media::sound(argv[2], static_cast<uint32_t>(wholeNumber(argv[3])), wholeNumber(argv[4]), counted);
+  json::Writer w;
+  w.object([&] { w.field("samples", sound.length); });
+  std::printf("%s\n", w.str().c_str());
+  if (std::fwrite(sound.samples.data(), sizeof(float), sound.samples.size(), stdout) != sound.samples.size() ||
+      std::fflush(stdout) != 0)
+    throw std::system_error(errno, std::generic_category(), "cannot write the sound");
+  return 0;
+}
+
+// One picture or video (diffusion/Command.hpp).
+int generate(int argc, char **argv) {
+  if (argc != 3)
+    throw engine::UsageError("generate takes a model directory");
+  return diffusion::runGenerateCommand(metallibPath(), argv[2]);
+}
+
+// A denoiser's steps for another program (diffusion/Steps.hpp).
+int steps(int argc) {
+  if (argc != 2) throw engine::UsageError("steps takes no arguments");
+  return diffusion::runStepsCommand(metallibPath(), std::string(SPLASH_BUILD_ID).substr(0, 16));
 }
 
 } // namespace
@@ -592,7 +612,7 @@ int main(int argc, char **argv) {
     try {
       const std::string_view command = argc > 1 ? argv[1] : "";
       if (command == "device-check")
-        return splash::checkDevice(argc);
+        return splash::checkDevice(argc, argv);
       if (command == "model-check")
         return splash::checkModel(argc, argv);
       if (command == "vision-check")
@@ -603,6 +623,12 @@ int main(int argc, char **argv) {
         return splash::serveNative(argc, argv);
       if (command == "video-frames")
         return splash::videoFrames(argc, argv);
+      if (command == "sound-samples")
+        return splash::soundSamples(argc, argv);
+      if (command == "generate")
+        return splash::generate(argc, argv);
+      if (command == "steps")
+        return splash::steps(argc);
       throw splash::engine::UsageError(command.empty() ? std::string("expected a command")
                                                        : "unknown command " + std::string(command));
     } catch (const std::exception &) {

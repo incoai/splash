@@ -3,7 +3,10 @@
 // Qwen3.5's heads of 72 (queries and keys padded to 80), Inkling 2's of 64 or
 // Muse Glimmer 1.5's of 96 (unpadded), every patch attending the whole image,
 // the output in per-head planes or, as the towers write it, in rows of every
-// head. Token counts fall below,
+// head; and heads of 128 whose rows attend the keys before an end of their
+// own: a text encoder's, their own key and those before it, eight heads of
+// queries sharing one of keys; and those of a text around a picture, whose
+// rows all attend it to its end. Token counts fall below,
 // on and past the 32-row query tile and 128-key tile, up to 4,100 (33 key
 // tiles, the last of four keys), and each runs three kinds of input: random
 // queries, keys and values; keys whose scores rise tile by tile, so every
@@ -53,6 +56,7 @@ using splash::metal::CommandGraph;
 using splash::metal::MetalBackend;
 using splash::metal::MetalBuffer;
 using splash::ops::DenseAttention;
+using splash::ops::DenseAttentionReach;
 using splash::ops::DenseAttentionTensors;
 using splash::ops::HeadTensor;
 using splash::test::bf16ToFloat;
@@ -96,6 +100,10 @@ struct Tensor final {
   }
 };
 
+// Which keys the rows attend: all, their own and those before it, or that but
+// for the middle third of the rows, which attend each other too.
+enum class Reach { All, Causal, Blocks };
+
 // One case: heads of `dimensions` in per-head planes, the output in planes
 // too or in rows of every head (the context rows the tower's projection
 // reads).
@@ -103,7 +111,16 @@ struct Case final {
   const char *name;
   uint32_t dimensions;
   bool outputRows;
+  Reach reach = Reach::All;
+  uint32_t queriesPerKey = 1;
 };
+
+// Where the keys end that a row attends.
+uint32_t keysEnd(const Case &c, uint32_t row, uint32_t rows) {
+  if (c.reach == Reach::All) return rows;
+  const uint32_t first = rows / 3, end = 2 * rows / 3;
+  return c.reach == Reach::Blocks && row >= first && row < end ? end : row + 1;
+}
 
 uint32_t paddedDimensions(const Case &c) { return (c.dimensions + 15) / 16 * 16; }
 
@@ -136,11 +153,11 @@ struct HeadCheck final {
 // rescales add a few units of 2^-24 per key.
 HeadCheck checkHead(const Case &c, Kind kind, uint32_t rows, float scale, uint32_t head, const Inputs &in) {
   HeadCheck check;
-  const uint32_t qk = paddedDimensions(c), d = c.dimensions;
+  const uint32_t qk = paddedDimensions(c), d = c.dimensions, keyHead = head / c.queriesPerKey;
   const DenseAttentionTensors &t = in.tensors;
   const auto q = [&](uint32_t row, uint32_t i) { return double(bf16ToFloat(in.queries[at(t.queries, head, row, i)])); };
-  const auto k = [&](uint32_t row, uint32_t i) { return double(bf16ToFloat(in.keys[at(t.keys, head, row, i)])); };
-  const auto v = [&](uint32_t row, uint32_t i) { return double(bf16ToFloat(in.values[at(t.values, head, row, i)])); };
+  const auto k = [&](uint32_t row, uint32_t i) { return double(bf16ToFloat(in.keys[at(t.keys, keyHead, row, i)])); };
+  const auto v = [&](uint32_t row, uint32_t i) { return double(bf16ToFloat(in.values[at(t.values, keyHead, row, i)])); };
   double largestKey = 0.0;
   for (uint32_t key = 0; key < rows; ++key) {
     double squares = 0.0;
@@ -149,7 +166,7 @@ HeadCheck checkHead(const Case &c, Kind kind, uint32_t rows, float scale, uint32
   }
   std::vector<double> logits(rows), sums(d), magnitudes(d);
   for (uint32_t row = 0; row < rows; ++row) {
-    const uint32_t first = 0, end = rows;
+    const uint32_t first = 0, end = keysEnd(c, row, rows);
     double queryNorm = 0.0;
     for (uint32_t i = 0; i < qk; ++i) queryNorm += q(row, i) * q(row, i);
     queryNorm = std::sqrt(queryNorm);
@@ -166,9 +183,9 @@ HeadCheck checkHead(const Case &c, Kind kind, uint32_t rows, float scale, uint32
     }
     if (kind == Kind::Rising) {
       double previous = -INFINITY;
-      for (uint32_t start = 0; start < rows; start += kKeyTile) {
+      for (uint32_t start = 0; start < end; start += kKeyTile) {
         const double tile =
-            *std::max_element(logits.begin() + start, logits.begin() + std::min(rows, start + kKeyTile));
+            *std::max_element(logits.begin() + start, logits.begin() + std::min(end, start + kKeyTile));
         if (start && !(tile > previous + 0.05)) ++check.steadyTiles;
         previous = std::max(previous, tile);
       }
@@ -280,8 +297,14 @@ void runCase(MetalBackend &backend, const Case &c, Kind kind, uint32_t rows) {
   in.output = buffers[3].data();
   fill(c, kind, rows, padded, in);
   const float scale = 1.0F / std::sqrt(static_cast<float>(d));
+  DenseAttentionReach reach{.queriesPerKey = c.queriesPerKey};
+  if (c.reach != Reach::All) {
+    reach.ends = splash::test::sharedBuffer(backend, rows * sizeof(uint32_t));
+    for (uint32_t row = 0; row < rows; ++row)
+      static_cast<uint32_t *>(reach.ends.contents())[row] = keysEnd(c, row, rows);
+  }
   CommandGraph graph;
-  DenseAttention::add(graph, in.tensors, kHeads, d, rows, scale);
+  DenseAttention::add(graph, in.tensors, kHeads, d, rows, scale, reach);
   static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
 
   const std::string label = std::string(c.name) + " " + kindName(kind) + " rows " + std::to_string(rows);
@@ -402,12 +425,13 @@ void requireExtents(MetalBackend &backend) {
   const MetalBuffer k = splash::test::sharedBuffer(backend, uint64_t{kHeads} * padded * qk * 2);
   const MetalBuffer v = splash::test::sharedBuffer(backend, uint64_t{kHeads} * padded * d * 2);
   const MetalBuffer out = splash::test::sharedBuffer(backend, uint64_t{rows} * kHeads * d * 2);
+  const MetalBuffer ends = splash::test::sharedBuffer(backend, rows * sizeof(uint32_t));
   const auto encode = [&](CommandGraph &graph, const MetalBuffer &queries, const MetalBuffer &keys,
-                          const MetalBuffer &values, const MetalBuffer &output) {
+                          const MetalBuffer &values, const MetalBuffer &output, const MetalBuffer &rowEnds = {}) {
     DenseAttention::add(graph,
                         {{queries, padded * qk, qk}, {keys, padded * qk, qk}, {values, padded * d, d},
                          {output, d, kHeads * d}},
-                        kHeads, d, rows, 0.125F);
+                        kHeads, d, rows, 0.125F, {.ends = rowEnds});
   };
   const auto plane = [&](uint32_t extentRows, uint32_t width) {
     return ((uint64_t{kHeads} - 1) * padded * width + (uint64_t{extentRows} - 1) * width + width) * 2;
@@ -421,6 +445,8 @@ void requireExtents(MetalBackend &backend) {
                 [&](CommandGraph &g, const MetalBuffer &view) { encode(g, q, k, view, out); });
   requireExtent(backend, out, out.sizeBytes(), 2, "dense attention output",
                 [&](CommandGraph &g, const MetalBuffer &view) { encode(g, q, k, v, view); });
+  requireExtent(backend, ends, ends.sizeBytes(), sizeof(uint32_t), "dense attention ends",
+                [&](CommandGraph &g, const MetalBuffer &view) { encode(g, q, k, v, out, view); });
 }
 
 } // namespace
@@ -434,7 +460,10 @@ int main(int argc, char **argv) {
       const Case cases[] = {{"output planes", 72, false},
                             {"output rows", 72, true},
                             {"heads of 64", 64, true},
-                            {"heads of 96", 96, true}};
+                            {"heads of 96", 96, true},
+                            {"heads of 128", 128, true},
+                            {"causal heads of 128 sharing keys", 128, true, Reach::Causal, 8},
+                            {"heads of 128 of a picture in a text", 128, true, Reach::Blocks}};
       for (const Case &c : cases)
         for (const uint32_t rows : {4U, 24U, 36U, 124U, 128U, 132U, 144U, 260U, 4100U})
           for (const Kind kind : {Kind::Random, Kind::Rising, Kind::Wide})

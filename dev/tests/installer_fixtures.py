@@ -4,6 +4,7 @@ Face Hub that the upstream and GGUF tests install from. The installer checks
 a model's configuration with the engine, build/splash, which make
 test-python builds."""
 
+import contextlib
 import dataclasses
 import hashlib
 import json
@@ -459,9 +460,10 @@ class FakeHub:
     """The Hub as huggingface_hub presents it to the installer: repositories
     whose branches name commits, and downloads that fill the test's Hub cache
     as huggingface_hub does, with snapshots of only the files requested, each
-    a link to its blob (link_blob). It patches huggingface_hub for the test's
-    duration, and keeps the records of whose each pin is beside the test's
-    Hub cache (pin_owners), not in the account's Application Support."""
+    a link to its blob (link_blob), and the listing of their commit (trees/).
+    It patches huggingface_hub for the test's duration, and keeps the records
+    of whose each pin is beside the test's Hub cache (pin_owners), not in the
+    account's Application Support."""
 
     def __init__(self, test, cache):
         self.cache = cache
@@ -480,6 +482,7 @@ class FakeHub:
             ("huggingface_hub.HfFileSystem", lambda: self),
             ("huggingface_hub.try_to_load_from_cache", self.try_to_load_from_cache),
             ("install.hub.PIN_OWNERS", pin_owners(cache)),
+            ("install.hub._awake", contextlib.nullcontext),
         ):
             patch = mock.patch(name, replacement)
             patch.start()
@@ -539,6 +542,10 @@ class FakeHub:
     ):
         for name in allow_patterns:
             self.fetch(repo_id, name, revision)
+        tree = self.cache / hub.folder_name(repo_id) / "trees" / f"{revision}.json"
+        tree.parent.mkdir(parents=True, exist_ok=True)
+        files = {name: {} for name in listing(self.remote / repo_id / revision)}
+        tree.write_text(json.dumps({"files": files}))
         return str(self.snapshot(repo_id, revision))
 
     def hf_hub_download(

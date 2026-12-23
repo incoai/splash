@@ -3,7 +3,6 @@
 #include "Bfloat16.hpp"
 #include "Checked.hpp"
 #include "StderrLine.hpp"
-#include "Supervision.hpp"
 #include "metal/abi/AneFfn.h"
 #include "metal/abi/QuantFormat.h"
 #include "ops/BufferExtent.hpp"
@@ -72,26 +71,9 @@ static_assert(kChannelUnit % ANE_FFN_WEIGHT_ROWS == 0,
               "the weight kernels' threadgroups take whole rows of gate's and up's ANE channels");
 // A function's dimensions but the ANE's channels: the hidden size and the
 // output's row of scales, a segment, and a step's rows.
-static_assert(kMostHidden + 1 <= AneFfn::kMostAneChannels &&
-                  kSegment <= AneFfn::kMostAneChannels && AneFfn::kMaximumRows <= AneFfn::kMostAneChannels,
+static_assert(kMostHidden + 1 <= ane::Program::kWidest &&
+                  kSegment <= ane::Program::kWidest && AneFfn::kMaximumRows <= ane::Program::kWidest,
               "a function's other dimensions stay within the most channels every Mac compiles");
-// How long an ANE evaluation may run once the GPU has raised its `ready`
-// before the split stops (ane::Handoff). An evaluation takes 10-60 ms. Metal
-// fails a command buffer whose event wait is still unmet
-// supervision::kGpuWaitLimit after its queue reached it ("Caused GPU Timeout
-// Error"), and once two have failed so it ignores the process's later
-// commands on that queue. The queue reaches each wait once the one before it
-// was met, so at the release a wait has waited through one layer's GPU part
-// and at most the bound; a command's first wait also through the work from
-// the command's submission, which image encodes no longer add
-// (Runtime::prefillAsync).
-constexpr auto kHandoffBound = std::chrono::seconds(2);
-static_assert(kHandoffBound < supervision::kGpuWaitLimit);
-// How long the service may take to compile and load the program: four times
-// the longest cold compile measured, the M6's of the program of 13 functions
-// at 26 units (52 s), so that a busy Mac still finishes and only a service
-// that stopped answering runs out of it.
-constexpr auto kProgramLimit = std::chrono::seconds(210);
 // How long the service may take to unload the program for the idle release
 // (release()) and to load it again (restore()), while the engine's loop and
 // then the request that ends the idle wait: the service unloads a program in
@@ -150,7 +132,7 @@ uint32_t AneFfn::units(std::span<const SwiGluProjections> layers) {
   return layers.front().gate->outputSize / kChannelUnit;
 }
 
-uint32_t AneFfn::limitedUnits(uint32_t units) noexcept { return std::min(units - 1, kMostAneChannels / kChannelUnit); }
+uint32_t AneFfn::limitedUnits(uint32_t units) noexcept { return std::min(units - 1, ane::Program::kWidest / kChannelUnit); }
 
 std::string AneFfn::calibrationKey(std::span<const SwiGluProjections> layers, const Linear &linear) {
   if (const char *reason = unsupported(layers)) throw std::invalid_argument(reason);
@@ -205,19 +187,10 @@ std::string functionName(uint32_t channels, uint32_t rows) {
   return "ffn" + std::to_string(channels) + "_" + std::to_string(rows);
 }
 
-// The MIL dimensions of `rows` rows of `width` values.
-std::string dimensions(uint64_t rows, uint64_t width) {
-  return "[1, 1, " + std::to_string(rows) + ", " + std::to_string(width) + "]";
-}
+using ane::dimensions;
+using ane::fp16;
 std::string tensor(const char *type, uint64_t rows, uint64_t width) {
   return std::string("tensor<") + type + ", " + dimensions(rows, width) + ">";
-}
-// An fp16 constant of `value`, written exactly: MIL rounds it to the nearest
-// fp16.
-std::string fp16(double value) {
-  char text[32];
-  std::snprintf(text, sizeof text, "fp16(%a)", value);
-  return text;
 }
 // The least peak the ANE quantizes a token's rotated intermediate row
 // against: a quieter row takes coarser codes, each within this over 254 of
@@ -473,18 +446,11 @@ std::string AneFfn::function(const Shape &shape, std::span<const Input> inputs, 
     f16("silu", channels, rows, "mul(x = gh, y = tp)");
     f16("h", channels, rows, "mul(x = silu, y = us)");
   }
-  const std::string c = std::to_string(channels), r = std::to_string(rows),
-                    block = std::to_string(ANE_FFN_INTERMEDIATE_BLOCK);
+  const std::string c = std::to_string(channels), r = std::to_string(rows);
   line("tensor<fp16, [1, " + c + ", 1, " + r + "]> h4 = reshape(x = h, shape = tensor<int32, [4]>([1, " + c + ", 1, " +
        r + "]))");
-  line("tensor<fp16, [" + c + ", " + block +
-       ", 1, 1]> rotation = const()[name = string(\"rotation\"), val = tensor<fp16, [" + c + ", " + block +
-       ", 1, 1]>(BLOBFILE(path = string(\"@model_path/weights.bin\"), offset = uint64(" +
-       std::to_string(ane::kConstantOffset) + ")))]");
-  line("tensor<fp16, [1, " + c + ", 1, " + r + "]> hr4 = conv(dilations = tensor<int32, [2]>([1, 1]), groups = int32(" +
-       std::to_string(channels / ANE_FFN_INTERMEDIATE_BLOCK) +
-       "), pad = tensor<int32, [4]>([0, 0, 0, 0]), pad_type = string(\"valid\"), strides = tensor<int32, [2]>([1, "
-       "1]), weight = rotation, x = h4)");
+  line(ane::rotationConstant(channels, ANE_FFN_INTERMEDIATE_BLOCK));
+  line(ane::rotationProduct("hr4", "h4", channels, ANE_FFN_INTERMEDIATE_BLOCK, rows));
   f16("hr", channels, rows, "reshape(x = hr4, shape = tensor<int32, [4]>(" + dimensions(channels, rows) + "))");
   f16("habs", channels, rows, "abs(x = hr)");
   f16("peak", 1, rows, "reduce_max(x = habs, axes = tensor<int32, [1]>([2]), keep_dims = bool(true))");
@@ -559,7 +525,7 @@ AneFfn::AneFfn(metal::MetalBackend &backend, const Linear &linear, std::span<con
                const std::array<std::vector<uint32_t>, 2> &functionRows, std::optional<bool> blocks, End end)
     : backend_(backend), linear_(linear), end_(end), shape_(shapeOf(layers, shares.most())),
       rows_{shares.oneStep ? kMinimumRows : 0, shares.twoSteps ? 2 * kMinimumRows : 0},
-      steps_(shares.oneStep ? Steps::One : Steps::Two), handoff_(backend, kHandoffBound) {
+      steps_(shares.oneStep ? Steps::One : Steps::Two), handoff_(backend) {
   if (shares.twoSteps && !fits(static_cast<uint32_t>(layers.size()), Steps::Two))
     throw std::invalid_argument("ANE FFN split of " + std::to_string(layers.size()) +
                                 " layers queues more evaluations in two steps than the Neural Engine holds in flight");
@@ -605,7 +571,7 @@ AneFfn::AneFfn(metal::MetalBackend &backend, const Linear &linear, std::span<con
                          blocks.value_or(gateUpInBlocks(backend.capabilities().appleGpuFamily)));
   }
   program_ = std::make_unique<ane::Program>(text + "}\n", rotationBlob(shape_.ane, signs),
-                                            ane::Program::Limits{kProgramLimit, std::move(interrupted)});
+                                            ane::Program::Limits{ane::Program::kCompileLimit, std::move(interrupted)});
   for (size_t kind = 0; kind < shares_.size(); ++kind) {
     if (!shares_[kind]) continue;
     for (const uint32_t rows : functionRows[kind]) {
@@ -619,7 +585,7 @@ AneFfn::AneFfn(metal::MetalBackend &backend, const Linear &linear, std::span<con
           if (input == inputs[kind].end()) throw std::logic_error("ANE FFN program has an unknown input " + name);
           surfaces.push_back(*input->surfaces[set]);
         }
-        evaluation.bindings.push_back(program_->bind(procedure, surfaces, memory_.partial));
+        evaluation.bindings.push_back(program_->bind(procedure, surfaces, {&memory_.partial, 1}));
       }
     }
   }
@@ -811,7 +777,7 @@ void AneFfn::join(metal::CommandGraph &graph) {
 
 metal::CommandTicket AneFfn::commit(const metal::CommandGraph &graph, metal::CommandCompletion completion) {
   if (pending_) throw std::logic_error("ANE FFN split commits a step it did not join");
-  if (jobs_.size() > kMostInFlight)
+  if (jobs_.size() > ane::Program::kMostInFlight)
     throw std::logic_error("ANE FFN command queues " + std::to_string(jobs_.size()) +
                            " evaluations, more than the Neural Engine holds in flight");
   const std::vector<Job> jobs = std::exchange(jobs_, {});

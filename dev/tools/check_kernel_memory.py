@@ -62,6 +62,41 @@ OWN: tuple[tuple[str, str, str], ...] = (
     ),
     ("hyper_connection_low", "low", "each thread rewrites its own element"),
     (
+        "diffusion_residual_*",
+        "residual",
+        "each thread adds to its own elements",
+    ),
+    (
+        "diffusion_values_*",
+        "values",
+        "each thread adds to its own elements",
+    ),
+    (
+        "diffusion_gated_*",
+        "hidden",
+        "each thread multiplies the gates that the dispatch before left in its own elements",
+    ),
+    (
+        "diffusion_wide_heads",
+        "queries, keys",
+        "a simdgroup rewrites the rows that it read",
+    ),
+    (
+        "diffusion_convolution_* diffusion_image_shortcut",
+        "output",
+        "each thread adds to its own elements",
+    ),
+    (
+        "diffusion_attention_int8",
+        "output, before_weights",
+        "a threadgroup joins two runs of keys in its own rows",
+    ),
+    (
+        "diffusion_sparse_summaries",
+        "keys, values",
+        "a block's summary goes past all rows, which it is made of",
+    ),
+    (
         "muse_glimmer_vision_rope",
         "qk",
         "each thread rewrites the two values of its own pair",

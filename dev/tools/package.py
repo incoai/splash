@@ -23,18 +23,23 @@ INSTALL_FILES = (
     "__init__.py",
     "launcher.py",
     "clients.py",
+    "comfyui.py",
+    "comfyui_models.py",
     "paths.py",
     "models.py",
     "components.py",
     "hub.py",
     "delta.py",
     "families.py",
+    "generation_models.py",
     "assembly.py",
     "upstream.py",
+    "diffusion.py",
     "local.py",
     "cached.py",
     "gguf.py",
     "requirements.txt",
+    "generation-models.json",
     "suggested-models.tsv",
 )
 COMPLETION_FILES = (
@@ -79,13 +84,23 @@ SERVER_FILES = (
     "crash_trace.py",
     "supervision.py",
     "serve_record.py",
+    "loopback.py",
+    "generate.py",
+    "generation_jobs.py",
+    "create.py",
+    "multipart.py",
+    "denoising.py",
+    "references.py",
+    "rewriting.py",
     "chat.html",
+    "create.html",
     "favicon.svg",
 )
 # How each API dialect answers (server/dialects).
 DIALECT_FILES = (
     "__init__.py",
     "anthropic.py",
+    "generation.py",
     "openai.py",
     "responses.py",
     "scoring.py",
@@ -97,6 +112,51 @@ CHAT_ASSET_FILES = (
     "github-11.12.0.min.css",
     "github-dark-11.12.0.min.css",
 )
+IDEOGRAM_PROMPT_FILES = ("text_to_image_v1.txt", "image_to_image_v1.txt")
+# The nodes for ComfyUI, their page's script and their workflows.
+PLUGIN = "comfyui/comfyui-splash"
+PLUGIN_FILES = (
+    "__init__.py",
+    "between.py",
+    "controls.py",
+    "downloads.py",
+    "engine.py",
+    "families.py",
+    "gguf.py",
+    "later.py",
+    "link.py",
+    "model.py",
+    "nodes.py",
+    "patcher.py",
+    "pixels.py",
+    "places.py",
+    "prompt.py",
+    "stock.py",
+    "text.py",
+    "weights.py",
+    "words.py",
+)
+WORKFLOW_FILES = (
+    "Ideogram-4.6-Edit.json",
+    "Ideogram-4.6.json",
+    "MiniMax-H3-Image.json",
+    "MiniMax-H3-Video-Fast.json",
+    "MiniMax-H3-Video-from-First-and-Last-Frame.json",
+    "MiniMax-H3-Video-from-Pictures.json",
+    "MiniMax-H3-Video.json",
+    "Qwen-Image-2.1-Turbo-Edit.json",
+    "Qwen-Image-2.1-Turbo.json",
+    "Z-Image-Turbo.json",
+)
+# What the list of templates shows of each.
+CARD_FILES = tuple(name.replace(".json", ".jpg") for name in WORKFLOW_FILES)
+# The languages of ComfyUI's page, which takes a plugin's words for its own language alone,
+# and those that have the texts of the nodes.
+LANGUAGES = (
+    *("en", "zh", "zh-TW", "ja", "ko", "fr", "es", "it", "pt-BR", "ru", "tr", "ar"),
+    *("fa", "he"),
+)
+TRANSLATED = ("zh", "zh-TW")
 # The source folders the release ships, each with the files it ships of it.
 SOURCE_FOLDERS = (
     ("install", INSTALL_FILES),
@@ -104,6 +164,17 @@ SOURCE_FOLDERS = (
     ("server", SERVER_FILES),
     ("server/dialects", DIALECT_FILES),
     ("server/chat-assets", CHAT_ASSET_FILES),
+    ("server/ideogram-prompts", IDEOGRAM_PROMPT_FILES),
+    (PLUGIN, PLUGIN_FILES),
+    (f"{PLUGIN}/example_workflows", (*WORKFLOW_FILES, *CARD_FILES)),
+    (f"{PLUGIN}/web", ("downloads.js", "notice.js", "words.js", "workflows.js")),
+    *(
+        (
+            f"{PLUGIN}/locales/{language}",
+            ("main.json", *(("nodeDefs.json",) if language in TRANSLATED else ())),
+        )
+        for language in LANGUAGES
+    ),
 )
 # Splash's license and the notices of the third-party code it ships.
 LICENSE_FILES = ("LICENSE", "THIRD_PARTY_NOTICES")
@@ -115,11 +186,14 @@ REPOSITORY = "incoai/splash"
 # the spin.
 ENGINE_FILES = ("splash", "splash.metallib")
 OPTIONAL_ENGINE_FILES = ("host-step.metallib",)
-# Imports that exercise the staged runtime's native libraries and Splash's own
-# entry modules, run from the runtime's directory.
+# Imports that exercise the staged runtime's native libraries, among them what
+# Splash loads only once it is needed, and Splash's own entry modules, run from
+# the runtime's directory. Pillow says that its color library does not load only
+# as that is used.
 SMOKE_IMPORTS = (
     "import sys; sys.path.insert(0, '.'); "
-    "import tokenizers, llguidance, numpy, PIL, transformers, huggingface_hub, pypdfium2; "
+    "import tokenizers, llguidance, numpy, transformers, huggingface_hub, pypdfium2; "
+    "import safetensors, PIL.ImageCms; PIL.ImageCms.createProfile('sRGB'); "
     "import server.server, install.launcher"
 )
 
@@ -160,7 +234,7 @@ def stage_runtime(destination, version, checkout=None):
     release.json: version and, for the command line's archive, checkout, the
     commit and state of the checkout it is built from (main)."""
     for folder, names in (*SOURCE_FOLDERS, ("engine", ENGINE_FILES)):
-        (destination / folder).mkdir()
+        (destination / folder).mkdir(parents=True)
         source = ROOT / ("build" if folder == "engine" else folder)
         for name in names:
             shutil.copy2(source / name, destination / folder / name)
@@ -246,7 +320,7 @@ def build_runtime(destination, version, checkout=None):
     # writing theirs first, stamped with times: each build writes the same
     # bytes. Transformers' 2,300 model modules stay source: 45 MB of
     # bytecode, of which the server's start imports three. The archive grows
-    # from 80 to 103 MB.
+    # from 80 to 103 MB. The plugin is for ComfyUI's Python, of any version.
     for cache in list(destination.rglob("__pycache__")):
         shutil.rmtree(cache)
     subprocess.run(
@@ -259,13 +333,16 @@ def build_runtime(destination, version, checkout=None):
             "compileall",
             "-q",
             "--invalidation-mode=unchecked-hash",
-            "-x/transformers/models/",
+            f"-x/transformers/models/|/{PLUGIN}/",
             f"-s{destination}",
             str(destination),
         ],
         env={"PYTHONHASHSEED": "0"},
         check=True,
     )
+    # That Python writes bytecode, which would break the runtime's signature. A file
+    # where it would make the folder for it has it load the plugin without.
+    (destination / PLUGIN / "__pycache__").touch()
 
 
 def formula(version, url, checksum, macos_min):

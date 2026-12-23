@@ -19,11 +19,33 @@ LOCAL_PATH_OPTIONS = (
     "--mmproj",
     "--lora",
     "--chat-template-file",
+    "--cache-dir",
+    "--loop-adapter",
+    "--generation-adapters",
+    "--output",
+    "--first-frame",
+    "--last-frame",
+    "--keyframe",
+    "--reference",
+    "--adapter",
 )
 SUGGESTED = ("suggested/Model-GGUF:UD-Q4_K_M", "suggested/Model-4bit")
 LOCAL = ("community/custom-splash", "community/linked-splash")
 GGUF = ("unsloth/Model-GGUF:Q8_0", "unsloth/Model-GGUF:UD-Q4_K_M")
 UPSTREAM = (*GGUF, "community/Model-GGUF:Q4--v2", "mlx-community/Model-4bit")
+# In a process of its own: a pseudo-terminal's fork wants this one's only thread.
+GENERATED = sorted(
+    subprocess.check_output(
+        [
+            sys.executable,
+            "-c",
+            "from install import generation_models; "
+            "print(*(model.name for model in generation_models.MODELS))",
+        ],
+        cwd=REPO,
+        text=True,
+    ).split()
+)
 
 
 def bash_paths():
@@ -157,9 +179,9 @@ class CompletionTests(unittest.TestCase):
             (path / "model.json").write_text("{}")
         return root, directory
 
-    def run_helper(self, directory, prefix="", cwd=None):
+    def run_helper(self, directory, *arguments, cwd=None):
         result = subprocess.run(
-            [str(directory / "models"), prefix],
+            [str(directory / "models"), *arguments],
             env=self.env,
             cwd=cwd,
             capture_output=True,
@@ -321,14 +343,24 @@ class CompletionTests(unittest.TestCase):
         )
         self.assertIsNone(self.paths_data_directory("~0/data", working))
 
+    def test_model_helper_lists_the_models_generate_runs_for_it_alone(self):
+        root, directory = self.layout()
+        for model in GENERATED:
+            installed = root / "install/models" / model
+            installed.mkdir(parents=True)
+            (installed / "model.json").write_text("{}")
+        self.assertEqual(self.run_helper(directory, "", "generate"), GENERATED)
+        self.assertEqual(self.run_helper(directory, "Comfy-Org/"), [])
+
     def test_actual_bash_completion(self):
         _, directory = self.layout()
         cases = (
             (
                 ["splash", ""],
-                ["serve", "claude", "codex", "opencode", "hermes", "pi"],
+                ["serve", "generate", "create", "comfyui"]
+                + ["claude", "codex", "opencode", "hermes", "pi"],
             ),
-            (["splash", "co"], ["codex"]),
+            (["splash", "cod"], ["codex"]),
             (
                 ["splash", "serve", "--model", ""],
                 sorted((*SUGGESTED, *LOCAL, *UPSTREAM)),
@@ -339,6 +371,11 @@ class CompletionTests(unittest.TestCase):
             (
                 ["splash", "serve", "--model", "="],
                 sorted((*SUGGESTED, *LOCAL, *UPSTREAM)),
+            ),
+            (["splash", "generate", "--model", ""], GENERATED),
+            (
+                ["splash", "generate", "--model", f"{GENERATED[0]}:"],
+                ["BF16", "Ref2VA", "Ref2VA-BF16"],
             ),
             (["splash", "serve", "--", "--model", ""], []),
             (["splash", "serve", "--max-context", ""], []),
@@ -399,7 +436,15 @@ class CompletionTests(unittest.TestCase):
                         ),
                         expected,
                     )
-            for agent in ("claude", "codex", "opencode", "hermes", "pi"):
+            for agent in (
+                "create",
+                "comfyui",
+                "claude",
+                "codex",
+                "opencode",
+                "hermes",
+                "pi",
+            ):
                 with self.subTest(shell=shell, agent=agent):
                     self.assertEqual(
                         self.bash_complete(
@@ -603,6 +648,10 @@ class CompletionTests(unittest.TestCase):
                 "splash serve --model unsloth/Model-GGUF:UD",
                 f"splash serve --model {GGUF[1]} ",
             ),
+            (
+                "splash generate --model Comfy-Org/MiniMax-H3-Image:",
+                "splash generate --model Comfy-Org/MiniMax-H3-Image:BF16 ",
+            ),
             ("splash claude --model community/l", "splash claude --model community/l"),
             ("splash pi --model community/l", "splash pi --model community/l"),
         ):
@@ -688,9 +737,12 @@ class CompletionTests(unittest.TestCase):
         cases = (
             (
                 "splash ",
-                sorted(("serve", "claude", "codex", "opencode", "hermes", "pi")),
+                sorted(
+                    ("serve", "generate", "create", "comfyui")
+                    + ("claude", "codex", "opencode", "hermes", "pi")
+                ),
             ),
-            ("splash co", ["codex"]),
+            ("splash cod", ["codex"]),
             ("splash serve --model ", models),
             ("splash serve --model community/l", [LOCAL[1]]),
             ("splash serve --model=community/l", [f"--model={LOCAL[1]}"]),
@@ -699,6 +751,7 @@ class CompletionTests(unittest.TestCase):
                 "splash serve --model=unsloth/Model-GGUF:",
                 [f"--model={model}" for model in GGUF],
             ),
+            ("splash generate --model ", GENERATED),
             ("splash serve --port 8001 --model community/l", [LOCAL[1]]),
             ("splash serve -- --model ", []),
             ("splash serve --max-context ", []),

@@ -73,7 +73,9 @@ The native tests are in `dev/tests/engine` and the desktop app's in
 `app/Tests`; each Python test is in the directory of what it tests:
 `dev/tests/server`, `dev/tests/install` (launcher, client configuration and
 model installation) or `dev/tests/tools` (`dev/tools`, `dev/benchmarks`, the
-Makefiles and the real-model harnesses).
+Makefiles and the real-model harnesses). Those of the nodes for ComfyUI are in
+`dev/tests/comfyui` and run in an installed ComfyUI by `make test-comfyui-real` alone; what
+they do and say in ComfyUI's page, and the ready workflows, is tested in `dev/tests/install`.
 
 The real-model targets run against an installation in this checkout's
 `install/models`: run `make install` with the same options first, or in the
@@ -92,6 +94,8 @@ its `--revision`, `--draft-model`, `--draft-revision` and `--language-only`:
 | `test-performance-real` | the native decode, partial-prefix and short-prompt benchmark, or with `BASELINE` its ABBA comparison with that build, in which both builds' `weight-digests` take `WEIGHT_DIGESTS_ARGS` (`dev/benchmarks/backend_regression.py`) |
 | `test-pressure-real` | the installation on this checkout's own server under `PRESSURE_ARGS` (default `--max-memory 18G`), which must make it stream its routed experts, with the [serving benchmark](#serving-benchmark)'s three churn clients for `PRESSURE_MINUTES` (default 5), checked on its own by [`check.py run`](#serving-benchmark) on G4, G8, G9, Store, Churn (its load window and every client served) and First token; results in `build/release/<model>/pressure` |
 | `release-check` | one model on this Mac ([Release check](#release-check)) |
+| `test-comfyui-real` | in the installed ComfyUI that `COMFYUI` names, with small random models and a stand-in for the engine, on the CPU but for four tests that need the GPU: ComfyUI's nodes by Splash's loaders against its own, and what the nodes keep, send again and leave behind ([ComfyUI](comfyui.md#tested)); no model is needed |
+| `test-generate-real` | a second of video by the default model of [`splash generate`](generate.md), whatever `MODEL` is (`dev/tests/generate_real.py`): its size, its 39 frames, its sound track, and that its first, 13th and last frames are the keyframes it was given (25 dB); installs the model where it is missing (that page has its size) |
 
 `test-agent-real` and `test-release-real` first run the tests
 `dev/tests/install/test_clients.py` has of the installed OpenCode, Codex and Pi
@@ -214,8 +218,20 @@ make install release-check MODEL=mlx-community/Qwen3.6-35B-A3B-4bit REVISION=<co
 make install release-check MODEL=unsloth/Qwen3.6-35B-A3B-GGUF:UD-Q4_K_M REVISION=<commit> BASELINE=...
 make install test-pressure-real MODEL=unsloth/Qwen3.6-35B-A3B-GGUF:UD-Q4_K_M REVISION=<commit> PRESSURE_ARGS="--max-memory 18G"
 make install verify-models MODEL=mlx-community/Qwen3.6-35B-A3B-4bit
+make test-generate-real
+make test-comfyui-real COMFYUI=FOLDER           # an installed ComfyUI; then the same with this engine:
+LISTENING_TO=$PWD/build/splash FOLDER/.venv/bin/python dev/tests/comfyui/survey.py FOLDER
 make test-agent-real MODEL=mlx-community/Qwen3.6-35B-A3B-4bit REVISION=<commit> AGENT_SCENARIO=smoke AGENT_CLIENTS=...
 ```
+
+Look at two versions that the documents name, too:
+
+- the oldest ComfyUI that the nodes take, 0.49.0 (`OLDEST` in `install/comfyui.py`), in
+  [the guide](generate.md#comfyui) and in `comfyui/comfyui-splash/README.md`: whether the
+  checks above still run in it, and in the newest, where a test names what the plugin does
+  not know of ComfyUI's models;
+- the Splash that the same README asks for, "later than 1.9.1": put the number of the first
+  release with `splash steps` in its place.
 
 Pin each upstream model to one commit, the same on both Macs. Without a Hub
 token for a private draft repository, set `DRAFT_MODEL` to a local copy of the

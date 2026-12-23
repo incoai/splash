@@ -18,13 +18,8 @@ enum Agent: String, CaseIterable, Identifiable {
         }
     }
 
-    /// The command line a terminal types to run the agent on the server at `port`: this runtime's
-    /// `splash`, each word quoted for the shell.
+    /// The command line a terminal types to run the agent on the server at `port`.
     func command(runtime: Runtime, port: Int) -> String {
-        runtime.command([rawValue, "--port", String(port)]).map(Self.quoted).joined(separator: " ")
-    }
-
-    private static func quoted(_ word: String) -> String {
-        "'" + word.replacing("'", with: #"'\''"#) + "'"
+        runtime.commandLine([rawValue, "--port", String(port)])
     }
 }

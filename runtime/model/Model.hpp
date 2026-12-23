@@ -262,7 +262,7 @@ struct ImageSpan final {
 // The first rule a request's image spans break, or none: each covers a valid
 // grid within the patch limit with one token per merged patch group, holds
 // one frame or, where the model's tower pools a video's groups by
-// `videoPool` (0 for a tower of images alone), two pooled by it, the runs
+// `videoPool` (0 for a model of images alone), two pooled by it, the runs
 // are sorted, disjoint and inside the prompt, and the pixels are the
 // grids' own of the images the request carries, in patches of
 // `patchPixels` a side.
@@ -647,7 +647,7 @@ struct ModelCapabilities final {
   // vision tower's (ops::VisionLayout::patchSize).
   uint32_t imagePatchPixels = ops::kImagePatchPixels;
   // The pool of a video's temporal group, a span of two frames, its tower's
-  // (ops::VisionLayout::videoPool); 0 for a tower that takes no video.
+  // (ops::VisionLayout::videoPool); 0 for a model that takes no video.
   uint32_t videoPool = 0;
 };
 

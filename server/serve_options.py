@@ -234,6 +234,13 @@ def parse_cache_dir(value):
     return Path(value).expanduser().absolute()
 
 
+def parse_generation_adapters(value):
+    folder = parse_cache_dir(value)
+    if not folder.is_dir():
+        raise argparse.ArgumentTypeError(f"no such directory: {value}")
+    return folder
+
+
 # A loop adapter's files, as Looped-Qwen4-35B-A3B ships each of its adapters
 # in a folder of its own (mlx/default_t2, mlx/default_t3).
 LOOP_ADAPTER_FILES = ("loop_adapter_mlx.json", "loop_adapter_mlx.safetensors")
@@ -485,6 +492,34 @@ def _origin_text(origin):
     scheme, host, port = origin
     authority = f"[{host}]" if ":" in host else host
     return f"{scheme}://{authority}" + ("" if port is None else f":{port}")
+
+
+def parse_port(value):
+    try:
+        port = int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError(
+            "port must be an integer from 1 to 65535"
+        ) from None
+    if not 1 <= port <= 65535:
+        raise argparse.ArgumentTypeError("port must be between 1 and 65535")
+    return port
+
+
+def environment_port():
+    """The port of a command line that names none."""
+    return parse_port(os.environ.get("SPLASH_PORT", str(DEFAULT_PORT)))
+
+
+def chosen_port(parser, port):
+    """The explicit --port, or without one environment_port's, which the
+    parser refuses as it does an option."""
+    if port is not None:
+        return port
+    try:
+        return environment_port()
+    except argparse.ArgumentTypeError as error:
+        parser.error(f"SPLASH_PORT: {error}")
 
 
 def parse_api_key(value):
@@ -967,6 +1002,27 @@ SERVE_OPTIONS = (
         ),
     ),
     ServeOption(
+        "--generation",
+        "api",
+        dict(
+            action="store_true",
+            default=False,
+            help="also make images and videos (/v1/images, /v1/videos), one at "
+            "a time, with the installed models of splash generate",
+        ),
+    ),
+    ServeOption(
+        "--generation-adapters",
+        "api",
+        dict(
+            type=parse_generation_adapters,
+            default=None,
+            metavar="DIRECTORY",
+            help="the .safetensors LoRAs a request for an image or a video may "
+            "name, by file name; needs --generation",
+        ),
+    ),
+    ServeOption(
         "--sampling-default",
         "api",
         dict(
@@ -1340,6 +1396,8 @@ def check_serve_arguments(parser, args):
         )
     if args.cache_dir is not None and not args.persistent_cache:
         parser.error("--cache-dir needs --persistent-cache")
+    if args.generation_adapters is not None and not args.generation:
+        parser.error("--generation-adapters needs --generation")
     if args.recalibrate_ane and args.disable_ane:
         parser.error(
             "--recalibrate-ane needs the Neural Engine --disable-ane turns off"

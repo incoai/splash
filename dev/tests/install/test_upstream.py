@@ -3165,7 +3165,7 @@ class UpstreamTest(unittest.TestCase):
         self.prepare(chosen)
         # A server holds it: refused, and left whole.
         _, held = assembly.hold(chosen.link)
-        with self.assertRaisesRegex(models.ModelError, "is being served"):
+        with self.assertRaisesRegex(models.ModelError, "is in use"):
             self.remove(chosen)
         held.close()
         assembly.verify(chosen.link)
@@ -3316,6 +3316,36 @@ class UpstreamTest(unittest.TestCase):
         assembly.verify(checkout.link, full=True)
         self.assertEqual(self.remove(checkout), size)
         self.assertEqual(list(self.cache.iterdir()), [])
+
+    def test_a_removal_keeps_what_an_installation_under_way_shares(self):
+        # A model of the family downloads its target, its draft in the cache as
+        # another's: that one's removal leaves the draft, of this models root
+        # or of another, and what it frees is its own.
+        other = "mlx-community/Qwen3.8-27B-8bit"
+        for case, root in enumerate((".", "checkout")):
+            with self.subTest(root=root):
+                self.cache = self.root / str(case) / "hub"
+                fake = fake_hub(self, self.cache)
+                fake.publish(other, "c" * 40, lambda p: mlx_target(p, DENSE))
+                removed = selection(self.cache.parent / root)
+                installing = selection(self.cache.parent, other)
+                self.prepare(removed)
+                size = blob_bytes(self.cache, MODEL)
+                fetch, freed = fake.fetch, []
+
+                def fetch_after_removal(repo_id, name, *arguments):
+                    if (repo_id, name, freed) == (other, "model.safetensors", []):
+                        freed.append(upstream.remove(removed))
+                    return fetch(repo_id, name, *arguments)
+
+                fake.downloads.clear()
+                with mock.patch.object(fake, "fetch", fetch_after_removal):
+                    self.prepare(installing)
+                self.assertEqual(freed, [size])
+                self.assertFalse(
+                    [d for d in fake.downloads if d.startswith(DENSE.draft_repo)]
+                )
+                assembly.verify(installing.link, full=True)
 
     def test_a_removal_keeps_what_another_models_root_links_without_a_pin(self):
         # The app installed the model with a release whose pins are lost, or
@@ -3488,7 +3518,7 @@ class UpstreamTest(unittest.TestCase):
         self.prepare(text_only)
         _, server = assembly.hold(text_only.link)
         self.addCleanup(server.close)
-        with self.assertRaisesRegex(models.ModelError, "is being served"):
+        with self.assertRaisesRegex(models.ModelError, "is in use"):
             self.remove(plain)
         self.assertTrue(plain.link.is_symlink() and text_only.link.is_symlink())
 
@@ -3576,9 +3606,15 @@ class UpstreamTest(unittest.TestCase):
         main = self.cache / hub.folder_name(MODEL) / "refs" / "main"
         main.parent.mkdir(parents=True, exist_ok=True)
         main.write_text("b" * 40)
+        trees = self.cache / hub.folder_name(MODEL) / "trees"
+        self.assertEqual(
+            listing(trees), [f"{commit * 40}.json" for commit in ("a", "b")]
+        )
         self.remove(chosen)
         self.assertFalse(main.exists())
         self.assertTrue(fake.snapshot(MODEL, "a" * 40).exists())
+        # Nor the listing of its files.
+        self.assertEqual(listing(trees), [f"{'a' * 40}.json"])
 
     def test_a_repository_folder_keeps_what_the_hub_did_not_put_there(self):
         fake_hub(self, self.cache)
@@ -3783,7 +3819,7 @@ class UpstreamTest(unittest.TestCase):
             mock.patch.object(
                 hub, "pin", side_effect=PermissionError(errno.EACCES, "no")
             ),
-            self.assertRaises(PermissionError),
+            self.assertRaisesRegex(models.ModelError, "cannot install .*: .* no$"),
         ):
             self.prepare(chosen)
         self.assertFalse(chosen.link.exists())
@@ -3856,6 +3892,38 @@ class UpstreamTest(unittest.TestCase):
         assembly.verify(built)
         # The cached snapshot is complete; nothing is downloaded again.
         self.assertNotIn(f"{MODEL}/model.safetensors", fake.downloads)
+
+    def test_a_damaged_file_of_the_hub_cache_is_downloaded_again(self):
+        # Cut short, too short for the header that is read before a download,
+        # or of other bytes: its blob's name says it is whole all the same.
+        fake = fake_hub(self, self.cache)
+        chosen = selection(self.root)
+        self.prepare(chosen)
+        weights = fake.snapshot(MODEL, "a" * 40) / "model.safetensors"
+        whole = weights.read_bytes()
+        for content, installed in (
+            (whole[:4], True),
+            (bytes(len(whole)), True),
+            # Of no installation: the size the Hub lists tells.
+            (whole[:4], False),
+        ):
+            with self.subTest(size=len(content), installed=installed):
+                weights.write_bytes(content)
+                if not installed:
+                    chosen.link.unlink()
+                fake.downloads.clear()
+                self.prepare(chosen)
+                self.assertEqual(fake.downloads, [f"{MODEL}/model.safetensors"])
+                self.assertEqual(weights.read_bytes(), whole)
+                assembly.verify(chosen.link, full=True)
+        # Without the Hub nothing replaces it: refused, until there is one.
+        weights.write_bytes(bytes(len(whole)))
+        fake.failure = httpx.ConnectTimeout("")
+        with self.assertRaises(models.ModelError):
+            self.prepare(chosen)
+        fake.failure = None
+        self.prepare(chosen)
+        assembly.verify(chosen.link, full=True)
 
     def test_verify_checks_full_content_and_rejects_same_size_changes(self):
         source = self.root / "source"

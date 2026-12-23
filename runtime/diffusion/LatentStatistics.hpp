@@ -1,0 +1,105 @@
+#pragma once
+
+#include <array>
+#include <cstdint>
+
+namespace splash::diffusion {
+
+// The latents of MiniMax's video and picture models hold this many channels,
+// one value for kPatch x kPatch pixels, and a denoiser and its codecs pass them
+// on normalized: a channel's value times its deviation, plus its mean, is what
+// the encoder made and a decoder reads.
+inline constexpr uint32_t kLatentChannels = 24, kPatch = 16;
+inline constexpr std::array<float, kLatentChannels> kLatentMeans{
+    0.858090341091156f,    -0.9606591463088989f,  1.0661640167236328f,  -0.5090325474739075f, -0.2727581858634949f,
+    -1.3675414323806763f,  -0.2553254961967468f,  -0.26907554268836975f, -0.5376840829849243f, -0.0464097298681736f,
+    0.6657370328903198f,   0.19690127670764923f,  -0.5460608005523682f, -0.4035342037677765f, -0.23683024942874908f,
+    0.25928452610969543f,  -0.30133944749832153f, 0.211341992020607f,   -1.1206848621368408f, 0.3581933379173279f,
+    -0.04225143790245056f, 0.2604829967021942f,   0.22864092886447906f, 0.7056031823158264f};
+inline constexpr std::array<float, kLatentChannels> kLatentDeviations{
+    1.2223774194717407f, 1.2767263650894165f, 1.6831774711608887f, 1.7549455165863037f, 1.5636216402053833f,
+    2.194143533706665f,  0.9653137922286987f, 1.0569885969161987f, 0.841948926448822f,  0.7729952931404114f,
+    1.8955937623977661f, 0.946841835975647f,  0.7996809482574463f, 0.44988900423049927f, 0.7197399735450745f,
+    0.6936293244361877f, 2.961095094680786f,  2.7694199085235596f, 3.0496184825897217f, 2.1088054180145264f,
+    3.276226282119751f,  3.1627357006073f,    2.2816812992095947f, 2.6127843856811523f};
+
+// The latents of Qwen-Image-2.1, normalized alike.
+inline constexpr uint32_t kRgbaLatentChannels = 64;
+inline constexpr std::array<float, kRgbaLatentChannels> kRgbaLatentMeans{
+    0.5126f,  0.7721f,  -0.0631f, 1.3506f,  -0.7855f, -2.1025f, -0.3458f, 1.3722f,  1.8873f,  -1.7177f, -0.651f,
+    0.2732f,  0.7562f,  -0.6163f, -1.0277f, 3.8363f,  2.021f,   0.0472f,  0.932f,   2.0087f,  2.4954f,  -0.1391f,
+    -1.4249f, 1.8464f,  -0.5236f, 1.2826f,  3.7046f,  -1.3035f, 2.7286f,  -1.4518f, -1.9036f, -1.9955f, -0.0342f,
+    -1.0265f, -0.7636f, 3.0555f,  0.0746f,  -3.0751f, -0.1076f, 1.7376f,  -1.0914f, -1.9435f, -0.2784f, -1.368f,
+    0.4809f,  -0.4433f, 0.3764f,  0.5729f,  -2.0595f, 1.096f,   -1.326f,  -2.0211f, -5.0179f, 0.5275f,  4.0162f,
+    1.8505f,  0.3026f,  1.9373f,  1.4937f,  0.2632f,  0.5547f,  -1.7121f, -0.1562f, 0.0304f};
+inline constexpr std::array<float, kRgbaLatentChannels> kRgbaLatentDeviations{
+    3.2001f, 3.2936f, 3.4321f, 3.0091f, 3.1061f, 4.0379f, 4.0705f, 3.791f,  3.0785f, 3.65f,   3.9308f,
+    3.0904f, 2.8778f, 3.7675f, 3.732f,  5.0756f, 3.2864f, 4.0397f, 3.1317f, 4.0443f, 2.9249f, 3.9454f,
+    3.0988f, 4.2489f, 3.4896f, 3.8513f, 3.9323f, 3.4719f, 3.7498f, 4.283f,  3.5694f, 4.2467f, 3.9037f,
+    3.2947f, 5.077f,  3.5075f, 3.27f,   3.4767f, 2.8063f, 5.1125f, 3.5327f, 4.7833f, 3.1286f, 4.1819f,
+    3.8527f, 3.8312f, 3.5605f, 4.3875f, 3.9624f, 4.0168f, 3.5643f, 4.055f,  5.5614f, 4.2963f, 4.408f,
+    3.4959f, 3.8747f, 3.7608f, 3.5735f, 3.149f,  3.7662f, 3.6746f, 3.4563f, 3.8161f};
+
+// The latents of FLUX's autoencoders, whose encoders make 16 or 32 channels for
+// 8 x 8 pixels, 2 x 2 of those places as one here (foldedChannel). FLUX.1's
+// channels all have one mean and one deviation, and the file of FLUX.2's holds
+// its own.
+inline constexpr uint32_t kFlux1LatentChannels = 64, kFlux2LatentChannels = 128;
+// Other tools hold FLUX.1's in its own places, and draw their noise so.
+inline constexpr uint32_t kFlux1LatentPatch = 2;
+// The channel that has the values of `channel` at a row and a column of side x side
+// places that are one, and what such a channel has.
+[[nodiscard]] constexpr uint32_t foldedChannel(uint32_t channel, uint32_t row, uint32_t column,
+                                               uint32_t side = 2) noexcept {
+  return (channel * side + row) * side + column;
+}
+struct UnfoldedChannel final {
+  uint32_t channel, row, column;
+};
+[[nodiscard]] constexpr UnfoldedChannel unfoldedChannel(uint32_t folded, uint32_t side = 2) noexcept {
+  return {folded / (side * side), folded / side % side, folded % side};
+}
+inline constexpr float kFlux1LatentMean = 0.1159f, kFlux1LatentDeviation = 1.0f / 0.3611f;
+
+// Ideogram 4.6 normalizes FLUX.2's latents by statistics of its own: times
+// these scales, plus these shifts, they are as its denoiser takes them.
+inline constexpr std::array<float, kFlux2LatentChannels> kIdeogramLatentScales{
+    1.0997508f, 1.0879266f, 1.0847897f, 1.0787898f, 1.0409388f, 1.0377033f, 1.0472225f, 1.0432754f, 0.99835718f,
+    1.0045767f, 0.99656679f, 1.0007486f, 0.98026808f, 0.96844267f, 0.96630165f, 0.95786013f, 1.0550235f, 1.0492188f,
+    1.0486571f, 1.0472407f, 1.0270466f, 1.009937f, 1.0367877f, 1.019348f, 1.1056394f, 1.1004371f, 1.1049393f,
+    1.0999753f, 1.081318f, 1.081477f, 1.0825678f, 1.0799729f, 0.97559607f, 0.97834218f, 0.98870259f, 0.9904078f,
+    1.1537695f, 1.1352384f, 1.1456165f, 1.1485253f, 1.122196f, 1.1210519f, 1.1239154f, 1.1280181f, 1.1047489f,
+    1.0984595f, 1.1084591f, 1.104556f, 1.0763669f, 1.0714101f, 1.0719786f, 1.0670734f, 1.1507925f, 1.1533179f,
+    1.1513295f, 1.1529035f, 1.0252348f, 1.021846f, 1.0239482f, 1.0230915f, 0.97807492f, 0.98259656f, 0.97734866f,
+    0.9770959f, 1.0835666f, 1.0822635f, 1.0819719f, 1.0816311f, 1.0888263f, 1.0826917f, 1.0861879f, 1.0855199f,
+    1.0928028f, 1.0865344f, 1.0921121f, 1.0917141f, 1.0035196f, 0.99953866f, 1.0064265f, 1.0049836f, 1.0825116f,
+    1.0762028f, 1.0824502f, 1.0755976f, 1.0889732f, 1.0940681f, 1.0951063f, 1.0896253f, 1.0891044f, 1.0902681f,
+    1.0881051f, 1.089138f, 1.1103998f, 1.1063806f, 1.1098268f, 1.1069829f, 1.0523278f, 1.0400512f, 1.0566604f,
+    1.0425203f, 1.1457594f, 1.1407889f, 1.1401787f, 1.1402621f, 1.0420462f, 1.0378742f, 1.0586632f, 1.0498628f,
+    1.0459853f, 1.0473909f, 1.0437312f, 1.0449666f, 0.97833349f, 0.98377942f, 0.97795346f, 0.97828927f, 1.0354514f,
+    1.0283534f, 1.0330073f, 1.0278732f, 1.0664949f, 1.0651445f, 1.0693036f, 1.0663133f, 1.0517942f, 1.0504279f,
+    1.0431164f, 1.0401514f};
+inline constexpr std::array<float, kFlux2LatentChannels> kIdeogramLatentShifts{
+    -0.053351695f, -0.059552484f, -0.057423481f, -0.060648232f, -0.046543153f, -0.049497806f, -0.037066585f,
+    -0.036752428f, -0.17101665f, -0.16785292f, -0.17228185f, -0.16708816f, -0.15741125f, -0.1555729f, -0.15066089f,
+    -0.14913243f, 0.082497359f, 0.089308536f, 0.077610366f, 0.080634617f, 0.10447923f, 0.11294711f, 0.080680553f,
+    0.091880745f, -0.026689291f, -0.026830258f, -0.030837626f, -0.028528073f, 0.065895903f, 0.066805032f, 0.059788671f,
+    0.060079861f, 0.075806277f, 0.075101855f, 0.081409349f, 0.083540813f, 0.10769732f, 0.101431f, 0.11835852f,
+    0.11781283f, -0.010074688f, -0.01605848f, -0.0045449824f, -0.0073686456f, -0.017110593f, -0.013883664f,
+    -0.01333995f, -0.012520937f, -0.06087967f, -0.062934176f, -0.058534095f, -0.061045847f, 0.051044211f, 0.049115312f,
+    0.046481986f, 0.049958938f, -0.17744182f, -0.18066527f, -0.17395891f, -0.1791737f, 0.10463463f, 0.1099917f,
+    0.09726692f, 0.096549375f, -0.24653694f, -0.24722817f, -0.23661023f, -0.24279735f, -0.0034748322f, -0.00060156072f,
+    -0.0017669601f, 0.0057117311f, 0.048732481f, 0.046371067f, 0.055231514f, 0.049718989f, 0.038282741f, 0.038031581f,
+    0.033510955f, 0.037498385f, 0.085083714f, 0.0814165f, 0.084093512f, 0.082934199f, -0.015988886f, -0.017991053f,
+    -0.011538958f, -0.013104155f, 0.14944306f, 0.14553683f, 0.15419636f, 0.15207424f, -0.13986795f, -0.13735646f,
+    -0.15575202f, -0.15023613f, 0.059424614f, 0.070419997f, 0.055270466f, 0.066260378f, -0.082859313f, -0.08483998f,
+    -0.090503809f, -0.092090036f, -0.0048727634f, 0.0028873363f, -0.027038762f, -0.015874432f, -0.15406139f,
+    -0.15027591f, -0.15512416f, -0.14999216f, 0.067705546f, 0.063620461f, 0.073422595f, 0.071244098f, 0.098291568f,
+    0.097612492f, 0.10337166f, 0.10057332f, 0.17491868f, 0.17682759f, 0.17716946f, 0.17831903f, 0.028496772f,
+    0.027506596f, 0.017347699f, 0.01660836f};
+
+// The mean and the deviation of each color, 0 to 1, by which the codecs
+// normalize pixels.
+inline constexpr std::array<float, 3> kPixelMeans{0.485f, 0.456f, 0.406f}, kPixelDeviations{0.229f, 0.224f, 0.225f};
+
+} // namespace splash::diffusion
