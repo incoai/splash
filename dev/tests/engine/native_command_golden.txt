@@ -30,6 +30,10 @@ decode_share | --max-cache-disk 5G --decode-share 0 | auto auto 5368709120 --dec
 decode_gap | --decode-gap 250 | auto auto --decode-gap 250
 decode_gap_most | --decode-gap 30000 | auto auto --decode-gap 30000
 decode_gap_default | --decode-gap 500 | auto auto
+starvation_ms | --starvation-ms 3000 | auto auto --starvation-ms 3000
+starvation_ms_least | --starvation-ms 1 | auto auto --starvation-ms 1
+starvation_ms_most | --starvation-ms 4294967295 | auto auto --starvation-ms 4294967295
+starvation_ms_default | --starvation-ms 10000 | auto auto
 gpu_share | --gpu-share 60 | auto auto --gpu-share 60
 gpu_share_default | --gpu-share 100 | auto auto
 image_patches | --max-image-pixels 1048576 | auto auto --max-image-patches 4096
