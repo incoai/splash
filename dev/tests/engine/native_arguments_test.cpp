@@ -357,15 +357,22 @@ void testRefusals() {
             "--decode-share requires a nonnegative number");
   for (const char *gap : {"0", "-250", "nan", "inf", "soon", "", "37.5", "30001", "1e300", "1e-300", "5e-324"})
     refuses({"auto", "auto", "--decode-gap", gap}, "--decode-gap requires whole milliseconds in [1, 30000]");
-  for (const char *ms : {"0", "-3000", "nan", "inf", "-inf", "soon", "", "3000.5", "4294967296", "1e300", "1e-300"})
+  // ASCII decimal digits alone, as std::from_chars reads them: no sign,
+  // spaces, underscores or other digits (the Python parser refuses the same).
+  for (const char *ms :
+       {"0", "-3000", "nan", "inf", "-inf", "soon", "", "3000.5", "4294967296", "1e300", "1e-300",
+        "+30", " 30", "30 ", "3_0", "\xEF\xBC\x93\xEF\xBC\x90"})
     refuses({"auto", "auto", "--starvation-ms", ms},
             "--starvation-ms requires whole milliseconds in [1, 4294967295]");
   // An option's missing value fails its check.
   refuses({"auto", "auto", "--starvation-ms"},
           "--starvation-ms requires whole milliseconds in [1, 4294967295]");
-  // The accepted bounds and the engine's default.
+  // The accepted bounds and the engine's default; leading zeros are ASCII
+  // digits, which both parsers read.
   require(parse(model, {"auto", "auto", "--starvation-ms", "1"}).scheduling.starvationMilliseconds == 1,
           "--starvation-ms 1 was not read");
+  require(parse(model, {"auto", "auto", "--starvation-ms", "030"}).scheduling.starvationMilliseconds == 30,
+          "--starvation-ms 030 was not read");
   require(parse(model, {"auto", "auto", "--starvation-ms", "4294967295"}).scheduling.starvationMilliseconds == 4294967295,
           "--starvation-ms 4294967295 was not read");
   require(parse(model, {"auto", "auto"}).scheduling.starvationMilliseconds == 10000,

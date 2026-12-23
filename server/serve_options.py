@@ -316,10 +316,9 @@ DEFAULT_STARVATION_MS = 10000
 def parse_starvation_ms(value):
     # The most is the parser's own width, a whole number of uint32
     # milliseconds, some 49.7 days; there is no policy ceiling above it.
-    try:
-        milliseconds = int(value)
-    except ValueError:
-        milliseconds = 0
+    # ASCII decimal digits alone, as the native parser reads them with
+    # std::from_chars: no sign, spaces, underscores or other digits.
+    milliseconds = int(value) if value.isascii() and value.isdecimal() else 0
     if not 1 <= milliseconds <= 4294967295:
         raise argparse.ArgumentTypeError(
             "must be whole milliseconds from 1 to 4294967295"
