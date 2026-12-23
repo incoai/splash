@@ -99,13 +99,12 @@ enum GlimmerWalk { Standard, VectorAffine, PackedQ80 };
       prefill_int8_tile<F, true, Ep, true>(codes, scales, w0, w1, meta, output, aux, shape, tile, lane);               \
     } else if constexpr (F == GGUF_FMT_Q4K_UNIFORM) {                                                                  \
       prefill_int8_tile<F, true, Ep, true>(codes, scales, w0, w1, meta, output, aux, shape, tile, lane);               \
-    } else if constexpr (prefill_int8_uniform_q4k(F) || Walk != Standard) {                                            \
+    } else if constexpr (Walk == PackedQ80) {                                                                          \
+      glimmer_q80_tile<Ep>(codes, scales, w0, meta, output, aux, shape, tile, lane);                                   \
+    } else if constexpr (prefill_int8_uniform_q4k(F)) {                                                                \
       threadgroup uint stage[GGUF_PREFILL_INT8_MOST_SIMDGROUPS * GGUF_PREFILL_INT8_STAGE_WORDS];                       \
       threadgroup uint *own = stage + simd_group * GGUF_PREFILL_INT8_STAGE_WORDS;                                      \
-      if constexpr (Walk == PackedQ80)                                                                                 \
-        glimmer_q80_tile<Ep>(codes, scales, w0, meta, output, aux, shape, tile, lane, own);                            \
-      else                                                                                                             \
-        prefill_int8_tile<F, false, Ep>(codes, scales, w0, w1, meta, output, aux, shape, tile, lane, own);             \
+      prefill_int8_tile<F, false, Ep>(codes, scales, w0, w1, meta, output, aux, shape, tile, lane, own);               \
     } else {                                                                                                           \
       prefill_int8_tile<F, prefill_int8_early(F), Ep>(codes, scales, w0, w1, meta, output, aux, shape, tile, lane);    \
     }                                                                                                                  \

@@ -39,14 +39,18 @@ kernel void gguf_prefill_int8_quantize_packed(
 
 // A simdgroup's 32 rows by 32 Q8_0 columns on the packed codes: one K32
 // product a row fragment and 32-input block, on each lane's eight weight
-// bytes as the plane holds them. One lane loads one column's two block
-// scales and publishes them in the simdgroup's own `stage`; each lane reads
-// its two runs of four columns back. The two FP32 folds a group keep the
-// stock tile's order, so the sums are its bits.
+// bytes as the plane holds them. A block's scales of the tile's 32 columns
+// lie consecutive in the meta plane (32 | QUANT_TILE_ROWS), so each lane
+// reads its two runs of four (columns 4x and 16 + 4x on) of both blocks
+// straight from memory as half4, with no stage and no barrier, in the
+// group's first step beside its first product: 3.5% less time at 2048 rows
+// and 4.3% at 512 than staging them (64-core M5 Ultra); each block's in its
+// own step, or at its fold, lost. The two FP32 folds a group keep the stock
+// tile's order, so the sums are its bits.
 template <GgufEpilogue Ep, class Out>
 inline void glimmer_q80_tile(device const char *codes, device const float2 *scales, device const uchar *w0,
                              device const uchar *meta, device Out *output, device const bfloat *aux,
-                             PrefillInt8Shape p, uint2 tile, ushort lane, threadgroup uint *stage) {
+                             PrefillInt8Shape p, uint2 tile, ushort lane) {
   using namespace mpp::tensor_ops;
   constexpr uint T = QUANT_TILE_ROWS;
   constexpr auto set = matmul2d_descriptor(16, 32, 32, false, true, false, matmul2d_descriptor::mode::multiply);
@@ -61,14 +65,15 @@ inline void glimmer_q80_tile(device const char *codes, device const float2 *scal
   const ulong first = ulong(tile.y) * groups;
   device const uint4 *left = (device const uint4 *)codes + first * 128 + xy.y + 8 * x;
   device const uint4 *scale = (device const uint4 *)scales + first * 16 + xy.y;
-  threadgroup const uint4 *runs = (threadgroup const uint4 *)stage;
+  // Column col + 4x's scale of group 0's first block, 8-byte aligned: a meta plane starts on a weight section (16 KB),
+  // a segment of it at a multiple of 64 columns, and col % 32 + 4x is a multiple of 4.
+  device const half *run = (device const half *)meta + base + 4 * x;
   float sums[2][16] = {};
   for (uint g = 0; g < groups; ++g) {
     const float4 sa = as_type<float4>(scale[ulong(g) * 16]);
     const ulong record = base + ulong(2 * g) * T;
-    device const ushort *m = (device const ushort *)meta + record + lane;
-    const uint halves = uint(m[0]) | (uint(m[T]) << 16);
-    uint4 lo = 0, hi = 0;
+    device const half *runs = run + ulong(2 * g) * T;
+    half4 lo[2], hi[2];
 #pragma unroll
     for (int h = 0; h < 2; ++h) {
       const ulong rec = record + h * T + xy.y;
@@ -96,19 +101,18 @@ inline void glimmer_q80_tile(device const char *codes, device const float2 *scal
 #pragma unroll
             for (int i = 0; i < 4; ++i) a[8 * u + 4 * r + i] = v[i];
           }
+        if (!h && !f) {
+#pragma unroll
+          for (int k = 0; k < 2; ++k) {
+            lo[k] = *((device const half4 *)(runs + k * T));
+            hi[k] = *((device const half4 *)(runs + k * T + 16));
+          }
+        }
         if (f) mul.run(a, b, acc1); else mul.run(a, b, acc0);
-      }
-      // Only this lane's two scale halves stay live over the first product.
-      if (!h) {
-        simdgroup_barrier(mem_flags::mem_threadgroup);
-        stage[lane] = halves;
-        simdgroup_barrier(mem_flags::mem_threadgroup);
-        lo = runs[x];
-        hi = runs[x + 4];
       }
 #pragma unroll
       for (int e = 0; e < 16; ++e) {
-        const float s = float(as_type<half>(ushort((e < 8 ? lo[e & 3] : hi[e & 3]) >> (16 * h))));
+        const float s = float(e < 8 ? lo[h][e & 3] : hi[h][e & 3]);
 #pragma unroll
         for (int f = 0; f < 2; ++f)
           sums[f][e] = fma(sa[2 * f + (e / 4 % 2)] * s, float(f ? acc1[e] : acc0[e]), sums[f][e]);

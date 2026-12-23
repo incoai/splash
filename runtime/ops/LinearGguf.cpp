@@ -757,8 +757,8 @@ void Linear::addGgufPrefillInt8(metal::CommandGraph &graph, const LinearBuffers 
                                    : int8PrefillStack(calibration_, w.rows, d.columns, k, d.formatId),
                    simdgroups = stack == 1 ? GGUF_PREFILL_INT8_SIMDGROUPS : stack,
                    groups = d.columns / GGUF_TILE_COLUMNS * GGUF_PREFILL_INT8_SIMDGROUPS * rowTiles / simdgroups;
-    // Muse Glimmer 1.5's Q8_0, af4g64 and K-quant walks (gguf_prefill_int8.metal); Q4_K and packed Q8_0 simdgroups
-    // each stage their coefficients in a slice of their own.
+    // Muse Glimmer 1.5's Q8_0, af4g64 and K-quant walks (gguf_prefill_int8.metal); Q4_K simdgroups each stage their
+    // coefficients in a slice of their own.
     const bool packed = d.formatId == GGUF_FMT_Q80 && p.packedInt8(),
                vector = d.formatId == GGUF_FMT_AF4G64 && (p.glimmerFormats() & GlimmerAffine);
     if ((d.formatId == GGUF_FMT_Q4K || packed || lossy) && simdgroups > GGUF_PREFILL_INT8_MOST_SIMDGROUPS)

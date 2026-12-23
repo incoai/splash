@@ -1936,9 +1936,11 @@ The same switch moves Glimmer's layer projections of Q8_0 alone, and of af4g64 a
 alone, onto walks of their own (`Projection::enableGlimmerFormats`). A Q8_0 projection takes
 packed codes (`kernels/common/glimmer_int8.h`): the quantizer writes each 32-row tile's codes as
 consecutive input quads of four rows a word, so a lane's eight weight bytes, as the plane holds
-them, meet their inputs in one K32 product a fragment. af4g64 loads a lane's codes as one vector
-a group, and a mixed affine QKV runs one quantization and a dispatch a format. Every output is
-the stock kernels' bits.
+them, meet their inputs in one K32 product a fragment; each lane reads its two runs of four column
+scales of a group's two blocks straight from the meta plane, beside the group's first product,
+with no stage or barrier (3.5% less time at 2,048 rows, 4.3% at 512). af4g64 loads a lane's
+codes as one vector a group, and a mixed affine QKV runs one quantization and a dispatch a
+format. Every output is the stock kernels' bits.
 
 Its projections of Q4_K (of eight scale and minimum pairs a block, as Unsloth's files hold it),
 IQ3_S, IQ3_XXS, Q3_K, Q2_K, Q4_0, Q4_1, Q5_0 and IQ2_XXS alone, in any mix of them, take a
