@@ -17,9 +17,12 @@
 // kernel's: the head dimension's parts (SPLASH_ATTENTION_TILE_PARTS_D) and
 // 1/sqrt(HeadDim) (splash_attention_score_scale).
 // PageKVHeads and PageHeadDim: a view's pages (SplashKvAddressing).
+// LiveRows: the rows of a part the kernel computes, all of them by default;
+// of fewer it takes steps of no more rows a lane (the host's choice).
 template <uint KVHeads, uint QueryHeadsPerKVHead, uint HeadDim, uint Window, typename CacheElement,
           bool Int8Queries, uint Parts = SPLASH_ATTENTION_TILE_PARTS_D(QueryHeadsPerKVHead, HeadDim),
-          uint ScoreScaleBits = 0, uint PageKVHeads = KVHeads, uint PageHeadDim = HeadDim>
+          uint ScoreScaleBits = 0, uint PageKVHeads = KVHeads, uint PageHeadDim = HeadDim,
+          uint LiveRows = SPLASH_ATTENTION_TILE_ROWS / Parts>
 inline void splash_attention_split_phase(
     device bfloat *queries, device float *partials, device float *statistics, device const SplashTreeRow *tree,
     device const SplashLaneRows *layout, constant SplashAttentionParams &params,
@@ -41,8 +44,8 @@ inline void splash_attention_split_phase(
           part % Parts, split_count);
   if (!tile.active || split >= tile.splits)
     return;
-  splash_paged_attention_tile<KVHeads, QueryHeadsPerKVHead, SPLASH_ATTENTION_TILE_ROWS / Parts, HeadDim, Window,
-                              CacheElement, Int8Queries, ScoreScaleBits, PageKVHeads, PageHeadDim>(
+  splash_paged_attention_tile<KVHeads, QueryHeadsPerKVHead, LiveRows, HeadDim, Window, CacheElement, Int8Queries,
+                              ScoreScaleBits, PageKVHeads, PageHeadDim, SPLASH_ATTENTION_TILE_ROWS / Parts>(
       queries + tile.offset, splash_attention_page_table(page_tables, params, s),
       params.kv, kv_head, tile.first_position, tile.active_rows, tile.splits, split, partials, statistics,
       tile.first_slot + split, scores, probabilities, row_max, row_sum, previous_scale, rescale,
@@ -87,9 +90,10 @@ inline void splash_attention_reduce_phase(
 
 // A split of Parts parts a tile, its scores scaled by ScoreScaleBits, over
 // pages laid out as PageHeads heads of PageHeadDim (a view,
-// kv::Layout::baseView, or the geometry's own).
-#define PAGED_ATTENTION_SPLIT_PAGES(Name, Heads, Group, HeadDim, Window, CacheElement, Int8Queries, Parts,      \
-                                    ScoreScaleBits, PageHeads, PageHeadDim)                                   \
+// kv::Layout::baseView, or the geometry's own), which computes LiveRows rows
+// of each part.
+#define PAGED_ATTENTION_SPLIT_ROWS(Name, Heads, Group, HeadDim, Window, CacheElement, Int8Queries, Parts,       \
+                                   ScoreScaleBits, PageHeads, PageHeadDim, LiveRows)                          \
   kernel void Name(                                                                                        \
       device bfloat *queries [[buffer(0)]],                                                                   \
       device float *partials [[buffer(1)]],                                                                   \
@@ -101,7 +105,7 @@ inline void splash_attention_reduce_phase(
       constant ulong *page_tables [[buffer(7)]],                                                              \
       uint3 group [[threadgroup_position_in_grid]],                                                           \
       uint thread_index [[thread_index_in_threadgroup]]) {                                                    \
-    constexpr uint M = Group * SPLASH_ATTENTION_TILE_ROWS / (Parts);                                          \
+    constexpr uint M = Group * (LiveRows);                                                                    \
     constexpr uint N = SplashKvPageTokens;                                                                    \
     alignas(16) threadgroup float scores[M * N];                                                              \
     alignas(16) threadgroup bfloat probabilities[M * N];                                                      \
@@ -112,10 +116,14 @@ inline void splash_attention_reduce_phase(
     alignas(16) threadgroup bfloat stage[packed ? N * HeadDim : 1];                                           \
     threadgroup atomic_uint rescale;                                                                          \
     splash_attention_split_phase<Heads, Group, HeadDim, Window, CacheElement, Int8Queries, (Parts),           \
-                                 (ScoreScaleBits), (PageHeads), (PageHeadDim)>(                               \
+                                 (ScoreScaleBits), (PageHeads), (PageHeadDim), (LiveRows)>(                   \
         queries, partials, statistics, tree, layout, params, splits, page_tables, scores, probabilities,      \
         row_max, row_sum, previous_scale, &rescale, group, thread_index, stage);                              \
   }
+#define PAGED_ATTENTION_SPLIT_PAGES(Name, Heads, Group, HeadDim, Window, CacheElement, Int8Queries, Parts,      \
+                                    ScoreScaleBits, PageHeads, PageHeadDim)                                   \
+  PAGED_ATTENTION_SPLIT_ROWS(Name, Heads, Group, HeadDim, Window, CacheElement, Int8Queries, Parts,           \
+                             ScoreScaleBits, PageHeads, PageHeadDim, SPLASH_ATTENTION_TILE_ROWS / (Parts))
 #define PAGED_ATTENTION_SPLIT(Name, Heads, Group, HeadDim, Window, CacheElement, Int8Queries)                 \
   PAGED_ATTENTION_SPLIT_PAGES(Name, Heads, Group, HeadDim, Window, CacheElement, Int8Queries,                \
                               SPLASH_ATTENTION_TILE_PARTS_D(Group, HeadDim), 0, Heads, HeadDim)
@@ -164,9 +172,18 @@ GEMMA_SPLITS(q8, int8_t, false)
 GEMMA_SPLITS(q8q, int8_t, true)
 GEMMA_SPLITS(bf16, bfloat, false)
 #undef GEMMA_SPLITS
+// The full layers' split of one row a step (_r1), a plain step's and each of
+// the MTP drafter's: a part of four computed three rows nobody reads.
+#define GEMMA_ONE_ROW_SPLIT(Format, CacheElement)                                                               \
+  PAGED_ATTENTION_SPLIT_ROWS(attention_##Format##_split_kv2_g8_d512_view_r1, 2, 8, 512, 0, CacheElement, false, \
+                             SPLASH_ATTENTION_TILE_PARTS_D(8u, 512u), SPLASH_ATTENTION_SCORE_SCALE_ONE, 8, 256, 1)
+GEMMA_ONE_ROW_SPLIT(q8, int8_t)
+GEMMA_ONE_ROW_SPLIT(bf16, bfloat)
+#undef GEMMA_ONE_ROW_SPLIT
 PAGED_ATTENTION_SPLIT(attention_q4_split_kv2_g16_d128, 2, 16, 128, 0, SplashKvQ4, false)
 #undef PAGED_ATTENTION_SPLIT
 #undef PAGED_ATTENTION_SPLIT_PAGES
+#undef PAGED_ATTENTION_SPLIT_ROWS
 
 // Bindings: the partials and statistics, the projection's packed rows (a
 // gated geometry's gates, another buffer of the dispatch for an ungated one),

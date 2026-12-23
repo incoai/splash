@@ -467,6 +467,33 @@ std::vector<std::string> checkKernels(kv::Format format) {
       }
   if (format == kv::Format::Int8)
     require(sawInt8Queries[0] && sawInt8Queries[1], what + "a geometry never scored INT8 queries");
+  // The full layers' split of one row (_r1) runs a decode step of one lane and one row alone: not two rows, two lanes,
+  // a prompt's one row, INT8 queries nor a sliding layer. Its reduce is the geometry's own.
+  for (const uint32_t history : {0U, 25600U})
+    for (const uint32_t rows : {1U, 2U})
+      for (const size_t lanes : {size_t{1}, size_t{2}})
+        for (const auto step : {ops::StepKind::Decode, ops::StepKind::Prefill})
+          for (const bool isFull : {false, true})
+            for (const bool int8Queries : {false, true}) {
+              if (int8Queries && format != kv::Format::Int8) continue;
+              const kv::Layout layout = isFull ? view : pool;
+              const std::vector<kv::ChunkedPrefillParams> chunks(
+                  lanes, ops::PagedAttention::chunkParams(history, rows, kPageTokens,
+                                                          (history + rows + kPageTokens - 1) / kPageTokens));
+              ops::AttentionCalibration row = ops::kApple9Attention;
+              row.cores = 18;
+              row.int8QueriesFromPages = int8Queries ? 1U : ops::kNever;
+              const ops::AttentionPlan plan =
+                  ops::PagedAttention::plan(chunks, 16, layout, row, ops::Int8Activations::On,
+                                            ops::PagedAttention::workspace(4096, 16, layout), step,
+                                            isFull ? full : sliding);
+              const std::string suffix = isFull ? "_kv2_g8_d512_view" : "_kv8_g2_w1023";
+              const bool oneRow =
+                  isFull && rows == 1 && lanes == 1 && step == ops::StepKind::Decode && !int8Queries;
+              expect(plan.splitPipeline(), "attention_" + (int8Queries ? std::string("q8q") : f) + "_split" + suffix +
+                                               (oneRow ? "_r1" : ""));
+              expect(plan.reducePipeline(), "attention_reduce" + suffix);
+            }
   // A view's workspace: tiles of 512 dimensions, more than the pages' 256.
   const ops::AttentionWorkspace slidingSpace = ops::PagedAttention::workspace(8, 16, pool);
   const ops::AttentionWorkspace fullSpace = ops::PagedAttention::workspace(8, 16, view);

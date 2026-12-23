@@ -498,9 +498,12 @@ AttentionPlan PagedAttention::plan(std::span<const kv::ChunkedPrefillParams> seq
   const std::string suffix = splitSuffix(kernel, variant);
   const bool int8Queries = !sparse && int8Activations == Int8Activations::On && layout.format == kv::Format::Int8 &&
                            splitReads >= calibration.int8QueriesFromPages;
+  // Gemma 4's full layers have a split of one row, a plain step's and an MTP drafter step's.
+  const bool oneRow = step == StepKind::Decode && !int8Queries && sequences.size() == 1 &&
+                      sequences.front().chunk_tokens == 1 && kernel.headDimension == 512;
   plan.splitPipeline_ = kernelName((int8Queries ? "q8q" : kernelFormat(layout)) +
                                        (sparse ? "_sparse" : inParts ? "" : "_split") + (inParts ? "_chunk" : ""),
-                                   suffix);
+                                   suffix + (oneRow ? "_r1" : ""));
   if (sparse)
     plan.locatedSplitPipeline_ = kernelName(kernelFormat(layout) + "_sparse_located", kernel.suffix);
   plan.reducePipeline_ = kernelName(std::string(sparse ? "sparse_" : "") + (inParts ? "chunk_reduce" : "reduce"),

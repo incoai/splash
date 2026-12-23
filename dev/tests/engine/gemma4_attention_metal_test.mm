@@ -296,14 +296,17 @@ std::vector<uint16_t> checkAttention(metal::MetalBackend &backend, const Geometr
                                           g.headDimension +
                                       d] = floatToBf16(query(lane, head, row, d));
   }
+  // One row of one lane is a decode step's, which the full layers' one-row split takes.
+  const bool oneRow = rows == 1 && data.lanes == 1;
   const ops::AttentionPlan plan = ops::PagedAttention::plan(
       sequences, kQueryHeads, data.layout, test::attentionRow(int8Queries ? 1U : ops::kNever), ops::Int8Activations::On,
       ops::PagedAttention::workspace(data.lanes * ops::kAttentionSequenceSplits, kQueryHeads, data.layout),
-      ops::StepKind::Prefill, g.variant());
+      oneRow ? ops::StepKind::Decode : ops::StepKind::Prefill, g.variant());
   const std::string f = format == kv::Format::Int8 ? "q8" : "bf16";
   const std::string window = g.windowTokens ? "_w" + std::to_string(g.windowTokens) : "";
   require(!plan.sinks && plan.splitPipeline() == "attention_" + (int8Queries ? std::string("q8q") : f) + "_split" +
-                                                     g.suffix() + window &&
+                                                     g.suffix() + window +
+                                                     (oneRow && g.view && !int8Queries ? "_r1" : "") &&
               plan.reducePipeline() == "attention_reduce" + g.suffix() + window,
           std::string(g.name) + ": the plan names another geometry's kernels");
   const metal::MetalBuffer partials = poisoned(backend, plan.workspace().partialsBytes);
@@ -632,6 +635,8 @@ int main(int argc, char **argv) {
         for (const uint32_t history : {31U, 1022U, 1023U, 1024U, 1057U})
           for (const uint32_t rows : {1U, 8U, 33U}) checkAttention(backend, g, format, int8Queries, rows, {history});
         checkAttention(backend, g, format, int8Queries, 512, {3000});
+        // One decode row, the full layers' one-row split, from no history to one of every split a lane takes.
+        for (const uint32_t history : {0U, 4097U, 25600U}) checkAttention(backend, g, format, int8Queries, 1, {history});
         // Decode lanes of one to a full batch, histories before, at and past
         // the window, up to 10,000 tokens.
         checkAttention(backend, g, format, int8Queries, ops::kNarrowLaneRows, {0, 1023, 4097, 10000});
@@ -639,6 +644,7 @@ int main(int argc, char **argv) {
       }
     for (const auto &[format, int8Queries] : {std::pair{kv::Format::Int8, false}, std::pair{kv::Format::Int8, true},
                                               std::pair{kv::Format::BFloat16, false}}) {
+      checkPackedPlaces(backend, format, int8Queries, 1, {4097});
       checkPackedPlaces(backend, format, int8Queries, 33, {1057});
       checkPackedPlaces(backend, format, int8Queries, 512, {3000});
       checkPackedPlaces(backend, format, int8Queries, ops::kNarrowLaneRows, {0, 1023, 4097, 10000});
