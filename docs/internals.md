@@ -1341,9 +1341,11 @@ adds output without taking much, and at very small intervals the promotions'
 commands can outweigh the movement the shorter span buys (over a 120 s
 engine-sim scenario starved Normal and Background requests took 0.4%-17% of
 the Foreground lane's decode on the models run — whole-scenario,
-model-specific shares, not the price of one promotion). The interval bounds
-only how long a request waits before its promotion, not first-token time or
-any other service level. A `normal` request beside steady `foreground` work thus
+model-specific shares, not the price of one promotion). The span is the threshold of
+accumulated waiting a promotion runs on, weighed at the scheduler's ticks: it
+is no bound on first-token time or any other service level, and a request's
+progress after its promotion depends on free lanes, memory, other requests
+and command duration. A `normal` request beside steady `foreground` work thus
 commits prompt rows or a token at least every 10 s plus two commands, and a
 `background` one every 20 s plus two, given a lane and memory. A promotion buys
 one command, and while a request with a higher priority of its own waits to
