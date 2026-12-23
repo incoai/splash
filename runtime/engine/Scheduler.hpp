@@ -33,11 +33,22 @@ enum class Phase : uint8_t {
 // The default of --decode-gap, which the server's must match.
 inline constexpr double kDefaultDecodeGapMilliseconds = 500.0;
 
+// The starvation interval's default, --starvation-ms's: the server's too,
+// which a server test holds to this (dev/tests/server/test_serve_options.py).
+inline constexpr double kDefaultStarvationMilliseconds = 10000.0;
+
+// What the scheduler plans with, which a start sets (EngineConfig::scheduling)
+// and the scheduler's constructor checks.
 struct SchedulerConfig final {
   // --decode-share: decode time owed for each unit of prefill time; zero alternates one command of each kind.
   double decodeShare = 0.5;
   // --decode-gap: the longest prefill unit beside decode, and the longest decode cycle while a prefill waits.
   double decodeGapMilliseconds = kDefaultDecodeGapMilliseconds;
+  // --starvation-ms: how long a request waits behind work of a higher
+  // priority before it is scheduled one priority up (Scheduler::promoteStarved).
+  // Each promotion buys one command of the work above, the time it takes.
+  // Positive and finite; whole milliseconds are the command line's to give.
+  double starvationMilliseconds = kDefaultStarvationMilliseconds;
   // The share of prefill time that overdue long prompts may take from lanes that would lead them otherwise.
   double longPromptShare = 0.35;
 };
@@ -173,7 +184,7 @@ public:
   void setLimits(const model::CommandLimits &limits) noexcept { limits_ = limits; }
 
   void submit(RequestSpec request);
-  // At each tick: one level up after kStarvationMilliseconds of waiting, until it runs. Claims keep their priority.
+  // At each tick: one level up after SchedulerConfig::starvationMilliseconds of waiting, until it runs. Claims keep their priority.
   void promoteStarved(double nowMilliseconds, const PassProgress *passes);
   void deferAdmission(uint64_t requestId);
   void waitForResources(uint64_t requestId);

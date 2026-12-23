@@ -69,6 +69,16 @@ double parseDecodeGap(std::string_view value) {
   return milliseconds;
 }
 
+// The starvation interval in whole milliseconds from 1 to the parser's own
+// width (a uint32 of milliseconds, some 49.7 days): past it promotions
+// barely run, a legal choice of an operator.
+uint32_t parseStarvationMs(std::string_view value) {
+  uint32_t milliseconds = 0;
+  if (!parsePositive(value, milliseconds))
+    throw UsageError("--starvation-ms requires whole milliseconds in [1, 4294967295]");
+  return milliseconds;
+}
+
 // BYTES|auto|off.
 StreamedSetting parseStreamedSetting(std::string_view option, std::string_view value) {
   if (value == "auto")
@@ -144,6 +154,8 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv) {
       result.scheduling.decodeShare = parseDecodeShare(value);
     } else if (option == "--decode-gap") {
       result.scheduling.decodeGapMilliseconds = parseDecodeGap(value);
+    } else if (option == "--starvation-ms") {
+      result.scheduling.starvationMilliseconds = parseStarvationMs(value);
     } else if (option == "--max-image-patches") {
       resources.maximumImagePatches = parseMaxImagePatches(value);
     } else if (option == "--max-video-bytes") {
