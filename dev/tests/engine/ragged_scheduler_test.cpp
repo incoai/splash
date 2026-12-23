@@ -2363,13 +2363,17 @@ void testAPromotionStartsTheWaitOver() {
 // The configured starvation interval is the span promotions run on, at its
 // exact bounds (Scheduler::promoteStarved, SchedulerConfig::starvationMilliseconds):
 // beside a Foreground decode a Normal request promotes after N of accumulated
-// wait and a Background one after 2N, one level per span, and the widest legal
-// interval promotes only at its whole span -- one call here stands for the 49.7
-// days it names, not their ticks. A command that commits a lane's work restores
-// the lane's own priority and starts its wait over: the next promotion needs a
-// whole further span.
+// starvation and a Background one after 2N, one level per span, and the widest
+// legal interval promotes only at its whole span -- one call here stands for
+// the 49.7 days it names, not their ticks. The span is a threshold of
+// accumulated waiting the scheduler weighs at its ticks, not a wall-clock
+// promise: what a request gets after its promotion depends on free lanes,
+// memory, other requests and command duration. A command that commits a lane's
+// work restores the lane's own priority and empties its accumulated wait, and
+// the next promotion needs a whole further span from the tick that landed the
+// commit.
 void testTheConfiguredStarvationIntervalPromotesAtItsOwnBounds() {
-  for (const double span : {30.0, 1'000.0, 4'294'967'295.0}) {
+  for (const double span : {1.0, 30.0, 1'000.0, 4'294'967'295.0}) {
     Sim sim(test::kM635B, limits(), kDecodeShare, {}, kGap, span);
     sim.decoder(1, RequestPriority::Foreground);
     sim.scheduler.submit(request(2, 100));
@@ -2388,16 +2392,29 @@ void testTheConfiguredStarvationIntervalPromotesAtItsOwnBounds() {
             "a " + std::to_string(span) + " ms span did not promote the Normal request");
     require(sim.scheduler.priority(3) == RequestPriority::Normal,
             "a " + std::to_string(span) + " ms span promoted the Background request past one level");
-    // The next whole span carries the Background request to the Foreground:
-    // 2N in all, as the docs' N and 2N name.
+    // A millisecond short of the second span the Background request is still
+    // one level up -- at a 1 ms span that instant is the first span's own
+    // tick, and it has risen only the one level.
+    sim.scheduler.promoteStarved(2.0 * span - 1.0, nullptr);
+    require(sim.scheduler.priority(3) == RequestPriority::Normal,
+            "the Background request rose past one level before 2 x " + std::to_string(span) +
+                " ms of accumulated starvation");
+    // The next whole span carries it to the Foreground: 2N in all, as the
+    // docs' N and 2N name.
     sim.scheduler.promoteStarved(2.0 * span, nullptr);
     require(sim.scheduler.priority(3) == RequestPriority::Foreground,
             "2 x " + std::to_string(span) + " ms of waiting did not promote the Background request to the "
             "Foreground");
   }
 
-  // A committed command restores the promoted lane's own priority and starts
-  // its wait over: a promotion again needs a whole further span.
+  // A committed command restores the promoted lane's own priority and empties
+  // its accumulated wait, and the next promotion needs a whole further span
+  // from the tick that landed the commit. Both clocks here are the one clock,
+  // as in production where Engine::tick promotes on the tick's now and the
+  // command lands on it too: the command's clock joins the starvation tick at
+  // the promotion, each command promotes at its end before its commit lands
+  // (its lanes held out of the promotion by the command in flight, as
+  // Engine::tick holds them), and the further span is weighed from there.
   Sim sim(test::kM635B, limits(), kDecodeShare, {}, kGap, 1'000.0);
   sim.decoder(1, RequestPriority::Foreground);
   sim.scheduler.submit(request(2, 100));
@@ -2405,15 +2422,23 @@ void testTheConfiguredStarvationIntervalPromotesAtItsOwnBounds() {
   sim.scheduler.promoteStarved(1'000.0, nullptr);
   require(sim.scheduler.priority(2) == RequestPriority::Foreground, "the Normal request was not promoted");
   sim.scheduler.resourcesReady(2, 0);
+  sim.now = 1'000.0;
+  sim.sampled = [&](model::CommandSample &sample, const BatchPlan &) {
+    sim.scheduler.promoteStarved(sim.now + sample.wallMilliseconds, nullptr);
+  };
   for (uint32_t step = 0; sim.scheduler.phase(2) != Phase::Decode && step < 100; ++step)
     sim.step();
   require(sim.scheduler.phase(2) == Phase::Decode, "the promoted request's prefill did not commit");
   require(sim.scheduler.priority(2) == RequestPriority::Normal,
           "a committed command did not restore the promoted lane's own priority");
-  sim.scheduler.promoteStarved(1'500.0, nullptr);
+  // The committed request's own tick is not a round number, so the two
+  // instants carry a millisecond of slack either side of the span: the first
+  // leaves it a millisecond short, the second a millisecond past.
+  const double from = sim.now;
+  sim.scheduler.promoteStarved(from + 999.0, nullptr);
   require(sim.scheduler.priority(2) == RequestPriority::Normal,
-          "the committed request was promoted again before it starved a whole further span");
-  sim.scheduler.promoteStarved(2'000.0, nullptr);
+          "the committed request was promoted again before a whole further span of starvation");
+  sim.scheduler.promoteStarved(from + 1'001.0, nullptr);
   require(sim.scheduler.priority(2) == RequestPriority::Foreground,
           "the committed request was not promoted again after a whole further span");
 }
