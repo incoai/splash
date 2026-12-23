@@ -249,7 +249,7 @@ inline bool moe_unverified_route(device const SplashLaneRows *lane_rows, constan
 // copies a streamed block's slot table into expert_slots
 // (ops::MoeScratch::expertSlots). Slots threads, one per expert slot. A
 // Verified grouping routes its lanes' rows alone (MoeGroupParams).
-template <uint Slots, uint Shared, bool Verified>
+template <uint Slots, uint Shared, bool Verified, bool LastOnly>
 inline void moe_group_routes_phase(
     device const uint *selected, device MoeTileDescriptor *tiles, device MoeTileCount *tile_count,
     device uint *grouped_routes, device uint *route_rows, device const uint *slots, device uint *expert_slots,
@@ -280,7 +280,15 @@ inline void moe_group_routes_phase(
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
-  const uint count = atomic_load_explicit(&counts[thread_index], memory_order_relaxed);
+  uint count = atomic_load_explicit(&counts[thread_index], memory_order_relaxed);
+  if constexpr (LastOnly) {
+    // Keep the whole group of each expert the last row reads: reducing
+    // its count can change moe_column_tile and the rounding of its sum.
+    bool keep = false;
+    for (uint i = 0; i < params.top_k; ++i)
+      keep |= selected[routes - routes_per_row + i] == thread_index;
+    if (!keep) count = 0;
+  }
   const uint expert_tiles = (count + params.tile_rows - 1) / params.tile_rows;
   const bool absent = first_rows[thread_index];
   // The tiles and rows of the experts before this one: the resident
@@ -304,7 +312,7 @@ inline void moe_group_routes_phase(
   const uint shared_first_row = total.z;
   const uint tile_offset = absent ? resident + prefix.y : prefix.x;
   const uint first_row = absent ? shared_first_row + Shared * params.rows + prefix.w : prefix.z;
-  first_rows[thread_index] = first_row;
+  first_rows[thread_index] = LastOnly && !count ? ~0u : first_row;
   for (uint tile = 0; tile < expert_tiles; ++tile) {
     tiles[tile_offset + tile] = MoeTileDescriptor{
         thread_index, min(params.tile_rows, count - tile * params.tile_rows),
@@ -319,6 +327,10 @@ inline void moe_group_routes_phase(
       continue;
     }
     const uint expert = selected[route];
+    if (LastOnly && first_rows[expert] == ~0u) {
+      route_rows[route] = ~0u;
+      continue;
+    }
     const uint row = first_rows[expert] +
                      atomic_fetch_add_explicit(&cursors[expert], 1u, memory_order_relaxed);
     grouped_routes[row] = route;
@@ -357,16 +369,16 @@ inline void moe_group_routes_phase(
   }
 }
 
-#define MOE_GROUP_ROUTES_BODY(Slots, Shared, Verified, lane_rows)             \
+#define MOE_GROUP_ROUTES_BODY(Slots, Shared, Verified, lane_rows, LastOnly)    \
     threadgroup atomic_uint counts[Slots];                                     \
     threadgroup atomic_uint cursors[Slots];                                    \
     threadgroup uint first_rows[Slots];                                        \
     threadgroup uint4 simd_totals[Slots / 32];                                 \
-    moe_group_routes_phase<Slots, Shared, Verified>(                           \
+    moe_group_routes_phase<Slots, Shared, Verified, LastOnly>(                 \
         selected, tiles, tile_count, grouped_routes, route_rows, slots,        \
         expert_slots, lane_rows, params, thread_index, simd_lane, simd_group,  \
         counts, cursors, first_rows, simd_totals);
-#define MOE_GROUP_ROUTES_ENTRY(Name, Slots, Shared)                            \
+#define MOE_GROUP_ROUTES_ENTRY(Name, Slots, Shared, LastOnly)                  \
   kernel void Name(                                                            \
       device const uint *selected [[buffer(0)]],                               \
       device MoeTileDescriptor *tiles [[buffer(1)]],                           \
@@ -379,7 +391,7 @@ inline void moe_group_routes_phase(
       uint thread_index [[thread_index_in_threadgroup]],                       \
       uint simd_lane [[thread_index_in_simdgroup]],                            \
       uint simd_group [[simdgroup_index_in_threadgroup]]) {                    \
-    MOE_GROUP_ROUTES_BODY(Slots, Shared, false, nullptr)                       \
+    MOE_GROUP_ROUTES_BODY(Slots, Shared, false, nullptr, LastOnly)             \
   }
 // A grouping of a decode step, which routes its lanes' rows alone
 // (MoeGroupParams), as the draft selector laid them out.
@@ -397,17 +409,19 @@ inline void moe_group_routes_phase(
       uint thread_index [[thread_index_in_threadgroup]],                       \
       uint simd_lane [[thread_index_in_simdgroup]],                            \
       uint simd_group [[simdgroup_index_in_threadgroup]]) {                    \
-    MOE_GROUP_ROUTES_BODY(Slots, Shared, true, lane_rows)                      \
+    MOE_GROUP_ROUTES_BODY(Slots, Shared, true, lane_rows, false)                      \
   }
 // Each for the shared slices of a compiled routing, under its slices suffix
 // (ops::kCompiledMoeRoutings), on the expert slots of its selection.
-MOE_GROUP_ROUTES_ENTRY(moe_group_routes, SPLASH_MOE_EXPERT_SLOTS, 1)
-MOE_GROUP_ROUTES_ENTRY(moe_group_routes_e512, SPLASH_MOE_WIDE_EXPERT_SLOTS, 1)
+MOE_GROUP_ROUTES_ENTRY(moe_group_routes, SPLASH_MOE_EXPERT_SLOTS, 1, false)
+MOE_GROUP_ROUTES_ENTRY(moe_group_routes_last, SPLASH_MOE_EXPERT_SLOTS, 1, true)
+MOE_GROUP_ROUTES_ENTRY(moe_group_routes_last_e512, SPLASH_MOE_WIDE_EXPERT_SLOTS, 1, true)
+MOE_GROUP_ROUTES_ENTRY(moe_group_routes_e512, SPLASH_MOE_WIDE_EXPERT_SLOTS, 1, false)
 MOE_GROUP_ROUTES_VERIFIED_ENTRY(moe_group_routes_verified, SPLASH_MOE_EXPERT_SLOTS, 1)
 MOE_GROUP_ROUTES_VERIFIED_ENTRY(moe_group_routes_verified_e512, SPLASH_MOE_WIDE_EXPERT_SLOTS, 1)
-MOE_GROUP_ROUTES_ENTRY(moe_group_routes_s2, SPLASH_MOE_EXPERT_SLOTS, 2)
+MOE_GROUP_ROUTES_ENTRY(moe_group_routes_s2, SPLASH_MOE_EXPERT_SLOTS, 2, false)
 MOE_GROUP_ROUTES_VERIFIED_ENTRY(moe_group_routes_verified_s2, SPLASH_MOE_EXPERT_SLOTS, 2)
-MOE_GROUP_ROUTES_ENTRY(moe_group_routes_s0, SPLASH_MOE_EXPERT_SLOTS, 0)
+MOE_GROUP_ROUTES_ENTRY(moe_group_routes_s0, SPLASH_MOE_EXPERT_SLOTS, 0, false)
 MOE_GROUP_ROUTES_VERIFIED_ENTRY(moe_group_routes_verified_s0, SPLASH_MOE_EXPERT_SLOTS, 0)
 #undef MOE_GROUP_ROUTES_VERIFIED_ENTRY
 #undef MOE_GROUP_ROUTES_ENTRY

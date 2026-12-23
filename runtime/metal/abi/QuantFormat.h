@@ -167,6 +167,8 @@
 #define GGUF_FMT_ZP8G64 53u
 #define GGUF_FMT_ZP8G128 54u
 #define GGUF_FMT_COUNT 55u
+// Dispatch only. Q4_K whose eight subgroups all have the same coefficients.
+#define GGUF_FMT_Q4K_UNIFORM 0x100u
 
 // The tensor type an image descriptor names for an MLX affine format: no GGUF
 // type is of this form.

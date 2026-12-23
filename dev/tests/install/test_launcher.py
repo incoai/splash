@@ -655,12 +655,10 @@ class LauncherTests(unittest.TestCase):
 
     def test_the_apps_launch_options_are_the_serve_options(self):
         # The desktop app offers every option of splash serve but those of one
-        # model, those it sets itself, the effort of every request and the
-        # PLE table's file cache, off until its memory gate is proven, which
-        # it leaves to the command line along with repeatable steering
-        # vector and alias lists, from one table (LaunchOption.all,
-        # docs/package.md): a flag it keeps that serve no longer takes would
-        # fail every start, and a new option would never show.
+        # model, those it sets itself, the effort of every request,
+        # and repeatable steering vector and alias lists.
+        # Check the app's table (LaunchOption.all, docs/package.md) both ways.
+        # A removed flag would fail every start, and a new one would never show.
         with (
             mock.patch("sys.stdout", io.StringIO()) as output,
             self.assertRaises(SystemExit),
@@ -682,7 +680,6 @@ class LauncherTests(unittest.TestCase):
             "--lora",
             "--chat-template-file",
             "--reasoning-effort",
-            "--ple-file-cache",
         }
         self.assertIn("--max-memory", flags)
         table = Path(launcher.__file__).resolve().parents[1] / (

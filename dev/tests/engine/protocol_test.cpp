@@ -442,6 +442,10 @@ void testRequestRoundTrip() {
   video.steeringProjScale = 0.25F;
   video.steeringAddScale = -0.5F;
   CHECK(test, roundTrip(video, kVideoLimits) == video);
+  for (uint64_t id : {uint64_t{0}, uint64_t{1} << 32, std::numeric_limits<uint64_t>::max()}) {
+    CHECK(test, roundTrip(StatusRequestFrame{id}) == StatusRequestFrame{id});
+    CHECK(test, roundTrip(ReleaseRequestFrame{id}) == ReleaseRequestFrame{id});
+  }
 }
 
 // A request's error carries its id, so the stream survives it.

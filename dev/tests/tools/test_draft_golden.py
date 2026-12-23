@@ -36,6 +36,9 @@ class TargetTokensTests(unittest.TestCase):
             {"text_config": {"vocab_size": 201024, "unpadded_vocab_size": 200058}}
         )
         self.assertEqual(draft_golden.target_tokens(root, {}), 200058)
+        self.assertEqual(
+            draft_golden.target_tokens(root, {"valid_vocab_size": None}), 200058
+        )
 
     def test_a_target_whose_rows_are_all_tokens_gives_its_vocabulary(self):
         root = self.root({"vocab_size": 248320})
@@ -197,6 +200,12 @@ class MainTests(unittest.TestCase):
         status, output = self.run_main({}, prompts=("short", "prompt"))
         self.assertEqual(status, 0, output)
         self.assertIn("prompt block 0", output)
+
+    def test_a_null_softcap_grades_the_uncapped_scores(self):
+        with mock.patch.object(self, "CAP", None):
+            status, output = self.run_main({})
+        self.assertEqual(status, 0, output)
+        self.assertIn("draft golden: passed", output)
 
     def test_the_reference_lattice_passes(self):
         status, output = self.run_main({})

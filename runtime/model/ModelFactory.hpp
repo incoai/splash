@@ -55,6 +55,7 @@ struct ModelLoadOptions final {
   uint64_t streamedTableBytes = 0;
   TableFileCache tableFileCache = TableFileCache::Auto;
   uint64_t expertMemoryBytes = 0;
+  bool expertFileCache = false;
   uint64_t expertFloorBytes = 0;
   double expertFloorShare = kExpertFloorShare;
   std::shared_ptr<SsdReaders> readers;

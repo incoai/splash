@@ -430,6 +430,13 @@ void testCleanRuntimeStatus(const char *goldenPath) {
               nvfp4Status.find("\"format\":\"nvfp4\",\"quantization\":\"e2m1_block16\",\"scale_type\":\"float8_e4m3\","
                                "\"key_layout\":\"token_major\",\"value_layout\":\"token_major\"") != std::string::npos,
           "NVFP4 cache identity advertised another storage");
+  StatusInputs q4 = status;
+  q4.identity.kvLayout = kv::Layout{52, 2, 128, kv::Format::Q4, 0, false, 2047, 0x7777777777777};
+  const std::string q4Status = q4.json();
+  require(q4Status.find("\"dtype\":\"q4_gs32_zpf16_k_token_major_v_dimension_major_window_bf16\"") != std::string::npos &&
+              q4Status.find("\"format\":\"q4_gs32_zpf16\",\"quantization\":\"affine_int4_group32\",\"scale_type\":\"float16\","
+                            "\"key_layout\":\"token_major\",\"value_layout\":\"dimension_major\"") != std::string::npos,
+          "Muse Q4 cache identity did not describe its full and windowed layers");
   // YaRN's factor, to the digits that read back as it, as a context of a
   // million tokens takes it, and its original window, which every key went
   // through; the rest of the document keeps its precision.

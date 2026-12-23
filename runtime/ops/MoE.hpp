@@ -565,8 +565,10 @@ struct MoE final {
   // combine before the next step's: they share the scratch their gathers and
   // passes write, all but their routing. With `convolution` (a verify step's)
   // the combine runs it on its rows (addCombineConvolution).
+  // A single prompt whose last row alone is read can omit whole experts
+  // that row did not select. Its routing still counts all rows.
   static void addRouting(metal::CommandGraph &graph, const MoeBuffers &buffers,
-                         const BlockMoeWeights &weights, const MoePlan &plan);
+                         const BlockMoeWeights &weights, const MoePlan &plan, bool lastOnly = false);
   static void addResident(metal::CommandGraph &graph, const MoeBuffers &buffers,
                           const BlockMoeWeights &weights, const MoePlan &plan);
   // Separate steps for callers that supply a computed expert result before combining.
