@@ -409,7 +409,16 @@ UnitFormats unitFormats(const ProjectionShape &shape) noexcept {
 
 SplitChoice splitsFor(const SplitLaw &law, uint32_t n, uint32_t k, uint32_t rows, uint32_t bits16, uint32_t cores,
                       Passes passes) noexcept {
-  if (const TierLaw *tiers = std::get_if<TierLaw>(&law)) return {tierSplits(n, k, cores, *tiers), false};
+  if (const TierLaw *tiers = std::get_if<TierLaw>(&law)) {
+    // A unit of no known bits takes the most of its shape's, as its scratch must hold any of them.
+    uint32_t splits = tierSplits(n, k, cores, *tiers);
+    for (const MeasuredSplit &m : tiers->measured) {
+      if (m.outputs != n || m.inputs != k) continue;
+      if (bits16 == m.bits16) return {m.splits, false};
+      if (!bits16) splits = std::max(splits, m.splits);
+    }
+    return {splits, false};
+  }
   return waveSplits(std::get<WaveLaw>(law), n, k, rows, bits16 ? bits16 : kMostWeightBits16, cores, passes);
 }
 

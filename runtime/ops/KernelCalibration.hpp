@@ -52,9 +52,16 @@ struct SplitTier final {
   uint32_t inputs;
   uint32_t splits = 8;
 };
+// The fastest split measured for one shape on one GPU, which overrides the
+// tiers there: a unit of `outputs` x `inputs` at `bits16` sixteenths of a bit
+// per weight.
+struct MeasuredSplit final {
+  uint32_t outputs, inputs, bits16, splits;
+};
 struct TierLaw final {
   std::span<const SplitTier> tiers;
   uint32_t partitionSteps = 1;
+  std::span<const MeasuredSplit> measured{};
 };
 
 // The Apple10 staged decode tiles' wave law. A threadgroup walks K / 32 /
@@ -629,6 +636,23 @@ inline constexpr ProjectionCalibration kApple9Projection{
     .prefillSharedStage = {.ownGroups = kNever, .cachedRowBytes = kNever, .fromThreadgroups = 0},
     .prefillFused = false,
 };
+// The 18-core M3 Pro, at the shapes of Gemma 4 26B-A4B in af6g64 (104) and
+// af8g64 (136), 3 to 8 rows, two runs of gguf-projection-benchmark: against the
+// tiers' split these take 7% less time on the gate|up in af8g64, 4% on q|k|v in
+// af6g64, 1% in af8g64, 2% on the full layers' q|k and the sliding layers'
+// output and 6% on the full layers' output. The gate|up runs 4224 columns side
+// by side but is planned as one of its 2112 (Projection::sideBySide). No tier
+// orders these: heavier weights want fewer partitions of a wide grid.
+inline constexpr uint32_t kApple9ProCores = 18;
+inline constexpr MeasuredSplit kApple9ProRegisterSplits[] = {
+    {2112, 2816, 136, 1}, {8192, 2816, 104, 4}, {8192, 2816, 136, 4},
+    {9216, 2816, 136, 1}, {2816, 4096, 136, 2}, {2816, 8192, 136, 2},
+};
+inline constexpr ProjectionCalibration kApple9ProProjection = [] {
+  ProjectionCalibration row = kApple9Projection;
+  row.registerSplits = TierLaw{.tiers = kRegisterTiers, .measured = kApple9ProRegisterSplits};
+  return row;
+}();
 // The int8 prefill tile's stacks (int8PrefillStack), each against one row tile a
 // threadgroup on the 32-core M5 Max, whose widths stand for other core counts.
 // Whole chunks of 3, 5 and 7 row tiles, over 19 widths of 5120 to 17408
@@ -1083,7 +1107,7 @@ inline KernelCalibration KernelCalibration::of(const DeviceCapabilities &device)
                                               : kApple10Projection,
             kApple10FloatTile, kApple10DenseTile, attention, moe, kApple10Draft, kApple10Gdn, kHyperNorm,
             kApple10MessageGate, device.memoryBytesPerSecond};
-  return {cores, lanes, kApple9Projection, cores <= kApple9SmallGpuCores ? kApple9SmallFloatTile : kApple9FloatTile,
+  return {cores, lanes, cores == kApple9ProCores ? kApple9ProProjection : kApple9Projection, cores <= kApple9SmallGpuCores ? kApple9SmallFloatTile : kApple9FloatTile,
           kApple9DenseTile, attention, moe, kApple10Draft, kApple9Gdn, kHyperNorm, kApple9MessageGate,
           device.memoryBytesPerSecond};
 }
