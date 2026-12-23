@@ -3540,6 +3540,7 @@ void testInvalidConfigIsRefused() {
     refused([share](EngineConfig &config) { config.scheduling.decodeShare = share; },
             "decode share must be nonnegative and finite");
   for (const double interval : {0.0, -1'000.0, std::numeric_limits<double>::infinity(),
+                                -std::numeric_limits<double>::infinity(),
                                 std::numeric_limits<double>::quiet_NaN()})
     refused([interval](EngineConfig &config) { config.scheduling.starvationMilliseconds = interval; },
             "the starvation interval must be positive and finite");

@@ -539,6 +539,13 @@ class ServeOptionsTests(unittest.TestCase):
                 with self.subTest(parser=parse.__module__, arguments=arguments):
                     self.refuse(parse, [*required, *arguments])
 
+    def test_both_parsers_refuse_the_flag_without_its_value(self):
+        # The flag with no value at all, beside the empty-string value the
+        # matrix covers: each parser demands its one argument and exits 2.
+        for parse, required in PARSERS:
+            with self.subTest(parser=parse.__module__, arguments=["--starvation-ms"]):
+                self.refuse(parse, [*required, "--starvation-ms"])
+
     def test_both_parsers_check_defaults_from_the_environment(self):
         for name, value, parsed, flag in (
             ("SPLASH_REASONING_EFFORT", "none", "none", "--reasoning-effort"),
