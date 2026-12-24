@@ -46,6 +46,8 @@ model::DFlashDraftLayout draftOf(std::string_view family) {
     return test::qwen4_35bDraft();
   if (family == model::FlintLayout{}.family)
     return test::flintDraft();
+  if (family == model::kQwen3_5_9BLayout.family)
+    return test::qwen3_5_9BDraft();
   if (family == model::Inkling2LoopLayout{}.family)
     return test::inkling2Draft();
   if (family == model::MuseGlimmerLayout{}.family)

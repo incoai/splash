@@ -237,6 +237,9 @@ FAMILIES = (
         text_fallback=True,
         video_format=MUSE_VIDEO,
     ),
+    # Its DFlash2 draft is SpaceB-Lab's fine-tune of z-lab's
+    # z-lab/Qwen3.5-9B-DFlash. Its vision tower is the 27B's.
+    ModelFamily("Qwen3.5-9B", "SpaceB-Lab/Qwen3.5-9B-DFlash2", QWEN, QWEN_SAMPLING),
 )
 
 

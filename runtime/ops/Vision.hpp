@@ -51,6 +51,9 @@ struct VisionLayout final {
   uint32_t spatialMerge = 2;
   uint32_t projectorHiddenSize = 0;
   uint32_t videoPool = 0;
+  // Q, K and V kept fp32 from the qkv projection through the attention
+  // (ops/Vision.cpp gives the reason); bf16 otherwise.
+  bool fp32Attention = false;
 
   bool operator==(const VisionLayout &) const = default;
 };
@@ -124,6 +127,8 @@ struct VisionTowerRow final {
 [[nodiscard]] constexpr VisionLayout visionLayout(VisionTower tower, uint32_t outputHiddenSize) noexcept {
   VisionLayout layout = visionTowerRow(tower).layout;
   layout.outputHiddenSize = outputHiddenSize;
+  // Qwen3.5-9B, the one Qwen tower projecting into 4096.
+  layout.fp32Attention = tower == VisionTower::Qwen && outputHiddenSize == 4096;
   return layout;
 }
 

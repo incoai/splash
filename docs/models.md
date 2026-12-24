@@ -43,10 +43,13 @@ every load.
 Muse Glimmer's, its publisher's own,
 `meta-models/Muse-Glimmer-1.5-30B-assistant`;
 `incoai/Qwen4-35B-A3B-DFlash2` is a fine-tune of RadixArk's
-`RadixArk/Qwen4-35B-A3B-Dflash2`); repository names and model-card `base_model`
+`RadixArk/Qwen4-35B-A3B-Dflash2`; Qwen3.5-9B's is SpaceB-Lab's
+`SpaceB-Lab/Qwen3.5-9B-DFlash2`, a fine-tune of z-lab's
+`z-lab/Qwen3.5-9B-DFlash`); repository names and model-card `base_model`
 fields play no part. Families of one model type, Qwen3.6-35B-A3B and
 Qwen3.5-122B-A10B (`qwen3_5_moe_text`, GGUF `qwen35moe`), are told apart by
-their sizes, and a fine-tune of either, such as Ornith-1.5-35B-A3B or
+their sizes, as are Qwen3.8-27B and Qwen3.5-9B (`qwen3_5_text`, GGUF
+`qwen35`), and a fine-tune of any, such as Ornith-1.5-35B-A3B or
 Ornith-1.5-122B, is its family; so are Qwen3.8-Flash-Next and Qwen4-35B-A3B, of
 one architecture (GGUF `qwen4exp`; `qwen4_exp_text` and `qwen4_moe_text`
 checkpoints). A layout type
@@ -1575,7 +1578,8 @@ tensors take (its `model-check`'s `vision_prefixes`), by which the installer
 tells the tower's shards from the target's. The models of a
 family without a vision tower (Flint; `vision` in `install/families.py`) serve
 text only: their installation reads no projector, with or without
-`--language-only`.
+`--language-only`. The Qwen families' tower is Qwen3.5's 27 blocks of 1152,
+its merger projecting into the text model's width (Qwen3.5-9B's 4096).
 
 Inkling 2's tower loads from each of its sources: its release's checkpoint
 (`model.visual.*`), an MLX conversion's (transformers' `model.vision_tower.*`,

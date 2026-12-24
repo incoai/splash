@@ -47,6 +47,7 @@ static_assert(SPLASH_ATTENTION_TILE_ROWS == 8, "a tile's parts divide its eight 
 #define SPLASH_ATTENTION_DENSE_GEOMETRIES(X)               \
   X(, 4, 6, 256, 0, GATED)                                 \
   X(_kv2_g8, 2, 8, 256, 0, GATED)                          \
+  X(_kv4_g4, 4, 4, 256, 0, GATED)                          \
   X(_kv2_g16, 2, 16, 256, 0, GATED)                        \
   X(_kv4_g8_d128, 4, 8, 128, 0, SINKS)                     \
   X(_kv4_g8_d128_w512, 4, 8, 128, 512, SINKS)              \
