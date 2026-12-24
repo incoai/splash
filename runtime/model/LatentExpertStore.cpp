@@ -288,10 +288,11 @@ struct SlotClass final {
   uint32_t layers = 0;
 };
 
-// Merges the layers' slot sizes into few classes, each as large as its largest
-// layer's, that waste at most 7% of a slot: every class must hold a whole
-// layer, so each one ties memory up. Sets each layer's class.
-std::vector<SlotClass> slotClasses(const std::vector<LayerLayout> &layouts, uint64_t padding,
+// Merges the layers' slot sizes into classes, each as large as its largest
+// layer's: a size under `merge` of a class's starts the next one. Every class
+// must hold a whole layer, so each one ties memory up. Sets each layer's class.
+constexpr double kOwnClass = 1.0, kSharedClass = 0.93;
+std::vector<SlotClass> slotClasses(const std::vector<LayerLayout> &layouts, uint64_t padding, double merge,
                                    std::vector<uint32_t> &classOf) {
   std::vector<uint64_t> sizes;
   for (const auto &l : layouts) sizes.push_back(l.bytes());
@@ -299,7 +300,7 @@ std::vector<SlotClass> slotClasses(const std::vector<LayerLayout> &layouts, uint
   std::vector<SlotClass> classes;
   std::vector<uint64_t> tops;
   for (uint64_t bytes : sizes)
-    if (tops.empty() || double(bytes) < 0.93 * double(tops.back())) {
+    if (tops.empty() || double(bytes) < merge * double(tops.back())) {
       tops.push_back(bytes);
       classes.push_back({((bytes + 255u) & ~uint64_t{255}) + padding, 0u});
     }
@@ -1301,12 +1302,13 @@ LatentExpertStore::Range LatentExpertStore::rangeOf(std::span<const std::array<u
     plain = plain && w1 == GGUF_FMT_MXFP4 && w2 == GGUF_FMT_MXFP4;
   }
   std::vector<uint32_t> classOf;
+  const uint64_t padding = plain ? kHostPageBytes : 0u;
   Range range{slotTableBytesFor(static_cast<uint32_t>(layouts.size())), 0};
   range.whole = range.minimum;
-  for (const SlotClass &c : slotClasses(layouts, plain ? kHostPageBytes : 0u, classOf)) {
+  for (const SlotClass &c : slotClasses(layouts, padding, kSharedClass, classOf))
     range.minimum += LATENT_EXPERTS * c.stride;
+  for (const SlotClass &c : slotClasses(layouts, padding, kOwnClass, classOf))
     range.whole += uint64_t{c.layers} * LATENT_EXPERTS * c.stride;
-  }
   return range;
 }
 
@@ -1343,7 +1345,13 @@ LatentExpertStore::LatentExpertStore(metal::MetalBackend &backend,
     return l.w1.format == GGUF_FMT_MXFP4 && l.w2.format == GGUF_FMT_MXFP4;
   });
   const uint64_t maxBuffer = backend.capabilities().maxBufferLengthBytes;
-  const auto classes = slotClasses(layouts, direct || plain ? kHostPageBytes : 0u, poolOf);
+  const uint64_t padding = direct || plain ? kHostPageBytes : 0u;
+  // Where every expert fits, slots of each layer's own size waste nothing;
+  // otherwise few classes, at most 7% of a slot wasted, share the memory.
+  auto classes = slotClasses(layouts, padding, kOwnClass, poolOf);
+  uint64_t everyExpert = slotTableBytesFor(static_cast<uint32_t>(planned.size()));
+  for (const auto &c : classes) everyExpert += uint64_t{c.layers} * LATENT_EXPERTS * c.stride;
+  if (everyExpert > options.memoryBytes) classes = slotClasses(layouts, padding, kSharedClass, poolOf);
   std::vector<Impl::Pool> pools;
   if (classes.size() == 1) {
     pools.emplace_back(buildChunkPlan(static_cast<uint32_t>(planned.size()), options, classes[0].stride, maxBuffer),

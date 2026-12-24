@@ -596,6 +596,7 @@ void storeSizes() {
   const auto alone = LatentExpertStore::rangeOf(formats);
   require(alone.minimum == 28 * kTable + LATENT_EXPERTS * kPools && minimum(false) == alone.minimum,
           "wrong smallest store without a predictor");
+  require(alone.whole == 28 * kTable + native, "a store of every expert is larger than the experts");
   std::vector<gguf::Tensor> predictor;
   add(predictor, 40, MXFP4, MXFP4);
   writeFile(root.path() / "predictor/mtp.gguf", gguf::file(keys, predictor));
