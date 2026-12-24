@@ -379,6 +379,28 @@ class TekkenTest(unittest.TestCase):
                     "[TOOL_RESULTS]ok[/TOOL_RESULTS]",
                 )
 
+    def test_turns_without_reasoning_keep_the_block_their_prompt_wrote(self):
+        off = dict(reasoning_effort="none")
+        ask, more = dict(role="user", content="ask"), dict(role="user", content="more")
+        result = dict(role="tool", tool_call_id="call1", content="ok")
+        for turn, after, written in (
+            (dict(role="assistant", content="said "), more, "said "),
+            (self.called(), result, "[TOOL_CALLS]weather[ARGS]{}"),
+            (dict(role="assistant", content=""), more, ""),
+        ):
+            with self.subTest(written=written):
+                before = self.prepare([ask], **off).prompt_tokens
+                ids = self.tokenizer.encode(written + "</s>", add_special_tokens=False)
+                again = self.prepare([ask, turn, after], **off).prompt_tokens
+                expected = [*before, *ids]
+                self.assertEqual(list(again[: len(expected)]), expected)
+        # A turn that reasoned keeps its own block alone.
+        turn = dict(role="assistant", content="said", reasoning_content="why")
+        self.assertEqual(
+            self.rendered([ask, turn, more], **off),
+            "ask[/INST][THINK]why[/THINK]said</s>[INST]more[/INST][THINK][/THINK]",
+        )
+
     def test_tool_history_requires_an_id(self):
         call = dict(
             type="function", function=dict(name="weather", arguments={"city": "Paris"})

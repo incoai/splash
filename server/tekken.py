@@ -258,6 +258,16 @@ class Tekken:
                 # plans again from its tool calls alone.
                 if item.get("reasoning_content"):
                     message["reasoning_content"] = item["reasoning_content"]
+                elif (
+                    not thinking
+                    and item["role"] == "assistant"
+                    and (not messages or messages[-1]["role"] != "assistant")
+                ):
+                    # The empty block its generation prompt ended in (below).
+                    message["content"] = [
+                        {"type": "thinking", "thinking": ""},
+                        {"type": "text", "text": item["content"]},
+                    ]
                 if item.get("tool_calls"):
                     calls = []
                     for call in item["tool_calls"]:
