@@ -457,6 +457,59 @@ class NemoChonkGgufTests(unittest.TestCase):
                 "vision check",
             )
 
+    def test_low_bit_pack_drafts_with_its_mtp_file_and_loads_only_the_layer(self):
+        """The types of unsloth's UD-IQ2_XXS pack with its Q8_0 MTP file, which
+        repeats the embedding and the head: neither copy is planned."""
+        kinds = {
+            "token_embd": "Q4_K",
+            "output": "Q5_K",
+            "attn_k": "Q4_K",
+            "attn_gate": "Q6_K",
+            "ffn_up": "IQ4_XS",
+            "ffn_down": "Q4_K",
+        }
+        kept = {"ssm_beta", "ssm_alpha", "ffn_latent_down", "ffn_latent_up"}
+
+        def packed(name, extents, kind):
+            block, _, part = name.removesuffix(".weight").rpartition(".")
+            if part in ("ffn_up_exps", "ffn_down_exps"):
+                even = int(block.rpartition(".")[2]) % 2
+                pairs = {"ffn_up_exps": ("IQ2_XXS", "IQ2_XS"), "ffn_down_exps": ("IQ1_S", "IQ2_S")}
+                return name, extents, GGML[pairs[part][even]]
+            if kind != GGML["Q8_0"] or part in kept:
+                return name, extents, kind
+            if "indexer" in name or (part in ("attn_k", "attn_v") and extents[1] == 256):
+                return name, extents, kind
+            return name, extents, GGML[kinds.get(part, "Q5_K")]
+
+        target = [packed(*t) for t in nemochonk_target_tensors("Q8_0")]
+        layer = nemochonk_mtp_tensors("Q8_0")
+        copies = [
+            (name, [3072, 262144], GGML["Q8_0"])
+            for name in ("token_embd.weight", "output.weight")
+        ]
+        planned = {}
+        for label, predictor in (("none", None), ("layer", layer), ("file", copies + layer)):
+            case_dir = self.root / label
+            (case_dir / "target").mkdir(parents=True)
+            path = write_target(case_dir / "target/nano.gguf", nemochonk_metadata(), target)
+            if predictor:
+                (case_dir / "predictor").mkdir()
+                write_target(
+                    case_dir / "predictor/mtp.gguf",
+                    {"general.architecture": "nemochonk"},
+                    predictor,
+                )
+            config_path = case_dir / "config.json"
+            config_path.write_bytes(models.json_bytes(gguf.model_config(gguf.Metadata(path))))
+            checked = upstream._model_check("gguf", "none", config_path, path.parent, None)
+            planned[label] = checked["weight_bytes"]["auto"]
+        self.assertEqual(planned["file"], planned["layer"])
+        # The experts in MXFP4, 1.59 GiB, and the rest of the layer.
+        experts = 2 * 512 * 768 * 4096 // 32 * 17
+        self.assertGreater(planned["layer"] - planned["none"], experts)
+        self.assertLess(planned["layer"] - planned["none"], experts + (128 << 20))
+
     def test_upstream_selects_matching_mtp_and_vision_without_external_draft(self):
         def populate(repo_dir):
             (repo_dir / "UD-Q8_K_XL").mkdir(parents=True)
