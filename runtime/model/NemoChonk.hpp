@@ -25,6 +25,10 @@ namespace splash::model {
 class SsdReaders;
 class WeightMemory;
 
+// `rows` x `cols` weights of a GGUF tensor of ggml type `type`, rounded to
+// bf16. A trunk matrix without native rows reaches Q8_0 through it.
+void convertRawToBf16(uint32_t type, const uint8_t *raw, uint16_t *dst, uint64_t rows, uint32_t cols);
+
 struct NemoDraftOptions final {
   uint32_t allowMask = 0;
   float invTemperature = 0.0f;

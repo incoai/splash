@@ -4,12 +4,16 @@
 // For each grid format its routed experts are streamed in: the native blocks
 // split into slot planes, and every expand and contract kernel over those
 // slots against a CPU product. A flipped bit of a plane must show in each.
+// For the trunk's K-quants and IQ4_XS the loader's reading of them, and the
+// projections over native Q4_K and Q5_K rows.
 #include "GgufFormatReference.hpp"
 #include "TestBuffers.hpp"
 #include "TestChecks.hpp"
 #include "Bfloat16.hpp"
 #include "metal/abi/LatentExperts.h"
 #include "model/LatentExpertStore.hpp"
+#include "model/NemoChonk.hpp"
+#include "ops/HybridText.hpp"
 
 #include <dispatch/dispatch.h>
 
@@ -327,6 +331,128 @@ void gridFormat(MetalBackend &backend, Fmt f) {
   }
 }
 
+std::vector<float> valuesOf(Fmt f, const std::vector<uint8_t> &native, uint32_t rows, uint32_t inputs) {
+  std::vector<float> values(size_t{rows} * inputs);
+  for (uint32_t r = 0; r < rows; ++r)
+    rowValues(f, native.data() + size_t{r} * rowBytes(f, inputs), inputs, values.data() + size_t{r} * inputs);
+  return values;
+}
+
+// The loader's reading of trunk rows it widens, and every bit of one block.
+void trunkDecoding(Fmt f) {
+  std::mt19937 rng(0x7472756E + f);
+  const std::string what = std::string(fmtName(f)) + " trunk rows";
+  const uint32_t type = kQuantFormats[f].ggml_type;
+  auto same = [&](const std::vector<uint8_t> &native, const std::vector<float> &values, uint32_t rows, uint32_t inputs) {
+    std::vector<uint16_t> got(values.size());
+    splash::model::convertRawToBf16(type, native.data(), got.data(), rows, inputs);
+    for (size_t i = 0; i < got.size(); ++i)
+      if (widenBfloat16(got[i]) != widenBfloat16(roundBfloat16(values[i]))) return false;
+    return true;
+  };
+  // 6144 blocks go to several threads, 7 rows to one.
+  for (const uint32_t rows : {512u, 7u}) {
+    const auto native = makeNative(f, rows, WIDE_WIDTH, rng);
+    require(same(native, valuesOf(f, native, rows, WIDE_WIDTH), rows, WIDE_WIDTH), what + " differ from GGML's values");
+  }
+  const auto block = makeNative(f, 1, 256, rng);
+  const auto clean = valuesOf(f, block, 1, 256);
+  uint32_t bits = 0, seen = 0;
+  for (size_t bit = 0; bit < block.size() * 8; ++bit) {
+    auto flipped = block;
+    flipped[bit / 8] ^= uint8_t(1u << (bit % 8));
+    const auto values = valuesOf(f, flipped, 1, 256);
+    if (!std::ranges::all_of(values, [](float v) { return std::isfinite(v); })) continue;
+    require(same(flipped, values, 1, 256), what + ": bit " + std::to_string(bit) + " is read wrong");
+    ++bits;
+    seen += !same(flipped, clean, 1, 256);
+  }
+  // A scale of zero or a rounding to bf16 may hide a bit, but few.
+  require(seen * 100 >= bits * 95, what + ": wrong bits go unseen");
+  std::printf("%-15s loader's bf16 values equal GGML's, %u of %u wrong bits seen\n", what.c_str(), seen, bits);
+}
+
+// The kernels over native Q4_K and Q5_K rows, by HybridText's own choice of
+// them, and the unpacked matrix it takes on other chips.
+void trunkProjections(MetalBackend &backend, Fmt f) {
+  using splash::ops::TextEpilogue;
+  std::mt19937 rng(0x70726F6A + f);
+  constexpr uint32_t kIn = WIDE_WIDTH, kMostRows = 64;
+  splash::ops::HybridText text(backend, kMostRows, 64);
+  const auto x = sharedBuffer(backend, uint64_t{kMostRows} * kIn * 2);
+  std::vector<float> xs(size_t{kMostRows} * kIn);
+  for (size_t i = 0; i < xs.size(); ++i) {
+    xs[i] = float(int(rng() % 7) - 3) / 16.0F;
+    data<uint16_t>(x)[i] = roundBfloat16(xs[i]);
+  }
+  for (const uint32_t outputs : {320u, 100u}) {
+    const auto native = makeNative(f, outputs, kIn, rng, [] { return f2h(1.0F / 4096); });
+    const auto values = valuesOf(f, native, outputs, kIn);
+    splash::ops::TextMatrix m{sharedBuffer(backend, native.size()), outputs, kIn};
+    m.trunkFormat = fmtName(f);
+    std::memcpy(m.values.contents(), native.data(), native.size());
+    if (outputs == 320) {
+      const auto unpacked = sharedBuffer(backend, values.size() * 2);
+      CommandGraph graph;
+      graph.add(std::string("text_unpack_") + m.trunkFormat, {m.values, unpacked}, {values.size() / 1024, 1, 1}, {256, 1, 1});
+      static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
+      for (size_t i = 0; i < values.size(); ++i)
+        require(widenBfloat16(data<uint16_t>(unpacked)[i]) == widenBfloat16(roundBfloat16(values[i])),
+                std::string("text_unpack_") + m.trunkFormat + " differs from GGML's values");
+    }
+    std::vector<double> exact(size_t{kMostRows} * outputs), staged(exact.size());
+    for (uint32_t r = 0; r < kMostRows; ++r)
+      for (uint32_t c = 0; c < outputs; ++c)
+        for (uint32_t k = 0; k < kIn; ++k) {
+          const float w = values[size_t{c} * kIn + k], v = xs[size_t{r} * kIn + k];
+          exact[size_t{r} * outputs + c] += double(v) * w;
+          staged[size_t{r} * outputs + c] += double(v) * widenBfloat16(roundBfloat16(w));
+        }
+    // Products off the CPU's, for a kernel's rows, output type and epilogue.
+    auto off = [&](uint32_t rows, bool fp32, TextEpilogue epilogue) {
+      const size_t n = size_t{rows} * outputs;
+      const auto y = sharedBuffer(backend, n * 4);
+      for (size_t i = 0; i < n; ++i) data<uint16_t>(y)[i] = roundBfloat16(0.5F);
+      CommandGraph graph;
+      text.project(graph, m, x, y, rows, fp32, epilogue);
+      static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
+      const bool tiled = rows > 8 && !fp32 && outputs % 64 == 0;
+      size_t count = 0;
+      for (size_t i = 0; i < n; ++i) {
+        const float v = float((tiled ? staged : exact)[i]), rounded = widenBfloat16(roundBfloat16(v));
+        if (fp32) count += data<float>(y)[i] != v;
+        else if (epilogue == TextEpilogue::Relu2)
+          count += std::abs(int(data<uint16_t>(y)[i]) - int(roundBfloat16(float(clampedSquare(rounded))))) > 1;
+        else
+          count += widenBfloat16(data<uint16_t>(y)[i]) !=
+                   (epilogue == TextEpilogue::Add ? widenBfloat16(roundBfloat16(0.5F + rounded)) : rounded);
+      }
+      return count;
+    };
+    auto each = [&](auto check) {
+      for (const uint32_t rows : {1u, 2u, 3u, 4u, 5u, 6u, 7u, 8u, 9u, 16u, 31u, 32u, 64u})
+        for (const bool fp32 : {false, true}) check(rows, fp32, TextEpilogue::None);
+      for (uint32_t rows = 1; rows <= 8; ++rows)
+        for (const auto epilogue : {TextEpilogue::Relu2, TextEpilogue::Add}) check(rows, false, epilogue);
+    };
+    const std::string what = std::string(fmtName(f)) + " projection of " + std::to_string(outputs) + " outputs, rows ";
+    each([&](uint32_t rows, bool fp32, TextEpilogue epilogue) {
+      const size_t count = off(rows, fp32, epilogue);
+      require(!count, what + std::to_string(rows) + ": " + std::to_string(count) + " outputs differ from the CPU product");
+    });
+    // The control: a wrong bit in the codes, then in the scales.
+    for (const size_t at : {rowBytes(f, kIn) * 5u - 1u, rowBytes(f, kIn) * 5u + 5u}) {
+      data<uint8_t>(m.values)[at] ^= 0x18;
+      each([&](uint32_t rows, bool fp32, TextEpilogue epilogue) {
+        if (epilogue == TextEpilogue::None && rows >= 4)
+          require(off(rows, fp32, epilogue) > 0, what + std::to_string(rows) + ": a wrong bit went unseen");
+      });
+      data<uint8_t>(m.values)[at] ^= 0x18;
+    }
+  }
+  std::printf("%-15s projections equal the CPU product, a wrong bit is seen\n", fmtName(f));
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -338,6 +464,10 @@ int main(int argc, char **argv) {
         @autoreleasepool {
           gridFormat(backend, Fmt(f));
         }
+    for (const Fmt f : {Q4K, Q5K, Q6K, IQ4XS, IQ2XXS})
+      if (testedFormat(f)) trunkDecoding(f);
+    for (const Fmt f : {Q4K, Q5K})
+      if (testedFormat(f)) trunkProjections(backend, f);
     std::puts("nano formats passed");
     return 0;
   } catch (const std::exception &error) {

@@ -667,6 +667,8 @@ void dequantGgmlBlock(uint32_t type, const uint8_t *b, float *out) {
   }
 }
 
+} // namespace
+
 void convertRawToBf16(uint32_t type, const uint8_t *raw, uint16_t *dst, uint64_t rows, uint32_t cols) {
   if (type == kGgmlQ4K || type == kGgmlQ5K || type == kGgmlQ6K || type == kGgmlIQ4XS || type == kGgmlIQ2XXS) {
     const uint64_t blockBytes = type == kGgmlQ4K     ? 144u
@@ -722,6 +724,8 @@ void convertRawToBf16(uint32_t type, const uint8_t *raw, uint16_t *dst, uint64_t
     throw WeightStoreError("unsupported GGUF float/Q8 type " + ggmlTypeName(type));
   }
 }
+
+namespace {
 
 void checkGgufMetadata(const GgufFile &file) {
   const auto &m = file.metadata();
