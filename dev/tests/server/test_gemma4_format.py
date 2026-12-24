@@ -13,7 +13,7 @@ from types import SimpleNamespace
 
 from dev.tests import server_fixtures as fixtures
 from server import backend as backend_api
-from server import constraints, tool_schema
+from server import constraints, serve_options, tool_schema
 from server import output as model_output
 from server.chat_format import (
     FLINT,
@@ -459,7 +459,12 @@ class GemmaTokenizerTests(unittest.TestCase):
         cls.tokenizer = AutoTokenizer.from_pretrained(
             TOKENIZER, local_files_only=True, trust_remote_code=False
         )
-        cls.prompts = PromptTokenizer(cls.tokenizer, GEMMA4.message_boundary, 32768)
+        cls.prompts = PromptTokenizer(
+            cls.tokenizer,
+            GEMMA4.message_boundary,
+            32768,
+            serve_options.DEFAULT_CONCURRENT_REQUESTS,
+        )
 
     def test_the_tokenizer_meets_the_format(self):
         constraints.validate_tokenizer(self.tokenizer, GEMMA4)
@@ -633,7 +638,9 @@ class GemmaTokenizerTests(unittest.TestCase):
                         {"role": "tool", "tool_call_id": "c0", "content": "warm"},
                     ]
                 )
-                self.assertEqual(after[: len(before) + len(written)], before + written)
+                self.assertEqual(
+                    list(after[: len(before) + len(written)]), [*before, *written]
+                )
                 self.assertIn([107, 108, 109][newlines - 1], written)
 
     def test_the_grammar_compiles_and_accepts_a_call(self):
