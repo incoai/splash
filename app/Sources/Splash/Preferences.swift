@@ -404,6 +404,17 @@ struct ModelFamily: Decodable, Equatable, Sendable {
     /// The effort Thinking passes to turn on the thinking of a model whose efforts all render alike.
     static let thinkingOn = "medium"
 
+    /// A checkpoint can have a shorter native window than its family. A family with
+    /// YaRN offers lengths beyond its native window.
+    func limited(to window: Int?) -> ModelFamily {
+        guard let window, window > 0, let contextTokens, contextTokens == maxContextTokens,
+              window < contextTokens else { return self }
+        var family = self
+        family.contextTokens = window
+        family.maxContextTokens = window
+        return family
+    }
+
     /// This family for a model whose chat template makes `reasoning` of the efforts.
     func thinking(_ reasoning: ModelReasoning?) -> ModelFamily {
         var family = self

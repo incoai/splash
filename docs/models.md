@@ -111,8 +111,8 @@ residual, which Splash holds in fp32 (`QwenTargetDimensions::residualElement`):
 each such norm adds to it unrounded, and only the rows its projections and its
 draft read are rounded to bf16. Its token rows pass a norm without weights,
 and its logits take a multiplier and then a softcap of 20. It is served up to
-its native window, 1,048,576 tokens, as Qwen4-35B-A3B is: its full layers have
-no RoPE to stretch ([memory and context](server.md#memory-and-context)). It
+the checkpoint's native window of 131,072 or 1,048,576 tokens. Its full layers
+have no RoPE to stretch ([memory and context](server.md#memory-and-context)). It
 loads from a GGUF ([GGUF targets](#gguf-targets)) or from its publisher's
 checkpoints and their MLX conversions ([Muse Glimmer's
 checkpoints](#muse-glimmers-checkpoints)). Its configuration, under
@@ -500,6 +500,14 @@ its vision tower is ([Vision](#vision)). Where a checkpoint and a GGUF hold
 the same values, the images are the same bytes (`gguf-preparation`).
 
 ## Muse Glimmer's checkpoints
+
+The [Loyal Puli 1.5 GGUFs](https://huggingface.co/LoyalAI/Loyal-Puli-1.5-30B-GGUF)
+declare the shorter window. For the text model, select the conventional
+`LoyalAI/Loyal-Puli-1.5-30B-GGUF:Q4_K_M` variant. Its header plans 16.97 GB
+of target weights before the assistant, cache and work buffers. Splash cannot
+read the smaller TQ1_G variant or the original Puli and Puli 1.5 ternary
+packs directly. Those formats require per-projection input transforms and
+ternary gains.
 
 Muse Glimmer's release (`meta-models/Muse-Glimmer-1.5-30B`, BF16), its Model
 Optimizer checkpoint (`-NVFP4`), its packed INT4 checkpoint (`-INT4`) and

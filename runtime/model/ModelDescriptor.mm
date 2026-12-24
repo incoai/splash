@@ -26,6 +26,7 @@
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <type_traits>
 #include <utility>
 
 namespace splash::model {
@@ -1470,8 +1471,13 @@ ModelDescriptor describeSourceModel(std::string name, std::string_view targetFor
   // the refusal names how it differs from the one it matches furthest.
   std::optional<TargetLayout> target;
   std::optional<SizeDifference> nearest;
-  forEachFamily([&](const auto &layout) {
+  forEachFamily([&](auto layout) {
     if (!readsModelType(layout, type) || layout.flatConfig != flat || target) return;
+    // Muse Glimmer's two text windows share the same layers and RoPE.
+    // Keep the shorter checkpoint's limit through admission and serving.
+    if constexpr (std::is_same_v<decltype(layout), MuseGlimmerLayout>) {
+      if ([text[@"max_position_embeddings"] isEqual:@131072]) layout.nativeContextTokens = 131072;
+    }
     auto difference = sizeDifference(text, layout, targetSource);
     if (!difference) target = layout;
     else if (!nearest || difference->matched > nearest->matched) nearest = std::move(difference);

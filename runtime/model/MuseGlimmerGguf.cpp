@@ -27,6 +27,7 @@ void requireMetadata(const GgufFile &file, const MuseGlimmerLayout &layout) {
   const GgufMetadata &metadata = file.metadata();
   const std::string arch(MuseGlimmerLayout::ggufArchitecture);
   gguf::MetadataCheck check(file, arch);
+  check.expect("context_length", layout.nativeContextTokens);
   check.expect("block_count", layout.layers);
   check.expect("embedding_length", layout.hiddenSize);
   check.expect("feed_forward_length", layout.intermediateSize);

@@ -1477,6 +1477,9 @@ void checkMuseGlimmer(const std::filesystem::path &directory) {
                       tensors),
               {"does not match the target: attention.sliding_window_pattern"}),
         "planner names a sliding window pattern of other layers");
+  check(names(planned(withKey(test_gguf::uint32Key("muse-glimmer.context_length", 131072)), tensors),
+              {"context_length 131072 (expected 1048576)"}),
+        "planner refuses a shorter window than the configuration declares");
   check(names(planned(withKey(test_gguf::float32Key("muse-glimmer.logit_scale", 0.5F)), tensors),
               {"logit_scale 0.5 (expected 0.196116)"}),
         "planner names another logit scale");

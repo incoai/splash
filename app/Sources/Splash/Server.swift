@@ -388,7 +388,8 @@ final class Server {
 
     private func useLocal(_ prepared: InstalledModel?) {
         let known = prepared?.family.flatMap { families[$0] }
-        let family = (known ?? .unknown).weights(quantizable: prepared?.quantizableWeights).thinking(settings.chatTemplate == nil ? prepared?.reasoning : nil)
+        let family = (known ?? .unknown).limited(to: prepared?.window)
+            .weights(quantizable: prepared?.quantizableWeights).thinking(settings.chatTemplate == nil ? prepared?.reasoning : nil)
         settings = settings.usable(by: family)
         settings.takesWeights = family.uses("--weights")
     }

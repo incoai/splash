@@ -182,6 +182,27 @@ struct ServeSettingsTests {
                                                 "--disable-ane", "--recalibrate-ane", "--strict-thinking"],
                                      contextTokens: 1_010_000, maxContextTokens: 1_010_000)
 
+    @Test func limitsContextToTheInstalledCheckpoint() throws {
+        let fake = try FakeRuntime("splash-checkpoint-window", launcher: "stepped_server")
+        defer { try? FileManager.default.removeItem(at: fake.root) }
+        let runtime = Runtime(root: fake.root)
+        let link = runtime.models.appending(path: "a/short")
+        try FileManager.default.createDirectory(at: link, withIntermediateDirectories: true)
+        let config = link.appending(path: "config.json")
+        let text = #"{"text_config":{"max_position_embeddings":131072}}"#
+        try text.write(to: config, atomically: true, encoding: .utf8)
+        let record = #"{"model":"a/short","files":{"config.json":{"path":"\#(config.path)","bytes":\#(text.utf8.count)}}}"#
+        try record.write(to: link.appending(path: "model.json"), atomically: true, encoding: .utf8)
+        let installed = try #require(runtime.installedModels().first { $0.id == "a/short" })
+        let family = ModelFamily(contextTokens: 1_048_576, maxContextTokens: 1_048_576)
+        let shorter = family.limited(to: installed.window)
+        #expect(shorter.refusal("--max-context", "131072") == nil)
+        #expect(shorter.refusal("--max-context", "131073") != nil)
+        #expect(family.limited(to: nil) == family)
+        #expect(family.limited(to: 2_000_000) == family)
+        #expect(Self.moe.limited(to: 262_144) == Self.moe)
+    }
+
     /// One thinking end text serves every model: its `</think>` stands for the close of a model
     /// that closes its thinking otherwise, Inkling 2's, whose server takes it as that close.
     @Test func aThinkingEndTextStartsEveryModelThatTakesABudget() {

@@ -273,6 +273,7 @@ final class AppState {
         // The assembly describes the original template only.
         let custom = model.flatMap { modelFiles[$0]?.chatTemplate } != nil
         return (listed?.family.flatMap { families[$0] } ?? .unknown)
+            .limited(to: listed?.window)
             .weights(quantizable: listed?.quantizableWeights).thinking(custom ? nil : listed?.reasoning)
     }
 
@@ -743,6 +744,7 @@ final class AppState {
                     settings["--language-only"] = textOnly
                     if !local.missing, let prepared = runtime.preparedLocal(path, settings: settings) {
                         local.family = prepared.family
+                        local.window = prepared.window
                         local.quantizableWeights = prepared.quantizableWeights
                         local.reasoning = prepared.reasoning
                     }
