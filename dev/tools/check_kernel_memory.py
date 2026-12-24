@@ -171,6 +171,11 @@ OWN: tuple[tuple[str, str, str], ...] = (
     ),
     ("hy4_dfly_add", "x", "each thread adds to its own element"),
     (
+        "hy4_dfly_logits",
+        "logits",
+        "one simdgroup's lane adds to each draft's logit of its own vocabulary rows",
+    ),
+    (
         "hy4_cache_ring_update",
         "*cache",
         "a lane's ring before the step and the one after it are two entries of its own,"

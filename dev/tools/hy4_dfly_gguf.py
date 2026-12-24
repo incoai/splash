@@ -80,7 +80,9 @@ def dfly_settings(src: dict[str, np.ndarray], config: dict | None) -> dict:
         "block_size": BLOCK,
         "sample_from_anchor": logit,
         "fusion_slots": 3 if d + "mtp_fusion.gate1" in src else 1,
-        "logit_correction_rank": int(src[d + "logit_correction.down_proj.weight"].shape[0])
+        "logit_correction_rank": int(
+            src[d + "logit_correction.down_proj.weight"].shape[0]
+        )
         if logit
         else 0,
     }
@@ -112,7 +114,9 @@ def dfly_settings(src: dict[str, np.ndarray], config: dict | None) -> dict:
     if key("enable_logit_correction", False):
         slots = key("logit_correction_num_slots")
         if slots != src[d + "logit_correction.slot_scale"].shape[0]:
-            raise SystemExit("config.json's logit_correction_num_slots is not the shard's")
+            raise SystemExit(
+                "config.json's logit_correction_num_slots is not the shard's"
+            )
     if key("has_own_lm_head", False) or key("enable_ihc", False):
         raise SystemExit("a drafter with its own LM head or iHC is not this format's")
     if key("attn_causal", True) is not True or key("mlp_type", "dense") != "dense":
@@ -120,7 +124,9 @@ def dfly_settings(src: dict[str, np.ndarray], config: dict | None) -> dict:
     if key("mask_token_id", MASK_TOKEN) != MASK_TOKEN:
         raise SystemExit("the drafter's mask token is not the one this format records")
     if key("target_kv_layers", TARGET_LAYERS) != TARGET_LAYERS:
-        raise SystemExit("the drafter's target layers are not the ones this format records")
+        raise SystemExit(
+            "the drafter's target layers are not the ones this format records"
+        )
     settings["block_size"] = int(key("block_size", BLOCK))
     return settings
 
@@ -152,7 +158,9 @@ def main() -> int:
     writer.add_uint32(f"{ARCHITECTURE}.mask_token_id", MASK_TOKEN)
     writer.add_uint32(f"{ARCHITECTURE}.block_size", settings["block_size"])
     writer.add_uint32(f"{ARCHITECTURE}.attention.head_count", HEADS)
-    writer.add_bool(f"{ARCHITECTURE}.sample_from_anchor", settings["sample_from_anchor"])
+    writer.add_bool(
+        f"{ARCHITECTURE}.sample_from_anchor", settings["sample_from_anchor"]
+    )
     writer.add_uint32(f"{ARCHITECTURE}.fusion_slots", settings["fusion_slots"])
     writer.add_uint32(
         f"{ARCHITECTURE}.logit_correction_rank", settings["logit_correction_rank"]
@@ -211,7 +219,11 @@ def main() -> int:
         if settings["fusion_slots"] > 1
         else take(d + gates[0]),
     )
-    c = d + ("logit_correction." if settings["logit_correction_rank"] else "hidden_correction.")
+    c = d + (
+        "logit_correction."
+        if settings["logit_correction_rank"]
+        else "hidden_correction."
+    )
     vector("dfly.correction_hidden_norm.weight", take(c + "hidden_norm.weight"))
     vector("dfly.correction_embed_norm.weight", take(c + "embed_norm.weight"))
     matrix("dfly.correction_gate.weight", take(c + "gate_proj.weight"))
