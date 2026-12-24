@@ -32,6 +32,19 @@ def _placeholder(_chunk):
     return ImageEncoding(tokens=[10], image=np.empty(0))
 
 
+def _written_arguments(text):
+    """A history call's arguments as the model wrote them: the text a client
+    sent, but JSON without a space after "," and ":", as a client that parses
+    the arguments writes them again, with the spaces the model writes. Text
+    that is not JSON stays as it is, as the model's own template leaves it."""
+    try:
+        value = json.loads(text)
+        compact = json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+        return json.dumps(value, ensure_ascii=False) if text == compact else text
+    except (ValueError, RecursionError):
+        return text
+
+
 class _TekkenValidator(MistralRequestValidatorV15):
     """mistral-common's checks but for those that refuse what the model wrote
     or what became of it: a client sends the whole history with each request,
@@ -127,7 +140,23 @@ class Tekken:
                 return [tok.eos_id]
             return encode_assistant(message, *args, **kwargs)
 
+        def encode_calls(message):
+            # mistral-common would parse the arguments and write them again,
+            # and fail on those that do not parse.
+            return [
+                token
+                for call in message.tool_calls
+                for token in (
+                    TEKKEN.call_open_id,
+                    *tok.encode(call.function.name, bos=False, eos=False),
+                    TEKKEN.call_syntax.name_close_id,
+                    *tok.encode(call.function.arguments, bos=False, eos=False),
+                )
+            ]
+
         instruct.encode_assistant_message = encode_assistant_message
+        instruct._encode_tool_calls_in_assistant_message = encode_calls
+        mistral._instruct_request_normalizer._normalize_tool_call = lambda call: call
         self.tok = tok
         self.bos_token_id = tok.bos_id
         self.eos_token_id = tok.eos_id
@@ -235,10 +264,9 @@ class Tekken:
                         if not call.get("id") or call["id"] == "null":
                             raise ValueError("tool calls require an id")
                         function = dict(call["function"])
-                        if isinstance(function["arguments"], dict):
-                            function["arguments"] = json.dumps(
-                                function["arguments"], ensure_ascii=False
-                            )
+                        function["arguments"] = _written_arguments(
+                            function["arguments"]
+                        )
                         calls.append({**call, "function": function})
                     message["tool_calls"] = calls
                 messages.append(message)

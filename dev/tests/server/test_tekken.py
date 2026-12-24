@@ -352,6 +352,33 @@ class TekkenTest(unittest.TestCase):
             with self.subTest(expected=expected):
                 self.assertEqual(self.rendered(messages), expected)
 
+    def test_a_call_s_arguments_render_as_the_model_wrote_them(self):
+        ask = dict(role="user", content="ask")
+        result = dict(role="tool", tool_call_id="call1", content="ok")
+        for sent, written in (
+            ('{"a": "x", "b": [1, 2]}', None),
+            # A client that parses the arguments writes them without spaces.
+            ('{"a":"x","b":[1,2]}', '{"a": "x", "b": [1, 2]}'),
+            ({"a": "x", "b": [1, 2]}, '{"a": "x", "b": [1, 2]}'),
+            # The model's own layout, escapes and numbers.
+            ('{\n  "a": "x"\n}', None),
+            ('{"a": "\\u0456 \\/ x"}', None),
+            ('{"a": 1.50, "a": 1e3}', None),
+            # Broken ones, which a client may send back with their error.
+            ('{"a": "x', None),
+            ('{"a": "E:\\proj"}', None),
+            ("ls -la", None),
+            ("[1,2]", "[1, 2]"),
+            ("", "{}"),
+            (None, "{}"),
+        ):
+            with self.subTest(sent=sent):
+                self.assertEqual(
+                    self.rendered([ask, self.called(arguments=sent), result]),
+                    f"ask[/INST][TOOL_CALLS]weather[ARGS]{written or sent}</s>"
+                    "[TOOL_RESULTS]ok[/TOOL_RESULTS]",
+                )
+
     def test_tool_history_requires_an_id(self):
         call = dict(
             type="function", function=dict(name="weather", arguments={"city": "Paris"})

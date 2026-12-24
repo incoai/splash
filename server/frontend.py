@@ -931,6 +931,7 @@ class Frontend:
                 vision=self.vision,
                 frames_text_parts=self.chat_templates.frames_text_parts,
                 video=self.videos is not None,
+                argument_text=self.chat_format == TEKKEN,
             )
         )
         # Every declaration's tools share one name space, tool_choice and
@@ -973,9 +974,10 @@ class Frontend:
         )
         # PDFs render only once the whole request is checked: a render holds
         # the one PDF worker for up to 30 s.
-        messages = template_messages(
-            render_files(messages, deadline=deadline, without_slot=without_slot)
-        )
+        messages = render_files(messages, deadline=deadline, without_slot=without_slot)
+        if self.chat_format != TEKKEN:
+            # Tekken renders a call's arguments as text, a broken call's too.
+            messages = template_messages(messages)
         return Prompt(
             messages,
             tools,

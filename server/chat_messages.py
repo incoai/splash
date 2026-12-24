@@ -143,6 +143,14 @@ def _call_arguments(arguments):
     return arguments if isinstance(arguments, dict) else json_codec.dumps(arguments)
 
 
+def _argument_text(arguments):
+    """A history call's arguments as text, as they were sent; an object sent
+    as one, as its JSON."""
+    if isinstance(arguments, str):
+        return arguments if arguments.strip() else "{}"
+    return json.dumps({} if arguments is None else arguments, ensure_ascii=False)
+
+
 def _merged(contents, apart):
     """The leading system messages' contents as one message's: their texts
     a blank line apart. A message whose text parts stay `apart` keeps them,
@@ -166,7 +174,9 @@ def _merged(contents, apart):
     )
 
 
-def normalize_messages(messages, *, vision, frames_text_parts=False, video=False):
+def normalize_messages(
+    messages, *, vision, frames_text_parts=False, video=False, argument_text=False
+):
     """`messages` checked and in canonical form, each PDF a file part of its
     checked data, not yet rendered, and each video a video_url part where the
     served family takes `video`. The tools a system or developer message
@@ -175,7 +185,9 @@ def normalize_messages(messages, *, vision, frames_text_parts=False, video=False
     message's text parts stay apart where `frames_text_parts`, for a
     template that frames each on its own (ChatTemplates.frames_text_parts),
     and are joined into its text otherwise; an assistant's reasoning is
-    always text."""
+    always text. A call's arguments stay the text they were sent as where
+    `argument_text`, for a renderer that writes that text."""
+    call_arguments = _argument_text if argument_text else _call_arguments
     if not isinstance(messages, list) or not messages:
         raise APIError(400, "messages must be a non-empty array")
     normalized = []
@@ -240,7 +252,7 @@ def normalize_messages(messages, *, vision, frames_text_parts=False, video=False
                         "type": "function",
                         "function": {
                             "name": function["name"],
-                            "arguments": _call_arguments(function.get("arguments")),
+                            "arguments": call_arguments(function.get("arguments")),
                         },
                     }
                 )
