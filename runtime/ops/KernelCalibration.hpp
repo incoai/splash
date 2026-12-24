@@ -800,6 +800,11 @@ inline constexpr ProjectionCalibration kApple11Projection = [] {
 // are larger too, are unmeasured and keep the column tiles on x.
 inline constexpr FloatTileCalibration kApple9FloatTile{16, 3, 4, 6};
 inline constexpr FloatTileCalibration kApple9SmallFloatTile{16, 3, 4, 6, 5u << 19};
+// The 18-core M3 Pro takes the row tiles on x too: Gemma 4 26B-A4B's prefill,
+// whose router reads rows of 2816, took 0.4% less GPU time so at 800 tokens,
+// 1.1% at 1,024 and 2.2% at 2,048 (2,629 to 2,570 ms), and as long at 480
+// (decode-profile, real model, two runs each).
+inline constexpr FloatTileCalibration kApple9ProFloatTile = kApple9SmallFloatTile;
 inline constexpr FloatTileCalibration kApple10FloatTile{16, 3, 4, 6};
 
 // ---- Dense projections ----------------------------------------------------
@@ -1107,7 +1112,10 @@ inline KernelCalibration KernelCalibration::of(const DeviceCapabilities &device)
                                               : kApple10Projection,
             kApple10FloatTile, kApple10DenseTile, attention, moe, kApple10Draft, kApple10Gdn, kHyperNorm,
             kApple10MessageGate, device.memoryBytesPerSecond};
-  return {cores, lanes, cores == kApple9ProCores ? kApple9ProProjection : kApple9Projection, cores <= kApple9SmallGpuCores ? kApple9SmallFloatTile : kApple9FloatTile,
+  return {cores, lanes, cores == kApple9ProCores ? kApple9ProProjection : kApple9Projection,
+          cores <= kApple9SmallGpuCores ? kApple9SmallFloatTile
+          : cores == kApple9ProCores    ? kApple9ProFloatTile
+                                        : kApple9FloatTile,
           kApple9DenseTile, attention, moe, kApple10Draft, kApple9Gdn, kHyperNorm, kApple9MessageGate,
           device.memoryBytesPerSecond};
 }

@@ -914,13 +914,14 @@ void matrixMoeSteps() {
 }
 
 // A MoE step's router lies its grid with the row tiles on x (FloatPlan::rowsFirst) from
-// 2.5 MiB of rows on the Apple9 GPUs measured, of up to ten cores, whatever the
+// 2.5 MiB of rows on the Apple9 GPUs measured, of up to ten cores and of 18, whatever the
 // router's format and the step: from 640 rows of 2048 inputs, 512 of 2560 and
 // 427 of 3072. On no other GPU.
 void routerGrids() {
   for (const auto [family, cores] : kDevices) {
     const ExecutionPlans plans(device(family, cores), Int8Activations::On);
-    const bool measured = family == 9 && plans.calibration().cores <= kApple9SmallGpuCores;
+    const bool measured = family == 9 && (plans.calibration().cores <= kApple9SmallGpuCores ||
+                                          plans.calibration().cores == kApple9ProCores);
     for (const auto &[inputs, first] : {std::pair{2048U, 640U}, {2560U, 512U}, {3072U, 427U}}) {
       const MoeShape shape{inputs, 256, 8, 512};
       for (const uint32_t format : {uint32_t{GGUF_FMT_BF16}, QuantizedSegment::kFloat32})
