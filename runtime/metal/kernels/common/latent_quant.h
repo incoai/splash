@@ -65,6 +65,35 @@ struct LatentIQ2XS {
   }
 };
 
+struct LatentIQ2S {
+  enum : uint { P0 = 8, P1 = 2, Meta = 2 };
+  static void unit(device const uchar *p0, device const uchar *p1, device const uchar *m, uint u,
+                   thread half4 &a, thread half4 &b, thread float &s) {
+    const uint2 q = reinterpret_cast<device const uint2 *>(p0)[u >> 2];
+    const uint qh = reinterpret_cast<device const ushort *>(p1)[u >> 2], l = u & 3u;
+    const uint2 grid = as_type<uint2>(kIQ2SGrid[((q.x >> (8u * l)) & 0xFFu) | ((qh >> (2u * l)) & 3u) << 8]);
+    const uint sg = (q.y >> (8u * l)) & 0xFFu;
+    a = latent_signed4(grid.x, sg);
+    b = latent_signed4(grid.y, sg >> 4);
+    const uint scale = (qh >> (8u + 2u * (u & 2u))) & 0xFu;
+    s = float(as_type<half>(reinterpret_cast<device const ushort *>(m)[u >> 5])) * float(1u + 2u * scale) * 0.125f;
+  }
+  static void group(device const uchar *p0, device const uchar *p1, device const uchar *m, uint g,
+                    thread half4 *a, thread half4 *b, thread float2 &s) {
+    const uint2 q = reinterpret_cast<device const uint2 *>(p0)[g];
+    const uint qh = reinterpret_cast<device const ushort *>(p1)[g];
+#pragma unroll
+    for (uint l = 0; l < 4u; ++l) {
+      const uint2 grid = as_type<uint2>(kIQ2SGrid[((q.x >> (8u * l)) & 0xFFu) | ((qh >> (2u * l)) & 3u) << 8]);
+      const uint sg = (q.y >> (8u * l)) & 0xFFu;
+      a[l] = latent_signed4(grid.x, sg);
+      b[l] = latent_signed4(grid.y, sg >> 4);
+    }
+    s = float(as_type<half>(reinterpret_cast<device const ushort *>(m)[g >> 3])) * 0.125f *
+        float2(float(1u + 2u * ((qh >> 8) & 15u)), float(1u + 2u * (qh >> 12)));
+  }
+};
+
 struct LatentIQ3XXS {
   enum : uint { P0 = 8, P1 = 4, Meta = 2 };
   static void unit(device const uchar *p0, device const uchar *p1, device const uchar *m, uint u,

@@ -2842,6 +2842,7 @@ kernel void latent_grid_batch(device bfloat *x [[buffer(0)]], device const uint 
 #define LATENT_GRID(F, f) LATENT_GRID_ONE(F, f, true, "expand") LATENT_GRID_ONE(F, f, false, "contract")
 LATENT_GRID(LatentIQ2XXS, "iq2xxs")
 LATENT_GRID(LatentIQ2XS, "iq2xs")
+LATENT_GRID(LatentIQ2S, "iq2s")
 LATENT_GRID(LatentIQ3XXS, "iq3xxs")
 LATENT_GRID(LatentIQ1S, "iq1s")
 LATENT_GRID(LatentIQ1M, "iq1m")

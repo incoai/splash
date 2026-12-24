@@ -601,9 +601,9 @@ void readGgufRaw(const GgufFile &file, const GgufTensor &t, std::span<uint8_t> d
   src.checkUnchanged();
 }
 
-constexpr uint32_t kGgmlQ4K = 12, kGgmlQ5K = 13, kGgmlQ6K = 14, kGgmlIQ2XXS = 16;
+constexpr uint32_t kGgmlQ4K = 12, kGgmlQ5K = 13, kGgmlQ6K = 14, kGgmlIQ2XXS = 16, kGgmlIQ4XS = 23;
 
-// One block of 256 weights of ggml's Q4_K, Q5_K, Q6_K or IQ2_XXS.
+// One block of 256 weights of ggml's Q4_K, Q5_K, Q6_K, IQ4_XS or IQ2_XXS.
 void dequantGgmlBlock(uint32_t type, const uint8_t *b, float *out) {
   auto half = [](const uint8_t *p) {
     uint16_t v;
@@ -632,6 +632,20 @@ void dequantGgmlBlock(uint32_t type, const uint8_t *b, float *out) {
       const uint32_t top = (b[128u + part * 32u + at % 32u] >> (2u * (at / 32u))) & 3u;
       out[i] = d * float(sc[i / 16u]) * float(int(low | top << 4) - 32);
     }
+  } else if (type == kGgmlIQ4XS) {
+    static constexpr std::array<int8_t, 16> levels{-127, -104, -83, -65, -49, -35, -22, -10,
+                                                   1,    13,   25,  38,  53,  69,  89,  113};
+    const float d = half(b);
+    const uint32_t high = b[2] | uint32_t{b[3]} << 8;
+    for (uint32_t j = 0; j < 8; ++j) {
+      const uint32_t low = (b[4 + j / 2u] >> (4u * (j & 1u))) & 15u;
+      const float scale = d * float(int(low | ((high >> (2u * j)) & 3u) << 4) - 32);
+      const uint8_t *codes = b + 8 + j * 16u;
+      for (uint32_t i = 0; i < 16; ++i) {
+        out[j * 32u + i] = scale * float(levels[codes[i] & 15u]);
+        out[j * 32u + 16u + i] = scale * float(levels[codes[i] >> 4]);
+      }
+    }
   } else {
     const float d = half(b);
     for (uint32_t g = 0; g < 8; ++g) {
@@ -653,8 +667,12 @@ void dequantGgmlBlock(uint32_t type, const uint8_t *b, float *out) {
 }
 
 void convertRawToBf16(uint32_t type, const uint8_t *raw, uint16_t *dst, uint64_t rows, uint32_t cols) {
-  if (type == kGgmlQ4K || type == kGgmlQ5K || type == kGgmlQ6K || type == kGgmlIQ2XXS) {
-    const uint64_t blockBytes = type == kGgmlQ4K ? 144u : type == kGgmlQ5K ? 176u : type == kGgmlQ6K ? 210u : 66u;
+  if (type == kGgmlQ4K || type == kGgmlQ5K || type == kGgmlQ6K || type == kGgmlIQ4XS || type == kGgmlIQ2XXS) {
+    const uint64_t blockBytes = type == kGgmlQ4K     ? 144u
+                                : type == kGgmlQ5K   ? 176u
+                                : type == kGgmlQ6K   ? 210u
+                                : type == kGgmlIQ4XS ? 136u
+                                                     : 66u;
     const uint64_t blocks = rows * (cols / 256u);
     const uint64_t workers = blocks >= 4096 ? 8u : 1u, chunk = (blocks + workers - 1u) / workers;
     auto run = [&](uint64_t begin, uint64_t end) {
@@ -1118,7 +1136,7 @@ private:
 
   TextMatrix trunkMatrix(const GgufFile &file, const std::string &name, uint32_t out, uint32_t in) {
     const GgufTensor &t =
-        requireTensor(file, name, {in, out}, {ggml::kBF16, ggml::kQ8_0, kGgmlQ4K, kGgmlQ5K, kGgmlQ6K});
+        requireTensor(file, name, {in, out}, {ggml::kBF16, ggml::kQ8_0, kGgmlQ4K, kGgmlQ5K, kGgmlQ6K, kGgmlIQ4XS});
     if (keepsRows(t.type)) return packRows(file, name + ".rows", {{t, out, 0u}}, out, in);
     countTrunk(t.type == ggml::kBF16 ? ggml::kBF16 : ggml::kQ8_0, out, in);
     const bool useQ8 = quantizeTrunk_ || t.type != ggml::kBF16;
@@ -1134,7 +1152,8 @@ private:
                                    {ggml::kBF16, ggml::kQ8_0, kGgmlQ4K, kGgmlQ5K});
     const auto &tv = requireTensor(file, p + "attn_v.weight", {WIDE_WIDTH, ops::DeltaProduct::widths[2]},
                                    {ggml::kBF16, ggml::kQ8_0, kGgmlQ4K, kGgmlQ5K});
-    const auto &tg = requireTensor(file, p + "attn_gate.weight", {WIDE_WIDTH, GDP_OUTPUT}, {ggml::kBF16, ggml::kQ8_0, kGgmlQ4K, kGgmlQ5K});
+    const auto &tg = requireTensor(file, p + "attn_gate.weight", {WIDE_WIDTH, GDP_OUTPUT},
+                                   {ggml::kBF16, ggml::kQ8_0, kGgmlQ4K, kGgmlQ5K, kGgmlQ6K});
     const auto &tb =
         requireTensor(file, p + "ssm_beta.weight", {WIDE_WIDTH, GDP_HEADS * GDP_STEPS}, {ggml::kBF16, ggml::kQ8_0, kGgmlQ4K, kGgmlQ5K});
     const auto &ta = requireTensor(file, p + "ssm_alpha.weight", {WIDE_WIDTH, GDP_HEADS}, {ggml::kBF16, ggml::kQ8_0, kGgmlQ4K, kGgmlQ5K});
@@ -1351,7 +1370,8 @@ private:
 
   // The streamed kernels' format of routed experts of a GGUF type.
   static uint32_t expertFormat(const GgufTensor &t) {
-    for (uint32_t format : {GGUF_FMT_MXFP4, GGUF_FMT_IQ2XXS, GGUF_FMT_IQ2XS, GGUF_FMT_IQ3XXS, GGUF_FMT_IQ1S, GGUF_FMT_IQ1M})
+    for (uint32_t format : {GGUF_FMT_MXFP4, GGUF_FMT_IQ2XXS, GGUF_FMT_IQ2XS, GGUF_FMT_IQ2S, GGUF_FMT_IQ3XXS,
+                            GGUF_FMT_IQ1S, GGUF_FMT_IQ1M})
       if (kQuantFormats[format].ggml_type == t.type) return format;
     throw WeightStoreError("unsupported GGUF type " + ggmlTypeName(t.type) + " for streamed experts " + t.name);
   }

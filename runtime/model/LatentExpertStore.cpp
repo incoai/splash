@@ -1246,8 +1246,8 @@ void unpackGgmlMxfp4Matrix(const uint8_t *src, uint8_t *dstCodes, uint8_t *dstSc
 }
 
 bool latentGridFormat(uint32_t format) noexcept {
-  return format == GGUF_FMT_IQ2XXS || format == GGUF_FMT_IQ2XS || format == GGUF_FMT_IQ3XXS ||
-         format == GGUF_FMT_IQ1S || format == GGUF_FMT_IQ1M;
+  return format == GGUF_FMT_IQ2XXS || format == GGUF_FMT_IQ2XS || format == GGUF_FMT_IQ2S ||
+         format == GGUF_FMT_IQ3XXS || format == GGUF_FMT_IQ1S || format == GGUF_FMT_IQ1M;
 }
 
 uint64_t latentExpertMatrixBytes(uint32_t format) noexcept {
@@ -1262,12 +1262,23 @@ void unpackLatentBlocks(uint32_t format, const uint8_t *src, uint8_t *slot, cons
   }
   // A block of 256 weights: IQ1_M's plane0 and plane1 then its scales, and
   // the others' half d first. IQ2_XXS, IQ2_XS and IQ3_XXS hold each group's
-  // plane0 whole (metal/abi/QuantFormat.h).
+  // plane0 whole (metal/abi/QuantFormat.h); IQ2_S stores its low indices,
+  // signs, high indices and scales one after the other, interleaved here.
   const QuantFormat &f = kQuantFormats[format];
   const uint64_t n0 = 8u * f.plane0_bytes, n1 = 8u * f.plane1_bytes, nm = f.meta_bytes;
   const uint64_t meta = format == GGUF_FMT_IQ1M ? n0 + n1 : 0u, planes = format == GGUF_FMT_IQ1M ? 0u : nm;
   uint8_t *p0 = slot + at.plane0 + first * n0, *p1 = slot + at.plane1 + first * n1, *m = slot + at.meta + first * nm;
   for (uint64_t b = 0; b < count; ++b, src += f.block_bytes, p0 += n0, p1 += n1, m += nm) {
+    if (format == GGUF_FMT_IQ2S) {
+      for (uint32_t g = 0; g < 8u; ++g) {
+        std::memcpy(p0 + 8u * g, src + 2u + 4u * g, 4);
+        std::memcpy(p0 + 8u * g + 4u, src + 34u + 4u * g, 4);
+        p1[2u * g] = src[66u + g];
+        p1[2u * g + 1u] = src[74u + g];
+      }
+      std::memcpy(m, src, nm);
+      continue;
+    }
     std::memcpy(p0, src + planes, n0);
     if (n1) std::memcpy(p1, src + planes + n0, n1);
     std::memcpy(m, src + meta, nm);
