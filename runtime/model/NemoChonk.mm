@@ -1749,6 +1749,9 @@ bool NemoChonk::isResidentRoot(const std::filesystem::path &root) {
 }
 
 static std::atomic<uint64_t> trunkSavedBytes{0};
+// The routed experts of a GGUF of other formats than MXFP4, all of them in the
+// store; 0 for the packs whose experts load without it.
+static std::atomic<uint64_t> gridExpertBytes{0};
 
 bool NemoChonk::trunkIsQ8(const std::filesystem::path &directory) {
   std::error_code error;
@@ -1817,10 +1820,24 @@ uint64_t NemoChonk::minimumExpertMemoryBytes(const std::filesystem::path &direct
     formats.push_back(GgufLoader::expertFormats(target.file(), "blk.40."));
   else if (!externalDraft && std::filesystem::is_regular_file(mtpPath, error))
     formats.push_back(GgufLoader::expertFormats(OpenGguf({mtpPath}, SourceContents::Headers).file(), "blk.40."));
-  return LatentExpertStore::rangeOf(formats).minimum;
+  const auto range = LatentExpertStore::rangeOf(formats);
+  const bool grid = std::ranges::any_of(formats, [](const auto &layer) {
+    return latentGridFormat(layer[0]) || latentGridFormat(layer[1]);
+  });
+  gridExpertBytes = grid ? range.whole : 0u;
+  return range.minimum;
 }
 
-uint64_t NemoChonk::totalExpertMemoryBytes() noexcept { return LatentExpertStore::totalBytes(expertLayers); }
+uint64_t NemoChonk::totalExpertMemoryBytes() noexcept {
+  const uint64_t grid = gridExpertBytes.load();
+  return grid ? grid : LatentExpertStore::totalBytes(expertLayers);
+}
+
+bool NemoChonk::expertsNeedStore() noexcept { return gridExpertBytes.load() != 0; }
+
+bool NemoChonk::readsExperts(uint64_t expertMemoryBytes) noexcept {
+  return expertMemoryBytes > 0 && expertMemoryBytes < totalExpertMemoryBytes();
+}
 
 uint64_t NemoChonk::nonExpertBytes(uint32_t context, uint32_t lanes, bool quantizeTrunk, bool externalDraft,
                                    uint32_t imagePatches, bool streamedExperts) {
@@ -1859,7 +1876,8 @@ uint64_t NemoChonk::requiredBytes(uint32_t context, uint32_t lanes, bool quantiz
                                   bool externalDraft, uint32_t imagePatches) {
   const uint64_t experts =
       expertMemoryBytes > 0 ? std::min(expertMemoryBytes, totalExpertMemoryBytes()) : totalExpertMemoryBytes();
-  return nonExpertBytes(context, lanes, quantizeTrunk, externalDraft, imagePatches, expertMemoryBytes > 0) + experts;
+  return nonExpertBytes(context, lanes, quantizeTrunk, externalDraft, imagePatches, readsExperts(expertMemoryBytes)) +
+         experts;
 }
 
 struct NemoChonk::Impl final {

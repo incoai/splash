@@ -27,6 +27,7 @@ public:
     return NemoChonk::minimumExpertMemoryBytes(directory, externalDraft);
   }
   static uint64_t totalExpertMemoryBytes() noexcept { return NemoChonk::totalExpertMemoryBytes(); }
+  static bool expertsNeedStore() noexcept { return NemoChonk::expertsNeedStore(); }
   static uint64_t nonExpertBytes(uint32_t context, uint32_t lanes = 1, bool quantizeTrunk = false,
                                  bool externalDraft = false, uint32_t imagePatches = 0,
                                  bool streamedExperts = false) {

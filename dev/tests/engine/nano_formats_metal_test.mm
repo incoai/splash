@@ -603,7 +603,11 @@ void storeSizes() {
   const auto drafting = LatentExpertStore::rangeOf(formats);
   require(drafting.minimum == 29 * kTable + LATENT_EXPERTS * (kPools + kPredictor) && minimum(false) == drafting.minimum,
           "wrong smallest store with the predictor");
-  require(minimum(true) == alone.minimum, "an external draft leaves the predictor's experts out");
+  require(NemoChonk::expertsNeedStore() && NemoChonk::totalExpertMemoryBytes() == drafting.whole &&
+              !NemoChonk::readsExperts(drafting.whole) && NemoChonk::readsExperts(drafting.whole - 1),
+          "a store of every expert leaves the predictor's out");
+  require(minimum(true) == alone.minimum && NemoChonk::totalExpertMemoryBytes() == alone.whole,
+          "an external draft leaves the predictor's experts out");
   const std::vector<std::array<uint32_t, 2>> plain(29, {MXFP4, MXFP4});
   require(LatentExpertStore::rangeOf(plain).minimum == LatentExpertStore::minimumBytes(29) &&
               LatentExpertStore::rangeOf(plain).whole == LatentExpertStore::totalBytes(29),
