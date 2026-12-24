@@ -64,6 +64,7 @@
 #include "model/RuntimeInstrumentation.hpp"
 #include "model/SafetensorsCheckpoint.hpp"
 #include "ops/AneFfn.hpp"
+#include "ops/CpuPrefill.hpp"
 #include "ops/Organ.hpp"
 #include "ops/PageStorage.hpp"
 #include "ops/PagedAttention.hpp"
@@ -316,9 +317,11 @@ public:
   // A runtime of its own, measured as a start measures it (`costs`) or not,
   // under --verify-rows auto or all.
   [[nodiscard]] std::unique_ptr<model::Runtime> runtime(model::VerifyRows verifyRows = model::VerifyRows::Auto,
-                                                        const std::optional<std::string> &costs = {}) {
+                                                        const std::optional<std::string> &costs = {},
+                                                        double cpuPrefillShare = 0.0) {
     model::RuntimeContext context{backend_, model_, *pages_, *states_, operators_};
     context.verifyRows = verifyRows;
+    context.cpuPrefillShare = cpuPrefillShare;
     context.recallStepCosts = [costs](uint32_t lanes) { return lanes == 1 ? costs : std::nullopt; };
     return std::make_unique<model::Runtime>(context);
   }
@@ -488,6 +491,37 @@ public:
     std::vector<float> row(logits.begin(), logits.begin() + layout_.vocabularySize);
     executor.end(request.id);
     return row;
+  }
+
+  // The logits of two cold prompts' last rows, a lane each, prefilled in one command of both.
+  std::array<std::vector<float>, 2> pairLogits(model::Runtime &executor,
+                                               const std::array<std::vector<uint32_t>, 2> &prompts) {
+    BatchPlan plan{.kind = WorkKind::Prefill, .decodeStage = DecodeStage::Regular};
+    std::array<std::vector<uint32_t>, 2> tables;
+    std::vector<ModelBatchItem> items;
+    for (uint32_t lane = 0; lane < 2; ++lane) {
+      EngineRequest request;
+      request.id = ++id_;
+      request.prompt = prompts[lane];
+      request.maxNewTokens = 1;
+      request.flags = RequestIgnoreEndOfSequence;
+      executor.beginColdRequest(request.modelView(), lane);
+      tables[lane].resize(lanePages_);
+      std::iota(tables[lane].begin(), tables[lane].end(), lane * lanePages_);
+      const auto count = static_cast<uint32_t>(prompts[lane].size());
+      plan.items.push_back({request.id, count, 0});
+      items.push_back(windowed(ModelBatchItem{request.id, 0, count, tables[lane], 1}));
+      items.back().inputTokens = prompts[lane];
+    }
+    const std::vector<ModelStepResult> prefilled = executor.prefill(plan, items);
+    std::array<std::vector<float>, 2> rows;
+    for (uint32_t lane = 0; lane < 2; ++lane) {
+      require(prefilled.at(lane).failure.empty(), "a prompt's prefill beside another's failed");
+      const std::span<const float> logits = model::RuntimeInstrumentation::lastLogits(executor, lane);
+      rows[lane].assign(logits.begin(), logits.begin() + layout_.vocabularySize);
+      executor.end(items[lane].requestId);
+    }
+    return rows;
   }
 
 private:
@@ -2273,6 +2307,169 @@ int runAneDense(const char *metallib, bool fp16) {
   return failures;
 }
 
+// --cpu-prefill (ops::CpuPrefill): the CPU takes the trailing columns of each layer's q | k | v beside the GPU, on the
+// target of runAneDense:
+// - each layer's projection alone, of random rows, 1,024, 1,391 and 2,048 of them, at the shares 0.05, 0.2 and 0.5: the
+//   GPU's columns to the bit, the CPU's within kCpuKvError relative RMS;
+// and in whole prefills, alone and beside the Neural Engine's dense FFN:
+// - chunks of 1,024 (the least), 1,100, 1,391 and 1,536 rows: layer 0's K/V, projections of the same rows as the GPU
+//   alone's, lies within kCpuKvError of it, one product a layer and none repeated; the last row's logits are finite,
+//   their distance printed, not bounded (runAneDense);
+// - two prompts of 700 rows in one command split; a chunk of 1,000 rows runs on the GPU alone, bit for bit;
+// - a product that fails is computed again and lies within the same bound, and stops the split, after which every
+//   chunk is the GPU alone's bits.
+constexpr double kCpuKvError = 0.01;
+int runCpuPrefill(const char *metallib) {
+  int failures = 0;
+  const auto fail = [&](const std::string &message) {
+    std::printf("FAILED: cpu prefill %s\n", message.c_str());
+    ++failures;
+  };
+  model::Gemma4Layout shaped = Harness::layout();
+  shaped.hiddenSize = 2816;
+  shaped.intermediateSize = 2112;
+  Harness harness(metallib, {}, false, "-cpu-prefill", {}, {}, shaped, 0, false, aneDenseBits);
+  const engine::AneFfnModel whole = engine::aneFfnModel(harness.backend(), harness.model(), harness.operators(),
+                                                        kv::Format::BFloat16, "test", {}, true, false);
+  const std::unique_ptr<ops::AneFfn> split =
+      whole.prepare({whole.units, 0, true, false}, {ops::AneFfn::kLeastWholeRows, 0}, false).split;
+  const auto distance = [&](const std::string &what, const std::vector<float> &expected, const std::vector<float> &got) {
+    double difference = 0.0, magnitude = 0.0;
+    for (size_t i = 0; i < got.size(); ++i) {
+      if (!std::isfinite(got[i])) {
+        fail(what + ": not finite");
+        return 1.0;
+      }
+      difference += (double(got[i]) - expected.at(i)) * (double(got[i]) - expected[i]);
+      magnitude += double(expected[i]) * expected[i];
+    }
+    return std::sqrt(difference / magnitude);
+  };
+  // Lane 0's keys and values of layer 0 over the prompt's last window (runAneDense).
+  const auto kv = [&](uint32_t rows) {
+    std::vector<float> values;
+    for (uint32_t position = rows > kWindow ? rows - kWindow : 0; position < rows; position += kv::kPageTokens) {
+      const auto spans = harness.pages().layerSpans(harness.lanePage(0, position), 0);
+      for (const std::span<std::byte> bytes : {spans[0], spans[1]})
+        for (size_t i = 0; i + 1 < bytes.size(); i += 2)
+          values.push_back(std::bit_cast<float>((uint32_t(bytes[i]) | uint32_t(bytes[i + 1]) << 8) << 16));
+    }
+    return values;
+  };
+  const uint32_t layers = harness.layoutOf().layers;
+  // The projection itself, of rows of random values: the GPU's columns to the bit, the CPU's within kCpuKvError.
+  {
+    const auto &gemma = std::get<model::Gemma4Weights>(harness.model().target);
+    const ops::Linear &linear = harness.operators().linear();
+    std::vector<const ops::Projection *> projections;
+    for (const model::Gemma4LayerWeights &layer : gemma.layers) projections.push_back(&layer.mixer.inputProjection);
+    const auto buffer = [&](uint64_t bytes) {
+      metal::MetalBuffer made =
+          harness.backend().allocateBuffer(std::max<uint64_t>(bytes, 16), metal::BufferStorage::Shared, "cpu prefill test");
+      std::memset(made.contents(), 0, made.sizeBytes());
+      return made;
+    };
+    for (const double share : {0.05, 0.2, 0.5}) {
+      ops::CpuPrefill own(harness.backend(), harness.operators().decodeLinear(), projections, share);
+      for (uint32_t layer = 0; layer < layers; ++layer)
+        for (const uint32_t rows : {1024U, 1391U, 2048U}) {
+          const ops::Projection &projection = *projections[layer];
+          const uint32_t width = projection.inputSize, columns = projection.outputSize;
+          const uint64_t stored = ops::prefillStorageRows(rows);
+          const metal::MetalBuffer input = buffer(stored * width * 2), whole = buffer(stored * columns * 2),
+                                   split = buffer(stored * columns * 2);
+          std::mt19937 random(rows + layer);
+          std::normal_distribution<float> normal(0.0F, 4.0F);
+          auto *const values = static_cast<uint16_t *>(input.contents());
+          for (uint64_t i = 0; i < uint64_t{rows} * width; ++i)
+            values[i] = uint16_t(std::bit_cast<uint32_t>(normal(random)) >> 16);
+          const ops::LinearScratchSize size = linear.scratchSize(projection.shape(), rows);
+          const ops::LinearScratch scratch{.input = buffer(size.input), .sums = buffer(size.sums),
+                                           .partials = buffer(size.partials), .counters = buffer(size.counters)};
+          metal::CommandGraph graph;
+          linear.addProjection(graph, input, projection, whole, rows, scratch);
+          own.add(graph, linear, layer, input, split, rows, scratch);
+          static_cast<void>(harness.backend().submitCommandAsync(graph.command()).wait());
+          const auto *const a = static_cast<const uint16_t *>(whole.contents());
+          const auto *const b = static_cast<const uint16_t *>(split.contents());
+          double difference = 0.0, magnitude = 0.0;
+          uint32_t first = columns;
+          for (uint32_t row = 0; row < rows; ++row)
+            for (uint32_t column = 0; column < columns; ++column) {
+              const uint64_t at = uint64_t{row} * columns + column;
+              if (a[at] == b[at]) continue;
+              first = std::min(first, column);
+            }
+          for (uint32_t row = 0; row < rows; ++row)
+            for (uint32_t column = first; column < columns; ++column) {
+              const uint64_t at = uint64_t{row} * columns + column;
+              const double expected = std::bit_cast<float>(uint32_t{a[at]} << 16);
+              const double got = std::bit_cast<float>(uint32_t{b[at]} << 16);
+              difference += (got - expected) * (got - expected), magnitude += expected * expected;
+            }
+          const double error = std::sqrt(difference / magnitude);
+          std::printf("gemma4-decode cpu projection %u x %u, share %.2f, %u rows: columns from %u differ, %.4f%% "
+                      "relative RMS\n",
+                      columns, width, share, rows, first, 100.0 * error);
+          if (first < columns * (1.0 - share) - 64 || first > columns * (1.0 - share) + 64)
+            fail("the columns that differ are not the CPU's");
+          if (!(error <= kCpuKvError)) fail("a projection's columns are " + std::to_string(error) + " from the GPU's");
+        }
+      if (own.retired() || own.served().repeated) fail("a projection's product was repeated: " + own.reason());
+      std::printf("gemma4-decode cpu projection, share %.2f: %llu products in %.1f ms\n", share,
+                  static_cast<unsigned long long>(own.served().products), own.served().milliseconds);
+    }
+  }
+  for (const bool ane : {false, true}) {
+    const std::unique_ptr<model::Runtime> gpu = harness.runtime();
+    if (ane) gpu->setAneFfn(split.get());
+    for (const double share : {0.2, 0.5}) {
+      const std::unique_ptr<model::Runtime> cpu = harness.runtime(model::VerifyRows::Auto, {}, share);
+      if (ane) cpu->setAneFfn(split.get());
+      ops::CpuPrefill &own = *model::RuntimeInstrumentation::cpuPrefill(*cpu);
+      const std::string name = std::string(ane ? "beside the ANE" : "alone") + ", share " + std::to_string(share).substr(0, 3);
+      std::printf("gemma4-decode cpu %s: %llu bytes\n", name.c_str(), static_cast<unsigned long long>(own.bytes()));
+      const auto check = [&](uint32_t rows, bool splits, bool repeats) {
+        const std::string what = name + ", " + std::to_string(rows) + " rows";
+        const std::vector<uint32_t> prompt = novel(rows, harness.vocabulary(), rows);
+        const ops::CpuPrefill::Served before = own.served();
+        const std::vector<float> gpuLogits = harness.promptLogits(*gpu, prompt, false), gpuKv = kv(rows);
+        const std::vector<float> cpuLogits = harness.promptLogits(*cpu, prompt, false), cpuKv = kv(rows);
+        const ops::CpuPrefill::Served after = own.served();
+        const double kvError = distance(what, gpuKv, cpuKv), logitError = distance(what, gpuLogits, cpuLogits);
+        std::printf("gemma4-decode cpu %s: layer 0 K/V %.4f%%, logits %.3f%% relative RMS from the GPU alone's, %llu "
+                    "products, %llu repeated\n",
+                    what.c_str(), 100.0 * kvError, 100.0 * logitError,
+                    static_cast<unsigned long long>(after.products - before.products),
+                    static_cast<unsigned long long>(after.repeated - before.repeated));
+        if (after.products - before.products != (splits ? layers : 0)) fail(what + ": not a product a layer it splits");
+        if ((after.repeated != before.repeated) != repeats) fail(what + ": repeated products other than the failed one");
+        if (!(kvError <= kCpuKvError)) fail(what + ": K/V " + std::to_string(kvError) + " from the GPU's");
+        // The Neural Engine repeats its bits, so the runs without a share are one another's beside it too.
+        if (!splits && (gpuLogits != cpuLogits || gpuKv != cpuKv)) fail(what + ": not the GPU alone's bits");
+      };
+      for (const uint32_t rows : {1024U, 1100U, 1391U, 1536U}) check(rows, true, false);
+      check(1000, false, false);
+      {
+        const std::array<std::vector<uint32_t>, 2> prompts{novel(700, harness.vocabulary(), 41),
+                                                           novel(700, harness.vocabulary(), 42)};
+        const uint64_t before = own.served().products;
+        const auto expected = harness.pairLogits(*gpu, prompts), got = harness.pairLogits(*cpu, prompts);
+        std::printf("gemma4-decode cpu %s, two prompts of 700 rows: logits %.3f%% and %.3f%%\n", name.c_str(),
+                    100.0 * distance(name, expected[0], got[0]), 100.0 * distance(name, expected[1], got[1]));
+        if (own.served().products - before != layers) fail(name + ": two prompts in one command did not split");
+      }
+      if (own.retired()) fail(name + ": stopped: " + own.reason());
+      own.failNext();
+      // Its first layer's product fails, the split stops as the command is already encoded, and the command's others run.
+      check(1024, true, true);
+      if (!own.retired()) fail(name + ": a failed product did not stop the split");
+      check(1100, false, false);
+    }
+  }
+  return failures;
+}
+
 // --ane-dense-ffn's start on Gemma 4 26B-A4B's own geometry and quantization layout (seeded values): its 30
 // layers (full attention every sixth from 5), hidden 2816, dense intermediate 2112, gate and up af6g64 and down
 // af8g64 (the oQ3e checkpoint's config.json), through the engine's model of the split (engine::aneFfnModel) as a
@@ -2990,8 +3187,8 @@ int main(int argc, char **argv) {
     try {
       const std::string_view only = argc == 3 ? argv[2] : "";
       if (argc != 2 && only != "mtp" && only != "keep" && only != "rows" && only != "experts" && only != "digest" &&
-          only != "ane" && only != "ane-startup" && only != "organs" && only != "dump") {
-        std::cerr << "usage: gemma4-decode METALLIB [mtp|keep|rows|experts|organs|dump|digest|ane|ane-startup]\n";
+          only != "ane" && only != "ane-startup" && only != "cpu" && only != "organs" && only != "dump") {
+        std::cerr << "usage: gemma4-decode METALLIB [mtp|keep|rows|experts|organs|dump|digest|ane|ane-startup|cpu]\n";
         return 2;
       }
       if (only == "ane-startup") {
@@ -3004,6 +3201,12 @@ int main(int argc, char **argv) {
         const int ane = runAneDense(argv[1], false) + runAneDense(argv[1], true);
         std::printf("gemma4-decode ane dense FFN: %d failures\n", ane);
         return ane ? 1 : 0;
+      }
+      // The CPU's share of the prefill, beside the Neural Engine too.
+      if (only == "cpu") {
+        const int cpu = runCpuPrefill(argv[1]);
+        std::printf("gemma4-decode CPU prefill: %d failures\n", cpu);
+        return cpu ? 1 : 0;
       }
       if (only == "digest") {
         Harness harness(argv[1]);

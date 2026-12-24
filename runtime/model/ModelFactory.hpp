@@ -178,6 +178,8 @@ struct RuntimeContext final {
   bool shardedSelection = true;
   // The engine build, which an ec_dump shard names (model/MtpDump.hpp).
   std::string buildId{};
+  // The CPU's share of the prompt chunks' attention input projections (ops::CpuPrefill); 0: none.
+  double cpuPrefillShare = 0.0;
 };
 
 // What the step costs a start's decode warmups measure follow

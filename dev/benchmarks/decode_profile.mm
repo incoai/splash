@@ -657,7 +657,7 @@ int main(int argc, char **argv) {
                      "[--prompt-tokens N] [--cycles K] [--kv-format int8|bf16|nvfp4|q4_gs32_zpf16] "
                      "[--state-format fp32|bf16] [--weights original|auto] [--expert-memory auto|off|SIZE] "
                      "[--ple-memory auto|off|SIZE] "
-                     "[--dispatch-list FILE] [--verify-rows auto|all] [--step-rows T] [--lane-rows R] [--activations auto|bf16] [--attribute on|off] [--census on|off] [--census-cycles N] [--plain R] [--experts on|off] "
+                     "[--dispatch-list FILE] [--verify-rows auto|all] [--step-rows T] [--lane-rows R] [--activations auto|bf16] [--attribute on|off] [--census on|off] [--census-cycles N] [--plain R] [--experts on|off] [--cpu-prefill SHARE] "
                      "[--widths N] "
                      "[--warmups on|off] [--warmup-widths N] [--serving-check on|off] "
                      "[--prompt chat|counting|FILE[,FILE...]] [--chat-tokens FILE] "
@@ -681,6 +681,7 @@ int main(int argc, char **argv) {
       bool textOptions = false;
       std::string dispatchList;
       model::VerifyRows verifyRows = model::VerifyRows::Auto;
+      double cpuPrefillShare = 0.0;
       std::optional<uint32_t> stepRows;
       // Rows a lane every step takes at every width (--lane-rows), in place
       // of one count of rows for every width (--step-rows).
@@ -807,6 +808,9 @@ int main(int argc, char **argv) {
           if (!*plainRows || *plainRows > model::ExecutionLimits::targetVerifyRows)
             throw std::invalid_argument("--plain takes 1 to a verify block's rows a lane");
           textOptions = true;
+        } else if (option == "--cpu-prefill") {
+          // The CPU's share of the prompt chunks (serve-native's --cpu-prefill SHARE).
+          cpuPrefillShare = std::stod(argv[index + 1]);
         } else if (option == "--census") {
           const std::string_view value(argv[index + 1]);
           if (value != "on" && value != "off")
@@ -909,6 +913,7 @@ int main(int argc, char **argv) {
                                       model.stateLayout(stateFormat), nullptr);
       model::RuntimeContext context{backend, model, pages, states, operators};
       context.verifyRows = verifyRows;
+      context.cpuPrefillShare = cpuPrefillShare;
       context.lanes = runtimeLanes;
       model::Runtime executor(context);
       if (warmups) {
@@ -1029,7 +1034,11 @@ int main(int argc, char **argv) {
       // Prefill: fused timing first, then the attributed replay. Both cover
       // every chunk of the prompt.
       const double prefillBefore = executor.telemetry().totalPrefillGpuSeconds;
+      // A host step beside the GPU (--cpu-prefill) shows in the wall alone.
+      const auto prefillStarted = std::chrono::steady_clock::now();
       prefill(executor, lanes[0], prompt, answer);
+      std::printf("prefill wall %.2f ms\n",
+                  std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - prefillStarted).count());
       const double prefillFused =
           executor.telemetry().totalPrefillGpuSeconds - prefillBefore;
       if (attribute) {

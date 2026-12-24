@@ -208,7 +208,7 @@ ENGINE_BUILD := $(BUILD)/engine
 ENGINE_LIBRARY := $(ENGINE_BUILD)/libsplash.a
 ENGINE_LINKFLAGS := -framework Foundation -framework Metal -framework IOKit \
 	-framework IOSurface -framework AVFoundation -framework CoreMedia \
-	-framework CoreVideo
+	-framework CoreVideo -framework Accelerate
 ENGINE_DEPFLAGS := -MMD -MP
 # Configuration belongs to each successful output, not to a shared timestamp:
 # macOS make can treat a new stamp and an old binary in the same second as equal.
@@ -259,6 +259,7 @@ ENGINE_CPP_SOURCES := \
 	runtime/ops/AneFfn.cpp \
 	runtime/ops/AneFfnCalibration.cpp \
 	runtime/ops/AneFfnMeasurement.cpp \
+	runtime/ops/CpuPrefill.cpp \
 	runtime/ops/DenseAttention.cpp \
 	runtime/ops/DenseLinear.cpp \
 	runtime/ops/DraftAttention.cpp \

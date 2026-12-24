@@ -5,6 +5,7 @@
 #include "model/Qwen3_8.hpp"
 #include "model/WeightStore.hpp"
 #include "ops/AneFfn.hpp"
+#include "ops/CpuPrefill.hpp"
 #include "ops/Embedding.hpp"
 #include "ops/Gemma4Ffn.hpp"
 #include "ops/LogitFinish.hpp"
@@ -89,6 +90,10 @@ QwenTarget::QwenTarget(const QwenTargetWeightsBase &weights, const QwenTargetGeo
                        metal::MetalBackend &backend, const ops::ExecutionPlans &operators)
     : weightsBase_(weights), geometry_(geometry), backend_(backend), operators_(operators) {
   if (!geometry_.valid()) throw std::invalid_argument("Qwen target weights do not match execution geometry");
+}
+
+void QwenTarget::takeCpuPrefill(double) {
+  throw std::invalid_argument("--cpu-prefill splits a Gemma 4 target's prefill alone");
 }
 
 // With two geometries (Gemma 4) the full layers' too, in the
@@ -423,10 +428,14 @@ void QwenTarget::addPrefillMixer(PrefillStep &step, const QwenAttentionWeights &
   const std::span<const kv::ChunkedPrefillParams> sequences = step.attentionSequences();
   const ops::AttentionRows rows = step.attentionRows(variant.windowTokens != 0);
   const ops::LaneTable &pageTables = step.pageTables[geometry_.kvLayout.blockPage(layer)];
-  linear.add(step.graph,
-             {.input = b.normalized, .output = b.fullPacked, .scratch = b.linearScratch,
-              .prepared = std::move(normalized)},
-             mixer.inputProjection, linear.plan(mixer.inputProjection, step.rows));
+  if (cpuPrefill_ && !step.decode && cpuPrefill_->takes(step.rows) &&
+      normalized.layout == ops::LinearInput::Plain)
+    cpuPrefill_->add(step.graph, linear, layer, b.normalized, b.fullPacked, step.rows, b.linearScratch);
+  else
+    linear.add(step.graph,
+               {.input = b.normalized, .output = b.fullPacked, .scratch = b.linearScratch,
+                .prepared = std::move(normalized)},
+               mixer.inputProjection, linear.plan(mixer.inputProjection, step.rows));
   // The q/k projection stores each row's key and value in its page slot.
   ops::PagedAttention::addProjection(step.graph, b.fullPacked, mixer.queryNorm, mixer.keyNorm,
                                      fullTable ? b.fullRopeCos : b.ropeCos, fullTable ? b.fullRopeSin : b.ropeSin,

@@ -24,6 +24,7 @@
 
 #include "metal/CommandGraph.hpp"
 #include "ops/AneFfn.hpp"
+#include "ops/CpuPrefill.hpp"
 #include "ops/BlockIndexer.hpp"
 #include "ops/Linear.hpp"
 #include "ops/Organ.hpp"
@@ -938,7 +939,13 @@ struct Runtime::Impl {
           "model runtime resources do not match the loaded model");
     }
     buildId = value.buildId;
-    prefillArena = std::make_unique<PrefillArena>(backend, geometry, operators);
+    if (value.cpuPrefillShare) {
+      targetModel->takeCpuPrefill(value.cpuPrefillShare);
+      logLine("CPU prefill split: the performance cores take ", std::fixed, std::setprecision(2), value.cpuPrefillShare,
+              " of the attention input projections in chunks of ", ops::CpuPrefill::kMinimumRows, " rows or more; ",
+              targetModel->cpuPrefill()->bytes() / 1'000'000, " MB of weights and rows of its own (--cpu-prefill off turns it off).");
+    }
+    prefillArena =std::make_unique<PrefillArena>(backend, geometry, operators);
     decodeArena = std::make_unique<DecodeArena>(backend, geometry, operators);
     if ((organs = targetModel->organs())) {
       organTotals.sinceUnixMs = unixMilliseconds();
@@ -6295,6 +6302,10 @@ void RuntimeInstrumentation::proposeHead(
 }
 
 HeadDraftCounts RuntimeInstrumentation::headTotals(const Runtime &runtime) { return runtime.impl_->headTotals; }
+
+ops::CpuPrefill *RuntimeInstrumentation::cpuPrefill(const Runtime &runtime) {
+  return runtime.impl_->targetModel->cpuPrefill();
+}
 
 void RuntimeInstrumentation::planBlocks(Runtime &runtime, bool enabled) { runtime.impl_->blockPlans = enabled; }
 

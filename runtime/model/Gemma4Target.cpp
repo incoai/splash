@@ -27,6 +27,7 @@
 #include "model/SafetensorsTarget.hpp"
 #include "model/SparseRowStore.hpp"
 #include "ops/AneFfn.hpp"
+#include "ops/CpuPrefill.hpp"
 #include "ops/Gemma4Ffn.hpp"
 #include "ops/MoE.hpp"
 #include "ops/Normalization.hpp"
@@ -170,6 +171,12 @@ public:
     gateUps_.reserve(weights.layers.size());
     for (const Gemma4LayerWeights &layer : weights.layers) gateUps_.push_back(denseGateUp(layer));
     if (weights.mtp) mtp_.emplace(backend, *weights.mtp, geometry_, operators);
+  }
+
+  void takeCpuPrefill(double share) override {
+    std::vector<const ops::Projection *> layers;
+    for (const Gemma4LayerWeights &layer : weights_.layers) layers.push_back(&layer.mixer.inputProjection);
+    cpuPrefill_ = std::make_shared<ops::CpuPrefill>(backend_, operators_.decodeLinear(), layers, share);
   }
 
   [[nodiscard]] uint32_t headDraftDepth() const noexcept override { return mtp_ ? weights_.mtp->depth : 0; }

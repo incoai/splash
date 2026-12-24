@@ -28,6 +28,7 @@
 
 namespace splash::ops {
 class AneFfn;
+class CpuPrefill;
 class OrganSet;
 } // namespace splash::ops
 
@@ -652,6 +653,11 @@ public:
   // `graph`, which write its tokens into the lane's buffer, and whether they
   // draft over a keep-list's narrowed head.
   [[nodiscard]] virtual uint32_t headDraftDepth() const noexcept { return 0; }
+  // Gives the CPU `share` of its prompt chunks' attention input projections (--cpu-prefill, ops::CpuPrefill). Throws
+  // std::invalid_argument for a target that does not take it, as most.
+  virtual void takeCpuPrefill(double share);
+  // That split, once taken.
+  [[nodiscard]] ops::CpuPrefill *cpuPrefill() const noexcept { return cpuPrefill_.get(); }
   // The organs its head's rows pass (--organ, ops::OrganSet); none for most targets.
   [[nodiscard]] virtual const ops::OrganSet *organs() const noexcept { return nullptr; }
   // The final RMS norm its head reads the last layer's rows through, which an ec_dump's hidden-only rows take alone
@@ -1013,6 +1019,8 @@ protected:
   // Under an output keep-list (QwenTargetWeightsBase::headTokenRows), the
   // logits of the head's rows, as many rows as the logits it finishes into.
   mutable metal::MetalBuffer keptLogits_;
+  // The CPU's share of the prompt chunks' attention input projections, a layer each (takeCpuPrefill); none by default.
+  std::shared_ptr<ops::CpuPrefill> cpuPrefill_;
 
 private:
   void requirePrefill(std::span<const QwenTargetPrefillChunk> chunks, const kv::PageStorage &kv,

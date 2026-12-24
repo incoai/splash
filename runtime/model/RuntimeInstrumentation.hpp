@@ -3,6 +3,7 @@
 #include "metal/abi/KvExtent.h"
 #include "model/Runtime.hpp"
 #include "model/StepCosts.hpp"
+#include "ops/CpuPrefill.hpp"
 
 #include <array>
 #include <cstddef>
@@ -126,6 +127,8 @@ public:
                           std::function<std::vector<uint32_t>(std::span<const uint32_t>, uint32_t)> head);
   // The proposal head's counts of the requests the runtime ended so far.
   [[nodiscard]] static HeadDraftCounts headTotals(const Runtime &runtime);
+  // The CPU's share of its prefill (RuntimeContext::cpuPrefillShare), if any.
+  [[nodiscard]] static ops::CpuPrefill *cpuPrefill(const Runtime &runtime);
   // Whether a streamed-expert target's later cycles each plan a draft's block
   // a lane within the store's fewest whole rounds that hold an anchor a lane
   // and a draft's block, at their floor, whatever class their floor passes
