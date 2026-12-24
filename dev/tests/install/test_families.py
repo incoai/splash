@@ -16,15 +16,12 @@ ROOT = Path(__file__).resolve().parents[3]
 # engine's facts of its layout and the family's release give them.
 UNUSABLE = {
     "NemoChonk-Nano-95B-A7B": {
-        "--max-cache-disk",
         "--kv-format",
         "--activations",
         "--verify-rows",
         "--chat-template-file",
         "--persistent-cache",
         "--cache-dir",
-        "--max-cache-disk-writes",
-        "--cache-history-spacing",
         "--sparse-kv-memory",
         "--state-format",
         "--cached-states",

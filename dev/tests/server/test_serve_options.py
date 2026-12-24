@@ -412,7 +412,6 @@ class ServeOptionsTests(unittest.TestCase):
         ):
             self.assertEqual(command[command.index(flag) + 1], value)
         for flag, value in (
-            ("--max-cache-disk", "1G"),
             ("--kv-format", "nvfp4"),
             ("--state-format", "bf16"),
         ):
@@ -420,6 +419,27 @@ class ServeOptionsTests(unittest.TestCase):
                 args = api.parse_args([*SERVER_ARGS, flag, value])
                 with self.assertRaisesRegex(api.OptionError, flag):
                     api._resident_options(args)
+
+    def test_a_resident_target_takes_an_ssd_cache_of_a_size(self):
+        args = api.parse_args(
+            [
+                *SERVER_ARGS,
+                "--max-cache-disk",
+                "10G",
+                "--max-cache-disk-writes",
+                "200G",
+                "--cache-history-spacing",
+                "16K",
+            ]
+        )
+        api._resident_options(args)
+        command = api._native_command(args, args.model_root)
+        self.assertEqual(command[5], str(10 << 30))
+        for flag, value in (
+            ("--max-cache-disk-writes", str(200 << 30)),
+            ("--cache-history-spacing", "16384"),
+        ):
+            self.assertEqual(command[command.index(flag) + 1], value)
 
     def setUp(self):
         # The parsers' defaults ignore the caller's Splash settings.

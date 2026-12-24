@@ -62,6 +62,8 @@ ENGINE_ASSEMBLY = frozenset(
     {
         "runtime/engine/Bootstrap.hpp",
         "runtime/engine/Bootstrap.mm",
+        "runtime/engine/ResidentCache.hpp",
+        "runtime/engine/ResidentCache.cpp",
         "runtime/engine/RuntimeResources.hpp",
         "runtime/engine/RuntimeResources.mm",
         "runtime/engine/StreamedMemoryPlan.hpp",
@@ -233,7 +235,7 @@ NOTE_ALLOWANCE: dict[str, int] = {
 }
 # runtime/engine's production lines, which go down unless the owner raises
 # them; why each raise was made is in the git log of this line.
-ENGINE_LINE_BUDGET = 37_365
+ENGINE_LINE_BUDGET = 37_572
 C_LIKE_SUFFIXES = SOURCE_SUFFIXES | {".swift"}
 HASH_COMMENT_SUFFIXES = {"", ".sh", ".bash", ".fish", ".mk", ".yml", ".yaml", ".toml"}
 C_LIKE_COMMENT = re.compile(

@@ -78,6 +78,7 @@ public:
   void copyPages(std::span<const kv::PageCopy> copies) override;
   void clearPages(std::span<const uint32_t> pages) override;
   [[nodiscard]] std::vector<std::span<std::byte>> pageSpans(uint32_t page) const { return model_.pageSpans(page); }
+  [[nodiscard]] uint64_t pageSpanBytes() const noexcept { return model_.pageSpanBytes(); }
 
 private:
   struct Sequence;

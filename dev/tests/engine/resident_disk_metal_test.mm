@@ -2,17 +2,24 @@
 // dev/tests/nano_pack.py: a prompt resumed from them equals a cold one bit for
 // bit where both take the same chunks.
 
+#include "AwakeClock.hpp"
+#include "TestCache.hpp"
 #include "TestChecks.hpp"
+#include "engine/Engine.hpp"
+#include "engine/ResidentCache.hpp"
 #include "metal/MetalBackend.hpp"
 #include "model/ResidentDecoder.hpp"
 #include "model/SlotFile.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cstring>
 #include <iostream>
 #include <memory>
 #include <numeric>
 #include <span>
+#include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -195,6 +202,133 @@ void testAWrittenStateLeavesItsSlot(ResidentDecoder &decoder) {
   decoder.end(request.id);
 }
 
+class Events final : public engine::EngineEventSink {
+public:
+  void batchCompleted(WorkKind, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, double, double) override {}
+  void started(uint64_t, const engine::StartFound &found, uint32_t) override { start = found; }
+  void tokens(uint64_t, std::span<const uint32_t> values) override {
+    text.insert(text.end(), values.begin(), values.end());
+  }
+  void maskRequested(const ModelMaskRequest &) override {}
+  void pixelsRequested(uint64_t, std::span<const uint32_t>) override {}
+  void completed(uint64_t, engine::EngineFinishReason, bool, uint32_t, uint32_t, uint32_t,
+                 std::span<const float> scores, const engine::SpeculativeCounts &) override {
+    logits.assign(scores.begin(), scores.end());
+    done = true;
+  }
+  void failed(uint64_t, engine::LaneOutcome, std::string message, uint32_t, engine::CapacityShortfall) override {
+    throw std::runtime_error("a request failed: " + message);
+  }
+
+  engine::StartFound start;
+  std::vector<uint32_t> text;
+  std::vector<float> logits;
+  bool done = false;
+};
+
+// The target behind the engine and its cache as serveResident builds them.
+class Served final {
+public:
+  Served(metal::MetalBackend &backend, ResidentDecoder &decoder, const engine::RuntimeResourcesConfig &config)
+      : governor_(backend, uint64_t{24} << 30, 1, 1, engine::queryHostMemory, 0),
+        cache_(config, decoder, std::make_shared<model::SsdReaders>(4)),
+        engine_(engineConfig(governor_), cache_.cache(), decoder, events_) {}
+
+  // Greedy tokens of the prompt, or with none asked for its last logits.
+  Events run(const std::vector<uint32_t> &prompt, uint32_t tokens) {
+    engine::EngineRequest request;
+    request.id = ++last_;
+    request.prompt = prompt;
+    request.maxNewTokens = tokens;
+    request.flags = RequestIgnoreEndOfSequence;
+    if (!tokens) request.scoreTokens = scored();
+    request.deadlineMilliseconds = awakeMilliseconds() + 60'000.0;
+    events_ = {};
+    engine_.submit(std::move(request));
+    while (!events_.done || !engine_.idle())
+      if (!engine_.tick(awakeMilliseconds())) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    return events_;
+  }
+  // Memory runs short until nothing the cache can give up is in it.
+  void emptyMemory() {
+    auto &cache = cache_.cache();
+    for (uint32_t still = 0; still < 50;) {
+      const bool state = test::stateStep(cache).gave(), page = test::evictStep(cache).gave();
+      const bool freed = cache.pollTransfers() || state || page;
+      still = freed ? 0 : still + 1;
+      if (!freed) std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    require(!cache.snapshot().pool.pagesPrefix, "the cache keeps pages in memory");
+  }
+  // The idle release, the control passes after it and the next request's
+  // restore: all the K/V memory goes, whatever still had to be written.
+  void releaseIdle(ResidentDecoder &decoder) {
+    auto &memory = decoder.weightMemory();
+    memory.release();
+    while (cache_.drainReleased())
+      if (!cache_.cache().pollTransfers()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    require(!cache_.cache().snapshot().pool.allocatedBytes, "an idle release left K/V in memory");
+    while (!memory.restore(metal::admittedWithin))
+      while (memory.writing()) std::this_thread::yield();
+  }
+  engine::ResidentCache &cache() { return cache_; }
+
+private:
+  static engine::EngineConfig engineConfig(engine::MemoryGovernor &governor) {
+    engine::EngineConfig config;
+    config.maxContext = kContext;
+    config.vocabularySize = ResidentDecoder::vocabulary;
+    config.prefillCheckpointTokens = 0;
+    engine::connectToGovernor(config, governor);
+    return config;
+  }
+
+  engine::MemoryGovernor governor_;
+  engine::ResidentCache cache_;
+  Events events_;
+  engine::Engine engine_;
+  uint64_t last_ = 0;
+};
+
+engine::RuntimeResourcesConfig cacheConfig(uint64_t diskBytes) {
+  engine::RuntimeResourcesConfig config;
+  config.cacheDisk = {.bytes = diskBytes};
+  config.diskVolume = [](const std::filesystem::path &) {
+    return std::optional(engine::DiskVolume{"/", uint64_t{1} << 40, uint64_t{2} << 40, true});
+  };
+  return config;
+}
+
+// A conversation whose K/V and state left memory, as it ran short or in an
+// idle release, comes back from the SSD: the same logits, bit for bit, and the same text, where without a quota the
+// prompt is read again from its start.
+void testConversationsComeBackFromTheSsd(metal::MetalBackend &backend, ResidentDecoder &decoder) {
+  // One token past whole pages, where the replay point lies: the cold run
+  // ends a command there too, so both take the same chunks.
+  constexpr uint32_t point = 7 * kv::kPageTokens;
+  for (const uint64_t quota : {uint64_t{0}, uint64_t{1} << 30}) {
+    Served served(backend, decoder, cacheConfig(quota));
+    for (const auto [tokens, idle] : {std::pair(0u, false), std::pair(24u, false), std::pair(0u, true), std::pair(24u, true)}) {
+      const auto prompt = promptOf(point + 1, 5 + tokens + (idle ? 50 : 0));
+      const Events cold = served.run(prompt, tokens);
+      require(!cold.start.matchedPromptTokens, "a new prompt was found in the cache");
+      const Events warm = served.run(prompt, tokens);
+      require(warm.start.matchedPromptTokens == point && warm.start.stateSource == engine::StateSource::Memory,
+              "a conversation in memory was not found");
+      if (idle) served.releaseIdle(decoder);
+      else served.emptyMemory();
+      const Events back = served.run(prompt, tokens);
+      require(back.start.matchedPromptTokens == (quota ? point : 0) &&
+                  back.start.stateSource == (quota ? engine::StateSource::Disk : engine::StateSource::None),
+              "a conversation that left memory did not come back as the quota says");
+      for (const Events *run : {&warm, &back})
+        require(run->text == cold.text && run->logits.size() == cold.logits.size() &&
+                    !std::memcmp(run->logits.data(), cold.logits.data(), cold.logits.size() * sizeof(float)),
+                "a resumed prompt differs from a cold one");
+    }
+  }
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -204,6 +338,7 @@ int main(int argc, char **argv) {
     const auto floor = ResidentDecoder::minimumExpertMemoryBytes();
     ResidentDecoder decoder(backend, std::filesystem::path(argv[2]) / "target", kContext, 0, kLanes, true,
                             {floor, floor});
+    testConversationsComeBackFromTheSsd(backend, decoder);
     static_cast<void>(decoder.allocateExtent(0, kv::PageForm::Full));
     decoder.keepStatesIn(std::make_shared<model::SlotFile>(
         model::SlotFile::slotBytesFor(decoder.stateBytes()), std::make_shared<model::DiskBudget>(uint64_t{1} << 30)));

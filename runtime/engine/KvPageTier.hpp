@@ -49,8 +49,9 @@ namespace splash::engine {
 // The tier reaches its pages as SlotFormat's page functions do, with their
 // layout() and each page's form(page): Pages is kv::PageStorage for the
 // pool's extents (KvPageTier), and host memory where tests run the tier
-// under the sanitizers.
-template <class Pages> class BasicKvPageTier final : public KvTier {
+// under the sanitizers. Format is SlotFormat but for pages that have no
+// kv::Layout (engine::ResidentPages).
+template <class Pages, class Format = kv::SlotFormat> class BasicKvPageTier final : public KvTier {
 public:
   // A part's slot, which is also the copy reads of spilled K/V reach
   // (model::KvCopy).
@@ -91,7 +92,7 @@ public:
 
   // `files` holds a file for each of the layout's components
   // (kv::Layout::components), base first.
-  BasicKvPageTier(Pages &pages, kv::SlotFormat format, std::vector<std::shared_ptr<model::SlotFile>> files,
+  BasicKvPageTier(Pages &pages, Format format, std::vector<std::shared_ptr<model::SlotFile>> files,
                   std::shared_ptr<model::SsdReaders> readers, uint32_t writes = kWrites);
   // How the tier lays a block out in its slots, as a persistent cache's
   // namespace names it (persistentCacheNamespace's kv line): empty for a
@@ -183,7 +184,7 @@ private:
   [[nodiscard]] uint32_t share(WriteClass write) const noexcept;
 
   Pages &pages_;
-  const kv::SlotFormat format_;
+  const Format format_;
   std::vector<std::shared_ptr<model::SlotFile>> files_;
   std::shared_ptr<model::SsdReaders> readers_;
   uint32_t writeLimit_;
@@ -200,10 +201,10 @@ private:
 using KvPageTier = BasicKvPageTier<kv::PageStorage>;
 extern template class BasicKvPageTier<kv::PageStorage>;
 
-template <class Pages>
-BasicKvPageTier<Pages>::BasicKvPageTier(Pages &pages, kv::SlotFormat format,
-                                        std::vector<std::shared_ptr<model::SlotFile>> files,
-                                        std::shared_ptr<model::SsdReaders> readers, uint32_t writes)
+template <class Pages, class Format>
+BasicKvPageTier<Pages, Format>::BasicKvPageTier(Pages &pages, Format format,
+                                                std::vector<std::shared_ptr<model::SlotFile>> files,
+                                                std::shared_ptr<model::SsdReaders> readers, uint32_t writes)
     : pages_(pages), format_(std::move(format)), files_(std::move(files)), readers_(std::move(readers)),
       writeLimit_(writes) {
   if (files_.size() != static_cast<size_t>(std::popcount(components())) ||
@@ -221,7 +222,7 @@ BasicKvPageTier<Pages>::BasicKvPageTier(Pages &pages, kv::SlotFormat format,
 // readers must be done with every page first. Nothing will read the slots a
 // cancelled write leaves behind, nor the pages an unread restore leaves,
 // because the tier that maps pages to them is going away too.
-template <class Pages> BasicKvPageTier<Pages>::~BasicKvPageTier() {
+template <class Pages, class Format> BasicKvPageTier<Pages, Format>::~BasicKvPageTier() {
   for (const Write &write : writes_)
     for (const auto &io : write.io)
       if (io) io->drain();
@@ -229,8 +230,8 @@ template <class Pages> BasicKvPageTier<Pages>::~BasicKvPageTier() {
     readers_->stop(*batch.batch);
 }
 
-template <class Pages>
-std::string_view BasicKvPageTier<Pages>::slotFormatToken(const kv::Layout &layout) noexcept {
+template <class Pages, class Format>
+std::string_view BasicKvPageTier<Pages, Format>::slotFormatToken(const kv::Layout &layout) noexcept {
   // kv::SlotFormat's version 1, the block records of a spillable layout; a
   // windowed layout's base and window parts in two files.
   if (layout.spillable())
@@ -238,17 +239,17 @@ std::string_view BasicKvPageTier<Pages>::slotFormatToken(const kv::Layout &layou
   return layout.components() != kv::componentBit(kv::Component::Base) ? " slots base-window-parts-v1" : "";
 }
 
-template <class Pages>
-std::shared_ptr<typename BasicKvPageTier<Pages>::DiskSlot>
-BasicKvPageTier<Pages>::diskSlot(const std::shared_ptr<KvDiskSlot> &slot) {
+template <class Pages, class Format>
+std::shared_ptr<typename BasicKvPageTier<Pages, Format>::DiskSlot>
+BasicKvPageTier<Pages, Format>::diskSlot(const std::shared_ptr<KvDiskSlot> &slot) {
   auto disk = std::dynamic_pointer_cast<DiskSlot>(slot);
   if (!disk)
     throw std::invalid_argument("KV disk slot belongs to another tier");
   return disk;
 }
 
-template <class Pages>
-void BasicKvPageTier<Pages>::requireParts(const DiskSlot &copy, kv::Components parts,
+template <class Pages, class Format>
+void BasicKvPageTier<Pages, Format>::requireParts(const DiskSlot &copy, kv::Components parts,
                                           KvDiskSlot::Presence presence) const {
   bool held = parts && !(parts & ~components());
   for (const kv::Component part : kv::kAllComponents)
@@ -257,7 +258,7 @@ void BasicKvPageTier<Pages>::requireParts(const DiskSlot &copy, kv::Components p
     throw std::logic_error("a KV copy's parts are not as the tier's call needs them");
 }
 
-template <class Pages> uint64_t BasicKvPageTier<Pages>::slotBytes(kv::Components parts) const {
+template <class Pages, class Format> uint64_t BasicKvPageTier<Pages, Format>::slotBytes(kv::Components parts) const {
   uint64_t bytes = 0;
   for (const kv::Component part : kv::kAllComponents)
     if (parts & components() & kv::componentBit(part))
@@ -265,12 +266,12 @@ template <class Pages> uint64_t BasicKvPageTier<Pages>::slotBytes(kv::Components
   return bytes;
 }
 
-template <class Pages> bool BasicKvPageTier<Pages>::writable() const noexcept {
+template <class Pages, class Format> bool BasicKvPageTier<Pages, Format>::writable() const noexcept {
   return std::ranges::all_of(files_, [](const auto &file) { return file->writable(); });
 }
 
-template <class Pages>
-void BasicKvPageTier<Pages>::label(const std::shared_ptr<KvDiskSlot> &copy, kv::Components parts,
+template <class Pages, class Format>
+void BasicKvPageTier<Pages, Format>::label(const std::shared_ptr<KvDiskSlot> &copy, kv::Components parts,
                                    std::vector<std::byte> label) {
   const std::shared_ptr<DiskSlot> disk = diskSlot(copy);
   requireParts(*disk, parts, KvDiskSlot::Presence::Writing);
@@ -279,8 +280,8 @@ void BasicKvPageTier<Pages>::label(const std::shared_ptr<KvDiskSlot> &copy, kv::
       file(part).label(disk->slots[static_cast<size_t>(part)]->slot, label);
 }
 
-template <class Pages>
-std::shared_ptr<KvDiskSlot> BasicKvPageTier<Pages>::adopt(const model::SlotRecord &record, kv::Component part,
+template <class Pages, class Format>
+std::shared_ptr<KvDiskSlot> BasicKvPageTier<Pages, Format>::adopt(const model::SlotRecord &record, kv::Component part,
                                                           std::shared_ptr<KvDiskSlot> into) {
   std::shared_ptr<DiskSlot> copy = into ? diskSlot(into) : std::make_shared<DiskSlot>();
   requireParts(*copy, kv::componentBit(part), KvDiskSlot::Presence::None);
@@ -290,7 +291,7 @@ std::shared_ptr<KvDiskSlot> BasicKvPageTier<Pages>::adopt(const model::SlotRecor
   return copy;
 }
 
-template <class Pages> uint32_t BasicKvPageTier<Pages>::share(WriteClass write) const noexcept {
+template <class Pages, class Format> uint32_t BasicKvPageTier<Pages, Format>::share(WriteClass write) const noexcept {
   switch (write) {
   case WriteClass::Reclaim: return writeLimit_;
   case WriteClass::Persist: return std::max(1u, writeLimit_ / 4);
@@ -299,14 +300,15 @@ template <class Pages> uint32_t BasicKvPageTier<Pages>::share(WriteClass write) 
   return 0;
 }
 
-template <class Pages> bool BasicKvPageTier<Pages>::canDemote(WriteClass write) const noexcept {
+template <class Pages, class Format> bool BasicKvPageTier<Pages, Format>::canDemote(WriteClass write) const noexcept {
   return writes_.size() < writeLimit_ && classWrites_[static_cast<size_t>(write)] < share(write) &&
          writable();
 }
 
-template <class Pages>
-std::shared_ptr<KvDiskSlot> BasicKvPageTier<Pages>::acquireSlot(kv::Components parts, model::DiskBudget::Draw draw,
-                                                                std::shared_ptr<KvDiskSlot> into) {
+template <class Pages, class Format>
+std::shared_ptr<KvDiskSlot> BasicKvPageTier<Pages, Format>::acquireSlot(kv::Components parts,
+                                                                        model::DiskBudget::Draw draw,
+                                                                        std::shared_ptr<KvDiskSlot> into) {
   const std::shared_ptr<DiskSlot> copy = into ? diskSlot(into) : std::make_shared<DiskSlot>();
   requireParts(*copy, parts, KvDiskSlot::Presence::None);
   // All or none: a part whose file has no room gives back those taken.
@@ -328,8 +330,8 @@ std::shared_ptr<KvDiskSlot> BasicKvPageTier<Pages>::acquireSlot(kv::Components p
   return copy;
 }
 
-template <class Pages>
-std::unique_ptr<KvTransfer> BasicKvPageTier<Pages>::demote(std::span<const uint32_t> pages,
+template <class Pages, class Format>
+std::unique_ptr<KvTransfer> BasicKvPageTier<Pages, Format>::demote(std::span<const uint32_t> pages,
                                                            const std::shared_ptr<KvDiskSlot> &copy,
                                                            kv::Components parts, WriteClass write,
                                                            std::function<void()> completion) {
@@ -372,8 +374,8 @@ std::unique_ptr<KvTransfer> BasicKvPageTier<Pages>::demote(std::span<const uint3
   return ticket;
 }
 
-template <class Pages>
-std::unique_ptr<KvTransfer> BasicKvPageTier<Pages>::restore(const std::shared_ptr<KvDiskSlot> &copy,
+template <class Pages, class Format>
+std::unique_ptr<KvTransfer> BasicKvPageTier<Pages, Format>::restore(const std::shared_ptr<KvDiskSlot> &copy,
                                                             kv::Components parts, std::span<const uint32_t> pages,
                                                             std::function<void()> completion) {
   if (!canRestore())
@@ -391,8 +393,8 @@ std::unique_ptr<KvTransfer> BasicKvPageTier<Pages>::restore(const std::shared_pt
   return ticket;
 }
 
-template <class Pages>
-void BasicKvPageTier<Pages>::giveUp(const std::shared_ptr<KvDiskSlot> &copy, kv::Components parts) {
+template <class Pages, class Format>
+void BasicKvPageTier<Pages, Format>::giveUp(const std::shared_ptr<KvDiskSlot> &copy, kv::Components parts) {
   const std::shared_ptr<DiskSlot> disk = diskSlot(copy);
   if (!parts || parts & ~disk->parts() ||
       std::ranges::any_of(writes_, [&](const Write &other) { return other.copy == disk && other.parts & parts; }))
@@ -402,7 +404,7 @@ void BasicKvPageTier<Pages>::giveUp(const std::shared_ptr<KvDiskSlot> &copy, kv:
       disk->slots[static_cast<size_t>(part)].reset();
 }
 
-template <class Pages> void BasicKvPageTier<Pages>::submitRestores() {
+template <class Pages, class Format> void BasicKvPageTier<Pages, Format>::submitRestores() {
   // Index restores read a few KiB each, on every reader; a whole restore
   // reads a slot, so fewer of them run at once and their memory stays
   // within kWholeRestoreReaders slots.
@@ -438,7 +440,7 @@ template <class Pages> void BasicKvPageTier<Pages>::submitRestores() {
   }
 }
 
-template <class Pages> void BasicKvPageTier<Pages>::read(const Restore &restore) const {
+template <class Pages, class Format> void BasicKvPageTier<Pages, Format>::read(const Restore &restore) const {
   // The extents of the pages a restore fills stay while it is in flight,
   // and their memory is found beside the engine thread's changes to other
   // extents. A window part's read also finds the spans of its block's base
@@ -470,7 +472,7 @@ template <class Pages> void BasicKvPageTier<Pages>::read(const Restore &restore)
   }
 }
 
-template <class Pages> void BasicKvPageTier<Pages>::poll() {
+template <class Pages, class Format> void BasicKvPageTier<Pages, Format>::poll() {
   // A block's write ends once each of its parts' IO has: each part that
   // landed is present, and the write succeeds once every one did.
   for (size_t index = 0; index < writes_.size();) {

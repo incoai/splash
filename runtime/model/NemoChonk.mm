@@ -1964,6 +1964,7 @@ struct NemoChonk::Impl final {
         opts.elasticChunkBytes = 512ULL << 20;
         opts.prefillLayers = targetMoELayers;
         opts.fileCache = expertStreaming.fileCache;
+        opts.readers = expertStreaming.readers;
         opts.checkSources = [src = source] { src->checkUnchanged(); };
         expertStore = std::make_shared<LatentExpertStore>(backend, std::move(streamSources), source, std::move(opts));
         for (auto &l : weights.layers)
@@ -2008,6 +2009,7 @@ struct NemoChonk::Impl final {
         opts.elasticChunkBytes = 512ULL << 20;
         opts.prefillLayers = targetMoELayers;
         opts.fileCache = expertStreaming.fileCache;
+        opts.readers = expertStreaming.readers;
         opts.checkSources = [owner] {
           owner->target->checkUnchanged();
           if (owner->mtp) owner->mtp->checkUnchanged();
@@ -4096,6 +4098,15 @@ std::vector<std::span<std::byte>> NemoChonk::pageSpans(uint32_t page) const {
       spans.emplace_back(static_cast<std::byte *>(buffer.contents()) + page * bytes, bytes);
     }
   return spans;
+}
+
+uint64_t NemoChonk::pageSpanBytes() const noexcept {
+  uint64_t bytes = 0;
+  for (const auto &layer : impl_->history)
+    for (const auto &buffer :
+         {layer.keys, layer.keyScales, layer.values, layer.valueScales, layer.index, layer.indexScales})
+      bytes += buffer.sizeBytes() / impl_->poolPages;
+  return bytes;
 }
 
 void NemoChonk::copyPage(uint32_t from, uint32_t to) {

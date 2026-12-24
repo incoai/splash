@@ -1352,10 +1352,12 @@ def check_serve_arguments(parser, args):
         )
 
 
-# The resident target loads the published weights and keeps all KV in memory.
+# What the resident target serves with where the command line sets nothing:
+# its SSD cache is asked for with a size.
+RESIDENT_DEFAULTS = {"--max-cache-disk": 0}
+# The resident target loads the published weights and has one KV layout.
 # None means the option has no effect on this layout.
 RESIDENT_OPTIONS: dict[str, int | str | None] = {
-    "--max-cache-disk": 0,
     "--kv-format": "bf16",
     "--activations": "bf16",
     "--verify-rows": "all",
@@ -1363,8 +1365,6 @@ RESIDENT_OPTIONS: dict[str, int | str | None] = {
     "--chat-template-file": None,
     "--persistent-cache": None,
     "--cache-dir": None,
-    "--max-cache-disk-writes": None,
-    "--cache-history-spacing": None,
     "--sparse-kv-memory": None,
     "--ple-memory": None,
     "--ple-file-cache": None,

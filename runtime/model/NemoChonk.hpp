@@ -22,6 +22,7 @@ struct ModelRequest;
 
 namespace splash::model {
 
+class SsdReaders;
 class WeightMemory;
 
 struct NemoDraftOptions final {
@@ -53,6 +54,9 @@ struct NemoExpertStreaming final {
   uint64_t floorBytes = 0;
   // Retain demand decode reads in OS file cache outside memoryBytes (--expert-file-cache).
   bool fileCache = false;
+  // The threads that read the experts: the engine's, beside whose urgent
+  // reads the SSD cache's writes hold back; the store's own without them.
+  std::shared_ptr<SsdReaders> readers{};
 };
 
 struct NemoLaneSubmit final {
@@ -153,6 +157,8 @@ public:
   // A page's K/V and index keys in every sparse layer, the predictor's last:
   // all a page holds, in one order for every page.
   [[nodiscard]] std::vector<std::span<std::byte>> pageSpans(uint32_t page) const;
+  // Their bytes, also while the K/V history is released.
+  [[nodiscard]] uint64_t pageSpanBytes() const noexcept;
   void copyPage(uint32_t from, uint32_t to);
   void clearPage(uint32_t page);
   [[nodiscard]] std::span<const float> append(std::span<const uint32_t> tokens);

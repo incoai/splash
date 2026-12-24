@@ -1513,6 +1513,11 @@ class OptionError(Exception):
 def _resident_options(args):
     """Match the fixed layout of the resident target before spawning it."""
     for option in serve_options.SERVE_OPTIONS:
+        if (
+            option.flag in serve_options.RESIDENT_DEFAULTS
+            and getattr(args, option.dest) == option.default()
+        ):
+            setattr(args, option.dest, serve_options.RESIDENT_DEFAULTS[option.flag])
         if option.flag not in serve_options.RESIDENT_OPTIONS:
             continue
         required = serve_options.RESIDENT_OPTIONS[option.flag]

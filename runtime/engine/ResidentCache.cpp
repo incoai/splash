@@ -1,0 +1,101 @@
+#include "engine/ResidentCache.hpp"
+
+#include "StderrLine.hpp"
+#include "engine/DiskLabels.hpp"
+
+#include <algorithm>
+#include <stdexcept>
+#include <utility>
+
+namespace splash::engine {
+namespace {
+
+DiskTier openTier(const RuntimeResourcesConfig &config, const model::ResidentDecoder &target,
+                  const ResidentPageFormat &format, const std::shared_ptr<model::SsdReaders> &readers) {
+  const uint64_t quota = config.cacheDisk.automatic ? kAutomaticCacheDiskBytes : config.cacheDisk.bytes;
+  if (!quota) return {};
+  const uint64_t stateBytes = target.stateBytes();
+  if (quota < model::SlotFile::slotBytesFor(stateBytes)) {
+    DiskTier off;
+    off.offReason = "its quota holds no state of " + std::to_string(stateBytes >> 20) + " MiB";
+    logLine("SSD cache off: ", off.offReason, ".");
+    return off;
+  }
+  const model::SlotFile::Options options{.deferWrites = readers->criticalBusyProbe()};
+  return openDiskTier(config, {}, quota,
+                      {{model::SlotFile::slotBytesFor(format.payloadBytes(kv::Component::Base)), options}},
+                      kvSlotLabelBytes(false), stateBytes, options, false, readers);
+}
+
+} // namespace
+
+ResidentPages::ResidentPages(const model::ResidentDecoder &decoder)
+    : target(decoder), held{decoder.pageSpanBytes()} {}
+
+std::vector<std::span<const std::byte>> ResidentPageFormat::transferSpans(const ResidentPages &pages,
+                                                                          std::span<const uint32_t> block,
+                                                                          kv::Component) const {
+  const auto spans = pages.target.pageSpans(block.front());
+  return {spans.begin(), spans.end()};
+}
+
+void ResidentPageFormat::scatterPage(std::span<const std::byte> payload, const ResidentPages &pages,
+                                     std::span<const uint32_t> block, kv::Component) const {
+  if (payload.size() != layout_.pageBytes) throw std::invalid_argument("a KV slot's payload has another size");
+  for (const auto span : pages.target.pageSpans(block.front())) {
+    std::copy_n(payload.begin(), span.size(), span.begin());
+    payload = payload.subspan(span.size());
+  }
+}
+
+ResidentCache::ResidentCache(const RuntimeResourcesConfig &config, model::ResidentDecoder &target,
+                             std::shared_ptr<model::SsdReaders> readers)
+    : target_(target), pages_(target),
+      disk_(openTier(config, target, ResidentPageFormat(pages_.layout()), readers)),
+      tier_(disk_.kv.empty() ? nullptr
+                             : std::make_unique<Tier>(pages_, ResidentPageFormat(pages_.layout()), disk_.kv,
+                                                      std::move(readers))),
+      pool_(target, target.pageCount()), cache_(pool_, tier_.get(), disk_.budget) {
+  target_.keepStatesIn(disk_.states);
+  cache_.sparseHistory(config.cacheHistorySpacingTokens);
+  if (DiskSpace *space = disk_.space.get())
+    cache_.setDiskMeasure([space] { space->measure(); }, [space] { return space->fullReportWaits(); });
+  if (!disk_.offReason.empty()) cache_.setDiskOff(disk_.offReason);
+  target_.setKvMemory(&kvMemory_);
+}
+
+ResidentCache::~ResidentCache() {
+  target_.setKvMemory(nullptr);
+  target_.keepStatesIn(nullptr);
+}
+
+void ResidentCache::KvMemory::release() {
+  cache_.setWantedChains({});
+  const uint64_t bytes = pool_.allocatedBytes();
+  if (!bytes) return;
+  VictimQuery query;
+  query.need.bytes = query.lackingBytes = bytes;
+  query.rights.units = query.rights.inUse = query.rights.waitsForWrites = true;
+  query.rights.certainReuse = TakeRights::CertainReuse::All;
+  query.rights.reserves = TakeRights::Reserves::NextExtent;
+  while (const auto victim = cache_.peek(query, nullptr))
+    if (!cache_.take(query, *victim).gave()) break;
+  static_cast<void>(cache_.releaseEmptyExtents(false));
+}
+
+bool ResidentCache::drainReleased() {
+  if (!kvMemory_.released()) kvMemory_.release();
+  return !kvMemory_.released() && (cache_.writesInFlight() || cache_.transfersInFlight());
+}
+
+bool ResidentCache::KvMemory::restore(const metal::AllocationAdmission &) {
+  // The target admits the memory itself (ResidentDecoder::allocateExtent).
+  const metal::AllocationResult restored = pool_.fillRunway(kv::PageForm::Full);
+  if (!restored)
+    throw metal::MetalAllocationError(
+        "unable to restore KV history: " + std::string(metal::allocationFailureName(restored.failure)),
+        restored.failure);
+  return true;
+}
+
+} // namespace splash::engine

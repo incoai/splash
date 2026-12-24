@@ -8,6 +8,7 @@
 #include "engine/Json.hpp"
 #include "engine/MemoryPlan.hpp"
 #include "engine/NativeArguments.hpp"
+#include "engine/ResidentCache.hpp"
 #include "model/ModelDescriptor.hpp"
 
 #include <IOKit/pwr_mgt/IOPMLib.h>
@@ -379,6 +380,9 @@ int serveResident(engine::RuntimeBootstrapConfig config, engine::FdTransport &tr
       }
       break;
   }
+  // One pool reads the streamed experts and the SSD cache.
+  const auto readers = std::make_shared<model::SsdReaders>(model::kSsdReaders);
+  expertStreaming.readers = readers;
   const ClaimId claim = governor.ledger().open({.cls = ClaimClass::Floor});
   {
     MemoryGovernor::Scope start(governor, claim);
@@ -401,52 +405,7 @@ int serveResident(engine::RuntimeBootstrapConfig config, engine::FdTransport &tr
   }
   governor.ledger().close(claim);
   for (model::ElasticPool *elastic : target->pools()) governor.ledger().addPool(*elastic);
-  KvPool pool(*target, target->pageCount());
-  Cache cache(pool, nullptr, {});
-  class ResidentKvMemory final : public model::WeightMemory {
-  public:
-    ResidentKvMemory(KvPool &pool, Cache &cache) noexcept : pool_(pool), cache_(cache) {}
-
-    [[nodiscard]] bool released() const noexcept override {
-      return pool_.allocatedExtents(kv::PageForm::Full) == 0;
-    }
-
-    void release() override {
-      cache_.setWantedChains({});
-      const uint64_t targetBytes = pool_.allocatedBytes();
-      if (!targetBytes) return;
-      VictimQuery query;
-      query.need.bytes = targetBytes;
-      query.lackingBytes = targetBytes;
-      query.rights.units = true;
-      query.rights.inUse = true;
-      query.rights.certainReuse = TakeRights::CertainReuse::All;
-      query.rights.reserves = TakeRights::Reserves::NextExtent;
-      while (const auto victim = cache_.peek(query, nullptr)) {
-        if (!cache_.take(query, *victim).gave()) break;
-      }
-      static_cast<void>(cache_.releaseEmptyExtents(false));
-    }
-
-    [[nodiscard]] bool restore(const metal::AllocationAdmission &) override {
-      const metal::AllocationResult restored = pool_.fillRunway(kv::PageForm::Full);
-      if (!restored)
-        throw metal::MetalAllocationError(
-            "unable to restore KV history: " + std::string(metal::allocationFailureName(restored.failure)),
-            restored.failure);
-      return true;
-    }
-
-  private:
-    KvPool &pool_;
-    Cache &cache_;
-  };
-  ResidentKvMemory kvMemory(pool, cache);
-  target->setKvMemory(&kvMemory);
-  struct KvMemoryGuard final {
-    ResidentModel &target;
-    ~KvMemoryGuard() { target.setKvMemory(nullptr); }
-  } kvMemoryGuard{*target};
+  ResidentCache resident(resources, *target, readers);
   core.prefillCheckpointTokens = 0;
   core.vocabularySize = ResidentModel::vocabulary;
   core.weights = WeightResidencyConfig{&target->weightMemory(), admit, resources.idleReleaseSeconds * 1000};
@@ -455,7 +414,7 @@ int serveResident(engine::RuntimeBootstrapConfig config, engine::FdTransport &tr
   limits.imagePatchPixels = core.imagePatchPixels;
   limits.imageRowSeparators = ResidentModel::imageRowSeparators;
   limits.maxPromptTokens = limits.maxLogicalOutputTokens = context;
-  NativeRuntime loop(config.nativeLoop, cache, *target, transport.outputSink(), limits);
+  NativeRuntime loop(config.nativeLoop, resident.cache(), *target, transport.outputSink(), limits);
   MemoryControl control(governor, backend, loop);
   loop.serveStatus([&] {
     const bool healthy = backend.healthy();
@@ -476,8 +435,12 @@ int serveResident(engine::RuntimeBootstrapConfig config, engine::FdTransport &tr
   target->preparePipelines();
   governor.growToTargets(loop.monotonicMilliseconds(), resources.memoryPressure());
   backend.beginServing();
-  transport.setControlHandler([&] { return control.run(resources.memoryPressure()); });
-  loop.announceReady({.maxConcurrentRequests = lanes, .maxContextTokens = context, .vision = core.maxImagePatches != 0,
+  transport.setControlHandler([&] {
+    const bool again = control.run(resources.memoryPressure());
+    const auto weights = loop.weightsSnapshot();
+    return (weights.released && !weights.restoring && resident.drainReleased()) || again;
+  });
+  loop.announceReady({.maxConcurrentRequests = lanes,.maxContextTokens = context, .vision = core.maxImagePatches != 0,
                       .vocabularySize = core.vocabularySize, .stopTokens = {2}, .maskRows = 1});
   const auto exit = transport.run(loop);
   if (!loop.engineHealthy()) writeStderrLine("error: " + loop.engineFailure());
