@@ -159,6 +159,11 @@ OWN: tuple[tuple[str, str, str], ...] = (
         "a threadgroup rewrites its own stream of its rows",
     ),
     (
+        "hyper_connection_combine_norm_table16_*",
+        "streams",
+        "a thread rewrites its own two values",
+    ),
+    (
         "moe_expert_gguf_*_chained*",
         "tile_count (fenced)",
         "the count is an earlier dispatch's, and what follows it atomics",

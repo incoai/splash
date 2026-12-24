@@ -35,6 +35,10 @@ inline constexpr uint32_t gguf_fragment_simdgroups(uint32_t rows) {
 #define GGUF_DECODE_FLOAT32 3u
 #define GGUF_DECODE_HYPER_MIX 4u
 #define GGUF_DECODE_HYPER_LOW_TABLE 5u
+// What the hyper-connection mix's register tile does besides (GgufDecodeParams::flags): writes the next plan's table,
+// and scales the streams' rows, which the low step left unscaled.
+#define GGUF_MIX_TABLE 1u
+#define GGUF_MIX_SCALES 2u
 // The hyper-connection mix's register tile: a stream's columns a threadgroup, in two simdgroups a stream.
 #define GGUF_REGISTER_MIX_COLUMNS 32u
 #define GGUF_REGISTER_MIX_THREADS 256u
@@ -257,7 +261,7 @@ struct GgufDecodeParams {
   uint32_t splits;      // K partitions; 1 = no cross-threadgroup reduction
   uint32_t out_stride;  // columns of a destination row
   uint32_t out_offset;  // first destination column of the tensor
-  uint32_t next_table;  // the hyper-connection mix (_u): 1 = it also writes the next plan's table
+  uint32_t flags;       // the hyper-connection mix (_u): GGUF_MIX_*; its scaling low step (_n): 1 = the mix injects
 };
 static_assert(sizeof(GgufDecodeParams) == 20, "GGUF decode parameters are 20 bytes on both sides");
 

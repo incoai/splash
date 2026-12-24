@@ -703,14 +703,26 @@ void Linear::addGgufRegister(metal::CommandGraph &graph, const LinearBuffers &b,
     if (b.nextTable) requireTableScratch({b.nextTable, b.nextSums, {}, {}}, plan.input(), hidden, w.rows);
     graph.add(std::string("gguf_decode_sg_") + s.name() + suffix + "_u",
               {b.scratch.input, b.scratch.sums, s.plane0, s.plane1Slot(), s.meta, b.output, partials, counters, b.residual,
-               b.nextTable ? b.nextTable : b.output, b.nextTable ? b.nextSums : b.output},
-              GgufDecodeParams{k, 1, n, 0, b.nextTable ? 1u : 0u},
+               b.nextTable ? b.nextTable : b.output, b.nextTable ? b.nextSums : b.output,
+               b.hyper.scales ? b.hyper.scales : b.output},
+              GgufDecodeParams{k, 1, n, 0,
+                               (b.nextTable ? GGUF_MIX_TABLE : 0u) | (b.hyper.scales ? GGUF_MIX_SCALES : 0u)},
               {hidden / GGUF_REGISTER_MIX_COLUMNS, 1, 1}, {GGUF_REGISTER_MIX_THREADS, 1, 1});
     return;
   }
   if (w.epilogue == LinearEpilogue::HyperLow) {
     requireTableScratch({b.nextTable, b.nextSums, {}, {}}, plan.input(), n, w.rows);
-    tensor(segments.front(), epilogueSuffix(w.epilogue), b.nextTable, b.nextSums);
+    const QuantizedSegment &s = segments.front();
+    if (!b.hyper.parts) {
+      tensor(s, epilogueSuffix(w.epilogue), b.nextTable, b.nextSums);
+      return;
+    }
+    if (!scalesHyperLow(plan, p)) throw std::invalid_argument("the low step's partitions span a mix's streams");
+    graph.add(std::string("gguf_decode_sg_") + s.name() + suffix + "_n",
+              {b.scratch.input, b.scratch.sums, s.plane0, s.plane1Slot(), s.meta, b.nextTable, b.nextSums, partials,
+               counters, b.hyper.parts, b.hyper.scales, b.hyper.weights ? b.hyper.weights : b.hyper.scales},
+              GgufDecodeParams{k, config.splits, n, 0, b.hyper.weights ? 1u : 0u},
+              {n / GGUF_TILE_COLUMNS, config.splits, 1}, {GGUF_REGISTER_THREADS, 1, 1});
     return;
   }
   if (segments.size() == 1) {
@@ -934,6 +946,13 @@ bool Linear::takesHyperLow(const LinearPlan &plan, const Projection &p, LinearIn
   return (tile == LinearTile::GgufColumn || tile == LinearTile::GgufMatrix) &&
          plan.destination() == FloatOutput::BFloat16 &&
          std::none_of(segments.begin(), segments.end(), [](const QuantizedSegment &s) { return s.isFloat(); });
+}
+
+bool Linear::scalesHyperLow(const LinearPlan &plan, const Projection &p) noexcept {
+  constexpr uint32_t streams = HYPER_CONNECTION_MAXIMUM_STREAMS;
+  return plan.configuration().splits % streams == 0 && takesHyperLow(plan, p, LinearInput::Table16) &&
+         plan.configuration().tile == LinearTile::GgufRegister &&
+         p.inputSize % (streams * quant_register_unit(p.blocks().segments.front().formatId)) == 0;
 }
 
 std::optional<LinearPlan> Linear::hyperMixPlan(const Projection &up, uint32_t rows, LinearInput next) const {

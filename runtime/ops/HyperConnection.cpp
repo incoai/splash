@@ -117,6 +117,39 @@ void HyperConnection::addNorm(metal::CommandGraph &graph, metal::MetalBuffer str
             {shape.streams, (rows + groupRows - 1) / groupRows, 1}, {kThreads, 1, 1});
 }
 
+PreparedInput HyperConnection::addNormTable(metal::CommandGraph &graph, metal::MetalBuffer streams,
+                                            const NormWeights &norm, metal::MetalBuffer inject,
+                                            metal::MetalBuffer normalized, HyperShape shape, uint32_t rows,
+                                            const HyperBranches &branches, const LinearScratch &scratch,
+                                            const metal::MetalBuffer &parts) {
+  requireShape(shape);
+  if (shape.streams != HYPER_CONNECTION_MAXIMUM_STREAMS || !hyper_connection_norm_compiled(shape.hidden) ||
+      shape.streamElement != FloatOutput::Float32 || !norm.float32 || branches.added.size() > 1 || !branches.stores)
+    throw std::invalid_argument("no hyper-connection norm kernel into a table for the shape");
+  requireDefaultEpsilon(norm, "hyper-connection norm");
+  const uint32_t spans = shape.width() / GGUF_TABLE16_SPAN_INPUTS;
+  requireBytes(streams, streamBytes(shape, rows), "hyper-connection streams");
+  requireBytes(norm.buffer, norm.bytes(shape.width()), "hyper-connection norm");
+  requireBytes(normalized, bfloat16Bytes(rows, shape.width()), "hyper-connection normalized");
+  requireTableScratch(scratch, LinearInput::Table16, shape.width(), rows);
+  requireBytes(parts, uint64_t{rows} * spans * HYPER_CONNECTION_SPAN_PARTS * sizeof(float), "hyper-connection parts");
+  const bool injects = static_cast<bool>(inject), combines = !branches.added.empty();
+  if (injects)
+    requireBytes(inject, uint64_t{shape.streams} * shape.width() * sizeof(float), "hyper-connection injection");
+  if (combines) {
+    requireBytes(branches.added.front().rows, bfloat16Bytes(rows, shape.hidden), "hyper-connection branch");
+    requireBytes(branches.added.front().weights, weightBytes(shape, rows), "hyper-connection branch weight");
+  }
+  graph.add(std::string(combines ? "hyper_connection_combine_norm" : "hyper_connection_norm") + "_table16_" +
+                std::to_string(shape.hidden),
+            {std::move(streams), norm.buffer, injects ? inject : norm.buffer, normalized,
+             combines ? branches.added.front().rows : norm.buffer,
+             combines ? branches.added.front().weights : norm.buffer, scratch.input, scratch.sums, parts},
+            hyperParams(shape, rows, injects),
+            {2 * spans, (rows + GGUF_TABLE16_ROWS - 1) / GGUF_TABLE16_ROWS, 1}, {GGUF_REGISTER_THREADS, 1, 1});
+  return {std::move(normalized), LinearInput::Table16};
+}
+
 PreparedInput HyperConnection::addLow(metal::CommandGraph &graph, metal::MetalBuffer low, HyperShape shape,
                                       uint32_t rows, LinearScratch scratch, LinearInput layout) {
   requireShape(shape);

@@ -25,6 +25,9 @@ struct Qwen4Scratch final {
   metal::MetalBuffer gate;
   metal::MetalBuffer normPartials;
   metal::MetalBuffer normCounters;
+  // A decode step's spans' parts and the streams' scales of a mix whose down projection scales them (ops::HyperScales).
+  metal::MetalBuffer normSpans;
+  metal::MetalBuffer normScales;
   // The outputs of a layer's mixer and of its FFN, and the injection weights they join the streams with.
   metal::MetalBuffer branch, ffnBranch;
   metal::MetalBuffer weights, ffnWeights;

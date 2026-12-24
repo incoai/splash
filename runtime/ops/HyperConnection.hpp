@@ -76,6 +76,13 @@ struct HyperConnection final {
                       metal::MetalBuffer inject, metal::MetalBuffer normalized, metal::MetalBuffer weights,
                       HyperShape shape, uint32_t rows, const HyperBranches &branches = {},
                       const HyperNormScratch &scratch = {}, uint32_t groupRows = 1, bool codes = false);
+  // addNorm for a down projection that scales the streams (Linear::scalesHyperLow): the streams times their norm weights
+  // alone, as bf16 rows and in the projection's Table16, and what it takes the scales and injection weights from in
+  // `parts`. Of fp32 streams and at most one branch, which they keep.
+  static PreparedInput addNormTable(metal::CommandGraph &graph, metal::MetalBuffer streams, const NormWeights &norm,
+                                    metal::MetalBuffer inject, metal::MetalBuffer normalized, HyperShape shape,
+                                    uint32_t rows, const HyperBranches &branches, const LinearScratch &scratch,
+                                    const metal::MetalBuffer &parts);
   // addNorm's groupRows: 1 while that makes at most kHyperNormThreadgroupsPerCore, else 2; 0 past
   // HYPER_CONNECTION_NORM_STREAM_ROWS rows.
   [[nodiscard]] static uint32_t normGroupRows(uint32_t rows, uint32_t cores) noexcept;

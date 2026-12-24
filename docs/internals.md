@@ -53,8 +53,8 @@ The hyper-connection norm kernels of each compiled width
 (`HYPER_CONNECTION_NORM_WIDTHS`, the Qwen4 families' hidden sizes) that run a
 mix of up to 64 rows, a threadgroup per stream of one row and of two, must write
 the same bits, and so must each combining kernel and the combine and norm it
-stands for, and a down projection's low-step epilogue and the low step apart
-(a mix of more rows runs a threadgroup a row, which scales the normalized rows
+stands for (the combining kernel of `hyper_connection_combine_norm_table16_<width>`
+the same streams), and a down projection's low-step epilogue and the low step apart
 and the injection dots last: its values differ by rounding), which only an
 uninstrumented run of the production metallib on the release GPU and toolchain shows
 (`build/engine-tests/qwen4-kernels build/splash.metallib bitwise`, which
@@ -1676,7 +1676,8 @@ tile's `gguf_matrix_<e>_<m16|m32|w32>` and `gguf_matrix_a_m48`, and the prefill 
 `gguf_prefill_<format>_<e>`, on the shared stage `gguf_prefill_shared_<format>_<e>`. The staged decode ones are
 `gguf_decode_<format>_s<simdgroups>` with the rows as a
 constant (`GGUF_CONSTANT_STAGED_ROWS`), each with its split path only where a plan splits K
-(`GGUF_CONSTANT_STAGED_SPLIT`), and the register ones `gguf_decode_sg_<format>_l<lanes>`, whose
+(`GGUF_CONSTANT_STAGED_SPLIT`), and the register ones `gguf_decode_sg_<format>_l<lanes>` (`_u` a hyper-connection mix,
+`_n` its low step that also scales the streams), whose
 pipelines take their epilogue, or the logits' fp32 rows, as a function constant
 (`GGUF_CONSTANT_DECODE_EPILOGUE`), so that the library holds each tile once. Gate and up run in one pass as
 `gguf_column_gate_up` and, PQ2_0's, `gguf_decode_int8_pq20_m16_gate_up`, the experts' as

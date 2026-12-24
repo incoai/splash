@@ -112,6 +112,9 @@ std::vector<Tensor> tensors(const QwenTargetGeometry &g, uint64_t pleRowBytes, b
     result.push_back({&Qwen4Scratch::lowTable, ops::tableBytes(g.hyperRank, 1), 0, false});
     result.push_back({&Qwen4Scratch::lowSums, table16_sums_per_tile(g.hyperRank) * sizeof(float) / GGUF_TABLE16_ROWS, 0,
                       false});
+    result.push_back({&Qwen4Scratch::normSpans,
+                      bytesFor<float>(g.streamWidth() / GGUF_TABLE16_SPAN_INPUTS * HYPER_CONNECTION_SPAN_PARTS), 0, false});
+    result.push_back({&Qwen4Scratch::normScales, ops::HyperScales::kScalesRowBytes, 0, false});
     result.push_back({&Qwen4Scratch::pleGated, bytesFor<float>(g.streamWidth()), 0, false});
     result.push_back({&Qwen4Scratch::pleConvolution, stream, 0, false});
     result.push_back({&Qwen4Scratch::qsaBlockKeys, 0, keyFixedBytes(g, true), false});
