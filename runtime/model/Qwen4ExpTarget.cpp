@@ -191,24 +191,30 @@ ops::PreparedInput Qwen4ExpTarget::addMix(PrefillStep &step, const Qwen4HyperWei
   const ops::LinearScratch scratch = step.buffers.linearScratch;
   const ops::Linear &linear = this->linear(step);
   const ops::HyperShape hs = hyperShape(geometry_);
-  ops::HyperConnection::addNorm(step.graph, h.streams, hyper.norm, hyper.inject, h.normalized, h.weights, hs,
-                                step.rows, combines ? h.branch : metal::MetalBuffer{},
-                                {h.normPartials, h.normCounters}, operators_.hyperNormGroupRows(step.rows));
+  // Read rows alone (planOutputRows) run on the chunk's kernels, which keeps
+  // their bits.
+  const uint32_t rows = step.outputRows();
+  ops::HyperConnection::addNorm(step.graph, h.streams, hyper.norm, hyper.inject, h.normalized, h.weights, hs, rows,
+                                combines ? h.branch : metal::MetalBuffer{}, {h.normPartials, h.normCounters},
+                                operators_.hyperNormGroupRows(step.rows));
   // The down projection's plan runs the low step as its epilogue where its
   // tile takes it and the up projection reads the low rows plain: the low
   // step of its own took 1.0 us a mix at 16 rows on a 16-core M5 Pro, its
   // dispatch. Else it runs apart, into the up projection's table where that
   // reads one.
-  const ops::LinearPlan downPlan = linear.plan(hyper.down, step.rows), upPlan = linear.plan(hyper.up, step.rows);
+  const auto plan = [&](const ops::Projection &projection, ops::LinearEpilogue epilogue = ops::LinearEpilogue::None) {
+    return linear.plan(projection, rows, epilogue, nullptr, step.rows);
+  };
+  const ops::LinearPlan downPlan = plan(hyper.down), upPlan = plan(hyper.up);
   const bool lowInDown =
       upPlan.input() == ops::LinearInput::Plain && ops::Linear::takesHyperLow(downPlan, hyper.down);
   linear.add(step.graph, {.input = h.normalized, .output = h.low, .scratch = scratch}, hyper.down,
-             lowInDown ? linear.plan(hyper.down, step.rows, ops::LinearEpilogue::HyperLow) : downPlan);
+             lowInDown ? plan(hyper.down, ops::LinearEpilogue::HyperLow) : downPlan);
   ops::PreparedInput prepared =
       lowInDown ? ops::PreparedInput{}
-                : ops::HyperConnection::addLow(step.graph, h.low, hs, step.rows, scratch, upPlan.input());
+                : ops::HyperConnection::addLow(step.graph, h.low, hs, rows, scratch, upPlan.input());
   const std::optional<ops::LinearPlan> mixPlan =
-      next == ops::LinearInput::Plain ? linear.hyperMixPlan(hyper.up, step.rows) : std::nullopt;
+      next == ops::LinearInput::Plain ? linear.hyperMixPlan(hyper.up, rows, step.rows) : std::nullopt;
   if (mixPlan) {
     linear.add(step.graph,
                {.input = h.low, .output = std::move(output), .residual = h.normalized, .scratch = scratch,
@@ -218,8 +224,22 @@ ops::PreparedInput Qwen4ExpTarget::addMix(PrefillStep &step, const Qwen4HyperWei
   }
   linear.add(step.graph, {.input = h.low, .output = h.gate, .scratch = scratch, .prepared = std::move(prepared)},
              hyper.up, upPlan);
-  return ops::HyperConnection::addMix(step.graph, h.normalized, h.gate, std::move(output), hs, step.rows, scratch,
-                                      next);
+  return ops::HyperConnection::addMix(step.graph, h.normalized, h.gate, std::move(output), hs, rows, scratch, next);
+}
+
+// The streams and injection weights of a step's read rows, over their first
+// rows: read row i lies at row i or past it, and they ascend, so no copy
+// writes a row a later one reads.
+void Qwen4ExpTarget::addReadStreams(const PrefillStep &step) const {
+  const Qwen4Scratch &h = step.scratch;
+  const auto gather = [&](const metal::MetalBuffer &rows, uint32_t width) {
+    constexpr ops::FloatOutput fp32 = ops::FloatOutput::Float32;
+    for (uint32_t row = 0; row < step.readRows.size(); ++row)
+      if (step.readRows[row] != row)
+        ops::RowCopy::add(step.graph, rows, {step.readRows[row], width, 0, fp32}, rows, {row, width, 0, fp32}, 1, width);
+  };
+  gather(h.streams, geometry_.streamWidth());
+  gather(h.weights, geometry_.hyperConnections);
 }
 
 void Qwen4ExpTarget::addPrefillBegin(PrefillStep &step) const {
@@ -297,6 +317,7 @@ void Qwen4ExpTarget::addPrefillLayer(PrefillStep &step, uint32_t index) const {
         // captures the previous layer's id from the rows this mix wrote,
         // which its plain and table layouts both write.
         if (geometry_.draftReadsNextMix && index) addDraftCapture(step, index - 1, b.normalized);
+        planOutputRows(step, index);
         if constexpr (std::is_same_v<std::remove_cvref_t<decltype(mixer)>, QwenGdnWeights>)
           addPrefillMixer(step, mixer, input, {h.branch, {}});
         else
@@ -304,12 +325,9 @@ void Qwen4ExpTarget::addPrefillLayer(PrefillStep &step, uint32_t index) const {
                           step.decode ? addDecodeQsa(step, *layer.indexer) : addPrefillQsa(step, *layer.indexer));
       },
       layer.mixer);
+  addReadStreams(step);
   addMix(step, layer.ffnHyper, b.normalized, true);
-  // After the last mixer's state writes only the sequence ends feed the
-  // head. A layer captured for the draft still needs every row.
-  const bool lastOnly = !step.decode && index + 1 == geometry_.layers && step.sequences.size() == 1 &&
-                        !geometry_.captureSlot(index) && !layer.ffn.sharedLora && !layer.ffn.stream;
-  ops::MoE::addRouting(step.graph, step.ffn, layer.ffn, *step.moe, lastOnly);
+  ops::MoE::addRouting(step.graph, step.ffn, layer.ffn, *step.moe);
 }
 
 bool Qwen4ExpTarget::loops(uint32_t index) const {
@@ -381,12 +399,13 @@ void Qwen4ExpTarget::addPrefillExperts(PrefillStep &step, uint32_t index) const 
     // its grouped rows before the router applies the scalar gate, once.
     linear(step).addSwiGlu(step.graph, {&ffn.sharedGateProjection, &ffn.sharedUpProjection, &ffn.sharedDownProjection},
                            {step.ffn.input, h.sharedGate, h.sharedInter, step.buffers.linearScratch},
-                           h.zeros, h.branch, step.rows);
+                           h.zeros, h.branch, step.outputRows(), step.rows);
     ops::lora::replaceSharedOutput(step.graph, step.ffn, *step.moe);
   }
   ops::MoE::addCombine(step.graph, step.ffn, *step.moe);
   if (!defersCombine(step, index))
-    ops::HyperConnection::addCombine(step.graph, h.streams, h.branch, h.weights, hyperShape(geometry_), step.rows);
+    ops::HyperConnection::addCombine(step.graph, h.streams, h.branch, h.weights, hyperShape(geometry_),
+                                     step.outputRows());
   // The draft reads a decode step's every row of the layers it captures: the
   // mean of their streams, unless it reads the next layer's mix
   // (addPrefillLayer).
@@ -415,9 +434,13 @@ metal::MetalBuffer Qwen4ExpTarget::addPrefillEnd(PrefillStep &step) const {
   }
   // A group's Hidden1 lies over its Normalized (targetArenaLayout,
   // RuntimeArenas.hpp), which the last layer's experts read before this mix
-  // writes Hidden1.
-  addMix(step, weights_.finalHyper, step.buffers.hidden[1], combines);
-  return step.buffers.hidden[1];
+  // writes Hidden1. Read rows alone pass through the last block's output
+  // rows, which the mix's norm has read, to their own.
+  const metal::MetalBuffer &hidden = step.buffers.hidden[1];
+  const metal::MetalBuffer &mixed = step.readRows.empty() ? hidden : step.scratch.branch;
+  addMix(step, weights_.finalHyper, mixed, combines);
+  addReadRows(step, mixed, hidden);
+  return hidden;
 }
 
 // The indexer projects every sequence's rows in one dispatch, by the chunk's

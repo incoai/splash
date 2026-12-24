@@ -646,15 +646,17 @@ GDN convolution and time-step bias become bf16 under
 the exact rule.
 
 The last layer of a prefill command outputs only the rows something reads
-(`QwenTarget::planOutputRows`; the Qwen4 architecture's and Inkling 2's output
-every row): one row per sequence, its last (the head's input and the finiteness
-check), unless the draft reads that layer. Every row still writes its KV. The
+(`QwenTarget::planOutputRows`; Inkling 2's outputs every row): one row per
+sequence, its last (the head's input and the finiteness check), unless the draft
+reads that layer. Every row still writes its KV. The
 tile that holds each read row attends on its sequence's split count and kernels,
 or of a dense chunk in parts (kernel selection, rule 5) the part of its last
 rows alone, in the splits a chunk of one row takes
 (`PagedAttention::lastTiles`); the attention writes the read rows compacted
 (`AttentionOutput::Last`), and its o-projection, norm and FFN run on them, on
-the chunk's projection configurations (`Linear::plan` of a chunk's rows). So a
+the chunk's projection configurations (`Linear::plan` of a chunk's rows). The
+Qwen4 architecture gathers the read rows of its streams and injection weights
+after the attention, for the FFN's mix, its MoE block and the final mix. So a
 dense target's read rows keep their bits where the GPU runs the layer and the
 chunk attends in tiles; a part's splits sum its rows in another order. A MoE
 block runs the plan of the read rows, whose routes then see

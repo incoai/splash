@@ -467,7 +467,7 @@ void MoE::addCombine(metal::CommandGraph &graph, const MoeBuffers &buffers, cons
 }
 
 void MoE::addRouting(metal::CommandGraph &graph, const MoeBuffers &buffers, const BlockMoeWeights &weights,
-                     const MoePlan &plan, bool lastOnly) {
+                     const MoePlan &plan) {
   // The int8 passes run resident experts (RuntimeGeometry::from plans them for no streamed ones), and their plan holds
   // no grouped rows for the bf16 passes a streamed block would run.
   if (plan.configuration().int8Passes && weights.stream)
@@ -487,8 +487,6 @@ void MoE::addRouting(metal::CommandGraph &graph, const MoeBuffers &buffers, cons
   const MoeGroupParams group = groupParams(plan, weights, buffers);
   const uint32_t lanes = group.lanes;
   if (lanes > SPLASH_MAXIMUM_BATCH_WIDTH) throw std::invalid_argument("a MoE step has more lanes than a batch");
-  if (lastOnly && (lanes || shape.sharedSlices != 1 || weights.stream))
-    throw std::invalid_argument("last-row routing takes a resident prefill with one shared slice");
   if (lanes) requireBytes(buffers.laneRows, uint64_t{lanes} * sizeof(SplashLaneRows), "MoE lane rows");
   MoE::addRoutes(graph, buffers.input, weights.router, weights.sharedScalarGate, weights.selectionBias,
                  scratch.groupedInput, scratch.selectedExperts, scratch.routingWeights, rows, shape,
@@ -503,7 +501,7 @@ void MoE::addRouting(metal::CommandGraph &graph, const MoeBuffers &buffers, cons
                                            scratch.groupedRoutes, scratch.routeRows, weights.slotTable,
                                            scratch.expertSlots};
   if (lanes) grouping.push_back(buffers.laneRows);
-  const char *kernel = lanes ? "moe_group_routes_verified" : lastOnly ? "moe_group_routes_last" : "moe_group_routes";
+  const char *kernel = lanes ? "moe_group_routes_verified" : "moe_group_routes";
   graph.add(routingKernel(kernel, shape, &CompiledMoeRouting::slicesSuffix), std::move(grouping), group,
             {1, 1, 1}, {shape.routerWidth(), 1, 1});
 }

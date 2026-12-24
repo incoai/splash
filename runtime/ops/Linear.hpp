@@ -617,8 +617,10 @@ public:
   // stream average as its epilogue (HyperMix), where a tile takes it: the
   // policy's of the plain projection, but the prefill tile's where that runs
   // the staged tile past kMostStagedMixRows (Apple9's), whose mix takes a
-  // dispatch of its own.
-  [[nodiscard]] std::optional<LinearPlan> hyperMixPlan(const Projection &up, uint32_t rows) const;
+  // dispatch of its own. `rows` rows of a chunk of `chunkRows` (0: `rows`)
+  // take the chunk's configuration, as plan's do.
+  [[nodiscard]] std::optional<LinearPlan> hyperMixPlan(const Projection &up, uint32_t rows,
+                                                       uint32_t chunkRows = 0) const;
   // Returns what the scratch table describes after the dispatch. For an
   // updated projection, lora_tile adds B(Ax) to the base plan's FP32 sums
   // before applying the epilogue and rounding once. A gate/up plan takes

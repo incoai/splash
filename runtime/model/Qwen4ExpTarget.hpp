@@ -110,6 +110,10 @@ private:
   // takes (the returned input).
   ops::PreparedInput addMix(PrefillStep &step, const Qwen4HyperWeights &hyper, metal::MetalBuffer output,
                             bool combines, ops::LinearInput next = ops::LinearInput::Plain) const;
+  // After an attention layer whose output work runs on read rows alone
+  // (planOutputRows): gathers their streams and injection weights into the
+  // first rows, read row i as row i; nothing when it outputs every row.
+  void addReadStreams(const PrefillStep &step) const;
   // Whether layer application `index`'s FFN output joins the streams in the
   // norm of the mix after it (addMix's `combines`), as a mixer's always does,
   // rather than in a combine of its own: in a decode step or a single-chunk

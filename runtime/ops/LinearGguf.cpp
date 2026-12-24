@@ -993,10 +993,10 @@ bool Linear::takesHyperLow(const LinearPlan &plan, const Projection &p) noexcept
          std::none_of(segments.begin(), segments.end(), [](const QuantizedSegment &s) { return s.isFloat(); });
 }
 
-std::optional<LinearPlan> Linear::hyperMixPlan(const Projection &up, uint32_t rows) const {
+std::optional<LinearPlan> Linear::hyperMixPlan(const Projection &up, uint32_t rows, uint32_t chunkRows) const {
   const LinearMatrix matrix{up.outputSize, up.inputSize};
-  LinearPlan plain = plan(up, rows);
-  if (rows > kMostStagedMixRows && plain.configuration().tile == LinearTile::GgufStaged)
+  LinearPlan plain = plan(up, rows, LinearEpilogue::None, nullptr, chunkRows);
+  if (std::max(rows, chunkRows) > kMostStagedMixRows && plain.configuration().tile == LinearTile::GgufStaged)
     plain = plan({matrix, rows, LinearEpilogue::None}, {.tile = LinearTile::GgufPrefill}, up.destination);
   if (!takesHyperMix(plain, up)) return std::nullopt;
   return plan({matrix, rows, LinearEpilogue::HyperMix}, plain.configuration(), up.destination);

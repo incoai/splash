@@ -84,12 +84,12 @@ void HyperConnection::addNorm(metal::CommandGraph &graph, metal::MetalBuffer str
                                            combines ? branch : norm.buffer};
   // Decode's few rows run a threadgroup per stream of groupRows rows, the
   // rest one per row (kernels/shared/hyper_connection.metal).
-  if (rows > HYPER_CONNECTION_NORM_STREAM_ROWS) {
+  if (!groupRows || rows > HYPER_CONNECTION_NORM_STREAM_ROWS) {
     graph.add(hyperNormKernel(0, shape.hidden, combines), std::move(bindings), hyperParams(shape, rows, injects),
               {rows, 1, 1}, {kThreads, 1, 1});
     return;
   }
-  if (!groupRows || groupRows > HYPER_CONNECTION_NORM_GROUP_ROWS)
+  if (groupRows > HYPER_CONNECTION_NORM_GROUP_ROWS)
     throw std::invalid_argument("invalid hyper-connection norm group rows");
   if (injects) {
     requireBytes(scratch.partials, HyperNormScratch::kPartialsBytes, "hyper-connection norm partials");
