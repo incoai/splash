@@ -1170,7 +1170,13 @@ private:
                           tb.type == tq.type && ta.type == tq.type;
     const bool anyQ8 = tq.type != ggml::kBF16 || tk.type == ggml::kQ8_0 || tv.type == ggml::kQ8_0 ||
                        tg.type == ggml::kQ8_0 || tb.type == ggml::kQ8_0 || ta.type == ggml::kQ8_0;
-    if (!rowsKept) countTrunk(anyQ8 ? ggml::kQ8_0 : ggml::kBF16, GDP_PACKED_WIDTH, WIDE_WIDTH);
+    // Q, K and V stay as stored where each has native rows, of whichever of
+    // the two types; the gates, betas and alphas behind them are one Q8_0 part.
+    const bool byPart = !rowsKept && keepsRows(tq.type) && keepsRows(tk.type) && keepsRows(tv.type);
+    constexpr uint32_t headRows = ops::DeltaProduct::widths[0] + ops::DeltaProduct::widths[1] + ops::DeltaProduct::widths[2];
+    constexpr uint32_t tailRows = GDP_PACKED_WIDTH - headRows;
+    if (!rowsKept)
+      countTrunk(anyQ8 ? ggml::kQ8_0 : ggml::kBF16, byPart ? tailRows : uint32_t{GDP_PACKED_WIDTH}, WIDE_WIDTH);
     std::vector<MatrixPart> parts{
         {tq, ops::DeltaProduct::widths[0], 0u},
         {tk, ops::DeltaProduct::widths[1], GDP_KEY},
@@ -1179,7 +1185,23 @@ private:
         {tb, GDP_HEADS * GDP_STEPS, 1u},
         {ta, GDP_HEADS, 0u},
     };
-    if (rowsKept) {
+    if (byPart) {
+      result.input = {{}, GDP_PACKED_WIDTH, WIDE_WIDTH};
+      const char *const names[3] = {"in_q.rows", "in_k.rows", "in_v.rows"};
+      uint32_t first = 0;
+      for (uint32_t i = 0; i < 3u; ++i) {
+        const uint32_t rows = ops::DeltaProduct::widths[i];
+        ops::TextMatrix part = packRows(file, p + names[i], {parts[i]}, rows, WIDE_WIDTH);
+        part.first = first;
+        part.stride = GDP_PACKED_WIDTH;
+        first += rows;
+        result.input.parts.push_back(std::move(part));
+      }
+      ops::TextMatrix tail = packQ8Parts(file, p + "in_tail.q8", {parts.begin() + 3, parts.end()}, tailRows, WIDE_WIDTH);
+      tail.first = first;
+      tail.stride = GDP_PACKED_WIDTH;
+      result.input.parts.push_back(std::move(tail));
+    } else if (rowsKept) {
       result.input = packRows(file, p + "in_proj.rows", std::move(parts), GDP_PACKED_WIDTH, WIDE_WIDTH);
     } else if (quantizeTrunk_ || anyQ8) {
       result.input = packQ8Parts(file, p + "in_proj.q8", std::move(parts), GDP_PACKED_WIDTH, WIDE_WIDTH);
@@ -2658,7 +2680,8 @@ struct NemoChonk::Impl final {
     const ops::LatentWeights *sampleRouted = nullptr;
     const FeedForward *sampleFfn = nullptr;
 
-    auto noteMatrix = [&](const ops::TextMatrix &m) {
+    std::function<void(const ops::TextMatrix &)> noteMatrix = [&](const ops::TextMatrix &m) {
+      for (const ops::TextMatrix &part : m.parts) noteMatrix(part);
       if (!m.values || m.inputs != WIDE_WIDTH) return;
       if (m.isQ8()) {
         if (!q8Wide && m.outputs <= 7168u && m.outputs % 64u == 0u) q8Wide = &m;

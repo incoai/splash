@@ -64,6 +64,9 @@ struct TextProjectionParams {
   uint32_t inputs;
   uint32_t outputs;
   uint32_t rows;
+  // Values between a row of the result and the next; 0 means outputs. Read by
+  // the Q8_0 and K-quant kernels, whose matrix may be one part of a wider one.
+  uint32_t stride = 0;
 };
 
 struct TextSplit2Params {

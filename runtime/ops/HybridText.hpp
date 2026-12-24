@@ -9,6 +9,7 @@
 #include <memory>
 #include <span>
 #include <string>
+#include <vector>
 
 namespace splash::ops {
 
@@ -29,6 +30,11 @@ struct TextMatrix final {
   bool fp16Scales = false;
   // "q4k" or "q5k" when `values` holds a GGUF's native rows of that type.
   const char *trunkFormat = nullptr;
+  // A matrix kept in parts of their own formats has its rows in `parts` and no
+  // values: each part writes its outputs from column `first` of a result whose
+  // rows lie `stride` values apart.
+  uint32_t first = 0, stride = 0;
+  std::vector<TextMatrix> parts{};
   [[nodiscard]] bool isQ8() const noexcept { return static_cast<bool>(scales); }
   [[nodiscard]] uint64_t trunkRowBytes() const noexcept {
     return uint64_t{inputs / 256u} * (trunkFormat[1] == '4' ? 144u : 176u);

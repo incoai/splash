@@ -12,6 +12,8 @@ inline float clamped_square(float x) {
   return value * value;
 }
 
+inline uint text_stride(constant TextProjectionParams &p) { return p.stride ? p.stride : p.outputs; }
+
 template<class OutT, uint Ep>
 inline void text_store_ep(device OutT *dst, float s) {
   if constexpr (Ep == 1u) {
@@ -374,7 +376,7 @@ inline void text_project_q8_single_fn(device const bfloat *x, device const uchar
 template<uint Rows, class OutT, uint Ep>
 inline void text_project_q8_ep(device const bfloat *x, device const uchar *codes, device const bfloat *scales,
                                device OutT *y, constant TextProjectionParams &p, uint group, uint lane, uint sg) {
-  auto store = [&](uint r, uint c, float s) { text_store_ep<OutT, Ep>(y + ulong(r) * p.outputs + c, s); };
+  auto store = [&](uint r, uint c, float s) { text_store_ep<OutT, Ep>(y + ulong(r) * text_stride(p) + c, s); };
   if constexpr (Rows <= 4u)
     text_project_q8_dual_fn<Rows>(x, codes, scales, p.inputs, p.outputs, group, lane, sg, store);
   else
@@ -516,7 +518,7 @@ inline void text_project_q8_tile_impl(device bfloat *x, device const uchar *code
     if (!acc.is_valid_element(i)) continue;
     const auto idx = acc.get_multidimensional_index(i);
     const uint row = r0 + uint(idx[1]);
-    if (row < p.rows) text_store_ep<OutT, Ep>(y + ulong(row) * p.outputs + c0 + uint(idx[0]), acc[i]);
+    if (row < p.rows) text_store_ep<OutT, Ep>(y + ulong(row) * text_stride(p) + c0 + uint(idx[0]), acc[i]);
   }
 }
 
@@ -575,14 +577,14 @@ inline void text_project_q8_generic_impl(device const bfloat *x, device const uc
     if (live > 6u) a6 += q8_dot_block(xb + 6u * row_quads + q0, w_lo, w_hi) * sc;
     if (live > 7u) a7 += q8_dot_block(xb + 7u * row_quads + q0, w_lo, w_hi) * sc;
   }
-  { const float v = simd_sum(a0); if (!lane) y[ulong(row0 + 0u) * p.outputs + col] = OutT(v); }
-  if (live > 1u) { const float v = simd_sum(a1); if (!lane) y[ulong(row0 + 1u) * p.outputs + col] = OutT(v); }
-  if (live > 2u) { const float v = simd_sum(a2); if (!lane) y[ulong(row0 + 2u) * p.outputs + col] = OutT(v); }
-  if (live > 3u) { const float v = simd_sum(a3); if (!lane) y[ulong(row0 + 3u) * p.outputs + col] = OutT(v); }
-  if (live > 4u) { const float v = simd_sum(a4); if (!lane) y[ulong(row0 + 4u) * p.outputs + col] = OutT(v); }
-  if (live > 5u) { const float v = simd_sum(a5); if (!lane) y[ulong(row0 + 5u) * p.outputs + col] = OutT(v); }
-  if (live > 6u) { const float v = simd_sum(a6); if (!lane) y[ulong(row0 + 6u) * p.outputs + col] = OutT(v); }
-  if (live > 7u) { const float v = simd_sum(a7); if (!lane) y[ulong(row0 + 7u) * p.outputs + col] = OutT(v); }
+  { const float v = simd_sum(a0); if (!lane) y[ulong(row0 + 0u) * text_stride(p) + col] = OutT(v); }
+  if (live > 1u) { const float v = simd_sum(a1); if (!lane) y[ulong(row0 + 1u) * text_stride(p) + col] = OutT(v); }
+  if (live > 2u) { const float v = simd_sum(a2); if (!lane) y[ulong(row0 + 2u) * text_stride(p) + col] = OutT(v); }
+  if (live > 3u) { const float v = simd_sum(a3); if (!lane) y[ulong(row0 + 3u) * text_stride(p) + col] = OutT(v); }
+  if (live > 4u) { const float v = simd_sum(a4); if (!lane) y[ulong(row0 + 4u) * text_stride(p) + col] = OutT(v); }
+  if (live > 5u) { const float v = simd_sum(a5); if (!lane) y[ulong(row0 + 5u) * text_stride(p) + col] = OutT(v); }
+  if (live > 6u) { const float v = simd_sum(a6); if (!lane) y[ulong(row0 + 6u) * text_stride(p) + col] = OutT(v); }
+  if (live > 7u) { const float v = simd_sum(a7); if (!lane) y[ulong(row0 + 7u) * text_stride(p) + col] = OutT(v); }
 }
 
 kernel void text_project_q8_bf16(device const bfloat *x [[buffer(0)]], device const uchar *codes [[buffer(1)]],
@@ -698,7 +700,7 @@ kernel void text_project_k(device const bfloat *x [[buffer(0)]], device const uc
                            uint sg [[simdgroup_index_in_threadgroup]]) {
   text_project_k_fn<F, Rows, 2>(x, weight, p.inputs, p.outputs, (g * 4u + sg) * 2u, lane,
                                    [&](uint r, uint c, float v) {
-                                     text_store_ep<OutT, Ep>(y + ulong(r) * p.outputs + c, v);
+                                     text_store_ep<OutT, Ep>(y + ulong(r) * text_stride(p) + c, v);
                                    });
 }
 
@@ -716,7 +718,7 @@ kernel void text_project_k_any(device const bfloat *x [[buffer(0)]], device cons
   };
   run([&](uint r) {
     text_project_k_fn<F, 1, 1>(x + ulong(r) * p.inputs, weight, p.inputs, p.outputs, g.x * 8u + sg, lane,
-                               [&](uint, uint c, float v) { y[ulong(r) * p.outputs + c] = OutT(v); });
+                               [&](uint, uint c, float v) { y[ulong(r) * text_stride(p) + c] = OutT(v); });
   });
 }
 
@@ -769,7 +771,7 @@ kernel void text_project_k_tile(device bfloat *x [[buffer(0)]], device const uch
     if (!acc.is_valid_element(i)) continue;
     const auto idx = acc.get_multidimensional_index(i);
     const uint r = r0 + uint(idx[1]);
-    if (r < p.rows) y[ulong(r) * p.outputs + c0 + uint(idx[0])] = bfloat(acc[i]);
+    if (r < p.rows) y[ulong(r) * text_stride(p) + c0 + uint(idx[0])] = bfloat(acc[i]);
   }
 }
 

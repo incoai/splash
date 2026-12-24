@@ -141,12 +141,20 @@ void HybridText::project(CommandGraph &graph, const TextMatrix &m, const MetalBu
   if (epilogue != TextEpilogue::None && (floatOutput || rows > 8 || m.inputs % 8 != 0))
     throw std::invalid_argument("fused text epilogue requires bf16 rows <= 8");
   requireBytes(x, uint64_t{rows} * m.inputs * 2, "text input");
-  requireBytes(out, uint64_t{rows} * m.outputs * (floatOutput ? 4 : 2), "text output");
+  const uint64_t valueBytes = floatOutput ? 4 : 2;
+  if (!m.parts.empty()) {
+    for (const TextMatrix &part : m.parts) {
+      const uint64_t at = part.first * valueBytes;
+      project(graph, part, x, backend_.view(out, at, out.sizeBytes() - at), rows, floatOutput, epilogue);
+    }
+    return;
+  }
+  requireBytes(out, (uint64_t{rows - 1} * (m.stride ? m.stride : m.outputs) + m.outputs) * valueBytes, "text output");
   if (m.trunkFormat) {
     if (m.inputs % 256 != 0) throw std::invalid_argument("GGUF text matrix requires whole blocks");
     requireBytes(m.values, m.trunkRowBytes() * m.outputs, "GGUF text rows");
     const std::string name = std::string("text_project_") + m.trunkFormat;
-    const TextProjectionParams p{m.inputs, m.outputs, rows};
+    const TextProjectionParams p{m.inputs, m.outputs, rows, m.stride};
     const uint64_t elements = uint64_t{m.inputs} * m.outputs;
     const bool tiled = !floatOutput && m.outputs % 64 == 0;
     if (rows <= 8) {
@@ -155,7 +163,7 @@ void HybridText::project(CommandGraph &graph, const TextMatrix &m, const MetalBu
                                                                                   : "_r";
       graph.add(name + kind + std::to_string(rows), {x, m.values, out}, p, {(m.outputs + 7u) / 8u, 1, 1},
                 {128, 1, 1});
-    } else if (rows >= 2048 && tiled && backend_.capabilities().gpuClass() != GpuClass::Apple9 &&
+    } else if (rows >= 2048 && tiled && !m.stride && backend_.capabilities().gpuClass() != GpuClass::Apple9 &&
                m.outputs % 128 == 0 && m.outputs <= zeros_.sizeBytes() / 2 && elements * 2 <= unpacked_.sizeBytes()) {
       graph.add(std::string("text_unpack_") + m.trunkFormat, {m.values, unpacked_}, {elements / 1024, 1, 1}, {256, 1, 1});
       graph.add("dense_linear_m64n128s4_striped", {x, unpacked_, zeros_, out},
@@ -180,7 +188,7 @@ void HybridText::project(CommandGraph &graph, const TextMatrix &m, const MetalBu
       // At 2048 rows the accelerator reuses each unpacked matrix across
       // 32 row tiles. Smaller batches keep their fused tile.
       const uint64_t elements = uint64_t{m.inputs} * m.outputs;
-      if (rows >= 2048 && !floatOutput && backend_.capabilities().gpuClass() != GpuClass::Apple9 &&
+      if (rows >= 2048 && !floatOutput && !m.stride && backend_.capabilities().gpuClass() != GpuClass::Apple9 &&
           m.inputs % 128 == 0 && m.outputs % 128 == 0 && m.outputs <= zeros_.sizeBytes() / 2 &&
           elements * 2 <= unpacked_.sizeBytes()) {
         graph.add("text_unpack_q8", {m.values, m.scales, unpacked_}, {elements / 1024, 1, 1}, {256, 1, 1});
@@ -190,10 +198,10 @@ void HybridText::project(CommandGraph &graph, const TextMatrix &m, const MetalBu
         return;
       }
       graph.add(floatOutput ? "text_project_q8_f32_m64" : "text_project_q8_m64", {x, m.values, m.scales, out},
-                TextProjectionParams{m.inputs, m.outputs, rows}, {m.outputs / 64u, (rows + 63u) / 64u, 1}, {128, 1, 1});
+                TextProjectionParams{m.inputs, m.outputs, rows, m.stride}, {m.outputs / 64u, (rows + 63u) / 64u, 1}, {128, 1, 1});
     } else if (rows >= 9 && !floatOutput && m.outputs % 64 == 0 && m.inputs % 64 == 0 &&
                x.sizeBytes() >= uint64_t{(rows + 15u) / 16u * 16u} * m.inputs * 2) {
-      graph.add("text_project_q8_m16", {x, m.values, m.scales, out}, TextProjectionParams{m.inputs, m.outputs, rows},
+      graph.add("text_project_q8_m16", {x, m.values, m.scales, out}, TextProjectionParams{m.inputs, m.outputs, rows, m.stride},
                 {m.outputs / 64u, (rows + 15u) / 16u, 1}, {128, 1, 1});
     } else if (rows <= 4) {
       static constexpr const char *kQ8Bf16[4] = {"text_project_q8_r1", "text_project_q8_r2", "text_project_q8_r3",
@@ -207,7 +215,7 @@ void HybridText::project(CommandGraph &graph, const TextMatrix &m, const MetalBu
       const char *const *table =
           floatOutput ? kQ8F32
                       : (epilogue == TextEpilogue::Relu2 ? kQ8Relu2 : (epilogue == TextEpilogue::Add ? kQ8Add : kQ8Bf16));
-      graph.add(table[rows - 1], {x, m.values, m.scales, out}, TextProjectionParams{m.inputs, m.outputs, rows},
+      graph.add(table[rows - 1], {x, m.values, m.scales, out}, TextProjectionParams{m.inputs, m.outputs, rows, m.stride},
                 {(m.outputs + 7u) / 8u, 1, 1}, {128, 1, 1});
     } else if (rows <= 8) {
       // Keep rows 5..8 (prompt lookup / DFlash2 verify) on the exact FP32
@@ -223,11 +231,11 @@ void HybridText::project(CommandGraph &graph, const TextMatrix &m, const MetalBu
       const char *const *table =
           floatOutput ? kQ8F32
                       : (epilogue == TextEpilogue::Relu2 ? kQ8Relu2 : (epilogue == TextEpilogue::Add ? kQ8Add : kQ8Bf16));
-      graph.add(table[rows - 5], {x, m.values, m.scales, out}, TextProjectionParams{m.inputs, m.outputs, rows},
+      graph.add(table[rows - 5], {x, m.values, m.scales, out}, TextProjectionParams{m.inputs, m.outputs, rows, m.stride},
                 {(m.outputs + 3u) / 4u, 1, 1}, {128, 1, 1});
     } else {
       graph.add(floatOutput ? "text_project_q8_f32" : "text_project_q8_bf16", {x, m.values, m.scales, out},
-                TextProjectionParams{m.inputs, m.outputs, rows}, {(m.outputs + 7u) / 8u, (rows + 7u) / 8u, 1});
+                TextProjectionParams{m.inputs, m.outputs, rows, m.stride}, {(m.outputs + 7u) / 8u, (rows + 7u) / 8u, 1});
     }
     return;
   }
@@ -250,7 +258,7 @@ void HybridText::project(CommandGraph &graph, const TextMatrix &m, const MetalBu
                                    ? kDualF32
                                    : (epilogue == TextEpilogue::Relu2 ? kDualRelu2
                                                                       : (epilogue == TextEpilogue::Add ? kDualAdd : kDualBf16));
-    graph.add(table[rows - 1], {x, m.values, out}, TextProjectionParams{m.inputs, m.outputs, rows},
+    graph.add(table[rows - 1], {x, m.values, out}, TextProjectionParams{m.inputs, m.outputs, rows, m.stride},
               {(m.outputs + 7) / 8, 1, 1}, {128, 1, 1});
   } else if (rows <= 8 && m.inputs % 8 == 0) {
     // Keep rows 5..8 on the exact scalar BF16 path so 8-row verify stays
@@ -267,7 +275,7 @@ void HybridText::project(CommandGraph &graph, const TextMatrix &m, const MetalBu
         floatOutput ? kSingleF32
                     : (epilogue == TextEpilogue::Relu2 ? kSingleRelu2
                                                        : (epilogue == TextEpilogue::Add ? kSingleAdd : kSingleBf16));
-    graph.add(table[rows - 5], {x, m.values, out}, TextProjectionParams{m.inputs, m.outputs, rows},
+    graph.add(table[rows - 5], {x, m.values, out}, TextProjectionParams{m.inputs, m.outputs, rows, m.stride},
               {(m.outputs + 3) / 4, 1, 1}, {128, 1, 1});
   } else if (rows >= 16 && m.inputs % 32 == 0) {
     const GgufFloatParams p{rows, m.inputs, {m.outputs, 0}, {m.outputs, 0}, {0, 0}, 0};
@@ -275,11 +283,11 @@ void HybridText::project(CommandGraph &graph, const TextMatrix &m, const MetalBu
               {x, m.values, out, m.values, out}, p, {(m.outputs + 31) / 32, (rows + 63) / 64, 1}, {128, 1, 1});
   } else if (!floatOutput && rows >= 9 && m.outputs % 64 == 0 && m.inputs % 128 == 0 &&
              x.sizeBytes() >= uint64_t{(rows + 7) / 8 * 8} * m.inputs * 2) {
-    graph.add("text_project_bf16_mpp8", {x, m.values, out}, TextProjectionParams{m.inputs, m.outputs, rows},
+    graph.add("text_project_bf16_mpp8", {x, m.values, out}, TextProjectionParams{m.inputs, m.outputs, rows, m.stride},
               {m.outputs / 64, (rows + 7) / 8, 1}, {256, 1, 1});
   } else {
     graph.add(floatOutput ? "text_project_f32" : "text_project_bf16", {x, m.values, out},
-              TextProjectionParams{m.inputs, m.outputs, rows}, {(m.outputs + 7) / 8, (rows + 7) / 8, 1});
+              TextProjectionParams{m.inputs, m.outputs, rows, m.stride}, {(m.outputs + 7) / 8, (rows + 7) / 8, 1});
   }
 }
 

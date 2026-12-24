@@ -455,6 +455,28 @@ void trunkProjections(MetalBackend &backend, Fmt f) {
       const size_t count = off(rows, fp32, epilogue);
       require(!count, what + std::to_string(rows) + ": " + std::to_string(count) + " outputs differ from the CPU product");
     });
+    // Two parts of one result, each writing its own columns: the delta layers' input.
+    splash::ops::TextMatrix whole{{}, 2 * outputs, kIn};
+    for (const uint32_t first : {0u, outputs}) {
+      splash::ops::TextMatrix part = m;
+      part.first = first;
+      part.stride = 2 * outputs;
+      whole.parts.push_back(part);
+    }
+    for (const uint32_t rows : {1u, 3u, 4u, 8u, 9u, 16u, 32u, 64u}) {
+      const auto y = sharedBuffer(backend, size_t{rows} * outputs * 4);
+      std::memset(y.contents(), 0xFF, y.sizeBytes());
+      CommandGraph graph;
+      text.project(graph, whole, x, y, rows);
+      static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
+      const bool tiled = rows > 8 && outputs % 64 == 0;
+      size_t count = 0;
+      for (size_t r = 0; r < rows; ++r)
+        for (size_t c = 0; c < size_t{2} * outputs; ++c)
+          count += widenBfloat16(data<uint16_t>(y)[r * 2 * outputs + c]) !=
+                   widenBfloat16(roundBfloat16(float((tiled ? staged : exact)[r * outputs + c % outputs])));
+      require(!count, what + std::to_string(rows) + " in two parts: " + std::to_string(count) + " outputs differ");
+    }
     // The control: a wrong bit in the codes, then in the scales.
     for (const size_t at : {rowBytes(f, kIn) * 5u - 1u, rowBytes(f, kIn) * 5u + 5u}) {
       data<uint8_t>(m.values)[at] ^= 0x18;
@@ -504,6 +526,22 @@ void routerLogits(MetalBackend &backend) {
     const std::string what = "router logits, rows " + std::to_string(rows);
     const size_t count = off(rows, want);
     require(!count, what + ": " + std::to_string(count) + " differ from the CPU product");
+    // The same matrix as two parts of one result.
+    splash::ops::TextMatrix whole{{}, 2 * kOut, kIn};
+    for (const uint32_t first : {0u, kOut}) {
+      splash::ops::TextMatrix part = m;
+      part.first = first;
+      part.stride = 2 * kOut;
+      whole.parts.push_back(part);
+    }
+    const auto y = sharedBuffer(backend, uint64_t{rows} * kOut * 8);
+    CommandGraph graph;
+    text.project(graph, whole, x, y, rows, true);
+    static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
+    size_t apart = 0;
+    for (size_t r = 0; r < rows; ++r)
+      for (size_t c = 0; c < size_t{2} * kOut; ++c) apart += data<float>(y)[r * 2 * kOut + c] != want[r * kOut + c % kOut];
+    require(!apart, what + " in two parts: " + std::to_string(apart) + " differ");
     if (rows < 4) continue;
     data<uint8_t>(m.values)[size_t{kIn} * 77 + 1234] ^= 0x18;
     require(off(rows, want) > 0, what + ": a wrong bit went unseen");
