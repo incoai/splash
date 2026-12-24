@@ -1686,9 +1686,10 @@ void requireStatesCapturedInsideCommands(model::Runtime &executor, const kv::Pag
           "the window captured after a restore took the wrong positions from the restored window");
 
   // The request whose second command ends at 2080, and the same restore from
-  // its state.
+  // its state: a score request as the one above, since a score's prefill runs
+  // split-free and rounds otherwise than a generation's.
   if (scans) {
-    beginCold(executor, makeRequest(404, prompt, 1), 0);
+    beginCold(executor, scoring(404, tokens), 0);
     executor.setDraftContextPlan(404, planDraftContext(0, longer, boundaries));
     const std::vector<uint32_t> endedPages = table({prefix, pageRange(15, 50)});
     prefill(404, 0, tokens.first(split), endedPages);
