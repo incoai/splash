@@ -196,7 +196,9 @@ prompts skip re-prefilling matched prefixes. With `--max-cache-disk` and a
 size, such as `16G`, pages (186 KB for 32 tokens) and states (28.4 MB each, at
 most eight of them in memory, or two a lane) that leave memory go to the [SSD
 cache](server.md#ssd-cache) and come back from it; without a size it is off,
-and `auto` counts as none. A running request's KV stays in memory: there is no
+and `auto` counts as none. `--persistent-cache` keeps it across restarts, one
+directory for each pack (by its files' digests, so a moved or touched file
+changes nothing) and state format. A running request's KV stays in memory: there is no
 SSD spill, external
 draft or LoRA adapter for this target.
 

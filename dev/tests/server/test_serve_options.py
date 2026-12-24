@@ -430,6 +430,9 @@ class ServeOptionsTests(unittest.TestCase):
                 "200G",
                 "--cache-history-spacing",
                 "16K",
+                "--persistent-cache",
+                "--cache-dir",
+                "/srv/cache",
             ]
         )
         api._resident_options(args)
@@ -438,6 +441,8 @@ class ServeOptionsTests(unittest.TestCase):
         for flag, value in (
             ("--max-cache-disk-writes", str(200 << 30)),
             ("--cache-history-spacing", "16384"),
+            ("--persistent-cache", "on"),
+            ("--cache-dir", "/srv/cache"),
         ):
             self.assertEqual(command[command.index(flag) + 1], value)
 

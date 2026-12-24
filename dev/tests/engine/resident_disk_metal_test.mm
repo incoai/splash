@@ -5,6 +5,7 @@
 #include "AwakeClock.hpp"
 #include "TestCache.hpp"
 #include "TestChecks.hpp"
+#include "TestFiles.hpp"
 #include "engine/Engine.hpp"
 #include "engine/ResidentCache.hpp"
 #include "metal/MetalBackend.hpp"
@@ -329,16 +330,99 @@ void testConversationsComeBackFromTheSsd(metal::MetalBackend &backend, ResidentD
   }
 }
 
+// A pack's record as the installer writes it, one file of `digest`.
+void recordPack(const std::filesystem::path &root, std::string_view digest, uint64_t written) {
+  test::writeFile(root / "model.json", R"({"version":1,"files":{"tokenizer/config.json":{"digest":")" +
+                                           std::to_string(written) + R"("},"target/nano.gguf":{"path":"/)" +
+                                           std::to_string(written) + R"(","mtime_ns":)" + std::to_string(written) +
+                                           R"(,"digest":")" + std::string(digest) + R"("}}})");
+}
+
+// A persistent tier's directory is named after the pack and the format of
+// what its copies hold, and after nothing else.
+void testTheNamespaceNamesThePackAndTheFormat() {
+  const test::TemporaryDirectory root("splash-resident-names");
+  const auto pack = [&](std::string_view digest, uint64_t written) {
+    recordPack(root.path(), digest, written);
+    return model::NemoChonk::packIdentity(root.path());
+  };
+  const std::string first = pack("aa", 1);
+  require(first == pack("aa", 2) && first != pack("ab", 1), "a pack is not named by its content");
+  const std::string name = engine::residentCacheNamespace(first, false, 100, 10);
+  require(name.size() == engine::CacheDirectory::kNamespaceDigits &&
+              name == engine::residentCacheNamespace(first, false, 100, 10) &&
+              name != engine::residentCacheNamespace(pack("ab", 1), false, 100, 10) &&
+              name != engine::residentCacheNamespace(first, true, 100, 10) &&
+              name != engine::residentCacheNamespace(first, false, 101, 10) &&
+              name != engine::residentCacheNamespace(first, false, 100, 11),
+          "a namespace does not follow the pack and the format");
+  std::filesystem::remove(root.path() / "model.json");
+  bool refused = false;
+  try {
+    static_cast<void>(model::NemoChonk::packIdentity(root.path()));
+  } catch (const std::invalid_argument &) {
+    refused = true;
+  }
+  require(refused, "a pack without a record has a name");
+}
+
+// A conversation comes back in the next engine from the files the last one
+// left, bit for bit; not for another pack, and not from a file whose state
+// changed, which the read's checksum refuses.
+void testConversationsSurviveARestart(metal::MetalBackend &backend, ResidentDecoder &decoder) {
+  const test::TemporaryDirectory root("splash-resident-restart");
+  engine::RuntimeResourcesConfig config = cacheConfig(uint64_t{1} << 30);
+  config.persistentCache = true;
+  config.cacheRoot = root.path() / "cache";
+  config.modelRoot = root.path();
+  constexpr uint32_t point = 7 * kv::kPageTokens;
+  const auto prompt = promptOf(point + 1, 40);
+  std::vector<float> cold;
+  const auto serve = [&](uint32_t found, std::string_view what) {
+    // Nothing of the last engine is left in memory.
+    for (uint32_t page = 0; page < 2 * kRequestPages; ++page)
+      for (const auto span : decoder.pageSpans(page)) std::ranges::fill(span, std::byte{0});
+    Served served(backend, decoder, config);
+    served.cache().beginServing();
+    const Events run = served.run(prompt, 0);
+    require(run.start.matchedPromptTokens == found, what);
+    if (cold.empty()) cold = run.logits;
+    require(run.logits.size() == cold.size() &&
+                !std::memcmp(run.logits.data(), cold.data(), cold.size() * sizeof(float)),
+            "a prompt after a restart differs from a cold one");
+    served.emptyMemory();
+    require(served.cache().closePersistentCache(), "the cache did not close");
+  };
+  recordPack(root.path(), "aa", 1);
+  serve(0, "a new cache held the prompt");
+  recordPack(root.path(), "aa", 2);
+  serve(point, "a conversation did not survive a restart");
+  recordPack(root.path(), "ab", 2);
+  serve(0, "another pack took the copies back");
+  recordPack(root.path(), "aa", 3);
+  for (const auto &cache : std::filesystem::directory_iterator(config.cacheRoot)) {
+    std::fstream file(cache.path() / "state.slots", std::ios::in | std::ios::out | std::ios::binary);
+    file.seekg(4096);
+    const char changed = static_cast<char>(file.get() ^ 1);
+    file.seekp(4096);
+    file.put(changed);
+    require(bool(file.flush()), "cannot change a state's copy");
+  }
+  serve(0, "a changed state was restored");
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
   try {
     if (argc != 3) throw std::invalid_argument("usage: resident-disk METALLIB PACK_DIRECTORY");
+    testTheNamespaceNamesThePackAndTheFormat();
     metal::MetalBackend backend(argv[1]);
     const auto floor = ResidentDecoder::minimumExpertMemoryBytes();
     ResidentDecoder decoder(backend, std::filesystem::path(argv[2]) / "target", kContext, 0, kLanes, true,
                             {floor, floor});
     testConversationsComeBackFromTheSsd(backend, decoder);
+    testConversationsSurviveARestart(backend, decoder);
     static_cast<void>(decoder.allocateExtent(0, kv::PageForm::Full));
     decoder.keepStatesIn(std::make_shared<model::SlotFile>(
         model::SlotFile::slotBytesFor(decoder.stateBytes()), std::make_shared<model::DiskBudget>(uint64_t{1} << 30)));

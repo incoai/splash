@@ -240,8 +240,8 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv) {
   requireModelRoot(argv[2], result);
   result.maxContext = parseLimit<uint32_t>(argv[3], "MAX_CONTEXT");
   if (result.residentTarget) {
-    if (loopAdapter || result.persistentCache)
-      throw UsageError("this target runs without a loop adapter or persistent cache");
+    if (loopAdapter)
+      throw UsageError("this target runs without a loop adapter");
     if (result.lanes > model::NemoChonk::maximumLanes)
       throw UsageError("--max-concurrent-requests requires an integer in [1, " +
                        std::to_string(model::NemoChonk::maximumLanes) + "] for this target");

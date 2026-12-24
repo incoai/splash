@@ -2,8 +2,10 @@
 
 #include "StderrLine.hpp"
 #include "engine/DiskLabels.hpp"
+#include "model/WeightStore.hpp"
 
 #include <algorithm>
+#include <sstream>
 #include <stdexcept>
 #include <utility>
 
@@ -22,12 +24,27 @@ DiskTier openTier(const RuntimeResourcesConfig &config, const model::ResidentDec
     return off;
   }
   const model::SlotFile::Options options{.deferWrites = readers->criticalBusyProbe()};
-  return openDiskTier(config, {}, quota,
+  const std::string name =
+      config.persistentCache
+          ? residentCacheNamespace(model::NemoChonk::packIdentity(config.modelRoot),
+                                   config.weights == model::gguf::Float16Weights::Q8_0, stateBytes,
+                                   format.payloadBytes(kv::Component::Base))
+          : std::string{};
+  return openDiskTier(config, name, quota,
                       {{model::SlotFile::slotBytesFor(format.payloadBytes(kv::Component::Base)), options}},
                       kvSlotLabelBytes(false), stateBytes, options, false, readers);
 }
 
 } // namespace
+
+std::string residentCacheNamespace(std::string_view packIdentity, bool quantizedTrunk, uint64_t stateBytes,
+                                   uint64_t pageBytes) {
+  std::ostringstream canonical;
+  canonical << "splash-resident-cache-v" << kPersistentCacheFormat << '.' << model::NemoChonk::cacheFormat << '\n'
+            << packIdentity << (quantizedTrunk ? " trunk q8_0\n" : "\n") << "page " << kv::kPageTokens << ' '
+            << pageBytes << "\nstate " << stateBytes << '\n';
+  return model::weightDigest(canonical.str()).substr(0, CacheDirectory::kNamespaceDigits);
+}
 
 ResidentPages::ResidentPages(const model::ResidentDecoder &decoder)
     : target(decoder), held{decoder.pageSpanBytes()} {}
@@ -52,6 +69,7 @@ ResidentCache::ResidentCache(const RuntimeResourcesConfig &config, model::Reside
                              std::shared_ptr<model::SsdReaders> readers)
     : target_(target), pages_(target),
       disk_(openTier(config, target, ResidentPageFormat(pages_.layout()), readers)),
+      persistent_(std::move(disk_.persistent)),
       tier_(disk_.kv.empty() ? nullptr
                              : std::make_unique<Tier>(pages_, ResidentPageFormat(pages_.layout()), disk_.kv,
                                                       std::move(readers))),
@@ -61,10 +79,17 @@ ResidentCache::ResidentCache(const RuntimeResourcesConfig &config, model::Reside
   if (DiskSpace *space = disk_.space.get())
     cache_.setDiskMeasure([space] { space->measure(); }, [space] { return space->fullReportWaits(); });
   if (!disk_.offReason.empty()) cache_.setDiskOff(disk_.offReason);
+  persistent_.adopt(
+      cache_,
+      [this](const model::SlotRecord &record, kv::Component part, std::shared_ptr<KvDiskSlot> into) {
+        return tier_->adopt(record, part, std::move(into));
+      },
+      [this](const model::SlotRecord &record, uint32_t) { return target_.adoptState(record); });
   target_.setKvMemory(&kvMemory_);
 }
 
 ResidentCache::~ResidentCache() {
+  persistent_.seal();
   target_.setKvMemory(nullptr);
   target_.keepStatesIn(nullptr);
 }

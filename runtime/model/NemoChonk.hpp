@@ -140,6 +140,14 @@ public:
   void finishStep(uint32_t lane = 0, bool copyLogits = true);
   [[nodiscard]] std::span<const float> logits(uint32_t lane = 0) const;
   static uint64_t pageBytes();
+  // The version of what captureState and a page's spans hold, beside their
+  // sizes: a change to their order or meaning raises it, and with it every
+  // persistent cache starts anew.
+  static constexpr uint32_t cacheFormat = 1;
+  // A SHA-256 of the weights installed at `root`, by the content digests its
+  // model.json records of them: the same for the same pack wherever its files
+  // lie and whenever they were written. std::invalid_argument without them.
+  static std::string packIdentity(const std::filesystem::path &root);
   static uint64_t stateSnapshotBytes(bool externalDraft = false);
   [[nodiscard]] uint64_t snapshotBytes() const noexcept;
   void captureState(uint32_t lane, std::span<uint8_t> dst) const;

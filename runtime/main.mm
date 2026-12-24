@@ -272,9 +272,8 @@ constexpr auto kFlushBudget = supervision::kFlush;
 // newest restore points reach the disk, then the cache closes. An engine
 // that fails meanwhile writes nothing more, and its cache counts as ending
 // uncleanly.
-void closePersistentCache(engine::FdTransport &transport,
-                          engine::ServingRuntime &runtime) {
-  engine::NativeRuntime &loop = runtime.nativeLoop();
+void closePersistentCache(engine::FdTransport &transport, engine::NativeRuntime &loop,
+                          const std::function<bool()> &close) {
   const bool flushed = transport.runFlush(loop, kFlushBudget);
   if (!loop.engineHealthy()) {
     writeStderrLine("error: the engine failed while it saved its newest restore points (" +
@@ -283,7 +282,7 @@ void closePersistentCache(engine::FdTransport &transport,
   }
   if (!flushed)
     logLine("Persistent cache: stopping before every newest restore point reached the disk.");
-  if (!runtime.resources().closePersistentCache())
+  if (!close())
     writeStderrLine("error: the persistent cache did not reach the disk; the next start takes it "
                     "back on probation.");
 }
@@ -406,6 +405,7 @@ int serveResident(engine::RuntimeBootstrapConfig config, engine::FdTransport &tr
   governor.ledger().close(claim);
   for (model::ElasticPool *elastic : target->pools()) governor.ledger().addPool(*elastic);
   ResidentCache resident(resources, *target, readers);
+  config.nativeLoop.engineFailed = [&] { resident.engineFailed(); };
   core.prefillCheckpointTokens = 0;
   core.vocabularySize = ResidentModel::vocabulary;
   core.weights = WeightResidencyConfig{&target->weightMemory(), admit, resources.idleReleaseSeconds * 1000};
@@ -442,9 +442,12 @@ int serveResident(engine::RuntimeBootstrapConfig config, engine::FdTransport &tr
   });
   loop.announceReady({.maxConcurrentRequests = lanes,.maxContextTokens = context, .vision = core.maxImagePatches != 0,
                       .vocabularySize = core.vocabularySize, .stopTokens = {2}, .maskRows = 1});
+  resident.beginServing();
   const auto exit = transport.run(loop);
   if (!loop.engineHealthy()) writeStderrLine("error: " + loop.engineFailure());
   if (!backend.healthy()) _exit(static_cast<int>(exit));
+  if (resident.cache().persistent() && loop.engineHealthy())
+    closePersistentCache(transport, loop, [&] { return resident.closePersistentCache(); });
   backend.stop();
   return static_cast<int>(exit);
 }
@@ -550,7 +553,8 @@ int serveNative(int argc, char **argv) {
   // Not only after CleanEof: a protocol or I/O failure leaves the engine
   // healthy, and its newest restore points still reach the disk.
   if (runtime->resources().cache().persistent() && runtime->nativeLoop().engineHealthy())
-    closePersistentCache(transport, *runtime);
+    closePersistentCache(transport, runtime->nativeLoop(),
+                         [&] { return runtime->resources().closePersistentCache(); });
   return static_cast<int>(exit);
 }
 

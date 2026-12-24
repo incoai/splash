@@ -31,6 +31,7 @@
 #include <atomic>
 #include <cmath>
 #include <cstring>
+#include <map>
 #include <optional>
 #include <string>
 #include <thread>
@@ -4013,6 +4014,33 @@ uint64_t NemoChonk::pageBytes() {
   const uint64_t targetPerToken = 2 * (SPARSE_MQA_WIDTH + SPARSE_MQA_WIDTH / 128u) + SPARSE_INDEX_WIDTH + 1u;
   const uint64_t predictorPerToken = targetPerToken;
   return kv::kPageTokens * (targetLayers * targetPerToken + predictorPerToken);
+}
+
+std::string NemoChonk::packIdentity(const std::filesystem::path &root) {
+  @autoreleasepool {
+    NSData *data = [NSData dataWithContentsOfFile:@((root / "model.json").c_str())];
+    id record = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
+    id files = [record isKindOfClass:NSDictionary.class] ? record[@"files"] : nil;
+    std::map<std::string, std::string> digests;
+    if ([files isKindOfClass:NSDictionary.class])
+      for (id name in files) {
+        const std::string path = [name UTF8String];
+        if (!path.starts_with("target/") && !path.starts_with("predictor/") && !path.starts_with("draft/") &&
+            !path.starts_with("vision/"))
+          continue;
+        id entry = files[name];
+        id digest = [entry isKindOfClass:NSDictionary.class] ? entry[@"digest"] : nil;
+        if (![digest isKindOfClass:NSString.class])
+          throw std::invalid_argument("model.json records no digest of " + path);
+        digests[path] = [digest UTF8String];
+      }
+    if (digests.empty())
+      throw std::invalid_argument("a persistent cache is named after the weights model.json records, and " +
+                                  root.string() + " has no such record");
+    std::string canonical;
+    for (const auto &[path, digest] : digests) canonical += path + '\t' + digest + '\n';
+    return weightDigest(canonical);
+  }
 }
 
 uint64_t NemoChonk::stateSnapshotBytes(bool externalDraft) {

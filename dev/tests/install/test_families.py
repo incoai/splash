@@ -20,8 +20,6 @@ UNUSABLE = {
         "--activations",
         "--verify-rows",
         "--chat-template-file",
-        "--persistent-cache",
-        "--cache-dir",
         "--sparse-kv-memory",
         "--state-format",
         "--cached-states",

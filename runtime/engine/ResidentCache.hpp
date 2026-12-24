@@ -11,6 +11,8 @@
 #include <cstdint>
 #include <memory>
 #include <span>
+#include <string>
+#include <string_view>
 #include <vector>
 
 namespace splash::engine {
@@ -52,11 +54,19 @@ private:
   ResidentPages::Layout layout_;
 };
 
+// The name of the directory a persistent tier of the resident target keeps
+// its files in, as persistentCacheNamespace names the other targets': from
+// the pack (model::NemoChonk::packIdentity), whether its trunk was quantized
+// as it loaded, and the format and sizes of what the copies hold.
+[[nodiscard]] std::string residentCacheNamespace(std::string_view packIdentity, bool quantizedTrunk,
+                                                 uint64_t stateBytes, uint64_t pageBytes);
+
 // The resident target's prefix cache: its pages and states in memory and,
 // with a quota (RuntimeResourcesConfig::cacheDisk), their copies on the SSD
 // tier every target uses, whose reads share `readers` with the target's
-// streamed experts. The target outlives it, and gives its K/V memory back
-// through it while idle (model::NemoChonk::setKvMemory).
+// streamed experts. A persistent tier (persistentCache) takes back what the
+// last process left as the cache is made. The target outlives it, and gives
+// its K/V memory back through it while idle (model::NemoChonk::setKvMemory).
 class ResidentCache final {
 public:
   ResidentCache(const RuntimeResourcesConfig &config, model::ResidentDecoder &target,
@@ -72,6 +82,10 @@ public:
   // (MemoryLedger's takeRights), and this target has no other. True while
   // it waits for a write.
   [[nodiscard]] bool drainReleased();
+  // RuntimeResources's calls of these names.
+  void beginServing() { persistent_.beginServing(); }
+  void engineFailed() noexcept { persistent_.engineFailed(); }
+  [[nodiscard]] bool closePersistentCache() { return persistent_.close(cache_); }
 
 private:
   using Tier = BasicKvPageTier<ResidentPages, ResidentPageFormat>;
@@ -95,6 +109,7 @@ private:
   model::ResidentDecoder &target_;
   ResidentPages pages_;
   DiskTier disk_;
+  PersistentTier persistent_;
   std::unique_ptr<Tier> tier_;
   KvPool pool_;
   Cache cache_;

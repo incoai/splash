@@ -1363,8 +1363,6 @@ RESIDENT_OPTIONS: dict[str, int | str | None] = {
     "--verify-rows": "all",
     "--loop-adapter": None,
     "--chat-template-file": None,
-    "--persistent-cache": None,
-    "--cache-dir": None,
     "--sparse-kv-memory": None,
     "--ple-memory": None,
     "--ple-file-cache": None,

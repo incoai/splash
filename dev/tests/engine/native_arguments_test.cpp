@@ -483,6 +483,19 @@ void testARelaunchKeepsItsFirstEnginesMaxContext() {
           "a relaunch of a --max-context within the native window lost it, or was served with YaRN");
 }
 
+// A resident target takes the SSD cache's options as every other does.
+void testAResidentTargetTakesTheSsdCache() {
+  const test::TemporaryDirectory root("splash-native-arguments");
+  std::filesystem::create_directory(root.path() / "target");
+  test::writeFile(root.path() / "config.json", R"({"model_type":"nemochonk"})");
+  const NativeArguments read =
+      parseCommand({"serve-native", root.path().string(), "131072", "auto", "5368709120", "--persistent-cache", "on",
+                    "--cache-dir", "/srv/cache", "--cache-history-spacing", "16384"});
+  require(read.residentTarget && read.persistentCache && read.cacheRoot == "/srv/cache" &&
+              read.maxCacheDisk.bytes == 5368709120 && read.cacheHistorySpacingTokens == 16384,
+          "a resident target's SSD cache did not reach the arguments as given");
+}
+
 int main(int argc, char **argv) {
   if (argc != 3) {
     std::cerr << "usage: " << argv[0] << " native_command_golden.txt MODEL_CONFIGS\n";
@@ -496,6 +509,7 @@ int main(int argc, char **argv) {
     testVerifyRows();
     testPleFileCacheDefault();
     testStreamedMemoryAndSpill();
+    testAResidentTargetTakesTheSsdCache();
     testRefusals();
     testARelaunchKeepsItsFirstEnginesMaxContext();
     std::cout << "native arguments tests passed\n";
