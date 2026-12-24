@@ -5,7 +5,7 @@
 // split into slot planes, and every expand and contract kernel over those
 // slots against a CPU product. A flipped bit of a plane must show in each.
 // For the trunk's K-quants and IQ4_XS the loader's reading of them, and the
-// projections over native Q4_K and Q5_K rows.
+// projections and the draft head over native Q4_K and Q5_K rows.
 #include "GgufFormatReference.hpp"
 #include "TestBuffers.hpp"
 #include "TestChecks.hpp"
@@ -453,6 +453,111 @@ void trunkProjections(MetalBackend &backend, Fmt f) {
   std::printf("%-15s projections equal the CPU product, a wrong bit is seen\n", fmtName(f));
 }
 
+// The draft head over native Q4_K and Q5_K rows against the same weights in
+// bf16, which hold them exactly: the packed proxy, the greedy tokens and the
+// sampled distributions must be the same bits. The greedy tokens must also be
+// the best of the whole head by the CPU's product.
+void draftHead(MetalBackend &backend, Fmt f) {
+  constexpr uint32_t kVocab = 2048 + 512, kBase = 2048, kCap = kBase + 32, kQueries = 4, kRare = 2300;
+  constexpr uint32_t kTiles = kCap / TEXT_PROXY_TILE_ROWS;
+  std::mt19937 rng(0x68656164 + f);
+  const std::string what = std::string(fmtName(f)) + " draft head";
+  const float unit = 1.0F / 4096;
+  auto native = makeNative(f, kVocab, WIDE_WIDTH, rng, [&] { return f2h(unit); });
+  // Scales of 1, 2 or 4 and any minimum: weights of 7 bits.
+  for (size_t b = 0; b < native.size(); b += kQuantFormats[f].block_bytes)
+    for (uint32_t j = 0; j < 4; ++j) {
+      uint8_t *sc = native.data() + b + 4;
+      const uint32_t low = 1u << (rng() % 3), high = 1u << (rng() % 3), least = rng() % 64, most = rng() % 64;
+      sc[j] = uint8_t(low);
+      sc[j + 4] = uint8_t(least | (most >> 4) << 6);
+      sc[j + 8] = uint8_t(high | (most & 15u) << 4);
+    }
+  const auto values = valuesOf(f, native, kVocab, WIDE_WIDTH);
+  splash::ops::TextMatrix heads[2] = {{sharedBuffer(backend, native.size()), kVocab, WIDE_WIDTH},
+                                      {sharedBuffer(backend, values.size() * 2), kVocab, WIDE_WIDTH}};
+  heads[0].trunkFormat = fmtName(f);
+  std::memcpy(heads[0].values.contents(), native.data(), native.size());
+  for (size_t i = 0; i < values.size(); ++i) {
+    data<uint16_t>(heads[1].values)[i] = roundBfloat16(values[i]);
+    require(widenBfloat16(roundBfloat16(values[i])) == values[i], what + ": the test's weights do not fit bf16");
+  }
+  // Each query leans to one token, the last to one outside the base rows.
+  const uint32_t wanted[kQueries] = {1100, 1777, 2047, kRare};
+  const auto x = sharedBuffer(backend, uint64_t{kQueries} * WIDE_WIDTH * 2);
+  std::vector<uint32_t> best(kQueries);
+  for (uint32_t q = 0; q < kQueries; ++q) {
+    std::vector<double> row(WIDE_WIDTH);
+    for (uint32_t k = 0; k < WIDE_WIDTH; ++k) {
+      row[k] = std::clamp(std::round(values[size_t{wanted[q]} * WIDE_WIDTH + k] / unit / 24.0F), -3.0F, 3.0F) / 16.0;
+      data<uint16_t>(x)[size_t{q} * WIDE_WIDTH + k] = roundBfloat16(float(row[k]));
+    }
+    double top = -1e30;
+    for (uint32_t t = 1000; t < kVocab; ++t) {
+      if (t >= kBase && t != kRare) continue; // no other token outside the base is packed
+      double sum = 0;
+      for (uint32_t k = 0; k < WIDE_WIDTH; ++k) sum += row[k] * values[size_t{t} * WIDE_WIDTH + k];
+      if (sum > top) top = sum, best[q] = t;
+    }
+    require(best[q] == wanted[q], what + ": the test's query does not lean to its token");
+  }
+  const auto pairs = sharedBuffer(backend, 8), params = sharedBuffer(backend, kQueries * sizeof(TextDraftRowParams));
+  data<uint32_t>(pairs)[0] = kBase;
+  data<uint32_t>(pairs)[1] = kRare;
+  splash::ops::HybridText text(backend, 8, 64);
+  struct Result {
+    std::vector<uint8_t> codes, scales, greedy, sampled, distributions;
+    bool operator==(const Result &) const = default;
+  };
+  auto draft = [&](const splash::ops::TextMatrix &head) {
+    auto zeroed = [&](uint64_t bytes) {
+      auto b = sharedBuffer(backend, bytes);
+      std::memset(b.contents(), 0, bytes);
+      return b;
+    };
+    auto bytes = [](const MetalBuffer &b) { return std::vector<uint8_t>(data<uint8_t>(b), data<uint8_t>(b) + b.sizeBytes()); };
+    splash::ops::ProxyDraftHead proxy{zeroed(uint64_t{kTiles} * TEXT_PROXY_GPS * TEXT_PROXY_TILE_ROWS * 16),
+                                      zeroed(uint64_t{kTiles} * TEXT_PROXY_GPS * TEXT_PROXY_TILE_ROWS * 4),
+                                      zeroed(uint64_t{kCap} * 4), kCap, kBase + 1};
+    std::fill_n(data<uint32_t>(proxy.dv2v), kCap, UINT32_MAX);
+    Result r;
+    const auto ids = zeroed(kQueries * 4), dist = zeroed(kQueries * sizeof(TextProxySampleDist));
+    for (const float temperature : {0.0F, 0.7F}) {
+      for (uint32_t q = 0; q < kQueries; ++q)
+        data<TextDraftRowParams>(params)[q] = {TEXT_ALLOW_MASKED, temperature, 11u + q, 5u, 0u, {}};
+      CommandGraph graph;
+      text.packProxyRows(graph, head, proxy, pairs, kBase, true, 0);
+      text.packProxyRows(graph, head, proxy, pairs, 1, false, 0);
+      text.proposeProxy(graph, head, proxy, x, params, ids, dist, kQueries);
+      static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
+      (temperature > 0 ? r.sampled : r.greedy) = bytes(ids);
+    }
+    r.codes = bytes(proxy.codes), r.scales = bytes(proxy.scales), r.distributions = bytes(dist);
+    return r;
+  };
+  const Result rows = draft(heads[0]), wide = draft(heads[1]);
+  require(rows.codes == wide.codes && rows.scales == wide.scales, what + ": the packed proxy differs from bf16's");
+  require(!std::memcmp(rows.greedy.data(), best.data(), rows.greedy.size()), what + ": a greedy token is not the best");
+  require(rows == wide, what + ": the drafted tokens or their probabilities differ from bf16's");
+  // The control: a wrong bit in a packed row's codes, then in the rare token's.
+  for (const uint32_t token : {1100u, kRare}) {
+    uint8_t &byte = data<uint8_t>(heads[0].values)[uint64_t{token + 1u} * rowBytes(f, WIDE_WIDTH) - 1];
+    byte ^= 0x88;
+    require(!(draft(heads[0]) == wide), what + ": a wrong bit went unseen");
+    byte ^= 0x88;
+  }
+  rejects([&] {
+    CommandGraph graph;
+    auto small = heads[0];
+    small.values = backend.view(small.values, 0, native.size() - rowBytes(f, WIDE_WIDTH));
+    splash::ops::ProxyDraftHead proxy{sharedBuffer(backend, uint64_t{kTiles} * TEXT_PROXY_GPS * TEXT_PROXY_TILE_ROWS * 16),
+                                      sharedBuffer(backend, uint64_t{kTiles} * TEXT_PROXY_GPS * TEXT_PROXY_TILE_ROWS * 4),
+                                      sharedBuffer(backend, uint64_t{kCap} * 4), kCap, kBase};
+    text.packProxyRows(graph, small, proxy, pairs, kBase, true, 0);
+  }, "proxy source weights", what + ": a head a row short was accepted");
+  std::printf("%-15s proxy, tokens and probabilities equal bf16's, a wrong bit is seen\n", what.c_str());
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -467,7 +572,10 @@ int main(int argc, char **argv) {
     for (const Fmt f : {Q4K, Q5K, Q6K, IQ4XS, IQ2XXS})
       if (testedFormat(f)) trunkDecoding(f);
     for (const Fmt f : {Q4K, Q5K})
-      if (testedFormat(f)) trunkProjections(backend, f);
+      if (testedFormat(f)) {
+        trunkProjections(backend, f);
+        draftHead(backend, f);
+      }
     std::puts("nano formats passed");
     return 0;
   } catch (const std::exception &error) {

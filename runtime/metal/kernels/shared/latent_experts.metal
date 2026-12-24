@@ -3526,3 +3526,74 @@ kernel void text_proxy_rescore_bf16(device const bfloat *x [[buffer(0)]],
   threadgroup_barrier(mem_flags::mem_threadgroup);
   if (!tid) text_proxy_finalize(row, p.vocab_size, row_params, tg_tok, tg_exact, ids_out, sample_dist);
 }
+
+// The two _bf16 kernels over a head of native Q4_K or Q5_K rows.
+template <class F>
+kernel void text_proxy_pack_rows_k(device const uchar *weight [[buffer(0)]], device const uint2 *pairs [[buffer(1)]],
+                                   device uint4 *proxy_codes [[buffer(2)]], device half2 *proxy_scales [[buffer(3)]],
+                                   device uint *dv2v [[buffer(4)]], constant TextProxyPackParams &p [[buffer(5)]],
+                                   uint g [[threadgroup_position_in_grid]],
+                                   uint tid [[thread_index_in_threadgroup]]) {
+  threadgroup uint tg_lo[TEXT_PROXY_BLOCKS];
+  threadgroup uint tg_hi[TEXT_PROXY_BLOCKS];
+  threadgroup half tg_sc[TEXT_PROXY_BLOCKS];
+  if (g >= p.count) return;
+  const uint dst_row = p.sequential ? (p.base_row + g) : pairs[g].x;
+  const uint src_tok = p.sequential ? (p.base_row + g) : pairs[g].y;
+  float4 quads[8];
+  trunk_group<F>(weight + ulong(src_tok) * (WIDE_WIDTH / 256u) * F::Bytes, tid, quads);
+  float w[32];
+  for (uint k = 0; k < 32u; ++k) w[k] = quads[k / 4u][k % 4u];
+  uint lo = 0u, hi = 0u;
+  half qsc = half(0.0f);
+  text_proxy_quantize_block(w, lo, hi, qsc);
+  text_proxy_pack_store(dst_row, src_tok, lo, hi, qsc, tg_lo, tg_hi, tg_sc, proxy_codes, proxy_scales, dv2v, tid);
+}
+
+template <class F>
+kernel void text_proxy_rescore_k(device const bfloat *x [[buffer(0)]], device const uchar *weight [[buffer(1)]],
+                                 device const uint *dv2v [[buffer(2)]], device const float *cand_val [[buffer(3)]],
+                                 device const uint *cand_row [[buffer(4)]],
+                                 device const TextDraftRowParams *row_params [[buffer(5)]],
+                                 device uint *ids_out [[buffer(6)]],
+                                 device TextProxySampleDist *sample_dist [[buffer(7)]],
+                                 constant TextProxyRescoreParams &p [[buffer(8)]],
+                                 uint2 g [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+                                 uint lane [[thread_index_in_simdgroup]],
+                                 uint sg [[simdgroup_index_in_threadgroup]]) {
+  threadgroup bfloat4 x_tg[WIDE_WIDTH / 4u];
+  threadgroup float tg_val[256];
+  threadgroup uint tg_row[256];
+  threadgroup uint tg_tok[TEXT_PROXY_TOP_CANDS];
+  threadgroup float tg_exact[TEXT_PROXY_TOP_CANDS];
+  const uint row = g.y;
+  if (row >= p.rows) return;
+  device const bfloat4 *x_row = reinterpret_cast<device const bfloat4 *>(x + ulong(row) * WIDE_WIDTH);
+  for (uint i = tid; i < WIDE_WIDTH / 4u; i += 512u) x_tg[i] = x_row[i];
+  text_proxy_select_top64(cand_val, cand_row, dv2v, row, p.n_cands, tg_val, tg_row, tg_tok, tg_exact, tid, lane, sg);
+  for (uint pass = 0; pass < TEXT_PROXY_TOP_CANDS / 16u; ++pass) {
+    const uint cand = pass * 16u + sg;
+    const uint tok = tg_tok[cand];
+    if (tok >= p.vocab_size) continue;
+    device const uchar *w = weight + ulong(tok) * (WIDE_WIDTH / 256u) * F::Bytes;
+    float acc = 0.0f;
+    for (uint j = lane; j < TEXT_PROXY_BLOCKS; j += 32u) {
+      float4 quads[8];
+      trunk_group<F>(w, j, quads);
+#pragma unroll
+      for (uint i = 0; i < 8u; ++i) acc += dot(float4(x_tg[j * 8u + i]), quads[i]);
+    }
+    const float exact = simd_sum(acc);
+    if (!lane) tg_exact[cand] = exact;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (!tid) text_proxy_finalize(row, p.vocab_size, row_params, tg_tok, tg_exact, ids_out, sample_dist);
+}
+
+#define TEXT_PROXY_K(F, f)                                                                                    \
+  template [[host_name("text_proxy_pack_rows_" f)]] kernel decltype(text_proxy_pack_rows_k<F>)                \
+      text_proxy_pack_rows_k<F>;                                                                              \
+  template [[host_name("text_proxy_rescore_" f)]] kernel decltype(text_proxy_rescore_k<F>) text_proxy_rescore_k<F>;
+TEXT_PROXY_K(TrunkQ4K, "q4k")
+TEXT_PROXY_K(TrunkQ5K, "q5k")
+#undef TEXT_PROXY_K

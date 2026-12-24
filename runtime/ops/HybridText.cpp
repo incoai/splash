@@ -995,9 +995,10 @@ void HybridText::packProxyRows(CommandGraph &graph, const TextMatrix &head, cons
     graph.add("text_proxy_pack_rows_q8", {head.values, head.scales, pairs, proxy.codes, proxy.scales, proxy.dv2v}, p,
               {count, 1, 1}, {TEXT_PROXY_BLOCKS, 1, 1});
   } else {
-    requireBytes(head.values, uint64_t{head.inputs} * head.outputs * 2u, "BF16 proxy source weights");
-    graph.add("text_proxy_pack_rows_bf16", {head.values, pairs, proxy.codes, proxy.scales, proxy.dv2v}, p,
-              {count, 1, 1}, {TEXT_PROXY_BLOCKS, 1, 1});
+    requireBytes(head.values, (head.trunkFormat ? head.trunkRowBytes() : uint64_t{head.inputs} * 2u) * head.outputs,
+                 "proxy source weights");
+    graph.add(std::string("text_proxy_pack_rows_") + (head.trunkFormat ? head.trunkFormat : "bf16"),
+              {head.values, pairs, proxy.codes, proxy.scales, proxy.dv2v}, p, {count, 1, 1}, {TEXT_PROXY_BLOCKS, 1, 1});
   }
 }
 
@@ -1029,8 +1030,9 @@ void HybridText::proposeProxy(CommandGraph &graph, const TextMatrix &head, const
               {in, head.values, head.scales, proxy.dv2v, proxyCandVal_, proxyCandRow_, rowParams, idsOut, sampleDist},
               rp, {1, rows, 1}, {512, 1, 1});
   } else {
-    requireBytes(head.values, uint64_t{head.inputs} * head.outputs * 2u, "BF16 proxy rescore weights");
-    graph.add("text_proxy_rescore_bf16",
+    requireBytes(head.values, (head.trunkFormat ? head.trunkRowBytes() : uint64_t{head.inputs} * 2u) * head.outputs,
+                 "proxy rescore weights");
+    graph.add(std::string("text_proxy_rescore_") + (head.trunkFormat ? head.trunkFormat : "bf16"),
               {in, head.values, proxy.dv2v, proxyCandVal_, proxyCandRow_, rowParams, idsOut, sampleDist}, rp,
               {1, rows, 1}, {512, 1, 1});
   }
