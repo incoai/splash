@@ -72,6 +72,15 @@ struct RuntimeCacheIdentity {
                                                             std::string_view buildId, kv::Layout targetKvLayout,
                                                             model::RopeScaling ropeScaling);
 
+// The format of a persistent cache's files and of what its copies hold. A
+// change to either, such as a fix to a kernel that writes KV or state or a
+// change to the block identities its labels record (blockIdentity), bumps
+// it, so that no start takes back copies of the old one. 3: every key went
+// through the reference implementation's RoPE frequencies
+// (model::rotaryInverseFrequencies), where format 2's went through others up
+// to an ulp apart.
+inline constexpr uint32_t kPersistentCacheFormat = 3;
+
 // The name of the directory a persistent cache tier keeps its files in:
 // what its copies hold, from the models that computed them, the KV and
 // state layouts, the target's RoPE scaling, bf16 activations and the format
@@ -87,6 +96,45 @@ struct PersistentCacheFiles final {
   std::unique_ptr<CacheDirectory> directory;
   std::vector<std::shared_ptr<model::SlotFile>> kv;
   std::shared_ptr<model::SlotFile> states;
+};
+
+// A persistent tier from its files' opening to its end: what a start takes
+// back, the marks a serving process leaves in its directory, and the close
+// that keeps its copies for the next one. Without a directory every call does
+// nothing.
+class PersistentTier final {
+public:
+  using AdoptKv = std::function<std::shared_ptr<KvDiskSlot>(const model::SlotRecord &record, kv::Component part,
+                                                            std::shared_ptr<KvDiskSlot> into)>;
+  using AdoptState =
+      std::function<std::shared_ptr<const CompositeState>(const model::SlotRecord &record, uint32_t tokens)>;
+
+  explicit PersistentTier(PersistentCacheFiles files) noexcept : files_(std::move(files)) {}
+  ~PersistentTier() { seal(); }
+  PersistentTier(const PersistentTier &) = delete;
+  PersistentTier &operator=(const PersistentTier &) = delete;
+
+  // Takes back the restore points the last process left (Cache::adopt) and
+  // opens the files for this one.
+  void adopt(Cache &cache, const AdoptKv &adoptKv, const AdoptState &adoptState);
+  // The process serves, on probation for its first minute; its engine
+  // failed; and its clean stop (RuntimeResources's calls of these names).
+  void beginServing();
+  void engineFailed() noexcept;
+  [[nodiscard]] bool close(Cache &cache);
+  // However the process ends, before its cache goes: the copies the cache
+  // lets go of stay for the next process.
+  void seal() noexcept;
+
+private:
+  void stopProbation() noexcept;
+
+  PersistentCacheFiles files_;
+  // Ends a probation once it has lasted, unless the process stops first.
+  std::thread probation_;
+  std::mutex probationMutex_;
+  std::condition_variable probationWake_;
+  bool probationStopped_ = false;
 };
 
 // A start refused for want of memory, by the host's reserve or a command out of
@@ -214,6 +262,43 @@ struct RuntimeResourcesConfig {
   std::function<MemoryPressure()> memoryPressure;
   std::function<bool()> cancelled;
 };
+
+// A KV file of the tier, one for each component of a block's copy
+// (kv::SlotFormat), base first: its slots' size and options.
+struct KvFile final {
+  uint64_t slotBytes = 0;
+  model::SlotFile::Options options;
+};
+
+// The SSD cache tier as a start opens its files (openDiskTier): its budget,
+// its state and KV files, a persistent tier's directory, and its volume's
+// measure; none of them when it is off, and no KV file when that alone
+// could not be made.
+struct DiskTier final {
+  std::shared_ptr<model::DiskBudget> budget;
+  std::shared_ptr<model::SlotFile> states;
+  std::vector<std::shared_ptr<model::SlotFile>> kv;
+  PersistentCacheFiles persistent;
+  std::unique_ptr<DiskSpace> space;
+  // Why it is off though it had a quota (its "SSD cache off" line).
+  std::string offReason;
+};
+
+// Opens the tier's files where the disk takes them, with `quotaBytes` (none
+// leaves it off), each with its slots' size and options: a persistent tier
+// keeps its files in a cache directory of its own; when another process
+// holds it or it cannot be used, the tier keeps temporary files, as without
+// one. The automatic tier opens files only on a volume where its limit would
+// hold two states and 1 GiB of KV: a persistent tier's root, whose caches
+// nobody holds count as the tier's, else the temporary files'. A relaunch
+// whose plan spills (`relaunchSpills`) opens temporary files whatever room
+// their volume has: the first engine's context it keeps may rest on the
+// tier's KV, and the room bounds each request's commitment instead
+// (Engine::admitSpill). Every start removes the root's stale caches.
+[[nodiscard]] DiskTier openDiskTier(const RuntimeResourcesConfig &config, const std::string &cacheNamespace,
+                                    uint64_t quotaBytes, const std::vector<KvFile> &kvFiles, uint32_t kvLabelBytes,
+                                    uint64_t stateBytes, const model::SlotFile::Options &stateOptions,
+                                    bool relaunchSpills, const std::shared_ptr<model::SsdReaders> &readers);
 
 enum class RuntimeResourceFailure {
   Other,
@@ -407,12 +492,8 @@ private:
                    std::unique_ptr<model::KvBlockCache> blockCache,
                    std::unique_ptr<model::KvHistoryStream> historyStream, bool spillAlways,
                    model::VerifyRows verifyRows);
-  // Takes back the restore points the last process left in a persistent
-  // tier (Cache::adopt) and opens its files for this one.
-  void adoptPersistentCache();
-  void stopProbation() noexcept;
 
-  PersistentCacheFiles persistentCache_;
+  PersistentTier persistentCache_;
   std::unique_ptr<metal::MetalBackend> backend_;
   // The engine's one pool of SSD readers: the model's streamed weights, the
   // KV tier, the readers of spilled KV and the disk tier's readings of its
@@ -452,11 +533,6 @@ private:
   bool spillAlways_ = false;
   // --verify-rows, which modelContext() passes on.
   model::VerifyRows verifyRows_ = model::VerifyRows::Auto;
-  // Ends a probation once it has lasted, unless the process stops first.
-  std::thread probation_;
-  std::mutex probationMutex_;
-  std::condition_variable probationWake_;
-  bool probationStopped_ = false;
 };
 
 // Where the model's side of the split (aneFfnModel) times and prepares it:
