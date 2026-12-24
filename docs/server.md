@@ -2008,6 +2008,37 @@ mode works this way with Claude Code 2.1.278 and later, and with 2.1.236, which
 asks no server; 2.1.269 and 2.1.277 ask on every request, read no such variable
 and deny the calls.
 
+`splash codex` gives Codex the server's context size. When a conversation
+reaches 90% of it, Codex compacts the conversation by replacing the older
+messages with a summary. Codex limits models outside its own list to 272,000
+tokens, so in a larger context it compacts at 244,800. How Codex gets the
+summary depends on the size of the context:
+
+- **256K or more** (`CODEX_COMPACTION_CONTEXT` in `install/clients.py`): Codex
+  asks the server for the summary ([compaction](api.md#compaction)). Most of the
+  prompt is already cached, so the summary starts sooner. Codex versions
+  before 0.162.0 ignore this setting and send their own request.
+- **Less than 256K**: Codex sends its own request, which leaves out the tools.
+  They come near the start of the prompt, so the server processes the whole
+  conversation again.
+
+Smaller contexts use Codex's own request because it leaves more room afterwards.
+Codex then keeps up to 80,000 bytes of the user's latest messages beside the
+summary, compared with 256,000 after a summary from the server. A web server log
+of 256,000 bytes is about 139,000 tokens with Qwen4's tokenizer, more than a
+128K context can hold. `compact_prompt` in Codex's configuration only applies to
+Codex's own request.
+
+To choose the method yourself, pass
+`-c 'model_providers.splash.capabilities.remote_compaction="v2"'` for a summary
+from the server, or the same with `"unsupported"` for Codex's own request.
+
+A conversation can still outgrow the context, or the memory the server has for
+it, for example after you paste a lot of text. Every request then returns
+`context_length_exceeded`. To recover, resume the conversation with
+`"unsupported"` and enter `/compact`. Codex's own request drops the oldest
+messages until the rest fits.
+
 `splash pi` adds a `splash` provider to Pi's `models.json` (`splash-<port>` for
 a server on another port), preserving other providers, settings and sessions.
 It rewrites the file as plain JSON, so it refuses one with the `//` comments or
