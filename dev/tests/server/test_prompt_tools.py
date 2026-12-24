@@ -142,7 +142,7 @@ class PromptToolsTests(unittest.TestCase):
                 rendered = self.post("/apply-template", body)["prompt"]
                 tokens = self.post("/tokenize", {"content": rendered})["tokens"]
                 job = self.harness.app.prepare(body, deadline=FOREVER)
-                self.assertEqual(tokens, job.prompt_tokens)
+                self.assertSequenceEqual(tokens, job.prompt_tokens)
                 self.assertEqual("<think>" in rendered, effort != "none")
         self.assertFalse(self.runtime.requests)
 

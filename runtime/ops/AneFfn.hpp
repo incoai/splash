@@ -6,6 +6,7 @@
 #include "metal/abi/ExecutionGeometry.h"
 #include "ops/AneFfnCalibration.hpp"
 #include "ops/Linear.hpp"
+#include "ops/Normalization.hpp"
 
 #include <array>
 #include <cstdint>
@@ -43,7 +44,8 @@ class Measurement;
 // the command again on the GPU alone, which every later command runs too. A
 // split that loses to the GPU alone pauses after a command whose results are
 // usable, and stops the same way once a probe after the pause loses too
-// (setBreaker, ane_ffn::Pause).
+// (setBreaker, ane_ffn::Pause). An FFN that ends in a post norm (End) adds
+// it to the residual after the join, which runs the norm.
 class AneFfn final {
 public:
   // A step runs on the smallest of the program's functions that holds it,
@@ -74,6 +76,13 @@ public:
 
   // The kinds of command: one step, or two pipelined steps.
   enum class Steps : uint8_t { One, Two };
+  // How its layers' FFNs end: adding their output to the residual as it is,
+  // or through a post norm (Muse Glimmer's), the norm that ends a sublayer
+  // (Normalization::addRmsResidual), which is nonlinear in the whole output,
+  // so that it runs once join() has added the ANE's part: the GPU's part then
+  // adds its down projection to rows of zeros, as the prefill tiles read a
+  // view of leading inputs only with their residual epilogue (Linear.cpp).
+  enum class End : uint8_t { Residual, PostNorm };
   // The most evaluations the ANE's client holds in flight for a program (its
   // queue depth, macOS 26.5 and 27.0), which a command queues all of as the
   // GPU starts it (commit()): one a layer of each step, but a command's
@@ -105,16 +114,26 @@ public:
   // is compiled and loaded here, and the wait for the ANE's service ends with
   // ane::Interrupted once `interrupted` returns true. Its gate and up run in
   // blocks where `blocks` says so, else as the backend's chip runs them best
-  // (AneFfn.cpp). Throws std::invalid_argument for a kind of command without
-  // its share or rows, or rows no function holds.
+  // (AneFfn.cpp). Its FFNs end as `end` says. Throws std::invalid_argument
+  // for a kind of command without its share or rows, or rows no function
+  // holds.
   AneFfn(metal::MetalBackend &backend, const Linear &linear, std::span<const SwiGluProjections> layers,
-         Shares shares, Rows rows, std::function<bool()> interrupted, std::optional<bool> blocks = std::nullopt);
+         Shares shares, Rows rows, std::function<bool()> interrupted, std::optional<bool> blocks = std::nullopt,
+         End end = End::Residual);
   AneFfn(const AneFfn &) = delete;
   AneFfn &operator=(const AneFfn &) = delete;
 
   // Why the split does not take `layers`, or null when it does: unrotated
   // quantized projections of one shape without FFN LoRA updates (AneFfn.cpp).
   [[nodiscard]] static const char *unsupported(std::span<const SwiGluProjections> layers);
+  // The threads of ane_ffn_rotate's threadgroup over a row of `hidden`
+  // values, a simdgroup a run of its input blocks: the fewest simdgroups, from
+  // ANE_FFN_ROTATE_THREADS / 32, whose runs are whole and of at most
+  // ANE_FFN_ROTATE_BLOCKS blocks. Every multiple of 1,024 up to the most
+  // takes ANE_FFN_ROTATE_THREADS (Qwen3.8-27B's 5,120, runs of 5), Muse
+  // Glimmer's 6,656 13 runs of 4. None (0) for a size without such runs or
+  // past the most (AneFfn.cpp), which the split does not take.
+  [[nodiscard]] static uint32_t rotateThreads(uint32_t hidden) noexcept;
   // The units the split moves intermediate channels in, of `layers`, which
   // it takes: the ANE takes from one to all but one of them.
   [[nodiscard]] static uint32_t units(std::span<const SwiGluProjections> layers);
@@ -130,8 +149,10 @@ public:
   // The most of `units`, two or more, the ANE takes within
   // kMostAneChannels: all but one of them at most.
   [[nodiscard]] static uint32_t limitedUnits(uint32_t units) noexcept;
-  // The Metal memory of the split of `layers` with the ANE taking `shares`.
-  [[nodiscard]] static uint64_t plannedBytes(std::span<const SwiGluProjections> layers, Shares shares);
+  // The Metal memory of the split of `layers` with the ANE taking `shares`,
+  // whose FFNs end as `end` says.
+  [[nodiscard]] static uint64_t plannedBytes(std::span<const SwiGluProjections> layers, Shares shares,
+                                             End end = End::Residual);
   // The rows of the functions of a split of `shares`, ascending, by kind of
   // command: of one share, one step's every kProgramStep rows from
   // kMinimumRows to kMaximumRows (13), 1.7.0's; of both, one step's to
@@ -210,14 +231,20 @@ public:
   bool begin(Steps steps);
   // Layer `layer`'s FFN of a step of `rows` rows, from kMinimumRows to
   // kMaximumRows, after begin(): output = residual + FFN of ffn.normalized,
-  // whose ANE part join() adds. Each step adds its layers in order from layer
-  // 0, the steps of a layer one after the other, and join() comes between
-  // adds: the first step's join once the second step's mixer is encoded, the
-  // second's once the first step's next mixer is.
+  // whose ANE part join() adds; of a split whose FFNs end in a post norm,
+  // with that norm, `postNorm` (End::PostNorm, which takes one and no other
+  // split does): the FFN into the norm's bf16 rows, then residual +=
+  // postNorm(FFN) on the fp32 residual stream, in place (output is residual,
+  // Normalization::addRmsResidual), whose norm join() runs too. Each step
+  // adds its layers in order from layer 0, the steps of a layer one after the
+  // other, and join() comes between adds: the first step's join once the
+  // second step's mixer is encoded, the second's once the first step's next
+  // mixer is.
   void add(metal::CommandGraph &graph, uint32_t layer, const PrefillFfnBuffers &ffn, metal::MetalBuffer residual,
-           metal::MetalBuffer output, uint32_t rows);
+           metal::MetalBuffer output, uint32_t rows, const PostNorm *postNorm = nullptr);
   // Encodes the join of the step added last, if not joined: the wait for its
-  // ANE evaluation and the addition of its part to the output.
+  // ANE evaluation and the addition of its part to the output, then its post
+  // norm onto its residual where it has one.
   void join(metal::CommandGraph &graph);
   // Submits the command encoded since begin()
   // (MetalBackend::submitCommandAsync), then starts its ANE evaluations, at
@@ -272,9 +299,11 @@ private:
   // partial down projection, which every function reads or writes, hold
   // kMaximumRows rows, whose row stride each function declares. A join that
   // reads a partial value or token scale that is not finite sets the status
-  // word (ane_ffn_join).
+  // word (ane_ffn_join). The rows of zeros the GPU's part adds to where the
+  // FFNs end in a post norm (End::PostNorm): kMaximumRows of the hidden size,
+  // bf16; none otherwise.
   struct Memory final {
-    metal::MetalBuffer signs, rotated, status;
+    metal::MetalBuffer signs, rotated, status, zeros;
     std::vector<ane::Surface> inputs;
     ane::Surface tokenScale, partial;
     std::array<Weights, 2> sets;
@@ -322,11 +351,15 @@ private:
     uint64_t ready, done;
   };
   // A step's join that join() encodes: into `output`, of `rows` rows, after
-  // the event reaches `done` (none for the GPU's part alone).
+  // the event reaches `done` (none for the GPU's part alone), then the post
+  // norm of the step's FFN, its rows `output`, onto `residual`, where it has
+  // one (add).
   struct Join final {
     metal::MetalBuffer output;
     uint32_t rows = 0;
     uint64_t done = 0;
+    metal::MetalBuffer residual{};
+    std::optional<NormWeights> postNorm{};
   };
 
   // A kind of command's share: its channels (a Shape of its own), its layers'
@@ -343,13 +376,13 @@ private:
   // kind of command, and no rows set: every command of a function's rows.
   AneFfn(metal::MetalBackend &backend, const Linear &linear, std::span<const SwiGluProjections> layers,
          Shares shares, std::function<bool()> interrupted, const std::array<std::vector<uint32_t>, 2> &functionRows,
-         std::optional<bool> blocks = std::nullopt);
+         std::optional<bool> blocks = std::nullopt, End end = End::Residual);
   [[nodiscard]] static Shape shapeOf(std::span<const SwiGluProjections> layers, uint32_t aneUnits);
   // Every allocation of the split, which `buffer` and `surface` make:
   // plannedBytes() counts them and the constructor allocates them: the
   // surfaces of the most units, and each share's row scales.
   template <class MakeBuffer, class MakeSurface>
-  [[nodiscard]] static Memory allocate(const Shape &shape, MakeBuffer &&buffer, MakeSurface &&surface);
+  [[nodiscard]] static Memory allocate(const Shape &shape, End end, MakeBuffer &&buffer, MakeSurface &&surface);
   [[nodiscard]] static uint64_t rowScaleBytes(const Shape &shape);
   // A share's program inputs, the leading rows and columns of the surfaces
   // its channels take, and its function of `rows` rows over them.
@@ -377,6 +410,7 @@ private:
 
   metal::MetalBackend &backend_;
   const Linear linear_;
+  End end_;
   // The surfaces' channels: the most units of the shares.
   Shape shape_;
   Rows rows_;

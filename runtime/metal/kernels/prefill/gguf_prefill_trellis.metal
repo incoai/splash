@@ -126,7 +126,8 @@ inline void trellis_prefill_tile(device const bfloat *input, device const uint *
 
 // Grid (the chunk's TRELLIS_PREFILL_ROWS-row tiles, its segments' output blocks), TRELLIS_PREFILL_THREADS threads.
 // Bindings: the rotated rows (InputRotation), each segment's tiles, signs and row scales (GGUF_SEGMENTS), output, the
-// residual (any buffer but for _r), then GgufTrellisParams; function constants 0 to 2 the codes, as the matrix tile's.
+// residual (any buffer but for _r), then GgufTrellisParams; function constants GGUF_CONSTANT_FORMAT0-2 the codes, as
+// the matrix tile's.
 #define GGUF_PREFILL_TRELLIS(Name, Out, Residual)                                                                    \
   kernel void Name(device const bfloat *input [[buffer(0)]], GGUF_SEGMENTS, device Out *output [[buffer(10)]],       \
                    device const bfloat *residual [[buffer(11)]], constant GgufTrellisParams &p [[buffer(12)]],        \

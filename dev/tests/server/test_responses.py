@@ -15,6 +15,7 @@ from dev.tests.server_fixtures import (
 )
 from server import protocol as native_wire
 from server.dialects import responses as responses_dialect
+from server.tool_schema import ResponsesTool
 
 
 class ResponsesTests(HarnessTestCase):
@@ -933,7 +934,7 @@ class ResponsesTests(HarnessTestCase):
             tools=tools,
             tool_choice={"type": "function", "namespace": namespace, "name": names[0]},
         )
-        translated, namespaces = responses_dialect.to_chat_body(body, body["input"])
+        translated, named = responses_dialect.to_chat_body(body, body["input"])
         aliases = [f"{namespace}__{name}" for name in names]
         self.assertEqual(
             [tool["function"]["name"] for tool in translated["tools"]], aliases
@@ -943,8 +944,11 @@ class ResponsesTests(HarnessTestCase):
             {"type": "function", "function": {"name": aliases[0]}},
         )
         self.assertEqual(
-            namespaces,
-            {alias: (namespace, name) for alias, name in zip(aliases, names)},
+            named,
+            {
+                alias: ResponsesTool(namespace, name, False)
+                for alias, name in zip(aliases, names)
+            },
         )
         # The name a call carries follows the tools' name rule.
         tools[0]["tools"][1]["name"] = "a" * 200
@@ -1223,7 +1227,7 @@ class ResponsesTests(HarnessTestCase):
         self.assertEqual(runtime.requests, [])
 
     def test_responses_system_items_keep_their_input_position(self):
-        messages = responses_dialect.normalize_input(
+        messages, _ = responses_dialect.normalize_input(
             "Be concise.",
             [
                 {"type": "message", "role": "user", "content": "hello"},
@@ -1262,7 +1266,7 @@ class ResponsesTests(HarnessTestCase):
             "summary": [{"type": "summary_text", "text": text}],
         }
         started = time.monotonic()
-        messages = responses_dialect.normalize_input(
+        messages, _ = responses_dialect.normalize_input(
             None,
             [assistant, reasoning] * 10_000
             + [{"type": "message", "role": "user", "content": "again"}],

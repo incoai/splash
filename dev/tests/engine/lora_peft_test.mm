@@ -18,16 +18,24 @@
 //   original dispatches and match bit for bit, with a cache fingerprint that still identifies the adapter;
 // - memory: loraAdapterBytes plans the packed buffer before the weights load. The plans write no
 //   byte past the scratch Linear::scratchSize sizes for the shape with its update (guard bands) and allocate none;
-//   a start of a small Qwen3.8 model with an adapter of every module it takes and lm_head counts the adapter's
-//   bytes among the target's weights and its updates' scratch in the arenas, and its backend holds at Ready no
-//   byte the plan leaves uncounted that the same start without the adapter does not;
+//   a start of a small Qwen3.8 model, and of a small Muse Glimmer, with an adapter of every module it takes and
+//   lm_head counts the adapter's bytes among the target's weights and its updates' scratch in the arenas, and its
+//   backend holds at Ready no byte the plan leaves uncounted that the same start without the adapter does not;
 // - a Qwen4 shared expert gets adapted dense projections without changing its original weight views;
 //   and refusals by name of tensors and shapes no module of the target takes;
+// - Muse Glimmer, whose attention's gates are a module of their own (self_attn.gate_proj): a small one loaded from
+//   its GGUF through its plan and its loader, its queries and gates of one type (one segment of its fused row
+//   [q | gate | k | v]) and of two (two segments, four in the row), with an adapter of every module of two layers
+//   and lm_head attached as a start attaches one. Each projection as its target runs it, the fused input, the output
+//   and the down projection plain, the gate/up pair alone and the head into fp32, at a decode step's rows and a
+//   prompt chunk's, against fp64 from the GGUF's values in the checkpoint's row order: q's update lands on rows
+//   [0, 4096), the gates' on [4096, 8192), k's and v's after them, an adapter of q alone, of the gates alone or of
+//   k alone nowhere else, and the adapter takes the bytes its sizing planned, the same for one segment or two;
 // - an adapter of some layers by PEFT's layers_to_transform and layers_pattern, its configuration through the check
 //   every start runs.
 // The section "negative" checks the checks, with references gone wrong that they must refuse.
 //
-//   lora-peft METALLIB [formats] [zero] [layers] [shared] [refusals] [plan] [negative] [NAME of a format...]
+//   lora-peft METALLIB [formats] [zero] [layers] [shared] [muse] [refusals] [plan] [negative] [NAME of a format...]
 #include "GgufFormatReference.hpp"
 #include "LinearNumerics.hpp"
 #include "SyntheticModels.hpp"
@@ -41,7 +49,9 @@
 #include "metal/CommandGraph.hpp"
 #include "metal/MetalBackend.hpp"
 #include "model/LoraAdapter.hpp"
+#include "model/ModelFactory.hpp"
 #include "model/ModelSizing.hpp"
+#include "model/MuseGlimmer.hpp"
 #include "model/Qwen4Loop.hpp"
 #include "model/QwenTarget.hpp"
 #include "model/WeightStore.hpp"
@@ -327,27 +337,33 @@ struct Run {
   bool intact = true;
   uint64_t allocated = 0;  // bytes the backend allocated while the run encoded and ran
 };
-enum class Kind { Plain, Residual, Head, SwiGlu };
+enum class Kind { Plain, Residual, Head, SwiGlu, GateUp };
 // One run of the projection's production plan for `rows` rows (a chunk's tail of `chunkRows`): Plain into bf16,
-// Residual with `residual`, Head into fp32, SwiGlu the FFN down(silu(gate x) * up x) + residual.
+// Residual with `residual`, Head into fp32, SwiGlu the FFN down(silu(gate x) * up x) + residual, GateUp the pair
+// silu(gate x) * up x alone, `p` its up projection, as a target whose FFN ends in a post norm runs it before its
+// plain down projection.
 Run run(MetalBackend &backend, const Linear &linear, Kind kind, const Projection &p, const std::vector<float> &x,
         const std::vector<float> &residual, uint32_t rows, uint32_t chunkRows = 0, const Projection *gate = nullptr,
         const Projection *up = nullptr) {
   const uint32_t scratchRows = std::max(rows, chunkRows);
-  const bool ffn = kind == Kind::SwiGlu;
-  const uint32_t storage = ffn ? storageOf(linear, {gate, up, &p}, scratchRows) : storageOf(linear, {&p}, scratchRows);
-  const uint32_t inWidth = ffn ? gate->inputSize : p.inputSize, outWidth = p.outputSize;
-  const Scratch scratch(backend, ffn ? scratchOf(linear, {gate, up, &p}, scratchRows) : scratchOf(linear, {&p}, scratchRows));
+  const bool ffn = kind == Kind::SwiGlu, pair = kind == Kind::GateUp;
+  if (pair) up = &p;
+  // A run plans the FFN's three projections, the pair's two, or the one.
+  const uint32_t storage = ffn    ? storageOf(linear, {gate, up, &p}, scratchRows)
+                           : pair ? storageOf(linear, {gate, up}, scratchRows)
+                                  : storageOf(linear, {&p}, scratchRows);
+  const uint32_t inWidth = ffn || pair ? gate->inputSize : p.inputSize, outWidth = p.outputSize;
+  const Scratch scratch(backend, ffn    ? scratchOf(linear, {gate, up, &p}, scratchRows)
+                                 : pair ? scratchOf(linear, {gate, up}, scratchRows)
+                                        : scratchOf(linear, {&p}, scratchRows));
   const Guarded input = inputRows(backend, x, inWidth, rows, storage);
   const uint64_t outBytes = uint64_t{storage} * outWidth * (kind == Kind::Head ? 4 : 2);
   const Guarded output(backend, outBytes, 0xFF);
   Guarded res;
   if (kind == Kind::Residual || ffn) res = inputRows(backend, residual, outWidth, rows, storage);
   Guarded gateScratch, intermediate;
-  if (ffn) {
-    gateScratch = Guarded(backend, uint64_t{storage} * gate->outputSize * 2, 0xFF);
-    intermediate = Guarded(backend, uint64_t{storage} * up->outputSize * 2, 0xFF);
-  }
+  if (ffn || pair) gateScratch = Guarded(backend, uint64_t{storage} * gate->outputSize * 2, 0xFF);
+  if (ffn) intermediate = Guarded(backend, uint64_t{storage} * up->outputSize * 2, 0xFF);
   const uint64_t before = backend.memoryStats().allocatedBytes;
   CommandGraph graph;
   switch (kind) {
@@ -359,6 +375,10 @@ Run run(MetalBackend &backend, const Linear &linear, Kind kind, const Projection
     case Kind::SwiGlu:
       linear.addSwiGlu(graph, {gate, up, &p}, {input.view, gateScratch.view, intermediate.view, scratch.bindings()},
                        res.view, output.view, rows, chunkRows);
+      break;
+    case Kind::GateUp:
+      linear.addGateUp(graph, {gate, up, nullptr}, {input.view, gateScratch.view, output.view, scratch.bindings()},
+                       rows, chunkRows);
       break;
   }
   static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
@@ -373,11 +393,14 @@ Run run(MetalBackend &backend, const Linear &linear, Kind kind, const Projection
     out.constants.push_back(d.constants);
   }
   if (p.lora) {
-    const char *finish = kind == Kind::Head ? "lora_tile_a_f32" : kind == Kind::Plain ? "lora_tile_a" : "lora_tile_r";
+    const char *finish = kind == Kind::Head     ? "lora_tile_a_f32"
+                         : kind == Kind::Plain  ? "lora_tile_a"
+                         : kind == Kind::GateUp ? "lora_tile_g"
+                                                : "lora_tile_r";
     if (out.pipelines.empty() || out.pipelines.back() != finish)
       fail(std::string("expected the projection to finish with ") + finish);
   }
-  if (ffn) {
+  if (ffn || pair) {
     const auto has = [&](const char *name) {
       return std::find(out.pipelines.begin(), out.pipelines.end(), name) != out.pipelines.end();
     };
@@ -1326,6 +1349,384 @@ void shared(MetalBackend &backend) {
           "the adapter leaves keeps its own");
 }
 
+// ---------------------------------------------------------------- Muse Glimmer
+// A small Muse Glimmer (gguf_fixtures::museGlimmerLayout: its family's attention, 32 query heads of 128 over 2 KV
+// heads, of the layer's hidden size, FFN and vocabulary) loaded from a GGUF of random bounded values through its plan
+// and its loader, and the fp32 values of its projections' rows in the checkpoint's order, which an adapter's B
+// follows: the GGUF's, the rows of q and k moved from each head's adjacent RoPE pairs, as its converter stores them
+// (row 2j of a head the checkpoint's j, row 2j + 1 its 64 + j), back to the checkpoint's half-split ones.
+struct MuseLayer {
+  Tensor q, gate, k, v, o, ffnGate, ffnUp, ffnDown;
+};
+struct Muse {
+  model::MuseGlimmerLayout layout;
+  model::LoadedModel loaded;
+  std::vector<MuseLayer> layers;
+  Tensor head;
+  [[nodiscard]] model::MuseGlimmerWeights &weights() { return std::get<model::MuseGlimmerWeights>(loaded.target); }
+};
+Tensor sourceTensor(const std::vector<gguf_fixtures::Tensor> &tensors, const std::string &name,
+                    uint32_t pairedHead = 0) {
+  const auto found = std::find_if(tensors.begin(), tensors.end(), [&](const auto &t) { return t.name == name; });
+  if (found == tensors.end()) throw std::runtime_error("the fixture holds no " + name);
+  Tensor t{uint32_t(found->dims[1]), uint32_t(found->dims[0]), {}, {}};
+  static_cast<void>(repack(Fmt(gguf_format_of(found->type)), found->data, t.N, t.K, &t.W));
+  if (!pairedHead) return t;
+  std::vector<float> split(t.W.size());
+  for (uint32_t row = 0; row < t.N; ++row) {
+    const uint32_t pair = row % pairedHead / 2, to = row - row % pairedHead + (row % 2 ? pairedHead / 2 : 0) + pair;
+    std::copy_n(t.W.begin() + uint64_t{row} * t.K, t.K, split.begin() + uint64_t{to} * t.K);
+  }
+  t.W = std::move(split);
+  return t;
+}
+// `twoTypes` gives the gates another type than the queries', which makes them two segments of the image
+// (MuseGlimmerGguf.cpp).
+std::unique_ptr<Muse> makeMuse(MetalBackend &backend, const fs::path &root, bool twoTypes) {
+  auto m = std::make_unique<Muse>();
+  m->layout = gguf_fixtures::museGlimmerLayout(kHidden, kVocabulary, kFfn);
+  gguf_fixtures::TensorTypes types = gguf_fixtures::museGlimmerTypes();
+  if (twoTypes) types["attn_gate.weight"] = gguf_fixtures::kQ8_0;
+  const std::vector<gguf_fixtures::Tensor> tensors =
+      gguf_fixtures::museGlimmerRandomTensors(m->layout, types, twoTypes ? 7200 : 7100);
+  fs::create_directories(root / "target");
+  gguf_fixtures::writeMuseGlimmerGguf(root / "target" / "model.gguf", tensors, m->layout);
+  constexpr std::array<uint32_t, 2> draftReads{1, 3};
+  const model::DFlashDraftLayout draft =
+      model::draftLayout(m->layout.hiddenSize, m->layout.vocabularySize, 1, 256, m->layout.rotaryTheta, draftReads, {},
+                         m->layout.rmsEpsilon);
+  test::writeSyntheticShard(root / "draft" / "model.safetensors", test::draftTensors(draft));
+  model::ModelDescriptor descriptor = model::makeModelDescriptor(
+      "muse-glimmer-lora", m->layout, draft, ops::visionLayout(m->layout.visionTower, m->layout.hiddenSize),
+      model::TargetSource::Gguf, model::VisionSource::None);
+  descriptor.sourceIdentity = "synthetic";
+  m->loaded = model::loadModel(backend, root, descriptor);
+  const uint32_t head = m->layout.attentionHeadDimension;
+  for (uint32_t layer = 0; layer < m->layout.layers; ++layer) {
+    const std::string p = "blk." + std::to_string(layer) + ".";
+    const auto source = [&](const char *name, uint32_t paired = 0) { return sourceTensor(tensors, p + name, paired); };
+    m->layers.push_back({source("attn_q.weight", head), source("attn_gate.weight"), source("attn_k.weight", head),
+                         source("attn_v.weight"), source("attn_output.weight"), source("ffn_gate.weight"),
+                         source("ffn_up.weight"), source("ffn_down.weight")});
+  }
+  m->head = sourceTensor(tensors, "output.weight");
+  return m;
+}
+// A module of a layer as the model's checkpoint names it, which PEFT saves under its own prefix (pefted).
+std::string museModule(uint32_t layer, const std::string &module) {
+  return "model.language_model.layers." + std::to_string(layer) + "." + module;
+}
+// An adapter of Muse Glimmer: its modules, each of the adapter's rank and scale or of its own (Module::scale), which
+// rank_pattern gives the gates, by their whole name (a key of gate_proj alone names the FFN's too), and up_proj.
+struct MuseAdapter {
+  uint32_t rank = 0, gateRank = 0, upRank = 0;
+  double alpha = 0;
+  Dtype dtype = Dtype::F32;
+  std::vector<Module> modules;
+  [[nodiscard]] const Module *module(const std::string &name) const {
+    const auto found = std::find_if(modules.begin(), modules.end(), [&](const Module &m) { return m.name == name; });
+    return found == modules.end() ? nullptr : &*found;
+  }
+  [[nodiscard]] double scaleOf(const Module &m) const { return m.scale ? m.scale : alpha / rank; }
+  [[nodiscard]] std::string rankPattern() const {
+    return "{\"self_attn.gate_proj\": " + std::to_string(gateRank) + ", \"mlp.up_proj\": " + std::to_string(upRank) +
+           "}";
+  }
+};
+// Updates `fraction` of each projection's own outputs in rms, of the modules of `layers` whose names end one of
+// `only` (all of them, and lm_head, for none).
+MuseAdapter randomMuseAdapter(const Muse &m, std::initializer_list<uint32_t> layers, uint32_t rank, double alpha,
+                              Dtype d, double fraction, std::initializer_list<const char *> only = {}) {
+  MuseAdapter a;
+  a.rank = rank;
+  a.alpha = alpha;
+  a.dtype = d;
+  a.gateRank = rank + 8;
+  a.upRank = rank + 32;
+  const uint32_t hidden = m.layout.hiddenSize;
+  const double x = 1 / std::sqrt(3.0);
+  const auto add = [&](const std::string &name, const Tensor &t, uint32_t moduleRank) {
+    if (only.size() && std::none_of(only.begin(), only.end(), [&](const char *end) { return name.ends_with(end); }))
+      return;
+    const double scale = alpha / moduleRank;
+    a.modules.push_back(randomModule(name, t.K, t.N, moduleRank, scale, fraction * outputRms(t, x), d));
+    if (moduleRank != rank) a.modules.back().scale = scale;
+  };
+  for (const uint32_t layer : layers) {
+    const MuseLayer &l = m.layers[layer];
+    add(museModule(layer, "self_attn.q_proj"), l.q, rank);
+    add(museModule(layer, "self_attn.gate_proj"), l.gate, a.gateRank);
+    add(museModule(layer, "self_attn.k_proj"), l.k, rank);
+    add(museModule(layer, "self_attn.v_proj"), l.v, rank);
+    add(museModule(layer, "self_attn.o_proj"), l.o, rank);
+    add(museModule(layer, "mlp.gate_proj"), l.ffnGate, rank);
+    add(museModule(layer, "mlp.up_proj"), l.ffnUp, a.upRank);
+    add(museModule(layer, "mlp.down_proj"), l.ffnDown, rank);
+  }
+  if (!only.size())
+    a.modules.push_back(randomModule("lm_head", hidden, m.layout.vocabularySize, rank, alpha / rank,
+                                     fraction * outputRms(m.head, x), d, x));
+  return a;
+}
+// A layer's projections and the head, as the target holds them or without their updates.
+struct MuseProjections {
+  Projection attention, output, gate, up, down, head;
+};
+MuseProjections museProjections(Muse &m, uint32_t layer, bool updates) {
+  const model::MuseGlimmerLayerWeights &l = m.weights().layers[layer];
+  MuseProjections p{l.mixer.inputProjection, l.mixer.outputProjection, l.gateProjection, l.upProjection,
+                    l.downProjection, m.weights().logitsProjection};
+  if (!updates)
+    for (Projection *each : {&p.attention, &p.output, &p.gate, &p.up, &p.down, &p.head}) each->lora = {};
+  return p;
+}
+
+// Every projection of `layer` as its target runs it (MuseGlimmerTarget::addPrefillLayer, QwenTarget::
+// addPrefillPostNormedFfn), at `rows` rows (a chunk tail of `chunkRows`), with and without the adapter:
+// the fused input and, unless `inputOnly`, the output and the down projection plain, the head into fp32 and the
+// gate/up pair alone. Each run without the update must also lie within a tenth of its outputs' rms of the fp64
+// reference, whose rows are the checkpoint's: an image of other rows, the stored pairs left adjacent or a head's
+// gates among its queries, lies their whole size from it.
+void checkMuseRows(MetalBackend &backend, const Linear &linear, const Muse &m, const MuseAdapter &a, uint32_t layer,
+                   const MuseProjections &lora, const MuseProjections &base, uint32_t rows, uint32_t chunkRows,
+                   const std::string &label, std::map<std::string, Tally> &total, std::vector<std::string> &paths,
+                   bool inputOnly = false) {
+  const MuseLayer &ref = m.layers[layer];
+  const std::string at = label + " layer " + std::to_string(layer) + " rows " + std::to_string(rows) +
+                         (chunkRows ? " of " + std::to_string(chunkRows) : "");
+  const std::vector<uint32_t> none;
+  const std::vector<float> noResidual;
+  const auto path = [&](const char *what, const Run &u) {
+    std::string text = what + std::string(":");
+    for (const std::string &p : u.pipelines) text += " " + p;
+    if (std::find(paths.begin(), paths.end(), text) == paths.end()) paths.push_back(text);
+  };
+  // W x of the tensors side by side and each module's update at its tensor's columns.
+  const auto both = [&](Kind kind, const Projection &withUpdate, const Projection &without,
+                        const std::vector<std::pair<const Tensor *, std::string>> &tensors, const std::vector<float> &x,
+                        const char *what) {
+    std::vector<const Tensor *> parts;
+    uint32_t columns = 0;
+    for (const auto &[tensor, module] : tensors) {
+      parts.push_back(tensor);
+      columns += tensor->N;
+    }
+    const std::vector<double> refBase = matmul(parts, x, rows);
+    std::vector<double> delta(refBase.size(), 0.0), magnitude(refBase.size(), 0.0);
+    uint32_t column = 0;
+    for (const auto &[tensor, module] : tensors) {
+      if (const Module *found = a.module(module))
+        update(*found, a.scaleOf(*found), x, rows, tensor->K, none, column, columns, delta, magnitude);
+      column += tensor->N;
+    }
+    const Run b = run(backend, linear, kind, without, x, noResidual, rows, chunkRows);
+    const Run u = run(backend, linear, kind, withUpdate, x, noResidual, rows, chunkRows);
+    if (!b.intact || !u.intact) fail(at + " " + what + ": a write past a buffer");
+    if (u.allocated || b.allocated)
+      fail(at + " " + what + ": a run allocated " + std::to_string(u.allocated) + " bytes");
+    if (takesLoraPipelines(b)) fail(at + " " + what + ": the projection without an update ran a LoRA kernel");
+    if (takesLoraPipelines(u) != bool(withUpdate.lora))
+      fail(at + " " + what + ": the projection's LoRA kernels do not match its update");
+    const Tally t = compare(u, b, refBase, delta, magnitude, kind == Kind::Head, at + " " + what);
+    if (t.outside) fail(t.first + " (" + std::to_string(t.outside) + " of " + std::to_string(t.values) + " outside)");
+    if (!t.deltaWithin())
+      fail(at + " " + what + ": the update's rms error is " + fixed(100 * t.deltaRelative(), 3) +
+           "% of its rms, past its rounding");
+    if (!(t.baseError <= 1e-2 * t.reference))
+      fail(at + " " + what + ": the run without the update lies " +
+           fixed(100 * std::sqrt(t.baseError / t.reference), 3) + "% from the checkpoint's rows in fp64");
+    total[what].add(t);
+    path(what, u);
+  };
+  const uint32_t hidden = m.layout.hiddenSize;
+  const std::vector<float> x = randomRows(rows, hidden);
+  both(Kind::Plain, lora.attention, base.attention,
+       {{&ref.q, museModule(layer, "self_attn.q_proj")},
+        {&ref.gate, museModule(layer, "self_attn.gate_proj")},
+        {&ref.k, museModule(layer, "self_attn.k_proj")},
+        {&ref.v, museModule(layer, "self_attn.v_proj")}},
+       x, "q|gate|k|v");
+  if (inputOnly) return;
+  both(Kind::Plain, lora.output, base.output, {{&ref.o, museModule(layer, "self_attn.o_proj")}},
+       randomRows(rows, ref.o.K), "o");
+  both(Kind::Plain, lora.down, base.down, {{&ref.ffnDown, museModule(layer, "mlp.down_proj")}},
+       randomRows(rows, ref.ffnDown.K), "down");
+  both(Kind::Head, lora.head, base.head, {{&m.head, "lm_head"}}, x, "head");
+  // The pair: h = silu(gate x) * up x. Its error with the updates at most that of its run without them and 2^-8,
+  // its updates' within 4%.
+  const uint32_t ffn = ref.ffnGate.N;
+  const std::vector<double> g = matmul({&ref.ffnGate}, x, rows), up = matmul({&ref.ffnUp}, x, rows);
+  std::vector<double> dg(g.size(), 0.0), du(g.size(), 0.0), unused(g.size(), 0.0);
+  if (const Module *found = a.module(museModule(layer, "mlp.gate_proj")))
+    update(*found, a.scaleOf(*found), x, rows, hidden, none, 0, ffn, dg, unused);
+  if (const Module *found = a.module(museModule(layer, "mlp.up_proj")))
+    update(*found, a.scaleOf(*found), x, rows, hidden, none, 0, ffn, du, unused);
+  std::vector<double> hBase(g.size()), hLora(g.size());
+  for (size_t i = 0; i < g.size(); ++i) {
+    hBase[i] = silu(g[i]) * up[i];
+    hLora[i] = silu(g[i] + dg[i]) * (up[i] + du[i]);
+  }
+  const Run b = run(backend, linear, Kind::GateUp, base.up, x, noResidual, rows, chunkRows, &base.gate);
+  const Run u = run(backend, linear, Kind::GateUp, lora.up, x, noResidual, rows, chunkRows, &lora.gate);
+  if (!b.intact || !u.intact) fail(at + " gate/up: a write past a buffer");
+  if (takesLoraPipelines(b)) fail(at + " gate/up: the pair without updates ran a LoRA kernel");
+  const std::vector<float> zeros(u.y.size(), 0.f);
+  const double eBase = ffnError(b.y, hBase, zeros), eLora = ffnError(u.y, hLora, zeros);
+  Tally pair;
+  pair.values = u.y.size();
+  for (size_t i = 0; i < u.y.size(); ++i) {
+    const double want = hLora[i] - hBase[i], got = double(u.y[i]) - b.y[i];
+    pair.deltaError += (got - want) * (got - want);
+    pair.deltaRms += want * want;
+    pair.noise += (ulpBf16(u.y[i]) * ulpBf16(u.y[i]) + ulpBf16(b.y[i]) * ulpBf16(b.y[i])) / 3;
+    pair.loraError += (u.y[i] - hLora[i]) * (u.y[i] - hLora[i]);
+    pair.baseError += (b.y[i] - hBase[i]) * (b.y[i] - hBase[i]);
+    pair.reference += hLora[i] * hLora[i];
+  }
+  if (!(eLora <= 1.5 * eBase + std::ldexp(1.0, -8)))
+    fail(at + " gate/up: rms error " + fixed(100 * eLora, 3) + "% with the updates, " + fixed(100 * eBase, 3) +
+         "% without");
+  if (!(pair.deltaError <= 16e-4 * pair.deltaRms + pair.noise))
+    fail(at + " gate/up: the updates' rms error is " + fixed(100 * pair.deltaRelative(), 3) + "% of their rms");
+  if (!(eBase <= 0.1)) fail(at + " gate/up: the run without the updates lies " + fixed(100 * eBase, 3) + "% from fp64");
+  total["gate/up"].add(pair);
+  path("gate/up", u);
+}
+
+// The adapter in `dir` attached to the target as a start attaches one (model::attachLoraAdapter over its weights),
+// after the sizing a start runs before its weights load (loraAdapterBytes over its layout's shapes); the bytes the
+// sizing planned, which the attach must take.
+uint64_t attachMuse(MetalBackend &backend, Muse &m, const MuseAdapter &a, const fs::path &dir,
+                    const std::string &label) {
+  writeAdapter(dir, a.modules, a.dtype, adapterConfig(a.rank, a.alpha, false, "", a.rankPattern()));
+  const model::LoraAdapterLayout layout = model::loraAdapterLayout(dir);
+  const uint64_t planned = model::loraAdapterBytes(dir, layout, model::loraTargetShapes(m.layout));
+  model::MuseGlimmerWeights &weights = m.weights();
+  const uint64_t counted = weights.actualAllocatedBytes, before = backend.memoryStats().allocatedBytes;
+  model::attachLoraAdapter(backend, weights, dir, layout);
+  const uint64_t allocated = backend.memoryStats().allocatedBytes - before;
+  // MTLResource.allocatedSize rounds a buffer up to the device's pages.
+  if (!planned || allocated < planned || allocated > planned + 16384 ||
+      weights.actualAllocatedBytes - counted != allocated)
+    fail(label + ": the adapter allocates " + std::to_string(allocated) + " bytes (weights count " +
+         std::to_string(weights.actualAllocatedBytes - counted) + ") where loraAdapterBytes plans " +
+         std::to_string(planned));
+  return planned;
+}
+
+void muse(MetalBackend &backend) {
+  const Linear decode(backend.capabilities(), Int8Activations::On, StepKind::Decode);
+  const Linear prefill(backend.capabilities(), Int8Activations::On, StepKind::Prefill);
+  const test::TemporaryDirectory root("splash-lora-muse");
+  // A sliding layer and the full one, each with every module, and lm_head.
+  constexpr uint32_t kLayers[] = {0, 3};
+  uint64_t plannedBytes = 0;
+  for (const bool twoTypes : {false, true}) {
+    const std::string name = twoTypes ? "q and gate of two types" : "q and gate of one type";
+    try {
+      const fs::path at = root.path() / (twoTypes ? "two" : "one");
+      auto m = makeMuse(backend, at, twoTypes);
+      const uint32_t width = m->layout.attentionWidth, kv = m->layers[0].k.N;
+      const size_t segments = twoTypes ? 4 : 3;
+      for (const model::MuseGlimmerLayerWeights &layer : m->weights().layers)
+        if (layer.mixer.inputProjection.blocks().segments.size() != segments)
+          fail(name + ": the fused input holds " +
+               std::to_string(layer.mixer.inputProjection.blocks().segments.size()) + " segments");
+      const MuseProjections base[] = {museProjections(*m, kLayers[0], false), museProjections(*m, kLayers[1], false)};
+      const MuseAdapter a =
+          randomMuseAdapter(*m, {kLayers[0], kLayers[1]}, 8, 16, twoTypes ? Dtype::BF16 : Dtype::F32, 0.7);
+      const uint64_t planned = attachMuse(backend, *m, a, at / "lora", name);
+      // The plan is of the image's rows, not of its segments: the same bytes for one segment of q and gate or two.
+      if (plannedBytes && planned != plannedBytes)
+        fail(name + ": the adapter plans " + std::to_string(planned) + " bytes, " + std::to_string(plannedBytes) +
+             " where q and gate are one segment");
+      plannedBytes = planned;
+      // q and the gates share a slot of their ranks together, each segment of theirs its own rows of the slot's B on;
+      // k and v a slot each. Every other projection holds its one update.
+      const uint32_t rank = (a.rank + a.gateRank + GGUF_STAGED_STEP - 1) / GGUF_STAGED_STEP * GGUF_STAGED_STEP;
+      for (const uint32_t layer : kLayers) {
+        const model::MuseGlimmerLayerWeights &l = m->weights().layers[layer];
+        const ProjectionLora &update = l.mixer.inputProjection.lora;
+        const auto &s = update.segments;
+        bool placed = update.rank == rank && update.slots == 3 && s.size() == segments;
+        for (size_t i = 0; placed && i < segments; ++i) {
+          const uint32_t slot = i + 2 >= segments ? uint32_t(i + 3 - segments) : 0;
+          const uint64_t rowsLeft = slot ? kv : 2 * width - l.mixer.inputProjection.blocks().segments[i].columnOffset;
+          placed = s[i].b && s[i].slot == slot && s[i].b.sizeBytes() == rowsLeft * rank * sizeof(uint16_t);
+        }
+        if (!placed)
+          fail(name + ": layer " + std::to_string(layer) + "'s fused input does not hold the slots of q|gate, k and v");
+        for (const Projection *p : {&l.mixer.outputProjection, &l.gateProjection, &l.upProjection, &l.downProjection})
+          if (!p->lora || p->lora.slots != 1)
+            fail(name + ": a projection of layer " + std::to_string(layer) + " holds no update");
+      }
+      for (const uint32_t layer : {1u, 2u})
+        for (const Projection *p :
+             {&m->weights().layers[layer].mixer.inputProjection, &m->weights().layers[layer].upProjection})
+          if (p->lora) fail(name + ": a projection of layer " + std::to_string(layer) + " holds an update");
+      if (!m->weights().logitsProjection.lora) fail(name + ": the head holds no update");
+      std::map<std::string, Tally> decodeTally, prefillTally;
+      std::vector<std::string> paths;
+      for (size_t i = 0; i < 2; ++i) {
+        const MuseProjections lora = museProjections(*m, kLayers[i], true);
+        for (const uint32_t rows : {1u, 3u, 4u, 8u, 16u, 37u})
+          checkMuseRows(backend, decode, *m, a, kLayers[i], lora, base[i], rows, 0, name + " decode", decodeTally,
+                        paths);
+        for (const uint32_t rows : {16u, 100u, 300u})
+          checkMuseRows(backend, prefill, *m, a, kLayers[i], lora, base[i], rows, 0, name + " prefill", prefillTally,
+                        paths);
+        checkMuseRows(backend, prefill, *m, a, kLayers[i], lora, base[i], 37, 512, name + " prefill", prefillTally,
+                      paths);
+      }
+      Tally all;
+      std::string kinds;
+      for (const auto *tallies : {&decodeTally, &prefillTally})
+        for (const auto &[kind, t] : *tallies) {
+          all.add(t);
+          kinds += std::string(tallies == &decodeTally ? " decode " : " prefill ") + kind + " " +
+                   fixed(100 * t.deltaRelative(), 2) + "%";
+        }
+      std::cout << "  " << name << " r " << a.rank << " (gates " << a.gateRank << ", up " << a.upRank << ") alpha "
+                << a.alpha << " " << dtypeName(a.dtype) << ", " << planned << " bytes: " << all.values << " values, "
+                << all.outside << " outside; update rms error " << fixed(100 * all.deltaRelative(), 3) << "% ("
+                << kinds.substr(1) << "), rms error " << fixed(100 * std::sqrt(all.loraError / all.reference), 3)
+                << "% with and " << fixed(100 * std::sqrt(all.baseError / all.reference), 3)
+                << "% without the update\n";
+      for (const std::string &p : paths) note(name + " " + p);
+      // An adapter of one module of the fused input moves that module's rows alone: q's, the gates' and k's.
+      for (const char *only : {"self_attn.q_proj", "self_attn.gate_proj", "self_attn.k_proj"}) {
+        auto one = makeMuse(backend, at / only, twoTypes);
+        const MuseProjections plain = museProjections(*one, 0, false);
+        const MuseAdapter single = randomMuseAdapter(*one, {0}, 16, 32, Dtype::F16, 0.7, {only});
+        static_cast<void>(attachMuse(backend, *one, single, at / only / "lora", name + " " + only));
+        const MuseProjections updated = museProjections(*one, 0, true);
+        // The segments its slot's rows begin in hold its update, the slot's B from their rows on, and no other.
+        const std::string_view module(only);
+        const auto &s = updated.attention.lora.segments;
+        for (size_t i = 0; i < s.size(); ++i)
+          if (bool(s[i].b) != (module.ends_with("k_proj") ? i + 2 == segments : i + 2 < segments))
+            fail(name + ": an adapter of " + only + " alone " + (s[i].b ? "updates" : "leaves") + " segment " +
+                 std::to_string(i));
+        if (updated.output.lora || updated.gate.lora || updated.head.lora)
+          fail(name + ": an adapter of " + only + " alone updates another projection");
+        std::map<std::string, Tally> tally;
+        std::vector<std::string> unused;
+        for (const uint32_t rows : {1u, 16u})
+          checkMuseRows(backend, decode, *one, single, 0, updated, plain, rows, 0, name + " " + only + " decode",
+                        tally, unused, true);
+        checkMuseRows(backend, prefill, *one, single, 0, updated, plain, 100, 0, name + " " + only + " prefill", tally,
+                      unused, true);
+        note(name + " " + only + " alone: " + std::to_string(tally["q|gate|k|v"].values) + " values, " +
+             std::to_string(tally["q|gate|k|v"].outside) + " outside; update rms error " +
+             fixed(100 * tally["q|gate|k|v"].deltaRelative(), 3) + "%");
+      }
+    } catch (const std::exception &e) {
+      fail(name + ": " + e.what());
+    }
+  }
+  section("Muse Glimmer: every module of a small one, its gates a module of their own, decode and prefill rows");
+}
+
 // Tensors and shapes no module of the target takes, each refused whole before the weights load
 // (loraAdapterBytes over the target's shapes) and again at attach, naming what it refuses.
 void refusals(MetalBackend &backend) {
@@ -1432,6 +1833,41 @@ void refusals(MetalBackend &backend) {
     nan.b[5] = std::nanf("");
     attached(nan, "not finite", "a NaN in B", true);
   }
+  // The attention's gates as a module of their own, of a target whose queries' module holds them.
+  attached(randomModule("model.layers.0.self_attn.gate_proj", kHidden, kQuery / 2, 16, 2, 0.5, Dtype::F32),
+           "projection the target does not have: layer 0 self_attn.gate_proj",
+           "an attention's gate_proj where q_proj holds the gates");
+  // Muse Glimmer's modules, by their whole names and its shapes: its gates are the attention's gate_proj, of a
+  // row a query row, and the FFN's gate is another module of another shape.
+  {
+    const model::MuseGlimmerLayout muse = gguf_fixtures::museGlimmerLayout(kHidden, kVocabulary, kFfn);
+    const model::LoraTargetShapes shapes = model::loraTargetShapes(muse);
+    const uint32_t width = muse.attentionWidth;
+    const auto refused = [&](const std::string &module, uint32_t out, const std::string &name,
+                             const std::string &what) {
+      const fs::path dir = root.path() / std::to_string(case_++);
+      writeAdapter(dir, {randomModule(museModule(0, "self_attn.q_proj"), kHidden, width, 16, 2, 0.5, Dtype::F32),
+                         randomModule(module, kHidden, out, 16, 2, 0.5, Dtype::F32)},
+                   Dtype::F32, adapterConfig(16, 32, false));
+      rejects(dir, layout, shapes, name, "Muse Glimmer: " + what);
+    };
+    refused(museModule(0, "self_attn.gate_proj"), kFfn,
+            "does not match its projection of 4096 x 1024: layer 0 self_attn.gate_proj",
+            "the FFN's gate under the attention's name");
+    refused(museModule(0, "mlp.gate_proj"), width, "does not match its projection of 768 x 1024: layer 0 mlp.gate_proj",
+            "the attention's gates under the FFN's name");
+    refused(museModule(1, "self_attn.q_proj"), 2 * width,
+            "does not match its projection of 4096 x 1024: layer 1 self_attn.q_proj", "queries that hold their gates");
+    refused(museModule(0, "linear_attn.in_proj_qkv"), kGdnQkv,
+            "projection the target does not have: layer 0 linear_attn.in_proj_qkv", "a GDN's module");
+    refused(museModule(0, "mlp.shared_expert.up_proj"), kFfn,
+            "shared expert the model takes no update of: layer 0 mlp.shared_expert.up_proj",
+            "a shared expert's module");
+    refused(museModule(muse.layers, "self_attn.gate_proj"), width,
+            "projection the target does not have: layer 4 self_attn.gate_proj", "its gates of a layer past its last");
+    refused("model.language_model.layers.0.gate_proj", width, "layers.N.gate_proj.lora_A|B.weight (layers 0)",
+            "a gate_proj of neither path");
+  }
   // A GDN's b and a: of an attention layer, and of the rows of both.
   attached(randomModule("model.layers.0.linear_attn.in_proj_b", kHidden, kGdnHeads.valueHeads, 16, 2, 0.5, Dtype::F32),
            "in_proj_b", "a GDN's b of an attention layer");
@@ -1483,51 +1919,77 @@ void refusals(MetalBackend &backend) {
 }
 
 // The memory plan of a start with an adapter (model::loraAdapterBytes in ModelSizing, the updates' scratch in the
-// arenas): test::loadableConfig's model, without and with an adapter of every module its layers take and lm_head,
-// up_proj of a rank_pattern rank that pads to another step than gate_proj's.
+// arenas): test::loadableConfig's model and test::museGlimmerConfig's, each without and with an adapter of every
+// module its layers take and lm_head, up_proj of a rank_pattern rank that pads to another step than gate_proj's.
 void plan(const char *metallib) {
   struct Start {
     engine::EngineMemoryBreakdown budget;
     engine::MemoryAuditResult audit;
     uint64_t planned = 0;
   };
-  const auto start = [&](bool lora) {
+  // `muse`: test::museGlimmerConfig's Muse Glimmer, with an adapter of every module of its layers, its gates'
+  // self_attn.gate_proj among them, and lm_head.
+  const auto start = [&](bool muse, bool lora) {
     const test::TemporaryDirectory root(lora ? "splash-lora-plan" : "splash-plan");
-    engine::RuntimeResourcesConfig config = test::loadableConfig(metallib, root.path(), lora ? "lora-plan" : "plan");
+    engine::RuntimeResourcesConfig config =
+        muse ? test::museGlimmerConfig(metallib, root.path())
+             : test::loadableConfig(metallib, root.path(), lora ? "lora-plan" : "plan");
+    // The Neural Engine's split would plan Muse Glimmer's FFNs without the adapter and none of them with it, whose
+    // FFN updates keep them on the GPU: off in both starts, as loadableConfig's is.
+    config.aneFfn.enabled = false;
     Start result;
     if (lora) {
-      const auto &t = std::get<model::Qwen3_8Layout>(config.model.target);
-      const uint32_t h = t.hiddenSize, q = t.attentionWidth * (t.attentionGate ? 2 : 1),
-                     kv = t.attentionKvHeads * t.attentionHeadDimension,
-                     values = t.gdnValueHeads * t.gdnHeadDimension;
       std::vector<Module> modules;
       const auto add = [&](const std::string &name, uint32_t in, uint32_t out, uint32_t rank = 16) {
         modules.push_back(randomModule(name, in, out, rank, 32.0 / rank, 0.01, Dtype::BF16));
       };
-      for (uint32_t layer = 0; layer < t.layers; ++layer) {
-        const std::string at = "model.layers." + std::to_string(layer) + ".";
-        if (t.isFullAttentionLayer(layer)) {
-          add(at + "self_attn.q_proj", h, q);
+      const auto ffn = [&](const std::string &at, const model::QwenTargetDimensions &t) {
+        add(at + "mlp.gate_proj", t.hiddenSize, t.intermediateSize);
+        add(at + "mlp.up_proj", t.hiddenSize, t.intermediateSize, 48);
+        add(at + "mlp.down_proj", t.intermediateSize, t.hiddenSize);
+      };
+      if (muse) {
+        const auto &t = std::get<model::MuseGlimmerLayout>(config.model.target);
+        const uint32_t h = t.hiddenSize, kv = t.attentionKvHeads * t.attentionHeadDimension;
+        for (uint32_t layer = 0; layer < t.layers; ++layer) {
+          const std::string at = "model.language_model.layers." + std::to_string(layer) + ".";
+          add(at + "self_attn.q_proj", h, t.attentionWidth);
+          add(at + "self_attn.gate_proj", h, t.attentionWidth);
           add(at + "self_attn.k_proj", h, kv);
           add(at + "self_attn.v_proj", h, kv);
           add(at + "self_attn.o_proj", t.attentionWidth, h);
-        } else {
-          add(at + "linear_attn.in_proj_qkv", h, t.convolutionDimension);
-          add(at + "linear_attn.in_proj_z", h, values);
-          add(at + "linear_attn.in_proj_b", h, t.gdnValueHeads);
-          add(at + "linear_attn.in_proj_a", h, t.gdnValueHeads);
-          add(at + "linear_attn.out_proj", values, h);
+          ffn(at, t);
         }
-        add(at + "mlp.gate_proj", h, t.intermediateSize);
-        add(at + "mlp.up_proj", h, t.intermediateSize, 48);
-        add(at + "mlp.down_proj", t.intermediateSize, h);
+        add("lm_head", h, t.vocabularySize);
+      } else {
+        const auto &t = std::get<model::Qwen3_8Layout>(config.model.target);
+        const uint32_t h = t.hiddenSize, q = t.attentionWidth * (t.attentionGate ? 2 : 1),
+                       kv = t.attentionKvHeads * t.attentionHeadDimension,
+                       values = t.gdnValueHeads * t.gdnHeadDimension;
+        for (uint32_t layer = 0; layer < t.layers; ++layer) {
+          const std::string at = "model.layers." + std::to_string(layer) + ".";
+          if (t.isFullAttentionLayer(layer)) {
+            add(at + "self_attn.q_proj", h, q);
+            add(at + "self_attn.k_proj", h, kv);
+            add(at + "self_attn.v_proj", h, kv);
+            add(at + "self_attn.o_proj", t.attentionWidth, h);
+          } else {
+            add(at + "linear_attn.in_proj_qkv", h, t.convolutionDimension);
+            add(at + "linear_attn.in_proj_z", h, values);
+            add(at + "linear_attn.in_proj_b", h, t.gdnValueHeads);
+            add(at + "linear_attn.in_proj_a", h, t.gdnValueHeads);
+            add(at + "linear_attn.out_proj", values, h);
+          }
+          ffn(at, t);
+        }
+        add("lm_head", h, t.vocabularySize);
       }
-      add("lm_head", h, t.vocabularySize);
       writeAdapter(root.path() / "lora", modules, Dtype::BF16, adapterConfig(16, 32, false, "", R"({"up_proj": 48})"));
       config.model.lora = model::LoraAdapterLayout{16, 2.0f};
       config.model.lora->rankPattern = {{"up_proj", 48}};
-      result.planned =
-          model::loraAdapterBytes(root.path() / "lora", *config.model.lora, model::loraTargetShapes(t));
+      result.planned = model::loraAdapterBytes(
+          root.path() / "lora", *config.model.lora,
+          std::visit([](const auto &layout) { return model::loraTargetShapes(layout); }, config.model.target));
     }
     engine::RuntimeBootstrapConfig bootstrap;
     bootstrap.resources = config;
@@ -1542,30 +2004,34 @@ void plan(const char *metallib) {
         resources.memoryPlan(), resources.actualMemoryReport(runtime->modelRuntime().actualRuntimeMemory()));
     return result;
   };
-  try {
-    const Start without = start(false), with = start(true);
-    note("without an adapter: target weights " + std::to_string(without.budget.targetWeightsBytes) + ", prefill " +
-         std::to_string(without.budget.sharedPrefillBytes) + ", decode " +
-         std::to_string(without.budget.sharedDecodeBytes) + ", unclassified " +
-         std::to_string(without.audit.backendUnclassifiedBytes) + " bytes");
-    note("with one: target weights " + std::to_string(with.budget.targetWeightsBytes) + " (adapter " +
-         std::to_string(with.planned) + "), prefill " + std::to_string(with.budget.sharedPrefillBytes) +
-         ", decode " + std::to_string(with.budget.sharedDecodeBytes) + ", unclassified " +
-         std::to_string(with.audit.backendUnclassifiedBytes) + " bytes; " + with.audit.describe());
-    // The target's actual bytes: the adapter's buffer, whose MTLResource.allocatedSize rounds it up to the
-    // device's pages (as attach checks it).
-    if (with.budget.targetWeightsBytes < without.budget.targetWeightsBytes + with.planned ||
-        with.budget.targetWeightsBytes > without.budget.targetWeightsBytes + with.planned + 16384)
-      fail("the plan counts " + std::to_string(with.budget.targetWeightsBytes - without.budget.targetWeightsBytes) +
-           " target bytes more with the adapter, which allocates " + std::to_string(with.planned));
-    if (with.budget.sharedPrefillBytes <= without.budget.sharedPrefillBytes ||
-        with.budget.sharedDecodeBytes <= without.budget.sharedDecodeBytes)
-      fail("the arenas plan no scratch for the updates");
-    if (!with.audit.valid || with.audit.backendUnclassifiedBytes != without.audit.backendUnclassifiedBytes)
-      fail("with the adapter the backend holds " + std::to_string(with.audit.backendUnclassifiedBytes) +
-           " bytes the plan does not count, without it " + std::to_string(without.audit.backendUnclassifiedBytes));
-  } catch (const std::exception &e) {
-    fail(std::string("a start with an adapter: ") + e.what());
+  for (const bool muse : {false, true}) {
+    const std::string model = muse ? "Muse Glimmer " : "";
+    try {
+      const Start without = start(muse, false), with = start(muse, true);
+      note(model + "without an adapter: target weights " + std::to_string(without.budget.targetWeightsBytes) +
+           ", prefill " + std::to_string(without.budget.sharedPrefillBytes) + ", decode " +
+           std::to_string(without.budget.sharedDecodeBytes) + ", unclassified " +
+           std::to_string(without.audit.backendUnclassifiedBytes) + " bytes");
+      note(model + "with one: target weights " + std::to_string(with.budget.targetWeightsBytes) + " (adapter " +
+           std::to_string(with.planned) + "), prefill " + std::to_string(with.budget.sharedPrefillBytes) +
+           ", decode " + std::to_string(with.budget.sharedDecodeBytes) + ", unclassified " +
+           std::to_string(with.audit.backendUnclassifiedBytes) + " bytes; " + with.audit.describe());
+      // The target's actual bytes: the adapter's buffer, whose MTLResource.allocatedSize rounds it up to the
+      // device's pages (as attach checks it).
+      if (with.budget.targetWeightsBytes < without.budget.targetWeightsBytes + with.planned ||
+          with.budget.targetWeightsBytes > without.budget.targetWeightsBytes + with.planned + 16384)
+        fail(model + "the plan counts " +
+             std::to_string(with.budget.targetWeightsBytes - without.budget.targetWeightsBytes) +
+             " target bytes more with the adapter, which allocates " + std::to_string(with.planned));
+      if (with.budget.sharedPrefillBytes <= without.budget.sharedPrefillBytes ||
+          with.budget.sharedDecodeBytes <= without.budget.sharedDecodeBytes)
+        fail(model + "the arenas plan no scratch for the updates");
+      if (!with.audit.valid || with.audit.backendUnclassifiedBytes != without.audit.backendUnclassifiedBytes)
+        fail(model + "with the adapter the backend holds " + std::to_string(with.audit.backendUnclassifiedBytes) +
+             " bytes the plan does not count, without it " + std::to_string(without.audit.backendUnclassifiedBytes));
+    } catch (const std::exception &e) {
+      fail(model + "a start with an adapter: " + e.what());
+    }
   }
   // An adapter that does not fit the target is refused whole by the sizing a start runs before any weight loads
   // (model::streamableWeights), naming its module: of a layer past the target's, of a GDN projection in an
@@ -1661,7 +2127,8 @@ void plan(const char *metallib) {
 int main(int argc, char **argv) {
   @autoreleasepool {
     if (argc < 2) {
-      std::cerr << "usage: lora-peft METALLIB [formats] [zero] [layers] [shared] [refusals] [plan] [NAME of a format...]\n";
+      std::cerr << "usage: lora-peft METALLIB [formats] [zero] [layers] [shared] [muse] [refusals] [plan] "
+                   "[NAME of a format...]\n";
       return 2;
     }
     std::vector<std::string> sections(argv + 2, argv + argc);
@@ -1673,8 +2140,8 @@ int main(int argc, char **argv) {
       const size_t named = only.size();
       for (uint32_t f = 0; f <= FMT_COUNT; ++f)
         if (formatName(f) == s) only.push_back(f);
-      if (only.size() == named && s != "formats" && s != "zero" && s != "layers" && s != "shared" && s != "refusals" &&
-          s != "plan" && s != "negative") {
+      if (only.size() == named && s != "formats" && s != "zero" && s != "layers" && s != "shared" && s != "muse" &&
+          s != "refusals" && s != "plan" && s != "negative") {
         std::cerr << "lora-peft: " << s << " is no section and no format\n";
         return 2;
       }
@@ -1694,6 +2161,7 @@ int main(int argc, char **argv) {
       if (wants("zero")) zero(backend);
       if (wants("layers")) layers(backend);
       if (wants("shared")) shared(backend);
+      if (wants("muse")) muse(backend);
       if (wants("refusals")) refusals(backend);
       if (wants("plan")) plan(argv[1]);
     } catch (const std::exception &e) {

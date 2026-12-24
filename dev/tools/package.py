@@ -68,6 +68,8 @@ SERVER_FILES = (
     "images.py",
     "documents.py",
     "document_worker.py",
+    "videos.py",
+    "video_worker.py",
     "http_security.py",
     "connections.py",
     "origins.py",

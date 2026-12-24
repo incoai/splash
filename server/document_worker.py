@@ -1,5 +1,6 @@
 """Run PDFium in a disposable, sandboxed process with supervised memory and
-time budgets."""
+time budgets. The supervision (Worker) is the video decoder's too
+(video_worker.py)."""
 
 import atexit
 import ctypes
@@ -12,10 +13,11 @@ import sys
 import tempfile
 import threading
 import time
+from contextlib import ExitStack
 from dataclasses import asdict
 from pathlib import Path
 
-from .errors import APIError
+from .errors import APIError, held_on_disk, write_all
 
 MAX_SECONDS = 30.0
 MAX_MEMORY_BYTES = 1024 * 1024 * 1024
@@ -103,7 +105,7 @@ _libproc.proc_pid_rusage.restype = ctypes.c_int
 def _memory_bytes(pid):
     usage = _RusageInfo()
     if _libproc.proc_pid_rusage(pid, 2, ctypes.byref(usage)):
-        raise OSError(ctypes.get_errno(), "cannot inspect document worker")
+        raise OSError(ctypes.get_errno(), "cannot inspect worker")
     return max(usage.resident_size, usage.phys_footprint)
 
 
@@ -119,6 +121,93 @@ def _close_workers():
         workers = tuple(_workers)
     for process in workers:
         _stop(process)
+
+
+class Worker:
+    """A disposable worker process under supervision: it runs within the
+    `remaining` seconds of its request, infinite when it has no deadline,
+    and its own `max_seconds`, and within `max_memory_bytes` of resident or
+    physical footprint. The document worker and the video decoder
+    (video_worker.py) are each one; its errors name it (`name`, as
+    "document worker") and what it does (`work`, as "PDF processing"),
+    with `code` where it is unavailable. As a context manager it stops the
+    process it started when left, closes that process's pipes and forgets
+    it; until then _close_workers stops it at exit."""
+
+    def __init__(self, *, name, work, code, max_seconds, max_memory_bytes, remaining):
+        self.name = name
+        self.work = work
+        self.code = code
+        self.max_seconds = max_seconds
+        self.max_memory_bytes = max_memory_bytes
+        self.remaining = remaining
+        self.duration = min(max_seconds, remaining)
+        self.deadline = time.monotonic() + self.duration
+        self.process = None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exception):
+        process = self.process
+        if process is None:
+            return
+        _stop(process)
+        for pipe in (process.stdin, process.stdout, process.stderr):
+            if pipe is not None:
+                pipe.close()
+        with _workers_lock:
+            _workers.discard(process)
+
+    def start(self, spawn, *arguments, **options):
+        """The process `spawn(*arguments, **options)` starts, supervised
+        from then on; a worker that cannot start is unavailable."""
+        try:
+            self.process = spawn(*arguments, **options)
+        except OSError:
+            raise self._unavailable() from None
+        with _workers_lock:
+            _workers.add(self.process)
+        return self.process
+
+    def check(self):
+        """Fail the request once the worker is past its deadline, as timed
+        out where the deadline is the request's own, or over its memory
+        budget. A worker that ends as it is measured passes."""
+        if time.monotonic() >= self.deadline:
+            if self.remaining <= self.max_seconds:
+                raise APIError(504, "request timed out", "request_timeout")
+            raise APIError(400, f"{self.work} exceeded the time limit")
+        try:
+            memory = _memory_bytes(self.process.pid)
+        except OSError:
+            if self.process.poll() is not None:
+                return
+            raise APIError(
+                503, f"{self.name} memory measurement failed", self.code
+            ) from None
+        if memory > self.max_memory_bytes:
+            raise APIError(400, f"{self.work} exceeded the memory limit")
+
+    def wait(self):
+        """The worker's exit status once it ends, checked every POLL_SECONDS
+        until then; a worker the sandbox could not start is unavailable."""
+        while self.process.poll() is None:
+            self.check()
+            try:
+                self.process.wait(timeout=POLL_SECONDS)
+            except subprocess.TimeoutExpired:
+                pass
+        if self.process.returncode == SANDBOX_FAILED:
+            raise self._unavailable()
+        return self.process.returncode
+
+    def failed(self):
+        """The error of a worker that ended with a failing status."""
+        return APIError(400, f"{self.work} failed or exceeded its resource limit")
+
+    def _unavailable(self):
+        return APIError(503, f"{self.name} could not start", self.code)
 
 
 def _links(path):
@@ -227,75 +316,52 @@ def _start(arguments, source, output):
 def render(payload, limits, remaining):
     """Render a PDF in a worker within the `remaining` seconds of its request,
     infinite when it has no deadline, and the worker's own time limit."""
-    duration = min(MAX_SECONDS, remaining)
-    deadline = time.monotonic() + duration
+    worker = Worker(
+        name="document worker",
+        work="PDF processing",
+        code="document_unavailable",
+        max_seconds=MAX_SECONDS,
+        max_memory_bytes=MAX_MEMORY_BYTES,
+        remaining=remaining,
+    )
     # TemporaryFile is private and unlinked. File-backed transport also lets
     # the child enforce its output limit without blocking on a pipe reader.
-    with tempfile.TemporaryFile() as source, tempfile.TemporaryFile() as output:
-        source.write(payload)
-        source.seek(0)
+    # Left in this order, the worker's process stops before its files close.
+    with ExitStack() as files, worker:
+        # The PDF is written whole before the worker starts, unbuffered, so
+        # that closing it has nothing left to write (write_all); a disk that
+        # cannot hold it or the file for its pages refuses the PDF with the
+        # 503 of one the server cannot take now (held_on_disk).
+        with held_on_disk("PDF", worker.code):
+            source = files.enter_context(tempfile.TemporaryFile(buffering=0))
+            write_all(source, payload)
+            source.seek(0)
+        with held_on_disk("rendered PDF", worker.code):
+            output = files.enter_context(tempfile.TemporaryFile())
+        worker.start(
+            _start,
+            ["-m", "server.document_worker", json.dumps(limits), str(worker.duration)],
+            source,
+            output,
+        )
+        if worker.wait() != 0:
+            raise worker.failed()
+        output.seek(0)
+        encoded = output.read(MAX_OUTPUT_BYTES + 1)
+        if len(encoded) > MAX_OUTPUT_BYTES:
+            raise APIError(400, "rendered PDF exceeds the size limit")
         try:
-            process = _start(
-                ["-m", "server.document_worker", json.dumps(limits), str(duration)],
-                source,
-                output,
-            )
-        except OSError:
+            result = json.loads(encoded)
+        except (ValueError, UnicodeError):
             raise APIError(
-                503, "document worker could not start", "document_unavailable"
+                500,
+                "document worker returned an invalid result",
+                "document_worker_failed",
             ) from None
-        with _workers_lock:
-            _workers.add(process)
-        try:
-            while process.poll() is None:
-                if time.monotonic() >= deadline:
-                    if remaining <= MAX_SECONDS:
-                        raise APIError(504, "request timed out", "request_timeout")
-                    raise APIError(400, "PDF processing exceeded the time limit")
-                try:
-                    memory = _memory_bytes(process.pid)
-                except OSError:
-                    if process.poll() is not None:
-                        break
-                    raise APIError(
-                        503,
-                        "document worker memory measurement failed",
-                        "document_unavailable",
-                    ) from None
-                if memory > MAX_MEMORY_BYTES:
-                    raise APIError(400, "PDF processing exceeded the memory limit")
-                try:
-                    process.wait(timeout=POLL_SECONDS)
-                except subprocess.TimeoutExpired:
-                    pass
-            if process.returncode == SANDBOX_FAILED:
-                raise APIError(
-                    503, "document worker could not start", "document_unavailable"
-                )
-            if process.returncode != 0:
-                raise APIError(
-                    400, "PDF processing failed or exceeded its resource limit"
-                )
-            output.seek(0)
-            encoded = output.read(MAX_OUTPUT_BYTES + 1)
-            if len(encoded) > MAX_OUTPUT_BYTES:
-                raise APIError(400, "rendered PDF exceeds the size limit")
-            try:
-                result = json.loads(encoded)
-            except (ValueError, UnicodeError):
-                raise APIError(
-                    500,
-                    "document worker returned an invalid result",
-                    "document_worker_failed",
-                ) from None
-            if "error" in result:
-                error = result["error"]
-                raise APIError(error["status"], error["message"], error["code"])
-            return result["pages"]
-        finally:
-            _stop(process)
-            with _workers_lock:
-                _workers.discard(process)
+        if "error" in result:
+            error = result["error"]
+            raise APIError(error["status"], error["message"], error["code"])
+        return result["pages"]
 
 
 def main():

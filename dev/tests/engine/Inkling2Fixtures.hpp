@@ -263,10 +263,10 @@ inline std::vector<test_gguf::Key> inkling2Metadata(const model::Inkling2LoopLay
 // test runs and its reference reads, of every kind of layer the model runs:
 // 24 query heads over 8 KV heads of 128, a window of 1024 keys and relative
 // extent 1024, rank 16, 4 taps, gate rank 64, its log scaling's floor; 12
-// weight layers of 256 in blocks of 3, layers 3-8 looped three times (24
+// weight layers of 768 in blocks of 3, layers 3-8 looped three times (24
 // applications: 4 stack planes and 2 of the pass before, as the model's), the
 // last layer of each block attending every key (2, 5, 8, 11); 16 experts of
-// 320, top 8, so that the gate and up of 256 inputs and the down of 320 take
+// 320, top 8, so that the gate and up of 768 inputs and the down of 320 take
 // the model's two NVFP4 forms; 320 vocabulary rows, 314 of them tokens, its
 // draft's mask token its last (the model's lies past them).
 inline model::Inkling2LoopLayout inkling2EngineLayout() {
@@ -278,7 +278,7 @@ inline model::Inkling2LoopLayout inkling2EngineLayout() {
   g.blockResidualPeriod = 3;
   g.slidingWeightLayers = 0x6DB;
   g.layers = g.schedule().applications();
-  g.hiddenSize = 256;
+  g.hiddenSize = 768;
   g.vocabularySize = 320;
   g.vocabularyTokens = 314;
   g.maskToken = 313;

@@ -62,6 +62,12 @@ inline constexpr bool trellis_rotation_block(uint32_t block) {
 // memory (the `s` instances, gguf_matrix::TrellisShared).
 #define TRELLIS_TILE_STRIPS (TRELLIS_OUTPUT_BLOCK / 16u)
 inline constexpr uint32_t trellis_tile_parts(bool staged) { return staged ? 1u : 2u; }
+// The rows of the last of a tile's fragments, of 16 rows each, where its strips
+// stage their weights and no more are left: on Apple9's shader cores, which
+// alone run such tiles, a matmul of 8 rows takes half the time of one of 16. No
+// other fragment holds 8: a projection of 16 rows took 7% longer in two of them
+// (10-core M4).
+#define TRELLIS_LAST_ROWS 8u
 inline constexpr uint32_t trellis_tile_threads(bool staged) { return TRELLIS_TILE_STRIPS * trellis_tile_parts(staged) * 32u; }
 // The prefill tile's (gguf_prefill_trellis_*): one output block of a
 // TRELLIS_PREFILL_ROWS-row tile, two strips per simdgroup, each staging its

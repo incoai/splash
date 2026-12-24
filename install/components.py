@@ -23,6 +23,17 @@ def _manifest(snapshot, kind, prefix):
     return snapshot.parent.parent / ".splash-components" / f"{snapshot.name}-{key}"
 
 
+def _read_manifest(manifest):
+    """The records a component's manifest holds of its files, each as this
+    release writes it (assembly.current_file_record), one an earlier release
+    wrote too; an entry of another shape stays as it is, for _cached to
+    check the file against."""
+    return {
+        name: assembly.current_file_record(entry) if isinstance(entry, dict) else entry
+        for name, entry in models.read_json(manifest).items()
+    }
+
+
 def pinned_adapter(snapshot, folder):
     """Only a standalone LoRA download owns a subfolder of its snapshot."""
     prefix = folder.relative_to(snapshot).as_posix() + "/"
@@ -34,7 +45,7 @@ def pinned_adapter(snapshot, folder):
 def _record(path, old=None):
     # Use the same timestamp fast path as installed models, without
     # recording an absolute path in a possibly shared Hub cache.
-    keys = {"digest", "bytes", "mtime_ns", "ctime_ns"}
+    keys = assembly.FILE_RECORD_KEYS - {"path"}
     previous = None
     if isinstance(old, dict) and old.keys() == keys:
         previous = dict(old, path=str(path.absolute()))
@@ -124,7 +135,24 @@ def _files(repo, kind, prefix):
     return config, weights
 
 
-def _check_weights(path, kind):
+def _draft_types(config):
+    # The engine checks each projection's shape and matching planes against
+    # the selected target. A regular draft still requires BF16 throughout.
+    quant = models.read_json(config).get("quantization_config")
+    if quant is None:
+        return {}
+    if not (
+        isinstance(quant, dict)
+        and quant.get("quant_method") == "fractional_q4"
+        and quant.get("bits") == 4
+        and quant.get("group_size") == 256
+        and quant.get("format") in (None, "packed")
+    ):
+        raise models.ModelError("unsupported DFlash2 draft quantization")
+    return {"weight_packed": "U8", "weight_scale": "F16", "weight_offset": "F16"}
+
+
+def _check_weights(path, kind, config):
     # safe_open checks the header and payload bounds. Inspect only tensor
     # metadata, without materializing the matrices or requiring PyTorch.
     from safetensors import SafetensorError, safe_open
@@ -135,10 +163,13 @@ def _check_weights(path, kind):
             if not names:
                 raise models.ModelError(f"no tensors in {path.name}")
             if kind == "draft":
-                if any(file.get_slice(n).get_dtype() != "BF16" for n in names):
-                    raise models.ModelError(
-                        f"a DFlash2 draft needs BF16 weights: {path.name}"
-                    )
+                types = _draft_types(config)
+                for name in names:
+                    dtype = types.get(name.rpartition(".")[2], "BF16")
+                    if file.get_slice(name).get_dtype() != dtype:
+                        raise models.ModelError(
+                            f"expected {dtype} for draft tensor {name} in {path.name}"
+                        )
             else:
                 for side in ("A", "B"):
                     if not any(n.endswith(f".lora_{side}.weight") for n in names):
@@ -184,7 +215,7 @@ def _cached(repo, kind, prefix, record):
         ):
             raise models.ModelError(f"damaged {path.name}")
         if filename in weights:
-            _check_weights(path, kind)
+            _check_weights(path, kind, repo.file(config))
         record[filename] = entry
     return config, weights
 
@@ -198,7 +229,7 @@ def _resolve(name, kind, prefix):
         try:
             if manifest.is_file():
                 revision = commit
-                record = models.read_json(manifest)
+                record = _read_manifest(manifest)
             repo = hub.Repository.cached(name, commit)
             if config in repo.files:
                 revision = commit
@@ -288,7 +319,7 @@ def fetch(kind, source, models_root):
                     f"missing or changed {filename} in {source}; retry"
                 )
         for filename in weights:
-            _check_weights(files[filename], kind)
+            _check_weights(files[filename], kind, files[config])
         # The app keeps this exact directory, not a moving branch. Let the
         # directory itself own the pin: a later version may still be used
         # alongside this one, and removing the Hub snapshot retires its owner.

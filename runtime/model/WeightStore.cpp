@@ -119,8 +119,8 @@ const WeightFileRecord &WeightFile::record() const noexcept {
 }
 
 ops::NormWeights readNorm(WeightFile &file, uint32_t width, bool float32,
-                          std::string_view label) {
-    ops::NormWeights norm{{}, float32};
+                          std::string_view label, double epsilon) {
+    ops::NormWeights norm{{}, float32, epsilon};
     norm.buffer = file.section(norm.bytes(width), label);
     return norm;
 }
@@ -191,8 +191,10 @@ ops::QuantizedSegment readQuantizedSegment(WeightFile &file, std::string_view la
     metal::MetalBuffer plane1 =
         d.plane1Bytes ? file.section(d.plane1Bytes, std::string(label) + "-plane1") : metal::MetalBuffer{};
     metal::MetalBuffer meta = file.section(d.metaTotalBytes, std::string(label) + "-meta");
-    return ops::QuantizedSegment::planes(format, d.outputSize, d.inputSize, std::move(plane0),
-                                         std::move(plane1), std::move(meta));
+    auto result = ops::QuantizedSegment::planes(format, d.outputSize, d.inputSize, std::move(plane0),
+                                                std::move(plane1), std::move(meta));
+    result.uniformQ4K = file.uniformQ4K && format == GGUF_FMT_Q4K;
+    return result;
 }
 
 ops::QuantizedSegment readFloatSegment(WeightFile &file, std::string_view label) {
