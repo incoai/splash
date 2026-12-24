@@ -153,8 +153,7 @@ void HybridText::project(CommandGraph &graph, const TextMatrix &m, const MetalBu
       const char *kind = floatOutput ? "_f32_r" : epilogue == TextEpilogue::Relu2 ? "_relu2_r"
                                               : epilogue == TextEpilogue::Add     ? "_add_r"
                                                                                   : "_r";
-      const uint32_t columns = rows <= 4 ? 8u : 4u;
-      graph.add(name + kind + std::to_string(rows), {x, m.values, out}, p, {(m.outputs + columns - 1u) / columns, 1, 1},
+      graph.add(name + kind + std::to_string(rows), {x, m.values, out}, p, {(m.outputs + 7u) / 8u, 1, 1},
                 {128, 1, 1});
     } else if (rows >= 2048 && tiled && backend_.capabilities().gpuClass() != GpuClass::Apple9 &&
                m.outputs % 128 == 0 && m.outputs <= zeros_.sizeBytes() / 2 && elements * 2 <= unpacked_.sizeBytes()) {
