@@ -165,7 +165,11 @@ def validate_tokenizer(tokenizer, chat_format):
     the close of thinking, the model's own opening of it where the model
     opens it, and a call's opening must each be the format's tokens, and
     each stop text and each visible tag one token (check_capabilities checks
-    which stop tokens, once the engine names them). Refuse too one whose
+    which stop tokens, once the engine names them). Where that opening is a
+    header (think_header_ids), each text frame must be its tokens up to its
+    recipient and then another token, so that the recipient a spent
+    thinking budget forbids is the one token at which the model chooses
+    whom it writes to. Refuse too one whose
     added tokens the server could not keep out of the text a client sent
     (tokenization.added_tokens), which would serve a prompt that quotes a tag
     with the tag as its control token."""
@@ -178,8 +182,8 @@ def validate_tokenizer(tokenizer, chat_format):
         chat_format.think_close: (chat_format.think_end_id,),
         chat_format.call_syntax.call_tag: (chat_format.call_open_id,),
     }
-    if chat_format.think_start_ids:
-        expected[chat_format.think_open] = chat_format.think_start_ids
+    if chat_format.budget_start_ids:
+        expected[chat_format.think_open] = chat_format.budget_start_ids
     for text, token_ids in expected.items():
         # A tag of one token is that token of the vocabulary.
         if (
@@ -191,6 +195,18 @@ def validate_tokenizer(tokenizer, chat_format):
                 else f"native tokens {list(token_ids)}"
             )
             raise TokenizerContractError(f"tokenizer must encode {text!r} as {native}")
+    header = chat_format.think_header_ids
+    recipient = len(header) - 2
+    for frame in chat_format.text_frames if header else ():
+        tokens = tokenizer.encode(frame, add_special_tokens=False)
+        if tokens[:recipient] != list(header[:recipient]) or tokens[
+            recipient : recipient + 1
+        ] in ([], [header[recipient]]):
+            raise TokenizerContractError(
+                f"tokenizer must encode {frame!r} as native tokens "
+                f"{list(header[:recipient])} and then another recipient than "
+                f"{chat_format.think_open!r}'s"
+            )
     for tag in chat_format.visible_tags:
         if len(tokenizer.encode(tag, add_special_tokens=False)) != 1:
             raise TokenizerContractError(
@@ -216,7 +232,8 @@ def check_capabilities(tokenizer, chat_format, ready):
     """Once the engine is Ready, refuse a tokenizer that does not fit what it
     serves: its vocabulary must fit the engine's, its stop texts encode as
     exactly the engine's stop tokens, its EOS be one of them, and, where the
-    engine serves images, the format's image placeholder be one token."""
+    engine serves images, the format's image placeholder be one token, as
+    each token the format sets around it, and each of a video's."""
     vocabulary = tokenizer.get_vocab()
     if not vocabulary or any(
         type(token_id) is not int or not 0 <= token_id < ready.vocabulary_size
@@ -246,6 +263,22 @@ def check_capabilities(tokenizer, chat_format, ready):
             raise TokenizerContractError(
                 f"tokenizer must encode the image placeholder {pad!r} as one token"
             )
+        for tag in filter(None, (chat_format.image_open, chat_format.image_close)):
+            if len(tokenizer.encode(tag, add_special_tokens=False)) != 1:
+                raise TokenizerContractError(
+                    f"tokenizer must encode the image's tag {tag!r} as one token"
+                )
+        video = (
+            chat_format.video_pad,
+            chat_format.video_open,
+            chat_format.video_separator,
+            chat_format.video_close,
+        )
+        for tag in filter(None, video):
+            if len(tokenizer.encode(tag, add_special_tokens=False)) != 1:
+                raise TokenizerContractError(
+                    f"tokenizer must encode the video's tag {tag!r} as one token"
+                )
 
 
 def _grammar_error(error):

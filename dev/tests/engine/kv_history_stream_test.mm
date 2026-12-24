@@ -1,6 +1,6 @@
 // The history stream of a prefill whose pages hold only their index
-// (model::KvHistoryStream), on Qwen3.8-Flash-Next's attention at three
-// layers, int8 and bf16, with one staging buffer and with two: each layer's
+// (model::KvHistoryStream), on three layers of sparse attention in every
+// format its pages take, with one staging buffer and with two: each layer's
 // staged pages hold the pool's bytes, its Index pages read from their tier
 // copies (the pool's K/V of them overwritten and their entries absent), its
 // Full pages and the command's chunks copied on the GPU, every layer checked
@@ -225,6 +225,70 @@ struct Readback final {
   MetalBuffer table;
 };
 
+// One chunk attends through two lists after another lane's. The lists
+// differ by layer. They include several blocks of a page, repeated entries,
+// Full pages and the freshly appended page. A missed read of a listed
+// Index page must report its own block, not its offset in the filtered list.
+void stagesListedPages(MetalBackend &backend, kv::Format format, uint32_t buffers) {
+  const kv::Layout layout = layoutOf(format);
+  Sequence sequence(backend, layout);
+  KvHistoryStream stream = makeStream(backend, layout, buffers);
+  require(stream.reserve(kPages).granted(), "staging was refused");
+  Readback out(backend, layout);
+  constexpr uint32_t stride = 4;
+  const ops::AttentionBlocks lists{test::sharedBuffer(backend, 3 * stride * sizeof(uint32_t)),
+                                   test::sharedBuffer(backend, 3 * sizeof(uint32_t)), stride, 1};
+  sequence.copies[1]->failAll = true; // page 5 belongs to the other lane
+  for (const bool fail : {true, false}) {
+    sequence.copies[0]->failAll = fail; // page 4
+    stream.begin(*sequence.sources, kPages, sequence.table, sequence.pool.layers(), {0, kLayers}, 2 * stride);
+    metal::CommandGraph graph;
+    for (uint32_t layer = 0; layer < kLayers; ++layer) {
+      graph.host([lists, layer] {
+        const auto entry = [](uint32_t page, uint32_t offset) {
+          return ((page << SPLASH_ATTENTION_LOCATION_BLOCK_BITS | offset) << SPLASH_ATTENTION_BLOCK_ROW_BITS) | 1u;
+        };
+        const uint32_t page = 7 + 3 * layer;
+        auto *blocks = static_cast<uint32_t *>(lists.lists.contents());
+        auto *counts = static_cast<uint32_t *>(lists.counts.contents());
+        counts[0] = 1;
+        counts[1] = 3;
+        counts[2] = 4;
+        blocks[0] = entry(5, 0);
+        blocks[4] = entry(4, 1);
+        blocks[5] = entry(4, 7);
+        blocks[6] = entry(page, 2);
+        blocks[7] = entry(5, 1); // past count
+        blocks[8] = entry(0, 1);
+        blocks[9] = entry(page, 2);
+        blocks[10] = entry(page + 1, 7);
+        blocks[11] = entry(kPages - 1, 0);
+      });
+      const auto staged = stream.addLayer(graph, layer, lists, 2);
+      stream.addChunk(graph, layer, kHistoryPages, kPages - kHistoryPages);
+      ops::PagedAttention::addStageLayer(graph, staged.kv, staged.table, out.storage.layers()[layer], out.table, 0,
+                                         kPages, layout);
+      stream.addLayerEnd(graph, layer);
+    }
+    static_cast<void>(backend.submitCommandAsync(graph.command()).wait());
+    const auto result = stream.end();
+    require(result.readBytes == kv::SlotFormat(layout).layerRange(0).bytes * kLayers * (fail ? 2 : 3),
+            "a layer read beyond the pages of its lists");
+    require(result.failures.size() == unsigned(fail) &&
+                (!fail || result.failures[0] == model::KvReadFailure{0, (*sequence.sources)[4].block}),
+            "a failed filtered read reported the wrong page");
+    require(sequence.copies[1]->reads() == 0, "an unlisted page was read");
+    for (uint32_t layer = 0; layer < kLayers; ++layer)
+      for (uint32_t page : {0u, 4u, 7 + 3 * layer, 8 + 3 * layer, kPages - 1}) {
+        const auto bytes = layerBytes(out.storage, page, layer);
+        require(fail && page == 4 ? std::ranges::all_of(bytes, [](std::byte b) { return b == std::byte{}; })
+                                  : bytes == sequence.expected[page][layer],
+                "a selected history page has the wrong contents");
+      }
+  }
+  std::cout << "listed pages: " << kv::formatName(format) << ", " << buffers << " buffer(s) PASS\n";
+}
+
 void streams(MetalBackend &backend, kv::Format format, uint32_t buffers) {
   const kv::Layout layout = layoutOf(format);
   Sequence sequence(backend, layout);
@@ -430,7 +494,7 @@ void lifecycle(MetalBackend &backend) {
 // A command given up while its first layer's host step finishes the layer's
 // reads, on the eight readers and its own thread, nine reads at the gate:
 // end() leaves the others unread and returns once those nine ended.
-void endsTheReadsOfACommandGivenUp(MetalBackend &backend) {
+void endsTheReadsOfACommandGivenUp(MetalBackend &backend, bool selective) {
   const kv::Layout layout = layoutOf(kv::Format::Int8);
   Sequence sequence(backend, layout);
   const auto gate = std::make_shared<Gate>();
@@ -446,7 +510,7 @@ void endsTheReadsOfACommandGivenUp(MetalBackend &backend) {
   const std::shared_ptr<const KvPageSources> sources = sourcesOf(pages);
   KvHistoryStream stream = makeStream(backend, layout, 1);
   require(stream.reserve(kPages).granted(), "staging was refused");
-  stream.begin(*sources, kPages, sequence.table, sequence.pool.layers(), {0, kLayers});
+  stream.begin(*sources, kPages, sequence.table, sequence.pool.layers(), {0, kLayers}, selective ? 32 : 0);
   const metal::CommandGraph graph = prefillGraph(stream, sequence);
   metal::CommandTicket command = backend.submitCommandAsync(graph.command());
   constexpr uint32_t kTaken = 9;
@@ -478,11 +542,15 @@ int main(int argc, const char *argv[]) {
     try {
       MetalBackend backend(argv[1]);
       for (const kv::FormatFacts &facts : kv::kFormatFacts)
-        for (const uint32_t buffers : {1u, 2u}) streams(backend, facts.format, buffers);
+        if (layoutOf(facts.format).valid())
+          for (const uint32_t buffers : {1u, 2u}) {
+            streams(backend, facts.format, buffers);
+            stagesListedPages(backend, facts.format, buffers);
+          }
       for (const uint32_t buffers : {1u, 2u}) passesStageWhatOneCommandStages(backend, buffers);
       reservesItsShortfall(backend);
       lifecycle(backend);
-      endsTheReadsOfACommandGivenUp(backend);
+      for (bool selective : {false, true}) endsTheReadsOfACommandGivenUp(backend, selective);
       std::cout << "kv_history_stream_test: PASS\n";
     } catch (const std::exception &error) {
       std::cerr << "kv_history_stream_test: FAIL: " << error.what() << '\n';

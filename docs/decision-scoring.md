@@ -40,7 +40,7 @@ readout.
    - the 20 highest logits, with ties broken toward the lower id.
 
    The engine carries both as one `ScoreReadout`, the `DoneEvent`'s
-   `score`. The native protocol (version 17) appends
+   `score`. The native protocol (version 20) appends
    `f64 log_normalizer, u32 top_count, u32 ids[], f32 logits[]` after the
    option logits, only when there are option logits; generation Done events
    keep their bytes. CPU cost is about 1 ms per score request.
@@ -68,18 +68,23 @@ readout.
    - Projections (`ops::LinearWorkload::splitFree`): chunks of up to 32 rows
      use the decode tile with a single K pass, whose outputs equal the large
      prefill tile's bit for bit, instead of a K split that reorders fp32 sums.
-   - MoE experts (`MoeConfig::stagedTiles`, function constant 4 of
-     `moe_gguf.metal`): every expert tile runs the staged tile, not the column
-     tile an expert's lone tile of one or two rows takes otherwise, and no
-     int8 passes run.
+   - MoE experts (`MoeConfig::stagedTiles`, function constant
+     `MOE_CONSTANT_STAGED_ONLY` of `moe_gguf.metal`): every expert tile runs
+     its pass's matmuls, not the column tile an expert's lone tile of one or
+     two rows takes otherwise, and no int8 passes run.
    - Attention (`PagedAttention::plan`, `RelativeAttention::plan`): one
      history split a sequence. `attentionSplits` otherwise picks by the tiles
      a sequence holds in the command, so a cold prompt and its cached tail sum
-     the same keys in different orders.
+     the same keys in different orders. Where a chunk runs in parts, each part
+     takes one split and one pass too.
+   - GDN layers (`ExecutionPlans::gdnPrefill`) scan by tokens at any rows. From
+     a number of rows a GPU core on, a prompt's other chunks scan in blocks that
+     start with the run's first row, so their rounding follows the cut.
    - The first-token head (`addHeadBatch`) runs `scoreLinear()` where a score
      request reads one of its rows.
-   - Inkling-2-Mini's attention projections, block residual mixes and message
-     gates take the same plans at any row count.
+   - Inkling-2-Mini's attention projections and message gates
+     (`ExecutionPlans::messageGate`) take the same plans at any row count; its
+     block residual mixes run one kernel at any rows for every request.
 
    With int8 cached GDN states (`--cached-states int8`, the default), a
    prefill continues past each capture from the capture's decoded codes, as a
@@ -180,7 +185,7 @@ curl -s http://127.0.0.1:8001/v1/score \
 ```
 
 Fields:
-- `messages`: as in Chat, including images.
+- `messages`: as in Chat, including images but not videos.
 - `tools`: optional, as in Chat. The template renders them into the prompt, so
   a score request with an agent's system prompt and tools starts as that
   agent's requests do.

@@ -64,7 +64,7 @@ public:
       return {};
     }
   } work;
-  Scheduler scheduler{{.limits = {.commandRows = 2048, .layers = 3, .maximumPasses = 3}}, work};
+  Scheduler scheduler{{}, {.commandRows = 2048, .layers = 3, .maximumPasses = 3}, work};
   std::set<uint64_t> ended;
   PassCommand command{scheduler, [this](uint64_t id) { return ended.contains(id); }};
 };
@@ -204,7 +204,7 @@ void testPrefillPassesInterleaveDecodeAndEndAtACancel() {
                                            : test::CommandTimes{500.0, 300.0};
     };
     Events events;
-    engine::Engine engine(test::engineConfig({.decodeShare = 0.5}), cache, model, events);
+    engine::Engine engine(test::engineConfig({.scheduling = {.decodeShare = 0.5}}), cache, model, events);
     guardReleases(storage, engine);
     model.time(test::passingTarget());
     EngineRequest decoding = request(1, std::vector<uint32_t>(100, 3));
@@ -269,8 +269,9 @@ struct PassingEngine {
     std::vector<size_t> captures;
   };
   explicit PassingEngine(bool governed = false)
-      : engine(governed ? host.connect({.decodeShare = 0.5}) : test::engineConfig({.decodeShare = 0.5}), cache,
-               model, events) {
+      : engine(governed ? host.connect({.scheduling = {.decodeShare = 0.5}})
+                        : test::engineConfig({.scheduling = {.decodeShare = 0.5}}),
+               cache, model, events) {
     model.decodeFinishes = false;
     model.commandTimes = [this](const BatchPlan &plan, std::span<const ModelBatchItem> items) {
       Command command{plan.kind, {}, plan.pass, plan.passes, {}};
@@ -1084,8 +1085,8 @@ void testShortTurnsBetweenStreamedGroups() {
 
 // A lane joins a command with the rows that spare it a command of its own,
 // never to fill the leader's chunk, which delays the leader and advances no
-// one's completion: beside a prompt of 30 rows, one of 2060 takes 12, and its
-// other 2048 run as a chunk of their own.
+// one's completion: beside a prompt of 30 rows, one of 2060 takes 12, up to
+// an attention tile's end (16), and its other 2044 run as a chunk of their own.
 void testALaneJoinsWithTheRowsThatSpareItACommand() {
   test::TestKvStorage storage(512, 4096, 4);
   KvPool pool(storage, 0);
@@ -1109,8 +1110,138 @@ void testALaneJoinsWithTheRowsThatSpareItACommand() {
   engine.submit(request(2, std::vector<uint32_t>(30, 8)));
   runUntilIdle(engine);
   require(events.completedCount == 2 &&
-              commands == std::vector<std::vector<uint32_t>>{{12, 30}, {2048, 0}},
+              commands == std::vector<std::vector<uint32_t>>{{16, 30}, {2044, 0}},
           "a lane joined a command with more rows than spare it a command of its own");
+}
+
+// The engine holds overdue long prompts to its long-prompt share of prefill
+// time, as it counts it (long_prompt_ms): two prompts of three chunks beside
+// two clients' 1,500-token prompts, each sent as the client's last one
+// answers, on the M6's dense 27B at a share of a fifth, lead together at most
+// a fifth of the prefill time to their first tokens and a command, the older
+// first.
+void testOverdueLongPromptsLeadTheEnginesShare() {
+  constexpr double kShare = 0.2;
+  test::EngineHarness harness(
+      {.pages = 2048, .engine = {.scheduling = {.longPromptShare = kShare}}, .timing = &test::kDense27B});
+  harness.model.firstTokens = true;
+  const auto submit = [&](uint64_t id, uint32_t tokens) {
+    EngineRequest value = harness.request(id, std::vector<uint32_t>(tokens, static_cast<uint32_t>(id)));
+    value.deadlineMilliseconds = 3'600'000.0;
+    harness.engine.submit(std::move(value));
+  };
+  submit(1, 3 * model::ExecutionLimits::prefillTokenBudget);
+  submit(2, 3 * model::ExecutionLimits::prefillTokenBudget);
+  std::array<uint64_t, 2> clients{100, 200};
+  for (const uint64_t id : clients)
+    submit(id, 1500);
+  const auto answered = [&](uint64_t id) { return harness.events.tokenTimes.contains(id); };
+  harness.runUntil(
+      [&] {
+        for (uint64_t &id : clients)
+          if (answered(id))
+            submit(++id, 1500);
+        return answered(1) && answered(2);
+      },
+      "the long prompts did not answer");
+  double prefill = 0.0, longest = 0.0, led = 0.0;
+  for (const test::EngineHarness::Command &command : harness.commands())
+    if (command.kind == WorkKind::Prefill) {
+      prefill += command.wallMilliseconds;
+      longest = std::max(longest, command.wallMilliseconds);
+    }
+  const SchedulerSnapshot scheduler = harness.engine.snapshot().scheduler;
+  for (const SchedulerSnapshot::Units &units : scheduler.units)
+    led += units.longPromptMilliseconds;
+  require(led > 0.0 && led <= kShare * prefill + longest &&
+              harness.events.tokenTimes.at(1).front() < harness.events.tokenTimes.at(2).front(),
+          "the long prompts led " + std::to_string(led) + " ms of " + std::to_string(prefill) +
+              " ms of prefill, or the younger answered first");
+}
+
+// A start that would take a lower priority's lane is passed over as one with
+// a lane free for it is: a prompt of three chunks that later prompts of a few
+// rows fewer passed over for three times its own prefill, some 57 s, starts in
+// the last free lane, and with every lane resident, a Background decoder short
+// of its promotion among them, leads its first unit ahead of a 300-token start,
+// which takes that unit from the long-prompt share; the start leads the next
+// prefill command in the Background lane it suspends, though the long prompt's
+// wait has it overdue still.
+void testAnOverdueLongPromptTakesTheShareFromAPreemptingStart() {
+  test::EngineHarness harness({.pages = 2048, .timing = &test::kDense27B});
+  harness.model.firstTokens = true;
+  harness.model.decodeFinishes = false;
+  const auto submit = [&](uint64_t id, uint32_t tokens, RequestPriority priority, uint32_t output = 4096) {
+    EngineRequest value = harness.request(id, std::vector<uint32_t>(tokens, static_cast<uint32_t>(id)));
+    value.priority = priority;
+    value.maxNewTokens = output;
+    value.deadlineMilliseconds = 3'600'000.0;
+    harness.engine.submit(std::move(value));
+  };
+  submit(1, 300, RequestPriority::Background);
+  harness.runUntil([&] { return harness.events.outputs.contains(1); }, "the Background lane did not decode");
+  submit(2, 3 * model::ExecutionLimits::prefillTokenBudget, RequestPriority::Normal);
+  submit(3, 400, RequestPriority::Normal);
+  // One at a time in the third lane, each answered by a token.
+  for (const uint64_t id : {10u, 11u, 12u, 13u})
+    submit(id, 6000, RequestPriority::Normal, 1);
+  harness.runUntil([&] { return std::ranges::count(harness.events.startIds, 2u) != 0; },
+                   "the long prompt did not start");
+  const size_t before = harness.commands().size();
+  submit(5, 300, RequestPriority::Normal);
+  std::vector<test::EngineHarness::Command> prefills;
+  harness.runUntil(
+      [&] {
+        prefills.clear();
+        for (size_t index = before; index < harness.commands().size(); ++index)
+          if (harness.commands()[index].kind == WorkKind::Prefill)
+            prefills.push_back(harness.commands()[index]);
+        return prefills.size() == 2;
+      },
+      "the start did not lead a prefill command");
+  double led = 0.0;
+  for (const SchedulerSnapshot::Units &units : harness.engine.snapshot().scheduler.units)
+    led += units.longPromptMilliseconds;
+  require(prefills[0].lanes == std::vector<uint64_t>{2} && std::abs(led - prefills[0].wallMilliseconds) < 1e-6 &&
+              prefills[1].lanes.front() == 5 && harness.engine.snapshot().prioritySuspensions == 1 &&
+              !harness.model.requests.at(1).resident,
+          "the long prompt's unit ahead of the preempting start took " + std::to_string(led) + " ms of its " +
+              std::to_string(prefills[0].wallMilliseconds) + " from the long-prompt share, or request " +
+              std::to_string(prefills[1].lanes.front()) + " led the next prefill command, or the Background " +
+              "lane was not suspended for the start");
+}
+
+// At one lane, where a prompt holds the only lane, prompts start in arrival
+// order: a long prompt alone, beside the starts that wait for its lane, takes
+// nothing from the long-prompt share, nor does a long one that starts as the
+// lane frees beside the later ones, and long and short prompts that waited
+// start as they arrived. Counted against those starts, the share their units
+// took started the short ones first.
+void testOneLaneStartsPromptsInArrivalOrder() {
+  test::EngineHarness harness(
+      {.pages = 2048, .timing = &test::kDense27B, .shape = [](test::Executor &model) {
+         model.lanes = model.maximumLanes = 1;
+       }});
+  harness.model.firstTokens = true;
+  const auto submit = [&](uint64_t id, uint32_t tokens) {
+    EngineRequest value = harness.request(id, std::vector<uint32_t>(tokens, static_cast<uint32_t>(id)));
+    value.deadlineMilliseconds = 3'600'000.0;
+    harness.engine.submit(std::move(value));
+  };
+  constexpr uint32_t kChunk = model::ExecutionLimits::prefillTokenBudget;
+  submit(1, 4 * kChunk + 100);
+  harness.runUntil([&] { return !harness.events.startIds.empty(); }, "the first prompt did not start");
+  submit(2, 2 * kChunk + 100);
+  submit(3, 300);
+  submit(4, 3 * kChunk);
+  submit(5, 300);
+  harness.runUntil([&] { return harness.events.tokenTimes.contains(5); }, "the waiting prompts did not answer");
+  require(harness.events.startIds == std::vector<uint64_t>{1, 2, 3, 4, 5},
+          "at one lane the prompts did not start in arrival order");
+  double led = 0.0;
+  for (const SchedulerSnapshot::Units &units : harness.engine.snapshot().scheduler.units)
+    led += units.longPromptMilliseconds;
+  require(led == 0.0, "at one lane the long prompts took " + std::to_string(led) + " ms from the long-prompt share");
 }
 
 // A prefill command of each lane's rows as the model ran it.
@@ -1130,6 +1261,42 @@ void recordPrefills(Executor &model, RanRows &commands) {
     }
     return test::CommandTimes{};
   };
+}
+
+void testOptionalGrowthKeepsRecoveryThroughCancellation() {
+  test::EngineHarness h({.pages = 2048,
+                         .extentPages = 256,
+                         .memory = test::FakeMemory::Config{},
+                         .timing = &test::kM635B,
+                         .shape = test::commandShape(8192, 1, true)});
+  auto submit = [&](uint64_t id, uint32_t rows, uint32_t token) {
+    auto r = h.request(id, std::vector<uint32_t>(rows, token));
+    r.deadlineMilliseconds = 1e9;
+    h.engine.submit(std::move(r));
+  };
+  submit(1, 2017, 7);
+  h.runUntilIdle();
+  const auto start = h.commands().size();
+  // Budget two extents and three snapshots. A different warm prefix
+  // forces reclaim when the second command asks for its optional tail.
+  h.model.reservationObserver = [&] {
+    if (h.memory->held("limit"))
+      return;
+    const auto need = 512 * 4096 - h.storage.allocatedBytes() + 3 * 64 + 32;
+    h.memory->hold("limit", h.governor->snapshot().headroomBytes - need);
+  };
+  submit(2, 15968, 1);
+  h.runUntil([&] { return h.commands().size() == start + 2 && h.engine.commandInFlight(); },
+             "the second command did not launch");
+  require(h.commands().back().rows.front() == 7776, "the second command was cut");
+  h.engine.cancel(2, h.now());
+  h.runUntilIdle();
+  h.model.reservationObserver = nullptr;
+  h.memory->release("limit", h.memory->held("limit"));
+  submit(3, 15968, 1);
+  h.runUntilIdle();
+  require(h.events.starts.back() == 8192 && h.events.failedCount == 0,
+          "optional growth evicted the last recoverable checkpoint before cancellation");
 }
 
 // A capture refused at a boundary inside a lane's command cuts the command there
@@ -1634,6 +1801,11 @@ std::span<const test::TestCase> commandsTests() {
       {"testAnEndedLaneLeavesAStartResident", testAnEndedLaneLeavesAStartResident},
       {"testShortTurnsBetweenStreamedGroups", testShortTurnsBetweenStreamedGroups},
       {"testALaneJoinsWithTheRowsThatSpareItACommand", testALaneJoinsWithTheRowsThatSpareItACommand},
+      {"testOverdueLongPromptsLeadTheEnginesShare", testOverdueLongPromptsLeadTheEnginesShare},
+      {"testAnOverdueLongPromptTakesTheShareFromAPreemptingStart",
+       testAnOverdueLongPromptTakesTheShareFromAPreemptingStart},
+      {"testOneLaneStartsPromptsInArrivalOrder", testOneLaneStartsPromptsInArrivalOrder},
+      {"testOptionalGrowthKeepsRecoveryThroughCancellation", testOptionalGrowthKeepsRecoveryThroughCancellation},
       {"testACaptureCutReplansWithARowCap", testACaptureCutReplansWithARowCap},
       {"testARowCapEndsWithItsTick", testARowCapEndsWithItsTick},
       {"testAPartialAdmissionReplansWithoutTheDeniedLane", testAPartialAdmissionReplansWithoutTheDeniedLane},

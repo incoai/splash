@@ -21,12 +21,16 @@ struct DraftSelectorWorkspace final {
 };
 
 struct DraftSelectorBuffers final {
-  // fp32 [rows][the columns of the draft's vocabulary] (DraftVocabulary).
+  // fp32, where the step's DraftLogits lay them: a row of each proposal
+  // position of a lane, none of its anchor's, whose query row proposes
+  // nothing.
   metal::MetalBuffer logits;
   metal::MetalBuffer partialIds;
   metal::MetalBuffer partialValues;
   metal::MetalBuffer candidates;
   metal::MetalBuffer unary;
+  // bf16 [places][SPLASH_DRAFT_PROPOSAL_TOKENS][SPLASH_DRAFT_SELECTOR_RANK],
+  // at the lanes' places (DraftLogits).
   metal::MetalBuffer selectorHidden;
   // Each lane's host chain (DraftTreeParams in metal/abi/Sampling.h): uint32
   // [lanes][SPLASH_TREE_CHAIN_TOKENS] tokens, and fp32
@@ -89,29 +93,46 @@ struct DraftTreeLane final {
   uint64_t noise = 0;
 };
 
-// The tokens a draft proposes from, which its logits rows hold in order: the
-// vocabulary's first `leading`, then its tokens from `trailing` to its end.
-// The default holds every token.
+// The tokens a draft proposes from: the vocabulary's first `leading`, then its
+// tokens from `trailing` to its end. The default holds every token.
 struct DraftVocabulary final {
   uint32_t leading = 0;
   uint32_t trailing = 0;
 
-  // The columns of its logits rows in a vocabulary of `vocabulary` tokens.
+  // Its tokens in a vocabulary of `vocabulary` tokens.
   [[nodiscard]] constexpr uint32_t columns(uint32_t vocabulary) const noexcept {
     return leading + (vocabulary - trailing);
   }
   [[nodiscard]] constexpr bool holds(uint32_t token) const noexcept { return token < leading || token >= trailing; }
-  // The token of logits column `column`, as the selector reads it
-  // (draft_select_top16_sharded, SelectorBatchParams).
-  [[nodiscard]] constexpr uint32_t token(uint32_t column) const noexcept {
-    return column < leading ? column : column - leading + trailing;
-  }
-  // The rows of a vocabulary head of `vocabulary` rows that write its logits
-  // columns, in column order (Projection::rows): the head's view over it.
+  // The rows of a vocabulary head of `vocabulary` rows that write its tokens'
+  // logits, in order (Projection::rows): the head's view over it.
   [[nodiscard]] constexpr std::array<Projection::RowRange, 2> rows(uint32_t vocabulary) const noexcept {
     return {{{0, leading}, {trailing, vocabulary - trailing}}};
   }
+  // The same of the tokens it holds and `within`, a part of it, does not.
+  [[nodiscard]] constexpr std::array<Projection::RowRange, 2> rowsPast(DraftVocabulary within) const noexcept {
+    const uint32_t lead = *this == DraftVocabulary{} ? within.trailing : leading,
+                   trail = *this == DraftVocabulary{} ? within.trailing : trailing;
+    return {{{within.leading, lead - within.leading}, {trail, within.trailing - trail}}};
+  }
   bool operator==(const DraftVocabulary &) const = default;
+};
+
+// Where a draft step's logits lie (DraftTokenRun in metal/abi/Sampling.h), in
+// blocks of a head's outputs each, and each lane's place in them: its
+// proposal rows' in every block and its selector hidden rows'.
+struct DraftLogits final {
+  std::array<DraftTokenRun, SPLASH_DRAFT_TOKEN_RUNS> runs{};
+  uint32_t count = 0;
+  std::array<uint8_t, SPLASH_MAXIMUM_BATCH_WIDTH> places{};
+
+  // Adds the block of the lanes at places 0 to `lanes` - 1, whose rows hold
+  // the tokens of `tokens` in order, `stride` floats apart from float `first`
+  // of the logits on.
+  void add(std::span<const Projection::RowRange> tokens, uint32_t stride, uint32_t lanes, uint64_t first);
+  // `lanes` lanes at their own places, all proposing from `subset` of a
+  // vocabulary of `vocabulary` tokens, in one block.
+  [[nodiscard]] static DraftLogits of(DraftVocabulary subset, uint32_t vocabulary, uint32_t stride, uint32_t lanes);
 };
 
 // The draft's selector codebooks, which score the edge from a proposal
@@ -147,13 +168,13 @@ public:
   // rows' share of them; the most where no share binds (kNever).
   [[nodiscard]] static uint32_t shards(uint32_t lanes, uint32_t cores, uint32_t threadgroupsPerFourCores);
 
-  // Proposals from `vocabulary`'s tokens, whose logits rows buffers.logits
-  // holds `stride` floats apart (the head's outputs; a padded head's columns
-  // past the tokens are never read), each row's top-16 over `shards` shards
-  // of them (shards), each candidate's score after its edge softcapped at
-  // `softcap` (DraftTreeParams; 0: none).
+  // Each lane's proposals from the tokens of the blocks that hold its place in
+  // `logits`, the first of which holds every lane (a padded head's columns of
+  // no token lie in no run), each row's top-16 over `shards` shards of them
+  // (shards), each candidate's score after its edge softcapped at `softcap`
+  // (DraftTreeParams; 0: none).
   void add(metal::CommandGraph &graph, const DraftSelectorBuffers &buffers, const DraftCodebooks &codebooks,
-           DraftVocabulary vocabulary, uint32_t stride, std::span<const DraftTreeLane> lanes, uint32_t shards,
+           const DraftLogits &logits, std::span<const DraftTreeLane> lanes, uint32_t shards,
            float softcap = 0.0F) const;
   // After add: the rows of a decode step of `step.lanes` lanes
   // (VerifyRowsParams), the trees' best rows that the step's rows and its

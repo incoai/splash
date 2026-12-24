@@ -25,10 +25,15 @@ struct GdnParityBuffers final {
   std::vector<metal::MetalBuffer> recurrentLayers;
   // GdnStateLayout::auxiliaryBytes after the GDN layers' state; empty when 0.
   metal::MetalBuffer auxiliary;
+  // A lane's cell's decode tape after its state (GdnStateLayout::tapeBytes);
+  // empty in other cells and without GDN layers.
+  metal::MetalBuffer tape;
 };
 
-// A cell of `layout` in `base` (layout.cellBytes()): every layer's
-// convolution state, then every layer's recurrent state, then the auxiliary.
+// A lane's cell of `layout` in `base` (layout.runningCellBytes()): its state,
+// stateBase, every layer's convolution state, then every layer's recurrent
+// state, then the auxiliary; then the decode tape of the step that writes
+// the cell, which the lane's next step folds from.
 [[nodiscard]] GdnParityBuffers gdnCellBuffers(metal::MetalBackend &backend, metal::MetalBuffer base,
                                               const GdnStateLayout &layout);
 // A prefill group's scratch cell of `layout` in `base`
@@ -47,9 +52,9 @@ struct GdnParityBuffers final {
 // A lane's cell holds the running state; a cached state's its codes.
 enum class GdnCellKind : uint8_t { Running, Cached };
 
-// One GDN cell: one buffer of layout.cellBytes(), or cachedCellBytes() for a
-// cached state's, and its views. A cell of no bytes (a target without GDN
-// layers or other state) has no buffer, views or memory.
+// One GDN cell: one buffer of layout.runningCellBytes(), or cachedCellBytes()
+// for a cached state's, and its views. A cell of no bytes (a target without
+// GDN layers or other state) has no buffer, views or memory.
 class QwenGdnCell final {
 public:
   ~QwenGdnCell();
@@ -104,9 +109,9 @@ struct QwenLaneMetadata final {
   uint32_t activeParity = 0;
   QwenLogicalLengths lengths;
   // The path of rows of the lane's last decode step it accepted, which its
-  // current cell does not hold: they wait on the lane's tape for its next
-  // decode step (ops::GdnTapeLane::pendingPath). Zero after a prefill step or
-  // a restore.
+  // current cell does not hold: they wait on that cell's tape for the lane's
+  // next decode step (ops::GdnDecodeBuffers::pendingPaths). Zero after a
+  // prefill step or a restore.
   uint32_t pendingPath = 0;
 
   [[nodiscard]] bool assigned() const noexcept { return requestId != 0; }
@@ -123,9 +128,10 @@ struct QwenCachedBuffers final {
 
 // Free buffers available for reuse: a lane takes two cells, the draft rings
 // and a context window, a cached state a cached cell and a window. Both
-// return them here; idle buffers are released only by reclaim. A cached cell
-// is no lane's cell, nor the other way round. The empty cell of cells of no
-// bytes (QwenStateStorage) is never pooled.
+// return them here; idle buffers are released by reclaim, and beyond those
+// the next lane starts from once the engine idles (Engine::collectLandings).
+// A cached cell is no lane's cell, nor the other way round. The empty cell of
+// cells of no bytes (QwenStateStorage) is never pooled.
 struct QwenBufferPool final {
   std::vector<std::shared_ptr<QwenGdnCell>> cells;
   std::vector<std::shared_ptr<QwenGdnCell>> cachedCells;
@@ -294,8 +300,10 @@ public:
   // not written by zero, so one would reach the lane's next request as
   // 0 x NaN: the rings are cleared before the lane is released. Its GDN cells
   // and context window need no such care: a start clears or overwrites the
-  // cell it reads, a transition writes the other cell before reading it, and
-  // rings are computed only from window rows their request wrote.
+  // cell it reads, a transition writes the other cell before reading it, a
+  // step reads only the tape rows of its pending path, which the lane's
+  // previous step wrote, and rings are computed only from window rows their
+  // request wrote.
   void clearDraftRings(uint32_t lane);
 
   // Returns one pooled buffer to macOS, a lane's cell before a cached one,
@@ -331,7 +339,7 @@ public:
   // whole state (no pending rows) and holds its every row. swapDecodeParity:
   // a decode step's, which folded the pending path in and holds the state
   // before its own rows, whose accepted `path` (a row mask of its block, its
-  // anchor's row first, metal/abi/VerifyTree.h) waits on the tape.
+  // anchor's row first, metal/abi/VerifyTree.h) waits on that cell's tape.
   void updateLengths(uint32_t lane, QwenLogicalLengths lengths);
   void swapParity(uint32_t lane);
   void swapDecodeParity(uint32_t lane, uint32_t path);

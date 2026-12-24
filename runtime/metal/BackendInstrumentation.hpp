@@ -90,10 +90,12 @@ public:
   [[nodiscard]] static std::optional<bool> hostStepSpinDecision(const MetalBackend &backend);
   // Every pipeline the backend creates from now on whose function declares
   // function constant kMoeStagedOnly defines it true: the GGUF expert passes
-  // run every tile on the staged tile and none on the column tile
-  // (kernels/shared/moe_gguf.metal), so that a route's output depends on its
-  // own row alone, not on how many rows its step routes to its expert.
-  // Production defines it nowhere. Throws once the backend has created a
+  // run no tile on the column tile, every one on their matmuls, the staged
+  // tile's or the matrix tile's (kernels/shared/moe_gguf.metal), so that a
+  // route's output depends on its own row alone, not on how many rows its step
+  // routes to its expert.
+  // Production defines it for a score request's chunk alone
+  // (ops::MoeConfig::stagedTiles). Throws once the backend has created a
   // pipeline of its cache, which would keep its own.
   static void stageExpertTiles(MetalBackend &backend);
   // The next command submitted whole (submitCommandAsync) that holds a

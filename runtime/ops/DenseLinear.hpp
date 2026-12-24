@@ -12,8 +12,9 @@ namespace splash::ops {
 
 // A dense projection as its checkpoint stores it: bf16 weights
 // [outputs][inputs], or, for a matrix its source holds as Q8_0 (an Inkling 2
-// mmproj's), those codes and scales as the planes of a GGUF image's Q8_0
-// tensor (`quantized`, metal/abi/QuantFormat.h) in place of `weight`; a bf16
+// mmproj's) or as Q4_1 (a Muse Glimmer 1.5 mmproj's), those codes and scales
+// as the planes of a GGUF image's tensor of that format (`quantized`,
+// metal/abi/QuantFormat.h) in place of `weight`; a bf16
 // bias of every output, zeros for a projection stored without one; and, for
 // one whose output a LayerScale multiplies (Inkling 2's tower), that scale of
 // every output, bf16, which the ScaledResidual epilogue reads.
@@ -56,7 +57,7 @@ public:
   // the weights: an output size of a whole kOutputMultiple and an input size
   // of a whole kInputMultiple (the kernels compute whole tiles and K chunks
   // and would leave the rest out), outputSize x inputSize bf16 weights, or
-  // Q8_0 planes of them, and outputSize bf16 biases, and scales if it has
+  // Q8_0 or Q4_1 planes of them, and outputSize bf16 biases, and scales if it has
   // any. Throws, naming `name`, otherwise.
   static void requireWeights(const DenseWeights &weights, uint32_t outputSize, uint32_t inputSize,
                              const std::string &name);
@@ -67,7 +68,8 @@ public:
   // buffer and in a projection of any rows. Throws unless each buffer holds
   // what the kernel reaches: paddedRows(rows) rows of input, `rows` of
   // output. A quantized projection's tile stages each weight in fp16, which
-  // holds a Q8_0 block's scale times its code to 2^-11 of it, and it writes
+  // holds a Q8_0 block's scale times its code, or a Q4_1 block's scale times
+  // its code plus its minimum, to 2^-11 of it, and it writes
   // the rows up to the next whole 32 where the output holds them (padding
   // that no reader reads), its own rows alone otherwise.
   void add(metal::CommandGraph &graph, const DenseWeights &weights, uint32_t outputSize, uint32_t inputSize,

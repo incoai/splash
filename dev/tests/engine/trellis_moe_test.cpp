@@ -230,9 +230,9 @@ MoeBuffers buffersFor(metal::MetalBackend &backend, const MoePlan &plan, uint32_
   if (lanes) {
     b.lanes = lanes;
     b.laneRows = buffer(lanes * sizeof(SplashLaneRows));
-    // Each 16-row verify lane drops its first and last row.
+    // Lanes of 14 rows, packed from row 0 as the selector lays them out, and after them two rows of no lane a lane.
     for (uint32_t lane = 0; lane < lanes; ++lane)
-      static_cast<SplashLaneRows *>(b.laneRows.contents())[lane] = {lane * 16 + 1, 14};
+      static_cast<SplashLaneRows *>(b.laneRows.contents())[lane] = {lane * 14, 14};
   }
   for (const MoeScratchField &field : kMoeScratchFields)
     if (const auto bytes = plan.workspace().*field.bytes) b.scratch.*field.buffer = buffer(bytes);
@@ -256,7 +256,7 @@ MoeBuffers buffersFor(metal::MetalBackend &backend, const MoePlan &plan, uint32_
 //   step and a step of each product that the kernel's exponential, taken to 14 bits, may round the other way;
 // - the down: as the gate and up, of the stored down rotation.
 // Then each row of the step is its residual plus its routes' stored down rows times their weights, within half a
-// bf16 step and the rounding of that fp32 sum. A verify lane's first and last rows route their shared expert alone.
+// bf16 step and the rounding of that fp32 sum. A row of no lane, past the lanes' rows, routes its shared expert alone.
 void checkStages(const Block &block, const MoeBuffers &b, const MoePlan &plan, const std::vector<uint16_t> &gathered,
                  const std::string &label) {
   const MoeShape shape = plan.shape();
@@ -341,9 +341,9 @@ void checkStages(const Block &block, const MoeBuffers &b, const MoePlan &plan, c
     }
     for (uint32_t i = 0; i < routes; ++i) {
       const uint32_t at = r * routes + i, g = routeRows[at];
-      const bool left = b.lanes && (r % 16 == 0 || r % 16 == 15) && i < shape.expertsPerToken;
+      const bool left = b.lanes && r >= b.lanes * 14 && i < shape.expertsPerToken;
       require(left ? g == ~0u : g < grouped && groupedRoutes[g] == at,
-              label + ": a verify lane's first and last rows alone leave their routed experts out");
+              label + ": the rows of no lane alone leave their routed experts out");
       if (left) continue;
       ++routed;
       for (uint32_t j = 0; j < hidden; ++j) {
@@ -360,24 +360,28 @@ void checkStages(const Block &block, const MoeBuffers &b, const MoePlan &plan, c
 }
 
 // The step of `rows` rows (verify lanes of 16 rows when `verified`) on the plan selectMoe gives, every tile on the
-// staged instances when `staged` (MoeConfig::trellisStaged, the plan of a device without the matrix tile): its
-// dispatches, and its stages against the reference (checkStages). Returns the step's expert tiles' live rows.
+// staged instances when `staged` (MoeConfig::trellisStaged, the plan of a device without the matrix tile), and with an
+// `expertTile` on it, its strips of 32 columns where `wide` (MoeConfig::trellisWide): its dispatches, and its stages
+// against the reference (checkStages). Returns the step's expert tiles' live rows.
 std::vector<uint32_t> check(metal::MetalBackend &backend, const Block &block, uint32_t rows, bool verified,
-                            bool staged = false, std::optional<MoeExpertTile> expertTile = std::nullopt) {
+                            bool staged = false, std::optional<MoeExpertTile> expertTile = std::nullopt,
+                            bool wide = false) {
   const auto calibration = KernelCalibration::of(backend.capabilities());
   const StepKind step = verified || rows <= kMaximumDecodeTileRows ? StepKind::Decode : StepKind::Prefill;
   MoeConfig config =
       selectMoe(calibration, Int8Activations::On, step, block.shape, block.weights.router.formatId, rows);
-  require(config.trellisStaged == !calibration.projection.matrixSplits,
+  require(config.trellisStaged == (calibration.matmulLanes == MatmulLanes::Pairs),
           "a trellis block stages its weights where the device has no matrix tile");
   if (staged) config.trellisStaged = true;
-  if (expertTile) config.expertTile = *expertTile;
+  if (staged) config.trellisWide = false;
+  if (expertTile) config.expertTile = *expertTile, config.trellisWide = wide;
   const MoePlan plan = MoE::plan(block.shape, rows, config);
-  require(plan.tileRows() >= 16 && !config.narrowRows && !config.int8Passes && !config.chainedPasses,
+  require(plan.tileRows() >= 16 && !plan.narrow() && !config.int8Passes && !config.chainedPasses,
           "a trellis block's plan gathers onto 16-row tiles at least");
   MoeBuffers b = buffersFor(backend, plan, verified ? rows / 16 : 0);
   const std::string label =
-      std::to_string(rows) + (verified ? " verified rows" : " rows") + (config.trellisStaged ? " staged" : "");
+      std::to_string(rows) + (verified ? " verified rows" : " rows") +
+      (config.trellisStaged ? " staged" : config.trellisWide ? " on 32-column strips" : "");
   metal::CommandGraph graph;
   test::addMoeStep(graph, b, block.weights, plan);
   const auto steps = graph.dispatches();
@@ -386,7 +390,8 @@ std::vector<uint32_t> check(metal::MetalBackend &backend, const Block &block, ui
     require(at != steps.end(), label + ": no " + name);
     return *at;
   };
-  const std::string tile = std::string("_") + (config.trellisStaged ? "s" : "") + "m" + std::to_string(plan.tileRows());
+  const std::string tile = std::string("_") + (config.trellisWide ? "w" : config.trellisStaged ? "sm" : "m") +
+                           std::to_string(plan.tileRows());
   const auto gather = named("moe_trellis_rotate_b" + std::to_string(block.shape.hiddenSize));
   std::vector<metal::ComputeDispatch> passes;
   std::ranges::copy_if(steps, std::back_inserter(passes),
@@ -406,7 +411,9 @@ std::vector<uint32_t> check(metal::MetalBackend &backend, const Block &block, ui
               p.routed_code == block.weights.gate.routed.trellisCode && p.shared_code == TrellisT6 &&
               q.routed_code == block.weights.down.routed.trellisCode && q.shared_code == TrellisT5 &&
               p.sums_offset == g.sums_offset && q.sums_offset == d.sums_offset &&
-              gateUp.threadsPerThreadgroup.x == trellis_tile_threads(config.trellisStaged) &&
+              gateUp.threadsPerThreadgroup.x == (config.trellisWide
+                                                     ? MOE_TRELLIS_WIDE_THREADS
+                                                     : moe_trellis_threads(plan.tileRows(), config.trellisStaged)) &&
               gateUp.threadgroups.x == 2 * 512 / TRELLIS_OUTPUT_BLOCK &&
               down.threadgroups.x == block.shape.hiddenSize / TRELLIS_OUTPUT_BLOCK &&
               gateUp.indirectThreadgroups.buffer.sameView(b.scratch.tileCount) &&
@@ -590,11 +597,13 @@ int main(int argc, char **argv) {
     checkArena(backend);
     checkRefusals(backend);
     const uint64_t loaded = checkLoad(backend);
-    // Top 2 of 8 (the 35B's ratio, top 8 of 256, at a test's weights) on the plans the device selects, and prompt
-    // chunks on 32- and 64-row tiles whatever its calibration picks: tiles of one to four fragments.
+    // Top 2 of 8 (the 35B's ratio, top 8 of 256, at a test's weights) on the plans the device selects, and where those
+    // decode the weights in registers prompt chunks on 32-row tiles whatever its calibration picks: tiles of one and
+    // two 16-row fragments.
     const Block small = makeBlock(backend, 1024, 8, 2, TrellisT3, TrellisT4, 7);
     const Block wide = makeBlock(backend, 2048, 16, 4, TrellisT3p5, TrellisT3, 11);
-    uint32_t fragments[5] = {};
+    const Block coarse = makeBlock(backend, 1024, 8, 2, TrellisT2, TrellisT2p5, 3);
+    uint32_t fragments[3] = {};
     for (const auto &[block, rows, verified] :
          {std::tuple{&small, 1u, false}, std::tuple{&small, 2u, false}, std::tuple{&small, 3u, false},
           std::tuple{&small, 9u, false}, std::tuple{&small, 16u, true}, std::tuple{&small, 33u, false},
@@ -602,18 +611,34 @@ int main(int argc, char **argv) {
           std::tuple{&small, 256u, false}, std::tuple{&small, 420u, false}, std::tuple{&wide, 1u, false}, std::tuple{&wide, 7u, false},
           std::tuple{&wide, 48u, true}, std::tuple{&wide, 200u, false}})
       for (const uint32_t rows : check(backend, *block, rows, verified)) ++fragments[(rows + 15) / 16];
-    for (const auto &[rows, tile] : {std::pair{129u, MoeExpertTile::M32}, std::pair{420u, MoeExpertTile::M64}})
-      for (const uint32_t live : check(backend, small, rows, false, false, tile)) ++fragments[(live + 15) / 16];
-    require(fragments[1] && fragments[2] && fragments[3] && fragments[4], "the steps ran tiles of one to four fragments");
-    // Every tile on the staged instances, as a device without the matrix tile runs them.
+    if (KernelCalibration::of(backend.capabilities()).matmulLanes == MatmulLanes::Quads) {
+      for (const uint32_t rows : {129u, 420u})
+        for (const uint32_t live : check(backend, small, rows, false, false, MoeExpertTile::M32))
+          ++fragments[(live + 15) / 16];
+      require(fragments[1] && fragments[2], "the steps ran tiles of one and two fragments");
+      // 32-row tiles on strips of 32 columns in every code, whatever the calibration picks.
+      for (const auto &[block, rows] : {std::pair{&small, 33u}, std::pair{&small, 129u}, std::pair{&small, 420u},
+                                        std::pair{&wide, 48u}, std::pair{&wide, 200u}, std::pair{&coarse, 100u}})
+        static_cast<void>(check(backend, *block, rows, false, false, MoeExpertTile::M32, true));
+    }
+    // Every tile on the staged instances, as a device without the matrix tile runs them, in every code: tiles of at most
+    // GGUF_COLUMN_ROWS rows, on column sums, and of each 8 rows up to 32, whose fragments end in one of 8 or of 16.
+    const Block fine = makeBlock(backend, 1024, 8, 2, TrellisT4, TrellisT6, 5);
+    uint32_t staged[5] = {};
     for (const auto &[block, rows, verified] :
          {std::tuple{&small, 3u, false}, std::tuple{&small, 64u, true}, std::tuple{&small, 129u, false},
-          std::tuple{&wide, 48u, true}})
-      static_cast<void>(check(backend, *block, rows, verified, true));
-    static_cast<void>(check(backend, small, 420, false, true, MoeExpertTile::M64));
-    std::cout << "trellis-moe: " << loaded << " loaded words, " << fragments[1] << "/" << fragments[2] << "/"
-              << fragments[3] << "/" << fragments[4] << " tiles of 1-4 fragments PASS, the largest error "
-              << std::setprecision(2) << std::max(small.worst, wide.worst) << " of its fp32 accumulation bound\n";
+          std::tuple{&wide, 48u, true}, std::tuple{&fine, 1u, false}, std::tuple{&fine, 64u, true},
+          std::tuple{&fine, 129u, false}, std::tuple{&coarse, 2u, false}, std::tuple{&coarse, 100u, false}})
+      for (const uint32_t live : check(backend, *block, rows, verified, true))
+        ++staged[live <= GGUF_COLUMN_ROWS ? 0 : (live + 7) / 8];
+    require(std::ranges::all_of(staged, [](uint32_t tiles) { return tiles != 0; }),
+            "the staged steps ran tiles on column sums and of each 8 rows up to 32");
+    std::cout << "trellis-moe: " << loaded << " loaded words, " << fragments[1] << "/" << fragments[2]
+              << " tiles of 1-2 fragments on the device's plans, " << staged[0]
+              << "/" << staged[1] << "/" << staged[2] << "/" << staged[3] << "/" << staged[4]
+              << " staged ones on column sums and of 8, 16, 24 and 32 rows PASS, the largest error "
+              << std::setprecision(2) << std::max({small.worst, wide.worst, coarse.worst, fine.worst})
+              << " of its fp32 accumulation bound\n";
     return 0;
   } catch (const std::exception &error) {
     std::cerr << "trellis-moe: FAIL: " << error.what() << '\n';

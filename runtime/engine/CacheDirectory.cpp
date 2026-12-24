@@ -99,20 +99,22 @@ bool named(const std::filesystem::path &path, int lock) noexcept {
          held.st_dev == current.st_dev && held.st_ino == current.st_ino;
 }
 
-// A namespace's directory with its lock taken: nobody else holds it while
-// this is open.
+// A namespace's directory with its lock taken: while this is open, no other
+// process serves from it or removes it.
 struct Taken final {
   Descriptor directory;
   Descriptor lock;
 };
 
-// Takes the lock of the namespace at path, when nobody holds it.
-std::optional<Taken> take(const std::filesystem::path &path) noexcept {
+// Takes the lock of the namespace at path, when nobody holds it: shared
+// (LOCK_SH) to look at it, beside others that look at the same time, or
+// alone (LOCK_EX) to remove it.
+std::optional<Taken> take(const std::filesystem::path &path, int operation) noexcept {
   Descriptor directory(::open(path.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW));
   if (directory.get() < 0 || !owned(directory.get()))
     return std::nullopt;
   Descriptor lock(::openat(directory.get(), kLock, O_RDWR | O_CLOEXEC | O_NOFOLLOW));
-  if (lock.get() < 0 || ::flock(lock.get(), LOCK_EX | LOCK_NB) < 0 || !named(path, lock.get()))
+  if (lock.get() < 0 || ::flock(lock.get(), operation | LOCK_NB) < 0 || !named(path, lock.get()))
     return std::nullopt;
   return Taken{std::move(directory), std::move(lock)};
 }
@@ -220,7 +222,7 @@ std::vector<CacheDirectory::Idle> CacheDirectory::idle(const std::filesystem::pa
     for (const auto &entry : std::filesystem::directory_iterator(root, ignored)) {
       if (!namespaceName(entry.path().filename().string()) || !entry.is_directory(ignored))
         continue;
-      if (const std::optional<Taken> taken = take(entry.path())) {
+      if (const std::optional<Taken> taken = take(entry.path(), LOCK_SH)) {
         Idle cache{entry.path(), {}, 0};
         cache.lastUsed = lastUse(*taken, cache.bytes);
         result.push_back(std::move(cache));
@@ -234,20 +236,15 @@ std::vector<CacheDirectory::Idle> CacheDirectory::idle(const std::filesystem::pa
   return result;
 }
 
-std::vector<CacheDirectory::Idle> CacheDirectory::removeStale(std::vector<Idle> caches,
-                                                              std::chrono::hours staleAfter) noexcept {
+void CacheDirectory::removeStale(const std::vector<Idle> &caches, std::chrono::hours staleAfter) noexcept {
   const auto now = std::chrono::system_clock::now();
-  std::erase_if(caches, [&](const Idle &cache) {
-    if (now - cache.lastUsed < staleAfter)
-      return false;
-    static_cast<void>(remove(cache));
-    return true;
-  });
-  return caches;
+  for (const Idle &cache : caches)
+    if (now - cache.lastUsed >= staleAfter)
+      static_cast<void>(remove(cache));
 }
 
 bool CacheDirectory::remove(const Idle &cache) noexcept {
-  const std::optional<Taken> taken = take(cache.path);
+  const std::optional<Taken> taken = take(cache.path, LOCK_EX);
   uint64_t bytes = 0;
   if (!taken || lastUse(*taken, bytes) > cache.lastUsed)
     return false;

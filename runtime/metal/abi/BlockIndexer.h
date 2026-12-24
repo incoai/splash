@@ -44,15 +44,19 @@
 #define BLOCK_INDEXER_HEADS 4u
 #define BLOCK_INDEXER_BLOCK SPLASH_ATTENTION_BLOCK_TOKENS
 #define BLOCK_INDEXER_PENDING (BLOCK_INDEXER_BLOCK - 1u)
-// The score kernel's tiles: BLOCK_INDEXER_SCORE_ROWS rows by
-// BLOCK_INDEXER_SCORE_BLOCKS blocks, a threadgroup of
-// BLOCK_INDEXER_SCORE_THREADS threads each.
+// The score kernels' tiles, a threadgroup of BLOCK_INDEXER_SCORE_THREADS
+// threads each, over a run of steps of BLOCK_INDEXER_SCORE_BLOCKS blocks: a
+// prompt batch's rows in tiles of BLOCK_INDEXER_PREFILL_ROWS and its rows
+// past its whole ones in tiles of BLOCK_INDEXER_SCORE_ROWS, and a verify
+// lane's in one tile of its lane cap's rows.
 #define BLOCK_INDEXER_SCORE_ROWS 8u
+#define BLOCK_INDEXER_PREFILL_ROWS 64u
 #define BLOCK_INDEXER_SCORE_BLOCKS 32u
 #define BLOCK_INDEXER_SCORE_THREADS 256u
 // The select kernel's threads, a threadgroup per row, and its sharded long-
 // context scratch layout per row: up to BLOCK_INDEXER_SELECT_MAX_SHARDS
-// 2048-bin histograms, a 16-byte aligned candidate counter, and up to
+// 2048-bin histograms, a 16-byte aligned candidate counter, the first pass's
+// 16-byte threshold record (META_OFFSET), and up to
 // BLOCK_INDEXER_SELECT_MAX_CANDIDATES (score, block) pairs.
 #define BLOCK_INDEXER_SELECT_THREADS 1024u
 #define BLOCK_INDEXER_SELECT_SHARD_THREADS 256u
@@ -114,13 +118,16 @@ static_assert(sizeof(BlockIndexerSequenceParams) == 36,
 // rows from row 0 (scores and bitmaps alike): lane l's anchor at
 // first_position[l]; its pool's counts[l] records, lane_records records after
 // the lane's before it, of the blocks from the anchor's on, one a block a path
-// of the lane's most rows may complete; and as a sequence's, its budget,
-// bitmap and score widths, index and RoPE scale.
+// of the lane's most rows may complete, and its pending keys of the layer
+// pending_offset bytes into its state; and as a sequence's, its budget,
+// bitmap and score widths, index and RoPE scale. The pool reaches the lanes'
+// states, the score their index tables, through its lane table.
 struct BlockIndexerTreeParams {
   uint32_t lanes;
   uint32_t first_position[SPLASH_MAXIMUM_BATCH_WIDTH];
   uint32_t counts[SPLASH_MAXIMUM_BATCH_WIDTH];
   uint32_t lane_records;
+  uint32_t pending_offset;
   uint32_t top_blocks;
   uint32_t mask_words;
   uint32_t score_stride;
@@ -129,7 +136,7 @@ struct BlockIndexerTreeParams {
   uint32_t select_shards;
 };
 
-static_assert(sizeof(BlockIndexerTreeParams) == 32 + 8 * SPLASH_MAXIMUM_BATCH_WIDTH,
+static_assert(sizeof(BlockIndexerTreeParams) == 36 + 8 * SPLASH_MAXIMUM_BATCH_WIDTH,
               "block indexer tree parameters are the same size on both sides");
 
 // A verify step's projection and pool in one dispatch
@@ -158,20 +165,22 @@ static_assert(sizeof(BlockIndexerPendingParams) == 8,
 // The commit after a verify accepted a path of each of `lanes` lanes' rows
 // (block_indexer_commit), in every attention layer: lane l's anchor at
 // first_position[l]; a layer's keys and block keys `layer_rows` rows after
-// the layer's before it, from the step's row 0; attention layer a's index
-// a * index_layer_bytes bytes into every index entry's plane
-// (kv::PageStorage::indexLayerBytes). With fold_rows set (a decode capture's
-// fold), the pending keys after each path's first fold_rows rows alone, and
-// none of the index.
+// the layer's before it, from the step's row 0; a lane's pending keys of
+// every layer pending_offset bytes into its states, the layers in turn;
+// attention layer a's index a * index_layer_bytes bytes into every index
+// entry's plane (kv::PageStorage::indexLayerBytes). With fold_rows set (a
+// decode capture's fold), the pending keys after each path's first fold_rows
+// rows alone, and none of the index.
 struct BlockIndexerCommitParams {
   uint32_t lanes;
   uint32_t layer_rows;
   uint32_t index_layer_bytes;
   uint32_t fold_rows;
+  uint32_t pending_offset;
   uint32_t first_position[SPLASH_MAXIMUM_BATCH_WIDTH];
 };
 
-static_assert(sizeof(BlockIndexerCommitParams) == 16 + 4 * SPLASH_MAXIMUM_BATCH_WIDTH,
+static_assert(sizeof(BlockIndexerCommitParams) == 20 + 4 * SPLASH_MAXIMUM_BATCH_WIDTH,
               "block indexer commit parameters are the same size on both sides");
 
 // One block to pool: its first token's logical position and RoPE position
