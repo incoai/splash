@@ -20,7 +20,7 @@ from mistral_common.tokens.tokenizers.tekken import Tekkenizer
 from tiktoken import Encoding
 from tokenizers import Tokenizer, decoders, models
 
-from .chat_format import TEKKEN
+from .chat_format import TEKKEN, TEKKEN_AFTER_TOOL
 from .chat_messages import media_urls
 from .errors import APIError, remaining_request_time
 from .frontend import Prompt, RenderedPrompt, _head_tokens
@@ -104,7 +104,7 @@ class Tekken:
         self.eos_token_id = tok.eos_id
         special = {tok.id_to_piece(i): i for i in range(tok.num_special_tokens)}
         if (
-            special.get("[THINK]") != 34
+            (special.get(TEKKEN.think_open),) != TEKKEN_AFTER_TOOL.think_start_ids
             or [special.get(tag) for tag in ("[IMG]", "[IMG_BREAK]", "[IMG_END]")]
             != [10, 12, 13]
             or special.get("[AVAILABLE_TOOLS]") != 5
@@ -221,11 +221,17 @@ class Tekken:
             raise APIError(
                 400, "Invalid Mistral conversation", "invalid_messages"
             ) from error
+        # V15 can go straight from [/TOOL_RESULTS] to [TOOL_CALLS].
+        # Leave the opening to the model on that turn, not on user turns.
         suffix = []
+        output_format = None
         if add_generation_prompt:
-            suffix.append(self.tok.get_special_token(TEKKEN.think_open))
-            if not thinking:
-                suffix.append(TEKKEN.think_end_id)
+            if thinking and messages and messages[-1]["role"] == "tool":
+                output_format = TEKKEN_AFTER_TOOL
+            else:
+                suffix.append(self.tok.get_special_token(TEKKEN.think_open))
+                if not thinking:
+                    suffix.append(TEKKEN.think_end_id)
         ids = tokens + suffix
         text = self.decode(ids)
         remaining_request_time(deadline)
@@ -238,9 +244,10 @@ class Tekken:
             images,
             media_urls(messages, "image_url"),
             positions,
-            thinking and add_generation_prompt,
+            thinking and bool(suffix),
             len(suffix),
             _head_tokens(
                 messages, prompt.tools, ids, self._turn_openings or turn_openings
             ),
+            output_format=output_format,
         )
