@@ -952,9 +952,9 @@ void Hy4Target::addDfly(metal::CommandGraph &graph, std::span<const DflyLane> la
 
 void Hy4Target::addDflyLogits(metal::CommandGraph &graph, uint32_t lanes, uint32_t draft, metal::MetalBuffer previous,
                               metal::MetalBuffer corrected, metal::MetalBuffer logits,
-                              const ops::LinearScratch &linearScratch) {
+                              const ops::LinearScratch &linearScratch, bool headed) {
   if (!weights_.dfly || lanes != dflyLanes_ || draft + 1 >= HY4_DFLY_BLOCK ||
-      weights_.dfly->draftSlot(draft) >= weights_.dfly->blockSlots)
+      weights_.dfly->draftSlot(draft) >= weights_.dfly->blockSlots || (headed && !weights_.dfly->correctionRank))
     throw std::invalid_argument("invalid Hy4 DFly draft");
   const auto &dfly = *weights_.dfly;
   const auto &layout = weights_.layout;
@@ -986,12 +986,47 @@ void Hy4Target::addDflyLogits(metal::CommandGraph &graph, uint32_t lanes, uint32
   // slot's rows to the end of the block.
   const auto low = rowsOf<uint16_t>(dflyLow_, draft * kLanes, kLanes, dfly.correctionRank);
   project(linear, graph, s.ffnProduct, dfly.correctionDown, low, lanes, linearScratch);
-  const auto tail = rowsOf<uint16_t>(dflyHidden_, slot * lanes, Scratch::kDflyRows - slot * lanes, width);
-  addHeadBatch(graph, tail, tail, logits, lanes, linearScratch);
+  if (!headed) {
+    const auto tail = rowsOf<uint16_t>(dflyHidden_, slot * lanes, Scratch::kDflyRows - slot * lanes, width);
+    addHeadBatch(graph, tail, tail, logits, lanes, linearScratch);
+  }
   p.vocabulary = geometry_.vocabularySize;
   p.rank = dfly.correctionRank;
   p.scale = static_cast<const float *>(dfly.correctionScale.contents())[draft];
   ops::Hy4DflyOps::addLogits(graph, dfly.correctionOut.plane0, low, logits, p);
+}
+
+uint32_t Hy4Target::dflyHeadDrafts(uint32_t lanes, uint32_t first, uint32_t most,
+                                   const metal::MetalBuffer &logits) const {
+  if (!weights_.dfly || !weights_.dfly->correctionRank || lanes != dflyLanes_) return 0;
+  const auto &dfly = *weights_.dfly;
+  const uint64_t rowBytes = uint64_t{geometry_.vocabularySize} * sizeof(float);
+  const uint32_t slot = dfly.draftSlot(first);
+  // The drafts the block holds from `first`, and of those the most whose
+  // pass's storage rows the block's rows past the first's and `logits` hold.
+  uint32_t count = std::min(most, slot < dfly.blockSlots ? dfly.blockSlots - slot : 0U);
+  count = std::min(count, HY4_DFLY_BLOCK - 1 - std::min(first, HY4_DFLY_BLOCK - 1));
+  for (; count > 1; --count) {
+    const uint32_t storage = operators_.linear().storageRows(count * lanes, vocabularyProjection().shape());
+    if (uint64_t{storage} * rowBytes <= logits.sizeBytes() && slot * lanes + storage <= Scratch::kDflyRows) break;
+  }
+  return count;
+}
+
+void Hy4Target::addDflyHeads(metal::CommandGraph &graph, uint32_t lanes, uint32_t first, uint32_t count,
+                             metal::MetalBuffer logits, const ops::LinearScratch &linearScratch) const {
+  if (!count || dflyHeadDrafts(lanes, first, count, logits) < count)
+    throw std::invalid_argument("invalid Hy4 DFly heads");
+  const uint32_t slot = weights_.dfly->draftSlot(first);
+  const auto rows = rowsOf<uint16_t>(dflyHidden_, slot * lanes, Scratch::kDflyRows - slot * lanes,
+                                     geometry_.hiddenSize);
+  addHeadBatch(graph, rows, rows, logits, count * lanes, linearScratch);
+}
+
+metal::MetalBuffer Hy4Target::dflyDraftLogits(const metal::MetalBuffer &logits, uint32_t lanes, uint32_t index) const {
+  const uint64_t offset = uint64_t{index} * lanes * geometry_.vocabularySize * sizeof(float);
+  if (offset >= logits.sizeBytes()) throw std::invalid_argument("invalid Hy4 DFly draft logits");
+  return backend_.view(logits, offset, logits.sizeBytes() - offset);
 }
 
 float Hy4Target::dflyConfidence(uint32_t lane, uint32_t draft) const {

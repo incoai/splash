@@ -99,8 +99,25 @@ public:
   // corrected hidden row (into `corrected`, bf16 [lanes][hiddenSize]),
   // DFly2.1's head over its row with the logit correction added, whose rank
   // it keeps for the draft's confidence.
+  // Under `headed` DFly2.1's head already ran over the draft's row
+  // (addDflyHeads), so only the correction is added to `logits`.
   void addDflyLogits(metal::CommandGraph &graph, uint32_t lanes, uint32_t draft, metal::MetalBuffer previous,
-                     metal::MetalBuffer corrected, metal::MetalBuffer logits, const ops::LinearScratch &linear);
+                     metal::MetalBuffer corrected, metal::MetalBuffer logits, const ops::LinearScratch &linear,
+                     bool headed = false);
+  // DFly2.1's head reads each draft's block row, which no draft's token
+  // moves, so the heads of drafts [first, first + count) of every lane run as
+  // one pass over their rows, which reads the vocabulary's weights once
+  // rather than once a draft: fp32 [count][lanes][vocabulary] into `logits`,
+  // draft first + j's at dflyDraftLogits(logits, lanes, j). dflyHeadDrafts
+  // gives the most drafts from `first`, up to `most`, whose pass `logits`
+  // holds (its plan's storage rows), none for DFly2, whose head reads the
+  // corrected row.
+  [[nodiscard]] uint32_t dflyHeadDrafts(uint32_t lanes, uint32_t first, uint32_t most,
+                                        const metal::MetalBuffer &logits) const;
+  void addDflyHeads(metal::CommandGraph &graph, uint32_t lanes, uint32_t first, uint32_t count,
+                    metal::MetalBuffer logits, const ops::LinearScratch &linear) const;
+  [[nodiscard]] metal::MetalBuffer dflyDraftLogits(const metal::MetalBuffer &logits, uint32_t lanes,
+                                                   uint32_t index) const;
   // The drafter's confidence that the target keeps block lane `lane`'s draft
   // `draft`, a logit: its head over the draft's block row (and its scaled
   // correction rank where it reads it), read on the host once the command
