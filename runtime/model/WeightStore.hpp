@@ -84,6 +84,10 @@ public:
   void finish();
   [[nodiscard]] const WeightFileRecord &record() const noexcept;
 
+  // The Q4_K metadata planes hold one F32 pair per block in their first
+  // half. Descriptors still cover the original extent and format.
+  bool uniformQ4K = false;
+
 private:
   struct Impl;
   std::unique_ptr<Impl> impl_;

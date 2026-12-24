@@ -841,10 +841,16 @@ uint32_t Engine::reserveCaptures(Request &active, const BatchItem &item,
     const uint32_t next = index + 1 < boundaries.size() && boundaries[index + 1].tokens < end
                               ? boundaries[index + 1].tokens
                               : end;
+    // An optional extension may give up the page, not the recovery point
+    // the lane needs if the command is cancelled. Pin it only for reclaim.
+    std::optional<CompositeStateLease> pin;
     const auto kv = allocate(
         [&] {
-          return cache_.ensureTokens(active.request.id, next, std::numeric_limits<uint64_t>::max(),
-                                     heldPages(active));
+          auto admission = cache_.ensureTokens(active.request.id, next, std::numeric_limits<uint64_t>::max(),
+                                                heldPages(active));
+          if (!admission.granted() && !pin && checkpointReclaimable(active))
+            pin = cache_.pinState(active.latestCheckpoint.kvBlock);
+          return admission;
         },
         {.cls = ClaimClass::Optional,
          .requestId = active.request.id,

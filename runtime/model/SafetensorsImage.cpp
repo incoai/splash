@@ -41,7 +41,45 @@ uint32_t fp8Form(uint64_t columns) { return columns % 256 ? GGUF_FMT_FP8128 : GG
 // The rows and columns of a block-scaled FP8 tensor's blocks.
 constexpr uint64_t kFp8ScaleBlock = 128;
 
+// Native rows hold whole native blocks of the module's format; only fp8's
+// (whose rows of 128 take FP8_128's) and 16-bit floats', of 256 elements,
+// and NVFP4's (whose rows of 64 take NVFP4_64's) are wider than its groups.
+void requireWholeBlocks(const std::string &module, uint32_t format, uint64_t columns) {
+  if (columns % kQuantFormats[format].block_elements)
+    throw WeightStoreError(module + "'s rows of " + std::to_string(columns) + " values are not whole " +
+                           kQuantFormats[format].name + " blocks of " +
+                           std::to_string(kQuantFormats[format].block_elements) + " elements");
+}
+
+const SourceTensor &requireTensor(const SafetensorsCheckpoint &checkpoint, const std::string &name,
+                                  std::initializer_list<std::string_view> dtypes, const std::vector<uint64_t> &shape) {
+  const SourceTensor &tensor = checkpoint.require(name);
+  if (std::find(dtypes.begin(), dtypes.end(), tensor.dtype) == dtypes.end() || tensor.shape != shape)
+    throw WeightStoreError("source tensor type or shape does not match: " + name);
+  return tensor;
+}
+
 } // namespace
+
+// A module's native rows as Meta's packed INT4 stores it (its quantization
+// fractional_q4: meta-models/Muse-Glimmer-1.5-30B-INT4): U8 codes
+// .weight_packed [rows, columns / 2], two a byte, and per 256 columns an F16
+// scale s (.weight_scale) and fractional zero point o (.weight_offset)
+// [rows, columns / 256], each value (code + o) s. Its rows load as the
+// block_q4_K its GGUF's converter writes of each group (model/
+// GgufPreparation.cpp fractionalBlock), so that the checkpoint's images are
+// its Q4_K GGUF's.
+TensorRows fractionalQuantized(const SafetensorsCheckpoint &checkpoint, const std::string &module,
+                               uint64_t rows, uint64_t columns) {
+  constexpr uint64_t group = kQuantFormats[GGUF_FMT_Q4K].block_elements;
+  requireWholeBlocks(module, GGUF_FMT_Q4K, columns);
+  SafetensorsSource source;
+  source.codes = &requireTensor(checkpoint, module + ".weight_packed", {"U8"}, {rows, columns / 2});
+  source.scales = &requireTensor(checkpoint, module + ".weight_scale", {"F16"}, {rows, columns / group});
+  source.offsets = &requireTensor(checkpoint, module + ".weight_offset", {"F16"}, {rows, columns / group});
+  return {module, kQuantFormats[GGUF_FMT_Q4K].ggml_type, 0, rows, ggufRowBytes(kQuantFormats[GGUF_FMT_Q4K], columns),
+          {}, source.codes->file, source};
+}
 
 std::string modelPrefix(ModuleNames names) {
   switch (names) {
@@ -98,13 +136,13 @@ public:
 
   // An RMSNorm's weight, which the norm kernels read (ops::NormWeights), as
   // the image holds norms.
-  void norm(const std::string &name, uint64_t elements) { normWeight(name, elements, norms_); }
+  void norm(const std::string &name, uint64_t elements) { normWeight(name + ".weight", elements, norms_); }
 
   // The GDN's gated norm, whose weight every checkpoint stores as the norm
   // multiplies by: as stored (bf16), or widened to F32 in images of F32
   // norms.
   void gatedNorm(const std::string &name, uint64_t elements) {
-    normWeight(name, elements, norms_ == Conversion::None ? Conversion::None : Conversion::WidenToFloat32);
+    normWeight(name + ".weight", elements, norms_ == Conversion::None ? Conversion::None : Conversion::WidenToFloat32);
   }
 
   // Both depthwise layouts store each channel's taps contiguously. A checkpoint
@@ -556,28 +594,33 @@ private:
   // of one source times its factor (ScaledNorm), or of one centered source
   // their 1 + w (CenteredNorm).
   void sectionValues(const gguf::Section &section, const std::vector<SectionSource> &sources) {
+    const SectionSource &first = sources.front();
+    const bool norm = section.kind == gguf::Section::Kind::Norm, scaled = section.factor != 1.0;
+    // Muse Glimmer's centered and scaled norms are whole vectors. Widen
+    // F16 directly, preserving the checkpoint values before either operation.
+    if (scaled || first.centered) {
+      if (!norm || (scaled && first.centered) || sources.size() != 1 || first.transposed || first.reversed ||
+          first.windows != 1 || first.window || first.first || first.rows)
+        throw WeightStoreError("source tensor type or shape does not match: " + first.name);
+      return normWeight(first.name, section.rows, scaled ? Conversion::ScaledNorm : Conversion::CenteredNorm,
+                        section.factor);
+    }
     std::vector<TensorRows> parts;
     uint64_t values = 0;
     for (const SectionSource &source : sources) {
       parts.push_back(floatSourceRows(source));
       values += parts.back().rows * parts.back().imageRowBytes() / valueBytes(parts.back());
     }
-    const SectionSource &first = sources.front();
     const bool transposed = first.transposed, bfloat16 = parts.front().type == ggml::kBF16;
-    const bool norm = section.kind == gguf::Section::Kind::Norm, scaled = section.factor != 1.0;
-    if (values != section.rows || ((transposed || scaled || first.centered) && sources.size() > 1) ||
-        ((scaled || first.centered) && (!norm || transposed || (scaled && first.centered))) ||
+    if (values != section.rows || (transposed && sources.size() > 1) ||
         std::ranges::any_of(parts, [&](const TensorRows &part) { return part.type != parts.front().type; }) ||
         std::ranges::any_of(sources, [&](const SectionSource &part) { return !transposed && part.windows != 1; }))
       throw WeightStoreError("source tensor type or shape does not match: " + first.name);
     image_.gather(parts,
-                  transposed       ? Conversion::TransposeToFloat32
-                  : scaled         ? Conversion::ScaledNorm
-                  : first.centered ? Conversion::CenteredNorm
-                  : !bfloat16      ? Conversion::None
-                  : norm           ? norms_
-                                   : Conversion::WidenToFloat32,
-                  section.factor);
+                  transposed ? Conversion::TransposeToFloat32
+                  : !bfloat16 ? Conversion::None
+                  : norm      ? norms_
+                              : Conversion::WidenToFloat32);
   }
 
   // A Quantized section [rows, columns]: the planes of its sources' rows of
@@ -754,10 +797,7 @@ private:
   }
   const SourceTensor &require(const std::string &name, std::initializer_list<std::string_view> dtypes,
                               const std::vector<uint64_t> &shape) const {
-    const SourceTensor &tensor = checkpoint_.require(name);
-    if (std::find(dtypes.begin(), dtypes.end(), tensor.dtype) == dtypes.end() || tensor.shape != shape)
-      throw WeightStoreError("source tensor type or shape does not match: " + name);
-    return tensor;
+    return requireTensor(checkpoint_, name, dtypes, shape);
   }
 
   static TensorRows rows(const std::string &name, const SourceTensor &tensor, uint32_t type, uint64_t count,
@@ -773,14 +813,15 @@ private:
   // stored where it widens an F32 one to F32, else as converted. A plan of
   // headers alone holds norms as stored (normStorage), so a type refused
   // there would refuse before any download a checkpoint its files load.
-  void normWeight(const std::string &name, uint64_t elements, Conversion conversion) {
-    const SourceTensor &tensor = require(name + ".weight", {"BF16", "F16", "F32"}, {elements});
+  void normWeight(const std::string &name, uint64_t elements, Conversion conversion, double factor = 1.0) {
+    const SourceTensor &tensor = require(name, {"BF16", "F16", "F32"}, {elements});
     const uint32_t type = floatType(tensor);
-    image_.copy(rows(name + ".weight", tensor, type, 1, tensor.bytes),
+    image_.copy(rows(name, tensor, type, 1, tensor.bytes),
                 type == ggml::kBF16                                               ? conversion
                 : conversion == Conversion::None                                  ? Conversion::NarrowToBfloat16
                 : type == ggml::kF32 && conversion == Conversion::WidenToFloat32 ? Conversion::None
-                                                                                  : conversion);
+                                                                                  : conversion,
+                factor);
   }
 
   // A tensor's bf16 values, which the kernels read: a BF16 tensor as stored,
@@ -847,7 +888,8 @@ private:
   // zero-point format; Meta's fractional_q4 (fractionalQuantized) Q4_K.
   std::optional<TensorRows> quantized(const std::string &module, uint64_t rows, uint64_t columns,
                                       uint64_t experts = 1) const {
-    if (experts == 1 && checkpoint_.find(module + ".weight_offset")) return fractionalQuantized(module, rows, columns);
+    if (experts == 1 && checkpoint_.find(module + ".weight_offset"))
+      return fractionalQuantized(checkpoint_, module, rows, columns);
     const SourceTensor *packed = checkpoint_.find(module + ".weight_packed");
     if (experts == 1 && (checkpoint_.find(module + ".qweight") || (packed && packed->dtype == "I32")))
       return integerQuantized(module, rows, columns);
@@ -1088,39 +1130,10 @@ private:
             codes.file, source};
   }
 
-  // A module's native rows as Meta's packed INT4 stores it (its quantization
-  // fractional_q4: meta-models/Muse-Glimmer-1.5-30B-INT4): U8 codes
-  // .weight_packed [rows, columns / 2], two a byte, and per 256 columns an F16
-  // scale s (.weight_scale) and fractional zero point o (.weight_offset)
-  // [rows, columns / 256], each value (code + o) s. Its rows load as the
-  // block_q4_K its GGUF's converter writes of each group (model/
-  // GgufPreparation.cpp fractionalBlock), so that the checkpoint's images are
-  // its Q4_K GGUF's.
-  TensorRows fractionalQuantized(const std::string &module, uint64_t rows, uint64_t columns) const {
-    constexpr uint64_t group = kQuantFormats[GGUF_FMT_Q4K].block_elements;
-    requireWholeBlocks(module, GGUF_FMT_Q4K, columns);
-    SafetensorsSource source;
-    source.codes = &require(module + ".weight_packed", {"U8"}, {rows, columns / 2});
-    source.scales = &require(module + ".weight_scale", {"F16"}, {rows, columns / group});
-    source.offsets = &require(module + ".weight_offset", {"F16"}, {rows, columns / group});
-    return {module, kQuantFormats[GGUF_FMT_Q4K].ggml_type, 0, rows, ggufRowBytes(kQuantFormats[GGUF_FMT_Q4K], columns),
-            {}, source.codes->file, source};
-  }
-
   // A tensor of one value, of shape [] or [1].
   const SourceTensor &scalar(const std::string &name, std::initializer_list<std::string_view> dtypes) const {
     return require(name, dtypes,
                    checkpoint_.require(name).shape.empty() ? std::vector<uint64_t>{} : std::vector<uint64_t>{1});
-  }
-
-  // Native rows hold whole native blocks of the module's format; only fp8's
-  // (whose rows of 128 take FP8_128's) and 16-bit floats', of 256 elements,
-  // and NVFP4's (whose rows of 64 take NVFP4_64's) are wider than its groups.
-  static void requireWholeBlocks(const std::string &module, uint32_t format, uint64_t columns) {
-    if (columns % kQuantFormats[format].block_elements)
-      throw WeightStoreError(module + "'s rows of " + std::to_string(columns) + " values are not whole " +
-                             kQuantFormats[format].name + " blocks of " +
-                             std::to_string(kQuantFormats[format].block_elements) + " elements");
   }
 
   // The F32 values of a [rows, columns] module at `destination`: its

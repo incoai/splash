@@ -108,7 +108,7 @@ Params fusedSegments(Params params, const LinearPlan &plan, std::span<const Quan
     const QuantizedSegment &s = *order[std::min(i, order.size() - 1)];
     if (i < order.size()) {
       params.cols[i] = s.outputSize;
-      params.fmt[i] = s.formatId;
+      params.fmt[i] = s.kernelFormat();
       params.offset[i] = s.columnOffset;
     }
     bindings.insert(bindings.end(), {s.plane0, s.plane1Slot(), s.meta});
@@ -143,7 +143,7 @@ void specializeFormats(metal::CommandGraph &graph, std::span<const uint32_t> ids
 }
 void specializeFormats(metal::CommandGraph &graph, std::span<const QuantizedSegment *const> segments) {
   metal::InlineVector<uint32_t, kFusedSegments> formats;
-  for (const QuantizedSegment *s : segments) formats.push_back(s->formatId);
+  for (const QuantizedSegment *s : segments) formats.push_back(s->kernelFormat());
   specializeFormats(graph, formats);
 }
 
@@ -178,14 +178,14 @@ metal::InlineVector<PrefillSegments, kFusedSegments> prefillSegments(const Proje
   const std::vector<QuantizedSegment> &segments = p.blocks().segments;
   metal::InlineVector<uint32_t, kFusedSegments> formats;
   for (const QuantizedSegment &s : segments)
-    if (std::find(formats.begin(), formats.end(), s.formatId) == formats.end()) formats.push_back(s.formatId);
+    if (std::find(formats.begin(), formats.end(), s.kernelFormat()) == formats.end()) formats.push_back(s.kernelFormat());
   metal::InlineVector<PrefillSegments, kFusedSegments> dispatches;
   for (const uint32_t format : formats) {
     SegmentOrder group;
     for (const QuantizedSegment &s : segments)
-      if (s.formatId == format) group.push_back(&s);
+      if (s.kernelFormat() == format) group.push_back(&s);
     if (group.size() > kFusedSegments) throw std::invalid_argument("a block prefill takes at most three segments");
-    dispatches.push_back({format, group.front()->name(),
+    dispatches.push_back({group.front()->formatId, group.front()->name(),
                           {w.matrix.inputSize, w.rows, w.matrix.outputSize, {0, 0, 0}, {0, 0, 0}}, {}, 0});
     PrefillSegments &d = dispatches.back();
     for (size_t i = 0; i < kFusedSegments; ++i) {
@@ -232,7 +232,7 @@ void addDecodeTensor(const LinearBuffers &b, LinearEpilogue epilogue, const Quan
 std::pair<const QuantizedSegment &, const QuantizedSegment &> onePassTensors(const Projection &up,
                                                                              const Projection &gate) {
   const QuantizedSegment &g = gate.blocks().segments.front(), &u = up.blocks().segments.front();
-  if (g.formatId != u.formatId)
+  if (g.kernelFormat() != u.kernelFormat())
     throw std::invalid_argument("a one-pass block gate/up takes a gate and an up of one format");
   return {g, u};
 }
@@ -629,7 +629,7 @@ void Linear::addGgufPrefill(metal::CommandGraph &graph, const LinearBuffers &b,
     const QuantizedSegment &s = segments.front();
     const uint32_t wholeGroups = prefillWholeGroups(calibration_, w.rows, n);
     graph.add("gguf_prefill_u", {b.input, s.plane0, s.plane1Slot(), s.meta, b.output, b.residual},
-              GgufPrefillMixParams{{w.rows, k, n, s.columnOffset, s.formatId, 1}, wholeGroups,
+              GgufPrefillMixParams{{w.rows, k, n, s.columnOffset, s.kernelFormat(), 1}, wholeGroups,
                                    walk(s.formatId, wholeGroups)},
               grid(n, wholeGroups),
               {GGUF_STAGED_THREADS, 1, 1});
@@ -792,7 +792,7 @@ void Linear::addGgufColumn(metal::CommandGraph &graph, const LinearBuffers &b, c
   const auto add = [&](std::string name, metal::BufferList bindings, const QuantizedSegment &s) {
     bindings.insert(bindings.end(), {partials, counters});
     graph.add(std::move(name), std::move(bindings),
-              GgufColumnParams{w.rows, w.matrix.inputSize, w.matrix.outputSize, s.columnOffset, s.formatId, splits},
+              GgufColumnParams{w.rows, w.matrix.inputSize, w.matrix.outputSize, s.columnOffset, s.kernelFormat(), splits},
               {s.outputSize / GGUF_COLUMN_COLUMNS, splits, 1}, {GGUF_COLUMN_THREADS, 1, 1});
     specializeFormats(graph, std::array{&s});
   };
@@ -819,7 +819,7 @@ void Linear::addGgufColumn(metal::CommandGraph &graph, const LinearBuffers &b, c
     const QuantizedSegment &s = segments.front();
     const uint32_t hidden = w.matrix.outputSize / HYPER_CONNECTION_MAXIMUM_STREAMS;
     graph.add("gguf_column_u", {b.input, s.plane0, s.plane1Slot(), s.meta, b.output, b.residual, partials, counters},
-              GgufColumnParams{w.rows, w.matrix.inputSize, w.matrix.outputSize, s.columnOffset, s.formatId, splits},
+              GgufColumnParams{w.rows, w.matrix.inputSize, w.matrix.outputSize, s.columnOffset, s.kernelFormat(), splits},
               {hidden / GGUF_COLUMN_COLUMNS, 1, 1}, {GGUF_COLUMN_THREADS, 1, 1});
     specializeFormats(graph, std::array{&s});
     return;
@@ -936,7 +936,7 @@ void Linear::addGgufMatrix(metal::CommandGraph &graph, const LinearBuffers &b, c
                   rows,
               std::move(bindings),
               GgufMatrixParams{
-                  {w.rows, w.matrix.inputSize, w.matrix.outputSize, s.columnOffset, s.formatId, splits}, walk},
+                  {w.rows, w.matrix.inputSize, w.matrix.outputSize, s.columnOffset, s.kernelFormat(), splits}, walk},
               {uint64_t{s.outputSize} / GGUF_COLUMN_COLUMNS * groups.groups, splits, 1}, {GGUF_COLUMN_THREADS, 1, 1});
     specializeFormats(graph, std::array{&s});
   };
@@ -947,7 +947,7 @@ void Linear::addGgufMatrix(metal::CommandGraph &graph, const LinearBuffers &b, c
     graph.add("gguf_matrix_u" + rows,
               {b.input, s.plane0, s.plane1Slot(), s.meta, b.output, b.residual, partials, counters},
               GgufMatrixParams{
-                  {w.rows, w.matrix.inputSize, w.matrix.outputSize, s.columnOffset, s.formatId, splits}, walk},
+                  {w.rows, w.matrix.inputSize, w.matrix.outputSize, s.columnOffset, s.kernelFormat(), splits}, walk},
               {uint64_t{hidden} / GGUF_COLUMN_COLUMNS * groups.groups, 1, 1}, {GGUF_COLUMN_THREADS, 1, 1});
     specializeFormats(graph, std::array{&s});
     return;
@@ -1097,6 +1097,8 @@ void requireSegmentPlanes(const QuantizedSegment &segment, std::string_view what
   // whose rows hold the groups of planeInputs inputs.
   if (segment.layout != QuantizedSegment::Layout::Planes)
     throw std::invalid_argument(std::string(what) + " takes planes");
+  if (segment.uniformQ4K && segment.formatId != GGUF_FMT_Q4K)
+    throw std::invalid_argument("only Q4_K planes can use uniform coefficients");
   const QuantFormat &format = segment.format();
   const uint32_t groups = segment.inputSize / 32, units = groups / format.meta_groups;
   const uint32_t rowGroups = (planeInputs ? planeInputs : segment.inputSize) / 32,
@@ -1108,7 +1110,7 @@ void requireSegmentPlanes(const QuantizedSegment &segment, std::string_view what
   requireBytes(segment.plane0, planeBytes(groups, rowGroups, format.plane0_bytes), name + " plane0");
   if (format.plane1_bytes)
     requireBytes(segment.plane1, planeBytes(groups, rowGroups, format.plane1_bytes), name + " plane1");
-  requireBytes(segment.meta, planeBytes(units, rowUnits, format.meta_bytes), name + " meta");
+  requireBytes(segment.meta, planeBytes(units, rowUnits, segment.metaBytes()), name + " meta");
 }
 
 QuantizedSegment QuantizedSegment::planes(uint32_t formatId, uint32_t outputSize, uint32_t inputSize,
@@ -1129,6 +1131,8 @@ uint64_t QuantizedSegment::rowBytes(uint32_t formatId, uint32_t inputSize) noexc
   if (formatId == kFloat32) return uint64_t{inputSize} * sizeof(float);
   return formatId == GGUF_FMT_F16 ? 0 : quant_stored_row_bytes(formatId, inputSize);
 }
-const char *QuantizedSegment::name() const noexcept { return formatId == kFloat32 ? "f32" : format().name; }
+const char *QuantizedSegment::name() const noexcept {
+  return formatId == kFloat32 ? "f32" : uniformQ4K ? "q4ku" : format().name;
+}
 
 } // namespace splash::ops
