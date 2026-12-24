@@ -1588,10 +1588,10 @@ A GGUF kernel of one quantized tensor names its epilogue: `a` none, `r` residual
 with the silu gate, `l` a hyper-connection mix's low step and `u` its up projection with the stream
 average, with `_f32` where it writes fp32 rows. The column tile's are `gguf_column_<e>`, the matrix
 tile's `gguf_matrix_<e>_<m16|m32|w32>` and the prefill tile's `gguf_prefill_<format>_<e>`, on the
-shared stage `gguf_prefill_shared_<format>_<e>`. The staged decode ones are
-`gguf_decode_<format>_m<rows>` and the register ones `gguf_decode_sg_<format>_l<lanes>`, whose
-pipelines take their epilogue, or the logits' fp32 rows, as a function constant
-(`GGUF_CONSTANT_DECODE_EPILOGUE`), so that the library holds each tile once. Gate and up run in one pass as
+shared stage `gguf_prefill_shared_<format>_<e>`. A staged decode tile `gguf_decode_<format>_m<rows>`
+takes the epilogue as a function constant (`GGUF_CONSTANT_DECODE_EPILOGUE`). A register tile `gguf_decode_sg_<format>_l<lanes>`
+does too, except for the plain stores of formats with two 16-input chains per group of 32:
+those use `_a` and `_a_f32` entries. Gate and up run in one pass as
 `gguf_column_gate_up` and, PQ2_0's, `gguf_decode_pq20_m<rows>_gate_up`, the experts' as
 `moe_expert_gguf_m<rows>_gate_up`, with their down pass `moe_expert_gguf_m<rows>_down`, and on the
 matrix tile as `moe_expert_gguf_matrix_*`. The fused projections run `gguf_column_fused`,
