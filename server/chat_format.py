@@ -354,6 +354,9 @@ class ChatFormat:
     # reasoning starts again; otherwise only the output's start reasons, and
     # think_open after text is text.
     reasoning_returns: bool = False
+    # Whether newlines after think_close are the template's layout, which
+    # sets the answer apart, and no part of the answer.
+    think_newlines: bool = True
     # The texts that open a block of the answer's text, each closed by
     # text_close, which the answer's text leaves out; none for a format whose
     # answer is the text outside other blocks. The first opens an answer.
@@ -771,6 +774,7 @@ TEKKEN = ChatFormat(
     think_close="[/THINK]",
     think_end_id=35,
     think_start_ids=(),
+    think_newlines=False,
     call_open_id=9,
     call_syntax=ToolCallSyntax(
         name_open="",

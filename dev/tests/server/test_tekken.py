@@ -16,10 +16,10 @@ from dev.tests import server_fixtures as fixtures
 from dev.tests.server.test_images import png_bytes
 from dev.tests.tool_output import put, streamed_arguments, tool_policy
 from server import images, tool_schema
-from server.chat_format import TEKKEN
+from server.chat_format import TEKKEN, TEKKEN_THINKING
 from server.dialects import scoring
 from server.errors import APIError
-from server.output import StreamingToolCallProjector
+from server.output import ReasoningSplitter, StreamingToolCallProjector
 from server.tekken import Tekken
 
 
@@ -400,6 +400,22 @@ class TekkenTest(unittest.TestCase):
             self.rendered([ask, turn, more], **off),
             "ask[/INST][THINK]why[/THINK]said</s>[INST]more[/INST][THINK][/THINK]",
         )
+
+    def test_newlines_after_the_reasoning_are_the_answer_s(self):
+        # The template sets nothing between the two, so newlines there are
+        # the model's, and a history without them parts from the cache.
+        for text in ("[THINK]why\n[/THINK]\n\nsaid", "[THINK]why\n[/THINK]\nsaid"):
+            for size in (1, 5, len(text)):
+                with self.subTest(text=text, size=size):
+                    splitter = ReasoningSplitter(False, True, TEKKEN_THINKING)
+                    said = {"reasoning_content": "", "content": ""}
+                    for at in range(0, len(text), size):
+                        for kind, value in splitter.put(text[at : at + size]):
+                            said[kind] += value
+                    self.assertEqual(
+                        "[THINK]{reasoning_content}[/THINK]{content}".format(**said),
+                        text,
+                    )
 
     def test_tool_history_requires_an_id(self):
         call = dict(

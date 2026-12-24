@@ -249,8 +249,9 @@ class ReasoningSplitter:
         )
         self.pending = ""
         # Whether the newlines after the reasoning's close, which set the
-        # answer apart in the chat template's layout of a turn, are still to
-        # be dropped.
+        # answer apart in the chat template's layout of a turn
+        # (chat_format.think_newlines), are still to be dropped.
+        self.think_newlines = chat_format is None or chat_format.think_newlines
         self.separator = False
         self.ends = (
             (self.think_close, chat_format.call_syntax.call_open)
@@ -338,8 +339,8 @@ class ReasoningSplitter:
                 content = content[len(self.think_close) :]
             self.pending = ""
             self.reasoning = False
-            self.separator = marker == self.think_close
-            self.interrupted = not self.separator
+            self.interrupted = marker != self.think_close
+            self.separator = self.think_newlines and not self.interrupted
             output = [("reasoning_content", reasoning)] if reasoning else []
             return output + self._content(content)
         ready, self.pending = hold_partial(self.pending, *self.ends)
