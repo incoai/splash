@@ -150,6 +150,9 @@ public:
     const uint64_t scaled = uint64_t{lanes ? lanes : 1u} * pageCount(context);
     return static_cast<uint32_t>(scaled < maxPages ? scaled : maxPages);
   }
+  // A page's K/V and index keys in every sparse layer, the predictor's last:
+  // all a page holds, in one order for every page.
+  [[nodiscard]] std::vector<std::span<std::byte>> pageSpans(uint32_t page) const;
   void copyPage(uint32_t from, uint32_t to);
   void clearPage(uint32_t page);
   [[nodiscard]] std::span<const float> append(std::span<const uint32_t> tokens);

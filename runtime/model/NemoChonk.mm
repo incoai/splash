@@ -4083,29 +4083,28 @@ void NemoChonk::restoreState(uint32_t laneIndex, uint32_t boundary, std::span<co
   L.usedGpuArgmax = L.hasLogits = L.hasFiltered = L.prevReadoutOnGpu = false;
 }
 
-void NemoChonk::copyPage(uint32_t from, uint32_t to) {
+std::vector<std::span<std::byte>> NemoChonk::pageSpans(uint32_t page) const {
   if (impl_->kvHistoryReleased) throw std::logic_error("NemoChonk KV history is released");
-  if (std::max(from, to) >= impl_->poolPages) throw std::out_of_range("NemoChonk cache page");
-  for (auto &layer : impl_->history)
+  if (page >= impl_->poolPages) throw std::out_of_range("NemoChonk cache page");
+  std::vector<std::span<std::byte>> spans;
+  spans.reserve(impl_->history.size() * 6);
+  for (const auto &layer : impl_->history)
     for (const auto &buffer :
          {layer.keys, layer.keyScales, layer.values, layer.valueScales, layer.index, layer.indexScales}) {
       if (!buffer) continue;
-      auto *base = static_cast<uint8_t *>(buffer.contents());
       const size_t bytes = buffer.sizeBytes() / impl_->poolPages;
-      std::memmove(base + to * bytes, base + from * bytes, bytes);
+      spans.emplace_back(static_cast<std::byte *>(buffer.contents()) + page * bytes, bytes);
     }
+  return spans;
+}
+
+void NemoChonk::copyPage(uint32_t from, uint32_t to) {
+  const auto source = pageSpans(from), target = pageSpans(to);
+  for (size_t i = 0; i < source.size(); ++i) std::memmove(target[i].data(), source[i].data(), source[i].size());
 }
 
 void NemoChonk::clearPage(uint32_t page) {
-  if (impl_->kvHistoryReleased) throw std::logic_error("NemoChonk KV history is released");
-  if (page >= impl_->poolPages) throw std::out_of_range("NemoChonk cache page");
-  for (auto &layer : impl_->history)
-    for (const auto &buffer :
-         {layer.keys, layer.keyScales, layer.values, layer.valueScales, layer.index, layer.indexScales}) {
-      if (!buffer) continue;
-      const size_t bytes = buffer.sizeBytes() / impl_->poolPages;
-      std::memset(static_cast<uint8_t *>(buffer.contents()) + page * bytes, 0, bytes);
-    }
+  for (const auto span : pageSpans(page)) std::memset(span.data(), 0, span.size());
 }
 
 } // namespace splash::model

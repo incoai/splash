@@ -2,6 +2,7 @@
 
 #include "model/Model.hpp"
 #include "model/NemoChonk.hpp"
+#include "model/SlotFile.hpp"
 #include "model/WeightMemory.hpp"
 
 #include <unordered_map>
@@ -48,6 +49,14 @@ public:
   std::shared_ptr<StateReservation> reserveState(uint64_t id, uint32_t tokens,
                                                  metal::AllocationFailure &refusal) override;
   std::shared_ptr<const CompositeState> snapshot(uint64_t id) override;
+  // The SSD copies of cached states: their file, whose slots hold a state's
+  // stateBytes(), set before the first request, and a state an earlier
+  // process left there.
+  void keepStatesIn(std::shared_ptr<SlotFile> file) noexcept { stateFile_ = std::move(file); }
+  [[nodiscard]] uint64_t stateBytes() const noexcept { return model_.snapshotBytes(); }
+  [[nodiscard]] std::shared_ptr<const CompositeState> adoptState(const SlotRecord &record) const;
+  [[nodiscard]] bool canSnapshotToDisk() const noexcept override { return stateFile_ && stateFile_->takesWrite(); }
+  std::unique_ptr<StateOffload> snapshotToDisk(uint64_t id, std::function<void()> completion) override;
   uint64_t releaseIdleBuffer(bool) noexcept override { return 0; }
   [[nodiscard]] std::span<ElasticPool *const> pools() noexcept override { return model_.pools(); }
   [[nodiscard]] std::optional<ExpertStoreStats> expertStoreStats() const { return model_.expertStoreStats(); }
@@ -68,15 +77,19 @@ public:
   void releaseExtent(uint32_t extent) override;
   void copyPages(std::span<const kv::PageCopy> copies) override;
   void clearPages(std::span<const uint32_t> pages) override;
+  [[nodiscard]] std::vector<std::span<std::byte>> pageSpans(uint32_t page) const { return model_.pageSpans(page); }
 
 private:
   struct Sequence;
+  // The lane the request holds; std::logic_error without one.
+  [[nodiscard]] uint32_t laneOf(uint64_t id) const;
   ModelTelemetry telemetry_;
   uint32_t lanes_;
   uint32_t commandRows_;
   uint32_t pages_;
   uint32_t maxCachedStates_;
   std::shared_ptr<std::atomic<uint32_t>> liveStates_;
+  std::shared_ptr<SlotFile> stateFile_;
   bool allocated_ = false;
   metal::AllocationAdmission admit_;
   NemoChonk model_;

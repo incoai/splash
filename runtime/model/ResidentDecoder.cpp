@@ -122,17 +122,69 @@ public:
   std::optional<metal::CommandTicket> command;
 };
 
+using StateBytes = std::shared_ptr<std::vector<uint8_t>>;
+
 struct NemoStateSlot final {
   NemoStateSlot(uint64_t size, std::shared_ptr<std::atomic<uint32_t>> counter)
-      : bytes(size), live(std::move(counter)) {
+      : NemoStateSlot(std::make_shared<std::vector<uint8_t>>(size), std::move(counter)) {}
+  NemoStateSlot(StateBytes state, std::shared_ptr<std::atomic<uint32_t>> counter)
+      : bytes(std::move(state)), live(std::move(counter)) {
     live->fetch_add(1, std::memory_order_relaxed);
   }
   ~NemoStateSlot() { live->fetch_sub(1, std::memory_order_relaxed); }
   NemoStateSlot(const NemoStateSlot &) = delete;
   NemoStateSlot &operator=(const NemoStateSlot &) = delete;
 
-  std::vector<uint8_t> bytes;
+  StateBytes bytes;
   std::shared_ptr<std::atomic<uint32_t>> live;
+};
+
+// A state's write, which holds the bytes it reads and not their slot: a
+// reclaimed state leaves the count of cached states at once, and its memory
+// goes when the write lands. The cache runs one state write at a time, so at
+// most one state's bytes are held so.
+class NemoOffload final : public StateOffload {
+public:
+  NemoOffload(std::shared_ptr<SlotFile::Operation> operation, std::shared_ptr<const CompositeState> state,
+              StateBytes bytes)
+      : operation_(std::move(operation)), state_(std::move(state)), bytes_(std::move(bytes)) {}
+  ~NemoOffload() override { operation_->drain(); }
+  bool ready() const noexcept override { return operation_->ready(); }
+  bool finish() override { return operation_->wait(); }
+  const std::shared_ptr<const CompositeState> &state() const noexcept override { return state_; }
+
+private:
+  std::shared_ptr<SlotFile::Operation> operation_;
+  std::shared_ptr<const CompositeState> state_;
+  StateBytes bytes_;
+};
+
+// A state's read into memory of its own, which the lane takes once it landed
+// and which then becomes the state's RAM copy.
+class NemoRestore final : public StateRestore {
+public:
+  NemoRestore(std::shared_ptr<SlotFile::Operation> operation, StateBytes bytes,
+              std::function<void(std::span<const uint8_t>)> commit,
+              std::function<std::shared_ptr<const CompositeState>(StateBytes)> keep)
+      : operation_(std::move(operation)), bytes_(std::move(bytes)), commit_(std::move(commit)),
+        keep_(std::move(keep)) {}
+  ~NemoRestore() override { operation_->drain(); }
+  bool ready() const noexcept override { return operation_->ready(); }
+  void cancel() noexcept override { operation_->cancel(); }
+  bool finish() override {
+    if (!operation_->wait()) return false;
+    commit_(*bytes_);
+    finished_ = true;
+    return true;
+  }
+  std::shared_ptr<const CompositeState> snapshot() override { return finished_ ? keep_(bytes_) : nullptr; }
+
+private:
+  std::shared_ptr<SlotFile::Operation> operation_;
+  StateBytes bytes_;
+  std::function<void(std::span<const uint8_t>)> commit_;
+  std::function<std::shared_ptr<const CompositeState>(StateBytes)> keep_;
+  bool finished_ = false;
 };
 
 class NemoStateReservation final : public StateReservation {
@@ -141,12 +193,43 @@ public:
   std::shared_ptr<NemoStateSlot> slot;
 };
 
+// A state in RAM (slot), which its file takes a copy of where there is one,
+// or that copy (disk).
 class NemoCompositeState final : public CompositeState {
 public:
-  explicit NemoCompositeState(std::shared_ptr<NemoStateSlot> s) : slot(std::move(s)) {}
-  [[nodiscard]] uint64_t bytes() const noexcept override { return slot->bytes.size(); }
-  [[nodiscard]] uint64_t residentBytes() const noexcept override { return slot->bytes.size(); }
+  NemoCompositeState(std::shared_ptr<NemoStateSlot> state, std::shared_ptr<SlotFile> states)
+      : slot(std::move(state)), file(std::move(states)), size(slot->bytes->size()) {}
+  NemoCompositeState(std::shared_ptr<SlotFile::Slot> copy, std::shared_ptr<SlotFile> states, uint64_t stateBytes)
+      : disk(std::move(copy)), file(std::move(states)), size(stateBytes) {}
+  [[nodiscard]] uint64_t bytes() const noexcept override { return size; }
+  [[nodiscard]] uint64_t residentBytes() const noexcept override { return slot ? size : 0; }
+  [[nodiscard]] bool writable() const noexcept override { return slot && file; }
+  [[nodiscard]] bool canOffload() const noexcept override { return writable() && file->takesWrite(); }
+  [[nodiscard]] std::unique_ptr<StateOffload> offload(std::function<void()> completion) const override {
+    return canOffload() ? write(file, slot->bytes, std::move(completion)) : nullptr;
+  }
+  [[nodiscard]] std::unique_ptr<StateOffload> persist(std::function<void()> completion) const override {
+    return offload(std::move(completion));
+  }
+  void label(std::vector<std::byte> label) const override {
+    if (disk) file->label(disk, std::move(label));
+  }
+  // The caller asked whether the file takes a write; null when its quota
+  // has no room.
+  static std::unique_ptr<StateOffload> write(const std::shared_ptr<SlotFile> &file, StateBytes bytes,
+                                             std::function<void()> completion) {
+    auto copy = file->acquire(bytes->size());
+    if (!copy) return {};
+    auto state = std::make_shared<const NemoCompositeState>(copy, file, bytes->size());
+    auto operation = file->write(std::move(copy), {std::as_bytes(std::span(*bytes))}, std::move(completion));
+    if (!operation) throw std::logic_error("the state file closed with no state write in flight");
+    return std::make_unique<NemoOffload>(std::move(operation), std::move(state), std::move(bytes));
+  }
+
   std::shared_ptr<NemoStateSlot> slot;
+  std::shared_ptr<SlotFile::Slot> disk;
+  std::shared_ptr<SlotFile> file;
+  uint64_t size;
 };
 
 } // namespace
@@ -680,22 +763,52 @@ void ResidentDecoder::end(uint64_t id) {
   }
 }
 
+uint32_t ResidentDecoder::laneOf(uint64_t id) const {
+  const auto it = sequences_.find(id);
+  if (it == sequences_.end() || !it->second->lane || laneOwner_[*it->second->lane] != id)
+    throw std::logic_error("unknown resident sequence");
+  return *it->second->lane;
+}
+
 std::unique_ptr<StateRestore> ResidentDecoder::beginRestore(uint64_t id, uint32_t boundary,
                                                             std::shared_ptr<const CompositeState> state, bool,
-                                                            std::function<void()>) {
-  auto it = sequences_.find(id);
+                                                            std::function<void()> completion) {
   const auto *nemo = dynamic_cast<const NemoCompositeState *>(state.get());
-  if (it == sequences_.end() || !it->second->lane || laneOwner_[*it->second->lane] != id || !nemo)
-    throw std::logic_error("invalid resident composite state restore");
-  model_.restoreState(*it->second->lane, boundary, nemo->slot->bytes, model_.hasPredictor());
-  return {};
+  if (!nemo) throw std::logic_error("invalid resident composite state restore");
+  auto commit = [this, lane = laneOf(id), boundary](std::span<const uint8_t> bytes) {
+    model_.restoreState(lane, boundary, bytes, model_.hasPredictor());
+  };
+  if (nemo->slot) {
+    commit(*nemo->slot->bytes);
+    return {};
+  }
+  auto bytes = std::make_shared<std::vector<uint8_t>>(nemo->size);
+  auto operation = nemo->file->read(nemo->disk, {std::as_writable_bytes(std::span(*bytes))}, std::move(completion));
+  return std::make_unique<NemoRestore>(
+      std::move(operation), std::move(bytes), std::move(commit),
+      [this](StateBytes landed) -> std::shared_ptr<const CompositeState> {
+        if (liveStates_->load(std::memory_order_relaxed) >= maxCachedStates_) return {};
+        return std::make_shared<NemoCompositeState>(std::make_shared<NemoStateSlot>(std::move(landed), liveStates_),
+                                                    stateFile_);
+      });
+}
+
+std::shared_ptr<const CompositeState> ResidentDecoder::adoptState(const SlotRecord &record) const {
+  if (!stateFile_ || record.payloadBytes != stateBytes())
+    throw std::invalid_argument("a recorded state does not match the target's");
+  return std::make_shared<NemoCompositeState>(stateFile_->adopt(record), stateFile_, record.payloadBytes);
+}
+
+std::unique_ptr<StateOffload> ResidentDecoder::snapshotToDisk(uint64_t id, std::function<void()> completion) {
+  if (!canSnapshotToDisk()) return {};
+  auto bytes = std::make_shared<std::vector<uint8_t>>(stateBytes());
+  model_.captureState(laneOf(id), *bytes);
+  return NemoCompositeState::write(stateFile_, std::move(bytes), std::move(completion));
 }
 
 std::shared_ptr<StateReservation> ResidentDecoder::reserveState(uint64_t id, uint32_t,
                                                                 metal::AllocationFailure &refusal) {
-  auto it = sequences_.find(id);
-  if (it == sequences_.end() || !it->second->lane || laneOwner_[*it->second->lane] != id)
-    throw std::logic_error("unknown resident sequence");
+  static_cast<void>(laneOf(id));
   if (liveStates_->load(std::memory_order_relaxed) >= maxCachedStates_) {
     refusal = metal::AllocationFailure::EngineBudget;
     return {};
@@ -705,13 +818,11 @@ std::shared_ptr<StateReservation> ResidentDecoder::reserveState(uint64_t id, uin
 }
 
 std::shared_ptr<const CompositeState> ResidentDecoder::snapshot(uint64_t id) {
-  auto it = sequences_.find(id);
-  if (it == sequences_.end() || !it->second->lane || laneOwner_[*it->second->lane] != id)
-    throw std::logic_error("unknown resident sequence");
+  const uint32_t lane = laneOf(id);
   if (liveStates_->load(std::memory_order_relaxed) >= maxCachedStates_) return {};
-  auto slot = std::make_shared<NemoStateSlot>(model_.snapshotBytes(), liveStates_);
-  model_.captureState(*it->second->lane, slot->bytes);
-  return std::make_shared<NemoCompositeState>(std::move(slot));
+  auto slot = std::make_shared<NemoStateSlot>(stateBytes(), liveStates_);
+  model_.captureState(lane, *slot->bytes);
+  return std::make_shared<NemoCompositeState>(std::move(slot), stateFile_);
 }
 
 std::optional<std::string> ResidentDecoder::provideMask(uint64_t id, std::span<const uint32_t> words,
@@ -780,8 +891,9 @@ std::unique_ptr<ModelBatchTicket> ResidentDecoder::submit(const BatchPlan &plan,
                   model_.finishStep(entry.lane);
                   auto &r = results[entry.resultIndex];
                   if (entry.captureSlot) {
-                    model_.captureState(entry.lane, entry.captureSlot->bytes);
-                    r.capturedStates.push_back(std::make_shared<NemoCompositeState>(std::move(entry.captureSlot)));
+                    model_.captureState(entry.lane, *entry.captureSlot->bytes);
+                    r.capturedStates.push_back(
+                        std::make_shared<NemoCompositeState>(std::move(entry.captureSlot), stateFile_));
                   }
                   if (finalStage && entry.last) {
                     auto &s = *sequences_.at(entry.requestId);
