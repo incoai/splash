@@ -522,8 +522,9 @@ void metallibChecks(const char *path) {
       require("moe_group_routes" + wide + slices);
       require("moe_group_routes_verified" + wide + slices);
     }
-    std::vector<std::string> tiles{"m8", "m16", "m32", "m8k2"};
-    if (routing.sharedSlices != 2) tiles.push_back("m64");
+    // The staged tiles of 8 and 32 rows and the matrix tile; the 16-row one runs beside one shared expert alone.
+    std::vector<std::string> tiles{"m8", "m32", "matrix"};
+    if (routing.sharedSlices == 1) tiles.push_back("m16");
     for (const std::string &tile : tiles) {
       require("moe_expert_gguf_" + tile + "_gate_up" + slices + activation);
       require("moe_expert_gguf_" + tile + "_gate_up_mixed" + slices + activation);

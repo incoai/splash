@@ -269,7 +269,7 @@ void runCase(MetalBackend &backend, uint32_t lanes, DraftAttentionShape shape,
   // The split reaches each lane's key ring, then its value ring, through a
   // table it reads after the attention's parameters.
   const auto &rings = dispatches[0].addresses;
-  require(!rings.writes && rings.index == dispatches[0].buffers.size() && rings.buffers->size() == 2 * lanes,
+  require(!rings.writes && rings.index == dispatches[0].buffers.size() + 1 && rings.buffers->size() == 2 * lanes,
           "draft attention does not read a table of its lanes' rings after its parameters");
   for (uint32_t lane = 0; lane < lanes; ++lane)
     require((*rings.buffers)[2 * lane].sameView(keys[lane]) && (*rings.buffers)[2 * lane + 1].sameView(values[lane]),

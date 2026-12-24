@@ -840,7 +840,8 @@ ModelDescriptor writeBlockModel(const std::filesystem::path &root, const Layout 
     const DFlashDraftLayout draft = syntheticDraft(target);
     splash::test::writeSyntheticShard(root / "target" / "model.safetensors", tensors);
     splash::test::writeSyntheticShard(root / "draft" / "model.safetensors", splash::test::draftTensors(draft));
-    ModelDescriptor descriptor = makeModelDescriptor("Qwen block loader", target, draft, syntheticVision(),
+    ModelDescriptor descriptor = makeModelDescriptor("Block loader", target, draft,
+                                                     splash::ops::visionLayout(Layout::visionTower, target.hiddenSize),
                                                      TargetSource::Safetensors, VisionSource::None);
     descriptor.sourceIdentity = "sources";
     return descriptor;
