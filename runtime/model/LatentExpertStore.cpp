@@ -10,6 +10,8 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <map>
@@ -461,6 +463,29 @@ struct LatentExpertStore::Impl final {
   mutable std::mutex statsMutex;
   ExpertStoreStats published;
   ExpertStoreStats::Use uses[2];
+  // The log's line of expert reads, at most one a minute: the counters as the
+  // last one saw them, and the time loads stood waiting for the disk since.
+  ExpertStoreStats::Use reported[2];
+  double waitedSeconds[2] = {};
+  std::chrono::steady_clock::time_point reportedAt = std::chrono::steady_clock::now();
+  void reportReadsLocked() {
+    const auto now = std::chrono::steady_clock::now();
+    const double seconds = std::chrono::duration<double>(now - reportedAt).count();
+    if (seconds < 60.0) return;
+    for (size_t use = 0; use < 2; ++use) {
+      const uint64_t routed = uses[use].routed - reported[use].routed;
+      if (!routed) continue;
+      std::fprintf(stderr, "Experts: %s · %.0f s · loads %llu · routed %llu · read %llu · %.1f %% from memory · %.2f GiB · waited %.2f s\n",
+                   use ? "decode" : "prefill", seconds, static_cast<unsigned long long>(uses[use].loads - reported[use].loads),
+                   static_cast<unsigned long long>(routed),
+                   static_cast<unsigned long long>(uses[use].read - reported[use].read),
+                   100.0 * double(routed - (uses[use].read - reported[use].read)) / double(routed),
+                   double(uses[use].readBytes - reported[use].readBytes) / double(1ull << 30), waitedSeconds[use]);
+      reported[use] = uses[use];
+      waitedSeconds[use] = 0;
+    }
+    reportedAt = now;
+  }
   struct StepTimes final {
     FineLatencyHistogram pickup, work, resume;
   };
@@ -1017,6 +1042,7 @@ struct LatentExpertStore::Impl final {
       // already uses all readers with one task per expert.
       const bool splitGguf = layers[layer][0].isGguf && !isPrefill;
       const size_t tasksPerExpert = splitGguf ? kPartsPerExpert : 1u;
+      const auto waitedFrom = std::chrono::steady_clock::now();
       auto batch = readers->runBatch(reads.size() * tasksPerExpert,
                                      [this, &reads, &batchBytes, useCache, splitGguf](size_t taskIdx) {
                                        if (splitGguf) {
@@ -1038,6 +1064,7 @@ struct LatentExpertStore::Impl final {
       {
         const std::lock_guard sl(statsMutex);
         uses[useIdx].readBytes += moved;
+        waitedSeconds[useIdx] += std::chrono::duration<double>(std::chrono::steady_clock::now() - waitedFrom).count();
       }
       totalReadBytes.fetch_add(moved, std::memory_order_relaxed);
 
@@ -1053,6 +1080,7 @@ struct LatentExpertStore::Impl final {
       uses[useIdx].routed += distinctCount;
       uses[useIdx].read += reads.size() + prefetchedHits;
       uses[useIdx].prefetched += prefetchedHits;
+      reportReadsLocked();
     }
 
     if (large) {
