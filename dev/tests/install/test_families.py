@@ -43,6 +43,7 @@ UNUSABLE = {
     "Qwen4-35B-A3B": {"--disable-ane", "--recalibrate-ane"},
     "Qwen3.5-9B": {
         "--expert-memory",
+        "--expert-file-cache",
         "--ple-memory",
         "--ple-file-cache",
         "--sparse-kv-memory",
@@ -50,6 +51,7 @@ UNUSABLE = {
     },
     "Qwen3.5-4B": {
         "--expert-memory",
+        "--expert-file-cache",
         "--ple-memory",
         "--ple-file-cache",
         "--sparse-kv-memory",

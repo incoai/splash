@@ -313,7 +313,7 @@ def load_model(root: Path) -> tuple[VisionLayout, dict]:
     config = json.loads((root / "config.json").read_text())
     if (config.get("vision_config") or {}).get("model_type") == "inkling2_vision":
         return INKLING_LAYOUT, inkling_weights(root / "vision" / "mmproj.gguf")
-    if config.get("vision_config", {}).get("model_type") == "muse_glimmer_vision":
+    if (config.get("vision_config") or {}).get("model_type") == "muse_glimmer_vision":
         projector = root / "vision" / "mmproj.gguf"
         if projector.exists():
             return muse_glimmer_weights(projector)
