@@ -763,11 +763,13 @@ void Linear::addGgufRegister(metal::CommandGraph &graph, const LinearBuffers &b,
   }
   const auto tensor = [&](const QuantizedSegment &s, char epilogue, const metal::MetalBuffer &output,
                           const metal::MetalBuffer &aux) {
-    graph.add(std::string("gguf_decode_sg_") + s.name() + suffix,
+    const std::string name = std::string("gguf_decode_sg_") + s.name() + suffix;
+    const bool plain = epilogue == 'a' && quant_register_two_chains(s.kernelFormat());
+    graph.add(plain ? kernelInstance(name + "_a", plan.destination()) : name,
               {b.scratch.input, b.scratch.sums, s.plane0, s.plane1Slot(), s.meta, output, partials, counters, aux},
               GgufDecodeParams{k, config.splits, n, s.columnOffset, 0},
               {s.outputSize / GGUF_TILE_COLUMNS, config.splits, 1}, {GGUF_REGISTER_THREADS, 1, 1});
-    specializeEpilogue(graph, epilogue, plan.destination());
+    if (!plain) specializeEpilogue(graph, epilogue, plan.destination());
   };
   if (segments.size() == 1) {
     addDecodeTensor(b, w.epilogue, segments.front(), gate, tensor);

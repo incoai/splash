@@ -48,13 +48,11 @@
 #define GGUF_CONSTANT_FORMAT2 2
 #define GGUF_CONSTANT_INT8_ROW_GROUPS 3
 #define GGUF_CONSTANT_DECODE_EPILOGUE 4
-// What a staged or register decode dispatch of one tensor stores of its sums
-// (GGUF_CONSTANT_DECODE_EPILOGUE of its pipeline: gguf_decode_<format>_m<rows>,
-// gguf_decode_sg_<format>_l<lanes>): bf16 of the sum, of the sum plus the
-// residual, or of its bf16 value times silu of the gate, or the sum itself in
-// fp32 rows (the logits). The function holds all four, which a function each
-// would repeat the tile for: 29 KB a format and height of the staged tile,
-// 12 KB a format and lane count of the register tile.
+// What one tensor's decode dispatch stores of its sums. A staged tile
+// (gguf_decode_<format>_m<rows>) specializes one entry for all four stores,
+// saving 29 KB per avoided copy of a format and height. A register tile
+// (gguf_decode_sg_<format>_l<lanes>) does the same except for formats with
+// two chains per 32 inputs: those have typed entries for the plain stores.
 #define GGUF_DECODE_PLAIN 0u
 #define GGUF_DECODE_RESIDUAL 1u
 #define GGUF_DECODE_UP_WITH_GATE 2u
