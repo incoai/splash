@@ -234,6 +234,16 @@ and Nano opens a reasoning block, calls a tool or answers as it decides. This
 applies to both Safetensors and GGUF. The server still renders earlier reasoning supplied
 by the client. Setting `reasoning_effort` to `none` keeps reasoning off.
 
+Nothing closes a call in Tekken's layout, so a call is held until the next one
+opens or the output ends, streaming or not, and read whole. `[ARGS]` may be
+missing or spelled as text before a whole object, a declared tool's name alone
+is a call without arguments, and line breaks in a string may stand unescaped.
+Any other fault (a lost quote, brace or backslash, text after the object)
+leaves open what the model meant: the call is counted as `invalid_arguments`
+and returned with `{}` where its tool requires an argument, so that its client
+refuses it and the model writes it again; where the tool requires none, or the
+request does not declare it, the call is the text the model wrote.
+
 Images use a 14-pixel patch grid with 2×2 merging,
 a 1,540-pixel long-side limit and one separator per merged row. Resizing uses
 Pillow's box filter and 8-bit RGB on the wire, so pixels can differ from the

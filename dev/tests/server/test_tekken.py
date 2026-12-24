@@ -14,12 +14,21 @@ from mistral_common.protocol.instruct.request import ChatCompletionRequest
 
 from dev.tests import server_fixtures as fixtures
 from dev.tests.server.test_images import png_bytes
-from dev.tests.tool_output import put, streamed_arguments, tool_policy
+from dev.tests.tool_output import (
+    put,
+    streamed_arguments,
+    streamed_text,
+    tool_policy,
+)
 from server import images, tool_schema
 from server.chat_format import TEKKEN, TEKKEN_THINKING
 from server.dialects import scoring
 from server.errors import APIError
-from server.output import ReasoningSplitter, StreamingToolCallProjector
+from server.output import (
+    SPELLED_TAG_MARK,
+    ReasoningSplitter,
+    StreamingToolCallProjector,
+)
 from server.tekken import Tekken
 
 
@@ -486,6 +495,160 @@ class TekkenTest(unittest.TestCase):
             ),
         ]
         self.assertGreater(len(self.prepare(follow_up, tools=[tool]).prompt_tokens), 0)
+
+    def read(self, text, size=None, incomplete=False, streaming=True):
+        """What a client gets of the model's `text`: the content and each
+        call's name and arguments, as it streams where `streaming`."""
+        needs = dict(
+            type="object",
+            properties={"command": {"type": "string"}},
+            required=["command"],
+        )
+        policy = tool_policy(
+            {"bash": needs, "stock-data__load": needs, "deploy": dict(type="object")}
+        )
+        projector = StreamingToolCallProjector(
+            policy, "0123", syntax=TEKKEN.call_syntax, streaming=streaming
+        )
+        events = put(projector, text, size)
+        content, calls, owed = projector.finish(incomplete)
+        events += owed
+        returned = [
+            (call["function"]["name"], call["function"]["arguments"]) for call in calls
+        ]
+        self.assertEqual(
+            streamed_arguments(events), "".join(arguments for _, arguments in returned)
+        )
+        self.assertEqual(streamed_text(events), content)
+        return content, returned, projector.rejections
+
+    def check_calls(self, cases, **options):
+        for text, content, calls, rejections in cases:
+            for size in (None, 1, 7):
+                for streaming in (False, True):
+                    with self.subTest(text=text, size=size, streaming=streaming):
+                        self.assertEqual(
+                            self.read(text, size, streaming=streaming, **options),
+                            (content, calls, rejections),
+                        )
+
+    def test_a_near_valid_call_is_read(self):
+        ls, mark = '{"command": "ls"}', SPELLED_TAG_MARK
+        self.check_calls(
+            [
+                # The name alone: a call without arguments.
+                ("[TOOL_CALLS]bash", "", [("bash", "{}")], []),
+                ("[TOOL_CALLS]bash[ARGS]", "", [("bash", "{}")], []),
+                ("[TOOL_CALLS]deploy\n", "", [("deploy", "{}")], []),
+                # [ARGS] left out, or spelled, before a whole object.
+                (f"[TOOL_CALLS]bash{ls}", "", [("bash", ls)], []),
+                (f"[TOOL_CALLS]bash {ls}", "", [("bash", ls)], []),
+                (f"[TOOL_CALLS]bash[{mark}ARGS]{ls}", "", [("bash", ls)], []),
+                (f"[TOOL_CALLS] Bash [ARGS] {ls}\n", "", [("bash", ls)], []),
+                # Line breaks and tabs left as they are in a string.
+                (
+                    '[TOOL_CALLS]bash[ARGS]{"command": "cat <<E\n\tї\nE"}',
+                    "",
+                    [("bash", '{"command": "cat <<E\\n\\tї\\nE"}')],
+                    [],
+                ),
+                # What a string quotes is the string's.
+                (
+                    f'[TOOL_CALLS]bash[ARGS]{{"command": "[{mark}ARGS]}}"}}',
+                    "",
+                    [("bash", f'{{"command": "[{mark}ARGS]}}"}}')],
+                    [],
+                ),
+                # A name with a hyphen, and one the request does not declare.
+                (
+                    f"[TOOL_CALLS]stock-data__load[ARGS]{ls}",
+                    "",
+                    [("stock-data__load", ls)],
+                    [],
+                ),
+                (f"[TOOL_CALLS]bash.run[ARGS]{ls}", "", [("bash.run", ls)], []),
+                # Text before calls, and several of them.
+                (
+                    f"Look.[TOOL_CALLS]bash[ARGS]{ls}[TOOL_CALLS]bash",
+                    "Look.",
+                    [("bash", ls), ("bash", "{}")],
+                    [],
+                ),
+            ]
+        )
+
+    def test_a_doubtful_call_is_refused_and_never_mended(self):
+        refused = ["invalid_arguments"]
+        for body in (
+            # Its end is missing or in doubt.
+            '{"command": "rm -rf /tmp/x',
+            '{"command": "rm -rf /tmp/x"',
+            '{"command": "ls"}}',
+            '{"command": "ls"} and then',
+            '{"command": "echo "}" > f"}',
+            # A quote is missing, or stands unescaped in a string.
+            '{"command": "ls -la, "timeout": 5}',
+            '{"command": "python -c "print(1)"", "timeout": 5}',
+            '{"command: "ls"}',
+            # A lone backslash: E:\bin may mean a path or a control character.
+            '{"command": "dir E:\\proj\\bin"}',
+            # Not an object.
+            "ls -la",
+            '["ls"]',
+            # A control token the model wrote inside its arguments.
+            '{"command": "a[ARGS]b"}',
+        ):
+            text = "[TOOL_CALLS]bash[ARGS]" + body
+            # A tool that needs arguments is returned without any, which its
+            # client refuses; one that could run without them is not returned.
+            runs = "[TOOL_CALLS]deploy[ARGS]" + body
+            good = '[TOOL_CALLS]bash[ARGS]{"command": "ls"}'
+            self.check_calls(
+                [
+                    (text, "", [("bash", "{}")], refused),
+                    (runs, runs, [], refused),
+                    # The calls beside it stay.
+                    (
+                        good + text + good,
+                        "",
+                        [
+                            ("bash", '{"command": "ls"}'),
+                            ("bash", "{}"),
+                            ("bash", '{"command": "ls"}'),
+                        ],
+                        refused,
+                    ),
+                ]
+            )
+        self.check_calls(
+            [
+                # A call that opens inside another's arguments.
+                (
+                    '[TOOL_CALLS]bash[ARGS]{"command": "l[TOOL_CALLS]bash[ARGS]'
+                    '{"command": "ls"}',
+                    "",
+                    [("bash", "{}"), ("bash", '{"command": "ls"}')],
+                    refused,
+                ),
+                # No [ARGS], and no whole object after the name.
+                ("[TOOL_CALLS]bash ls -la", "", [("bash", "{}")], refused),
+                ('[TOOL_CALLS]bash{"command": "ls', "", [("bash", "{}")], refused),
+                # No tool's name: text, as any opening that names none.
+                ("[TOOL_CALLS]I will look", "[TOOL_CALLS]I will look", [], []),
+                ("[TOOL_CALLS]", "[TOOL_CALLS]", [], []),
+            ]
+        )
+
+    def test_a_cut_call_is_not_returned(self):
+        whole = '[TOOL_CALLS]bash[ARGS]{"command": "ls"}'
+        cut = [
+            (whole[:end], "", [], ["cut"])
+            for end in range(len("[TOOL_CALLS]"), len(whole))
+        ]
+        self.check_calls(cut, incomplete=True)
+        self.check_calls(
+            [(whole, "", [("bash", '{"command": "ls"}')], [])], incomplete=True
+        )
 
     def test_structured_array_keeps_quoted_calls_as_text(self):
         text = '[{"literal":"[TOOL_CALLS]weather[ARGS]{}"}]'

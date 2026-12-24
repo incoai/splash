@@ -3,6 +3,7 @@ validation."""
 
 import bisect
 import functools
+import json
 import re
 import threading
 from dataclasses import dataclass
@@ -11,7 +12,7 @@ from jsonschema.exceptions import ValidationError
 from referencing.exceptions import Unresolvable
 
 from . import json_codec
-from .chat_format import TEKKEN, THINK_END, THINK_START
+from .chat_format import THINK_END, THINK_START
 from .errors import APIError
 from .schema_validation import SchemaEvaluationError
 from .tool_schema import (
@@ -627,6 +628,9 @@ class StreamingToolCallProjector:
             (syntax.call_open, think_close) if policy is not None else (think_close,)
         )
         self.pending = ""
+        # The text of the open call of the "object" kind after its opening,
+        # in the pieces it came in (_end_object).
+        self.object_text = []
         self.state = "output" if structured else "content"
         self.call_index = 0
         # The open call, None while the text names none: the declared tool it
@@ -763,13 +767,7 @@ class StreamingToolCallProjector:
         declared = self.policy.declared_name(self.written_name)
         name = declared or self.written_name
         self.function_name = name
-        # Some Mistral clients keep only the first 9 alphanumeric characters.
-        # Separate the index from the request with a letter they retain.
-        self.call_id = (
-            f"{self.call_index}x{self.request_id}"
-            if self.syntax == TEKKEN.call_syntax
-            else f"call_{self.request_id}_{self.call_index}"
-        )
+        self.call_id = f"call_{self.request_id}_{self.call_index}"
         self.parameter_types, self.other_types = self.tool_types.of(name)
         self.arguments_read = False
         if self.syntax.arguments != "tags":
@@ -782,6 +780,64 @@ class StreamingToolCallProjector:
             self.state = "header"
         else:
             self._open_arguments(events)
+
+    def _object_call(self):
+        """The function the open call of the "object" kind names, None where
+        it names none, and its arguments, None where they are in doubt.
+
+        The model may leave out the name's close, or spell it, before a whole
+        object, and the arguments of a call that has none; both are read for
+        a declared tool alone, whose name shows the text is a call. Line
+        breaks and tabs a string holds unescaped can only be its own. Nothing
+        else is mended: a quote, a backslash or a brace that is missing, or
+        text after the object, leaves open where a string ends, and a guess
+        could run a command the model did not write."""
+        text = "".join(self.object_text)
+        close = self.syntax.name_close
+        header, written, body = text.partition(close)
+        if not written:
+            spelled = close[0] + SPELLED_TAG_MARK + close[1:]
+            header, _, body = text.partition("{" if "{" in text else spelled)
+            body = "{" * ("{" in text) + body
+            header = header.strip(NAME_SPACE).removesuffix(spelled)
+        name = _call_name(header)
+        declared = name and self.policy.declared_name(name)
+        if not written and not declared:
+            words = text.split(None, 1)
+            return self.policy.declared_name(words[0]) if words else None, None
+        arguments = body.strip() or "{}"
+        if close in arguments:
+            arguments = None
+        elif not _arguments_object(arguments):
+            try:
+                value = json.loads(arguments, strict=False)
+                arguments = json.dumps(value, ensure_ascii=False)
+            except (ValueError, RecursionError):
+                arguments = None
+            if arguments is not None and not _arguments_object(arguments):
+                arguments = None
+        return declared or name, arguments
+
+    def _end_object(self, events):
+        """End a call of the "object" kind. One whose arguments are in doubt
+        is returned without them where its tool requires some, so that the
+        client refuses it and the model writes it again, and is the text the
+        model wrote for any other tool, which could run without them."""
+        name, arguments = self._object_call()
+        if name is not None and arguments is None:
+            self.rejections.append("invalid_arguments")
+            schema = self.policy.schemas.get(name)
+            if isinstance(schema, dict) and schema.get("required"):
+                arguments = "{}"
+        if name is None or arguments is None:
+            self._not_a_call("".join(self.object_text), events)
+            return
+        self.function_name = name
+        # Some Mistral clients keep only the first 9 alphanumeric characters.
+        # Separate the index from the request with a letter they retain.
+        self.call_id = f"{self.call_index}x{self.request_id}"
+        self.argument_fragments = [arguments]
+        self._finish_call(events)
 
     def _open_arguments(self, events):
         """The arguments of a call of the "tags" kind from their start."""
@@ -982,7 +1038,9 @@ class StreamingToolCallProjector:
                     self._emit_text(ready, events)
                     break
                 self._emit_text(self.pending[:start], events)
-                if tag != self.think_close:
+                if tag != self.think_close and syntax.arguments == "object":
+                    self.state, self.object_text = "object", []
+                elif tag != self.think_close:
                     # A call's opening, the other tag.
                     self.call_start = self._consumed() + start
                     self.state = "name"
@@ -1019,50 +1077,23 @@ class StreamingToolCallProjector:
                 close = syntax.name_close
                 if len(self.pending) < len(close) and close.startswith(self.pending):
                     break
-                if (
-                    not self.written_name or syntax.arguments == "object"
-                ) and not self.pending.startswith(close):
+                if not self.written_name and not self.pending.startswith(close):
                     self._not_a_call(self.written_name, events)
                     continue
                 self.pending = self.pending.removeprefix(close)
-                if syntax.arguments == "object":
-                    self.state = "object"
-                    self.object_depth = 0
-                    self.quoted = self.escaped = False
-                else:
-                    self.state = "body_prefix"
+                self.state = "body_prefix"
                 continue
             if self.state == "object":
-                # A bare object ends at its matching brace, even when a
-                # parallel call follows it without a separator.
-                if not self.object_depth:
-                    self.pending = self.pending.lstrip()
-                    if not self.pending:
-                        break
-                    if not self.pending.startswith("{"):
-                        self._not_a_call(self.written_name + syntax.name_close, events)
-                        continue
-                    if self.streaming:
-                        self._start_call(events)
-                for i, char in enumerate(self.pending):
-                    if self.escaped:
-                        self.escaped = False
-                    elif char == "\\" and self.quoted:
-                        self.escaped = True
-                    elif char == '"':
-                        self.quoted = not self.quoted
-                    elif not self.quoted and char == "{":
-                        self.object_depth += 1
-                    elif not self.quoted and char == "}":
-                        self.object_depth -= 1
-                        if not self.object_depth:
-                            self._emit_argument(self.pending[: i + 1], events)
-                            self.pending = self.pending[i + 1 :]
-                            self._finish_call(events)
-                            break
-                else:
-                    self._emit_argument(self.pending, events)
-                    self.pending = ""
+                # Nothing closes a bare object's call: it ends where the next
+                # call opens or the output ends, and is read whole there.
+                end = self.pending.find(syntax.call_open)
+                if end < 0:
+                    ready, self.pending = hold_partial(self.pending, syntax.call_open)
+                    self.object_text.append(ready)
+                    break
+                self.object_text.append(self.pending[:end])
+                self.pending = self.pending[end:]
+                self._end_object(events)
                 continue
             if self.state == "body_prefix":
                 # The object's name, as the template writes it, before the
@@ -1178,9 +1209,12 @@ class StreamingToolCallProjector:
     @property
     def in_call(self):
         """Whether the output so far ends inside a call, past its opening."""
+        if self.state == "object":
+            # Its object may be whole, with nothing after it yet.
+            whole = "".join(self.object_text).rstrip().endswith("}")
+            return not whole or self._object_call()[1] is None
         return self.state in (
             "name",
-            "object",
             "header",
             "arguments",
             "parameter",
@@ -1244,16 +1278,17 @@ class StreamingToolCallProjector:
                 self.pending = ""
                 self._finish_call(events)
             if self.state == "object":
-                self._finish_call(events)
-            if self.state == "body_open" and (
-                not self.written_name or self.syntax.arguments == "object"
-            ):
+                self.object_text.append(self.pending)
+                self.pending = ""
+            if self.state == "body_open" and not self.written_name:
                 self._not_a_call(self.written_name, events)
             if self.state in ("body_open", "body_prefix", "body_arguments", "body"):
                 text, self.pending = self.pending, ""
                 if self.state in ("body_open", "body_prefix"):
                     text = ""
                 self._end_body(text, events)
+        if self.state == "object":
+            self._end_object(events)
         if self.state == "closing":
             self.pending = ""
             self.state = "content"
