@@ -345,16 +345,21 @@ struct ResidentDecoder::Sequence final {
     } else if (activeLanes == 3) {
       cap = 1;
     } else if (activeLanes == 2) {
-      cap = mtpAcceptEma >= 0.70 ? 3u : 2u;
+      // Streamed experts, a command for both lanes on an M3 Pro: 45.7, 57.8,
+      // 80.5 and 91.1 ms with 0 to 3 drafts a lane. A second draft alone never
+      // pays; three pay once three quarters are accepted.
+      // ponytail: one chip's costs; measure them at the start where another differs.
+      if (streamedExperts)
+        cap = mtpAcceptEma >= 0.76 ? 3u : 1u;
+      else
+        cap = mtpAcceptEma >= 0.70 ? 3u : 2u;
     } else if (!longContext() && mtpCooldown > 0) {
       return 0;
-    } else if (streamedExperts && !longContext() && !thinking && !sampling.temperature) {
-      // An extra rejected row routes more experts and issues another
-      // draft projection. Keep deep batches for predictable stretches.
-      cap = mtpAcceptEma >= 0.70 ? 3u : (mtpAcceptEma >= 0.49 ? 2u : 1u);
+    } else if (streamedExperts) {
+      // One lane on the same Mac: 32.4, 42.4, 46.5 and 55.6 ms.
+      cap = mtpAcceptEma >= 0.78 ? 3u : (mtpAcceptEma >= 0.36 ? 2u : 1u);
     } else {
-      const double t3 = streamedExperts ? (sampling.temperature > 0.0 ? 0.62 : 0.60) : 0.55;
-      cap = mtpAcceptEma >= t3 ? 3u : (mtpAcceptEma >= 0.34 ? 2u : 1u);
+      cap = mtpAcceptEma >= 0.55 ? 3u : (mtpAcceptEma >= 0.34 ? 2u : 1u);
     }
     return std::min(cap, remaining);
   }
