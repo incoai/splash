@@ -1132,8 +1132,13 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
     const double share = ops::CpuPrefill::shareFor(config.cpuPrefillShare, layers, device);
     return {share, ops::CpuPrefill::plannedBytes(layers, share)};
   };
+  // Whether the Neural Engine shares its long prompts' attention (--ane-attention).
+  const auto sharesAttention = [&] {
+    return ops::AneAttention::enabled(config.aneAttention, loaded.targetKvLayout(config.kvFormat), device);
+  };
   const auto planWith = [&](uint64_t stagingBytes, uint64_t aneFfnBytes) -> EngineMemoryPlanResult {
     const uint64_t cpuPrefillBytes = cpuPrefillOf().second;
+    const uint64_t aneAttentionBytes = sharesAttention() ? ops::AneAttention::plannedBytes() : 0;
     // The routed experts' store counts at its cap, as it loaded, and the PLE
     // row cache at the share the limit gives it: the context and the KV the
     // plan holds beside them never rest on what the store gives back, which
@@ -1144,7 +1149,7 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
     };
     const StreamedMemoryResult streamed = streamedPlan(
         asLoaded(loadOptions.expertMemoryBytes), asLoaded(loadOptions.streamedTableBytes),
-        stagingBytes, aneFfnBytes + cpuPrefillBytes);
+        stagingBytes, aneFfnBytes + cpuPrefillBytes + aneAttentionBytes);
     ModelMemoryFootprint footprint{
         loaded.targetActualAllocatedBytes(),
         loaded.draft.actualAllocatedBytes,
@@ -1157,6 +1162,7 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
         cachedStatesBytes,
         stateBytes,
         cpuPrefillBytes,
+        aneAttentionBytes,
     };
     // A lane's prefill command writes a group of chunks where the routed
     // experts stream (model::RuntimeGeometry::prefillChunks). The plan holds
@@ -1480,6 +1486,7 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
     }
 
     const double cpuPrefillShare = cpuPrefillOf().first;
+    const bool aneAttention = sharesAttention();
     auto result = std::unique_ptr<RuntimeResources>(new RuntimeResources(
         std::move(disk.persistent), std::move(backend), std::move(readers), std::move(loaded),
         std::move(operators), std::move(memoryPlan), std::move(cacheIdentity),
@@ -1488,6 +1495,7 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
         std::move(aneFfn), config.kvFormat, config.buildId, config.cancelled, std::move(blockCache),
         std::move(historyStream), config.kvSpillAlways, config.verifyRows));
     result->cpuPrefillShare_ = cpuPrefillShare;
+    result->aneAttention_ = aneAttention;
     result->adoptPersistentCache();
     return result;
   } catch (const RuntimeResourcesError &) {
@@ -1650,7 +1658,7 @@ model::RuntimeContext RuntimeResources::modelContext() {
           [key](uint32_t lanes, std::string_view line) { ane::remember(key + std::to_string(lanes), line); },
           [key](uint32_t lanes) { ane::forget(key + std::to_string(lanes)); },
           memoryPlan_.breakdown().maximumBatchWidth, memoryPlan_.model().footprint.runtime.shardedSelection,
-          cacheIdentity_.buildId, cpuPrefillShare_};
+          cacheIdentity_.buildId, cpuPrefillShare_, aneAttention_};
 }
 
 EngineSpillConfig RuntimeResources::spillConfig() const noexcept {

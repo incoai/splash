@@ -139,6 +139,9 @@ struct ModelMemoryFootprint final {
   // The CPU's share of the prefill (ops::CpuPrefill::plannedBytes), most of it
   // host memory the engine holds as long as it runs; zero without one.
   uint64_t cpuPrefillBytes = 0;
+  // The Neural Engine's surfaces for the attention of long prompts
+  // (ops::AneAttention::plannedBytes); zero without them.
+  uint64_t aneAttentionBytes = 0;
 };
 
 // What a spill-capable target plans for long requests' K/V on the SSD cache
@@ -327,6 +330,7 @@ struct EngineMemoryBreakdown {
   uint64_t streamedTableBytes = 0;
   uint64_t hostHeldBackBytes = 0;
   uint64_t cpuPrefillBytes = 0;
+  uint64_t aneAttentionBytes = 0;
   uint64_t fixedRuntimeBytes = 0;
 
   // All lanes' state, cached composite states, and KV extents grow from this

@@ -21,6 +21,7 @@
 #include "engine/Protocol.hpp"
 #include "engine/ReleasableMemory.hpp"
 #include "metal/MetalBackend.hpp"
+#include "ops/AneAttention.hpp"
 #include "ops/CpuPrefill.hpp"
 #include "ops/ExecutionPlans.hpp"
 
@@ -186,6 +187,9 @@ struct RuntimeResourcesConfig {
   // --cpu-prefill: the CPU's share of a prompt chunk's attention input
   // projections (ops::CpuPrefill), 0 none.
   double cpuPrefillShare = 0.0;
+  // --ane-attention: the Neural Engine's share of a long prompt's attention
+  // (ops::AneAttention).
+  ops::AneAttention::Mode aneAttention = ops::AneAttention::Mode::Off;
   // --max-concurrent-requests: the lanes the runtime runs and plans for.
   uint32_t lanes = model::ExecutionLimits::defaultLanes;
   // --activations: whether the plans may round activations to int8 where
@@ -464,6 +468,7 @@ private:
   // --verify-rows, which modelContext() passes on.
   model::VerifyRows verifyRows_ = model::VerifyRows::Auto;
   double cpuPrefillShare_ = 0.0;
+  bool aneAttention_ = false;
   // Ends a probation once it has lasted, unless the process stops first.
   std::thread probation_;
   std::mutex probationMutex_;

@@ -687,6 +687,7 @@ class LauncherTests(unittest.TestCase):
             "--ane-dense-ffn",
             "--ane-dense-ffn-precision",
             "--cpu-prefill",
+            "--ane-attention",
             # Files of one model's training runs, left to the command line.
             "--organ",
             "--organ-observe",

@@ -164,6 +164,7 @@ void printUsage(std::string_view executable) {
       " [--mtp-keep-list FILE] [--output-keep-list FILE] [--organs FILE[,FILE...]] [--organs-observe FILE[,FILE...]] [--log-reuse-divergence on|off]"
       " [--experts-per-token N] [--expert-weight-scale raw|mass]"
       " [--ane-dense-ffn ROWS] [--ane-dense-ffn-precision w8a8|fp16] [--cpu-prefill auto|off|on|SHARE]"
+      " [--ane-attention off|on|auto]"
       " [--max-concurrent-requests REQUESTS]");
   writeStderrLine("       " + command + " model-check mlx-affine none|safetensors CONFIG [SHARDS] [DRAFT_CONFIG]");
   writeStderrLine("       " + command + " model-check gguf none|gguf CONFIG GGUF_HEADERS [DRAFT_CONFIG]");
@@ -286,6 +287,27 @@ AneDenseFfn takeAneDenseFfn(int &argc, char **argv) {
   if (taken.fp16 && !taken.rows) throw engine::UsageError("--ane-dense-ffn-precision fp16 requires --ane-dense-ffn");
   argc = kept;
   return taken;
+}
+
+// serve-native's --ane-attention off|on|auto, taken out of argv as
+// takeServedExperts takes its options: the Neural Engine's share of a long
+// prompt's attention (ops::AneAttention); off by default.
+ops::AneAttention::Mode takeAneAttention(int &argc, char **argv) {
+  using Mode = ops::AneAttention::Mode;
+  Mode mode = Mode::Off;
+  int kept = 0;
+  for (int index = 0; index < argc; ++index) {
+    if (std::string_view(argv[index]) != "--ane-attention") {
+      argv[kept++] = argv[index];
+      continue;
+    }
+    const std::string_view value = index + 1 < argc ? argv[++index] : "";
+    if (value != "off" && value != "on" && value != "auto")
+      throw engine::UsageError("--ane-attention requires off, on or auto");
+    mode = value == "on" ? Mode::On : value == "auto" ? Mode::Auto : Mode::Off;
+  }
+  argc = kept;
+  return mode;
 }
 
 // serve-native's --cpu-prefill auto|off|on|SHARE, taken out of argv as
@@ -445,6 +467,7 @@ int serveNative(int argc, char **argv) {
     const ServedExperts experts = takeServedExperts(argc, argv);
     const AneDenseFfn aneDense = takeAneDenseFfn(argc, argv);
     const double cpuPrefill = takeCpuPrefill(argc, argv);
+    const ops::AneAttention::Mode aneAttention = takeAneAttention(argc, argv);
     engine::NativeArguments arguments = engine::parseNativeArguments(argc, argv);
     arguments.model = serveExperts(arguments.model, experts);
     pressureMonitor.emplace(transport.controlNotifier());
@@ -457,6 +480,7 @@ int serveNative(int argc, char **argv) {
       config.resources.aneFfn.wholeRows = aneDense.rows;
       config.resources.aneFfn.wholeFp16 = aneDense.fp16;
       config.resources.cpuPrefillShare = cpuPrefill;
+      config.resources.aneAttention = aneAttention;
       config.resources.memoryPressure = [&] { return pressureMonitor->pressure(); };
       config.resources.cancelled = [&] { return transport.shutdownRequested(); };
       if (arguments.preventIdleSleep)

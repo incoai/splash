@@ -1571,6 +1571,18 @@ SERVE_OPTIONS = (
         engine=EngineArgument("--cpu-prefill", _cpu_prefill_text),
     ),
     ServeOption(
+        "--ane-attention",
+        "requests",
+        dict(
+            choices=("off", "on", "auto"),
+            default="off",
+            help="let the Neural Engine attend the oldest whole pieces of 4096 "
+            "tokens of a Gemma 4 26B-A4B target's long prompts, in its full "
+            "layers, beside the GPU (auto: on Apple9 GPUs; default: off)",
+        ),
+        engine=EngineArgument("--ane-attention"),
+    ),
+    ServeOption(
         "--allow-idle-sleep",
         "requests",
         dict(

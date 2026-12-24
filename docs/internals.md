@@ -2561,6 +2561,24 @@ runtime has prefilled a full chunk on the GPU alone, which must not be
 unavailable, and whose automatic context must be what the plan holds with the
 split it runs.
 
+### Attention shared with the Neural Engine
+
+`--ane-attention` (`ops::AneAttention`) gives the Neural Engine the oldest
+pieces of 4,096 history tokens of Gemma 4 26B-A4B's full layers, in FP16, and
+the GPU's reduce joins them as further splits. On an 18-core M3 Pro with an
+oQ3e checkpoint a cold prompt of 16,384 tokens took 22.87 s against 23.82, one
+of 25,600 tokens 37.54 against 40.30; at 8,192 tokens it chooses no piece. A
+prefill's rows lay within 0.5% relative RMS of the GPU alone's. Answers over
+long histories have not been compared yet.
+
+The program sets `ANEBinaryPoint`, a private attribute of the Neural Engine's
+compiler found in
+[ane-native #26](https://github.com/paoloanzn/ane-native/pull/26): without it
+a piece's output is 4.0% from the CPU's, at 22 under 0.1%. No Apple document
+describes it, so a macOS release may change it; the start therefore checks each
+function against reference values and serves on the GPU alone where they
+differ. `ane-attention` and `gemma4-decode ane-attention` test the split.
+
 ## Host steps
 
 A command can run CPU work between its GPU work. A host step

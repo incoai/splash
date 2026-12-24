@@ -305,7 +305,7 @@ uint64_t ModelMemoryProfile::fixedRuntimeBytes() const {
            footprint.runtime.sharedDecodePlannedAllocatedBytes,
            model::kPipelineReserveBytes, model::kRuntimeOverheadReserveBytes,
            footprint.streamedTableBytes, footprint.aneFfnBytes, footprint.stateStagingBytes,
-           footprint.hostHeldBackBytes, footprint.cpuPrefillBytes}) {
+           footprint.hostHeldBackBytes, footprint.cpuPrefillBytes, footprint.aneAttentionBytes}) {
     if (!checkedAdd(result, value, result)) {
       throw std::overflow_error("fixed runtime cost overflow");
     }
@@ -338,6 +338,7 @@ std::string EngineMemoryBreakdown::describe() const {
       << "streamed table cache: " << bytesAndMiB(streamedTableBytes) << '\n'
       << "Neural Engine split: " << bytesAndMiB(aneFfnBytes) << '\n'
       << "CPU prefill split: " << bytesAndMiB(cpuPrefillBytes) << '\n'
+      << "Neural Engine attention split: " << bytesAndMiB(aneAttentionBytes) << '\n'
       << "SSD cache state staging: " << bytesAndMiB(stateStagingBytes) << '\n'
       << "expert store above its floor at the start: " << bytesAndMiB(hostHeldBackBytes) << '\n'
       << "fixed runtime: " << bytesAndMiB(fixedRuntimeBytes) << '\n'
@@ -549,6 +550,7 @@ evaluateEngineMemoryPlan(const DeviceCapabilities &device,
   breakdown.streamedTableBytes = model.footprint.streamedTableBytes;
   breakdown.hostHeldBackBytes = model.footprint.hostHeldBackBytes;
   breakdown.cpuPrefillBytes = model.footprint.cpuPrefillBytes;
+  breakdown.aneAttentionBytes = model.footprint.aneAttentionBytes;
   breakdown.cachedStatesBytes = model.footprint.cachedStatesBytes;
   breakdown.kvPageTokens = kv::kPageTokens;
 

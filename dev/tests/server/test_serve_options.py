@@ -229,6 +229,11 @@ OPTIONS = {
         },
         ("", "0", "0.6", "-0.1", "nan", "yes"),
     ),
+    "--ane-attention": values(
+        "--ane-attention",
+        {"off": "off", "on": "on", "auto": "auto"},
+        ("", "yes", "1"),
+    ),
     "--expert-weight-scale": values(
         "--expert-weight-scale",
         {"raw": "raw", "mass": "mass"},
