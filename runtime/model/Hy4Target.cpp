@@ -708,7 +708,16 @@ void Hy4Target::addMoeFfnHalf(metal::CommandGraph &graph, uint32_t index, uint32
       if (moeScratch.tileCount.sizeBytes() >= chained.workspace().tileCountBytes) return chained;
       return operators_.moe(shape, geometry_.moeRouterFormat, planned, kMoeStep, ops::MoeChaining::Off);
     }();
-    const auto plan = count > kTile ? ops::MoE::plan(shape, count, original.configuration()) : original;
+    // The whole batch's plan can need more tile counters than the 256-row one
+    // whose chaining fit; it runs its passes apart then.
+    const auto plan = [&] {
+      if (count <= kTile) return original;
+      auto whole = ops::MoE::plan(shape, count, original.configuration());
+      if (moeScratch.tileCount.sizeBytes() >= whole.workspace().tileCountBytes) return whole;
+      return ops::MoE::plan(
+          shape, count,
+          operators_.moe(shape, geometry_.moeRouterFormat, planned, kMoeStep, ops::MoeChaining::Off).configuration());
+    }();
     const ops::MoeBuffers buffers{.input = s.routedInput, .residual = s.zeros, .output = s.routedOutput,
                                   .scratch = moeScratch, .routerInput = s.normalized};
     // The routed experts' down projection into latent space.
