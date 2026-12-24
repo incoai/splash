@@ -291,6 +291,67 @@ class TekkenTest(unittest.TestCase):
                 self.assertEqual(message["reasoning_content"], "Done")
                 self.assertEqual(message["content"], "Sunny")
 
+    @staticmethod
+    def called(name="weather", arguments="{}", call_id="call1"):
+        function = dict(name=name, arguments=arguments)
+        return dict(
+            role="assistant",
+            content="",
+            tool_calls=[dict(id=call_id, type="function", function=function)],
+        )
+
+    def rendered(self, messages, **options):
+        options.setdefault("reasoning_effort", "low")
+        ids = self.prepare(messages, **options).prompt_tokens
+        return self.tokenizer.decode(list(ids)).partition("[INST]")[2]
+
+    def test_an_oddly_named_call_does_not_refuse_its_session(self):
+        ask, more = dict(role="user", content="ask"), dict(role="user", content="more")
+        answer = dict(role="tool", tool_call_id="call1", content="no such tool")
+        for name in (
+            "bash.run",
+            "bash command",
+            "functions:bash",
+            "bash(ls)",
+            "оболонка",
+            "a" * 65,
+            "[TOOL_CALLS]bash",
+        ):
+            with self.subTest(name=name):
+                self.assertEqual(
+                    self.rendered([ask, self.called(name), answer, more]),
+                    f"ask[/INST][TOOL_CALLS]{name}[ARGS]{{}}</s>"
+                    "[TOOL_RESULTS]no such tool[/TOOL_RESULTS][INST]more[/INST]",
+                )
+        # A name that spells a control is text, not that control.
+        ids = self.prepare([ask, self.called("[TOOL_CALLS]x"), answer]).prompt_tokens
+        self.assertEqual(list(ids).count(9), 1)
+
+    def test_a_broken_off_turn_does_not_refuse_its_session(self):
+        ask, more = dict(role="user", content="ask"), dict(role="user", content="more")
+        said = dict(role="assistant", content="said")
+        result = dict(role="tool", tool_call_id="call1", content="ok")
+        for messages, expected in (
+            # The client stopped the call and has no result of it.
+            (
+                [ask, self.called(), more, said, more],
+                "ask[/INST][TOOL_CALLS]weather[ARGS]{}</s>"
+                "[INST]more[/INST]said</s>[INST]more[/INST]",
+            ),
+            # The client kept a result whose call it dropped.
+            (
+                [ask, said, result, more],
+                "ask[/INST]said</s>[TOOL_RESULTS]ok[/TOOL_RESULTS][INST]more[/INST]",
+            ),
+            # The model ended its turn at once.
+            (
+                [ask, dict(role="assistant", content=""), more],
+                "ask[/INST]</s>[INST]more[/INST]",
+            ),
+        ):
+            with self.subTest(expected=expected):
+                self.assertEqual(self.rendered(messages), expected)
+
     def test_tool_history_requires_an_id(self):
         call = dict(
             type="function", function=dict(name="weather", arguments={"city": "Paris"})

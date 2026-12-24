@@ -33,6 +33,26 @@ def _placeholder(_chunk):
 
 
 class _TekkenValidator(MistralRequestValidatorV15):
+    """mistral-common's checks but for those that refuse what the model wrote
+    or what became of it: a client sends the whole history with each request,
+    so one such turn would refuse every later request of its session. The
+    model's own template renders each of them as it is."""
+
+    def _validate_function_call(self, function_call):
+        # A history call's name is text, whatever it spells: the model may
+        # call a tool by a name no tool could be declared under.
+        pass
+
+    def _validate_tool_calls_followed_by_tool_messages(self, messages):
+        # A call may have no result, where the client stopped it, and a
+        # result no call, where the client dropped it.
+        pass
+
+    def _validate_assistant_message(self, message, is_last_message=False):
+        # A turn may be empty: the model may end it at its first token.
+        if message.content or message.tool_calls:
+            super()._validate_assistant_message(message, is_last_message)
+
     def _validate_message_order(self, messages):
         # InstructTokenizerV15 encodes any SystemMessage in place as
         # [SYSTEM_PROMPT]...[/SYSTEM_PROMPT]. Allow later system turns after
@@ -98,7 +118,16 @@ class Tekken:
             validator=_TekkenValidator(mode=mistral.mode),
             request_normalizer=mistral._instruct_request_normalizer,
         )
-        self.mistral.instruct_tokenizer.image_encoder = _placeholder
+        instruct = self.mistral.instruct_tokenizer
+        instruct.image_encoder = _placeholder
+        encode_assistant = instruct.encode_assistant_message
+
+        def encode_assistant_message(message, *args, **kwargs):
+            if not message.content and not message.tool_calls:
+                return [tok.eos_id]
+            return encode_assistant(message, *args, **kwargs)
+
+        instruct.encode_assistant_message = encode_assistant_message
         self.tok = tok
         self.bos_token_id = tok.bos_id
         self.eos_token_id = tok.eos_id
