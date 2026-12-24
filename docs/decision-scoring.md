@@ -40,7 +40,7 @@ readout.
    - the 20 highest logits, with ties broken toward the lower id.
 
    The engine carries both as one `ScoreReadout`, the `DoneEvent`'s
-   `score`. The native protocol (version 20) appends
+   `score`. The native protocol (version 21) appends
    `f64 log_normalizer, u32 top_count, u32 ids[], f32 logits[]` after the
    option logits, only when there are option logits; generation Done events
    keep their bytes. CPU cost is about 1 ms per score request.
