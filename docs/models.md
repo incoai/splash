@@ -228,10 +228,10 @@ and image prompts use target-only decoding.
 
 The server uses Tekken v15 for chat and tool history. Direct answers and
 greedy decoding are the defaults. Set `reasoning_effort` to `low`, `high`
-or `max` for reasoning. With reasoning enabled, a user turn opens a
-reasoning block. After a tool result, Nano can instead call another tool
-directly or answer without opening a new block. This applies to both
-Safetensors and GGUF. The server still renders earlier reasoning supplied
+or `max` for reasoning. With reasoning enabled, the prompt
+ends at the last message, as mistral-common and the model's template end it,
+and Nano opens a reasoning block, calls a tool or answers as it decides. This
+applies to both Safetensors and GGUF. The server still renders earlier reasoning supplied
 by the client. Setting `reasoning_effort` to `none` keeps reasoning off.
 
 Images use a 14-pixel patch grid with 2×2 merging,

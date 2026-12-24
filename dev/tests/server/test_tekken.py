@@ -10,6 +10,7 @@ from pathlib import Path
 from unittest import mock
 
 from llguidance import LLMatcher
+from mistral_common.protocol.instruct.request import ChatCompletionRequest
 
 from dev.tests import server_fixtures as fixtures
 from dev.tests.server.test_images import png_bytes
@@ -188,10 +189,22 @@ class TekkenTest(unittest.TestCase):
         off = self.prepare(**self.after_tool(reasoning_effort="none"))
         self.assertEqual(list(off.prompt_tokens[-3:]), [8, 34, 35])
         self.assertFalse(off.thinking)
-        body["messages"].append(dict(role="user", content="And tomorrow?"))
-        user = self.prepare(**body)
-        self.assertTrue(user.thinking)
-        self.assertEqual(list(user.prompt_tokens[-2:]), [4, 34])
+
+    def test_a_user_turn_leaves_the_reasoning_s_opening_to_the_model(self):
+        messages = [
+            dict(role="system", content="Be brief."),
+            dict(role="user", content="Weather in Paris?"),
+        ]
+        for effort in ("low", "high", "max"):
+            job = self.prepare(messages, reasoning_effort=effort)
+            reference = self.tokenizer.mistral.encode_chat_completion(
+                ChatCompletionRequest.from_openai(messages, reasoning_effort=effort)
+            ).tokens
+            self.assertEqual(list(job.prompt_tokens), reference)
+            self.assertEqual(job.prompt_tokens[-1], 4)
+            self.assertEqual(job.chat_format.think_start_ids, (34,))
+        off = self.prepare(messages, reasoning_effort="none")
+        self.assertEqual(list(off.prompt_tokens[-3:]), [4, 34, 35])
 
     def test_tool_reply_accepts_direct_and_reasoned_calls(self):
         call = '[TOOL_CALLS]weather[ARGS]{"city":"Rome"}'

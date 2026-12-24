@@ -221,8 +221,8 @@ class RenderedPrompt:
     # Whether the generation prompt opened the model's answer
     # (ChatFormat.answer_opening).
     answering: bool = False
-    # Tekken may leave the opening to the model after a tool result. Use
-    # the same per-turn format for grammar, budget, and response parsing.
+    # Tekken leaves the opening of the reasoning to the model where it is on.
+    # Use the same per-turn format for grammar, budget, and response parsing.
     output_format: ChatFormat | None = None
 
 

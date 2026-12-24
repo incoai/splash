@@ -792,9 +792,10 @@ TEKKEN = ChatFormat(
     turn_openings=("[INST]",),
     image_pad="[IMG]",
 )
-# Only for the output of a thinking-enabled turn following tool results.
-# Keep TEKKEN's prompt-driven switch for user turns and explicit reasoning off.
-TEKKEN_AFTER_TOOL = replace(TEKKEN, think_start_ids=(34,))
+# For the output of a turn with reasoning on: as in mistral-common and in the
+# model's template, the prompt ends at the last message and the model opens
+# its reasoning itself. TEKKEN is the format of a turn with reasoning off.
+TEKKEN_THINKING =replace(TEKKEN, think_start_ids=(34,))
 
 # Muse Glimmer's (MuseGlimmer.hpp), as its template and its
 # response_template lay a turn out: each of the model's messages is
