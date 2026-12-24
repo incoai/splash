@@ -235,6 +235,52 @@ class GemmaCallTests(unittest.TestCase):
                         [(name, arguments)],
                     )
 
+    def test_a_call_whose_string_may_end_elsewhere_has_no_arguments(self):
+        # A lost quote leaves the string's end to be guessed. A call may run a
+        # command, so a guess that could take in what is not the string's, or
+        # leave out what is, refuses the call: the model writes it again.
+        cases = (
+            # What follows the string reads as further arguments.
+            (f"run{{code:{Q}ls -la,timeout:120000}}", {}),
+            (f"run{{code:{Q}ls -la`,timeout:120000}}", {}),
+            (f"run{{code:{Q}cat <<E\nx\nE,timeout:1.5e3,background: true}}", {}),
+            (f"run{{code:{Q}ls,options:{{all:true,depth:[1,2]}}}}", {}),
+            (f'run{{code:{Q}ls,"label":"a b"}}', {}),
+            # Another string's quotes are there, or a backtick opens this one.
+            (f"run{{code:{Q}ls -la,path:{Q}/x{Q}}}", {}),
+            (f"run{{code:`ls`,path:{Q}/x{Q}}}", {}),
+            # The quote and the call's brace are both missing: the last brace
+            # is the string's own.
+            (f"run{{code:{Q}f() {{ ls; }}", {}),
+            (f"run{{code:{Q}a {{ b }} c {{ d }}\n", {}),
+            (f"run{{code:{Q}echo ${{HOME}} done", {}),
+            # Inside a list or an object, their closes would join the string.
+            (f"run{{edits:[{{old:{Q}a}}]}}", {}),
+            (f"run{{edits:[{{old:{Q}a{Q}}},{{old:{Q}b}}]}}", {}),
+            (f"run{{args:[{Q}a]}}", {}),
+            # Only the last quote is missing: nothing else can be meant.
+            (f"run{{code:{Q}f() {{ ls; }}}}", {"code": "f() { ls; }"}),
+            (f'run{{code:{Q}{{"a":1,"b":[1,2]}}}}', {"code": '{"a":1,"b":[1,2]}'}),
+            (f"run{{code:{Q}a, b: see c}}", {"code": "a, b: see c"}),
+            (f"run{{path:{Q}/x{Q},code:{Q}ls", {"path": "/x", "code": "ls"}),
+            # A backtick closed it: the brace that opens is the string's.
+            (f"run{{code:{Q}echo {{`}}", {"code": "echo {"}),
+        )
+        for body, arguments in cases:
+            for size in (None, 3):
+                with self.subTest(body=body, size=size):
+                    content, calls, _ = project(
+                        "<|tool_call>call:" + body + "<tool_call|>", size
+                    )
+                    self.assertEqual(content, "")
+                    self.assertEqual(
+                        [
+                            (c["function"]["name"], json.loads(c["function"]["arguments"]))
+                            for c in calls
+                        ],
+                        [("run", arguments)],
+                    )
+
     def test_a_call_the_output_ends_without_its_close_is_read(self):
         content, calls, _ = project(f'<|tool_call>call:tool search "a" -n 10\n{Q}', 4)
         self.assertEqual((content, [c["function"]["name"] for c in calls]), ("", ["tool"]))

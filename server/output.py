@@ -541,6 +541,11 @@ _GEMMA_LITERALS = {
 _GEMMA_SPACE = " \t\n\r"
 # A key written without quotes: the grammar's GEMMA_KEY (tool_schema.py).
 _GEMMA_BARE_KEY = re.compile(r"[^\s:{}\[\],<]+")
+# Where a further argument could begin in a string that lost its quote: a
+# comma before a key, bare or in quotes, and its colon.
+_GEMMA_FURTHER = re.compile(
+    r""",(?=[ \t\n\r]*(?:[^\s:{}\[\],<"']+|"[^"]*"|'[^']*')[ \t\n\r]*:)"""
+)
 
 
 class _GemmaReader:
@@ -553,10 +558,9 @@ class _GemmaReader:
     reads as the string it spells, as Gemma 4 writes one at times. Raises
     ValueError for any other text.
 
-    A lenient reader also reads a `quote` string the model never closed,
-    as Gemma 4 writes one closed by a backtick: the string runs to the
-    text's last "}", without a backtick left unpaired at its end, and the
-    text's end closes what is open."""
+    A lenient reader also reads the last argument where it is a `quote`
+    string the model never closed, as Gemma 4 writes one closed by a
+    backtick (unclosed), and the text's end closes what is open."""
 
     def __init__(self, text, quote, lenient=False):
         self.text, self.quote, self.at = text, quote, 0
@@ -573,23 +577,39 @@ class _GemmaReader:
 
     def quoted(self, quote):
         end = self.text.find(quote, self.at + len(quote))
-        if not self.text.startswith(quote, self.at):
+        if not self.text.startswith(quote, self.at) or end < 0:
             raise ValueError("not a string")
-        if end >= 0:
-            value = self.text[self.at + len(quote) : end]
-            self.at = end + len(quote)
-        elif self.lenient and quote == self.quote:
-            end = self.text.rfind("}")
-            if end < self.at:
-                end = len(self.text)
-            value = self.text[self.at + len(quote) : end].rstrip(_GEMMA_SPACE)
-            if value.endswith("`") and value.count("`") % 2:
-                value = value[:-1]
-            self.at = end
-        else:
-            raise ValueError("unclosed string")
+        value = self.text[self.at + len(quote) : end]
+        self.at = end + len(quote)
         if _SURROGATE.search(value):
             raise ValueError("string holds a surrogate")
+        return value
+
+    def unclosed(self):
+        """An argument's `quote` string that nothing closes: it runs to the
+        text's last "}", without a backtick left unpaired at its end. A call
+        may run a command, so a string whose end is in doubt raises: one
+        that ends in what reads as further arguments, and one no backtick
+        closed that opens more braces than it closes, whose last "}" may be
+        its own and not the call's."""
+        start = self.at + len(self.quote)
+        end = self.text.rfind("}", start)
+        if end < 0:
+            end = len(self.text)
+        value = self.text[start:end].rstrip(_GEMMA_SPACE)
+        closed = value.endswith("`") and value.count("`") % 2
+        if closed:
+            value = value[:-1]
+        elif value.count("{") > value.count("}"):
+            raise ValueError("the string's end is in doubt")
+        # ponytail: the last 64 places an argument could begin; more of them
+        # after one lost quote would read as text.
+        for further in [*_GEMMA_FURTHER.finditer(value)][-64:]:
+            if gemma_arguments(value[further.end() :] + "}", self.quote) is not None:
+                raise ValueError("the string's end is in doubt")
+        if _SURROGATE.search(value):
+            raise ValueError("string holds a surrogate")
+        self.at = end
         return value
 
     def key(self):
@@ -646,6 +666,14 @@ class _GemmaReader:
 
     def value(self, depth):
         if self.text.startswith(self.quote, self.at):
+            # Level 2 is an argument's own: inside a list or an object of
+            # one, what closes those would read as the string's.
+            if (
+                self.lenient
+                and depth == 2
+                and self.text.find(self.quote, self.at + len(self.quote)) < 0
+            ):
+                return self.unclosed()
             return self.quoted(self.quote)
         if self.text.startswith('"', self.at):
             value, self.at = json.decoder.scanstring(self.text, self.at + 1, False)
