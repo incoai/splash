@@ -2754,7 +2754,8 @@ struct NemoChonk::Impl final {
     // Head argmax, logits argmax/filter, row copy, and row gather.
     ops::RowCopy::add(graph, text.input, {0u, WIDE_WIDTH, 0u}, batchReadout, {0u, WIDE_WIDTH, 0u}, 1u, WIDE_WIDTH);
     text.gatherRows(graph, batchReadout, gatherIndices, draftHidden, 1u);
-    text.projectArgmax(graph, weights.output, batchReadout, batchGreedyIds, 1u, TEXT_ALLOW_ALL);
+    if (!weights.output.trunkFormat)
+      text.projectArgmax(graph, weights.output, batchReadout, batchGreedyIds, 1u, TEXT_ALLOW_ALL);
     text.logitsArgmax(graph, batchLogits, verifyRowMasks, batchGreedyIds, 1u, vocabulary);
     text.filterLogits(graph, batchLogits, filterRowParams, filterSummaries, filterTgSums, filterCandidates, 1u,
                       vocabulary);
@@ -3202,7 +3203,7 @@ struct NemoChonk::Impl final {
 
     if (totalVerifyRows > 0) {
       const MetalBuffer &headIn = draftHidden;
-      if (allLastGpuArgmax && totalVerifyRows <= 8) {
+      if (allLastGpuArgmax && totalVerifyRows <= 8 && !weights.output.trunkFormat) {
         if (sameAllowMask) {
           text.projectArgmax(graph, weights.output, headIn, batchGreedyIds, totalVerifyRows, commonAllowMask);
         } else {
@@ -3236,7 +3237,7 @@ struct NemoChonk::Impl final {
                               : TextLogitsFilterRow{TEXT_ALLOW_ALL, 0.0f, 0.0f, 0u};
           }
         }
-        if (anyGpuArgmax)
+        if (anyGpuArgmax || allLastGpuArgmax)
           text.logitsArgmax(graph, batchLogits, verifyRowMasks, batchGreedyIds, totalVerifyRows, vocabulary);
         if (anyGpuFilter)
           text.filterLogits(graph, batchLogits, filterRowParams, filterSummaries, filterTgSums, filterCandidates,
