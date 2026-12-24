@@ -62,7 +62,6 @@ HybridText::HybridText(metal::MetalBackend &backend, uint32_t rows, uint32_t con
   logits_ = bytes(rows * LATENT_EXPERTS * 4);
   routes_ = bytes(rows * LATENT_ROUTES * 4);
   oneRowRoutes_ = bytes(LATENT_ROUTES * 4);
-  for (uint32_t i = 0; i < LATENT_ROUTES; ++i) static_cast<uint32_t *>(oneRowRoutes_.contents())[i] = i;
   foreseenInput_ = bytes(uint64_t{kForeseenRows} * WIDE_WIDTH * 2);
   foreseenLogits_ = bytes(uint64_t{kForeseenRows} * LATENT_EXPERTS * 4);
   foreseenRoutes_ = bytes(uint64_t{kForeseenRows} * LATENT_ROUTES * 4);
@@ -127,6 +126,7 @@ void HybridText::initializeConstants() const noexcept {
   const uint32_t count = (context_ + page - 1) / page;
   auto *pagePtr = static_cast<uint32_t *>(pages.contents());
   for (uint32_t i = 0; i < count; ++i) pagePtr[i] = i;
+  for (uint32_t i = 0; i < LATENT_ROUTES; ++i) static_cast<uint32_t *>(oneRowRoutes_.contents())[i] = i;
   std::fill_n(static_cast<uint16_t *>(zeros_.contents()), GDP_PACKED_WIDTH, uint16_t{});
   std::fill_n(static_cast<uint16_t *>(groupedLatent_.contents()) + uint64_t{capacity_} * LATENT_ROUTES * LATENT_WIDTH,
               uint64_t{64} * LATENT_WIDTH, uint16_t{});

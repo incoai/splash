@@ -437,6 +437,19 @@ struct LatentExpertStore::Impl final {
   std::vector<metal::MetalBuffer> presentTables, lateTables, lateTiles;
   // A step's tiles at most: its rows' routes, after the two grids.
   static constexpr uint32_t kLateTiles = ops::HybridText::kForeseenRows * LATENT_ROUTES;
+  // Every table a layer's passes read, which an idle release gives back.
+  [[nodiscard]] std::vector<metal::MetalBuffer> allTables() const {
+    std::vector<metal::MetalBuffer> all;
+    for (const auto *tables : {&slotTables, &presentTables, &lateTables, &lateTiles})
+      all.insert(all.end(), tables->begin(), tables->end());
+    return all;
+  }
+  // The split passes find no expert to run.
+  void emptyPassTables() {
+    for (const auto *tables : {&presentTables, &lateTables})
+      for (const auto &table : *tables) std::fill_n(static_cast<uint32_t *>(table.contents()), LATENT_EXPERTS, kInvalidSlot);
+    for (const auto &tiles : lateTiles) std::fill_n(static_cast<uint32_t *>(tiles.contents()), 8, 0u);
+  }
 
   // Prepared by load() and launched on `then` once the next GPU buffer is committed.
   AheadState pendingAhead;
@@ -619,9 +632,7 @@ struct LatentExpertStore::Impl final {
       }
       // The failed command's later passes still reach the GPU: they find no
       // expert to run rather than the last pass's.
-      for (const auto &table : presentTables) std::fill_n(static_cast<uint32_t *>(table.contents()), LATENT_EXPERTS, kInvalidSlot);
-      for (const auto &table : lateTables) std::fill_n(static_cast<uint32_t *>(table.contents()), LATENT_EXPERTS, kInvalidSlot);
-      for (const auto &tiles : lateTiles) std::fill_n(static_cast<uint32_t *>(tiles.contents()), 8, 0u);
+      emptyPassTables();
       publishStatsLocked();
       throw;
     }
@@ -1427,7 +1438,7 @@ void LatentExpertStore::release() {
   }
   impl_->residentCount = 0;
   impl_->residentCountAtomic.store(0, std::memory_order_relaxed);
-  for (auto &tbl : impl_->slotTables) impl_->backend.releaseMemory(tbl);
+  for (const auto &table : impl_->allTables()) impl_->backend.releaseMemory(table);
   impl_->released = true;
   impl_->publishStatsLocked();
 }
@@ -1435,21 +1446,21 @@ void LatentExpertStore::release() {
 bool LatentExpertStore::restore(const metal::AllocationAdmission &admit) {
   const std::lock_guard lock(impl_->mutex);
   if (!impl_->released) return true;
-  const uint64_t tablesBytes = slotTableBytesFor(impl_->numLayers);
-  uint64_t floorArena = 0;
+  const auto tables = impl_->allTables();
+  uint64_t tablesBytes = 0, floorArena = 0;
+  for (const auto &table : tables) tablesBytes += table.sizeBytes();
   for (const auto &p : impl_->pools) floorArena += uint64_t{p.plan.floorSlots} * p.stride;
   std::vector<metal::MetalBuffer> restored(impl_->chunks.size());
   size_t restoredTables = 0;
   const auto res = admit(tablesBytes + floorArena, [&] {
     try {
-      for (; restoredTables < impl_->slotTables.size(); ++restoredTables)
-        impl_->backend.restoreMemory(impl_->slotTables[restoredTables]);
+      for (; restoredTables < tables.size(); ++restoredTables) impl_->backend.restoreMemory(tables[restoredTables]);
       for (const auto &p : impl_->pools)
         for (uint32_t c = 0; c < p.plan.floorChunks; ++c)
           restored[p.firstChunk + c] = impl_->backend.allocateBuffer(uint64_t{p.plan.slotsPerChunk[c]} * p.stride,
                                                                      metal::BufferStorage::Shared, "latent expert floor");
     } catch (...) {
-      while (restoredTables) impl_->backend.releaseMemory(impl_->slotTables[--restoredTables]);
+      while (restoredTables) impl_->backend.releaseMemory(tables[--restoredTables]);
       throw;
     }
   });
@@ -1465,6 +1476,7 @@ bool LatentExpertStore::restore(const metal::AllocationAdmission &admit) {
   impl_->residentCountAtomic.store(0, std::memory_order_relaxed);
   for (auto &tbl : impl_->slotTables)
     std::fill_n(static_cast<uint32_t *>(tbl.contents()), LATENT_EXPERTS, kInvalidSlot);
+  impl_->emptyPassTables();
   impl_->resetPredictions();
   impl_->released = false;
   impl_->rebuildLiveChunksLocked();
