@@ -468,6 +468,50 @@ void trunkProjections(MetalBackend &backend, Fmt f) {
   std::printf("%-15s projections equal the CPU product, a wrong bit is seen\n", fmtName(f));
 }
 
+// The router's Q8_0 matrix with float logits, by the rows that choose its
+// kernel: codes and scales whose products bf16 and the sums hold exactly.
+void routerLogits(MetalBackend &backend) {
+  std::mt19937 rng(0x726F7574);
+  constexpr uint32_t kIn = WIDE_WIDTH, kOut = LATENT_EXPERTS, kMostRows = 128;
+  splash::ops::HybridText text(backend, kMostRows, 64);
+  splash::ops::TextMatrix m{sharedBuffer(backend, uint64_t{kIn} * kOut), kOut, kIn};
+  m.scales = sharedBuffer(backend, uint64_t{kIn / 32} * kOut * 2);
+  const auto x = sharedBuffer(backend, uint64_t{kMostRows} * kIn * 2);
+  for (size_t i = 0; i < size_t{kIn} * kOut; ++i) data<int8_t>(m.values)[i] = int8_t(int(rng() % 255) - 127);
+  for (size_t i = 0; i < size_t{kIn / 32} * kOut; ++i)
+    data<uint16_t>(m.scales)[i] = roundBfloat16(1.0F / float(1024u << (rng() % 3)));
+  for (size_t i = 0; i < size_t{kMostRows} * kIn; ++i)
+    data<uint16_t>(x)[i] = roundBfloat16(float(int(rng() % 7) - 3) / 16.0F);
+  auto off = [&](uint32_t rows, const std::vector<float> &want) {
+    const auto y = sharedBuffer(backend, uint64_t{rows} * kOut * 4);
+    CommandGraph graph;
+    text.project(graph, m, x, y, rows, true);
+    static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
+    size_t count = 0;
+    for (size_t i = 0; i < size_t{rows} * kOut; ++i) count += data<float>(y)[i] != want[i];
+    return count;
+  };
+  std::vector<float> want(size_t{kMostRows} * kOut);
+  for (uint32_t r = 0; r < kMostRows; ++r)
+    for (uint32_t c = 0; c < kOut; ++c) {
+      double sum = 0;
+      for (uint32_t k = 0; k < kIn; ++k)
+        sum += double(widenBfloat16(data<uint16_t>(x)[size_t{r} * kIn + k])) * data<int8_t>(m.values)[size_t{c} * kIn + k] *
+               widenBfloat16(data<uint16_t>(m.scales)[size_t{c} * (kIn / 32) + k / 32]);
+      want[size_t{r} * kOut + c] = float(sum);
+    }
+  for (const uint32_t rows : {1u, 4u, 8u, 9u, 31u, 32u, 33u, 64u, 100u, 128u}) {
+    const std::string what = "router logits, rows " + std::to_string(rows);
+    const size_t count = off(rows, want);
+    require(!count, what + ": " + std::to_string(count) + " differ from the CPU product");
+    if (rows < 4) continue;
+    data<uint8_t>(m.values)[size_t{kIn} * 77 + 1234] ^= 0x18;
+    require(off(rows, want) > 0, what + ": a wrong bit went unseen");
+    data<uint8_t>(m.values)[size_t{kIn} * 77 + 1234] ^= 0x18;
+  }
+  std::puts("router logits equal the CPU product, a wrong bit is seen");
+}
+
 // The draft head over native Q4_K and Q5_K rows against the same weights in
 // bf16, which hold them exactly: the packed proxy, the greedy tokens and the
 // sampled distributions must be the same bits. The greedy tokens must also be
@@ -793,6 +837,7 @@ int main(int argc, char **argv) {
     storeSizes();
     MetalBackend backend(argv[1]);
     servedRoutes(backend);
+    routerLogits(backend);
     for (uint32_t f = 0; f < GGUF_FMT_COUNT; ++f)
       if (splash::model::latentGridFormat(f) && testedFormat(f))
         @autoreleasepool {

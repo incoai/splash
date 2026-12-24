@@ -176,12 +176,12 @@ void HybridText::project(CommandGraph &graph, const TextMatrix &m, const MetalBu
     if (m.inputs % 32 != 0) throw std::invalid_argument("Q8 text matrix requires inputs % 32 == 0");
     requireBytes(m.values, uint64_t{m.inputs} * m.outputs, "Q8 text codes");
     requireBytes(m.scales, uint64_t{m.inputs / 32u} * m.outputs * 2, "Q8 text scales");
-    if (rows >= 32 && !floatOutput && m.outputs % 64 == 0 && m.inputs % 64 == 0 &&
+    if (rows >= 32 && m.outputs % 64 == 0 && m.inputs % 64 == 0 &&
         x.sizeBytes() >= uint64_t{(rows + 63u) / 64u * 64u} * m.inputs * 2) {
       // At 2048 rows the accelerator reuses each unpacked matrix across
       // 32 row tiles. Smaller batches keep their fused tile.
       const uint64_t elements = uint64_t{m.inputs} * m.outputs;
-      if (rows >= 2048 && backend_.capabilities().gpuClass() != GpuClass::Apple9 &&
+      if (rows >= 2048 && !floatOutput && backend_.capabilities().gpuClass() != GpuClass::Apple9 &&
           m.inputs % 128 == 0 && m.outputs % 128 == 0 && m.outputs <= zeros_.sizeBytes() / 2 &&
           elements * 2 <= unpacked_.sizeBytes()) {
         graph.add("text_unpack_q8", {m.values, m.scales, unpacked_}, {elements / 1024, 1, 1}, {256, 1, 1});
@@ -190,8 +190,8 @@ void HybridText::project(CommandGraph &graph, const TextMatrix &m, const MetalBu
                   {m.outputs / 128u * 16u, (rows + 1023u) / 1024u, 1}, {128, 1, 1});
         return;
       }
-      graph.add("text_project_q8_m64", {x, m.values, m.scales, out}, TextProjectionParams{m.inputs, m.outputs, rows},
-                {m.outputs / 64u, (rows + 63u) / 64u, 1}, {128, 1, 1});
+      graph.add(floatOutput ? "text_project_q8_f32_m64" : "text_project_q8_m64", {x, m.values, m.scales, out},
+                TextProjectionParams{m.inputs, m.outputs, rows}, {m.outputs / 64u, (rows + 63u) / 64u, 1}, {128, 1, 1});
     } else if (rows >= 9 && !floatOutput && m.outputs % 64 == 0 && m.inputs % 64 == 0 &&
                x.sizeBytes() >= uint64_t{(rows + 15u) / 16u * 16u} * m.inputs * 2) {
       graph.add("text_project_q8_m16", {x, m.values, m.scales, out}, TextProjectionParams{m.inputs, m.outputs, rows},

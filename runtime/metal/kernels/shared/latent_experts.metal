@@ -460,9 +460,9 @@ kernel void text_unpack_q8(device const char4 *codes [[buffer(0)]], device const
 
 // Q8_0 prefill MPP tile (M in {16, 64}, N=64, K=64, 4 SGs):
 // 8 KiB single-buffered BF16 weight stage + software-pipelined prefetch.
-template<ushort M, ushort N, ushort SGs, uint Ep = 0u>
+template<ushort M, ushort N, ushort SGs, uint Ep = 0u, class OutT>
 inline void text_project_q8_tile_impl(device bfloat *x, device const uchar *codes, device const bfloat *scales,
-                                      device bfloat *y, constant TextProjectionParams &p,
+                                      device OutT *y, constant TextProjectionParams &p,
                                       threadgroup bfloat *w_stage, uint2 g, uint tid) {
   const uint c0 = g.x * uint(N);
   const uint r0 = g.y * M;
@@ -516,7 +516,7 @@ inline void text_project_q8_tile_impl(device bfloat *x, device const uchar *code
     if (!acc.is_valid_element(i)) continue;
     const auto idx = acc.get_multidimensional_index(i);
     const uint row = r0 + uint(idx[1]);
-    if (row < p.rows) text_store_ep<bfloat, Ep>(y + ulong(row) * p.outputs + c0 + uint(idx[0]), acc[i]);
+    if (row < p.rows) text_store_ep<OutT, Ep>(y + ulong(row) * p.outputs + c0 + uint(idx[0]), acc[i]);
   }
 }
 
@@ -532,6 +532,16 @@ kernel void text_project_q8_m64(device bfloat *x [[buffer(0)]], device const uch
                                 device const bfloat *scales [[buffer(2)]], device bfloat *y [[buffer(3)]],
                                 constant TextProjectionParams &p [[buffer(4)]], uint2 g [[threadgroup_position_in_grid]],
                                 uint tid [[thread_index_in_threadgroup]]) {
+  alignas(16) threadgroup bfloat w_stage[64 * 64]; // 8 KiB
+  text_project_q8_tile_impl<64, 64, 4, 0>(x, codes, scales, y, p, w_stage, g, tid);
+}
+
+// The router's logits of a prompt chunk.
+kernel void text_project_q8_f32_m64(device bfloat *x [[buffer(0)]], device const uchar *codes [[buffer(1)]],
+                                    device const bfloat *scales [[buffer(2)]], device float *y [[buffer(3)]],
+                                    constant TextProjectionParams &p [[buffer(4)]],
+                                    uint2 g [[threadgroup_position_in_grid]],
+                                    uint tid [[thread_index_in_threadgroup]]) {
   alignas(16) threadgroup bfloat w_stage[64 * 64]; // 8 KiB
   text_project_q8_tile_impl<64, 64, 4, 0>(x, codes, scales, y, p, w_stage, g, tid);
 }
