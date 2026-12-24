@@ -811,6 +811,10 @@ public:
     return {originalBytes_, autoBytes_, originalBytes_ != autoBytes_};
   }
 
+  static std::array<uint32_t, 2> expertFormats(const GgufFile &file, const std::string &p) {
+    return {expertFormat(file.require(p + "ffn_up_exps.weight")), expertFormat(file.require(p + "ffn_down_exps.weight"))};
+  }
+
   static ops::PixtralWeights loadVision(const GgufFile &visionFile, WeightImages *storage) {
     checkPixtralGgufMetadata(visionFile);
     auto loadBf16 = [&](const std::string &name, std::initializer_list<uint64_t> dims, uint64_t elems) -> MetalBuffer {
@@ -1800,6 +1804,21 @@ void NemoChonk::inspectDraft(const std::filesystem::path &configPath) {
 }
 
 uint64_t NemoChonk::minimumExpertMemoryBytes() noexcept { return LatentExpertStore::minimumBytes(expertLayers); }
+
+uint64_t NemoChonk::minimumExpertMemoryBytes(const std::filesystem::path &directory, bool externalDraft) {
+  std::error_code error;
+  if (std::filesystem::is_regular_file(directory / "params.json", error)) return minimumExpertMemoryBytes();
+  std::vector<std::array<uint32_t, 2>> formats;
+  const OpenGguf target(findTargetGgufs(directory), SourceContents::Headers);
+  for (size_t b = 0; b < kGgufBlocks.size(); ++b)
+    if (kGgufBlocks[b].moe) formats.push_back(GgufLoader::expertFormats(target.file(), "blk." + std::to_string(b) + "."));
+  const auto mtpPath = directory.parent_path() / "predictor/mtp.gguf";
+  if (!externalDraft && target.file().find("blk.40.nextn.eh_proj.weight"))
+    formats.push_back(GgufLoader::expertFormats(target.file(), "blk.40."));
+  else if (!externalDraft && std::filesystem::is_regular_file(mtpPath, error))
+    formats.push_back(GgufLoader::expertFormats(OpenGguf({mtpPath}, SourceContents::Headers).file(), "blk.40."));
+  return LatentExpertStore::rangeOf(formats).minimum;
+}
 
 uint64_t NemoChonk::totalExpertMemoryBytes() noexcept { return LatentExpertStore::totalBytes(expertLayers); }
 

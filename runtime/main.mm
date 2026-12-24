@@ -355,7 +355,7 @@ int serveResident(engine::RuntimeBootstrapConfig config, engine::FdTransport &tr
   ResidentModel::ExpertStreaming expertStreaming{};
   const uint64_t residentBytes =
       ResidentModel::requiredBytes(context, lanes, q8Trunk, 0, externalDraft, core.maxImagePatches);
-  const uint64_t minExperts = ResidentModel::minimumExpertMemoryBytes();
+  const uint64_t minExperts = ResidentModel::minimumExpertMemoryBytes(resources.modelRoot / "target", externalDraft);
   const uint64_t allExperts = ResidentModel::totalExpertMemoryBytes();
   const uint64_t charged = governor.snapshot().chargedBytes;
   const uint64_t budget = limit > charged ? limit - charged : 0;

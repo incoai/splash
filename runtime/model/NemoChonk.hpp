@@ -98,6 +98,8 @@ public:
   static void inspectVisionGguf(const std::filesystem::path &visionDirectory, SourceContents contents);
   static void inspectDraft(const std::filesystem::path &configPath);
   static uint64_t minimumExpertMemoryBytes() noexcept;
+  // That of the target in `directory` and its predictor, if it drafts with it.
+  static uint64_t minimumExpertMemoryBytes(const std::filesystem::path &directory, bool externalDraft);
   static uint64_t totalExpertMemoryBytes() noexcept;
   static uint64_t nonExpertBytes(uint32_t context, uint32_t lanes = 1, bool quantizeTrunk = false,
                                  bool externalDraft = false, uint32_t imagePatches = 0,

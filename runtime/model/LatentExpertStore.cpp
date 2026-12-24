@@ -1293,6 +1293,23 @@ uint64_t LatentExpertStore::totalBytes(uint32_t numLayers) noexcept {
   return slotTableBytesFor(numLayers) + uint64_t{numLayers} * LATENT_EXPERTS * LATENT_EXPERT_SLOT_STRIDE;
 }
 
+LatentExpertStore::Range LatentExpertStore::rangeOf(std::span<const std::array<uint32_t, 2>> formats) {
+  std::vector<LayerLayout> layouts;
+  bool plain = true;
+  for (const auto &[w1, w2] : formats) {
+    layouts.push_back(layerLayout(w1, w2));
+    plain = plain && w1 == GGUF_FMT_MXFP4 && w2 == GGUF_FMT_MXFP4;
+  }
+  std::vector<uint32_t> classOf;
+  Range range{slotTableBytesFor(static_cast<uint32_t>(layouts.size())), 0};
+  range.whole = range.minimum;
+  for (const SlotClass &c : slotClasses(layouts, plain ? kHostPageBytes : 0u, classOf)) {
+    range.minimum += LATENT_EXPERTS * c.stride;
+    range.whole += uint64_t{c.layers} * LATENT_EXPERTS * c.stride;
+  }
+  return range;
+}
+
 LatentExpertStore::LatentExpertStore(metal::MetalBackend &backend,
                                      std::vector<std::vector<LatentExpertSource>> layers,
                                      std::shared_ptr<const void> sourcesOwner, LatentExpertStoreOptions options) {

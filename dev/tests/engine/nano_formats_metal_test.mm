@@ -9,6 +9,8 @@
 #include "GgufFormatReference.hpp"
 #include "TestBuffers.hpp"
 #include "TestChecks.hpp"
+#include "TestFiles.hpp"
+#include "TestGguf.hpp"
 #include "Bfloat16.hpp"
 #include "metal/abi/LatentExperts.h"
 #include "model/LatentExpertStore.hpp"
@@ -558,11 +560,64 @@ void draftHead(MetalBackend &backend, Fmt f) {
   std::printf("%-15s proxy, tokens and probabilities equal bf16's, a wrong bit is seen\n", what.c_str());
 }
 
+// The smallest store of unsloth's UD-IQ2_XXS pack, by its headers: a layer of
+// each of three slot sizes, and of the predictor's MXFP4 where it drafts.
+void storeSizes() {
+  namespace gguf = splash::test::gguf;
+  using splash::model::LatentExpertStore;
+  using splash::model::NemoChonk;
+  std::vector<std::array<uint32_t, 2>> formats;
+  std::vector<gguf::Tensor> tensors;
+  auto add = [&](std::vector<gguf::Tensor> &to, uint32_t block, Fmt up, Fmt down) {
+    const std::string p = "blk." + std::to_string(block) + ".ffn_";
+    to.push_back({p + "up_exps.weight", {LATENT_WIDTH, LATENT_HIDDEN, LATENT_EXPERTS}, kQuantFormats[up].ggml_type, {}});
+    to.push_back({p + "down_exps.weight", {LATENT_HIDDEN, LATENT_WIDTH, LATENT_EXPERTS}, kQuantFormats[down].ggml_type, {}});
+    formats.push_back({uint32_t(up), uint32_t(down)});
+  };
+  for (const uint32_t b : {4, 25, 27, 28, 29, 30, 32, 33, 34, 36, 37}) add(tensors, b, IQ2XXS, IQ1S);
+  for (const uint32_t b : {3, 7}) add(tensors, b, IQ2XS, IQ1S);
+  for (const uint32_t b : {8, 9, 10, 12, 13}) add(tensors, b, IQ2XS, IQ2XXS);
+  add(tensors, 14, IQ2XXS, IQ2XS);
+  for (const uint32_t b : {15, 17, 18, 19, 20, 22, 23, 24}) add(tensors, b, IQ2XXS, IQ2S);
+  add(tensors, 5, IQ2XS, IQ2S);
+  uint64_t native = 0;
+  for (const auto &[up, down] : formats)
+    native += LATENT_EXPERTS * (splash::model::latentExpertMatrixBytes(up) + splash::model::latentExpertMatrixBytes(down));
+  require(formats.size() == 28 && native == 23303553024, "the layers are not the pack's");
+  const TemporaryDirectory root("nano-store");
+  std::filesystem::create_directory(root.path() / "target");
+  std::filesystem::create_directory(root.path() / "predictor");
+  const std::vector<gguf::Key> keys{gguf::stringKey("general.architecture", "nemochonk")};
+  writeFile(root.path() / "target/nano.gguf", gguf::file(keys, tensors));
+  auto minimum = [&](bool externalDraft) {
+    return NemoChonk::minimumExpertMemoryBytes(root.path() / "target", externalDraft);
+  };
+  constexpr uint64_t kTable = LATENT_EXPERTS * 4u, kPools = 1916928 + 1720320 + 1523712, kPredictor = 3342336;
+  const auto alone = LatentExpertStore::rangeOf(formats);
+  require(alone.minimum == 28 * kTable + LATENT_EXPERTS * kPools && minimum(false) == alone.minimum,
+          "wrong smallest store without a predictor");
+  std::vector<gguf::Tensor> predictor;
+  add(predictor, 40, MXFP4, MXFP4);
+  writeFile(root.path() / "predictor/mtp.gguf", gguf::file(keys, predictor));
+  const auto drafting = LatentExpertStore::rangeOf(formats);
+  require(drafting.minimum == 29 * kTable + LATENT_EXPERTS * (kPools + kPredictor) && minimum(false) == drafting.minimum,
+          "wrong smallest store with the predictor");
+  require(minimum(true) == alone.minimum, "an external draft leaves the predictor's experts out");
+  const std::vector<std::array<uint32_t, 2>> plain(29, {MXFP4, MXFP4});
+  require(LatentExpertStore::rangeOf(plain).minimum == LatentExpertStore::minimumBytes(29) &&
+              LatentExpertStore::rangeOf(plain).whole == LatentExpertStore::totalBytes(29),
+          "an MXFP4 pack's store changed size");
+  const auto mib = [](uint64_t bytes) { return double(bytes) / (1 << 20); };
+  std::printf("UD-IQ2_XXS store, MiB: %.1f to %.1f alone, %.1f to %.1f with its predictor\n", mib(alone.minimum),
+              mib(alone.whole), mib(drafting.minimum), mib(drafting.whole));
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
   try {
     if (argc != 2) throw std::invalid_argument("usage: nano-formats METALLIB");
+    storeSizes();
     MetalBackend backend(argv[1]);
     for (uint32_t f = 0; f < GGUF_FMT_COUNT; ++f)
       if (splash::model::latentGridFormat(f) && testedFormat(f))

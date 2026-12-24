@@ -17,9 +17,11 @@
 #include "model/WeightSource.hpp"
 #include "ops/HybridText.hpp"
 
+#include <array>
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <span>
 #include <vector>
 
 namespace splash::model {
@@ -95,6 +97,12 @@ public:
   [[nodiscard]] static uint64_t minimumBytes(uint32_t numLayers) noexcept;
   // Total bytes to hold every routed expert across `numLayers` layers.
   [[nodiscard]] static uint64_t totalBytes(uint32_t numLayers) noexcept;
+  // The two for a GGUF's layers, by the formats of their w1 and w2: layers of
+  // one slot size share a pool, and each pool holds a layer at least.
+  struct Range final {
+    uint64_t minimum = 0, whole = 0;
+  };
+  [[nodiscard]] static Range rangeOf(std::span<const std::array<uint32_t, 2>> formats);
 
   // ops::LatentExpertStream
   void addLoad(metal::CommandGraph &graph, uint32_t layer, uint32_t rows, bool isPrefill,
