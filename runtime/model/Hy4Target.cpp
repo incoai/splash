@@ -404,7 +404,7 @@ void Hy4Target::addAttentionTile(metal::CommandGraph &graph, uint32_t index, std
         !ops::Hy4Latent::addPerHeadRope(graph, s.q, layer.keyB, s.absorbed, keyB, heads, d.qkHeadDimension, theta,
                                         s.positions, operators_.calibration())) {
       ops::Hy4Latent::addPerHead(graph, s.q, layer.keyB, s.absorbed, ops::FloatOutput::BFloat16, keyB,
-                                 operators_.calibration());
+                                 operators_.calibration(), {}, prefillRows_);
       ops::Hy4Latent::addQueryRope(graph, s.q, s.absorbed, rows, heads, d.qkHeadDimension, 0, theta, s.positions,
                                    true);
     }
@@ -510,7 +510,7 @@ void Hy4Target::addAttentionTile(metal::CommandGraph &graph, uint32_t index, std
   ops::Hy4Latent::addPerHead(graph, s.value, layer.valueB, s.gated, ops::FloatOutput::BFloat16,
                              {rows, heads, HY4_LATENT_WIDTH, d.valueHeadDimension, HY4_LATENT_WIDTH,
                               d.valueHeadDimension, bf16Values, 1},
-                             operators_.calibration(), s.gate);
+                             operators_.calibration(), s.gate, prefillRows_);
   if (!whole) updateRing();
   }
   if (part(kAttentionProjectOutput))
@@ -1248,6 +1248,7 @@ std::vector<metal::MetalBuffer> Hy4Target::addPrefill(metal::CommandGraph &graph
       throw std::invalid_argument("invalid Hy4 verify chunk");
     const auto laneRows = packed ? chunk.buffers.laneRows : metal::MetalBuffer{};
     dflyCapture_ = decode && dfly();
+    prefillRows_ = !decode;
     if (!range.first) {
       if (packed) {
         engramBatches_[batch].count = chunk.rows * std::popcount(layout.hy4.engramLayers) * layout.hy4.engramColumns();
@@ -1315,6 +1316,7 @@ std::vector<metal::MetalBuffer> Hy4Target::addPrefill(metal::CommandGraph &graph
       result.push_back(hidden);
     }
     dflyCapture_ = false;
+    prefillRows_ = false;
   }
   if (!range.first && !chunks.front().decode) readAhead(chunks);
   return result;

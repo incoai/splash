@@ -209,6 +209,9 @@ private:
   metal::MetalBuffer dflyLow_, dflyDrafts_;
   // Set while a verify's layers run, whose drafter target layers keep their lists.
   bool dflyCapture_ = false;
+  // The layers being added run a prompt chunk's rows (addPrefill), whose
+  // per-head projections take the prefill tile (ops::Hy4Latent::addPerHead).
+  bool prefillRows_ = false;
   uint32_t dflyLanes_ = 0;
   QwenTargetScratchBytes allocated_{};
 };

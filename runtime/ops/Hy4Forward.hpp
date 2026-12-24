@@ -100,10 +100,12 @@ struct Hy4Latent final {
   // One projection over all rows and all heads. BF16-rounded activations
   // and BF16 weights, FP32 accumulation. Strides are per head, allowing
   // the k_b projection to leave the RoPE tail for addQueryRope. The tile
-  // follows the device's `calibration` (selectPerHeadProjection).
+  // follows the device's `calibration` (selectPerHeadProjection). A prompt
+  // chunk's rows (`prefill`) of at least a prefill tile's take that tile, as
+  // do any rows past the most a decode step holds.
   static void addPerHead(metal::CommandGraph &graph, metal::MetalBuffer input, const QuantizedSegment &weight,
                          metal::MetalBuffer output, FloatOutput destination, Hy4PerHeadParams shape,
-                         const KernelCalibration &calibration, metal::MetalBuffer gate = {});
+                         const KernelCalibration &calibration, metal::MetalBuffer gate = {}, bool prefill = false);
   // Normalization::addRmsWithEpsilon of the query's bf16 rank rows into bf16
   // and addKv of the bf16 KV rows, in one dispatch, bit for bit the two.
   static void addQueryNormKv(metal::CommandGraph &graph, metal::MetalBuffer query, const NormWeights &queryNorm,

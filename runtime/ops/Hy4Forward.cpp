@@ -278,7 +278,7 @@ void Hy4Latent::addQueryRope(metal::CommandGraph &graph, metal::MetalBuffer inpu
 
 void Hy4Latent::addPerHead(metal::CommandGraph &graph, metal::MetalBuffer input, const QuantizedSegment &weight,
                            metal::MetalBuffer output, FloatOutput destination, Hy4PerHeadParams p,
-                           const KernelCalibration &calibration, metal::MetalBuffer gate) {
+                           const KernelCalibration &calibration, metal::MetalBuffer gate, bool prefill) {
   const uint64_t vectors = uint64_t{p.rows} * p.heads;
   if (!vectors || !p.input_width || p.input_width % 8 || !p.output_width || p.output_width % 8 ||
       p.input_stride < p.input_width || p.output_stride < p.output_width ||
@@ -295,8 +295,10 @@ void Hy4Latent::addPerHead(metal::CommandGraph &graph, metal::MetalBuffer input,
                          "Hy4 gate logits");
   const std::string_view suffix = gate ? "_gate" : destination == FloatOutput::BFloat16 ? "_bf16" : "_f32";
   const bool mma = selectPerHeadProjection(calibration, p.rows) == PerHeadProjectionTile::Mma;
+  // A prompt chunk's attention tiles take 256 rows, fewer than a decode
+  // step of the most lanes may hold, so the chunk says so.
   constexpr uint32_t maxDecodeRows = SPLASH_MAXIMUM_BATCH_WIDTH * SPLASH_TARGET_VERIFY_ROWS;
-  const bool wide = p.rows > maxDecodeRows;
+  const bool wide = p.rows > maxDecodeRows || (prefill && p.rows >= HY4_HEAD_MPP_ROWS);
   // A prefill tile of bf16 activations runs on the matmul units of a device
   // with neural accelerators, reading whole HY4_HEAD_MPP_ROWS-row tiles of its
   // input; elsewhere it takes the simdgroup tile of 16 rows.
