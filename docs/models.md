@@ -1082,6 +1082,7 @@ indexer, latent experts and an Engram table. It serves its native window of
 | GGUF | MTP block | Checked |
 |---|---|---|
 | `AngelSlim/Hy4-flash-GGUF:IQ2_AH` | Yes | End to end: text, images, MTP and DFly2 drafts |
+| `AngelSlim/Hy4.1-flash-GGUF:IQ2_AH` | Yes | End to end: text, images (a converted projector), MTP and DFly2.1 drafts |
 | `nace-ai/Hy4-flash-GGUF:Q3_K_M` | No | Its logits' accuracy |
 
 Another Hy4-flash GGUF loads where its tensors' formats follow two rules,
@@ -1148,6 +1149,18 @@ splash serve --model AngelSlim/Hy4-flash-GGUF:IQ2_AH \
     --draft-model "$PWD/hy4-dfly.gguf"
 ```
 
+Hy4.1-flash's trunk has Hy4-flash's shapes and loads the same way. Its
+checkpoint, `tencent/Hy4.1-flash`, ships DFly2.1 in its last shard
+(`model-00132-of-00132.safetensors`), which the same converter takes. DFly2.1
+keeps DFly2's five layers; it adds the fused anchor to the block's first three
+slots through gates of their own, drafts its first token from the anchor's
+slot (seven drafts from a block of seven), and corrects each draft's logits
+through a rank of 128 instead of its hidden row; its confidence head reads
+that rank too. The converter records the variant in the GGUF's `hy4-dfly.*`
+metadata, which the engine reads; `--config config.json` checks the shard
+against the checkpoint's configuration. A DFly2.1 GGUF fits Hy4.1-flash's
+trunk, a DFly2 GGUF Hy4-flash's.
+
 DFly2 accepts more tokens a cycle than MTP but costs more a cycle, so MTP
 stays the default.
 
@@ -1155,6 +1168,7 @@ stays the default.
 |---|---|---|
 | MTP (default) | No DFly2 installed | The MTP block's chain: a sampled request's drawn from the block's distribution and accepted by speculative sampling; a greedy request's greedy chain. |
 | DFly2 | DFly2 installed (`--draft-model`) | DFly2's block of up to seven drafts. The MTP block, where loaded, drafts a cycle whose requests do not yet hold DFly2's indexer picks, such as the first after a prompt. |
+| DFly2.1 | DFly2.1 installed (`--draft-model`) | As DFly2. Each draft's confidence follows the draft before it, so a cycle of greedy requests drafts its whole chain with the block, before the step; a cycle with a sampled request drafts in the step's command and reads no confidence. |
 
 ### Memory
 
@@ -1182,8 +1196,12 @@ spans count ([Vision](#vision)). Splash loads the projector from an
 `hy_v4_flash` mmproj in llama.cpp's layout; AngelSlim publishes
 `mmproj-Hy4-flash-bf16.gguf` in `AngelSlim/Hy4-flash-GGUF`. The installer
 picks it like any GGUF repository's projector and checks it with the
-engine's `vision-check`; `--language-only` skips it. For a GGUF without one,
-convert the `vit.*` tensors of `tencent/Hy4-flash` (with its `config.json`
+engine's `vision-check`; `--language-only` skips it. Hy4.1-flash updated
+the tower's weights (its shapes are Hy4-flash's), and
+`AngelSlim/Hy4.1-flash-GGUF` publishes no projector, so Hy4.1-flash takes one
+converted from `tencent/Hy4.1-flash` rather than Hy4-flash's. For a GGUF
+without one, convert the `vit.*` tensors of `tencent/Hy4-flash` or
+`tencent/Hy4.1-flash` (with its `config.json`
 and `processor_config.json` beside them) in a source checkout, as DFly2's
 shard above, and pass the result with `--mmproj`:
 
