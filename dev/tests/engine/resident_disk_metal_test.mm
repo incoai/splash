@@ -29,7 +29,7 @@ using namespace splash;
 using model::ResidentDecoder;
 using test::require;
 
-constexpr uint32_t kContext = 1024, kLanes = 2;
+constexpr uint32_t kContext = 8192, kLanes = 2;
 constexpr uint32_t kPointPages = 4, kPoint = kPointPages * kv::kPageTokens;
 constexpr uint32_t kRequestPages = 8;
 
@@ -230,10 +230,11 @@ public:
 // The target behind the engine and its cache as serveResident builds them.
 class Served final {
 public:
-  Served(metal::MetalBackend &backend, ResidentDecoder &decoder, const engine::RuntimeResourcesConfig &config)
-      : governor_(backend, uint64_t{24} << 30, 1, 1, engine::queryHostMemory, 0),
+  Served(metal::MetalBackend &backend, ResidentDecoder &decoder, const engine::RuntimeResourcesConfig &config,
+         uint32_t checkpointTokens = 0)
+      : governor_(backend, uint64_t{24} << 30, 1, 1, engine::queryHostMemory, 0), extent_{decoder},
         cache_(config, decoder, std::make_shared<model::SsdReaders>(4)),
-        engine_(engineConfig(governor_), cache_.cache(), decoder, events_) {}
+        engine_(engineConfig(governor_, checkpointTokens), cache_.cache(), decoder, events_) {}
 
   // Greedy tokens of the prompt, or with none asked for its last logits.
   Events run(const std::vector<uint32_t> &prompt, uint32_t tokens) {
@@ -275,16 +276,26 @@ public:
   engine::ResidentCache &cache() { return cache_; }
 
 private:
-  static engine::EngineConfig engineConfig(engine::MemoryGovernor &governor) {
+  static engine::EngineConfig engineConfig(engine::MemoryGovernor &governor, uint32_t checkpointTokens) {
     engine::EngineConfig config;
     config.maxContext = kContext;
     config.vocabularySize = ResidentDecoder::vocabulary;
-    config.prefillCheckpointTokens = 0;
+    config.prefillCheckpointTokens = checkpointTokens;
     engine::connectToGovernor(config, governor);
     return config;
   }
 
+  // A process has one pool, which keeps its extent to the end; the next one
+  // here takes the decoder's again.
+  struct Extent final {
+    ~Extent() {
+      if (decoder.extentAllocated()) decoder.releaseExtent(0);
+    }
+    ResidentDecoder &decoder;
+  };
+
   engine::MemoryGovernor governor_;
+  Extent extent_;
   engine::ResidentCache cache_;
   Events events_;
   engine::Engine engine_;
@@ -327,6 +338,33 @@ void testConversationsComeBackFromTheSsd(metal::MetalBackend &backend, ResidentD
                     !std::memcmp(run->logits.data(), cold.logits.data(), cold.logits.size() * sizeof(float)),
                 "a resumed prompt differs from a cold one");
     }
+  }
+}
+
+// A prompt that parts from an earlier one resumes at the last checkpoint
+// before that where prefill left some, from the SSD too, and is read again
+// from its start by default. The cold run splits its chunks at the same
+// checkpoints, so both agree bit for bit.
+void testCheckpointsServeAChangedPrompt(metal::MetalBackend &backend, ResidentDecoder &decoder) {
+  constexpr uint32_t interval = 2048, shared = 5000, tokens = 6145;
+  const auto prompt = promptOf(tokens, 60);
+  auto changed = prompt;
+  for (uint32_t i = shared; i < tokens; ++i) changed[i] = 1024u + (changed[i] + 7u) % 2000u;
+  for (const uint32_t checkpoints : {0u, interval}) {
+    std::vector<float> cold;
+    {
+      Served fresh(backend, decoder, cacheConfig(0), checkpoints);
+      cold = fresh.run(changed, 0).logits;
+    }
+    Served served(backend, decoder, cacheConfig(uint64_t{1} << 30), checkpoints);
+    static_cast<void>(served.run(prompt, 0));
+    served.emptyMemory();
+    const Events run = served.run(changed, 0);
+    require(run.start.matchedPromptTokens == (checkpoints ? shared / interval * interval : 0),
+            "a changed prompt resumed from " + std::to_string(run.start.matchedPromptTokens));
+    require(run.logits.size() == cold.size() &&
+                !std::memcmp(run.logits.data(), cold.data(), cold.size() * sizeof(float)),
+            "a prompt resumed from a checkpoint differs from a cold one");
   }
 }
 
@@ -379,10 +417,10 @@ void testConversationsSurviveARestart(metal::MetalBackend &backend, ResidentDeco
   const auto prompt = promptOf(point + 1, 40);
   std::vector<float> cold;
   const auto serve = [&](uint32_t found, std::string_view what) {
+    Served served(backend, decoder, config);
     // Nothing of the last engine is left in memory.
     for (uint32_t page = 0; page < 2 * kRequestPages; ++page)
       for (const auto span : decoder.pageSpans(page)) std::ranges::fill(span, std::byte{0});
-    Served served(backend, decoder, config);
     served.cache().beginServing();
     const Events run = served.run(prompt, 0);
     require(run.start.matchedPromptTokens == found, what);
@@ -423,6 +461,7 @@ int main(int argc, char **argv) {
                             {floor, floor});
     testConversationsComeBackFromTheSsd(backend, decoder);
     testConversationsSurviveARestart(backend, decoder);
+    testCheckpointsServeAChangedPrompt(backend, decoder);
     static_cast<void>(decoder.allocateExtent(0, kv::PageForm::Full));
     decoder.keepStatesIn(std::make_shared<model::SlotFile>(
         model::SlotFile::slotBytesFor(decoder.stateBytes()), std::make_shared<model::DiskBudget>(uint64_t{1} << 30)));

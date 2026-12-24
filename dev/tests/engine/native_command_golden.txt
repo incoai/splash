@@ -19,6 +19,8 @@ history_spacing | --cache-history-spacing 16K | auto auto --cache-history-spacin
 persistent_auto | --persistent-cache | auto auto --persistent-cache on
 persistent | --max-cache-disk 5G --persistent-cache | auto auto 5368709120 --persistent-cache on
 persistent_dir | --max-cache-disk 5G --persistent-cache --cache-dir /srv/cache | auto auto 5368709120 --persistent-cache on --cache-dir /srv/cache
+points | --persistent-cache --cache-point-spacing 8K --cache-first newest --prefill-checkpoints 4K | auto auto --cache-point-spacing 8192 --cache-first newest --prefill-checkpoints 4096 --persistent-cache on
+points_default | --cache-point-spacing 2K --cache-first oldest | auto auto
 bf16 | --kv-format bf16 | auto auto --kv-format bf16
 nvfp4 | --kv-format nvfp4 | auto auto --kv-format nvfp4
 q4_gs32_zpf16 | --kv-format q4_gs32_zpf16 | auto auto --kv-format q4_gs32_zpf16

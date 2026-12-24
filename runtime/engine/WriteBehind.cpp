@@ -5,7 +5,9 @@
 
 namespace splash::engine {
 
-WriteBehind::WriteBehind(Cache &cache) : cache_(cache), copying_(cache.persistent()) {}
+WriteBehind::WriteBehind(Cache &cache, uint32_t spacingTokens, bool newestFirst)
+    : cache_(cache), spacingTokens_(std::max(spacingTokens, kMinimumTokens)), newestFirst_(newestFirst),
+      copying_(cache.persistent()) {}
 
 void WriteBehind::published(uint64_t block, uint32_t tokens, double now, bool head) {
   head = head && cache_.persistent();
@@ -41,7 +43,7 @@ bool WriteBehind::fallsDue(Point &point) const {
     point.base = cache_.deepestTakenBack(point.chain);
   }
   const uint32_t pages = cache_.chainLength(point.block) - (point.base ? cache_.chainLength(point.base) : 0);
-  return pages * KvCache::pageTokens >= kMinimumTokens;
+  return pages * KvCache::pageTokens >= spacingTokens_;
 }
 
 bool WriteBehind::settle(uint64_t block, PersistStatus status) {
@@ -82,12 +84,13 @@ bool WriteBehind::run(double now, uint64_t demandBytes, bool claimWaiting) {
         if (point.base && depth <= cache_.chainLength(point.base) && point.chain[depth - 1] == block)
           point.base = 0;
   bool settled = false;
-  for (auto point = waiting_.begin(); point != waiting_.end();) {
+  for (size_t passed = 0; passed < waiting_.size();) {
+    const auto point = waiting_.begin() + std::ptrdiff_t(newestFirst_ ? waiting_.size() - 1 - passed : passed);
     // Measured again: its base may have gone, or a point before it started.
     if (cache_.persistent() && !point->head)
       point->due = fallsDue(*point) ? std::min(point->due, now) : kNever;
     if (point->due > now || inUse(point->block)) {
-      ++point;
+      ++passed;
       continue;
     }
     if (!cache_.persistent() && !cache_.needsWriteAhead(demandBytes)) {
@@ -98,7 +101,7 @@ bool WriteBehind::run(double now, uint64_t demandBytes, bool claimWaiting) {
       stopped_ = Stop::Stalled;
       break;
     }
-    point = waiting_.erase(point);
+    waiting_.erase(point);
     settled = true;
   }
   return settled;

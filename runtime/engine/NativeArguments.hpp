@@ -49,6 +49,14 @@ struct NativeArguments final {
   // --cache-history-spacing TOKENS: how far apart sparse history writes a
   // conversation's earlier turns, from Cache::kSparseHistoryFloorTokens.
   uint32_t cacheHistorySpacingTokens = Cache::kSparseHistoryTokens;
+  // --cache-point-spacing TOKENS and --cache-first oldest|newest: how far
+  // apart a persistent cache copies a conversation's newest points, from
+  // WriteBehind::kMinimumTokens, and which of those due goes first.
+  uint32_t cachePointSpacingTokens = WriteBehind::kMinimumTokens;
+  bool cacheNewestPointFirst = false;
+  // --prefill-checkpoints TOKENS: how far apart a prompt read from its start
+  // leaves states, whole prefill chunks, 0 for none; the model's without.
+  std::optional<uint32_t> prefillCheckpointTokens;
   // --persistent-cache on|off: whether the cache tier keeps its files for the
   // next process, instead of temporary ones.
   bool persistentCache = false;

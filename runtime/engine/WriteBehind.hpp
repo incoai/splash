@@ -69,7 +69,11 @@ public:
   static constexpr double kDelayMilliseconds = 10'000.0;
   static constexpr uint32_t kMinimumTokens = 2048;
 
-  explicit WriteBehind(Cache &cache);
+  // `spacingTokens` is the stride a persistent tier's points fall due by, at
+  // least kMinimumTokens: a wider one writes fewer states and loses up to as
+  // much to a crash. Of the points due, `newestFirst` copies the one
+  // published last first instead of the oldest.
+  explicit WriteBehind(Cache &cache, uint32_t spacingTokens = kMinimumTokens, bool newestFirst = false);
   WriteBehind(const WriteBehind &) = delete;
   WriteBehind &operator=(const WriteBehind &) = delete;
 
@@ -116,7 +120,7 @@ private:
     std::vector<uint64_t> chain;
     bool head = false;
   };
-  // A persistent tier's point falls due kMinimumTokens past its chain's
+  // A persistent tier's point falls due spacingTokens_ past its chain's
   // deepest point a restart would take back (Cache::deepestTakenBack).
   [[nodiscard]] bool fallsDue(Point &point) const;
   // Counts a step that settled its point; false while it is in progress.
@@ -126,6 +130,8 @@ private:
   [[nodiscard]] bool inUse(uint64_t block) const noexcept;
 
   Cache &cache_;
+  uint32_t spacingTokens_;
+  bool newestFirst_;
   std::deque<Point> waiting_;
   std::unordered_set<uint64_t> queued_;
   // The cache's recency order by the engine's clock, which run() follows.

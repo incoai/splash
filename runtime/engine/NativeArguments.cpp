@@ -163,6 +163,20 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv) {
           result.cacheHistorySpacingTokens < Cache::kSparseHistoryFloorTokens)
         throw UsageError("--cache-history-spacing requires a token count of at least " +
                          std::to_string(Cache::kSparseHistoryFloorTokens));
+    } else if (option == "--cache-point-spacing") {
+      if (!parsePositive(value, result.cachePointSpacingTokens) ||
+          result.cachePointSpacingTokens < WriteBehind::kMinimumTokens)
+        throw UsageError("--cache-point-spacing requires a token count of at least " +
+                         std::to_string(WriteBehind::kMinimumTokens));
+    } else if (option == "--cache-first") {
+      if (value != "oldest" && value != "newest") throw UsageError("--cache-first requires oldest or newest");
+      result.cacheNewestPointFirst = value == "newest";
+    } else if (option == "--prefill-checkpoints") {
+      uint32_t tokens = 0;
+      if (value != "0" && (!parsePositive(value, tokens) || tokens % model::ExecutionLimits::prefillTokenBudget))
+        throw UsageError("--prefill-checkpoints requires 0 or a multiple of " +
+                         std::to_string(model::ExecutionLimits::prefillTokenBudget) + " tokens");
+      result.prefillCheckpointTokens = tokens;
     } else if (option == "--cache-dir") {
       if (value.empty())
         throw UsageError("--cache-dir requires a directory");
@@ -235,6 +249,9 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv) {
   if (result.cacheHistorySpacingTokens != Cache::kSparseHistoryTokens && !result.maxCacheDisk.automatic &&
       !result.maxCacheDisk.bytes)
     throw UsageError("--cache-history-spacing requires an SSD cache, which MAX_CACHE_DISK_BYTES 0 turns off");
+  if ((result.cachePointSpacingTokens != WriteBehind::kMinimumTokens || result.cacheNewestPointFirst) &&
+      !result.persistentCache)
+    throw UsageError("--cache-point-spacing and --cache-first require --persistent-cache on");
   if (!result.cacheRoot.empty() && !result.persistentCache)
     throw UsageError("--cache-dir requires --persistent-cache on");
   requireModelRoot(argv[2], result);

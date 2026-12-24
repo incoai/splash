@@ -75,6 +75,7 @@ public:
   uint64_t bytesPerPage(kv::PageForm form) const noexcept override;
   metal::AllocationResult allocateExtent(uint32_t extent, kv::PageForm form) override;
   void releaseExtent(uint32_t extent) override;
+  [[nodiscard]] bool extentAllocated() const noexcept { return allocated_; }
   void copyPages(std::span<const kv::PageCopy> copies) override;
   void clearPages(std::span<const uint32_t> pages) override;
   [[nodiscard]] std::vector<std::span<std::byte>> pageSpans(uint32_t page) const { return model_.pageSpans(page); }

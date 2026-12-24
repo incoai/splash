@@ -82,6 +82,10 @@ struct EngineConfig final {
   SchedulerConfig scheduling;
   // The prefill checkpoint interval and the resource wait limit.
   uint32_t prefillCheckpointTokens = kPrefillCheckpointTokens;
+  // How far apart a persistent SSD cache copies a conversation's points ahead
+  // of need, and whether the newest of those due goes first (WriteBehind).
+  uint32_t cachePointSpacingTokens = WriteBehind::kMinimumTokens;
+  bool cacheNewestPointFirst = false;
   double resourceWaitTimeoutMilliseconds = kResourceWaitTimeoutMilliseconds;
   // The governor that admits the engine's memory and whose ledger holds
   // the requests' claims on it (ClaimHandle), which connectToGovernor sets.

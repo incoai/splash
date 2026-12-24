@@ -69,7 +69,9 @@ std::string resourceTimeoutMessage(metal::AllocationFailure failure) {
 
 Engine::Engine(EngineConfig config, Cache &cache, model::Model &model,
                EngineEventSink &events)
-    : config_(config), cache_(cache), writeBehind_(cache), model_(model), events_(events),
+    : config_(config), cache_(cache),
+      writeBehind_(cache, config_.cachePointSpacingTokens, config_.cacheNewestPointFirst), model_(model),
+      events_(events),
       scheduler_(config_.scheduling, model.commandLimits(), model) {
   if (!config_.maxContext || !config_.vocabularySize) {
     throw std::invalid_argument("context and vocabulary sizes must be positive");

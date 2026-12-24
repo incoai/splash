@@ -675,6 +675,11 @@ class LauncherTests(unittest.TestCase):
             "--lora",
             "--chat-template-file",
             "--reasoning-effort",
+            # When and in what order the SSD cache writes, for the command
+            # line alone.
+            "--cache-point-spacing",
+            "--cache-first",
+            "--prefill-checkpoints",
         }
         self.assertIn("--max-memory", flags)
         table = Path(launcher.__file__).resolve().parents[1] / (

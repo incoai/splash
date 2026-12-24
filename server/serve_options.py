@@ -38,6 +38,11 @@ _CONTEXT_UNITS = {"K": 1024, "M": 1000000}
 # (Cache::kSparseHistoryFloorTokens), as the engine reads it.
 DEFAULT_CACHE_HISTORY_SPACING = 8192
 MIN_CACHE_HISTORY_SPACING = 4096
+# The spacing --cache-point-spacing takes, by default its least
+# (WriteBehind::kMinimumTokens), and the rows of a prefill chunk
+# (ExecutionLimits::prefillTokenBudget), which --prefill-checkpoints counts in.
+DEFAULT_CACHE_POINT_SPACING = 2048
+PREFILL_CHUNK_TOKENS = 2048
 DEFAULT_MAX_REQUEST_BYTES = 128 * 1024 * 1024
 # The requests admitted at once unless --queue-size says otherwise: twice the
 # requests the engine runs, so that as many wait as run, and at least these.
@@ -133,6 +138,28 @@ def parse_cache_history_spacing(value):
             f"must be a token count from 4K up to {MAX_CONTEXT_TOKENS}, "
             "such as 8K or 16K (K = 1024 tokens)"
         )
+    return tokens
+
+
+def parse_cache_point_spacing(value):
+    """A token count with an optional _CONTEXT_UNITS suffix, from
+    DEFAULT_CACHE_POINT_SPACING up to MAX_CONTEXT_TOKENS."""
+    tokens = _token_count(value.strip().upper())
+    if not DEFAULT_CACHE_POINT_SPACING <= tokens <= MAX_CONTEXT_TOKENS:
+        raise argparse.ArgumentTypeError(
+            f"must be a token count from 2K up to {MAX_CONTEXT_TOKENS}, such as 4K"
+        )
+    return tokens
+
+
+def parse_prefill_checkpoints(value):
+    """0 for none, or whole prefill chunks of PREFILL_CHUNK_TOKENS as a token
+    count with an optional _CONTEXT_UNITS suffix."""
+    if value.strip() == "0":
+        return 0
+    tokens = _token_count(value.strip().upper())
+    if not 0 < tokens <= MAX_CONTEXT_TOKENS or tokens % PREFILL_CHUNK_TOKENS:
+        raise argparse.ArgumentTypeError("use 0 for none, or a multiple of 2K tokens")
     return tokens
 
 
@@ -922,6 +949,43 @@ SERVE_OPTIONS = (
         engine=EngineArgument("--cache-history-spacing"),
     ),
     ServeOption(
+        "--cache-point-spacing",
+        "cache",
+        dict(
+            type=parse_cache_point_spacing,
+            default=DEFAULT_CACHE_POINT_SPACING,
+            metavar="TOKENS",
+            help="how far a conversation goes on before --persistent-cache "
+            "writes its newest point, from 2K: a crash loses at most this much "
+            "of it, and a larger spacing writes fewer states (default: 2K)",
+        ),
+        engine=EngineArgument("--cache-point-spacing"),
+    ),
+    ServeOption(
+        "--cache-first",
+        "cache",
+        dict(
+            choices=("oldest", "newest"),
+            default="oldest",
+            help="which of the points due --persistent-cache writes first "
+            "(default: oldest)",
+        ),
+        engine=EngineArgument("--cache-first"),
+    ),
+    ServeOption(
+        "--prefill-checkpoints",
+        "cache",
+        dict(
+            type=parse_prefill_checkpoints,
+            default=None,
+            metavar="TOKENS",
+            help="how far apart reading a long prompt leaves states to resume "
+            "from, a multiple of 2K, or 0 for none (default: the model's, none "
+            "for NemoChonk and 4K for the others)",
+        ),
+        engine=EngineArgument("--prefill-checkpoints"),
+    ),
+    ServeOption(
         "--persistent-cache",
         "cache",
         dict(
@@ -1340,6 +1404,11 @@ def check_serve_arguments(parser, args):
         )
     if args.cache_dir is not None and not args.persistent_cache:
         parser.error("--cache-dir needs --persistent-cache")
+    if (
+        args.cache_point_spacing != DEFAULT_CACHE_POINT_SPACING
+        or args.cache_first != "oldest"
+    ) and not args.persistent_cache:
+        parser.error("--cache-point-spacing and --cache-first need --persistent-cache")
     if args.recalibrate_ane and args.disable_ane:
         parser.error(
             "--recalibrate-ane needs the Neural Engine --disable-ane turns off"

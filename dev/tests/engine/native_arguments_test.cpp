@@ -117,7 +117,14 @@ void testServerCommandLines(const char *path) {
       {"disk", [](NativeArguments &read) { read.maxCacheDisk = {.bytes = 5 * kGiB}; }},
       {"disk_writes", [](NativeArguments &read) { read.maxCacheDiskWritesBytes = 200 * kGiB; }},
       {"history_spacing", [](NativeArguments &read) { read.cacheHistorySpacingTokens = 16384; }},
-      {"persistent_auto", [](NativeArguments &read) { read.persistentCache = true; }},
+      {"points",
+       [](NativeArguments &read) {
+         read.persistentCache = read.cacheNewestPointFirst = true;
+         read.cachePointSpacingTokens = 8192;
+         read.prefillCheckpointTokens = 4096;
+       }},
+      {"points_default", [](NativeArguments &) {}},
+      {"persistent_auto",[](NativeArguments &read) { read.persistentCache = true; }},
       {"persistent",
        [](NativeArguments &read) {
          read.maxCacheDisk = {.bytes = 5 * kGiB};
@@ -229,6 +236,9 @@ void testServerCommandLines(const char *path) {
            read.maxCacheDisk.bytes == meant.maxCacheDisk.bytes &&
            read.maxCacheDiskWritesBytes == meant.maxCacheDiskWritesBytes &&
            read.cacheHistorySpacingTokens == meant.cacheHistorySpacingTokens &&
+           read.cachePointSpacingTokens == meant.cachePointSpacingTokens &&
+           read.cacheNewestPointFirst == meant.cacheNewestPointFirst &&
+           read.prefillCheckpointTokens == meant.prefillCheckpointTokens &&
            read.persistentCache == meant.persistentCache && read.cacheRoot == meant.cacheRoot &&
            read.kvFormat == meant.kvFormat && read.stateFormat == meant.stateFormat &&
            read.exactCachedStates == meant.exactCachedStates &&
@@ -390,7 +400,15 @@ void testRefusals() {
   for (const char *spill : {"never", "auto", ""})
     refuses({"auto", "auto", "--kv-spill", spill}, "--kv-spill requires always");
   refuses({"auto", "auto", "--kv-window-trim", "off"}, "unexpected argument --kv-window-trim");
-  refuses({"auto", "auto", "--persistent-cache", "yes"}, "--persistent-cache requires on or off");
+  refuses({"auto", "auto", "--persistent-cache", "on", "--cache-point-spacing", "2047"},
+          "--cache-point-spacing requires a token count of at least 2048");
+  refuses({"auto", "auto", "--persistent-cache", "on", "--cache-first", "deepest"},
+          "--cache-first requires oldest or newest");
+  refuses({"auto", "auto", "--cache-first", "newest"},
+          "--cache-point-spacing and --cache-first require --persistent-cache on");
+  refuses({"auto", "auto", "--prefill-checkpoints", "3000"},
+          "--prefill-checkpoints requires 0 or a multiple of 2048 tokens");
+  refuses({"auto", "auto", "--persistent-cache", "yes"},"--persistent-cache requires on or off");
   refuses({"auto", "auto", "0", "--persistent-cache", "on"},
           "--persistent-cache requires an SSD cache, which MAX_CACHE_DISK_BYTES 0 turns off");
   refuses({"auto", "auto", "5368709120", "--cache-dir", "/srv/cache"},

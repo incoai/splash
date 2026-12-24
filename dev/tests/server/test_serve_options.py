@@ -260,6 +260,35 @@ OPTIONS = {
             ["--cache-history-spacing=auto"],
         ],
     ),
+    "--cache-point-spacing": (
+        [
+            (["--cache-point-spacing=2K"], 2048),
+            (["--cache-point-spacing=8k", "--persistent-cache"], 8192),
+        ],
+        [
+            ["--cache-point-spacing=8K"],
+            ["--cache-point-spacing=1K", "--persistent-cache"],
+            ["--cache-point-spacing=auto", "--persistent-cache"],
+        ],
+    ),
+    "--cache-first": (
+        [
+            (["--cache-first=oldest"], "oldest"),
+            (["--cache-first=newest", "--persistent-cache"], "newest"),
+        ],
+        [["--cache-first=newest"], ["--cache-first=deepest", "--persistent-cache"]],
+    ),
+    "--prefill-checkpoints": (
+        [
+            (["--prefill-checkpoints=0"], 0),
+            (["--prefill-checkpoints=16K"], 16384),
+        ],
+        [
+            ["--prefill-checkpoints=3000"],
+            ["--prefill-checkpoints=-2048"],
+            ["--prefill-checkpoints=auto"],
+        ],
+    ),
     "--persistent-cache": (
         [
             (["--persistent-cache"], True),

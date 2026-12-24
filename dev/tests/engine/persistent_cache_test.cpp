@@ -1507,6 +1507,44 @@ void testPointsFallDueByProgress() {
           "the clean stop did not leave the newest point durable");
 }
 
+// A spacing of two strides writes half the states of a conversation that a stride writes.
+void testAWiderSpacingWritesFewerPoints() {
+  for (const uint32_t strides : {1u, 2u}) {
+    Process process(true, 8 * kStridePages);
+    WriteBehind writes(process.cache, strides * WriteBehind::kMinimumTokens);
+    std::vector<uint32_t> prompt;
+    for (uint64_t turn = 1; turn <= 8; ++turn) {
+      static_cast<void>(nextTurn(process, writes, prompt, turn, 0.0));
+      land(process, writes, 0.0);
+    }
+    require(writes.snapshot().durable == 4 / strides && resumedAfterRestart(process, prompt) == prompt.size(),
+            "the points written are not the spacing apart");
+  }
+}
+
+// Of two conversations' points due, the one published first is written first, or with the newest
+// first the other.
+void testTheFirstPointWrittenIsTheOneAskedFor() {
+  for (const bool newest : {false, true}) {
+    Process process(true, 8 * kStridePages);
+    WriteBehind writes(process.cache, WriteBehind::kMinimumTokens, newest);
+    std::vector<uint32_t> older, newer;
+    for (uint64_t turn = 1; turn <= 2; ++turn) static_cast<void>(nextTurn(process, writes, older, turn, 0.0));
+    for (uint64_t turn = 3; turn <= 4; ++turn) static_cast<void>(nextTurn(process, writes, newer, turn, 0.0));
+    for (int step = 0; step < 64 && !writes.snapshot().durable; ++step) {
+      static_cast<void>(writes.run(0.0, kCopiesDemanded, false));
+      if (writes.snapshot().durable) break;
+      process.tier.complete();
+      static_cast<void>(process.cache.pollTransfers());
+    }
+    require(resumedAfterRestart(process, newest ? newer : older) == WriteBehind::kMinimumTokens &&
+                !resumedAfterRestart(process, newest ? older : newer),
+            "another point was written first");
+    land(process, writes, 0.0);
+    require(resumedAfterRestart(process, newer) && resumedAfterRestart(process, older), "a point due was left out");
+  }
+}
+
 // A crash keeps a conversation's durable point within a stride of its newest however quick its
 // turns: eight turns of half a stride 2 s apart, the process killed right after the last, 15 s
 // after it, or stopped cleanly, and with turns 12 s apart.
@@ -3163,6 +3201,8 @@ int main() {
     testCopiesWaitForWritesNeededNow();
     testTemporaryCopiesTakeOnlyFreeRoom();
     testPointsFallDueByProgress();
+    testAWiderSpacingWritesFewerPoints();
+    testTheFirstPointWrittenIsTheOneAskedFor();
     testACrashLosesAtMostAStride();
     testAFullQuotaKeepsTheOtherConversationsPrefix();
     testTurnsThroughAFullQuotaWriteEachPageOnce();

@@ -157,6 +157,7 @@ void printUsage(std::string_view executable) {
       " [--decode-gap MS] [--gpu-share PERCENT]"
       " [--max-image-patches PATCHES] [--max-video-bytes BYTES] [--persistent-cache on|off] [--cache-dir DIRECTORY]"
       " [--max-cache-disk-writes BYTES] [--cache-history-spacing TOKENS]"
+      " [--cache-point-spacing TOKENS] [--cache-first oldest|newest] [--prefill-checkpoints TOKENS]"
       " [--idle-release SECONDS|off] [--idle-sleep prevent|allow] [--ane on|off]"
       " [--activations auto|bf16] [--weights original|auto] [--relaunch-context TOKENS]"
       " [--ple-memory BYTES|auto|off] [--ple-file-cache on|off|auto]"
@@ -256,6 +257,11 @@ bootstrapConfig(const engine::NativeArguments &arguments) {
   config.resources.lanes = arguments.lanes;
   config.resources.int8Activations = arguments.int8Activations;
   config.resources.weights = arguments.weights;
+  config.nativeLoop.engine.cachePointSpacingTokens = arguments.cachePointSpacingTokens;
+  config.nativeLoop.engine.cacheNewestPointFirst = arguments.cacheNewestPointFirst;
+  // The resident target's prompts leave no states on the way unless asked to.
+  config.nativeLoop.engine.prefillCheckpointTokens =
+      arguments.prefillCheckpointTokens.value_or(arguments.residentTarget ? 0 : engine::kPrefillCheckpointTokens);
   config.nativeLoop.engine.maxContext = arguments.maxContext;
   config.nativeLoop.engine.scheduling.decodeShare = arguments.decodeShare;
   config.nativeLoop.engine.scheduling.decodeGapMilliseconds = arguments.decodeGapMilliseconds;
@@ -406,7 +412,6 @@ int serveResident(engine::RuntimeBootstrapConfig config, engine::FdTransport &tr
   for (model::ElasticPool *elastic : target->pools()) governor.ledger().addPool(*elastic);
   ResidentCache resident(resources, *target, readers);
   config.nativeLoop.engineFailed = [&] { resident.engineFailed(); };
-  core.prefillCheckpointTokens = 0;
   core.vocabularySize = ResidentModel::vocabulary;
   core.weights = WeightResidencyConfig{&target->weightMemory(), admit, resources.idleReleaseSeconds * 1000};
   connectToGovernor(core, governor);
