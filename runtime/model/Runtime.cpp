@@ -24,6 +24,7 @@
 
 #include "metal/CommandGraph.hpp"
 #include "ops/AneFfn.hpp"
+#include "ops/AneAttention.hpp"
 #include "ops/CpuPrefill.hpp"
 #include "ops/BlockIndexer.hpp"
 #include "ops/Linear.hpp"
@@ -944,6 +945,22 @@ struct Runtime::Impl {
       logLine("CPU prefill split: the performance cores take ", std::fixed, std::setprecision(2), value.cpuPrefillShare,
               " of the attention input projections in chunks of ", ops::CpuPrefill::kMinimumRows, " rows or more; ",
               targetModel->cpuPrefill()->bytes() / 1'000'000, " MB of weights and rows of its own (--cpu-prefill off turns it off).");
+    }
+    if (value.aneAttention) {
+      const kv::Layout &layout = geometry.target.kvLayout;
+      if (!layout.hasBaseView() || !ops::AneAttention::supports(layout.baseView()))
+        throw std::invalid_argument("--ane-attention shares a Gemma 4 26B-A4B target's full layers over INT8 K/V alone");
+      try {
+        auto split = std::make_shared<ops::AneAttention>(backend);
+        logLine("Neural Engine attention split: pieces of ", ANE_ATTENTION_PIECE_TOKENS, " history tokens, ",
+                std::fixed, std::setprecision(1), split->pieceMilliseconds(ops::AneAttention::kMaximumRows),
+                " ms each for a chunk of ", ops::AneAttention::kMaximumRows, " rows; ", split->bytes() / 1'000'000,
+                " MB of surfaces (--ane-attention off turns it off).");
+        targetModel->takeAneAttention(std::move(split));
+      } catch (const std::runtime_error &error) {
+        logWarning("Neural Engine attention split not started (", error.what(),
+                   "); the GPU runs the prefill attention alone.");
+      }
     }
     prefillArena =std::make_unique<PrefillArena>(backend, geometry, operators);
     decodeArena = std::make_unique<DecodeArena>(backend, geometry, operators);
@@ -2893,6 +2910,23 @@ struct Runtime::Impl {
     return InitialSelection{&entry, lane, !scoring};
   }
 
+  // Starts encoding a prefill command that the Neural Engine shares, and
+  // submits it with its evaluations.
+  void beginSplits(std::span<const ModelBatchItem> items) {
+    if (aneFfn) {
+      uint32_t rows = 0;
+      for (const ModelBatchItem &item : items) rows += item.tokenCount;
+      aneFfn->begin(aneFfn->steps(rows));
+    }
+    if (ops::AneAttention *attention = targetModel->aneAttention()) attention->begin();
+  }
+  metal::CommandTicket submitSplits(const CommandGraph &graph, metal::CommandCompletion completion) {
+    metal::CommandTicket ticket = aneFfn ? aneFfn->commit(graph, std::move(completion))
+                                         : backend.submitCommandAsync(graph.command(), std::move(completion));
+    if (ops::AneAttention *attention = targetModel->aneAttention()) attention->commit();
+    return ticket;
+  }
+
   // A prefill command (preparePrefill), or the pass of it that runs
   // `layers` (BatchPlan::passes): with the first layer, a restored lane's
   // draft rings (DFlash2) first and each chunk's RoPE tables, embedding and
@@ -4801,13 +4835,9 @@ Runtime::prefillAsync(const BatchPlan &plan,
   for (uint32_t lane = 0; begins && lane < items.size(); ++lane)
     impl_->request(items[lane].requestId).unreadableBlocks.clear();
   CommandGraph graph = impl_->newGraph(Impl::GraphSite::Prefill);
-  if (impl_->aneFfn) {
-    for (uint32_t lane = 0; lane < items.size(); ++lane)
-      draws[lane] = impl_->request(items[lane].requestId).rngCounter;
-    uint32_t rows = 0;
-    for (const ModelBatchItem &item : items) rows += item.tokenCount;
-    impl_->aneFfn->begin(impl_->aneFfn->steps(rows));
-  }
+  for (uint32_t lane = 0; lane < items.size(); ++lane)
+    draws[lane] = impl_->request(items[lane].requestId).rngCounter;
+  impl_->beginSplits(items);
   const std::shared_ptr<SpilledKvReads> reads = impl_->prefillReads(items, layers);
   CommandGraph encodes;
   auto outputs = impl_->encodePrefillGraph(graph, encodes, items, entries, *reads, layers);
@@ -4845,18 +4875,26 @@ Runtime::prefillAsync(const BatchPlan &plan,
     // the first run could not read. The first ticket was released before
     // this completion runs (DeferredMetalTicket::wait), so the backend takes
     // the rerun's command, whose time counts in the chunk's.
-    if (impl->aneFfn && !impl->aneFfn->finish(timing)) {
+    // The Neural Engine's share of the attention (ops::AneAttention) fails
+    // and stops the same way, apart from the FFN's: a rerun after either
+    // still runs the other's, and each stops at most once.
+    ops::AneAttention *const attention = impl->targetModel->aneAttention();
+    CommandTiming ran = timing;
+    while (true) {
+      const bool ffn = !impl->aneFfn || impl->aneFfn->finish(ran), attended = !attention || attention->finish();
+      if (ffn && attended) break;
       for (uint32_t lane = 0; lane < items.size(); ++lane)
         entries[lane]->rngCounter = draws[lane];
       reads->end();
       CommandGraph again, encodes;
+      impl->beginSplits(items);
       // A GPU-only rerun can partition the rows differently. Its final
       // row and capture spans replace the split's along with the values.
       outputs = impl->encodePrefillGraph(again, encodes, items, entries, *reads, layers);
-      const CommandTiming rerun = impl->backend.submitCommandAsync(again.command()).wait();
-      timing.gpuSeconds += rerun.gpuSeconds;
-      timing.wallSeconds += rerun.wallSeconds;
-      ++impl->counters.aneFfnReruns;
+      ran = impl->submitSplits(again, {}).wait();
+      timing.gpuSeconds += ran.gpuSeconds;
+      timing.wallSeconds += ran.wallSeconds;
+      if (!ffn) ++impl->counters.aneFfnReruns;
     }
     reads->end();
     std::vector<std::vector<uint64_t>> unreadable = Impl::unreadableBlocks(*reads, items.size());
@@ -5034,8 +5072,7 @@ Runtime::prefillAsync(const BatchPlan &plan,
   };
   const auto submit = [impl, graph = std::make_shared<CommandGraph>(std::move(graph)),
                        completion](const CommandTiming &) {
-    return impl->aneFfn ? impl->aneFfn->commit(*graph, completion)
-                        : impl->backend.submitCommandAsync(graph->command(), completion);
+    return impl->submitSplits(*graph, completion);
   };
   std::array<PrefillLane, kLaneCount> lanes{};
   for (uint32_t lane = 0; lane < items.size(); ++lane)
@@ -6305,6 +6342,10 @@ HeadDraftCounts RuntimeInstrumentation::headTotals(const Runtime &runtime) { ret
 
 ops::CpuPrefill *RuntimeInstrumentation::cpuPrefill(const Runtime &runtime) {
   return runtime.impl_->targetModel->cpuPrefill();
+}
+
+ops::AneAttention *RuntimeInstrumentation::aneAttention(const Runtime &runtime) {
+  return runtime.impl_->targetModel->aneAttention();
 }
 
 void RuntimeInstrumentation::planBlocks(Runtime &runtime, bool enabled) { runtime.impl_->blockPlans = enabled; }

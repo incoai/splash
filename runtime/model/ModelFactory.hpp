@@ -180,6 +180,8 @@ struct RuntimeContext final {
   std::string buildId{};
   // The CPU's share of the prompt chunks' attention input projections (ops::CpuPrefill); 0: none.
   double cpuPrefillShare = 0.0;
+  // Whether the Neural Engine shares the full layers' attention of long prompts (ops::AneAttention).
+  bool aneAttention = false;
 };
 
 // What the step costs a start's decode warmups measure follow

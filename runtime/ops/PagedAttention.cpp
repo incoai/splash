@@ -690,7 +690,10 @@ PreparedInput PagedAttention::addAttention(metal::CommandGraph &graph, const Att
                                            std::span<const kv::ChunkedPrefillParams> sequences,
                                            const LaneTable &pageTables, std::span<const AttentionHistory> histories,
                                            const AttentionRows &rows, const AttentionOutputRows &output,
-                                           metal::MetalBuffer sinks) {
+                                           metal::MetalBuffer sinks, const AttentionJoin *join) {
+  if (join && (sequences.size() != 1 || plan.sparse || plan.chunk || plan.sinks || plan.stepSplits() ||
+               output.output == AttentionOutput::Last))
+    throw std::invalid_argument("an attention join takes every row of one sequence in dense tiles");
   const CommandRows command = commandRows(sequences, plan.layout);
   const std::span<const AttentionPlan::Sequence> planned = plan.sequences();
   if (planned.size() != sequences.size() || histories.size() != sequences.size())
@@ -743,7 +746,8 @@ PreparedInput PagedAttention::addAttention(metal::CommandGraph &graph, const Att
   const metal::MetalBuffer &tableInput = table ? output.scratch.input : output.hidden;
   const metal::MetalBuffer &tableSums = table ? output.scratch.sums : output.hidden;
   const std::string reducePipeline =
-      std::string(plan.reducePipeline()) + tableSuffix(table ? output.input : LinearInput::Plain);
+      std::string(plan.reducePipeline()) + (join ? join->suffix : std::string{}) +
+      tableSuffix(table ? output.input : LinearInput::Plain);
   const AttentionWorkspace workspace = plan.workspace();
   requireBytes(partials, workspace.partialsBytes, "attention partials");
   requireBytes(statistics, workspace.statisticsBytes, "attention statistics");
@@ -830,8 +834,13 @@ PreparedInput PagedAttention::addAttention(metal::CommandGraph &graph, const Att
     graph.add(splitPipeline, std::move(split), params, plan.splitGroups(dispatch), threads);
     if (!plan.sparse) graph.alsoBind(listed);
     graph.addresses(pageTables);
+    if (join) {
+      join->before(graph);
+      for (const metal::MetalBuffer &buffer : join->buffers) reduce.push_back(buffer);
+    }
     graph.add(reducePipeline, std::move(reduce), params, plan.reduceGroups(dispatch), headThreads(plan.layout));
     if (!plan.sparse) graph.alsoBind(listed);
+    if (join) graph.alsoBind(join->params);
     return slot;
   };
   if (plan.stepSplits()) {

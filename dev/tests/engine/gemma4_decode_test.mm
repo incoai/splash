@@ -64,6 +64,7 @@
 #include "model/RuntimeInstrumentation.hpp"
 #include "model/SafetensorsCheckpoint.hpp"
 #include "ops/AneFfn.hpp"
+#include "ops/AneAttention.hpp"
 #include "ops/CpuPrefill.hpp"
 #include "ops/Organ.hpp"
 #include "ops/PageStorage.hpp"
@@ -249,7 +250,8 @@ public:
                    const std::string &name = "", std::filesystem::path keepList = {},
                    std::filesystem::path outputKeepList = {}, const model::Gemma4Layout &target = Harness::layout(),
                    uint32_t experts = 0, bool mass = false, Bits bits = fourBits,
-                   std::vector<std::filesystem::path> organs = {}, std::vector<std::filesystem::path> observed = {})
+                   std::vector<std::filesystem::path> organs = {}, std::vector<std::filesystem::path> observed = {},
+                   kv::Format format = kv::Format::BFloat16, uint32_t laneTokens = kLaneTokens)
       : bits_(std::move(bits)), organs_(std::move(organs)), observed_(std::move(observed)), drafter_(std::move(drafter)), bfloat16_(bfloat16), keepList_(std::move(keepList)),
         outputKeepList_(std::move(outputKeepList)), experts_(experts), mass_(mass), layout_(target),
         root_(std::filesystem::temp_directory_path() /
@@ -257,9 +259,9 @@ public:
         backend_(metallib), model_(load()), operators_(backend_.capabilities(), ops::Int8Activations::Off),
         governor_(backend_, backend_.capabilities().recommendedMaxWorkingSetBytes, 1, 1, queryHostMemory, 0),
         claim_(governor_, governor_.ledger().open({.cls = ClaimClass::Floor})) {
-    const kv::Layout layout = model_.targetKvLayout(kv::Format::BFloat16);
+    const kv::Layout layout = model_.targetKvLayout(format);
     const uint32_t extent = layout.maximumExtentPages();
-    lanePages_ = kLaneTokens / kv::kPageTokens;
+    lanePages_ = laneTokens / kv::kPageTokens;
     // Each block's window unit lies past every lane's base pages, and the
     // storage holds a start's runway, whose warmups lay their own pages.
     const uint32_t stride = kLanes * lanePages_;
@@ -318,10 +320,11 @@ public:
   // under --verify-rows auto or all.
   [[nodiscard]] std::unique_ptr<model::Runtime> runtime(model::VerifyRows verifyRows = model::VerifyRows::Auto,
                                                         const std::optional<std::string> &costs = {},
-                                                        double cpuPrefillShare = 0.0) {
+                                                        double cpuPrefillShare = 0.0, bool aneAttention = false) {
     model::RuntimeContext context{backend_, model_, *pages_, *states_, operators_};
     context.verifyRows = verifyRows;
     context.cpuPrefillShare = cpuPrefillShare;
+    context.aneAttention = aneAttention;
     context.recallStepCosts = [costs](uint32_t lanes) { return lanes == 1 ? costs : std::nullopt; };
     return std::make_unique<model::Runtime>(context);
   }
@@ -491,6 +494,65 @@ public:
     std::vector<float> row(logits.begin(), logits.begin() + layout_.vocabularySize);
     executor.end(request.id);
     return row;
+  }
+
+  // The logits of the prompts' last rows, a lane each, prefilled in `commands`, each of the lanes' next rows it names,
+  // from each prompt's start or, of lane 0, from `resume` at the tokens it holds, whose K/V its pages keep. With
+  // `captured`, the state at the end of lane 0's first command.
+  using Commands = std::vector<std::vector<std::pair<uint32_t, uint32_t>>>;
+  struct Kept final {
+    uint32_t tokens;
+    std::shared_ptr<const CompositeState> state;
+  };
+  std::vector<std::vector<float>> commandLogits(model::Runtime &executor,
+                                                const std::vector<std::vector<uint32_t>> &prompts,
+                                                const Commands &commands, const Kept &resume = {},
+                                                Kept *captured = nullptr) {
+    std::vector<uint64_t> ids(prompts.size());
+    std::vector<uint32_t> positions(prompts.size());
+    std::vector<std::vector<uint32_t>> tables(prompts.size());
+    std::vector<std::vector<float>> rows(prompts.size());
+    for (uint32_t lane = 0; lane < prompts.size(); ++lane) {
+      EngineRequest request;
+      request.id = ids[lane] = ++id_;
+      request.prompt = prompts[lane];
+      request.maxNewTokens = 1;
+      request.flags = RequestIgnoreEndOfSequence;
+      executor.beginColdRequest(request.modelView(), lane);
+      tables[lane].resize(lanePages_);
+      std::iota(tables[lane].begin(), tables[lane].end(), lane * lanePages_);
+      if (lane || !resume.state) continue;
+      positions[0] = resume.tokens;
+      require(!executor.beginRestore(ids[0], resume.tokens, resume.state, true, {}), "a RAM restore returned a read");
+      executor.setDraftContextPlan(ids[0], planDraftContext(resume.tokens, uint32_t(prompts[0].size()), {}));
+    }
+    for (const auto &command : commands) {
+      BatchPlan plan{.kind = WorkKind::Prefill, .decodeStage = DecodeStage::Regular};
+      std::vector<ModelBatchItem> items;
+      for (const auto &[lane, count] : command) {
+        plan.items.push_back({ids[lane], count, positions[lane]});
+        items.push_back(windowed(ModelBatchItem{ids[lane], positions[lane], count, tables[lane], 1}));
+        items.back().inputTokens = std::span(prompts[lane]).subspan(positions[lane], count);
+        positions[lane] += count;
+      }
+      const bool captures = captured && !captured->state && command.front().first == 0;
+      if (captures) {
+        metal::AllocationFailure refusal;
+        items.front().stateCaptures.push_back({positions[0], executor.reserveState(ids[0], positions[0], refusal)});
+        require(items.front().stateCaptures.back().reservation != nullptr, "a state's buffers were refused");
+      }
+      const std::vector<ModelStepResult> prefilled = executor.prefill(plan, items);
+      for (uint32_t index = 0; index < command.size(); ++index) {
+        require(prefilled.at(index).failure.empty(), "a chunk's prefill failed: " + prefilled[index].failure);
+        const uint32_t lane = command[index].first;
+        if (positions[lane] != prompts[lane].size()) continue;
+        const std::span<const float> logits = model::RuntimeInstrumentation::lastLogits(executor, index);
+        rows[lane].assign(logits.begin(), logits.begin() + layout_.vocabularySize);
+      }
+      if (captures) *captured = {positions[0], prefilled.front().capturedStates.at(0)};
+    }
+    for (const uint64_t id : ids) executor.end(id);
+    return rows;
   }
 
   // The logits of two cold prompts' last rows, a lane each, prefilled in one command of both.
@@ -2470,6 +2532,153 @@ int runCpuPrefill(const char *metallib) {
   return failures;
 }
 
+// --ane-attention (ops::AneAttention) in whole prefills over INT8 K/V, on a target of five layers whose second and
+// fourth attend the whole history, alone and beside the Neural Engine's dense FFN:
+// - prompts of 5,145 to 18,433 tokens in chunks on and off the edges of the pieces, a prompt resumed from a state and
+//   two prompts whose chunks alternate: the K/V of the layer after the first shared attention lies within
+//   kAttentionKvError of the GPU alone's, the logits are finite, their distance printed, not bounded (runAneDense);
+// - two prompts in one command, and a chunk of fewer rows than the split takes, are the GPU alone's bits;
+// - a failed evaluation runs its command again: the bits of the GPU alone (or beside the dense FFN), which every later
+//   prompt keeps.
+constexpr double kAttentionKvError = 0.05;
+int runAneAttention(const char *metallib) {
+  int failures = 0;
+  const auto fail = [&](const std::string &message) {
+    std::printf("FAILED: ane attention %s\n", message.c_str());
+    ++failures;
+  };
+  model::Gemma4Layout shaped = Harness::layout();
+  shaped.nativeContextTokens = 32768;
+  shaped.layers = 5;
+  shaped.slidingLayers = 0b10101;
+  shaped.hiddenSize = 2816;
+  shaped.intermediateSize = 2112;
+  constexpr uint32_t kLane = 18 * 1024 + 512;
+  Harness harness(metallib, {}, false, "-ane-attention", {}, {}, shaped, 0, false, aneDenseBits, {}, {},
+                  kv::Format::Int8, kLane);
+  const engine::AneFfnModel whole = engine::aneFfnModel(harness.backend(), harness.model(), harness.operators(),
+                                                        kv::Format::Int8, "test", {}, true, false);
+  const std::unique_ptr<ops::AneFfn> dense =
+      whole.prepare({whole.units, 0, true, false}, {ops::AneFfn::kLeastWholeRows, 0}, false).split;
+  const auto distance = [&](const std::string &what, const std::vector<float> &expected, const std::vector<float> &got) {
+    double difference = 0.0, magnitude = 0.0;
+    for (size_t i = 0; i < expected.size(); ++i) {
+      if (!std::isfinite(got.at(i))) {
+        fail(what + ": not finite");
+        return 1.0;
+      }
+      difference += (double(got[i]) - expected[i]) * (double(got[i]) - expected[i]);
+      magnitude += double(expected[i]) * expected[i];
+    }
+    return std::sqrt(difference / magnitude);
+  };
+  // Lane 0's keys of layer 2 over its last window, each code times its token's scale.
+  const auto kv = [&](uint32_t tokens) {
+    std::vector<float> values;
+    for (uint32_t position = (tokens - kWindow / 2) / kv::kPageTokens * kv::kPageTokens; position < tokens;
+         position += kv::kPageTokens) {
+      const auto spans = harness.pages().layerSpans(harness.lanePage(2, position), 2);
+      for (uint32_t row = 0; row < 8 * kv::kPageTokens; ++row) {
+        if (position + row % kv::kPageTokens >= tokens) continue;
+        float scale = 0.0F;
+        std::memcpy(&scale, spans[SPLASH_KV_KEY_SCALES].data() + row * sizeof scale, sizeof scale);
+        for (uint32_t d = 0; d < 256; ++d)
+          values.push_back(scale * float(int8_t(spans[SPLASH_KV_KEYS][uint64_t{row} * 256 + d])));
+      }
+    }
+    return values;
+  };
+  const auto chunks = [](uint32_t tokens, uint32_t first, uint32_t rows, uint32_t from = 0) {
+    Harness::Commands commands;
+    for (uint32_t at = from, count = first; at < tokens; at += count, count = rows)
+      commands.push_back({{0U, count = std::min(count, tokens - at)}});
+    return commands;
+  };
+  for (const bool beside : {false, true}) {
+    const std::string name = beside ? "beside the dense FFN" : "alone";
+    const std::unique_ptr<model::Runtime> gpu = harness.runtime(),
+                                          ane = harness.runtime(model::VerifyRows::Auto, {}, 0.0, true);
+    if (beside) gpu->setAneFfn(dense.get()), ane->setAneFfn(dense.get());
+    ops::AneAttention *const own = model::RuntimeInstrumentation::aneAttention(*ane);
+    if (!own || model::RuntimeInstrumentation::aneAttention(*gpu)) {
+      fail(name + ": the runtime asked for the split alone has it");
+      return failures;
+    }
+    // `pieces`: the evaluations the prompt's commands take; 0: the GPU's bits.
+    const auto check = [&](const std::string &what, const std::vector<std::vector<uint32_t>> &prompts,
+                           const Harness::Commands &commands, uint64_t pieces, const Harness::Kept &resume = {}) {
+      const auto expected = harness.commandLogits(*gpu, prompts, commands, resume);
+      const std::vector<float> gpuKv = kv(uint32_t(prompts[0].size()));
+      const uint64_t before = own->served().pieces;
+      const auto got = harness.commandLogits(*ane, prompts, commands, resume);
+      const std::vector<float> aneKv = kv(uint32_t(prompts[0].size()));
+      const uint64_t took = own->served().pieces - before;
+      const double kvError = distance(what, gpuKv, aneKv);
+      std::string logits;
+      for (size_t lane = 0; lane < got.size(); ++lane)
+        logits += (lane ? " and " : "") + std::to_string(100.0 * distance(what, expected[lane], got[lane])) + "%";
+      std::printf("gemma4-decode ane attention %s, %s: %llu pieces, layer 2 K %.3f%%, logits %s relative RMS\n",
+                  name.c_str(), what.c_str(), static_cast<unsigned long long>(took), 100.0 * kvError, logits.c_str());
+      if (took != pieces) fail(name + ", " + what + ": not the pieces its histories hold");
+      if (!pieces && (got != expected || gpuKv != aneKv)) fail(name + ", " + what + ": not the GPU's bits");
+      if (!(kvError <= kAttentionKvError)) fail(name + ", " + what + ": K/V " + std::to_string(kvError));
+    };
+    const auto prompt = [&](uint32_t tokens, uint32_t seed) {
+      return std::vector<std::vector<uint32_t>>{novel(tokens, harness.vocabulary(), seed)};
+    };
+    // The seeded model's own measure: the GPU alone's distance from itself with the chunks cut elsewhere, whose
+    // attention parts by its rounding alone.
+    for (const uint32_t tokens : {6144U, 18433U}) {
+      const auto whole = harness.commandLogits(*gpu, prompt(tokens, 2), chunks(tokens, 2048, 2048));
+      const std::vector<float> wholeKv = kv(tokens);
+      const auto cut = harness.commandLogits(*gpu, prompt(tokens, 2), chunks(tokens, 1500, 2048));
+      std::printf("gemma4-decode ane attention %s, control: the GPU alone in other chunks of %u tokens: layer 2 K "
+                  "%.3f%%, logits %.3f%% relative RMS\n",
+                  name.c_str(), tokens, 100.0 * distance("control", wholeKv, kv(tokens)),
+                  100.0 * distance("control", whole[0], cut[0]));
+    }
+    own->force(4);
+    // Two layers, a piece each for the chunk after 4,121 tokens.
+    check("5145 tokens in chunks of 1024 after 25", prompt(5145, 1), chunks(5145, 25, 1024), 2);
+    check("6144 tokens in chunks of 2048", prompt(6144, 2), chunks(6144, 2048, 2048), 2);
+    check("18433 tokens in chunks of 2048", prompt(18433, 3), chunks(18433, 2048, 2048), 2 * (2 * (1 + 2 + 3) + 4));
+    check("10000 tokens in chunks of 1391", prompt(10000, 4), chunks(10000, 1391, 1391), 2 * (1 + 1 + 1 + 2));
+    {
+      Harness::Kept kept{};
+      const auto tokens = prompt(9000, 5);
+      const std::vector<std::vector<uint32_t>> head{std::vector(tokens[0].begin(), tokens[0].begin() + 2048)};
+      static_cast<void>(harness.commandLogits(*gpu, head, chunks(2048, 2048, 2048), {}, &kept));
+      check("9000 tokens resumed at 2048", tokens, chunks(9000, 1100, 2048, 2048), 2 * (1 + 1), kept);
+    }
+    {
+      std::vector<std::vector<uint32_t>> two{prompt(8192, 6)[0], prompt(7000, 7)[0]};
+      check("two prompts whose chunks alternate", two,
+            {{{0, 2048}}, {{1, 2048}}, {{0, 2048}}, {{1, 2048}}, {{0, 2048}}, {{1, 1500}}, {{0, 2048}}, {{1, 1404}}},
+            2 * (2 + 2));
+      check("two prompts in one command", {prompt(5120, 8)[0], prompt(5120, 9)[0]},
+            {{{0, 1024}, {1, 1024}}, {{0, 1024}, {1, 1024}}, {{0, 1024}, {1, 1024}}, {{0, 1024}, {1, 1024}},
+             {{0, 1024}, {1, 1024}}}, 0);
+    }
+    check("5000 tokens in chunks of 1000", prompt(5000, 10), chunks(5000, 1000, 1000), 0);
+    // The pieces the rates give: any, the first one chosen before the GPU's rate is known.
+    own->force({});
+    const uint64_t before = own->served().pieces;
+    static_cast<void>(harness.commandLogits(*ane, prompt(18433, 3), chunks(18433, 2048, 2048)));
+    std::printf("gemma4-decode ane attention %s, by the rates: %llu pieces, %.1f ms a piece, %.2f us a token of 2048 "
+                "rows on the GPU\n",
+                name.c_str(), static_cast<unsigned long long>(own->served().pieces - before),
+                own->pieceMilliseconds(2048), 2048e3 * own->tokenMilliseconds());
+    own->force(4);
+    if (own->retired()) fail(name + ": stopped: " + own->reason());
+    own->failNext();
+    check("a failed evaluation", prompt(8192, 11), chunks(8192, 2048, 2048), 0);
+    if (!own->retired()) fail(name + ": a failed evaluation did not stop the split");
+    if (dense->retired()) fail(name + ": a failed evaluation stopped the dense FFN's split");
+    check("a stopped split", prompt(8192, 12), chunks(8192, 2048, 2048), 0);
+  }
+  return failures;
+}
+
 // --ane-dense-ffn's start on Gemma 4 26B-A4B's own geometry and quantization layout (seeded values): its 30
 // layers (full attention every sixth from 5), hidden 2816, dense intermediate 2112, gate and up af6g64 and down
 // af8g64 (the oQ3e checkpoint's config.json), through the engine's model of the split (engine::aneFfnModel) as a
@@ -3187,8 +3396,10 @@ int main(int argc, char **argv) {
     try {
       const std::string_view only = argc == 3 ? argv[2] : "";
       if (argc != 2 && only != "mtp" && only != "keep" && only != "rows" && only != "experts" && only != "digest" &&
-          only != "ane" && only != "ane-startup" && only != "cpu" && only != "organs" && only != "dump") {
-        std::cerr << "usage: gemma4-decode METALLIB [mtp|keep|rows|experts|organs|dump|digest|ane|ane-startup|cpu]\n";
+          only != "ane" && only != "ane-startup" && only != "ane-attention" && only != "cpu" && only != "organs" &&
+          only != "dump") {
+        std::cerr << "usage: gemma4-decode METALLIB "
+                     "[mtp|keep|rows|experts|organs|dump|digest|ane|ane-startup|ane-attention|cpu]\n";
         return 2;
       }
       if (only == "ane-startup") {
@@ -3201,6 +3412,11 @@ int main(int argc, char **argv) {
         const int ane = runAneDense(argv[1], false) + runAneDense(argv[1], true);
         std::printf("gemma4-decode ane dense FFN: %d failures\n", ane);
         return ane ? 1 : 0;
+      }
+      if (only == "ane-attention") {
+        const int attention = runAneAttention(argv[1]);
+        std::printf("gemma4-decode ane attention: %d failures\n", attention);
+        return attention ? 1 : 0;
       }
       // The CPU's share of the prefill, beside the Neural Engine too.
       if (only == "cpu") {

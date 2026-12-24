@@ -1,6 +1,7 @@
 #pragma once
 
 #include "metal/CommandGraph.hpp"
+#include "metal/abi/AneAttention.h"
 #include "metal/abi/ExecutionGeometry.h"
 #include "metal/abi/PagedAttention.h"
 #include "metal/abi/VerifyTree.h"
@@ -13,6 +14,7 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <span>
 #include <string>
@@ -227,6 +229,17 @@ struct AttentionOutputRows final {
   AttentionOutput output = AttentionOutput::Every;
   LinearScratch scratch{};
   LinearInput input = LinearInput::Plain;
+};
+
+// What another agent computed of a layer's attention, beside the GPU's splits
+// of one sequence's dense tiles (ops::AneAttention): `before` runs between the
+// split and the reduce, which is the plan's kernel named with `suffix`, binds
+// `buffers` after its own and `params` last.
+struct AttentionJoin final {
+  std::string suffix;
+  metal::BufferList buffers;
+  AneAttentionJoinParams params{};
+  std::function<void(metal::CommandGraph &)> before;
 };
 
 // Whether a decode step of `lanes` lanes whose KV is read as `reads` leaves
@@ -490,13 +503,16 @@ public:
   // per query head, for a plan whose reduce adds them (its `sinks`). With rows'
   // tree, each sequence is a decode lane's block of at most 32 rows whose rows
   // attend their paths (SplashAttentionParams::trees). An output of each
-  // sequence's last row takes the plan of its last tiles (lastTiles).
+  // sequence's last row takes the plan of its last tiles (lastTiles). `join`
+  // adds another agent's part of one sequence's history to the reduce of a
+  // dense plan in tiles.
   static PreparedInput addAttention(metal::CommandGraph &graph, const AttentionPlan &plan,
                                     metal::MetalBuffer queries, const metal::MetalBuffer &partials,
                                     const metal::MetalBuffer &statistics,
                                     std::span<const kv::ChunkedPrefillParams> sequences, const LaneTable &pageTables,
                                     std::span<const AttentionHistory> histories, const AttentionRows &rows,
-                                    const AttentionOutputRows &output, metal::MetalBuffer sinks = {});
+                                    const AttentionOutputRows &output, metal::MetalBuffer sinks = {},
+                                    const AttentionJoin *join = nullptr);
   // One dispatch of the block lists of up to a batch of sequences of a
   // command's rows (`rows`, whose tree it does not read), whose block masks
   // are rows of `mask`, one a packed row, `maskWords` words each

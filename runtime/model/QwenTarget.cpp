@@ -5,6 +5,7 @@
 #include "model/Qwen3_8.hpp"
 #include "model/WeightStore.hpp"
 #include "ops/AneFfn.hpp"
+#include "ops/AneAttention.hpp"
 #include "ops/CpuPrefill.hpp"
 #include "ops/Embedding.hpp"
 #include "ops/Gemma4Ffn.hpp"
@@ -476,12 +477,41 @@ void QwenTarget::addPrefillMixer(PrefillStep &step, const QwenAttentionWeights &
   const ops::LinearPlan outputPlan =
       linear.plan(mixer.outputProjection, step.outputRows(),
                   output.residual ? ops::LinearEpilogue::Residual : ops::LinearEpilogue::None, nullptr, step.rows);
-  const ops::PreparedInput hidden = ops::PagedAttention::addAttention(
-      step.graph, lastRows ? ops::PagedAttention::lastTiles(plan) : plan, b.fullQueries, b.attentionPartials,
-      b.attentionStatistics, sequences, historyTables, histories, rows,
-      {b.fullPacked, b.attentionHidden, lastRows ? ops::AttentionOutput::Last : ops::AttentionOutput::Every,
-       b.linearScratch, lastRows ? ops::LinearInput::Plain : outputPlan.input()},
-      mixer.sinks);
+  const ops::AttentionOutputRows attended{
+      b.fullPacked, b.attentionHidden, lastRows ? ops::AttentionOutput::Last : ops::AttentionOutput::Every,
+      b.linearScratch, lastRows ? ops::LinearInput::Plain : outputPlan.input()};
+  // The history's oldest pieces that the Neural Engine takes of one sequence's rows over a whole history.
+  const uint32_t pieces =
+      aneAttention_ && !step.decode && !lastRows && !variant.windowTokens && !step.spilled.active() &&
+              sequences.size() == 1 && ops::AneAttention::supports(layout)
+          ? aneAttention_->pieces(sequences.front().committed_tokens, sequences.front().chunk_tokens)
+          : 0;
+  ops::PreparedInput hidden;
+  if (pieces) {
+    // The GPU attends the pages after them as a history of its own: K/V and queries hold their rotations, and a
+    // tile's mask is relative to its history's length.
+    const uint32_t pages = pieces * (ANE_ATTENTION_PIECE_TOKENS / kv::kPageTokens);
+    std::array<kv::ChunkedPrefillParams, 1> rest{sequences.front()};
+    rest[0].committed_tokens -= pieces * ANE_ATTENTION_PIECE_TOKENS;
+    rest[0].page_table_entries -= pages;
+    const metal::MetalBuffer &table = historyTables->front();
+    const uint64_t skipped = uint64_t{pages} * sizeof(SplashKvPage);
+    const std::vector<metal::MetalBuffer> after{backend_.view(table, skipped, table.sizeBytes() - skipped)};
+    const ops::AttentionPlan shorter =
+        operators_.attention(rest, queryHeads, layout,
+                             {b.attentionPartials.sizeBytes(), b.attentionStatistics.sizeBytes()},
+                             ops::StepKind::Prefill, {});
+    const ops::AttentionJoin join =
+        aneAttention_->add(step.graph, b.fullQueries, step.rows, rest[0].chunk_stride, historyTables,
+                           histories.front().kv, pieces, rest[0].committed_tokens);
+    hidden = ops::PagedAttention::addAttention(step.graph, shorter, b.fullQueries, b.attentionPartials,
+                                               b.attentionStatistics, rest, ops::laneTable({after}), histories, rows,
+                                               attended, mixer.sinks, &join);
+  } else {
+    hidden = ops::PagedAttention::addAttention(
+        step.graph, lastRows ? ops::PagedAttention::lastTiles(plan) : plan, b.fullQueries, b.attentionPartials,
+        b.attentionStatistics, sequences, historyTables, histories, rows, attended, mixer.sinks);
+  }
   // A projection that adds its residual adds the read rows' own, gathered
   // into the normalized rows the input projection has read; a layer whose
   // output takes its residual later gathers them then (addReadResidual).

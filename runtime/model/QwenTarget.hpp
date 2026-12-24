@@ -27,6 +27,7 @@
 #include <vector>
 
 namespace splash::ops {
+class AneAttention;
 class AneFfn;
 class CpuPrefill;
 class OrganSet;
@@ -658,6 +659,10 @@ public:
   virtual void takeCpuPrefill(double share);
   // That split, once taken.
   [[nodiscard]] ops::CpuPrefill *cpuPrefill() const noexcept { return cpuPrefill_.get(); }
+  // Shares its full layers' attention of long prompts with the Neural Engine (--ane-attention), which the runtime
+  // begins, commits and finishes with each prefill command.
+  void takeAneAttention(std::shared_ptr<ops::AneAttention> split) noexcept { aneAttention_ = std::move(split); }
+  [[nodiscard]] ops::AneAttention *aneAttention() const noexcept { return aneAttention_.get(); }
   // The organs its head's rows pass (--organ, ops::OrganSet); none for most targets.
   [[nodiscard]] virtual const ops::OrganSet *organs() const noexcept { return nullptr; }
   // The final RMS norm its head reads the last layer's rows through, which an ec_dump's hidden-only rows take alone
@@ -1021,6 +1026,8 @@ protected:
   mutable metal::MetalBuffer keptLogits_;
   // The CPU's share of the prompt chunks' attention input projections, a layer each (takeCpuPrefill); none by default.
   std::shared_ptr<ops::CpuPrefill> cpuPrefill_;
+  // The Neural Engine's share of the full layers' attention (takeAneAttention); none by default.
+  std::shared_ptr<ops::AneAttention> aneAttention_;
 
 private:
   void requirePrefill(std::span<const QwenTargetPrefillChunk> chunks, const kv::PageStorage &kv,
