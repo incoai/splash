@@ -211,6 +211,44 @@ private:
   std::array<Counts, 2> counts_{};
 };
 
+// The probability that the target accepts a proposal head's token (Gemma 4's
+// MTP drafter) given that it accepted the token's parent, by the token's
+// depth: kPrior, the rate Gemma 4 26B-A4B's MTP head was accepted at in
+// mlx-vlm (65-70%), and on top of it decayed counts of what the engine's own
+// cycles accepted, greedy lanes' and sampled lanes' apart, weighed as
+// LookupAcceptance weighs its table and its counts.
+class HeadAcceptance final {
+public:
+  static constexpr float kPrior = 0.65F;
+
+  [[nodiscard]] float rate(bool samples, uint32_t depth) const;
+  // A cycle's outcome for one head chain of a lane that samples or a greedy
+  // one: the chain's first `verified` tokens were labelled, of which the
+  // target accepted the first `accepted`, and rejected the next where
+  // `accepted` is short of `verified`.
+  void observe(bool samples, uint32_t verified, uint32_t accepted);
+
+private:
+  struct Count final {
+    double accepted = 0.0;
+    double labels = 0.0;
+  };
+  std::array<std::array<Count, LookupAcceptance::kDepthBuckets>, 2> counts_{};
+};
+
+// The shortest match whose lookup chain a proposal head yields a cycle to. On
+// 240 turns of two tool-calling agent loops (Gemma 4 26B-A4B and its MTP head,
+// an 18-core M3 Pro), with a coin between the two at each match, the head made
+// a token in 0.88 of a lookup chain's time at matches of 3 (95%: 0.81 to 0.95),
+// 1.11 at 4 and 5 (1.04 to 1.18) and 1.31 at 6 to 8.
+inline constexpr uint32_t kHeadLookupMatch = 4;
+[[nodiscard]] uint32_t headLookupMatchRequested() noexcept;
+// The longest match whose lookup chain one step of a proposal head judges
+// before it takes a cycle: 0, none, unless SPLASH_MTP_JUDGE=1, then
+// SPLASH_MTP_JUDGE_TO, by default kHeadJudgeMatch.
+inline constexpr uint32_t kHeadJudgeMatch = 16;
+[[nodiscard]] uint32_t headJudgeMatchRequested() noexcept;
+
 // A lookup token's agreement with the draft's candidates at its depth: the
 // lane's candidates at each proposal position, SPLASH_DRAFT_CANDIDATES a
 // position, most likely first (ops::DraftSelectorBuffers::candidates).

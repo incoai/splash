@@ -208,7 +208,7 @@ ENGINE_BUILD := $(BUILD)/engine
 ENGINE_LIBRARY := $(ENGINE_BUILD)/libsplash.a
 ENGINE_LINKFLAGS := -framework Foundation -framework Metal -framework IOKit \
 	-framework IOSurface -framework AVFoundation -framework CoreMedia \
-	-framework CoreVideo
+	-framework CoreVideo -framework Accelerate
 ENGINE_DEPFLAGS := -MMD -MP
 # Configuration belongs to each successful output, not to a shared timestamp:
 # macOS make can treat a new stamp and an old binary in the same second as equal.
@@ -256,9 +256,11 @@ ENGINE_INSTRUMENTED_ANE_OBJECT := $(ENGINE_BUILD)/ane/ProgramInstrumented.o
 # the same way.
 ENGINE_INSTRUMENTED_RUNTIME_OBJECT := $(ENGINE_BUILD)/model/RuntimeInstrumented.o
 ENGINE_CPP_SOURCES := \
+	runtime/ops/AneAttention.cpp \
 	runtime/ops/AneFfn.cpp \
 	runtime/ops/AneFfnCalibration.cpp \
 	runtime/ops/AneFfnMeasurement.cpp \
+	runtime/ops/CpuPrefill.cpp \
 	runtime/ops/DenseAttention.cpp \
 	runtime/ops/DenseLinear.cpp \
 	runtime/ops/DraftAttention.cpp \
@@ -266,6 +268,8 @@ ENGINE_CPP_SOURCES := \
 	runtime/ops/Embedding.cpp \
 	runtime/ops/ExecutionPlans.cpp \
 	runtime/ops/GDN.cpp \
+	runtime/ops/Gemma4Ffn.cpp \
+	runtime/ops/Gemma4Vision.cpp \
 	runtime/ops/InklingVision.cpp \
 	runtime/ops/MuseGlimmerVision.cpp \
 	runtime/ops/Linear.cpp \
@@ -277,6 +281,7 @@ ENGINE_CPP_SOURCES := \
 	runtime/ops/Normalization.cpp \
 	runtime/ops/HyperConnection.cpp \
 	runtime/ops/NgramEmbedding.cpp \
+	runtime/ops/Organ.cpp \
 	runtime/ops/ShortConvolution.cpp \
 	runtime/ops/BlockResidualMix.cpp \
 	runtime/ops/MessageGate.cpp \
@@ -343,6 +348,9 @@ ENGINE_CPP_SOURCES := \
 	runtime/model/Qwen4Steps.cpp \
 	runtime/model/Qwen4ExpTarget.cpp \
 	runtime/model/Flint.cpp \
+	runtime/model/Gemma4.cpp \
+	runtime/model/Gemma4Mtp.cpp \
+	runtime/model/Gemma4Target.cpp \
 	runtime/model/Inkling2Loop.cpp \
 	runtime/model/Inkling2LoopGguf.cpp \
 	runtime/model/Inkling2LoopSafetensors.cpp \
@@ -353,6 +361,7 @@ ENGINE_CPP_SOURCES := \
 	runtime/model/MuseGlimmerSafetensors.cpp \
 	runtime/model/MuseGlimmerTarget.cpp \
 	runtime/model/InklingVision.cpp \
+	runtime/model/Gemma4Vision.cpp \
 	runtime/model/MuseGlimmerVision.cpp \
 	runtime/model/QwenVision.cpp \
 	runtime/model/VisionPreparation.cpp \
@@ -365,6 +374,7 @@ ENGINE_CPP_SOURCES := \
 	runtime/model/ModelSizing.cpp \
 	runtime/model/SlotFile.cpp \
 	runtime/model/KvCopyRead.cpp \
+	runtime/model/MtpDump.cpp \
 	runtime/model/KvBlockCache.cpp \
 	runtime/model/KvHistoryStream.cpp \
 	runtime/model/SpilledKvReads.cpp \

@@ -38,7 +38,8 @@
 // (RuntimeInstrumentation::skipDraft): no draft, each lane R rows that all
 // hold its anchor, its row a step (R = 1, another engine's plain decode
 // step) or copied down a chain (more, another engine's verify of copied
-// tokens); --step-rows and --lane-rows give way to it. --experts on runs
+// tokens; a model loaded without a draft lays its lookup chain in them
+// first); --step-rows and --lane-rows give way to it. --experts on runs
 // one more cycle a width that copies each MoE visit's selection and prints
 // the mean distinct routed experts a visit. --serving-check on (with
 // --warmups on) begins serving after the start's warmups, as a start that is
@@ -656,7 +657,7 @@ int main(int argc, char **argv) {
                      "[--prompt-tokens N] [--cycles K] [--kv-format int8|bf16|nvfp4|q4_gs32_zpf16] "
                      "[--state-format fp32|bf16] [--weights original|auto] [--expert-memory auto|off|SIZE] "
                      "[--ple-memory auto|off|SIZE] "
-                     "[--dispatch-list FILE] [--verify-rows auto|all] [--step-rows T] [--lane-rows R] [--activations auto|bf16] [--attribute on|off] [--census on|off] [--census-cycles N] [--plain R] [--experts on|off] "
+                     "[--dispatch-list FILE] [--verify-rows auto|all] [--step-rows T] [--lane-rows R] [--activations auto|bf16] [--attribute on|off] [--census on|off] [--census-cycles N] [--plain R] [--experts on|off] [--cpu-prefill SHARE] [--ane-attention on|off] "
                      "[--widths N] "
                      "[--warmups on|off] [--warmup-widths N] [--serving-check on|off] "
                      "[--prompt chat|counting|FILE[,FILE...]] [--chat-tokens FILE] "
@@ -680,6 +681,8 @@ int main(int argc, char **argv) {
       bool textOptions = false;
       std::string dispatchList;
       model::VerifyRows verifyRows = model::VerifyRows::Auto;
+      double cpuPrefillShare = 0.0;
+      bool aneAttention = false;
       std::optional<uint32_t> stepRows;
       // Rows a lane every step takes at every width (--lane-rows), in place
       // of one count of rows for every width (--step-rows).
@@ -806,6 +809,15 @@ int main(int argc, char **argv) {
           if (!*plainRows || *plainRows > model::ExecutionLimits::targetVerifyRows)
             throw std::invalid_argument("--plain takes 1 to a verify block's rows a lane");
           textOptions = true;
+        } else if (option == "--cpu-prefill") {
+          // The CPU's share of the prompt chunks (serve-native's --cpu-prefill SHARE).
+          cpuPrefillShare = std::stod(argv[index + 1]);
+        } else if (option == "--ane-attention") {
+          // The Neural Engine's share of the prompt's attention (serve-native's --ane-attention).
+          const std::string_view value(argv[index + 1]);
+          if (value != "on" && value != "off")
+            throw std::invalid_argument("--ane-attention takes on or off");
+          aneAttention = value == "on";
         } else if (option == "--census") {
           const std::string_view value(argv[index + 1]);
           if (value != "on" && value != "off")
@@ -908,6 +920,8 @@ int main(int argc, char **argv) {
                                       model.stateLayout(stateFormat), nullptr);
       model::RuntimeContext context{backend, model, pages, states, operators};
       context.verifyRows = verifyRows;
+      context.cpuPrefillShare = cpuPrefillShare;
+      context.aneAttention = aneAttention;
       context.lanes = runtimeLanes;
       model::Runtime executor(context);
       if (warmups) {
@@ -1028,7 +1042,18 @@ int main(int argc, char **argv) {
       // Prefill: fused timing first, then the attributed replay. Both cover
       // every chunk of the prompt.
       const double prefillBefore = executor.telemetry().totalPrefillGpuSeconds;
+      // A host step beside the GPU (--cpu-prefill) shows in the wall alone.
+      const auto prefillStarted = std::chrono::steady_clock::now();
       prefill(executor, lanes[0], prompt, answer);
+      std::printf("prefill wall %.2f ms\n",
+                  std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - prefillStarted).count());
+      if (const ops::AneAttention *split = model::RuntimeInstrumentation::aneAttention(executor))
+        std::printf("ane attention: %llu layers and %llu pieces with the warm prefill's, %.2f ms on the Neural Engine "
+                    "beside %.2f ms on the GPU; now %.2f ms a piece%s\n",
+                    static_cast<unsigned long long>(split->served().layers),
+                    static_cast<unsigned long long>(split->served().pieces), split->served().aneMilliseconds,
+                    split->served().gpuMilliseconds, split->pieceMilliseconds(ops::AneAttention::kMaximumRows),
+                    split->retired() ? "; stopped" : "");
       const double prefillFused =
           executor.telemetry().totalPrefillGpuSeconds - prefillBefore;
       if (attribute) {

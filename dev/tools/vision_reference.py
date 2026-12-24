@@ -243,7 +243,8 @@ def read_gguf_tensors(path: Path, names, projector: str = "qwen3vl_merger") -> d
 
 def read_tensors(directory: Path, names, *, codes=False) -> dict:
     """The fp32 values of the named tensors among directory's safetensors
-    shards, BF16, F16 or F32. With codes, retain packed Muse bytes too."""
+    shards, BF16, F16 or F32, or a quantized matrix's U32 codes. With codes,
+    retain packed Muse bytes too."""
     found = {}
     for shard in sorted(directory.glob("*.safetensors")):
         with shard.open("rb") as file:
@@ -264,6 +265,9 @@ def read_tensors(directory: Path, names, *, codes=False) -> dict:
                 values = raw.view(np.float16).astype(np.float32)
             elif record["dtype"] == "F32":
                 values = raw.view(np.float32).copy()
+            elif record["dtype"] == "U32":
+                # An affine-quantized matrix's codes (dequantize_affine).
+                values = raw.view(np.uint32).copy()
             else:
                 raise ValueError(
                     f"unsupported vision tensor dtype {record['dtype']}: {name}"
@@ -653,6 +657,246 @@ def encode_inkling(weights: dict, pixels: np.ndarray, content=None) -> np.ndarra
     merged = x[1:].reshape(tokens // (MERGE * MERGE), layout.merged_hidden)
     merged = gelu_erf(merged @ weights["mm.1.weight"].T)
     return merged @ weights["mm.2.weight"].T
+
+
+@dataclass(frozen=True)
+class Gemma4Layout:
+    """Gemma 4's tower (gemma4_vision, mlx-vlm's models/gemma4/vision.py),
+    its sizes its config's vision_config states: 27 blocks of 1152, 16
+    heads of 72, a gated MLP of 4304, 16-pixel patches pooled 3x3 into one
+    soft token, a learned position table per axis, and the projector into
+    the text width (embed_vision)."""
+
+    depth: int = 27
+    hidden: int = 1152
+    heads: int = 16
+    intermediate: int = 4304
+    out_hidden: int = 2816
+    position_table: int = 10240
+    pool: int = 3
+    standardize: bool = True
+    rope_theta: float = 100.0
+    eps: float = 1e-6
+
+    @staticmethod
+    def of(config: dict) -> "Gemma4Layout":
+        vision = config["vision_config"]
+        return Gemma4Layout(
+            depth=vision["num_hidden_layers"],
+            hidden=vision["hidden_size"],
+            heads=vision["num_attention_heads"],
+            intermediate=vision["intermediate_size"],
+            out_hidden=config["text_config"]["hidden_size"],
+            position_table=vision["position_embedding_size"],
+            pool=vision["pooling_kernel_size"],
+            standardize=vision.get("standardize", False),
+            rope_theta=vision.get("rope_parameters", {}).get("rope_theta", 100.0),
+            eps=vision.get("rms_norm_eps", 1e-6),
+        )
+
+
+def gemma4_tensor_names(layout: Gemma4Layout):
+    """Every tensor the tower and its projector read, as mlx-vlm's
+    conversions name them; the projector's quantized one by its module."""
+    yield "vision_tower.patch_embedder.input_proj.weight"
+    yield "vision_tower.patch_embedder.position_embedding_table"
+    for block in range(layout.depth):
+        p = f"vision_tower.encoder.layers.{block}."
+        for norm in (
+            "input_layernorm",
+            "post_attention_layernorm",
+            "pre_feedforward_layernorm",
+            "post_feedforward_layernorm",
+            "self_attn.q_norm",
+            "self_attn.k_norm",
+        ):
+            yield p + norm + ".weight"
+        for projection in (
+            "self_attn.q_proj",
+            "self_attn.k_proj",
+            "self_attn.v_proj",
+            "self_attn.o_proj",
+            "mlp.gate_proj",
+            "mlp.up_proj",
+            "mlp.down_proj",
+        ):
+            yield p + projection + ".linear.weight"
+    if layout.standardize:
+        yield "vision_tower.std_bias"
+        yield "vision_tower.std_scale"
+
+
+GEMMA4_PROJECTOR = "embed_vision.embedding_projection"
+
+
+def dequantize_affine(codes, scales, biases, columns: int) -> np.ndarray:
+    """An MLX affine-quantized matrix's fp32 values: U32 words of `bits`
+    codes each, lowest first, a scale and bias per group of a row."""
+    rows = codes.shape[0]
+    bits = codes.shape[1] * 32 // columns
+    words = codes.astype(np.uint64)
+    stream = np.zeros((rows, columns), np.uint64)
+    for column in range(columns):
+        bit = column * bits
+        word, shift = divmod(bit, 32)
+        value = words[:, word] >> np.uint64(shift)
+        if shift + bits > 32:
+            value |= words[:, word + 1] << np.uint64(32 - shift)
+        stream[:, column] = value & np.uint64((1 << bits) - 1)
+    group = columns // scales.shape[1]
+    return stream.astype(np.float32) * np.repeat(scales, group, axis=1) + np.repeat(
+        biases, group, axis=1
+    )
+
+
+def round_bf16(values: np.ndarray) -> np.ndarray:
+    """values rounded to the nearest BF16, ties to even, as fp32."""
+    words = values.astype(np.float32).view(np.uint32)
+    rounded = (words + 0x7FFF + ((words >> 16) & 1)) & 0xFFFF0000
+    return rounded.astype(np.uint32).view(np.float32)
+
+
+def gemma4_weights(directory: Path, layout: Gemma4Layout) -> dict:
+    """The fp32 tower weights by checkpoint name, and the projector's,
+    dequantized from its affine codes and rounded to BF16 as the engine's
+    image stores it, or as stored where the checkpoint keeps it unquantized."""
+    names = list(gemma4_tensor_names(layout))
+    present = safetensors_names(directory)
+    quantized = GEMMA4_PROJECTOR + ".scales" in present
+    projector = [
+        GEMMA4_PROJECTOR + suffix
+        for suffix in ((".weight", ".scales", ".biases") if quantized else (".weight",))
+    ]
+    weights = read_tensors(directory, names + projector)
+    if quantized:
+        weights[GEMMA4_PROJECTOR + ".weight"] = round_bf16(
+            dequantize_affine(
+                weights.pop(GEMMA4_PROJECTOR + ".weight"),
+                weights.pop(GEMMA4_PROJECTOR + ".scales"),
+                weights.pop(GEMMA4_PROJECTOR + ".biases"),
+                layout.hidden,
+            )
+        )
+    return weights
+
+
+def gemma4_order(grid_h: int, grid_w: int, pool: int):
+    """(row, column) of each patch in pooling-window-major order: the pool x
+    pool patches of one soft token one after another, the tokens row-major
+    over the pooled grid, as the tower's attention does not depend on the
+    order and its pooling reads each token's patches as one run."""
+    rows, cols = np.meshgrid(np.arange(grid_h), np.arange(grid_w), indexing="ij")
+    shape = (grid_h // pool, pool, grid_w // pool, pool)
+    rows = rows.reshape(shape).transpose(0, 2, 1, 3).reshape(-1)
+    cols = cols.reshape(shape).transpose(0, 2, 1, 3).reshape(-1)
+    return rows, cols
+
+
+def patchify_gemma4(pixels: np.ndarray, pool: int = 3):
+    """pixels: (H, W, 3) uint8, sides whole pooling windows of 16-pixel
+    patches -> (patches, 768) in pooling-window-major order, each patch's
+    values [patch-row, patch-col, channel] (mlx-vlm's _patchify) as
+    2 (x / 255 - 0.5)."""
+    height, width, channels = pixels.shape
+    align = PATCH * pool
+    if channels != 3 or height % align or width % align:
+        raise ValueError(f"image must be RGB with sides divisible by {align}")
+    grid_h, grid_w = height // PATCH, width // PATCH
+    normalized = pixels.astype(np.float32) / 127.5 - 1.0
+    patches = normalized.reshape(grid_h, PATCH, grid_w, PATCH, 3).transpose(
+        0, 2, 1, 3, 4
+    )
+    rows, cols = gemma4_order(grid_h, grid_w, pool)
+    return patches[rows, cols].reshape(grid_h * grid_w, -1), grid_h, grid_w
+
+
+def rms(x, eps, weight=None):
+    normed = x / np.sqrt((x * x).mean(axis=-1, keepdims=True) + eps)
+    return normed if weight is None else normed * weight
+
+
+def gemma4_rope(x, cols, rows, theta):
+    """mlx-vlm's apply_multidimensional_rope: a head's first half rotates by
+    the column, its second by the row, each half's halves rotated together
+    (rotate_half within the part) at theta^(-2i / part)."""
+    part = 2 * (x.shape[-1] // 4)
+    out = []
+    for index, positions in enumerate((cols, rows)):
+        values = x[..., index * part : (index + 1) * part]
+        exponents = (2.0 / part) * np.arange(part // 2, dtype=np.float32)
+        angles = positions[:, None].astype(np.float32) / np.power(
+            np.float32(theta), exponents
+        )
+        cos = np.concatenate([np.cos(angles)] * 2, axis=-1)[:, None, :]
+        sin = np.concatenate([np.sin(angles)] * 2, axis=-1)[:, None, :]
+        out.append(values * cos + rotate_half(values) * sin)
+    return np.concatenate(out, axis=-1)
+
+
+def encode_gemma4(
+    layout: Gemma4Layout, weights: dict, pixels: np.ndarray
+) -> np.ndarray:
+    """Returns (patches / pool^2, out_hidden) fp32 language-space embeddings,
+    row-major over the pooled grid (mlx-vlm's encode_image)."""
+    pool = layout.pool
+    patches, grid_h, grid_w = patchify_gemma4(pixels, pool)
+    rows, cols = gemma4_order(grid_h, grid_w, pool)
+    tokens = grid_h * grid_w
+    head_dim = layout.hidden // layout.heads
+    eps = layout.eps
+    table = weights["vision_tower.patch_embedder.position_embedding_table"]
+    x = patches @ weights["vision_tower.patch_embedder.input_proj.weight"].T
+    x = x + table[0][cols] + table[1][rows]
+    for block in range(layout.depth):
+        p = f"vision_tower.encoder.layers.{block}."
+
+        def project(values, name):
+            return values @ weights[p + name + ".linear.weight"].T
+
+        normalized = rms(x, eps, weights[p + "input_layernorm.weight"])
+        heads = (tokens, layout.heads, head_dim)
+        queries = rms(
+            project(normalized, "self_attn.q_proj").reshape(heads),
+            eps,
+            weights[p + "self_attn.q_norm.weight"],
+        )
+        keys = rms(
+            project(normalized, "self_attn.k_proj").reshape(heads),
+            eps,
+            weights[p + "self_attn.k_norm.weight"],
+        )
+        values = rms(project(normalized, "self_attn.v_proj").reshape(heads), eps)
+        queries = gemma4_rope(queries, cols, rows, layout.rope_theta)
+        keys = gemma4_rope(keys, cols, rows, layout.rope_theta)
+        # Its attention is unscaled: the q/k norms set the logits' size. A
+        # head at a time, so the largest budget's 10080 patches hold one
+        # head's scores (400 MB) at once.
+        context = np.empty_like(queries)
+        for head in range(queries.shape[1]):
+            scores = queries[:, head] @ keys[:, head].T
+            scores -= scores.max(axis=-1, keepdims=True)
+            np.exp(scores, out=scores)
+            scores /= scores.sum(axis=-1, keepdims=True)
+            context[:, head] = scores @ values[:, head]
+        context = context.reshape(tokens, layout.hidden)
+        attention = project(context, "self_attn.o_proj")
+        x = x + rms(attention, eps, weights[p + "post_attention_layernorm.weight"])
+        normalized = rms(x, eps, weights[p + "pre_feedforward_layernorm.weight"])
+        gated = gelu_tanh(project(normalized, "mlp.gate_proj")) * project(
+            normalized, "mlp.up_proj"
+        )
+        x = x + rms(
+            project(gated, "mlp.down_proj"),
+            eps,
+            weights[p + "post_feedforward_layernorm.weight"],
+        )
+    pooled = x.reshape(tokens // (pool * pool), pool * pool, layout.hidden).mean(axis=1)
+    pooled = pooled * np.float32(layout.hidden**0.5)
+    if layout.standardize:
+        pooled = (pooled - weights["vision_tower.std_bias"]) * weights[
+            "vision_tower.std_scale"
+        ]
+    return rms(pooled, eps) @ weights[GEMMA4_PROJECTOR + ".weight"].T
 
 
 @dataclass(frozen=True)

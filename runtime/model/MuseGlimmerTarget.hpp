@@ -47,7 +47,8 @@ public:
                                                            const kv::PageStorage &kv, SpilledKvReads &spilled,
                                                            QwenPrefillLayers layers, ops::AneFfn *aneFfn) override;
   void addHeadBatch(metal::CommandGraph &graph, metal::MetalBuffer hidden, metal::MetalBuffer finalHidden,
-                    metal::MetalBuffer logits, uint32_t rows, ops::LinearScratch scratch) const override;
+                    metal::MetalBuffer logits, uint32_t rows, ops::LinearScratch scratch,
+                    metal::MetalBuffer tokens) const override;
 
 private:
   // The shared prefill's layer loop runs the family's

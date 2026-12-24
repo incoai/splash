@@ -238,7 +238,9 @@ static_assert(sizeof(DraftTokenRun) == 20, "Draft token runs are 20 bytes on bot
 // place[l], and it proposes from the tokens of the first of the `runs` runs
 // that hold its place, the runs of no more lanes each than the one before:
 // the lanes of a wider vocabulary take the first places. A head's rows of no
-// token lie in no run. The codebooks hold a row of each of the `vocabulary`
+// token lie in no run. Where `mapped` is not 0 the head holds some tokens'
+// rows alone (an output keep-list): its one run's token c is then token
+// column_tokens[c]. The codebooks hold a row of each of the `vocabulary`
 // tokens. Each proposal row's top-16 takes `shards` shards of its lane's
 // tokens, a power of two from 2 to SPLASH_DRAFT_SAMPLING_MOST_SHARDS; their
 // partials fill the first of the partial values, and the edge tables follow
@@ -251,9 +253,10 @@ struct SelectorBatchParams {
   uint32_t lanes;
   uint32_t vocabulary;
   uint32_t shards;
+  uint32_t mapped;
 };
 
-static_assert(sizeof(SelectorBatchParams) == 16 + 20 * SPLASH_DRAFT_TOKEN_RUNS + 5 * SPLASH_MAXIMUM_BATCH_WIDTH,
+static_assert(sizeof(SelectorBatchParams) == 20 + 20 * SPLASH_DRAFT_TOKEN_RUNS + 5 * SPLASH_MAXIMUM_BATCH_WIDTH,
               "Draft selector parameters are the same size on both sides");
 
 // The most tokens a host chain proposes: a verify block's rows after its

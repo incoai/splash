@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <bit>
 #include <cmath>
+#include <cstdlib>
 #include <stdexcept>
 
 namespace splash::model {
@@ -162,6 +163,42 @@ void LookupAcceptance::observe(bool samples, uint32_t length, std::span<const Lo
     if (verified[depth] != LookupAgreement::Unknown)
       add(LookupAgreement::Unknown);
   }
+}
+
+float HeadAcceptance::rate(bool samples, uint32_t depth) const {
+  const Count &count = counts_[samples][LookupAcceptance::depthBucket(depth)];
+  return static_cast<float>((count.accepted + LookupAcceptance::kPriorLabels * kPrior) /
+                            (count.labels + LookupAcceptance::kPriorLabels));
+}
+
+void HeadAcceptance::observe(bool samples, uint32_t verified, uint32_t accepted) {
+  if (accepted > verified)
+    throw std::invalid_argument("invalid head outcome");
+  const double decay = std::exp2(-static_cast<double>(verified) / LookupAcceptance::kHalfLife);
+  for (Count &count : counts_[samples]) {
+    count.accepted *= decay;
+    count.labels *= decay;
+  }
+  for (uint32_t depth = 0; depth < verified; ++depth) {
+    Count &count = counts_[samples][LookupAcceptance::depthBucket(depth)];
+    count.accepted += depth < accepted ? 1.0 : 0.0;
+    count.labels += 1.0;
+  }
+}
+
+uint32_t headLookupMatchRequested() noexcept {
+  const char *value = std::getenv("SPLASH_MTP_LOOKUP_FROM");
+  const int length = value ? std::atoi(value) : 0;
+  return length > 0 ? static_cast<uint32_t>(length) : kHeadLookupMatch;
+}
+
+uint32_t headJudgeMatchRequested() noexcept {
+  const char *on = std::getenv("SPLASH_MTP_JUDGE");
+  if (!on || std::atoi(on) != 1)
+    return 0;
+  const char *value = std::getenv("SPLASH_MTP_JUDGE_TO");
+  const int length = value ? std::atoi(value) : 0;
+  return length > 0 ? static_cast<uint32_t>(length) : kHeadJudgeMatch;
 }
 
 LookupAgreement lookupAgreement(uint32_t token, uint32_t depth, std::span<const uint32_t> candidates) {

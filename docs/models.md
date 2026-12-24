@@ -301,7 +301,8 @@ with its own `g`), and RMSNorm weights stored 1 below the weight the norm
 multiplies by, which load as the F32 `1 + w` (the GDN's gated norm as stored,
 widened to F32). Their unquantized tensors (GDN alpha and beta, the router,
 the shared-expert gate, the bf16 token table) load as an MLX target's do, and
-their MTP modules are not read.
+their MTP modules are not read (Gemma 4's MLX checkpoints are the one family
+whose MTP drafter loads: [Gemma 4's checkpoints](#gemma-4s-checkpoints)).
 
 Qwen4-35B-A3B's checkpoints in this layout, such as
 `RadixArk/Qwen4-35B-A3B-NVFP4` (NVFP4 routed experts, everything else but
@@ -498,6 +499,119 @@ gate's down projection BF16 and its forget and gain F32, of the release's
 BF16 values, so all of them load as BF16. A checkpoint's MTP head is not loaded;
 its vision tower is ([Vision](#vision)). Where a checkpoint and a GGUF hold
 the same values, the images are the same bytes (`gguf-preparation`).
+
+## Gemma 4's checkpoints
+
+Gemma 4 26B-A4B (`runtime/model/Gemma4.hpp`) loads, text only, from its GGUF
+or from an MLX conversion of mlx-vlm's names (`language_model.model.*`;
+`Gemma4Target.cpp safetensorsTargetPlan`): the GGUF plan's sections but
+`rope_freqs`, which no checkpoint stores, so its head image holds the final
+norm and the tied token table alone. No DFlash2 draft exists for it: its
+models install and run without one (`draft_optional`, `ModelDescriptor::
+draftOptional`), in plain steps, or take one with `--draft-model`.
+
+An MLX checkpoint that holds `language_model.mtp.pre_projection.weight` also
+holds an MTP drafter, the one family whose MTP modules Splash loads
+(`Gemma4Mtp.cpp loadGemma4Mtp`; the family's `mtp_drafter` fact,
+`Gemma4Layout::kTargetDrafter`): its layers, pre- and post-projection, final
+norm and head (`model.embed_tokens`) load BF16 into `target/mtp-layer-N.bin`
+and `target/mtp.bin`, quantized to affine 4-bit unless `--mtp-precision
+bf16`, and a model served without a DFlash2 draft runs its greedy chains of
+`--mtp-depth` tokens over the target's K/V for the target to verify, so
+answers do not change ([Server options](server.md#server-options)). A checkpoint
+holding some of its tensors but not that one loads none; one holding it but
+not every tensor, in BF16 and the shapes its sizes give, is refused, the
+tensor named. A load that attaches it says so in its descriptor
+(`ModelDescriptor::targetDrafter`): a model whose draft is `absent()` then
+still drafts. The GGUF's `mtp-*.gguf` heads are not read ([GGUF
+targets](#gguf-targets)).
+
+Two keep-lists narrow a head to the rows of a file's tokens
+(`--mtp-keep-list`, `--output-keep-list`), gathered into its image as runs of
+source rows. The drafter's list is lossless: the target verifies every draft,
+and a token off the list is only never drafted from the list's head. The
+drafter keeps the full head beside the list's
+(`Gemma4MtpWeights::narrowHead`), and a lane's chain drafts over the list's
+head while its token and its last 63 tokens lie in the list, else over the
+full head (`Gemma4MtpChain::narrow`): a DFlash2 draft's choice of its subset
+(`DFlashDraft::vocabulary`), made a lane at a time, as each lane's chain is
+its own. The end-of-request `MTP` line counts the chains over each head. On
+Gemma 4 26B-A4B (a drafter 1,024 wide, its 4-bit head 576 bytes a row) the
+full head is 144 MiB, a list of 75,030 tokens 41 MiB beside it. The output
+list is **lossy**: it narrows the target's own head, so a token off it is
+never written and answers can differ from the full model's; the server
+refuses one without its
+chat format's reasoning and tool-call tokens. Neither is a view of the head's
+rows, as a DFlash2 draft's vocabulary subsets are (`ops::DraftVocabulary`):
+a view takes whole tiles of 64 rows, and a list of scattered ids touches
+nearly every tile. The head images and the drafter's compute no K/V, so
+their plans mark them cache-free (`gguf::Image::cacheFree`) and every list,
+drafter precision and depth shares one persistent cache
+([Persistent cache](server.md#persistent-cache)).
+
+### Building a keep-list from your own traffic
+
+Splash ships no list: one is only as good as the text it was counted on, so
+build it from what your own deployment generates. Use the replies of your
+requests (reasoning, answer text and tool-call arguments), not the prompts:
+the lists narrow what is drafted or written, and a prompt may hold any token.
+
+1. Collect the generated text of real sessions, at least a few hundred replies
+   that look like your traffic, and set every fifth session aside to score
+   the list with.
+2. Tokenize the rest with the model's own tokenizer (`tokenizer.json` beside
+   the checkpoint, no special tokens added) and count each id.
+3. Drafter list (`--mtp-keep-list`, lossless): every id seen in your replies,
+   plus an always-keep set: the tokenizer's special and added tokens, tokens
+   without letters (digits, punctuation, whitespace, code symbols), and short
+   pieces (up to 3 letters) of the scripts you serve.
+4. Output list (`--output-keep-list`, lossy): keep every token of the scripts
+   you serve plus the special, added and letterless tokens, and drop only
+   scripts you never answer in. Narrowing it to the tokens seen in your replies
+   makes the model unable to write anything new, so it is not counted from
+   traffic.
+5. Score both on the held-out fifth: the share of its generated tokens each
+   list covers. Below about 0.99 for the drafter list, add more text or more
+   always-kept pieces; a drafter list costs speed when it misses, never
+   correctness.
+6. Write each as `# splash-keep-list v1 vocab=N` (`N` = `vocab_size` of the
+   text config, 262,144 on Gemma 4 26B-A4B), then the ids ascending, one a line.
+
+```python
+import json, unicodedata
+from tokenizers import Tokenizer
+
+tok = Tokenizer.from_file("tokenizer.json")
+vocab = 262144
+special = set(tok.get_added_tokens_decoder())  # ids of the special and added tokens
+
+def scripts(piece):
+    return {unicodedata.name(ch, "OTHER").split()[0] for ch in piece if unicodedata.category(ch).startswith("L")}
+
+served = {"LATIN", "CYRILLIC"}  # the scripts you answer in
+kind = {}
+for i in range(vocab):
+    s = scripts((tok.id_to_token(i) or "").replace("▁", ""))
+    kind[i] = "keep" if i in special or not s else "served" if s <= served else "other"
+
+replies = [json.loads(line)["text"] for line in open("replies.jsonl")]  # your generated text
+held = replies[4::5]  # every fifth reply scores the list
+train = [text for k, text in enumerate(replies) if k % 5 != 4]
+seen = {i for text in train for i in tok.encode(text, add_special_tokens=False).ids}
+short = {i for i, k in kind.items() if k == "served" and len((tok.id_to_token(i) or "").replace("▁", "")) <= 3}
+drafter = seen | short | {i for i, k in kind.items() if k == "keep"}
+output = {i for i, k in kind.items() if k != "other"}
+
+held_ids = [i for text in held for i in tok.encode(text, add_special_tokens=False).ids]
+print("drafter list covers", sum(i in drafter for i in held_ids) / len(held_ids), "of held-out tokens")
+for name, ids in (("drafter-keep.txt", drafter), ("output-keep.txt", output)):
+    with open(name, "w") as f:
+        f.write(f"# splash-keep-list v1 vocab={vocab}\n" + "".join(f"{i}\n" for i in sorted(ids)))
+```
+
+Check the output list before serving it: the server refuses one that lacks
+its chat format's reasoning or tool-call tokens, and a stop token must be in
+it. Rebuild both when your traffic changes (a new language, a new tool).
 
 ## Muse Glimmer's checkpoints
 
@@ -1099,7 +1213,8 @@ implement, and Q2_0 keeps a Q2_0 token table the rotation cannot gather.
 
 ## Drafts
 
-Every model decodes with a DFlash2 draft. Each family names the repository
+Every model decodes with a DFlash2 draft, but Gemma 4's, which may run without
+one ([Gemma 4's checkpoints](#gemma-4s-checkpoints)). Each family names the repository
 of the DFlash2 checkpoint trained for it (`families.FAMILIES`), which holds
 it as the release publishes it: `config.json` and `model.safetensors`
 (or the shards its index names), and `mask_embedding.safetensors` when the

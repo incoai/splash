@@ -993,6 +993,72 @@ void testAttentionOnlyTarget(metal::MetalBackend &backend) {
           "an attention-only storage's buffers outlived it");
 }
 
+// A pure-attention target loaded without a draft (Gemma 4) keeps states of
+// no bytes, their lengths alone, which the SSD cache keeps all the same: a
+// slot of one page of zeros (CompositeStateLayout::slotPayloadBytes), which
+// its staging, a staged write, a write from the lane and a copy that keeps
+// the RAM state each take, a disk copy that a restore reads nothing of, and
+// a persistent slot the next process takes back at its boundary.
+void testStatesOfNoBytes(metal::MetalBackend &backend) {
+  constexpr model::CompositeStateLayout layout{};
+  static_assert(layout.valid() && layout.cachedBytes() == 0 && layout.slotPayloadBytes() == kHostPageBytes &&
+                model::SlotFile::slotBytesFor(layout.slotPayloadBytes()) == kHostPageBytes);
+  MemoryGovernor governor(backend, backend.capabilities().recommendedMaxWorkingSetBytes, 1, 1,
+                          queryHostMemory, 0);
+  const test::ClaimScope start(governor, ClaimClass::Floor);
+  std::string name = (std::filesystem::temp_directory_path() / "splash-states-XXXXXX").string();
+  require(::mkdtemp(name.data()) != nullptr, "temporary directory could not be made");
+  const std::filesystem::path directory = name;
+  const model::SlotFile::Persistence persistence{directory / "state.slots", directory / "state.records", {}, 8};
+  const auto budget = std::make_shared<model::DiskBudget>(3 * kHostPageBytes);
+  {
+    auto file = std::make_shared<model::SlotFile>(kHostPageBytes, budget, persistence);
+    file->finishAdoption();
+    model::QwenStateStorage storage(backend, governor.allocationAdmission(), layout, file);
+    require(storage.stagingBytes() == kHostPageBytes && storage.stagingState().capBytes == kHostPageBytes,
+            "a storage of states of no bytes holds no staging of a slot's page");
+    require(static_cast<bool>(storage.tryActivateLane(0, 1)), "lane activation failed");
+    storage.updateLengths(0, published(4096));
+    storage.swapParity(0);
+    const auto ram = storage.snapshot(0);
+    require(ram && ram->bytes() == 0 && ram->resident() && ram->canOffload(),
+            "a state of no bytes is no RAM copy the tier takes");
+    auto offloaded = ram->offload({});
+    auto kept = ram->persist({});
+    storage.updateLengths(0, published(8192));
+    auto direct = storage.snapshotToDisk(0, {});
+    require(offloaded && kept && direct && finishWhenReady(*offloaded) && finishWhenReady(*kept) &&
+                finishWhenReady(*direct) && budget->usedBytes() == 3 * kHostPageBytes,
+            "a state of no bytes was not written to a slot of a page");
+    for (const auto *write : {offloaded.get(), kept.get(), direct.get()})
+      require(!write->state()->resident() && write->state()->bytes() == 0, "a disk copy of no bytes is resident");
+    require(!storage.snapshotToDisk(0, {}), "a full quota admitted a fourth state");
+    direct->state()->label(std::vector<std::byte>(8, std::byte{7}));
+    require(static_cast<bool>(storage.tryActivateLane(1, 2)), "lane activation failed");
+    bool committed = false;
+    require(!storage.beginRestore(1, *offloaded->state(), true, {}, [&] { committed = true; }) && committed &&
+                storage.metadata(1).lengths == published(4096),
+            "a disk copy of no bytes did not restore its lengths at once");
+    require(file->synchronize({})->wait(), "the state file did not synchronize");
+    file->seal();
+    storage.releaseLane(0, 1);
+    storage.releaseLane(1, 2);
+  }
+  auto file = std::make_shared<model::SlotFile>(kHostPageBytes, budget, persistence);
+  model::QwenStateStorage storage(backend, governor.allocationAdmission(), layout, file);
+  require(file->records().size() == 1 && file->records()[0].label == std::vector<std::byte>(8, std::byte{7}),
+          "the next process did not find the labelled state of no bytes");
+  const auto adopted = storage.adopt(file->records()[0], 8192);
+  file->finishAdoption();
+  require(adopted && !adopted->resident() && adopted->bytes() == 0, "a state taken back is not a disk copy");
+  require(static_cast<bool>(storage.tryActivateLane(0, 3)), "lane activation failed");
+  require(!storage.beginRestore(0, *adopted, true, {}, [] {}) && storage.metadata(0).lengths == published(8192),
+          "a state of no bytes taken back did not restore its lengths");
+  storage.releaseLane(0, 3);
+  std::error_code ignored;
+  std::filesystem::remove_all(directory, ignored);
+}
+
 // A lane's cells hold their decode tapes after their states
 // (GdnStateLayout::runningCellBytes), in views of their own, and the pool
 // keeps, counts and releases a cell with its tape. A lane taken from the pool
@@ -1272,6 +1338,36 @@ void clearAfterTail(metal::MetalBackend &backend, model::QwenStateStorage &stora
   word(destination) = 0;
 }
 
+// A draft whose config names full_attention layers (Gemma 4's z-lab draft:
+// four sliding layers and a full one) keeps a linear key and value tensor of
+// fullKvSlots slots for each full layer: the lane state counts those bytes
+// and the rings hand that many slots to the attention bound checks.
+void testFullAttentionDraftRing(metal::MetalBackend &backend) {
+  constexpr model::DraftStateLayout full{5, 8, 128, 5120, uint64_t{1} << 4, 4096};
+  static_assert(full.valid());
+  require(full.layerTensorBytes(0) == kDraftState.tensorBytes() &&
+              full.layerTensorBytes(4) == uint64_t{8} * 4096 * 128 * 2,
+          "full-attention draft tensor formula is wrong");
+  require(full.ringBytes() == 2 * (4 * kDraftState.tensorBytes() + uint64_t{8} * 4096 * 128 * 2),
+          "full-attention draft state formula is wrong");
+  require(!model::DraftStateLayout{5, 8, 128, 5120, uint64_t{1} << 4, 4000}.valid(),
+          "untiled full-attention slots were accepted");
+  const auto tracker = std::make_shared<model::StateAllocationTracker>();
+  {
+    const model::DFlashDraftRing ring(backend, tracker, full, "full-draft-ring");
+    const auto &layers = ring.layers();
+    require(layers.size() == 5 && layers[0].kvSlots == SPLASH_DRAFT_SLIDING_WINDOW &&
+                layers[4].kvSlots == 4096 &&
+                layers[4].keys.sizeBytes() == full.layerTensorBytes(4) &&
+                layers[4].values.sizeBytes() == full.layerTensorBytes(4) &&
+                layers[3].keys.sizeBytes() == kDraftState.tensorBytes(),
+            "the full-attention draft ring holds the wrong slots");
+    require(tracker->bytes.load() >= full.ringBytes(),
+            "the full-attention draft ring was not counted");
+  }
+  require(tracker->bytes.load() == 0, "the full-attention draft ring was not released");
+}
+
 void run(const std::string &metallib) {
   using model::QwenCompositeState;
   using model::QwenLogicalLengths;
@@ -1279,6 +1375,7 @@ void run(const std::string &metallib) {
 
   testLayoutFormulas();
   metal::MetalBackend backend(metallib);
+  testFullAttentionDraftRing(backend);
   testOffloadAllocationFailure(backend);
   testDiskRestore(backend);
   testExactCachedStatesRestoreEveryByte(backend);
@@ -1290,6 +1387,7 @@ void run(const std::string &metallib) {
   testPersistKeepsTheRamCopy(backend);
   testReservations(backend);
   testAttentionOnlyTarget(backend);
+  testStatesOfNoBytes(backend);
   testTapesRideWithTheirCells(backend);
   testKeptLaneBesideALaneInService(backend);
   testAccountingAcrossCapturesAndRestores(backend);

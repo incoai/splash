@@ -452,7 +452,8 @@ metal::MetalBuffer Inkling2LoopTarget::addPrefillEnd(PrefillStep &step) const {
 }
 
 void Inkling2LoopTarget::addHeadBatch(metal::CommandGraph &graph, metal::MetalBuffer hidden, metal::MetalBuffer,
-                                      metal::MetalBuffer logits, uint32_t rows, ops::LinearScratch scratch) const {
+                                      metal::MetalBuffer logits, uint32_t rows, ops::LinearScratch scratch,
+                                      metal::MetalBuffer) const {
   addHead(graph, operators_.linear(), std::move(hidden), std::move(logits), rows, scratch, {});
 }
 

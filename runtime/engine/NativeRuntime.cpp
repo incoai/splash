@@ -244,6 +244,8 @@ bool NativeRuntime::handleRequest(protocol::RequestFrame &request) {
     engineRequest.flags = request.flags & kRequestFlagBits;
     engineRequest.thinkingBudget = request.thinkingBudget;
     engineRequest.cacheSalt = request.cacheSalt;
+    engineRequest.mtpDumpPath = std::move(request.mtpDumpPath);
+    engineRequest.mtpDumpPositions = std::move(request.mtpDumpPositions);
     engineRequest.returnProgress =
         request.flags & protocol::kReturnProgressFlag;
     engineRequest.deadlineMilliseconds =

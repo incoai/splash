@@ -217,7 +217,12 @@ def _content(content):
         if kind == "input_image":
             image_url = part.get("image_url")
             url = image_url.get("url") if isinstance(image_url, dict) else image_url
-            parts.append(media_part(url, "image_url"))
+            # Its detail is the part's own (Responses' input_image).
+            parts.append(
+                media_part(
+                    url, "image_url", image_url if isinstance(image_url, dict) else part
+                )
+            )
         elif kind == "input_file":
             parts.append(
                 {"type": "file", "file": {k: v for k, v in part.items() if k != "type"}}

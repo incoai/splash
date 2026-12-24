@@ -50,6 +50,8 @@ model::DFlashDraftLayout draftOf(std::string_view family) {
     return test::inkling2Draft();
   if (family == model::MuseGlimmerLayout{}.family)
     return test::museGlimmerDraft();
+  if (family == model::Gemma4Layout{}.family)
+    return test::gemma4Draft();
   throw std::logic_error(std::string(family) + " has no draft to take its values with");
 }
 

@@ -6,6 +6,7 @@ checks a --sampling-default by the rule a request's value meets
 """
 
 import hashlib
+import os
 
 from . import protocol as wire
 from .errors import APIError
@@ -121,3 +122,47 @@ def cache_salt(body):
         salt.encode("utf-8", "surrogatepass"), digest_size=16, person=b"splash-salt"
     ).digest()
     return int.from_bytes(digest, "little")
+
+
+def mtp_dump_path(body):
+    """The shard path of an ec_dump request ({"path": "/abs/file"}), empty
+    without one: the engine writes MTP-drafter training data of the prompt
+    there (runtime/model/MtpDump.hpp) and keeps the request out of its cache.
+    The path is absolute, in a directory that exists."""
+    dump = body.get("ec_dump")
+    if dump is None:
+        return ""
+    path = dump.get("path") if isinstance(dump, dict) else None
+    if (
+        not isinstance(path, str)
+        or not os.path.isabs(path)
+        or "\0" in path
+        or len(path.encode("utf-8", "surrogatepass")) > wire.MAX_MTP_DUMP_PATH_BYTES
+    ):
+        raise APIError(400, 'ec_dump must be {"path": an absolute file path}')
+    if not os.path.isdir(os.path.dirname(path)):
+        raise APIError(400, "ec_dump's path must be in a directory that exists")
+    return path
+
+
+def mtp_dump_positions(body):
+    """An ec_dump request's "positions": prompt positions, ascending, whose
+    final-normed hidden rows alone its shard holds (a hidden-only shard,
+    version 2: no K/V, no logits, no head); empty without them (every
+    position's whole record)."""
+    dump = body.get("ec_dump")
+    at = dump.get("positions") if isinstance(dump, dict) else None
+    if at is None:
+        return ()
+    if (
+        not isinstance(at, list)
+        or not 0 < len(at) <= wire.MAX_MTP_DUMP_POSITIONS
+        or any(type(p) is not int or p < 0 for p in at)
+        or any(b <= a for a, b in zip(at, at[1:]))
+    ):
+        raise APIError(
+            400,
+            "ec_dump's positions must be 1 to "
+            f"{wire.MAX_MTP_DUMP_POSITIONS} ascending prompt positions",
+        )
+    return tuple(at)

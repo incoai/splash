@@ -370,7 +370,10 @@ def tokenizer_reasoning(directory, chat_format):
             directory = Path(scratch)
         tokenizer = load_tokenizer(directory)
     templates = ChatTemplates(
-        tokenizer, opens_own_message=chat_format.opens_own_message
+        tokenizer,
+        opens_own_message=chat_format.opens_own_message,
+        think_close=chat_format.template_think_close,
+        generation_prompt_varies=chat_format.generation_prompt_varies,
     )
     return dict(templates.select(None).reasoning)
 
@@ -379,12 +382,24 @@ class ChatTemplates:
     """The tokenizer's templates, or a custom one in their place, probed and
     chosen once at startup."""
 
-    def __init__(self, tokenizer, *, override=None, opens_own_message=False):
+    def __init__(
+        self,
+        tokenizer,
+        *,
+        override=None,
+        opens_own_message=False,
+        think_close=THINK_END,
+        generation_prompt_varies=False,
+    ):
         """override, a custom template's source (read_template_file), is the
         one template every request renders with, in place of all the
         tokenizer defines. opens_own_message: the model opens its own
         message (ChatFormat.opens_own_message), so its templates' generation
-        prompt is empty."""
+        prompt is empty. think_close: the close the templates write after a
+        reply's reasoning (ChatFormat.template_think_close).
+        generation_prompt_varies: each request finds its own generation
+        prompt (ChatFormat.generation_prompt_varies), so a custom template
+        need not end every probe conversation with the same one."""
         if override is not None:
             named = {None: override}
         else:
@@ -400,9 +415,11 @@ class ChatTemplates:
         prepared = {}
         for source in named.values():
             if source not in prepared:
-                prepared[source] = _prepare(render, encode, source, opens_own_message)
+                prepared[source] = _prepare(
+                    render, encode, source, opens_own_message, think_close
+                )
         self.templates = {name: prepared[source] for name, source in named.items()}
-        if override is not None:
+        if override is not None and not generation_prompt_varies:
             _require_generation_prompt(render, self.templates[None])
 
     def select(self, tools):
@@ -522,7 +539,7 @@ def _require_generation_prompt(render, template):
     raise ChatTemplateError(f"the custom chat template serves no request: {reason}")
 
 
-def _prepare(render, encode, source, opens_own_message):
+def _prepare(render, encode, source, opens_own_message, think_close=THINK_END):
     original = _original(render, source)
     later_system = UNSUPPORTED
     if original == RENDERS:
@@ -552,7 +569,7 @@ def _prepare(render, encode, source, opens_own_message):
         _generation_prompts(render, encode, source, opens_own_message),
         probe,
         *_reasoning(render, source),
-        _thinking_end(render, source),
+        _thinking_end(render, source, think_close),
         _template_reads(source, "reasoning_effort"),
         _declaring(render, source),
         _frames_text_parts(render, source),
@@ -580,10 +597,11 @@ def _template_reads(source, variable):
         return False
 
 
-def _thinking_end(render, source):
+def _thinking_end(render, source, think_close=THINK_END):
     """What the template writes from the end of a reply's reasoning through
-    its close, such as Qwen's line break then </think>. None where the
-    template renders no reasoning in a turn, or no </think> after it."""
+    its close, think_close, such as Qwen's line break then </think>. None
+    where the template renders no reasoning in a turn, or no close after
+    it."""
     rendered = _outcome(
         render,
         source,
@@ -597,10 +615,10 @@ def _thinking_end(render, source):
     )
     reasoning = _CALL["reasoning_content"]
     start = rendered.find(reasoning) if isinstance(rendered, str) else -1
-    end = rendered.find(THINK_END, start) if start >= 0 else -1
+    end = rendered.find(think_close, start) if start >= 0 else -1
     if end < 0:
         return None
-    return rendered[start + len(reasoning) : end + len(THINK_END)]
+    return rendered[start + len(reasoning) : end + len(think_close)]
 
 
 def _needs_tool_call_id(render, source):

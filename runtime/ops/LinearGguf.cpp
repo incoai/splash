@@ -738,7 +738,7 @@ void Linear::addGgufRegister(metal::CommandGraph &graph, const LinearBuffers &b,
           throw std::invalid_argument(std::string("the register tile does not take ") + s.name() + " weights of " +
                                       std::to_string(s.inputSize) + " inputs");
         // Each K partition takes whole coefficient units of the segment's format.
-        if (s.inputSize / quant_register_unit(s.formatId) < config.splits)
+        if (quant_register_units(s.formatId, s.inputSize) < config.splits)
           throw std::invalid_argument(std::string("the register tile takes a coefficient unit per split: ") +
                                       std::to_string(config.splits) + " splits of " + s.name() + " weights of " +
                                       std::to_string(s.inputSize) + " inputs");
@@ -1031,9 +1031,9 @@ void addGgufPrefillInt8Quantize(metal::CommandGraph &graph, const metal::MetalBu
 
 void addGgufFloat(metal::CommandGraph &graph, metal::MetalBuffer input, const QuantizedSegment &weights,
                   metal::MetalBuffer output, uint32_t rows, uint32_t outStride, uint32_t outOffset,
-                  FloatOutput type, FloatPlan plan) {
+                  FloatOutput type, FloatPlan plan, FloatInput inputType) {
   const FloatProjection projection{&weights, std::move(output), outStride, outOffset, plan};
-  addGgufFloat(graph, std::move(input), {&projection, 1}, rows, type);
+  addGgufFloat(graph, std::move(input), {&projection, 1}, rows, type, inputType);
 }
 
 // A threadgroup of either tile runs its columns and rows of metal/abi/Gguf.h
@@ -1042,15 +1042,18 @@ void addGgufFloat(metal::CommandGraph &graph, metal::MetalBuffer input, const Qu
 // added; a dispatch's slots past its last projection bind that one's buffers
 // again and take no columns.
 void addGgufFloat(metal::CommandGraph &graph, metal::MetalBuffer input, std::span<const FloatProjection> projections,
-                  uint32_t rows, FloatOutput type) {
+                  uint32_t rows, FloatOutput type, FloatInput inputType) {
+  const bool floatInput = inputType == FloatInput::Float32;
   const uint32_t k = projections.empty() ? 0 : projections.front().weights->inputSize;
   if (!rows || !k || k % 8) throw std::invalid_argument("invalid float projection");
   for (const FloatProjection &p : projections) {
     const QuantizedSegment &w = *p.weights;
     const uint32_t n = w.outputSize;
     if (!w.isFloat() || w.inputSize != k || !n || n % 8 || p.outOffset + uint64_t{n} > p.outStride ||
-        (p.plan.tile == FloatTile::NeuralAccelerator && !floatAcceleratorRuns(rows, k)))
+        (p.plan.tile == FloatTile::NeuralAccelerator && (!floatAcceleratorRuns(rows, k) || floatInput)))
       throw std::invalid_argument("invalid float projection");
+    if (floatInput && type != FloatOutput::Float32)
+      throw std::invalid_argument("a float projection of fp32 inputs writes fp32");
     // The rows of a quantized format write fp32, the MoE router's scores.
     if (w.quantizedRows() && type != FloatOutput::Float32)
       throw std::invalid_argument("a float projection of quantized rows writes fp32");
@@ -1058,7 +1061,7 @@ void addGgufFloat(metal::CommandGraph &graph, metal::MetalBuffer input, std::spa
     requireBytes(p.output, rowBytes(rows, p.outStride, uint64_t{p.outOffset} + n, elementBytes(type)),
                  "float projection output");
   }
-  requireBytes(input, uint64_t{rows} * k * 2, "float projection input");
+  requireBytes(input, uint64_t{rows} * k * elementBytes(inputType), "float projection input");
   for (size_t first = 0; first < projections.size();) {
     const FloatProjection &lead = projections[first];
     size_t count = 1;
@@ -1083,7 +1086,7 @@ void addGgufFloat(metal::CommandGraph &graph, metal::MetalBuffer input, std::spa
     }
     const uint32_t rowTiles = (rows + tileRows - 1) / tileRows;
     graph.add(std::string(accelerator ? "gguf_float_na_" : "gguf_float_") + lead.weights->name() + "_" +
-                  (type == FloatOutput::Float32 ? "f32" : "bf16"),
+                  (type == FloatOutput::Float32 ? "f32" : "bf16") + (floatInput ? "_xf32" : ""),
               std::move(bindings), params,
               lead.plan.rowsFirst ? metal::DispatchSize{rowTiles, tiles, 1} : metal::DispatchSize{tiles, rowTiles, 1},
               {accelerator ? GGUF_FLOAT_NA_THREADS : GGUF_FLOAT_THREADS, 1, 1});

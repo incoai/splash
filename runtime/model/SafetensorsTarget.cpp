@@ -138,8 +138,9 @@ SafetensorsTargetLoader::SafetensorsTargetLoader(metal::MetalBackend &backend, W
     : TargetImages(backend, images, std::shared_ptr<std::vector<gguf::Image>>(planned, &planned->images),
                    [planned] { planned->checkpoint.checkUnchanged(); }, plan.layerImages, plan.firstMoeLayer,
                    std::move(table), experts, weights),
-      planned_(std::move(planned)) {
-  const gguf::PlanOptions options = readingValues(planOptions());
+      planned_(std::move(planned)), headRows_(plan.headRows) {
+  gguf::PlanOptions options = readingValues(planOptions());
+  options.headRows = headRows_;
   SafetensorsTargetPlan::Images plannedImages = plan.images(planned_->checkpoint, options);
   planned_->images = std::move(plannedImages.images);
   float32Norms_ = plannedImages.float32Norms;

@@ -236,6 +236,7 @@ paths for `--model-dir`, `--draft-model`, `--mmproj`, `--lora` and
 | `--max-cache-disk` | `auto` | SSD quota for cached KV pages and states: `auto` follows the volume, a quarter of its free space beyond a floor of 10 GiB (5% of a volume under 200 GiB), at most 32 GiB; a size such as `16G` is held as given while the volume keeps that floor; `0` turns the cache off. Kept for the session, or across restarts with `--persistent-cache`. See [SSD cache](#ssd-cache). |
 | `--max-cache-disk-writes` | `0` (no limit) | The most the SSD cache writes a day, e.g. `200G`. See [SSD cache](#ssd-cache). |
 | `--cache-history-spacing` | `8K` | How far apart, in tokens, the SSD cache writes the points of a conversation's earlier turns once it goes on, from `4K`. A turn regenerated or edited there recomputes from the nearest one: a smaller spacing recomputes less and writes more to the SSD. Needs the SSD cache. |
+| `--log-reuse-divergence` | Off | `on` logs, for each request whose prompt parts from the cached KV before its end, a `Reuse divergence · request N · cached C · KV K · page P · token T · cached ids … · prompt ids …` line: the tokens it resumed at, where the KV match ended, the first page no block matched, the token where the prompt parts from the cached block that shares most of that page, and up to 8 token ids of that block and of the prompt from there. Ids only, never text; `cached ids none` where no page matched before it. |
 | `--persistent-cache` | Off | Keep the SSD cache across restarts. See [persistent cache](#persistent-cache). |
 | `--cache-dir` | `~/Library/Caches/Splash/prefix-cache` | Where `--persistent-cache` keeps its files; needs `--persistent-cache`. |
 | `--served-model-name` | None | Additional model name the API accepts; repeatable. See [API model aliases](#api-model-aliases). |
@@ -261,6 +262,18 @@ paths for `--model-dir`, `--draft-model`, `--mmproj`, `--lora` and
 | `--activations` | `auto`; Inkling-2, Qwen4-35B-A3B and Muse Glimmer: `bf16` | On M5 and later Macs, whose GPUs multiply int8 at twice their bf16 rate, `auto` rounds activations to int8 on the paths chosen for their speed and leaves the others bf16: prefill chunks of more than 64 rows through a target's MLX 4-, 5- and 8-bit weights in groups of 64 and its Q8_0 weights (a GGUF's attention and GDN projections), a resident MoE model's MLX 4- and 5-bit experts in groups of 64 too, in chunks of six or more routes an expert (192 rows on Qwen3.6-35B-A3B), rounded per row and 64 inputs, about a quarter less time to the first token on Qwen3.8-27B MLX 4-bit; a Ternary-Bonsai (rotated PQ2_0) model's decode, its vocabulary heads included, in every projection plan of 16 rows or more whatever its lanes, 13-16% less time a cycle on a 20-core M5 Pro; and attention over the INT8 KV cache where a split reads 8 pages or more, 4-7% sooner first tokens at 32K-64K (see [KV cache precision](#kv-cache-precision)). An image encode keeps every activation bf16 under either value, an Inkling 2 Q8_0 projector's too ([Vision](models.md#vision)). `bf16` is a precision opt-out for evaluations and bf16 parity: every activation stays bf16, and a [persistent cache](#persistent-cache) keeps what it computes apart from what an `auto` run computed, so neither restores the other's. What `auto` costs, as next-token KL against bf16: about 2.2e-3 for Qwen3.8-27B MLX 4-bit's prefill on the GPU alone, 2.8e-4 for Bonsai's decode, and with INT8 queries 1.37x the KL the INT8 KV cache alone gives Qwen3.8-27B. The Neural Engine split, which multiplies its part in int8 whatever this option, has its own switch, `--disable-ane`. Each start prints one line once its warmup has planned every class of chunk and step, `Runtime precision on GPU family N with C cores: …`, that names how the target's 16-bit projections loaded (`--weights`: `q8, 16-bit projections as Q8_0` or `published, as their files store them`), the KV format, the cached states' storage and the activations it runs at: under `auto`, the int8 paths this model's plans took on that GPU (prefill chunks of more than 64 rows, rotated PQ2_0 projections in decode and in prefill chunks of up to 32 rows) and whether its attention scores INT8 queries over long histories, none of them on a Mac before M5; and whether a Neural Engine split serves, which multiplies its share in int8; `/status` reports `--cached-states` and `--activations` as `identity.cache.cached_states` and `activations`, beside the KV format. See [kernel selection](internals.md#kernel-selection). Inkling-2's default is `bf16`, since `auto` takes only about 3 to 8% off its prompts, and Qwen4-35B-A3B's, since its GGUFs' int8 paths take nothing off its prompts (4K and 32K prefill within 2%) while moving its next tokens most of any precision option (median KL 7.7e-3 against bf16); `--activations auto` gives either `auto`, which takes about a tenth off a 4K prompt's GPU time on Qwen4-35B-A3B's MLX 4-bit checkpoint (32-core M5 Max): less than the 13-19% it took off the time to the first token in 1.8.2 (7.7K-41K tokens, 20-core M5 Pro), as bf16 experts prefill faster since. Muse Glimmer's default is `bf16` as well. `auto` prefills it faster where its projections take an int8 path: an MLX 4-bit pack's in groups of 64, which take the int8 prefill tile, and a GGUF's Q8_0 ones, as ggml-org's Q4_K_M's attention's are and every one of its BF16 release's under `--weights auto`; its publisher's Q4_K GGUF's take none, so that there only its attention's INT8 queries over long histories change. Where `auto` changes its arithmetic, on those paths and queries, it is less exact: its next tokens move further from the fp32 reference's than on bf16, and beside a [LoRA adapter](models.md#lora-adapters) on its attention its rounding can take much of the update away at a row. `--activations auto` gives it `auto`. |
 | `--loop-adapter` | none | A looped Qwen4 adapter's folder, `loop_adapter_mlx.json` and `loop_adapter_mlx.safetensors` as [Looped-Qwen4-35B-A3B](https://huggingface.co/sliderforthewin/Looped-Qwen4-35B-A3B) ships them (its `mlx/default_t2` or `mlx/default_t3`), local or as `OWNER/REPO:FOLDER`, fetched at start: the target runs the loop the manifest names, its middle layers two or three times a token. Qwen4-35B-A3B alone; see [loop adapters](models.md#loop-adapters). |
 | `--verify-rows` | `auto` | The rows decode cycles verify: `auto` gives each cycle the step of the most expected accepted tokens per cost, by the costs the Mac measured at a start and what its cycles show a long history adds to them (on a target whose experts stream, the rows whose chance of a token is worth their time by its cycles' cost line, within a step of the expert store's fewest whole rounds of 32 rows that hold an anchor a lane and a draft's block: one round up to 24 lanes, two up to 56, three past them), which is faster but makes greedy and seeded outputs vary from run to run; `all` verifies every row of a draft's block a lane, whatever output it has left, so those outputs repeat when a request runs alone with the same cached prefixes and memory to spare, though a repeat the prefix cache serves can differ from its first run (to compare cold runs, give each request a fresh `cache_salt`); on a target whose experts stream, its steps of five lanes or more pass the expert store's 32 rows and load their experts in two rounds or more, as many as their rows may route experts. See [drafts](models.md#drafts) and [sampling](api.md#sampling). |
+| `--mtp-depth` | `4` | The tokens each chain of a Gemma 4 checkpoint's MTP drafter (`language_model.mtp.*`) drafts, 1 to 15, which a cycle of a model served without a draft verifies where no lookup chain matches; `off` (or `0`) loads no drafter. Each request the drafter drafted for ends with an `MTP · request N · …` line, and a stop with an `MTP summary · requests N · …` line: chains drafted and verified, the drafts accepted by depth, and the cycles it drafted none and why (a lookup chain matched, the step laid the chain no row, …). Its chains run in each cycle's command ahead of the target's part, so their time is the cycle's, and their tokens count in the request's speculative counts. Other models ignore it. |
+| `--mtp-precision` | `4bit` | How the MTP drafter's projections load: `4bit` quantizes them as MLX's affine 4-bit in groups of 64, `bf16` keeps them as the checkpoint stores them, about four times the memory and the bytes a draft reads. |
+| `--mtp-keep-list` | none | A file of the tokens the MTP drafter may draft: UTF-8 text whose first line is `# splash-keep-list v1 vocab=N`, `N` the model's vocabulary, then one decimal token id a line, strictly ascending, at least one. The drafter loads a copy of its head's (its `embed_tokens`, 262,144 rows on Gemma 4 26B-A4B) rows of those tokens beside the whole head, and a lane's chain drafts over the copy, reading that share of the head's bytes, while its token and its last 63 tokens lie in the list, else over the whole head, as a DFlash2 draft chooses its vocabulary subset ([Gemma 4's checkpoints](models.md#gemma-4s-checkpoints)); the `MTP` lines count the chains over each (`narrow head`, `full`). The copy costs its rows' bytes (41 MiB for 75,030 tokens at 4-bit). The drafter's input still embeds any token, and the target verifies every draft, so answers do not change. The start refuses a file of another header or vocabulary, an id past the vocabulary, out of order or not a number, naming the line, and an empty list. |
+| `--output-keep-list` | none | **Lossy**: answers can differ from the full model's, as a token off the list is never written. A file, as `--mtp-keep-list`'s, of the tokens a Gemma 4 MLX checkpoint may write. Its output head (the token table, 262,144 rows on Gemma 4 26B-A4B, which every row of a decode cycle reads) loads those rows alone, the last repeated to a whole 512 rows, and a DFlash2 draft (`--draft-model`) proposes from the same rows, its candidates the listed tokens; a token off the list has no logit, so it is never selected or sampled, a grammar's or token mask's tokens are those it shares with the list (a request whose mask admits none of the list fails, as one whose logits admit no token), a drafted or looked-up token off the list is rejected by its verification, and a score request that names a token off the list fails (`score logit is not finite`). Selected tokens are vocabulary ids, and a prompt may hold any token. The engine refuses a malformed file as `--mtp-keep-list` does, a list without a stop token (`<eos>`, `<turn\|>`, `<\|tool_response>`), and any other model; the server, before the engine starts, a list without a token its chat format reads a reply's reasoning and tool calls by (`<\|tool_call>`, `<tool_call\|>`, `<\|"\|>`, `<\|channel>`, `<channel\|>`, `thought` and the newline after it; `constraints.check_output_keep_list` reads them from `server/chat_format.py`). On an M3 Pro the head of 181,760 rows took 2.65 ms a row against 3.82 for all (`gguf-projection-benchmark af4g64 2816 K logits`). |
+| `--experts-per-token` | the model's (8) | Routed experts a Gemma 4 token takes in prefill and decode, 1 to 16 and at most the model's experts (128); the MTP drafter, a dense FFN, is untouched. The router ranks all experts by score and weights the chosen ones as `--expert-weight-scale` says; buffers, tiles and the expert store's plan take the served count. Another count than the model's keeps a persistent cache and step costs of its own. A research option: answers change. |
+| `--expert-weight-scale` | `raw` | `raw`: the chosen experts' weights are the softmax of their scores, as the model weights its own 8 (Gemma 4 renormalizes over the chosen, so they sum to 1 at any count). `mass`: the MoE output after its norm (`post_ffw_norm_2`, which takes back any common factor of the weights) is times the chosen experts' share of the softmax mass of the model's own top 8, the sum of the top N's over the top 8's softmax weights (arXiv 2612.13386 Eq. 4, token alpha). The same as `raw` at the model's own count. |
+| `--ane-dense-ffn` | Off | `ROWS`, 128 to 2048: a Gemma 4 target's dense FFN (GELU, beside its experts) runs whole on the Neural Engine in prefill chunks of `ROWS` rows or more, W8A8 from its weights at the start, while the GPU runs the experts; the start verifies it against the GPU's (`Neural Engine FFN split at the given share 1.00 ...`). No calibration or breaker: a research option, to be measured. Any other model is refused. |
+| `--ane-dense-ffn-precision` | `w8a8` | The values `--ane-dense-ffn`'s Neural Engine FFN reads. `w8a8`: int8 weights and activations, each row and token under its own scale. `fp16`: the same rotated, scaled weights, inputs and intermediate rows in fp16, unrounded to int8: closer to the GPU's FFN, twice the weight staging memory. Needs `--ane-dense-ffn`. |
+| `--cpu-prefill` | `auto` | `off`, `on` (0.15) or a share up to 0.5: the performance cores compute that share of a Gemma 4 target's attention input projections (q, k, v) in FP16, beside the GPU, in prefill chunks of 1,024 rows or more. `auto` is `on` for the 26B-A4B on an 18-core M3 Pro, where it reads agent histories in 1.7% less time, and `off` on every other GPU, unmeasured. Holds FP16 copies of that share of the weights (about 250 MB at 0.15), which the memory plan counts. Past its best share the GPU waits for the CPU. A product that fails is computed again and stops the split, as eight in a row of over 500 ms do. A share given for any other model is refused. |
+| `--ane-attention` | `off` | `on`: in the full-attention layers of a Gemma 4 26B-A4B target over INT8 K/V, the Neural Engine attends the oldest whole pieces of 4,096 history tokens (at most four) in FP16 while the GPU attends the rest, in prefill commands of one prompt's 1,024 rows or more. The pieces follow both agents' measured rates, none where that gains less than 5%. `auto` is `on` on Apple9 GPUs and `off` elsewhere. Holds about 240 MB of surfaces, which the memory plan counts. A failed evaluation runs its command again on the GPU and stops the split; a start whose check fails serves on the GPU alone. Answers can differ slightly ([Attention shared with the Neural Engine](internals.md#attention-shared-with-the-neural-engine)). `on` for any other model is refused. |
+| `--organ` | none | **Lossy**: a [CORTEX organ](organs.md) file (`organ.safetensors`) a Gemma 4 MLX checkpoint's final hidden rows pass before the head; rows it does not fire in are unchanged. Repeatable, at most 8 with `--organ-observe`. `/status` counts its fires (`organs`). Experimental. |
+| `--organ-observe` | none | An organ file that only counts where it would fire (`/status` `organs`) and changes no answer. Repeatable. |
 | `--allow-idle-sleep` | Off | Let the Mac sleep automatically while requests run; by default it stays awake until they finish (the display may still sleep). |
 
 Sizes (`--max-memory`, `--max-cache-disk`, `--max-cache-disk-writes`,
@@ -1092,7 +1105,12 @@ waits for that memory, and take at most a quarter of its writes in flight. The
 [persistent cache](#persistent-cache) copies points by progress instead,
 whether memory has run short or not and while their requests run too, and makes
 room for them only from copies no state needs, history and conversations memory
-has let go that no request has used for six hours.
+has let go that no request has used for six hours. A model whose
+states hold no bytes, Gemma 4 served without a draft, keeps every state in
+memory, so its history is always also in memory: there a copy ahead takes the
+SSD copy of such history too, and the window parts of its tail with it, so a
+conversation that goes on keeps the tails of its newest points rather than of
+every point it passed.
 
 Once a conversation goes on, the restore points of its earlier turns are
 history. As they leave memory the cache writes a conversation's first one and
@@ -1278,7 +1296,11 @@ its own). The manifest names each image's path, declared size and
 header, the format each of its tensors loads in (so a model's 16-bit projections loaded
 under `--weights auto` and under `--weights original` keep two caches, and a model without them one), and the SHA-256 of the assembly's `model.json`, which records the
 resolved sources and each linked file's path, size, modification time and digest
-([Installation](internals.md#installation)). One engine holds a directory at a time;
+([Installation](internals.md#installation)). The manifest leaves out the images
+whose plan marks them as computing nothing a restore point holds (`gguf::Image::cacheFree`): a
+Gemma 4 MLX checkpoint's output head and its MTP drafter's images, so a start with
+`--output-keep-list`, `--mtp-keep-list`, another `--mtp-precision` or `--mtp-depth off` reads the
+cache of one without them. One engine holds a directory at a time;
 another waits 20 s, then uses temporary files, as
 `auto` does when the root's volume is not local or leaves the cache too little
 room.
@@ -1331,27 +1353,37 @@ memory lets them go or a crash comes) together, the least recently used first,
 and the only copies of a prefix memory no longer holds, which cost a hit, last. A
 write takes room only from what is worth less than what it writes. A point's
 copies, being copies of what memory holds, take room only from copies no state
-needs, from history, and then from the conversation unused longest that memory
-has let go, once that is six hours. A quota that holds no such conversation
-refuses a newer point (`write_behind.refused`) rather than take that of another
-conversation memory holds, which the other's next point would write again whole,
-and so on in turn (on Inkling-2-Mini at a 7G quota, 168-359 GB in 23 minutes
-before this rule). A point's chain is copied before its state, so a refused
-point leaves no state copy, only copies its next attempt goes on from, and an
-attempt that finds no room writes nothing: conversations that memory holds write
-nothing once the quota is full, with nobody new arriving. Memory letting pages
-go writes them as before, taking the room of history and of copies of what
-memory holds, those of the conversation used longest ago first.
+needs, from history, and then from conversations that are not live: the
+conversation unused longest that memory has let go, once that is six hours,
+and the newest point of the conversation used longest ago, with every copy
+only it needed,
+once as many conversations as `--max-concurrent-requests` allows at once
+were used after it. The head those conversations share stays while any of
+them keeps a point, so the next conversation resumes at it. A loop whose
+every iteration is a new conversation so keeps its newest conversations on
+the SSD, where finished ones used to fill the quota and every new point was
+refused. Between live conversations the earlier rule stands: under a full
+quota with nothing idle left a conversation's newer point is refused
+(`write_behind.refused`) rather than take another live conversation's
+point, which that conversation's next point would write again whole, and so
+on in turn (on Inkling-2-Mini at a 7G quota, 168-359 GB in 23 minutes before
+that rule); as the live ones are no more than the requests that run at once,
+none of them has that many used after it. A point's chain is copied before its state, so a refused point
+leaves no state copy, only copies its next attempt goes on from, and an
+attempt that finds no room writes nothing: with nobody new arriving, a full
+quota writes nothing. Memory letting pages go writes them as before, taking
+the room of history and of copies of what memory holds, those of the
+conversation used longest ago first.
 
 What a crash takes back depends on which of three states the cache is in:
 
 - While the quota has room, every conversation's newest point within a stride
   is on the SSD, and the crash bound above holds.
 - Once the quota is full, a new point takes the room of the conversation unused
-  longest that memory has let go, and the crash bound still holds for the
-  conversations memory has. Where none is unused for six hours, as in a quota
-  that fills sooner, or while memory holds every conversation that fills it, new
-  points are refused: each conversation keeps the last point it had copied, or
+  longest that memory has let go, or of one used before as many others as run
+  at once, and the crash bound still holds for the conversations memory has.
+  Where neither is left, as while the quota holds only conversations in use,
+  new points are refused: each conversation keeps the last point it had copied, or
   none, and a crash loses everything past it, more than a stride, up to the
   whole conversation. The log says so when a copy ahead first finds no room, and
   again each time one does after another found room. What a restart takes back
@@ -1380,7 +1412,9 @@ blocks of a point's chain again leaves their copies to the point: they count as
 its copies, not as the request's KV. One whose KV spills writes its own over
 them before its pages spill.
 
-A start takes back every recorded point whose chain is whole. A clean stop
+A start takes back every recorded point whose chain is whole; the
+conversations the last process finished give their room to new points as any
+idle conversation does. A clean stop
 writes the waiting points (newest first, up to 6 s; while the write budget is
 spent none, and the log says how many it left), gives up the copies no point
 needs (up to 2 s), such as those of the blocks a long request wrote past its

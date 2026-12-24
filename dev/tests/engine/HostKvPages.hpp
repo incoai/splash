@@ -59,7 +59,8 @@ public:
     return result;
   }
   [[nodiscard]] std::vector<std::span<std::byte>> blockSpans(std::span<const uint32_t> pages) const {
-    std::vector<uint32_t> regionLayers(layout_.attentionLayers);
+    // A shared slot once (kv::Layout::packedBase).
+    std::vector<uint32_t> regionLayers(layout_.blockRegions());
     for (uint32_t layer = 0; layer < layout_.attentionLayers; ++layer)
       regionLayers[layout_.region(layer)] = layer;
     std::vector<std::span<std::byte>> result;

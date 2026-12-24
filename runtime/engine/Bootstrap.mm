@@ -122,6 +122,7 @@ protocol::ProtocolLimits protocolLimitsFor(
   limits.maxMaskWords = model::maskWordsPerToken(capabilities.vocabularySize) *
                         (model::ExecutionLimits::targetVerifyRows + 1);
   limits.imagePatchPixels = capabilities.imagePatchPixels;
+  limits.imageMerge = capabilities.imageMerge;
   limits.videoPool = capabilities.videoPool;
   return limits;
 }

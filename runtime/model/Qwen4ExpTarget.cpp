@@ -593,7 +593,8 @@ std::vector<ops::AttentionBlocks> Qwen4ExpTarget::addDecodeQsa(PrefillStep &step
 }
 
 void Qwen4ExpTarget::addHeadBatch(metal::CommandGraph &graph, metal::MetalBuffer hidden, metal::MetalBuffer,
-                                  metal::MetalBuffer logits, uint32_t rows, ops::LinearScratch scratch) const {
+                                  metal::MetalBuffer logits, uint32_t rows, ops::LinearScratch scratch,
+                                  metal::MetalBuffer) const {
   addHead(graph, operators_.linear(), std::move(hidden), std::move(logits), rows, scratch, {});
 }
 

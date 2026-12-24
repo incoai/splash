@@ -10,6 +10,7 @@
 #include "metal/abi/GDN.h"
 #include "metal/abi/Lora.h"
 #include "metal/abi/MoE.h"
+#include "metal/abi/Organ.h"
 #include "metal/abi/PagedAttention.h"
 #include "metal/abi/RoPE.h"
 #include "metal/abi/RowCopy.h"

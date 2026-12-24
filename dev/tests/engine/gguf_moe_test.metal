@@ -3,7 +3,8 @@
 // (kernels/common/moe_gguf_expert_tile.h), built with the production flags, each sum times its expert's scale: the gate
 // pass writes bf16(gate), and the up pass bf16(bf16(up) * silu(gate)) (gguf_epilogue<EpUpWithGate>) with the gate from
 // `aux`. The production gate/up pass's intermediate is bitwise theirs. A softcapped routing's up pass (Activation,
-// kernels/common/softcapped_swiglu.h) writes bf16(Activation::value(bf16(up), gate)) instead.
+// kernels/common/softcapped_swiglu.h), and a GELU-tanh one's (kernels/common/activation.h GeluTanhGate), writes
+// bf16(Activation::value(bf16(up), gate)) instead.
 #pragma clang fp reassociate(off)
 #include "metal/kernels/common/moe_gguf_expert_tile.h"
 #include "metal/kernels/common/quant_entries.h"
@@ -123,3 +124,13 @@ template [[host_name("gguf_moe_test_m8_up_s0_softcap4_25")]] kernel GgufMoeTestP
 template [[host_name("gguf_moe_test_m32_gate_s0_softcap4_25")]] kernel GgufMoeTestPass gguf_moe_test_pass<32, 0, false>;
 template [[host_name("gguf_moe_test_m32_up_s0_softcap4_25")]] kernel GgufMoeTestPass
     gguf_moe_test_pass<32, 0, true, SoftcappedSwiglu<4, 25>>;
+// gguf-moe-gemma's: Gemma 4's routing, no shared expert and GELU-tanh experts (activation.h GeluTanhGate).
+// The gate pass ignores its Activation, which only makes its instance apart from the softcapped routing's.
+#define GGUF_MOE_TEST_GELU_TANH(rows, name)                                                                           \
+  template [[host_name("gguf_moe_test_" name "_gate_s0_gelu_tanh")]] kernel GgufMoeTestPass                          \
+      gguf_moe_test_pass<rows, 0, false, GeluTanhGate>;                                                              \
+  template [[host_name("gguf_moe_test_" name "_up_s0_gelu_tanh")]] kernel GgufMoeTestPass                            \
+      gguf_moe_test_pass<rows, 0, true, GeluTanhGate>;
+GGUF_MOE_TEST_GELU_TANH(8, "m8")
+GGUF_MOE_TEST_GELU_TANH(32, "m32")
+#undef GGUF_MOE_TEST_GELU_TANH

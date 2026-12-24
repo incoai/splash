@@ -48,7 +48,8 @@ public:
   // The hidden rows are the output norm of the final mix, which the head
   // reads as they are; its logits take the family's finish.
   void addHeadBatch(metal::CommandGraph &graph, metal::MetalBuffer hidden, metal::MetalBuffer finalHidden,
-                    metal::MetalBuffer logits, uint32_t rows, ops::LinearScratch scratch) const override;
+                    metal::MetalBuffer logits, uint32_t rows, ops::LinearScratch scratch,
+                    metal::MetalBuffer tokens) const override;
   // The token table's rows through its norm, as the first application reads
   // them (addPrefillBegin), in place.
   void addDraftEmbedding(metal::CommandGraph &graph, metal::MetalBuffer tokens, metal::MetalBuffer hidden,

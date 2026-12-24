@@ -1496,8 +1496,9 @@ class ChatTemplateFrontendTests(unittest.TestCase):
 
     def test_only_muse_glimmer_s_template_needs_a_tool_result_s_call_id(self):
         # It names a result's tool in the result's header and raises where it
-        # has no id to find the name by; the others render a result that
-        # states none.
+        # has no id to find the name by, as Gemma 4's older MLX template maps
+        # a result's id to its function's name; the others render a result
+        # that states none.
         needs = [
             path.stem
             for path in sorted(FIXTURES.glob("*.jinja"))
@@ -1507,7 +1508,7 @@ class ChatTemplateFrontendTests(unittest.TestCase):
             .select(None)
             .needs_tool_call_id
         ]
-        self.assertEqual(needs, ["muse_glimmer"])
+        self.assertEqual(needs, ["gemma4_mlx", "muse_glimmer"])
 
     def test_only_a_template_that_reads_a_response_format_is_given_one(self):
         # Of the shipped templates Muse Glimmer's alone reads response_format,

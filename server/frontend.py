@@ -20,7 +20,12 @@ from . import request_fields
 from . import videos as video_input
 from .backend import Job, ReasoningRequest
 from .chat_format import REASONING_EFFORTS, named_effort
-from .chat_messages import media_urls, normalize_messages, template_messages
+from .chat_messages import (
+    image_soft_tokens,
+    media_urls,
+    normalize_messages,
+    template_messages,
+)
 from .chat_templates import (
     LATER_SYSTEM_UNSUPPORTED,
     NO_REASONING,
@@ -70,13 +75,19 @@ def _generation_prompt(probed, rendered, tokens, chat_format):
     its tokens). `probed` is its text and tokens, as the startup probe found
     them for the request's template options, and the rendered prompt must end
     with that text, which is empty only where the model opens its own message
-    (chat_format.opens_own_message), and which ends with what the format has
-    it write of the model's first message (chat_format.prompt_opens) unless
-    it opens the reasoning: the output is read as going on from that."""
+    (chat_format.opens_own_message) or the request's own conversation found
+    it (chat_format.generation_prompt_varies), as Gemma 4's after a tool
+    result, and which ends with what the format has it write of the model's
+    first message (chat_format.prompt_opens) unless it opens the reasoning:
+    the output is read as going on from that."""
     text, ids = probed
     thinking = text.rfind(chat_format.think_open) > text.rfind(chat_format.think_close)
     if (
-        not (text or chat_format.opens_own_message)
+        not (
+            text
+            or chat_format.opens_own_message
+            or chat_format.generation_prompt_varies
+        )
         or not rendered.endswith(text)
         or not (thinking or text.endswith(chat_format.prompt_opens))
     ):
@@ -237,6 +248,12 @@ class GenerationOptions:
     # The thinking tokens of a request that thinks, after which its thinking
     # closes; None for no cap.
     thinking_token_budget: int | None
+    # An ec_dump request's shard path (request_fields.mtp_dump_path); empty
+    # without one.
+    mtp_dump_path: str = ""
+    # Its hidden-only positions (request_fields.mtp_dump_positions); empty
+    # for a whole dump.
+    mtp_dump_positions: tuple[int, ...] = ()
 
 
 class Frontend:
@@ -254,6 +271,7 @@ class Frontend:
         response_store,
         max_image_pixels=image_input.MAX_PIXELS,
         image_format=image_input.QWEN_IMAGES,
+        image_soft_tokens=image_input.GEMMA4_SOFT_TOKENS,
         video_format=None,
         engine_binary=None,
         served_model_names=(),
@@ -338,7 +356,10 @@ class Frontend:
         self.request_timeout = request_timeout
         self.constraint_factory = constraint_factory
         self.max_image_pixels = max_image_pixels
-        # The served family's: how its tower takes an image.
+        # The served family's: how its tower takes an image, and the token
+        # budget of an image whose request names none, where it takes one.
+        self.image_format = image_format
+        self.image_soft_tokens = image_soft_tokens
         self.images = image_input.ImageCache(image_format.prepare)
         # And a video, which the engine binary decodes and the chat format
         # widens; None where it takes none.
@@ -460,15 +481,16 @@ class Frontend:
         urls = media_urls(messages, "image_url")
         if len(urls) > wire.MAX_IMAGE_SPANS:
             raise ImageCountError()
+        budgets = self._image_budgets(messages)
         described = []
         tokens = 0
-        for url in urls:
+        for url, budget in zip(urls, budgets):
             # An image can take a few hundred milliseconds to decode; an
             # expired request starts no more of them.
             remaining_request_time(deadline)
             try:
                 image = self.images.describe(
-                    image_input.decode_data_url(url), self.max_image_pixels
+                    image_input.decode_data_url(url), self.max_image_pixels, budget
                 )
             except image_input.ImageError as error:
                 raise APIError(400, str(error)) from error
@@ -479,6 +501,27 @@ class Frontend:
                 )
             described.append(image)
         return described
+
+    def _image_budgets(self, messages):
+        """Each image's token budget (image_soft_tokens), for a tower that
+        takes one (ImageFormat.soft_tokens): its request's, else the
+        server's; 0 for every image of a tower that takes none, whose
+        request's detail changes nothing."""
+        choices = self.image_format.soft_tokens
+        budgets = []
+        for requested in image_soft_tokens(messages):
+            if not choices:
+                budgets.append(0)
+                continue
+            budget = requested or self.image_soft_tokens
+            if budget not in choices:
+                raise APIError(
+                    400,
+                    "image max_soft_tokens must be one of "
+                    + ", ".join(map(str, choices)),
+                )
+            budgets.append(budget)
+        return budgets
 
     def _prepare_videos(
         self, messages, deadline, without_slot, images, *, check_context, decode=True
@@ -517,13 +560,16 @@ class Frontend:
             prepared.append(video)
         return prepared
 
-    def _image_pixels(self, urls, index):
+    def _image_pixels(self, urls, budgets, index):
         """The pixels of a request's image `index`, whose data URL urls
-        holds, which the engine asked for (runtime.PixelProvider): from the
-        image cache, which decodes again only an image it let go of."""
+        holds and its budget budgets (_image_budgets), which the engine
+        asked for (runtime.PixelProvider): from the image cache, which
+        decodes again only an image it let go of."""
         try:
             payload = image_input.decode_data_url(urls[index])
-            return self.images.prepare(payload, self.max_image_pixels).pixels
+            return self.images.prepare(
+                payload, self.max_image_pixels, soft_tokens=budgets[index]
+            ).pixels
         except image_input.ImageError as error:
             raise APIError(400, str(error)) from error
 
@@ -579,6 +625,7 @@ class Frontend:
             content_height=image.content_height,
             content_width=image.content_width,
             patch=image.patch,
+            merge=image.merge,
             frames=image.frames,
             pool=image.pool,
         )
@@ -629,14 +676,14 @@ class Frontend:
         expanded.extend(prompt_tokens[cursor:])
         return expanded, tuple(spans), tuple(sources)
 
-    def _span_pixels(self, urls, videos, sources, span):
+    def _span_pixels(self, urls, budgets, videos, sources, span):
         """The pixels of a request's span `span`, which the engine asked for
         (runtime.PixelProvider): an image's from the image cache
-        (_image_pixels), whose data URL urls holds, and a video group's from
-        its video (videos.RequestVideos)."""
+        (_image_pixels), whose data URL urls holds and its budget budgets,
+        and a video group's from its video (videos.RequestVideos)."""
         source = sources[span]
         if len(source) == 1:
-            return self._image_pixels(urls, source[0])
+            return self._image_pixels(urls, budgets, source[0])
         try:
             return videos.pixels(*source)
         except video_input.VideoError as error:
@@ -913,6 +960,7 @@ class Frontend:
                 body.get("messages"),
                 vision=self.vision,
                 frames_text_parts=self.chat_templates.frames_text_parts,
+                think_separator=self.chat_format.template_think_separator,
                 video=self.videos is not None,
             )
         )
@@ -1049,6 +1097,26 @@ class Frontend:
             self.effort_lines.add(line)
         print_status(line)
 
+    def _conversation_generation_prompt(self, messages, source, options, rendered):
+        """The generation prompt of this request's own conversation, where
+        the chat format's depends on how the conversation ends
+        (ChatFormat.generation_prompt_varies): what the rendered prompt
+        `rendered`, its marks taken out, gains over the same conversation
+        without one, and its tokens; empty where the template appends
+        nothing, as Gemma 4's after a tool result without thinking. A prompt
+        that does not extend that rendering is refused."""
+        with self.latencies.measure("template"):
+            history, _ = self._apply_chat_template(
+                messages, source, {**options, "add_generation_prompt": False}
+            )
+            history = unquoted(history)
+        if not rendered.startswith(history):
+            raise APIError(
+                400, "chat template must end with an assistant generation prefix"
+            )
+        text = rendered[len(history) :]
+        return text, tuple(self.prompt_tokenizer.tokens(text)) if text else ()
+
     def _render_prompt(
         self,
         prompt,
@@ -1183,8 +1251,15 @@ class Frontend:
         remaining_request_time(deadline)
         thinking, generation_prompt_tokens = False, 0
         if add_generation_prompt:
+            probed = (
+                self._conversation_generation_prompt(
+                    prompt.messages, chat_template.source, options, rendered
+                )
+                if self.chat_format.generation_prompt_varies
+                else chat_template.generation_prompt(options)
+            )
             thinking, generation_prompt_tokens = _generation_prompt(
-                chat_template.generation_prompt(options),
+                probed,
                 rendered,
                 tokens,
                 self.chat_format,
@@ -1451,6 +1526,7 @@ class Frontend:
                 partial(
                     self._span_pixels,
                     rendered.image_urls,
+                    [image.soft_tokens for image in rendered.images],
                     video_input.RequestVideos(
                         self.videos, rendered.video_urls, rendered.videos, deadline
                     ),
@@ -1549,6 +1625,8 @@ class Frontend:
             request_fields.priority(body),
             request_fields.cache_salt(body),
             self._thinking_token_budget(body),
+            request_fields.mtp_dump_path(body),
+            request_fields.mtp_dump_positions(body),
         )
 
     def _thinking_token_budget(self, body):
@@ -1584,6 +1662,13 @@ class Frontend:
         generation options set."""
         if options.ignore_eos:
             flags |= wire.RequestFlag.IGNORE_END_OF_SEQUENCE
+        if options.mtp_dump_path:
+            flags |= wire.RequestFlag.MTP_DUMP
+            fields["mtp_dump_path"] = options.mtp_dump_path
+        if options.mtp_dump_positions:
+            if options.mtp_dump_positions[-1] >= len(prompt_tokens):
+                raise APIError(400, "ec_dump's positions must lie inside the prompt")
+            fields["mtp_dump_positions"] = options.mtp_dump_positions
         return Job(
             request_id=next(self.ids),
             prompt_tokens=prompt_tokens,

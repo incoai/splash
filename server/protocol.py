@@ -252,6 +252,11 @@ class RequestFlag(IntFlag):
     # request that carries THINKING_RETURNS and whose start holds 2 tokens or
     # more can carry it.
     THINKING_HEADER = 1 << 4
+    # Write MTP-drafter training data of the prompt to the file
+    # RequestFrame.mtp_dump_path names (ec_dump), which the frame carries
+    # after its thinking start tokens; the request neither reads nor writes
+    # the cache. Only a text generation request can carry it.
+    MTP_DUMP = 1 << 6
 
 
 # A request with any other bit set is a request error.
@@ -261,7 +266,13 @@ _REQUEST_FLAG_BITS = int(
     | RequestFlag.STRICT_THINKING
     | RequestFlag.THINKING_RETURNS
     | RequestFlag.THINKING_HEADER
+    | RequestFlag.MTP_DUMP
 )
+# The longest ec_dump path a frame carries, in UTF-8 bytes
+# (kMaximumMtpDumpPathBytes).
+MAX_MTP_DUMP_PATH_BYTES = 4096
+# The most positions an ec_dump request lists (kMaximumMtpDumpPositions).
+MAX_MTP_DUMP_POSITIONS = 1 << 16
 # The flag the request frame sets itself when one of its image spans holds
 # more than one frame: the frame then ends with each span's frame count
 # (runtime/engine/Protocol.hpp kSpanFramesFlag). Bit 4 is left to RequestFlag.
@@ -319,6 +330,9 @@ class ImageSpan:
     content_height: int = 0
     content_width: int = 0
     patch: int = 16
+    # The side, in patches, of the square one token covers (2, or Gemma 4's
+    # 3), the served tower's as patch is; not part of the frame either.
+    merge: int = 2
     frames: int = 1
     pool: int = 1
 
@@ -397,6 +411,12 @@ class RequestFrame:
     # Where the prompt's head (its system prompt and tools) ends; zero
     # without one. It must leave at least one prompt token.
     head_tokens: int = 0
+    # With RequestFlag.MTP_DUMP, the absolute path of the shard the engine
+    # writes (ec_dump); empty without it.
+    mtp_dump_path: str = ""
+    # Its hidden-only mode's prompt positions, ascending (ec_dump
+    # "positions"); empty for a whole dump.
+    mtp_dump_positions: tuple[int, ...] = ()
 
 
 @dataclass(slots=True, frozen=True)
@@ -932,7 +952,7 @@ def _image_spans_check(request: RequestFrame, prompt_tokens: int) -> None:
         frames, pool = _u32(span.frames, "image span frames"), span.pool
         if frames not in (1, 2) or (frames == 1) != (pool == 1) or pool not in (1, 2):
             raise ValueError("image span holds frames the model's tower does not take")
-        unit = 2 * pool
+        unit = span.merge * pool
         if (
             grid_height < unit
             or grid_width < unit
@@ -1107,6 +1127,44 @@ def _validated_request(
             "only unconstrained generation with a thinking budget can think strictly",
             request_id,
         )
+    # An ec_dump request names its shard, and is text generation.
+    dump_path = request.mtp_dump_path.encode("utf-8", "surrogatepass")
+    if bool(flags & RequestFlag.MTP_DUMP) != bool(dump_path) or (
+        dump_path
+        and (
+            len(dump_path) > MAX_MTP_DUMP_PATH_BYTES
+            or not dump_path.startswith(b"/")
+            or b"\0" in dump_path
+        )
+    ):
+        _fail_request(
+            IssueCode.INVALID_COUNT,
+            "an ec_dump request carries an absolute path of 1 to "
+            f"{MAX_MTP_DUMP_PATH_BYTES} bytes",
+            request_id,
+        )
+    if dump_path and (scores or request.image_spans):
+        _fail_request(
+            IssueCode.INVALID_COUNT,
+            "an ec_dump request is a text generation request",
+            request_id,
+        )
+    # Its hidden-only mode lists ascending prompt positions.
+    at = request.mtp_dump_positions
+    if at and (
+        not dump_path
+        or len(at) > MAX_MTP_DUMP_POSITIONS
+        or any(type(p) is not int for p in at)
+        or at[0] < 0
+        or any(b <= a for a, b in zip(at, at[1:]))
+        or at[-1] >= len(request.prompt_tokens)
+    ):
+        _fail_request(
+            IssueCode.INVALID_COUNT,
+            f"an ec_dump request lists 1 to {MAX_MTP_DUMP_POSITIONS} "
+            "ascending prompt positions",
+            request_id,
+        )
     # Thinking opens again where the budget's start does.
     if flags & RequestFlag.THINKING_RETURNS and not start:
         _fail_request(
@@ -1166,7 +1224,12 @@ def _request_frame(request: RequestFrame) -> bytearray:
     end_offset = scores_offset + 4 * len(scores)
     start_offset = end_offset + 4 * len(end)
     frames_offset = start_offset + 4 * len(start)
-    payload_bytes = frames_offset + 4 * len(frames) - FRAME_HEADER_BYTES
+    path_offset = frames_offset + 4 * len(frames)
+    dump_path = request.mtp_dump_path.encode("utf-8", "surrogatepass")
+    # A hidden-only dump's positions follow its path after a zero byte.
+    if request.mtp_dump_positions:
+        dump_path += b"\0" + array.array("I", request.mtp_dump_positions).tobytes()
+    payload_bytes = path_offset + len(dump_path) - FRAME_HEADER_BYTES
     if issue := _payload_length_issue(FrameType.REQUEST, payload_bytes):
         _fail_request(issue.code, issue.message, request.request_id)
     frame = _frame(FrameType.REQUEST, payload_bytes)
@@ -1219,7 +1282,8 @@ def _request_frame(request: RequestFrame) -> bytearray:
         view[scores_offset:end_offset] = memoryview(scores).cast("B")
         view[end_offset:start_offset] = memoryview(end).cast("B")
         view[start_offset:frames_offset] = memoryview(start).cast("B")
-        view[frames_offset:] = memoryview(frames).cast("B")
+        view[frames_offset:path_offset] = memoryview(frames).cast("B")
+        view[path_offset:] = dump_path
     return frame
 
 
@@ -1352,9 +1416,13 @@ def request_fingerprint(request: RequestFrame) -> bytes:
     every field but those _UNFINGERPRINTED names."""
     digest = hashlib.sha256()
     for field in fields(RequestFrame):
-        if field.name in _UNFINGERPRINTED:
-            continue
         value = getattr(request, field.name)
+        # A request without an ec_dump path keeps the digest it had before
+        # the field.
+        if field.name in _UNFINGERPRINTED or (
+            field.name in ("mtp_dump_path", "mtp_dump_positions") and not value
+        ):
+            continue
         if field.name in _TOKEN_FIELDS:
             digest.update(f"{field.name}:{len(value)}:".encode())
             digest.update(array.array("I", value))

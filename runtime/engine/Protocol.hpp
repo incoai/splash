@@ -119,6 +119,7 @@ struct ProtocolLimits {
   uint32_t maxMaskWords = 1U << 20;
   uint32_t maxImageSpans = 1024; // server/protocol.py's MAX_IMAGE_SPANS; checked, sizes nothing
   uint32_t imagePatchPixels = ops::kImagePatchPixels; // the side of a grid's patch (ImageSpan)
+  uint32_t imageMerge = 2; // the side in patches of one image token's unit
   // The pool of a span of two frames, a video's group (ImageSpan::pool), the
   // served tower's (ModelCapabilities::videoPool); 0 refuses such spans.
   uint32_t videoPool = 0;
@@ -213,6 +214,14 @@ struct RequestFrame {
   // generation prompt opened it or the model opens it itself; a score
   // request never does.
   std::optional<ThinkingBudget> thinkingBudget;
+  // With RequestMtpDump, the shard's path: the payload's last bytes, after
+  // the thinking start tokens, 1 to kMaximumMtpDumpPathBytes of them.
+  std::string mtpDumpPath;
+  // With RequestMtpDump, the positions of its hidden-only mode: after the
+  // path, a zero byte and their u32 words, ascending, each inside the prompt,
+  // 1 to kMaximumMtpDumpPositions of them; none (and no zero byte) for a
+  // whole dump.
+  std::vector<uint32_t> mtpDumpPositions;
 
   bool operator==(const RequestFrame &) const = default;
 };
@@ -415,7 +424,7 @@ struct DoneEvent {
   // computed, past the cached prefix it started from
   // (engine::EngineEventSink::completed).
   uint32_t deduplicatedTokens = 0;
-  // Its speculative decoding; zero without a draft and for scoring.
+  // Its speculative decoding (without a draft its host chains': lookup, MTP and forced); zero for scoring.
   engine::SpeculativeCounts speculation{};
   // A Length end short of the request's logical maximum, at a bound of the
   // engine's own: the SSD cache's quota, or memory a lone lane could not

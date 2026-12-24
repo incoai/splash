@@ -2,6 +2,7 @@
 
 #include "model/DFlashDraft.hpp"
 #include "model/Flint.hpp"
+#include "model/Gemma4.hpp"
 #include "model/Inkling2Loop.hpp"
 #include "model/MuseGlimmer.hpp"
 #include "model/Qwen3_6Moe.hpp"
@@ -75,6 +76,14 @@ namespace splash::test {
   constexpr model::MuseGlimmerLayout target;
   constexpr std::array<uint32_t, 5> targetLayers{1, 13, 25, 37, 49};
   return model::draftLayout(target.hiddenSize, target.vocabularySize, 5, 19968, 500'000.0F, targetLayers, {},
+                            target.rmsEpsilon);
+}
+
+// A draft of made-up sizes for Gemma 4 26B-A4B: one layer, reading the rows of target layers 0, 1, 5, 6, 11, 17, 23 and 29.
+[[nodiscard]] inline model::DFlashDraftLayout gemma4Draft() {
+  constexpr model::Gemma4Layout target;
+  constexpr std::array<uint32_t, 8> targetLayers{0, 1, 5, 6, 11, 17, 23, 29};
+  return model::draftLayout(target.hiddenSize, target.vocabularySize, 1, 512, 10'000.0F, targetLayers, {},
                             target.rmsEpsilon);
 }
 

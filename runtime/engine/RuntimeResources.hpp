@@ -21,6 +21,8 @@
 #include "engine/Protocol.hpp"
 #include "engine/ReleasableMemory.hpp"
 #include "metal/MetalBackend.hpp"
+#include "ops/AneAttention.hpp"
+#include "ops/CpuPrefill.hpp"
 #include "ops/ExecutionPlans.hpp"
 
 #include <condition_variable>
@@ -182,6 +184,12 @@ struct RuntimeResourcesConfig {
   // benchmark round verifies every row of a draft's block a lane (all) so
   // that rounds repeat one another.
   model::VerifyRows verifyRows = model::VerifyRows::Auto;
+  // --cpu-prefill: the CPU's share of a prompt chunk's attention input
+  // projections (ops::CpuPrefill), 0 none.
+  double cpuPrefillShare = 0.0;
+  // --ane-attention: the Neural Engine's share of a long prompt's attention
+  // (ops::AneAttention).
+  ops::AneAttention::Mode aneAttention = ops::AneAttention::Mode::Off;
   // --max-concurrent-requests: the lanes the runtime runs and plans for.
   uint32_t lanes = model::ExecutionLimits::defaultLanes;
   // --activations: whether the plans may round activations to int8 where
@@ -193,6 +201,13 @@ struct RuntimeResourcesConfig {
   // the planned geometry and the load all take, and so the weights' manifest
   // and the persistent cache's namespace.
   model::gguf::Float16Weights weights = model::gguf::Float16Weights::Published;
+  // --mtp-depth, --mtp-precision, --mtp-keep-list and --output-keep-list
+  // (model::ModelLoadOptions' mtpDepth, mtpBfloat16 and the two lists).
+  uint32_t mtpDepth = 4;
+  bool mtpBfloat16 = false;
+  std::filesystem::path mtpKeepList, outputKeepList;
+  // --organs and --organs-observe (model::ModelLoadOptions::organs, observedOrgans).
+  std::vector<std::filesystem::path> organs, observedOrgans;
   // The prefill FFN's Neural Engine split (startAneFfn): off with
   // --disable-ane, and a benchmark round runs the split of the first so that
   // rounds repeat one another.
@@ -452,6 +467,8 @@ private:
   bool spillAlways_ = false;
   // --verify-rows, which modelContext() passes on.
   model::VerifyRows verifyRows_ = model::VerifyRows::Auto;
+  double cpuPrefillShare_ = 0.0;
+  bool aneAttention_ = false;
   // Ends a probation once it has lasted, unless the process stops first.
   std::thread probation_;
   std::mutex probationMutex_;
@@ -476,9 +493,14 @@ struct AneFfnTiming final {
 // programs (ane::recall) under its layers' shapes and formats and the
 // Int8Activations its GPU part plans with (ops::AneFfn::calibrationKey), the
 // device, the macOS version, the engine's `buildId` and the most units the
-// plan holds.
+// plan holds. With `whole` (AneFfnSetting::wholeRows), the split of a GELU
+// dense FFN beside the experts (Gemma 4's) whole, of all its units
+// (ops::AneFfn::wholeUnits); without, such a target's FFN is unsupported, as
+// the GPU part of a split runs SiLU alone. `fp16` (whole alone,
+// AneFfnSetting::wholeFp16): its planned bytes those of fp16 values.
 [[nodiscard]] AneFfnModel aneFfnModel(metal::MetalBackend &backend, const model::LoadedModel &loaded,
                                       const ops::ExecutionPlans &operators, kv::Format format,
-                                      std::string_view buildId, AneFfnTiming timing);
+                                      std::string_view buildId, AneFfnTiming timing, bool whole = false,
+                                      bool fp16 = false);
 
 } // namespace splash::engine

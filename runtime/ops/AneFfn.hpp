@@ -97,8 +97,16 @@ public:
   }
   // The ANE's units of the units() of intermediate channels in a command of
   // each kind; none where the split takes no command of that kind.
+  // whole: the ANE takes every channel of a GEGLU FFN (Gemma 4's dense FFN,
+  // gelu_pytorch_tanh), padded to whole units (wholeUnits), in one step of
+  // oneStep = wholeUnits; there is no GPU part and add()'s output is the
+  // FFN alone, which join() writes, while the GPU runs other work (the
+  // experts beside it). Its least rows go down to kLeastWholeRows.
+  // fp16 (whole alone): the ANE reads its weights, inputs and intermediate
+  // rows as fp16 instead of int8: the same rotated, scaled values unrounded.
   struct Shares final {
     uint32_t oneStep = 0, twoSteps = 0;
+    bool whole = false, fp16 = false;
     [[nodiscard]] uint32_t most() const noexcept { return oneStep > twoSteps ? oneStep : twoSteps; }
   };
   // The least rows of a command the split takes in one step, and of one it
@@ -123,9 +131,15 @@ public:
   AneFfn(const AneFfn &) = delete;
   AneFfn &operator=(const AneFfn &) = delete;
 
+  // The least rows of a whole split's (Shares::whole) functions.
+  static constexpr uint32_t kLeastWholeRows = kProgramStep;
   // Why the split does not take `layers`, or null when it does: unrotated
-  // quantized projections of one shape without FFN LoRA updates (AneFfn.cpp).
-  [[nodiscard]] static const char *unsupported(std::span<const SwiGluProjections> layers);
+  // quantized projections of one shape without FFN LoRA updates (AneFfn.cpp);
+  // `whole`, as Shares::whole takes them.
+  [[nodiscard]] static const char *unsupported(std::span<const SwiGluProjections> layers, bool whole = false);
+  // The units of a whole split of `layers`: their intermediate channels in
+  // units, the last padded.
+  [[nodiscard]] static uint32_t wholeUnits(std::span<const SwiGluProjections> layers);
   // The threads of ane_ffn_rotate's threadgroup over a row of `hidden`
   // values, a simdgroup a run of its input blocks: the fewest simdgroups, from
   // ANE_FFN_ROTATE_THREADS / 32, whose runs are whole and of at most
@@ -160,8 +174,10 @@ public:
   // from kMinimumRows to half the most rows (5). The rows a split takes only
   // choose among them (setRows), so every split of the same shares runs the
   // one program, which the ANE's service compiles once: calibration times
-  // the program that serves.
-  [[nodiscard]] static std::array<std::vector<uint32_t>, 2> programRows(Shares shares);
+  // the program that serves. Of a whole split, one step's from `least`
+  // rows (wholeRows in AneFfn.cpp).
+  [[nodiscard]] static std::array<std::vector<uint32_t>, 2> programRows(Shares shares,
+                                                                        uint32_t least = kLeastWholeRows);
   // What tells this Mac's calibrations of a split of `layers` apart for one
   // macOS version, engine build and most units its plan holds: the layers'
   // shapes and formats, and the Int8Activations of `linear`, whose plans run
@@ -206,7 +222,8 @@ public:
   // encodes them, commit() and its completion check; each against the
   // leading rows of a full chunk on the GPU, which computes every row alike
   // whatever the chunk's rows. Returns the largest error of what the ANE
-  // adds to the GPU's part (AneFfn.cpp). Throws ane::Refused if an output is
+  // adds to the GPU's part (AneFfn.cpp); a whole split's against Gemma 4's
+  // dense FFN on the GPU (Gemma4Ffn::addDense). Throws ane::Refused if an output is
   // not finite, that error exceeds its bound or the ANE's work fails, which
   // stops the split.
   [[nodiscard]] double verify(std::span<const SwiGluProjections> layers, const PrefillFfnBuffers &ffn,
@@ -231,7 +248,8 @@ public:
   bool begin(Steps steps);
   // Layer `layer`'s FFN of a step of `rows` rows, from kMinimumRows to
   // kMaximumRows, after begin(): output = residual + FFN of ffn.normalized,
-  // whose ANE part join() adds; of a split whose FFNs end in a post norm,
+  // whose ANE part join() adds; a whole split's (Shares::whole) from 1 row,
+  // output = FFN alone, residual unread; of a split whose FFNs end in a post norm,
   // with that norm, `postNorm` (End::PostNorm, which takes one and no other
   // split does): the FFN into the norm's bf16 rows, then residual +=
   // postNorm(FFN) on the fp32 residual stream, in place (output is residual,
@@ -283,9 +301,12 @@ private:
   // The split's channels: hidden and intermediate, the layers', the GPU's and
   // the ANE's, and the segments of the hidden inputs and of down's inputs the
   // ANE takes.
+  // A whole split's (Shares::whole) ane holds intermediate padded to whole
+  // units, and gpu is 0.
   struct Shape final {
     uint32_t hidden = 0, intermediate = 0, layers = 0, gpu = 0, ane = 0;
     std::vector<uint32_t> inputSegments, downSegments;
+    bool whole = false, fp16 = false;
   };
   // A staging set of the ANE's int8 weights: gate's and up's rows over each
   // segment of the hidden inputs, down's rows over each segment of its ANE
@@ -377,7 +398,8 @@ private:
   AneFfn(metal::MetalBackend &backend, const Linear &linear, std::span<const SwiGluProjections> layers,
          Shares shares, std::function<bool()> interrupted, const std::array<std::vector<uint32_t>, 2> &functionRows,
          std::optional<bool> blocks = std::nullopt, End end = End::Residual);
-  [[nodiscard]] static Shape shapeOf(std::span<const SwiGluProjections> layers, uint32_t aneUnits);
+  [[nodiscard]] static Shape shapeOf(std::span<const SwiGluProjections> layers, uint32_t aneUnits,
+                                     bool whole = false, bool fp16 = false);
   // Every allocation of the split, which `buffer` and `surface` make:
   // plannedBytes() counts them and the constructor allocates them: the
   // surfaces of the most units, and each share's row scales.

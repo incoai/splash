@@ -95,6 +95,40 @@ ATTENTION_QKV_NOPE(attention_q8_qkv_kv2_g16_d128_nope_e5_f32, 32, 2, 128, true, 
                    RmsEpsilonE5, true)
 ATTENTION_QKV_NOPE(attention_bf16_qkv_kv2_g16_d128_nope_e5_f32, 32, 2, 128, true, float, bfloat, false,
                    RmsEpsilonE5, true)
+// Gemma 4 26B-A4B (gemma_qkv_storage_phase), F32 norms, in pages of
+// 8 KV heads of 256: its sliding layers' 16 query heads over those 8, the whole
+// head rotated (128 pairs); its full layers' 16 over 2 heads of 512 stored as a
+// view in them, the first 64 of 256 pairs rotated, K = V (_view).
+#define GEMMA_QKV(Name, QHeads, KHeads, HeadDim, RotaryPairs, RotaryHalf, SharedKv, CacheElement)               \
+  kernel void Name(                                                                                          \
+      device const bfloat *qkv [[buffer(0)]],                                                                \
+      device const float *q_norm [[buffer(1)]],                                                              \
+      device const float *k_norm [[buffer(2)]],                                                              \
+      device const float *rope_cos [[buffer(3)]],                                                            \
+      device const float *rope_sin [[buffer(4)]],                                                            \
+      device bfloat *queries [[buffer(5)]],                                                                  \
+      device const SplashLaneRows *layout [[buffer(6)]],                                                     \
+      constant SplashAttentionParams &params [[buffer(7)]],                                                  \
+      constant ulong *page_tables [[buffer(8)]],                                                             \
+      uint3 group [[threadgroup_position_in_grid]],                                                          \
+      uint thread_index [[thread_index_in_threadgroup]],                                                     \
+      uint lane [[thread_index_in_simdgroup]],                                                               \
+      uint simd_group [[simdgroup_index_in_threadgroup]]) {                                                  \
+    threadgroup float reductions[HeadDim / 32];                                                              \
+    threadgroup float value_reductions[HeadDim / 32];                                                        \
+    threadgroup bfloat normalized[HeadDim];                                                                  \
+    SPLASH_STORE_MAXIMA_##CacheElement(HeadDim)                                                              \
+    gemma_qkv_storage_phase<QHeads, KHeads, HeadDim, RotaryPairs, RotaryHalf, SharedKv, float, CacheElement, \
+                            8, 256>(                                                                         \
+        qkv, q_norm, k_norm, rope_cos, rope_sin, queries,                                                    \
+        splash_attention_page_table(page_tables, params, group.z), layout, params, reductions,               \
+        value_reductions, normalized, maxima, group, thread_index, lane, simd_group);                        \
+  }
+GEMMA_QKV(attention_q8_qkv_kv8_g2_f32, 16, 8, 256, 128, 128, false, int8_t)
+GEMMA_QKV(attention_bf16_qkv_kv8_g2_f32, 16, 8, 256, 128, 128, false, bfloat)
+GEMMA_QKV(attention_q8_qkv_kv2_g8_d512_view_f32, 16, 2, 512, 64, 256, true, int8_t)
+GEMMA_QKV(attention_bf16_qkv_kv2_g8_d512_view_f32, 16, 2, 512, 64, 256, true, bfloat)
+#undef GEMMA_QKV
 ATTENTION_QKV_NOPE(attention_q4_qkv_kv2_g16_d128_nope_e5_f32, 32, 2, 128, true, float, SplashKvQ4, false,
                    RmsEpsilonE5, true)
 #undef ATTENTION_QKV_FORMATS

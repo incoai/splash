@@ -906,6 +906,44 @@ std::string runtimeStatusJson(const StatusStart &start, const StatusSample &samp
           .field("state_held_bytes", executorTelemetry.stateHeldImageBytes)
           .field("rows_bytes", executorTelemetry.imageRowsBytes);
     });
+    // --organs / --organs-observe (model::OrganTelemetry), only where some load.
+    if (const model::OrganTelemetry *organs = executorTelemetry.organs.get()) {
+      w.object("organs", [&] {
+        w.field("since_unix_ms", organs->sinceUnixMs)
+            .field("positions_seen", organs->positionsSeen)
+            .field("positions_fired", organs->positionsFired)
+            .field("requests", organs->requests)
+            .field("requests_with_fire", organs->requestsWithFire)
+            .field("requests_overlapped", organs->requestsOverlapped)
+            .field("request_positions", organs->requestPositions)
+            .field("request_positions_fired", organs->requestFired);
+        w.array("loaded", [&] {
+          for (const model::OrganTelemetry::Organ &organ : organs->organs)
+            w.object([&] {
+              w.field("path", organ.path)
+                  .field("run", organ.run)
+                  .field("mode", organ.observe ? "observe" : "apply")
+                  .field("form", "threshold")
+                  .field("input", organ.standardized ? "standardized" : "rms").field("token_gate", organ.tokenGate)
+                  .field("rank", organ.rank)
+                  .field("params", organ.parameters)
+                  .field("positions_seen", organs->positionsSeen)
+                  .field("positions_fired", organ.positionsFired)
+                  .field("requests_with_fire", organ.requestsWithFire);
+            });
+        });
+        w.array("recent", [&] {
+          for (const model::OrganTelemetry::Request &request : organs->recent)
+            w.object([&] {
+              w.field("request", request.id)
+                  .field("ended_unix_ms", request.endedUnixMs)
+                  .field("positions", request.positions)
+                  .field("fired", request.fired)
+                  .field("overlapped", request.overlapped);
+            });
+        });
+      });
+    }
     w.key("scheduler");
     writeScheduler(w, core, plan.breakdown().maximumBatchWidth);
     w.key("active_requests");

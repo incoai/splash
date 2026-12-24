@@ -1209,11 +1209,14 @@ inline void top16_scan(device const float *logits, ulong start, uint token, uint
 // then pops its best sixteen in rank order. The (value desc, id asc) order is
 // total, so the partial is the same set in the same order whatever the
 // thread partition, and a row's top-16 the same whatever its shards and runs.
+// A mapped head's ids are its columns until written as their tokens
+// (column_tokens, SelectorBatchParams).
 kernel void draft_select_top16_sharded(
     device const float *logits [[buffer(0)]],
     device uint *partial_ids [[buffer(1)]],
     device float *partial_values [[buffer(2)]],
-    constant SelectorBatchParams &params [[buffer(3)]],
+    device const uint *column_tokens [[buffer(3)]],
+    constant SelectorBatchParams &params [[buffer(4)]],
     uint group [[threadgroup_position_in_grid]],
     uint thread_index [[thread_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]],
@@ -1277,7 +1280,10 @@ kernel void draft_select_top16_sharded(
       }
     }
     if (thread_index == rank) {
-      partial_ids[group * K + rank] = best_id;
+      // A mapped head's columns are its tokens' (ascending, so the order
+      // stays theirs); the empty sentinel stays one.
+      partial_ids[group * K + rank] =
+          params.mapped && best_id != 0xffffffffu ? column_tokens[best_id] : best_id;
       partial_values[group * K + rank] = best;
     }
     if (head_value == best && head_id == best_id)

@@ -19,8 +19,9 @@ inline void prefill_draft_context_kv_body(
       context_kv + ulong(row) * RowWidth, k_norm,
       rope_cos + ulong(row) * SPLASH_DRAFT_ROPE_PAIRS,
       rope_sin + ulong(row) * SPLASH_DRAFT_ROPE_PAIRS, keys, values,
-      params.start_position + row, task % KVHeads, thread_index, lane,
-      simd_group, reductions, normalized);
+      params.start_position + row, task % KVHeads, params.window,
+      params.kv_stride, thread_index, lane, simd_group, reductions,
+      normalized);
 }
 
 #define SPLASH_PREFILL_DRAFT_CONTEXT_KV(NAME, KV_HEADS, EPSILON)               \

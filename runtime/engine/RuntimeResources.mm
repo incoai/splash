@@ -8,6 +8,7 @@
 #include "metal/abi/ExecutionGeometry.h"
 #include "metal/abi/PagedAttention.h"
 #include "model/ExpertStore.hpp"
+#include "model/Gemma4.hpp"
 #include "model/ModelSizing.hpp"
 #include "model/RuntimeArenas.hpp"
 #include "model/WeightStore.hpp"
@@ -178,8 +179,10 @@ void reportDiskTier(const DiskSpace &space, const model::DiskBudget &budget, uin
   line << "; ";
   if (kvSlotBytes)
     line << "KV pages of " << kvSlotBytes / 1024 << " KiB and ";
-  line << "states of " << mebibytes(stateBytes) << " MiB, a state's write staging through "
-       << mebibytes(stateBytes) << " MiB of the memory plan, held while the cache takes writes; --max-cache-disk 0 "
+  const std::string state =
+      stateBytes < kMiB ? std::to_string(stateBytes / 1024) + " KiB" : std::to_string(mebibytes(stateBytes)) + " MiB";
+  line << "states of " << state << ", a state's write staging through " << state
+       << " of the memory plan, held while the cache takes writes; --max-cache-disk 0 "
        << "turns it off.";
   logLine(line.str());
 }
@@ -561,7 +564,7 @@ std::string startMemoryRefusal(std::string_view why) {
 
 void requireLoadedModel(const model::LoadedModel &loaded) {
   if (!loaded.targetActualAllocatedBytes() ||
-      !loaded.draft.actualAllocatedBytes ||
+      (!loaded.draft.actualAllocatedBytes && !loaded.draft.layout.absent()) ||
       (loaded.descriptor.hasVision() && !loaded.vision.actualAllocatedBytes) ||
       loaded.manifestFingerprintSha256.empty() ||
       loaded.targetManifestFingerprint().empty()) {
@@ -631,6 +634,10 @@ std::string persistentCacheNamespace(const RuntimeCacheIdentity &identity,
   // page's form (KvSlotLabel). A layout without one keeps the line it had.
   if (kv.windowedLayers)
     canonical << " window " << kv.windowTokens << " layers 0x" << std::hex << kv.windowedLayers << std::dec;
+  // A base view's arrangement in its slots (kv::Layout::baseKvHeads); a layout without one keeps its line.
+  if (kv.hasBaseView()) canonical << " base-view " << kv.baseKvHeads << ' ' << kv.baseHeadDimension << " v1";
+  // Packed base layers (kv::Layout::packedBase): other slots and pages, never read as unpacked ones.
+  if (kv.packedBase) canonical << " packed-base places " << kv.basePlaces();
   // How a slot holds a page; nothing for the spans' order, so the caches
   // written before slots had another order stay valid.
   canonical << KvPageTier::slotFormatToken(kv) << '\n'
@@ -806,7 +813,9 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
   model::CompositeStateLayout stateLayout = config.model.stateLayout;
   stateLayout.target.format = config.stateFormat;
   stateLayout.target.cachedCodes = !config.exactCachedStates;
-  const uint64_t stateBytes = stateLayout.cachedBytes();
+  // A state's slot: a page for a state of no bytes, which the tier keeps as a
+  // resume point beside its KV as any other.
+  const uint64_t stateBytes = stateLayout.slotPayloadBytes();
   const bool automaticDisk = config.cacheDisk.automatic;
   const uint64_t cacheDiskBytes = automaticDisk ? kAutomaticCacheDiskBytes : config.cacheDisk.bytes;
   // A state's write to the disk tier stages through one buffer of a state's
@@ -912,7 +921,7 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
          .kvSlotBytes = kvSlotBytes,
          .stateSlotBytes = model::SlotFile::slotBytesFor(stateBytes),
          .activeLimitBytes = activeLimitBytes,
-         .cachedStateBytes = stateBytes,
+         .cachedStateBytes = stateLayout.cachedBytes(),
          .groupPages = groupPages,
          .lanes = lanes});
   };
@@ -983,7 +992,11 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
                                    .expertFloorBytes = plan.expertFloorBytes,
                                    .expertFloorShare = plan.expertFloorShare,
                                    .readers = readers,
-                                   .weights = config.weights};
+                                   .weights = config.weights,
+                                   .mtpDepth = config.mtpDepth,
+                                   .mtpBfloat16 = config.mtpBfloat16,
+                                   .mtpKeepList = config.mtpKeepList, .outputKeepList = config.outputKeepList,
+                                   .organs = config.organs, .observedOrgans = config.observedOrgans};
   };
   model::ModelLoadOptions loadOptions;
   // The room the stores' plan leaves cached states beside the K/V.
@@ -1111,7 +1124,21 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
   // spills. Floors that the spill plan refuses refuse it with the engine
   // plan's breakdown.
   const uint32_t asked = config.relaunchContext ? config.relaunchContext : requestedContextTokens;
+  // The CPU's share of the prefill (--cpu-prefill) of the model as it loaded, and what it holds.
+  const auto cpuPrefillOf = [&]() -> std::pair<double, uint64_t> {
+    std::vector<const ops::Projection *> layers;
+    if (const auto *gemma = std::get_if<model::Gemma4Weights>(&loaded.target))
+      for (const model::Gemma4LayerWeights &layer : gemma->layers) layers.push_back(&layer.mixer.inputProjection);
+    const double share = ops::CpuPrefill::shareFor(config.cpuPrefillShare, layers, device);
+    return {share, ops::CpuPrefill::plannedBytes(layers, share)};
+  };
+  // Whether the Neural Engine shares its long prompts' attention (--ane-attention).
+  const auto sharesAttention = [&] {
+    return ops::AneAttention::enabled(config.aneAttention, loaded.targetKvLayout(config.kvFormat), device);
+  };
   const auto planWith = [&](uint64_t stagingBytes, uint64_t aneFfnBytes) -> EngineMemoryPlanResult {
+    const uint64_t cpuPrefillBytes = cpuPrefillOf().second;
+    const uint64_t aneAttentionBytes = sharesAttention() ? ops::AneAttention::plannedBytes() : 0;
     // The routed experts' store counts at its cap, as it loaded, and the PLE
     // row cache at the share the limit gives it: the context and the KV the
     // plan holds beside them never rest on what the store gives back, which
@@ -1122,7 +1149,7 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
     };
     const StreamedMemoryResult streamed = streamedPlan(
         asLoaded(loadOptions.expertMemoryBytes), asLoaded(loadOptions.streamedTableBytes),
-        stagingBytes, aneFfnBytes);
+        stagingBytes, aneFfnBytes + cpuPrefillBytes + aneAttentionBytes);
     ModelMemoryFootprint footprint{
         loaded.targetActualAllocatedBytes(),
         loaded.draft.actualAllocatedBytes,
@@ -1134,6 +1161,8 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
         hostHeldBackBytes,
         cachedStatesBytes,
         stateBytes,
+        cpuPrefillBytes,
+        aneAttentionBytes,
     };
     // A lane's prefill command writes a group of chunks where the routed
     // experts stream (model::RuntimeGeometry::prefillChunks). The plan holds
@@ -1176,7 +1205,8 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
     }
     if (model::SparseRowStore *table = loaded.streamedTable())
       table->commit();
-    splitModel = aneFfnModel(*backend, loaded, operators, config.kvFormat, config.buildId, {config.cancelled, {}});
+    splitModel = aneFfnModel(*backend, loaded, operators, config.kvFormat, config.buildId, {config.cancelled, {}},
+                             config.aneFfn.wholeRows != 0, config.aneFfn.wholeFp16);
   };
 
   ready();
@@ -1241,7 +1271,7 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
   RuntimeCacheIdentity cacheIdentity;
   const model::CompositeStateLayout states = loaded.stateLayout(config.stateFormat, !config.exactCachedStates);
   try {
-    cacheIdentity = makeRuntimeCacheIdentity(loaded.manifestFingerprintSha256, loaded.targetManifestFingerprint(),
+    cacheIdentity = makeRuntimeCacheIdentity(loaded.cacheFingerprintSha256, loaded.targetManifestFingerprint(),
                                              config.buildId, loaded.targetKvLayout(config.kvFormat),
                                              loaded.descriptor.ropeScaling);
     cacheIdentity.cachedStates = !states.target.layers ? "none" : states.target.cachedCodes ? "int8" : "exact";
@@ -1403,6 +1433,7 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
       windowPolicy = CacheWindowPolicy{.windowPages = kvLayout.windowPages(), .unitPages = kvLayout.windowUnitPages()};
     auto cache = std::make_unique<engine::Cache>(*kvPool, kvTier.get(), disk.budget, spillPolicy, windowPolicy);
     cache->sparseHistory(config.cacheHistorySpacingTokens);
+    cache->liveConversations(config.lanes);
     if (DiskSpace *space = disk.space.get())
       cache->setDiskMeasure([space] { space->measure(); }, [space] { return space->fullReportWaits(); });
     if (!disk.budget && cacheDiskBytes)
@@ -1454,6 +1485,8 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
           "base Metal allocation exceeds immutable hard budget");
     }
 
+    const double cpuPrefillShare = cpuPrefillOf().first;
+    const bool aneAttention = sharesAttention();
     auto result = std::unique_ptr<RuntimeResources>(new RuntimeResources(
         std::move(disk.persistent), std::move(backend), std::move(readers), std::move(loaded),
         std::move(operators), std::move(memoryPlan), std::move(cacheIdentity),
@@ -1461,6 +1494,8 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
         std::move(kvTier), std::move(disk.space), std::move(kvPool), std::move(cache),
         std::move(aneFfn), config.kvFormat, config.buildId, config.cancelled, std::move(blockCache),
         std::move(historyStream), config.kvSpillAlways, config.verifyRows));
+    result->cpuPrefillShare_ = cpuPrefillShare;
+    result->aneAttention_ = aneAttention;
     result->adoptPersistentCache();
     return result;
   } catch (const RuntimeResourcesError &) {
@@ -1622,7 +1657,8 @@ model::RuntimeContext RuntimeResources::modelContext() {
           historyStream_.get(), verifyRows_, [key](uint32_t lanes) { return ane::recall(key + std::to_string(lanes)); },
           [key](uint32_t lanes, std::string_view line) { ane::remember(key + std::to_string(lanes), line); },
           [key](uint32_t lanes) { ane::forget(key + std::to_string(lanes)); },
-          memoryPlan_.breakdown().maximumBatchWidth, memoryPlan_.model().footprint.runtime.shardedSelection};
+          memoryPlan_.breakdown().maximumBatchWidth, memoryPlan_.model().footprint.runtime.shardedSelection,
+          cacheIdentity_.buildId, cpuPrefillShare_, aneAttention_};
 }
 
 EngineSpillConfig RuntimeResources::spillConfig() const noexcept {
@@ -1713,25 +1749,30 @@ ActualMemoryReport RuntimeResources::actualMemoryReport(
 
 AneFfnModel aneFfnModel(metal::MetalBackend &backend, const model::LoadedModel &loaded,
                         const ops::ExecutionPlans &operators, kv::Format format, std::string_view buildId,
-                        AneFfnTiming timing) {
+                        AneFfnTiming timing, bool whole, bool fp16) {
   auto layers = std::make_shared<const std::vector<ops::SwiGluProjections>>(model::aneFfnLayers(loaded));
   AneFfnModel model;
   model.dense = !layers->empty();
   if (!model.dense) return model;
-  if (const char *reason = ops::AneFfn::unsupported(*layers)) {
+  const bool geluBeside = std::visit([](const auto &layout) { return layout.geluFfn && layout.parallelDenseFfn; },
+                                     loaded.descriptor.target);
+  if (const char *reason = whole != geluBeside ? (whole ? "--ane-dense-ffn runs a GELU dense FFN beside experts alone"
+                                                        : "a split's GPU part runs SiLU FFNs alone (--ane-dense-ffn "
+                                                          "runs this one whole)")
+                                               : ops::AneFfn::unsupported(*layers, whole)) {
     model.unsupported = reason;
     return model;
   }
   model.unavailable = [] { return ane::unavailable(); };
-  model.units = ops::AneFfn::units(*layers);
+  model.units = whole ? ops::AneFfn::wholeUnits(*layers) : ops::AneFfn::units(*layers);
   model.layers = static_cast<uint32_t>(layers->size());
   // How its FFNs end, as its layout says (QwenTargetDimensions::ffnEndsOnResidual).
   const ops::AneFfn::End end =
       std::visit([](const auto &layout) { return layout.ffnEndsOnResidual; }, loaded.descriptor.target)
           ? ops::AneFfn::End::Residual
           : ops::AneFfn::End::PostNorm;
-  model.plannedBytes = [layers, end](uint32_t aneUnits) {
-    return ops::AneFfn::plannedBytes(*layers, {aneUnits, aneUnits}, end);
+  model.plannedBytes = [layers, whole, fp16 = whole && fp16, end](uint32_t aneUnits) {
+    return ops::AneFfn::plannedBytes(*layers, {aneUnits, whole ? 0 : aneUnits, whole, fp16}, end);
   };
   const auto on = [&backend, &loaded, &operators, format, buffers = timing.buffers](const AneFfnTiming::Use &use) {
     if (buffers)
@@ -1773,6 +1814,10 @@ AneFfnModel aneFfnModel(metal::MetalBackend &backend, const model::LoadedModel &
     });
     return prepared;
   };
+  model.healthy = [&backend] { return backend.healthy(); };
+  // A whole split is not calibrated: nothing recalled or remembered (and
+  // calibrationKey takes a split by units alone).
+  if (whole) return model;
   const std::string key = ops::AneFfn::calibrationKey(*layers, linear) + " device " +
                           backend.capabilities().deviceName + " macos " +
                           [[NSProcessInfo processInfo] operatingSystemVersionString].UTF8String + " build " +
@@ -1784,7 +1829,6 @@ AneFfnModel aneFfnModel(metal::MetalBackend &backend, const model::LoadedModel &
   model.remember = [key](uint32_t maxAneUnits, const ops::ane_ffn::Calibration &calibration) {
     return ane::remember(key + std::to_string(maxAneUnits), calibration.text());
   };
-  model.healthy = [&backend] { return backend.healthy(); };
   return model;
 }
 

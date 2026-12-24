@@ -1,5 +1,6 @@
 #include "model/VisionLoader.hpp"
 #include "metal/abi/Vision.h"
+#include "model/Gemma4Vision.hpp"
 #include "model/GgufFile.hpp"
 #include "model/InklingVision.hpp"
 #include "model/MuseGlimmerVision.hpp"
@@ -154,7 +155,8 @@ void bindMmproj(const GgufFile &gguf, const ops::VisionLayout &layout, Plan &pla
 }
 
 // A tower's image: its sections, a safetensors checkpoint's binding to them
-// or a GGUF mmproj's, and its weights read back.
+// or a GGUF mmproj's (none of Gemma 4's, prepared from MLX alone), and its
+// weights read back.
 struct TowerImage {
   Plan (*plan)(const ops::VisionLayout &);
   void (*bindCheckpoint)(const SafetensorsCheckpoint &, const ops::VisionLayout &, Plan &);
@@ -170,6 +172,10 @@ const TowerImage &towerImage(const ops::VisionLayout &layout) {
   static constexpr TowerImage kInkling{inklingVisionPlan, bindInklingCheckpoint, bindInklingMmproj, readInklingVision};
   static constexpr TowerImage kMuseGlimmer{museGlimmerVisionPlan, bindMuseGlimmerCheckpoint,
                                            bindMuseGlimmerMmproj, readMuseGlimmerVision};
+  static constexpr TowerImage kGemma4{
+      gemma4VisionPlan, bindGemma4Checkpoint, nullptr,
+      [](WeightFile &file, const ops::VisionLayout &tower, const Plan &) { return readGemma4Vision(file, tower); }};
+  if (layout.tower == ops::VisionTower::Gemma4) return kGemma4;
   if (layout.tower == ops::VisionTower::MuseGlimmer) return kMuseGlimmer;
   return layout.tower == ops::VisionTower::Inkling ? kInkling : kQwen;
 }
@@ -198,12 +204,13 @@ VisionLoader::VisionLoader(const std::filesystem::path &directory, VisionSource 
   if (source == VisionSource::Safetensors) {
     planned->checkpoint = std::make_unique<SafetensorsCheckpoint>(directory, contents);
     tower.bindCheckpoint(*planned->checkpoint, layout, planned->plan);
-  } else if (source == VisionSource::Gguf) {
+  } else if (source == VisionSource::Gguf && tower.bindMmproj) {
     planned->mmproj = std::make_unique<WeightSource>(directory / "mmproj.gguf");
     const GgufFile mmproj(std::array<WeightSource *, 1>{planned->mmproj.get()}, contents);
     tower.bindMmproj(mmproj, layout, planned->plan);
   } else {
-    throw WeightStoreError("only MLX and GGUF vision sources are written into images");
+    throw WeightStoreError(!tower.bindMmproj ? "Gemma 4's vision tower is prepared only from an MLX checkpoint"
+                                             : "only MLX and GGUF vision sources are written into images");
   }
   planned_ = std::move(planned);
 }
@@ -249,11 +256,13 @@ VisionTowerWeights loadVisionTowerWeights(metal::MetalBackend &backend, WeightIm
 
 // The writer relies on the patch embedding's width, RGB patches of as many
 // frames as its tower's own layout's hold (two of a Qwen or Muse Glimmer
-// tower, one of Inkling's), whose stored width adds zero columns only where
-// its tower's own does, and on padding that only adds rows or columns; a
-// projector of three matrices has a width between them where its tower's
-// own has one (Muse Glimmer's), and none other has.
+// tower, one of Inkling's or Gemma 4's), whose stored width adds zero columns
+// only where its tower's own does, and on padding that only adds rows or
+// columns; a projector of three matrices has a width between them where its
+// tower's own has one (Muse Glimmer's), and none other has. Gemma 4's pooling
+// averages its windows, so its projector reads the tower's width.
 void requireVisionLayout(const ops::VisionLayout &layout) {
+  const bool pooled = layout.tower == ops::VisionTower::Gemma4;
   const ops::VisionLayout own = ops::visionLayout(layout.tower, layout.outputHiddenSize);
   const uint32_t frames = own.patchDimension / (ops::kImageChannels * own.patchSize * own.patchSize);
   if (!layout.depth || !layout.hiddenSize || !layout.patchDimension || !layout.intermediateSize ||
@@ -261,7 +270,7 @@ void requireVisionLayout(const ops::VisionLayout &layout) {
       !layout.headDimension || !layout.positionGridSide || !layout.patchSize || !layout.spatialMerge ||
       layout.heads * layout.headDimension != layout.hiddenSize ||
       layout.paddedIntermediateSize < layout.intermediateSize ||
-      layout.mergedHiddenSize != layout.hiddenSize * layout.spatialMerge * layout.spatialMerge ||
+      layout.mergedHiddenSize != layout.hiddenSize * (pooled ? 1 : layout.spatialMerge * layout.spatialMerge) ||
       layout.patchDimension != ops::kImageChannels * frames * layout.patchSize * layout.patchSize ||
       layout.paddedPatchDimension < layout.patchDimension ||
       (own.paddedPatchDimension == own.patchDimension && layout.paddedPatchDimension != layout.patchDimension) ||

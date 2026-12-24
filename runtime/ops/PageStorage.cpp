@@ -37,11 +37,14 @@ PageStorage::PageStorage(metal::MetalBackend &backend,
     }
     // splash_kv_offset places an extent's slot regions one after another;
     // a layer's is its slot on the page of its block that holds it.
-    regionLayers_.resize(layout_.attentionLayers);
+    // A packed base layer carries its place in its slot (Layout::place).
+    static_assert(kExtentRegionAlignmentBytes > SPLASH_KV_PLACE_MASK, "a region's offset leaves the place bits");
+    regionLayers_.resize(layout_.blockRegions());
     for (uint32_t layer = 0; layer < layout_.attentionLayers; ++layer) {
         const Layout physical = layout_.forLayer(layer);
         layers_.push_back(splash_kv_layer(layerExtentPages(), static_cast<uint32_t>(physical.dataBytesPerLayerPage()),
                                           static_cast<uint32_t>(physical.scaleBytesPerLayerPage()), layout_.slot(layer)));
+        layers_.back().offset |= layout_.place(layer);
         regionLayers_[layout_.region(layer)] = layer;
     }
     extents_.resize(pageCount_ / extentPages_);
@@ -249,9 +252,10 @@ std::vector<std::span<std::byte>> PageStorage::blockSpans(std::span<const uint32
         throw std::invalid_argument("a KV block has " + std::to_string(layout_.blockPages()) +
                                     " pages, or its base page alone");
     std::vector<std::span<std::byte>> result;
-    result.reserve(size_t{layout_.attentionLayers} * (layout_.scaleBytesPerLayerPage() ? 4 : 2) +
+    result.reserve(size_t{layout_.blockRegions()} * (layout_.scaleBytesPerLayerPage() ? 4 : 2) +
                    (layout_.indexDimension ? layout_.attentionLayers : 0));
     const std::lock_guard lock(records_);
+    // Each region in its order (Layout::region), a shared slot once.
     for (const uint32_t layer : regionLayers_) {
         if (layout_.blockPage(layer) >= pages.size()) continue;
         for (const std::span<std::byte> tensor : layerSpans(pages[layout_.blockPage(layer)], layer)) {

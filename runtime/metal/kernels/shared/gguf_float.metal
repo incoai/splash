@@ -116,9 +116,10 @@ template <typename F> struct Eight<Native<F>> {
 // time: at the router's K = 2048 the mean error stays 5.5e-9 of sum |x w| (7.4e-9 with one chain per part). Rows of
 // K (a multiple of 8) start 16-byte aligned in page-aligned buffers.
 // Fragments and Splits are the threadgroup's 8-row fragments and K parts: kFragments and GGUF_FLOAT_SPLITS, or those
-// of a decode step's few rows (gguf_float_few_*).
-template <typename W, typename T, uint Fragments = kFragments, uint Splits = GGUF_FLOAT_SPLITS>
-inline void project(device const bfloat *input, FloatProjection<T> projection, constant GgufFloatParams &p, uint y,
+// of a decode step's few rows (gguf_float_few_*). The input's rows are bf16 activations, or, with I = float, fp32
+// ones (Gemma 4's router input).
+template <typename W, typename T, uint Fragments = kFragments, uint Splits = GGUF_FLOAT_SPLITS, typename I = bfloat>
+inline void project(device const I *input, FloatProjection<T> projection, constant GgufFloatParams &p, uint y,
                     uint sg, uint lane, threadgroup float2 *parts) {
   const sgmatrix::Lane l = sgmatrix::lane_map(lane);
   const uint K = p.input_size, runs = K / 8, column = projection.tile * GGUF_FLOAT_COLUMNS + l.fn,
@@ -150,8 +151,8 @@ inline void project(device const bfloat *input, FloatProjection<T> projection, c
       if (f * 8 >= live) continue;
       const uint row = f * 8 + l.fm;
       device const uchar *x = reinterpret_cast<device const uchar *>(input + ulong(row0 + row) * K);
-      const Eight<bfloat> a0 = Eight<bfloat>::load(x, run * 8, row < live && run < runs);
-      const Eight<bfloat> a1 = Eight<bfloat>::load(x, run * 8 + 8, row < live && run + 1 < runs);
+      const Eight<I> a0 = Eight<I>::load(x, run * 8, row < live && run < runs);
+      const Eight<I> a1 = Eight<I>::load(x, run * 8 + 8, row < live && run + 1 < runs);
 #pragma unroll
       for (uint j = 0; j < 8; ++j)
         sgmatrix::mma_acc<float>(acc[f][j % 2], float2(a0[j], a1[j]), float2(b0[j], b1[j]));
@@ -188,6 +189,25 @@ static_assert(GGUF_FLOAT_SPLITS >= gguf_float::kFragments, "simdgroup f reduces 
                                                output1),                                                      \
                               p, at.y, sg, lane, parts);                                                      \
   }
+// fp32 input rows into fp32 (Gemma 4's router): gguf_float_<weights>_f32_xf32.
+#define GGUF_FLOAT_KERNEL_XF32(Name, W)                                                                        \
+  kernel void Name(device const float *input [[buffer(0)]], device const uchar *weights0 [[buffer(1)]],      \
+                   device float *output0 [[buffer(2)]], device const uchar *weights1 [[buffer(3)]],           \
+                   device float *output1 [[buffer(4)]], constant GgufFloatParams &p [[buffer(5)]],            \
+                   uint2 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],     \
+                   uint lane [[thread_index_in_simdgroup]]) {                                                 \
+    threadgroup float2 parts[GGUF_FLOAT_SPLITS * gguf_float::kFragments * 32];                                \
+    const uint2 at = p.rows_first ? tg.yx : tg;                                                               \
+    gguf_float::project<W, float, gguf_float::kFragments, GGUF_FLOAT_SPLITS, float>(                          \
+        input, float_projection(p, at.x, GGUF_FLOAT_COLUMNS, weights0, output0, weights1, output1), p, at.y,  \
+        sg, lane, parts);                                                                                     \
+  }
+GGUF_FLOAT_KERNEL_XF32(gguf_float_f32_f32_xf32, float)
+GGUF_FLOAT_KERNEL_XF32(gguf_float_bf16_f32_xf32, bfloat)
+#define GGUF_FLOAT_NATIVE_XF32(f, F) GGUF_FLOAT_KERNEL_XF32(gguf_float_##f##_f32_xf32, Native<F>)
+GGUF_QUANTIZED_EMBEDDING_FORMATS(GGUF_FLOAT_NATIVE_XF32)
+#undef GGUF_FLOAT_NATIVE_XF32
+#undef GGUF_FLOAT_KERNEL_XF32
 GGUF_FLOAT_KERNEL(gguf_float_f32_bf16, float, bfloat)
 GGUF_FLOAT_KERNEL(gguf_float_f32_f32, float, float)
 GGUF_FLOAT_KERNEL(gguf_float_bf16_bf16, bfloat, bfloat)

@@ -42,6 +42,7 @@ from .constraints import (
     ConstraintFactory,
     TokenizerContractError,
     check_capabilities,
+    check_output_keep_list,
     validate_tokenizer,
 )
 from .diagnostics import console_stats, log_unexpected, print_request, print_status
@@ -1675,6 +1676,8 @@ def main():
                 f"{type(error).__name__}: {error}"
             ) from error
         validate_tokenizer(tokenizer, family.chat_format)
+        if args.output_keep_list is not None:
+            check_output_keep_list(args.output_keep_list, tokenizer, family.chat_format)
         thinking_end = _thinking_end(
             tokenizer, args.thinking_end_text, family.chat_format
         )
@@ -1682,6 +1685,8 @@ def main():
             tokenizer,
             override=custom,
             opens_own_message=family.chat_format.opens_own_message,
+            think_close=family.chat_format.template_think_close,
+            generation_prompt_varies=family.chat_format.generation_prompt_varies,
         )
         print_status(f"Chat template · {chat_templates.describe()}")
         # Unset, a budget ends thinking as the template closes it, so that the
@@ -1740,6 +1745,7 @@ def main():
             sampling_defaults=_sampling_defaults(family, args),
             max_image_pixels=args.max_image_pixels,
             image_format=family.image_format,
+            image_soft_tokens=args.image_soft_tokens,
             video_format=video_format,
             engine_binary=args.binary,
             thinking_codec=thinking_codec,

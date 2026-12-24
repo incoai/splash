@@ -48,6 +48,21 @@ DEFAULT_QUEUE_SIZE = 32
 # both to the engine's).
 DEFAULT_CONCURRENT_REQUESTS = 4
 MAX_CONCURRENT_REQUESTS = 64
+# The tokens a Gemma 4 MTP drafter's chain drafts unless --mtp-depth says
+# otherwise, and the most a cycle verifies (model::kMaximumMtpDepth).
+DEFAULT_MTP_DEPTH = 4
+MAX_MTP_DEPTH = 15
+# The most routed experts a Gemma 4 token takes as served
+# (model::kMaximumServedExpertsPerToken).
+MAX_EXPERTS_PER_TOKEN = 16
+# The rows from which --ane-dense-ffn runs a prefill chunk's dense FFN on the
+# Neural Engine (ops::AneFfn::kLeastWholeRows, kMaximumRows).
+MIN_ANE_DENSE_FFN_ROWS = 128
+MAX_ANE_DENSE_FFN_ROWS = 2048
+# --cpu-prefill on, and the most of a share it takes (ops::CpuPrefill::kShare,
+# kMostShare).
+CPU_PREFILL_SHARE = 0.15
+MAX_CPU_PREFILL_SHARE = 0.5
 # The port both commands serve on unless --port names another, or for the
 # launcher SPLASH_PORT does.
 DEFAULT_PORT = 8000
@@ -391,6 +406,80 @@ def parse_concurrent_requests(value):
     return requests
 
 
+def parse_mtp_depth(value):
+    """off, 0, or the tokens a chain of a Gemma 4 MTP drafter drafts, 1 to
+    MAX_MTP_DEPTH (model::kMaximumMtpDepth)."""
+    if value.strip().lower() == "off":
+        return 0
+    try:
+        depth = int(value)
+    except ValueError:
+        depth = -1
+    if not 0 <= depth <= MAX_MTP_DEPTH:
+        raise argparse.ArgumentTypeError(
+            f"must be off or a number of tokens from 0 to {MAX_MTP_DEPTH}"
+        )
+    return depth
+
+
+def parse_mtp_keep_list(value):
+    if not value.strip():
+        raise argparse.ArgumentTypeError("must name a keep-list file")
+    return Path(value).expanduser().absolute()
+
+
+def parse_organ(value):
+    if not value.strip() or "," in value:
+        raise argparse.ArgumentTypeError("must name an organ file without a comma")
+    return Path(value).expanduser().absolute()
+
+
+def _organs_text(paths):
+    return ",".join(str(path) for path in paths)
+
+
+def parse_ane_dense_ffn(value):
+    try:
+        rows = int(value)
+    except ValueError:
+        rows = 0
+    if not MIN_ANE_DENSE_FFN_ROWS <= rows <= MAX_ANE_DENSE_FFN_ROWS:
+        raise argparse.ArgumentTypeError(
+            f"must be rows from {MIN_ANE_DENSE_FFN_ROWS} to {MAX_ANE_DENSE_FFN_ROWS}"
+        )
+    return rows
+
+
+def parse_cpu_prefill(value):
+    if value == "auto":
+        return None
+    if value == "off":
+        return 0.0
+    if value == "on":
+        return CPU_PREFILL_SHARE
+    try:
+        share = float(value)
+    except ValueError:
+        share = math.nan
+    if not 0 < share <= MAX_CPU_PREFILL_SHARE:
+        raise argparse.ArgumentTypeError(
+            f"must be auto, off, on or a share above 0 and up to {MAX_CPU_PREFILL_SHARE}"
+        )
+    return share
+
+
+def parse_experts_per_token(value):
+    try:
+        experts = int(value)
+    except ValueError:
+        experts = 0
+    if not 1 <= experts <= MAX_EXPERTS_PER_TOKEN:
+        raise argparse.ArgumentTypeError(
+            f"must be a number of experts from 1 to {MAX_EXPERTS_PER_TOKEN}"
+        )
+    return experts
+
+
 def parse_decode_share(value):
     try:
         share = float(value)
@@ -588,6 +677,11 @@ def _auto_text(value):
     return "auto" if value is None else str(value)
 
 
+def _cpu_prefill_text(share):
+    """--cpu-prefill's share as both command lines spell it."""
+    return _auto_text(share) if share is None or share else "off"
+
+
 def _spelled(text):
     """The text of a switch, which the engine takes as a flag's value."""
     return lambda _value: text
@@ -615,7 +709,7 @@ class ServeOption:
     # What a model's family must have for the option to act on it, one of
     # the facts install/families.py reports: a fact of its layout, as the
     # engine gives it (experts, recurrent_state, ple_table, sparse_kv,
-    # dense_ffn), or of its release (vision; reasoning_switch, its chat
+    # dense_ffn, mtp_drafter), or of its release (vision; reasoning_switch, its chat
     # format's effort reaching the model; prompt_switches_reasoning, the
     # effort turning its reasoning on and off; and thinking_budget, whether
     # a thinking budget caps its reasoning, ChatFormat.takes_thinking_budget).
@@ -922,6 +1016,19 @@ SERVE_OPTIONS = (
         engine=EngineArgument("--cache-history-spacing"),
     ),
     ServeOption(
+        "--log-reuse-divergence",
+        "cache",
+        dict(
+            choices=("on", "off"),
+            default="off",
+            help="log, for each request whose prompt parts from the cached "
+            "KV before its end, where it parts and up to 8 token ids of the "
+            "cached block and of the prompt from there: ids only, never text "
+            "(default: off)",
+        ),
+        engine=EngineArgument("--log-reuse-divergence"),
+    ),
+    ServeOption(
         "--persistent-cache",
         "cache",
         dict(
@@ -1098,6 +1205,22 @@ SERVE_OPTIONS = (
         ),
         engine=EngineArgument(
             "--max-image-patches", text=lambda pixels: str(images.max_patches(pixels))
+        ),
+        needs="vision",
+    ),
+    ServeOption(
+        "--image-soft-tokens",
+        "requests",
+        dict(
+            type=int,
+            choices=images.GEMMA4_SOFT_TOKEN_CHOICES,
+            default=images.GEMMA4_SOFT_TOKENS,
+            metavar="TOKENS",
+            help="for Gemma 4, the soft tokens an image takes when its request "
+            "names no budget (image_url.max_soft_tokens, or detail: low 70, "
+            "high 1120), one of "
+            + ", ".join(map(str, images.GEMMA4_SOFT_TOKEN_CHOICES))
+            + f" (default: {images.GEMMA4_SOFT_TOKENS})",
         ),
         needs="vision",
     ),
@@ -1284,6 +1407,180 @@ SERVE_OPTIONS = (
             "which is faster but lets those outputs differ from run to run)",
         ),
         engine=EngineArgument("--verify-rows"),
+    ),
+    ServeOption(
+        "--mtp-depth",
+        "requests",
+        dict(
+            type=parse_mtp_depth,
+            default=DEFAULT_MTP_DEPTH,
+            metavar="TOKENS",
+            help="tokens each chain of a Gemma 4 checkpoint's MTP drafter "
+            f"drafts, 1 to {MAX_MTP_DEPTH}, for the target to verify on a "
+            "model served without a draft; off (0) loads no drafter "
+            f"(default: {DEFAULT_MTP_DEPTH})",
+        ),
+        text=lambda depth: "off" if depth == 0 else str(depth),
+        engine=EngineArgument("--mtp-depth"),
+        needs="mtp_drafter",
+    ),
+    ServeOption(
+        "--mtp-precision",
+        "requests",
+        dict(
+            choices=("4bit", "bf16"),
+            default="4bit",
+            help="how a Gemma 4 MTP drafter's projections load: 4bit "
+            "quantizes them as MLX's affine 4-bit, bf16 keeps them as stored, "
+            "about four times the memory and bytes a draft reads (default: "
+            "4bit)",
+        ),
+        engine=EngineArgument("--mtp-precision"),
+        needs="mtp_drafter",
+    ),
+    ServeOption(
+        "--mtp-keep-list",
+        "requests",
+        dict(
+            type=parse_mtp_keep_list,
+            default=None,
+            metavar="FILE",
+            help="the tokens a Gemma 4 MTP drafter may draft: a file whose "
+            "first line is '# splash-keep-list v1 vocab=N', N the model's "
+            "vocabulary, then one token id a line, ascending; its head reads "
+            "those rows alone, and the target still verifies every draft, so "
+            "answers do not change; the start refuses a malformed file "
+            "(default: every token)",
+        ),
+        engine=EngineArgument("--mtp-keep-list"),
+        needs="mtp_drafter",
+    ),
+    ServeOption(
+        "--output-keep-list",
+        "requests",
+        dict(
+            type=parse_mtp_keep_list,
+            default=None,
+            metavar="FILE",
+            help="LOSSY: the tokens a Gemma 4 MLX checkpoint may write: a "
+            "file as --mtp-keep-list's; its output head, and a DFlash2 "
+            "draft's, reads those rows alone, so a token off the list is never "
+            "selected or sampled and answers can differ from the full "
+            "model's; a prompt may still hold any token; the start refuses a "
+            "malformed file and one without a stop, reasoning or tool-call "
+            "token of the chat format (default: every token)",
+        ),
+        engine=EngineArgument("--output-keep-list"),
+    ),
+    ServeOption(
+        "--organ",
+        "requests",
+        dict(
+            action="append",
+            default=[],
+            type=parse_organ,
+            metavar="FILE",
+            help="LOSSY: a CORTEX organ file (organ.safetensors: A, b, B, "
+            "optional mu, sd) a Gemma 4 MLX checkpoint's final-normed rows "
+            "pass before its head: h + relu(A r(h) + b) B where it fires; "
+            "rows it does not fire in are unchanged; /status 'organs' counts "
+            "its fires (repeatable, at most 8 with --organ-observe)",
+        ),
+        engine=EngineArgument("--organs", text=_organs_text),
+    ),
+    ServeOption(
+        "--organ-observe",
+        "requests",
+        dict(
+            action="append",
+            default=[],
+            type=parse_organ,
+            metavar="FILE",
+            help="an organ file as --organ's that only counts where it "
+            "fires (/status 'organs') and changes no output (repeatable)",
+        ),
+        engine=EngineArgument("--organs-observe", text=_organs_text),
+    ),
+    ServeOption(
+        "--experts-per-token",
+        "requests",
+        dict(
+            type=parse_experts_per_token,
+            default=None,
+            metavar="N",
+            help="routed experts a Gemma 4 token takes, 1 to "
+            f"{MAX_EXPERTS_PER_TOKEN} and at most the model's experts; "
+            "its persistent cache is its own (default: the model's, 8)",
+        ),
+        engine=EngineArgument("--experts-per-token"),
+    ),
+    ServeOption(
+        "--expert-weight-scale",
+        "requests",
+        dict(
+            choices=("raw", "mass"),
+            default="raw",
+            help="the weights of a Gemma 4 token's routed experts under "
+            "--experts-per-token: raw, the softmax of the chosen experts' "
+            "scores, as the model routes its own count; mass, the MoE "
+            "output after its norm times the chosen experts' share of the "
+            "model's own count's softmax mass (default: raw)",
+        ),
+        engine=EngineArgument("--expert-weight-scale"),
+    ),
+    ServeOption(
+        "--ane-dense-ffn",
+        "requests",
+        dict(
+            type=parse_ane_dense_ffn,
+            default=None,
+            metavar="ROWS",
+            help="run a Gemma 4 target's dense FFN whole on the Neural "
+            "Engine, beside the experts on the GPU, in prefill chunks of "
+            f"ROWS or more ({MIN_ANE_DENSE_FFN_ROWS} to "
+            f"{MAX_ANE_DENSE_FFN_ROWS}); off by default",
+        ),
+        engine=EngineArgument("--ane-dense-ffn"),
+    ),
+    ServeOption(
+        "--ane-dense-ffn-precision",
+        "requests",
+        dict(
+            choices=("w8a8", "fp16"),
+            default="w8a8",
+            help="the values --ane-dense-ffn's Neural Engine FFN reads: "
+            "w8a8, int8 weights and activations; fp16, fp16 weights and "
+            "activations from the same planes (default: w8a8)",
+        ),
+        engine=EngineArgument("--ane-dense-ffn-precision"),
+    ),
+    ServeOption(
+        "--cpu-prefill",
+        "requests",
+        dict(
+            type=parse_cpu_prefill,
+            default=None,
+            metavar="auto|off|on|SHARE",
+            help="let the performance cores compute SHARE (on: "
+            f"{CPU_PREFILL_SHARE}, at most {MAX_CPU_PREFILL_SHARE}) of a Gemma 4 "
+            "target's attention input projections beside the GPU, in prefill "
+            "chunks of 1024 rows or more (default: auto, on for an 18-core M3 "
+            "Pro, where it was measured, and off elsewhere)",
+        ),
+        text=_cpu_prefill_text,
+        engine=EngineArgument("--cpu-prefill", _cpu_prefill_text),
+    ),
+    ServeOption(
+        "--ane-attention",
+        "requests",
+        dict(
+            choices=("off", "on", "auto"),
+            default="off",
+            help="let the Neural Engine attend the oldest whole pieces of 4096 "
+            "tokens of a Gemma 4 26B-A4B target's long prompts, in its full "
+            "layers, beside the GPU (auto: on Apple9 GPUs; default: off)",
+        ),
+        engine=EngineArgument("--ane-attention"),
     ),
     ServeOption(
         "--allow-idle-sleep",

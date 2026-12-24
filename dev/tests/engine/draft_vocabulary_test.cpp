@@ -3,7 +3,8 @@
 // subset while the lane's last kVocabularyWindow tokens, its anchor the last,
 // lie in it, its trailing tokens too, and not from a token outside it until
 // that token has left the window; the whole vocabulary always. The draft's
-// heads over its vocabularies hold each token once, in whole tiles of rows.
+// heads over its vocabularies hold each token once, in whole tiles of rows. A
+// selector over an output keep-list's head names its columns' tokens.
 #include "TestChecks.hpp"
 #include "metal/abi/QuantFormat.h"
 #include "model/DFlashDraft.hpp"
@@ -22,6 +23,7 @@ namespace {
 using splash::model::DFlashDraft;
 using splash::ops::DraftVocabulary;
 using splash::ops::Projection;
+using splash::test::rejects;
 using splash::test::require;
 
 void laneVocabulary() {
@@ -78,12 +80,20 @@ void headRowsHoldEachToken() {
   check({{64, 960}, {128, 896}, {}}, 1024, "subsets that grow at both ends");
 }
 
+// A selector over an output keep-list's head columns (DraftColumnTokens)
+// names their tokens and no more of them than its vocabulary holds.
+void keptColumnsAreNamed() {
+  rejects([] { splash::ops::DraftSelector(256, {}, {{}, 5}); }, "kept tokens are some of its vocabulary's",
+          "a selector took kept columns without their tokens");
+}
+
 } // namespace
 
 int main() {
   try {
     laneVocabulary();
     headRowsHoldEachToken();
+    keptColumnsAreNamed();
     std::cout << "draft vocabulary: PASS\n";
     return 0;
   } catch (const std::exception &error) {

@@ -122,6 +122,11 @@ FrameType write(Writer &out, const RequestFrame &request) {
   out.words(request.scoreTokens);
   out.words(thinking.end);
   out.words(thinking.start);
+  out.raw({reinterpret_cast<const uint8_t *>(request.mtpDumpPath.data()), request.mtpDumpPath.size()});
+  if (!request.mtpDumpPositions.empty()) {
+    out.raw({reinterpret_cast<const uint8_t *>("\0"), 1});
+    out.words(request.mtpDumpPositions);
+  }
   if (request.flags & kSpanFramesFlag)
     for (const ImageSpan &span : request.imageSpans) out.u32(span.frames);
   return FrameType::Request;

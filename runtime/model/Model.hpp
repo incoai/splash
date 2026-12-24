@@ -79,10 +79,21 @@ enum RequestFlag : uint32_t {
   // RequestThinkingReturns and whose start holds 2 tokens or more can carry
   // it.
   RequestThinkingHeader = 1U << 4,
+  // The request writes MTP-drafter training data of its prompt to the file
+  // its frame names (ModelRequest::mtpDumpPath, model/MtpDump.hpp), and
+  // neither reads nor writes the cache. Only a text request that is not a
+  // score request can carry it (the native protocol's bit 5 is
+  // kSpanFramesFlag).
+  RequestMtpDump = 1U << 6,
 };
 
-inline constexpr uint32_t kRequestFlagBits =
-    RequestIgnoreEndOfSequence | RequestStrictThinking | RequestThinkingReturns | RequestThinkingHeader;
+inline constexpr uint32_t kRequestFlagBits = RequestIgnoreEndOfSequence | RequestStrictThinking |
+                                             RequestThinkingReturns | RequestThinkingHeader | RequestMtpDump;
+// The longest ec_dump path a request frame carries, in bytes.
+inline constexpr uint32_t kMaximumMtpDumpPathBytes = 4096;
+// The most prompt positions an ec_dump request may list (its hidden-only mode,
+// ModelRequest::mtpDumpPositions).
+inline constexpr uint32_t kMaximumMtpDumpPositions = 1U << 16;
 
 // A request's token selection, its fields in the native request frame's
 // order. The defaults are greedy selection with nothing changing the logits.
@@ -207,6 +218,12 @@ struct ModelRequest final {
   // rotary positions. Every image whose pixels the request omits ends there
   // (Engine::admit).
   uint32_t restoredTokens = 0;
+  // Where a RequestMtpDump request writes its shard; empty without one.
+  std::string_view mtpDumpPath{};
+  // The prompt positions, ascending, whose final-normed hidden rows alone its
+  // shard holds (model/MtpDump.hpp, version 2); none: every position's whole
+  // record.
+  std::span<const uint32_t> mtpDumpPositions{};
 };
 
 // One image in the prompt: the run of placeholder tokens it occupies (one per
@@ -268,7 +285,8 @@ struct ImageSpan final {
 // `patchPixels` a side.
 [[nodiscard]] inline std::optional<std::string_view>
 imageSpansValidationError(std::span<const ImageSpan> spans, size_t promptTokens,
-                          uint64_t pixelBytes, uint32_t patchPixels, uint32_t videoPool) noexcept {
+                          uint64_t pixelBytes, uint32_t patchPixels, uint32_t videoPool,
+                          uint32_t merge = 2) noexcept {
   uint64_t previousEnd = 0;
   uint64_t gridPixelBytes = 0;
   for (const ImageSpan &span : spans) {
@@ -277,9 +295,9 @@ imageSpansValidationError(std::span<const ImageSpan> spans, size_t promptTokens,
       return "image span holds frames the model's tower does not take";
     if (span.frames == 1 && span.pool != 1)
       return "an image span of one frame is not pooled";
-    if (!grid.valid() || grid.patches() > ops::kMaximumImagePatches)
+    if (!grid.valid(merge) || grid.patches() > ops::kMaximumImagePatches)
       return "image grid must span whole merged tokens a side and stay within the patch limit";
-    if (span.tokens != grid.mergedTokens())
+    if (span.tokens != grid.mergedTokens(merge))
       return "image span tokens must equal the merged grid size";
     if (uint64_t{span.contentHeight} > uint64_t{span.gridHeight} * patchPixels ||
         uint64_t{span.contentWidth} > uint64_t{span.gridWidth} * patchPixels)
@@ -307,6 +325,9 @@ public:
   // model's pool, and idle-state reclaim frees them.
   [[nodiscard]] virtual uint64_t bytes() const noexcept = 0;
   [[nodiscard]] virtual uint64_t residentBytes() const noexcept { return bytes(); }
+  // A RAM copy, not the disk tier's: what tells them apart where a state has
+  // no bytes (CompositeStateLayout::slotPayloadBytes).
+  [[nodiscard]] virtual bool resident() const noexcept { return residentBytes() == bytes(); }
   // Whether the disk tier can take this state's write at all: a RAM copy of
   // a model with a state tier.
   [[nodiscard]] virtual bool writable() const noexcept { return false; }
@@ -646,6 +667,8 @@ struct ModelCapabilities final {
   // The side of the square pixel patches of an image's grid (ImageSpan): its
   // vision tower's (ops::VisionLayout::patchSize).
   uint32_t imagePatchPixels = ops::kImagePatchPixels;
+  // The side of the patch units one image token covers (spatialMerge).
+  uint32_t imageMerge = 2;
   // The pool of a video's temporal group, a span of two frames, its tower's
   // (ops::VisionLayout::videoPool); 0 for a tower that takes no video.
   uint32_t videoPool = 0;
@@ -1007,6 +1030,8 @@ struct ModelMemoryActual final {
   uint64_t stateStagingBytes = 0;
 };
 
+struct OrganTelemetry;
+
 struct ModelTelemetry final {
   uint64_t stateAllocatedBytes = 0;
   // Pooled state buffers no lane holds: GDN parity cells, the cached cells
@@ -1059,6 +1084,35 @@ struct ModelTelemetry final {
   double lastDecodeWallSeconds = 0.0;
   double totalPrefillWallSeconds = 0.0;
   double totalDecodeWallSeconds = 0.0;
+  // The organs a target's head rows pass (--organs), none without: the status writes them.
+  std::shared_ptr<const OrganTelemetry> organs;
+};
+
+// The organs loaded and what they did (status "organs"). Positions are head rows the target computed: decode and
+// verify rows (rejected drafts too) and each prompt's first selection, every lane's row of a batch included.
+// A request's counts are those of every row computed while it ran; `overlapped` requests ran beside another.
+struct OrganTelemetry final {
+  struct Organ final {
+    std::string path, run;
+    uint32_t rank = 0;
+    uint64_t parameters = 0;
+    bool standardized = false, observe = false, tokenGate = false;
+    uint64_t positionsFired = 0, requestsWithFire = 0;
+  };
+  struct Request final {
+    uint64_t id = 0;
+    int64_t endedUnixMs = 0;
+    uint64_t positions = 0, fired = 0;
+    bool overlapped = false;
+  };
+  int64_t sinceUnixMs = 0;
+  // Since the load, the start's warmup included.
+  uint64_t positionsSeen = 0, positionsFired = 0;
+  // The requests that ended, warmup's not.
+  uint64_t requests = 0, requestsWithFire = 0, requestsOverlapped = 0, requestPositions = 0, requestFired = 0;
+  std::vector<Organ> organs;
+  // The latest requests that ended, oldest first.
+  std::vector<Request> recent;
 };
 
 // One warmup lane's observable outcome: its step result, the anchor the step

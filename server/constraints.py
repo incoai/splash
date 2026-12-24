@@ -228,6 +228,42 @@ def stop_token_ids(tokenizer, chat_format):
     )
 
 
+def format_token_ids(tokenizer, chat_format):
+    """The tokens beside its stops that the server compares, forces or
+    writes a grammar's tags with in chat_format's output: its reasoning's
+    opening and close, a call's opening, and each visible tag, one token
+    each (validate_tokenizer)."""
+    tags = {
+        tokenizer.encode(tag, add_special_tokens=False)[0]
+        for tag in chat_format.visible_tags
+    }
+    return {
+        *chat_format.think_start_ids,
+        chat_format.think_end_id,
+        chat_format.call_open_id,
+    } | tags
+
+
+def check_output_keep_list(path, tokenizer, chat_format):
+    """Before the engine starts, refuse an output keep-list
+    (--output-keep-list) that lacks a token of format_token_ids: a reply
+    could then never write it. The engine refuses a malformed file and one
+    without a stop token."""
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()[1:]
+    except (OSError, UnicodeDecodeError) as error:
+        raise TokenizerContractError(
+            f"cannot read the output keep-list {path}: {error}"
+        ) from None
+    listed = {int(line) for line in lines if line.strip().isdigit()}
+    missing = sorted(format_token_ids(tokenizer, chat_format) - listed)
+    if missing:
+        raise TokenizerContractError(
+            f"the output keep-list {path} lacks the tokens {missing}, which mark "
+            "a reply's reasoning or tool calls"
+        )
+
+
 def check_capabilities(tokenizer, chat_format, ready):
     """Once the engine is Ready, refuse a tokenizer that does not fit what it
     serves: its vocabulary must fit the engine's, its stop texts encode as

@@ -10,6 +10,7 @@
 #include <limits>
 #include <numeric>
 #include <stdexcept>
+#include <utility>
 
 namespace splash::ops {
 namespace {
@@ -43,10 +44,13 @@ DraftLogits DraftLogits::of(DraftVocabulary subset, uint32_t vocabulary, uint32_
   return result;
 }
 
-DraftSelector::DraftSelector(uint32_t vocabulary, StopTokens stopTokens)
-    : vocabulary_(vocabulary), stopTokens_(stopTokens) {
+DraftSelector::DraftSelector(uint32_t vocabulary, StopTokens stopTokens, DraftColumnTokens kept)
+    : vocabulary_(vocabulary), stopTokens_(stopTokens), kept_(std::move(kept)) {
   if (!vocabulary)
     throw std::invalid_argument("invalid draft selector vocabulary");
+  if (kept_.columns > vocabulary || !kept_.columns != !kept_.tokens)
+    throw std::invalid_argument("a draft head's kept tokens are some of its vocabulary's");
+  if (kept_.columns) requireBytes(kept_.tokens, uint64_t{kept_.columns} * sizeof(uint32_t), "draft column token");
 }
 
 DraftSelectorWorkspace DraftSelector::workspace(uint32_t positions) {
@@ -102,10 +106,14 @@ void DraftSelector::add(metal::CommandGraph &graph, const DraftSelectorBuffers &
       throw std::invalid_argument("a draft's later logits hold no more lanes");
     logitFloats = std::max(logitFloats, r.logits + (uint64_t{r.lanes} * kPositions - 1) * r.stride + r.tokens);
   }
+  // A head of kept tokens' rows: one run of its columns, from column 0.
+  if (kept_.columns && (runs.size() != 1 || runs.front().token != 0 || runs.front().tokens != kept_.columns))
+    throw std::invalid_argument("a draft over a head's kept tokens proposes from its columns alone");
   SelectorBatchParams params{};
   params.lanes = count;
   params.vocabulary = vocabulary_;
   params.shards = shards;
+  params.mapped = kept_.columns != 0;
   params.runs = logits.count;
   std::ranges::copy(runs, params.run);
   std::bitset<SPLASH_MAXIMUM_BATCH_WIDTH> taken;
@@ -165,8 +173,10 @@ void DraftSelector::add(metal::CommandGraph &graph, const DraftSelectorBuffers &
   requireBytes(buffers.treeDraws, treeRows * SPLASH_TREE_CHILDREN, "draft tree draw");
   requireBytes(buffers.treeNext, treeRows * SPLASH_DRAFT_CANDIDATES * sizeof(float), "draft tree next");
   requireBytes(buffers.treeCaps, treeRows * sizeof(float), "draft tree cap");
+  // Without kept tokens the kernel reads no column tokens: any buffer binds.
   graph.add("draft_select_top16_sharded",
-            {buffers.logits, buffers.partialIds, buffers.partialValues},
+            {buffers.logits, buffers.partialIds, buffers.partialValues,
+             kept_.columns ? kept_.tokens : buffers.partialIds},
             params, {uint64_t{count} * kPositions * shards, 1, 1});
   graph.add("draft_select_edges",
             {buffers.partialIds, buffers.partialValues, buffers.candidates,

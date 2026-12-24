@@ -97,6 +97,19 @@ struct DraftAttentionBatchParams {
 static_assert(sizeof(DraftAttentionBatchParams) == 12 + 4 * SPLASH_MAXIMUM_BATCH_WIDTH,
               "Draft attention parameters are the same size on both sides");
 
+// Per-layer KV geometry threaded from host to draft kernels:
+// window == 0 means full attention (whole context [0, cache_length),
+// linear KV with no ring wrap and no sliding window mask); window > 0
+// keeps the compiled sliding-window ring path unchanged. kv_stride is
+// the allocated slots per KV head (multiple of SPLASH_DRAFT_ATTENTION_TILE).
+struct DraftLayerWindowParams {
+  uint32_t window;
+  uint32_t kv_stride;
+};
+
+static_assert(sizeof(DraftLayerWindowParams) == 8,
+              "Draft layer window parameters are 8 bytes on both sides");
+
 // The draft's inputs of the step after a verify (draft_ahead,
 // ops::DraftAttention::addAhead), from what the verify left: lane l's step
 // starts at position[l] plus the rows it retained (its retained count), its
@@ -119,10 +132,12 @@ static_assert(sizeof(DraftAheadParams) == 20 + 4 * SPLASH_MAXIMUM_BATCH_WIDTH,
 struct DraftContextParams {
   uint32_t tokens;
   uint32_t start_position;
+  uint32_t window;
+  uint32_t kv_stride;
 };
 
-static_assert(sizeof(DraftContextParams) == 8,
-              "Draft context prefill parameters are 8 bytes on both sides");
+static_assert(sizeof(DraftContextParams) == 16,
+              "Draft context prefill parameters are 16 bytes on both sides");
 
 // The context commit of each lane's retained rows (the mask acceptance
 // writes, AcceptBatchParams) of its lane rows (SplashLaneRows): the context
@@ -131,9 +146,11 @@ static_assert(sizeof(DraftContextParams) == 8,
 // are its verify block's positions, SPLASH_TARGET_VERIFY_ROWS a lane).
 struct DraftContextBatchParams {
   uint32_t start_position[SPLASH_MAXIMUM_BATCH_WIDTH];
+  uint32_t window;
+  uint32_t kv_stride;
 };
 
-static_assert(sizeof(DraftContextBatchParams) == 4 * SPLASH_MAXIMUM_BATCH_WIDTH,
+static_assert(sizeof(DraftContextBatchParams) == 8 + 4 * SPLASH_MAXIMUM_BATCH_WIDTH,
               "Draft context commit parameters are the same size on both sides");
 
 // A context window holds, per ring slot, the draft's context row, from which

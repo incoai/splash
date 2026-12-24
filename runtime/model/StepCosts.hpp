@@ -64,6 +64,7 @@
 #include <limits>
 #include <optional>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -239,6 +240,14 @@ public:
   // k: milliseconds a pass over a thousand tokens of history (none before a
   // cycle observed one).
   [[nodiscard]] double contextCost() const noexcept { return perPass_; }
+  // The rows of a lane one attention pass over its history takes: a draft's
+  // block, a tile's rows, unless the target's whole-history layers run a
+  // tile in parts that each read the history again (Gemma 4's two parts of
+  // four rows, SPLASH_ATTENTION_TILE_PARTS_D).
+  void setPassRows(uint32_t rows) {
+    if (!rows || rows > kNarrowCap) throw std::invalid_argument("invalid pass rows");
+    passRows_ = rows;
+  }
   // A lane count's residual, where the start measures that count: the mean
   // of its cycles' walls less their predicted costs, each cycle's weight
   // decaying by kContextDecay as k's sums do; none before such a cycle, and
@@ -297,6 +306,7 @@ private:
   double passesTimesExcess_ = 0.0;
   double passesSquared_ = 0.0;
   double perPass_ = 0.0;
+  uint32_t passRows_ = kNarrowCap;
 };
 
 // The cycles of a target whose experts stream from a store (ExpertStore),

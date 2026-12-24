@@ -829,25 +829,56 @@ void ggufPlans() {
                   bound.counters >= size.counters,
               "Apple9 GGUF decode scratch bound covers both tiles");
   }
-  // Apple9 registers projections of whole 64-input spans in a format of one group per meta unit, of fewer inputs
-  // than 256 or no multiple of it (Qwen3.8-Flash-Next's Q8_0 hyper-connection projections take 320), and its decode
-  // scratch bound covers them. A format of several groups per meta unit (Q2_0) stages such a projection, and its bound
-  // holds no table.
-  for (const uint32_t k : {64U, 192U, 320U, 640U}) {
-    const Projection q80 = blockProjection(1024, k, 1, GGUF_FMT_Q80), q20 = blockProjection(1024, k, 1, GGUF_FMT_Q20);
-    const LinearScratchSize narrow = m3.scratchSize(q80.shape(), kMaximumDecodeTileRows);
-    for (uint32_t lanes = 1; lanes <= 4; ++lanes) {
-      const LinearWorkload w{{1024, k}, lanes * 8, kNone};
-      const LinearPlan plan = m3.plan(w, q80);
-      const LinearScratchSize need = plan.scratchSize();
-      require(plan.configuration().tile == LinearTile::GgufRegister && narrow.input >= need.input &&
-                  narrow.sums >= need.sums && narrow.partials >= need.partials && narrow.counters >= need.counters,
-              "Apple9 registers Q8_0 projections of " + std::to_string(k) + " inputs within the scratch bound");
-      require(m3.plan(w, q20).configuration().tile == LinearTile::GgufStaged &&
-                  m3.scratchSize(q20.shape(), kMaximumDecodeTileRows).input == 0,
-              "Apple9 registers a Q2_0 projection of " + std::to_string(k) + " inputs");
+  // Apple9 registers projections of whole 64-input spans of fewer inputs than 256 or no multiple of it, in a format of
+  // one group per meta unit (Qwen3.8-Flash-Next's Q8_0 hyper-connection projections take 320) as in one of two, whose
+  // last coefficient unit they end inside (Q2_0; Gemma 4's af8g64 down projection of 2112), and its decode scratch
+  // bound covers them.
+  for (const uint32_t k : {64U, 192U, 320U, 640U, 2112U})
+    for (const uint32_t format : {GGUF_FMT_Q80, GGUF_FMT_Q20, GGUF_FMT_AF8G64}) {
+      const Projection p = blockProjection(1024, k, 1, format);
+      const LinearScratchSize narrow = m3.scratchSize(p.shape(), kMaximumDecodeTileRows);
+      for (uint32_t lanes = 1; lanes <= 4; ++lanes) {
+        const LinearPlan plan = m3.plan({{1024, k}, lanes * 8, kNone}, p);
+        const LinearScratchSize need = plan.scratchSize();
+        require(plan.configuration().tile == LinearTile::GgufRegister && narrow.input >= need.input &&
+                    narrow.sums >= need.sums && narrow.partials >= need.partials && narrow.counters >= need.counters,
+                std::string("Apple9 registers ") + kQuantFormats[format].name + " projections of " +
+                    std::to_string(k) + " inputs within the scratch bound");
+      }
     }
+  // The splits measured on the 18-core M3 Pro (kApple9ProRegisterSplits): that device takes each for its shape and its
+  // bits per weight, within the scratch bound; other bits or another size of GPU keep the tiers' split, and Gemma 4's
+  // gate | up, planned as one of its two tensors (Projection::sideBySide), takes its tensor's.
+  const Linear pro = gpu(9, kApple9ProCores), larger = gpu(9, kApple9ProCores + 2);
+  KernelCalibration tiers = KernelCalibration::of(simulatedDevice(9, kApple9ProCores));
+  tiers.projection.registerSplits = kApple9Projection.registerSplits;
+  uint32_t moved = 0;
+  for (const MeasuredSplit &m : kApple9ProRegisterSplits) {
+    const std::string shape = std::to_string(m.outputs) + " x " + std::to_string(m.inputs) + " at " +
+                              std::to_string(m.bits16) + "/16 bits";
+    const uint32_t format = m.bits16 == 136 ? GGUF_FMT_AF8G64 : GGUF_FMT_AF6G64;
+    const Projection p = blockProjection(m.outputs, m.inputs, 1, format),
+                     other = blockProjection(m.outputs, m.inputs, 1, GGUF_FMT_AF4G64);
+    require(p.shape().weightBits16 == m.bits16, "a measured split names bits no format of ours stores: " + shape);
+    const LinearWorkload w{{m.outputs, m.inputs}, 4, kNone};
+    const LinearPlan plan = pro.plan(w, p);
+    const LinearScratchSize need = plan.scratchSize(), bound = pro.scratchSize(p.shape(), kMaximumDecodeTileRows);
+    require(plan.configuration().tile == LinearTile::GgufRegister && plan.configuration().splits == m.splits,
+            "the 18-core M3 Pro does not take the split measured for " + shape);
+    require(bound.partials >= need.partials && bound.counters >= need.counters,
+            "a measured split passes its scratch bound: " + shape);
+    const uint32_t tier = selectProjection(tiers, Int8Activations::On, StepKind::Decode, w,
+                                           unitFormats(p.shape())).splits;
+    moved += tier != m.splits;
+    require(pro.plan(w, other).configuration().splits == larger.plan(w, other).configuration().splits,
+            "a measured split serves other bits per weight: " + shape);
   }
+  require(moved > 0, "no measured split differs from the tiers'");
+  const Projection gate = blockProjection(2112, 2816, 1, GGUF_FMT_AF8G64), up = gate;
+  const std::array<const Projection *, 2> both{&gate, &up};
+  const std::optional<Projection> gateUpPair = Projection::sideBySide(both);
+  require(gateUpPair && pro.plan({{4224, 2816}, 4, kNone}, *gateUpPair).configuration().splits == 1,
+          "gate | up side by side does not take its tensor's measured split");
   // Apple10 runs every format on the matrix and prefill tiles (IQ2_XXS's grid among them), on every grid: its register
   // and staged tiles take no plan but the int8 decode tiles' (decodeInt8). A gate/up pair runs two passes, its decode
   // storage holds the rows either tile stores, and the decode scratch bound covers every plan.
@@ -2284,13 +2315,16 @@ void registerTileExtents(metal::MetalBackend &backend) {
 // The register tile splits K into whole coefficient units of each segment's format (quant_register_unit), where a
 // plan, which knows no format, bounds the splits by the fewest inputs a unit holds, 64: 512 Q4_K inputs, two units,
 // take two splits but not four, 512 Q8_0 inputs four, 192 two, and Q2_K's 256 inputs, two 128-input units, two but
-// not four. A refused projection encodes nothing.
+// not four. A last unit that is a part counts (quant_register_units): 2112 af8g64 inputs, eight units and a span, take
+// eight splits, 320 two but not four, and 128, less than one unit, one. A refused projection encodes nothing.
 void registerSplitUnits(metal::MetalBackend &backend) {
   const Linear m3 = gpu(9, 40);
   constexpr uint32_t n = 512, rows = 8;
   for (const auto [format, k, splits, takes] :
        {std::tuple{GGUF_FMT_Q4K, 512U, 2U, true}, {GGUF_FMT_Q4K, 512U, 4U, false}, {GGUF_FMT_Q80, 512U, 4U, true},
-        {GGUF_FMT_Q80, 192U, 2U, true}, {GGUF_FMT_Q2K, 256U, 2U, true}, {GGUF_FMT_Q2K, 256U, 4U, false}}) {
+        {GGUF_FMT_Q80, 192U, 2U, true}, {GGUF_FMT_Q2K, 256U, 2U, true}, {GGUF_FMT_Q2K, 256U, 4U, false},
+        {GGUF_FMT_AF8G64, 2112U, 8U, true}, {GGUF_FMT_AF8G64, 320U, 2U, true}, {GGUF_FMT_AF8G64, 320U, 4U, false},
+        {GGUF_FMT_AF4G64, 128U, 1U, true}, {GGUF_FMT_AF4G64, 128U, 2U, false}}) {
     const Projection block(n, k, BlockWeights{{segmentPlanes(backend, format, n, k)}});
     const LinearPlan plan = Linear::plan({{n, k}, rows, kNone},
                                          {.tile = LinearTile::GgufRegister, .splits = splits}, FloatOutput::BFloat16);

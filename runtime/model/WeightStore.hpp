@@ -37,6 +37,8 @@ struct WeightFileRecord final {
   // vision::imageFormats): two builds that load a source in other formats
   // compute other caches from it.
   std::string formats{};
+  // It computes nothing a cache holds (gguf::Image::cacheFree).
+  bool cacheFree = false;
 };
 
 // The lowercase hex SHA-256 of bytes or text.
@@ -66,7 +68,8 @@ public:
              std::string relativePath, std::string_view expectedMagic,
              uint32_t expectedLayer, uint32_t expectedType,
              uint64_t declaredBytes, std::string contentIdentity,
-             std::shared_ptr<const std::vector<gguf::Fill>> planned = {}, std::string formats = {});
+             std::shared_ptr<const std::vector<gguf::Fill>> planned = {}, std::string formats = {},
+             bool cacheFree = false);
   ~WeightFile();
 
   WeightFile(const WeightFile &) = delete;

@@ -675,6 +675,22 @@ class LauncherTests(unittest.TestCase):
             "--lora",
             "--chat-template-file",
             "--reasoning-effort",
+            "--mtp-depth",
+            "--mtp-precision",
+            "--mtp-keep-list",
+            "--output-keep-list",
+            "--experts-per-token",
+            "--expert-weight-scale",
+            "--log-reuse-divergence",
+            # Gemma 4's alone, as its MTP options are.
+            "--image-soft-tokens",
+            "--ane-dense-ffn",
+            "--ane-dense-ffn-precision",
+            "--cpu-prefill",
+            "--ane-attention",
+            # Files of one model's training runs, left to the command line.
+            "--organ",
+            "--organ-observe",
         }
         self.assertIn("--max-memory", flags)
         table = Path(launcher.__file__).resolve().parents[1] / (

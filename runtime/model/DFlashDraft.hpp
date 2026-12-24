@@ -22,10 +22,11 @@
 namespace splash::model {
 
 struct DFlashDraftRingLayer final {
-  // K is [head][ring_position][dimension].
+  // K is [head][slot][dimension]; sliding layers wrap modulo window, full layers are linear.
   metal::MetalBuffer keys;
-  // V is [head][dimension][ring_position].
+  // V is [head][dimension][slot]; stride between dimensions is kvSlots.
   metal::MetalBuffer values;
+  uint32_t kvSlots = SPLASH_DRAFT_SLIDING_WINDOW;
 };
 
 // A lane's draft rings: every draft layer's keys and values of the last
@@ -92,6 +93,10 @@ struct DFlashDraftLayout final {
   // (is_causal), as Qwen4-35B-A3B's drafts were trained, or all of them, as
   // the other families' drafts were.
   bool causalAttention = false;
+  // Bitmask of full_attention layers (bit l set => window == 0, linear KV of
+  // fullKvSlots slots, bidirectional over the block). Default 0 = all sliding.
+  uint64_t fullLayerMask = 0;
+  uint32_t fullKvSlots = SPLASH_DRAFT_SLIDING_WINDOW;
   // Muse Glimmer's packed INT4 assistant stores the context, attention
   // and MLP projections as fractional_q4. Its convolutions and selector
   // keep their BF16 sources.
@@ -110,18 +115,37 @@ struct DFlashDraftLayout final {
   std::array<uint32_t, ExecutionLimits::maximumDraftTargetLayers> targetLayers{};
   uint32_t targetLayerCount = 0;
 
+  // No DFlash2 draft: a family that may run without one (draftOptional)
+  // loaded from a root without draft/ decodes with plain steps, a lane's rows
+  // its anchor and its host chain, and the chains of its target's own MTP
+  // drafter where it has one (ModelDescriptor::targetDrafter).
+  [[nodiscard]] constexpr bool absent() const noexcept { return layers == 0; }
   [[nodiscard]] constexpr DraftStateLayout stateLayout() const noexcept {
-    return {layers, kvHeads, attentionHeadDimension, hiddenSize};
+    return {layers, kvHeads, attentionHeadDimension, hiddenSize, fullLayerMask,
+            fullLayerMask ? fullKvSlots : uint32_t{SPLASH_DRAFT_SLIDING_WINDOW}};
   }
   [[nodiscard]] constexpr std::span<const uint32_t> targetLayerIds() const noexcept {
     return {targetLayers.data(), targetLayerCount};
   }
   // A row of the target rows it reads: one of hiddenSize values per layer.
   [[nodiscard]] constexpr uint32_t targetHiddenSize() const noexcept { return hiddenSize * targetLayerCount; }
+  [[nodiscard]] constexpr bool isFullLayer(uint32_t layer) const noexcept {
+    return layer < 64 && ((fullLayerMask >> layer) & 1ULL) != 0;
+  }
+  [[nodiscard]] constexpr DraftLayerWindowParams layerWindowParams(uint32_t layer) const noexcept {
+    return isFullLayer(layer)
+               ? DraftLayerWindowParams{0u, fullKvSlots}
+               : DraftLayerWindowParams{SPLASH_DRAFT_SLIDING_WINDOW, SPLASH_DRAFT_SLIDING_WINDOW};
+  }
   [[nodiscard]] constexpr ops::DraftAttentionShape attentionShape() const noexcept {
     return {hiddenSize, dynamicSize, qkvSize, attentionSize,
             attentionSize / attentionHeadDimension, kvHeads,
             attentionHeadDimension, causalAttention, rmsEpsilon};
+  }
+  [[nodiscard]] constexpr ops::DraftAttentionShape fullAttentionShape() const noexcept {
+    return {hiddenSize, dynamicSize, qkvSize, attentionSize,
+            attentionSize / attentionHeadDimension, kvHeads,
+            attentionHeadDimension, false};
   }
   // The key and value columns of the fused QKV projection, all the context
   // writers read.
@@ -306,12 +330,16 @@ struct DFlashDraftStep final {
 // score after the selector's edge, as DFlash2 trains a draft of a softcapped
 // head. Its trees end at its target's stop tokens, `stopTokens`
 // (ops::DraftSelector).
+// A head of an output keep-list's rows alone, whose tokens `kept` names, it
+// proposes those tokens from, its columns mapped to them as the selector
+// writes its candidates: the target's head finishes every other token to
+// -infinity, so a draft of one would be refused.
 class DFlashDraft final {
 public:
   DFlashDraft(const DFlashDraftWeights &weights, metal::MetalBackend &backend,
                const ops::ExecutionPlans &operators, const ops::Projection &head,
                ops::DraftVocabulary subset, ops::LogitFinishValues finish, ops::StopTokens stopTokens,
-               ops::DraftVocabulary narrowSubset = {});
+               ops::DraftVocabulary narrowSubset = {}, ops::DraftColumnTokens kept = {});
 
   // A lane's tokens that choose the vocabulary of its steps: the last of the
   // tokens it read and its anchor (proposesFrom).

@@ -185,7 +185,8 @@ private:
   uint32_t pageCount_ = 0;
   uint32_t extentPages_ = 0;
   std::vector<SplashKvLayer> layers_;
-  // The layer of each region, in region order (Layout::region).
+  // A layer of each region, in region order (Layout::region): the last one of
+  // a slot packed base layers share.
   std::vector<uint32_t> regionLayers_;
   std::vector<Extent> extents_;
   // Held where an extent's record changes (allocateExtent, releaseExtent)

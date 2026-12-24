@@ -387,19 +387,19 @@ inline constexpr uint32_t quant_slot(uint32_t e) { return 8 * ((e >> 2) & 3) + 4
 // superblock), each two or four whole spans. Every tile reads a group's meta
 // unit at group / meta_groups and steps whole groups or spans, and decode K
 // partitions take whole meta units, so a row of whole blocks is all a tile
-// needs; the Apple9 register tile alone takes whole 256-input units of a
-// format of several groups per meta unit (quant_register_tensor), and a
-// tensor of other widths runs the staged tile there.
+// needs.
 inline constexpr uint32_t quant_column_unit(uint32_t block_elements) {
   return block_elements > 64 ? block_elements : 64;
 }
 
 // Whether the Apple9 register tile (kernels/decode/linear_gguf_sgmatrix.metal)
 // takes a tensor of `columns` inputs in `format`: a format it takes in rows
-// of whole coefficient units, which for a format of several groups per meta
-// unit span four 64-input spans (Q2_K's two), so 256 columns.
+// of whole meta units and 64-input spans. The last coefficient unit of a
+// format whose meta unit holds fewer inputs than it may be a part of one
+// (MLX affine's groups of 64 over Gemma 4's 2112 inputs).
 inline constexpr bool quant_register_tensor(uint32_t format, uint64_t columns) {
-  return quant_register_format(format) && columns % (kQuantFormats[format].meta_groups > 1 ? 256 : 64) == 0;
+  const uint32_t meta = 32u * kQuantFormats[format].meta_groups;
+  return quant_register_format(format) && columns % (meta > 64 ? meta : 64) == 0;
 }
 // The inputs of the register tile's coefficient unit in `format`, of which
 // each K partition takes whole ones: one 64-input span for a format of one
@@ -407,6 +407,11 @@ inline constexpr bool quant_register_tensor(uint32_t format, uint64_t columns) {
 // take twice Q4_K's storage.
 inline constexpr uint32_t quant_register_unit(uint32_t format) {
   return kQuantFormats[format].meta_groups == 1 ? 64 : format == GGUF_FMT_Q2K ? 128 : 256;
+}
+// The coefficient units of a row of `columns` inputs, the last one perhaps a
+// part: the most K partitions the register tile splits it into.
+inline constexpr uint32_t quant_register_units(uint32_t format, uint32_t columns) {
+  return (columns + quant_register_unit(format) - 1) / quant_register_unit(format);
 }
 
 // The bytes of a row's group of 32 weights in a format's planes, and whether

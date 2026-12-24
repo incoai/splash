@@ -550,8 +550,27 @@ using MoeExpertGgufChainedKernel = void(device bfloat *, device const MoeTileDes
   template [[host_name(Name "_chained_s0_softcap4_25")]] kernel MoeExpertGgufChainedKernel                           \
       moe_expert_gguf_chained<Rows, 1, 0, SoftcappedSwiglu<4, 25>, Matrix>;                                          \
   template [[host_name(Name "_chained_mixed_s0_softcap4_25")]] kernel MoeExpertGgufChainedKernel                     \
-      moe_expert_gguf_chained<Rows, 2, 0, SoftcappedSwiglu<4, 25>, Matrix>;
+      moe_expert_gguf_chained<Rows, 2, 0, SoftcappedSwiglu<4, 25>, Matrix>;                                          \
+  template [[host_name(Name "_chained_s0_gelu_tanh")]] kernel MoeExpertGgufChainedKernel                             \
+      moe_expert_gguf_chained<Rows, 1, 0, GeluTanhGate, Matrix>;                                                   \
+  template [[host_name(Name "_chained_mixed_s0_gelu_tanh")]] kernel MoeExpertGgufChainedKernel                       \
+      moe_expert_gguf_chained<Rows, 2, 0, GeluTanhGate, Matrix>;
 MOE_CHAINED_INSTANCES("moe_expert_gguf_m8", 8, false)
 MOE_CHAINED_INSTANCES("moe_expert_gguf_m32", 32, false)
 MOE_CHAINED_INSTANCES("moe_expert_gguf_matrix", 32, true)
 #undef MOE_CHAINED_INSTANCES
+// Gemma 4's routing (ops::kCompiledMoeRoutings): no shared expert and GELU-tanh gated experts
+// (kernels/common/activation.h GeluTanhGate: bf16(up) * gelu_pytorch_tanh(bf16 gate)), on every tile the softcapped
+// routing compiles.
+#define MOE_GELU_TANH_GATE_UP(rows, name)                                                                            \
+  template [[host_name("moe_expert_gguf_" name "_gate_up_s0_gelu_tanh")]] kernel MoeExpertGgufGateUpKernel            \
+      moe_expert_gguf_gate_up<rows, 1, 0, GeluTanhGate>;                                                             \
+  template [[host_name("moe_expert_gguf_" name "_gate_up_mixed_s0_gelu_tanh")]] kernel MoeExpertGgufGateUpKernel      \
+      moe_expert_gguf_gate_up<rows, 2, 0, GeluTanhGate>;
+MOE_GELU_TANH_GATE_UP(8, "m8")
+MOE_GELU_TANH_GATE_UP(32, "m32")
+template [[host_name("moe_expert_gguf_matrix_gate_up_s0_gelu_tanh")]] kernel MoeExpertGgufGateUpKernel
+    moe_expert_gguf_matrix_gate_up<1, 0, GeluTanhGate>;
+template [[host_name("moe_expert_gguf_matrix_gate_up_mixed_s0_gelu_tanh")]] kernel MoeExpertGgufGateUpKernel
+    moe_expert_gguf_matrix_gate_up<2, 0, GeluTanhGate>;
+#undef MOE_GELU_TANH_GATE_UP

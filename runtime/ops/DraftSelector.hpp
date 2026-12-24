@@ -118,6 +118,14 @@ struct DraftVocabulary final {
   bool operator==(const DraftVocabulary &) const = default;
 };
 
+// The tokens of a head that holds some tokens' rows alone (an output
+// keep-list): column c < columns of its logits rows is token tokens[c]
+// (U32, ascending). None ({}) for a head of the vocabulary's rows.
+struct DraftColumnTokens final {
+  metal::MetalBuffer tokens;
+  uint32_t columns = 0;
+};
+
 // Where a draft step's logits lie (DraftTokenRun in metal/abi/Sampling.h), in
 // blocks of a head's outputs each, and each lane's place in them: its
 // proposal rows' in every block and its selector hidden rows'.
@@ -155,8 +163,9 @@ struct DraftCodebooks final {
 // likely chain.
 class DraftSelector final {
 public:
-  // Over a target's `vocabulary`, whose sequences `stopTokens` end.
-  explicit DraftSelector(uint32_t vocabulary, StopTokens stopTokens = {});
+  // Over a target's `vocabulary`, whose sequences `stopTokens` end, of a
+  // head whose columns are `kept`'s tokens where it names them.
+  explicit DraftSelector(uint32_t vocabulary, StopTokens stopTokens = {}, DraftColumnTokens kept = {});
 
   // Exact scratch/output bytes for that many proposal positions, at the
   // most shards a row (SPLASH_DRAFT_SAMPLING_MOST_SHARDS).
@@ -172,7 +181,9 @@ public:
   // `logits`, the first of which holds every lane (a padded head's columns of
   // no token lie in no run), each row's top-16 over `shards` shards of them
   // (shards), each candidate's score after its edge softcapped at `softcap`
-  // (DraftTreeParams; 0: none).
+  // (DraftTreeParams; 0: none). Where the selector has kept tokens, `logits`
+  // is one run of their columns, tokens 0 to kept.columns - 1, which the
+  // selector writes as the kept tokens.
   void add(metal::CommandGraph &graph, const DraftSelectorBuffers &buffers, const DraftCodebooks &codebooks,
            const DraftLogits &logits, std::span<const DraftTreeLane> lanes, uint32_t shards,
            float softcap = 0.0F) const;
@@ -186,6 +197,7 @@ public:
 private:
   uint32_t vocabulary_ = 0;
   StopTokens stopTokens_;
+  DraftColumnTokens kept_;
 };
 
 } // namespace splash::ops

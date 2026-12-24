@@ -143,7 +143,11 @@ enum class NormStorage : uint8_t { Multipliers, BelowMultipliers };
 // release interleaves its experts' gate and up rows, which are windows of a
 // row pair), or its values transposed, its rows the section's columns, with
 // `reversed` its rows last first. A FloatTensor section of a `widened`
-// source holds its BF16 rows as F32. A Norm section of a `centered` source,
+// source holds its BF16 rows as F32. A routed experts' source may name a
+// tensor of a value an expert (`expertScale`, F32 or BF16 [experts]) that
+// multiplies its projection's products, beside any scale its format holds:
+// Gemma 4's router.per_expert_scale, its down projection's. A Norm section of
+// a `centered` source,
 // whose weights w a checkpoint stores 1 below the multipliers its norm takes
 // (Muse Glimmer's, x (1 + w), whose GGUFs hold 1 + w), holds their F32 1 + w
 // (gguf::Conversion::CenteredNorm). A source of a `value` holds no tensor: a
@@ -156,6 +160,7 @@ struct SectionSource final {
   uint32_t windows = 1, window = 0;
   bool transposed = false, reversed = false, widened = false, centered = false;
   std::optional<float> value{};
+  std::string expertScale{};
 };
 // A family's names for the sections of its images: the sources of a section,
 // one but for the routed experts' three (gate, up and down) and a Values or a

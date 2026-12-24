@@ -70,7 +70,7 @@ uint64_t Engine::projectedTokens(const Request &active, uint32_t outputLimit) no
 
 KvMode Engine::placement(const Request &active) const {
   const EngineSpillConfig &spill = config_.spill;
-  if (!spill.capable)
+  if (!spill.capable || uncached(active))
     return KvMode::Resident;
   if (spill.always)
     return KvMode::Spill;
@@ -516,7 +516,8 @@ bool Engine::competesForQuota(const Request &active) const {
 }
 
 bool Engine::convertToSpill(Request &active) {
-  if (!config_.spill.capable || active.kvMode != KvMode::Resident || passCommand_.holds(active.request.id))
+  if (!config_.spill.capable || active.kvMode != KvMode::Resident || passCommand_.holds(active.request.id) ||
+      uncached(active))
     return false;
   if (!cache_.convertToSpill(active.request.id, spillPages(active, cache_.chainCopies(chainEnd(active)).copied)))
     return false;
@@ -1458,7 +1459,7 @@ void Engine::refreshWantedChains() {
   std::vector<CacheProbe> probes;
   std::vector<std::span<const uint64_t>> chains;
   for (auto &[_, active] : requests_) {
-    if (active.lane || active.finalized)
+    if (active.lane || active.finalized || uncached(active))
       continue;
     if (active.admissionProbe) {
       cache_.refresh(*active.admissionProbe, active.exactTokens, promptIdentity(active.request));

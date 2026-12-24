@@ -165,6 +165,19 @@ template <uint HeadDim> constexpr float splash_attention_scale() {
   return HeadDim == 256 ? 0.0625f : 0.08838834764831845f;
 }
 
+// The scale a paged-attention kernel applies to its scores:
+// with ScoreScaleBits 0 (every kernel before Gemma) the head dimension's
+// 1/sqrt(HeadDim), splash_attention_scale; otherwise the fp32 whose bits it
+// is, a scale the family states (Gemma 4: 1.0, SPLASH_ATTENTION_SCORE_SCALE_ONE),
+// so no head dimension needs a literal of its own.
+#define SPLASH_ATTENTION_SCORE_SCALE_ONE 0x3f800000u
+template <uint HeadDim, uint ScoreScaleBits> inline float splash_attention_score_scale() {
+  if constexpr (ScoreScaleBits == 0)
+    return splash_attention_scale<HeadDim>();
+  else
+    return as_type<float>(ScoreScaleBits);
+}
+
 // The pages [begin, end) that every row of a tile sees wholly, so that their
 // softmax tests no token: from the first page at or past the window start of
 // the tile's last row (every row's window starts at or before it), to the
@@ -431,8 +444,13 @@ template <uint D> struct SplashQ4PageValues {
 // A tree's tile (SplashAttentionTree) masks each row to its path's rows of
 // the block; its K/V, the store's, sit at the slots of their rows before
 // any tile runs, so a row of a later tile reads its ancestors' from them.
+// PageKVHeads and PageHeadDim: the pages' geometry, a view's
+// (SplashKvAddressing), by default the tile's own.
+// SlotRows: the rows a partials slot holds, by which the reduce reads it; a
+// tile compiled for fewer rows writes the slot's first ones.
 template <uint KVHeads, uint QueryHeadsPerKVHead, uint RowsPerTile, uint HeadDim,
-          uint Window, typename CacheElement, bool Int8Queries>
+          uint Window, typename CacheElement, bool Int8Queries, uint ScoreScaleBits = 0,
+          uint PageKVHeads = KVHeads, uint PageHeadDim = HeadDim, uint SlotRows = RowsPerTile>
 inline void splash_paged_attention_tile(
     device bfloat *tile_queries, device const SplashKvPage *page_table,
     SplashKvLayer kv, uint kv_head, uint committed_tokens, uint active_rows, uint splits,
@@ -442,6 +460,8 @@ inline void splash_paged_attention_tile(
     threadgroup float *previous_scale, threadgroup atomic_uint *rescale,
     SplashAttentionTree tree, uint thread_index, threadgroup bfloat *stage) {
   constexpr ushort M = RowsPerTile * QueryHeadsPerKVHead;
+  constexpr ushort SlotM = SlotRows * QueryHeadsPerKVHead;
+  static_assert(SlotRows >= RowsPerTile, "a slot holds its tile's rows");
   constexpr bool Packed = is_same<CacheElement, SplashKvQ4>::value;
   static_assert(Packed || splash_kv_element_per_dimension<CacheElement>());
   using Operand = conditional_t<Packed, threadgroup bfloat *, device CacheElement *>;
@@ -464,9 +484,9 @@ inline void splash_paged_attention_tile(
   using QueryElement = conditional_t<Int8Queries, int8_t, bfloat>;
   using Score = conditional_t<Int8Queries, int, float>;
   device QueryElement *queries;
-  float score_scale = splash_attention_scale<HeadDim>();
+  float score_scale = splash_attention_score_scale<HeadDim, ScoreScaleBits>();
   if constexpr (Int8Queries) {
-    queries = reinterpret_cast<device int8_t *>(partials + slot * M * D);
+    queries = reinterpret_cast<device int8_t *>(partials + slot * SlotM * D);
     score_scale *= splash_attention_query_codes<M, HeadDim>(tile_queries, queries, thread_index);
   } else {
     queries = tile_queries;
@@ -483,7 +503,7 @@ inline void splash_paged_attention_tile(
     ancestors = place.ancestors;
     depth = place.depth;
   }
-  const SplashKvAddressing<KVHeads, HeadDim, CacheElement> addressing(kv, kv_head);
+  const SplashKvAddressing<KVHeads, HeadDim, CacheElement, PageKVHeads, PageHeadDim> addressing(kv, kv_head);
   // The split reserves 64 rows of scores even for a partial tile.
   // At D = 128 that is the size of one expanded plane (8 KiB).
   // Stage the first K now; subsequent pages use the previous scores.
@@ -603,12 +623,12 @@ inline void splash_paged_attention_tile(
     pv.run(p0, vs, running);
     threadgroup_barrier(mem_flags::mem_threadgroup);
   }
-  auto target = tensor(partials + slot * M * D, dextents<int, 2>{D, M},
+  auto target = tensor(partials + slot * SlotM * D, dextents<int, 2>{D, M},
                        array<int, 2>{1, D});
   running.store(target.slice<D, M>(0, 0));
   if (thread_index < M) {
-    statistics[(slot * M + thread_index) * 2] = row_max[thread_index];
-    statistics[(slot * M + thread_index) * 2 + 1] = row_sum[thread_index];
+    statistics[(slot * SlotM + thread_index) * 2] = row_max[thread_index];
+    statistics[(slot * SlotM + thread_index) * 2 + 1] = row_sum[thread_index];
   }
 }
 

@@ -19,14 +19,17 @@
 // Rows move in order of depth: a row's target is a slot only an earlier
 // row read (rows 0, 2, 3 move 2 to 1, then 3 to 2), as every later row sits
 // past it. A row at its depth stays: a chain's path moves nothing.
-template <uint KVHeads, uint HeadDim, typename CacheElement, bool ValuesTokenMajor>
+// PageKVHeads and PageHeadDim: a view's pages (SplashKvAddressing),
+// whose rows move as the view's: a key row of HeadDim, its values, its scale.
+template <uint KVHeads, uint HeadDim, typename CacheElement, bool ValuesTokenMajor, uint PageKVHeads = KVHeads,
+          uint PageHeadDim = HeadDim>
 inline void splash_path_commit_phase(device const SplashKvPage *page_table, uint path, uint committed,
                                      SplashKvLayer kv, uint head, uint dimension) {
   using Bytes = SplashKvPageBytes<KVHeads, HeadDim, CacheElement>;
   using Format = SplashKvFormat<CacheElement>;
   constexpr uint Width = Bytes::TokenData / sizeof(typename Format::Stored);
   constexpr uint Scales = Bytes::TokenScale / sizeof(typename Format::Scale);
-  const SplashKvAddressing<KVHeads, HeadDim, CacheElement> addressing(kv, head);
+  const SplashKvAddressing<KVHeads, HeadDim, CacheElement, PageKVHeads, PageHeadDim> addressing(kv, head);
   for (uint depth = 0, rows = path; rows; ++depth, rows &= rows - 1) {
     const uint row = ctz(rows);
     if (row == depth)
@@ -63,4 +66,23 @@ inline void splash_path_commit_phase(device const SplashKvPage *page_table, uint
         params.committed_tokens[lane],                                                                           \
         splash_kv_layer(params.extent_pages, Bytes::Data, Bytes::Scale, group.x / Heads), group.x % Heads,       \
         thread_index);                                                                                           \
+  }
+
+// The commit of a view's regions (kv::Layout::baseView): Heads
+// heads of HeadDim in pages of PageHeads heads of PageHeadDim, each region
+// placed by the pages' bytes. Grid {regions x Heads, lanes}, a threadgroup of
+// HeadDim threads.
+#define PAGED_ATTENTION_PATH_COMMIT_VIEW(Name, Heads, HeadDim, PageHeads, PageHeadDim, CacheElement)                 \
+  kernel void Name(device const uint *paths [[buffer(0)]],                                                           \
+                   constant SplashKvPathCommitParams &params [[buffer(1)]],                                          \
+                   constant ulong *page_tables [[buffer(2)]],                                                        \
+                   uint2 group [[threadgroup_position_in_grid]],                                                     \
+                   uint thread_index [[thread_index_in_threadgroup]]) {                                              \
+    using Bytes = SplashKvPageBytes<PageHeads, PageHeadDim, CacheElement>;                                           \
+    const uint lane = group.y;                                                                                       \
+    splash_path_commit_phase<Heads, HeadDim, CacheElement, false, PageHeads, PageHeadDim>(                           \
+        splash_lane_buffer<const SplashKvPage>(page_tables, lane), paths[lane],                                      \
+        params.committed_tokens[lane],                                                                               \
+        splash_kv_layer(params.extent_pages, Bytes::Data, Bytes::Scale, group.x / Heads), group.x % Heads,           \
+        thread_index);                                                                                               \
   }

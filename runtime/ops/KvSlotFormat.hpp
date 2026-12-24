@@ -141,7 +141,7 @@ std::vector<Span> SlotFormat::componentSpans(std::vector<Span> spans, Component 
   const auto first = static_cast<std::ptrdiff_t>(std::min<uint64_t>(layout_.pageSlots() * tensors, spans.size()));
   const uint64_t windowTensors = layout_.forPage(1).scaleBytesPerLayerPage() ? 4 : 2;
   const auto last = static_cast<std::ptrdiff_t>(std::min<uint64_t>(
-      first + uint64_t{layout_.attentionLayers - layout_.pageSlots()} * windowTensors, spans.size()));
+      first + uint64_t{layout_.windowedCount()} * windowTensors, spans.size()));
   if (component == Component::Window)
     return {spans.begin() + first, spans.begin() + last};
   spans.erase(spans.begin() + first, spans.begin() + last);

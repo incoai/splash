@@ -3,10 +3,13 @@
 #include "metal/abi/KvExtent.h"
 #include "model/Runtime.hpp"
 #include "model/StepCosts.hpp"
+#include "ops/AneAttention.hpp"
+#include "ops/CpuPrefill.hpp"
 
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <span>
 #include <utility>
@@ -78,8 +81,11 @@ public:
   // throws past QwenTargetGeometry::stepRows), each of them verified but
   // those past an anchor estimated below `floor` (VerifyRowsParams), in
   // place of its cycles' choice (StepCosts::choose), which such steps do
-  // not teach; none gives the choice back. For measuring steps' costs by
-  // their rows, and for steps whose lanes take fewer rows than they hold.
+  // not teach; none gives the choice back. A model loaded without a draft
+  // takes a forced step of a row a lane, its anchors alone, which no host
+  // chain reaches: its cycles as they are without their lookup proposals.
+  // For measuring steps' costs by their rows, and for steps whose lanes
+  // take fewer rows than they hold.
   static void forceStepRows(Runtime &runtime, std::optional<uint32_t> rows, float floor = 0.0F);
   // With `laneRows` R, every later decode cycle is a plain step: no draft
   // dispatch runs, and each lane verifies a chain of R rows that all hold its
@@ -91,7 +97,10 @@ public:
   // context and writes no state capture, so the draft's context falls
   // behind: a runtime that ran plain steps is not to draft again.
   // Unconstrained lanes only. None gives the step back to the cycles' choice,
-  // as forceStepRows(none) does. For measuring the target's verify alone
+  // as forceStepRows(none) does. A model loaded without a draft, whose every
+  // cycle is a plain step, takes the forced step alone: a lane's first rows
+  // past its anchor hold its host chain, the others its anchor
+  // (Runtime::Impl::layOutPlainRows). For measuring the target's verify alone
   // against another engine's (decode-profile --plain R).
   static void skipDraft(Runtime &runtime, std::optional<uint32_t> laneRows);
   // The next decode cycle of constrained request `requestId` gives each row
@@ -109,6 +118,20 @@ public:
   // greedy lane's most likely candidates. Its verify selects by its own
   // policy and uniforms. For checking what a cycle's own draft decides.
   static void redrawTree(Runtime &runtime, uint64_t requestId, float temperature, uint64_t noise);
+  // Every later decode cycle of a model loaded without a draft takes each
+  // lane's head chain from `head`, given the lane's tokens before its
+  // pending one and that token: the tokens it proposes past the pending one,
+  // in place of a proposal head's (Runtime::Impl::proposeHead); none gives
+  // the lanes no head chain. For checking that a head's proposals are laid,
+  // verified and accepted only where they are the target's own selections.
+  static void proposeHead(Runtime &runtime,
+                          std::function<std::vector<uint32_t>(std::span<const uint32_t>, uint32_t)> head);
+  // The proposal head's counts of the requests the runtime ended so far.
+  [[nodiscard]] static HeadDraftCounts headTotals(const Runtime &runtime);
+  // The CPU's share of its prefill (RuntimeContext::cpuPrefillShare), if any.
+  [[nodiscard]] static ops::CpuPrefill *cpuPrefill(const Runtime &runtime);
+  // The Neural Engine's share of its attention (RuntimeContext::aneAttention), if any.
+  [[nodiscard]] static ops::AneAttention *aneAttention(const Runtime &runtime);
   // Whether a streamed-expert target's later cycles each plan a draft's block
   // a lane within the store's fewest whole rounds that hold an anchor a lane
   // and a draft's block, at their floor, whatever class their floor passes
@@ -177,6 +200,8 @@ public:
     std::span<const SplashKvPage> index;
   };
   [[nodiscard]] static LaneTables laneTables(const Runtime &runtime, uint64_t requestId);
+  // Those page tables as the attention binds them, one per page of a block.
+  [[nodiscard]] static std::vector<metal::MetalBuffer> lanePageTables(const Runtime &runtime, uint64_t requestId);
   // The entries of the registry through which the placements of an image
   // share its rows: an entry for each image whose rows something holds, and
   // for each whose rows went since the last start with images.

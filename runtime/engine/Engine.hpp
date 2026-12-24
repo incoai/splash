@@ -99,6 +99,10 @@ struct EngineConfig final {
   // spills, or else is refused at once (Engine::imagesFit); none checks
   // nothing.
   std::function<uint64_t(uint64_t)> residentTokensBeside;
+  // --log-reuse-divergence on: a start whose prompt's KV match ends before
+  // its last page logs the token ids on both sides of that end
+  // (Cache::divergence), ids alone, never text.
+  bool logReuseDivergence = false;
 };
 
 // What a request fails with once it has waited the resource wait limit for
@@ -867,6 +871,13 @@ private:
   // there is a checkpoint.
   [[nodiscard]] static uint32_t
   replayStateBoundary(const Request &request) noexcept;
+  // A request the cache neither serves nor keeps (an ec_dump request,
+  // RequestMtpDump): it looks nothing up, publishes no block and no state,
+  // shares no prefill, and its KV stays in memory. Its replay boundary is 0,
+  // so it plans no state.
+  [[nodiscard]] static bool uncached(const Request &request) noexcept {
+    return request.request.flags & RequestMtpDump;
+  }
   // replayStateBoundary while the lane replays only its prompt.
   [[nodiscard]] static uint32_t
   promptReplayBoundary(const Request &request) noexcept;
@@ -931,6 +942,27 @@ private:
   // meanwhile.
   [[nodiscard]] bool checkpointPinned(const Request &request) const;
   [[nodiscard]] bool retireCheckpoint(Request &request);
+  // The states of no bytes a reply keeps, a page apart, its newest among
+  // them. The agent loops render a reply back up to about 63 tokens short of
+  // its end, so the follow-up's last shared page lies at most 2 pages (64
+  // tokens) under the reply's last state, 3 where the reply ends inside a
+  // page; 4 pages (128 tokens) hold that with a page to spare. Each state
+  // kept costs every count of the cache a search (Cache::releasedUnits).
+  static constexpr size_t kReplyTailStates = 4;
+  // The replies' tails kept at once, live and ended: beyond them the oldest
+  // state that a reply's last kept retires.
+  // ponytail: a fixed count, by lanes if more conversations than these idle
+  // at once and resume short of their replies' ends.
+  static constexpr size_t kReplyTails = 16;
+  // The states the replies' tails keep behind each one's last, the oldest
+  // first, and the requests whose replies they are.
+  struct ReplyTail { StateCheckpoint point; uint64_t request; };
+  std::vector<ReplyTail> replyTails_;
+  // Retires the replies' tail states of the request, the oldest first, while
+  // it has `beyond` or more, unless a lane holds one.
+  void retireReplyTail(uint64_t request, size_t beyond = 1);
+  // Retires the replyTails_ entry, unless a lane holds its state.
+  void retireTailState(size_t index);
   // Publishes the request's complete blocks up to committedTokens and keeps
   // the tokens of those found cached for its next command to read.
   void publishCommittedBlocks(Request &request, uint32_t committedTokens);

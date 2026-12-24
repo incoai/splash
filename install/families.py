@@ -26,8 +26,14 @@ if __name__ == "__main__" and not __package__:
     __package__ = "install"
 
 from server import serve_options
-from server.chat_format import FLINT, INKLING2, MUSE_GLIMMER, QWEN, ChatFormat
-from server.images import INKLING_IMAGES, MUSE_IMAGES, QWEN_IMAGES, ImageFormat
+from server.chat_format import FLINT, GEMMA4, INKLING2, MUSE_GLIMMER, QWEN, ChatFormat
+from server.images import (
+    GEMMA4_IMAGES,
+    INKLING_IMAGES,
+    MUSE_IMAGES,
+    QWEN_IMAGES,
+    ImageFormat,
+)
 from server.videos import MUSE_VIDEO, VideoFormat
 
 from . import gguf, models
@@ -57,6 +63,9 @@ FLINT_SAMPLING = SamplingDefaults(temperature=1.0, top_p=0.95, top_k=20)
 # What Inkling 2's GGUF release states (general.sampling.temp, top_p, top_k):
 # temperature 1.0 over every token.
 INKLING2_SAMPLING = SamplingDefaults(temperature=1.0, top_p=1.0, top_k=0)
+# What Gemma 4's GGUF release and generation_config.json state
+# (general.sampling.temp, top_p, top_k): temperature 1.0, top_p 0.95, top_k 64.
+GEMMA4_SAMPLING = SamplingDefaults(temperature=1.0, top_p=0.95, top_k=64)
 # What Muse Glimmer's release publishes (generation_config.json), and its GGUF
 # release states (general.sampling.temp, top_p, top_k).
 MUSE_GLIMMER_SAMPLING = SamplingDefaults(temperature=1.0, top_p=0.95, top_k=64)
@@ -123,8 +132,11 @@ class ModelFamily:
     name: str
     # The repository of the DFlash2 draft released for the family, as its
     # release publishes it (config.json and BF16 safetensors). Installations
-    # follow its default branch as they follow the target's.
-    draft_repo: str
+    # follow its default branch as they follow the target's. None while no
+    # draft is released for the family: its models install with a draft
+    # given (--draft-model, prepare_local_model's draft), and without one run
+    # in plain steps if it is draft_optional, else are refused.
+    draft_repo: str | None
     # How the family's model reasons and calls tools, and the tokens it
     # shares with the engine (server/chat_format.py).
     chat_format: ChatFormat
@@ -170,6 +182,13 @@ class ModelFamily:
     # tiktoken tokenizer (TokenizerRelease); None where a target must hold a
     # tokenizer.json.
     tokenizer_release: TokenizerRelease | None = None
+    # Whether the family's models also run without a draft, in plain steps
+    # (a lane's anchor and its lookup proposals), when none is given: Gemma
+    # 4's, for which no DFlash2
+    # draft exists. An assembly of one records its draft source as None and
+    # holds no draft/ (the engine's ModelDescriptor::draftOptional). Another
+    # family's models are refused without a draft.
+    draft_optional: bool = False
 
 
 FAMILIES = (
@@ -236,6 +255,22 @@ FAMILIES = (
         projector_type=gguf.MUSE_GLIMMER_PROJECTOR,
         text_fallback=True,
         video_format=MUSE_VIDEO,
+    ),
+    # Gemma 4 26B-A4B (runtime/model/Gemma4.hpp), from its GGUF or an MLX
+    # conversion. Its vision tower is an MLX conversion's (vision_tower.* and
+    # embed_vision.*); no GGUF projector is loaded, so a GGUF serves text.
+    # No DFlash2 draft is released for it: its models run in plain steps
+    # without one (draft_optional), or take one with --draft-model
+    # (prepare_local_model draft=).
+    ModelFamily(
+        "Gemma-4-26B-A4B",
+        None,
+        GEMMA4,
+        GEMMA4_SAMPLING,
+        image_format=GEMMA4_IMAGES,
+        projectors=(),
+        text_fallback=True,
+        draft_optional=True,
     ),
 )
 

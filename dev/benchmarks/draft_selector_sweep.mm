@@ -204,7 +204,8 @@ int main(int argc, char **argv) {
         std::ranges::copy(logits.places, params.place);
         for (uint32_t lane = 0; lane < lanes; ++lane) params.anchor[lane] = trees[lane].anchor;
         for (const DraftSelectorBuffers &buffers : selections) {
-          top.add("draft_select_top16_sharded", {buffers.logits, buffers.partialIds, buffers.partialValues}, params,
+          top.add("draft_select_top16_sharded",
+                  {buffers.logits, buffers.partialIds, buffers.partialValues, buffers.partialIds}, params,
                   {uint64_t{lanes} * kPositions * shards, 1, 1});
           selector.add(whole, buffers, codebooks, logits, trees, shards);
         }

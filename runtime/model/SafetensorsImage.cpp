@@ -11,6 +11,7 @@
 #include <bit>
 #include <cmath>
 #include <array>
+#include <cstring>
 #include <initializer_list>
 #include <numeric>
 #include <optional>
@@ -546,8 +547,10 @@ public:
   }
 
   // A section of a family's images from its sources (planTargetImages), in
-  // the form its kind takes.
-  void section(const gguf::Section &section, const std::vector<SectionSource> &sources) {
+  // the form its kind takes; of a Quantized section the rows `kept` alone,
+  // where it names any.
+  void section(const gguf::Section &section, const std::vector<SectionSource> &sources,
+               std::span<const uint32_t> kept = {}) {
     using Kind = gguf::Section::Kind;
     // The weights of a norm without any, which no source holds.
     if (section.kind == Kind::Ones) return image_.values(std::vector<float>(section.rows, 1.0F));
@@ -566,7 +569,7 @@ public:
     switch (section.kind) {
     case Kind::Norm:
     case Kind::Values: return sectionValues(section, sources);
-    case Kind::Quantized: return sectionProjection(sources, section.rows, section.columns);
+    case Kind::Quantized: return sectionProjection(sources, section.rows, section.columns, kept);
     case Kind::FloatTensor:
       return tensor ? sectionFloatTensor(source, section.rows, section.columns)
                     : moduleFloatTensor(source, section.rows, section.columns);
@@ -627,8 +630,20 @@ private:
   // their modules' projection rows (projectionRows), one source's after
   // another's: one source's from its first row on, several sources' each its
   // rows, laid out as a GGUF's gathered rows are
-  // (gguf::ImageBuilder::gatheredPlanes).
-  void sectionProjection(const std::vector<SectionSource> &sources, uint64_t rows, uint64_t columns) {
+  // (gguf::ImageBuilder::gatheredPlanes); of one source the rows `kept`
+  // alone, where it names any.
+  void sectionProjection(const std::vector<SectionSource> &sources, uint64_t rows, uint64_t columns,
+                         std::span<const uint32_t> kept) {
+    if (!kept.empty()) {
+      if (sources.size() != 1) throw WeightStoreError("kept rows of a gathered section: " + sources.front().name);
+      const SectionSource &source = sources.front();
+      const TensorRows part =
+          moduleRows(source, rows, columns, projectionRows(source.name, moduleRows(source), columns));
+      Repack repack = image_.planes(gguf_format_of(part.type), kept.size(), columns, source.name);
+      repack.keep(part, kept);
+      image_.repack(std::move(repack));
+      return;
+    }
     std::vector<TensorRows> parts;
     uint64_t gathered = 0;
     for (const SectionSource &source : sources) {
@@ -691,7 +706,8 @@ private:
   // its sources' gate, up and down rows of their modules' experts
   // (projectionRows), each of a source's column window of its rows (the
   // window of a row pair Inkling 2's release interleaves gate and up in), and
-  // their expert scales (expertScaleValues).
+  // their expert scales (expertScaleValues), each times its source's
+  // expertScale tensor's value for the expert where it names one.
   void sectionExperts(const std::vector<SectionSource> &sources, uint64_t experts, uint64_t width) {
     const uint64_t hidden = geometry_.hiddenSize;
     std::array<gguf::ImageBuilder::ExpertScales, 3> scales;
@@ -710,7 +726,30 @@ private:
       Repack repack = image_.expertPlanes(gguf_format_of(part.type), experts * rows, columns, source.name);
       repack.sources.push_back(std::move(part));
       image_.expertRepack(std::move(repack));
-      scales[projection] = expertScaleValues(source.name, experts);
+      std::vector<float> values = expertScaleValues(source.name, experts);
+      // Its expertScale tensor's values are read where the checkpoint holds
+      // them: a checkpoint of headers alone has it checked, its 1s kept.
+      const SourceTensor *expertScale =
+          source.expertScale.empty() ? nullptr : &require(source.expertScale, {"F32", "BF16"}, {experts});
+      if (expertScale && checkpoint_.holdsValues()) {
+        const SourceTensor &tensor = *expertScale;
+        std::vector<uint8_t> stored(tensor.bytes);
+        tensor.read(0, stored);
+        for (uint64_t expert = 0; expert < experts; ++expert) {
+          float scale;
+          if (tensor.dtype == "F32") {
+            std::memcpy(&scale, &stored[expert * 4], sizeof scale);
+          } else {
+            uint16_t bits;
+            std::memcpy(&bits, &stored[expert * 2], sizeof bits);
+            scale = widenBfloat16(bits);
+          }
+          values[expert] *= scale;
+          if (!std::isfinite(values[expert]))
+            throw WeightStoreError("non-finite expert scale of " + source.expertScale);
+        }
+      }
+      scales[projection] = std::move(values);
     }
     image_.expertScales(experts, scales);
   }
@@ -1303,7 +1342,8 @@ void walkImages(const QwenTargetDimensions &g, ModuleNames names, const std::vec
   auto head = make("head.bin", g.layers, 2u);
   if (g.hyperConnected()) hyper(head, g, modelPrefix(names) + "hyper_connection_mixer.", false);
   else head.norm(modelPrefix(names) + "norm", g.hiddenSize);
-  head.projection(headName(names), g.vocabularySize, g.hiddenSize);
+  head.projection(g.tiedEmbeddings ? modelPrefix(names) + "embed_tokens" : headName(names), g.vocabularySize,
+                  g.hiddenSize);
   done(head);
   auto embedding = make("embedding.bin", g.vocabularySize, g.hiddenSize);
   embedding.embedding(modelPrefix(names) + "embed_tokens");
@@ -1428,7 +1468,8 @@ std::vector<gguf::Image> planTargetImages(const SafetensorsCheckpoint &checkpoin
   }
   Builder headImage = builder("head.bin", layerImages, 2u);
   plan(headImage, head);
-  plan(headImage, {{Kind::Quantized, "output.weight", geometry.vocabularySize, geometry.hiddenSize}});
+  const gguf::Section output{Kind::Quantized, "output.weight", geometry.vocabularySize, geometry.hiddenSize};
+  headImage.section(output, sources(output), options.headRows);
   images.push_back(headImage.finish());
   Builder embedding = builder("embedding.bin", geometry.vocabularySize, geometry.hiddenSize);
   const std::vector<SectionSource> table =

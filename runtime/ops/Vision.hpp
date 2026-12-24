@@ -16,11 +16,13 @@ namespace splash::ops {
 // (ImageEncoder): Qwen3.5's (ops::Vision), a ViT over 16-pixel patches of two
 // frames whose merger has a LayerNorm of its own; Inkling 2's
 // (ops::InklingVision), a ViT with a class token and LayerScale over
-// 20-pixel patches of one frame, merged into a projector without biases; and
+// 20-pixel patches of one frame, merged into a projector without biases;
 // Muse Glimmer 1.5's (ops::MuseGlimmerVision), a ViT attending in windows
 // over 14-pixel patches of two frames, merged into a projector of three
-// matrices without biases.
-enum class VisionTower : uint8_t { Qwen, Inkling, MuseGlimmer };
+// matrices without biases; and Gemma 4's (ops::Gemma4Vision), a ViT of
+// sandwich blocks with a 2D RoPE whose 3x3 windows of 16-pixel patches are
+// pooled into one soft token each.
+enum class VisionTower : uint8_t { Qwen, Inkling, MuseGlimmer, Gemma4 };
 
 // A vision tower's geometry. The defaults are Qwen3.5's 27 blocks;
 // outputHiddenSize, the width of the text model its merger projects into, is
@@ -73,6 +75,25 @@ inline constexpr VisionLayout kInklingVisionLayout{.tower = VisionTower::Inkling
                                                    .patchSize = 20,
                                                    .spatialMerge = 2};
 
+// Gemma 4's tower (google/gemma-4-26B-A4B-it's vision_config): 27 blocks of
+// 1152 over 16-pixel patches whose 768 values the patch embedding reads as
+// they are, a learned position table per axis of 10240 rows
+// (positionGridSide), and pooling of 3x3 windows (spatialMerge) that
+// averages, so the projector reads the tower's width (mergedHiddenSize).
+inline constexpr VisionLayout kGemma4VisionLayout{.tower = VisionTower::Gemma4,
+                                                  .depth = 27,
+                                                  .hiddenSize = 1152,
+                                                  .patchDimension = 768,
+                                                  .paddedPatchDimension = 768,
+                                                  .intermediateSize = 4304,
+                                                  .paddedIntermediateSize = 4352,
+                                                  .mergedHiddenSize = 1152,
+                                                  .heads = 16,
+                                                  .headDimension = 72,
+                                                  .positionGridSide = 10240,
+                                                  .patchSize = 16,
+                                                  .spatialMerge = 3};
+
 // Muse Glimmer 1.5's tower (clip.vision.projector_type muse-glimmer-1.5): 50
 // blocks of width 1536, 16 heads of 96, an MLP of 8960, 14-pixel RGB patches
 // of two frames (1176 values, stored padded to 1280), a learned 32x32
@@ -116,6 +137,7 @@ struct VisionTowerRow final {
   if (tower == VisionTower::Inkling) return {.layout = kInklingVisionLayout};
   if (tower == VisionTower::MuseGlimmer)
     return {.layout = kMuseGlimmerVisionLayout, .weightsSetDepthAndProjector = true};
+  if (tower == VisionTower::Gemma4) return {.layout = kGemma4VisionLayout};
   return {.layout = VisionLayout{}};
 }
 
@@ -147,6 +169,9 @@ struct VisionTowerRow final {
 // output projections' DenseWeights::scale); Qwen's has no scales. Muse
 // Glimmer's holds q and k in qkv and v apart (values), its mmproj storing
 // them in two formats (Q4_1, Q8_0), as the MLP's up and down projections.
+// Gemma 4's blocks are RMS-normed (norm1 and norm2's weight alone) with norms
+// of their own: per head on q and k, after the attention and after the MLP,
+// whose gate is gateProjection.
 struct VisionBlock final {
   LayerNormWeights norm1;
   DenseWeights qkv;
@@ -155,6 +180,11 @@ struct VisionBlock final {
   DenseWeights upProjection;
   DenseWeights downProjection;
   DenseWeights values{};
+  metal::MetalBuffer queryNorm{};
+  metal::MetalBuffer keyNorm{};
+  metal::MetalBuffer postAttentionNorm{};
+  DenseWeights gateProjection{};
+  metal::MetalBuffer postFeedForwardNorm{};
 };
 
 // A tower's weights, bf16 but for an Inkling projector's Q8_0 projections
@@ -166,7 +196,10 @@ struct VisionBlock final {
 // embedding has, and its image stores them so. Muse Glimmer's norms the
 // embeddings before the blocks and their output after them (inputNorm,
 // mergerNorm), and its projector has a matrix between the merger's two
-// (mergerHiddenProjection), all three with zero biases.
+// (mergerHiddenProjection), all three with zero biases. Gemma 4's holds a
+// position table per axis (positionTable, the two stacked), standardizes its
+// pooled rows (standardBias, standardScale) and projects them with
+// mergerDownProjection alone.
 struct VisionWeights final {
   VisionLayout layout;
   DenseWeights patchEmbedding;
@@ -178,6 +211,8 @@ struct VisionWeights final {
   metal::MetalBuffer classToken{};
   LayerNormWeights inputNorm{};
   DenseWeights mergerHiddenProjection{};
+  metal::MetalBuffer standardBias{};
+  metal::MetalBuffer standardScale{};
 };
 
 // Input geometry shared by the frontend and runtime: RGB pixels in square
@@ -220,20 +255,22 @@ struct ImageGrid final {
 
   // One frame or a temporal group (kVideoGroupFrames), an image never pooled;
   // its tower checks the pool it gives a group (VisionLayout::videoPool). A
-  // pool of no side, or one so wide that 2 * pool wraps, is no grid's: the
-  // bound keeps the unit below from wrapping to 0.
-  [[nodiscard]] bool valid() const noexcept {
-    if (!frames || frames > kVideoGroupFrames || !pool || pool > kMaximumImagePatches || (frames == 1 && pool != 1))
+  // pool of no side, or one so wide that merge * pool wraps, is no grid's:
+  // the bound keeps the unit below from wrapping to 0 for a tower's merge
+  // (spatialMerge, `merge`), whose units its sides hold whole.
+  [[nodiscard]] bool valid(uint32_t merge = 2) const noexcept {
+    if (!merge || !frames || frames > kVideoGroupFrames || !pool || pool > kMaximumImagePatches ||
+        (frames == 1 && pool != 1))
       return false;
-    const uint32_t unit = 2 * pool;
+    const uint32_t unit = merge * pool;
     return height >= unit && width >= unit && height % unit == 0 && width % unit == 0;
   }
   // Exact for any sides, so a grid past a patch limit cannot wrap under it.
   [[nodiscard]] uint64_t patches() const noexcept {
     return uint64_t{height} * width;
   }
-  [[nodiscard]] uint32_t mergedTokens() const noexcept {
-    return (height / (2 * pool)) * (width / (2 * pool));
+  [[nodiscard]] uint32_t mergedTokens(uint32_t merge = 2) const noexcept {
+    return (height / (merge * pool)) * (width / (merge * pool));
   }
   // The bytes of its pixels in patches of `patchPixels` a side, every
   // frame's.

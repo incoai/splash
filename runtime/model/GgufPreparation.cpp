@@ -1236,9 +1236,9 @@ void writeGgufImage(metal::MetalBackend &backend, const metal::MetalBuffer &imag
   std::vector<std::pair<uint64_t, uint64_t>> extents;
   for (const gguf::Fill &fill : plan.fills) extents.emplace_back(fill.offset, fill.bytes.size());
   // Copies the CPU converts read rows of whole values of their type (a norm's
-  // weights read in an order are a value a row); the GPU decodes the others
-  // from their rows as stored. Only a transposed copy reads a column window
-  // of its rows.
+  // weights read in an order are a value a row; a row of one bf16 value, an
+  // MLX Gemma 4's layer_scalar); the GPU decodes the others from their rows as
+  // stored. Only a transposed copy reads a column window of its rows.
   std::vector<const gguf::Copy *> decoded;
   uint64_t staging = 0, ids = 0;
   for (const gguf::Copy &copy : plan.copies) {
@@ -1384,7 +1384,7 @@ WeightFile loadImage(metal::MetalBackend &backend, WeightImages &images, std::st
                     }
                   },
                   plan->residentBytes, std::shared_ptr<const std::vector<gguf::Fill>>(plan, &plan->fills),
-                  gguf::imageFormats(*plan)};
+                  gguf::imageFormats(*plan), plan->cacheFree};
   WeightFile file = images.load(std::move(image));
   file.uniformQ4K = uniform && uniform->value();
   return file;
@@ -1392,7 +1392,7 @@ WeightFile loadImage(metal::MetalBackend &backend, WeightImages &images, std::st
 
 WeightFileRecord imageRecord(const WeightImages &images, std::string_view prefix, const gguf::Image &plan) {
   return {std::string(prefix) + plan.name, plan.magic, plan.layer, plan.type, plan.residentBytes,
-          images.contentIdentity(), gguf::imageFormats(plan)};
+          images.contentIdentity(), gguf::imageFormats(plan), plan.cacheFree};
 }
 
 } // namespace splash::model

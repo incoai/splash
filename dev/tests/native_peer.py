@@ -249,6 +249,10 @@ def _decode_request(payload: bytes, patch: int) -> wire.RequestFrame:
         offset + 4 * (score_count + thinking_end_count),
         thinking_start_count,
     )
+    # An ec_dump request's path ends the payload, then a hidden-only one's
+    # positions after a zero byte.
+    path_offset = offset + 4 * (score_count + thinking_end_count + thinking_start_count)
+    path, _, at = bytes(payload[path_offset:]).partition(b"\0")
     if flags & _SPAN_FRAMES:
         counts = _words(
             payload,
@@ -260,6 +264,8 @@ def _decode_request(payload: bytes, patch: int) -> wire.RequestFrame:
             for span, count in zip(spans, counts, strict=True)
         )
         flags &= ~_SPAN_FRAMES
+        # Only a text request dumps: the counts end this payload.
+        path = at = b""
     return wire.RequestFrame(
         request_id,
         wire.RequestPriority(priority),
@@ -281,6 +287,8 @@ def _decode_request(payload: bytes, patch: int) -> wire.RequestFrame:
             thinking_tokens, thinking_end, thinking_also_ends, thinking_start
         ),
         head_tokens,
+        path.decode("utf-8", "surrogatepass"),
+        _words(at, 0, len(at) // 4),
     )
 
 
