@@ -482,6 +482,13 @@ class SeededRandomChunkStreamer(PassthroughStreamer):
 
 
 class PartialToolOutputTests(unittest.TestCase):
+    def test_only_the_longest_unfinished_marker_stays_pending(self):
+        hold = model_output.hold_partial
+        self.assertEqual(hold("ok<<<", "<<a", "<<<b"), ("ok", "<<<"))
+        self.assertEqual(hold("ok<<", "<<", "<<a"), ("ok", "<<"))
+        self.assertEqual(hold("ok<<a", "<<", "<<a"), ("ok<<a", ""))
+        self.assertEqual(hold("ok<", "<"), ("ok<", ""))
+
     def harness(self, *plans):
         value = Harness(FakeRuntime(*plans))
         self.addCleanup(value.close)

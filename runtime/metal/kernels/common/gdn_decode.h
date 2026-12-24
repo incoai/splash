@@ -417,16 +417,18 @@ inline void gdn_decode_scan(device const State *state_in, device State *state_ou
   constexpr uint Steps = HeadDim / 8, Batches = Steps / Simdgroups;
   const sgmatrix::Lane at = sgmatrix::lane_map(lane);
   const auto value_dim = [&](uint batch) { return 8 * (batch * Simdgroups + simd_group) + at.fm; };
-  const auto cell = [&](uint batch, uint step) {
-    return (ulong(value_head) * HeadDim + value_dim(batch)) * HeadDim + 8 * step + at.fn;
+  const auto first = [&](uint batch) {
+    // The layer base already includes its 64-bit offset. The compiled
+    // shapes have at most 64 heads of 128 x 128 elements within a layer.
+    return (value_head * HeadDim + value_dim(batch)) * HeadDim + at.fn;
   };
   for (uint batch = 0; batch < Batches; ++batch) {
     float2 state[Steps];
     for (uint step = 0; step < Steps; ++step)
-      state[step] = float2(*reinterpret_cast<device const vec<State, 2> *>(state_in + cell(batch, step)));
+      state[step] = float2(*reinterpret_cast<device const vec<State, 2> *>(state_in + first(batch) + 8 * step));
     gdn_fold_rows(state, shared.pending, pending, value_dim(batch), at);
     for (uint step = 0; step < Steps; ++step)
-      *reinterpret_cast<device vec<State, 2> *>(state_out + cell(batch, step)) = vec<State, 2>(state[step]);
+      *reinterpret_cast<device vec<State, 2> *>(state_out + first(batch) + 8 * step) = vec<State, 2>(state[step]);
     if (direct)
       gdn_read_chain(state, shared, rows, value_dim(batch), at);
     else if (rows > 8)

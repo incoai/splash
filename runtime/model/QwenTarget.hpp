@@ -666,6 +666,7 @@ protected:
     uint32_t rows;
     std::span<const SplashKvLayer> kvLayers;
     SpilledKvReads &spilled;
+    bool singleStep = false;
     // Each sequence's chunk, in sequence order, and a lane table of their
     // page tables for each page of a block, as the attention layers take
     // them: a layer reads the table of the page that holds it
@@ -739,6 +740,7 @@ protected:
     steps.reserve(chunks.size());
     for (const QwenTargetPrefillChunk &chunk : chunks)
       steps.push_back(Step{prefillStep(graph, chunk, kv, spilled, split)});
+    if (steps.size() == 1) steps.front().singleStep = true;
     return steps;
   }
   // A prefill's layers `range` over its steps (addPrefill), through a

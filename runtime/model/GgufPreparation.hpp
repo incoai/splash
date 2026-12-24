@@ -57,7 +57,8 @@ void writeGgufImage(metal::MetalBackend &backend, const metal::MetalBuffer &imag
 // restore. Its record declares the image's resident bytes
 // (gguf::Image::residentBytes) and its formats (gguf::imageFormats).
 [[nodiscard]] WeightFile loadImage(metal::MetalBackend &backend, WeightImages &images, std::string_view prefix,
-                                   std::shared_ptr<const gguf::Image> plan, std::function<void()> checkUnchanged);
+                                   std::shared_ptr<const gguf::Image> plan, std::function<void()> checkUnchanged,
+                                   bool tryUniformQ4K = false);
 // The record loadImage gives `plan`, for an image whose rows stream instead.
 [[nodiscard]] WeightFileRecord imageRecord(const WeightImages &images, std::string_view prefix,
                                            const gguf::Image &plan);

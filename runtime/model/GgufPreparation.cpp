@@ -468,7 +468,11 @@ void fractionalBlock(const uint8_t *codes, uint16_t scale, uint16_t offset, uint
   auto dmin = static_cast<__fp16>(minimum);
   uint8_t m = 1;
   double nearest = std::numeric_limits<double>::infinity();
-  for (uint8_t candidate = 1; candidate < 64; ++candidate) {
+  // For an even m, doubling its rounded F16 dmin gives the same product
+  // at m/2. Rounding directly at m/2 is at least as good and wins ties.
+  // Keep every candidate when that doubling could overflow binary16.
+  const uint8_t step = std::abs(minimum) <= 65504.0 ? 2 : 1;
+  for (uint8_t candidate = 1; candidate < 64; candidate += step) {
     const auto value = static_cast<__fp16>(minimum / candidate);
     if (const double error = std::fabs(double{value} * candidate - minimum); error < nearest) {
       nearest = error;
@@ -489,10 +493,13 @@ void fractionalBlock(const uint8_t *codes, uint16_t scale, uint16_t offset, uint
     block[8 + j] = uint8_t(m | (m >> 4) << 6);
     block[12 + j] = uint8_t(1 | (m & 15) << 4);
   }
-  const auto code = [&](uint64_t e) { return uint8_t(codes[e / 2] >> 4 * (e % 2) & 15); };
-  for (uint64_t chunk = 0; chunk < 4; ++chunk)
-    for (uint64_t l = 0; l < 32; ++l)
-      block[16 + 32 * chunk + l] = uint8_t(code(64 * chunk + l) | code(64 * chunk + 32 + l) << 4);
+  // Transpose the nibbles of each pair of bytes into two adjacent Q4_K bytes.
+  for (size_t chunk = 0; chunk < 4; ++chunk)
+    for (size_t at = 0; at < 16; ++at) {
+      const uint8_t lo = codes[32 * chunk + at], hi = codes[32 * chunk + at + 16];
+      block[16 + 32 * chunk + 2 * at] = (lo & 15) | ((hi & 15) << 4);
+      block[17 + 32 * chunk + 2 * at] = (lo >> 4) | (hi & 0xf0);
+    }
 }
 
 // Native Q4_K bytes [column, column + span) of `count` rows of a
@@ -682,6 +689,17 @@ void readSourceRows(const gguf::TensorRows &rows, uint64_t start, uint64_t run, 
   }
 }
 
+// Split a head's adjacent RoPE pairs into even rows then odd rows, in
+// place. Each half already split, rotate the first half's odd rows past
+// the second's even ones. The halves need not have the same pair count.
+void splitPairs(uint8_t *data, uint64_t pairs, uint64_t rowBytes) {
+  if (pairs < 2) return;
+  const uint64_t left = pairs / 2;
+  splitPairs(data, left, rowBytes);
+  splitPairs(data + 2 * left * rowBytes, pairs - left, rowBytes);
+  std::rotate(data + left * rowBytes, data + 2 * left * rowBytes, data + (pairs + left) * rowBytes);
+}
+
 // Image rows [first, first + count) of `rows`, bytes [column, column + span)
 // of each, back to back, from their column window on. Consecutive source rows
 // are read together where the bytes wanted are a whole window of each: a
@@ -697,6 +715,16 @@ void readRows(const gguf::TensorRows &rows, uint64_t first, uint64_t count, uint
     throw GgufError("prepared weight rows are out of bounds");
   const bool wholeWindows = span == rows.imageRowBytes();
   column += rows.window * rows.imageRowBytes();
+  // Whole paired heads are contiguous on disk. Read them together, not a
+  // read per row. Partial heads and column windows use sourceRow below.
+  const uint64_t head = rows.order.pairedHeadRows;
+  if (head && count && !rows.order.reversed && first % head == 0 && count % head == 0 &&
+      span == rows.rowBytes && rowReader(rows) == RowReader::Stored) {
+    readSourceRows(rows, sourceRow(rows, first), count, 0, span, to, read);
+    for (uint64_t row = 0; row < count; row += head)
+      splitPairs(to + row * span, head / 2, span);
+    return;
+  }
   std::vector<uint8_t> wholeRows;
   for (uint64_t row = 0; row < count;) {
     const uint64_t start = sourceRow(rows, first + row);
@@ -996,7 +1024,10 @@ void addRepackChunks(metal::MetalBackend &backend, const metal::MetalBuffer &ima
         uint64_t start = 0;
         for (const gguf::TensorRows &tensor : repack.sources) {
           const uint64_t begin = std::max(firstRow, start), end = std::min(firstRow + rows, start + tensor.rows);
-          const uint64_t perRead = readsCodeColumns(tensor) ? rows : batch;
+          uint64_t perRead = readsCodeColumns(tensor) ? rows : batch;
+          // Keep whole heads together without exceeding the read budget.
+          const uint32_t head = tensor.order.pairedHeadRows;
+          if (head && head <= batch && rowReader(tensor) == RowReader::Stored) perRead = batch / head * head;
           for (uint64_t row = begin; row < end; row += perRead)
             reads.push_back(
                 {&tensor, row - start, std::min(perRead, end - row), host + (row - firstRow) * chunkRowBytes});
@@ -1282,17 +1313,81 @@ void writeGgufImage(metal::MetalBackend &backend, const metal::MetalBuffer &imag
       });
 }
 
+// Muse's INT4 and its Q4_K GGUF both reach this point as repacked Q4_K.
+// Inspect the metadata plane, not the source file. Use one layout per
+// image so a gate and its up projection always agree.
+static bool uniformQ4KBlock(const uint8_t *block) {
+  // Scale and minimum of subgroups 0..3 occupy six bits each. The
+  // upper two bits and the last word encode subgroups 4..7.
+  uint32_t h[4];
+  std::memcpy(h, block, sizeof(h));
+  const uint32_t s = h[1] & 63u, m = h[2] & 63u;
+  const auto repeated = [](uint32_t v) { return v * 0x01010101u; };
+  return (h[0] & 0x7c00u) != 0x7c00u && (h[0] & 0x7c000000u) != 0x7c000000u &&
+         h[1] == repeated(s | ((s >> 4) << 6)) && h[2] == repeated(m | ((m >> 4) << 6)) &&
+         h[3] == repeated((s & 15) | ((m & 15) << 4));
+}
+
+static bool compactUniformQ4K(std::span<uint8_t> bytes, const gguf::Image &plan) {
+  // Each worker owns a whole plane. ImageBuilder appends them in order.
+  // Reject an ordinary Q4_K image before scheduling the remaining blocks.
+  std::vector<std::span<uint8_t>> planes;
+  uint64_t end = 0;
+  for (const auto &r : plan.repacks) {
+    if (r.format != GGUF_FMT_Q4K) continue;
+    const auto meta = bytes.subspan(r.meta, ggufPlaneBytes(kQuantFormats[r.format], r.rows, r.columns).meta);
+    if (r.meta < end || !uniformQ4KBlock(meta.data())) return false;
+    end = r.meta + meta.size();
+    planes.push_back(meta);
+  }
+  std::atomic<bool> valid{true};
+  parallelFor(planes.size(), [&](size_t index, unsigned) {
+    const auto meta = planes[index];
+    for (size_t i = 16; i < meta.size(); i += 16)
+      if (!uniformQ4KBlock(meta.data() + i)) {
+        valid.store(false, std::memory_order_relaxed);
+        return;
+      }
+  });
+  if (!valid.load(std::memory_order_relaxed)) return false;
+  parallelFor(planes.size(), [&](size_t index, unsigned) {
+    const auto meta = planes[index];
+    for (size_t i = 0; i < meta.size(); i += 16) {
+      uint16_t d[2];
+      std::memcpy(d, meta.data() + i, sizeof(d));
+      // These products are exact in F32, including negative scales.
+      const float pair[] = {widenFloat16(d[0], true) * (meta[i + 4] & 63),
+                            -widenFloat16(d[1], true) * (meta[i + 8] & 63)};
+      std::memcpy(meta.data() + i / 2, pair, sizeof(pair));
+    }
+    std::memset(meta.data() + meta.size() / 2, 0, meta.size() / 2);
+  });
+  return true;
+}
+
 WeightFile loadImage(metal::MetalBackend &backend, WeightImages &images, std::string_view prefix,
-                     std::shared_ptr<const gguf::Image> plan, std::function<void()> checkUnchanged) {
+                     std::shared_ptr<const gguf::Image> plan, std::function<void()> checkUnchanged, bool tryUniformQ4K) {
+  // A file loaded while released has no bytes to check and retains Q4_K.
+  const auto q4k = [](const auto &r) { return r.format == GGUF_FMT_Q4K; };
+  const auto uniform = tryUniformQ4K && !images.released() && std::ranges::any_of(plan->repacks, q4k)
+                           ? std::make_shared<std::optional<bool>>() : nullptr;
   ImagePlan image{std::string(prefix) + plan->name, plan->magic, plan->layer, plan->type, plan->bytes,
-                  [&backend, plan, checkUnchanged = std::move(checkUnchanged)](std::span<uint8_t>,
-                                                                               const metal::MetalBuffer &buffer) {
+                  [&backend, plan, uniform, checkUnchanged = std::move(checkUnchanged)](
+                      std::span<uint8_t> bytes, const metal::MetalBuffer &buffer) {
                     writeGgufImage(backend, buffer, *plan);
                     checkUnchanged();
+                    if (uniform) {
+                      const bool compact = compactUniformQ4K(bytes, *plan);
+                      if (uniform->has_value() && uniform->value() != compact)
+                        throw GgufError("Q4_K coefficients changed on restore");
+                      *uniform = compact;
+                    }
                   },
                   plan->residentBytes, std::shared_ptr<const std::vector<gguf::Fill>>(plan, &plan->fills),
                   gguf::imageFormats(*plan)};
-  return images.load(std::move(image));
+  WeightFile file = images.load(std::move(image));
+  file.uniformQ4K = uniform && uniform->value();
+  return file;
 }
 
 WeightFileRecord imageRecord(const WeightImages &images, std::string_view prefix, const gguf::Image &plan) {

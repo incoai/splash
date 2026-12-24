@@ -31,6 +31,7 @@
 #include <numeric>
 #include <optional>
 #include <random>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <tuple>
@@ -760,6 +761,7 @@ struct Case final {
     case kv::Format::Int8:
       return pool.slab<int8_t>(kLayer, tensor, id)[index] *
              pool.slab<float>(kLayer, tensor + 1, id)[splash_kv_scale_element(head, place)];
+    case kv::Format::Q4: break;  // 128-wide heads only (attention_variants_metal_test).
     case kv::Format::Nvfp4:
       return float(test::nvfp4::loadValue(pool.row<uint8_t>(kLayer, tensor, id, head, place),
                                           pool.row<uint8_t>(kLayer, tensor + 1, id, head, place), dimension));
@@ -2378,6 +2380,7 @@ void stageEncoding(metal::MetalBackend &backend) {
   for (const kv::FormatFacts &facts : kv::kFormatFacts) {
     const kv::Layout layout{.attentionLayers = 12, .kvHeads = 2, .headDimension = 256, .format = facts.format,
                             .valuesTokenMajor = true};
+    if (!layout.valid()) continue;
     const metal::MetalBuffer poolTable = test::sharedBuffer(backend, (firstPage + pages) * sizeof(SplashKvPage)),
                              stagedTable = test::sharedBuffer(backend, (firstPage + pages) * sizeof(SplashKvPage));
     metal::CommandGraph graph;
@@ -2896,7 +2899,7 @@ void ropeTargetScaling(metal::MetalBackend &backend) {
 // A decode step's commit of each lane's accepted path
 // (PagedAttention::addPathCommit): in every layer of a pool of three, the
 // path's row at depth k moves from its slot, committed plus its row, to
-// committed plus k: its keys, values and, INT8, both scales, each from the
+// committed plus k: its keys, values and any quantization parameters, each from the
 // bytes before the commit (lane 1's rows 2, 3 and 7 move to 1, 2 and 3,
 // where row 3's target is row 2's source; lane 5's row 15 moves to 1 across a
 // page; lane 6's every other row moves; lane 7's rows 13 and 14 move to 2 and
@@ -3474,20 +3477,18 @@ void checkKernels(metal::MetalBackend &backend) {
         checkNvfp4Store(backend, geometry.queryHeads, geometry.layout(format));
         checkNvfp4MatchesBf16(backend, geometry.queryHeads, geometry.layout(format));
       }
-  // Every format's commit of the pages it stores: NVFP4's of token-major
-  // values alone.
-  for (const kv::FormatFacts &facts : kv::kFormatFacts)
-    for (const kv::Layout layout :
-         {kv::Layout{.attentionLayers = 1, .kvHeads = 4, .headDimension = 256},
-          kv::Layout{.attentionLayers = 1, .kvHeads = 2, .headDimension = 256},
-          kv::Layout{.attentionLayers = 1, .kvHeads = 4, .headDimension = 128},
-          kv::Layout{.attentionLayers = 1, .kvHeads = 2, .headDimension = 128},
-          kv::Layout{.attentionLayers = 1, .kvHeads = 2, .headDimension = 256, .valuesTokenMajor = true,
-                     .reads = kv::Reads::SelectedBlocks}}) {
-      kv::Layout formatted = layout;
-      formatted.format = facts.format;
-      if (formatted.valid()) checkPathCommit(backend, formatted);
+  // The accepted path moves once per distinct page geometry, including
+  // the 128-wide heads of the families with windowed attention.
+  std::set<std::tuple<uint32_t, uint32_t, bool, kv::Format>> checked;
+  model::forEachFamily([&](const auto &family) {
+    if (!family.relativeAttention().empty()) return;
+    for (const kv::FormatFacts &facts : kv::kFormatFacts) {
+      if (!(family.kvFormats & kv::formatBit(facts.format))) continue;
+      const kv::Layout layout = test::attentionGeometry(family).layout(facts.format);
+      if (checked.emplace(layout.kvHeads, layout.headDimension, layout.valuesTokenMajor, layout.format).second)
+        checkPathCommit(backend, layout);
     }
+  });
   ropeExtents(backend);
   ropeRangeMatchesPositions(backend);
   ropeTargetScaling(backend);
