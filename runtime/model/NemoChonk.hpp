@@ -104,6 +104,10 @@ public:
   ~NemoChonk();
   void preparePipelines();
   WeightMemory &weightMemory() noexcept;
+  void setKvMemory(WeightMemory *kv) noexcept;
+  void releaseKvHistory();
+  void restoreKvHistory(const metal::AllocationAdmission &admit);
+  [[nodiscard]] bool kvHistoryReleased() const noexcept;
   [[nodiscard]] std::span<ElasticPool *const> pools() noexcept;
   [[nodiscard]] std::optional<ExpertStoreStats> expertStoreStats() const;
   [[nodiscard]] bool streamsExperts() const noexcept;

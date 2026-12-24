@@ -1,8 +1,11 @@
 #include "TestBuffers.hpp"
 #include "TestChecks.hpp"
+#include "engine/Cache.hpp"
+#include "engine/KvPool.hpp"
 #include "metal/Allocation.hpp"
 #include "metal/abi/LatentExperts.h"
 #include "Bfloat16.hpp"
+#include "model/DFlashDraft.hpp"
 #include "model/LatentExpertStore.hpp"
 #include "model/NemoChonk.hpp"
 #include "model/ResidentDecoder.hpp"
@@ -1464,7 +1467,10 @@ void streamedExperts(MetalBackend &backend) {
     splash::model::LatentExpertStore cachedStore(backend, layerSources, owner, std::move(cachedOpts));
     require(cachedStore.fileCacheEnabled(), "opt-in fileCache should enable decode file caching");
   }
+  const uint64_t beforeStore = backend.memoryStats().allocatedBytes;
   splash::model::LatentExpertStore store(backend, std::move(layerSources), owner, std::move(opts));
+  const uint64_t liveWithFloor = backend.memoryStats().allocatedBytes;
+  require(liveWithFloor > beforeStore, "LatentExpertStore allocated no Metal memory");
   require(!store.fileCacheEnabled(), "LatentExpertStore fileCache must default to off");
 
   auto runStreamed = [&](uint32_t layer, uint32_t rows, bool isPrefill, const MetalBuffer &biasBuf,
@@ -1544,13 +1550,32 @@ void streamedExperts(MetalBackend &backend) {
   runStreamed(1, 131, true, biasAll, refL1R131All, "ARC eviction layer-1 parity failed");
   runStreamed(0, 4, false, wBase.bias, refL0R4, "post-eviction layer-0 reload parity failed");
 
-  // E. WeightMemory release() / restore() lifecycle.
+  // E. WeightMemory release() / restore() lifecycle (including slotTables and refused restore).
   store.release();
   require(store.released() && store.stats().liveBytes == 0 && store.stats().chunks == 0 && store.liveChunks()->empty(),
           "store release did not clear live memory");
+  require(backend.memoryStats().allocatedBytes == beforeStore,
+          "store release left Metal buffers (such as slotTables) allocated");
+  store.release();
+  require(store.released() && backend.memoryStats().allocatedBytes == beforeStore,
+          "idempotent second store release changed state or leaked memory");
+  {
+    const auto rejectBudget = [](uint64_t, const std::function<void()> &) -> AllocationResult {
+      return AllocationFailure::EngineBudget;
+    };
+    bool refused = false;
+    try {
+      static_cast<void>(store.restore(rejectBudget));
+    } catch (const MetalAllocationError &e) {
+      refused = e.failure() == AllocationFailure::EngineBudget;
+    }
+    require(refused && store.released() && backend.memoryStats().allocatedBytes == beforeStore,
+            "refused store restore leaked memory or cleared released state");
+  }
   require(store.restore(splash::metal::admittedWithin), "store restore failed");
-  require(!store.released() && store.stats().chunks == 1 && store.stats().slots == 512 && store.stats().resident == 0,
-          "store restore stats mismatch");
+  require(!store.released() && store.stats().chunks == 1 && store.stats().slots == 512 && store.stats().resident == 0 &&
+              backend.memoryStats().allocatedBytes == liveWithFloor,
+          "store restore stats or memory mismatch");
   runStreamed(0, 4, false, wBase.bias, refL0R4, "post-restore layer-0 reload parity failed");
 
   // F. GGUF GGML_TYPE_MXFP4 packing + LatentExpertStore GGUF streaming parity.
@@ -2122,6 +2147,100 @@ void verifyThinkingBudget(MetalBackend &backend, const std::filesystem::path &di
     decoder.end(100);
     decoder.releaseExtent(0);
   }
+
+  // Full ResidentDecoder + KvPool + Cache idle release must free 100% of
+  // decoder Metal allocations and cleanly restore prefill/decode/MTP.
+  {
+    const uint64_t beforeFull = backend.memoryStats().allocatedBytes;
+    ResidentDecoder fullDec(backend, directory, 256, 0, 1, true, {floor, floor});
+    splash::engine::KvPool pool(fullDec, fullDec.pageCount());
+    splash::engine::Cache cache(pool, nullptr, {});
+    struct LocalKvMemory final : splash::model::WeightMemory {
+      splash::engine::KvPool &pool;
+      splash::engine::Cache &cache;
+      LocalKvMemory(splash::engine::KvPool &p, splash::engine::Cache &c) noexcept : pool(p), cache(c) {}
+      [[nodiscard]] bool released() const noexcept override {
+        return pool.allocatedExtents(splash::kv::PageForm::Full) == 0;
+      }
+      void release() override {
+        cache.setWantedChains({});
+        const uint64_t targetBytes = pool.allocatedBytes();
+        if (!targetBytes) return;
+        splash::engine::VictimQuery query;
+        query.need.bytes = targetBytes;
+        query.lackingBytes = targetBytes;
+        query.rights.units = true;
+        query.rights.inUse = true;
+        query.rights.certainReuse = splash::engine::TakeRights::CertainReuse::All;
+        query.rights.reserves = splash::engine::TakeRights::Reserves::NextExtent;
+        while (const auto victim = cache.peek(query, nullptr)) {
+          if (!cache.take(query, *victim).gave()) break;
+        }
+        static_cast<void>(cache.releaseEmptyExtents(false));
+      }
+      [[nodiscard]] bool restore(const AllocationAdmission &) override {
+        const AllocationResult restored = pool.fillRunway(splash::kv::PageForm::Full);
+        if (!restored) throw MetalAllocationError("unable to restore KV history", restored.failure);
+        return true;
+      }
+    } kvMem(pool, cache);
+    fullDec.setKvMemory(&kvMem);
+
+    std::vector<uint32_t> p40(40u);
+    for (uint32_t i = 0; i < 40u; ++i) p40[i] = 1024u + (i * 19u) % 2000u;
+    auto runGreedy = [&](uint64_t id) {
+      cache.beginRequest(id);
+      require(cache.ensureTokens(id, p40.size() + 4u).granted(), "full idle-release ensureTokens failed");
+      const auto table = cache.cutPageTable(id);
+      splash::ModelRequest req{};
+      req.id = id;
+      req.prompt = p40;
+      req.maxNewTokens = 4;
+      req.flags = splash::RequestIgnoreEndOfSequence;
+      require(fullDec.begin(req).granted(), "full idle-release begin failed");
+      splash::ModelBatchItem item{};
+      item.requestId = id;
+      item.pageTable = table.pages;
+      item.inputTokens = p40;
+      item.tokenCount = static_cast<uint32_t>(p40.size());
+      splash::BatchPlan p{};
+      p.kind = splash::WorkKind::Prefill;
+      static_cast<void>(fullDec.submit(p, {&item, 1}, {})->wait());
+      static_cast<void>(cache.publishCommittedBlocks(id, p40, 32u, {}));
+      const auto snap = fullDec.snapshot(id);
+      if (snap) cache.publishCompositeState(cache.blockAt(id, 32u), snap, false);
+      item.logicalPosition = static_cast<uint32_t>(p40.size());
+      item.inputTokens = {};
+      item.tokenCount = 1;
+      p.kind = splash::WorkKind::Decode;
+      const auto decRes = fullDec.submit(p, {&item, 1}, {})->wait();
+      require(decRes.size() == 1 && decRes[0].failure.empty() && !decRes[0].outputTokens.empty(),
+              "full idle-release decode failed");
+      fullDec.end(id);
+      cache.endRequest(id);
+      return decRes[0].outputTokens;
+    };
+
+    const auto expectedTokens = runGreedy(201);
+    require(cache.snapshot().pool.pagesPrefix > 0 && cache.snapshot().stateCache.entries > 0,
+            "full idle-release test did not populate cache");
+
+    fullDec.weightMemory().release();
+    require(fullDec.weightMemory().released() && pool.allocatedExtents(splash::kv::PageForm::Full) == 0 &&
+                cache.snapshot().pool.pagesPrefix == 0 && cache.snapshot().stateCache.entries == 0,
+            "full idle-release did not drain KV pool and cache");
+    require(backend.memoryStats().allocatedBytes == beforeFull,
+            "full ResidentDecoder idle release leaked Metal memory");
+
+    while (!fullDec.weightMemory().restore(splash::metal::admittedWithin)) {
+      while (fullDec.weightMemory().writing()) std::this_thread::yield();
+    }
+    require(!fullDec.weightMemory().released() && pool.allocatedExtents(splash::kv::PageForm::Full) == 1,
+            "full ResidentDecoder restore did not recover KV extent");
+    require(cache.lookup(p40, {}).kvBoundary == 0, "stale prefix hit survived full idle release");
+    require(runGreedy(202) == expectedTokens, "post-restore greedy decode diverged after full idle release");
+    fullDec.setKvMemory(nullptr);
+  }
 }
 
 // Verify external DFlash2 draft model wired into ResidentDecoder:
@@ -2685,6 +2804,213 @@ void sizingAndStepScratch(MetalBackend &backend) {
     for (const uint32_t rows : NemoChonk::dflashPrefillWarmupRows(backend.capabilities(), 2048u))
       for (const auto &p : projections) hostPlans.draftLinear().addProjection(hostWarm, dummy, p, dummy, rows, scratch);
     backend.preparePipelines(hostWarm.dispatches());
+  }
+
+  // DFlashDraftRing base buffer and DFlashContextWindow buffer must release
+  // and restore cleanly through StepScratch while keeping ring layer views valid.
+  {
+    auto tracker = std::make_shared<splash::model::StateAllocationTracker>();
+    const splash::model::DraftStateLayout layout{2u, 4u, 64u, 256u};
+    const uint64_t beforeDraft = backend.memoryStats().allocatedBytes;
+    splash::model::DFlashDraftRing ring(backend, tracker, layout, "test dflash ring");
+    splash::model::DFlashContextWindow window(backend, tracker, layout, "test dflash window");
+    const uint64_t withDraft = backend.memoryStats().allocatedBytes;
+    require(withDraft > beforeDraft &&
+                ring.base().allocatedBytes() + window.buffer().allocatedBytes() == withDraft - beforeDraft,
+            "DFlashDraftRing/DFlashContextWindow base buffers missed an allocation");
+    std::memset(ring.layers()[0].keys.contents(), 0x5A, ring.layers()[0].keys.sizeBytes());
+    std::memset(window.buffer().contents(), 0xA5, window.buffer().sizeBytes());
+
+    splash::model::StepScratch draftScratch(
+        backend, {ring.base(), window.buffer()}, [&] {
+          std::memset(ring.base().contents(), 0, ring.base().sizeBytes());
+          std::memset(window.buffer().contents(), 0, window.buffer().sizeBytes());
+        });
+    draftScratch.release();
+    require(draftScratch.released() && backend.memoryStats().allocatedBytes == beforeDraft &&
+                ring.base().contents() == nullptr && ring.layers()[0].keys.contents() == nullptr &&
+                window.buffer().contents() == nullptr,
+            "StepScratch release did not free DFlash ring and context window");
+    require(draftScratch.restore(splash::metal::admittedWithin), "DFlash StepScratch restore failed");
+    require(!draftScratch.released() && backend.memoryStats().allocatedBytes == withDraft &&
+                ring.layers()[0].keys.contents() != nullptr && ring.layers()[1].values.contents() != nullptr &&
+                window.buffer().contents() != nullptr,
+            "DFlash StepScratch restore did not recover ring views or context window");
+    const auto *ringBytes = static_cast<const uint8_t *>(ring.layers()[0].keys.contents());
+    const auto *winBytes = static_cast<const uint8_t *>(window.buffer().contents());
+    require(ringBytes[0] == 0 && winBytes[0] == 0, "DFlash StepScratch restore did not re-zero buffers");
+  }
+
+  // Single-extent KvPool + Cache idle drain/restore lifecycle (matches ResidentKvMemory
+  // in serveResident): drains wanted chains, branching KV blocks, CPU/Metal cached
+  // states, and extent 0 to 0 Metal bytes; survives refused restore; restores cleanly.
+  {
+    class MetalSingleExtentStorage final : public splash::kv::ExtentStorage {
+    public:
+      MetalSingleExtentStorage(MetalBackend &b, uint32_t pages)
+          : backend_(b), pages_(pages), admit_(splash::metal::admittedWithin) {
+        const uint64_t positions = uint64_t{pages_} * splash::kv::kPageTokens;
+        buffers_ = {
+            sharedBuffer(backend_, positions * 128u), sharedBuffer(backend_, positions * 4u),
+            sharedBuffer(backend_, positions * 128u), sharedBuffer(backend_, positions * 4u),
+            sharedBuffer(backend_, positions * 64u),  sharedBuffer(backend_, positions),
+        };
+        uint64_t total = 0;
+        for (const MetalBuffer &buf : buffers_) total += buf.allocatedBytes();
+        bytesPerPage_ = total / pages_;
+      }
+
+      uint32_t pageCount() const noexcept override { return pages_; }
+      uint64_t bytesPerPage(splash::kv::PageForm form) const noexcept override {
+        return form == splash::kv::PageForm::Full ? bytesPerPage_ : 0;
+      }
+      uint32_t extentPages() const noexcept override { return pages_; }
+
+      AllocationResult allocateExtent(uint32_t extent, splash::kv::PageForm form) override {
+        if (extent || allocated_ || form != splash::kv::PageForm::Full)
+          throw std::logic_error("invalid single extent");
+        if (released_) {
+          try {
+            backend_.restoreMemory(buffers_, admit_, "test KV history");
+          } catch (const MetalAllocationError &e) {
+            return e.failure();
+          }
+          released_ = false;
+        }
+        allocated_ = true;
+        return {};
+      }
+
+      void releaseExtent(uint32_t extent) override {
+        if (extent || !allocated_) throw std::logic_error("invalid single extent release");
+        for (const MetalBuffer &buf : buffers_) backend_.releaseMemory(buf);
+        released_ = true;
+        allocated_ = false;
+      }
+
+      void copyPages(std::span<const splash::kv::PageCopy>) override {
+        if (released_) throw std::logic_error("copyPages on released KV history");
+      }
+      void clearPages(std::span<const uint32_t>) override {
+        if (released_) throw std::logic_error("clearPages on released KV history");
+      }
+
+      [[nodiscard]] bool released() const noexcept { return released_; }
+      void setAdmission(AllocationAdmission admit) { admit_ = std::move(admit); }
+
+    private:
+      MetalBackend &backend_;
+      uint32_t pages_;
+      uint64_t bytesPerPage_ = 0;
+      bool allocated_ = false;
+      bool released_ = false;
+      AllocationAdmission admit_;
+      std::vector<MetalBuffer> buffers_;
+    };
+
+    struct TestCachedState final : splash::CompositeState {
+      uint64_t byteSize = 0;
+      MetalBuffer gpuBuf;
+      explicit TestCachedState(uint64_t size) : byteSize(size) {}
+      explicit TestCachedState(MetalBuffer buf) : byteSize(buf.allocatedBytes()), gpuBuf(std::move(buf)) {}
+      [[nodiscard]] uint64_t bytes() const noexcept override { return byteSize; }
+    };
+
+    const uint64_t beforeKv = backend.memoryStats().allocatedBytes;
+    MetalSingleExtentStorage storage(backend, 16u);
+    const uint64_t withKv = backend.memoryStats().allocatedBytes;
+    require(withKv > beforeKv, "MetalSingleExtentStorage allocated no Metal buffers");
+    splash::engine::KvPool pool(storage, storage.pageCount());
+    splash::engine::Cache cache(pool, nullptr, {});
+
+    auto drainKv = [&] {
+      cache.setWantedChains({});
+      const uint64_t targetBytes = pool.allocatedBytes();
+      if (!targetBytes) return;
+      splash::engine::VictimQuery query;
+      query.need.bytes = targetBytes;
+      query.lackingBytes = targetBytes;
+      query.rights.units = true;
+      query.rights.inUse = true;
+      query.rights.certainReuse = splash::engine::TakeRights::CertainReuse::All;
+      query.rights.reserves = splash::engine::TakeRights::Reserves::NextExtent;
+      while (const auto victim = cache.peek(query, nullptr)) {
+        if (!cache.take(query, *victim).gave()) break;
+      }
+      static_cast<void>(cache.releaseEmptyExtents(false));
+    };
+
+    // 1. Draining an already-empty single extent frees extent 0 immediately.
+    drainKv();
+    require(pool.allocatedExtents(splash::kv::PageForm::Full) == 0 && pool.allocatedBytes() == 0 &&
+                storage.released() && backend.memoryStats().allocatedBytes == beforeKv,
+            "empty single-extent idle drain did not release Metal KV buffers");
+    drainKv();
+    require(storage.released() && backend.memoryStats().allocatedBytes == beforeKv,
+            "second empty single-extent drain was not idempotent");
+    require(bool(pool.fillRunway(splash::kv::PageForm::Full)) &&
+                pool.allocatedExtents(splash::kv::PageForm::Full) == 1 && !storage.released() &&
+                backend.memoryStats().allocatedBytes == withKv,
+            "single-extent fillRunway restore after empty drain failed");
+
+    // 2. Populate branching prefix blocks, checkpoint + ordinary CPU/Metal states, and wanted chains.
+    std::vector<uint32_t> promptA(65u), promptB(65u);
+    for (uint32_t i = 0; i < 65u; ++i) {
+      promptA[i] = 100u + i;
+      promptB[i] = i < 32u ? (100u + i) : (500u + i);
+    }
+    cache.beginRequest(1);
+    require(cache.ensureTokens(1, 65u).granted(), "cache ensureTokens req 1 failed");
+    static_cast<void>(cache.publishCommittedBlocks(1, promptA, 64u, {}));
+    const uint64_t a32 = cache.blockAt(1, 32u);
+    const uint64_t a64 = cache.blockAt(1, 64u);
+    cache.publishCompositeState(a32, std::make_shared<TestCachedState>(4096u), true);
+    cache.publishCompositeState(a64, std::make_shared<TestCachedState>(sharedBuffer(backend, 65536u)), false);
+    const auto chainA = cache.chainBlocks(a64);
+    cache.setWantedChains({chainA});
+    cache.endRequest(1);
+
+    cache.beginRequest(2);
+    require(cache.ensureTokens(2, 65u).granted(), "cache ensureTokens req 2 failed");
+    static_cast<void>(cache.publishCommittedBlocks(2, promptB, 64u, {}));
+    cache.publishCompositeState(cache.blockAt(2, 64u), std::make_shared<TestCachedState>(4096u), false);
+    cache.endRequest(2);
+
+    require(cache.snapshot().pool.pagesPrefix == 3u && cache.snapshot().stateCache.entries == 3u &&
+                backend.memoryStats().allocatedBytes > withKv && cache.lookup(promptA, {}).kvBoundary == 64u,
+            "single-extent cache setup did not retain prefix blocks and states");
+
+    // Drain everything: wanted chains, branching KV blocks, CPU + Metal states, and extent 0.
+    drainKv();
+    require(pool.allocatedExtents(splash::kv::PageForm::Full) == 0 && pool.allocatedBytes() == 0 &&
+                cache.snapshot().pool.pagesPrefix == 0 && cache.snapshot().stateCache.entries == 0 &&
+                storage.released() && backend.memoryStats().allocatedBytes == beforeKv,
+            "single-extent idle drain leaked KV blocks, cached states, or Metal memory");
+
+    // 3. Refused restore leaves extent released and 0 bytes leaked; subsequent admitted restore succeeds.
+    storage.setAdmission([](uint64_t, const std::function<void()> &) -> AllocationResult {
+      return AllocationFailure::EngineBudget;
+    });
+    const AllocationResult refused = pool.fillRunway(splash::kv::PageForm::Full);
+    require(!refused && refused.failure == AllocationFailure::EngineBudget &&
+                pool.allocatedExtents(splash::kv::PageForm::Full) == 0 && storage.released() &&
+                backend.memoryStats().allocatedBytes == beforeKv,
+            "refused single-extent KV restore leaked memory or marked extent allocated");
+
+    storage.setAdmission(splash::metal::admittedWithin);
+    require(bool(pool.fillRunway(splash::kv::PageForm::Full)) &&
+                pool.allocatedExtents(splash::kv::PageForm::Full) == 1 && !storage.released() &&
+                backend.memoryStats().allocatedBytes == withKv,
+            "admitted single-extent KV restore failed after refusal");
+    require(cache.lookup(promptA, {}).kvBoundary == 0 && cache.lookup(promptB, {}).kvBoundary == 0,
+            "stale prefix cache entry survived single-extent KV drain");
+
+    // Confirm a new request runs cleanly on the restored extent.
+    cache.beginRequest(3);
+    require(cache.ensureTokens(3, 65u).granted(), "post-restore ensureTokens failed");
+    static_cast<void>(cache.publishCommittedBlocks(3, promptA, 64u, {}));
+    cache.endRequest(3);
+    require(cache.lookup(promptA, {}).kvBoundary == 64u, "post-restore prefix caching failed");
   }
 }
 

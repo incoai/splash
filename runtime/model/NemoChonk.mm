@@ -1326,18 +1326,23 @@ private:
 };
 
 // Coordinates idle release/restore across trunk WeightImages, step scratch,
-// and streamed experts (same order as engine::ReleasableMemory: images ->
-// step scratch -> streamed expert floor).
+// KV history, and streamed experts (images -> step scratch -> KV history ->
+// streamed expert floor). Restoring KV history before the streamed expert
+// floor keeps elastic expert growth from taking the KV budget first.
 class NemoWeightMemory final : public WeightMemory {
 public:
   NemoWeightMemory(WeightImages &storage, WeightMemory *scratch, std::shared_ptr<LatentExpertStore> store) noexcept
       : storage_(storage), scratch_(scratch), store_(std::move(store)) {}
 
+  void setKvMemory(WeightMemory *kv) noexcept { kv_ = kv; }
+
   [[nodiscard]] bool released() const noexcept override {
-    return storage_.released() || (scratch_ && scratch_->released()) || (store_ && store_->released());
+    return storage_.released() || (scratch_ && scratch_->released()) || (kv_ && kv_->released()) ||
+           (store_ && store_->released());
   }
   void release() override {
     if (store_) store_->release();
+    if (kv_) kv_->release();
     if (scratch_) scratch_->release();
     storage_.release();
   }
@@ -1348,6 +1353,10 @@ public:
     }
     if (scratch_ && scratch_->released()) {
       if (!scratch_->restore(admit)) return false;
+      return !released();
+    }
+    if (kv_ && kv_->released()) {
+      if (!kv_->restore(admit)) return false;
       return !released();
     }
     if (store_ && store_->released()) return store_->restore(admit);
@@ -1361,6 +1370,7 @@ public:
 private:
   WeightImages &storage_;
   WeightMemory *scratch_ = nullptr;
+  WeightMemory *kv_ = nullptr;
   std::shared_ptr<LatentExpertStore> store_;
 };
 
@@ -1710,6 +1720,7 @@ struct NemoChonk::Impl final {
   std::unique_ptr<ops::Pixtral> encoder;
   std::vector<Lane> lanes;
   std::vector<ops::SparseHistory> history;
+  bool kvHistoryReleased = false;
   MetalBuffer prevReadouts, batchReadout, targetIds, anchorIds, draftIds, draftHidden;
   MetalBuffer draftRowParams, packVerifyMeta, packCacheMeta, gatherIndices;
   MetalBuffer mtpCacheTokens, mtpCacheHidden;
@@ -2105,20 +2116,12 @@ struct NemoChonk::Impl final {
       proxyHead.scales = shared(backend, proxyScaleBytes, "proxy draft scales");
       proxyHead.dv2v = shared(backend, uint64_t{TEXT_PROXY_TOTAL_ROWS} * 4u, "proxy draft vocab");
       proxyHead.capacityRows = TEXT_PROXY_TOTAL_ROWS;
-      proxyHead.activeRows = TEXT_PROXY_BASE_ROWS;
-      auto *dvPtr = static_cast<uint32_t *>(proxyHead.dv2v.contents());
-      std::fill_n(dvPtr, TEXT_PROXY_TOTAL_ROWS, UINT32_MAX);
       proxyPackPairs = shared(backend, uint64_t{TEXT_PROXY_CTX_ROWS} * 8u, "proxy pack pairs");
       proxySampleDist =
           shared(backend, uint64_t{predictionDepth} * numLanes * sizeof(TextProxySampleDist), "proxy sample dist");
       proxyInSub.assign(vocabulary, 0u);
-      std::fill_n(proxyInSub.begin(), TEXT_PROXY_BASE_ROWS, uint8_t{1});
-      proxyCtxToks.fill(UINT32_MAX);
-      proxyDirty.fill(0u);
       proxyDirtySlots.reserve(TEXT_PROXY_CTX_ROWS);
-      CommandGraph initGraph(8);
-      text.packProxyRows(initGraph, weights.output, proxyHead, proxyPackPairs, TEXT_PROXY_BASE_ROWS, true, 0u);
-      static_cast<void>(backend.submitCommandAsync(initGraph.command()).wait());
+      initProxyHead();
     }
     filterRowParams = shared(backend, uint64_t{maxVerifyTotal} * sizeof(TextLogitsFilterRow), "verify filter rows");
     filterSummaries = shared(backend, uint64_t{maxVerifyTotal} * sizeof(TextLogitsSummary), "verify filter summaries");
@@ -2153,8 +2156,8 @@ struct NemoChonk::Impl final {
     }
 
     const uint64_t positions = uint64_t{poolPages} * kv::kPageTokens;
-    // Keep KV history outside WeightImages so cached prefix pages survive
-    // idle weight release and restore intact alongside KvCache / StateCache.
+    // Keep KV history outside WeightImages so its lifetime follows the KV
+    // pool extent (released via ResidentDecoder::releaseExtent when idle).
     auto cache = [&](const char *name, uint64_t size) {
       return shared(backend, size, name);
     };
@@ -2175,9 +2178,8 @@ struct NemoChonk::Impl final {
                          cache("predictor index scales", positions)});
     }
 
-    // Collect every step-only base buffer (excluding aliases/views and
-    // cross-request KV history) so idle / POST /v1/memory/release frees
-    // workspace scratch alongside WeightImages while keeping cached prefixes.
+    // Collect every non-KV base buffer (excluding aliases/views) so idle and
+    // POST /v1/memory/release free all workspace scratch alongside WeightImages.
     std::vector<MetalBuffer> scratchBuffers;
     auto addScratch = [&](const MetalBuffer &b) {
       if (b) scratchBuffers.push_back(b);
@@ -2187,9 +2189,10 @@ struct NemoChonk::Impl final {
     if (encoder)
       for (const MetalBuffer &b : encoder->scratchBuffers()) addScratch(b);
     for (const MetalBuffer &b :
-         {batchReadout, targetIds, anchorIds, draftIds, draftHidden, draftRowParams, packVerifyMeta, packCacheMeta,
-          gatherIndices, mtpCacheTokens, batchGreedyIds, verifyRowMasks, batchLogits, filterRowParams, filterSummaries,
-          filterTgSums, filterCandidates, proxyPackPairs, proxySampleDist})
+         {prevReadouts, batchReadout, targetIds, anchorIds, draftIds, draftHidden, draftRowParams, packVerifyMeta,
+          packCacheMeta, gatherIndices, mtpCacheTokens, batchGreedyIds, verifyRowMasks, batchLogits, filterRowParams,
+          filterSummaries, filterTgSums, filterCandidates, proxyHead.codes, proxyHead.scales, proxyHead.dv2v,
+          proxyPackPairs, proxySampleDist})
       addScratch(b);
     if (hasExternalDraft) {
       auto addLinearScratch = [&](const ops::LinearScratch &s) {
@@ -2218,7 +2221,10 @@ struct NemoChonk::Impl final {
         addScratch(b);
     }
     for (const auto &lane : lanes) {
+      addScratch(lane.pages);
       addScratch(lane.logits);
+      if (lane.draftRing) addScratch(lane.draftRing->base());
+      if (lane.draftWindow) addScratch(lane.draftWindow->buffer());
       addScratch(lane.pendingContextHidden);
       for (const auto &s : lane.states) {
         for (const auto &h : s.history) addScratch(h);
@@ -2228,6 +2234,13 @@ struct NemoChonk::Impl final {
     stepScratch = std::make_unique<StepScratch>(backend, std::move(scratchBuffers), [this] {
       text.initializeConstants();
       if (encoder) encoder->initializeConstants();
+      std::memset(prevReadouts.contents(), 0, prevReadouts.sizeBytes());
+      initProxyHead();
+      const uint32_t perLanePages = pageCount(context);
+      for (const auto &lane : lanes) {
+        auto *pageIds = static_cast<uint32_t *>(lane.pages.contents());
+        for (uint32_t i = 0; i < perLanePages; ++i) pageIds[i] = i;
+      }
       if (hasExternalDraft) {
         auto zeroLinear = [](const ops::LinearScratch &s) {
           for (const MetalBuffer &b : {s.input, s.sums, s.partials, s.counters, s.rotated, s.loraDown, s.loraRows})
@@ -2238,10 +2251,55 @@ struct NemoChonk::Impl final {
         auto *invPtr = static_cast<float *>(dflashInvFreq.contents());
         for (uint32_t dim = 0; dim < SPLASH_DRAFT_ROPE_PAIRS; ++dim)
           invPtr[dim] = std::pow(dflashLayout.rotaryTheta, -static_cast<float>(dim) / SPLASH_DRAFT_ROPE_PAIRS);
+        for (const auto &lane : lanes) {
+          std::memset(lane.draftRing->base().contents(), 0, lane.draftRing->base().sizeBytes());
+          std::memset(lane.draftWindow->buffer().contents(), 0, lane.draftWindow->buffer().sizeBytes());
+        }
       }
       for (uint32_t l = 0; l < numLanes; ++l) resetLane(l);
     });
     weightMem = std::make_unique<NemoWeightMemory>(storage, stepScratch.get(), expertStore);
+  }
+
+  void initProxyHead() {
+    if (!hasPredictor) return;
+    proxyHead.activeRows = TEXT_PROXY_BASE_ROWS;
+    auto *dvPtr = static_cast<uint32_t *>(proxyHead.dv2v.contents());
+    std::fill_n(dvPtr, TEXT_PROXY_TOTAL_ROWS, UINT32_MAX);
+    std::fill(proxyInSub.begin(), proxyInSub.end(), uint8_t{0});
+    std::fill_n(proxyInSub.begin(), TEXT_PROXY_BASE_ROWS, uint8_t{1});
+    proxyCtxToks.fill(UINT32_MAX);
+    proxyDirty.fill(0u);
+    proxyDirtySlots.clear();
+    proxyCtxCursor = 0;
+    CommandGraph initGraph(8);
+    text.packProxyRows(initGraph, weights.output, proxyHead, proxyPackPairs, TEXT_PROXY_BASE_ROWS, true, 0u);
+    static_cast<void>(backend.submitCommandAsync(initGraph.command()).wait());
+  }
+
+  void releaseKvHistory() {
+    if (kvHistoryReleased) return;
+    for (const auto &layer : history) {
+      for (const MetalBuffer &buffer :
+           {layer.keys, layer.keyScales, layer.values, layer.valueScales, layer.index, layer.indexScales}) {
+        if (buffer) backend.releaseMemory(buffer);
+      }
+    }
+    kvHistoryReleased = true;
+  }
+
+  void restoreKvHistory(const metal::AllocationAdmission &admit) {
+    if (!kvHistoryReleased) return;
+    std::vector<MetalBuffer> buffers;
+    buffers.reserve(history.size() * 6u);
+    for (const auto &layer : history) {
+      for (const MetalBuffer &buffer :
+           {layer.keys, layer.keyScales, layer.values, layer.valueScales, layer.index, layer.indexScales}) {
+        if (buffer) buffers.push_back(buffer);
+      }
+    }
+    backend.restoreMemory(buffers, admit, "the KV history");
+    kvHistoryReleased = false;
   }
 
   Lane &laneAt(uint32_t index) {
@@ -3553,6 +3611,10 @@ std::vector<uint32_t> NemoChonk::dflashPrefillWarmupRows(const DeviceCapabilitie
 }
 void NemoChonk::preparePipelines() { impl_->preparePipelines(); }
 WeightMemory &NemoChonk::weightMemory() noexcept { return *impl_->weightMem; }
+void NemoChonk::setKvMemory(WeightMemory *kv) noexcept { impl_->weightMem->setKvMemory(kv); }
+void NemoChonk::releaseKvHistory() { impl_->releaseKvHistory(); }
+void NemoChonk::restoreKvHistory(const metal::AllocationAdmission &admit) { impl_->restoreKvHistory(admit); }
+bool NemoChonk::kvHistoryReleased() const noexcept { return impl_->kvHistoryReleased; }
 std::span<ElasticPool *const> NemoChonk::pools() noexcept { return impl_->elasticPools; }
 std::optional<ExpertStoreStats> NemoChonk::expertStoreStats() const {
   if (!impl_->expertStore) return std::nullopt;
@@ -3836,6 +3898,7 @@ void NemoChonk::restoreState(uint32_t laneIndex, uint32_t boundary, std::span<co
 }
 
 void NemoChonk::copyPage(uint32_t from, uint32_t to) {
+  if (impl_->kvHistoryReleased) throw std::logic_error("NemoChonk KV history is released");
   if (std::max(from, to) >= impl_->poolPages) throw std::out_of_range("NemoChonk cache page");
   for (auto &layer : impl_->history)
     for (const auto &buffer :
@@ -3848,6 +3911,7 @@ void NemoChonk::copyPage(uint32_t from, uint32_t to) {
 }
 
 void NemoChonk::clearPage(uint32_t page) {
+  if (impl_->kvHistoryReleased) throw std::logic_error("NemoChonk KV history is released");
   if (page >= impl_->poolPages) throw std::out_of_range("NemoChonk cache page");
   for (auto &layer : impl_->history)
     for (const auto &buffer :

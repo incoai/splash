@@ -41,12 +41,14 @@ public:
   DFlashDraftRing(const DFlashDraftRing &) = delete;
   DFlashDraftRing &operator=(const DFlashDraftRing &) = delete;
 
+  [[nodiscard]] const metal::MetalBuffer &base() const noexcept { return base_; }
   [[nodiscard]] const std::vector<DFlashDraftRingLayer> &layers() const noexcept {
     return layers_;
   }
 
 private:
   std::shared_ptr<StateAllocationTracker> tracker_;
+  metal::MetalBuffer base_;
   std::vector<DFlashDraftRingLayer> layers_;
   uint64_t actualAllocatedBytes_ = 0;
 };

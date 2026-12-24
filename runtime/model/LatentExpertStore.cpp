@@ -987,8 +987,7 @@ void LatentExpertStore::release() {
   for (auto &o : impl_->owners) o = {};
   impl_->residentCount = 0;
   impl_->residentCountAtomic.store(0, std::memory_order_relaxed);
-  for (auto &tbl : impl_->slotTables)
-    std::fill_n(static_cast<uint32_t *>(tbl.contents()), LATENT_EXPERTS, kInvalidSlot);
+  for (auto &tbl : impl_->slotTables) impl_->backend.releaseMemory(tbl);
   impl_->released = true;
   impl_->publishStatsLocked();
 }
@@ -996,12 +995,21 @@ void LatentExpertStore::release() {
 bool LatentExpertStore::restore(const metal::AllocationAdmission &admit) {
   const std::lock_guard lock(impl_->mutex);
   if (!impl_->released) return true;
+  const uint64_t tablesBytes = slotTableBytesFor(impl_->numLayers);
   const uint64_t floorArena = uint64_t{impl_->plan.floorSlots} * LATENT_EXPERT_SLOT_STRIDE;
   std::vector<metal::MetalBuffer> restored(impl_->plan.floorChunks);
-  const auto res = admit(floorArena, [&] {
-    for (uint32_t c = 0; c < impl_->plan.floorChunks; ++c) {
-      restored[c] = impl_->backend.allocateBuffer(uint64_t{impl_->plan.slotsPerChunk[c]} * LATENT_EXPERT_SLOT_STRIDE,
-                                                  metal::BufferStorage::Shared, "latent expert floor");
+  size_t restoredTables = 0;
+  const auto res = admit(tablesBytes + floorArena, [&] {
+    try {
+      for (; restoredTables < impl_->slotTables.size(); ++restoredTables)
+        impl_->backend.restoreMemory(impl_->slotTables[restoredTables]);
+      for (uint32_t c = 0; c < impl_->plan.floorChunks; ++c) {
+        restored[c] = impl_->backend.allocateBuffer(uint64_t{impl_->plan.slotsPerChunk[c]} * LATENT_EXPERT_SLOT_STRIDE,
+                                                    metal::BufferStorage::Shared, "latent expert floor");
+      }
+    } catch (...) {
+      while (restoredTables) impl_->backend.releaseMemory(impl_->slotTables[--restoredTables]);
+      throw;
     }
   });
   if (!res) throw metal::MetalAllocationError("latent expert floor restore", res.failure);

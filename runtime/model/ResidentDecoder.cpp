@@ -571,12 +571,14 @@ uint64_t ResidentDecoder::requiredBytes(uint32_t context, uint32_t lanes, bool q
 ResidentDecoder::ResidentDecoder(metal::MetalBackend &backend, const std::filesystem::path &directory, uint32_t context,
                                  uint32_t imagePatches, uint32_t lanes, bool quantizeTrunk,
                                  NemoExpertStreaming expertStreaming,
-                                 std::optional<std::filesystem::path> draftDirectory)
+                                 std::optional<std::filesystem::path> draftDirectory,
+                                 metal::AllocationAdmission admit)
     : lanes_(lanes),
       commandRows_(prefillCommandRows(context, expertStreaming.memoryBytes != 0)),
       pages_(NemoChonk::poolPageCount(context, lanes)),
       maxCachedStates_(std::max<uint32_t>(8u, lanes * 2u)),
       liveStates_(std::make_shared<std::atomic<uint32_t>>(0)),
+      admit_(std::move(admit)),
       model_(backend, directory, context, prefillChunkRows(context, expertStreaming.memoryBytes != 0), imagePatches,
              lanes, quantizeTrunk, expertStreaming, std::move(draftDirectory),
              prefillGroupChunks(context, expertStreaming.memoryBytes != 0)),
@@ -592,12 +594,20 @@ uint64_t ResidentDecoder::bytesPerPage(kv::PageForm form) const noexcept {
 
 metal::AllocationResult ResidentDecoder::allocateExtent(uint32_t extent, kv::PageForm form) {
   if (extent || allocated_ || form != kv::PageForm::Full) throw std::logic_error("invalid target extent");
+  if (model_.kvHistoryReleased()) {
+    try {
+      model_.restoreKvHistory(admit_);
+    } catch (const metal::MetalAllocationError &error) {
+      return error.failure();
+    }
+  }
   allocated_ = true;
   return {};
 }
 
 void ResidentDecoder::releaseExtent(uint32_t extent) {
   if (extent || !allocated_) throw std::logic_error("invalid target extent");
+  model_.releaseKvHistory();
   allocated_ = false;
 }
 

@@ -329,7 +329,7 @@ int serveResident(engine::RuntimeBootstrapConfig config, engine::FdTransport &tr
   const auto lanes = resources.lanes;
   core.maxImagePatches = std::filesystem::is_directory(resources.modelRoot / "vision") ? resources.maximumImagePatches : 0;
   core.imagePatchPixels = ResidentModel::imagePatchPixels;
-  metal::MetalBackend backend(resources.metallibPath);
+  metal::MetalBackend backend(resources.metallibPath.string(), resources.idleReleaseSeconds);
   const auto &device = backend.capabilities();
   const auto physical = device.physicalMemoryBytes;
   const auto limit = EngineMemoryPolicy::hardBudgetBytes(device.recommendedMaxWorkingSetBytes,
@@ -393,7 +393,7 @@ int serveResident(engine::RuntimeBootstrapConfig config, engine::FdTransport &tr
         ResidentModel::requiredBytes(context, lanes, q8Trunk, startupExpertBytes, externalDraft, core.maxImagePatches);
     const auto result = admit(bytes, [&] {
       target = std::make_unique<ResidentModel>(backend, resources.modelRoot / "target", context, core.maxImagePatches,
-                                               lanes, quantizeTrunk, expertStreaming, draftDir);
+                                               lanes, quantizeTrunk, expertStreaming, draftDir, admit);
     });
     if (!result)
       throw UsageError("resident target needs " + std::to_string(bytes >> 20) + " MiB: " +
@@ -403,6 +403,50 @@ int serveResident(engine::RuntimeBootstrapConfig config, engine::FdTransport &tr
   for (model::ElasticPool *elastic : target->pools()) governor.ledger().addPool(*elastic);
   KvPool pool(*target, target->pageCount());
   Cache cache(pool, nullptr, {});
+  class ResidentKvMemory final : public model::WeightMemory {
+  public:
+    ResidentKvMemory(KvPool &pool, Cache &cache) noexcept : pool_(pool), cache_(cache) {}
+
+    [[nodiscard]] bool released() const noexcept override {
+      return pool_.allocatedExtents(kv::PageForm::Full) == 0;
+    }
+
+    void release() override {
+      cache_.setWantedChains({});
+      const uint64_t targetBytes = pool_.allocatedBytes();
+      if (!targetBytes) return;
+      VictimQuery query;
+      query.need.bytes = targetBytes;
+      query.lackingBytes = targetBytes;
+      query.rights.units = true;
+      query.rights.inUse = true;
+      query.rights.certainReuse = TakeRights::CertainReuse::All;
+      query.rights.reserves = TakeRights::Reserves::NextExtent;
+      while (const auto victim = cache_.peek(query, nullptr)) {
+        if (!cache_.take(query, *victim).gave()) break;
+      }
+      static_cast<void>(cache_.releaseEmptyExtents(false));
+    }
+
+    [[nodiscard]] bool restore(const metal::AllocationAdmission &) override {
+      const metal::AllocationResult restored = pool_.fillRunway(kv::PageForm::Full);
+      if (!restored)
+        throw metal::MetalAllocationError(
+            "unable to restore KV history: " + std::string(metal::allocationFailureName(restored.failure)),
+            restored.failure);
+      return true;
+    }
+
+  private:
+    KvPool &pool_;
+    Cache &cache_;
+  };
+  ResidentKvMemory kvMemory(pool, cache);
+  target->setKvMemory(&kvMemory);
+  struct KvMemoryGuard final {
+    ResidentModel &target;
+    ~KvMemoryGuard() { target.setKvMemory(nullptr); }
+  } kvMemoryGuard{*target};
   core.prefillCheckpointTokens = 0;
   core.vocabularySize = ResidentModel::vocabulary;
   core.weights = WeightResidencyConfig{&target->weightMemory(), admit, resources.idleReleaseSeconds * 1000};

@@ -107,13 +107,13 @@ DFlashDraftRing::DFlashDraftRing(
   if (!tracker_)
     throw std::invalid_argument("draft state allocation tracker is empty");
   const uint64_t before = backend.memoryStats().allocatedBytes;
-  const metal::MetalBuffer base = backend.allocateBuffer(
+  base_ = backend.allocateBuffer(
       layout.ringBytes(), metal::BufferStorage::Shared, label);
   uint64_t cursor = 0;
   for (DFlashDraftRingLayer &layer : layers_) {
-    layer.keys = backend.view(base, cursor, layout.tensorBytes());
+    layer.keys = backend.view(base_, cursor, layout.tensorBytes());
     cursor += layout.tensorBytes();
-    layer.values = backend.view(base, cursor, layout.tensorBytes());
+    layer.values = backend.view(base_, cursor, layout.tensorBytes());
     cursor += layout.tensorBytes();
   }
   if (cursor != layout.ringBytes())

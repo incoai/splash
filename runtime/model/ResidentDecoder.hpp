@@ -33,7 +33,8 @@ public:
   ResidentDecoder(metal::MetalBackend &backend, const std::filesystem::path &directory, uint32_t context,
                   uint32_t imagePatches, uint32_t lanes = 1, bool quantizeTrunk = false,
                   NemoExpertStreaming expertStreaming = {},
-                  std::optional<std::filesystem::path> draftDirectory = std::nullopt);
+                  std::optional<std::filesystem::path> draftDirectory = std::nullopt,
+                  metal::AllocationAdmission admit = metal::admittedWithin);
   ~ResidentDecoder() override;
   [[nodiscard]] CommandLimits commandLimits() const noexcept override;
   [[nodiscard]] StateAdmission begin(const ModelRequest &request) override;
@@ -58,6 +59,7 @@ public:
   [[nodiscard]] ModelTelemetry telemetry() const noexcept { return telemetry_; }
   void preparePipelines() { model_.preparePipelines(); }
   WeightMemory &weightMemory() noexcept { return model_.weightMemory(); }
+  void setKvMemory(WeightMemory *kv) noexcept { model_.setKvMemory(kv); }
 
   uint32_t pageCount() const noexcept override { return pages_; }
   uint32_t extentPages() const noexcept override { return pages_; }
@@ -76,6 +78,7 @@ private:
   uint32_t maxCachedStates_;
   std::shared_ptr<std::atomic<uint32_t>> liveStates_;
   bool allocated_ = false;
+  metal::AllocationAdmission admit_;
   NemoChonk model_;
   std::vector<std::optional<uint64_t>> laneOwner_;
   std::unordered_map<uint64_t, std::unique_ptr<Sequence>> sequences_;
