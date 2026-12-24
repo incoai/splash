@@ -193,7 +193,7 @@ void addSectionTasks(uint8_t *image, const Section &s, uint32_t pixels,
           if (staging.source.size() < count * bytes) staging.source.resize(count * bytes);
           in.tensor.read(row * bytes, std::span(staging.source).first(count * bytes));
           for (uint32_t r = 0; r < count; ++r) {
-            const uint64_t target = s.patch ? r : imageRow(s, row + r);
+            const uint64_t target = s.patch || s.merge2x2 ? r : imageRow(s, row + r);
             if (!convert(in.tensor, staging.source.data() + r * bytes, to + target * stride, columns))
               throw WeightStoreError("vision tensor " + in.name + " in " + in.tensor.file->path().string() +
                                      " is not exactly representable in BF16");
@@ -205,7 +205,8 @@ void addSectionTasks(uint8_t *image, const Section &s, uint32_t pixels,
           const uint32_t channels = s.columns / 4;
           for (uint32_t r = 0; r < count; ++r)
             for (uint32_t c = 0; c < s.columns; ++c)
-              output[uint64_t(r) * s.storedColumns + c] = staging.values[uint64_t(r) * s.columns + c % channels * 4 + c / channels];
+              output[uint64_t{row + r} * s.storedColumns + c] =
+                  staging.values[uint64_t(r) * s.columns + c % channels * 4 + c / channels];
         } else if (!s.patch) {
           convertRows(s.inputs[part], output, s.storedColumns);
         } else {
