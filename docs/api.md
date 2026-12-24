@@ -169,8 +169,9 @@ Responses takes `input` and `instructions`, function and custom (freeform)
 Chat's `ignore_eos`, `chat_template_kwargs` and `preserve_thinking`, and `store`
 and `previous_response_id` ([Responses state](#responses-state)). Reasoning
 comes back as `reasoning` output items. `conversation`, `background: true` and
-`truncation` other than `disabled` return 400; Splash compacts nothing, so
-`context_management` leaves the input as sent. A tool that OpenAI's servers run
+`truncation` other than `disabled` return 400; Splash only compacts a
+conversation when its input [asks for it](#compaction), so `context_management` leaves
+the input as sent. A tool that OpenAI's servers run
 (`web_search`, `file_search`, `code_interpreter`, `image_generation` or a remote
 `mcp` server) returns 400 saying so: Splash runs no tool itself, so offer it as
 a function tool your client runs, or leave it out.
@@ -1053,6 +1054,48 @@ the request's `input`. An ID the store no longer holds returns 404
 misses. Responses automatic truncation and unsupported history edits return
 errors.
 
+## Compaction
+
+Compaction replaces the older messages of a long conversation with a summary, so
+that the conversation fits in the context again. To ask for a summary, end the
+`input` of a Responses request with `{"type": "compaction_trigger"}`, as in
+[OpenAI's API](https://developers.openai.com/api/docs/guides/compaction). Splash
+returns one `compaction` output item. Send that item in later requests in place
+of the messages it covers, and the model reads the summary there.
+
+Splash asks the model for the summary in a user message at the end of the
+conversation (`SUMMARY_REQUEST` in `server/dialects/responses.py`). Keep
+`instructions`, `tools` and the other settings as they were in the earlier
+requests, so that the prompt before that message is already in the cache. A
+summary is plain text, so `tool_choice`, `text.format` and `stop` only apply to
+the model's other answers.
+
+With two model families, Splash has to process part of the conversation again:
+
+- Qwen3.6's chat template removes earlier reasoning when a new user message
+  arrives. If the model was in the middle of a series of tool calls, everything
+  after the first reasoning in that series is processed again.
+- Muse Glimmer's chat template puts a `text.format` schema at the start of the
+  prompt. Splash leaves the schema out when it asks for a summary, so a
+  conversation that uses one is processed again from the start.
+
+`encrypted_content` holds the summary as plain text after the label
+`splash-summary:`. Clients such as Codex save the rest of the conversation as
+plain text too, and Splash can still read the summary after a restart or on
+another Mac. A `compaction` item that another kind of server made returns 400
+`invalid_encrypted_content`, because only that server can read it.
+
+Clients replace the conversation with the summary they receive, so Splash only
+returns complete ones. If the summary reaches the output limit, the response is
+`incomplete` and its `output` is empty. If the summary is empty, the response
+fails with `invalid_model_output`. In a stream, the item is sent when the
+summary is finished, with `response.in_progress` events until then.
+
+When the response is stored, the summary replaces the conversation in the store,
+including any system messages and `additional_tools` items in its `input`. If
+you continue from it with `previous_response_id`, send the ones you still need
+again.
+
 ## Judgment contracts
 
 `POST /v1/systemone` accepts the [TypeSafe System One](https://docs.typesafe.ai/)
@@ -1347,6 +1390,7 @@ its path, `/v1/systemone`'s included: OpenAI's `server_error` with code
 | 400 | `invalid_request_error` | A malformed request, or a field Splash cannot honor; the message names it. |
 | 400 | `limit_exceeded` | The [images and videos](#images-and-pdfs) past the restored prefix need more RGB than the engine stages: 256 MiB, and one video at its format's most beside it for a model that takes video. Send fewer or smaller images or videos. |
 | 400 | `context_length_exceeded` | The prompt exceeds the context limit, or leaves no room in it for output; the message names both counts (`prompt exceeds the context window: N tokens > M maximum input tokens`, in Messages Anthropic's `prompt is too long: ...`). Also a request that cannot fit even alone, in memory or in the SSD cache's quota (`--max-cache-disk`), one included that memory has no room for beside the cached prefix it reuses and whose images do not fit without that prefix: its message names its tokens and, where the engine can say it and its prompt is what does not fit, the prompt tokens memory or the quota holds it now (`prompt does not fit in this server's memory: N tokens > M tokens it holds for this request now`, in Messages `prompt is too long: N tokens > M maximum input tokens ...`), and what helps (a shorter conversation or a larger `--max-memory`, `--max-cache-disk` for the quota, for a request with images a smaller image, `--max-memory` or `--max-image-pixels`); retrying it unchanged fails the same way, so agents compact as for an overlong prompt. The console line keeps the engine's code (`capacity_exhausted`, `kv_disk_quota`) and its sentence, with the same advice. |
+| 400 | `invalid_encrypted_content` | The `input` has a `compaction` item that another kind of server made, and only that server can read it ([compaction](#compaction)). |
 | 400 | `request_quarantined` | The engine had started this request at each of two engine failures in a row, a failure while it ran only re-runs not counted; Splash refuses it for an hour after the second failure, or until the server restarts, and retrying within that hour fails the same way ([engine restarts](server.md#engine-restarts-and-sleep)). |
 | 401 | `authentication_error` | The API key is missing or wrong. |
 | 403 | `forbidden` | A Host or Origin the server does not serve; the message names the flag that admits it. |
