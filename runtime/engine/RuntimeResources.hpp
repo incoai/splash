@@ -21,6 +21,7 @@
 #include "engine/Protocol.hpp"
 #include "engine/ReleasableMemory.hpp"
 #include "metal/MetalBackend.hpp"
+#include "ops/CpuPrefill.hpp"
 #include "ops/ExecutionPlans.hpp"
 
 #include <condition_variable>
@@ -182,6 +183,9 @@ struct RuntimeResourcesConfig {
   // benchmark round verifies every row of a draft's block a lane (all) so
   // that rounds repeat one another.
   model::VerifyRows verifyRows = model::VerifyRows::Auto;
+  // --cpu-prefill: the CPU's share of a prompt chunk's attention input
+  // projections (ops::CpuPrefill), 0 none.
+  double cpuPrefillShare = 0.0;
   // --max-concurrent-requests: the lanes the runtime runs and plans for.
   uint32_t lanes = model::ExecutionLimits::defaultLanes;
   // --activations: whether the plans may round activations to int8 where
@@ -459,6 +463,7 @@ private:
   bool spillAlways_ = false;
   // --verify-rows, which modelContext() passes on.
   model::VerifyRows verifyRows_ = model::VerifyRows::Auto;
+  double cpuPrefillShare_ = 0.0;
   // Ends a probation once it has lasted, unless the process stops first.
   std::thread probation_;
   std::mutex probationMutex_;

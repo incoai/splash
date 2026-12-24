@@ -686,6 +686,7 @@ class LauncherTests(unittest.TestCase):
             "--image-soft-tokens",
             "--ane-dense-ffn",
             "--ane-dense-ffn-precision",
+            "--cpu-prefill",
             # Files of one model's training runs, left to the command line.
             "--organ",
             "--organ-observe",

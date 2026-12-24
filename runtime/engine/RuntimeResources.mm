@@ -8,6 +8,7 @@
 #include "metal/abi/ExecutionGeometry.h"
 #include "metal/abi/PagedAttention.h"
 #include "model/ExpertStore.hpp"
+#include "model/Gemma4.hpp"
 #include "model/ModelSizing.hpp"
 #include "model/RuntimeArenas.hpp"
 #include "model/WeightStore.hpp"
@@ -1123,7 +1124,16 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
   // spills. Floors that the spill plan refuses refuse it with the engine
   // plan's breakdown.
   const uint32_t asked = config.relaunchContext ? config.relaunchContext : requestedContextTokens;
+  // The CPU's share of the prefill (--cpu-prefill) of the model as it loaded, and what it holds.
+  const auto cpuPrefillOf = [&]() -> std::pair<double, uint64_t> {
+    std::vector<const ops::Projection *> layers;
+    if (const auto *gemma = std::get_if<model::Gemma4Weights>(&loaded.target))
+      for (const model::Gemma4LayerWeights &layer : gemma->layers) layers.push_back(&layer.mixer.inputProjection);
+    const double share = ops::CpuPrefill::shareFor(config.cpuPrefillShare, layers, device);
+    return {share, ops::CpuPrefill::plannedBytes(layers, share)};
+  };
   const auto planWith = [&](uint64_t stagingBytes, uint64_t aneFfnBytes) -> EngineMemoryPlanResult {
+    const uint64_t cpuPrefillBytes = cpuPrefillOf().second;
     // The routed experts' store counts at its cap, as it loaded, and the PLE
     // row cache at the share the limit gives it: the context and the KV the
     // plan holds beside them never rest on what the store gives back, which
@@ -1134,7 +1144,7 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
     };
     const StreamedMemoryResult streamed = streamedPlan(
         asLoaded(loadOptions.expertMemoryBytes), asLoaded(loadOptions.streamedTableBytes),
-        stagingBytes, aneFfnBytes);
+        stagingBytes, aneFfnBytes + cpuPrefillBytes);
     ModelMemoryFootprint footprint{
         loaded.targetActualAllocatedBytes(),
         loaded.draft.actualAllocatedBytes,
@@ -1146,6 +1156,7 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
         hostHeldBackBytes,
         cachedStatesBytes,
         stateBytes,
+        cpuPrefillBytes,
     };
     // A lane's prefill command writes a group of chunks where the routed
     // experts stream (model::RuntimeGeometry::prefillChunks). The plan holds
@@ -1468,6 +1479,7 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
           "base Metal allocation exceeds immutable hard budget");
     }
 
+    const double cpuPrefillShare = cpuPrefillOf().first;
     auto result = std::unique_ptr<RuntimeResources>(new RuntimeResources(
         std::move(disk.persistent), std::move(backend), std::move(readers), std::move(loaded),
         std::move(operators), std::move(memoryPlan), std::move(cacheIdentity),
@@ -1475,6 +1487,7 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
         std::move(kvTier), std::move(disk.space), std::move(kvPool), std::move(cache),
         std::move(aneFfn), config.kvFormat, config.buildId, config.cancelled, std::move(blockCache),
         std::move(historyStream), config.kvSpillAlways, config.verifyRows));
+    result->cpuPrefillShare_ = cpuPrefillShare;
     result->adoptPersistentCache();
     return result;
   } catch (const RuntimeResourcesError &) {
@@ -1637,7 +1650,7 @@ model::RuntimeContext RuntimeResources::modelContext() {
           [key](uint32_t lanes, std::string_view line) { ane::remember(key + std::to_string(lanes), line); },
           [key](uint32_t lanes) { ane::forget(key + std::to_string(lanes)); },
           memoryPlan_.breakdown().maximumBatchWidth, memoryPlan_.model().footprint.runtime.shardedSelection,
-          cacheIdentity_.buildId};
+          cacheIdentity_.buildId, cpuPrefillShare_};
 }
 
 EngineSpillConfig RuntimeResources::spillConfig() const noexcept {

@@ -163,7 +163,7 @@ void printUsage(std::string_view executable) {
       " [--kv-spill always] [--verify-rows auto|all] [--mtp-depth DEPTH] [--mtp-precision 4bit|bf16]"
       " [--mtp-keep-list FILE] [--output-keep-list FILE] [--organs FILE[,FILE...]] [--organs-observe FILE[,FILE...]] [--log-reuse-divergence on|off]"
       " [--experts-per-token N] [--expert-weight-scale raw|mass]"
-      " [--ane-dense-ffn ROWS] [--ane-dense-ffn-precision w8a8|fp16]"
+      " [--ane-dense-ffn ROWS] [--ane-dense-ffn-precision w8a8|fp16] [--cpu-prefill auto|off|on|SHARE]"
       " [--max-concurrent-requests REQUESTS]");
   writeStderrLine("       " + command + " model-check mlx-affine none|safetensors CONFIG [SHARDS] [DRAFT_CONFIG]");
   writeStderrLine("       " + command + " model-check gguf none|gguf CONFIG GGUF_HEADERS [DRAFT_CONFIG]");
@@ -286,6 +286,28 @@ AneDenseFfn takeAneDenseFfn(int &argc, char **argv) {
   if (taken.fp16 && !taken.rows) throw engine::UsageError("--ane-dense-ffn-precision fp16 requires --ane-dense-ffn");
   argc = kept;
   return taken;
+}
+
+// serve-native's --cpu-prefill auto|off|on|SHARE, taken out of argv as
+// takeServedExperts takes its options: the share of a prompt chunk's attention
+// input projections the CPU computes (ops::CpuPrefill), 0 none; auto by default.
+double takeCpuPrefill(int &argc, char **argv) {
+  double share = ops::CpuPrefill::kAuto;
+  int kept = 0;
+  for (int index = 0; index < argc; ++index) {
+    if (std::string_view(argv[index]) != "--cpu-prefill") {
+      argv[kept++] = argv[index];
+      continue;
+    }
+    const std::string value = index + 1 < argc ? argv[++index] : "";
+    char *end = nullptr;
+    share = value == "auto" ? ops::CpuPrefill::kAuto : value == "off" ? 0.0
+            : value == "on" ? ops::CpuPrefill::kShare : std::strtod(value.c_str(), &end);
+    if (end && (value.empty() || *end || !(share > 0.0 && share <= ops::CpuPrefill::kMostShare)))
+      throw engine::UsageError("--cpu-prefill requires auto, off, on or a share above 0 and up to 0.5");
+  }
+  argc = kept;
+  return share;
 }
 
 // `model` served with `served`'s routing, whose start logs a MoE target's
@@ -422,6 +444,7 @@ int serveNative(int argc, char **argv) {
   try {
     const ServedExperts experts = takeServedExperts(argc, argv);
     const AneDenseFfn aneDense = takeAneDenseFfn(argc, argv);
+    const double cpuPrefill = takeCpuPrefill(argc, argv);
     engine::NativeArguments arguments = engine::parseNativeArguments(argc, argv);
     arguments.model = serveExperts(arguments.model, experts);
     pressureMonitor.emplace(transport.controlNotifier());
@@ -433,6 +456,7 @@ int serveNative(int argc, char **argv) {
       engine::RuntimeBootstrapConfig config = bootstrapConfig(arguments);
       config.resources.aneFfn.wholeRows = aneDense.rows;
       config.resources.aneFfn.wholeFp16 = aneDense.fp16;
+      config.resources.cpuPrefillShare = cpuPrefill;
       config.resources.memoryPressure = [&] { return pressureMonitor->pressure(); };
       config.resources.cancelled = [&] { return transport.shutdownRequested(); };
       if (arguments.preventIdleSleep)

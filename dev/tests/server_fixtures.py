@@ -1072,6 +1072,7 @@ def main_args(**overrides):
             "expert_weight_scale": "raw",
             "ane_dense_ffn": None,
             "ane_dense_ffn_precision": "w8a8",
+            "cpu_prefill": None,
             "decode_share": None,
             "decode_gap": serve_options.DEFAULT_DECODE_GAP_MS,
             "gpu_share": 100,
