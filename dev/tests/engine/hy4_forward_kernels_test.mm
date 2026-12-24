@@ -589,12 +589,17 @@ std::vector<float> data(size_t size, size_t first = 0) {
 }
 
 // The DFly2 drafter's kernels at ragged sizes: three lanes, a width and a
-// top-k that fill no threadgroup, state lanes out of order.
-[[maybe_unused]] void checkDfly(Buffers &buffers) {
-  constexpr uint32_t lanes = 3, rows = lanes * HY4_DFLY_BLOCK, width = 559, topK = 37, stepRows = 11, stride = 41;
+// top-k that fill no threadgroup, state lanes out of order; a block of
+// `slots` slots a lane whose first `fusionSlots` take the fused anchor
+// (DFly2's 8 and 1, DFly2.1's 7 and 3).
+[[maybe_unused]] void checkDflyBlock(Buffers &buffers, uint32_t slots, uint32_t fusionSlots) {
+  constexpr uint32_t lanes = 3, width = 559, topK = 37, stepRows = 11, stride = 41;
+  const uint32_t rows = lanes * slots;
   Hy4DflyParams p{};
   p.lanes = lanes;
   p.rows = rows;
+  p.block = slots;
+  p.fusion_slots = fusionSlots;
   p.mask_token = 120009;
   p.top_k = topK;
   p.source_stride = stride;
@@ -609,8 +614,8 @@ std::vector<float> data(size_t size, size_t first = 0) {
   // Block tokens and positions.
   const auto anchors = buffers.upload(std::vector<uint32_t>{11, 22, 33});
   const auto tokens = buffers.make<uint32_t>(rows), places = buffers.make<uint32_t>(rows);
-  // Input: embedding + gate * fused on slot 0.
-  const auto e = data(rows * width, 3), f = data(lanes * width, 41), g = data(width, 77);
+  // Input: embedding + gate s * fused on each fused slot s.
+  const auto e = data(rows * width, 3), f = data(lanes * width, 41), g = data(fusionSlots * width, 77);
   std::vector<uint16_t> eb(e.size()), fb(f.size());
   std::transform(e.begin(), e.end(), eb.begin(), bf16);
   std::transform(f.begin(), f.end(), fb.begin(), bf16);
@@ -655,7 +660,7 @@ std::vector<float> data(size_t size, size_t first = 0) {
       throw std::runtime_error("DFly block tokens or positions differ");
     for (uint32_t c = 0; c < width; ++c) {
       float expected = expand(eb[r * width + c]);
-      if (r < lanes) expected += g[c] * expand(fb[r * width + c]);
+      if (slot < fusionSlots) expected += g[slot * width + c] * expand(fb[lane * width + c]);
       expected += expand(hb[r * width + c]);
       close(xOut[r * width + c], expected, 1e-6f);
     }
@@ -687,7 +692,7 @@ std::vector<float> data(size_t size, size_t first = 0) {
       ops::Hy4DflyOps::addKeys(second, laneKeys, laneCounts, keys, counts, q);
     }
   }
-  for (uint32_t slot = 1; slot < HY4_DFLY_BLOCK; ++slot) {
+  for (uint32_t slot = 1; slot < slots; ++slot) {
     Hy4DflyParams q = p;
     q.slot = slot;
     if (slot == 4) ops::Hy4DflyOps::addCorrect(second, block, delta, corrected, q);
@@ -729,6 +734,40 @@ std::vector<float> data(size_t size, size_t first = 0) {
     for (uint32_t c = 0; c < width; ++c)
       close(expand(correctedOut[lane * width + c]),
             expand(bf16(expand(hb[(4 * lanes + lane) * width + c]) + expand(db[lane * width + c]))), 0.0f);
+}
+
+// DFly2.1's logit correction: logits += scale * out . low, over a ragged
+// vocabulary, for lanes that fill fewer and more than a threadgroup's staged
+// lanes, at every rank a multiple of 4 holds up to the largest.
+[[maybe_unused]] void checkDflyLogits(Buffers &buffers, uint32_t lanes, uint32_t rank) {
+  constexpr uint32_t vocabulary = 1001;
+  const auto o = data(vocabulary * rank, 5), l = data(lanes * rank, 9), z = data(lanes * vocabulary, 13);
+  std::vector<uint16_t> ob(o.size()), lb(l.size());
+  std::transform(o.begin(), o.end(), ob.begin(), bf16);
+  std::transform(l.begin(), l.end(), lb.begin(), bf16);
+  const auto out = buffers.upload(ob), low = buffers.upload(lb), logits = buffers.upload(z);
+  Hy4DflyParams p{};
+  p.lanes = lanes;
+  p.vocabulary = vocabulary;
+  p.rank = rank;
+  p.scale = 0.37f;
+  metal::CommandGraph graph;
+  ops::Hy4DflyOps::addLogits(graph, out, low, logits, p);
+  buffers.run(graph);
+  const auto *result = static_cast<const float *>(logits.contents());
+  for (uint32_t lane = 0; lane < lanes; ++lane)
+    for (uint32_t v = 0; v < vocabulary; ++v) {
+      double sum = 0.0;
+      for (uint32_t r = 0; r < rank; ++r) sum += double(expand(ob[v * rank + r])) * expand(lb[lane * rank + r]);
+      close(result[lane * vocabulary + v], float(z[lane * vocabulary + v] + 0.37 * sum), 1e-4f);
+    }
+}
+
+[[maybe_unused]] void checkDfly(Buffers &buffers) {
+  checkDflyBlock(buffers, HY4_DFLY_BLOCK, 1);
+  checkDflyBlock(buffers, HY4_DFLY_BLOCK - 1, HY4_DFLY_FUSION_SLOTS);
+  checkDflyLogits(buffers, 3, HY4_DFLY_MOST_RANK);
+  checkDflyLogits(buffers, 19, 36);
 }
 
 } // namespace

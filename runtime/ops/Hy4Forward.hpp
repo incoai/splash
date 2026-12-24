@@ -56,8 +56,9 @@ struct Hy4DflyOps final {
   // anchor (uint32 [lanes]) and mask tokens, at p.positions[lane] + slot.
   static void addBlock(metal::CommandGraph &graph, metal::MetalBuffer anchors, metal::MetalBuffer tokens,
                        metal::MetalBuffer positions, const Hy4DflyParams &p);
-  // x (fp32 [rows][width]) = embedding (bf16), slot 0 adding gate (fp32
-  // [width]) * fused (bf16 [lanes][width]).
+  // x (fp32 [rows][width]) = embedding (bf16), each slot s below
+  // p.fusion_slots adding gate row s (fp32 [slots][width]) times its lane's
+  // fused anchor (bf16 [lanes][width]).
   static void addFuse(metal::CommandGraph &graph, metal::MetalBuffer embedding, metal::MetalBuffer fused,
                       metal::MetalBuffer gate, metal::MetalBuffer x, const Hy4DflyParams &p);
   // `rows` key lists of a step (uint32 [rows][p.source_stride], counts
@@ -79,6 +80,11 @@ struct Hy4DflyOps final {
   // out (bf16 [lanes][width]) = block slot p.slot + delta (bf16 [lanes][width]).
   static void addCorrect(metal::CommandGraph &graph, metal::MetalBuffer block, metal::MetalBuffer delta,
                          metal::MetalBuffer out, const Hy4DflyParams &p);
+  // logits (fp32 [lanes][p.vocabulary]) += p.scale * out (bf16
+  // [p.vocabulary][p.rank]) . low (bf16 [lanes][p.rank]): DFly2.1's logit
+  // correction.
+  static void addLogits(metal::CommandGraph &graph, metal::MetalBuffer out, metal::MetalBuffer low,
+                        metal::MetalBuffer logits, const Hy4DflyParams &p);
 };
 
 struct Hy4Latent final {

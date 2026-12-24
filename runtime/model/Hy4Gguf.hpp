@@ -23,11 +23,22 @@ struct StreamableWeights;
 [[nodiscard]] std::vector<gguf::Image> planHy4MtpImages(const GgufFile &file, const QwenTargetDimensions &geometry,
                                                         gguf::PlanOptions options = {});
 
+// What a DFly2 draft's GGUF records of its drafter (dev/tools/hy4_dfly_gguf.py),
+// checked against what this build serves: DFly2's defaults where a key is
+// absent (Hy4DflyWeights).
+struct Hy4DflyVariant final {
+  uint32_t blockSlots = HY4_DFLY_BLOCK, fusionSlots = 1;
+  bool sampleFromAnchor = false;
+  uint32_t correctionRank = 0;
+  bool confidenceWithCorrection = false;
+};
+[[nodiscard]] Hy4DflyVariant hy4DflyVariant(const GgufFile &file);
+
 // The images of a DFly2 draft's GGUF (architecture hy4-dfly,
 // dev/tools/hy4_dfly_gguf.py): each of its five layers', then its head's
-// (MTP fusion, hidden correction, final norm), then its confidence head's in
-// the embedding's place. It borrows the target's token embedding and
-// vocabulary head.
+// (MTP fusion, hidden or logit correction, final norm), then its confidence
+// head's in the embedding's place. It borrows the target's token embedding
+// and vocabulary head.
 [[nodiscard]] std::vector<gguf::Image> planHy4DflyImages(const GgufFile &file, const QwenTargetDimensions &geometry,
                                                          gguf::PlanOptions options = {});
 

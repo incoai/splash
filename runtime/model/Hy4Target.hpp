@@ -86,14 +86,30 @@ public:
   // accepted token): dflyBlock() after it.
   void addDfly(metal::CommandGraph &graph, std::span<const DflyLane> lanes, const kv::PageStorage &kv,
                metal::MetalBuffer anchors, metal::MetalBuffer hidden, const ops::LinearScratch &linear);
-  // Slot `slot`'s corrected hidden of every lane (bf16 [lanes][hiddenSize])
-  // into `out`, from the token before it (`previous`, uint32 [lanes]).
-  void addDflyCorrection(metal::CommandGraph &graph, uint32_t lanes, uint32_t slot, metal::MetalBuffer previous,
-                         metal::MetalBuffer out, const ops::LinearScratch &linear);
+  // Whether the drafter corrects its logits (DFly2.1) rather than its hidden
+  // rows (DFly2), and whether its confidence reads the correction, which
+  // follows each draft's token before it.
+  [[nodiscard]] bool dflyCorrectsLogits() const noexcept { return weights_.dfly && weights_.dfly->correctionRank; }
+  [[nodiscard]] bool dflyConfidenceFollowsDrafts() const noexcept {
+    return weights_.dfly && weights_.dfly->confidenceWithCorrection;
+  }
+  // Draft `draft`'s (0 for the first) logits of every lane (fp32
+  // [lanes][vocabulary]) into `logits`, from the token before it
+  // (`previous`, uint32 [lanes]): DFly2's head over the block's slot's
+  // corrected hidden row (into `corrected`, bf16 [lanes][hiddenSize]),
+  // DFly2.1's head over its row with the logit correction added, whose rank
+  // it keeps for the draft's confidence.
+  void addDflyLogits(metal::CommandGraph &graph, uint32_t lanes, uint32_t draft, metal::MetalBuffer previous,
+                     metal::MetalBuffer corrected, metal::MetalBuffer logits, const ops::LinearScratch &linear);
   // The drafter's confidence that the target keeps block lane `lane`'s draft
-  // of slot `slot`, a logit: its head over the block's row, read on the host
-  // once addDfly's command has run.
-  [[nodiscard]] float dflyConfidence(uint32_t lane, uint32_t slot) const;
+  // `draft`, a logit: its head over the draft's block row (and its scaled
+  // correction rank where it reads it), read on the host once the command
+  // that ran addDfly (and that draft's addDflyLogits) has run.
+  [[nodiscard]] float dflyConfidence(uint32_t lane, uint32_t draft) const;
+  // DFly2.1's drafts kept for a later command (uint32 [drafts][lanes]),
+  // which tokens a cycle's drafts copy from where its block's command drafted
+  // them (model/Hy4Draft.cpp).
+  [[nodiscard]] metal::MetalBuffer dflyDrafts() const noexcept { return dflyDrafts_; }
   // Keeps each lane's indexer picks at its last retained row of the verify
   // whose layers kept them, for its state lane.
   void addDflyKeep(metal::CommandGraph &graph, const QwenTargetCommitBuffers &commit, uint32_t lanes,
@@ -171,6 +187,9 @@ private:
   // block's tokens, positions and hidden rows.
   metal::MetalBuffer dflyKept_, dflyKeptCounts_, dflyLaneKeys_, dflyLaneCounts_;
   metal::MetalBuffer dflyTokens_, dflyPositions_, dflyHidden_;
+  // DFly2.1: each draft's correction rank (bf16 [drafts][lanes][rank]) and
+  // token (uint32 [drafts][lanes]).
+  metal::MetalBuffer dflyLow_, dflyDrafts_;
   // Set while a verify's layers run, whose drafter target layers keep their lists.
   bool dflyCapture_ = false;
   uint32_t dflyLanes_ = 0;

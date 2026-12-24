@@ -316,11 +316,21 @@ void loadHy4DflyWeights(metal::MetalBackend &backend, Hy4Weights &result, GgufTa
   const uint32_t hidden = layout.hiddenSize, heads = Hy4DflyLayout::heads;
   const uint32_t headOutput = heads * d.valueHeadDimension;
   auto &dfly = result.dfly.emplace();
+  uint32_t correctionWidth = hidden;
   {
     const GgufTensor *gate = loader.file().find("blk.0.ffn_gate.weight");
     if (!gate) throw WeightStoreError("the Hy4 DFly GGUF has no blk.0.ffn_gate");
     dfly.intermediateSize = static_cast<uint32_t>(gate->rows());
+    if (const GgufTensor *correction = loader.file().find("dfly.correction_gate.weight"))
+      correctionWidth = static_cast<uint32_t>(correction->rows());
+    const Hy4DflyVariant variant = hy4DflyVariant(loader.file());
+    dfly.blockSlots = variant.blockSlots;
+    dfly.fusionSlots = variant.fusionSlots;
+    dfly.sampleFromAnchor = variant.sampleFromAnchor;
+    dfly.correctionRank = variant.correctionRank;
+    dfly.confidenceWithCorrection = variant.confidenceWithCorrection;
   }
+  const uint32_t rank = dfly.correctionRank;
   for (uint32_t index = 0; index < Hy4DflyLayout::layers; ++index) {
     WeightFile file = loader.layer(index);
     Hy4LayerWeights &layer = dfly.layers.emplace_back();
@@ -350,19 +360,24 @@ void loadHy4DflyWeights(metal::MetalBackend &backend, Hy4Weights &result, GgufTa
     dfly.fusionEmbeddingNorm = format.norm(file, hidden, "dfly-fusion-enorm");
     dfly.fusionHiddenNorm = format.norm(file, hidden, "dfly-fusion-hnorm");
     dfly.fusionProjection = format.projection(file, hidden, 2 * hidden, "dfly-fusion-eh-proj");
-    dfly.fusionGate = floats(file, hidden, "dfly-fusion-gate");
+    dfly.fusionGate = floats(file, uint64_t{dfly.fusionSlots} * hidden, "dfly-fusion-gate");
     dfly.correctionHiddenNorm = format.norm(file, hidden, "dfly-correction-hidden-norm");
     dfly.correctionEmbeddingNorm = format.norm(file, hidden, "dfly-correction-embed-norm");
-    dfly.correctionGate = format.projection(file, hidden, 2 * hidden, "dfly-correction-gate");
-    dfly.correctionUp = format.projection(file, hidden, 2 * hidden, "dfly-correction-up");
-    dfly.correctionDown = format.projection(file, hidden, hidden, "dfly-correction-down");
+    dfly.correctionGate = format.projection(file, correctionWidth, 2 * hidden, "dfly-correction-gate");
+    dfly.correctionUp = format.projection(file, correctionWidth, 2 * hidden, "dfly-correction-up");
+    dfly.correctionDown = format.projection(file, rank ? rank : hidden, correctionWidth, "dfly-correction-down");
+    if (rank) {
+      dfly.correctionOut = readFloatSegment(file, "dfly-correction-out");
+      dfly.correctionScale = floats(file, HY4_DFLY_BLOCK - 1, "dfly-correction-scale");
+    }
     dfly.finalNorm = format.norm(file, hidden, "dfly-final-norm");
     file.finish();
     dfly.files.push_back(file.record());
   }
   {
     WeightFile file = loader.embedding();
-    dfly.confidence = floats(file, hidden, "dfly-confidence");
+    dfly.confidence =
+        floats(file, hidden + (dfly.confidenceWithCorrection ? rank : 0), "dfly-confidence");
     dfly.confidenceBias = floats(file, 1, "dfly-confidence-bias");
     file.finish();
     dfly.files.push_back(file.record());

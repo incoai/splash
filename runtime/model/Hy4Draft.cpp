@@ -164,11 +164,14 @@ bool Hy4Draft::addBlock(metal::CommandGraph &graph, std::span<const Drafting> la
 }
 
 void Hy4Draft::readConfidence() {
+  // A confidence that follows the drafts holds those the block's command
+  // drafted; past them, the lane's chances end (no draft there to keep).
+  const uint32_t read = target_.dflyConfidenceFollowsDrafts() ? blockDepth_ : kMostDrafts;
   for (uint32_t i = 0; i < blockLaneCount_; ++i) {
     auto &logits = blockLanes_[i]->confidence.emplace();
     // Within what a probability of single precision keeps apart from 0 and 1.
-    for (uint32_t slot = 1; slot <= kMostDrafts; ++slot)
-      logits[slot - 1] = std::clamp(target_.dflyConfidence(i, slot), -12.0F, 12.0F);
+    for (uint32_t draft = 0; draft < kMostDrafts; ++draft)
+      logits[draft] = draft < read ? std::clamp(target_.dflyConfidence(i, draft), -12.0F, 12.0F) : -12.0F;
   }
 }
 
@@ -229,19 +232,25 @@ void Hy4Draft::addMtp(metal::CommandGraph &graph, std::span<const Drafting> lane
 }
 
 // DFly2's block drafter (Hy4Target::addDfly): one block of each lane's
-// anchor and mask tokens through its layers, then its hidden correction and
-// the target's head slot by slot, each slot's token the next slot's previous
-// token. Every drafting lane must hold the indexer picks its last commit kept
-// (Lane::ready); otherwise the cycle drafts with the MTP block (false), or,
-// without the block, the lane drafts nothing. DFly's block drafts its lanes
-// in step, a head pass a draft for all of them, so it drafts no deeper than
-// the step's widest lane: past it a pass drafts rows no lane verifies.
+// anchor and mask tokens through its layers, then its correction and the
+// target's head draft by draft (Hy4Target::addDflyLogits), each draft's token
+// the next one's previous token. Every drafting lane must hold the indexer
+// picks its last commit kept (Lane::ready); otherwise the cycle drafts with
+// the MTP block (false), or, without the block, the lane drafts nothing.
+// DFly's block drafts its lanes in step, a head pass a draft for all of them,
+// so it drafts no deeper than the step's widest lane: past it a pass drafts
+// rows no lane verifies. Where the drafter's confidence follows its drafts
+// (DFly2.1's reads each draft's logit correction), a block of greedy lanes
+// before the step drafts them all in its own command, as deep as the lanes
+// may verify, and the cycle's drafts copy their tokens; a cycle with a
+// sampled lane drafts in its one command and reads no confidence.
 bool Hy4Draft::addDfly(metal::CommandGraph &graph, std::span<const Drafting> lanes, const ops::StepRows &step,
                        const ops::DraftSelectorBuffers &selection, uint32_t widest) {
   const bool block = part_ == Part::Block, drafted = part_ == Part::Drafts;
   uint32_t depth = block ? kMostDrafts
                          : std::min({step.laneCap - 1, step.rows - step.lanes, kMostDrafts,
                                      widest ? widest - 1 : kMostDrafts});
+  const bool chained = target_.dflyConfidenceFollowsDrafts();
   std::array<const Drafting *, kLaneCount> active{};
   uint32_t count = 0;
   for (const Drafting &lane : lanes) {
@@ -249,10 +258,14 @@ bool Hy4Draft::addDfly(metal::CommandGraph &graph, std::span<const Drafting> lan
       if (mtp()) return false;
       continue;
     }
+    // A sampled lane's draws follow the step's selector, so its block drafts
+    // in the step's command.
+    if (block && chained && lane.samples) return true;
     active[count++] = &lane;
     depth = std::min({depth, lane.depth, drafts(*lane.state)});
   }
   if (!count || !depth) return true;
+  if (drafted && chained) depth = std::min(depth, blockDepth_);
   if (drafted) {
     bool same = count == blockLaneCount_;
     for (uint32_t i = 0; same && i < count; ++i) same = active[i]->lane == blockRows_[i];
@@ -280,19 +293,34 @@ bool Hy4Draft::addDfly(metal::CommandGraph &graph, std::span<const Drafting> lan
   }
   const auto linear = arena_.linearScratch();
   if (!drafted) target_.addDfly(graph, std::span(blocks).first(count), kv_, seed, hidden, linear);
+  const ops::SamplingBuffers samplingInput = arena_.samplingBuffers(count);
+  const auto next = samplingInput.outputTokens;
+  const std::vector<uint32_t> ranks = laneRows(count);
+  const std::array<ops::SamplingPolicy, kLaneCount> greedy{};
+  const metal::MetalBuffer kept = target_.dflyDrafts();
   if (block) {
     for (uint32_t i = 0; i < count; ++i) {
       blockLanes_[i] = active[i]->state;
       blockRows_[i] = active[i]->lane;
     }
     blockLaneCount_ = count;
+    blockDepth_ = chained ? depth : 0;
+    // Greedy drafts, each lane's most likely token, kept for the cycle's.
+    for (uint32_t k = 0; k < blockDepth_; ++k) {
+      target_.addDflyLogits(graph, count, k, k ? next : seed, hidden, samplingInput.logits, linear);
+      sampling_.addInitial(graph, std::span(greedy).first(count), samplingInput, ranks, geometry_.stopTokens, {});
+      for (uint32_t i = 0; i < count; ++i) ops::Hy4MtpOps::addTreeToken(graph, next, kept, i, k * count + i);
+    }
     part_ = Part::Drafts;
     return true;
   }
-  const ops::SamplingBuffers samplingInput = arena_.samplingBuffers(count);
-  const auto next = samplingInput.outputTokens;
-  const std::vector<uint32_t> ranks = laneRows(count);
-  const std::array<ops::SamplingPolicy, kLaneCount> greedy{};
+  if (drafted && chained) {
+    for (uint32_t k = 0; k < depth; ++k)
+      for (uint32_t i = 0; i < count; ++i)
+        ops::Hy4MtpOps::addTreeToken(graph, kept, arena_.get(active[i]->lane, DecodeTensor::DraftTreeTokens),
+                                     k * count + i, k + 1);
+    return true;
+  }
   for (uint32_t k = 0; k < depth; ++k) {
     std::array<ops::ChainDrawRow, kLaneCount> draws;
     for (uint32_t i = 0; i < count; ++i) {
@@ -300,8 +328,7 @@ bool Hy4Draft::addDfly(metal::CommandGraph &graph, std::span<const Drafting> lan
       draws[i] = {lane.lane, lane.samples, lane.policy.temperature, lane.policy.topK, lane.policy.topP,
                   lane.policy.minP, chainUniform(lane.noise, k)};
     }
-    target_.addDflyCorrection(graph, count, k + 1, k ? next : seed, hidden, linear);
-    target_.addHeadBatch(graph, hidden, hidden, selection.logits, count, linear);
+    target_.addDflyLogits(graph, count, k, k ? next : seed, hidden, selection.logits, linear);
     sampling_.addInitial(graph, std::span(greedy).first(count), samplingInput, ranks, geometry_.stopTokens, {});
     ops::DraftSelector::addChainDraw(graph, geometry_.vocabularySize, selection.logits, next, selection, k,
                                      std::span(draws).first(count));

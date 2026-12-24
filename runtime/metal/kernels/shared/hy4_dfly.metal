@@ -1,7 +1,7 @@
 // Hy4-flash's DFly2 block drafter (model/Hy4Target.cpp addDfly): the block's
 // tokens and positions, its input with the MTP fusion, its key lists over a
 // target layer's kept indexer picks and its own latents, the picks a verify
-// keeps, and the hidden correction's residual.
+// keeps, the hidden correction's residual, and DFly2.1's logit correction.
 #include "metal/abi/Hy4Forward.h"
 
 #include <metal_stdlib>
@@ -18,15 +18,18 @@ kernel void hy4_dfly_block(device const uint *anchors [[buffer(0)]], device uint
   positions[row] = p.positions[lane] + slot;
 }
 
-// x = embed(slot), and slot 0 (the first `lanes` rows) adds gate * fused.
+// x = embed(slot), and each of the first p.fusion_slots slots adds its gate
+// (row slot of `gate`) times its lane's fused anchor.
 kernel void hy4_dfly_fuse(device const bfloat *embedding [[buffer(0)]], device const bfloat *fused [[buffer(1)]],
                           device const float *gate [[buffer(2)]], device float *x [[buffer(3)]],
                           constant Hy4DflyParams &p [[buffer(4)]], uint2 at [[thread_position_in_grid]]) {
   const uint column = at.x, row = at.y;
   if (column >= p.width || row >= p.rows) return;
   const ulong i = ulong(row) * p.width + column;
+  const uint slot = row / p.lanes, lane = row % p.lanes;
   float value = float(embedding[i]);
-  if (row < p.lanes) value += gate[column] * float(fused[i]);
+  if (slot < p.fusion_slots)
+    value += gate[ulong(slot) * p.width + column] * float(fused[ulong(lane) * p.width + column]);
   x[i] = value;
 }
 
@@ -102,4 +105,37 @@ kernel void hy4_dfly_add(device float *x [[buffer(0)]], device const bfloat *bra
   if (at.x >= p.width || at.y >= p.rows) return;
   const ulong i = ulong(at.y) * p.width + at.x;
   x[i] += float(branch[i]);
+}
+
+// DFly2.1's logit correction: logits (fp32 [lanes][vocabulary]) +=
+// p.scale * out (bf16 [vocabulary][rank]) . low (bf16 [lanes][rank]), each
+// row's dot product over the rank in fp32. A simdgroup takes
+// HY4_DFLY_LOGIT_ROWS vocabulary rows, each lane of it 4 of the rank, the
+// lanes' low rows staged in threadgroup memory HY4_DFLY_LOGIT_LANES at a time.
+kernel void hy4_dfly_logits(device const bfloat *out [[buffer(0)]], device const bfloat *low [[buffer(1)]],
+                            device float *logits [[buffer(2)]], constant Hy4DflyParams &p [[buffer(3)]],
+                            uint group [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+                            uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
+                            uint sgs [[simdgroups_per_threadgroup]], uint threads [[threads_per_threadgroup]]) {
+  threadgroup float staged[HY4_DFLY_LOGIT_LANES * HY4_DFLY_MOST_RANK];
+  const uint first_row = (group * sgs + sg) * HY4_DFLY_LOGIT_ROWS;
+  for (uint first = 0; first < p.lanes; first += HY4_DFLY_LOGIT_LANES) {
+    const uint count = min(p.lanes - first, HY4_DFLY_LOGIT_LANES);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint i = tid; i < count * p.rank; i += threads) staged[i] = float(low[ulong(first) * p.rank + i]);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint j = 0; j < HY4_DFLY_LOGIT_ROWS; ++j) {
+      const uint v = first_row + j;
+      if (v >= p.vocabulary) break;
+      device const bfloat *row = out + ulong(v) * p.rank;
+      for (uint l = 0; l < count; ++l) {
+        float sum = 0.0f;
+        for (uint r = lane * 4; r < p.rank; r += 32 * 4)
+          sum += dot(float4(*reinterpret_cast<device const bfloat4 *>(row + r)),
+                     *reinterpret_cast<threadgroup const float4 *>(staged + l * p.rank + r));
+        sum = simd_sum(sum);
+        if (lane == 0) logits[ulong(first + l) * p.vocabulary + v] += p.scale * sum;
+      }
+    }
+  }
 }

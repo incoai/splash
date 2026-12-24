@@ -159,6 +159,9 @@ private:
   std::array<Lane *, kLaneCount> blockLanes_{};
   std::array<uint32_t, kLaneCount> blockRows_{};
   uint32_t blockLaneCount_ = 0;
+  // The drafts a block's command drafted where the drafter's confidence
+  // follows them (addDfly), else none.
+  uint32_t blockDepth_ = 0;
 };
 
 } // namespace splash::model

@@ -112,18 +112,26 @@ inline Hy4CacheSequence hy4Sequence(Hy4CacheSequence seq, device const SplashLan
 }
 #endif
 
-// The DFly2 drafter (model/Hy4Target.cpp addDfly): a block of HY4_DFLY_BLOCK
-// slots a lane, its anchor and HY4_DFLY_BLOCK - 1 mask tokens, its rows
-// slot-major (slot s of lane l is row s * lanes + l), each of its
+// The DFly2 drafter (model/Hy4Target.cpp addDfly): a block of up to
+// HY4_DFLY_BLOCK slots a lane (`block`), its anchor and mask tokens after it,
+// its rows slot-major (slot s of lane l is row s * lanes + l), each of its
 // HY4_DFLY_LAYERS layers reading one target layer's latents at the indexer
 // picks of the lane's last accepted row, which a verify keeps per state lane.
 #define HY4_DFLY_LAYERS 5u
 // Eight slots, the block its training used (AngelSpec's dflash_block_size);
 // the verify budget chooses how many of its seven drafts a cycle verifies.
 #define HY4_DFLY_BLOCK 8u
+// The slots a drafter adds its fused anchor to at most (DFly2.1's fuse012).
+#define HY4_DFLY_FUSION_SLOTS 3u
+// A logit correction's largest rank (a multiple of 4), the lanes of it
+// hy4_dfly_logits holds in threadgroup memory at once, and the vocabulary rows
+// each of its simdgroups takes.
+#define HY4_DFLY_MOST_RANK 128u
+#define HY4_DFLY_LOGIT_LANES 16u
+#define HY4_DFLY_LOGIT_ROWS 4u
 
 struct Hy4DflyParams {
-  // Lanes of the block or the commit; the block's rows (lanes * HY4_DFLY_BLOCK).
+  // Lanes of the block or the commit; the block's rows (lanes * block).
   uint32_t lanes, rows;
   // The drafter's mask token; the layer a key list or keep reads.
   uint32_t mask_token, layer;
@@ -134,10 +142,16 @@ struct Hy4DflyParams {
   uint32_t step_rows, width;
   // The block's slot a correction reads.
   uint32_t slot;
+  // Slots a lane's block holds, and how many of its first the fused anchor
+  // joins (1, or DFly2.1's 3).
+  uint32_t block, fusion_slots;
+  // A logit correction's vocabulary and rank, and its draft's scale.
+  uint32_t vocabulary, rank;
+  float scale;
   uint32_t positions[SPLASH_MAXIMUM_BATCH_WIDTH];
   uint32_t state_lanes[SPLASH_MAXIMUM_BATCH_WIDTH];
 };
 
 #ifndef __METAL_VERSION__
-static_assert(sizeof(Hy4DflyParams) == 40 + 8 * SPLASH_MAXIMUM_BATCH_WIDTH);
+static_assert(sizeof(Hy4DflyParams) == 60 + 8 * SPLASH_MAXIMUM_BATCH_WIDTH);
 #endif
