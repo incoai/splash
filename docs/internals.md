@@ -2568,8 +2568,11 @@ pieces of 4,096 history tokens of Gemma 4 26B-A4B's full layers, in FP16, and
 the GPU's reduce joins them as further splits. On an 18-core M3 Pro with an
 oQ3e checkpoint a cold prompt of 16,384 tokens took 22.87 s against 23.82, one
 of 25,600 tokens 37.54 against 40.30; at 8,192 tokens it chooses no piece. A
-prefill's rows lay within 0.5% relative RMS of the GPU alone's. Answers over
-long histories have not been compared yet.
+prefill's rows lay within 0.5% relative RMS of the GPU alone's. At 144 places
+in greedy answers, each behind 24,000 tokens, the split kept the GPU's first
+choice at 142; `--ane-dense-ffn` kept 143 and `--cpu-prefill` 142, each alone.
+Longer histories, whole agent sessions and the three together have not been
+compared.
 
 The program sets `ANEBinaryPoint`, a private attribute of the Neural Engine's
 compiler found in
