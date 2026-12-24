@@ -663,7 +663,6 @@ StateAdmission ResidentDecoder::resume(const ModelRequest &request) {
   // loaded so cached prefixes can be restored regardless of decoding mode.
   model_.reset(model_.hasPredictor(), lane);
   model_.prepareImages(request, lane);
-  telemetry_.imageEncodes += request.images.size();
   laneOwner_[lane] = request.id;
   sequence.lane = lane;
   return {.lane = lane};
@@ -761,6 +760,27 @@ std::unique_ptr<ModelBatchTicket> ResidentDecoder::submit(const BatchPlan &plan,
       workLanes.push_back({model_.length(lane), item.tokenCount, 0});
     }
     step->timing.work = prefillWork(workLanes, 0, 1);
+
+    for (const auto &item : items) {
+      const uint32_t lane = *sequences_.at(item.requestId)->lane;
+      const uint32_t images = model_.stagedImages(lane, item.logicalPosition + item.tokenCount);
+      for (uint32_t i = 0; i < images; ++i) {
+        auto began = std::make_shared<double>(0.0);
+        step->stages.push_back(Step::Stage{
+            .start =
+                [this, lane, began](metal::CommandCompletion stageCompletion) {
+                  *began = awakeMilliseconds();
+                  return model_.encodeImage(lane, std::move(stageCompletion));
+                },
+            .complete =
+                [this, lane, began, raw = step.get()](std::vector<ModelStepResult> &) {
+                  model_.finishImage(lane);
+                  ++telemetry_.imageEncodes;
+                  raw->timing.imageEncodeMilliseconds += awakeMilliseconds() - *began;
+                },
+        });
+      }
+    }
 
     auto enqueueStage = [&](std::vector<StageLane> lanesInStage, bool finalStage) {
       auto sharedLanes = std::make_shared<std::vector<StageLane>>(std::move(lanesInStage));

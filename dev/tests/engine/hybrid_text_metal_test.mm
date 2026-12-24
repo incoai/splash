@@ -3014,6 +3014,67 @@ void sizingAndStepScratch(MetalBackend &backend) {
   }
 }
 
+// Admission only stages a prompt's images. Each encodes in a command of its
+// own ahead of the prefill that reaches it, so the engine loop keeps running.
+void verifyStagedImages(MetalBackend &backend, const std::filesystem::path &directory) {
+  using splash::model::ResidentDecoder;
+  if (!std::filesystem::exists(directory.parent_path() / "vision")) return;
+  const auto floor = ResidentDecoder::minimumExpertMemoryBytes();
+  ResidentDecoder decoder(backend, directory, 256, 64, 1, true, {floor, floor});
+  // Two images of 2x2 merged tokens, a separator after each row.
+  const uint32_t prompt[] = {1, 3, 10, 10, 12, 10, 10, 13, 2048, 10, 10, 12, 10, 10, 13, 4};
+  constexpr uint32_t split = 9, end = std::size(prompt);
+  std::array<splash::ImageSpan, 2> images{};
+  for (size_t i = 0; i < images.size(); ++i)
+    images[i] = {.offset = i ? split : 2u, .tokens = 4, .gridHeight = 4, .gridWidth = 4, .rowSeparators = true};
+  const uint64_t imageBytes = images[0].pixelBytes(ResidentDecoder::imagePatchPixels);
+  const uint32_t pages[] = {0}, scored[] = {1024, 2048};
+
+  const auto score = [&](uint8_t fill, uint32_t firstCommand) {
+    std::vector<uint8_t> pixels(2 * imageBytes, 0);
+    std::fill(pixels.begin() + static_cast<std::ptrdiff_t>(imageBytes), pixels.end(), fill);
+    splash::ModelRequest request{};
+    request.id = 7;
+    request.prompt = prompt;
+    request.images = images;
+    request.imagePixels = pixels;
+    request.scoreTokens = scored;
+    const uint64_t before = decoder.telemetry().imageEncodes;
+    const auto encoded = [&] { return decoder.telemetry().imageEncodes - before; };
+    require(decoder.begin(request).granted(), "image lane not admitted");
+    require(encoded() == 0, "admission encoded an image");
+
+    splash::BatchPlan plan{};
+    plan.kind = splash::WorkKind::Prefill;
+    std::vector<float> logits;
+    for (uint32_t from = 0; from < end;) {
+      const uint32_t to = from ? end : firstCommand;
+      splash::ModelBatchItem item{};
+      item.requestId = request.id;
+      item.logicalPosition = from;
+      item.tokenCount = to - from;
+      item.pageTable = pages;
+      item.inputTokens = std::span(prompt).subspan(from, to - from);
+      const auto ticket = decoder.submit(plan, {&item, 1}, {});
+      while (!ticket->ready()) {
+        ticket->advance();
+        std::this_thread::yield();
+      }
+      logits = ticket->wait()[0].scoreLogits;
+      require(ticket->sample().imageEncodeMilliseconds > 0, "image encode time was charged to the prompt's rows");
+      require(encoded() == (to > split ? 2u : 1u), "a prefill encoded other images than those it reaches");
+      from = to;
+    }
+    decoder.end(request.id);
+    require(logits.size() == std::size(scored) && std::isfinite(logits[0]), "missing image score");
+    return logits;
+  };
+  const auto whole = score(0, end);
+  require(score(0, end) == whole, "staged images are not deterministic");
+  static_cast<void>(score(0, split));
+  require(score(63, end) != whole, "an image's pixels did not reach the prompt");
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -3044,6 +3105,7 @@ int main(int argc, char **argv) {
     } else if (argc >= 3) {
       verifyMixedBatch(backend, argv[2], argc == 4 ? splash::model::NemoChonk::minimumExpertMemoryBytes() : 0);
       verifyThinkingBudget(backend, argv[2]);
+      verifyStagedImages(backend, argv[2]);
     }
     // The final source-change test intentionally fails a host step, which
     // marks that backend unhealthy. Keep it separate from other commands.

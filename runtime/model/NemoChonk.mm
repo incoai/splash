@@ -29,6 +29,7 @@
 #include <array>
 #include <cmath>
 #include <cstring>
+#include <deque>
 #include <optional>
 #include <string>
 #include <thread>
@@ -1697,6 +1698,12 @@ struct NemoChonk::Impl final {
     uint32_t offset, count;
     MetalBuffer embeddings;
   };
+  // An image of a lane's prompt whose encode has not run, in prompt order.
+  struct StagedImage {
+    uint32_t offset;
+    ops::ImageGrid grid;
+    MetalBuffer pixels, embeddings;
+  };
   struct Lane {
     uint32_t used = 0, pending = 0;
     bool predict = false;
@@ -1710,6 +1717,7 @@ struct NemoChonk::Impl final {
     uint32_t pendingContextStart = 0, pendingContextRows = 0;
     std::vector<ops::DeltaProductState> states;
     std::vector<ImageRow> images;
+    std::deque<StagedImage> stagedImages;
     MetalBuffer pages;
     MetalBuffer logits;
     std::unique_ptr<DFlashDraftRing> draftRing;
@@ -3637,7 +3645,25 @@ void NemoChonk::reset(bool predict, uint32_t lane) {
   impl_->laneAt(lane).predict = predict && impl_->hasPredictor;
 }
 
-void NemoChonk::dropImages(uint32_t lane) { impl_->laneAt(lane).images.clear(); }
+void NemoChonk::dropImages(uint32_t lane) {
+  impl_->laneAt(lane).images.clear();
+  impl_->laneAt(lane).stagedImages.clear();
+}
+
+uint32_t NemoChonk::stagedImages(uint32_t lane, uint32_t end) const {
+  return static_cast<uint32_t>(
+      std::ranges::count_if(impl_->laneAt(lane).stagedImages, [end](const auto &image) { return image.offset < end; }));
+}
+
+metal::CommandTicket NemoChonk::encodeImage(uint32_t lane, metal::CommandCompletion completion) {
+  const auto &staged = impl_->laneAt(lane).stagedImages;
+  if (staged.empty()) throw std::logic_error("no staged Pixtral image");
+  CommandGraph graph;
+  impl_->encoder->encode(graph, staged.front().grid, staged.front().pixels, staged.front().embeddings);
+  return impl_->backend.submitCommandAsync(graph.dispatches(), std::move(completion));
+}
+
+void NemoChonk::finishImage(uint32_t lane) { impl_->laneAt(lane).stagedImages.pop_front(); }
 
 void NemoChonk::prepareImages(const ModelRequest &request, uint32_t laneIndex) {
   auto &model = *impl_;
@@ -3662,9 +3688,6 @@ void NemoChonk::prepareImages(const ModelRequest &request, uint32_t laneIndex) {
     std::memcpy(input.contents(), pixels.data(), bytes);
     pixels = pixels.subspan(bytes);
     const auto output = shared(backend, image.tokens * Impl::rowBytes, "image embeddings");
-    CommandGraph graph;
-    model.encoder->encode(graph, image.grid(), input, output);
-    static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
     // Each grid row has its own separator. Those positions keep the text
     // embedding even when the row straddles two prefill commands.
     for (uint32_t y = 0; y < height; ++y) {
@@ -3675,6 +3698,7 @@ void NemoChonk::prepareImages(const ModelRequest &request, uint32_t laneIndex) {
         throw std::invalid_argument("invalid Pixtral image markers");
       lane.images.push_back({start, width, backend.view(output, y * width * Impl::rowBytes, width * Impl::rowBytes)});
     }
+    lane.stagedImages.push_back({image.offset, image.grid(), input, output});
   }
 }
 
