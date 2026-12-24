@@ -19,7 +19,7 @@ from . import protocol as wire
 from . import request_fields
 from . import videos as video_input
 from .backend import Job, ReasoningRequest
-from .chat_format import REASONING_EFFORTS, TEKKEN, named_effort
+from .chat_format import REASONING_EFFORTS, TEKKEN, ChatFormat, named_effort
 from .chat_messages import media_urls, normalize_messages, template_messages
 from .chat_templates import (
     LATER_SYSTEM_UNSUPPORTED,
@@ -221,6 +221,9 @@ class RenderedPrompt:
     # Whether the generation prompt opened the model's answer
     # (ChatFormat.answer_opening).
     answering: bool = False
+    # Tekken may leave the opening to the model after a tool result. Use
+    # the same per-turn format for grammar, budget, and response parsing.
+    output_format: ChatFormat | None = None
 
 
 @dataclass(frozen=True)
@@ -1374,6 +1377,7 @@ class Frontend:
         )
         prompt_tokens, prepared_images = rendered.tokens, rendered.images
         image_positions, thinking = rendered.image_positions, rendered.thinking
+        chat_format = rendered.output_format or self.chat_format
         constraint = None
         remaining_request_time(deadline)
         if constrained:
@@ -1384,7 +1388,7 @@ class Frontend:
                             tool_policy,
                             thinking,
                             response_schema,
-                            chat_format=self.chat_format,
+                            chat_format=chat_format,
                             reasoning=reasoning,
                         ),
                         timeout=remaining_request_time(deadline),
@@ -1395,14 +1399,14 @@ class Frontend:
                         json_grammar(
                             response_schema,
                             thinking,
-                            chat_format=self.chat_format,
+                            chat_format=chat_format,
                             reasoning=reasoning,
                         ),
                         timeout=remaining_request_time(deadline),
                     )
             # A grammar reads each of the model's messages whole, and the
             # generation prompt wrote the start of the first.
-            begun = "" if thinking else self.chat_format.prompt_opens
+            begun = "" if thinking else chat_format.prompt_opens
             if constraint is not None and begun:
                 constraint.commit(self._tokenize(begun))
         remaining_request_time(deadline)
@@ -1437,7 +1441,7 @@ class Frontend:
         # budget's end does, in a format that takes one.
         if (
             thinking
-            and self.chat_format.takes_thinking_budget
+            and chat_format.takes_thinking_budget
             and constraint is None
             and not options.ignore_eos
             and (
@@ -1461,15 +1465,15 @@ class Frontend:
                 prompt.enable_thinking,
                 prompt.template_effort,
             ),
-            chat_format=self.chat_format,
+            chat_format=chat_format,
             # A generation prompt that opens the reasoning (thinking) or a
             # model that opens it itself (budget_start_ids) is a budget's,
             # where the format takes one: a request's budget is dropped
             # otherwise, and its output is not capped.
             thinking_token_budget=(
                 options.thinking_token_budget
-                if self.chat_format.takes_thinking_budget
-                and (thinking or self.chat_format.budget_start_ids)
+                if chat_format.takes_thinking_budget
+                and (thinking or chat_format.budget_start_ids)
                 else None
             ),
             tool_policy=tool_policy,

@@ -2013,6 +2013,54 @@ void verifyThinkingBudget(MetalBackend &backend, const std::filesystem::path &di
   require(end != output.end() && end - output.begin() <= budgets[1].tokens, "queued token exceeded thinking budget");
   for (const auto &item : items) decoder.end(item.requestId);
 
+  // The prompt ends at a tool result. Force the two possible openings on
+  // separate lanes, then exercise the mask transition and the budget. The
+  // opening itself must not consume the one token of thinking text.
+  {
+    constexpr uint32_t call = 9, text = 2048;
+    const uint32_t reply[] = {1, 5, 6, 3, text, 4, 7, text, 8};
+    const splash::ThinkingBudget optional{1, {close}, close, {think}};
+    for (auto &item : items) {
+      splash::ModelRequest request{};
+      request.id = item.requestId;
+      request.prompt = reply;
+      request.maxNewTokens = 12;
+      request.constraint = splash::ConstraintMode::TokenMask;
+      request.thinkingBudget = &optional;
+      require(decoder.begin(request).granted(), "optional thinking lane not admitted");
+      item.logicalPosition = 0;
+      item.inputTokens = reply;
+      item.tokenCount = std::size(reply);
+    }
+    plan.kind = splash::WorkKind::Prefill;
+    static_cast<void>(decoder.submit(plan, items, {})->wait());
+    for (auto &item : items) {
+      item.logicalPosition = std::size(reply);
+      item.inputTokens = {};
+      item.tokenCount = 1;
+    }
+    plan.kind = splash::WorkKind::Decode;
+    const auto select = [&](uint32_t first, uint32_t second) {
+      const uint32_t wanted[] = {first, second};
+      for (size_t i = 0; i < items.size(); ++i) {
+        std::vector<uint32_t> mask(splash::model::NemoChonk::vocabulary / 32);
+        mask[wanted[i] / 32] = 1u << (wanted[i] % 32);
+        require(!decoder.provideMask(items[i].requestId, mask, {}), "optional thinking mask rejected");
+      }
+      const auto step = decoder.submit(plan, items, {})->wait();
+      for (size_t i = 0; i < items.size(); ++i) {
+        require(step[i].failure.empty() && step[i].outputTokens == std::vector<uint32_t>{wanted[i]},
+                "optional thinking mask or budget mismatch");
+        ++items[i].logicalPosition;
+      }
+    };
+    select(think, call);
+    select(text, text);
+    select(close, 32);
+    select(call, text);
+    for (const auto &item : items) decoder.end(item.requestId);
+  }
+
   // Mid-command stateCaptures must advance asynchronously via ticket->advance()
   // and produce a restorable prefix state matching direct prefill.
   {

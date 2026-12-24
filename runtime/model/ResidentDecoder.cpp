@@ -181,6 +181,13 @@ struct ResidentDecoder::Sequence final {
     return sampling.presencePenalty || sampling.frequencyPenalty || sampling.repetitionPenalty != 1;
   }
 
+  // Only the first draw may open a block. It runs on the host before
+  // any draft rows, so the GPU always sees the post-opening mask.
+  bool canOpenThinking() const {
+    return !generated && !thinking && budget && budget->tokens && budget->start.size() == 1 &&
+           budget->start.front() == kThink;
+  }
+
   uint32_t allowMask() const {
     uint32_t m = TEXT_ALLOW_MASKED;
     if (!ignoreEos) m |= TEXT_ALLOW_END;
@@ -302,7 +309,13 @@ struct ResidentDecoder::Sequence final {
   }
 
   void accept(uint32_t token, ModelStepResult &result) {
-    if (token == kEndThink || stopsThinking(token)) thinking = false;
+    if (token == kThink && canOpenThinking()) {
+      // The cutoff uses output positions, but the opening spends no budget.
+      thinking = true;
+      if (budget->tokens < limit) ++budget->tokens;
+    } else if (stopsThinking(token)) {
+      thinking = false;
+    }
     if (hasPenalties()) ++counts[token];
     result.outputTokens.push_back(token);
     lookup.append(std::span<const uint32_t>(&token, 1));
@@ -316,7 +329,7 @@ struct ResidentDecoder::Sequence final {
 
   bool tokenAllowed(uint32_t id) const {
     if (id < kText && !(id == kEnd && !ignoreEos) && !(id == kEndThink && thinking) &&
-        !(tools && !thinking && (id == kCall || id == kArgs)))
+        !(id == kThink && canOpenThinking()) && !(tools && !thinking && (id == kCall || id == kArgs)))
       return false;
     return !constrained || (mask[id / 32] & (1u << (id % 32)));
   }

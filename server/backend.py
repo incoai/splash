@@ -16,7 +16,7 @@ from tokenizers.decoders import DecodeStream
 from . import json_codec, supervision
 from . import protocol as wire
 from . import runtime as engine_runtime
-from .chat_format import THINK_END, ChatFormat
+from .chat_format import TEKKEN_AFTER_TOOL, THINK_END, ChatFormat
 from .constraints import TokenConstraint
 from .diagnostics import print_status
 from .errors import APIError, CapacityError, ConstraintError, ContextLengthError
@@ -1469,7 +1469,12 @@ class NativeBackend:
             opening = len(chat_format.budget_start_ids)
             if chat_format.prompt_opens:
                 opening -= _begun(job.prompt_tokens, chat_format.budget_start_ids)
-        if budget is None or budget + opening >= max_new:
+        if chat_format == TEKKEN_AFTER_TOOL:
+            # Nano uses the start token to authorize an optional opening.
+            # Always send it (raw completions don't get one), preserving a
+            # zero budget even when only one output token fits.
+            budget = max_new if budget is None else min(budget, max_new)
+        elif budget is None or budget + opening >= max_new:
             if not job.flags & wire.RequestFlag.STRICT_THINKING:
                 return None
             budget = max_new

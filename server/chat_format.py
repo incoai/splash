@@ -12,7 +12,7 @@ the standard library, as the installer reads it through families.py and the
 launcher through serve_options."""
 
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 # The tags Qwen's and Flint's templates frame reasoning and calls with, each
 # one token of their tokenizers: a think block, and a call's opening and
@@ -792,6 +792,10 @@ TEKKEN = ChatFormat(
     turn_openings=("[INST]",),
     image_pad="[IMG]",
 )
+# Only for the output of a thinking-enabled turn following tool results.
+# Keep TEKKEN's prompt-driven switch for user turns and explicit reasoning off.
+TEKKEN_AFTER_TOOL = replace(TEKKEN, think_start_ids=(34,))
+
 # Muse Glimmer's (MuseGlimmer.hpp), as its template and its
 # response_template lay a turn out: each of the model's messages is
 # <|start|>assistant to=RECIPIENT<|message|> and its text, the two tags
