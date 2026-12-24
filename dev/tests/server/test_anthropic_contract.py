@@ -1174,7 +1174,7 @@ class AnthropicHTTPContractTest(HarnessTestCase):
                 )
                 self.assertEqual(status, 400, payload)
         self.assertEqual(runtime.requests, [])
-        # Splash compacts nothing: the model reads the input as sent.
+        # context_management compacts nothing: the model reads the input as sent.
         accepted = (
             {},
             {"truncation": None, "context_management": None},

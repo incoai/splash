@@ -406,6 +406,17 @@ class ClientTests(unittest.TestCase):
             },
         )
 
+    def test_codex_asks_the_server_for_summaries_from_a_256k_context(self):
+        for context, capabilities in (
+            (256 * 1024, {"remote_compaction": "v2"}),
+            (256 * 1024 - 1, None),
+        ):
+            with self.subTest(context=context):
+                argv, _ = self.command("codex", context=context)
+                config = tomllib.loads("\n".join(argv[2::2]))
+                provider = config["model_providers"]["splash"]
+                self.assertEqual(provider.get("capabilities"), capabilities)
+
     def test_hermes_launch_writes_its_profile(self):
         # The user's own configuration, which Splash leaves as it is.
         self.hermes_root.mkdir()
@@ -1643,6 +1654,107 @@ class InstalledOpenCodeTests(unittest.TestCase):
     "set SPLASH_CODEX_BINARY for CLI routing test",
 )
 class InstalledCodexTests(unittest.TestCase):
+    def codex(self, harness, work, *arguments, prompt):
+        """Runs the installed Codex as `splash codex` does. It is signed out,
+        keeps its files in `work` and can only reach the harness's server.
+        Returns the exit code, the events and stderr."""
+        base_url = f"http://127.0.0.1:{harness.server.server_port}"
+        (work / "codex").mkdir(exist_ok=True)
+        environment = {
+            key: os.environ[key]
+            for key in ("PATH", "HOME", "TMPDIR")
+            if key in os.environ
+        }
+        environment.update(
+            CODEX_HOME=str(work / "codex"),
+            HTTP_PROXY=base_url,
+            HTTPS_PROXY=base_url,
+            ALL_PROXY=base_url,
+            NO_PROXY="127.0.0.1,localhost",
+        )
+        argv, environment = clients.command(
+            "codex",
+            os.environ["SPLASH_CODEX_BINARY"],
+            base_url,
+            "test-model",
+            harness.app.max_context,
+            environment,
+            input_modalities=["text", "image", "pdf"],
+            client_args=[
+                *arguments,
+                "--ignore-user-config",
+                "--ignore-rules",
+                "--skip-git-repo-check",
+                "--json",
+                "-c",
+                'cli_auth_credentials_store="ephemeral"',
+                "-c",
+                "model_providers.splash.stream_max_retries=1",
+                "-",
+            ],
+        )
+        process = subprocess.Popen(
+            argv,
+            cwd=work,
+            env=environment,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            start_new_session=True,
+        )
+        try:
+            stdout, stderr = process.communicate(prompt, timeout=45)
+        finally:
+            if process.poll() is None:
+                os.killpg(process.pid, signal.SIGKILL)
+                process.communicate(timeout=5)
+        events = [
+            json.loads(line) for line in stdout.splitlines() if line.startswith("{")
+        ]
+        return process.returncode, events, stderr
+
+    def test_a_conversation_goes_on_from_a_summary_the_server_wrote(self):
+        from dev.tests.server_fixtures import (
+            FakeRuntime,
+            FakeTokenizer,
+            Harness,
+            Plan,
+        )
+
+        # Codex 0.162.0 and later sends three requests: the first turn, the
+        # summary and the second turn. Each answer is reasoning, the token that
+        # closes it and the text "answer".
+        runtime = FakeRuntime(*(Plan([[1], [26], [27]]) for _ in range(3)))
+        tokenizer = FakeTokenizer()
+        harness = Harness(runtime, tokenizer=tokenizer, max_context=262144, timeout=60)
+        self.addCleanup(harness.close)
+        with tempfile.TemporaryDirectory() as directory:
+            for arguments, prompt in (
+                (["exec"], "How is Paris?"),
+                (["exec", "resume", "--last"], "And Rome?"),
+            ):
+                exit_code, events, stderr = self.codex(
+                    harness,
+                    Path(directory),
+                    *arguments,
+                    "-c",
+                    "model_auto_compact_token_limit=1",
+                    prompt=prompt,
+                )
+                self.assertEqual(exit_code, 0, f"{events}{stderr[-2000:]}")
+                self.assertIn("turn.completed", [event["type"] for event in events])
+        (turn, turn_options), *_, (compaction, options), (resumed, _) = (
+            tokenizer.templates
+        )
+        self.assertEqual(options, turn_options)
+        self.assertEqual(compaction[: len(turn)], turn)
+        self.assertEqual(compaction[len(turn)]["content"], "answer\n")
+        contents = [message["content"] for message in resumed]
+        self.assertNotIn("answer\n", contents)
+        self.assertTrue(any(text.endswith("\n\nanswer") for text in contents), contents)
+        self.assertEqual(contents[-1], "And Rome?")
+
     def test_truncated_response_has_a_bounded_client_outcome(self):
         from dev.tests.server_fixtures import FakeRuntime, Harness, Plan
 
@@ -1651,64 +1763,16 @@ class InstalledCodexTests(unittest.TestCase):
         runtime = FakeRuntime(*(Plan([[4]], reason="length") for _ in range(32)))
         harness = Harness(runtime, max_context=131072, timeout=60)
         self.addCleanup(harness.close)
-        base_url = f"http://127.0.0.1:{harness.server.server_port}"
         with tempfile.TemporaryDirectory() as directory:
-            work = Path(directory)
-            (work / "codex").mkdir()
-            environment = {
-                key: os.environ[key]
-                for key in ("PATH", "HOME", "TMPDIR")
-                if key in os.environ
-            }
-            environment.update(
-                CODEX_HOME=str(work / "codex"),
-                HTTP_PROXY=base_url,
-                HTTPS_PROXY=base_url,
-                ALL_PROXY=base_url,
-                NO_PROXY="127.0.0.1,localhost",
+            exit_code, rows, stderr = self.codex(
+                harness,
+                Path(directory),
+                "exec",
+                "--ephemeral",
+                "--sandbox",
+                "read-only",
+                prompt="Reply with a long paragraph, without tools.\n",
             )
-            argv, environment = clients.command(
-                "codex",
-                os.environ["SPLASH_CODEX_BINARY"],
-                base_url,
-                "test-model",
-                131072,
-                environment,
-                input_modalities=["text", "image", "pdf"],
-                client_args=[
-                    "exec",
-                    "--ignore-user-config",
-                    "--ignore-rules",
-                    "--ephemeral",
-                    "--skip-git-repo-check",
-                    "--sandbox",
-                    "read-only",
-                    "--json",
-                    "-c",
-                    'cli_auth_credentials_store="ephemeral"',
-                    "-c",
-                    "model_providers.splash.stream_max_retries=1",
-                    "-",
-                ],
-            )
-            process = subprocess.Popen(
-                argv,
-                cwd=work,
-                env=environment,
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                start_new_session=True,
-            )
-            try:
-                stdout, stderr = process.communicate(
-                    "Reply with a long paragraph, without tools.\n", timeout=45
-                )
-            finally:
-                if process.poll() is None:
-                    os.killpg(process.pid, signal.SIGKILL)
-                    process.communicate(timeout=5)
             self.assertTrue(runtime.requests, stderr[-2000:])
             self.assertLess(
                 len(runtime.requests),
@@ -1722,19 +1786,16 @@ class InstalledCodexTests(unittest.TestCase):
                     request.frame.logical_max_output_tokens,
                     131072 - len(request.frame.prompt_tokens),
                 )
-            rows = [
-                json.loads(line) for line in stdout.splitlines() if line.startswith("{")
-            ]
             failed = [row for row in rows if row.get("type") == "turn.failed"]
             completed = [row for row in rows if row.get("type") == "turn.completed"]
-            self.assertTrue(failed or completed, stdout + stderr[-2000:])
+            self.assertTrue(failed or completed, f"{rows}{stderr[-2000:]}")
             if failed:
                 # Current clients surface incomplete as an error; a future
                 # client may accept the partial turn. Neither needs a server dialect.
                 self.assertIn("max_output_tokens", json.dumps(failed))
-                self.assertNotEqual(process.returncode, 0)
+                self.assertNotEqual(exit_code, 0)
             else:
-                self.assertEqual(process.returncode, 0, stderr[-2000:])
+                self.assertEqual(exit_code, 0, stderr[-2000:])
             self.assertEqual(runtime.pending_count, 0)
 
     def test_config_overrides_keep_requests_on_the_local_provider(self):

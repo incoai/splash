@@ -54,12 +54,14 @@ def delete(exchange, response_id):
 class Conversation:
     """What a Responses request's answer needs of its conversation beside
     the job: the response it continues, whether the answer is stored (until
-    the store refuses it), and the items stored with the answer's output,
-    None when it is not stored."""
+    the store refuses it), the items stored with the answer's output, None
+    when it is not stored, and whether the answer is a summary, which is
+    stored in place of those items."""
 
     previous_id: str | None
     store: bool
     items: list | None
+    compacting: bool = False
 
 
 def prepare(app, body, *, deadline, reserve_input, flags=wire.RequestFlag(0)):
@@ -92,7 +94,13 @@ def prepare(app, body, *, deadline, reserve_input, flags=wire.RequestFlag(0)):
             reserve_input(len(previous.history_json))
             previous_items = json_codec.loads(previous.history_json)
         items = [*previous_items, *canonical_input(body.get("input"))]
+        # A trigger asks for a summary of the items before it.
+        compacting = bool(items) and is_compaction_trigger(items[-1])
+        if compacting:
+            items.pop()
         chat, named = to_chat_body(body, items)
+        if compacting:
+            ask_for_summary(chat)
         with oldest_image_named(_image_paths(body.get("input"))):
             job = app.chat_job(
                 chat,
@@ -102,7 +110,9 @@ def prepare(app, body, *, deadline, reserve_input, flags=wire.RequestFlag(0)):
                 output_field="max_output_tokens",
                 responses_tools=named,
             )
-        conversation = Conversation(previous_id, store, items if store else None)
+        conversation = Conversation(
+            previous_id, store, items if store else None, compacting
+        )
         # The items stay charged to the request body budget until the job is
         # released.
         job.retained_input = conversation.items
@@ -118,9 +128,11 @@ def prepare(app, body, *, deadline, reserve_input, flags=wire.RequestFlag(0)):
 def persist(app, conversation, response, output):
     if not conversation.store:
         return
+    # A summary is stored in place of the items it covers.
+    items = () if conversation.compacting and output else conversation.items
     # The store encodes the history at once, so later changes to the
     # request's items or the output cannot reach it.
-    history = [*conversation.items, *output]
+    history = [*items, *output]
     if not app.response_store.put(response, history):
         response["store"] = False
         conversation.store = False
@@ -236,7 +248,9 @@ def _content(content):
 def normalize_input(instructions, items):
     """The Chat messages of a Responses input, and how its additional_tools
     items name their tools (to_chat_tools). Such an item declares its tools
-    where it occurs, as a system message's tools do in Chat."""
+    where it occurs, as a system message's tools do in Chat. A compaction
+    item becomes a user message with its summary, because every template
+    keeps user messages in place."""
     named = {}
     instructions = "" if instructions is None else instructions
     if not isinstance(instructions, str):
@@ -357,12 +371,18 @@ def normalize_input(instructions, items):
                 named = _merged_names(named, listed)
                 flush()
                 messages.append({"role": "system", "tools": tools})
+        elif kind == "compaction":
+            flush()
+            messages.append(
+                {"role": "user", "content": SUMMARY_INTRODUCTION + read_summary(item)}
+            )
         else:
             raise APIError(
                 400,
                 "only message, reasoning, function_call, function_call_output, "
-                "custom_tool_call, custom_tool_call_output and additional_tools "
-                "input items are supported",
+                "custom_tool_call, custom_tool_call_output, additional_tools and "
+                "compaction input items are supported, and a compaction_trigger as "
+                "the last item",
             )
     flush()
     return messages, named
@@ -393,6 +413,80 @@ def canonical_input(items):
     if not isinstance(items, list):
         raise APIError(400, "input must be a non-empty string or array")
     return items
+
+
+# SUMMARY_REQUEST asks the model for a summary. SUMMARY_INTRODUCTION comes
+# before that summary when a later request sends it back.
+SUMMARY_REQUEST = """\
+Create a handoff summary of this conversation for another LLM that will resume the \
+task. It will see your summary in place of the messages above.
+
+Include:
+- The user's goal, constraints and preferences
+- Current progress, and key decisions with the reasons for them
+- Important findings, including approaches that didn't work and anything still \
+uncertain
+- What remains to be done, with clear next steps
+- Any critical data, examples or references needed to continue
+
+Be concise and focus on what the next LLM needs to continue the work well. Tools \
+don't work during this step, so reply only with the text of the summary."""
+SUMMARY_INTRODUCTION = """\
+Earlier messages of this conversation were replaced by the summary below. Continue \
+from where it leaves off; the work it reports is done.
+
+"""
+# Marks the compaction items Splash made, so that it can refuse those of other
+# kinds of server. The summary follows as plain text, which is how clients save
+# the rest of the conversation, so Splash can still read it after a restart.
+SUMMARY_LABEL = "splash-summary:"
+
+
+def is_compaction_trigger(item):
+    return isinstance(item, dict) and item.get("type") == "compaction_trigger"
+
+
+def ask_for_summary(chat):
+    """Adds a message to `chat` that asks for a summary of the conversation.
+    The prompt before it stays the same, so the prefix cache still matches:
+    tool_choice none blocks tool calls and keeps the tools in the prompt.
+    The response format and stop strings are meant for an ordinary answer, so
+    they are removed."""
+    chat["messages"].append({"role": "user", "content": SUMMARY_REQUEST})
+    chat["tool_choice"] = "none"
+    chat.pop("response_format", None)
+    chat.pop("stop", None)
+
+
+def compaction_items(job, collected):
+    """The output of a compaction: one item with the summary. The client
+    replaces the conversation with that summary, so one the token limit cut
+    off is left out of the response, and an empty one is an error."""
+    if collected.result.reason == "length":
+        return []
+    summary = collected.content.strip()
+    if not summary:
+        raise APIError(500, "the model wrote no summary", "invalid_model_output")
+    return [
+        {
+            "id": output_item_id(job, "compaction", 0),
+            "type": "compaction",
+            "encrypted_content": SUMMARY_LABEL + summary,
+        }
+    ]
+
+
+def read_summary(item):
+    """The summary in a compaction item that a client sent back."""
+    content = item.get("encrypted_content")
+    if not isinstance(content, str) or not content.startswith(SUMMARY_LABEL):
+        raise APIError(
+            400,
+            "this compaction item was not made by Splash, and only the server that "
+            "made it can read it: continue the conversation there, or start a new one",
+            "invalid_encrypted_content",
+        )
+    return content.removeprefix(SUMMARY_LABEL)
 
 
 # A custom (freeform) Responses tool is the function of one string parameter
@@ -625,9 +719,12 @@ def complete(exchange, job, *, conversation):
     )
     result = collected.result
     incomplete = result.reason == "length"
-    output = output_items(
-        job, sequencer.finish(collected.cut, collected.reasoning_open)
-    )
+    if conversation.compacting:
+        output = compaction_items(job, collected)
+    else:
+        output = output_items(
+            job, sequencer.finish(collected.cut, collected.reasoning_open)
+        )
     response = response_object(
         app.response_model,
         job,
@@ -781,12 +878,16 @@ def stream(exchange, job, *, conversation):
             exchange.sse_keepalive()
 
     def run():
+        # A summary is sent when it is complete. The sequencer stays empty, so
+        # until then keepalive sends response.in_progress events, which reset a
+        # client's timeout.
+        compacting = conversation.compacting
         collected = exchange.collect(
             job,
             on_start=begin,
             streaming=True,
-            on_text=sequencer.text,
-            on_tool_delta=sequencer.tool,
+            on_text=None if compacting else sequencer.text,
+            on_tool_delta=None if compacting else sequencer.tool,
             on_idle=keepalive,
             on_progress=lambda progress: send(
                 "response.in_progress",
@@ -796,7 +897,17 @@ def stream(exchange, job, *, conversation):
         )
         result = collected.result
         incomplete = result.reason == "length"
-        sequencer.finish(collected.cut, collected.reasoning_open)
+        if compacting:
+            for index, item in enumerate(compaction_items(job, collected)):
+                send(
+                    "response.output_item.added",
+                    output_index=index,
+                    item={**item, "encrypted_content": ""},
+                )
+                send("response.output_item.done", output_index=index, item=item)
+                output.append(item)
+        else:
+            sequencer.finish(collected.cut, collected.reasoning_open)
         status = "incomplete" if incomplete else "completed"
         response = snapshot(status, output, result=result, called=collected.called)
         persist(app, conversation, response, output)
@@ -870,6 +981,7 @@ _ITEM_PREFIXES = {
     "text": "msg",
     "tool": "fc",
     "custom": "ctc",
+    "compaction": "cmp",
 }
 
 

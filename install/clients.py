@@ -34,6 +34,11 @@ INSTALL_URLS = {
 # for 16,384. OpenCode and Hermes get a quarter of a window smaller than four
 # times this instead (_Server.response_tokens).
 CLIENT_RESPONSE_TOKENS = 32768
+# The smallest context in which Codex asks Splash for a summary. Afterwards
+# Codex keeps up to 256,000 bytes of the user's latest messages. A web server
+# log of that size is about 139,000 tokens (Qwen4's tokenizer), more than a 128K
+# context can hold, so smaller contexts use Codex's own request.
+CODEX_COMPACTION_CONTEXT = 256 * 1024
 OPENCODE_AGENTS = ("build", "plan", "general", "explore", "title", "compaction")
 OPENCODE_EFFORTS = ("none", "low", "medium", "high", "xhigh")
 OPENCODE_CONFIG_ERROR = "OPENCODE_CONFIG_CONTENT must be a JSON object"
@@ -337,13 +342,19 @@ def _selects_opencode_server(arguments):
 
 def _codex(path, server, environment, arguments):
     environment["SPLASH_API_KEY"] = server.api_key
+    # Codex before 0.162.0 ignores this setting and sends its own request.
+    compaction = (
+        ',capabilities={remote_compaction="v2"}'
+        if server.context >= CODEX_COMPACTION_CONTEXT
+        else ""
+    )
     settings = {
         "model": json.dumps(server.model),
         "web_search": json.dumps("disabled"),
         "model_provider": json.dumps("splash"),
         "model_providers.splash": (
             f'{{name="Splash",base_url={json.dumps(server.endpoint)},'
-            'env_key="SPLASH_API_KEY",wire_api="responses"}'
+            f'env_key="SPLASH_API_KEY",wire_api="responses"{compaction}}}'
         ),
         "model_context_window": str(server.context),
         # Override a possible threshold from the user's other model. The
