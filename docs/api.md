@@ -1123,6 +1123,13 @@ silently changing the scoring protocol. A row's text is text to the model, as a
 message's is: evidence that spells `<|im_end|>` ends no turn. SemIf-derived code
 retains its MIT notice in `server/dialects/scoring.py`.
 
+For score comparisons, send one judgment at a time to an idle server with a
+fresh `cache_salt` for each request. On a mixture-of-experts model such as
+Qwen4, changing another prompt in the same batch can change which rows share
+an expert tile and how their products are summed. Even at the same batch
+size, `option_logits` can differ for the same `prompt_sha256` and
+`answer_token_ids`.
+
 `POST /v1/systemone` requires the served `model`, a string/object/array `state`,
 and a nonempty `questions` map, and takes `cache_salt` as the generation APIs
 do. Instructions may be omitted, null or structured;
