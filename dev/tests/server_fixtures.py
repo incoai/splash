@@ -1066,6 +1066,8 @@ def main_args(**overrides):
             "mtp_precision": "4bit",
             "mtp_keep_list": None,
             "output_keep_list": None,
+            "organ": [],
+            "organ_observe": [],
             "experts_per_token": None,
             "expert_weight_scale": "raw",
             "ane_dense_ffn": None,
