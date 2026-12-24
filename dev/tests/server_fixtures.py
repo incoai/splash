@@ -1092,6 +1092,7 @@ def main_args(**overrides):
             "ple_file_cache": "auto",
             "expert_memory": None,
             "expert_file_cache": "off",
+            "experts_per_token": serve_options.MODEL_EXPERTS_PER_TOKEN,
             "sparse_kv_memory": None,
             "weights": "original",
             "kv_format": "int8",

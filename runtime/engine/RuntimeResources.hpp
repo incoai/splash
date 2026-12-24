@@ -218,6 +218,9 @@ struct RuntimeResourcesConfig {
   // store. A size that holds every expert loads them with their layers and
   // says it is ignored, and so does a dense target.
   StreamedSetting expertMemory;
+  // --experts-per-token: the routed experts a token of the resident target
+  // takes; 0, the model's own count.
+  uint32_t expertsPerToken = 0;
   // --expert-file-cache: allow cached reads of streamed experts on decode.
   bool expertFileCache = false;
   // --sparse-kv-memory: the target of a spill-capable target's hot block

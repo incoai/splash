@@ -99,6 +99,10 @@ UNUSABLE = {
         "--loop-adapter",
     },
 }
+# NemoChonk alone is served with fewer experts a token than its own.
+for _name, _flags in UNUSABLE.items():
+    if _name != "NemoChonk-Nano-95B-A7B":
+        _flags.add("--experts-per-token")
 # The context each family's models serve: their native window, and the most
 # past it, with YaRN, which stretches only the Qwen families'. Inkling 2's own
 # window, 1048576 tokens, is served up to the 1010000 it was validated at;

@@ -57,9 +57,11 @@ private:
 // The name of the directory a persistent tier of the resident target keeps
 // its files in, as persistentCacheNamespace names the other targets': from
 // the pack (model::NemoChonk::packIdentity), whether its trunk was quantized
-// as it loaded, and the format and sizes of what the copies hold.
+// as it loaded, the format and sizes of what the copies hold, and the experts
+// a token takes where they are not the model's own count (0).
 [[nodiscard]] std::string residentCacheNamespace(std::string_view packIdentity, bool quantizedTrunk,
-                                                 uint64_t stateBytes, uint64_t pageBytes);
+                                                 uint64_t stateBytes, uint64_t pageBytes,
+                                                 uint32_t expertsPerToken = 0);
 
 // The resident target's prefix cache: its pages and states in memory and,
 // with a quota (RuntimeResourcesConfig::cacheDisk), their copies on the SSD

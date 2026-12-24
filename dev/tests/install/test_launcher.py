@@ -680,6 +680,8 @@ class LauncherTests(unittest.TestCase):
             "--cache-point-spacing",
             "--cache-first",
             "--prefill-checkpoints",
+            # NemoChonk's alone.
+            "--experts-per-token",
         }
         self.assertIn("--max-memory", flags)
         table = Path(launcher.__file__).resolve().parents[1] / (

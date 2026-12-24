@@ -161,7 +161,7 @@ void printUsage(std::string_view executable) {
       " [--idle-release SECONDS|off] [--idle-sleep prevent|allow] [--ane on|off]"
       " [--activations auto|bf16] [--weights original|auto] [--relaunch-context TOKENS]"
       " [--ple-memory BYTES|auto|off] [--ple-file-cache on|off|auto]"
-      " [--expert-memory BYTES|auto|off] [--expert-file-cache on|off] [--sparse-kv-memory BYTES|auto]"
+      " [--expert-memory BYTES|auto|off] [--expert-file-cache on|off] [--experts-per-token N] [--sparse-kv-memory BYTES|auto]"
       " [--kv-spill always] [--verify-rows auto|all]"
       " [--max-concurrent-requests REQUESTS]");
   writeStderrLine("       " + command + " model-check mlx-affine none|safetensors CONFIG [SHARDS] [DRAFT_CONFIG]");
@@ -251,6 +251,7 @@ bootstrapConfig(const engine::NativeArguments &arguments) {
   config.resources.pleFileCache = arguments.pleFileCache;
   config.resources.expertMemory = arguments.expertMemory;
   config.resources.expertFileCache = arguments.expertFileCache;
+  config.resources.expertsPerToken = arguments.expertsPerToken;
   config.resources.sparseKvMemory = arguments.sparseKvMemory;
   config.resources.kvSpillAlways = arguments.kvSpillAlways;
   config.resources.verifyRows = arguments.verifyRows;
@@ -399,6 +400,7 @@ int serveResident(engine::RuntimeBootstrapConfig config, engine::FdTransport &tr
   // One pool reads the streamed experts and the SSD cache.
   const auto readers = std::make_shared<model::SsdReaders>(model::kSsdReaders);
   expertStreaming.readers = readers;
+  if (resources.expertsPerToken) expertStreaming.perToken = resources.expertsPerToken;
   const ClaimId claim = governor.ledger().open({.cls = ClaimClass::Floor});
   {
     MemoryGovernor::Scope start(governor, claim);

@@ -28,7 +28,7 @@ DiskTier openTier(const RuntimeResourcesConfig &config, const model::ResidentDec
       config.persistentCache
           ? residentCacheNamespace(model::NemoChonk::packIdentity(config.modelRoot),
                                    config.weights == model::gguf::Float16Weights::Q8_0, stateBytes,
-                                   format.payloadBytes(kv::Component::Base))
+                                   format.payloadBytes(kv::Component::Base), config.expertsPerToken)
           : std::string{};
   return openDiskTier(config, name, quota,
                       {{model::SlotFile::slotBytesFor(format.payloadBytes(kv::Component::Base)), options}},
@@ -38,11 +38,13 @@ DiskTier openTier(const RuntimeResourcesConfig &config, const model::ResidentDec
 } // namespace
 
 std::string residentCacheNamespace(std::string_view packIdentity, bool quantizedTrunk, uint64_t stateBytes,
-                                   uint64_t pageBytes) {
+                                   uint64_t pageBytes, uint32_t expertsPerToken) {
   std::ostringstream canonical;
   canonical << "splash-resident-cache-v" << kPersistentCacheFormat << '.' << model::NemoChonk::cacheFormat << '\n'
             << packIdentity << (quantizedTrunk ? " trunk q8_0\n" : "\n") << "page " << kv::kPageTokens << ' '
             << pageBytes << "\nstate " << stateBytes << '\n';
+  if (expertsPerToken && expertsPerToken != model::NemoChonk::expertsPerToken)
+    canonical << "experts " << expertsPerToken << '\n';
   return model::weightDigest(canonical.str()).substr(0, CacheDirectory::kNamespaceDigits);
 }
 

@@ -1907,6 +1907,10 @@ kernel void shared_routed_sum(device bfloat *shared [[buffer(0)]], device const 
   shared[i] = bfloat(float(shared[i]) + float(routed[i]));
 }
 
+// The experts a token takes, at most LATENT_ROUTES: the best of one order, and
+// the stride of every buffer that holds a value a route.
+constant uint kRoutes [[function_constant(LATENT_CONSTANT_ROUTES)]];
+
 // Bias chooses the routes. The normalized mixture uses the unbiased scores.
 kernel void latent_routes(device const float *logits [[buffer(0)]], device const float *bias [[buffer(1)]],
                           device uint *experts [[buffer(2)]], device float *weights [[buffer(3)]],
@@ -1919,7 +1923,7 @@ kernel void latent_routes(device const float *logits [[buffer(0)]], device const
   float sum = 0;
   uint route[LATENT_ROUTES];
   float probability[LATENT_ROUTES];
-  for (uint j = 0; j < LATENT_ROUTES; ++j) {
+  for (uint j = 0; j < kRoutes; ++j) {
     float best = -INFINITY;
     uint expert = 0;
     for (uint i = 0; i < LATENT_EXPERTS / 32; ++i) {
@@ -1935,9 +1939,9 @@ kernel void latent_routes(device const float *logits [[buffer(0)]], device const
     sum += probability[j];
     if (lane == index % 32) scores[index / 32] = -INFINITY;
   }
-  if (lane < LATENT_ROUTES) {
-    experts[row * LATENT_ROUTES + lane] = route[lane];
-    weights[row * LATENT_ROUTES + lane] = 3.16f * probability[lane] / sum;
+  if (lane < kRoutes) {
+    experts[row * kRoutes + lane] = route[lane];
+    weights[row * kRoutes + lane] = 3.16f * probability[lane] / sum;
   }
 }
 
@@ -1971,7 +1975,7 @@ inline void latent_project(device const bfloat *x, device const uchar *expert_pa
   constexpr uint outputs = Up ? LATENT_HIDDEN : LATENT_WIDTH;
   const uint col0 = (group.x * 8u + sg) * 2u;
   const ulong row0 = ulong(col0);
-  const ulong input = ulong(Up ? group.y / LATENT_ROUTES : group.y) * inputs;
+  const ulong input = ulong(Up ? group.y / kRoutes : group.y) * inputs;
   device const uint4 *x_quads = reinterpret_cast<device const uint4 *>(x + input);
   float a0 = 0.0f, b0 = 0.0f;
   if constexpr (Up) {
@@ -2074,10 +2078,10 @@ inline void latent_dedup_impl(device const bfloat *x, device const uchar *expert
   const uint r2 = Live > 2u ? grouped_routes[start + 2u] : r0;
   const uint r3 = Live > 3u ? grouped_routes[start + 3u] : r0;
   const ulong row0 = ulong(col0);
-  device const uint4 *x0 = reinterpret_cast<device const uint4 *>(x + ulong(Up ? r0 / LATENT_ROUTES : r0) * inputs);
-  device const uint4 *x1 = reinterpret_cast<device const uint4 *>(x + ulong(Up ? r1 / LATENT_ROUTES : r1) * inputs);
-  device const uint4 *x2 = reinterpret_cast<device const uint4 *>(x + ulong(Up ? r2 / LATENT_ROUTES : r2) * inputs);
-  device const uint4 *x3 = reinterpret_cast<device const uint4 *>(x + ulong(Up ? r3 / LATENT_ROUTES : r3) * inputs);
+  device const uint4 *x0 = reinterpret_cast<device const uint4 *>(x + ulong(Up ? r0 / kRoutes : r0) * inputs);
+  device const uint4 *x1 = reinterpret_cast<device const uint4 *>(x + ulong(Up ? r1 / kRoutes : r1) * inputs);
+  device const uint4 *x2 = reinterpret_cast<device const uint4 *>(x + ulong(Up ? r2 / kRoutes : r2) * inputs);
+  device const uint4 *x3 = reinterpret_cast<device const uint4 *>(x + ulong(Up ? r3 / kRoutes : r3) * inputs);
   float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
   float b0 = 0.0f, b1 = 0.0f, b2 = 0.0f, b3 = 0.0f;
   if constexpr (Up) {
@@ -2262,8 +2266,8 @@ kernel void latent_combine(device const bfloat *values [[buffer(0)]], device con
   float square = 0;
   for (uint i = 0; i < LATENT_WIDTH / 256; ++i) {
     float sum = 0;
-    for (uint j = 0; j < LATENT_ROUTES; ++j) {
-      const uint route = row * LATENT_ROUTES + j;
+    for (uint j = 0; j < kRoutes; ++j) {
+      const uint route = row * kRoutes + j;
       sum += weights[route] * float(values[route * LATENT_WIDTH + i * 256 + tid]);
     }
     result[i] = float(bfloat(sum));
@@ -2343,7 +2347,7 @@ kernel void latent_routes_group(device const float *logits [[buffer(0)]],
                                 uint sg [[simdgroup_index_in_threadgroup]]) {
   const uint rows = params.x;
   const uint max_rows = params.y;
-  const uint count = rows * LATENT_ROUTES;
+  const uint count = rows * kRoutes;
   threadgroup uint tg_routes[16u * LATENT_ROUTES];
   threadgroup atomic_uint counts[LATENT_EXPERTS];
   threadgroup atomic_uint cursor[LATENT_EXPERTS];
@@ -2359,7 +2363,7 @@ kernel void latent_routes_group(device const float *logits [[buffer(0)]],
     float sum = 0.0f;
     uint route[LATENT_ROUTES];
     float probability[LATENT_ROUTES];
-    for (uint j = 0; j < LATENT_ROUTES; ++j) {
+    for (uint j = 0; j < kRoutes; ++j) {
       float best = -INFINITY;
       uint expert = 0u;
       for (uint i = 0; i < LATENT_EXPERTS / 32u; ++i) {
@@ -2375,8 +2379,8 @@ kernel void latent_routes_group(device const float *logits [[buffer(0)]],
       sum += probability[j];
       if (lane == index % 32u) scores[index / 32u] = -INFINITY;
     }
-    if (lane < LATENT_ROUTES) {
-      const uint slot = sg * LATENT_ROUTES + lane;
+    if (lane < kRoutes) {
+      const uint slot = sg * kRoutes + lane;
       experts[slot] = route[lane];
       weights[slot] = 3.16f * probability[lane] / sum;
       tg_routes[slot] = route[lane];
@@ -2426,7 +2430,7 @@ kernel void latent_gather_x(device const bfloat *x [[buffer(0)]], device const u
                             uint tid [[thread_index_in_threadgroup]]) {
   constexpr uint kQuads = LATENT_WIDTH / 8; // 96
   if (tid < kQuads) {
-    const uint row = grouped_routes[g] / LATENT_ROUTES;
+    const uint row = grouped_routes[g] / kRoutes;
     reinterpret_cast<device uint4 *>(grouped_x + ulong(g) * LATENT_WIDTH)[tid] =
         reinterpret_cast<device const uint4 *>(x + ulong(row) * LATENT_WIDTH)[tid];
   }
@@ -2611,7 +2615,7 @@ kernel void latent_grid_project(device const bfloat *x [[buffer(0)]], device con
                                 uint sg [[simdgroup_index_in_threadgroup]]) {
   device const uchar *slot = latent_slot(slot_table, chunk_addrs, route[g.y], at);
   if (!slot) return;
-  device const bfloat *rows[1] = {x + ulong(Up ? g.y / LATENT_ROUTES : g.y) * (Up ? LATENT_WIDTH : LATENT_HIDDEN)};
+  device const bfloat *rows[1] = {x + ulong(Up ? g.y / kRoutes : g.y) * (Up ? LATENT_WIDTH : LATENT_HIDDEN)};
   const uint dst[1] = {g.y};
   latent_grid_rows<F, Up, 1>(rows, LatentPlanes<F>(slot, at), dst, (g.x * 8u + sg) * latent_grid_columns<Up>(), y, lane);
 }
@@ -2624,7 +2628,7 @@ inline void latent_grid_tile(device const bfloat *x, LatentPlanes<F> planes, dev
 #pragma unroll
   for (uint r = 0; r < Live; ++r) {
     dst[r] = routes[r];
-    rows[r] = x + ulong(Up ? dst[r] / LATENT_ROUTES : dst[r]) * (Up ? LATENT_WIDTH : LATENT_HIDDEN);
+    rows[r] = x + ulong(Up ? dst[r] / kRoutes : dst[r]) * (Up ? LATENT_WIDTH : LATENT_HIDDEN);
   }
   latent_grid_rows<F, Up, Live>(rows, planes, dst, col0, y, lane);
 }
@@ -2706,7 +2710,7 @@ inline void latent_half_tile(device const bfloat4 *x, threadgroup half4 *stage, 
   if constexpr (Up) {
     for (uint i = tid; i < Live * (LATENT_WIDTH / 4u); i += 256u) {
       const uint r = i / (LATENT_WIDTH / 4u);
-      stage[i] = half4(float4(x[ulong(dst[r] / LATENT_ROUTES) * (LATENT_WIDTH / 4u) + i % (LATENT_WIDTH / 4u)]) * 0.0625f);
+      stage[i] = half4(float4(x[ulong(dst[r] / kRoutes) * (LATENT_WIDTH / 4u) + i % (LATENT_WIDTH / 4u)]) * 0.0625f);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     latent_half_rows<F, true, Live>(LatentStagedRows{stage}, planes, dst, col0, y, lane);

@@ -215,7 +215,9 @@ void groupedExperts(MetalBackend &backend) {
               GroupParams{routes, 64u, LATENT_HIDDEN / LATENT_EXPAND_TILE, LATENT_WIDTH / LATENT_CONTRACT_TILE},
               {1, 1, 1}, {LATENT_EXPERTS, 1, 1});
     graph.add("latent_gather_x", {x, grouped, groupedX}, {routes, 1, 1}, {128, 1, 1});
+    graph.specialize({{LATENT_CONSTANT_ROUTES, LATENT_ROUTES}});
     graph.add("latent_expand", {x, codes, scales, ids, hiddenRef}, {LATENT_HIDDEN / 16, routes, 1});
+    graph.specialize({{LATENT_CONSTANT_ROUTES, LATENT_ROUTES}});
     graph.add("latent_expand_batch", {groupedX, codes, scales, grouped, tileDescs, hiddenBatch},
               {LATENT_HIDDEN / LATENT_EXPAND_TILE, tiles, 1}, splash::metal::IndirectGrid{tileDescs, 0},
               {LATENT_EXPAND_TILE, 1, 1});
@@ -237,6 +239,7 @@ void groupedExperts(MetalBackend &backend) {
   {
     CommandGraph graph;
     graph.add("latent_contract", {contractInRef, codes, scales, ids, outRef}, {LATENT_WIDTH / 16, routes, 1});
+    graph.specialize({{LATENT_CONSTANT_ROUTES, LATENT_ROUTES}});
     graph.add("latent_contract_batch", {contractInBatch, codes, scales, grouped, tileDescs, outBatch},
               {LATENT_WIDTH / LATENT_CONTRACT_TILE, tiles, 1}, splash::metal::IndirectGrid{tileDescs, 16},
               {LATENT_CONTRACT_TILE, 1, 1});
@@ -252,8 +255,10 @@ void groupedExperts(MetalBackend &backend) {
               GroupParams{routes, 4u, LATENT_HIDDEN / 16u, LATENT_WIDTH / 16u}, {1, 1, 1}, {LATENT_EXPERTS, 1, 1});
     graph.add("latent_expand_dedup", {x, codes, scales, grouped, tileDescs, hiddenDedup},
               {LATENT_HIDDEN / 16, routes, 1}, splash::metal::IndirectGrid{tileDescs, 0});
+    graph.specialize({{LATENT_CONSTANT_ROUTES, LATENT_ROUTES}});
     graph.add("latent_contract_dedup", {contractInRef, codes, scales, grouped, tileDescs, outDedup},
               {LATENT_WIDTH / 16, routes, 1}, splash::metal::IndirectGrid{tileDescs, 16});
+    graph.specialize({{LATENT_CONSTANT_ROUTES, LATENT_ROUTES}});
     static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
   }
   const auto *hd = bits(hiddenDedup), *od = bits(outDedup);
@@ -2491,10 +2496,12 @@ void proxyDraftHeadAndFusedRoutes(MetalBackend &backend) {
 
       CommandGraph g;
       g.add("latent_routes", {logits, bias, refExp, refW}, {rows, 1, 1}, {32, 1, 1});
+      g.specialize({{LATENT_CONSTANT_ROUTES, LATENT_ROUTES}});
       g.add("latent_group", {refExp, refGrp, refDescs},
             GroupParams{count, 4u, LATENT_HIDDEN / 16u, LATENT_WIDTH / 16u}, {1, 1, 1}, {LATENT_EXPERTS, 1, 1});
       g.add("latent_routes_group", {logits, bias, fusedExp, fusedW, fusedGrp, fusedDescs},
             GroupParams{rows, 4u, LATENT_HIDDEN / 16u, LATENT_WIDTH / 16u}, {1, 1, 1}, {LATENT_EXPERTS, 1, 1});
+      g.specialize({{LATENT_CONSTANT_ROUTES, LATENT_ROUTES}});
       static_cast<void>(backend.submitCommandAsync(g.dispatches()).wait());
 
       require(std::memcmp(refExp.contents(), fusedExp.contents(), count * 4u) == 0,

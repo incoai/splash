@@ -25,9 +25,9 @@ uint32_t mqaSplitCount(uint32_t maxKeys, uint32_t rows) noexcept {
 }
 }
 
-HybridText::HybridText(metal::MetalBackend &backend, uint32_t rows, uint32_t context)
-    : backend_(backend), linear_(backend.capabilities()), capacity_(rows), context_(context) {
-  if (!rows || rows > 8192 || !context || context > 1048576)
+HybridText::HybridText(metal::MetalBackend &backend, uint32_t rows, uint32_t context, uint32_t routes)
+    : backend_(backend), linear_(backend.capabilities()), capacity_(rows), context_(context), served_(routes) {
+  if (!rows || rows > 8192 || !context || context > 1048576 || !routes || routes > LATENT_ROUTES)
     throw std::invalid_argument("invalid hybrid workspace");
   const auto bytes = [&](uint64_t size) {
     auto buffer = backend.allocateBuffer(size, metal::BufferStorage::Shared, "hybrid text scratch");
@@ -470,10 +470,12 @@ void HybridText::routedPrepare(CommandGraph &graph, const LatentWeights &w, uint
   if (rows >= 2 && rows <= 16) {
     graph.add("latent_routes_group", {logits_, w.bias, routes_, scales_, grouped_, tileDescs_},
               GroupParams{rows, 4u, LATENT_HIDDEN / expandColumns, LATENT_WIDTH / 16u}, {1, 1, 1}, {LATENT_EXPERTS, 1, 1});
+    overRoutes(graph);
     return;
   }
   graph.add("latent_routes", {logits_, w.bias, routes_, scales_}, {rows, 1, 1}, {32, 1, 1});
-  const uint32_t count = rows * LATENT_ROUTES;
+  overRoutes(graph);
+  const uint32_t count = rows * served_;
   if (rows >= 128) {
     graph.add("latent_group", {routes_, grouped_, tileDescs_},
               GroupParams{count, 64u, LATENT_HIDDEN / LATENT_EXPAND_TILE, LATENT_WIDTH / LATENT_CONTRACT_TILE},
@@ -490,13 +492,16 @@ void HybridText::foresee(CommandGraph &graph, const WideReader &reader, const La
   read(graph, reader, foreseenInput_, rows);
   project(graph, next.gate, foreseenInput_, foreseenLogits_, rows, true);
   graph.add("latent_routes", {foreseenLogits_, next.bias, foreseenRoutes_, foreseenScales_}, {rows, 1, 1}, {32, 1, 1});
+  overRoutes(graph);
 }
 
 void HybridText::routedExecute(CommandGraph &graph, const LatentWeights &w, uint32_t rows) const {
-  const uint32_t count = rows * LATENT_ROUTES;
+  const uint32_t count = rows * served_;
   // Only gather once the mixer and shared FFN have released packed scratch.
-  if (rows >= 128)
+  if (rows >= 128) {
     graph.add("latent_gather_x", {latent_, grouped_, groupedLatent_}, {count, 1, 1}, {128, 1, 1});
+    overRoutes(graph);
+  }
   if (w.stream) {
     const auto slots = w.stream->slotTable(w.streamLayer);
     const auto chunks = w.stream->liveChunks();
@@ -517,17 +522,21 @@ void HybridText::routedExecute(CommandGraph &graph, const LatentWeights &w, uint
       graph.add("latent_expand_dedup_streamed" + formats.expand.suffix,
                 {latent_, slots, grouped_, tileDescs_, expertHidden_}, formats.expand.at,
                 {LATENT_HIDDEN / 16, count, 1}, metal::IndirectGrid{tileDescs_, 0}, {256, 1, 1});
+      overRoutes(graph);
       graph.addresses(chunks);
       graph.add("latent_contract_dedup_streamed" + formats.contract.suffix,
                 {expertHidden_, slots, grouped_, tileDescs_, expertOut_}, formats.contract.at,
                 {LATENT_WIDTH / 16, count, 1}, metal::IndirectGrid{tileDescs_, 16}, {256, 1, 1});
+      overRoutes(graph);
       graph.addresses(chunks);
     } else {
       graph.add("latent_expand_streamed" + formats.expand.suffix, {latent_, slots, routes_, expertHidden_},
                 formats.expand.at, {LATENT_HIDDEN / (formats.expand.suffix.empty() ? 16u : 32u), count, 1});
+      overRoutes(graph);
       graph.addresses(chunks);
       graph.add("latent_contract_streamed" + formats.contract.suffix, {expertHidden_, slots, routes_, expertOut_},
                 formats.contract.at, {LATENT_WIDTH / 16, count, 1});
+      overRoutes(graph);
       graph.addresses(chunks);
     }
   } else {
@@ -550,14 +559,18 @@ void HybridText::routedExecute(CommandGraph &graph, const LatentWeights &w, uint
       graph.add("latent_expand_dedup",
                 {latent_, w.expand.codes, w.expand.scales, grouped_, tileDescs_, expertHidden_},
                 {LATENT_HIDDEN / 16, count, 1}, metal::IndirectGrid{tileDescs_, 0});
+      overRoutes(graph);
       graph.add("latent_contract_dedup",
                 {expertHidden_, w.contract.codes, w.contract.scales, grouped_, tileDescs_, expertOut_},
                 {LATENT_WIDTH / 16, count, 1}, metal::IndirectGrid{tileDescs_, 16});
+      overRoutes(graph);
     } else {
       graph.add("latent_expand", {latent_, w.expand.codes, w.expand.scales, routes_, expertHidden_},
                 {LATENT_HIDDEN / 16, count, 1});
+      overRoutes(graph);
       graph.add("latent_contract", {expertHidden_, w.contract.codes, w.contract.scales, routes_, expertOut_},
                 {LATENT_WIDTH / 16, count, 1});
+      overRoutes(graph);
     }
   }
   routedCombine(graph, w, rows);
@@ -565,6 +578,7 @@ void HybridText::routedExecute(CommandGraph &graph, const LatentWeights &w, uint
 
 void HybridText::routedCombine(CommandGraph &graph, const LatentWeights &w, uint32_t rows) const {
   graph.add("latent_combine", {expertOut_, scales_, w.norm, latent_}, {rows, 1, 1});
+  overRoutes(graph);
   if (rows <= 8 && w.up.inputs % 8 == 0) {
     project(graph, w.up, latent_, update, rows, false, TextEpilogue::Add);
   } else {
@@ -578,7 +592,7 @@ bool HybridText::routedSplit(CommandGraph &graph, const LatentWeights &w, uint32
   if (!w.stream || !rows || rows > kForeseenRows) return false;
   const auto chunks = w.stream->liveChunks();
   const auto &formats = w.stream->expertSlots(w.streamLayer);
-  const uint32_t count = rows * LATENT_ROUTES;
+  const uint32_t count = rows * served_;
   const uint32_t expandColumns = formats.expand.suffix.empty() ? 16u : 32u;
   // Both passes hand the expansion's outputs over as halves, which only the
   // grid formats' kernels write and read.
@@ -594,6 +608,7 @@ bool HybridText::routedSplit(CommandGraph &graph, const LatentWeights &w, uint32
       const MetalBuffer &tiles = late ? late : tileDescs_;
       if (whole) graph.add(name, {x, table, routes_, y}, m.at, size);
       else graph.add(name, {x, table, rows == 1 ? oneRowRoutes_ : grouped_, tiles, y}, m.at, size, metal::IndirectGrid{tiles, at}, {256, 1, 1});
+      overRoutes(graph);
       graph.addresses(chunks);
     };
     add("expand", formats.expand, latent_, expertHidden_, expand, 0);

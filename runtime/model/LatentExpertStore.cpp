@@ -392,6 +392,8 @@ struct LatentExpertStore::Impl final {
   };
   std::vector<Pool> pools;
   std::vector<uint32_t> poolOf;
+  // LatentExpertStoreOptions::routes.
+  uint32_t served = LATENT_ROUTES;
   [[nodiscard]] Pool &pool(uint32_t layer) noexcept { return pools[poolOf[layer]]; }
   [[nodiscard]] const Pool &pool(uint32_t layer) const noexcept { return pools[poolOf[layer]]; }
 
@@ -779,9 +781,9 @@ struct LatentExpertStore::Impl final {
     Pool &there = pool(nextLayer);
     std::vector<PendingRead> plan;
     ExpertMask seen{};
-    for (uint32_t j = 0; j < LATENT_ROUTES; ++j)
+    for (uint32_t j = 0; j < served; ++j)
       for (uint32_t r = 0; r < rows; ++r) {
-        const uint32_t e = routes[r * LATENT_ROUTES + j];
+        const uint32_t e = routes[r * served + j];
         if (e >= LATENT_EXPERTS || seen[e >> 6] & (uint64_t{1} << (e & 63u))) continue;
         seen[e >> 6] |= uint64_t{1} << (e & 63u);
         if (const auto slot = there.recycler.find(expertKey(nextLayer, e))) there.recycler.touch(*slot, thisLoad, true);
@@ -836,7 +838,7 @@ struct LatentExpertStore::Impl final {
     };
     if (rows == 1) {
       const auto *routes = static_cast<const uint32_t *>(routesBuf.contents());
-      for (uint32_t i = 0; i < LATENT_ROUTES; ++i) add(routes[i], i, 1u);
+      for (uint32_t i = 0; i < served; ++i)add(routes[i], i, 1u);
     } else {
       const auto *all = static_cast<const uint32_t *>(tileDescsBuf.contents());
       for (uint32_t t = 0; t < all[1]; ++t) add(all[(2u + t) * 4u], all[(2u + t) * 4u + 1u], all[(2u + t) * 4u + 2u]);
@@ -890,7 +892,7 @@ struct LatentExpertStore::Impl final {
     ExpertMask needed{};
     if (rows == 1) {
       const auto *r = static_cast<const uint32_t *>(routesBuf.contents());
-      for (uint32_t i = 0; i < LATENT_ROUTES; ++i) {
+      for (uint32_t i = 0; i < served; ++i){
         const uint32_t e = r[i];
         if (e < LATENT_EXPERTS) needed[e >> 6] |= (uint64_t{1} << (e & 63u));
       }
@@ -1374,6 +1376,7 @@ LatentExpertStore::LatentExpertStore(metal::MetalBackend &backend,
   impl_ = std::make_shared<Impl>(backend, std::move(planned), std::move(sourcesOwner), std::move(readers),
                                  std::move(options.checkSources), prefillLayers, aheadMinRows, aheadMinDistinct,
                                  options.fileCache, std::move(layouts), std::move(pools), std::move(poolOf));
+  impl_->served = options.routes;
 }
 
 LatentExpertStore::~LatentExpertStore() = default;

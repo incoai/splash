@@ -211,7 +211,8 @@ Products multiply(const Matrix &m, const Routing &routing, const Inputs &x) {
 }
 
 // The outputs of one kernel by route and column, as it wrote them.
-std::vector<uint16_t> run(MetalBackend &backend, const Matrix &m, const Routing &r, const Inputs &x, int way) {
+std::vector<uint16_t> run(MetalBackend &backend, const Matrix &m, const Routing &r, const Inputs &x, int way,
+                          uint32_t routes = LATENT_ROUTES) {
   const auto y = sharedBuffer(backend, uint64_t{kRoutes + 64} * m.outputs * 2);
   std::fill_n(data<uint16_t>(y), y.sizeBytes() / 2, uint16_t{0xAAAA});
   const std::string name = std::string("latent_") + (m.up ? "expand" : "contract") + kWays[way] + fmtName(m.format);
@@ -229,6 +230,7 @@ std::vector<uint16_t> run(MetalBackend &backend, const Matrix &m, const Routing 
     graph.add(name, {in, m.table, r.grouped[0], r.tiles[0], y}, m.at, {m.outputs / columns, kRoutes, 1},
               IndirectGrid{r.tiles[0], grid}, {256, 1, 1});
   }
+  graph.specialize({{LATENT_CONSTANT_ROUTES, routes}});
   graph.addresses(m.chunks);
   static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
   const uint16_t *out = data<uint16_t>(y);
@@ -328,6 +330,17 @@ void gridFormat(MetalBackend &backend, Fmt f) {
         if (!up || (v > 0 && v < 16)) worst = std::max(worst, std::fabs(seen - v) / p.magnitude[i]);
       }
       std::printf(" %.1e", worst);
+      // With fewer routes a token the same routes come from more tokens: each
+      // finds its own row, so rows repeated for them give the same outputs.
+      if (!up || way == Batch) continue;
+      for (const uint32_t routes : {5u, 2u, 1u}) {
+        Inputs more{kRoutes / routes, {}, sharedBuffer(backend, uint64_t{kRoutes / routes} * m.inputs * 2), {}, {}};
+        for (uint32_t row = 0; row < more.rows; ++row)
+          std::memcpy(data<uint16_t>(more.plain) + uint64_t{row} * m.inputs,
+                      data<uint16_t>(x.plain) + uint64_t{row * routes / LATENT_ROUTES} * m.inputs, m.inputs * 2);
+        require(run(backend, m, routing, more, way, routes) == out,
+                what + kWays[way] + ": " + std::to_string(routes) + " routes a token read other rows");
+      }
     }
     std::printf("\n");
   }
@@ -560,6 +573,161 @@ void draftHead(MetalBackend &backend, Fmt f) {
   std::printf("%-15s proxy, tokens and probabilities equal bf16's, a wrong bit is seen\n", what.c_str());
 }
 
+// Fewer experts a token (--experts-per-token): the first of the model's ten,
+// their weights over their own sum, and each kernel over routes at that count.
+// The digest is of the ten's outputs, to compare two builds by.
+void servedRoutes(MetalBackend &backend) {
+  constexpr uint32_t kMost = 130;
+  std::mt19937 rng(0x726F7574);
+  auto random = [&](uint64_t floats, float scale) {
+    const auto b = sharedBuffer(backend, floats * 4);
+    for (uint64_t i = 0; i < floats; ++i) data<float>(b)[i] = float(int(rng() % 20001) - 10000) * 1e-4F * scale;
+    return b;
+  };
+  auto halves = [&](uint64_t count) {
+    const auto b = sharedBuffer(backend, count * 2);
+    for (uint64_t i = 0; i < count; ++i) data<uint16_t>(b)[i] = roundBfloat16(float(int(rng() % 4001) - 2000) * 1e-3F);
+    return b;
+  };
+  auto bytes = [](const MetalBuffer &b) { return std::vector<uint8_t>(data<uint8_t>(b), data<uint8_t>(b) + b.sizeBytes()); };
+  uint64_t digest = 0xCBF29CE484222325;
+  auto note = [&](const MetalBuffer &b) {
+    for (const uint8_t byte : bytes(b)) digest = (digest ^ byte) * 0x100000001B3;
+  };
+  struct GroupParams {
+    uint32_t count, maxRows, expandGridX, contractGridX;
+  };
+  const auto logits = random(uint64_t{kMost} * LATENT_EXPERTS, 4.0F), bias = random(LATENT_EXPERTS, 0.5F);
+  const auto x = halves(uint64_t{kMost} * LATENT_WIDTH), norm = halves(LATENT_WIDTH);
+  const auto values = halves(uint64_t{kMost} * LATENT_ROUTES * LATENT_WIDTH);
+  constexpr uint32_t kFew = 4, kFewRoutes = 2 * LATENT_ROUTES;
+  const auto codes = sharedBuffer(backend, uint64_t{kFew} * LATENT_W1_CODES_BYTES);
+  const auto scales = sharedBuffer(backend, uint64_t{kFew} * LATENT_W1_SCALES_BYTES);
+  for (uint64_t i = 0; i < codes.sizeBytes(); ++i) data<uint8_t>(codes)[i] = uint8_t(rng());
+  for (uint64_t i = 0; i < scales.sizeBytes(); ++i) data<uint8_t>(scales)[i] = uint8_t(118 + rng() % 3);
+  const auto few = sharedBuffer(backend, kFewRoutes * 4);
+  for (uint32_t i = 0; i < kFewRoutes; ++i) data<uint32_t>(few)[i] = rng() % kFew;
+
+  struct Routed {
+    MetalBuffer ids, weights;
+  };
+  std::array<Routed, 2> ten;
+  std::vector<uint16_t> expanded;
+  for (uint32_t routes = LATENT_ROUTES; routes; --routes) {
+    const std::string at = std::to_string(routes) + " routes a token: ";
+    auto over = [&](CommandGraph &graph) { graph.specialize({{LATENT_CONSTANT_ROUTES, routes}}); };
+    // One row and a prompt's rows alone, then a decode batch fused with its grouping.
+    size_t batch = 0;
+    for (const uint32_t rows : {kMost, 16u}) {
+      const uint32_t count = rows * routes;
+      const Routed got{sharedBuffer(backend, count * 4), sharedBuffer(backend, count * 4)};
+      const Routed one{sharedBuffer(backend, routes * 4), sharedBuffer(backend, routes * 4)};
+      const auto grouped = sharedBuffer(backend, count * 4);
+      const auto tiles = sharedBuffer(backend, (2 + uint64_t{count} / 4 + LATENT_EXPERTS) * 16);
+      const auto gathered = sharedBuffer(backend, uint64_t{count} * LATENT_WIDTH * 2);
+      CommandGraph graph;
+      if (rows <= 16) {
+        graph.add("latent_routes_group", {logits, bias, got.ids, got.weights, grouped, tiles},
+                  GroupParams{rows, 4u, 1u, 1u}, {1, 1, 1}, {LATENT_EXPERTS, 1, 1});
+        over(graph);
+      } else {
+        graph.add("latent_routes", {logits, bias, got.ids, got.weights}, {rows, 1, 1}, {32, 1, 1});
+        over(graph);
+        graph.add("latent_group", {got.ids, grouped, tiles}, GroupParams{count, 64u, 1u, 1u}, {1, 1, 1},
+                  {LATENT_EXPERTS, 1, 1});
+      }
+      graph.add("latent_routes", {logits, bias, one.ids, one.weights}, {1, 1, 1}, {32, 1, 1});
+      over(graph);
+      graph.add("latent_gather_x", {x, grouped, gathered}, {count, 1, 1}, {128, 1, 1});
+      over(graph);
+      static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
+      if (routes == LATENT_ROUTES) {
+        ten[batch] = got;
+        note(got.ids), note(got.weights);
+      }
+      const auto *ids = data<uint32_t>(got.ids), *all = data<uint32_t>(ten[batch].ids);
+      const float *weights = data<float>(got.weights);
+      for (uint32_t row = 0; row < rows; ++row) {
+        double sum = 0;
+        auto sigmoid = [&](uint32_t j) {
+          return 1.0 / (1.0 + std::exp(-double(data<float>(logits)[uint64_t{row} * LATENT_EXPERTS + ids[row * routes + j]])));
+        };
+        for (uint32_t j = 0; j < routes; ++j) {
+          require(ids[row * routes + j] == all[row * LATENT_ROUTES + j], at + "not the first of the model's");
+          sum += sigmoid(j);
+        }
+        for (uint32_t j = 0; j < routes; ++j)
+          require(std::fabs(weights[row * routes + j] - 3.16 * sigmoid(j) / sum) < 1e-4, at + "wrong mixture weights");
+      }
+      require(!std::memcmp(one.ids.contents(), got.ids.contents(), routes * 4) &&
+                  !std::memcmp(one.weights.contents(), got.weights.contents(), routes * 4),
+              at + "one row routes otherwise than a batch");
+      std::vector<uint32_t> seen(count);
+      for (uint32_t g = 0; g < count; ++g) {
+        const uint32_t route = data<uint32_t>(grouped)[g];
+        require(route < count && !seen[route]++, at + "the groups do not hold each route once");
+        require(!std::memcmp(data<uint16_t>(gathered) + uint64_t{g} * LATENT_WIDTH,
+                             data<uint16_t>(x) + uint64_t{route / routes} * LATENT_WIDTH, LATENT_WIDTH * 2),
+                at + "a route was gathered from another row");
+      }
+      ++batch;
+    }
+    // The mixture of the first is that of ten whose others weigh nothing.
+    const auto kept = sharedBuffer(backend, uint64_t{kMost} * routes * LATENT_WIDTH * 2);
+    const auto weights = random(uint64_t{kMost} * routes, 1.0F);
+    const auto padded = sharedBuffer(backend, uint64_t{kMost} * LATENT_ROUTES * 4);
+    std::memset(padded.contents(), 0, padded.sizeBytes());
+    for (uint32_t row = 0; row < kMost; ++row) {
+      std::memcpy(data<uint16_t>(kept) + uint64_t{row} * routes * LATENT_WIDTH,
+                  data<uint16_t>(values) + uint64_t{row} * LATENT_ROUTES * LATENT_WIDTH, uint64_t{routes} * LATENT_WIDTH * 2);
+      std::memcpy(data<float>(padded) + row * LATENT_ROUTES, data<float>(weights) + row * routes, routes * 4);
+    }
+    const auto mixed = sharedBuffer(backend, uint64_t{kMost} * LATENT_WIDTH * 2);
+    const auto reference = sharedBuffer(backend, uint64_t{kMost} * LATENT_WIDTH * 2);
+    // MXFP4 loaded whole: the routes of two tokens of ten, spread over more.
+    const uint32_t fewRows = kFewRoutes / routes;
+    const auto rowsOf = sharedBuffer(backend, uint64_t{fewRows} * LATENT_WIDTH * 2);
+    for (uint32_t row = 0; row < fewRows; ++row)
+      std::memcpy(data<uint16_t>(rowsOf) + uint64_t{row} * LATENT_WIDTH,
+                  data<uint16_t>(x) + uint64_t{row * routes / LATENT_ROUTES} * LATENT_WIDTH, LATENT_WIDTH * 2);
+    const auto grouped = sharedBuffer(backend, kFewRoutes * 4);
+    const auto tiles = sharedBuffer(backend, (2 + kFewRoutes / 4 + LATENT_EXPERTS) * 16);
+    const auto single = sharedBuffer(backend, uint64_t{kFewRoutes} * LATENT_HIDDEN * 2);
+    const auto dedup = sharedBuffer(backend, uint64_t{kFewRoutes} * LATENT_HIDDEN * 2);
+    const bool spreads = LATENT_ROUTES % routes == 0;
+    CommandGraph graph;
+    graph.add("latent_combine", {kept, weights, norm, mixed}, {kMost, 1, 1});
+    over(graph);
+    graph.add("latent_combine", {values, padded, norm, reference}, {kMost, 1, 1});
+    graph.specialize({{LATENT_CONSTANT_ROUTES, LATENT_ROUTES}});
+    if (spreads) {
+      graph.add("latent_expand", {rowsOf, codes, scales, few, single}, {LATENT_HIDDEN / 16, kFewRoutes, 1});
+      over(graph);
+      graph.add("latent_group", {few, grouped, tiles}, GroupParams{kFewRoutes, 4u, LATENT_HIDDEN / 16u, LATENT_WIDTH / 16u},
+                {1, 1, 1}, {LATENT_EXPERTS, 1, 1});
+      graph.add("latent_expand_dedup", {rowsOf, codes, scales, grouped, tiles, dedup},
+                {LATENT_HIDDEN / 16, kFewRoutes, 1}, IndirectGrid{tiles, 0});
+      over(graph);
+    }
+    static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
+    // As values: a lone product of -0 stays so, where a sum with the others' 0 is +0.
+    require(std::equal(data<uint16_t>(mixed), data<uint16_t>(mixed) + uint64_t{kMost} * LATENT_WIDTH,
+                       data<uint16_t>(reference),
+                       [](uint16_t a, uint16_t b) { return widenBfloat16(a) == widenBfloat16(b); }),
+            at + "the mixture is not the first's");
+    if (spreads) {
+      const std::vector<uint16_t> out(data<uint16_t>(single), data<uint16_t>(single) + single.sizeBytes() / 2);
+      if (routes == LATENT_ROUTES) expanded = out;
+      require(out == expanded && bytes(dedup) == bytes(single), at + "an MXFP4 expansion read another row");
+    }
+    if (routes == LATENT_ROUTES) {
+      note(mixed), note(single);
+      std::printf("ten routes a token, digest %016llx\n", static_cast<unsigned long long>(digest));
+    }
+  }
+  std::puts("1 to 10 routes a token: the first of the model's, their mixture and their rows");
+}
+
 // The smallest store of unsloth's UD-IQ2_XXS pack, by its headers: a layer of
 // each of three slot sizes, and of the predictor's MXFP4 where it drafts.
 void storeSizes() {
@@ -624,6 +792,7 @@ int main(int argc, char **argv) {
     if (argc != 2) throw std::invalid_argument("usage: nano-formats METALLIB");
     storeSizes();
     MetalBackend backend(argv[1]);
+    servedRoutes(backend);
     for (uint32_t f = 0; f < GGUF_FMT_COUNT; ++f)
       if (splash::model::latentGridFormat(f) && testedFormat(f))
         @autoreleasepool {

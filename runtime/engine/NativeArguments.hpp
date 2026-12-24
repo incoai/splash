@@ -99,6 +99,8 @@ struct NativeArguments final {
   // without the option) or loaded whole (off)
   // (RuntimeResourcesConfig::pleMemory, expertMemory).
   StreamedSetting pleMemory, expertMemory;
+  // --experts-per-token EXPERTS (RuntimeResourcesConfig::expertsPerToken).
+  uint32_t expertsPerToken = 0;
   // --expert-file-cache on|off (RuntimeResourcesConfig::expertFileCache).
   bool expertFileCache = false;
   // --ple-file-cache on|off|auto (RuntimeResourcesConfig::pleFileCache).

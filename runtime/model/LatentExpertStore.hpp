@@ -73,6 +73,8 @@ struct LatentExpertStoreOptions final {
   uint64_t bufferBytes = 0;
   // Target MoE layers eligible for sequential prefill read-ahead (e.g. 28).
   uint32_t prefillLayers = 0;
+  // The experts a token takes (ops::HybridText): the stride of its routes.
+  uint32_t routes = LATENT_ROUTES;
   // Minimum prefill row count and distinct routed experts before reading all missing experts of layer + 1 ahead.
   uint32_t prefillAheadMinRows = 1024u;
   uint32_t prefillAheadMinDistinct = 416u;

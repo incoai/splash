@@ -9,7 +9,11 @@
 #define LATENT_WIDTH 768u
 #define LATENT_HIDDEN 4096u
 #define LATENT_EXPERTS 512u
+// The experts the model mixes for a token, the most it can be served with.
 #define LATENT_ROUTES 10u
+// The function constant that gives the kernels over routes the count served
+// (ops::HybridText).
+#define LATENT_CONSTANT_ROUTES 0
 
 // Each thread stages one column of a 32-value MXFP4 block.
 #define LATENT_EXPAND_TILE 32u

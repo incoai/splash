@@ -43,6 +43,9 @@ MIN_CACHE_HISTORY_SPACING = 4096
 # (ExecutionLimits::prefillTokenBudget), which --prefill-checkpoints counts in.
 DEFAULT_CACHE_POINT_SPACING = 2048
 PREFILL_CHUNK_TOKENS = 2048
+# The routed experts NemoChonk takes a token, by default and at most
+# (NemoChonk::expertsPerToken).
+MODEL_EXPERTS_PER_TOKEN = 10
 DEFAULT_MAX_REQUEST_BYTES = 128 * 1024 * 1024
 # The requests admitted at once unless --queue-size says otherwise: twice the
 # requests the engine runs, so that as many wait as run, and at least these.
@@ -161,6 +164,18 @@ def parse_prefill_checkpoints(value):
     if not 0 < tokens <= MAX_CONTEXT_TOKENS or tokens % PREFILL_CHUNK_TOKENS:
         raise argparse.ArgumentTypeError("use 0 for none, or a multiple of 2K tokens")
     return tokens
+
+
+def parse_experts_per_token(value):
+    try:
+        experts = int(value)
+    except ValueError:
+        experts = 0
+    if not 1 <= experts <= MODEL_EXPERTS_PER_TOKEN:
+        raise argparse.ArgumentTypeError(
+            f"must be a number of experts from 1 to {MODEL_EXPERTS_PER_TOKEN}"
+        )
+    return experts
 
 
 def _token_count(text):
@@ -644,8 +659,9 @@ class ServeOption:
     # engine gives it (experts, recurrent_state, ple_table, sparse_kv,
     # dense_ffn), or of its release (vision; reasoning_switch, its chat
     # format's effort reaching the model; prompt_switches_reasoning, the
-    # effort turning its reasoning on and off; and thinking_budget, whether
-    # a thinking budget caps its reasoning, ChatFormat.takes_thinking_budget).
+    # effort turning its reasoning on and off; thinking_budget, whether a
+    # thinking budget caps its reasoning, ChatFormat.takes_thinking_budget;
+    # and served_experts, whether it runs with fewer experts a token).
     # None: every model.
     needs: str | None = None
 
@@ -816,6 +832,21 @@ SERVE_OPTIONS = (
         ),
         engine=EngineArgument("--expert-file-cache"),
         needs="experts",
+    ),
+    ServeOption(
+        "--experts-per-token",
+        "requests",
+        dict(
+            type=parse_experts_per_token,
+            default=MODEL_EXPERTS_PER_TOKEN,
+            metavar="N",
+            help="routed experts a NemoChonk token takes, the best of the "
+            f"model's own {MODEL_EXPERTS_PER_TOKEN}, in the target and its "
+            "predictor: fewer run faster and change the answers, and keep a "
+            f"persistent cache of their own (default: {MODEL_EXPERTS_PER_TOKEN})",
+        ),
+        engine=EngineArgument("--experts-per-token"),
+        needs="served_experts",
     ),
     ServeOption(
         "--sparse-kv-memory",

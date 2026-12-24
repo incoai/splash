@@ -1968,7 +1968,7 @@ struct NemoChonk::Impl final {
       : backend(device), storage(device, {}), context(window), capacity(rows),
         prefillChunks(std::max<uint32_t>(1u, groupChunks)), numLanes(laneCount),
         poolPages(poolPageCount(window, laneCount)), hasExternalDraft(draftDirectory.has_value()),
-        text(backend, rows, window) {
+        text(backend, rows, window, expertStreaming.perToken) {
     chunkStreams.reserve(prefillChunks);
     chunkStreams.push_back(text.streams);
     for (uint32_t c = 1; c < prefillChunks; ++c) {
@@ -2007,6 +2007,7 @@ struct NemoChonk::Impl final {
         opts.prefillLayers = targetMoELayers;
         opts.fileCache = expertStreaming.fileCache;
         opts.readers = expertStreaming.readers;
+        opts.routes = expertStreaming.perToken;
         opts.checkSources = [src = source] { src->checkUnchanged(); };
         expertStore = std::make_shared<LatentExpertStore>(backend, std::move(streamSources), source, std::move(opts));
         for (auto &l : weights.layers)
@@ -2052,6 +2053,7 @@ struct NemoChonk::Impl final {
         opts.prefillLayers = targetMoELayers;
         opts.fileCache = expertStreaming.fileCache;
         opts.readers = expertStreaming.readers;
+        opts.routes = expertStreaming.perToken;
         opts.checkSources = [owner] {
           owner->target->checkUnchanged();
           if (owner->mtp) owner->mtp->checkUnchanged();

@@ -61,6 +61,8 @@ struct NemoExpertStreaming final {
   // The threads that read the experts: the engine's, beside whose urgent
   // reads the SSD cache's writes hold back; the store's own without them.
   std::shared_ptr<SsdReaders> readers{};
+  // The experts a token takes, streamed or not (--experts-per-token).
+  uint32_t perToken = LATENT_ROUTES;
 };
 
 struct NemoLaneSubmit final {
@@ -89,6 +91,8 @@ public:
   static constexpr bool imageRowSeparators = true;
   static constexpr uint32_t imagePatchPixels = 14;
   static constexpr uint32_t expertLayers = 29;
+  // The routed experts the model takes a token, the most it is served with.
+  static constexpr uint32_t expertsPerToken = LATENT_ROUTES;
   static constexpr uint32_t streamedPrefillGroupChunks = 4;
   static bool isResidentRoot(const std::filesystem::path &root);
   static bool trunkIsQ8(const std::filesystem::path &directory);

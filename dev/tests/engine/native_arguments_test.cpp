@@ -392,6 +392,9 @@ void testRefusals() {
     refuses({"auto", "auto", "--ple-file-cache", value}, "--ple-file-cache requires on, off or auto");
   for (const char *value : {"auto", "ON", "true", ""})
     refuses({"auto", "auto", "--expert-file-cache", value}, "--expert-file-cache requires on or off");
+  for (const char *experts : {"0", "11", "six", ""})
+    refuses({"auto", "auto", "--experts-per-token", experts}, "--experts-per-token requires an integer in [1, 10]");
+  refuses({"auto", "auto", "--experts-per-token", "6"}, "--experts-per-token requires a NemoChonk target");
   for (const char *size : {"0", "16G", "Auto", ""})
     refuses({"auto", "auto", "--expert-memory", size},
             "--expert-memory requires a positive byte count, auto or off");
@@ -508,7 +511,8 @@ void testAResidentTargetTakesTheSsdCache() {
   test::writeFile(root.path() / "config.json", R"({"model_type":"nemochonk"})");
   const NativeArguments read =
       parseCommand({"serve-native", root.path().string(), "131072", "auto", "5368709120", "--persistent-cache", "on",
-                    "--cache-dir", "/srv/cache", "--cache-history-spacing", "16384"});
+                    "--cache-dir", "/srv/cache", "--cache-history-spacing", "16384", "--experts-per-token", "6"});
+  require(read.expertsPerToken == 6, "a resident target's experts a token did not reach the arguments as given");
   require(read.residentTarget && read.persistentCache && read.cacheRoot == "/srv/cache" &&
               read.maxCacheDisk.bytes == 5368709120 && read.cacheHistorySpacingTokens == 16384,
           "a resident target's SSD cache did not reach the arguments as given");

@@ -197,6 +197,10 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv) {
                                               : model::TableFileCache::Off;
     } else if (option == "--expert-memory") {
       result.expertMemory = parseStreamedSetting(option, value);
+    } else if (option == "--experts-per-token") {
+      if (!parsePositive(value, result.expertsPerToken) || result.expertsPerToken > model::NemoChonk::expertsPerToken)
+        throw UsageError("--experts-per-token requires an integer in [1, " +
+                         std::to_string(model::NemoChonk::expertsPerToken) + "]");
     } else if (option == "--expert-file-cache") {
       result.expertFileCache = enabled();
     } else if (option == "--sparse-kv-memory") {
@@ -265,6 +269,8 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv) {
     if (result.maxContext > model::NemoChonk::maximumContext)
       throw UsageError("MAX_CONTEXT exceeds the target's native context");
     if (!result.maxContext) result.maxContext = model::NemoChonk::maximumContext;
+  } else if (result.expertsPerToken) {
+    throw UsageError("--experts-per-token requires a NemoChonk target");
   } else {
     try {
       result.model = model::servedFor(inspectModel(result.modelRoot, loopAdapter), result.maxContext);

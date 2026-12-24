@@ -139,7 +139,9 @@ struct SparseHistory final {
 // layer's residuals in place. The routed path's input survives the mixer.
 class HybridText final {
 public:
-  HybridText(metal::MetalBackend &backend, uint32_t rows, uint32_t context);
+  // `routes`: the experts a token takes, the best of the model's order, up to
+  // its own LATENT_ROUTES, which sizes the scratch whatever is served.
+  HybridText(metal::MetalBackend &backend, uint32_t rows, uint32_t context, uint32_t routes = LATENT_ROUTES);
   [[nodiscard]] std::span<const metal::MetalBuffer> scratchBuffers() const noexcept { return scratch_; }
   void initializeConstants() const noexcept;
   void embed(metal::CommandGraph &graph, const metal::MetalBuffer &tokens, const metal::MetalBuffer &table,
@@ -241,9 +243,12 @@ public:
   DeltaProductBuffers delta;
 
 private:
+  // Gives the last dispatch, a kernel over routes, the count served.
+  void overRoutes(metal::CommandGraph &graph) const { graph.specialize({{LATENT_CONSTANT_ROUTES, served_}}); }
+
   metal::MetalBackend &backend_;
   DenseLinear linear_;
-  uint32_t capacity_, context_;
+  uint32_t capacity_, context_, served_;
   metal::MetalBuffer zeros_, expanded_, latent_, logits_, routes_, grouped_, tileDescs_, groupedLatent_, scales_,
       expertHidden_, expertOut_, routedOut_, unpacked_;
   metal::MetalBuffer foreseenInput_, foreseenLogits_, foreseenRoutes_, foreseenScales_;
