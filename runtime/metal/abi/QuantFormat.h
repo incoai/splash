@@ -270,6 +270,8 @@ inline constexpr bool quant_decode_int8_format(uint32_t format) { return format 
 #define QUANT_PREFILL_INT8_INPUTS(F, f, inputs) format == (F) ? inputs##u :
 // Those whose tiles simdgroups of a threadgroup share (GGUF_CONSTANT_PREFILL_INT8_PARTS).
 inline constexpr bool quant_prefill_int8_team_format(uint32_t format) { return format == GGUF_FMT_Q4K_UNIFORM; }
+// Whether halves hold a format's scales of 16 inputs, less a factor of the whole tensor.
+inline constexpr bool quant_prefill_int8_half_scales(uint32_t format) { return format == GGUF_FMT_NVFP4; }
 inline constexpr bool quant_prefill_int8_plane_format(uint32_t format) {
   return false QUANT_PREFILL_INT8_PLANE_FORMATS(QUANT_PREFILL_INT8_IS);
 }

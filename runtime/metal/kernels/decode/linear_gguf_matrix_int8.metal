@@ -16,8 +16,8 @@ inline void project(Int8DeviceRows rows, device const uchar *w0, device const uc
                     device Out *output, device const bfloat *aux, constant GgufPrefillInt8Params &params,
                     uint out_offset, uint column0, uint row0, uint part, ushort lane, threadgroup Shared &shared) {
   float sums[Fragments][kInt8Elements];
-  int8_group_sums<F, true, Fragments, true>(w0, w1, meta, params.plane_input_size, column0, rows, row0, part,
-                                            rows.input_size / GGUF_PREFILL_INT8_GROUP, GGUF_COLUMN_SPLITS, lane, sums);
+  int8_group_sums<F, true, Fragments>(w0, w1, meta, params.plane_input_size, column0, rows, row0, part,
+                                      rows.input_size / GGUF_PREFILL_INT8_GROUP, GGUF_COLUMN_SPLITS, lane, sums);
   const ushort2 coord = MatmulLaneQuads::at(lane);
 #pragma unroll
   for (ushort f = 0; f < Fragments; ++f) {

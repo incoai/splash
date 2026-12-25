@@ -303,7 +303,7 @@ Every start writes a model's target, draft and vision tensors into weight
 images in memory (where the experts stream, the vision tower's only once an
 image needs it, [expert store](#expert-store-and-regrowth)), in the layouts the kernels read: any vision tower in the
 BF16 layout of its tower's encoder, the projections its source quantizes (an
-Inkling projector's in Q8_0, a Qwen or Muse Glimmer projector's in Q4_1 and Q8_0, an
+Inkling or Qwen projector's in Q8_0, a Muse Glimmer projector's in Q4_1 and Q8_0, an
 MLX checkpoint's affine ones) as `MDGG0001` planes in it, and the target, safetensors or GGUF, and
 the DFlash2 draft in the `MDGG0001` layout of the GGUF kernels ([MLX
 targets](models.md#mlx-targets)). Each source adapter is a loader, which validates the
@@ -2096,7 +2096,12 @@ their turn (`ProjectionCalibration::int8ReadsAhead`): the M6 gained 2 to 3% to 1
 over 17,408, and under shader validation its sums came out wrong. The sums convert and add in
 fp32 once a scale of the weights, so the inputs that the finest of a projection's scales covers decide
 whether a device takes the tile: from 32 on Apple10, where those formats took 10-31% less time than on
-the bf16 tile at 2048 rows, and from 16 on Apple11. A chunk of fewer than 24 tiles of 32 rows by 32
+the bf16 tile at 2048 rows, and from 16 on Apple11. Where a scale covers only 16 inputs (IQ2_XS, IQ2_S,
+NVFP4) both products of 32 inputs start before either's sums are read, for one fold. For the IQ2 formats that
+pays on Apple11 alone. NVFP4 on Apple10, and Q3_K and Q2_K everywhere, keep the bf16 tile, though int8 took
+9% and 21-45% less time: with them in int8, `auto` moved Qwen3.8-27B's next tokens 1.8 times as far from
+`bf16` as another cut of a bf16 prefill does, against 1.0 without (NVFP4), and 2.6 times against 2.0 (Q3_K
+and Q2_K, in UD-IQ3_XXS). A chunk of fewer than 24 tiles of 32 rows by 32
 columns a core of looked-up codes keeps the bf16 tiles, as cores would idle, and so does a projection in
 IQ4_NL or NVFP4 whose rows end within a stage. Q4_K's and Q5_K's mins, one
 for each 32 inputs, multiply the rows' scaled sums of codes, which the quantizer writes past the scales,
