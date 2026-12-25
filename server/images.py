@@ -206,8 +206,9 @@ def _upright(decoded):
     from PIL import ExifTags, ImageOps
 
     stored = decoded.size
+    # Outside the try: Pillow raises a decode error only once.
+    decoded.load()
     try:
-        decoded.load()
         orientation = decoded.getexif().get(ExifTags.Base.Orientation)
         ImageOps.exif_transpose(decoded, in_place=True)
     except Exception:
