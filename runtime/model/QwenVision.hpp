@@ -6,6 +6,10 @@
 
 namespace splash::model {
 
+// The quantized types of an mmproj's matrices. Of its blocks' MLP down, rows of 4304 values are not whole blocks of 32:
+// a quantized mmproj keeps it BF16, F16 or F32.
+inline constexpr uint32_t kQwenVisionFormats[] = {GGUF_FMT_Q80, GGUF_FMT_Q41};
+
 // The Qwen targets share one vision-tower architecture. Its language
 // projection width belongs to VisionLayout, so its image is independent of a
 // particular text model; the loader validated the width the family's layout

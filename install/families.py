@@ -108,7 +108,7 @@ class ModelFamily:
     vision: bool = True
     image_format: ImageFormat = QWEN_IMAGES
     # The weight types of the GGUF projectors its tower loads, the preferred first.
-    projectors: tuple[str, ...] = ("BF16", "F32", "F16")
+    projectors: tuple[str, ...] = ("BF16", "F32", "F16", "Q8_0", "Q4_1")
     # The only clip projector type its tower loads.
     projector_type: str = gguf.QWEN_PROJECTOR
     # None for a family whose models take no video.
@@ -178,7 +178,6 @@ FAMILIES = (
         MUSE_GLIMMER,
         MUSE_GLIMMER_SAMPLING,
         image_format=MUSE_IMAGES,
-        projectors=("BF16", "F32", "F16", "Q8_0", "Q4_1"),
         projector_type=gguf.MUSE_GLIMMER_PROJECTOR,
         text_fallback=True,
         video_format=MUSE_VIDEO,

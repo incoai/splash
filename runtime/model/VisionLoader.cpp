@@ -107,7 +107,7 @@ void requireMmprojMetadata(const GgufFile &gguf, const ops::VisionLayout &layout
 
 void bindMmproj(const GgufFile &gguf, const ops::VisionLayout &layout, Plan &plan) {
   requireMmprojMetadata(gguf, layout);
-  vision::bindPlannedSections(gguf, {}, plan);
+  vision::bindPlannedSections(gguf, kQwenVisionFormats, plan);
 }
 
 // How a tower's image is laid out, bound to either kind of source and read back.

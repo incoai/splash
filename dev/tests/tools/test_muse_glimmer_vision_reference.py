@@ -13,7 +13,7 @@ import numpy as np
 from gguf import GGMLQuantizationType, quants
 
 from dev.tests import fixture_files
-from dev.tests.engine.run_vision_preparation import muse_fixture
+from dev.tests.engine.run_vision_preparation import muse_fixture, qwen_fixture
 from dev.tools import vision_reference as reference
 
 F32 = GGMLQuantizationType.F32
@@ -579,6 +579,18 @@ class MuseGlimmerVisionReferenceTest(unittest.TestCase):
                         )
             (root / "model.json").write_text(json.dumps(dict(vision_format="none")))
             self.assertEqual(reference.fixture_family(root), "")
+
+    def test_a_qwen_projector_of_4_bits_has_no_reference(self):
+        family = "qwen4-35b-a3b"
+        with TemporaryDirectory() as tmp:
+            for dtype, reference_family in (("Q8_0", family), ("Q4_1", "")):
+                root = Path(tmp) / dtype
+                (root / "vision").mkdir(parents=True)
+                qwen_fixture(root / "vision", dtype)
+                (root / "model.json").write_text(
+                    json.dumps(dict(family=family, vision_format="gguf"))
+                )
+                self.assertEqual(reference.fixture_family(root), reference_family)
 
     def test_writes_a_parity_fixture(self):
         with TemporaryDirectory() as directory:

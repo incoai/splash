@@ -303,7 +303,7 @@ Every start writes a model's target, draft and vision tensors into weight
 images in memory (where the experts stream, the vision tower's only once an
 image needs it, [expert store](#expert-store-and-regrowth)), in the layouts the kernels read: any vision tower in the
 BF16 layout of its tower's encoder, the projections its source quantizes (an
-Inkling projector's in Q8_0, a Muse Glimmer projector's in Q4_1 and Q8_0, an
+Inkling projector's in Q8_0, a Qwen or Muse Glimmer projector's in Q4_1 and Q8_0, an
 MLX checkpoint's affine ones) as `MDGG0001` planes in it, and the target, safetensors or GGUF, and
 the DFlash2 draft in the `MDGG0001` layout of the GGUF kernels ([MLX
 targets](models.md#mlx-targets)). Each source adapter is a loader, which validates the

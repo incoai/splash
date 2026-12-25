@@ -1,7 +1,8 @@
 """Prepare tiny vision towers of MLX's and transformers' safetensors names and of
 a GGUF and compare them with an independently serialized vision/model.bin;
 check the exact-BF16 rule, that invalid sources fail naming what is wrong, and
-that a padded section written after another keeps its padding zero. Then the
+that a padded section written after another keeps its padding zero, and that
+a Qwen mmproj's Q8_0 or Q4_1 matrices are kept as their planes. Then the
 same for a tiny Inkling tower: an inkling2v mmproj whose projection of whole
 64-row tiles and 64-value spans may be Q8_0, kept as a GGUF image's Q8_0
 planes, block for block, and any other Q8_0 tensor refused by name, and the
@@ -59,6 +60,28 @@ def encode(values, dtype):
         return bfloat16(values)
     code = {"F16": "e", "F32": "f", "F64": "d"}[dtype]
     return struct.pack("<" + code * len(values), *values)
+
+
+def qwen_metadata(hidden, ffn):
+    """The metadata of a tiny Qwen tower's mmproj, whose text is as wide."""
+    return {
+        "general.architecture": "clip",
+        "clip.projector_type": "qwen3vl_merger",
+        "clip.vision.projection_dim": hidden,
+        "clip.vision.patch_size": 2,
+        "clip.vision.embedding_length": hidden,
+        "clip.vision.feed_forward_length": ffn,
+        "clip.vision.block_count": 2,
+        "clip.vision.attention.head_count": 2,
+        "clip.vision.spatial_merge_size": 2,
+        "clip.use_gelu": True,
+        "clip.vision.attention.layer_norm_epsilon": 1e-6,
+        "clip.vision.image_mean": [0.5] * 3,
+        "clip.vision.image_std": [0.5] * 3,
+        "clip.vision.is_deepstack_layers": [False] * 2,
+        # Unknown metadata must not make an otherwise supported projector fail.
+        "clip.unused": ["ignored"],
+    }
 
 
 def fixture(root, source, shift=0, case=None):
@@ -194,24 +217,7 @@ def fixture(root, source, shift=0, case=None):
         }.get(source, "model.language_model.norm.weight")
         write_safetensors(root / TEXT_SHARD, {norm: ([8], "BF16", bytes(16))})
         return
-    metadata = {
-        "general.architecture": "clip",
-        "clip.projector_type": "qwen3vl_merger",
-        "clip.vision.projection_dim": 8,
-        "clip.vision.patch_size": 2,
-        "clip.vision.embedding_length": 8,
-        "clip.vision.feed_forward_length": 10,
-        "clip.vision.block_count": 2,
-        "clip.vision.attention.head_count": 2,
-        "clip.vision.spatial_merge_size": 2,
-        "clip.use_gelu": True,
-        "clip.vision.attention.layer_norm_epsilon": 1e-6,
-        "clip.vision.image_mean": [0.5] * 3,
-        "clip.vision.image_std": [0.5] * 3,
-        "clip.vision.is_deepstack_layers": [False] * 2,
-        # Unknown metadata must not make an otherwise supported projector fail.
-        "clip.unused": ["ignored"],
-    }
+    metadata = qwen_metadata(8, 10)
     if case == "epsilon":
         metadata["clip.vision.attention.layer_norm_epsilon"] = 1e-5
     if case == "deepstack":
@@ -544,6 +550,123 @@ def inkling_checkpoint(root, source, tensors, case):
     write_safetensors(root / VISION_SHARD, out)
     norm = "model.language_model.norm.weight"
     write_safetensors(root / TEXT_SHARD, {norm: ([INKLING_HIDDEN], "BF16", bytes(64))})
+
+
+# A tiny Qwen tower whose matrices may be planes: as fixture()'s, but 64 wide
+# with an MLP of 100, stored as 128, and a merged width of 256.
+QWEN_HIDDEN, QWEN_FFN, QWEN_PADDED_FFN, QWEN_MERGED = 64, 100, 128, 256
+
+
+def qwen_fixture(root, dtype, case=None):
+    """Writes the tiny tower's mmproj.gguf, its matrices in `dtype` (Q8_0 or
+    Q4_1) but for the BF16 MLP down, whose rows are not whole blocks, and the
+    vision/model.bin it must prepare: each matrix its source's planes, the MLP
+    up's padding rows zero."""
+    tensors, sections = {}, []
+    quantize, planes, block = {
+        "Q8_0": (q8_0, q8_planes, 34),
+        "Q4_1": (q4_1, q4_1_planes, 20),
+    }[dtype]
+
+    def values_of(count):
+        # Exact in every float dtype, as fixture()'s.
+        return [((i * 7 + len(tensors) * 11) % 255 - 127) / 64 for i in range(count)]
+
+    def floats(name, rows, columns=1, stored_rows=None, stored_columns=None):
+        values = values_of(rows * columns)
+        shape = [rows] if columns == 1 else [columns, rows]
+        tensors[name] = (shape, "BF16", bfloat16(values))
+        out = []
+        for row in range(rows):
+            out += values[row * columns : (row + 1) * columns]
+            out += [0.0] * ((stored_columns or columns) - columns)
+        out += [0.0] * (((stored_rows or rows) - rows) * columns)
+        sections.append(bfloat16(out))
+
+    def matrix(name, rows, columns, stored_rows=None):
+        stored = stored_rows or rows
+        raw, _ = quantize(rows, columns, len(tensors))
+        tensors[name + ".weight"] = ([columns, rows], dtype, raw)
+        padding = bytes((stored - rows) * columns // 32 * block)
+        sections.extend(planes(raw + padding, stored, columns))
+        floats(name + ".bias", rows, stored_rows=stored)
+
+    def norm(name):
+        floats(name + ".weight", QWEN_HIDDEN)
+        floats(name + ".bias", QWEN_HIDDEN)
+
+    # One tensor a frame, [channel, pixel]; the image's rows are [channel,
+    # frame, pixel].
+    frames = []
+    for suffix in ("", ".1"):
+        frames.append(values_of(QWEN_HIDDEN * 12))
+        tensors["v.patch_embd.weight" + suffix] = (
+            [2, 2, 3, QWEN_HIDDEN],
+            "BF16",
+            bfloat16(frames[-1]),
+        )
+    sections.append(
+        bfloat16(
+            frame[row * 12 + channel * 4 + pixel]
+            for row in range(QWEN_HIDDEN)
+            for channel in range(3)
+            for frame in frames
+            for pixel in range(4)
+        )
+    )
+    floats("v.patch_embd.bias", QWEN_HIDDEN)
+    floats("v.position_embd.weight", 4, QWEN_HIDDEN)
+    if case == "position":
+        raw, _ = quantize(4, QWEN_HIDDEN, 0)
+        tensors["v.position_embd.weight"] = ([QWEN_HIDDEN, 4], dtype, raw)
+    for layer in range(2):
+        g = f"v.blk.{layer}."
+        norm(g + "ln1")
+        matrix(g + "attn_qkv", 3 * QWEN_HIDDEN, QWEN_HIDDEN)
+        matrix(g + "attn_out", QWEN_HIDDEN, QWEN_HIDDEN)
+        norm(g + "ln2")
+        matrix(g + "ffn_up", QWEN_FFN, QWEN_HIDDEN, QWEN_PADDED_FFN)
+        floats(
+            g + "ffn_down.weight",
+            QWEN_HIDDEN,
+            QWEN_FFN,
+            stored_columns=QWEN_PADDED_FFN,
+        )
+        floats(g + "ffn_down.bias", QWEN_HIDDEN)
+    norm("v.post_ln")
+    matrix("mm.0", QWEN_MERGED, QWEN_MERGED)
+    matrix("mm.2", QWEN_HIDDEN, QWEN_MERGED)
+    (root / "expected.bin").write_bytes(weight_file("MDFV0001", 2, 0, sections))
+    metadata = qwen_metadata(QWEN_HIDDEN, QWEN_FFN)
+    gguf_tensors = [
+        (name, shape, {**GGML_TYPES, "Q4_1": 3}[kind], raw)
+        for name, (shape, kind, raw) in tensors.items()
+    ]
+    write_gguf(root / "mmproj.gguf", metadata, gguf_tensors)
+
+
+def check_qwen(binary, root):
+    """A Qwen mmproj's Q8_0 and Q4_1 matrices prepare as their planes, and a
+    quantized tensor that is no matrix of the tower's is refused by name."""
+    for dtype in ("Q8_0", "Q4_1"):
+        for case in (None, "position"):
+            directory = root / f"qwen-{dtype}-{case}"
+            directory.mkdir()
+            qwen_fixture(directory, dtype, case)
+            expected = str(directory / "expected.bin")
+            command = [binary, "qwen-gguf", str(directory), expected]
+            result = subprocess.run(command, text=True, capture_output=True)
+            if case is None:
+                assert result.returncode == 0, ("qwen", dtype, result.stderr)
+                continue
+            assert result.returncode == 1, ("qwen", dtype, case)
+            named = ("v.position_embd.weight", f"is {dtype}", "planes")
+            assert all(part in result.stderr for part in named), (
+                "qwen",
+                dtype,
+                case,
+                result.stderr,
+            )
 
 
 def prepare_inkling(binary, directory, source):
@@ -1104,13 +1227,15 @@ def main():
             [binary, "padding", str(directory)], text=True, capture_output=True
         )
         assert result.returncode == 0, result.stderr
+        check_qwen(binary, root)
         check_inkling(binary, root)
         check_muse(binary, root)
         check_muse_checkpoints(binary, root)
         print(
             "Vision layouts from MLX, transformers, mlx-community's Qwen4, MLX-LM and "
             "GGUF, exact BF16 conversion, "
-            "rejected sources and zero padding, Inkling's tower from an mmproj "
+            "rejected sources and zero padding, a Qwen mmproj's Q8_0 and Q4_1 "
+            "matrices, Inkling's tower from an mmproj "
             "with Q8_0 matrices and from its release's and transformers' "
             "checkpoints and oMLX's and an nvfp4 conversion's under vision_tower, "
             "and Muse Glimmer's from GGUF, BF16, MLX, affine and packed INT4. PASS"
