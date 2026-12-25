@@ -115,6 +115,8 @@ struct SparseHistory final {
 // layer's residuals in place. The routed path's input survives the mixer.
 class HybridText final {
 public:
+  // Rows one proposeProxy call takes: the proxy head's scratch holds this many.
+  static constexpr uint32_t proxyRows = 8;
   HybridText(metal::MetalBackend &backend, uint32_t rows, uint32_t context, bool int8Activations = false);
   [[nodiscard]] bool int8Activations() const noexcept { return int8Activations_; }
   [[nodiscard]] std::span<const metal::MetalBuffer> scratchBuffers() const noexcept { return scratch_; }

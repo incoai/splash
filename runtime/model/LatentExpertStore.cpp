@@ -42,9 +42,6 @@ static_assert(kGgufExpertBlocks % kPartsPerMatrix == 0u &&
               LATENT_W1_SCALES_BYTES == LATENT_W2_SCALES_BYTES &&
               LATENT_W1_CODES_BYTES == kGgufExpertBlocks * 16u &&
               LATENT_W2_CODES_BYTES == kGgufExpertBlocks * 16u);
-// Headroom demanded above the OS file-cache floor before opt-in decode reads
-// use cached file handles (one worst-case 8-lane decode round).
-constexpr uint64_t kDecodeFileCacheHeadroomBytes = uint64_t{LATENT_ROUTES} * 8u * LATENT_EXPERT_SLOT_STRIDE;
 
 uint64_t slotTableBytesFor(uint32_t numLayers) noexcept {
   return uint64_t{numLayers} * LATENT_EXPERTS * sizeof(uint32_t);
@@ -327,7 +324,7 @@ struct LatentExpertStore::Impl final {
   Impl(metal::MetalBackend &b, std::vector<std::vector<PlannedSource>> plannedLayers,
        std::shared_ptr<const void> owner, std::shared_ptr<SsdReaders> ssdReaders,
        std::function<void()> sourceCheck, uint32_t prefillLayerCount, uint32_t aheadMinRows,
-       uint32_t aheadMinDistinct, bool fileCache, ChunkPlan p)
+       uint32_t aheadMinDistinct, bool fileCache, uint32_t decodeRows, ChunkPlan p)
       : backend(b), sourcesOwner(std::move(owner)), readers(std::move(ssdReaders)),
         checkSources(std::move(sourceCheck)), layers(std::move(plannedLayers)),
         numLayers(static_cast<uint32_t>(layers.size())), prefillLayers(prefillLayerCount),
@@ -362,8 +359,9 @@ struct LatentExpertStore::Impl final {
         }
       }
       if (!spans.empty())
-        cachedSpans = std::make_unique<CachedSpans>(std::move(spans), TableFileCache::On,
-                                                    expertCacheSampler(kDecodeFileCacheHeadroomBytes));
+        cachedSpans = std::make_unique<CachedSpans>(
+            std::move(spans), TableFileCache::On,
+            expertCacheSampler(decodeFileCacheHeadroomBytes(LATENT_EXPERT_SLOT_STRIDE, decodeRows)));
     }
     scratchMissing.reserve(LATENT_EXPERTS);
     scratchReads.reserve(LATENT_EXPERTS);
@@ -924,7 +922,7 @@ LatentExpertStore::LatentExpertStore(metal::MetalBackend &backend,
       buildChunkPlan(static_cast<uint32_t>(planned.size()), options, backend.capabilities().maxBufferLengthBytes);
   impl_ = std::make_shared<Impl>(backend, std::move(planned), std::move(sourcesOwner), std::move(readers),
                                  std::move(options.checkSources), prefillLayers, aheadMinRows, aheadMinDistinct,
-                                 options.fileCache, std::move(plan));
+                                 options.fileCache, options.decodeRows, std::move(plan));
 }
 
 LatentExpertStore::~LatentExpertStore() = default;

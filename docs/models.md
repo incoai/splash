@@ -228,14 +228,14 @@ or `[5, 21, 39, 57, 72]` 8-row 2-tap drafts), pass `--draft-model`:
 The Metal engine keeps the weights and KV in unified memory. At full
 context the original checkpoint reserves about 67 GiB, plus the memory macOS and
 other applications need. A smaller `--max-context` reduces the KV store.
-`--language-only` skips the vision encoder. Up to eight requests can decode
-concurrently via `--max-concurrent-requests` (default 4); each lane keeps
-its own recurrent state while sharing batched weight passes and the in-memory
-KV page pool. Additional requests queue. Hybrid in-memory prefix caching
-snapshots the recurrent GDP states, target/predictor KV pages and last readout
-at shared system-prompt and turn boundaries so follow-up turns and shared
-prompts skip re-prefilling matched prefixes. There is no SSD KV spill or
-LoRA adapter for this target.
+`--language-only` skips the vision encoder. Up to 64 requests, the engine's
+batch width, can decode concurrently via `--max-concurrent-requests` (default
+4); each lane keeps its own recurrent state while sharing batched weight passes
+and the in-memory KV page pool. Additional requests queue. Hybrid in-memory
+prefix caching snapshots the recurrent GDP states, target/predictor KV pages
+and last readout at shared system-prompt and turn boundaries so follow-up turns
+and shared prompts skip re-prefilling matched prefixes. There is no SSD KV
+spill or LoRA adapter for this target.
 
 The target alternates gated delta products and sparse multi-query attention.
 After the first 2,048 positions each query selects up to 2,048 keys from
@@ -253,13 +253,17 @@ layer's mixer and shared FFN via shortcut routing, with next-layer read-ahead
 during prefill), fitting Nano on 64 GiB Macs (~39 GiB Metal memory at
 `--expert-memory 28G --weights auto`). On Macs whose budget holds the full
 checkpoint, `auto` keeps all experts resident. For unconstrained text
-generation (both greedy and sampled) the built-in predictor adapts its proposal
-depth up to three tokens using a draft-only Q4 shadow copy of the LM head (with
-prompt-lookup copy drafting up to seven tokens via `LookupIndex` on strong
-matches, and direct batched target decode at four or more active lanes); target
+generation (both greedy and sampled) the built-in predictor proposes up to
+three tokens through a 2-bit proxy of the LM head (with prompt-lookup copy
+drafting up to seven tokens via `LookupIndex` on strong matches). Each cycle
+verifies the rows with the most expected tokens per millisecond, by the measured
+cost of a cycle at its lanes and rows (row counts not yet sampled priced by
+`CostLine`'s line), at every lane count: a lane's first draft row counts its own
+acceptance rate, deeper rows the rate all lanes see at that depth. While a
+prompt waits to prefill, a cycle stays within `--decode-gap`. Target
 verification retains the recurrent state of the accepted prefix (with lossless
-rejection sampling when `temperature > 0`). Grammar constraints, penalties
-and image prompts use target-only decoding.
+rejection sampling when `temperature > 0`). Grammar constraints, penalties and
+image prompts use target-only decoding.
 
 The server uses Tekken v15 for chat and tool history. Direct answers and
 greedy decoding are the defaults. Set `reasoning_effort` to `low`, `high`

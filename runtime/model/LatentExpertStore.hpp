@@ -16,6 +16,7 @@
 #include "model/WeightSource.hpp"
 #include "ops/HybridText.hpp"
 
+#include <algorithm>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -46,6 +47,13 @@ struct LatentExpertSource final {
 // separate e8m0 scales[1]).
 void unpackGgmlMxfp4Matrix(const uint8_t *src, uint8_t *dstCodes, uint8_t *dstScales, uint64_t blockCount) noexcept;
 
+// Headroom demanded above the OS file-cache floor before opt-in decode reads
+// use cached file handles: the distinct experts a decode round of `decodeRows`
+// rows can read before the gate is sampled again.
+[[nodiscard]] constexpr uint64_t decodeFileCacheHeadroomBytes(uint64_t slotStride, uint32_t decodeRows) noexcept {
+  return std::min<uint64_t>(uint64_t{LATENT_ROUTES} * decodeRows, LATENT_EXPERTS) * slotStride;
+}
+
 struct LatentExpertStoreOptions final {
   // Total GPU memory cap for the expert cache (chunks + slot tables).
   uint64_t memoryBytes = 0;
@@ -62,6 +70,8 @@ struct LatentExpertStoreOptions final {
   // Retain demand reads for small decode steps as reclaimable system file
   // pages outside memoryBytes. No speculative reads or prefill populate it.
   bool fileCache = false;
+  // The most rows a decode round runs, all lanes together; sets fileCache's headroom.
+  uint32_t decodeRows = 8u;
   std::shared_ptr<SsdReaders> readers;
   std::function<void()> checkSources;
 };

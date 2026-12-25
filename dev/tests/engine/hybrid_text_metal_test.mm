@@ -4,6 +4,7 @@
 #include "engine/Cache.hpp"
 #include "engine/KvPool.hpp"
 #include "metal/Allocation.hpp"
+#include "metal/abi/DeltaProduct.h"
 #include "metal/abi/LatentExperts.h"
 #include "model/DFlashDraft.hpp"
 #include "model/GgufPreparation.hpp"
@@ -1064,13 +1065,18 @@ void multiRequestKernels(MetalBackend &backend) {
   // Verify Q8_0 trunk projections (r1..r8, Relu2, Add, split3, m16, m64, generic)
   // against dequantized BF16 reference.
   {
-    constexpr uint32_t maxRows = 64u, in = 128u, o0 = 64u, o1 = 64u, o2 = 64u, totalOut = o0 + o1 + o2;
+    constexpr uint32_t maxRows = 128u, in = 128u, o0 = 64u, o1 = 64u, o2 = 64u, totalOut = o0 + o1 + o2;
     splash::ops::HybridText ht(backend, maxRows, 64);
     const auto x = sharedBuffer(backend, maxRows * in * 2);
     const auto codes = sharedBuffer(backend, totalOut * in);
     const auto scales = sharedBuffer(backend, totalOut * (in / 32u) * 2);
     const auto deqBf = sharedBuffer(backend, totalOut * in * 2);
-    for (uint32_t i = 0; i < maxRows * in; ++i) bits(x)[i] = roundBfloat16(float(int(rng() % 31) - 15) / 16.0F);
+    for (uint32_t i = 0; i < 64u * in; ++i) bits(x)[i] = roundBfloat16(float(int(rng() % 31) - 15) / 16.0F);
+    // Rows past 64, for the 128-row tiles, come from their own generator so
+    // the cases below them keep the values their tolerances were set on.
+    std::mt19937 tileRng(128);
+    for (uint32_t i = 64u * in; i < maxRows * in; ++i)
+      bits(x)[i] = roundBfloat16(float(int(tileRng() % 31) - 15) / 16.0F);
     auto *cPtr = static_cast<int8_t *>(codes.contents());
     auto *sPtr = bits(scales);
     auto *dPtr = bits(deqBf);
@@ -1126,12 +1132,44 @@ void multiRequestKernels(MetalBackend &backend) {
         }
       }
     };
-    // Test r1, r4, r5, r8, m16 (13 rows), m64 (37 rows)
+    // Test r1, r4, r5, r8, m16 (13 and 37 rows)
     for (uint32_t r : {1u, 4u, 5u, 8u, 13u, 37u}) {
       CommandGraph g;
       ht.project(g, q8All, x, yQ8, r);
       static_cast<void>(backend.submitCommandAsync(g.dispatches()).wait());
       checkExact(yQ8, r, totalOut, 0u, nullptr, "Q8 projection diverged from FP32 reference");
+    }
+    // The m16 (13 rows) and m64 (128 rows) tiles, with BF16 and with FP32
+    // outputs (a verify's logits past 8 rows). They stage each weight as BF16
+    // and sum in FP32, so the reference does too: from the unrounded weights a
+    // sum that cancels (|terms| 221 against 1.2 at row 59) moves past any
+    // tolerance tight enough to catch a wrong tile.
+    {
+      const auto yF32 = sharedBuffer(backend, maxRows * totalOut * 4);
+      for (uint32_t r : {13u, 128u}) {
+        CommandGraph g;
+        ht.project(g, q8All, x, yQ8, r);
+        ht.project(g, q8All, x, yF32, r, true);
+        static_cast<void>(backend.submitCommandAsync(g.dispatches()).wait());
+        const auto *f32 = static_cast<const float *>(yF32.contents());
+        for (uint32_t row = 0; row < r; ++row) {
+          for (uint32_t o = 0; o < totalOut; ++o) {
+            float staged = 0.0F, magnitude = 0.0F;
+            for (uint32_t k = 0; k < in; ++k) {
+              const float term = widenBfloat16(bits(x)[row * in + k]) * widenBfloat16(dPtr[o * in + k]);
+              staged += term;
+              magnitude += std::abs(term);
+            }
+            const float bf = widenBfloat16(bits(yQ8)[row * totalOut + o]), fp = f32[row * totalOut + o];
+            if (std::abs(bf - staged) > 0x1p-8F * std::abs(staged) + 1e-4F * magnitude ||
+                std::abs(fp - staged) > 1e-4F * magnitude) {
+              std::cerr << "r=" << r << " (" << row << "," << o << ") staged=" << staged << " bf16=" << bf
+                        << " f32=" << fp << "\n";
+              require(false, "Q8 tile diverged from its BF16-staged reference");
+            }
+          }
+        }
+      }
     }
     // Test Q8 Relu2, Add, split3 on r3 and r7
     const auto aInit = sharedBuffer(backend, 8 * o0 * 2);
@@ -2271,6 +2309,42 @@ void verifyMixedBatch(MetalBackend &backend, const std::filesystem::path &direct
       require(maxDiff < 0.5f, "multi-lane layer-major prefill logits drifted beyond BF16/m16 rounding tolerance");
     }
   }
+
+  // Lane 0 fills chunk 0 and leaves chunk 1 to more one-row lanes than a
+  // delta batch takes (GDP_MAX_BATCH_LANES). Each must match the same lanes
+  // run as one ordinary batch, which takes the same row count's kernels.
+  {
+    constexpr uint32_t kShort = GDP_MAX_BATCH_LANES + 1u;
+    NemoChonk wide(backend, directory, 256, rows, 0, kShort + 1u, true, {expertBytes, expertBytes}, std::nullopt, 3u);
+    wide.preparePipelines();
+    std::vector<uint32_t> fill(rows), pages(kShort + 1u), shortTokens(kShort);
+    for (uint32_t i = 0; i < rows; ++i) fill[i] = 1024u + (i * 31u) % 2000u;
+    std::iota(pages.begin(), pages.end(), 0u);
+    for (uint32_t k = 0; k < kShort; ++k) shortTokens[k] = 1500u + k * 97u;
+    std::vector<NemoChonk::LaneSubmit> batch{{0, fill, true, std::span(pages).subspan(0, 1)}};
+    for (uint32_t k = 0; k < kShort; ++k)
+      batch.push_back({k + 1u, std::span(shortTokens).subspan(k, 1), true, std::span(pages).subspan(k + 1u, 1)});
+
+    for (uint32_t lane = 1; lane <= kShort; ++lane) wide.reset(true, lane);
+    static_cast<void>(wide.submitBatch(std::span(batch).subspan(1), {}, NemoChonk::Phase::Prefill).wait());
+    std::vector<std::vector<float>> batched;
+    for (uint32_t k = 0; k < kShort; ++k) {
+      wide.finishStep(k + 1u, true);
+      batched.emplace_back(wide.logits(k + 1u).begin(), wide.logits(k + 1u).end());
+    }
+    for (uint32_t lane = 0; lane <= kShort; ++lane) wide.reset(true, lane);
+    static_cast<void>(wide.submitBatch(batch, {}, NemoChonk::Phase::Prefill).wait());
+    for (uint32_t lane = 0; lane <= kShort; ++lane) wide.finishStep(lane, true);
+    for (uint32_t k = 0; k < kShort; ++k) {
+      const auto got = wide.logits(k + 1u);
+      require(std::ranges::max_element(got) - got.begin() ==
+                  std::ranges::max_element(batched[k]) - batched[k].begin(),
+              "a short lane past the first delta batch diverged from the same lanes batched");
+      float maxDiff = 0.0f;
+      for (size_t i = 0; i < got.size(); ++i) maxDiff = std::max(maxDiff, std::abs(got[i] - batched[k][i]));
+      require(maxDiff < 0.5f, "a short lane past the first delta batch drifted beyond BF16 rounding tolerance");
+    }
+  }
 }
 
 // Lane 0 needs a two-token close while lane 1 can still draft.
@@ -3018,6 +3092,18 @@ void sizingAndStepScratch(MetalBackend &backend) {
   require(NemoChonk::requiredBytes(131072u, 1u, mlxInt8, 0u, false, 0u) <
               NemoChonk::requiredBytes(131072u, 1u, mxfp4Int8, 0u, false, 0u),
           "MLX requiredBytes should reflect 2-bit packed experts");
+  // A decode step packs every lane, each with its verification rows, however short the context.
+  for (const bool streamed : {false, true})
+    require(splash::model::ResidentDecoder::workspaceRows(32u, NemoChonk::maximumLanes, streamed) >=
+                NemoChonk::maximumLanes * (1u + NemoChonk::maxExternalProposals),
+            "a short context's workspace cannot hold a full decode step");
+  // The file cache's headroom holds the experts one decode round can route:
+  // one lane's 8 rows at 10 routes each, and every expert at 64 lanes.
+  constexpr uint64_t kSlot = LATENT_EXPERT_SLOT_STRIDE;
+  require(splash::model::decodeFileCacheHeadroomBytes(kSlot, NemoChonk::maxDecodeRowsPerLane) == 80u * kSlot &&
+              splash::model::decodeFileCacheHeadroomBytes(
+                  kSlot, NemoChonk::maximumLanes * NemoChonk::maxDecodeRowsPerLane) == 512u * kSlot,
+          "the expert file-cache headroom does not follow the decode round's rows");
 
   // HybridText scratch buffers must release cleanly via StepScratch and restore constants intact.
   const uint64_t before = backend.memoryStats().allocatedBytes;

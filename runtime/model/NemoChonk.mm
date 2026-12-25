@@ -30,6 +30,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bitset>
 #include <cmath>
 #include <cstring>
 #include <deque>
@@ -1904,6 +1905,7 @@ struct NemoChonk::Impl final {
   ops::HybridText text;
   std::vector<MetalBuffer> chunkStreams;
   static constexpr uint32_t verifyRows = 1 + maxExternalProposals;
+  static_assert(verifyRows == maxDecodeRowsPerLane, "the verify buffers and the decode workspace bound a lane alike");
 
   struct ImageRow {
     uint32_t offset, count;
@@ -2026,6 +2028,7 @@ struct NemoChonk::Impl final {
         opts.elasticChunkBytes = 512ULL << 20;
         opts.prefillLayers = targetMoELayers;
         opts.fileCache = expertStreaming.fileCache;
+        opts.decodeRows = numLanes * maxDecodeRowsPerLane;
         opts.checkSources = [src = source] { src->checkUnchanged(); };
         expertStore = std::make_shared<LatentExpertStore>(backend, std::move(streamSources), source, std::move(opts));
         for (auto &l : weights.layers)
@@ -2070,6 +2073,7 @@ struct NemoChonk::Impl final {
         opts.elasticChunkBytes = 512ULL << 20;
         opts.prefillLayers = targetMoELayers;
         opts.fileCache = expertStreaming.fileCache;
+        opts.decodeRows = numLanes * maxDecodeRowsPerLane;
         opts.checkSources = [owner] {
           owner->target->checkUnchanged();
           if (owner->mtp) owner->mtp->checkUnchanged();
@@ -2778,6 +2782,7 @@ struct NemoChonk::Impl final {
       }
       if (capacity >= 32u) text.project(graph, m, text.input, text.delta.packed, 32u, false);
       if (m.isQ8() && capacity >= 64u) text.project(graph, m, text.input, text.delta.packed, 64u, false);
+      if (m.isQ8() && capacity >= 128u) text.project(graph, m, text.input, text.delta.packed, 128u, false);
       if (tryUnpack && capacity >= 2048u) text.project(graph, m, text.input, text.delta.packed, 2048u, false);
     };
     if (bf16Wide) prepareProjectMatrix(*bf16Wide, false);
@@ -2787,6 +2792,12 @@ struct NemoChonk::Impl final {
     if (q8Unpack && q8Unpack != q8Wide && capacity >= 2048u)
       text.project(graph, *q8Unpack, text.input, text.delta.packed, 2048u, false);
     text.project(graph, weights.output, batchReadout, batchLogits, 1u, true);
+    // A verify past 8 rows takes the head's FP32 tiles, the 16-row one from 9
+    // rows and the 64-row one from 128, when that many verify rows fit.
+    if (weights.output.isQ8())
+      for (const uint32_t rows : {9u, 128u})
+        if (rows <= numLanes * verifyRows && rows <= capacity)
+          text.project(graph, weights.output, draftHidden, batchLogits, rows, true);
 
     for (uint32_t r = 1; r <= maxSmallRows; ++r) {
       if (gateDownMat)
@@ -3131,13 +3142,17 @@ struct NemoChonk::Impl final {
                 chunk.parts.size() > 1 &&
                 std::ranges::all_of(chunk.parts, [](const ChunkPart &p) { return p.rows <= 8; });
             if (canBatchDelta) {
-              std::array<ops::DeltaBatchLane, 8> deltaLanes{};
-              for (size_t i = 0; i < chunk.parts.size(); ++i) {
-                auto &L = lanes[chunk.parts[i].lane];
-                deltaLanes[i] = {&L.states.at(layerStateIndex), chunk.parts[i].rowOffset, chunk.parts[i].rows, false};
+              for (size_t first = 0; first < chunk.parts.size(); first += GDP_MAX_BATCH_LANES) {
+                const size_t count = std::min<size_t>(GDP_MAX_BATCH_LANES, chunk.parts.size() - first);
+                std::array<ops::DeltaBatchLane, GDP_MAX_BATCH_LANES> deltaLanes{};
+                for (size_t i = 0; i < count; ++i) {
+                  const auto &part = chunk.parts[first + i];
+                  auto &L = lanes[part.lane];
+                  deltaLanes[i] = {&L.states.at(layerStateIndex), part.rowOffset, part.rows, false};
+                }
+                ops::DeltaProduct::addBatch(graph, d->weights, {deltaLanes.data(), count}, sliceDelta(0, chunk.rows),
+                                            chunk.rows);
               }
-              ops::DeltaProduct::addBatch(graph, d->weights, {deltaLanes.data(), chunk.parts.size()},
-                                          sliceDelta(0, chunk.rows), chunk.rows);
             } else {
               for (const auto &part : chunk.parts) {
                 auto &L = lanes[part.lane];
@@ -3380,11 +3395,12 @@ struct NemoChonk::Impl final {
         std::ranges::all_of(batch, [](const LaneSubmit &it) { return !it.proposals && !it.externalProposals; });
     const uint32_t maxBatchRows = allowPrefillGroup ? (capacity * prefillChunks) : capacity;
     uint32_t totalRows = 0;
-    uint32_t seenMask = 0;
+    // One bit a lane: a 32-bit mask wraps at lane 32 on arm64.
+    std::bitset<maximumLanes> seenMask;
     for (const auto &item : batch) {
-      if (item.lane >= numLanes || (seenMask & (1u << item.lane)))
+      if (item.lane >= numLanes || seenMask.test(item.lane))
         throw std::invalid_argument("invalid or duplicate NemoChonk lane");
-      seenMask |= 1u << item.lane;
+      seenMask.set(item.lane);
       const auto &L = lanes[item.lane];
       const uint32_t maxPropLimit = hasExternalDraft ? SPLASH_DRAFT_PROPOSAL_TOKENS : predictionDepth;
       const bool canPropose = hasExternalDraft || (hasPredictor && L.predict);
@@ -3556,14 +3572,21 @@ struct NemoChonk::Impl final {
         }
         const uint32_t activeP = static_cast<uint32_t>(predLanes.size());
         auto inIds = backend.view(draftIds, uint64_t{j} * P * 4, uint64_t{activeP} * 4);
-        auto outIds = backend.view(draftIds, uint64_t{j + 1} * P * 4, uint64_t{activeP} * 4);
         text.predict(graph, weights.predictor, history.back(), inIds, weights.embedding,
                      j ? text.prediction : draftHidden, predLanes, false);
-        auto rpView = backend.view(draftRowParams, uint64_t{j} * numLanes * sizeof(TextDraftRowParams),
-                                   uint64_t{activeP} * sizeof(TextDraftRowParams));
-        auto distView = backend.view(proxySampleDist, uint64_t{j} * numLanes * sizeof(TextProxySampleDist),
-                                     uint64_t{activeP} * sizeof(TextProxySampleDist));
-        text.proposeProxy(graph, weights.output, proxyHead, text.prediction, rpView, outIds, distView, activeP);
+        // The proxy head's scratch holds HybridText::proxyRows rows: a wider
+        // batch proposes in consecutive groups (the encoder runs them in order).
+        for (uint32_t first = 0; first < activeP; first += ops::HybridText::proxyRows) {
+          const uint32_t count = std::min(ops::HybridText::proxyRows, activeP - first);
+          auto rpView = backend.view(draftRowParams, (uint64_t{j} * numLanes + first) * sizeof(TextDraftRowParams),
+                                     uint64_t{count} * sizeof(TextDraftRowParams));
+          auto distView = backend.view(proxySampleDist,
+                                       (uint64_t{j} * numLanes + first) * sizeof(TextProxySampleDist),
+                                       uint64_t{count} * sizeof(TextProxySampleDist));
+          auto outIds = backend.view(draftIds, (uint64_t{j + 1} * P + first) * 4, uint64_t{count} * 4);
+          auto rows = backend.view(text.prediction, uint64_t{first} * rowBytes, uint64_t{count} * rowBytes);
+          text.proposeProxy(graph, weights.output, proxyHead, rows, rpView, outIds, distView, count);
+        }
       }
       text.packVerifyIds(graph, anchorIds, draftIds, packVerifyMeta, targetIds, P);
     }
@@ -3611,13 +3634,18 @@ struct NemoChonk::Impl final {
             batch.size() > 1 &&
             std::ranges::all_of(batch, [&](const LaneSubmit &it) { return lanes[it.lane].batchRows <= 8; });
         if (canBatchDelta) {
-          std::array<ops::DeltaBatchLane, 8> deltaLanes{};
-          for (size_t i = 0; i < batch.size(); ++i) {
-            auto &L = lanes[batch[i].lane];
-            deltaLanes[i] = {&L.states.at(stateIndex), L.batchRowOffset, L.batchRows, L.pending != 0};
+          // The batch kernels take at most GDP_MAX_BATCH_LANES lanes: a wider
+          // batch runs as consecutive groups over the same rows.
+          for (size_t first = 0; first < batch.size(); first += GDP_MAX_BATCH_LANES) {
+            const size_t count = std::min<size_t>(GDP_MAX_BATCH_LANES, batch.size() - first);
+            std::array<ops::DeltaBatchLane, GDP_MAX_BATCH_LANES> deltaLanes{};
+            for (size_t i = 0; i < count; ++i) {
+              auto &L = lanes[batch[first + i].lane];
+              deltaLanes[i] = {&L.states.at(stateIndex), L.batchRowOffset, L.batchRows, L.pending != 0};
+            }
+            ops::DeltaProduct::addBatch(graph, d->weights, {deltaLanes.data(), count}, sliceDelta(0, totalRows),
+                                        totalRows);
           }
-          ops::DeltaProduct::addBatch(graph, d->weights, {deltaLanes.data(), batch.size()},
-                                      sliceDelta(0, totalRows), totalRows);
         } else {
           for (const auto &item : batch) {
             auto &L = lanes[item.lane];
