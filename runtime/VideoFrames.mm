@@ -32,8 +32,7 @@ private:
   CMSampleBufferRef buffer_;
 };
 
-// The file's first video track, with its transform loaded. AVFoundation
-// loads both asynchronously; the decoder has nothing else to do meanwhile.
+// The file's first video track, with its transform loaded.
 AVAssetTrack *videoTrack(AVURLAsset *asset) {
   __block NSArray<AVAssetTrack *> *tracks = nil;
   __block NSError *failure = nil;
@@ -66,7 +65,6 @@ AVAssetTrack *videoTrack(AVURLAsset *asset) {
 
 AVURLAsset *openAsset(const std::filesystem::path &path) {
   NSURL *url = [NSURL fileURLWithPath:@(path.c_str()) isDirectory:NO];
-  // Precise timing reads the sample table, not an estimate from the header.
   return [AVURLAsset URLAssetWithURL:url options:@{AVURLAssetPreferPreciseDurationAndTimingKey : @YES}];
 }
 
@@ -92,9 +90,7 @@ struct Reading final {
   [[nodiscard]] bool failed() const { return reader.status == AVAssetReaderStatusFailed; }
 };
 
-// How the track's transform turns a stored frame upright, rotations by
-// quarter turns and mirrors alone: the stored (x, y) of the pixel shown at
-// each position, read from the signs of the transform's matrix.
+// Where a stored pixel is shown, by the signs of the track's transform: quarter turns and mirrors alone.
 struct Orientation final {
   int a = 1, b = 0, c = 0, d = 1;
 
@@ -111,9 +107,7 @@ struct Orientation final {
   [[nodiscard]] bool turned() const noexcept { return a == 0; }
 };
 
-// Whether a reader marks the sample `index` of a buffer not to be shown: as
-// a passthrough trim's (QuickTime's Trim) are, the frames before and after
-// its edit that it keeps for those it shows to decode from.
+// Whether a sample is kept only to decode from, as the frames around a passthrough trim's edit are.
 bool hidden(CMSampleBufferRef buffer, CMItemCount index) {
   CFArrayRef attachments = CMSampleBufferGetSampleAttachmentsArray(buffer, false);
   if (!attachments || index >= CFArrayGetCount(attachments))
@@ -123,8 +117,7 @@ bool hidden(CMSampleBufferRef buffer, CMItemCount index) {
   return flag && CFBooleanGetValue(flag);
 }
 
-// The stored pixel's place along a side of `size` pixels, counted from the
-// side's start (`sign` 1) or its end (-1): its share of a shown coordinate.
+// A stored coordinate's part of a shown one: counted from its side's start (`sign` 1), from its end (-1), or none (0).
 inline size_t along(int sign, size_t value, size_t size) noexcept {
   return sign > 0 ? value : sign < 0 ? size - 1 - value : 0;
 }
@@ -143,7 +136,6 @@ Track probe(const std::filesystem::path &path) {
         const Sample sample([reading.output copyNextSampleBuffer]);
         if (!sample)
           break;
-        // The frames it shows, as a decoder outputs them.
         for (CMItemCount index = 0; index < CMSampleBufferGetNumSamples(sample.get()); ++index) {
           if (hidden(sample.get(), index))
             continue;
@@ -159,8 +151,7 @@ Track probe(const std::filesystem::path &path) {
       throw VideoError("the video cannot be read: " + described(reading.reader.error));
     if (found.frames == 0)
       throw VideoError("the video holds no frames");
-    // The rate a constant-rate file states, and a variable-rate one's average;
-    // the track's nominal rate only where its samples state no duration.
+    // The average rate; the nominal one only where the samples state no duration.
     const double seconds = CMTimeGetSeconds(duration);
     found.fps = seconds > 0 ? static_cast<double>(found.frames) / seconds : track.nominalFrameRate;
     if (!std::isfinite(found.fps) || found.fps <= 0)

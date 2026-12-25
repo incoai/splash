@@ -1,17 +1,5 @@
-// The prefill tile of an oQh projection (ops::LinearTile::GgufPrefill of an oQh plan, metal/abi/Trellis.h): what the
-// matrix tile (gguf_matrix_trellis_*, kernels/decode/linear_gguf_matrix.metal) runs up to a decode tile's rows, this
-// tile runs past them, as the GGUF prefill tile does the GGUF matrix tile's. A threadgroup takes a TRELLIS_PREFILL_ROWS-
-// row tile of the chunk (grid.x) and an output block of TRELLIS_OUTPUT_BLOCK columns of the segments' (grid.y, as the
-// plain prefill kernels take their column tiles). Each of its TRELLIS_PREFILL_SIMDGROUPS simdgroups owns two of the
-// block's 16-column strips: it decodes each 64-input unit of their 16 x 16 tiles into a stage of its own ([column]
-// [input] half, as trellis_strip_sums stages a strip) and runs matmul2d(32, 32, 64) of both 32-row fragments of the tile
-// by it, behind simdgroup barriers alone, so that one simdgroup's decode overlaps another's matmuls: a weight is decoded
-// once for the tile's rows. (A stage that the threadgroup shares behind threadgroup barriers took 88 to 97 ms of a
-// 512-row prompt's projections against this tile's 63, 35B oQ3h on a 16-core M5 Pro; 32-row tiles 72, 128-row tiles,
-// four fragments a simdgroup, 106.) After K, each fragment's rows meet in the stage as [row][block column] floats and
-// each simdgroup transforms a quarter of them as project_trellis does (trellis_store_row): the rest of the centre times
-// the row's input sum (codes up to T3), the column scales, H128 and the output signs; then bf16, fp32 for the indexer's
-// rows (whose low parts it multiplies too, trellis_rotate_block Split), or bf16 plus the residual.
+// The prefill tile of an oQh projection (metal/abi/Trellis.h): TRELLIS_PREFILL_ROWS rows by one output block. Each
+// simdgroup stages two 16-column strips of its own, so only simdgroup barriers order its decodes and matmuls.
 #pragma clang fp reassociate(off)
 #include "metal/abi/Gguf.h"
 #include "metal/abi/Trellis.h"
@@ -19,7 +7,6 @@
 #include "metal/kernels/common/gguf_segments.h"
 #include "metal/kernels/common/trellis_tile.h"
 
-// A simdgroup's columns of the output block (two strips) and the rows of each of its fragments.
 constant constexpr ushort kTrellisPrefillColumns = TRELLIS_OUTPUT_BLOCK / TRELLIS_PREFILL_SIMDGROUPS;
 constant constexpr ushort kTrellisPrefillFragment = TRELLIS_PREFILL_ROWS / 2;
 static_assert(kTrellisPrefillColumns == 32, "a simdgroup stages two 16-column strips");
@@ -42,7 +29,6 @@ inline void trellis_prefill_tile(device const bfloat *input, device const uint *
   const uint blocks = K / p.block;
   // An fp32 destination's rows carry their low parts (trellis_rotate_block Split).
   constexpr bool Split = is_same_v<Out, float>;
-  // The tile's rows, and their low parts, as tensors each fragment and unit slices: built once, outside the K loop.
   device bfloat *rows = const_cast<device bfloat *>(input) + ulong(tile0) * K;
   device bfloat *lows = reinterpret_cast<device bfloat *>(const_cast<device uchar *>(bytes) + p.low_offset) + ulong(tile0) * K;
   auto x = tensor(rows, dextents<int, 2>{int(K), int(TRELLIS_PREFILL_ROWS)}, array<int, 2>{1, int(K)});
@@ -50,7 +36,7 @@ inline void trellis_prefill_tile(device const bfloat *input, device const uint *
   constexpr auto descriptor = matmul2d_descriptor(kRows, kColumns, kUnit, false, true, false,
                                                   matmul2d_descriptor::mode::multiply_accumulate);
   matmul2d<descriptor, execution_simdgroup> op;
-  // The simdgroup's own stage of its 32 columns' unit ([column][input]), which it alone writes and reads.
+  // Written and read by this simdgroup alone.
   threadgroup half *own = stage + sg * kColumns * kUnit;
   tensor<threadgroup half, dextents<int, 2>, tensor_inline> staged(own, dextents<int, 2>{kUnit, kColumns},
                                                                    array<int, 2>{1, kUnit});
@@ -67,7 +53,6 @@ inline void trellis_prefill_tile(device const bfloat *input, device const uint *
   trellis_codes()(tensor_code, [&](uint code) {
     const uint words = trellis_words(code), strip_words = K / 16 * words;
     const half centre = trellis_staged_centre(code);
-    // Lane `lane` decodes column `lane` of the simdgroup's two strips, each quad of the unit's four tiles at once.
     device const uint *strip = tiles + ulong(local0 / 16 + sg * 2 + lane / 16) * strip_words;
     for (uint u = 0; u < units; ++u) {
       const auto unit = reinterpret_cast<device const uint4 *>(strip + ulong(u) * 4 * words);
@@ -97,8 +82,7 @@ inline void trellis_prefill_tile(device const bfloat *input, device const uint *
       simdgroup_barrier(mem_flags::mem_threadgroup);
     }
   });
-  // Each fragment's rows meet in the stage as [row][block column] floats, every simdgroup its 32 columns, and each
-  // simdgroup transforms a quarter of the rows (trellis_store_row).
+  // The stage now holds each fragment's rows as [row][block column] floats.
   threadgroup float *fold = reinterpret_cast<threadgroup float *>(stage);
   const auto transform = [&](thread Acc &sums_of, uint f) __attribute__((always_inline)) {
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -124,10 +108,7 @@ inline void trellis_prefill_tile(device const bfloat *input, device const uint *
   if (second) transform(s1, 1);
 }
 
-// Grid (the chunk's TRELLIS_PREFILL_ROWS-row tiles, its segments' output blocks), TRELLIS_PREFILL_THREADS threads.
-// Bindings: the rotated rows (InputRotation), each segment's tiles, signs and row scales (GGUF_SEGMENTS), output, the
-// residual (any buffer but for _r), then GgufTrellisParams; function constants GGUF_CONSTANT_FORMAT0-2 the codes, as
-// the matrix tile's.
+// Grid (the chunk's row tiles, its segments' output blocks), TRELLIS_PREFILL_THREADS threads.
 #define GGUF_PREFILL_TRELLIS(Name, Out, Residual)                                                                    \
   kernel void Name(device const bfloat *input [[buffer(0)]], GGUF_SEGMENTS, device Out *output [[buffer(10)]],       \
                    device const bfloat *residual [[buffer(11)]], constant GgufTrellisParams &p [[buffer(12)]],        \

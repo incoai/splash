@@ -1,6 +1,4 @@
-// The order a store's slots are recycled in (model::SlotRecycler, ARC): free
-// slots first, never a slot of the claiming load, scans spare the frequent,
-// compactions keep ARC's bounds, and a claim allocates nothing.
+// The order in which a store's slots are recycled (model::SlotRecycler, ARC).
 #include "TestChecks.hpp"
 #include "model/SlotRecycler.hpp"
 
@@ -357,9 +355,7 @@ void aScanSparesTheFrequent() {
 }
 
 void aRoutedCoreOutlivesMoreLanes() {
-  // Six layers, each routing its ten core experts every cycle besides fresh
-  // ones: two a cycle (one lane), then eight (more lanes), when a cycle
-  // routes 108 experts and the arena holds 100.
+  // Six layers' ten core experts every cycle beside two fresh ones, then eight, more than the arena holds.
   Arena arena(100);
   uint64_t fresh = 1000;
   double rate = 0;
@@ -382,9 +378,7 @@ void aRoutedCoreOutlivesMoreLanes() {
 }
 
 void claimsAllocateNothing() {
-  // Loads of 32 keys used again and again and 16 of 56 others in turn: the
-  // 64 slots recycle the others, which come back as ghosts; every seventh
-  // load is a scan, and every fiftieth frees a slot.
+  // 32 keys used again and again and 16 of 56 others in turn, with scans and freed slots between.
   std::vector<std::vector<uint64_t>> loads(400);
   for (size_t load = 0; load < loads.size(); ++load) {
     for (uint64_t key = 0; key < 32; ++key) loads[load].push_back(key);

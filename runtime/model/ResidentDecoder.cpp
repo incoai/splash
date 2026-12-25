@@ -218,7 +218,7 @@ public:
   // has no room.
   static std::unique_ptr<StateOffload> write(const std::shared_ptr<SlotFile> &file, StateBytes bytes,
                                              std::function<void()> completion) {
-    auto copy = file->acquire(bytes->size());
+    auto copy = file->acquire();
     if (!copy) return {};
     auto state = std::make_shared<const NemoCompositeState>(copy, file, bytes->size());
     auto operation = file->write(std::move(copy), {std::as_bytes(std::span(*bytes))}, std::move(completion));
@@ -876,9 +876,9 @@ std::unique_ptr<ModelBatchTicket> ResidentDecoder::submit(const BatchPlan &plan,
       const uint32_t lane = *s.lane;
       step->results[i].consumedPromptTokens = item.tokenCount;
       step->results[i].capturedStates.reserve(item.stateCaptures.size());
-      workLanes.push_back({model_.length(lane), item.tokenCount, 0});
+      workLanes.push_back({model_.length(lane), item.tokenCount});
     }
-    step->timing.work = prefillWork(workLanes, 0, 1);
+    step->timing.work = prefillWork(workLanes);
 
     for (const auto &item : items) {
       const uint32_t lane = *sequences_.at(item.requestId)->lane;

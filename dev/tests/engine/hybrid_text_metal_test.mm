@@ -2820,7 +2820,7 @@ void sizingAndStepScratch(MetalBackend &backend) {
     const splash::model::DraftStateLayout layout{2u, 4u, 64u, 256u};
     const uint64_t beforeDraft = backend.memoryStats().allocatedBytes;
     splash::model::DFlashDraftRing ring(backend, tracker, layout, "test dflash ring");
-    splash::model::DFlashContextWindow window(backend, tracker, layout, "test dflash window");
+    splash::model::StateAllocation window(backend, tracker, layout.windowBytes(), "test dflash window");
     const uint64_t withDraft = backend.memoryStats().allocatedBytes;
     require(withDraft > beforeDraft &&
                 ring.base().allocatedBytes() + window.buffer().allocatedBytes() == withDraft - beforeDraft,

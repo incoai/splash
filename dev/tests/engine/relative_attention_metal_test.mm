@@ -27,19 +27,7 @@
 #include <utility>
 #include <vector>
 
-// Relative attention (ops::RelativeAttention): 24 query heads over 8 KV heads
-// of 128 dimensions, its queries and keys clipped heads, its values
-// normalized ones, each score biased by the row's relative states mixed with
-// the layer's table at the key's backward distance below 1024, a sink of the
-// row's own for each query head, its output gated; each row over its whole
-// history (the full layers', their queries and states scaled by the row's
-// log scale) or a window of the 1023 keys before it. Each case runs the
-// production encoders and holds the K/V they store, and every checked output
-// over the K/V the pages hold, against fp64, with the source's bf16 roundings
-// of the queries and states: prompt chunks of every part count, alone, as
-// several and reading their histories in passes, and decode steps of lanes of
-// as many rows as their cap, or of any fewer, as chains and as trees, at every
-// split count.
+// Relative attention through the production encoders against fp64, over the K/V its own store wrote.
 
 namespace {
 
@@ -56,28 +44,23 @@ constexpr uint32_t kQueryHeads = RelativeAttention::kQueryHeads, kKvHeads = Rela
 constexpr uint32_t kGroup = kQueryHeads / kKvHeads, kHeadDimension = RelativeAttention::kHeadDimension;
 constexpr uint32_t kStates = SPLASH_RELATIVE_ATTENTION_STATES, kExtent = SPLASH_RELATIVE_ATTENTION_EXTENT;
 constexpr uint32_t kWindow = RelativeAttention::kWindowTokens;
-// The projection's blocks, and its rows' stride (whole tiles of the
-// projection's outputs: its padding columns hold NaNs, which no kernel reads).
+// The stride is whole tiles of the projection's outputs; its padding columns hold NaNs, which no kernel reads.
 constexpr uint64_t kWidth = RelativeAttention::kProjectionWidth, kStride = RelativeAttention::kProjectionStride;
 static_assert(kStride == 6592, "the projection's rows are 103 tiles of 64 outputs");
 constexpr uint32_t kGateOffset = kQueryHeads * kHeadDimension, kStateOffset = 2 * kQueryHeads * kHeadDimension;
 constexpr uint32_t kSinkOffset = kStateOffset + kQueryHeads * kStates;
 constexpr uint32_t kPageTokens = kv::kPageTokens;
 constexpr uint32_t kLaneRows = ops::kNarrowLaneRows;
-// The layer under test is the second of a pool's two.
+// The second of a pool's two layers.
 constexpr uint32_t kLayer = 1;
-// A sliding layer's variant and a full layer's.
 constexpr ops::RelativeAttentionVariant kSliding{.windowTokens = kWindow};
 constexpr ops::RelativeAttentionVariant kFull{.windowTokens = 0};
-// Sinks below, inside and above the scores, and above every score: a row's
-// head h takes kSinks[(h + row) % 4] and a quarter for each four heads before
-// it, so that each row's and head's sink is its own.
+// A different sink for each row's head, below, inside and above the scores.
 constexpr std::array kSinks{-9.0f, 0.0f, 12.4f, 60.0f};
 kv::Layout layoutOf(kv::Format format, uint32_t layers = 1) {
   return {.attentionLayers = layers, .kvHeads = kKvHeads, .headDimension = kHeadDimension, .format = format};
 }
 
-// A value in [-1, 1) that depends on every bit of `seed`.
 float unit(uint64_t seed) {
   seed += 0x9e3779b97f4a7c15ULL;
   seed = (seed ^ (seed >> 30)) * 0xbf58476d1ce4e5b9ULL;
@@ -90,11 +73,7 @@ uint64_t seedOf(uint32_t kind, uint32_t lane, uint32_t token, uint32_t column) {
 }
 float bf16(float value) { return bf16ToFloat(floatToBf16(value)); }
 
-// A lane's row's inputs, by absolute row of the lane's rows: its projection
-// row's column (queries of three magnitudes a head, so that the clip holds
-// some heads and passes others; gates; relative states; sinks) and its
-// convolved K and V rows (keys of growing magnitude a head, values of any:
-// the norm takes it).
+// Queries of three magnitudes, so that the clip holds some heads.
 float projection(uint32_t lane, uint32_t row, uint32_t column) {
   if (column >= kSinkOffset) {
     const uint32_t head = column - kSinkOffset;
@@ -110,16 +89,13 @@ float chunkValue(uint32_t lane, uint32_t row, uint32_t head, uint32_t dimension)
   return bf16((0.25f + float(head)) * unit(seedOf(2, lane, row, head * kHeadDimension + dimension)));
 }
 
-// The layer's weights: query scales, relative-state scales (both around one,
-// head by head apart) and the bias table.
 float queryScale(uint32_t head, uint32_t dimension) {
   return 0.4f + 0.15f * float(head % 8) + 0.1f * unit(seedOf(3, 0, head, dimension));
 }
 float relativeScale(uint32_t head, uint32_t state) {
   return 0.5f + 0.4f * float(head % 6) + 0.1f * unit(seedOf(4, 0, head, state));
 }
-// The bias table's values: BF16's, as Inkling-2-Mini's are, or `fine` ones,
-// which a second bf16 holds the rest of.
+// BF16 values, or `fine` ones, which a second bf16 holds the rest of.
 float biasOf(uint32_t distance, uint32_t state, bool fine) {
   const float value = 0.6f * unit(seedOf(5, 0, distance, state));
   return fine ? value : bf16(value);
@@ -131,8 +107,7 @@ metal::MetalBuffer filled(metal::MetalBackend &backend, uint64_t bytes, int byte
   return buffer;
 }
 metal::MetalBuffer zeroed(metal::MetalBackend &backend, uint64_t bytes) { return filled(backend, bytes, 0); }
-// Partials of NaNs: a reduce that combines a split which wrote nothing reads
-// them.
+// A reduce that combines a split which wrote nothing gives NaNs.
 metal::MetalBuffer poisoned(metal::MetalBackend &backend, uint64_t bytes) { return filled(backend, bytes, 0xff); }
 template <class T> T *contents(const metal::MetalBuffer &buffer) { return static_cast<T *>(buffer.contents()); }
 
@@ -140,20 +115,13 @@ double logScale(uint32_t position) {
   return 1.0 + double(SPLASH_RELATIVE_ATTENTION_LOG_SCALE_ALPHA) *
                    std::log(std::max(double(position + 1) / SPLASH_RELATIVE_ATTENTION_LOG_SCALE_FLOOR, 1.0));
 }
-// The clip of a head to an L2 norm of at most `clip`, in fp64.
 double clipFactor(std::span<const double> head, double clip) {
   double squares = 0;
   for (const double value : head) squares += value * value;
   return std::min(clip / (std::sqrt(squares) + SPLASH_RELATIVE_ATTENTION_CLIP_EPSILON), 1.0);
 }
 
-// One attention of `lanes` lanes after their histories, as
-// attention_variants_metal_test.mm's cases: each lane's pages mixed over the
-// extents of a pool of two layers, its history written into them directly;
-// with a window, the entries of a lane's table below its first row's window
-// name a page of NaNs, and the slots past a lane's history hold keys of NaNs
-// (or INT8 scales of them, of the values too) until its rows are stored: a
-// token no row sees weighs nothing whatever its score.
+// Pages below a window, and slots past a history until its rows are stored, hold NaNs.
 struct Case final {
   kv::Layout layout;
   ops::RelativeAttentionVariant variant;
@@ -164,7 +132,6 @@ struct Case final {
   HostKvExtents pool;
   SplashKvLayer layer;
   std::array<std::vector<uint32_t>, SPLASH_MAXIMUM_BATCH_WIDTH> pages;
-  // The lanes' page tables, a lane table.
   ops::LaneTable tables;
   uint32_t poisoned = 0;
   ops::RelativeAttentionWeights weights;
@@ -287,8 +254,7 @@ Case makeCase(metal::MetalBackend &backend, kv::Format format, bool int8Queries,
   return data;
 }
 
-// A verify block's rows as a tree (metal/abi/VerifyTree.h): each row's
-// parent before it, the anchor's none. A chain's row r follows r - 1.
+// Each row's parent; the anchor has none.
 struct Tree final {
   std::vector<uint32_t> parent;
 
@@ -305,12 +271,7 @@ struct Tree final {
   }
 };
 
-// The rows of a command: rows [first, first + rows) of each lane's, `stride`
-// rows a KV head staged, each lane's rows after the one before it, or with
-// trees each lane's block of rows as a tree; their inputs and output
-// rows. A lane's layout entry may hold fewer rows than its bound (laneRows,
-// as a decode step's proposer writes them): the rest of its packed rows are
-// in no lane.
+// Each lane's rows are staged after the one before, and may be fewer than the bound (laneRows).
 struct Step final {
   uint32_t first;
   uint32_t rows;
@@ -323,7 +284,6 @@ struct Step final {
   [[nodiscard]] uint64_t outputIndex(uint32_t lane, uint32_t head, uint32_t row, uint32_t dimension) const {
     return ((uint64_t{lane} * rows + row) * kQueryHeads + head) * kHeadDimension + dimension;
   }
-  // A lane's row's position after `history`, and its depth.
   [[nodiscard]] uint32_t depth(uint32_t lane, uint32_t row) const {
     return trees.empty() ? first + row : uint32_t(trees[lane].path(row).size() - 1);
   }
@@ -332,7 +292,7 @@ struct Step final {
 std::vector<kv::ChunkedPrefillParams> sequencesOf(const Case &data, const Step &step) {
   std::vector<kv::ChunkedPrefillParams> sequences;
   for (uint32_t lane = 0; lane < data.lanes; ++lane)
-    sequences.push_back(ops::PagedAttention::chunkParams(data.histories[lane] + step.first, step.rows, step.stride,
+    sequences.push_back(ops::PagedAttention::chunkParams(data.histories[lane] + step.first, step.rows,
                                                          uint32_t(data.pages[lane].size())));
   return sequences;
 }
@@ -366,13 +326,7 @@ Step makeStep(metal::MetalBackend &backend, const Case &data, uint32_t first, ui
   return step;
 }
 
-// A step's plan on this device, or at `splits` a part, in the workspaces the
-// runtime holds for it: a decode step's its lanes' own
-// (Inkling2LoopTarget's), in which the plan caps a lane's splits, or two
-// lanes' where `splits` forces more than one lane's holds; a prompt chunk's
-// sequences' each, two at least. Its INT8 pages are scored with INT8 queries
-// or never, as the case says; with passPages, the plan is that of a device
-// whose caches hold so many pages and which few parts fill.
+// At `splits` a part, or the device's; with passPages, for caches that hold so many pages.
 ops::RelativeAttentionPlan planOf(const metal::MetalBackend &backend, const Case &data, const Step &step,
                                   ops::StepKind kind, std::optional<uint32_t> splits = std::nullopt,
                                   uint32_t passPages = 0) {
@@ -392,10 +346,7 @@ ops::RelativeAttentionPlan planOf(const metal::MetalBackend &backend, const Case
                                  data.variant, kind, splits);
 }
 
-// A step as the runtime encodes it, its attention after the store of its K/V
-// where the plan's sequences do not store their own, on a poisoned workspace
-// and zero counters, which it leaves zero; `output` its rows, with their
-// Table16 where it asks.
+// On a poisoned workspace and zero counters, which it leaves zero.
 void run(metal::MetalBackend &backend, const Case &data, const Step &step, const ops::RelativeAttentionPlan &plan,
          const ops::AttentionOutputRows &output) {
   const ops::AttentionWorkspace bytes = plan.workspace();
@@ -437,21 +388,17 @@ void run(metal::MetalBackend &backend, const Case &data, const Step &step, const
   run(backend, data, step, plan, {step.inputs.projection, step.output});
 }
 
-// ---- The store --------------------------------------------------------------
-
-// Within a bf16 step of `expected`.
+// Within a bf16 step.
 void near(double actual, double expected, const std::string &what) {
   if (!(std::fabs(actual - expected) <= 1.01 * ulpBf16(float(expected)) * (1 + 1e-6)))
     throw std::runtime_error(what + " is " + std::to_string(actual) + ", fp64 " + std::to_string(expected));
 }
 
-// The stored keys and values of every row of a step, against fp64.
 void checkStore(const Case &data, const Step &step, const std::string &what) {
   for (uint32_t lane = 0; lane < data.lanes; ++lane)
     for (uint32_t row = 0; row < step.laneRows[lane]; ++row) {
       const uint32_t absolute = step.first + row;
       const std::string at = what + ": lane " + std::to_string(lane) + " row " + std::to_string(absolute);
-      // The row's K/V at the slot of its row.
       const uint32_t token = data.histories[lane] + absolute;
       for (uint32_t head = 0; head < kKvHeads; ++head) {
         std::vector<double> keys(kHeadDimension), values(kHeadDimension);
@@ -484,19 +431,12 @@ void checkStore(const Case &data, const Step &step, const std::string &what) {
     }
 }
 
-// ---- The attention ---------------------------------------------------------
-
-// A key a row attends: its slot and its backward distance from the row.
 struct Key final {
   uint32_t token;
   uint32_t distance;
 };
 
-// The keys a lane's row attends: of a chain's row at position p, those of
-// its window or its whole history to p, at distance p - t; of a tree's, at
-// the anchor's position plus its depth, that position's window of the
-// history and its path's rows of the block, each at the slot of its row and
-// at the distance of their depths.
+// A tree's row attends by depth in its window of the history, and its path's rows at their own slots.
 std::vector<Key> keysOf(const Case &data, const Step &step, uint32_t lane, uint32_t row) {
   const uint32_t history = data.histories[lane];
   std::vector<Key> keys;
@@ -519,9 +459,7 @@ struct Reference final {
   std::array<double, kHeadDimension> mass{};
 };
 
-// The stored K/V of a lane's tokens [first, end), dequantized once (exact in
-// fp32: a bf16, or an INT8 code times its fp32 scale rounded once, well
-// inside the bound): [token - first][KV head][dimension].
+// Dequantized: [token - first][KV head][dimension].
 struct StoredKv final {
   uint32_t first = 0;
   std::vector<float> keys, values;
@@ -543,12 +481,7 @@ StoredKv stored(const Case &data, uint32_t lane, uint32_t first, uint32_t end) {
   return kv;
 }
 
-// The fp64 attention of a lane's row and query head over the K/V the pages
-// hold: its query, scaled, clipped and, position-scaled, scaled by its
-// position, rounded to bf16 after each as the source rounds it (as INT8 codes
-// times their row's scale where the case scores INT8 queries), its relative
-// states alike, whose dot with the bias table's row of a key's distance below
-// the extent adds to its score, and its sink, a key with no value.
+// Rounds the query and the relative states as the source does.
 Reference reference(const Case &data, const Step &step, const StoredKv &kv, uint32_t lane, uint32_t row,
                     uint32_t head) {
   const uint32_t absolute = step.first + row;
@@ -610,9 +543,7 @@ Reference reference(const Case &data, const Step &step, const StoredKv &kv, uint
   return result;
 }
 
-// The rows of a step the reference checks: all of a short one's, and of a
-// long one those of its first and last two tiles, those about the window's
-// and the extent's ends, and a spread of the others.
+// All of a short step's rows; of a long one's its ends, those about the window's and extent's ends, and a spread.
 std::vector<uint32_t> checkedRows(uint32_t position, uint32_t rows) {
   std::vector<uint32_t> checked;
   for (uint32_t row = 0; row < rows; ++row) {
@@ -624,18 +555,10 @@ std::vector<uint32_t> checkedRows(uint32_t position, uint32_t rows) {
   return checked;
 }
 
-// Each checked output against the reference, gated by its head's gate: within
-// the bf16 rounding of the probabilities (2^-9 of the mass, twice over) and of
-// the attention row, both times the gate, and of the gated row. The kernel's
-// FP16 biases (relative_attention_part.h: a weight off by a factor of at most
-// e^(1/256) for biases of 8 to 16, e^(1/128) past 16, where a full layer's
-// position scale takes a model's past 8K tokens, by 1.35 at 256K) have no term
-// of their own. Returns the largest error in units of that bound.
+// The largest error, in units of the bf16 rounding of the probabilities, the attention row and the gated row.
 double checkOutput(const Case &data, const Step &step, const std::string &what) {
   double largest = 0;
   for (uint32_t lane = 0; lane < data.lanes; ++lane) {
-    // Every key a checked row attends: from the first row's window (a tree's
-    // anchor's) to the step's last row's slot.
     const uint32_t position = data.histories[lane] + step.first;
     const StoredKv kv = stored(data, lane, windowStart(data.variant, position), position + step.laneRows[lane]);
     for (const uint32_t row : checkedRows(position, step.laneRows[lane]))
@@ -673,10 +596,7 @@ std::string describe(const Case &data, std::string_view phase) {
   return text;
 }
 
-// A prefill of `rows` rows after a cached prefix of `history` tokens, as one
-// chunk, and again as the chunks `split` lists, each over the K/V its
-// predecessors stored, at the device's splits and at `splits` a part: its
-// stores and its every checked row.
+// As one chunk and as the chunks `split` lists, at the device's splits and at `splits` a part.
 void checkPrefill(metal::MetalBackend &backend, kv::Format format, bool int8Queries,
                   ops::RelativeAttentionVariant variant, uint32_t history, uint32_t rows,
                   std::vector<uint32_t> split = {}, std::vector<uint32_t> splits = {}) {
@@ -702,14 +622,12 @@ void checkPrefill(metal::MetalBackend &backend, kv::Format format, bool int8Quer
             << " table entries of NaNs below the window, largest error " << largest << " of its bound PASS\n";
 }
 
-// Chunks whose parts read their histories in passes of four pages, a dispatch
-// each: one of two passes at their edge and a token to each side of it, two of
-// more, and two sequences in a command, of eight passes and of one.
+// At a pass's edge, past the biases' extent, and two sequences of different counts of passes.
 void checkPasses(metal::MetalBackend &backend, kv::Format format, bool int8Queries) {
   constexpr uint32_t kPassPages = 4, kRows = 37;
   double largest = 0;
   for (const std::vector<uint32_t> &histories :
-       {std::vector<uint32_t>{219}, {218}, {220}, {478}, {1003}, {1003, 100}}) {
+       {std::vector<uint32_t>{219}, {218}, {220}, {478}, {1003}, {1003, 100}, {2600}, {2600, 1003}}) {
     const auto lanes = static_cast<uint32_t>(histories.size());
     const Case data = makeCase(backend, format, int8Queries, kFull, lanes, kRows, histories);
     const Step step = makeStep(backend, data, 0, kRows, (kRows + kPageTokens - 1) / kPageTokens * kPageTokens);
@@ -730,11 +648,7 @@ void checkPasses(metal::MetalBackend &backend, kv::Format format, bool int8Queri
             << largest << " of its bound PASS\n";
 }
 
-// Lanes' blocks of `rows` rows as trees, lane by lane in turn: a chain, a
-// branch off the third row that runs through the second tile, two children a
-// row, and a random tree, so that a row's ancestors sit at the slots of rows
-// other than their depths and its bias takes their depths' distances, and its
-// log scale its depth's position.
+// A row's ancestors sit at other slots than their depths, which its bias and log scale take.
 std::vector<Tree> treesOf(uint32_t lanes, uint32_t rows) {
   std::vector<Tree> trees(lanes);
   for (uint32_t lane = 0; lane < lanes; ++lane)
@@ -749,10 +663,7 @@ std::vector<Tree> treesOf(uint32_t lanes, uint32_t rows) {
   return trees;
 }
 
-// A decode step over lanes of `bound` rows a lane (the step's lane cap), each
-// holding laneRows of them as a decode step's proposer chooses, chains or
-// trees (treesOf), at the device's splits and at `splits` a part: its stores,
-// every checked row, and no row past a lane's rows written.
+// At the device's splits and at `splits` a part; no row past a lane's laneRows is written.
 void checkDecode(metal::MetalBackend &backend, kv::Format format, bool int8Queries,
                  ops::RelativeAttentionVariant variant, std::span<const uint32_t> histories, uint32_t bound,
                  std::span<const uint32_t> laneRows, bool trees, std::vector<uint32_t> splits = {},
@@ -785,12 +696,6 @@ void checkDecode(metal::MetalBackend &backend, kv::Format format, bool int8Queri
             << ": largest error " << largest << " of its bound PASS\n";
 }
 
-// A sliding layer whose window holds a step's whole history attends as a full
-// layer does, bit for bit, at one split count, as both read the same pages in
-// the same splits: chains of lanes of the narrow cap's rows and trees of a
-// verify block's rows after histories of none to 1015 tokens, and prompt
-// chunks of 600 rows from position 0 and of 24 after 900, all within the
-// window and short of the positions a full layer scales.
 void checkWindowWithinHistory(metal::MetalBackend &backend, kv::Format format, bool int8Queries) {
   constexpr uint32_t kSplits = 2;
   const auto outputs = [&](ops::RelativeAttentionVariant variant, ops::StepKind kind, std::vector<uint32_t> histories,
@@ -818,8 +723,7 @@ void checkWindowWithinHistory(metal::MetalBackend &backend, kv::Format format, b
             << ": bit for bit a full layer's PASS\n";
 }
 
-// A row's bits are its own: each lane's output in a step of lanes of unequal
-// rows, whatever rows its neighbours take, at one split count.
+// Whatever rows its neighbours take, at one split count.
 void checkNeighbours(metal::MetalBackend &backend, kv::Format format, bool int8Queries,
                      ops::RelativeAttentionVariant variant) {
   constexpr std::array<uint32_t, 4> kHistories{3, 1015, 2000, 8190};
@@ -838,8 +742,6 @@ void checkNeighbours(metal::MetalBackend &backend, kv::Format format, bool int8Q
             << (variant.windowTokens ? " window" : " whole history") << ": the same bits PASS\n";
 }
 
-// The out-projection's Table16 of a decode step's rows and its sums, those
-// the preparation of a plain input makes of the rows it wrote.
 void checkTable(metal::MetalBackend &backend, kv::Format format, uint32_t bound, std::vector<uint32_t> splits) {
   constexpr uint32_t kLanes = 3, kWidthOut = kQueryHeads * kHeadDimension;
   const Case data = makeCase(backend, format, false, kSliding, kLanes, bound, {40, 1015, 2000});
@@ -858,8 +760,7 @@ void checkTable(metal::MetalBackend &backend, kv::Format format, uint32_t bound,
     static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
     require(!std::memcmp(written.input.contents(), expected.input.contents(), tableBytes),
             "a decode step's table is not its rows'");
-    // As values: the preparation's seed of a padding row, past the step's in
-    // their last tile, is -0, where no producer writes.
+    // Compared as values: the seed of a padding row is -0 where no producer writes.
     const auto *sums = contents<float>(written.sums);
     require(std::equal(sums, sums + sumsBytes / sizeof(float), contents<float>(expected.sums)),
             "a decode step's table sums are not its rows'");
@@ -867,8 +768,6 @@ void checkTable(metal::MetalBackend &backend, kv::Format format, uint32_t bound,
   std::cout << "Table16 of lanes of " << bound << " rows " << label(format, false) << " PASS\n";
 }
 
-// The plans: their kernels, parts, splits and dispatches on this device, and
-// what they and the encoder refuse.
 void checkPlans(const metal::MetalBackend &backend) {
   const ops::AttentionCalibration device = ops::KernelCalibration::of(backend.capabilities()).attention;
   const auto row = [&](uint32_t int8QueriesFromPages) {
@@ -877,8 +776,7 @@ void checkPlans(const metal::MetalBackend &backend) {
     return calibration;
   };
   const auto chunk = [](uint32_t history, uint32_t rows) {
-    return ops::PagedAttention::chunkParams(history, rows, (rows + kPageTokens - 1) / kPageTokens * kPageTokens,
-                                            (history + rows + kPageTokens - 1) / kPageTokens);
+    return ops::PagedAttention::chunkParams(history, rows, (history + rows + kPageTokens - 1) / kPageTokens);
   };
   const std::array prompt{chunk(5000, 300)}, few{chunk(5000, 3)};
   const bool quads = device.matmulLanes == ops::MatmulLanes::Quads;
@@ -905,8 +803,7 @@ void checkPlans(const metal::MetalBackend &backend) {
                   chunks.parts(chunks.sequences()[0]) == 29 && chunks.dispatches().size() == 1 &&
                   chunks.dispatches()[0].slots == 29 * kKvHeads * chunks.sequences()[0].splits,
               "a prompt chunk's plan is not its parts'");
-      // INT8 queries score INT8 pages alone, in the quads layout alone: a row
-      // of pairs that asks for them is refused.
+      // INT8 queries need the quads layout.
       if (quads || format != kv::Format::Int8)
         require(of(prompt, 1, ops::StepKind::Prefill).pipeline() ==
                     "relative_attention_" + std::string(format == kv::Format::Int8 ? "q8q" : "bf16") + pairs + window,
@@ -920,12 +817,11 @@ void checkPlans(const metal::MetalBackend &backend) {
       for (const uint32_t cap : {kLaneRows, uint32_t{SPLASH_TARGET_VERIFY_ROWS}}) {
         const std::array lanes{chunk(5000, cap), chunk(70, cap)};
         const ops::RelativeAttentionPlan step = of(lanes, ops::kNever, ops::StepKind::Decode);
-        // 16 rows are 48 fused rows, two parts a KV head, which a dispatch before them stores the K/V of.
+        // 16 rows are 48 fused rows, two parts a KV head.
         require(step.pipeline() == "relative_attention_" + name + pairs + "_lanes" + window &&
                     step.parts(step.sequences()[0]) == (cap > kLaneRows ? 2 : 1) &&
                     step.storesApart() == (cap > kLaneRows) && step.dispatches().size() == 1,
                 "a decode step's plan is not its lanes' parts'");
-        // Every lane reads as many pages a split.
         const auto each = [&](size_t s) {
           const uint32_t pages = (lanes[s].committed_tokens + cap + kPageTokens - 1) / kPageTokens,
                          read = variant.windowTokens ? std::min(pages, kv::windowAttentionPages(kWindow)) : pages;
@@ -959,7 +855,7 @@ void checkPlans(const metal::MetalBackend &backend) {
   wider.kvHeads = 4;
   rejects([&] { static_cast<void>(RelativeAttention::sequenceWorkspace(wider)); }, "no relative attention kernel",
           "a layout of other heads was accepted");
-  // Before any buffer: relative attention writes every row.
+  // Refused before any buffer is made.
   metal::CommandGraph graph;
   rejects(
       [&] {
@@ -981,34 +877,23 @@ int main(int argc, char **argv) {
     const bool int8 = ops::KernelCalibration::of(backend.capabilities()).matmulLanes == ops::MatmulLanes::Quads;
     for (const auto &[format, int8Queries] : {std::pair{kv::Format::Int8, false}, std::pair{kv::Format::Int8, true},
                                               std::pair{kv::Format::BFloat16, false}}) {
-      // INT8 queries run in the quads layout alone (no Apple9 GPU scores them).
+      // No Apple9 GPU scores INT8 queries.
       if (int8Queries && !int8) continue;
-      // Sliding layers: prompt chunks from position 0 and after cached
-      // prefixes on either side of the window (its start's page entries of
-      // NaNs), whose windows and extents coincide; a chunk again as several,
-      // and few rows at more splits than one.
+      // On either side of the window; a chunk again as several.
       checkPrefill(backend, format, int8Queries, kSliding, 0, 2048);
       for (const uint32_t history : {31U, 1000U, 1023U, 1024U, 1025U, 1056U})
         for (const uint32_t rows : {1U, 5U, 8U, 33U})
           checkPrefill(backend, format, int8Queries, kSliding, history, rows, {}, {1, 2, 5});
       checkPrefill(backend, format, int8Queries, kSliding, 4103, 1100, {509});
       checkPrefill(backend, format, int8Queries, kSliding, 1000, 13, {1, 3}, {3});
-      // Full layers: from position 0 past the extent, after prefixes that
-      // straddle it, and past 8192 positions, where the log scale grows.
+      // From position 0 past the extent, after prefixes that straddle it, and past 8192 positions, where the log scale
+      // grows.
       checkPrefill(backend, format, int8Queries, kFull, 0, 1300, {257});
       checkPrefill(backend, format, int8Queries, kFull, 1010, 40, {7}, {2, 7});
       checkPrefill(backend, format, int8Queries, kFull, 8180, 100, {31}, {3});
       checkPrefill(backend, format, int8Queries, kFull, 20000, 17, {}, {1, 4, 32});
       checkPasses(backend, format, int8Queries);
-      // Decode steps, before, at and past the window and the extent, and past
-      // 8192: chains of one to four lanes of the narrow cap's rows, and of a
-      // row a lane (a cycle without a draft); trees of the narrow cap and of a
-      // verify block's rows, whole and of fewer rows on the device; a lone
-      // lane of a verify block's rows after a long history, a server's of
-      // one lane (--max-concurrent-requests 1), whose workspace of one lane
-      // caps its splits; a full batch of lanes at the same histories in
-      // turn; and every split count, of rows on two pages, which at some are
-      // two splits', each of which stores its own page's.
+      // About the window, the extent and 8192: chains and trees, and every split count of rows on two pages.
       for (const auto variant : {kSliding, kFull}) {
         constexpr std::array<uint32_t, 4> kHistories{0, 1020, 1031, 9000};
         constexpr std::array<uint32_t, 4> kTrees{3, 1015, 2000, 8190};

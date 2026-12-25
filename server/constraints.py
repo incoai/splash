@@ -14,9 +14,8 @@ from .tokenization import added_tokens
 
 
 def guidance_tokenizer(tokenizer, **options):
-    """llguidance's table of a fast tokenizer (llguidance.hf.from_tokenizer).
-    Imported when a table is built: llguidance.hf imports transformers, which
-    the server imports only once its engine has started (server.main)."""
+    """llguidance's table of a fast tokenizer, imported late: llguidance.hf imports
+    transformers, which the server imports only once its engine has started."""
     from llguidance.hf import from_tokenizer
 
     return from_tokenizer(tokenizer, **options)
@@ -25,17 +24,12 @@ def guidance_tokenizer(tokenizer, **options):
 class TokenConstraint:
     def __init__(self, matcher, ready):
         self.matcher = matcher
-        # From the engine's Ready: the target's vocabulary, which each mask
-        # covers; its stop tokens, which end a grammar's output; and the rows
-        # of one mask request, before the anchor and after each simulated
-        # token.
         self.vocabulary = ready.vocabulary_size
         self.eos_tokens = ready.stop_token_ids
+        # Of one mask request: before the anchor and after each simulated token.
         self.rows = ready.mask_rows
         self.bitmask = allocate_token_bitmask(self.rows, self.vocabulary)
-        # Generated batches the grammar has not consumed yet. The reader
-        # thread commits them; the mask thread consumes them before the next
-        # mask, so reading the native stream never waits for the grammar.
+        # The reader thread commits batches, the mask thread consumes them.
         self._lock = threading.Lock()
         self._committed: list[tuple[int, ...]] = []
 
@@ -50,25 +44,8 @@ class TokenConstraint:
         self._consume_committed()
 
     def masks(self, simulation_tokens, parents):
-        """The grammar's mask before the first simulated token, then one
-        after each token's path: the tokens from the first along their
-        parents to it (protocol.MaskRequestEvent), a verify block's rows as
-        its tree. Beside them, the tokens the grammar forces after the paths
-        the engine reads them for, as the pairs of a row and a token
-        protocol.MaskResponseFrame carries: a cycle whose retained path ends
-        at a row, its anchor's at least, proposes them next, and a first
-        token's request reads its one row. The grammar walks the tree depth
-        first and only forward: the committed matcher fills row 0 and moves
-        on by commits alone, the tree is walked on a copy of it, and a row
-        with several children gives each but the last a copy of its own
-        matcher. No matcher takes a token back: LLGuidance 1.8.0 keeps the
-        last mask it computed keyed by the lexer state and the parser's row
-        index, which another branch reaches again after a rollback with other
-        parser rows under it, and then gets the mask of the branch it left
-        (the fix, llguidance #390, is in no release). A token the grammar
-        rejects, or a stop token, which ends the output, is a row the target
-        never accepts, nor any row below it; those rows take their parent's
-        mask, which admits a token as every mask must, and force nothing."""
+        """The grammar's mask before the first simulated token and after each one's
+        path, and the tokens it forces there, as pairs of a row and a token."""
         self._consume_committed()
         rows = len(simulation_tokens) + 1
         if rows > self.rows:
@@ -80,17 +57,16 @@ class TokenConstraint:
             children[parent_row].append(row)
         reached, forced = [False] * rows, [()] * rows
         self._reach(self.matcher, 0, reached, forced)
+        # Branches walk copies: the matcher itself holds only what the engine committed.
         if simulation_tokens:
             walker = self.matcher.deep_copy()
             self._walk(walker, 0, simulation_tokens, children, reached, forced)
-        # A parent's row comes before its children's.
+        # A refused token's row takes its parent's mask, as every mask must admit one.
         for row in range(1, rows):
             if not reached[row]:
                 self.bitmask[row] = self.bitmask[follows[row - 1]]
         if not self.bitmask[:rows].any(axis=1).all():
             raise ConstraintError("output grammar has no valid token")
-        # The forced tokens as the mask response carries them: pairs of a
-        # row and a token.
         pairs = tuple(
             value
             for row, tokens in enumerate(forced)
@@ -100,25 +76,15 @@ class TokenConstraint:
         return self.bitmask[:rows].tobytes(), pairs
 
     def _reach(self, matcher, row, reached, forced):
-        """Mask row `row` of the matcher's state and, where the engine reads
-        them, the tokens the grammar forces there: after each verify row's
-        path (mask rows from 1, as a cycle retains its anchor at least), or
-        before a first token (its request's one row). At most Ready's mask
-        rows less one of them, as many as a request simulates: the engine
-        takes a row and a token for that many after each row of a response
-        (Protocol.cpp's forcedWords), and a grammar's longer forced run
-        would otherwise send a response past its frame and close the
-        connection, as a run of 13 tokens, a named tool call's opening, did
-        an 8-token request's when a request simulated 8 tokens."""
+        """Fills mask row `row` and, where the engine reads them, the tokens forced
+        there, at most as many as the frame of a mask response holds a row."""
         fill_next_token_bitmask(matcher, self.bitmask, row)
         reached[row] = True
         if row or len(forced) == 1:
             forced[row] = tuple(matcher.compute_ff_tokens()[: self.rows - 1])
 
     def _walk(self, matcher, row, tokens, children, reached, forced):
-        """Fills the rows below mask row `row`, whose state `matcher` is in:
-        the last child goes on in it, each other child in a copy. A token
-        the grammar refuses leaves its matcher where it was."""
+        """Fills the rows below `row`, whose state `matcher` is in."""
         last = len(children[row]) - 1
         for index, child in enumerate(children[row]):
             token = tokens[child - 1]
@@ -147,8 +113,7 @@ class TokenConstraint:
                 else self.matcher.consume_tokens(token_ids)
             )
             if not valid:
-                # The lines after the first dump the parser state, output
-                # included.
+                # The lines after the first dump the parser state, output included.
                 error = self.matcher.get_error()
                 raise ConstraintError(
                     error.splitlines()[0] if error else "invalid token"
@@ -156,24 +121,20 @@ class TokenConstraint:
 
 
 class TokenizerContractError(ValueError):
-    """The model's tokenizer does not encode the tokens its chat format or
-    its engine serves by."""
+    """The tokenizer does not encode the tokens its chat format or engine serves by."""
+
+
+def _require_single_tokens(tokenizer, kind, texts):
+    for text in filter(None, texts):
+        if len(tokenizer.encode(text, add_special_tokens=False)) != 1:
+            raise TokenizerContractError(
+                f"tokenizer must encode the {kind} {text!r} as one token"
+            )
 
 
 def validate_tokenizer(tokenizer, chat_format):
-    """Before the engine starts, refuse a tokenizer that does not encode the
-    tags chat_format reads the model's output by as that format has them:
-    the close of thinking, the model's own opening of it where the model
-    opens it, and a call's opening must each be the format's tokens, and
-    each stop text and each visible tag one token (check_capabilities checks
-    which stop tokens, once the engine names them). Where that opening is a
-    header (think_header_ids), each text frame must be its tokens up to its
-    recipient and then another token, so that the recipient a spent
-    thinking budget forbids is the one token at which the model chooses
-    whom it writes to. Refuse too one whose
-    added tokens the server could not keep out of the text a client sent
-    (tokenization.added_tokens), which would serve a prompt that quotes a tag
-    with the tag as its control token."""
+    """Refuse, before the engine starts, a tokenizer that does not encode chat_format's
+    tags and stop texts as that format has them."""
     try:
         added_tokens(tokenizer)
     except ValueError as error:
@@ -186,7 +147,6 @@ def validate_tokenizer(tokenizer, chat_format):
     if chat_format.budget_start_ids:
         expected[chat_format.think_open] = chat_format.budget_start_ids
     for text, token_ids in expected.items():
-        # A tag of one token is that token of the vocabulary.
         if (
             len(token_ids) == 1 and vocabulary.get(text) != token_ids[0]
         ) or tokenizer.encode(text, add_special_tokens=False) != list(token_ids):
@@ -197,6 +157,7 @@ def validate_tokenizer(tokenizer, chat_format):
             )
             raise TokenizerContractError(f"tokenizer must encode {text!r} as {native}")
     header = chat_format.think_header_ids
+    # A spent thinking budget forbids one recipient token, so frames must differ there.
     recipient = len(header) - 2
     for frame in chat_format.text_frames if header else ():
         tokens = tokenizer.encode(frame, add_special_tokens=False)
@@ -208,21 +169,12 @@ def validate_tokenizer(tokenizer, chat_format):
                 f"{list(header[:recipient])} and then another recipient than "
                 f"{chat_format.think_open!r}'s"
             )
-    for tag in chat_format.visible_tags:
-        if len(tokenizer.encode(tag, add_special_tokens=False)) != 1:
-            raise TokenizerContractError(
-                f"tokenizer must encode the tag {tag!r} as one token"
-            )
-    for stop in chat_format.stop_tokens:
-        if len(tokenizer.encode(stop, add_special_tokens=False)) != 1:
-            raise TokenizerContractError(
-                f"tokenizer must encode the stop text {stop!r} as one token"
-            )
+    _require_single_tokens(tokenizer, "tag", chat_format.visible_tags)
+    _require_single_tokens(tokenizer, "stop text", chat_format.stop_tokens)
 
 
 def stop_token_ids(tokenizer, chat_format):
-    """The tokens the tokenizer encodes the chat format's stop texts as, one
-    each (validate_tokenizer), which the engine's Ready must state too."""
+    """The token of each of the chat format's stop texts (validate_tokenizer)."""
     return tuple(
         tokenizer.encode(stop, add_special_tokens=False)[0]
         for stop in chat_format.stop_tokens
@@ -230,11 +182,7 @@ def stop_token_ids(tokenizer, chat_format):
 
 
 def check_capabilities(tokenizer, chat_format, ready):
-    """Once the engine is Ready, refuse a tokenizer that does not fit what it
-    serves: its vocabulary must fit the engine's, its stop texts encode as
-    exactly the engine's stop tokens, its EOS be one of them, and, where the
-    engine serves images, the format's image placeholder be one token, as
-    each token the format sets around it, and each of a video's."""
+    """Refuse a tokenizer that does not fit the engine's vocabulary, stops or vision."""
     vocabulary = tokenizer.get_vocab()
     if not vocabulary or any(
         type(token_id) is not int or not 0 <= token_id < ready.vocabulary_size
@@ -260,34 +208,24 @@ def check_capabilities(tokenizer, chat_format, ready):
                 "the native model serves images, but its chat template has no "
                 "image placeholder"
             )
-        if len(tokenizer.encode(pad, add_special_tokens=False)) != 1:
-            raise TokenizerContractError(
-                f"tokenizer must encode the image placeholder {pad!r} as one token"
-            )
-        for tag in filter(None, (chat_format.image_open, chat_format.image_close)):
-            if len(tokenizer.encode(tag, add_special_tokens=False)) != 1:
-                raise TokenizerContractError(
-                    f"tokenizer must encode the image's tag {tag!r} as one token"
-                )
+        images = (chat_format.image_open, chat_format.image_close)
         video = (
             chat_format.video_pad,
             chat_format.video_open,
             chat_format.video_separator,
             chat_format.video_close,
         )
-        for tag in filter(None, video):
-            if len(tokenizer.encode(tag, add_special_tokens=False)) != 1:
-                raise TokenizerContractError(
-                    f"tokenizer must encode the video's tag {tag!r} as one token"
-                )
+        _require_single_tokens(tokenizer, "image placeholder", (pad,))
+        _require_single_tokens(tokenizer, "image's tag", images)
+        _require_single_tokens(tokenizer, "video's tag", video)
 
 
 def _grammar_error(error):
-    # A compiler panic carries a backtrace rather than a reason, and the lines
-    # after the first echo the grammar source with every schema it holds.
+    # A compiler panic carries a backtrace, not a reason, and the lines after the
+    # first echo the grammar source.
     if error.startswith("panic"):
         return APIError(400, "tool or output schema is too large to compile")
-    return APIError(400, f"unsupported output schema: {error.splitlines()[0]}")
+    return APIError(400, f"unsupported tool or output schema: {error.splitlines()[0]}")
 
 
 class ConstraintFactory:
@@ -296,11 +234,6 @@ class ConstraintFactory:
 
     @staticmethod
     def table(tokenizer, chat_format, vocabulary):
-        """llguidance's table of `tokenizer`, which every grammar's masks
-        cover: the installation's `vocabulary` (assembly.vocabulary) and the
-        chat format's stop tokens. The server builds it while the engine
-        loads its weights (server.main): it takes 0.82 s on a 32-core M5
-        Max."""
         if chat_format == TEKKEN:
             if len(tokenizer) != vocabulary:
                 raise TokenizerContractError(
@@ -315,11 +248,6 @@ class ConstraintFactory:
         )
 
     def __init__(self, table, ready):
-        # The engine's Ready, whose vocabulary, stop tokens and mask rows its
-        # constraints are sized by, and the table built before it (table) of
-        # the installation's vocabulary, which the engine checks against its
-        # own as it loads; its stop tokens are those check_capabilities found
-        # the Ready's.
         self.ready = ready
         self.tokenizer = table
         # Compiled matchers by grammar, within a budget of grammar bytes.
@@ -330,17 +258,13 @@ class ConstraintFactory:
         self.misses = 0
 
     def create(self, grammar, *, timeout=None, prefixes=None):
-        """`prefixes`, called when the grammar is compiled, returns pairs of
-        tokens the output must be able to begin with and the error for a
-        grammar that cannot. A grammar can compile and still exceed the
-        parser's limits where generation reaches a construct, after the whole
-        prompt has been processed."""
+        """`prefixes` returns pairs of tokens the output must be able to begin with and
+        the error if not: a compiled grammar can still exceed the parser's limits."""
         matcher = self._matcher(grammar, timeout, prefixes)
         return TokenConstraint(matcher.deep_copy(), self.ready)
 
     def _matcher(self, grammar, timeout, prefixes):
-        # Compilation uses the frontend's bounded preparation slots. Share
-        # identical misses without blocking unrelated immutable templates.
+        # Identical misses share one compilation, which runs outside the lock.
         with self.lock:
             cached = self.cache.get(grammar)
             if cached is not None:
@@ -355,14 +279,11 @@ class ConstraintFactory:
                 raise APIError(504, "request timed out", "request_timeout")
             matcher = pending.result()
             with self.lock:
-                # The shared matcher, if kept, is now the most recently used.
+                # Marks the matcher as the most recently used.
                 self.cache.get(grammar)
                 self.hits += 1
             return matcher
         try:
-            error = LLMatcher.validate_grammar(grammar, self.tokenizer)
-            if error:
-                raise _grammar_error(error)
             matcher = LLMatcher(self.tokenizer, grammar, log_level=0)
             if matcher.is_error():
                 raise _grammar_error(matcher.get_error())
@@ -370,8 +291,7 @@ class ConstraintFactory:
                 if not matcher.deep_copy().consume_tokens(tokens):
                     raise APIError(400, message)
             size = len(grammar.encode())
-            # Oversized grammars remain usable without displacing the cache.
-            # This bounds source bytes; LLGuidance bounds compiler complexity.
+            # The cache bounds source bytes; LLGuidance bounds compiler complexity.
             with self.lock:
                 self.misses += 1
                 self.cache.put(grammar, matcher, size)

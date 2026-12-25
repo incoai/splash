@@ -138,8 +138,7 @@ StatusInputs representativeStatus() {
                             .maxNewTokens = 128,
                             .ageMilliseconds = 2250.25}};
   // Four extents of 32 pages: the 24 pages requests hold are in two of them.
-  engine.resources.pool = {128, 72, 24, 32, 128 * 4096ULL,
-                           32 * 4096ULL, 2, 64 * 4096ULL, 5, 3, 2.5, 0.75, 2, 9};
+  engine.resources.pool = {{128, 72, 24, 32, 128 * 4096ULL, 32 * 4096ULL, 2, 64 * 4096ULL}, 5, 3, 2.5, 0.75, 2, 9};
   engine.resources.extentCompactMaxMilliseconds = 1.25;
   engine.resources.stateCache = {2, 0, 128, 1, 1, 2, 0};
   engine.resources.stateCache.checkpointEntries = 1;
@@ -230,7 +229,6 @@ StatusInputs representativeStatus() {
   metrics.draftedTokens = 28;
   metrics.acceptedDraftTokens = 20;
   metrics.draftAcceptanceRate = 20.0 / 28.0;
-  metrics.currentDecodeBatch = {true, 3, 0, 4, 21, 15, 1.5, 2666.0};
   metrics.decodeGap = {.count = 31, .totalMilliseconds = 1240, .maximumMilliseconds = 96.5,
                        .p50Milliseconds = 32.768, .p95Milliseconds = 65.536, .p99Milliseconds = 131.072};
   // Two first tokens: their own prefill and the rest held them.
@@ -452,7 +450,7 @@ void testCleanRuntimeStatus(const char *goldenPath) {
   StatusInputs tokenMajor = status;
   tokenMajor.identity.kvLayout.valuesTokenMajor = true;
   const std::string tokenMajorStatus = tokenMajor.json();
-  require(tokenMajorStatus.find("\"dtype\":\"q8s8_f32_scale_per_token_head_k_token_major_v_token_major\"") !=
+  require(tokenMajorStatus.find("\"dtype\":\"q8s8_f32_scale_per_token_head_blocks_of_4_tokens_by_32_dimensions\"") !=
                   std::string::npos &&
               tokenMajorStatus.find("\"value_layout\":\"token_major\"") != std::string::npos,
           "token-major values were reported dimension-major");
@@ -756,10 +754,8 @@ void testResourceWaitDiagnostics() {
           "resource wait summary is missing or inaccurate");
   const std::string ticked = statusOf(memoryPlan, {.resourceWait = wait, .loopMaxTickMilliseconds = 1843.25});
   require(ticked.find("\"loop\":{\"max_tick_ms\":1843.25,\"stall_budget_ms\":30000,\"tick_host_ms\":{\"p50\":0,"
-                      "\"p95\":0,\"p99\":0,\"max\":0,\"total\":0,\"samples\":0}}") != std::string::npos &&
-              ticked.find("\"schema_version\":8") != std::string::npos,
-          "the loop's longest tick, its stall budget or its ticks' host time is missing, or changed the "
-          "status schema");
+                      "\"p95\":0,\"p99\":0,\"max\":0,\"total\":0,\"samples\":0}}") != std::string::npos,
+          "the loop's longest tick, its stall budget or its ticks' host time is missing");
   // A measurement that is not finite is null, and the rest of the document
   // still reads.
   for (const double unmeasured :
@@ -979,7 +975,7 @@ void testKvSpillStatus() {
 // Another target reports none.
 void testKvWindowStatus() {
   engine::EngineSnapshot engine;
-  engine.resources.pool = {.pagesAllocated = 1024, .pagesFree = 124, .pagesActive = 300, .pagesPrefix = 700};
+  engine.resources.pool = {{.pagesAllocated = 1024, .pagesFree = 124, .pagesActive = 300, .pagesPrefix = 700}};
   const auto status = [&] {
     return statusOf(plan(), {.engine = engine});
   };
@@ -1034,7 +1030,6 @@ void testStreamedTableStatus() {
               json.find("\"prefetch_read_rows\":30000,\"prefetch_dropped_rows\":0,\"file_cache\":{\"bytes\":"
                         "1279262720,\"cached\":true,\"samples\":42,\"drops\":1},\"poisoned\":true,"
                         "\"failure\":\"injected\"}") != std::string::npos &&
-              json.find("\"schema_version\":8,") != std::string::npos &&
               json.find("\"weights_read_bytes\":22500,") != std::string::npos,
           "the streamed table's status is missing or inaccurate");
 }

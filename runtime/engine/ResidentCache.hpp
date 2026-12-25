@@ -86,7 +86,7 @@ public:
   [[nodiscard]] bool drainReleased();
   // RuntimeResources's calls of these names.
   void beginServing() { persistent_.beginServing(); }
-  void engineFailed() noexcept { persistent_.engineFailed(); }
+  [[nodiscard]] std::string repliesFile() const { return persistent_.repliesFile(); }
   [[nodiscard]] bool closePersistentCache() { return persistent_.close(cache_); }
 
 private:

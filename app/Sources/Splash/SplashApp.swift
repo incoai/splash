@@ -26,8 +26,7 @@ struct SplashApp: App {
     }
 }
 
-/// The menus' commands. Those of the window bring it forward, and open it where it is closed, as
-/// the app runs on without it: the sidebar and the drawer then show.
+/// The menus' commands; those of the window bring it forward, opening it where it is closed.
 struct SplashCommands: Commands {
     let state: AppState
     let updates: Updates
@@ -40,7 +39,6 @@ struct SplashCommands: Commands {
                 .disabled(!updates.canCheck)
         }
         CommandGroup(after: .pasteboard) {
-            // In what the drawer shows: a terminal, a log.
             Button("Find…") { state.drawer.find() }
                 .keyboardShortcut("f")
                 .disabled(!state.available || !shows || !state.showsDrawer)
@@ -56,8 +54,6 @@ struct SplashCommands: Commands {
             .keyboardShortcut("n")
             .disabled(!state.available)
         }
-        // The toolbar holds the switch to the Chat and the Server's button; it is not to be
-        // hidden. The sidebar is.
         CommandGroup(replacing: .toolbar) {
             Button(shows && state.showsSidebar ? "Hide Sidebar" : "Show Sidebar") {
                 if shows { state.toggleSidebar() } else { inWindow { state.showsSidebar = true } }
@@ -91,14 +87,12 @@ struct SplashCommands: Commands {
         }
     }
 
-    /// Does `change`, then brings the window forward, opening it where it is closed.
     private func inWindow(_ change: () -> Void) {
         change()
         openWindow(id: "main")
     }
 
-    /// Opens log `url` in the app that shows logs; one not written yet is made, empty, as the
-    /// drawer's Logs make it, for that app to follow.
+    /// A log not written yet is made, empty, for the app that shows logs to follow.
     private static func open(_ url: URL) {
         try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
         if !FileManager.default.fileExists(atPath: url.path) { FileManager.default.createFile(atPath: url.path, contents: nil) }
@@ -106,15 +100,11 @@ struct SplashCommands: Commands {
     }
 }
 
-/// Owns the app's state and its updates, starts them on launch, and stops the model and the
-/// downloads before the app quits, for the Quit command, the system, `kill` and an update alike;
-/// a quit of the user's asks first where it would cut off work (`AppState.QuitCost`). The
-/// drawer's shells end as the app does, which hangs them up (`TerminalSession`).
+/// Owns the app's state and its updates, and stops the model and the downloads before the app quits.
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
     let state: AppState
     let updates = Updates()
-    /// The question a quit of the user's asks.
     private let question = QuitQuestion()
 
     override convenience init() {
@@ -133,24 +123,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         super.init()
     }
 
-    /// Quits as the Quit command does when the system or `kill` asks the app to end, without
-    /// asking first.
+    /// SIGTERM, which quits without asking first.
     private var termination: DispatchSourceSignal?
-    /// Whether the quit under way goes ahead without asking: SIGTERM asked for it, or the user
-    /// answered the question with Quit.
+    /// Whether the quit under way goes ahead without asking.
     private var quitsAtOnce = false
 
-    /// SIGTERM caught by a handler that does nothing, for `termination` alone to act on. Not
-    /// ignored: a program the app starts keeps a signal ignored, but not one caught, so that what
-    /// the drawer's terminals run ends on SIGTERM as anywhere.
+    /// Caught, not ignored: a program the app starts would inherit an ignored signal.
     static func catchTerminate() {
         signal(SIGTERM) { _ in }
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        // One Splash at a time: another would take over the first one's model. Of two opened at
-        // once, the one launched first stays, and the other shows its window; but a copy that runs
-        // nothing, from the disk image, gives way to this one.
+        // One Splash at a time: the first launched stays, unless it runs from the disk image.
         if let id = Bundle.main.bundleIdentifier, let first = NSRunningApplication.runningApplications(withBundleIdentifier: id)
             .filter({ !$0.isTerminated })
             .min(by: { ($0.launchDate ?? .distantFuture, $0.processIdentifier) < ($1.launchDate ?? .distantFuture, $1.processIdentifier) }),
@@ -164,24 +148,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         }
         Self.catchTerminate()
-        termination = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
-        termination?.setEventHandler { [weak self] in
-            self?.quitsAtOnce = true
-            // From the run loop, not this main-queue block: terminating waits for the model to stop,
-            // which is reported on the main queue.
-            NSApp.perform(#selector(NSApplication.terminate(_:)), with: nil, afterDelay: 0)
+        // Off the main queue, which stands still while Sparkle says that the app is up to date.
+        termination = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .global())
+        termination?.setEventHandler { @Sendable [weak self] in
+            self?.performSelector(onMainThread: #selector(AppDelegate.quitAtOnce), with: nil, waitUntilDone: false,
+                                  modes: [RunLoop.Mode.common.rawValue])
         }
         termination?.resume()
         updates.start()
         Task { await state.launch() }
     }
 
+    @objc private func quitAtOnce() {
+        quitsAtOnce = true
+        // An alert of Sparkle's holds up the main queue, which reports the model's end: the app terminates once it is gone.
+        NSApp.abortModal()
+        NSApp.perform(#selector(NSApplication.terminate(_:)), with: nil, afterDelay: 0)
+    }
+
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
         false
     }
 
-    /// The chats' files written before the app ends, a reply stopped as it quit among them, the
-    /// drafts, and an API key typed into the Keychain.
     func applicationWillTerminate(_ notification: Notification) {
         state.draft.save()
         state.chats.flush()
@@ -191,13 +179,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         let state = state
         if asksFirst, let message = state.quitCost.message {
-            question.ask(message) { [weak self] in
-                self?.quitsAtOnce = true
-                NSApp.terminate(nil)
-            }
+            question.ask(message) { [weak self] in self?.quitAtOnce() }
             return .terminateCancel
         }
-        // A quit that goes ahead takes away a question still asking.
         question.close()
         guard state.busy else { return .terminateNow }
         state.quit()
@@ -210,38 +194,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         return .terminateLater
     }
 
-    /// Whether this quit asks first: one of the user's (`isUserQuit`) that is not to go ahead at
-    /// once (`quitsAtOnce`).
     private var asksFirst: Bool {
         !quitsAtOnce && Self.isUserQuit(NSAppleEventManager.shared().currentAppleEvent)
     }
 
-    /// Whether a quit that came as `event` is the user's: one of the app's own menus and ⌘Q, which
-    /// come as no quit event, or the Dock's; not the quit event of a script, of the system as it
-    /// logs out, of an update's installer, or of a sender that cannot be told.
+    /// The app's own menus and ⌘Q send no quit event; of the events, only the Dock's is the user's.
     static func isUserQuit(_ event: NSAppleEventDescriptor?) -> Bool {
         guard let event else { return true }
         return isDock(event.attributeDescriptor(forKeyword: AEKeyword(keySenderPIDAttr))?.int32Value)
     }
 
-    /// Whether process `pid` is the Dock.
     static func isDock(_ pid: pid_t?) -> Bool {
         pid.flatMap(NSRunningApplication.init(processIdentifier:))?.bundleIdentifier == "com.apple.dock"
     }
 }
 
-/// Asks whether to quit, and quits on Quit: as a sheet of the main window where it shows, else as
-/// an alert of its own. Neither holds the app modal, as `runModal` would, which refuses the quit
-/// event of a script, and of the system as it logs out. A second quit while it asks brings it
-/// forward.
+/// Asks whether to quit; not with `runModal`, which refuses the quit events of scripts and of a log-out.
 @MainActor
 private final class QuitQuestion: NSObject {
     private var alert: NSAlert?
     private var quit: (() -> Void)?
 
     func ask(_ message: String, quit: @escaping () -> Void) {
-        // The system decides whether the app comes forward: in the background, as an app the Dock
-        // quits can be, it may stay behind, and its icon bounces until it does.
+        // In the background the system may keep the app behind; its icon then bounces.
         NSApp.activate()
         NSApp.requestUserAttention(.criticalRequest)
         if let alert {
@@ -251,7 +226,7 @@ private final class QuitQuestion: NSObject {
         let alert = NSAlert()
         alert.messageText = "Quit Splash?"
         alert.informativeText = message
-        // Return chooses the first, Escape Cancel, as AppKit gives an alert's buttons.
+        // AppKit gives the first button Return, and Cancel Escape.
         for (title, action) in [("Quit", #selector(quitChosen)), ("Cancel", #selector(cancelChosen))] {
             let button = alert.addButton(withTitle: title)
             button.target = self
@@ -287,8 +262,7 @@ private final class QuitQuestion: NSObject {
 }
 
 extension NSResponder {
-    /// Shows the find bar of this responder, or of the first after it that has one, as a text
-    /// app's Find… does.
+    /// Shows the find bar of this responder, or of the first after it that has one.
     func showFindBar() {
         let find = NSMenuItem()
         find.tag = Int(NSFindPanelAction.showFindPanel.rawValue)

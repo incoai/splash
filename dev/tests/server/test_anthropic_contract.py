@@ -1754,9 +1754,7 @@ class AnthropicHTTPContractTest(HarnessTestCase):
         self.assertEqual(harness.backend.runtime.requests, [])
 
     def test_stop_sequences_follow_messages_and_errors_name_them(self):
-        """stop_sequences is an array of strings that each hold a character
-        other than whitespace, as Messages requires, within Splash's limits
-        on stops; its errors name it."""
+        """Each must hold a character other than whitespace, as Messages requires."""
         runtime = FakeRuntime(*(Plan([[10]]) for _ in range(3)))
         harness = self.harness(runtime)
         shape = "stop_sequences must be an array of strings"

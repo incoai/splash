@@ -63,11 +63,7 @@
 namespace splash::ane {
 namespace {
 
-// Each method declared above as the framework must define it: its class, '+'
-// for a class method or '-' for an instance method, its selector, and the
-// type encoding its declaration implies on arm64, where BOOL is B, without
-// the frame offsets. A method whose encoding differs takes or returns other
-// types than declared, which a message sent as declared would get wrong.
+// A method as the framework must define it: '+' or '-', and its arm64 type encoding without the frame offsets.
 struct Signature final {
   const char *owner;
   char kind;
@@ -95,11 +91,7 @@ constexpr Signature kSignatures[] = {
     {"_ANESharedEvents", '+', "sharedEventsWithSignalEvents:waitEvents:", "@@:@@"},
 };
 
-// The QoS of every request to the service, which orders the ANE's queue:
-// user-initiated, the class of work a user waits for, goes ahead of the
-// default, utility and background clients' queued work (media analysis,
-// indexing), which a default request shares the ANE's fifth priority with
-// or waits behind. It does not cut short an inference already running.
+// Orders the ANE's queue: user-initiated requests go ahead of background clients' queued work.
 constexpr unsigned kQos = QOS_CLASS_USER_INITIATED;
 // How often a caller waiting for the service asks whether to stop.
 constexpr auto kWaitSlice = std::chrono::milliseconds(50);
@@ -109,9 +101,7 @@ constexpr auto kWaitSlice = std::chrono::milliseconds(50);
                 (error ? std::string(": ") + error.description.UTF8String : std::string()));
 }
 
-// Runs `body`, which messages the private interface, and throws an
-// Objective-C exception it raises as a std::runtime_error naming `step`:
-// std::exception handlers do not catch an NSException.
+// Rethrows an NSException `body` raises as a std::runtime_error: std::exception handlers do not catch one.
 template <class F> decltype(auto) guarded(const char *step, F &&body) {
   @try {
     return std::forward<F>(body)();
@@ -121,9 +111,7 @@ template <class F> decltype(auto) guarded(const char *step, F &&body) {
   }
 }
 
-// The private interface's classes, the service's client and the queue the
-// service's work for every Program runs on, one block at a time: a block the
-// service never answers holds those queued after it.
+// The queue runs the service's work for every Program, one block at a time.
 struct Api final {
   __strong id<SplashAneClient> client = nil;
   Class<SplashAneModel> model = nil;
@@ -133,14 +121,10 @@ struct Api final {
   __strong dispatch_queue_t queue = nil;
 };
 
-// +[class selector] or -[class selector], as a method is named.
 std::string methodName(const Signature &signature) {
   return std::string(1, signature.kind) + "[" + signature.owner + " " + signature.selector + "]";
 }
 
-// Checks that the framework has each method of `signatures` with its type
-// encoding. Throws "AppleNeuralEngine lacks" a class or method, or "changed"
-// a method, at the first that fails.
 void check(std::span<const Signature> signatures) {
   for (const Signature &signature : signatures) {
     Class owner = NSClassFromString(@(signature.owner));
@@ -156,8 +140,6 @@ void check(std::span<const Signature> signatures) {
   }
 }
 
-// Loads the framework, checks its methods and finds its classes and the
-// shared client. Throws at the first failure.
 Api resolve() {
   if (!dlopen("/System/Library/PrivateFrameworks/AppleNeuralEngine.framework/AppleNeuralEngine", RTLD_NOW)) {
     const char *reason = dlerror();
@@ -180,9 +162,7 @@ Api resolve() {
   return api;
 }
 
-// The private interface, resolved on first use. A resolution that fails is
-// not retried: each use throws its message. Never destroyed: work on the
-// service's queue may use it while the process exits.
+// Resolved once; a failure is thrown at each use. Never destroyed: the service's queue may use it at process exit.
 const Api &api() {
   static const auto *const resolved = new std::variant<Api, std::string>([]() -> std::variant<Api, std::string> {
     @autoreleasepool {
@@ -197,7 +177,6 @@ const Api &api() {
   return std::get<Api>(*resolved);
 }
 
-// What work on the service's queue tells the caller waiting for it.
 struct Outcome final {
   std::mutex mutex;
   std::condition_variable changed;
@@ -205,15 +184,7 @@ struct Outcome final {
   std::exception_ptr failure;
 };
 
-std::string seconds(AwakeClock::duration duration) {
-  char text[32];
-  std::snprintf(text, sizeof text, "%g", std::chrono::duration<double>(duration).count());
-  return text;
-}
-
-// Runs `body` on the service's queue and waits for it under `limits`, asking
-// limits.interrupted() every kWaitSlice; rethrows what `body` throws. `body`
-// holds what it uses: it runs to its end after the caller stops waiting.
+// `body` must own what it uses: it runs to its end on the service's queue after the caller stops waiting.
 void runOnQueue(const Api &api, const Program::Limits &limits, std::function<void()> body) {
   const auto outcome = std::make_shared<Outcome>();
   dispatch_async(api.queue, ^{
@@ -240,36 +211,15 @@ void runOnQueue(const Api &api, const Program::Limits &limits, std::function<voi
     if (interrupted) throw Interrupted("interrupted while waiting for the Neural Engine");
     const AwakeClock::time_point now = AwakeClock::now();
     if (now >= deadline)
-      throw std::runtime_error("the Neural Engine did not answer within " + seconds(limits.limit) + " s");
+      throw std::runtime_error("the Neural Engine did not answer within " + secondsText(limits.limit) + " s");
     outcome->changed.wait_until(lock, std::min(deadline, now + kWaitSlice), [&] { return outcome->finished; });
   }
   if (outcome->failure) std::rethrow_exception(outcome->failure);
 }
 
-// Hands an evaluation's report to its `done` once enqueue() has queued it:
-// the service may report on its thread before evaluateWithModel returns, or
-// report an evaluation enqueue() then throws for, which `done` must not see.
-struct Completion final {
-  std::mutex mutex;
-  std::function<void(bool)> done;
-  std::optional<bool> result;
-  bool queued = false;
-
-  // Calls `done` once the evaluation is queued and reported, with the first
-  // report, and never again.
-  void settle(std::unique_lock<std::mutex> lock) {
-    if (!queued || !result) return;
-    const std::function<void(bool)> call = std::exchange(done, nullptr);
-    const bool success = *result;
-    lock.unlock();
-    if (call) call(success);
-  }
-};
-
 uint32_t elementBytes(Surface::Element element) noexcept { return element == Surface::Element::Int8 ? 1 : 2; }
 
-// FNV-1a of `bytes`, continuing `hash`, in hexadecimal: the names of the
-// cache's files.
+// FNV-1a, which names the cache's files.
 constexpr uint64_t kFnvBasis = 14695981039346656037ULL;
 uint64_t fnv1a(std::span<const uint8_t> bytes, uint64_t hash = kFnvBasis) {
   for (const uint8_t byte : bytes) hash = (hash ^ byte) * 1099511628211ULL;
@@ -284,7 +234,6 @@ std::span<const uint8_t> bytesOf(std::string_view text) {
   return {reinterpret_cast<const uint8_t *>(text.data()), text.size()};
 }
 
-// Whether `file` holds `bytes` and nothing else.
 bool holds(const std::filesystem::path &file, std::span<const uint8_t> bytes) {
   std::ifstream in(file, std::ios::binary | std::ios::ate);
   if (!in || static_cast<uint64_t>(in.tellg()) != bytes.size()) return false;
@@ -294,12 +243,9 @@ bool holds(const std::filesystem::path &file, std::span<const uint8_t> bytes) {
          std::ranges::equal(contents, bytes);
 }
 
-// Writes `file` whole: another process may read it at the same time. A write
-// that fails leaves no partial file.
+// Atomic for other processes; a write that fails leaves no partial file.
 void writeWhole(const std::filesystem::path &file, std::span<const uint8_t> bytes) {
   const std::filesystem::path partial = file.string() + "." + std::to_string(getpid()) + ".partial";
-  // Removes the partial file on the way out: once renamed into place, there
-  // is none.
   struct Removal final {
     const std::filesystem::path &path;
     ~Removal() {
@@ -315,7 +261,6 @@ void writeWhole(const std::filesystem::path &file, std::span<const uint8_t> byte
 }
 
 #ifdef SPLASH_ANE_INSTRUMENTATION
-// The faults ProgramInstrumentation::arm() set for the next Program.
 struct Armed final {
   std::mutex mutex;
   std::optional<ProgramInstrumentation::Faults> faults;
@@ -325,13 +270,11 @@ Armed &armed() {
   return value;
 }
 
-// The armed faults, which the program constructed now takes, or none.
 ProgramInstrumentation::Faults takeArmed() {
   std::lock_guard lock(armed().mutex);
   return std::exchange(armed().faults, std::nullopt).value_or(ProgramInstrumentation::Faults{});
 }
 
-// kSignatures with the encoding of `method` made one no method has.
 std::vector<Signature> changed(std::string_view method) {
   std::vector<Signature> signatures(std::begin(kSignatures), std::end(kSignatures));
   const auto found = std::ranges::find(signatures, method, methodName);
@@ -341,10 +284,6 @@ std::vector<Signature> changed(std::string_view method) {
   return signatures;
 }
 
-// Runs `evaluate`, the sequence-th evaluation, or the fault `faults` puts in
-// its place: a failure reported from another thread without running, neither
-// a run nor a report, the run faults.delay later, reporting its failure, or
-// `poison`.
 void evaluateWithFaults(const ProgramInstrumentation::Faults &faults, uint64_t sequence,
                         void (^report)(BOOL, NSError *), const std::function<void()> &evaluate,
                         const std::function<void()> &poison) {
@@ -370,7 +309,6 @@ void evaluateWithFaults(const ProgramInstrumentation::Faults &faults, uint64_t s
 }
 #endif
 
-// The file recall() reads under `key`, which remember() writes.
 std::filesystem::path rememberedFile(std::string_view key) {
   return cacheDirectory() / ("remembered-" + hex(fnv1a(bytesOf(key))));
 }
@@ -427,7 +365,6 @@ Surface Surface::create(metal::MetalBackend &backend, uint32_t rows, uint32_t wi
   IOSurfaceRef created = IOSurfaceCreate((__bridge CFDictionaryRef)properties);
   if (!created) throw std::runtime_error("IOSurface creation failed");
   std::shared_ptr<void> owner(created, [](void *surface) { CFRelease(surface); });
-  // Programs and kernels address the rows at the stride asked for.
   if (IOSurfaceGetBytesPerRow(created) != stride || IOSurfaceGetAllocSize(created) != size)
     throw std::runtime_error("IOSurface took another row stride or size");
   Surface result;
@@ -452,9 +389,7 @@ std::vector<uint8_t> constantBlob(std::span<const _Float16> values) {
   return blob;
 }
 
-// A procedure's function, and its inputs and output as the model's symbols:
-// their names, and their indices among all procedures', which a request
-// takes.
+// `inputs` and `output` are symbol indices among all procedures', which a request takes.
 struct Procedure final {
   std::string function;
   std::vector<std::string> inputs;
@@ -464,35 +399,25 @@ struct Procedure final {
   bool operator==(const Procedure &) const = default;
 };
 
-// A program's state, which the work it queues on the service's queue shares:
-// that work may outlive the Program, whose last owner deletes this there.
+// Shared with the work it queues, which may outlive the Program; the last owner deletes it on the service's queue.
 struct Program::Impl {
   explicit Impl(const Api &api) : api(api) {}
-  // Runs on the service's queue, as the work that loaded the model did.
   ~Impl() { release(); }
 
-  // guarded() for a step of this program's.
   template <class F> decltype(auto) guarded(const char *step, F &&body);
-  // Whether the service holds a compilation of the model.
   [[nodiscard]] bool compiled();
   void compile();
-  // Loads the compiled model. When `recompile`, a load that fails purges the
-  // compilation, compiles the model again and loads it once more: the
-  // service may keep a compilation it cannot load, from another compiler,
-  // say.
+  // With `recompile` a failed load purges the compilation and compiles again: the service may keep one it cannot load.
   void load(bool recompile);
-  // The procedures the loaded model's attributes describe.
   [[nodiscard]] std::vector<Procedure> describe();
   void unload();
-  // unload(), ignoring a failure, for a program given up.
+  // unload(), ignoring a failure.
   void release() noexcept;
 
   const Api &api;
-  // Set by the constructor's work on the service's queue.
   __strong id model = nil;
-  // By procedure, set by the constructor's work on the service's queue.
+  // `model` and `procedures` are set, and `loaded` changed, only on the service's queue.
   std::vector<Procedure> procedures;
-  // Changed only on the service's queue.
   std::atomic<bool> loaded = false;
 #ifdef SPLASH_ANE_INSTRUMENTATION
   ProgramInstrumentation::Faults faults;
@@ -501,9 +426,7 @@ struct Program::Impl {
 };
 
 struct Program::Binding::State final {
-  // The program's state it was bound against.
   std::weak_ptr<const Program::Impl> program;
-  // A request's arguments but its events.
   __strong NSNumber *procedure = nil;
   __strong NSArray *inputs = nil, *inputIndices = nil, *outputs = nil, *outputIndices = nil;
   // The IOSurfaces the service's objects wrap.
@@ -547,8 +470,6 @@ void Program::Impl::load(bool recompile) {
 }
 
 std::vector<Procedure> Program::Impl::describe() {
-  // Each value of the attributes is checked for its kind before it is
-  // messaged.
   return guarded("model attributes", [&] {
     const auto undescribed = [] { return std::runtime_error("ANE program does not describe its procedures"); };
     NSDictionary *attributes = [model modelAttributes];
@@ -615,9 +536,7 @@ void Program::Impl::release() noexcept {
 
 Program::Program(std::string_view mil, std::span<const uint8_t> weights, Limits limits,
                  const std::filesystem::path &cache)
-    // The last owner, this program or work it queued, deletes the state on
-    // the service's queue: a model still loaded is unloaded there in turn,
-    // with no caller waiting for it.
+    // The last owner deletes the state on the service's queue, where a model still loaded is unloaded.
     : impl_(new Impl(api()),
             [](Impl *impl) {
               dispatch_async(impl->api.queue, ^{
@@ -631,20 +550,14 @@ Program::Program(std::string_view mil, std::span<const uint8_t> weights, Limits 
   impl_->faults = takeArmed();
   if (!impl_->faults.changedMethod.empty()) check(changed(impl_->faults.changedMethod));
 #endif
-  // The source's hash names its directory and the service's key; a file
-  // there that does not hold the source's bytes is written again.
+  // The source's hash names its directory and the service's key.
   const std::string key = hex(fnv1a(weights, fnv1a(bytesOf(mil))));
   const std::filesystem::path directory = cache / key;
   std::filesystem::create_directories(directory);
   for (const auto &[name, bytes] : {std::pair{"model.mil", bytesOf(mil)}, std::pair{"weights.bin", weights}})
     if (!holds(directory / name, bytes)) writeWhole(directory / name, bytes);
 
-  // Compiling, loading and reading the model's description are one piece of
-  // the service's work.
   runOnQueue(impl_->api, limits_, [impl = impl_, directory, key] {
-#ifdef SPLASH_ANE_INSTRUMENTATION
-    if (impl->faults.construction) throw std::runtime_error("ANE construction failed: an injected fault");
-#endif
     impl->model = impl->guarded("model creation", [&] {
       return [impl->api.model modelAtURL:[NSURL fileURLWithPath:@(directory.c_str()) isDirectory:YES]
                                      key:@(key.c_str())];
@@ -722,8 +635,7 @@ void Program::enqueue(const Binding &binding, const metal::SharedEvent &event, u
   const Api &api = impl_->api;
   @autoreleasepool {
     id native = (__bridge id)event.nativeHandle();
-    // The service shares the event by its Mach port, which an event Metal's
-    // validation layer wraps lacks: it would raise an Objective-C exception.
+    // The service shares the event by its Mach port, which an event of Metal's validation layer lacks.
     if (![native respondsToSelector:NSSelectorFromString(@"eventPort")])
       throw std::runtime_error("the Neural Engine cannot share a Metal event the validation layer wraps");
     id events = impl_->guarded("event creation", [&] {
@@ -747,14 +659,9 @@ void Program::enqueue(const Binding &binding, const metal::SharedEvent &event, u
       if (!result) fail("request creation", nil);
       return result;
     });
-    // An evaluation with shared events runs asynchronously and requires a
-    // completion handler, which only reports the evaluation's result.
-    const auto completion = std::make_shared<Completion>();
-    completion->done = std::move(done);
+    // An evaluation with shared events runs asynchronously and requires a completion handler.
     void (^report)(BOOL, NSError *) = ^(BOOL success, NSError *) {
-      std::unique_lock lock(completion->mutex);
-      if (!completion->result) completion->result = success;
-      completion->settle(std::move(lock));
+      done(success);
     };
     const std::function<void()> evaluate = [impl = impl_, request] {
       impl->guarded("evaluation", [&] {
@@ -763,40 +670,31 @@ void Program::enqueue(const Binding &binding, const metal::SharedEvent &event, u
           fail("evaluation", error);
       });
     };
-    try {
-      impl_->guarded("completion handler", [&] { [request setCompletionHandler:report]; });
+    impl_->guarded("completion handler", [&] { [request setCompletionHandler:report]; });
 #ifdef SPLASH_ANE_INSTRUMENTATION
-      const auto poison = [event, wait, signal, output = bound.surfaces.back(), report] {
-        event.notify(wait, [event, signal, output, report] {
-          *static_cast<uint16_t *>(IOSurfaceGetBaseAddress(static_cast<IOSurfaceRef>(output.get()))) = 0x7c00;
-          event.signal(signal);
-          report(YES, nil);
-        });
-      };
-      const std::function<void()> lagged = [event, wait, evaluate, report, lag = impl_->faults.lag] {
-        event.notify(wait, [evaluate, report, lag] {
-          dispatch_after(dispatch_time(DISPATCH_TIME_NOW, std::chrono::nanoseconds(lag).count()),
-                         dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
-                           try {
-                             evaluate();
-                           } catch (const std::exception &) {
-                             report(NO, nil);
-                           }
-                         });
-        });
-      };
-      evaluateWithFaults(impl_->faults, sequence, report, impl_->faults.lag.count() ? lagged : evaluate, poison);
+    const auto poison = [event, wait, signal, output = bound.surfaces.back(), report] {
+      event.notify(wait, [event, signal, output, report] {
+        *static_cast<uint16_t *>(IOSurfaceGetBaseAddress(static_cast<IOSurfaceRef>(output.get()))) = 0x7c00;
+        event.signal(signal);
+        report(YES, nil);
+      });
+    };
+    const std::function<void()> lagged = [event, wait, evaluate, report, lag = impl_->faults.lag] {
+      event.notify(wait, [evaluate, report, lag] {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, std::chrono::nanoseconds(lag).count()),
+                       dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
+                         try {
+                           evaluate();
+                         } catch (const std::exception &) {
+                           report(NO, nil);
+                         }
+                       });
+      });
+    };
+    evaluateWithFaults(impl_->faults, sequence, report, impl_->faults.lag.count() ? lagged : evaluate, poison);
 #else
-      evaluate();
+    evaluate();
 #endif
-    } catch (...) {
-      std::lock_guard lock(completion->mutex);
-      completion->done = nullptr;
-      throw;
-    }
-    std::unique_lock lock(completion->mutex);
-    completion->queued = true;
-    completion->settle(std::move(lock));
   }
 }
 
@@ -851,15 +749,6 @@ bool remember(std::string_view key, std::string_view line) noexcept {
     return true;
   } catch (const std::exception &) {
     return false;
-  }
-}
-
-void forget(std::string_view key) noexcept {
-  std::error_code error;
-  try {
-    std::filesystem::remove(rememberedFile(key), error);
-  } catch (const std::exception &) {
-    // The next start takes what is remembered.
   }
 }
 

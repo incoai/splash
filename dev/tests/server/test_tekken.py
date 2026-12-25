@@ -15,6 +15,7 @@ from mistral_common.protocol.instruct.request import ChatCompletionRequest
 from dev.tests import server_fixtures as fixtures
 from dev.tests.server.test_images import png_bytes
 from dev.tests.tool_output import (
+    Reader,
     put,
     streamed_arguments,
     streamed_text,
@@ -24,11 +25,7 @@ from server import images, tool_schema
 from server.chat_format import TEKKEN, TEKKEN_THINKING
 from server.dialects import scoring
 from server.errors import APIError
-from server.output import (
-    SPELLED_TAG_MARK,
-    ReasoningSplitter,
-    StreamingToolCallProjector,
-)
+from server.output import SPELLED_TAG_MARK
 from server.tekken import Tekken
 
 
@@ -416,7 +413,7 @@ class TekkenTest(unittest.TestCase):
         for text in ("[THINK]why\n[/THINK]\n\nsaid", "[THINK]why\n[/THINK]\nsaid"):
             for size in (1, 5, len(text)):
                 with self.subTest(text=text, size=size):
-                    splitter = ReasoningSplitter(False, True, TEKKEN_THINKING)
+                    splitter = Reader(None, chat_format=TEKKEN_THINKING)
                     said = {"reasoning_content": "", "content": ""}
                     for at in range(0, len(text), size):
                         for kind, value in splitter.put(text[at : at + size]):
@@ -455,8 +452,8 @@ class TekkenTest(unittest.TestCase):
         text = f"[TOOL_CALLS]weather[ARGS]{first}[TOOL_CALLS]weather[ARGS]{{}}"
         policy = tool_policy({"weather": dict(type="object")})
         for streaming in (False, True):
-            projector = StreamingToolCallProjector(
-                policy, "0123456789abcdef", syntax=TEKKEN.call_syntax, streaming=streaming
+            projector = Reader(
+                policy, "0123456789abcdef", chat_format=TEKKEN, streaming=streaming
             )
             events = put(projector, text, 1)
             _, calls, owed = projector.finish(False)
@@ -477,8 +474,8 @@ class TekkenTest(unittest.TestCase):
             function=dict(name="weather", parameters=dict(type="object")),
         )
         many_text = "[TOOL_CALLS]weather[ARGS]{}" * 11
-        projector = StreamingToolCallProjector(
-            policy, "0abcde1234567890", syntax=TEKKEN.call_syntax, streaming=False
+        projector = Reader(
+            policy, "0abcde1234567890", chat_format=TEKKEN, streaming=False
         )
         put(projector, many_text, 7)
         _, calls, _ = projector.finish(False)
@@ -507,9 +504,7 @@ class TekkenTest(unittest.TestCase):
         policy = tool_policy(
             {"bash": needs, "stock-data__load": needs, "deploy": dict(type="object")}
         )
-        projector = StreamingToolCallProjector(
-            policy, "0123", syntax=TEKKEN.call_syntax, streaming=streaming
-        )
+        projector = Reader(policy, "0123", chat_format=TEKKEN, streaming=streaming)
         events = put(projector, text, size)
         content, calls, owed = projector.finish(incomplete)
         events += owed
@@ -556,7 +551,8 @@ class TekkenTest(unittest.TestCase):
                 (
                     f'[TOOL_CALLS]bash[ARGS]{{"command": "[{mark}ARGS]}}"}}',
                     "",
-                    [("bash", f'{{"command": "[{mark}ARGS]}}"}}')],
+                    # The mark of a spelled tag never reaches the client.
+                    [("bash", '{"command": "[ARGS]}"}')],
                     [],
                 ),
                 # A name with a hyphen, and one the request does not declare.
@@ -652,13 +648,8 @@ class TekkenTest(unittest.TestCase):
 
     def test_structured_array_keeps_quoted_calls_as_text(self):
         text = '[{"literal":"[TOOL_CALLS]weather[ARGS]{}"}]'
-        for policy, syntax in [
-            (None, None),
-            (tool_policy({"weather": dict(type="object")}), TEKKEN.call_syntax),
-        ]:
-            projector = StreamingToolCallProjector(
-                policy, "test", structured=True, syntax=syntax
-            )
+        for policy in (None, tool_policy({"weather": dict(type="object")})):
+            projector = Reader(policy, structured=True, chat_format=TEKKEN)
             put(projector, text, 1)
             self.assertEqual(projector.finish(False)[0], text)
 

@@ -32,6 +32,7 @@ public:
 
 private:
   DenseLinear linear_;
+  DenseAttention attention_;
   PixtralWeights weights_;
   uint32_t patches_;
   uint64_t bytes_ = 0;

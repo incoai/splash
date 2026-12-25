@@ -1,4 +1,3 @@
-import http.client
 import io
 import json
 import socket
@@ -15,31 +14,16 @@ from dev.tests.server_fixtures import (
     HarnessTestCase,
     Plan,
     anthropic_body,
-    byte_backend,
     chat_body,
     console_written,
     response_events,
     responses_body,
 )
+from server import backend as backend_api
 from server import protocol as wire
 from server import server as api
 from server.dialects import responses as responses_dialect
 from server.dialects import scoring
-
-
-class EndFailTokenizer(FakeTokenizer):
-    def __init__(self):
-        super().__init__()
-        self.fragments[6] = "tail"
-        self.backend_tokenizer = byte_backend(self.fragments)
-        self.tail_decodes = 0
-
-    def decode(self, token_ids, **kwargs):
-        if token_ids == [6]:
-            self.tail_decodes += 1
-            if self.tail_decodes == 1:
-                raise RuntimeError("decode failed during end")
-        return super().decode(token_ids, **kwargs)
 
 
 class RenderFailTokenizer(FakeTokenizer):
@@ -104,9 +88,7 @@ class RequestFailureTests(HarnessTestCase):
         harness.backend.submit(head)
         self.assertTrue(blocking.started.wait(1))
 
-        connection = http.client.HTTPConnection(
-            *harness.server.server_address, timeout=3
-        )
+        connection = harness.connection()
         self.addCleanup(connection.close)
         connection.request(
             "POST",
@@ -144,10 +126,8 @@ class RequestFailureTests(HarnessTestCase):
     def test_http_stream_graceful_disconnect_cancels_and_next_request_runs(self):
         streaming = Plan([[4]] * 100, delay=0.02)
         runtime = FakeRuntime(streaming, Plan([[4]]))
-        harness = self.harness(runtime, timeout=10)
-        connection = http.client.HTTPConnection(
-            *harness.server.server_address, timeout=2
-        )
+        harness = self.harness(runtime)
+        connection = harness.connection()
         connection.request(
             "POST",
             "/v1/chat/completions",
@@ -175,8 +155,8 @@ class RequestFailureTests(HarnessTestCase):
     def test_http_nonstream_disconnect_cancels_and_next_request_runs(self):
         blocking = Plan([[4]], block=True)
         runtime = FakeRuntime(blocking, Plan([[4]]))
-        harness = self.harness(runtime, timeout=10)
-        connection = http.client.HTTPConnection(*harness.server.server_address)
+        harness = self.harness(runtime)
+        connection = harness.connection()
         connection.request(
             "POST",
             "/v1/chat/completions",
@@ -199,12 +179,11 @@ class RequestFailureTests(HarnessTestCase):
         )
 
     def test_a_disconnect_while_a_stream_writes_nothing_cancels(self):
-        # The output projector holds an integer argument until its close, so
-        # the stream has nothing to write that could fail; the request still
-        # finds the client gone and cancels.
+        # The reader holds an integer argument until its close, so no write could
+        # fail.
         plan = Plan([[13]] + [[14]] * 400, delay=0.01)
         runtime = FakeRuntime(plan)
-        harness = self.harness(runtime, timeout=30)
+        harness = self.harness(runtime)
         tools = [
             {
                 "type": "function",
@@ -217,9 +196,7 @@ class RequestFailureTests(HarnessTestCase):
                 },
             }
         ]
-        connection = http.client.HTTPConnection(
-            *harness.server.server_address, timeout=5
-        )
+        connection = harness.connection()
         connection.request(
             "POST",
             "/v1/chat/completions",
@@ -240,10 +217,8 @@ class RequestFailureTests(HarnessTestCase):
     def test_stream_disconnect_before_headers_cancels(self):
         waiting = Plan([[4]], block=True, before_start=True)
         runtime = FakeRuntime(waiting)
-        harness = self.harness(runtime, timeout=10)
-        connection = http.client.HTTPConnection(
-            *harness.server.server_address, timeout=2
-        )
+        harness = self.harness(runtime)
+        connection = harness.connection()
         connection.request(
             "POST",
             "/v1/chat/completions",
@@ -276,12 +251,8 @@ class RequestFailureTests(HarnessTestCase):
         self.assertEqual(status, 200)
 
     def test_capacity_failure_is_a_context_overflow_in_each_api(self):
-        # A request that does not fit even alone is answered as each API
-        # answers a prompt over the context, so that agents compact and
-        # retry: its tokens, the prompt tokens memory holds it now where the
-        # engine says so, and what helps; never --max-context, which sizes no
-        # memory a lone request lacks. The console keeps the engine's
-        # sentence, beside the same advice.
+        # So that agents compact and retry. Never --max-context, which sizes no memory a
+        # lone request lacks.
         native = (
             "could not allocate KV target: engine memory budget exceeded "
             "(additional_pages=12, free_pages=0); the request, a Resident lane "
@@ -311,9 +282,7 @@ class RequestFailureTests(HarnessTestCase):
             ("/v1/chat/completions", chat_body()),
             ("/v1/messages", anthropic_body()),
         ):
-            connection = http.client.HTTPConnection(
-                *harness.server.server_address, timeout=3
-            )
+            connection = harness.connection()
             self.addCleanup(connection.close)
             connection.request(
                 "POST", path, json.dumps(body), {"Content-Type": "application/json"}
@@ -359,9 +328,8 @@ class RequestFailureTests(HarnessTestCase):
         self.assertEqual([record["remedy"] for record in failed], [remedy] * 2)
 
     def test_capacity_failure_names_counts_only_where_they_say_why(self):
-        # Where the engine cannot say what memory holds the request, or its
-        # prompt fit and its output outgrew what it holds, the message names
-        # its tokens alone: each limit with what helps it.
+        # Where the engine does not know what fits, or the output outgrew it, only the
+        # request's tokens are named.
         cases = (
             (wire.CapacityLimit.MEMORY, 0, "this server's memory", "--max-memory"),
             (wire.CapacityLimit.MEMORY, 4080, "this server's memory", "--max-memory"),
@@ -402,40 +370,35 @@ class RequestFailureTests(HarnessTestCase):
                     rf".*{remedy}",
                 )
 
-    def test_disk_quota_failure_is_a_context_overflow_naming_the_ssd_cache(self):
-        native = (
-            "this request's KV needs needed_bytes=1703936 of the SSD cache, which may "
-            "hold active_limit_bytes=425984 of active KV now (--max-cache-disk and the "
-            "volume's free space)"
-        )
-        runtime = FakeRuntime(
-            Plan(
-                exception=api.engine_runtime.RequestFailed(
-                    1,
-                    b"kv_disk_quota",
-                    native.encode(),
-                    capacity_limit=wire.CapacityLimit.DISK_QUOTA,
-                    fits_tokens=1,
-                )
+    def test_disk_shortfall_is_a_context_overflow_naming_what_helps(self):
+        for limit, remedy in (
+            (
+                wire.CapacityLimit.DISK_QUOTA,
+                "shorten the conversation, or restart the server with a larger "
+                "--max-cache-disk",
             ),
-            Plan([[4]]),
-        )
-        harness = self.harness(runtime)
-        status, _, payload = harness.request(
-            "POST", "/v1/chat/completions", chat_body()
-        )
-        error = json.loads(payload)["error"]
-        # Retrying fails the same way while memory and the quota stay as they are.
-        self.assertEqual(status, 400)
-        self.assertEqual(error["code"], "context_length_exceeded")
-        self.assertEqual(
-            error["message"],
-            "prompt does not fit in the SSD cache: 2 tokens > 1 tokens it holds "
-            "for this request now; shorten the conversation, or restart the "
-            "server with a larger --max-cache-disk",
-        )
-        status, _, _ = harness.request("POST", "/v1/chat/completions", chat_body())
-        self.assertEqual(status, 200)
+            (
+                wire.CapacityLimit.DISK_SPACE,
+                "its disk has too little free space at the moment: free some and "
+                "retry, or shorten the conversation",
+            ),
+        ):
+            with self.subTest(limit=limit.name):
+                failure = api.engine_runtime.RequestFailed(
+                    1, b"kv_disk_quota", b"", capacity_limit=limit, fits_tokens=1
+                )
+                harness = self.harness(FakeRuntime(Plan(exception=failure)))
+                status, _, payload = harness.request(
+                    "POST", "/v1/chat/completions", chat_body()
+                )
+                error = json.loads(payload)["error"]
+                self.assertEqual(status, 400)
+                self.assertEqual(error["code"], "context_length_exceeded")
+                self.assertEqual(
+                    error["message"],
+                    "prompt does not fit in the SSD cache: 2 tokens > 1 tokens it "
+                    f"holds for this request now; {remedy}",
+                )
 
     def test_write_budget_refusal_says_when_to_retry(self):
         # The SSD cache's daily write budget covers what spilling requests
@@ -453,9 +416,7 @@ class RequestFailureTests(HarnessTestCase):
             Plan([[4]]),
         )
         harness = self.harness(runtime)
-        connection = http.client.HTTPConnection(
-            *harness.server.server_address, timeout=3
-        )
+        connection = harness.connection()
         self.addCleanup(connection.close)
         connection.request(
             "POST",
@@ -472,27 +433,45 @@ class RequestFailureTests(HarnessTestCase):
         status, _, _ = harness.request("POST", "/v1/chat/completions", chat_body())
         self.assertEqual(status, 200)
 
-    def test_unexpected_runtime_error_does_not_kill_backend(self):
-        runtime = FakeRuntime(
-            Plan(exception=RuntimeError("boom")),
-            Plan([[4]]),
-        )
-        harness = self.harness(runtime)
-        status, _, payload = harness.request(
-            "POST", "/v1/chat/completions", chat_body()
-        )
-        self.assertEqual(status, 500)
-        self.assertEqual(json.loads(payload)["error"]["code"], "runtime_error")
-        status, _, payload = harness.request(
-            "POST",
-            "/v1/chat/completions",
-            chat_body(reasoning_effort="none"),
-        )
-        self.assertEqual(status, 200)
-        self.assertEqual(
-            json.loads(payload)["choices"][0]["message"]["content"],
-            "plain answer\n",
-        )
+    def test_a_fault_on_the_reader_or_the_finalizer_costs_one_request(self):
+        """The client hears of an internal error, the console its type and place."""
+
+        class Panic(BaseException):
+            """A Rust library's, which is no Exception."""
+
+        for step in ("put_tokens", "end"):
+            for fault in (KeyError("private"), Panic("private")):
+                with self.subTest(step=step, fault=fault):
+                    harness = self.harness()
+                    stderr = io.StringIO()
+                    with (
+                        mock.patch.object(
+                            backend_api.CallbackStreamer, step, side_effect=fault
+                        ),
+                        mock.patch.object(api.sys, "stderr", stderr),
+                    ):
+                        status, _, payload = harness.request(
+                            "POST", "/v1/chat/completions", chat_body()
+                        )
+                        console_written()
+                    self.assertEqual(status, 500)
+                    self.assertEqual(
+                        json.loads(payload)["error"],
+                        {
+                            "message": "internal server error",
+                            "type": "server_error",
+                            "code": "internal_server_error",
+                        },
+                    )
+                    self.assertRegex(
+                        stderr.getvalue(),
+                        r"^\d{2}:\d{2}:\d{2} Error · internal_server_error · "
+                        rf"{type(fault).__name__} · server/backend\.py:\d+\n$",
+                    )
+                    status, _, _ = harness.request(
+                        "POST", "/v1/chat/completions", chat_body()
+                    )
+                    self.assertEqual(status, 200)
 
     def test_a_failure_the_backend_logged_has_one_console_line(self):
         """A request the engine took ends in one line, the backend's, which
@@ -500,8 +479,11 @@ class RequestFailureTests(HarnessTestCase):
         for stream in (False, True):
             with self.subTest(stream=stream):
                 records = []
+                failure = api.engine_runtime.RequestFailed(
+                    1, b"model_result_invalid", b"non-finite logits"
+                )
                 harness = self.harness(
-                    FakeRuntime(Plan(exception=RuntimeError("boom"))),
+                    FakeRuntime(Plan(exception=failure)),
                     request_logger=records.append,
                 )
                 with mock.patch.object(api, "print_status") as console:
@@ -512,14 +494,12 @@ class RequestFailureTests(HarnessTestCase):
                 (end,) = [r for r in records if r["outcome"] != "started"]
                 self.assertEqual(
                     (end["outcome"], end["error_code"], end["request_id"]),
-                    ("error", "runtime_error", 1),
+                    ("error", "model_result_invalid", 1),
                 )
                 console.assert_not_called()
 
     def test_a_deadline_after_the_engine_took_the_request_ends_its_record(self):
-        """The handler's deadline of a request the engine took ends the
-        request's record, the one line that names it by the engine's id;
-        the handler prints none of its own."""
+        """The one line that names it by the engine's id; the handler prints none."""
         records = []
         blocking = Plan([[4]], block=True)
         harness = self.harness(FakeRuntime(blocking), request_logger=records.append)
@@ -572,10 +552,7 @@ class RequestFailureTests(HarnessTestCase):
         self.assertNotIn("boom", stderr.getvalue())
 
     def test_value_errors_past_the_body_are_internal_errors(self):
-        # Only a body the server cannot read is invalid JSON. A ValueError or
-        # RecursionError raised while a request is prepared or answered is
-        # the server's own: logged, answered with 500, and the job it
-        # submitted is cancelled.
+        # Only a body the server cannot read is invalid JSON.
         systemone = {
             "model": "test-model",
             "state": "evidence",
@@ -644,25 +621,6 @@ class RequestFailureTests(HarnessTestCase):
             stderr.getvalue(),
             r"^\d{2}:\d{2}:\d{2} Error · internal_server_error · RuntimeError · "
             r"server/dialects/responses\.py:\d+\n$",
-        )
-
-    def test_streamer_end_error_does_not_kill_backend(self):
-        runtime = FakeRuntime(Plan([[6]]), Plan([[4]]))
-        harness = self.harness(runtime, tokenizer=EndFailTokenizer())
-        status, _, payload = harness.request(
-            "POST", "/v1/chat/completions", chat_body()
-        )
-        self.assertEqual(status, 500)
-        self.assertEqual(json.loads(payload)["error"]["code"], "runtime_error")
-        status, _, payload = harness.request(
-            "POST",
-            "/v1/chat/completions",
-            chat_body(reasoning_effort="none"),
-        )
-        self.assertEqual(status, 200)
-        self.assertEqual(
-            json.loads(payload)["choices"][0]["message"]["content"],
-            "plain answer\n",
         )
 
 

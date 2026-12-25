@@ -205,7 +205,7 @@ void testAWrittenStateLeavesItsSlot(ResidentDecoder &decoder) {
 
 class Events final : public engine::EngineEventSink {
 public:
-  void batchCompleted(WorkKind, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, double, double) override {}
+  void batchCompleted(const engine::CompletedBatch &) override {}
   void started(uint64_t, const engine::StartFound &found, uint32_t) override { start = found; }
   void tokens(uint64_t, std::span<const uint32_t> values) override {
     text.insert(text.end(), values.begin(), values.end());

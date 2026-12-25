@@ -232,7 +232,21 @@ class Tekken:
     def render_unthinking(self, messages, deadline):
         """The prompt of a chat request with these text messages alone and
         effort none."""
-        prompt = Prompt(messages, None, None, None, "none")
+        prompt = Prompt(
+            messages=messages,
+            tools=None,
+            tool_policy=None,
+            head_tools=None,
+            reasoning_effort="none",
+            response_schema=None,
+            response_validator=None,
+            preserve_thinking=None,
+            enable_thinking=None,
+            template_kwargs={},
+            sent_effort=None,
+            template_effort=None,
+            response_format=None,
+        )
         return self.render(prompt, deadline, self._turn_openings, True, [])
 
     def render(self, prompt, deadline, turn_openings, add_generation_prompt, images):
@@ -299,15 +313,20 @@ class Tekken:
         if len(positions) != len(images):
             raise APIError(400, "Unexpected image placeholders", "invalid_messages")
         return RenderedPrompt(
-            text,
-            array("I", ids),
-            images,
-            media_urls(messages, "image_url"),
-            positions,
-            False,
-            len(suffix),
-            _head_tokens(
+            text=text,
+            tokens=array("I", ids),
+            images=images,
+            image_urls=media_urls(messages, "image_url"),
+            image_positions=positions,
+            thinking=False,
+            generation_prompt_tokens=len(suffix),
+            head_tokens=_head_tokens(
                 messages, prompt.tools, ids, self._turn_openings or turn_openings
             ),
+            videos=[],
+            video_urls=[],
+            video_positions=[],
+            answering=False,
+            turn=None,
             output_format=TEKKEN_THINKING if thinking else None,
         )

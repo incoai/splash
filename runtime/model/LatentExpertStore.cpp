@@ -723,11 +723,8 @@ struct LatentExpertStore::Impl final {
       s.liveBytes = tables + s.arenaBytes;
       s.resident = residentCount;
       if (const Pool &p = pools.front(); !failed && pools.size() == 1) {
-        if (p.liveChunkCount > p.plan.floorChunks) {
-          s.releaseUnitBytes = uint64_t{p.plan.slotsPerChunk[p.liveChunkCount - 1]} * p.stride;
-          for (uint32_t c = p.liveChunkCount; c > p.plan.floorChunks; --c)
-            s.releaseUnits.push_back(uint64_t{p.plan.slotsPerChunk[c - 1]} * p.stride);
-        }
+        for (uint32_t c = p.liveChunkCount; c > p.plan.floorChunks; --c)
+          s.releaseUnits.push_back(uint64_t{p.plan.slotsPerChunk[c - 1]} * p.stride);
         if (p.liveChunkCount < p.plan.slotsPerChunk.size())
           s.growUnitBytes = uint64_t{p.plan.slotsPerChunk[p.liveChunkCount]} * p.stride;
       }

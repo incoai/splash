@@ -46,7 +46,8 @@ class Element {
   }
   get options() { return this.children.filter(child => child.tagName === 'OPTION'); }
   addEventListener(name, callback) { this.handlers[name] = callback; }
-  append(...children) { this.children.push(...children); }
+  append(...children) { children.forEach(child => { child.parent = this; }); this.children.push(...children); }
+  replaceWith(element) { this.parent.children.splice(this.parent.children.indexOf(this), 1, element); }
   replaceChildren(...children) { this.children = children; }
   remove() {} focus() {} setAttribute() {} removeAttribute() {}
   querySelector(selector) {
@@ -57,6 +58,9 @@ class Element {
     return child || (this.queries[selector] ||= new Element());
   }
 }
+
+// The handlers of the pages on each storage: what one page sets there, the others hear of.
+const tabs = new Map();
 
 function createChat(storage = new Map(), writable = true, models = null,
                     crypto = require('node:crypto').webcrypto) {
@@ -86,6 +90,7 @@ function createChat(storage = new Map(), writable = true, models = null,
     }
   }
   const handlers = {};
+  tabs.set(storage, [...tabs.get(storage) ?? [], handlers]);
   const viewport = {scrollHeight: 3000, clientHeight: 800};
   const context = vm.createContext({
     document: {
@@ -100,6 +105,7 @@ function createChat(storage = new Map(), writable = true, models = null,
       setItem(key, value) {
         if (!writable) throw new Error('Storage is full');
         storage.set(key, value);
+        for (const tab of tabs.get(storage)) if (tab !== handlers) tab.storage({key, newValue: value});
       },
     },
     scrollY: 2200, innerHeight: 800,
@@ -139,6 +145,7 @@ function createChat(storage = new Map(), writable = true, models = null,
     scrollTo(y) { context.scrollY = y; handlers.scroll?.(); },
     scrollEvent() { handlers.scroll?.(); },
     grow() { viewport.scrollHeight += 200; },
+    otherTabSaved() { handlers.storage({key: 'splash-chats'}); },
   };
 }
 
@@ -309,9 +316,7 @@ assert.equal(fresh.requests[0].headers.Authorization, undefined);
 """)
 
     def test_pdfs_attach_as_files_within_the_models_limits(self):
-        # A model that reads PDFs takes them as it takes images, chosen or
-        # pasted: shown by name, sent as file parts, and held back over the PDF
-        # limit /v1/models gives, which the server would refuse.
+        # Held back over the PDF limit /v1/models gives.
         self.run_chat(r"""
 (async () => {
   class Storage extends Map {
@@ -368,10 +373,8 @@ assert.equal(fresh.requests[0].headers.Authorization, undefined);
 """)
 
     def test_a_reload_keeps_pdfs_and_each_question_with_its_answer(self):
-        # A chat saved with its PDFs has them again once the page reloads. A
-        # question never goes alone, which would leave two answers in a row: an
-        # attachment that can't be kept says so in its place, as one too large
-        # to store does, and an exchange that can't be read goes whole.
+        # A question never goes alone; an attachment that can't be kept says so in its
+        # place.
         self.run_chat(r"""
 (async () => {
   class Storage extends Map {
@@ -623,6 +626,43 @@ assert.equal(fresh.requests[0].headers.Authorization, undefined);
 })().catch(error => { console.error(error); process.exitCode = 1; });
 """)
 
+    def test_a_tab_keeps_the_chats_others_save_and_drops_those_they_delete(self):
+        self.run_chat(r"""
+(async () => {
+  const storage = new Map();
+  const [first, second] = [createChat(storage), createChat(storage)];
+  async function send(chat, text) {
+    setText(chat, text);
+    submit(chat);
+    succeed(chat.requests.at(-1));
+    await flush();
+    const last = Date.now();
+    while (Date.now() === last) await new Promise(resolve => setTimeout(resolve, 1));
+  }
+  const saved = () => JSON.parse(storage.get('splash-chats')).map(chat => chat.title);
+  await send(first, 'one');
+  await send(second, 'two');
+  assert.deepEqual(saved(), ['two', 'one']);
+  await send(first, 'more of one');
+  assert.deepEqual(saved(), ['one', 'two']);
+  second.elements.recents.children[0].querySelector('.recent-open').handlers.click();
+  assert.equal(second.elements.chat.children.length, 4, 'the newer copy of a chat replaces the older');
+  // A full store holds less than this page does: fewer chats, and those without their images.
+  const [newest] = JSON.parse(storage.get('splash-chats'));
+  newest.messages = newest.messages.slice(0, 2);
+  storage.set('splash-chats', JSON.stringify([newest]));
+  first.otherTabSaved();
+  assert.equal(first.elements.recents.children.length, 2);
+  first.elements.recents.children[0].querySelector('.recent-open').handlers.click();
+  assert.equal(first.elements.chat.children.length, 4, 'an equally new copy does not replace this page\'s');
+  // A deleted chat goes from the other tab, which has it open, so that no save there brings it back.
+  first.elements.recents.children[0].querySelector('.recent-delete').handlers.click();
+  assert.equal(second.elements.chat.children[0].id, 'empty');
+  await send(second, 'three');
+  assert.deepEqual(saved(), ['three', 'two']);
+})().catch(error => { console.error(error); process.exitCode = 1; });
+""")
+
     def test_enter_preserves_composition_and_shift_but_sends_normal_input(self):
         self.run_chat(r"""
 for (const [name, overrides, shouldSend] of [
@@ -710,6 +750,44 @@ for (const [name, overrides, shouldSend] of [
 })().catch(error => { console.error(error); process.exitCode = 1; });
 """)
 
+    def test_a_reply_that_is_stopped_or_breaks_off_keeps_its_text(self):
+        self.run_chat(r"""
+(async () => {
+  const event = delta => Buffer.from(`data: ${JSON.stringify({choices: [{delta}]})}\n\n`);
+  const footer = chat => chat.elements.chat.children.at(-1).querySelector('.stats').textContent;
+  for (const [ending, note] of [['stop', 'Stopped'], ['error', 'Broken']]) {
+    for (const [delta, kept] of [[{content: 'half'}, true], [{reasoning_content: 'hm'}, false]]) {
+      const storage = new Map();
+      const chat = createChat(storage);
+      setText(chat, 'question');
+      submit(chat);
+      const reads = [Promise.resolve({value: event(delta)})];
+      let breakOff;
+      reads.push(new Promise((resolve, reject) => { breakOff = reject; }));
+      chat.requests[0].resolve({ok: true, body: {getReader: () => ({read: () => reads.shift()})}});
+      await flush();
+      breakOff(Object.assign(new Error('Broken'), {name: ending === 'stop' ? 'AbortError' : 'Error'}));
+      await flush();
+      const name = `${ending}, ${Object.keys(delta)[0]}`;
+      const saved = JSON.parse(storage.get('splash-chats') ?? '[]');
+      assert.deepEqual(saved.map(chat => chat.messages.map(message => message.content)),
+        kept ? [['question', 'half']] : [], name);
+      assert.equal(chat.elements.input.value, kept ? '' : 'question', name);
+      assert.equal(chat.elements.chat.children.filter(box => box.classList.contains('error')).length,
+        Number(!kept && ending === 'error'), name);
+      if (!kept) continue;
+      assert.equal(footer(chat), note, name);
+      const fresh = createChat(storage);
+      fresh.elements.recents.children[0].querySelector('.recent-open').handlers.click();
+      assert.equal(footer(fresh), note, 'a reloaded page still says that the reply is not whole');
+      setText(fresh, 'next');
+      submit(fresh);
+      assert.equal('note' in fresh.requests[0].body.messages[1], false, 'the model is not sent the note');
+    }
+  }
+})().catch(error => { console.error(error); process.exitCode = 1; });
+""")
+
     def test_chunks_without_text_neither_render_nor_scroll(self):
         self.run_chat(r"""
 (async () => {
@@ -786,13 +864,15 @@ for (const [name, overrides, shouldSend] of [
     'a fence still streaming shows its code as it is');
   await chunk({content: '\n```\n\n```unknown-lang\n<b>literal</b>\n```\n\n' +
     '<img src=x onerror=alert(1)>\n\n[bad](javascript:alert(1))\n\n[app](x-app:open)\n\n[good](https://example.com)\n\n' +
-    '![x](https://example.com/a.png)'});
+    '![x](https://example.com/a.png)\n\n![](https://example.com/b.png)'});
   assert.match(content.innerHTML, /hljs-keyword/, 'a closed fence is highlighted');
   assert.match(content.innerHTML, /&lt;b&gt;literal&lt;\/b&gt;/);
   assert.doesNotMatch(content.innerHTML, /href="(javascript|x-app):/, 'only web and mail links are links');
   assert.match(content.innerHTML, /<p>app<\/p>/, 'another link keeps its text');
   assert.doesNotMatch(content.innerHTML, /<img/, 'a reply must not load images');
   assert.match(content.innerHTML, /<p><a href="https:\/\/example.com\/a.png"[^>]*>x<\/a><\/p>/, 'an image is a link to it');
+  assert.match(content.innerHTML, /<p><a href="https:\/\/example.com\/b.png"[^>]*>https:\/\/example.com\/b.png<\/a><\/p>/,
+    'an image without a text shows its address');
   assert.match(content.innerHTML, /href="https:\/\/example.com" target="_blank" rel="noopener noreferrer"/,
     'a link must open in a new tab');
   const reasoning = '**thinking**\n\n```python\ndef think():\n    return 1\n```';
@@ -810,9 +890,7 @@ for (const [name, overrides, shouldSend] of [
 """)
 
     def test_a_streaming_reply_highlights_each_closed_fence_once(self):
-        # A reply renders again for each piece of it that streams, and
-        # highlighting is quadratic in one long word in several languages.
-        # Each piece highlighted every fence again, the open one too.
+        # Highlighting is quadratic in one long word in several languages.
         self.run_chat(r"""
 (async () => {
   const storage = new Map();
@@ -846,19 +924,16 @@ for (const [name, overrides, shouldSend] of [
   await flush();
   deliver({done: true});
   await flush();
-  assert.match(content.innerHTML, /hljs-built_in">print/, 'the reply highlights a fence it left open once it ends');
+  const rendered = chat.elements.chat.children.at(-1).querySelector('.content').innerHTML;
+  assert.match(rendered, /hljs-built_in">print/, 'the reply highlights a fence it left open once it ends');
   assert.deepEqual(highlighted, ['echo hi | wc -c\n', 'print(1)'], 'each closed fence is highlighted once');
-  const rendered = content.innerHTML;
   chat.elements.recents.children[0].querySelector('.recent-open').handlers.click();
   assert.equal(chat.elements.chat.children.at(-1).querySelector('.content').innerHTML, rendered);
 })().catch(error => { console.error(error); process.exitCode = 1; });
 """)
 
     def test_a_long_run_of_blank_lines_before_more_text_renders_at_once(self):
-        # The blank lines around a reply are trimmed for each piece of it that
-        # streams. A pattern anchored at the end, tried at each of these line
-        # breaks, took over a minute for each piece after them, past
-        # run_chat's timeout.
+        # A pattern anchored at the end is quadratic in the line breaks.
         self.run_chat(r"""
 (async () => {
   const chat = createChat();
@@ -1219,9 +1294,7 @@ assert.deepEqual(chat.requests[0].body.messages, [{role:'user', content:'new pro
 
 class ChatPageTest(HarnessTestCase):
     def test_a_proxy_can_serve_the_page_under_a_path(self):
-        # A proxy that serves the server under a path strips the path from what
-        # it forwards, so every URL the page names must resolve under that path
-        # to a route the server serves.
+        # The proxy strips the path, so every URL the page names must resolve under it.
         harness = self.harness(FakeRuntime())
         page = harness.request("GET", "/")[2].decode()
         calls = re.findall(r"fetch\((['\"`])(.*?)\1", page)

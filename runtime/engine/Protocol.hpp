@@ -13,23 +13,19 @@
 #include <variant>
 #include <vector>
 
-// The engine decodes client frames and encodes engine events;
-// server/protocol.py does the reverse. dev/tests/engine/protocol_golden.txt
-// pins the bytes both sides agree on.
+// server/protocol.py does the reverse; both must agree on every byte.
 namespace splash::protocol {
 
-inline constexpr uint16_t kProtocolVersion = 20;
+inline constexpr uint16_t kProtocolVersion = 21;
 // A frame is its header, the magic "SPLH", the u16 protocol version, the
 // u16 FrameType and the u64 payload length, then the payload.
 inline constexpr size_t kFrameHeaderBytes = 16;
-inline constexpr uint32_t kStatusSchemaVersion = 8;
-// A frame carries at most one image's pixels (ImagePixelsFrame), which the
-// protocol's patch limit bounds far below this.
+inline constexpr uint32_t kStatusSchemaVersion = 9;
+// The largest payload is one image's pixels, which stay far below this.
 inline constexpr uint64_t kAbsoluteMaxFramePayloadBytes =
     256ULL * 1024 * 1024;
 
-// Every integer, including binary prompt/token words, is little-endian on the
-// wire.
+// Every integer is little-endian on the wire, prompt and token words included.
 enum class FrameType : uint16_t {
   Request = 0x0001,
   Cancel = 0x0002,
@@ -53,13 +49,12 @@ enum class FrameType : uint16_t {
   PixelsRequest = 0x010B,
 };
 
-// Request errors reject one request while preserving the stream.  An
-// engine-unhealthy error asks the supervisor to replace the engine.  A
-// protocol-fatal error means framing is no longer trusted, or a client frame
-// failed without naming its request, so the stream must close.
 enum class FailureClass : uint8_t {
+  // Rejects one request; the stream goes on.
   RequestError = 1,
+  // The supervisor must replace the engine.
   EngineUnhealthy = 2,
+  // Framing is no longer trusted, or a client frame failed without naming its request: the stream must close.
   ProtocolFatal = 3,
 };
 
@@ -106,8 +101,7 @@ template <typename T> struct ProtocolResult {
   }
 };
 
-// Valid as validateLimits checks them: NativeRuntime checks its limits once,
-// and the codec and the frame parser rely on that.
+// Must pass validateLimits before use: the codec and the frame parser do not check them again.
 struct ProtocolLimits {
   uint64_t maxFramePayloadBytes = kAbsoluteMaxFramePayloadBytes;
   uint64_t maxStatusJsonBytes = 32ULL * 1024 * 1024;
@@ -117,11 +111,10 @@ struct ProtocolLimits {
   uint32_t maxTokenBatch = 4096;
   uint32_t maxSimulationTokens = 32;
   uint32_t maxMaskWords = 1U << 20;
-  uint32_t maxImageSpans = 1024; // server/protocol.py's MAX_IMAGE_SPANS; checked, sizes nothing
+  uint32_t maxImageSpans = 1024; // must equal server/protocol.py's MAX_IMAGE_SPANS
   bool imageRowSeparators = false;
-  uint32_t imagePatchPixels = ops::kImagePatchPixels; // the side of a grid's patch (ImageSpan)
-  // The pool of a span of two frames, a video's group (ImageSpan::pool), the
-  // served tower's (ModelCapabilities::videoPool); 0 refuses such spans.
+  uint32_t imagePatchPixels = ops::kImagePatchPixels; // the side of a grid's patch
+  // The pool the served tower gives a span of two frames; 0 refuses such spans.
   uint32_t videoPool = 0;
 };
 
@@ -148,32 +141,24 @@ validateLimits(const ProtocolLimits &limits);
 //      without a budget
 //  114 u32 headTokens
 //  118 u32 thinking start token count, zero without a self-opening budget
+//  122 callOpening: u32 tag, 4 u32 mark
 // then the prompt tokens, the 40-byte image spans (u32 offset, tokens, grid
 // height and width in patches, content height and width in pixels, u64 digest
 // low and high halves), the score tokens, the thinking end tokens, the
 // thinking start tokens and, with kSpanFramesFlag, a u32 frame count for each
-// image span (ImageSpan::frames; without it, each span holds one frame). A
-// request carries no pixels: the engine asks for the pixels of the images its
-// start encodes (PixelsRequestEvent), which the client sends one image a
-// frame (ImagePixelsFrame), a video group's two frames in one.
-inline constexpr uint64_t kRequestFixedBytes = 122;
+// image span, which holds one frame without it.
+inline constexpr uint64_t kRequestFixedBytes = 142;
 inline constexpr uint32_t kNoThinkingBudget = 0xFFFFFFFFU;
-// A thinking budget's end holds 1 to kMaximumThinkingEndTokens tokens, and
-// its start, where the model opens its thinking itself, at most
-// kMaximumThinkingStartTokens.
+// An end holds at least one token. Only a model that opens its thinking itself has a start.
 inline constexpr uint32_t kMaximumThinkingEndTokens = 64;
 inline constexpr uint32_t kMaximumThinkingStartTokens = 8;
-// A spent header budget's rows exclude its recipient after the header's
-// tokens before it, the start less its recipient and close: the most a start
-// holds fits the sampling kernel's context (SPLASH_EXCLUSION_CONTEXT_TOKENS,
-// ops::SamplingPolicy::excludedAfter), or a request would throw as it ran.
+// A spent budget excludes the recipient after these tokens, so they must fit the sampling kernel's context.
 static_assert(kMaximumThinkingStartTokens - 2 <= SPLASH_EXCLUSION_CONTEXT_TOKENS);
 
-// The request flags word holds the RequestFlag bits and these two: one asks
-// for PromptProgressEvents while the prompt prefills, the other says that
-// the request ends with its image spans' frame counts. Bit 4 is left to the
-// RequestFlag bits.
+// These share the request flags word with the RequestFlag bits, to which bit 4 is left.
+// Asks for PromptProgressEvents.
 inline constexpr uint32_t kReturnProgressFlag = 1U << 1;
+// The request ends with its image spans' frame counts.
 inline constexpr uint32_t kSpanFramesFlag = 1U << 5;
 static_assert(!((kReturnProgressFlag | kSpanFramesFlag) & kRequestFlagBits));
 
@@ -181,38 +166,29 @@ struct RequestFrame {
   uint64_t requestId = 0;
   engine::RequestPriority priority = engine::RequestPriority::Normal;
 
-  // absoluteDeadlineUnixMicros is wall-clock UTC. remainingDeadlineMicros
-  // is the sender's remaining budget at serialization time.  Admission
-  // should honor the earlier of the two after accounting for transit time.
+  // Wall-clock UTC, and what the sender had left of it; admission honors the earlier.
   uint64_t absoluteDeadlineUnixMicros = 0;
   uint64_t remainingDeadlineMicros = 0;
 
   uint32_t logicalMaxOutputTokens = 0;
   std::vector<uint32_t> promptTokens;
-  // Sorted, non-overlapping image spans, empty for text-only requests; their
-  // pixels follow as the engine asks for them (ImagePixelsFrame).
+  // Sorted and non-overlapping. Their pixels follow when the engine asks for them.
   std::vector<ImageSpan> imageSpans;
-  // The defaults are greedy selection with nothing changing the logits,
-  // which score requests require (seed aside).
+  // Score requests require the defaults, seed aside.
   SamplingParameters sampling;
   ConstraintMode constraint = ConstraintMode::None;
-  // Empty selects ordinary generation. Nonempty selects score-only mode:
-  // 2..255 distinct token ids, logicalMaxOutputTokens must be zero, and the
-  // request must be text-only, unconstrained, and greedy.
+  // Score-only mode: 2..255 distinct ids, no output tokens, text-only, unconstrained and greedy.
   std::vector<uint32_t> scoreTokens{};
-  // Trailing prompt tokens of the chat template's generation prompt; zero
-  // when unknown. It must leave at least one prompt token.
+  // Trailing prompt tokens of the chat template's generation prompt, fewer than the prompt's; zero when unknown.
   uint32_t generationPromptTokens = 0;
-  // Where the prompt's head (a system prompt and tools) ends; zero
-  // without one. It must leave at least one prompt token.
+  // Where the prompt's head (a system prompt and tools) ends, before the prompt's end; zero without one.
   uint32_t headTokens = 0;
+  engine::CallOpening callOpening;
   // RequestFlag bits and kReturnProgressFlag.
   uint32_t flags = 0;
   // The request's cache_salt as the server hashed it; zero without one.
   engine::CacheSalt cacheSalt;
-  // Only a request whose thinking a budget caps has one, whether the
-  // generation prompt opened it or the model opens it itself; a score
-  // request never does.
+  // Only where a budget caps the thinking; never on a score request.
   std::optional<ThinkingBudget> thinkingBudget;
 
   bool operator==(const RequestFrame &) const = default;
@@ -230,7 +206,7 @@ struct RequestFrame {
 //   ImagePixels    u64 requestId, u32 span index, the image's pixels
 //   Ready          u32 maxConcurrentRequests, u32 maxContextTokens, u8 vision,
 //                  u32 vocabularySize, u32 maskRows, u32 stop token count,
-//                  u32 stop tokens
+//                  u32 stop tokens, the replies file's path
 //   Start          u64 requestId, u32 lane, u32 matchedPromptTokens,
 //                  u32 prefixTokens, u8 stateSource, u8 lostState, u8 reuseEnd,
 //                  u32 reuseEndTokens
@@ -261,8 +237,7 @@ struct MaskResponseFrame {
   uint64_t requestId = 0;
   uint64_t maskRequestId = 0;
   std::vector<uint32_t> maskWords;
-  // Pairs of a mask row and a token the grammar forces after the row's
-  // path, the rows ascending and each row's tokens in order.
+  // Pairs of a mask row and a token forced after its path, the rows ascending and each row's tokens in order.
   std::vector<uint32_t> forcedTokens;
 
   bool operator==(const MaskResponseFrame &) const = default;
@@ -274,29 +249,21 @@ struct StatusRequestFrame {
   bool operator==(const StatusRequestFrame &) const = default;
 };
 
-// Asks the engine to give its weights back now, as the idle release does, when
-// it holds no request and restores none, with the idle release on or off. The
-// answer is a StatusJson with the same correlationId, whose `weights` section
-// says whether the weights are released: `released` and not `restoring`.
+// Gives the weights back if the engine holds no request; the answering StatusJson's `weights` says so.
 struct ReleaseRequestFrame {
   uint64_t correlationId = 0;
 
   bool operator==(const ReleaseRequestFrame &) const = default;
 };
 
-// The client matched a stop condition: the engine finishes the request as
-// Stop, a completion, or cancels it before its first token. The Done event
-// still ends the request.
+// Finishes the request as Stop, or cancels it before its first token. A Done event still follows.
 struct StopFrame {
   uint64_t requestId = 0;
 
   bool operator==(const StopFrame &) const = default;
 };
 
-// Sets the share of the time the engine keeps the GPU at work, in percent,
-// engine::kLeastGpuSharePercent to 100 (engine::Engine::setGpuShare), as
-// serve-native's --gpu-share does at Ready. The answer is a StatusJson with
-// the same correlationId, whose `gpu_share` section reports the share.
+// Percent of the time the GPU works, from kLeastGpuSharePercent. Answered by a StatusJson.
 struct GpuShareFrame {
   uint64_t correlationId = 0;
   uint32_t percent = 100;
@@ -304,9 +271,7 @@ struct GpuShareFrame {
   bool operator==(const GpuShareFrame &) const = default;
 };
 
-// The prepared uint8 RGB pixels of the image of a request's span, its grid's
-// patches of imagePatchPixels a side (ImageSpan::pixelBytes), each of its
-// frames' back to back, which the engine asked for (PixelsRequestEvent).
+// The uint8 RGB pixels the engine asked for, of one span's grid of imagePatchPixels patches, its frames back to back.
 struct ImagePixelsFrame {
   uint64_t requestId = 0;
   uint32_t span = 0;
@@ -315,12 +280,9 @@ struct ImagePixelsFrame {
   bool operator==(const ImagePixelsFrame &) const = default;
 };
 
-// Sent before Ready once the engine holds its weights, as its warm-up begins and
-// as each step ends (ServingRuntime::requireWarmup): on the first start after an
-// update the warm-up also prepares the GPU's programs, and the 27B's start then
-// took 56 s on a 48 GB M5 Pro.
+// Sent before Ready, as the warm-up begins and as each of its steps ends.
 struct WarmingEvent {
-  // The steps done, those memory kept from running among them, of all.
+  // Counts the steps that memory kept from running too.
   uint32_t stepsDone = 0;
   uint32_t steps = 0;
 
@@ -329,19 +291,17 @@ struct WarmingEvent {
 
 struct ReadyEvent {
   uint32_t maxConcurrentRequests = 0;
-  // The context this start serves: the one asked for, or what its plan holds;
-  // a relaunch may serve less than the first engine did.
+  // The context this start serves, which can be less than was asked for or than an earlier start served.
   uint32_t maxContextTokens = 0;
-  // Requests may carry image spans. A model serving without vision rejects
-  // each image request with a request error.
+  // Without vision each request with an image span is rejected with a request error.
   bool vision = false;
-  // The target's logit rows a token mask covers, and the tokens that end
-  // generation (its layout's vocabularySize and stopTokens).
+  // The tokens a mask covers, and those that end generation.
   uint32_t vocabularySize = 0;
   std::vector<uint32_t> stopTokens{};
-  // The rows of one mask request: before the anchor and after each of a
-  // verify block's rows (ProtocolLimits::maxSimulationTokens + 1).
+  // The rows of one mask request: one before the anchor and one after each row of a verify block.
   uint32_t maskRows = 0;
+  // Where the server keeps its replies' tokens for this engine's persistent cache; empty without one.
+  std::string repliesFile{};
 
   bool operator==(const ReadyEvent &) const = default;
 };
@@ -349,7 +309,6 @@ struct ReadyEvent {
 struct StartEvent {
   uint64_t requestId = 0;
   uint32_t lane = 0;
-  // What the request found in the cache (engine::StartFound).
   uint32_t matchedPromptTokens = 0;
   uint32_t prefixTokens = 0;
   engine::StateSource stateSource = engine::StateSource::None;
@@ -384,16 +343,11 @@ struct MaskRequestEvent {
   // Each token's parent among them, kNoMaskParent for the first.
   std::vector<uint32_t> parents;
 
-  // Rows describe the constraint state before the first simulated token and
-  // after each token's path. Empty input is the initial-anchor request (one
-  // row); verification passes its block's tree and requires len + 1 rows.
+  // For the state before the first token and after each token's path, one more than the tokens.
   bool operator==(const MaskRequestEvent &) const = default;
 };
 
-// The engine asks for the pixels of a request's images, by their spans' index
-// in its request, ascending: those its start or resume encodes, past the
-// prefix it restores, which it does not hold. It starts once each is there
-// (ImagePixelsFrame).
+// Asks for the images' pixels the engine lacks, by span index, ascending. The request starts once all are there.
 struct PixelsRequestEvent {
   uint64_t requestId = 0;
   std::vector<uint32_t> spans;
@@ -409,18 +363,13 @@ struct DoneEvent {
   uint64_t prefillMicros = 0;
   uint64_t decodeMicros = 0;
   uint64_t wallMicros = 0;
-  // Raw final-prompt-position logits at the request's scoreTokens, in
-  // requested order. Empty for generation and for cancelled/failed scoring.
+  // Raw logits at the request's scoreTokens, in their order. Empty for generation and for cancelled or failed scoring.
   std::vector<float> optionLogits{};
-  // Tokens whose KV the request read from cached blocks another request
-  // computed, past the cached prefix it started from
-  // (engine::EngineEventSink::completed).
+  // Tokens past the cached prefix whose K/V came from cached blocks that another request computed.
   uint32_t deduplicatedTokens = 0;
   // Its speculative decoding; zero without a draft and for scoring.
   engine::SpeculativeCounts speculation{};
-  // A Length end short of the request's logical maximum, at a bound of the
-  // engine's own: the SSD cache's quota, or memory a lone lane could not
-  // grow past (engine::EngineEventSink::completed).
+  // A Length end at a bound of the engine's own, short of the request's maximum.
   bool bounded = false;
 
   bool operator==(const DoneEvent &) const = default;
@@ -432,19 +381,15 @@ struct ErrorEvent {
   bool retryable = false;
   std::string code;
   std::string message;
-  // For a retryable request error, the seconds after which a retry may
-  // succeed, as when the SSD cache's write budget refills; 0 for at once.
+  // Seconds after which a retry of a retryable request error may succeed; 0 for at once.
   uint32_t retryAfterSeconds = 0;
-  // For a request that cannot fit even alone, what it lacked and the prompt
-  // tokens that fit (engine::CapacityShortfall); none otherwise.
+  // What a request that cannot fit even alone lacked, and the prompt tokens that fit; none otherwise.
   engine::CapacityShortfall capacity{};
 
   bool operator==(const ErrorEvent &) const = default;
 };
 
-// JSON is deliberately opaque to the transport: the document carries its
-// own schema_version, and the frame length carries the exact JSON byte count
-// (including whitespace) without line or C-string assumptions.
+// The transport does not look into the JSON, which carries its own schema_version.
 struct StatusJsonEvent {
   uint64_t correlationId = 0;
   std::string json;
@@ -452,13 +397,11 @@ struct StatusJsonEvent {
   bool operator==(const StatusJsonEvent &) const = default;
 };
 
-// Why a start failed, for the supervisor's restart decision and the app's
-// words (server/protocol.py StartFailureKind).
+// Why a start failed. The values must match server/protocol.py's StartFailureKind.
 enum class StartFailureKind : uint8_t {
-  // A defect, a start command that failed but not for want of GPU memory,
-  // or a failure the engine does not class.
+  // A defect, or a failure the engine does not class.
   Internal = 0,
-  // The host had too little free memory (RuntimeResourceFailure::HostCapacity).
+  // The host had too little free memory.
   HostMemory = 1,
   // Metal refused an allocation the budget allowed.
   DriverAllocation = 2,
@@ -468,28 +411,22 @@ enum class StartFailureKind : uint8_t {
   ContextBudget = 4,
   // A setting the engine refuses.
   Configuration = 5,
-  // The model's files, which the start cannot serve: a model root without
-  // them, or files the loader refuses.
+  // The model's files are missing, or the loader refuses them.
   Model = 6,
   // This Mac cannot run Splash.
   Device = 7,
-  // A start command failed for want of GPU memory
-  // (MTLCommandBufferErrorOutOfMemory): another process holds what the
-  // model's commands need; a retry would take it from that process.
+  // A start command failed for want of GPU memory that another process holds; a retry would take it from that process.
   CommandMemory = 8,
 };
 
-// What bounds a shortfall: the Metal budget this Mac gives, the one
-// --max-memory set, or the SSD cache's room for spilled KV.
+// The Metal budget this Mac gives, the one --max-memory set, or the SSD cache's room for spilled K/V.
 enum class ShortfallBound : uint8_t {
   DeviceMemory = 0,
   MaxMemory = 1,
   Disk = 2,
 };
 
-// What a start refused for want of memory or context needed against what it
-// had: MemoryBudget sets the bytes, ContextBudget the context its plan holds
-// (at least one token: a plan that holds none fails before the check).
+// MemoryBudget sets the bytes, ContextBudget the context the plan holds, then at least one token.
 struct StartShortfall {
   ShortfallBound bound = ShortfallBound::DeviceMemory;
   uint64_t requiredBytes = 0;
@@ -499,8 +436,7 @@ struct StartShortfall {
   bool operator==(const StartShortfall &) const = default;
 };
 
-// Sent in place of Ready by a start that fails (main.mm); the process then
-// exits.
+// Sent in place of Ready; the process then exits.
 struct StartFailedEvent {
   StartFailureKind kind = StartFailureKind::Internal;
   // All zero but for MemoryBudget and ContextBudget.
@@ -525,11 +461,10 @@ struct Frame {
   bool operator==(const Frame &) const = default;
 };
 
-// Takes the frame: an image's pixels stay in its payload's buffer.
+// Takes the frame, because an image's pixels stay in its payload's buffer.
 [[nodiscard]] ProtocolResult<ClientMessage>
 decodeFrame(Frame &&frame, const ProtocolLimits &limits);
-// The whole frame, header included. An event that breaks its rules is the
-// engine's defect: the issue is EngineUnhealthy.
+// The whole frame, header included. An invalid event is the engine's own defect, so its issue is EngineUnhealthy.
 [[nodiscard]] ProtocolResult<std::vector<uint8_t>>
 serializeEvent(const EngineEvent &event, const ProtocolLimits &limits);
 
@@ -539,11 +474,7 @@ struct ParseStep {
   std::optional<ProtocolIssue> issue;
 };
 
-// Incremental one-frame-at-a-time parser of client frames.  consume() stops
-// as soon as it yields one complete frame, so callers can process arbitrarily
-// long streams without retaining a batch of frames.  An event type is an
-// unknown frame type.  finish() must be called at EOF to turn a partial
-// header or payload into a protocol-fatal truncation.
+// consume() stops after one complete frame. Call finish() at EOF, or a partial frame goes unreported.
 class FrameParser {
 public:
   explicit FrameParser(ProtocolLimits limits);

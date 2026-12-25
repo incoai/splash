@@ -63,12 +63,15 @@ void unpackLatentBlocks(uint32_t format, const uint8_t *src, uint8_t *slot, cons
 // separate e8m0 scales[1]).
 void unpackGgmlMxfp4Matrix(const uint8_t *src, uint8_t *dstCodes, uint8_t *dstScales, uint64_t blockCount) noexcept;
 
+// The share of its slots that an automatic store keeps however short memory is.
+inline constexpr double kLatentExpertFloorShare = 0.85;
+
 struct LatentExpertStoreOptions final {
   // Total GPU memory cap for the expert cache (chunks + slot tables).
   uint64_t memoryBytes = 0;
   // Minimum floor bytes retained under pressure (0 -> floorShare of cap).
   uint64_t floorBytes = 0;
-  double floorShare = kExpertFloorShare;
+  double floorShare = kLatentExpertFloorShare;
   uint64_t elasticChunkBytes = kExpertElasticChunkBytes;
   uint64_t bufferBytes = 0;
   // Target MoE layers eligible for sequential prefill read-ahead (e.g. 28).
@@ -152,7 +155,7 @@ public:
             .floorBytes = s.liveBytes ? s.floorBytes : 0,
             .currentBytes = s.liveBytes,
             .capBytes = s.capBytes,
-            .releaseUnitBytes = s.releaseUnitBytes,
+            .releaseUnitBytes = s.releaseUnits.empty() ? 0 : s.releaseUnits.front(),
             .releaseUnits = s.releaseUnits,
             .growUnitBytes = s.growUnitBytes};
   }

@@ -58,15 +58,13 @@ std::vector<std::byte> pattern(uint64_t bytes, uint32_t seed) {
   return result;
 }
 
-// A page's bytes through the extent's host memory, in the order the tier
-// stores them.
+// In the order the tier stores them.
 std::vector<std::byte> contents(const kv::PageStorage &pages, uint32_t page) {
   std::vector<std::byte> bytes;
   for (const auto span : pages.spans(page)) bytes.insert(bytes.end(), span.begin(), span.end());
   return bytes;
 }
 
-// Writes a pattern to a page the same way and returns it.
 std::vector<std::byte> fill(const kv::PageStorage &pages, uint32_t page, uint32_t seed) {
   const auto bytes = pattern(pages.bytesPerPage(), seed);
   auto next = bytes.begin();
@@ -77,7 +75,7 @@ std::vector<std::byte> fill(const kv::PageStorage &pages, uint32_t page, uint32_
   return bytes;
 }
 
-// What a slot holds of a page: its bytes in slot order (kv::SlotFormat).
+// In slot order.
 std::vector<std::byte> payload(const kv::SlotFormat &format, const kv::PageStorage &pages, uint32_t page) {
   std::vector<std::byte> bytes;
   for (const auto span : format.transferSpans(pages, std::array<uint32_t, 1>{page}))
@@ -89,8 +87,7 @@ std::shared_ptr<SlotFile::Slot> fileSlot(const std::shared_ptr<engine::KvDiskSlo
   return static_cast<KvPageTier::DiskSlot &>(*slot).slots[0]->slot;
 }
 
-// The tier's slot file: its slots hold the format's payload, checksummed
-// by its segments when persistent.
+// Checksummed by its segments when persistent.
 std::shared_ptr<SlotFile> slotFile(const kv::SlotFormat &format, uint32_t slots) {
   const uint64_t bytes = SlotFile::slotBytesFor(format.payloadBytes());
   return std::make_shared<SlotFile>(bytes, std::make_shared<DiskBudget>(slots * bytes),
@@ -110,8 +107,7 @@ bool holdsPage(const std::vector<std::byte> &slot, const std::vector<std::byte> 
                      [](std::byte value) { return value == std::byte{0}; });
 }
 
-// Drives the tier the way the engine does: restores asked for go out
-// together, and polls retire what the worker and the readers did.
+// As the engine does: restores asked for go out together, and polls retire what the worker and readers did.
 void runUntilReady(KvPageTier &tier, KvTransfer &transfer) {
   tier.submitRestores();
   const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
@@ -123,8 +119,6 @@ void runUntilReady(KvPageTier &tier, KvTransfer &transfer) {
   throw std::runtime_error("KV transfer did not complete");
 }
 
-// Two pages in different extents go to disk and back byte for byte, their neighbours untouched, in
-// the layout's slot format.
 void roundTrip(metal::MetalBackend &backend, engine::MemoryGovernor &governor,
                const std::shared_ptr<model::SsdReaders> &readers, kv::Layout layout) {
   const uint32_t extent = layout.minimumExtentPages();
@@ -191,8 +185,7 @@ void roundTrip(metal::MetalBackend &backend, engine::MemoryGovernor &governor,
             << ": payload_bytes=" << format.payloadBytes() << " slot_bytes=" << slotBytes << '\n';
 }
 
-// A spillable slot holds one record per block and layer that one aligned read returns; an Index
-// restore reads the index alone.
+// One aligned read returns a block's record; an Index restore reads the index alone.
 void blockRecords(metal::MetalBackend &backend, engine::MemoryGovernor &governor,
                   const std::shared_ptr<model::SsdReaders> &readers, kv::Layout layout) {
   const uint32_t extent = layout.minimumExtentPages();
@@ -241,8 +234,7 @@ void blockRecords(metal::MetalBackend &backend, engine::MemoryGovernor &governor
             << " pitch=" << format.recordPitch() << '\n';
 }
 
-// Writes in flight are bounded in all and per class (reclaim always keeps a quarter); a failed
-// restore fails alone.
+// Reclaim always keeps a quarter of the writes in flight.
 void limits(metal::MetalBackend &backend, engine::MemoryGovernor &governor,
             const std::shared_ptr<model::SsdReaders> &readers, kv::Format format) {
   const kv::Layout layout{2, 2, 256, format};
@@ -293,8 +285,7 @@ void limits(metal::MetalBackend &backend, engine::MemoryGovernor &governor,
   std::cout << "transfer limit tests passed\n";
 }
 
-// A transfer that cannot be started leaves nothing behind: no room taken in
-// the tier and no IO the tier does not track.
+// No room taken in the tier and no IO the tier does not track.
 void allocationFailure(metal::MetalBackend &backend, engine::MemoryGovernor &governor,
                        const std::shared_ptr<model::SsdReaders> &readers, kv::Format format) {
   const kv::Layout layout{2, 2, 256, format};
@@ -330,8 +321,7 @@ void allocationFailure(metal::MetalBackend &backend, engine::MemoryGovernor &gov
         allocationFailureAfter = -1;
       } catch (const std::bad_alloc &) {
         allocationFailureAfter = -1;
-        // A restore whose batch could not start goes out with the next; a
-        // write or a restore that was never taken holds nothing.
+        // A restore whose batch could not start goes out with the next; a transfer that was never taken holds nothing.
         if (transfer) {
           runUntilReady(tier, *transfer);
           require(transfer->finish(), "a restore whose submission failed did not go out with the next");
@@ -353,8 +343,7 @@ void allocationFailure(metal::MetalBackend &backend, engine::MemoryGovernor &gov
   }
 }
 
-// Each demotion's slot counts against the write budget. The cache asks the budget before a write
-// (Cache::takesCacheWrites), the tier does not.
+// The cache asks the budget before a write (Cache::takesCacheWrites), the tier does not.
 void demotionsDrawOnTheWriteBudget(metal::MetalBackend &backend, engine::MemoryGovernor &governor,
                                  const std::shared_ptr<model::SsdReaders> &readers, kv::Format format) {
   const kv::Layout layout{2, 2, 256, format};
@@ -385,8 +374,7 @@ void demotionsDrawOnTheWriteBudget(metal::MetalBackend &backend, engine::MemoryG
   std::cout << "write budget tests passed\n";
 }
 
-// A write failing for a reason other than a full volume closes the file, and the tier then refuses
-// demotions without throwing.
+// The tier then refuses demotions without throwing.
 void closedFileRefusesDemotion(metal::MetalBackend &backend, engine::MemoryGovernor &governor,
                                const std::shared_ptr<model::SsdReaders> &readers, kv::Format format) {
   const kv::Layout layout{2, 2, 256, format};
@@ -405,9 +393,7 @@ void closedFileRefusesDemotion(metal::MetalBackend &backend, engine::MemoryGover
   runUntilReady(tier, *stored);
   require(stored->finish(), "the first demotion failed");
 
-  // The file is one slot long now, and that slot stays taken. The limit
-  // holds only until the failing write has landed, so nothing else of the
-  // process meets it.
+  // The file is one slot long and that slot stays taken. The limit holds only until the failing write has landed.
   rlimit original{};
   require(getrlimit(RLIMIT_FSIZE, &original) == 0, "file limit unavailable");
   rlimit limited = original;
@@ -424,8 +410,7 @@ void closedFileRefusesDemotion(metal::MetalBackend &backend, engine::MemoryGover
   std::cout << "closed file tests passed\n";
 }
 
-// The worker and readers move a page while a command writes the pages around it in the same extent;
-// each side sees its own bytes.
+// The worker and readers share an extent with a running command; each side sees its own bytes.
 void besideACommand(metal::MetalBackend &backend, engine::MemoryGovernor &governor,
                     const std::shared_ptr<model::SsdReaders> &readers, kv::Format format) {
   const kv::Layout layout{10, 2, 256, format}; // Qwen3.6-35B
@@ -442,8 +427,7 @@ void besideACommand(metal::MetalBackend &backend, engine::MemoryGovernor &govern
   const uint64_t data = layout.dataBytesPerLayerPage();
   const uint32_t words = static_cast<uint32_t>(data / sizeof(uint32_t));
 
-  // The GPU addresses of a page's key and value slabs in every layer. Page
-  // 0 starts its extent, so its entry is the extent's address.
+  // Page 0 starts its extent, so its entry is the extent's address.
   std::byte *const base = pages.spans(0).front().data();
   const uint64_t address = test::entryOf(
       pages, 0, test::sharedBuffer(backend, sizeof(SplashKvPage)));
@@ -457,8 +441,7 @@ void besideACommand(metal::MetalBackend &backend, engine::MemoryGovernor &govern
   for (uint32_t page = restored - neighbours; page <= restored + neighbours; ++page) {
     if (page != restored) slabs(page, around);
   }
-  // A table of slab addresses names the extent they are in as a page table
-  // of the extent's page does (kv::PageStorage::writeEntries).
+  // Names the extent the addresses are in, as kv::PageStorage::writeEntries does for a page table.
   const auto tableOf = [&](const std::vector<uint64_t> &entries) {
     metal::MetalBuffer table = test::sharedBuffer(backend, entries.size() * sizeof(uint64_t));
     pages.writeEntries(std::array<uint32_t, 1>{0}, 0, table);
@@ -468,8 +451,7 @@ void besideACommand(metal::MetalBackend &backend, engine::MemoryGovernor &govern
   const metal::MetalBuffer ownTable = tableOf(own), aroundTable = tableOf(around);
   metal::MetalBuffer mismatches = test::sharedBuffer(backend, sizeof(uint32_t));
   auto *mismatched = static_cast<uint32_t *>(mismatches.contents());
-  // Writes seed ^ (131071 * entry + word) to every word of every slab of a
-  // table, or counts the words that hold something else.
+  // Writes seed ^ (131071 * entry + word) to every word, or counts the words that hold something else.
   const auto write = [&](const metal::MetalBuffer &table, size_t entries, const uint32_t &seed) {
     return metal::ComputeDispatch{"addressed_write_u32", {{0, table}},
         {{1, &words, sizeof(words)}, {2, &seed, sizeof(seed)}},
@@ -481,8 +463,7 @@ void besideACommand(metal::MetalBackend &backend, engine::MemoryGovernor &govern
         {words / 256, entries, 1}, {256, 1, 1}};
   };
 
-  // Kernels write the page's slabs, the host its scales; the worker writes
-  // what both left in the extent.
+  // Kernels write the page's slabs and the host its scales; the worker stores both.
   const uint32_t ownSeed = 0x9e3779b9u;
   static_cast<void>(fill(pages, restored, 0x5ca1ab1eu));
   static_cast<void>(backend.submit(write(ownTable, own.size(), ownSeed)));
@@ -541,9 +522,7 @@ void besideACommand(metal::MetalBackend &backend, engine::MemoryGovernor &govern
             << rounds << " rounds of writes and checks\n";
 }
 
-// A tier goes away with transfers in flight only once the worker and readers are done with its
-// pages. A restore reads a copy that has landed (an unwritten one is refused, limits), so the
-// restores in flight read copies written before.
+// The restores in flight read copies written before, as an unwritten one is refused (limits).
 void teardown(metal::MetalBackend &backend, engine::MemoryGovernor &governor,
               const std::shared_ptr<model::SsdReaders> &readers, kv::Format format) {
   const kv::Layout layout{16, 4, 256, format}; // Qwen3.8-27B
@@ -594,9 +573,7 @@ std::vector<std::shared_ptr<SlotFile>> windowSlotFiles(const kv::SlotFormat &slo
   return files;
 }
 
-// The pool moves equal-sized pages, but each Muse window page holds up to four BF16 layers
-// where the base page holds thirteen Q4 layers. The last window page holds three. Copy the
-// whole block to another extent, then recover the window and base independently from disk.
+// A window page holds up to four BF16 layers where the base page of the same size holds thirteen Q4 layers.
 void mixedPageRoundTrip(metal::MetalBackend &backend, engine::MemoryGovernor &governor,
                         const std::shared_ptr<model::SsdReaders> &readers) {
   constexpr auto layout = kMuseQ4;
@@ -656,8 +633,7 @@ void mixedPageRoundTrip(metal::MetalBackend &backend, engine::MemoryGovernor &go
   complete(tier.restore(slot, kBase, std::span(block).first(1), {}));
   check(layout.components());
 
-  // Reach each moved layer through its new page table entry. The low bits of a
-  // direct address belong to the page, even when it is not 16 KiB aligned.
+  // The low bits of a direct address belong to the page, even when it is not 16 KiB aligned.
   std::array<uint32_t, layout.attentionLayers> keyPages{};
   for (uint32_t layer = 0; layer < keyPages.size(); ++layer)
     keyPages[layer] = block.at(layout.blockPage(layer));
@@ -682,12 +658,7 @@ void mixedPageRoundTrip(metal::MetalBackend &backend, engine::MemoryGovernor &go
   require(contents(pages, extent) == guard, "a GPU write reached a neighbouring page");
 }
 
-// A window part's read holds the unit pages it fills but not its block's base page
-// (engine::Cache::startUnitRead), whose extent a reclaim may release while the read is in flight. The
-// read then fails, or lands what it read if it found the base page's spans first; either way it writes
-// nothing but its unit page. A release before the read runs fails it; releases from the moment it
-// starts to past its landing race the reader's look-up of the base page's extent, which the storage's
-// lock orders (ThreadSanitizer, test-sanitizers-metal).
+// The window part's read owns the pages it fills, so that the base extent may go even before it starts.
 void windowReadBesideARelease(metal::MetalBackend &backend, engine::MemoryGovernor &governor,
                               const std::shared_ptr<model::SsdReaders> &readers, kv::Format format) {
   const kv::Layout layout{6, 2, 256, format, 0, false, 512, 0b010110};
@@ -716,34 +687,28 @@ void windowReadBesideARelease(metal::MetalBackend &backend, engine::MemoryGovern
   require(write->finish(), "the block's write failed");
 
   constexpr uint32_t rounds = 16;
-  uint32_t failed = 0;
   for (uint32_t round = 0; round < rounds; ++round) {
     if (!pages.isAllocated(block[0])) allocate(0);
-    const auto stale = fill(pages, block[1], 0x5bd1e995u + round);
+    static_cast<void>(fill(pages, block[1], 0x5bd1e995u + round));
     const auto before = fill(pages, extent, 0x68e31da4u + round);
     const auto after = fill(pages, extent + 2, 0x1b873593u + round);
     auto read = tier.restore(copy, window, block, {});
     require(read != nullptr, "the window read was refused");
-    // The first round releases the base page's extent before the read runs; the others after it
-    // starts, from at once to 65 ms later.
+    // The first round releases the base extent before the read runs; the others after it starts, from at once to 65 ms
+    // later.
     if (round) tier.submitRestores();
     if (round > 1) std::this_thread::sleep_for(std::chrono::microseconds(4 << (round - 2)));
     pages.releaseExtent(0);
     runUntilReady(tier, *read);
-    const bool landed = read->finish();
-    failed += !landed;
-    require(round || !landed, "a window read whose base page's extent went first landed");
-    require(contents(pages, block[1]) == (landed ? written : stale),
-            "a window read left its unit page holding neither its part nor what it held");
+    require(read->finish(), "a window read depended on a released base page");
+    require(contents(pages, block[1]) == written, "a window read restored the wrong payload");
     require(contents(pages, extent) == before && contents(pages, extent + 2) == after,
             "a window read wrote a page beside its unit page");
   }
-  std::cout << "window reads beside a release " << kv::formatName(format) << ": " << failed << " of " << rounds
-            << " failed\n";
+  std::cout << "window reads beside a release " << kv::formatName(format) << ": " << rounds << " passed\n";
 }
 
-// A persistent tier's slot comes back in the next process byte for byte; a slot changed after its
-// record fails its restore.
+// A slot changed after its record fails its restore.
 void persistentRoundTrip(metal::MetalBackend &backend, engine::MemoryGovernor &governor,
                          const std::shared_ptr<model::SsdReaders> &readers, kv::Layout layout) {
   const uint32_t extent = layout.minimumExtentPages();
@@ -777,11 +742,10 @@ void persistentRoundTrip(metal::MetalBackend &backend, engine::MemoryGovernor &g
       runUntilReady(tier, *demotion);
       require(demotion->finish(), "a demotion failed");
     }
-    require(file->synchronize({})->wait(), "the tier's file did not synchronize");
+    require(file->synchronize()->wait(), "the tier's file did not synchronize");
     file->seal();
   }
-  // The second page's slot changes after its record was written: in its
-  // last block's record for a spillable layout.
+  // In a spillable layout's last record.
   const uint32_t lastLayer = layout.attentionLayers - 1, lastBlock = kv::SlotFormat::kBlocksPerPage - 1;
   const uint64_t corrupted = format.version() ? format.recordRange(lastLayer, lastBlock).offset : 5;
   {
@@ -817,8 +781,7 @@ void persistentRoundTrip(metal::MetalBackend &backend, engine::MemoryGovernor &g
   std::filesystem::remove_all(directory, ignored);
 }
 
-// A persistent cache's namespace names its slot format, so dense, spillable and windowed builds never
-// adopt each other's slots.
+// Dense, spillable and windowed builds never adopt each other's slots.
 void namespaceNamesTheSlotFormat() {
   const model::ModelDescriptor model = model::makeModelDescriptor(
       "namespace-test", model::Qwen3_8Layout{}, test::qwen3_8Draft(), test::qwen3_8Vision(),
@@ -841,19 +804,14 @@ void namespaceNamesTheSlotFormat() {
     uniform.format = format;
     require(name(uniform, model.stateLayout) != mixedName, "a mixed cache shares a uniform cache's namespace");
   }
-  // What the stack's builds name these caches since every key goes through
-  // the reference implementation's RoPE frequencies (the cache's format 3),
-  // which renamed every family's caches once. From cached GDN states' int8
-  // codes (0d770e276) until then: 88a6a28cadb13dc02b99998aa48baa72.
+  // A changed name orphans users' caches, so these are pinned.
   const std::string denseName = name(dense, model.stateLayout);
-  require(denseName == "0b4ff9eaa3b883eed2a98ac9a4fc5b93",
+  require(denseName == "615aee96cea4ae32683cf4f7085586e4",
           "a dense layout's cache namespace changed to " + denseName + ": its caches would be emptied");
   require(name(flashNext, model.stateLayout) != "06d3cbb9e548c52d3d582ff9e5d16453" &&
               name(flashNextBf16, model.stateLayout) != "80a5feae1f55cd1b06749217aedfdae3",
           "a spillable layout's namespace did not change with its slots' format");
-  // A cached state in the running format (--cached-states exact) names its
-  // caches apart from the codes' and by its format, so neither mode reads the
-  // other's states; the codes' name is the same whatever the running format.
+  // Neither --cached-states mode reads the other's states; the codes' name does not depend on the running format.
   model::CompositeStateLayout exact = model.stateLayout, exactBf16 = model.stateLayout, codesBf16 = model.stateLayout;
   exact.target.cachedCodes = exactBf16.target.cachedCodes = false;
   exactBf16.target.format = codesBf16.target.format = ops::GdnStateFormat::BFloat16;
@@ -876,8 +834,7 @@ void run(const std::string &metallib) {
     roundTrip(backend, governor, readers, kv::Layout{16, 4, 256, format}); // Qwen3.8-27B
     persistentRoundTrip(backend, governor, readers, kv::Layout{10, 2, 256, format});
     persistentRoundTrip(backend, governor, readers, kv::Layout{16, 4, 256, format});
-    // Qwen3.8-Flash-Next's token-major values and QSA index: its slots hold
-    // the index, then one record per block of each layer.
+    // Its slots hold the index, then one record per block of each layer.
     const kv::Layout flashNext{12, 2, 256, format, 128, true, 0, 0, kv::Reads::SelectedBlocks};
     roundTrip(backend, governor, readers, flashNext);
     blockRecords(backend, governor, readers, flashNext);
@@ -890,8 +847,7 @@ void run(const std::string &metallib) {
     teardown(backend, governor, readers, format);
     windowReadBesideARelease(backend, governor, readers, format);
   }
-  // Qwen4-35B-A3B's NVFP4 pages (kv::Format::Nvfp4): records of its blocks'
-  // codes and scales beside the index.
+  // Records of codes and scales beside the index.
   const kv::Layout qwen4{10, 2, 256, kv::Format::Nvfp4, 128, true, 0, 0, kv::Reads::SelectedBlocks};
   roundTrip(backend, governor, readers, qwen4);
   blockRecords(backend, governor, readers, qwen4);

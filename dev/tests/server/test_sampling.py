@@ -36,9 +36,7 @@ GENERATION_APIS = {
 
 class SamplingTests(HarnessTestCase):
     def test_sampling_fields_reach_the_engine_and_are_validated_per_field(self):
-        """Every generation API takes the same sampling fields, Messages too,
-        which Anthropic defines three of, and refuses a value out of range
-        with the same 400, before the engine sees the request."""
+        """Messages too, of which Anthropic defines three."""
         runtime = FakeRuntime()
         harness = self.harness(runtime)
         for api, (path, body) in GENERATION_APIS.items():
@@ -192,10 +190,7 @@ class SamplingTests(HarnessTestCase):
         )
 
     def test_every_generation_api_takes_chats_generation_fields(self):
-        """Each of Chat's sampling and scheduling fields reaches the engine's
-        request from every generation API, and a bad value of each is
-        refused alike: none is dropped, as Messages dropped the penalties and
-        min_p, which Anthropic does not define."""
+        """None is dropped, those Anthropic does not define included."""
         runtime = FakeRuntime()
         harness = self.harness(runtime)
         # A value apart from its default for every field.
@@ -300,7 +295,7 @@ class SamplingTests(HarnessTestCase):
         # A default a request could not send would refuse every request that
         # leaves the field out, blaming the client.
         tokenizer = FakeTokenizer()
-        for defaults in ({"top_p": 0}, {"top_k": 1.5}, {"seed": 1}):
+        for defaults in ({"top_p": 0}, {"top_k": 1.5}):
             with self.subTest(defaults=defaults):
                 with self.assertRaisesRegex(ValueError, "invalid sampling default"):
                     make_frontend(
@@ -386,10 +381,7 @@ class SamplingTests(HarnessTestCase):
         self.assertEqual(sampling.temperature, 0.2)
 
     def test_thinking_off_samples_as_thinking_on(self):
-        """A request that turns thinking off gets its family's sampling, the
-        one a request that thinks gets, through every API and every way it
-        turns thinking off: Splash keeps no sampling of its own for answers
-        without thinking, for 122B's temperature 0.6 as for Qwen's 1.0."""
+        """Through every API and every way it turns thinking off."""
         cases = (
             ("/v1/chat/completions", chat_body(), None),
             ("/v1/chat/completions", chat_body(reasoning_effort="high"), True),

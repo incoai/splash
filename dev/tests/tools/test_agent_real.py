@@ -415,9 +415,8 @@ class AgentRunnerTests(unittest.TestCase):
                 self.assertEqual(runner.session, "pi-session")
 
     def test_phase_requires_prefix_reuse_across_requests(self):
-        # Requests after a phase's first resend the conversation: with no
-        # prompt token reused, its replay points stopped working. Evicting a
-        # replay point an unfinished request holds is recorded, not gated.
+        # Evicting a replay point that an unfinished request holds is recorded, not
+        # gated.
         for completed, reused, evictions, error in (
             (3, 0, 0, "phase reused no cached prompt tokens across 3 requests"),
             (3, 64, 0, None),
@@ -517,9 +516,8 @@ class AgentRunnerTests(unittest.TestCase):
                 self.assertEqual(waves.call_args_list[0].kwargs, {"may_compact": True})
 
     def test_hermes_runs_in_its_own_profile_of_the_developers_root(self):
-        # A root of its own would be the bug the launcher avoids: Hermes would
-        # install its tools there and point the developer's hermes command at
-        # them. The run's profile moves into the run's folder afterwards.
+        # In a root of its own Hermes would install its tools and point the developer's
+        # command at them.
         for existed in (False, True):
             with (
                 self.subTest(profiles_existed=existed),
@@ -692,8 +690,7 @@ class AgentRunnerTests(unittest.TestCase):
         )
 
     def test_opencode_shell_commands_count_in_both_major_versions(self):
-        # A user turn with one tool call, as OpenCode 1.x and 2.0.18 export
-        # it: 2.x names its bash tool shell and keeps an assistant's parts in
+        # OpenCode 2.x names its bash tool shell and keeps an assistant's parts in
         # content.
         def v1(state):
             return [
@@ -876,9 +873,8 @@ class AgentRunnerTests(unittest.TestCase):
                         self.assertEqual(argv[1:], expected)
 
     def test_opencode_runs_as_splash_launches_it(self):
-        # OpenCode 2 reaches the inline configuration only through a private
-        # server, whose flag follows the subcommand; a background service
-        # would outlive the run. Version 1 rejects the flag.
+        # OpenCode 2 reaches the inline configuration only through a private server;
+        # version 1 rejects the flag.
         for version, run in (
             (2, ["run", "--format", "json", "--standalone"]),
             (1, ["run", "--format", "json"]),

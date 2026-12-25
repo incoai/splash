@@ -44,7 +44,7 @@ code {
 /* Lists: markers in a column as wide as the widest, so that the items' text lines up. */
 ul, ol {
   display: grid;
-  grid-template-columns: auto 1fr;
+  grid-template-columns: auto minmax(0, 1fr);
   column-gap: 8px;
   row-gap: 8px;
   padding: 0 0 0 4px;
