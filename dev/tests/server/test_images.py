@@ -173,6 +173,15 @@ class PrepareTest(unittest.TestCase):
         with self.assertRaises(images.ImageError):
             images.prepare(b"not an image", images.MAX_PIXELS)
 
+    def test_a_damaged_image_is_refused_not_shown_in_part(self):
+        payload = bytearray(png_bytes(64, 64))
+        # A deflate block of the reserved type, which no inflater reads.
+        payload[payload.index(b"IDAT") + 6] = 0x07
+        for prepare in (images.prepare, images.prepare_muse, images.prepare_inkling):
+            with self.subTest(prepare=prepare.__name__):
+                with self.assertRaisesRegex(images.ImageError, images.UNPROCESSABLE):
+                    prepare(bytes(payload))
+
     def test_source_limit_and_aspect_ratio_are_checked_before_decode(self):
         from PIL import Image
 
