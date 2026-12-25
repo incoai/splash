@@ -48,6 +48,8 @@ using metal::MetalBuffer;
 using ops::TextMatrix;
 
 constexpr std::string_view kLayers = "M-M-M*EMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEM*EMEM-M-";
+constexpr auto kEmbeddedPredictor = "blk.40.nextn.eh_proj.weight";
+constexpr auto kPredictorFile = "predictor/mtp.gguf";
 
 struct Delta final {
   TextMatrix input, output;
@@ -869,8 +871,7 @@ public:
 
   Weights load(bool *hasPredictorOut = nullptr, bool skipPredictor = false) {
     checkGgufMetadata(target_);
-    const GgufFile *predFile =
-        skipPredictor ? nullptr : (target_.find("blk.40.nextn.eh_proj.weight") ? &target_ : mtp_);
+    const GgufFile *predFile = skipPredictor ? nullptr : (target_.find(kEmbeddedPredictor) ? &target_ : mtp_);
     const bool hasPred = predFile != nullptr;
     if (hasPredictorOut) *hasPredictorOut = hasPred;
 
@@ -1695,15 +1696,17 @@ bool NemoChonk::isResidentRoot(const std::filesystem::path &root) {
   }
 }
 
-bool NemoChonk::trunkIsQ8(const std::filesystem::path &directory) {
+NemoLayout NemoChonk::weightLayout(const std::filesystem::path &directory) {
   std::error_code error;
-  if (std::filesystem::is_regular_file(directory / "params.json", error)) return false;
+  if (std::filesystem::is_regular_file(directory / "params.json", error)) return {};
   try {
     const OpenGguf headers(findTargetGgufs(directory), SourceContents::Headers);
     const GgufTensor *t = headers.file().find("blk.0.ffn_up.weight");
-    return t != nullptr && t->type == ggml::kQ8_0;
+    return {.q8Trunk = t && t->type == ggml::kQ8_0,
+            .hasPredictor = headers.file().find(kEmbeddedPredictor) ||
+                            std::filesystem::is_regular_file(directory.parent_path() / kPredictorFile, error)};
   } catch (...) {
-    return false;
+    return {};
   }
 }
 
@@ -1720,7 +1723,7 @@ void NemoChonk::inspectGguf(const std::filesystem::path &targetHeaders, bool vis
   const OpenGguf target(findTargetGgufs(targetHeaders), SourceContents::Headers);
   std::unique_ptr<OpenGguf> mtp;
   std::error_code error;
-  const auto mtpPath = targetHeaders.parent_path() / "predictor/mtp.gguf";
+  const auto mtpPath = targetHeaders.parent_path() / kPredictorFile;
   if (std::filesystem::is_regular_file(mtpPath, error))
     mtp = std::make_unique<OpenGguf>(std::vector<std::filesystem::path>{mtpPath}, SourceContents::Headers);
   GgufLoader loader(target.file(), mtp ? &mtp->file() : nullptr, nullptr);
@@ -1771,11 +1774,12 @@ uint64_t NemoChonk::nonExpertBytes(uint32_t context, uint32_t lanes, NemoLayout 
       (externalDraft && capturedRows > chunkRows)
           ? uint64_t{capturedRows - chunkRows} * uint64_t{draftTapLayers.size()} * WIDE_WIDTH * 2u
           : 0ULL;
+  layout.hasPredictor &= !externalDraft;
   const uint64_t expertMetadata = layout.int8Activations && !streamedExperts && chunkRows >= 128
                                       ? (expertLayers - 1) * kExpertInt8BaseBytes + kMaxExpertInt8CorrectionBytes
                                       : 0;
   return base + longContextScratch + extraLanes + draftExtra + prefillGroupScratch + draftGroupScratch +
-         expertMetadata + uint64_t{poolPageCount(context, lanes)} * pageBytes();
+         expertMetadata + uint64_t{poolPageCount(context, lanes)} * pageBytes(layout);
 }
 
 uint64_t NemoChonk::requiredBytes(uint32_t context, uint32_t lanes, NemoLayout layout, uint64_t expertMemoryBytes,
@@ -1931,7 +1935,7 @@ struct NemoChonk::Impl final {
       if (hasExternalDraft) hasPredictor = false;
     } else {
       ggufTarget = std::make_shared<OpenGguf>(findTargetGgufs(directory));
-      const auto mtpPath = directory.parent_path() / "predictor/mtp.gguf";
+      const auto mtpPath = directory.parent_path() / kPredictorFile;
       if (!hasExternalDraft && std::filesystem::is_regular_file(mtpPath, fsErr))
         ggufMtp = std::make_shared<OpenGguf>(std::vector<std::filesystem::path>{mtpPath});
       const GgufFile *mtpFile = ggufMtp ? &ggufMtp->file() : nullptr;
@@ -2279,6 +2283,7 @@ struct NemoChonk::Impl final {
     }
 
     const uint64_t positions = uint64_t{poolPages} * kv::kPageTokens;
+    const uint64_t indexScaleBytes = positions * ops::SparseHistory::indexScaleBytes(int8Activations);
     // Keep KV history outside WeightImages so its lifetime follows the KV
     // pool extent (released via ResidentDecoder::releaseExtent when idle).
     auto cache = [&](const char *name, uint64_t size) {
@@ -2291,14 +2296,14 @@ struct NemoChonk::Impl final {
                          cache("sparse values", positions * SPARSE_MQA_WIDTH),
                          cache("sparse value scales", positions * (SPARSE_MQA_WIDTH / 128u)),
                          cache("index keys", positions * SPARSE_INDEX_WIDTH),
-                         cache("index scales", positions)});
+                         cache("index scales", indexScaleBytes)});
     if (hasPredictor) {
       history.push_back({cache("predictor keys", positions * SPARSE_MQA_WIDTH),
                          cache("predictor key scales", positions * (SPARSE_MQA_WIDTH / 128u)),
                          cache("predictor values", positions * SPARSE_MQA_WIDTH),
                          cache("predictor value scales", positions * (SPARSE_MQA_WIDTH / 128u)),
                          cache("predictor index", positions * SPARSE_INDEX_WIDTH),
-                         cache("predictor index scales", positions)});
+                         cache("predictor index scales", indexScaleBytes)});
     }
 
     // Collect every non-KV base buffer (excluding aliases/views) so idle and
@@ -2708,12 +2713,14 @@ struct NemoChonk::Impl final {
       prepAttn(SPARSE_KEYS, 2u);
       prepAttn(SPARSE_KEYS, 16u);
       prepAttn(8192u, 1u);
-      if (numLanes > 1u && capacity >= 2u) {
+      // Compile the batch variants even on a single-lane INT8 startup.
+      // This graph is never submitted, so both lanes can name one page table.
+      if (capacity >= 2u && (numLanes > 1u || text.int8Activations())) {
         auto prepAttnBatch = [&](uint32_t pos) {
           if (uint64_t{pos} + 1u > context) return;
           const std::array<ops::AttentionLane, 2> two{
               ops::AttentionLane{0u, 1u, pos, lanes[0].pages},
-              ops::AttentionLane{1u, 1u, pos, lanes[1].pages},
+              ops::AttentionLane{1u, 1u, pos, lanes[numLanes > 1u ? 1u : 0u].pages},
           };
           text.attention(graph, *sampleSparse, history[0], two, ops::SparsePass::Target);
         };
@@ -3961,11 +3968,15 @@ void NemoChonk::finishStep(uint32_t laneIndex, bool copyLogits) {
   }
 }
 
-uint64_t NemoChonk::pageBytes() {
+uint64_t NemoChonk::pageBytes(NemoLayout layout) {
   const uint64_t targetLayers = static_cast<uint64_t>(std::ranges::count(kLayers, '*'));
-  const uint64_t targetPerToken = 2 * (SPARSE_MQA_WIDTH + SPARSE_MQA_WIDTH / 128u) + SPARSE_INDEX_WIDTH + 1u;
-  const uint64_t predictorPerToken = targetPerToken;
-  return kv::kPageTokens * (targetLayers * targetPerToken + predictorPerToken);
+  const uint64_t layerBytes = 2 * (SPARSE_MQA_WIDTH + SPARSE_MQA_WIDTH / 128u) +
+                              SPARSE_INDEX_WIDTH + ops::SparseHistory::indexScaleBytes(layout.int8Activations);
+  return kv::kPageTokens * (targetLayers + layout.hasPredictor) * layerBytes;
+}
+
+uint64_t NemoChonk::kvPageBytes() const noexcept {
+  return pageBytes({.hasPredictor = impl_->hasPredictor, .int8Activations = impl_->text.int8Activations()});
 }
 
 uint64_t NemoChonk::stateSnapshotBytes(bool externalDraft) {

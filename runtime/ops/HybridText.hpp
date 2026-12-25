@@ -100,8 +100,11 @@ enum class SparsePass { Target, Prediction, PredictionCache };
 enum class TextEpilogue { None, Relu2, Add };
 
 struct SparseHistory final {
+  static constexpr uint32_t indexScaleBytes(bool int8) noexcept { return int8 ? 2u : 1u; }
+
   metal::MetalBuffer keys, keyScales;
   metal::MetalBuffer values, valueScales;
+  // One 128-byte vector and either a UE8M0 (FP8) or FP16 (INT8) scale per token.
   metal::MetalBuffer index, indexScales;
 };
 

@@ -616,6 +616,7 @@ void HybridText::attention(CommandGraph &graph, const SparseWeights &w, const Sp
   }
   if (!totalRows || totalRows > capacity_) throw std::invalid_argument("invalid sparse attention range");
   const bool fp8Kv = static_cast<bool>(cache.keyScales);
+  const bool int8Index = int8Activations_;
   // Predictor KV at logical position k = i - 1 depends on token i, so storing
   // it at physical slot k + 1 = i keeps every token's target and predictor KV
   // on the same KvCache page and prevents continuations from mutating shared
@@ -623,23 +624,6 @@ void HybridText::attention(CommandGraph &graph, const SparseWeights &w, const Sp
   const uint32_t slotBias = (pass == SparsePass::Target) ? 0u : 1u;
   auto rowView = [&](const MetalBuffer &b, uint32_t rowOff, uint32_t count, uint32_t rowBytes) {
     return backend_.view(b, uint64_t{rowOff} * rowBytes, uint64_t{count} * rowBytes);
-  };
-  auto quantize = [&](MetalBuffer x, MetalBuffer codes, MetalBuffer scales, const MetalBuffer &lanePages,
-                      uint32_t offset, uint32_t rows, uint32_t width) {
-    requireBytes(codes, uint64_t{context_} * width, "sparse FP8 cache");
-    requireBytes(scales, uint64_t{context_} * (width / 128u), "sparse FP8 scales");
-    graph.add("sparse_quantize_fp8", {std::move(x), std::move(codes), std::move(scales), lanePages},
-              SparseRows{offset, rows, width, 1, slotBias}, {rows * width / 128, 1, 1}, {128, 1, 1});
-  };
-  auto appendKv = [&](MetalBuffer x, MetalBuffer cacheRows, MetalBuffer cacheScales, const MetalBuffer &lanePages,
-                      uint32_t offset, uint32_t rows) {
-    if (fp8Kv) {
-      quantize(std::move(x), std::move(cacheRows), std::move(cacheScales), lanePages, offset, rows, SPARSE_MQA_WIDTH);
-    } else {
-      requireBytes(cacheRows, uint64_t{context_} * SPARSE_MQA_WIDTH * 2, "sparse BF16 cache");
-      graph.add("sparse_store", {std::move(x), std::move(cacheRows), lanePages},
-                SparseRows{offset, rows, SPARSE_MQA_WIDTH, 1, slotBias}, {rows * SPARSE_MQA_WIDTH / 256, 1, 1});
-    }
   };
   auto norm = [&](MetalBuffer x, MetalBuffer weight, MetalBuffer bias, MetalBuffer out, uint32_t width) {
     requireBytes(weight, width * 2, "indexer weight");
@@ -671,46 +655,46 @@ void HybridText::attention(CommandGraph &graph, const SparseWeights &w, const Sp
         batchMaxKeys = std::max(batchMaxKeys, std::min(pos + 1u, SPARSE_KEYS));
       }
     }
-    auto quantizeBatch = [&](MetalBuffer x, MetalBuffer codes, MetalBuffer scales, uint32_t width) {
-      requireBytes(codes, uint64_t{context_} * width, "sparse FP8 cache");
-      requireBytes(scales, uint64_t{context_} * (width / 128u), "sparse FP8 scales");
+  }
+
+  // K and V share the layer's format. The index format is independent,
+  // including for the predictor and short multi-request batches.
+  auto append = [&](const MetalBuffer &x, const MetalBuffer &dest, const MetalBuffer &scales, bool index) {
+    const uint32_t width = index ? SPARSE_INDEX_WIDTH : SPARSE_MQA_WIDTH;
+    const bool bf16 = !index && !fp8Kv, i8 = index && int8Index;
+    requireBytes(dest, uint64_t{context_} * width * (bf16 ? 2 : 1), "sparse cache");
+    if (!bf16) {
+      const uint32_t scaleBytes = index ? SparseHistory::indexScaleBytes(int8Index) : SPARSE_MQA_WIDTH / 128u;
+      requireBytes(scales, uint64_t{context_} * scaleBytes, "sparse cache scales");
+    }
+    const uint32_t groups = bf16 ? width / 256u : width / 128u;
+    const uint32_t threads = i8 ? 32u : 128u;
+    if (batchedLanes) {
       auto p = batchMeta;
       p.score_stride = width;
-      graph.add("sparse_quantize_fp8_batch", {std::move(x), std::move(codes), std::move(scales)}, p,
-                {totalRows * width / 128u, 1, 1}, {128, 1, 1});
+      if (bf16)
+        graph.add("sparse_store_batch", {x, dest}, p, {totalRows * groups, 1, 1});
+      else
+        graph.add(i8 ? "quantize_index_k_batch" : "sparse_quantize_fp8_batch", {x, dest, scales},
+                  p, {totalRows * groups, 1, 1}, {threads, 1, 1});
       graph.addresses(pageTables);
-    };
-    auto appendKvBatch = [&](MetalBuffer x, MetalBuffer cacheRows, MetalBuffer cacheScales) {
-      if (fp8Kv) {
-        quantizeBatch(std::move(x), std::move(cacheRows), std::move(cacheScales), SPARSE_MQA_WIDTH);
-      } else {
-        requireBytes(cacheRows, uint64_t{context_} * SPARSE_MQA_WIDTH * 2, "sparse BF16 cache");
-        auto p = batchMeta;
-        p.score_stride = SPARSE_MQA_WIDTH;
-        graph.add("sparse_store_batch", {std::move(x), std::move(cacheRows)}, p,
-                  {totalRows * SPARSE_MQA_WIDTH / 256u, 1, 1});
-        graph.addresses(pageTables);
+    } else {
+      for (const auto &lane : lanes) {
+        const auto src = rowView(x, lane.rowOffset, lane.rows, width * 2);
+        const SparseRows p{lane.position, lane.rows, width, 1, slotBias};
+        if (bf16)
+          graph.add("sparse_store", {src, dest, lane.pages}, p, {lane.rows * groups, 1, 1});
+        else
+          graph.add(i8 ? "quantize_index_k" : "sparse_quantize_fp8", {src, dest, scales, lane.pages},
+                    p, {lane.rows * groups, 1, 1}, {threads, 1, 1});
       }
-    };
-    appendKvBatch(keys_, cache.keys, cache.keyScales);
-    appendKvBatch(values_, cache.values, cache.valueScales);
-    if (!packedKvIk) project(graph, w.indexK, input, indexK_, totalRows);
-    norm(indexK_, w.normK, w.biasK, keys_, SPARSE_INDEX_WIDTH);
-    quantizeBatch(keys_, cache.index, cache.indexScales, SPARSE_INDEX_WIDTH);
-  } else {
-    for (const auto &lane : lanes) {
-      appendKv(rowView(keys_, lane.rowOffset, lane.rows, SPARSE_MQA_WIDTH * 2), cache.keys, cache.keyScales, lane.pages,
-               lane.position, lane.rows);
-      appendKv(rowView(values_, lane.rowOffset, lane.rows, SPARSE_MQA_WIDTH * 2), cache.values, cache.valueScales,
-               lane.pages, lane.position, lane.rows);
     }
-    if (!packedKvIk) project(graph, w.indexK, input, indexK_, totalRows);
-    norm(indexK_, w.normK, w.biasK, keys_, SPARSE_INDEX_WIDTH);
-    for (const auto &lane : lanes) {
-      quantize(rowView(keys_, lane.rowOffset, lane.rows, SPARSE_INDEX_WIDTH * 2), cache.index, cache.indexScales,
-               lane.pages, lane.position, lane.rows, SPARSE_INDEX_WIDTH);
-    }
-  }
+  };
+  append(keys_, cache.keys, cache.keyScales, false);
+  append(values_, cache.values, cache.valueScales, false);
+  if (!packedKvIk) project(graph, w.indexK, input, indexK_, totalRows);
+  norm(indexK_, w.normK, w.biasK, keys_, SPARSE_INDEX_WIDTH);
+  append(keys_, cache.index, cache.indexScales, true);
   if (pass == SparsePass::PredictionCache) return;
   const bool packedQHeads = anySparse && w.qHeads.values && totalRows <= 8 && w.qHeads.inputs % 8 == 0;
   if (packedQHeads) {
@@ -721,8 +705,10 @@ void HybridText::attention(CommandGraph &graph, const SparseWeights &w, const Sp
   if (anySparse) {
     norm(input, w.normQ, w.biasQ, expanded_, WIDE_WIDTH);
     project(graph, w.indexQ, expanded_, indexQ_, totalRows);
-    graph.add("sparse_round", {indexQ_, expanded_, lanes.front().pages}, SparseRows{0, 0, kIndex, 1, slotBias},
-              {totalRows * kIndex / 128, 1, 1}, {128, 1, 1});
+    if (!int8Index)
+      graph.add("sparse_round", {indexQ_, expanded_, lanes.front().pages}, SparseRows{0, 0, kIndex, 1, slotBias},
+                {totalRows * kIndex / 128, 1, 1}, {128, 1, 1});
+    const auto &decodeQ = int8Index ? indexQ_ : expanded_;
     if (!packedQHeads) project(graph, w.heads, input, indexHeads_, totalRows);
     if (batchedLanes) {
       SparseBatchRows sparseMeta{0u, 0u, 1u, slotBias, {}};
@@ -741,12 +727,14 @@ void HybridText::attention(CommandGraph &graph, const SparseWeights &w, const Sp
       if (sparseMeta.total_rows > 0) {
         sparseMeta.score_stride = maxEnd;
         selParams.score_stride = maxEnd;
-        graph.add("sparse_token_scores_batch", {expanded_, cache.index, cache.indexScales, indexHeads_, scores_},
+        graph.add(int8Index ? "sparse_token_scores_batch_i8" : "sparse_token_scores_batch",
+                  {decodeQ, cache.index, cache.indexScales, indexHeads_, scores_},
                   sparseMeta, {(maxEnd + 31u) / 32u, sparseMeta.total_rows, 1}, {128, 1, 1});
         graph.addresses(pageTables);
         SparseSelect::addBatch(graph, scores_, positions_, sparseMeta.total_rows, selParams, selectScratch_);
       }
     } else {
+      MetalBuffer qCodes, qScales;
       for (const auto &lane : lanes) {
         const uint32_t end = lane.position + lane.rows;
         if (end <= SPARSE_KEYS) continue;
@@ -758,21 +746,36 @@ void HybridText::attention(CommandGraph &graph, const SparseWeights &w, const Sp
           auto part = [&](const MetalBuffer &b, uint32_t bytes) {
             return backend_.view(b, uint64_t{rowBase} * bytes, uint64_t{count} * bytes);
           };
-          if (count >= 16) {
+          if (int8Index && count >= 16) {
+            if (!qCodes) {
+              // The norm input in expanded_ is dead until MQA. Keep codes and
+              // scales disjoint from each other and the BF16 queries for tails.
+              qCodes = rowView(expanded_, 0, totalRows, kIndex);
+              qScales = backend_.view(expanded_, qCodes.sizeBytes(), uint64_t{totalRows} * SPARSE_INDEX_HEADS * 4);
+              graph.add("quantize_index_q", {indexQ_, qCodes, qScales},
+                        {totalRows * SPARSE_INDEX_HEADS, 1, 1}, {32, 1, 1});
+            }
+            graph.add("score_i8_64",
+                      {part(qCodes, kIndex), cache.index, cache.indexScales, part(indexHeads_, SPARSE_INDEX_HEADS * 2),
+                       scores_, lane.pages},
+                      SparseRows{lane.position + first, count, stride, 1, slotBias},
+                      {(stride + 63) / 64, (count + 15) / 16, 1}, {128, 1, 1});
+            graph.alsoBind(part(qScales, SPARSE_INDEX_HEADS * 4));
+          } else if (count >= 16) {
             graph.add("sparse_token_scores_prefill",
                       {part(expanded_, kIndex * 2), cache.index, cache.indexScales,
                        part(indexHeads_, SPARSE_INDEX_HEADS * 2), scores_, lane.pages},
                       SparseRows{lane.position + first, count, stride, 1, slotBias},
                       {(stride + 63) / 64, (count + 15) / 16, 1}, {128, 1, 1});
           } else if (count == 1) {
-            graph.add("sparse_token_scores_row1",
-                      {part(expanded_, kIndex * 2), cache.index, cache.indexScales,
+            graph.add(int8Index ? "sparse_token_scores_row1_i8" : "sparse_token_scores_row1",
+                      {part(decodeQ, kIndex * 2), cache.index, cache.indexScales,
                        part(indexHeads_, SPARSE_INDEX_HEADS * 2), scores_, lane.pages},
                       SparseRows{lane.position + first, 1, stride, 1, slotBias}, {(stride + 31) / 32, 1, 1},
                       {128, 1, 1});
           } else {
-            graph.add("sparse_token_scores_decode",
-                      {part(expanded_, kIndex * 2), cache.index, cache.indexScales,
+            graph.add(int8Index ? "sparse_token_scores_decode_i8" : "sparse_token_scores_decode",
+                      {part(decodeQ, kIndex * 2), cache.index, cache.indexScales,
                        part(indexHeads_, SPARSE_INDEX_HEADS * 2), scores_, lane.pages},
                       SparseRows{lane.position + first, count, stride, 1, slotBias},
                       {(stride + 63) / 64, (count + 3) / 4, 1}, {128, 1, 1});

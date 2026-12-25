@@ -48,6 +48,7 @@ struct NemoProposalDist final {
 
 struct NemoLayout final {
   bool q8Trunk = false;
+  bool hasPredictor = true;
   bool int8Activations = false;
 };
 
@@ -88,7 +89,7 @@ public:
   static constexpr uint32_t expertLayers = 29;
   static constexpr uint32_t streamedPrefillGroupChunks = 4;
   static bool isResidentRoot(const std::filesystem::path &root);
-  static bool trunkIsQ8(const std::filesystem::path &directory);
+  static NemoLayout weightLayout(const std::filesystem::path &directory);
   static void inspect(const std::filesystem::path &directory, bool vision);
   static void inspectGguf(const std::filesystem::path &targetHeaders, bool vision,
                           std::optional<gguf::WeightModes> *weights = nullptr);
@@ -151,7 +152,8 @@ public:
   void commit(uint32_t acceptedProposals, uint32_t lane = 0, bool copyLogits = true);
   void finishStep(uint32_t lane = 0, bool copyLogits = true);
   [[nodiscard]] std::span<const float> logits(uint32_t lane = 0) const;
-  static uint64_t pageBytes();
+  static uint64_t pageBytes(NemoLayout layout = {});
+  [[nodiscard]] uint64_t kvPageBytes() const noexcept;
   static uint64_t stateSnapshotBytes(bool externalDraft = false);
   [[nodiscard]] uint64_t snapshotBytes() const noexcept;
   void captureState(uint32_t lane, std::span<uint8_t> dst) const;

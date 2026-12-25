@@ -341,10 +341,10 @@ int serveResident(engine::RuntimeBootstrapConfig config, engine::FdTransport &tr
   auto admit = governor.allocationAdmission();
   std::unique_ptr<ResidentModel> target;
   const bool quantizeTrunk = resources.weights == model::gguf::Float16Weights::Q8_0;
-  const model::NemoLayout layout{
-      .q8Trunk = quantizeTrunk || ResidentModel::trunkIsQ8(resources.modelRoot / "target"),
-      .int8Activations = resources.int8Activations.value_or(ops::Int8Activations::On) == ops::Int8Activations::On &&
-                         device.gpuClass() >= GpuClass::Apple10};
+  auto layout = ResidentModel::weightLayout(resources.modelRoot / "target");
+  layout.q8Trunk |= quantizeTrunk;
+  layout.int8Activations = resources.int8Activations.value_or(ops::Int8Activations::On) == ops::Int8Activations::On &&
+                           device.gpuClass() >= GpuClass::Apple10;
   const auto draftPath = resources.modelRoot / "draft";
   const std::optional<std::filesystem::path> draftDir =
       std::filesystem::is_directory(draftPath) ? std::optional{draftPath} : std::nullopt;
