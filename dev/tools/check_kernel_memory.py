@@ -619,7 +619,10 @@ class Module:
                 tensors = [
                     pointers
                     for pointers, operand, kind in zip(actual, given, given[1:])
-                    if named and "*" in operand and kind.startswith("i32 ") and constant(kind) == 2
+                    if named
+                    and "*" in operand
+                    and kind.startswith("i32 ")
+                    and constant(kind) == 2
                 ]
                 if len(tensors) != named:
                     raise ValueError(f"unknown operands of {callee} in {name}")

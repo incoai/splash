@@ -56,9 +56,7 @@ INKLING2_SAMPLING = SamplingDefaults(temperature=1.0, top_p=1.0, top_k=0)
 MUSE_GLIMMER_SAMPLING = SamplingDefaults(temperature=1.0, top_p=0.95, top_k=64)
 # What Mistral publishes on NemoChonk-Nano-95B-A7B-Preview's model card:
 # temperature 1.0, top_p 1.0 and min_p 0.005, with no top_k limit.
-NEMOCHONK_SAMPLING = SamplingDefaults(
-    temperature=1.0, top_p=1.0, top_k=0, min_p=0.005
-)
+NEMOCHONK_SAMPLING = SamplingDefaults(temperature=1.0, top_p=1.0, top_k=0, min_p=0.005)
 
 
 @dataclass(frozen=True)
