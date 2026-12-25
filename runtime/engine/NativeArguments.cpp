@@ -85,7 +85,7 @@ StreamedSetting parseStreamedSetting(std::string_view option, std::string_view v
 void requireModelRoot(std::string_view argument, NativeArguments &result) {
   std::error_code error;
   auto &root = result.resources.modelRoot;
-  root = std::filesystem::canonical(std::filesystem::path(argument), error);
+  root = std::filesystem::canonical(argument, error);
   if (error || !std::filesystem::is_directory(root, error))
     throw ModelRootError("MODEL_DIRECTORY must name an existing directory");
   result.residentTarget = model::NemoChonk::isResidentRoot(root);

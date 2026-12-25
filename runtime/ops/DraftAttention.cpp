@@ -73,29 +73,37 @@ void requireLanes(uint32_t lanes) {
     throw std::invalid_argument("invalid draft batch width");
 }
 
-// The head pairs compiled (SPLASH_DRAFT_HEAD_PAIRS), with a pair's and its context writers' name suffixes.
+// The head pairs compiled (SPLASH_DRAFT_HEAD_PAIRS and SPLASH_DRAFT_WIDE_HEAD_PAIRS).
+// `fixedRows == 0` accepts both SPLASH_DRAFT_QUERY_ROWS and SPLASH_DRAFT_LONG_QUERY_ROWS.
 struct CompiledDraftHeads final {
   uint32_t queryHeads;
   uint32_t kvHeads;
+  uint32_t fixedRows;
   std::string_view suffix;
   std::string_view kvSuffix;
 };
-#define SPLASH_COMPILED_DRAFT_HEADS(q, kv, suffix, kv_suffix) CompiledDraftHeads{q, kv, #suffix, #kv_suffix},
-constexpr std::array kCompiledDraftHeads{
-    SPLASH_DRAFT_HEAD_PAIRS(SPLASH_COMPILED_DRAFT_HEADS)
-    // TensorFold's, in 16-row blocks alone: its kernels end "_q24kv8_r16".
-    CompiledDraftHeads{SPLASH_DRAFT_TENSORFOLD_QUERY_HEADS, 8, "_q24kv8", ""}};
+#define SPLASH_COMPILED_DRAFT_HEADS(q, kv, suffix, kv_suffix) CompiledDraftHeads{q, kv, 0u, #suffix, #kv_suffix},
+#define SPLASH_COMPILED_WIDE_DRAFT_HEADS(q, kv, r, gq, suffix, kv_suffix)                                              \
+  CompiledDraftHeads{q, kv, r, #suffix, #kv_suffix},
+constexpr std::array kCompiledDraftHeads{SPLASH_DRAFT_HEAD_PAIRS(SPLASH_COMPILED_DRAFT_HEADS)
+                                             SPLASH_DRAFT_WIDE_HEAD_PAIRS(SPLASH_COMPILED_WIDE_DRAFT_HEADS)};
 #undef SPLASH_COMPILED_DRAFT_HEADS
+#undef SPLASH_COMPILED_WIDE_DRAFT_HEADS
 
 const CompiledDraftHeads *compiledHeads(DraftAttentionShape shape) {
-  for (const CompiledDraftHeads &compiled : kCompiledDraftHeads)
-    if (compiled.queryHeads == shape.queryHeads && compiled.kvHeads == shape.kvHeads) return &compiled;
+  for (const CompiledDraftHeads &compiled : kCompiledDraftHeads) {
+    if (compiled.queryHeads != shape.queryHeads || compiled.kvHeads != shape.kvHeads) continue;
+    const bool rowsOk = compiled.fixedRows
+                            ? shape.rows == compiled.fixedRows
+                            : (shape.rows == SPLASH_DRAFT_QUERY_ROWS || shape.rows == SPLASH_DRAFT_LONG_QUERY_ROWS);
+    if (rowsOk) return &compiled;
+  }
   return nullptr;
 }
 
 // Every pair is compiled for SPLASH_RMS_EPSILON, the first one for 1e-5 as well.
 bool variantCompiled(DraftAttentionShape shape) {
-  return draft_heads_compiled(shape.queryHeads, shape.kvHeads, shape.rows) &&
+  return (shape.convTaps == 2u || shape.convTaps == 4u) &&
          (shape.epsilon == SPLASH_RMS_EPSILON ||
           (shape.epsilon == SPLASH_RMS_EPSILON_E5 && shape.queryHeads == SPLASH_DRAFT_QUERY_HEADS &&
            shape.kvHeads == SPLASH_DRAFT_KV_HEADS));
@@ -114,12 +122,11 @@ void requireCompiledShape(DraftAttentionShape shape) {
                                      shape.rows,
                                      shape.convTaps};
   if (!shape.hiddenSize || shape.hiddenSize % SPLASH_DRAFT_CONVOLUTION_GROUP ||
-      (shape.convTaps != SPLASH_DRAFT_CONVOLUTION_TAPS && shape.convTaps != SPLASH_DRAFT_CONVOLUTION_MAX_TAPS) ||
       !compiledHeads(shape) || shape != compiled || !variantCompiled(shape))
     throw std::invalid_argument("unsupported compiled draft attention shape");
 }
 
-// kvOnly: a context writer, which reads the KV heads alone. _nope: without RoPE.
+// kvOnly: a context writer, which reads the KV heads alone.
 std::string kernelName(std::string_view name, DraftAttentionShape shape, bool kvOnly = false, bool useRope = true) {
   const CompiledDraftHeads &compiled = *compiledHeads(shape);
   return std::string(name) + std::string(kvOnly ? compiled.kvSuffix : compiled.suffix) +
@@ -128,8 +135,8 @@ std::string kernelName(std::string_view name, DraftAttentionShape shape, bool kv
 
 std::string normKernelName(std::string_view name, DraftAttentionShape shape, const metal::MetalBuffer &norm,
                            bool kvOnly = false, bool useRope = true) {
-  if (!useRope && shape.epsilon != SPLASH_RMS_EPSILON)
-    throw std::invalid_argument("NoPE draft kernels are compiled only for the default RMS epsilon");
+  if (!useRope && shape.epsilon == SPLASH_RMS_EPSILON_E5)
+    throw std::invalid_argument("unsupported compiled draft attention shape");
   return normKernel(kernelName(name, shape, kvOnly, useRope), {norm, false, shape.epsilon}, shape.headDimension);
 }
 
@@ -138,9 +145,9 @@ std::string normKernelName(std::string_view name, DraftAttentionShape shape, con
 DraftAttentionWorkspace DraftAttentionPlan::workspace() const noexcept {
   const uint64_t rows = uint64_t{lanes_} * shape_.rows;
   const uint64_t kvBytes = rows * shape_.kvHeads * shape_.headDimension * 2;
-  const uint64_t partialBytes =
-      uint64_t{lanes_} * draft_query_groups(shape_.queryHeads, shape_.rows) * splits_ *
-      draft_attention_rows(shape_.queryHeads) * (SPLASH_DRAFT_HEAD_DIMENSION + 2) * sizeof(float);
+  const uint32_t attentionRows = draft_attention_rows(shape_.queryHeads, shape_.kvHeads, shape_.rows);
+  const uint64_t partialBytes = uint64_t{lanes_} * draft_query_groups(shape_.queryHeads, shape_.rows) * splits_ *
+                                draft_attention_partial_floats(attentionRows) * sizeof(float);
   return {rows * shape_.hiddenSize * 2, rows * shape_.qkvSize * 2,
           rows * shape_.attentionSize * 2 + partialBytes, kvBytes, kvBytes};
 }
@@ -187,7 +194,8 @@ void DraftAttention::addConvolution(metal::CommandGraph &graph,
 
 void DraftAttention::addPrepare(metal::CommandGraph &graph,
                                 DraftPrepareBuffers buffers,
-                                const DraftAttentionPlan &plan, bool useRope) {
+                                const DraftAttentionPlan &plan,
+                                bool useRope) {
   const auto shape = plan.shape();
   const auto workspace = plan.workspace();
   // A thread per element of the value rows, a group per (row, head) to normalize.

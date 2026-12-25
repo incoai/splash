@@ -18,9 +18,11 @@ metal::MetalBuffer WeightImages::allocate(const std::string &name, uint64_t byte
   // A restore's writer holds its image in place (restore()).
   if (released_ && restored_) throw std::logic_error("weights load while a restore is under way");
   if (deferral_ != Deferral::None) throw std::logic_error("weights load after the deferred image");
-  if (released_ || deferred) return backend_->reserveBuffer(bytes, metal::BufferStorage::Shared, name);
-  auto buffer = backend_->allocateBuffer(bytes, metal::BufferStorage::Shared, name);
-  write(contentsOf(buffer), buffer);
+  const bool reserve = released_ || deferred;
+  metal::MetalBuffer buffer =
+      reserve ? backend_->reserveBuffer(bytes, metal::BufferStorage::Shared, name)
+              : backend_->allocateBuffer(bytes, metal::BufferStorage::Shared, name);
+  if (!reserve) write(contentsOf(buffer), buffer);
   return buffer;
 }
 

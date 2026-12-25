@@ -403,13 +403,13 @@ bool Scheduler::groups(const Lane &lane) const {
 }
 
 uint32_t Scheduler::groupRows(const Lane &lane) const {
-  return groups(lane) ? limits_.commandRows : kChunk;
+  return groups(lane) ? limits_.commandRows : limits_.residentRows;
 }
 
 uint32_t Scheduler::ownRows(const Lane &lane) const {
-  return tilesDown(std::min({uncontendedRows(lane.remaining(), groupRows(lane)), limits_.commandRows,
-                             lane.shape.rowCap}),
-                   lane.remaining());
+  const uint32_t rows = groups(lane) ? uncontendedRows(lane.remaining(), limits_.commandRows)
+                                     : std::min(lane.remaining(), limits_.residentRows);
+  return tilesDown(std::min({rows, limits_.commandRows, lane.shape.rowCap}), lane.remaining());
 }
 
 bool Scheduler::contended(RequestPriority priority) const {
@@ -635,7 +635,7 @@ std::optional<Scheduler::Planned> Scheduler::planPrefill(std::vector<Lane> ready
     model::ChunkFill fill;
     for (const model::PrefillLane &lane : with)
       fill.add(lane.rows);
-    if (fill.rows > unitRows || fill.lanesPastChunk > limits_.lanesPastChunk || !withinPairs(with) ||
+    if (fill.rows > unitRows || fill.lanesPastChunk > 1 || !withinPairs(with) ||
         (cut && predicted(with) > budget))
       continue;
     const std::vector<double> own = group ? readTimes(*view, joins, in) : std::vector<double>{};

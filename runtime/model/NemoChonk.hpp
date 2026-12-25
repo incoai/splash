@@ -92,6 +92,12 @@ struct NemoProposalDist final {
   std::span<const float> probs;
 };
 
+struct NemoLayout final {
+  bool q8Trunk = false;
+  bool hasPredictor = true;
+  bool int8Activations = false;
+};
+
 struct NemoExpertStreaming final {
   // 0 disables streaming (all routed experts stay resident).
   uint64_t memoryBytes = 0;
@@ -136,7 +142,7 @@ public:
   static constexpr uint32_t expertsPerToken = LATENT_ROUTES;
   static constexpr uint32_t streamedPrefillGroupChunks = 4;
   static bool isResidentRoot(const std::filesystem::path &root);
-  static bool trunkIsQ8(const std::filesystem::path &directory);
+  static NemoLayout weightLayout(const std::filesystem::path &directory);
   static void inspect(const std::filesystem::path &directory, bool vision);
   static void inspectGguf(const std::filesystem::path &targetHeaders, bool vision,
                           std::optional<gguf::WeightModes> *weights = nullptr);
@@ -154,10 +160,10 @@ public:
   // Whether a store of this size reads experts while it serves: one that holds
   // them all needs no prompt chunks grouped over a read.
   static bool readsExperts(uint64_t expertMemoryBytes) noexcept;
-  static uint64_t nonExpertBytes(uint32_t context, uint32_t lanes = 1, bool quantizeTrunk = false,
+  static uint64_t nonExpertBytes(uint32_t context, uint32_t lanes = 1, NemoLayout layout = {},
                                  bool externalDraft = false, uint32_t imagePatches = 0,
                                  bool streamedExperts = false);
-  static uint64_t requiredBytes(uint32_t context, uint32_t lanes = 1, bool quantizeTrunk = false,
+  static uint64_t requiredBytes(uint32_t context, uint32_t lanes = 1, NemoLayout layout = {},
                                 uint64_t expertMemoryBytes = 0, bool externalDraft = false, uint32_t imagePatches = 0);
   static std::vector<uint32_t> dflashPrefillWarmupRows(const DeviceCapabilities &device, uint32_t maxRows);
   NemoChonk(metal::MetalBackend &backend, const std::filesystem::path &directory, uint32_t context, uint32_t chunk,
@@ -165,7 +171,7 @@ public:
             NemoExpertStreaming expertStreaming = {},
             std::optional<std::filesystem::path> draftDirectory = std::nullopt, uint32_t prefillChunks = 1,
             const std::filesystem::path &outputKeepList = {}, const std::filesystem::path &mtpKeepList = {},
-            bool aneDelta = false, uint32_t rowBits = 0, bool headScreen = false);
+            bool aneDelta = false, uint32_t rowBits = 0, bool headScreen = false, bool int8Activations = false);
   ~NemoChonk();
   // --row-bits 4: Q5_K blocks of 176 bytes as Q4_K blocks of 144 with scales fitted
   // anew, and the values of one block of either format.
@@ -218,7 +224,8 @@ public:
   void commit(uint32_t acceptedProposals, uint32_t lane = 0, bool copyLogits = true);
   void finishStep(uint32_t lane = 0, bool copyLogits = true);
   [[nodiscard]] std::span<const float> logits(uint32_t lane = 0) const;
-  static uint64_t pageBytes();
+  static uint64_t pageBytes(NemoLayout layout = {});
+  [[nodiscard]] uint64_t kvPageBytes() const noexcept;
   // The version of what captureState and a page's spans hold, beside their
   // sizes: a change to their order or meaning raises it, and with it every
   // persistent cache starts anew.

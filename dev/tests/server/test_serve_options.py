@@ -453,6 +453,12 @@ class ServeOptionsTests(unittest.TestCase):
         api._resident_options(args)
         command = api._native_command(args, args.model_root)
         self.assertEqual(command[3:6], ["1048576", "auto", "0"])
+        self.assertNotIn("--activations", command)
+        for mode in ("auto", "bf16"):
+            args = api.parse_args([*SERVER_ARGS, "--activations", mode])
+            api._resident_options(args)
+            native = api._native_command(args, args.model_root)
+            self.assertEqual(native[native.index("--activations") + 1], mode)
         for flag, value in (
             ("--max-concurrent-requests", "2"),
             ("--kv-format", "bf16"),

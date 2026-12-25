@@ -1709,8 +1709,7 @@ def _changes(installed, family, draft):
 
 def _resolve_draft(family, selection, installed, target):
     """The draft's repository at its commit, by one request where the Hub answered for
-    the target; else the installed one, or one the Hub cache holds. None for a model
-    with its own predictor and no --draft-model."""
+    the target; else the installed one, or one the Hub cache holds."""
     if family.draft_repo is None and not (
         selection.draft_model or selection.draft_revision
     ):

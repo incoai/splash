@@ -712,6 +712,7 @@ struct LatentExpertStore::Impl final {
       s.capChunks += p.plan.slotsPerChunk.size();
       s.slotBytes.push_back(p.stride);
     }
+    s.chargedBytes = s.capBytes;
     s.shrinks = shrinks;
     s.regrows = regrows;
     s.failure = failure;

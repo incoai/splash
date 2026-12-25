@@ -36,8 +36,7 @@ struct WarmupReport {
   std::string maximumPrefillDetail;
 };
 
-// What the start fixed, which a target with a resource plan reports; holds references, so it must not outlive the
-// values it names.
+// What the start fixed; holds references, so it must not outlive the values it names.
 struct StatusStart final {
   const EngineMemoryPlan &plan;
   const RuntimeCacheIdentity &cacheIdentity;

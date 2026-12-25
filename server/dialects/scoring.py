@@ -538,13 +538,7 @@ def _preparation_checkpoint(deadline, disconnected):
 
 
 def _encode_score_prompt(
-    app,
-    messages,
-    labels,
-    checkpoint,
-    what,
-    admit=lambda prompt_tokens: None,
-    deadline=None,
+    app, messages, labels, deadline, checkpoint, what, admit=lambda prompt_tokens: None
 ):
     """Encodes a prompt within the context; a render failure is the request's error, as its input drives the template."""
 
@@ -610,12 +604,7 @@ def prepare_judgment(app, body, *, deadline, disconnected):
     labels = LETTERS[: len(body["options"])]
     with app.preparation(deadline):
         tokens, slots, prompt = _encode_score_prompt(
-            app,
-            judgment_messages(body),
-            labels,
-            checkpoint,
-            "judgment",
-            deadline=deadline,
+            app, judgment_messages(body), labels, deadline, checkpoint, "judgment"
         )
         job = app.score_job(tokens, slots, deadline, priority, cache_salt)
     return job, digest(prompt)
@@ -679,13 +668,7 @@ def prepare_systemone(app, body, *, deadline, disconnected):
 
             messages = systemone_messages(state, spec, labels)
             tokens, slot_ids, _ = _encode_score_prompt(
-                app,
-                messages,
-                labels,
-                checkpoint,
-                "question",
-                admit,
-                deadline=deadline,
+                app, messages, labels, deadline, checkpoint, "question", admit
             )
             total_tokens += len(tokens)
             job = app.score_job(tokens, slot_ids, deadline, priority, cache_salt)

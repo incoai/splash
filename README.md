@@ -139,8 +139,8 @@ up to 1,048,576 tokens when memory permits. To override a setting, pass it to
 
 On M5 and later Macs, Splash reads prompts with
 [INT8 activations](docs/server.md#activation-precision) where the weights allow
-it, except on Inkling-2-Mini and NemoChonk Nano. Eligible models use the Neural
-Engine for prefill when faster.
+it, except on Inkling-2-Mini. Eligible models use the Neural Engine for prefill
+when faster.
 
 The server listens on localhost without authentication by default. For LAN
 access, authentication, browser apps on other origins, and other options, see

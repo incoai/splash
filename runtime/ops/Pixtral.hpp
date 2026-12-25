@@ -1,5 +1,6 @@
 #pragma once
 
+#include "ops/DenseAttention.hpp"
 #include "ops/Vision.hpp"
 
 #include <array>

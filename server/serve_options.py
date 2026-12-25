@@ -984,8 +984,8 @@ SERVE_OPTIONS = (
             "none (repeatable): "
             + ", ".join(SAMPLING_FIELDS)
             + " (default: the served family's published sampling for "
-            "temperature, top_p and top_k, else the value that leaves the "
-            "logits unchanged)",
+            "temperature, top_p, top_k and min_p, else the value that leaves "
+            "the logits unchanged)",
         ),
         text=lambda item: f"{item[0]}={item[1]}",
     ),
@@ -1356,7 +1356,6 @@ RESIDENT_DEFAULTS = {"--max-cache-disk": 0}
 # None means the option has no effect on this layout.
 RESIDENT_OPTIONS: dict[str, int | str | None] = {
     "--kv-format": "bf16",
-    "--activations": "bf16",
     "--verify-rows": "all",
     "--loop-adapter": None,
     "--chat-template-file": None,

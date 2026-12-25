@@ -12,8 +12,8 @@
 #include "ops/LogitFinish.hpp"
 #include "ops/Normalization.hpp"
 
-#include <cstdint>
 #include <array>
+#include <cstdint>
 #include <memory>
 #include <span>
 #include <string_view>
@@ -54,7 +54,6 @@ public:
   DFlashDraftRing(metal::MetalBackend &backend, std::shared_ptr<StateAllocationTracker> tracker,
                   DraftStateLayout layout, std::string_view label);
 
-  // The one allocation the layers view.
   [[nodiscard]] const metal::MetalBuffer &base() const noexcept { return base_.buffer(); }
   [[nodiscard]] const std::vector<DFlashDraftRingLayer> &layers() const noexcept {
     return layers_;
@@ -83,15 +82,13 @@ struct DFlashDraftLayout final {
   // Muse Glimmer's packed INT4 assistant: its context, attention and MLP projections are fractional_q4.
   bool fractionalQ4 = false;
   double rmsEpsilon = SPLASH_RMS_EPSILON;
-  uint32_t convTaps = SPLASH_DRAFT_CONVOLUTION_TAPS;
-  // The rows of every block of a draft that drafts no shorter one (TensorFold's, 16), else SPLASH_DRAFT_QUERY_ROWS.
-  uint32_t queryRows = SPLASH_DRAFT_QUERY_ROWS;
-  // Bitmask of draft layers that omit rotary position embeddings on Q and K.
-  uint32_t noRopeLayerMask = 0;
   // The target layers whose rows the draft reads, ascending: the first targetLayerCount.
   std::array<uint32_t, ExecutionLimits::maximumDraftTargetLayers> targetLayers{};
   uint32_t targetLayerCount = 0;
   uint32_t longestBlock = SPLASH_DRAFT_QUERY_ROWS;
+  uint32_t convTaps = SPLASH_DRAFT_CONVOLUTION_TAPS;
+  // Bitmask of draft layers without RoPE (bit i set => layer i skips RoPE).
+  uint32_t noRopeLayerMask = 0;
 
   [[nodiscard]] constexpr DraftStateLayout stateLayout() const noexcept {
     return {layers, kvHeads, attentionHeadDimension, hiddenSize};
@@ -100,11 +97,14 @@ struct DFlashDraftLayout final {
     return {targetLayers.data(), targetLayerCount};
   }
   [[nodiscard]] constexpr uint32_t targetHiddenSize() const noexcept { return hiddenSize * targetLayerCount; }
-  [[nodiscard]] constexpr ops::DraftAttentionShape
-  attentionShape(uint32_t block = 0) const noexcept {
-    return {hiddenSize, dynamicSize, qkvSize, attentionSize,
-            attentionSize / attentionHeadDimension, kvHeads,
-            attentionHeadDimension, causalAttention, rmsEpsilon, block ? block : queryRows, convTaps};
+  [[nodiscard]] constexpr ops::DraftAttentionShape attentionShape(uint32_t block = 0) const noexcept {
+    const uint32_t queryHeads = attentionSize / attentionHeadDimension;
+    const uint32_t rows = block ? block
+                                : (draft_heads_compiled(queryHeads, kvHeads, SPLASH_DRAFT_QUERY_ROWS)
+                                       ? SPLASH_DRAFT_QUERY_ROWS
+                                       : longestBlock);
+    return {hiddenSize, dynamicSize, qkvSize, attentionSize, queryHeads, kvHeads,
+            attentionHeadDimension, causalAttention, rmsEpsilon, rows, convTaps};
   }
   // The key and value columns of the fused QKV projection.
   [[nodiscard]] constexpr uint32_t contextKvSize() const noexcept {
@@ -120,7 +120,6 @@ struct DraftAttentionHeads final {
   bool causal = false;
   uint32_t longestBlock = SPLASH_DRAFT_QUERY_ROWS;
   uint32_t convTaps = SPLASH_DRAFT_CONVOLUTION_TAPS;
-  uint32_t queryRows = SPLASH_DRAFT_QUERY_ROWS;
   uint32_t noRopeLayerMask = 0;
 };
 
@@ -247,9 +246,9 @@ class DFlashDraft final {
 public:
   // `longestBlock`: the most rows a lone lane's block drafts here, at most the layout's.
   DFlashDraft(const DFlashDraftWeights &weights, uint32_t longestBlock, metal::MetalBackend &backend,
-               const ops::ExecutionPlans &operators, const ops::Projection &head,
-               ops::DraftVocabulary subset, ops::LogitFinishValues finish, ops::StopTokens stopTokens,
-               ops::DraftVocabulary narrowSubset = {});
+              const ops::ExecutionPlans &operators, const ops::Projection &head,
+              ops::DraftVocabulary subset, ops::LogitFinishValues finish, ops::StopTokens stopTokens,
+              ops::DraftVocabulary narrowSubset = {});
 
   static constexpr uint32_t kVocabularyWindow = 64;
   // Whether a lane's last kVocabularyWindow tokens, the tail of `tokens` and `anchor`, lie in `vocabulary`.
@@ -271,13 +270,10 @@ public:
                          uint32_t rows, uint32_t startPosition) const;
 
   [[nodiscard]] uint32_t blockRows(uint32_t lanes) const noexcept {
-    const uint32_t fixed = weights_.layout.queryRows;
-    return fixed > SPLASH_DRAFT_QUERY_ROWS ? fixed : operators_.draftBlockRows(longestBlock_, lanes);
-  }
-  // The tokens a lane's block proposes. A draft of a fixed longer block (queryRows) proposes as many as one of
-  // SPLASH_DRAFT_QUERY_ROWS, which its caller's buffers are sized for.
-  [[nodiscard]] uint32_t proposals(uint32_t lanes) const noexcept {
-    return weights_.layout.queryRows > SPLASH_DRAFT_QUERY_ROWS ? SPLASH_DRAFT_PROPOSAL_TOKENS : blockRows(lanes) - 1;
+    if (!draft_heads_compiled(weights_.layout.attentionSize / weights_.layout.attentionHeadDimension,
+                              weights_.layout.kvHeads, SPLASH_DRAFT_QUERY_ROWS))
+      return longestBlock_;
+    return operators_.draftBlockRows(longestBlock_, lanes);
   }
   // `lengths` holds each lane's cache length, written before the step runs; the last rows stay in buffers.hidden.
   void addLayers(metal::CommandGraph &graph, const DFlashDecodeBuffers &buffers, uint32_t lanes,

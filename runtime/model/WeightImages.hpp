@@ -53,11 +53,11 @@ public:
   WeightImages &operator=(const WeightImages &) = delete;
   ~WeightImages() override;
 
-  // A tensor bound directly, without a WeightFile header or sections.
-  [[nodiscard]] metal::MetalBuffer loadBuffer(std::string name, uint64_t bytes, ImageWriter write);
   // While the weights are released, only reserves the image, which the next restore writes. Refused during a restore.
   // A `deferred` image, the last, is reserved until loadDeferred() writes it, and again from the next release() on.
   [[nodiscard]] WeightFile load(ImagePlan image, bool deferred = false);
+  // A tensor bound directly, without a WeightFile header or sections.
+  [[nodiscard]] metal::MetalBuffer loadBuffer(std::string name, uint64_t bytes, ImageWriter write);
   [[nodiscard]] uint64_t deferredBytes() const noexcept {
     return deferral_ == Deferral::Waits ? images_.back().buffer.sizeBytes() : 0;
   }
@@ -81,8 +81,7 @@ public:
   [[nodiscard]] std::vector<Contents> contents() const;
 
 private:
-  metal::MetalBuffer allocate(const std::string &name, uint64_t bytes, const ImageWriter &write,
-                              bool deferred = false);
+  metal::MetalBuffer allocate(const std::string &name, uint64_t bytes, const ImageWriter &write, bool deferred = false);
   struct Image final {
     std::string component;
     metal::MetalBuffer buffer;

@@ -61,8 +61,6 @@ public:
            DispatchSize threads = {kDefaultThreads, 1, 1}) {
     push(std::move(pipeline), std::move(buffers), groups, threads).indirectThreadgroups = std::move(grid);
   }
-
-  // The same with params.
   template <class Params>
   void add(PipelineName pipeline, BufferList buffers, const Params &params,
            DispatchSize groups, IndirectGrid grid, DispatchSize threads) {

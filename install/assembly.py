@@ -404,8 +404,8 @@ def family(path: Path):
 
 
 def vocabulary(path: Path) -> int:
-    """The vocabulary path serves: its own for an embedded predictor, else its
-    draft's, which the engine refuses unless it is its target's."""
+    """The target's own vocabulary for an embedded predictor, otherwise
+    the draft's, which the engine checks against its target."""
     root = Path(path)
     if (root / "target/params.json").is_file():
         config = "target/params.json"

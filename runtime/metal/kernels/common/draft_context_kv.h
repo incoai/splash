@@ -3,8 +3,7 @@
 #include "metal/abi/KernelABI.h"
 #include "metal/kernels/common/rms_inverse.h"
 
-// One KV head of the context row at `source` into the ring slot of `position`, its keys normalized and, when
-// UseRope is true, rotated.
+// One KV head of the context row at `source` into the ring slot of `position`, its keys normalized and optionally rotated.
 template <uint KVHeads, class Epsilon, bool UseRope = true>
 inline void draft_context_kv_phase(
     device const bfloat *source, device const bfloat *k_norm,

@@ -332,7 +332,7 @@ dense_attention_lanes<dimensions>(device bfloat *, device bfloat *,           \
                                   constant DenseAttentionParams &, uint2,     \
                                   ushort, ushort);
 
-// The vision towers of Qwen3.5 (72), Inkling 2 (64), Muse Glimmer 1.5 (96) and Pixtral (128).
+// The vision towers of Qwen3.5 (72), Inkling 2 (64), Muse Glimmer 1.5 (96), and Pixtral (128).
 DENSE_ATTENTION_KERNEL(72)
 DENSE_ATTENTION_KERNEL(64)
 DENSE_ATTENTION_KERNEL(96)

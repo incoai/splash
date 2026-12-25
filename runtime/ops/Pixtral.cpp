@@ -21,7 +21,8 @@ uint64_t Pixtral::plannedArenaBytes(uint32_t maximumPatches) noexcept {
 }
 
 Pixtral::Pixtral(metal::MetalBackend &backend, PixtralWeights weights, uint32_t maximumPatches)
-    : linear_(backend.capabilities()), attention_(backend.capabilities()), weights_(std::move(weights)), patches_(std::min(maximumPatches, maxSide * maxSide)) {
+    : linear_(backend.capabilities()), attention_(backend.capabilities()), weights_(std::move(weights)),
+      patches_(std::min(maximumPatches, maxSide * maxSide)) {
   if (patches_ < 4) throw std::invalid_argument("Pixtral requires a complete 2x2 grid");
   const auto buffer = [&](uint64_t values) {
     auto b = backend.allocateBuffer(values * 2, metal::BufferStorage::Shared, "Pixtral scratch");

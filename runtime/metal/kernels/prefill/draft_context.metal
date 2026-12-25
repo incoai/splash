@@ -42,11 +42,13 @@ inline void prefill_draft_context_kv_body(
         thread_index, lane, simd_group, reductions, normalized);               \
   }
 
-// _e5: the key norm of epsilon 1e-5 (metal/abi/DraftAttention.h); _nope: without RoPE.
-#define SPLASH_PREFILL_DRAFT_CONTEXT_KV_PAIR(q, kv, suffix, kv_suffix)        \
-  SPLASH_PREFILL_DRAFT_CONTEXT_KV(prefill_draft_context_kv##kv_suffix, kv, RmsEpsilon, true) \
-  SPLASH_PREFILL_DRAFT_CONTEXT_KV(prefill_draft_context_kv##kv_suffix##_nope, kv, RmsEpsilon, false)
-SPLASH_DRAFT_HEAD_PAIRS(SPLASH_PREFILL_DRAFT_CONTEXT_KV_PAIR)
+// Each KV head count's RoPE and NoPE writers, and the first pair's for epsilon 1e-5 (_e5).
+#define SPLASH_PREFILL_DRAFT_CONTEXT_KV_PAIR(kv, kv_suffix)                    \
+  SPLASH_PREFILL_DRAFT_CONTEXT_KV(prefill_draft_context_kv##kv_suffix, kv,     \
+                                  RmsEpsilon, true)                            \
+  SPLASH_PREFILL_DRAFT_CONTEXT_KV(prefill_draft_context_kv##kv_suffix##_nope,  \
+                                  kv, RmsEpsilon, false)
+SPLASH_DRAFT_KV_HEAD_COUNTS(SPLASH_PREFILL_DRAFT_CONTEXT_KV_PAIR)
 #undef SPLASH_PREFILL_DRAFT_CONTEXT_KV_PAIR
 SPLASH_PREFILL_DRAFT_CONTEXT_KV(prefill_draft_context_kv_e5, SPLASH_DRAFT_KV_HEADS, RmsEpsilonE5, true)
 

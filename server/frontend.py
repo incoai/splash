@@ -241,19 +241,14 @@ class Frontend:
             served.max_context_tokens,
             served.max_concurrent_requests,
             quote_literals=chat_format.quote_literals,
-            # Tekken renders its own turns, which are not kept: it names no opening of the model's.
-            **(
-                {}
-                if chat_format == TEKKEN
-                else {
-                    "turn": (
-                        chat_format.turn_openings[1],
-                        chat_format.stop_tokens,
-                        chat_format.implied_closes,
-                        chat_format.call_syntax.call_tag,
-                        chat_format.call_syntax.value_open,
-                    )
-                }
+            turn=(
+                chat_format.turn_openings[1]
+                if len(chat_format.turn_openings) > 1
+                else "",
+                chat_format.stop_tokens,
+                chat_format.implied_closes,
+                chat_format.call_syntax.call_tag,
+                chat_format.call_syntax.value_open,
             ),
         )
         self.call_opening = (

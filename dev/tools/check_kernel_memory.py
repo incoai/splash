@@ -193,6 +193,16 @@ OWN: tuple[tuple[str, str, str], ...] = (
     ("clamped_squared_relu", "x", "each thread rewrites its own element"),
     ("shared_routed_sum", "shared", "each thread adds to its own element"),
     (
+        "latent_quantize_hidden",
+        "hidden",
+        "one threadgroup owns a row and finishes reading it before compacting it in place",
+    ),
+    (
+        "latent_correct_int8",
+        "out",
+        "one threadgroup per exceptional channel adds its blocks to distinct routed rows",
+    ),
+    (
         "wide_write wide_write_read_norm wide_write_read_norm_pair",
         "streams",
         "each thread rewrites its own quads of its row's streams",
@@ -609,7 +619,7 @@ class Module:
                 tensors = [
                     pointers
                     for pointers, operand, kind in zip(actual, given, given[1:])
-                    if named and "*" in operand and constant(kind) == 2
+                    if named and "*" in operand and kind.startswith("i32 ") and constant(kind) == 2
                 ]
                 if len(tensors) != named:
                     raise ValueError(f"unknown operands of {callee} in {name}")

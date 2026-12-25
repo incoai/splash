@@ -38,7 +38,6 @@ struct CommandLimits final {
   uint32_t tableLayer = 0;       // the layer that reads a streamed table's rows, where a prompt may lead; else 0
   // The fewest rows the command's faster path takes; commands below it are priced apart.
   uint32_t minimumUnitRows = 1;
-  uint32_t lanesPastChunk = 1;   // lanes whose rows may run past a chunk; a resident target runs a lane a stage
   uint32_t lanes = SPLASH_DEFAULT_LANES;  // the most requests the runtime runs at once
   // Lanes whose history may hold pages of only an index while the command runs; 0 for K/V that does not spill.
   uint32_t indexPageLanes = 0;
@@ -47,6 +46,8 @@ struct CommandLimits final {
   // The most query-key pairs of one attention layer, which the GPU's wait limit binds and only fewer rows lower.
   // Planning keeps to it; the runtime does not refuse more.
   uint64_t attentionPairs = std::numeric_limits<uint64_t>::max();
+  // A resident model can process a larger ungrouped chunk within its command's existing allocation.
+  uint32_t residentRows = SPLASH_PREFILL_TOKEN_BUDGET;
   bool operator==(const CommandLimits &) const = default;
 };
 

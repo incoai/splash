@@ -651,9 +651,9 @@ struct ResidentDecoder::Sequence final {
   }
 };
 
-uint64_t ResidentDecoder::requiredBytes(uint32_t context, uint32_t lanes, bool quantizeTrunk,
+uint64_t ResidentDecoder::requiredBytes(uint32_t context, uint32_t lanes, NemoLayout layout,
                                         uint64_t expertMemoryBytes, bool externalDraft, uint32_t imagePatches) {
-  return NemoChonk::requiredBytes(context, lanes, quantizeTrunk, expertMemoryBytes, externalDraft, imagePatches);
+  return NemoChonk::requiredBytes(context, lanes, layout, expertMemoryBytes, externalDraft, imagePatches);
 }
 
 ResidentDecoder::ResidentDecoder(metal::MetalBackend &backend, const std::filesystem::path &directory, uint32_t context,
@@ -662,7 +662,7 @@ ResidentDecoder::ResidentDecoder(metal::MetalBackend &backend, const std::filesy
                                  std::optional<std::filesystem::path> draftDirectory,
                                  metal::AllocationAdmission admit, const std::filesystem::path &outputKeepList,
                                  const std::filesystem::path &mtpKeepList, bool aneDelta, uint32_t rowBits,
-                                 bool headScreen)
+                                 bool headScreen, bool int8Activations)
     : lanes_(lanes),
       commandRows_(prefillCommandRows(context, NemoChonk::readsExperts(expertStreaming.memoryBytes))),
       pages_(NemoChonk::poolPageCount(context, lanes)),
@@ -670,9 +670,10 @@ ResidentDecoder::ResidentDecoder(metal::MetalBackend &backend, const std::filesy
       liveStates_(std::make_shared<std::atomic<uint32_t>>(0)),
       admit_(std::move(admit)),
       model_(backend, directory, context,
-             prefillChunkRows(context, NemoChonk::readsExperts(expertStreaming.memoryBytes)), imagePatches, lanes, quantizeTrunk, expertStreaming, std::move(draftDirectory),
+             prefillChunkRows(context, NemoChonk::readsExperts(expertStreaming.memoryBytes)), imagePatches, lanes,
+             quantizeTrunk, expertStreaming, std::move(draftDirectory),
              prefillGroupChunks(context, NemoChonk::readsExperts(expertStreaming.memoryBytes)), outputKeepList,
-             mtpKeepList, aneDelta, rowBits, headScreen),
+             mtpKeepList, aneDelta, rowBits, headScreen, int8Activations),
       laneOwner_(lanes) {
   telemetry_.visionArenaBytes = model_.visionArenaBytes();
 }
@@ -680,7 +681,7 @@ ResidentDecoder::ResidentDecoder(metal::MetalBackend &backend, const std::filesy
 ResidentDecoder::~ResidentDecoder() = default;
 
 uint64_t ResidentDecoder::bytesPerPage(kv::PageForm form) const noexcept {
-  return form == kv::PageForm::Full ? NemoChonk::pageBytes() : 0;
+  return form == kv::PageForm::Full ? model_.kvPageBytes() : 0;
 }
 
 metal::AllocationResult ResidentDecoder::allocateExtent(uint32_t extent, kv::PageForm form) {
@@ -713,10 +714,12 @@ void ResidentDecoder::clearPages(std::span<const uint32_t> pages) {
 }
 
 CommandLimits ResidentDecoder::commandLimits() const noexcept {
-  return {.commandRows = lanes_ > 1 ? std::min(commandRows_, kRows) : commandRows_,  // I043: the scheduler cuts no streamed command
-          .lanesPastChunk = lanes_,
+  // I043: the scheduler cuts no streamed command, so a second lane holds one to a chunk.
+  const uint32_t rows = lanes_ > 1 ? std::min(commandRows_, kRows) : commandRows_;
+  return {.commandRows = rows,
           .lanes = lanes_,
-          .streamsWeights = model_.streamsExperts()};
+          .streamsWeights = model_.streamsExperts(),
+          .residentRows = rows};
 }
 
 StateAdmission ResidentDecoder::begin(const ModelRequest &request) {

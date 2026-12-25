@@ -321,6 +321,7 @@ $T/gguf-moe-benchmark: dev/benchmarks/gguf_moe_benchmark.mm $(LIB)
 $T/message-gate-benchmark: dev/benchmarks/message_gate_benchmark.mm $(LIB)
 $T/vision-tower-benchmark: dev/benchmarks/vision_tower_benchmark.mm $(LIB)
 $T/dense-linear-benchmark: dev/benchmarks/dense_linear_benchmark.mm $(LIB)
+$T/nano-q8: dev/benchmarks/nano_q8.mm $(LIB)
 $T/backend-benchmark: dev/benchmarks/backend_benchmark.mm $(LIB) $(BUILD_ID_HEADER)
 $T/weight-digests: dev/tools/weight_digests.mm
 $T/write-test-clip: dev/tools/write_test_clip.mm

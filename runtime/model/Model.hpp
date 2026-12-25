@@ -607,7 +607,7 @@ static_assert(ExecutionLimits::maximumStepRows >= ExecutionLimits::maximumBatchW
 // How a prefill command's lanes fill its chunks one after another; `rows` includes those a chunk leaves empty.
 struct ChunkFill final {
   uint64_t rows = 0;
-  uint32_t lanesPastChunk = 0;  // limits.lanesPastChunk at most
+  uint32_t lanesPastChunk = 0;  // one at most: a group has one scratch cell for the state between a lane's parts
   void add(uint32_t laneRows) noexcept {
     constexpr uint64_t chunk = ExecutionLimits::prefillTokenBudget;
     if (!laneRows)
@@ -645,7 +645,7 @@ commandViolation(const CommandLimits &limits, const BatchPlan &plan,
   }
   if (fill.rows > limits.commandRows)
     return "a prefill command's rows exceed its chunks";
-  if (fill.lanesPastChunk > limits.lanesPastChunk)
+  if (fill.lanesPastChunk > 1)
     return "several lanes' rows run past a prefill chunk";
   if (indexed > limits.indexPageLanes)
     return "a prefill command streams the history of more lanes than the runtime reads";

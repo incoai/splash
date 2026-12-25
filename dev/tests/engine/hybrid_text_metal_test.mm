@@ -35,6 +35,7 @@ namespace {
 
 using namespace splash::test;
 using namespace splash::metal;
+using splash::ops::SparseHistory;
 using splash::roundBfloat16;
 using splash::widenBfloat16;
 
@@ -48,7 +49,7 @@ uint16_t *bits(MetalBuffer b) { return static_cast<uint16_t *>(b.contents()); }
 
 // The last dense row and nine sparse rows span two pages. Only the newest
 // key and token zero carry nonzero values. A future key must never win.
-void pagedAttention(MetalBackend &backend) {
+void pagedAttention(MetalBackend &backend, bool int8Index) {
   constexpr uint32_t first = SPARSE_KEYS - 1, rows = 10, end = first + rows;
   constexpr uint32_t page = SPLASH_TARGET_KV_BLOCK_TOKENS;
   constexpr uint32_t count = (end + page - 1) / page;
@@ -60,7 +61,7 @@ void pagedAttention(MetalBackend &backend) {
   const auto indexQ = zeros(backend, rows * SPARSE_INDEX_HEADS * index * 2);
   const auto heads = zeros(backend, rows * SPARSE_INDEX_HEADS * 2);
   const auto indexK = zeros(backend, count * page * index);
-  const auto indexScales = zeros(backend, count * page);
+  const auto indexScales = zeros(backend, count * page * SparseHistory::indexScaleBytes(int8Index));
   const auto keys = zeros(backend, count * page * width);
   const auto keyScales = zeros(backend, count * page * (width / 128u));
   const auto values = zeros(backend, count * page * width);
@@ -89,8 +90,9 @@ void pagedAttention(MetalBackend &backend) {
   }
   CommandGraph graph;
   auto quantizeAt = [&](MetalBuffer x, MetalBuffer codes, MetalBuffer scales, uint32_t pos, uint32_t n, uint32_t dim) {
-    graph.add("sparse_quantize_fp8", {x, codes, scales, pages}, SparseRows{pos, n, dim, 1, 0},
-              {n * dim / 128, 1, 1}, {128, 1, 1});
+    const bool i8 = int8Index && dim == index;
+    graph.add(i8 ? "quantize_index_k" : "sparse_quantize_fp8", {x, codes, scales, pages},
+              SparseRows{pos, n, dim, 1, 0}, {n * dim / 128, 1, 1}, {i8 ? 32u : 128u, 1, 1});
   };
   quantizeAt(initK, keys, keyScales, 0, 1, width);
   quantizeAt(initV, values, valueScales, 0, 1, width);
@@ -100,7 +102,8 @@ void pagedAttention(MetalBackend &backend) {
   quantizeAt(freshIndex, indexK, indexScales, first, rows, index);
 
   const SparseRows range{first, rows, end, 1, 0};
-  graph.add("sparse_token_scores_decode", {indexQ, indexK, indexScales, heads, scores, pages}, range,
+  graph.add(int8Index ? "sparse_token_scores_decode_i8" : "sparse_token_scores_decode",
+            {indexQ, indexK, indexScales, heads, scores, pages}, range,
             {(end + 63) / 64, (rows + 3) / 4, 1}, {128, 1, 1});
   splash::ops::SparseSelect::add(graph, scores, positions, rows, {first, end, SPARSE_KEYS, 1, 0});
   graph.add("sparse_mqa_fp8", {q, keys, keyScales, values, valueScales, positions, out, pages}, range,
@@ -157,10 +160,78 @@ void pagedAttention(MetalBackend &backend) {
   static_cast<void>(backend.submitCommandAsync(scoreGraph.dispatches()).wait());
   const auto *sp = static_cast<const float *>(pPrefill.contents());
   const auto *sd = static_cast<const float *>(pDecode.contents());
-  for (uint32_t r = 0; r < prefillRows; ++r)
+  for (uint32_t r = 0; r < prefillRows; ++r) {
     for (uint32_t k = 0; k <= (prefillKeys - prefillRows) + r; ++k)
       require(std::abs(sp[r * prefillKeys + k] - sd[r * prefillKeys + k]) <= 1e-3F,
               "prefill and decode FP8 indexer scores differ");
+  }
+  if (!int8Index) return;
+
+  // A partial last tile, reversed pages and the MTP shift exercise both
+  // page crossings in each 64-key tile. Include an all-zero key and head.
+  constexpr uint32_t n = prefillRows - 3, length = prefillKeys - 1;
+  std::fill_n(bits(pRawK), index, 0);
+  std::fill_n(bits(pQ), index, 0);
+  const auto ks = sharedBuffer(backend, prefillKeys * sizeof(_Float16));
+  const auto q8 = sharedBuffer(backend, n * SPARSE_INDEX_HEADS * index);
+  const auto qs = sharedBuffer(backend, n * SPARSE_INDEX_HEADS * sizeof(float));
+  CommandGraph i8;
+  i8.add("quantize_index_k", {pRawK, pK, ks, pPages}, SparseRows{0, length, index, 1, 1},
+         {length, 1, 1}, {32, 1, 1});
+  i8.add("quantize_index_q", {pQ, q8, qs}, {n * SPARSE_INDEX_HEADS, 1, 1}, {32, 1, 1});
+  i8.add("score_i8_64", {q8, pK, ks, pH, pPrefill, pPages}, SparseRows{length - n, n, length, 1, 1},
+         {(length + 63) / 64, (n + 15) / 16, 1}, {128, 1, 1});
+  i8.alsoBind(qs);
+  static_cast<void>(backend.submitCommandAsync(i8.dispatches()).wait());
+
+  const auto *qc = static_cast<const int8_t *>(q8.contents());
+  const auto *kc = static_cast<const int8_t *>(pK.contents());
+  const auto *qScale = static_cast<const float *>(qs.contents());
+  const auto *kScale = static_cast<const _Float16 *>(ks.contents());
+  const auto slot = [&](uint32_t pos) { return (prefillPages - 1 - (pos + 1) / page) * page + (pos + 1) % page; };
+  const auto checkVector = [&](const uint16_t *src, const int8_t *codes, float scale) {
+    float peak = 0;
+    for (uint32_t j = 0; j < index; ++j) peak = std::max(peak, std::abs(widenBfloat16(src[j])));
+    require(std::abs(127 * scale - peak) <= peak * 0.0005F, "incorrect INT8 index scale");
+    for (uint32_t j = 0; j < index; ++j)
+      require(std::abs(codes[j] - (scale ? widenBfloat16(src[j]) / scale : 0.0F)) <= 0.5001F,
+              "incorrect signed INT8 index code");
+  };
+  for (uint32_t h = 0; h < n * SPARSE_INDEX_HEADS; ++h)
+    checkVector(bits(pQ) + h * index, qc + h * index, qScale[h]);
+  for (uint32_t k = 0; k < length; ++k)
+    checkVector(bits(pRawK) + k * index, kc + slot(k) * index, kScale[slot(k)]);
+  for (uint32_t r = 0; r < n; ++r) {
+    for (uint32_t k = 0; k <= length - n + r; ++k) {
+      float expected = 0;
+      for (uint32_t h = r * SPARSE_INDEX_HEADS; h < (r + 1) * SPARSE_INDEX_HEADS; ++h) {
+        int dot = 0;
+        for (uint32_t j = 0; j < index; ++j) dot += qc[h * index + j] * kc[slot(k) * index + j];
+        expected += std::max(0, dot) * qScale[h] * widenBfloat16(bits(pH)[h]);
+      }
+      expected *= float(kScale[slot(k)]) / std::sqrt(float(SPARSE_INDEX_HEADS * index));
+      require(std::abs(sp[r * length + k] - expected) < 1e-5F, "incorrect paged INT8 prefill score");
+    }
+  }
+
+  // A tiny BF16 row must quantize to zero. A large key must keep a finite FP16 scale.
+  std::fill_n(bits(pQ), index, roundBfloat16(0x1p-100f));
+  std::fill_n(bits(pRawK), index, roundBfloat16(0x1p+24f));
+  std::fill_n(bits(pRawK) + index, index, roundBfloat16(0x1p-100f));
+  std::fill_n(bits(pQ) + index, LATENT_WIDTH, roundBfloat16(0x1p-124f));
+  CommandGraph extremes;
+  extremes.add("quantize_index_q", {pQ, q8, qs}, {1, 1, 1}, {32, 1, 1});
+  extremes.add("quantize_index_k", {pRawK, pK, ks, pPages}, SparseRows{0, 2, index, 1, 1}, {2, 1, 1}, {32, 1, 1});
+  extremes.add("latent_quantize_x", {backend.view(pQ, index * 2, LATENT_WIDTH * 2),
+                                     backend.view(q8, index, LATENT_WIDTH), backend.view(qs, 4, 4)},
+               {1, 1, 1}, {32, 1, 1});
+  static_cast<void>(backend.submitCommandAsync(extremes.dispatches()).wait());
+  require(qScale[0] == 0 && qScale[1] == 0 &&
+              std::all_of(qc, qc + index + LATENT_WIDTH, [](auto code) { return code == 0; }),
+          "tiny INT8 activation was not cleared");
+  require(kScale[slot(0)] == 65504 && kc[slot(0) * index] == 127 && kScale[slot(1)] == 0 &&
+              kc[slot(1) * index] == 0,
+          "INT8 key scale exceeded the FP16 range");
 }
 
 // Compare the batched and one-row projections with different routes per
@@ -333,7 +404,7 @@ void groupedExperts(MetalBackend &backend) {
 
 // A long projection and two shorter ones must round the same non-power-of-two
 // scales identically. The last row tile is partial and delta's output is live.
-void q8Prefill(MetalBackend &backend) {
+void q8Prefill(MetalBackend &backend, bool int8Activations) {
   constexpr uint32_t rows = 2079, inputs = GDP_OUTPUT, outputs = 384, split = 1024;
   const auto padded = splash::ops::DenseLinear::paddedRows(rows);
   const auto codes = sharedBuffer(backend, outputs * inputs);
@@ -361,7 +432,7 @@ void q8Prefill(MetalBackend &backend) {
 
   // A larger context leaves the score tile using the expansion's scratch.
   for (uint32_t context : {8192u, 458752u}) {
-    splash::ops::HybridText text(backend, rows, context);
+    splash::ops::HybridText text(backend, rows, context, LATENT_ROUTES, int8Activations);
     auto *x = bits(text.delta.output);
     for (uint32_t i = 0; i < padded * inputs; ++i)
       x[i] = roundBfloat16(float(int(rng() % 2048) - 1024) / 1024);
@@ -474,6 +545,38 @@ void projectionsAndArgmax(MetalBackend &backend) {
           static_cast<void>(backend.submitCommandAsync(sg.dispatches()).wait());
           require(*static_cast<const uint32_t *>(qWinner.contents()) < outputs,
                   "draft Q4 Gumbel-max produced invalid token");
+        }
+      }
+    }
+  }
+  // HybridText::project BF16 dispatch across Apple9 and Apple10+ row classes
+  // (16-row 2-lane verify head, 37-row and 74-row multi-tile router prefill).
+  {
+    constexpr uint32_t inputs = 128, outputs = 192;
+    splash::ops::HybridText text(backend, 128, 256);
+    const auto w = sharedBuffer(backend, outputs * inputs * 2);
+    for (uint32_t i = 0; i < outputs * inputs; ++i) bits(w)[i] = roundBfloat16(float(int(rng() % 17) - 8) / 8.0F);
+    const splash::ops::TextMatrix mat{w, outputs, inputs};
+    for (const uint32_t rows : {16u, 37u, 74u}) {
+      const uint32_t padded = splash::ops::DenseLinear::paddedRows(rows);
+      const auto x = sharedBuffer(backend, padded * inputs * 2);
+      const auto yF32 = sharedBuffer(backend, rows * outputs * 4);
+      const auto yBf16 = sharedBuffer(backend, rows * outputs * 2);
+      for (uint32_t i = 0; i < rows * inputs; ++i) bits(x)[i] = roundBfloat16(float(int(rng() % 17) - 8) / 8.0F);
+      CommandGraph graph;
+      text.project(graph, mat, x, yF32, rows, true);
+      text.project(graph, mat, x, yBf16, rows, false);
+      static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
+      const auto *gotF32 = static_cast<const float *>(yF32.contents());
+      const auto *gotBf16 = bits(yBf16);
+      for (uint32_t r = 0; r < rows; ++r) {
+        for (uint32_t c = 0; c < outputs; ++c) {
+          double ref = 0;
+          for (uint32_t k = 0; k < inputs; ++k)
+            ref += double(widenBfloat16(bits(x)[r * inputs + k])) * double(widenBfloat16(bits(w)[c * inputs + k]));
+          require(std::abs(gotF32[r * outputs + c] - float(ref)) < 1e-2F, "HybridText::project bf16->f32 mismatch");
+          require(std::abs(widenBfloat16(gotBf16[r * outputs + c]) - float(ref)) < 0.05F,
+                  "HybridText::project bf16->bf16 mismatch");
         }
       }
     }
@@ -1129,7 +1232,7 @@ void multiRequestKernels(MetalBackend &backend) {
 // Verify HybridText::attention produces identical row-0 output across split
 // boundaries whether run as 1-row decode, 4-row speculative verification, or
 // ragged multi-lane batches (both FP8 Target and BF16 Prediction caches).
-void attentionSplitBoundaryParity(MetalBackend &backend) {
+void attentionSplitBoundaryParity(MetalBackend &backend, bool int8Index) {
   constexpr uint32_t kLaneCtx = 2176u;
   constexpr uint32_t kTotalCtx = kLaneCtx * 2u;
   constexpr uint32_t kPage = SPLASH_TARGET_KV_BLOCK_TOKENS;
@@ -1186,7 +1289,7 @@ void attentionSplitBoundaryParity(MetalBackend &backend) {
     w.qHeads = {qh, qhOut, WIDE_WIDTH};
   }
 
-  splash::ops::HybridText ht(backend, 16, kTotalCtx);
+  splash::ops::HybridText ht(backend, 16, kTotalCtx, LATENT_ROUTES, int8Index);
   const auto pages0 = sharedBuffer(backend, kLanePages * 4);
   const auto pages1 = sharedBuffer(backend, kLanePages * 4);
   for (uint32_t i = 0; i < kLanePages; ++i) {
@@ -1200,7 +1303,7 @@ void attentionSplitBoundaryParity(MetalBackend &backend) {
       sharedBuffer(backend, kTotalCtx * SPARSE_MQA_WIDTH),
       sharedBuffer(backend, kTotalCtx * 2u),
       sharedBuffer(backend, kTotalCtx * SPARSE_INDEX_WIDTH),
-      sharedBuffer(backend, kTotalCtx),
+      sharedBuffer(backend, kTotalCtx * SparseHistory::indexScaleBytes(int8Index)),
   };
   splash::ops::SparseHistory predCache{
       sharedBuffer(backend, kTotalCtx * SPARSE_MQA_WIDTH * 2u),
@@ -1208,7 +1311,7 @@ void attentionSplitBoundaryParity(MetalBackend &backend) {
       sharedBuffer(backend, kTotalCtx * SPARSE_MQA_WIDTH * 2u),
       {},
       sharedBuffer(backend, kTotalCtx * SPARSE_INDEX_WIDTH),
-      sharedBuffer(backend, kTotalCtx),
+      sharedBuffer(backend, kTotalCtx * SparseHistory::indexScaleBytes(int8Index)),
   };
   {
     auto rawK = sharedBuffer(backend, kTotalCtx * SPARSE_MQA_WIDTH * 2u);
@@ -1224,10 +1327,10 @@ void attentionSplitBoundaryParity(MetalBackend &backend) {
           SparseRows{0, kTotalCtx, SPARSE_MQA_WIDTH, 1, 0}, {kTotalCtx * SPARSE_MQA_WIDTH / 128u, 1, 1}, {128, 1, 1});
     g.add("sparse_quantize_fp8", {rawV, targetCache.values, targetCache.valueScales, ht.pages},
           SparseRows{0, kTotalCtx, SPARSE_MQA_WIDTH, 1, 0}, {kTotalCtx * SPARSE_MQA_WIDTH / 128u, 1, 1}, {128, 1, 1});
-    g.add("sparse_quantize_fp8", {rawIK, targetCache.index, targetCache.indexScales, ht.pages},
-          SparseRows{0, kTotalCtx, SPARSE_INDEX_WIDTH, 1, 0}, {kTotalCtx * SPARSE_INDEX_WIDTH / 128u, 1, 1}, {128, 1, 1});
-    g.add("sparse_quantize_fp8", {rawIK, predCache.index, predCache.indexScales, ht.pages},
-          SparseRows{0, kTotalCtx, SPARSE_INDEX_WIDTH, 1, 0}, {kTotalCtx * SPARSE_INDEX_WIDTH / 128u, 1, 1}, {128, 1, 1});
+    for (const auto *cache : {&targetCache, &predCache})
+      g.add(int8Index ? "quantize_index_k" : "sparse_quantize_fp8",
+            {rawIK, cache->index, cache->indexScales, ht.pages}, SparseRows{0, kTotalCtx, SPARSE_INDEX_WIDTH, 1, 0},
+            {kTotalCtx, 1, 1}, {int8Index ? 32u : 128u, 1, 1});
     static_cast<void>(backend.submitCommandAsync(g.dispatches()).wait());
   }
 
@@ -1238,7 +1341,8 @@ void attentionSplitBoundaryParity(MetalBackend &backend) {
   // 1. Single-lane 1-row decode vs 4-row speculative verify across split boundaries.
   for (const auto pass : {splash::ops::SparsePass::Target, splash::ops::SparsePass::Prediction}) {
     const auto &cache = pass == splash::ops::SparsePass::Target ? targetCache : predCache;
-    for (uint32_t pos : {63u, 124u, 125u, 126u, 127u, 128u, 188u, 190u, 252u, 254u, 255u, 510u, 1022u, 2046u, 2047u}) {
+    for (uint32_t pos : {63u, 124u, 125u, 126u, 127u, 128u, 188u, 190u, 252u, 254u, 255u, 510u, 1022u, 2046u,
+                         2047u, 2048u, 2079u}) {
       std::memcpy(ht.input.contents(), inRows.contents(), WIDE_WIDTH * 2u);
       const splash::ops::AttentionLane single{0u, 1u, pos, pages0};
       {
@@ -1261,7 +1365,7 @@ void attentionSplitBoundaryParity(MetalBackend &backend) {
   }
 
   // 2. Multi-lane batched attention with ragged lengths and totalRows = 8 (previously halved mqaSplits).
-  for (uint32_t pos0 : {126u, 255u, 2047u}) {
+  for (uint32_t pos0 : {126u, 255u, 2047u, 2048u, 2079u}) {
     std::memcpy(ht.input.contents(), inRows.contents(), WIDE_WIDTH * 2u);
     const splash::ops::AttentionLane solo{0u, 1u, pos0, pages0};
     {
@@ -2676,10 +2780,26 @@ void proxyDraftHeadAndFusedRoutes(MetalBackend &backend) {
 void sizingAndStepScratch(MetalBackend &backend) {
   using splash::model::NemoChonk;
   using splash::ops::Pixtral;
+  constexpr splash::model::NemoLayout q8{.q8Trunk = true};
+  for (bool int8 : {false, true}) {
+    const uint64_t layerPage = splash::kv::kPageTokens * (int8 ? 646u : 645u);
+    require(NemoChonk::pageBytes({.hasPredictor = false, .int8Activations = int8}) == 8u * layerPage &&
+                NemoChonk::pageBytes({.int8Activations = int8}) == 9u * layerPage,
+            "incorrect index scale or predictor page size");
+    for (bool external : {false, true}) {
+      const splash::model::NemoLayout noMtp{.q8Trunk = true, .hasPredictor = external, .int8Activations = int8};
+      const auto bytes = [&](uint32_t context) {
+        return NemoChonk::nonExpertBytes(context, 1u, noMtp, external);
+      };
+      const uint32_t extraPages = NemoChonk::pageCount(8192u) - NemoChonk::pageCount(4096u);
+      require(bytes(8192u) - bytes(4096u) == 8u * layerPage * extraPages,
+              "predictorless KV budget includes MTP pages");
+    }
+  }
   // Vision sizing must account for both Pixtral weights (~3.2 GiB) and patch arena.
-  const uint64_t noVision = NemoChonk::nonExpertBytes(400000u, 2u, true, false, 0u);
-  const uint64_t smallVision = NemoChonk::nonExpertBytes(400000u, 2u, true, false, 4096u);
-  const uint64_t fullVision = NemoChonk::nonExpertBytes(400000u, 2u, true, false, 12100u);
+  const uint64_t noVision = NemoChonk::nonExpertBytes(400000u, 2u, q8, false, 0u);
+  const uint64_t smallVision = NemoChonk::nonExpertBytes(400000u, 2u, q8, false, 4096u);
+  const uint64_t fullVision = NemoChonk::nonExpertBytes(400000u, 2u, q8, false, 12100u);
   require(smallVision - noVision == (3200ULL << 20) + Pixtral::plannedArenaBytes(4096u),
           "nonExpertBytes small-vision delta mismatch");
   require(fullVision - noVision == (3200ULL << 20) + Pixtral::plannedArenaBytes(12100u),
@@ -2687,24 +2807,24 @@ void sizingAndStepScratch(MetalBackend &backend) {
   require(fullVision > smallVision && fullVision - noVision > (3700ULL << 20),
           "nonExpertBytes vision budget undercounts Pixtral weights or arena");
   // Resident requiredBytes must use the same nonExpertBytes formula (including long-context scratch).
-  require(NemoChonk::requiredBytes(1048576u, 1u, false, 0u, false, 12100u) ==
-              NemoChonk::nonExpertBytes(1048576u, 1u, false, false, 12100u) + NemoChonk::totalExpertMemoryBytes(),
+  require(NemoChonk::requiredBytes(1048576u, 1u, {}, 0u, false, 12100u) ==
+              NemoChonk::nonExpertBytes(1048576u, 1u, {}, false, 12100u) + NemoChonk::totalExpertMemoryBytes(),
           "resident requiredBytes diverged from nonExpertBytes + totalExpertMemoryBytes");
   // Streamed prefill groups reserve (groupChunks - 1) extra FP32 wide-stream chunks.
   constexpr uint64_t kStreamChunkBytes = 4096ULL * 3ULL * WIDE_WIDTH * 4ULL;
-  require(NemoChonk::nonExpertBytes(4096u, 1u, true, false, 0u, true) ==
-              NemoChonk::nonExpertBytes(4096u, 1u, true, false, 0u, false),
+  require(NemoChonk::nonExpertBytes(4096u, 1u, q8, false, 0u, true) ==
+              NemoChonk::nonExpertBytes(4096u, 1u, q8, false, 0u, false),
           "4K context should reserve no extra streamed prefill chunk");
-  require(NemoChonk::nonExpertBytes(8192u, 1u, true, false, 0u, true) -
-                  NemoChonk::nonExpertBytes(8192u, 1u, true, false, 0u, false) ==
+  require(NemoChonk::nonExpertBytes(8192u, 1u, q8, false, 0u, true) -
+                  NemoChonk::nonExpertBytes(8192u, 1u, q8, false, 0u, false) ==
               kStreamChunkBytes,
           "8K streamed context extra prefill chunk bytes mismatch");
-  require(NemoChonk::nonExpertBytes(131072u, 1u, true, false, 0u, true) -
-                  NemoChonk::nonExpertBytes(131072u, 1u, true, false, 0u, false) ==
+  require(NemoChonk::nonExpertBytes(131072u, 1u, q8, false, 0u, true) -
+                  NemoChonk::nonExpertBytes(131072u, 1u, q8, false, 0u, false) ==
               3ULL * kStreamChunkBytes,
           "128K streamed context extra prefill chunk bytes mismatch");
-  require(NemoChonk::requiredBytes(131072u, 1u, true, NemoChonk::minimumExpertMemoryBytes(), false, 0u) ==
-              NemoChonk::nonExpertBytes(131072u, 1u, true, false, 0u, true) + NemoChonk::minimumExpertMemoryBytes(),
+  require(NemoChonk::requiredBytes(131072u, 1u, q8, NemoChonk::minimumExpertMemoryBytes(), false, 0u) ==
+              NemoChonk::nonExpertBytes(131072u, 1u, q8, false, 0u, true) + NemoChonk::minimumExpertMemoryBytes(),
           "streamed requiredBytes diverged from nonExpertBytes(..., streamedExperts=true)");
 
   // HybridText scratch buffers must release cleanly via StepScratch and restore constants intact.
@@ -3099,12 +3219,15 @@ int main(int argc, char **argv) {
       require(used <= (1536ULL << 20), "wide Nano scratch no longer fits 1.5 GiB");
       std::cout << "wide workspace " << (used >> 20) << " MiB\n";
     }
-    pagedAttention(backend);
+    for (bool int8 : {false, true}) {
+      if (int8 && backend.capabilities().gpuClass() < splash::GpuClass::Apple10) continue;
+      pagedAttention(backend, int8);
+      q8Prefill(backend, int8);
+      attentionSplitBoundaryParity(backend, int8);
+    }
     groupedExperts(backend);
     projectionsAndArgmax(backend);
-    q8Prefill(backend);
     multiRequestKernels(backend);
-    attentionSplitBoundaryParity(backend);
     proxyDraftHeadAndFusedRoutes(backend);
     sizingAndStepScratch(backend);
     if (argc == 5) {

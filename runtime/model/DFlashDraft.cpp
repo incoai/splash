@@ -43,14 +43,18 @@ DFlashDraftLayout draftLayout(uint32_t hiddenSize, uint32_t vocabularySize, uint
   if (!intermediateSize || intermediateSize % 64)
     throw std::invalid_argument("a DFlash2 draft's intermediate size is a positive multiple of 64");
   if (!(rotaryTheta > 0)) throw std::invalid_argument("a DFlash2 draft's rotary theta is positive");
-  if (heads.convTaps != SPLASH_DRAFT_CONVOLUTION_TAPS && heads.convTaps != SPLASH_DRAFT_CONVOLUTION_MAX_TAPS)
+  if (heads.convTaps != 2u && heads.convTaps != 4u)
     throw std::invalid_argument("a DFlash2 draft's convolution has 2 or 4 taps");
-  if (!draft_heads_compiled(heads.query, heads.kv, heads.queryRows)) {
+  if (!draft_heads_compiled(heads.query, heads.kv, heads.longestBlock)) {
     std::vector<std::string> pairs;
-#define SPLASH_DRAFT_HEADS_NAME(q, kv, suffix, kv_suffix) pairs.push_back(std::to_string(q) + " over " + std::to_string(kv));
+#define SPLASH_DRAFT_HEADS_NAME(q, kv, suffix, kv_suffix)                                                              \
+  pairs.push_back(std::to_string(q) + " over " + std::to_string(kv));
+#define SPLASH_DRAFT_WIDE_HEADS_NAME(q, kv, r, gq, suffix, kv_suffix)                                                  \
+  pairs.push_back(std::to_string(q) + " over " + std::to_string(kv));
     SPLASH_DRAFT_HEAD_PAIRS(SPLASH_DRAFT_HEADS_NAME)
+    SPLASH_DRAFT_WIDE_HEAD_PAIRS(SPLASH_DRAFT_WIDE_HEADS_NAME)
 #undef SPLASH_DRAFT_HEADS_NAME
-    pairs.push_back(std::to_string(SPLASH_DRAFT_TENSORFOLD_QUERY_HEADS) + " over 8");
+#undef SPLASH_DRAFT_WIDE_HEADS_NAME
     std::string compiled = pairs.front();
     for (size_t i = 1; i < pairs.size(); ++i) compiled += (i + 1 == pairs.size() ? " and " : ", ") + pairs[i];
     throw std::invalid_argument("a DFlash2 draft's attention has " + std::to_string(heads.query) + " query heads over " +
@@ -69,11 +73,10 @@ DFlashDraftLayout draftLayout(uint32_t hiddenSize, uint32_t vocabularySize, uint
                            .kvHeads = heads.kv,
                            .causalAttention = heads.causal,
                            .rmsEpsilon = rmsEpsilon,
-                           .convTaps = heads.convTaps,
-                           .queryRows = heads.queryRows,
-                           .noRopeLayerMask = heads.noRopeLayerMask,
                            .targetLayerCount = static_cast<uint32_t>(targetLayers.size()),
-                           .longestBlock = heads.longestBlock};
+                           .longestBlock = heads.longestBlock,
+                           .convTaps = heads.convTaps,
+                           .noRopeLayerMask = heads.noRopeLayerMask};
   std::ranges::copy(targetLayers, layout.targetLayers.begin());
   return layout;
 }
@@ -159,13 +162,13 @@ ops::DraftLogits DFlashDraft::logits(const DFlashDraftStep &step) const {
 
 uint64_t DFlashDraft::logitFloats(const DFlashDraftStep &step, size_t index) const {
   const ops::Projection &head = vocabularies_[index].head;
-  const uint32_t rows = step.holding[index] * proposals(static_cast<uint32_t>(step.lanes.size()));
+  const uint32_t rows = step.holding[index] * (blockRows(static_cast<uint32_t>(step.lanes.size())) - 1);
   return uint64_t{operators_.decodeLinear().storageRows(rows, head.shape())} * head.outputSize;
 }
 
 void DFlashDraft::addSelection(metal::CommandGraph &graph, const ops::DraftSelectorBuffers &buffers,
                                const DFlashDraftStep &step) const {
-  const uint32_t lanes = static_cast<uint32_t>(step.lanes.size()), positions = proposals(lanes);
+  const uint32_t lanes = static_cast<uint32_t>(step.lanes.size()), positions = blockRows(lanes) - 1;
   selector_.add(graph, buffers, {weights_.predecessorCodebook, weights_.successorCodebook}, logits(step), step.lanes,
                 operators_.draftSelectorShards(lanes, positions), finish_.softcap, positions);
 }
@@ -238,7 +241,8 @@ void DFlashDraft::addContextKv(metal::CommandGraph &graph,
           backend_.view(buffers.ropeSin, ropeOffset,
                         uint64_t{span.rows} * (layout.attentionHeadDimension / 2) * sizeof(float)),
           span.ring[layer].keys, span.ring[layer].values, span.rows,
-          span.startPosition, layout.attentionShape(), layerUsesRope(layout.noRopeLayerMask, layer));
+          span.startPosition, layout.attentionShape(),
+          layerUsesRope(layout.noRopeLayerMask, layer));
     }
   }
 }
@@ -323,13 +327,13 @@ void DFlashDraft::addHead(metal::CommandGraph &graph, const DFlashDecodeBuffers 
   const ops::LinearScratch &scratch = buffers.linearScratch;
   // Neighboring lanes are one copy. A lane's first query row is its anchor's, whose logits nothing reads.
   const uint32_t lanes = static_cast<uint32_t>(step.lanes.size()), queryRows = blockRows(lanes),
-                 proposed = this->proposals(lanes), rows = lanes * proposed;
+                 proposals = queryRows - 1, rows = lanes * proposals;
   for (uint32_t place = 0, run = 0; place < lanes; place += run) {
     for (run = 1; place + run < lanes && step.order[place + run] == step.order[place] + run;) ++run;
     ops::RowCopy::add(graph, buffers.hidden[layout.layers & 1],
                       {.row = step.order[place], .stride = queryRows * layout.hiddenSize, .column = layout.hiddenSize},
-                      buffers.normalized, {.row = place, .stride = proposed * layout.hiddenSize}, run,
-                      proposed * layout.hiddenSize);
+                      buffers.normalized, {.row = place, .stride = proposals * layout.hiddenSize}, run,
+                      proposals * layout.hiddenSize);
   }
   // The head is the target's weights, so it runs on the target's plans of a decode step, as its scratch is sized. The
   // selector reuses the table the head leaves when the layouts match.
@@ -346,7 +350,7 @@ void DFlashDraft::addHead(metal::CommandGraph &graph, const DFlashDecodeBuffers 
                           {.input = buffers.finalHidden,
                            .output = backend_.view(buffers.logits, first * sizeof(float), floats * sizeof(float)),
                            .scratch = scratch, .prepared = prepared},
-                          head, target.plan(head, step.holding[index] * proposed));
+                          head, target.plan(head, step.holding[index] * proposals));
     first += floats;
     // The first block holds every lane's rows, so a table it prepares holds every later block's.
     if (!index)
@@ -400,19 +404,22 @@ void DFlashDraft::addContextCommit(
     ops::DraftAttention::addContextCommit(
         graph, buffers.contextKv, weights_.layers[layer].keyNorm, buffers.ropeCos,
         buffers.ropeSin, buffers.rings[layer], buffers.retainedRows, buffers.laneRows,
-        startPositions, step, layout.attentionShape(), layerUsesRope(layout.noRopeLayerMask, layer));
+        startPositions, step, layout.attentionShape(),
+        layerUsesRope(layout.noRopeLayerMask, layer));
   }
 }
 
 DFlashDraftWeights loadDFlashDraftWeights(metal::MetalBackend &backend,
                                           DraftCheckpointLoader &files,
                                           DFlashDraftLayout layout) {
+  if (layout.convTaps != 2u && layout.convTaps != 4u)
+    throw WeightStoreError("draft convolution kernels are compiled for 2 or 4 taps");
   const uint64_t allocationBaseline = backend.memoryStats().allocatedBytes;
   DFlashDraftWeights result;
   result.layout = layout;
   result.layers.reserve(layout.layers);
-  const uint64_t convolutionBytes =
-      uint64_t{SPLASH_DRAFT_CONVOLUTION_STAGES} * layout.convTaps * layout.hiddenSize * kBFloat16Bytes;
+  const uint64_t convolutionBytes = uint64_t{SPLASH_DRAFT_CONVOLUTION_STAGES} * layout.convTaps *
+                                    layout.hiddenSize * kBFloat16Bytes;
   const uint64_t headNormBytes = uint64_t{layout.attentionHeadDimension} * kBFloat16Bytes;
 
   const auto norm = [&](WeightFile &file, std::string_view label) {

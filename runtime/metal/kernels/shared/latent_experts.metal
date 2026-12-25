@@ -1,5 +1,7 @@
 #include "metal/abi/LatentExperts.h"
+#include "metal/kernels/common/int8_activations.h"
 #include "metal/kernels/common/latent_quant.h"
+#include "metal/kernels/common/matmul_lanes.h"
 
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
 using namespace metal;
@@ -546,6 +548,259 @@ kernel void text_project_q8_f32_m64(device bfloat *x [[buffer(0)]], device const
                                     uint tid [[thread_index_in_threadgroup]]) {
   alignas(16) threadgroup bfloat w_stage[64 * 64]; // 8 KiB
   text_project_q8_tile_impl<64, 64, 4, 0>(x, codes, scales, y, p, w_stage, g, tid);
+}
+
+template <class T>
+__attribute__((always_inline)) inline void text_int8_put(thread T &ct, int base, uint word) {
+  const char4 quad = as_type<char4>(word);
+  ct[base] = quad.x;
+  ct[base + 1] = quad.y;
+  ct[base + 2] = quad.z;
+  ct[base + 3] = quad.w;
+}
+
+inline uint2 text_int8_walk(uint at, uint2 grid, uint down) {
+  const uint block = at / (down * grid.x);
+  const uint height = min(down, grid.y - block * down);
+  const uint i = at - block * down * grid.x;
+  return uint2(i / height, block * down + i % height);
+}
+
+// Dynamic per-64 INT8 activation quantizer directly into the tiled NAX layout.
+// Grid: { inputs / 128, storage_rows / 8, 1 }, Threadgroup: { 256, 1, 1 } (8 simdgroups).
+kernel void text_quantize_x_per64(device const bfloat4 *input [[buffer(0)]],
+                                  device uint *codes [[buffer(1)]],
+                                  device float *scales [[buffer(2)]],
+                                  constant TextInt8QuantParams &p [[buffer(3)]],
+                                  uint2 tid [[threadgroup_position_in_grid]],
+                                  ushort lane [[thread_index_in_simdgroup]],
+                                  ushort sg [[simdgroup_index_in_threadgroup]]) {
+  const uint row = tid.y * 8u + sg;
+  if (row >= p.storage_rows) return;
+  const uint word = tid.x * 32u + lane;
+  const uint words = p.inputs / 4u;
+  if (word >= words) return;
+
+  const uint groups32 = p.inputs / 32u;
+  const uint groups64 = p.inputs / 64u;
+  if (row >= p.rows) {
+    codes[text_int8_tiles_codes(groups32, row, 4u * word) / 4u] = 0u;
+    if ((lane & 15u) == 0u) {
+      scales[text_int8_tiles_scale64(groups64, row, (4u * word) / 64u)] = 0.0f;
+    }
+    return;
+  }
+
+  const bfloat4 x = input[ulong(row) * words + word];
+  const float4 v = float4(x);
+  const float4 mag = fabs(v);
+  float largest = max(max(mag.x, mag.y), max(mag.z, mag.w));
+  uint faulty = uint(int8_activation_not_finite(x));
+#pragma unroll
+  for (ushort step = 1; step < 16; step *= 2) {
+    largest = max(largest, simd_shuffle_xor(largest, step));
+    faulty |= simd_shuffle_xor(faulty, step);
+  }
+  const Int8Block block = int8_activation_block(largest);
+  const int4 q = int8_activation_code(v, block.inverse);
+
+  codes[text_int8_tiles_codes(groups32, row, 4u * word) / 4u] = as_type<uint>(char4(q));
+  if ((lane & 15u) == 0u) {
+    scales[text_int8_tiles_scale64(groups64, row, (4u * word) / 64u)] =
+        as_type<float>(int8_activation_bits(block.scale, !faulty));
+  }
+}
+
+// Direct INT8xINT8->INT32 NAX GEMM on split Q8_0 weights (int8 codes[N][K] + BF16
+// scales[N][K/32]) with per-64 INT8 activations -> FP32 scale fold (Apple10/Apple11).
+// Threadgroup: 8 simdgroups (256 threads) = stack=4 (128 rows) x across=2 (64 cols).
+kernel void text_project_q8_int8(device const char *row_codes [[buffer(0)]],
+                                 device const float *row_scales [[buffer(1)]],
+                                 device const char *w_codes [[buffer(2)]],
+                                 device const bfloat *w_scales [[buffer(3)]],
+                                 device bfloat *output [[buffer(4)]],
+                                 constant TextInt8GemmParams &p [[buffer(5)]],
+                                 uint tg_id [[threadgroup_position_in_grid]],
+                                 ushort lane [[thread_index_in_simdgroup]],
+                                 ushort sg [[simdgroup_index_in_threadgroup]]) {
+  constexpr int kFragRows = int(TEXT_INT8_FRAG_ROWS);
+  constexpr int kFragN = int(TEXT_INT8_FRAG_N);
+  constexpr int kElements = 16;
+  constexpr ushort kRuns = 2;
+  constexpr int kStageGroups = 8; // 256 K per stage
+
+  alignas(16) threadgroup float sw_stage[2][TEXT_INT8_ACROSS][kStageGroups][kFragN]; // 4 KiB
+
+  const uint col_tiles = p.outputs / TEXT_INT8_TILE_N;
+  const uint row_tiles = (p.rows + TEXT_INT8_TILE_M - 1u) / TEXT_INT8_TILE_M;
+  if (tg_id >= col_tiles * row_tiles) return;
+
+  const uint2 group = text_int8_walk(tg_id, uint2(col_tiles, row_tiles), p.walk_tgs);
+  const uint sg_col = sg & 1u;
+  const uint sg_row = sg >> 1;
+  const uint col0 = (group.x * TEXT_INT8_ACROSS + sg_col) * TEXT_INT8_FRAG_N;
+  const uint row0 = (group.y * TEXT_INT8_STACK + sg_row) * TEXT_INT8_ROWS;
+  const bool live = row0 < p.rows;
+
+  const int groups = int(p.inputs / 32u);
+  const uint groups32 = p.inputs / 32u;
+  const uint groups64 = p.inputs / 64u;
+  const ushort2 coord = MatmulLaneQuads::at(lane);
+
+  constexpr auto desc_set = matmul2d_descriptor(
+      kFragRows, kFragN, 32, false, true, false, matmul2d_descriptor::mode::multiply);
+  matmul2d<desc_set, execution_simdgroup> op_set;
+  auto ct_a = op_set.template get_left_input_cooperative_tensor<int8_t, int8_t, int32_t>();
+  auto ct_b = op_set.template get_right_input_cooperative_tensor<int8_t, int8_t, int32_t>();
+  auto acc0 = op_set.template get_destination_cooperative_tensor<decltype(ct_a), decltype(ct_b), int32_t>();
+  auto acc1 = op_set.template get_destination_cooperative_tensor<decltype(ct_a), decltype(ct_b), int32_t>();
+
+  float sums0[kElements];
+  float sums1[kElements];
+#pragma unroll
+  for (int e = 0; e < kElements; ++e) {
+    sums0[e] = 0.0f;
+    sums1[e] = 0.0f;
+  }
+
+  const uint safe_row = live ? row0 : 0u;
+  device const uint4 *a_codes =
+      reinterpret_cast<device const uint4 *>(row_codes) +
+      text_int8_tiles_codes(groups32, safe_row + coord.y, coord.x) / 16u;
+  device const float4 *a_scales =
+      reinterpret_cast<device const float4 *>(row_scales) +
+      text_int8_tiles_scale64(groups64, safe_row + coord.y, 0u) / 4u;
+
+  const ulong stride_k = ulong(p.inputs);
+  device const char *wc0 = w_codes + ulong(col0 + coord.y + 0u) * stride_k + coord.x;
+  device const char *wc1 = w_codes + ulong(col0 + coord.y + 8u) * stride_k + coord.x;
+  device const char *wc2 = w_codes + ulong(col0 + coord.y + 16u) * stride_k + coord.x;
+  device const char *wc3 = w_codes + ulong(col0 + coord.y + 24u) * stride_k + coord.x;
+
+  device const uint4 *ws_lane = reinterpret_cast<device const uint4 *>(w_scales + ulong(col0 + lane) * groups32);
+
+  const auto stage_scales = [&](int stage_idx, int buf) __attribute__((always_inline)) {
+    if (sg_row == 0u) {
+      const uint4 raw = ws_lane[stage_idx];
+      const bfloat2 p0 = as_type<bfloat2>(raw.x);
+      const bfloat2 p1 = as_type<bfloat2>(raw.y);
+      const bfloat2 p2 = as_type<bfloat2>(raw.z);
+      const bfloat2 p3 = as_type<bfloat2>(raw.w);
+      sw_stage[buf][sg_col][0][lane] = float(p0.x);
+      sw_stage[buf][sg_col][1][lane] = float(p0.y);
+      sw_stage[buf][sg_col][2][lane] = float(p1.x);
+      sw_stage[buf][sg_col][3][lane] = float(p1.y);
+      sw_stage[buf][sg_col][4][lane] = float(p2.x);
+      sw_stage[buf][sg_col][5][lane] = float(p2.y);
+      sw_stage[buf][sg_col][6][lane] = float(p3.x);
+      sw_stage[buf][sg_col][7][lane] = float(p3.y);
+    }
+  };
+
+  struct WeightTile {
+    uint2 q0, q1, q2, q3;
+  };
+  struct ActTile {
+    uint4 t0, t1;
+  };
+
+  const auto load_w = [&](int g) __attribute__((always_inline)) {
+    const ulong off = ulong(g) * 32u;
+    const auto pair_at = [&](device const char *base) __attribute__((always_inline)) {
+      return uint2(*reinterpret_cast<device const uint *>(base + off),
+                   *reinterpret_cast<device const uint *>(base + off + 16u));
+    };
+    return WeightTile{pair_at(wc0), pair_at(wc1), pair_at(wc2), pair_at(wc3)};
+  };
+
+  const auto load_a = [&](int g) __attribute__((always_inline)) {
+    return ActTile{a_codes[g * 64], a_codes[g * 64 + 1]};
+  };
+
+  const int num_stages = groups / kStageGroups;
+  stage_scales(0, 0);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  WeightTile w_ahead = {};
+  ActTile a_ahead = {};
+  if (live) {
+    w_ahead = load_w(0);
+    a_ahead = load_a(0);
+  }
+
+#pragma clang loop unroll(disable)
+  for (int st = 0; st < num_stages; ++st) {
+    const int cur_buf = st & 1;
+    const int next_buf = cur_buf ^ 1;
+    if (st + 1 < num_stages) {
+      stage_scales(st + 1, next_buf);
+    }
+    if (live) {
+      const int g_base = st * kStageGroups;
+#pragma clang loop unroll(disable)
+      for (int gl = 0; gl < kStageGroups; gl += 2) {
+        const int g0 = g_base + gl;
+        const float4 own = a_scales[(g0 >> 1) * 8];
+
+#pragma unroll
+        for (int sub = 0; sub < 2; ++sub) {
+          const int g = g0 + sub;
+          const int next_g = min(g + 1, groups - 1);
+          const ActTile a_cur = a_ahead;
+          const WeightTile w_cur = w_ahead;
+          a_ahead = load_a(next_g);
+          w_ahead = load_w(next_g);
+
+          const float4 s0 = *reinterpret_cast<const threadgroup float4 *>(&sw_stage[cur_buf][sg_col][gl + sub][coord.x]);
+          const float4 s1 =
+              *reinterpret_cast<const threadgroup float4 *>(&sw_stage[cur_buf][sg_col][gl + sub][coord.x + 16]);
+
+          text_int8_put(ct_b, 0, w_cur.q0.x);
+          text_int8_put(ct_b, 16, w_cur.q0.y);
+          text_int8_put(ct_b, 4, w_cur.q1.x);
+          text_int8_put(ct_b, 20, w_cur.q1.y);
+          text_int8_put(ct_b, 8, w_cur.q2.x);
+          text_int8_put(ct_b, 24, w_cur.q2.y);
+          text_int8_put(ct_b, 12, w_cur.q3.x);
+          text_int8_put(ct_b, 28, w_cur.q3.y);
+
+          text_int8_put(ct_a, 0, a_cur.t0.x);
+          text_int8_put(ct_a, 4, a_cur.t0.y);
+          text_int8_put(ct_a, 8, a_cur.t1.x);
+          text_int8_put(ct_a, 12, a_cur.t1.y);
+          op_set.run(ct_a, ct_b, acc0);
+
+          text_int8_put(ct_a, 0, a_cur.t0.z);
+          text_int8_put(ct_a, 4, a_cur.t0.w);
+          text_int8_put(ct_a, 8, a_cur.t1.z);
+          text_int8_put(ct_a, 12, a_cur.t1.w);
+          op_set.run(ct_a, ct_b, acc1);
+
+#pragma unroll
+          for (int e = 0; e < kElements; ++e) {
+            const float col_s = (e < 8) ? s0[e & 3] : s1[e & 3];
+            const int row_sub = (e >> 2) & 1;
+            sums0[e] = fma(own[row_sub] * col_s, float(acc0[e]), sums0[e]);
+            sums1[e] = fma(own[2 + row_sub] * col_s, float(acc1[e]), sums1[e]);
+          }
+        }
+      }
+    }
+    if (st + 1 < num_stages) {
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+  }
+
+  if (!live) return;
+#pragma unroll
+  for (ushort e = 0; e < kElements; ++e) {
+    const uint2 off = MatmulLaneQuads::offset(e, kRuns);
+    const uint r0 = row0 + coord.y + off.y;
+    const uint r1 = r0 + uint(kFragRows);
+    const uint col = col0 + coord.x + off.x;
+    if (r0 < p.rows) output[ulong(r0) * p.outputs + col] = bfloat(sums0[e]);
+    if (r1 < p.rows) output[ulong(r1) * p.outputs + col] = bfloat(sums1[e]);
+  }
 }
 
 // Generic Q8_0 projection fallback for unaligned outputs or unpadded inputs.
@@ -2334,10 +2589,11 @@ kernel void name(device const bfloat *x [[buffer(0)]], device const uint *slot_t
 LATENT_DEDUP_STREAMED(latent_expand_dedup_streamed, true)
 LATENT_DEDUP_STREAMED(latent_contract_dedup_streamed, false)
 
-kernel void latent_combine(device const bfloat *values [[buffer(0)]], device const float *weights [[buffer(1)]],
-                           device const bfloat *norm [[buffer(2)]], device bfloat *out [[buffer(3)]],
-                           uint row [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
-                           uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
+template<class T>
+kernel void latent_combine_impl(device const T *values [[buffer(0)]], device const float *weights [[buffer(1)]],
+                                device const bfloat *norm [[buffer(2)]], device bfloat *out [[buffer(3)]],
+                                uint row [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+                                uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
   threadgroup float partial[8];
   float result[LATENT_WIDTH / 256];
   float square = 0;
@@ -2345,7 +2601,7 @@ kernel void latent_combine(device const bfloat *values [[buffer(0)]], device con
     float sum = 0;
     for (uint j = 0; j < kRoutes; ++j) {
       const uint route = row * kRoutes + j;
-      sum += weights[route] * float(values[route * LATENT_WIDTH + i * 256 + tid]);
+      sum += weights[route] * float(bfloat(values[route * LATENT_WIDTH + i * 256 + tid]));
     }
     result[i] = float(bfloat(sum));
     square += result[i] * result[i];
@@ -2355,19 +2611,27 @@ kernel void latent_combine(device const bfloat *values [[buffer(0)]], device con
     out[row * LATENT_WIDTH + i * 256 + tid] = bfloat(result[i] * scale * float(norm[i * 256 + tid]));
 }
 
+template<class T>
+using LatentCombine = void(device const T *, device const float *, device const bfloat *, device bfloat *,
+                           uint, uint, uint, uint);
+template [[host_name("latent_combine")]] kernel LatentCombine<bfloat> latent_combine_impl<bfloat>;
+template [[host_name("latent_combine_f32")]] kernel LatentCombine<float> latent_combine_impl<float>;
+
+struct LatentGroupScratch {
+  atomic_uint counts[LATENT_EXPERTS], cursor[LATENT_EXPERTS];
+  uint row_tops[LATENT_EXPERTS / 32], tile_tops[LATENT_EXPERTS / 32];
+};
+
 // Group routes contiguously by expert with tile descriptors (expert, start, count)
 // and indirect dispatch arguments at tile_descs[0] (expand) and tile_descs[1] (contract).
 // params = {route_count, max_rows_per_tile, expand_grid_x, contract_grid_x}.
-kernel void latent_group(device const uint *routes [[buffer(0)]], device uint *grouped_routes [[buffer(1)]],
-                         device uint4 *tile_descs [[buffer(2)]], constant uint4 &params [[buffer(3)]],
-                         uint tid [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
-                         uint sg [[simdgroup_index_in_threadgroup]]) {
+inline void latent_group_impl(device const uint *routes, device uint *grouped_routes, device uint4 *tile_descs,
+                              device uint *starts, uint4 params, uint tid, uint lane, uint sg,
+                              threadgroup LatentGroupScratch &scratch) {
   const uint count = params.x;
   const uint max_rows = params.y;
-  threadgroup atomic_uint counts[LATENT_EXPERTS];
-  threadgroup atomic_uint cursor[LATENT_EXPERTS];
-  threadgroup uint row_tops[LATENT_EXPERTS / 32];
-  threadgroup uint tile_tops[LATENT_EXPERTS / 32];
+  auto counts = scratch.counts, cursor = scratch.cursor;
+  auto row_tops = scratch.row_tops, tile_tops = scratch.tile_tops;
   atomic_store_explicit(&counts[tid], 0u, memory_order_relaxed);
   threadgroup_barrier(mem_flags::mem_threadgroup);
   for (uint i = tid; i < count; i += LATENT_EXPERTS)
@@ -2388,6 +2652,10 @@ kernel void latent_group(device const uint *routes [[buffer(0)]], device uint *g
     row_start += row_tops[j];
     tile_start += tile_tops[j];
   }
+  if (starts) {
+    starts[tid] = row_start;
+    if (!tid) starts[LATENT_EXPERTS] = count;
+  }
   if (!tid) {
     uint total_tiles = 0;
     for (uint j = 0; j < LATENT_EXPERTS / 32; ++j) total_tiles += tile_tops[j];
@@ -2405,6 +2673,22 @@ kernel void latent_group(device const uint *routes [[buffer(0)]], device uint *g
     const uint pos = atomic_fetch_add_explicit(&cursor[routes[i]], 1u, memory_order_relaxed);
     grouped_routes[pos] = i;
   }
+}
+
+kernel void latent_group(device const uint *routes [[buffer(0)]], device uint *grouped_routes [[buffer(1)]],
+                         device uint4 *tile_descs [[buffer(2)]], constant uint4 &params [[buffer(3)]],
+                         uint tid [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
+                         uint sg [[simdgroup_index_in_threadgroup]]) {
+  threadgroup LatentGroupScratch scratch;
+  latent_group_impl(routes, grouped_routes, tile_descs, nullptr, params, tid, lane, sg, scratch);
+}
+
+kernel void latent_group_ranges(device const uint *routes [[buffer(0)]], device uint *grouped_routes [[buffer(1)]],
+                                device uint4 *tile_descs [[buffer(2)]], device uint *starts [[buffer(3)]],
+                                constant uint4 &params [[buffer(4)]], uint tid [[thread_index_in_threadgroup]],
+                                uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
+  threadgroup LatentGroupScratch scratch;
+  latent_group_impl(routes, grouped_routes, tile_descs, starts, params, tid, lane, sg, scratch);
 }
 
 // Fused router top-10 selection + expert grouping for decode/verify batches
@@ -2938,6 +3222,161 @@ LATENT_GRID(LatentIQ1S, "iq1s")
 LATENT_GRID(LatentIQ1M, "iq1m")
 #undef LATENT_GRID
 #undef LATENT_GRID_ONE
+
+// One SIMD group per token (W1) or grouped hidden row (W2).
+template<uint Width, class Destination>
+inline void latent_quantize_row(device const bfloat2 *src, Destination dst, device float *scale, uint lane) {
+  float peak = 0;
+  for (uint i = lane; i < Width / 2; i += 32) {
+    const float2 v = abs(float2(src[i]));
+    peak = max(peak, max(v.x, v.y));
+  }
+  const Int8Block block = int8_activation_block(simd_max(peak));
+  if (!lane) *scale = block.scale;
+  for (uint i = lane; i < Width / 2; i += 32)
+    dst[i] = char2(clamp(rint(float2(src[i]) * block.inverse), -127.0f, 127.0f));
+}
+
+kernel void latent_quantize_x(device const bfloat2 *x [[buffer(0)]], device char2 *tokens [[buffer(1)]],
+                              device float *xs [[buffer(2)]], uint g [[threadgroup_position_in_grid]],
+                              uint lane [[thread_index_in_simdgroup]]) {
+  const uint at = g * (LATENT_WIDTH / 2);
+  latent_quantize_row<LATENT_WIDTH>(x + at, tokens + at, xs + g, lane);
+}
+
+kernel void latent_gather_int8(device const uint2 *tokens [[buffer(0)]], device const uint *routes [[buffer(1)]],
+                               device uint2 *grouped [[buffer(2)]], uint g [[threadgroup_position_in_grid]],
+                               uint tid [[thread_index_in_threadgroup]]) {
+  constexpr uint words = LATENT_WIDTH / 8;
+  grouped[g * words + tid] = tokens[(routes[g] / LATENT_ROUTES) * words + tid];
+}
+
+// Compact each row into its own first half, retaining the BF16 row stride.
+// Finish all reads before overwriting any of this threadgroup's input.
+kernel void latent_quantize_hidden(device bfloat2 *hidden [[buffer(0)]], device float *xs [[buffer(1)]],
+                                   uint g [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+  alignas(16) threadgroup char2 packed[LATENT_HIDDEN / 2];
+  auto row = hidden + g * (LATENT_HIDDEN / 2);
+  latent_quantize_row<LATENT_HIDDEN>(row, packed, xs + g, lane);
+  threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+  for (uint i = lane; i < LATENT_HIDDEN / 16; i += 32)
+    reinterpret_cast<device uint4 *>(row)[i] = reinterpret_cast<threadgroup uint4 *>(packed)[i];
+}
+
+// The half-unit E2M1 codes fit exactly in signed bytes for exponent shifts
+// 0..3. A W2 exponent below the base wraps to a large unsigned shift; leave
+// its product out here and restore the entire block in latent_correct_int8.
+template<bool Up>
+inline void latent_unpack_int8(device const uchar *codes, device const uchar *exps, constant uchar2 *pairs,
+                               uint block, uint base, threadgroup int8_t *out) {
+  const uint shift = uint(exps[block]) - base;
+  auto src = reinterpret_cast<device const uchar4 *>(codes + block * 16);
+  auto dst = reinterpret_cast<threadgroup uchar2 *>(out);
+#pragma unroll
+  for (uint i = 0; i < 4; ++i) {
+    const uchar4 bytes = src[i];
+#pragma unroll
+    for (uint j = 0; j < 4; ++j) {
+      const uchar2 q = pairs[bytes[j]] << uchar(shift & 3u);
+      dst[4 * i + j] = (!Up && shift > 3u) ? uchar2(0) : q;
+    }
+  }
+}
+
+template<bool Up, ushort M, class T>
+__attribute__((noinline)) void latent_int8_m(device int8_t *x, device const uchar *codes, device const uchar *exps,
+                                             device const uint *routes, uint4 tile, device T *out,
+                                             device const uchar *bases, device const float *xs, constant uchar2 *pairs,
+                                             uint col, uint tid, threadgroup int8_t *stage) {
+  constexpr uint inputs = Up ? LATENT_WIDTH : LATENT_HIDDEN;
+  constexpr uint outputs = Up ? LATENT_HIDDEN : LATENT_WIDTH;
+  constexpr uint stride = Up ? inputs : inputs * 2;
+  constexpr ushort N = LATENT_INT8_TILE, K = 64;
+  constexpr auto descriptor = matmul2d_descriptor(M, N, K, false, true, false,
+                                                   matmul2d_descriptor::mode::multiply_accumulate);
+  matmul2d<descriptor, execution_simdgroups<2>> op;
+  auto a = tensor(x + tile.y * stride, extents<int, stride, M>{});
+  auto b = tensor(stage, extents<int, K, N>{});
+  auto acc = op.template get_destination_cooperative_tensor<decltype(a.template slice<K, M>(0, 0)), decltype(b), int>();
+#pragma unroll
+  for (ushort i = 0; i < acc.get_capacity(); ++i) acc[i] = 0;
+  const uint first = tile.x * outputs + col;
+  const uint channel = first + tid;
+  const uint base = bases[channel];
+  for (uint k = 0; k < inputs; k += K) {
+    const uint block = channel * (inputs / 32) + k / 32;
+    latent_unpack_int8<Up>(codes, exps, pairs, block, base, stage + tid * K);
+    latent_unpack_int8<Up>(codes, exps, pairs, block + 1, base, stage + tid * K + 32);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    auto ax = a.template slice<K, M>(int(k), 0);
+    op.run(ax, b, acc);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+#pragma unroll
+  for (ushort i = 0; i < acc.get_capacity(); ++i) {
+    if (!acc.is_valid_element(i)) continue;
+    const auto index = acc.get_multidimensional_index(i);
+    if (uint(index[1]) >= tile.z) continue;
+    const uint row = tile.y + index[1], c = index[0];
+    const uint route = routes[row];
+    const float sw = as_type<float>((uint(bases[first + c]) - 1) << 23);
+    const float value = float(acc[i]) * xs[Up ? route / LATENT_ROUTES : row] * sw;
+    if constexpr (Up)
+      out[row * outputs + col + c] = bfloat(clamped_square(float(bfloat(value))));
+    else
+      out[route * outputs + col + c] = value;
+  }
+}
+
+#define LATENT_INT8_M(M) latent_int8_m<up, M>(x, codes, exps, routes, tile, out, bases, xs, pairs, col, tid, stage)
+#define LATENT_INT8_BATCH(name, expand, T) \
+kernel void name(device int8_t *x [[buffer(0)]], device const uchar *codes [[buffer(1)]], \
+                 device const uchar *exps [[buffer(2)]], device const uint *routes [[buffer(3)]], \
+                 device const uint4 *tiles [[buffer(4)]], device T *out [[buffer(5)]], \
+                 device const uchar *bases [[buffer(6)]], device const float *xs [[buffer(7)]], \
+                 constant uchar2 *pairs [[buffer(8)]], uint2 g [[threadgroup_position_in_grid]], \
+                 uint tid [[thread_index_in_threadgroup]]) { \
+  constexpr bool up = expand; \
+  alignas(16) threadgroup int8_t stage[LATENT_INT8_TILE * 64]; \
+  if (g.y >= tiles[0].y) return; \
+  const uint4 tile = tiles[2 + g.y]; \
+  const uint col = g.x * LATENT_INT8_TILE; \
+  if (tile.z <= 8)       LATENT_INT8_M(8); \
+  else if (tile.z <= 16) LATENT_INT8_M(16); \
+  else if (tile.z <= 32) LATENT_INT8_M(32); \
+  else if (tile.z <= 48) LATENT_INT8_M(48); \
+  else                   LATENT_INT8_M(64); \
+}
+LATENT_INT8_BATCH(latent_expand_int8, true, bfloat)
+LATENT_INT8_BATCH(latent_contract_int8, false, float)
+#undef LATENT_INT8_BATCH
+#undef LATENT_INT8_M
+
+// One job per exceptional W2 channel. A grouped row has exactly one
+// original route, so each scatter destination has a single owner.
+kernel void latent_correct_int8(device const char2 *x [[buffer(0)]], device const uchar *codes [[buffer(1)]],
+                                 device const uchar *exps [[buffer(2)]], device const uint *routes [[buffer(3)]],
+                                 device const uint *starts [[buffer(4)]], device float *out [[buffer(5)]],
+                                 device const LatentInt8Correction *jobs [[buffer(6)]],
+                                 device const uchar *blocks [[buffer(7)]], device const float *xs [[buffer(8)]],
+                                 constant char2 *pairs [[buffer(9)]], uint g [[threadgroup_position_in_grid]],
+                                 uint lane [[thread_index_in_simdgroup]]) {
+  const auto job = jobs[g];
+  const uint expert = job.channel / LATENT_WIDTH;
+  for (uint row = starts[expert] + lane; row < starts[expert + 1]; row += 32) {
+    float correction = 0;
+    for (uint j = job.begin; j < job.end; ++j) {
+      const uint b = blocks[j], block = job.channel * (LATENT_HIDDEN / 32) + b;
+      const float scale = as_type<float>((uint(exps[block]) - 1) << 23) * xs[row];
+      float2 partial = 0;
+#pragma unroll
+      for (uint p = 0; p < 16; ++p)
+        partial += float2(x[row * LATENT_HIDDEN + b * 16 + p]) * float2(pairs[codes[block * 16 + p]]);
+      correction += (partial.x + partial.y) * scale;
+    }
+    out[routes[row] * LATENT_WIDTH + job.channel % LATENT_WIDTH] += correction;
+  }
+}
 
 // Prediction pairs the next embedding with the preceding target readout.
 // Both halves have their own RMS scale.

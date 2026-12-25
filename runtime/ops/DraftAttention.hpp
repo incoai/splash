@@ -12,7 +12,7 @@
 namespace splash::ops {
 
 // A causal block row sees only the block rows up to its own; every row sees the ring window it reaches. `epsilon` is
-// that of the q/k norms, `rows` a block's.
+// that of the q/k norms, `rows` a block's, `convTaps` the dynamic convolution width (2 or 4).
 struct DraftAttentionShape final {
   uint32_t hiddenSize = 0;
   uint32_t dynamicSize = 0;
