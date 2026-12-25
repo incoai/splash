@@ -454,6 +454,7 @@ void writeDisk(json::Writer &w, const engine::EngineSnapshot &core, const Status
         .field("used_bytes", tier.usedBytes)
         .field("file_bytes", tier.fileBytes)
         .field("volume_available_bytes", tier.volumeAvailableBytes)
+        .field("cache_idle_seconds", tier.cacheIdleSeconds)
         .field("writes_gated", writesGatedName(tier.writesGated))
         .field("write_budget_bytes", tier.writeBudgetBytes)
         .field("writes_deferred_ms", tier.writesDeferredMicroseconds / 1000.0)

@@ -503,7 +503,8 @@ RuntimeResources::RuntimeResources(const RuntimeResourcesConfig &config, std::un
   std::optional<CacheWindowPolicy> windowPolicy;
   if (kvLayout.windowedLayers)
     windowPolicy = CacheWindowPolicy{.windowPages = kvLayout.windowPages(), .unitPages = kvLayout.windowUnitPages()};
-  cache_ = std::make_unique<engine::Cache>(*kvPool_, kvTier_.get(), disk.budget, spillPolicy, windowPolicy);
+  cache_ = std::make_unique<engine::Cache>(*kvPool_, kvTier_.get(), disk.budget, spillPolicy, windowPolicy,
+                                           config.cacheIdleSeconds);
   cache_->sparseHistory(config.cacheHistorySpacingTokens);
   if (DiskSpace *space = diskSpace_.get())
     cache_->setDiskMeasure([space] { space->measure(); }, [space] { return space->fullReportWaits(); });
