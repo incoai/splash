@@ -55,6 +55,8 @@ public:
                                             std::shared_ptr<const CompositeState> state, bool restoreDraft,
                                             std::function<void()> completion) override;
   void setDraftContextPlan(uint64_t, DraftContextPlan) override {}
+  // A reply's rows leave states the next turn resumes from; an external draft's window is not kept by row.
+  [[nodiscard]] bool capturesInDecode() const noexcept override { return !model_.hasExternalDraft(); }
   std::shared_ptr<StateReservation> reserveState(uint64_t id, uint32_t tokens,
                                                  metal::AllocationFailure &refusal) override;
   std::shared_ptr<const CompositeState> snapshot(uint64_t id) override;

@@ -237,6 +237,14 @@ public:
   static uint64_t stateSnapshotBytes(bool externalDraft = false);
   [[nodiscard]] uint64_t snapshotBytes() const noexcept;
   void captureState(uint32_t lane, std::span<uint8_t> dst) const;
+  // The state of `tokens`, a position the lane's last decode step reached: what a reply's checkpoint holds. False
+  // where the lane no longer holds it, and with an external draft.
+  [[nodiscard]] bool captureReply(uint32_t lane, uint32_t tokens, std::span<uint8_t> dst) const;
+
+private:
+  void writeState(uint32_t lane, uint32_t back, std::span<uint8_t> dst) const;
+
+public:
   void restoreState(uint32_t lane, uint32_t boundary, std::span<const uint8_t> src, bool predict);
   static constexpr uint32_t pageCount(uint32_t context) {
     // The engine reserves a complete verify block at the last position,

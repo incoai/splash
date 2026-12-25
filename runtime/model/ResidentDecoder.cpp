@@ -1011,6 +1011,9 @@ std::unique_ptr<ModelBatchTicket> ResidentDecoder::submit(const BatchPlan &plan,
     bool isLookup;
     bool isDFlash;
     std::array<uint32_t, NemoChonk::maxExternalProposals> lookupTokens;
+    // The engine's reply checkpoint, at most one a step, and the position it wants.
+    std::shared_ptr<NemoStateSlot> captureSlot;
+    uint32_t captureTokens = 0;
   };
   std::vector<ContinuingLane> continuing;
   continuing.reserve(items.size());
@@ -1113,7 +1116,14 @@ std::unique_ptr<ModelBatchTicket> ResidentDecoder::submit(const BatchPlan &plan,
     }
     batch.push_back({c.lane, submitTokens, true, item.pageTable, count, draftOptions, extCount});
     active.push_back({c.itemIndex, c.requestId, c.lane, totalProps, gpuArgmax, gpuFilter, sampledMtp,
-                      draftOptions.allowMask, extCount > 0, externalDraft && count > 0, lookupToks});
+                      draftOptions.allowMask, extCount > 0, externalDraft && count > 0, lookupToks, {}, 0u});
+    if (!item.stateCaptures.empty()) {
+      const auto &capture = item.stateCaptures.front();
+      const auto *reservation = dynamic_cast<const NemoStateReservation *>(capture.reservation.get());
+      if (!reservation) throw std::logic_error("invalid resident state reservation");
+      active.back().captureSlot = reservation->slot;
+      active.back().captureTokens = capture.tokens;
+    }
   }
   if (!batch.empty()) {
     step->command = model_.submitBatch(batch, std::move(completion), NemoChonk::Phase::Decode);
@@ -1226,6 +1236,13 @@ std::unique_ptr<ModelBatchTicket> ResidentDecoder::submit(const BatchPlan &plan,
         if (!e.isLookup && r.failure.empty() && !r.finished)
           s.noteMtpAcceptance(verifyLimit, r.acceptedDraftTokens, e.isDFlash);
         model_.commit(r.acceptedDraftTokens, e.lane, copyBonusLogits);
+      }
+      // After every lane's rows are committed: a step that fell short of the position leaves no checkpoint.
+      for (const auto &e : active) {
+        auto &r = results[e.resultIndex];
+        if (e.captureSlot && r.failure.empty() &&
+            model_.captureReply(e.lane, e.captureTokens, *e.captureSlot->bytes))
+          r.capturedStates.push_back(std::make_shared<NemoCompositeState>(e.captureSlot, stateFile_));
       }
     };
   }
