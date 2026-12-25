@@ -4,12 +4,13 @@
 
 #include <algorithm>
 #include <stdexcept>
+#include <type_traits>
 
 namespace splash::ops {
 namespace {
 
 uint32_t selectShards(uint64_t keys, uint32_t rows, uint32_t topK, bool hasScratch) noexcept {
-  if (!hasScratch || keys <= 8192 || topK > SPARSE_KEYS) return 1;
+  if (!hasScratch || keys <= 8192 || keys > SPARSE_SELECT_BITMAP_KEYS || topK > SPARSE_KEYS) return 1;
   const uint32_t perRowCap = std::max<uint32_t>(1u, 256u / rows);
   const uint32_t byLength = static_cast<uint32_t>(std::min<uint64_t>(SPARSE_SELECT_MAX_SHARDS, (keys + 4095) / 4096));
   return std::clamp<uint32_t>(std::min(byLength, perRowCap), 1u, SPARSE_SELECT_MAX_SHARDS);
@@ -21,15 +22,30 @@ uint32_t rowScratchBytes(uint32_t shards) noexcept {
   return static_cast<uint32_t>(SPARSE_SELECT_HEADER_BYTES + hists + cands);
 }
 
+template <class Params>
+void addSharded(metal::CommandGraph &graph, metal::MetalBuffer scores, metal::MetalBuffer positions,
+                metal::MetalBuffer scratch, uint32_t rows, const Params &p) {
+  constexpr bool batch = std::is_same_v<Params, SparseBatchSelectParams>;
+  const metal::DispatchSize perShard{p.shards, rows, 1}, perRow{rows, 1, 1};
+  const auto add = [&](const char *kernel, metal::BufferList buffers, metal::DispatchSize groups) {
+    graph.add(kernel, std::move(buffers), p, groups, {SPARSE_SELECT_THREADS, 1, 1});
+  };
+  add(batch ? "sparse_select_hist_batch" : "sparse_select_hist", {scores, scratch}, perShard);
+  add(batch ? "sparse_select_thresh_batch" : "sparse_select_thresh", {scratch}, perRow);
+  add(batch ? "sparse_select_refine_hist_batch" : "sparse_select_refine_hist", {scores, scratch}, perShard);
+  add(batch ? "sparse_select_refine_thresh_batch" : "sparse_select_refine_thresh", {scratch, scores}, perRow);
+  add(batch ? "sparse_select_gather_batch" : "sparse_select_gather", {scores, positions, scratch}, perShard);
+  add(batch ? "sparse_select_finalize_batch" : "sparse_select_finalize", {positions, scratch}, perRow);
+}
+
 } // namespace
 
 uint64_t SparseSelect::scratchBytes(uint32_t rows, uint32_t topK) noexcept {
   (void)topK;
-  if (!rows) return 0;
-  const uint32_t maxShards = std::min<uint32_t>(SPARSE_SELECT_MAX_SHARDS, std::max<uint32_t>(1u, 256u / rows));
-  const uint64_t fullBatch = uint64_t{rows} * rowScratchBytes(maxShards);
-  const uint64_t smallBatch = uint64_t{std::min<uint32_t>(rows, 4u)} * rowScratchBytes(SPARSE_SELECT_MAX_SHARDS);
-  return std::max(fullBatch, smallBatch);
+  // A smaller block (including an odd-sized tail) can have more shards per
+  // row. Bound the two regions independently: at most 256 histograms total.
+  const uint64_t shards = std::min<uint64_t>(uint64_t{rows} * SPARSE_SELECT_MAX_SHARDS, 256u);
+  return uint64_t{rows} * rowScratchBytes(0) + shards * SPARSE_SELECT_BINS * sizeof(uint32_t);
 }
 
 void SparseSelect::add(metal::CommandGraph &graph, metal::MetalBuffer scores, metal::MetalBuffer positions,
@@ -45,13 +61,7 @@ void SparseSelect::add(metal::CommandGraph &graph, metal::MetalBuffer scores, me
     p.shards = shards;
     p.row_scratch_bytes = rowScratchBytes(shards);
     requireBytes(scratch, uint64_t{rows} * p.row_scratch_bytes, "sparse selection scratch");
-    graph.add("sparse_select_hist", {scores, scratch}, p, {shards, rows, 1}, {SPARSE_SELECT_THREADS, 1, 1});
-    graph.add("sparse_select_thresh", {scratch}, p, {rows, 1, 1}, {SPARSE_SELECT_THREADS, 1, 1});
-    graph.add("sparse_select_refine_hist", {scores, scratch}, p, {shards, rows, 1}, {SPARSE_SELECT_THREADS, 1, 1});
-    graph.add("sparse_select_refine_thresh", {scratch}, p, {rows, 1, 1}, {SPARSE_SELECT_THREADS, 1, 1});
-    graph.add("sparse_select_gather", {scores, positions, scratch}, p, {shards, rows, 1},
-              {SPARSE_SELECT_THREADS, 1, 1});
-    graph.add("sparse_select_finalize", {scores, positions, scratch}, p, {rows, 1, 1}, {SPARSE_SELECT_THREADS, 1, 1});
+    addSharded(graph, scores, positions, scratch, rows, p);
     return;
   }
   p.shards = 1;
@@ -78,15 +88,7 @@ void SparseSelect::addBatch(metal::CommandGraph &graph, metal::MetalBuffer score
     p.shards = shards;
     p.row_scratch_bytes = rowScratchBytes(shards);
     requireBytes(scratch, uint64_t{rows} * p.row_scratch_bytes, "batched sparse selection scratch");
-    graph.add("sparse_select_hist_batch", {scores, scratch}, p, {shards, rows, 1}, {SPARSE_SELECT_THREADS, 1, 1});
-    graph.add("sparse_select_thresh_batch", {scratch}, p, {rows, 1, 1}, {SPARSE_SELECT_THREADS, 1, 1});
-    graph.add("sparse_select_refine_hist_batch", {scores, scratch}, p, {shards, rows, 1},
-              {SPARSE_SELECT_THREADS, 1, 1});
-    graph.add("sparse_select_refine_thresh_batch", {scratch}, p, {rows, 1, 1}, {SPARSE_SELECT_THREADS, 1, 1});
-    graph.add("sparse_select_gather_batch", {scores, positions, scratch}, p, {shards, rows, 1},
-              {SPARSE_SELECT_THREADS, 1, 1});
-    graph.add("sparse_select_finalize_batch", {scores, positions, scratch}, p, {rows, 1, 1},
-              {SPARSE_SELECT_THREADS, 1, 1});
+    addSharded(graph, scores, positions, scratch, rows, p);
     return;
   }
   p.shards = 1;

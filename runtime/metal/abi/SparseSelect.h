@@ -20,6 +20,8 @@ inline uint sparse_address(device const uint *pages, uint position) {
 #define SPARSE_SELECT_MAX_SHARDS 64u
 #define SPARSE_SELECT_MAX_CANDS 16384u
 #define SPARSE_SELECT_HEADER_BYTES 64u
+// A candidate is two uints. Exact cutoffs reuse that space for one bit per key.
+#define SPARSE_SELECT_BITMAP_KEYS (SPARSE_SELECT_MAX_CANDS * 64u)
 
 struct SparseSelectParams {
   uint32_t first_position;
