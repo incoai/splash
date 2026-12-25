@@ -128,7 +128,9 @@ enum class LinearEpilogue : uint8_t { None, Residual, GateUp, UpWithGate, HyperL
 // simdgroups run matmul2d on 16-row fragments from registers
 // (kernels/decode/linear_gguf_matrix.metal), in row groups walked beside its
 // column tiles (matrixRowGroups), split across threadgroups as the column tile is.
-enum class LinearTile : uint8_t { GgufStaged, GgufPrefill, GgufRegister, GgufPrefillInt8, GgufColumn, GgufMatrix };
+enum class LinearTile : uint8_t {
+  GgufStaged, GgufPrefill, GgufRegister, GgufPrefillInt8, GgufColumn, GgufMatrix, Scaled, ScaledPrefill
+};
 // One staged tile's most rows, and the register and column tiles' (the decode
 // tiles): a plan of more that the matrix tile does not take runs the staged
 // tile's row groups, a decode step's up to kMaximumStagedRows and a prefill
@@ -372,6 +374,9 @@ struct LinearConfig final {
   // (gguf_decode_int8_pq20_m<rows>*) at the plan's storage rows, splits,
   // spread and passes.
   bool decodeInt8 = false;
+  [[nodiscard]] constexpr bool scaled() const noexcept {
+    return tile == LinearTile::Scaled || tile == LinearTile::ScaledPrefill;
+  }
   [[nodiscard]] constexpr bool validSplits() const noexcept {
     return splits && splits <= kMaximumSplits && !(splits & (splits - 1));
   }

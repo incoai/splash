@@ -12,6 +12,7 @@
 #include "metal/CommandGraph.hpp"
 #include "metal/MetalBackend.hpp"
 #include "metal/abi/Gguf.h"
+#include "metal/abi/Scaled.h"
 
 #include <algorithm>
 #include <bit>
@@ -69,6 +70,88 @@ int check(const char *what, const uint16_t *got, const std::vector<float> &fp32,
   return ok ? 0 : 1;
 }
 
+// A column of the Walsh matrix has a closed form. Exercise both halves of
+// every signed word and independent input scales at the same output stride.
+int scaledProducts(MetalBackend &backend, uint32_t rows) {
+  constexpr uint32_t k = 512, n = 16;
+  std::vector<uint16_t> input(k * rows);
+  for (uint32_t r = 0; r < rows; ++r) input[r * k + 37 * r % k] = floatToBf16(2);
+  const auto x = upload(backend, input);
+  const auto z = sharedBuffer(backend, k * rows * 2);
+  const auto y = sharedBuffer(backend, 3 * n * rows * 4);
+  CommandGraph graph;
+  for (uint32_t bits : {2u, 4u, 8u}) {
+    const bool trits = bits == 2;
+    const bool tile = trits && rows > 8;
+    const ScaledParams params{k, n, 3 * n, trits ? 0u : bits == 4 ? n : 2 * n, bits, 0, 1, tile ? rows : 0};
+    std::vector<_Float16> factors(k, trits ? 0.5f : 1.0f);
+    if (trits) {
+      factors.resize(k + n, 2);
+      factors.resize(k + n + n * k / 128, 0);
+    }
+    std::vector<uint32_t> words(n * k * bits / 32);
+    for (uint32_t i = 0; i < n; ++i) {
+      // One nonzero trit, or one code 8 surrounded by 7s.
+      const uint32_t j = i * 31;
+      if (bits == 8) words[i * k / 4 + j / 4] = 0xfdu << (8 * (j % 4));
+      else if (trits) words[i * k / 16 + j / 16] = (i % 2 ? 3u : 1u) << (16 * ((j / 8) % 2) + 14 - 2 * (j % 8));
+      else {
+        std::fill_n(words.begin() + i * k / 8, k / 8, 0x77777777u);
+        words[i * k / 8 + j / 8] += 1u << (4 * (j % 8));
+      }
+    }
+    const auto d = upload(backend, factors);
+    const auto scales = upload(backend, std::vector<_Float16>(n * k / (trits ? 128 : 64), 1));
+    graph.add("scaled_rotate", {x, d, z}, params, {1, rows, 1}, {64, 1, 1});
+    graph.add(tile ? "scaled_prefill" : "scaled_product", {z, upload(backend, words), d, scales, x, y},
+              params, {tile ? 1u : n, tile ? (rows + 31) / 32 : rows, 1}, {32, 1, 1});
+  }
+  static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
+  for (uint32_t r = 0; r < rows; ++r) {
+    const auto *out = static_cast<const float *>(y.contents()) + r * 3 * n;
+    for (uint32_t i = 0; i < n; ++i) {
+      const float sign = std::popcount((37 * r) & (31 * i)) % 2 ? -1 : 1;
+      const float unit = static_cast<_Float16>(1 / std::sqrt(float(k)));
+      const float scale = static_cast<_Float16>(0.62f);
+      // Decode may fuse the half product into its float accumulator.
+      // The matrix tile always accumulates in float.
+      const float exact = (i % 2 ? -2 : 2) * sign * unit * scale;
+      const bool rounded = rows <= 8 && out[i] == float(static_cast<_Float16>(exact));
+      if ((!rounded && out[i] != exact) || out[n + i] != (sign - (r ? 0 : k / 2)) * 2 * unit ||
+          out[2 * n + i] != -6 * sign * unit) {
+        std::cerr << "scaled projection mismatch at row " << r << " column " << i << '\n';
+        return 1;
+      }
+    }
+  }
+  return 0;
+}
+
+// Codes 4 and 3 give +1/2 and -1/2. A Walsh row transforms to
+// one nonzero column. Channel scaling must happen after this transform.
+int scaledEmbedding(MetalBackend &backend) {
+  constexpr uint32_t k = 512, column = 377;
+  std::vector<uint8_t> packed(2 * k * 3 / 8);
+  for (uint32_t i = 0; i < k; ++i) {
+    const uint32_t code = std::popcount(i & column) % 2 ? 3 : 4;
+    const uint32_t bit = (k + i) * 3;
+    packed[bit / 8] |= code << (bit % 8);
+    if (bit % 8 > 5) packed[bit / 8 + 1] |= code >> (8 - bit % 8);
+  }
+  std::vector<_Float16> factors(k, 1);
+  factors[column] = 2;
+  const auto out = sharedBuffer(backend, k * sizeof(float));
+  CommandGraph graph;
+  graph.add("scaled_embed", {upload(backend, std::vector<uint32_t>{1}), upload(backend, packed),
+                             upload(backend, factors), upload(backend, std::vector<_Float16>(2 * k / 64, 1)), out},
+            ScaledParams{k, 2, 0, 0, 3, 0, 1, 1}, {1, 1, 1}, {64, 1, 1});
+  static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
+  for (uint32_t i = 0; i < k; ++i)
+    if (static_cast<const float *>(out.contents())[i] != (i == column ? std::sqrt(float(k)) : 0))
+      return 1;
+  return 0;
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -81,6 +164,8 @@ int main(int argc, char **argv) {
     int failures = 0;
     try {
       MetalBackend backend(argv[1]);
+      failures += scaledEmbedding(backend);
+      for (uint32_t rows : {1u, 8u, 9u, 33u}) failures += scaledProducts(backend, rows);
       std::vector<int8_t> signs(3 * kBlock);
       for (int8_t &s : signs) s = rng() & 1 ? 1 : -1;
       const MetalBuffer signBuffer = upload(backend, signs);

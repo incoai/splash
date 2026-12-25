@@ -156,6 +156,16 @@ ops::QuantizedSegment readFloatRows(WeightFile &file, const GgufTensorDescriptor
     return ops::QuantizedSegment::rows(format, d.outputSize, d.inputSize, readRows(file, d, rowBytes, label));
 }
 
+ops::QuantizedSegment readScaled(WeightFile &file, const GgufTensorDescriptor &d, std::string_view label) {
+    if (scaledDescriptor(d.p0, d.outputSize, d.inputSize).encode() != d.encode())
+        throw WeightStoreError("inconsistent scaled descriptor: " + std::string(label));
+    auto codes = file.section(d.plane0Bytes, std::string(label) + "-codes");
+    auto factors = file.section(d.plane1Bytes, std::string(label) + "-factors");
+    auto scales = file.section(d.metaTotalBytes, std::string(label) + "-scales");
+    return ops::QuantizedSegment::scaled(d.p0, d.outputSize, d.inputSize, std::move(codes),
+                                         std::move(factors), std::move(scales));
+}
+
 ops::QuantizedSegment readTrellis(WeightFile &file, const GgufTensorDescriptor &d, uint32_t experts,
                                   std::string_view label) {
     const auto expected = oqhDescriptor(d.p0, d.outputSize, d.inputSize, experts, d.metaBytes, d.metaGroups);
@@ -171,6 +181,7 @@ ops::QuantizedSegment readTrellis(WeightFile &file, const GgufTensorDescriptor &
 
 ops::QuantizedSegment readQuantizedSegment(WeightFile &file, std::string_view label, uint32_t experts) {
     const GgufTensorDescriptor d = readGgufDescriptor(file, label);
+    if (d.type == kScaledImageType && experts == 1 && d.p0 != 3) return readScaled(file, d, label);
     if (d.type == kOqhImageType) return readTrellis(file, d, experts, label);
     // F32 or BF16 values as stored, which no meta unit describes (a GGUF's F32
     // alpha/beta, its QSA indexer); a repacked BF16 tensor has planes.
@@ -216,6 +227,7 @@ ops::EmbeddingWeights readBlockEmbedding(WeightFile &file, uint32_t outputSize, 
     const GgufTensorDescriptor d = readGgufDescriptor(file, label);
     if (d.outputSize != outputSize || d.inputSize != inputSize)
         throw WeightStoreError("GGUF embedding does not match the layout: " + std::string(label));
+    if (d.type == kScaledImageType && d.p0 == 3) return ops::EmbeddingWeights(readScaled(file, d, label));
     // Rows as stored, which the gather reads.
     const uint32_t format = gguf_format_of(d.type);
     const uint64_t rowBytes = quant_stored_row_bytes(format, d.inputSize);

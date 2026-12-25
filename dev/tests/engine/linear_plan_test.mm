@@ -335,6 +335,13 @@ void matrixAndPrefillLaw() {
 // Apple10 and Apple11. gguf-projection checks that such a plan writes the
 // chunk's bits.
 void chunkRowPlans() {
+  const Projection packed(512, 512, BlockWeights{{QuantizedSegment{.outputSize = 512, .inputSize = 512,
+      .formatId = 2, .layout = QuantizedSegment::Layout::Scaled}}});
+  const auto planner = gpu(9, 10);
+  const auto last = planner.plan(packed, 1, LinearEpilogue::None, nullptr, 9);
+  require(last.configuration() == planner.plan(packed, 9).configuration() &&
+              last.configuration() != planner.plan(packed, 8).configuration() && last.scratchSize().rotated == 1024,
+          "a selected row must use its chunk's scaled arithmetic and its own scratch");
   const Projection q4k = blockProjection(5120, 17408, 1), af4 = blockProjection(5120, 17408, 1, GGUF_FMT_AF4G64);
   for (const uint32_t family : {9U, 10U, 11U})
     for (const uint32_t cores : {10U, 12U, 16U, 20U, 32U, 40U, 60U, 64U, 80U}) {

@@ -297,6 +297,7 @@ struct Runtime: Sendable {
         let visionUnavailable: String?
         // The assembly holds the checked text configuration even for GGUFs.
         var window: Int? {
+            if files["target/pack.json"] != nil { return 131072 }
             struct Config: Decodable {
                 struct Text: Decodable { let max_position_embeddings: Int? }
                 let text_config: Text?

@@ -1268,6 +1268,11 @@ void writeGgufImage(metal::MetalBackend &backend, const metal::MetalBuffer &imag
     extents.emplace_back(part.signs, part.descriptor.plane1Bytes);
     extents.emplace_back(part.scales, part.descriptor.metaTotalBytes);
   }
+  for (const auto &part : plan.scaled) {
+    extents.emplace_back(part.words, part.descriptor.plane0Bytes);
+    extents.emplace_back(part.parameters, part.descriptor.plane1Bytes);
+    extents.emplace_back(part.groups, part.descriptor.metaTotalBytes);
+  }
   zeroUnwritten(destination, std::move(extents));
   for (const gguf::Fill &fill : plan.fills)
     std::memcpy(destination.data() + fill.offset, fill.bytes.data(), fill.bytes.size());
@@ -1276,6 +1281,8 @@ void writeGgufImage(metal::MetalBackend &backend, const metal::MetalBuffer &imag
   std::vector<std::function<void()>> tasks;
   for (const gguf::Copy &copy : plan.copies)
     if (copy.conversion != gguf::Conversion::DequantizeToFloat32) addCopyTasks(destination.data(), copy, tasks);
+  for (const auto &part : plan.scaled)
+    tasks.emplace_back([&part, destination] { writeScaled(destination.data(), part); });
   for (const OqhSection &part : plan.trellis) addOqhTasks(destination.data(), part, tasks);
   parallelFor(tasks.size(), [&](size_t index, unsigned) { tasks[index](); });
   if (plan.repacks.empty() && decoded.empty()) return;

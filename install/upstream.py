@@ -681,8 +681,9 @@ def inspect_target(repo, variant, language_only, scratch):
     def inspect(text_only):
         # Each inspection writes into a scratch directory of its own.
         into = Path(tempfile.mkdtemp(dir=scratch))
-        if variant is not None or not any(
-            n.endswith(".safetensors") for n in repo.files
+        if variant is not None or not (
+            packed_checkpoint(repo)
+            or any(n.endswith(".safetensors") for n in repo.files)
         ):
             return _gguf_target(repo, variant, text_only, into)
         return mlx_target(repo, text_only, into)
@@ -839,6 +840,30 @@ def gguf_target(repo, names, scratch, *, projector=None):
     return Target("gguf", vision_format, config, target, family, files)
 
 
+def packed_checkpoint(repo):
+    return "pack.json" in repo.files and "embedding.st" in repo.files
+
+
+def _pack_shards(repo):
+    """Only fixed shard names come from this format. Never follow paths from the manifest."""
+    manifest = repo.file("pack.json")
+    if manifest.stat().st_size > 65536:
+        raise models.ModelError("oversized weight manifest")
+    pack = models.read_json(manifest)
+    if not isinstance(pack, dict) or pack.get("format") not in (
+        "glimmer-ternary-v1",
+        "glimmer-ternary-v2",
+    ):
+        raise models.ModelError(
+            "unsupported packed checkpoint, expected glimmer-ternary-v1 or glimmer-ternary-v2"
+        )
+    names = {"embedding.st", "head.st", "scales.st"}
+    names.update(f"layer-{index:02}.st" for index in range(52))
+    if missing := sorted(names - repo.files):
+        raise models.ModelError("missing packed shards: " + ", ".join(missing))
+    return names
+
+
 def mlx_target(repo, language_only, scratch):
     """The MLX target in repo, which serves images unless language_only or
     its family has no vision tower (family.vision), as _gguf_target's. Its
@@ -892,12 +917,16 @@ def mlx_target(repo, language_only, scratch):
     # own is not the target's (an OptiQ checkpoint keeps it in a
     # subdirectory).
     tower = tuple(checked["vision_prefixes"])
-    shards = _weight_files(repo, exclude=tower)
+    packed = packed_checkpoint(repo)
+    shards = _pack_shards(repo) if packed else _weight_files(repo, exclude=tower)
     headers = safetensors_headers(repo, shards, scratch)
+    if packed:
+        (headers / "pack.json").symlink_to(repo.file("pack.json").absolute())
+        shards.add("pack.json")
     check_headers("mlx-affine", config, headers)
     # Serving text only drops the processor requirement and no other; so does
     # a family without a vision tower, which serves text only.
-    vision = not language_only and family.vision
+    vision = not packed and not language_only and family.vision
     if vision and not processor and not family.image_format.defaulted:
         # A checkpoint that lacks only the processor can serve text.
         refuse(models.VisionError, [" or ".join(PROCESSOR_FILES)])

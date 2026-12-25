@@ -43,6 +43,7 @@ public:
   // Whether its files hold its tensors' values: the plan of a checkpoint of
   // headers alone takes what their values decide as a start would without
   // them, and the start that loads it reads them.
+  [[nodiscard]] bool ternaryPack() const noexcept;
   [[nodiscard]] bool holdsValues() const noexcept;
   [[nodiscard]] const SourceTensor *find(std::string_view name) const noexcept;
   [[nodiscard]] const SourceTensor &require(std::string_view name) const;

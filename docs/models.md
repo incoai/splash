@@ -501,13 +501,31 @@ the same values, the images are the same bytes (`gguf-preparation`).
 
 ## Muse Glimmer's checkpoints
 
-The [Loyal Puli 1.5 GGUFs](https://huggingface.co/LoyalAI/Loyal-Puli-1.5-30B-GGUF)
-declare the shorter window. For the text model, select the conventional
-`LoyalAI/Loyal-Puli-1.5-30B-GGUF:Q4_K_M` variant. Its header plans 16.97 GB
-of target weights before the assistant, cache and work buffers. Splash cannot
-read the smaller TQ1_G variant or the original Puli and Puli 1.5 ternary
-packs directly. Those formats require per-projection input transforms and
-ternary gains.
+For text, `./splash serve --model LoyalAI/Loyal-Puli-1.5-30B` reads the
+[original Puli 1.5 pack](https://huggingface.co/LoyalAI/Loyal-Puli-1.5-30B)
+(`glimmer-ternary-v1`). Its 55 safetensors shards use the extension `.st`.
+Keep them alongside `pack.json`, the configuration and the tokenizer when
+using a local directory. Splash reads the weights directly and runs its own
+Metal kernels. It needs neither the publisher's Python runner nor a GGUF
+conversion. As in the publisher's runner, input and output together are
+limited to 131,072 tokens even though the base configuration names 1,048,576.
+
+The 6.95 GB target download expands to 8.42 GB of target weights in memory. Each
+five-trit byte becomes five signed two-bit codes. Each projection scales and
+rotates its own input in 512-element blocks. The embedding stays three-bit,
+and the keys, values and vocabulary head stay four-bit. Allow additional
+space for the [assistant](#drafts), KV cache and work buffers.
+
+The earlier [Puli](https://huggingface.co/LoyalAI/Loyal-Puli-30B) uses
+`glimmer-ternary-v2`. Select `LoyalAI/Loyal-Puli-30B` to use its original
+chat template and weights. Its manifest lists the value projections kept
+in signed eight-bit groups. The loader checks that the list agrees with
+the actual tensors before it accepts the model.
+
+The separate [Puli 1.5 GGUFs](https://huggingface.co/LoyalAI/Loyal-Puli-1.5-30B-GGUF)
+also declare the shorter window. The conventional
+`LoyalAI/Loyal-Puli-1.5-30B-GGUF:Q4_K_M` variant plans 16.97 GB of target
+weights. The TQ1_G GGUF uses a different format and is unsupported.
 
 Muse Glimmer's release (`meta-models/Muse-Glimmer-1.5-30B`, BF16), its Model
 Optimizer checkpoint (`-NVFP4`), its packed INT4 checkpoint (`-INT4`) and

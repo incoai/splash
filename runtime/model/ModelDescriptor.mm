@@ -1434,7 +1434,7 @@ void validateVisionConfig(NSDictionary *vision, const ops::VisionLayout &layout,
 // states (ggufRoutedExperts).
 ModelDescriptor describeSourceModel(std::string name, std::string_view targetFormat,
                                     std::string_view visionFormat, NSDictionary *config,
-                                    NSDictionary *draft) {
+                                    NSDictionary *draft, bool packed = false) {
   // A family whose config is flat (flatConfig) holds its text model's keys
   // in the config itself, which then names its model type.
   bool flat = false;
@@ -1508,6 +1508,13 @@ ModelDescriptor describeSourceModel(std::string name, std::string_view targetFor
       throw std::invalid_argument("only Muse Glimmer's fractional_q4 draft loads quantized weights");
     requireFractionalQ4Quantization(quantization, schemes);
     dflashLayout.fractionalQ4 = true;
+  }
+  // Packed text releases retain the base configuration but cap total tokens at 128 Ki.
+  if (packed) {
+    auto *layout = std::get_if<MuseGlimmerLayout>(&*target);
+    if (!layout || visionSource != VisionSource::None || targetSource != TargetSource::Safetensors)
+      throw std::invalid_argument("packed weights require a Muse Glimmer text checkpoint");
+    layout->nativeContextTokens = 131072;
   }
   // The family's tower, projecting into its text model's width.
   const ops::VisionLayout vision = std::visit(
@@ -1820,7 +1827,8 @@ ModelDescriptor inspectModelRoot(const std::filesystem::path &root) {
     if (!std::filesystem::exists(root / "draft"))
       throw std::invalid_argument("the model's root holds no draft/ for its DFlash2 draft");
     NSDictionary *draft = readObject(root / "draft" / "config.json", "draft config");
-    ModelDescriptor result = describeSourceModel(std::move(name), targetFormat, visionFormat, config, draft);
+    ModelDescriptor result = describeSourceModel(std::move(name), targetFormat, visionFormat, config, draft,
+                                               std::filesystem::exists(root / "target/pack.json"));
     result.sourceIdentity = std::move(sourceIdentity);
     if (!result.valid()) throw std::invalid_argument("incompatible target and draft model");
     if (std::filesystem::exists(root / "lora")) {
@@ -1855,7 +1863,8 @@ std::string_view inspectSourceConfiguration(std::string_view targetFormat, std::
     NSDictionary *target = readObject(config, "upstream model config");
     NSDictionary *checkpoint = draft ? readObject(*draft, "draft config") : nil;
     // Unnamed: the record names an installation, which this precedes.
-    const ModelDescriptor descriptor = describeSourceModel({}, targetFormat, visionFormat, target, checkpoint);
+    const ModelDescriptor descriptor = describeSourceModel({}, targetFormat, visionFormat, target, checkpoint,
+        targetHeaders && std::filesystem::exists(*targetHeaders / "pack.json"));
     if (descriptor.targetSource == TargetSource::Gguf) {
       if (!targetHeaders) throw std::invalid_argument("a GGUF target is checked with its headers");
       const OpenGguf headers(findTargetGgufs(*targetHeaders), SourceContents::Headers);

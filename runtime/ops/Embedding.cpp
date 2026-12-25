@@ -3,6 +3,7 @@
 #include "metal/abi/Embedding.h"
 #include "metal/abi/ExecutionGeometry.h"
 #include "metal/abi/Gguf.h"
+#include "metal/abi/Scaled.h"
 #include "ops/BufferExtent.hpp"
 
 #include <algorithm>
@@ -25,6 +26,13 @@ void Embedding::add(metal::CommandGraph &graph, metal::MetalBuffer tokens,
   // Every gather reads `rows` token ids and writes `rows` rows of the table's width.
   requireBytes(tokens, uint64_t{rows} * sizeof(uint32_t), "embedding token");
   requireBytes(output, uint64_t{rows} * table.inputSize * elementBytes(element), "embedding output");
+  if (table.scaled.isScaled()) {
+    const auto &s = table.scaled;
+    const ScaledParams params{table.inputSize, table.outputSize, 0, 0, 3, 0, element == FloatOutput::Float32, rows};
+    graph.add("scaled_embed", {tokens, s.plane0, s.plane1, s.meta, output}, params,
+              {table.inputSize / 512, rows, 1}, {64, 1, 1});
+    return;
+  }
   const std::string f32 = element == FloatOutput::Float32 ? "_f32" : "";
   const StoredRows &stored = table.rows();
   const QuantFormat &format = stored.format();

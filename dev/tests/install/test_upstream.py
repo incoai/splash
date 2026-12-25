@@ -2044,6 +2044,73 @@ class UpstreamTest(unittest.TestCase):
         self.assertNotIn("someone/text/model.safetensors", fake.downloads)
         self.assertIn("someone/text/model.safetensors", fake.range_reads)
 
+    def test_packed_text_checkpoint_plans_all_layers_from_headers(self):
+        # Derive shapes from the released architecture, without allocating weights.
+        root = self.root / "packed"
+        root.mkdir()
+        family = families.named("Muse-Glimmer-1.5-30B")
+        (root / "config.json").write_text(json.dumps(family_config(family)))
+        for file in ("tokenizer.json", "tokenizer_config.json"):
+            (root / file).write_text("{}")
+        pack = {"format": "glimmer-ternary-v1", "modality": "text", "layers": 52}
+        manifest = root / "pack.json"
+        manifest.write_text(json.dumps(pack))
+        shards = {"embedding": {}, "head": {}, "scales": {}}
+        scales = shards["scales"]
+        for name, (dtype, shape) in safetensors_tensors(family).items():
+            prefix = "model.language_model.layers."
+            if name.startswith(prefix):
+                index, key = name.removeprefix(prefix).split(".", 1)
+                layer = shards.setdefault(f"layer-{int(index):02}", {})
+                if len(shape) == 1:
+                    scales[f"{index}.{key}"] = (dtype, shape)
+                    continue
+                m, k = shape
+                scales[f"{index}.{key}.d"] = ("F16", [k])
+                if key.endswith(("k_proj.weight", "v_proj.weight")):
+                    layer[key + ".q"] = ("U8", [m, k // 2])
+                    scales[f"{index}.{key}.s"] = ("F16", [m, k // 64])
+                else:
+                    layer[key + ".q"] = ("U8", [(m * k + 4) // 5])
+                    layer[key + ".g"] = ("U8", [m, k // 64])
+                    layer[key + ".r"] = ("F16", [m, 1])
+                    scales[f"{index}.{key}.s"] = ("U8", [m, k // 128])
+            elif len(shape) == 1:
+                shards["head"][name] = (dtype, shape)
+            else:
+                m, k = shape
+                bits = 4 if name == "lm_head.weight" else 3
+                table = shards["head" if bits == 4 else "embedding"]
+                table[name + ".q"] = ("U8", [m, k * bits // 8])
+                table[name + ".s"] = ("F16", [m, k // 64])
+                table[name + ".d"] = ("F16", [k])
+        for name, tensors in shards.items():
+            fixture_files.write_safetensors_header(root / f"{name}.st", tensors)
+        repo = hub.Repository.local_directory(root)
+        target = upstream.inspect_target(repo, None, False, self.root)
+        self.assertEqual(target.vision_format, "none")
+        self.assertEqual(len(list(target.headers.glob("*.st"))), 55)
+        self.assertEqual(target.files["target/pack.json"], "pack.json")
+        self.assertEqual(target.files["target/layer-51.st"], "layer-51.st")
+        # Version two explicitly lists each value matrix kept at eight bits.
+        pack.update(
+            format="glimmer-ternary-v2", protected=[[20, "self_attn.v_proj.weight"]]
+        )
+        manifest.write_text(json.dumps(pack))
+        with self.assertRaisesRegex(models.ModelError, "protected projection"):
+            upstream.inspect_target(repo, None, False, self.root)
+        layer = shards["layer-20"]
+        layer["self_attn.v_proj.weight.q"] = ("I8", [256, 6656])
+        fixture_files.write_safetensors_header(root / "layer-20.st", layer)
+        upstream.inspect_target(repo, None, False, self.root)
+        scales["0.self_attn.q_proj.weight.d"] = ("F16", [1])
+        fixture_files.write_safetensors_header(root / "scales.st", scales)
+        with self.assertRaisesRegex(models.ModelError, "q_proj.weight.d"):
+            upstream.inspect_target(repo, None, False, self.root)
+        manifest.write_text(json.dumps(dict(pack, format="glimmer-ternary-v3")))
+        with self.assertRaisesRegex(models.ModelError, "unsupported packed checkpoint"):
+            upstream.inspect_target(repo, None, False, self.root)
+
     def test_a_text_only_familys_mlx_target_installs_without_language_only(self):
         # Flint has no vision tower (family.vision): its MLX repository holds
         # no processor, and installs to serve text as its GGUF does, without

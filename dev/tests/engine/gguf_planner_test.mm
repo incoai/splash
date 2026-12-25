@@ -4339,11 +4339,55 @@ void checkOqhStreaming(const std::filesystem::path &directory) {
                         "invalid oQh row scale", "streamed zero expert scale accepted");
 }
 
+// A 512-wide row ends inside a byte. Check a second row and cross the
+// reader's 64 KiB boundary with nonconstant trits.
+void checkTernary(const std::filesystem::path &directory) {
+  constexpr size_t rows = 641, k = 512, n = rows * k;
+  const auto path = directory / "trits";
+  const size_t bytes = (n + 4) / 5;
+  std::vector<uint8_t> data(bytes + n / 128 + 2 * (k + rows) + n / 64);
+  for (size_t i = 0; i < n; ++i) {
+    constexpr unsigned powers[] = {1, 3, 9, 27, 81};
+    data[i / 5] += (i % 3) * powers[i % 5];
+  }
+  std::fill_n(data.begin() + bytes, n / 128, 128);
+  const auto prepare = [&] {
+    splash::test::writeFile(path, data);
+    model::WeightSource file(path);
+    const model::SourceTensor codes{&file, "U8", {bytes}, 0, bytes};
+    const model::SourceTensor scales{&file, "U8", {rows, k / 128}, bytes, n / 128};
+    const model::SourceTensor d{&file, "F16", {k}, bytes + n / 128, 2 * k};
+    const model::SourceTensor r{&file, "F16", {rows, 1}, d.offset + d.bytes, rows * 2};
+    const model::SourceTensor g{&file, "U8", {rows, k / 64}, r.offset + r.bytes, n / 64};
+    const auto desc = model::scaledDescriptor(2, rows, k);
+    const size_t groups = desc.plane0Bytes + desc.plane1Bytes;
+    std::vector<uint8_t> image(groups + desc.metaTotalBytes);
+    model::writeScaled(image.data(), {"test", desc, &codes, &d, &scales, &r, &g, 0, desc.plane0Bytes, groups});
+    for (size_t i = 0; i < n; ++i) {
+      const unsigned shift = 14 - 2 * (i % 8);
+      const unsigned code = (image[(i / 8) * 2 + shift / 8] >> (shift % 8)) & 3;
+      splash::test::require(code == ((i % 3 + 3) % 4), "trit changed during repack");
+    }
+    for (size_t i = groups; i < image.size(); i += 2)
+      splash::test::require(image[i] == 0 && image[i + 1] == 0x3c, "wrong logarithmic scale");
+  };
+  prepare();
+  for (const uint8_t invalid : {243, 9}) {
+    data[bytes - 1] = invalid;
+    try {
+      prepare();
+      throw std::runtime_error("invalid ternary data accepted");
+    } catch (const model::WeightStoreError &) {
+    }
+  }
+}
+
 } // namespace
 
 int main() {
   @autoreleasepool {
     const splash::test::TemporaryDirectory directory("splash-gguf-planner");
+    guarded("streaming ternary repack", [&] { checkTernary(directory.path()); });
     guarded("planner on the dense target", [&] { checkDense(directory.path()); });
     guarded("planner on the MoE target", [&] { checkMoe(directory.path()); });
     guarded("planner on quantized alpha/beta", [&] { checkQuantizedAlphaBeta(directory.path()); });

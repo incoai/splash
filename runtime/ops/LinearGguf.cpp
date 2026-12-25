@@ -275,6 +275,12 @@ void LinearPlan::requireConfiguration() const {
                                   "unsplit, whole 64-input units and no epilogue but the residual");
     return;
   }
+  if (c.scaled()) {
+    if (k % 512 || c.splits != 1 || c.oneGateUpPass ||
+        (workload_.epilogue != LinearEpilogue::None && workload_.epilogue != LinearEpilogue::UpWithGate))
+      throw std::invalid_argument("scaled tiles take 512-element blocks and only the up-with-gate epilogue");
+    return;
+  }
   if (c.tile == LinearTile::GgufColumn) {
     // The column tile reads its rows alone, a gate/up pair's both tensors in
     // one pass, and splits K among its simdgroups and, split, its partitions,
@@ -321,7 +327,7 @@ void LinearPlan::requireConfiguration() const {
 
 uint32_t LinearPlan::storageRows() const noexcept {
   if (trellis_) return trellisStorageRows(workload_.rows, config_.tile == LinearTile::GgufPrefill);
-  if (config_.tile == LinearTile::GgufColumn) return workload_.rows;
+  if (config_.tile == LinearTile::GgufColumn || config_.scaled()) return workload_.rows;
   if (config_.tile == LinearTile::GgufMatrix) return matrixStorageRows(workload_.rows);
   if (config_.tile == LinearTile::GgufRegister) return tableTiles(workload_.rows) * GGUF_TABLE16_ROWS;
   if (config_.tile == LinearTile::GgufPrefill || config_.tile == LinearTile::GgufPrefillInt8)
@@ -337,6 +343,7 @@ uint32_t LinearPlan::rowGroups() const noexcept {
 
 LinearScratchSize LinearPlan::scratchSize() const noexcept {
   const auto [n, k] = workload_.matrix;
+  if (config_.scaled()) return {.rotated = uint64_t{workload_.rows} * k * 2};
   // An oQh plan: the rotated rows with their block sums (trellisRotatedBytes)
   // and, split on the matrix tile, partials and a counter per output block.
   if (trellis_) {
@@ -498,6 +505,8 @@ void Linear::addGguf(metal::CommandGraph &graph, const LinearBuffers &b,
     return;
   }
   switch (plan.configuration().tile) {
+  case LinearTile::ScaledPrefill:
+  case LinearTile::Scaled: throw std::logic_error("scaled projections require their own dispatch");
   case LinearTile::GgufRegister: addGgufRegister(graph, b, p, plan, gate); break;
   case LinearTile::GgufStaged: addGgufStaged(graph, b, p, plan, gate); break;
   case LinearTile::GgufPrefill: addGgufPrefill(graph, b, p, plan, gate); break;

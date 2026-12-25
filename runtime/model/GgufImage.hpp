@@ -22,6 +22,7 @@
 #include "model/GgufFile.hpp"
 #include "model/GgufImageLayout.hpp"
 #include "model/OqhImage.hpp"
+#include "model/ScaledImage.hpp"
 #include "model/QwenHybridLayout.hpp"
 
 namespace splash::model::gguf {
@@ -279,6 +280,7 @@ struct Image {
   std::vector<Copy> copies;
   std::vector<Repack> repacks;
   std::vector<OqhSection> trellis;
+  std::vector<ScaledSection> scaled;
   // A MoE layer's routed experts, when they stream: then not in the image.
   std::optional<StreamedExperts> experts;
   // Its bytes with its routed experts in it, which its record declares
@@ -478,6 +480,7 @@ public:
   // after them, as a projection's segments each hold one format
   // (ops::Projection). Both planners' gathered rows (Section::gathered).
   void gatheredPlanes(std::vector<TensorRows> parts, uint64_t columns);
+  void scaled(ScaledSection part);
   // The same rows of each expert, in 16 x 16 FITQ tiles, without a GGUF repack.
   void trellis(const std::string &name, const OqhProjection &source, uint32_t first, uint32_t rows,
                bool routed = false);

@@ -10,6 +10,7 @@
 #include <cstring>
 #include <limits>
 #include <map>
+#include <set>
 #include <utility>
 
 namespace splash::model {
@@ -114,7 +115,7 @@ constexpr size_t kMaxTensors = size_t{1} << 20;
 // Adds the tensors of a shard's header to tensors, whose count and the
 // checkpoint's metadataBytes are bounded, and sets where its data starts. Of
 // a header alone, its tensors' data lies past it.
-void indexShard(WeightSource &file, TensorIndex &tensors, uint64_t &metadataBytes, SourceContents contents) {
+void indexShard(WeightSource &file, const std::string &prefix, TensorIndex &tensors, uint64_t &metadataBytes, SourceContents contents) {
   if (file.bytes() < 8) throw WeightStoreError("truncated safetensors file");
   uint64_t headerBytes = 0;
   readWeightBytes(file.descriptor(), 0, {reinterpret_cast<uint8_t *>(&headerBytes), 8});
@@ -139,7 +140,7 @@ void indexShard(WeightSource &file, TensorIndex &tensors, uint64_t &metadataByte
                                        contents == SourceContents::Headers ? std::numeric_limits<uint64_t>::max()
                                                                            : file.bytes() - file.dataOffset());
     if (tensor.bytes) ranges.emplace_back(tensor.offset, tensor.offset + tensor.bytes);
-    if (!tensors.emplace(name, std::move(tensor)).second)
+    if (!tensors.emplace(prefix + name, std::move(tensor)).second)
       throw WeightStoreError("duplicate source tensor: " + name);
   }
   std::sort(ranges.begin(), ranges.end());
@@ -178,6 +179,7 @@ struct SafetensorsCheckpoint::Impl {
   std::vector<std::unique_ptr<WeightSource>> files;
   TensorIndex tensors;
   std::map<std::string, OqhProjection, std::less<>> projections;
+  bool ternary = false;
   SourceContents contents = SourceContents::Files;
 };
 
@@ -187,14 +189,61 @@ SafetensorsCheckpoint::SafetensorsCheckpoint(const std::filesystem::path &direct
   impl_->contents = contents;
   @autoreleasepool {
     uint64_t metadataBytes = 0;
-    for (const auto &path : shardPaths(directory)) {
+    // The pack splits layer-local names from a shared file of numbered scales.
+    // Qualify both before duplicate detection, for headers and real reads alike.
+    std::map<std::filesystem::path, std::string> shards;
+    std::set<std::string> signedValues;
+    const auto pack = directory / "pack.json";
+    if (std::filesystem::exists(pack)) {
+      if (std::filesystem::file_size(pack) > 65536) throw WeightStoreError("oversized weight manifest");
+      NSData *data = [NSData dataWithContentsOfFile:[NSString stringWithUTF8String:pack.c_str()]];
+      NSDictionary *info = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
+      if (![info isKindOfClass:[NSDictionary class]] || ![info[@"modality"] isEqual:@"text"] ||
+          ![info[@"layers"] isEqual:@52])
+        throw WeightStoreError("expected packed text weights with 52 layers");
+      const std::string layers = "model.language_model.layers.";
+      // Version two names the value projections stored as signed bytes.
+      if ([info[@"format"] isEqual:@"glimmer-ternary-v2"]) {
+        NSArray *entries = info[@"protected"];
+        if (![entries isKindOfClass:[NSArray class]]) throw WeightStoreError("missing protected projections");
+        for (NSArray *entry in entries) {
+          if (![entry isKindOfClass:[NSArray class]] || entry.count != 2 ||
+              ![entry[1] isEqual:@"self_attn.v_proj.weight"] || number(entry[0]) >= 52 ||
+              !signedValues.insert(layers + std::to_string(number(entry[0])) + ".self_attn.v_proj.weight.q").second)
+            throw WeightStoreError("invalid protected value projection");
+        }
+      } else if (![info[@"format"] isEqual:@"glimmer-ternary-v1"] || info[@"protected"]) {
+        throw WeightStoreError("unsupported packed checkpoint");
+      }
+      impl_->ternary = true;
+      for (unsigned i = 0; i < 52; ++i) {
+        const auto number = std::to_string(i);
+        shards[directory / ("layer-" + (i < 10 ? "0" + number : number) + ".st")] = layers + number + ".";
+      }
+      shards[directory / "scales.st"] = layers;
+      shards[directory / "embedding.st"] = {};
+      shards[directory / "head.st"] = {};
+    } else {
+      for (const auto &path : shardPaths(directory)) shards[path] = {};
+    }
+    for (const auto &[path, prefix] : shards) {
       @autoreleasepool {
         auto file = std::make_unique<WeightSource>(path);
-        indexShard(*file, impl_->tensors, metadataBytes, contents);
+        indexShard(*file, prefix, impl_->tensors, metadataBytes, contents);
         impl_->files.push_back(std::move(file));
       }
     }
+    if (impl_->ternary) {
+      for (const auto &[name, tensor] : impl_->tensors)
+        if ((tensor.dtype == "I8") != (signedValues.erase(name) != 0))
+          throw WeightStoreError("protected projection disagrees with manifest: " + name);
+      if (!signedValues.empty()) throw WeightStoreError("missing protected projection");
+    }
   }
+  // Each layer has four norms, six ternary and two affine projections.
+  // Reject extra planes (including low-rank residuals) instead of ignoring them.
+  if (impl_->ternary && impl_->tensors.size() != 52 * (4 + 6 * 5 + 2 * 3) + 7)
+    throw WeightStoreError("unexpected packed tensor count");
   if (!manifest) return;
   // A projection must have one source. Reject a second spelling that
   // would otherwise be silently ignored by the image planner.
@@ -242,6 +291,8 @@ SafetensorsCheckpoint::SafetensorsCheckpoint(const std::filesystem::path &direct
   }
 }
 SafetensorsCheckpoint::~SafetensorsCheckpoint() = default;
+
+bool SafetensorsCheckpoint::ternaryPack() const noexcept { return impl_->ternary; }
 
 bool SafetensorsCheckpoint::holdsValues() const noexcept { return impl_->contents == SourceContents::Files; }
 

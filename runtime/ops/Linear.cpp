@@ -2,6 +2,7 @@
 
 #include "metal/abi/ExecutionGeometry.h"
 #include "metal/abi/Gguf.h"
+#include "metal/abi/Scaled.h"
 #include "metal/abi/HyperConnection.h"
 #include "ops/BufferExtent.hpp"
 #include "ops/KernelSelection.hpp"
@@ -130,7 +131,12 @@ Projection Projection::rows(const metal::MetalBackend &backend, std::initializer
       throw std::invalid_argument("a view of rows takes whole QUANT_TILE_ROWS tiles of the tensor's rows");
     if (!range.count) continue;
     QuantizedSegment segment;
-    if (tensor.isFloat()) {
+    if (tensor.isScaled()) {
+      // The draft's vocabulary subsets share the head's channel factors.
+      if (tensor.formatId != 4) throw std::invalid_argument("ternary factors require complete projections");
+      segment = QuantizedSegment::scaled(4, range.count, inputSize, view(tensor.plane0, inputSize / 2, range),
+                                         tensor.plane1, view(tensor.meta, inputSize / 32, range));
+    } else if (tensor.isFloat()) {
       segment = QuantizedSegment::rows(tensor.formatId, range.count, inputSize,
                                        view(tensor.plane0, QuantizedSegment::rowBytes(tensor.formatId, inputSize),
                                             range));
@@ -311,6 +317,8 @@ LinearPlan Linear::plan(LinearWorkload workload, LinearConfig config, const Proj
 }
 LinearPlan Linear::plan(LinearWorkload w, const Projection &p, const Projection *gate) const {
   validate(w);
+  if (p.isScaled())
+    return LinearPlan(w, {.tile = w.rows > 8 ? LinearTile::ScaledPrefill : LinearTile::Scaled}, p.destination);
   if (p.isTrellis())
     return LinearPlan(w, trellisProjection(calibration_, w, p.shape().weightBits16), p.destination, p.rotation.block);
   const LinearWorkload selected = selectedWorkload(w, p.planOutputs());
@@ -422,6 +430,18 @@ std::array<metal::MetalBuffer, 2> Linear::splitScratch(const LinearBuffers &buff
   return {buffers.output, buffers.output};
 }
 
+QuantizedSegment QuantizedSegment::scaled(uint32_t bits, uint32_t output, uint32_t input, metal::MetalBuffer codes,
+                                          metal::MetalBuffer factors, metal::MetalBuffer scales) {
+  if (!output || !input || input % 512 || bits < 2 || (bits > 4 && bits != 8))
+    throw std::invalid_argument("invalid scaled matrix geometry");
+  const uint64_t elements = uint64_t{output} * input;
+  requireBytes(codes, elements / 8 * bits, "scaled codes");
+  requireBytes(factors, 2ULL * input + (bits == 2 ? 2ULL * output + elements / 64 : 0), "scaled factors");
+  requireBytes(scales, elements / (bits == 2 ? 64 : 32), "scaled block scales");
+  return {.plane0 = std::move(codes), .plane1 = std::move(factors), .meta = std::move(scales),
+          .outputSize = output, .inputSize = input, .formatId = bits, .layout = Layout::Scaled};
+}
+
 PreparedInput Linear::addPlan(metal::CommandGraph &graph, LinearBuffers b, const Projection &p,
                               const LinearPlan &selected, const Projection *gate) const {
   const LinearWorkload w = selected.workload();
@@ -455,6 +475,26 @@ PreparedInput Linear::addPlan(metal::CommandGraph &graph, LinearBuffers b, const
   requireBytes(b.scratch.counters, scratch.counters, "projection counters");
   // An oQh plan's rotated rows are of their own size (trellisRotatedBytes, checked where they are written).
   if (p.rotation && !selected.trellis_) requireBytes(b.scratch.rotated, rotatedBytes(k, rows), "projection rotated input");
+  if (p.isScaled() != selected.configuration().scaled())
+    throw std::invalid_argument("scaled segments require a scaled plan");
+  if (p.isScaled()) {
+    if (p.inputSize != k || p.outputSize != n) throw std::invalid_argument("mismatched scaled projection");
+    requireBytes(b.scratch.rotated, scratch.rotated, "scaled projection input");
+    const bool gated = w.epilogue == LinearEpilogue::UpWithGate;
+    // Each segment has different channel factors. Consume its rotated rows
+    // before overwriting the same scratch for the next segment.
+    for (const QuantizedSegment &s : p.blocks().segments) {
+      const bool tiled = s.formatId == 2 && selected.configuration().tile == LinearTile::ScaledPrefill;
+      const ScaledParams params{k, s.outputSize, n, s.columnOffset, s.formatId, gated,
+                                selected.destination() == FloatOutput::Float32, tiled ? w.rows : 0};
+      graph.add("scaled_rotate", {b.input, s.plane1, b.scratch.rotated}, params, {k / 512, w.rows, 1}, {64, 1, 1});
+      graph.add(tiled ? "scaled_prefill" : "scaled_product",
+                {b.scratch.rotated, s.plane0, s.plane1, s.meta, gated ? b.gateScratch : b.input, b.output},
+                params, {tiled ? (s.outputSize + 31) / 32 : s.outputSize,
+                         tiled ? (w.rows + 31) / 32 : w.rows, 1}, {32, 1, 1});
+    }
+    return {};
+  }
   addGguf(graph, b, p, selected, gate);
   // A rotated projection's plan prepares its table, if any, from the rotated
   // rows, which no other plan reads. The int8 prefill tile leaves its codes
@@ -498,7 +538,8 @@ void Linear::addResidualProjection(metal::CommandGraph &graph, metal::MetalBuffe
 // A chunk's rows decide whether its plans run the pair as one, so that a plan
 // of some of its rows computes them as the chunk's does.
 bool Linear::pairs(const SwiGluProjections &ffn, uint32_t rows, uint32_t chunkRows) const {
-  return (chunkRows ? chunkRows : rows) <= kMaximumDecodeTileRows && !ffn.gate->lora && !ffn.up->lora;
+  return !ffn.gate->isScaled() && !ffn.up->isScaled() &&
+         (chunkRows ? chunkRows : rows) <= kMaximumDecodeTileRows && !ffn.gate->lora && !ffn.up->lora;
 }
 
 LinearInput Linear::swiGluInput(const SwiGluProjections &ffn, uint32_t rows, uint32_t chunkRows) const {
