@@ -30,6 +30,12 @@ struct DeviceCapabilities {
     // substitutes kAssumedGpuCores for kernel policy. Keep the missing value
     // here (status reports it).
     uint32_t gpuCoreCount = 0;
+    // hw.optional.arm.FEAT_SME (sysctlbyname): the M4 and later have the Scalable
+    // Matrix Extension, the M3 and earlier do not. Both are GPU family 9, so
+    // this tells an M4 from an M3 for the rows measured on the M4 alone
+    // (ops::KernelCalibration::of). A read that fails is false: the rows
+    // measured before.
+    bool cpuHasSme = false;
     // Missing core metadata uses one intermediate estimate for all families.
     // This is a fallback, not a calibrated optimum. Reported counts always win.
     static constexpr uint32_t kAssumedGpuCores = 32;

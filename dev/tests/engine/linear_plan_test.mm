@@ -45,15 +45,16 @@ bool sixteenRowsByBits(const ProjectionShape &shape) {
 
 // Each streams 13.5 GB/s a core (the 12-core M6's measured plain read, 161.9
 // GB/s), exactly, so that twice the cores stream twice the bytes.
-DeviceCapabilities simulatedDevice(uint32_t family, uint32_t cores) {
+DeviceCapabilities simulatedDevice(uint32_t family, uint32_t cores, bool sme = false) {
   DeviceCapabilities device;
   device.appleGpuFamily = family;
   device.gpuCoreCount = cores;
+  device.cpuHasSme = sme;
   device.memoryBytesPerSecond = uint64_t{13'500'000'000} * device.plannedGpuCores();
   return device;
 }
-Linear gpu(uint32_t family, uint32_t cores, StepKind step = StepKind::Prefill) {
-  return Linear(simulatedDevice(family, cores), Int8Activations::On, step);
+Linear gpu(uint32_t family, uint32_t cores, StepKind step = StepKind::Prefill, bool sme = false) {
+  return Linear(simulatedDevice(family, cores, sme), Int8Activations::On, step);
 }
 
 // Throws naming the rule a plan broke and the plan.
@@ -917,6 +918,51 @@ void ggufPlans() {
                                       blockProjection(n, k, 1, GGUF_FMT_IQ2XXS));
     require(decode.configuration() == LinearConfig{.tile = LinearTile::GgufStaged, .splits = splits, .fineRows = true},
             "Apple9 staged split tiers");
+  }
+  // The M4 Max (the same family and cores as the M3 Max, but with SME) splits
+  // the staged tile by its own tiers: on 40 cores 17408 x 5120 and 1024 x 2048
+  // in four, 5120 x 17408 and 320 x 10240 in eight, 2048 x 512 unsplit.
+  const Linear m4 = gpu(9, 40, StepKind::Prefill, true);
+  for (const auto [n, k, splits] : {std::tuple{17408U, 5120U, 4U}, {5120U, 17408U, 8U}, {320U, 10240U, 8U},
+                                    {1024U, 2048U, 4U}, {2048U, 512U, 1U}}) {
+    const LinearPlan decode = m4.plan({{n, k}, 40, LinearEpilogue::None}, blockProjection(n, k, 1));
+    require(decode.configuration() == LinearConfig{.tile = LinearTile::GgufStaged, .splits = splits, .fineRows = true},
+            "M4 staged split tiers: " + std::to_string(n) + " x " + std::to_string(k));
+  }
+  require(m3.plan({{1024, 2048}, 40, LinearEpilogue::None}, blockProjection(1024, 2048, 1)).configuration() !=
+              m4.plan({{1024, 2048}, 40, LinearEpilogue::None}, blockProjection(1024, 2048, 1)).configuration(),
+          "an M3 Max's staged split tiers are not the M4 Max's");
+  // The M4 Pro and Max register Q6_K and Q3_K at every grid at 8 and 16 rows and
+  // below eight threadgroups a core at 24 and 32 (1024 x 2048 registers and
+  // 17408 x 5120 stages at 32 rows), Q2_K at every grid at 8 rows and below two
+  // threadgroups a core at 16 (1024 x 2048 registers and 5120 x 6144 stages),
+  // IQ2_XXS only on narrow grids (17408 x 5120 stages and 1024 x 2048 registers
+  // at 8 rows) and Q4_K at every grid; the M3 Max and the 10-core M4 register
+  // Q6_K and Q3_K at every grid.
+  const Linear m4Pro = gpu(9, 20, StepKind::Prefill, true), m4Base = gpu(9, 10, StepKind::Prefill, true);
+  for (const auto &[name, device, format, rows, n, k, tile] :
+       {std::tuple{"M4 Max", &m4, GGUF_FMT_Q6K, 8U, 5120U, 6144U, LinearTile::GgufRegister},
+        {"M4 Max", &m4, GGUF_FMT_Q6K, 16U, 17408U, 5120U, LinearTile::GgufRegister},
+        {"M4 Max", &m4, GGUF_FMT_Q6K, 32U, 1024U, 2048U, LinearTile::GgufRegister},
+        {"M4 Max", &m4, GGUF_FMT_Q6K, 32U, 17408U, 5120U, LinearTile::GgufStaged},
+        {"M4 Max", &m4, GGUF_FMT_Q3K, 8U, 5120U, 6144U, LinearTile::GgufRegister},
+        {"M4 Max", &m4, GGUF_FMT_Q3K, 32U, 17408U, 5120U, LinearTile::GgufStaged},
+        {"M4 Max", &m4, GGUF_FMT_Q2K, 8U, 17408U, 5120U, LinearTile::GgufRegister},
+        {"M4 Max", &m4, GGUF_FMT_Q2K, 16U, 1024U, 2048U, LinearTile::GgufRegister},
+        {"M4 Max", &m4, GGUF_FMT_Q2K, 16U, 5120U, 6144U, LinearTile::GgufStaged},
+        {"M4 Max", &m4, GGUF_FMT_Q4K, 8U, 5120U, 6144U, LinearTile::GgufRegister},
+        {"M4 Max", &m4, GGUF_FMT_IQ2XXS, 8U, 1024U, 2048U, LinearTile::GgufRegister},
+        {"M4 Max", &m4, GGUF_FMT_IQ2XXS, 8U, 17408U, 5120U, LinearTile::GgufStaged},
+        {"M4 Pro", &m4Pro, GGUF_FMT_Q6K, 8U, 5120U, 6144U, LinearTile::GgufRegister},
+        {"M4 Pro", &m4Pro, GGUF_FMT_Q6K, 32U, 5120U, 6144U, LinearTile::GgufStaged},
+        {"10-core M4", &m4Base, GGUF_FMT_Q6K, 32U, 17408U, 5120U, LinearTile::GgufRegister},
+        {"M3 Max", &m3, GGUF_FMT_Q6K, 8U, 5120U, 6144U, LinearTile::GgufRegister},
+        {"M3 Max", &m3, GGUF_FMT_Q6K, 32U, 17408U, 5120U, LinearTile::GgufRegister},
+        {"M3 Max", &m3, GGUF_FMT_Q3K, 8U, 5120U, 6144U, LinearTile::GgufRegister}}) {
+    require(device->plan({{n, k}, rows, LinearEpilogue::None}, blockProjection(n, k, 1, format)).configuration().tile ==
+                tile,
+            std::string(name) + " register tile bound by format: format " + std::to_string(format) + ", " +
+                std::to_string(rows) + " rows, " + std::to_string(n) + " x " + std::to_string(k));
   }
   for (const LinearConfig config :
        {LinearConfig{.tile = LinearTile::GgufRegister, .splits = 3},

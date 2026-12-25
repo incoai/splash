@@ -79,18 +79,34 @@ using splash::test::checkedLanes;
 // runners' Apple9 sizes. The laws by core count do not end at 40 cores, so the
 // M3 Ultra's 60 and 80 and the M5 Ultra's 64 and 80 have plans of their own,
 // which no release check runs on. Zero cores is a device that reports none,
-// planned at kAssumedGpuCores (32) on every family, so Apple9's alone.
-constexpr std::pair<uint32_t, uint32_t> kDevices[] = {
+// planned at kAssumedGpuCores (32) on every family, so Apple9's alone. An Apple9
+// device without `sme` is an M3 or one that reports no SME (the rows measured
+// before the M4's); with it, an M4 (DeviceCapabilities::cpuHasSme), whose rows
+// differ from 11 cores to 40 and whose 10-core part keeps the others.
+struct TestDevice {
+  uint32_t family;
+  uint32_t cores;
+  bool sme = false;
+};
+constexpr TestDevice kDevices[] = {
     {9, 0},   {9, 1},   {9, 10},  {9, 11},  {9, 14},  {9, 16},  {9, 20},  {9, 40},  {9, 60},  {9, 80},
-    {10, 10}, {10, 16}, {10, 20}, {10, 32}, {10, 40}, {10, 64}, {10, 80}, {11, 12}, {11, 20}};
+    {10, 10}, {10, 16}, {10, 20}, {10, 32}, {10, 40}, {10, 64}, {10, 80}, {11, 12}, {11, 20},
+    {9, 10, true}, {9, 16, true}, {9, 20, true}, {9, 32, true}, {9, 40, true}};
+
+// The key a device's plans have in the golden and in messages: the family and
+// the cores, then "sme".
+std::string deviceKey(uint32_t family, uint32_t cores, bool sme) {
+  return std::to_string(family) + "," + std::to_string(cores) + (sme ? ",sme" : "");
+}
 
 // Each at the memory rate the runtime plans it with, its class's constant
 // (DeviceCapabilities::classMemoryBytesPerSecond; a start measures none), which
 // the matrix tile's split laws read: what a GPU of that size runs.
-DeviceCapabilities device(uint32_t family, uint32_t cores) {
+DeviceCapabilities device(uint32_t family, uint32_t cores, bool sme = false) {
   DeviceCapabilities result;
   result.appleGpuFamily = family;
   result.gpuCoreCount = cores;
+  result.cpuHasSme = sme;
   result.memoryBytesPerSecond = DeviceCapabilities::classMemoryBytesPerSecond(result.gpuClass(), cores);
   return result;
 }
@@ -828,9 +844,9 @@ void int8ExpertRoutings() {
 // chunk, gathers them onto 8-row tiles, as its rows route at most once per
 // expert.
 void narrowMoeSteps() {
-  for (const auto [family, cores] : kDevices) {
+  for (const auto [family, cores, sme] : kDevices) {
     if (family != 9) continue;
-    const ExecutionPlans plans(device(family, cores), Int8Activations::On);
+    const ExecutionPlans plans(device(family, cores, sme), Int8Activations::On);
     model::forEachFamily([&](const auto &f) {
       if (f.ffnKind != model::QwenFfnKind::SparseMoe) return;
       const MoeShape shape = f.moeBlockShape();
@@ -838,7 +854,7 @@ void narrowMoeSteps() {
         for (const StepKind step : {StepKind::Decode, StepKind::Prefill}) {
           const MoePlan plan = plans.moe(shape, QuantizedSegment::kFloat32, rows, step);
           test::require(plan.narrow() == (rows <= MOE_NARROW_ROWS) && plan.tileRows() == 8,
-                        std::to_string(family) + "," + std::to_string(cores) + " " + std::string(f.family) + ": a " +
+                        deviceKey(family, cores, sme) + " " + std::string(f.family) + ": a " +
                             (step == StepKind::Decode ? "decode step" : "prefill chunk") + " of " +
                             std::to_string(rows) + " rows runs " + std::to_string(plan.tileRows()) + "-row tiles, " +
                             (plan.narrow() ? "in place" : "gathered"));
@@ -853,8 +869,8 @@ void narrowMoeSteps() {
 // and Apple11 any step of up to MoeCalibration::matrixChainedRows rows, of grid
 // lookup experts up to gridChainedRows. Other steps run them apart.
 void chainedMoeSteps() {
-  for (const auto [family, cores] : kDevices) {
-    const ExecutionPlans plans(device(family, cores), Int8Activations::On);
+  for (const auto [family, cores, sme] : kDevices) {
+    const ExecutionPlans plans(device(family, cores, sme), Int8Activations::On);
     const MoeCalibration &moe = plans.calibration().moe;
     model::forEachFamily([&](const auto &f) {
       if (f.ffnKind != model::QwenFfnKind::SparseMoe) return;
@@ -869,7 +885,7 @@ void chainedMoeSteps() {
                 rows <= most && (family >= 10 || (step == StepKind::Decode &&
                                                   (c.expertTile == MoeExpertTile::M32 || rows <= 32)));
             test::require(c.chainedPasses == chains,
-                          std::to_string(family) + "," + std::to_string(cores) + " " + std::string(f.family) + ": a " +
+                          deviceKey(family, cores, sme) + " " + std::string(f.family) + ": a " +
                               (step == StepKind::Decode ? "decode step" : "prefill chunk") + " of " +
                               std::to_string(rows) + " rows of " + (grid ? "grid lookup" : "other") + " experts on " +
                               std::to_string(unsigned(c.expertTile)) + "-row tiles runs its passes " +
@@ -886,8 +902,8 @@ void chainedMoeSteps() {
 // passes rotate each expert's rows (of the one routing such experts have, a
 // softmax router with one shared slice: ops/MoE.cpp, validate).
 void matrixMoeSteps() {
-  for (const auto [family, cores] : kDevices) {
-    const ExecutionPlans plans(device(family, cores), Int8Activations::On);
+  for (const auto [family, cores, sme] : kDevices) {
+    const ExecutionPlans plans(device(family, cores, sme), Int8Activations::On);
     model::forEachFamily([&](const auto &f) {
       if (f.ffnKind != model::QwenFfnKind::SparseMoe) return;
       for (const bool oqh : {false, true}) {
@@ -900,11 +916,11 @@ void matrixMoeSteps() {
                         prefill = plans.moe(shape, QuantizedSegment::kFloat32, rows, StepKind::Prefill);
           for (const MoePlan &plan : {decode, prefill})
             test::require(plan.configuration().matrixTile == matrix && plan.readsInPlace() == (matrix || plan.narrow()),
-                          std::to_string(family) + "," + std::to_string(cores) + " " + std::string(f.family) +
+                          deviceKey(family, cores, sme) + " " + std::string(f.family) +
                               (oqh ? " of oQh experts" : "") + ": a step of " + std::to_string(rows) + " rows " +
                               (plan.configuration().matrixTile ? "runs" : "misses") + " the matrix tile");
           test::require(!matrix || decode.configuration() == prefill.configuration(),
-                        std::to_string(family) + "," + std::to_string(cores) + " " + std::string(f.family) +
+                        deviceKey(family, cores, sme) + " " + std::string(f.family) +
                             ": a prefill chunk of " + std::to_string(rows) + " rows leaves a decode step's plan");
         }
       }
@@ -917,8 +933,8 @@ void matrixMoeSteps() {
 // router's format and the step: from 640 rows of 2048 inputs, 512 of 2560 and
 // 427 of 3072. On no other GPU.
 void routerGrids() {
-  for (const auto [family, cores] : kDevices) {
-    const ExecutionPlans plans(device(family, cores), Int8Activations::On);
+  for (const auto [family, cores, sme] : kDevices) {
+    const ExecutionPlans plans(device(family, cores, sme), Int8Activations::On);
     const bool measured = family == 9 && plans.calibration().cores <= kApple9SmallGpuCores;
     for (const auto &[inputs, first] : {std::pair{2048U, 640U}, {2560U, 512U}, {3072U, 427U}}) {
       const MoeShape shape{inputs, 256, 8, 512};
@@ -928,7 +944,7 @@ void routerGrids() {
             if (step == StepKind::Decode && rows > SPLASH_MAXIMUM_STEP_ROWS) continue;
             test::require(plans.moe(shape, format, rows, step).configuration().router.rowsFirst ==
                               (measured && rows >= first),
-                          std::to_string(family) + "," + std::to_string(cores) + ": the router's grid over " +
+                          deviceKey(family, cores, sme) + ": the router's grid over " +
                               std::to_string(rows) + " rows of " + std::to_string(inputs) + " inputs lies the wrong way");
           }
     }
@@ -1406,10 +1422,10 @@ Int8Paths int8ActivationsOff(const std::string &name, const ExecutionPlans &on, 
 // them on every Apple10 and Apple11 device runs all three int8-activation
 // paths and no Apple9 device any.
 void int8ActivationsOff() {
-  for (const auto [family, cores] : kDevices) {
-    const std::string name = std::to_string(family) + "," + std::to_string(cores);
-    const ExecutionPlans on(device(family, cores), Int8Activations::On),
-        off(device(family, cores), Int8Activations::Off);
+  for (const auto [family, cores, sme] : kDevices) {
+    const std::string name = deviceKey(family, cores, sme);
+    const ExecutionPlans on(device(family, cores, sme), Int8Activations::On),
+        off(device(family, cores, sme), Int8Activations::Off);
     const Int8Paths paths = int8ActivationsOff(name, on, off);
     const bool int8 = family >= 10;
     if ((paths.prefillTile > 0) != int8 || (paths.decode > 0) != int8 || (paths.queries > 0) != int8)
@@ -1916,9 +1932,9 @@ uint64_t stagedPartitionsStartEven(std::vector<std::string> &misses) {
   for (const uint32_t format : {GGUF_FMT_Q4K, GGUF_FMT_AF4G64, GGUF_FMT_IQ2XS, GGUF_FMT_Q80, GGUF_FMT_PQ20})
     sets.push_back({formatName(format), {format}});
   uint64_t split = 0;
-  for (const uint32_t family : {9u, 10u, 11u})
+  for (const auto [family, sme] : {std::pair{9u, false}, {9u, true}, {10u, false}, {11u, false}})
     for (uint32_t cores = 1; cores <= kMostCores; ++cores) {
-      const ExecutionPlans plans(device(family, cores), Int8Activations::On);
+      const ExecutionPlans plans(device(family, cores, sme), Int8Activations::On);
       for (const ProjectionCase &c : projectionCases())
         for (const FormatSet &set : sets) {
           const std::optional<Projection> p = [&]() -> std::optional<Projection> {
@@ -1932,7 +1948,7 @@ uint64_t stagedPartitionsStartEven(std::vector<std::string> &misses) {
           for (const Linear *linear : {&plans.decodeLinear(), &plans.linear()})
             for (const uint32_t rows : kRows) {
               const auto miss = [&](const std::string &what) {
-                misses.push_back(std::to_string(family) + "," + std::to_string(cores) + " " + c.name + " " + set.name +
+                misses.push_back(deviceKey(family, cores, sme) + " " + c.name + " " + set.name +
                                  " rows " + std::to_string(rows) + ": " + what);
               };
               try {
@@ -2063,12 +2079,12 @@ void rotatedDecodePlansHold(const std::string &name, const ExecutionPlans &plans
 
 Golden selections(bool dump, Pipelines *library) {
   Golden golden(dump);
-  for (const auto [family, cores] : kDevices) {
-    const std::string name = std::to_string(family) + "," + std::to_string(cores);
-    const ExecutionPlans plans(device(family, cores), Int8Activations::On);
+  for (const auto [family, cores, sme] : kDevices) {
+    const std::string name = deviceKey(family, cores, sme);
+    const ExecutionPlans plans(device(family, cores, sme), Int8Activations::On);
     projections(golden, name, plans, library);
     floatTiles(golden, name, plans.linear());
-    denseProjections(golden, name, device(family, cores), library);
+    denseProjections(golden, name, device(family, cores, sme), library);
     moePlans(golden, name, plans);
     attentionPlans(golden, name, plans, library);
     relativeAttentionPlans(golden, name, plans, library);
@@ -2078,7 +2094,7 @@ Golden selections(bool dump, Pipelines *library) {
     // as these plans (int8ActivationsOff).
     if (library) {
       Golden bf16(false);
-      const ExecutionPlans off(device(family, cores), Int8Activations::Off);
+      const ExecutionPlans off(device(family, cores, sme), Int8Activations::Off);
       projections(bf16, name + " bf16", off, library);
       attentionPlans(bf16, name + " bf16", off, library);
     }
@@ -2193,11 +2209,11 @@ int main(int argc, char **argv) {
                  "8-row tiles, on "
               << std::size(kDevices) << " devices\n";
     std::vector<std::string> misses;
-    for (const auto [family, cores] : kDevices)
+    for (const auto [family, cores, sme] : kDevices)
       for (const Int8Activations int8 : {Int8Activations::On, Int8Activations::Off})
-        warmupCovers(std::to_string(family) + "," + std::to_string(cores) +
+        warmupCovers(deviceKey(family, cores, sme) +
                          (int8 == Int8Activations::On ? " int8" : " bf16"),
-                     ExecutionPlans(device(family, cores), int8), misses);
+                     ExecutionPlans(device(family, cores, sme), int8), misses);
     if (!misses.empty()) {
       for (size_t i = 0; i < misses.size() && i < 40; ++i) std::cerr << misses[i] << '\n';
       throw std::runtime_error(std::to_string(misses.size()) + " selections pick a plan no warmup chunk selects");
@@ -2205,11 +2221,11 @@ int main(int argc, char **argv) {
     std::cout << "PASS kernel selection: warmup's prefill chunks select every plan of " << std::size(kDevices)
               << " devices, int8 activations on and off\n";
     if (library) {
-      for (const auto [family, cores] : kDevices)
+      for (const auto [family, cores, sme] : kDevices)
         for (const Int8Activations int8 : {Int8Activations::On, Int8Activations::Off})
-          startCreatesPipelines(std::to_string(family) + "," + std::to_string(cores) +
+          startCreatesPipelines(deviceKey(family, cores, sme) +
                                     (int8 == Int8Activations::On ? " int8" : " bf16"),
-                                ExecutionPlans(device(family, cores), int8), *library, misses);
+                                ExecutionPlans(device(family, cores, sme), int8), *library, misses);
       if (!misses.empty()) {
         for (size_t i = 0; i < misses.size() && i < 40; ++i) std::cerr << misses[i] << '\n';
         throw std::runtime_error(std::to_string(misses.size()) + " pipelines are created while a chunk or a step waits");
@@ -2217,11 +2233,11 @@ int main(int argc, char **argv) {
       std::cout << "PASS kernel selection: the start creates every pipeline a chunk's or a step's projections name on "
                 << std::size(kDevices) << " devices, int8 activations on and off\n";
     }
-    for (const auto [family, cores] : kDevices)
+    for (const auto [family, cores, sme] : kDevices)
       for (const Int8Activations int8 : {Int8Activations::On, Int8Activations::Off})
-        decodeClassesHold(std::to_string(family) + "," + std::to_string(cores) +
+        decodeClassesHold(deviceKey(family, cores, sme) +
                               (int8 == Int8Activations::On ? " int8" : " bf16"),
-                          ExecutionPlans(device(family, cores), int8), misses);
+                          ExecutionPlans(device(family, cores, sme), int8), misses);
     if (!misses.empty()) {
       for (size_t i = 0; i < misses.size() && i < 40; ++i) std::cerr << misses[i] << '\n';
       throw std::runtime_error(std::to_string(misses.size()) + " decode step classes hold a kernel change");
@@ -2237,9 +2253,9 @@ int main(int argc, char **argv) {
     std::cout << "PASS kernel selection: each of " << staged
               << " plans that split K on the staged tile, on 1 to 80 cores of every family, starts its partitions on even "
                  "steps\n";
-    for (const auto [family, cores] : kDevices)
-      rotatedDecodePlansHold(std::to_string(family) + "," + std::to_string(cores),
-                             ExecutionPlans(device(family, cores), Int8Activations::On), family >= 10, misses);
+    for (const auto [family, cores, sme] : kDevices)
+      rotatedDecodePlansHold(deviceKey(family, cores, sme),
+                             ExecutionPlans(device(family, cores, sme), Int8Activations::On), family >= 10, misses);
     if (!misses.empty()) {
       for (size_t i = 0; i < misses.size() && i < 40; ++i) std::cerr << misses[i] << '\n';
       throw std::runtime_error(std::to_string(misses.size()) + " rotated PQ2_0 decode plans break the int8 rule or "
@@ -2248,10 +2264,10 @@ int main(int argc, char **argv) {
     std::cout << "PASS kernel selection: a rotated PQ2_0 unit's decode plans of 16 rows or more run int8 activations "
                  "on Apple10 and Apple11 alone, within the decode arena's bound, on "
               << std::size(kDevices) << " devices\n";
-    for (const auto [family, cores] : kDevices)
+    for (const auto [family, cores, sme] : kDevices)
       for (const auto activations : {Int8Activations::On, Int8Activations::Off})
-        wideDecodePlansHold(std::to_string(family) + "," + std::to_string(cores),
-                            ExecutionPlans(device(family, cores), activations), misses);
+        wideDecodePlansHold(deviceKey(family, cores, sme),
+                            ExecutionPlans(device(family, cores, sme), activations), misses);
     if (!misses.empty()) {
       for (size_t i = 0; i < misses.size() && i < 40; ++i) std::cerr << misses[i] << '\n';
       throw std::runtime_error(std::to_string(misses.size()) + " decode plans past 128 rows leave the decode arena's bound "

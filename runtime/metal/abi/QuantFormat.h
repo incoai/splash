@@ -401,6 +401,15 @@ inline constexpr uint32_t quant_column_unit(uint32_t block_elements) {
 inline constexpr bool quant_register_tensor(uint32_t format, uint64_t columns) {
   return quant_register_format(format) && columns % (kQuantFormats[format].meta_groups > 1 ? 256 : 64) == 0;
 }
+// Two separately scaled 16-input MMA chains per group of 32. The register
+// kernel checks this list against every format's scale group at compile time.
+#define QUANT_REGISTER_TWO_CHAINS(X)                                                                                 \
+  X(Q6K, q6k) X(Q3K, q3k) X(Q2K, q2k) X(IQ2XS, iq2xs) X(IQ2S, iq2s) X(IQ1M, iq1m) X(NVFP4, nvfp4) X(NVFP464, nvfp464)
+inline constexpr bool quant_register_two_chains(uint32_t format) {
+#define QUANT_TWO_CHAINS_IS(T, f) || format == GGUF_FMT_##T
+  return false QUANT_REGISTER_TWO_CHAINS(QUANT_TWO_CHAINS_IS);
+#undef QUANT_TWO_CHAINS_IS
+}
 // The inputs of the register tile's coefficient unit in `format`, of which
 // each K partition takes whole ones: one 64-input span for a format of one
 // group per meta unit, else four, and Q2_K's two, whose coefficients per span

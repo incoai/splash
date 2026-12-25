@@ -489,6 +489,14 @@ inline constexpr MatrixLaw kMatrixLaw{.latencyNanoseconds = 600,
 // fastest split on a 40-core M3 Max, where a fitted tier was up to 50% slower.
 inline constexpr std::span<const SplitTier> kApple9StagedTiers = std::span(kRegisterTiers).first(2);
 
+// The M4 Pro's and Max's staged tile (kApple9M4ProMaxProjection) splits four
+// ways while partitions keep 512 inputs below eight threadgroups a core, and up
+// to eight while they keep 1024 below 64 (a plan of several row groups counts as
+// many times its columns, stagedRowGroups): over 18 projection shapes they took
+// 0.8% more than each case's fastest split on average on a 40-core M4 Max, where
+// the register tile's tiers above took 3.9%.
+inline constexpr SplitTier kApple9M4ProMaxStagedTiers[] = {{8, 512, 4}, {64, 1024, 8}};
+
 // The wave law: time per byte steps up past 10 of the tile's threadgroups per
 // core and 16 of the pair's (`resident`); `saturating` and `following` are a
 // grid search's fit to every measured case's fastest split (32-core M5 Max,
@@ -517,6 +525,31 @@ inline constexpr RegisterBoundary kApple9DecodeRegister{{{
     {kAlways, 0, 0, 0},             // GridLookupOrQ2K
     {kAlways, kAlways, kAlways, kAlways},  // UnderFourBits
     {kAlways, kAlways, kAlways, kAlways},  // FourBitsOrMore
+    {kAlways, kAlways, kAlways, kAlways},  // Q3K
+    {kAlways, kAlways, kAlways, kAlways},  // Q6K
+}}};
+
+// The M4 Pro and Max (kApple9M4ProMaxProjection) take the register tile below a
+// grid size that depends on the format. The grid lookup formats lost on it only
+// on wide grids. Q4_K, Q8_0 and the other four-bit formats were fastest on it at
+// every grid but the widest, where the staged tile won by little, so they stay
+// on it throughout. Q6_K and Q3_K took 0.83-0.91 times the staged tile's time on
+// it (median over 8 to 32 rows, 18 shapes, a 40-core M4 Max and a 20-core M4
+// Pro) and Q2_K 0.83-0.95: those three, with the other formats of 16-input
+// groups, run their plain stores typed (QUANT_REGISTER_TWO_CHAINS); stored
+// through the pipeline's epilogue constant the tile took 1.5-1.7 times the staged
+// tile's. Q6_K and Q3_K register at every grid at 8 and 16 rows and below eight
+// threadgroups a core at 24 and 32; Q2_K at every grid at 8 rows and below two,
+// five and a half and three at 16, 24 and 32. Over those shapes and 12 held out
+// of the fit these took 0.04-0.36% more than each case's faster tile, where
+// registering throughout took 1.0-4.0% more (Q6_K, Q3_K) and 14-22% (Q2_K).
+inline constexpr RegisterBoundary kApple9M4ProMaxDecodeRegister{{{
+    {6, 24, 32, 48},                       // GridLookup
+    {kAlways, 8, 22, 12},                  // GridLookupOrQ2K
+    {kAlways, kAlways, kAlways, kAlways},  // UnderFourBits
+    {kAlways, kAlways, kAlways, kAlways},  // FourBitsOrMore
+    {kAlways, kAlways, 32, 32},            // Q3K
+    {kAlways, kAlways, 32, 32},            // Q6K
 }}};
 
 // Apple10 decodes on the register tile where the grid, a threadgroup per 64
@@ -530,6 +563,8 @@ inline constexpr RegisterBoundary kApple10DecodeRegister{{{
     {3, 3, 3, 3},  // GridLookupOrQ2K
     {3, 3, 3, 3},  // UnderFourBits
     {6, 6, 6, 6},  // FourBitsOrMore
+    {3, 3, 3, 3},  // Q3K: UnderFourBits', as before the class
+    {6, 6, 6, 6},  // Q6K: FourBitsOrMore's, as before the class
 }}};
 
 // Decode tiles walking K in lockstep all fetch the same fresh input slice on
@@ -661,6 +696,19 @@ inline constexpr uint32_t kApple10Int8PairStackWeights = 1 << 20;
 // of 17408 inputs.
 inline constexpr SharedStageLaw kApple10SharedStage{
     .ownGroups = 4, .cachedRowBytes = kNever, .fromThreadgroups = 4};
+// Apple9 GPUs of more cores up to this many on a CPU with SME (the M4 Pro and
+// Max) take the staged tile's own tiers (kApple9M4ProMaxStagedTiers) and the
+// register tile's bound by format (kApple9M4ProMaxDecodeRegister). The M3 Pro
+// and Max, which report the same family and core counts without SME, and the M3
+// Ultra, which has more, stay on the 40-core M3 Max's (kApple9StagedTiers,
+// kApple9DecodeRegister), unmeasured on the current kernels.
+inline constexpr uint32_t kApple9M4ProMaxGpuCores = 40;
+inline constexpr ProjectionCalibration kApple9M4ProMaxProjection = [] {
+  ProjectionCalibration row = kApple9Projection;
+  row.stagedSplits = TierLaw{kApple9M4ProMaxStagedTiers, 2};
+  row.decodeRegister = kApple9M4ProMaxDecodeRegister;
+  return row;
+}();
 inline constexpr ProjectionCalibration kApple10Projection{
     .operationsPerSecond = 1'640'000'000'000,
     .columnSplits = kColumnLaw,
@@ -1083,7 +1131,11 @@ inline KernelCalibration KernelCalibration::of(const DeviceCapabilities &device)
                                               : kApple10Projection,
             kApple10FloatTile, kApple10DenseTile, attention, moe, kApple10Draft, kApple10Gdn, kHyperNorm,
             kApple10MessageGate, device.memoryBytesPerSecond};
-  return {cores, lanes, kApple9Projection, cores <= kApple9SmallGpuCores ? kApple9SmallFloatTile : kApple9FloatTile,
+  return {cores, lanes,
+          device.cpuHasSme && cores > kApple9SmallGpuCores && cores <= kApple9M4ProMaxGpuCores
+              ? kApple9M4ProMaxProjection
+              : kApple9Projection,
+          cores <= kApple9SmallGpuCores ? kApple9SmallFloatTile : kApple9FloatTile,
           kApple9DenseTile, attention, moe, kApple10Draft, kApple9Gdn, kHyperNorm, kApple9MessageGate,
           device.memoryBytesPerSecond};
 }

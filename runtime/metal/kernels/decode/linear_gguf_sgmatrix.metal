@@ -152,11 +152,11 @@ template <class F> inline Coef<F> coefficient(CoefSource<F> src, uint u, uint j)
 }
 
 // One threadgroup: 4 simdgroups x GGUF_REGISTER_COLUMNS = GGUF_TILE_COLUMNS columns of one segment,
-// L request lanes of eight rows, one K partition (tg.y) of `splits`, into bf16 rows or, for the epilogue
-// GGUF_DECODE_FLOAT32, fp32 ones (gguf_decode_store).
-template <class F, uint L>
+// L request lanes of eight rows, one K partition (tg.y) of `splits`. Plain writes Out directly;
+// otherwise gguf_decode_store applies the pipeline epilogue.
+template <class F, uint L, bool Plain = false, class Out = bfloat>
 inline void decode(device const bfloat *table, device const float *sums, device uchar *w0,
-                   device uchar *w1, device uchar *meta, device bfloat *out,
+                   device uchar *w1, device uchar *meta, device Out *out,
                    device coherent(device) float *partials, device atomic_uint *counters,
                    device const bfloat *aux, const GgufDecodeParams p, uint epilogue, uint2 tg, uint tid, uint sg,
                    uint lane, threadgroup const bfloat2 *lut, threadgroup Coef<F> *coefs,
@@ -322,7 +322,8 @@ inline void decode(device const bfloat *table, device const float *sums, device 
 #pragma unroll
       for (uint i = 0; i < 2; ++i) {
         const ulong at = ulong(r * 8 + fn + i) * p.out_stride + column;
-        gguf_decode_store(out, acc[r][nf][i], aux, at, epilogue);
+        if constexpr (Plain) out[at] = Out(acc[r][nf][i]);
+        else gguf_decode_store(out, acc[r][nf][i], aux, at, epilogue);
       }
     }
 }
@@ -343,13 +344,14 @@ kernel void decode_linear_gguf_prepare(device const bfloat *input [[buffer(0)]],
                      span, row, lane, input[row * width + k], input[row * width + k + 1]);
 }
 
-// One tensor's tile, whose pipeline takes its epilogue as a constant (GGUF_CONSTANT_DECODE_EPILOGUE).
+// Only the two-chain formats get separate plain stores. Specializing their stores with a function
+// constant instead made the 8-row Q6_K logits tile 1.7x slower on a 40-core M3 Max.
 constant uint kDecodeEpilogue [[function_constant(GGUF_CONSTANT_DECODE_EPILOGUE)]];
-#define GGUF_SG_KERNEL(F, f, L)                                                                                \
-  kernel void gguf_decode_sg_##f##_l##L(                                                                       \
+#define GGUF_SG_ENTRY(Name, F, L, Out, Plain, Ep)                                                              \
+  kernel void Name(                                                                                            \
       device const bfloat *table [[buffer(0)]], device const float *sums [[buffer(1)]],                        \
       device uchar *w0 [[buffer(2)]], device uchar *w1 [[buffer(3)]], device uchar *meta [[buffer(4)]],        \
-      device bfloat *out [[buffer(5)]], device coherent(device) float *partials [[buffer(6)]],                 \
+      device Out *out [[buffer(5)]], device coherent(device) float *partials [[buffer(6)]],                    \
       device atomic_uint *counters [[buffer(7)]], device const bfloat *aux [[buffer(8)]],                      \
       constant GgufDecodeParams &p [[buffer(9)]], uint2 tg [[threadgroup_position_in_grid]],                   \
       uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]],                    \
@@ -358,15 +360,26 @@ constant uint kDecodeEpilogue [[function_constant(GGUF_CONSTANT_DECODE_EPILOGUE)
     threadgroup gguf_sg::Coef<F> coefs[gguf_sg::kCoefs<F>];                                                    \
     threadgroup uint arrival;                                                                                  \
     quant_pair_table<F>(lut, tid, GGUF_REGISTER_THREADS);                                                      \
-    gguf_sg::decode<F, L>(table, sums, w0, w1, meta, out, partials, counters, aux, p, kDecodeEpilogue, tg, tid, sg, \
-                          lane, lut, coefs, &arrival);                                                         \
+    gguf_sg::decode<F, L, Plain>(table, sums, w0, w1, meta, out, partials, counters, aux, p, Ep, tg, tid, sg,  \
+                                 lane, lut, coefs, &arrival);                                                  \
   }
-#define GGUF_SG_FORMAT(F, f) \
+#define GGUF_SG_KERNEL(F, f, L) GGUF_SG_ENTRY(gguf_decode_sg_##f##_l##L, F, L, bfloat, false, kDecodeEpilogue)
+#define GGUF_SG_FORMAT(F, f)                                                                                      \
+  static_assert(quant_register_two_chains(F::Id) == (F::Group == 16), "register store class must match the scale"); \
   GGUF_SG_KERNEL(F, f, 1) GGUF_SG_KERNEL(F, f, 2) GGUF_SG_KERNEL(F, f, 3) GGUF_SG_KERNEL(F, f, 4)
 QUANT_REGISTER_FORMATS(GGUF_SG_FORMAT)
 GGUF_SG_FORMAT(FmtQ4KUniform, q4ku)
 #undef GGUF_SG_FORMAT
 #undef GGUF_SG_KERNEL
+#define GGUF_SG_PLAIN(F, f, L)                                                                                  \
+  GGUF_SG_ENTRY(gguf_decode_sg_##f##_l##L##_a, F, L, bfloat, true, GGUF_DECODE_PLAIN)                            \
+  GGUF_SG_ENTRY(gguf_decode_sg_##f##_l##L##_a_f32, F, L, float, true, GGUF_DECODE_FLOAT32)
+#define GGUF_SG_TWO_CHAINS(T, f)                                                                                \
+  GGUF_SG_PLAIN(Fmt##T, f, 1) GGUF_SG_PLAIN(Fmt##T, f, 2) GGUF_SG_PLAIN(Fmt##T, f, 3) GGUF_SG_PLAIN(Fmt##T, f, 4)
+QUANT_REGISTER_TWO_CHAINS(GGUF_SG_TWO_CHAINS)
+#undef GGUF_SG_TWO_CHAINS
+#undef GGUF_SG_PLAIN
+#undef GGUF_SG_ENTRY
 
 // Fused projections (qkv|z|ab, q|k|v): up to three column segments of any
 // formats in one dispatch, so the small segments do not run as dispatches of

@@ -22,11 +22,14 @@ namespace splash::ops {
 // projection or a gate/up pair; FormatClassifier):
 // GridLookup when every segment's register-tile operands come from grid
 // lookups (IQ3_XXS, the IQ2 formats, IQ1); GridLookupOrQ2K when every one is
-// GridLookup or Q2_K, at least one Q2_K; otherwise FourBitsOrMore when every
-// one has at least four bits per weight (quant_four_bits) or none is
-// quantized; otherwise UnderFourBits.
-enum class FormatClass : uint8_t { GridLookup, GridLookupOrQ2K, UnderFourBits, FourBitsOrMore };
-inline constexpr size_t kFormatClasses = 4;
+// GridLookup or Q2_K, at least one Q2_K; Q3K or Q6K when every one is that
+// format, which the M4 Pro and Max take on the register tile at every grid only
+// up to 16 rows (kApple9M4ProMaxDecodeRegister) and which Apple10 and Apple11
+// bound as before (UnderFourBits' row and FourBitsOrMore's);
+// otherwise FourBitsOrMore when every one has at least four bits per weight
+// (quant_four_bits) or none is quantized; otherwise UnderFourBits.
+enum class FormatClass : uint8_t { GridLookup, GridLookupOrQ2K, UnderFourBits, FourBitsOrMore, Q3K, Q6K };
+inline constexpr size_t kFormatClasses = 6;
 
 // Whether a format's weights come from grid lookups.
 [[nodiscard]] constexpr bool gridLookup(uint32_t format) noexcept {
@@ -63,16 +66,20 @@ public:
   constexpr void add(uint32_t format) noexcept {
     grid_ &= gridLookup(format) || format == GGUF_FMT_Q2K;
     q2k_ |= format == GGUF_FMT_Q2K;
+    q3k_ &= format == GGUF_FMT_Q3K;
+    q6k_ &= format == GGUF_FMT_Q6K;
     fourBits_ &= quant_four_bits(format);
     any_ = true;
   }
   [[nodiscard]] constexpr FormatClass formatClass() const noexcept {
     if (any_ && grid_) return q2k_ ? FormatClass::GridLookupOrQ2K : FormatClass::GridLookup;
+    if (any_ && q3k_) return FormatClass::Q3K;
+    if (any_ && q6k_) return FormatClass::Q6K;
     return fourBits_ ? FormatClass::FourBitsOrMore : FormatClass::UnderFourBits;
   }
 
 private:
-  bool grid_ = true, q2k_ = false, fourBits_ = true, any_ = false;
+  bool grid_ = true, q2k_ = false, q3k_ = true, q6k_ = true, fourBits_ = true, any_ = false;
 };
 
 struct ProjectionShape final {
