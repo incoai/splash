@@ -1,4 +1,3 @@
-import base64
 import io
 import json
 import os
@@ -17,7 +16,6 @@ from dev.tools import appcast, package, package_app, release_app
 
 IDENTITY = "Developer ID Application: Jane Doe (ABCDE12345)"
 SHA1 = "0123456789ABCDEF0123456789ABCDEF01234567"
-KEY = base64.b64encode(bytes(range(32))).decode()
 PROFILE = ["--keychain-profile", "splash-notary"]
 API_KEY = ["--key", "/keys/AuthKey_KEYID.p8", "--key-id", "KEYID"]
 API_KEY += ["--issuer", "69a6de70-03db-47e3-e053-5b8c7c11a4d1"]
@@ -64,9 +62,7 @@ class ReleaseAppTests(unittest.TestCase):
         )
 
     def test_invalid_arguments_stop_before_the_build(self):
-        # A release is a tag, x.y.z or x.y.z-rc.N, signed with a Developer ID
-        # whose team it names, by its name or its SHA-1, and notarized with
-        # one kind of credentials; each refusal names the make variable.
+        # Each refusal names the make variable.
         api_key = ["--notary-key", str(self.key), "--notary-key-id", "KEYID"]
         api_key += ["--notary-issuer", "ISSUER"]
         for arguments, refusal in (
@@ -202,7 +198,7 @@ class ReleaseAppTests(unittest.TestCase):
         git("tag", "-a", "v1.9.6", "-m", "v1.9.6")
         with (
             mock.patch.object(release_app, "ROOT", checkout),
-            mock.patch.object(package_app, "ROOT", checkout),
+            mock.patch.object(package, "ROOT", checkout),
         ):
             for version, previous in (
                 ("1.4.0", None),
@@ -281,10 +277,8 @@ class ReleaseAppTests(unittest.TestCase):
         return git("rev-parse", "HEAD")
 
     def command_line(self, formula=True, built=None):
-        """Leave the command line's files of release 1.5.0 in self.root/dist,
-        the archive's release.json recording built, by default a clean
-        checkout of self.root's HEAD, and the formula naming the archive and
-        the bottle unless formula is false; return them."""
+        """Leave the command line's files of release 1.5.0 in dist: release.json records
+        `built`, and the formula names them unless false."""
         dist = self.root / "dist"
         dist.mkdir(exist_ok=True)
         files = [dist / ARCHIVE, dist / f"{ARCHIVE}.sha256", dist / BOTTLE]
@@ -324,9 +318,8 @@ class ReleaseAppTests(unittest.TestCase):
                 release_app.command_line("1.5.0", "26.4")[2],
                 f"^dist/splash.rb is not the formula of {re.escape(ARCHIVE)}",
             )
-            # An archive built from another commit, as one made before the
-            # release's last commit was, from HEAD with a change since
-            # stashed, or by a package.py that recorded neither.
+            # Another commit's archive, one with a change since stashed, or one that
+            # records neither.
             for built in (
                 {"commit": "0" * 40, "clean": True},
                 {"commit": self.head(), "clean": False},
@@ -341,9 +334,7 @@ class ReleaseAppTests(unittest.TestCase):
                         "make package-bottle",
                     )
 
-            # Nor is one that records no checkout: an archive whose
-            # release.json is missing, a folder, not JSON or no object, or no
-            # archive at all, as one copied in by hand or damaged.
+            # Nor one whose release.json is missing, a folder, not JSON or no object.
             def entry(name, content=b"", kind=tarfile.REGTYPE):
                 member = tarfile.TarInfo(name)
                 member.type, member.size = kind, len(content)
@@ -557,10 +548,8 @@ class ReleaseAppTests(unittest.TestCase):
         self.assertFalse(log.parent.exists())
 
     def verify(self, dry_run, info=None, team="ABCDE12345", assessed=None):
-        """Verify a disk image whose app has info (the right one by default),
-        is signed by team and, for spctl, has the assessment assessed; return
-        the commands run, the image and its app by name, and what was
-        printed."""
+        """Verify a disk image whose app has info, is signed by team and assessed so by
+        spctl: the commands run, their paths by name, and the output."""
         volume = self.root / "volume"
         app = volume / "Splash.app"
         (app / "Contents").mkdir(parents=True, exist_ok=True)
@@ -569,7 +558,7 @@ class ReleaseAppTests(unittest.TestCase):
             "CFBundleShortVersionString": "1.5.0",
             "CFBundleVersion": "1700",
             "SUFeedURL": package_app.APPCAST_URL,
-            "SUPublicEDKey": KEY,
+            "SUPublicEDKey": package_app.SPARKLE_PUBLIC_KEY,
         }
         with (app / "Contents/Info.plist").open("wb") as stream:
             plistlib.dump(info or right, stream)
@@ -605,7 +594,6 @@ class ReleaseAppTests(unittest.TestCase):
             mock.patch.object(release_app, "mounted", mounted),
             mock.patch.object(release_app.subprocess, "run", side_effect=run),
             mock.patch.object(package_app, "build_number", return_value="1700"),
-            mock.patch.object(package_app, "SPARKLE_PUBLIC_KEY", KEY),
             redirect_stdout(printed),
         ):
             release_app.verify(
@@ -647,7 +635,7 @@ class ReleaseAppTests(unittest.TestCase):
                 "CFBundleShortVersionString": "1.5.0",
                 "CFBundleVersion": "1700",
                 "SUFeedURL": package_app.APPCAST_URL,
-                "SUPublicEDKey": KEY,
+                "SUPublicEDKey": package_app.SPARKLE_PUBLIC_KEY,
                 field: value,
             }
             with (
@@ -738,9 +726,8 @@ end
         )
 
     def test_the_casks_zap_keeps_what_the_command_line_shares(self):
-        # Its models, locks and runtime in Application Support/Splash, which
-        # the app's chats share, and the Hugging Face cache; zap lists each
-        # path in the order brew style keeps.
+        # Application Support/Splash and the Hugging Face cache; brew style orders the
+        # paths.
         zapped = re.findall(
             r'^    "(.+)",$', release_app.cask("1.5.0", "0", "26.4"), re.M
         )
@@ -810,11 +797,8 @@ end
         release_key=True,
         checked=None,
     ):
-        """Run main for version, everything but its own steps mocked, in a
-        checkout at self.root whose keychains hold keychain, or nothing for
-        None, and the release key unless release_key is false, the appcast's
-        check raising checked; return the release folder, what was printed
-        and the steps taken, in order."""
+        """Run main for version with every step but its own mocked: the release folder,
+        the output and the steps in order."""
         steps = []
         (self.root / "dist").mkdir(exist_ok=True)
 
@@ -906,10 +890,9 @@ end
         earlier.mkdir()
         (earlier / "Splash-1.5.0.dmg").write_text("earlier\n")
         problems = ["the checkout has changes: notes.md", "there is no tag"]
-        with mock.patch.object(package_app, "SPARKLE_PUBLIC_KEY", ""):
-            folder, printed, steps = self.release(
-                "1.5.0", "--dry-run", problems=problems, keychain=None
-            )
+        folder, printed, steps = self.release(
+            "1.5.0", "--dry-run", problems=problems, keychain=None, release_key=False
+        )
         self.assertEqual(list(release.iterdir()), [])
         unset = tuple(release_app.UNSET_NOTARY)
         self.assertEqual(
@@ -953,8 +936,8 @@ end
             "SIGN_IDENTITY (--sign), a Developer ID Application identity, is not set",
             "there are no notary credentials: NOTARY_PROFILE, or NOTARY_KEY, "
             "NOTARY_KEY_ID and NOTARY_ISSUER",
-            "SPARKLE_PUBLIC_KEY in dev/tools/package_app.py is empty, and apps "
-            "built without it check for no update",
+            "there is no release key: no keychain holds one for ai.inco.splash, and "
+            "SPARKLE_KEY_FILE is not set",
             f"{release} exists",
             f"dist/ has no {ARCHIVE}, {ARCHIVE}.sha256, "
             "splash-1.5.0.*.bottle.tar.gz: make package and make package-bottle",
@@ -978,8 +961,7 @@ end
             "Would sign Splash-1.5.0.dmg:",
             "  codesign --force --sign 'Developer ID Application: NAME (TEAMID)' "
             f"--timestamp --identifier ai.inco.splash.dmg {release}/Splash-1.5.0.dmg",
-            "Skipped appcast.xml: SPARKLE_PUBLIC_KEY in dev/tools/package_app.py "
-            "is empty.",
+            "Skipped appcast.xml: there is no release key.",
             "Publishing release 1.5.0, made without DRY_RUN, would take:",
             f"  cd {release}",
             "  gh release upload 1.5.0 --repo incoai/splash SHA256SUMS "
@@ -998,39 +980,31 @@ end
         )
         key_file = self.root / "release-key"
         key_file.write_text("throwaway\n")
-        with mock.patch.object(package_app, "SPARKLE_PUBLIC_KEY", KEY):
-            release, printed, steps = self.release(
-                "1.5.0", "--dry-run", release_key=False
-            )
-            folder = release.with_name("1.5.0-dry-run")
-            self.assertNotIn("appcast.xml", self.files(folder))
-            self.assertEqual(
-                [step for step in steps if step[0] in ("appcast", "check")], []
-            )
-            lines = printed.splitlines()
-            self.assertEqual(lines.count(stop), 2)
-            self.assertIn("Skipped appcast.xml: there is no release key.", lines)
-            _, printed, steps = self.release(
-                "1.5.0",
-                *("--dry-run", "--sparkle-key-file", str(key_file)),
-                release_key=False,
-            )
+        release, printed, steps = self.release("1.5.0", "--dry-run", release_key=False)
+        folder = release.with_name("1.5.0-dry-run")
+        self.assertNotIn("appcast.xml", self.files(folder))
+        self.assertEqual(
+            [step for step in steps if step[0] in ("appcast", "check")], []
+        )
+        lines = printed.splitlines()
+        self.assertEqual(lines.count(stop), 2)
+        self.assertIn("Skipped appcast.xml: there is no release key.", lines)
+        _, printed, steps = self.release(
+            "1.5.0",
+            *("--dry-run", "--sparkle-key-file", str(key_file)),
+            release_key=False,
+        )
         self.assertIn(("appcast", b"disk image", key_file), steps)
         self.assertNotIn(stop, printed)
         self.assertIn("appcast.xml", self.files(folder))
 
     def test_a_release_staples_the_app_before_its_disk_image_is_built(self):
-        # And the appcast signs the disk image as stapled, which is what the
-        # checksums and the cask describe too. A release carries the command
-        # line's files and puts its formula beside the cask; a release
-        # candidate carries the app alone.
+        # The appcast signs the disk image as stapled, as the checksums and the cask
+        # describe it.
         arguments = ["--sign", IDENTITY, "--notary-profile", "splash-notary"]
         self.command_line()
         for version in ("1.5.0", "1.5.0-rc.1"):
-            with (
-                self.subTest(version=version),
-                mock.patch.object(package_app, "SPARKLE_PUBLIC_KEY", KEY),
-            ):
+            with self.subTest(version=version):
                 folder, printed, steps = self.release(version, *arguments)
                 image = f"Splash-{version}.dmg"
                 self.assertEqual(
@@ -1090,8 +1064,7 @@ end
     def test_a_release_names_the_identity_the_keychain_holds_for_its_sha1(self):
         arguments = ["--sign", SHA1, "--notary-profile", "splash-notary"]
         self.command_line()
-        with mock.patch.object(package_app, "SPARKLE_PUBLIC_KEY", KEY):
-            _, printed, steps = self.release("1.5.0", *arguments)
+        _, printed, steps = self.release("1.5.0", *arguments)
         self.assertEqual(steps[0], ("build_app", "1.5.0", SHA1))
         self.assertIn(("verify", b"stapled disk image", "ABCDE12345", False), steps)
         self.assertIn(f"is signed by team ABCDE12345, {IDENTITY}.\n", printed)
@@ -1099,7 +1072,6 @@ end
     def test_a_release_refuses_what_would_keep_it_from_being_whole(self):
         # Every reason at once, before anything is built.
         with (
-            mock.patch.object(package_app, "SPARKLE_PUBLIC_KEY", ""),
             redirect_stderr(io.StringIO()),
             self.assertRaises(SystemExit) as refused,
         ):
@@ -1109,6 +1081,7 @@ end
                 IDENTITY,
                 problems=["the checkout has changes: notes.md"],
                 keychain=None,
+                release_key=False,
             )
         self.assertEqual(
             refused.exception.code.splitlines(),
@@ -1117,8 +1090,8 @@ end
                 f"error: no keychain holds the identity {IDENTITY}",
                 "error: there are no notary credentials: NOTARY_PROFILE, or "
                 "NOTARY_KEY, NOTARY_KEY_ID and NOTARY_ISSUER",
-                "error: SPARKLE_PUBLIC_KEY in dev/tools/package_app.py is empty, "
-                "and apps built without it check for no update",
+                "error: there is no release key: no keychain holds one for "
+                "ai.inco.splash, and SPARKLE_KEY_FILE is not set",
                 f"error: dist/ has no {ARCHIVE}, {ARCHIVE}.sha256, "
                 "splash-1.5.0.*.bottle.tar.gz: make package and make package-bottle",
             ],
@@ -1127,13 +1100,10 @@ end
         # Nor one without the release key, which signs the appcast only once
         # both notarizations are done.
         self.command_line()
-        with (
-            mock.patch.object(package_app, "SPARKLE_PUBLIC_KEY", KEY),
-            self.assertRaisesRegex(
-                SystemExit,
-                "^error: there is no release key: no keychain holds one for "
-                "ai.inco.splash, and SPARKLE_KEY_FILE is not set$",
-            ),
+        with self.assertRaisesRegex(
+            SystemExit,
+            "^error: there is no release key: no keychain holds one for "
+            "ai.inco.splash, and SPARKLE_KEY_FILE is not set$",
         ):
             self.release(
                 "1.5.0",
@@ -1144,19 +1114,17 @@ end
         # One already made is not made again.
         (self.root / "dist/release/1.5.0").mkdir(parents=True)
         self.command_line()
-        with (
-            mock.patch.object(package_app, "SPARKLE_PUBLIC_KEY", KEY),
-            self.assertRaisesRegex(SystemExit, "^error: .*/dist/release/1.5.0 exists$"),
+        with self.assertRaisesRegex(
+            SystemExit, "^error: .*/dist/release/1.5.0 exists$"
         ):
             self.release("1.5.0", "--sign", IDENTITY, "--notary-profile", "splash")
 
     def test_rebuilding_the_archive_does_not_change_the_release_checksum(self):
         archive, checksum, _ = self.command_line()
         expected = package.digest(archive)
-        with mock.patch.object(package_app, "SPARKLE_PUBLIC_KEY", KEY):
-            folder, _, _ = self.release(
-                "1.5.0", "--sign", IDENTITY, "--notary-profile", "splash"
-            )
+        folder, _, _ = self.release(
+            "1.5.0", "--sign", IDENTITY, "--notary-profile", "splash"
+        )
         archive.unlink()
         archive.write_bytes(b"a later build")
         checksum.write_text(package.digest(archive) + "\n")
@@ -1181,7 +1149,6 @@ end
             path = self.root / "dist" / name
             with (
                 self.subTest(name=name),
-                mock.patch.object(package_app, "SPARKLE_PUBLIC_KEY", KEY),
                 mock.patch.object(release_app, "command_line", replace),
                 redirect_stderr(io.StringIO()),
                 self.assertRaisesRegex(RuntimeError, "staged command line"),
@@ -1204,7 +1171,6 @@ end
         for filled in (False, True):
             with (
                 self.subTest(filled=filled),
-                mock.patch.object(package_app, "SPARKLE_PUBLIC_KEY", KEY),
                 mock.patch.object(release_app, "make", another_release),
                 redirect_stderr(io.StringIO()),
             ):
@@ -1223,7 +1189,6 @@ end
         # Its notary logs among it, which a second run would not bring back.
         self.command_line()
         with (
-            mock.patch.object(package_app, "SPARKLE_PUBLIC_KEY", KEY),
             redirect_stderr(io.StringIO()) as stderr,
             self.assertRaisesRegex(RuntimeError, "not signed"),
         ):
@@ -1245,7 +1210,6 @@ end
         earlier.mkdir()
         (earlier / "notes.md").write_text("Earlier notes\n")
         with (
-            mock.patch.object(package_app, "SPARKLE_PUBLIC_KEY", KEY),
             redirect_stderr(io.StringIO()),
             self.assertRaisesRegex(RuntimeError, "not signed"),
         ):

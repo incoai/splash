@@ -50,6 +50,7 @@ struct TransferControl {
   uint32_t capacity = 2;
   // The write budget the states' file shares with the KV tier, if any.
   std::shared_ptr<const model::DiskBudget> writeBudget;
+  bool staging = true;
   // The states whose RAM copy went: their buffers are back in the model's
   // pool, as a model state's are once its RAM copy goes.
   uint32_t pooled = 0;
@@ -57,6 +58,10 @@ struct TransferControl {
   // (MemoryLedger::setBufferBytes), at 100 bytes a state.
   [[nodiscard]] uint64_t poolBytes(uint32_t states) const noexcept { return uint64_t{pooled + states} * 100; }
 };
+
+void tellBuffers(MemoryLedger &ledger, const TransferControl &control) {
+  ledger.setBufferBytes([&control](uint32_t states, bool, bool) { return control.poolBytes(states); });
+}
 
 // A write the tier admits while the quota has a slot; its disk copy holds
 // that slot until it is dropped.
@@ -75,9 +80,10 @@ public:
   uint64_t bytes() const noexcept override { return 100; }
   uint64_t residentBytes() const noexcept override { return disk_ ? 0 : bytes(); }
   bool writable() const noexcept override { return !disk_; }
-  bool canOffload() const noexcept override {
+  bool canPersist() const noexcept override {
     return !disk_ && (!control_->writeBudget || control_->writeBudget->admits());
   }
+  bool canOffload() const noexcept override { return canPersist() && control_->staging; }
   std::unique_ptr<StateOffload> offload(std::function<void()>) const override {
     return writeState(control_);
   }
@@ -132,26 +138,19 @@ private:
   SharedBudget &budget_;
 };
 
-// What the ledger answers the claim a refused admission makes, the cache its
-// only source (test::freeFromCache): the pages it lacks beyond the free ones,
-// as the engine asks for them (Engine's inPlace).
+// The ledger's answer for the pages an admission lacks beyond the free ones, the cache its only source.
 FreeResult askLedger(engine::Cache &cache, const TokenAdmission &refused) {
   const uint32_t lacking = refused.additionalPages - std::min(refused.additionalPages, refused.availablePages);
   return test::freeFromCache(cache, test::kInServiceGrowth, {.pages = lacking, .form = refused.form});
 }
 
-// An admission made the way the engine makes it, and the ledger's answer to
-// its last refusal: Met once the pages fit (or at once), else Pending while
-// what lands covers what it lacks, Short when nothing does.
+// Met once the pages fit, else the ledger's answer to the last refusal.
 struct Admitted final {
   TokenAdmission admission;
   FreeOutcome ledger = FreeOutcome::Met;
   [[nodiscard]] bool granted() const noexcept { return admission.granted(); }
 };
 
-// Admits pages the way the engine does: each refusal asks the ledger for the
-// pages it lacks (askLedger), until the pages fit or the ledger answers
-// other than Met.
 Admitted admitLikeEngine(engine::Cache &cache, const std::function<TokenAdmission()> &attempt) {
   Admitted admitted{attempt()};
   while (!admitted.granted()) {
@@ -225,10 +224,7 @@ struct CacheFixture {
   }
 };
 
-// Four one-page prefixes, each cached by a request of its own, on four pages,
-// all allocated, and a budget of no more. With continued, each prompt runs
-// one token past its page, so a lookup can match the page. A tier's copies
-// count against `budget`, if any.
+// Four one-page prefixes on four pages, the whole budget. With `continued`, each prompt runs one token past its page.
 struct Prefixes {
   test::TestKvStorage storage{5, 100, 1};
   KvPool pool{storage, 4};
@@ -666,9 +662,7 @@ void testWindowedTailPagesComeCleared() {
   }
 }
 
-// Before the next chunk fills a block, the first chunk's attention reads
-// the whole block. An attention tile is smaller than a page, and the ANE
-// can cut a lane even inside a tile.
+// An attention tile is smaller than a page and would read stale rows past the first chunk.
 void testPrefillSplitClearsOnlyTheNewPartialBlock() {
   for (const uint32_t unit : {0u, 1u, 10u}) {
     test::TestKvStorage storage{64, 4096, 4};
@@ -1074,9 +1068,7 @@ void testCheckpointPinsAndBoundaryUpgrade() {
   require(fixture.cache.reuseCompositeState(fixture.blocks[1], true) &&
               !fixture.cache.checkpointState(fixture.blocks[1]),
           "optional publication downgraded an ordinary boundary");
-  // Ordinary now, it joins the ordinary states in their order of use. The chain's newest state below it is a
-  // finished request's last point, which supersedes nothing (it may be a side question's), so neither is history:
-  // the one used first goes first, the newest, and the upgraded one stays.
+  // Ordinary now, it goes by use among the ordinary states: the one used first leaves first.
   require(test::stateStep(fixture.cache).gave() &&
               fixture.cache.lookup(fixture.prompt, {}).resumeBoundary() == 64 &&
               fixture.lookup(65).resumeBoundary() == 64,
@@ -1215,11 +1207,7 @@ void testDiskQuotaKeepsTheOnlyCopyAQueuedRequestRestores() {
   fixture.cache.setWantedChains({});
 }
 
-// A full temporary quota still demotes a needed leaf by replacing its oldest copy, the slot the
-// take finds as freeDiskSpace does: the point of the conversation used longest ago, its state and
-// then its K/V, which no state needs any more. The conversations are used in turn, each a lookup
-// that reads its K/V and then lets its state go, so that each one's K/V and state were used
-// after the conversation before it.
+// The conversation used longest ago gives up its state, then its K/V, for the slot.
 void testAFullTemporaryQuotaStillDemotesByReplacingItsOldestCopy() {
   test::TestKvTier tier;
   auto budget = std::make_shared<model::DiskBudget>(2 * tier.slotBytes());
@@ -1259,9 +1247,7 @@ void testAFullTemporaryQuotaStillDemotesByReplacingItsOldestCopy() {
   require(prefixes.pool.freePageCount() == freePages + 1, "the leaf's page did not free once its copy landed");
 }
 
-// Conversations of `blocks` blocks each, a state at the tip, beside a
-// temporary tier whose quota holds `slots` K/V copies; the states' file
-// holds what TransferControl's capacity says.
+// Conversations of `blocks` blocks, a state at the tip, beside a temporary tier of `slots` K/V copies.
 struct Conversations {
   static constexpr uint32_t blocks = 4;
   test::TestKvTier tier;
@@ -1312,13 +1298,7 @@ struct Conversations {
   void use(size_t index) { static_cast<void>(cache.lookup(chains[index], {})); }
 };
 
-// A full temporary quota and a queued restore, the shape of the 35B's
-// three conversations: two conversations in memory let go of everything,
-// each a write per block. Their writes take room by use, the conversation
-// used longest ago that no request waits for first, then the older of the
-// two writers, only as much as they need: the queued conversation, though
-// used longer ago still, keeps its state and its whole chain, and the one
-// used last keeps everything.
+// Two conversations write as they leave memory. Room comes from the one used longest ago that no request waits for.
 void testAFullTemporaryQuotaGivesWayByUseAndKeepsAQueuedRestore() {
   constexpr uint32_t whole = Conversations::blocks * KvCache::pageTokens;
   Conversations c(3 * Conversations::blocks);
@@ -1360,10 +1340,7 @@ void testAFullTemporaryQuotaRefusesAWriteOfAConversationUsedLonger() {
   require(c.resumes(older) == 0, "the conversation used longest ago kept a point the quota could not hold");
 }
 
-// A side request from a conversation's tip, whose own state lands on the
-// SSD, supersedes nothing on the main branch: at a full quota the tip is
-// still a point, the conversation used longest ago gives way before it, and
-// the conversation's next turn resumes from it.
+// At a full quota the conversation used longest ago gives way first, and the next turn still resumes from the tip.
 void testASideBranchsStateOnTheSsdLeavesTheTipAPoint() {
   constexpr uint32_t whole = Conversations::blocks * KvCache::pageTokens;
   Conversations c(2 * Conversations::blocks + 1);
@@ -1393,10 +1370,7 @@ void testASideBranchsStateOnTheSsdLeavesTheTipAPoint() {
   require(c.resumes(newer) == whole, "the newer conversation's writes found no room");
 }
 
-// A refused write costs one search of the SSD's only copies: memory lets go
-// of the K/V of conversations used before every point on the SSD, each
-// with its state there already, a write each, each refused. Each further
-// conversation costs the walk's steps and one search of the orders.
+// Each further refused write costs the walk's steps and one search.
 void testARefusedWriteSearchesTheOrdersOnce() {
   constexpr int held = 24;
   const auto run = [](int older) {
@@ -1447,11 +1421,7 @@ void testConversationsTakingTurnsAtAFullTemporaryQuotaResume() {
   }
 }
 
-// A take never stops at a leaf it can neither write nor drop: with the quota
-// full of copies it may not give up and no transfer in flight, a leaf whose
-// disk subtree needs it goes with that subtree, as with no tier, for a claim
-// that can wait. An Immediate claim passes over a leaf that needs a write and
-// counts it so: short of its need, it takes nothing.
+// For a claim that can wait; an Immediate one passes over the leaf.
 void testALeafWhoseWriteFindsNoSlotGoesWithItsSubtree() {
   for (const ClaimSpec claim : {test::kInServiceGrowth,
                                 ClaimSpec{.cls = ClaimClass::InService, .timing = NeedTiming::Immediate}}) {
@@ -1504,12 +1474,7 @@ void testALeafWhoseWriteFindsNoSlotGoesWithItsSubtree() {
   }
 }
 
-// A waiting claim starts the demotions of the whole run up an idle chain,
-// up to what completes an extent, so it frees once those writes land, not
-// one page per landing. The chain fills three extents of four pages and ends in a
-// state on disk, so each block needs a copy before its page frees. A parent's
-// write that finishes before its child's still lands after it, freeing its
-// page.
+// A run of writes frees an extent once they land, not a page a landing. A parent's page frees after its child's.
 void testAWaitingClaimDemotesAWholeChainRunAtOnce() {
   test::TestKvTier tier;
   tier.transferLimit = 64;
@@ -1780,13 +1745,7 @@ void testPromotionNeverDropsAUniqueState() {
   }
 }
 
-// An opportunistic reply's state frees for nothing: of the oldest
-// checkpoint, the first claim takes its RAM copy with no write, before that
-// of a state the SSD holds; no claim takes the newer checkpoint, history its
-// leaving would write, or the resume point. Kept, the reply's state is
-// written as any point once it leaves, so the newer checkpoint, history 64
-// tokens past it, leaves unwritten (sparse history), first, then that RAM
-// copy; the kept reply's state stays.
+// Its RAM copy goes first, unwritten. Kept, it is written as any point, and history past it goes unwritten first.
 void testOpportunisticReplyGoesWithoutAWrite() {
   for (const bool kept : {false, true}) {
     CacheFixture fixture;
@@ -1797,15 +1756,15 @@ void testOpportunisticReplyGoesWithoutAWrite() {
     fixture.cache.publishCompositeState(fixture.blocks[2], std::make_shared<TieredState>(control), false);
     publishReusable(fixture, fixture.blocks[3], std::make_shared<TieredState>(control));
     fixture.cache.publishCompositeState(fixture.blocks[0], std::make_shared<TieredState>(control), true);
-    fixture.cache.markReply(fixture.cache.checkpointState(fixture.blocks[0]));
+    fixture.cache.markReply(fixture.cache.checkpointState(fixture.blocks[0]), StateCache::Reply::Opportunistic);
     if (kept)
-      fixture.cache.keepReply(fixture.cache.checkpointState(fixture.blocks[0]));
+      fixture.cache.markReply(fixture.cache.checkpointState(fixture.blocks[0]), StateCache::Reply::Kept);
     fixture.cache.publishCompositeState(fixture.blocks[1], std::make_shared<TieredState>(control), true);
     const uint64_t offloads = fixture.cache.snapshot().stateCache.offloads;
     // A pool's growth by one state's buffers, which keeps the resume point.
     engine::MemoryLedger ledger;
     ledger.addSource(fixture.cache);
-    ledger.setBufferBytes([&control](uint32_t states, bool, bool) { return control->poolBytes(states); });
+    tellBuffers(ledger, *control);
     const auto grow = [&] {
       const engine::ClaimId claim = ledger.open({.cls = ClaimClass::Growth, .timing = NeedTiming::Immediate});
       const FreeResult freed = ledger.free(claim, {.bytes = 100}, 0, MemoryPressure::Normal);
@@ -2098,7 +2057,7 @@ void testCheckpointReplacedUnderALookup() {
       cache.publishCompositeState(block, std::make_shared<TestState>(100), true);
     }
     const StateCheckpoint previous = cache.checkpointState(block);
-    cache.markReply(previous);
+    cache.markReply(previous, StateCache::Reply::Opportunistic);
     auto reader = fixture.lookup(65);
     require(reader.resumeBoundary() == 64 && !cache.retireCheckpointState(previous), "lookup did not pin its source");
     if (failedWrite) {
@@ -2241,9 +2200,7 @@ void testDiskReplacementSpansStatesAndKv() {
   require(stats.kvTier.diskBlocks == 1 && stats.pool.pagesPrefix == 4 &&
               stats.stateCache.bytes == 100 && stats.stateCache.diskBytes == 100,
           "restore did not leave both copies of both");
-  // A new state at block 2 needs disk room. The oldest RAM copy leaves RAM
-  // for nothing first; then the write gives up the redundant KV copy and,
-  // when that is not enough, the state copy that is the only one.
+  // The oldest RAM copy leaves for nothing first; then the write gives up the redundant KV copy, then an only state.
   fixture.cache.publishCompositeState(fixture.blocks[2], std::make_shared<TieredState>(control), false);
   require(test::stateStep(fixture.cache).gave() &&
               fixture.cache.snapshot().stateCache.offloads == 1,
@@ -2266,7 +2223,7 @@ void testQuotaWithoutTheKvTier() {
   KvPool pool{storage, 4};
   engine::Cache cache(pool, nullptr, budget);
   model::SlotFile states(size, budget);
-  auto slot = states.acquire(size);
+  auto slot = states.acquire();
   std::vector<std::byte> source(size, std::byte{1}), restored(size);
   require(slot && states.write(slot, {source}, {})->wait() &&
               states.read(slot, {restored}, {})->wait(),
@@ -2322,11 +2279,7 @@ void testTierOnlyAddsToTierOff() {
   }
 }
 
-// A demotion must not cost a second state: with room for two states the tier keeps the hit a cache
-// without it gets.
-// A claim the engine's limit refused for one KV page takes a cached page in
-// place, as the count said, though no extent can empty: a lane's request
-// holds the rest of the pool. One page is written for it, not the chain.
+// No extent can empty, as a lane holds the rest of the pool. One page is written, not the chain.
 void testAMemoryClaimForAPageTakesACachedPageInPlace() {
   test::TestKvTier tier;
   tier.transferLimit = 64;
@@ -2516,21 +2469,14 @@ void testKvDemotionAndRestoreLifecycle() {
           "a block with a disk copy was written again or lost its state");
 }
 
-// Pressure writes the states it evicts to the SSD cache, which keeps them by its own LRU, but the
-// history sparse history leaves: a prompt's last checkpoint, which another conversation with the
-// same long system prompt resumes from, is written; the point its conversation went on from, 64
-// tokens past that checkpoint's copy (within 8,192), leaves unwritten, and the conversation's
-// earlier turn resumes from the checkpoint's copy.
+// History within the spacing of a copy leaves unwritten, and its turn resumes from the checkpoint's copy.
 void testEvictedCheckpointsAndSupersededPointsStayOnTheSsd() {
   test::TestKvTier tier;
   CacheFixture fixture(&tier);
   auto control = std::make_shared<TransferControl>();
   control->ready = true;
   control->capacity = 4;
-  // The system prompt ends at the first block, with its last checkpoint; the
-  // conversation's point at the second block is superseded by the one at its
-  // third, which a request went on from to its last (a finished request's
-  // last point alone supersedes nothing: it may be a side question's).
+  // The system prompt ends at the first block; a later request went on from the second block's point to the third's.
   fixture.cache.publishCompositeState(fixture.blocks[0], std::make_shared<TieredState>(control), true);
   fixture.cache.publishCompositeState(fixture.blocks[1], std::make_shared<TieredState>(control), false);
   fixture.cache.publishCompositeState(fixture.blocks[2], std::make_shared<TieredState>(control), false);
@@ -2577,13 +2523,7 @@ void testEvictedCheckpointsAndSupersededPointsStayOnTheSsd() {
   fixture.cache.checkInvariants();
 }
 
-// Sparse history: of a long conversation's history leaving memory, one point in about every 8,192 tokens is written,
-// the first of each run. A conversation of twelve turns of 2,048 tokens, a point at each, every one but the newest
-// history, leaves memory as claims take its states one at a time, each write landing before the next claim, with an
-// SSD cache that takes writes. Each turn's go-back then resumes at most 8,192 tokens below it, from the SSD; the
-// points written lie more than 8,192 tokens apart, each written once: the 1st, 6th and 11th turns' of eleven. The
-// newest stays. On a dense and a windowed layout alike: a point sparse history keeps on a windowed layout has its
-// tail's window parts written as transfers are polled (Cache::writeWindowsAhead), not left to a walk.
+// Twelve turns of 2,048 tokens leave memory one claim at a time: every go-back resumes at most 8,192 tokens below.
 void testSparseHistoryWritesAPointEveryEightThousandTokens() {
   constexpr uint32_t kTurn = 2048 / KvCache::pageTokens, kTurns = 12;
   constexpr uint32_t kSpacing = engine::Cache::kSparseHistoryTokens;
@@ -2643,11 +2583,7 @@ void testSparseHistoryWritesAPointEveryEightThousandTokens() {
   }
 }
 
-// A write sparse history makes for a history point has the worth of history: at a full quota it takes no point's
-// only copy. An idle conversation's newest point fills the state copies' room with its only copy; a second
-// conversation's oldest point, history behind the two a request went on to, with no copy within 8,192 tokens below
-// it, is written only as far as the quota takes that worth, so it leaves memory unwritten, and the idle point's copy
-// stays.
+// At a full quota the history point leaves unwritten, and the idle conversation's only copy stays.
 void testAHistoryWriteTakesNoPointsOnlyCopy() {
   test::TestKvTier tier;
   CacheFixture fixture(&tier);
@@ -2818,10 +2754,7 @@ void testUnusableTierDropsTheLeafInstead() {
           "a request waited although nothing was in flight");
   fixture.cache.endRequest(2);
 
-  // A leaf a disk subtree depends on stays while that subtree is in use: a
-  // lookup holds the state below it. Once the tier takes no writes and the
-  // subtree is free, the leaf goes with it, as without a tier, instead of
-  // holding its RAM until the server restarts.
+  // It stays while a lookup uses the subtree, then goes with it once the tier takes no writes.
   test::TestKvTier second;
   CacheFixture deep(&second);
   deep.cache.publishCompositeState(deep.blocks[3], std::make_shared<TieredState>(control), false);
@@ -2881,9 +2814,7 @@ void testSpentWriteBudgetWritesNoState() {
           "a state was not written once the write budget had refilled");
 }
 
-// While the write budget is spent the cache writes no KV either and keeps to memory: a state
-// written before keeps its chain only as far as it is on the SSD, so when a leaf it needs leaves
-// RAM the state goes with it, as without a tier, and nothing is written.
+// A leaf that a state on the SSD needs then goes with that state, unwritten.
 void testSpentWriteBudgetKeepsToMemory() {
   test::WriteBudget writes;
   auto control = std::make_shared<TransferControl>();
@@ -2898,20 +2829,17 @@ void testSpentWriteBudgetKeepsToMemory() {
               control->slots == 1,
           "the state was not written while the budget had room");
   writes.spend();
-  const std::optional<double> reopens = writes.budget->admitsAgainAt();
+  const int64_t spent = writes.budget->writeBudgetBytes();
   while (test::evictStep(fixture.cache).gave())
     static_cast<void>(fixture.cache.pollTransfers());
   const CacheSnapshot held = fixture.cache.snapshot();
   require(!tier.demotions && !held.kvTier.diskBlocks && !held.stateCache.entries && control->slots == 0 &&
               !fixture.lookup(129).state.has_value() && held.kvTier.writesGated == DiskWritesGate::Budget,
           "a page was written while the write budget was spent, or the state outlived its chain");
-  require(reopens && writes.budget->admitsAgainAt() == reopens,
-          "the cache moved the time the write budget admits writes again");
+  require(spent < 0 && writes.budget->writeBudgetBytes() == spent, "the cache drew on a spent write budget");
 }
 
-// While the write budget is spent the cache keeps to memory as without a
-// tier (Cache::takesCacheWrites), so a claim for a state's buffers takes the same state in both: a running lane's
-// recovery point before an idle conversation's newest state, which would be lost (Cache::phaseAfter's rule).
+// A recovery point goes before an idle conversation's newest state, which would be lost.
 void testASpentWriteBudgetOrdersRecoveryPointsAsNoTierDoes() {
   const auto idleStateStays = [](bool tiered) {
     test::WriteBudget writes;
@@ -2949,9 +2877,7 @@ void testASpentWriteBudgetOrdersRecoveryPointsAsNoTierDoes() {
                                 "before the running lane's recovery point; with no tier it takes the recovery point");
 }
 
-// A limit that cannot hold one slot makes no room: a leaf a written state
-// needs is not written, nothing the tier holds is given up for it, and it
-// goes as with no tier, with the copies below it that need it.
+// Nothing the tier holds is given up for it.
 void testLimitBelowASlotMakesNoRoom() {
   auto budget = std::make_shared<model::DiskBudget>(uint64_t{1} << 30);
   auto control = std::make_shared<TransferControl>();
@@ -2977,10 +2903,6 @@ void testLimitBelowASlotMakesNoRoom() {
   fixture.cache.checkInvariants();
 }
 
-// A leaf with disk-only children whose demotion cannot start, with nothing
-// in flight to wait for, goes with those children, as with no tier: it is
-// never erased under them, and the request has its pages rather than wait
-// for something that will never happen.
 void testParentGoesWithItsDiskChildrenWhenNoWriteCanStart() {
   test::TestKvTier tier;
   CacheFixture fixture(&tier, false, test::ampleDiskBudget());
@@ -3445,9 +3367,6 @@ void testDemotionKeepsThePageUnderANewState() {
           "the prefix under the new state is not resident");
 }
 
-// A state in RAM sits on resident KV, which the counts of what a reclaim frees take for granted
-// (KvCache::pageReach): the cache's invariants reject a RAM copy on a block whose page has gone
-// to the SSD.
 void testAStateInRamSitsOnAPage() {
   test::TestKvTier tier;
   CacheFixture fixture(&tier);
@@ -3614,11 +3533,7 @@ void testRefusedRestoresStopAtTheFirstRefusal() {
   cache.endRequest(2);
 }
 
-// Three prompts of three blocks on four-page extents: the first on pages 0
-// to 2, the second on pages 3 to 5 and the third on pages 6 to 8, so the
-// second and third lie across two extents each. Every page holds a value of
-// its own. The first prompt's blocks are plain leaves; the others end in a
-// state.
+// Three prompts of three blocks on extents of four pages; the second and third lie across two and end in a state.
 struct ExtentFixture {
   test::TestKvStorage storage;
   KvPool pool{storage, storage.pageCount()};
@@ -3970,9 +3885,7 @@ void testCompactionLeavesAPageBeingDemoted() {
   cache.endRequest(3);
 }
 
-// Caches a request's chain of whole pages: its prompt, one token past the
-// last page, and its blocks, root first. With running the request stays
-// unfinished, so its chain stays active, as a running request's does.
+// Caches a chain of whole pages; with `running` its request stays unfinished.
 std::pair<std::vector<uint32_t>, std::vector<uint64_t>>
 cacheChain(engine::Cache &cache, uint64_t id, uint32_t pages, bool running = false) {
   std::vector<uint32_t> prompt(pages * KvCache::pageTokens + 1);
@@ -4353,9 +4266,7 @@ void testDeadKvGoesBeforeOlderStates() {
           "an older state went before a newer conversation's dead KV");
 }
 
-// A demotion the busy tier cannot start keeps only the leaves that need one:
-// a leaf with a disk copy still gives its page, before a newer state,
-// without asking the busy tier.
+// A leaf with a disk copy still gives its page, before a newer state.
 void testPendingDemotionLeavesOtherKvOpen() {
   test::TestKvStorage storage{8, 100, 1};
   KvPool pool{storage, 8};
@@ -4484,14 +4395,8 @@ void testReplacementKeepsTheExtentItEmpties() {
           "releasing the empty extents did not release the reused one");
 }
 
-// A cache whose requests may spill, under --kv-spill always: their pages
-// move to the index form as their copies land (Cache::spillWritten). Its
-// pool's extents hold four pages, 100 bytes a Full page and 10 an Index
-// page, one extent of each form allocated from the start (the Index one the
-// runway spilling draws on, as the cache's first spill pass allocates it),
-// and its tier's slots of 100 bytes draw on a quota of `slots` of them. The
-// dense history and the tail window are a page each unless a test says
-// otherwise.
+// Requests that spill as their copies land (--kv-spill always): extents of four pages, 100 bytes a Full page and 10 an
+// Index page, and a dense history and a tail window of a page each.
 struct Spilling {
   explicit Spilling(CacheSpillPolicy policy = {1, 1, true}, uint32_t slots = 64)
       : budget(std::make_shared<model::DiskBudget>(uint64_t{slots} * 100)),
@@ -4510,9 +4415,7 @@ struct Spilling {
     return tokens;
   }
 
-  // A request in the mode, which commits quota for its pages as a Spill
-  // admission does, holds pages for `pages` pages of the prompt and one more
-  // token, and publishes them.
+  // Publishes `pages` pages of the prompt; the request holds one token more.
   void start(uint64_t id, std::span<const uint32_t> tokens, uint32_t pages,
              KvMode mode = KvMode::Spill) {
     cache.beginRequest(id, mode);
@@ -4559,6 +4462,27 @@ struct Spilling {
   std::shared_ptr<model::DiskBudget> budget;
   engine::Cache cache;
 };
+
+// Two writes pin two of five extents; the cache can empty one of the other three, so a lane counts two.
+void testReclaimAndReleaseShareMovableExtents() {
+  Spilling spill({1, 1, false});
+  spill.start(1, Spilling::prompt(1000, 15), 15);
+  require(spill.cache.writeThrough() == 15, "the lane did not write its pages");
+  spill.tier.complete();
+  spill.tier.transfers.front()->ready = spill.tier.transfers.back()->ready = false;
+  require(spill.cache.pollTransfers() && spill.tier.inFlight() == 2, "the two writes did not stay in flight");
+  spill.start(2, Spilling::prompt(3000, 4), 4, KvMode::Resident);
+  spill.cache.endRequest(2);
+  const auto extents = [&] {
+    const uint32_t clean = spill.cache.releasablePages(1, {.takesFrom = [](uint64_t) { return true; }}).clean;
+    return spill.cache.releaseMoves(clean, false, spill.cache.releaseCount({})).extents;
+  };
+  require(extents() == 2, "the lane counted an extent the cache empties");
+  spill.tier.complete();
+  require(spill.cache.pollTransfers() && extents() == 3, "the lane did not count every extent once the writes landed");
+  spill.cache.endRequest(1);
+  spill.cache.checkInvariants();
+}
 
 // Spill pages past the dense history and window move to the Index form once their copies land; the
 // next cut names the copies.
@@ -4607,6 +4531,59 @@ void testSpillMovesLandedPagesToTheIndexForm() {
   spill.cache.checkInvariants();
 }
 
+// A Resident writer keeps its own pages of a spilled prefix while another request's restore of it is not done.
+void testAWriterSharesNoPagesBeingRestored() {
+  Spilling spill;
+  const auto prompt = Spilling::prompt(1000, 6);
+  spill.start(1, prompt, 6);
+  static_cast<void>(test::spillRound(spill.cache, spill.tier));
+  spill.cache.beginRequest(2, KvMode::Resident);
+  require(admitTokens(spill.cache, 2, prompt.size()).granted(), "the writer did not get its pages");
+  spill.cache.publishCommittedBlocks(2, prompt, 5 * KvCache::pageTokens, {}, 401);
+  require(spill.cache.holdsIndexPages(1) && !spill.cache.holdsIndexPages(2), "the writer took on history reads");
+  // What sharing saves adds up over the commands that publish the prefix.
+  spill.cache.beginRequest(4, KvMode::Resident);
+  require(admitTokens(spill.cache, 4, prompt.size()).granted(), "the second writer did not get its pages");
+  for (const uint32_t pages : {3, 6})
+    spill.cache.publishCommittedBlocks(4, prompt, pages * KvCache::pageTokens, {}, 400);
+  require(spill.cache.holdsIndexPages(4), "a prefix published in two commands was not shared");
+  spill.cache.endRequest(4);
+  spill.publishState(spill.block(1, 5));
+  spill.cache.endRequest(1);
+  CacheLookup lookup = spill.cache.lookup(prompt, {});
+  spill.cache.beginRequest(3);
+  require(admitRestore(spill.cache, 3, lookup).granted() &&
+              spill.cache.kvRestoreStatus(3) == KvRestoreStatus::Pending &&
+              spill.cache.publishCommittedBlocks(2, prompt, 6 * KvCache::pageTokens, {}, 0) == KvCache::pageTokens,
+          "a writer took pages another request was restoring");
+  spill.tier.complete();
+  static_cast<void>(spill.cache.pollTransfers());
+  lookup = {};
+  spill.cache.endRequest(3);
+  spill.cache.endRequest(2);
+  spill.cache.checkInvariants();
+}
+
+// Nor does it give up a page of its own for one whose only copy cannot be read.
+void testAWriterSharesNoUnreadablePage() {
+  Spilling spill;
+  const auto prompt = Spilling::prompt(1000, 6);
+  spill.start(1, prompt, 6);
+  static_cast<void>(test::spillRound(spill.cache, spill.tier));
+  spill.cache.beginRequest(2, KvMode::Resident);
+  require(admitTokens(spill.cache, 2, prompt.size()).granted(), "the writer did not get its pages");
+  spill.cache.publishCommittedBlocks(2, prompt, 5 * KvCache::pageTokens, {}, 401);
+  spill.cache.poisonCopy(spill.block(1, 2));
+  spill.cache.endRequest(1);
+  spill.cache.publishCommittedBlocks(2, prompt, 6 * KvCache::pageTokens, {}, 0);
+  auto sources = spill.cache.cutPageTable(2).sources;
+  require(sources && (*sources)[1].indexed() && !(*sources)[2].indexed(),
+          "a writer took a page whose copy cannot be read, or shared none beside it");
+  sources.reset();
+  spill.cache.endRequest(2);
+  spill.cache.checkInvariants();
+}
+
 // The Full extents a spill empties are released (all, or all but the runway); a spill that moves
 // nothing releases nothing.
 void testSpilledFullExtentsLeaveMemory() {
@@ -4621,10 +4598,7 @@ void testSpilledFullExtentsLeaveMemory() {
       const KvPoolSnapshot pool = spill.pool.snapshot();
       return (pool.pagesAllocated - pool.index.pagesAllocated) / spill.pool.extentPages();
     };
-    // Fourteen pages and the open one fill four Full extents, the runway's
-    // first. Pages 1-12 spill: the dense history stays in the first and the
-    // tail window in the last, the two between empty; released, the dense
-    // history's page moves beside the window's.
+    // Pages 1-12 spill and empty two extents; released, the dense history's page moves beside the window's.
     const std::vector<uint32_t> prompt = Spilling::prompt(1000, 14);
     spill.start(1, prompt, 14);
     static_cast<void>(spill.cache.writeThrough());
@@ -4782,12 +4756,7 @@ void testIndexShortfallCompactsOnlyFullExtents() {
     spill.pool.releasePage(page, false);
 }
 
-// A need of bytes and pages takes its pages in place: each take ends once it has a page more there
-// (Cache::takeReclaim), which the next keeps with the other free ones, so neither its takes nor its count empty an
-// extent of its form. A prefix's eight pages in two extents, none free, give a KV need of an extent's bytes and twelve
-// pages eight pages in place and no bytes: short, it takes nothing and the prefix stays. Counted as the two extents
-// those pages fill, the bytes were covered, the takes freed the eight pages one at a time, no extent, and the run was
-// overcounted.
+// Its count must not promise the extents that those pages would fill.
 void testANeedInPlaceEmptiesNoExtentOfItsForm() {
   test::TestKvStorage storage{8, 100, 4};
   KvPool pool{storage, 0};
@@ -4955,9 +4924,7 @@ void testWritesShortOfARefusalHoldNothingBack() {
 // are in flight.
 void testMemoryReclaimEmptiesAnExtentBesideWritesThatSpill() {
   Spilling spill;
-  // Two Index pages hold other blocks' index: the Index extent is not empty,
-  // and of the four writes that will spill, the two the free Index pages
-  // can take are pending.
+  // Other blocks hold two pages of the Index extent, so only two of the four writes can spill as they land.
   KvPageAcquisition index = spill.pool.acquirePages(2, kv::PageForm::Index);
   spill.start(1, Spilling::prompt(1000, 6), 6);
   // An idle chain on the second extent's last page and the third's first
@@ -5169,10 +5136,7 @@ void testWritersMoveOntoPagesBeingWritten() {
   spill.cache.endRequest(3);
 }
 
-// A block whose restore failed keeps a page of whatever the pool held, and with no request holding
-// that page it gives up its copy too. A writer that kept pages of its own beside the blocks a
-// restore was filling goes on below them, and nothing writes that page as the block's: a persistent
-// tier's next process would take it for the K/V.
+// Else a persistent tier's next process would take that page for the K/V.
 void testAFailedRestoresPageIsNeverWritten() {
   for (const bool spills : {false, true}) {
     Spilling spill;
@@ -5435,10 +5399,7 @@ void testWriteThroughResumesBesideCopiesThatFillTheRoom() {
   spill.cache.endRequest(2);
 }
 
-// A Spill start commits quota for the pages of the chain it restores that have no copy. A reclaim
-// that writes one of them a copy before the restore holds it, as allocate() runs one around the
-// restore, leaves that page written: the restore returns its page of the commitment, and the copies
-// it holds and its commitment stay within active KV's limit.
+// Else its copies and its commitment pass active KV's limit.
 void testACopyWrittenBeforeTheRestoreReturnsItsCommitment() {
   Spilling spill;
   const std::vector<uint32_t> prompt = Spilling::prompt(1000, 4);
@@ -5481,9 +5442,7 @@ void testACopyWrittenBeforeTheRestoreReturnsItsCommitment() {
   require(spill.budget->committedBytes() == 0, "the commitment was not returned");
 }
 
-// A writer that computes blocks another request is restoring keeps its own pages beside them
-// (KvCache::insert): the copies those blocks are read from are not its to hold, before the restore
-// lands, after it, and after the restorer ends.
+// Not before the restore lands, nor after it, nor once the restorer ended.
 void testAWriterBesideARestoreHoldsNoCopyOfIt() {
   Spilling spill;
   const std::vector<uint32_t> prompt = Spilling::prompt(1000, 4);
@@ -5518,9 +5477,7 @@ void testAWriterBesideARestoreHoldsNoCopyOfIt() {
   spill.cache.endRequest(3);
 }
 
-// A Spill start's commitment leaves room for the copies no request holds on the chain it restores,
-// which it holds once it does: a commitment past what the limit leaves beside them is refused, a
-// commitment of no page too when the limit cannot hold the copies alone.
+// Also a commitment of no page, when the limit cannot hold those copies.
 void testACommitmentLeavesRoomForTheCopiesItsRestoreHolds() {
   Spilling spill;
   const std::vector<uint32_t> prompt = Spilling::prompt(1000, 4);
@@ -5819,11 +5776,7 @@ void testPoisonedBlockLeavesOnceItsWriteLands() {
   fixture.cache.checkInvariants();
 }
 
-// A windowed layout's cache, of a window of two pages and a window unit of
-// two pages beside each block's base page, over pages of 100 bytes in
-// extents of four: requests run the prompt's pages as commands do,
-// publishing the blocks they commit, and states land at the blocks they
-// name.
+// A window of two pages and units of two pages beside each base page, 100 bytes a page in extents of four.
 struct Windowed final {
   static constexpr uint32_t kWindowPages = 2, kUnitPages = 2, kBlockPages = 1 + kUnitPages;
   test::TestKvStorage storage{192, 100, 4};
@@ -5869,7 +5822,7 @@ struct Windowed final {
 void testAnEvictedStopNoLongerEndsTheHistorySearch() {
   Windowed w;
   auto &cache = w.cache;
-  cache.checkKeptAnswers(true);
+  cache.checkAnswers();
   const auto prompt = Windowed::prompt(2000, 14);
   cache.beginRequest(1);
   for (uint32_t page = 2; page <= 14; page += 2) {
@@ -5901,9 +5854,7 @@ void testAnEvictedStopNoLongerEndsTheHistorySearch() {
   cache.checkInvariants();
 }
 
-// A publication to the SSD makes room for its write before it pins its tail (KvCache::DeferredReleases): the state
-// it gives up for that room leaves the last pin of a block the new state pins a moment later, and the block keeps
-// its unit through the publication; the block only the state given up held gives its unit up at the end.
+// The state given up holds a block that the new state pins a moment later (KvCache::DeferredReleases).
 void testARoomMadeForAWriteKeepsTheUnitsTheNewTailPins() {
   test::TestKvTier tier(false, 200);
   tier.capacity = 16;
@@ -5931,9 +5882,7 @@ void testARoomMadeForAWriteKeepsTheUnitsTheNewTailPins() {
   cache.endRequest(1);
 }
 
-// A writer that computes cached blocks again keeps its own pages, which its window reads, and the blocks take them,
-// as K/V another command computed can differ in its last bits; whoever held the blocks' pages before keeps those
-// until it lets them go. With no state's tail on them the blocks keep their base pages alone.
+// The blocks take the writer's pages, as K/V another command computed can differ in its last bits.
 void testWritersKeepTheirPages() {
   Windowed windowed;
   engine::Cache &cache = windowed.cache;
@@ -5980,11 +5929,7 @@ void checkWindowReadAdmission(Windowed &windowed, const test::TestKvTier &tier,
   windowed.storage.budgetPages = budget;
 }
 
-// A windowed block's window unit lives while a state's tail holds it: a request's growth takes a base page and a
-// window unit a block, its tables name them by logical page, a published block owns its base page, and its unit
-// only within a state's tail; a request that resumes holds the units of the tail alone; a demotion writes the parts
-// of its copy a block holds, a base part of 100 bytes and a window part of 200, which the disk counts, and a restore
-// reads back what each block then holds, its window part for the tail alone.
+// A copy has a base part, and a window part where the block held its unit; a restore reads the tail's alone.
 void testWindowUnitsGoWithTheirBlocks() {
   test::TestKvTier tier(false, 200);
   tier.capacity = 16;
@@ -6106,10 +6051,6 @@ void testStateTailsCountOnTheirBlocks() {
   cache.endRequest(2);
 }
 
-// A unit lives while a lane's window or a state's tail holds it. A lane lets go of a block's unit at the cut that
-// passes it, its table entry absent; a block keeps only its base page until a state's tail holds it; a writer that
-// computes blocks again gives them its base pages and keeps its units; and once no lane and no state holds a unit,
-// it is free.
 void testAUnitLeavesWhenNoLaneOrPointHoldsIt() {
   Windowed windowed;
   engine::Cache &cache = windowed.cache;
@@ -6149,10 +6090,7 @@ void testAUnitLeavesWhenNoLaneOrPointHoldsIt() {
   cache.checkInvariants();
 }
 
-// A lane lets go of the units its window passed before its growth takes the next command's blocks, as a prefill
-// grows for its next chunk before the cut that chunk reads: it holds at most the units of its window's blocks, its
-// open page's and its new blocks', the floor the memory plan counts (kvWindowFloorBlocks), never the last
-// command's beside the next's.
+// So that it never holds the last command's units beside the next's (kvWindowFloorBlocks).
 void testALaneLetsGoOfThePassedUnitsBeforeItGrows() {
   Windowed windowed;
   engine::Cache &cache = windowed.cache;
@@ -6173,14 +6111,11 @@ void testALaneLetsGoOfThePassedUnitsBeforeItGrows() {
   cache.checkInvariants();
 }
 
-// Two lanes that write the same blocks at once, as two requests of one prompt
-// do, share them, the later writer's base pages taking the blocks over. The
-// first lane then holds those blocks' units for its tail only through the
-// pins of its states, so retiring its checkpoint, as publishing the next
-// state does first (Engine::publishStateBoundary), leaves that state's tail
-// without them. Held through the publication (Cache::TailHold), the tail
-// keeps them and the state is published; a hold that ends unpublished gives
-// them up.
+bool tailPresent(engine::Cache &cache, uint64_t block, std::optional<uint64_t> lane = std::nullopt) {
+  return static_cast<bool>(engine::Cache::TailHold(cache, block, lane));
+}
+
+// The later writer's base pages took the blocks over, so only the hold (Cache::TailHold) keeps the first lane's units.
 void testATailHeldThroughItsPublicationKeepsTheUnitsOfBlocksAnotherWriterTookOver() {
   for (const int run : {0, 1, 2}) {
     const bool held = run > 0, published = run == 1;
@@ -6194,13 +6129,13 @@ void testATailHeldThroughItsPublicationKeepsTheUnitsOfBlocksAnotherWriterTookOve
     windowed.step(2, prompt, 4);
     windowed.step(1, prompt, 5);
     const uint64_t five = cache.blockAt(1, 5 * KvCache::pageTokens);
-    require(cache.snapshot().window->upgrades == 4 && cache.stateTailPresent(five, 1),
+    require(cache.snapshot().window->upgrades == 4 && tailPresent(cache, five, 1),
             "fixture: the second writer did not take the blocks over, or the first lane's tail was absent");
     {
       std::optional<engine::Cache::TailHold> hold;
       if (held)
         require(static_cast<bool>(hold.emplace(cache, five, 1)), "a present tail was not held");
-      require(cache.retireCheckpointState(point) && cache.stateTailPresent(five, 1) == held,
+      require(cache.retireCheckpointState(point) && tailPresent(cache, five, 1) == held,
               held ? "the retired checkpoint took units of a held tail"
                    : "the retired checkpoint's pins were not what held the first lane's tail");
       cache.checkInvariants();
@@ -6208,7 +6143,7 @@ void testATailHeldThroughItsPublicationKeepsTheUnitsOfBlocksAnotherWriterTookOve
         cache.publishCompositeState(five, std::make_shared<TestState>(100), true, 1);
     }
     const auto window = *cache.snapshot().window;
-    require(published ? cache.stateTailPresent(five) && cache.snapshot().stateCache.entries == 1
+    require(published ? tailPresent(cache, five) && cache.snapshot().stateCache.entries == 1
                       : window.windowUnits == 0 && cache.snapshot().stateCache.entries == 0,
             published ? "the state published through a hold did not keep its tail"
                       : "a hold that ended unpublished kept units");
@@ -6220,11 +6155,7 @@ void testATailHeldThroughItsPublicationKeepsTheUnitsOfBlocksAnotherWriterTookOve
   }
 }
 
-// A state is published only where each block of its tail holds its unit or takes it, in the same step, from a lane
-// that holds the block's base page with the unit's pages in its tables. A tail the lane's window passed is refused,
-// counted, and attaches nothing; a publication to the SSD that starts no write attaches nothing either. Two lanes
-// that hold a block, its writer and a lane that resumed onto it, hold the same unit, which the block takes again
-// once the state that held it went.
+// Refused where the lane's window passed the tail; a refused publication attaches nothing.
 void testStatesNeedTheUnitsOfTheirTail() {
   test::TestKvTier tier(false, 200);
   tier.capacity = 16;
@@ -6235,7 +6166,7 @@ void testStatesNeedTheUnitsOfTheirTail() {
   windowed.run(1, prompt, 6);
   static_cast<void>(cache.cutPageTable(1));
   const uint64_t passed = cache.blockAt(1, 3 * KvCache::pageTokens), newest = cache.blockAt(1, 6 * KvCache::pageTokens);
-  require(!cache.stateTailPresent(passed, 1) && cache.stateTailPresent(newest, 1) && !cache.stateTailPresent(newest) &&
+  require(!tailPresent(cache, passed, 1) && tailPresent(cache, newest, 1) && !tailPresent(cache, newest) &&
               cache.snapshot().window->refusedStates == 2,
           "a tail the window passed was taken for present, or the window's for absent, or one without its lane");
   rejects([&] { cache.publishCompositeState(passed, std::make_shared<TestState>(100), false, 1); },
@@ -6271,11 +6202,7 @@ void testStatesNeedTheUnitsOfTheirTail() {
   cache.checkInvariants();
 }
 
-// Two superseded states whose tails share a block, which neither frees alone, and below them a state a request went on
-// from to the newest (a finished request's last point alone supersedes nothing). The history's states take no write,
-// so both leave as history with no write: a need of pages is offered both, counts the shared unit once, at the
-// second, takes each, the first giving its own unit, and frees exactly what it counted; the newer states and every
-// block's base page stay.
+// Two history states share a unit: the count gives it once, at the second.
 void testHistoryThatSharesAUnitLeavesTogether() {
   test::TestKvTier tier(false, 200);
   tier.capacity = 16;
@@ -6318,10 +6245,7 @@ void testHistoryThatSharesAUnitLeavesTogether() {
   cache.checkInvariants();
 }
 
-// A shortfall in a windowed cache takes the units of the states' tails before any leaf goes: of a chain of eight
-// blocks run a page a command, with a checkpoint at four and a state at eight, both tails' units held (16 pages)
-// beside 8 free pages of a budget of 24, a request's five blocks (15 pages) take the checkpoint first, then the
-// state, and every block's base page stays: the prefix stays cached for a recompute from its root.
+// Every base page stays, so the prefix can be recomputed from its root.
 void testFullShortfallsTakeTheTailsBeforeAnyLeafGoes() {
   Windowed windowed;
   windowed.storage.budgetPages = 24;
@@ -6354,10 +6278,7 @@ void testFullShortfallsTakeTheTailsBeforeAnyLeafGoes() {
   cache.endRequest(2);
 }
 
-// A state the SSD keeps goes on holding its tail's units only while it is its conversation's newest: once a deeper
-// state a request went on from superseded it, a shortfall lets it go before anything else, with its copy, and its
-// tail's units free; the newer states and every block stay. (A finished request's last point alone supersedes
-// nothing: the conversation goes on here from the state at eight to the one at nine.)
+// Once superseded, its copy and its tail's units go before anything else.
 void testFullShortfallsTakeTheHistoryTheSsdKeeps() {
   test::TestKvTier tier(false, 200);
   tier.capacity = 16;
@@ -6397,13 +6318,7 @@ void testFullShortfallsTakeTheHistoryTheSsdKeeps() {
   cache.endRequest(2);
 }
 
-// A point sparse history keeps holds its tail's units only until its window parts land, written as transfers are
-// polled (Cache::writeWindowsAhead): after that no claim takes an idle conversation's newest point for them. The
-// fixture of testFullShortfallsTakeTheHistoryTheSsdKeeps, but its earlier point leaves memory as history, the
-// chain's first point, which sparse history writes: a claim for a state's buffers takes it at no loss, before the
-// newer states its leaving would lose, its write and its window parts' land, and the history stays on the SSD. Then
-// the same four blocks, by a request's admission (a page need, which no walk writes for) or by a claim that cannot
-// wait, find the units free: every newer state and block stays.
+// Once its window parts landed, no claim takes a newer point for its units.
 void testAKeptPointsLandedPartsCostNoNewerPoint() {
   for (const bool immediate : {false, true}) {
     test::TestKvTier tier(false, 200);
@@ -6459,9 +6374,7 @@ void testAKeptPointsLandedPartsCostNoNewerPoint() {
   }
 }
 
-// One state in sparse history leaves its window queued behind a single
-// transfer. Polling a full tier must neither retry every block nor forget
-// the remaining writes. The history must still resume once they land.
+// A full tier must neither retry every block at a poll nor forget the remaining writes.
 void testHistoryWaitsForWriteCapacity() {
   constexpr uint32_t window = 64;
   test::TestKvTier tier(false, 200);
@@ -6508,10 +6421,7 @@ void testHistoryWaitsForWriteCapacity() {
   cache.checkInvariants();
 }
 
-// A conversation of one-page turns, each ending in a state, on the SSD or in RAM: the tails, closer than a window,
-// hold every block's unit. Its lane runs on a page at a time at a memory limit, cut by cut as commands go: it takes
-// the units of the states its later turns superseded, oldest first, and grows past what holding every unit allows,
-// its newest state and every block kept, and no state behind it but its newest.
+// Its tails, closer than a window, hold every block's unit: it takes those of superseded states, oldest first.
 void testRefusedLanesTakeTheTailsBehindThem() {
   for (const bool ssd : {true, false}) {
     test::TestKvTier tier(false, 200);
@@ -6561,16 +6471,8 @@ void testRefusedLanesTakeTheTailsBehindThem() {
   }
 }
 
-// A client whose prompt does not only grow at its end (retrieved text or a reminder in the last message alone, tools
-// rendered before the last turn). Each turn leaves the conversation's chain at a new page: a state where it left
-// (the junction the next turn publishes) and, on the page it left by, the turn's own replay point, which nothing
-// ever goes on from. The replay points are never superseded: each is what a return to its turn resumes at. A
-// junction is history once the conversation went on past it twice (a finished turn's replay point beside it
-// supersedes nothing). Eleven such turns, then the conversation's lane runs on at the memory limit a command at a
-// time: it reaches its 39 pages, which the memory holds only once it takes back units those states' tails hold on
-// the blocks its window has passed (#842), the history first, as many as it lacks and never the head-most state's
-// on its chain. Without an SSD cache it gives the replay points up; with one it demotes them, each still a point,
-// its window K/V on the SSD.
+// A prompt that changes near its end leaves the chain at a new page each turn. The turns' replay points are never
+// superseded, a junction is once the conversation went on past it twice, and the lane needs their units.
 void laneTakesBackTheTailsOfTurnsThatLeftItsChain(bool ssd) {
   constexpr uint32_t kTurns = 12;
   test::TestKvTier tier(false, 200);
@@ -6659,12 +6561,7 @@ void testALaneTakesBackTheTailsOfTurnsThatLeftItsChain() {
     laneTakesBackTheTailsOfTurnsThatLeftItsChain(ssd);
 }
 
-// A lane's release against a persistent tier's durable point. A lane with a head at page 2, a durable point at page
-// 4 and its newest state, in RAM alone, at page 8 runs on a command at a time at the memory limit, with no history
-// and no other state behind it. The plan counts no tail for a lane beyond its window, so it does not end at the
-// wall for one: it reaches 23 pages, taking the points behind it by recency, the head first, and never its newest
-// state; the durable point, whose copies are whole on the SSD, keeps its copy whatever leaves memory, and the
-// conversation resumes there. With memory to spare nothing leaves memory.
+// By recency, the head first and never its newest state; the durable point resumes from the SSD.
 void testALaneAtTheWallTakesThePointsBehindItAndKeepsItsDurableCopy() {
   for (const uint32_t budget : {40u, 64u}) {
     test::TestKvTier tier(true, 200);
@@ -6719,11 +6616,7 @@ void testALaneAtTheWallTakesThePointsBehindItAndKeepsItsDurableCopy() {
   }
 }
 
-// Two conversations of short turns, three pages a turn ending in a state, taking turns with no SSD cache (#824). The
-// tails, closer than a window, would hold every block's unit, 24 pages a conversation beside its 24 base pages;
-// memory holds 72 pages, the two conversations' base pages, their newest tails and a lane. Each conversation's
-// history gives its tails up as the other runs, and after eight turns each both resume at their newest state with
-// their whole K/V cached: nothing is lost but units.
+// Two conversations take turns with no SSD cache; memory holds their base pages, newest tails and one lane.
 void testIdleConversationsKeepTheirBasePagesBeforeTheyLoseAnything() {
   constexpr uint32_t kTurns = 8, kTurn = 3;
   Windowed windowed;
@@ -6758,13 +6651,7 @@ void testIdleConversationsKeepTheirBasePagesBeforeTheyLoseAnything() {
           "the idle conversations kept more units than their newest tails'");
 }
 
-// Lanes hold window units together and let go of them at different times. Two lanes resume at a state of a
-// cached prefix and run past it at different speeds, cut by cut; one ends while the other still holds the tail's
-// units; a third resumes onto units the second is about to pass, after the state that pinned them went, and
-// publishes a point there again from the units it holds; two lanes on one chain publish points whose tails
-// overlap. After each step the cache keeps its invariants (a block holds its unit exactly while a tail holds it
-// or a transfer moves it; a lane holds the units its window reads and no other), and the next request finds the
-// points as they stand.
+// Two lanes at different speeds, a third that resumes onto units about to be passed, and tails that overlap.
 void testLanesHoldAndLetGoOfUnitsTogether() {
   Windowed windowed;
   engine::Cache &cache = windowed.cache;
@@ -6801,9 +6688,7 @@ void testLanesHoldAndLetGoOfUnitsTogether() {
   cache.endRequest(2);
   cache.checkInvariants();
   require(resumesAt(4) && cache.snapshot().window->windowUnits == 2, "a lane's end took a unit a state holds");
-  // The other publishes a point in its window; the state at the prefix
-  // goes; a third lane resumes at the new point, whose tail the second is
-  // about to pass, and then that point goes too.
+  // A new point is published and resumed, and both states that pinned its units go.
   const uint64_t point = windowed.publish(3, 9);
   cache.checkInvariants();
   resume(4, 9);
@@ -6834,10 +6719,7 @@ void testLanesHoldAndLetGoOfUnitsTogether() {
           "two lanes' points whose tails overlap did not hold their blocks' units between them");
 }
 
-// A head's state serves the next conversation that shares the head. Two conversations resume from it and part below
-// it, at its own block's child (four shared pages) or a page further down (five, as when their first messages begin
-// alike); each ends in a state of its own. Two conversations that parted below it supersede it no more than one
-// does: it stays a point the next conversation resumes from.
+// They part at the head's child or a page further down.
 void testAHeadConversationsPartBelowStaysAPoint() {
   for (const uint32_t shared : {4u, 5u}) {
     Windowed windowed;
@@ -6871,12 +6753,7 @@ void testAHeadConversationsPartBelowStaysAPoint() {
   }
 }
 
-// A conversation judged to render its replies back whose client renders six replies otherwise: each next prompt
-// leaves the reply at its first page, by a block its prefill publishes. Each reply's end state is ordinary
-// (Engine::finish), a leaf nothing renders through, and is history once that prompt's replay point lies beside it;
-// each replay point is history once a request went on from the next below it. The conversation's newest replay
-// point and reply end stay points, and the replay point before it, which the next request resumes at if the newest
-// turn was a side question, a retry or an edit: three states a conversation path.
+// A reply's end that the next prompt left is history; the two newest replay points and the newest reply's end stay.
 void testReplyStatesNoPromptRenderedThroughAreHistory() {
   constexpr uint32_t kTurns = 6;
   Windowed windowed;
@@ -6913,9 +6790,25 @@ void testReplyStatesNoPromptRenderedThroughAreHistory() {
   cache.checkInvariants();
 }
 
-// A conversation whose client renders its replies back, a turn a request: each prompt resumes at the point before it,
-// publishes its replay point at its last page and decodes a reply of a page whose end state is ordinary. Returns the
-// replay point's block and the reply end's.
+// Pages of a reply below its last state, whose own states were refused memory, do not show that a prompt rendered it.
+void testAReplysPagesBelowItsStateRenderNothing() {
+  Windowed windowed;
+  engine::Cache &cache = windowed.cache;
+  const std::vector<uint32_t> tokens = Windowed::prompt(8000, 7);
+  std::vector<uint64_t> states;
+  cache.beginRequest(1);
+  for (const uint32_t pages : {2, 4, 6}) {
+    windowed.run(1, tokens, pages);
+    states.push_back(windowed.publish(1, pages));
+  }
+  windowed.run(1, tokens, 7);
+  cache.noteReply(1, 4);
+  cache.endRequest(1);
+  require(cache.newestPoint(states.front()), "a reply's page without a state made an older point history");
+  cache.checkInvariants();
+}
+
+// Each turn resumes at the last, publishes its replay point and decodes a reply of a page.
 struct RenderedTurns final {
   Windowed windowed;
   engine::Cache &cache = windowed.cache;
@@ -6965,11 +6858,7 @@ struct RenderedTurns final {
   }
 };
 
-// The measured loss (Inkling-2-Mini, a conversation of about 100K tokens, a side question from its tip: its next turn
-// recomputed 42K tokens in 31.7 s where release 1.7.3 resumed it in 4.4 s): a side request from a conversation's tip
-// (a recall question, a title, a summary) goes on from the tip's replay point and publishes its own below it. It is
-// a prompt no later prompt went on from, so it supersedes nothing: the tip stays a point, and under a shortage that
-// takes all history, the conversation's next turn, which renders its last reply back, resumes at the tip.
+// No later prompt went on from the side request, so after a shortage the next turn still resumes at the tip.
 void testASideRequestFromTheTipLeavesTheTipAPoint() {
   RenderedTurns turns;
   std::vector<uint32_t> tokens;
@@ -6992,11 +6881,7 @@ void testASideRequestFromTheTipLeavesTheTipAPoint() {
   turns.cache.checkInvariants();
 }
 
-// The measured shape at its own token offsets, a page standing for a block: the tip's prompt ends 20 tokens into
-// its last page, its reply of 16 tokens fills that page's rest; a side question goes on from the tip's replay point
-// 25 tokens past the tip's prompt and answers in 3 tokens, so no block of a reply lies below its point. A finished
-// request's last point supersedes nothing whatever its reply's length: the tip stays a point, and the conversation's
-// next turn resumes there after a shortage that takes all history.
+// The side answer is too short to fill a block of its own.
 void testAShortSideAnswerFromTheTipLeavesTheTipAPoint() {
   constexpr uint32_t kTail = 20, kReply = 16, kQuestion = 25, kAnswer = 3;
   RenderedTurns turns;
@@ -7043,9 +6928,7 @@ void testAShortSideAnswerFromTheTipLeavesTheTipAPoint() {
   cache.checkInvariants();
 }
 
-// An edit of the conversation's last user message (or a retry, which decodes a sibling reply) goes on from the reply's
-// end before that message: the replay point of the message it replaces has not gone on, so that reply's end stays a
-// point until the next turn renders the last reply back. A retry's reply is no request going on either.
+// The replaced message's replay point has not gone on.
 void testAnEditOfTheLastMessageResumesAtThePreviousReplysEnd() {
   RenderedTurns turns;
   std::vector<uint32_t> tokens;
@@ -7069,13 +6952,7 @@ void testAnEditOfTheLastMessageResumesAtThePreviousReplysEnd() {
   turns.cache.checkInvariants();
 }
 
-// A client whose prompt leaves the conversation before its end: a message after the last user message (retrieved
-// text, a reminder, the date) that the next turn's history drops. Each turn's replay point lies on that message's
-// page, which no later turn reaches, and the conversation resumes at the junction where a turn left the one before
-// it, until a later junction lies far enough past it to be published (Engine::kMinimumJunctionGain). A turn's replay
-// point, in use while the turn runs, is no request going on from that junction, as it is none once the turn has
-// finished: the junction stays a point through the turn, and a capture of the reply at the memory wall, an optional
-// claim that takes history first, leaves it for the next turn.
+// The next turn drops the message at the prompt's end, so it resumes at the junction, not at the replay point.
 void testARunningTurnsReplayPointLeavesItsJunctionAPoint() {
   test::TestKvStorage storage{64, 100, 1};
   KvPool pool{storage, 0};
@@ -7143,11 +7020,7 @@ void testARunningTurnsReplayPointLeavesItsJunctionAPoint() {
   cache.checkInvariants();
 }
 
-// Review of #1073's fix: the same trailing-message conversation, but a side branch (an earlier message edited, or a
-// sub-conversation) went on two requests deep from the junction the main line resumes at. Two conversations parted
-// below the junction; the main line's running turn resumes there and its next turn resumes there again. A capture of
-// its reply at the memory wall must leave the junction for the next turn, as it does for a conversation with no side
-// branch.
+// With a side branch two requests deep from the same junction.
 void testAForkedJunctionStaysAPointWhileItsTurnRuns() {
   test::TestKvStorage storage{64, 100, 1};
   KvPool pool{storage, 0};
@@ -7225,12 +7098,7 @@ void testAForkedJunctionStaysAPointWhileItsTurnRuns() {
   cache.checkInvariants();
 }
 
-// The main line going on: the reply's end before a turn's prompt is history once the next turn renders that turn's
-// reply back; a side branch that went on several requests deep (a sub-conversation) supersedes the main line's point
-// it left, as two requests going on from it show a conversation that moved on there, and that point is kept again,
-// as two conversations parted, once the main line goes on too. Neither is a defect: the main line's point is kept
-// while only one request went on from it, and the cache holds, per conversation path, its newest replay point, its
-// reply's end and the reply's end before that prompt.
+// Two requests going on from a point move the conversation on; where two conversations part, the point is kept again.
 void testAConversationGoingOnTwiceMakesItsPointsHistory() {
   RenderedTurns turns;
   std::vector<uint32_t> tokens;
@@ -7261,10 +7129,7 @@ void testAConversationGoingOnTwiceMakesItsPointsHistory() {
   turns.cache.checkInvariants();
 }
 
-// A head that moves with its conversation. A client whose system message grows each turn (a transcript, notes or
-// tool results kept in it) has its head end a page further each turn, and the engine publishes a head's state at
-// each (Engine::publishStateBoundary, Cache::noteHead). Each later head supersedes the one before it as any turn
-// does: the conversation of 8 pages keeps one point.
+// A growing system message ends its head a page further each turn; one point is kept.
 void testAHeadThatMovesWithItsConversationIsHistoryBehindIt() {
   constexpr uint32_t kTurns = 8;
   Windowed windowed;
@@ -7284,10 +7149,7 @@ void testAHeadThatMovesWithItsConversationIsHistoryBehindIt() {
   cache.checkInvariants();
 }
 
-// Two conversations from one prompt (a fork, n samples of one request, a canned first message) part inside their
-// replies, and each goes on from its own: a sibling reply shows nothing about the other's conversation. The
-// second has gone on a turn; the first has not yet. Neither reply's end is an orphan: the first conversation's next
-// turn, which renders its reply back, resumes at that reply's end, or at least at the prompt's replay point above it.
+// Two conversations fork from one prompt, and only one has gone on.
 void testASiblingReplyIsNoOrphanWhileItsConversationMayGoOn() {
   Windowed windowed;
   engine::Cache &cache = windowed.cache;
@@ -7336,9 +7198,7 @@ void testASiblingReplyIsNoOrphanWhileItsConversationMayGoOn() {
   cache.checkInvariants();
 }
 
-// Two apps on one server: the second's system message is the first's and more (the same instructions plus tools,
-// or plus a role), so its head lies below the first's on the same chain. Each has a conversation, so the first
-// app's head is where two paths part, and still a point its next conversation resumes from.
+// The second app's system message extends the first's.
 void testAHeadWithAnotherAppsHeadBelowItStaysAHead() {
   Windowed windowed;
   engine::Cache &cache = windowed.cache;
@@ -7403,11 +7263,70 @@ void testAHeadOneConversationUsedOutlastsItsTurns() {
   cache.checkInvariants();
 }
 
-// The same where a prompt ends inside a page: a reply's mark starts at the first block wholly past the prompt, so
-// the block a reply shares with its prompt's tail is not a reply's (Cache::noteReplyStart). A prompt ends half a
-// page past its replay point; its reply fills that page and one more, whose end state is ordinary; the next prompt
-// renders the reply otherwise from its first token, so it leaves inside the shared page. Six such turns: each
-// reply's end is history, and the conversation keeps its newest points alone.
+// The second conversation that went on from a head settles that it stays, however many more did.
+void testAHeadIsJudgedByTwoOfItsConversations() {
+  constexpr uint32_t kShared = 4, kPages = 20;
+  std::array<uint64_t, 2> visits{};
+  for (const uint32_t conversations : {4u, 32u}) {
+    test::TestKvStorage storage{conversations * kPages, 100, 4};
+    KvPool pool{storage, 4};
+    engine::Cache cache(pool, nullptr, nullptr);
+    uint64_t head = 0;
+    for (uint64_t id = 1; id <= conversations; ++id) {
+      std::vector<uint32_t> prompt = Windowed::prompt(static_cast<uint32_t>(id) * 10'000, kPages);
+      std::iota(prompt.begin(), prompt.begin() + kShared * KvCache::pageTokens, 1);
+      cache.beginRequest(id);
+      require(admitTokens(cache, id, kPages * KvCache::pageTokens).granted(), "fixture: a conversation was refused");
+      cache.publishCommittedBlocks(id, prompt, kPages * KvCache::pageTokens, {});
+      head = cache.blockAt(id, kShared * KvCache::pageTokens);
+      if (id == 1)
+        cache.publishCompositeState(head, std::make_shared<TestState>(100), false, id);
+      cache.publishCompositeState(cache.blockAt(id, kPages * KvCache::pageTokens), std::make_shared<TestState>(100),
+                                  false, id);
+      cache.endRequest(id);
+    }
+    cache.noteHead(head);
+    const uint64_t from = cache.reachVisits();
+    require(cache.newestPoint(head), "the head of " + std::to_string(conversations) + " conversations went history");
+    visits[conversations > 4] = cache.reachVisits() - from;
+  }
+  require(visits[0] == visits[1], "the head of 4 conversations was judged in " + std::to_string(visits[0]) +
+                                      " visits, that of 32 in " + std::to_string(visits[1]));
+}
+
+// A running request that has reached no point yet still resumes at the one it came from, wherever its chain ends.
+void testAPointStaysWhileARequestThatReachedNoneRunsBelowIt() {
+  Windowed windowed;
+  engine::Cache &cache = windowed.cache;
+  const std::vector<uint32_t> first = Windowed::prompt(8000, 8);
+  std::vector<uint32_t> second = Windowed::prompt(30'000, 8);
+  std::copy_n(first.begin(), 4 * KvCache::pageTokens, second.begin());
+  cache.beginRequest(1);
+  windowed.run(1, first, 3);
+  const uint64_t point = windowed.publish(1, 3);
+  for (const uint32_t pages : {6u, 8u}) {
+    windowed.run(1, first, pages);
+    windowed.publish(1, pages);
+  }
+  cache.endRequest(1);
+  require(!cache.newestPoint(point), "fixture: the conversation did not leave its first point behind");
+  cache.beginRequest(2);
+  CacheLookup resumed = cache.lookup(second, {});
+  require(resumed.state && resumed.resumeBoundary() == 3 * KvCache::pageTokens &&
+              admitRestore(cache, 2, resumed).granted(),
+          "fixture: the second request did not resume at the first point");
+  resumed = {};
+  // At the point, on the first conversation's page 4, and on one and two pages of its own.
+  for (const uint32_t pages : {3u, 4u, 5u, 6u}) {
+    windowed.run(2, second, pages);
+    require(cache.newestPoint(point), "a point went history under a running request at page " + std::to_string(pages));
+  }
+  cache.endRequest(2);
+  require(!cache.newestPoint(point), "a request that ended without a point keeps the one it came from");
+  cache.checkInvariants();
+}
+
+// The shared block is not the reply's, so prompts that render the reply otherwise leave only the newest points.
 void testAReplyLeftInsideTheBlockItSharesWithItsPromptIsHistory() {
   constexpr uint32_t kTurns = 6, kHalf = KvCache::pageTokens / 2;
   Windowed windowed;
@@ -7447,10 +7366,7 @@ void testAReplyLeftInsideTheBlockItSharesWithItsPromptIsHistory() {
   cache.checkInvariants();
 }
 
-// A point that leaves memory for the SSD, its state reclaimed through a write or published there straight from its
-// lane, writes no window K/V then: its tail's units stay in memory, held for it alone, until a need of pages takes
-// them by writing their window parts, and then it holds no unit and is still a point. Its blocks' base pages stay,
-// and a resume reads back its tail's window parts alone, into the lane's own pages.
+// A need of pages writes the window parts of its tail; a resume reads them into the lane's own pages.
 void testAPointOnTheSsdHoldsItsWindowAsPartsOrUnits() {
   constexpr kv::Components window = kv::componentBit(kv::Component::Window);
   constexpr kv::Components both = kv::componentBit(kv::Component::Base) | window;
@@ -7524,10 +7440,8 @@ void testAPointOnTheSsdHoldsItsWindowAsPartsOrUnits() {
   }
 }
 
-// A read of a tail block's window part into the lane's own pages holds every page it touches until it lands: the
-// unit pages it fills, and the block's base page, whose extent the tier reads for the block's spans. A device need
-// meanwhile compacts no extent that holds one, though the base page of the deepest block is alone in its extent; once
-// the read lands the next need empties that extent, and the request's pages follow.
+// While a request waits, the base and window pages stay in place. Once
+// the read lands, compaction can move the base page with the request.
 void testACompactionLeavesThePagesAWindowPartsReadTouches() {
   test::TestKvTier tier(false, 200);
   tier.capacity = 16;
@@ -7582,11 +7496,10 @@ void testACompactionLeavesThePagesAWindowPartsReadTouches() {
   cache.checkInvariants();
 }
 
-// Two lanes that resume one point each read its tail's window parts into their own units. When one lane's read of a
-// block fails while the other's waits for the tier, the waiting read fails with it, as a restore's waiters do: the
-// poisoned block's copy went (KvCache::poison), and the tier is asked for nothing of it. Its unit pages come back, and
-// the place the failed read held goes to the next waiting read, of the other block, which lands.
-void testAWindowPartsReadThatWaitsFailsWithAnotherLanesReadOfItsBlock() {
+// The tier is not asked for the poisoned block, and the next waiting read takes the failed one's place. With
+// `cancelled` the failed read's lane is gone, and the waiting lane reads the whole blocks. With `ends` the waiting lane
+// ends then, with both before it hears of the failure.
+void testAReadThatWaitsFailsWithAnotherLanesReadOfItsBlock(bool cancelled, bool ends) {
   test::TestKvTier tier(false, 200);
   tier.capacity = 16;
   tier.transferLimit = 8;
@@ -7616,6 +7529,13 @@ void testAWindowPartsReadThatWaitsFailsWithAnotherLanesReadOfItsBlock() {
           "fixture: the first lane did not read its tail's two window parts");
   const std::shared_ptr<test::TestKvTier::Transfer> failing = tier.transfers[tier.transfers.size() - 2];
   const uint32_t other = tier.restoredPages.back();
+  if (cancelled) {
+    first = {};
+    cache.endRequest(2);
+    for (int step = 0; step < 16 && cache.snapshot().pool.pagesPrefix; ++step)
+      static_cast<void>(test::takeStep(cache, test::kInServiceGrowth, {.pages = 40}));
+    require(cache.snapshot().pool.pagesPrefix <= 2, "fixture: the cancelled lane's tail did not leave memory");
+  }
   // The tier is full: the second lane's reads of the same blocks wait.
   tier.transferLimit = tier.inFlight();
   cache.beginRequest(3);
@@ -7626,17 +7546,32 @@ void testAWindowPartsReadThatWaitsFailsWithAnotherLanesReadOfItsBlock() {
   // The first lane's read of the first block fails, which frees its place.
   failing->ready = true;
   failing->success = false;
+  // Whole blocks are read before window parts, so their waiting reads see the failure in the next poll.
   static_cast<void>(cache.pollTransfers());
-  require(cache.kvRestoreStatus(2) == KvRestoreStatus::Failed && cache.kvRestoreStatus(3) == KvRestoreStatus::Failed &&
-              tier.restores == 3 && tier.restoredPages.back() == other &&
+  if (ends) {
+    second = {};
+    cache.endRequest(3);
+    static_cast<void>(cache.pollTransfers());
+    tier.complete();
+    static_cast<void>(cache.pollTransfers());
+    first = {};
+    if (!cancelled)
+      cache.endRequest(2);
+    cache.checkInvariants();
+    return;
+  }
+  static_cast<void>(cache.pollTransfers());
+  require((cancelled || (cache.kvRestoreStatus(2) == KvRestoreStatus::Failed && tier.restoredPages.back() == other)) &&
+              cache.kvRestoreStatus(3) == KvRestoreStatus::Failed && tier.restores == 3 &&
               cache.snapshot().kvTier.restoreFailures == 1,
           "the waiting read of the block whose read failed did not fail with it, or the other block's did not start (" +
               std::to_string(tier.restores) + " reads started)");
   tier.complete();
-  require(cache.pollTransfers() && cache.snapshot().kvTier.restores == 2, "the other block's reads did not land");
+  require(cache.pollTransfers() && cache.snapshot().kvTier.restores == 2, "the other blocks' reads did not land");
   first = {};
   second = {};
-  cache.endRequest(2);
+  if (!cancelled)
+    cache.endRequest(2);
   cache.endRequest(3);
   require(windowed.pool.freePageCount() == free + 2 && cache.snapshot().pool.pagesPrefix == 2,
           "the read that failed waiting kept its unit pages, or the poisoned block and the one below it kept their "
@@ -7644,10 +7579,61 @@ void testAWindowPartsReadThatWaitsFailsWithAnotherLanesReadOfItsBlock() {
   cache.checkInvariants();
 }
 
-// A promotion's copy is a claim that may reclaim (Engine::promotedCopy): here it moves another state to the SSD,
-// whose tail shared a block with the promoted state's, and that block gives its unit up, its window part on the
-// SSD. The promoted state's tail takes the units it needs once its copy is made, the lane's for that block too:
-// a tail taken before the copy offered none for a block that held its unit then.
+// A writer moved the blocks onto its own pages, so their copies count as redundant although a lane waits to read them.
+void testTheQuotaSparesTheCopiesAWaitingReadNeeds() {
+  test::TestKvTier tier(false, 200);
+  tier.budget = std::make_shared<model::DiskBudget>(10000);
+  tier.transferLimit = 16;
+  test::TestKvStorage storage{192, 100, 4};
+  KvPool pool{storage, 4};
+  engine::Cache cache(pool, &tier, tier.budget, std::nullopt,
+                      CacheWindowPolicy{Windowed::kWindowPages, Windowed::kUnitPages});
+  auto control = std::make_shared<TransferControl>();
+  control->ready = true;
+  const std::vector<uint32_t> prompt = Windowed::prompt(4100, 8);
+  const auto compute = [&](uint64_t id, uint32_t pages) {
+    cache.beginRequest(id);
+    require(admitTokens(cache, id, pages * KvCache::pageTokens + 1).granted(), "fixture: the pages were refused");
+    cache.publishCommittedBlocks(id, prompt, pages * KvCache::pageTokens, {});
+  };
+  // Two points on the SSD, their tails' window parts too; the deeper one still needs the first four blocks.
+  compute(1, 8);
+  for (const uint32_t pages : {4u, 8u})
+    cache.publishCompositeState(cache.blockAt(1, pages * KvCache::pageTokens), std::make_shared<TieredState>(control),
+                                false, 1);
+  cache.endRequest(1);
+  for (int step = 0; step < 16 && (cache.snapshot().stateCache.bytes || cache.snapshot().window->windowUnits); ++step) {
+    static_cast<void>(cache.snapshot().stateCache.bytes
+                          ? test::stateStep(cache)
+                          : test::takeStep(cache, test::kInServiceGrowth, {.pages = 2 * Windowed::kUnitPages}));
+    tier.complete();
+    static_cast<void>(cache.pollTransfers());
+  }
+  tier.transferLimit = 0;
+  cache.beginRequest(2);
+  CacheLookup resume = cache.lookup(std::span(prompt).first(4 * KvCache::pageTokens + 1), {});
+  require(resume.state && admitRestore(cache, 2, resume).granted() && !tier.restores &&
+              cache.kvRestoreStatus(2) == KvRestoreStatus::Pending,
+          "fixture: the lane's reads of its tail's window parts do not wait for the tier");
+  resume = {};
+  compute(3, 4);
+  tier.budget->setLimitBytes(0);
+  cache.keepDiskLimit();
+  require(!cache.snapshot().stateCache.entries && cache.snapshot().kvTier.diskBlocks == 2,
+          "the quota did not give up all but the two copies that the lane waits to read");
+  tier.transferLimit = 16;
+  static_cast<void>(cache.pollTransfers());
+  tier.complete();
+  static_cast<void>(cache.pollTransfers());
+  cache.keepDiskLimit();
+  require(tier.restores == 2 && cache.kvRestoreStatus(2) == KvRestoreStatus::None && !tier.slots,
+          "the waiting reads did not land, or their copies stayed after");
+  cache.endRequest(2);
+  cache.endRequest(3);
+  cache.checkInvariants();
+}
+
+// The copy moves another state out, whose tail shared a block; the lane then gives that unit.
 void testAPromotionTakesItsTailAfterItsCopyReclaims() {
   test::TestKvTier tier(false, 200);
   tier.capacity = 32;
@@ -7707,11 +7693,7 @@ void testAPromotionTakesItsTailAfterItsCopyReclaims() {
   cache.checkInvariants();
 }
 
-// A write into a block's copy makes room on a full quota from other copies, never from the copy it adds its part
-// to, which the write holds: room from it would free nothing, and the write would count as a rewrite. A point
-// copied ahead (its state and its chain's base parts) leaves memory with its tail's units held; a newer
-// conversation is copied ahead too, and the quota holds just what both hold. A need of one unit's pages writes its
-// window part into the oldest copy: the room comes from the next copies, and nothing is written again.
+// Else it would free nothing and count as a rewrite.
 void testAWriteMakesNoRoomFromItsOwnCopy() {
   constexpr kv::Components window = kv::componentBit(kv::Component::Window);
   test::TestKvTier tier(false, 200);
@@ -7755,10 +7737,7 @@ void testAWriteMakesNoRoomFromItsOwnCopy() {
   cache.checkInvariants();
 }
 
-// A copy ahead copies a point: on a persistent tier its state, its chain's base parts and its own tail's window
-// parts, which a restart needs, and no other block's window part although another point's tail holds that block's
-// unit; on a temporary tier its state and its chain's base parts alone, the window K/V written only when its units
-// must leave memory.
+// A temporary tier writes window parts only when the units must leave memory.
 void testACopyAheadWritesItsOwnTailOnAPersistentTierAlone() {
   constexpr kv::Components base = kv::componentBit(kv::Component::Base);
   constexpr kv::Components both = base | kv::componentBit(kv::Component::Window);
@@ -7801,10 +7780,7 @@ void testACopyAheadWritesItsOwnTailOnAPersistentTierAlone() {
   }
 }
 
-// A lane at the memory wall takes the units of the points behind it on its chain that are not history, which it
-// demotes to the SSD rather than delete: here its head-most point, where another branch of the conversation parted.
-// The point's state is written, its window K/V once its units must leave memory, and a return to that turn resumes
-// from the SSD. Nothing of the lane's own newest point, whose units its window shares, is written.
+// The branch point behind it goes to the SSD, and a return to it resumes there.
 void testALaneAtTheWallDemotesThePointsBehindIt() {
   test::TestKvTier tier(false, 200);
   tier.capacity = 32;
@@ -7904,16 +7880,7 @@ void testASpentWriteBudgetGivesUpAnSsdPointsUnwrittenUnits() {
   cache.checkInvariants();
 }
 
-// The work of the walk on a full persistent tier of a windowed layout holding three conversations of 26K, 34K and
-// 42K tokens (chains of 812 to 1,312 blocks), a restore point every 2,048 tokens copied ahead, the last
-// conversation's lane running, and the same at twice and three times the size (up to 148 points): one peek and one
-// take of a lane's need, and a whole claim as the ledger makes it (count, take, count again), visit in blocks and
-// states (reachVisits: the counts' chains, the states, the searches of the tail releases and of history, the walks
-// of a point's chain to see it landed) at most a constant times what the cache holds, its blocks and its states'
-// tails. A count that judged every release of a stage afresh at each, each asking of history down a whole chain,
-// grew as the square of the points (a claim of 4.5 s at three times this size), and an engine's tick with it; a
-// search that walked each counted release's chain at each block of the history search visited 53 million here and
-// stalled an engine for 30 s.
+// A peek, a take and a claim visit at most a constant times the blocks and tails held, whatever the size.
 void testTheWalkOfAFullPersistentCacheCostsWhatItHolds() {
   constexpr uint32_t kWindow = 32, kUnit = 2;
   for (const uint32_t scale : {1u, 2u, 3u}) {
@@ -8019,14 +7986,7 @@ std::string gaveText(const FreeResult &result) {
          std::to_string(result.nettedCredited);
 }
 
-// A tier with no room for another write refuses each until a transfer lands, and none lands within a take. A walk
-// that asked the tier of each unit held unwritten in turn, and a count that searched below each for a point that
-// keeps it, worked by the units the cache holds at every peek, take and count, though the first unit's answer was
-// every unit's: with a 64-page window and the tier's write slots full, refusals by the million and ticks of
-// seconds. With the tier's one write in flight, a take and a claim over 32 points of 8 units ask the tier as often
-// as over 8, twice (of the first unit, then of the first leaf), give the same, and like a peek visit what the
-// points added hold, no unit once for each point below it; and a start's exchange that has the cache write what it
-// lacks (Cache::writeAhead), which retries ten times a second, asks a tier it would wait for nothing.
+// With the only write in flight, a take asks the tier twice, whatever the number of points.
 void testAFullWriteShareAsksOnceForUnwrittenUnits() {
   constexpr uint32_t kUnit = 2;
   struct Work final {
@@ -8097,12 +8057,7 @@ void testAFullWriteShareAsksOnceForUnwrittenUnits() {
           "a full tier's walk worked by the units it holds: " + text(fewer) + "; " + text(more));
 }
 
-// The units of a point a request waits to resume from are kept: no reclaim short of what is in use writes them,
-// and a count leaves them out of what it reaches. With every point in use and room in the tier, a claim of that
-// reach asks nothing of the tier and writes nothing. A count that searched below each unit for the point that
-// keeps it visited a window's blocks for each unit of each point, 32 for each of 32 here; it climbs each point's
-// tail once. A peek and a take over 32 such points visit, past those over 8, fewer than three blocks for each
-// block and unit added.
+// The count climbs each point's tail once instead of searching below each unit.
 void testACountFindsKeptUnitsFromThePointsInUse() {
   constexpr uint32_t kWindow = 32, kUnit = 2;
   constexpr ClaimSpec kOrdinary{.cls = ClaimClass::InService, .reach = ReclaimClass::Ordinary};
@@ -8144,15 +8099,7 @@ void testACountFindsKeptUnitsFromThePointsInUse() {
           "a count searched below each unit for the point that keeps it: " + text(fewer) + "; " + text(more));
 }
 
-// The count of a windowed cache with no SSD, where every release evicts its state: three conversations of 3,000,
-// 5,000 and 8,000 blocks (100K to 260K tokens), a state every 64 blocks (250 states), the last conversation's lane
-// running, and claims of 64 pages as a tick makes them (count, take, count again). A count stops once it covers the
-// need (Cache::reach), so a claim visits what it frees, not what the cache holds: the same claims with twice and four
-// times the states (a state every 32 and 16 blocks) visit no more than a constant per page claimed, and no more than
-// twice what they visit at the first size. Its time is held to a tenth of stage 3's (32887698: 91 ms a claim in this
-// shape; 70 to 84 ms on the M6 beside this branch's 0.1 to 0.25 ms). A count whose state-below test walked up from
-// every evicted state at each block its history search visited stalled an engine's loop for 30 s in this shape; one
-// that simulated every release the cache could make at every peek cost 176 ms a claim.
+// A count stops once it covers the need, so four times the states cost no more than a constant a page claimed.
 void testTheCountOfADeepCacheWithNoSsdCostsWhatItHolds() {
   constexpr uint32_t kWindow = 32, kUnit = 2, kClaim = 64;
   uint64_t first = 0;
@@ -8241,10 +8188,7 @@ struct PageSource final : engine::VictimSource {
   }
 };
 
-// A byte claim over overlapping windows. Only the last state of each
-// conversation has a copy. Keep two lanes active and let no transfers land
-// within the claim. The ledger must not price every tail again for each
-// state it takes. A plain VictimSource forces a full peek after each take.
+// The ledger must not price every tail again for each state it takes. A plain source forces a full peek a take.
 void testHostReclaimOfOverlappingWindows() {
   constexpr uint32_t kBlocks = 64, kTokens = kBlocks * KvCache::pageTokens, kExtent = 512;
   const auto run = [](uint32_t count, uint32_t window, uint32_t unit, bool fullPeeks) {
@@ -8292,8 +8236,7 @@ void testHostReclaimOfOverlappingWindows() {
       ledger.addSource(reference);
     else
       ledger.addSource(cache);
-    ledger.setReturning([&] { return cache.returning(); },
-                        [&](std::span<const uint64_t> ids) { return cache.returningFor(ids); });
+    test::tellReturning(ledger, cache);
     const ClaimSpec host{.cls = ClaimClass::Host};
     const Need need{.bytes = 5 * kExtent * 100};
     const auto before = cache.reachVisits();
@@ -8326,9 +8269,7 @@ void testHostReclaimOfOverlappingWindows() {
   require(visits < 1'500'000, "an overlapping window claim revisited the cache " + std::to_string(visits) + " times");
 }
 
-// A busy state writer ahead of the disk-only windows used to restart
-// both tail stages for each of the 64 KV writes. Keep four lanes active
-// and mix checkpoints, ordinary replies and replies already on disk.
+// The tail stages must not restart for each of the 64 KV writes.
 void testHostReclaimWithBusyWriters() {
   constexpr uint32_t kChains = 64, kBlocks = 64, kShared = 32, kStride = 16;
   test::TestKvTier tier(false, 300);
@@ -8357,8 +8298,8 @@ void testHostReclaimWithBusyWriters() {
       }
       if (at == kBlocks) {
         cache.noteReply(id, kBlocks - kStride);
-        cache.markReply(cache.checkpointState(point));
-        cache.keepReply(cache.checkpointState(point));
+        cache.markReply(cache.checkpointState(point), StateCache::Reply::Opportunistic);
+        cache.markReply(cache.checkpointState(point), StateCache::Reply::Kept);
       }
     }
     if (id <= kChains - 4)
@@ -8379,13 +8320,7 @@ void testHostReclaimWithBusyWriters() {
   cache.checkInvariants();
 }
 
-// A claim of many pages on a full persistent cache (the walk's cost test's shape at three times its size) counts
-// once for its unit, not once a page: the ledger peeks a few times however many pages it claims, as a take of the
-// cache's first phase takes reclaims up to the claim's lack within its unit's count, and the claim visits what it
-// frees. Taken a step at a time, a claim of 1,280 pages peeked 1,286 times and held an engine's tick 523 ms on the
-// 48 GB Mac. The ledger's order across sources is the same as a step at a time: a source of units of the same first
-// stage given after the cache is taken from only once the cache's first phase gives nothing, and given before it,
-// first, whichever way the cache takes.
+// Not once a page: a take of the first phase goes on up to the claim's lack. The order across sources stays.
 void testAClaimOfManyPagesCountsOnceForItsUnit() {
   constexpr uint32_t kWindow = 32, kUnit = 2, kScale = 3;
   struct Shape final {
@@ -8438,8 +8373,7 @@ void testAClaimOfManyPagesCountsOnceForItsUnit() {
     ledger.addSource(counted);
     if (pages && !pagesFirst)
       ledger.addSource(*pages);
-    ledger.setReturning([&shape] { return shape.cache.returning(); },
-                        [&shape](std::span<const uint64_t> ids) { return shape.cache.returningFor(ids); });
+    test::tellReturning(ledger, shape.cache);
     const engine::ClaimId id = ledger.open(test::kInServiceGrowth);
     const FreeResult freed = ledger.free(id, need, 0, engine::MemoryPressure::Normal);
     ledger.close(id);
@@ -8458,12 +8392,7 @@ void testAClaimOfManyPagesCountsOnceForItsUnit() {
     std::cout << "a claim of " << kClaim << " pages: " << counted.peeks << " peeks, " << counted.takes << " takes, "
               << visits << " visits\n";
   }
-  // A device need in place (memory the engine refused for pages of the need's form), the claim of the 48 GB Mac's
-  // 1,004-round tick: on a windowed cache with no SSD, each step a leaf, its steps go on by pages. And the same with a
-  // window of 1,024 pages on a cache whose spare is less than one step's most (2,051 pages, a window's units), as
-  // Inkling's on the 48 GB Mac: with one step's most as the margin of every step, each take stopped after a step, as
-  // the next one could free a window of units past the count, and the claim went round the ledger once a step (357
-  // peeks); each step past the first now takes a unit only if what that unit frees fits what is left of the count.
+  // In place its steps go on by pages; with a window wider than the spare, each by what is left of the count.
   for (const bool wide : {false, true}) {
     test::TestKvStorage storage{48'000, 100, 64};
     KvPool pool{storage, 4};
@@ -8485,8 +8414,7 @@ void testAClaimOfManyPagesCountsOnceForItsUnit() {
     CountingSource counted{cache};
     engine::MemoryLedger ledger;
     ledger.addSource(counted);
-    ledger.setReturning([&cache] { return cache.returning(); },
-                        [&cache](std::span<const uint64_t> ids) { return cache.returningFor(ids); });
+    test::tellReturning(ledger, cache);
     const engine::ClaimId id = ledger.open(test::kInServiceGrowth);
     const uint64_t from = cache.reachVisits();
     const FreeResult freed =
@@ -8504,13 +8432,7 @@ void testAClaimOfManyPagesCountsOnceForItsUnit() {
     cache.endRequest(3);
     cache.checkInvariants();
   }
-  // In place on the full persistent shape, with a point every 64 blocks and every 16 (four times the points, each
-  // copied to the SSD): a step's walk resumes past the phases a leaf's going leaves as they were (takeOldest), so a
-  // claim visits a bounded number a page, whatever the points. Walking each step from the head, it visited every
-  // point's tail release a step, 32K visits a step on the 48 GB Mac. The rc's 140 and 90 a page held the denser
-  // points to twice the sparser's; sparse history, which keeps windowed history too (Cache::writeWindowsAhead), asks
-  // at each step how the history it meets leaves, down its chain to the copy it spaces from: 184 and 1,028 a page,
-  // bounded at 256 and 1,280; its 1,280-page claim takes 3.2 and 13.5 ms on the M6 (1.7.5: cache those answers).
+  // A step resumes past the phases that a leaf's going leaves as they were, whatever the number of points.
   {
     std::array<uint64_t, 2> perPage{};
     for (const uint32_t stride : {64u, 16u}) {
@@ -8557,19 +8479,7 @@ void testAClaimOfManyPagesCountsOnceForItsUnit() {
   }
 }
 
-// A tail release's search costs a window a candidate, not a window of windows: three conversations of 3,100 blocks
-// with a state every 64 blocks, on a window of 32 pages (Inkling's 1,024 tokens) and of 128, with a temporary tier
-// and the states in RAM, and with a persistent one, the states copied and their RAM copies gone. (Sparse history
-// writes one history point in 256 pages, whose tail's units wait for their window parts: a window past 256 pages
-// would hold every unit so.) A claim of 1,280 pages in place
-// visits a bounded number a page it frees, and a device claim's count of what it reaches (its peeks) a window and
-// sparse history's reach (Cache::kSparseHistoryTokens of its chain, 128 blocks) a state at most, whatever the
-// window. Judging each block of a tail by the states within a window below it walked afresh
-// (unitPoints) cost a window of windows a candidate: at 1,024 pages, 21,114 visits a page and 20.6 million a peek
-// on the temporary shape, where this search visits 298 and 714K (the M6's Inkling ticks of 246 to 598 ms at the
-// memory wall, 40 to 133 million visits each). The same holds at the least spacing --cache-history-spacing takes
-// (Cache::kSparseHistoryFloorTokens, one history point in 128 pages here); at half of it the temporary tier with
-// a window of 128 freed 184 pages of the claim at 40,569 visits a page, and with every point written 56 to 120.
+// Visits a page are bounded whatever the window, on a temporary tier and on a persistent one.
 void testATailSearchCostsItsWindow() {
   constexpr uint32_t kUnit = 2, kChain = 3'100, kStride = 64, kClaim = 1280;
   for (const uint32_t spacing : {engine::Cache::kSparseHistoryTokens, engine::Cache::kSparseHistoryFloorTokens})
@@ -8618,8 +8528,7 @@ void testATailSearchCostsItsWindow() {
       CountingSource source{cache};
       engine::MemoryLedger ledger;
       ledger.addSource(source);
-      ledger.setReturning([&cache] { return cache.returning(); },
-                          [&cache](std::span<const uint64_t> ids) { return cache.returningFor(ids); });
+      test::tellReturning(ledger, cache);
       const engine::ClaimId id = ledger.open(test::kInServiceGrowth);
       from = cache.reachVisits();
       const FreeResult freed =
@@ -8687,11 +8596,7 @@ void testAFullQuotaGivesUpUnneededWindowPartsFirst() {
   cache.checkInvariants();
 }
 
-// A persistent tier's durable point is history only once the point below it has landed whole, at each point of that
-// point's copy, so that a crash always leaves a point a restart takes back. A head at page 2, a Durable point at page
-// 4, the next point at page 8: (0) in RAM alone; (1) its state's write in flight; (2) its state landed; (3) its four
-// pages' copies in flight; (4) two of them landed; (5) all landed. The point at page 4 stays a point until the one
-// at page 8 has landed whole.
+// At each step of the next point's copy, so that a crash always leaves a point a restart takes back.
 void testADurablePointIsHistoryOnlyOnceTheNextHasLandedWhole() {
   std::string failures;
   for (uint32_t point = 0; point <= 5; ++point) {
@@ -8754,10 +8659,7 @@ void testADurablePointIsHistoryOnlyOnceTheNextHasLandedWhole() {
   require(failures.empty(), failures);
 }
 
-// With no SSD cache, two conversations that take turns in a full pool of 12 pages, each needing a page the other
-// holds. A page need takes the other's leaf and the state on it, and no history state: on a layout without windows
-// a history state holds no page, so taking it frees nothing the need lacks and costs its conversation the state it
-// falls back to. Each turn then resumes at the state nearest below the tip it lost.
+// On a layout without windows it would cost the conversation the state it falls back to for nothing.
 void testAPageNeedTakesNoHistoryThatHoldsNoPage() {
   test::TestKvStorage storage{16, 100, 1};
   KvPool pool{storage, 4};
@@ -8808,11 +8710,7 @@ void testAPageNeedTakesNoHistoryThatHoldsNoPage() {
   cache.checkInvariants();
 }
 
-// With no SSD cache, a conversation whose second turn renders the first reply otherwise, in a full pool of 5 pages.
-// The second turn holds its prompt's state in use, as the engine does; the first reply's end state is then history,
-// the newest state no request uses, and it sits on a leaf: the pool's one page no request holds. The second turn's
-// next page takes that leaf with the state on it, as the ledger counts it, rather than be refused with the page in
-// memory.
+// That leaf holds the only page no request holds.
 void testAPageNeedTakesTheLeafUnderHistoryThatHoldsNoPage() {
   test::TestKvStorage storage{16, 100, 1};
   KvPool pool{storage, 4};
@@ -8893,11 +8791,7 @@ private:
   bool disk_;
 };
 
-// A full quota of 168 B, shared by the KV copies (100 B a slot) and the states' (18 B each), holds the copy of a
-// chain a queued request restores and a conversation's state, on the SSD alone, whose leaf waits for a copy. Another
-// state's write is in flight. A request's page reaches that leaf: making room for its copy gives up the state the
-// leaf was kept for and still finds no slot. Nothing needs the leaf any more, so it goes now and the request has its
-// page, rather than wait for a write that frees nothing it lacks.
+// Making room for its copy gives up the state the leaf was kept for and still finds no slot.
 void testALeafWhoseStateLeftMakingRoomForItsCopyGoesNow() {
   test::TestKvTier tier;
   auto budget = std::make_shared<model::DiskBudget>(168);
@@ -8943,10 +8837,52 @@ void testALeafWhoseStateLeftMakingRoomForItsCopyGoesNow() {
   cache.checkInvariants();
 }
 
-// A host claim for an extent's bytes, which waits for no landing, beside a demotion in flight whose page would
-// complete an extent with 3 of the 7 free pages: its take frees a page of a conversation and releases an extent. The
-// ledger never counted that landing for the host, so the release counts in full and the claim takes nothing more:
-// one extent leaves, and the other conversations stay cached.
+// A write ahead whose room takes the older point and the window unit held for it writes the block next, its base part
+// alone, and the block above it not before it.
+void testALeafWhoseUnitLeftMakingRoomForItsCopyIsWrittenWithoutIt() {
+  test::TestKvTier tier(false, 200);
+  tier.transferLimit = 16;
+  const auto budget = std::make_shared<model::DiskBudget>(1 << 20);
+  tier.budget = budget;
+  Windowed windowed(&tier);
+  engine::Cache &cache = windowed.cache;
+  const auto settle = [&] {
+    tier.complete();
+    static_cast<void>(cache.pollTransfers());
+    return tier.writes.size();
+  };
+  const auto writeAhead = [&](uint64_t bytes) {
+    VictimQuery query = test::query({.cls = ClaimClass::Start, .timing = NeedTiming::Immediate}, {.bytes = bytes});
+    query.lackingBytes = bytes;
+    cache.writeAhead(query);
+    return settle();
+  };
+  const std::vector<uint32_t> prompt = Windowed::prompt(4400, 5);
+  cache.beginRequest(1);
+  windowed.run(1, prompt, 5);
+  for (const uint32_t pages : {2, 5})
+    cache.publishCompositeState(cache.blockAt(1, pages * KvCache::pageTokens), std::make_shared<QuotaState>(budget, false),
+                                false, 1);
+  cache.endRequest(1);
+  for (int point = 0; point < 2; ++point) {
+    require(test::stateStep(cache).gave(), "fixture: a point did not leave memory");
+    settle();
+  }
+  // The newer point's tail leaves with its units; then the quota takes one more base part.
+  const size_t writes = writeAhead(2 * 300);
+  budget->setLimitBytes(budget->usedBytes() + 100 + 299);
+  // Computed again, the second block is younger than the point on it.
+  cache.beginRequest(2);
+  windowed.run(2, prompt, 2);
+  cache.endRequest(2);
+  require(writeAhead(200) == writes + 1 && !cache.snapshot().window->windowUnits,
+          "a block whose unit left making room for its copy was written with it, or let one above it go");
+  require(writeAhead(100) == writes + 2 && tier.writes.back().parts == kv::componentBit(kv::Component::Base),
+          "the block was not written without its unit");
+  cache.checkInvariants();
+}
+
+// The host was never credited that landing, so one extent meets its claim.
 void testAReleaseCountsAgainstNoLandingTheClaimWasNotCredited() {
   test::TestKvTier tier;
   tier.capacity = 8;
@@ -8992,11 +8928,7 @@ void testAReleaseCountsAgainstNoLandingTheClaimWasNotCredited() {
   cache.checkInvariants();
 }
 
-// A start's claim for bytes keeps its free Full pages to take them in place (Need::keptPages, Cache::growthNeed): the
-// pages its take's demotions land complete an extent the claim gets only past those pages, as its count says. A
-// conversation of 5 pages whose state is on the SSD, its leaves leaving through demotions, beside 7 free pages: the
-// landing the claim is credited is an extent's worth of pages landing, not one page beside the 7 (take restore seed
-// 3001019: a landing beside the 7 kept pages credited 400 B where the count gave 80).
+// The claim gets a landing extent only past the free pages it keeps (Need::keptPages).
 void testALandingBesideTheKeptPagesCreditsNothing() {
   test::TestKvTier tier;
   tier.capacity = 8;
@@ -9032,11 +8964,7 @@ void testALandingBesideTheKeptPagesCreditsNothing() {
   cache.checkInvariants();
 }
 
-// What leaves at no loss goes before what is lost, in every mode: a state in RAM the SSD holds a copy of goes before an
-// older one whose leaving loses it, here one the tier cannot write. Three conversations: the first's state written to
-// the SSD and published again in RAM after the second's state, which has no copy and cannot have one; the third's
-// newest, the resume point. Whether the file takes writes or not, a claim for a state's buffer takes the first's RAM
-// copy, its SSD copy staying, and keeps the second's state.
+// Of two states, the one the SSD holds goes before the older one that cannot be written.
 void testWhatLeavesAtNoLossGoesFirstWhereNothingIsWritten() {
   for (const bool writable : {false, true}) {
     test::TestKvTier tier;
@@ -9076,10 +9004,7 @@ void testWhatLeavesAtNoLossGoesFirstWhereNothingIsWritten() {
 // At the memory wall a Full shortfall takes dead leaves first, keeping the states a resume needs.
 void testFullShortfallsAtTheWallTakeDeadLeavesFirst() {
   {
-    // Two states' chains of two blocks, each block in a tail, and a dead
-    // chain of sixteen run two blocks a command, whose lane holds the units
-    // of four blocks at most: 36 pages, and an extent's more, the budget;
-    // twelve pages free once its units go.
+    // 36 pages in use, an extent more the budget, and twelve free once the dead chain's units go.
     Windowed windowed;
     windowed.storage.budgetPages = 2 * 2 * Windowed::kBlockPages + 16 + 4 * Windowed::kUnitPages + 4;
     engine::Cache &cache = windowed.cache;
@@ -9121,9 +9046,9 @@ void testRestoresReturnNothing() {
   auto control = std::make_shared<TransferControl>();
   control->ready = true;
   fixture.cache.publishCompositeState(fixture.blocks[3], std::make_shared<TieredState>(control), false);
-  require(reclaimStateBytes(fixture.cache) == 100 && fixture.cache.pollTransfers() &&
-              test::evictStep(fixture.cache).gave(),
-          "the leaf was not demoted");
+  require(reclaimStateBytes(fixture.cache) == 100 && fixture.cache.returning().transfers == 1 &&
+              fixture.cache.pollTransfers() && test::evictStep(fixture.cache).gave(),
+          "a state's write in flight was no transfer, or the leaf was not demoted");
   const Returning demoting = fixture.cache.returning();
   require(demoting.transfers == 1 && demoting.landingPages[static_cast<size_t>(kv::PageForm::Full)] == 1 &&
               !demoting.owedPages[static_cast<size_t>(kv::PageForm::Full)],
@@ -9230,9 +9155,6 @@ void testReturningSplitsLandingAndOwed() {
   spill.start(1, Spilling::prompt(1000, 8), 8);
   spill.start(2, Spilling::prompt(5000, 4), 4);
   require(spill.cache.writeThrough() == 2, "the first copies were not written");
-  // Request 1's dense page and its second, past the dense history: the
-  // second spills once it lands. Pages 2 to 6 spill once copied, the last
-  // stays in its window; request 2's pages 1 and 2 spill once copied.
   constexpr auto full = static_cast<size_t>(kv::PageForm::Full);
   const Returning all = spill.cache.returning();
   const Returning first = spill.cache.returningFor(std::vector<uint64_t>{1});
@@ -9340,9 +9262,7 @@ void testResumePointAndWantedChainsAreCertainReuse() {
                 " was not offered the resume point and the wanted chain's state");
   require(offered({.cls = ClaimClass::Host}, {.stateBuffers = 1}).first == 1,
           "the host's pass for its margin alone was offered certain reuse");
-  // Growth leaves them: a page need's units free prompt 2's pages alone,
-  // its state and then its leaves, and a device need's units every extent
-  // but theirs.
+  // They free prompt 2's pages alone, and every extent but theirs.
   require(offered({.cls = ClaimClass::Growth}, {.stateBuffers = 1}).first == 1 &&
               offered({.cls = ClaimClass::Growth}, {.pages = 1}).second == 2,
           "growth was offered certain reuse, or not the rest");
@@ -9358,6 +9278,34 @@ void testResumePointAndWantedChainsAreCertainReuse() {
   cache.setWantedChains({});
   require(offered({.cls = ClaimClass::Growth}, {.stateBuffers = 1}).first == 1,
           "a chain no request waits for any more stayed of certain reuse");
+}
+
+// A wanted chain that lost its last block is wanted no more: its rest is counted as it is taken.
+void testAWantedChainEndsWithItsLastBlock() {
+  constexpr uint32_t page = KvCache::pageTokens;
+  test::TestKvStorage storage{16, 100, 1};
+  KvPool pool{storage, 16};
+  engine::Cache cache(pool, nullptr, nullptr);
+  std::vector<uint32_t> prompt(4 * page + 1);
+  std::iota(prompt.begin(), prompt.end(), 1000);
+  cache.beginRequest(1);
+  require(admitTokens(cache, 1, prompt.size()).granted(), "the prompt's pages were denied");
+  for (const uint32_t tokens : {2 * page, 4 * page}) {
+    cache.publishCommittedBlocks(1, prompt, tokens, {});
+    cache.publishCompositeState(cache.blockAt(1, tokens), std::make_shared<TestState>(100), false);
+  }
+  cache.endRequest(1);
+  cache.setWantedChains({cache.probe(prompt, {}).restoredChain()});
+  const ClaimSpec optional{
+      .cls = ClaimClass::Optional, .requestId = 2, .timing = NeedTiming::Immediate, .laneNeeds = true};
+  const Need need{.hostRefused = true, .pages = 3};
+  require(!cache.peek(test::query(optional, need), nullptr), "optional work was offered a wanted chain");
+  const uint32_t free = pool.freePageCount(kv::PageForm::Full);
+  while (pool.freePageCount(kv::PageForm::Full) == free)
+    require(test::evictStep(cache).gave(), "in-service work did not take the chain's last block");
+  const std::optional<engine::Victim> rest = cache.peek(test::query(optional, need), nullptr);
+  require(rest && rest->pages == 3 && test::freeFromCache(cache, optional, need).pages == 3,
+          "the rest of the chain was not counted as it was taken");
 }
 
 // Units in use come only to a claim with reach InUse, after everything else.
@@ -9410,13 +9358,7 @@ void testBurstReclaimTakesWholeExtentsOncePerNeed() {
   cache.checkInvariants();
 }
 
-// A lane's growth (Cache::growthNeed), as placement weighs it, takes the
-// free pages first and the rest in whole extents, and the walk for it keeps
-// those pages, as the claims that grow the lane keep them: beside a
-// conversation cached on one and a half extents, the walk finds only the
-// extent the conversation's leaves empty. Counted as free and again as
-// room, the free pages let the walk release the half-used extent too, and a
-// lane placed on that failed at its last extent.
+// Counted as free and again as room, they would place a lane that fails at its last extent.
 void testGrowthNeedKeepsTheFreePagesItTakes() {
   test::TestKvStorage storage{64, 100, 4};
   KvPool pool{storage, 0};
@@ -9474,14 +9416,8 @@ void testDeviceNeedReachesTheLeavesPastTheStates() {
   cache.checkInvariants();
 }
 
-// A lone request's KV growth that needs the extents of every idle chain but the resume point's, while
-// each chain's states need writes and one write holds the write slot: the claim's own first write,
-// or with `inFlight` the write of a claim before it. The walk takes each
-// state behind that write as a unit that lands later, the ordinary ones at the chains' leaves (with
-// `inUse` held in use) and with `checkpoints` the checkpoints on the chains' second blocks, and the
-// newer states of its phase follow it, so the walk reaches every chain's pages and the claim waits
-// instead of being short. The writes land one at a time, each releasing its chain's extent to the
-// claims that follow.
+// Every idle chain's state needs the one write slot, taken by the claim's first write or with `inFlight` by an earlier
+// one. Each counts as landing later, so the claim waits instead of being short.
 void growPastAStateWrite(bool checkpoints, bool inUse, bool inFlight) {
   const std::string label = std::string(checkpoints ? "checkpoints" : "leaf states") + (inUse ? " in use" : "") +
                             (inFlight ? ", write in flight: " : ": ");
@@ -9598,9 +9534,6 @@ void testDeviceNeedPassesOverLeavesOfFormsOutOfReach() {
   spill.cache.endRequest(3);
 }
 
-// A request short of a page waits for the one on its way back rather than demote more, and so does
-// one ranked below a claim that takes that page first: it waits as that hold ends
-// (MemoryLedger::free), taking nothing.
 void testARefusedRequestWaitsForThePageOnItsWayBack() {
   test::TestKvStorage storage{24, 100, 1};
   KvPool pool{storage, 16};
@@ -9626,8 +9559,7 @@ void testARefusedRequestWaitsForThePageOnItsWayBack() {
   for (const bool heldAbove : {false, true}) {
     engine::MemoryLedger ledger;
     ledger.addSource(cache);
-    ledger.setReturning([&cache] { return cache.returning(); },
-                        [&cache](std::span<const uint64_t> requestIds) { return cache.returningFor(requestIds); });
+    test::tellReturning(ledger, cache);
     if (heldAbove) {
       const engine::ClaimId above = ledger.open({.cls = ClaimClass::InService, .requestId = 3, .rank = {.priority = 2}});
       require(ledger.free(above, {.pages = 1}, 0, MemoryPressure::Normal).outcome == FreeOutcome::Pending,
@@ -9644,14 +9576,7 @@ void testARefusedRequestWaitsForThePageOnItsWayBack() {
   cache.endRequest(2);
 }
 
-// A state that needs a write frees now while no write holds the staging buffer, which its write
-// copies it into: claims that cannot wait take it as claims that can do, starting the write. While
-// that write is in flight the next such state is offered in its place marked later: a claim that
-// cannot wait passes over it to the newer states, and one that can waits for it, holding them back.
-// A leaf that needs a demotion is offered in its place marked later too.
-// The staging buffer writes one state at a time, so a state need counts one state that needs a write as freeing
-// now, not every one: a claim of two buffers that two such states would give is short before it starts a write
-// it cannot use.
+// It writes one state at a time: the first counts as freeing now, the next as landing later.
 void testAStateNeedCountsTheStagingBufferOnce() {
   CacheFixture fixture;
   auto control = std::make_shared<TransferControl>();
@@ -9698,11 +9623,7 @@ void testImmediateWalksOfferWhatLandsLaterInItsPlace() {
     return left.key == right.key && left.write == right.write && left.later == right.later &&
            left.stateBuffers == right.stateBuffers && left.pages == right.pages;
   };
-  // History that leaves with no write leads, oldest first: the point 64
-  // tokens past the one sparse history writes, and the state the tier takes
-  // no write of. Then that point, the first that needs a write, frees now
-  // through the idle staging buffer; a claim that can wait is offered the
-  // same.
+  // First history that leaves unwritten, oldest first, then the point the staging buffer writes.
   for (const ClaimClass cls : {ClaimClass::InService, ClaimClass::Growth}) {
     const std::vector<engine::Victim> atOnce = unitsOf(cls, NeedTiming::Immediate);
     require(atOnce.size() >= 3 && blockOf(atOnce[0]) == fixture.blocks[1] && !atOnce[0].write &&
@@ -9729,9 +9650,7 @@ void testImmediateWalksOfferWhatLandsLaterInItsPlace() {
   static_cast<void>(fixture.cache.pollTransfers());
   fixture.cache.checkInvariants();
 
-  // The leaf a state on disk restores through, without a copy while the
-  // tier takes writes: the unit of its demotion, which the tier and the
-  // quota have room for, frees its page as the copy lands.
+  // A state on disk needs the leaf, which has no copy: its demotion frees the page as it lands.
   test::TestKvTier tier;
   CacheFixture kv(&tier, false, std::make_shared<model::DiskBudget>(1000));
   auto written = std::make_shared<TransferControl>();
@@ -9792,10 +9711,7 @@ void testImmediateDeviceWalkPassesOverWhatAWriteFrees() {
   cache.checkInvariants();
 }
 
-// A device need's walk offers the state the idle staging buffer writes as a unit of its own, after
-// what frees with no write: it frees now, and a claim that cannot wait takes it, starting the
-// write. While that write is in flight the walk offers no such unit, and the next state that needs
-// a write is among what frees as writes land.
+// It frees now, so a claim that cannot wait takes it too; while that write is in flight there is none.
 void testDeviceWalkOffersTheStagedWriteAsAUnit() {
   CacheFixture fixture;
   auto control = std::make_shared<TransferControl>();
@@ -9832,9 +9748,7 @@ void testDeviceWalkOffersTheStagedWriteAsAUnit() {
   fixture.cache.checkInvariants();
 }
 
-// Caches a conversation of `pages` pages through a finished request, with
-// an ordinary state on its last block when one is given; returns that
-// block.
+// Returns the last block, with an ordinary state on it when one is given.
 uint64_t cacheConversation(engine::Cache &cache, uint64_t id, uint32_t pages,
                            std::shared_ptr<const CompositeState> state = nullptr) {
   std::vector<uint32_t> prompt(pages * KvCache::pageTokens + 1);
@@ -9849,11 +9763,7 @@ uint64_t cacheConversation(engine::Cache &cache, uint64_t id, uint32_t pages,
   return last;
 }
 
-// Counting what a reclaim frees costs as much in a cache of many conversations as in one of few: every phase of a
-// page need and a device need, of what is in use too, beside states that need a write, a state in use and a waiting
-// request's chain, looks at the same blocks, states and request pages (Cache::reachVisits) and gives the same units.
-// So does it in a windowed cache, beside a running request's window, and in a spilling one (the Extent unit), where a
-// page need counts the other forms' empty extents first.
+// In a plain, a windowed and a spilling cache, beside states in use, unwritten states and a wanted chain.
 void testReclaimCountsDoNotGrowWithTheCache() {
   enum class Kind { Plain, Windowed, Spilling };
   const auto count = [](uint32_t conversations, Kind kind) {
@@ -9906,12 +9816,7 @@ void testReclaimCountsDoNotGrowWithTheCache() {
   }
 }
 
-// A take costs the leaves it tries, not the cache. In a cache of many conversations as in one of few, with a state
-// in use and a waiting request's chain, claims through the ledger are each given as many leaves (Cache::leafVisits)
-// and free the same: of a page and of an extent's bytes beside states that need a write, which go before their
-// leaves; once the states are on the SSD, of a page, in a page scan and not, that cannot wait for a write, beside a
-// newer copied chain and older chains without a copy; then beside a newer chain no state needs; and as the leaves
-// are demoted and the transfers land.
+// The same claims try as many leaves in a cache of many conversations as in one of few.
 void testTakesDoNotGrowWithTheCache() {
   struct Take final {
     uint64_t leaves = 0;
@@ -10005,9 +9910,7 @@ void testLeafFollowsTheUseOfAStateBelowIt() {
   cache.checkInvariants();
 }
 
-// The pages a need's units count at most (peek), and those its takes free,
-// of the need's form, now or as the demotions they start land, taken one at
-// a time until one takes nothing.
+// Counted by peek, and freed by takes until one takes nothing.
 std::pair<uint32_t, uint32_t> countAndTakePages(engine::Cache &cache, KvPool &pool, const VictimQuery &query) {
   uint32_t counted = 0;
   for (std::optional<engine::Victim> victim = cache.peek(query, nullptr); victim;
@@ -10044,10 +9947,7 @@ void testPageWalkOffersEachDeadLeafOnce() {
           "the walk counted " + std::to_string(counted) + " pages, taking its units freed " + std::to_string(freed));
 }
 
-// A need the engine's limit refused is a device need: each take releases whole extents, gives up a state or, for
-// the pages it was refused in place, keeps a page of their form free for its attempt, which takes it there rather
-// than allocate again an extent a take released (MemoryLedger's Need; since 1.6.1 the count promised that, while the
-// take released those extents).
+// In place, a take keeps the page it frees for the attempt instead of releasing its extent.
 void testEngineRefusedPageNeedIsADeviceNeed() {
   test::TestKvStorage storage{16, 100, 1};
   KvPool pool{storage, 16};
@@ -10150,11 +10050,7 @@ FreeResult claimBytes(engine::MemoryLedger &ledger, uint64_t bytes) {
   return freed;
 }
 
-// A claim that can wait takes the units in the one order: the cache that frees now, a pool that
-// costs only its rebuild, then the cache that needs a write, and the store after them. A newer
-// copied leaf meets an extent's need while an older leaf a state on the SSD needs, without a copy,
-// stays; the next need takes the arena, still without a write, and the one after demotes the older
-// leaf and leaves the store.
+// What frees now, then a pool that costs its rebuild, then what needs a write, then the store.
 void testClaimTakesCopiedCacheThenRebuiltPoolsThenWrites() {
   test::TestKvStorage storage{8, 100, 1};
   KvPool pool{storage, 1};
@@ -10192,9 +10088,7 @@ void testClaimTakesCopiedCacheThenRebuiltPoolsThenWrites() {
   cache.checkInvariants();
 }
 
-// A claim that can wait stops at the cache's writes while one waits for the tier, though the
-// writes in flight are its own: a leaf whose demotions fill the tier leaves the store in place,
-// and the claim waits for them to land.
+// The claim waits for its own writes to land.
 void testOwnDemotionsHoldBackTheStore() {
   test::TestKvStorage storage{24, 100, 8};
   KvPool pool{storage, 1};
@@ -10210,8 +10104,7 @@ void testOwnDemotionsHoldBackTheStore() {
   UnitPool store(false, 800);
   engine::MemoryLedger ledger;
   ledger.addSource(cache);
-  ledger.setReturning([&cache] { return cache.returning(); },
-                      [&cache](std::span<const uint64_t> requestIds) { return cache.returningFor(requestIds); });
+  test::tellReturning(ledger, cache);
   static_cast<void>(ledger.addPool(store));
   const FreeResult freed = claimBytes(ledger, 800);
   require(freed.outcome == FreeOutcome::Pending && tier.demotions == tier.transferLimit && store.units &&
@@ -10247,11 +10140,7 @@ void testDemotionsStopWhereTheyCompleteAnExtent() {
   cache.checkInvariants();
 }
 
-// A claim that can wait counts the extent a landing page completes beside the free pages as landing;
-// a release of those free pages now is not counted again, since the landing then completes none. A
-// leaf's demotion lands beside three free pages; a request then holds them, and a dead page beside
-// three new free pages completes an extent now: a claim of two extents takes that extent and the
-// store, not that extent alone.
+// A release now of the free pages beside a landing cancels it: the claim takes the extent and the store.
 void testAReleaseOfWhatALandingCompletesCountsOnce() {
   test::TestKvStorage storage{16, 100, 4};
   KvPool pool{storage, 1};
@@ -10267,8 +10156,7 @@ void testAReleaseOfWhatALandingCompletesCountsOnce() {
   UnitPool store(false, 400);
   engine::MemoryLedger ledger;
   ledger.addSource(cache);
-  ledger.setReturning([&cache] { return cache.returning(); },
-                      [&cache](std::span<const uint64_t> requestIds) { return cache.returningFor(requestIds); });
+  test::tellReturning(ledger, cache);
   static_cast<void>(ledger.addPool(store));
   require(claimBytes(ledger, 100).laterBytes == 400 && store.units, "the leaf's demotion did not complete an extent");
   cache.beginRequest(2);
@@ -10282,10 +10170,7 @@ void testAReleaseOfWhatALandingCompletesCountsOnce() {
   cache.checkInvariants();
 }
 
-// A claim that can wait counts the landing a take of its first unit lets free. A leaf's demotion
-// lands beside three free pages; a state then published in RAM on the leaf keeps its page as it
-// lands, so the landing completes nothing. Taking that state, with no write, lets it complete the
-// extent, which the take credits: the unit offered for the state counts that extent.
+// A state on the leaf keeps its page as the demotion lands; the unit that takes the state counts the extent.
 void testATakeCountsTheLandingItLetsFree() {
   test::TestKvStorage storage{16, 100, 4};
   KvPool pool{storage, 1};
@@ -10318,14 +10203,7 @@ void testATakeCountsTheLandingItLetsFree() {
   cache.checkInvariants();
 }
 
-// A release nets the landing an earlier take of its claim was credited (take plain seed 1226654). A
-// demotion lands beside two free pages, completing nothing, and a deep conversation's chain stays
-// for its state on the SSD, which a reclaim that cannot wait does not let go. A claim of two extents
-// that can wait takes the later unit first: making room for the leaf's copy gives the state up, and
-// its chain goes, until the free pages and the landing complete an extent, credited later. Its
-// first block left, the unit that frees now counts the extent its release empties, which takes the
-// free pages the landing was to complete an extent with: that take nets the landing and reports
-// nothing new, and the claim, credited all it freed, waits; no unit repeats.
+// The release takes free pages that the credited landing needed: it reports nothing new and the claim waits.
 void testAReleaseNetsTheLandingAnEarlierTakeCredited() {
   test::TestKvStorage storage{20, 100, 4};
   KvPool pool{storage, 1};
@@ -10374,13 +10252,7 @@ void testAReleaseNetsTheLandingAnEarlierTakeCredited() {
   cache.checkInvariants();
 }
 
-// A device need in place takes past its first step no landing its count left to the ledger (take plain seed 644947).
-// Two demotions land beside six free Full pages of four extents, completing an extent past the runway: the count
-// leaves that extent to the ledger's count of what lands, and counts 400 bytes for the release of the free pages and
-// five Full leaves. The claim lacks Index pages and 1,200 bytes. Its first step evicts two leaves and releases an
-// extent, which takes the free pages the landing was to complete an extent with; its next steps evict Full leaves
-// before the Index ones. A step past the first that credited the landing those leaves' pages complete again gave
-// 400 more later: 800 against the unit's 400. Such steps keep every page they free.
+// Past its first step it keeps every page it frees, or it would credit a landing twice.
 void testAnInPlaceTakeCreditsNoLandingPastItsFirstStep() {
   Spilling spill;
   auto control = std::make_shared<TransferControl>();
@@ -10433,9 +10305,7 @@ void testAnInPlaceTakeCreditsNoLandingPastItsFirstStep() {
   spill.cache.checkInvariants();
 }
 
-// An immediate exchange for two pages beside one unrelated page that may go
-// and a chain at each point; with `writesAhead`, beside the idle chain with
-// no copy alone (Point::Cold), and on to what the cache then writes for it.
+// Two pages lacking, beside one unrelated page and a chain at each point.
 void exchangesBesideAPoint(bool writesAhead) {
   enum class Point { Cold, Read, Writing, Closed, Copied, Staged };
   for (const Point point : {Point::Cold, Point::Read, Point::Writing, Point::Closed, Point::Copied, Point::Staged}) {
@@ -10508,9 +10378,7 @@ void exchangesBesideAPoint(bool writesAhead) {
     }
     if (!writesAhead)
       continue;
-    // The idle chain's leaf is written for the exchange, which takes nothing
-    // meanwhile; as the copy lands its page pays, and the next turn still
-    // finds the whole prefix.
+    // The exchange takes nothing meanwhile; the next turn finds its whole prefix.
     const uint32_t demotions = tier.demotions;
     ledger.writeAhead(spec, need, need.bytes - offer, MemoryPressure::Warning);
     require(tier.demotions == demotions + 1 && cache.snapshot().pool.pagesPrefix == before.pool.pagesPrefix,
@@ -10528,19 +10396,14 @@ void exchangesBesideAPoint(bool writesAhead) {
   }
 }
 
-// One unrelated page may go. A claim for two must leave it alone when
-// the other pages lead to a point somebody reads, writes or will write, and
-// when they have no copy.
+// The other pages lead to a point that somebody reads, writes or will write, or have no copy.
 void testAnImmediateExchangeKeepsTheAncestorsOfABusyPoint() { exchangesBesideAPoint(false); }
 
 // An idle chain with no copy pays once it is written, its leaf's copy
 // starting for the exchange that lacked it (Cache::writeAhead).
 void testAnExchangeHasTheIdleChainItLacksWritten() { exchangesBesideAPoint(true); }
 
-// A leaf a disk subtree depends on, which a tier that takes no writes lets go with that subtree, goes
-// while a state's write is in flight elsewhere, as the count reaches its page; it stays while the state
-// being written lies in that subtree, until that write lands (take-used tight seed 60576: a claim waited
-// for a write it did not need, and took a state in use for nothing).
+// It stays only while the state being written lies in its own subtree.
 void testADiskSubtreeGoesBesideAStateWriteElsewhere() {
   for (const bool inside : {false, true}) {
     test::TestKvTier tier;
@@ -10582,11 +10445,7 @@ void testADiskSubtreeGoesBesideAStateWriteElsewhere() {
   }
 }
 
-// A demotion frees its page as it lands only once nothing in RAM holds its block: one started before
-// its child's demotion lands with its child still resident, so no claim counts its page as landing
-// (take-used forked seed 66773: a phase that frees with no write counted an extent that only a later
-// reclaim frees). A leaf's demotion starts; a request then extends the chain past it, and the new
-// leaf, below which a state was written, is demoted too.
+// Its child is still resident when it lands.
 void testADemotionStartedBeforeItsChildsCountsNoLanding() {
   test::TestKvTier tier;
   tier.transferLimit = 64;
@@ -10630,12 +10489,7 @@ void testADemotionStartedBeforeItsChildsCountsNoLanding() {
   fixture.cache.checkInvariants();
 }
 
-// A take whose write makes room at a full quota may give up a point on the SSD; a point that and another
-// conversation's point superseded together is history then, and the same take releases it with no write. No count
-// foresees what the quota gives up, so the units that release frees count with the quota's (Cache::
-// unitsFreedElsewhere), as those of the state given up do (take-used forked seed 21777). Three conversations part
-// at a point on the SSD whose units a running lane passed: one on the SSD wholly, the oldest point; one the lane
-// runs on, its point on the SSD; and one apart whose leaves' demotions find the quota full.
+// The take that writes makes the quota give up a point, which turns another into history that it then releases.
 void testAPointTheQuotaLeftHistoryCountsWithTheQuota() {
   test::TestKvTier tier(false, 200);
   tier.capacity = 64;
@@ -10688,12 +10542,10 @@ void testAPointTheQuotaLeftHistoryCountsWithTheQuota() {
   CacheLookup lookup = cache.lookup(running, {});
   require(admitRestore(cache, 2, lookup).granted(), "fixture: the lane did not take the shared pages");
   lookup = {};
-  for (uint32_t pages = 1; pages <= 4; ++pages) {
-    static_cast<void>(cache.cutPageTable(2));
-    require(admitTokens(cache, 2, pages * KvCache::pageTokens + 1).granted(), "fixture: the lane was refused");
+  require(admitTokens(cache, 2, running.size()).granted(), "fixture: the lane was refused");
+  for (const uint32_t pages : {2, 4}) {
     cache.publishCommittedBlocks(2, running, pages * KvCache::pageTokens, {});
-    if (pages == 2 || pages == 4)
-      toDisk(cache.blockAt(2, pages * KvCache::pageTokens), 2);
+    toDisk(cache.blockAt(2, pages * KvCache::pageTokens), 2);
   }
   const uint64_t point = cache.blockAt(2, 2 * KvCache::pageTokens);
   // A conversation apart, its point's tail written and dropped, its first blocks without copies.
@@ -10714,6 +10566,8 @@ void testAPointTheQuotaLeftHistoryCountsWithTheQuota() {
   writeAndDrop(2, lanes);
   // A state in RAM on the lane's chain, newer than those leaves, that waits for a write.
   cache.publishCompositeState(cache.blockAt(2, 3 * KvCache::pageTokens), std::make_shared<TestState>(100), false, 2);
+  // Only now does the lane let the units its window passed go.
+  static_cast<void>(cache.cutPageTable(2));
   static_cast<void>(cache.releaseEmptyExtents(false));
   budget->setLimitBytes(budget->usedBytes());
   // A request holds free pages, so that a demotion's landing beside the one left completes no extent.
@@ -10773,9 +10627,6 @@ void testGrowthCountsNoPageInTransfer() {
           "growth took the dead leaf for a unit only copies in flight could fund");
 }
 
-// Growth takes nothing when what the cache frees now cannot fund its unit: a state whose write
-// waits for the one in flight counts for nothing, so the dead chain beside it stays (one of its two
-// extents would go, the other is the runway growth keeps).
 void testGrowthCountsNoStateThatWaitsForAWrite() {
   test::TestKvStorage storage{8, 100, 1};
   KvPool pool{storage, 1};
@@ -10791,7 +10642,7 @@ void testGrowthCountsNoStateThatWaitsForAWrite() {
   static_cast<void>(cache.releaseEmptyExtents(false));
   engine::MemoryLedger ledger;
   ledger.addSource(cache);
-  ledger.setBufferBytes([&control](uint32_t states, bool, bool) { return control->poolBytes(states); });
+  tellBuffers(ledger, *control);
   const engine::ClaimId claim = ledger.open({.cls = ClaimClass::Growth, .timing = NeedTiming::Immediate});
   const FreeResult freed = ledger.free(claim, {.bytes = 200}, 0, MemoryPressure::Normal);
   ledger.close(claim);
@@ -10799,9 +10650,90 @@ void testGrowthCountsNoStateThatWaitsForAWrite() {
           "growth took the dead leaf for a unit only a state's write could fund");
 }
 
-// The state the idle staging buffer writes lets go of the copied blocks of its chain as it leaves
-// RAM: the walk counts them with it, and growth that cannot wait takes the state, starting its
-// write, then those blocks, with no demotion.
+// Without the staging buffer a state is written from its own buffers: they and its chain free once the write lands,
+// and no claim that cannot wait is promised them before.
+void testAStateWrittenInPlaceFreesOnceItsWriteLands() {
+  CacheFixture fixture;
+  auto control = std::make_shared<TransferControl>();
+  control->staging = false;
+  fixture.cache.publishCompositeState(fixture.blocks[3], std::make_shared<TieredState>(control), false);
+  engine::MemoryLedger ledger;
+  ledger.addSource(fixture.cache);
+  test::tellReturning(ledger, fixture.cache);
+  tellBuffers(ledger, *control);
+  const auto free = [&](NeedTiming timing, uint64_t bytes) {
+    const engine::ClaimId claim = ledger.open({.cls = ClaimClass::Start, .timing = timing});
+    const FreeOutcome outcome = ledger.free(claim, {.bytes = bytes}, 0, MemoryPressure::Normal).outcome;
+    ledger.close(claim);
+    fixture.cache.checkInvariants();
+    return outcome;
+  };
+  const auto resident = [&] { return fixture.cache.stateResident(fixture.blocks[3]); };
+  require(free(NeedTiming::Immediate, 100) == FreeOutcome::Short && !control->slots && resident(),
+          "a claim that cannot wait took a state only a write in place frees");
+  require(free(NeedTiming::CanWait, 100) == FreeOutcome::Pending && control->slots == 1 && resident(),
+          "a claim that can wait did not start the state's write");
+  const ClaimSpec cannotWait{.cls = ClaimClass::Start, .timing = NeedTiming::Immediate};
+  require(!ledger.available(cannotWait, {.bytes = 1000}, 0, MemoryPressure::Normal) &&
+              free(NeedTiming::Immediate, 100) == FreeOutcome::Short && resident(),
+          "a claim that cannot wait was promised what a write in flight holds");
+  // The state's buffers and the four extents of its chain.
+  control->ready = true;
+  require(fixture.cache.pollTransfers() && free(NeedTiming::Immediate, 500) == FreeOutcome::Met && !resident(),
+          "the state and its KV did not free once the write landed");
+}
+
+// Write-behind counts the KV only a state being copied holds as what the copy frees, beside the extent kept for the
+// next request.
+void testACopyAheadCountsTheKvUnderItsState() {
+  test::TestKvTier tier;
+  tier.transferLimit = 64;
+  tier.capacity = 16;
+  CacheFixture fixture(&tier);
+  auto control = std::make_shared<TransferControl>();
+  fixture.cache.publishCompositeState(fixture.blocks[3], std::make_shared<TieredState>(control), false);
+  while (!control->slots) {
+    require(fixture.cache.persist(fixture.blocks[3]) == PersistStatus::Started, "the point was not copied ahead");
+    tier.complete();
+    static_cast<void>(fixture.cache.pollTransfers());
+  }
+  require(!fixture.cache.needsWriteAhead(400) && fixture.cache.needsWriteAhead(401),
+          "the KV under a state being written did not count as what its landing frees");
+}
+
+// History that leaves unwritten frees its state and the copied KV it alone keeps at once: a claim that cannot wait
+// counts and takes both, and the staging buffer writes the oldest state that is written, the chain's first.
+void testHistoryThatLeavesUnwrittenFreesNow() {
+  for (const bool staging : {false, true}) {
+    test::TestKvTier tier;
+    tier.transferLimit = tier.capacity = 16;
+    CacheFixture fixture(&tier);
+    auto control = std::make_shared<TransferControl>();
+    control->ready = true;
+    control->capacity = 4;
+    control->staging = staging;
+    for (size_t point = 0; point < 4; ++point) {
+      fixture.cache.publishCompositeState(fixture.blocks[point], std::make_shared<TieredState>(control), false);
+      while (point >= 2 && fixture.cache.persist(fixture.blocks[point]) == PersistStatus::Started) {
+        tier.complete();
+        static_cast<void>(fixture.cache.pollTransfers());
+      }
+    }
+    engine::MemoryLedger ledger;
+    ledger.addSource(fixture.cache);
+    tellBuffers(ledger, *control);
+    const ClaimId claim = ledger.open({.cls = ClaimClass::Start, .timing = NeedTiming::Immediate});
+    const uint64_t bytes = staging ? 800 : 600;
+    require(ledger.available(ledger.claim(claim).spec, {.bytes = 1000}, 0, MemoryPressure::Normal) == bytes &&
+                ledger.free(claim, {.bytes = bytes}, 0, MemoryPressure::Normal).outcome == FreeOutcome::Met &&
+                control->slots == (staging ? 3 : 2),
+            "a claim that cannot wait missed history that leaves unwritten, or wrote it");
+    ledger.close(claim);
+    fixture.cache.checkInvariants();
+  }
+}
+
+// Growth that cannot wait takes the state, starting its write, then those blocks.
 void testStagedStateFreesItsCopiedChain() {
   test::TestKvStorage storage{8, 100, 1};
   KvPool pool{storage, 1};
@@ -10836,7 +10768,7 @@ void testStagedStateFreesItsCopiedChain() {
   static_cast<void>(cache.releaseEmptyExtents(false));
   engine::MemoryLedger ledger;
   ledger.addSource(cache);
-  ledger.setBufferBytes([&control](uint32_t states, bool, bool) { return control->poolBytes(states); });
+  tellBuffers(ledger, *control);
   const engine::ClaimId claim = ledger.open({.cls = ClaimClass::Growth, .timing = NeedTiming::Immediate});
   // Both states' buffers and two of the chain's three extents, the third
   // the runway growth keeps.
@@ -10968,7 +10900,10 @@ int main() {
     testCompactionLeavesAPageBeingRestored();
     testCompactionLeavesAPageBeingDemoted();
     testReplacementKeepsTheExtentItEmpties();
+    testReclaimAndReleaseShareMovableExtents();
     testSpillMovesLandedPagesToTheIndexForm();
+    testAWriterSharesNoPagesBeingRestored();
+    testAWriterSharesNoUnreadablePage();
     testSpilledFullExtentsLeaveMemory();
     testSpillAtTheMemoryWall();
     testFullReclaimReachesAnIdleSpilledChain();
@@ -11033,6 +10968,7 @@ int main() {
     testReturningSplitsLandingAndOwed();
     testPeekHasNoSideEffects();
     testResumePointAndWantedChainsAreCertainReuse();
+    testAWantedChainEndsWithItsLastBlock();
     testInUseUnitsComeOnlyWithReachInUse();
     testBurstReclaimTakesWholeExtentsOncePerNeed();
     testGrowthNeedKeepsTheFreePagesItTakes();
@@ -11042,6 +10978,8 @@ int main() {
     testDeviceNeedPassesOverLeavesOfFormsOutOfReach();
     testARefusedRequestWaitsForThePageOnItsWayBack();
     testAStateNeedCountsTheStagingBufferOnce();
+    testAStateWrittenInPlaceFreesOnceItsWriteLands();
+    testACopyAheadCountsTheKvUnderItsState();
     testImmediateWalksOfferWhatLandsLaterInItsPlace();
     testImmediateDeviceWalkPassesOverWhatAWriteFrees();
     testDeviceWalkOffersTheStagedWriteAsAUnit();
@@ -11063,10 +11001,12 @@ int main() {
     testAPointTheQuotaLeftHistoryCountsWithTheQuota();
     testGrowthCountsNoPageInTransfer();
     testGrowthCountsNoStateThatWaitsForAWrite();
+    testHistoryThatLeavesUnwrittenFreesNow();
     testStagedStateFreesItsCopiedChain();
     testASpentWriteBudgetOrdersRecoveryPointsAsNoTierDoes();
     testAHeadConversationsPartBelowStaysAPoint();
     testReplyStatesNoPromptRenderedThroughAreHistory();
+    testAReplysPagesBelowItsStateRenderNothing();
     testASideRequestFromTheTipLeavesTheTipAPoint();
     testAShortSideAnswerFromTheTipLeavesTheTipAPoint();
     testAnEditOfTheLastMessageResumesAtThePreviousReplysEnd();
@@ -11077,11 +11017,16 @@ int main() {
     testASiblingReplyIsNoOrphanWhileItsConversationMayGoOn();
     testAHeadWithAnotherAppsHeadBelowItStaysAHead();
     testAHeadOneConversationUsedOutlastsItsTurns();
+    testAHeadIsJudgedByTwoOfItsConversations();
+    testAPointStaysWhileARequestThatReachedNoneRunsBelowIt();
     testAReplyLeftInsideTheBlockItSharesWithItsPromptIsHistory();
     testADurablePointIsHistoryOnlyOnceTheNextHasLandedWhole();
     testAPointOnTheSsdHoldsItsWindowAsPartsOrUnits();
     testACompactionLeavesThePagesAWindowPartsReadTouches();
-    testAWindowPartsReadThatWaitsFailsWithAnotherLanesReadOfItsBlock();
+    for (const bool cancelled : {false, true})
+      for (const bool ends : {false, true})
+        testAReadThatWaitsFailsWithAnotherLanesReadOfItsBlock(cancelled, ends);
+    testTheQuotaSparesTheCopiesAWaitingReadNeeds();
     testAPromotionTakesItsTailAfterItsCopyReclaims();
     testAWriteMakesNoRoomFromItsOwnCopy();
     testACopyAheadWritesItsOwnTailOnAPersistentTierAlone();
@@ -11099,6 +11044,7 @@ int main() {
     testAPageNeedTakesNoHistoryThatHoldsNoPage();
     testAPageNeedTakesTheLeafUnderHistoryThatHoldsNoPage();
     testALeafWhoseStateLeftMakingRoomForItsCopyGoesNow();
+    testALeafWhoseUnitLeftMakingRoomForItsCopyIsWrittenWithoutIt();
     testAReleaseCountsAgainstNoLandingTheClaimWasNotCredited();
     testALandingBesideTheKeptPagesCreditsNothing();
     testWhatLeavesAtNoLossGoesFirstWhereNothingIsWritten();

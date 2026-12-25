@@ -157,7 +157,7 @@ inline std::vector<uint32_t> oqhWords(std::span<const uint32_t> fitq, uint32_t c
 }
 
 // FITQ tiles as an image or an expert slot holds them where K is a multiple of 64: corresponding words of four
-// adjacent tiles together (trellis_tile_stride), group after group. A group never crosses a tile row.
+// adjacent tiles together, group after group. A group never crosses a tile row.
 inline std::vector<uint32_t> imageWords(std::span<const uint32_t> fitq, uint32_t code) {
   std::vector<uint32_t> words;
   words.reserve(fitq.size());

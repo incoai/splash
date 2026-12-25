@@ -1,6 +1,5 @@
-"""Prompt tokenization: a rendered prompt's tokens, in which only the text
-the chat template wrote reads as a token the tokenizer adds, and bounded token
-reuse at literal chat-message and verified BPE boundaries."""
+"""Encodes rendered prompts. Only the chat template's own text may read as an added
+token, and prompts that share a start reuse its tokens."""
 
 import bisect
 import json
@@ -15,33 +14,22 @@ from tokenizers import Tokenizer
 from install.gguf import FLINT_PATTERNS, INKLING2_PATTERN, QWEN35_PATTERN
 
 from .lru import LRUCache
+from .replies import GeneratedTurns
 
-# A surrogate code point. Request text keeps a lone one that JSON spells, such
-# as half of an emoji ("\ud83d") a client cut, but the tokenizer refuses any
-# text that holds one, and the request with it.
+# JSON can spell a lone surrogate, half of an emoji; the tokenizer refuses it.
 _SURROGATE = re.compile("[\ud800-\udfff]")
 
 
 def tokenizable(text):
-    """text with each surrogate code point as U+FFFD, as a UTF-8 decoder reads
-    an invalid byte. One character replaces one, so offsets into text hold."""
+    """Replaces each surrogate by one character, so that offsets into the text still
+    hold."""
     return text if text.isascii() else _SURROGATE.sub("\ufffd", text)
 
 
 def load_tokenizer(directory):
-    """The tokenizer of an installation's tokenizer folder, from its files
-    alone and without a repository's code, its pre-tokenizer the folder's
-    own. transformers repairs the split pattern of a Mistral tokenizer
-    (fix_mistral_regex), and takes a folder of a large vocabulary for one
-    where the config.json beside it states no transformers_version, which
-    the configuration the installer derives from a GGUF does not state: any
-    GGUF installation's. Left unsaid, the repair only warns that the
-    tokenizer wants it, and changes nothing; asked for, it sets Mistral's
-    pattern in place of the folder's, which splits digits and contractions
-    otherwise, and a later default could ask. No tokenizer Splash serves is
-    Mistral's: the load says so."""
-    # Imported here: transformers takes 0.35-0.75 s, which a start spends
-    # while its engine loads.
+    """Loads from local files alone, without the repository's code. The Mistral repair
+    must be off: it would replace the folder's own split pattern."""
+    # Imported here because it is slow and the engine loads meanwhile.
     from transformers import AutoTokenizer
 
     return AutoTokenizer.from_pretrained(
@@ -52,30 +40,19 @@ def load_tokenizer(directory):
     )
 
 
-# The mark PromptTokenizer.quote sets after the first character of an added
-# token that begins in what a client sent: a text no request can hold, as its
-# 128 random bits are drawn when the server starts, and of characters that a
-# template's JSON or trimming of the text leaves as they are.
+# Goes inside an added token that a client's text spells. It is random, so that no
+# request can hold it, and templates leave its characters alone.
 QUOTE = f"__splash_quoted_{secrets.token_hex(16)}__"
 
 
 def unquoted(text):
-    """`text` without its quote marks: the text the model reads."""
+    """The text the model reads."""
     return text.replace(QUOTE, "")
 
 
 def added_tokens(tokenizer):
-    """The tokens `tokenizer` adds beside its model's vocabulary, by their
-    text: a chat template's turn and role tokens, its tags, an image's pad.
-    It splits its input at each before anything else reads the text, and
-    PromptTokenizer keeps that split from the text a client sent. A
-    ValueError names what it cannot keep it from: a tokenizer without a fast
-    backend, an added token that takes the spaces beside it or stands only
-    as a word, which its literal text does not find, or that QUOTE cannot
-    go inside, and a pipeline where the text between two added tokens does
-    not encode on its own. A normalized one, as add_tokens adds them, is
-    found in the normalized text, its literal text among others
-    (PromptTokenizer.literal). A tokenizer that adds none splits nothing."""
+    """Added tokens by their text. ValueError if one of them could not be told apart
+    from the same text sent by a client."""
     backend = getattr(tokenizer, "backend_tokenizer", None)
     if backend is None:
         raise ValueError("tokenizer must be a fast tokenizer")
@@ -86,8 +63,7 @@ def added_tokens(tokenizer):
             raise ValueError(
                 f"tokenizer must find the added token {text!r} as its literal text"
             )
-        # The mark follows the token's first character, and its own text
-        # must not complete a token with the characters around it.
+        # The token's own text must not complete a token with the mark around it.
         if (
             len(text) < 2
             or text in QUOTE
@@ -106,13 +82,8 @@ def added_tokens(tokenizer):
 
 
 def _encodes_segments_alone(backend):
-    """Whether the text between two literal added tokens encodes as it does
-    alone: byte-level BPE after regex splits, Qwen's one or Flint's three,
-    each of which reads a segment on its own, and no normalizer or NFC.
-    Another pipeline may not: for example, Metaspace's prepend_scheme="first"
-    depends on whether a segment starts the complete input, not just a
-    split. A post-processor has no part in it: prompts encode without the
-    tokenizer's own special tokens, and it adds no other."""
+    """Whether the text between two added tokens encodes as it does alone. Some
+    pipelines depend on where in the input it stands."""
     if type(backend.model).__name__ != "BPE" or backend.model.dropout:
         return False
     if backend.pre_tokenizer is None:
@@ -130,18 +101,13 @@ def _encodes_segments_alone(backend):
 
 
 def _rest_pattern(rests):
-    """A pattern for what follows an added token's first character where the
-    token begins in a text: the rest of one, each of `rests`, or as much of
-    a rest as the text holds where it ends first, which what follows the
-    text in a prompt could complete. It reads the characters that rests
-    share once: 1 MB of markup takes 1.7 ms with Flint's 144 tokens, where
-    trying each rest in turn took 23 ms."""
+    """Matches any of `rests`, or the part of one that ends the text and what follows
+    could complete. Shared starts are read once, for speed."""
     shared = {}
     for rest in rests:
         node = shared
         for character in rest:
             node = node.setdefault(character, {})
-        # A token ends here: nothing more to read.
         node[""] = {}
 
     def pattern(node):
@@ -155,22 +121,15 @@ def _rest_pattern(rests):
     return pattern(shared)
 
 
-# A text longer than this, where its tokenizer's cuts are safe
-# (_segmentable), encodes a segment at a time: each segment runs to the
-# first _SEGMENT_END at least this many characters on, or to the text's end
-# where there is none, so a shorter text encodes in one call, and a cached
-# prompt keeps at most one cut inside a message per this many characters.
-# Keeping the BPE encoder's working set small also bounds the large, freed
-# allocations a long-lived server leaves resident between prompts.
+# In characters. A longer text encodes in segments that end at _SEGMENT_END, which also
+# keeps the encoder's memory small.
 _SEGMENT_CHARS = 32 * 1024
 _SEGMENT_END = re.compile(r"\w(?= )|\n(?=\w)")
 
 
 def _segmentable(backend, added):
-    """Can a word end before a space, and a line end before a word,
-    independently of what the rest of the text encodes to?"""
-    # added_tokens already checked BPE, no prefix space, normalization and
-    # literal splitting. A literal could itself straddle either cut.
+    """Whether _SEGMENT_END cuts a text only where its tokens split anyway."""
+    # added_tokens has checked the pipeline; a literal could still span a cut.
     if not added or any(" " in t or "\n" in t for t in added):
         return False
     pre = json.loads(backend.pre_tokenizer.__getstate__())
@@ -193,9 +152,7 @@ def _segmentable(backend, added):
 
 
 def _segments(backend, text, begin=0):
-    # Neither NFC nor a split spans these boundaries. In all three
-    # profiles a space after a word can belong to the next piece, so keep
-    # it on the right. A newline before a word can end the preceding piece.
+    # A space after a word can belong to the next piece, so cut before it.
     while True:
         cut = _SEGMENT_END.search(text, begin + _SEGMENT_CHARS)
         end = cut.end() if cut else len(text)
@@ -214,78 +171,42 @@ def _segment_ids(backend, text):
 
 
 class PromptTokenizer:
-    """Encodes rendered prompts so that only the chat template's own text
-    reads as a token the tokenizer adds (added_tokens). A tokenizer finds an
-    added token wherever the text spells it, so one that a message only
-    quotes, as a tool result showing a parser's `tool_call_start =
-    "<tool_call>"` does, would reach the model as the control token, and a
-    `<|im_end|>` in a document as the end of its turn. `quote` marks each
-    where it begins in what a client sent, before the template renders it;
-    `encode` reads the template's text between two of the tokens the template
-    wrote as ordinary text, a marked token as its characters.
-
-    It reuses a cached prompt's tokens up to a message end: a `marker`, the
-    chat template's special token at a message boundary
-    (ChatFormat.message_boundary), where the tokenizer splits its input. A
-    prompt that extends a cached prompt reuses it whole. Other prompts
-    can reuse the ends of shared messages and the safe BPE cuts within
-    long messages without quote marks. So a branch
-    of a conversation, or a return to an earlier turn, reuses the messages
-    they share: on an M5 Max a 13.8K-token Qwen3.8 prompt whose last
-    message differs encodes in 0.30 ms where it took 9.9 ms. It keeps up to
-    LANE_PROMPTS prompts for each of the engine's `lanes`, in storage for
-    BUDGET_PROMPTS of `max_context` tokens, the served context, at any
-    lanes. A cached prompt is its text with its marks, which say how it
-    encodes, so a conversation that quotes a tag reuses its tokens as any
-    other does: a later turn of a 66K-token one tokenizes in 1.0 ms either
-    way. A prompt reuses and replaces only the cached prompts of its own
-    cache salt (request_fields.cache_salt), as the engine shares cached KV
-    only among requests of one salt: what a request reuses, which /status
-    counts, would otherwise tell it whether another salt's conversation
-    holds the messages it sends."""
+    """Encodes prompts, reusing cached ones up to a shared message end, within one
+    replies file and one cache salt, or a client could probe another's."""
 
     MIN_PREFIX_CHARS = 4096
-    # A conversation keeps one prompt, its newest, and each branch of it its
-    # own, so the count bounds the conversations whose next turn reuses it,
-    # and agents interleave more of them than there are lanes: with one a
-    # lane, 4 in all, eight coding agents on 4 lanes reused 6% of their
-    # 44K-token prompts, each miss encoding one in 27 ms; with four a lane,
-    # 16 in all, every turn found its prompt, 1.8 ms a request.
+    # Per lane: clients interleave more conversations than there are lanes.
     LANE_PROMPTS = 4
-    # The storage, which bounds the memory however many prompts and lanes it
-    # holds: at a 128K context it keeps about 30 agents' 44K-token prompts
-    # (about 9 bytes a token of ASCII text), so past seven lanes of such
-    # prompts the bytes bound the prompts kept, not the count.
+    # The memory bound, in prompts of `max_context` tokens.
     BUDGET_PROMPTS = 4
-    # The bytes a kept prompt takes per token, at most: the token's 4 and its
-    # text, up to about 5 characters (code's; prose's are 4) at the 4 bytes
-    # CPython stores each of a text that holds any past U+FFFF, as an emoji.
+    # The most a token takes: 4 bytes, and its text at up to 4 a character.
     BYTES_PER_TOKEN = 24
 
-    def __init__(self, tokenizer, marker, max_context, lanes, *, quote_literals=()):
+    def __init__(
+        self,
+        tokenizer,
+        marker,
+        max_context,
+        lanes,
+        *,
+        quote_literals=(),
+        turn=("", (), {}, "", ""),
+    ):
         self.tokenizer = tokenizer
         self.marker = marker
         self.added = added_tokens(tokenizer)
         backend = tokenizer.backend_tokenizer
-        # Whether the tokenizer finds its added tokens as their literal text
-        # alone. A normalized one, as add_tokens adds them, it finds in the
-        # normalized text, where NFC makes another spelling of it the token
-        # too, as U+212A for a K, which no mark breaks: such a tokenizer's
-        # prompts all encode as the text between the template's tokens.
+        # A normalized added token is also found under other spellings, which no mark
+        # breaks, so such a tokenizer's prompts never encode as they stand.
         self.literal = backend.normalizer is None or not any(
             token.normalized for token in backend.get_added_tokens_decoder().values()
         )
         self._segmentable = self.literal and _segmentable(backend, self.added)
-        # The marker is a boundary where it is one added token and no other
-        # holds it.
+        # The marker is a boundary only if it is one added token that no other contains.
         self.enabled = [text for text in self.added if marker in text] == [marker]
         self.marker_id = self.added[marker] if self.enabled else None
-        # Where an added token begins in a text, to mark it there: for each
-        # first character of one, that character before the rest of any, or
-        # before the text's end where that comes first (_rest_pattern).
         rests = {}
-        # Include the template's own replacements, such as Muse's <|.
-        # They need a mark in caller text but never an added-token ID.
+        # What the template itself replaces needs a mark too, but has no token ID.
         for text in (*self.added, *quote_literals):
             rests.setdefault(text[0], []).append(text[1:])
         self._begins = [
@@ -293,15 +214,13 @@ class PromptTokenizer:
             for first, rest in rests.items()
         ]
         if self.added:
-            # Each whole one, the longest first as the tokenizer finds them.
+            # Longest first, as the tokenizer finds them.
             self._tokens = re.compile(
                 "("
                 + "|".join(map(re.escape, sorted(self.added, key=len, reverse=True)))
                 + ")"
             )
-            # The tokenizer's own normalizer, pre-tokenizer and model, which
-            # it shares, without its added tokens: how it encodes ordinary
-            # text.
+            # Encodes ordinary text: the same pipeline without the added tokens.
             self._plain = Tokenizer(backend.model)
             if backend.normalizer is not None:
                 self._plain.normalizer = backend.normalizer
@@ -312,32 +231,22 @@ class PromptTokenizer:
         )
         self.hits = self.misses = self.reused_tokens = 0
         self.lock = threading.Lock()
+        self.turns = GeneratedTurns(tokenizer, self.added, QUOTE, *turn)
 
     @staticmethod
     def _marked(begun):
-        """The first character of a token that begins, with the mark after
-        it. A function, as `sub` looks a replacement text up by a hash of
-        its whole pattern at every call: 2 to 4 microseconds for these."""
+        """A function: `sub` hashes its whole pattern to look up a replacement text."""
         return begun[0] + QUOTE
 
     def quote(self, value):
-        """`value`, what a request gives its chat template (messages, tool
-        definitions, template variables), with QUOTE inside every added
-        token that a string or a key of it begins: one it spells whole, and
-        one its end cuts off, which what the template writes next could
-        complete, as the `>` Qwen's templates write after a call's name
-        would, or the next of a message's text parts. A U+0000 is U+FFFD
-        first: a text that holds one inside a token spells no token to mark,
-        and a template that deletes the character, as Flint's does, would
-        write the token whole. The template renders the marked text as it
-        renders any other, and no longer finds a tag there itself."""
+        """Marks each added token that begins in a string or key of `value`, even one
+        cut off at the end, which the template's next text could complete."""
         if isinstance(value, str):
+            # A template may delete a NUL, which would complete the token around it.
             if "\x00" in value:
                 value = value.replace("\x00", "\ufffd")
             for first, begins in self._begins:
-                # Few strings hold the character at all: looking for it
-                # first quotes a 66K-token conversation of 2,600 strings in
-                # 0.24 ms, where searching each took 0.40 ms.
+                # Few strings hold the character, so this check saves most searches.
                 if first in value:
                     value = begins.sub(self._marked, value)
             return value
@@ -360,9 +269,7 @@ class PromptTokenizer:
         return None
 
     def raw_ids(self, text, *, add_special_tokens=False):
-        """A tokenizable string's IDs. For the validated BPE path we need
-        no character offsets. Let the wrapper handle any change of settings
-        such as clearing a tokenizer file's padding or truncation."""
+        """The IDs of a tokenizable string."""
         backend = self._fast_backend()
         if backend is not None:
             if (
@@ -377,7 +284,7 @@ class PromptTokenizer:
         return self.tokenizer(text, add_special_tokens=add_special_tokens)["input_ids"]
 
     def _plain_ids(self, texts):
-        # Preserve one batch for the short runs between template tokens.
+        # One batch for the short runs between the template's tokens.
         limit = _SEGMENT_CHARS if self._segmentable else sys.maxsize
         short = [text for text in texts if len(text) <= limit]
         batch = iter(self._plain.encode_batch_fast(short, add_special_tokens=False))
@@ -388,13 +295,8 @@ class PromptTokenizer:
                 yield _segment_ids(self._plain, text)
 
     def tokens(self, text):
-        """The tokens of `text`, a rendered prompt or a part of one that
-        encodes on its own. Without a mark it encodes as the tokenizer
-        encodes it, where that finds its added tokens as their literal text
-        alone (literal). Otherwise each added token it still spells whole is
-        the template's, and the text between two of them, its marks taken
-        out, encodes as ordinary text: what the tokenizer does with a text
-        it splits at those tokens alone."""
+        """The tokens of a rendered prompt, or of a part that encodes on its own. With
+        marks, only the added tokens still spelled whole are the template's."""
         text = tokenizable(text)
         if QUOTE not in text and self.literal:
             return self.raw_ids(text)
@@ -406,42 +308,39 @@ class PromptTokenizer:
             tokens.extend(following)
         return tokens
 
+    def _extended(self, text, owner):
+        """The longest cached prompt that `text` extends, or None. Needs the lock."""
+        return max(
+            (
+                kept
+                for each, kept in self.entries
+                if each == owner and text.startswith(kept)
+            ),
+            key=len,
+            default=None,
+        )
+
+    def open_turn(self, text, tokens, salt):
+        """The turn that the prompt leaves the model to write (GeneratedTurns.open)."""
+        owner = salt, self.turns.path
+        with self.lock:
+            key = self._extended(text, owner)
+            digest = None if key is None else self.entries.get((owner, key))[-1]
+        return self.turns.open(text, tokens, salt, digest)
+
     def encode(self, text, salt=0):
-        """The tokens of the rendered prompt `text` (tokens) as uint32 words,
-        the form its request carries them in, reusing a cached prompt of its
-        request's cache salt `salt`, zero for none. The caller owns them."""
-        boundary = text.rfind(self.marker)
-        if not self.enabled or boundary < 0:
-            return array("I", self.tokens(text))
-        boundary += len(self.marker)
-        if boundary < self.MIN_PREFIX_CHARS:
-            return array("I", self.tokens(text))
+        """The prompt's uint32 tokens, owned by the caller. `salt` is zero for none."""
+        owner = salt, self.turns.follow()
+        boundary = text.rfind(self.marker) + len(self.marker)
+        if not self.enabled or boundary < max(len(self.marker), self.MIN_PREFIX_CHARS):
+            return self._whole(text, salt)
         prefix = text[:boundary]
         with self.lock:
-            # An extension, an agent's ordinary request, reuses the longest
-            # cached prompt it extends, whole: one comparison a prompt, which
-            # stops at the first character that differs. Only a prompt that
-            # extends none, which would encode from its start, compares cut
-            # by cut, at a cached prompt's message ends and, where the prompt
-            # itself encodes in segments, at the cached one's segment ends
-            # too: over 16 cached 42K-token prompts that share a head, every
-            # request comparing message by message took 0.21 ms more on an
-            # M5 Max. A shorter cached prompt the prompt extends is taken
-            # even where another shares more of its messages: that needs a
-            # stale entry beside a longer branch, and costs encode time,
-            # never a token. Either looks only at the prompts of its salt.
-            key = max(
-                (
-                    kept
-                    for owner, kept in self.entries
-                    if owner == salt and prefix.startswith(kept)
-                ),
-                key=len,
-                default=None,
-            )
-            # How many of its cuts, message ends and segment ends alike: all
-            # ([:None]) of one the prompt extends.
-            shared = None
+            # The longest cached prompt that this one extends is taken whole. Only if
+            # there is none are prompts compared message by message, which costs more.
+            key = self._extended(prefix, owner)
+            # How many of the cached prompt's cuts to reuse; None for all.
+            shared = digest = None
             reused_chars = 0 if key is None else len(key)
             segmented = (
                 self._segmentable
@@ -450,18 +349,15 @@ class PromptTokenizer:
                 and self._fast_backend() is not None
             )
             if key is None:
-                for (owner, kept), (_, ends, _) in self.entries.items():
-                    if owner != salt:
+                for (each, kept), (_, ends, *_) in self.entries.items():
+                    if each != owner:
                         continue
-                    # Try only the cuts that could improve the match,
-                    # checking the skipped text too before taking a longer
-                    # branch. The last boundary failed the extension check.
+                    # Only the cuts that would improve the match.
                     count = bisect.bisect_right(ends, reused_chars)
                     start = reused_chars
                     for i in range(count, len(ends) - 1):
                         end = ends[i]
-                        # A message ends at the marker even in quoted text.
-                        # Interior cuts need the same character on the right.
+                        # Inside a message the next character must match too.
                         marker = kept.endswith(self.marker, 0, end)
                         if not marker and not segmented:
                             continue
@@ -479,72 +375,84 @@ class PromptTokenizer:
                 self.misses += 1
                 tokens, char_ends, token_ends = array("I"), array("Q"), array("Q")
             else:
-                cached_tokens, char_ends, token_ends = self.entries.get((salt, key))
+                entry = self.entries.get((owner, key))
+                cached_tokens, char_ends, token_ends, whole = entry
+                digest = whole if shared is None else None
                 char_ends, token_ends = char_ends[:shared], token_ends[:shared]
                 tokens = cached_tokens[: token_ends[-1]]
                 self.hits += 1
                 self.reused_tokens += len(tokens)
         if reused_chars < boundary:
-            # The rest of the prefix encodes in one call, or where it is
-            # segmented in one call a segment (_segments), never one a
-            # message: one call per message took a cold 800-message,
-            # 15.9K-token Qwen3.8 prompt from 11.9 to 17.1 ms on an M5 Max.
-            # Each marker in a piece is the marker's token, which no other
-            # text encodes to (enabled), so the n-th marker's token of a
-            # piece ends the n-th message that ends in it. A different added
-            # token can consume part of a marker, which is then no tokenizer
-            # boundary: fewer tokens than markers are left, the last marker
-            # finds none, and the prompt encodes whole. A segment that ends
-            # inside a message leaves a cut there too, where its tokens end.
-            pieces = (
-                _segments(
-                    self.tokenizer.backend_tokenizer, tokenizable(prefix), reused_chars
-                )
-                if segmented and boundary - reused_chars > _SEGMENT_CHARS
-                else [(boundary, self.tokens(prefix[reused_chars:]))]
-            )
+            # Each marker's token ends a message. If another added token consumed part
+            # of a marker, none is found for it and the prompt encodes whole.
             end = reused_chars
-            for stop, suffix in pieces:
+            for stop, suffix, cut in self._pieces(
+                text, reused_chars, boundary, salt, segmented, digest
+            ):
                 index = -1
                 while (mark := prefix.find(self.marker, end, stop)) >= 0:
                     end = mark + len(self.marker)
                     try:
                         index = suffix.index(self.marker_id, index + 1)
                     except ValueError:
-                        return array("I", self.tokens(text))
+                        return self._whole(text, salt)
                     char_ends.append(end)
                     token_ends.append(len(tokens) + index + 1)
                 tokens.extend(suffix)
-                if end < stop:
+                if cut and end < stop:
                     char_ends.append(stop)
                     token_ends.append(len(tokens))
                     end = stop
-            # A cached prompt: its tokens, and where each of its messages
-            # and segments ends, in characters and in tokens.
-            entry = (array("I", tokens), char_ends, token_ends)
+            if self.turns.enabled:
+                digest = self.turns.digest(prefix, boundary, salt, digest)
+            # The cuts are message and segment ends, in characters and in tokens.
+            entry = (array("I", tokens), char_ends, token_ends, digest)
             size = sys.getsizeof(prefix) + sys.getsizeof(entry)
             size += sum(map(sys.getsizeof, entry))
             if size <= self.entries.budget_bytes:
                 with self.lock:
-                    # An extension replaces the prompt it extends, whose
-                    # message ends it holds; a branch keeps its own.
+                    # An extension replaces the prompt; a branch does not.
                     if key is not None and prefix.startswith(key):
-                        self.entries.pop((salt, key))
-                    self.entries.put((salt, prefix), entry, size)
+                        self.entries.pop((owner, key))
+                    self.entries.put((owner, prefix), entry, size)
         tokens.extend(self.tokens(text[boundary:]))
         return tokens
 
+    def _pieces(self, text, begin, last, salt, segmented=False, digest=None):
+        """(end, tokens, whether another prompt may cut there) from `begin` to `last`.
+        What the server generated keeps its own tokens, uncut."""
+        # A turn's stop token may follow `last`.
+        found = self.turns.find(text, begin, salt, self._parts, digest)
+        turns = [turn for turn in found if turn[1] <= last]
+        for start, stop, generated in (*turns, (last, None, None)):
+            if segmented and start - begin > _SEGMENT_CHARS:
+                for end, tokens in _segments(
+                    self.tokenizer.backend_tokenizer, tokenizable(text[:start]), begin
+                ):
+                    yield end, tokens, True
+            elif start > begin:
+                yield start, self.tokens(text[begin:start]), True
+            if generated is not None:
+                yield stop, generated, False
+                begin = stop
+
+    def _whole(self, text, salt):
+        tokens = array("I")
+        for _, piece, _ in self._pieces(text, 0, len(text), salt):
+            tokens.extend(piece)
+        return tokens
+
+    def _parts(self, text):
+        return self._tokens.split(text)
+
     def split(self, text):
-        """`text` cut just past its last marker where the tokenizer splits it
-        there: the tokens before the cut, and the text after it, which
-        encodes on its own (tokens). No tokens and all of `text` where it
-        does not."""
+        """The tokens up to the last marker and the text after it, which encodes on its
+        own; no tokens and the whole text if the tokenizer does not split there."""
         boundary = text.rfind(self.marker)
         if self.enabled and boundary >= 0:
             boundary += len(self.marker)
             head = self.tokens(text[:boundary])
-            # As in encode, another added token may consume part of the
-            # marker, which is then no boundary.
+            # Another added token may have consumed part of the marker.
             if head and head[-1] == self.marker_id:
                 return head, text[boundary:]
         return [], text

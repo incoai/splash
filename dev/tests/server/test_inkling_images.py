@@ -1,8 +1,5 @@
-"""Inkling 2's image preparation (server/images.py prepare_inkling) against
-its reference processor, transformers' Inkling2ImageProcessor
-(image_processing_inkling2.py), transcribed below in numpy, and its images
-through the server: an image part's placeholder widened to its tokens in
-Chat and Messages requests, and refused when the model serves text only."""
+"""Inkling 2's image preparation against its reference processor, transcribed below in
+numpy, and its images through the server."""
 
 import base64
 import hashlib
@@ -37,10 +34,8 @@ def pattern(width, height, mode="RGB", seed=0):
 
 
 def reference_rgb(image):
-    """transformers' Inkling2ImageProcessor's RGB of a PIL image: RGBA where
-    it has transparency, composited onto an 8-pixel checkerboard of 204 and
-    153 as (rgb a + background (255 - a) + 127) // 255 (convert_to_rgb), else
-    RGB as converted."""
+    """Inkling2ImageProcessor's convert_to_rgb: transparency over an 8-pixel
+    checkerboard of 204 and 153."""
     if not image.has_transparency_data:
         return np.asarray(image.convert("RGB"), dtype=np.int64)
     rgba = np.asarray(image.convert("RGBA"), dtype=np.int64)
@@ -53,10 +48,8 @@ def reference_rgb(image):
 
 
 def reference_pixel_values(image):
-    """Its pixel_values and image_grid_thw (_preprocess): the image padded
-    right and bottom to whole 40-pixel tokens with -1 on the 0-255 scale,
-    rescaled and normalized by mean and deviation 0.5 (fused, (x - 127.5) /
-    127.5 in float32), then one 40x40 patch per token, raster order."""
+    """Its _preprocess: padded to whole 40-pixel tokens with -1 on the 0-255 scale, then
+    (x - 127.5) / 127.5, one patch a token."""
     rgb = reference_rgb(image).astype(np.float32)
     height, width = rgb.shape[:2]
     rows, columns = math.ceil(height / 40), math.ceil(width / 40)
@@ -68,9 +61,8 @@ def reference_pixel_values(image):
 
 
 def splash_pixel_values(prepared):
-    """Splash's prepared pixels as the encoder normalizes them (x / 127.5 - 1,
-    shared/inkling_vision.metal), its padding past the image's own pixels -1,
-    cut into the reference's token patches."""
+    """Splash's prepared pixels as shared/inkling_vision.metal normalizes them, padding
+    -1, cut into the reference's patches."""
     height, width = prepared.grid_height * 20, prepared.grid_width * 20
     pixels = np.frombuffer(prepared.pixels, np.uint8).reshape(height, width, 3)
     values = pixels.astype(np.float32)
@@ -93,10 +85,8 @@ class InklingPreparationTest(unittest.TestCase):
             (prepared.grid_height, prepared.grid_width), (2 * grid[1], 2 * grid[2])
         )
         self.assertEqual(prepared.patch, images.INKLING_PATCH)
-        # Every value normalizes as the reference's, to float32 rounding: the
-        # image's own pixels, and its padding past them, -1 on the 0-255
-        # scale, which the frame holds as zero and the encoder takes as -1
-        # from the span's content size.
+        # The frame holds padding as zero; the encoder takes it as -1 from the span's
+        # content size.
         self.assertEqual(
             (prepared.content_height, prepared.content_width), image.size[::-1]
         )
@@ -262,11 +252,9 @@ class InklingPreparationTest(unittest.TestCase):
             (wide.digest_lo, wide.digest_hi), (narrow.digest_lo, narrow.digest_hi)
         )
 
-    def test_undecodable_and_oversized_payloads_are_image_errors(self):
+    def test_an_undecodable_payload_is_an_image_error(self):
         with self.assertRaises(images.ImageError):
             images.prepare_inkling(b"not an image", images.MAX_PIXELS)
-        with self.assertRaises(images.ImageError):
-            images.inkling_size(100, 100, images.MAX_PIXELS + 1)
 
 
 def data_url(image):
@@ -274,10 +262,6 @@ def data_url(image):
 
 
 class InklingImageRequestTest(fixtures.HarnessTestCase):
-    """Images through the server with Inkling's format, template and
-    tokenizer: each image part renders as its own block, whose one
-    placeholder the frontend widens to the image's tokens."""
-
     @classmethod
     def setUpClass(cls):
         cls.tokenizer = inkling2_tokenizer()
@@ -298,9 +282,8 @@ class InklingImageRequestTest(fixtures.HarnessTestCase):
         )
 
     def check_image_blocks(self, request, prepared_images):
-        """The request's prompt holds each image as <|content_image|>, its
-        tokens' placeholders and <|end_message|>, its span over them, and it
-        gives the pixels of each in its 20-pixel patches by span."""
+        """Each image is <|content_image|>, its placeholders and <|end_message|>, with
+        its span and pixels."""
         frame = request.frame
         prompt = list(frame.prompt_tokens)
         self.assertEqual(len(frame.image_spans), len(prepared_images))

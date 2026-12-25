@@ -1,10 +1,5 @@
-"""Flint's GGUFs (general.architecture flint): the configuration and
-tokenizer the installer derives from a header like unsloth/flint-GGUF's
-flint-UD-Q4_K_XL.gguf (revision 20468edfc38ab43d6914cc88b08cbecb05d0fc62),
-and its installation of one. Its scalar metadata and its tensor table, read
-by HTTP range requests, are fixtures (dev/tests/fixtures/model-configs/flint),
-and so are the config.json and the chat template of the release it was made
-from, RecursiveSI/flint."""
+"""Flint's GGUFs: the configuration and tokenizer derived from the header of
+unsloth/flint-GGUF's flint-UD-Q4_K_XL.gguf (revision 20468edfc38a)."""
 
 import contextlib
 import io
@@ -131,9 +126,6 @@ class FlintGgufTests(unittest.TestCase):
         return gguf.Metadata(path)
 
     def test_the_derived_config_is_flint_s_own(self):
-        # The keys and values of the release's config.json, flat, that the
-        # header states: every size, the layer patterns, the router and the
-        # tokens that end a turn.
         config = gguf.model_config(self.metadata())
         release = json.loads((FIXTURES / "config.json").read_text())
         self.assertEqual(config, {key: release[key] for key in config})
@@ -208,9 +200,8 @@ class FlintGgufTests(unittest.TestCase):
         stated = header_values() | {"tokenizer.ggml.eog_token_ids": [150001, 150005]}
         config = gguf.model_config(self.metadata(stated))
         self.assertEqual(config["eos_token_id"], [150001, 150005])
-        # lmstudio-community's, ggml-org's, bartowski's, mradermacher's and
-        # prithivMLmods' state none: the IDs of Flint's stop tokens in the
-        # vocabulary are unsloth's list.
+        # Other publishers' headers state none: the IDs of Flint's stop tokens in the
+        # vocabulary.
         values = header_values()
         unsloth = values.pop("tokenizer.ggml.eog_token_ids")
         config = gguf.model_config(self.metadata(values))
@@ -344,10 +335,7 @@ class FlintGgufTests(unittest.TestCase):
         )
 
     def test_a_header_that_inserts_its_bos_is_refused_for_its_template(self):
-        # Flint's GGUFs insert no BOS, and its template writes none: it holds
-        # the BOS's text only to strip it from a message. A header that
-        # inserted the BOS would chat without one, so it is refused for its
-        # template, which does not name bos_token.
+        # The template holds the BOS's text only to strip it from a message.
         self.assertIn('replace("<|begin_of_text|>", ', TEMPLATE)
         values = header_values() | {"tokenizer.ggml.add_bos_token": True}
         with self.assertRaisesRegex(
@@ -373,9 +361,6 @@ class FlintGgufTests(unittest.TestCase):
         return path
 
     def test_a_repository_installs_text_only_without_language_only(self):
-        # Flint's models have no vision tower: an installation that serves
-        # images where it can serves Flint's text only, reads no projector its
-        # repository holds and needs no --language-only.
         family = families.named("Flint")
         repo, variant = "unsloth/flint-GGUF", "UD-Q4_K_XL"
         target = f"flint-{variant}.gguf"

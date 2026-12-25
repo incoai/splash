@@ -1,59 +1,41 @@
-"""The server's side of the Splash native protocol.
-
-It encodes client frames and decodes engine events; ``runtime/engine/
-Protocol.*`` does the reverse. ``dev/tests/engine/protocol_golden.txt`` pins
-the bytes both sides agree on.
-"""
+"""The native protocol's server side: encodes client frames, decodes engine events."""
 
 from __future__ import annotations
 
 import array
 import hashlib
 import math
+import os
 import struct
 import sys
 from dataclasses import dataclass, fields
 from enum import IntEnum, IntFlag
+from pathlib import Path
 from typing import TypeAlias
 
-PROTOCOL_VERSION = 20
-# A frame is its header, the magic, the protocol version, the frame type and
-# the payload length, then the payload.
+PROTOCOL_VERSION = 21
+# Magic, protocol version, frame type and payload length.
 FRAME_HEADER_BYTES = 16
-STATUS_SCHEMA_VERSION = 8
-# Score-only requests carry 2..255 distinct option token ids and produce no
-# generated tokens; a successful score DoneEvent returns one raw
-# final-position logit per requested token, in request order.
+STATUS_SCHEMA_VERSION = 9
+# Distinct option token ids per score-only request.
 MIN_SCORE_TOKENS = 2
 MAX_SCORE_TOKENS = 255
-# A thinking budget's end holds 1 to this many tokens, and its start, where
-# the model opens the reasoning itself, at most this many.
+# Tokens that close a budgeted request's thinking.
 MAX_THINKING_END_TOKENS = 64
-MAX_THINKING_START_TOKENS = 8
-# The least share of the time the engine keeps the GPU at work, in percent
-# (Types.hpp's kLeastGpuSharePercent): at 50 each command waits as long as it
-# ran.
+# In percent of the time; must match the engine's.
 LEAST_GPU_SHARE_PERCENT = 50
-# Patches per image, the most the vision encoder takes; the server's pixel
-# cap may allow fewer.
-MAX_IMAGE_PATCHES = 16384
-# A frame carries at most one image's pixels (ImagePixelsFrame), which the
-# patch limit bounds far below this.
+# Far above the pixels of the largest image.
 MAX_FRAME_PAYLOAD_BYTES = 256 * 1024 * 1024
 MAX_STATUS_JSON_BYTES = 32 * 1024 * 1024
 MAX_ERROR_STRING_BYTES = 1024 * 1024
 MAX_PROMPT_TOKENS = 1 << 20
-MAX_LOGICAL_OUTPUT_TOKENS = 1 << 20
 MAX_TOKEN_BATCH = 4096
 MAX_SIMULATION_TOKENS = 32
 # The parent of a mask request's first simulation token, its tree's root.
 NO_PARENT = 0xFFFFFFFF
-# The most words of a mask response's forced tokens: a row and a token for as
-# many tokens as a request simulates, after each of its rows.
+# Pairs of a row and a token: after each row, as many tokens as a request simulates.
 MAX_FORCED_WORDS = 2 * (MAX_SIMULATION_TOKENS + 1) * MAX_SIMULATION_TOKENS
-# Images a request carries, PDF pages among them, as the engine checks them
-# (ProtocolLimits::maxImageSpans): nothing is sized by the count, and the
-# context bounds what the images take.
+# Per request, PDF pages among them. Nothing is sized by the count.
 MAX_IMAGE_SPANS = 1024
 MAX_MASK_WORDS = 1 << 20
 
@@ -61,14 +43,14 @@ _MAGIC = b"SPLH"
 _HEADER = struct.Struct("<4sHHQ")
 # Replay can update the integer deadlines without decoding sampling floats.
 _REQUEST_HEAD = struct.Struct("<QBBQQ")
-_REQUEST = struct.Struct(_REQUEST_HEAD.format + "IIIffIffffQIIIQQIIIII")
+_REQUEST = struct.Struct(_REQUEST_HEAD.format + "IIIffIffffQIIIQQIIIIIIIIII")
 _IMAGE_SPAN = struct.Struct("<IIIIIIQQ")
 # Cancel and Stop: one request id.
 _REQUEST_END = struct.Struct("<Q")
 # Request id, mask request id, mask words, forced token words.
 _MASK_RESPONSE = struct.Struct("<QQII")
-_STATUS_REQUEST = struct.Struct("<Q")
-_RELEASE_REQUEST = struct.Struct("<Q")
+# StatusRequest and ReleaseRequest: one correlation id.
+_CORRELATION = struct.Struct("<Q")
 # Correlation id, percent.
 _GPU_SHARE = struct.Struct("<QI")
 # Request id, span index; the pixels follow.
@@ -99,7 +81,7 @@ assert (
     and sys.byteorder == "little"
 )
 assert _HEADER.size == FRAME_HEADER_BYTES
-assert _REQUEST.size == 122
+assert _REQUEST.size == 142
 assert _IMAGE_SPAN.size == 40
 assert _READY.size == 21
 assert _START.size == 27
@@ -110,7 +92,6 @@ assert _START_FAILED.size == 26
 assert _WARMING.size == 8
 
 REQUEST_FIXED_BYTES = _REQUEST.size
-IMAGE_SPAN_BYTES = _IMAGE_SPAN.size
 
 
 class FrameType(IntEnum):
@@ -160,7 +141,7 @@ class FailureClass(IntEnum):
     PROTOCOL_FATAL = 3
 
 
-# Issue codes travel by name; the values are runtime/engine/Protocol.hpp's.
+# Issue codes travel by name; the values must match the engine's.
 class IssueCode(IntEnum):
     NONE = 0
     BAD_MAGIC = 1
@@ -229,51 +210,30 @@ class ConstraintMode(IntEnum):
 
 
 class RequestFlag(IntFlag):
-    # Never select the model's stop tokens, so generation runs to its output
-    # limit. Only unconstrained generation can carry it.
+    # Never select the model's stop tokens. Unconstrained generation only.
     IGNORE_END_OF_SEQUENCE = 1 << 0
-    # Report the prompt's progress while it prefills (PromptProgressEvent).
+    # Report the prompt's progress while it prefills.
     RETURN_PROGRESS = 1 << 1
-    # While the thinking is open, never select the model's stop tokens: it
-    # ends only at the thinking budget's close or also_ends. Only
-    # unconstrained generation with a thinking budget can carry it.
+    # Never select stop tokens while the thinking is open. Needs a thinking
+    # budget and unconstrained generation.
     STRICT_THINKING = 1 << 2
-    # The model opens its thinking again after text (ChatFormat's
-    # reasoning_returns): its thinking budget counts every block it opens
-    # with the budget's start. Without it, only the block the output begins
-    # in or with. Only a request whose thinking budget has a start can carry
-    # it.
+    # The model may open its thinking again after text, and the budget counts
+    # every block. Needs a budget with a start.
     THINKING_RETURNS = 1 << 3
-    # The model's opening of its thinking is a message's header, which names
-    # the message's recipient in its token before the last (ChatFormat's
-    # think_header_ids): a block opens where the request's tokens come to
-    # end with the whole start, and once the budget has run out, the model
-    # never writes that recipient after the start's tokens before it. Only a
-    # request that carries THINKING_RETURNS and whose start holds 2 tokens or
-    # more can carry it.
+    # The thinking opens with a header whose token before the last names the
+    # recipient. Needs THINKING_RETURNS and a start of at least 2 tokens.
     THINKING_HEADER = 1 << 4
 
 
-# A request with any other bit set is a request error.
-_REQUEST_FLAG_BITS = int(
-    RequestFlag.IGNORE_END_OF_SEQUENCE
-    | RequestFlag.RETURN_PROGRESS
-    | RequestFlag.STRICT_THINKING
-    | RequestFlag.THINKING_RETURNS
-    | RequestFlag.THINKING_HEADER
-)
-# The flag the request frame sets itself when one of its image spans holds
-# more than one frame: the frame then ends with each span's frame count
-# (runtime/engine/Protocol.hpp kSpanFramesFlag). Bit 4 is left to RequestFlag.
+# Set by the request frame itself when some span holds more than one frame:
+# the frame then ends with each span's frame count.
 _SPAN_FRAMES = 1 << 5
 
 
 @dataclass(slots=True, frozen=True)
 class SamplingParameters:
-    """The defaults are greedy selection with nothing changing the logits,
-    which score requests require. A top_k of 0, or one past the vocabulary,
-    keeps every token; the default penalties change nothing, and a min_p of
-    0 drops no token."""
+    """The defaults are plain greedy selection, which score requests require.
+    A top_k of 0 or past the vocabulary keeps every token; a min_p of 0 drops none."""
 
     temperature: float = 0.0
     top_p: float = 1.0
@@ -284,7 +244,6 @@ class SamplingParameters:
     min_p: float = 0.0
 
 
-# The sampling options a request names, in the frame's order.
 SAMPLING_FIELDS: tuple[str, ...] = tuple(
     field.name for field in fields(SamplingParameters)
 )
@@ -292,23 +251,8 @@ SAMPLING_FIELDS: tuple[str, ...] = tuple(
 
 @dataclass(slots=True, frozen=True)
 class ImageSpan:
-    """One image in the prompt: its placeholder token run, the patch grid of
-    the prepared pixels, the image's own pixels at its top left before the
-    padding to that grid (zero: the whole grid), and a 128-bit digest of that
-    content. Placeholder token ids are identical for every image, so cache
-    identity keys on spans. patch, the side of a grid patch in pixels, is the
-    served tower's, which the engine knows: it is not part of the frame. A
-    request carries no pixels: the engine asks for those of the images it
-    encodes (PixelsRequestEvent), each sent in a frame of its own
-    (ImagePixelsFrame).
-
-    A span of two frames is a video's temporal group, whose tower embeds
-    each patch across both and pools its grid pool x pool before the merge:
-    its pixels are both frames back to back, each the grid's, its tokens
-    those of the pooled grid, and its digest that of both frames. The frame
-    count is on the wire (after the thinking tokens, where any span holds
-    more than one); pool, like patch, is the served tower's.
-    """
+    """One image, told apart in the cache by its digest, as placeholder ids are equal.
+    Two frames are a video's temporal group: pixels back to back, one digest."""
 
     offset: int
     tokens: int
@@ -336,21 +280,8 @@ class ImageSpan:
 
 @dataclass(slots=True, frozen=True)
 class ThinkingBudget:
-    """A request whose thinking a budget caps may select at most `tokens`
-    thinking tokens; the engine then selects the `end` tokens in order, the
-    last of which closes the block. Thinking also ends where the request
-    selects that close or `also_ends` first, such as a tool call's opening
-    that follows thinking directly; no other end token is either. `start`,
-    where not empty, is the tokens the model opens its reasoning with itself:
-    the output thinks under the budget from the last of them, or from its
-    start where the prompt ends with that token, and the budget ends with the
-    block, as its output opens no other (RequestFlag.THINKING_RETURNS), or
-    counts the thinking of every block the output opens together; once it
-    has run out, the model opens no other block. Where the start is a
-    message's header (RequestFlag.THINKING_HEADER), a block opens where the
-    request's tokens, its prompt's then its output's, end with all of it, and
-    once the budget has run out, the model writes the header's recipient, its
-    token before the last, after none of the header's tokens before it."""
+    """After `tokens` thinking tokens the engine selects `end`, whose last closes the
+    block, as `also_ends` does. `start`: what the model opens its thinking with."""
 
     tokens: int
     end: tuple[int, ...]
@@ -358,8 +289,19 @@ class ThinkingBudget:
     start: tuple[int, ...] = ()
 
 
-# The request frame's thinking budget tokens without one.
-_NO_THINKING_BUDGET = 0xFFFFFFFF
+# What the frame of a request without a budget holds in its place.
+_NO_THINKING_BUDGET = ThinkingBudget(tokens=0xFFFFFFFF, end=(), also_ends=0)
+
+_CALL_MARK_TOKENS = 4
+_ANY_TOKEN = 0xFFFFFFFF
+
+
+def call_opening(tag=None, mark=()):
+    """A request's call_opening: the token of a call's tag, and the first tokens of what
+    then only a call holds."""
+    mark = tuple(mark[:_CALL_MARK_TOKENS])
+    padding = (_ANY_TOKEN,) * (_CALL_MARK_TOKENS - len(mark))
+    return (_ANY_TOKEN if tag is None else tag, *padding, *mark)
 
 
 @dataclass(slots=True, frozen=True)
@@ -369,34 +311,27 @@ class RequestFrame:
     absolute_deadline_unix_micros: int
     remaining_deadline_micros: int
     logical_max_output_tokens: int
-    # Its uint32 words ("I"), the form the server keeps a prompt in from its
-    # tokenization on, which the frame copies as they are: a prompt runs to a
-    # million tokens.
+    # uint32 words ("I"), which the frame copies as they are.
     prompt_tokens: array.array
     sampling: SamplingParameters
     seed: int
     constraint: ConstraintMode
-    # Sorted, non-overlapping image spans, empty for text-only requests;
-    # their pixels follow as the engine asks for them (ImagePixelsFrame).
+    # Sorted and non-overlapping; the pixels follow when the engine asks for them.
     image_spans: tuple[ImageSpan, ...]
-    # Option token ids for score-only requests; empty means ordinary
-    # generation. Score tokens serialize after the image spans, and a
-    # thinking budget's end tokens and start tokens after them.
+    # Option token ids for score-only requests; empty means ordinary generation.
     score_tokens: tuple[int, ...]
-    # Trailing prompt tokens of the chat template's generation prompt; zero
-    # when unknown. It must leave at least one prompt token.
+    # Trailing prompt tokens of the chat template's generation prompt; 0 if unknown.
+    # It must leave at least one prompt token.
     generation_prompt_tokens: int
     flags: RequestFlag
-    # The request's cache_salt hashed to 128 bits (request_fields.cache_salt);
-    # zero without one.
+    # The request's cache_salt hashed to 128 bits; 0 without one.
     cache_salt: int
-    # Only a request whose thinking a budget caps has one, whether the
-    # generation prompt opened it or the model opens it itself; a score
-    # request never does.
     thinking_budget: ThinkingBudget | None = None
-    # Where the prompt's head (its system prompt and tools) ends; zero
-    # without one. It must leave at least one prompt token.
+    # Where the system prompt and tools end; 0 without them. It must leave at
+    # least one prompt token.
     head_tokens: int = 0
+    # The engine keeps the reply's state before its first call.
+    call_opening: tuple[int, ...] = call_opening()
 
 
 @dataclass(slots=True, frozen=True)
@@ -406,9 +341,8 @@ class CancelFrame:
 
 @dataclass(slots=True, frozen=True)
 class StopFrame:
-    """A client stop-condition match: the engine finishes the request as
-    Stop, a completion, or cancels it before its first token; a Done frame
-    still ends it."""
+    """A client stop condition matched: completes the request, or cancels it before
+    its first token. A Done frame still ends it."""
 
     request_id: int
 
@@ -419,11 +353,8 @@ class MaskResponseFrame:
     mask_request_id: int
     # Little-endian uint32 words, words_per_mask per mask row.
     mask_words: bytes
-    # Pairs of a mask row and a token the grammar forces after the row's
-    # path, the rows ascending and each row's tokens in order, at most as
-    # many a row as a request simulates (Ready's mask_rows less one), which
-    # keeps a response within the words the engine takes (Protocol.cpp's
-    # forcedWords).
+    # (mask row, forced token) pairs, rows ascending; the engine refuses more
+    # than mask_rows - 1 tokens a row.
     forced_tokens: tuple[int, ...]
 
 
@@ -434,19 +365,13 @@ class StatusRequestFrame:
 
 @dataclass(slots=True, frozen=True)
 class ReleaseRequestFrame:
-    """Give the weights back now, as the idle release does, when the engine
-    holds no request and restores none, with the idle release on or off;
-    answered by a status JSON with the same correlation id."""
+    """Give the weights back now if the engine is idle; a status JSON answers it."""
 
     correlation_id: int
 
 
 @dataclass(slots=True, frozen=True)
 class ImagePixelsFrame:
-    """The resized uint8 RGB pixels of the image of a request's span, by its
-    index in the request (ImageSpan.pixel_bytes of them), which the engine
-    asked for (PixelsRequestEvent)."""
-
     request_id: int
     span: int
     pixels: bytes
@@ -454,21 +379,16 @@ class ImagePixelsFrame:
 
 @dataclass(slots=True, frozen=True)
 class GpuShareFrame:
-    """Set the share of the time the engine keeps the GPU at work, in
-    percent, LEAST_GPU_SHARE_PERCENT to 100, as --gpu-share does at the
-    start; answered by a status JSON with the same correlation id."""
+    """Set the GPU share in percent; a status JSON answers it."""
 
     correlation_id: int
     percent: int
 
 
-# Sent before Ready once the engine holds its weights, as its warm-up begins
-# and as each step ends: on the first start after an update the warm-up also
-# prepares the GPU's programs, and the 27B's start then took 118 s on a 48 GB
-# M5 Pro.
+# Sent before Ready: once as the warm-up begins, then as each step ends.
 @dataclass(slots=True, frozen=True)
 class WarmingEvent:
-    # The steps done, those memory kept from running among them, of all.
+    # Includes the steps memory kept from running.
     steps_done: int
     steps: int
 
@@ -476,22 +396,20 @@ class WarmingEvent:
 @dataclass(slots=True, frozen=True)
 class ReadyEvent:
     max_concurrent_requests: int
-    # The context this start serves: the one asked for, or what its plan
-    # holds; a relaunch may serve less than the first engine did.
+    # What this start serves; a relaunch may serve less than the first engine did.
     max_context_tokens: int
-    # Requests may carry image spans; false for a model serving without vision.
+    # False for a model serving without vision.
     vision: bool
-    # The target's logit rows a token mask covers; the rows of one mask
-    # request, before the anchor and after each of a verify block's rows; and
-    # the tokens that end generation.
+    # mask_rows: the rows of one mask request, before the anchor and after each
+    # of a verify block's rows.
     vocabulary_size: int
     mask_rows: int
     stop_token_ids: tuple[int, ...]
+    # Holds the replies' tokens for the persistent cache; None without one.
+    replies_file: Path | None = None
 
 
-# Where the state a request resumes from was: none for a cold start, a RAM
-# copy, or the SSD cache's copy alone; the values are runtime/engine/
-# Types.hpp's.
+# Where the state a request resumes from was. The values must match the engine's.
 class StateSource(IntEnum):
     NONE = 0
     MEMORY = 1
@@ -499,9 +417,7 @@ class StateSource(IntEnum):
 
 
 class ReuseEnd(IntEnum):
-    """Why a start's reuse stopped (engine::ReuseEnd): nothing matched; the
-    prompt parts from the cache where the matched KV ends; KV matched past the
-    state it resumed from; or a read from the SSD cache failed."""
+    """Why a start reused no more of the cache."""
 
     NOTHING_MATCHED = 0
     PREFIX_END = 1
@@ -513,11 +429,8 @@ class ReuseEnd(IntEnum):
 class StartEvent:
     request_id: int
     lane: int
-    # What the request found in the cache: the tokens of the state it resumes
-    # from, zero for a cold start; the prompt's tokens whose KV the cache
-    # matched, the state's included; where that state was; and whether a
-    # matched block past the state once held a state that is gone from both
-    # tiers; why its reuse stopped, and that end's tokens (engine::StartFound).
+    # matched_prompt_tokens: the resumed state's; prefix_tokens: all whose KV
+    # matched. lost_state: a deeper state is gone from both memory and disk.
     matched_prompt_tokens: int
     prefix_tokens: int = 0
     state_source: StateSource = StateSource.NONE
@@ -546,29 +459,20 @@ class MaskRequestEvent:
     mask_request_id: int
     words_per_mask: int
     simulation_tokens: tuple[int, ...]
-    # Each token's parent, the index of the token before it on its path;
-    # the first token's is NO_PARENT. A parent comes before its child.
+    # The index of the token before each on its path, always a lower one; the
+    # first token's is NO_PARENT.
     parents: tuple[int, ...]
 
     @property
     def mask_rows(self) -> int:
-        """Rows before the first simulated token and after each token's path.
-
-        The initial request carries no tokens and therefore has one row. A
-        verify request carries its verify block's tree: its rows' tokens in
-        preorder, the pending anchor first, each with its parent row; its
-        target-logit rows consume masks beginning at row one, a row's mask
-        the one after its own path.
-        """
+        """One row before the first simulated token and one after each token's path."""
         return len(self.simulation_tokens) + 1
 
 
 @dataclass(slots=True, frozen=True)
 class PixelsRequestEvent:
-    """The engine asks for the pixels of the images of a request's spans, by
-    their index in the request, ascending: those its start or resume encodes,
-    past the prefix it restores, which it does not hold. It starts once each
-    is there (ImagePixelsFrame)."""
+    """The engine asks for the pixels of these image spans, by index, ascending.
+    The request starts once all of them have arrived."""
 
     request_id: int
     spans: tuple[int, ...]
@@ -589,32 +493,28 @@ class DoneEvent:
     prefill_micros: int
     decode_micros: int
     wall_micros: int
-    # Raw final-position logits for a score-only request, in requested token
-    # order; empty for generation and for cancelled or failed scoring.
+    # Raw final-position logits in requested token order; empty for generation
+    # and for failed or cancelled scoring.
     option_logits: tuple[float, ...]
-    # Tokens whose KV the request read from cached blocks another request
-    # computed, past its cached prefix.
+    # Tokens past the cached prefix whose KV another request had computed.
     deduplicated_tokens: int = 0
     drafted_tokens: int = 0
     accepted_draft_tokens: int = 0
     draft_cycles: int = 0
-    # A LENGTH end short of the request's logical maximum, at a bound of the
-    # engine's own: the SSD cache's quota, or memory a lone lane could not
-    # grow past. It ends the response as its context would.
+    # A LENGTH end short of the request's own maximum, at a memory or SSD quota
+    # bound of the engine.
     bounded: bool = False
 
 
 class CapacityLimit(IntEnum):
-    """What a request that cannot fit even alone lacked (engine::
-    CapacityLimit): memory, memory beside its images, an SSD cache that takes
-    no writes, or the SSD cache's quota of active KV; none for any other
-    failure."""
+    """What a request that cannot fit even alone lacked; NONE for any other failure."""
 
     NONE = 0
     MEMORY = 1
     IMAGE_MEMORY = 2
     CLOSED_DISK = 3
     DISK_QUOTA = 4
+    DISK_SPACE = 5
 
 
 @dataclass(slots=True, frozen=True)
@@ -624,25 +524,22 @@ class ErrorEvent:
     retryable: bool
     code: bytes
     message: bytes
-    # For a retryable request error, the seconds after which a retry may
-    # succeed, as when the SSD cache's write budget refills; 0 for at once.
+    # For a retryable request error: seconds until a retry may succeed.
     retry_after_seconds: int = 0
-    # For a request that cannot fit even alone, what it lacked and the most
-    # prompt tokens that holds it now, 0 where the engine cannot say.
+    # For a request that cannot fit even alone: what it lacked, and the most
+    # prompt tokens that fit now, 0 if unknown.
     capacity_limit: CapacityLimit = CapacityLimit.NONE
     fits_tokens: int = 0
 
 
-# The JSON is opaque to the transport: the document carries its own
-# schema_version.
+# The JSON is opaque to the transport: the document carries its own schema_version.
 @dataclass(slots=True, frozen=True)
 class StatusJsonEvent:
     correlation_id: int
     json: bytes
 
 
-# Why a start failed, for the restart decision and the app's words; the values
-# are runtime/engine/Protocol.hpp's.
+# The values must match the engine's.
 class StartFailureKind(IntEnum):
     INTERNAL = 0
     HOST_MEMORY = 1
@@ -652,22 +549,21 @@ class StartFailureKind(IntEnum):
     CONFIGURATION = 5
     MODEL = 6
     DEVICE = 7
-    # A start command failed for want of GPU memory: another process holds
-    # what the model's commands need; a retry would take it from that process.
+    # Another process holds the GPU memory the model needs; a retry would take
+    # it from that process.
     COMMAND_MEMORY = 8
 
 
-# What bounds a shortfall: the Metal budget the Mac gives, the one
-# --max-memory set, or the SSD cache's room for spilled KV.
+# What bounds a shortfall: the Mac's Metal budget, --max-memory, or the SSD
+# cache's room for spilled KV.
 class ShortfallBound(IntEnum):
     DEVICE_MEMORY = 0
     MAX_MEMORY = 1
     DISK = 2
 
 
-# Sent in place of Ready by a start that fails. The shortfall is all zero but
-# for MEMORY_BUDGET, which sets the bytes, and CONTEXT_BUDGET, the context
-# its plan holds.
+# Sent in place of Ready. The shortfall is all zero except for MEMORY_BUDGET
+# (bytes) and CONTEXT_BUDGET (context).
 @dataclass(slots=True, frozen=True)
 class StartFailedEvent:
     kind: StartFailureKind
@@ -703,9 +599,8 @@ EngineEvent: TypeAlias = (
 )
 
 
-# The supervision budgets the server and the engine time each other by, in
-# milliseconds (runtime/Supervision.hpp; protocol_golden.txt "supervision"
-# pins them).
+# How long the server and the engine wait for each other, in milliseconds.
+# Both sides must use the same values.
 @dataclass(slots=True, frozen=True)
 class Supervision:
     command_timeout_ms: int
@@ -763,9 +658,7 @@ def _fatal(code: IssueCode, message: str, request_id: int = 0) -> None:
 
 
 def _fail_request(code: IssueCode, message: str, request_id: int = 0) -> None:
-    """A client frame's failure fails the request it names. One that names
-    none cannot be answered as a request's error and fails the stream, as
-    the engine classifies it (Protocol.cpp requestIssue)."""
+    """Without a request to answer for, the error fails the stream."""
     _fail(
         FailureClass.REQUEST_ERROR if request_id else FailureClass.PROTOCOL_FATAL,
         code,
@@ -776,70 +669,6 @@ def _fail_request(code: IssueCode, message: str, request_id: int = 0) -> None:
 
 def _allocation_issue(message: str) -> ProtocolIssue:
     return _issue(FailureClass.ENGINE_UNHEALTHY, IssueCode.ALLOCATION_FAILURE, message)
-
-
-def _integer(value: object, minimum: int, maximum: int, label: str) -> int:
-    if type(value) is not int or not minimum <= value <= maximum:
-        raise ValueError(f"{label} must be an integer in [{minimum}, {maximum}]")
-    return value
-
-
-def _u32(value: object, label: str) -> int:
-    return _integer(value, 0, 0xFFFFFFFF, label)
-
-
-def _u64(value: object, label: str) -> int:
-    return _integer(value, 0, 0xFFFFFFFFFFFFFFFF, label)
-
-
-def _float32(value: object, label: str) -> float:
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        raise ValueError(f"{label} must be a float32 value")
-    try:
-        return struct.unpack("<f", struct.pack("<f", value))[0]
-    except (OverflowError, struct.error) as error:
-        raise ValueError(f"{label} must be a float32 value") from error
-
-
-def _sampling_values(sampling: SamplingParameters) -> tuple:
-    """The sampling block as the frame carries it, in its wire order."""
-    return (
-        _float32(sampling.temperature, "temperature"),
-        _float32(sampling.top_p, "top_p"),
-        _u32(sampling.top_k, "top_k"),
-        _float32(sampling.presence_penalty, "presence_penalty"),
-        _float32(sampling.frequency_penalty, "frequency_penalty"),
-        _float32(sampling.repetition_penalty, "repetition_penalty"),
-        _float32(sampling.min_p, "min_p"),
-    )
-
-
-_NEUTRAL_SAMPLING = _sampling_values(SamplingParameters())
-# A sampling temperature is 0 or a normal float32: the kernels divide by it,
-# and Metal flushes a subnormal one to zero.
-_FLOAT32_MIN = float.fromhex("0x1p-126")
-
-
-def _enum_value(value: object, enum_type: type[IntEnum], label: str) -> IntEnum:
-    if isinstance(value, bool):
-        raise ValueError(f"{label} is not defined by native protocol")
-    try:
-        return enum_type(value)
-    except (TypeError, ValueError) as error:
-        raise ValueError(f"{label} is not defined by native protocol") from error
-
-
-def _bytes(value: object, label: str) -> bytes:
-    if type(value) is not bytes:
-        raise ValueError(f"{label} must be bytes")
-    return value
-
-
-def _words(values: object, label: str) -> array.array:
-    """A tuple of uint32 words as an array, laid out as the frame carries them."""
-    if type(values) is not tuple:
-        raise ValueError(f"{label} must be a tuple of uint32 values")
-    return array.array("I", (_u32(value, f"{label} element") for value in values))
 
 
 def _payload_bounds(frame_type: FrameType) -> tuple[int, int]:
@@ -853,19 +682,15 @@ def _payload_bounds(frame_type: FrameType) -> tuple[int, int]:
                 _MASK_RESPONSE.size,
                 _MASK_RESPONSE.size + (MAX_MASK_WORDS + MAX_FORCED_WORDS) * 4,
             )
-        case FrameType.STATUS_REQUEST:
-            bounds = (_STATUS_REQUEST.size, _STATUS_REQUEST.size)
-        case FrameType.RELEASE_REQUEST:
-            bounds = (_RELEASE_REQUEST.size, _RELEASE_REQUEST.size)
+        case FrameType.STATUS_REQUEST | FrameType.RELEASE_REQUEST:
+            bounds = (_CORRELATION.size, _CORRELATION.size)
         case FrameType.GPU_SHARE:
             bounds = (_GPU_SHARE.size, _GPU_SHARE.size)
         case FrameType.IMAGE_PIXELS:
-            # An image of the most patches, the engine checks, of the tower's
-            # side, which the frame does not name.
+            # The engine checks the exact size: the frame does not name the patch side.
             bounds = (_IMAGE_PIXELS.size + 1, MAX_FRAME_PAYLOAD_BYTES)
         case FrameType.READY:
-            # The stop tokens are the target's, inside its vocabulary; the
-            # frame limit is the bound.
+            # The number of stop tokens is not limited here.
             bounds = (_READY.size, MAX_FRAME_PAYLOAD_BYTES)
         case FrameType.PROMPT_PROGRESS:
             bounds = (_PROMPT_PROGRESS.size, _PROMPT_PROGRESS.size)
@@ -918,229 +743,11 @@ def _payload_length_issue(
     return None
 
 
-def _image_spans_check(request: RequestFrame, prompt_tokens: int) -> None:
-    previous_end = 0
-    for span in request.image_spans:
-        offset = _u32(span.offset, "image span offset")
-        tokens = _u32(span.tokens, "image span tokens")
-        grid_height = _u32(span.grid_height, "image grid height")
-        grid_width = _u32(span.grid_width, "image grid width")
-        _u64(span.digest_lo, "image digest")
-        _u64(span.digest_hi, "image digest")
-        content_height = _u32(span.content_height, "image content height")
-        content_width = _u32(span.content_width, "image content width")
-        frames, pool = _u32(span.frames, "image span frames"), span.pool
-        if frames not in (1, 2) or (frames == 1) != (pool == 1) or pool not in (1, 2):
-            raise ValueError("image span holds frames the model's tower does not take")
-        unit = 2 * pool
-        if (
-            grid_height < unit
-            or grid_width < unit
-            or grid_height % unit
-            or grid_width % unit
-            or grid_height * grid_width > MAX_IMAGE_PATCHES
-        ):
-            raise ValueError(
-                "image grid must span whole merged tokens a side and stay within "
-                "the patch limit"
-            )
-        if tokens != (grid_height // unit) * (grid_width // unit):
-            raise ValueError("image span tokens must equal the merged grid size")
-        if (
-            content_height > grid_height * span.patch
-            or content_width > grid_width * span.patch
-        ):
-            raise ValueError("image content must lie inside its grid")
-        if offset < previous_end or offset + tokens > prompt_tokens:
-            raise ValueError(
-                "image spans must be sorted, non-overlapping runs inside the prompt"
-            )
-        previous_end = offset + tokens
-
-
-def _validated_request(
-    request: RequestFrame,
-) -> tuple[array.array, array.array, tuple, array.array, array.array]:
-    """The request's prompt and score words as uint32 arrays, its float32
-    sampling block and its thinking end and start words, checked once; raises a
-    ProtocolError with the first rule the request breaks."""
-    try:
-        request_id = _u64(request.request_id, "request id")
-        if not request_id:
-            raise ValueError("request id must be non-zero")
-    except ValueError as error:
-        _fail_request(IssueCode.INVALID_REQUEST_ID, str(error))
-    try:
-        _enum_value(request.priority, RequestPriority, "request priority")
-        constraint = _enum_value(request.constraint, ConstraintMode, "constraint mode")
-        flags = _u32(
-            int(request.flags)
-            if isinstance(request.flags, RequestFlag)
-            else request.flags,
-            "request flags",
-        )
-        if flags & ~_REQUEST_FLAG_BITS:
-            raise ValueError("request flags are not defined by native protocol")
-    except ValueError as error:
-        _fail_request(IssueCode.INVALID_ENUM_VALUE, str(error), request_id)
-    try:
-        absolute = _u64(request.absolute_deadline_unix_micros, "absolute deadline")
-        remaining = _u64(request.remaining_deadline_micros, "remaining deadline")
-        if not absolute or not remaining:
-            raise ValueError("absolute and remaining deadlines must be non-zero")
-    except ValueError as error:
-        _fail_request(IssueCode.INVALID_DEADLINE, str(error), request_id)
-    try:
-        output_tokens = _u32(request.logical_max_output_tokens, "logical max output")
-        prompt = request.prompt_tokens
-        if type(prompt) is not array.array or prompt.typecode != "I":
-            raise ValueError("prompt tokens must be an array of uint32 values")
-        scores = _words(request.score_tokens, "score tokens")
-        if scores:
-            if output_tokens:
-                _fail_request(
-                    IssueCode.INVALID_COUNT,
-                    "score requests must not generate output tokens",
-                    request_id,
-                )
-        elif not output_tokens or output_tokens > MAX_LOGICAL_OUTPUT_TOKENS:
-            raise ValueError("logical max output token count exceeds its limit")
-        if not prompt or len(prompt) > MAX_PROMPT_TOKENS:
-            raise ValueError("prompt token count exceeds its limit")
-        if len(request.image_spans) > MAX_IMAGE_SPANS:
-            raise ValueError("image span count exceeds its limit")
-    except ValueError as error:
-        _fail_request(IssueCode.LIMIT_EXCEEDED, str(error), request_id)
-    try:
-        _image_spans_check(request, len(prompt))
-        generation = _u32(request.generation_prompt_tokens, "generation prompt tokens")
-        if generation >= len(prompt):
-            raise ValueError("generation prompt must leave a prompt token")
-        if _u32(request.head_tokens, "head tokens") >= len(prompt):
-            raise ValueError("head must leave a prompt token")
-        if scores and request.image_spans:
-            raise ValueError("score requests are text-only")
-        if scores and (
-            len(scores) < MIN_SCORE_TOKENS
-            or len(scores) > MAX_SCORE_TOKENS
-            or len(set(scores)) != len(scores)
-        ):
-            raise ValueError(
-                f"score requests need {MIN_SCORE_TOKENS}..{MAX_SCORE_TOKENS} "
-                "distinct option tokens"
-            )
-    except ValueError as error:
-        _fail_request(IssueCode.INVALID_COUNT, str(error), request_id)
-    try:
-        sampling = _sampling_values(request.sampling)
-        temperature, top_p, _, presence, frequency, repetition, min_p = sampling
-        if (
-            not (temperature == 0.0 or _FLOAT32_MIN <= temperature < math.inf)
-            or not math.isfinite(top_p)
-            or not 0.0 < top_p <= 1.0
-            or not 0.0 <= min_p <= 1.0
-        ):
-            raise ValueError(
-                "sampling requires temperature 0 or at least FLT_MIN, top_p in "
-                "(0,1] and min_p in [0,1]"
-            )
-        if (
-            not abs(presence) <= 2.0
-            or not abs(frequency) <= 2.0
-            or not math.isfinite(repetition)
-            or repetition <= 0.0
-        ):
-            raise ValueError(
-                "sampling requires presence and frequency penalties in "
-                "[-2,2] and a positive repetition penalty"
-            )
-        if scores and sampling != _NEUTRAL_SAMPLING:
-            raise ValueError("score requests require default greedy sampling")
-    except (AttributeError, ValueError) as error:
-        _fail_request(IssueCode.INVALID_SAMPLING, str(error), request_id)
-    thinking = request.thinking_budget
-    end = array.array("I")
-    start = array.array("I")
-    if thinking is not None:
-        try:
-            if scores:
-                raise ValueError("score requests take no thinking budget")
-            _integer(thinking.tokens, 0, _NO_THINKING_BUDGET - 1, "thinking budget")
-            end = _words(thinking.end, "thinking end tokens")
-            start = _words(thinking.start, "thinking start tokens")
-            also_ends = _u32(thinking.also_ends, "thinking end token")
-            if not 1 <= len(end) <= MAX_THINKING_END_TOKENS:
-                raise ValueError(
-                    f"thinking end token count must be in [1, {MAX_THINKING_END_TOKENS}]"
-                )
-            if len(start) > MAX_THINKING_START_TOKENS:
-                raise ValueError(
-                    "thinking start token count must be at most "
-                    f"{MAX_THINKING_START_TOKENS}"
-                )
-            # Thinking ends where its end does, and nowhere inside it.
-            if end[-1] in end[:-1] or also_ends in end[:-1]:
-                raise ValueError("only the last thinking end token may end thinking")
-        except (AttributeError, ValueError) as error:
-            _fail_request(IssueCode.INVALID_COUNT, str(error), request_id)
-    if scores and constraint is not ConstraintMode.NONE:
-        _fail_request(
-            IssueCode.INVALID_CONSTRAINT,
-            "score requests do not accept output constraints",
-            request_id,
-        )
-    # A grammar decides where constrained output ends.
-    if flags & RequestFlag.IGNORE_END_OF_SEQUENCE and (
-        scores or constraint is not ConstraintMode.NONE
-    ):
-        _fail_request(
-            IssueCode.INVALID_CONSTRAINT,
-            "only unconstrained generation can ignore end-of-sequence",
-            request_id,
-        )
-    # Strict thinking ends where the thinking budget's end does.
-    if flags & RequestFlag.STRICT_THINKING and (
-        scores or constraint is not ConstraintMode.NONE or thinking is None
-    ):
-        _fail_request(
-            IssueCode.INVALID_CONSTRAINT,
-            "only unconstrained generation with a thinking budget can think strictly",
-            request_id,
-        )
-    # Thinking opens again where the budget's start does.
-    if flags & RequestFlag.THINKING_RETURNS and not start:
-        _fail_request(
-            IssueCode.INVALID_COUNT,
-            "only a thinking budget with a start can open thinking again",
-            request_id,
-        )
-    # A header's recipient is the start's token before its close.
-    if flags & RequestFlag.THINKING_HEADER and (
-        not flags & RequestFlag.THINKING_RETURNS or len(start) < 2
-    ):
-        _fail_request(
-            IssueCode.INVALID_COUNT,
-            "only thinking that opens again can open at a header of 2 tokens or more",
-            request_id,
-        )
-    try:
-        _u64(request.seed, "seed")
-        _integer(request.cache_salt, 0, (1 << 128) - 1, "cache salt")
-    except ValueError as error:
-        _fail_request(IssueCode.INTEGER_OVERFLOW, str(error), request_id)
-    return prompt, scores, sampling, end, start
-
-
-def _mask_payload(values):
-    if not isinstance(values, bytes):
-        raise ValueError("mask words must be bytes")
-    if len(values) % 4:
-        raise ValueError("mask bytes must contain complete uint32 words")
-    return values
-
-
-def _frame(frame_type: FrameType, payload_bytes: int) -> bytearray:
-    """A frame's header, in a buffer sized for the payload written after it."""
+def _frame(frame_type: FrameType, payload_bytes: int, request_id: int = 0) -> bytearray:
+    """A frame's header, in a buffer sized for the payload written after it. The engine
+    ends the stream at a length out of bounds, so here one is the request's error."""
+    if issue := _payload_length_issue(frame_type, payload_bytes):
+        _fail_request(issue.code, issue.message, request_id)
     frame = bytearray(FRAME_HEADER_BYTES + payload_bytes)
     _HEADER.pack_into(
         frame, 0, _MAGIC, PROTOCOL_VERSION, int(frame_type), payload_bytes
@@ -1148,13 +755,21 @@ def _frame(frame_type: FrameType, payload_bytes: int) -> bytearray:
     return frame
 
 
+def _fixed_frame(
+    frame_type: FrameType, layout: struct.Struct, *values: int
+) -> bytearray:
+    """A frame of fixed fields alone."""
+    frame = _frame(frame_type, layout.size)
+    layout.pack_into(frame, FRAME_HEADER_BYTES, *values)
+    return frame
+
+
 def _request_frame(request: RequestFrame) -> bytearray:
-    """The whole request frame, header included, in one buffer that each part
-    is copied into once: a prompt runs to a million tokens."""
-    prompt, scores, sampling, end, start = _validated_request(request)
-    spans = request.image_spans
-    # Each span's frame count after the thinking tokens, where one holds more
-    # than an image's one.
+    """The whole frame in one buffer: a prompt can hold a million tokens."""
+    prompt, spans = request.prompt_tokens, request.image_spans
+    thinking = request.thinking_budget or _NO_THINKING_BUDGET
+    scores = array.array("I", request.score_tokens)
+    end, start = array.array("I", thinking.end), array.array("I", thinking.start)
     frames = (
         array.array("I", (span.frames for span in spans))
         if any(span.frames != 1 for span in spans)
@@ -1167,9 +782,7 @@ def _request_frame(request: RequestFrame) -> bytearray:
     start_offset = end_offset + 4 * len(end)
     frames_offset = start_offset + 4 * len(start)
     payload_bytes = frames_offset + 4 * len(frames) - FRAME_HEADER_BYTES
-    if issue := _payload_length_issue(FrameType.REQUEST, payload_bytes):
-        _fail_request(issue.code, issue.message, request.request_id)
-    frame = _frame(FrameType.REQUEST, payload_bytes)
+    frame = _frame(FrameType.REQUEST, payload_bytes, request.request_id)
     _REQUEST.pack_into(
         frame,
         FRAME_HEADER_BYTES,
@@ -1179,28 +792,23 @@ def _request_frame(request: RequestFrame) -> bytearray:
         request.absolute_deadline_unix_micros,
         request.remaining_deadline_micros,
         request.logical_max_output_tokens,
-        len(request.prompt_tokens),
-        len(request.image_spans),
-        *sampling,
+        len(prompt),
+        len(spans),
+        *(getattr(request.sampling, name) for name in SAMPLING_FIELDS),
         request.seed,
-        len(request.score_tokens),
+        len(scores),
         request.generation_prompt_tokens,
         int(request.flags) | (_SPAN_FRAMES if frames else 0),
         request.cache_salt & 0xFFFFFFFFFFFFFFFF,
         request.cache_salt >> 64,
-        *(
-            (_NO_THINKING_BUDGET, 0, 0)
-            if request.thinking_budget is None
-            else (
-                request.thinking_budget.tokens,
-                len(end),
-                request.thinking_budget.also_ends,
-            )
-        ),
+        thinking.tokens,
+        len(end),
+        thinking.also_ends,
         request.head_tokens,
         len(start),
+        *request.call_opening,
     )
-    for index, span in enumerate(request.image_spans):
+    for index, span in enumerate(spans):
         _IMAGE_SPAN.pack_into(
             frame,
             spans_offset + index * _IMAGE_SPAN.size,
@@ -1223,118 +831,36 @@ def _request_frame(request: RequestFrame) -> bytearray:
     return frame
 
 
-def _request_end_frame(frame_type: FrameType, request_id: object) -> bytearray:
-    """A Cancel or Stop frame: one non-zero request id."""
-    name = frame_type.name.lower()
-    try:
-        if not _u64(request_id, f"{name} request id"):
-            raise ValueError(f"{name} request id must be non-zero")
-    except ValueError as error:
-        _fail_request(IssueCode.INVALID_REQUEST_ID, str(error))
-    frame = _frame(frame_type, _REQUEST_END.size)
-    _REQUEST_END.pack_into(frame, FRAME_HEADER_BYTES, request_id)
-    return frame
-
-
 def _mask_response_frame(response: MaskResponseFrame) -> bytearray:
-    request_id = 0
-    try:
-        request_id = _u64(response.request_id, "mask response request id")
-        mask_request_id = _u64(response.mask_request_id, "mask request id")
-        if not request_id or not mask_request_id:
-            raise ValueError("mask response request ids must be non-zero")
-    except ValueError as error:
-        _fail_request(IssueCode.INVALID_REQUEST_ID, str(error), request_id)
-    try:
-        mask = _mask_payload(response.mask_words)
-        forced = _words(response.forced_tokens, "forced tokens").tobytes()
-        if not mask or len(mask) // 4 > MAX_MASK_WORDS:
-            raise ValueError("mask response word count exceeds its limit")
-        if len(forced) // 4 > MAX_FORCED_WORDS or len(forced) % 8:
-            raise ValueError(
-                "mask response forced tokens are not pairs within their limit"
-            )
-    except ValueError as error:
-        _fail_request(IssueCode.LIMIT_EXCEEDED, str(error), request_id)
-    frame = _frame(
-        FrameType.MASK_RESPONSE, _MASK_RESPONSE.size + len(mask) + len(forced)
-    )
+    mask, forced = response.mask_words, array.array("I", response.forced_tokens)
+    mask_offset = FRAME_HEADER_BYTES + _MASK_RESPONSE.size
+    forced_offset = mask_offset + len(mask)
+    payload_bytes = forced_offset + 4 * len(forced) - FRAME_HEADER_BYTES
+    frame = _frame(FrameType.MASK_RESPONSE, payload_bytes, response.request_id)
     _MASK_RESPONSE.pack_into(
         frame,
         FRAME_HEADER_BYTES,
-        request_id,
-        mask_request_id,
+        response.request_id,
+        response.mask_request_id,
         len(mask) // 4,
-        len(forced) // 4,
+        len(forced),
     )
-    start = FRAME_HEADER_BYTES + _MASK_RESPONSE.size
-    frame[start : start + len(mask)] = mask
-    frame[start + len(mask) :] = forced
-    return frame
-
-
-def _status_request_frame(request: StatusRequestFrame) -> bytearray:
-    try:
-        correlation_id = _u64(request.correlation_id, "status correlation id")
-    except ValueError as error:
-        _fail_request(IssueCode.INTEGER_OVERFLOW, str(error))
-    frame = _frame(FrameType.STATUS_REQUEST, _STATUS_REQUEST.size)
-    _STATUS_REQUEST.pack_into(frame, FRAME_HEADER_BYTES, correlation_id)
-    return frame
-
-
-def _release_request_frame(request: ReleaseRequestFrame) -> bytearray:
-    try:
-        correlation_id = _u64(request.correlation_id, "release correlation id")
-    except ValueError as error:
-        _fail_request(IssueCode.INTEGER_OVERFLOW, str(error))
-    frame = _frame(FrameType.RELEASE_REQUEST, _RELEASE_REQUEST.size)
-    _RELEASE_REQUEST.pack_into(frame, FRAME_HEADER_BYTES, correlation_id)
+    frame[mask_offset:forced_offset] = mask
+    frame[forced_offset:] = forced.tobytes()
     return frame
 
 
 def _image_pixels_frame(pixels: ImagePixelsFrame) -> bytearray:
-    """An image's pixels, copied once into the frame's buffer."""
-    request_id = 0
-    try:
-        request_id = _u64(pixels.request_id, "image pixels request id")
-        if not request_id:
-            raise ValueError("image pixels request id must be non-zero")
-        span = _u32(pixels.span, "image pixels span")
-    except ValueError as error:
-        _fail_request(IssueCode.INVALID_REQUEST_ID, str(error), request_id)
-    payload_bytes = _IMAGE_PIXELS.size + len(_bytes(pixels.pixels, "image pixels"))
-    if issue := _payload_length_issue(FrameType.IMAGE_PIXELS, payload_bytes):
-        _fail_request(issue.code, issue.message, request_id)
-    frame = _frame(FrameType.IMAGE_PIXELS, payload_bytes)
-    _IMAGE_PIXELS.pack_into(frame, FRAME_HEADER_BYTES, request_id, span)
+    payload_bytes = _IMAGE_PIXELS.size + len(pixels.pixels)
+    frame = _frame(FrameType.IMAGE_PIXELS, payload_bytes, pixels.request_id)
+    _IMAGE_PIXELS.pack_into(frame, FRAME_HEADER_BYTES, pixels.request_id, pixels.span)
     with memoryview(frame) as view:
         view[FRAME_HEADER_BYTES + _IMAGE_PIXELS.size :] = pixels.pixels
     return frame
 
 
-def _gpu_share_frame(share: GpuShareFrame) -> bytearray:
-    try:
-        correlation_id = _u64(share.correlation_id, "GPU share correlation id")
-    except ValueError as error:
-        _fail_request(IssueCode.INTEGER_OVERFLOW, str(error))
-    if (
-        not isinstance(share.percent, int)
-        or isinstance(share.percent, bool)
-        or not LEAST_GPU_SHARE_PERCENT <= share.percent <= 100
-    ):
-        _fail_request(
-            IssueCode.LIMIT_EXCEEDED,
-            f"GPU share must be from {LEAST_GPU_SHARE_PERCENT} to 100 percent",
-        )
-    frame = _frame(FrameType.GPU_SHARE, _GPU_SHARE.size)
-    _GPU_SHARE.pack_into(frame, FRAME_HEADER_BYTES, correlation_id, share.percent)
-    return frame
-
-
-# What a request's fingerprint leaves out: what differs between a request and
-# its retry (its id, priority, deadlines and seed, random per request unless
-# the client sets it).
+# What may differ between a request and its retry; the seed is random unless
+# the client sets it.
 _UNFINGERPRINTED = frozenset(
     {
         "request_id",
@@ -1348,8 +874,7 @@ _TOKEN_FIELDS = frozenset({"prompt_tokens", "score_tokens"})
 
 
 def request_fingerprint(request: RequestFrame) -> bytes:
-    """The SHA-256 of what a request asks the engine, which its retries share:
-    every field but those _UNFINGERPRINTED names."""
+    """The SHA-256 of what a request asks the engine, the same for its retries."""
     digest = hashlib.sha256()
     for field in fields(RequestFrame):
         if field.name in _UNFINGERPRINTED:
@@ -1364,29 +889,38 @@ def request_fingerprint(request: RequestFrame) -> bytes:
 
 
 def serialize_message(message: ClientMessage) -> bytearray:
-    """Validate and serialize one client message as a whole frame, built in
-    one buffer: an image's pixels are copied once."""
+    """A client frame. The engine checks what it says, and refuses it with an Error event;
+    here fails only what no frame can hold."""
     try:
         if isinstance(message, RequestFrame):
             return _request_frame(message)
         if isinstance(message, CancelFrame):
-            return _request_end_frame(FrameType.CANCEL, message.request_id)
+            return _fixed_frame(FrameType.CANCEL, _REQUEST_END, message.request_id)
         if isinstance(message, MaskResponseFrame):
             return _mask_response_frame(message)
         if isinstance(message, StatusRequestFrame):
-            return _status_request_frame(message)
+            return _fixed_frame(
+                FrameType.STATUS_REQUEST, _CORRELATION, message.correlation_id
+            )
         if isinstance(message, ReleaseRequestFrame):
-            return _release_request_frame(message)
+            return _fixed_frame(
+                FrameType.RELEASE_REQUEST, _CORRELATION, message.correlation_id
+            )
         if isinstance(message, StopFrame):
-            return _request_end_frame(FrameType.STOP, message.request_id)
+            return _fixed_frame(FrameType.STOP, _REQUEST_END, message.request_id)
         if isinstance(message, GpuShareFrame):
-            return _gpu_share_frame(message)
+            return _fixed_frame(
+                FrameType.GPU_SHARE, _GPU_SHARE, message.correlation_id, message.percent
+            )
         if isinstance(message, ImagePixelsFrame):
             return _image_pixels_frame(message)
     except MemoryError as error:
         raise ProtocolError(
             _allocation_issue("allocation failed while serializing a client frame")
         ) from error
+    except (OverflowError, TypeError, ValueError, struct.error) as error:
+        request_id = getattr(message, "request_id", 0)
+        _fail_request(IssueCode.LIMIT_EXCEEDED, str(error), request_id)
     _fail(
         FailureClass.PROTOCOL_FATAL,
         IssueCode.UNKNOWN_FRAME_TYPE,
@@ -1405,13 +939,11 @@ def _checked_frame(frame: Frame) -> tuple[FrameType, bytes]:
                 "frame type is not defined by native protocol",
             )
         ) from error
-    try:
-        payload = _bytes(frame.payload, "frame payload")
-    except ValueError as error:
-        _fatal(IssueCode.INVALID_PAYLOAD_LENGTH, str(error))
-    if issue := _payload_length_issue(frame_type, len(payload)):
+    if type(frame.payload) is not bytes:
+        _fatal(IssueCode.INVALID_PAYLOAD_LENGTH, "frame payload must be bytes")
+    if issue := _payload_length_issue(frame_type, len(frame.payload)):
         raise ProtocolError(issue)
-    return frame_type, payload
+    return frame_type, frame.payload
 
 
 def serialize_frame(frame: Frame) -> bytes:
@@ -1430,13 +962,8 @@ def serialize_frame(frame: Frame) -> bytes:
 
 
 def refresh_request_deadline(frame: bytes, now_unix_micros: int) -> bytes:
-    """Re-stamp a REQUEST frame's absolute deadline as ``now`` plus its budget.
-
-    Every other byte, and every other frame type, is left as it is. Only the
-    integer head is unpacked: decoding and repacking a signaling NaN would
-    change its bits. Invalid and incomplete frames may be the reason for the
-    trace, so no validator runs and short fixed prefixes pass through.
-    """
+    """Set a REQUEST frame's absolute deadline to now plus its budget; leave others.
+    Repack only the integer head: repacking a signaling NaN would change its bits."""
     if len(frame) < _HEADER.size + _REQUEST.size:
         return frame
     _, _, frame_type, _ = _HEADER.unpack_from(frame)
@@ -1481,7 +1008,10 @@ def _decode_event(frame: Frame) -> EngineEvent:
         concurrent, context, vision, vocabulary, rows, stop_count = _READY.unpack_from(
             payload
         )
-        stops = _tail(payload, _READY.size, stop_count, "I", "stop token", 0)
+        stops_end = _READY.size + stop_count * 4
+        stops = _tail(
+            payload[:stops_end], _READY.size, stop_count, "I", "stop token", 0
+        )
         if vision > 1:
             _fatal(IssueCode.INVALID_ENUM_VALUE, "ready vision must be a boolean")
         if not concurrent or not context or not vocabulary or not rows or not stops:
@@ -1494,7 +1024,16 @@ def _decode_event(frame: Frame) -> EngineEvent:
                 IssueCode.INVALID_COUNT,
                 "ready event stop token is outside the vocabulary",
             )
-        return ReadyEvent(concurrent, context, bool(vision), vocabulary, rows, stops)
+        replies_file = os.fsdecode(payload[stops_end:])
+        return ReadyEvent(
+            concurrent,
+            context,
+            bool(vision),
+            vocabulary,
+            rows,
+            stops,
+            Path(replies_file) if replies_file else None,
+        )
     if frame_type is FrameType.START_FAILED:
         kind, bound, required, budget, plan_context, message_bytes = (
             _START_FAILED.unpack_from(payload)
@@ -1579,8 +1118,7 @@ def _decode_event(frame: Frame) -> EngineEvent:
                 "mask request ids must be non-zero",
                 request_id,
             )
-        # The first token is the tree's root, and every other follows one
-        # before it.
+        # The first token is the tree's root, and every other follows one before it.
         if parents and (
             parents[0] != NO_PARENT
             or any(parent >= row for row, parent in enumerate(parents) if row)
@@ -1766,7 +1304,6 @@ def _decode_event(frame: Frame) -> EngineEvent:
 
 
 def decode_frame(frame: Frame) -> EngineEvent:
-    """Decode and strictly validate one engine event."""
 
     try:
         return _decode_event(frame)
@@ -1777,8 +1314,7 @@ def decode_frame(frame: Frame) -> EngineEvent:
 
 
 class FrameParser:
-    """Incremental, one-frame-at-a-time parser of engine events. A client
-    frame type is an unknown frame type."""
+    """Incremental, one-frame-at-a-time parser of engine events."""
 
     def __init__(self):
         self._header = bytearray()
@@ -1831,18 +1367,7 @@ class FrameParser:
 
         if self._terminal_issue:
             raise RuntimeError("frame parser used after it failed")
-        try:
-            view = memoryview(data).cast("B")
-        except (TypeError, ValueError) as error:
-            return self._fail(
-                0,
-                _issue(
-                    FailureClass.PROTOCOL_FATAL,
-                    IssueCode.INVALID_PAYLOAD_LENGTH,
-                    f"parser input must be a contiguous byte buffer: {error}",
-                ),
-            )
-
+        view = memoryview(data)
         consumed = 0
         while consumed < len(view):
             if not self._reading_payload:

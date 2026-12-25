@@ -1,9 +1,6 @@
 #pragma once
 
-// The control pass's host claim as a test drives it on its engine's governor
-// (MemoryGovernor::controlPass): its rights follow the pressure (takeRights),
-// and it takes in its scope, as a lane's release allocates the Index extents
-// its pages move into.
+// The host claim of MemoryGovernor::controlPass, for tests that drive it alone.
 
 #include "engine/MemoryGovernor.hpp"
 #include "model/SlotFile.hpp"

@@ -1,8 +1,7 @@
-"""HTTP routing and serving-process startup. One table names each endpoint's
-handler; each API's handlers, request conversion and answers live in its
-module in dialects/."""
+"""HTTP routing and serving-process startup; each API's handlers live in dialects/."""
 
 import argparse
+import atexit
 import errno
 import ipaddress
 import json
@@ -72,53 +71,38 @@ from .images import (
 from .latency import RequestLatency
 from .metrics import prometheus_metrics
 from .origins import ANY_ORIGIN
-from .output import (
-    ReasoningSplitter,
-    StreamingToolCallProjector,
-    rejected_calls_line,
-    unmark,
-    validate_response_content,
-)
+from .output import OutputReader, rejected_calls_line, validate_response_content
 from .protocol import LEAST_GPU_SHARE_PERCENT, MAX_IMAGE_SPANS
 from .thinking import ThinkingCodec, ThinkingKeyError, load_thinking_key
 from .tokenization import load_tokenizer
 
-# Request bodies held at once, from upload through preparation and, for what
-# a generation retains of them, until it ends, take at most max(this, twice
-# --max-request-size) bytes, so two of the largest requests always fit.
+# Bytes of request bodies held at once, raised to twice --max-request-size so that two
+# of the largest requests always fit.
 DEFAULT_REQUEST_BODY_BUDGET = 512 * 1024 * 1024
 HTTP_IO_TIMEOUT = 30.0
 HTTP_UPLOAD_BYTES_PER_SECOND = 512 * 1024
-# Native events wake a waiting request at once; this only bounds how late a
-# client disconnect is noticed.
+# Seconds. Native events wake a waiting request at once; this only bounds how late a
+# client's disconnect is noticed.
 CLIENT_DISCONNECT_POLL = 0.1
-# How long an answered connection may take its client to close.
+# Seconds an answered connection waits for its client to close.
 ANSWERED_LINGER_SECONDS = 2.0
-# The soft descriptor limit the server raises its own to: macOS starts a
-# process with 256, fewer than its connection slots, the answered connections
-# lingering after a burst and the engine's pipes and files can need. 10240 is
-# macOS's OPEN_MAX.
+# macOS starts a process with 256 descriptors, too few for the connection slots; 10240
+# is its OPEN_MAX.
 DESCRIPTOR_LIMIT = 10240
-# The status of a server that stopped restarting its engine, apart from a
-# stop's 0 and a failed start's 1: what supervises the server, as launchd's
-# KeepAlive does, decides whether to start it again. 69 is sysexits'
-# EX_UNAVAILABLE.
+# Exit status when the engine stays down, so that a supervisor such as launchd can tell
+# it from a stop (0) and a failed start (1).
 ENGINE_STOPPED_STATUS = os.EX_UNAVAILABLE
 SSE_KEEPALIVE_SECONDS = 2.0
-# A client gone without a FIN or RST (a Mac asleep, off its network) sends
-# nothing a non-streaming request reads; keepalive probes the idle connection
-# and drops it once its peer stops answering, 60 s after its last data.
+# A client gone without a FIN or RST, such as a sleeping Mac, is noticed only by
+# keepalive probes.
 TCP_KEEPALIVE_OPTIONS = (
     (socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1),
     (socket.IPPROTO_TCP, socket.TCP_KEEPALIVE, 30),
     (socket.IPPROTO_TCP, socket.TCP_KEEPINTVL, 10),
     (socket.IPPROTO_TCP, socket.TCP_KEEPCNT, 3),
 )
-# A stream writes each event as the engine produces it, and Nagle's algorithm
-# holds a small write until the client has acknowledged the one before, a
-# round trip or longer: a stream's connection sends each write as it is made.
-# A response written whole leaves at once without it, as its connection
-# closes after it.
+# Nagle's algorithm would hold each small event until the client had acknowledged the
+# one before.
 STREAM_TCP_OPTIONS = ((socket.IPPROTO_TCP, socket.TCP_NODELAY, 1),)
 ROOT = Path(__file__).parents[1]
 CHAT_HTML = Path(__file__).with_name("chat.html").read_bytes()
@@ -132,14 +116,11 @@ CHAT_ASSETS = {
         "github-dark-11.12.0.min.css",
     )
 }
-# The chat page's brand mark, in its text colors, which the page shows too.
-# Browsers, and other clients, ask for a site's icon at /favicon.ico.
 FAVICON_SVG = Path(__file__).with_name("favicon.svg").read_bytes()
 
 
 def _content_length(value):
-    """A Content-Length value as a byte count; None when it is not a
-    decimal count, or has more digits than int() converts."""
+    """None when the value is not a decimal count, or is too long for int()."""
     if not value.isascii() or not value.isdigit():
         return None
     try:
@@ -149,12 +130,7 @@ def _content_length(value):
 
 
 def _normalize_path(raw_path):
-    """Canonicalize a request target for route and header decisions.
-
-    Strips any query string or fragment, percent-decodes, and resolves
-    ``.`` and ``..`` segments so encoded or dotted spellings of a route
-    are treated exactly like the route itself.
-    """
+    """Decode and resolve the path, so all spellings of a route are treated alike."""
     decoded = unquote(raw_path.partition("?")[0].partition("#")[0])
     if not decoded.startswith("/"):
         return decoded
@@ -176,77 +152,35 @@ def _normalize_path(raw_path):
 
 @dataclass(frozen=True, slots=True)
 class Route:
-    """An endpoint, as FrontendHandler serves it. Its errors and
-    request_id_header hold for its whole path, so every route on one path
-    states the same ones: path_errors and _send read the first."""
+    """An endpoint. Routes on one path must share `errors` and `request_id_header`."""
 
-    # What serves a request, called with the FrontendHandler that reads it.
-    # A POST route's also takes the request's body and deadline: it answers
-    # the request, or prepares the generation the request asks for and
-    # returns its job and the function that answers with the job's output.
-    # Another route's takes what its path pattern captures.
+    # Called with the FrontendHandler. A POST route's also takes the body and deadline,
+    # and either answers or returns a job and the function that answers with its output.
     handler: Callable
-    # How the endpoint's API answers errors, on its path by any method.
     errors: ErrorDialect = OPENAI_ERRORS
-    # Whether it answers without the API key: the chat page and the probes.
+    # Answers without the API key.
     public: bool = False
-    # Whether it answers from the prompt alone: it needs no engine, so the
-    # engine's state refuses none of its requests, which hold slots of the
-    # token-count gate instead of the request gate.
-    prompt_only: bool = False
-    # Whether it takes no fields: a request carries no body or an empty JSON
-    # object.
+    # Runs the model: refused while the engine cannot serve, and counted against
+    # --queue-size. The other POST routes share the token counts' slots.
+    inference: bool = False
+    # The body must be absent or an empty JSON object.
     fieldless: bool = False
-    # A header that gives every answer on its path, by any method and errors
-    # too, a fresh request id: TypeSafe's SDK reads one on the routes it
-    # calls.
+    # A header that carries a fresh request id on every answer; TypeSafe's SDK reads it.
     request_id_header: str | None = None
 
 
 @dataclass(slots=True)
 class Collected:
-    """A generation as FrontendHandler.collect gathered it."""
-
     reasoning: str
     content: str
     tool_calls: list
     result: NativeResult
     # The output ended inside its reasoning.
-    reasoning_open: bool
-    # The token limit or a stop sequence ended the output inside a call.
-    cut_in_call: bool
-    # The id of that call where it had started streaming, which then ends
-    # incomplete with the arguments it sent; None where the call was held,
-    # and is not returned (a call that did not close is not one).
-    cut_call: str | None = None
-    # The output ended inside reasoning the response withholds
-    # (Job.reasoning_withheld), which is no block a client receives.
-    cut_unseen: bool = False
-
-    @property
-    def cut(self):
-        """Whether the output's end cut its last block short: the token limit
-        cuts any block, but a held call has none, so a call cut before it
-        streamed leaves the block before it whole, as does reasoning the
-        response withholds (cut_unseen); a stop sequence, which text may end
-        at where the client asks, cuts only a streamed call."""
-        if self.cut_call is not None:
-            return True
-        return (
-            self.result.reason == "length"
-            and not self.cut_in_call
-            and not self.cut_unseen
-        )
-
-    @property
-    def called(self):
-        """Whether the output's tool calls count as made: the token limit did
-        not end the output, and it cut none."""
-        return (
-            bool(self.tool_calls)
-            and not self.cut_in_call
-            and self.result.reason != "length"
-        )
+    reasoning_open: bool = False
+    # The end cut short the last block that the client received.
+    cut: bool = False
+    # The output ended with its calls whole.
+    called: bool = False
 
 
 class FrontendHandler(BaseHTTPRequestHandler):
@@ -255,8 +189,7 @@ class FrontendHandler(BaseHTTPRequestHandler):
 
     def setup(self):
         self.response_started = False
-        # What the response owes its request's origin, once the request has
-        # passed validate_headers.
+        # The Access-Control-Allow-Origin value, once the request has been validated.
         self._allow_origin = None
         self._unread_body = 0
         # The native job submitted last, which a failure cancels.
@@ -267,17 +200,14 @@ class FrontendHandler(BaseHTTPRequestHandler):
         self.connection.settimeout(HTTP_IO_TIMEOUT)
 
     def _set_tcp_options(self, options):
-        # A UNIX socket's peer is a process on this Mac, whose end closes the
-        # connection, and macOS refuses the TCP options on one.
+        # macOS refuses TCP options on a UNIX socket.
         if self.request.family == socket.AF_UNIX:
             return
         try:
             for level, option, value in options:
                 self.request.setsockopt(level, option, value)
         except OSError as error:
-            # macOS refuses options on a connection its client reset (EINVAL):
-            # it ends as any reset does. Any other refusal is the server's to
-            # report.
+            # macOS answers EINVAL on a connection that its client already reset.
             if error.errno != errno.EINVAL:
                 raise
             raise ConnectionResetError from error
@@ -288,11 +218,8 @@ class FrontendHandler(BaseHTTPRequestHandler):
         super().finish()
 
     def _discard_unread_body(self):
-        # Closing with request bytes unread resets the connection, and the
-        # reset can destroy the response before a client still uploading
-        # reads it. Half-close, then receive the rest of the upload on the
-        # terms a body is read, waiting on the client as a connection with
-        # no request yet does.
+        # Closing with bytes unread resets the connection, which can destroy the
+        # response before the client reads it: half-close, then drain the upload.
         self.server.connections.draining(self.connection)
         try:
             self.connection.shutdown(socket.SHUT_WR)
@@ -318,10 +245,8 @@ class FrontendHandler(BaseHTTPRequestHandler):
             self.close_connection = True
             self.send_error(505, "HTTP version not supported")
             return False
-        # The body still to come, which finish() receives if no handler
-        # reads it before responding: its stated length or, without a valid
-        # one, as much as the server accepts, in the time an upload gets,
-        # counted from here.
+        # finish() drains the body if no handler reads it; without a valid length, up to
+        # the most that the server accepts.
         lengths = self.headers.get_all("Content-Length", [])
         length = _content_length(lengths[0]) if len(lengths) == 1 else None
         if length is not None:
@@ -351,12 +276,8 @@ class FrontendHandler(BaseHTTPRequestHandler):
         return True
 
     def send_error(self, code, message=None, explain=None):
-        # The stdlib's send_error, which answers requests it cannot parse or
-        # route and parse_request's 505, writes an HTML page. After a request
-        # line it cannot parse, or HTTP/0.9's, request_version is HTTP/0.9,
-        # and it writes that page with no status line or headers. Answer as
-        # any other error, over HTTP/1.1, a method or version the server does
-        # not implement as a server error.
+        # The stdlib would write an HTML page, and after a request line it cannot parse
+        # it sets request_version to HTTP/0.9, which drops the status line and headers.
         self.request_version = self.protocol_version
         status = HTTPStatus(code)
         error_code = status.name.lower() if code >= 500 else "invalid_request_error"
@@ -368,20 +289,16 @@ class FrontendHandler(BaseHTTPRequestHandler):
 
     @property
     def route(self):
-        """The request's path as routing, authentication and error dialects
-        all read it; empty before a request line parses."""
+        """The normalized path; empty before a request line parses."""
         return _normalize_path(getattr(self, "path", ""))
 
     @property
     def errors(self):
-        """How errors on the request's path are answered (path_errors)."""
         return path_errors(self.route)
 
     def end_headers(self):
-        # A browser hands a page the response from another origin only when
-        # the response names that origin, so every response to an admitted
-        # origin does, errors and event streams too, and exposes the retry
-        # and authentication hints, which CORS hides by default.
+        # Browsers hide a cross-origin response, errors included, unless it names the
+        # page's origin; CORS also hides the retry and authentication hints by default.
         if self._allow_origin is not None:
             self.send_header("Access-Control-Allow-Origin", self._allow_origin)
             if self._allow_origin != ANY_ORIGIN:
@@ -422,8 +339,7 @@ class FrontendHandler(BaseHTTPRequestHandler):
 
     def _log_api_error(self, code):
         path = "".join(char if char.isprintable() else "?" for char in self.route)
-        # A request the engine took is named as the backend's lines name it,
-        # so that the app joins them.
+        # Named as the backend's lines name it, so that the app can join them.
         job = self._submitted
         engine_id = job.engine_request_id if job is not None else None
         request = "" if engine_id is None else f"request {engine_id} · "
@@ -432,9 +348,7 @@ class FrontendHandler(BaseHTTPRequestHandler):
         )
 
     def safe_error(self, error, *, log=True):
-        """Answer with `error` as its path's API answers it, unless the
-        response has begun. `log` prints its line unless the backend has:
-        one line ends a request."""
+        """One console line ends a request: what the backend logged is not repeated."""
         if self.response_started:
             return
         status, code, payload = self.errors.answer(error)
@@ -450,7 +364,6 @@ class FrontendHandler(BaseHTTPRequestHandler):
         return HTTP_IO_TIMEOUT + length / HTTP_UPLOAD_BYTES_PER_SECOND
 
     def _read_json_body(self, deadline):
-        """The request's body, a JSON object, read by `deadline`."""
         if self.headers.get_all("Transfer-Encoding"):
             raise APIError(400, "transfer encoding is not supported")
         encodings = self.headers.get_all("Content-Encoding", [])
@@ -507,7 +420,7 @@ class FrontendHandler(BaseHTTPRequestHandler):
             payload.clear()
             body = json_codec.loads(text)
         except ValueError:
-            # Text that is not JSON, or JSON nested past json_codec.MAX_DEPTH.
+            # Also raised for JSON nested past json_codec.MAX_DEPTH.
             raise RequestValidationError(
                 [field_error([], "invalid JSON request body")]
             ) from None
@@ -527,8 +440,6 @@ class FrontendHandler(BaseHTTPRequestHandler):
             self._allow_origin is not None
             and "Access-Control-Request-Method" in self.headers
         ):
-            # A browser's preflight, which asks what the request it holds back
-            # may use: every method the server has and any header.
             self.send_header("Access-Control-Allow-Methods", self.methods)
             requested = self.headers.get("Access-Control-Request-Headers")
             if requested is not None and requested.isprintable():
@@ -548,13 +459,10 @@ class FrontendHandler(BaseHTTPRequestHandler):
         self._dispatch("DELETE")
 
     def _dispatch(self, method):
-        """Serve a request of `method`, which carries no body, by its route."""
         route, captured = find_route(self.route, method)
         if route is None:
-            # A read of a path no route serves is a client probing for an API
-            # it might speak (Hermes tries five at each start): it is
-            # answered 404 without a console line. A DELETE, or a read of a
-            # path served under another method, is the client's mistake.
+            # Clients probe for APIs that a server might speak; reading an unknown path
+            # is not worth a console line.
             probe = method != "DELETE" and find_route(self.route)[0] is None
             self.safe_error(APIError(404, "not found", "not_found"), log=not probe)
         else:
@@ -617,11 +525,8 @@ class FrontendHandler(BaseHTTPRequestHandler):
         ]
 
     def _limits(self):
-        """What a request may carry, which a client can check an attachment
-        against before it sends: its bytes (--max-request-size); its images,
-        a PDF's pages counted among them; an image's bytes, source pixels (a
-        JPEG's apart, as it decodes reduced) and longer side over its shorter;
-        a PDF's bytes and pages, which the request's PDFs share."""
+        """What a client can check an attachment against before it sends. A PDF's pages
+        count as images, and a request's PDFs share the PDF limits."""
         return {
             "request_bytes": self.server.max_request_bytes,
             "images": MAX_IMAGE_SPANS,
@@ -657,15 +562,14 @@ class FrontendHandler(BaseHTTPRequestHandler):
         if route is None:
             self.safe_error(APIError(404, "not found", "not_found"))
             return
-        refusal = None if route.prompt_only else self.app.backend.refusal()
+        refusal = self.app.backend.refusal() if route.inference else None
         if refusal is not None:
             self.safe_error(refusal, log=False)
             return
-        # Hold one ingress slot through body parsing, preparation, and the
-        # complete response. Slow uploads/readers cannot accumulate outside
-        # the native pending limit, and control endpoints need no such slot.
+        # Held from upload through the complete response, so that slow clients cannot
+        # pile up outside the native pending limit.
         admission = (
-            self.server.token_counts if route.prompt_only else self.server.requests
+            self.server.requests if route.inference else self.server.token_counts
         )
         if not admission.acquire():
             self.safe_error(
@@ -689,11 +593,12 @@ class FrontendHandler(BaseHTTPRequestHandler):
             self.safe_error(error, log=self._submitted is None)
         except APIError as error:
             self._cancel_submitted()
-            # A failure the backend ended the request with is logged, under
-            # the engine's id; another server-side failure after submission
-            # must still reach the console.
+            # The backend logs the failures that it ends a request with; any other
+            # server-side failure must still reach the console.
             self.safe_error(error, log=self._submitted is None or error.status >= 500)
-        except Exception as error:
+            # Its frames hold the request, which only a full collection would free then.
+            error.__traceback__ = None
+        except BaseException as error:
             self._cancel_submitted()
             log_unexpected(error)
             error = APIError(500, "internal server error", "internal_server_error")
@@ -702,32 +607,27 @@ class FrontendHandler(BaseHTTPRequestHandler):
             if self._body_reservation is not None:
                 self._body_reservation.release()
                 self._body_reservation = None
-            # The handler outlives the request, through what finish()
-            # still reads of an upload refused unread; the job must not, as
-            # freeing it returns the input it retains.
+            # Drop the job now: freeing it returns the input it retains, and the handler
+            # lives on while finish() drains an upload.
             self._submitted = None
             admission.release()
             self.app.latencies.observe("http_request", time.monotonic() - started_at)
 
     def _serve(self, route, started_at):
-        """Read the request and serve it: answer it, or prepare the
-        generation it asks for and return its job and the function that
-        answers with the job's output."""
+        """Answer, or return the prepared job and what answers with its output."""
         if route.fieldless and not self._unread_body:
             body = {}
         else:
             with self.app.latencies.measure("upload"):
                 body = self._read_json_body(started_at + self.app.request_timeout)
-            # A field set to null is one left out, as clients that write every
-            # field they do not set as null mean it.
+            # Some clients write null for every field that they do not set.
             body = {key: value for key, value in body.items() if value is not None}
             if route.fieldless and body:
                 raise APIError(400, "this endpoint takes no fields")
         return route.handler(self, body, self.app.request_deadline(body, started_at))
 
     def _generate(self, job, respond, started_at):
-        """Submit a prepared generation and answer with its output. The
-        request's input bytes stay reserved only for what the job retains."""
+        """The input bytes stay reserved only for what the job retains."""
         self._body_reservation.retain_for(job)
         self._body_reservation = None
         job.latency = RequestLatency(self.app.latencies, started_at)
@@ -735,8 +635,7 @@ class FrontendHandler(BaseHTTPRequestHandler):
         respond(job)
 
     def submit(self, job):
-        """Submit `job` unless its deadline has passed or its client has
-        left; from then on a failure cancels it."""
+        """Raises if the deadline has passed or the client has left."""
         remaining_request_time(job.deadline)
         if self.client_disconnected():
             raise ConnectionResetError("client disconnected before submission")
@@ -744,8 +643,7 @@ class FrontendHandler(BaseHTTPRequestHandler):
         self._submitted = job
 
     def reserve_input(self, size):
-        """Reserve `size` more bytes of the request body budget for input the
-        request's preparation adds, such as the stored history it continues."""
+        """Reserve body budget for input that preparation adds, like stored history."""
         self._body_reservation.grow(size)
 
     def _cancel_submitted(self):
@@ -766,8 +664,7 @@ class FrontendHandler(BaseHTTPRequestHandler):
         if weights.get("released") is True and weights.get("restoring") is False:
             self.send_json(200, {"released": True, "weights": weights})
             return
-        # An answer about the engine's state, not a failure: the console does
-        # not log it.
+        # A state of the engine, not a failure, so it is not logged.
         self.safe_error(
             APIError(
                 409,
@@ -782,7 +679,6 @@ class FrontendHandler(BaseHTTPRequestHandler):
         for field in body:
             if field != "percent":
                 raise APIError(400, f"{field} is not supported")
-        # A whole number, as --gpu-share takes.
         percent = body.get("percent")
         if type(percent) is not int or not LEAST_GPU_SHARE_PERCENT <= percent <= 100:
             raise APIError(
@@ -791,7 +687,7 @@ class FrontendHandler(BaseHTTPRequestHandler):
             )
         snapshot = self.app.backend.set_gpu_share(percent)
         if snapshot is None:
-            # The engine has it and takes it once its command ends.
+            # The engine applies it once its current command ends.
             self.send_json(202, {"gpu_share": {"percent": percent}})
             return
         self.send_json(200, {"gpu_share": snapshot.get("gpu_share") or {}})
@@ -803,8 +699,7 @@ class FrontendHandler(BaseHTTPRequestHandler):
                 raise ConnectionResetError
             remaining = job.deadline - time.monotonic()
             if remaining <= 0:
-                # The job's end, this or the engine's own deadline, is its
-                # one line, which the backend prints.
+                # The backend prints this request's one line.
                 error = APIError(504, "request timed out", "request_timeout")
                 error.logged = True
                 self.app.backend.cancel(job, error)
@@ -813,13 +708,12 @@ class FrontendHandler(BaseHTTPRequestHandler):
                 event = job.events.get(timeout=min(remaining, CLIENT_DISCONNECT_POLL))
             except queue.Empty:
                 event = None
-            # A queued failure takes precedence over a keepalive: until headers
-            # are sent, the caller can still return its HTTP error status.
+            # Until headers are sent, a failure can still be answered with its HTTP
+            # status, so it comes before a keepalive.
             if event is not None and event[0] == "error":
                 raise event[1]
-            # Native token activity can be buffered by the tool projector.
-            # Measure silence on the HTTP stream across calls, not time spent
-            # waiting for an empty native-event queue.
+            # A held call is not sent, so silence is measured on the HTTP stream, not in the
+            # event queue.
             if (
                 on_idle is not None
                 and time.monotonic() - self._last_sse_write >= SSE_KEEPALIVE_SECONDS
@@ -829,41 +723,20 @@ class FrontendHandler(BaseHTTPRequestHandler):
                 return event
 
     def client_disconnected(self):
-        # A poll object holds no descriptor: running out of descriptors
-        # must not read as a disconnect.
+        # A poll object holds no descriptor, so running out of them cannot read as a
+        # disconnect.
         poller = select.poll()
         poller.register(self.connection, select.POLLIN)
         try:
-            # The body is already consumed and every response closes the
-            # connection. Drain unexpected trailing bytes so they cannot hide EOF.
+            # Drain unexpected trailing bytes, which would hide the EOF.
             return bool(poller.poll(0)) and not self.connection.recv(
                 65536, socket.MSG_DONTWAIT
             )
         except BlockingIOError:
             return False
         except (ConnectionError, TimeoutError):
-            # A connection keepalive dropped fails its read with ETIMEDOUT.
+            # ETIMEDOUT: keepalive dropped the connection.
             return True
-
-    def _finalize_content(self, content, job, result, projector, cut_in_call):
-        """The content and calls of the output, and the events the stream
-        still owes. The token limit cuts the output wherever it ends, and a
-        stop sequence the call it ends inside; text before a stop sequence is
-        the text the client asked for. An answer without calls is validated
-        against the response format only when the model ended it. `content`
-        is read only without a projector, which otherwise holds it."""
-        ended = result.reason != "length" and result.stop_sequence is None
-        if projector is None:
-            if ended:
-                validate_response_content(content, job.response_validator)
-            return content, [], []
-        content, tool_calls, events = projector.finish(
-            result.reason == "length" or cut_in_call
-        )
-        content, tool_calls = unmark(content), unmark(tool_calls)
-        if ended and not tool_calls:
-            validate_response_content(content, job.response_validator)
-        return content, tool_calls, events
 
     def collect(
         self,
@@ -876,126 +749,89 @@ class FrontendHandler(BaseHTTPRequestHandler):
         on_progress=None,
         streaming=False,
     ):
-        """Gather a generation until it is done. The callbacks receive the
-        start, each piece of output, the idle waits and prompt progress:
-        streams send them, and complete Messages and Responses gather the
-        output into blocks."""
-        splitter = ReasoningSplitter(
-            job.thinking, job.may_call_tools, job.chat_format, job.answering
-        )
-        # A chat answer is parsed as it arrives whether it streams or not:
-        # its calls where tools may be called, and in any answer, a close of
-        # the reasoning the model writes after its reasoning ended is
-        # dropped. A text completion, without a chat template, is its text as
-        # written.
-        projector = (
-            StreamingToolCallProjector(
+        """Gather a generation to its end; the callbacks receive it as it arrives."""
+        # Without a chat template, the output is its text.
+        reader = None
+        if job.chat_format is not None:
+            reader = OutputReader(
+                job.chat_format,
                 job.tool_policy,
                 job.public_id,
-                job.response_validator is not None,
-                job.chat_format.call_syntax,
-                job.chat_format.think_close,
+                job.thinking,
+                job.answering,
+                structured=job.response_validator is not None,
                 streaming=streaming,
             )
-            if job.tool_policy is not None or job.reasoning is not None
-            else None
-        )
-        reasoning, content, result = [], [], None
-        # A request that turned its reasoning off receives none of what its
-        # model reasons (Job.reasoning_withheld), whole or streamed.
-        withheld = job.reasoning_withheld
+        read = {"reasoning_content": [], "content": []}
 
-        # The text the splitter and the projector read keeps the marks of the
-        # tags the model spelled (CallbackStreamer), and nothing they return
-        # does (unmark).
         def publish(events):
-            if on_text is None:
-                return
             for kind, value in events:
-                if withheld and kind == "reasoning_content":
-                    continue
                 if kind == "tool":
-                    on_tool_delta(unmark(value))
-                elif text := unmark(value):
-                    on_text(kind, text)
+                    if on_tool_delta is not None:
+                        on_tool_delta(value)
+                # The request turned reasoning off, so none of it is sent.
+                elif kind == "content" or not job.reasoning_withheld:
+                    read[kind].append(value)
+                    if on_text is not None:
+                        on_text(kind, value)
 
-        # What the projector read: reasoning after a call too, where the model
-        # opened the call in its reasoning.
-        def read(events):
-            reasoning.extend(
-                unmark(value) for kind, value in events if kind == "reasoning_content"
-            )
-            publish(events)
-
-        def append(field, text):
-            if field == "content" and projector is not None:
-                read(projector.put(text, splitter.interrupted))
-            elif text := unmark(text):
-                (reasoning if field == "reasoning_content" else content).append(text)
-                publish([(field, text)])
-
+        result = None
         while result is None:
             kind, value = self.next_event(job, on_idle)
             if kind == "start" and on_start is not None:
                 on_start()
             elif kind == "text":
-                for field, text in splitter.put(value):
-                    append(field, text)
+                publish(reader.put(value) if reader else [("content", value)])
             elif kind == "progress" and on_progress is not None:
                 on_progress(value)
             elif kind == "done":
                 result = value
-        for field, text in splitter.finish():
-            append(field, text)
-        cut_in_call = (
-            projector is not None
-            and projector.in_call
-            and (result.reason == "length" or result.stop_sequence is not None)
-        )
-        content_text, tool_calls, events = self._finalize_content(
-            "".join(content), job, result, projector, cut_in_call
-        )
-        read(events)
-        if projector is not None and projector.rejections:
-            self._report_rejected_calls(job, projector.rejections)
+        at_length = result.reason == "length"
+        stopped = result.stop_sequence is not None
+        if reader:
+            publish(reader.finish(at_length, stopped))
+            job.reasoning_tokens = reader.reasoning_tokens(result.text_starts)
+        content = "".join(read["content"])
+        calls = reader.calls if reader else []
+        if not (at_length or stopped or calls):
+            validate_response_content(content, job.response_validator)
         if unenforced := getattr(job.response_validator, "unenforced", None):
             self._report_unenforced(job, unenforced)
-        reasoning_open = splitter.reasoning or (
-            projector is not None and projector.reasoning
-        )
+        if not reader:
+            return Collected("", content, [], result, cut=at_length)
+        if reader.rejections:
+            self._report_rejected_calls(job, reader.rejections)
+        if at_length and reader.reasoning and not reader.in_call:
+            self.app.backend.thinking_counts.add(("thinking_open_at_length",))
+            self._report(job, "Thinking", "open at the output limit")
+        # The client receives neither a call that was still held nor reasoning it turned off.
+        unseen = job.reasoning_withheld and reader.reasoning
         return Collected(
-            "" if withheld else "".join(reasoning),
-            content_text,
-            tool_calls,
+            "".join(read["reasoning_content"]),
+            content,
+            calls,
             result,
-            reasoning_open,
-            cut_in_call,
-            None if projector is None else projector.cut_call,
-            cut_unseen=withheld and reasoning_open,
+            reader.reasoning,
+            cut=reader.call_streams if reader.in_call else at_length and not unseen,
+            called=bool(calls) and not (at_length or reader.in_call),
         )
 
     @staticmethod
     def _report(job, subject, said):
-        """One line on what the output of `job` was, which names the request
-        as the backend's lines do and never the model's text."""
+        """Print one line on the job's output, never the model's text."""
         engine_id = job.engine_request_id
         request = "" if engine_id is None else f"request {engine_id} · "
         print_status(f"{subject} · {request}{said}")
 
     def _report_rejected_calls(self, job, reasons):
-        """Count the calls the output wrote that were not returned as calls,
-        and say so in one line (_report)."""
         self.app.rejected_calls.add(reasons)
         self._report(job, "Tool calls", rejected_calls_line(reasons))
 
     def _report_unenforced(self, job, unenforced):
-        """Count the schema keywords a best-effort answer was generated
-        without, and name them in one line (_report): the keywords only,
-        never where the client's schema holds them."""
-        keywords = [keyword for keyword, _ in unenforced]
-        self.app.unenforced_keywords.add(keywords)
+        """Names the keywords only, never where the client's schema holds them."""
+        self.app.unenforced_keywords.add(unenforced)
         self._report(
-            job, "Schema keywords not enforced", ", ".join(dict.fromkeys(keywords))
+            job, "Schema keywords not enforced", ", ".join(dict.fromkeys(unenforced))
         )
 
     def start_event_stream(self):
@@ -1027,19 +863,14 @@ class FrontendHandler(BaseHTTPRequestHandler):
         self._write_sse(f"event: {event}\ndata: ".encode() + data + b"\n\n")
 
     def sse_keepalive(self):
-        # An SSE comment is traffic, so socket read timeouts and proxies do
-        # not take a long prefill or resource wait for a dead connection, but
-        # event decoders skip it and clients that time out on missing data
-        # events ignore it. Streams send it only where no data event fits: the
-        # chat and text completion streams until the request starts, the
-        # Responses stream once output has begun.
+        # A comment keeps read timeouts and proxies from closing the stream, but clients
+        # that time out on missing data ignore it: send data where an event fits.
         self.start_event_stream()
         self._write_sse(b": splash-keepalive\n\n")
 
     def guarded_stream(self, job, run, send_error):
-        """Run a dialect's stream. A failure cancels the job; once the
-        response has begun, send_error writes it as the dialect's error
-        event, and before, the handler answers with its HTTP status."""
+        """Once the response has begun, send_error writes a failure as the dialect's
+        event; before that, the handler answers with its HTTP status."""
         try:
             run()
         except (BrokenPipeError, ConnectionResetError, TimeoutError):
@@ -1054,7 +885,8 @@ class FrontendHandler(BaseHTTPRequestHandler):
                 send_error(error)
             except (BrokenPipeError, ConnectionResetError, TimeoutError):
                 pass
-        except Exception as error:
+            error.__traceback__ = None
+        except BaseException as error:
             self.app.backend.cancel(job)
             if not self.response_started:
                 raise
@@ -1070,7 +902,7 @@ class FrontendHandler(BaseHTTPRequestHandler):
 _MODEL_PATH = re.compile(r"/v1/models/(.*)", re.DOTALL)
 _PAGE = Route(FrontendHandler._get_page, public=True)
 
-# Every endpoint, by its method and its path or path pattern.
+# Endpoints, by method and path or path pattern.
 ROUTES = {
     **{
         ("GET", path): _PAGE
@@ -1089,28 +921,25 @@ ROUTES = {
     ("GET", _MODEL_PATH): Route(
         FrontendHandler._get_model, request_id_header=dialects.scoring.REQUEST_ID_HEADER
     ),
-    ("POST", "/v1/chat/completions"): Route(dialects.openai.post_chat),
+    ("POST", "/v1/chat/completions"): Route(dialects.openai.post_chat, inference=True),
     ("POST", "/v1/chat/completions/count_tokens"): Route(
-        dialects.openai.post_chat_count_tokens, prompt_only=True
+        dialects.openai.post_chat_count_tokens
     ),
-    ("POST", "/v1/completions"): Route(dialects.openai.post_completion),
-    ("POST", "/v1/responses"): Route(dialects.responses.post),
+    ("POST", "/v1/completions"): Route(dialects.openai.post_completion, inference=True),
+    ("POST", "/v1/responses"): Route(dialects.responses.post, inference=True),
     ("POST", "/v1/messages"): Route(
-        dialects.anthropic.post_messages, dialects.anthropic.ERRORS
+        dialects.anthropic.post_messages, dialects.anthropic.ERRORS, inference=True
     ),
     ("POST", "/v1/messages/count_tokens"): Route(
-        dialects.anthropic.post_count_tokens,
-        dialects.anthropic.ERRORS,
-        prompt_only=True,
+        dialects.anthropic.post_count_tokens, dialects.anthropic.ERRORS
     ),
-    ("POST", "/tokenize"): Route(FrontendHandler._post_tokenize, prompt_only=True),
-    ("POST", "/apply-template"): Route(
-        FrontendHandler._post_apply_template, prompt_only=True
-    ),
-    ("POST", "/v1/judgments"): Route(dialects.scoring.post_judgments),
+    ("POST", "/tokenize"): Route(FrontendHandler._post_tokenize),
+    ("POST", "/apply-template"): Route(FrontendHandler._post_apply_template),
+    ("POST", "/v1/judgments"): Route(dialects.scoring.post_judgments, inference=True),
     ("POST", "/v1/systemone"): Route(
         dialects.scoring.post_systemone,
         dialects.scoring.ERRORS,
+        inference=True,
         request_id_header=dialects.scoring.REQUEST_ID_HEADER,
     ),
     ("POST", "/v1/memory/release"): Route(
@@ -1121,9 +950,7 @@ ROUTES = {
 
 
 def find_route(path, method=None):
-    """The route serving `method` on `path`, a route of any method when None,
-    and what its path pattern captures; (None, ()) when no route does. HEAD
-    is served by GET's route."""
+    """The route and its pattern's captures, or (None, ()); method None matches any."""
     if method == "HEAD":
         method = "GET"
     for (route_method, key), route in ROUTES.items():
@@ -1138,10 +965,7 @@ def find_route(path, method=None):
 
 
 def path_errors(path):
-    """How every error on `path` is answered, whatever its method and
-    whether it arises before a handler runs or in one: as the API of its
-    route answers it, on Anthropic's other paths, those under /v1/messages,
-    as that API does, and elsewhere as OpenAI's."""
+    """How errors on `path` are answered, those raised before a handler runs too."""
     route, _ = find_route(path)
     if route is not None:
         return route.errors
@@ -1152,20 +976,13 @@ def path_errors(path):
 
 class FrontendServer(HTTPServer):
     allow_reuse_address = True
-    # Connections the kernel holds until the accept loop takes them. A burst
-    # beyond this queue is reset by the kernel, unseen by the server, so ask
-    # for as many as uvicorn does; the kernel caps it (128 on macOS).
-    # Queued connections take no thread or descriptor.
+    # The kernel resets connections beyond this backlog, unseen by the server, and caps
+    # it itself (128 on macOS).
     request_queue_size = 2048
-    # Keep control/catalog capacity separate from generation capacity.
-    # Neither gate allocates workers in advance.
+    # Apart from the generation capacity, to serve control requests under load.
     control_connection_capacity = 64
-    # Answered connections, refused or served, that wait at once, on one
-    # thread, for their clients to close. A burst refuses all that arrive
-    # while every slot is held, and a client that sends its request after
-    # its connection closed is reset before it reads the 503, so enough
-    # linger for a burst well beyond the kernel's queue, within the
-    # descriptors the server raises its limit to.
+    # Answered connections that wait for their clients to close. Closing at once would
+    # reset a client that is still sending, before it reads its 503.
     answered_connection_capacity = 1024
 
     def __init__(
@@ -1180,12 +997,6 @@ class FrontendServer(HTTPServer):
         max_request_bytes=serve_options.DEFAULT_MAX_REQUEST_BYTES,
         allowed_origins=(),
     ):
-        if (
-            isinstance(max_request_bytes, bool)
-            or not isinstance(max_request_bytes, int)
-            or max_request_bytes <= 0
-        ):
-            raise ValueError("max_request_bytes must be a positive integer")
         self.max_request_bytes = max_request_bytes
         self.request_bodies = HttpAdmission(
             max(DEFAULT_REQUEST_BODY_BUDGET, 2 * max_request_bytes)
@@ -1209,7 +1020,6 @@ class FrontendServer(HTTPServer):
             )
             if host not in ("0.0.0.0", "::")
         }
-        # As serve_options.parse_allowed_origin returns them.
         self.allowed_origins = frozenset(allowed_origins)
         self.refused_origins = RefusedOriginLog()
         self.instance_id = secrets.token_hex(12)
@@ -1227,8 +1037,7 @@ class FrontendServer(HTTPServer):
 
     def status(self):
         status = self.app.status()
-        # The bytes of the requests' video frames on disk; none where the
-        # model takes no video.
+        # None where the model takes no video.
         videos = self.app.videos
         status["instance"] = {
             "id": self.instance_id,
@@ -1251,17 +1060,14 @@ class FrontendServer(HTTPServer):
 
     @property
     def host(self):
-        """Where it listens, as --host names it: the address it bound, or a
-        UNIX socket's unix:PATH."""
+        """The bound address in the form of --host; unix:PATH for a UNIX socket."""
         if self.address_family == socket.AF_UNIX:
             return unix_socket.PREFIX + self.server_address
         return self.server_address[0]
 
     @property
     def local_only(self):
-        """Whether only this Mac reaches it, once bound: on a UNIX socket, or
-        on a loopback address, as its bind resolved --host, so that a name
-        such as localhost that resolves there listens there alone."""
+        """Whether only this Mac reaches it, judged by the bound address, not --host."""
         return (
             self.address_family == socket.AF_UNIX
             or ipaddress.ip_address(self.server_address[0]).is_loopback
@@ -1269,29 +1075,28 @@ class FrontendServer(HTTPServer):
 
     def server_bind(self):
         if self.address_family != socket.AF_UNIX:
-            return super().server_bind()
+            # HTTPServer's own also looks up the host's name, which may wait on DNS.
+            super(HTTPServer, self).server_bind()
+            self.server_port = self.server_address[1]
+            return
         self._claim = unix_socket.Claim(self.server_address)
         self._claim.bind(self.socket)
-        # A UNIX socket has no port, which /status reports as none.
         self.server_port = None
 
     def server_activate(self):
         super().server_activate()
-        # accept() then returns at once when the kernel holds no connection.
+        # accept() must return at once when the kernel holds no connection.
         self.socket.setblocking(False)
 
     def _handle_request_noblock(self):
-        """Take every connection the kernel holds at each wakeup of the accept
-        loop, as asyncio's accept does, not one: a burst arrives faster than a
-        select per connection takes it, and macOS resets what overflows the
-        kernel's queue."""
+        """Take every waiting connection at each wakeup: a burst outruns one select per
+        connection, and macOS resets what overflows its queue."""
         while True:
             try:
                 request, client_address = self.get_request()
             except OSError:
                 return
-            # macOS gives a connection accepted from a nonblocking socket that
-            # socket's mode.
+            # macOS passes the listening socket's nonblocking mode on.
             request.setblocking(True)
             if not self.verify_request(request, client_address):
                 self.shutdown_request(request)
@@ -1312,11 +1117,10 @@ class FrontendServer(HTTPServer):
             self.connections.refuse(request)
 
     def _serve_connection(self, request, client_address):
-        """Serve the connection `request`, ready for its thread, on a
-        connection worker, as ThreadingMixIn's thread for a request does."""
         try:
             self.finish_request(request, client_address)
-        except Exception:
+        # A panic in a Rust library is no Exception.
+        except BaseException:
             self.handle_error(request, client_address)
         finally:
             self.shutdown_request(request)
@@ -1329,12 +1133,10 @@ class FrontendServer(HTTPServer):
         if self._claim is not None:
             self._claim.close()
         self.connections.stop()
-        self.connections.idle.wait(min(2.0, HTTP_IO_TIMEOUT))
+        self.connections.idle.wait(2.0)
 
     def handle_error(self, request, client_address):
-        # A client that left is no error. Any other is one console line, as a
-        # request's unexpected error is: socketserver's own writes a traceback
-        # straight to stderr, on the connection worker.
+        # socketserver's own would write a traceback to stderr.
         error = sys.exc_info()[1]
         if not isinstance(error, (BrokenPipeError, ConnectionResetError)):
             log_unexpected(error)
@@ -1356,8 +1158,7 @@ def parse_args(argv=None):
     )
     parser.add_argument("--port", type=int, default=serve_options.DEFAULT_PORT)
     parser.add_argument("--binary", default=str(ROOT / "build" / "splash"))
-    # The launcher's, not a serve option: where the app follows a start and
-    # reads why one failed (serve_record).
+    # Not a serve option: the launcher names the file in which the app follows a start.
     parser.add_argument("--serve-record", type=Path, metavar="PATH")
     serve_options.add_serve_arguments(parser)
     args = parser.parse_args(argv)
@@ -1368,9 +1169,7 @@ def parse_args(argv=None):
 
 
 def _loop_passes(folder):
-    """How many times a token runs the middle layers, as the manifest in the
-    loop adapter's folder names it; None where it names no count, which the
-    engine refuses, saying why."""
+    """The manifest's count; None where it has none, which the engine refuses."""
     try:
         manifest = folder / serve_options.LOOP_ADAPTER_FILES[0]
         passes = json.loads(manifest.read_bytes())["num_passes"]
@@ -1380,23 +1179,15 @@ def _loop_passes(folder):
 
 
 def _sampling_defaults(family, args):
-    """What a request gets for each sampling field it leaves out: the
-    family's published sampling, with --sampling-default's values over it,
-    the last of a name winning."""
+    """The family's published sampling, with --sampling-default's values over it."""
     return {**asdict(family.sampling), **dict(args.sampling_default)}
 
 
 def _native_command(
     args, model_root, relaunch_context=None, gpu_share=None, video_format=None
 ):
-    """The engine's command line serving model_root, a relaunch's with
-    `relaunch_context`, the context the first engine served, and `gpu_share`,
-    the GPU share POST /v1/gpu-share set last, if any. A relaunch is planned
-    as the first engine was, for --max-context or the automatic context, and
-    serves what its plan holds of the first engine's context, where its own
-    automatic one would follow a Neural Engine split calibrated anew. A
-    family that takes video (`video_format`) states its largest video's
-    pixels, which the engine stages whole where its tower takes video."""
+    """The engine's command line. A relaunch passes the first engine's context, which an
+    automatic one might not match, and the GPU share that was set last."""
     if gpu_share is not None:
         args = argparse.Namespace(**{**vars(args), "gpu_share": gpu_share})
     command = [
@@ -1413,8 +1204,7 @@ def _native_command(
 
 
 def _raise_descriptor_limit():
-    """Raise the soft descriptor limit to DESCRIPTOR_LIMIT, or to the hard
-    limit when that is lower; a higher soft limit stays."""
+    """Raise the soft limit as far as the hard one allows; a higher soft limit stays."""
     soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
     wanted = DESCRIPTOR_LIMIT
     if hard != resource.RLIM_INFINITY:
@@ -1428,14 +1218,8 @@ def _interrupt(_signum, _frame):
 
 
 def _stop_with(pid):
-    """Stops the server with SIGTERM once process `pid` has ended: one stop,
-    which a server already stopping ignores.
-
-    The desktop app passes its own process ID as SPLASH_APP_PID, so a model
-    it started gives its memory back when the app crashes, rather than at
-    the app's next launch. A process already gone stops the server at once:
-    kqueue returns its watch at once, as an error event.
-    """
+    """Stop the server once process `pid` has ended, or at once if it is already gone,
+    so that a model gives its memory back when the desktop app crashes."""
 
     def watch():
         queue = select.kqueue()
@@ -1452,15 +1236,8 @@ def _stop_with(pid):
 
 
 def _thinking_end(tokenizer, text, chat_format):
-    """The tokens of --thinking-end-text (thinking_end_tokens). The app
-    passes its one Thinking end text to every model it starts (SPLASH_APP_PID)
-    whose thinking a budget caps: a Qwen model's, whose prompt opens it
-    (ChatFormat.prompt_switches_reasoning), the one the app gave it alone
-    before, and Inkling 2's and Flint's, which open their own. One of those two
-    whose tokenizer cannot end thinking with the text starts without it, its
-    close alone ending thinking, and says why in one line, so that a text
-    written for a Qwen model never stops it from starting. A text a Qwen model
-    cannot use stops its start, as does one given to splash serve itself."""
+    """The tokens of --thinking-end-text. The app passes one text to every model, so a
+    model that opens its own thinking starts without a text it cannot use."""
     try:
         return thinking_end_tokens(tokenizer, text, chat_format)
     except ThinkingEndError as error:
@@ -1475,12 +1252,8 @@ def _thinking_end(tokenizer, text, chat_format):
 
 
 def _drain(server, backend, seconds):
-    """The first stop signal's drain (--shutdown-timeout): the server goes on
-    answering, each new request with the 503 server_shutdown that waiting
-    ones get, while those the engine runs get `seconds` to finish
-    (NativeBackend.drain); then serving ends, and main stops as before,
-    ending what is left as it did. A second signal interrupts this serving
-    and stops at once."""
+    """Give running requests `seconds` to finish while new ones get a 503. A second stop
+    signal interrupts the drain and stops at once."""
     print_status(
         f"Stopping · running requests get up to {seconds:g} s to finish; "
         "a second stop signal ends them now"
@@ -1510,9 +1283,7 @@ class OptionError(Exception):
 
 
 def _start_failed(error):
-    """End a start that failed, saying why in the log; main says it for the
-    app in the launcher's serve record (serve_record) once the engine has
-    stopped."""
+    """Log the error and exit; main writes the serve record once the engine stops."""
     print_status(f"Error · {error}", error=True)
     raise SystemExit(1) from None
 
@@ -1524,9 +1295,8 @@ def main():
     backend = None
     # Why the backend stopped restarting the engine, once it has.
     stopped = None
-    # Why the start failed, which the record says once the engine has stopped
-    # (finally, below): the engine's warm-up, which records its steps from the
-    # reader thread, would otherwise record over it.
+    # Why the start failed. Recorded only once the engine has stopped, because its
+    # warm-up records steps from the reader thread and would write over it.
     failure = None
 
     def stop_serving(reason):
@@ -1534,36 +1304,30 @@ def main():
         stopped = reason
         os.kill(os.getpid(), signal.SIGTERM)
 
-    # A server started in the background from a non-interactive shell inherits
-    # SIGINT as ignored and Python then leaves it alone; install both stop
-    # signals explicitly so scripts and supervisors can interrupt it.
+    # A server started in the background from a non-interactive shell inherits SIGINT as
+    # ignored, and Python leaves it so: install both handlers explicitly.
     signal.signal(signal.SIGTERM, _interrupt)
     signal.signal(signal.SIGINT, _interrupt)
     try:
-        # The launcher blocks both across its exec: one sent while this module
-        # imported arrives here and ends the startup cleanly.
+        # The launcher blocks both across its exec; one sent meanwhile arrives here.
         signal.pthread_sigmask(signal.SIG_UNBLOCK, (signal.SIGINT, signal.SIGTERM))
         if app := os.environ.get("SPLASH_APP_PID"):
             _stop_with(int(app))
         _raise_descriptor_limit()
-        # The requests the server and the engine admit at once.
         admitted = serve_options.queue_size(args)
-        # Bind before loading the tokenizer or model so duplicates fail early.
-        # Activate only after the runtime is ready, keeping a partially started
-        # service from receiving requests.
-        server = FrontendServer(
-            (args.host, args.port),
-            None,
-            bind_and_activate=False,
-            request_capacity=admitted,
-            allowed_hosts=args.allowed_host,
-            api_key=args.api_key,
-            webui=not args.no_webui,
-            max_request_bytes=args.max_request_size,
-            allowed_origins=args.allowed_origin,
-        )
+        # Before loading, so that a duplicate server fails early; the kernel holds the
+        # clients that connect until the server is ready.
         try:
-            server.server_bind()
+            server = FrontendServer(
+                (args.host, args.port),
+                None,
+                request_capacity=admitted,
+                allowed_hosts=args.allowed_host,
+                api_key=args.api_key,
+                webui=not args.no_webui,
+                max_request_bytes=args.max_request_size,
+                allowed_origins=args.allowed_origin,
+            )
         except OSError as error:
             raise ListenError(f"unable to start HTTP server: {error}") from None
         if ANY_ORIGIN in args.allowed_origin and args.api_key is None:
@@ -1588,19 +1352,15 @@ def main():
         thinking_codec = ThinkingCodec(load_thinking_key())
         print_status(f"Loading · {args.model}")
         serve_record.entered(args.serve_record, "loading")
-        # Nothing reads `held`: it keeps the assembly held until the server
-        # exits, so that no installation collects the assembly its tokenizer
-        # and engines, a relaunched one too, serve.
+        # `held` is never read: it keeps an installation from collecting the assembly,
+        # which a relaunched engine needs too.
         model_root, held = assembly.hold(Path(args.model_root))
-        # The family the installation found the model to be, whose chat
-        # format its output is read in.
         family = assembly.family(model_root)
         if family is None:
             raise ModelError(
                 f"{args.model} is not prepared as a model of a family this "
                 "release serves: prepare it again"
             )
-        # Its vocabulary, which the grammars' table covers (ConstraintFactory).
         vocabulary = assembly.vocabulary(model_root)
         if args.loop_adapter is not None:
             named = args.loop_adapter
@@ -1612,44 +1372,29 @@ def main():
         if args.reasoning_effort is not None and not (
             family.chat_format.reasoning_switch
         ):
-            # No effort reaches a model its format gives no reasoning switch,
-            # so the server cannot set every request's.
             raise OptionError(
                 f"--reasoning-effort cannot set how {args.model} reasons: a "
                 f"{family.name} model decides each turn whether to reason, "
                 "whatever effort its prompt names"
             )
-        # A file that cannot be read stops the start before the tokenizer
-        # loads; whether its template serves requests is found with the
-        # tokenizer (ChatTemplates).
+        # Read before the tokenizer loads, so that an unreadable file fails early.
         custom = None
         if args.chat_template_file is not None:
             custom = read_template_file(args.chat_template_file)
             print_status(f"Chat template file · {args.chat_template_file}")
 
         def warming(event):
-            # As the warm-up begins and as each of its steps ends: it can take
-            # minutes on the first start after an update, so the console and
-            # the record, which the app shows, say how far it is. It runs on
-            # the reader thread, which must not block (on_warming):
-            # print_status only queues the line for the console's one writer,
-            # which drops it once 1024 lines wait (diagnostics.CONSOLE_LINES).
+            # Runs on the reader thread, which must not block; print_status only queues.
             print_status(f"Warming up · {event.steps_done} of {event.steps} steps")
             serve_record.warming(args.serve_record, event.steps_done, event.steps)
 
-        # The family's video format with its frames within the pixel cap,
-        # which the engine holds a video's groups to as it holds an image.
         video_format = (
             None
             if family.video_format is None
             else family.video_format.within(args.max_image_pixels)
         )
-        # The engine starts now and reads its weights while this process
-        # imports the tokenizer's library and loads the tokenizer and the
-        # chat template, which it needs none of: on a 32-core M5 Max, with
-        # the 27B and the 35B, they take 1.2-1.3 s of a 12.2 s start. A
-        # failure here closes the engine (finally, below); one of the
-        # engine's is raised by wait_ready.
+        # The engine reads its weights while this process loads the tokenizer. A failure
+        # here closes the engine below; wait_ready raises the engine's own.
         runtime = engine_runtime.MultiplexedRuntime(
             _native_command(args, model_root, video_format=video_format),
             relaunch_command=lambda first: _native_command(
@@ -1663,10 +1408,7 @@ def main():
         )
         runtime.on_warming = warming
         runtime.start()
-        # Loaded here, while the engine loads: importing transformers takes
-        # 0.35-0.75 s. A tokenizer the loader cannot read fails with whatever
-        # its parsers raise, such as a KeyError for a tokenizer.json without
-        # added_tokens: each is the model's.
+        # A damaged tokenizer fails with whatever its parsers raise, such as KeyError.
         try:
             tokenizer = load_tokenizer(model_root / "tokenizer")
         except Exception as error:
@@ -1684,31 +1426,23 @@ def main():
             opens_own_message=family.chat_format.opens_own_message,
         )
         print_status(f"Chat template · {chat_templates.describe()}")
-        # Unset, a budget ends thinking as the template closes it, so that the
-        # next request renders that close back as the tokens the reply ended
-        # its thinking with; Qwen's templates still trim a space or line break
-        # the cut leaves before it.
+        # By default a budget ends thinking as the template closes it, so that the next
+        # request renders the same tokens.
         if thinking_end is None:
             thinking_end = thinking_end_tokens(
                 tokenizer, chat_templates.select(None).thinking_end, family.chat_format
             )
-        # The grammars' table, built while the engine loads (0.82 s on a
-        # 32-core M5 Max): its vocabulary is the draft's, which the engine
-        # holds to its target's as it loads, and its stop tokens those
-        # check_capabilities holds to the Ready's.
+        # Built while the engine loads; check_capabilities compares its stop tokens with
+        # the engine's afterwards.
         grammar_table = ConstraintFactory.table(
             tokenizer, family.chat_format, vocabulary
         )
 
         def engine_recovering(recovering):
-            # The record follows the engine once the server is ready, for
-            # what supervises it by the file (serve_record). It runs on the
-            # thread the change came on, which must not block (follow): a
-            # record that cannot be written is a queued warning line.
-            if recovering:
-                serve_record.recovering(args.serve_record)
-            else:
-                serve_record.recovered(args.serve_record)
+            # Runs on the thread the change came on, which must not block.
+            serve_record.entered(
+                args.serve_record, "recovering" if recovering else "ready"
+            )
 
         backend = NativeBackend(
             runtime,
@@ -1716,23 +1450,19 @@ def main():
             request_logger=print_request,
             thinking_end=thinking_end,
         )
-        # A server that serves nothing more stops as on SIGTERM and exits
-        # ENGINE_STOPPED_STATUS below.
         backend.on_stopped = stop_serving
         if not runtime.wait_ready():
             raise engine_runtime.EngineUnhealthy(
                 "native runtime failed after it became ready"
             )
-        # The engine is authoritative for what it serves: it refuses a
-        # --max-context it cannot serve.
+        # The engine decides what it can serve, --max-context included.
         served = runtime.capabilities
         check_capabilities(tokenizer, family.chat_format, served)
         app = Frontend(
             tokenizer,
             backend,
             args.model,
-            # No deadline unless given; a request still ends when its client
-            # disconnects.
+            # Without a deadline a request still ends when its client disconnects.
             math.inf if args.request_timeout is None else args.request_timeout,
             constraint_factory=ConstraintFactory(grammar_table, served),
             chat_templates=chat_templates,
@@ -1751,12 +1481,13 @@ def main():
             default_thinking_token_budget=args.thinking_token_budget,
             strict_thinking=args.strict_thinking,
         )
+        # Asked anew each time: a relaunched engine may find the cache in another
+        # server's hands, and then has no replies file.
+        app.prompt_tokenizer.turns.persist(lambda: runtime.capabilities.replies_file)
         server.app = app
-        server.server_activate()
-        # The app takes the server for ready from its record alone: one that
-        # cannot say so has not started (serve_record).
+        # The app takes the server as ready from this record alone.
         serve_record.ready(args.serve_record)
-        # Told at once of an engine that failed since its Ready.
+        # Calls back at once if the engine has failed since it became ready.
         backend.follow(engine_recovering)
         address = (
             server.host
@@ -1770,8 +1501,7 @@ def main():
         try:
             server.serve_forever()
         except KeyboardInterrupt:
-            # A stop the server did not make itself, for an engine stopped
-            # for good, drains first; a second signal stops at once.
+            # Only a first stop signal drains, not a stop because the engine stays down.
             if stopped is not None or not args.shutdown_timeout:
                 raise
             _drain(server, backend, args.shutdown_timeout)
@@ -1796,14 +1526,11 @@ def main():
         failure = serve_record.failure(serve_record.INTERNAL, str(error))
         _start_failed(error)
     except serve_record.NotRecorded as error:
-        # The record that cannot say ready cannot say why either: the app
-        # takes the exit for the failure, which the log words.
+        # The record cannot be written, so only the log says why.
         print_status(f"Error · {error}", error=True)
         raise SystemExit(1) from None
     except Exception as error:
-        # An error no clause above names is a bug: the record still names the
-        # failure, so that the app reports it instead of a crash, and the
-        # traceback reaches the log.
+        # A bug: record it for the app, and let the traceback reach the log.
         failure = serve_record.failure(
             serve_record.INTERNAL, f"{type(error).__name__}: {error}"
         )
@@ -1811,27 +1538,22 @@ def main():
     except KeyboardInterrupt:
         pass
     finally:
-        # main owns this process. Keep stop signals idempotent through child
-        # cleanup and interpreter teardown, including after this function
-        # returns, except that a second Ctrl+C during cleanup stops the engine
-        # without waiting for its graceful exit.
+        # Stop signals stay ignored through interpreter teardown; during cleanup a
+        # second Ctrl+C kills the engine without waiting for its graceful exit.
         signal.signal(signal.SIGTERM, signal.SIG_IGN)
         signal.signal(
             signal.SIGINT,
             signal.SIG_IGN if runtime is None else lambda *_: runtime.kill(),
         )
         try:
-            # Stop accepting before the engine stops, which can take seconds:
-            # a client that connects meanwhile is refused at once instead of
-            # waiting in the backlog to be reset. server_close still answers
-            # the requests in flight.
+            # Stopping the engine can take seconds. Closed first, the socket refuses new
+            # clients at once instead of leaving them in the backlog to be reset.
             if server is not None:
                 server.socket.close()
             if backend is not None:
                 print_status("Stopping · releasing engine resources")
                 backend.close()
             elif runtime is not None:
-                # A start that failed while the engine loaded stops it.
                 runtime.close()
         finally:
             signal.signal(signal.SIGINT, signal.SIG_IGN)
@@ -1848,3 +1570,7 @@ def main():
 
 if __name__ == "__main__":
     main()
+    # Stopped: end as the interpreter does, but without waiting for huggingface_hub's
+    # download threads.
+    atexit._run_exitfuncs()
+    os._exit(0)

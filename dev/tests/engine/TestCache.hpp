@@ -38,9 +38,7 @@ inline uint32_t spillRound(engine::Cache &cache, TestKvTier &tier) {
   return written;
 }
 
-// The blocks the request's next command reads from their copies, by page,
-// 0 for a Full page: its page sources, cut as the engine cuts them
-// (Cache::cutPageTable).
+// By page, the block whose copy the request's next command reads, 0 for a Full page.
 inline std::vector<uint64_t> indexBlocks(engine::Cache &cache, uint64_t requestId) {
   const engine::PageTableView table = cache.cutPageTable(requestId);
   std::vector<uint64_t> blocks(table.pages.size());
@@ -62,25 +60,26 @@ inline engine::VictimQuery query(const engine::ClaimSpec &spec, const engine::Ne
           .kept = kept};
 }
 
-// What the ledger takes of the cache for a claim of `spec` that lacks
-// `need` (MemoryLedger::free over its first source): the cache's first unit
-// for it, taken; Short when it has none.
+// The cache's first unit for a claim, taken; Short when it has none.
 inline engine::FreeResult takeFirst(engine::Cache &cache, const engine::ClaimSpec &spec, const engine::Need &need) {
   const engine::VictimQuery query = test::query(spec, need);
   const std::optional<engine::Victim> unit = cache.peek(query, nullptr);
   return unit ? cache.take(query, *unit) : engine::FreeResult{};
 }
 
-// What the ledger frees for a claim of `spec` that lacks `need`, the cache
-// its only source (MemoryLedger::free): nothing, Pending, while what the
-// cache's transfers return covers the need, as the engine's claims wait.
+// As the engine tells its ledger what the cache's transfers return.
+inline void tellReturning(engine::MemoryLedger &ledger, engine::Cache &cache) {
+  ledger.setReturning([&cache] { return cache.returning(); },
+                      [&cache](std::span<const uint64_t> requestIds) { return cache.returningFor(requestIds); });
+}
+
+// What the ledger frees with the cache as its only source.
 inline engine::FreeResult freeFromCache(engine::Cache &cache, const engine::ClaimSpec &spec,
                                         const engine::Need &need,
                                         engine::MemoryPressure pressure = engine::MemoryPressure::Normal) {
   engine::MemoryLedger ledger;
   ledger.addSource(cache);
-  ledger.setReturning([&cache] { return cache.returning(); },
-                      [&cache](std::span<const uint64_t> requestIds) { return cache.returningFor(requestIds); });
+  tellReturning(ledger, cache);
   const engine::ClaimId claim = ledger.open(spec);
   const engine::FreeResult result = ledger.free(claim, need, 0, pressure);
   ledger.close(claim);
@@ -92,12 +91,7 @@ inline engine::FreeResult freeFromCache(engine::Cache &cache, const engine::Clai
 inline constexpr engine::ClaimSpec kInServiceGrowth{.cls = engine::ClaimClass::InService,
                                                     .reach = engine::ReclaimClass::InUse};
 
-// One step of the cache's take for a claim (Cache::take): its units in
-// order, past those a claim that cannot wait passes over, until one gives
-// something. For a page or a device need that is one eviction or one
-// memory reclaim; Short when none gives anything, Pending when a transfer
-// in flight holds what it needs. The ledger's order across sources and its
-// stop at a pending unit are not part of it (freeFromCache has them).
+// The cache's units in order until one gives something, without the ledger's stop at a pending unit.
 inline engine::FreeResult takeStep(engine::Cache &cache, const engine::ClaimSpec &spec, const engine::Need &need) {
   const engine::VictimQuery query = test::query(spec, need);
   engine::FreeResult result;
@@ -112,11 +106,7 @@ inline engine::FreeResult takeStep(engine::Cache &cache, const engine::ClaimSpec
   }
   return result;
 }
-// In-service work's step for a page (an eviction), for an extent's bytes
-// (a memory reclaim), of what is in use too unless `reach` says otherwise,
-// or for one state's buffers (the oldest checkpoint, else the oldest state,
-// written when the tier takes it), of ordinary states unless `reach` says
-// otherwise.
+// In-service work's step for a page, for an extent's bytes or for one state's buffers.
 inline engine::FreeResult evictStep(engine::Cache &cache, engine::ReclaimClass reach = engine::ReclaimClass::InUse) {
   return takeStep(cache, {.cls = engine::ClaimClass::InService, .reach = reach}, {.pages = 1});
 }
@@ -126,10 +116,7 @@ inline engine::FreeResult releaseStep(engine::Cache &cache, engine::ReclaimClass
 inline engine::FreeResult stateStep(engine::Cache &cache, engine::ReclaimClass reach = engine::ReclaimClass::Ordinary) {
   return takeStep(cache, {.cls = engine::ClaimClass::InService, .reach = reach}, {.stateBuffers = 1});
 }
-// Every state's buffers a claim of `spec` takes of the cache, a state at a
-// time as the ledger frees one for it (freeFromCache), until one gives
-// nothing: Pending once a write it waits for starts. Returns the states
-// taken.
+// A state at a time until one gives nothing; returns how many.
 inline uint32_t takeStates(engine::Cache &cache, const engine::ClaimSpec &spec) {
   uint32_t taken = 0;
   while (freeFromCache(cache, spec, {.stateBuffers = 1}).gave())

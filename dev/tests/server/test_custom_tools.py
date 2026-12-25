@@ -98,8 +98,8 @@ class CustomToolTests(HarnessTestCase):
         self.assertEqual(
             names,
             {
-                "exec_command": (None, "exec_command", False),
-                "apply_patch": (None, "apply_patch", True),
+                "exec_command": (None, "exec_command", "function"),
+                "apply_patch": (None, "apply_patch", "custom"),
             },
         )
         # A text format, or none, is described as raw text.
@@ -111,6 +111,39 @@ class CustomToolTests(HarnessTestCase):
             ],
             "The tool's input, as raw text.",
         )
+
+    def test_a_tool_search_the_client_runs_offers_what_it_found(self):
+        tokenizer = FakeTokenizer()
+        tokenizer.fragments[CALL_TOKEN] = (
+            "<tool_call>\n<function=tool_search>\n<parameter=query>\nrecords\n"
+            "</parameter>\n</function>\n</tool_call>\n"
+        )
+        harness = self.harness(
+            FakeRuntime(Plan([[CALL_TOKEN]]), Plan([[4]])), tokenizer=tokenizer
+        )
+        search = {"type": "tool_search", "execution": "client", "description": "Find."}
+        body = responses_body(
+            stream=True, tools=[search], reasoning={"effort": "none"}, store=False
+        )
+        _, _, payload = harness.request("POST", "/v1/responses", body)
+        events = response_events(payload)
+        self.assertFalse([e for e in events if "arguments" in e["type"]])
+        call = events[-1]["response"]["output"][-1]
+        self.assertEqual(
+            (call["type"], call["execution"], call["arguments"]),
+            ("tool_search_call", "client", {"query": "records"}),
+        )
+        found = {"type": "namespace", "name": "mcp", "tools": [EXEC]}
+        result = {"type": "tool_search_output", "call_id": call["call_id"]}
+        body["input"] += [call, {**result, "tools": [found]}]
+        status, _, payload = harness.request("POST", "/v1/responses", body)
+        self.assertEqual(status, 200, payload)
+        messages, options = tokenizer.templates[-1]
+        self.assertEqual(
+            messages[2]["content"], "Tools found: mcp__exec_command", messages
+        )
+        offered = [tool["function"]["name"] for tool in options["tools"]]
+        self.assertEqual(offered, ["tool_search", "mcp__exec_command"])
 
     def test_a_streamed_call_is_a_custom_tool_call_item(self):
         harness = self.patching()
@@ -313,12 +346,8 @@ class CustomToolTests(HarnessTestCase):
         self.assertEqual(status, 400, payload)
 
     def test_a_changed_catalog_declares_its_tools_again(self):
-        """Codex sends what changed in its catalog as a later
-        additional_tools item: a tool declared again replaces its earlier
-        definition, and one whose kind changed is called as the kind it is
-        declared again as. A renamed tool is declared under its new name,
-        and the old one stays declared: Codex names it in a developer
-        message, which declares nothing."""
+        """In a later additional_tools item, by its last definition and kind; a renamed
+        tool's old name stays declared."""
         harness = self.harness(
             FakeRuntime(Plan([[4]]), Plan([[4]]), Plan([[4]]), Plan([[CALL_TOKEN]])),
             tokenizer=NamespacedPatchTokenizer(),
@@ -390,11 +419,7 @@ class CustomToolTests(HarnessTestCase):
         self.assertNotIn("namespace", call)
 
     def test_a_later_tool_cannot_take_another_tools_name(self):
-        """A later declaration replaces only the tool of the same namespace
-        and name: one that goes by another tool's name returns 400, whether
-        the top-level tools or an earlier additional_tools item declared
-        that tool. Namespace `a`'s `b__c` and namespace `a__b`'s `c` both go
-        by `a__b__c`."""
+        """Namespace `a`'s `b__c` and namespace `a__b`'s `c` both go by `a__b__c`."""
         runtime = FakeRuntime()
         harness = self.harness(runtime)
 

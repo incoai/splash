@@ -1,17 +1,4 @@
-// Muse Glimmer 1.5's vision kernels (kernels/shared/muse_glimmer_vision.metal)
-// against CPU references in double: patchify, the position rows and their
-// rotary tables, the rotation of q and k in place and the merger's rows, on
-// grids of one window, of whole and cut windows, and narrower and taller than
-// the position table, where its transposed sampling would differ; patchify
-// and the merge also on a video's groups of two frames, pooled 2x2. Every
-// output is allocated NaN past what the kernel writes and checked to hold it.
-// The shared operators its encoder runs, the dense GGUF tile of Q4_1 and Q8_0
-// planes, the LayerNorms and the attention of heads of 96 on strided rows,
-// are dense_linear_metal_test's and dense_attention_metal_test's; the whole
-// tower, an image's and a video group's, against its fp32 reference is
-// vision_encoder_test's (test-real).
-//
-//   muse-glimmer-vision-metal METALLIB
+// Muse Glimmer 1.5's vision kernels against CPU references in double: muse-glimmer-vision-metal METALLIB.
 #include "LinearNumerics.hpp"
 #include "TestBuffers.hpp"
 #include "TestChecks.hpp"
@@ -49,9 +36,7 @@ constexpr uint32_t kPatch = kLayout.patchSize;
 constexpr uint32_t kPatchDim = kLayout.paddedPatchDimension;
 constexpr uint32_t kSide = kLayout.positionGridSide;
 constexpr uint16_t kBf16Nan = 0x7FC0;
-// Grids in patches: one window; whole and cut windows both ways; narrower
-// and taller than the table, past its side; and video groups of two frames,
-// pooled 2x2, of one unit, of whole and cut windows, and past the table.
+// One window, whole and cut ones, narrower and taller than the table (transposed sampling shows), and video groups.
 constexpr ops::ImageGrid kGrids[] = {{2, 2}, {36, 40}, {4, 34}, {34, 4}, {64, 66}};
 constexpr uint32_t kPool = kLayout.videoPool;
 constexpr ops::ImageGrid kVideoGrids[] = {
@@ -85,9 +70,7 @@ std::string name(ops::ImageGrid grid) {
   return std::to_string(grid.height) + "x" + std::to_string(grid.width) + (grid.frames > 1 ? " of two frames" : "");
 }
 
-// The window order, written apart from the kernels': the windows of kSide
-// patches a side row-major, each one's patches row-major; (row, column) per
-// token.
+// Written apart from the kernels': windows row-major, each one's patches row-major; (row, column) per token.
 std::vector<std::pair<uint32_t, uint32_t>> windowOrder(ops::ImageGrid grid) {
   std::vector<std::pair<uint32_t, uint32_t>> order;
   for (uint32_t top = 0; top < grid.height; top += kSide)
@@ -98,9 +81,7 @@ std::vector<std::pair<uint32_t, uint32_t>> windowOrder(ops::ImageGrid grid) {
   return order;
 }
 
-// Each patch's 1176 values [channel, frame, row, column] x / 127.5 - 1 of
-// the one frame in both frames, or of a group's two frames, one each, zero to
-// 1280, a row per patch in window order.
+// [channel, frame, row, column] x / 127.5 - 1, an image's frame twice; a row per patch in window order.
 void checkPatchify(MetalBackend &backend, ops::ImageGrid grid) {
   const auto order = windowOrder(grid);
   const auto tokens = static_cast<uint32_t>(order.size());
@@ -135,10 +116,8 @@ void checkPatchify(MetalBackend &backend, ops::ImageGrid grid) {
   std::printf("muse_glimmer_vision_patchify %s: passed\n", name(grid).c_str());
 }
 
-// The positions resampled from the 32x32 table at each patch's (row,
-// column), half-pixel bilinear, a tap past the table weighing nothing; and
-// the rotary tables: pair i of a head's first 48 values by the 1-based
-// column, of its last 48 by the row, at 10000^(-2i / 48).
+// Half-pixel bilinear from the 32x32 table, a tap past it weighing nothing; a head's first 48 values turn by the
+// 1-based column, its last by the row.
 void checkPositions(MetalBackend &backend, ops::ImageGrid grid) {
   const auto order = windowOrder(grid);
   const auto tokens = static_cast<uint32_t>(order.size());
@@ -153,10 +132,7 @@ void checkPositions(MetalBackend &backend, ops::ImageGrid grid) {
             VisionGridParams{grid.height, grid.width}, {tokens, 1, 1});
   run(backend, graph);
 
-  // The taps' positions in fp32, as the reference computes them: past 32
-  // patches a side a position's last bit is 2^-19 of a cell, which the
-  // kernel's division may round to another, moving a value by that times its
-  // taps' spread (the table's values here are within 3): within 1e-5.
+  // In fp32 as the reference computes them: the kernel's division may round a tap's last bit the other way.
   const auto taps = [](uint32_t index, uint32_t size, int64_t *tap, double *weight) {
     const float source = (float(index) + 0.5F) * (float(kSide) / float(size)) - 0.5F;
     const float lower = std::floor(source);
@@ -199,8 +175,7 @@ void checkPositions(MetalBackend &backend, ops::ImageGrid grid) {
   std::printf("muse_glimmer_vision_prepare_positions %s: passed\n", name(grid).c_str());
 }
 
-// q and k rotated in place in adjacent pairs at their pair's angle, the rows
-// past `tokens` untouched.
+// q and k rotate in place in adjacent pairs, the rows past `tokens` untouched.
 void checkRope(MetalBackend &backend, uint32_t tokens) {
   std::mt19937 random(tokens);
   const uint64_t width = 2 * kHidden;
@@ -232,9 +207,7 @@ void checkRope(MetalBackend &backend, uint32_t tokens) {
   std::printf("muse_glimmer_vision_rope %u tokens: passed\n", tokens);
 }
 
-// Merged token (i, j), raster over the merged grid, of its cells s = 0..3
-// row-major, channel c at c * 4 + s, from the rows in window order: a cell
-// one patch, or a video group's pool x pool patches' mean in fp32, in bf16.
+// Channel c of cell s lies at c * 4 + s; a cell is one patch, or a video group's pool x pool mean.
 void checkMerge(MetalBackend &backend, ops::ImageGrid grid) {
   const auto order = windowOrder(grid);
   const auto tokens = static_cast<uint32_t>(order.size());

@@ -5,7 +5,6 @@ from __future__ import annotations
 import copy
 import json
 import re
-import threading
 import unicodedata
 from dataclasses import dataclass, field
 from functools import cached_property
@@ -14,22 +13,21 @@ from urllib.parse import unquote
 
 from jsonschema import validators
 from jsonschema.exceptions import SchemaError
-from llguidance import LLMatcher
 
 from .errors import APIError
-from .lru import LRUCache, memoized
 from .schema_validation import (
-    SCHEMA_MAP_KEYWORDS,
-    SUBSCHEMA_KEYWORDS,
+    GRAMMAR_BOUND_KEYWORDS,
+    MAX_GRAMMAR_BOUND,
+    UNENFORCED_KEYWORDS,
     build_validator,
     check_schema,
+    grammar_enforces,
     json_objects,
+    schema_nodes,
     subschemas,
 )
 
-# A function's or parameter's name is at most this long, and reading strips
-# this space around it, so a name the grammars write neither starts nor ends
-# with it.
+# In characters. Reading strips NAME_SPACE around a name, so none may start or end with it.
 MAX_NAME_LENGTH = 256
 NAME_SPACE = " \t\n\r"
 TAG_NAME_RULE = (
@@ -39,10 +37,8 @@ TAG_NAME_RULE = (
 
 
 def is_tag_name(name):
-    """Whether `name` reads back as written from a call's tags, where a
-    function's name and a strict tool's parameter's are written. A tokenizer
-    may normalize text to NFC, as Qwen's does, and none spells a lone
-    surrogate."""
+    """Whether `name` reads back from a call's tags as written. A tokenizer may
+    normalize text to NFC, and none spells a lone surrogate."""
     return (
         isinstance(name, str)
         and 0 < len(name) <= MAX_NAME_LENGTH
@@ -53,58 +49,46 @@ def is_tag_name(name):
     )
 
 
-# Schemas are read recursively, by jsonschema and by this module, several
-# stack frames a level, and arrays nested twice this deep would exhaust the
-# interpreter's stack: a schema nests objects and arrays at most this deep.
+def _letters(name):
+    return "".join(filter(str.isalnum, name.casefold()))
+
+
+# Levels of nested objects and arrays: reading a schema recurses several frames a level.
 MAX_SCHEMA_DEPTH = 64
 
-# Framing projects each tool's fields through schema composition, and for a
-# strict tool's grammar copies the root schema into every field that refers
-# to it. Pathological schemas make that quadratic or exponential in their
-# size, so framing may produce about this many bytes of schemas: for a
-# request's strict tools, whose grammars are built together, and as much for
-# its other tools, which are framed for their parameters' types alone.
+# Bytes of schemas that framing may produce, as pathological schemas expand
+# exponentially: one budget for a request's strict tools and one for its others.
 MAX_FRAMED_SCHEMA_BYTES = 16 * 1024 * 1024
 
 
 class ResponsesTool(NamedTuple):
-    """How a Responses request names a tool the model sees, which sees a
-    namespaced one by an alias of its namespace and name."""
+    """How a Responses request names a tool that the model sees by an alias."""
 
-    # Its namespace, None at the top level, and its name there.
     namespace: str | None
     name: str
-    # Whether it is custom: the model writes its input as the one string
-    # argument of the function it sees.
-    custom: bool
+    # "function", "tool_search" or "custom", whose input is a function's one string.
+    kind: str
 
 
 @dataclass(frozen=True, kw_only=True)
 class ToolPolicy:
     """How a request's tool calls are generated and read."""
 
-    # The declared parameter schema of each tool a call may name; None for a
-    # tool whose schema cannot be read, which only describes it to the model.
+    # The parameter schema of each tool a call may name; None where it cannot be read.
     schemas: dict
     required: bool
     parallel: bool
-    # The strict tools, whose arguments are generated to their schemas.
+    # The tools whose arguments are generated to their schemas.
     strict: frozenset
-    # Whether the request asks for a grammar: under a required or named
-    # choice, with parallel_tool_calls false, beside a strict tool, and under
-    # tool_choice none, whose grammar lets no call start.
+    # Whether output needs a grammar; under tool_choice none, it lets no call start.
     constrained: bool
-    # A Responses request's tools by the name the model sees each by: how
-    # the request names it (ResponsesTool). Empty for another API's.
+    # By the name the model sees; empty for other APIs.
     responses_tools: dict[str, ResponsesTool] = field(default_factory=dict)
-    # The name of every tool the request declares, whatever its choice lets
-    # a call name, under which the output's calls of one are returned
-    # (declared_name). None for those of schemas.
+    # Every tool the request declares, whatever a call may name; None for those of schemas.
     declared: frozenset | None = None
 
     @property
     def names(self):
-        """The tools the request declares."""
         return frozenset(self.schemas) if self.declared is None else self.declared
 
     @cached_property
@@ -114,20 +98,40 @@ class ToolPolicy:
             names.setdefault(name.casefold(), []).append(name)
         return names
 
-    def declared_name(self, name):
-        """The declared tool a call's `name` names: that tool, or the one
-        declared tool it matches whatever its case, as a model may write a
-        name (Flint writes Bash as bash); None where it matches none, or
-        several."""
+    @cached_property
+    def _namespaces(self):
+        named = [name.partition(".")[0] for name in self.names if "." in name]
+        named += [tool.namespace for tool in self.responses_tools.values()]
+        return {namespace.casefold() for namespace in named if namespace}
+
+    def _matches(self, name):
+        """The declared tool `name`, or else each that matches it whatever the case."""
         if name in self.names:
-            return name
-        matches = self._names_by_case.get(name.casefold(), ())
+            return [name]
+        return self._names_by_case.get(name.casefold(), [])
+
+    def declared_name(self, name, namespaces=False):
+        """The one declared tool `name` names, or None. With `namespaces`, an unmatched
+        NAMESPACE.NAME is NAME, unless another tool is in NAMESPACE, is it, or ends in both."""
+        matches = self._matches(name)
+        namespace, dot, function = name.partition(".")
+        if (
+            not matches
+            and namespaces
+            and dot
+            and namespace.casefold() not in self._namespaces
+        ):
+            matches = self._matches(function)
+            letters = _letters(name)
+            ends = [tool for tool in self.names if _letters(tool).endswith(letters)]
+            if not {*self._matches(namespace), *ends} <= set(matches):
+                return None
         return matches[0] if len(matches) == 1 else None
 
     @cached_property
     def argument_schemas(self):
-        """The arguments of each strict tool, framed as its grammar generates
-        them. The grammars are built together, so one budget bounds them."""
+        """Each strict tool's arguments as its grammar generates them. The grammars are
+        built together, so one budget bounds them."""
         budget = [MAX_FRAMED_SCHEMA_BYTES]
         return {
             name: tool_argument_schema(_strict_tool_schema(schema), budget)
@@ -137,32 +141,21 @@ class ToolPolicy:
 
 
 def offers_calls(policy):
-    """Whether output under `policy`, a request's (None without tools), may
-    call a tool: tools are offered under a choice other than none."""
     return policy is not None and bool(policy.schemas)
 
 
 class ParameterTypes:
-    """The JSON types by which the values of a request's tool calls convert,
-    read by the output projector as a call first names a tool, and kept for
-    its later calls: those of each parameter the tool declares, and those of
-    any other; None where its schema constrains no type, as for a tool that
-    was not offered. A strict tool's are those its grammar generates; any
-    other's are read against its schema as framed within the non-strict
-    tools' budget. A tool whose schema cannot be read or framed declares
-    none, as does one whose local references chain deeper than the
-    interpreter's stack can follow, which _check_depth does not see: a call
-    is read after its request was prepared, where nothing can be refused."""
+    """The JSON types by which the values of a request's tool calls convert. A schema that
+    cannot be read gives none: the request was accepted, so nothing can be refused here."""
 
     def __init__(self, policy):
         self._policy = policy
-        # The types of each tool a call has named, and what the budget of the
-        # tools that are not strict has left as calls name them.
+        # By tool, read as calls name them; the budget is for the tools that are not strict.
         self._types = {}
         self._budget = [MAX_FRAMED_SCHEMA_BYTES]
 
     def of(self, name):
-        """The types of tool `name`'s parameters, and those of any other."""
+        """The types of tool `name`'s declared parameters, and those of any other."""
         if name not in self._types:
             self._types[name] = self._read(name)
         return self._types[name]
@@ -195,8 +188,7 @@ class ParameterTypes:
 
 
 def _check_depth(schema, invalid):
-    """Refuse `schema`, as `invalid` names it, if it nests deeper than
-    MAX_SCHEMA_DEPTH. Read without recursion, before anything recurses."""
+    """Refuse a schema nested too deep. Call before anything recurses into it."""
     pending = [(schema, 1)]
     while pending:
         value, depth = pending.pop()
@@ -211,20 +203,17 @@ def _check_depth(schema, invalid):
 
 def _remote_ref(schema):
     for node in subschemas(schema):
-        if isinstance(node, dict):
-            if "$schema" in node and not isinstance(node["$schema"], str):
-                raise APIError(400, "$schema must be a string")
-            for key in ("$ref", "$dynamicRef", "$recursiveRef"):
-                if key not in node:
-                    continue
-                # Draft 4 leaves $ref unchecked, and validation fails on
-                # anything but a string with an error that is not a
-                # validation error.
-                ref = node[key]
-                if not isinstance(ref, str):
-                    raise APIError(400, f"{key} must be a string")
-                if not ref.startswith("#"):
-                    return ref
+        if "$schema" in node and not isinstance(node["$schema"], str):
+            raise APIError(400, "$schema must be a string")
+        for key in ("$ref", "$dynamicRef", "$recursiveRef"):
+            if key not in node:
+                continue
+            # Draft 4 leaves $ref unchecked, and anything but a string breaks validation.
+            ref = node[key]
+            if not isinstance(ref, str):
+                raise APIError(400, f"{key} must be a string")
+            if not ref.startswith("#"):
+                return ref
     return None
 
 
@@ -240,111 +229,33 @@ SCHEMA_ANNOTATIONS = {
 }
 
 
-# The grammar compiler expands these keywords into work proportional to their
-# values: a rule per required or optional array item, a state per divisor
-# residue. A tiny schema with a huge bound would exhaust memory (10^8 killed
-# the server, 0501ed66), so larger bounds are left out of the grammar. Measured
-# with llguidance 1.8.0 over Inkling's 200K vocabulary: one array bounded at
-# 10,000 compiles in 25 ms; multipleOf 1,000 costs up to 2 ms a mask and
-# 10,000 up to 5 ms; 200 arrays bounded at 256 compile in 158 ms, at 500 they
-# exceed llguidance's symbol limit. 256 keeps every one of those cheap.
-GRAMMAR_BOUND_KEYWORDS = ("minItems", "maxItems", "multipleOf")
-MAX_GRAMMAR_BOUND = 256
-
-# Checking a pattern compiles a grammar, and a client sends the same tools and
-# output schema on every turn, so the answers for this many patterns are kept,
-# within this many bytes of them, as the server's other caches of request text
-# are.
-PATTERN_CHECK_CACHE_SIZE = 1024
-PATTERN_CHECK_CACHE_BYTES = 8 * 1024 * 1024
-_pattern_checks_lock = threading.Lock()
-_pattern_checks = LRUCache(PATTERN_CHECK_CACHE_BYTES, PATTERN_CHECK_CACHE_SIZE)
-
-# The whitespace a model chooses between the tokens of constrained output, in
-# JSON and around tool calls, is bounded: a model that prefers whitespace to
-# every token the grammar allows next would otherwise write it until
-# max_tokens, as Qwen models do, most of all under speculative decoding. 64
-# characters still take pretty printing 15 levels deep at four spaces.
-# Whitespace inside strings is content and unbounded. Before the output's
-# first token there is none, unless reasoning comes before it, which
-# whitespace sets the answer apart from (_reasoning): allowed there too,
-# Qwen3.8-27B with its draft, asked for {"ok": true} without reasoning, spent
-# all of a 16-token limit on whitespace and returned no JSON, and 38 tokens
-# under a 64-token limit where the answer takes 10.
+# A model that prefers whitespace to every token allowed next would write it until
+# max_tokens. The bound still takes deep pretty printing; strings are not bounded.
 MAX_WHITESPACE = 64
 WHITESPACE = rf"[ \t\n\r]{{0,{MAX_WHITESPACE}}}"
 WHITESPACE_RULE = f"WS: /{WHITESPACE}/"
-
-
-def _grammar_takes_pattern(pattern):
-    """Whether the grammar compiler takes a JSON Schema ``pattern``. It keeps
-    the pattern's search semantics but rejects look-around, word boundaries
-    and backreferences, which a response format checks on the complete
-    output."""
-
-    def check():
-        string = json.dumps({"type": "string", "pattern": pattern})
-        grammar = f"%llguidance {{}}\nstart: %json {string}\n"
-        # json.dumps uses ASCII escapes, so its length bounds the pattern's
-        # bytes.
-        return not LLMatcher.validate_grammar(grammar), len(string)
-
-    return memoized(_pattern_checks, _pattern_checks_lock, pattern, check)
 
 
 def _grammar_compatible_schema(schema):
     """The constraints of `schema` the grammar compiler takes."""
     output = copy.deepcopy(schema)
     for node in subschemas(output):
-        if isinstance(node, dict):
-            node.pop("propertyNames", None)
-            pattern = node.pop("pattern", None)
-            if isinstance(pattern, str) and _grammar_takes_pattern(pattern):
-                node["pattern"] = pattern
-    # A local reference can point anywhere in the document, so any object may
-    # be compiled as a schema.
+        # The compiler ignores it, but fails where it stands beside a $ref in a cycle.
+        node.pop("propertyNames", None)
+        pattern = node.pop("pattern", None)
+        if isinstance(pattern, str) and grammar_enforces("pattern", pattern):
+            node["pattern"] = pattern
+    # A local reference can point anywhere, so any object may be compiled as a schema.
     for node in json_objects(output):
-        for key in GRAMMAR_BOUND_KEYWORDS:
-            bound = node.get(key)
-            if isinstance(bound, (int, float)) and bound > MAX_GRAMMAR_BOUND:
-                del node[key]
+        for keyword in GRAMMAR_BOUND_KEYWORDS:
+            if not grammar_enforces(keyword, node.get(keyword)):
+                del node[keyword]
     if output is True:
         # Any value, with the whitespace between its tokens bounded.
         output = {}
     if isinstance(output, dict):
         output["x-guidance"] = {"lenient": True, "whitespace_pattern": WHITESPACE}
     return output
-
-
-# Keywords the output grammar does not enforce, which jsonschema asserts in
-# the dialects that define them: llguidance 1.8 compiles a schema leniently
-# (x-guidance lenient) and drops those it reports as unimplemented (not,
-# if/then/else, dependentSchemas, dependentRequired, dependencies,
-# propertyNames, unevaluatedProperties, unevaluatedItems, contains with
-# minContains and maxContains, uniqueItems, $dynamicRef, $recursiveRef), and
-# ignores draft 3's extends, disallow and divisibleBy without a word. A
-# strict response format holding one is refused before generation; any other
-# is best effort, its answer checked only against what the grammar enforced
-# (normalize_response_format). Each keyword's value that asks nothing, where
-# it has one, is accepted. A strict tool's grammar leaves them out
-# (_check_tool_schema).
-UNENFORCED_KEYWORDS = {
-    "not": None,
-    "if": None,
-    "dependentSchemas": ({},),
-    "dependentRequired": ({},),
-    "dependencies": ({},),
-    "propertyNames": (True, {}),
-    "unevaluatedProperties": (True, {}),
-    "unevaluatedItems": (True, {}),
-    "contains": None,
-    "uniqueItems": (False,),
-    "$dynamicRef": None,
-    "$recursiveRef": None,
-    "extends": ({}, []),
-    "disallow": ([],),
-    "divisibleBy": None,
-}
 
 
 def _pointer(path):
@@ -354,149 +265,52 @@ def _pointer(path):
     )
 
 
-def _schema_nodes(schema, path=()):
-    """Each schema of `schema`, as subschemas() visits them, with its path."""
-    yield schema, path
-    if not isinstance(schema, dict):
-        return
-    for key, item in schema.items():
-        if key in SCHEMA_MAP_KEYWORDS and isinstance(item, dict):
-            children = [((key, name), child) for name, child in item.items()]
-        elif key == "dependencies" and isinstance(item, dict):
-            children = [
-                ((key, name), child)
-                for name, child in item.items()
-                if not isinstance(child, list)
-            ]
-        elif key in SUBSCHEMA_KEYWORDS or key in ("type", "disallow"):
-            if isinstance(item, list):
-                children = [
-                    ((key, index), child)
-                    for index, child in enumerate(item)
-                    if key in SUBSCHEMA_KEYWORDS or isinstance(child, dict)
-                ]
-            elif key in SUBSCHEMA_KEYWORDS:
-                children = [((key,), item)]
-            else:
-                continue
-        else:
-            continue
-        for steps, child in children:
-            yield from _schema_nodes(child, path + steps)
+def _why_unenforced(keyword, node):
+    """How the output grammar falls short of `keyword` in `node`; None where it does not or
+    the keyword asks nothing."""
+    value = node[keyword]
+    if keyword == "oneOf":
+        several = isinstance(value, list) and len(value) > 1
+        return "is enforced only as anyOf by the output grammar" if several else None
+    if grammar_enforces(keyword, value):
+        return None
+    if keyword == "pattern":
+        return (
+            "uses look-around, a word boundary or a backreference, which the output "
+            "grammar does not enforce"
+        )
+    if keyword in GRAMMAR_BOUND_KEYWORDS:
+        return (
+            f"is {value}, above {MAX_GRAMMAR_BOUND}, the largest the output grammar "
+            "enforces"
+        )
+    if value in UNENFORCED_KEYWORDS[keyword] or (
+        keyword == "if" and not {"then", "else"} & node.keys()
+    ):
+        return None
+    return "is not enforced by the output grammar"
 
 
 def unenforced_keywords(schema):
-    """The keywords of `schema`, a valid schema, that the output grammar does
-    not enforce, each as (keyword, where, why): those of UNENFORCED_KEYWORDS
-    that the schema's dialect asserts, a pattern the grammar compiler refuses
-    (look-around, word boundaries, backreferences), a bound of
-    GRAMMAR_BOUND_KEYWORDS above MAX_GRAMMAR_BOUND, which
-    _grammar_compatible_schema leaves out, and oneOf, which the grammar
-    enforces as anyOf: one value may match several of its branches."""
+    """The keywords of a valid `schema` that the output grammar does not enforce in full,
+    each with why."""
     asserted = validators.validator_for(schema).VALIDATORS
-    found = []
-    for node, path in _schema_nodes(schema):
-        if not isinstance(node, dict):
-            continue
-        where = _pointer(path)
-        for keyword, idle in UNENFORCED_KEYWORDS.items():
-            if keyword not in node or keyword not in asserted:
-                continue
-            if keyword == "if" and not {"then", "else"} & node.keys():
-                continue
-            if idle is not None and any(
-                node[keyword] == value and type(node[keyword]) is type(value)
-                for value in idle
-            ):
-                continue
-            found.append(
-                (
-                    keyword,
-                    where,
-                    f"{keyword} at {where} is not enforced by the output grammar",
-                )
-            )
-        if isinstance(node.get("oneOf"), list) and len(node["oneOf"]) > 1:
-            found.append(
-                (
-                    "oneOf",
-                    where,
-                    f"oneOf at {where} is enforced only as anyOf by the output grammar",
-                )
-            )
-        pattern = node.get("pattern")
-        if isinstance(pattern, str) and not _grammar_takes_pattern(pattern):
-            found.append(
-                (
-                    "pattern",
-                    where,
-                    f"pattern at {where} uses look-around, a word "
-                    "boundary or a backreference, which the output grammar does not "
-                    "enforce",
-                )
-            )
-        for keyword in GRAMMAR_BOUND_KEYWORDS:
-            bound = node.get(keyword)
-            if (
-                not isinstance(bound, bool)
-                and isinstance(bound, (int, float))
-                and bound > MAX_GRAMMAR_BOUND
-            ):
-                found.append(
-                    (
-                        keyword,
-                        where,
-                        f"{keyword} {bound} at {where} is above "
-                        f"{MAX_GRAMMAR_BOUND}, the largest the output grammar enforces",
-                    )
-                )
-    return found
+    return [
+        (keyword, f"{keyword} at {_pointer(path)} {why}")
+        for path, node in schema_nodes(schema)
+        for keyword in node
+        if keyword in asserted and (why := _why_unenforced(keyword, node))
+    ]
 
 
-def _enforced_schema(schema, found):
-    """`schema` without the keywords `found` (unenforced_keywords) names, and
-    oneOf read as anyOf: what the grammar holds the answer to, which a
-    best-effort response format checks the complete answer against."""
-    output = copy.deepcopy(schema)
-    places = {where for _, where, _ in found}
-    keywords = {keyword for keyword, _, _ in found}
-    for node, path in list(_schema_nodes(output)):
-        if not isinstance(node, dict) or _pointer(path) not in places:
-            continue
-        for keyword in keywords & set(node):
-            if keyword == "oneOf":
-                node["anyOf"] = node.pop("oneOf")
-            elif keyword == "if":
-                for key in ("if", "then", "else"):
-                    node.pop(key, None)
-            elif keyword == "contains":
-                for key in ("contains", "minContains", "maxContains"):
-                    node.pop(key, None)
-            elif keyword == "pattern":
-                if not _grammar_takes_pattern(node["pattern"]):
-                    del node["pattern"]
-            elif keyword in GRAMMAR_BOUND_KEYWORDS:
-                bound = node[keyword]
-                if isinstance(bound, (int, float)) and bound > MAX_GRAMMAR_BOUND:
-                    del node[keyword]
-            else:
-                del node[keyword]
-    return output
+class BestEffortValidator(NamedTuple):
+    """The validator of a schema that is not strict, and the keywords it lets be."""
 
-
-class BestEffortValidator:
-    """A response format's validator that checks an answer only against what
-    the grammar enforced (_enforced_schema): an answer that breaks only a
-    keyword the grammar did not enforce is returned as the model wrote it.
-    `unenforced` names those keywords and where they are, for the request's
-    log line and the server's count."""
-
-    def __init__(self, validator, found):
-        self._validator = validator
-        self.unenforced = tuple((keyword, where) for keyword, where, _ in found)
+    validator: object
+    unenforced: tuple[str, ...]
 
     def validate(self, value):
-        self._validator.validate(value)
+        self.validator.validate(value)
 
 
 # Keywords that apply further schemas to the instance a schema describes.
@@ -520,14 +334,13 @@ SCHEMA_IDENTIFIERS = {
     "$defs",
     "definitions",
 }
-# Keywords by which an object says which properties it takes beyond those it
-# declares.
+# Keywords that say which properties an object takes beyond those it declares.
 MORE_PROPERTIES = {"additionalProperties", "unevaluatedProperties", "patternProperties"}
 
 
 def _extended(node):
-    """Whether other schemas apply to the instance `node` describes, so that
-    `node` may declare only some of its properties."""
+    """Whether other schemas apply to the instance `node` describes, so that `node` may
+    declare only some of its properties."""
     keys = set(node) - SCHEMA_ANNOTATIONS - SCHEMA_IDENTIFIERS
     if keys & IN_PLACE_APPLICATORS or ("$ref" in keys and keys != {"$ref"}):
         return True
@@ -536,11 +349,8 @@ def _extended(node):
 
 
 def _applied(root):
-    """The schemas of `root` that apply to its instances: those subschemas()
-    visits outside its definitions ($defs, definitions), and the definitions
-    a local reference among them reaches by its pointer. A definition nothing
-    refers to applies to nothing; a reference by anchor is read as reaching
-    them all, and definitions below the root as applied."""
+    """The schemas that apply to `root`'s instances, without definitions that nothing
+    refers to. A reference by anchor is read as reaching every definition."""
     definitions = {
         _pointer((key, name)): definition
         for key in ("$defs", "definitions")
@@ -556,16 +366,13 @@ def _applied(root):
     pending = [root]
     while pending:
         for node in subschemas(pending.pop()):
-            if not isinstance(node, dict):
-                continue
             yield node
             ref = node.get("$ref")
             if not isinstance(ref, str) or not definitions:
                 continue
             ref = "#" + unquote(ref[1:])
             if ref.startswith("#/"):
-                # A pointer reaches at most one top-level definition, even
-                # when it continues into that definition's children.
+                # A pointer reaches one top-level definition, even when it continues into it.
                 pointer = "/".join(ref.split("/", 3)[:3])
                 if pointer in definitions:
                     pending.append(definitions.pop(pointer))
@@ -575,17 +382,8 @@ def _applied(root):
 
 
 def _strict_schema(schema):
-    """The schema a strict tool's arguments are generated to, as XGrammar's
-    strict mode generates them: an object that does not
-    say which properties it takes beyond those it declares takes none, and
-    an array that does not say which items it takes beyond its leading ones
-    takes none.
-
-    A schema that other schemas of the same instance extend, as an allOf
-    does, may declare only some of its properties, and closing it would
-    refuse the others. Leave those schemas as declared. Where composition
-    occurs only below the root, the root itself still closes unless it
-    could be reused by reference in another context."""
+    """`schema` closed to undeclared properties and items. If other schemas extend a part
+    of it, only the root closes, unless it is extended too or a reference may reuse it."""
     if any(_extended(node) for node in _applied(schema)):
         if _extended(schema) or any(
             node.keys() & {"$ref", "$dynamicRef", "$recursiveRef"}
@@ -598,11 +396,8 @@ def _strict_schema(schema):
         output = copy.deepcopy(schema)
         nodes = subschemas(output)
     for node in nodes:
-        if not isinstance(node, dict):
-            continue
         keys = set(node)
-        # A union or a reference describes its instance by its alternatives
-        # or its target, which are closed in their own places.
+        # A union or a reference is closed in its alternatives or its target.
         if keys & {"anyOf", "oneOf", "$ref"}:
             continue
         kind = node.get("type")
@@ -620,8 +415,7 @@ def _strict_schema(schema):
 
 
 def _parameter_target(root):
-    """Follow only pure root references. A sibling assertion can change
-    which arguments the target accepts."""
+    """Follow only pure root references: a sibling assertion can change what a target accepts."""
     node = root
     seen = set()
     while isinstance(node, dict) and (
@@ -635,8 +429,7 @@ def _parameter_target(root):
 
 
 def _strict_tool_schema(schema):
-    """Close a strict tool's parameters as an argument object, including
-    empty parameters that do not declare an object type."""
+    """A strict tool's parameters closed as an object, even if they declare no type."""
     schema = _json_type_names(schema)
     target = _parameter_target(schema)
     if target is True or (
@@ -645,8 +438,8 @@ def _strict_tool_schema(schema):
     ):
         return {"type": "object", "additionalProperties": False}
     strict = _strict_schema(schema)
-    # Like direct properties, properties behind a pure reference describe
-    # an object. Add its type at the call site, leaving other uses alone.
+    # Properties behind a pure reference describe an object too. Add its type here, as
+    # the target may have other uses.
     if (
         target is not schema
         and isinstance(target, dict)
@@ -659,10 +452,8 @@ def _strict_tool_schema(schema):
 
 
 def _object_root(schema):
-    """`schema` with its root an object where it names no type, as framing
-    reads a tool's parameters (_argument_shape): a call's arguments are an
-    object, and a JSON value of an untyped root is any value. A root `$ref`
-    keeps its target's type."""
+    """`schema` with an untyped root read as an object, as a call's arguments are one. A
+    root `$ref` keeps its target's type."""
     if isinstance(schema, dict) and not schema.keys() & {"type", "$ref"}:
         return {**schema, "type": "object"}
     return schema
@@ -689,10 +480,7 @@ def _lookup_tool_reference(ref, root):
             raise APIError(400, f"unresolved tool parameter reference: {ref}")
         return current
     for node in subschemas(root):
-        if isinstance(node, dict) and fragment in (
-            node.get("$anchor"),
-            node.get("$dynamicAnchor"),
-        ):
+        if fragment in (node.get("$anchor"), node.get("$dynamicAnchor")):
             return node
     raise APIError(400, f"unresolved tool parameter reference: {ref}")
 
@@ -706,8 +494,7 @@ def _referenced(node, root):
 
 
 def _enumeration(node):
-    """The values a schema node lists, as an enum or a const; None if it
-    lists none, as an enum that is not a list does."""
+    """The values a schema node lists as an enum or a const, or None."""
     if "const" in node:
         return [node["const"]]
     values = node.get("enum")
@@ -724,10 +511,7 @@ JSON_TYPES = {
     list: "array",
     dict: "object",
 }
-# The JSON type a schema's type name stands for, whatever its case and the
-# space around it: a JSON type by its own name or by a common alias. Any other
-# name stands for no JSON type. A tool's schema is read with each name that
-# stands for one spelled as that type's name (_json_type_names).
+# The JSON type each lower-case type name stands for, by its own name or an alias.
 TYPE_NAMES = {name: name for name in JSON_TYPES.values()} | {
     "str": "string",
     "text": "string",
@@ -740,9 +524,7 @@ TYPE_NAMES = {name: name for name in JSON_TYPES.values()} | {
 
 
 def _spelled_types(kind):
-    """A schema's type with each name that stands for a JSON type
-    (TYPE_NAMES) spelled as that type's name, and anything else as
-    written."""
+    """A schema's type with aliases replaced by their JSON types, all else as written."""
     if isinstance(kind, list):
         return [
             _spelled_types(item) if isinstance(item, str) else item for item in kind
@@ -751,28 +533,22 @@ def _spelled_types(kind):
 
 
 def _json_type_names(schema):
-    """`schema` with its types spelled as the JSON types they stand for
-    (_spelled_types), as framing, the types it gives a tool's values and a
-    strict tool's grammar read it: a copy where any is spelled otherwise,
-    else `schema` itself. Data a reference reaches, which is not a schema,
-    keeps its type names as written."""
+    """`schema` with type aliases replaced: a copy where there are any, else itself."""
     if all(
         _spelled_types(node["type"]) == node["type"]
         for node in subschemas(schema)
-        if isinstance(node, dict) and "type" in node
+        if "type" in node
     ):
         return schema
     output = copy.deepcopy(schema)
     for node in subschemas(output):
-        if isinstance(node, dict) and "type" in node:
+        if "type" in node:
             node["type"] = _spelled_types(node["type"])
     return output
 
 
 def _json_type(name):
-    """The JSON type a type name names in a schema whose types are spelled
-    as JSON types (_json_type_names); None where it names none, as anything
-    but a name does."""
+    """`name` if it is a JSON type's, else None."""
     return name if name in JSON_TYPES.values() else None
 
 
@@ -792,28 +568,19 @@ def _narrowed(types, other):
 
 
 def schema_types(schema, root):
-    """The JSON types a value of `schema` may take, by which a parameter's
-    text converts; None where it constrains no type. Those its type names
-    name (_json_type), unless one of them names none: such a type
-    constrains none, as framing reads it. Else those of its enum or const
-    values, else those its anyOf or oneOf members take together, narrowed by
-    its allOf members and the target of its local reference. A member that
-    constrains no type, such as one met again inside its own reading,
-    neither widens nor narrows the others'."""
+    """The JSON types a value of `schema` may take; None where it constrains no type."""
     return _type_reader(root)(schema)
 
 
 def _type_reader(root):
-    """What reads schema_types of schemas within `root`, each node once
-    whatever schema it is read for: the parameters of a tool read the
-    definitions they share once."""
+    """What reads schema_types of schemas within `root`, each shared node once."""
     types = {}
 
     def read(node):
-        # Each node is read once.
         if not isinstance(node, dict):
             return frozenset() if node is False else None
         if id(node) not in types:
+            # A node met again inside its own reading constrains no type.
             types[id(node)] = None
             types[id(node)] = own(node)
         return types[id(node)]
@@ -847,17 +614,12 @@ def _type_reader(root):
 
 
 def _literal_texts(schema, root):
-    """The values a parameter of `schema` takes when the schema lists them
-    all, as the grammar writes each in a call's value tags: a string as its
-    text, any other value as JSON. An enum or const lists its values, a
-    schema whose only type is null or boolean lists that type's, a union
-    lists its members' and a local reference its target's, narrowed by allOf
-    members that list theirs. None when the schema does not list them."""
+    """The values of `schema` as a call's value tags write them, a string as its text
+    and any other as JSON; None when the schema does not list them all."""
     texts = {}
 
     def read(node):
-        # Each node is read once, and a node met again inside its own reading
-        # lists nothing.
+        # A node met again inside its own reading lists nothing.
         if id(node) in texts:
             return texts[id(node)]
         texts[id(node)] = None
@@ -903,7 +665,7 @@ def _literal_texts(schema, root):
 
 
 def _definitions(schema):
-    """The $defs of `schema`; none where it holds no object there."""
+    """The $defs of `schema`; empty where it holds no object there."""
     definitions = schema.get("$defs") if isinstance(schema, dict) else None
     return definitions if isinstance(definitions, dict) else {}
 
@@ -911,7 +673,7 @@ def _definitions(schema):
 def _schema_with_root(schema, root):
     def local_refs(value):
         for node in subschemas(value):
-            ref = node.get("$ref") if isinstance(node, dict) else None
+            ref = node.get("$ref")
             if isinstance(ref, str) and ref.startswith("#"):
                 yield node
 
@@ -965,37 +727,21 @@ def _json_size(value, limit):
 
 
 def _keyword(node, key, kind, default):
-    """The value of keyword `key` of `node`, which framing reads as a
-    `kind`; `default`, as if it were absent, where it holds another kind."""
+    """Keyword `key` of `node`, or `default` where it does not hold a `kind`."""
     value = node.get(key, default)
     return value if isinstance(value, kind) else default
 
 
 def _charge(budget, size):
-    """Take `size` from what a framing budget has left, refusing what it
-    cannot hold."""
+    """Take `size` from a framing budget, refusing what it cannot hold."""
     budget[0] -= size
     if budget[0] < 0:
         raise APIError(400, "tool parameter schemas are too complex")
 
 
 def _argument_shape(root, budget):
-    """Project a tool's object fields for XML framing: the properties, the
-    required names and the additionalProperties of its arguments, each value
-    a node of `root` or a combination of its nodes.
-
-    The projection keeps every value a field may take rather than choosing a
-    branch before the model has written the discriminator or dependent
-    properties, so assertions across fields go unenforced.
-
-    A keyword can hold anything (an older dialect leaves newer keywords
-    unchecked, a reference can reach data that is not a schema, and a
-    non-strict tool's schema is not checked), so a keyword holding another
-    kind of value than it takes constrains nothing, as one its dialect does
-    not define, and nor do a non-schema where a schema belongs, a type name
-    that stands for no JSON type (TYPE_NAMES, such as Draft 3's "any") or a
-    dangling reference.
-    """
+    """A tool's properties, required names and additionalProperties, with every value a
+    field may take. A keyword that holds an unexpected kind of value constrains nothing."""
 
     def combine(shapes, union=False):
         if union:
@@ -1038,12 +784,11 @@ def _argument_shape(root, budget):
         if node is False:
             return None
         if not isinstance(node, dict):
-            # True constrains nothing, as does a value that is not a schema.
+            # True and a value that is not a schema constrain nothing.
             node = {}
         kind = _keyword(node, "type", (str, list), "object")
         names = [kind] if isinstance(kind, str) else kind
-        # A type allows no object only where it names JSON types alone, none
-        # of them object.
+        # An unknown type name may stand for an object.
         if all(_json_type(name) not in (None, "object") for name in names):
             return None
         properties = dict(_keyword(node, "properties", dict, {}))
@@ -1122,9 +867,8 @@ def _argument_shape(root, budget):
 
 
 def tool_argument_schema(root, budget):
-    """A strict tool's arguments as its grammar generates them: their
-    projection (_argument_shape), each value made a schema of its own, with
-    a copy of the root schema where it refers to the root."""
+    """A strict tool's arguments as its grammar generates them: each value a schema of
+    its own, with a copy of the root schema where it refers to the root."""
 
     def framed(value):
         # Shared definitions repeat in the serialized grammar; count them all.
@@ -1153,45 +897,35 @@ def _text_rule(*tags):
     return "TEXT: /(?s:.*)/ & ~" + _lark_regex(f"(?s:.*)({spelled})(?s:.*)")
 
 
-# What the grammars write reads back as written: a name neither starts nor
-# ends with the space reading strips and is no longer than reading takes, and
-# raw text does not run past its value's close.
 _RAW_VALUE = "/(?s:.*)/"
 
 
 def _name(syntax):
-    """The lexeme of a name the model chooses in a call of `syntax`: one
-    that reads back as written. Where the call's tags hold names as
-    attribute values (ToolCallSyntax.attribute_names), it holds no quote
-    either: the quote ends the attribute, and lexing cannot back off."""
+    """The lexeme of a name the model chooses, one that reads back as written. A name in
+    an attribute holds no quote: that ends the attribute, and lexing cannot back off."""
     quote = '"' if syntax.attribute_names else ""
     edge, inside = rf"[^<>{quote} \t\n\r]", rf"[^<>{quote}\n\r]"
     return _lark_regex(rf"{edge}({inside}{{0,{MAX_NAME_LENGTH - 2}}}{edge})?")
 
 
 def _tags(syntax, *tags):
-    """Tags of `syntax` in a row, as a grammar writes them: each as its token
-    where the tags are tokens of the family's tokenizer (Flint's), which the
-    grammar compiler takes apart from text, so text cannot spell them; else
-    their text as one string."""
+    """`tags` in a row: as tokens where the tokenizer has them, so that text cannot
+    spell them, else as one string."""
     if syntax.tags_are_tokens:
         return " ".join(tag for tag in tags if tag)
     return json.dumps("".join(tags))
 
 
-def _written(chat_format, parts):
-    """`parts` of the template's text (ChatFormat.tag_parts) as a grammar
-    writes them: each visible tag, a special token, as that token, and the
-    text between them as a string."""
+def _written(chat_format, text):
+    """`text` of the template, its visible tags as their tokens and the rest as text."""
     return " ".join(
-        part if part in chat_format.visible_tags else json.dumps(part) for part in parts
+        part if part in chat_format.visible_tags else json.dumps(part)
+        for part in chat_format.tag_parts(text)
     )
 
 
 def _function_opening(chat_format, name):
-    """What follows the call's tag in a grammar's call of tool `name`, up to
-    its arguments: the tags around the name, and the name as text. Where the
-    call's tags are text, a visible tag among them is still its token."""
+    """What follows the call's tag up to the arguments of a call of tool `name`."""
     syntax = chat_format.call_syntax
     if syntax.tags_are_tokens:
         return " ".join(
@@ -1199,31 +933,27 @@ def _function_opening(chat_format, name):
             for part in (syntax.name_open, json.dumps(name), syntax.name_close)
             if part
         )
-    return _written(chat_format, chat_format.tag_parts(syntax.function_opening(name)))
+    return _written(chat_format, syntax.function_opening(name))
 
 
 def _key_tags(syntax):
-    """The tags around a parameter's name in a grammar, up to its value. The
-    name is a lexeme of its own: one spanning "<parameter=url>" would win
-    over another name that starts like it, and lexing cannot back off."""
+    """The tags around a parameter's name, which is a lexeme of its own: one spanning the
+    tags would win over another name that starts like it, and lexing cannot back off."""
     return _tags(syntax, syntax.key_open), _tags(
         syntax, syntax.key_close, syntax.value_open
     )
 
 
 def _raw_value(syntax, rule):
-    """The rules of a raw value, rule `rule`, with its close: where the tags
-    are text, any text up to the close's first spelling, its suffix; where
-    they are tokens, any text but a spelling of the close, then its token
-    (_value_terminals)."""
+    """The rules of a raw value with its close: text up to the close's first spelling,
+    or where tags are tokens, text that does not spell the close and then its token."""
     if syntax.tags_are_tokens:
         return [f"{rule}: RAW_VALUE {syntax.value_close}"]
     return [f"{rule}[suffix={json.dumps(syntax.value_close)}]: {_RAW_VALUE}"]
 
 
 def _value_terminals(syntax):
-    """The terminal the raw values of `syntax` read where its tags are
-    tokens."""
+    """The terminal that raw values read where the tags of `syntax` are tokens."""
     if not syntax.tags_are_tokens:
         return []
     spelled = _lark_regex(f"(?s:.*){re.escape(syntax.value_close)}(?s:.*)")
@@ -1231,19 +961,12 @@ def _value_terminals(syntax):
 
 
 def _json_arguments(schema):
-    """The arguments of a call of the "json" kind (ToolCallSyntax.arguments):
-    one JSON value of `schema`."""
-    return (
-        "%llguidance {}\nstart: %json "
-        + json.dumps(_grammar_compatible_schema(schema), separators=(",", ":"))
-        + "\n"
-    )
+    """The arguments of a call whose syntax writes them as one JSON value of `schema`."""
+    return f"%llguidance {{}}\nstart: {_json(schema)}\n"
 
 
 def _free_arguments(syntax):
-    """The arguments of a tool that is not strict: parameters in the chat
-    template's tags, each with any name and raw text, or for a call of the
-    "json" kind any object."""
+    """The arguments of a tool that is not strict: any names with raw text, or any object."""
     if syntax.arguments == "json":
         return _json_arguments({"type": "object"})
     key_open, key_close = _key_tags(syntax)
@@ -1259,8 +982,7 @@ def _free_arguments(syntax):
 
 
 def _union_members(schema):
-    """The members of a schema that is only a union of them; otherwise the
-    schema itself."""
+    """The members of a schema that is only a union of them, else the schema itself."""
     if isinstance(schema, dict):
         members = schema.get("anyOf", schema.get("oneOf"))
         others = set(schema) - SCHEMA_ANNOTATIONS - SCHEMA_IDENTIFIERS
@@ -1270,15 +992,8 @@ def _union_members(schema):
 
 
 def _parameter_rules(rule, prefix, value_schema, syntax):
-    """The rules of a parameter of a strict tool, its value written as the
-    template writes values, a string as its text and any other value as
-    JSON, then the syntax's value close: raw text when it may be any string,
-    else one of the values each member of its union lists, or JSON of the
-    members that list none. None when no value is possible. Framing makes
-    each parameter schema self-contained, so it is its own reference root:
-    the members that list no value are one JSON schema, the parameter schema
-    with them as its union, whose references reach its definitions as they
-    are, and the grammar grows with the parameter schema alone."""
+    """The rules of a strict tool's parameter, None when no value is possible. Its
+    schema must be self-contained, as framing makes it: it is its own reference root."""
     closing = _tags(syntax, syntax.value_close)
     if value_schema is False:
         return None
@@ -1288,7 +1003,7 @@ def _parameter_rules(rule, prefix, value_schema, syntax):
         if texts is None:
             types = schema_types(member, value_schema)
             if types is None or "string" in types:
-                # Any text may be the value; the listed ones are among it.
+                # Any text may be the value, the listed ones among it.
                 return [
                     f"{rule}: {prefix} {rule}_value",
                     *_raw_value(syntax, f"{rule}_value"),
@@ -1316,8 +1031,7 @@ def _parameter_rules(rule, prefix, value_schema, syntax):
                 "anyOf": structured,
             }
         )
-        schema = _grammar_compatible_schema(schema)
-        choices.append(f"%json {json.dumps(schema, separators=(',', ':'))}")
+        choices.append(_json(schema))
     if not choices:
         return None
     return [
@@ -1327,10 +1041,8 @@ def _parameter_rules(rule, prefix, value_schema, syntax):
 
 
 def _argument_grammar(schema, syntax):
-    """The arguments of a strict tool: the declared parameters in schema
-    order, each required one present, then any others the schema allows. A
-    declared name is written as the call's tags hold it
-    (ToolCallSyntax.escaped_name)."""
+    """The arguments of a strict tool: the declared parameters in schema order, each
+    required one present, then any others the schema allows."""
     key_open, key_close = _key_tags(syntax)
     properties = schema["properties"]
     required = schema["required"]
@@ -1358,7 +1070,6 @@ def _argument_grammar(schema, syntax):
         syntax,
     )
     if extra_rules is not None:
-        # Other names are those the tool does not declare.
         declared = " | ".join(written)
         rules.append(
             f"EXTRA_NAME: {_name(syntax)}" + (f" & ~({declared})" if declared else "")
@@ -1376,20 +1087,8 @@ def _argument_grammar(schema, syntax):
 
 
 def _reasoning(thinking, chat_format, reasoning=True):
-    """The reasoning a grammar lets come before its answer, as the first item
-    of its start and the rule that item names: where the generation prompt
-    opened a think block (thinking), its text up to the block's close; where
-    the model opens one itself with its tokens (think_start_ids), an
-    optional block from them to its close, unless the request's model
-    writes no reasoning (reasoning false; Frontend._reasoning_off);
-    otherwise none. A model that opens its
-    reasoning otherwise writes its turn as messages, whose grammar holds its
-    reasoning's (_turn; ChatFormat's check). Each tag is its token, as the
-    template writes it, and the text between is TEXT, which cannot spell the
-    close. The whitespace that sets a constrained answer apart from the
-    reasoning, as the template's blank line after the close does, is the
-    rule's too: an answer no reasoning comes before starts at its first
-    token."""
+    """The reasoning that may come before an answer, as the first item of the start and its
+    rule. The rule takes the whitespace after it: an answer alone starts at its first token."""
     close = f"<[{chat_format.think_end_id}]>"
     if thinking:
         return "think ", f"think: TEXT {close} WS"
@@ -1399,82 +1098,51 @@ def _reasoning(thinking, chat_format, reasoning=True):
     return "think? ", f"think: {opening} TEXT {close} WS"
 
 
-def _written_tags(chat_format, text):
-    """`text`, a frame or close of the chat format, as a grammar writes it:
-    its visible tags (special tokens, ChatFormat.frame_tags), each as its
-    token, and the text a frame holds between them as text."""
-    return _written(chat_format, chat_format.frame_tags(text))
-
-
 def _json(schema):
-    """A JSON value of `schema` as a grammar item."""
     return "%json " + json.dumps(
         _grammar_compatible_schema(schema), separators=(",", ":")
     )
 
 
 def _answer(schema, chat_format):
-    """A JSON answer of `schema`, in the frame of the answer's text where the
-    chat format frames it (text_frames, text_close)."""
+    """A JSON answer of `schema`, in the frame the chat format gives an answer's text."""
     answer = _json(schema)
     if chat_format.text_frames:
-        opening = _written_tags(chat_format, chat_format.text_frames[0])
-        close = _written_tags(chat_format, chat_format.text_close)
+        opening = _written(chat_format, chat_format.text_frames[0])
+        close = _written(chat_format, chat_format.text_close)
         answer = f"{opening} {answer} {close}"
     return answer
 
 
 def _answer_text(chat_format):
-    """The answer's text as a grammar item, and its rule: TEXT, where the
-    answer is the text outside other blocks; blocks of it in their frame
-    where the chat format frames it."""
+    """The answer's text as a grammar item, and its rule where the format frames it."""
     if not chat_format.text_frames:
         return "TEXT", None
-    opening = _written_tags(chat_format, chat_format.text_frames[0])
-    close = _written_tags(chat_format, chat_format.text_close)
+    opening = _written(chat_format, chat_format.text_frames[0])
+    close = _written(chat_format, chat_format.text_close)
     return "texts", f"texts: ({opening} TEXT {close})*"
 
 
 def _turn(chat_format, thinking, call, *, parallel, required, schema, reasoning=True):
-    """The turn of a format whose messages close only where another follows
-    (ChatFormat.stop_closes), as a grammar's start and the rules it names
-    but the calls': its messages with their close between them, and the
-    last with its close or without, since the turn's stop token closes it.
-    A message that another follows (pre) is the reasoning, where it returns
-    after text (reasoning_returns) and the request's model writes it
-    (reasoning true; Frontend._reasoning_off), or text in the frame of a
-    turn that goes
-    on (interim_frame, else the answer's): any number of them come before a
-    call and between calls. Where no call may start it is the reasoning
-    alone: such text stands beside a turn's calls, and a model that would
-    call and may not wrote one such message after another to the output's
-    limit, never coming to its answer. Beside a `schema` it is the
-    reasoning alone too:
-    the answer's text is then its JSON alone, and reading takes the first
-    text of such a turn for the answer's (StreamingToolCallProjector), so
-    text before a call would hide the call in it. The answer, its text or
-    the JSON of `schema`, is the turn's last message. `call` is the calls'
-    item, None where no call may start. A required choice holds a call, one
-    without parallel calls ends with its call, and beside a schema an auto
-    choice is its calls or the JSON answer."""
+    """The turn of a format whose messages close only where another follows: its messages
+    with closes between them, the last with or without. `call` is None if none may start."""
     lead, lead_rule = "", None
     if thinking or not chat_format.reasoning_returns:
         # The reasoning the prompt opened, or one block before the turn.
         lead, lead_rule = _reasoning(thinking, chat_format, reasoning)
-    # The rules the start names, each once, in the order it comes to them.
+    # The rules the start names, each once, in order.
     rules = []
 
     def message(name, frame, text="TEXT"):
-        """The rule of a message in `frame`, without its close, by name."""
-        rule = f"{name}: {_written_tags(chat_format, frame)} {text}"
+        """Adds the rule of a message in `frame`, without its close, and returns its name."""
+        rule = f"{name}: {_written(chat_format, frame)} {text}"
         if rule not in rules:
             rules.append(rule)
         return name
 
     answer_frame = chat_format.text_frames[0]
-    text_close = _written_tags(chat_format, chat_format.text_close)
+    text_close = _written(chat_format, chat_format.text_close)
     call_close = chat_format.call_syntax.call_close
-    # The messages that another follows, each with its close.
     closed = []
     if chat_format.reasoning_returns and reasoning:
         reason = message("reason", chat_format.think_open)
@@ -1496,13 +1164,12 @@ def _turn(chat_format, thinking, call, *, parallel, required, schema, reasoning=
             return f"{message('final', answer_frame)} ({text_close})?"
         return f"{message('answer', answer_frame, _json(schema))} ({text_close})?"
 
-    # Past a call the turn goes on with its close: more messages that each
-    # close, and a last one that need not.
+    # Past a call come more messages that each close, and a last one that need not.
     more = f"(pre | {call} {call_close})*" if closed else f"({call} {call_close})*"
     if call is None:
         body = f"({last()})?" if schema is None else last()
     elif required or schema is not None:
-        # A call comes, after the messages that may come before one.
+        # A call comes after the messages that may precede it.
         body = f"{call} ({call_close})?"
         if parallel:
             ends = f"({call})?" if schema is not None else f"({call} | {last()})?"
@@ -1519,8 +1186,7 @@ def _turn(chat_format, thinking, call, *, parallel, required, schema, reasoning=
 
 
 def _turn_text_rule(chat_format):
-    """The TEXT of a turn written as messages (_turn): text that spells
-    neither the tag that opens a message nor a message's close."""
+    """Text of a message: it spells neither a tag that opens a message nor a close."""
     tags = (
         chat_format.call_syntax.call_tag,
         chat_format.think_close,
@@ -1530,10 +1196,7 @@ def _turn_text_rule(chat_format):
 
 
 def json_grammar(schema, thinking, *, chat_format, reasoning=True):
-    """The output grammar of a request with a response schema and no tools:
-    the reasoning chat_format lets come first (_reasoning), then the JSON,
-    in the answer's frame where the format has one; a turn of messages where
-    the format writes one (_turn)."""
+    """The output grammar of a request with a response schema and no tools."""
     if chat_format.stop_closes:
         body, rules = _turn(
             chat_format,
@@ -1560,13 +1223,8 @@ def json_grammar(schema, thinking, *, chat_format, reasoning=True):
 
 
 def normalize_response_format(value):
-    """A request's response schema and the validator of its complete answer.
-    A schema whose json_schema.strict is true (OpenAI's default is false in
-    Chat and Responses; Messages, whose structured outputs are always strict,
-    sets it) is refused with a keyword the grammar does not enforce. Any
-    other is best effort, as OpenAI's strict false: the grammar enforces what
-    it can, and the answer is checked against that alone
-    (BestEffortValidator)."""
+    """A request's response schema and its answer's validator. A strict schema is refused if
+    the grammar does not enforce it all."""
     if value is None:
         return None, None
     if not isinstance(value, dict):
@@ -1595,21 +1253,16 @@ def normalize_response_format(value):
         raise APIError(400, "response_format.json_schema.strict must be a boolean")
     if found := unenforced_keywords(schema):
         if strict:
-            raise APIError(400, f"unsupported output schema: {found[0][2]}")
-        try:
-            enforced = build_validator(_enforced_schema(schema, found))
-        except SchemaError as error:
-            raise APIError(400, f"invalid response schema: {error.message}") from error
-        validator = BestEffortValidator(enforced, found)
+            raise APIError(400, f"unsupported output schema: {found[0][1]}")
+        validator = BestEffortValidator(
+            validator, tuple(keyword for keyword, _ in found)
+        )
     return schema, validator
 
 
 def _check_tool_schema(name, schema):
-    """Refuse strict tool `name`'s schema, from which its grammar is built, if
-    it nests too deep, refers to another document or breaks its dialect's
-    meta-schema. A keyword its grammar does not enforce is left out of the
-    grammar (_grammar_compatible_schema), as a call is not validated after
-    it: clients send strict tools with look-around patterns on every turn."""
+    """Refuse a strict tool's schema that nests too deep, refers to another document or
+    breaks its meta-schema. Keywords the grammar cannot enforce are left out of it."""
     _check_depth(schema, f"invalid tool schema for {name}")
     if ref := _remote_ref(schema):
         raise APIError(400, f"remote tool schema reference is not allowed: {ref}")
@@ -1622,12 +1275,8 @@ def _check_tool_schema(name, schema):
 
 
 def redeclared(declarations):
-    """What `declarations`, each a mapping of the names one list declares to
-    their definitions, declare together, in order: each name once, in the
-    place of its first declaration, as its last defines it. A later list's
-    tool replaces the one of its name before it, as a client whose tool
-    changed during a conversation declares it again, so that a call follows
-    a name's last definition."""
+    """`declarations`, mappings of names to definitions, as one: each name in the place
+    of its first declaration, as its last defines it."""
     merged = {}
     for declared in declarations:
         merged |= declared
@@ -1635,9 +1284,7 @@ def redeclared(declarations):
 
 
 def declared_tools(lists):
-    """The tools that `lists`, lists of tools normalize_tools normalized,
-    declare together (redeclared), as one list declares them; None for
-    none."""
+    """The tools of several normalized lists as one list, or None."""
     tools = redeclared(
         {tool["function"]["name"]: tool for tool in listed} for listed in lists
     )
@@ -1647,10 +1294,8 @@ def declared_tools(lists):
 def normalize_tools(
     tools, tool_choice, parallel, responses_tools=None, declarations=()
 ):
-    """The tools of a request, its top-level `tools` then those of each list
-    its system messages declare, `declarations`, each list normalized, in
-    order, and its ToolPolicy, None where it offers none. A list names a
-    tool once, and the lists declare their tools together (redeclared)."""
+    """The normalized tools of a request, its own list first and then `declarations`,
+    those of its system messages, and its ToolPolicy, None where it offers no tools."""
     if parallel is None:
         parallel = True
     if not isinstance(parallel, bool):
@@ -1665,8 +1310,7 @@ def normalize_tools(
     for listed in (tools or [], *declarations):
         normalized, defined = [], {}
         for tool in listed:
-            # A tool that names no type is a function, the only kind there
-            # is, and the template declares it as one.
+            # A tool without a type is a function, the only kind there is.
             if not isinstance(tool, dict) or tool.get("type") not in (
                 None,
                 "function",
@@ -1696,11 +1340,8 @@ def normalize_tools(
             if strict:
                 _check_tool_schema(name, schema)
             else:
-                # Only a strict tool's grammar is built from its schema. Any
-                # other's gives the types its values convert by wherever it
-                # can be read, valid or not; one nested too deep to read
-                # only describes the tool, and its values convert as those
-                # of a parameter it does not declare.
+                # A schema that is not strict only gives the types its values convert
+                # by, valid or not; one nested too deep to read gives none.
                 try:
                     _check_depth(schema, f"invalid tool schema for {name}")
                 except APIError:
@@ -1737,22 +1378,18 @@ def normalize_tools(
             or name not in schemas
         ):
             raise APIError(400, "invalid named tool_choice")
-        # The prompt keeps every tool; the grammar forces the call, exactly
-        # one, as a forced function is defined.
+        # The prompt keeps every tool; the grammar forces exactly one call of this one.
         schemas = {name: schemas[name]}
         parallel = False
     elif choice not in ("auto", "required"):
         raise APIError(400, "invalid tool_choice")
     strict = frozenset(marked & schemas.keys())
-    # A strict tool's schema compiles into its grammar, so its references
-    # must resolve.
+    # A strict tool's schema compiles into its grammar, so its references must resolve.
     for name in strict:
         for node in subschemas(schemas[name]):
-            if isinstance(node, dict) and "$ref" in node:
+            if "$ref" in node:
                 _lookup_tool_reference(node["$ref"], schemas[name])
-    # A grammar holds the calls to the template's tags when the choice
-    # requires one, when it may make at most one, and beside a strict tool,
-    # whose arguments it generates; otherwise the model writes them freely.
+    # A grammar is needed to require a call, to limit calls to one, or for strict arguments.
     policy = ToolPolicy(
         schemas=schemas,
         required=choice != "auto",
@@ -1768,20 +1405,8 @@ def normalize_tools(
 def tool_grammar(
     policy, thinking, response_schema=None, *, chat_format, reasoning=True
 ):
-    """The output grammar of a request whose tool calls are constrained, or
-    whose tools stand beside a response schema: after the reasoning
-    chat_format lets come first (_reasoning), each call names an offered tool
-    in the chat template's layout (chat_format.call_syntax), with a strict
-    tool's arguments generated to its schema and any other's free. A
-    required choice starts with a call and a named one is that call; under
-    an auto choice text may come first. Parallel calls may be followed by
-    text and further calls, and a single call by whitespace only. Beside an
-    auto choice, a response schema admits its JSON answer instead of the
-    calls. A format whose messages close only where another follows
-    (stop_closes) writes the same choices as a turn of messages (_turn). A
-    request whose model writes no reasoning (reasoning false;
-    Frontend._reasoning_off) lets none come where only the model opens
-    it."""
+    """The output grammar of constrained tool calls, or of tools beside a response
+    schema, whose JSON answer an auto choice admits instead of the calls."""
     syntax = chat_format.call_syntax
     if syntax.arguments == "json":
         strict_arguments = {
@@ -1797,8 +1422,7 @@ def tool_grammar(
                 for name in policy.strict
             }
         except RecursionError:
-            # Local references chained deeper than the interpreter's stack
-            # can follow, which _check_depth does not see.
+            # Chained references can recurse too deep although no schema nests that deep.
             raise APIError(
                 400, "tool parameter schemas chain references too deep to read"
             ) from None
@@ -1813,7 +1437,6 @@ def tool_grammar(
         else ""
     )
     if syntax.arguments == "json":
-        # The call's object closes after its arguments.
         closing = ' "}"'
     calls = []
     for index, name in enumerate(policy.schemas):
@@ -1827,7 +1450,7 @@ def tool_grammar(
         if syntax.arguments == "json":
             opening += " " + json.dumps(syntax.json_prefix(name))
         rule = f"call_{index}: {syntax.call_tag} {opening} @{arguments}{closing}"
-        # A turn of messages sets each call's close after it (_turn).
+        # A turn of messages sets each call's close itself.
         calls.append(rule if chat_format.stop_closes else f"{rule} {syntax.call_close}")
     call = "(" + " | ".join(f"call_{index}" for index in range(len(calls))) + ")"
     if chat_format.stop_closes:
@@ -1851,7 +1474,6 @@ def tool_grammar(
         # tool_choice "none": neither the text nor a JSON answer starts a call.
         body = text if response_schema is None else "answer"
     elif policy.required or response_schema is not None:
-        # A call comes first.
         body = f"{call} " + (f"({text} {call})* {text}" if policy.parallel else "WS")
         if not policy.required:
             body = f"(({body}) | answer)"
