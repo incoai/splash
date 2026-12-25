@@ -913,10 +913,11 @@ For a dense target, a prompt's FFN can run on the GPU and the Neural Engine
 (ANE) at once (`runtime/ops/AneFfn.cpp`). The FFN is split by intermediate
 channel: the GPU runs the leading channels on its usual tiles, the ANE the rest,
 and the GPU adds the two parts of the down projection. MoE targets, mixers,
-decode and the last layer of a prompt stay on the GPU, and so does the whole FFN
-if a [LoRA adapter](#lora-updates) changes one of its projections. Where the
-FFN's output passes a post norm (Muse Glimmer), the norm runs in the join, as it
-needs the whole output.
+decode and the last layer of a prompt stay on the GPU, and so does any layer
+whose FFN projections a [LoRA adapter](#lora-updates) changes (while the
+remaining layers still split on the Neural Engine as long as at least two are
+unchanged). Where the FFN's output passes a post norm (Muse Glimmer), the norm
+runs in the join, as it needs the whole output.
 
 The ANE is driven through a private framework (`runtime/ane/Program.mm`), so
 everything about it can be missing or can fail, and nothing may depend on it:
@@ -939,9 +940,10 @@ in descending order, so each share is a leading part of the same surfaces.
 
 A shared event orders the ANE's evaluations between the GPU's packing and the
 join. All evaluations of a command are queued when it is submitted. The ANE's
-client takes at most 127 in flight, which limits a model to 128 layers in one
-step or 64 in two (`AneFfn::fits`). Metal fails a buffer that waits more than 5
-s for an event, so an evaluation gets 2 s.
+client takes at most 127 in flight, which limits a model to 128 eligible layers
+in one step or 64 in two (`AneFfn::fits`), or 127 and 63 when an FFN LoRA skips
+the physical last layer. Metal fails a buffer that waits more than 5 s for an
+event, so an evaluation gets 2 s.
 
 ### Set-up
 
