@@ -297,11 +297,17 @@ int timing(MetalBackend &backend, MoeShape shape, uint32_t rounds, bool int8, Fm
     for (const MoeBuffers &b : l.buffers) sum += distinctExperts(b, shape, rows) * expertBytes + sharedBytes;
     return sum / l.buffers.size();
   };
-  // After the layers ran whole, which left their tiles grouped.
+  // Include grouping and any gather for both chained and separate passes.
   const auto passesTime = [&](const Layers &l) {
     std::vector<splash::metal::ComputeDispatch> passes;
-    for (const splash::metal::ComputeDispatch &dispatch : l.graph.dispatches())
-      if (dispatch.pipelineName.rfind("moe_expert_", 0) == 0) passes.push_back(dispatch);
+    auto remaining = l.graph.dispatches();
+    while (!remaining.empty()) {
+      const auto unit = remaining.first(splash::benchmark::replayUnit(remaining));
+      const auto &name = unit.front().pipelineName;
+      if (name.starts_with("moe_group_routes") || name == "moe_gather_rows" || name.starts_with("moe_expert_"))
+        passes.insert(passes.end(), unit.begin(), unit.end());
+      remaining = remaining.subspan(unit.size());
+    }
     return medianSeconds(backend, passes, rounds) * 1e3 / l.buffers.size();
   };
   for (const uint32_t rows : {1u, 2u, 4u, 8u, 16u, 24u, 32u}) {
@@ -309,13 +315,13 @@ int timing(MetalBackend &backend, MoeShape shape, uint32_t rounds, bool int8, Fm
     for (const Routing routing : {Routing::Random, Routing::Pooled}) {
       const Layers l = layers(plans.moe(shape, routerFormat, rows, splash::ops::StepKind::Decode), routing);
       const double ms = time(l), passes = passesTime(l), bytes = streamedBytes(l, rows);
-      printf(" | %s %.4f (%2.0f%% column, %3.0f GB/s; passes %.4f, %3.0f GB/s)",
+      printf(" | %s %.4f (%2.0f%% column, %3.0f GB/s; group+gather(if any)+passes %.4f, %3.0f GB/s)",
              routing == Routing::Random ? "random" : "pooled", ms, columnShare(l), bytes / (ms * 1e6), passes,
              bytes / (passes * 1e6));
     }
     printf("\n");
   }
-  // Every dispatch replayed as its own command.
+  // One command per replay unit.
   for (const auto &[label, plan] : {std::pair{"prefill 2048", plans.moe(shape, routerFormat, 2048, splash::ops::StepKind::Prefill)},
                                     std::pair{"decode 1", plans.moe(shape, routerFormat, 1, splash::ops::StepKind::Decode)},
                                     std::pair{"decode 2", plans.moe(shape, routerFormat, 2, splash::ops::StepKind::Decode)},
