@@ -166,6 +166,12 @@ def parse_prefill_checkpoints(value):
     return tokens
 
 
+def parse_output_keep_list(value):
+    if not value:
+        raise argparse.ArgumentTypeError("needs a file")
+    return os.path.abspath(value)
+
+
 def parse_experts_per_token(value):
     try:
         experts = int(value)
@@ -847,6 +853,20 @@ SERVE_OPTIONS = (
         ),
         engine=EngineArgument("--experts-per-token"),
         needs="served_experts",
+    ),
+    ServeOption(
+        "--output-keep-list",
+        "requests",
+        dict(
+            type=parse_output_keep_list,
+            default=None,
+            metavar="FILE",
+            help="NemoChonk Nano: the tokens a reply may write "
+            "(dev/tools/nano_keep_list.py); its Q4_K or Q5_K output head holds "
+            "those rows alone and no other token is ever sampled; a prompt "
+            "may still hold any token (default: every token)",
+        ),
+        engine=EngineArgument("--output-keep-list"),
     ),
     ServeOption(
         "--sparse-kv-memory",

@@ -29,8 +29,10 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <charconv>
 #include <cmath>
 #include <cstring>
+#include <fstream>
 #include <map>
 #include <optional>
 #include <string>
@@ -803,9 +805,10 @@ void checkPixtralGgufMetadata(const GgufFile &file) {
 class GgufLoader final {
 public:
   GgufLoader(const GgufFile &target, const GgufFile *mtp, WeightImages *storage, MetalBackend *backend = nullptr,
-             bool quantizeTrunk = false, std::vector<std::vector<LatentExpertSource>> *streamSources = nullptr)
+             bool quantizeTrunk = false, std::vector<std::vector<LatentExpertSource>> *streamSources = nullptr,
+             std::span<const uint32_t> headRows = {})
       : target_(target), mtp_(mtp), storage_(storage), backend_(backend), quantizeTrunk_(quantizeTrunk),
-        streamSources_(streamSources) {}
+        streamSources_(streamSources), headRows_(headRows) {}
 
   [[nodiscard]] gguf::WeightModes weightModes() const noexcept {
     return {originalBytes_, autoBytes_, originalBytes_ != autoBytes_};
@@ -867,7 +870,9 @@ public:
     result.layers.reserve(kGgufBlocks.size());
     for (size_t b = 0; b < kGgufBlocks.size(); ++b) result.layers.push_back(loadBlock(b));
     result.readout = reader(target_, "hc_head_read.weight", "output_norm.weight");
-    result.output = trunkMatrix(target_, "output.weight", NemoChonk::vocabulary, WIDE_WIDTH);
+    result.output = headRows_.empty()
+                        ? trunkMatrix(target_, "output.weight", NemoChonk::vocabulary, WIDE_WIDTH)
+                        : keptHead(target_);
     if (hasPred) {
       constexpr uint64_t proxyBytes =
           uint64_t{TEXT_PROXY_TILES} * TEXT_PROXY_GPS * TEXT_PROXY_TILE_ROWS * 20u + uint64_t{TEXT_PROXY_TOTAL_ROWS} * 4u;
@@ -896,6 +901,7 @@ private:
   MetalBackend *backend_;
   bool quantizeTrunk_;
   std::vector<std::vector<LatentExpertSource>> *streamSources_;
+  std::span<const uint32_t> headRows_;
   uint64_t originalBytes_ = 0;
   uint64_t autoBytes_ = 0;
 
@@ -1130,6 +1136,29 @@ private:
             at += to.size();
           }
           std::memset(dst.data() + at, 0, dst.size() - at);
+        });
+    return m;
+  }
+
+  // The rows of an output keep-list's tokens, as output.weight stores them.
+  TextMatrix keptHead(const GgufFile &file) {
+    const GgufTensor &t = requireTensor(file, "output.weight", {WIDE_WIDTH, NemoChonk::vocabulary},
+                                        {ggml::kBF16, ggml::kQ8_0, kGgmlQ4K, kGgmlQ5K, kGgmlQ6K, kGgmlIQ4XS});
+    // ponytail: native K-quant rows alone, the measured head; other forms when a pack needs them.
+    if (!keepsRows(t.type)) throw WeightStoreError("--output-keep-list takes a Q4_K or Q5_K output.weight");
+    TextMatrix m{{}, static_cast<uint32_t>(headRows_.size()), WIDE_WIDTH};
+    m.trunkFormat = t.type == kGgmlQ4K ? "q4k" : "q5k";
+    const uint64_t rowBytes = m.trunkRowBytes();
+    countFixed(rowBytes * m.outputs);
+    if (!storage_) return m;
+    m.values = storage_->loadBuffer(
+        "output.weight.kept", rowBytes * m.outputs,
+        [&file, t, rowBytes, keep = std::vector<uint32_t>(headRows_.begin(), headRows_.end())](
+            std::span<uint8_t> dst, const MetalBuffer &) {
+          const WeightSource &src = file.source(t.file);
+          readKeptRows(keep, rowBytes, dst,
+                       [&](uint64_t at, std::span<uint8_t> to) { src.readData(t.offset + at, to); });
+          src.checkUnchanged();
         });
     return m;
   }
@@ -1755,6 +1784,36 @@ ops::ProjectionShape af4g64Shape(uint32_t out, uint32_t in) {
 
 } // namespace
 
+std::vector<uint32_t> readNemoKeepList(const std::filesystem::path &path) {
+  const auto refuse = [&](uint64_t line, const std::string &cause) -> void {
+    throw WeightStoreError("the keep-list " + path.string() + (line ? ", line " + std::to_string(line) : "") + ": " +
+                           cause);
+  };
+  std::ifstream file(path);
+  if (!file) refuse(0, "cannot be opened");
+  const std::string header = "# splash-keep-list v1 vocab=" + std::to_string(NemoChonk::vocabulary);
+  std::string text;
+  if (!std::getline(file, text) || text != header) refuse(1, "the header is not \"" + header + "\"");
+  std::vector<uint32_t> ids;
+  for (uint64_t line = 2; std::getline(file, text); ++line) {
+    uint32_t id = 0;
+    const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), id);
+    if (error != std::errc{} || end != text.data() + text.size() || id >= NemoChonk::vocabulary)
+      refuse(line, "not a token id of the vocabulary");
+    if (!ids.empty() && id <= ids.back()) refuse(line, "token ids do not ascend");
+    ids.push_back(id);
+  }
+  if (file.bad()) refuse(0, "cannot be read");
+  // Ascending ids: the special tokens are all there iff the 1000th is 999.
+  constexpr uint32_t specials = NemoChonk::firstTextToken;
+  if (ids.size() < specials || ids[specials - 1] != specials - 1)
+    refuse(0, "lacks a special, control or tool-call token (all of 0 to 999 stay)");
+  if (ids.size() < TEXT_PROXY_BASE_ROWS)
+    refuse(0, "holds fewer than " + std::to_string(TEXT_PROXY_BASE_ROWS) + " tokens, the draft head's base");
+  ids.resize((ids.size() + 63) / 64 * 64, ids.back());
+  return ids;
+}
+
 bool NemoChonk::isResidentRoot(const std::filesystem::path &root) {
   std::error_code error;
   if (std::filesystem::is_regular_file(root / "target/params.json", error)) return true;
@@ -1903,6 +1962,8 @@ uint64_t NemoChonk::requiredBytes(uint32_t context, uint32_t lanes, bool quantiz
 }
 
 struct NemoChonk::Impl final {
+  // --output-keep-list's tokens, one a head row; none for the whole head.
+  const std::vector<uint32_t> keptTokens;
   MetalBackend &backend;
   std::shared_ptr<SafetensorsCheckpoint> source;
   std::shared_ptr<OpenGguf> ggufTarget;
@@ -1986,8 +2047,8 @@ struct NemoChonk::Impl final {
 
   Impl(MetalBackend &device, const std::filesystem::path &directory, uint32_t window, uint32_t rows,
        uint32_t imagePatches, uint32_t laneCount, bool quantizeTrunk, NemoExpertStreaming expertStreaming,
-       std::optional<std::filesystem::path> draftDirectory, uint32_t groupChunks)
-      : backend(device), storage(device, {}), context(window), capacity(rows),
+       std::optional<std::filesystem::path> draftDirectory, uint32_t groupChunks, std::vector<uint32_t> keep)
+      : keptTokens(std::move(keep)), backend(device), storage(device, {}), context(window), capacity(rows),
         prefillChunks(std::max<uint32_t>(1u, groupChunks)), numLanes(laneCount),
         poolPages(poolPageCount(window, laneCount)), hasExternalDraft(draftDirectory.has_value()),
         text(backend, rows, window, expertStreaming.perToken) {
@@ -2008,6 +2069,7 @@ struct NemoChonk::Impl final {
     std::error_code fsErr;
     const bool isSafetensors = std::filesystem::is_regular_file(directory / "params.json", fsErr);
     if (isSafetensors) {
+      if (!keptTokens.empty()) throw WeightStoreError("--output-keep-list takes a GGUF target");
       source = std::make_shared<SafetensorsCheckpoint>(directory);
       checkParameters(directory, imagePatches != 0);
       Loader(*source, nullptr).load(hasExternalDraft);
@@ -2058,8 +2120,9 @@ struct NemoChonk::Impl final {
       if (expertStreaming.memoryBytes > 0) {
         std::vector<std::vector<LatentExpertSource>> streamSources;
         streamSources.reserve(expertLayers);
-        weights = GgufLoader(ggufTarget->file(), mtpFile, &storage, &backend, quantizeTrunk, &streamSources)
-                      .load(&hasPredictor, hasExternalDraft);
+        weights =
+            GgufLoader(ggufTarget->file(), mtpFile, &storage, &backend, quantizeTrunk, &streamSources, keptTokens)
+                .load(&hasPredictor, hasExternalDraft);
         uint32_t targetMoELayers = 0;
         for (const auto &l : weights.layers)
           if (l.ffn && l.ffn->shortcut) ++targetMoELayers;
@@ -2087,8 +2150,8 @@ struct NemoChonk::Impl final {
         expertPool = std::make_unique<LatentExpertStorePool>(*expertStore);
         elasticPools.push_back(expertPool.get());
       } else {
-        weights =
-            GgufLoader(ggufTarget->file(), mtpFile, &storage, &backend, quantizeTrunk).load(&hasPredictor, hasExternalDraft);
+        weights = GgufLoader(ggufTarget->file(), mtpFile, &storage, &backend, quantizeTrunk, nullptr, keptTokens)
+                      .load(&hasPredictor, hasExternalDraft);
       }
     }
 
@@ -2345,6 +2408,18 @@ struct NemoChonk::Impl final {
     verifyRowMasks = shared(backend, uint64_t{maxVerifyTotal} * 4, "verify row masks");
     const uint32_t logitsRows = std::max(maxVerifyTotal, dflashHeadStorageRows);
     batchLogits = shared(backend, uint64_t{logitsRows} * vocabulary * 4, "batch output logits");
+    if (!keptTokens.empty()) {
+      ops::TextMatrix &head = weights.output;
+      head.vocabulary = vocabulary;
+      head.tokenRows = shared(backend, uint64_t{vocabulary} * 4, "kept head token rows");
+      head.rowTokens = shared(backend, keptTokens.size() * 4, "kept head row tokens");
+      head.kept = shared(backend, uint64_t{logitsRows} * head.outputs * 4, "kept head logits");
+      auto *rowOf = static_cast<uint32_t *>(head.tokenRows.contents());
+      std::fill_n(rowOf, vocabulary, ~0u);
+      // Downwards: a token the padding repeats keeps its first row.
+      for (uint32_t row = head.outputs; row-- > 0;) rowOf[keptTokens[row]] = row;
+      std::memcpy(head.rowTokens.contents(), keptTokens.data(), keptTokens.size() * 4);
+    }
     if (hasExternalDraft) {
       dflashDecode.logits = batchLogits;
       dflashSelector.logits = batchLogits;
@@ -2432,7 +2507,7 @@ struct NemoChonk::Impl final {
          {prevReadouts, batchReadout, targetIds, anchorIds, draftIds, draftHidden, draftRowParams, packVerifyMeta,
           packCacheMeta, gatherIndices, mtpCacheTokens, batchGreedyIds, verifyRowMasks, batchLogits, filterRowParams,
           filterSummaries, filterTgSums, filterCandidates, proxyHead.codes, proxyHead.scales, proxyHead.dv2v,
-          proxyPackPairs, proxySampleDist})
+          proxyPackPairs, proxySampleDist, weights.output.kept})
       addScratch(b);
     if (hasExternalDraft) {
       auto addLinearScratch = [&](const ops::LinearScratch &s) {
@@ -2570,6 +2645,9 @@ struct NemoChonk::Impl final {
     if (!hasPredictor || tokens.empty()) return;
     if (tokens.size() > TEXT_PROXY_CTX_ROWS) tokens = tokens.last(TEXT_PROXY_CTX_ROWS);
     for (uint32_t tok : tokens) {
+      // A kept head's proxy works in its rows; ~0 for a token without one.
+      if (weights.output.tokenRows && tok < vocabulary)
+        tok = static_cast<const uint32_t *>(weights.output.tokenRows.contents())[tok];
       if (tok < TEXT_PROXY_BASE_ROWS || tok >= vocabulary || proxyInSub[tok]) continue;
       const uint32_t slot = proxyCtxCursor;
       proxyCtxCursor = (proxyCtxCursor + 1u) % TEXT_PROXY_CTX_ROWS;
@@ -3852,9 +3930,12 @@ struct NemoChonk::Impl final {
 
 NemoChonk::NemoChonk(MetalBackend &backend, const std::filesystem::path &directory, uint32_t context, uint32_t chunk,
                      uint32_t imagePatches, uint32_t lanes, bool quantizeTrunk, NemoExpertStreaming expertStreaming,
-                     std::optional<std::filesystem::path> draftDirectory, uint32_t prefillChunks)
+                     std::optional<std::filesystem::path> draftDirectory, uint32_t prefillChunks,
+                     const std::filesystem::path &outputKeepList)
     : impl_(std::make_unique<Impl>(backend, directory, context, chunk, imagePatches, lanes, quantizeTrunk,
-                                   expertStreaming, std::move(draftDirectory), prefillChunks)) {}
+                                   expertStreaming, std::move(draftDirectory), prefillChunks,
+                                   outputKeepList.empty() ? std::vector<uint32_t>{}
+                                                          : readNemoKeepList(outputKeepList))) {}
 
 NemoChonk::~NemoChonk() = default;
 std::vector<uint32_t> NemoChonk::dflashPrefillWarmupRows(const DeviceCapabilities &device, uint32_t maxRows) {

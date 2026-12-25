@@ -221,6 +221,9 @@ struct RuntimeResourcesConfig {
   // --experts-per-token: the routed experts a token of the resident target
   // takes; 0, the model's own count.
   uint32_t expertsPerToken = 0;
+  // --output-keep-list: the tokens the resident target's head holds rows of
+  // (model::readNemoKeepList); empty, every token.
+  std::filesystem::path outputKeepList;
   // --expert-file-cache: allow cached reads of streamed experts on decode.
   bool expertFileCache = false;
   // --sparse-kv-memory: the target of a spill-capable target's hot block

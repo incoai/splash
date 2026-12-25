@@ -159,6 +159,17 @@ struct TextPackCacheParams {
 #define TEXT_PROXY_GPS (WIDE_WIDTH / 64u)
 #define TEXT_PROXY_TOP_CANDS 64u
 
+// The logit of a token a kept head holds no row of: never chosen or sampled,
+// and finite, as a logit that is not counts as a failed step. Times any
+// penalty it stays finite.
+#define TEXT_LOGIT_OFF (-1.0e30f)
+
+struct TextKeptParams {
+  uint32_t rows;
+  uint32_t vocabulary;
+  uint32_t kept_rows;
+};
+
 struct TextProxyPackParams {
   uint32_t inputs;
   uint32_t count;

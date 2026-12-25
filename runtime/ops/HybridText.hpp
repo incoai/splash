@@ -35,6 +35,13 @@ struct TextMatrix final {
   // rows lie `stride` values apart.
   uint32_t first = 0, stride = 0;
   std::vector<TextMatrix> parts{};
+  // An output keep-list: the matrix holds `outputs` rows of a head of
+  // `vocabulary` tokens. `tokenRows` (U32, one a token) is each token's row,
+  // ~0 without one; `rowTokens` (U32, one a row) each row's token. project()
+  // writes its fp32 rows to `kept` and spreads them over the vocabulary's;
+  // proposeProxy() gives token ids.
+  metal::MetalBuffer tokenRows{}, rowTokens{}, kept{};
+  uint32_t vocabulary = 0;
   [[nodiscard]] bool isQ8() const noexcept { return static_cast<bool>(scales); }
   [[nodiscard]] uint64_t trunkRowBytes() const noexcept {
     return uint64_t{inputs / 256u} * (trunkFormat[1] == '4' ? 144u : 176u);

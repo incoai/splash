@@ -101,6 +101,8 @@ struct NativeArguments final {
   StreamedSetting pleMemory, expertMemory;
   // --experts-per-token EXPERTS (RuntimeResourcesConfig::expertsPerToken).
   uint32_t expertsPerToken = 0;
+  // --output-keep-list FILE (RuntimeResourcesConfig::outputKeepList).
+  std::filesystem::path outputKeepList;
   // --expert-file-cache on|off (RuntimeResourcesConfig::expertFileCache).
   bool expertFileCache = false;
   // --ple-file-cache on|off|auto (RuntimeResourcesConfig::pleFileCache).

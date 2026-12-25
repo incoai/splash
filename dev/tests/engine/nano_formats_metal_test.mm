@@ -655,6 +655,117 @@ void draftHead(MetalBackend &backend, Fmt f) {
   std::printf("%-15s proxy, tokens and probabilities equal bf16's, a wrong bit is seen\n", what.c_str());
 }
 
+// A head of a keep-list's rows alone (--output-keep-list): its logits spread
+// over the vocabulary's against the CPU product, and the drafts it gives as
+// token ids.
+void keptHead(MetalBackend &backend, Fmt f) {
+  constexpr uint32_t kVocab = 4096, kBase = 2048, kCap = kBase + 32, kQueries = 4, kIn = WIDE_WIDTH;
+  constexpr uint32_t kTiles = kCap / TEXT_PROXY_TILE_ROWS;
+  std::mt19937 rng(0x6B657074 + f);
+  const std::string what = std::string(fmtName(f)) + " kept head";
+  const auto native = makeNative(f, kVocab, kIn, rng, [] { return f2h(1.0F / 4096); });
+  const auto values = valuesOf(f, native, kVocab, kIn);
+  // Every token below 1000, then four of five: runs and gaps.
+  std::vector<uint32_t> keep;
+  for (uint32_t t = 0; t < kVocab; ++t)
+    if (t < 1000 || t % 5 != 3) keep.push_back(t);
+  keep.resize((keep.size() + 63) / 64 * 64, keep.back());
+  const auto rows = static_cast<uint32_t>(keep.size());
+  splash::ops::TextMatrix head{sharedBuffer(backend, rows * rowBytes(f, kIn)), rows, kIn};
+  head.trunkFormat = fmtName(f);
+  head.vocabulary = kVocab;
+  head.tokenRows = sharedBuffer(backend, uint64_t{kVocab} * 4);
+  head.rowTokens = sharedBuffer(backend, uint64_t{rows} * 4);
+  head.kept = sharedBuffer(backend, uint64_t{kQueries} * rows * 4);
+  splash::model::readKeptRows(keep, rowBytes(f, kIn), {data<uint8_t>(head.values), head.values.sizeBytes()},
+                              [&](uint64_t at, std::span<uint8_t> to) {
+                                std::memcpy(to.data(), native.data() + at, to.size());
+                              });
+  std::fill_n(data<uint32_t>(head.tokenRows), kVocab, ~0u);
+  for (uint32_t row = rows; row-- > 0;) data<uint32_t>(head.tokenRows)[keep[row]] = row;
+  std::memcpy(head.rowTokens.contents(), keep.data(), size_t{rows} * 4);
+  // Queries lean to kept tokens, but the second to one off the list.
+  const uint32_t wanted[kQueries] = {1100, 1778, 2047, 2300};
+  const auto x = sharedBuffer(backend, uint64_t{kQueries} * kIn * 2);
+  for (uint32_t q = 0; q < kQueries; ++q)
+    for (uint32_t k = 0; k < kIn; ++k)
+      data<uint16_t>(x)[size_t{q} * kIn + k] = roundBfloat16(
+          std::clamp(std::round(values[size_t{wanted[q]} * kIn + k] * 512.0F), -3.0F, 3.0F) / 16.0F);
+  auto product = [&](uint32_t q, uint32_t token) {
+    double sum = 0;
+    for (uint32_t k = 0; k < kIn; ++k)
+      sum += double(widenBfloat16(data<uint16_t>(x)[size_t{q} * kIn + k])) * values[size_t{token} * kIn + k];
+    return float(sum);
+  };
+  splash::ops::HybridText text(backend, 8, 64);
+  const auto logits = sharedBuffer(backend, uint64_t{kQueries} * kVocab * 4);
+  auto offProducts = [&] {
+    std::memset(logits.contents(), 0, logits.sizeBytes());
+    CommandGraph graph;
+    text.project(graph, head, x, logits, kQueries, true);
+    static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
+    size_t count = 0;
+    for (uint32_t q = 0; q < kQueries; ++q)
+      for (uint32_t t = 0; t < kVocab; ++t)
+        count += data<float>(logits)[size_t{q} * kVocab + t] !=
+                 (t < 1000 || t % 5 != 3 ? product(q, t) : TEXT_LOGIT_OFF);
+    return count;
+  };
+  require(!offProducts(), what + ": logits differ from the CPU product over the listed tokens");
+  auto zeroed = [&](uint64_t bytes) {
+    auto b = sharedBuffer(backend, bytes);
+    std::memset(b.contents(), 0, bytes);
+    return b;
+  };
+  const splash::ops::ProxyDraftHead proxy{zeroed(uint64_t{kTiles} * TEXT_PROXY_GPS * TEXT_PROXY_TILE_ROWS * 16),
+                                          zeroed(uint64_t{kTiles} * TEXT_PROXY_GPS * TEXT_PROXY_TILE_ROWS * 4),
+                                          zeroed(uint64_t{kCap} * 4), kCap, kBase};
+  const auto pairs = zeroed(8), params = zeroed(kQueries * sizeof(TextDraftRowParams));
+  const auto ids = zeroed(kQueries * 4), dist = zeroed(kQueries * sizeof(TextProxySampleDist));
+  for (const float temperature : {0.7F, 0.0F}) {
+    for (uint32_t q = 0; q < kQueries; ++q)
+      data<TextDraftRowParams>(params)[q] = {TEXT_ALLOW_MASKED, temperature, 11u + q, 5u, 0u, {}};
+    CommandGraph graph;
+    text.packProxyRows(graph, head, proxy, pairs, kBase, true, 0);
+    text.proposeProxy(graph, head, proxy, x, params, ids, dist, kQueries);
+    static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
+    for (uint32_t q = 0; q < kQueries; ++q) {
+      const uint32_t token = data<uint32_t>(ids)[q];
+      require(std::ranges::binary_search(keep, token), what + ": a draft is off the list");
+      if (temperature > 0) {
+        const auto &d = data<TextProxySampleDist>(dist)[q];
+        require(d.token == token && d.count > 0, what + ": the distribution's token is not the draft");
+        for (uint32_t i = 0; i < d.count; ++i)
+          require(std::ranges::binary_search(keep, d.ids[i]), what + ": a candidate is off the list");
+      } else if (q != 1) {
+        // Another token may score above the one the query leans to (the query's values are clipped); a row mapped
+        // back wrongly would score far below it.
+        require(product(q, token) >= product(q, wanted[q]),
+                what + ": a greedy draft, token " + std::to_string(token) + " at " + std::to_string(product(q, token)) +
+                    ", scores below token " + std::to_string(wanted[q]) + " at " + std::to_string(product(q, wanted[q])));
+      }
+    }
+  }
+  // The control: a wrong bit in a kept row's scales must show.
+  data<uint8_t>(head.values)[rowBytes(f, kIn) * 5u + 5u] ^= 0x18;
+  require(offProducts() > 0, what + ": a wrong bit went unseen");
+
+  const TemporaryDirectory directory("nano-keep");
+  const auto path = directory.path() / "keep.txt";
+  auto list = [&](uint32_t skip, uint32_t count) {
+    std::string out = "# splash-keep-list v1 vocab=262144\n";
+    for (uint32_t t = 0; t < count; ++t)
+      if (t != skip) out += std::to_string(t) + "\n";
+    writeFile(path, out);
+    return splash::model::readNemoKeepList(path);
+  };
+  const auto read = list(~0u, 32769);
+  require(read.size() == 32832 && read[32768] == 32768 && read.back() == 32768, what + ": the list is not padded");
+  rejects([&] { list(9, 40000); }, "special", what + ": a list without the tool-call token was accepted");
+  rejects([&] { list(~0u, 2000); }, "draft head's base", what + ": a short list was accepted");
+  std::printf("%-15s kept logits equal the CPU product, drafts stay on the list\n", what.c_str());
+}
+
 // Fewer experts a token (--experts-per-token): the first of the model's ten,
 // their weights over their own sum, and each kernel over routes at that count.
 // The digest is of the ten's outputs, to compare two builds by.
@@ -887,6 +998,7 @@ int main(int argc, char **argv) {
       if (testedFormat(f)) {
         trunkProjections(backend, f);
         draftHead(backend, f);
+        keptHead(backend, f);
       }
     std::puts("nano formats passed");
     return 0;

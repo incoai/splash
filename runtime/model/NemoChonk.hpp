@@ -29,6 +29,25 @@ class WeightMemory;
 // bf16. A trunk matrix without native rows reaches Q8_0 through it.
 void convertRawToBf16(uint32_t type, const uint8_t *raw, uint16_t *dst, uint64_t rows, uint32_t cols);
 
+// The head rows of --output-keep-list's file, in the order the head holds them:
+// "# splash-keep-list v1 vocab=262144", then one decimal id a line, strictly
+// ascending; the last repeated to a whole 64 rows. Refuses a list without all
+// the 1000 special tokens, or of fewer rows than the draft head's base.
+std::vector<uint32_t> readNemoKeepList(const std::filesystem::path &path);
+
+// The rows `keep` (ascending, but for repeats at the end) of a tensor of
+// `rowBytes` a row, one after another into `dst`: a read(offset, span) a run of
+// consecutive rows.
+template <class Read>
+void readKeptRows(std::span<const uint32_t> keep, uint64_t rowBytes, std::span<uint8_t> dst, Read read) {
+  for (size_t at = 0; at < keep.size();) {
+    size_t end = at + 1;
+    while (end < keep.size() && keep[end] == keep[end - 1] + 1) ++end;
+    read(keep[at] * rowBytes, dst.subspan(at * rowBytes, (end - at) * rowBytes));
+    at = end;
+  }
+}
+
 struct NemoDraftOptions final {
   uint32_t allowMask = 0;
   float invTemperature = 0.0f;
@@ -122,7 +141,8 @@ public:
   NemoChonk(metal::MetalBackend &backend, const std::filesystem::path &directory, uint32_t context, uint32_t chunk,
             uint32_t imagePatches = 0, uint32_t lanes = 1, bool quantizeTrunk = false,
             NemoExpertStreaming expertStreaming = {},
-            std::optional<std::filesystem::path> draftDirectory = std::nullopt, uint32_t prefillChunks = 1);
+            std::optional<std::filesystem::path> draftDirectory = std::nullopt, uint32_t prefillChunks = 1,
+            const std::filesystem::path &outputKeepList = {});
   ~NemoChonk();
   void preparePipelines();
   WeightMemory &weightMemory() noexcept;

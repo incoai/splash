@@ -142,6 +142,18 @@ void HybridText::project(CommandGraph &graph, const TextMatrix &m, const MetalBu
     throw std::invalid_argument("fused text epilogue requires bf16 rows <= 8");
   requireBytes(x, uint64_t{rows} * m.inputs * 2, "text input");
   const uint64_t valueBytes = floatOutput ? 4 : 2;
+  if (m.tokenRows) {
+    if (!floatOutput) throw std::invalid_argument("a kept head writes fp32 logits");
+    requireBytes(m.tokenRows, uint64_t{m.vocabulary} * 4, "kept head token rows");
+    requireBytes(m.kept, uint64_t{rows} * m.outputs * 4, "kept head logits");
+    requireBytes(out, uint64_t{rows} * m.vocabulary * 4, "text output");
+    TextMatrix head = m;
+    head.tokenRows = {};
+    project(graph, head, x, m.kept, rows, true);
+    graph.add("text_spread_kept", {m.kept, m.tokenRows, out}, TextKeptParams{rows, m.vocabulary, m.outputs},
+              {(m.vocabulary + 255u) / 256u, rows, 1}, {256, 1, 1});
+    return;
+  }
   if (!m.parts.empty()) {
     for (const TextMatrix &part : m.parts) {
       const uint64_t at = part.first * valueBytes;
@@ -1057,6 +1069,11 @@ void HybridText::proposeProxy(CommandGraph &graph, const TextMatrix &head, const
     graph.add(std::string("text_proxy_rescore_") + (head.trunkFormat ? head.trunkFormat : "bf16"),
               {in, head.values, proxy.dv2v, proxyCandVal_, proxyCandRow_, rowParams, idsOut, sampleDist}, rp,
               {1, rows, 1}, {512, 1, 1});
+  }
+  // A kept head's proxy works in its rows: the drafts leave it as token ids.
+  if (head.rowTokens) {
+    requireBytes(head.rowTokens, uint64_t{head.outputs} * 4, "kept head row tokens");
+    graph.add("text_proxy_map_kept", {head.rowTokens, idsOut, sampleDist, rowParams}, {rows, 1, 1}, {1, 1, 1});
   }
 }
 

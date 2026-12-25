@@ -39,7 +39,8 @@ public:
                   uint32_t imagePatches, uint32_t lanes = 1, bool quantizeTrunk = false,
                   NemoExpertStreaming expertStreaming = {},
                   std::optional<std::filesystem::path> draftDirectory = std::nullopt,
-                  metal::AllocationAdmission admit = metal::admittedWithin);
+                  metal::AllocationAdmission admit = metal::admittedWithin,
+                  const std::filesystem::path &outputKeepList = {});
   ~ResidentDecoder() override;
   [[nodiscard]] CommandLimits commandLimits() const noexcept override;
   [[nodiscard]] StateAdmission begin(const ModelRequest &request) override;

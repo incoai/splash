@@ -3076,6 +3076,31 @@ inline void text_proxy_quantize_block(thread const float (&w)[32], thread uint &
   out_scale = (best_dot > 0.0f && best_nc2 > 0.0f) ? half(sqrt(w_norm2 / best_nc2)) : half(0.0f);
 }
 
+// A kept head's p.kept_rows logits a row, spread over the vocabulary's: token
+// t's at token_rows[t], TEXT_LOGIT_OFF for one past them.
+kernel void text_spread_kept(device const float *kept [[buffer(0)]], device const uint *token_rows [[buffer(1)]],
+                             device float *logits [[buffer(2)]], constant TextKeptParams &p [[buffer(3)]],
+                             uint2 group [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+  const uint token = group.x * 256u + tid, row = group.y;
+  if (token >= p.vocabulary || row >= p.rows) return;
+  const uint at = token_rows[token];
+  logits[ulong(row) * p.vocabulary + token] = at < p.kept_rows ? kept[ulong(row) * p.kept_rows + at] : TEXT_LOGIT_OFF;
+}
+
+// A kept head's drafts, from its rows to their tokens. The 1000 special tokens
+// are its first rows, so the proxy's allow masks read rows as ids.
+kernel void text_proxy_map_kept(device const uint *row_tokens [[buffer(0)]], device uint *ids [[buffer(1)]],
+                                device TextProxySampleDist *dist [[buffer(2)]],
+                                device const TextDraftRowParams *row_params [[buffer(3)]],
+                                uint row [[thread_position_in_grid]]) {
+  ids[row] = row_tokens[ids[row]];
+  // A greedy row's distribution is not written: what it holds is older.
+  if (!(row_params[row].inv_temperature > 0.0f)) return;
+  const uint count = min(dist[row].count, TEXT_PROXY_TOP_CANDS);
+  for (uint i = 0; i < count; ++i) dist[row].ids[i] = row_tokens[dist[row].ids[i]];
+  dist[row].token = ids[row];
+}
+
 inline void text_proxy_pack_store(uint dst_row, uint src_tok, uint lo, uint hi, half sc,
                                   threadgroup uint (&tg_lo)[TEXT_PROXY_BLOCKS],
                                   threadgroup uint (&tg_hi)[TEXT_PROXY_BLOCKS],

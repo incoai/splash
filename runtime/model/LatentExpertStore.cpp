@@ -1,6 +1,7 @@
 #include "model/LatentExpertStore.hpp"
 
 #include "model/SlotRecycler.hpp"
+#include "AwakeClock.hpp"
 #include "ops/PagedKv.hpp"
 
 #if defined(__aarch64__)
@@ -467,9 +468,9 @@ struct LatentExpertStore::Impl final {
   // last one saw them, and the time loads stood waiting for the disk since.
   ExpertStoreStats::Use reported[2];
   double waitedSeconds[2] = {};
-  std::chrono::steady_clock::time_point reportedAt = std::chrono::steady_clock::now();
+  AwakeClock::time_point reportedAt = AwakeClock::now();
   void reportReadsLocked() {
-    const auto now = std::chrono::steady_clock::now();
+    const auto now = AwakeClock::now();
     const double seconds = std::chrono::duration<double>(now - reportedAt).count();
     if (seconds < 60.0) return;
     for (size_t use = 0; use < 2; ++use) {
@@ -1042,7 +1043,7 @@ struct LatentExpertStore::Impl final {
       // already uses all readers with one task per expert.
       const bool splitGguf = layers[layer][0].isGguf && !isPrefill;
       const size_t tasksPerExpert = splitGguf ? kPartsPerExpert : 1u;
-      const auto waitedFrom = std::chrono::steady_clock::now();
+      const auto waitedFrom = AwakeClock::now();
       auto batch = readers->runBatch(reads.size() * tasksPerExpert,
                                      [this, &reads, &batchBytes, useCache, splitGguf](size_t taskIdx) {
                                        if (splitGguf) {
@@ -1064,7 +1065,7 @@ struct LatentExpertStore::Impl final {
       {
         const std::lock_guard sl(statsMutex);
         uses[useIdx].readBytes += moved;
-        waitedSeconds[useIdx] += std::chrono::duration<double>(std::chrono::steady_clock::now() - waitedFrom).count();
+        waitedSeconds[useIdx] += std::chrono::duration<double>(AwakeClock::now() - waitedFrom).count();
       }
       totalReadBytes.fetch_add(moved, std::memory_order_relaxed);
 
