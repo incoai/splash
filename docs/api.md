@@ -670,11 +670,12 @@ Which calls are returned, in every dialect:
 
 - a call is returned under the name of the tool in `tools` it names: that
   tool's, or that of the one declared tool its name matches whatever its case,
-  as a model may write a name (Flint writes `Bash` as `bash`); a call whose
-  name matches no declared tool, or several, is returned under the name the
-  model wrote: its client answers it as it answers a call of any tool it does
-  not have, and the model goes on, where the call as text in the answer would
-  end an agent's turn;
+  as a model may write a name (Flint writes `Bash` as `bash`), or that of the
+  tool a name written twice repeats (Muse Glimmer sometimes writes `read` as
+  `read.read`); a call whose name matches no declared tool, or
+  several, is returned under the name the model wrote: its client answers it as
+  it answers a call of any tool it does not have, and the model goes on, where
+  the call as text in the answer would end an agent's turn;
 - streaming, a call streams as the model writes it, as OpenAI and Anthropic
   stream one, once its arguments begin as an object: at once in Qwen's,
   Flint's and Muse Glimmer's tags, whose arguments the server writes (Muse

@@ -306,6 +306,37 @@ class RejectedCallTests(unittest.TestCase):
                     self.assertEqual(called_names(path, payload, stream), ["weather"])
                     self.assertIn(end, ("tool_calls", "tool_use", "completed"))
 
+    def test_a_call_naming_a_declared_tool_twice_is_that_tool_s(self):
+        # Muse Glimmer writes read.read for read.
+        call = partial.PARIS.replace("<function=weather>", "<function=weather.weather>")
+        for path in PATHS:
+            for stream in (False, True):
+                with self.subTest(path=path, stream=stream):
+                    status, payload = partial.respond(path, call, stream, False)
+                    self.assertEqual(status, 200, payload)
+                    items, end = output(path, payload, stream)
+                    self.assertEqual(calls_of(items), ['{"city":"Paris"}'])
+                    self.assertEqual(called_names(path, payload, stream), ["weather"])
+                    self.assertIn(end, ("tool_calls", "tool_use", "completed"))
+
+    def test_only_a_repeated_name_is_read_as_the_tool_it_repeats(self):
+        # A tool declared as a.a keeps its name, and a namespaced name is
+        # not a repeated one.
+        policy = tool_policy(
+            {name: partial.SCHEMA for name in ("read", "glob", "a", "a.a")}
+        )
+        for written, declared in (
+            ("read.read", "read"),
+            ("Read.Read", "read"),
+            ("a.a", "a.a"),
+            ("read.glob", None),
+            ("read.read.read", None),
+            ("other.other", None),
+            (".", None),
+        ):
+            with self.subTest(written=written):
+                self.assertEqual(policy.declared_name(written), declared)
+
     def test_a_name_that_matches_several_declared_tools_by_case_is_its_own(self):
         # Read and READ are both declared: READ is its own tool, and read,
         # which names neither, is returned as written, streamed or not.

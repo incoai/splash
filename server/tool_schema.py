@@ -117,12 +117,16 @@ class ToolPolicy:
     def declared_name(self, name):
         """The declared tool a call's `name` names: that tool, or the one
         declared tool it matches whatever its case, as a model may write a
-        name (Flint writes Bash as bash); None where it matches none, or
-        several."""
+        name (Flint writes Bash as bash), or the one so named by either half
+        of a name written twice (Muse Glimmer writes read as read.read); None
+        where it matches none, or several."""
         if name in self.names:
             return name
         matches = self._names_by_case.get(name.casefold(), ())
-        return matches[0] if len(matches) == 1 else None
+        if matches:
+            return matches[0] if len(matches) == 1 else None
+        half, _, rest = name.partition(".")
+        return self.declared_name(half) if half and half == rest else None
 
     @cached_property
     def argument_schemas(self):
