@@ -492,8 +492,8 @@ protected:
       for (const QwenTargetPrefillSequence &sequence : sequences) longest = std::max(longest, sequence.rows);
       return {static_cast<uint32_t>(sequences.size()), rows, longest};
     }
-    // Read rows alone run on the GPU.
-    [[nodiscard]] bool splitsFfn() const noexcept { return aneFfn && readRows.empty(); }
+    // Read rows alone and FFN-LoRA layers run on the GPU.
+    [[nodiscard]] bool splitsFfn(uint32_t layer) const noexcept;
     std::optional<ops::MoePlan> moe{};
     // Shared by the layer's routing, its load and its routed work.
     ops::MoeBuffers ffn{};
@@ -636,8 +636,8 @@ protected:
                                                             ops::SwiGluProjections ffn, ops::PreparedInput normalized,
                                                             metal::MetalBuffer stream,
                                                             const ops::PostNorm &postNorm) const;
-  // Plain rows where the Neural Engine's split takes the FFN.
-  [[nodiscard]] ops::LinearInput denseFfnInput(const PrefillStep &step, ops::SwiGluProjections ffn) const;
+  // Plain rows where the Neural Engine's split takes layer `index`'s FFN.
+  [[nodiscard]] ops::LinearInput denseFfnInput(const PrefillStep &step, uint32_t index, ops::SwiGluProjections ffn) const;
   void addPrefillMoeInput(PrefillStep &step, const ops::NormWeights &norm, metal::MetalBuffer residual,
                           metal::MetalBuffer output) const;
   void addNormalizedHead(metal::CommandGraph &graph, const ops::Linear &linear, const ops::NormWeights &finalNorm,

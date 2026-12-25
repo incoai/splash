@@ -1420,6 +1420,8 @@ AneFfnModel aneFfnModel(metal::MetalBackend &backend, const model::LoadedModel &
   model.unavailable = [] { return ane::unavailable(); };
   model.units = ops::AneFfn::units(*layers);
   model.layers = static_cast<uint32_t>(layers->size());
+  model.eligibleLayers = static_cast<uint32_t>(ops::AneFfn::eligibleLayers(*layers).size());
+  model.lastLayerEligible = ops::AneFfn::layerSupported(layers->back());
   const ops::AneFfn::End end =
       std::visit([](const auto &layout) { return layout.ffnEndsOnResidual; }, loaded.descriptor.target)
           ? ops::AneFfn::End::Residual
@@ -1453,6 +1455,14 @@ AneFfnModel aneFfnModel(metal::MetalBackend &backend, const model::LoadedModel &
     measured([&](ops::ane_ffn::Measurement &measurement) { timing = measurement.time(aneUnits); });
     return timing;
   };
+  if (model.eligibleLayers < model.layers)
+    model.skippedFfnLayerMs = [&backend, &linear, layers, on] {
+      double ms = 0.0;
+      on([&](const ops::PrefillFfnBuffers &ffn, const std::array<metal::MetalBuffer, 2> &hidden) {
+        ms = ops::ane_ffn::Measurement::skippedLayer(backend, linear, *layers, ffn, hidden);
+      });
+      return ms;
+    };
   model.prepare = [&backend, &linear, layers, cancelled, on, end](ops::AneFfn::Shares shares, ops::AneFfn::Rows rows,
                                                                   bool timeChunks) {
     AneFfnPrepared prepared;

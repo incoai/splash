@@ -46,10 +46,12 @@ public:
   enum class End : uint8_t { Residual, PostNorm };
   // The queue depth of the ANE's client: a command of more evaluations stalls on it and fails.
   static constexpr uint32_t kMostInFlight = 127;
-  // A command's last layer runs on the GPU alone.
-  [[nodiscard]] static constexpr bool fits(uint32_t layers, Steps steps) noexcept {
-    return layers && uint64_t{layers - 1} * (steps == Steps::Two ? 2 : 1) <= kMostInFlight;
+  // Whether a command of `steps` over `layers` FFN layers queues no more evaluations than kMostInFlight.
+  // When `lastLayerSkips` is true, the last layer's read-row compaction runs on the GPU alone and queues no evaluation.
+  [[nodiscard]] static constexpr bool fits(uint32_t layers, Steps steps, bool lastLayerSkips = true) noexcept {
+    return layers && uint64_t{lastLayerSkips ? layers - 1 : layers} * (steps == Steps::Two ? 2 : 1) <= kMostInFlight;
   }
+  static constexpr uint32_t kSkippedLayer = ~uint32_t{0};
   // The ANE's units for each kind of command; 0 for a kind the split takes none of.
   struct Shares final {
     uint32_t oneStep = 0, twoSteps = 0;
@@ -69,6 +71,10 @@ public:
   AneFfn(const AneFfn &) = delete;
   AneFfn &operator=(const AneFfn &) = delete;
 
+  // Whether `layer` has no FFN LoRA updates and can run split on the ANE.
+  [[nodiscard]] static bool layerSupported(const SwiGluProjections &layer) noexcept;
+  // The subset of `layers` eligible for the ANE split, in physical order.
+  [[nodiscard]] static std::vector<SwiGluProjections> eligibleLayers(std::span<const SwiGluProjections> layers);
   // Why the split does not take `layers`, or null when it does.
   [[nodiscard]] static const char *unsupported(std::span<const SwiGluProjections> layers);
   // A simdgroup per run of whole input blocks of a row; 0 for a hidden size the split does not take.
@@ -111,6 +117,11 @@ public:
   [[nodiscard]] double verify(std::span<const SwiGluProjections> layers, const PrefillFfnBuffers &ffn,
                               const std::array<metal::MetalBuffer, 2> &hidden);
 
+  // Whether the split takes physical layer `layer` (false for layers skipped onto the GPU because of FFN LoRA updates).
+  [[nodiscard]] bool splitsLayer(uint32_t layer) const noexcept {
+    return layer < compactLayer_.size() && compactLayer_[layer] != kSkippedLayer;
+  }
+  [[nodiscard]] uint32_t eligibleLayerCount() const noexcept { return static_cast<uint32_t>(planes_.size()); }
   // False while the split pauses and once it stopped.
   [[nodiscard]] bool splits(uint32_t rows) const;
   [[nodiscard]] Steps steps(uint32_t rows) const noexcept;
@@ -241,6 +252,8 @@ private:
   Shape shape_;
   uint32_t stepRows_;
   Rows rows_;
+  std::vector<uint32_t> compactLayer_;
+  bool lastLayerEligible_ = true;
   std::vector<std::array<Planes, 3>> planes_;
   Memory memory_;
   std::unique_ptr<ane::Program> program_;

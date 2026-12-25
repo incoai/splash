@@ -30,14 +30,36 @@ double median(const std::function<double()> &run) {
 Measurement::Measurement(metal::MetalBackend &backend, const Linear &linear, std::span<const SwiGluProjections> layers,
                          const PrefillFfnBuffers &ffn, const std::array<metal::MetalBuffer, 2> &hidden,
                          std::function<bool()> interrupted)
-    : backend_(backend), layers_(layers), ffn_(ffn), hidden_(hidden), interrupted_(std::move(interrupted)),
-      linear_(linear) {
+    : backend_(backend), layers_(AneFfn::eligibleLayers(layers)), ffn_(ffn), hidden_(hidden),
+      interrupted_(std::move(interrupted)), linear_(linear) {
   if (const char *reason = AneFfn::unsupported(layers)) throw std::invalid_argument(reason);
-  if (layers.size() < 2) throw std::invalid_argument("ANE FFN split timed on fewer than two layers");
+  if (layers_.size() < 2) throw std::invalid_argument("ANE FFN split timed on fewer than two layers");
   // Timing depends on the values only in their being finite.
   AneFfn::fillNormalized(ffn_.normalized);
   for (const metal::MetalBuffer &buffer : hidden_)
     if (void *data = buffer.contents()) std::memset(data, 0, buffer.sizeBytes());
+}
+
+double Measurement::skippedLayer(metal::MetalBackend &backend, const Linear &linear,
+                                 std::span<const SwiGluProjections> layers, const PrefillFfnBuffers &ffn,
+                                 const std::array<metal::MetalBuffer, 2> &hidden) {
+  std::vector<SwiGluProjections> skipped;
+  for (const SwiGluProjections &layer : layers)
+    if (!AneFfn::layerSupported(layer)) skipped.push_back(layer);
+  if (skipped.empty()) return 0.0;
+  AneFfn::fillNormalized(ffn.normalized);
+  for (const metal::MetalBuffer &buffer : hidden)
+    if (void *data = buffer.contents()) std::memset(data, 0, buffer.sizeBytes());
+  constexpr uint32_t count = kSampledLayers - 1;
+  return usable(median([&] {
+    metal::CommandGraph graph;
+    for (uint32_t i = 0; i < count; ++i)
+      linear.addSwiGlu(graph, skipped[i * skipped.size() / count], ffn, hidden[i & 1], hidden[(i & 1) ^ 1],
+                       AneFfn::kMaximumRows);
+    const auto start = AwakeClock::now();
+    static_cast<void>(backend.submitCommandAsync(graph.command()).wait());
+    return millisecondsSince(start) / count;
+  }));
 }
 
 // Milliseconds a layer over `count` layers, the median of kRuns. With `split`, the GPU's FFN runs before each split
