@@ -55,6 +55,32 @@ final class Seen<Value: Equatable> {
     }
 }
 
+/// A fan backend for tests: it records each command and returns scripted results, so no test
+/// touches a real ThermalForge daemon or this Mac's fans.
+actor FanControlRecorder: FanControlBackend {
+    private var results: [FanControlResult]
+    private var availabilityValue: FanControlAvailability
+    private let readingsValue: [FanReading]
+    private(set) var actions: [FanAction] = []
+
+    init(availability: FanControlAvailability = .init(available: true, detail: "Test fan control."),
+         results: [FanControlResult] = [], readings: [FanReading] = []) {
+        self.availabilityValue = availability
+        self.results = results
+        self.readingsValue = readings
+    }
+
+    func availability() async -> FanControlAvailability { availabilityValue }
+
+    func apply(_ action: FanAction) async -> FanControlResult {
+        actions.append(action)
+        return results.isEmpty ? .done("Fans updated.") : results.removeFirst()
+    }
+
+    func readings() async -> [FanReading] { readingsValue }
+}
+
+/// A loopback port nothing listens on now, as the system picks one.
 func freePort() -> Int {
     let socket = Darwin.socket(AF_INET, SOCK_STREAM, 0)
     defer { close(socket) }
@@ -137,11 +163,15 @@ extension Runtime {
 }
 
 extension AppState {
-    /// An app with its chats, logs, defaults and Keychain service apart from the user's; calls with one folder share defaults.
-    static func forTests(in folder: URL, runtime: Runtime? = nil, defaults: UserDefaults? = nil) -> AppState {
+    /// An app whose chats are in `folder`, its logs in its Logs and its defaults `defaults`, else
+    /// there too, on `runtime`, else on an empty one in the folder; its API key in a Keychain
+    /// service of its own (`Keychain.forTests`), its fans on `fanControl`, and its terminals run
+    /// `Shell.bare`. Apps made with one folder's defaults are launches of one app.
+    static func forTests(in folder: URL, runtime: Runtime? = nil, defaults: UserDefaults? = nil,
+                         fanControl: any FanControlBackend = FanControlRecorder()) -> AppState {
         if runtime == nil { Runtime.keepTestsData() }
         let state = AppState(runtime: runtime ?? Runtime(root: folder.appending(path: "Runtime")), folders: Folders(in: folder),
-                             keychain: .forTests(), defaults: defaults ?? .kept(in: folder), shell: { .bare })
+                 keychain: .forTests(), defaults: defaults ?? .kept(in: folder), shell: { .bare }, fanControl: fanControl)
         state.refresh()
         return state
     }

@@ -130,6 +130,7 @@ private struct ServerSections: View {
             }
             if !first {
                 LaunchOptions(advanced: advanced, expanded: advanced ? Set(LaunchOption.Section.allCases) : [])
+                CoolingSection()
             }
             GroupedSection {
                 ForEach(available, id: \.id) { variant in

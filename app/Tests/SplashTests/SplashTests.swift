@@ -1370,6 +1370,7 @@ struct ServerTests {
         #expect(report == Server.Report(activity: Server.Activity(served: 2, running: 2, generated: 32, read: 4096, cached: 64,
                                                                   memory: 4_294_967_296),
                                         asleep: false,
+                                        thermalState: "fair",
                                         live: [LiveRequest(id: 7, time: LiveRequest.time(of: now - 1.5005), input: 4096, stage: .reading(2048)),
                                                LiveRequest(id: 9, time: LiveRequest.time(of: now - 2.25025), input: 512,
                                                            stage: .answering(40))],

@@ -143,6 +143,20 @@ access, authentication, browser apps on other origins, and other options, see
 [SSD cache](docs/server.md#ssd-cache) ·
 [Advanced memory settings](docs/server.md#memory-and-context)
 
+## Fan control (optional)
+
+Serving a model keeps the GPU busy, and the desktop app can manage this Mac's
+fans to match. In the app's Server screen, under **Cooling**, choose:
+
+- **Default** — macOS's own fan curve, as if Splash were not running.
+- **Smart** — the fans run while a request is being served and return to macOS
+  shortly after it ends.
+- **Max** — full speed the whole time a model starts or runs.
+
+Default needs nothing beyond macOS. Smart and Max need
+[ThermalForge](https://github.com/ProducerGuy/ThermalForge), a small fan
+helper.
+
 ## Performance
 
 Selected SPEED-Bench coding prompts over HTTP on M5 Pro:

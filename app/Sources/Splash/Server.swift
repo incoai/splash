@@ -69,6 +69,10 @@ final class Server {
         didSet { phaseChanged() }
     }
     @ObservationIgnored var phaseChanged: () -> Void = {}
+    /// Called each time a ready server's status is taken, after `thermalState` and `activity` are
+    /// its latest: Smart cooling follows the work and the Mac's heat from here.
+    @ObservationIgnored var statusTaken: () -> Void = {}
+    /// While starting: what the start does, and since when.
     private(set) var step = Step.starting
     private(set) var stepSince = Date.now
     private(set) var warmup: ServeRecord.Warmup?
@@ -111,6 +115,9 @@ final class Server {
     }
     private(set) var reasoning: ModelReasoning?
     private(set) var activity = Activity()
+    /// Once ready: the Mac's thermal state as macOS reports it, in the server's words: nominal,
+    /// fair, serious or critical. None until the first status says, or where a fake server omits it.
+    private(set) var thermalState: String?
     var serving: Serving { recovering ? .recovering : asleep ? .sleeping : .running }
     var answers: Bool { phase == .ready && !recovering }
 
@@ -223,6 +230,7 @@ final class Server {
         lanesCost = nil
         concurrency = nil
         activity = Activity()
+        thermalState = nil
         requests = []
         acceptsImages = false
         limits = nil
@@ -552,6 +560,7 @@ final class Server {
         asleep = report.asleep
         recovering = report.recovering
         activity = report.activity
+        thermalState = report.thermalState
         requests = ServedRequest.taking(report.live, taken: report.taken, into: requests)
         // A relaunched engine may serve less context than the first did.
         if let served = report.context { context = served }
@@ -559,6 +568,7 @@ final class Server {
         lanesCost = report.lanesCost
         concurrency = report.concurrency
         sendShare()
+        statusTaken()
     }
 
     /// The context served at the concurrency limit, and what the default four lanes would leave.
@@ -583,6 +593,8 @@ final class Server {
         var activity: Activity
         var asleep: Bool
         var recovering = false
+        /// The Mac's thermal state as the server reports it, where it does.
+        var thermalState: String? = nil
         var context: Int?
         var cacheOff: String?
         var lanesCost: LanesCost?
@@ -610,6 +622,7 @@ final class Server {
             ),
             asleep: status.weights?.released ?? false,
             recovering: status.transport?.recovering ?? false,
+            thermalState: status.thermal_state,
             context: status.capabilities?.max_context_tokens,
             cacheOff: status.disk?.off_reason,
             lanesCost: status.memory_plan?.budget.flatMap { budget in
@@ -680,6 +693,7 @@ final class Server {
         let capabilities: Capabilities?
         let weights: Weights?
         let transport: Transport?
+        let thermal_state: String?
         let requests: Requests?
         let active_requests: [Request]?
         let metrics: Metrics?
