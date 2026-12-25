@@ -162,6 +162,7 @@ StatusInputs representativeStatus() {
   engine.resources.kvTier.limitBytes = 8589934592;
   engine.resources.kvTier.usedBytes = 4096;
   engine.resources.kvTier.volumeAvailableBytes = 46170898432;
+  engine.resources.kvTier.cacheIdleSeconds = 3600;
   engine.resources.kvTier.writesGated = engine::DiskWritesGate::Budget;
   engine.resources.kvTier.writesDeferredMicroseconds = 2'500;
   engine.resources.persistent = true;
@@ -536,6 +537,7 @@ std::vector<std::pair<const char *, StatusInputs>> statusVariants() {
   resident.sample.streamedTable.reset();
   resident.sample.streamedExperts.reset();
   resident.sample.engine.resources.kvTier.writesGated = engine::DiskWritesGate::No;
+  resident.sample.engine.resources.kvTier.cacheIdleSeconds = 0;
   // An SSD cache the start asked for that its volume left off says why.
   resident.sample.engine.resources.kvTier.offReason =
       "1.3 GiB available on /System/Volumes/Data is too little beyond the 10.0 GiB it keeps free";

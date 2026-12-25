@@ -131,7 +131,7 @@ void printUsage(std::string_view executable) {
       " [--kv-format int8|bf16|nvfp4|q4_gs32_zpf16] [--state-format fp32|bf16] [--cached-states int8|exact] [--decode-share SHARE]"
       " [--decode-gap MS] [--gpu-share PERCENT]"
       " [--max-image-patches PATCHES] [--max-video-bytes BYTES] [--persistent-cache on|off] [--cache-dir DIRECTORY]"
-      " [--max-cache-disk-writes BYTES] [--cache-history-spacing TOKENS]"
+      " [--max-cache-disk-writes BYTES] [--cache-history-spacing TOKENS] [--cache-idle-seconds SECONDS]"
       " [--idle-release SECONDS|off] [--idle-sleep prevent|allow] [--ane on|off] [--ane-calibration again]"
       " [--activations auto|bf16] [--weights original|auto] [--relaunch-context TOKENS]"
       " [--ple-memory BYTES|auto|off] [--ple-file-cache on|off|auto]"

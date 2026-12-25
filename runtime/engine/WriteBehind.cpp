@@ -7,7 +7,8 @@
 
 namespace splash::engine {
 
-WriteBehind::WriteBehind(Cache &cache) : cache_(cache) {}
+WriteBehind::WriteBehind(Cache &cache)
+    : cache_(cache), uses_(cache.cacheIdleSeconds()) {}
 
 void WriteBehind::published(uint64_t block, uint32_t tokens, double now, bool head) {
   head = head && cache_.persistent();

@@ -112,6 +112,7 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv) {
     throw UsageError("serve-native requires MODEL_DIRECTORY, MAX_CONTEXT and MAX_MEMORY_BYTES");
   NativeArguments result;
   RuntimeResourcesConfig &resources = result.resources;
+  bool cacheIdleGiven = false;
   // Read once the model's own context is known.
   std::optional<std::string_view> relaunchContext;
   std::optional<std::filesystem::path> loopAdapter;
@@ -159,6 +160,10 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv) {
           resources.cacheHistorySpacingTokens < Cache::kSparseHistoryFloorTokens)
         throw UsageError("--cache-history-spacing requires a token count of at least " +
                          std::to_string(Cache::kSparseHistoryFloorTokens));
+    } else if (option == "--cache-idle-seconds") {
+      if (!parsePositive(value, resources.cacheIdleSeconds) || !RecencyTimeline::validIdleSeconds(resources.cacheIdleSeconds))
+        throw UsageError("--cache-idle-seconds requires whole seconds in [60, 604800]");
+      cacheIdleGiven = true;
     } else if (option == "--cache-dir") {
       if (value.empty())
         throw UsageError("--cache-dir requires a directory");
@@ -224,6 +229,8 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv) {
   if (resources.cacheHistorySpacingTokens != Cache::kSparseHistoryTokens && !resources.cacheDisk.automatic &&
       !resources.cacheDisk.bytes)
     throw UsageError("--cache-history-spacing requires an SSD cache, which MAX_CACHE_DISK_BYTES 0 turns off");
+  if (cacheIdleGiven && !resources.persistentCache)
+    throw UsageError("--cache-idle-seconds requires --persistent-cache on");
   if (!resources.cacheRoot.empty() && !resources.persistentCache)
     throw UsageError("--cache-dir requires --persistent-cache on");
   resources.modelRoot = requireModelRoot(argv[2]);

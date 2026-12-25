@@ -560,6 +560,15 @@ extension LaunchOption {
             help: "Keep the SSD cache when the model stops so the next session can reuse it.",
             section: .cache, kind: .toggle(on: true), requires: [ssdCache]),
         LaunchOption(
+            flag: "--cache-idle", title: "Idle checkpoint protection",
+            help: "When the persistent SSD cache is full, a latest disk-only checkpoint last used this long ago becomes eligible for replacement. No files expire automatically.",
+            section: .cache,
+            kind: .choice(standard: "\(CacheIdleHorizon.standard / 3600) Hours",
+                          choices: [("900", "15 Minutes"), ("3600", "1 Hour"), ("86400", "24 Hours")],
+                          custom: Value(prompt: "45m", message: "Whole seconds from 60 to 604800, or with s, m or h, such as 45m.",
+                                        parse: CacheIdleHorizon.parse)),
+            requires: [Requirement("Turn on “Keep after stopping”.") { $0["--persistent-cache"] == "true" }, ssdCache]),
+        LaunchOption(
             flag: "--cache-dir", title: "Folder",
             help: "Choose where to store the persistent SSD cache.",
             section: .cache, kind: .folder,
@@ -844,6 +853,25 @@ enum GpuShare {
 enum HistorySpacing {
     static let standard = 8192
     static let floor = 4096
+}
+
+/// The persistent cache idle horizon in seconds; the server tests hold its bounds to the engine.
+enum CacheIdleHorizon {
+    static let standard = 21_600
+    static let floor = 60
+    static let ceiling = 604_800
+
+    static func parse(_ text: String) -> String? {
+        let value = text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let units: [Character: Double] = ["s": 1, "m": 60, "h": 3600]
+        let unit = value.last.flatMap { units[$0] }
+        let number = unit == nil ? value : String(value.dropLast()).trimmingCharacters(in: .whitespaces)
+        guard let duration = Double(number) else { return nil }
+        let seconds = duration * (unit ?? 1)
+        guard seconds.isFinite, seconds == seconds.rounded(),
+              (Double(floor)...Double(ceiling)).contains(seconds) else { return nil }
+        return String(Int(seconds))
+    }
 }
 
 /// `--decode-gap`, in milliseconds: serve_options.py's default and the engine's loop-stall budget, which a test pins.

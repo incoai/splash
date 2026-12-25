@@ -1041,6 +1041,7 @@ def main_args(**overrides):
             "max_cache_disk": None,
             "max_cache_disk_writes": 0,
             "cache_history_spacing": serve_options.DEFAULT_CACHE_HISTORY_SPACING,
+            "cache_idle": None,
             "persistent_cache": False,
             "cache_dir": None,
             "decode_share": None,

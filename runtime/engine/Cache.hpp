@@ -89,6 +89,8 @@ struct KvTierSnapshot final {
   uint64_t fileBytes = 0;
   // As of when the limit was last set.
   uint64_t volumeAvailableBytes = 0;
+  // Idle horizon of the persistent cache, zero when inactive.
+  uint32_t cacheIdleSeconds = 0;
   DiskWritesGate writesGated = DiskWritesGate::No;
   // Zero once overdrawn, and also when no write budget is set.
   uint64_t writeBudgetBytes = 0;
@@ -289,12 +291,15 @@ public:
   // `diskBudget` also serves the states' file, so it may be set without a tier.
   Cache(KvPool &pool, KvTier *kvTier, std::shared_ptr<model::DiskBudget> diskBudget,
         std::optional<CacheSpillPolicy> spill = std::nullopt,
-        std::optional<CacheWindowPolicy> window = std::nullopt);
+        std::optional<CacheWindowPolicy> window = std::nullopt,
+        uint32_t cacheIdleSeconds = RecencyTimeline::kDefaultIdleSeconds);
   Cache(const Cache &) = delete;
   Cache &operator=(const Cache &) = delete;
 
   [[nodiscard]] bool persistent() const noexcept { return persistent_; }
-  // False once a file stopped taking writes; its copies stay readable.
+  [[nodiscard]] uint32_t cacheIdleSeconds() const noexcept { return cacheIdleSeconds_; }
+  // A file that stopped taking writes closes the KV tier; existing copies
+  // stay readable.
   [[nodiscard]] bool kvTierWritable() const noexcept { return tier_ && tier_->writable(); }
   // False also while the write budget is spent; Spill requests' writes ignore that budget.
   [[nodiscard]] bool takesCacheWrites() const noexcept {
@@ -1150,6 +1155,7 @@ private:
   uint64_t copySerial_ = 0;
   std::optional<CacheSpillPolicy> spill_;
   bool persistent_;
+  const uint32_t cacheIdleSeconds_;
   std::optional<CacheWindowPolicy> window_;
   uint64_t refusedStates_ = 0;
   mutable uint64_t searchVisits_ = 0;
