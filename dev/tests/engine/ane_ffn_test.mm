@@ -421,16 +421,28 @@ void takes(const Model &mlx, const Model &gguf) {
     fail("ane_ffn_rotate does not run 13 simdgroups over Muse Glimmer's 6,656 values");
   if (!AneFfn::unsupported(mixed)) fail("the split takes layers of two shapes");
   if (AneFfn::units(mlx.layers) != kIntermediate / 512) fail("the split moves other units than 512 channels");
-  // A partial update and a uniform adapter both need the full GPU FFN.
+  // Layers with FFN LoRA updates are skipped onto the GPU: 0 or 1 eligible layers out of two or more are refused,
+  // while two or more eligible layers are accepted selectively with memory planned for the eligible layers alone.
   for (unsigned mask = 1; mask < 8; ++mask) {
     Projection g = gate, u = gate, d = down;
     if (mask & 1) g.lora.rank = 32;
     if (mask & 2) u.lora.rank = 32;
     if (mask & 4) d.lora.rank = 32;
     const SwiGluProjections updated{&g, &u, &d};
-    const std::array layers{mask == 7 ? updated : narrow[0], updated};
-    test::rejects([&] { static_cast<void>(AneFfn::plannedBytes(layers, {1, 1})); }, "FFN LoRA updates",
-                  "the split planned an FFN with LoRA updates");
+    const std::array refused{mask == 7 ? updated : narrow[0], updated};
+    test::rejects([&] { static_cast<void>(AneFfn::plannedBytes(refused, {1, 1})); }, "FFN LoRA updates",
+                  "the split planned an FFN with too few eligible layers");
+    for (const auto &selective :
+         {std::array{updated, narrow[0], narrow[0]}, std::array{narrow[0], updated, narrow[0]},
+          std::array{narrow[0], narrow[0], updated}}) {
+      if (const char *reason = AneFfn::unsupported(selective))
+        fail(std::string("the split refused selective FFN LoRA layers: ") + reason);
+      if (AneFfn::eligibleLayers(selective).size() != 2)
+        fail("eligibleLayers did not return the two layers without FFN LoRA");
+      const std::array clean{narrow[0], narrow[0]};
+      if (AneFfn::plannedBytes(selective, {1, 1}) != AneFfn::plannedBytes(clean, {1, 1}))
+        fail("selective plannedBytes did not match the eligible layers alone");
+    }
   }
   // Units that leave the GPU or the ANE no channels.
   for (const uint32_t aneUnits : {0u, AneFfn::units(mlx.layers)})
@@ -457,9 +469,18 @@ void keys(const DeviceCapabilities &device, const Model &mlx, const Model &gguf)
     return AneFfn::calibrationKey(std::array{SwiGluProjections{&p, &p, gguf.layers.front().down}}, on);
   };
   if (key(ordinary) == key(compact)) fail("ordinary and uniform Q4_K share a calibration key");
+  Projection loraDown = *mlx.layers[1].down;
+  loraDown.lora.rank = 32;
+  const SwiGluProjections skipped{mlx.layers[1].gate, mlx.layers[1].up, &loraDown};
+  const std::array selectiveMid{mlx.layers[0], skipped, mlx.layers[2]};
+  const std::array selectiveEnd{mlx.layers[0], mlx.layers[1], skipped};
+  const std::string keyMid = AneFfn::calibrationKey(selectiveMid, on),
+                    keyEnd = AneFfn::calibrationKey(selectiveEnd, on);
+  if (keyMid == mlxOn || keyEnd == mlxOn || keyMid == keyEnd)
+    fail("selective FFN LoRA masks did not produce distinct calibration keys");
   test::rejects([&] { static_cast<void>(AneFfn::calibrationKey({}, on)); }, "ANE FFN split has no layers",
                 "layers the split does not take have a calibration key");
-  section("keys: a calibration's key holds its layers and the int8-activation setting");
+  section("keys: a calibration's key holds its layers, selective eligibility and the int8-activation setting");
 }
 
 // Hidden rows have room for fp32: a model whose layers end in a post norm keeps its residual stream in the first.
@@ -532,15 +553,17 @@ Forward forward(MetalBackend &backend, const Linear &linear, const Model &model,
   Forward result;
   CommandGraph graph;
   if (split) static_cast<void>(split->begin(split->steps(rows)));
-  for (uint32_t layer = 0; layer < kLayers; ++layer) {
+  const auto layerCount = static_cast<uint32_t>(model.layers.size());
+  for (uint32_t layer = 0; layer < layerCount; ++layer) {
+    const bool splitsLayer = splits && split->splitsLayer(layer);
     for (uint32_t at = 0; at < steps.size(); ++at) {
       const Step &step = steps[at];
       const MetalBuffer &residual = step.hidden[postNormed ? 0 : layer & 1],
                         &output = step.hidden[postNormed ? 0 : (layer & 1) ^ 1];
       const std::optional<PostNorm> postNorm =
           postNormed ? std::optional<PostNorm>{{model.postNorms[layer], step.hidden[1]}} : std::nullopt;
-      if (splits) {
-        split->join(graph, at);
+      if (splits) split->join(graph, at);
+      if (splitsLayer) {
         split->add(graph, layer, step.ffn, residual, output, step.rows, postNorm ? &*postNorm : nullptr);
       } else if (!postNorm) {
         linear.addSwiGlu(graph, model.layers[layer], step.ffn, residual, output, step.rows);
@@ -562,7 +585,7 @@ Forward forward(MetalBackend &backend, const Linear &linear, const Model &model,
   result.milliseconds = millisecondsSince(start);
   result.usable = !split || split->finish(timing);
   result.float32 = postNormed;
-  const uint16_t *bits = contents<uint16_t>(hidden[postNormed ? 0 : kLayers & 1]);
+  const uint16_t *bits = contents<uint16_t>(hidden[postNormed ? 0 : layerCount & 1]);
   result.bits.assign(bits, bits + uint64_t{rows} * model.hidden * (postNormed ? 2 : 1));
   return result;
 }
@@ -1100,8 +1123,10 @@ void programAndInFlight(MetalBackend &backend, const Linear &linear, const Model
       AneFfn::programRows({0, kAneUnits})[0].size() || AneFfn::programRows({kAneUnits, kAneUnits}) != both)
     fail("a split's program holds other functions than those of its shares");
   if (!AneFfn::fits(64, Steps::Two) || AneFfn::fits(65, Steps::Two) || !AneFfn::fits(128, Steps::One) ||
-      AneFfn::fits(129, Steps::One) || AneFfn::fits(0, Steps::One))
-    fail("the evaluations in flight bound commands other than those of (layers - 1) * steps <= 127");
+      AneFfn::fits(129, Steps::One) || AneFfn::fits(0, Steps::One) || !AneFfn::fits(63, Steps::Two, false) ||
+      AneFfn::fits(64, Steps::Two, false) || !AneFfn::fits(127, Steps::One, false) ||
+      AneFfn::fits(128, Steps::One, false))
+    fail("the evaluations in flight bound commands other than those of eligible active layers * steps <= 127");
   const auto repeated = [&](uint32_t count) {
     std::vector<SwiGluProjections> layers;
     for (uint32_t layer = 0; layer < count; ++layer) layers.push_back(model.layers[layer % kLayers]);
@@ -1109,6 +1134,18 @@ void programAndInFlight(MetalBackend &backend, const Linear &linear, const Model
   };
   if (!AneFfn::unsupported(repeated(129)) || AneFfn::unsupported(repeated(128)))
     fail("a split of 129 layers was taken, or one of 128 refused");
+  Projection loraDown = *model.layers.front().down;
+  loraDown.lora.rank = GGUF_STAGED_STEP;
+  const SwiGluProjections updatedLast{model.layers.front().gate, model.layers.front().up, &loraDown};
+  auto withSkippedLast = [&](uint32_t eligibleCount) {
+    std::vector<SwiGluProjections> layers = repeated(eligibleCount);
+    layers.push_back(updatedLast);
+    return layers;
+  };
+  if (AneFfn::unsupported(withSkippedLast(127)) || !AneFfn::unsupported(withSkippedLast(128)))
+    fail("a selective split with an ineligible last layer did not bound one-step evaluations at 127");
+  test::rejects([&] { static_cast<void>(AneFfn(backend, linear, withSkippedLast(64), kShares, kBothRows, nullptr)); },
+                "in two steps", "a selective split of 64 eligible layers with an ineligible last layer took two steps");
   test::rejects([&] { static_cast<void>(AneFfn(backend, linear, repeated(65), kShares, kBothRows, nullptr)); },
                 "in two steps", "a split of 65 layers took commands of two steps");
   AneFfn split(backend, linear, repeated(128), {kAneUnits, 0}, kOneStep, nullptr);
@@ -1131,6 +1168,130 @@ void programAndInFlight(MetalBackend &backend, const Linear &linear, const Model
           "are the most the ANE holds in flight, and a command of 127 evaluations runs, one of 128 is refused");
 }
 
+void selective(MetalBackend &backend, const Linear &linear, const Model &base) {
+  constexpr uint32_t kRank = GGUF_STAGED_STEP;
+  std::normal_distribution<float> normal;
+  std::vector<uint16_t> aVals(uint64_t{kRank} * kIntermediate), bVals(uint64_t{kHidden} * kRank);
+  for (uint16_t &v : aVals) v = floatToBf16(normal(rng) * 0.2f);
+  for (uint16_t &v : bVals) v = floatToBf16(normal(rng) * 0.5f);
+  Projection loraDown = *base.layers[1].down;
+  loraDown.lora.rank = kRank;
+  loraDown.lora.slots = 1;
+  loraDown.lora.a = QuantizedSegment::rows(GGUF_FMT_BF16, kRank, kIntermediate, upload(backend, aVals));
+  loraDown.lora.segments = {{upload(backend, bVals), 0}};
+
+  std::vector<uint16_t> guA(uint64_t{kRank} * kHidden), guB(uint64_t{kIntermediate} * kRank);
+  for (uint16_t &v : guA) v = floatToBf16(normal(rng) * 0.2f);
+  for (uint16_t &v : guB) v = floatToBf16(normal(rng) * 0.5f);
+  Projection loraGate = *base.layers[0].gate, loraUp = *base.layers[1].up;
+  for (Projection *p : {&loraGate, &loraUp}) {
+    p->lora.rank = kRank;
+    p->lora.slots = 1;
+    p->lora.a = QuantizedSegment::rows(GGUF_FMT_BF16, kRank, kHidden, upload(backend, guA));
+    p->lora.segments = {{upload(backend, guB), 0}};
+  }
+
+  Chunk buffers = chunk(backend, AneFfn::kMaximumRows);
+  LinearScratchSize scratchSize = linear.scratchSize(loraDown.shape(), SPLASH_PREFILL_TOKEN_BUDGET);
+  scratchSize.include(linear.scratchSize(loraGate.shape(), SPLASH_PREFILL_TOKEN_BUDGET));
+  if (scratchSize.loraDown) buffers.ffn.scratch.loraDown = test::sharedBuffer(backend, scratchSize.loraDown);
+  if (scratchSize.loraRows) buffers.ffn.scratch.loraRows = test::sharedBuffer(backend, scratchSize.loraRows);
+  fillRows(buffers, AneFfn::kMaximumRows, [](uint64_t) { return 1.0f; });
+
+  Model mid{"selective middle LoRA", base.projections, {}, base.hidden, base.intermediate};
+  mid.projections.push_back(loraDown);
+  const Projection *updatedDown = &mid.projections.back();
+  mid.layers = {base.layers[0], {base.layers[1].gate, base.layers[1].up, updatedDown}, base.layers[1], base.layers[2]};
+
+  Model cleanMid = mid;
+  cleanMid.layers[1] = base.layers[1];
+
+  const auto splitMid = std::make_unique<AneFfn>(backend, linear, mid.layers, kShares, kBothRows, nullptr);
+  if (splitMid->eligibleLayerCount() != 3 || !splitMid->splitsLayer(0) || splitMid->splitsLayer(1) ||
+      !splitMid->splitsLayer(2) || !splitMid->splitsLayer(3) || splitMid->splitsLayer(4))
+    fail("selective middle: splitsLayer or eligibleLayerCount mismatch");
+  const uint64_t planned = AneFfn::plannedBytes(mid.layers, kShares), allocated = splitMid->allocatedBytes();
+  if (allocated > planned || planned - allocated >= 4 * kHostPageBytes)
+    fail("selective middle: allocated " + std::to_string(allocated) + " bytes, planned " + std::to_string(planned));
+
+  const double verifyErr = splitMid->verify(mid.layers, buffers.ffn, buffers.hidden);
+  std::cout << "  selective middle (3/4 layers): verified, " << 100.0 * verifyErr
+            << "% from the GPU alone on the Neural Engine's part\n";
+  if (splitMid->retired()) fail("selective middle: verify stopped the split: " + splitMid->reason());
+
+  for (const uint32_t rows : {700u, AneFfn::kMaximumRows}) {
+    const Forward expected = forward(backend, linear, mid, nullptr, buffers, rows);
+    const Forward withoutLora = forward(backend, linear, cleanMid, nullptr, buffers, rows);
+    const Forward got = forward(backend, linear, mid, splitMid.get(), buffers, rows);
+    const auto [error, finite] = difference(expected, got);
+    const auto [loraDelta, _] = difference(withoutLora, expected);
+    std::cout << "  selective middle, " << rows << " rows: " << 100.0 * error
+              << "% RMS from GPU alone (LoRA delta " << 100.0 * loraDelta << "%)\n";
+    if (!(loraDelta > 0.05)) fail("selective middle: LoRA update did not materially change the GPU output");
+    if (!got.usable || !finite || !(error <= kMaximumError))
+      fail("selective middle, " + std::to_string(rows) + " rows: " + std::to_string(100.0 * error) +
+           "% RMS from GPU alone" + (got.usable ? "" : ", unusable: " + splitMid->reason()));
+  }
+
+  {
+    CommandGraph graph;
+    static_cast<void>(splitMid->begin(AneFfn::Steps::One));
+    splitMid->add(graph, 0, buffers.ffn, buffers.hidden[0], buffers.hidden[1], AneFfn::kMinimumRows);
+    splitMid->join(graph);
+    const size_t before = graph.dispatches().size();
+    test::rejects([&] {
+      splitMid->add(graph, 1, buffers.ffn, buffers.hidden[1], buffers.hidden[0], AneFfn::kMinimumRows);
+    }, "ineligible layer", "selective: add() accepted an ineligible layer");
+    if (graph.dispatches().size() != before) fail("selective: refused add() encoded a dispatch");
+  }
+
+  const double skippedMs = ane_ffn::Measurement::skippedLayer(backend, linear, mid.layers, buffers.ffn, buffers.hidden);
+  const double noneMs = ane_ffn::Measurement::skippedLayer(backend, linear, base.layers, buffers.ffn, buffers.hidden);
+  if (!(skippedMs > 0.0) || noneMs != 0.0)
+    fail("selective: Measurement::skippedLayer returned " + std::to_string(skippedMs) + " / " + std::to_string(noneMs));
+
+  Model end{"selective last LoRA", mid.projections, {}, base.hidden, base.intermediate};
+  end.layers = {base.layers[0], base.layers[1], {base.layers[2].gate, base.layers[2].up, updatedDown}};
+  const auto splitEnd = std::make_unique<AneFfn>(backend, linear, end.layers, kShares, kBothRows, nullptr);
+  if (splitEnd->eligibleLayerCount() != 2 || !splitEnd->splitsLayer(0) || !splitEnd->splitsLayer(1) ||
+      splitEnd->splitsLayer(2))
+    fail("selective last: splitsLayer or eligibleLayerCount mismatch");
+  for (const uint32_t rows : {700u, AneFfn::kMaximumRows}) {
+    const Forward expected = forward(backend, linear, end, nullptr, buffers, rows);
+    const Forward got = forward(backend, linear, end, splitEnd.get(), buffers, rows);
+    const auto [error, finite] = difference(expected, got);
+    if (!got.usable || !finite || !(error <= kMaximumError))
+      fail("selective last, " + std::to_string(rows) + " rows: " + std::to_string(100.0 * error) +
+           "% RMS from GPU alone" + (got.usable ? "" : ", unusable: " + splitEnd->reason()));
+  }
+
+  // Leading consecutive skipped layers (layers 0 and 1 with gate/up LoRA) followed by eligible layers 2 and 3.
+  Model lead{"selective leading consecutive gate/up LoRA", mid.projections, {}, base.hidden, base.intermediate};
+  lead.projections.reserve(lead.projections.size() + 2);
+  lead.projections.push_back(loraGate);
+  lead.projections.push_back(loraUp);
+  const Projection *updatedGate = &lead.projections[lead.projections.size() - 2];
+  const Projection *updatedUp = &lead.projections[lead.projections.size() - 1];
+  lead.layers = {{updatedGate, base.layers[0].up, base.layers[0].down},
+                 {base.layers[1].gate, updatedUp, base.layers[1].down},
+                 base.layers[1],
+                 base.layers[2]};
+  const auto splitLead = std::make_unique<AneFfn>(backend, linear, lead.layers, kShares, kBothRows, nullptr);
+  if (splitLead->eligibleLayerCount() != 2 || splitLead->splitsLayer(0) || splitLead->splitsLayer(1) ||
+      !splitLead->splitsLayer(2) || !splitLead->splitsLayer(3))
+    fail("selective lead: splitsLayer or eligibleLayerCount mismatch");
+  for (const uint32_t rows : {700u, AneFfn::kMaximumRows}) {
+    const Forward expected = forward(backend, linear, lead, nullptr, buffers, rows);
+    const Forward got = forward(backend, linear, lead, splitLead.get(), buffers, rows);
+    const auto [error, finite] = difference(expected, got);
+    if (!got.usable || !finite || !(error <= kMaximumError))
+      fail("selective lead, " + std::to_string(rows) + " rows: " + std::to_string(100.0 * error) +
+           "% RMS from GPU alone" + (got.usable ? "" : ", unusable: " + splitLead->reason()));
+  }
+  section("selective: middle, last and leading consecutive gate/up/down FFN LoRA layers run on the GPU while remaining "
+          "layers split in one step and two");
+}
+
 void split(MetalBackend &backend) {
   const Linear linear(backend.capabilities(), Int8Activations::On, StepKind::Prefill);
   const Model mlx = mlxModel(backend), gguf = ggufModel(backend);
@@ -1141,6 +1302,7 @@ void split(MetalBackend &backend) {
   split(backend, linear, gguf, buffers);
   pipelined(backend, linear, mlx, buffers);
   pipelined(backend, linear, gguf, buffers);
+  selective(backend, linear, gguf);
   programAndInFlight(backend, linear, mlx, buffers);
   misbound(backend, mlx, buffers);
   refusals(backend, mlx, buffers);

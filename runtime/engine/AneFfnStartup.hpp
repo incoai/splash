@@ -41,10 +41,12 @@ struct AneFfnModel final {
   std::string unsupported;
   // Why this Mac cannot run the split; none when it can.
   std::function<std::optional<std::string>()> unavailable;
-  uint32_t units = 0, layers = 0;
+  uint32_t units = 0, layers = 0, eligibleLayers = 0;
+  bool lastLayerEligible = true;
   std::function<uint64_t(uint32_t aneUnits)> plannedBytes;
   std::function<ops::ane_ffn::Timings(uint32_t most)> time;
   std::function<ops::ane_ffn::Timing(uint32_t aneUnits)> timeAt;
+  std::function<double()> skippedFfnLayerMs;
   std::function<AneFfnPrepared(ops::AneFfn::Shares shares, ops::AneFfn::Rows rows, bool timeChunks)> prepare;
   // This Mac's calibration of the split within `maxAneUnits` units; remember() is true once it is kept.
   std::function<std::optional<ops::ane_ffn::Calibration>(uint32_t maxAneUnits)> recall;

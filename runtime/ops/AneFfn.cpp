@@ -71,17 +71,27 @@ std::vector<uint32_t> segments(uint32_t channels) {
 
 } // namespace
 
+bool AneFfn::layerSupported(const SwiGluProjections &layer) noexcept {
+  return !layer.gate->lora && !layer.up->lora && !layer.down->lora;
+}
+
+std::vector<SwiGluProjections> AneFfn::eligibleLayers(std::span<const SwiGluProjections> layers) {
+  std::vector<SwiGluProjections> result;
+  result.reserve(layers.size());
+  for (const SwiGluProjections &layer : layers)
+    if (layerSupported(layer)) result.push_back(layer);
+  return result;
+}
+
 const char *AneFfn::unsupported(std::span<const SwiGluProjections> layers) {
   if (layers.empty()) return "ANE FFN split has no layers";
-  if (!fits(static_cast<uint32_t>(layers.size()), Steps::One))
-    return "ANE FFN split has more layers than the Neural Engine holds evaluations of in flight";
   const uint32_t hidden = layers.front().gate->inputSize, intermediate = layers.front().gate->outputSize;
   if (!rotateThreads(hidden)) return "ANE FFN split needs a hidden size ane_ffn_rotate takes";
   if (intermediate % kChannelUnit || intermediate < 2 * kChannelUnit)
     return "ANE FFN split needs two or more whole rotation blocks of intermediate channels";
+  uint32_t eligible = 0;
   for (const SwiGluProjections &layer : layers) {
     for (const Projection *projection : {layer.gate, layer.up, layer.down}) {
-      if (projection->lora) return "the ANE split does not apply FFN LoRA updates";
       if (!projection->takesPlaneViews())
         return "ANE FFN split needs unrotated quantized projections";
     }
@@ -89,7 +99,13 @@ const char *AneFfn::unsupported(std::span<const SwiGluProjections> layers) {
         layer.up->outputSize != intermediate || layer.up->inputSize != hidden || layer.down->outputSize != hidden ||
         layer.down->inputSize != intermediate)
       return "ANE FFN split layers differ in shape";
+    if (layerSupported(layer)) ++eligible;
   }
+  if (!eligible) return "the ANE split does not apply FFN LoRA updates";
+  if (layers.size() >= 2 && eligible < 2)
+    return "the ANE split needs at least two layers without FFN LoRA updates";
+  if (!fits(eligible, Steps::One, layerSupported(layers.back())))
+    return "ANE FFN split has more layers than the Neural Engine holds evaluations of in flight";
   return nullptr;
 }
 
@@ -111,11 +127,21 @@ uint32_t AneFfn::limitedUnits(uint32_t units) noexcept { return std::min(units -
 std::string AneFfn::calibrationKey(std::span<const SwiGluProjections> layers, const Linear &linear) {
   if (const char *reason = unsupported(layers)) throw std::invalid_argument(reason);
   std::string key = "ane-ffn calibration";
-  for (const SwiGluProjections &layer : layers)
+  uint32_t eligible = 0;
+  std::string mask;
+  mask.reserve(layers.size());
+  for (const SwiGluProjections &layer : layers) {
+    const bool ok = layerSupported(layer);
+    if (ok) ++eligible;
+    mask.push_back(ok ? '1' : '0');
     for (const Projection *projection : {layer.gate, layer.up, layer.down})
       key += " " + std::to_string(projection->outputSize) + "x" + std::to_string(projection->inputSize) + ":g" +
              std::to_string(projection->blocks().segments.front().kernelFormat());
-  return key + " int8-activations " + (linear.int8Activations() == Int8Activations::Off ? "off" : "on");
+  }
+  key += " int8-activations " + std::string(linear.int8Activations() == Int8Activations::Off ? "off" : "on");
+  if (eligible < layers.size())
+    key += " selective " + std::to_string(eligible) + "/" + std::to_string(layers.size()) + ":" + mask;
+  return key;
 }
 
 namespace {
@@ -205,7 +231,7 @@ AneFfn::Shape AneFfn::shapeOf(std::span<const SwiGluProjections> layers, uint32_
   Shape shape;
   shape.hidden = layers.front().gate->inputSize;
   shape.intermediate = layers.front().gate->outputSize;
-  shape.layers = static_cast<uint32_t>(layers.size());
+  shape.layers = static_cast<uint32_t>(eligibleLayers(layers).size());
   shape.gpu = gpuChannels(shape.intermediate, aneUnits);
   shape.ane = shape.intermediate - shape.gpu;
   shape.inputSegments = segments(shape.hidden);
@@ -478,8 +504,17 @@ AneFfn::AneFfn(metal::MetalBackend &backend, const Linear &linear, std::span<con
       stepRows_(functionRows[1].empty() ? kMaximumRows : functionRows[1].back()),
       rows_{shares.oneStep ? kMinimumRows : 0, shares.twoSteps ? kTwoStepRows : 0},
       steps_(shares.oneStep ? Steps::One : Steps::Two), handoff_(backend, kHandoffBound) {
-  if (shares.twoSteps && !fits(static_cast<uint32_t>(layers.size()), Steps::Two))
-    throw std::invalid_argument("ANE FFN split of " + std::to_string(layers.size()) +
+  compactLayer_.assign(layers.size(), kSkippedLayer);
+  std::vector<SwiGluProjections> active;
+  active.reserve(layers.size());
+  for (uint32_t index = 0; index < layers.size(); ++index) {
+    if (!layerSupported(layers[index])) continue;
+    compactLayer_[index] = static_cast<uint32_t>(active.size());
+    active.push_back(layers[index]);
+  }
+  lastLayerEligible_ = layerSupported(layers.back());
+  if (shares.twoSteps && !fits(static_cast<uint32_t>(active.size()), Steps::Two, lastLayerEligible_))
+    throw std::invalid_argument("ANE FFN split of " + std::to_string(active.size()) +
                                 " layers queues more evaluations in two steps than the Neural Engine holds in flight");
   const auto buffer = [&](uint64_t bytes, const char *label) {
     metal::MetalBuffer made = backend_.allocateBuffer(bytes, metal::BufferStorage::Shared, label);
@@ -496,7 +531,7 @@ AneFfn::AneFfn(metal::MetalBackend &backend, const Linear &linear, std::span<con
   *static_cast<uint32_t *>(memory_.status.contents()) = 0;
   if (memory_.zeros) std::memset(memory_.zeros.contents(), 0, memory_.zeros.sizeBytes());
 
-  for (const SwiGluProjections &source : layers) planes_.push_back({Planes(*source.gate), Planes(*source.up),
+  for (const SwiGluProjections &source : active) planes_.push_back({Planes(*source.gate), Planes(*source.up),
                                                                     Planes(*source.down)});
   std::string text = "program(1.3)\n{\n";
   std::array<std::vector<Input>, 2> inputs;
@@ -509,7 +544,7 @@ AneFfn::AneFfn(metal::MetalBackend &backend, const Linear &linear, std::span<con
     Share &share = shares_[kind].emplace();
     share.shape = shapeOf(layers, units);
     share.rowScales = buffer(rowScaleBytes(share.shape), "ane ffn row scales");
-    for (const SwiGluProjections &source : layers)
+    for (const SwiGluProjections &source : active)
       share.layers.push_back({source.gate->rows(backend_, {{0, share.shape.gpu}}),
                               source.up->rows(backend_, {{0, share.shape.gpu}}),
                               source.down->leadingInputs(share.shape.gpu)});
@@ -662,15 +697,18 @@ bool AneFfn::begin(Steps steps) {
 
 void AneFfn::add(metal::CommandGraph &graph, uint32_t layer, const PrefillFfnBuffers &ffn,
                  metal::MetalBuffer residual, metal::MetalBuffer output, uint32_t rows, const PostNorm *postNorm) {
+  if (layer >= compactLayer_.size() || compactLayer_[layer] == kSkippedLayer)
+    throw std::logic_error("ANE FFN split adds an ineligible layer");
+  const uint32_t compact = compactLayer_[layer];
   if ((postNorm != nullptr) != (end_ == End::PostNorm))
     throw std::logic_error(postNorm ? "ANE FFN split of FFNs that end on their residual given a post norm"
                                     : "ANE FFN split of FFNs that end in a post norm given none");
   if (!postNorm) {
-    encode(graph, layer, ffn, residual, output, rows, Parts::Both);
+    encode(graph, compact, ffn, residual, output, rows, Parts::Both);
     return;
   }
   if (!residual.sameView(output)) throw std::invalid_argument("ANE FFN post norm of a residual into other rows");
-  Join &join = encode(graph, layer, ffn, memory_.zeros, postNorm->rows, rows, Parts::Both);
+  Join &join = encode(graph, compact, ffn, memory_.zeros, postNorm->rows, rows, Parts::Both);
   join.residual = std::move(residual);
   join.postNorm = postNorm->weights;
 }
@@ -773,8 +811,11 @@ bool AneFfn::finish(const metal::CommandTiming &timing) {
     served_.milliseconds += milliseconds;
     const bool pipelined = committedEvaluations_ > committedLayers_;
     losing = breaker_.judge(committedRows_, committedLayers_, pipelined, milliseconds);
+    const uint32_t wholeLayers = static_cast<uint32_t>(compactLayer_.size()) -
+                                 (lastLayerEligible_ && committedLayers_ < planes_.size() ? 1u : 0u);
     command = {timing.bufferSeconds, std::chrono::duration<double>(ran->longest).count(),
-               breaker_.alone(committedRows_, committedLayers_, true).value_or(0.0) / 1000.0 / committedEvaluations_};
+               breaker_.alone(committedRows_, std::max(committedLayers_, wholeLayers), true).value_or(0.0) / 1000.0 /
+                   committedEvaluations_};
     std::ranges::sort(command.buffers);
   }
   const double median = 1000.0 * ane_ffn::median(command);
@@ -871,7 +912,8 @@ void AneFfn::fillNormalized(const metal::MetalBuffer &normalized) {
 
 double AneFfn::verify(std::span<const SwiGluProjections> layers, const PrefillFfnBuffers &ffn,
                       const std::array<metal::MetalBuffer, 2> &hidden) {
-  if (layers.size() != planes_.size() || layers.front().gate->outputSize != shape_.intermediate)
+  const std::vector<SwiGluProjections> active = eligibleLayers(layers);
+  if (active.size() != planes_.size() || active.empty() || active.front().gate->outputSize != shape_.intermediate)
     throw std::invalid_argument("ANE FFN split verified on other layers than its own");
   if (handoff_.retired()) throw std::runtime_error("ANE FFN split stopped (" + handoff_.reason() + ")");
   fillNormalized(ffn.normalized);
@@ -889,7 +931,7 @@ double AneFfn::verify(std::span<const SwiGluProjections> layers, const PrefillFf
     for (uint32_t layer = 0; layer < count; ++layer) {
       const metal::MetalBuffer &residual = hidden[layer & 1], &output = hidden[(layer & 1) ^ 1];
       if (way == Way::Gpu)
-        linear_.addSwiGlu(graph, layers[layer], ffn, residual, output, rows);
+        linear_.addSwiGlu(graph, active[layer], ffn, residual, output, rows);
       else {
         encode(graph, layer, ffn, residual, output, rows, way == Way::Split ? Parts::Both : Parts::Gpu);
         join(graph);

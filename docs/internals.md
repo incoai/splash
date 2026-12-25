@@ -2357,7 +2357,9 @@ them.
 For dense targets, Splash can split each layer's FFN by intermediate
 channel (`runtime/ops/AneFfn.cpp`). Startup calibration finds the shortest
 prompt chunk that benefits from the split. If a [LoRA adapter](#lora-updates)
-changes any FFN projection, the GPU runs the entire FFN instead.
+changes an FFN projection on a layer, the GPU runs that layer's entire FFN
+while the remaining layers still run split on the Neural Engine (as long as at
+least two layers are unchanged).
 
 When the split is active, the GPU runs the leading
 channels on its prefill kernels, its down projection reading a view of the
@@ -2385,8 +2387,10 @@ evaluations once it is submitted, one a layer of each step but the last
 layer's, whose rows are read and which runs on the GPU alone; the ANE's client
 holds at most 127 in flight for a program (its queue depth, macOS 26.5 and
 27.0) and would make the 128th wait 10 s and fail, so two steps take a model of
-at most 64 layers (Qwen3.8-27B's 64 queue 126) and one step one of at most 128
-(`AneFfn::fits`). The ANE's driver powers it off 6-12 s after its last work;
+at most 64 eligible layers (Qwen3.8-27B's 64 queue 126) and one step one of at
+most 128 (`AneFfn::fits`); when an FFN LoRA skips the physical last layer,
+last-layer row compaction no longer drops an ANE evaluation, tightening those
+bounds to 63 and 127 eligible layers. The ANE's driver powers it off 6-12 s after its last work;
 the next command's first evaluation then waits 56-91 ms in its enqueue while
 the ANE powers on and loads the program again, which the GPU's work up to its
 first wait overlaps: the first token after an idle came 26-94 ms sooner on

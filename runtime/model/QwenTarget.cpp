@@ -425,6 +425,10 @@ void QwenTarget::addPrefillMixer(PrefillStep &step, const QwenAttentionWeights &
              mixer.outputProjection, outputPlan);
 }
 
+bool QwenTarget::PrefillStep::splitsFfn(uint32_t layer) const noexcept {
+  return aneFfn && readRows.empty() && aneFfn->splitsLayer(layer);
+}
+
 void QwenTarget::addPrefillDenseFfn(PrefillStep &step, uint32_t index, const ops::NormWeights &norm,
                                     ops::SwiGluProjections ffn, metal::MetalBuffer residual,
                                     metal::MetalBuffer output) const {
@@ -434,8 +438,8 @@ void QwenTarget::addPrefillDenseFfn(PrefillStep &step, uint32_t index, const ops
   const ops::PrefillFfnBuffers buffers = b.ffn();
   const ops::PreparedInput normalized =
       ops::Normalization::addRms(step.graph, residual, norm, b.normalized, geometry_.hiddenSize, rows,
-                                 b.linearScratch, denseFfnInput(step, ffn));
-  if (step.splitsFfn()) {
+                                 b.linearScratch, denseFfnInput(step, index, ffn));
+  if (step.splitsFfn(index)) {
     step.aneFfn->add(step.graph, index, buffers, std::move(residual), std::move(output), rows);
     return;
   }
@@ -451,7 +455,7 @@ std::optional<ops::PreparedInput> QwenTarget::addPrefillPostNormedFfn(PrefillSte
   const ops::Linear &linear = this->linear(step);
   const uint32_t rows = step.outputRows(), width = geometry_.hiddenSize;
   const ops::PrefillFfnBuffers buffers = b.ffn();
-  if (step.splitsFfn()) {
+  if (step.splitsFfn(index)) {
     step.aneFfn->add(step.graph, index, buffers, stream, stream, rows, &postNorm);
     return std::nullopt;
   }
@@ -465,8 +469,8 @@ std::optional<ops::PreparedInput> QwenTarget::addPrefillPostNormedFfn(PrefillSte
   return std::nullopt;
 }
 
-ops::LinearInput QwenTarget::denseFfnInput(const PrefillStep &step, ops::SwiGluProjections ffn) const {
-  if (step.splitsFfn()) return ops::LinearInput::Plain;
+ops::LinearInput QwenTarget::denseFfnInput(const PrefillStep &step, uint32_t index, ops::SwiGluProjections ffn) const {
+  if (step.splitsFfn(index)) return ops::LinearInput::Plain;
   return linear(step).swiGluInput(ffn, step.outputRows(), step.rows);
 }
 

@@ -141,8 +141,10 @@ struct Fake {
   std::string unsupported;
   std::optional<std::string> unavailable;
   uint64_t unitBytes = 128 * kMiB;
-  uint32_t units = 34, layers = 64;
+  uint32_t units = 34, layers = 64, eligibleLayers = 0;
+  bool lastLayerEligible = true;
   double mixer = 2.0;
+  std::optional<double> skippedFfnLayerMs;
   std::function<Timings()> time = measured;
   // The full chunk at the units calibration first chooses.
   std::function<double(uint32_t)> timeAt = [](uint32_t) { return 15.5; };
@@ -185,6 +187,9 @@ struct Fake {
     };
     result.units = units;
     result.layers = layers;
+    result.eligibleLayers = eligibleLayers;
+    result.lastLayerEligible = lastLayerEligible;
+    if (skippedFfnLayerMs) result.skippedFfnLayerMs = [this] { return *skippedFfnLayerMs; };
     result.plannedBytes = [this](uint32_t aneUnits) { return bytes(aneUnits); };
     result.time = [this](uint32_t most) {
       ++timings;
@@ -1617,6 +1622,60 @@ void testSharesWithinTheLimitAreUnchanged() {
                                           " within, " + std::to_string(past) + " past");
 }
 
+void testSelectiveLayers() {
+  Fake fake;
+  fake.layers = 52;
+  fake.eligibleLayers = 45;
+  fake.lastLayerEligible = true;
+  fake.time = pipelined;
+  fake.mixer = 10.0;
+  fake.skippedFfnLayerMs = 30.0;
+  const double truePrefill = 45 * (20.0 + 10.0) + 7 * (30.0 + 10.0);
+  const Started started = start(fake);
+  const Finished finished = finish(fake, started, truePrefill);
+  require(finished.finished.outcome.kind == Kind::Split && fake.remembered &&
+              near(fake.remembered->mixer, 10.0) &&
+              has(finished.log, "across 45/52 layers:"),
+          "selective calibration did not subtract skipped-layer LoRA cost or log eligible/total layers: " +
+              std::to_string(fake.remembered ? fake.remembered->mixer : -1.0) + " " + finished.log);
+  const Started againStart = start(fake);
+  const Finished againFinish = finish(fake, againStart, truePrefill);
+  require(againFinish.finished.outcome.kind == Kind::Split && fake.timings == 1 &&
+              has(againFinish.log, "across 45/52 layers,"),
+          "remembered selective split did not reuse calibration or log eligible/total layers: " + againFinish.log);
+  const Started given = start(fake, {.given = AneFfnSetting::Given{0.2}});
+  require(given.start.outcome.kind == Kind::Split && has(given.log, "across 45/52 layers,"),
+          "given selective split did not log eligible/total layers: " + given.log);
+
+  const auto makeBound = [](uint32_t layers, uint32_t eligible, bool lastEligible) {
+    Fake f;
+    f.layers = layers;
+    f.eligibleLayers = eligible;
+    f.lastLayerEligible = lastEligible;
+    f.time = pipelined;
+    f.mixer = 10.0;
+    return f;
+  };
+  Fake tooMany = makeBound(65, 64, false);
+  const Ran ranTooMany = run(tooMany);
+  require(ranTooMany.outcome().kind == Kind::Split && tooMany.remembered && !tooMany.remembered->twoStepUnits &&
+              !has(ranTooMany.log, "two steps") && has(ranTooMany.log, "across 64/65 layers:"),
+          "64 eligible layers with ineligible last layer unexpectedly enabled two steps: " + ranTooMany.log);
+
+  Fake fitsLastIneligible = makeBound(64, 63, false);
+  const Ran ranFits = run(fitsLastIneligible);
+  require(ranFits.outcome().kind == Kind::Split && fitsLastIneligible.remembered &&
+              fitsLastIneligible.remembered->twoStepUnits > 0 && has(ranFits.log, "two steps") &&
+              has(ranFits.log, "across 63/64 layers:"),
+          "63 eligible layers with ineligible last layer did not enable two steps: " + ranFits.log);
+
+  Fake fitsLastEligible = makeBound(65, 64, true);
+  const Ran ranEligibleLast = run(fitsLastEligible);
+  require(ranEligibleLast.outcome().kind == Kind::Split && fitsLastEligible.remembered &&
+              fitsLastEligible.remembered->twoStepUnits > 0 && has(ranEligibleLast.log, "two steps"),
+          "64 eligible layers with eligible last layer did not enable two steps: " + ranEligibleLast.log);
+}
+
 } // namespace
 
 int main() {
@@ -1655,6 +1714,7 @@ int main() {
     testARefitPastTheLimitTakesTheUnitsWithin();
     testAGivenSharePastTheLimitTakesTheUnitsWithin();
     testSharesWithinTheLimitAreUnchanged();
+    testSelectiveLayers();
     std::cout << "ane ffn startup tests passed\n";
     return EXIT_SUCCESS;
   } catch (const std::exception &error) {

@@ -65,7 +65,7 @@ void MuseGlimmerTarget::addPrefillLayer(PrefillStep &step, uint32_t index) const
   const metal::MetalBuffer output = addReadResidual(step, stream, b.hidden[1]);
   const ops::PreparedInput ffnInput = ops::Normalization::addRmsResidualRms(
       step.graph, sublayerOutput, layer.attentionPostNorm, output, layer.ffnNorm, b.normalized, width,
-      step.outputRows(), b.linearScratch, denseFfnInput(step, layer.ffn.projections()));
+      step.outputRows(), b.linearScratch, denseFfnInput(step, index, layer.ffn.projections()));
   ops::PostNorm ffnPostNorm{layer.ffnPostNorm, sublayerOutput};
   if (index + 1 < geometry_.layers)
     ffnPostNorm.next = ops::NextNorm{

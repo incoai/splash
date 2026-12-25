@@ -112,7 +112,8 @@ std::string secondsSince(AwakeClock::time_point started) {
 
 // "at share ... (how in seconds)".
 std::string splitReason(const AneFfnPrepared &prepared, ops::AneFfn::Shares shares, ops::AneFfn::Rows rows,
-                        uint32_t units, bool given, const std::string &timed, const std::string &how) {
+                        uint32_t units, bool given, const std::string &timed, const std::string &how,
+                        uint32_t eligibleLayers = 0, uint32_t totalLayers = 0) {
   std::ostringstream reason;
   reason << std::fixed << std::setprecision(2) << "at " << (given ? "the given share " : "share ");
   if (rows.oneStep)
@@ -120,6 +121,8 @@ std::string splitReason(const AneFfnPrepared &prepared, ops::AneFfn::Shares shar
   if (rows.oneStep && rows.twoSteps) reason << " and ";
   if (rows.twoSteps)
     reason << static_cast<double>(shares.twoSteps) / units << " in two steps from " << rows.twoSteps << " rows";
+  if (eligibleLayers && eligibleLayers < totalLayers)
+    reason << " across " << eligibleLayers << "/" << totalLayers << " layers";
   reason << timed << ", " << fixed(100.0 * prepared.error) << "% from the GPU alone on the Neural Engine's part ("
          << how << ")";
   return reason.str();
@@ -177,7 +180,8 @@ AneFfnStart decide(const AneFfnModel &model, const AneFfnSetting &setting, Reque
   const std::optional<uint32_t> given =
       setting.given ? std::optional(ane_ffn::nearestUnits(setting.given->share, model.units)) : std::nullopt;
   // Whether a command of two steps queues no more evaluations than the Neural Engine holds in flight.
-  const bool twoSteps = ops::AneFfn::fits(model.layers, ops::AneFfn::Steps::Two);
+  const uint32_t splitLayers = model.eligibleLayers ? model.eligibleLayers : model.layers;
+  const bool twoSteps = ops::AneFfn::fits(splitLayers, ops::AneFfn::Steps::Two, model.lastLayerEligible);
   if (setting.given && (setting.given->minimumRows < ops::AneFfn::kMinimumRows ||
                         setting.given->minimumRows >= (twoSteps ? ops::AneFfn::kTwoStepRows : ops::AneFfn::kMaximumRows + 1)))
     throw std::invalid_argument("ANE FFN split has no function of " + std::to_string(setting.given->minimumRows) +
@@ -236,7 +240,7 @@ AneFfnStart decide(const AneFfnModel &model, const AneFfnSetting &setting, Reque
       return gpuAlone(Kind::Unavailable, *reason, contextWith(*given));
     AneFfnStart start = planned(*given, Kind::Split,
                                 splitReason(prepared, shares(), rows, model.units, true, "",
-                                            "set up in " + secondsSince(started)));
+                                            "set up in " + secondsSince(started), model.eligibleLayers, model.layers));
     start.split = std::move(prepared.split);
     return start;
   }
@@ -302,15 +306,22 @@ AneFfnFinished finishAneFfn(const AneFfnModel &model, const AneFfnStart &start, 
   const auto serve = [&](AneFfnPrepared prepared, const Calibration &record, const std::string &timed,
                          const std::string &how) {
     std::string reason = splitReason(prepared, sharesOf(record), rowsOf(record), model.units, false, timed,
-                                     how + " in " + secondsSince(started));
+                                     how + " in " + secondsSince(started), model.eligibleLayers, model.layers);
     return finished(Kind::Split, std::move(reason), std::move(prepared.split));
   };
   bool refusal = false;
   const auto failure = [&](const std::function<void()> &step) { return failed(model, cancelled, step, refusal); };
   try {
     // The rest of the prefill's layer of a full chunk on the GPU alone, beside its FFN layer.
+    const uint32_t splitLayers = model.eligibleLayers ? model.eligibleLayers : model.layers;
+    const uint32_t skippedCount = model.layers > splitLayers ? model.layers - splitLayers : 0;
+    std::optional<double> skippedLayerMs;
     const auto mixerBeside = [&](double gpuAlone) {
-      return std::max(0.0, prefillMilliseconds / model.layers - gpuAlone);
+      if (!skippedCount || !model.skippedFfnLayerMs)
+        return std::max(0.0, prefillMilliseconds / model.layers - gpuAlone);
+      if (!skippedLayerMs) skippedLayerMs = model.skippedFfnLayerMs();
+      const double eff = std::max(0.0, prefillMilliseconds - skippedCount * std::max(0.0, *skippedLayerMs - gpuAlone));
+      return std::max(0.0, eff / model.layers - gpuAlone);
     };
     // A calibration taken on a busier Mac than this one is now does not serve.
     if (calibration && calibration->aneUnits) {
@@ -349,7 +360,7 @@ AneFfnFinished finishAneFfn(const AneFfnModel &model, const AneFfnStart &start, 
     const std::optional<uint32_t> first = choice(fitted, timings.gpuAlone);
     // Two steps overlap one half's evaluation with the other's mixer, so they compare with a whole layer.
     const ane_ffn::Model pipelined = ane_ffn::twoSteps(fitted, timings);
-    const std::optional<uint32_t> two = ops::AneFfn::fits(model.layers, ops::AneFfn::Steps::Two)
+    const std::optional<uint32_t> two = ops::AneFfn::fits(splitLayers, ops::AneFfn::Steps::Two, model.lastLayerEligible)
                                             ? choice(pipelined, timings.gpuAlone + timings.mixer)
                                             : std::nullopt;
     if (!first && !two)
