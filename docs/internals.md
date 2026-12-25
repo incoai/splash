@@ -1681,7 +1681,8 @@ pipelines take their epilogue, or the logits' fp32 rows, as a function constant
 (`GGUF_CONSTANT_DECODE_EPILOGUE`), so that the library holds each tile once. Gate and up run in one pass as
 `gguf_column_gate_up` and, PQ2_0's, `gguf_decode_int8_pq20_m16_gate_up`, the experts' as
 `moe_expert_gguf_m<rows>_gate_up`, with their down pass `moe_expert_gguf_m<rows>_down`, and on the
-matrix tile as `moe_expert_gguf_matrix_*`. The fused projections run `gguf_column_fused`,
+matrix tile as `moe_expert_gguf_matrix_*`. The fused projections run `gguf_column_fused` (beside
+F32 or BF16 projections of the same rows, `gguf_column_fused_float_<w>_<t>`: `Linear::addColumnFloats`),
 `gguf_matrix_fused_<m16|m32|m48|w32>`, `gguf_decode_fused_s<simdgroups>` or `gguf_decode_sg_fused_l<lanes>`
 by their tile, and on the prefill tile one `gguf_prefill_fused` for several formats, or one
 `gguf_prefill_<format>_a` a format on Apple9 and where one of them shares its stage (on the

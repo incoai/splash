@@ -310,6 +310,13 @@ struct GgufFloatParams {
 };
 static_assert(sizeof(GgufFloatParams) == 36, "GGUF float parameters are 36 bytes on both sides");
 
+// The column tile's segments, then the float projections' column tiles, in one grid. rows_first is 0.
+struct GgufColumnFloatParams {
+  GgufColumnFusedParams column;
+  GgufFloatParams floats;
+};
+static_assert(sizeof(GgufColumnFloatParams) == 88, "GGUF column float parameters are 88 bytes on both sides");
+
 // Int8 storage of a rotated input: int8 rows [rows][width], then fp32 scales [rows][width / GGUF_ROTATION_BLOCK].
 // Input k of row r is int8 * scale[r][k / GGUF_ROTATION_BLOCK].
 struct GgufRotationInt8Params {

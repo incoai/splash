@@ -251,6 +251,27 @@ void Inkling2LoopTarget::addGates(const PrefillStep &step, uint32_t application,
                         operators_.messageGate(inputs[0].weights.down.formatId, count, step.rows));
 }
 
+bool Inkling2LoopTarget::addTapped(PrefillStep &step, const metal::MetalBuffer &input,
+                                   const ops::Projection &projection, const metal::MetalBuffer &output,
+                                   std::span<const ops::Projection *const> taps,
+                                   std::span<const metal::MetalBuffer> tapOutputs) const {
+  const ops::Linear &linear = this->linear(step);
+  std::array<ops::FloatProjection, 2> floats{};
+  if (taps.empty() || taps.size() > floats.size() || taps.size() != tapOutputs.size()) return false;
+  for (size_t i = 0; i < taps.size(); ++i) {
+    const ops::Projection &p = *taps[i];
+    const std::vector<ops::QuantizedSegment> &segments = p.blocks().segments;
+    if (segments.size() != 1 || !segments.front().isFloat() || p.rotation || p.lora ||
+        p.destination != taps[0]->destination)
+      return false;
+    floats[i] = {&segments.front(), tapOutputs[i], p.outputSize, 0,
+                 linear.floatPlan(step.rows, segments.front())};
+  }
+  return linear.addColumnFloats(step.graph, {.input = input, .output = output, .scratch = step.buffers.linearScratch},
+                                projection, linear.plan(projection, step.rows), std::span(floats).first(taps.size()),
+                                taps[0]->destination);
+}
+
 // A decode step projects one row's keys and values side by side (keyValueProjection), each the bits of its own.
 void Inkling2LoopTarget::addAttention(PrefillStep &step, uint32_t application,
                                       const std::array<metal::MetalBuffer, 3> &inputs) const {
@@ -265,25 +286,37 @@ void Inkling2LoopTarget::addAttention(PrefillStep &step, uint32_t application,
   ops::ShortConvBuffers keys{.input = s.keys, .taps = mixer.keyConvolution, .output = s.convolvedKeys};
   ops::ShortConvBuffers values{.input = s.values, .taps = mixer.valueConvolution, .output = s.convolvedValues};
   const std::optional<ops::Projection> &keyValues = keyValues_[weightLayer];
+  const Inkling2LoopFullInputs *taps =
+      full ? &std::get<Inkling2LoopFullInputs>(weights_.layers[weightLayer].inputs) : nullptr;
+  bool keyTapped = false, valueTapped = false;
   // A prompt chunk's scratch holds no rows of the pair.
   if (step.decode && keyValues && inputs[1].sameView(inputs[2])) {
-    linear.addProjection(step.graph, inputs[1], *keyValues, s.keyValues, rows, b.linearScratch);
+    if (taps)
+      keyTapped = valueTapped = addTapped(step, inputs[1], *keyValues, s.keyValues,
+                                          std::array{&taps->keyTaps, &taps->valueTaps},
+                                          std::array{s.keyTaps, s.valueTaps});
+    if (!keyTapped) linear.addProjection(step.graph, inputs[1], *keyValues, s.keyValues, rows, b.linearScratch);
     keys.input = values.input = s.keyValues;
     keys.inputStride = values.inputStride = 2 * kvWidth;
     values.inputColumn = kvWidth;
   } else {
-    linear.addProjection(step.graph, inputs[1], mixer.key, s.keys, rows, b.linearScratch);
-    linear.addProjection(step.graph, inputs[2], mixer.value, s.values, rows, b.linearScratch);
+    if (taps) {
+      keyTapped = addTapped(step, inputs[1], mixer.key, s.keys, std::array{&taps->keyTaps}, std::array{s.keyTaps});
+      valueTapped =
+          addTapped(step, inputs[2], mixer.value, s.values, std::array{&taps->valueTaps}, std::array{s.valueTaps});
+    }
+    if (!keyTapped) linear.addProjection(step.graph, inputs[1], mixer.key, s.keys, rows, b.linearScratch);
+    if (!valueTapped) linear.addProjection(step.graph, inputs[2], mixer.value, s.values, rows, b.linearScratch);
   }
   const ops::ShortConvShape kv{.channels = kvWidth, .dynamicHeads = full ? geometry_.attentionKvHeads : 0};
-  if (full) {
-    const auto &taps = std::get<Inkling2LoopFullInputs>(weights_.layers[weightLayer].inputs);
-    linear.addProjection(step.graph, inputs[1], taps.keyTaps, s.keyTaps, rows, b.linearScratch);
-    linear.addProjection(step.graph, inputs[2], taps.valueTaps, s.valueTaps, rows, b.linearScratch);
+  if (taps) {
+    if (!keyTapped) linear.addProjection(step.graph, inputs[1], taps->keyTaps, s.keyTaps, rows, b.linearScratch);
+    if (!valueTapped)
+      linear.addProjection(step.graph, inputs[2], taps->valueTaps, s.valueTaps, rows, b.linearScratch);
     keys.dynamicTaps = s.keyTaps;
     values.dynamicTaps = s.valueTaps;
     // The taps projections' rows are whole tiles wide.
-    keys.dynamicStride = values.dynamicStride = taps.keyTaps.outputSize;
+    keys.dynamicStride = values.dynamicStride = taps->keyTaps.outputSize;
   }
   ops::ShortConvolution::addConvolutionPair(
       step.graph, std::array<ops::ShortConvBuffers, 2>{keys, values}, kv,

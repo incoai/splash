@@ -74,6 +74,10 @@ private:
   [[nodiscard]] std::array<metal::MetalBuffer, 3> addMixerInputs(PrefillStep &step, uint32_t application,
                                                                 metal::MetalBuffer input) const;
   void addAttention(PrefillStep &step, uint32_t application, const std::array<metal::MetalBuffer, 3> &inputs) const;
+  // `projection` and the taps projections of the same rows in one dispatch, or false where none takes them.
+  bool addTapped(PrefillStep &step, const metal::MetalBuffer &input, const ops::Projection &projection,
+                 const metal::MetalBuffer &output, std::span<const ops::Projection *const> taps,
+                 std::span<const metal::MetalBuffer> tapOutputs) const;
   // `message` 0 to 3 is q, k, v, FFN; reads the fp32 mix rows of query `input`.
   struct Gate final {
     uint32_t message = 0;

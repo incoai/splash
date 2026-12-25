@@ -354,12 +354,21 @@ PreparedInput Linear::addGguf(metal::CommandGraph &graph, const LinearBuffers &b
   const std::vector<QuantizedSegment> &segments = p.blocks().segments;
   if (std::any_of(segments.begin(), segments.end(), [](const QuantizedSegment &s) { return s.isFloat(); })) {
     // The quantized segments, which precede the float ones, run the plan's tiles.
-    addGgufFloatSegments(graph, b, p, plan);
     BlockWeights weights{segments};
     std::erase_if(weights.segments, [](const QuantizedSegment &s) { return s.isFloat(); });
-    if (weights.segments.empty()) return b.prepared;
+    if (weights.segments.empty()) {
+      addGgufFloatSegments(graph, b, p, plan);
+      return b.prepared;
+    }
     Projection quantized(p.outputSize, p.inputSize, std::move(weights));
     quantized.rotation = p.rotation;
+    if (!gate && plan.configuration().tile == LinearTile::GgufColumn) {
+      std::vector<FloatProjection> floats;
+      for (const QuantizedSegment &s : segments)
+        if (s.isFloat()) floats.push_back({&s, b.output, w.matrix.outputSize, s.columnOffset, floatPlan(w.rows, s)});
+      if (addColumnFloats(graph, b, quantized, plan, floats, plan.destination())) return b.prepared;
+    }
+    addGgufFloatSegments(graph, b, p, plan);
     return addGguf(graph, b, quantized, plan, gate);
   }
   if (trellis) {
@@ -868,6 +877,64 @@ void Linear::addGgufMatrix(metal::CommandGraph &graph, const LinearBuffers &b, c
   }
   for (const QuantizedSegment &s : segments)
     tensor(s, epilogueSuffix(w.epilogue), b.output, epilogueInput(b, w.epilogue));
+}
+
+// The float projections' tiles follow the segments' in the grid and run in partition 0 alone.
+bool Linear::addColumnFloats(metal::CommandGraph &graph, const LinearBuffers &b, const Projection &p,
+                             const LinearPlan &plan, std::span<const FloatProjection> floats, FloatOutput type) const {
+  const LinearWorkload w = plan.workload();
+  const LinearConfig &config = plan.configuration();
+  const uint32_t k = w.matrix.inputSize;
+  const std::vector<QuantizedSegment> &segments = p.blocks().segments;
+  if (floats.empty() || floats.size() > GGUF_FLOAT_PROJECTIONS || p.rotation || p.lora || p.planeInputs() ||
+      config.tile != LinearTile::GgufColumn || w.epilogue != LinearEpilogue::None ||
+      plan.destination() != FloatOutput::BFloat16 || segments.empty() || segments.size() > kFusedSegments ||
+      std::any_of(segments.begin(), segments.end(), [](const QuantizedSegment &s) { return s.isFloat(); }))
+    return false;
+  for (const FloatProjection &f : floats) {
+    const QuantizedSegment *s = f.weights;
+    if (!s || !s->isFloat() || s->quantizedRows() || s->formatId != floats.front().weights->formatId ||
+        f.plan.tile != FloatTile::Simdgroup || s->inputSize != k || !s->outputSize ||
+        s->outputSize % GGUF_FLOAT_COLUMNS || f.outOffset + uint64_t{s->outputSize} > f.outStride)
+      return false;
+  }
+  const QuantizedSegment &lead = *floats.front().weights;
+  requireSegments(p, w.matrix);
+  requireBytes(b.input, uint64_t{w.rows} * k * 2, "projection input");
+  requireBytes(b.output, uint64_t{w.rows} * w.matrix.outputSize * 2, "projection output");
+  const LinearScratchSize scratch = plan.scratchSize();
+  requireBytes(b.scratch.partials, scratch.partials, "projection partials");
+  requireBytes(b.scratch.counters, scratch.counters, "projection counters");
+  for (const FloatProjection &f : floats) {
+    requireBytes(f.weights->plane0, uint64_t{f.weights->outputSize} * QuantizedSegment::rowBytes(f.weights->formatId, k),
+                 "float projection weight");
+    requireBytes(f.output, rowBytes(w.rows, f.outStride, uint64_t{f.outOffset} + f.weights->outputSize, elementBytes(type)),
+                 "float projection output");
+  }
+  const auto [partials, counters] = splitScratch(b, config.splits);
+  const SegmentOrder order = heaviestFirst(segments);
+  metal::BufferList bindings{b.input};
+  GgufColumnFloatParams params{
+      fusedSegments(GgufColumnFusedParams{w.rows, k, w.matrix.outputSize, {0, 0, 0}, {0, 0, 0}, {0, 0, 0}, config.splits},
+                    plan, order, bindings),
+      {w.rows, k, {}, {}, {}, 0}};
+  bindings.insert(bindings.end(), {b.output, partials, counters});
+  uint32_t tiles = 0;
+  for (uint32_t slot = 0; slot < GGUF_FLOAT_PROJECTIONS; ++slot) {
+    const FloatProjection &f = floats[std::min<size_t>(slot, floats.size() - 1)];
+    bindings.insert(bindings.end(), {f.weights->plane0, f.output});
+    if (slot >= floats.size()) continue;
+    params.floats.output_size[slot] = f.weights->outputSize;
+    params.floats.out_stride[slot] = f.outStride;
+    params.floats.out_offset[slot] = f.outOffset;
+    tiles += f.weights->outputSize / GGUF_FLOAT_COLUMNS;
+  }
+  graph.add(std::string("gguf_column_fused_float_") + lead.name() + "_" +
+                (type == FloatOutput::Float32 ? "f32" : "bf16"),
+            std::move(bindings), params, {segmentColumns(p) / GGUF_COLUMN_COLUMNS + tiles, config.splits, 1},
+            {GGUF_COLUMN_THREADS, 1, 1});
+  specializeFormats(graph, order);
+  return true;
 }
 
 void Linear::addRankedHead(metal::CommandGraph &graph, const LinearBuffers &b, const Projection &head, uint32_t rows,

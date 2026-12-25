@@ -3,6 +3,7 @@
 #pragma clang fp reassociate(off)
 #include "metal/abi/Gguf.h"
 #include "metal/kernels/common/gguf_column_tile.h"
+#include "metal/kernels/common/gguf_float_tile.h"
 #include "metal/kernels/common/gguf_segments.h"
 #include "metal/kernels/common/gguf_tile.h"
 #include "metal/kernels/common/split_reduce.h"
@@ -185,6 +186,43 @@ kernel void gguf_column_fused(device const bfloat *input [[buffer(0)]], GGUF_SEG
                                               counters, segment, local, group.y, sg, lane, shared);
 }
 #undef GGUF_COLUMN_PLAIN
+// The same with float projections of the input beside the segments (ops::Linear::addColumnFloats): their 8-column tiles
+// follow the segments' in the grid and run in partition 0. Every output is its own kernel's bit for bit.
+static_assert(GGUF_COLUMN_THREADS == 32 * GGUF_FLOAT_SPLITS, "the column and float tiles take one threadgroup size");
+static_assert(GGUF_COLUMN_ROWS <= 8, "the column tile's rows fit one float fragment");
+namespace gguf_column {
+union FloatShared {
+  Shared<false> column;
+  float2 parts[GGUF_FLOAT_SPLITS * 32];  // of one 8-row fragment
+};
+} // namespace gguf_column
+
+// A float slot past the last binds the last's buffers again and takes no tiles.
+#define GGUF_COLUMN_FUSED_FLOAT(Name, W, T)                                                                      \
+  kernel void Name(device const bfloat *input [[buffer(0)]], GGUF_SEGMENTS, device bfloat *output [[buffer(10)]], \
+                   GGUF_COLUMN_SPLIT_ARGS(11), device const uchar *fw0 [[buffer(13)]], device T *fo0 [[buffer(14)]], \
+                   device const uchar *fw1 [[buffer(15)]], device T *fo1 [[buffer(16)]],                         \
+                   constant GgufColumnFloatParams &both [[buffer(17)]], GGUF_COLUMN_THREAD_ARGS) {                \
+    threadgroup gguf_column::FloatShared shared;                                                                 \
+    constant GgufColumnFusedParams &p = both.column;                                                             \
+    const uint tiles = (p.cols[0] + p.cols[1] + p.cols[2]) / GGUF_COLUMN_COLUMNS;                                \
+    if (group.x >= tiles) {                                                                                      \
+      if (group.y) return;                                                                                       \
+      gguf_float::project<W, T, 1>(                                                                              \
+          input, float_projection(both.floats, group.x - tiles, GGUF_FLOAT_COLUMNS, fw0, fo0, fw1, fo1),         \
+          both.floats, 0, sg, lane, shared.parts);                                                               \
+      return;                                                                                                    \
+    }                                                                                                            \
+    GGUF_SEGMENT_OF(group.x, p.cols, GGUF_COLUMN_COLUMNS);                                                       \
+    const GgufColumnParams segment{p.rows, p.input_size, p.out_stride, p.offset[s], p.fmt[s], p.splits};         \
+    gguf_column::project<EpNone, false, bfloat>(input, {w0, w1, meta}, {w0, w1, meta}, input, output, partials,  \
+                                                counters, segment, local, group.y, sg, lane, shared.column);     \
+  }
+GGUF_COLUMN_FUSED_FLOAT(gguf_column_fused_float_f32_bf16, float, bfloat)
+GGUF_COLUMN_FUSED_FLOAT(gguf_column_fused_float_f32_f32, float, float)
+GGUF_COLUMN_FUSED_FLOAT(gguf_column_fused_float_bf16_bf16, bfloat, bfloat)
+GGUF_COLUMN_FUSED_FLOAT(gguf_column_fused_float_bf16_f32, bfloat, float)
+#undef GGUF_COLUMN_FUSED_FLOAT
 #undef GGUF_COLUMN_THREAD_ARGS
 #undef GGUF_COLUMN_SPLIT_ARGS
 #undef GGUF_COLUMN_ARGS

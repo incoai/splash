@@ -405,6 +405,11 @@ public:
   void addResidualProjection(metal::CommandGraph &graph, metal::MetalBuffer input, const Projection &projection,
                              metal::MetalBuffer residual, metal::MetalBuffer output, uint32_t rows,
                              LinearScratch scratch, uint32_t chunkRows = 0) const;
+  // The projection and one or two float projections of its input in one dispatch, each the bits of its own. Returns
+  // false and adds nothing unless the plan runs the column tile plain into bf16 and the floats, F32 or BF16 rows of one
+  // type, run the simdgroup tile.
+  bool addColumnFloats(metal::CommandGraph &graph, const LinearBuffers &buffers, const Projection &projection,
+                       const LinearPlan &plan, std::span<const FloatProjection> floats, FloatOutput type) const;
   // intermediate = silu(gate x) * up x. `normalized` describes how the producer wrote the input of the first plan.
   void addGateUp(metal::CommandGraph &graph, const SwiGluProjections &ffn, const PrefillFfnBuffers &buffers,
                  uint32_t rows, uint32_t chunkRows = 0, PreparedInput normalized = {}) const;
