@@ -6,6 +6,7 @@
 #include "ops/BufferExtent.hpp"
 #include "ops/KernelSelection.hpp"
 #include "ops/Lora.hpp"
+#include "ops/MlxLora.hpp"
 
 #include <algorithm>
 #include <array>
@@ -71,12 +72,21 @@ std::optional<Projection> Projection::sideBySide(std::span<const Projection *con
   const QuantizedSegment &lead = first.blocks().segments.front();
   BlockWeights weights;
   uint32_t columns = 0;
+  std::shared_ptr<LowRankUpdate> combinedLowRank;
   for (const Projection *p : projections) {
     const QuantizedSegment &tensor = p->blocks().segments.front();
     if (p->outputSize != first.outputSize || p->inputSize != first.inputSize || tensor.outputSize != p->outputSize ||
         tensor.kernelFormat() != lead.kernelFormat() || tensor.layout != lead.layout || p->destination != first.destination ||
         p->rotation || p->planeInputs_ || p->planOutputs_)
       return std::nullopt;
+    if (p->lowRank) {
+      if (first.destination != FloatOutput::BFloat16) return std::nullopt;
+      if (!combinedLowRank) combinedLowRank = std::make_shared<LowRankUpdate>();
+      for (LowRankPart part : p->lowRank->parts) {
+        part.outputOffset += columns;
+        combinedLowRank->parts.push_back(std::move(part));
+      }
+    }
     QuantizedSegment segment = tensor;
     segment.columnOffset = columns;
     columns += segment.outputSize;
@@ -85,6 +95,7 @@ std::optional<Projection> Projection::sideBySide(std::span<const Projection *con
   Projection result(columns, first.inputSize, std::move(weights));
   result.destination = first.destination;
   result.planOutputs_ = first.outputSize;
+  result.lowRank = std::move(combinedLowRank);
   return result;
 }
 
@@ -96,16 +107,18 @@ Projection Projection::segmentView(size_t first, size_t count) const {
   result.weights_.segments.assign(segments.begin() + first,
                                   segments.begin() + std::min(segments.size(), first + count));
   result.lora = {};
+  result.lowRank = {};
   return result;
 }
 
 bool Projection::takesPlaneViews() const noexcept {
   const std::vector<QuantizedSegment> &segments = weights_.segments;
-  return !planeInputs_ && segments.size() == 1 && segments.front().layout == QuantizedSegment::Layout::Planes && !rotation;
+  return !planeInputs_ && segments.size() == 1 && segments.front().layout == QuantizedSegment::Layout::Planes && !rotation && !lowRank;
 }
 
 // Every plane holds its rows in tiles of QUANT_TILE_ROWS in order, so the rows of whole tiles are one range of each.
 Projection Projection::rows(const metal::MetalBackend &backend, std::initializer_list<RowRange> ranges) const {
+  if (lowRank) throw std::invalid_argument("row views of factorized LoRA projections are unsupported");
   if (weights_.segments.size() != 1 || planeInputs_)
     throw std::invalid_argument("a view of rows takes a projection of one tensor, not a view of its inputs");
   const QuantizedSegment &tensor = weights_.segments.front();
@@ -340,6 +353,7 @@ LinearScratchSize Linear::scratchSize(ProjectionShape shape, uint32_t rows) cons
   const uint32_t storage = mostStorageRows(rows);
   if (shape.rotated) bound.rotated = rotatedBytes(shape.inputSize, storage);
   // Gate and up use this scratch in turn. An fp32 output holds the base projection's sums itself.
+  if (shape.lowRankRank) bound.loraDown = uint64_t{rows} * shape.lowRankRank * sizeof(float);
   if (shape.loraValues) {
     bound.loraDown = lora::rowsBytes(storage, shape.loraValues);
     if (!shape.float32Output) bound.loraRows = uint64_t{storage} * shape.outputSize * sizeof(float);
@@ -370,6 +384,11 @@ PreparedInput Linear::addPlan(metal::CommandGraph &graph, LinearBuffers b, const
     throw std::invalid_argument("a gate/up pair takes single tensors, a gate and an up of one segment each");
   requireLeadingInputs(selected, p);
   if (gate) requireLeadingInputs(selected, *gate);
+  if ((p.lowRank || (gate && gate->lowRank)) &&
+      ((w.epilogue != LinearEpilogue::None && w.epilogue != LinearEpilogue::Residual) ||
+       selected.destination() != FloatOutput::BFloat16 ||
+       n != p.outputSize || k != p.inputSize))
+    throw std::invalid_argument("factorized LoRA requires a full BF16 projection with an optional residual");
   const uint64_t rows = selected.storageRows();
   // A trellis plan reads only its live rows; its rotation writes the padded rows into the scratch.
   requireBytes(b.input, (selected.trellis_ ? w.rows : rows) * k * 2, "projection input");
@@ -388,7 +407,18 @@ PreparedInput Linear::addPlan(metal::CommandGraph &graph, LinearBuffers b, const
   requireBytes(b.scratch.counters, scratch.counters, "projection counters");
   // A trellis plan's rotated rows have another size, which is checked where they are written.
   if (p.rotation && !selected.trellis_) requireBytes(b.scratch.rotated, rotatedBytes(k, rows), "projection rotated input");
-  return addGguf(graph, b, p, selected, gate);
+  if (p.lowRank && w.epilogue == LinearEpilogue::Residual) {
+    // MLX rounds the base and adapter sum before adding the residual.
+    const LinearPlan plain({w.matrix, w.rows, LinearEpilogue::None}, selected.configuration());
+    const auto residual = b.residual;
+    b.residual = {};
+    const PreparedInput prepared = addGguf(graph, b, p, plain, nullptr);
+    addLowRank(graph, b.input, b.output, b.scratch.loraDown, p, w.rows, residual);
+    return prepared;
+  }
+  const PreparedInput prepared = addGguf(graph, b, p, selected, gate);
+  if (p.lowRank) addLowRank(graph, b.input, b.output, b.scratch.loraDown, p, w.rows);
+  return prepared;
 }
 
 PreparedInput Linear::add(metal::CommandGraph &graph, LinearBuffers b, const Projection &p,

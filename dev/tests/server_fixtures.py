@@ -1052,6 +1052,7 @@ def main_args(**overrides):
             "activations": None,
             "loop_adapter": None,
             "verify_rows": "auto",
+            "lora_adapter": None,
             "max_image_pixels": images.MAX_PIXELS,
             "request_timeout": None,
             "shutdown_timeout": serve_options.DEFAULT_SHUTDOWN_TIMEOUT,

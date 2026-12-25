@@ -172,6 +172,11 @@ OPTIONS = {
         {"auto": "auto", "all": "all"},
         ("", "budget", "every", "ALL"),
     ),
+    "--lora-adapter": values(
+        "--lora-adapter",
+        {"/srv/adapter": Path("/srv/adapter"), "~/adapter": Path.home() / "adapter"},
+        ("", " "),
+    ),
     "--ple-memory": values(
         "--ple-memory",
         {

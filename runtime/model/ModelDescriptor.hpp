@@ -5,6 +5,7 @@
 #include "GgufImage.hpp"
 #include "Inkling2Loop.hpp"
 #include "Model.hpp"
+#include "MlxLora.hpp"
 #include "MuseGlimmer.hpp"
 #include "Qwen3_6Moe.hpp"
 #include "Qwen3_8.hpp"
@@ -78,6 +79,7 @@ struct ModelDescriptor final {
   RopeScaling ropeScaling;
   std::optional<std::filesystem::path> loopAdapter;
   std::optional<LoraAdapterLayout> lora;
+  std::optional<LoraAdapterInfo> loraAdapter;
 
   [[nodiscard]] bool hasVision() const noexcept {
     return visionSource != VisionSource::None;
@@ -116,6 +118,9 @@ inspectModelRoot(const std::filesystem::path &root);
 [[nodiscard]] ModelDescriptor servedFor(ModelDescriptor model, uint32_t contextTokens);
 // `model` with the loop in `adapter`. Throws for a target other than a Qwen4 or a loop Splash does not run.
 [[nodiscard]] ModelDescriptor withLoopAdapter(ModelDescriptor model, const std::filesystem::path &adapter);
+// Ordinary MLX Linear LoRA on a safetensors Qwen3.8-27B or unlooped Qwen4 target. Factors
+// remain separate F32 weights; their hashes join every model/cache identity.
+[[nodiscard]] ModelDescriptor withLoraAdapter(ModelDescriptor model, const std::filesystem::path &adapter);
 
 // What the installer reports of a family to the app (the engine's families command).
 struct FamilyFacts final {

@@ -6,10 +6,12 @@
 
 #include <algorithm>
 #include <compare>
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <initializer_list>
+#include <memory>
 #include <optional>
 #include <span>
 #include <stdexcept>
@@ -81,6 +83,7 @@ struct ProjectionShape final {
   // oQh segments, whose input rotation covers blocks of rotationBlock inputs.
   bool trellis = false;
   uint32_t rotationBlock = 0;
+  uint32_t lowRankRank = 0;
   auto operator<=>(const ProjectionShape &) const = default;
 };
 
@@ -161,6 +164,24 @@ struct BlockWeights final {
   std::vector<QuantizedSegment> segments;
 };
 
+// Exact F32 factors: down is [rank,input], up is [output,rank]. Each part
+// updates outputOffset + column * outputStride of the original projection.
+struct LowRankPart final {
+  metal::MetalBuffer down, up;
+  uint32_t rank = 0, outputSize = 0, outputOffset = 0, outputStride = 1;
+  float scale = 1.0F;
+};
+
+struct LowRankUpdate final {
+  std::vector<LowRankPart> parts;
+  [[nodiscard]] uint32_t rank() const noexcept {
+    uint32_t maximum = 0;
+    for (const auto &part : parts)
+      maximum = std::max(maximum, part.rank);
+    return maximum;
+  }
+};
+
 // A LoRA update: a segment's columns add B (A x), the module's scale folded into the factors. `a` is
 // [slots * rank][inputSize]; the rank covers the largest slot, padded with zeros to whole GGUF_STAGED_STEP tiles.
 struct ProjectionLora final {
@@ -223,9 +244,11 @@ public:
               .rotationBlock = rotation.block};
     }
     const Projection *self = this;
-    return {.outputSize = outputSize, .inputSize = inputSize, .rotated = static_cast<bool>(rotation),
-            .formats = segmentFormats(std::span(&self, 1)), .planOutputs = planOutputs_,
-            .loraValues = lora.values(), .float32Output = destination == FloatOutput::Float32};
+    ProjectionShape result{.outputSize = outputSize, .inputSize = inputSize, .rotated = static_cast<bool>(rotation),
+                           .formats = segmentFormats(std::span(&self, 1)), .planOutputs = planOutputs_,
+                           .loraValues = lora.values(), .float32Output = destination == FloatOutput::Float32};
+    result.lowRankRank = lowRank ? lowRank->rank() : 0;
+    return result;
   }
 
   // Projections of one input as one projection of their outputs side by side, planned as one of them alone, so that
@@ -272,6 +295,7 @@ public:
   bool keepDecodeMatrix = false;
   // Attached by a loader.
   ProjectionLora lora;
+  std::shared_ptr<const LowRankUpdate> lowRank;
 
 private:
   BlockWeights weights_;

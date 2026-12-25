@@ -571,6 +571,13 @@ void writeModelTiming(json::Writer &w, const model::ModelTelemetry &telemetry) {
           .field("total_gpu_ms", telemetry.totalDecodeGpuSeconds * 1000.0)
           .field("total_wall_ms", telemetry.totalDecodeWallSeconds * 1000.0);
     });
+    if (telemetry.loraApplied) {
+      w.object("lora", [&] {
+        w.field("applied", true).field("modules", telemetry.loraModules).field("rank", telemetry.loraRank)
+            .field("scale", telemetry.loraScale).field("bytes", telemetry.loraBytes)
+            .field("path", telemetry.loraPath).field("weights_sha256", telemetry.loraWeightsDigest);
+      });
+    }
   });
 }
 

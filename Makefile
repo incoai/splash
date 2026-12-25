@@ -186,6 +186,9 @@ preflight: model-selection
 	@$(PYTHON) -m pip check >/dev/null
 	@TRANSFORMERS_VERBOSITY=error $(PYTHON) -c 'import server.server'
 
+# Match the original MLX adapter kernel's safe floating-point arithmetic.
+$(METAL_BUILD)/shared/mlx_lora.air: PROD_METALFLAGS += -fno-fast-math
+
 $(METAL_BUILD)/%.air: runtime/metal/kernels/%.metal $(KERNEL_HEADERS)
 	$(RUN_CONFIGURED) $(METAL) $(PROD_METALFLAGS) -c $< -o $@
 
@@ -255,6 +258,7 @@ ENGINE_CPP_SOURCES := \
 	runtime/ops/LinearGguf.cpp \
 	runtime/ops/Trellis.cpp \
 	runtime/ops/Lora.cpp \
+	runtime/ops/MlxLora.cpp \
 	runtime/ops/KernelSelection.cpp \
 	runtime/ops/MoE.cpp \
 	runtime/ops/Normalization.cpp \
@@ -345,6 +349,7 @@ ENGINE_CPP_SOURCES := \
 	runtime/model/DFlashDraft.cpp \
 	runtime/model/ModelFactory.cpp \
 	runtime/model/LoraAdapter.cpp \
+	runtime/model/MlxLora.cpp \
 	runtime/model/ModelSizing.cpp \
 	runtime/model/SlotFile.cpp \
 	runtime/model/KvCopyRead.cpp \

@@ -96,10 +96,12 @@ std::filesystem::path requireModelRoot(std::string_view argument) {
 }
 
 model::ModelDescriptor inspectModel(const std::filesystem::path &root,
-                                    const std::optional<std::filesystem::path> &loopAdapter) {
+                                    const std::optional<std::filesystem::path> &loopAdapter,
+                                    const std::optional<std::filesystem::path> &loraAdapter) {
   try {
     model::ModelDescriptor model = model::inspectModelRoot(root);
-    return loopAdapter ? model::withLoopAdapter(std::move(model), *loopAdapter) : model;
+    if (loopAdapter) model = model::withLoopAdapter(std::move(model), *loopAdapter);
+    return loraAdapter ? model::withLoraAdapter(std::move(model), *loraAdapter) : model;
   } catch (const std::exception &error) {
     throw ModelRootError(error.what());
   }
@@ -114,7 +116,7 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv) {
   RuntimeResourcesConfig &resources = result.resources;
   // Read once the model's own context is known.
   std::optional<std::string_view> relaunchContext;
-  std::optional<std::filesystem::path> loopAdapter;
+  std::optional<std::filesystem::path> loopAdapter, loraAdapter;
   int next = 5;
   if (next < argc && !std::string_view(argv[next]).starts_with("--")) {
     const std::string_view quota(argv[next++]);
@@ -211,6 +213,8 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv) {
                          std::to_string(model::ExecutionLimits::maximumBatchWidth) + "]");
     } else if (option == "--relaunch-context") {
       relaunchContext = value;
+    } else if (option == "--lora-adapter") {
+      loraAdapter = std::filesystem::absolute(std::filesystem::path(value));
     } else if (option == "--loop-adapter") {
       loopAdapter = std::filesystem::absolute(std::filesystem::path(value));
     } else {
@@ -227,7 +231,7 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv) {
   if (!resources.cacheRoot.empty() && !resources.persistentCache)
     throw UsageError("--cache-dir requires --persistent-cache on");
   resources.modelRoot = requireModelRoot(argv[2]);
-  model::ModelDescriptor inspected = inspectModel(resources.modelRoot, loopAdapter);
+  model::ModelDescriptor inspected = inspectModel(resources.modelRoot, loopAdapter, loraAdapter);
   result.maxContext = parseLimit<uint32_t>("MAX_CONTEXT", argv[3]);
   try {
     resources.model = model::servedFor(std::move(inspected), result.maxContext);

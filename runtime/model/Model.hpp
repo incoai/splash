@@ -722,6 +722,11 @@ struct ModelTelemetry final {
   bool verifyBudget = false;
   // By lane count, the measured less the predicted time of a decode cycle.
   std::array<std::optional<double>, ExecutionLimits::maximumBatchWidth> stepResidualMilliseconds{};
+  bool loraApplied = false;
+  uint32_t loraModules = 0, loraRank = 0;
+  float loraScale = 0.0F;
+  uint64_t loraBytes = 0;
+  std::string loraPath, loraWeightsDigest;
   double lastConstrainedTargetForwardGpuSeconds = 0.0;
   double totalConstrainedTargetForwardGpuSeconds = 0.0;
   double lastConstrainedMaskWaitSeconds = 0.0;
