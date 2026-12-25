@@ -7,7 +7,6 @@
 #include <algorithm>
 #include <bit>
 #include <cmath>
-#include <cstring>
 #include <limits>
 #include <map>
 #include <utility>
@@ -19,9 +18,7 @@ uint64_t number(id value) {
   if (![value isKindOfClass:[NSNumber class]] || CFGetTypeID((__bridge CFTypeRef)value) == CFBooleanGetTypeID())
     throw WeightStoreError("safetensors metadata requires an integer");
   const double real = [value doubleValue];
-  // The checks run on the value as a double, which holds every integer
-  // exactly only up to 2^53 - 1; larger values, far beyond any tensor shape
-  // or file offset, are rejected rather than checked inexactly.
+  // A double holds every integer exactly only up to 2^53 - 1.
   if (!std::isfinite(real) || real < 0 || real > 9007199254740991.0 || std::floor(real) != real)
     throw WeightStoreError("invalid safetensors integer");
   return [value unsignedLongLongValue];
@@ -67,8 +64,7 @@ OqhProjection projection(const SafetensorsCheckpoint &checkpoint, const std::str
     if (routed) shape.insert(shape.begin(), experts);
     return tensor.shape == shape;
   };
-  // The input signs of gate/up are shared across the routed experts.
-  // Their output signs and scales, and both sides of down, are per expert.
+  // The routed experts may share the input signs of gate/up; everything else is per expert.
   if ((routed && !sharedInput && input.shape[0] != experts) ||
       rotation != std::min(TRELLIS_ROTATION_MAX, columns & -columns) || !matches(scales, {rows}) ||
       !matches(output, {rows / TRELLIS_OUTPUT_BLOCK, TRELLIS_OUTPUT_BLOCK / 32}) ||
@@ -78,8 +74,7 @@ OqhProjection projection(const SafetensorsCheckpoint &checkpoint, const std::str
           &words, &scales, &input, &output};
 }
 
-// A shard's tensor record: its dtype, shape and bytes [begin, end) of the
-// file's dataBytes of tensor data.
+// A shard's tensor record; its bytes [begin, end) lie within the file's dataBytes of tensor data.
 SourceTensor tensorRecord(NSDictionary *record, const WeightSource &file, uint64_t dataBytes) {
   if (![record isKindOfClass:[NSDictionary class]] || ![record[@"dtype"] isKindOfClass:[NSString class]] ||
       ![record[@"shape"] isKindOfClass:[NSArray class]] || ![record[@"data_offsets"] isKindOfClass:[NSArray class]] ||
@@ -104,16 +99,11 @@ SourceTensor tensorRecord(NSDictionary *record, const WeightSource &file, uint64
   return tensor;
 }
 
-// The bound on one shard's header, the safetensors format's own
-// (MAX_HEADER_SIZE), on all of a checkpoint's and on its tensors: one that
-// stores each routed expert's tensors of its own, as Model Optimizer's do,
-// names 124K tensors in 21 MB of headers.
+// Bounds on one shard's header, the format's own, on all headers of a checkpoint and on its tensors.
 constexpr uint64_t kMaxHeaderBytes = 100'000'000, kMaxMetadataBytes = uint64_t{256} << 20;
 constexpr size_t kMaxTensors = size_t{1} << 20;
 
-// Adds the tensors of a shard's header to tensors, whose count and the
-// checkpoint's metadataBytes are bounded, and sets where its data starts. Of
-// a header alone, its tensors' data lies past it.
+// Adds the tensors of a shard's header and sets where its data starts. In a header alone, that data lies past its end.
 void indexShard(WeightSource &file, TensorIndex &tensors, uint64_t &metadataBytes, SourceContents contents) {
   if (file.bytes() < 8) throw WeightStoreError("truncated safetensors file");
   uint64_t headerBytes = 0;
@@ -147,9 +137,7 @@ void indexShard(WeightSource &file, TensorIndex &tensors, uint64_t &metadataByte
     if (ranges[i].first < ranges[i - 1].second) throw WeightStoreError("overlapping source tensors");
 }
 
-// The .safetensors shards of directory, in name order. A directory that is
-// absent or holds none is a part of the model that is not installed, which
-// the weight error names by its path.
+// In name order. A directory that is absent or holds none is a part of the model that is not installed.
 std::vector<std::filesystem::path> shardPaths(const std::filesystem::path &directory) {
   const std::string missing = "no safetensors weights in " + directory.string();
   std::error_code unreadable;
@@ -196,8 +184,7 @@ SafetensorsCheckpoint::SafetensorsCheckpoint(const std::filesystem::path &direct
     }
   }
   if (!manifest) return;
-  // A projection must have one source. Reject a second spelling that
-  // would otherwise be silently ignored by the image planner.
+  // A projection must have one source: a second spelling would otherwise be silently ignored.
   const auto rejectAlias = [&](const std::string &prefix) {
     auto alias = impl_->tensors.lower_bound(prefix);
     if (alias != impl_->tensors.end() && alias->first.starts_with(prefix))
@@ -210,8 +197,7 @@ SafetensorsCheckpoint::SafetensorsCheckpoint(const std::filesystem::path &direct
     rejectAlias("model.language_model.");
   }
   for (const auto &[name, code] : *manifest) {
-    // MLX tensor scales can use a _weight_ suffix outside the module's
-    // dot namespace. Applying one again would change the trellis product.
+    // MLX scales can use a _weight_ suffix outside the dot namespace. Applying one again would change the product.
     rejectAlias(name + "_weight_");
     if (name.ends_with(".gate_up_proj")) {
       const auto parent = name.substr(0, name.rfind('.') + 1);
@@ -224,8 +210,7 @@ SafetensorsCheckpoint::SafetensorsCheckpoint(const std::filesystem::path &direct
       rejectAlias(name.substr(0, pos) + ".mlp.experts.");
     impl_->projections.emplace(name, projection(*this, name, code));
   }
-  // A target must account for every trellis tensor, including a shard
-  // omitted from a stale config, and never shadow an ordinary weight.
+  // Every trellis tensor must belong to a projection, even if a stale config omits it, and shadow no ordinary weight.
   for (const auto &[key, tensor] : impl_->tensors) {
     const std::string_view path(key);
     const auto dot = path.rfind('.');

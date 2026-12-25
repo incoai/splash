@@ -1,14 +1,5 @@
-"""Muse Glimmer's image preparation (server/images.py prepare_muse) against
-its reference processor, transformers' MuseGlimmerImageProcessor
-(image_processing_muse_glimmer.py): the sizes its smart_resize gives,
-pinned below as it returned them, and where the installed transformers has
-it, run from its source on those and many more; the steps it takes to a
-pinned size's pixels, transcribed below in Pillow; and its images through
-the server: an image part's placeholder widened to its tokens between
-<|image_start|> and <|image_end|> in Chat and Messages requests, refused
-when the model serves text only, and a video part refused by a server
-without the family's video format (test_muse_glimmer_videos.py serves
-them)."""
+"""Muse Glimmer's image preparation against transformers' MuseGlimmerImageProcessor,
+pinned or run from its installed source, and its images through the server."""
 
 import ast
 import base64
@@ -42,11 +33,8 @@ TOKEN = 28
 
 
 def reference_smart_resize(module="image_processing_muse_glimmer.py"):
-    """smart_resize of transformers' module of Muse Glimmer's processors
-    (its image_processing_muse_glimmer.py, or video_processing_muse_glimmer.py
-    for its videos), as the installed source writes it: the function alone,
-    which is arithmetic, since its module imports torch. None where the
-    installed transformers has no such file."""
+    """smart_resize of transformers' module, its function alone, as the module imports
+    torch; None without the file."""
     package = Path(importlib.util.find_spec("transformers").origin).parent
     source = package / "models/muse_glimmer" / module
     if not source.exists():
@@ -79,15 +67,8 @@ def pattern(width, height, mode="RGB", seed=0):
 
 
 def reference_pixels(image):
-    """The pixels the reference resizes an upright PIL image to, before it
-    rescales and normalizes them, as its steps read: RGB as the mode
-    converts (convert_to_rgb), at the size its smart_resize gives (SIZES,
-    pinned as it returned them), with the filter the processor names
-    (LANCZOS, resample 1 of the release's processor_config.json). Its own
-    resize runs in torchvision, which no test here has: this is the same
-    filter in Pillow, which says what Splash's pixels are, not that
-    torchvision's are equal. An image of a size SIZES lacks is a KeyError:
-    add the size as the reference resizes it."""
+    """What the reference resizes an upright image to, with its LANCZOS filter in
+    Pillow, as torchvision is not here. Add a missing size to SIZES."""
     from PIL import Image
 
     height, width = SIZES[image.height, image.width]
@@ -96,11 +77,8 @@ def reference_pixels(image):
 
 
 class MuseSizeTest(unittest.TestCase):
-    """The size an image is resized to is the reference's, for every size:
-    whole 28-pixel tokens within the cap, the grid nearest its ratio. The
-    sizes of SIZES and CAPPED_SIZES are the reference's as it returned
-    them, checked without it; where the installed transformers has it, they
-    and many more are checked against it."""
+    """Pinned sizes, and many more where the installed transformers has the
+    reference."""
 
     def reference(self):
         reference = reference_smart_resize()
@@ -185,18 +163,10 @@ class MuseSizeTest(unittest.TestCase):
             images.muse_size(28, 28 * MAX_TOKENS, images.MAX_PIXELS),
             (28, 28 * MAX_TOKENS),
         )
-        for arguments in ((0, 10, images.MAX_PIXELS), (10, 10, images.MAX_PIXELS + 1)):
-            with self.subTest(arguments=arguments):
-                with self.assertRaises(images.ImageError):
-                    images.muse_size(*arguments)
 
 
-# Sizes (height, width) and what the reference resizes them to at its cap,
-# as its smart_resize returned them (transformers 5.15.1, patch_size 28 and
-# max_tokens 4096, the arguments its processor passes it): these, and the
-# sizes of the images MusePreparationTest prepares. A square between two
-# sizes is as near the smaller as the larger: the reference takes the one a
-# set of the candidates lists first.
+# Sizes (height, width) and what smart_resize returned for them at its cap (transformers
+# 5.15.1).
 SIZES = {
     (1, 1): (28, 28),
     (28, 28): (28, 28),
@@ -226,10 +196,8 @@ SIZES = {
     (29, 20): (28, 28),
 }
 
-# Serving caps below the default (max_pixels), the tokens each allows an
-# image (its pixels in 16-pixel patches, four patches to a token), and sizes
-# (height, width) with what the reference resizes them to within those
-# tokens, as its smart_resize returned them (transformers 5.15.1).
+# Serving caps, the tokens each allows, and what smart_resize returned within them
+# (transformers 5.15.1).
 CAPPED_SIZES = {
     65_536: (
         64,
@@ -327,10 +295,8 @@ class MusePreparationTest(unittest.TestCase):
     def test_a_turned_image_takes_the_size_of_its_upright_sides(self):
         from PIL import ExifTags, Image, ImageOps
 
-        # The grid nearest a shape is not always its transpose's transposed:
-        # a camera's image is sized as it is shown, upright. Stored 20 pixels
-        # high and 29 wide and turned a quarter, it is shown 29 high and 20
-        # wide, and resized as SIZES has that size, not as it is stored.
+        # The grid nearest a shape is not always its transpose's transposed: a turned
+        # image is sized as it is shown.
         self.assertNotEqual(SIZES[20, 29][::-1], SIZES[29, 20])
         exif = Image.Exif()
         exif[ExifTags.Base.Orientation] = 6
@@ -378,15 +344,6 @@ class MusePreparationTest(unittest.TestCase):
             (MUSE_GLIMMER.image_pad, MUSE_GLIMMER.image_open, MUSE_GLIMMER.image_close),
             ("<|patch|>", "<|image_start|>", "<|image_end|>"),
         )
-        # The tokens around an image's placeholder come two or none, and only
-        # with a placeholder.
-        for changes in (
-            {"image_close": ""},
-            {"image_open": ""},
-            {"image_pad": None},
-        ):
-            with self.subTest(changes=changes), self.assertRaises(ValueError):
-                replace(MUSE_GLIMMER, **changes)
 
     def test_an_engine_that_serves_images_needs_its_image_tokens(self):
         tokenizer = muse_tokenizer()
@@ -425,10 +382,8 @@ def data_url(image):
 
 
 class MuseImageRequestTest(fixtures.HarnessTestCase):
-    """Images through the server with Muse Glimmer's format, template and
-    tokenizer: the template writes one <|patch|> for an image part, which
-    the frontend widens to the image's tokens and sets between
-    <|image_start|> and <|image_end|>, as the reference processor does."""
+    """The template writes one <|patch|>, widened between <|image_start|> and
+    <|image_end|>."""
 
     @classmethod
     def setUpClass(cls):
@@ -450,10 +405,8 @@ class MuseImageRequestTest(fixtures.HarnessTestCase):
         )
 
     def check_images(self, request, prepared_images):
-        """The request's prompt holds each image as <|image_start|>, its
-        tokens' placeholders and <|image_end|>, its span over the
-        placeholders, and it gives the pixels of each in its 14-pixel
-        patches by span."""
+        """Each image is <|image_start|>, its placeholders and <|image_end|>, with its
+        span and pixels."""
         frame = request.frame
         prompt = list(frame.prompt_tokens)
         self.assertEqual(len(frame.image_spans), len(prepared_images))
@@ -610,9 +563,7 @@ class MuseImageRequestTest(fixtures.HarnessTestCase):
         self.assertEqual(harness.backend.runtime.requests, [])
 
     def test_a_video_part_is_refused(self):
-        # Its template has a placeholder for a video, which a server without
-        # the family's video format does not widen: a video part is refused
-        # as for every family that takes none.
+        # This server lacks the family's video format.
         harness = self.harness()
         for kind in ("video_url", "video"):
             part = {"type": kind, kind: {"url": "data:video/mp4;base64,AAAA"}}

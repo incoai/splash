@@ -28,12 +28,10 @@ namespace splash::test {
 
 class Events final : public engine::EngineEventSink {
 public:
-  void batchCompleted(WorkKind kind, uint32_t, uint32_t, uint32_t,
-                      uint32_t drafted, uint32_t accepted, double,
-                      double cycleMilliseconds) override {
-    cycles.emplace_back(kind, cycleMilliseconds);
-    draftedTokens += drafted;
-    acceptedDraftTokens += accepted;
+  void batchCompleted(const engine::CompletedBatch &batch) override {
+    cycles.emplace_back(batch.kind, batch.cycleMilliseconds);
+    draftedTokens += batch.draftedTokens;
+    acceptedDraftTokens += batch.acceptedDraftTokens;
   }
   void started(uint64_t requestId, const engine::StartFound &found, uint32_t) override {
     startIds.push_back(requestId);

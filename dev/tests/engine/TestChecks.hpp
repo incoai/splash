@@ -3,6 +3,9 @@
 // Checks that throw a message naming what failed, and the measures they
 // bound.
 
+#include "metal/abi/Gguf.h"
+#include "metal/abi/QuantFormat.h"
+
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
@@ -15,14 +18,24 @@
 
 namespace splash::test {
 
-// Whether Metal's shader validation is on: MTL_SHADER_VALIDATION set, to
-// anything but nothing or 0. It compiles every kernel to other code, whose
-// values can differ from the plain kernel's by a last bit (or more, where a
-// test says so), and instruments their threadgroup memory.
+// Whether shader validation is on. It compiles every kernel to other code, whose values can differ, and instruments
+// their threadgroup memory.
 [[nodiscard]] inline bool shaderValidation() {
   const char *value = std::getenv("MTL_SHADER_VALIDATION");
   return value && *value && std::string_view(value) != "0";
 }
+
+// Whether validation keeps the values of a prefill tile, or `int8`'s: it sums some of Apple9's wrong, affine and IQ4_NL
+// ones, Apple10's of looked-up codes and Apple11's of a split K, so test-engine-metal runs those without it.
+[[nodiscard]] inline bool validationKeeps(uint32_t appleGpuFamily, uint32_t format, uint32_t rows, bool int8 = false) {
+  if (int8)
+    return !(appleGpuFamily == 10 && quant_prefill_int8_stage_format(format)) &&
+           !(appleGpuFamily == 11 && quant_prefill_int8_team_format(format));
+  return appleGpuFamily != 9 || !(quant_affine_format(format) || format == GGUF_FMT_IQ4NL) ||
+         rows < 2 * GGUF_PREFILL_GROUP_ROWS;
+}
+// Whether this run judges values that validation keeps or not.
+[[nodiscard]] inline bool judges(bool kept) { return kept || !shaderValidation(); }
 
 inline void require(bool value, std::string_view message) {
   if (!value) throw std::runtime_error(std::string(message));
@@ -45,11 +58,7 @@ inline void require(bool value, std::string_view message) {
   return kl;
 }
 
-// How many times slower this build runs than the tests' own (-O2, no
-// sanitizer), as measured on the cache's suites on m64 at rc/1.7.4:
-// ThreadSanitizer ran persistent-cache in 9.0 s against 0.3 s and
-// engine-cache in 46 s against 1.7 s; AddressSanitizer with UBSan in 1.4 s
-// and 6.8 s.
+// How many times slower a sanitizer build runs than the tests' own, as measured on the cache's suites.
 inline constexpr double kBuildSlowdown =
 #if defined(__has_feature)
 #if __has_feature(thread_sanitizer)
@@ -63,9 +72,7 @@ inline constexpr double kBuildSlowdown =
     1.0;
 #endif
 
-// A wall-clock bound set in the tests' own build, as this build holds it: a
-// sanitizer build scales time bounds by its measured slowdown
-// (kBuildSlowdown), never by a bound of a test's own.
+// A wall-clock bound of the tests' own build, as this build holds it.
 inline constexpr double timeBound(double milliseconds) noexcept { return milliseconds * kBuildSlowdown; }
 
 // run must fail with an error whose message contains expected, so that an

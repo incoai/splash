@@ -20,8 +20,7 @@
 namespace splash::model {
 namespace {
 
-// Staging's pages: one layer of the pool's K/V, at the pool's places in an
-// extent.
+// Staging's pages hold one layer of the pool's K/V, at the pool's places in an extent.
 kv::Layout oneLayer(kv::Layout layout) {
   layout.attentionLayers = 1;
   layout.indexDimension = 0;
@@ -40,25 +39,21 @@ const kv::SlotFormat &checked(const kv::Layout &layout, const kv::SlotFormat &fo
 } // namespace
 
 struct KvHistoryStream::Impl {
-  // A page of the history that holds only its index: its place in the
-  // sequence, its block and the tier copy its K/V is read from.
+  // A page of the history that holds only its index, and the tier copy its K/V is read from.
   struct Page final {
     uint32_t page = 0;
     uint64_t block = 0;
     std::shared_ptr<const KvCopy> copy;
   };
-  // One layer's reads, once started, whose failures are the pages read twice
-  // in vain, and whether a chunk staged the layer's history.
+  // One layer's reads, once started, and whether a chunk staged its history.
   struct LayerReads final {
     std::shared_ptr<SsdReaders::Batch> batch;
     // If present, batch task i reads run.pages[(*selected)[i]].
     std::shared_ptr<const std::vector<uint32_t>> selected;
     bool staged = false;
   };
-  // A command's stream, from begin() to end(): the attention layers it runs,
-  // the pages the command reads, before commandPages, of which `pages` hold
-  // only their index (in order), the pool's table and layers, and each
-  // layer's reads.
+  // A command's stream, from begin() to end(); `pages` are those before commandPages with only
+  // their index, in order.
   struct Run final {
     uint64_t serial = 0;
     bool active = false, selective = false;
@@ -74,45 +69,38 @@ struct KvHistoryStream::Impl {
        uint32_t extentPages, std::shared_ptr<SsdReaders> readers, kv::SlotFormat format, uint32_t buffers);
 
   [[nodiscard]] uint32_t stagingPages() const noexcept { return extents * staging.front()->extentPages(); }
-  // The extents each buffer holds for `pages` pages.
   [[nodiscard]] uint32_t extentsFor(uint32_t pages) const noexcept {
     const uint32_t extentPages = staging.front()->extentPages();
     return (pages + extentPages - 1) / extentPages;
   }
-  // Whether the run's command runs `layer`; the engine thread's.
+  // The engine thread's.
   [[nodiscard]] bool runs(uint32_t layer) const noexcept {
     return run.active && layer >= run.range.first && layer < run.range.end;
   }
-  // Starts `layer`'s reads into its buffer; under the lock.
+  // Under the lock.
   void startLocked(uint32_t layer, const ops::AttentionBlocks &blocks = {}, uint32_t count = 0);
-  // A host step's `then`: starts `layer`'s reads unless run `serial` ended;
-  // a start that fails is the layer's first chunk's.
+  // A host step's `then`; finish() starts the reads that this fails to.
   void start(uint64_t serial, uint32_t layer) noexcept;
-  // A layer's first chunk's host step: its reads end before the GPU goes on,
-  // or once end() stopped them.
+  // The host step of a layer's first chunk: waits until its reads end or end() stopped them.
   void finish(uint64_t serial, uint32_t layer, const ops::AttentionBlocks &blocks, uint32_t count);
-  // Stops and drains every batch of the run, which ends; under the lock.
+  // Under the lock.
   void drainLocked() noexcept;
   // A reader task: throws when the page cannot be read.
   void readPage(uint32_t layer, const Page &page) const;
 
-  // The pool layout's.
   const kv::SlotFormat format;
   const std::shared_ptr<SsdReaders> readers;
   const uint32_t buffers;
-  // The staging's admission, which reserve() asks once for every extent.
   const metal::AllocationAdmission admission;
-  // The bytes of a page's records of one layer (kv::SlotFormat::layerRange).
+  // A page's records of one layer.
   const uint64_t layerBytes;
   std::vector<std::unique_ptr<kv::PageStorage>> staging;
-  // Each buffer's page table: logical page j at staging page j (Shared).
+  // Each buffer's page table: logical page j at staging page j.
   std::vector<metal::MetalBuffer> tables;
-  // The engine thread's: the extents each buffer holds, and what every
-  // command streamed.
+  // The engine thread's; `extents` counts each buffer's.
   uint32_t extents = 0;
   KvHistoryStreamStats counts;
-  // The engine thread writes the run under `mutex`, which host steps and
-  // their `then` read it under; it reads it without.
+  // Written by the engine thread under `mutex`, read by host steps under it.
   std::mutex mutex;
   Run run;
   // Updated from any thread.
@@ -140,17 +128,14 @@ void KvHistoryStream::Impl::readPage(uint32_t layer, const Page &page) const {
     format.scatterLayer(*records, staged);
     return;
   }
-  // A page that cannot be read leaves zeros, which the sequence's attention
-  // reads before it fails.
+  // The sequence's attention reads the page before the sequence fails.
   for (const std::span<std::byte> tensor : staged) std::memset(tensor.data(), 0, tensor.size());
   throw std::runtime_error("a spilled K/V page could not be read");
 }
 
 void KvHistoryStream::Impl::startLocked(uint32_t layer, const ops::AttentionBlocks &blocks, uint32_t count) {
   LayerReads &reads = run.layers[layer];
-  // A short prefill's block lists are ready at the same host step that
-  // waits for this layer's reads. Read each listed Index page once, in
-  // history order, into its usual place. Full pages stage as before.
+  // The host step that waits for these reads has the block lists ready.
   if (run.selective && count) {
     const auto *lists = static_cast<const uint32_t *>(blocks.lists.contents());
     const auto *counts = static_cast<const uint32_t *>(blocks.counts.contents());
@@ -173,8 +158,6 @@ void KvHistoryStream::Impl::startLocked(uint32_t layer, const ops::AttentionBloc
     reads.selected = std::move(selected);
   }
   const size_t tasks = reads.selected ? reads.selected->size() : run.pages->size();
-  // A layer's reads take from their start to their last page's end, which a
-  // reader reaches; reads stopped early take no time.
   std::function<void(const SsdReaders::Batch &)> ended;
   if (tasks)
     ended = [this, started = AwakeClock::now()](const SsdReaders::Batch &) {
@@ -207,8 +190,7 @@ void KvHistoryStream::Impl::finish(uint64_t serial, uint32_t layer, const ops::A
     if (!reads.batch) startLocked(layer, blocks, count);
     batch = reads.batch;
   }
-  // Without the lock: end() stops the reads of a command given up, and they
-  // end here.
+  // Without the lock, so that end() can stop the reads.
   const AwakeClock::time_point began = AwakeClock::now();
   readers->finish(*batch);
   const double waited = millisecondsSince(began);
@@ -245,15 +227,13 @@ uint64_t KvHistoryStream::shortfallBytes(uint32_t pages) const noexcept {
 
 ModelMemoryAdmission KvHistoryStream::reserve(uint32_t pages) {
   Impl &impl = *impl_;
-  if (holds(pages)) return {.ok = true};
+  if (holds(pages)) return {};
   const uint32_t extentPages = impl.staging.front()->extentPages();
   const uint32_t wanted = impl.extentsFor(pages);
   if (uint64_t{wanted} * extentPages > impl.staging.front()->pageCount())
     throw std::invalid_argument("history staging past the longest sequence");
   if (impl.run.active) throw std::logic_error("history staging grows while a command streams");
-  // One admission of every buffer's extents, so that a refusal asks for all
-  // of them; a driver's refusal of one changes nothing: what this call
-  // allocated goes back.
+  // One admission for every buffer; a driver's refusal gives back what this call allocated.
   uint32_t buffer = 0, extent = impl.extents;
   const metal::AllocationResult result = impl.admission(shortfallBytes(pages), [&] {
     try {
@@ -267,13 +247,13 @@ ModelMemoryAdmission KvHistoryStream::reserve(uint32_t pages) {
       throw;
     }
   });
-  if (!result) return {.ok = false, .allocationFailure = result.failure};
+  if (!result) return {result.failure};
   impl.extents = wanted;
   std::vector<uint32_t> staged(impl.stagingPages());
   std::iota(staged.begin(), staged.end(), 0u);
   for (uint32_t each = 0; each < impl.buffers; ++each)
     impl.staging[each]->writeEntries(staged, 0, impl.tables[each]);
-  return {.ok = true};
+  return {};
 }
 
 uint64_t KvHistoryStream::releaseIdle() {
@@ -304,9 +284,11 @@ void KvHistoryStream::begin(const KvPageSources &sources, uint32_t commandPages,
     pages->push_back({page, source.block, source.copy});
   }
   const std::lock_guard lock(impl.mutex);
+  // A page can hold several listed blocks, so compare the bounds in blocks.
+  const uint64_t blocks = pages->size() * (kv::kPageTokens / SPLASH_ATTENTION_BLOCK_TOKENS);
   impl.run = {.serial = impl.run.serial + 1,
               .active = true,
-              .selective = listEntries && listEntries < pages->size(),
+              .selective = listEntries && listEntries < blocks,
               .range = layers,
               .commandPages = commandPages,
               .pages = std::move(pages),
@@ -340,8 +322,7 @@ void KvHistoryStream::addChunk(metal::CommandGraph &graph, uint32_t layer, uint3
   const auto indexed = std::ranges::lower_bound(*run.pages, firstPage, {}, &Impl::Page::page);
   if (indexed != run.pages->end() && indexed->page < firstPage + pages)
     throw std::logic_error("a prefill writes a page that holds only its index");
-  // The layer's first chunk, whose first page ends the history, stages the
-  // history's Full pages with its own.
+  // The layer's first chunk stages the history's Full pages with its own.
   bool history = false;
   {
     const std::lock_guard lock(impl.mutex);
@@ -370,7 +351,6 @@ KvStreamResult KvHistoryStream::end() {
   if (!run.active) return {};
   impl.drainLocked();
   KvStreamResult result;
-  std::vector<uint64_t> unreadable;
   for (const Impl::LayerReads &reads : run.layers) {
     if (!reads.batch) continue;
     const SsdReaders::Batch &batch = *reads.batch;
@@ -380,14 +360,10 @@ KvStreamResult KvHistoryStream::end() {
     result.readBytes += (taken - failed) * impl.layerBytes;
     for (size_t index = 0; failed && index < taken; ++index)
       if (batch.failed(index))
-        unreadable.push_back((*run.pages)[reads.selected ? (*reads.selected)[index] : index].block);
+        result.failures.push_back({0, (*run.pages)[reads.selected ? (*reads.selected)[index] : index].block});
   }
   impl.counts.bytes += result.readBytes;
   ++impl.counts.commands;
-  // A page that failed in several layers is one block.
-  std::ranges::sort(unreadable);
-  unreadable.erase(std::unique(unreadable.begin(), unreadable.end()), unreadable.end());
-  for (const uint64_t block : unreadable) result.failures.push_back({0, block});
   run = {.serial = run.serial};
   return result;
 }

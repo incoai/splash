@@ -1,9 +1,6 @@
 #pragma once
 
-// Source adapter for a safetensors target (MLX's, Model Optimizer's or
-// compressed-tensors'): its block images (model/SafetensorsImage.hpp) are
-// written into memory, and QwenTargetLoader reads them as block-quantized
-// weights (BlockTargetFormat).
+// Loads a safetensors target: its block images are written into memory and read by QwenTargetLoader.
 
 #include "model/QwenHybridLayout.hpp"
 #include "model/SafetensorsCheckpoint.hpp"
@@ -19,10 +16,7 @@
 
 namespace splash::model {
 
-// How a family's checkpoints plan (SafetensorsTargetLoader): its images, from
-// a checkpoint with what streams, and whether they hold its norms as F32, its
-// layer images first, `layerImages` of them, the first MoE layer's
-// `firstMoeLayer`.
+// How a family's checkpoints plan: layer images first, `layerImages` of them.
 struct SafetensorsTargetPlan final {
   struct Images final {
     std::vector<gguf::Image> images;
@@ -32,9 +26,7 @@ struct SafetensorsTargetPlan final {
   uint32_t firstMoeLayer = 0;
   std::function<Images(const SafetensorsCheckpoint &, gguf::PlanOptions)> images;
 };
-// A family whose checkpoints safetensors::planImages plans, an image a layer,
-// its norms as its checkpoint stores them (safetensors::normStorage); a
-// family that plans its own declares its overload beside its layout.
+// A family that plans its own images declares its overload beside its layout.
 template <class Layout> [[nodiscard]] SafetensorsTargetPlan safetensorsTargetPlan(const Layout &layout) {
   return {layout.layers, layout.leadingDenseLayers,
           [layout](const SafetensorsCheckpoint &checkpoint, gguf::PlanOptions options) {
@@ -44,8 +36,6 @@ template <class Layout> [[nodiscard]] SafetensorsTargetPlan safetensorsTargetPla
           }};
 }
 
-// Carry the same declared integer packings into both header plans, every
-// sizing pass and the load, including families with their own image plan.
 template <class Layout>
 [[nodiscard]] SafetensorsTargetPlan safetensorsTargetPlan(const Layout &layout,
                                                          const std::vector<gguf::IntegerScheme> &schemes) {
@@ -59,9 +49,7 @@ template <class Layout>
   return plan;
 }
 
-// The images of `checkpoint` under the two --weights modes
-// (gguf::weightModes), from its headers alone: what the app offers the
-// option by (model-check).
+// The images under the two --weights modes, from the headers alone.
 [[nodiscard]] inline gguf::WeightModes weightModes(const SafetensorsTargetPlan &plan,
                                                    const SafetensorsCheckpoint &checkpoint) {
   return gguf::weightModes([&](const gguf::PlanOptions &options) { return plan.images(checkpoint, options).images; },
@@ -70,29 +58,19 @@ template <class Layout>
 
 class SafetensorsTargetLoader final : public TargetImages {
 public:
-  // Plans every image of the checkpoint in directory once, as its family's
-  // `plan` does. With a table store (table.cacheBytes), the rows of a table
-  // the family adds stream through it (streamTable()) instead of loading
-  // (table()). With expert memory (experts.memoryBytes), a MoE target's
-  // routed experts stream (streamedExperts()) instead of loading with their
-  // layers. 16-bit projections load as `weights` says (gguf::float16Planes).
+  // Plans every image once. The table streams when table.cacheBytes is set, the routed experts when experts.memoryBytes
+  // is.
   SafetensorsTargetLoader(metal::MetalBackend &backend, WeightImages &images, const std::filesystem::path &directory,
                           const SafetensorsTargetPlan &plan, SparseRowStoreOptions table = {},
                           ExpertStoreOptions experts = {}, gguf::Float16Weights weights = gguf::Float16Weights::Published,
                           const OqhManifest &oqh = {});
 
-  // The streamed table, its store reading the table's native rows from the
-  // checkpoint's open files (readRepackRows over its shards); none when the
-  // table loads.
+  // None when the table loads.
   [[nodiscard]] std::optional<StreamedTable> streamTable() const;
-  // The checkpoint, for what a family reads beside its images (Flash-Next's
-  // PLE hash).
   [[nodiscard]] const SafetensorsCheckpoint &checkpoint() const noexcept { return planned_->checkpoint; }
-  // Whether its images hold F32 norms (safetensors::float32Norms).
   [[nodiscard]] bool float32Norms() const noexcept { return float32Norms_; }
 
 private:
-  // The checkpoint and its images, which their writers share.
   struct Planned {
     Planned(const std::filesystem::path &directory, const OqhManifest &oqh)
         : checkpoint(directory, SourceContents::Files, &oqh) {}

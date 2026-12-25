@@ -563,10 +563,8 @@ class ToolCallTests(HarnessTestCase):
                 )
 
     def test_stop_cuts_output_beside_tools_as_the_token_limit_does(self):
-        # A stop sequence ends the output wherever the model writes it. One
-        # inside a call cuts it as the token limit would: a call that did not
-        # close is not a call, and the finish reason is the stop. A
-        # structured answer it cuts goes unvalidated.
+        # A call that did not close is no call, and a structured answer it cuts goes
+        # unvalidated.
         factory = FakeConstraintFactory()
         harness = self.harness(
             FakeRuntime(
@@ -627,9 +625,7 @@ class ToolCallTests(HarnessTestCase):
         )
 
     def test_a_stop_sequence_cuts_only_the_call_it_ends_in(self):
-        # Text before a stop sequence is the text the client asked for, a
-        # trailing "<" included. One inside a call, at its name too, cuts it,
-        # and then no call of the output counts as made.
+        # At its name too; then no call of the output counts as made.
         tokenizer = FakeTokenizer()
         tokenizer.fragments[90] = "a <"
         tokenizer.fragments[91] = " b more"
@@ -683,10 +679,7 @@ class ToolCallTests(HarnessTestCase):
         )
 
     def test_a_stop_sequence_at_a_call_name_leaves_the_item_before_complete(self):
-        # A call a stop sequence cuts at its name has no item: the whole call
-        # or the text before it is the output's last item, and ends complete.
-        # The cut call keeps any call before it from counting as made, so the
-        # response ends the turn, as Chat's finish reason is then stop.
+        # Such a call has no item, and keeps any call before it from counting as made.
         tokenizer = FakeTokenizer()
         cut = "<tool_call>\n<function=time>\n</function>\n"
         tokenizer.fragments[92] = tokenizer.fragments[5] + cut
@@ -798,17 +791,8 @@ class ToolCallTests(HarnessTestCase):
         self.assertEqual(len(runtime.requests), 1)
 
     def test_a_tool_that_is_not_strict_reads_its_types_from_any_schema(self):
-        # Only a strict tool's grammar is built from its schema, which must
-        # pass the checks below. Any other tool is offered as sent, and its
-        # values convert by the types its schema declares, valid or not:
-        # city says it is an integer, which reads "3" as 3. A Draft 3
-        # required, a Draft 4 boolean exclusiveMinimum on another parameter,
-        # the null Go writes for a nil slice of required names, the type
-        # "dict" BFCL's function format names an object by, at the root or in
-        # an allOf member, and a remote reference break checks a grammar
-        # needs; only a schema nested too deep to read declares no types, and
-        # "3" stays text. The parameters' object, properties map and city take
-        # three levels.
+        # Valid or not: Draft 3's required, a boolean exclusiveMinimum, Go's null for a
+        # nil slice, "dict", a remote reference. Only one nested too deep declares none.
         deep = {"type": "string"}
         for _ in range(tool_schema.MAX_SCHEMA_DEPTH - 3):
             deep = {"type": "array", "items": deep}

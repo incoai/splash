@@ -1,9 +1,6 @@
 #pragma once
 
-// What the GGUF reference, planner and preparation tests share: their
-// reporting, the golden hashes (dev/tests/fixtures/weight-goldens), random
-// native blocks and F32 values, and small qwen35, qwen35moe and qwen4exp GGUF
-// targets in the shapes GGUF converters write.
+// Golden hashes, random native blocks and F32 values, and small GGUF targets in the shapes converters write.
 
 #import <Foundation/Foundation.h>
 
@@ -38,8 +35,7 @@ namespace test_gguf = splash::test::gguf;
 using gguf_reference::Fmt;
 using test_gguf::Tensor;
 
-// The id of the ggml type named `name` in model::kGgmlTypes; an unknown name
-// does not compile.
+// The id of the ggml type named `name` in model::kGgmlTypes; an unknown name does not compile.
 consteval uint32_t ggmlType(std::string_view name) {
   for (const auto &[id, traits] : model::kGgmlTypes)
     if (traits.name == name) return id;
@@ -51,10 +47,8 @@ inline constexpr uint32_t kQ8_0 = ggmlType("Q8_0"), kQ3_K = ggmlType("Q3_K"), kQ
 
 inline int failures = 0;
 
-// One tensor of the MLX quantization fixture (dev/tests/fixtures/mlx-quantization), which
-// dev/tools/mlx_quantization_fixture.py writes with MLX: its mode (affine, mxfp4, nvfp4 or mxfp8), bits, group size
-// and shape, MLX's packed codes, scales (bf16, or mxfp4's and mxfp8's E8M0 and nvfp4's E4M3 bytes) and an affine
-// tensor's bf16 biases, and MLX's reading of it, an affine tensor's codes and the fp32 values.
+// One tensor of the MLX quantization fixture (dev/tools/mlx_quantization_fixture.py): MLX's packed codes, scales and
+// biases, and its reading of them.
 struct MlxTensor {
   std::string mode;
   uint32_t bits = 0, group = 0, rows = 0, columns = 0;
@@ -144,10 +138,7 @@ inline void checkGolden(const Goldens &hashes, const std::string &name, std::spa
   if (!matches) std::printf("  %s is now %s\n", name.c_str(), actual.c_str());
 }
 
-// Every byte random and every half scale a random finite half: either sign,
-// zero and subnormal included; an MLX affine format's bf16 scales and biases
-// random finite bf16s; NVFP4's, FP8's and the zero-point formats' blocks as
-// makeNative draws them.
+// Random bytes, and random finite scales of either sign, zero and subnormal included.
 inline std::vector<uint8_t> fixture(Fmt f, uint32_t rows, uint32_t K, uint32_t seed) {
   std::mt19937 rng(seed);
   if (gguf_reference::nvfp4(f) || f == gguf_reference::FP8 || gguf_reference::zeroPoint(f))
@@ -168,19 +159,14 @@ inline std::vector<uint8_t> fixture(Fmt f, uint32_t rows, uint32_t K, uint32_t s
   });
 }
 
-// The GGUF tensor type of a format's tensors: its table type, or llama.cpp's
-// NVFP4 for NVFP4, whose native rows the loader builds from it; none for the
-// loader's other formats (MLX affine, FP8, and NVFP4's 64-element form, which
-// NVFP4 rows that are not whole 256-element blocks take).
+// The GGUF tensor type of a format's tensors, for NVFP4 llama.cpp's; none for the formats that only the loader has.
 inline std::optional<uint32_t> ggufType(uint32_t format) {
   if (format == GGUF_FMT_NVFP4) return model::ggml::kNVFP4;
   if (quant_loader_format(format)) return std::nullopt;
   return kQuantFormats[format].ggml_type;
 }
 
-// block_nvfp4 rows of llama.cpp's NVFP4 (ggml type 40), every byte random,
-// so their scales take every byte: 0x7F, which UE4M3 reads as 0, and those
-// of bit 7, which it ignores, included.
+// Random block_nvfp4 rows, whose scales take every byte: 0x7F, which reads as 0, and those of bit 7, which is ignored.
 inline std::vector<uint8_t> blockNvfp4Fixture(uint32_t rows, uint32_t K, uint32_t seed) {
   std::mt19937 rng(seed);
   std::vector<uint8_t> blocks(size_t(rows) * K / 64 * gguf_reference::kBlockNvfp4Bytes);
@@ -188,8 +174,7 @@ inline std::vector<uint8_t> blockNvfp4Fixture(uint32_t rows, uint32_t K, uint32_
   return blocks;
 }
 
-// F32 values in [-1, -0.5] and [0.5, 1], optionally exact bf16 values (the
-// low half of every word zero), as a bf16 checkpoint converted to F32 has.
+// In [-1, -0.5] and [0.5, 1], optionally exact bf16 values, as a bf16 checkpoint converted to F32 has.
 inline std::vector<uint8_t> floatValues(uint64_t count, uint32_t seed, bool bfloat16 = false) {
   std::vector<uint8_t> bytes(count * 4);
   for (uint64_t i = 0; i < count; ++i) {
@@ -201,12 +186,8 @@ inline std::vector<uint8_t> floatValues(uint64_t count, uint32_t seed, bool bflo
   return bytes;
 }
 
-// Values for Q8_0 quantization (gguf_reference::quantizeQ8_0), per 32: block
-// 0 zeros (d 0); block 1 of largest magnitude 127, so that d is 1 and the
-// others, halves exact in BF16 and F16, are ties, which roundf takes away
-// from zero; block 2 of a negative largest magnitude; the others uniform
-// draws of scale 2^e, e cycling from -28 to 4, which take d through fp16's
-// normal and subnormal range and below it, to 0.
+// Values for Q8_0, per 32: zeros; ties at d 1; a negative largest magnitude; then draws whose d runs through fp16's
+// normal and subnormal range to 0.
 inline std::vector<float> q8_0Values(uint64_t count, uint32_t seed) {
   std::mt19937 rng(seed);
   std::vector<float> values(count);
@@ -221,8 +202,7 @@ inline std::vector<float> q8_0Values(uint64_t count, uint32_t seed) {
   return values;
 }
 
-// The ggml type of each quantized tensor, by name or by its name without the
-// "blk.N." prefix; every other tensor is F32.
+// By name or by its name without the "blk.N." prefix; every other tensor is F32.
 using TensorTypes = std::map<std::string, uint32_t>;
 
 inline uint32_t typeOf(const TensorTypes &types, const std::string &name) {
@@ -232,9 +212,7 @@ inline uint32_t typeOf(const TensorTypes &types, const std::string &name) {
   return found == types.end() ? model::ggml::kF32 : found->second;
 }
 
-// The architecture of a GGUF of a fixture geometry, each layout's
-// ggufArchitecture: flint for one without GDN layers, qwen4exp for
-// hyper-connected streams, else qwen35moe or qwen35 by its FFN.
+// The architecture of a GGUF of a fixture geometry, each layout's ggufArchitecture.
 inline std::string architecture(const model::QwenTargetDimensions &g) {
   if (g.layers && !g.gdnLayerCount()) return "flint";
   return g.hyperConnected() ? "qwen4exp" : g.ffnKind == model::QwenFfnKind::SparseMoe ? "qwen35moe" : "qwen35";
@@ -243,16 +221,7 @@ inline std::string architecture(const model::QwenTargetDimensions &g) {
 // The rows of a fixture's PLE table.
 inline constexpr uint64_t kPleTableRows = 96;
 
-// Every tensor of the geometry, without data (a header's tensor table), in
-// the order GGUF converters write them: with hyper-connected streams, mixes
-// in place of the norms around each mixer and the output norm; with a QSA
-// indexer, its tensors in each full-attention layer; with a PLE embedding,
-// its tensors in the layer it feeds and its table of `pleRows` rows; and in
-// a flint GGUF, each layer's sinks after its attention and its norm before
-// the FFN named ffn_norm. The queries hold their gate where the attention
-// has one (attentionGate), a MoE geometry's leading layers are dense
-// (isMoeLayer), and its shared expert is sharedExpertSlices routed experts
-// wide, with a scalar gate where its blocks have one (sharedExpertGate).
+// Every tensor of the geometry, without data, in the order converters write them.
 inline std::vector<Tensor> tensorTable(const model::QwenTargetDimensions &g, const TensorTypes &types,
                                        uint64_t pleRows = kPleTableRows) {
   std::vector<Tensor> tensors;
@@ -369,9 +338,7 @@ struct SmallTarget {
   [[nodiscard]] test_gguf::Bytes &data(const std::string &name) { return tensorNamed(tensors, name).data; }
 };
 
-// Random values for every tensor, one seed each in file order from seed + 1:
-// quantized tensors in their format's blocks, the others F32, bf16-exact
-// where the kernels read them as bf16.
+// One seed each in file order: in the format's blocks, or F32 that bf16 holds exactly where the kernels read it so.
 inline void randomize(std::vector<Tensor> &tensors, uint32_t seed) {
   for (Tensor &tensor : tensors) {
     uint64_t rows = 1;
@@ -382,13 +349,8 @@ inline void randomize(std::vector<Tensor> &tensors, uint32_t seed) {
   }
 }
 
-// The targets the golden images were recorded from, seeds included. dense: a
-// GDN layer and a full-attention layer in eight formats (Q4_K, Q5_K, Q6_K,
-// Q3_K, Q8_0, IQ4_XS, IQ4_NL and IQ3_S; gguf-preparation's repack check covers
-// every format), Q8_0 alpha/beta and permuted value-head rows, seeds 901-928.
-// moe: one qwen35moe layer with F32 alpha/beta, router and shared-expert
-// scalar gate and 3-D expert tensors, its seeds after dense's and output_norm
-// first in its file.
+// The targets the golden images were recorded from, seeds included: dense, a GDN and an attention layer in eight
+// formats; moe, one layer whose output_norm comes first in its file.
 inline SmallTarget smallTarget(bool moe) {
   SmallTarget target;
   model::QwenTargetDimensions &g = target.geometry;
@@ -450,9 +412,7 @@ inline SmallTarget smallTarget(bool moe) {
   return target;
 }
 
-// A small qwen4exp target: a GDN and a full-attention layer of a dense FFN,
-// four hyper-connected streams, a QSA indexer and a PLE embedding that feeds
-// the GDN layer.
+// A GDN and an attention layer, four hyper-connected streams, a QSA indexer and a PLE embedding.
 inline model::QwenTargetDimensions qwen4ExpGeometry() {
   model::QwenTargetDimensions g;
   g.layers = 2;
@@ -483,8 +443,7 @@ inline model::QwenTargetDimensions qwen4ExpGeometry() {
   return g;
 }
 
-// Its quantized tensors, Q8_0 but for the hyper-connection projections,
-// which each test sets.
+// Its quantized tensors, Q8_0 but for the hyper-connection projections, which each test sets.
 inline TensorTypes qwen4ExpTypes() {
   return {{"attn_qkv.weight", kQ8_0},    {"attn_gate.weight", kQ8_0}, {"ssm_out.weight", kQ8_0},
           {"attn_q.weight", kQ8_0},      {"attn_k.weight", kQ8_0},    {"attn_v.weight", kQ8_0},
@@ -493,8 +452,7 @@ inline TensorTypes qwen4ExpTypes() {
           {"output.weight", kQ8_0},      {"token_embd.weight", kQ8_0}, {"per_layer_token_embd.weight", kQ8_0}};
 }
 
-// The tensors with a MoE layer's gate and up experts tensors held as llama.cpp's fused ffn_gate_up_exps
-// (create_tensor_gate_up_exps) in the gate tensor's place: each expert's gate rows, then its up rows.
+// A MoE layer's gate and up held as llama.cpp's fused ffn_gate_up_exps: each expert's gate rows, then its up rows.
 inline std::vector<Tensor> withFusedGateUp(std::vector<Tensor> tensors, uint32_t layer, uint64_t experts) {
   const std::string prefix = "blk." + std::to_string(layer) + ".";
   Tensor up = tensorNamed(tensors, prefix + "ffn_up_exps.weight");
@@ -543,12 +501,7 @@ inline std::vector<Tensor> withFusedLayers(std::vector<Tensor> tensors, const mo
   return tensors;
 }
 
-// The architecture metadata a GGUF of the geometry declares: with
-// hyper-connected streams their keys, with a QSA indexer its keys and each
-// layer's compress ratio, with a PLE embedding its keys and layer, with GDN
-// layers their keys and the rotated dimensions, and in a flint GGUF its
-// window, dense layers, shared slices and routing and its two layer
-// patterns.
+// The metadata a GGUF of the geometry declares, with the keys of each part it has.
 inline std::vector<test_gguf::Key> metadata(const model::QwenTargetDimensions &g) {
   const std::string arch = architecture(g);
   const bool hybrid = g.gdnLayerCount() != 0;

@@ -40,7 +40,7 @@ readout.
    - the 20 highest logits, with ties broken toward the lower id.
 
    The engine carries both as one `ScoreReadout`, the `DoneEvent`'s
-   `score`. The native protocol (version 21) appends
+   `score`. The native protocol (version 22) appends
    `f64 log_normalizer, u32 top_count, u32 ids[], f32 logits[]` after the
    option logits, only when there are option logits; generation Done events
    keep their bytes. CPU cost is about 1 ms per score request.
@@ -80,6 +80,10 @@ readout.
    - GDN layers (`ExecutionPlans::gdnPrefill`) scan by tokens at any rows. From
      a number of rows a GPU core on, a prompt's other chunks scan in blocks that
      start with the run's first row, so their rounding follows the cut.
+   - Qwen4's PLE lead stays whole, its block lists are ranked in bf16 rather than
+     by INT8 codes and read alone rather than in pairs, and its hyper-connection
+     norms run the loaded kernel at any rows. Each is a choice by the chunk's rows
+     otherwise.
    - The first-token head (`addHeadBatch`) runs `scoreLinear()` where a score
      request reads one of its rows.
    - Inkling-2-Mini's attention projections and message gates

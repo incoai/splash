@@ -49,7 +49,7 @@ struct Case {
 };
 
 MetalBuffer zeros(MetalBackend &backend, uint64_t bytes, const char *name) {
-  MetalBuffer buffer = backend.allocateBuffer(std::max<uint64_t>(bytes, 16), metal::BufferStorage::Shared, name);
+  MetalBuffer buffer = backend.allocateBuffer(bytes, metal::BufferStorage::Shared, name);
   std::memset(buffer.contents(), 0, buffer.sizeBytes());
   return buffer;
 }

@@ -1,28 +1,8 @@
-// The hot block cache of spilled K/V (model::KvBlockCache) on Qwen3.8-Flash-
-// Next's attention at two layers: a resolve leaves a block of a Full page to
-// the page table (SPLASH_ATTENTION_PAGED), as it does every block of a lane
-// none of whose pages holds only its index, and places every other in a slot
-// of its layer's: a block it holds stays where it is, and a block it misses is
-// read once, whatever lanes list it, a page's misses in one read from its
-// first missed block to its last; it keys a block by its tier copy and
-// refuses an Index page without one. It refuses a resolve that misses more
-// blocks than it has slots it does not use, before it claims one. It grows to
-// the floors of the lanes that hold one, then toward its target an extent at
-// a time while any does, keeps its blocks when it grows, gives back what is
-// above the floors, and a refusal changes nothing. A block read twice in vain
-// fails every lane that lists it, once, and the next resolve reads it again;
-// one read once more succeeds. And, int8 and bf16, a verify's attention
-// through the resolve's locations, with the pool's K/V of its Index pages
-// overwritten, gives the bits it gives through the page tables alone, also
-// once its blocks' copies changed after the cache read them (an adoption,
-// which keeps a block's id) and from cached blocks: lanes of one tile at a
-// lane cap of 8, lanes of 12 rows at a cap of 16, whose tiles' lists follow
-// the lanes before them, and lanes of 5 rows at a cap of 16, whose second
-// tile's lists are empty.
 #include "AttentionFixture.hpp"
 #include "TestAdmission.hpp"
 #include "TestBuffers.hpp"
 #include "TestChecks.hpp"
+#include "TestFamilies.hpp"
 #include "TestKvTier.hpp"
 #include "metal/CommandGraph.hpp"
 #include "metal/MetalBackend.hpp"
@@ -62,10 +42,8 @@ using test::sourcesOf;
 using test::TestKvCopy;
 
 constexpr uint32_t kExtentPages = 256, kPlaces = 8;
-// An extent's slots per layer.
 constexpr uint32_t kExtentSlots = kExtentPages * kPlaces;
-// The blocks a verify row selects: a lane of 16 rows selects 1,024 slots,
-// beside the floors' spare of eight rows' 512 (SparseKvShape::requiredSlots).
+// A lane of 16 rows selects 1,024 slots, more than the 512 that the floors keep spare.
 constexpr uint32_t kSelectedBlocks = 64;
 
 constexpr model::SparseKvShape shapeOf(uint32_t selectedBlocks) {
@@ -89,12 +67,10 @@ KvBlockCache makeCache(MetalBackend &backend, kv::Layout layout, uint32_t target
                        .format = kv::SlotFormat(layout)});
 }
 
-// A page's tier copy, whose bytes a resolve reads into its slots.
 std::shared_ptr<TestKvCopy> copyOf(kv::Layout layout) {
   return std::make_shared<TestKvCopy>(std::vector<std::byte>(kv::SlotFormat(layout).payloadBytes(), std::byte{7}));
 }
 
-// Every block of pages [first, end).
 std::vector<uint32_t> blocksOf(uint32_t first, uint32_t end) {
   std::vector<uint32_t> blocks;
   for (uint32_t block = first * kPlaces; block < end * kPlaces; ++block) blocks.push_back(block);
@@ -103,11 +79,7 @@ std::vector<uint32_t> blocksOf(uint32_t first, uint32_t end) {
 
 using Lanes = std::vector<std::shared_ptr<const KvPageSources>>;
 
-// Resolves each lane's list of `blocks`, ascending, which every row of the
-// lane's first tile part selects (the lists leave its second part's empty),
-// in a command of its own that makes the lists first, as QSA's selection
-// does (PagedAttention::addBlockLists of the rows' masks, the rows past every
-// block); returns each lane's locations.
+// Every row of a lane's first list selects its `blocks`; the command makes the lists first, as QSA does.
 std::vector<std::vector<uint32_t>> resolve(MetalBackend &backend, KvBlockCache &cache, uint32_t layer,
                                            const Lanes &lanes, const std::vector<std::vector<uint32_t>> &blocks,
                                            const std::shared_ptr<KvReadStats> &stats) {
@@ -159,8 +131,7 @@ void resolvesEntries(MetalBackend &backend) {
   require(cache.reserveLane(0).granted() && cache.reserveLane(1).granted() &&
               cache.stats().slotsPerLayer == 2 * kExtentSlots && cache.stats().lanes == 2,
           "two lanes' floors are not two extents");
-  // Lane 0's pages 2-37 hold only their index; lane 1 shares its pages 2-19
-  // and holds its own pages 20-29.
+  // Lane 0's pages 2-37 hold only their index; lane 1 shares its pages 2-19 and holds its own pages 20-29.
   std::vector<std::shared_ptr<TestKvCopy>> copies;
   std::vector<KvPageSource> first(40), second(40);
   for (uint32_t page = 2; page < 38; ++page) {
@@ -198,7 +169,6 @@ void resolvesEntries(MetalBackend &backend) {
               !stats->readFailures,
           "a resolve's counts are off");
   for (const auto &copy : copies) require(copy->reads() == 1, "a page's missed blocks were not one read");
-  // The next step finds every block where it was.
   auto again = std::make_shared<KvReadStats>();
   require(resolve(backend, cache, 0, lanes, blocks, again) == located && !again->misses && again->hits == 448,
           "a block the cache holds moved or was read again");
@@ -214,8 +184,7 @@ void resolvesEntries(MetalBackend &backend) {
               totals.bytes == 2 * extentBytes(layout),
           "the cache's totals are not its commands' counts");
   require(cache.takeFailures().empty(), "a resolve that read every block failed one");
-  // A lane none of whose pages holds only its index reads every block
-  // through its table, and so does a page whose source names no block.
+  // A page whose source names no block reads through its table too.
   std::vector<KvPageSource> unnamed(4);
   unnamed[1] = {0, copies.front()};
   const auto paged = resolve(backend, cache, 0, {nullptr, sourcesOf(unnamed)}, {blocksOf(0, 4), blocksOf(0, 4)},
@@ -226,10 +195,7 @@ void resolvesEntries(MetalBackend &backend) {
   std::cout << "kv_block_cache_test: resolves PASS\n";
 }
 
-// A resolve it refuses fails its command, after which the backend serves no
-// other: each runs on a backend of its own. It refuses an Index page without
-// its copy, and more misses than its slots: without a floor it has none;
-// with one, a lane's floor and its margin, 2048.
+// A refused resolve fails its backend, so each has its own.
 void refusesWhatItCannotPlace(const char *metallib) {
   const kv::Layout layout = layoutOf(kv::Format::Int8);
   std::vector<KvPageSource> pages(300);
@@ -266,9 +232,7 @@ void refusesWhatItCannotPlace(const char *metallib) {
   std::cout << "kv_block_cache_test: refusals PASS\n";
 }
 
-// A page's blocks a resolve misses in a layer are one read, from the first
-// to the last, the records between included; its hits and the blocks of
-// other layers stay out of it.
+// From the first miss to the last, the records between included.
 void readsAPagesMissesAtOnce(MetalBackend &backend) {
   const kv::Layout layout = layoutOf(kv::Format::Int8);
   const kv::SlotFormat format(layout);
@@ -292,7 +256,7 @@ void readsAPagesMissesAtOnce(MetalBackend &backend) {
   require(stats->misses == 11 && stats->readBytes == span(1, 4) + span(7, 7) + span(0, 7) &&
               copies[0]->reads() == 1 && copies[1]->reads() == 1 && copies[2]->reads() == 1 && !copies[3]->reads(),
           "a page's missed blocks were not one read across them");
-  // Page 0's blocks 2 and 6 are its misses now, around a block it holds.
+  // Page 0's blocks 2 and 6 miss, around a block it holds.
   auto next = std::make_shared<KvReadStats>();
   static_cast<void>(resolve(backend, cache, 1, lanes, {{2, 4, 6}}, next));
   require(next->hits == 1 && next->misses == 2 && next->readBytes == span(2, 6) && copies[0]->reads() == 2,
@@ -332,9 +296,6 @@ void growsAndReleases(MetalBackend &backend) {
   auto grown = std::make_shared<KvReadStats>();
   static_cast<void>(resolve(backend, cache, 0, lanes, {blocksOf(0, 256)}, grown));
   require(grown->hits == 200 * kPlaces && grown->misses == 56 * kPlaces, "growing lost the cache's blocks");
-  // A second lane's floor fits; giving back what is above the floors, an
-  // extent a call, keeps two lanes' (2,560 slots, two extents), then one
-  // lane's.
   // holdsLane() is the lane's own floor, not room the cache has for one.
   require(!cache.holdsLane(1), "a lane held a floor it was not granted");
   require(cache.reserveLane(1).granted() && cache.holdsLane(1) && cache.stats().bytes == 4 * extent &&
@@ -365,9 +326,7 @@ void growsAndReleases(MetalBackend &backend) {
           "an idle reclaim kept a cache no lane needs");
   rejects([&] { static_cast<void>(cache.reserveLane(model::ExecutionLimits::maximumBatchWidth)); }, "no such lane",
           "a floor past the lanes was reserved");
-  // A floor of two extents asks one admission for both, with room for one
-  // and a half: refused, it asked for the two it lacks, which is what the
-  // ledger frees for, and keeps neither; with room for two it takes both.
+  // Refused with room for one and a half, it keeps neither.
   uint64_t room = extent + extent / 2;
   std::vector<uint64_t> asked;
   KvBlockCache wide = makeCache(
@@ -392,16 +351,6 @@ void growsAndReleases(MetalBackend &backend) {
   std::cout << "kv_block_cache_test: growth and release PASS\n";
 }
 
-// A lane's floor allocates what lanesShortfallBytes(1) says one more lane
-// lacks, nothing once the floors' extents hold it; lanes waiting together
-// lack their floors once. Growth under a passed admission consults
-// it, not the cache's, and a refusal changes nothing. As an elastic pool
-// (model::HotBlocksPool): the lanes' floors are its floor and an extent its
-// unit, given back above the floors one at a time or all at once, counted
-// with the time it took; it grows toward its target while a lane holds a
-// floor; its value is its resolves' hits and ghost hits, the bytes of the
-// blocks its layers gave up lately, the read time of a block it missed and
-// the bytes it reads into, a slot of one layer.
 void growsAsAPool(MetalBackend &backend) {
   const kv::Layout layout = layoutOf(kv::Format::Int8);
   const uint64_t extent = extentBytes(layout);
@@ -413,9 +362,7 @@ void growsAsAPool(MetalBackend &backend) {
     return test::admitAll(bytes, allocate);
   });
   require(cache.extentBytes() == extent, "the cache's extent is not the pool's");
-  // One lane's floor is an extent, two lanes' two and three lanes' too: a
-  // lane without a floor lacks one more lane's, and three lanes waiting for
-  // theirs lack two extents together, not one each.
+  // Three lanes that wait lack two extents together, not one each.
   require(cache.lanesShortfallBytes(3) == 2 * extent && !cache.lanesShortfallBytes(0),
           "the floors of lanes waiting together were not counted once in whole extents");
   for (const uint32_t lane : {0u, 1u, 2u}) {
@@ -448,10 +395,7 @@ void growsAsAPool(MetalBackend &backend) {
               !pool.state().growUnitBytes && static_cast<bool>(pool.grow(test::admitAll)) &&
               cache.stats().bytes == 4 * extent,
           "the pool grew past its target");
-  // Resolves in one extent's slots of a layer: a page set's blocks, its first
-  // half again (used again, kept), half as many other blocks, which evict
-  // the second half as ghosts, and the second half again, its claims ghost
-  // hits.
+  // Half the blocks are used again, the others evicted as ghosts and claimed again.
   cache.releaseLane(1);
   cache.releaseLane(2);
   require(pool.release(UINT64_MAX) == 3 * extent && cache.stats().bytes == extent && !pool.state().releaseUnitBytes,
@@ -470,19 +414,16 @@ void growsAsAPool(MetalBackend &backend) {
     static_cast<void>(resolve(backend, cache, 0, {sourcesOf(turn.pages)}, {blocksOf(turn.first, turn.end)}, stats));
     cache.mergeStats(*stats);
   }
-  // Above the floor an extent at a time.
   require(static_cast<bool>(pool.grow(test::admitAll)) && static_cast<bool>(pool.grow(test::admitAll)) &&
               pool.state().releaseUnitBytes == extent && pool.release(1) == extent &&
               cache.stats().bytes == 2 * extent,
           "a release of one unit did not give back an extent");
-  // Once the last lane gives up its floor nothing reads the extents left:
-  // they cost only their rebuild, and the floor is nothing.
+  // Without lanes nothing reads the extents left: they cost only their rebuild, and the floor is nothing.
   cache.releaseLane(0);
   state = pool.state();
   require(state.rebuildOnly && !state.floorBytes && state.releaseUnitBytes == extent,
           "the extents no lane reads are not a pool unit that costs only its rebuild");
-  // A Start may take those extents, so a lane waiting for its floor lacks
-  // the whole floor, though its reserveLane() allocates nothing now.
+  // A Start may take those extents, so a lane that waits lacks the whole floor, though reserveLane() allocates nothing.
   allocated = 0;
   require(cache.lanesShortfallBytes(1) == extent && cache.reserveLane(0).granted() && !allocated,
           "a waiting lane's floor counted on extents a Start may take");
@@ -491,10 +432,7 @@ void growsAsAPool(MetalBackend &backend) {
   std::cout << "kv_block_cache_test: shortfall, admitted growth and the pool PASS\n";
 }
 
-// With the target no more than the floors (the default: no
-// --sparse-kv-memory), no lane reads above its floor: the extents a lane's
-// release leaves above the floors cost only their rebuild, and a lane
-// waiting for its floor counts only on the floors held.
+// No lane reads above its floor then.
 void aTargetAtTheFloorsIsRebuildOnly(MetalBackend &backend) {
   const kv::Layout layout = layoutOf(kv::Format::Int8);
   const uint64_t extent = extentBytes(layout);
@@ -533,10 +471,12 @@ void failsTheLanesOfUnreadBlocks(MetalBackend &backend) {
   auto stats = std::make_shared<KvReadStats>();
   static_cast<void>(resolve(backend, cache, 0, lanes, {blocksOf(0, 8), blocksOf(4, 6)}, stats));
   require(stats->misses == 64 && stats->readFailures == kPlaces, "a page's failed reads are not counted");
-  require(cache.takeFailures() == std::vector<KvReadFailure>{{0, 6}, {1, 6}},
-          "a block that could not be read did not fail each lane that listed it, once");
+  const std::vector<KvReadFailure> failures = cache.takeFailures();
+  require(failures.size() == 2 * kPlaces && std::ranges::count(failures, KvReadFailure{0, 6}) == kPlaces &&
+              std::ranges::count(failures, KvReadFailure{1, 6}) == kPlaces,
+          "a block that could not be read did not fail each lane that listed it");
   require(cache.takeFailures().empty(), "failures were taken twice");
-  // Their slots were freed: the next resolve reads them again.
+  // Their slots were freed, so the next resolve reads them again.
   copies[5]->failAll = false;
   auto again = std::make_shared<KvReadStats>();
   static_cast<void>(resolve(backend, cache, 0, lanes, {blocksOf(0, 8), {}}, again));
@@ -545,21 +485,20 @@ void failsTheLanesOfUnreadBlocks(MetalBackend &backend) {
   std::cout << "kv_block_cache_test: read failures PASS\n";
 }
 
-// Block `block` of a lane's history as its record holds it (kv::SlotFormat):
-// its four tokens of each tensor, head by head: keys, key scales, values,
-// value scales (int8 only).
+// Its tokens of each tensor, head by head: keys, key scales, values, value scales.
 template <typename T>
 std::vector<std::byte> recordOf(const test::AttentionFixture &fixture, uint32_t lane, uint32_t block) {
   constexpr bool scaled = std::is_same_v<T, int8_t>;
-  constexpr uint32_t tokens = SPLASH_ATTENTION_BLOCK_TOKENS, dimensions = SPLASH_KV_HEAD_DIMENSION;
-  const uint32_t heads = fixture.plan().shape.kvHeads, first = block * tokens;
+  constexpr uint32_t tokens = SPLASH_ATTENTION_BLOCK_TOKENS;
+  const uint32_t heads = fixture.plan().shape.kvHeads, dimensions = fixture.plan().shape.headDimension;
+  const uint32_t first = block * tokens;
   std::vector<std::byte> record;
   const auto append = [&](const void *data, size_t bytes) {
     const auto *from = static_cast<const std::byte *>(data);
     record.insert(record.end(), from, from + bytes);
   };
   for (uint32_t head = 0; head < heads; ++head)
-    append(fixture.keyRow<T>(lane, head, first), tokens * dimensions * sizeof(T));
+    append(fixture.keyOf<T>(lane, head, first, 0), tokens * dimensions * sizeof(T));
   if (scaled)
     for (uint32_t head = 0; head < heads; ++head)
       append(fixture.scale(lane, SPLASH_KV_KEY_SCALES, head, first), tokens * sizeof(float));
@@ -571,25 +510,25 @@ std::vector<std::byte> recordOf(const test::AttentionFixture &fixture, uint32_t 
   return record;
 }
 
-// Overwrites the K/V of a lane's page in the pool.
 template <typename T> void overwrite(const test::AttentionFixture &fixture, uint32_t lane, uint32_t page) {
   for (uint32_t token = page * kv::kPageTokens; token < (page + 1) * kv::kPageTokens; ++token)
     for (uint32_t head = 0; head < fixture.plan().shape.kvHeads; ++head) {
-      std::memset(fixture.keyRow<T>(lane, head, token), 0x5a, SPLASH_KV_HEAD_DIMENSION * sizeof(T));
-      std::memset(fixture.valueOf<T>(lane, head, token, 0), 0x5a, SPLASH_KV_HEAD_DIMENSION * sizeof(T));
+      for (uint32_t dimension = 0; dimension < fixture.plan().shape.headDimension; ++dimension) {
+        std::memset(fixture.keyOf<T>(lane, head, token, dimension), 0x5a, sizeof(T));
+        std::memset(fixture.valueOf<T>(lane, head, token, dimension), 0x5a, sizeof(T));
+      }
       if constexpr (std::is_same_v<T, int8_t>)
         for (const uint32_t tensor : {SPLASH_KV_KEY_SCALES, SPLASH_KV_VALUE_SCALES})
           *fixture.scale(lane, tensor, head, token) = 1e6f;
     }
 }
 
-// Lanes of `rows` rows at a lane cap of `cap`: each lane's tiles at the cap
-// take their lists after the lanes before it.
+// Each lane takes `cap` rows' lists after the lanes before it.
 template <typename T>
 void attendsThroughLocations(MetalBackend &backend, kv::Format format, uint32_t rows, uint32_t cap) {
   using Tensor = test::AttentionFixturePlan::Tensor;
   constexpr uint32_t kQueryHeads = 24, kLayer = 1, kTokens = SPLASH_ATTENTION_BLOCK_TOKENS;
-  const uint32_t laneLists = kv::attentionLists(cap);
+  const uint32_t laneLists = kv::attentionLists(cap, kv::kAttentionListRows);
   const kv::Layout layout = layoutOf(format);
   const test::AttentionShape shape{kQueryHeads, layout.kvHeads, layout.headDimension, format, true};
   const test::AttentionFixturePlan::Histories histories{1503, 1219};
@@ -605,12 +544,10 @@ void attendsThroughLocations(MetalBackend &backend, kv::Format format, uint32_t 
   fixture.fill();
   const auto chunks = fixture.sequences();
   const ops::AttentionPlan verify =
-      ops::PagedAttention::plan(std::span(chunks).first(lanes), kQueryHeads, plan.layout(), ops::kApple10Attention,
+      ops::PagedAttention::plan(std::span(chunks).first(lanes), kQueryHeads, plan.layout(),
+                                test::onCores(ops::kApple10Attention, 32),
                                 ops::Int8Activations::On, fixture.workspace(), ops::StepKind::Decode);
-  // Each row of lane 0 selects every other block of its history besides its
-  // own, as QSA's lists do (masks of each lane's rows, a bit a block); lane
-  // 1's rows select blocks 1, 2 and 5 of each page, so that a page's read
-  // starts past its first record and passes over records it does not place.
+  // Lane 0 every other block and its own; lane 1 blocks 1, 2 and 5 of each page, so that a read passes over records.
   const uint32_t visible = std::max(histories[0], histories[1]) + rows, words = visible / kTokens / 32 + 1;
   const MetalBuffer masks = test::sharedBuffer(backend, uint64_t{lanes} * rows * words * sizeof(uint32_t));
   std::memset(masks.contents(), 0, masks.sizeBytes());
@@ -627,8 +564,7 @@ void attendsThroughLocations(MetalBackend &backend, kv::Format format, uint32_t 
     }
     sequences.push_back({lane, cap, histories[lane], lane * laneLists});
   }
-  // Lists and counts of no earlier list: a count the lists leave unwritten
-  // names entries past every page.
+  // A count the lists leave unwritten names entries past every page.
   const uint32_t stride = visible / kTokens + 1, lists = lanes * laneLists;
   const ops::AttentionBlocks blocks{test::sharedBuffer(backend, uint64_t{lists} * stride * sizeof(uint32_t)),
                                     test::sharedBuffer(backend, lists * sizeof(uint32_t)), stride, 0};
@@ -646,10 +582,7 @@ void attendsThroughLocations(MetalBackend &backend, kv::Format format, uint32_t 
     return std::vector<uint16_t>(output, output + fixture.buffer(Tensor::Output).sizeBytes() / sizeof(uint16_t));
   };
   const std::vector<uint16_t> resident = attend(nullptr, {}, nullptr);
-  // Every page of committed history but each third holds only its index;
-  // its copy holds the pool's records, and the pool's K/V is overwritten.
-  // The cache first read the blocks of other copies of those pages, which
-  // hold other bytes: the blocks keep their ids, their copies changed.
+  // The cache first read other copies of the same blocks, so only the copy's key tells them apart.
   const kv::SlotFormat slots(layout);
   KvBlockCache cache = makeCache(backend, layout, 2);
   require(cache.reserveLane(0).granted() && cache.reserveLane(1).granted(), "the floors were refused");
@@ -678,7 +611,7 @@ void attendsThroughLocations(MetalBackend &backend, kv::Format format, uint32_t 
   require(attend(&cache, earlier, read) != resident, "attention through other copies' bytes did not differ");
   auto stats = std::make_shared<KvReadStats>();
   require(attend(&cache, sources, stats) == resident, "attention through the resolve's locations differs");
-  // A block two of a lane's lists hold is read once, the second a hit.
+  // A block that two of a lane's lists hold is read once, the second a hit.
   require(stats->misses == read->misses && stats->hits == read->hits,
           "the resolve found blocks of the copies before");
   auto again = std::make_shared<KvReadStats>();
