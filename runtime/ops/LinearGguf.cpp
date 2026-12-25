@@ -234,6 +234,12 @@ void LinearPlan::requireConfiguration() const {
                                   "unsplit, whole 64-input units and no epilogue but the residual");
     return;
   }
+  if (c.scaled()) {
+    if (k % 512 || c.splits != 1 || c.oneGateUpPass ||
+        (workload_.epilogue != LinearEpilogue::None && workload_.epilogue != LinearEpilogue::UpWithGate))
+      throw std::invalid_argument("scaled tiles take 512-element blocks and only the up-with-gate epilogue");
+    return;
+  }
   if (c.tile == LinearTile::GgufColumn) {
     if (workload_.rows > GGUF_COLUMN_ROWS || !c.validSplits() ||
         (c.splits > 1 && k / 32 < c.splits * GGUF_COLUMN_SPLITS) ||
@@ -273,7 +279,7 @@ void LinearPlan::requireConfiguration() const {
 
 uint32_t LinearPlan::storageRows() const noexcept {
   if (trellis_) return trellisStorageRows(workload_.rows, config_.tile == LinearTile::GgufPrefill);
-  if (config_.tile == LinearTile::GgufColumn) return workload_.rows;
+  if (config_.tile == LinearTile::GgufColumn || config_.scaled()) return workload_.rows;
   if (config_.tile == LinearTile::GgufMatrix || config_.tile == LinearTile::GgufMatrixInt8)
     return matrixStorageRows(workload_.rows);
   if (config_.tile == LinearTile::GgufRegister) return tableTiles(workload_.rows) * GGUF_TABLE16_ROWS;
@@ -293,6 +299,7 @@ uint32_t LinearPlan::stagedColumns() const noexcept {
 
 LinearScratchSize LinearPlan::scratchSize() const noexcept {
   const auto [n, k] = workload_.matrix;
+  if (config_.scaled()) return {.rotated = uint64_t{workload_.rows} * k * 2};
   if (trellis_) {
     const bool split = config_.splits > 1;
     return {.partials = split ? uint64_t{config_.splits} * workload_.rows * n * sizeof(float) : 0,
@@ -419,6 +426,8 @@ PreparedInput Linear::addGguf(metal::CommandGraph &graph, const LinearBuffers &b
     return part.prepared;
   }
   switch (plan.configuration().tile) {
+  case LinearTile::ScaledPrefill:
+  case LinearTile::Scaled: throw std::logic_error("scaled projections require their own dispatch");
   case LinearTile::GgufRegister: addGgufRegister(graph, b, p, plan, gate); break;
   case LinearTile::GgufStaged: addGgufStaged(graph, b, p, plan, gate); break;
   case LinearTile::GgufPrefill: addGgufPrefill(graph, b, p, plan, gate); break;

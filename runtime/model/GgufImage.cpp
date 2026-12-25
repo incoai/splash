@@ -678,6 +678,11 @@ std::string imageFormats(const Image &image) {
                     std::to_string(source.rotOut));
   };
   for (const OqhSection &part : image.trellis) trellis(part);
+  for (const ScaledSection &part : image.scaled) {
+    const auto &d = part.descriptor;
+    lines.push_back(part.name + " scaled-v1/" + std::to_string(d.p0) + " " + std::to_string(d.outputSize) +
+                    "x" + std::to_string(d.inputSize));
+  }
   if (image.experts) {
     if (image.experts->trellis.front().source)
       for (const auto &part : image.experts->trellis) trellis(part);
@@ -847,6 +852,16 @@ void ImageBuilder::gatheredPlanes(std::vector<TensorRows> parts, uint64_t column
     repack(std::move(tensor));
     run = end;
   }
+}
+
+void ImageBuilder::scaled(ScaledSection part) {
+  const auto &d = part.descriptor;
+  const auto bytes = d.encode();
+  image_.fills.push_back({section(bytes.size()), {bytes.begin(), bytes.end()}});
+  part.words = section(d.plane0Bytes);
+  part.parameters = section(d.plane1Bytes);
+  part.groups = section(d.metaTotalBytes);
+  image_.scaled.push_back(std::move(part));
 }
 
 void ImageBuilder::trellis(const std::string &name, const OqhProjection &source, uint32_t first, uint32_t rows,

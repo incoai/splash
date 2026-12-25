@@ -79,7 +79,9 @@ enum class LinearTile : uint8_t {
   GgufPrefillInt8,  // int8 activations against the weights' exact codes; not exact, K splits in one threadgroup
   GgufColumn,       // at most GGUF_COLUMN_ROWS rows as a GEMV in registers
   GgufMatrix,       // matmul2d on 16-row fragments from registers, on the column tile's grid
-  GgufMatrixInt8    // the same of GgufPrefillInt8's codes, for up to kMatrixGroupRows rows
+  GgufMatrixInt8,   // the same of GgufPrefillInt8's codes, for up to kMatrixGroupRows rows
+  Scaled,           // direct per-row products of scaled Hadamard weights
+  ScaledPrefill     // 32-row tiles for ternary segments
 };
 // The most rows of one decode tile, and of a staged plan in bf16.
 inline constexpr uint32_t kMaximumDecodeTileRows = GGUF_ROW_GROUP_ROWS;
@@ -200,6 +202,9 @@ struct LinearConfig final {
   bool oneGateUpPass = false;
   // GgufStaged of rotated PQ2_0 segments in int8 activations, with one scale per row and rotation block.
   bool decodeInt8 = false;
+  [[nodiscard]] constexpr bool scaled() const noexcept {
+    return tile == LinearTile::Scaled || tile == LinearTile::ScaledPrefill;
+  }
   [[nodiscard]] constexpr bool validSplits() const noexcept {
     return splits && splits <= kMaximumSplits && !(splits & (splits - 1));
   }

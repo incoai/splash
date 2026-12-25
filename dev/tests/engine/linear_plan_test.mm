@@ -303,6 +303,13 @@ void matrixAndPrefillLaw() {
 
 // A plan of some of a chunk's rows takes the chunk's configuration at its own height, in no more scratch.
 void chunkRowPlans() {
+  const Projection packed(512, 512, BlockWeights{{QuantizedSegment{.outputSize = 512, .inputSize = 512,
+      .formatId = 2, .layout = QuantizedSegment::Layout::Scaled}}});
+  const auto planner = gpu(9, 10);
+  const auto last = planner.plan(packed, 1, LinearEpilogue::None, nullptr, 9);
+  require(last.configuration() == planner.plan(packed, 9).configuration() &&
+              last.configuration() != planner.plan(packed, 8).configuration() && last.scratchSize().rotated == 1024,
+          "a selected row must use its chunk's scaled arithmetic and its own scratch");
   const Projection q4k = blockProjection(5120, 17408, 1), af4 = blockProjection(5120, 17408, 1, GGUF_FMT_AF4G64);
   require(!Linear::plan({{5120, 17408}, 8}, {.tile = LinearTile::GgufMatrix}, q4k).scratchSize().rotated,
           "an ordinary projection's plan of a given tile rotates its input as an oQh one's");

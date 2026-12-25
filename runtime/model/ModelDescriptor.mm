@@ -26,6 +26,7 @@
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <type_traits>
 #include <utility>
 
 namespace splash::model {
@@ -1158,7 +1159,7 @@ void validateVisionConfig(NSDictionary *vision, const ops::VisionLayout &layout,
 // A nil draft leaves the descriptor without one, and so not valid.
 ModelDescriptor describeSourceModel(std::string name, std::string_view targetFormat,
                                     std::string_view visionFormat, NSDictionary *config,
-                                    NSDictionary *draft) {
+                                    NSDictionary *draft, bool packed = false) {
   // A flat config holds the text model's keys at its top level.
   bool flat = false;
   forEachFamily([&](const auto &layout) {
@@ -1183,8 +1184,13 @@ ModelDescriptor describeSourceModel(std::string name, std::string_view targetFor
   // Families may share a model type, so the sizes choose; a refusal reports the family that matches furthest.
   std::optional<TargetLayout> target;
   std::optional<SizeDifference> nearest;
-  forEachFamily([&](const auto &layout) {
+  forEachFamily([&](auto layout) {
     if (!readsModelType(layout, type) || layout.flatConfig != flat || target) return;
+    // Muse Glimmer's two text windows share the same layers and RoPE.
+    // Keep the shorter checkpoint's limit through admission and serving.
+    if constexpr (std::is_same_v<decltype(layout), MuseGlimmerLayout>) {
+      if ([text[@"max_position_embeddings"] isEqual:@131072]) layout.nativeContextTokens = 131072;
+    }
     auto difference = sizeDifference(text, layout, targetSource);
     if (!difference) target = layout;
     else if (!nearest || difference->matched > nearest->matched) nearest = std::move(difference);
@@ -1212,6 +1218,13 @@ ModelDescriptor describeSourceModel(std::string name, std::string_view targetFor
       throw std::invalid_argument("only Muse Glimmer's fractional_q4 draft loads quantized weights");
     requireFractionalQ4Quantization(quantization, schemes);
     dflashLayout.fractionalQ4 = true;
+  }
+  // Packed text releases retain the base configuration but cap total tokens at 128 Ki.
+  if (packed) {
+    auto *layout = std::get_if<MuseGlimmerLayout>(&*target);
+    if (!layout || visionSource != VisionSource::None || targetSource != TargetSource::Safetensors)
+      throw std::invalid_argument("packed weights require a Muse Glimmer text checkpoint");
+    layout->nativeContextTokens = 131072;
   }
   const ops::VisionLayout vision = std::visit(
       [](const auto &layout) { return ops::visionLayout(layout.visionTower, layout.hiddenSize); }, *target);
@@ -1499,7 +1512,8 @@ ModelDescriptor inspectModelRoot(const std::filesystem::path &root) {
     if (!std::filesystem::exists(root / "draft"))
       throw std::invalid_argument("the model's root holds no draft/ for its DFlash2 draft");
     NSDictionary *draft = readObject(root / "draft" / "config.json", "draft config");
-    ModelDescriptor result = describeSourceModel(std::move(name), targetFormat, visionFormat, config, draft);
+    ModelDescriptor result = describeSourceModel(std::move(name), targetFormat, visionFormat, config, draft,
+                                               std::filesystem::exists(root / "target/pack.json"));
     result.sourceIdentity = std::move(sourceIdentity);
     if (!result.valid()) throw std::invalid_argument("incompatible target and draft model");
     if (std::filesystem::exists(root / "lora")) {
@@ -1529,7 +1543,8 @@ std::string_view inspectSourceConfiguration(std::string_view targetFormat, std::
   @autoreleasepool {
     NSDictionary *target = readObject(config, "upstream model config");
     NSDictionary *checkpoint = draft ? readObject(*draft, "draft config") : nil;
-    const ModelDescriptor descriptor = describeSourceModel({}, targetFormat, visionFormat, target, checkpoint);
+    const ModelDescriptor descriptor = describeSourceModel({}, targetFormat, visionFormat, target, checkpoint,
+        targetHeaders && std::filesystem::exists(*targetHeaders / "pack.json"));
     if (descriptor.targetSource == TargetSource::Gguf) {
       if (!targetHeaders) throw std::invalid_argument("a GGUF target is checked with its headers");
       const OpenGguf headers(findTargetGgufs(*targetHeaders), SourceContents::Headers);

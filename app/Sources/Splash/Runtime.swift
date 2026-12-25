@@ -259,6 +259,17 @@ struct Runtime: Sendable {
         let visionFormat: String?
         let visionUnavailable: String?
         let towerSources: Int?
+        // The assembly holds the checked text configuration even for GGUFs.
+        var window: Int? {
+            if files["target/pack.json"] != nil { return 131072 }
+            struct Config: Decodable {
+                struct Text: Decodable { let max_position_embeddings: Int? }
+                let text_config: Text?
+            }
+            guard let file = files["config.json"], file.bytes <= 1_048_576,
+                  let data = try? Data(contentsOf: URL(filePath: file.path)) else { return nil }
+            return (try? JSONDecoder().decode(Config.self, from: data))?.text_config?.max_position_embeddings
+        }
         let quantizableWeights: Bool?
         let reasoning: ModelReasoning?
 
@@ -292,7 +303,7 @@ struct Runtime: Sendable {
                                   draft: record.sources?.draft?.repo,
                                   towerless: record.visionFormat == "none" && record.visionUnavailable == nil,
                                   refusedTowerSources: record.visionUnavailable == nil ? nil : record.towerSources ?? 1,
-                                  quantizableWeights: record.quantizableWeights, reasoning: record.reasoning)
+                                  quantizableWeights: record.quantizableWeights, window: record.window, reasoning: record.reasoning)
         }
         let owners = (try? manager.contentsOfDirectory(at: models, includingPropertiesForKeys: nil)) ?? []
         let named = owners.filter { !$0.lastPathComponent.hasPrefix(".") }
@@ -358,7 +369,7 @@ struct Runtime: Sendable {
               record.model == Self.localPath(path), !record.originals.isEmpty,
               record.originals.values.allSatisfy(\.current) else { return nil }
         return InstalledModel(id: path, family: record.family, quantizableWeights: record.quantizableWeights,
-                              reasoning: record.reasoning)
+                              window: record.window, reasoning: record.reasoning)
     }
 
     /// What each model family makes of the launch options, by its name, as `install/families.py`
@@ -520,6 +531,7 @@ struct InstalledModel: Identifiable, Hashable, Sendable {
     var refusedTowerSources: Int?
     /// Whether Weights set to Auto loads any of its weights otherwise than as stored; nil where its record doesn't say.
     var quantizableWeights: Bool?
+    var window: Int?
     /// What its own chat template makes of the reasoning efforts (its record's `reasoning`); nil
     /// where its record doesn't say, as `quantizableWeights` is.
     var reasoning: ModelReasoning?

@@ -493,9 +493,22 @@ public:
     image_.copy(rows(name, tensor, floatType(tensor), 1, tensor.bytes), Conversion::WidenToFloat32);
   }
 
+  void scaled(const std::string &module, uint32_t bits, uint64_t m, uint64_t k) {
+    const std::string w = module + ".weight.";
+    const bool ternary = bits == 2;
+    const std::vector<uint64_t> shape = ternary ? std::vector<uint64_t>{(m * k + 4) / 5}
+                                               : std::vector<uint64_t>{m, k * bits / 8};
+    image_.scaled({module, scaledDescriptor(bits, m, k), &require(w + "q", {bits == 8 ? "I8" : "U8"}, shape),
+                   &require(w + "d", {"F16"}, {k}),
+                   &require(w + "s", {ternary ? "U8" : "F16"}, {m, k / (ternary ? 128 : 64)}),
+                   ternary ? &require(w + "r", {"F16"}, {m, 1}) : nullptr,
+                   ternary ? &require(w + "g", {"U8"}, {m, k / 64}) : nullptr});
+  }
+
   // In its quantized format, or as stored in bf16 or F16.
   void embedding(const std::string &module) {
     const uint64_t vocabulary = geometry_.vocabularySize, hidden = geometry_.hiddenSize;
+    if (checkpoint_.ternaryPack()) return scaled(module, 3, vocabulary, hidden);
     if (const std::optional<TensorRows> source = quantized(module, vocabulary, hidden)) {
       image_.descriptor(source->type, vocabulary, hidden, {}, {vocabulary * source->rowBytes, 0, 0}, module);
       image_.copy(*source);
@@ -583,11 +596,18 @@ private:
     uint64_t gathered = 0;
     for (const SectionSource &source : sources) {
       const uint64_t count = sources.size() == 1 ? rows : source.rows;
-      parts.push_back(moduleRows(source, count, columns, projectionRows(source.name, moduleRows(source), columns)));
+      if (checkpoint_.ternaryPack()) {
+        const bool affine = source.name == "lm_head" || source.name.ends_with(".k_proj") ||
+                            source.name.ends_with(".v_proj");
+        const bool signedBytes = affine && checkpoint_.require(source.name + ".weight.q").dtype == "I8";
+        scaled(source.name, signedBytes ? 8 : affine ? 4 : 2, count, columns);
+      } else {
+        parts.push_back(moduleRows(source, count, columns, projectionRows(source.name, moduleRows(source), columns)));
+      }
       gathered += count;
     }
     if (gathered != rows) throw WeightStoreError("source tensor type or shape does not match: " + sources.front().name);
-    image_.gatheredPlanes(std::move(parts), columns);
+    if (!parts.empty()) image_.gatheredPlanes(std::move(parts), columns);
   }
 
   // Rows for a float kernel; transposed or widened sources as F32.
@@ -996,6 +1016,7 @@ ModuleNames moduleNames(const SafetensorsCheckpoint &checkpoint) {
   const auto holds = [&](const std::string &table) {
     return checkpoint.find(table + ".weight") || checkpoint.find(table + ".weight_packed");
   };
+  if (checkpoint.ternaryPack()) return ModuleNames::Transformers;
   if (holds("language_model.model.embed_tokens")) return ModuleNames::Mlx;
   if (holds("model.language_model.embed_tokens")) return ModuleNames::Transformers;
   if (holds("model.embed_tokens")) return ModuleNames::MlxLm;

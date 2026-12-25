@@ -2005,6 +2005,17 @@ void testMuseGlimmer(const std::filesystem::path &fixtures) {
   require(released.size() == 627 && byName(written) == byName(released),
           "the release's tensors are not those museGlimmerCheckpoint names and shapes");
   const SourceModel checkpoint = release.with(&SourceModel::record, R"("gguf")", R"("mlx-affine")");
+  for (const SourceModel *source : {&release, &checkpoint}) {
+    const auto shorter = inspect(source->with(&SourceModel::config, R"("max_position_embeddings": 1048576)",
+                                              R"("max_position_embeddings": 131072)"));
+    require(shorter.valid() && model::servedFor(shorter, 131072).capabilities.maximumContextTokens == 131072,
+            "Muse Glimmer lost its shorter checkpoint window");
+    rejects([&] { static_cast<void>(model::servedFor(shorter, 131073)); }, "serves at most 131072 tokens",
+            "Muse Glimmer served beyond its shorter checkpoint window");
+    refuses(source->with(&SourceModel::config, R"("max_position_embeddings": 1048576)",
+                         R"("max_position_embeddings": 131073)"),
+            "text config max_position_embeddings", "Muse Glimmer accepted an unknown window");
+  }
   const auto safetensorsTarget = [&](const SourceModel &source) {
     const model::ModelDescriptor described = inspect(source);
     const auto *target = std::get_if<model::MuseGlimmerLayout>(&described.target);

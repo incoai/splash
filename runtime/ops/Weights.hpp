@@ -104,7 +104,15 @@ enum class FloatOutput : uint8_t { BFloat16, Float32 };
 struct QuantizedSegment final {
   // The formatId of F32 rows; no GGUF_FMT_* has this value.
   static constexpr uint32_t kFloat32 = 0xffffffff;
-  enum class Layout : uint8_t { Planes, Rows, Trellis };
+  enum class Layout : uint8_t { Planes, Rows, Trellis, Scaled };
+
+  // Scaled Hadamard weights. Plane 0 holds codes (formatId bits), plane 1
+  // channel factors followed for ternary by row factors and packed gains.
+  // Meta holds half scales per 128 ternary values or 64 centered values.
+  [[nodiscard]] static QuantizedSegment scaled(uint32_t bits, uint32_t outputSize, uint32_t inputSize,
+                                              metal::MetalBuffer codes, metal::MetalBuffer factors,
+                                              metal::MetalBuffer scales);
+  [[nodiscard]] bool isScaled() const noexcept { return layout == Layout::Scaled; }
 
   // Each matrix has its own signs and scales; expert matrices are concatenated by plane.
   [[nodiscard]] static QuantizedSegment trellis(uint32_t code, uint32_t rotIn, uint32_t rotOut,
@@ -190,6 +198,8 @@ public:
     for (const QuantizedSegment &s : weights_.segments) {
       if (s.inputSize != input || s.columnOffset != covered || !s.outputSize || s.outputSize > output - covered)
         throw std::invalid_argument("block segments do not tile the projection");
+      if (s.isScaled() != weights_.segments.front().isScaled() || (s.isScaled() && s.formatId == 3))
+        throw std::invalid_argument("scaled projections require scaled matrix segments");
       if (!s.isFloat() && s.isTrellis() != weights_.segments.front().isTrellis())
         throw std::invalid_argument("a projection cannot mix trellis and GGUF planes");
       covered += s.outputSize;
@@ -212,7 +222,14 @@ public:
   [[nodiscard]] bool isTrellis() const noexcept {
     return !weights_.segments.empty() && weights_.segments.front().isTrellis();
   }
+  [[nodiscard]] bool isScaled() const noexcept {
+    return !weights_.segments.empty() && weights_.segments.front().isScaled();
+  }
   [[nodiscard]] ProjectionShape shape() const noexcept {
+    if (isScaled())
+      return {.outputSize = outputSize, .inputSize = inputSize, .rotated = true, .formats = {.registerTakes = false},
+              .loraValues = lora.values(),
+              .float32Output = destination == FloatOutput::Float32};
     if (isTrellis()) {
       // Bits per weight in sixteenths: a code's words per 256-weight tile, times two.
       uint32_t bits16 = 0;
@@ -293,6 +310,11 @@ struct StoredRows final {
 class EmbeddingWeights final {
 public:
   EmbeddingWeights() = default;
+  explicit EmbeddingWeights(QuantizedSegment table)
+      : outputSize(table.outputSize), inputSize(table.inputSize), scaled(std::move(table)) {
+    if (!scaled.isScaled() || scaled.formatId != 3)
+      throw std::invalid_argument("a scaled embedding takes three-bit rows");
+  }
   EmbeddingWeights(uint32_t output, uint32_t input, StoredRows rows)
       : outputSize(output), inputSize(input), rows_(std::move(rows)) {}
 
@@ -302,6 +324,7 @@ public:
   uint32_t inputSize = 0;
   // Set if the rows are stored rotated, to be gathered as D (H r).
   InputRotation rotation;
+  QuantizedSegment scaled;
 
 private:
   StoredRows rows_;

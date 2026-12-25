@@ -314,6 +314,7 @@ ENGINE_CPP_SOURCES := \
 	runtime/model/WeightImages.cpp \
 	runtime/model/GgufPreparation.cpp \
 	runtime/model/OqhImage.cpp \
+	runtime/model/ScaledImage.cpp \
 	runtime/model/SlotRecycler.cpp \
 	runtime/model/ExpertStore.cpp \
 	runtime/model/StepCosts.cpp \
