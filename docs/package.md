@@ -61,7 +61,7 @@ survive upgrades; downloads remain in the Hugging Face cache.
 wheels, so that a package, as `make install`, takes those files alone. The
 hashes of a new version are in what
 `pip install --dry-run --ignore-installed --only-binary=:all: --report - NAME==VERSION`
-prints with Python 3.12, 3.13 and 3.14.
+prints with Python 3.12, 3.13, 3.14 and 3.15.
 
 ## Desktop app
 
