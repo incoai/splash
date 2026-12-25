@@ -91,7 +91,6 @@ public:
   };
   void specialize(std::initializer_list<FunctionConstant> constants) {
     if (dispatches_.empty()) throw std::logic_error("function constants need a dispatch");
-    dispatches_.back().constants.clear();
     for (const FunctionConstant &constant : constants) specializeAlso(constant);
   }
   // Sets one more constant of the last dispatch's pipeline, beside those it has.
