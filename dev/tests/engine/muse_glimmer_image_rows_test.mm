@@ -1,42 +1,13 @@
-// Muse Glimmer's image rows through its target: an image's rows pass the
-// weightless norm its token rows pass (QwenTarget's addPrefillBegin, after a
-// chunk's image rows are copied in), once, as the reference implementation
-// norms them (MuseGlimmerModel.get_image_features' perception_emb_norm, the
-// RMS norm of epsilon 1e-5 its token rows pass too). A small Muse Glimmer
-// (MuseGlimmerFixtures' layout: four layers of 2048) whose layers' projections
-// are zero passes each layer's input on, so the rows its draft captures at
-// each layer it reads are the token rows after that norm: at the prompt's
-// text positions its token table's rows normed, at its image's the rows its
-// tower's encoder (ops::ImageEncoder) gives the same pixels, normed, and not
-// those rows as they are, whose RMS this tower's projector puts past 100. The
-// tower is of the release's widths but two blocks and a projector of 128,
-// zero blocks over a random position table and projector. Over a prompt in one
-// command and in two that split the image.
-//
-// Every row of the prompt, an image's too, takes its index as its RoPE
-// position on each of the three axes the target's rows carry, as the
-// reference implementation rotates them (its text model's positions run
-// over the whole prompt, images included), not M-RoPE's over the image's
-// merged grid, after which the text's positions would fall back by the
-// image's tokens past its grid's longer side (34 of this image's 51).
-//
-//   muse-glimmer-image-rows METALLIB
+// An image's rows pass the weightless norm its token rows pass, once, through Muse Glimmer's target: what each
+// position's draft captures against the norm of its source row.
 
 #include "Bfloat16.hpp"
 #include "GgufFixtures.hpp"
 #include "MuseGlimmerFixtures.hpp"
+#include "TargetHarness.hpp"
 #include "TestCheckpoint.hpp"
-#include "TestChecks.hpp"
 #include "TestFiles.hpp"
 #include "TestGguf.hpp"
-#include "engine/MemoryGovernor.hpp"
-#include "engine/Types.hpp"
-#include "metal/MetalBackend.hpp"
-#include "model/ModelFactory.hpp"
-#include "model/QwenState.hpp"
-#include "model/Runtime.hpp"
-#include "model/RuntimeInstrumentation.hpp"
-#include "ops/PageStorage.hpp"
 #include "ops/Vision.hpp"
 
 #import <Foundation/Foundation.h>
@@ -47,11 +18,8 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
-#include <deque>
 #include <filesystem>
 #include <iostream>
-#include <memory>
-#include <numeric>
 #include <random>
 #include <span>
 #include <stdexcept>
@@ -65,9 +33,7 @@ namespace {
 
 namespace test_gguf = splash::test::gguf;
 
-// The prompt: text, then the image's 51 tokens (a grid of 34x6 patches: a
-// whole window and a cut one), then text; the two-command run splits it
-// inside the image.
+// Text, the image's 51 tokens (a whole window and a cut one), then text; two commands split inside the image.
 constexpr uint32_t kPromptRows = 80;
 constexpr ImageSpan kImage{.offset = 10, .tokens = 51, .gridHeight = 34, .gridWidth = 6, .digestLo = 7, .digestHi = 11};
 constexpr uint32_t kSplitRow = 16;
@@ -77,20 +43,16 @@ void require(bool condition, const std::string &message) {
   if (!condition) throw std::runtime_error(message);
 }
 
-// The value of token `row`'s column `column` in the token table (Q8_0, a
-// scale of 1/64): (row * 29 + column * 13) % 255 - 127, over 64.
+// Q8_0 codes of a scale of 1/64.
 int8_t tokenCode(uint64_t row, uint64_t column) { return int8_t(int((row * 29 + column * 13) % 255) - 127); }
 
-// Bytes of `count` F32 values, each `value`.
 test_gguf::Bytes filled(uint64_t count, float value) {
   test_gguf::Bytes bytes(count * 4);
   for (uint64_t i = 0; i < count; ++i) std::memcpy(bytes.data() + i * 4, &value, 4);
   return bytes;
 }
 
-// The tower's mmproj: the release's header but two blocks; zero patch
-// embedding and blocks (Q4_1 and Q8_0 of zero blocks), LayerNorms of weight 1
-// and bias 0, and a random position table and projector of 128 (BF16 values).
+// The release's header with two blocks of zeros, and a random position table and projector.
 void writeMmproj(const std::filesystem::path &path, const ops::VisionLayout &layout) {
   using gguf_fixtures::ggmlType;
   const uint32_t f32 = ggmlType("F32"), bf16 = ggmlType("BF16"), q41 = ggmlType("Q4_1"), q80 = ggmlType("Q8_0");
@@ -102,8 +64,7 @@ void writeMmproj(const std::filesystem::path &path, const ops::VisionLayout &lay
                                   model::ggmlTypeTraits(type)->blockBytes);
     tensors.push_back({std::move(name), std::move(dims), type, std::move(data)});
   };
-  // BF16 values of a seeded normal draw of deviation `scale` (each the top
-  // half of a float's bits), as an F32 tensor or a BF16 one.
+  // BF16 values of a seeded normal draw, as an F32 tensor or a BF16 one.
   const auto random = [](uint64_t count, uint32_t seed, float scale, bool narrow) {
     std::mt19937 generator(seed);
     std::normal_distribution<float> normal(0.0F, scale);
@@ -140,8 +101,7 @@ void writeMmproj(const std::filesystem::path &path, const ops::VisionLayout &lay
     add(p + "ffn_up.bias", {ffn}, f32);
   }
   norm("v.post_ln");
-  // Unit rows into each GELU, and the projection's rows of an RMS in the
-  // hundreds.
+  // Unit rows into each GELU, and the projection's rows of an RMS in the hundreds.
   const uint64_t merged = layout.mergedHiddenSize;
   add("mm.0.weight", {merged, projector}, bf16, random(merged * projector, 5, 1.0F / std::sqrt(float(merged)), true));
   add("mm.1.weight", {projector, projector}, bf16,
@@ -173,8 +133,7 @@ void writeMmproj(const std::filesystem::path &path, const ops::VisionLayout &lay
   test::writeFile(path, test_gguf::file(keys, tensors));
 }
 
-// A model root of the small target (zero but its token table), a draft of
-// zero weights reading layers 1 and 3, and the tower; and its descriptor.
+// Zeros but for the token table and the tower; the draft reads layers 1 and 3.
 model::ModelDescriptor writeModel(const std::filesystem::path &root) {
   const model::MuseGlimmerLayout target = gguf_fixtures::museGlimmerLayout(2048, 1024, 1024);
   std::vector<test_gguf::Tensor> tensors =
@@ -205,7 +164,6 @@ model::ModelDescriptor writeModel(const std::filesystem::path &root) {
   return descriptor;
 }
 
-// Each row of `rows` (of `width`) through the weightless RMS norm.
 std::vector<double> normed(std::span<const double> rows, uint64_t width) {
   std::vector<double> result(rows.begin(), rows.end());
   for (uint64_t row = 0; row < rows.size() / width; ++row) {
@@ -217,39 +175,19 @@ std::vector<double> normed(std::span<const double> rows, uint64_t width) {
   return result;
 }
 
-// What a command left: the rows its draft captured (each row's read layers'
-// values, in order) and its rows' RoPE positions, three a row.
+// The rows a command's draft captured (each row's read layers in order), and its rows' RoPE positions, three a row.
 struct Command final {
   std::vector<float> captured;
   std::vector<uint32_t> positions;
 };
 
-// A runtime over the loaded model and the KV and state of one request, which
-// runs the prompt in commands of `commands` rows and returns what each left.
-class Harness final {
+class Harness final : test::TargetHarness {
 public:
-  Harness(metal::MetalBackend &backend, model::LoadedModel &model)
-      : backend_(backend), model_(model), operators_(backend.capabilities(), ops::Int8Activations::Off),
-        governor_(backend, backend.capabilities().recommendedMaxWorkingSetBytes, 1, 1, queryHostMemory, 0),
-        claim_(governor_, governor_.ledger().open({.cls = ClaimClass::Floor})) {
-    const kv::Layout layout = model.targetKvLayout(kv::Format::BFloat16);
-    const uint32_t extent = layout.maximumExtentPages();
-    lanePages_ = (kPromptRows + 2 * kv::kPageTokens - 1) / kv::kPageTokens;
-    const uint32_t pageCount = (lanePages_ * layout.blockPages() + extent - 1) / extent * extent;
-    for (uint32_t table = 0; table + 1 < layout.blockPages(); ++table) windowOffsets_.push_back((table + 1) * lanePages_);
-    pages_ = std::make_unique<kv::PageStorage>(backend, governor_.allocationAdmission(), layout, pageCount, extent);
-    for (uint32_t index = 0; index < pageCount / extent; ++index)
-      require(static_cast<bool>(pages_->allocateExtent(index)), "could not allocate the KV extents");
-    states_ = std::make_unique<model::QwenStateStorage>(backend, governor_.allocationAdmission(),
-                                                        model.stateLayout(ops::GdnStateFormat::Float32), nullptr);
-    pageTable_.resize(lanePages_);
-    std::iota(pageTable_.begin(), pageTable_.end(), 0u);
-  }
+  Harness(metal::MetalBackend &backend, model::LoadedModel &model) : TargetHarness(backend, model, 1, kPromptRows) {}
 
   std::vector<Command> run(std::span<const uint32_t> prompt, std::span<const uint8_t> pixels,
                            std::span<const uint32_t> commands) {
-    model::RuntimeContext context{backend_, model_, *pages_, *states_, operators_};
-    model::Runtime executor(context);
+    model::Runtime executor(context());
     EngineRequest request;
     request.id = ++id_;
     request.prompt.assign(prompt.begin(), prompt.end());
@@ -268,10 +206,10 @@ public:
       require(results.size() == 1 && results[0].failure.empty(),
               "a prefill failed: " + (results.empty() ? std::string("no result") : results[0].failure));
       Command &command = ran.emplace_back();
-      const std::span<const uint16_t> rows = model::RuntimeInstrumentation::lastCapturedRows(executor, 0);
+      const std::span<const uint16_t> rows = model::RuntimeInstrumentation::lastCapturedRows(executor);
       command.captured.resize(rows.size());
       std::ranges::transform(rows, command.captured.begin(), widenBfloat16);
-      const std::span<const uint32_t> positions = model::RuntimeInstrumentation::lastTargetPositions(executor, 0);
+      const std::span<const uint32_t> positions = model::RuntimeInstrumentation::lastTargetPositions(executor);
       require(positions.size() >= uint64_t{count} * 3, "a command wrote fewer positions than it ran rows");
       command.positions.assign(positions.begin(), positions.begin() + uint64_t{count} * 3);
       offset += count;
@@ -279,34 +217,8 @@ public:
     executor.end(request.id);
     return ran;
   }
-
-private:
-  ModelBatchItem windowed(ModelBatchItem item) {
-    std::vector<std::vector<uint32_t>> &tables = windowTables_.emplace_back();
-    for (const uint32_t offset : windowOffsets_) {
-      std::vector<uint32_t> &table = tables.emplace_back();
-      for (const uint32_t page : item.pageTable) table.push_back(page + offset);
-    }
-    item.windowTables = tables;
-    return item;
-  }
-
-  metal::MetalBackend &backend_;
-  model::LoadedModel &model_;
-  ops::ExecutionPlans operators_;
-  MemoryGovernor governor_;
-  MemoryGovernor::Scope claim_;
-  std::unique_ptr<kv::PageStorage> pages_;
-  std::vector<uint32_t> windowOffsets_;
-  std::deque<std::vector<std::vector<uint32_t>>> windowTables_;
-  std::unique_ptr<model::QwenStateStorage> states_;
-  std::vector<uint32_t> pageTable_;
-  uint32_t lanePages_ = 0;
-  uint64_t id_ = 0;
 };
 
-// The relative error of the row `actual` against the row `expected`, each of
-// `width` values.
 double rowError(std::span<const float> actual, std::span<const double> expected, uint64_t width) {
   double error = 0.0, norm = 0.0;
   for (uint64_t i = 0; i < width; ++i) {
@@ -347,9 +259,7 @@ int main(int argc, char **argv) {
       metal::CommandGraph graph;
       encoder->encode(graph, kImage.grid(), pixelBuffer, embeddings);
       static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
-      // A grid holds a group of any pool; the encoder takes its tower's
-      // alone. The group's pixels and embeddings are whole, so only the pool
-      // can refuse it.
+      // The group's pixels and embeddings are whole, so only the pool can refuse it.
       const ops::ImageGrid otherPool{kImage.gridHeight, kImage.gridWidth, 0, 0, 2, 1};
       const metal::MetalBuffer groupPixels = backend.allocateBuffer(
           otherPool.pixelBytes(descriptor.vision.patchSize), metal::BufferStorage::Shared, "group pixels");
@@ -369,8 +279,7 @@ int main(int argc, char **argv) {
       const double towerRms = std::sqrt(squares / tower.size());
       require(towerRms > 100.0, "the tower's rows' RMS, " + std::to_string(towerRms) + ", tells no norm from none");
 
-      // The rows each position's draft reads: the norm of its token's table
-      // row, or of the tower's row of its image token.
+      // The norm of its token's table row, or of the tower's row of its image token.
       std::vector<double> expected(uint64_t{kPromptRows} * hidden);
       for (uint32_t row = 0; row < kPromptRows; ++row) {
         const auto out = expected.begin() + uint64_t{row} * hidden;

@@ -10,13 +10,6 @@
 
 namespace splash::engine {
 
-namespace {
-
-// The order extents of each form are compacted and released in.
-constexpr std::array kForms = kv::kAllPageForms;
-
-} // namespace
-
 KvPool::KvPool(kv::ExtentStorage &storage, uint32_t runwayPages)
     : storage_(storage), extentPages_(storage.extentPages()), runwayPages_(runwayPages),
       pages_(storage.pageCount()) {
@@ -86,10 +79,7 @@ KvPageAcquisition KvPool::takeFreePages(uint32_t count, kv::PageForm form, uint3
     }
     const metal::AllocationResult allocated = growExtent(form);
     if (!allocated) {
-      // The extents this acquisition allocated stay, reclaimable: the
-      // budget admitted them, and the retry that follows a reclaim takes
-      // their pages first instead of allocating them again. A reclaim pass
-      // returns them if they stay unused.
+      // The extents allocated stay: the retry after a reclaim takes their pages first.
       returnSelected();
       return {{}, allocated.failure};
     }
@@ -205,21 +195,18 @@ bool KvPool::pageFree(uint32_t page) const {
 }
 
 uint64_t KvPool::allocatedBytes() const noexcept {
-  uint64_t bytes = 0;
-  for (const kv::PageForm form : kForms)
-    bytes += formSnapshot(form).allocatedBytes;
-  return bytes;
+  return snapshot().allocatedBytes;
 }
 
 uint64_t KvPool::reclaimEmptyExtents(bool keepRunway, uint32_t limit, std::optional<kv::PageForm> form) {
   uint64_t reclaimedBytes = 0;
-  for (const kv::PageForm each : kForms) {
+  for (const kv::PageForm each : kv::kAllPageForms) {
     if (form && *form != each)
       continue;
     bool kept = false;
     uint32_t extent = formRecord(each).reclaimableExtents.head;
     while (extent != noIndex && limit) {
-      const uint32_t next = extents_[extent].nextReclaimable;
+      const uint32_t next = extents_[extent].link.next;
       if (keepRunway && !kept) {
         kept = true;
       } else {
@@ -253,8 +240,7 @@ metal::AllocationResult KvPool::allocateExtent(uint32_t extent, kv::PageForm for
     ++extentAllocations_;
     extents_[extent].form = form;
     setExtentAllocated(extent, true);
-    // Sampled after the pool's own bookkeeping, so the maximum prices the
-    // whole operation the serving loop waits on, not the storage call alone.
+    // After the bookkeeping: the maximum covers all that the serving loop waits on.
     extentAllocateMaxMilliseconds_ =
         std::max(extentAllocateMaxMilliseconds_, millisecondsSince(start));
   }
@@ -266,35 +252,22 @@ void KvPool::releaseExtent(uint32_t extent) {
   storage_.releaseExtent(extent);
   ++extentReleases_;
   setExtentAllocated(extent, false);
-  // After the bookkeeping, as in allocateExtent.
   extentReleaseMaxMilliseconds_ =
       std::max(extentReleaseMaxMilliseconds_, millisecondsSince(start));
 }
 
-std::vector<KvPool::ExtentCounts> KvPool::extentCounts() const {
-  std::vector<ExtentCounts> counts(extents_.size());
+std::optional<uint32_t> KvPool::compactable(kv::PageForm form, std::span<const uint32_t> fixed) const noexcept {
+  // Pages move only into extents that already hold some: an empty one is released, never filled.
+  const auto holds = [&](const ExtentRecord &extent) { return extent.form == form && extent.usedPages; };
+  uint32_t freeInUse = 0;
+  for (const ExtentRecord &extent : extents_)
+    if (holds(extent))
+      freeInUse += extent.freePages.count;
+  std::optional<uint32_t> emptied;
   for (uint32_t index = 0; index < extents_.size(); ++index) {
     const ExtentRecord &extent = extents_[index];
-    counts[index] = {extent.form, extent.allocated, extent.usedPages, extent.freePages.count};
-  }
-  return counts;
-}
-
-std::optional<uint32_t> KvPool::compactable(std::span<const ExtentCounts> extents, kv::PageForm form,
-                                            std::span<const uint32_t> fixed) const noexcept {
-  // Pages move only into extents of their form that hold pages already: an
-  // empty extent is released as it is, never filled to release another.
-  uint32_t freeInUse = 0;
-  for (const ExtentCounts &extent : extents) {
-    if (extent.allocated && extent.form == form && extent.usedPages)
-      freeInUse += extent.freePages;
-  }
-  std::optional<uint32_t> emptied;
-  for (uint32_t index = 0; index < extents.size(); ++index) {
-    const ExtentCounts &extent = extents[index];
-    if (extent.allocated && extent.form == form && extent.usedPages &&
-        extent.usedPages <= freeInUse - extent.freePages &&
-        (!emptied || extent.usedPages < extents[*emptied].usedPages) &&
+    if (holds(extent) && extent.usedPages <= freeInUse - extent.freePages.count &&
+        (!emptied || extent.usedPages < extents_[*emptied].usedPages) &&
         std::ranges::none_of(fixed, [&](uint32_t page) { return extentOf(page) == index; }))
       emptied = index;
   }
@@ -302,19 +275,18 @@ std::optional<uint32_t> KvPool::compactable(std::span<const ExtentCounts> extent
 }
 
 KvPageMoves KvPool::compactExtent(std::span<const uint32_t> fixed, std::optional<kv::PageForm> form) {
-  const std::vector<ExtentCounts> counts = extentCounts();
-  uint32_t emptied = noIndex;
-  for (const kv::PageForm each : kForms) {
-    if (emptied == noIndex && (!form || *form == each) && formRecord(each).allocatedExtents)
-      emptied = compactable(counts, each, fixed).value_or(noIndex);
-  }
-  if (emptied == noIndex)
+  std::optional<uint32_t> found;
+  for (const kv::PageForm each : kv::kAllPageForms)
+    if (!found && (!form || *form == each))
+      found = compactable(each, fixed);
+  if (!found)
     return {};
+  const uint32_t emptied = *found;
 
   std::vector<uint32_t> receivers;
   for (uint32_t index = 0; index < extents_.size(); ++index) {
     const ExtentRecord &extent = extents_[index];
-    if (index != emptied && extent.allocated && extent.form == extents_[emptied].form &&
+    if (index != emptied && extent.form == extents_[emptied].form &&
         extent.usedPages && extent.freePages.count)
       receivers.push_back(index);
   }
@@ -334,7 +306,7 @@ KvPageMoves KvPool::compactExtent(std::span<const uint32_t> fixed, std::optional
     while (to == noIndex)
       to = extents_[*++receiver].freePages.head;
     moves.moved.push_back({page, to});
-    to = pages_[to].nextFree;
+    to = pages_[to].link.next;
   }
 
   storage_.copyPages(moves.moved);
@@ -358,7 +330,7 @@ uint32_t KvPool::unfixedExtents(std::span<const uint32_t> fixed, kv::PageForm fo
 KvPoolSnapshot KvPool::snapshot() const {
   KvPoolSnapshot result;
   result.index = formSnapshot(kv::PageForm::Index);
-  for (const kv::PageForm form : kForms) {
+  for (const kv::PageForm form : kv::kAllPageForms) {
     const KvPoolFormSnapshot each = formSnapshot(form);
     result.pagesAllocated += each.pagesAllocated;
     result.pagesActive += each.pagesActive;
@@ -422,14 +394,8 @@ void KvPool::insertFree(uint32_t page) noexcept {
   PageRecord &record = pages_[page];
   if (record.onFreeList || !pageFree(page))
     std::terminate();
-  IndexList &list = extents_[extentOf(page)].freePages;
-  record.previousFree = noIndex;
-  record.nextFree = list.head;
   record.onFreeList = true;
-  if (list.head != noIndex)
-    pages_[list.head].previousFree = page;
-  list.head = page;
-  ++list.count;
+  push(extents_[extentOf(page)].freePages, pages_, page);
   FormRecord &form = formOf(page);
   ++form.freePages;
   form.fillingExtent = noIndex;
@@ -437,25 +403,11 @@ void KvPool::insertFree(uint32_t page) noexcept {
 
 void KvPool::removeFree(uint32_t page) noexcept {
   PageRecord &record = pages_[page];
-  if (!record.onFreeList)
-    std::terminate();
-  IndexList &list = extents_[extentOf(page)].freePages;
-  if (record.previousFree == noIndex) {
-    if (list.head != page)
-      std::terminate();
-    list.head = record.nextFree;
-  } else {
-    pages_[record.previousFree].nextFree = record.nextFree;
-  }
-  if (record.nextFree != noIndex)
-    pages_[record.nextFree].previousFree = record.previousFree;
-  record.previousFree = noIndex;
-  record.nextFree = noIndex;
-  record.onFreeList = false;
   FormRecord &form = formOf(page);
-  if (!list.count || !form.freePages)
+  if (!record.onFreeList || !form.freePages)
     std::terminate();
-  --list.count;
+  record.onFreeList = false;
+  take(extents_[extentOf(page)].freePages, pages_, page);
   --form.freePages;
 }
 
@@ -467,12 +419,7 @@ uint32_t KvPool::popFree(kv::PageForm form) noexcept {
   return page;
 }
 
-// The allocated extent of the form that still has a free page: one that
-// holds a page a request holds before one that does not, then the one with
-// the most live pages; ties go to the lowest index, and empty extents lose
-// to any used one. The answer only changes when another extent of the form
-// gains or loses a page, or an extent's first request page comes or its last
-// goes, so it is reused until then.
+// Extents a request holds first, then the fullest, then the lowest; cached until that order can change.
 uint32_t KvPool::fillingExtent(kv::PageForm form) noexcept {
   FormRecord &record = formRecord(form);
   if (const uint32_t filling = record.fillingExtent;
@@ -504,7 +451,7 @@ void KvPool::markUsed(uint32_t page) noexcept {
   }
   ExtentRecord &extent = extents_[extentIndex];
   if (!extent.usedPages)
-    setExtentReclaimable(extentIndex, false);
+    take(formRecord(extent.form).reclaimableExtents, extents_, extentIndex);
   ++extent.usedPages;
 }
 
@@ -516,7 +463,7 @@ void KvPool::markFree(uint32_t page) noexcept {
   --extent.usedPages;
   insertFree(page);
   if (!extent.usedPages)
-    setExtentReclaimable(extentIndex, true);
+    push(formRecord(extent.form).reclaimableExtents, extents_, extentIndex);
 }
 
 void KvPool::markActive(uint32_t page) noexcept {
@@ -544,9 +491,7 @@ void KvPool::markInactive(uint32_t page) noexcept {
     activity_(page);
 }
 
-// An extent changes state only while none of its pages is held: its pages
-// join the free lists when it is allocated, lowest page first, and leave
-// them when it is released.
+// Only while none of its pages is held; they join the free list lowest first.
 void KvPool::setExtentAllocated(uint32_t extentIndex, bool allocated) noexcept {
   ExtentRecord &extent = extents_[extentIndex];
   if (extent.allocated == allocated || extent.usedPages)
@@ -558,55 +503,16 @@ void KvPool::setExtentAllocated(uint32_t extentIndex, bool allocated) noexcept {
     ++form.allocatedExtents;
     for (uint32_t page = first + extentPages_; page > first;)
       insertFree(--page);
-    setExtentReclaimable(extentIndex, true);
+    push(form.reclaimableExtents, extents_, extentIndex);
     return;
   }
-  setExtentReclaimable(extentIndex, false);
+  take(form.reclaimableExtents, extents_, extentIndex);
   for (uint32_t page = first; page < first + extentPages_; ++page)
     removeFree(page);
   if (!form.allocatedExtents)
     std::terminate();
   extent.allocated = false;
   --form.allocatedExtents;
-}
-
-void KvPool::setExtentReclaimable(uint32_t extentIndex,
-                                  bool reclaimable) noexcept {
-  ExtentRecord &extent = extents_[extentIndex];
-  if (extent.reclaimable == reclaimable)
-    return;
-  IndexList &list = formRecord(extent.form).reclaimableExtents;
-  if (reclaimable) {
-    if (!extent.allocated || extent.usedPages)
-      std::terminate();
-    extent.previousReclaimable = noIndex;
-    extent.nextReclaimable = list.head;
-    if (list.head != noIndex) {
-      extents_[list.head].previousReclaimable = extentIndex;
-    }
-    list.head = extentIndex;
-    ++list.count;
-    extent.reclaimable = true;
-    return;
-  }
-  if (extent.previousReclaimable == noIndex) {
-    if (list.head != extentIndex)
-      std::terminate();
-    list.head = extent.nextReclaimable;
-  } else {
-    extents_[extent.previousReclaimable].nextReclaimable =
-        extent.nextReclaimable;
-  }
-  if (extent.nextReclaimable != noIndex) {
-    extents_[extent.nextReclaimable].previousReclaimable =
-        extent.previousReclaimable;
-  }
-  extent.previousReclaimable = noIndex;
-  extent.nextReclaimable = noIndex;
-  extent.reclaimable = false;
-  if (!list.count)
-    std::terminate();
-  --list.count;
 }
 
 } // namespace splash::engine

@@ -14,9 +14,8 @@ from dev.tools import draft_golden
 
 
 class TargetTokensTests(unittest.TestCase):
-    """draft_golden.target_tokens takes the tokens a draft's candidates may name
-    as the engine does: the draft config's valid_vocab_size where it states it,
-    else the target's (Inkling-2-Mini's release leaves it to its target)."""
+    """The draft config's valid_vocab_size where it states it, else the target's, as the
+    engine takes them."""
 
     def root(self, config: dict) -> Path:
         directory = Path(tempfile.mkdtemp())
@@ -36,6 +35,9 @@ class TargetTokensTests(unittest.TestCase):
             {"text_config": {"vocab_size": 201024, "unpadded_vocab_size": 200058}}
         )
         self.assertEqual(draft_golden.target_tokens(root, {}), 200058)
+        self.assertEqual(
+            draft_golden.target_tokens(root, {"valid_vocab_size": None}), 200058
+        )
 
     def test_a_target_whose_rows_are_all_tokens_gives_its_vocabulary(self):
         root = self.root({"vocab_size": 248320})
@@ -65,9 +67,8 @@ def write_safetensors(path: Path, tensors: dict) -> None:
 
 
 class MainTests(unittest.TestCase):
-    """draft_golden's whole run over a golden prompt of 12 tokens, through a
-    teacher-logits that writes a given lattice: the candidates are held to the
-    target's vocabulary, whatever the prompt's length."""
+    """Over a golden prompt of 12 tokens, through a teacher-logits that writes a given
+    lattice."""
 
     VOCABULARY = 60
     CAP = 30.0
@@ -197,6 +198,12 @@ class MainTests(unittest.TestCase):
         status, output = self.run_main({}, prompts=("short", "prompt"))
         self.assertEqual(status, 0, output)
         self.assertIn("prompt block 0", output)
+
+    def test_a_null_softcap_grades_the_uncapped_scores(self):
+        with mock.patch.object(self, "CAP", None):
+            status, output = self.run_main({})
+        self.assertEqual(status, 0, output)
+        self.assertIn("draft golden: passed", output)
 
     def test_the_reference_lattice_passes(self):
         status, output = self.run_main({})

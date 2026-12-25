@@ -6,18 +6,13 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <span>
 #include <vector>
 
 namespace splash::test {
 
-// Pages in host memory, reached as kv::PageStorage reaches its pages: each
-// slot's keys, key scales, values and value scales (kv::Layout::pageSlots),
-// then each layer's index; a layer in its slot (kv::Layout::slot) on the page
-// of its block that holds it, and a block's spans in its layers' regions'
-// order (blockSpans). Every page is Full until a test gives it another form:
-// the index form, which a tier reads its index alone into
-// (engine::BasicKvPageTier).
+// Pages in host memory, laid out as kv::PageStorage's. Every page is Full until a test gives it another form.
 class HostKvPages final {
 public:
   HostKvPages(kv::Layout layout, uint32_t pages)
@@ -29,13 +24,13 @@ public:
   void setForm(uint32_t page, kv::PageForm form) { forms_.at(page) = form; }
 
   [[nodiscard]] kv::SlotFormat::LayerSpans layerSpans(uint32_t page, uint32_t layer) const {
-    return slotSpans(page, layout_.slot(layer));
+    return slotSpans(page, layout_.slot(layer), layout_.forLayer(layer));
   }
-  [[nodiscard]] kv::SlotFormat::LayerSpans slotSpans(uint32_t page, uint32_t slot) const {
-    std::byte *at = bytes_.data() + page * layout_.bytesPerModelPage() + slot * layout_.bytesPerLayerPage();
+  [[nodiscard]] kv::SlotFormat::LayerSpans slotSpans(uint32_t page, uint32_t slot, kv::Layout physical) const {
+    std::byte *at = bytes_.data() + page * layout_.bytesPerModelPage() + slot * physical.bytesPerLayerPage();
     kv::SlotFormat::LayerSpans result;
     for (uint32_t tensor = SPLASH_KV_KEYS; tensor <= SPLASH_KV_VALUE_SCALES; ++tensor) {
-      const uint64_t bytes = tensor % 2 ? layout_.scaleBytesPerLayerPage() : layout_.dataBytesPerLayerPage();
+      const uint64_t bytes = tensor % 2 ? physical.scaleBytesPerLayerPage() : physical.dataBytesPerLayerPage();
       result[tensor] = {at, bytes};
       at += bytes;
     }
@@ -52,22 +47,26 @@ public:
   [[nodiscard]] std::vector<std::span<std::byte>> spans(uint32_t page) const {
     std::vector<std::span<std::byte>> result;
     for (uint32_t slot = 0; slot < layout_.regions(form(page)); ++slot)
-      for (const std::span<std::byte> tensor : slotSpans(page, slot))
+      for (const std::span<std::byte> tensor : slotSpans(page, slot, layout_))
         if (!tensor.empty()) result.push_back(tensor);
     const std::vector<std::span<std::byte>> index = indexSpans(page);
     result.insert(result.end(), index.begin(), index.end());
     return result;
   }
-  [[nodiscard]] std::vector<std::span<std::byte>> blockSpans(std::span<const uint32_t> pages) const {
+  [[nodiscard]] std::vector<std::span<std::byte>> blockSpans(
+      std::span<const uint32_t> pages, std::optional<kv::Component> part = std::nullopt) const {
     std::vector<uint32_t> regionLayers(layout_.attentionLayers);
     for (uint32_t layer = 0; layer < layout_.attentionLayers; ++layer)
       regionLayers[layout_.region(layer)] = layer;
     std::vector<std::span<std::byte>> result;
     // A block without its window unit is its base page alone.
-    for (const uint32_t layer : regionLayers)
-      if (layout_.blockPage(layer) < pages.size())
-        for (const std::span<std::byte> tensor : layerSpans(pages[layout_.blockPage(layer)], layer))
-          if (!tensor.empty()) result.push_back(tensor);
+    for (const uint32_t layer : regionLayers) {
+      const uint32_t at = layout_.blockPage(layer);
+      if (at >= pages.size() || (part && *part != (at ? kv::Component::Window : kv::Component::Base))) continue;
+      for (const std::span<std::byte> tensor : layerSpans(pages[at], layer))
+        if (!tensor.empty()) result.push_back(tensor);
+    }
+    if (part == kv::Component::Window) return result;
     const std::vector<std::span<std::byte>> index = indexSpans(pages.front());
     result.insert(result.end(), index.begin(), index.end());
     return result;
@@ -75,7 +74,6 @@ public:
   [[nodiscard]] std::span<const std::byte> page(uint32_t page) const {
     return std::span(bytes_).subspan(page * layout_.bytesPerModelPage(), layout_.bytesPerModelPage());
   }
-  // Every byte of the page a value of its own.
   void fill(uint32_t page, uint32_t seed) {
     uint32_t state = seed;
     for (std::byte &value : std::span(bytes_).subspan(page * layout_.bytesPerModelPage(), layout_.bytesPerModelPage())) {

@@ -1,14 +1,6 @@
-// The GGUF CPU reference's fp32 values against golden hashes of upstream
-// GGML's dequantization per GGUF format and of llama.cpp's NVFP4 tensor type,
-// its Q8_0 blocks against one of that library's Q8_0 quantization, and its values
-// against MLX's own reading of MLX's quantization per MLX affine format and
-// for mxfp4 and nvfp4.
-//   gguf-reference GOLDENS MLX_FIXTURE
-// GOLDENS is dev/tests/fixtures/weight-goldens/goldens.json; its README says
-// how to update it. With SPLASH_GGML_ORACLE=<libggml-base.dylib> the reference
-// is also compared with GGML directly and GGML's hashes are printed.
-// MLX_FIXTURE is dev/tests/fixtures/mlx-quantization/fixture.json, which
-// dev/tools/mlx_quantization_fixture.py writes with MLX.
+// The CPU reference's fp32 values against golden hashes of upstream GGML's dequantization and of MLX's own reading:
+//   gguf-reference GOLDENS MLX_FIXTURE, both of dev/tests/fixtures
+// With SPLASH_GGML_ORACLE=<libggml-base.dylib> it is also compared with GGML directly, whose hashes are printed.
 #include "GgufFixtures.hpp"
 
 #include <dlfcn.h>
@@ -40,9 +32,7 @@ void checkFormat(void *ggml, const Goldens &hashes, Fmt f) {
                                      official.size() * sizeof(float)}).c_str());
 }
 
-// llama.cpp's NVFP4 (ggml type 40), which the loader converts into NVFP4's
-// native rows: the reference's reading of block_nvfp4 rows whose scales take
-// every byte (blockNvfp4Values) against GGML's golden hash, and GGML's own.
+// llama.cpp's NVFP4 rows, which the loader converts into NVFP4's native ones, of scales that take every byte.
 void checkBlockNvfp4(void *ggml, const Goldens &hashes) {
   const std::vector<uint8_t> rows = blockNvfp4Fixture(kRows, kColumns, kSeed + GGUF_FMT_NVFP4);
   const std::vector<float> values = blockNvfp4Values(rows);
@@ -60,9 +50,7 @@ void checkBlockNvfp4(void *ggml, const Goldens &hashes) {
                                      official.size() * sizeof(float)}).c_str());
 }
 
-// The GGUF Q8_0 quantization, which the loader's Q8_0 rows of BF16 and F16 values are built by
-// (model/GgufPreparation.cpp quantizeQ8_0Block): the reference's block_q8_0 rows of q8_0Values against their golden
-// hash, and against the oracle library's own (quantize_row_q8_0_ref).
+// The GGUF Q8_0 quantization, by which the loader builds Q8_0 rows of BF16 and F16 values.
 void checkQ8_0Quantization(void *ggml, const Goldens &hashes) {
   const std::vector<float> values = q8_0Values(uint64_t{kRows} * kColumns, kSeed + GGUF_FMT_Q80);
   const std::vector<uint8_t> blocks = quantizeQ8_0(values);
@@ -77,11 +65,8 @@ void checkQ8_0Quantization(void *ggml, const Goldens &hashes) {
   if (quantize) std::printf("oracle q8_0 quantization %s\n", model::weightDigest(official).c_str());
 }
 
-// Each fixture tensor as the loader's native rows of its format (mlxNative)
-// against MLX's own reading of it: an affine tensor's codes and the fp32
-// values, bit for bit but for mxfp4's and nvfp4's zero code 8, which MLX reads as -0 and
-// GGML's table, as +0 (and for mxfp8's E4M3 -0, which MLX's fp8 conversion reads as -0
-// and the kernels' halves as -0 too: compared by value).
+// The loader's native rows against MLX's own reading: codes, and fp32 values bit for bit but for the zeros of mxfp4,
+// nvfp4 and mxfp8, whose sign MLX reads otherwise.
 void checkMlx(const char *path) {
   const std::vector<MlxTensor> tensors = mlxFixture(path);
   check(tensors.size() == GGUF_FMT_AF8G128 - GGUF_FMT_AF2G32 + 4,

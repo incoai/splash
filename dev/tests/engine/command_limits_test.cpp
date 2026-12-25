@@ -1,21 +1,4 @@
-// What one prefill command of a runtime may hold (model::commandLimits) and
-// what a command or a pass of it computes (model::prefillCommandWork), at the
-// layouts of the families the runtime serves: Qwen3.8-27B, Qwen3.6-35B-A3B,
-// Qwen3.5-122B-A10B, Flint and Qwen3.8-Flash-Next. Every family's bound of
-// one attention layer's pairs is a full chunk's at the end of its native
-// window of 262,144 tokens, as Bootstrap set it, not that times its
-// attention layers; a streamed 35B's group of 8192 rows fits it up to
-// position 61,183, half the rows up to 128,511; a 122B's group past it
-// exceeds it in every pass, one that runs no attention layer too, as passes
-// never lower a layer's pairs; Flint past its native window exceeds it as a
-// dense target does, its full-history layers being the heaviest; Flash-Next
-// keeps its group within 3.2 % of it at any depth. A
-// command holds its chunks' rows, passes over the target's layers at a pass
-// a layer (one with the Neural Engine's FFN split, whose least chunk is the
-// fewest rows of a command at its rate), one lane past a chunk, and one
-// lane's streamed history where K/V spills. A pass counts the pairs of its
-// own layers, and the heaviest layer's pairs of the target whatever the
-// pass.
+// What a prefill command may hold (model::commandLimits) and what a pass of it computes (prefillCommandWork).
 #include "TestChecks.hpp"
 #include "model/Flint.hpp"
 #include "model/Qwen3_6Moe.hpp"
@@ -39,9 +22,6 @@ using splash::test::require;
 constexpr uint32_t kChunk = model::ExecutionLimits::prefillTokenBudget;
 constexpr uint64_t kLayerPairs = 534'774'784;
 
-// A runtime's geometry of `layout`: its commands a prefill group's chunks
-// (`groups`) or one, its K/V spilling (`spills`, a block-sparse target's) or
-// not.
 model::RuntimeGeometry geometryOf(const model::QwenTargetDimensions &layout, kv::Layout kvLayout, bool groups,
                                   bool spills) {
   constexpr std::array<uint32_t, 1> captured{1};
@@ -53,7 +33,7 @@ model::RuntimeGeometry geometryOf(const model::QwenTargetDimensions &layout, kv:
                                               .selectedBlocks = layout.indexerTopBlocks,
                                               .verifyRows = model::ExecutionLimits::targetVerifyRows,
                                               .denseHistoryTokens = layout.indexerTokens()};
-  geometry.prefillChunks = groups ? model::kPrefillGroupChunks : 1;
+  geometry.target.commandRows = (groups ? model::kPrefillGroupChunks : 1) * kChunk;
   return geometry;
 }
 
@@ -62,8 +42,7 @@ template <class Layout> model::RuntimeGeometry geometryOf(bool groups = false, b
   return geometryOf(layout, layout.kvLayout(), groups, spills);
 }
 
-// The pairs the heaviest attention layer of the target computes for a lane
-// of `rows` rows from `position`, in a pass from layer `first` with `passes` passes left.
+// The pairs of the heaviest attention layer in the target, whatever the pass runs.
 uint64_t layerPairs(const model::RuntimeGeometry &geometry, uint32_t position, uint32_t rows, uint32_t first = 0,
                     uint32_t passes = 1) {
   const std::array<model::PrefillLane, 1> lane{{{.position = position, .rows = rows}}};
@@ -71,8 +50,7 @@ uint64_t layerPairs(const model::RuntimeGeometry &geometry, uint32_t position, u
 }
 
 void testPairCapIsTodaysPerLayerCap() {
-  // Today's bound: a chunk's rows each attend to the keys before the chunk and
-  // to the chunk's up to their own, rows * position + rows * (rows + 1) / 2.
+  // A row attends to the keys before the chunk and to the chunk's up to its own.
   require(uint64_t{kChunk} * (262'144 - kChunk) + uint64_t{kChunk} * (kChunk + 1) / 2 == kLayerPairs,
           "the per-layer bound is not a full chunk's at the end of the native window");
   for (const model::RuntimeGeometry &geometry :
@@ -81,6 +59,33 @@ void testPairCapIsTodaysPerLayerCap() {
     require(model::commandLimits(geometry, 0).attentionPairs == kLayerPairs &&
                 geometry.target.attentionLayerCount() > 1,
             "a family's bound of one attention layer's pairs is not today's per-layer bound");
+}
+
+void testALeadKeepsItsLoadsWithinTheQueue() {
+  model::CommandLimits limits{.layers = 30};
+  require(model::leadLayers(1, limits, 4 * kChunk) == 29 && model::leadLayers(3, limits, 4 * kChunk) == 10,
+          "without loads a lead ends elsewhere than with its pass or before the last layer");
+  limits.expertLoads = 120;
+  for (const uint32_t passes : {1U, 2U, 30U})
+    for (const uint32_t rows : {600U, kChunk, 2 * kChunk, 4 * kChunk}) {
+      const uint32_t pass = model::passLayers(0, passes, limits.layers).end, led = model::leadLayers(passes, limits, rows);
+      require(led && pass + led * ((rows + kChunk - 1) / kChunk) <= limits.expertLoads,
+              "a lead over " + std::to_string(rows) + " rows holds more loads than a command may");
+    }
+}
+
+// A lead hides the reads of a streamed table's layer; where experts stream too, only joined chunks lead.
+void testOnlyAStreamedTableLetsAPromptLead() {
+  model::RuntimeGeometry geometry = geometryOf<model::Qwen4ExpLayout>(true);
+  const auto layer = [&] { return model::commandLimits(geometry, 0).tableLayer; };
+  require(!layer(), "a prompt leads without a streamed table");
+  geometry.streamedTable = true;
+  const uint32_t table = layer();
+  require(table && table == geometry.target.pleLayer, "a prompt does not lead to the layer of its streamed table");
+  geometry.streamedExperts = true;
+  require(!layer(), "a chunk of streamed experts leads without scratch of its own");
+  geometry.target.expertRows = 2 * kChunk;
+  require(layer() == table, "a prompt does not lead over joined chunks of streamed experts");
 }
 
 void testStreamedGroupHalvesPast61K() {
@@ -93,11 +98,7 @@ void testStreamedGroupHalvesPast61K() {
           "half a streamed 35B's group does not fit the bound up to position 128,511 alone");
 }
 
-// Qwen3.5-122B-A10B's 48 layers, every fourth attention (layers 3, 7, ...,
-// 47): a group of 8192 rows at position 70,000 computes in each attention
-// layer more pairs than one layer may, and every pass of 19 counts them,
-// those that run no attention layer too (pass 0 runs layers 0-1, pass 2
-// layers 4-5), as a pass does not split a layer.
+// Every pass counts a layer's pairs, one that runs no attention layer too: passes do not split a layer.
 void testLayerPairsIgnorePasses() {
   const model::RuntimeGeometry geometry =
       geometryOf(model::kQwen3_5_122BLayout, model::kQwen3_5_122BLayout.kvLayout(), true, false);
@@ -142,18 +143,13 @@ void testLimitsAreTheRuntimes() {
     const model::CommandLimits limits = model::commandLimits(runtime.geometry, 0);
     require(limits == model::CommandLimits{.commandRows = runtime.rows,
                                            .layers = runtime.geometry.target.layers,
-                                           .maximumPasses = runtime.geometry.target.layers,
-                                           .lanesPastChunk = 1,
                                            .indexPageLanes = runtime.streams,
                                            .attentionPairs = kLayerPairs},
-            "a runtime's limits are not its chunks' rows in a pass a layer, one lane past a chunk and its "
-            "streamed history");
-    // The split's least chunk (ops::AneFfn::minimumRows: kMinimumRows to the
-    // chunk's rows) is the fewest rows of a command at its rate.
+            "a runtime's limits are not its chunks' rows in a pass a layer and its streamed history");
     for (const uint32_t least : {512u, 640u, kChunk}) {
       const model::CommandLimits split = model::commandLimits(runtime.geometry, least);
-      require(split.maximumPasses == 1 && split.layers == runtime.geometry.target.layers,
-              "a runtime with the Neural Engine's FFN split ran passes, or its commands lost layers");
+      require(split.layers == runtime.geometry.target.layers && split.commandRows == runtime.rows,
+              "a runtime with the Neural Engine's FFN split lost layers or rows of its commands");
       require(split.minimumUnitRows == least, "a runtime with the Neural Engine's FFN split from " +
                                                   std::to_string(least) + " rows planned units from " +
                                                   std::to_string(split.minimumUnitRows));
@@ -187,6 +183,8 @@ void testPassesCountTheirOwnLayers() {
 int main() {
   try {
     testPairCapIsTodaysPerLayerCap();
+    testALeadKeepsItsLoadsWithinTheQueue();
+    testOnlyAStreamedTableLetsAPromptLead();
     testStreamedGroupHalvesPast61K();
     testLayerPairsIgnorePasses();
     testFlintHalvesPastNativeLikeDense();

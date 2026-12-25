@@ -23,12 +23,7 @@
 #include <utility>
 #include <vector>
 
-// The oQh expert passes of a MoE block (ops/MoE.cpp addTrellisExperts) against a CPU reference of each grouped row,
-// a stage at a time (the rows each rotation stored, each pass's outputs of those rows, the combine of the down
-// outputs), on tiles of one to four 16-row fragments, in registers and staged (a device without the matrix tile), on
-// the decode, verify and prefill plans selectMoe gives a trellis block; and a streamed expert's load of each code
-// (moe_trellis_load) against the fixture's oQh v2 words. The reference decodes with OqhFixture.hpp's, apart from the
-// kernels' trellis_bytes.
+// The oQh expert passes against a CPU reference that decodes with OqhFixture.hpp, not the kernels' trellis_bytes.
 namespace {
 using namespace splash;
 using namespace splash::ops;
@@ -54,16 +49,15 @@ void hadamard(std::vector<double> &v, uint32_t size) {
   for (auto &x : v) x /= std::sqrt(double(size));
 }
 
-// Half a bf16 step at `value`, the most a rounding to bf16 moves it.
+// The most a rounding to bf16 moves `value`.
 double halfStep(double value) { return 0.5 * test::ulpBf16(float(value)); }
 
 constexpr double kEpsilon = std::numeric_limits<float>::epsilon();
 
-// The n x K values of the tensors' slots by the reference's decode (test::fitqTile), each slot decoded once.
+// Each slot's n x K values, decoded once (test::fitqTile).
 using Decoded = std::map<std::pair<const void *, uint32_t>, std::vector<uint8_t>>;
 
-// The values of slot `slot` of `w`, n rows: its tiles' words gathered out of the image's groups of four adjacent
-// tiles (K a multiple of 64) into FITQ tiles.
+// Gathers the tiles' words out of the image's groups of four adjacent tiles.
 const std::vector<uint8_t> &valuesOf(Decoded &decoded, const QuantizedSegment &w, uint32_t slot, uint32_t n) {
   const auto [at, added] = decoded.try_emplace({w.plane0.contents(), slot});
   if (!added) return at->second;
@@ -81,15 +75,14 @@ const std::vector<uint8_t> &valuesOf(Decoded &decoded, const QuantizedSegment &w
   return at->second;
 }
 
-// The signs of slot `slot` of `w`, n rows: its K input bits, then its n output bits.
+// K input bits, then n output bits.
 const uint32_t *signsOf(const QuantizedSegment &w, uint32_t slot, uint32_t n) {
   return static_cast<const uint32_t *>(w.plane1.contents()) + slot * ((w.inputSize + n) / 32);
 }
 double signOf(const uint32_t *signs, uint32_t i) { return (signs[i / 32] >> (i % 32)) & 1u ? -1.0 : 1.0; }
 
-// H (D x) / sqrt(block) of a row `x` in the first bits of `signs`, in double, and in `slack` the most the kernel's
-// fp32 rotation may differ from it: log2(block) additions and the product by 1 / sqrt(block), each within half an ulp
-// (the reciprocal root a few) of a value no larger than a block's sum of |x| / sqrt(block).
+// H (D x) / sqrt(block) in double; `slack`: log2(block) additions and a product, each within half an ulp of a value of
+// at most a block's sum of |x| / sqrt(block), the reciprocal root within a few.
 std::vector<double> rotate(std::vector<double> x, const uint32_t *signs, uint32_t block, double &slack) {
   slack = 0;
   for (size_t base = 0; base < x.size(); base += block) {
@@ -102,10 +95,7 @@ std::vector<double> rotate(std::vector<double> x, const uint32_t *signs, uint32_
   return x;
 }
 
-// One tensor of an expert's slot (metal/abi/TrellisMoe.h) on the rotated row `x` its pass read: the dot with the
-// reference's weights, the scales and the output transform, times `factor`, in double. `rss` is the root of each
-// output's sum of squares of the products it adds (a 128th of its block's columns', through H128), which the rounding
-// of their fp32 accumulation scales with.
+// `rss`: the root sum of squares of the products each output adds, which the rounding of their fp32 sum scales with.
 std::vector<double> project(Decoded &decoded, const QuantizedSegment &w, uint32_t slot, uint32_t n,
                             const std::vector<double> &x, double factor, std::vector<double> &rss) {
   const uint32_t k = w.inputSize;
@@ -134,9 +124,7 @@ std::vector<double> project(Decoded &decoded, const QuantizedSegment &w, uint32_
   return y;
 }
 
-// A bf16 row the kernel stored against the reference's `want`: each value within half a bf16 step of the
-// reference's and of slack(i), the most the fp32 arithmetic before the rounding may differ by. Returns the largest
-// error, less the half step, in its slack.
+// Each value within half a bf16 step and slack(i) of `want`. Returns the largest error beyond the half step, in slacks.
 template <class Slack>
 double compare(const uint16_t *got, const std::vector<double> &want, Slack slack, const std::string &what) {
   double worst = 0;
@@ -150,15 +138,13 @@ double compare(const uint16_t *got, const std::vector<double> &want, Slack slack
   return worst;
 }
 
-// The values of `count` bf16 values as doubles.
 std::vector<double> valuesAt(const uint16_t *row, uint32_t count) {
   std::vector<double> values(count);
   for (uint32_t i = 0; i < count; ++i) values[i] = test::bf16ToFloat(row[i]);
   return values;
 }
 
-// `worst` is the largest error of a pass's output on the block, less its bf16 half step, in its fp32 accumulation
-// bound.
+// `worst`: the largest error of a pass's output beyond its bf16 half step, in its fp32 accumulation bound.
 struct Block {
   MoeShape shape;
   BlockMoeWeights weights;
@@ -166,9 +152,7 @@ struct Block {
   mutable double worst = 0;
 };
 
-// A trellis block of `experts` experts, top `top` of them a row and a gated shared expert: hidden 1024 or 2048,
-// experts of 512, gate/up rotated in blocks of the hidden size, down in 512, routed codes `routed` (gate and up) and
-// `down`, the shared expert's T6 and T5. Each expert's slot holds signs of its own, the up's input signs the gate's.
+// The gate/up is rotated in blocks of the hidden size, the down in 512; the shared expert is T6 and T5.
 Block makeBlock(metal::MetalBackend &backend, uint32_t hidden, uint32_t experts, uint32_t top, uint32_t routed,
                 uint32_t down, uint32_t seed) {
   constexpr uint32_t width = 512;
@@ -207,7 +191,7 @@ Block makeBlock(metal::MetalBackend &backend, uint32_t hidden, uint32_t experts,
       fill(part->plane1, [&] { return uint32_t(random()); });
       fill(part->meta, [&] { return (1.0f + number()) * .001f; });
     }
-  // oQh's gate_up_proj: the up's input signs are the gate's, in every slot.
+  // oQh's gate_up_proj: the up's input signs are the gate's.
   const auto copyInput = [](const QuantizedSegment &gate, const QuantizedSegment &up, uint32_t count) {
     const uint32_t input = gate.inputSize / 8, stride = input + gate.outputSize / count / 8;
     for (uint32_t i = 0; i < count; ++i)
@@ -230,7 +214,7 @@ MoeBuffers buffersFor(metal::MetalBackend &backend, const MoePlan &plan, uint32_
   if (lanes) {
     b.lanes = lanes;
     b.laneRows = buffer(lanes * sizeof(SplashLaneRows));
-    // Lanes of 14 rows, packed from row 0 as the selector lays them out, and after them two rows of no lane a lane.
+    // Lanes of 14 rows, then two rows of no lane a lane.
     for (uint32_t lane = 0; lane < lanes; ++lane)
       static_cast<SplashLaneRows *>(b.laneRows.contents())[lane] = {lane * 14, 14};
   }
@@ -245,18 +229,8 @@ MoeBuffers buffersFor(metal::MetalBackend &backend, const MoePlan &plan, uint32_
   return b;
 }
 
-// A step's stages against the reference, each from what the stage before it stored, so that a stage's bound is its
-// own arithmetic's. For every grouped row, in its tile's expert's slot:
-// - the gate/up rotation: the rotated row (`gathered`) is H (D x) / sqrt(K) of the route's row of the step within
-//   half a bf16 step;
-// - the gate and up: each output is the reference's of that stored row within half a bf16 step and the rounding of
-//   its fp32 accumulation, eight standard deviations of K partial sums that each round by up to half an ulp (a
-//   single chain, the longest order any tile takes): 8 eps sqrt(K / 24) of the root sum of squares of its terms;
-// - the down rotation: the rotated row is that of bf16(silu(gate) * up) of the stored gate and up, within half a bf16
-//   step and a step of each product that the kernel's exponential, taken to 14 bits, may round the other way;
-// - the down: as the gate and up, of the stored down rotation.
-// Then each row of the step is its residual plus its routes' stored down rows times their weights, within half a
-// bf16 step and the rounding of that fp32 sum. A row of no lane, past the lanes' rows, routes its shared expert alone.
+// Each stage against the reference of what the stage before stored, so that its bound is its own arithmetic's: half a
+// bf16 step, and eight standard deviations of K partial sums that each round by half an ulp.
 void checkStages(const Block &block, const MoeBuffers &b, const MoePlan &plan, const std::vector<uint16_t> &gathered,
                  const std::string &label) {
   const MoeShape shape = plan.shape();
@@ -307,7 +281,7 @@ void checkStages(const Block &block, const MoeBuffers &b, const MoePlan &plan, c
                                  [&](size_t i) { return accumulation(hidden) * rss[i] + kEpsilon * std::abs(want[i]); },
                                  row + (part ? "'s up" : "'s gate")));
       }
-      // silu(gate) * up of the stored outputs, and what its bf16 rounding may differ by.
+      // The bf16 rounding of silu(gate) * up may differ by this.
       std::vector<double> product(width);
       double either = 0;
       for (uint32_t i = 0; i < width; ++i) {
@@ -359,10 +333,7 @@ void checkStages(const Block &block, const MoeBuffers &b, const MoePlan &plan, c
   require(routed == grouped, label + ": every grouped row is a route of the step");
 }
 
-// The step of `rows` rows (verify lanes of 16 rows when `verified`) on the plan selectMoe gives, every tile on the
-// staged instances when `staged` (MoeConfig::trellisStaged, the plan of a device without the matrix tile), and with an
-// `expertTile` on it, its strips of 32 columns where `wide` (MoeConfig::trellisWide): its dispatches, and its stages
-// against the reference (checkStages). Returns the step's expert tiles' live rows.
+// `staged`: MoeConfig::trellisStaged; `wide`: MoeConfig::trellisWide. Returns the tiles' live rows.
 std::vector<uint32_t> check(metal::MetalBackend &backend, const Block &block, uint32_t rows, bool verified,
                             bool staged = false, std::optional<MoeExpertTile> expertTile = std::nullopt,
                             bool wide = false) {
@@ -426,7 +397,7 @@ std::vector<uint32_t> check(metal::MetalBackend &backend, const Block &block, ui
     if (buffer) std::memset(buffer.contents(), 0xff, buffer.sizeBytes());
   }
   std::memset(b.output.contents(), 0xff, b.output.sizeBytes());
-  // The down rotation writes over the gate/up pass's rotated rows: keep them from a first command.
+  // The down rotation overwrites the gate/up pass's rotated rows, so a first command keeps them.
   const size_t first = std::find_if(steps.begin(), steps.end(), [](const auto &d) {
                          return d.pipelineName == "moe_trellis_rotate_b512";
                        }) - steps.begin();
@@ -443,9 +414,7 @@ std::vector<uint32_t> check(metal::MetalBackend &backend, const Block &block, ui
   return live;
 }
 
-// Every decode plan of up to eight verify lanes, the prefill plans and their arenas hold what their step's kernels
-// write, counted from its routes and not from MoE::plan's sizes: a grouped row a route, which is a rotated row of the
-// wider pass's inputs with a block sum, a gate and an up row, and a down row.
+// The arenas hold what a step's kernels write, counted from its routes and not from MoE::plan's sizes.
 void checkArena(const metal::MetalBackend &backend) {
   const ExecutionPlans plans(backend.capabilities(), Int8Activations::On);
   constexpr uint32_t maximum = SPLASH_MAXIMUM_BATCH_WIDTH * SPLASH_TARGET_VERIFY_ROWS;
@@ -475,11 +444,8 @@ void checkArena(const metal::MetalBackend &backend) {
           "the prefill arena holds its most routes' rows");
 }
 
-// A streamed expert's load of each code (moe_trellis_load through MoE::addExpertLoad): two experts' gate, up and down
-// tensors, staged as their checkpoint stores them (tq_words in oQh v2 order from FITQ tiles, test::oqhWords, at
-// offsets that are no multiple of a word), reach their slots in the image's order at every word of every tile, with
-// their signs and scales. Gate and up of 2,112 inputs hold four whole stripes and a fifth of four tiles a tile row,
-// down of 2,048 four whole ones. Returns the words compared.
+// Loads of two experts of each code, staged off word boundaries, reach their slots at every word. The gate and up's
+// 2,112 inputs end in a partial stripe. Returns the words compared.
 uint64_t checkLoad(metal::MetalBackend &backend) {
   constexpr uint32_t experts = 2, rows = 128, columns[3] = {2112, 2112, 2048};
   struct Planes {
@@ -567,8 +533,7 @@ uint64_t checkLoad(metal::MetalBackend &backend) {
   return compared;
 }
 
-// What the passes refuse: a gate and up that are not one gate_up_proj, and routed and shared experts of other
-// rotation blocks in a pass.
+// A gate and up that are not one gate_up_proj, and a pass's experts of other rotation blocks.
 void checkRefusals(metal::MetalBackend &backend) {
   Block block = makeBlock(backend, 1024, 8, 2, TrellisT3, TrellisT4, 1);
   const auto calibration = KernelCalibration::of(backend.capabilities());
@@ -597,9 +562,7 @@ int main(int argc, char **argv) {
     checkArena(backend);
     checkRefusals(backend);
     const uint64_t loaded = checkLoad(backend);
-    // Top 2 of 8 (the 35B's ratio, top 8 of 256, at a test's weights) on the plans the device selects, and where those
-    // decode the weights in registers prompt chunks on 32-row tiles whatever its calibration picks: tiles of one and
-    // two 16-row fragments.
+    // On the plans the device selects, and on 32-row tiles in registers where it decodes so.
     const Block small = makeBlock(backend, 1024, 8, 2, TrellisT3, TrellisT4, 7);
     const Block wide = makeBlock(backend, 2048, 16, 4, TrellisT3p5, TrellisT3, 11);
     const Block coarse = makeBlock(backend, 1024, 8, 2, TrellisT2, TrellisT2p5, 3);
@@ -616,13 +579,12 @@ int main(int argc, char **argv) {
         for (const uint32_t live : check(backend, small, rows, false, false, MoeExpertTile::M32))
           ++fragments[(live + 15) / 16];
       require(fragments[1] && fragments[2], "the steps ran tiles of one and two fragments");
-      // 32-row tiles on strips of 32 columns in every code, whatever the calibration picks.
+      // 32-row tiles on strips of 32 columns, whatever the calibration picks.
       for (const auto &[block, rows] : {std::pair{&small, 33u}, std::pair{&small, 129u}, std::pair{&small, 420u},
                                         std::pair{&wide, 48u}, std::pair{&wide, 200u}, std::pair{&coarse, 100u}})
         static_cast<void>(check(backend, *block, rows, false, false, MoeExpertTile::M32, true));
     }
-    // Every tile on the staged instances, as a device without the matrix tile runs them, in every code: tiles of at most
-    // GGUF_COLUMN_ROWS rows, on column sums, and of each 8 rows up to 32, whose fragments end in one of 8 or of 16.
+    // Staged as on a device without the matrix tile: column sums, and fragments that end in 8 and in 16 rows.
     const Block fine = makeBlock(backend, 1024, 8, 2, TrellisT4, TrellisT6, 5);
     uint32_t staged[5] = {};
     for (const auto &[block, rows, verified] :

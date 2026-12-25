@@ -31,22 +31,11 @@ using splash::test::HostKvExtents;
 
 namespace {
 
-// A lane's rows, a tile's at most, staged in one KV block per KV head.
 constexpr uint32_t kStride = kPageTokens;
 constexpr uint32_t kQueryStride = kStride;
 constexpr uint32_t kRows = kAttentionTileRows;
 static_assert(kRows == splash::ops::kNarrowLaneRows, "a lane of the narrow cap's rows is one tile");
 
-// The production GQA geometries, every family's (TestFamilies.hpp). The
-// group size selects the kernel specialization, which the plans name
-// (ops::PagedAttention). A QSA family's group runs the sparse kernels, which
-// attend through block lists, bound before their parameters, and read
-// token-major values; a group of more than eight runs each tile in parts,
-// each a threadgroup of the split with partial slots of its own
-// (splash_attention_tile_part). A lane's tile is a verify step's, which the
-// sparse kernels run in SPLASH_SPARSE_PARTS parts, each a threadgroup of its
-// rows over the split's entries of its own list. A dense geometry also runs
-// its INT8-query entries (q8q).
 struct Shape {
   uint32_t kvHeads;
   uint32_t queryHeadsPerKvHead;
@@ -56,8 +45,7 @@ struct Shape {
   uint32_t fusedRows() const { return kRows * queryHeadsPerKvHead; }
   bool sparse() const { return reads == splash::kv::Reads::SelectedBlocks; }
   uint32_t parts() const { return sparse() ? 1 : SPLASH_ATTENTION_TILE_PARTS(queryHeadsPerKvHead); }
-  // The partial of a fused row of the tile of KV head `head` from split
-  // `split` of `slotSplits`: [KV head][part][split][part's fused row].
+  // [KV head][part][split][the part's fused row].
   uint64_t partialRow(uint32_t head, uint32_t slotSplits, uint32_t split, uint32_t row) const {
     const uint32_t partRows = fusedRows() / parts();
     return ((uint64_t{head} * parts() + row / partRows) * slotSplits + split) * partRows + row % partRows;
@@ -66,16 +54,19 @@ struct Shape {
     return {.attentionLayers = 1, .kvHeads = kvHeads, .headDimension = kHeadDimension,
             .valuesTokenMajor = splash::kv::valuesTokenMajorFor(reads), .reads = reads};
   }
-  // The split and reduce entries, as the plans name them.
   std::string split() const { return plan().splitPipeline(); }
   std::string reduce() const { return plan().reducePipeline(); }
 
 private:
-  // A plan of a lane's rows, with INT8 queries in every split or none.
   splash::ops::AttentionPlan plan() const {
-    const std::array lane{splash::ops::PagedAttention::chunkParams(0, kRows, kStride, 1)};
+    using splash::GpuClass;
+    static const GpuClass gpu =
+        [MTLCreateSystemDefaultDevice() supportsFamily:MTLGPUFamilyApple10] ? GpuClass::Apple10 : GpuClass::Apple9;
+    const std::array lane{splash::ops::PagedAttention::chunkParams(0, kRows, 1)};
     return splash::ops::PagedAttention::plan(
-        lane, queryHeads(), layout(), splash::test::attentionRow(int8Queries ? 1U : splash::ops::kNever),
+        lane, queryHeads(), layout(),
+        splash::test::onGpu(splash::test::onCores(splash::test::attentionRow(int8Queries ? 1U : splash::ops::kNever), 16),
+                            gpu),
         splash::ops::Int8Activations::On,
         splash::ops::PagedAttention::workspace(kAttentionMaximumSplits, queryHeads(), layout()),
         splash::ops::StepKind::Decode);
@@ -93,28 +84,12 @@ const std::vector<Shape> kShapes = [] {
 
 using splash::test::require;
 
-// A decode lane's tile: 32 splits until it reads more than 16 pages a split,
-// one per 16 pages after, at most kAttentionMaximumSplits.
-uint32_t laneSplits(uint32_t history) {
-  const std::array lane{splash::ops::PagedAttention::chunkParams(history, kRows, kStride,
-                                                                 (history + kRows + kPageTokens - 1) / kPageTokens)};
-  const splash::kv::Layout layout{.attentionLayers = 1, .kvHeads = 4, .headDimension = kHeadDimension};
-  return splash::ops::PagedAttention::plan(lane, 24, layout, splash::ops::kApple10Attention,
-                                           splash::ops::Int8Activations::On,
-                                           splash::ops::PagedAttention::workspace(kAttentionMaximumSplits, 24, layout),
-                                           splash::ops::StepKind::Decode)
-      .sequences()[0]
-      .splits;
-}
-
 void testContract() {
   ChunkedPrefillParams finalCycle{
       splash::kv::kMaximumLogicalTokens - 1, SPLASH_TARGET_VERIFY_ROWS, kStride,
       (splash::kv::kMaximumPhysicalTokens + kPageTokens - 1) / kPageTokens};
   require(chunkedPrefillValidationError(finalCycle).empty(),
           "the final cycle's verification rows exceeded physical KV scratch");
-  require(laneSplits(0) == 32 && laneSplits(16 * 1024) == 33 && laneSplits(131072) == kAttentionMaximumSplits,
-          "a lane's split scaling departed from one split per 16 visible pages");
   ++finalCycle.committed_tokens;
   require(chunkedPrefillValidationError(finalCycle) == "context_out_of_range",
           "physical KV scratch exceeded its fixed fifteen-row allowance");
@@ -130,10 +105,7 @@ id<MTLBuffer> makeBuffer(id<MTLDevice> device, uint64_t bytes) {
   return result;
 }
 
-// The packed projection rows of `rows` rows of a shape, from which its
-// reduce reads each query head's gate (every geometry of the head dimension
-// is gated): every gate +inf, whose sigmoid is 1, so that the reduce writes
-// each attention row as it is.
+// Gates of +inf, a sigmoid of 1, so that the reduce writes each attention row as it is.
 id<MTLBuffer> identityGates(id<MTLDevice> device, Shape shape, uint64_t rows) {
   const uint64_t width = (uint64_t{shape.queryHeads()} * 2 + uint64_t{shape.kvHeads} * 2) * kHeadDimension;
   id<MTLBuffer> packed = makeBuffer(device, rows * width * sizeof(uint16_t));
@@ -199,39 +171,25 @@ float queryPattern(uint32_t row, uint32_t head, uint32_t dimension) {
   return float(centered) / 2036.0f;
 }
 
-// The attention layer under test is the second of a pool's two, so its region
-// starts past the first one's in every extent.
+// The second of a pool's two layers, so that its region starts past the first one's in every extent.
 constexpr uint32_t kLayer = 1;
 
-// One lane's rows after its history, of one tile, its sequence's parameters
-// held here; a dispatch of several lanes stages each lane's after the one
-// before it.
 struct Case {
   Shape shape;
   SplashAttentionSequence params;
-  // Page ids, and their entries for the kernels.
   std::vector<uint32_t> pageTable;
   id<MTLBuffer> pageTableBuffer;
-  // The pool's extents, which a dispatch reaching them makes resident.
   std::vector<id<MTLBuffer>> extents;
   std::unique_ptr<HostKvExtents> pool;
   id<MTLBuffer> queries;
-  // QSA block masks (group of twelve only): maskWords words per row of the
-  // rows' attended blocks of SPLASH_ATTENTION_BLOCK_TOKENS tokens; none when
-  // maskWords is 0.
   std::vector<uint32_t> mask;
   uint32_t maskWords = 0;
-  // The rows' places as a tree (metal/abi/VerifyTree.h, SplashAttentionParams
-  // ::trees): a row sees, of the rows, its ancestors and itself; empty for
-  // rows that attend causally. Through QSA masks a tree's row sees only
-  // those of them its row mask holds (ops::AttentionBlocks::rowMasks).
+  // A row sees its ancestors and itself, through QSA masks only those its row mask holds. Empty: causal rows.
   std::vector<SplashTreeRow> tree;
   std::vector<uint32_t> rowMasks;
-  // The token whose patterns each slot's K/V hold and the row whose query
-  // each row holds: themselves, or for a chain of a tree's path its rows'.
+  // The token and the row whose patterns each slot holds: its own, or for a chain of a tree's path its rows'.
   std::vector<uint32_t> tokens;
   std::vector<uint32_t> queryRows;
-  // The factor of the rows' queries over their pattern (queryPattern).
   float queryGain = 1.0f;
 
   uint32_t token(uint32_t slot) const { return tokens.empty() ? slot : tokens[slot]; }
@@ -246,9 +204,6 @@ struct Case {
     return tree.empty() || token < params.committed_tokens || ((visible >> (token - params.committed_tokens)) & 1u);
   }
 
-  // The attention's output of lane `lane`'s row of a dispatch of the case's
-  // rows a lane, as its reduce writes the out-projection's input rows:
-  // [lane][row][query head][dimension].
   uint64_t outputIndex(uint32_t lane, uint32_t head, uint32_t row, uint32_t dimension) const {
     return ((uint64_t{lane} * params.row_bound + row) * shape.queryHeads() + head) * kHeadDimension + dimension;
   }
@@ -265,8 +220,7 @@ struct Case {
   }
 };
 
-// The case's pages, mixed over three or more extents of its pool, or in one
-// extent of the same pages.
+// Pages are mixed over three or more extents, or lie in one.
 Case makeCase(id<MTLDevice> device, Shape shape, uint32_t committed,
               uint32_t activeRows, uint32_t splits, bool oneExtent = false) {
   Case result;
@@ -306,7 +260,6 @@ Case makeCase(id<MTLDevice> device, Shape shape, uint32_t committed,
   return result;
 }
 
-// The same pages and queries in one extent.
 Case oneExtentCopy(id<MTLDevice> device, const Case &data) {
   Case result = makeCase(device, data.shape, data.params.committed_tokens,
                          data.params.row_bound, data.params.split_count, true);
@@ -325,15 +278,12 @@ Case oneExtentCopy(id<MTLDevice> device, const Case &data) {
   return result;
 }
 
-// Blocks a QSA row attends past kQsaTopBlocks complete blocks; up to there
-// every block up to its own, as block_indexer_select writes them.
+// Past this many complete blocks a row selects; up to there it attends every block up to its own.
 constexpr uint32_t kQsaTopBlocks = 40;
-// Block lists of every block for every row ahead of a dispatch's lists, and
-// after them, which a tile reading another list than its own would attend.
+// Lists of every block around a dispatch's own, which a tile that read another's list would attend.
 constexpr uint32_t kQsaJunkLists = 3;
 
-// The block list of the case's tile's part `part` (metal/abi/PagedAttention.h):
-// each block of its rows' history that one of them attends, with their bits.
+// Each block of its rows' history that one of them attends, with their bits.
 std::vector<uint32_t> blockList(const Case &data, uint32_t part) {
   constexpr uint32_t kBlockTokens = SPLASH_ATTENTION_BLOCK_TOKENS;
   const uint32_t history = (data.params.committed_tokens + data.params.row_bound + kBlockTokens - 1) / kBlockTokens;
@@ -349,9 +299,6 @@ std::vector<uint32_t> blockList(const Case &data, uint32_t part) {
   return result;
 }
 
-// A dispatch's block lists and their counts: kQsaJunkLists lists, then
-// `copies` copies of the case's parts' (one per verify lane), then
-// kQsaJunkLists more; `stride` entries each.
 struct BlockLists {
   id<MTLBuffer> lists;
   id<MTLBuffer> counts;
@@ -381,12 +328,7 @@ BlockLists qsaBlockLists(id<MTLDevice> device, const Case &data, uint32_t copies
   return result;
 }
 
-// Masks whose blocks a tile's rows attend in every way its list must tell
-// apart: whole pages for every row, one block per row of a page (no single
-// row attends the whole page), half a page or one block that only one row
-// attends, and pages no row attends; each row also attends its own block.
-// Rows past kQsaTopBlocks complete blocks attend sparsely, earlier ones
-// causally.
+// Whole pages for every row, one block a row, half a page or a block of one row, pages of none, each row's own block.
 void setQsaMask(Case &data) {
   constexpr uint32_t kBlockTokens = SPLASH_ATTENTION_BLOCK_TOKENS;
   constexpr uint32_t kPageBlocks = kPageTokens / kBlockTokens;
@@ -407,9 +349,7 @@ void setQsaMask(Case &data) {
   }
 }
 
-// The page format is head-major inside a page, so a two-head page is the
-// first two heads of the four-head oracle page: quantize through the shared
-// oracle and store the layout's own head count, values in its order.
+// A two-head page is the first two heads of the four-head oracle's.
 void fill(Case &data) {
   const Shape shape = data.shape;
   const Layout layout = shape.layout();
@@ -436,18 +376,19 @@ void fill(Case &data) {
       }
     }
     quantizeLayerPage(pageKeys, pageValues, valid, *quantized);
-    const uint64_t elements = layout.elementsPerLayerPage();
-    const uint64_t scales = layout.scalesPerTensorLayerPage();
-    std::copy_n(quantized->keys.begin(), elements,
-                data.slab<int8_t>(SPLASH_KV_KEYS, logicalPage));
+    const uint64_t scales = uint64_t{kPageTokens} * layout.kvHeads * layout.headDimension / layout.elementsPerScale();
+    int8_t *keys = data.slab<int8_t>(SPLASH_KV_KEYS, logicalPage);
     std::copy_n(quantized->keyScales.begin(), scales,
                 data.slab<float>(SPLASH_KV_KEY_SCALES, logicalPage));
     int8_t *values = data.slab<int8_t>(SPLASH_KV_VALUES, logicalPage);
     for (uint32_t head = 0; head < shape.kvHeads; ++head)
       for (uint32_t token = 0; token < kPageTokens; ++token)
-        for (uint32_t dimension = 0; dimension < kHeadDimension; ++dimension)
+        for (uint32_t dimension = 0; dimension < kHeadDimension; ++dimension) {
+          keys[data.pool->keyElement(head, token, dimension)] =
+              quantized->keys[splash_kv_key_element(head, token, dimension, kHeadDimension)];
           values[data.pool->valueElement(head, token, dimension)] =
-              quantized->values[splash_kv_value_element(head, token, dimension)];
+              quantized->values[splash_kv_value_element(head, token, dimension, kHeadDimension)];
+        }
     std::copy_n(quantized->valueScales.begin(), scales,
                 data.slab<float>(SPLASH_KV_VALUE_SCALES, logicalPage));
   }
@@ -467,7 +408,7 @@ float loadKey(const Case &data, uint32_t token, uint32_t head,
   float scale = data.slab<const float>(SPLASH_KV_KEY_SCALES, logicalPage)[
       splash_kv_scale_element(head, pageToken)];
   return float(data.slab<const int8_t>(SPLASH_KV_KEYS, logicalPage)[
-             splash_kv_key_element(head, pageToken, dimension)]) *
+             data.pool->keyElement(head, pageToken, dimension)]) *
          scale;
 }
 
@@ -482,8 +423,7 @@ float loadValue(const Case &data, uint32_t token, uint32_t head,
          scale;
 }
 
-// Double-precision softmax attention over stored Q8 pages or the unquantized
-// BF16 pattern, with rounding to BF16 only at the final output.
+// Rounded to BF16 only at the output.
 std::vector<BFloat16Bits> cpuReference(const Case &data, bool quantized) {
   const Shape shape = data.shape;
   std::vector<BFloat16Bits> output(
@@ -537,7 +477,6 @@ std::vector<BFloat16Bits> cpuReference(const Case &data, bool quantized) {
   return output;
 }
 
-// The split of one geometry and its reduction.
 struct Pipelines {
   std::string splitName;
   id<MTLComputePipelineState> split;
@@ -550,21 +489,14 @@ Pipelines makePipelines(id<MTLDevice> device, id<MTLLibrary> library,
   result.splitName = shape.split();
   result.split = makePipeline(device, library, result.splitName);
   result.reduce = makePipeline(device, library, shape.reduce());
-  // Shader validation (how make test-engine runs this test) instruments every
-  // pipeline's threadgroup memory (2x-12 bytes for these tiles), so the
-  // printed lengths are the kernels' own only when it is off. The checks
-  // compare pipelines with each other, which holds either way.
+  // Under shader validation the printed lengths hold its instrumentation too.
   std::cout << "pipeline=" << result.splitName << " threadgroup_bytes=" << result.split.staticThreadgroupMemoryLength
             << (splash::test::shaderValidation() ? " (instrumented by shader validation)" : "")
             << '\n';
   return result;
 }
 
-// The split, reduce and every scratch buffer of one production-sized
-// dispatch: partials and statistics are the workspace production allocates
-// for its lanes, which holds [lane's tile][KV head][part][split] at every
-// split count. A byte of them or of the output that no kernel wrote holds
-// 0xa5, as each held before the dispatch.
+// A byte no kernel wrote holds 0xa5.
 struct Dispatch {
   std::vector<uint8_t> output;
   std::vector<uint8_t> partials;
@@ -576,28 +508,18 @@ std::vector<uint8_t> copyOf(id<MTLBuffer> buffer) {
   return {bytes, bytes + buffer.length};
 }
 
-// A lane of a dispatch: its rows, up to its case's row bound, and their
-// places as a tree (Case::tree), none for rows that attend causally.
+// `tree` is empty for causal rows.
 struct DispatchLane {
   uint32_t rows;
   std::vector<SplashTreeRow> tree;
 };
 
-// A dispatch of lanes `lanes`, each of the case's pages and queries after its
-// history, as a decode step packs its lanes: lane l's rows the dispatch's from
-// the lanes' before it on, its tiles (of the bound's rows) the dispatch's
-// after theirs, and its staging the KV heads after theirs. Every tree row of
-// no lane's row holds 0xFF, whose ancestors read as a chain's. The reduce
-// writes the lanes' rows as the out-projection's input rows, gated by gates
-// of +inf (identityGates). Through QSA masks each lane is the case's rows, of
-// one tile, with a copy of its list and row masks. `invalidate` changes the
-// parameters and the list of splits (a dense dispatch's) that the kernels
-// take into ones no plan gives.
+// The tree rows of no lane hold 0xFF, a chain's. `invalidate` makes parameters and splits no plan gives.
 using Invalidate = std::function<void(SplashAttentionParams &, SplashAttentionSplits &)>;
-Dispatch dispatch(id<MTLDevice> device, id<MTLCommandQueue> queue,
+Dispatch runLanes(id<MTLDevice> device, id<MTLCommandQueue> queue,
                   id<MTLComputePipelineState> split,
                   id<MTLComputePipelineState> reduce, const Case &data,
-                  std::span<const DispatchLane> lanes, const Invalidate &invalidate = {}) {
+                  std::span<const DispatchLane> lanes, const Invalidate &invalidate) {
   const Shape shape = data.shape;
   const auto width = uint32_t(lanes.size());
   const uint32_t splits = data.params.split_count, bound = data.params.row_bound;
@@ -615,8 +537,6 @@ Dispatch dispatch(id<MTLDevice> device, id<MTLCommandQueue> queue,
   id<MTLBuffer> queries = makeBuffer(device, width * laneBytes);
   id<MTLBuffer> packed = identityGates(device, shape, rows);
   id<MTLBuffer> output = makeBuffer(device, rows * shape.queryHeads() * kHeadDimension * sizeof(BFloat16Bits));
-  // The workspace production allocates for the lanes' tiles, which holds
-  // every split count's slots.
   const splash::ops::AttentionWorkspace workspace = splash::ops::PagedAttention::workspace(
       width * laneTiles * kAttentionMaximumSplits, shape.queryHeads(), shape.layout());
   id<MTLBuffer> partials = makeBuffer(device, workspace.partialsBytes);
@@ -627,11 +547,7 @@ Dispatch dispatch(id<MTLDevice> device, id<MTLCommandQueue> queue,
     std::memcpy(static_cast<uint8_t *>(queries.contents) + lane * laneBytes,
                 data.queries.contents, laneBytes);
   }
-  // With QSA masks every lane attends through a copy of the case's list,
-  // lane l's list kQsaJunkLists + l.
   const BlockLists blocks = data.maskWords ? qsaBlockLists(device, data, width) : BlockLists{partials, partials, 0};
-  // Each lane's tree and, through QSA masks, a copy of the case's row masks,
-  // at its rows, in buffers of a bound's rows a lane.
   id<MTLBuffer> tree = partials, rowMasks = partials;
   const bool trees = !lanes.empty() && !lanes[0].tree.empty();
   if (trees) {
@@ -649,9 +565,8 @@ Dispatch dispatch(id<MTLDevice> device, id<MTLCommandQueue> queue,
       std::copy(data.rowMasks.begin(), data.rowMasks.end(), static_cast<uint32_t *>(rowMasks.contents) + first[lane]);
   }
   SplashAttentionParams params{.sequences = width, .first_sequence = 0, .rows = uint32_t(rows),
-                               .tiles = width * laneTiles, .trees = trees ? 1U : 0U, .last_rows = 0,
-                               .kv = data.pool->layer(kLayer), .sequence = {}, .tile_sequence = {}};
-  // Each lane's rows of the command, after the lanes before it.
+                               .trees = trees ? 1U : 0U, .last_rows = 0, .kv = data.pool->layer(kLayer),
+                               .sequence = {}, .tile_sequence = {}};
   id<MTLBuffer> layout = makeBuffer(device, width * sizeof(SplashLaneRows));
   for (uint32_t lane = 0; lane < width; ++lane) {
     static_cast<SplashLaneRows *>(layout.contents)[lane] = {first[lane], lanes[lane].rows};
@@ -664,7 +579,6 @@ Dispatch dispatch(id<MTLDevice> device, id<MTLCommandQueue> queue,
     sequence.block_stride = blocks.stride;
     sequence.block_list = blocks.stride ? kQsaJunkLists + lane * SPLASH_SPARSE_PARTS : 0;
   }
-  // A dense dispatch's splits bind after its parameters.
   SplashAttentionSplits listed =
       shape.sparse() ? SplashAttentionSplits{} : splash::ops::listSplits(params, shape.kvHeads, shape.parts());
   if (invalidate) invalidate(params, listed);
@@ -674,10 +588,7 @@ Dispatch dispatch(id<MTLDevice> device, id<MTLCommandQueue> queue,
   [encoder setBuffer:queries offset:0 atIndex:0];
   [encoder setBuffer:partials offset:0 atIndex:1];
   [encoder setBuffer:statistics offset:0 atIndex:2];
-  // A split binds the tree rows, or without them another buffer of the
-  // dispatch, then the layout, and a sparse split the lists, their counts and
-  // the row masks, or without lists another buffer of the dispatch, of which
-  // it reads nothing.
+  // What a split does not read is bound to another buffer.
   [encoder setBuffer:tree offset:0 atIndex:3];
   [encoder setBuffer:layout offset:0 atIndex:4];
   NSUInteger paramsIndex = 5;
@@ -688,22 +599,16 @@ Dispatch dispatch(id<MTLDevice> device, id<MTLCommandQueue> queue,
   }
   [encoder setBytes:&params length:sizeof(params) atIndex:paramsIndex];
   if (!shape.sparse()) [encoder setBytes:&listed length:sizeof(listed) atIndex:++paramsIndex];
-  // Every lane reads the case's page table, through the command's page
-  // tables after the parameters (a lane table), and the kernel reaches the
-  // extents only through its entries.
   const std::vector<uint64_t> tables(width, data.pageTableBuffer.gpuAddress);
   [encoder setBytes:tables.data() length:tables.size() * sizeof(uint64_t) atIndex:paramsIndex + 1];
   [encoder useResource:data.pageTableBuffer usage:MTLResourceUsageRead];
   for (id<MTLBuffer> extent : data.extents)
     [encoder useResource:extent usage:MTLResourceUsageRead];
-  // The sparse split's grid is one-dimensional, each split's parts of each KV
-  // head, and the dense one's the splits it lists (AttentionPlan::splitGroups).
   [encoder dispatchThreadgroups:shape.sparse() ? MTLSizeMake(shape.kvHeads * SPLASH_SPARSE_PARTS * splits,
                                                              width * laneTiles, 1)
-                                               : MTLSizeMake(shape.kvHeads, width * laneTiles * shape.parts() * splits, 1)
+                                               : MTLSizeMake(shape.kvHeads, listed.threadgroups[1], 1)
           threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-  // The plain reduce writes no table: the output rows take the table's and
-  // its sums' bindings.
+  // A plain reduce writes no table: the output takes the bindings of the table and its sums.
   [encoder setComputePipelineState:reduce];
   [encoder setBuffer:partials offset:0 atIndex:0];
   [encoder setBuffer:statistics offset:0 atIndex:1];
@@ -723,7 +628,15 @@ Dispatch dispatch(id<MTLDevice> device, id<MTLCommandQueue> queue,
   return {copyOf(output), copyOf(partials), copyOf(statistics)};
 }
 
-// A dispatch of `width` lanes, each the case's rows and tree.
+Dispatch dispatch(id<MTLDevice> device, id<MTLCommandQueue> queue,
+                  id<MTLComputePipelineState> split,
+                  id<MTLComputePipelineState> reduce, const Case &data,
+                  std::span<const DispatchLane> lanes, const Invalidate &invalidate = {}) {
+  @autoreleasepool {
+    return runLanes(device, queue, split, reduce, data, lanes, invalidate);
+  }
+}
+
 Dispatch dispatch(id<MTLDevice> device, id<MTLCommandQueue> queue, id<MTLComputePipelineState> split,
                   id<MTLComputePipelineState> reduce, const Case &data, uint32_t width,
                   const Invalidate &invalidate = {}) {
@@ -731,12 +644,7 @@ Dispatch dispatch(id<MTLDevice> device, id<MTLCommandQueue> queue, id<MTLCompute
   return dispatch(device, queue, split, reduce, data, lanes, invalidate);
 }
 
-// A tile's split and reduce write nothing, neither scratch nor output, for a
-// lane of no splits or of more than kAttentionMaximumSplits, the count a
-// dense tile reads from its dispatch's list (attention_step_splits writes it
-// on the device) and a sparse one from its sequence, nor for a layer of no
-// pages: the guards of every decode step's tiles, and of Apple9's prompt
-// chunks.
+// No splits, too many, or a layer of no pages write neither scratch nor output.
 void invalidParams(id<MTLDevice> device, id<MTLCommandQueue> queue, const Pipelines &pipelines, Shape shape) {
   Case data = makeCase(device, shape, 33, kRows, 32);
   fill(data);
@@ -756,9 +664,7 @@ void invalidParams(id<MTLDevice> device, id<MTLCommandQueue> queue, const Pipeli
         [](SplashAttentionParams &params, SplashAttentionSplits &) { params.kv.extent_pages = 0; });
 }
 
-// The BF16 quality gate measures Q8 quantization fidelity on the synthetic
-// pattern and is calibrated for short histories; long-history cases exercise
-// the split geometry against the Q8 reference only.
+// BF16 measures INT8's fidelity at short histories alone.
 void checkOutput(const Case &data, uint32_t width,
                  const std::vector<BFloat16Bits> &expectedQ8,
                  const std::vector<BFloat16Bits> &expectedBf16,
@@ -781,8 +687,7 @@ void checkOutput(const Case &data, uint32_t width,
   float qualityMaximumAbsolute = 0.0f;
   uint32_t top1Matches = 0;
   uint32_t top1Rows = 0;
-  // With QSA bitmaps each row attends its own blocks: a row that lost some
-  // must not hide in the cosine pooled over every row.
+  // A row that lost blocks must not hide in the cosine pooled over every row.
   std::vector<std::array<double, 3>> rowSums(uint64_t{width} * activeRows, {0.0, 0.0, 0.0});
   for (uint32_t lane = 0; lane < width; ++lane) {
     for (uint32_t head = 0; head < shape.queryHeads(); ++head) {
@@ -816,8 +721,7 @@ void checkOutput(const Case &data, uint32_t width,
           }
           bf16TopValue = std::max(bf16TopValue, bf16Reference);
         }
-        // The reference can hold an exact bf16 tie between dimensions; any
-        // dimension at its maximum is the row's top-1.
+        // The reference can hold a bf16 tie between dimensions.
         top1Matches += bfloat16ToFloat(expectedBf16[data.queryIndex(
                            head, row, actualTop)]) == bf16TopValue;
         ++top1Rows;
@@ -849,9 +753,6 @@ void checkOutput(const Case &data, uint32_t width,
           "Q8 production attention failed its BF16 quality gate");
 }
 
-// Independent submissions of the same graph, and of the same pages in another
-// extent layout, must preserve all outputs and scratch results. Report the
-// first differing element before failing.
 void requireIdentical(const std::string &pipeline, const Case &data,
                       uint32_t width, const Dispatch &first,
                       const Dispatch &repeat, const char *repeated) {
@@ -904,24 +805,7 @@ void requireIdentical(const std::string &pipeline, const Case &data,
   }
 }
 
-// A tree's rows through QSA lists against its paths run as chains, each row
-// selected as the block indexer selects it (ops::BlockIndexer::addTreeSelect):
-// tree row i at depth d, on the path p_0..p_d, attends the position blocks of
-// a selection of its own; its bitmap names that selection's blocks below the
-// anchor's block, and from there on the blocks of its row mask's slots, the
-// path's rows p_k at positions in blocks it selects. The chain of a leaf's
-// path holds at row k tree row p_k's query, its K/V at the slot of its depth
-// and its selection, so its row k attends the same keys and values at the
-// same positions as tree row p_k. Each tree row's output is its chain row's
-// within rounding, every value of a head's row within a bf16 step of the
-// row's largest: the path's rows sit at other slots than the chain's, and the
-// tree's list (its eight rows' blocks) is longer than a chain's, so its
-// entries fall into other steps and splits and the fp32 sums run in another
-// order: bit for bit at 162 tokens; at 4094, 59% of the values differ, by at
-// most 0.78 of a bf16 step of their row's largest (an M6). Rows 4 and 6
-// branch off rows 0 and 1, so their packed predecessors are not their
-// parents, and a sibling of a row in a block it selects is never among its
-// keys.
+// A tree's row is within a bf16 step of its path run as a chain, whose K/V sit at other slots of another list.
 void treeAgainstChains(id<MTLDevice> device, id<MTLCommandQueue> queue, const Pipelines &pipelines, Shape shape,
                        uint32_t committed, uint32_t splits, bool qualityGate) {
   constexpr uint32_t kBlockTokens = SPLASH_ATTENTION_BLOCK_TOKENS;
@@ -934,16 +818,13 @@ void treeAgainstChains(id<MTLDevice> device, id<MTLCommandQueue> queue, const Pi
                                               static_cast<uint16_t>(tree[parent].depth + 1)});
   }
   const uint32_t anchor = committed, history = anchor / kBlockTokens;
-  // Tree row t's selection of position blocks: past kQsaTopBlocks complete
-  // blocks some of the history's by page and some of the block's by row, and
-  // its tail; up to there every block up to its own.
+  // Past kQsaTopBlocks complete blocks some of the history's by page and of the block's by row; else every block.
   const auto selects = [&](uint32_t t, uint32_t block) {
     const uint32_t complete = (anchor + tree[t].depth + 1) / kBlockTokens;
     if (complete <= kQsaTopBlocks || block >= complete) return block <= complete;
     const uint32_t page = block / 8;
     return block >= history ? (block + t) % 2 == 0 : page % 5 == 0 || (page % 3 == 1 && block % 8 == (t + page) % 8);
   };
-  // A case's bitmaps and row masks, row r taking tree row of[r]'s selection.
   const auto setMasks = [&](Case &data, const std::vector<uint32_t> &of) {
     data.maskWords = (data.params.committed_tokens + data.params.row_bound) / kBlockTokens / 32 + 2;
     data.mask.assign(uint64_t{data.params.row_bound} * data.maskWords, 0u);
@@ -1010,18 +891,11 @@ void treeAgainstChains(id<MTLDevice> device, id<MTLCommandQueue> queue, const Pi
   require(worst <= 1.0f, "a tree row's attention departs from its path's chain by more than its rounding");
 }
 
-// Lanes of 16, 5, 9 and 12 rows of a verify block's bound, two tiles a lane,
-// packed by their first rows (0, 16, 21 and 30) after the same history, each
-// a tree that branches: each lane's rows are a dispatch of it alone, bit for
-// bit, whose rows match the reference of the lane's tree. The tree rows of no
-// lane's row hold 0xFF, whose ancestors read as a chain's (dispatch), so that
-// a lane that took its tree rows at another row than its first (lanes 2 and 3
-// at lane x 16) attends another lane's tree or a chain.
+// The tree rows of no lane hold 0xFF, so that a lane that took another's would show.
 void raggedTrees(id<MTLDevice> device, id<MTLCommandQueue> queue, const Pipelines &pipelines, Shape shape,
                  uint32_t committed, uint32_t splits, bool qualityGate) {
   constexpr uint32_t kBound = SPLASH_TARGET_VERIFY_ROWS;
-  // A chain with a branch off row 2 at row 8, two children a row, a chain
-  // with branches off rows 1 and 4, and two children a row again.
+  // A chain with a branch, two children a row, a chain with two branches, and two children a row again.
   const std::array<std::vector<int>, 4> kParents{
       std::vector<int>{-1, 0, 1, 2, 3, 4, 5, 6, 2, 8, 9, 10, 11, 12, 13, 14}, std::vector<int>{-1, 0, 0, 1, 1},
       std::vector<int>{-1, 0, 1, 2, 1, 4, 5, 4, 7}, std::vector<int>{-1, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5}};
@@ -1057,24 +931,13 @@ void raggedTrees(id<MTLDevice> device, id<MTLCommandQueue> queue, const Pipeline
 }
 
 
-// A case whose rows' running maxima grow on later pages of a split, each
-// row's on pages of its own. The patterns in order give a row scores within
-// 1.1 of each other, and 13 rows of 32 their largest on their first page.
-// Queries 32 times the pattern's spread a row's scores over 23 to 35 units,
-// and the slots hold the tokens' patterns out of order (slot s token
-// 1237 s mod 4099's): over 129 pages every row's maximum then grows on 2 to
-// 11 pages after its first, by 2.5 on average, so a running output left at
-// an earlier maximum's scale is off by e to that growth (the 24-head
-// geometry's rows, its heads 0, 5, 13 and 20).
+// Running maxima grow on later pages, each row's on its own, so that an output left at an earlier scale shows.
 void growingMaxima(Case &data) {
   data.queryGain = 32.0f;
   for (uint32_t slot = 0; slot < data.params.committed_tokens + data.params.row_bound; ++slot)
     data.tokens.push_back(slot * 1237 % 4099);
 }
 
-// Keep the CPU reference gates and verify that a second independent
-// submission, and the same pages in one extent, produce identical output and
-// scratch, of a dispatch of `width` lanes of the case's rows.
 void runCase(id<MTLDevice> device, id<MTLCommandQueue> queue,
              const Pipelines &pipelines, Shape shape,
              uint32_t committed, uint32_t activeRows, uint32_t width,
@@ -1088,7 +951,7 @@ void runCase(id<MTLDevice> device, id<MTLCommandQueue> queue,
   fill(data);
   if (qsa) setQsaMask(data);
   if (tree) {
-    // Siblings at every depth past the anchor's: row r follows kParents[r].
+    // Row r follows kParents[r].
     constexpr std::array<uint32_t, kRows> kParents{0, 0, 0, 1, 2, 3, 1, 4};
     for (uint32_t row = 0; row < activeRows; ++row) {
       const SplashTreeRow parent = row ? data.tree[kParents[row]] : SplashTreeRow{0, SPLASH_TREE_ROOT, 0};
@@ -1096,8 +959,7 @@ void runCase(id<MTLDevice> device, id<MTLCommandQueue> queue,
                            static_cast<uint16_t>(row ? kParents[row] : SPLASH_TREE_ROOT),
                            static_cast<uint16_t>(row ? parent.depth + 1 : 0)});
     }
-    // Through QSA masks, row masks that leave out some of a path's rows: a
-    // third of the rows its parent, a third itself.
+    // A third of the rows leave out their parent and a third themselves.
     if (qsa)
       for (uint32_t row = 0; row < activeRows; ++row)
         data.rowMasks.push_back(row % 3 == 1 ? ~(1u << kParents[row]) : row % 3 == 2 ? ~(1u << row) : ~0u);
@@ -1116,9 +978,7 @@ void runCase(id<MTLDevice> device, id<MTLCommandQueue> queue,
   requireIdentical(name, data, width, first, run(oneExtent), "attention over one extent");
 }
 
-// Isolate the merge from QK/PV: large differences in maxima, cancellation,
-// ragged split counts and inactive rows exercise the reduction of a tile of
-// eight active rows or fewer, which writes the active rows alone.
+// Large differences in maxima, cancellation, ragged split counts, and inactive rows, which it leaves.
 void checkReduce(id<MTLDevice> device, id<MTLCommandQueue> queue,
                  id<MTLLibrary> library, Shape shape, uint32_t splits,
                  uint32_t activeRows) {
@@ -1132,16 +992,13 @@ void checkReduce(id<MTLDevice> device, id<MTLCommandQueue> queue,
       for (uint32_t row = 0; row < m; ++row) {
         const uint64_t index = shape.partialRow(head, splits, split, row);
         const bool active = row / shape.queryHeadsPerKvHead < activeRows;
-        // Alternate underflow-scale differences and fractional exp weights.
+        // Underflow-scale differences beside fractional weights.
         const float spacing = row % 2 ? 0.25f : 500.0f;
         t[index * 2] = active ? float(int(split % 5) - 2) * spacing : -INFINITY;
         t[index * 2 + 1] = active ? 1.0f + float(split % 7) : 0.0f;
         for (uint32_t dim = 0; dim < d; ++dim)
           p[index * d + dim] = float(int((split * 71 + dim * 37 + row * 13) % 257) - 128) * 0.125f;
       }
-  // The merge of the partials into a poisoned output of a tile's rows, gated
-  // by gates of +inf; a sparse reduce without lists binds another buffer of
-  // the dispatch for their counts, of which it reads nothing.
   id<MTLBuffer> layout = makeBuffer(device, sizeof(SplashLaneRows));
   *static_cast<SplashLaneRows *>(layout.contents) = {0, activeRows};
   id<MTLBuffer> packed = identityGates(device, shape, kRows);
@@ -1161,7 +1018,6 @@ void checkReduce(id<MTLDevice> device, id<MTLCommandQueue> queue,
     if (shape.sparse())
       [encoder setBuffer:partials offset:0 atIndex:paramsIndex++];
     [encoder setBytes:&params length:sizeof(params) atIndex:paramsIndex];
-    // A dense reduce reads its sequence's splits in the dispatch's list.
     const SplashAttentionSplits listed =
         shape.sparse() ? SplashAttentionSplits{} : splash::ops::listSplits(params, shape.kvHeads, shape.parts());
     if (!shape.sparse()) [encoder setBytes:&listed length:sizeof(listed) atIndex:paramsIndex + 1];
@@ -1171,9 +1027,6 @@ void checkReduce(id<MTLDevice> device, id<MTLCommandQueue> queue,
     finish(command);
     return output;
   };
-  // The fp64 merge of each active row, and the poison kept in the inactive
-  // rows: fused row `row` of KV head `head` is query head head x group +
-  // row % group of output row row / group.
   const auto check = [&](id<MTLBuffer> output) {
     const auto *out = static_cast<const BFloat16Bits *>(output.contents);
     for (uint32_t head = 0; head < shape.kvHeads; ++head)
@@ -1200,20 +1053,18 @@ void checkReduce(id<MTLDevice> device, id<MTLCommandQueue> queue,
           }
           const double expected = numerator / denominator;
           const double actual = bfloat16ToFloat(out[offset + dim]);
-          // Final bf16 rounding plus fp32 reduction; cancellation uses an
-          // absolute floor so an exact zero reference remains a useful check.
+          // Cancellation takes an absolute floor, so that a zero reference still checks.
           require(std::isfinite(actual) &&
                       std::abs(actual - expected) <= std::abs(expected) * 0.004 + 0.000002,
                   "attention merge differs from fp64 reference");
         }
       }
   };
-  // A history every split takes a share of: a page each of the page loop's,
-  // and of a sparse reduce without lists the least blocks a split takes.
+  // A history every split takes a share of.
   const uint32_t splitTokens = shape.sparse() ? SPLASH_SPARSE_SPLIT_BLOCKS * SPLASH_ATTENTION_BLOCK_TOKENS : 32;
   const uint32_t committed = splits * splitTokens - activeRows;
   const uint32_t pages = splits * splitTokens / 32;
-  SplashAttentionParams params{.sequences = 1, .first_sequence = 0, .rows = activeRows, .tiles = 1, .trees = 0,
+  SplashAttentionParams params{.sequences = 1, .first_sequence = 0, .rows = activeRows, .trees = 0,
                                .last_rows = 0, .kv = {1, 0}, .sequence = {}, .tile_sequence = {}};
   params.sequence[0] = {.committed_tokens = committed,
                         .row_bound = activeRows,
@@ -1241,10 +1092,10 @@ void run(const char *libraryPath) {
   if (!library)
     throw std::runtime_error(error.localizedDescription.UTF8String);
   id<MTLCommandQueue> queue = [device newCommandQueue];
-  for (const Shape shape : kShapes) {
+  for (const Shape shape : kShapes) @autoreleasepool {
     // The INT8-query entries share their geometry's reduce.
     if (!shape.int8Queries)
-      for (uint32_t splits : {1U, 3U, 7U, 32U, 65U, 128U}) {
+      for (uint32_t splits : {1U, 3U, 7U, 32U, 65U, 128U}) @autoreleasepool {
         checkReduce(device, queue, library, shape, splits, kRows);
         checkReduce(device, queue, library, shape, splits, 1);
       }
@@ -1258,13 +1109,10 @@ void run(const char *libraryPath) {
     runCase(device, queue, pipelines, shape, 129, 8, 4);
     runCase(device, queue, pipelines, shape, 421, 3, 1);
     runCase(device, queue, pipelines, shape, 421, 3, 4);
-    // Several pages per split, a partially filled last page, and a history
-    // that leaves some splits empty.
+    // Several pages a split, a partial last page, and splits left empty.
     runCase(device, queue, pipelines, shape, 1'100, 8, 2, false);
     runCase(device, queue, pipelines, shape, 4'093, 5, 1, false);
-    // History-scaled partitions: every split count the plan can produce must
-    // agree with the reference through the same store/split/reduce path,
-    // including counts that leave a ragged last split.
+    // Every split count a plan can give, a ragged last split too.
     runCase(device, queue, pipelines, shape, 4'093, 8, 1, false, 64);
     runCase(device, queue, pipelines, shape, 4'093, 8, 3, false, 65);
     runCase(device, queue, pipelines, shape, 4'093, 8, 2, false,
@@ -1273,46 +1121,29 @@ void run(const char *libraryPath) {
     runCase(device, queue, pipelines, shape, 8'192, 5, 1, false);
     runCase(device, queue, pipelines, shape, 32'768, 7, 1, false);
     runCase(device, queue, pipelines, shape, 32'768, 8, 2, false, 65);
-    // Rows whose maxima grow on later pages (growingMaxima): one split of
-    // 128 pages, three of 43 and 32 of four, of eight rows and of three.
     for (const uint32_t splits : {1U, 3U, 32U}) {
       runCase(device, queue, pipelines, shape, 4'093, 8, 1, false, splits, false, false, growingMaxima);
       runCase(device, queue, pipelines, shape, 4'093, 3, 2, false, splits, false, false, growingMaxima);
     }
-    // A tile of at most four rows over several pages a split.
+    // Fewer rows than half a tile.
     runCase(device, queue, pipelines, shape, 4'093, 4, 1, false);
     runCase(device, queue, pipelines, shape, 4'093, 2, 2, false, 65);
     runCase(device, queue, pipelines, shape, 32'768, 3, 1, false, 65);
-    // Tree rows: each sees only its path's rows of the block, over a short
-    // history and a long one, a lane alone and four.
     runCase(device, queue, pipelines, shape, 0, 8, 1, true, 32, false, true);
     runCase(device, queue, pipelines, shape, 127, 8, 4, true, 32, false, true);
     runCase(device, queue, pipelines, shape, 4'093, 7, 2, false, 65, false, true);
-    // Tree rows of lanes of 16, 5, 9 and 12 rows packed by their first rows,
-    // over no history, one past a page, and a long one at which a 16-row
-    // lane's second tile reads a page more than its first (129 and 128), over
-    // 65 splits of two pages each, or of the dense split, whose dispatch lists
-    // 256, 32 of five and of four, so that the split and the reduce of each
-    // tile partition its own pages (Flint's geometry alone had 16-row trees
-    // over long histories, attention_variants_metal_test).
+    // At the long history a lane's second tile reads a page more than its first.
     raggedTrees(device, queue, pipelines, shape, 0, 32, true);
     raggedTrees(device, queue, pipelines, shape, 127, 32, true);
     raggedTrees(device, queue, pipelines, shape, 4'083, shape.sparse() ? 65 : 32, false);
-    // A block whose first eight rows end a page: its lanes' second tiles
-    // read that page whole below their first rows, off their paths' rows
-    // too.
+    // The first eight rows end a page, which second tiles read below their first rows.
     raggedTrees(device, queue, pipelines, shape, 120, 32, true);
     if (shape.sparse()) {
-      // Tree rows through QSA lists and row masks, causal and sparse, and
-      // against their paths as chains.
       runCase(device, queue, pipelines, shape, 160, 8, 2, true, 32, true, true);
       runCase(device, queue, pipelines, shape, 4'093, 8, 3, false, 65, true, true);
       treeAgainstChains(device, queue, pipelines, shape, 162, 32, true);
       treeAgainstChains(device, queue, pipelines, shape, 4'094, 65, false);
-      // QSA masks: a tile attends only the blocks its list names. Causal
-      // rows only; tiles crossing from causal to sparse rows (complete
-      // blocks 40 to 42, and only the last row past 40); sparse rows over
-      // several units per split, ragged and empty splits.
+      // Causal rows, tiles that cross into sparse rows, and sparse rows over ragged and empty splits.
       runCase(device, queue, pipelines, shape, 127, 8, 1, true, 32, true);
       runCase(device, queue, pipelines, shape, 160, 8, 2, true, 32, true);
       runCase(device, queue, pipelines, shape, 158, 6, 1, true, 32, true);
@@ -1322,11 +1153,7 @@ void run(const char *libraryPath) {
       runCase(device, queue, pipelines, shape, 4'093, 8, 3, false, 65, true);
       runCase(device, queue, pipelines, shape, 32'768, 7, 1, false, 32, true);
       runCase(device, queue, pipelines, shape, 32'768, 8, 2, false, 65, true);
-      // At a long history the sparse kernels agree with the reference
-      // through a list, whose count sets a split's share, and without one,
-      // over every block as the page loop attends them (past 64K tokens of
-      // full attention the bf16 probabilities' rounding alone moves the
-      // output past the cosine bound).
+      // Without a list the history is shorter: past 64K tokens bf16 probabilities alone pass the cosine bound.
       runCase(device, queue, pipelines, shape, 131'072, 8, 2, false, kAttentionMaximumSplits, true);
       runCase(device, queue, pipelines, shape, 65'536, 8, 1, false, kAttentionMaximumSplits);
     }

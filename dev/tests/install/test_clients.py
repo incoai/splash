@@ -42,9 +42,8 @@ def hermes_profile_create(argv, *, env, **options):
 
 
 def pi_command_output(value, env):
-    """What Pi sends for a models.json value that begins with "!": the
-    command's output in /bin/sh, trimmed; None when the command fails. Popen,
-    since the tests replace subprocess.run."""
+    """What Pi sends for a models.json value: "!" begins a command, whose output it
+    trims. Popen, as the tests replace subprocess.run."""
     with subprocess.Popen(
         ["/bin/sh", "-c", value[1:]],
         env=env,
@@ -128,9 +127,7 @@ class ClientTests(unittest.TestCase):
                     self.assertNotIn("test-server-key", self.pi_models.read_text())
                     config = json.loads(self.pi_models.read_text())
                     api_key = config["providers"]["splash"]["apiKey"]
-                    # Pi runs a value that begins with "!" in the shell and
-                    # sends its output, in every version: Pi before 0.79.4
-                    # reads a bare variable name, later versions "$NAME".
+                    # Every version of Pi runs a "!" value in the shell.
                     self.assertTrue(api_key.startswith("!"), api_key)
                     for key in ("test-server-key", "!test-$HOME 'key'"):
                         self.assertEqual(
@@ -199,13 +196,8 @@ class ClientTests(unittest.TestCase):
         self.assertEqual(env, before)
 
     def test_every_client_reaches_the_server_without_a_proxy(self):
-        """Where the environment names a proxy, loopback, where the server
-        is, joins the hosts each client reaches without it, so no proxy
-        receives the server's key. A client reads NO_PROXY or no_proxy, and
-        the other where its own is unset or empty: each keeps the hosts a client found
-        there, and one exempting loopback already, or "*", stays. An
-        environment naming no proxy, whose clients take the system proxy, is
-        left as it is."""
+        """An environment that names no proxy stays as it is: its clients take the
+        system's."""
         proxy = "http://proxy.example:3128"
         for proxies, no_proxy, expected in (
             (
@@ -245,9 +237,7 @@ class ClientTests(unittest.TestCase):
                     self.assertEqual({key: env[key] for key in proxies}, proxies)
 
     def test_a_system_proxy_alone_stays_the_clients_proxy(self):
-        """Without a proxy variable, Python's urllib takes the macOS system
-        proxy; a NO_PROXY in the agent's environment would make it drop that
-        proxy, so the launch adds none."""
+        """A NO_PROXY here would make Python's urllib drop the system proxy."""
         system = {"http": "http://sysproxy.example:3128"}
         _, env = self.command("codex", env={"PATH": "/bin"})
         with (
@@ -259,9 +249,7 @@ class ClientTests(unittest.TestCase):
             self.assertEqual(urllib.request.getproxies(), system)
 
     def test_claude_launch_selects_the_local_server_for_every_model_alias(self):
-        # A shell configured for a cloud provider keeps its unrelated
-        # settings, and compaction stays on with the served window. Auto
-        # mode's review stays with the client, whatever the shell asked for.
+        # Auto mode's review stays with the client, whatever the shell asked for.
         command, env = self.command(
             "claude",
             env={
@@ -405,6 +393,11 @@ class ClientTests(unittest.TestCase):
                 "model_auto_compact_token_limit": 92160,
             },
         )
+        room = clients.CODEX_COMPACTION_CONTEXT
+        for context, declared in (room - 1, None), (room, {"remote_compaction": "v2"}):
+            argv, _ = self.command("codex", context=context)
+            provider = tomllib.loads("\n".join(argv[2::2]))["model_providers"]["splash"]
+            self.assertEqual(provider.get("capabilities"), declared)
 
     def test_hermes_launch_writes_its_profile(self):
         # The user's own configuration, which Splash leaves as it is.
@@ -803,9 +796,7 @@ class ClientTests(unittest.TestCase):
         self.assertEqual(original, before)
 
     def test_opencode_points_built_in_agents_at_the_served_model(self):
-        # An agent-level model in the user's global config outranks the
-        # top-level one, so a stale pin would send every request to a model
-        # the server does not serve.
+        # An agent's own model in the user's configuration outranks the top-level one.
         user = {
             "agent": {
                 "build": {
@@ -931,9 +922,7 @@ class ClientTests(unittest.TestCase):
         )
 
     def test_opencode_two_requests_a_private_server_for_the_inline_config(self):
-        # OpenCode 2 loads OPENCODE_CONFIG_CONTENT inside its server process;
-        # a persistent background service started earlier never sees this
-        # environment, so the provider block must go to a private server.
+        # OpenCode 2's background service never sees this environment.
         for version in (2, 3):
             with self.subTest(version=version):
                 argv, env = self.command("opencode", client_version=version)
@@ -1210,10 +1199,8 @@ class ClientTests(unittest.TestCase):
 
 class ClientLifecycleTests(unittest.TestCase):
     def setUp(self):
-        # A command that finds no ready server names the one that holds its
-        # port (launcher._port_holder), from the locks and records of a
-        # runtime directory of the test's: a server serving on this Mac while
-        # the tests run is not theirs.
+        # In a runtime directory of the test's: a server of this Mac's own must not
+        # show.
         runtime = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.enterContext(mock.patch.object(launcher, "RUNTIME_DIR", runtime))
 
@@ -1336,9 +1323,7 @@ class ClientLifecycleTests(unittest.TestCase):
         )
 
     def test_a_stalled_console_holds_up_the_clients_launch_1_s_at_most(self):
-        # The launcher's stdout is a pipe nobody reads, full already: its
-        # lines wait for it until it executes the client, which drops them,
-        # the console's second later.
+        # The launcher's stdout is a full pipe that nobody reads.
         unread, written, filler = full_pipe()
         self.addCleanup(os.close, unread)
         with tempfile.TemporaryDirectory() as directory:
@@ -1512,9 +1497,8 @@ class ClientLifecycleTests(unittest.TestCase):
             probe.assert_not_called()
 
     def test_hermes_runs_in_a_profile_of_the_users_hermes_root(self):
-        # Never in a directory of Splash's, which Hermes would take for its
-        # root: it would install its tools there and point the user's hermes
-        # command at them.
+        # Hermes would take a directory of Splash's for its root, and install its tools
+        # there.
         model = {"id": MODEL, "owned_by": "splash", "input_modalities": ["text"]}
         for port, name in (
             (serve_options.DEFAULT_PORT, "splash"),

@@ -1,22 +1,5 @@
-// The lookup proposals' index and acceptance estimate (model::LookupIndex,
-// model::LookupAcceptance). After every token appended, the index's match is
-// what a direct search of the tokens finds: the earlier occurrence of the
-// longest suffix, its length counted up to kLongestMatch, the most recent of
-// the longest, none shorter than kMinimumMatch; on runs of one token, short
-// periods and random tokens alike, and on hundreds of continuations of one
-// suffix revisited in reverse, which give a node more than its two inline
-// branches and split them, with a match that ends at the first three tokens
-// and tokens whose bit 31 is set. Tokens appended at once match as those
-// appended one at a time; matches and proposals reach across the prompt's
-// end; and on two traced requests (the fixture), the proposals at every
-// cycle are the offline replay's lookup chains. The estimate is the fitted
-// table until it observes; each accepted token and the rejected one are
-// labels, those past the rejection none; a known agreement's label teaches
-// Unknown too; counts weigh half as much kHalfLife labels later; and greedy
-// lanes and sampled ones count apart. A cycle's outcome follows the chain's
-// rows down the lane's tree, its tokens' agreements with the draft's
-// candidates, to its first rejection, the first token past the verified
-// rows, or past the tokens the lane retained.
+// The lookup proposals' index and acceptance estimate (model::LookupIndex, LookupAcceptance), against a direct search
+// and a replayed decode trace.
 #include "TestChecks.hpp"
 #include "model/LookupProposals.hpp"
 
@@ -44,15 +27,13 @@ namespace {
 using Match = LookupIndex::Match;
 // The replay's chains: a 32-row lane less its anchor.
 constexpr uint32_t kChain = 31;
-// The acceptance counts of greedy lanes and of lanes that sample.
 constexpr bool kGreedy = false, kSampled = true;
 
 std::string describe(const Match &match) {
   return "(" + std::to_string(match.length) + ", " + std::to_string(match.end) + ")";
 }
 
-// The match of tokens' last token by direct search: each earlier end, most
-// recent first, compared backwards up to kLongestMatch tokens.
+// Each earlier end, most recent first, compared backwards up to kLongestMatch tokens.
 Match searched(std::span<const uint32_t> tokens) {
   Match best;
   const size_t last = tokens.size() - 1;
@@ -94,12 +75,10 @@ void matchesTheSearch(const std::vector<uint32_t> &tokens, const std::string &na
 void searchedSequences() {
   std::mt19937 random(1114);
   matchesTheSearch(std::vector<uint32_t>(300, 7), "a run of one token");
-  // After another token, the run's 64 tokens first share a class with that
-  // token and then move to a class of their own as the run goes on.
+  // The run's tokens first share a class with the token before it, then move to a class of their own.
   std::vector<uint32_t> afterAnother(300, 7);
   afterAnother[0] = 5;
   matchesTheSearch(afterAnother, "a run after another token");
-  // Runs of random lengths, each of a token from three.
   std::vector<uint32_t> runs;
   while (runs.size() < 3000)
     runs.insert(runs.end(), 1 + random() % 150, static_cast<uint32_t>(random() % 3));
@@ -109,7 +88,7 @@ void searchedSequences() {
     for (uint32_t i = 0; i < 400; ++i)
       tokens.push_back(i % period);
     matchesTheSearch(tokens, "period " + std::to_string(period));
-    // The same with a token changed every 50, so matches break and resume.
+    // A token changed every 50, so matches break and resume.
     for (size_t i = 25; i < tokens.size(); i += 50)
       tokens[i] = 1000;
     matchesTheSearch(tokens, "period " + std::to_string(period) + " with breaks");
@@ -120,7 +99,7 @@ void searchedSequences() {
       std::vector<uint32_t> tokens(1500);
       for (uint32_t &value : tokens)
         value = token(random);
-      // Copies of earlier stretches, as a file rewrite makes: long matches.
+      // Copies of earlier stretches, as a file rewrite makes.
       for (size_t at = 500; at + 200 < tokens.size(); at += 400) {
         const size_t from = random() % (at - 200);
         std::copy_n(tokens.begin() + static_cast<std::ptrdiff_t>(from), 150 + random() % 50,
@@ -131,9 +110,8 @@ void searchedSequences() {
   }
 }
 
-// Many continuations of the same suffix, then revisit them in reverse
-// order and split their longer matches too. Include a match that ends at
-// the first three tokens and one with the largest possible token id.
+// Many continuations of one suffix, revisited in reverse; the first three tokens and the largest possible id among
+// them.
 void revisitsEarlierBranches() {
   std::vector<uint32_t> tokens = {7, 8, 9};
   for (uint32_t i = 0; i < 512; ++i)
@@ -174,22 +152,19 @@ void countedUpToTheLongest() {
   stretch(tokens);
   require(indexOf(tokens).match() == Match{LookupIndex::kLongestMatch, 101},
           "a 100-token match did not count as 64 tokens");
-  // Again after 5 6 (205-304): the first copy matches 102 tokens, the second
-  // 100; both count as 64, so the latest wins.
+  // Again after 5 6: matches of 102 and 100 both count as 64, so the latest wins.
   tokens.push_back(5);
   tokens.push_back(6);
   stretch(tokens);
   require(indexOf(tokens).match() == Match{LookupIndex::kLongestMatch, 202},
           "of two matches past 64 tokens, the latest did not win");
-  // 42 tokens into the third copy, the first copy matches all of them (5 6
-  // included) and the second 40.
+  // 42 tokens into the third copy, the first copy matches all of them (5 6 included) and the second 40.
   tokens.resize(245);
   require(indexOf(tokens).match() == Match{42, 41}, "a 42-token match was not exact");
 }
 
 void acrossThePromptsEnd() {
-  // The output's first tokens repeat the prompt's middle: its continuation
-  // runs from the prompt into the output.
+  // A continuation runs from the prompt into the output.
   LookupIndex index = indexOf({10, 11, 12, 13, 14, 15});
   index.append(std::vector<uint32_t>{12, 13});
   require(index.match() == Match{}, "two output tokens matched");
@@ -197,8 +172,7 @@ void acrossThePromptsEnd() {
   require(index.match() == Match{3, 4}, "the output did not match the prompt");
   require(proposalsOf(index, kChain) == std::vector<uint32_t>{15, 12, 13, 14},
           "the proposals did not run on into the output");
-  // An occurrence that spans the prompt's end: its last token is the
-  // output's first.
+  // An occurrence that spans the prompt's end.
   LookupIndex spanning = indexOf({20, 21, 22, 23});
   spanning.append(std::vector<uint32_t>{24, 25, 9, 22, 23});
   require(spanning.match() == Match{}, "a 2-token match counted");
@@ -227,8 +201,7 @@ void appendsAtOnceOrApart() {
           "appending at once and in chunks disagreed");
 }
 
-// The fixture: requests of a decode trace with the offline replay's match
-// and lookup chain at each cycle (its header says how they were made).
+// The fixture's header says how the trace was made.
 void replaysTheTrace(const std::string &path) {
   std::ifstream file(path);
   if (!file)
@@ -294,9 +267,7 @@ void priorTable() {
         require(acceptance.rate(kGreedy, length, depth, static_cast<LookupAgreement>(a)) ==
                     table[LookupAcceptance::lengthBucket(length)][LookupAcceptance::depthBucket(depth)][a],
                 "an estimate before any observation was not the table's");
-  // The fit's findings: the draft's top candidate is accepted 96% of the
-  // time or more, more than its other candidates and tokens it lacks; and
-  // without the draft's view, a longer match or a deeper token is no less
+  // The draft's top candidate is accepted most; without the draft's view, a longer match or a deeper token is no less
   // likely.
   const auto top = static_cast<uint32_t>(LookupAgreement::Top);
   const auto candidate = static_cast<uint32_t>(LookupAgreement::Candidate);
@@ -322,8 +293,7 @@ void learnsFromOutcomes() {
                        [static_cast<uint32_t>(agreement)]};
   };
   LookupAcceptance acceptance;
-  // Five tokens verified, two accepted: depths 0 and 1 accepted, depth 2
-  // rejected, depths 3 and 4 no label.
+  // Depths 0 and 1 accepted, depth 2 rejected, depths 3 and 4 no label.
   const std::array verified{LookupAgreement::Top, LookupAgreement::Absent, LookupAgreement::Candidate,
                             LookupAgreement::Absent, LookupAgreement::Unknown};
   acceptance.observe(kGreedy, 10, verified, 2);
@@ -343,20 +313,17 @@ void learnsFromOutcomes() {
   require(near(acceptance.rate(kGreedy, 20, 0, LookupAgreement::Top), cell(20, 0, LookupAgreement::Top)),
           "a label taught another length's estimate");
 
-  // Every token accepted: no rejection to label.
   LookupAcceptance all;
   all.observe(kGreedy, 3, std::array{LookupAgreement::Unknown, LookupAgreement::Unknown}, 2);
   require(near(all.rate(kGreedy, 3, 1, LookupAgreement::Unknown),
                (1 + w * cell(3, 1, LookupAgreement::Unknown)) / (1 + w)),
           "a chain accepted whole lost a label");
-  // Nothing verified: nothing learned.
   all.observe(kGreedy, 3, std::span<const LookupAgreement>{}, 0);
   require(near(all.rate(kGreedy, 3, 1, LookupAgreement::Unknown),
                (1 + w * cell(3, 1, LookupAgreement::Unknown)) / (1 + w)),
           "an empty outcome changed the counts");
 
-  // kHalfLife labels later, one weighs half: at depth 16+ (bucket 5) of
-  // length 64, the earlier depth 0 label of length 10 halves.
+  // kHalfLife labels later one weighs half: the depth 0 label of length 10 halves.
   LookupAcceptance decaying;
   decaying.observe(kGreedy, 10, std::array{LookupAgreement::Top}, 1);
   std::vector<LookupAgreement> elsewhere(64, LookupAgreement::Unknown);
@@ -366,6 +333,19 @@ void learnsFromOutcomes() {
   require(near(decaying.rate(kGreedy, 10, 0, LookupAgreement::Top),
                (0.5 + w * cell(10, 0, LookupAgreement::Top)) / (0.5 + w)),
           "a label did not weigh half kHalfLife labels later");
+  const auto needs = &LookupAcceptance::needsDraft;
+  LookupAcceptance copies;
+  const auto copyNeeds = [&](uint32_t length) { return needs(copies.chances(kGreedy, length, 15), 16); };
+  require(!copyNeeds(64) && copyNeeds(63) &&
+              near(copies.chances(kGreedy, 64, 2)[1],
+                   cell(64, 0, LookupAgreement::Unknown) * cell(64, 1, LookupAgreement::Unknown)),
+          "the wrong copies are sure");
+  copies.observe(kGreedy, 64, std::array{LookupAgreement::Unknown}, 0);
+  require(copyNeeds(64), "a copy was sure right after one failed");
+  const std::vector<float> sure(15, 1.0F), unsure{1.0F, LookupAcceptance::kSure, 0.89F};
+  require(needs({}, 1) && !needs(sure, 1) && !needs(sure, 16) && needs(std::span(sure).first(14), 16) &&
+              !needs(unsure, 3) && needs(unsure, 4),
+          "the wrong steps run without the draft");
   // Many rejections pull an estimate toward none.
   LookupAcceptance rejected;
   for (int round = 0; round < 1000; ++round)
@@ -381,9 +361,7 @@ void learnsFromOutcomes() {
           "a 2-token match had an estimate");
 }
 
-// Greedy lanes and lanes that sample count apart: the outcomes of one leave
-// the other's estimates at the table, and its labels decay its own counts
-// alone.
+// The outcomes of greedy lanes leave the estimates of lanes that sample at the table, and the other way about.
 void greedyAndSampledLanesCountApart() {
   using enum LookupAgreement;
   const auto prior = [](uint32_t length, uint32_t depth, LookupAgreement agreement) {
@@ -408,12 +386,8 @@ void greedyAndSampledLanesCountApart() {
 
 } // namespace
 
-// A tree whose draft chain is 10, 11, 12 and whose lookup chain, 10, 21, 22,
-// 23, 24, joins its first row and branches after it: rows 0 (the anchor), 1
-// (10), 2 (11 after 1), 3 (21 after 1), 4 (12 after 2), 5 (22 after 3), 6
-// (23 after 5), in the order the selector took them. The draft's candidates:
-// 10 its likeliest at position 0, 21 another of its candidates at 1, 22
-// none of them at 2, 23 another at 3.
+// The lookup chain 10, 21, 22, 23, 24 joins the draft's first row and branches after it: rows 1 (10), 3 (21), 5 (22)
+// and 6 (23).
 void outcomesOfCycles() {
   using splash::model::lookupAgreement;
   using splash::model::lookupOutcome;

@@ -1,15 +1,7 @@
-// A tiny DFlash2 draft checkpoint written into its block images, every byte
-// against independent oracles: each copied tensor as stored, and each
-// projection's planes the CPU reference's of the af4g64 rows
-// run_draft_preparation.py quantizes as MLX does (FIXTURE/expected). Then
-// the writer over memory of 0xFF bytes writes every byte, each image matches
-// its golden hash, again once the images are released and restored, and the
-// draft loader reads the images.
-//
-//   draft-preparation METALLIB FIXTURE GOLDENS
-// GOLDENS is dev/tests/fixtures/weight-goldens/goldens.json; its README says
-// how to update it.
+// A tiny DFlash2 checkpoint written into its block images, against run_draft_preparation.py's rows and golden hashes
+// (dev/tests/fixtures/weight-goldens/README.md): draft-preparation METALLIB FIXTURE GOLDENS.
 #include "GgufFixtures.hpp"
+#include "MuseGlimmerCheckpoints.hpp"
 #include "TestAdmission.hpp"
 #include "TestCheckpoint.hpp"
 #include "TestFiles.hpp"
@@ -34,7 +26,6 @@ namespace {
 namespace ops = splash::ops;
 using splash::metal::MetalBackend;
 
-// The draft fixture: two layers of width 256, two KV heads.
 model::DFlashDraftLayout tinyDraftLayout() {
   model::DFlashDraftLayout layout;
   layout.layers = 2;
@@ -60,13 +51,11 @@ std::vector<uint8_t> tensorBytes(const model::SourceTensor &tensor) {
 
 std::vector<uint8_t> bytesOf(std::span<const uint8_t> bytes) { return {bytes.begin(), bytes.end()}; }
 
-// Whether `image` holds `bytes` at `offset`.
 bool holds(const std::vector<uint8_t> &image, uint64_t offset, const std::vector<uint8_t> &bytes) {
   return offset + bytes.size() <= image.size() && std::equal(bytes.begin(), bytes.end(), image.begin() + offset);
 }
 
-// Each copy of the planned image as stored in the checkpoint, and the planes
-// of each projection the CPU reference's of its parts' expected rows.
+// Copies as stored in the checkpoint, projections as the CPU reference's planes.
 void checkImage(const std::vector<uint8_t> &image, const model::gguf::Image &plan,
                 const model::SafetensorsCheckpoint &checkpoint, const model::SafetensorsCheckpoint &expected) {
   for (const model::gguf::Copy &copy : plan.copies)
@@ -86,11 +75,8 @@ void checkImage(const std::vector<uint8_t> &image, const model::gguf::Image &pla
   }
 }
 
-// A checkpoint that ships its mask token's embedding beside its weights
-// (mask_embedding.safetensors): model.bin holds it after the codebooks, the
-// loader reads it as shipped, and each lane's mask rows of the draft input
-// take it, the lane's anchor row as the table gave it. An embedding of
-// another shape is refused.
+// A shipped mask embedding (mask_embedding.safetensors) follows the codebook in model.bin, and each lane's mask rows
+// take it.
 void checkMaskEmbedding(MetalBackend &backend, const std::filesystem::path &root,
                         const model::DFlashDraftLayout &layout) {
   const splash::test::TemporaryDirectory directory("splash-draft-mask");
@@ -111,13 +97,13 @@ void checkMaskEmbedding(MetalBackend &backend, const std::filesystem::path &root
   const model::DFlashDraftWeights draft = model::loadDFlashDraftWeights(backend, loader, layout);
   check(draft.maskEmbedding && bytesOf(model::contentsOf(draft.maskEmbedding)) == mask,
         "the draft reads the mask embedding as shipped");
-  // Two lanes of poisoned draft input rows.
   const uint32_t lanes = 2, rows = lanes * SPLASH_DRAFT_QUERY_ROWS;
   const auto input =
       backend.allocateBuffer(rows * rowBytes, splash::metal::BufferStorage::Shared, "draft input rows");
   std::memset(input.contents(), 0xA5, rows * rowBytes);
   splash::metal::CommandGraph graph;
-  ops::Embedding::addDraftMaskRows(graph, draft.maskEmbedding, input, layout.hiddenSize, lanes);
+  ops::Embedding::addDraftMaskRows(graph, draft.maskEmbedding, input, layout.hiddenSize, lanes,
+                                   SPLASH_DRAFT_QUERY_ROWS);
   (void)backend.submitCommandAsync(graph.dispatches()).wait();
   const std::vector<uint8_t> written = bytesOf(model::contentsOf(input));
   bool set = true;
@@ -140,8 +126,7 @@ void checkMaskEmbedding(MetalBackend &backend, const std::filesystem::path &root
         "a mask embedding of another shape is refused by its shape: " + reason);
 }
 
-// Why the draft fails to plan once `tensor` replaces the tensor of its name;
-// empty where it plans.
+// Why the draft fails to plan once `tensor` replaces the tensor of its name; empty where it plans.
 std::string draftRefusal(const model::DFlashDraftLayout &layout, const splash::test::SyntheticTensor &tensor) {
   const splash::test::TemporaryDirectory directory("splash-draft-refused");
   std::vector<splash::test::SyntheticTensor> tensors = splash::test::draftTensors(layout);
@@ -157,10 +142,7 @@ std::string draftRefusal(const model::DFlashDraftLayout &layout, const splash::t
   return "";
 }
 
-// A draft quantized before, as an MLX 4-bit conversion stores a projection
-// (U32 codes, eight to a word), is refused for what it is: the draft loads
-// from its release's BF16 tensors. A norm stored as F32, which a draft copies
-// as stored, is refused by its dtype alone.
+// A draft loads from BF16 projections alone, and a norm stored as F32 is refused by its dtype.
 void checkQuantizedDraft(const model::DFlashDraftLayout &layout) {
   const std::string projection = "layers.0.attention_conv.kernel_projection.weight";
   const std::string quantized =
@@ -173,6 +155,80 @@ void checkQuantizedDraft(const model::DFlashDraftLayout &layout) {
   check(wide.find("BF16") != std::string::npos && wide.find(norm + " is F32") != std::string::npos &&
             wide.find("quantized before") == std::string::npos,
         "an F32 norm is refused by its dtype, not as a draft quantized before: " + wide);
+}
+
+// The packed assistant keeps its convolutions and selector as BF16; its three fused projections have an order.
+void checkPackedDraft(MetalBackend &backend, model::DFlashDraftLayout layout) {
+  using splash::test::SyntheticTensor;
+  splash::test::TemporaryDirectory directory("splash-draft-packed");
+  const auto path = directory.path() / "model.safetensors";
+  std::vector<SyntheticTensor> tensors;
+  for (const auto &tensor : splash::test::draftTensors(layout)) {
+    if (tensor.name != "fc.weight" && !tensor.name.ends_with("_proj.weight")) {
+      tensors.push_back(tensor);
+      continue;
+    }
+    const uint64_t rows = tensor.shape[0];
+    std::vector<uint8_t> codes(rows * 128), scales, offsets;
+    for (size_t i = 0; i < codes.size(); ++i) codes[i] = uint8_t(i * 7 + i / 128 + tensors.size());
+    for (size_t row = 0; row < rows; ++row) {
+      scales.insert(scales.end(), {0x23, 0x24});
+      offsets.insert(offsets.end(), {0x87, 0xc7});
+    }
+    tensors.push_back({tensor.name + "_packed", "U8", {rows, 128}, std::move(codes)});
+    tensors.push_back({tensor.name + "_scale", "F16", {rows, 1}, std::move(scales)});
+    tensors.push_back({tensor.name + "_offset", "F16", {rows, 1}, std::move(offsets)});
+  }
+  layout.fractionalQ4 = true;
+  splash::test::writeSyntheticShard(path, tensors);
+  {
+    model::WeightImages images(backend, "packed draft");
+    model::DraftCheckpointLoader loader(backend, images, directory.path(), layout);
+    const auto draft = model::loadDFlashDraftWeights(backend, loader, layout);
+    const model::SafetensorsCheckpoint checkpoint(directory.path());
+    const auto plans = model::planDraftImages(checkpoint, layout);
+    const auto contents = images.contents();
+    uint32_t packed = 0;
+    for (size_t i = 0; i < plans.size(); ++i) {
+      const auto image = bytesOf(contents[i].bytes);
+      for (const auto &step : plans[i].repacks) {
+        if (step.format != GGUF_FMT_Q4K) {
+          check(step.format == GGUF_FMT_AF4G64, "BF16 draft projections remain af4g64");
+          continue;
+        }
+        std::vector<uint8_t> native;
+        for (const auto &source : step.sources) {
+          const auto codes = tensorBytes(checkpoint.require(source.name + ".weight_packed"));
+          for (size_t at = 0; at < codes.size(); at += 128) {
+            auto block = fractionalQ4K(codes.data() + at, 0x2423, 0xc787);
+            native.insert(native.end(), block.begin(), block.end());
+          }
+          ++packed;
+        }
+        const auto planes = repack(Q4K, native, uint32_t(step.rows), uint32_t(step.columns), nullptr);
+        std::vector<uint8_t> pairs;
+        while (pairs.size() < planes.meta.size() / 4) pairs.insert(pairs.end(), {0x23, 0x24, 0x87, 0xc7});
+        check(step.uniform && holds(image, step.plane0, planes.w0) && holds(image, step.meta, pairs),
+              step.sources.front().name + ": packed draft Q4_K codes, its own scales and zero points");
+      }
+    }
+    check(packed == 7 * layout.layers + 1 && draft.contextProjection.blocks().segments.front().formatId == GGUF_FMT_Q4K,
+          "all and only the attention, MLP and context projections load as Q4_K");
+  }
+  const auto refuses = [&](const std::string &name) {
+    splash::test::writeSyntheticShard(path, tensors);
+    std::string reason;
+    try {
+      const model::SafetensorsCheckpoint checkpoint(directory.path());
+      static_cast<void>(model::planDraftImages(checkpoint, layout));
+    } catch (const std::exception &error) { reason = error.what(); }
+    check(reason.find(name) != std::string::npos, "refuse malformed packed assistant tensor " + name + ": " + reason);
+  };
+  tensors.push_back({"fc.weight", "BF16", {256, 256}});
+  refuses("fc");
+  tensors.pop_back();
+  std::erase_if(tensors, [](const auto &t) { return t.name == "layers.0.self_attn.k_proj.weight_offset"; });
+  refuses("layers.0.self_attn.k_proj.weight_offset");
 }
 
 } // namespace
@@ -211,8 +267,6 @@ int main(int argc, char **argv) {
       for (size_t index = 0; index < loaded.size(); ++index)
         check(bytesOf(images.contents()[index].bytes) == loaded[index],
               std::string(images.contents()[index].component) + ": restored");
-      // The draft loader reads every projection as one af4g64 segment of the
-      // layout's sizes.
       const auto projection = [](const ops::Projection &p, uint32_t n, uint32_t k) {
         return p.outputSize == n && p.inputSize == k && p.blocks().segments.size() == 1 &&
                p.blocks().segments.front().formatId == GGUF_FMT_AF4G64;
@@ -228,6 +282,7 @@ int main(int argc, char **argv) {
       check(read && !draft.maskEmbedding, "the draft loader reads the draft images");
     });
     guarded("draft mask embedding", [&] { checkMaskEmbedding(backend, root, layout); });
+    guarded("packed draft", [&] { checkPackedDraft(backend, layout); });
     guarded("quantized draft", [&] { checkQuantizedDraft(layout); });
     std::printf("%s (%d failures)\n", failures ? "draft preparation tests FAILED" : "draft preparation tests passed",
                 failures);

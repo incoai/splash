@@ -15,10 +15,13 @@
 #include <chrono>
 #include <cstdint>
 #include <filesystem>
+#include <fstream>
 #include <functional>
 #include <iostream>
+#include <limits>
 #include <memory>
 #include <optional>
+#include <set>
 #include <stdexcept>
 #include <thread>
 #include <utility>
@@ -41,6 +44,20 @@ void readsTensorDataAfterItsOffset(const std::filesystem::path &path) {
   const SourceTensor tensor{&source, "U8", {4}, 2, 4};
   rejects([&] { tensor.read(2, bytes); }, "out of bounds", "a read past a tensor was accepted");
   rejects([&] { source.setDataOffset(kBytes.size() + 1); }, "starts past its end", "data past the file was accepted");
+}
+
+// One pread takes no more than INT_MAX bytes; a tensor may be wider.
+void readsMoreThanIntMaxBytes(const std::filesystem::path &path) {
+  constexpr uint64_t size = uint64_t{std::numeric_limits<int>::max()} + 4097;
+  splash::test::writeFile(path, kBytes);
+  std::filesystem::resize_file(path, size);
+  std::fstream(path, std::ios::in | std::ios::out | std::ios::binary).seekp(size - 1).put(9);
+  const auto bytes = std::make_unique_for_overwrite<uint8_t[]>(size);
+  const int file = open(path.c_str(), O_RDONLY);
+  readWeightBytes(file, 0, {bytes.get(), size});
+  close(file);
+  std::filesystem::remove(path);
+  require(bytes[0] == kBytes[0] && bytes[size - 1] == 9, "a read wider than INT_MAX bytes lost its ends");
 }
 
 void aWriteToTheOpenFileIsRejected(const std::filesystem::path &path) {
@@ -209,6 +226,19 @@ void judgesTheFileCacheRoom() {
     require(live->fileBackedBytes > 0, "a host with a file cache floor reported no file pages");
 }
 
+// Another program can take gigabytes a second: a sample sees what was written since the last one.
+void samplesTheHostLive() {
+  constexpr size_t kWrites = 48, kPages = 256, kPageBytes = 16384;
+  const auto memory = std::make_unique_for_overwrite<char[]>(kWrites * kPages * kPageBytes);
+  volatile char *pages = memory.get();
+  std::set<uint64_t> readings;
+  for (size_t write = 0; write < kWrites; ++write) {
+    for (size_t page = 0; page < kPages; ++page) pages[(write * kPages + page) * kPageBytes] = 1;
+    if (const std::optional<FileCacheSample> host = sampleFileCache()) readings.insert(host->freeBytes);
+  }
+  require(readings.empty() || readings.size() > kWrites / 2, "the host was sampled from an old copy");
+}
+
 // --ple-file-cache auto reads through the file cache only a table whose rows
 // are built from planes, an MLX checkpoint's, and only on a Mac of 48 GiB or
 // more; a table of rows read as stored, a GGUF's or a checkpoint's 16-bit or
@@ -326,6 +356,31 @@ void aFailingSourceIsNamed(const std::filesystem::path &path) {
           "a failed read as blocks was reported without its path");
 }
 
+void expertPagesBackOff(const std::filesystem::path &path) {
+  constexpr uint64_t page = 16384;
+  splash::test::writeFile(path, std::vector<uint8_t>(4 * page));
+  WeightSource file(path, WeightReads::Cached);
+  const FileCacheSample room{true, 2 * page, 3 * page, 2 * page};
+  std::optional<FileCacheSample> sample = room;
+  CachedSpans spans({{&file, 0, file.bytes()}}, TableFileCache::On,
+                    expertCacheSampler(page, [&] { return sample; }), std::chrono::nanoseconds(0));
+  require(spans.cached(), "free memory and reclaimable pages together suffice");
+  uint64_t drops = 0;
+  for (const std::optional<FileCacheSample> &bad : std::array<std::optional<FileCacheSample>, 3>{
+           FileCacheSample{false, 5 * page, 3 * page}, FileCacheSample{true, 3 * page, 3 * page}, std::nullopt}) {
+    sample = bad;
+    require(!spans.cached() && spans.stats().drops == ++drops, "stop and release expert pages");
+    sample = room;
+    require(!spans.cached(), "one good sample does not restart the cache");
+    sample = bad;
+    require(!spans.cached() && spans.stats().drops == drops, "no repeated release");
+    sample = room;
+    for (int n = 1; n < std::chrono::seconds(1) / CachedSpans::kInterval; ++n)
+      require(!spans.cached(), "expert cache resumed too early");
+    require(spans.cached(), "healthy samples restore the expert cache");
+  }
+}
+
 } // namespace
 
 int main() {
@@ -334,14 +389,17 @@ int main() {
     const auto path = directory.path() / "source.bin";
     splash::test::writeFile(path, kBytes);
     readsTensorDataAfterItsOffset(path);
+    readsMoreThanIntMaxBytes(directory.path() / "wide.bin");
     aWriteToTheOpenFileIsRejected(path);
     splash::test::writeFile(path, kBytes);
     aNewFileAtThePathChangesNothing(path);
     readsBlocksAsPlain(directory.path() / "blocks.bin");
     readsThroughTheFileCache(directory.path() / "cached.bin");
     judgesTheFileCacheRoom();
+    samplesTheHostLive();
     autoReadsOnlyAnMlxTableOnALargeMac();
     readsAsTheHostAllows(directory.path() / "spans.bin");
+    expertPagesBackOff(directory.path() / "experts.bin");
     aFailingSourceIsNamed(path);
     std::cout << "weight source: reads, reads as blocks, reads through the file cache as the host allows and "
                  "auto as the table and the Mac allow, writes to the open file, replacement and naming PASS\n";

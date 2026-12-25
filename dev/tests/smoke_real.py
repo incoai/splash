@@ -193,6 +193,15 @@ def kv_identity(identity: dict) -> dict:
     return identity.get("kv", {})
 
 
+# The quantization and scale type /status reports for each KV format.
+KV_FORMATS = {
+    "int8": ("symmetric_int8", "float32"),
+    "bf16": ("none", "none"),
+    "nvfp4": ("e2m1_block16", "float8_e4m3"),
+    "q4_gs32_zpf16": ("affine_int4_group32", "float16"),
+}
+
+
 def validate_status(status: dict, kv_format: str | None = None) -> None:
     require(status.get("ready") is True, "runtime is not ready")
     require(status.get("metal", {}).get("healthy") is True, "Metal is unhealthy")
@@ -207,16 +216,10 @@ def validate_status(status: dict, kv_format: str | None = None) -> None:
     identity = status.get("identity", {})
     kv = kv_identity(identity)
     actual = kv.get("format")
-    # Each format's quantization and scale type, as /status names them.
-    formats = {
-        "int8": ("symmetric_int8", "float32"),
-        "bf16": ("none", "none"),
-        "nvfp4": ("e2m1_block16", "float8_e4m3"),
-    }
-    require(actual in formats, "unknown KV format")
+    require(actual in KV_FORMATS, "unknown KV format")
     if kv_format is not None:
         require(actual == kv_format, "runtime KV format differs from requested format")
-    quantization, scale_type = formats[actual]
+    quantization, scale_type = KV_FORMATS[actual]
     require(kv.get("quantization") == quantization, "wrong KV quantization")
     require(kv.get("scale_type") == scale_type, "wrong KV scale type")
 
@@ -1015,7 +1018,7 @@ def run_sampling(port: int, model: str, switch: bool = True) -> None:
     penalized greedy, sampled and constrained requests finish side by side with
     an unpenalized one and with sampled ones whose top_k keeps every token or
     which min_p cuts. Greedy output repeats only where decode cycles verify
-    every row of a draft's block a lane (/status verify_rows all): where the
+    up to eight rows a request (/status verify_rows all): where the
     measured costs choose their rows, unless the server serves with
     --verify-rows all, the two greedy comparisons are left out."""
     repeats = runtime_status(port)["verify_rows"] == "all"
@@ -1659,13 +1662,17 @@ def run_judgments(port: int, model: str, nonce: str) -> None:
     print(f"judgments timeout recovery: PASS (504 after {elapsed:.2f}s)", flush=True)
 
 
-# What a persistent cache keeps under its --cache-dir, one directory per
-# namespace (runtime/engine/CacheDirectory.cpp): the tier's files, and of a
-# model with sliding-window layers (Inkling-2-Mini, Flint) the KV pages'
-# window parts in a pair of their own, the lock, and while a process serves
-# or a start is on probation, a mark of that.
+# A persistent cache has one directory per namespace (runtime/engine/CacheDirectory.cpp).
+# Each holds the tier's files, a separate pair for windowed layers where present,
+# the server's replies file, a lock, and a mark while serving or on probation.
 CACHE_NAMESPACE = re.compile(r"[0-9a-f]{1,64}")
-CACHE_FILES = {"kv.slots", "kv.records", "state.slots", "state.records"}
+CACHE_FILES = {
+    "kv.slots",
+    "kv.records",
+    "state.slots",
+    "state.records",
+    "splash-replies",
+}
 WINDOW_FILES = {"kv-window.slots", "kv-window.records"}
 
 
@@ -1822,7 +1829,7 @@ def add_server_arguments(parser):
     parser.add_argument(
         "--verify-rows",
         choices=("auto", "all"),
-        help="the rows of each draft block decode verifies (splash serve "
+        help="the rows each decode cycle verifies (splash serve "
         "--verify-rows); a MoE model's greedy output repeats only with all",
     )
     parser.add_argument(
@@ -1832,9 +1839,7 @@ def add_server_arguments(parser):
         "--max-concurrent-requests)",
     )
     parser.add_argument("--max-image-pixels", type=int)
-    parser.add_argument(
-        "--kv-format", choices=("int8", "bf16", "nvfp4"), default="int8"
-    )
+    parser.add_argument("--kv-format", choices=KV_FORMATS, default="int8")
     parser.add_argument(
         "--cached-states",
         choices=("int8", "exact"),

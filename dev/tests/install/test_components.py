@@ -42,7 +42,7 @@ class ComponentTest(unittest.TestCase):
         for patch in (
             mock.patch.dict(os.environ, {}, clear=True),
             mock.patch.object(hub, "json_progress", False),
-            mock.patch.object(hub, "take_system_proxy"),
+            mock.patch.object(hub, "take_proxies"),
             mock.patch.object(hub, "_volume", return_value="fixture"),
             mock.patch.object(models, "take_stop_signals"),
             mock.patch("huggingface_hub.utils.disable_progress_bars"),
@@ -206,9 +206,7 @@ class ComponentTest(unittest.TestCase):
         self.assertEqual(self.hub.requests, [])
 
     def test_an_earlier_releases_manifest_is_read_without_its_change_times(self):
-        # 1.8.2 also recorded each file's change time, which a manifest is
-        # read without (assembly.current_file_record): its files are not read
-        # again for their digests, and it is written as this release writes it.
+        # 1.8.2 recorded each file's change time too.
         adapter(self.repo)
         selected = self.command("lora")[-1]
         manifest = components._manifest(self.snapshot, "lora", "")
@@ -357,17 +355,37 @@ class ComponentTest(unittest.TestCase):
         before = weights.stat().st_ino
 
         def corrupt(*args, **kwargs):
-            downloaded = self.hub.hf_hub_download(*args, **kwargs)
-            if kwargs.get("cache_dir"):
-                path = Path(downloaded)
+            downloaded = self.hub.snapshot_download(*args, **kwargs)
+            if kwargs["cache_dir"]:
+                path = Path(downloaded, weights.name)
                 path.write_bytes(path.read_bytes()[:-1] + b"x")
             return downloaded
 
-        with mock.patch("huggingface_hub.hf_hub_download", corrupt):
+        with mock.patch("huggingface_hub.snapshot_download", corrupt):
             with self.assertRaisesRegex(models.ModelError, "hash mismatch"):
                 components.fetch("lora", REPO, self.models)
         self.assertEqual(weights.stat().st_ino, before)
         self.assertEqual(weights.read_bytes(), b"bad")
+
+    def test_a_repair_that_xet_fails_goes_over_https(self):
+        adapter(self.repo)
+        self.command("lora")
+        weights = self.snapshot / "adapter_model.safetensors"
+        original = weights.read_bytes()
+        weights.write_bytes(b"bad")
+
+        def refuse(*args, **options):
+            if options["max_workers"] == 1:
+                raise RuntimeError("429 Too Many Requests")
+            return self.hub.snapshot_download(*args, **options)
+
+        with (
+            mock.patch("huggingface_hub.constants.HF_HUB_DISABLE_XET", False),
+            mock.patch.object(hub, "left_xet", False),
+            mock.patch("huggingface_hub.snapshot_download", refuse),
+        ):
+            self.command("lora")
+        self.assertEqual(weights.read_bytes(), original)
 
     def test_concurrent_repair_replaces_a_blob_only_once(self):
         adapter(self.repo)
@@ -412,6 +430,53 @@ class ComponentTest(unittest.TestCase):
         )
         with self.assertRaisesRegex(models.ModelError, "BF16"):
             components.fetch("draft", REPO, self.models)
+
+    def test_fractional_draft_can_be_reused_offline(self):
+        config = dict(
+            DRAFT,
+            quantization_config=dict(
+                quant_method="fractional_q4", bits=4, group_size=256, format="packed"
+            ),
+        )
+        (self.repo / "config.json").write_text(json.dumps(config))
+        write_safetensors(
+            self.repo / "model.safetensors",
+            {
+                "fc.weight_packed": ([1, 128], "U8", bytes(128)),
+                "fc.weight_scale": ([1, 1], "F16", bytes(2)),
+                "fc.weight_offset": ([1, 1], "F16", bytes(2)),
+                "norm.weight": BF16,
+            },
+        )
+        self.assertEqual(components.fetch("draft", REPO, self.models), self.snapshot)
+        with mock.patch("huggingface_hub.constants.HF_HUB_OFFLINE", True):
+            self.assertEqual(
+                components.fetch("draft", REPO, self.models), self.snapshot
+            )
+        self.assertEqual(len(self.hub.downloads), 2)
+
+    def test_draft_types_must_match_the_declared_quantization(self):
+        config = self.repo / "config.json"
+        path = self.repo / "model.safetensors"
+        quant = dict(quant_method="fractional_q4", bits=4, group_size=256)
+        nullable = dict(DRAFT, quantization_config=dict(quant, format=None))
+        config.write_text(json.dumps(nullable))
+        write_safetensors(path, {"fc.weight_scale": ([1], "F16", bytes(2))})
+        components._check_weights(path, "draft", config)
+        for metadata, name, dtype, error in (
+            (None, "fc.weight_packed", "U8", "BF16"),
+            (dict(quant, format=""), "fc.weight_scale", "F16", "quantization"),
+            (dict(quant, group_size=128), "fc.weight_scale", "F16", "quantization"),
+            (quant, "fc.weight_scale", "BF16", "F16"),
+            (quant, "norm.weight", "F16", "BF16"),
+        ):
+            with self.subTest(name=name, dtype=dtype):
+                config.write_text(json.dumps(dict(DRAFT, quantization_config=metadata)))
+                write_safetensors(
+                    path, {name: ([1], dtype, bytes(1 if dtype == "U8" else 2))}
+                )
+                with self.assertRaisesRegex(models.ModelError, error):
+                    components._check_weights(path, "draft", config)
 
     def test_a_partial_or_corrupt_adapter_is_not_selected(self):
         (self.repo / "adapter_config.json").write_text(json.dumps(LORA))

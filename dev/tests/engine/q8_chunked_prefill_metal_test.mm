@@ -31,7 +31,6 @@ namespace {
 
 constexpr uint32_t kQueryHeads = 24;
 constexpr uint32_t kQueryHeadsPerKvHead = 6;
-// The test library's store of the K/V the test stages (attention_store_test.metal).
 constexpr std::string_view kChunkedPrefillStorePipeline = "test_staged_kv_store_q8";
 constexpr std::string_view kPrefillAttentionSplitPipeline = "attention_q8_chunk";
 constexpr std::string_view kPrefillAttentionReducePipeline = "attention_chunk_reduce";
@@ -50,8 +49,6 @@ uint64_t attentionIndex(uint32_t stride, uint32_t head, uint32_t row,
          dimension;
 }
 
-// The attention's output of a row, as the reduce writes the out-projection's
-// input rows: [row][query head][dimension].
 uint64_t outputIndex(uint32_t head, uint32_t row, uint32_t dimension) {
   return (uint64_t{row} * kQueryHeads + head) * kHeadDimension + dimension;
 }
@@ -125,13 +122,10 @@ float queryPattern(uint32_t row, uint32_t head, uint32_t dimension) {
   return float(centered) / 2036.0f;
 }
 
-// The attention layer under test is the second of a pool's two, so its region
-// starts past the first one's in every extent.
+// The second of a pool's two layers, so that its region starts past the first one's in every extent.
 constexpr uint32_t kLayer = 1;
 
-// A pool of extents for the oracle's geometry, one layer ahead of the tested
-// one, and the dispatches' residency for them: kernels reach the extents only
-// through page entries.
+// Its commands declare the extents to the residency set, as kernels reach them only through page entries.
 struct Pool {
   std::vector<id<MTLBuffer>> extents;
   std::unique_ptr<HostKvExtents> pages;
@@ -156,24 +150,18 @@ struct Pool {
 
 struct Case {
   ChunkedPrefillParams params;
-  // The layer's place in the pool's extents.
   SplashKvLayer layer{};
-  // Page ids, and their entries for the kernels.
   std::vector<uint32_t> pageTable;
   id<MTLBuffer> pageTableBuffer;
   std::unique_ptr<Pool> pool;
   id<MTLBuffer> chunkKeys;
   id<MTLBuffer> chunkValues;
   id<MTLBuffer> queries;
-  // The packed projection rows, from which the reduce reads each query
-  // head's gate: every gate +inf, whose sigmoid is 1, so that it writes each
-  // attention row as it is into the output rows (outputIndex).
+  // Its gates are +inf, a sigmoid of 1, so that the reduce writes each attention row as it is.
   id<MTLBuffer> packed;
   id<MTLBuffer> output;
   id<MTLBuffer> partials;
   id<MTLBuffer> statistics;
-  // The command's one sequence's rows (SplashLaneRows), written as each
-  // dispatch is encoded from the case's params.
   id<MTLBuffer> layout;
 
   template <typename T> T *slab(uint32_t tensor, uint32_t logicalPage) const {
@@ -191,8 +179,7 @@ uint64_t valueChunkIndex(uint32_t stride, uint32_t head, uint32_t token,
   return (uint64_t{head} * kHeadDimension + dimension) * stride + token;
 }
 
-// The case's pages are mixed over three or more extents of its pool, with
-// pages to spare that no table leases.
+// Pages are mixed over three or more extents, with pages to spare that no table leases.
 Case makeCase(id<MTLDevice> device, uint32_t committed, uint32_t chunk,
               uint32_t stride) {
   Case result;
@@ -294,12 +281,9 @@ void fillCurrent(Case &data, uint32_t variant = 0, uint32_t queryOffset = 0) {
   }
 }
 
-// The case's rows as a dispatch's one sequence (SplashAttentionParams), its
-// tiles taking `splits` history splits each.
 SplashAttentionParams sequenceParams(const Case &data, uint32_t splits = 0) {
   SplashAttentionParams params{.sequences = 1, .first_sequence = 0, .rows = data.params.chunk_tokens,
-                               .tiles = attentionTiles(data.params.chunk_tokens), .trees = 0, .last_rows = 0,
-                               .kv = data.layer, .sequence = {}, .tile_sequence = {}};
+                               .trees = 0, .last_rows = 0, .kv = data.layer, .sequence = {}, .tile_sequence = {}};
   params.sequence[0] = {.committed_tokens = data.params.committed_tokens,
                         .row_bound = data.params.chunk_tokens,
                         .layout_row = 0,
@@ -314,8 +298,6 @@ SplashAttentionParams sequenceParams(const Case &data, uint32_t splits = 0) {
   return params;
 }
 
-// The command's page tables at `index`, a lane table (kernels/common/
-// lane_table.h) of each sequence's in turn, which the encoder makes resident.
 void setPageTables(id<MTLComputeCommandEncoder> encoder, std::span<const id<MTLBuffer>> tables, NSUInteger index) {
   std::vector<uint64_t> addresses;
   for (id<MTLBuffer> table : tables) {
@@ -325,7 +307,6 @@ void setPageTables(id<MTLComputeCommandEncoder> encoder, std::span<const id<MTLB
   [encoder setBytes:addresses.data() length:addresses.size() * sizeof(uint64_t) atIndex:index];
 }
 
-// The case's one sequence as the command's layout: its rows from row 0.
 void setLayout(id<MTLComputeCommandEncoder> encoder, const Case &data, NSUInteger index) {
   *static_cast<SplashLaneRows *>(data.layout.contents) = {0, data.params.chunk_tokens};
   [encoder setBuffer:data.layout offset:0 atIndex:index];
@@ -345,7 +326,6 @@ void encodeStore(id<MTLComputeCommandEncoder> encoder,
              threadsPerThreadgroup:MTLSizeMake(kHeadDimension, 1, 1)];
 }
 
-// The case's plan in a prompt chunk's workspace on a GPU of 16 cores.
 splash::ops::AttentionPlan planOf(const Case &data) {
   const std::array sequence{data.params};
   const splash::kv::Layout layout{1, kKvHeads, kHeadDimension};
@@ -363,8 +343,7 @@ void encodeAttention(id<MTLComputeCommandEncoder> encoder,
   require(plan.workspace().partialsBytes <= data.partials.length &&
               plan.workspace().statisticsBytes <= data.statistics.length,
           "attention splits exceed the shared arena");
-  // A sequence of one split writes its rows itself; another's splits leave
-  // partials for the reduce. Its history is too short for two passes.
+  // A sequence of one split writes its rows itself. This history is too short for two passes.
   require(plan.sequences()[0].passes == 1, "the chunk reads its history in passes");
   const SplashAttentionChunkParams params{
       .attention = overrideParams ? *overrideParams : sequenceParams(data, plan.sequences()[0].splits),
@@ -401,7 +380,7 @@ float loadKey(const Case &data, uint32_t token, uint32_t head,
   float scale = data.slab<const float>(SPLASH_KV_KEY_SCALES, logicalPage)[
       splash_kv_scale_element(head, pageToken)];
   return float(data.slab<const int8_t>(SPLASH_KV_KEYS, logicalPage)[
-             splash_kv_key_element(head, pageToken, dimension)]) *
+             splash_kv_key_element(head, pageToken, dimension, kHeadDimension)]) *
          scale;
 }
 
@@ -412,7 +391,7 @@ float loadValue(const Case &data, uint32_t token, uint32_t head,
   float scale = data.slab<const float>(SPLASH_KV_VALUE_SCALES, logicalPage)[
       splash_kv_scale_element(head, pageToken)];
   return float(data.slab<const int8_t>(SPLASH_KV_VALUES, logicalPage)[
-             splash_kv_value_element(head, pageToken, dimension)]) *
+             splash_kv_value_element(head, pageToken, dimension, kHeadDimension)]) *
          scale;
 }
 
@@ -444,9 +423,7 @@ std::vector<BFloat16Bits> cpuAttention(const Case &data,
       for (float &score : scores) {
         const float probability = std::exp(score - maximum);
         denominator += probability;
-        // The BF16 probability is identical for every output dimension.
-        // Preserve each dimension's token accumulation order while avoiding
-        // another exponential evaluation for every dimension.
+        // One probability serves every output dimension, whose tokens keep their order.
         score = bfloat16ToFloat(floatToBFloat16(probability));
       }
       for (uint32_t dimension = 0; dimension < kHeadDimension; ++dimension) {
@@ -528,9 +505,7 @@ std::vector<uint32_t> chunkReferenceRows(const Case &data) {
     if (row >= 0 && row < count)
       rows.push_back(static_cast<uint32_t>(row));
   };
-  // Both sides of a query-tile boundary and the first/last Page32 causal
-  // boundaries in this chunk. Keep long-history scalar work bounded to nine
-  // rows; the caller still checks every active output and inactive guard.
+  // Both sides of a tile boundary and of the first and last page boundaries.
   add(kAttentionTileRows - 1);
   add(kAttentionTileRows);
   const uint32_t firstPageEnd = kPageTokens - 1 - committed % kPageTokens;
@@ -589,8 +564,8 @@ void validateStoredRow(const Case &data, bool valueTensor,
   const auto *stored = data.slab<const int8_t>(
       valueTensor ? SPLASH_KV_VALUES : SPLASH_KV_KEYS, logicalPage);
   for (uint32_t dimension = 0; dimension < kHeadDimension; ++dimension) {
-    uint64_t index = valueTensor ? splash_kv_value_element(0, pageToken, dimension)
-                                 : splash_kv_key_element(0, pageToken, dimension);
+    uint64_t index = valueTensor ? splash_kv_value_element(0, pageToken, dimension, kHeadDimension)
+                                 : splash_kv_key_element(0, pageToken, dimension, kHeadDimension);
     require(stored[index] == expected[dimension],
             "stored Q8 row payload differs");
   }
@@ -614,9 +589,6 @@ void testAttentionAndDirectStore(id<MTLDevice> device,
   validateAttention(data);
 }
 
-// A chunk ending mid-page over a long history, several query tiles over a
-// short history, a ragged tile over three balanced splits, and a long chunk
-// whose baseline uses one balanced history split.
 void testAttentionGeometries(id<MTLDevice> device, id<MTLCommandQueue> queue,
                              id<MTLComputePipelineState> store,
                              const AttentionPipelines &attention) {
@@ -642,10 +614,7 @@ void testAttentionGeometries(id<MTLDevice> device, id<MTLCommandQueue> queue,
   }
 }
 
-// Keep the logical query, stored Q8 representation and causal row fixed while
-// checking each unaligned host chunk, and with it each chunk's split count,
-// against a bounded scalar Q8 oracle. Different partitionings can legitimately
-// round differently.
+// Each chunk length, and so each split count, is held to the oracle: different partitions may round differently.
 void testChunkReference(id<MTLDevice> device, id<MTLCommandQueue> queue,
                         id<MTLComputePipelineState> store,
                         const AttentionPipelines &attention) {
@@ -678,7 +647,6 @@ void testChunkReference(id<MTLDevice> device, id<MTLCommandQueue> queue,
       const auto *output = static_cast<const BFloat16Bits *>(data.output.contents);
       const std::vector<BFloat16Bits> first(
           output, output + data.output.length / sizeof(BFloat16Bits));
-      // The reduction writes the chunk's rows, and nothing past them.
       const auto validateCoverage = [&] {
         for (uint32_t head = 0; head < kQueryHeads; ++head)
           for (uint32_t row = 0; row < rows; ++row)
@@ -726,9 +694,7 @@ void testChunkReference(id<MTLDevice> device, id<MTLCommandQueue> queue,
                   << " chunk=" << chunk << " differences=" << differences
                   << " maximum_absolute_error=" << maximumError
                   << " cosine=" << cosine << '\n';
-        // Expand the independent reference sample to include the worst
-        // difference. Keep its aggregate cosine domain: a near-zero vector
-        // alone can have low cosine despite negligible absolute error.
+        // The worst difference joins the sample, whose cosine is pooled: a near-zero vector alone can have a low one.
         std::vector<uint32_t> checkedRows(referenceRows);
         std::vector<uint32_t> checkedHeads(referenceHeads.begin(), referenceHeads.end());
         checkedRows.push_back(worstRow);
@@ -742,8 +708,7 @@ void testChunkReference(id<MTLDevice> device, id<MTLCommandQueue> queue,
       offset += chunk;
     }
     require(offset == rows, "chunk reference test changed total logical rows");
-    // Pages no table leases, and the other layer of every page, must keep
-    // their zeros through the direct stores.
+    // Pages no table leases, and the other layer of every page, keep their zeros.
     const HostKvExtents &pages = *data.pool->pages;
     for (uint32_t page = 0; page < pages.pageCount(); ++page) {
       const bool leased = std::find(data.pageTable.begin(), data.pageTable.end(),
@@ -798,8 +763,7 @@ void testCommitIndexOverwrite(id<MTLDevice> device,
   [encoder endEncoding];
   finish(first);
 
-  // Accept only three candidates. The logical commit index moves 127 -> 130;
-  // the five rejected physical rows remain invisible.
+  // Three candidates are accepted: the commit index moves from 127 to 130 and the five rejected rows stay unseen.
   data.params.committed_tokens = 130;
   data.params.chunk_tokens = 5;
   fillCurrent(data, 2);
@@ -809,8 +773,7 @@ void testCommitIndexOverwrite(id<MTLDevice> device,
   [encoder endEncoding];
   finish(second);
 
-  // The accepted rows 127..129 still contain variant 1. Temporarily express
-  // their original command coordinates for the common row oracle.
+  // Rows 127 to 129 still hold variant 1; the oracle takes them at their first command's coordinates.
   ChunkedPrefillParams secondParams = data.params;
   data.params.committed_tokens = 127;
   data.params.chunk_tokens = 8;
@@ -825,9 +788,6 @@ void testCommitIndexOverwrite(id<MTLDevice> device,
   }
 }
 
-// One store of a full batch's lanes of eight rows each, lane after lane:
-// each lane's rows and staging follow the lanes' before it, its page table
-// its own.
 void testBatchedStore(id<MTLDevice> device, id<MTLCommandQueue> queue,
                       id<MTLComputePipelineState> store) {
   constexpr uint32_t lanes = SPLASH_MAXIMUM_BATCH_WIDTH;
@@ -846,7 +806,7 @@ void testBatchedStore(id<MTLDevice> device, id<MTLCommandQueue> queue,
   const std::vector<uint32_t> ids =
       HostKvExtents::mixedPages(geometry, 2 * lanes, lanes);
 
-  SplashAttentionParams params{.sequences = lanes, .first_sequence = 0, .rows = lanes * rows, .tiles = lanes,
+  SplashAttentionParams params{.sequences = lanes, .first_sequence = 0, .rows = lanes * rows,
                                .trees = 0, .last_rows = 0, .kv = pool.pages->layer(kLayer),
                                .sequence = {}, .tile_sequence = {}};
   id<MTLBuffer> layout = makeBuffer(device, lanes * sizeof(SplashLaneRows));
@@ -932,8 +892,8 @@ void testBatchedStore(id<MTLDevice> device, id<MTLCommandQueue> queue,
               int(std::nearbyint(source[dimension] * 127.0f / maximum)),
               -127, 127));
           const uint64_t index =
-              valueTensor ? splash_kv_value_element(0, pageToken, dimension)
-                          : splash_kv_key_element(0, pageToken, dimension);
+              valueTensor ? splash_kv_value_element(0, pageToken, dimension, kHeadDimension)
+                          : splash_kv_key_element(0, pageToken, dimension, kHeadDimension);
           require(reinterpret_cast<const int8_t *>(
                       slab(valueTensor ? SPLASH_KV_VALUES : SPLASH_KV_KEYS))[index] ==
                       expected,
@@ -957,11 +917,11 @@ void testContract() {
   static_assert(offsetof(SplashAttentionSequence, first_slot) == 32);
   static_assert(offsetof(SplashAttentionSequence, block_stride) == 36);
   static_assert(offsetof(SplashAttentionSequence, block_list) == 40);
-  static_assert(offsetof(SplashAttentionParams, kv) == 24 && offsetof(SplashAttentionParams, sequence) == 32 &&
-                offsetof(SplashAttentionParams, tile_sequence) == 32 + 44 * SPLASH_MAXIMUM_BATCH_WIDTH &&
+  static_assert(offsetof(SplashAttentionParams, kv) == 20 && offsetof(SplashAttentionParams, sequence) == 28 &&
+                offsetof(SplashAttentionParams, tile_sequence) == 28 + 44 * SPLASH_MAXIMUM_BATCH_WIDTH &&
                 sizeof(SplashAttentionParams) ==
-                    32 + 44 * SPLASH_MAXIMUM_BATCH_WIDTH + SPLASH_ATTENTION_DISPATCH_TILES);
-  // The list's grid leads it, where an indirect dispatch reads it.
+                    28 + 44 * SPLASH_MAXIMUM_BATCH_WIDTH + SPLASH_ATTENTION_DISPATCH_TILES);
+  // An indirect dispatch reads the grid that leads the list.
   static_assert(offsetof(SplashAttentionSplits, threadgroups) == 0 && offsetof(SplashAttentionSplits, first_slot) == 12 &&
                 offsetof(SplashAttentionSplits, split_count) == 12 + 4 * SPLASH_MAXIMUM_BATCH_WIDTH &&
                 offsetof(SplashAttentionSplits, part) == 12 + 8 * SPLASH_MAXIMUM_BATCH_WIDTH &&
@@ -1008,8 +968,7 @@ void run(const char *libraryPath) {
       makePipeline(device, library, kPrefillAttentionReducePipeline.data())};
   id<MTLCommandQueue> queue = [device newCommandQueue];
   testContract();
-  // An Apple9's chunk attends in the decode lanes' tiles, which
-  // paged-attention-plan checks.
+  // An Apple9's chunk attends in tiles, which paged-attention-plan checks.
   if ([device supportsFamily:MTLGPUFamilyApple10]) {
     testAttentionAndDirectStore(device, queue, store, attention);
     testAttentionGeometries(device, queue, store, attention);

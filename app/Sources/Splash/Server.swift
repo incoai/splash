@@ -2,8 +2,7 @@ import Darwin
 import Foundation
 import Observation
 
-/// The one `splash serve` this app runs. It starts an installed model, follows it to Ready, stops
-/// it as Ctrl+C would, and switches models by stopping one and starting the next.
+/// The one `splash serve` this app runs.
 @MainActor @Observable
 final class Server {
     enum Phase: Equatable {
@@ -11,20 +10,16 @@ final class Server {
         case failed(String)
     }
 
-    /// A change of the launch options for a start that failed for want of memory (`remedy`).
+    /// What could let a failed start succeed (`remedy`).
     enum Remedy: Equatable {
-        /// The memory limit, as `--max-memory` takes it; nil for none, Auto.
+        /// As `--max-memory` takes it; nil for Auto.
         case memoryLimit(String?)
-        /// The context length on Auto.
         case autoContext
-        /// Model files on this Mac that started with a vision projector or a draft chosen for them,
-        /// either of which may be what Splash couldn't prepare or serve: the start without them,
-        /// each saying whether it was passed.
+        /// Local model files without the projector or draft chosen for them; each says whether it was passed.
         case without(projector: Bool, draft: Bool)
-        /// Model files on this Mac Splash can't prepare or serve, which no start would: off the list.
+        /// Local model files no start can serve.
         case removeFromList
 
-        /// Its button: the start with it, or taking the files off the list.
         var title: String {
             switch self {
             case .memoryLimit(let limit?): "Start with \(limit.dropLast()) GB"
@@ -38,19 +33,13 @@ final class Server {
         }
     }
 
-    /// What a start does, as the server's serve record gives it: the server starts, reads the
-    /// model's weights into memory, then runs the model once at full size so that its first answer
-    /// comes quickly; a model's first start on this install, new or updated, also prepares the GPU's
-    /// programs and measures the model's decode steps then, which can take a couple of minutes.
-    /// A start with Loop gets its adapter first, before the server, which starts offline.
+    /// The steps of a start, from the serve record; `adapter` comes before the server runs.
     enum Step: String {
         case adapter = "Getting the Loop adapter"
         case starting = "Starting"
         case loading = "Loading weights"
         case warming = "Warming up"
 
-        /// Why the step can take long, which the window says while it runs; nil for a step that
-        /// doesn't.
         var note: String? {
             switch self {
             case .adapter: "The first start with Loop downloads its adapter from Hugging Face, 24 MB."
@@ -59,7 +48,7 @@ final class Server {
             }
         }
 
-        /// The step of a start at `phase`; nil once the start has ended.
+        /// Nil once the start has ended.
         init?(_ phase: ServeRecord.Phase) {
             switch phase {
             case .starting: self = .starting
@@ -70,8 +59,6 @@ final class Server {
         }
     }
 
-    /// What a ready server does: runs the model, sleeps with its weights given back, or recovers
-    /// while the engine, having failed, starts again.
     enum Serving: String {
         case running = "Running"
         case sleeping = "Sleeping"
@@ -81,18 +68,11 @@ final class Server {
     private(set) var phase = Phase.stopped {
         didSet { phaseChanged() }
     }
-    /// Called each time `phase` is set.
     @ObservationIgnored var phaseChanged: () -> Void = {}
-    /// While starting: what the start does, and since when.
     private(set) var step = Step.starting
     private(set) var stepSince = Date.now
-    /// While warming: how far the engine's warm-up is, as the serve record last gave it; nil until
-    /// it says.
     private(set) var warmup: ServeRecord.Warmup?
-    /// While getting the Loop adapter: its download, once one reports how far it is.
     private(set) var adapterDownload: Installer.Progress?
-    /// While starting: its step as the window words it, with how far the adapter's download or the
-    /// warm-up is once it says.
     var stepPhrase: String {
         if step == .adapter, let adapterDownload {
             return "\(Self.downloadingAdapter) · \(adapterDownload.fraction.formatted(.percent.precision(.fractionLength(0))))"
@@ -100,54 +80,28 @@ final class Server {
         guard step == .warming, let warmup else { return "\(step.rawValue)…" }
         return "\(step.rawValue) · \(warmup.steps_done) of \(warmup.steps)"
     }
-    /// `stepPhrase` as VoiceOver announces it, at each change: the adapter's download once, not at
-    /// each percent of it, which on a slow network would be a hundred announcements.
+    /// What VoiceOver announces at each change: the adapter's download once, not at each percent.
     var announcedStep: String {
         step == .adapter && adapterDownload != nil ? Self.downloadingAdapter : stepPhrase
     }
     private static let downloadingAdapter = "Downloading the Loop adapter"
-    /// The model starting, served or last failed.
     private(set) var model: String?
     /// The start to make once the model stopping has stopped.
     private var queued: (model: String, settings: ServeSettings)?
-    /// The options of the model starting, served or last failed.
     private(set) var settings = ServeSettings()
-    /// When the model starting, served or last failed began to start.
     private(set) var since = Date.now
-    /// Once ready: whether the engine has given the weights back while idle.
+    /// Whether the engine has given the weights back while idle.
     private(set) var asleep = false
-    /// Once ready: whether the engine failed and the server is starting it again.
-    private(set) var recovering = false {
-        didSet {
-            if oldValue, !recovering {
-                recoveries += 1
-                recovered()
-            }
-        }
-    }
-    @ObservationIgnored private var recoveries = 0
-    /// Reconcile GPU use when recovery ends, or when a refusal that overlapped it
-    /// puts the old value back in `settings` (`share`).
-    @ObservationIgnored var recovered: () -> Void = {}
-    /// Once ready: the tokens the model's context holds, as the option set it or Auto fitted it.
+    private(set) var recovering = false
     private(set) var context: Int?
-    /// Once ready: why the SSD cache the options asked for is off, in the engine's words, as on a
-    /// disk with too little room beyond the space it keeps free (`disk.off_reason`); nil while it
-    /// is on, or set Off.
+    /// Why the SSD cache asked for is off, in the engine's words; nil while it is on or set Off.
     private(set) var cacheOff: String?
-    /// What the server running pays in context for its concurrency limit, where it pays any.
     private(set) var lanesCost: LanesCost?
-    /// How many requests the server running's memory runs at once at typical contexts, where
-    /// that is fewer than its concurrency limit.
     private(set) var concurrency: Concurrency?
-    /// Once ready: whether the model takes images and PDFs, which come together (`input_modalities`).
     private(set) var acceptsImages = false
-    /// Once ready: what a request to it may carry, as `/v1/models` says.
     private(set) var limits: Limits?
 
-    /// What a request may carry (`/v1/models`' `limits`): its bytes, its images, a PDF's pages
-    /// counted among them, an image's bytes, and a PDF's bytes and pages, which a request's PDFs
-    /// share.
+    /// What a request may carry (`/v1/models`' `limits`); a PDF's pages count among its images.
     struct Limits: Decodable, Equatable, Sendable {
         let request_bytes: Int
         let images: Int
@@ -155,39 +109,28 @@ final class Server {
         let pdf_bytes: Int
         let pdf_pages: Int
     }
-    /// Once ready: what a reasoning effort does to the model.
-    private(set) var reasoning: Reasoning?
-    /// Once ready: the work the server reports, as its status gives it.
+    private(set) var reasoning: ModelReasoning?
     private(set) var activity = Activity()
-    /// Once ready: what the server does.
     var serving: Serving { recovering ? .recovering : asleep ? .sleeping : .running }
-    /// Whether the model answers a request now: ready, and not recovering.
     var answers: Bool { phase == .ready && !recovering }
 
-    /// What the server is at, as the window shows it: its phase and the model a stop makes way
-    /// for, the model, what a ready one does, and what that model takes and how it thinks. A
-    /// change of it changes the window as one (`MainView`); a start's step changes words alone.
+    /// What the window shows of the server; a start's step is left out, as it changes words alone.
     struct Stage: Equatable {
         var phase: Phase
         var next: String?
         var model: String?
         var serving: Serving
         var acceptsImages: Bool
-        var reasoning: Reasoning?
+        var reasoning: ModelReasoning?
     }
 
     var stage: Stage {
         Stage(phase: phase, next: next, model: model, serving: serving, acceptsImages: acceptsImages, reasoning: reasoning)
     }
 
-    /// Once ready: the requests the server has taken, a row each, in the order they came
-    /// (`ServedRequest`).
     private(set) var requests: [ServedRequest] = []
 
-    /// The server's work since it started, from `/status`: requests served and running, the average
-    /// speed of answers and of reading prompts in tokens a second, the median time to an answer's
-    /// first token, the tokens it generated, read and took from its cache, and the memory the
-    /// engine holds.
+    /// The server's work since it started, from `/status`; speeds are in tokens a second.
     struct Activity: Equatable {
         var served = 0
         var running = 0
@@ -200,43 +143,23 @@ final class Server {
         var memory: Int64?
     }
 
-    /// What a reasoning effort does to the served model, as `/v1/models` reports it from its
-    /// template.
-    struct Reasoning: Decodable, Equatable {
-        /// Whether a message that asks for no effort makes the model think; nil for a model that
-        /// decides itself.
-        var thinks: Bool?
-        /// The efforts besides none the model tells apart, least first; none where its thinking
-        /// is only on or off.
-        var efforts: [String]
-        /// The one of them a message that asks for no effort gets.
-        var `default`: String?
-    }
-
-    /// How long a stop gives the server before its process group is killed: the longest its own
-    /// stop of the engine takes.
+    /// How long a stop gives the server before its process group is killed: the longest its own stop takes.
     nonisolated static let killAfter = Supervision.stop * 2
 
     @ObservationIgnored var families: [String: ModelFamily] = [:]
     private let runtime: Runtime
-    /// Its log: each start goes on under the starts before it, from a line that names it, for the
-    /// one that failed to be read after the next one begins (`beginLog`).
+    /// Each start's log goes on under those before it.
     let log: URL
     private let killAfter: Duration
     private var child: ChildProcess?
-    /// The process of the server this object started last, as its serve record names it: an
-    /// exit it did not ask for is worded from that record.
+    /// The server started last, as its serve record names it.
     private var pid: pid_t = 0
-    /// SIGTERM, which a running server takes for Ctrl+C and one already stopping ignores, where a
-    /// second Ctrl+C would stop its engine at once.
+    /// Stops with SIGTERM: a second Ctrl+C would stop the engine at once.
     let record: ChildRecord
     private var stopRequested = false
     private var watch: Task<Void, Never>?
-    /// The latest change of GPU use sent (`share`), which the next one waits for.
-    private var sharing: Task<Void, Never>?
-    /// The GPU use the server runs with as far as it has said: the one it started with, then each
-    /// change it took (`share`).
-    private var sharedGpu: String?
+    /// Whether the server has yet to take the share last set (`share`).
+    private var sharing = false
 
     init(runtime: Runtime, log: URL, defaults: UserDefaults, killAfter: Duration = Server.killAfter) {
         self.runtime = runtime
@@ -247,14 +170,11 @@ final class Server {
 
     var running: Bool { child != nil || watch != nil }
 
-    /// Whether neither the window nor the menu bar's panel shows the server's status: it is asked
-    /// every 10 s rather than every 2 s then, for the menu bar's icon alone.
+    /// Whether only the menu bar's icon shows the status, which is then asked less often.
     @ObservationIgnored var unwatched = false
 
-    /// The model to start once the one stopping has stopped: another one, or the same one again.
     var next: String? { queued?.model }
 
-    /// Starts installed `model` with `settings`, stopping the one being served first.
     func start(_ model: String, settings: ServeSettings) {
         if child != nil {
             stop()
@@ -266,8 +186,7 @@ final class Server {
         }
     }
 
-    /// Stops the model, and drops a switch to another one: SIGINT, as Ctrl+C sends, on which the
-    /// server stops its engine, its flush included (`ChildProcess.stop`).
+    /// SIGINT, on which the server stops its engine, its flush included.
     func stop() {
         queued = nil
         guard running, phase != .stopping else { return }
@@ -279,23 +198,15 @@ final class Server {
         child.stop(SIGINT, killAfter: killAfter)
     }
 
-    /// A change of the launch options that would let the start that failed start: the failure says
-    /// what the model needs, a memory limit that holds it or the context length on Auto; nil
-    /// otherwise.
     private(set) var remedy: Remedy?
 
-    /// Clears a failure the user has read, and what it offered.
     func dismissFailure() {
         guard case .failed = phase else { return }
         remedy = nil
         phase = .stopped
     }
 
-    /// Stops the server an app started before it quit or crashed, if it still runs, and waits
-    /// until it has given its port and memory back. It stops by itself once that app has ended
-    /// (`SPLASH_APP_PID`), and is left to finish; this stops one that has not yet. An app before
-    /// 1.6 kept its server's ID alone, with its port: the process that still holds that port's
-    /// lock under the ID is that server, which nothing stops by itself.
+    /// Stops a server that outlived the app that started it; apps before 1.6 recorded only its ID and port.
     func stopLeftover(stopping: () -> Void = {}) async {
         let port = record.defaults.integer(forKey: Preference.olderServerPort)
         await record.stopLeftover(olderApps: { pid in port > 0 && runtime.serveLockHolder(port: port) == pid }, stopping: stopping)
@@ -303,11 +214,8 @@ final class Server {
     }
 
     private func launch(_ model: String, settings: ServeSettings) {
-        sharing?.cancel()
-        sharing = nil
         self.model = model
         self.settings = settings
-        sharedGpu = settings["--gpu-share"]
         asleep = false
         recovering = false
         context = nil
@@ -342,8 +250,7 @@ final class Server {
         }
     }
 
-    /// Resolving a local selection can touch every shard on an external volume.
-    /// While no child is running, a stop or switch discards this lookup instead.
+    /// Can touch every shard on an external volume; a stop or switch discards the lookup.
     private func readLocal(_ model: String, then: @escaping (Server, InstalledModel?) -> Void) {
         watch = Task { [weak self, runtime, settings] in
             guard !Task.isCancelled else { return }
@@ -354,8 +261,7 @@ final class Server {
         }
     }
 
-    /// Only prepare a new selection ahead of serve when an option needs its record. The
-    /// helper uses local files and the offline cache, including for a missing draft.
+    /// Runs only when an option needs the selection's record, on local files and the offline cache.
     private func prepareLocal(_ model: String, from start: UInt64) {
         var failure: ServeRecord.Failure?
         do {
@@ -370,8 +276,7 @@ final class Server {
                         self.remedy = Self.remedy(for: failure, settings: self.settings, memory: Catalog.memory, local: true)
                         return
                     }
-                    // A source checkout may still need its environment built. Let serve
-                    // diagnose that case, without attempting an unverified adapter.
+                    // A source checkout may lack its environment, which serve diagnoses.
                     if status == 0 {
                         return self.readLocal(model) { server, prepared in
                             server.useLocal(prepared)
@@ -395,8 +300,7 @@ final class Server {
 
     private func fetchAdapter(_ model: String, from start: UInt64) {
         guard let adapter = settings["--loop-adapter"] else { return serve(model, from: start) }
-        // The server starts offline, as every start of the app's does (`--offline`): the adapter
-        // is fetched into the Hugging Face cache first, at once where it is there already.
+        // The server starts offline (`--offline`), so the adapter is fetched first.
         step = .adapter
         do {
             child = try record.start(
@@ -412,11 +316,9 @@ final class Server {
         }
     }
 
-    /// Runs the server of the start under way, its run in the log from `start`.
     private func serve(_ model: String, from start: UInt64) {
         do {
-            // It stops as SIGTERM stops it once this app has ended, a crash too, giving its memory
-            // back then rather than at the app's next launch.
+            // SPLASH_APP_PID: the server stops once this app has ended, a crash included.
             child = try record.start(
                 runtime.command(settings.serveArguments(model: model)),
                 environment: runtime.environment.merging(settings.environment) { $1 }
@@ -435,18 +337,17 @@ final class Server {
         watch = Task { [weak self] in await self?.follow(pid) }
     }
 
-    /// What the fetch of the Loop adapter reported as it ended, which a failure is worded by.
     private var adapterFailure: Installer.Failure?
 
     private func fetching(_ line: String) {
-        if let failure = Installer.Failure(line: line) {
-            adapterFailure = failure
-        } else if let progress = Installer.Progress(line: line) {
-            adapterDownload = progress
+        switch Installer.Event(line: line) {
+        case .error(let failure): adapterFailure = failure
+        case .download(let progress): adapterDownload = progress
+        default: break
         }
     }
 
-    /// After any child exits, a switch or stop takes precedence over continuing this start.
+    /// False when a switch or stop takes precedence over continuing this start.
     private func finishedChild() -> Bool {
         child = nil
         if let queued {
@@ -460,8 +361,6 @@ final class Server {
         return false
     }
 
-    /// The fetch of the Loop adapter ended: the server starts, unless a stop or a switch came
-    /// meanwhile, or the fetch failed, which the start then did, saying why.
     private func fetched(_ status: Int32, model: String, from start: UInt64) {
         guard finishedChild() else { return }
         if status != 0 {
@@ -474,7 +373,6 @@ final class Server {
         }
     }
 
-    /// Fails a start before it runs anything, saying why in the log too.
     private func refuse(_ message: String) {
         appendLog(log, message)
         phase = .failed(message)
@@ -505,16 +403,11 @@ final class Server {
         phase = .failed(Self.exitProblem(record: record, pid: pid, port: settings.port,
                                          holder: runtime.serveLockHolder(port: settings.port),
                                          autoWeights: settings.takesWeights && settings["--weights"] != "auto"))
-        // A failure that a change of the launch options would let start offers it.
         remedy = record.flatMap { $0.pid == pid ? $0.failure : nil }
             .flatMap { Self.remedy(for: $0, settings: settings, memory: Catalog.memory, local: model?.hasPrefix("/") == true) }
     }
 
-    /// Why process `pid` serving `port` ended unasked, as its serve record says: the failure it
-    /// recorded, at its start or once ready (`problem`, with `autoWeights`); that another Splash
-    /// server serves the port, where `holder`, the process holding the port's lock, is not this
-    /// one: the launcher refuses it and leaves that server's record; else that it stopped, where
-    /// it recorded nothing: it crashed or was killed.
+    /// Why process `pid` ended unasked; another `holder` of the port's lock is another Splash server.
     nonisolated static func exitProblem(record: ServeRecord?, pid: pid_t, port: Int, holder: pid_t?,
                                         autoWeights: Bool = false) -> String {
         if let record, record.pid == pid, let failure = record.failure {
@@ -526,18 +419,12 @@ final class Server {
         return "It stopped unexpectedly. The log has the details."
     }
 
-    /// What the launch options would need for a start that failed with `settings` on a Mac with
-    /// `memory` GB to start: a memory limit that holds what the model needs, the least one the
-    /// options offer, or none where none does; the context length on Auto, which the server fits to
-    /// the memory, where one was set that doesn't fit; for `local` model files Splash couldn't
-    /// prepare or can't serve, the start without the projector or draft chosen for them, where it
-    /// passed either, else taking them off the list. Other failures it can't tell a change for.
+    /// The change of options that would let the failed start start, nil where none can be told; `memory` is in GB.
     nonisolated static func remedy(for failure: ServeRecord.Failure, settings: ServeSettings, memory: Int,
                                    local: Bool = false) -> Remedy? {
         switch (failure.kind, failure.bound) {
         case (let kind, _) where local && (kind == "model" || kind == "install"):
-            // A bad adapter or template can also cause a model error. Do not offer to
-            // discard unrelated files or remove the model in that case.
+            // A bad adapter or template can also cause a model error, so nothing is discarded.
             guard settings.lora == nil && settings.chatTemplate == nil else { return nil }
             let projector = settings.passedProjector != nil, draft = settings.draft != nil
             return projector || draft ? .without(projector: projector, draft: draft) : .removeFromList
@@ -552,19 +439,11 @@ final class Server {
         }
     }
 
-    /// That another app holds `port`.
     nonisolated static func portTaken(_ port: Int) -> String {
         "Port \(port) is in use by another app. Quit that app, or choose another port in Launch Options › Advanced › Network and Access."
     }
 
-    /// A failure on `port` in the words of the launch options: the model, with its reserves,
-    /// needs more memory than the limit set or this Mac gives, where, with `autoWeights`, for a
-    /// model started with its 16-bit weights as stored, Weights: Auto is an option; the context
-    /// length set is more than the memory left, or the SSD cache, holds; other apps hold the
-    /// memory, GPU memory or port it needs; an update holds Splash; its files could not be
-    /// prepared, or Splash cannot serve them; a failure of no class, which the log tells more of;
-    /// a launch option's value the launcher refused, by the option's title; else the failure's
-    /// own message.
+    /// The failure in the words of the launch options; `autoWeights` where Weights: Auto is still an option.
     nonisolated static func problem(_ failure: ServeRecord.Failure, port: Int, autoWeights: Bool = false) -> String {
         switch (failure.kind, failure.bound) {
         case ("memory_budget", "max_memory"):
@@ -606,9 +485,7 @@ final class Server {
         }
     }
 
-    /// The launcher's refusal of a value on its command line, as argparse words it, "argument
-    /// --FLAG: MESSAGE", as the title of the launch option that sets FLAG and the message; nil for
-    /// any other message, as the engine's refusal of a context past the model's.
+    /// The launcher's refusal as argparse words it, "argument --FLAG: MESSAGE"; nil for any other message.
     nonisolated static func refusedOption(_ message: String) -> String? {
         guard let refusal = message.wholeMatch(of: /argument (--[a-z0-9-]+): (.+)/),
               let option = LaunchOption.all.first(where: { $0.flag == refusal.1 })
@@ -616,35 +493,29 @@ final class Server {
         return "\(option.title): \(refusal.2)"
     }
 
-    /// Follows this start's server through its start, as its serve record gives it, until it
-    /// answers, then follows its status, which says more of a ready server than its record does.
     private func follow(_ pid: pid_t) async {
         while !Task.isCancelled, phase == .starting {
             if let record = runtime.serveRecord(port: settings.port), record.pid == pid {
-                // Kept through the ready record, which has none, until the start ends.
+                // The ready record has none, so the last one stays.
                 if let counted = record.warmup, counted != warmup { warmup = counted }
                 if let next = Step(record.phase), next != step {
                     step = next
                     stepSince = .now
                 } else if record.phase.started {
-                    // What the model takes and holds, known as it shows as ready.
                     let served = await servedModel()
                     guard !Task.isCancelled, phase == .starting else { break }
                     acceptsImages = served?.input_modalities?.contains("image") ?? false
                     limits = served?.limits
                     reasoning = served?.reasoning
                     context = served?.context_length
-                    // An engine that failed as the start ended is being started again already:
-                    // the record says so before the first status does.
+                    // The engine may have failed as the start ended, which the record says before the first status.
                     recovering = record.phase == .recovering
                     phase = .ready
                     break
                 }
             }
-            try? await Task.sleep(for: .milliseconds(500))
+            try? await Task.sleep(for: .milliseconds(100))
         }
-        // Then its status while it serves: every 2 s, or every 10 s while nothing but the menu bar's
-        // icon shows it.
         var asked = ContinuousClock.now - .seconds(10)
         while !Task.isCancelled, phase == .ready {
             if !unwatched || ContinuousClock.now - asked >= .seconds(10) {
@@ -655,67 +526,27 @@ final class Server {
         }
     }
 
-    /// Sets how much of the time the model running keeps the GPU busy (`--gpu-share`; nil for all of
-    /// it), at once, one change after another. Its settings take the value as it is sent, so that it
-    /// asks no restart. The server takes it with a 200, or a 202 where its engine takes it once the
-    /// command it runs ends; one busy (503) or out of reach is asked again while the value is still
-    /// the one wanted. Where the server refuses it, as an earlier version's does, or never takes it, the
-    /// settings go back to the share it last took, and a restart then applies the value.
-    func share(_ percent: String?, send: @escaping @MainActor (URLRequest) async -> Int? = Server.sendShare) {
-        guard phase == .ready, let serving = child else { return }
+    /// Sets `--gpu-share` without a restart, nil for all of the GPU; sent again after each status until the server takes it.
+    func share(_ percent: String?) {
         settings["--gpu-share"] = percent
-        let previous = sharing
-        sharing = Task { [weak self] in
-            await previous?.value
-            guard let self else { return }
-            var taken = false
-            var missedRecovery = false
-            for attempt in 0..<Server.shareAttempts {
-                if attempt > 0 { try? await Task.sleep(for: Server.shareRetry) }
-                // A switch cancels the tail of the queue. An earlier POST may still be in flight,
-                // even across a restart of the same model on the same port.
-                guard !Task.isCancelled, child === serving, phase == .ready,
-                      settings["--gpu-share"] == percent else { break }
-                let sentAt = recoveries
-                let status = await send(shareRequest(percent))
-                if status == 200 || status == 202 {
-                    taken = true
-                    break
-                }
-                if status == 400 || status == 404 { break }
-                // The recovery callback saw the requested value while this POST was in flight.
-                // Another attempt already covers a recovery before the last one.
-                if attempt == Server.shareAttempts - 1 { missedRecovery = recoveries != sentAt }
-            }
-            guard !Task.isCancelled, child === serving, phase == .ready else { return }
-            if taken {
-                sharedGpu = percent
-            } else if settings["--gpu-share"] == percent {
-                settings["--gpu-share"] = sharedGpu
-                if missedRecovery, !recovering { recovered() }
-            }
-        }
+        sharing = true
+        sendShare()
     }
 
-    /// How often `share` asks a busy server, and how long it waits between.
-    static let shareAttempts = 3
-    static let shareRetry: Duration = .seconds(1)
-
-    /// A change of GPU use, nil for 100.
-    private func shareRequest(_ percent: String?) -> URLRequest {
+    private func sendShare() {
+        guard sharing, answers else { return }
+        let percent = settings["--gpu-share"]
         var request = settings.request("v1/gpu-share")
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.httpBody = try? JSONEncoder().encode(["percent": percent.flatMap(Int.init) ?? 100])
-        return request
+        Task { [request] in
+            let answer = try? await URLSession.shared.data(for: request).1 as? HTTPURLResponse
+            // 202: the engine has it, and takes it as its command ends.
+            if [200, 202].contains(answer?.statusCode), percent == settings["--gpu-share"] { sharing = false }
+        }
     }
 
-    private static func sendShare(_ request: URLRequest) async -> Int? {
-        let answer = try? await URLSession.shared.data(for: request)
-        return (answer?.1 as? HTTPURLResponse)?.statusCode
-    }
-
-    /// Asks the server's status and takes what it reports.
     private func askStatus() async {
         guard let report = await status(), phase == .ready else { return }
         asleep = report.asleep
@@ -727,18 +558,17 @@ final class Server {
         cacheOff = report.cacheOff
         lanesCost = report.lanesCost
         concurrency = report.concurrency
+        sendShare()
     }
 
-    /// The requests a server answers at once past the default's, the context it serves with them
-    /// and the context the default's four would leave (`memory_plan.budget`).
+    /// The context served at the concurrency limit, and what the default four lanes would leave.
     struct LanesCost: Equatable {
         var lanes: Int
         var context: Int
         var defaultContext: Int
     }
 
-    /// The requests a server's memory runs at once where each holds a typical context, of its
-    /// concurrency limit (`memory_plan.budget.typical_requests`).
+    /// How many requests with a typical context memory runs at once, of the concurrency limit.
     struct Concurrency: Equatable {
         struct Typical: Equatable {
             var context: Int
@@ -749,29 +579,19 @@ final class Server {
         var typical: [Typical]
     }
 
-    /// What the server's status says: the work it has done, whether it has given the weights back
-    /// while idle, and whether it is starting a failed engine again.
     struct Report: Equatable {
         var activity: Activity
         var asleep: Bool
         var recovering = false
-        /// The tokens of context the server serves now.
         var context: Int?
-        /// Why the SSD cache asked for is off.
         var cacheOff: String?
-        /// What its concurrency limit costs in context, where it costs any.
         var lanesCost: LanesCost?
-        /// What its memory runs at once at typical contexts, where fewer than its limit.
         var concurrency: Concurrency?
-        /// The requests the engine works on, as they were at `taken`.
         var live: [LiveRequest] = []
-        /// When the engine's requests were as `live` has them, at the earliest: as the status was
-        /// asked, less the age of the snapshot the server answered from, as while a long prefill
-        /// keeps the engine from answering (`transport.status_age_ms`); nil where it lists none.
+        /// When `live` was so: the time asked less the snapshot's age (`status_age_ms`); nil where none are listed.
         var taken: Date?
     }
 
-    /// The report of `/status`'s body, if it is one, asked `now`.
     nonisolated static func report(_ data: Data, at now: Date = .now) -> Report? {
         guard let status = try? JSONDecoder().decode(Status.self, from: data) else { return nil }
         let metrics = status.metrics
@@ -792,7 +612,6 @@ final class Server {
             recovering: status.transport?.recovering ?? false,
             context: status.capabilities?.max_context_tokens,
             cacheOff: status.disk?.off_reason,
-            // The context it serves, against what four lanes would serve.
             lanesCost: status.memory_plan?.budget.flatMap { budget in
                 guard let lanes = budget.maximum_batch_width, let more = budget.default_lanes_context_tokens,
                       more > 0, let context = status.capabilities?.max_context_tokens else { return nil }
@@ -804,8 +623,7 @@ final class Server {
                 return Concurrency(lanes: lanes,
                                    typical: typical.map { Concurrency.Typical(context: $0.context_tokens, requests: $0.requests) })
             },
-            // A request without the engine's id has none: no line or later status could be told
-            // from it.
+            // Without the engine's id no later line or status could be matched to it.
             live: (status.active_requests ?? []).compactMap { request in
                 request.id.map { id in
                     LiveRequest(id: id, time: LiveRequest.time(of: taken.addingTimeInterval(-(request.age_ms ?? 0) / 1000)),
@@ -823,8 +641,7 @@ final class Server {
         struct Weights: Decodable { let released: Bool? }
         struct Transport: Decodable {
             let recovering: Bool?
-            /// How long before it answered the server took the snapshot it answered from: none
-            /// where the engine answered then.
+            /// The age of the snapshot it answered from; none where the engine answered then.
             let status_age_ms: Double?
         }
         struct Requests: Decodable { let completed: Int? }
@@ -873,10 +690,9 @@ final class Server {
     }
 
     private struct ServedModel: Decodable {
-        /// Text, and images and PDFs with vision.
         let input_modalities: [String]?
         let limits: Limits?
-        let reasoning: Reasoning?
+        let reasoning: ModelReasoning?
         let context_length: Int?
     }
 
@@ -892,33 +708,29 @@ final class Server {
         let asked = Date.now
         var request = settings.request("status")
         request.timeoutInterval = 2
-        // A refusal has no status fields. Keep the last report until the server answers again.
+        // A refusal has no status fields: the last report stays.
         guard let (data, response) = try? await URLSession.shared.data(for: request),
               (response as? HTTPURLResponse)?.statusCode == 200 else { return nil }
         return Self.report(data, at: asked)
     }
 }
 
-/// A request the server works on, as its status gives it: when it came, the tokens of its prompt,
-/// and what it does now.
+/// A request the server works on, as its status gives it.
 struct LiveRequest: Equatable, Identifiable {
     enum Stage: Equatable {
-        /// Not begun, and why: queued, or waiting for memory or for a prefix another request reads.
         case waiting(String)
-        /// Reading its prompt, so many of its tokens read, those taken from the cache among them.
+        /// Prompt tokens read, cached ones included.
         case reading(Int)
-        /// Answering, so many tokens written.
+        /// Tokens written.
         case answering(Int)
     }
 
     let id: Int
-    /// When it came, as the status's age of it says, as the server's lines give the time of day.
+    /// The time of day it came, as the server's log lines give it.
     let time: String
     let input: Int
     let stage: Stage
 
-    /// What a request in the engine's `phase` does, having read `read` tokens of its prompt and
-    /// written `written`.
     nonisolated static func stage(phase: String?, read: Int, written: Int) -> Stage {
         switch phase {
         case "queued": .waiting("Queued")
@@ -929,7 +741,6 @@ struct LiveRequest: Equatable, Identifiable {
         }
     }
 
-    /// `date`'s time of day as the server's lines give it.
     nonisolated static func time(of date: Date) -> String {
         let parts = Calendar.current.dateComponents([.hour, .minute, .second], from: date)
         return String(format: "%02d:%02d:%02d", parts.hour ?? 0, parts.minute ?? 0, parts.second ?? 0)
@@ -937,7 +748,7 @@ struct LiveRequest: Equatable, Identifiable {
 }
 
 extension LiveRequest.Stage {
-    /// How far on it is: waiting, then reading, then answering, each by its tokens.
+    /// Orders the stages, then the tokens within one.
     fileprivate var progress: (Int, Int) {
         switch self {
         case .waiting: (0, 0)
@@ -947,41 +758,26 @@ extension LiveRequest.Stage {
     }
 }
 
-/// A row of the Server's request list: one for each request the engine took, from the line that
-/// started it or the status that had it first, which goes on as each status taken since says, back
-/// too, until the line that ends it ends it in its place, or a status taken since no longer has
-/// it; and one for each line that names no request, as a request refused before the engine took
-/// it.
+/// A row of the Server's request list, from the log's lines and the statuses.
 struct ServedRequest: Equatable, Identifiable {
-    /// The engine's id of the request, as its lines and the status name it; below zero for a line
-    /// that names none.
+    /// The engine's id; below zero for a line that names none.
     let id: Int
-    /// When it came: its first line's time of day, or the time the status first had it come.
     let time: String
-    /// The tokens of its prompt, where they are known.
     var input: Int?
-    /// How far it has got while it runs.
     var stage: LiveRequest.Stage
-    /// When it was so: as the line that said so came, or, at the earliest, as the snapshot of the
-    /// status that said so was taken. A status taken no later says nothing of it.
+    /// When `stage` was so: a status taken no later says nothing of it.
     var seen = Date.distantPast
     /// The line that ended it; nil while it runs, or where it ended without one (`gone`).
     var end: RequestEntry?
-    /// Whether a status taken since it was seen running no longer has it: it ended, its line not
-    /// come, as the server's console drops lines while 1024 wait. Its line, should it come later,
-    /// still ends it.
+    /// A later status no longer has it, its line not come: the server's console drops lines while 1024 wait.
     var gone = false
 
-    /// Whether it still runs: no line has ended it, and the statuses still have it.
     var running: Bool { end == nil && !gone }
 
-    /// The rows a list keeps, the latest.
+    /// The most rows a list keeps.
     static let kept = 1000
 
-    /// `requests` with `line` taken, as it came `now`: a request's start adds its row, unless the
-    /// status had it first, which it moves on to reading where the status had it no further; its
-    /// end ends its row, or adds one ended where it was never seen; an end that names no request
-    /// adds a row of its own, as nothing else could end it.
+    /// `requests` with `line` taken; an end that names no request adds a row of its own.
     static func taking(_ line: RequestEntry, at now: Date, into requests: [ServedRequest]) -> [ServedRequest] {
         var requests = requests
         let index = line.request.flatMap { id in requests.firstIndex { $0.id == id } }
@@ -1003,12 +799,7 @@ struct ServedRequest: Equatable, Identifiable {
         return Array(requests.suffix(kept))
     }
 
-    /// `requests` with a status's `live` ones taken, as they were at `taken`: where each row
-    /// running that was last seen before is, back too, as the engine suspends a request for memory
-    /// and later reads its prompt again, and that one it no longer has has ended (`gone`); a
-    /// request it has first is added, at the time it came. A row seen since, as a line started it
-    /// while the status was asked, or one ended, stays as it is. A status that lists no requests
-    /// (`taken` nil) says nothing of them.
+    /// A row seen after `taken` stays as it is. One can go back, as the engine suspends a request for memory.
     static func taking(_ live: [LiveRequest], taken: Date?, into requests: [ServedRequest]) -> [ServedRequest] {
         guard let taken else { return requests }
         var requests = requests
@@ -1028,8 +819,7 @@ struct ServedRequest: Equatable, Identifiable {
         return Array(requests.suffix(kept))
     }
 
-    /// Takes a start's `stage`, as its line came `now`, where the row has it no further on: a
-    /// status may have had it further on by the time its line comes.
+    /// A status may have had the row further on by the time its line comes.
     private mutating func moveOn(to stage: LiveRequest.Stage, seen now: Date) {
         guard stage.progress >= self.stage.progress else { return }
         self.stage = stage
@@ -1037,30 +827,23 @@ struct ServedRequest: Equatable, Identifiable {
     }
 }
 
-/// A request line of the server's log: when, that the request started or how it ended, and the
-/// request it names; for one that started, its prompt and the part of it cached; for one that
-/// answered, the tokens it read, took from the cache and wrote, how soon it began and how fast it
-/// went; for one that failed, why. A run whose engine failed before its first token ends as
-/// `retried`: the restarted engine runs the request again under another id, which its own lines
-/// name.
+/// A request line of the server's log; one `retried` runs again under another id, as its engine failed before a token.
 struct RequestEntry: Equatable {
     enum Outcome: Equatable { case started, done, cancelled, error, retried }
 
     let time: String
     let outcome: Outcome
-    /// The line itself.
     let raw: String
-    /// The engine's id of the request; nil for one refused before the engine took it.
+    /// The engine's id; nil for one refused before the engine took it.
     var request: Int?
     var input: Int?
     var cached: Int?
     var output: Int?
-    /// Seconds to the first token, and tokens a second.
+    /// Seconds, then tokens a second.
     var firstToken: Double?
     var rate: Double?
     var message: String?
 
-    /// The request `line` of the server's log starts or ends, if it is a request's line.
     init?(_ line: String) {
         guard let match = line.wholeMatch(of: /(\d\d:\d\d:\d\d) (Started|Done|Cancelled|Error|Retry) · (.*)/) else { return nil }
         time = String(match.1)

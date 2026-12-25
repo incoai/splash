@@ -12,7 +12,8 @@ tests, so it needs a Mac that Splash supports; the real-model checks a change
 may need are in [Validate](docs/validate.md).
 
 [The documentation](docs/README.md) covers building from source, configuration,
-the API, the models Splash loads, its internals and the test suite.
+the API, the models Splash loads, its internals and the test suite. New to the
+code? Start with [the tour](docs/tour.md).
 
 ## Engineering rules
 

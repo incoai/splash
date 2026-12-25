@@ -5,9 +5,7 @@ import Testing
 
 @testable import Splash
 
-/// Drives the real state/process/HTTP path against a small server, without model weights: the
-/// composer counts the next prompt as it is written, and Send holds back only a prompt the model's
-/// 1,024-token context cannot hold.
+/// Drives the real state/process/HTTP path against a small server with a 1,024-token context.
 @MainActor
 @Suite(.serialized)
 struct ChatContextFlowTests {
@@ -32,8 +30,6 @@ struct ChatContextFlowTests {
             #expect(try fixture.sent().isEmpty)
             await picture("chat-context-full", state: state)
 
-            // A new chat, as the note says, takes the draft along and leaves the long one saved,
-            // with no draft: the draft went, not a copy of it.
             state.newChat()
             #expect(state.draft.text == text && state.draft.attachments == attachments)
             #expect(state.overflow == nil)
@@ -48,7 +44,6 @@ struct ChatContextFlowTests {
             let sent = try fixture.sent()
             #expect(sent.count == 1 && sent[0].count == 1)
             #expect(sent[0][0]["role"] as? String == "user")
-            // Sending doesn't count the prompt again.
             #expect(try fixture.counts() == counts)
             #expect(state.chats.conversations.first { $0.id == fixture.history.id } == fixture.history)
             state.chats.selection = fixture.history.id
@@ -56,9 +51,6 @@ struct ChatContextFlowTests {
         }
     }
 
-    /// A draft its chat's context can hold stays in its chat as a new chat opens, which shows its
-    /// own draft. A new chat that holds a draft of its own keeps it as a draft the context cannot
-    /// hold asks for a new chat: that draft stays in its chat, and neither is lost or joined.
     @Test func aDraftItsChatCanHoldStaysAsANewChatOpens() async throws {
         try await withServer { fixture in
             let state = fixture.state
@@ -81,11 +73,6 @@ struct ChatContextFlowTests {
         }
     }
 
-    /// A draft the context cannot hold goes with a new chat while an image of it is still being
-    /// encoded, and the image joins it there once kept: the new chat's draft holds the text and
-    /// the image and can go, and the chat it left can send again. Joining the chat it was attached
-    /// in, the image made a draft of its own there, which counted an image too few, and the new
-    /// chat's draft waited for it for good: neither chat could send.
     @Test func aDraftGoesWithANewChatWithAnImageStillBeingEncoded() async throws {
         try await withServer { fixture in
             let state = fixture.state
@@ -106,9 +93,6 @@ struct ChatContextFlowTests {
         }
     }
 
-    /// Deleting a chat forgets its draft, and an image still being encoded for it joins no draft
-    /// once kept. Kept, the deleted chat's draft held its text until the app quit, and the late
-    /// image made it a draft again.
     @Test func deletingAChatForgetsItsDraft() async throws {
         try await withServer { fixture in
             let state = fixture.state
@@ -117,11 +101,9 @@ struct ChatContextFlowTests {
             state.draft.attach([try #require(NSImage(data: Showcase.picture))])
             state.delete([id])
             #expect(state.chats.conversations.isEmpty && state.chats.selection == nil && state.draft.isEmpty)
-            // Attachments join in the order they were attached: once a later one is kept, the
-            // deleted chat's has gone where it goes.
+            // Attachments join in order: once the later one is kept, the deleted chat's is settled.
             state.draft.attach([try #require(NSImage(data: Showcase.picture))])
             try await waitFor(state.draft.attachments.count == 1, "the later image")
-            // The deleted chat's id, which nothing lists, as its draft was kept under it.
             state.chats.selection = id
             #expect(state.draft.isEmpty && state.draft.attaching == 0 && state.draft.notice == nil)
         }
@@ -143,7 +125,6 @@ struct ChatContextFlowTests {
         }
     }
 
-    /// A count that fails, or hasn't finished, holds the message back no more than none would.
     @Test func aFailedOrSlowCountHoldsNothingBack() async throws {
         try await withServer { fixture in
             let state = fixture.state
@@ -170,9 +151,6 @@ struct ChatContextFlowTests {
         }
     }
 
-    /// Return pressed right after an image is pasted, while it is still being encoded, doesn't
-    /// send the text without it and leave the image in the next draft: Send waits for the image,
-    /// and the message goes with it.
     @Test func sendWaitsForAnImageStillBeingAttached() async throws {
         try await withServer { fixture in
             let state = fixture.state
@@ -194,8 +172,6 @@ struct ChatContextFlowTests {
         }
     }
 
-    /// A PDF attaches as its file, with its name and pages, and goes to the model as a file part;
-    /// one over the model's pages stays in the draft, which says why.
     @Test func aPDFGoesAsAFileWithinTheModelsLimits() async throws {
         try await withServer { fixture in
             let state = fixture.state
@@ -227,9 +203,6 @@ struct ChatContextFlowTests {
         }
     }
 
-    /// Each message of a chat sends its earlier attachments again, which the model's limits count
-    /// with the draft's: a PDF within the model's pages that takes the chat past its images stays
-    /// in the draft, which says so, and goes with a new chat, where it can go.
     @Test func aChatsEarlierAttachmentsCountTowardTheModelsLimits() async throws {
         try await withServer { fixture in
             let state = fixture.state
@@ -251,7 +224,6 @@ struct ChatContextFlowTests {
             state.sendDraft()
             #expect(state.draft.attachments == held && state.chats.streaming == nil)
             #expect(try fixture.sent().count == 1)
-            // A new chat, as the note says, takes the draft along and leaves the chat with none.
             state.newChat()
             #expect(state.draft.attachments == held && state.attachmentProblem == nil && state.canSendDraft)
             state.chats.selection = chat
@@ -259,15 +231,13 @@ struct ChatContextFlowTests {
         }
     }
 
-    /// A message the server refuses goes back to the composer, its attachments with it, and says
-    /// why until it is sent; the chat stays as it was, and a new one stays new.
     @Test func aRefusedMessageGoesBackToTheComposer() async throws {
         try await withServer { fixture in
             let state = fixture.state
             state.chats.newChat()
             state.draft.text = "Hello"
             state.sendDraft()
-            // Once the model has titled it, which it does after the first exchange.
+            // The model titles it after the first exchange.
             try await waitFor(state.chats.streaming == nil && state.chats.current?.title == "A Title")
             let chat = try #require(state.chats.current)
             state.draft.text = "refuse this"
@@ -282,8 +252,6 @@ struct ChatContextFlowTests {
             #expect(state.draft.notice == "Request body too large")
             #expect(state.chats.current == chat)
             #expect(attachments.allSatisfy { FileManager.default.fileExists(atPath: state.chats.attachments.appending(path: $0.file).path) })
-            // In a new chat, which stays new: nothing kept of it, in the list or on disk. Its draft
-            // is its own: the other chat's message and why stay in that chat.
             state.chats.newChat()
             #expect(state.draft.isEmpty && state.draft.notice == nil)
             state.draft.text = "refuse this"
@@ -299,7 +267,6 @@ struct ChatContextFlowTests {
             state.chats.flush()
             let written = try FileManager.default.contentsOfDirectory(at: fixture.root.appending(path: "chats"), includingPropertiesForKeys: nil)
             #expect(written.filter { $0.pathExtension == "json" }.count == count)
-            // Sent once it can go, the note goes with it.
             state.draft.text = "Then this"
             state.sendDraft()
             #expect(state.draft.notice == nil)
@@ -311,11 +278,6 @@ struct ChatContextFlowTests {
         }
     }
 
-    /// The first message of a new chat stays in the composer, as it was sent, until the server
-    /// takes it: while the server holds it and once it has refused it, the composer holds the text
-    /// and the attachments it held, with their pictures, Send being Stop meanwhile, and no chat is
-    /// listed, open or written; the refusal adds only why. Sent again and taken, the message is
-    /// the chat's, which opens, listed once, and the composer is empty.
     @Test func aNewChatsFirstMessageStaysInTheComposerUntilTheServerTakesIt() async throws {
         try await withServer { fixture in
             let state = fixture.state
@@ -346,7 +308,6 @@ struct ChatContextFlowTests {
             #expect(try fixture.written() == [fixture.history.id])
             #expect(before.attachments.allSatisfy { FileManager.default.fileExists(atPath: state.chats.attachments.appending(path: $0.file).path) })
 
-            // What the server takes: the same attachments under other words.
             state.draft.text = "Summarize the plan and say what the picture adds."
             let again = Composed(state.draft)
             #expect(again.notice == nil && again.attachments == before.attachments && again.pictured == before.pictured)
@@ -366,13 +327,6 @@ struct ChatContextFlowTests {
         }
     }
 
-    /// Stop while the server holds a new chat's first message gives the message back to edit: the
-    /// composer holds it as it did, with nothing to say, and no chat was kept. Another chat opened
-    /// while the server holds the message shows its own draft, to write in while Send waits for
-    /// the reply, and the new chat opened again holds the message, Stop in Send's place. Another
-    /// chat open as the server takes the message stays open, its draft as it was written, the
-    /// message being the new chat's. With one draft for every chat, the other chat's composer held
-    /// the new chat's message, which took no edit, under a Send that did nothing, with no Stop.
     @Test func aFirstMessageHeldIsStoppedOrTakenWhereverTheWindowIs() async throws {
         try await withServer { fixture in
             let state = fixture.state
@@ -408,8 +362,6 @@ struct ChatContextFlowTests {
         }
     }
 
-    /// A quit while the server holds a new chat's first message writes no chat: what the app
-    /// leaves on disk is what it had.
     @Test func aQuitWhileTheServerHoldsAFirstMessageWritesNoChat() async throws {
         try await withServer { fixture in
             let state = fixture.state
@@ -428,11 +380,6 @@ struct ChatContextFlowTests {
         }
     }
 
-    /// A quit while the server holds a later message keeps the message in its chat, which shows
-    /// it, with its attachments and its answer stopped, and the next launch reads it there and
-    /// keeps the attachments' files, which the chat names. Given back to the composer, which goes
-    /// with the app, the message was lost, and the next launch took its attachments for those of
-    /// a draft and removed them.
     @Test func aQuitWhileTheServerHoldsALaterMessageKeepsItInItsChat() async throws {
         try await withServer { fixture in
             let state = fixture.state
@@ -461,8 +408,6 @@ struct ChatContextFlowTests {
         }
     }
 
-    /// A later message stopped while the server holds it goes back to the composer, with nothing
-    /// to say, and its chat is as it was, in the list and on disk.
     @Test func aLaterMessageStoppedBeforeTheServerTakesItGoesBack() async throws {
         try await withServer { fixture in
             let state = fixture.state
@@ -480,15 +425,6 @@ struct ChatContextFlowTests {
         }
     }
 
-    /// A message that comes back once another chat is open comes back to its chat's draft, and
-    /// its chat opens again, where the composer holds it, says why and Send sends it: a later
-    /// message the server refuses, alone, what was typed in the other chat meanwhile staying in
-    /// that chat's draft; a new chat's first message it refuses, which the new chat's composer
-    /// still holds; and a later message stopped from elsewhere, as a switch of models stops it,
-    /// back with nothing to say. Left under the chat opened meanwhile, the composer said nothing
-    /// of why there, its reason being about another chat, and Send sent the message there; put
-    /// back before what was typed in the other chat, a blank line apart, Send sent both to its
-    /// chat.
     @Test func aMessageThatComesBackOnceAnotherChatIsOpenOpensItsChat() async throws {
         try await withServer { fixture in
             let state = fixture.state
@@ -531,9 +467,6 @@ struct ChatContextFlowTests {
         }
     }
 
-    /// A chat opened shows its last count at once, while its prompt is counted again, and one not
-    /// counted yet an empty ring: the composer's ring never goes as chats open. With the last
-    /// count of all alone, it went as each chat opened and came back, fading in, once counted.
     @Test func theRingStaysAsChatsOpen() async throws {
         try await withServer { fixture in
             let state = fixture.state
@@ -549,14 +482,12 @@ struct ChatContextFlowTests {
             #expect(state.showsContext && state.contextUsage == saved)
             state.chats.selection = answered
             #expect(state.showsContext && state.contextUsage == usage)
-            // A chat not counted yet: its draft, in a new chat.
             state.chats.newChat()
             state.draft.text = "Plan a trip"
             #expect(state.showsContext && state.contextUsage == nil)
         }
     }
 
-    /// The draft's prompt, counted as the composer counts it.
     private func count(_ state: AppState) async throws -> ContextUsage {
         let request = try #require(state.contextRequest)
         state.chatContext.refresh(request)
@@ -588,8 +519,6 @@ struct ChatContextFlowTests {
     }
 }
 
-/// What the composer holds: its text, what is attached, which attachments show a picture, and what
-/// it says over them.
 private struct Composed: Equatable {
     var text = ""
     var attachments: [Splash.Attachment] = []
@@ -603,7 +532,6 @@ extension Composed {
     }
 }
 
-/// What the chats show: those listed, in the list's order, and the open one.
 private struct Chats: Equatable {
     var listed: [UUID]
     var open: UUID?
@@ -632,14 +560,12 @@ private final class ContextFixture {
         state.chats.selection = history.id
     }
 
-    /// The messages of each generation the server was asked for.
     func sent() throws -> [[[String: Any]]] {
         try lines("sent.jsonl").map {
             try #require(JSONSerialization.jsonObject(with: Data($0.utf8)) as? [[String: Any]])
         }
     }
 
-    /// The prompts the server was asked to count.
     func counts() throws -> Int {
         try lines("counted.jsonl").count
     }
@@ -650,17 +576,14 @@ private final class ContextFixture {
         try Data().write(to: root.appending(path: "hold"))
     }
 
-    /// Waits until the server holds a message.
     func held() async throws {
         try await waitFor(FileManager.default.fileExists(atPath: root.appending(path: "held").path), "the server to hold the message")
     }
 
-    /// Lets the server go on with the message it holds.
     func release() throws {
         try FileManager.default.removeItem(at: root.appending(path: "hold"))
     }
 
-    /// The chats on disk, by their files' names, once the app has written what it changed so far.
     func written() throws -> [UUID] {
         state.chats.flush()
         return try FileManager.default.contentsOfDirectory(at: root.appending(path: "chats"), includingPropertiesForKeys: nil)

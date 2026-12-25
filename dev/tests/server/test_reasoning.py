@@ -1,6 +1,5 @@
-"""Reasoning effort and thinking mode as a request sets them and the chat
-template renders them; the server's default effort is in
-test_default_reasoning.py."""
+"""Reasoning effort and thinking mode as a request sets them; the server's default
+effort is in test_default_reasoning.py."""
 
 import json
 import unittest
@@ -202,9 +201,7 @@ class ReasoningTests(HarnessTestCase):
         self.assertNotIn("enable_thinking", tokenizer.templates[-1][1])
 
     def test_off_is_none_in_every_api(self):
-        # Qwen4's template names none "off", and SGLang takes it: a request
-        # that names it renders, counts and reports as one that names none.
-        # Qwen4 renders its off by enable_thinking alone; Qwen3.8 thinks not.
+        # Qwen4's template names none "off", as SGLang does.
         templates = Path(__file__).resolve().parents[1] / "fixtures/chat_templates"
         for name in ("qwen4", "qwen4_gguf", "qwen38", "qwen38_gguf"):
             tokenizer = TemplateTokenizer((templates / f"{name}.jinja").read_text())
