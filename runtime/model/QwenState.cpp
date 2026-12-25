@@ -145,7 +145,11 @@ GdnParityBuffers cellViews(metal::MetalBackend &backend, metal::MetalBuffer base
 } // namespace
 
 GdnParityBuffers gdnCellBuffers(metal::MetalBackend &backend, metal::MetalBuffer base, const GdnStateLayout &layout) {
-  return cellViews(backend, std::move(base), layout, layout.recurrentLayerBytes());
+  GdnParityBuffers cell =
+      cellViews(backend, backend.view(base, 0, layout.cellBytes()), layout, layout.recurrentLayerBytes());
+  if (layout.tapeBytes())
+    cell.tape = backend.view(base, layout.cellBytes(), layout.tapeBytes());
+  return cell;
 }
 
 uint64_t groupCellBytes(const GdnStateLayout &layout) noexcept {
@@ -181,7 +185,7 @@ QwenGdnCell::QwenGdnCell(metal::MetalBackend &backend,
     throw std::invalid_argument("Qwen state allocation tracker is empty");
   if (!layout.valid())
     throw std::invalid_argument("Qwen GDN state layout is invalid");
-  const uint64_t bytes = kind == GdnCellKind::Running ? layout.cellBytes() : layout.cachedCellBytes();
+  const uint64_t bytes = kind == GdnCellKind::Running ? layout.runningCellBytes() : layout.cachedCellBytes();
   // Metal allocates no buffer of no bytes, and such a cell needs none.
   if (!bytes)
     return;
@@ -523,7 +527,7 @@ QwenStateStorage::BufferCounts QwenStateStorage::beyond(BufferCounts count, Buff
 }
 
 uint64_t QwenStateStorage::bytes(BufferCounts buffers) const noexcept {
-  return uint64_t{buffers.cells} * layout_.target.cellBytes() +
+  return uint64_t{buffers.cells} * layout_.target.runningCellBytes() +
          uint64_t{buffers.cachedCells} * layout_.target.cachedCellBytes() +
          uint64_t{buffers.rings} * layout_.draft.ringBytes() + uint64_t{buffers.windows} * layout_.draft.windowBytes();
 }
@@ -608,7 +612,7 @@ QwenStateStorage::saveReply(const MetalBuffer &cell, const MetalBuffer &window, 
   if (!idleWindows())
     return {};
   if (!idleCachedCells() && !emptyCell_) {
-    if (!idleCells() || layout_.target.cachedCellBytes() > layout_.target.cellBytes())
+    if (!idleCells() || layout_.target.cachedCellBytes() > layout_.target.runningCellBytes())
       return {};
     const uint64_t released = releaseOneIdle(false);
     if (released < layout_.target.cachedCellBytes())
@@ -662,7 +666,19 @@ void QwenStateStorage::code(bool quantize, const GdnParityBuffers &cell, const G
 void QwenStateStorage::storeState(uint32_t index, QwenStateReservation &reservation) {
   requireCommitted(lane(index));
   code(true, current(index), reservation.buffers().gdn->buffers());
+  roundToCodes(current(index), reservation.buffers().gdn->buffers());
   copyWindow(index, reservation);
+}
+
+void QwenStateStorage::roundToCodes(const GdnParityBuffers &cell, const GdnParityBuffers &cached) {
+  // The lane continues from the state as cached, its codes decoded, as it
+  // does past a capture inside a command (ops::GDN): so a prompt's rows past
+  // a state taken from its lane read the same state cold as a request
+  // restored from it does. Taken from the lane under memory pressure, a cold
+  // score's label probabilities moved by up to 0.06 against the cached one
+  // (Qwen3.8-Flash-Next, routed experts streamed).
+  if (layout_.target.cachedCodes)
+    code(false, cell, cached);
 }
 
 void QwenStateStorage::copyBeside(uint32_t index, QwenStateReservation &reservation) const {
@@ -699,7 +715,9 @@ QwenStateStorage::snapshotToDisk(uint32_t index, std::function<void()> completio
   return QwenCompositeState::write(
       file_, staging_,
       [&](std::span<std::byte> staged) {
-        code(true, current(index), cachedCellBuffers(backend_, staging_->buffer, layout_.target));
+        const GdnParityBuffers cached = cachedCellBuffers(backend_, staging_->buffer, layout_.target);
+        code(true, current(index), cached);
+        roundToCodes(current(index), cached);
         const MetalBuffer &from = window(index);
         std::memcpy(staged.data() + layout_.target.cachedCellBytes(), writableContents(from, "context window"),
                     from.sizeBytes());

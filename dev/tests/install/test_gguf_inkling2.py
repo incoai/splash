@@ -540,6 +540,19 @@ class Inkling2GgufTests(unittest.TestCase):
         self.assertEqual(config["model_max_length"], 1048576)
         self.assertEqual(files["tokenizer/chat_template.jinja"].decode(), TEMPLATE)
 
+    def test_a_header_labelled_llama4_is_refused(self):
+        # llama4, the GGUF converter's label of an o200k tokenizer, is taken
+        # from Muse Glimmer's GGUFs alone: an Inkling 2 header under it, in
+        # either layout, would lose its own profile's ignore_merges ("abc"
+        # whole here), and is refused as a header of an unknown profile is.
+        for metadata in ("gguf-metadata.json", UNSLOTH_METADATA):
+            with self.subTest(metadata=metadata):
+                values = header_values(metadata) | {"tokenizer.ggml.pre": "llama4"}
+                with self.assertRaisesRegex(
+                    models.ModelError, "unsupported GGUF tokenizer profile"
+                ):
+                    gguf.tokenizer_files(self.metadata(values))
+
     def test_the_fixtures_are_the_real_header_s(self):
         # The fixture tensor table is the real file's 744 tensors, and its
         # metadata the header's architecture keys.

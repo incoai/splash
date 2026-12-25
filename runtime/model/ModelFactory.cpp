@@ -72,6 +72,11 @@ TargetWeights readTarget(metal::MetalBackend &backend, WeightImages &images, con
   return weights;
 }
 
+TargetWeights readTarget(metal::MetalBackend &backend, const MuseGlimmerLayout &layout,
+                         const QwenTargetFiles &files) {
+  return loadMuseGlimmerWeights(backend, layout, files);
+}
+
 // A family's target, and a looped Qwen4's with its adapter.
 template <class Layout>
 TargetWeights readTarget(metal::MetalBackend &backend, WeightImages &, const ModelDescriptor &, const Layout &layout,
@@ -113,7 +118,8 @@ TargetWeights loadTarget(metal::MetalBackend &backend, WeightImages &images, con
   const ExpertStoreOptions experts{.memoryBytes = options.expertMemoryBytes,
                                    .floorBytes = options.expertFloorBytes,
                                    .floorShare = options.expertFloorShare,
-                                   .readers = options.readers};
+                                   .readers = options.readers,
+                                   .fileCache = options.expertFileCache};
   TargetWeights target = std::visit(
       [&](const auto &layout) -> TargetWeights {
         const std::filesystem::path directory = root / "target";
@@ -126,7 +132,8 @@ TargetWeights loadTarget(metal::MetalBackend &backend, WeightImages &images, con
         switch (descriptor.targetSource) {
         case TargetSource::Safetensors: {
           const auto plan = safetensorsTargetPlan(layout, descriptor.integerSchemes);
-          SafetensorsTargetLoader loader(backend, images, directory, plan, table, experts, options.weights);
+          SafetensorsTargetLoader loader(backend, images, directory, plan, table, experts, options.weights,
+                                         descriptor.oqh);
           return readTarget(backend, images, descriptor, layout, std::ref(loader));
         }
         case TargetSource::Gguf: {

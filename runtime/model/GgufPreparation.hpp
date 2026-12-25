@@ -57,7 +57,8 @@ void writeGgufImage(metal::MetalBackend &backend, const metal::MetalBuffer &imag
 // restore. Its record declares the image's resident bytes
 // (gguf::Image::residentBytes) and its formats (gguf::imageFormats).
 [[nodiscard]] WeightFile loadImage(metal::MetalBackend &backend, WeightImages &images, std::string_view prefix,
-                                   std::shared_ptr<const gguf::Image> plan, std::function<void()> checkUnchanged);
+                                   std::shared_ptr<const gguf::Image> plan, std::function<void()> checkUnchanged,
+                                   bool tryUniformQ4K = false);
 // The record loadImage gives `plan`, for an image whose rows stream instead.
 [[nodiscard]] WeightFileRecord imageRecord(const WeightImages &images, std::string_view prefix,
                                            const gguf::Image &plan);
@@ -117,11 +118,12 @@ struct PlaneRows final {
   uint64_t offset = 0;
   uint64_t rowBytes = 0;
 };
-// The planes of a repack whose one source is an MLX affine, mxfp4 or mxfp8
-// tensor of all its rows in order, from which the GPU builds the native
-// blocks it repacks (moe_expert_load): an affine tensor's codes, scales and
-// biases, an mxfp4 or mxfp8 tensor's codes and scales. None for any other
-// repack, whose native rows readRepackRows builds.
+// The planes of a repack whose one source is an MLX affine tensor of bf16
+// scales and biases, or an mxfp4 or mxfp8 tensor, of all its rows in order,
+// from which the GPU builds the native blocks it repacks (moe_expert_load):
+// an affine tensor's codes, scales and biases, an mxfp4 or mxfp8 tensor's
+// codes and scales. None for any other repack, an affine tensor's of F16
+// scales and biases among them, whose native rows readRepackRows builds.
 [[nodiscard]] std::optional<std::array<PlaneRows, 3>> storedPlanes(const gguf::Repack &repack);
 
 // A streamed expert's stored MXFP8 planes bypass the row reader. Check

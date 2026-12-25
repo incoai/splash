@@ -29,6 +29,8 @@ public:
                  const ops::ExecutionPlans &operators, uint32_t prefillChunks);
 
   [[nodiscard]] QwenTargetScratchBytes allocatedScratchBytes() const noexcept override;
+  [[nodiscard]] std::vector<metal::MetalBuffer> scratchBuffers() const override;
+  void writeScratchConstants() override;
   [[nodiscard]] std::vector<metal::MetalBuffer> addPrefill(metal::CommandGraph &graph,
                                                            std::span<const QwenTargetPrefillChunk> chunks,
                                                            const kv::PageStorage &kv, SpilledKvReads &spilled,
@@ -68,16 +70,19 @@ private:
 
   // A step's family state: the shared one, its scratch, the QSA blocks each
   // prompt sequence's rows complete or each decode lane's rows may complete,
-  // and where each attention layer's QSA index sits in the extents the index
-  // tables reach.
+  // a decode step's lane table of its lanes' index tables, which every
+  // attention layer's QSA reaches, where each attention layer's QSA index
+  // sits in the extents the index tables reach, and a prefill command's last
+  // step's PLE rows its stage reads ahead (Qwen4Steps::readAhead).
   struct PrefillStep : QwenTarget::PrefillStep {
     Qwen4Scratch scratch{};
     std::vector<Qwen4Blocks> blocks{};
     Qwen4LaneBlocks laneBlocks{};
+    ops::LaneTable indexTables{};
     std::span<const uint32_t> indexOffsets{};
-    bool singleStep = false;
     uint32_t rangeFirst = 0;
     uint32_t rangeEnd = 0;
+    std::vector<uint32_t> readAhead{};
   };
   // The family's prefill layers. The streams start as the embedding's rows;
   // every MoE adds its rows to zeros into the branch the next mix adds to the
@@ -100,11 +105,11 @@ private:
   // its norm first adds the block output before it (the step's branch, by the
   // injection weights before it) into the streams. Its projections read the
   // tables its norm and low step write as their plans take them, its down
-  // projection applying the low step itself where it can, and with `next`,
-  // the projection that reads `output` first takes the table the mix writes
-  // (the returned input).
+  // projection applying the low step itself where it can, and the mix
+  // writes `output` in `next`, the layout the projection that reads it first
+  // takes (the returned input).
   ops::PreparedInput addMix(PrefillStep &step, const Qwen4HyperWeights &hyper, metal::MetalBuffer output,
-                            bool combines, const ops::Projection *next = nullptr) const;
+                            bool combines, ops::LinearInput next = ops::LinearInput::Plain) const;
   // Whether layer application `index`'s FFN output joins the streams in the
   // norm of the mix after it (addMix's `combines`), as a mixer's always does,
   // rather than in a combine of its own: in a decode step or a single-chunk

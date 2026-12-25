@@ -45,7 +45,7 @@ void addLowRank(metal::CommandGraph &graph, const metal::MetalBuffer &input,
     // the BF16-split accelerator: arbitrary original F32 factors must survive.
     if (rows >= 8 && projection.inputSize % 8 == 0 && part.rank % 8 == 0) {
       const auto factor = QuantizedSegment::floats(part.rank, projection.inputSize, part.down);
-      const FloatProjection down{&factor, scratch, part.rank, 0, FloatTile::Simdgroup};
+      const FloatProjection down{&factor, scratch, part.rank, 0, {FloatTile::Simdgroup}};
       addGgufFloat(graph, input, {&down, 1}, rows, FloatOutput::Float32);
     } else {
       graph.add("lora_down", {input, part.down, scratch}, parameters,

@@ -52,7 +52,7 @@ inline void column_dot_rows(RowAt row_at, uint rows, uint input_size, device uch
 #pragma unroll
     for (ushort r = 0; r < Rows; ++r) {
       if (r >= rows) break;
-      device const uint4 *xr = reinterpret_cast<device const uint4 *>(row_at(r) + g * 32);
+      const auto xr = input_cast<uint4>(row_at(r) + g * 32);
       float sum = 0.0f;
 #pragma unroll
       for (ushort i = 0; i < 8; ++i) {
@@ -68,24 +68,10 @@ inline void column_dot_rows(RowAt row_at, uint rows, uint input_size, device uch
   }
 }
 // The rows of the matrix x of rows of K inputs.
-template <class F, ushort Rows>
-inline void column_dot(device const bfloat *x, uint rows, uint input_size, device uchar *w0, device uchar *w1,
+template <class F, ushort Rows, class Input>
+inline void column_dot(Input x, uint rows, uint input_size, device uchar *w0, device uchar *w1,
                        device uchar *meta, uint column, uint g_begin, uint g_end, threadgroup half2 *tl,
                        thread float (&sums)[Rows]) {
   column_dot_rows<F, Rows>([&](uint r) { return x + ulong(r) * input_size; }, rows, input_size, w0, w1, meta, column,
                            g_begin, g_end, tl, sums);
-}
-
-// column_dot in the run-time format `format` (uniform per threadgroup), for each format `formats` switches to, after
-// its pair table, which every thread of the threadgroup fills.
-template <ushort Rows, class Formats>
-inline void column_dot_any(uint format, device const bfloat *x, uint rows, uint input_size, device uchar *w0,
-                           device uchar *w1, device uchar *meta, uint column, uint g_begin, uint g_end,
-                           threadgroup half2 *tl, uint thread_index, uint threads, thread float (&sums)[Rows],
-                           Formats formats) {
-  formats(format, [&](auto f) {
-    typedef decltype(f) F;
-    quant_pair_table<F>(tl, thread_index, threads);
-    column_dot<F, Rows>(x, rows, input_size, w0, w1, meta, column, g_begin, g_end, tl, sums);
-  });
 }

@@ -59,6 +59,9 @@ class _Server:
     # Whether the server renders a system message after the conversation's
     # first in place, as /status chat_template.later_system reports it.
     later_system: bool = False
+    # The server's reasoning metadata as /v1/models reports it: {"thinks": bool,
+    # "efforts": [str], "default": str | None}; None where the server reports none.
+    reasoning: dict | None = None
 
     @property
     def endpoint(self):
@@ -132,9 +135,11 @@ def command(
     client_version=None,
     hermes_profile=None,
     later_system=False,
+    reasoning=None,
 ):
     """Return argv and a private environment; never mutate the caller's env.
     input_modalities is what the served model accepts, as /v1/models
+    reports it. reasoning is the server's reasoning metadata, as /v1/models
     reports it. hermes_profile names the Hermes profile to configure, by
     default the server's name. later_system is whether the server renders a
     later system message in place."""
@@ -159,6 +164,7 @@ def command(
         input_modalities,
         environment.get("SPLASH_API_KEY") or "local",
         later_system,
+        reasoning,
     )
     # Each launch configures the private environment copy in place.
     match name:
@@ -494,6 +500,14 @@ def _pi_models_path(environment):
     return directory / "models.json"
 
 
+def _pi_thinking_level_map(reasoning):
+    """The thinkingLevelMap of a server's reasoning metadata: "off" maps to
+    "none" (thinking off), and each effort /v1/models lists maps to itself.
+    Pi offers xhigh and max only where they are mapped."""
+    efforts = reasoning.get("efforts", []) if reasoning else []
+    return {"off": "none", **{effort: effort for effort in efforts}}
+
+
 def _write_pi_provider(path, provider, server, environment):
     # Write through a symlinked models.json, as dotfile managers link it.
     path = path.resolve()
@@ -529,7 +543,7 @@ def _write_pi_provider(path, provider, server, environment):
             "reasoning": True,
             # Pi sends no effort when thinking is off, which leaves the
             # template's default; "none" turns thinking off.
-            "thinkingLevelMap": {"off": "none"},
+            "thinkingLevelMap": _pi_thinking_level_map(server.reasoning),
             "input": ["text", "image"] if vision else ["text"],
             "contextWindow": server.context,
             # Pi lowers this on each request to what its context leaves, and

@@ -523,7 +523,7 @@ void checkPreparedQ8Tower(MetalBackend &backend) {
       plan.sections[t.section].inputs.push_back(
           {"tensor", {&source, quantized ? "Q8_0" : "BF16", {t.columns, t.rows}, quantized ? t.q8 : t.bf16, bytes}});
     }
-    model::vision::placeQ8Matrices(plan);
+    model::vision::placeQuantizedMatrices(plan, model::kInklingVisionFormats);
     MetalBuffer image = backend.allocateBuffer(plan.bytes, metal::BufferStorage::Shared, "vision image");
     model::vision::writeVision({static_cast<uint8_t *>(image.contents()), plan.bytes}, plan);
     model::WeightFile weights(backend, image, "vision/model.bin", model::kVisionMagic, kLayout.depth, 0, plan.bytes,
@@ -535,7 +535,7 @@ void checkPreparedQ8Tower(MetalBackend &backend) {
   const auto [q8Plan, q8] = tower(true);
   const auto [bf16Plan, bf16] = tower(false);
   uint32_t planes = 0;
-  for (const model::vision::Section &s : q8Plan.sections) planes += s.q8Planes;
+  for (const model::vision::Section &s : q8Plan.sections) planes += s.quantizedPlanes;
   require(planes == 4 * kLayout.depth + 2 && q8.blocks.front().qkv.isQuantized() && !bf16.blocks.front().qkv.isQuantized(),
           "the prepared Q8_0 tower does not hold its projections as planes");
   for (const ops::ImageGrid grid : {ops::ImageGrid{4, 4}, ops::ImageGrid{10, 10}})

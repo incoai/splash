@@ -10,11 +10,11 @@
 // models: a relative error of 1%. A block that holds NaN or an infinity in
 // either half restores as NaN, every value of it, and the blocks around it
 // as the reference codes them, whether the codec coded it or the decode fold
-// that stores a reply state's codes (state_code_quad, through
+// that stores a reply state's codes (state_code_pair, through
 // state_codec_test.metal's kernel).
+#include "Bfloat16.hpp"
 #include "metal/CommandGraph.hpp"
 #include "metal/MetalBackend.hpp"
-#include "model/Bfloat16.hpp"
 #include "ops/StateCodec.hpp"
 
 #include "StateCodecReference.hpp"
@@ -174,8 +174,8 @@ void runCase(MetalBackend &backend, uint32_t rows, uint32_t layers, GdnStateForm
 // either thread's half restores as NaN, every value of it, where its largest
 // finite magnitude, or zero, would make one a finite value the state never
 // held; the blocks around it code as the reference codes them. With `fold`
-// the decode fold codes the state, its lanes four values each, eight a block,
-// so that the values not finite lie in a block's first lane and its last.
+// the decode fold codes the state, sixteen lanes a block, whose first holds its
+// first value and whose last its last one, where the values not finite lie.
 void nonFiniteBlocks(MetalBackend &backend, GdnStateFormat format, bool fold) {
   const std::string label = std::string(splash::ops::formatName(format)) +
                             (fold ? " state the decode fold codes" : " state") + " with values not finite: ";
@@ -192,7 +192,7 @@ void nonFiniteBlocks(MetalBackend &backend, GdnStateFormat format, bool fold) {
     const uint32_t block = 3 * kind + 1;
     float *at = values.data() + block * kBlock;
     if (kind >= 3) std::fill(at, at + kBlock, 0.0F);
-    at[kind % 2 ? kBlock - 3 : 2] = kinds[kind % 3];
+    at[kind % 2 ? kBlock - 1 : 0] = kinds[kind % 3];
     finite[block] = false;
   }
   if (format == GdnStateFormat::BFloat16)
@@ -213,9 +213,9 @@ void nonFiniteBlocks(MetalBackend &backend, GdnStateFormat format, bool fold) {
   if (fold) {
     MetalBuffer wide = splash::test::sharedBuffer(backend, values.size() * sizeof(float));
     std::memcpy(wide.contents(), values.data(), values.size() * sizeof(float));
-    const auto lanes = static_cast<uint32_t>(values.size() / 4);
-    graph.add(format == GdnStateFormat::Float32 ? "test_state_code_quad_f32" : "test_state_code_quad_bf16",
-              {wide, codes}, static_cast<uint32_t>(state_codec_scales_offset(rows, columns)), {lanes / 32, 1, 1},
+    require(finite.size() % 2 == 0, label + "a simdgroup of the fold codes two blocks");
+    graph.add(format == GdnStateFormat::Float32 ? "test_state_code_pair_f32" : "test_state_code_pair_bf16",
+              {wide, codes}, static_cast<uint32_t>(state_codec_scales_offset(rows, columns)), {finite.size() / 2, 1, 1},
               {32, 1, 1});
   } else {
     StateCodec::addQuantize(graph, state, codes, shape);
