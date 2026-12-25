@@ -12,7 +12,6 @@ from PIL import Image
 from dev.tests.server_fixtures import (
     document_block,
     empty_page_cache,
-    full_render_limits,
     pdf_bytes,
     render_pdf,
 )
@@ -72,6 +71,21 @@ class DocumentTests(unittest.TestCase):
                 )
             self.assertGreater(images.prepare(payload).tokens, 0)
 
+    def test_pages_keep_their_order_while_several_pngs_are_written(self):
+        encode = documents._encoded
+
+        def first_is_slow(text, image):
+            if "page 1:" in text:
+                time.sleep(0.2)
+            return encode(text, image)
+
+        with mock.patch.object(documents, "_encoded", first_is_slow):
+            pages = documents.render_pages(
+                pdf_bytes(pages=9), documents.DocumentBudget(deadline=math.inf)
+            )
+        for number, page in enumerate(pages, 1):
+            self.assertIn(f"ALPHA 42 page {number}", page.text)
+
     def test_large_page_is_bounded_before_bitmap_allocation(self):
         import pypdfium2 as pdfium
 
@@ -92,7 +106,6 @@ class DocumentTests(unittest.TestCase):
             documents.render_pages(
                 pdf_bytes(width=14400, height=14400),
                 documents.DocumentBudget(deadline=math.inf),
-                full_render_limits(),
             )
         self.assertEqual(len(sizes), 1)
 
@@ -137,9 +150,7 @@ class DocumentTests(unittest.TestCase):
                 )
 
     def test_pdf_data_decodes_wrapped_unpadded_and_url_safe(self):
-        # As an image's data does (images.decode_base64): wrapped at 76
-        # columns as `base64` on Linux writes it, unpadded or URL-safe, the
-        # same document, and bounded before it is decoded as one of its size.
+        # As an image's data does (images.decode_base64), bounded before it is decoded.
         payload = pdf_bytes()
         budget = documents.DocumentBudget(deadline=math.inf)
         plain = documents.pdf_content(base64.b64encode(payload).decode(), budget=budget)
@@ -178,16 +189,17 @@ class DocumentTests(unittest.TestCase):
                 with self.assertRaisesRegex(APIError, message):
                     render_pdf(payload)
                 render.assert_not_called()
+        budget = documents.DocumentBudget(deadline=math.inf)
         with (
             mock.patch.object(documents, "MAX_TEXT_CHARACTERS", 3),
             mock.patch.object(pdfium.PdfPage, "render") as render,
         ):
             with self.assertRaisesRegex(APIError, "text exceeds"):
-                render_pdf()
+                documents.render_pages(pdf_bytes(), budget)
             render.assert_not_called()
         with mock.patch.object(documents, "MAX_RENDERED_BYTES", 1):
             with self.assertRaisesRegex(APIError, "rendered PDF exceeds"):
-                render_pdf()
+                documents.render_pages(pdf_bytes(), budget)
 
     def test_cache_reuses_rendered_pages_and_returns_independent_parts(self):
         with mock.patch.object(documents, "_render", wraps=documents._render) as render:
@@ -347,7 +359,7 @@ class DocumentTests(unittest.TestCase):
 
         with mock.patch.object(pdfium.PdfPage, "render", render):
             with self.assertRaises(APIError) as raised:
-                documents.render_pages(pdf_bytes(pages=2), budget, full_render_limits())
+                documents.render_pages(pdf_bytes(pages=2), budget)
         self.assertEqual(raised.exception.code, "request_timeout")
         self.assertEqual(len(handles), 3)
         self.assertTrue(all(handle.raw is None for handle in handles))

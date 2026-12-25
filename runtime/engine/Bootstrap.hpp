@@ -35,24 +35,18 @@ enum class RuntimeBootstrapStage {
 [[nodiscard]] std::string_view runtimeBootstrapStageName(
     RuntimeBootstrapStage stage);
 
-// A report of a successful bootstrap is at stage Ready.
+// At stage Ready after a successful bootstrap.
 struct RuntimeBootstrapReport {
     RuntimeBootstrapStage stage = RuntimeBootstrapStage::ResourceAssembly;
-    // The step of resource assembly that failed; empty past resource assembly.
+    // The step that failed; empty past resource assembly.
     std::optional<RuntimeResourceStage> resourceStage;
-    RuntimeResourceFailure resourceFailure = RuntimeResourceFailure::Other;
+    protocol::StartFailureKind kind = protocol::StartFailureKind::Internal;
     std::string message;
     WarmupReport warmup;
     MemoryAuditResult memoryAudit;
     std::string budgetDescription;
-    // What a start refused for want of memory or context needed against what
-    // it had: RuntimeResourcesError::shortfall, or the --max-context check.
+    // Set where the start was refused for want of memory or context.
     std::optional<protocol::StartShortfall> shortfall;
-    // A command of the start failed: a warmup's, or one of resource assembly
-    // (RuntimeResourcesError::commandFailed); and whether for want of GPU
-    // memory (metal::MetalBackendError::outOfMemory).
-    bool commandFailed = false;
-    bool commandOutOfMemory = false;
 
     [[nodiscard]] std::string describe() const;
 };
@@ -70,17 +64,10 @@ private:
     RuntimeBootstrapReport report_;
 };
 
-// The failure a start reports in place of Ready (main.mm), classed for the
-// server's restart policy and the app's words.
 [[nodiscard]] protocol::StartFailedEvent startFailedEvent(
     const RuntimeBootstrapReport &report);
 
-// Startup retries a temporary host or driver allocation failure for a
-// bounded time. The window opens at the first such failure, not at process
-// start, since a start loads the weights and warms up for a while before
-// one; a failure at a later stage, or a later step of resource assembly,
-// than the failure that opened the window follows progress and opens a new
-// one.
+// Bounds the retries of temporary allocation failures; a failure at a later stage than the last opens a new window.
 class StartupRetryWindow final {
 public:
     using Clock = AwakeClock;
@@ -88,8 +75,7 @@ public:
     explicit StartupRetryWindow(Clock::duration length) noexcept
         : length_(length) {}
 
-    // Until when startup may retry after this failure; nothing when the
-    // failure is not temporary or its window has closed.
+    // Nothing when the failure is not temporary or its window has closed.
     [[nodiscard]] std::optional<Clock::time_point>
     retryUntil(const RuntimeBootstrapReport &failure, Clock::time_point now);
 
@@ -101,58 +87,36 @@ private:
         reached_;
 };
 
-// Temporary host/driver allocation failures can recover during startup,
-// within supervision::kStartRetryWindow, checked this often. Configuration
-// and compute failures, a command's want of GPU memory among them, remain
-// immediate and fail-closed.
+// The interval between retries within supervision::kStartRetryWindow.
 inline constexpr auto kStartupMemoryRecoveryPoll = std::chrono::seconds(1);
 
-// The wire limits of a model served with maxContext tokens: prompts and
-// outputs up to the context, the engine's step and draft query rows, and a
-// mask row per draft query and the anchor.
 [[nodiscard]] protocol::ProtocolLimits
 protocolLimitsFor(const model::ModelCapabilities &capabilities,
                   uint32_t maxContext) noexcept;
 
-// What a model served under `engine` and `limits` (protocolLimitsFor) on `lanes` lanes announces in Ready.
 [[nodiscard]] protocol::ReadyEvent readyEventFor(
     const model::ModelDescriptor &model, const EngineConfig &engine,
     const protocol::ProtocolLimits &limits, uint32_t lanes);
 
 struct RuntimeBootstrapConfig {
     RuntimeResourcesConfig resources;
-    // A relaunch serves its context (RuntimeResourcesConfig::relaunchContext)
-    // as far as the memory plan holds it. Otherwise a zero engine maxContext
-    // is what the plan holds, as serve's default, and another one larger
-    // than the plan holds fails the bootstrap.
+    // A zero engine maxContext takes what the memory plan holds; a larger one than that fails the bootstrap.
     NativeLoopConfig nativeLoop;
 };
 
 using ActualMemoryReporter = std::function<ActualMemoryReport()>;
 using WarmupProgress = std::function<void(const protocol::WarmingEvent &)>;
 
-// The serving runtime: start() returns it built, warmed up and audited, and
-// it serves once announceReady() has sent Ready. Everything that can refuse
-// a start (StartFailed) runs in start(), so that nothing after Ready can.
+// The serving runtime. Everything that can refuse a start runs in start(), nothing after Ready.
 class ServingRuntime final {
 public:
-    // loopMaxTick: the loop's longest tick, which its transport measures,
-    // for the status document. Throws std::invalid_argument without it.
+    // loopMaxTick: the transport's longest loop tick; std::invalid_argument without it.
     [[nodiscard]] static std::unique_ptr<ServingRuntime> start(
         RuntimeBootstrapConfig config,
         NativeRuntime::ByteSink output,
         std::function<double()> loopMaxTick);
 
-    // Completes warmup and validation, at stage Ready. Warmup runs on
-    // kvPool's runway (model::ExecutionLimits::warmupKvPages) and holds its
-    // pages while it runs (KvPool::RunwayHold): a prefill of the most rows,
-    // one of each of `prefillRowClasses` (ops::ExecutionPlans), each decode
-    // width that fits and the state restore where it fits
-    // (EngineMemoryPlan::warmup), which `memoryReporter` audits;
-    // then, where given, `setUp` with the first's GPU milliseconds, a prefill
-    // of the rows it returns where memory allows, and the audit again.
-    // `progress` takes the steps done of all (protocol::WarmingEvent) as it
-    // begins and as each step ends.
+    // `setUp` gets the largest prefill's GPU milliseconds and returns the rows of one more prefill.
     [[nodiscard]] static RuntimeBootstrapReport requireWarmup(
         const EngineMemoryPlan &memoryPlan,
         std::span<const uint32_t> prefillRowClasses,
@@ -174,35 +138,25 @@ public:
         return *nativeLoop_;
     }
 
-    // Ends the start: sends Ready and begins serving. It throws when Ready
-    // cannot be sent or serving cannot begin, which ends the process: the
-    // server takes a StartFailed after Ready for a protocol failure.
+    // Sends Ready and begins serving; a throw must end the process, as StartFailed is invalid after Ready.
     void announceReady();
 
-    // The control pass the transport runs at a command-free point: it
-    // samples the thermal state, keeps the disk tier within what its volume
-    // leaves it (Cache::keepDiskLimit), and runs the memory control pass
-    // (MemoryControl::run).
+    // Runs at a command-free point.
     [[nodiscard]] bool controlPass(MemoryPressure pressure) {
         sampleThermalState();
         resources_->cache().keepDiskLimit();
         return memoryControl_.run(pressure);
     }
 private:
-    // Connects the loop's status requests to statusJson().
     ServingRuntime(std::unique_ptr<RuntimeResources> resources,
                    std::unique_ptr<model::RuntimeModel> modelRuntime,
                    std::unique_ptr<NativeRuntime> nativeLoop,
                    protocol::ReadyEvent ready, RuntimeBootstrapReport report,
                    std::function<double()> loopMaxTick);
 
-    // The status document the loop answers a status request with.
     [[nodiscard]] std::string statusJson();
 
-    // Records the thermal state macOS reports for the status document, and
-    // logs a change: nothing else tells why serving slowed down. The control
-    // pass is the loop's regular tick, so a polled state needs no observer
-    // of its own.
+    // Polled by the control pass; logs a change.
     void sampleThermalState();
 
     // Reverse destruction order is loop -> modelRuntime -> resources.

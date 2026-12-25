@@ -2,6 +2,49 @@
 
 [Back to Splash](../README.md#performance)
 
+## Splash 1.9.2
+
+Tokens a second over HTTP, with no other work on the GPU:
+
+| | M5 Max, 1.9.2 | 1.9.1 | M5 Pro, 1.9.2 | 1.9.1 |
+| --- | ---: | ---: | ---: | ---: |
+| Qwen4-35B-A3B · writing code | 328 | 284 | 222 | 217 |
+| Qwen4-35B-A3B · reading 2K | 7,169 | | 4,332 | 3,432 |
+| Qwen4-35B-A3B · reading 8K | 7,500 | 5,267 | 4,286 | 3,459 |
+| Qwen4-35B-A3B · reading 32K | 7,609 | | 4,298 | 3,377 |
+| Qwen4-35B-A3B · reading 128K | 7,219 | 5,035 | 4,733 | |
+| Qwen4-35B-A3B · 4 requests at once, in all | 606 | 531 | 401 | 408 |
+| Qwen4-35B-A3B · 64 requests at once, in all | 945 | 764 | 1,141 | |
+| Muse Glimmer 1.5 · writing code | 246 | 173 | 155 | 114 |
+| Muse Glimmer 1.5 · reading 8K | 1,618 | 1,183 | 1,060 | 814 |
+| Muse Glimmer 1.5 · reading 32K | 1,498 | | 920 | 749 |
+| Muse Glimmer 1.5 · 4 requests at once, in all | 356 | 320 | 251 | |
+| Muse Glimmer 1.5 · 64 requests at once, in all | 557 | 373 | 332 | |
+
+The M5 Max has 32 GPU cores and 36 GB, the M5 Pro 20 and 64 GB, in High Power
+Mode. The files are `unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M` and
+`meta-models/Muse-Glimmer-1.5-30B-GGUF:INT4-Q4_K` with their DFlash2 drafts,
+under the default options, but for `--max-concurrent-requests 64` at 64 requests
+and for the M5 Pro's 4, with `--state-format bf16` for Qwen4-35B-A3B's 64. Every
+figure is what [`speed.py`](validate.md#speed-against-other-engines) prints,
+greedy and without reasoning: writing, the mean of its 16 SPEED-Bench coding
+prompts; reading, the median of its cold long prompts; several requests, all
+output tokens over the whole time, prompts included.
+
+- Writing depends on the text. On the M5 Max, Qwen4-35B-A3B edits a given file
+  at 657 tok/s, up to 713 in one answer, and Muse Glimmer 1.5 extracts JSON at
+  338, against 180 in 1.9.1. Prose is slower: 106 tok/s with Qwen4-35B-A3B on the
+  M5 Pro. So are chats with sampling and reasoning: about 200 and 100 tok/s with
+  the two models on the M5 Max.
+- `speed.py`'s long prompt repeats coding prompts. Text without repeats was read
+  about as fast: 2 to 5% slower at 7K and 30K tokens on the M5 Max, 8% faster at
+  30K on the M5 Pro.
+- Not every one of 64 requests runs at once on 36 GB: memory held about 18 of
+  Qwen4-35B-A3B's, and the others waited.
+- With 64 GB, or with 36 GB and less than 22 GiB of free disk, which shortens the
+  context, 1.9.1 already held all of Qwen4-35B-A3B's experts in memory. There
+  1.9.2 gains less on it, most of it while reading.
+
 ## Splash 1.0 launch benchmarks
 
 Measured for the Splash 1.0 release (September 2026) on an M5 Pro (16-core
@@ -25,7 +68,7 @@ which [GGUF against llama.cpp](#gguf-against-llamacpp) measures.
 Splash 1.0 led on every measure at every prompt length we tested, and the lead
 grew with load: 3.8× at four concurrent 32K requests on the 35B. The
 [launch post](https://inco.ai/blog/splash/) has the method and the full
-comparison against oMLX, Lily, uzu, and Ollama.
+comparison.
 
 For repeatable measurements on your Mac, see [local benchmarks](validate.md#local-benchmarks);
 to time other engines on it the same way, see
@@ -75,32 +118,34 @@ and 3,662 against 1,968 on the 35B on the M5 Pro, and at 245 against 193 and
 
 Measured on a 24 GB M6 (12-core GPU), with each model's DFlash2 draft:
 
-| Unsloth GGUF | Code decode | Advertised context limit |
+| Unsloth GGUF | Decode | Advertised context limit |
 | --- | ---: | ---: |
-| `Qwen3.8-27B-GGUF:UD-IQ3_XXS` | 43.5 tok/s | 53,241 tokens (81,913 with `--language-only`) |
+| `Qwen4-35B-A3B-GGUF:UD-Q4_K_M` | 57–72 tok/s | 1,048,576 tokens |
+| `Qwen3.8-27B-GGUF:UD-IQ3_XXS` | 43.5 tok/s | 65,521 tokens (94,193 with `--language-only`) |
 | `Qwen3.6-35B-A3B-GGUF:UD-Q2_K_XL` | 145 tok/s | 256K tokens |
-| `Inkling-2-Mini-GGUF:UD-IQ3_XXS` | 68–79 tok/s | 160,785 tokens (197,649 with `--language-only`) |
+| `Inkling-2-Mini-GGUF:UD-IQ3_XXS` | 68–79 tok/s | 189,265 tokens (230,225 with `--language-only`) |
 
-Inkling-2-Mini's row is four 256-token answers to a code prompt over two
-starts, with its vision tower loaded and its experts, 10.2 GiB, all in memory;
+Qwen4-35B-A3B, which the desktop app recommends from 24 GB Macs up, wrote 16
+answers of 256 tokens to short chats, and gave the first token of an 8K prompt
+after 3.1 to 3.8 s. Its routed experts, of which the M6 held half, and its
+11.5 GB PLE table stream from the SSD (`--expert-memory` and `--ple-memory`
+auto), so it decodes more slowly than on a Mac of 36 GB or more. The KV of long
+requests goes to the SSD too: with less than 22 GiB of free disk it advertises a
+shorter context, 155,633 tokens with 14 GiB, as in most of these runs. Beside
+the whole window a start holds 45% of the experts.
+
+The other rows decoded code. Inkling-2-Mini's is four 256-token answers over two
+starts, with its vision tower loaded and its experts, 10.0 GiB, all in memory;
 prose answers decoded at 53 to 59 tokens a second, and a 2,890-token prompt
 prefilled in 2.6 s.
 
-`Qwen4-35B-A3B-GGUF:UD-Q4_K_M`, the desktop app's recommended model from 24 GB
-Macs up, serves on them too: its routed experts and its 11.5 GB PLE table
-stream from the SSD (`--expert-memory` and `--ple-memory` auto), so it decodes
-more slowly than on a Mac of 36 GB or more.
-It has no row above, as it has not been measured on a 24 GB Mac; measured under
-a 24 GB Mac's memory budget on an M5 Max, it loaded and passed every check.
-
 The context column reports capacity, not the prompt length of the decode
 measurement. The SSD cache, on by default, sets its state staging aside within
-this memory: on the M6 it costs the 27B 4,096 tokens of advertised context,
-which `--max-cache-disk 0` gives back (57,337 tokens, 86,009 with
-`--language-only`). Coding agents need about 100K tokens (Claude Code's own
-prompt is about 33K, and at 64K it compacted repeatedly and stopped), so serve
-the 27B with `--language-only` for them; with `--disable-ane` and
-`--max-cache-disk 0` as well it advertises 102,393 tokens.
+this memory: without it (`--max-cache-disk 0`) the 27B with its vision tower
+advertises 4,096 tokens more. Coding agents need about 100K tokens (Claude
+Code's own prompt is about 33K, and at 64K it compacted repeatedly and stopped),
+so serve the 27B with `--language-only` for them; with `--disable-ane` as well
+it advertises 110,577 tokens.
 
 Splash grows into free memory only while macOS reports no memory pressure and
 its spare memory, the free, file-backed and purgeable pages and half of what
@@ -141,13 +186,17 @@ the SSD:
 
 | Unsloth GGUF | Experts held | Chat first token | Decode | Advertised context limit |
 | --- | ---: | ---: | ---: | ---: |
-| `Qwen4-35B-A3B-GGUF:UD-Q2_K_XL` | 14% | 1.8 s | 17–18 tok/s | 1,048,576 tokens |
+| `Qwen4-35B-A3B-GGUF:UD-Q2_K_XL` | 29–39% | 0.9–1.3 s | 31–42 tok/s | 1,048,576 tokens |
 | `Qwen3.6-35B-A3B-GGUF:UD-Q2_K_XL` | 45% | 0.9 s | 47–48 tok/s | 73,713 tokens |
 | `Inkling-2-Mini-GGUF:UD-Q2_K_XL` | 52% | 1.5–2.0 s | 24–32 tok/s | 66,385 tokens |
 
-Inkling-2-Mini's expert store grows from there toward its cap, 61% of the
-experts, as memory allows: to 55% during a first start's requests, and to 60%
-within a second of the next starts, which decoded at 28 to 32 tokens a second
+The rows of Qwen3.6-35B-A3B and Inkling-2-Mini, and what follows on them, are
+from an earlier build. A start now holds 54 and 59% of their experts, as the
+vision tower's memory holds experts too until a first image.
+
+Inkling-2-Mini's expert store grew from the table's 52% toward its cap, 61% of
+the experts, as memory allowed: to 55% during a first start's requests, and to
+60% within a second of the next starts, which decoded at 28 to 32 tokens a second
 against the first start's 24. A prompt of about 4,000 tokens had its first
 token after 6.8 s on Qwen3.6-35B-A3B and 13 to 14 s on Inkling-2-Mini. Of two
 requests at once, Qwen3.6-35B-A3B's second waited 11 s for memory macOS had to
@@ -159,11 +208,13 @@ it suggests UD-Q4_K_M.
 
 Qwen4-35B-A3B also streams its per-layer embedding table, of which 10.7 GiB
 stays on the SSD, and serves its whole window, a request's KV past 253,937
-tokens spilling to the SSD. A prompt of about 4,000 tokens had its first token
-after 8.4 s and then decoded at 15 tokens a second, and two requests at once
-ran together at 8 to 10 tokens a second each. Planning its expert store beside
-the whole window's floors rather than 64K tokens' costs it about 30% of its
-decode on 16 GB Macs: on an earlier build that sized the store for 64K tokens
-it held 23% of its experts and decoded at 25 tokens a second. On that build
-UD-Q4_K_M held 12% and decoded at 11 to 12 tokens a second, so the desktop app
-suggests UD-Q2_K_XL on 16 GB Macs and UD-Q4_K_M from 24 GB.
+tokens spilling to the SSD. As on 24 GB, that takes 22 GiB of free disk; its row
+was measured with 18, where it advertised 783,328. A prompt of 3,422 tokens had
+its first token after 6.8 s. Its expert store starts beside the floors of a
+request that fills the window, with a quarter of the experts, and grows into
+them while macOS has the memory to spare and neither requests nor cached
+conversations need it. Beside large programs, after a first image or once cached
+conversations fill that memory it holds fewer experts and decodes more slowly,
+down to about 20 tokens a second. UD-Q4_K_M starts there with 13% of its
+experts, so the desktop app suggests UD-Q2_K_XL on 16 GB Macs and UD-Q4_K_M from
+24 GB.

@@ -1,12 +1,5 @@
-"""The Inkling-2-Mini reference forward against slow float64 loops.
-
-Each mechanism is checked against a per-row float64 loop over random weights,
-and a small inkling2_loop GGUF written here (Q8_0, BF16, F32 and NVFP4 tensors
-with per-expert scales) against a float64 forward of transformers'
-Inkling2LoopTextModel, one token at a time, over the same values in the
-checkpoint's orientation: the GGUF gets them as llama.cpp's converter writes
-them, so that the reference's reading of each convention is tested too.
-"""
+"""The Inkling-2-Mini reference forward against float64 loops: each mechanism alone, and
+a small GGUF written as llama.cpp's converter writes it."""
 
 import contextlib
 import io
@@ -82,9 +75,8 @@ def ue4m3(byte):
 
 
 def nvfp4_values(data):
-    """llama.cpp's dequantize_row_nvfp4 over rows of block_nvfp4 bytes: per
-    block of 64, four UE4M3 scales, then 32 bytes whose low nibbles are the
-    first 8 of each 16 and high nibbles the last 8."""
+    """llama.cpp's dequantize_row_nvfp4: per 64, four UE4M3 scales, then 32 bytes, low
+    nibbles the first 8 of each 16."""
     blocks = data.reshape(-1, 36)
     out = np.zeros((len(blocks), 64))
     for b, block in enumerate(blocks):
@@ -145,9 +137,8 @@ class MechanismTest(unittest.TestCase):
         return (out + x) / math.sqrt(width + 1)
 
     def dynamic64(self, static, dynamic, x):
-        """Inkling2LoopDynamicShortConvolution: per backward distance, the
-        static tap plus the row's tap of the channel's head, over
-        sqrt(2 taps + 1)."""
+        """Per backward distance, the static tap plus the row's tap of the channel's
+        head, over sqrt(2 taps + 1)."""
         width, channels = static.shape
         group = channels // dynamic.shape[1]
         out = np.zeros_like(x, dtype=np.float64)
@@ -296,14 +287,8 @@ class MechanismTest(unittest.TestCase):
         self.assertTrue((np.abs(rounded.astype(np.float64) - x) <= unit / 2).all())
 
 
-# fp32 rounding through the 16 applications leaves the logits within 1.4e-4
-# of the float64 forward (median 8e-6) and a prompt in pieces within 1.8e-4 of
-# it at once, where a convention gotten wrong (dynamic taps unflipped, the
-# window one key wider) moves them by 1 to 17: the bound sits between.
+# Rounding moves the logits by under 2e-4, a convention gotten wrong by 1 to 17.
 LOGIT_TOLERANCE = 1e-3
-# The synthetic model: 8 layers in blocks of 2, the loop over layers 2-5 run
-# three times (16 applications), a window and a relative extent shorter than
-# the prompt and a log-scale floor inside it.
 LAYERS, HIDDEN, HEADS, KV_HEADS, HEAD_DIM = 8, 64, 4, 2, 16
 SLIDING = (True, True, False, True, True, False, True, False)
 BLOCK, LOOP_START, LOOP_END, PASSES, RANK = 2, 2, 6, 3, 8
@@ -519,9 +504,7 @@ class SyntheticModel:
 
 
 class Forward64:
-    """Inkling2LoopTextModel's forward in float64, one token at a time, over
-    a SyntheticModel's values: every application keeps its own keys and
-    values and its convolutions' past inputs."""
+    """Inkling2LoopTextModel's forward in float64, one token at a time."""
 
     def __init__(self, model: SyntheticModel):
         self.model = model
@@ -792,9 +775,7 @@ class SyntheticModelTest(unittest.TestCase):
         exact = self.forward(TOKENS).logits
         rounded = self.forward(TOKENS, rounding=reference.bf16).logits
         expected = Forward64(self.synthetic).logits(TOKENS)
-        # Measured: fp32 is within 8.3e-5 of float64, 1400 fp32 units (2^-24);
-        # bf16 rows move the logits by up to 7.5, 1900 bf16 units (2^-8). The
-        # model amplifies a unit of rounding alike in both: the ratio is 1.4.
+        # The model amplifies a unit of rounding alike in both.
         fp32_units = np.abs(exact - expected).max() / 2.0**-24
         bf16_units = np.abs(rounded - exact).max() / 2.0**-8
         self.assertTrue(0.3 < bf16_units / fp32_units < 3, (bf16_units, fp32_units))

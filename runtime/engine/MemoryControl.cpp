@@ -37,7 +37,7 @@ bool MemoryControl::run(MemoryPressure pressure) {
   static_cast<void>(backend_.refreshMemoryStats());
   const bool again = governor_.controlPass(now);
   static_cast<void>(backend_.refreshMemoryStats());
-  // Read after the pass, at the last sample of the host it took.
+  // After the pass, which may have made room.
   const std::string diagnostic =
       reporter_.update(loop_.resourceWaitSnapshot(), governor_.admits(ClaimClass::Growth));
   if (!diagnostic.empty())

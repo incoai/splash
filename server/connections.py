@@ -1,6 +1,4 @@
-"""HTTP ingress bounds: the connections the server serves at once and the
-threads that serve them, the requests and request body bytes it admits, and
-the closing of the connections it answers."""
+"""HTTP ingress bounds: connections, their threads, requests and body bytes."""
 
 import queue
 import re
@@ -13,9 +11,7 @@ import weakref
 from . import json_codec
 from .errors import APIError
 
-# The answer to a connection that gets no slot, or gives up its slot before
-# its request is read. With no request path, no API dialect is known: a
-# generic server error with its stable diagnostic code.
+# With no request path read, no API dialect is known: a generic server error.
 _CONNECTION_OVERLOADED_PAYLOAD = (
     b'{"error":{"type":"server_error","code":"frontend_overloaded",'
     b'"message":"HTTP connection capacity is exhausted"}}'
@@ -26,13 +22,9 @@ CONNECTION_OVERLOADED_RESPONSE = (
     b"Content-Length: %d\r\n\r\n%s"
     % (len(_CONNECTION_OVERLOADED_PAYLOAD), _CONNECTION_OVERLOADED_PAYLOAD)
 )
-# The most of a request's head a connection waits for without a thread: the
-# kernel holds it unread, in a receive buffer of 128 KiB on macOS unless
-# tuned, so its client never waits for room. A thread reads a longer head,
-# under http.server's own limits.
-HEAD_WAIT_BYTES = 64 * 1024
-# The last of a request line's three words when BaseHTTPRequestHandler reads
-# header lines after the line: an HTTP version it takes, below 2.0.
+# A UNIX socket's client can block with 6 KiB unread: a thread reads a longer head.
+HEAD_WAIT_BYTES = 4 * 1024
+# BaseHTTPRequestHandler reads header lines only after a version below 2.0.
 _HEADER_VERSION = re.compile(r"HTTP/([0-9]{1,10})\.([0-9]{1,10})")
 
 
@@ -65,23 +57,8 @@ class HttpAdmission:
             return {"active": self.active, "capacity": self.capacity}
 
 
-def refuse_connection(connection):
-    """Send CONNECTION_OVERLOADED_RESPONSE without waiting: the server has
-    read no request from the connection and written it no response, so the
-    response fits in its send buffer."""
-    try:
-        connection.send(CONNECTION_OVERLOADED_RESPONSE, socket.MSG_DONTWAIT)
-    except OSError:
-        pass
-
-
 def _ready(connection):
-    """Whether `connection` is ready for its thread, by what its client has
-    sent, looked at without being read: the head of its request, as
-    BaseHTTPRequestHandler reads it, has arrived (the request line and,
-    after one that names an HTTP version below 2.0, header lines up to an
-    empty one), or the client has closed, or has sent HEAD_WAIT_BYTES
-    without ending the head."""
+    """Whether a peek shows a whole request head, a closed client or HEAD_WAIT_BYTES."""
     try:
         sent = connection.recv(HEAD_WAIT_BYTES, socket.MSG_PEEK | socket.MSG_DONTWAIT)
     except BlockingIOError:
@@ -102,8 +79,7 @@ def _ready(connection):
 
 
 def _drain(connection):
-    """Read and drop what the client of `connection` has sent; False once it
-    has closed."""
+    """Drop what the client has sent; False once it has closed."""
     while True:
         try:
             if not connection.recv(65536, socket.MSG_DONTWAIT):
@@ -115,8 +91,7 @@ def _drain(connection):
 
 
 def _close_at_once(connection):
-    """Close `connection` without waiting on its client, what it has sent
-    read first: closed with input unread, the connection would be reset."""
+    """Drains first: closing with input unread would reset the connection."""
     _drain(connection)
     connection.close()
 
@@ -130,12 +105,7 @@ def _watch(events, descriptor, change):
 
 
 class Workers:
-    """`capacity` threads, started with the server, that serve connections
-    with `serve(connection, address)`, each reused from one connection to the
-    next. Starting a thread waits for it to run, and threads started while
-    a burst arrives hold off the accept loop until the kernel's queue of
-    connections overflows, which macOS resets: so none starts later, and
-    handing a connection over is a queue put."""
+    """All start with the server: starting threads in a burst stalls the accepts."""
 
     def __init__(self, capacity, serve):
         self.serve = serve
@@ -161,28 +131,9 @@ class Workers:
 
 
 class WaitingConnections:
-    """Connections that wait on their clients without a thread, all on one
-    thread: ones given a slot, until the heads of their requests arrive, and
-    answered ones, until their clients close.
+    """One thread holds connections awaiting a request head and answered ones, which
+    linger: closing with input unread resets them and can destroy the answer."""
 
-    One given a slot is looked at, left unread for its thread, as it is
-    handed over and on each arrival kqueue reports. Once _ready, it keeps its
-    slot (`slots.arrived`) and goes to `dispatch(connection, address)`; one
-    not ready by its accept deadline is closed without a response; one that
-    gives its slot away comes back here answered.
-
-    Closing a connection with request bytes unread resets it, which can
-    destroy the answer before the client reads it: a request refused unread,
-    or one sent after the answered one. An answered one is half-closed
-    instead, what its client still sends is dropped, and it is
-    closed once the client has closed or `linger` seconds after its answer.
-    At most `capacity` linger at once, a new one replacing the longest
-    lingering, whose client has had the longest to read its answer; at most
-    `capacity` more wait for this thread to take them; any beyond are closed
-    at once.
-    """
-
-    # The most events the thread takes at once.
     EVENTS = 64
 
     def __init__(self, slots, dispatch, capacity, linger):
@@ -191,13 +142,11 @@ class WaitingConnections:
         self.capacity = capacity
         self.linger = linger
         self.lock = threading.Lock()
-        # Connections the thread has yet to take: given a slot, as
-        # (connection, address, deadline), and answered, as (connection,
-        # deadline).
+        # (connection, address, deadline) given a slot, (connection, deadline) answered.
         self.given = []
         self.answered = []
         self.stopped = False
-        # A byte sent on the second end wakes the thread to take them.
+        # A byte on the second end wakes the thread.
         self.wakeup = socket.socketpair()
         for end in self.wakeup:
             end.setblocking(False)
@@ -207,24 +156,21 @@ class WaitingConnections:
         self.thread.start()
 
     def wait(self, connection, address, deadline):
-        """Hold `connection`, given a slot, until the head of its request
-        arrives, which is due by `deadline`."""
+        """`deadline` is when the request's head is due."""
         with self.lock:
             stopped = self.stopped
             if not stopped:
                 wake = self._queue(self.given, (connection, address, deadline))
         if stopped:
-            self.slots.expire(connection)
+            self.slots.release(connection)
             _close_at_once(connection)
         elif wake:
             self._wake()
 
     def close(self, connection):
-        """Close `connection`, answered, as the class does; one held for its
-        request stops waiting for it."""
+        """Half-close `connection`, answered, and let it linger."""
         try:
-            # What is read of it then must not wait: with a timeout, a socket
-            # waits for input before each read, MSG_DONTWAIT or not.
+            # With a timeout, a socket waits before each read, MSG_DONTWAIT or not.
             connection.settimeout(None)
             connection.shutdown(socket.SHUT_WR)
         except OSError:
@@ -240,8 +186,7 @@ class WaitingConnections:
             self._wake()
 
     def stop(self):
-        """Close every connection held, freeing the slots of those that wait
-        for their requests, and end the thread."""
+        """Close every connection held, freeing the slots of those that wait."""
         with self.lock:
             self.stopped = True
         self._wake()
@@ -250,8 +195,7 @@ class WaitingConnections:
             end.close()
 
     def _queue(self, items, item):
-        # Under the lock. Until the thread takes what it was woken for, it
-        # needs no other wakeup.
+        # Under the lock. Only the first item since the thread last took them wakes it.
         wake = not (self.given or self.answered)
         items.append(item)
         return wake
@@ -260,21 +204,14 @@ class WaitingConnections:
         try:
             self.wakeup[1].send(b"\0")
         except OSError:
-            # Wakeups the thread has yet to read fill its buffer, or it has
-            # stopped.
+            # The wakeup buffer is full, or the thread has stopped.
             pass
 
     def _run(self):
         events = select.kqueue()
         _watch(events, self.wakeup[0].fileno(), select.KQ_EV_ADD)
-        # Each connection held, by descriptor: ones given a slot, as
-        # [connection, address, deadline], and answered ones, as
-        # [connection, deadline]. Another thread closes a connection given a
-        # slot only once it has given its slot away, with `capacity` answered
-        # ones already waiting for this thread: what is read of it then
-        # fails, or comes from the connection its descriptor went to next,
-        # which is looked at when it is taken, and as its slot is gone it is
-        # dropped here, at the latest by its deadline.
+        # By descriptor. One that gave its slot away may be closed by another thread and
+        # its descriptor reused: `slots` drops it, at the latest by its deadline.
         waiting, lingering = {}, {}
         watch = select.KQ_EV_ADD | select.KQ_EV_CLEAR
         while True:
@@ -284,7 +221,7 @@ class WaitingConnections:
                 stopped = self.stopped
             if stopped:
                 for connection, *_ in (*waiting.values(), *given):
-                    if self.slots.expire(connection):
+                    if self.slots.release(connection):
                         _close_at_once(connection)
                 for connection, _ in (*lingering.values(), *answered):
                     _close_at_once(connection)
@@ -336,8 +273,7 @@ class WaitingConnections:
             for descriptor, (connection, _, deadline) in list(waiting.items()):
                 if deadline <= now:
                     del waiting[descriptor]
-                    # One whose slot is gone has given it away.
-                    if self.slots.expire(connection):
+                    if self.slots.release(connection):
                         _close_at_once(connection)
             for descriptor, (connection, deadline) in list(lingering.items()):
                 if deadline <= now:
@@ -345,10 +281,7 @@ class WaitingConnections:
                     _close_at_once(connection)
 
     def _serve(self, events, connection, address, watched=None):
-        """Hand `connection`, ready, to its thread with its slot, no longer
-        watching `watched`, its descriptor, if it was watched. One that has
-        given its slot away comes back answered, still watched, or has been
-        closed."""
+        """Dispatch a ready connection unless it has given its slot away."""
         if not self.slots.arrived(connection):
             return
         if watched is not None:
@@ -357,39 +290,16 @@ class WaitingConnections:
 
 
 class ConnectionSlots:
-    """The connections the server holds for requests, at most `capacity`.
+    """At most `capacity` connections, each served once its request's head arrives; the
+    longest awaiting its head or draining a refused upload gives way to a new one."""
 
-    A connection waits for its request without a thread, held by `waiting`,
-    until the head of its request has arrived; it then keeps its slot, and
-    one of `workers`, a thread per slot started with the server, serves it
-    with `serve(connection, address)`. No thread starts while connections
-    arrive, so they are taken before the kernel's queue overflows, and a
-    client that sends nothing, or part of a head, ties up no thread.
-
-    When no slot is free, one still awaiting its head, or draining an upload
-    refused unread, gives its slot to the new connection, the longest
-    waiting first, so stalled connections, however many and from however
-    many addresses, cannot keep others out; when every slot has a request
-    whose head has arrived (looked at yet or not), the new connection is
-    refused. One that gives way awaiting its request gets the 503 of a
-    refused connection, as its request may be on its way, and is closed as
-    one; one draining a refused upload, already answered, is shut down for
-    its thread to see the end of its input.
-
-    Each connection is closed once answered, refused or served, lingering
-    among at most `answered_capacity` for up to `linger` seconds
-    (WaitingConnections).
-    """
-
-    # What a connection with a slot is doing.
     WAITING = "waiting for its request"
     SERVING = "serving"
     DRAINING = "draining"
 
     def __init__(self, capacity, serve, answered_capacity, linger):
         self.capacity = capacity
-        # Each connection with a slot, mapped to what it is doing; those that
-        # wait on their client in the order they began to.
+        # Connection to state; those waiting on their client in the order they began.
         self.holders = {}
         self.lock = threading.Lock()
         self.idle = threading.Event()
@@ -400,13 +310,10 @@ class ConnectionSlots:
         )
 
     def admit(self, connection, address, deadline):
-        """Give `connection` a slot, to wait for its request, whose head is
-        due by `deadline`; False when every slot has a request whose head
-        has arrived."""
+        """False when every slot has a request whose head has arrived."""
         with self.lock:
             if len(self.holders) >= self.capacity:
-                # One still waiting whose head has arrived, which the waiting
-                # thread has yet to look at, keeps its slot.
+                # One whose head has arrived, not yet looked at, keeps its slot.
                 giving_way = next(
                     (
                         held
@@ -421,9 +328,7 @@ class ConnectionSlots:
                 if self.holders.pop(giving_way) == self.WAITING:
                     self.refuse(giving_way)
                 else:
-                    # Under the lock, which a connection's release takes
-                    # before the connection is closed, so the descriptor is
-                    # still its own.
+                    # Release takes the lock before a close: still its descriptor.
                     try:
                         giving_way.shutdown(socket.SHUT_RDWR)
                     except OSError:
@@ -434,56 +339,41 @@ class ConnectionSlots:
         return True
 
     def refuse(self, connection):
-        """Answer `connection`, which has no slot, with
-        CONNECTION_OVERLOADED_RESPONSE, and close it without reading its
-        request."""
-        refuse_connection(connection)
+        """Never waits: as the first response, the answer fits in the send buffer."""
+        try:
+            connection.send(CONNECTION_OVERLOADED_RESPONSE, socket.MSG_DONTWAIT)
+        except OSError:
+            pass
         self.waiting.close(connection)
 
     def arrived(self, connection):
-        """Keep the slot of `connection`, the head of whose request has
-        arrived, until it is released; False once it has given its slot
-        away."""
+        """Keep the slot until release; False once it has been given away."""
         with self.lock:
             if connection not in self.holders:
                 return False
             self.holders[connection] = self.SERVING
             return True
 
-    def expire(self, connection):
-        """Free the slot of `connection`, whose request's head is due, for the
-        caller to close it; False once it has given its slot away."""
-        with self.lock:
-            if self.holders.pop(connection, None) is None:
-                return False
-            if not self.holders:
-                self.idle.set()
-            return True
-
     def draining(self, connection):
-        """`connection`, answered, drains an upload refused unread: it waits
-        on its client again, last in line."""
+        """It drains a refused upload, so it waits on its client again, last in line."""
         with self.lock:
             if self.holders.pop(connection, None) is not None:
                 self.holders[connection] = self.DRAINING
 
     def release(self, connection):
-        """Give back the slot of `connection`, if it still has one, before
-        the connection is closed."""
+        """Free the slot, before the connection is closed; False once it was given away."""
         with self.lock:
-            self.holders.pop(connection, None)
+            held = self.holders.pop(connection, None) is not None
             if not self.holders:
                 self.idle.set()
+            return held
 
     def close(self, connection):
-        """Give back the slot of `connection`, served, and close it as an
-        answered one."""
         self.release(connection)
         self.waiting.close(connection)
 
     def stop(self):
-        """Close every connection held without a thread, and end each worker
-        once the connections handed to it are served."""
+        """Workers end once the connections handed to them are served."""
         self.waiting.stop()
         self.workers.stop()
 
@@ -496,14 +386,9 @@ class RequestBodyReservation:
     """Account input bytes until preparation and any retained input are released."""
 
     def __init__(self, admission, size):
-        if not admission.acquire(size):
-            raise APIError(
-                503,
-                "request body capacity is exhausted; retry shortly",
-                "frontend_overloaded",
-            )
         self.admission = admission
-        self.size = size
+        self.size = 0
+        self.grow(size)
 
     def release(self):
         self.admission.release(self.size)
@@ -513,22 +398,20 @@ class RequestBodyReservation:
         if not self.admission.acquire(size):
             raise APIError(
                 503,
-                "retained input capacity is exhausted; retry shortly",
+                "request body capacity is exhausted; retry shortly",
                 "frontend_overloaded",
             )
         self.size += size
 
     def _release_retained(self, provider_ref, shared):
-        # An image decode can outlive a cancelled job. Pass the shared
-        # charge to its provider only when that provider is still alive.
+        # A decode can outlive a cancelled job: a live provider takes the charge.
         if (owner := provider_ref()) is not None:
             self.size -= shared
             weakref.finalize(owner, self.admission.release, shared)
         self.release()
 
     def retain_for(self, job):
-        # Only the original image URLs can be shared between the API's
-        # retained input and the provider. Charge the rest independently.
+        # Only the original image URLs are shared with the provider.
         policy = job.tool_policy
         retained = (
             job.retained_input,
@@ -540,10 +423,9 @@ class RequestBodyReservation:
         retained = [value for value in retained if value]
         size = json_codec.encoded_size(retained) if retained else 0
         provider = job.pixel_provider
-        shared = sources = 0
-        if provider is not None:
-            shared = job.retained_image_bytes
-            sources = job.image_source_bytes - shared
+        # Both are zero without a provider.
+        shared = job.retained_image_bytes
+        sources = job.image_source_bytes - shared
         if size + sources > self.size:
             self.grow(size + sources - self.size)
         else:

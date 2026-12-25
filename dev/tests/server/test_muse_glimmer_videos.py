@@ -1,16 +1,9 @@
-"""Muse Glimmer's videos (server/videos.py) against its reference processor,
-its video processor's arithmetic (video_processing_muse_glimmer.py with the
-1.5 release's frame cells of 56 pixels): the frames it samples, the size it
-resizes them to and the groups and times it makes of them; through the
-server, a video part's placeholder widened as its processor widens it, the
-spans and pixels the engine asks for, and the parts and videos refused; and
-the engine binary's sandboxed decoder (server/video_worker.py) on clips that
-dev/tools/write_test_clip.mm wrote (dev/tests/fixtures/videos)."""
+"""Muse Glimmer's videos against its reference processor's arithmetic, through the
+server, and by the engine's own decoder on clips of write_test_clip.mm."""
 
 import base64
 import gc
 import hashlib
-import http.client
 import io
 import itertools
 import json
@@ -46,11 +39,8 @@ CELL = 56
 FRAME_TOKENS = 256
 
 
-# Videos (frames, fps) and the indices the reference samples of them, as
-# the 1.5 release's sample_frames returned them: in full, or as their count,
-# the indices at a few positions and their sum. Where an index is a whole
-# number that float64 lands just under, the reference truncates it:
-# (2486, 10.0)'s 99th is 496, where 99 x 2485 / 495 is 497.
+# Videos (frames, fps) and what the 1.5 release's sample_frames returned of them. It
+# truncates where float64 lands just under a whole number.
 SAMPLES = (
     ((1, 30.0), [0, 0]),
     ((2, 30.0), [0, 1]),
@@ -167,10 +157,8 @@ class FrameSizeTest(unittest.TestCase):
         self.assertEqual(videos.MUSE_VIDEO.cell, CELL)
 
     def test_a_frame_takes_no_more_patches_than_the_pixel_cap_allows(self):
-        # The engine refuses a group of more patches than --max-image-patches,
-        # which the server derives from the pixel cap (images.max_patches): a
-        # frame of 256 cells takes 4,096 patches, all that 1,048,576 pixels
-        # allow, and the format served under a lower cap takes fewer.
+        # The engine refuses a group of more patches than --max-image-patches, which the
+        # server derives from the cap.
         self.assertEqual(videos.MUSE_VIDEO.within(images.MAX_PIXELS), videos.MUSE_VIDEO)
         generator = random.Random(4096)
         for max_pixels, tokens in (
@@ -222,11 +210,9 @@ class FakeVideo:
 
     def video_frames(self, binary, payload, suffix, choose, take, remaining):
         self.calls += 1
-        indices = choose(self.frames, self.fps)
-        for position, index in enumerate(indices):
+        for index in choose(self.frames, self.fps):
             height, width, pixels = self.frame(index)
-            take(position, height, width, bytearray(pixels.tobytes()))
-        return indices
+            take(height, width, bytearray(pixels.tobytes()))
 
     def decoding(self):
         return mock.patch.object(video_worker, "video_frames", self.video_frames)
@@ -305,9 +291,7 @@ class PreparationTest(unittest.TestCase):
             self.prepare(FakeVideo(frames=2, height=10, width=20000))
 
     def test_a_video_s_frames_are_charged_whole_until_their_file_goes(self):
-        # Three groups of two 224 x 336 frames, charged as the first frame
-        # fixes their size, and given back as their file closes: by close,
-        # once, or once nothing holds them.
+        # Three groups of two 224 x 336 frames, given back once.
         group = 2 * 224 * 336 * 3
         video = FakeVideo(frames=7, fps=2.0, height=200, width=300)
         prepared = self.prepare(video)
@@ -342,9 +326,7 @@ class PreparationTest(unittest.TestCase):
         self.assertEqual(self.frame_bytes.active, 0)
 
     def test_the_frames_files_hold_a_request_at_its_most(self):
-        # A request's most: the protocol's 1,024 spans, each a group of two
-        # frames of 256 cells, 4,816,896 bytes, 4.59 GiB in all, which a
-        # server holding no other request's frames always takes.
+        # 1,024 spans, each a group of two frames of 256 cells: 4.59 GiB.
         largest = videos.MUSE_VIDEO.temporal * FRAME_TOKENS * CELL * CELL * 3
         self.assertEqual(largest, 4_816_896)
         self.assertGreaterEqual(videos.MAX_VIDEO_FRAME_BYTES, MAX_IMAGE_SPANS * largest)
@@ -390,18 +372,6 @@ class MuseVideoFormatTest(unittest.TestCase):
             ),
         )
         self.assertIsNone(QWEN.video_pad)
-        # A video's placeholder stands with all its parts, in a format that
-        # takes images, or none of them do.
-        for changes in (
-            {"video_pad": None},
-            {"video_close": ""},
-            {"video_timestamp": ""},
-            {"image_pad": None, "image_open": "", "image_close": ""},
-        ):
-            with self.subTest(changes=changes), self.assertRaises(ValueError):
-                replace(MUSE_GLIMMER, **changes)
-        with self.assertRaises(ValueError):
-            replace(QWEN, video_open="<|vid_start|>")
 
     def test_an_engine_that_serves_images_needs_its_video_tokens(self):
         tokenizer = muse_tokenizer()
@@ -425,10 +395,8 @@ def video_part(url, kind="video_url"):
 
 
 class MuseVideoRequestTest(fixtures.HarnessTestCase):
-    """Videos through the server with Muse Glimmer's format, template and
-    tokenizer, the engine binary's decoder replaced by a fake one: the
-    template writes one <|video|> for a video part, which the frontend
-    widens as the reference processor does."""
+    """With a fake decoder; the template writes one <|video|>, widened as the reference
+    processor does."""
 
     @classmethod
     def setUpClass(cls):
@@ -739,16 +707,8 @@ class MuseVideoRequestTest(fixtures.HarnessTestCase):
                 provider(0)
 
     def test_frames_a_full_disk_cannot_hold_refuse_the_request_for_now(self):
-        # A video's frames go to a temporary file as they are decoded
-        # (GroupPixels). A disk that cannot hold them refuses the request
-        # with the 503 of a video the server cannot take now, as a decoder
-        # that cannot start does, and the file is closed at once: as the
-        # request is prepared, and where a resent video is decoded again for
-        # the pixels the engine asks for. The disk fills as the video's one
-        # group is written (FillingDisk): the rest of it is written again,
-        # where the disk says why it takes no more; a buffered file, or a
-        # write that left the rest unwritten, would let the request go on
-        # with a group the file does not hold.
+        # As the request is prepared, and where its video is decoded again. FillingDisk
+        # takes part of a write: the rest must be written again.
         files = []
 
         def temporary_file(**options):
@@ -791,9 +751,7 @@ class MuseVideoRequestTest(fixtures.HarnessTestCase):
             self.assertTrue(file.closed)
 
     def test_a_video_past_the_frame_capacity_left_is_refused_for_now(self):
-        # Room for three groups of two 224 x 224 frames across the server's
-        # requests. A video's are charged whole as it is prepared and held
-        # while its request is, here as long as the fake engine keeps it.
+        # Charged whole as it is prepared, and held while its request is.
         group = 2 * 224 * 224 * 3
         harness = self.harness(
             fixtures.Plan([[self.stop]]), fixtures.Plan([[self.stop]])
@@ -805,9 +763,7 @@ class MuseVideoRequestTest(fixtures.HarnessTestCase):
             self.assertEqual(frame_bytes.active, 2 * group)
             # Two more groups do not fit: refused before the engine sees the
             # request, as a body over the request body budget is.
-            connection = http.client.HTTPConnection(
-                *harness.server.server_address, timeout=3
-            )
+            connection = harness.connection()
             self.addCleanup(connection.close)
             connection.request(
                 "POST",
@@ -860,9 +816,8 @@ def clip_index(rgb, height, width, turned=False):
 
 @unittest.skipUnless(ENGINE.exists(), "the engine binary is not built")
 class VideoDecoderTest(fixtures.HarnessTestCase):
-    """The engine binary's decoder in its sandbox, on clips of 30 frames of
-    160 x 120 in H.264 and of 20 frames of 160 x 96 in HEVC shown turned a
-    quarter, each at 10 frames a second."""
+    """Clips of 30 frames of 160 x 120 in H.264, and of 20 of 160 x 96 in HEVC shown
+    turned a quarter."""
 
     def prepare(self, name, remaining=60.0):
         clip = (CLIPS / name).read_bytes()

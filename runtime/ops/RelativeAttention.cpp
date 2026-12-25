@@ -6,10 +6,8 @@
 
 #include <algorithm>
 #include <cmath>
-#include <limits>
 #include <stdexcept>
 #include <string>
-#include <utility>
 #include <vector>
 
 namespace splash::ops {
@@ -18,7 +16,7 @@ namespace {
 
 constexpr uint32_t kStates = SPLASH_RELATIVE_ATTENTION_STATES;
 static_assert(SPLASH_RELATIVE_ATTENTION_PARTS(kNarrowLaneRows) == 1, "a lane of the narrow cap's rows is one part");
-// The grid's threads: a simdgroup per 32 of a head's dimensions.
+// A simdgroup per 32 of a head's dimensions.
 constexpr metal::DispatchSize kPartThreads{RelativeAttention::kHeadDimension, 1, 1};
 constexpr uint32_t kStepPages = SPLASH_RELATIVE_ATTENTION_STEP_PAGES;
 
@@ -26,7 +24,6 @@ void requireLayout(kv::Layout layout) {
   if (!RelativeAttention::stores(layout)) throw std::invalid_argument("no relative attention kernel for layout");
 }
 
-// A layout's KV path commit kernel.
 std::string commitKernel(kv::Layout layout) { return "relative_attention_" + kernelFormat(layout) + "_commit"; }
 
 } // namespace
@@ -82,13 +79,13 @@ RelativeAttentionPlan RelativeAttention::plan(std::span<const kv::ChunkedPrefill
                                               StepKind step, std::optional<uint32_t> splits) {
   requireLayout(layout);
   static_cast<void>(commandRows(sequences, layout));
+  requireCores(calibration);
   if (variant.windowTokens && variant.windowTokens != kWindowTokens)
     throw std::invalid_argument("no relative attention kernel for the variant: a full layer attends its whole "
                                 "history, a sliding layer its window");
   if (splits && (!*splits || *splits > SPLASH_RELATIVE_ATTENTION_SPLITS))
     throw std::invalid_argument("relative attention takes 1 to 32 splits");
   const bool decode = step == StepKind::Decode;
-  // A decode step's lanes share the step's lane cap, and so their parts.
   if (decode)
     for (const kv::ChunkedPrefillParams &chunk : sequences)
       if (chunk.chunk_tokens != sequences.front().chunk_tokens || chunk.chunk_tokens > SPLASH_TARGET_VERIFY_ROWS)
@@ -105,13 +102,12 @@ RelativeAttentionPlan RelativeAttention::plan(std::span<const kv::ChunkedPrefill
   const uint32_t int8FromPages = int8Activations == Int8Activations::On && layout.format == kv::Format::Int8
                                      ? calibration.int8QueriesFromPages
                                      : kNever;
-  // relative_attention.metal compiles INT8 queries in the quads layout alone.
+  // INT8 queries are compiled in the quads layout alone.
   if (int8FromPages != kNever && calibration.matmulLanes != MatmulLanes::Quads)
     throw std::invalid_argument("no relative attention kernel scores INT8 queries in this family's matmul lanes");
   if (!decode && !splits)
     plan.passPages_ = calibration.chunkPassBytes / (2 * kv::kPageTokens * layout.dataBytesPerTokenHead());
-  // The pages every part of the sequences reads, of which each takes its share
-  // of the GPU (chunkSplits): a prompt chunk's sequences', or a step's lanes'.
+  // What every part of all sequences reads, of which each takes its share of the GPU (chunkSplits).
   uint64_t work = 0, reads = 0;
   for (uint32_t s = 0; s < plan.sequenceCount_; ++s) work += pages[s] * kKvHeads * plan.parts(plan.sequences_[s]);
   for (uint32_t s = 0; s < plan.sequenceCount_; ++s) {
@@ -119,18 +115,15 @@ RelativeAttentionPlan RelativeAttention::plan(std::span<const kv::ChunkedPrefill
     if (!splits) {
       const ChunkPartCosts &part = calibration.relativePart;
       const uint32_t groups = kKvHeads * plan.parts(sequence);
-      // As many as the workspace holds the partials of, each of a step's pages
-      // at least.
+      // As many as the workspace holds the partials of, each of a step's pages at least.
       const auto most = static_cast<uint32_t>(std::clamp<uint64_t>(
           std::min<uint64_t>(slots / groups, (pages[s] + kStepPages - 1) / kStepPages), 1,
           SPLASH_RELATIVE_ATTENTION_SPLITS));
       const ChunkRuns runs = chunkRuns(part, calibration.cores, kHeadDimension, groups, pages[s], plan.passPages_);
-      // Each part's last split combines it, where a dense chunk's sequences take
-      // a reduce each: chunkSplits counts one for a sequence's parts, or for as
-      // many of all the sequences' as the GPU has cores.
+      // Each part's last split combines it, where chunkSplits counts one reduce for a sequence's parts, or for as many
+      // of all the sequences' as the GPU has cores.
       const uint64_t combined = std::max<uint64_t>(
           groups, std::min<uint64_t>((work + pages[s] - 1) / pages[s], calibration.cores));
-      // A sequence that reads its history in passes takes one split of it.
       sequence.passes = runs.passes;
       sequence.splits = runs.passes > 1 ? 1
                                         : chunkSplits(part, calibration.cores, kHeadDimension, combined, pages[s], work,
@@ -149,7 +142,6 @@ RelativeAttentionPlan RelativeAttention::plan(std::span<const kv::ChunkedPrefill
   for (uint32_t s = 0; s < plan.sequenceCount_; ++s) {
     const uint32_t threadgroups = plan.threadgroups(plan.sequences_[s]);
     if (threadgroups > slots) throw std::invalid_argument("the attention workspace holds no sequence's splits");
-    // A sequence that does not fit the last dispatch starts the next.
     if (!plan.dispatchCount_ || plan.dispatches_[plan.dispatchCount_ - 1].slots + threadgroups > slots)
       plan.dispatches_[plan.dispatchCount_++] = {.first = s};
     RelativeAttentionPlan::Dispatch &dispatch = plan.dispatches_[plan.dispatchCount_ - 1];
@@ -173,7 +165,6 @@ void RelativeAttention::addStore(metal::CommandGraph &graph, const RelativeAtten
   kv::AttentionParams params{.sequences = static_cast<uint32_t>(sequences.size()),
                              .first_sequence = 0,
                              .rows = rows.rows,
-                             .tiles = 0,
                              .trees = 0,
                              .last_rows = 0,
                              .kv = layer,
@@ -181,7 +172,7 @@ void RelativeAttention::addStore(metal::CommandGraph &graph, const RelativeAtten
                              .tile_sequence = {}};
   for (size_t s = 0; s < sequences.size(); ++s) params.sequence[s] = sequenceRows(sequences[s], command, s, 0);
   graph.add("relative_attention_" + kernelFormat(layout) + "_store", {layerRows.keys, layerRows.values, rows.layout},
-            params, {kKvHeads, (command.mostRows + kv::kPageTokens - 1) / kv::kPageTokens, sequences.size()},
+            params, {kKvHeads, kv::pagesOf(command.mostRows), sequences.size()},
             {2 * kHeadDimension, 1, 1});
   graph.addresses(pageTables);
 }
@@ -193,8 +184,7 @@ PreparedInput RelativeAttention::addAttention(metal::CommandGraph &graph, const 
                                               std::span<const kv::ChunkedPrefillParams> sequences,
                                               const LaneTable &pageTables, std::span<const AttentionHistory> histories,
                                               const AttentionRows &rows, const AttentionOutputRows &output) {
-  // No target attends a chunk's last rows alone through it (QwenTarget's
-  // paged attention does).
+  // No target attends a chunk's last rows alone through it.
   if (output.output != AttentionOutput::Every)
     throw std::invalid_argument("relative attention writes every row, not each sequence's last row alone");
   const bool decode = plan.step == StepKind::Decode, table = output.input != LinearInput::Plain;
@@ -227,8 +217,7 @@ PreparedInput RelativeAttention::addAttention(metal::CommandGraph &graph, const 
   requireBytes(workspace.partials, needed.partialsBytes, "attention partials");
   requireBytes(workspace.statistics, needed.statisticsBytes, "attention statistics");
   requireBytes(workspace.counters, kCountersBytes, "attention counters");
-  // Without tree rows the kernel binds another buffer of the dispatch for
-  // them, of which it reads nothing, as a prompt chunk's of K and V rows.
+  // What the kernel does not read is bound to another buffer of the dispatch.
   const metal::BufferList bindings{layerRows.projection,
                                    decode ? layerRows.keys : layerRows.projection,
                                    decode ? layerRows.values : layerRows.projection,
@@ -250,7 +239,6 @@ PreparedInput RelativeAttention::addAttention(metal::CommandGraph &graph, const 
       SplashRelativeAttentionParams params{.attention = {.sequences = 0,
                                                          .first_sequence = first,
                                                          .rows = rows.rows,
-                                                         .tiles = 0,
                                                          .trees = rows.tree ? 1U : 0U,
                                                          .last_rows = 0,
                                                          .kv = layer,
@@ -271,10 +259,9 @@ PreparedInput RelativeAttention::addAttention(metal::CommandGraph &graph, const 
         params.passes[d] = static_cast<uint8_t>(planned[next].passes);
         most = std::max(most, planned[next].passes);
         entry.first_slot = slots;
-        const uint32_t tiles = plan.threadgroups(planned[next]) / kKvHeads;
-        placeTiles(attention, d, attention.tiles, tiles);
-        attention.tiles += tiles;
-        slots += tiles * kKvHeads;
+        const uint32_t threadgroups = plan.threadgroups(planned[next]);
+        placeTiles(attention, d, slots / kKvHeads, threadgroups / kKvHeads);
+        slots += threadgroups;
       }
       for (; params.pass < most; ++params.pass) {
         graph.add(plan.pipeline(), metal::BufferList(bindings), params, {slots, 1, 1}, kPartThreads);

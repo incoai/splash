@@ -1,6 +1,5 @@
-// Integration scenarios: the native loop and its engine on the fakes, at a
-// Mac's fitted timing profile and memory. CPU only; every input is fixed, so
-// a run repeats itself exactly.
+// Integration scenarios: the native loop and its engine on the fakes, at a Mac's fitted timing profile and memory. CPU
+// only; a run repeats itself exactly.
 
 #include "EngineHarness.hpp"
 #include "FakeElasticPool.hpp"
@@ -57,9 +56,8 @@ struct Store final {
 struct Machine final {
   const char *name = "";
   const test::TimingProfile *profile = nullptr;
-  // The governor's limit, the reserves it leaves untracked, and what the
-  // runtime holds beside the KV, the states and the store: fixed_runtime_bytes
-  // less those reserves and the store at its cap.
+  // The governor's limit, the reserves it leaves untracked, and what the runtime holds beside the KV, the states and
+  // the store.
   uint64_t limitBytes = 0, untrackedBytes = 0, fixedBytes = 0;
   // The Mac's memory, what other applications held at the run's first sample
   // (physical less allocated less spare), and the host reserves.
@@ -76,10 +74,8 @@ struct Machine final {
   uint32_t commandRows = model::ExecutionLimits::prefillTokenBudget;
 };
 
-// Flash-Next Q2_0 on the Studio (36 GB) at --max-memory 18G. Round the
-// reported cap of 6679 slots to whole chunks. A spill-capable plan gives
-// each lane all of lane_state_bytes and keeps the store at its cap
-// (expertFloorShare).
+// Flash-Next Q2_0 on the Studio (36 GB) at --max-memory 18G: the reported cap of 6679 slots in whole chunks, all of it
+// the store's floor (StreamedMemoryPlan::expertFloorShare).
 const Machine kStudio18G{
     .name = "studio-18g",
     .profile = &test::kStudio18GFlashNextQ2,
@@ -115,9 +111,8 @@ const Machine kStudio18GLegacy = [] {
   return machine;
 }();
 
-// Qwen3.6-35B-A3B at --max-memory 18G on the Studio, streaming its experts
-// without HiSparse: no Index pages, no Spill, the store's floor 10 of its 12
-// chunks (0.85 of the cap, whole chunks).
+// Qwen3.6-35B-A3B at --max-memory 18G on the Studio, streaming its experts: no Index pages, no Spill, the store's floor
+// 10 of its 12 chunks.
 const Machine k35BStudio18G{
     .name = "studio-18g-35b",
     .profile = &test::k35BStudio18G,
@@ -163,10 +158,8 @@ protocol::RequestFrame frame(uint64_t id, std::vector<uint32_t> tokens, uint32_t
   return result;
 }
 
-// Three workers' prompts: `first` tokens first and `step` more a round, the
-// workers a few tokens apart; every fourth round resends the previous
-// conversation and 8 tokens more. Output: `output` tokens. By default 59,043,
-// 12,200 and 1504, whole commands.
+// Three workers' prompts: `first` tokens first and `step` more a round, the workers a few tokens apart; every fourth
+// round resends the previous conversation and 8 tokens more.
 struct ChurnPrompts final {
   uint32_t first = 59'043, step = 12'200;
   std::array<int32_t, 3> offsets{-23, 11, 0};
@@ -178,10 +171,7 @@ struct ChurnPrompts final {
 
 // --- A loop on the fakes at a machine's memory ----------------------------------------------------------------
 
-// The native loop (LoopFixture) at `machine`'s memory and profile: FakeMemory
-// holding the fixed runtime, the governor at the machine's limit and host,
-// the store as a FakeElasticPool, the KV tier and spill plan, and the
-// accounts and pools a start books.
+// The native loop (LoopFixture) at `machine`'s memory and profile, with the accounts and pools a start books.
 struct Serving final {
   explicit Serving(const Machine &machine, std::vector<test::HostEvent> script = {})
       : machine(machine),
@@ -288,8 +278,7 @@ struct Serving final {
               at(machine) + "request " + std::to_string(id) + " did not finish its output");
     require(fixture.governor->ledger().claims().empty(), at(machine) + "a memory claim survived the requests");
   }
-  // Requests are in flight, yet no command has run for a resource wait since
-  // `since` or the last command's end, and no claim waits that the engine
+  // No command has run for a resource wait since `since` or the last command's end, and no claim waits that the engine
   // would still fail in time.
   [[nodiscard]] bool stalled(double since) const {
     since = std::max(since, lastCommandEnd);
@@ -299,8 +288,7 @@ struct Serving final {
     const engine::MemoryClaimsSnapshot claims = memory().claims;
     return !claims.waiting || claims.oldestMilliseconds > engine::kResourceWaitTimeoutMilliseconds;
   }
-  // Ticks until done(), observing each step, failing with `what` once the
-  // clock passes `until` or the loop stalls.
+  // Ticks until done(), observing each step, failing with `what` once the clock passes `until` or the loop stalls.
   void run(const std::function<bool()> &done, const std::function<void()> &observe, std::string_view what,
            std::optional<double> until = std::nullopt) {
     const double since = fixture.monotonic;
@@ -315,8 +303,7 @@ struct Serving final {
     require(done(), at(machine) + std::string(what) + " at " + std::to_string(fixture.monotonic / 1000.0) + " s" +
                         holders());
   }
-  // What FakeMemory holds by holder, and the requests' phases, for a
-  // failure's message.
+  // What FakeMemory holds by holder, and the requests' phases, for a failure's message.
   [[nodiscard]] std::string holders() const {
     std::string result = " (MiB held:";
     for (const char *holder : {"runtime", "experts", "kv", "states", "spilled_reads", "weights"})
@@ -405,8 +392,7 @@ struct Churn final {
   std::vector<uint64_t> finished;
 };
 
-// One decode command of `decoders` lanes at the experts' `share`,
-// `spillLanes` of them reading spilled K/V.
+// One decode command of `decoders` lanes at the experts' `share`, `spillLanes` of them reading spilled K/V.
 double decodeCommand(const test::TimingProfile &profile, uint32_t decoders, double share, uint32_t spillLanes) {
   return test::decodeTimes(profile, decoders, decoders * model::ExecutionLimits::draftQueryRows, share, spillLanes)
       .wallMilliseconds;
@@ -436,8 +422,7 @@ std::vector<test::HostEvent> hostEpisode(const Machine &machine) {
           {kRelease, machine.otherBytes, engine::MemoryPressure::Normal}};
 }
 
-// A 15-minute churn of `prompts` through a host episode short of critical
-// pressure.
+// A 15-minute churn of `prompts` through a host episode short of critical pressure.
 ChurnEpisode churnThroughAHostEpisode(const ChurnPrompts &prompts) {
   const Machine &machine = kStudio18GLegacy;
   constexpr double episodeEnd = kRelease + 60'000.0;
@@ -459,15 +444,8 @@ ChurnEpisode churnThroughAHostEpisode(const ChurnPrompts &prompts) {
       direction = moved;
       last = current;
     }
-    // Two numbers. Asserted: the hold, a claim's room held for memory on its
-    // way back, which the resource wait limit bounds at 30 s. Recorded, not
-    // asserted: the wait /status reports (claims.oldest_ms), any request's
-    // wait for memory. A request that waited is served in arrival order
-    // behind the work sent before it (ClaimRank::queued), as long as that
-    // work runs, and the limit restarts while it progresses: a start the
-    // host refused waited 33.7 s. The serving benchmark's G9 reports it and
-    // bounds at 30 s only the part with nothing ahead making progress
-    // (admission.stalled_wait_ms).
+    // Asserted: the hold, a claim's room held for memory on its way back, which the resource wait limit bounds.
+    // Recorded alone: any request's wait for memory, whose limit restarts while the work ahead of it progresses.
     for (const auto &[_, claim] : serving.fixture.governor->ledger().claims())
       if (claim.waiting)
         oldestClaim = std::max(oldestClaim, now - 1000.0 * claim.waitingSinceSeconds);
@@ -529,37 +507,15 @@ void churnsKeepTheirBounds(std::span<const ChurnPrompts> workloads) {
        "workload by workload: " + waits + " ms");
 }
 
-// A 15-minute churn through a host episode short of critical pressure keeps
-// the store, turning it at most once a host level, with bounded gaps and
-// waits, in a workload where a lane converts to Spill owing its copies
-// (testChurnKeepsItsBoundsWhereLanesConvert): the cheapest of four under
-// ThreadSanitizer, which runs this scenario alone of the churn's, 115 s
-// against 117 for the churn's own workload.
+// A 15-minute churn through a host episode short of critical pressure turns the store at most once a host level, with
+// bounded gaps and waits, in a workload where a lane converts to Spill owing its copies.
 void testChurnKeepsTheStoreThroughAHostEpisode() {
   constexpr ChurnPrompts kWorkload{.first = 56'043};
   churnsKeepTheirBounds(std::span(&kWorkload, 1));
 }
 
-// The same churn in its own workload, which converts no lane, and in each
-// workload around it where 1.6.1 broke the decode gap bound as a lane
-// converted to Spill, the decision at the memory wall the bound guards there:
-// of the 45 of rounds of 10,700 to 13,700 tokens and the 40 of first prompts
-// of 53,043 to 65,043, both with outputs of 904 to 2,404, a lane converts in
-// 19 and 1.6.1 broke the bound in 12, at up to 1,069 ms against 838: in the 7
-// here whose lane's history had its copies, as the lane sat out the command
-// it converted in, and in 5 owing them, the 4 here and the one above, as the
-// next pass ran before the copies landed. The other 7 take the same two paths
-// within the bound and are left out, 36 s of this scenario's 98.
-// What the bound guards here now is the wait of the prefill's next unit for a
-// decoder whose memory lands (Scheduler::waitsUntil): without it the 5 owing
-// their copies break the bound again, at 1,063 to 1,069 ms. The wait covers
-// the 7 whose history had its copies too: they pass, at the same longest
-// gaps, without the conversion's release of its landed pages
-// (Engine::EngineVictims::take), by which the lane runs in the command it
-// converts for. That release is engine's to guard
-// (testAConversionWithCopiesRunsInTheCommandItConvertsFor), as the wait's end
-// with its lanes and its time is (testAUnitsWaitEndsWithItsLanes,
-// testAUnitsWaitRunsOutWithoutACommand).
+// The same churn in its own workload, which converts no lane, and in workloads where a lane converts to Spill: the
+// prefill's next unit waits for a decoder whose memory lands (Scheduler::waitsUntil), or its gap would break the bound.
 void testChurnKeepsItsBoundsWhereLanesConvert() {
   constexpr std::array<ChurnPrompts, 12> kWorkloads{{{},
                                                      {.step = 11'200, .output = 1504},
@@ -576,11 +532,12 @@ void testChurnKeepsItsBoundsWhereLanesConvert() {
   churnsKeepTheirBounds(kWorkloads);
 }
 
-// With full states and no reclaimable expert chunk, a decoder can yield
-// during this churn. Its gap includes suspension and replay. Record that
-// gap separately from the bound for uninterrupted decoding above.
+// With full states and no reclaimable expert chunk a decoder can yield during this churn. Its gap includes suspension
+// and replay, so it is recorded apart from the bound for uninterrupted decoding.
 void testSpillChurnResumesSuspendedLanes() {
-  const Machine &machine = kStudio18G;
+  Machine machine = kStudio18G;
+  machine.name = "studio-18g-640m";
+  machine.limitBytes -= 640ULL << 20;
   constexpr ChurnPrompts prompts{.step = 13'200, .output = 1904};
   Serving serving(machine, hostEpisode(machine));
   Churn churn(serving, {2, 0, 1}, prompts);
@@ -607,9 +564,8 @@ void testSpillChurnResumesSuspendedLanes() {
        std::to_string(serving.fixture.loop.metricsSnapshot().decodeGap.maximumMilliseconds) + " ms");
 }
 
-// The engine harness running `profile`'s commands on its clock, a pass a
-// layer, the first token at the prompt's end; with `memory`, under a
-// governor over FakeMemory.
+// The engine harness running `profile`'s commands on its clock, a pass a layer, the first token at the prompt's end;
+// with `memory`, under a governor over FakeMemory.
 struct TimedHarness final {
   explicit TimedHarness(const test::TimingProfile &profile, std::optional<test::FakeMemory::Config> memory = {})
       : harness({.pages = 8192,
@@ -645,13 +601,8 @@ struct TimedHarness final {
   std::map<uint64_t, double> submitted;
 };
 
-// The 27B's 64K prompt beside two decoders: G holds some 120 of its rows
-// (kDense27B: 132 ms a command, 2.97 ms a row), so every unit holds the
-// floor's 512 (Scheduler::kFloorRows) and takes at most a tenth past what
-// those take where it starts, 1.66 s at the prompt's start and 2.64 s at its
-// end; a decoder's gap holds one unit and a decode command, so no more than
-// those bounds; and the prompt slows by what its 128 units pay of the
-// profile's 132 ms a command: it prefills a twentieth slower than alone.
+// A 64K prompt beside two decoders: every unit holds the floor's rows within a tenth of their time, a decoder's gap
+// holds one unit and a decode command, and the prompt slows by its units' fixed parts alone.
 constexpr double kLongPromptSlowdown = 1.06;
 void testLongPromptBesideTwoDecoders() {
   const test::TimingProfile &profile = test::kDense27B;
@@ -704,33 +655,19 @@ void testLongPromptBesideTwoDecoders() {
 
 // --- The serving benchmark's load scenario -------------------------------------------------------------------
 
-// The scenario's mixed traffic (dev/benchmarks/serving/clients.py), by a
-// client's index: agents whose sessions of 32 turns each send the
-// conversation so far, replies included, and some 1,005 tokens more, after a
-// 1,280-token guide every agent shares and 44 tokens of their own; chats of
-// four turns, some 290 tokens and then 286 more a turn; and 16K cold prompts,
-// 256 tokens out. A client sends its next request an exponential wait of
-// half a second on average after its last ended, the first ones spread over
-// 10 s, until the level's time is up, and finishes the one in flight. The 5%
-// of requests a client gives up on are left out.
+// The traffic of dev/benchmarks/serving/clients.py, by a client's index: agents of 32 turns, chats of four and 16K cold
+// prompts, each request sent an exponential wait after the last ended.
 enum class LoadRole : uint8_t { Agent, Chat, Cold, Short, Burst };
 constexpr std::array kLoadMix{LoadRole::Agent, LoadRole::Chat, LoadRole::Cold, LoadRole::Agent, LoadRole::Chat};
-// Beside it speed.py's traffic: clients that send its 16 coding prompts in
-// turn, at once and then each as its last one ends, every prompt new to the
-// cache. A prompt's tokens and its reply's mean, at most 512, at 64 clients
-// on the 48 GB M5 Pro (2026-12-16). Their first requests, which lanes that
-// all start together keep waiting whatever the order, count apart (Burst).
+// speed.py's traffic: clients that send its 16 coding prompts in turn, each as its last one ends, every prompt new to
+// the cache. Their first requests, which all start together, count apart (Burst).
 constexpr std::array kShortMix{LoadRole::Short};
 constexpr std::array<std::pair<uint32_t, uint32_t>, 16> kShortPrompts{
     {{203, 482}, {168, 279}, {86, 261},  {141, 389}, {252, 462}, {168, 505}, {326, 511}, {333, 452},
      {208, 341}, {104, 503}, {321, 400}, {154, 370}, {260, 445}, {215, 447}, {166, 430}, {322, 496}}};
 
-// A Mac of the load scenario's 1.8.2 baseline (2026-12-15) on its fakes, or of
-// the short prompts' run: its profile, the rows a command in passes holds,
-// what its model's turns took there: the tokens a lane's decode command
-// committed (output over lane commands at eight clients) and an agent's and a
-// chat's mean reply; the lanes the server ran (--max-concurrent-requests); and
-// its clients' traffic.
+// A Mac of the load scenario on its fakes: its profile, the rows a command in passes holds, the tokens a lane's decode
+// command committed there, an agent's and a chat's mean reply, the server's lanes and its clients' traffic.
 struct LoadMac final {
   const char *name = "";
   const test::TimingProfile *profile = nullptr;
@@ -757,18 +694,12 @@ const std::array<LoadMac, 5> kLoadMacs{{
      .lanes = 24},
 }};
 
-// Token arrivals of a stream this close are one event, as the benchmark
-// counts its gaps.
+// Token arrivals of a stream this close are one event, as the benchmark counts its gaps.
 constexpr double kEventMilliseconds = 8.65;
 // A level's cache holds every conversation and cold prompt it sends.
 constexpr uint32_t kLoadPages = 32'768;
 
-// What a level measured: each role's first tokens from their sends, each
-// request's time per output token after its first, the gaps between a
-// stream's token events, the time to its last token, the output, the prefill
-// commands' rows and time and the cold prompts' of them, those below the
-// Neural Engine split's least rows that did not end their leader's prompt, the
-// decode commands' time, and the scheduler's counts.
+// What a level measured, by role where it is a list of times.
 struct LoadLevel final {
   std::array<std::vector<double>, 5> firstTokens;
   std::vector<double> perToken, gaps;
@@ -799,8 +730,7 @@ double mean(const std::vector<double> &values) {
   return values.empty() ? 0.0 : std::accumulate(values.begin(), values.end(), 0.0) / double(values.size());
 }
 
-// The first-token and per-token times of a level's report: the p50, p95, p99,
-// the longest and the mean of `values`.
+// The first-token and per-token times of a level's report: the p50, p95, p99, the longest and the mean of `values`.
 std::string spread(const std::vector<double> &values, double unit) {
   std::string result;
   for (const double q : {0.5, 0.95, 0.99, 1.0})
@@ -808,10 +738,8 @@ std::string spread(const std::vector<double> &values, double unit) {
   return result + std::to_string(mean(values) / unit);
 }
 
-// `clients` clients of `mac`'s traffic for `milliseconds`, `seed` their
-// random waits' and the first of the short prompts they send. Where memory
-// holds only `held` of the server's lanes, a start past them is refused it
-// until one ends.
+// `clients` clients of `mac`'s traffic for `milliseconds`. Where memory holds only `held` of the server's lanes, a
+// start past them is refused it until one ends.
 LoadLevel replayLoad(const LoadMac &mac, uint32_t clients, uint32_t held, uint32_t seed, double milliseconds) {
   test::EngineHarness harness({.pages = kLoadPages,
                                .engine = {.maxContext = 262'144},
@@ -834,8 +762,7 @@ LoadLevel replayLoad(const LoadMac &mac, uint32_t clients, uint32_t held, uint32
   struct Client final {
     LoadRole role = LoadRole::Agent;
     std::mt19937 random;
-    // The session's turn, the conversation its next turn sends on, and the
-    // prompt of the request in flight.
+    // The session's turn, the conversation its next turn sends on, and the prompt of the request in flight.
     uint32_t turn = 0;
     std::vector<uint32_t> conversation, sent;
     std::optional<uint64_t> waiting;
@@ -942,10 +869,8 @@ LoadLevel replayLoad(const LoadMac &mac, uint32_t clients, uint32_t held, uint32
   return result;
 }
 
-// A level's numbers: each role's first tokens in seconds and the requests'
-// times per output token in ms (spread), the event gaps' p99 and longest in
-// ms, output tokens a second over the time clients sent in and to the last
-// token, and the cold prompts' and the overdue long prompts' share of prefill.
+// A level's numbers: first tokens in seconds, times per output token and event gaps in ms, output tokens a second, and
+// the cold and the overdue long prompts' share of prefill.
 std::string numbers(const LoadLevel &level, double milliseconds) {
   std::string result;
   const char *roles[] = {"agent", "chat", "cold", "short", "burst"};
@@ -970,29 +895,8 @@ std::string numbers(const LoadLevel &level, double milliseconds) {
          std::to_string(level.decodeMilliseconds / 1000.0) + " s";
 }
 
-// The load scenario on a Mac's fakes: each cause's contended units take G and
-// a tenth at their p99, or on the 48 GB Mac, whose Neural Engine split takes
-// commands from 517 rows, every prefill command holds that many rows but one
-// that ends its leader's prompt, and no more of the others than the engine cut
-// at the state a waiting request starts from or whose capture it refused
-// (captureCuts), counted, not each matched to its cut; a lane's decode gap
-// holds one unit and a decode command; and the units overdue long prompts led
-// take at most the long-prompt share of prefill time and one unit. 64
-// clients' short prompts, where memory holds kHeldLanes of the 64 lanes, wait
-// for a lane, not for prefill: their order shares the wait out and does not
-// change its mean, what arrival order would have each wait. Past their first
-// requests their first tokens come at a p99 of at most the time after which
-// a passed-over prompt is overdue and kMeanWaits of that mean. Four clients on
-// the 48 GB Mac at 24 lanes, two agents, a chat and long prompts, give the chat
-// 95% of its first tokens within kChatMilliseconds, as 1.8.2 did on the Mac
-// within 5.8 s: a long prompt leads a chat only once as many times its own
-// prefill kept it waiting as a batch has other lanes (Scheduler::overdueAfter);
-// led after a few units of G they came within 7.1 s. By default four clients
-// for five minutes on the 48 GB Mac, at eight lanes and at 24, and the M6, and
-// the short prompts; SPLASH_SIM_LOAD replays other levels for the benchmark's
-// 15 minutes, as Mac:clients, or Mac:clients:lanes where memory holds fewer
-// than the server's, and a comma between them (48g:8, m6:16, 48g-qwen4:64:54),
-// and notes each; SPLASH_SIM_LOAD_SEED seeds the clients' waits.
+// The load scenario's bounds on units, gaps, shares and first tokens. SPLASH_SIM_LOAD replays other levels, as
+// Mac:clients[:lanes] with commas between them, and SPLASH_SIM_LOAD_SEED seeds the clients' waits.
 constexpr uint32_t kHeldLanes = 54;
 constexpr double kMeanWaits = 2.25, kChatMilliseconds = 6'000.0;
 void testALoadMixBoundsItsUnits() {
@@ -1046,10 +950,11 @@ void testALoadMixBoundsItsUnits() {
                 " prefill commands below the split's least rows did not end their leader's prompt, past the " +
                 std::to_string(level.captureCuts) + " cut at a state");
     // A lane's gap holds a contended unit and a decode command of any width.
-    double contended = 0.0, decode = 0.0;
-    for (const engine::UnitCause cause :
-         {engine::UnitCause::Cut, engine::UnitCause::Floor, engine::UnitCause::Rest, engine::UnitCause::GroupPass})
-      contended = std::max(contended, of(cause).maximumMilliseconds);
+    const model::LatencyStats &beside = level.scheduler.contendedPrefill;
+    require(mac->profile->splitRows || beside.p99Milliseconds <= engine::Scheduler::kWholeRest * gap,
+            name + ": contended units took " + std::to_string(beside.p99Milliseconds) + " ms at their p99");
+    const double contended = beside.maximumMilliseconds;
+    double decode = 0.0;
     for (uint32_t width = 1; width <= std::min(clients, held); ++width)
       decode = std::max(decode, decodeCommand(*mac->profile, width, 1.0, 0));
     require(level.longestGap <= contended + decode + 1e-6,
@@ -1071,15 +976,8 @@ void testALoadMixBoundsItsUnits() {
   }
 }
 
-// Steady attended traffic: a Foreground lane decodes without end and a
-// Foreground prompt of 1,024 tokens, 32 of output, arrives every 8 s. Beside
-// it a Normal and a Background request of 1,024-token prompts, which strict
-// priority never started with lanes free, make progress at least every 10 s
-// and 20 s (Scheduler::promoteStarved) and two commands: the one under way as
-// a span ends, whole where it runs in passes with the decodes between them,
-// and the first of its own. What each promotion costs the Foreground work,
-// its decode and its prompts' first tokens against the same traffic alone, is
-// noted.
+// A Foreground lane decodes without end and a Foreground prompt arrives every 8 s. Beside it a Normal and a Background
+// request progress at least every 10 s and 20 s and two commands. What that costs the Foreground work is noted.
 struct Attended final {
   size_t foregroundTokens = 0;
   // The longest command, a command in passes from its first pass to its last.
@@ -1141,8 +1039,7 @@ Attended attendedTraffic(const test::TimingProfile &profile, bool starved, doubl
   for (uint64_t id = 10; id < next; ++id)
     if (const std::optional<double> ttft = served.ttft(id))
       result.longestFirstToken = std::max(result.longestFirstToken, *ttft);
-  // Keep dispatch counts to distinguish a request that never ran from
-  // one whose work was repeatedly discarded.
+  // Keep dispatch counts to distinguish a request that never ran from one whose work was repeatedly discarded.
   double commandStart = 0.0, commandEnd = 0.0;
   for (const test::EngineHarness::Command &command : harness.commands()) {
     const double end = command.startMilliseconds + command.wallMilliseconds;
@@ -1191,9 +1088,8 @@ void testStarvedRequestsProgressBesideAttendedTraffic() {
   }
 }
 
-// Three Normal decoders leave a Background prompt one lane. Once it
-// starts at Normal, another Normal start should wait through its passes
-// as it would with a free lane. A real memory refusal still takes it.
+// Three Normal decoders leave a promoted Background prompt one lane: another Normal start waits through its passes, but
+// a real memory refusal still takes it.
 void testLanePressureWhileAPromotedCommandRuns() {
   enum class Cause { Lane, Memory, Cancel };
   for (const Cause cause : {Cause::Lane, Cause::Memory, Cause::Cancel}) {
@@ -1234,9 +1130,8 @@ void testLanePressureWhileAPromotedCommandRuns() {
   }
 }
 
-// Three decoders leave one lane for a long prompt. Foreground turns
-// arrive during its passes. Each must answer, and the long prompt must
-// finish beside the decoders once the arrivals stop.
+// Three decoders leave one lane for a long prompt. Foreground turns that arrive during its passes each answer, and the
+// long prompt finishes once they stop.
 void testInterruptedPrefillRecoversWithAllLanesBusy() {
   TimedHarness served(test::kM6FlashNextQ2);
   auto &h = served.harness;
@@ -1271,9 +1166,8 @@ void testInterruptedPrefillRecoversWithAllLanesBusy() {
   h.runUntilIdle();
 }
 
-// A suspended decoder loses all checkpoints, ages to Foreground, then
-// begins rebuilding 64K tokens. A new Foreground start may wait for
-// that command but must not wait for a second group of old rows.
+// A suspended decoder loses all checkpoints, ages to Foreground, then rebuilds 64K tokens. A new Foreground start may
+// wait for one command of old rows but not for a second.
 void testPromotionDoesNotProtectAnEntireReplay() {
   using Priority = engine::RequestPriority;
   TimedHarness served(test::kM6FlashNextQ2);
@@ -1348,9 +1242,8 @@ std::vector<std::optional<uint64_t>> resumeBlocks(Serving &serving,
   return result;
 }
 
-// A second lane's state no longer fits beside a 60K prompt. The other
-// two requests wait while their predecessors decode, then use the freed
-// memory in turn. Resend the first prompt after both have displaced it.
+// A second lane's state no longer fits beside a 60K prompt: the others wait in turn, then the first prompt, displaced
+// by both, comes again.
 void testLongBurstQueuesThenRestoresTheOldestPrompt() {
   const Machine &machine = k35BStudio18G;
   Serving serving(machine);
@@ -1384,11 +1277,8 @@ void testLongBurstQueuesThenRestoresTheOldestPrompt() {
        std::to_string(cached) + " tokens on resend");
 }
 
-// The 35B (store floor 0.85 of its cap) after a burst of a 40K and two 60K prompts that took a store chunk: the
-// chunk comes back no sooner than a quiet period after the burst took it and within a minute of the
-// last request's end, from cache that frees now (copied or dead cache, and the one state the idle
-// staging buffer writes): no demotion starts for it, the newest conversation's resume point stays in
-// RAM, and the copies written ahead while idle stay within the chunk.
+// After a burst that took a store chunk, the chunk comes back between a quiet period and a minute, from cache that
+// frees now: no demotion starts for it, and the newest conversation's resume point stays in RAM.
 void testRegrowthAfterABurstTakesOnlyCacheThatFreesNow() {
   const Machine &machine = k35BStudio18G;
   Serving serving(machine);
@@ -1423,10 +1313,8 @@ void testRegrowthAfterABurstTakesOnlyCacheThatFreesNow() {
        " s after " + std::to_string(copiedBytes / double(1 << 20)) + " MiB of copies while idle");
 }
 
-// Critical pressure after the same burst, macOS's level sampled every half second for 6 s: each settled
-// second takes about the margin, cache that frees now before the store's chunk above its floor, never
-// the store below its floor, and the newest resume point stays in RAM while older cache covers the
-// margin.
+// Critical pressure after the same burst: each settled second takes about the margin, cache that frees now before the
+// store's chunk above its floor, and the newest resume point stays in RAM while older cache covers it.
 void testCriticalTakesTheMarginASecondAndKeepsTheResumePoint() {
   const Machine &machine = k35BStudio18G;
   constexpr double critical = 44'000.0, normal = 50'000.0;
@@ -1479,10 +1367,8 @@ void testCriticalTakesTheMarginASecondAndKeepsTheResumePoint() {
   note(at(machine) + "critical passes took" + taken);
 }
 
-// A younger short prompt, as a resend's uncached rows, starts beside a
-// running prefill that leads an older, longer prompt refused memory: the
-// refusal holds back only the starts the scheduler wants after it, and the
-// refused prompt's claim holds no room while the scheduler does not want it.
+// A younger short prompt starts beside a prefill that leads an older, longer prompt refused memory, whose claim holds
+// no room while the scheduler does not want it.
 void testAResendStartsBesideARefusedLongerPrompt() {
   test::LandingUnit landing{1ULL << 30};
   TimedHarness served(test::kDense27B, test::FakeMemory::Config{});
@@ -1536,15 +1422,8 @@ void testAResendStartsBesideARefusedLongerPrompt() {
        std::to_string(*served.ttft(1) / 1000.0) + " s");
 }
 
-// The 35B on the Studio: eight closed-loop workers resend their ~8.6K-token
-// conversations, cached but for their last rows, while a 38,133-token prompt
-// nothing caches waits. Each command that serves the resends runs a few
-// hundred rows, yet the cold prompt waits behind prefill commands that serve
-// later arrivals only until they and the decode before each took, for each of a
-// full batch's other lanes, what its own prompt takes to prefill in commands
-// of a chunk, each with its fixed part, within the fifth its cost line may
-// misprice that by, and then behind at most one of each other lane's as it
-// waits for one to free, which it takes and leads.
+// Eight closed-loop workers resend cached conversations while a cold prompt waits: behind commands that serve later
+// arrivals only until those took overdueAfter() from it, and then behind at most one of each other lane's.
 void testAColdPromptStartsOnceOverdueAmidCachedResends() {
   constexpr uint32_t kWorkers = 8, kOutput = 64, kOtherLanes = model::ExecutionLimits::defaultLanes - 1;
   constexpr uint32_t kColdRows = 38'133, kCommandRows = model::ExecutionLimits::prefillTokenBudget;
@@ -1569,8 +1448,7 @@ void testAColdPromptStartsOnceOverdueAmidCachedResends() {
     inFlight[worker] = id;
     ++rounds[worker];
   };
-  // Runs the workers, each sending its next turn as its last one ends, until
-  // `until`.
+  // Runs the workers, each sending its next turn as its last one ends, until `until`.
   const auto work = [&](const std::function<bool()> &until, std::string_view what) {
     const auto ended = [&](uint32_t worker) { return harness.events.usage.contains(inFlight[worker]); };
     while (!until()) {
@@ -1589,9 +1467,8 @@ void testAColdPromptStartsOnceOverdueAmidCachedResends() {
   const size_t from = harness.commands().size();
   const double arrived = harness.now();
   served.submit(cold, prompt(cold, kColdRows), kTokensPerCommand);
-  // From its arrival to its first prefill command, the time of the commands'
-  // passes that served later arrivals and the decode before each, and those of
-  // the commands that began once that time made it overdue.
+  // From its arrival to its first prefill command: the time of the passes that served later arrivals and the decode
+  // before each, and those of the commands that began once it was overdue.
   double took = 0.0, decoded = 0.0;
   uint32_t late = 0, cachedResends = 0;
   size_t seen = from;
@@ -1628,11 +1505,8 @@ void testAColdPromptStartsOnceOverdueAmidCachedResends() {
        " of them begun once it was overdue");
 }
 
-// Two 16K cold prompts beside two clients whose 1,500-token prompts each
-// follow the client's last reply of 43 tokens, on the 48 GB Mac's fakes: to
-// both cold prompts' first tokens, the units overdue long prompts led take
-// together at most the long-prompt share of the prefill time and a unit, not a
-// share each, and the older answers first.
+// Two cold prompts beside two clients' short prompts: to their first tokens the units they led overdue take together at
+// most the long-prompt share and a unit, and the older answers first.
 void testTwoColdPromptsShareTheLongPromptShare() {
   TimedHarness served(test::k48G27B);
   test::EngineHarness &harness = served.harness;
@@ -1651,10 +1525,8 @@ void testTwoColdPromptsShareTheLongPromptShare() {
         return served.ttft(1) && served.ttft(2);
       },
       "the cold prompts did not answer");
-  // The prefill time and its longest command, the time of the commands a cold
-  // prompt led while long, more than a chunk short of its end, and a client's
-  // prompt waited for its first token, and the time /status counts overdue
-  // long prompts took from the long-prompt share.
+  // The prefill time and its longest command, the time of the commands a cold prompt led while long and a client's
+  // prompt waited, and the time /status counts as taken from the long-prompt share.
   double prefill = 0.0, longest = 0.0, ahead = 0.0, taken = 0.0;
   std::map<uint64_t, uint32_t> done;
   for (const test::EngineHarness::Command &command : harness.commands()) {
@@ -1688,19 +1560,8 @@ void testTwoColdPromptsShareTheLongPromptShare() {
        std::to_string(100.0 * taken / prefill) + "% taken from the long-prompt share");
 }
 
-// Guard: random schedules of four requests on the Studio at 1 GiB less than 18G: prompts of 80K to 110K tokens, which
-// memory holds only in part, as a conversation tree (each of the later three, in half the cases, an earlier one's
-// conversation up to a random page of it and 2,000 to 20,000 tokens of its own), outputs of 64 to 1,504 tokens, each
-// priority, arrivals within 2 s, and three seconds of macOS's critical pressure between the first minute and the
-// third; then a short Normal turn on the first conversation's opening pages, 10 to 60 s after it arrived, which
-// placement may start Resident on a Spill lane's prefix. Spill lanes keep their pages Full, so the lanes' growth and
-// reads, the starts and the host's critical passes release the pages whose copies landed, between commands. Nothing
-// breaks an engine rule (std::logic_error), the cache's invariants hold after every step, no claim's count of what it
-// takes covered its need where its takes then did not (MemoryLedger::CountChecks), no lane yields outside the
-// critical pressure and the 5 s after it where none yields at twice the limit but one a promotion runs beside a higher
-// priority or one of its priority it ranks above (Scheduler::promoteStarved), and each request ends as it does where
-// the limit and the host hold every request, at twice the limit: with the same output and finish reason (the fake
-// model's tokens do not depend on the K/V it reads). SPLASH_SIM_RELEASE_SEEDS runs more seeds than the four.
+// Random conversation trees that memory holds only in part, with a spell of critical pressure: no rule or invariant
+// breaks, and each request ends as it does at twice the limit. SPLASH_SIM_RELEASE_SEEDS sets the seeds.
 void testRandomSchedulesWithReleasesEndAsWithoutThem() {
   Machine tight = kStudio18GLegacy;
   tight.name = "studio-17g";
@@ -1709,7 +1570,9 @@ void testRandomSchedulesWithReleasesEndAsWithoutThem() {
   ample.name = "studio-ample";
   ample.limitBytes *= 2;
   ample.hostBytes *= 2;
-  uint64_t releases = 0, promotedTotal = 0, tightReplayed = 0, ampleReplayed = 0;
+  uint64_t releases = 0;
+  // At the tight limit and at twice it: the yields outside the critical pressure, and the tokens replayed.
+  std::array<uint64_t, 2> yielded{}, replayed{};
   const char *seeds = std::getenv("SPLASH_SIM_RELEASE_SEEDS");
   const uint32_t count = seeds ? static_cast<uint32_t>(std::stoul(seeds)) : 4;
   for (uint32_t seed = 1; seed <= count; ++seed) {
@@ -1754,34 +1617,33 @@ void testRandomSchedulesWithReleasesEndAsWithoutThem() {
     const std::vector<test::HostEvent> script{
         {critical, tight.otherBytes, engine::MemoryPressure::Critical},
         {critical + 3'000.0, tight.otherBytes, engine::MemoryPressure::Normal}};
-    // A run's yields outside the critical pressure and the 5 s after it, the calm ones and those of promoted
-    // lanes or lanes of their priority, and the tokens it replayed after yields (resource_replay_tokens).
-    size_t calmYields = 0, promotedYields = 0;
-    uint64_t replayed = 0;
     const auto run = [&](const Machine &machine) {
       Serving serving(machine, &machine == &tight ? script : std::vector<test::HostEvent>{});
       size_t next = 0, yields = 0;
-      calmYields = promotedYields = 0;
       const auto observe = [&] {
         if (!serving.fixture.loop.commandInFlight())
           serving.fixture.cache.checkInvariants();
         const std::vector<uint64_t> &suspended = serving.fixture.executor.suspendedIds;
         if (suspended.size() != yields && (serving.now() < critical || serving.now() > critical + 8'000.0)) {
-          // A request promoted to run beside a higher priority (Scheduler::promoteStarved) holds memory that,
-          // as memory runs short, it or a lane of its own priority it ranks above yields as that priority
-          // (Engine::laneToYield): a yield is calm unless a lane of its priority, it or one in service, is
-          // promoted.
           const std::vector<engine::ActiveRequestSnapshot> requests =
               serving.fixture.loop.statusSnapshot().activeRequests;
           for (size_t index = yields; index < suspended.size(); ++index) {
             const auto lane = std::ranges::find(requests, suspended[index], &engine::ActiveRequestSnapshot::id);
-            const auto promoted = [&](const engine::ActiveRequestSnapshot &other) {
+            // What it yields to: a start (Engine::preemptBelow), a lane (Engine::laneToYield) or a promotion.
+            const auto takes = [&](const engine::ActiveRequestSnapshot &other) {
+              const bool serves = other.phase == engine::Phase::Prefill || other.phase == engine::Phase::Decode ||
+                                  other.phase == engine::Phase::WaitingMask;
+              if (other.priority < lane->priority)
+                return serves || other.phase == engine::Phase::WaitingResources;
               return other.priority == lane->priority && other.scheduledPriority < other.priority &&
-                     (other.id == lane->id || other.phase == engine::Phase::Prefill ||
-                      other.phase == engine::Phase::Decode || other.phase == engine::Phase::WaitingMask);
+                     (serves || other.id == lane->id);
             };
-            ++(lane != requests.end() && std::ranges::any_of(requests, promoted) ? promotedYields : calmYields);
+            require(lane != requests.end() && std::ranges::any_of(requests, takes),
+                    at(machine) + "seed " + std::to_string(seed) + ": lane " + std::to_string(suspended[index]) +
+                        " yielded outside the critical pressure to no higher priority and no promotion" +
+                        serving.holders());
           }
+          yielded[&machine != &tight] += suspended.size() - yields;
         }
         yields = suspended.size();
       };
@@ -1802,25 +1664,18 @@ void testRandomSchedulesWithReleasesEndAsWithoutThem() {
               at(machine) + "seed " + std::to_string(seed) + ": " + std::to_string(checks.overcountedRuns) + " of " +
                   std::to_string(checks.coveredRuns) + " claims whose count covered their need took less");
       releases += serving.fixture.cache.spillSnapshot().releases;
-      replayed = serving.fixture.loop.statusSnapshot().resourceReplayTokens;
+      replayed[&machine != &tight] += serving.fixture.loop.statusSnapshot().resourceReplayTokens;
       return serving.endings;
     };
     const auto ends = run(tight);
-    const size_t tightYields = calmYields;
-    promotedTotal += promotedYields;
-    tightReplayed += replayed;
     require(ends == run(ample), "seed " + std::to_string(seed) +
                                     ": a request ended otherwise than where the limit and the host hold them all");
-    require(calmYields != 0 || tightYields == 0,
-            "seed " + std::to_string(seed) + ": " + std::to_string(tightYields) +
-                " lanes yielded at the tight limit outside the critical pressure, none at twice the limit");
-    ampleReplayed += replayed;
   }
   require(releases != 0, "no schedule released a lane's pages");
   note("random schedules with " + std::to_string(releases) + " releases ended as where nothing was short; at the " +
-       "tight limit " + std::to_string(promotedTotal) + " yields of promoted lanes or lanes of their priority " +
-       "outside the critical pressure, and " + std::to_string(tightReplayed) + " tokens replayed after yields " +
-       "against " + std::to_string(ampleReplayed) + " at twice the limit");
+       "tight limit " + std::to_string(yielded[0]) + " yields outside the critical pressure and " +
+       std::to_string(replayed[0]) + " tokens replayed after yields, against " + std::to_string(yielded[1]) + " and " +
+       std::to_string(replayed[1]) + " at twice the limit");
 }
 
 } // namespace

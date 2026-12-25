@@ -1,6 +1,5 @@
 #pragma clang fp reassociate(off)
-// Contraction is spelled (fma): left to the compiler it differed between
-// kernels of the same sums on Apple11, whose rows then differed by a last bit.
+// Contraction is spelled (fma): the compiler's differs between kernels of the same sums on Apple11.
 #pragma clang fp contract(off)
 #include "metal/abi/KernelABI.h"
 #include "metal/abi/MessageGate.h"
@@ -12,26 +11,13 @@
 
 using namespace metal;
 
-// The message gates (metal/abi/MessageGate.h) on simdgroup float 8x8 MMA, of
-// F32 or BF16 weights (the _f32 and _bf16 instances): every weight on Apple9,
-// F32 ones everywhere, and BF16 ones on Apple10 and Apple11 below the rows the
-// accelerators' form takes them from (MessageGateCalibration::matrixFromRows,
-// message_gate_matrix.metal). Operands are exact, bf16 values widened. A
-// step's MMA j multiplies inputs 8 i + j over its index i, so that a lane's
-// operands are whole runs of 8: lane (fm, fn) (sgmatrix::lane_map) reads a
-// row's inputs [8 fn, 8 fn + 16) and a weights' row's [8 fm, 8 fm + 8), and
-// holds row fm's columns fn and fn + 1 of the 8x8 destination. A tile is one
-// fragment of 8 rows or two. What a lane holds of them across a barrier are
-// named fields of functions always inlined, not arrays, which are memory that
-// shader validation has been seen to lose.
+// The message gates (metal/abi/MessageGate.h) on simdgroup float 8x8 MMA. A step's MMA j multiplies inputs 8 i + j.
+// What a lane holds across a barrier are named fields, not arrays, which shader validation has lost.
 #define GATE_INLINE __attribute__((always_inline)) inline
 constant constexpr uint kDownThreads = 32 * (MESSAGE_GATE_RANK / 8);
-// The inputs a step of the down projection multiplies, two steps a part, and a
-// staged row of them, padded by 8 so that the rows of a fragment start in
-// other banks.
+// Inputs per step of the down projection; a staged row is padded by 8 so that a fragment's rows start in other banks.
 constant constexpr uint kStep = 64, kPartSteps = MESSAGE_GATE_PART_INPUTS / kStep, kStageStride = kStep + 8;
 
-// Eight consecutive values widened to fp32, as two quads.
 struct GateEight {
   float4 low, high;
   GATE_INLINE float operator[](uint i) const thread { return i < 4 ? low[i] : high[i - 4]; }
@@ -45,8 +31,6 @@ GATE_INLINE GateEight gate_eight(threadgroup const bfloat *values) {
   return {float4(quads[0]), float4(quads[1])};
 }
 
-// What a tile keeps of each of its fragments, and `run(f, its)` for each that
-// holds a live row.
 template <class Each> struct GateFragments {
   Each first, second;
   template <class Run> GATE_INLINE void each(uint rows, uint live, Run run) thread {
@@ -55,13 +39,8 @@ template <class Each> struct GateFragments {
   }
 };
 
-// The rank values of a tile of 16 rows of a gate: simdgroup s rank values
-// [8 s, 8 s + 8) against the rows' normalized inputs, x's and then the
-// message's, which the threads stage a step ahead in threadgroup memory, two
-// steps' stages alternating. A part's even and odd MMAs accumulate apart; a
-// split's parts are added in order and its sum goes to `sums`
-// [split][gate][row][rank]. Grid: (gates, tiles, splits), the gates of a tile
-// beside one another, which read its rows together.
+// A tile's rank values, into `sums` [split][gate][row][rank]: simdgroup s computes [8 s, 8 s + 8), and the threads
+// stage the inputs a step ahead, two stages alternating. Grid: (gates, tiles, splits).
 struct GateSums {
   float2 even, odd, total;
 };
@@ -79,7 +58,7 @@ kernel void message_gate_down(device const float *x [[buffer(0)]], device const 
   if (g >= p.gates || first >= p.rows || group.z >= p.splits) return;
   const uint live = min(Rows, p.rows - first);
   const sgmatrix::Lane l = sgmatrix::lane_map(lane);
-  // The thread's run of a step's inputs, where it has one: row tid / 8's from 8 (tid % 8).
+  // Row tid / 8's inputs from 8 (tid % 8).
   const bool stages_run = tid < Rows * kStep / 8;
   const uint r = tid / 8, k = 8 * (tid % 8), row = first + min(r, live - 1);
   const MessageGateScales scales = message_gate_scales(rows, row, p, g);
@@ -137,11 +116,8 @@ kernel void message_gate_down(device const float *x [[buffer(0)]], device const 
   });
 }
 
-// A lane's row of a fragment: its place, its message's coefficients, where its
-// 16 rank values lie, its sums of the forget and the gain projection, and the
-// squares of its gated values of a piece of its columns. A row past the call's
-// is its last. The rank values are read again for each product: held, they and
-// a worker's values took more than a thread's registers.
+// A lane's row of a fragment, a row past the call's being its last. The rank values are read again for each product:
+// held, they overflow a thread's registers.
 struct GateRow {
   uint row;
   float2 coefficients;
@@ -164,10 +140,7 @@ GATE_INLINE GateFragments<GateRow> gate_rows(device const MessageGateRow *rows,
   return fragments;
 }
 
-// The bindings of a gate the apply reads, and its block of 8 columns from
-// `column` of each fragment: the forget and gain MMAs, and
-// `value(f, its, gated)` of the lane's two gated values, whose squares the row
-// adds up.
+// `value(f, its, gated)` takes the lane's two gated values of each fragment.
 template <typename Weight> struct GateApply {
   device const float *x;
   device const bfloat *states;
@@ -183,8 +156,6 @@ template <typename Weight> struct GateApply {
       of.forgets = 0.0f;
       of.gains = 0.0f;
     });
-    // The products of a row's rank values by the lane's weights of columns `at`
-    // and at + 1, a projection after the other, four of the eight MMAs a part.
 #pragma unroll
     for (uint part = 0; part < 4; ++part) {
       const uint from = part % 2 * 4;
@@ -209,8 +180,6 @@ template <typename Weight> struct GateApply {
       value(f, of, v);
     });
   }
-  // Each row's squares of piece `piece`, the four lanes' that share it, to
-  // `to(row of the tile, piece)`, and from zero again.
   template <class To>
   GATE_INLINE void piece(thread GateFragments<GateRow> &fragments, uint tile_rows, uint live, uint piece,
                          sgmatrix::Lane l, To to) const thread {
@@ -225,7 +194,6 @@ template <typename Weight> struct GateApply {
 };
 constant constexpr uint kPieceBlocks = MESSAGE_GATE_PIECE_COLUMNS / 8;
 
-// The bindings both forms of the apply begin with.
 #define MESSAGE_GATE_APPLY_BINDINGS                                                                                  \
   device const float *x [[buffer(0)]], device const bfloat *states [[buffer(1)]],                                    \
       device const MessageGateRow *rows [[buffer(2)]], device const float *sums [[buffer(3)]],                       \
@@ -236,11 +204,8 @@ constant constexpr uint kPieceBlocks = MESSAGE_GATE_PIECE_COLUMNS / 8;
       device const float *norm2 [[buffer(12)]], device bfloat *output0 [[buffer(13)]],                               \
       device bfloat *output1 [[buffer(14)]], device bfloat *output2 [[buffer(15)]]
 
-// A tile of 16 rows of a gate in one threadgroup, a simdgroup
-// MESSAGE_GATE_WORKER_COLUMNS columns, a block of 8 after another, whose gated
-// values stay in registers across the barrier that gathers the rows' squares:
-// a lane's two columns of each fragment a block, named fields. Grid: (gates,
-// tiles).
+// A tile of 16 rows in one threadgroup, whose gated values stay in registers across the barrier that gathers the rows'
+// squares. Grid: (gates, tiles).
 static_assert(MESSAGE_GATE_WORKER_COLUMNS == 12 * 8, "a worker's blocks are GateValues' fields");
 struct GateValues {
   float4 a0, a1, a2, a3, b0, b1, b2, b3, c0, c1, c2, c3;
@@ -295,12 +260,8 @@ kernel void message_gate_apply(MESSAGE_GATE_APPLY_BINDINGS, constant MessageGate
   });
 }
 
-// A tile of 8 rows of a gate in p.slices threadgroups, a simdgroup a piece of
-// columns: the gated values go to `gated` and the pieces' squares to
-// `squares`, and the slice that arrives last (`counters`, zero before and
-// after) writes the rows. Few rows read as many bytes of weights as
-// a whole tile's, which a threadgroup of few simdgroups would wait on block
-// after block. Grid: (gates, tiles, slices).
+// A tile of 8 rows in p.slices threadgroups, a simdgroup a piece of columns; the slice that arrives last (`counters`,
+// zero before and after) writes the rows. Grid: (gates, tiles, slices).
 template <typename Weight>
 kernel void message_gate_apply_split(
     MESSAGE_GATE_APPLY_BINDINGS, device coherent(device) float *gated [[buffer(16)]],
@@ -338,8 +299,6 @@ kernel void message_gate_apply_split(
 }
 #undef MESSAGE_GATE_APPLY_BINDINGS
 
-// The instances: F32 weights (_f32) and BF16 (_bf16), as a GGUF stores the
-// gates' projections.
 #define MESSAGE_GATE_DOWN_INSTANCE(Weight, suffix)                                                               \
   template [[host_name("message_gate_down" suffix "_m16")]] kernel void message_gate_down<Weight>(                 \
       device const float *, device const bfloat *, device const MessageGateRow *, device const Weight *,           \

@@ -29,19 +29,18 @@ const page = (() => {
 
   // The page follows the end of `content` while the reader is at the bottom, until they scroll up,
   // and again once they scroll back down; nothing moves it while they scroll. `latest`, shown once
-  // they have scrolled up, glides back. toLatest follows again, from the bottom at once, as a page
+  // they have scrolled up, eases back. toLatest follows again, from the bottom at once, as a page
   // does when another conversation opens or a message is sent. Text that streams, which the page
   // says with `ease` as it draws it, is followed by easing toward the bottom over a few frames, so
-  // that its lines slide in rather than jump; anything else that changes the content's size keeps
-  // the bottom where it is at once, as content opening above it, or a new width. Away from the
-  // bottom, a message the page `keep`s that changes its height above the screen leaves what the
-  // reader reads in place.
+  // that its lines slide in rather than jump. An easing goes on to wherever the bottom moves, as
+  // messages that come on the screen take their own height; any other change of the content's size,
+  // and a new width always, keeps the page at the bottom at once. Away from the bottom, a message
+  // the page `keep`s that changes its height above the screen leaves what the reader reads in
+  // place.
   function follower(content, latest) {
     const scroller = document.scrollingElement;
     let following = true;
-    // The glide to the latest under way, and the easing after text that streams, as animation
-    // frames.
-    let gliding = null;
+    // The animation frame of the easing under way.
     let easing = null;
     // Whether the content's next change of size is text that streamed (`ease`).
     let streamed = false;
@@ -59,6 +58,8 @@ const page = (() => {
     const atBottom = () => bottom() - scroller.scrollTop <= 40;
     const readerScrolls = () => pressed || performance.now() - scrolled < 200;
     const toBottom = () => {
+      cancelAnimationFrame(easing);
+      easing = null;
       scroller.scrollTop = bottom();
       placed = scroller.scrollTop;
     };
@@ -68,53 +69,38 @@ const page = (() => {
     // the clamp's scroll from the reader's. Measured by the observer, after the layout the frame
     // does anyway.
     function follow(resized) {
-      const easy = streamed && !resized && !reduced.matches;
+      const easy = (streamed || easing !== null) && !resized;
       streamed = false;
-      if (!following || gliding !== null || readerScrolls()) return;
-      if (easy && bottom() > scroller.scrollTop) return ease();
-      stopEasing();
-      toBottom();
+      if (!following || readerScrolls()) return;
+      if (easy && bottom() > scroller.scrollTop) ease();
+      else toBottom();
     }
 
     // Toward the bottom, wherever it is as it goes, by a share of the way each frame, as a spring
-    // that settles in about a fifth of a second; at least a pixel, so that it arrives.
+    // that settles in about a fifth of a second; at least a pixel, so that it arrives. It waits
+    // while the reader scrolls or presses, and ends where that takes them from the bottom. With
+    // Reduce Motion, at once.
     function ease() {
+      if (reduced.matches) return toBottom();
       if (easing !== null) return;
       let last = performance.now();
       const step = now => {
+        easing = null;
+        if (!following) return;
         const gap = bottom() - scroller.scrollTop;
-        if (!following || gap <= 1) {
-          easing = null;
-          if (following) toBottom();
-          return;
+        if (gap <= 1) return toBottom();
+        if (!readerScrolls()) {
+          scroller.scrollTop += Math.max(1, gap * (1 - Math.exp(-(now - last) / 60)));
+          placed = scroller.scrollTop;
         }
-        scroller.scrollTop += Math.max(1, gap * (1 - Math.exp(-(now - last) / 60)));
-        placed = scroller.scrollTop;
         last = now;
         easing = requestAnimationFrame(step);
       };
       easing = requestAnimationFrame(step);
     }
 
-    function stopEasing() {
-      if (easing === null) return;
-      cancelAnimationFrame(easing);
-      easing = null;
-    }
-
-    function scrolling() {
-      scrolled = performance.now();
-      stopGliding();
-      stopEasing();
-    }
-
-    addEventListener('wheel', scrolling, {passive: true});
-    addEventListener('keydown', scrolling, {passive: true});
-    addEventListener('pointerdown', () => {
-      pressed = true;
-      stopGliding();
-      stopEasing();
-    }, {passive: true});
+    for (const type of ['wheel', 'keydown']) addEventListener(type, () => { scrolled = performance.now(); }, {passive: true});
+    addEventListener('pointerdown', () => { pressed = true; }, {passive: true});
     // A right click's button comes up on its menu, not the page.
     for (const type of ['pointerup', 'pointercancel', 'contextmenu']) addEventListener(type, () => { pressed = false; }, {passive: true});
     // A scroll that leaves the scroller where the page put it, while it follows, is the page's own,
@@ -124,7 +110,7 @@ const page = (() => {
     // thinking over it folds, can have put the bottom more than 40 px away: taken for the
     // reader's, they would stop the following.
     addEventListener('scroll', () => {
-      if (gliding === null && !(following && scroller.scrollTop === placed)) following = atBottom();
+      if (!(following && scroller.scrollTop === placed)) following = atBottom();
       showLatest();
     }, {passive: true});
     // Content that grows, a line opening, the window resized.
@@ -171,33 +157,15 @@ const page = (() => {
       latest.tabIndex = following ? -1 : 0;
     }
 
-    // Back to the latest, gliding as Motion.glide does: a smooth spring over 0.4 s, to wherever the
-    // bottom is as it goes.
     latest.addEventListener('click', () => {
       following = true;
+      // A key that pressed it scrolls nothing.
+      scrolled = -Infinity;
       showLatest();
-      stopEasing();
-      if (reduced.matches) return toBottom();
-      const start = scroller.scrollTop;
-      const began = performance.now();
-      const spring = t => 1 - (1 + 7.4 * t) * Math.exp(-7.4 * t);
-      const step = now => {
-        const t = Math.min((now - began) / 400, 1);
-        scroller.scrollTop = start + (bottom() - start) * spring(t) / spring(1);
-        gliding = t < 1 ? requestAnimationFrame(step) : null;
-      };
-      gliding = requestAnimationFrame(step);
+      ease();
     });
 
-    function stopGliding() {
-      if (gliding === null) return;
-      cancelAnimationFrame(gliding);
-      gliding = null;
-    }
-
     function toLatest() {
-      stopGliding();
-      stopEasing();
       following = true;
       toBottom();
       // No scroll comes where the page doesn't move, as for a short conversation.

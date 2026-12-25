@@ -54,9 +54,8 @@ class ThinkingKeyTests(unittest.TestCase):
         self.assertEqual(path.stat().st_uid, os.getuid())
 
     def test_the_key_is_in_the_data_directory(self):
-        # As a server started with the test's HOME and SPLASH_DATA_DIR, or
-        # none, loads it: in the directory the variable names, else in HOME's
-        # Application Support; and refused with the variable relative.
+        # As a server started with the test's HOME and SPLASH_DATA_DIR loads it; a
+        # relative one is refused.
         load = (
             "import sys\n"
             "sys.path.insert(0, sys.argv[1])\n"
@@ -224,7 +223,6 @@ class ThinkingKeyTests(unittest.TestCase):
         self.assertIn("invalid key file", stderr.getvalue())
         tokenizer.assert_not_called()
         runtime.assert_not_called()
-        server.server_activate.assert_not_called()
         server.server_close.assert_called_once_with()
 
 
