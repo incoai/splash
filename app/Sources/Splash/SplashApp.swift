@@ -11,6 +11,7 @@ struct SplashApp: App {
         Window("Splash", id: "main") {
             MainView()
                 .environment(state)
+                .environment(updates)
         }
         .defaultSize(width: 1120, height: 780)
         .commands { SplashCommands(state: state, updates: updates) }

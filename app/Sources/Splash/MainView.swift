@@ -3,6 +3,7 @@ import SwiftUI
 /// The main window: the Chat or the Server.
 struct MainView: View {
     @Environment(AppState.self) private var state
+    @Environment(Updates.self) private var updates
 
     var body: some View {
         // The window takes its least size from the frame alone, without laying the screens out.
@@ -33,6 +34,14 @@ struct MainView: View {
                     }
                     ToolbarItem { ServerButton() }
                         .sharedBackgroundVisibility(.hidden)
+                    // The check the Splash menu's Check for Updates… runs, from the toolbar too.
+                    ToolbarItem {
+                        Button { updates.check() } label: {
+                            Text("Check for Updates")
+                        }
+                        .help("Check for Updates")
+                        .disabled(!updates.canCheck)
+                    }
                 }
             }
             .onChange(of: state.announcement) { _, announcement in
