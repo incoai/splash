@@ -2852,11 +2852,20 @@ kernel void latent_grid_batch(device bfloat *x [[buffer(0)]], device const uint 
   const LatentPlanes<F> w(slot, at);
   device bfloat *rx = x + ulong(desc.y) * (Up ? LATENT_WIDTH : LATENT_HIDDEN);
   const uint col0 = g.x * LatentBatchStage<Up>::columns();
-  if (desc.z <= 8u)       latent_grid_batch_m<F, Up, 8>(rx, w, grouped_routes, col0, desc.y, desc.z, stage, tid, y);
-  else if (desc.z <= 16u) latent_grid_batch_m<F, Up, 16>(rx, w, grouped_routes, col0, desc.y, desc.z, stage, tid, y);
-  else if (desc.z <= 32u) latent_grid_batch_m<F, Up, 32>(rx, w, grouped_routes, col0, desc.y, desc.z, stage, tid, y);
-  else if (desc.z <= 48u) latent_grid_batch_m<F, Up, 48>(rx, w, grouped_routes, col0, desc.y, desc.z, stage, tid, y);
-  else                    latent_grid_batch_m<F, Up, 64>(rx, w, grouped_routes, col0, desc.y, desc.z, stage, tid, y);
+  // Tiles in steps of 8 rows: a row of padding costs as much as a row, and an
+  // expert holds a few dozen rows of a chunk.
+  switch ((desc.z + 7u) / 8u) {
+#define LATENT_ROWS(M) latent_grid_batch_m<F, Up, M>(rx, w, grouped_routes, col0, desc.y, desc.z, stage, tid, y)
+    case 1: LATENT_ROWS(8); break;
+    case 2: LATENT_ROWS(16); break;
+    case 3: LATENT_ROWS(24); break;
+    case 4: LATENT_ROWS(32); break;
+    case 5: LATENT_ROWS(40); break;
+    case 6: LATENT_ROWS(48); break;
+    case 7: LATENT_ROWS(56); break;
+    default: LATENT_ROWS(64); break;
+#undef LATENT_ROWS
+  }
 }
 
 #define LATENT_GRID_ONE(F, f, up, way)                                                                    \

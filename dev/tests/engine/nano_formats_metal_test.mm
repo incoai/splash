@@ -38,9 +38,9 @@ using splash::widenBfloat16;
 
 template <class T> T *data(const MetalBuffer &b) { return static_cast<T *>(b.contents()); }
 
-// Routes of each expert: every row tile of the batch kernels (8, 16, 32, 48
-// and 64 rows) and every one of the dedup kernels (1 to 4 rows).
-constexpr uint32_t kRoutesOf[] = {2, 8, 11, 17, 33, 49};
+// Routes of each expert: every row tile of the batch kernels (8 to 64 rows in
+// steps of 8) and every one of the dedup kernels (1 to 4 rows).
+constexpr uint32_t kRoutesOf[] = {2, 8, 11, 17, 30, 33, 43, 49, 57};
 constexpr uint32_t kExperts = std::size(kRoutesOf);
 constexpr uint32_t kRoutes = std::accumulate(std::begin(kRoutesOf), std::end(kRoutesOf), 0u);
 constexpr uint32_t kRows = kRoutes / LATENT_ROUTES;
