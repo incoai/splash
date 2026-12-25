@@ -3388,7 +3388,18 @@ struct NemoChonk::Impl final {
             }
           }
         }
-        if (const uint32_t ordinal = aneLayer(layerIdx, chunk.rows); ordinal != UINT32_MAX) {
+        // The last layer's FFN feeds the readout alone. A chunk that ends no prompt samples from no row, so it
+        // goes without; the predictor caches its rows from the state before that FFN, which changes drafts only.
+        const bool unread = !hasExternalDraft && layerIdx + 1 == weights.layers.size() && layer.ffn &&
+                            !layer.ffn->shortcut && std::ranges::none_of(chunk.parts, [&](const ChunkPart &p) {
+                              return p.isLaneLast && batch[p.batchIndex].last;
+                            });
+        if (unread) {
+          if (layer.mixer) {
+            if (!inputReady) emitRead(layer.mixer->reader, text.input);
+            runMixer(*layer.mixer);
+          }
+        } else if (const uint32_t ordinal = aneLayer(layerIdx, chunk.rows); ordinal != UINT32_MAX) {
           const auto &ffn = *layer.ffn;
           encodeAne(graph, ordinal, ffn.shortcut->weights, chunk.rows, c > 0, totalRows, [&] {
             runMixer(*layer.mixer);
@@ -3872,6 +3883,15 @@ struct NemoChonk::Impl final {
             break;
           }
         }
+      }
+      // As in the grouped prompt path: a prompt command that ends no prompt reads no row behind the last layer.
+      if (isPrefillStep && !hasExternalDraft && layerIdx + 1 == weights.layers.size() && layer.ffn &&
+          !layer.ffn->shortcut && std::ranges::none_of(batch, [](const LaneSubmit &item) { return item.last; })) {
+        if (layer.mixer) {
+          if (!inputReady) emitRead(layer.mixer->reader, text.input);
+          runMixer(*layer.mixer);
+        }
+        continue;
       }
       if (const uint32_t ordinal = isPrefillStep ? aneLayer(layerIdx, totalRows) : UINT32_MAX;
           ordinal != UINT32_MAX) {
